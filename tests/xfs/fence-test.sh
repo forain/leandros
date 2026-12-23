@@ -10,7 +10,7 @@
 #   blk_flush     drivers::blkdev::flush
 # 1. No file of servers/xfs but kenv.rs names a block-layer write path; only rw.rs (the log writer's device) calls kenv::blk_write/blk_flush.
 # 2. kenv.rs names blkdev:: only for raw_read, has_xfs, read_only, fence_owned, fence_release, raw_write_flags (always with Some(o)), flush.
-# 3. xfs-core's and xfs-log's BlockDev can only read (read, plus xfs-core's vmemo accessor): the parsers cannot write. xfs-log's write trait is LogDev, implemented by KDev only.
+# 3. xfs-core's and xfs-log's BlockDev can only read (read, plus xfs-core's read_data and vmemo accessor): the parsers cannot write. xfs-log's write trait is LogDev, implemented by KDev only.
 # 4. The generic serve-mount raises fence_ro for a mount that does not own its fence and lifts it at umount; xfs hands it
 #    `fence: !owns_fence`. The block layer refuses writes under any fence unless the caller is the owner (fence_hits_except).
 # 5. SELF-TEST (negative control): the same checks run on a copy of the tree with a violation injected; each must FAIL.
@@ -25,7 +25,7 @@ checks() {
   local R="$1" bad=0 f leak
   pf() { if [[ $2 == ok ]]; then echo "PASS $1"; else echo "FAIL $1"; bad=$((bad + 1)); fi; }
   # 1
-  if grep -HnE 'write_block|write_blocks|raw_write|write_sectors|try_write|raw_flush|blkdev::flush|discard|set_rw|BLKWRWIN|fence_ro|unfence' "$R"/servers/xfs/src/lib.rs "$R"/servers/xfs/src/fsimpl.rs "$R"/servers/xfs/src/rw.rs \
+  if grep -HnE 'write_block|write_blocks|raw_write|write_sectors|try_write|raw_flush|blkdev::flush|discard|set_rw|BLKWRWIN|fence_ro|unfence' "$R"/servers/xfs/src/lib.rs "$R"/servers/xfs/src/fsimpl.rs "$R"/servers/xfs/src/rw.rs "$R"/servers/xfs/src/names.rs "$R"/servers/xfs/src/data.rs \
        | grep -vE '^\S+:[0-9]+:\s*(//|///|//!)'; then
     pf "servers/xfs (but kenv.rs) names no block write path" bad
   else pf "servers/xfs (but kenv.rs) names no block write path" ok; fi
@@ -44,9 +44,9 @@ checks() {
   else pf "kenv names only the owned-fence block calls (raw_write_flags always with Some(owner))" ok; fi
   # 3
   for f in lib/xfs-core/src/read.rs lib/xfs-log/src/lib.rs; do
-    # methods of the trait: `read`, and (xfs-core only) the cache-memo accessor `vmemo`; anything else is a way to write
-    n=$(awk '/pub trait BlockDev/{t=1} t&&/^[[:space:]]*fn /{sub(/^[[:space:]]*fn /,""); sub(/[(<].*/,""); print} t&&/^}/{exit}' "$R/$f" | grep -vxE 'read|vmemo' | wc -l)
-    r=$(awk '/pub trait BlockDev/{t=1} t&&/^[[:space:]]*fn read/{c++} t&&/^}/{print c+0; exit}' "$R/$f")
+    # methods of the trait: `read`, and (xfs-core only) `read_data` (a read of file content) and the cache-memo accessor `vmemo`; anything else is a way to write
+    n=$(awk '/pub trait BlockDev/{t=1} t&&/^[[:space:]]*fn /{sub(/^[[:space:]]*fn /,""); sub(/[(<].*/,""); print} t&&/^}/{exit}' "$R/$f" | grep -vxE 'read|read_data|vmemo' | wc -l)
+    r=$(awk '/pub trait BlockDev/{t=1} t&&/^[[:space:]]*fn read\(/{c++} t&&/^}/{print c+0; exit}' "$R/$f")
     [[ $n == 0 && $r == 1 ]] && pf "$f BlockDev can only read" ok || pf "$f BlockDev can only read" bad
   done
   [[ $(grep -rlE 'impl[^{]*LogDev for' "$R"/servers/xfs/src | wc -l) == 1 ]] && grep -q 'impl LogDev for KDev' "$R/servers/xfs/src/rw.rs" \

@@ -2,7 +2,8 @@
 """drop_caches really makes reads cold (lane colddrop, 2026-12-12).
 
 Boots with the xfs `xs` fixture (tests/xfs, from $XFSIMG, default ~/xfsimg) as an extra virtio disk and runs
-/bin/droptest f2fs (own files on the rw root) and /bin/droptest xfs (read-only mount of the fixture).
+/bin/droptest f2fs (own files on the rw root) and /bin/droptest xfs (read-only mount of the fixture). A second boot with
+mm.kshrink=1 runs /bin/droptest short; in the first one, without the option, nothing of it may run.
 Usage: LEANDROS_RUN_ID=<lane> python3 droptest.py [aarch64|x86_64]
 """
 import os, shutil, subprocess, sys
@@ -45,6 +46,26 @@ def main():
             ok &= good
         rc, out = drv("run", "cat /proc/leandros_shrink /proc/vmstat", "60", timeout=100)
         print(out.strip()[-800:])
+        rc, out = drv("run", "echo RUNS=$(sed -n 's/.* pressure //p' /proc/leandros_shrink) THREAD=$(cat /proc/[0-9]*/comm | grep -c kshrink)", "60", timeout=100)
+        good = "RUNS=0 THREAD=0" in out
+        print(f"{'PASS' if good else 'FAIL'} droptest off by default" + ("" if good else f" [{out.strip()[-200:]}]"))
+        ok &= good
+        drv("stop", timeout=60)
+        img = f"{tmp}/boot.img"
+        shutil.copyfile(os.path.join(REPO, f"leandros-limine-{arch}.img"), img)
+        subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), img, "mm.kshrink=1"], check=True, stdout=subprocess.DEVNULL)
+        env["LEANDROS_DISK_IMAGE"] = img
+        rc, out = drv("start", arch, timeout=300, env=env)
+        if rc != 0:
+            print("FAIL: boot\n" + out[-800:]); return 1
+        rc, out = drv("login", "root", "root", "180", timeout=400, env=env)
+        if rc != 0:
+            print("FAIL: login\n" + out[-800:]); return 1
+        rc, out = drv("run", "/bin/droptest short", "600", timeout=700)
+        print(out.strip()[-1500:])
+        good = "droptest short: PASS" in out
+        print(f"{'PASS' if good else 'FAIL'} droptest short")
+        ok &= good
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass

@@ -773,6 +773,58 @@ fn concurrent_readers_writer_truncate_and_worker_no_stale_no_leak() {
     assert_eq!(e.st.frames_in_use(), 0, "no frame leaked");
 }
 
+/// A new page is clean until the writer has marked it. When it is dropped in that moment and a reader brings it back, into the same
+/// frame here, the writer's bytes must not disappear: the page from the filesystem does not have them.
+#[test]
+fn a_new_page_dropped_before_it_is_dirty_is_written_again() {
+    // a whole page and a piece of one: made without and with a read from the filesystem
+    for (off, len) in [(0, P), (100, 200)] {
+        let e = Arc::new(env(1));
+        e.fs.put(INO, vec![7; 2 * P]);
+        let fm = fm_of(&e);
+        let hit = Arc::new(AtomicUsize::new(0));
+        let (e2, hit2) = (e.clone(), hit.clone());
+        *e.st.after_fill.lock() = Some(Box::new(move || {
+            let fm = fm_of(&e2);
+            e2.st.invalidate_clean_range(key(&fm), 0, 0);
+            assert_eq!(rd(&fm, 2 * P as u64, 0, 8), [7; 8]);
+            assert!(e2.st.is_cached(key(&fm), 0));
+            hit2.fetch_add(1, Relaxed);
+        }));
+        assert_eq!(wr(&fm, 2 * P as u64, off as u64, &vec![9; len]), len as isize);
+        assert_eq!(hit.load(Relaxed), 1);
+        assert_eq!(fsync(&fm, INO, None, &mut 0, false), Ok(()));
+        let mut want = vec![7; 2 * P];
+        want[off..off + len].fill(9);
+        assert!(e.fs.data(INO) == want, "the write never reached the filesystem");
+    }
+}
+
+/// The same again and again (someone drops caches in a loop): the write waits it out, it does not fail with EIO.
+#[test]
+fn a_new_page_dropped_many_times_is_no_error() {
+    fn drop_again(e: Arc<Env>, left: usize) {
+        if left == 0 { return; }
+        let e2 = e.clone();
+        *e.st.after_fill.lock() = Some(Box::new(move || {
+            e2.st.invalidate_clean_range(key(&fm_of(&e2)), 0, 0);
+            drop_again(e2, left - 1);
+        }));
+    }
+    let e = Arc::new(env(4));
+    e.fs.put(INO, vec![7; P]);
+    drop_again(e.clone(), 200);
+    let fm = fm_of(&e);
+    assert_eq!(wr(&fm, P as u64, 100, &[9; 50]), 50);
+    assert!(e.st.after_fill.lock().is_none(), "not all of the drops happened");
+    assert_eq!(rd(&fm, P as u64, 99, 52), [vec![7], vec![9; 50], vec![7]].concat());
+    // a killed writer does not wait
+    drop_again(e.clone(), 200);
+    e.st.invalidate_range(key(&fm), 0, 0);
+    e.st.fatal.store(true, Relaxed);
+    assert_eq!(wr(&fm, P as u64, 100, &[9; 50]), -(EINTR.0 as isize));
+}
+
 #[test]
 fn faulting_source_never_publishes_zeros_over_disk_data() {
     let e = env(4096);

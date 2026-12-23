@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""File data on a read-write XFS mount (xfs.rw_data=1) and recovery on the disk (xfs.rw_recover=1).
+
+  boot 1  volumes A and B (mkfs.xfs images made here, listed in xfs.rw_uuid): on A `f2fstest fsx` (write, read, truncate, mmap, fsync
+          against a shadow buffer), a 24 MiB copy, append, truncate, a program copied and run, 400 small files, more attributes on
+          one file than a block holds, a full volume; umount. Then `killmt fsmark` on A: processes are killed while they
+          write, change modes and sync. On B files are written and fsynced, then the VM is killed.
+  host    A: the log is clean, xfs_repair -n is clean, a Linux mount reads the same sums. B: the log is dirty.
+  boot 2  without xfs.rw_recover a rw mount of B is refused; image unchanged.
+  boot 3  with it, B mounts read-write, what was fsynced is there, more is written; umount. Host: as for A.
+
+Image FILES only. Usage: LEANDROS_RUN_ID=<lane> python3 xfsrwdata.py [aarch64|x86_64]
+"""
+import os, re, shutil, subprocess, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+SELF_BOOTS = True  # in xfsrwmnt.boot()
+import xfsrwmnt as x  # noqa: E402
+
+CHECKS = []
+
+
+def check(name, good, detail=""):
+    CHECKS.append(bool(good))
+    print(f"{'PASS' if good else 'FAIL'} xfsrwdata {name}" + ("" if good else f"  [{detail[-300:]}]"))
+
+
+def stop():
+    try:
+        x.drv("stop", timeout=60)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def is_clean(img):
+    r = x.run(["xfs_logprint", "-t", img])
+    return "<CLEAN>" in r.stdout
+
+
+def main():
+    arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
+    rid = os.environ.get("LEANDROS_RUN_ID", "x")
+    tmp = os.path.join(os.environ.get("XFSRW_TMP", x.REPO), f"xfsrwdata-{rid}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    a, b = os.path.join(tmp, "a.img"), os.path.join(tmp, "b.img")
+    ua, ub = x.mkimg(a, "rda"), x.mkimg(b, "rdb")
+    knobs = f"xfs.rw=1 xfs.rw_uuid={ua},{ub} xfs.rw_data=1"
+    val = x.val
+    try:
+        if not x.boot(arch, tmp, "data", knobs, [a, b]):
+            return 1
+        out = x.guest(
+            "A=$(findl rda); M=/mnt/a; mkdir -p $M; mount -t xfs $A $M; echo MNT=$?; "
+            "/bin/f2fstest fsx $M 6000 7 >/tmp/fsx.out 2>&1; echo FSX=$?; tail -2 /tmp/fsx.out; "
+            "dd if=/dev/urandom of=/tmp/r bs=1M count=24 2>/dev/null; cp /tmp/r $M/big; echo CP=$?; cmp /tmp/r $M/big; echo CMP=$?; "
+            "sync; echo 3 > /proc/sys/vm/drop_caches; cmp /tmp/r $M/big; echo CMPCOLD=$?; "
+            "echo one > $M/app; echo two >> $M/app; echo APP=$(cat $M/app | tr '\\n' ,); "
+            "cp $M/big $M/cut; truncate -s 5000001 $M/cut; truncate -s 9000000 $M/cut; "
+            "echo CUT=$(head -c 5000001 $M/cut | cmp - /tmp/r 2>&1 | grep -c EOF),$(tail -c 3999999 $M/cut | tr -d '\\0' | wc -c); "
+            "cp /bin/busybox $M/prog 2>/dev/null || cp /bin/sh $M/prog; chmod 755 $M/prog; $M/prog sh -c 'exit 7' 2>/dev/null; R=$?; "
+            "[ $R = 7 ] || { $M/prog -c 'exit 7'; R=$?; }; echo PROG=$R; "
+            "mkdir $M/s; i=0; while [ $i -lt 400 ]; do echo file $i > $M/s/$i; i=$((i+1)); done; echo SMALL=$(cat $M/s/* | wc -l); "
+            "V=$(printf '%0100d' 5); touch $M/attr; i=0; while [ $i -lt 120 ]; do xattr -w user.n$i $V$i $M/attr || break; i=$((i+1)); done; "
+            "echo ATTRS=$i ATTR77=$([ \"$(xattr -p user.n77 $M/attr)\" = ${V}77 ]; echo $?); "
+            "cp /bin/sh $M/held; exec 9<$M/held; rm $M/held; echo HELD=$(wc -c <&9 | tr -d ' '),$(wc -c < /bin/sh | tr -d ' '); exec 9<&-; "
+            "sync; echo END1", timeout=600)
+        print(out.strip()[-1500:])
+        check("A mounts read-write", val(out, "MNT") == "0", out)
+        check("fsx: write, truncate, mmap and fsync agree with a shadow buffer", val(out, "FSX") == "0", out)
+        check("a copy reads back, also from the disk", (val(out, "CP"), val(out, "CMP"), val(out, "CMPCOLD")) == ("0", "0", "0"), out)
+        check("append", val(out, "APP") == "one,two,", out)
+        check("a file cut and made longer reads zeros behind the cut", val(out, "CUT") == "1,0", out)
+        check("a program copied there runs", val(out, "PROG") == "7", out)
+        check("400 small files", val(out, "SMALL") == "400", out)
+        check("120 attributes on one file", val(out, "ATTRS") == "120" and "ATTR77=0" in out, out)
+        held = (val(out, "HELD") or "").split(",")
+        check("a file removed while open is still read", len(held) == 2 and held[0] == held[1] != "0", out)
+        out = x.guest(
+            "M=/mnt/a; dd if=/dev/zero of=$M/fill bs=1M 2>/dev/null; echo FULL=$?; echo x > $M/s/late 2>/dev/null; sync; echo SYNC=$?; "
+            "rm $M/fill; echo RM=$?; sync; cp /tmp/r $M/again; echo AGAIN=$?; cmp /tmp/r $M/again; echo CMP2=$?; "
+            "(cd $M && sha256sum big app cut prog again) > /tmp/sums; echo SUMS=$(sha256sum < /tmp/sums | cut -c1-64); umount $M; echo UMNT=$?; "
+            "mount -t xfs $(findl rda) $M && /bin/killmt 200 fsmark $M; echo KILLMT=$?; echo LEFT=$(grep -c ' /mnt/a ' /proc/mounts); "
+            "N=/mnt/b; mkdir -p $N; mount -t xfs $(findl rdb) $N; echo BMNT=$?; cp /tmp/r $N/kept; sync $N/kept; echo KEPT=$?; "
+            "echo KSUM=$(sha256sum < $N/kept | cut -c1-64); echo more > $N/lost; echo END2", timeout=1000)
+        print(out.strip()[-1000:])
+        check("a full volume refuses the write, a sync works, the space comes back",
+              val(out, "FULL") not in (None, "0") and val(out, "SYNC") == "0" and val(out, "RM") == "0" and val(out, "AGAIN") == "0" and val(out, "CMP2") == "0", out)
+        check("umount", val(out, "UMNT") == "0", out)
+        check("killmt: processes killed while they write and sync leave a volume that can be unmounted", val(out, "KILLMT") == "0" and val(out, "LEFT") == "0", out)
+        check("B: a file is written and fsynced", val(out, "BMNT") == "0" and val(out, "KEPT") == "0", out)
+        ksum, sums = val(out, "KSUM"), val(out, "SUMS")
+        subprocess.run(["pkill", "-9", "-f", f"qemu.*{tmp}"])  # no umount: the machine dies
+        stop()
+        check("A: the log is clean", is_clean(a))
+        r = x.run(["xfs_repair", "-n", a])
+        check("A: xfs_repair -n clean", r.returncode == 0, r.stdout + r.stderr)
+        lx = x.linux_sh(a, tmp, "cd /mnt/t && echo L=$(sha256sum big app cut prog again | sha256sum | cut -c1-64) S=$(cat s/* | wc -l) X=$(getfattr -d attr 2>/dev/null | grep -c user.n)")
+        check("A: Linux reads the same", sums is not None and f"L={sums}" in lx and re.search(r"S=40[01]\b", lx) and "X=120" in lx, lx)
+        check("control: the log of B is dirty", not is_clean(b))
+        # ---------------- boot 2: no recovery without the knob ----------------
+        subprocess.run(["cp", "--sparse=always", b, b + ".pre"], check=True)
+        if not x.boot(arch, tmp, "norec", knobs, [b]):
+            return 1
+        out = x.guest("mkdir -p /mnt/b; mount -t xfs -o rw $(findl rdb) /mnt/b 2>/dev/null; echo R=$?")
+        stop()
+        check("without xfs.rw_recover the dirty volume is refused and unchanged", val(out, "R") not in (None, "0") and x.same(b, b + ".pre"), out)
+        # ---------------- boot 3 ----------------
+        if not x.boot(arch, tmp, "rec", knobs + " xfs.rw_recover=1", [b]):
+            return 1
+        out = x.guest("N=/mnt/b; mkdir -p $N; mount -t xfs $(findl rdb) $N; echo R=$?; echo RW=$(grep ' /mnt/b ' /proc/mounts | grep -c ' rw[ ,]'); "
+                      "echo KSUM=$(sha256sum < $N/kept | cut -c1-64); cp $N/kept $N/copy; echo CP=$?; umount $N; echo UMNT=$?")
+        print(out.strip()[-600:])
+        stop()
+        check("the dirty volume is recovered and mounted read-write", val(out, "R") == "0" and val(out, "RW") == "1", out)
+        check("what was fsynced before the kill is there", ksum is not None and val(out, "KSUM") == ksum, out)
+        check("it can be written and unmounted", val(out, "CP") == "0" and val(out, "UMNT") == "0", out)
+        check("B: the log is clean", is_clean(b))
+        r = x.run(["xfs_repair", "-n", b])
+        check("B: xfs_repair -n clean", r.returncode == 0, r.stdout + r.stderr)
+        lx = x.linux_sh(b, tmp, "cd /mnt/t && echo K=$(sha256sum < kept | cut -c1-64) C=$(sha256sum < copy | cut -c1-64)")
+        check("B: Linux reads the same", f"K={ksum} C={ksum}" in lx, lx)
+    finally:
+        stop()
+        shutil.rmtree(tmp, ignore_errors=True)
+    ok = bool(CHECKS) and all(CHECKS)
+    print("PASS xfsrwdata" if ok else "FAIL xfsrwdata")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

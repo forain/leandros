@@ -58,6 +58,8 @@ pub struct MemStore {
     now: core::sync::atomic::AtomicU64,
     /// Test knob: `take_dirty_from` cannot tell (a module on an old kernel).
     pub scan_refused: core::sync::atomic::AtomicBool,
+    /// Test hook: runs once when the next fill has ended (its page is published, or given up), before the caller goes on.
+    pub after_fill: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
     pub stat_fills: core::sync::atomic::AtomicUsize,
     pub stat_fill_pages: core::sync::atomic::AtomicUsize,
 }
@@ -78,9 +80,13 @@ impl MemStore {
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0, shrinks: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
             fail_copy_from: Default::default(), cheap_pins: Default::default(), absent_dst: Default::default(), absent_src: Default::default(), bad_src: Default::default(), drop_in_copy_from: Default::default(), fail_copy_to: Default::default(), kill_in_copy_to: Default::default(), kill_in_copy_from: Default::default(),
-            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
+            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), after_fill: Mutex::new(None), stat_fills: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
+    /// The first dirty page of `key` from page `from` on (`mm::pagecache::first_dirty`).
+    pub fn first_dirty(&self, key: u64, from: u64) -> Option<u64> {
+        self.inner.lock().files.get(&key)?.pages.range(from..).find(|(_, p)| p.dirty).map(|(pg, _)| *pg)
+    }
     fn unref(&self, g: &mut Inner, phys: usize) {
         let c = g.refs.get_mut(&phys).expect("unref of a free frame");
         *c -= 1;
@@ -280,9 +286,10 @@ impl PageStore for MemStore {
             unsafe { core::ptr::copy_nonoverlapping(src.as_ptr().add((lo - pos) as usize), (p.phys + (lo - ps) as usize) as *mut u8, (hi - lo) as usize); }
         }
     }
-    fn dirty_run(&self, key: u64, pg: u64, n: usize) -> usize {
+    fn dirty_filled(&self, key: u64, pg: u64, token: u32) -> Option<bool> { Some(self.dirty_run(key, pg, 1, token) == 1) }
+    fn dirty_run(&self, key: u64, pg: u64, n: usize, token: u32) -> usize {
         for i in 0..n {
-            let ph = match self.inner.lock().files.get(&key).and_then(|f| f.pages.get(&(pg + i as u64))) { Some(p) if !p.filling => p.phys, _ => return i };
+            let ph = match self.inner.lock().files.get(&key).and_then(|f| f.pages.get(&(pg + i as u64))) { Some(p) if !p.filling && p.token == token => p.phys, _ => return i };
             if !self.mark_dirty(key, pg + i as u64, ph) { return i; }
         }
         n
@@ -391,7 +398,11 @@ impl PageStore for MemStore {
     }
     fn wait(&self) { core::hint::spin_loop(); self.now.fetch_add(self.tick_ns.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed); }
     fn now_ns(&self) -> u64 { self.now.load(core::sync::atomic::Ordering::Relaxed) }
-    fn critical(&self, enter: bool) { self.critical.fetch_add(if enter { 1 } else { -1 }, core::sync::atomic::Ordering::SeqCst); }
+    fn critical(&self, enter: bool) {
+        self.critical.fetch_add(if enter { 1 } else { -1 }, core::sync::atomic::Ordering::SeqCst);
+        let hook = if enter { None } else { self.after_fill.lock().take() };
+        if let Some(f) = hook { f(); }
+    }
     fn fatal(&self) -> bool { self.fatal.load(core::sync::atomic::Ordering::Relaxed) }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
         use core::sync::atomic::Ordering::Relaxed;

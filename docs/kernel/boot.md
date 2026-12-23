@@ -179,7 +179,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `tmpfs.memfs=` | `1` | `0` restores the previous VFS-served tmpfs | [fscore](../servers/fscore.md) |
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on memfs | [fscore](../servers/fscore.md) |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | xfs mount policy and cache | [filesystems](../servers/filesystems.md#xfs) |
-| `xfs.rw=`, `xfs.rw_uuid=` | `0`, none | `xfs.rw=1` allows read-write mounts of the volumes whose UUID is listed and that pass the feature gate | [filesystems](../servers/filesystems.md#xfs) |
+| `xfs.rw=`, `xfs.rw_uuid=`, `xfs.rw_data=`, `xfs.rw_recover=` | `0`, none, `0`, `0` | `xfs.rw=1` allows read-write mounts of the volumes whose UUID is listed and that pass the feature gate; `xfs.rw_data=1` also writes file data there, `xfs.rw_recover=1` also mounts a volume with a dirty log and recovers it on the disk | [filesystems](../servers/filesystems.md#xfs) |
 | `ovl.layer_read=` | `0` | `1`: `read(2)` on an overlay uses the page cache of the layer's file instead of a copy of its own | [overlay](../design/overlay.md) |
 | `f2fs.ownerfix=` | off | `1` checks, `2` repairs block ownership at mount | [filesystems](../servers/filesystems.md) |
 | `f2fs.wbatch=`, `serve.fastw=` | `1`, `1` | `0` turns off batched f2fs writes, the direct write path of served file systems | [filesystems](../servers/filesystems.md) |
@@ -187,6 +187,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `landlock=` | `off` | `on` switches Landlock on | [namespaces](namespaces.md#landlock) |
 | `yama.ptrace_scope=` | no `ptrace` | `0`-`3` switch `ptrace(2)` on with that scope | [processes](processes.md#ptrace) |
 | `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
+| `mm.kshrink=` | `0` | `1`: when memory stays short after page-cache reclaim, the file systems give back names, inodes and metadata as well | [memory](memory.md#dma-pins-fork-and-the-shrinker-registry-december-2026) |
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, forward, `0`, `0` | fault-around window in pages, window alignment, adaptive growth, neighbours mapped as one run | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `mm.tmplazy=1` | off | private maps of tmpfs files are copy-on-write aliases faulted in on demand (SIGBUS past EOF) instead of a copy made at mmap time | [memory](memory.md#shared-tmpfs-and-memfd-mappings-vmos) |

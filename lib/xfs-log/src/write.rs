@@ -413,7 +413,7 @@ pub struct XLog<D: LogDev> {
     /// Tests: a deliberately broken variant of the directory writer (0 = none), see `dir.rs`:
     /// 1 no best-free table in data blocks, 2 leaf table unsorted, 3 (unused), 4 mkdir does not raise the parent's link count, 5 ".." not updated by a move,
     /// 6 ftype 0 in new entries, 7 the node form's parent hashes are not kept, 8 its free index is not kept, 9 a split
-    /// leaf's sibling pointer is not set.
+    /// leaf's sibling pointer is not set. 10 is no fault: a root keeps its only child, as Linux can leave it.
     pub dir_break: u32,
     /// Tests: deliberately broken variants of the write-path fixes (`WR_BREAK_*` bits).
     pub wr_break: u32,
@@ -564,6 +564,24 @@ impl<D: LogDev> XLog<D> {
     /// Open the log of a filesystem whose log is clean (unmounted or empty). A dirty log must be
     /// replayed to the device first (recovery is the mount path's job, not this crate's).
     pub fn open(dev: D, sb: Superblock) -> Result<Self> {
+        Self::open_inner(dev, sb, None)
+    }
+
+    /// Open a dirty log whose changes are all home (`recover.rs`), to write at its `head`. The old records count until the next
+    /// one is written: that one must hold whatever is still open in them.
+    pub(crate) fn open_at(dev: D, sb: Superblock, head: Pos) -> Result<Self> {
+        Self::open_inner(dev, sb, Some(head))
+    }
+
+    /// After `open_at`, with nothing left open: an unmount record, which makes the log clean.
+    pub(crate) fn end_old_log(&mut self) -> Result<()> {
+        self.write_unmount_record()?;
+        self.last_sync = self.head().lsn();
+        self.tail = self.last_sync;
+        Ok(())
+    }
+
+    fn open_inner(dev: D, sb: Superblock, dirty_at: Option<Pos>) -> Result<Self> {
         let (loc, log_start, log_bb, uuid) = {
             let log = Log::new(&dev, &sb)?;
             let loc = log.locate()?;
@@ -572,7 +590,7 @@ impl<D: LogDev> XLog<D> {
         if sb.sectsize != 512 || !(sb.logsectsize == 0 || sb.logsectsize == 512) {
             return Err(LogError::Unsupported("sector size other than 512"));
         }
-        if !loc.is_clean() {
+        if !loc.is_clean() && dirty_at != Some(loc.head) {
             return Err(LogError::Unsupported("dirty log: replay it before writing"));
         }
         let (head, prev) = match &loc.last {

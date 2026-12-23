@@ -120,9 +120,8 @@ shrinkers top-down (design: docs/design/colddrop.md). 1 = the `pagecache` shrink
 FILLING and mapped pages stay). 2 = `serve_names` (order 0: the dentry/inode/walk-memo caches of every fscore mount,
 open fds untouched), then `fs_meta` (order 2: `drop_block_caches_counted` of the Serve filesystems, e.g. xfs tags and
 extent runs) and `f2fs_cache` (order 2: the clean slots of every f2fs mount's block cache, synchronous, under the
-mount lock). 3 = both. Level 1 alone does not make a read cold on f2fs/xfs: both keep file data blocks in a private
-block cache that only level 2 clears, so ec2bench drops with 3. `/proc/leandros_shrink` has one line per shrinker
-(`name order calls objs freed_pages kept last_level last_ns`, header = drop counters), `/proc/vmstat` has
+mount lock). 3 = both. Level 1 alone does not make a read cold: names and metadata stay, so ec2bench drops with 3. `/proc/leandros_shrink` has one line per shrinker
+(`name order calls objs freed_pages kept last_level last_ns`, header = drop counters and runs for want of memory), `/proc/vmstat` has
 `drop_pagecache`, `drop_slab`, `pgpgin`. The in-guest test is `/bin/droptest` (suite `droptest`).
 
 ### Cold rows and `sectors`

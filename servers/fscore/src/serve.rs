@@ -2316,6 +2316,21 @@ impl Serve {
         if new < old { st.truncate(key, new); } else if new > old { st.extend(key, old, new); st.note_size(key, new); }
     }
 
+    /// Write back the dirty pages of one file (mapped ones too). For a file system that runs out of space for new data while old
+    /// data waits. It calls `writepages`, so no lock that takes may be held.
+    #[cfg(feature = "kstore")]
+    pub fn write_back_file(&self, ino: u64) -> R<()> {
+        let fm = self.fm_with(&crate::kstore::KSTORE).ok_or(EIO)?;
+        let key = fm.key(Ino(ino)).ok_or(EIO)?;
+        crate::syncer::write_back(&fm, key, key, true)
+    }
+    /// The blocks of pages `first..=last` of `ino` are gone (a hole was punched): the cached pages go too, dirty ones included.
+    #[cfg(feature = "kstore")]
+    pub fn drop_cached(&self, ino: u64, first: u64, last: u64) {
+        use crate::filemap::PageStore;
+        if let Some(key) = self.sb_id().and_then(|sb| crate::fast::key_of(SbId(sb), ino)) { crate::kstore::KSTORE.invalidate_range(key, first, last); }
+    }
+
     /// The generic page-cache read (`PCREAD` filesystems): `fscore::filemap` over the kernel page cache,
     /// fills straight from the filesystem's `AddressSpaceOps::read_run` (hit path, readahead window, uncached
     /// fallback for non-regular inodes, short-read semantics). A hit never reaches the filesystem's code.

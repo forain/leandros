@@ -453,6 +453,13 @@ fork are written too.
   directory, a change beside a sync, unlinked open files; each test ends with `xfs_repair -n` and a second mount of the result. The old order of
   noting a change, an open that ignores the generation, a lookup that does not start over and a listing that stops when the
   directory shrinks are each caught.
+- `xfsdatasrv-test.sh [SEEDS] [CUTS]` (no root): file data of the kernel's XFS server (`xfs.rw_data=1`) over a page cache on the heap
+  (`servers/xfs/tests/data.rs`): a byte model, many threads, a full disk, unnamed files, holes under a mapping, a file that grows during syncs, and a power loss at random requests of a run,
+  recovered on the disk. After it a synced file is as it was synced, and no file shows a byte that is not its own (every file writes
+  its own values; the free space is filled with others beforehand). Data made visible too early and a block whose rest is not zeroed
+  are each caught.
+- `xfsrecover-test.sh [--linux] [SEEDS]`: recovery on the disk (`lib/xfs-log/src/recover.rs`, `xfs.rw_recover=1`), cut anywhere and
+  repeated. `--linux` (root) also lets the running kernel recover volumes on which ours was cut.
 - `xfsdir-test.sh [N] [JOBS] [SEED]`: cargo tests (`tests/dir.rs`: form transitions both ways up to the node form, 1000
   names of one hash, a node-form directory made by mkfs.xfs, error cases) + the crash matrix of the xfsinode lane applied to the workload of `examples/xfsdir.rs`
   (grow, mixed, drain; scenarios big = one directory driven through every form and back, tiny = constant log tail pushing,
@@ -472,15 +479,16 @@ the fork offset (`di_forkoff`) moved to fit: the attribute fork is as small as i
 btree root: Linux converts a fork that outgrows its extent list in place and relies on that room), the data fork keeps at least 64
 bytes; a btree format data fork never moves its offset (root pointers are spaced for the capacity), device/uuid inodes have the
 fixed offsets Linux demands (1 / 2). Removing the last attribute removes the fork (a fixed-offset inode keeps an empty one).
-The da-node form (a leaf that outgrows one block), a btree format attribute fork and attribute forks with incomplete / parent
-entries are refused before anything is changed. One transaction per call; new blocks are allocated first (a failure there is
+A leaf that outgrows one block goes over to the node form (`attrnode.rs`, the tree is `da.rs`; images with 4 KiB blocks), which keeps
+values outside the leaves from 512 bytes on and has at most 512 blocks. A btree format attribute fork and attribute forks with
+incomplete / parent entries (short form, leaf) are refused before anything is changed. One transaction per call; new blocks are allocated first (a failure there is
 undone before anything else changes), then frees + cancel items, the inode (core + short form bytes or extent list logged as
 ILOG_ADATA / ILOG_AEXT; our replay already restored both), the leaf and value block images. Format facts that cost a Linux
 refusal until found: a remote leaf entry takes round4(11 + namelen) bytes (not 9 + namelen); the logged image of a remote
 value block must carry LSN -1 in its header (Linux's write verifier refuses 0 at recovery).
 
 - `attrimg.sh OUT [xf|xg|xi]`: base image (1 KiB blocks / 4 KiB / 4 KiB with 2 KiB inodes, no parent pointers) with Linux-made
-  attributes in all forms: short form in three namespaces, a leaf, remote values, a da-node leaf (refused, left alone), files
+  attributes in all forms: short form in three namespaces, a leaf, remote values, a node-form tree (left alone with blocks below 4 KiB), files
   with extents and with a btree format data fork, directories, a symlink, a fifo, a fork Linux removed again.
 - `xfsattr-test.sh [N] [JOBS] [SEED]` (`XFSATTR_KIND`): `cargo test --test attr` + the crash matrix on the workload of
   `examples/xfsattr.rs` (set/replace/remove of the three namespaces with values 0..64 KiB, data fork growth next to the attribute

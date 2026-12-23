@@ -11542,6 +11542,32 @@ fn shrink_init() {
         mm::shrink::register(&FSMETA_SHRINKER);
     }
 }
+/// With `mm.kshrink=1`; else nothing. Memory stays under the low watermark although the page cache gave back what it could: the names, inodes and metadata that the
+/// file systems keep go too, as with drop 2. At most every ten seconds, and on a thread of its own: the shrinkers take sleeping locks
+/// whose holder may itself be waiting for memory, and the caller (init's guard) must not wait for that.
+fn shrink_when_short() {
+    use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::*};
+    static MADE: AtomicBool = AtomicBool::new(false);
+    static QUEUE: AtomicPtr<sched::workqueue::WorkQueue> = AtomicPtr::new(core::ptr::null_mut());
+    static WORK: sched::workqueue::Work = sched::workqueue::Work::new(run, 0);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn run(_: usize) {
+        let (_, high) = mm::pagecache::watermarks();
+        mm::shrink::shrink_all(mm::shrink::DROP_SLAB, mm::shrink::Reason::Pressure, high.saturating_sub(mm::buddy::free_pages()));
+    }
+    if !mm::shrink::PRESSURE_ON.load(Relaxed) { return; }
+    // The thread is made while memory is there: init reads this file from the start.
+    if !MADE.swap(true, AcqRel) {
+        shrink_init();
+        if let Some(q) = sched::workqueue::WorkQueue::new("kshrink") { QUEUE.store(alloc::sync::Arc::into_raw(q) as *mut _, Release); }
+    }
+    // SAFETY: stored once, never freed.
+    let Some(q) = (unsafe { QUEUE.load(Acquire).as_ref() }) else { return };
+    if mm::buddy::free_pages() >= mm::pagecache::watermarks().0 { return; }
+    let (now, next) = (sched::monotonic_ns(), NEXT.load(Relaxed));
+    if now < next || NEXT.compare_exchange(next, now + 10_000_000_000, Relaxed, Relaxed).is_err() { return; }
+    q.queue(&WORK);
+}
 fn do_drop_caches(v: u32) {
     // Linux does not sync here either (the harness syncs). Order is the shrinker registry's: dentry/inode,
     // page cache, fs metadata, block layer. `F2FS_DROP_CLEAN` stays only behind `/proc/f2fsdropcache`.
@@ -12304,6 +12330,7 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
         // page-cache frames no mapping holds first, so what it judges is
         // memory that is really in use (kswapd's role on Linux).
         mm::pagecache::maybe_reclaim();
+        shrink_when_short();
         let total = mm::buddy::total_pages() * 4; // pages → KiB
         let free  = mm::buddy::free_pages()  * 4;
         let used  = total.saturating_sub(free);

@@ -533,6 +533,8 @@ pub struct KStoreOps {
     /// `sched::uaccess::copy_raw_nofault`: `copy_raw` that brings no page in, for a caller that holds pins. It may report up to
     /// 63 bytes too many as not copied (check `size`, older kernels end above).
     pub copy_raw_nofault: extern "C" fn(*mut u8, *const u8, usize) -> usize,
+    /// `PageStore::dirty_run`: (key, pgoff, n, token of the fill) -> pages dirtied (check `size`, older kernels end above).
+    pub dirty_run: extern "C" fn(u64, u64, usize, u32) -> usize,
 }
 
 /// Character-device operations a module serves (`kapi_chrdev_register`). `open_id` is the kernel's
