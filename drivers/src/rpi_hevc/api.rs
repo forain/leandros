@@ -93,7 +93,7 @@ pub enum RunError {
     Overrun(&'static str),
     /// The decoder was disabled by an earlier overrun or timeout.
     Disabled,
-    /// A buffer the hardware would write is missing or too small.
+    /// A buffer the hardware would use is missing or too small.
     BadBuffer,
 }
 

@@ -98,9 +98,10 @@ fn tile_bounds(pps: &[u8], flags: u64, ctb_w: u32, ctb_h: u32) -> Result<(Vec<u3
             if flags & (1 << 20) != 0 { acc = ((i as u32 + 1) * total) / n as u32; }
             else if i + 1 < n { if i >= max { return Err("tile table"); } acc += pps[base + i] as u32 + 1; }
             else { acc = total; }
+            // The last tile takes what the others leave, which must be something.
+            if acc > total || v.last().is_some_and(|&p| p >= acc) { return Err("tile sum"); }
             v.push(acc);
         }
-        if acc != total { return Err("tile sum"); }
         Ok(v)
     };
     Ok((bd(nc, ctb_w, 10, 20)?, bd(nr, ctb_h, 30, 22)?))
@@ -131,7 +132,7 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     let (sps, pps, dec) = (f.sps, f.pps, f.dec);
     let (w, h) = (le16(sps, 2), le16(sps, 4));
     if sps[6] != 0 || sps[7] != 0 { return Err("10-bit not supported"); }
-    if w == 0 || h == 0 || w > 4096 || h > 4096 { return Err("size"); }
+    if w < 16 || h < 16 || w > 4096 || h > 4096 { return Err("size"); }
     let sf = le64(sps, 32);
     let pf = le64(pps, 56);
     // Without PCM FFmpeg (and Linux) leave the PCM fields wrapped (0xff, 0xff, 0xfd); the core ORs them into
@@ -154,17 +155,20 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     if !(4..=6).contains(&log2_ctb) { return Err("ctb size"); }
     let (ctb_w, ctb_h) = ((w + (1 << log2_ctb) - 1) >> log2_ctb, (h + (1 << log2_ctb) - 1) >> log2_ctb);
     let (col_bd, row_bd) = tile_bounds(pps, pf, ctb_w, ctb_h)?;
+    let cu_qp_delta = pf & 0x40 != 0;
     let jpps = Pps {
-        diff_cu_qp_delta_depth: pps[5] as u32, init_qp_minus26: s8(pps, 4), cb_qp_offset: s8(pps, 6), cr_qp_offset: s8(pps, 7),
+        // Without cu_qp_delta the field says nothing (Linux clears it when the control is set).
+        diff_cu_qp_delta_depth: if cu_qp_delta { pps[5] as u32 } else { 0 }, init_qp_minus26: s8(pps, 4), cb_qp_offset: s8(pps, 6), cr_qp_offset: s8(pps, 7),
         log2_parallel_merge_level_minus2: pps[54] as u32,
-        cu_qp_delta: pf & 0x40 != 0, transquant_bypass: pf & 0x400 != 0, transform_skip: pf & 0x20 != 0,
+        cu_qp_delta, transquant_bypass: pf & 0x400 != 0, transform_skip: pf & 0x20 != 0,
         sign_data_hiding: pf & 4 != 0, constrained_intra_pred: pf & 0x10 != 0,
         weighted_pred: pf & 0x100 != 0, weighted_bipred: pf & 0x200 != 0,
         loop_filter_across_tiles: pf & 0x2000 != 0, entropy_coding_sync: pf & 0x1000 != 0,
         col_bd, row_bd,
     };
     // DPB: entry i names its CAPTURE buffer by timestamp.
-    let n_dpb = (dec[8] as usize).min(16);
+    let n_dpb = dec[8] as usize;
+    if n_dpb > 16 { return Err("dpb entries"); }
     let mut dpb = alloc::vec![DpbEntry::default(); 16];
     let mut dpb_cap: [Option<usize>; 16] = [None; 16];
     for i in 0..n_dpb {
@@ -175,6 +179,8 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
             && sess.frames.get(c).map_or(false, |s| s.is_some())).map(|p| p);
     }
     let need_mv = jsps.temporal_mvp;
+    // Without a matrix the core would use the one an earlier picture left in it.
+    if jsps.scaling_list_enabled && !f.scaling.is_some_and(|b| b.len() >= SCALING_SIZE) { return Err("no scaling matrix"); }
     // Slices: chunk i of `src` is [start code][NAL]; copy NALs 64-byte aligned into a DMA buffer.
     let ns = f.slices.len() / SLICE_SIZE;
     let col128 = matches!(out, Out::Col128(_));
@@ -300,6 +306,7 @@ fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb
     }
     let col = plan.dpbno_col.and_then(|d| dpb_cap.get(d).copied().flatten()).and_then(|c| sess.frames.get(c)).and_then(|s| s.as_ref())
         .and_then(|s| s.mv.as_ref()).map_or(0, |m| m.phys as u64);
+    if plan.dpbno_col.is_some() && col == 0 { return Err("no motion vectors of the collocated picture"); }
     for attempt in 0..8 {
         let mut extra: Vec<&DmaBuf> = Vec::new();
         extra.push(&cur.buf);
