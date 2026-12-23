@@ -543,7 +543,7 @@ class Generated(Base):
 class Records(unittest.TestCase):
     """Records of /lib/apk/db/installed against what apk 3.0.11 wrote for the same members (shadow-subids, tzdata)."""
 
-    def stanza(self, members):
+    def stanza(self, members, **kw):
         def gz(entries):
             b = io.BytesIO()
             with tarfile.open(fileobj=b, mode="w", format=tarfile.PAX_FORMAT) as t:
@@ -557,7 +557,7 @@ class Records(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".apk") as f:
             f.write(gz([("sig", b"", {})]) + gz([(".PKGINFO", b"pkgname = t\npkgver = 1-r0\narch = x86_64\n", {})]) + gz(members))
             f.flush()
-            return lk.apkdb.apk_stanza(f.name).decode().split("\n")
+            return lk.apkdb.apk_stanza(f.name, **kw).decode().split("\n")
 
     def test_hard_link_has_the_hash_of_its_target(self):
         got = self.stanza([("z/Abidjan", b"zone", {}), ("z/Accra", b"", {"type": tarfile.LNKTYPE, "linkname": "z/Abidjan"}),
@@ -567,6 +567,12 @@ class Records(unittest.TestCase):
         self.assertEqual(sums["Abidjan"], "Z:" + lk.apkdb._b64sha1(b"zone"))
         self.assertEqual(sums["Link"], "Z:" + lk.apkdb._b64sha1(b"Accra"))
         self.assertNotIn("f:x", got)
+
+    def test_mode_of_the_image(self):
+        got = self.stanza([("sbin/unix_chkpwd", b"elf", {"mode": 0o2755, "gid": 42}), ("sbin/x", b"elf", {"mode": 0o2755, "gid": 42})],
+                          modes={"/sbin/unix_chkpwd": 0o4755})
+        self.assertEqual(got[got.index("R:unix_chkpwd") + 1], "a:0:0:4755")
+        self.assertEqual(got[got.index("R:x") + 1], "a:0:42:2755")
 
     def test_capabilities(self):
         cap = bytes.fromhex("0100000240000000000000000000000000000000").decode("utf-8", "surrogateescape")

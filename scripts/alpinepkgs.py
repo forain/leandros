@@ -24,6 +24,14 @@ _spec = importlib.util.spec_from_file_location("alpine_lock", os.path.join(HERE,
 lk = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(lk)
 
+# Files the image has with another mode than their package, always root:root; the installed db says the same.
+# unix_chkpwd: Alpine ships 2755 root:shadow and a 0640 root:shadow /etc/shadow, so the helper reads the file through its
+# group. Our /etc/shadow is 0600 root:root and the image has no `shadow` group, so setgid would be setgid gid 0 and read
+# nothing: a non-root caller (lock screen, su -l from a user) could never verify its own password. Use the RHEL/Fedora
+# arrangement that fits root-only shadow: setuid root, no group dependence. unix_chkpwd itself only lets a non-root caller
+# check its own account. An `apk upgrade` of linux-pam installs the package's mode all the same; init repairs it at boot.
+MODES = {"/usr/sbin/unix_chkpwd": 0o4755}
+
 ALLOWED_SCRIPTS = ("trigger", "pre-deinstall", "post-deinstall", "pre-upgrade", "post-upgrade")
 
 
@@ -51,16 +59,7 @@ def stage(arch):
                 pass
             elif m.uid or m.gid:
                 sys.exit("alpinepkgs: %s: %s owned by %d:%d (only root expected)" % (name, path, m.uid, m.gid))
-            e = {"path": path, "mode": m.mode & 0o7777, "uid": 0, "gid": 0, "pkg": name, "size": 0}
-            if path == "/usr/sbin/unix_chkpwd":
-                # Alpine ships 2755 root:shadow and a 0640 root:shadow /etc/shadow, so the
-                # helper reads the file through its group. Our /etc/shadow is 0600 root:root
-                # and the image has no `shadow` group, so setgid would be setgid gid 0 and
-                # read nothing: a non-root caller (lock screen, su -l from a user) could never
-                # verify its own password. Use the RHEL/Fedora arrangement that fits root-only
-                # shadow: setuid root (4755), no group dependence. unix_chkpwd itself only lets
-                # a non-root caller check its own account.
-                e["mode"] = 0o4755
+            e = {"path": path, "mode": MODES.get(path, m.mode & 0o7777), "uid": 0, "gid": 0, "pkg": name, "size": 0}
             if m.isdir():
                 e["kind"] = "dir"
             else:
@@ -74,7 +73,7 @@ def stage(arch):
                 else:
                     e.update(kind="file", host=os.path.join(tree, m.name), size=m.size)
             entries.append(e)
-        stanzas.append((name, apkdb.apk_stanza(f, segs=segs)))
+        stanzas.append((name, apkdb.apk_stanza(f, segs=segs, modes=MODES)))
         scripts, globs = apkdb.control_files(f, segs=segs)
         pkgs.append({"name": name, "ver": p["ver"], "chk": p["C"], "scripts": scripts, "globs": globs})
     for e in entries:

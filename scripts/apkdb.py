@@ -237,10 +237,11 @@ def xattr_checksum(pax_headers):
     return _b64sha1(b"".join(struct.pack(">I", len(x)) + x for a in attrs for x in a))
 
 
-def apk_stanza(apk_path, index_tar_gz=None, segs=None):
+def apk_stanza(apk_path, index_tar_gz=None, segs=None, modes=None):
     """Installed-db record of a real .apk (what `apk add` would have written).
     With index_tar_gz, asserts C: equals the repo index's (so apk sees the
-    repository package as identical to the installed one)."""
+    repository package as identical to the installed one).
+    modes: {absolute path: mode} of files that the image has as root:root with another mode than the package."""
     size, ctl_gz, info, members = read_apk(apk_path, segs=segs)
     chk = _b64sha1(ctl_gz)
     pkg = info["pkgname"][0]
@@ -279,8 +280,11 @@ def apk_stanza(apk_path, index_tar_gz=None, segs=None):
         f = ["R:" + n]
         xsum = xattr_checksum(m.pax_headers)
         xattrs = xattrs or xsum is not None
-        if m.mode & 0o7777 != 0o644 or m.uid or m.gid or xsum:
-            f.append("a:%d:%d:%o%s" % (m.uid, m.gid, m.mode & 0o7777, ":" + xsum if xsum else ""))
+        own = (m.uid, m.gid, m.mode & 0o7777)
+        if modes and "/" + m.name in modes:
+            own = (0, 0, modes["/" + m.name])
+        if own != (0, 0, 0o644) or xsum:
+            f.append("a:%d:%d:%o%s" % (*own, ":" + xsum if xsum else ""))
         if m.issym():
             chk = _b64sha1(m.linkname.encode())
         elif m.islnk():
