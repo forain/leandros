@@ -2829,9 +2829,10 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Resu
     }
 }
 
-/// Why an open with `flags` that ended at a tmpfs symlink itself (it was not to be followed) fails: only O_PATH opens a link.
-fn link_open_err(flags: u32) -> Option<i32> {
-    if flags & O_DIRECTORY != 0 { Some(-20) } else if flags & O_PATH != 0 { None } else { Some(-40) } // ENOTDIR, ELOOP
+/// Why an open with `flags` that ended at a tmpfs entry which is no directory fails: O_DIRECTORY wants one, and a symlink
+/// itself (it was not to be followed) is opened by O_PATH only.
+fn nondir_open_err(is_link: bool, flags: u32) -> Option<i32> {
+    if flags & O_DIRECTORY != 0 { Some(-20) } else if is_link && flags & O_PATH == 0 { Some(-40) } else { None } // ENOTDIR, ELOOP
 }
 
 fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
@@ -2853,7 +2854,7 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
     let mut tmp = TMP_FILES.lock();
     let (e, xa) = (&tmp[idx], tmp.xattr(idx));
     if !e.in_use() || e.is_dir { return Err(-2); }
-    if let Some(r) = link_open_err(flags).filter(|_| e.is_link) { return Err(r); }
+    if let Some(r) = nondir_open_err(e.is_link, flags) { return Err(r); }
     if want_write && e.snap() != snap { return Err(-2); }
     if want_write && snap != Snap::No { return Ok(VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: 0 }); }
     let meta = tmp_meta(e);
@@ -11623,7 +11624,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     // fs.protected_regular, fs.protected_fifos.
                     if create && mount_dir.or_else(|| tmp_parent(path).and_then(|p| tmp_dir_meta(&tmp, p)))
                         .map_or(false, |d| xattr::create_open_denied(&d, &tmp_meta(&tmp[idx]), &cred)) { return err_reply(-13); }
-                    if let Some(r) = link_open_err(flags).filter(|_| tmp[idx].is_link) { return err_reply(r); }
+                    if let Some(r) = nondir_open_err(tmp[idx].is_link, flags) { return err_reply(r); }
                     {
                         let (e, xa) = (&tmp[idx], tmp.xattr(idx));
                         let meta = tmp_meta(e);
