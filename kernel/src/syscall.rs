@@ -14965,6 +14965,13 @@ impl KPath {
         self
     }
 
+    /// The mount the path lies in, `(id, flags)`; None: the file system has the flags.
+    fn mount_flags(&self) -> Option<(u32, u8)> {
+        if self.ctx_pid == 0 { return self.mnt0; }
+        let c = vfs::mnt::callctx_get(self.ctx_pid, self.ptr())?;
+        Some((c.mnt_id, c.hidden_flags.unwrap_or_else(|| vfs::mnt::flags_of(c.ns.unwrap_or_else(sched::current_mntns), c.mnt_id))))
+    }
+
     /// The mount namespace whose tree the path is in, and the path there if that is not the caller's own.
     fn tree(&self) -> (sched::ns::NsId, Option<Vec<u8>>) {
         let cur = sched::current_mntns();
@@ -20619,7 +20626,7 @@ fn sys_open_by_handle_at(mount_fd: usize, fh_ptr: usize, flags: usize) -> isize 
         Some(p) => {
             // As on Linux the file is opened on the mount that `mount_fd` names.
             let mut kp = KPath::raw(&p);
-            match cwd.and_then(|c| c.mnt0) {
+            match cwd.and_then(|c| c.mount_flags()) {
                 Some((m, fl)) => {
                     kp.ctx_pid = current_pid();
                     vfs::mnt::callctx_set(kp.ctx_pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: m, hidden_flags: Some(fl), ns: None });
