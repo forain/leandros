@@ -18,8 +18,6 @@
 //! A present first waits for the BO's last job: the GPU is not coherent with the copy.
 
 use alloc::collections::BTreeMap;
-use alloc::string::String;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
@@ -465,12 +463,13 @@ pub fn register(cmdline: &str, serror_check: fn() -> Option<u64>) {
 }
 
 /// `/proc/v3d_headless` (`dump` false: `frames= crc=` line) and `/proc/v3d_headless_fb` (`dump`
-/// true: the raw surface). `None` unless the Headless sink is the active one.
-pub fn proc_headless(dump: bool) -> Option<Vec<u8>> {
-    let s = headless_surface()?;
-    if dump { return Some(s.to_vec()); }
+/// true: the raw surface), handed to `put` (false: no memory for it). False unless the Headless sink is the active one.
+pub fn proc_headless(dump: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    let Some(s) = headless_surface() else { return false };
+    if dump { put(s); return true; }
     let (w, h, _) = headless_mode();
     let line = alloc::format!("sink=headless {}x{} frames={} crc={:08x}\n",
         w, h, H_FRAMES.load(Ordering::Relaxed), kms_v3d::crc32(0, s));
-    Some(String::from(line).into_bytes())
+    put(line.as_bytes());
+    true
 }

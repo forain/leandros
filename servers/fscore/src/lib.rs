@@ -33,6 +33,7 @@ pub mod stack;
 #[cfg(feature = "kernel")]
 pub mod syncer;
 pub mod synth;
+pub mod text;
 pub mod traits;
 pub mod types;
 

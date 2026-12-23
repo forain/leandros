@@ -5624,13 +5624,13 @@ pub fn v3d_scanout_wait(obj: u32, timeout_ns: u64) -> bool {
     }
 }
 
-/// `/proc/v3d_headless` (`dump` false) and `/proc/v3d_headless_fb` (`dump` true); `None` unless
+/// `/proc/v3d_headless` (`dump` false) and `/proc/v3d_headless_fb` (`dump` true), handed to `put`; false unless
 /// the Pi 5 Headless scanout sink is active.
-pub fn proc_v3d_headless(dump: bool) -> Option<Vec<u8>> {
+pub fn proc_v3d_headless(dump: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bool {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]
-    { return crate::v3d_scanout::proc_headless(dump); }
+    { return crate::v3d_scanout::proc_headless(dump, put); }
     #[allow(unreachable_code)]
-    { let _ = dump; None }
+    { let _ = (dump, put); false }
 }
 
 /// Phase C (pv3d-cl) seams for `crate::v3d::submit`: the shared fence namespace and V3D VA space.
