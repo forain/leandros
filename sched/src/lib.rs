@@ -7340,7 +7340,7 @@ fn watchdog_scan(me: usize) {
         s(" (seen from cpu"); pn(me as u32); s(")\n");
         // Every tracked lock this CPU holds: the other half of a deadlock.
         for id in 1..lockwatch::N_LOCKS as u8 {
-            if lockwatch::holder(id) == Some(j) {
+            if lockwatch::held_by(id, j) {
                 s("[WDOG]   cpu"); pn(j as u32); s(" holds "); s(lockwatch::name(id)); s("\n");
             }
         }
