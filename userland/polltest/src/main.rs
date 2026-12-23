@@ -902,8 +902,11 @@ unsafe fn test_pipe_end_is_hup_alone() -> bool {
     }
     close(ep);
 
+    const POLLERR: c_short = 0x008;
     let (rfd, wfd) = new_pipe();
     close(rfd);
+    let mut pfd = pollfd { fd: wfd, events: POLLOUT, revents: 0 };
+    ok &= poll(&mut pfd, 1, 0) == 1 && pfd.revents == POLLOUT | POLLERR;
     let mut set = fd_set::zeroed();
     set.set(wfd as usize);
     let mut tv = timeval { tv_sec: 0, tv_usec: 0 };

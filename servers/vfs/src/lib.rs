@@ -18398,13 +18398,8 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
         VnodeKind::Pipe { ring, is_write: true, .. } => {
             let r = *ring;
             let Some(ring) = pipe::lock(r) else { return (POLLERR, 0, 0, None) };
-            let ev = if ring.readers == 0 {
-                POLLERR // reader gone: next write() gets EPIPE
-            } else if ring.free() >= PIPE_BUF {
-                POLLOUT // a PIPE_BUF-sized write will not block (Linux rule)
-            } else {
-                0
-            };
+            // POLLOUT: a PIPE_BUF-sized write will not block (Linux rule). POLLERR: no reader, the next write() gets EPIPE.
+            let ev = if ring.free() >= PIPE_BUF { POLLOUT } else { 0 } | if ring.readers == 0 { POLLERR } else { 0 };
             (ev, ring.seq, sched::poll_key_bit(pipe_wkey(r)))
         }
         // The pty pool owns the only honest answer here: `poll_mask` mirrors

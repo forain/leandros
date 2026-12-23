@@ -22394,9 +22394,9 @@ fn poll_any_ready(pid: u32, fds_ptr: usize, nfds: usize) -> bool {
 }
 
 /// What makes a descriptor readable and writable for select (Linux `POLLIN_SET`, `POLLOUT_SET`): POLLIN, POLLHUP or POLLERR, and
-/// POLLOUT or POLLERR. A read or a write does not block then.
-const SELECT_IN: u32 = 0x0001 | 0x0010 | 0x0008;
-const SELECT_OUT: u32 = 0x0004 | 0x0008;
+/// POLLOUT or POLLERR. A read or a write does not block then. Both have POLLNVAL, for a descriptor closed meanwhile.
+const SELECT_IN: u32 = 0x0001 | 0x0010 | 0x0008 | 0x0020;
+const SELECT_OUT: u32 = 0x0004 | 0x0008 | 0x0020;
 
 /// Read-only "any fd ready" scan for the select re-probe.
 fn select_any_ready(pid: u32, nfds: usize, rfds: usize, wfds: usize, efds: usize,
