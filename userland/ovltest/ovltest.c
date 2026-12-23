@@ -883,6 +883,13 @@ static void group_O(const char *tag)
     if (fd >= 0) close(fd);
     um();
     T("ro_mount", rw_mount(MS_RDONLY) == 0);
+    fd = open(MPT "/new2", O_CREAT | O_WRONLY, 0644);
+    T("ro_mount_create_erofs", fd < 0 && errno == EROFS);
+    if (fd >= 0) close(fd);
+    T("ro_mount_rw", mount("none", MPT, NULL, MS_REMOUNT, NULL) == 0);
+    fd = open(MPT "/new2", O_CREAT | O_WRONLY, 0644);
+    T("ro_mount_rw_create", fd >= 0 && write(fd, "n", 1) == 1);
+    if (fd >= 0) close(fd);
     um();
 #undef T
 }

@@ -11781,10 +11781,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     let ro = !has_upper || c.flags & 1 != 0;
     #[cfg(feature = "drv-overlay-fs")]
     let (ty, built) = {
-        let built = match work {
-            Some(w) if !want_ro => overlay_server::OvlFs::new_rw(layers, userxattr, cx, w),
-            _ => overlay_server::OvlFs::new(layers, has_upper, userxattr, cx),
-        };
+        let built = overlay_server::OvlFs::new_for(layers, has_upper, userxattr, cx, work, want_ro);
         let fs = match built { Ok(f) => f, Err(e) => { return fail(e.neg() as isize) } };
         fs.set_redirect(o.redirect_on, o.redirect_follow);
         let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
@@ -11798,7 +11795,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     #[cfg(feature = "mod-overlay-fs")]
     let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
     #[cfg(feature = "mod-overlay-fs")]
-    let token = ovl_stage_put(layers, if want_ro { None } else { work }, has_upper, userxattr, want_ro, cx, 8 | (o.redirect_on as u32) | ((o.redirect_follow as u32) << 1));
+    let token = ovl_stage_put(layers, work, has_upper, userxattr, want_ro, cx, 8 | (o.redirect_on as u32) | ((o.redirect_follow as u32) << 1));
     #[cfg(feature = "mod-overlay-fs")]
     let make = |_port: u32| {
         let Some(fst) = ty.def().module.clone() else { return Err(-22) };
