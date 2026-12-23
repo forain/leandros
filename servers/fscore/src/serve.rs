@@ -1915,6 +1915,8 @@ impl Serve {
                     if let Ok(l) = self.walk(host, self.rl(full), full, false, c, cx) {
                         if l.v.attr.kind() == S_IFLNK {
                             let mut t = Vec::new();
+                            // It appeared after the caller's links were resolved.
+                            if host.strict_links() { return er(Errno(4100)); }
                             if let Err(e) = self.fs.readlink(Ino(l.ino), &mut t) { return er(e); }
                             if t.first() == Some(&b'/') {
                                 host.redirect(&normalize(full), &t);
