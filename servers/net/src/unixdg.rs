@@ -118,7 +118,12 @@ pub(super) fn create(sid: u64, peer: u64) {
 /// The last reference to the address went away: drop the queue (and the fds
 /// it holds) and wake everything parked on it.
 pub(super) fn destroy(sid: u64) {
-    let ib = UNIX_INBOX.lock().remove(&sid);
+    let ib = {
+        let mut m = UNIX_INBOX.lock();
+        let mut ib = m.remove(&sid);
+        for d in ib.iter_mut().flat_map(|ib| ib.q.iter_mut()) { d.fds.unqueued(); }
+        ib
+    };
     if let Some(ib) = ib {
         for m in ib.q {
             wmem_release(m.sender, m.data.len() + DGRAM_OVERHEAD);
@@ -136,7 +141,7 @@ fn is_full(ib: &Inbox, n: usize) -> bool {
 
 /// Queue `msg` for `dst`. Errors hand the message back (the caller drops
 /// its fds with no lock held).
-fn push(my_sid: u64, dst: u64, msg: DgMsg) -> Result<usize, (i32, DgMsg)> {
+fn push(my_sid: u64, dst: u64, mut msg: DgMsg) -> Result<usize, (i32, DgMsg)> {
     let n = msg.data.len();
     let sender = msg.sender;
     let limit = unix_sndbuf(sender); // takes the options lock: before UNIX_INBOX
@@ -151,6 +156,7 @@ fn push(my_sid: u64, dst: u64, msg: DgMsg) -> Result<usize, (i32, DgMsg)> {
     if !wmem_charge(sender, n + DGRAM_OVERHEAD, limit) { return Err((-11, msg)); }
     ib.charge += n + DGRAM_OVERHEAD;
     ib.seq = ib.seq.wrapping_add(1);
+    msg.fds = msg.fds.queued();
     ib.q.push_back(msg);
     drop(m);
     sched::wake_poll_key(rd_key(dst));
@@ -169,7 +175,8 @@ pub(super) fn pop(sid: u64, peek: bool) -> Pop {
         };
     }
     match ib.q.pop_front() {
-        Some(h) => {
+        Some(mut h) => {
+            h.fds.unqueued();
             ib.charge = ib.charge.saturating_sub(h.data.len() + DGRAM_OVERHEAD);
             ib.seq = ib.seq.wrapping_add(1);
             drop(m);
@@ -395,9 +402,9 @@ fn send_data(pid: u32, fd: usize, e: &SockEntry, data: Vec<u8>, name: Option<(us
     let me = sock_entry(pid, fd).unwrap_or_else(|| e.clone());
     let (my_sid, from) = my_name(&me);
     let cred = explicit.unwrap_or(Ucred { pid, uid: sched::ruid_of(pid), gid: sched::rgid_of(pid) });
-    let fds = match FdBatch::new(fds) {
+    let fds = match FdBatch::new(pid, fds) {
         Ok(b) => b,
-        Err(fds) => { drop_fds(fds); return err_reply(-12); } // ENOMEM
+        Err((er, fds)) => { drop_fds(fds); return err_reply(er); }
     };
     match push(my_sid, dst, DgMsg { sender: ofd, data, from, cred, fds }) {
         Ok(n) => val_reply(n as u64),
@@ -604,6 +611,7 @@ impl GcInboxes {
         let Some(ib) = self.0.get_mut(&sid) else { return true };
         for d in ib.q.iter_mut().filter(|d| !d.fds.is_empty()) {
             if *k == out.len() { return false; }
+            d.fds.unqueued();
             out[*k] = core::mem::take(&mut d.fds);
             *k += 1;
         }

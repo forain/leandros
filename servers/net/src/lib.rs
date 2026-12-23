@@ -857,19 +857,72 @@ struct FdBatch(Option<alloc::boxed::Box<FdNode>>);
 struct FdNode {
     next: FdBatch,
     fds:  alloc::vec::Vec<XferFd>,
+    /// The user who sent them (the real user id in the initial user namespace).
+    uid:  u32,
+    /// They are in that user's account (`FdBatch::queued`).
+    counted: bool,
+}
+
+/// Descriptors in flight per sending user; only users who have some. A leaf lock. A message is counted from the hold of the
+/// queue's lock that puts it into the queue to the one that takes it out, so what is counted is what is queued, also when a
+/// sender or receiver is killed on the way.
+static USER_INFLIGHT: spin::Mutex<alloc::vec::Vec<(u32, usize)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Linux `too_many_unix_fds`: may the calling process `pid`, of user `uid`, send more descriptors? ETOOMANYREFS when that user
+/// already has more in flight than the RLIMIT_NOFILE of the process, unless it may exceed limits. So one message can pass the
+/// limit, and the next can't.
+fn may_send_fds(pid: u32, uid: u32) -> Result<(), i32> {
+    const CAP_SYS_ADMIN: u32 = 21;
+    const CAP_SYS_RESOURCE: u32 = 24;
+    let used = {
+        let mut t = USER_INFLIGHT.lock();
+        if t.try_reserve(1).is_err() { return Err(-12); } // ENOMEM; room for `FdBatch::queued`
+        t.iter().find(|u| u.0 == uid).map_or(0, |u| u.1)
+    };
+    if used <= vfs::fd_limit(pid) || sched::caps::ns_capable_in(0, CAP_SYS_RESOURCE) || sched::caps::ns_capable_in(0, CAP_SYS_ADMIN) {
+        Ok(())
+    } else { Err(ETOOMANYREFS) }
 }
 
 impl FdBatch {
-    /// `fds` come back when there is no memory. No descriptors need none.
-    fn new(fds: alloc::vec::Vec<XferFd>) -> Result<Self, alloc::vec::Vec<XferFd>> {
+    /// The descriptors `fds` that `pid` sends. On an error (ENOMEM, or ETOOMANYREFS from `may_send_fds`) they come
+    /// back with it.
+    fn new(pid: u32, fds: alloc::vec::Vec<XferFd>) -> Result<Self, (i32, alloc::vec::Vec<XferFd>)> {
         if fds.is_empty() { return Ok(Self(None)); }
         let mut v = alloc::vec::Vec::new();
-        if v.try_reserve_exact(1).is_err() { return Err(fds); }
-        v.push(FdNode { next: Self(None), fds });
+        if v.try_reserve_exact(1).is_err() { return Err((-12, fds)); }
+        let uid = sched::ruid_of(pid);
+        if let Err(e) = may_send_fds(pid, uid) { return Err((e, fds)); }
+        v.push(FdNode { next: Self(None), fds, uid, counted: false });
         // The buffer has room for exactly this one, so it becomes the box.
         let p = alloc::boxed::Box::into_raw(v.into_boxed_slice()) as *mut FdNode;
         // SAFETY: a boxed slice of one element has the layout of a box of that element.
         Ok(Self(Some(unsafe { alloc::boxed::Box::from_raw(p) })))
+    }
+
+    /// It goes into a queue, whose lock the caller holds.
+    fn queued(mut self) -> Self {
+        if let Some(n) = self.0.as_mut().filter(|n| !n.counted) {
+            let mut t = USER_INFLIGHT.lock();
+            if let Some(u) = t.iter_mut().find(|u| u.0 == n.uid) {
+                u.1 += n.fds.len();
+                n.counted = true;
+            } else if t.try_reserve(1).is_ok() { // else it goes uncounted
+                t.push((n.uid, n.fds.len()));
+                n.counted = true;
+            }
+        }
+        self
+    }
+
+    /// It leaves the queue, whose lock the caller holds.
+    fn unqueued(&mut self) {
+        let Some(n) = self.0.as_mut().filter(|n| n.counted) else { return };
+        n.counted = false;
+        let mut t = USER_INFLIGHT.lock();
+        let Some(i) = t.iter().position(|u| u.0 == n.uid) else { return };
+        t[i].1 = t[i].1.saturating_sub(n.fds.len());
+        if t[i].1 == 0 { t.swap_remove(i); }
     }
 
     fn into_vec(self) -> alloc::vec::Vec<XferFd> { self.0.map_or(alloc::vec::Vec::new(), |n| n.fds) }
@@ -878,6 +931,13 @@ impl FdBatch {
 impl ::core::ops::Deref for FdBatch {
     type Target = [XferFd];
     fn deref(&self) -> &[XferFd] { self.0.as_ref().map_or(&[], |n| &n.fds) }
+}
+
+/// Take the first batch out of `q`, under UNIX_CONNS.
+fn take_first_fds(q: &mut alloc::vec::Vec<PendingFdBatch>) -> alloc::vec::Vec<XferFd> {
+    let mut b = q.remove(0);
+    b.fds.unqueued();
+    b.fds.into_vec()
 }
 
 /// The fd queues of a connection, lifted out of it under UNIX_CONNS: to
@@ -1069,6 +1129,7 @@ impl UnixConn {
     fn take_rx_fds(&mut self, is_a: bool) -> alloc::vec::Vec<PendingFdBatch> {
         let q = self.rx_fdq(is_a);
         // The queue moves as it is: this must work without memory.
+        for b in q.iter_mut() { b.fds.unqueued(); }
         if q.is_empty() { alloc::vec::Vec::new() } else { core::mem::take(q) }
     }
 
@@ -3097,10 +3158,9 @@ fn unix_gc_collect() -> GcOut {
     let mut k = 0;
     for n in 0..nconn * 2 {
         if st[n] != 1 { continue; }
-        let q = conns[n / 2].rx_fdq(n % 2 == 0);
-        if q.is_empty() { continue; }
+        if conns[n / 2].rx_fdq(n % 2 == 0).is_empty() { continue; }
         if k == GC_LIFT { out.more = true; break; }
-        out.batches[k] = core::mem::take(q);
+        out.batches[k] = conns[n / 2].take_rx_fds(n % 2 == 0);
         k += 1;
     }
     if let Some(ib) = inboxes.as_mut() {
@@ -7156,7 +7216,7 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
     {
         let q = c.rx_fdq(is_a);
         while q.first().map_or(false, |b| b.seq_byte < rstart) {
-            out.discard.extend(q.remove(0).fds.into_vec());
+            out.discard.extend(take_first_fds(q));
         }
     }
     let limit = match c.rx_fdq(is_a).first() {
@@ -7212,7 +7272,7 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
             out.fds = Some(clones);
         }
     } else {
-        let fds = c.rx_fdq(is_a).remove(0).fds.into_vec();
+        let fds = take_first_fds(c.rx_fdq(is_a));
         if want_fds { out.fds = Some(fds); } else { out.discard.extend(fds); }
     }
     out
@@ -7278,7 +7338,7 @@ fn unix_dgram_read_locked(conns: &mut [UnixConn], conn_idx: usize, is_a: bool,
     {
         let q = c.rx_fdq(is_a);
         while q.first().map_or(false, |b| b.seq_byte < rstart) {
-            out.discard.extend(q.remove(0).fds.into_vec());
+            out.discard.extend(take_first_fds(q));
         }
     }
     let ring = if is_a { &mut c.ring_ba } else { &mut c.ring_ab };
@@ -7297,7 +7357,7 @@ fn unix_dgram_read_locked(conns: &mut [UnixConn], conn_idx: usize, is_a: bool,
             out.fds = Some(clones);
         }
     } else {
-        let fds = c.rx_fdq(is_a).remove(0).fds.into_vec();
+        let fds = take_first_fds(c.rx_fdq(is_a));
         if want_fds { out.fds = Some(fds); } else { out.discard.extend(fds); }
     }
     out
@@ -7897,9 +7957,9 @@ fn unix_dgram_send_fds(pid: u32, fd: usize, conn_idx: usize, is_a: bool, data: &
         }
     }
     let sndbuf = unix_sndbuf(fd_ofd(pid, fd).unwrap_or(0));
-    let batch = match FdBatch::new(batch) {
+    let batch = match FdBatch::new(pid, batch) {
         Ok(b) => b,
-        Err(batch) => { for tf in batch { xfer_drop(tf); } return err_reply(-12); } // ENOMEM
+        Err((e, batch)) => { for tf in batch { xfer_drop(tf); } return err_reply(e); }
     };
     let fail = |batch: FdBatch, e: i32| { fds_release(batch); err_reply(e) };
     let mut conns = UNIX_CONNS.lock();
@@ -7919,7 +7979,7 @@ fn unix_dgram_send_fds(pid: u32, fd: usize, conn_idx: usize, is_a: bool, data: &
         Err(e) => { drop(conns); return fail(batch, e); }
     }
     let end = ring.wtotal;
-    conn.rx_fdq(!is_a).push(PendingFdBatch { seq_byte: seq, end_byte: end, fds: batch, cred });
+    conn.rx_fdq(!is_a).push(PendingFdBatch { seq_byte: seq, end_byte: end, fds: batch.queued(), cred });
     conn.seq = conn.seq.wrapping_add(1);
     drop(conns);
     sched::wake_poll_key(unix_rd_key(conn_idx, !is_a));
@@ -8067,9 +8127,9 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
             None => { for tf in batch { xfer_drop(tf); } return err_reply(-9); } // EBADF
         }
     }
-    let batch = match FdBatch::new(batch) {
+    let batch = match FdBatch::new(pid, batch) {
         Ok(b) => b,
-        Err(batch) => { for tf in batch { xfer_drop(tf); } return err_reply(-12); } // ENOMEM
+        Err((e, batch)) => { for tf in batch { xfer_drop(tf); } return err_reply(e); }
     };
 
     // Pre-read the iov descriptors before taking the lock.
@@ -8178,9 +8238,9 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     }
     let end = seq + total as u64;
     if is_a {
-        conn.fdq_ab.push(PendingFdBatch { seq_byte: seq, end_byte: end, fds: batch, cred });
+        conn.fdq_ab.push(PendingFdBatch { seq_byte: seq, end_byte: end, fds: batch.queued(), cred });
     } else {
-        conn.fdq_ba.push(PendingFdBatch { seq_byte: seq, end_byte: end, fds: batch, cred });
+        conn.fdq_ba.push(PendingFdBatch { seq_byte: seq, end_byte: end, fds: batch.queued(), cred });
     }
     // New readable edge for the peer (total > 0 guaranteed above).
     conn.seq = conn.seq.wrapping_add(1);
