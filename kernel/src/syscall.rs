@@ -14417,6 +14417,7 @@ pub(crate) fn remount_fuse(_prefix: &str, port: u32, ro: bool, flags: Option<usi
 struct FuseDetached(fuse_server::Gone);
 #[cfg(feature = "drv-fuse-fs")]
 impl fscore::detach::Detached for FuseDetached {
+    fn by_last_user(&self) -> bool { false } // the teardown waits for the daemon
     fn port(&self) -> u32 { self.0.port }
     fn busy(&self) -> bool { self.0.used() || mmap_files_on_port(self.0.port) }
     fn finalize(self: alloc::sync::Arc<Self>) {
