@@ -3742,7 +3742,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         };
     }
     if shared || tmp_private_big_ro {
-        if let Some(vfs::VnodeKind::TmpFile { idx, .. }) = kind {
+        if let Some(vfs::VnodeKind::TmpFile { idx, writable, .. }) = kind {
             // MAP_SHARED aliases the VMO frames with no copy, so the eager
             // ceiling does not apply (only the address-space cap does).
             if len > ANON_MAP_MAX_BYTES { return -22; }
