@@ -189,9 +189,7 @@ pub fn admit_refused() -> usize { ADMIT_REFUSED.load(Ordering::Relaxed) }
 /// beyond the reserve are not free, after giving back unmapped page cache.
 pub fn refuse_for_memory(extra: usize) -> bool {
     let need = reserve_pages() + extra;
-    if free_pages() >= need { return false; }
-    crate::pagecache::emergency_reclaim(need.min(4096));
-    if free_pages() >= need { return false; }
+    if free_pages() >= need || give_back(need) { return false; }
     ADMIT_REFUSED.fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -199,6 +197,20 @@ pub fn refuse_for_memory(extra: usize) -> bool {
 /// Memory parked behind unacked kernel-VA shootdowns (kva ranges/frames, kstack slots, module pages) is released (with a
 /// bounded wait) before a user allocation is refused or the OOM killer is reached.
 fn drain_kernel_parked() { crate::kva::drain(true); crate::kstack::drain(true); crate::kmodwin::try_drain(); }
+
+/// Memory that is free but for a late TLB flush, the kernel's and that of user unmaps: collect it, with a bounded wait.
+pub fn drain_parked() { drain_kernel_parked(); crate::vmm::drain_deferred_pages(true); }
+
+/// Fewer than `need` pages are free: give back what waits for a TLB flush and unmapped page cache. True when `need` are free
+/// then. Other CPUs are waited for only if the rest was not enough.
+fn give_back(need: usize) -> bool {
+    drain_kernel_parked();
+    crate::vmm::drain_deferred_pages(false);
+    crate::pagecache::emergency_reclaim(need.min(4096));
+    if free_pages() >= need { return true; }
+    crate::vmm::drain_deferred_pages(true);
+    free_pages() >= need
+}
 
 static USER_REFUSED: AtomicUsize = AtomicUsize::new(0);
 /// How many user-driven allocations were refused by the reserve.
@@ -211,13 +223,9 @@ pub fn user_refused() -> usize { USER_REFUSED.load(Ordering::Relaxed) }
 #[track_caller]
 pub fn alloc_user(order: usize) -> Option<usize> {
     let need = reserve_pages() + (1usize << order);
-    if free_pages() < need {
-        drain_kernel_parked();
-        crate::pagecache::emergency_reclaim(need.min(4096));
-        if free_pages() < need {
-            USER_REFUSED.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
+    if free_pages() < need && !give_back(need) {
+        USER_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return None;
     }
     alloc(order)
 }
@@ -238,7 +246,7 @@ pub fn user_fill_fits(pages: usize, go_on: &mut dyn FnMut() -> bool) -> bool {
     let need = reserve_pages() + pages;
     let fits = || free_pages() + pc::reclaimable_pages() >= need;
     if fits() { return true; }
-    drain_kernel_parked();
+    drain_parked();
     let mut idle = 0;
     while !fits() {
         let free = free_pages();
@@ -261,8 +269,7 @@ pub fn user_budget(want: usize) -> usize {
     let res = reserve_pages();
     let free = free_pages();
     if free >= res + want { return want; }
-    drain_kernel_parked();
-    crate::pagecache::emergency_reclaim((res + want).min(4096));
+    give_back(res + want);
     let free = free_pages();
     if free > res { return (free - res).min(want); }
     USER_REFUSED.fetch_add(1, Ordering::Relaxed);

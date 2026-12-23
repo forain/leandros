@@ -182,7 +182,8 @@ fn step(order: Option<usize>, frag: bool) -> bool {
     // The judge may park on a foreign address space: a group kill must not reap it with the flag set.
     crate::ksync::must_finish_begin();
     let r = if PICKING.swap(true, Ordering::Acquire) { true } else {
-        let r = if back() || victim_pending(me) { true } else {
+        // Unmapped memory may only be waiting for a TLB flush: nobody has to die for that.
+        let r = if back() || victim_pending(me) || { mm::buddy::drain_parked(); back() } { true } else {
             match pick() {
                 Some(v) => {
                     if let Some(o) = order {

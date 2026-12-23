@@ -219,25 +219,70 @@ pub fn drain_deferred_own(owner: usize) {
     drain_deferred_inner(Some(Some(owner)));
 }
 
+/// [`drain_deferred`] for the allocator, before it refuses memory: the caller may hold any lock but the queue's, the heap's
+/// and the reference table's. So entries with device ranges stay (their release calls a driver); their owner drains them.
+pub fn drain_deferred_pages(wait: bool) { drain_deferred_list(wait.then_some(None), false); }
+
+/// Unmaps whose memory still waits for a flush.
+pub fn deferred_len() -> usize { DEFERRED_LEN.load(Ordering::Relaxed) }
+
+/// Tests: no queued entry counts as flushed while set.
+static HOLD_DEFERRED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_hold_deferred(on: bool) { HOLD_DEFERRED.store(on, Ordering::Relaxed); }
+/// Tests: queue `frames` as an unmap whose flush is complete, but nobody looked yet.
+pub fn test_defer(frames: Vec<usize>) {
+    DEFERRED_LEN.fetch_add(1, Ordering::Relaxed);
+    queue_deferred(Box::new(Deferred { owner: 0, ticket: crate::paging::FlushTicket::EMPTY, frames, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new(), next: None }));
+}
+
 /// `None`: poll all. `Some(None)`: wait for all. `Some(Some(o))`: wait for owner `o`'s.
-fn drain_deferred_inner(wait: Option<Option<usize>>) {
+fn drain_deferred_inner(wait: Option<Option<usize>>) { drain_deferred_list(wait, true) }
+
+/// An entry stays in the queue while somebody waits for its flush (on a copy of the ticket), so a CPU that needs memory
+/// always finds it.
+fn drain_deferred_list(wait: Option<Option<usize>>, dev: bool) {
     if DEFERRED_LEN.load(Ordering::Relaxed) == 0 { return; }
-    let mut list = DEFERRED.lock().take();
-    let mut keep: Option<Box<Deferred>> = None;
-    while let Some(mut d) = list {
-        list = d.next.take();
-        let w = match wait { None => false, Some(None) => true, Some(Some(o)) => d.owner == o };
-        let done = if w { crate::paging::flush_wait(&mut d.ticket) } else { crate::paging::flush_poll(&mut d.ticket) };
-        if done {
-            DEFERRED_LEN.fetch_sub(1, Ordering::Relaxed);
+    // Waits left: one per entry there at the start, whatever is queued meanwhile. Usually the first wait covers all.
+    let mut waits = None;
+    loop {
+        let (mut done, n, ticket) = take_flushed(wait, dev);
+        while let Some(mut d) = done {
+            done = d.next.take();
             release_deferred(*d);
-        } else {
-            if w { DEFERRED_TIMEOUTS.fetch_add(1, Ordering::Relaxed); }
-            d.next = keep;
-            keep = Some(d);
+            DEFERRED_LEN.fetch_sub(1, Ordering::Relaxed); // after the release: 0 means nothing is on its way
         }
+        let left: usize = waits.unwrap_or(n);
+        let Some(mut t) = ticket.filter(|_| left != 0) else { return };
+        waits = Some(left - 1);
+        // After a wait that timed out the rest is not waited for: one CPU that does not answer must not stall every entry.
+        if !crate::paging::flush_wait(&mut t) { DEFERRED_TIMEOUTS.fetch_add(1, Ordering::Relaxed); return; }
     }
-    while let Some(mut d) = keep { keep = d.next.take(); queue_deferred(d); }
+}
+
+/// Take the entries whose flush is complete off the queue. Of the others that `wait` asks for: how many there are, and the
+/// ticket of the newest (a CPU that acknowledged it has acknowledged the older ones).
+fn take_flushed(wait: Option<Option<usize>>, dev: bool) -> (Option<Box<Deferred>>, usize, Option<crate::paging::FlushTicket>) {
+    let hold = HOLD_DEFERRED.load(Ordering::Relaxed);
+    let (mut done, mut n, mut ticket) = (None, 0, None);
+    let mut q = DEFERRED.lock();
+    let mut at = &mut *q;
+    while at.is_some() {
+        let d = at.as_mut().unwrap();
+        let skip = !dev && !d.dev.is_empty();
+        if !skip && !hold && crate::paging::flush_poll(&mut d.ticket) {
+            let mut d = at.take().unwrap();
+            *at = d.next.take();
+            d.next = done;
+            done = Some(d);
+            continue;
+        }
+        if !skip && match wait { None => false, Some(None) => true, Some(Some(o)) => d.owner == o } {
+            n += 1;
+            if ticket.is_none() { ticket = Some(crate::paging::FlushTicket { mask: d.ticket.mask, root: d.ticket.root, gens: d.ticket.gens }); }
+        }
+        at = &mut at.as_mut().unwrap().next;
+    }
+    (done, n, ticket)
 }
 
 static FILE_READ_HOOK:    AtomicUsize = AtomicUsize::new(0);

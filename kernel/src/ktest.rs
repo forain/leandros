@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 24] = ["mkwrite", "pctrunc", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
+const EXTRA: [&str; 25] = ["lateflush", "mkwrite", "pctrunc", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -100,6 +100,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "kvmmem" => t_kvmmem(),
             "mkwrite" => t_mkwrite(),
             "pctrunc" => t_pctrunc(),
+            "lateflush" => t_lateflush(),
             "blkbatch" => t_blkbatch(),
             "blkfua" => t_blkfua(),
             "pinrace" => t_pinrace(),
@@ -1375,6 +1376,46 @@ fn t_kvalow() -> T {
     if let Some(b) = big { kva::iounmap(b); }
     kva::drain(true);
     t.check(kva::parked_frames() == base, "the parked unmap is released by the drain");
+    t
+}
+
+// ── lateflush: user pages that wait for a late TLB flush are collected before memory is refused ─────────────────────
+// Opt-in (`ktest=lateflush`). Memory is squeezed to the reserve while an unmap of 1024 pages is queued.
+fn t_lateflush() -> T {
+    let mut t = T::new("lateflush");
+    const N: usize = 1024;
+    let mut frames: Vec<usize> = Vec::new();
+    for _ in 0..N { match mm::buddy::alloc(0) { Some(f) => frames.push(f), None => break } }
+    if frames.len() != N { for f in frames { mm::buddy::free(f, 0); } t.skip("no memory"); return t; }
+    mm::vmm::set_hold_deferred(true);
+    mm::vmm::test_defer(frames);
+    let res = mm::buddy::reserve_pages();
+    let (mut head, mut grabbed) = (0usize, 0usize); // a list through the grabbed blocks: no heap use while squeezed
+    let mut keep = |p: usize, order: usize| {
+        let hv = mm::phys_to_virt(p) as *mut usize;
+        unsafe { hv.write(head); hv.add(1).write(order); }
+        head = p;
+        grabbed += 1;
+        if grabbed % 128 == 0 { kthread::msleep(1); } // threads run with IRQs masked: let the tick through
+    };
+    while mm::buddy::free_pages() > res + 2048 { match mm::buddy::alloc(9) { Some(p) => keep(p, 9), None => break } }
+    // To the first refusal, page cache included.
+    let mut refused = false;
+    for _ in 0..1 << 20 { match mm::buddy::alloc_user(0) { Some(p) => keep(p, 0), None => { refused = true; break } } }
+    let held = mm::vmm::deferred_len() != 0;
+    mm::vmm::set_hold_deferred(false);
+    let got = mm::buddy::alloc_user(0);
+    let rest = mm::vmm::deferred_len();
+    if let Some(p) = got { mm::buddy::free(p, 0); }
+    while head != 0 {
+        let hv = mm::phys_to_virt(head) as *const usize;
+        let (next, order) = unsafe { (hv.read(), hv.add(1).read()) };
+        mm::buddy::free(head, order);
+        head = next;
+    }
+    t.check(refused && held, "memory is refused while the flush is not complete, and the pages stay queued");
+    t.check(got.is_some(), "the same request gets memory once the flush is complete");
+    t.check(rest == 0, "the queue was emptied for it");
     t
 }
 

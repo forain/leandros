@@ -624,7 +624,7 @@ fn slow_path(size: usize) -> *mut u8 {
 fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&nofail::Pool>) -> *mut u8 {
     let null = core::ptr::null_mut();
     let want = (4usize << order).max(64);
-    let reclaim = || { crate::pagecache::emergency_reclaim(want); mag_drain_all(); };
+    let reclaim = || { crate::vmm::drain_deferred_pages(true); crate::pagecache::emergency_reclaim(want); mag_drain_all(); };
     let t0 = (h.now_ns)();
     let late = || (h.now_ns)().saturating_sub(t0) >= SLOW_LIMIT_NS;
     let slot = loop {

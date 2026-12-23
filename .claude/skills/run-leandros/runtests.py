@@ -75,6 +75,7 @@ Options:
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
                              mkwrite  host:mkwritetest.py alone (ktest=mkwrite: the sleeping page_mkwrite protocol of shared file mappings; opt-in)
+                             lateflush host:lateflushtest.py alone (ktest=lateflush: pages behind a late TLB flush are collected before memory is refused; opt-in)
                              pctrunc  host:pctrunctest.py alone (ktest=pctrunc: page-cache truncate against fills in flight and stale sizes; opt-in)
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
                              kvalow   host:kvalowtest.py alone (ktest=kvalow: kva page tables under memory pressure with an unmap parked; opt-in)
@@ -509,6 +510,7 @@ ALONENEW = [
                 "host:mcfgsegtest.py",
                 "host:mkwritetest.py",
                 "host:pctrunctest.py",
+                "host:lateflushtest.py",
                 "host:netidletest.py",
                 "host:netmetrictest.py",
                 "host:nettxtest.py --shape eth0:20000:20000:64:256:2",
@@ -1132,6 +1134,7 @@ SUITES = {
     "ksyncsleep": ["host:ksyncsleeptest.py"],
     # lane xfsw3: a write fault that needs the file system's sleeping page_mkwrite (ktest=mkwrite). Opt-in.
     "mkwrite": ["host:mkwritetest.py"],
+    "lateflush": ["host:lateflushtest.py"],  # ktest=lateflush: pages behind a late TLB flush are collected before memory is refused
     "pctrunc": ["host:pctrunctest.py"],  # ktest=pctrunc: page-cache truncate against fills in flight and stale sizes
     # lane stackguard: guarded kernel stacks (ktest=kstackguard) and a deliberate overflow report (ktest=stackoverflow). Opt-in.
     "kstackguard": ["host:kstackguardtest.py"],
