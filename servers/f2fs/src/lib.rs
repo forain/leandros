@@ -9518,7 +9518,7 @@ pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> 
     // The VFS mount table's copy, for /proc/mounts and statfs.
     if found && rc == 0 {
         vfs_server::set_mount_rdonly_by_port(port, ro);
-        if let Some(p) = vfs_server::mount_prefix_by_port(port) { vfs_server::alias::set_f2fs_rdonly(p.as_bytes(), ro); }
+        if let Some(e) = vfs_server::mounts().find(|e| e.port == port) { vfs_server::alias::set_f2fs_rdonly(e.prefix.as_bytes(), e.device.as_bytes(), ro); }
         fsimpl::remounted(port, ro);
     }
     if found { rc } else { -22 }

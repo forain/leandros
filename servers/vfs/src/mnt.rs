@@ -2067,14 +2067,14 @@ pub fn id_at(mountpoint: &[u8]) -> Option<u32> {
 }
 
 /// The generations of the further mounts of the f2fs instance at `source`.
-pub fn f2fs_ids_of(source: &[u8]) -> Vec<u32> {
-    ALIASES.lock().iter().filter(|a| a.fstype == "f2fs" && a.source == source).map(|a| a.gen).collect()
+pub fn f2fs_ids_of(source: &[u8], device: &[u8]) -> Vec<u32> {
+    ALIASES.lock().iter().filter(|a| is_f2fs_of(a, source, device)).map(|a| a.gen).collect()
 }
 
 /// The f2fs instance at `source` went read-only or read-write: its further mounts say the same.
-pub fn set_f2fs_rdonly(source: &[u8], ro: bool) {
+pub fn set_f2fs_rdonly(source: &[u8], device: &[u8], ro: bool) {
     let mut hit = false;
-    for a in ALIASES.lock().iter_mut().filter(|a| a.fstype == "f2fs" && a.source == source) {
+    for a in ALIASES.lock().iter_mut().filter(|a| is_f2fs_of(a, source, device)) {
         a.flags = if ro { a.flags | super::MNT_RDONLY } else { a.flags & !super::MNT_RDONLY };
         hit = true;
     }

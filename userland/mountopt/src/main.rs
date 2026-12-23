@@ -261,9 +261,9 @@ fn own_ro(t: &mut T) {
 
 /// nosymfollow: a link on the mount is ELOOP where it would be followed; its text can be read.
 fn nosymfollow(t: &mut T) {
-    let (a, l, u, w) = (d("a"), d("l"), d("u"), d("w"));
+    let (a, l, u, work) = (d("a"), d("l"), d("u"), d("w"));
     for kind in ["tmpfs", "overlay"] {
-        let r = if kind == "tmpfs" { mnt(&["-t", "tmpfs", "none", &a]) } else { mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &a]) };
+        let r = if kind == "tmpfs" { mnt(&["-t", "tmpfs", "none", &a]) } else { mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={work}"), "overlay", &a]) };
         if r.0 != 0 { println!("mo_nosymfollow_{kind}: SKIP ({})", r.1.trim()); continue; }
         let p = |n: &str| format!("{a}/{n}");
         let _ = fs::create_dir(p("dir"));
@@ -285,6 +285,13 @@ fn nosymfollow(t: &mut T) {
         t.check(&format!("mo_nosymfollow_{kind}_socket"), q == (Some(40), None, Some(40)), q);
         t.check(&format!("mo_nosymfollow_{kind}_others"), r == (true, true, None), r);
         t.check(&format!("mo_nosymfollow_{kind}_undone"), remount_bind(&a, 0) == 0 && at("ld/f").is_none(), at("ld/f"));
+        um(&a);
+        // Asked for by the mount itself, not by a later remount.
+        let o = cs(&if kind == "tmpfs" { String::new() } else { format!("lowerdir={l},upperdir={u},workdir={work}") });
+        let r = unsafe { mount(cs(kind).as_ptr(), cs(&a).as_ptr(), cs(kind).as_ptr(), 1024 | 256, o.as_ptr().cast()) };
+        let _ = std::os::unix::fs::symlink("dir", p("ln"));
+        let q = fs::read_dir(p("ln")).err().map(errno_of);
+        t.check(&format!("mo_nosymfollow_{kind}_from_the_start"), r == 0 && has(&a, &["noatime", "nosymfollow"], &[]) && q == Some(40), (r, info(&a), q));
         um(&a);
         let _ = fs::remove_dir_all(&u).and_then(|_| fs::create_dir(&u));
     }

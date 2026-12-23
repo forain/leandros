@@ -12580,6 +12580,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
             }));
             for p in &ports { fscore::stack::pin_port(*p); }
             OVL_MOUNTS.lock().push((mp, port, ports, mid));
+            new_mount_extras(port, c.flags);
             0
         }
         Err(e) => { vfs::ovl::unregister(mid); e as isize }
@@ -12737,7 +12738,7 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
             fs: m.fs, ro: Some(m.ro), fence: Some(!m.owns_fence),
         })
     }) {
-        Ok(_) => 0,
+        Ok(port) => { new_mount_extras(port, c.flags); 0 }
         Err(e) => e as isize,
     }
 }
@@ -13775,7 +13776,7 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             if sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port)) { return Some(-16); }
             // Open files record the further mount they were opened through; the rest came through this one. Program
             // images record none: not counted. The further mounts first: a close in between then only hides a file.
-            let further = vfs::alias::f2fs_ids_of(target_str.as_bytes());
+            let further = vfs::mounts().find(|e| e.port == port).map_or(Vec::new(), |e| vfs::alias::f2fs_ids_of(e.prefix.as_bytes(), e.device.as_bytes()));
             let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
             if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further) { return Some(-16); }
         }
