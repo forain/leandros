@@ -2715,8 +2715,31 @@ static int t_scm_cred_empty(void)
             CHECK(u.pid == c && u.uid == getuid());
             errno = 0; CHECK(recvmsg(sp[0], &m, MSG_DONTWAIT) == -1 && errno == EAGAIN);
         }
+        /* Between two messages with data each one keeps its own sender. */
+        CHECK(send(sp[1], "a", 1, 0) == 1);
+        pid_t c = fork();
+        CHECK(c >= 0);
+        if (c == 0) _exit(write(sp[1], NULL, 0) == 0 ? 0 : 2);
+        CHECK(child_ok(c) == 0);
+        CHECK(send(sp[1], "b", 1, 0) == 1);
+        for (int k = 0; k < 3; k++) {
+            char d = 0, cb[CMSG_SPACE(sizeof(struct ucred))];
+            struct iovec iov = { &d, 1 };
+            struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof cb };
+            struct ucred u = { 0 };
+            CHECK(recvmsg(sp[0], &m, MSG_DONTWAIT) == (k != 1) && d == "a\0b"[k]);
+            struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+            CHECK(h && h->cmsg_type == SCM_CREDENTIALS);
+            memcpy(&u, CMSG_DATA(h), sizeof u);
+            CHECK(u.pid == (k == 1 ? c : getpid()));
+        }
         close(sp[0]); close(sp[1]);
     }
+    /* A stream has no messages: nothing arrives. */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0 && set_passcred(sp[0]) == 0);
+    struct pollfd p = { .fd = sp[0], .events = POLLIN };
+    CHECK(write(sp[1], "", 0) == 0 && send(sp[1], "", 0, 0) == 0 && poll(&p, 1, 0) == 0);
+    close(sp[0]); close(sp[1]);
     return 0;
 }
 
