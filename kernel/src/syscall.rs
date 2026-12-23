@@ -12120,6 +12120,12 @@ fn ns_readlink(ns: &[u8], follow: bool) -> Result<Vec<u8>, isize> {
             else if mns != 0 { vfs::mnt::flags_of(mns, kp.mnt_id) & vfs::mnt::MNT_NOSYMFOLLOW != 0 }
             else { kp.mnt0.map_or_else(|| vfs::path_on_nosymfollow_mount(kp.bytes()), |m| m.1 & vfs::mnt::MNT_NOSYMFOLLOW != 0) };
         if no { return Err(-40); }
+        // A descriptor of the caller's: the walk goes on by the name the caller knows the file by. What the file system calls it
+        // may be a path in a mount that has no name of its own, and `..` from there leads nowhere.
+        if let Some((fd, b"")) = proc_own_fd(kp.bytes()) {
+            let at = FdPlace::of(fd);
+            if fd_hidden_host(mns, &at).is_none() { if let Some(p) = at.abs() { return Ok(p); } }
+        }
     }
     let Some(mut buf) = try_zeroed(KPATH_MAX) else { return Err(-12) };
     let m = make_vfs_msg(vfs::VFS_READLINK, &[kp.ptr() as u64, buf.as_mut_ptr() as u64, KPATH_MAX as u64]);
