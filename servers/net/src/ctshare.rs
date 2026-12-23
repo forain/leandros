@@ -27,7 +27,7 @@ impl Holder {
 pub(crate) struct Row { pub holder: Holder, pub assured: bool, pub last: u64 }
 
 /// Whether an entry stays when room is needed: its other side has answered, and a TCP connection is
-/// neither still opening nor over (Linux's IPS_ASSURED). `tst`: the state of `fwd::tcp_fsm`.
+/// neither still opening nor over (Linux's IPS_ASSURED). `tst`: `tcptrack::Track::st`.
 pub(crate) fn assured(tcp: bool, replied: bool, tst: u8) -> bool { replied && (!tcp || matches!(tst, 2 | 3)) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

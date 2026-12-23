@@ -37,6 +37,9 @@ pub(crate) mod nfpkt;
 #[path = "../../src/ctshare.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod ctshare;
+#[path = "../../src/tcptrack.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod tcptrack;
 #[path = "../../src/nftrack.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it
 pub(crate) mod nftrack;
@@ -94,6 +97,8 @@ mod rxturn_tests;
 mod nfnl_tests;
 #[cfg(test)]
 mod ctshare_tests;
+#[cfg(test)]
+mod tcptrack_tests;
 #[cfg(test)]
 mod nftrack_tests;
 #[cfg(test)]
