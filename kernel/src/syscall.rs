@@ -14343,7 +14343,7 @@ fn sys_linkat(
     for _ in 0..8 {
         let (file, at) = FdPlace::held(fd);
         let own = matches!(at.kind, Some(vfs::VnodeKind::MountedFile { .. } | vfs::VnodeKind::TmpFile { .. }));
-        r = match KPath::of_file(&at) { Ok(old) => new(&old, if own { fd as u64 + 1 } else { 0 }, Some(&file).filter(|_| own)), Err(e) => return e };
+        r = match KPath::of_file(&at) { Ok(old) => new(&old, if own { fd as u64 + 1 } else { 0 }, Some(&file).filter(|_| own)), Err(e) => e };
         if r != -2 || !own { break; }
     }
     r
@@ -14407,14 +14407,15 @@ fn sys_fchdir(fd: usize) -> isize {
     // may get the name in between; the descriptor's name follows a rename.)
     let old = sched::current_cwd_arc();
     for _ in 0..8 {
-        match fchdir_once(fd) { Ok(true) => return 0, Ok(false) => {} Err(e) => return e }
-        if let Some(o) = &old { sched::set_cwd(o); }
+        let mut set = None;
+        match fchdir_once(fd, &mut set) { Ok(true) => return 0, Ok(false) => {} Err(e) => return e }
+        if let (Some(p), Some(o)) = (&set, &old) { sched::restore_cwd(p, o); }
     }
     -2
 }
 
-/// Ok(false): the name of the directory leads elsewhere by now, and the working directory may be wrong.
-fn fchdir_once(fd: usize) -> Result<bool, isize> {
+/// Ok(false): the name of the directory leads elsewhere by now, and the working directory may be wrong. `set`: what it was set to.
+fn fchdir_once(fd: usize, set: &mut Option<Vec<u8>>) -> Result<bool, isize> {
     let (file, at) = FdPlace::held(fd);
     let Some(base) = at.abs() else { return Err(-9) }; // EBADF
     // fd_abs_path answers in the caller's chrooted view ("/" for the jail
@@ -14450,6 +14451,7 @@ fn fchdir_once(fd: usize) -> Result<bool, isize> {
         _ => {}
     }
     sched::set_cwd(kp.ns_bytes());
+    *set = Some(kp.ns_bytes().to_vec());
     Ok(id.is_none() || matches!(named(), (0.., _, true)))
 }
 

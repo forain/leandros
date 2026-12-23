@@ -3775,6 +3775,20 @@ pub fn set_cwd(path: &[u8]) -> bool {
     ok
 }
 
+/// Set the working directory back to `to` if it still is `from`: another thread may have changed it meanwhile.
+pub fn restore_cwd(from: &[u8], to: &alloc::sync::Arc<[u8]>) {
+    let new = if to.len() <= 1 { None } else { Some(to.clone()) };
+    let pid = current_pid();
+    let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
+    {
+        let mut rq = RUN_QUEUE.lock();
+        if rq.find_pid(pid).map_or(false, |t| t.cwd.as_deref().unwrap_or(b"/") == from) {
+            for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); fsctx::publish(t); });
+        }
+    }
+    drop(old); // free outside RUN_QUEUE
+}
+
 /// Returns the current thread's configured alternate signal stack as
 /// `(ss_sp, ss_size, ss_flags)`. `ss_flags` is 0 (enabled) or `SS_DISABLE`
 /// (2) — never `SS_ONSTACK`, which callers derive from the live user SP.

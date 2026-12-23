@@ -39,6 +39,10 @@ extern "C" {
     fn linkat(od: c_int, op: *const c_char, nd: c_int, np: *const c_char, flags: c_int) -> c_int;
     fn execve(p: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
     fn _exit(code: c_int) -> !;
+    fn setxattr(p: *const c_char, name: *const c_char, v: *const c_void, len: usize, flags: c_int) -> c_int;
+    fn removexattr(p: *const c_char, name: *const c_char) -> c_int;
+    fn fsetxattr(fd: c_int, name: *const c_char, v: *const c_void, len: usize, flags: c_int) -> c_int;
+    fn fremovexattr(fd: c_int, name: *const c_char) -> c_int;
     fn name_to_handle_at(dir: c_int, p: *const c_char, h: *mut u32, mnt: *mut c_int, flags: c_int) -> c_int;
     fn open_by_handle_at(mnt: c_int, h: *mut u32, flags: c_int) -> c_int;
     fn ptsname_r(fd: c_int, buf: *mut c_char, len: usize) -> c_int;
@@ -489,6 +493,16 @@ fn set_id(t: &mut T) {
     let m = mnt(&["-o", "bind,nosuid", &a, &b]);
     let e = by.each_ref().map(|p| root(p));
     t.check("mo_setid_nosuid", r == [0, 0] && m.0 == 0 && e == [Some(false); 4], (r, &m, e));
+    // By descriptor: the mount it was opened on counts.
+    let e = [&s, &by[0]].map(|p| fs::File::open(p).ok().and_then(|f| {
+        let st = in_child(|| {
+            if unsafe { setgroups(0, std::ptr::null()) != 0 || setgid(1000) != 0 || setuid(1000) != 0 } { return 9; }
+            exec_fd(&f, &["prog", "euid"]);
+            8
+        });
+        match st { 0 => Some(true), 1 => Some(false), _ => None }
+    }));
+    t.check("mo_setid_descriptor", e == [Some(true), Some(false)], e);
     um(&b);
     // LeandrOS has every bind mount without them; Linux only one with nosuid. By every name the same.
     let m = mnt(&["-o", "bind", &a, &b]);
@@ -834,6 +848,85 @@ fn detached_flags(t: &mut T) {
     um(&a);
 }
 
+/// Run `f` in a child: its exit code.
+fn in_child(f: impl FnOnce() -> i32) -> i32 {
+    let pid = unsafe { fork() };
+    if pid == 0 { let c = f(); unsafe { _exit(c) } }
+    let mut st = -1;
+    if pid > 0 { unsafe { waitpid(pid, &mut st, 0); } }
+    st >> 8
+}
+/// execveat of the file of `f`; the errno when it fails.
+fn exec_fd(f: &fs::File, args: &[&str]) -> i32 {
+    let a: Vec<CString> = args.iter().map(|s| cs(s)).collect();
+    let mut argv: Vec<*const c_char> = a.iter().map(|s| s.as_ptr()).collect();
+    argv.push(std::ptr::null());
+    let envp = [std::ptr::null::<c_char>()];
+    unsafe { syscall(SYS_EXECVEAT, f.as_raw_fd() as c_long, c"".as_ptr(), argv.as_ptr(), envp.as_ptr(), 0x1000 as c_long); }
+    errno_of(std::io::Error::last_os_error())
+}
+/// 0, or the errno of the call that just returned `r`.
+fn en(r: c_int) -> i32 { if r >= 0 { 0 } else { errno_of(std::io::Error::last_os_error()) } }
+
+/// What a descriptor's mount and its opener allow counts for the calls by descriptor.
+fn by_link_rights(t: &mut T) {
+    let (a, b) = (d("a"), d("b"));
+    let r = mnt(&["-t", "tmpfs", "none", &a]).0;
+    let _ = fs::set_permissions(&a, fs::Permissions::from_mode(0o1777));
+    let (f, own) = (format!("{a}/f"), format!("{a}/own"));
+    let ok = fs::write(&f, "text").is_ok() && fs::set_permissions(&f, fs::Permissions::from_mode(0o666)).is_ok() && fs::create_dir(format!("{a}/dir")).is_ok();
+    let bare = |fd: c_int, to: &str| en(unsafe { linkat(fd, c"".as_ptr(), -100, cs(&format!("{a}/{to}")).as_ptr(), 0x1000) });
+    // linkat with AT_EMPTY_PATH: for the opener, or with a capability in the opener's user namespace.
+    if let Ok(h) = fs::File::open(&f) {
+        let e = bare(h.as_raw_fd(), "l1");
+        t.check("mo_link_empty_own", r == 0 && ok && e == 0, (r, ok, e));
+        let user = || unsafe { setgroups(0, std::ptr::null()) == 0 && setgid(1000) == 0 && setuid(1000) == 0 };
+        let e = in_child(|| if user() { bare(h.as_raw_fd(), "l2") } else { 200 });
+        let o = in_child(|| if user() { fs::File::create(&own).map_or(201, |o| bare(o.as_raw_fd(), "l3")) } else { 200 });
+        if e == 200 { println!("mo_link_empty_other: SKIP (no other user)"); } else { t.check("mo_link_empty_other", (e, o) == (2, 0), (e, o)); }
+        let e = in_child(|| if unsafe { unshare(0x10000000) } == 0 { bare(h.as_raw_fd(), "l4") } else { 200 });
+        if e == 200 { println!("mo_link_empty_userns: SKIP (no user namespace)"); } else { t.check("mo_link_empty_userns", e == 2, e); }
+    } else { t.check("mo_link_empty_own", false, ()); }
+    // Through O_PATH the link leads to the file as well.
+    let p = unsafe { openat(-100, cs(&f).as_ptr(), 0o10000000, 0) };
+    let l = cs(&format!("/proc/self/fd/{p}"));
+    let w = [en(unsafe { chmod(l.as_ptr(), 0o604) }), en(unsafe { truncate(l.as_ptr(), 2) }), en(unsafe { utimensat(-100, l.as_ptr(), [1i64, 0, 1, 0].as_ptr(), 0) })];
+    let m = fs::metadata(&f).map(|m| (m.mode() & 0o7777, m.len(), m.mtime())).ok();
+    t.check("mo_link_o_path", p >= 0 && w == [0; 3] && m == Some((0o604, 2, 1)), (p, w, m));
+    unsafe { close(p); }
+    // A read-only mount refuses, whatever the file system allows.
+    let (n, v) = (cs("user.mo"), b"1");
+    let plain = en(unsafe { setxattr(cs(&f).as_ptr(), n.as_ptr(), v.as_ptr().cast(), 1, 0) });
+    let q = mnt(&["-o", "bind,ro", &a, &b]).0;
+    if let (Ok(h), Ok(dir)) = (fs::File::open(format!("{b}/f")), fs::File::open(format!("{b}/dir"))) {
+        let fd = h.as_raw_fd();
+        let l = cs(&format!("/proc/self/fd/{fd}"));
+        let dl = cs(&format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let w = unsafe { [en(chmod(l.as_ptr(), 0o600)), en(truncate(l.as_ptr(), 1)), en(utimensat(-100, l.as_ptr(), std::ptr::null(), 0)), en(openat(-100, dl.as_ptr(), 0o20000000 | fs_o_directory() | 2, 0o600))] };
+        t.check("mo_link_ro", q == 0 && w == [30; 4], (q, w));
+        let w = unsafe { [en(setxattr(l.as_ptr(), n.as_ptr(), v.as_ptr().cast(), 1, 0)), en(removexattr(l.as_ptr(), n.as_ptr())), en(fsetxattr(fd, n.as_ptr(), v.as_ptr().cast(), 1, 0)), en(fremovexattr(fd, n.as_ptr()))] };
+        t.check("mo_link_ro_xattr", w == [30; 4], (plain, w));
+    } else { t.check("mo_link_ro", false, q); }
+    um(&b);
+    // Programs of a mount without them.
+    let prog = format!("{a}/prog");
+    put_prog(&prog);
+    let q = mnt(&["-o", "bind,noexec", &a, &b]).0;
+    if let (Ok(x), Ok(y)) = (fs::File::open(&prog), fs::File::open(format!("{b}/prog"))) {
+        let by_name = |f: &fs::File| in_child(|| {
+            let (l, arg) = (cs(&format!("/proc/self/fd/{}", f.as_raw_fd())), cs("child"));
+            let (argv, envp) = ([l.as_ptr(), arg.as_ptr(), std::ptr::null()], [std::ptr::null()]);
+            unsafe { execve(l.as_ptr(), argv.as_ptr(), envp.as_ptr()); }
+            errno_of(std::io::Error::last_os_error())
+        });
+        let good = run(&prog);
+        let w = [by_name(&x), in_child(|| exec_fd(&x, &["prog", "child"])), by_name(&y), in_child(|| exec_fd(&y, &["prog", "child"]))];
+        t.check("mo_link_noexec", q == 0 && w == [good, good, 13, 13], (q, good, w));
+    } else { t.check("mo_link_noexec", false, q); }
+    um(&b);
+    um(&a);
+}
+
 /// The calls through /proc/self/fd/N act on the file of the descriptor while its name goes back and forth between two files.
 fn by_link(t: &mut T) {
     let a = d("a");
@@ -859,10 +952,9 @@ fn by_link(t: &mut T) {
         bad[2] += (unsafe { chmod(l.as_ptr(), 0o604) } != 0) as u32;
         bad[3] += (unsafe { truncate(l.as_ptr(), 5) } != 0) as u32;
         bad[4] += (unsafe { utimensat(-100, l.as_ptr(), [1i64, 0, 1, 0].as_ptr(), 0) } != 0) as u32;
-        if unsafe { linkat(-100, l.as_ptr(), -100, new.as_ptr(), 0x400) } == 0 {
-            bad[5] += (fs::metadata(format!("{a}/new")).map_or(0, |m| m.ino()) != ino(&h)) as u32;
-            let _ = fs::remove_file(format!("{a}/new"));
-        }
+        let r = unsafe { linkat(-100, l.as_ptr(), -100, new.as_ptr(), 0x400) };
+        bad[5] += (r != 0 || fs::metadata(format!("{a}/new")).map_or(0, |m| m.ino()) != ino(&h)) as u32;
+        let _ = fs::remove_file(format!("{a}/new"));
     });
     for (n, b) in ["stat", "access", "chmod", "truncate", "utimens", "link"].iter().zip(bad) { t.check(&format!("mo_link_{n}"), b == 0, b); }
     let m = |f: &fs::File| f.metadata().map(|m| (m.mode() & 0o7777, m.len(), m.mtime())).unwrap_or((0, 0, 0));
@@ -1151,6 +1243,7 @@ fn main() {
     detached(&mut t);
     detached_flags(&mut t);
     by_link(&mut t);
+    by_link_rights(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);

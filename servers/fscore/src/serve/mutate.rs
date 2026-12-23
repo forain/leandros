@@ -240,12 +240,12 @@ impl Serve {
             VFS_LINK => (|| {
                 let (of, nf) = (host.cstr(a(0)), host.cstr(a(1)));
                 // a(2): the open file (+ 1) that is linked, whatever `of` leads to by now. a(3): named by the number alone
-                // (AT_EMPTY_PATH), which is for who opened it, or with CAP_DAC_READ_SEARCH.
+                // (AT_EMPTY_PATH), which is for who opened it, or with CAP_DAC_READ_SEARCH in the opener's user namespace.
                 let held = match a(2) {
                     0 => None,
                     f => {
-                        let (ino, p, by) = self.files.lock(f - 1).get(f as usize - 1).and_then(|f| f.as_ref()).map(|f| (f.ino, f.path.clone(), f.by)).ok_or(Wr::E(EBADF))?;
-                        if a(3) != 0 && by != (c.euid, c.egid) && c.caps >> xattr::CAP_DAC_READ_SEARCH & 1 == 0 { return Err(Wr::E(ENOENT)); }
+                        let (ino, p, by) = self.files.lock(f - 1).get(f as usize - 1).and_then(|f| f.as_ref()).map(|f| (f.ino, f.path.clone(), (f.by.uid, f.by.gid, f.by.ns))).ok_or(Wr::E(EBADF))?;
+                        if a(3) != 0 && by != (cx.fsuid, cx.fsgid, cx.userns) && !host.capable_in(cx.pid, by.2, xattr::CAP_DAC_READ_SEARCH) { return Err(Wr::E(ENOENT)); }
                         Some((ino, p))
                     }
                 };
@@ -526,7 +526,7 @@ impl Serve {
         while path.len() > 1 && path.last() == Some(&b'/') { path.pop(); }
         if path.last() != Some(&b'/') { path.push(b'/'); }
         path.extend_from_slice(alloc::format!("#tmpfile:{}", e.ino.0).as_bytes());
-        let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0, by: (cx.fsuid, cx.fsgid) };
+        let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0, by: By::new(cx) };
         match self.add_file(f) {
             Some(slot) => Ok(slot as i64),
             None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }
@@ -542,7 +542,7 @@ impl Serve {
             let _ch = if acc != 0 { Some(self.changing().ok_or(Wr::E(EROFS))?) } else { None };
             let of = flags & !(0o20000000 | 0o200000 | O_CREAT | O_EXCL | O_TRUNC);
             let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).map_err(Wr::E)?;
-            match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: (cx.fsuid, cx.fsgid) }) {
+            match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: By::new(cx) }) {
                 Some(slot) => Ok(slot as i64),
                 None => { self.fs.release(Ino(ino), fh); Err(Wr::E(Errno(24))) }
             }
@@ -584,7 +584,7 @@ impl Serve {
                 Some(h) => h,
                 None => self.fs.open(e.ino, flags as u32 & !(O_CREAT as u32 | O_EXCL as u32), cx)?,
             };
-            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino.0), by: (cx.fsuid, cx.fsgid) };
+            let f = OFile { ino: e.ino.0, dir: false, pos: 0, path: full.to_vec(), fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(e.ino.0), by: By::new(cx) };
             match self.add_file(f) {
                 Some(slot) => Ok(Some(slot as i64)),
                 None => { self.fs.release(e.ino, fh); Err(Wr::E(Errno(24))) }

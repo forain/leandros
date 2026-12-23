@@ -67,6 +67,8 @@ pub trait Host: Sync {
     fn now_ns(&self) -> u64;
     /// mntiso-strict: a symlink met in a namespace-resolved call is answered `VFS_ELINKRACE`.
     fn strict_links(&self) -> bool;
+    /// Has task `pid` the capability `cap` in the user namespace `userns`?
+    fn capable_in(&self, _pid: u32, _userns: u32, _cap: u32) -> bool { false }
     /// Park (walked path, continuation) for the VFS to re-dispatch on.
     fn redirect(&self, walked: &[u8], to: &[u8]);
     /// A symbolic link in directory `dir` of the path `full` (host paths) has the target `rest`, with the rest of the path
@@ -281,8 +283,23 @@ impl Files {
 }
 
 struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32,
-    /// Who opened it: fsuid and fsgid.
-    by: (u32, u32) }
+    by: By }
+
+/// Who opened a file (Linux `f_cred`): fsuid, fsgid and the user namespace, whose id is not given out again while the file is open.
+struct By { uid: u32, gid: u32, ns: u32,
+    #[cfg(feature = "kstore")] held: bool }
+impl By {
+    #[cfg(not(feature = "kstore"))]
+    fn new(cx: &Cx) -> By { By { uid: cx.fsuid, gid: cx.fsgid, ns: cx.userns } }
+    #[cfg(feature = "kstore")]
+    fn new(cx: &Cx) -> By {
+        let held = cx.userns != 0 && sched::ns::hold_checked(0, cx.userns as sched::ns::NsId);
+        // (One that is gone already: only the host's capabilities count.)
+        By { uid: cx.fsuid, gid: cx.fsgid, ns: if held { cx.userns } else { 0 }, held }
+    }
+}
+#[cfg(feature = "kstore")]
+impl Drop for By { fn drop(&mut self) { if self.held { sched::ns::put_raw(self.ns as sched::ns::NsId); } } }
 
 /// Cache statistics (`/proc`-style counters for the perf notes).
 #[derive(Default)]
@@ -1205,7 +1222,7 @@ impl Serve {
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
         let of = (flags & 3) as u64;
         let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
-        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: (cx.fsuid, cx.fsgid) }) {
+        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: By::new(cx) }) {
             Some(slot) => Some(slot as u64),
             None => { self.fs.release(Ino(ino), fh); None }
         }
@@ -2043,7 +2060,7 @@ impl Serve {
             if canon_path == b"/" { if p.is_empty() { p.push(b'/'); } } else { p.extend_from_slice(canon_path); }
             p
         } else { full.to_vec() };
-        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(node.ino), by: { let cx = lc.cx(); (cx.fsuid, cx.fsgid) } };
+        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(node.ino), by: By::new(lc.cx()) };
        
        
         match self.add_file(f) {

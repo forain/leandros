@@ -19342,6 +19342,10 @@ fn handle_link(pid: u32, old_ptr: usize, new_ptr: usize, src: usize, bare: u64, 
     let (otmp, ntmp) = (tmpfs_path(oraw), tmpfs_path(nraw));
     match (otmp, ntmp) {
         (Some(old), Some(new)) => {
+            // The descriptor's file is on a mounted file system; its name leads here by now.
+            if held.is_some() { return err_reply(-2); }
+            // By the number alone: nobody noted who opened a file here, so the capability is needed (Linux before 6.10).
+            if pool.is_some() && bare != 0 && !sched::caps::host_capable_of(pid, xattr::CAP_DAC_READ_SEARCH) { return err_reply(-2); }
             if new.len() > MAX_TMP_PATH - 1 { return err_reply(-36); } // ENAMETOOLONG
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
@@ -20481,8 +20485,9 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
 
 fn handle_fsetxattr(pid: u32, fd: usize, name_ptr: usize,
                     val_ptr: usize, size: usize, flags: u32, h: Held) -> Message {
-    let Some(FdEntry { kind, .. }) = entry_copy(pid, fd, h) else { return err_reply(-9) };
-    match kind {
+    let Some(ent) = entry_copy(pid, fd, h) else { return err_reply(-9) };
+    if desc_mnt_ro(&ent) { return err_reply(-30); }
+    match ent.kind {
         VnodeKind::TmpFile { idx, .. } => {
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
@@ -20537,8 +20542,9 @@ fn handle_flistxattr(pid: u32, fd: usize, list_ptr: usize, size: usize) -> Messa
 }
 
 fn handle_fremovexattr(pid: u32, fd: usize, name_ptr: usize, h: Held) -> Message {
-    let Some(FdEntry { kind, .. }) = entry_copy(pid, fd, h) else { return err_reply(-9) };
-    match kind {
+    let Some(ent) = entry_copy(pid, fd, h) else { return err_reply(-9) };
+    if desc_mnt_ro(&ent) { return err_reply(-30); }
+    match ent.kind {
         VnodeKind::TmpFile { idx, .. } => {
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
@@ -21972,6 +21978,7 @@ impl fscore::serve::Host for FscoreHost {
     }
     fn now_ns(&self) -> u64 { sched::monotonic_ns() }
     fn strict_links(&self) -> bool { sched::strict_links() }
+    fn capable_in(&self, pid: u32, userns: u32, cap: u32) -> bool { sched::caps::ns_capable_in_of(pid, userns as sched::ns::NsId, cap) }
     // (Another namespace resolves the links before the file system sees the path.)
     fn links_may_cross(&self) -> bool { mnt::ns0::any() && sched::current_mntns() == 0 }
     fn links_checked(&self) -> bool { own_flags() & 6 != 0 }
