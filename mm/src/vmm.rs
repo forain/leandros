@@ -1415,6 +1415,12 @@ impl AddressSpace {
         if !lazy_tab.try_prepare(0, pages) { release_all(); return note_fail(FAIL_NO_HEAP); }
         for i in 0..pages { lazy_tab[i] = frames[i]; }
 
+        if flags.contains(PageFlags::EXECUTE) {
+            // The object's bytes were written through the data side.
+            for &phys in frames { crate::pagecache::clean_for_exec(phys, 0, PAGE_SIZE); }
+            crate::pagecache::invalidate_icache();
+        }
+
         // Install a PTE for each frame. On failure, roll back the PTEs already
         // installed, then release every pin.
         for i in 0..pages {
@@ -2277,10 +2283,8 @@ impl AddressSpace {
 
         #[cfg(target_arch = "aarch64")]
         if region.flags.contains(PageFlags::EXECUTE) {
-            unsafe {
-                core::arch::asm!("ic iallu");
-                core::arch::asm!("isb");
-            }
+            // Every CPU: a sibling thread, or this one after a migration, runs the page too.
+            unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); }
         }
 
         Fault::Handled
@@ -3559,6 +3563,8 @@ impl AddressSpace {
     /// fork sibling is unshared first, or the sibling would see the write.
     pub fn write_user_buf(&mut self, user_va: usize, src: &[u8]) -> bool {
         let mut offset = 0;
+        // Code written by the kernel (the signal return stub, a debugger's store): seen by instruction fetch too.
+        let mut exec = false;
         while offset < src.len() {
             let va = user_va + offset;
             // A never-touched anonymous page (demand-zero .bss, heap, stack)
@@ -3593,8 +3599,13 @@ impl AddressSpace {
                 let dest_ptr = crate::phys_to_virt(phys) as *mut u8;
                 core::ptr::copy_nonoverlapping(src.as_ptr().add(offset), dest_ptr, chunk);
             }
+            if self.find(va).is_some_and(|r| r.flags.contains(PageFlags::EXECUTE)) {
+                crate::pagecache::clean_for_exec(phys, 0, chunk);
+                exec = true;
+            }
             offset += chunk;
         }
+        if exec { crate::pagecache::invalidate_icache(); }
         true
     }
 
@@ -3641,6 +3652,29 @@ impl AddressSpace {
             r.start < end && r.end > addr && r.map_flags & MAP_NOEXEC_MOUNT != 0)
     }
 
+    /// The VMAs inside `[addr, end)` that are not executable yet are about to become so: make the bytes of their
+    /// resident pages visible to instruction fetch, before any executable PTE exists. The kernel wrote them through the
+    /// data side (the copy of a tmpfs file, a page read from a file, a copied-on-write page), and only mappings that
+    /// are executable from the start were synced then. Linux does it in `set_pte` for a page not known to be clean.
+    /// Pages that fault in later are synced by the fault path. AArch64 only.
+    fn sync_new_exec(&self, addr: usize, end: usize) {
+        if !cfg!(target_arch = "aarch64") { return; }
+        let mut any = false;
+        for r in self.regions.iter().flatten() {
+            if r.start < addr || r.end > end || r.flags.contains(PageFlags::EXECUTE) || r.file_cap == usize::MAX { continue; }
+            if r.lazy {
+                for (_, phys) in r.lazy_pages.present() {
+                    crate::pagecache::clean_for_exec(phys, 0, PAGE_SIZE);
+                    any = true;
+                }
+            } else if r.phys != 0 {
+                crate::pagecache::clean_for_exec(r.phys, 0, r.end - r.start);
+                any = true;
+            }
+        }
+        if any { crate::pagecache::invalidate_icache(); }
+    }
+
     /// Change protection flags on `[addr, addr+len)`.
     ///
     /// Translates POSIX `prot` flags to `PageFlags` and remaps every already-
@@ -3676,6 +3710,8 @@ impl AddressSpace {
         let mut new_flags = PageFlags::PRESENT | PageFlags::USER;
         if prot & PROT_WRITE != 0 { new_flags |= PageFlags::WRITABLE; }
         if prot & PROT_EXEC  != 0 { new_flags |= PageFlags::EXECUTE; }
+
+        if prot & PROT_EXEC != 0 { self.sync_new_exec(addr, end); }
 
         let mut changed = false;
         for slot in self.regions.iter_mut() {

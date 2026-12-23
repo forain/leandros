@@ -331,8 +331,15 @@ fn note_gone(p: &Page, fe: &mut FileEnt) {
 
 /// Make the bytes of a frame that changed in place visible to instruction
 /// fetch (AArch64; x86 keeps the I-cache coherent).
+pub(crate) fn sync_icache(phys: usize, off: usize, len: usize) {
+    clean_for_exec(phys, off, len);
+    invalidate_icache();
+}
+
+/// First half of [`sync_icache`]: write the bytes back to where instruction fetch reads. After the last frame of a
+/// batch, [`invalidate_icache`] once, before the first executable PTE of any of them.
 #[allow(unused_variables)]
-fn sync_icache(phys: usize, off: usize, len: usize) {
+pub(crate) fn clean_for_exec(phys: usize, off: usize, len: usize) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let base = crate::phys_to_virt(phys) + off;
@@ -341,8 +348,13 @@ fn sync_icache(phys: usize, off: usize, len: usize) {
             core::arch::asm!("dc cvau, {}", in(reg) line);
             line += 64;
         }
-        core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb");
     }
+}
+
+/// Drop the instruction caches of every CPU, once the cleans before it are done.
+pub(crate) fn invalidate_icache() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb"); }
 }
 
 /// Clean a freshly filled frame to the point of coherency, so a later
