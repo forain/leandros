@@ -8,7 +8,8 @@
 //! [`TunBackend`] hook table the net server registers (`tunbe`), mirroring
 //! `drivers::netdev::set_link_hook`. With no backend TUNSETIFF is ENODEV.
 //!
-//! Locks: `OPENS` is a leaf. Backend hooks run with it released. `deliver`
+//! Locks: `OPENS` and `PERSIST` are leaves. `ATTACH` (sleeping) is held around
+//! one whole TUNSETIFF. Backend hooks run with the leaves released. `deliver`
 //! is called by the net daemon after the stack lock is dropped.
 
 use alloc::collections::VecDeque;
@@ -65,10 +66,28 @@ struct TOpen {
 
 static OPENS: Mutex<Vec<TOpen>> = Mutex::new(Vec::new());
 
-/// A persistent interface with no fd: keeps its netns alive and remembers
-/// who may re-attach it.
-struct Persist { ns: sched::ns::NsRef, name: [u8; 16], tap: bool, owner: u32, group: u32 }
+/// A persistent interface with no fd: remembers who may re-attach it. It does
+/// not keep its namespace alive; [`ns_gone`] drops it with the namespace.
+#[derive(Clone, Copy)]
+struct Persist { ns: u16, name: [u8; 16], tap: bool, owner: u32, group: u32 }
 static PERSIST: Mutex<Vec<Persist>> = Mutex::new(Vec::new());
+/// One TUNSETIFF at a time, from finding the interface to storing the
+/// attachment (Linux holds the rtnl lock around tun_set_iff).
+static ATTACH: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
+/// Namespace `ns` died and its interfaces are being removed.
+pub(crate) fn ns_gone(ns: u16) {
+    let old = {
+        let mut p = PERSIST.lock();
+        if p.iter().any(|x| x.ns == ns) { p.retain(|x| x.ns != ns); }
+        // An empty list gives its memory back, outside the lock.
+        if p.is_empty() { core::mem::take(&mut *p) } else { Vec::new() }
+    };
+    drop(old);
+}
+
+/// Remember a persistent interface that has no fd (now or again).
+fn persist_put(e: Persist) { PERSIST.lock().push(e); }
 
 fn wake_tag(open_id: u32) -> u64 { sched::poll_tag(sched::poll_class::NETCTL, open_id) }
 fn wake(mask: u64) {
@@ -136,10 +155,13 @@ fn handle_msg(msg: &Message, _caller: u32, _port: u32) -> Message {
             };
             if let Some(t) = t {
                 if let Some(a) = t.att {
-                    if let Some(b) = backend() { (b.detach)(open_id, a.persist); }
+                    // Listed before the interface is free, so that whoever
+                    // finds it free also finds its owner. `t.ns` keeps the
+                    // namespace until both are done.
                     if a.persist {
-                        PERSIST.lock().push(Persist { ns: t.ns, name: a.name, tap: a.tap, owner: a.owner, group: a.group });
+                        persist_put(Persist { ns: t.ns.id(), name: a.name, tap: a.tap, owner: a.owner, group: a.group });
                     }
+                    if let Some(b) = backend() { (b.detach)(open_id, a.persist); }
                 }
             }
             reply(0)
@@ -293,6 +315,7 @@ fn do_ioctl(cmd: u32, ptr: usize, open_id: u32) -> Result<i64, i32> {
             if (flags & IFF_TUN != 0) == (flags & IFF_TAP != 0) { return Err(22); }
             if flags & !(IFF_TUN | IFF_TAP | IFF_NO_PI) != 0 { return Err(22); } // VNET_HDR, MULTI_QUEUE, ...
             let tap = flags & IFF_TAP != 0;
+            let one = ATTACH.lock();
             if OPENS.lock().iter().any(|x| x.id == open_id && x.att.is_some()) { return Err(16); }
             let b = backend().ok_or(19)?; // ENODEV
             let mut name = [0u8; 16];
@@ -301,26 +324,41 @@ fn do_ioctl(cmd: u32, ptr: usize, open_id: u32) -> Result<i64, i32> {
             if name[..n].iter().any(|&c| c == b'/' || c == b' ') { return Err(22); }
             // CAP_NET_ADMIN over the netns owner's user namespace.
             let capable = sched::caps::ns_capable_in(sched::ns::owner_userns(1, ons), CAP_NET_ADMIN);
-            // Re-attach of a persistent interface by exact name.
-            let (mut owner, mut group, mut persist) = (u32::MAX, u32::MAX, false);
-            let pidx = if n > 0 && !name[..n].windows(2).any(|w| w == b"%d") {
-                PERSIST.lock().iter().position(|p| p.ns.id() == ons && p.name[..nlen(&p.name)] == name[..n])
+            // What a dead namespace left under this number is not ours.
+            crate::vif::claim(ons);
+            // Re-attach of a persistent interface by exact name: its entry is
+            // checked and taken out in one hold, and goes back if that fails.
+            let euid = sched::current_euid();
+            let taken = if n > 0 && !name[..n].windows(2).any(|w| w == b"%d") {
+                let mut p = PERSIST.lock();
+                match p.iter().position(|p| p.ns == ons && p.name[..nlen(&p.name)] == name[..n]) {
+                    Some(i) if p[i].tap != tap => return Err(22),
+                    Some(i) if !capable && p[i].owner != euid => return Err(1),
+                    Some(i) => Some(p.swap_remove(i)),
+                    None => None,
+                }
             } else { None };
-            if let Some(i) = pidx {
-                let (pt, po, pg) = { let p = PERSIST.lock(); (p[i].tap, p[i].owner, p[i].group) };
-                if pt != tap { return Err(22); }
-                let euid = sched::current_euid();
-                if !capable && po != euid { return Err(1); }
-                owner = po; group = pg; persist = true;
-            } else if !capable { return Err(1); }
-            let (_idx, fin) = (b.attach)(ons, &name, tap, open_id)?;
+            if taken.is_none() && !capable { return Err(1); }
+            let (owner, group) = taken.map_or((u32::MAX, u32::MAX), |t| (t.owner, t.group));
+            let persist = taken.is_some();
+            let fin = match (b.attach)(ons, &name, tap, open_id) {
+                Ok((_idx, fin)) => fin,
+                Err(e) => { if let Some(t) = taken { persist_put(t); } return Err(e); }
+            };
             crate::nlsock::poll_notify(); // NEWLINK before TUNSETIFF returns
-            if let Some(i) = pidx { PERSIST.lock().remove(i); }
-            {
+            let there = {
                 let mut o = OPENS.lock();
-                let Some(t) = o.iter_mut().find(|x| x.id == open_id) else { drop(o); (b.detach)(open_id, false); return Err(9) };
-                t.att = Some(Attached { tap, pi: flags & IFF_NO_PI == 0, name: fin, persist, owner, group });
+                match o.iter_mut().find(|x| x.id == open_id) {
+                    Some(t) => { t.att = Some(Attached { tap, pi: flags & IFF_NO_PI == 0, name: fin, persist, owner, group }); true }
+                    None => false,
+                }
+            };
+            if !there {
+                if let Some(t) = taken { persist_put(t); }
+                (b.detach)(open_id, persist);
+                return Err(9);
             }
+            drop(one);
             let mut out = ifr;
             out[..16].copy_from_slice(&fin);
             if !sched::uaccess::write_user(ptr, out) { return Err(14); }
