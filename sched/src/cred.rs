@@ -135,7 +135,7 @@ pub fn kill_pgrp_checked(pgid: Pid, sig: u32, info: task::SigInfo) -> isize {
         let rq = RUN_QUEUE.lock();
         let c = match caller(&rq) { Some(c) => c, None => return ESRCH };
         sn = c.pidns;
-        for i in rq.live_slots() {
+        for i in rq.pgrp_slots(pgid) {
             if let Some(t) = rq.get(i) {
                 if t.pgid != pgid || t.pid != t.tgid || crate::reaped_zombie(t) { continue; }
                 if !crate::pidns::is_ancestor_or_eq(c.pidns, t.pidns.id()) { continue; }
@@ -239,7 +239,7 @@ pub fn set_pgid_checked(pid_raw: i32, pgid_raw: i32) -> isize {
     if t_sid == t_tgid { return EPERM; } // a session leader cannot move
     if pgid != pid {
         let mut ok = false;
-        for i in rq.live_slots() {
+        for i in rq.pgrp_slots(pgid) {
             if let Some(t) = rq.get(i) {
                 if t.pgid == pgid && t.sid == c.sid { ok = true; break; }
             }
@@ -252,10 +252,11 @@ pub fn set_pgid_checked(pid_raw: i32, pgid_raw: i32) -> isize {
         if !ok { ok = crate::exit_logged_pgid(pgid, c.sid); }
         if !ok { return EPERM; }
     }
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(t_tgid) {
         if let Some(t) = rq.get_mut(i) {
             if t.tgid == t_tgid { t.pgid = pgid; }
         }
+        rq.relink(i);
     }
     0
 }

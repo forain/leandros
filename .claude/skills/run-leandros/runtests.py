@@ -1012,6 +1012,8 @@ SUITES = {
     "taskmax": ["/bin/taskmaxtest"],
     # task-table grow failing half-way: rollback, EAGAIN, then growth again (cmdline tasktab.failgrow=100, set below).
     "tasktabinj": ["/bin/taskmaxtest tasktabinj"],
+    # fork, exit and wait must not get slower with the number of processes: medians at 1000 and ~16000 sleepers.
+    "forkscale": ["/bin/taskmaxtest forkscale"],
     # lane pidwrap: kernel.pid_max sysctl, pid wrap to 300, no live pid/pgid/sid reuse, EAGAIN when full, clone3 set_tid.
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
@@ -2253,7 +2255,7 @@ def main(argv, _claimed=False):
         os.environ["LEANDROS_KVMQEMU_CASE"] = "mig"  # kvmqemutest.py: skip the boot cases, run the migrate case only
     if "kvmqemuv2" in suites:
         os.environ["LEANDROS_GIC"] = "2"  # kvmqemutest.py: GICv2 outer machine, nested gic-version=2
-    if "taskmax" in suites:
+    if "taskmax" in suites or "forkscale" in suites:
         os.environ.setdefault("LEANDROS_QEMU_MEM", "16G")  # 5000 threads + 3000 processes at once (a forked process costs ~2.5 MiB here; 8G ran out)
     if small:
         os.environ.setdefault("LEANDROS_QEMU_MEM", SMALL_RAM[small[0]])  # small on purpose; one suite here, see the split above
