@@ -2650,11 +2650,18 @@ fn xfer_drop(x: XferFd) {
 /// `dst`'s table, close-on-exec — an SCM_RIGHTS transfer without the socket,
 /// so sockets and VFS descriptors alike keep sharing their open description.
 /// EBADF for a descriptor that cannot be transferred.
-pub fn dup_fd_across(src: u32, fd: usize, dst: u32) -> isize {
-    let Some(x) = xfer_export(src, fd) else { return -9 };
+///
+/// `still` is asked when the reference is taken and before `dst` gets it. None: it said no, and nothing was done.
+pub fn dup_fd_across(src: u32, fd: usize, dst: u32, still: impl Fn() -> bool) -> Option<isize> {
+    let x = xfer_export(src, fd);
+    if !still() {
+        if let Some(x) = x { xfer_drop(x); }
+        return None;
+    }
+    let Some(x) = x else { return Some(-9) };
     let r = xfer_import(dst, x.clone(), true);
     if r < 0 { xfer_drop(x); }
-    r
+    Some(r)
 }
 
 /// A second in-flight reference to what `x` names, for a MSG_PEEK that

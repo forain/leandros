@@ -6216,12 +6216,12 @@ fn sys_getppid() -> isize {
 // ── Thread primitives (futex, TID address, TLS base) ──────────────────────────
 
 /// get_robust_list(2): the robust-list head of thread `tid` (0 = self).
-/// Another thread's only within the caller's group, or for root (Linux
-/// asks ptrace_may_access).
+/// Another process's: as Linux, `ptrace_may_access`.
 fn sys_get_robust_list(tid: usize, head_ptr: usize, len_ptr: usize) -> isize {
     let Ok(tid) = sched::pidns::from_cur(tid as u32) else { return -3 };
-    if tid != 0 && sched::tgid_of(tid) != sched::current_tgid() && !sched::caps::host_capable(sched::caps::CAP_SYS_PTRACE) {
-        return -1; // EPERM
+    if tid != 0 {
+        let r = sched::cred::ptrace_read_real_check(tid);
+        if r != 0 { return r; }
     }
     let Some(head) = sched::robust::get(tid) else { return -3 }; // ESRCH
     if !sched::uaccess::write_user::<usize>(head_ptr, head)
@@ -10795,7 +10795,6 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
 fn lstat_magic_link(ns: &[u8], statbuf_ptr: usize) -> Option<isize> {
     if let Some((pid, k)) = proc_ns_link(ns) {
         if sched::exists_probe(pid) != 0 { return Some(-2); }
-        if !proc_ns_link_allowed(pid) { return Some(-13); }
         let (u, g) = sched::cred::ids_of(pid).map(|(u, g)| (u[1], g[1])).unwrap_or((0, 0));
         vfs::write_stat_full(statbuf_ptr, 0o120777, 1, 0, 0x7200_0000_0000u64 | ((pid as u64) << 8) | k as u64, u, g);
         return Some(0);
@@ -14902,7 +14901,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     }
     if let Some((pid, k)) = proc_ns_link(path) {
         if sched::exists_probe(pid) != 0 { return -2; }
-        if !proc_ns_link_allowed(pid) { return -13; }
+        if !proc_link_allowed(pid) { return -13; }
         let mut b = [0u8; 48];
         let name = sched::ns::NS_NAMES[k];
         let mut n = name.len();
@@ -14927,7 +14926,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     }
 
     // /proc/<pid>/fd/N → resolve fd N in that process's table via VFS. Another
-    // process needs the ptrace-style check (same euid, or root); a leaderless
+    // process needs the check of every such link; a leaderless
     // group has no table (ENOENT), as on Linux.
     if let Some((pid, rest)) = proc_magic(path, b"fd") {
         let num_str = rest.strip_prefix(b"/").unwrap_or(b"");
@@ -14936,10 +14935,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
         if valid && sched::exists_probe(pid) == 0 {
             if sched::leaderless(pid) { return -2; }
             let tgt = sched::tgid_of(pid);
-            if tgt != sched::current_tgid() {
-                let c = sched::euid_of(current_pid());
-                if !sched::caps::host_capable(sched::caps::CAP_SYS_PTRACE) && c != sched::euid_of(tgt) { return -13; }
-            }
+            if !proc_link_allowed(pid) { return -13; }
             let mut fd = 0usize;
             for &d in num_str { fd = fd * 10 + (d - b'0') as usize; }
             let me = if tgt == sched::current_tgid() { current_pid() } else { tgt };
@@ -15204,14 +15200,6 @@ fn proc_ns_link(p: &[u8]) -> Option<(u32, usize)> {
 fn proc_link_allowed(pid: u32) -> bool {
     // Linux proc_fd_access_allowed: ptrace_may_access(READ_FSCREDS), the one helper every /proc/<pid> gate shares.
     sched::tgid_of(pid) == sched::current_tgid() || vfs_server::proc_ptrace_gate(current_pid() as u32, pid).is_ok()
-}
-
-/// lstat/readlink of `/proc/<pid>/ns/*`: still the old same-euid-or-CAP_SYS_PTRACE rule (nstest's setns cases read the
-/// namespace links of a child that dropped ids from root and is therefore not dumpable). procsyn9 moves it to the gate.
-fn proc_ns_link_allowed(pid: u32) -> bool {
-    let tgt = sched::tgid_of(pid);
-    if tgt == sched::current_tgid() { return true; }
-    sched::caps::host_capable(sched::caps::CAP_SYS_PTRACE) || sched::euid_of(current_pid()) == sched::euid_of(tgt)
 }
 
 /// `proc_link_allowed` for the /proc/<pid>/{root,cwd} links, which are path
@@ -21672,20 +21660,30 @@ fn sys_pidfd_getfd(pidfd: usize, targetfd: usize, flags: usize) -> isize {
     if flags != 0 { return -22; }
     let pid = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
     if sched::process_exit_state(pid).1 { return -3; }
-    let r = sched::cred::ptrace_attach_check(pid);
-    if r != 0 { return r; }
-    // `targetfd` is a descriptor of the target's table. An epoll fd there is
-    // a handle entry naming an instance: give the caller its own handle on
-    // that instance, then a descriptor for it. Sockets and every VFS kind go
-    // as an SCM_RIGHTS transfer (which resolves a socket descriptor itself).
-    let h = vfs::resolve_user_fd(pid, targetfd);
-    if is_epoll_handle(h) {
-        let me = current_pid();
-        let d = epoll_dup_into(h, pid, sched::current_tgid(), true);
-        if d < 0 { return d; }
-        return publish_handle(me, d as usize, 0);
+    // The check and the descriptor must belong to the same image of the target. An execve moves the generation before the new
+    // image runs: both again then (Linux holds exec_update_lock).
+    loop {
+        let seq = sched::exec_seq(pid);
+        let r = sched::cred::ptrace_attach_check(pid);
+        if r != 0 { return r; }
+        let same = || sched::exec_seq(pid) == seq;
+        // `targetfd` is a descriptor of the target's table. An epoll fd there is
+        // a handle entry naming an instance: give the caller its own handle on
+        // that instance, then a descriptor for it. Sockets and every VFS kind go
+        // as an SCM_RIGHTS transfer (which resolves a socket descriptor itself).
+        let h = vfs::resolve_user_fd(pid, targetfd);
+        if is_epoll_handle(h) {
+            let me = current_pid();
+            let d = epoll_dup_into(h, pid, sched::current_tgid(), true);
+            if !same() {
+                if d >= 0 { close_handle(me, d as usize); }
+                continue;
+            }
+            if d < 0 { return d; }
+            return publish_handle(me, d as usize, 0);
+        }
+        if let Some(r) = net_server::dup_fd_across(pid, targetfd, sched::current_tgid(), same) { return r; }
     }
-    net_server::dup_fd_across(pid, targetfd, sched::current_tgid())
 }
 
 /// sys_setitimer(which, new_ptr, old_ptr) — set an interval timer:

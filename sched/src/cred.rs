@@ -41,6 +41,7 @@ fn caller(rq: &runqueue::RunQueue) -> Option<Caller> {
 const CAP_KILL: u32 = 5;
 const CAP_SYS_PTRACE: u32 = 19;
 const CAP_SYS_NICE: u32 = 23;
+const CAP_SYS_RESOURCE: u32 = 24;
 
 /// Linux `ns_capable(target->cred->user_ns, cap)` for the caller snapshot: host root, or the cap
 /// in the caller's own namespace when it is the TARGET's namespace or an ancestor of it (or the
@@ -391,7 +392,7 @@ pub fn sched_affinity_of(pid: Pid) -> Result<u64, isize> {
 
 /// prlimit64(2) / getrlimit / setrlimit. `pid` 0 = the caller. Reading
 /// another process needs the same real/effective/saved uid AND gid as ours
-/// (Linux `check_prlimit_permission`), or root. A new limit with cur > max
+/// (Linux `check_prlimit_permission`), or CAP_SYS_RESOURCE in its user namespace. A new limit with cur > max
 /// is EINVAL; raising a hard limit is root-only (CAP_SYS_RESOURCE).
 /// Returns the old limit (or the error) — the old value is valid on success.
 pub fn prlimit(pid: Pid, res: usize, new: Option<[u64; 2]>) -> Result<[u64; 2], isize> {
@@ -406,7 +407,7 @@ pub fn prlimit(pid: Pid, res: usize, new: Option<[u64; 2]>) -> Result<[u64; 2], 
     let tgid = if pid == 0 { c.tgid } else {
         match rq.find_pid(pid) {
             Some(t) => {
-                if t.tgid != c.tgid && !cap_over(&c, t, CAP_SYS_PTRACE)
+                if t.tgid != c.tgid && !cap_over(&c, t, CAP_SYS_RESOURCE)
                     && !(c.uid == t.uid && c.uid == t.euid && c.uid == t.suid
                          && c.gid == t.gid && c.gid == t.egid && c.gid == t.sgid) {
                     return Err(EPERM);
@@ -419,7 +420,7 @@ pub fn prlimit(pid: Pid, res: usize, new: Option<[u64; 2]>) -> Result<[u64; 2], 
     let l = match rq.find_pid_mut(tgid) { Some(l) => l, None => return Err(ESRCH) };
     let old = l.rlimits[res];
     if let Some(nl) = new {
-        if nl[1] > old[1] && !host_cap(&c, 24) { return Err(EPERM); }
+        if nl[1] > old[1] && !host_cap(&c, CAP_SYS_RESOURCE) { return Err(EPERM); }
         l.rlimits[res] = nl;
         if res == task::RLIMIT_CPU && nl[0] != task::RLIM_INFINITY {
             super::CPU_RLIMIT_SET.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -491,15 +492,10 @@ pub fn ipc_send_check(owner: Pid) -> isize {
     let rq = RUN_QUEUE.lock();
     let c = match rq.find_pid(current_pid()) { Some(t) => t, None => return EPERM };
     let t = match rq.find_pid(owner) { Some(t) => t, None => return EPERM };
-    if t.tgid == c.tgid { return 0; }
-    if crate::caps::capable_snap(c.userns.id(), c.euid, c.caps[0], t.userns.id(), CAP_SYS_PTRACE) { return 0; }
-    let u = c.euid;
-    let g = c.egid;
-    if t.uid == u && t.euid == u && t.suid == u && t.gid == g && t.egid == g && t.sgid == g {
-        0
-    } else {
-        EPERM
-    }
+    let ids_ok = t.uid == c.euid && t.euid == c.euid && t.suid == c.euid
+              && t.gid == c.egid && t.egid == c.egid && t.sgid == c.egid;
+    // Not the dumpable flag: nothing of the target's memory is read.
+    if t.tgid == c.tgid || ptrace_cap(c, t.userns.id()) || (ids_ok && caps_within(c.caps[0], c, t)) { 0 } else { EPERM }
 }
 
 /// Linux `ns_capable(ns, CAP_SYS_PTRACE)` for the caller `c`: host root, or the cap over `ns`.
@@ -515,47 +511,71 @@ fn ptrace_gate(rq: &runqueue::RunQueue, c: &task::Task, t: &task::Task, ids_ok: 
     leader.dumpable || ptrace_cap(c, leader.mm_userns.id())
 }
 
-/// Linux `__ptrace_may_access(target, PTRACE_MODE_ATTACH_REALCREDS)`, the
-/// check pidfd_getfd(2) applies: the caller's own thread group always; else
-/// the caller's REAL uid must be the target's real, effective and saved uid,
-/// its real gid the target's real, effective and saved gid, and the target
-/// must be dumpable (it has not changed ids or exec'd a set-ID image since its
-/// last ordinary exec). Root (CAP_SYS_PTRACE) passes both. 0 = allowed, else
-/// -EPERM, or -ESRCH for a target that is gone.
-///
-/// The old rule ("same real uid") let a user take descriptors out of a
-/// set-user-ID program it started (real uid = the user, effective = root).
-pub fn ptrace_attach_check(target: Pid) -> isize {
-    let rq = RUN_QUEUE.lock();
-    let c = match rq.find_pid(current_pid()) { Some(t) => t, None => return ESRCH };
-    let t = match rq.find_pid(target) { Some(t) => t, None => return ESRCH };
-    if t.tgid == c.tgid { return 0; }
-    let (u, g) = (c.uid, c.gid);
-    let ids_ok = t.uid == u && t.euid == u && t.suid == u
-              && t.gid == g && t.egid == g && t.sgid == g;
-    if ptrace_gate(&rq, c, t, ids_ok) { 0 } else { EPERM }
+/// The capability rule (Linux `cap_ptrace_access_check`): who looks into `t` gets at everything `t` may do. So `c` is in the
+/// same user namespace and `t`'s permitted capabilities are among `caps`, or it has CAP_SYS_PTRACE in `t`'s user namespace.
+/// Equal ids are not enough: a process inside a namespace has the ids of its user outside.
+fn caps_within(caps: u64, c: &task::Task, t: &task::Task) -> bool {
+    (c.userns.id() == t.userns.id() && t.caps[1] & !caps == 0) || ptrace_cap(c, t.userns.id())
 }
 
-/// Linux `ptrace_may_access(target, PTRACE_MODE_ATTACH_FSCREDS)` (what `lock_trace`, i.e. /proc/<pid>/syscall, asks). Same id and
-/// dumpability rule as the READ mode; the kernel has no Yama, so the two modes differ only in name. 0 = allowed, -EACCES, -ESRCH.
-pub fn ptrace_attach_fscreds_check(caller_pid: Pid, target: Pid) -> isize { ptrace_read_check(caller_pid, target) }
+/// How a process looks into another one (Linux PTRACE_MODE_*). READ and ATTACH differ for Yama only, which is not here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PtraceMode {
+    /// Files of /proc: the filesystem ids and the effective capabilities.
+    ReadFs, AttachFs,
+    /// System calls: the real ids and the permitted capabilities.
+    ReadReal, AttachReal,
+}
+
+/// Linux `__ptrace_may_access`: may `c` look into `t`? The one answer for every way into another process, in the caller's
+/// RUN_QUEUE hold.
+/// - The own thread group: always.
+/// - The caller's uid and gid are the target's real, effective AND saved ones (a set-user-ID program that the caller started
+///   has only the real one), or the caller has CAP_SYS_PTRACE in the target's user namespace.
+/// - The target is dumpable: it hasn't changed ids or executed a set-ID or unreadable image since its last ordinary exec.
+///   Or the caller has CAP_SYS_PTRACE in the user namespace the image belongs to.
+/// - `caps_within`.
+pub(crate) fn may_access(rq: &runqueue::RunQueue, c: &task::Task, t: &task::Task, mode: PtraceMode) -> bool {
+    if t.tgid == c.tgid { return true; }
+    let (u, g, caps) = match mode {
+        PtraceMode::ReadFs | PtraceMode::AttachFs => (c.fsuid, c.fsgid, c.caps[0]),
+        PtraceMode::ReadReal | PtraceMode::AttachReal => (c.uid, c.gid, c.caps[1]),
+    };
+    let ids_ok = t.uid == u && t.euid == u && t.suid == u && t.gid == g && t.egid == g && t.sgid == g;
+    ptrace_gate(rq, c, t, ids_ok) && caps_within(caps, c, t)
+}
+
+/// Linux `ptrace_may_access`: may `caller` look into `target` (both thread ids)? 0, -EPERM, or -ESRCH for a target that is gone.
+pub fn ptrace_may_access(caller: Pid, target: Pid, mode: PtraceMode) -> isize {
+    let rq = RUN_QUEUE.lock();
+    let c = match rq.find_pid(caller) { Some(t) => t, None => return ESRCH };
+    let t = match rq.find_pid(target) { Some(t) => t, None => return ESRCH };
+    if may_access(&rq, c, t, mode) { 0 } else { EPERM }
+}
+
+/// [`ptrace_may_access`] of the calling thread for a system call that takes something out of `target` (pidfd_getfd).
+pub fn ptrace_attach_check(target: Pid) -> isize { ptrace_may_access(current_pid(), target, PtraceMode::AttachReal) }
+
+/// The same for a system call that only looks (setns with a pidfd, get_robust_list).
+pub fn ptrace_read_real_check(target: Pid) -> isize { ptrace_may_access(current_pid(), target, PtraceMode::ReadReal) }
+
+/// [`ptrace_may_access`] for a file of /proc/<target>: 0, -EACCES or -ESRCH.
+pub fn ptrace_read_check(caller: Pid, target: Pid) -> isize { proc_answer(ptrace_may_access(caller, target, PtraceMode::ReadFs)) }
+
+/// The same for what `lock_trace` guards on Linux, /proc/<pid>/syscall.
+pub fn ptrace_attach_fscreds_check(caller: Pid, target: Pid) -> isize { proc_answer(ptrace_may_access(caller, target, PtraceMode::AttachFs)) }
+
+fn proc_answer(r: isize) -> isize { if r == EPERM { EACCES } else { r } }
+
+/// May someone with the filesystem user id `fsuid`, in the process of thread `who`, write a file of /proc/<target> that its
+/// owner may write (mode 0644)? The owner is the one that stat shows, so root for a target that isn't dumpable. The own process
+/// always may. Without the capability to override, which the caller looks at.
+pub fn proc_owner_may_write(who: Pid, fsuid: u32, target: Pid) -> bool {
+    crate::tgid_of(who) == crate::tgid_of(target) || proc_dump_owner(target).0 == fsuid
+}
 
 /// True when the calling thread is privileged (euid 0) — the gate for the
 /// Leandros-private debug/bring-up syscalls (SYS_SPAWN, SYS_DBG_SERIAL_WRITE).
 pub fn current_is_root() -> bool {
     RUN_QUEUE.lock().find_pid(current_pid()).map(|t| t.euid == 0 && t.userns.id() == 0).unwrap_or(false)
-}
-
-/// Linux `ptrace_may_access(target, PTRACE_MODE_READ_FSCREDS)`, the gate on opening another
-/// task's /proc/<pid>/ns/*: own thread group; CAP_SYS_PTRACE in the target's user namespace;
-/// else the caller's fsuid/fsgid must equal the target's real, effective and saved ids and the
-/// target must be dumpable. 0 = allowed, -EACCES denied, -ESRCH target gone.
-pub fn ptrace_read_check(caller_pid: Pid, target: Pid) -> isize {
-    let rq = RUN_QUEUE.lock();
-    let c = match rq.find_pid(caller_pid) { Some(t) => t, None => return ESRCH };
-    let t = match rq.find_pid(target) { Some(t) => t, None => return ESRCH };
-    if t.tgid == c.tgid { return 0; }
-    let (u, g) = (c.fsuid, c.fsgid);
-    let ids_ok = t.uid == u && t.euid == u && t.suid == u && t.gid == g && t.egid == g && t.sgid == g;
-    if ptrace_gate(&rq, c, t, ids_ok) { 0 } else { EACCES }
 }

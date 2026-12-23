@@ -118,7 +118,7 @@ Wait status encoding (`ExitStatus::wait_status`): a normal exit is `(code & 0xff
 - `waitid(P_PIDFD, fd, …)` waits for the named child (`ECHILD` if it is not ours) and answers `EAGAIN` on an `O_NONBLOCK` pidfd instead of blocking.
 - `pidfd_send_signal(fd, sig, info, 0)` is `kill`/`rt_sigqueueinfo` through the pidfd: a zombie accepts and drops it, a reaped process is `ESRCH`.
 - `clone(CLONE_PIDFD)` installs the child's pidfd in the parent after the fork (the child's copy of the table never holds it, as on Linux) and writes it through `parent_tid`; with `CLONE_PARENT_SETTID` or `CLONE_THREAD` it is `EINVAL`. `clone3` stays `ENOSYS`.
-- `pidfd_getfd(fd, targetfd, 0)` duplicates another process's descriptor, close-on-exec: an epoll fd becomes a new epoll handle for the caller on the same instance (`epoll_dup_into`), everything else (sockets, resolved from their `SockAlias` entry, and every VFS kind) goes through the SCM_RIGHTS transfer path (`net_server::dup_fd_across`); the ptrace-attach check is reduced to "same real uid, or root".
+- `pidfd_getfd(fd, targetfd, 0)` duplicates another process's descriptor, close-on-exec: an epoll fd becomes a new epoll handle for the caller on the same instance (`epoll_dup_into`), everything else (sockets, resolved from their `SockAlias` entry, and every VFS kind) goes through the SCM_RIGHTS transfer path (`net_server::dup_fd_across`); it asks the common ptrace access rule ([namespaces.md](namespaces.md#ptrace-and-proc-access-gate)), and again when the target executes a new image meanwhile.
 
 ### Process groups, sessions and orphans
 

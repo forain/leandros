@@ -178,7 +178,7 @@ unsafe fn user_file_cases(c: &Ctx) {
 }
 
 #[repr(C)]
-struct CapHdr { version: u32, pid: i32 }
+pub struct CapHdr { pub version: u32, pub pid: i32 }
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CapData { pub eff: u32, pub perm: u32, pub inh: u32 }

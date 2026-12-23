@@ -783,6 +783,8 @@ pub struct Opener { cr: Cr, fsuid: u32, _own: NsRef, net: NsRef, tns: NsRef, tgi
 impl Opener {
     pub fn euid(&self) -> u32 { self.cr.1 }
     pub fn fsuid(&self) -> u32 { self.fsuid }
+    /// The process the file is about: for [`opener`], who opened it.
+    pub fn target(&self) -> u32 { self.tgid }
     pub fn userns(&self) -> NsId { self.cr.0 }
     pub fn netns(&self) -> NsId { self.net.id() }
     /// `caps::pid_capable_in` with what the task had then.
@@ -1249,7 +1251,7 @@ pub fn setns_pid(tgid: u32, flags: usize, alone: bool, chrooted: bool) -> isize 
     if flags == 0 || flags & !KNOWN != 0 { return -22; }
     // Linux validate_nsset: the right to look into the process, as for its
     // /proc/<pid>/ns files.
-    let r = crate::cred::ptrace_attach_check(tgid);
+    let r = crate::cred::ptrace_read_real_check(tgid);
     if r < 0 { return r; }
     let mut items = alloc::vec::Vec::new();
     {
