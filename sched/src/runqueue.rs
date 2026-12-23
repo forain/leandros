@@ -806,8 +806,10 @@ impl RunQueue {
         let s = &crate::slot::SCHED[idx];
         let mut g = crate::cpuq::lock_slot(idx);
         let was = s.rt.load(Ordering::Relaxed);
-        let queued = g.remove(idx);
         let (rt, rr) = p.slot();
+        // Nothing that the queue knows of has changed: the task keeps its place, or the call would be a way to a better one.
+        if rt == was && (rr != 0) == (s.rr.load(Ordering::Relaxed) != 0) && w.max(1) == s.w_base.load(Ordering::Relaxed) { return; }
+        let queued = g.remove(idx);
         s.rt.store(rt, Ordering::Relaxed);
         s.rr.store(rr, Ordering::Relaxed);
         s.rt_seq.store(0, Ordering::Relaxed);
