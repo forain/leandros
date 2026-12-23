@@ -568,6 +568,17 @@ fn mmap_cap_get(sb: fscore::SbId, ino: u64) -> Option<usize> {
     Some(MMAP_CAP_BASE + i)
 }
 
+/// The registry entries the mappings of open file `file_id` can be under, each with a reference: the file's own and, on a
+/// stacking file system, the real file's (what mmap maps there).
+fn mmap_caps_get(port: u32, file_id: u64) -> [Option<usize>; 2] {
+    let own = fscore::fast::ino_of(port, file_id).and_then(|(sb, ino)| mmap_cap_get(sb, ino));
+    let real = match fscore::fast::real_target(port, file_id, false) {
+        Some(Ok(Some(fscore::stack::RealTarget::Ino { sb, ino, .. }))) => mmap_cap_get(sb, ino),
+        _ => None,
+    };
+    [own, real]
+}
+
 /// Wire the mm crate's file-backed-VMA hooks to the registry above.
 /// Called once from kernel init, before userspace starts.
 pub fn init_exec_file_backing() {
@@ -5354,11 +5365,10 @@ fn ftruncate_on(pid: u32, fd: usize, file: &vfs::FileRef, length: usize) -> isiz
     // kept the frame the page cache had just dropped (a private copy that
     // no longer was the file). Growing leaves nothing to drop: pages past
     // the old end were never resident.
-    let mapped = file.mounted().and_then(|(port, id)| fscore::fast::ino_of(port, id as u64))
-        .and_then(|(sb, ino)| mmap_cap_get(sb, ino));
+    let mapped = file.mounted().map_or([None; 2], |(port, id)| mmap_caps_get(port, id as u64));
     let msg = make_vfs_msg(vfs::VFS_FTRUNCATE, &[fd as u64, length as u64]);
     let r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
-    if let Some(cap) = mapped {
+    for cap in mapped.into_iter().flatten() {
         if r == 0 {
             let from = (length as u64).saturating_add(4095) & !4095;
             sched::zap_backing_all(cap, 0, from, u64::MAX);
@@ -5392,12 +5402,13 @@ fn fallocate_on(pid: u32, fd: usize, file: &vfs::FileRef, mode: usize, offset: u
     // cached page, and a private page that was written stays.
     const KEEP_SIZE: usize = 1;
     const MOVES: usize = 0x08 | 0x20; // COLLAPSE_RANGE, INSERT_RANGE: everything behind the offset
-    let punch_cap = if mode & !KEEP_SIZE != 0 {
-        file.mounted().and_then(|(port, id)| fscore::fast::ino_of(port, id as u64)).and_then(|(sb, ino)| mmap_cap_get(sb, ino))
-    } else { None };
+    let punched = match file.mounted() {
+        Some((port, id)) if mode & !KEEP_SIZE != 0 => mmap_caps_get(port, id as u64),
+        _ => [None; 2],
+    };
     let msg = make_vfs_msg(vfs::VFS_FALLOCATE, &[fd as u64, mode as u64, offset as u64, len as u64]);
     let r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
-    if let Some(cap) = punch_cap {
+    for cap in punched.into_iter().flatten() {
         let from = (offset as u64).saturating_add(4095) & !4095;
         let to = if mode & MOVES != 0 { u64::MAX } else { (offset as u64).saturating_add(len as u64) & !4095 };
         sched::zap_cached_key_all(exec_file_key(cap), from, to);
@@ -6500,28 +6511,17 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
 
 fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     if addr == 0 || len == 0 { return -22; }
-    // PROT_EXEC on a mapping of a file from a noexec mount: EACCES (mmap itself says EPERM).
-    if prot & 4 != 0
-        && with_current_address_space_mut(|as_| as_.range_noexec_mount(addr, len)) == Some(true) {
-        return -13;
-    }
-    if prot & 2 != 0
-        && with_current_address_space_mut(|as_| as_.range_nomaywrite(addr, len)) == Some(true) {
-        return -13; // EACCES
-    }
-    // A split that cannot get a VMA slot (table full / heap exhausted) is ENOMEM,
-    // reported before the protection changes.
     let a0 = addr & !(4096 - 1);
     let e0 = a0.saturating_add((len + 4095) & !4095);
-    if with_current_address_space_mut(|as_| as_.reserve_vma_slots(a0, e0)) == Some(false) { return -12; }
-    let ok = with_current_address_space_mut(|as_| as_.mprotect(addr, len, prot as u32));
-    match ok {
-        Some(true)  =>  0,
-        // A false return is EINVAL unless the slots it needed vanished since the check above (race): ENOMEM.
-        Some(false) if with_current_address_space_mut(|as_| as_.reserve_vma_slots(a0, e0)) == Some(false) => -12,
-        Some(false) => -22, // EINVAL
-        None        => -1,
-    }
+    // One hold for the checks and the change: another thread may put a mapping with other limits there in between.
+    with_current_address_space_mut(|as_| {
+        // PROT_EXEC on a mapping of a file from a noexec mount: EACCES (mmap itself says EPERM).
+        if prot & 4 != 0 && as_.range_noexec_mount(addr, len) { return -13; }
+        if prot & 2 != 0 && as_.range_nomaywrite(addr, len) { return -13; }
+        // A split that cannot get a VMA slot (table full / heap exhausted) is ENOMEM, reported before the protection changes.
+        if !as_.reserve_vma_slots(a0, e0) { return -12; }
+        if as_.mprotect(addr, len, prot as u32) { 0 } else { -22 } // EINVAL
+    }).unwrap_or(-1)
 }
 
 /// `madvise(2)`. MADV_DONTNEED really drops the pages (see
@@ -10283,9 +10283,7 @@ fn vfs_open_resolved(path_ptr: usize, flags: usize, mode: usize) -> isize {
     const O_TRUNC: usize = 0o1000;
     if fd >= 0 && flags & O_TRUNC != 0 {
         if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(pid, fd as usize) {
-            if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
-                .and_then(|(sb, ino)| mmap_cap_get(sb, ino))
-            {
+            for cap in mmap_caps_get(port, file_id as u64).into_iter().flatten() {
                 sched::zap_backing_all(cap, 0, 0, u64::MAX);
                 mmap_file_ref(cap, false);
             }
