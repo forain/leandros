@@ -115,6 +115,11 @@ impl OvlFs {
                 Err(e) if e == ENOENT => w.fs.create(w.root, b"work", NewNode::Dir, 0o700, &mounter)?.ino,
                 Err(e) => return Err(e),
             };
+            // `work` may have ACLs from the directory above it. What is built in it must not get them (Linux
+            // `ovl_workdir_create`).
+            for acl in [&b"posix_acl_default"[..], b"posix_acl_access"] {
+                let _ = w.fs.xattr_remove(workd, XattrNs::System, acl); // usually there is none
+            }
         }
         let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(true), samefs, cx: mounter, st: Mutex::new(St::default()),
             seq: AtomicU64::new(1), mu: Mutex::new(()), inval: Mutex::new(None), inval_sb: Mutex::new(None) });

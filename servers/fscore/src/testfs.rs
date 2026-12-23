@@ -178,6 +178,12 @@ impl InodeOps for RamFs {
             n.attr.mtime_ns = t;
         }
         if sa.mask & sa::MODE != 0 { n.attr.mode = (n.attr.mode & S_IFMT) | (sa.mode & 0o7777); }
+        // A chown drops the set-id bits and the file capabilities itself, after a mode that comes with it, like the real file systems.
+        let chown = sa.mask & (sa::UID | sa::GID) != 0;
+        if chown && !n.attr.is_dir() {
+            n.attr.mode &= if n.attr.mode & 0o2010 == 0o2010 { !0o6000 } else { !0o4000 };
+            n.xattrs.remove(&(ns_idx(XattrNs::Security), b"capability".to_vec()));
+        }
         if sa.mask & sa::UID != 0 { n.attr.uid = sa.uid; }
         if sa.mask & sa::GID != 0 { n.attr.gid = sa.gid; }
         if sa.mask & sa::ATIME != 0 { n.attr.atime_ns = sa.atime_ns; }

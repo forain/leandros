@@ -180,13 +180,14 @@ impl OvlFs {
         };
         let r = (|| -> R<()> {
             if kind == S_IFREG && data && a.size > 0 { self.copy_data(li, rino, e.ino, a.size)?; }
-            self.copy_xattrs(li, rino, e.ino)?;
-            // chown first (it clears the setid bits), then the mode, then the times.
+            // The owner first: a chown takes the set-id bits and the file capabilities away. Then the attributes, the mode, the
+            // times.
             match fs.setattr(e.ino, &SetAttr { mask: sa::UID | sa::GID, uid: a.uid, gid: a.gid, ..SetAttr::default() }, &self.cx) {
                 Ok(_) => {}
                 Err(x) if x == EPERM => {}
                 Err(x) => return Err(x),
             }
+            self.copy_xattrs(li, rino, e.ino)?;
             if kind != S_IFLNK {
                 fs.setattr(e.ino, &SetAttr { mask: sa::MODE, mode: a.mode & 0o7777, ..SetAttr::default() }, &self.cx)?;
             }
@@ -264,6 +265,25 @@ impl OvlFs {
 
     fn dir_empty(&self, ino: u64) -> R<bool> { Ok(self.build_snapshot(ino)?.len() <= 2) }
 
+    /// What a new object in upper directory `pup` gets (Linux `ovl_create_or_link`: `posix_acl_create` with the parent): its
+    /// permission bits, and the ACLs to set on it. `mode` is the caller's (`xattr::pack_create_mode`, with the umask). Asked here
+    /// because the object is made in the workdir: the upper file system sees neither the parent's default ACL nor the umask.
+    fn created(&self, pup: Ino, nn: &NewNode<'_>, mode: u32) -> R<(u32, Vec<(&'static [u8], Vec<u8>)>)> {
+        let mut acls = Vec::new();
+        if matches!(nn, NewNode::Symlink(_)) { return Ok((0o777, acls)); }
+        let mut dacl = Vec::new();
+        match self.ufs().xattr_get(pup, XattrNs::System, b"posix_acl_default", &mut dacl) {
+            Ok(_) => {}
+            Err(e) if e == ENODATA || e == EOPNOTSUPP => dacl.clear(),
+            Err(e) => return Err(e),
+        }
+        let (mode, umask) = xattr::unpack_create_mode(mode as u64);
+        let c = xattr::acl_create(Some(&dacl), mode, umask, matches!(nn, NewNode::Dir));
+        if c.access_len != 0 { acls.push((&b"posix_acl_access"[..], c.access[..c.access_len].to_vec())); }
+        if c.inherit_default { acls.push((&b"posix_acl_default"[..], dacl)); }
+        Ok((c.mode as u32, acls))
+    }
+
     pub(crate) fn w_create(&self, dir: Ino, name: &[u8], nn: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
         if !self.rw { return Err(EROFS); }
         if matches!(nn, NewNode::Tmpfile | NewNode::Whiteout) { return Err(EOPNOTSUPP); }
@@ -274,8 +294,9 @@ impl OvlFs {
         let dstack: Vec<(u16, Ino)> = dn.stack.lock().clone();
         let fs = self.ufs();
         let upstate = fs.lookup(pup, name, &self.cx);
+        let (mode, acls) = self.created(pup, &nn, mode)?;
         let had_wh = matches!(&upstate, Ok(e) if self.is_wh(0, self.dir_xwh(0, pup), e));
-        let is_dir = matches!(nn, NewNode::Dir);
+        let (is_dir, lnk) = (matches!(nn, NewNode::Dir), matches!(nn, NewNode::Symlink(_)));
         let t = self.tmpname();
         let e = fs.create(self.workd, &t, nn, mode & 0o7777, &self.cx)?;
         let r = (|| -> R<()> {
@@ -285,7 +306,12 @@ impl OvlFs {
                     Err(x) if x == EPERM => {}
                     Err(x) => return Err(x),
                 }
+                // The upper file system took the set-id bits with the owner's change, which here is part of the creation.
+                if !is_dir && !lnk && mode & 0o6000 != 0 {
+                    fs.setattr(e.ino, &SetAttr { mask: sa::MODE, mode: mode & 0o7777, ..SetAttr::default() }, &self.cx)?;
+                }
             }
+            for (acl, v) in &acls { fs.xattr_set(e.ino, XattrNs::System, acl, v, 0)?; }
             if is_dir && (had_wh || self.lower_has(&dstack, name)?) {
                 fs.xattr_set(e.ino, self.opaque_ns(), b"overlay.opaque", b"y", 0)?;
             }
