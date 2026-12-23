@@ -154,6 +154,50 @@ static int mmap_test(void) {
     return 0;
 }
 
+static int open_640(int *out, size_t *len, uint8_t **m) {
+    int fd = open("/dev/video0", O_RDWR | O_NONBLOCK);
+    if (fd < 0) { perror("camtest: open /dev/video0"); return 1; }
+    *out = fd;
+    struct v4l2_format f = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE };
+    f.fmt.pix.width = 640; f.fmt.pix.height = 480; f.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
+    if (xioctl(fd, VIDIOC_S_FMT, &f) < 0) { perror("camtest: S_FMT"); return 1; }
+    struct v4l2_requestbuffers rb = { .count = 2, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP };
+    if (xioctl(fd, VIDIOC_REQBUFS, &rb) < 0 || rb.count < 2) { perror("camtest: REQBUFS"); return 1; }
+    for (unsigned i = 0; i < 2; i++) {
+        struct v4l2_buffer b = { .index = i, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP };
+        if (xioctl(fd, VIDIOC_QUERYBUF, &b) < 0) { perror("camtest: QUERYBUF"); return 1; }
+        *len = b.length;
+        m[i] = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, b.m.offset);
+        if (m[i] == MAP_FAILED) { perror("camtest: mmap"); return 1; }
+    }
+    return 0;
+}
+
+static int all_are(const uint8_t *p, size_t n, uint8_t v) {
+    for (size_t i = 0; i < n; i++) if (p[i] != v) return 0;
+    return 1;
+}
+
+/* --reopen: every open gets buffers of its own, zeroed; a mapping kept from an earlier open keeps its pages. */
+static int reopen_test(void) {
+    int a, b, bad = 0;
+    size_t la, lb;
+    uint8_t *ma[2], *mb[2];
+    if (open_640(&a, &la, ma)) return 1;
+    for (int i = 0; i < 2; i++) memset(ma[i], 0xC3, la);
+    close(a);
+    if (open_640(&b, &lb, mb)) return 1;
+    for (int i = 0; i < 2; i++) {
+        if (!all_are(mb[i], lb, 0)) { printf("camtest reopen: FAIL buffer %d of the second open is not zero\n", i); bad = 1; }
+        memset(mb[i], 0x5E, lb);
+        if (!all_are(ma[i], la, 0xC3)) { printf("camtest reopen: FAIL buffer %d of the first open changed\n", i); bad = 1; }
+    }
+    close(b);
+    for (int i = 0; i < 2; i++) { munmap(ma[i], la); munmap(mb[i], lb); }
+    printf("camtest reopen: %s\n", bad ? "FAIL" : "PASS");
+    return bad;
+}
+
 int main(int argc, char **argv) {
     int frames = 30;
     uint32_t want_fmt = V4L2_PIX_FMT_MJPEG, w = 640, h = 480;
@@ -162,6 +206,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--probe")) return probe();
         if (!strcmp(argv[i], "--mmap")) return mmap_test();
+        if (!strcmp(argv[i], "--reopen")) return reopen_test();
         if (!strcmp(argv[i], "--fps")) { show_fps = 1; continue; }
         if (!strcmp(argv[i], "--ae-prio") && i + 1 < argc) { ae_prio = atoi(argv[++i]); continue; }
         if (!strcmp(argv[i], "--exposure") && i + 1 < argc) { exposure = atoi(argv[++i]); continue; }
