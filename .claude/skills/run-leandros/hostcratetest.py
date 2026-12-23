@@ -23,11 +23,11 @@ CRATES = {d: [] for d in (
     "lib/kmod-elf", "lib/kmod-fs", "lib/lockdep-core", "lib/netctl-abi", "lib/seccomp-bpf", "mm", "ports/sysbus", "servers/fscore",
     "servers/overlay", "servers/vfs", "userland/espctl", "userland/grep", "userland/leandros-install",
     "userland/shadowfix", "userland/sshd", "userland/sshd/unit")}
+CRATES["drivers"] = ["--lib"]   # not its examples in comments, they are no tests; drivers/*-tests have the drivers behind features
 CRATES["drivers/usb"] = ["--features", "uvc"]   # its test is in the camera driver
 SLOW = {"lib/xfs-core": [], "lib/xfs-log": []}
 # Not run here, and why.
 NOT_HERE = {
-    "drivers": "does not link on the host; the crates drivers/*-tests include its files and run their tests",
     "sched": "does not link on the host; sched/wedge-tests runs the tests of wedge.rs",
     "userland/init": "built without std; userland/init/rootspec-tests runs the tests of rootspec.rs",
     "servers/net": "does not link on the host; servers/net/host-tests includes its files",
