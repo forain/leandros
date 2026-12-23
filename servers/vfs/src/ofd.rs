@@ -275,7 +275,7 @@ pub(crate) fn renamed(port: u32, bare: [u64; 2], old: &[u8], new: &[u8], exchang
                     }
                     if need == 0 && gone.is_none() && at >= slots.len() { break; }
                 }
-                drop(gone);
+                drop(gone.take());
                 if need == 0 { continue; }
                 let mut v = Vec::new();
                 if v.try_reserve_exact(need).is_ok() {
