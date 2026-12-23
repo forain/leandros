@@ -1249,11 +1249,20 @@ static void group_W(const char *tag)
     pid_t b = fork(); if (b == 0) _exit(w_other());
     r = w_end(b, &st, 5000); if (r == 0 && st) printf("# other files: step %d\n", WEXITSTATUS(st));
     T("other_files_go_on", r == 0 && st == 0);
-    if (r) kill(b, SIGKILL);
+    if (r) {    /* They may spin on a lock that the copier holds: let it finish, and kill nobody before. */
+        f_sh[0] = 1; w_end(a, &st, 5000);
+        if (w_end(b, &st, 5000)) kill(b, SIGKILL);
+        goto out;
+    }
     pid_t x = fork(); if (x == 0) _exit(w_open("M/slow"));
     T("second_opener_waits", w_end(x, &st, 300) == -1 && f_sh[1] == 1);
     kill(x, SIGKILL);
     T("waiter_killed", w_end(x, &st, 3000) == 0 && WIFSIGNALED(st));
+    x = fork(); if (x == 0) { signal(SIGINT, SIG_DFL); _exit(w_open("M/slow")); }
+    r = w_end(x, &st, 300); kill(x, SIGINT);
+    r = r == -1 && w_end(x, &st, 3000) == 0;
+    T("waiter_interrupted", r && WIFSIGNALED(st) && WTERMSIG(st) == SIGINT);
+    if (!r) kill(x, SIGKILL);
     T("copier_still_waits", w_end(a, &st, 50) == -1);
     kill(a, SIGKILL);
     /* Linux: a request the daemon has taken is waited for even by a killed task; the copy may then be complete. */
@@ -1276,10 +1285,49 @@ static void group_W(const char *tag)
         T(i ? "copied_after_exit" : "copied_after_kill", r == 0 && content_is(n, want) && content_is(i ? "U/slow2" : "U/slow", want));
     }
     T("no_scrap", w_scrap() == 0);
+out:
     um();
     kill(dp, SIGKILL); waitpid(dp, NULL, 0);
     if (umount(f)) umount2(f, MNT_DETACH);
     munmap((void *)f_sh, 4096); f_sh = NULL;
+#undef T
+}
+
+/* Names that go and come back: two hard links of a lower file, a directory made over a whiteout. */
+static void group_H(const char *tag)
+{
+    char c[NAME_N], p[256], q[256]; int st = -1, r, bad = 0;
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_H_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    k_tree();
+    P(p, sizeof p, "L1/ln"); P(q, sizeof q, "L1/ln2"); T("link_lower", link(p, q) == 0);
+    T("mount", rw_mount(0) == 0);
+    /* Both names are known; one goes, the other is changed. */
+    T("both_names", content_is("M/ln", "link-data") && content_is("M/ln2", "link-data"));
+    P(p, sizeof p, "M/ln"); T("unlink_first", unlink(p) == 0);
+    P(p, sizeof p, "M/ln2"); int fd = open(p, O_WRONLY | O_APPEND);
+    T("write_second", fd >= 0 && write(fd, "+", 1) == 1);
+    if (fd >= 0) close(fd);
+    P(q, sizeof q, "M/ln3"); T("link_second", link(p, q) == 0);
+    um(); T("mount_again", rw_mount(0) == 0);
+    T("first_stays_away", absent("M/ln"));
+    T("write_is_kept", content_is("M/ln2", "link-data+") && content_is("M/ln3", "link-data+"));
+    /* Lookups while a directory takes the place of a whiteout never find the removed lower directory. */
+    P(p, sizeof p, "M/e/y"); r = unlink(p);
+    P(q, sizeof q, "M/e"); T("rmdir_lower", r == 0 && rmdir(q) == 0);
+    volatile int *stop = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (stop == MAP_FAILED) { T("mmap", 0); um(); return; }
+    pid_t l = fork();
+    if (l == 0) { struct stat sb; while (!*stop) if (stat(p, &sb) == 0) _exit(1); _exit(0); }
+    P(p, sizeof p, "M/n");
+    time_t end = time(NULL) + 3;
+    for (int i = 0; i < 2000 && time(NULL) < end && !bad; i++)
+        bad = mkdir(q, 0755) || rmdir(q) || mkdir(p, 0755) || rename(p, q) || rmdir(q);
+    T("mkdir_over_whiteout", !bad);
+    *stop = 1;
+    r = w_end(l, &st, 5000); if (r) kill(l, SIGKILL);
+    T("old_directory_not_seen", r == 0 && st == 0);
+    munmap((void *)stop, 4096);
+    um();
 #undef T
 }
 
@@ -1290,6 +1338,7 @@ static void rw_groups(const char *base, const char *tag)
     group_K(tag);
     group_F(tag);
     group_W(tag);
+    group_H(tag);
     rmtree(B);
 }
 

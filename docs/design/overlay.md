@@ -99,13 +99,16 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   spin locks in a `Node` are for the tables only). The locks of the write side are flags a thread waits for asleep
   (`lock.rs`), one per object as in Linux: `Node::dirl` of a directory while its names change, `Node::cpl` of an object while
   it is copied up or loses its name, `OvlFs::ren` for a rename between two directories. Order: `ren`, `dirl` (ancestor first),
-  `cpl` last and one at a time. One thread copies an object up, the others that need the copy wait; other files of the overlay,
-  in the same directory too, go on. A kill ends the wait. The thread that holds a lock is not reaped by a group kill before it
+  `cpl` last (of a file, then of a directory above it). One thread copies an object up, the others that need the
+  copy wait; other files of the overlay, in the same directory too, go on. A kill, or a signal whose default action ends the
+  process, ends the wait. The thread that holds a lock is not reaped by a group kill before it
   has let go of it (`must_finish_begin`): the kill makes its FUSE request fail (a long copy looks for it before each chunk), it
   removes its scrap, and the next thread that needs the copy starts anew. Kernel side: `overlay_server::Waits`.
-* Lookups take none of these locks. `Node::changes` counts the changes of a directory's names; a lookup during which it moved
-  looks again and does not record what it found. An object whose name is gone (`Node::gone`) is still copied up when a
-  descriptor changes it, but the copy gets no name: it stays in the workdir and is removed at the next mount.
+* Lookups take none of these locks. `Node::changes` is odd while a directory's names change in the layers and moves on after it;
+  what a lookup found meanwhile does not count, and after a few attempts it asks with the directory's lock held. A copy-up of
+  an object whose name is gone (`Node::gone`) goes to another known name of it (a hard link in the lower layer, from `dents`).
+  When there is none (a descriptor changes a removed file) the copy stays in the workdir (`Node::orphan`), gets a name when one
+  turns up, and is otherwise removed at the next mount.
 * Wherever a layer's file system asks who is calling, it gets the mounter's
   credential as it was at mount time (Linux `ovl_override_creds`). It is registered under a pseudo-pid
   (`vfs::ovl::register`) that is the pid of the mounter's
@@ -119,7 +122,8 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
 * A copy-up that cannot give the copy its owner fails with EPERM instead of leaving the file to the mounter.
 * Tests: ovltest groups `_K_` (mounter exited, its pid reused by an unprivileged process; a mounter without CAP_CHOWN) and
   `_F_` (FUSE lower layer: ids and pid the daemon sees; a thread killed in a read, its tid reused) and `_W_` (a daemon that does
-  not answer: other files, waiters, a killed copier). Host tests of the locks: `servers/overlay/tests/locks.rs`. Overlay inode numbers are stable across copy-up (`Node.stack`
+  not answer: other files, waiters, a killed copier) and `_H_` (the other hard link of a removed name, across a remount; a
+  directory made over a whiteout against lookups). Host tests of the locks: `servers/overlay/tests/locks.rs`. Overlay inode numbers are stable across copy-up (`Node.stack`
   is rewritten, `dents` maps (dir, name) to the node already handed out); the caller's fsuid/fsgid own new objects:
   they are created with these ids and the mounter's other rights, so the mounter needs no CAP_CHOWN for it (`VfsFs`: as a
   pseudo-pid of its own with that credential, `vfs::ovl::Creator`; never a chown by name afterwards). In a setgid directory of

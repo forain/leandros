@@ -33,10 +33,12 @@ pub(crate) struct Node {
     pub(crate) stack: Mutex<Vec<(u16, Ino)>>,
     /// (parent overlay ino, name).
     pub(crate) parent: Mutex<(u64, Vec<u8>)>,
-    /// Its name was removed: a copy-up (an open descriptor changes the file) has no place to publish the copy at. Changed
-    /// with `parent` locked.
+    /// The name `parent` was removed: a copy-up needs another one (`OvlFs::named`). Changed with `St` and `parent` locked.
     pub(crate) gone: AtomicBool,
-    /// Of a directory: changes of its names so far. A lookup that began before one may not record what it found.
+    /// The copy in the upper layer has no name yet: it is this entry of the work directory. Changed with `cpl` held.
+    pub(crate) orphan: Mutex<Option<Vec<u8>>>,
+    /// Of a directory: odd while its names change in the layers, and another number after it. What a lookup found counts
+    /// only when this was even and did not move meanwhile.
     pub(crate) changes: AtomicU32,
     /// Of a directory, held while its names change (Linux: the inode's rwsem). See `lock.rs`.
     pub(crate) dirl: AtomicBool,
@@ -45,7 +47,7 @@ pub(crate) struct Node {
 }
 impl Node {
     fn new(stack: Vec<(u16, Ino)>, parent: (u64, Vec<u8>)) -> Arc<Node> {
-        Arc::new(Node { stack: Mutex::new(stack), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
+        Arc::new(Node { stack: Mutex::new(stack), parent: Mutex::new(parent), gone: AtomicBool::new(false), orphan: Mutex::new(None), changes: AtomicU32::new(0),
             dirl: AtomicBool::new(false), cpl: AtomicBool::new(false) })
     }
 }
@@ -257,10 +259,14 @@ impl SuperOps for OvlFs {
 impl InodeOps for OvlFs {
     fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
         let dn = self.node(dir.0)?;
-        // The layers are asked without a lock. When the directory changed meanwhile the answer may be the old one, and is not
-        // recorded; after a few rounds it is passed on all the same, as of the time the lookup began.
-        for _ in 0..4 { if let Some(r) = self.lookup_once(&dn, dir, name, true) { return r; } }
-        self.lookup_once(&dn, dir, name, false).unwrap_or(Err(EIO))
+        // The layers are asked without a lock. An answer from a time when the directory changed may show what is neither the old
+        // nor the new state, so it does not count. A directory that keeps changing is asked with its lock held.
+        for _ in 0..4 {
+            if dn.changes.load(Ordering::SeqCst) & 1 != 0 { break; }
+            if let Some(r) = self.lookup_once(&dn, dir, name) { return r; }
+        }
+        let _names = self.waits.lock(&dn.dirl)?;
+        self.lookup_once(&dn, dir, name).unwrap_or(Err(EIO))
     }
     fn getattr(&self, ino: Ino) -> R<Attr> {
         let n = self.node(ino.0)?;
@@ -316,9 +322,10 @@ impl InodeOps for OvlFs {
 }
 
 impl OvlFs {
-    /// One attempt of `lookup`; None: `dir` changed under it (only with `strict`).
-    fn lookup_once(&self, dn: &Arc<Node>, dir: Ino, name: &[u8], strict: bool) -> Option<R<Entry>> {
+    /// One attempt of `lookup`; None: `dir` changed under it.
+    fn lookup_once(&self, dn: &Arc<Node>, dir: Ino, name: &[u8]) -> Option<R<Entry>> {
         let began = dn.changes.load(Ordering::SeqCst);
+        if began & 1 != 0 { return None; }
         if self.rw {
             let key = (dir.0, name.to_vec());
             let cached = self.st.lock().dents.get(&key).copied();
@@ -326,24 +333,23 @@ impl OvlFs {
                 if let Ok(n) = self.node(i) {
                     let (li, r) = self.top(&n);
                     if let Ok(a) = self.layers[li].reading(|fs| fs.getattr(r)) {
-                        if strict && !self.rehome(dn, began, &n, dir.0, name) { return None; }
+                        if !self.rehome(dn, began, &n, dir.0, name) { return None; }
                         return Some(Ok(Entry { ino: Ino(i), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER }));
                     }
                 }
             }
         }
-        let (hit, li, mut e) = match self.lookup_layers(dn, name) { Ok(x) => x, Err(e) => return Some(Err(e)) };
+        let (hit, li, mut e) = match self.lookup_layers(dn, name) { Ok(x) => x, Err(e) => return (dn.changes.load(Ordering::SeqCst) == began).then_some(Err(e)) };
         let ino = self.tag(li, e.ino);
         let (new, key) = (Node::new(hit, (dir.0, name.to_vec())), (dir.0, name.to_vec()));
         let n = {
             let mut st = self.st.lock();
-            // Under `st`, where `changed` counts: either this sees the change, or the change removes the name entered here.
-            let same = dn.changes.load(Ordering::SeqCst) == began;
-            if strict && !same { return None; }
-            if self.rw && same { st.dents.insert(key, ino); }
+            // Under `st`, as `changed`: a change that begins after this test removes the name entered here.
+            if dn.changes.load(Ordering::SeqCst) != began { return None; }
+            if self.rw { st.dents.insert(key, ino); }
             st.nodes.entry(ino).or_insert(new).clone()
         };
-        if strict && !self.rehome(dn, began, &n, dir.0, name) { return None; }
+        if !self.rehome(dn, began, &n, dir.0, name) { return None; }
         e.ino = Ino(ino);
         e.entry_ttl_ns = TTL_FOREVER;
         e.attr_ttl_ns = TTL_FOREVER;

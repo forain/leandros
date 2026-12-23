@@ -34,6 +34,10 @@ fn ns_split(full: &[u8]) -> Option<(XattrNs, &[u8])> {
     None
 }
 
+/// See `OvlFs::changing`.
+struct Changing<'a>(&'a Node);
+impl Drop for Changing<'_> { fn drop(&mut self) { self.0.changes.fetch_add(1, Ordering::SeqCst); } }
+
 impl OvlFs {
     fn ufs(&self) -> &Arc<dyn Fs> { &self.layers[0].fs }
 
@@ -47,17 +51,48 @@ impl OvlFs {
     fn hold_dir<'a>(&'a self, n: &'a Node) -> R<Held<'a>> { self.waits.lock(&n.dirl) }
     fn hold_copy<'a>(&'a self, n: &'a Node) -> R<Held<'a>> { self.waits.lock(&n.cpl) }
 
-    /// The name `name` of directory `dir` changed in the layers: it now is `now` (None: gone, or for the next lookup to
-    /// find). `lost`: the object it was the name of. Lookups that began before do not record what they saw.
-    fn changed(&self, dir: &Node, dino: u64, name: &[u8], now: Option<u64>, lost: Option<&Node>) {
+    /// The names of `dir` change in the layers until the value is dropped. The caller holds `dirl`; before this it has done
+    /// what may take long, as lookups in `dir` wait from here on.
+    fn changing<'a>(&self, dir: &'a Node) -> Changing<'a> { dir.changes.fetch_add(1, Ordering::SeqCst); Changing(dir) }
+
+    /// The name `name` of directory `dir` has changed in the layers: it now is `now` (None: gone, or for the next lookup to
+    /// find). `lost`: the object it was the name of. Within `changing`.
+    fn changed(&self, dino: u64, name: &[u8], now: Option<u64>, lost: Option<&Node>) {
         let key = (dino, name.to_vec());
         let mut st = self.st.lock();
-        dir.changes.fetch_add(1, Ordering::SeqCst);
         match now { Some(i) => { st.dents.insert(key, i); } None => { st.dents.remove(&key); } }
         if let Some(n) = lost {
             let p = n.parent.lock();
             if p.0 == dino && p.1 == name { n.gone.store(true, Ordering::SeqCst); }
         }
+    }
+
+    /// Does `n` (overlay inode `ino`) have a name? When its first one was removed a hard link of the lower layer may be left
+    /// that is known here: a lookup of it need not come again, as the caches above have it. That becomes its name.
+    fn named(&self, ino: u64, n: &Node) -> bool {
+        if !n.gone.load(Ordering::SeqCst) { return true; }
+        let st = self.st.lock();
+        let mut p = n.parent.lock();
+        if n.gone.load(Ordering::SeqCst) {
+            let Some(other) = st.dents.iter().find(|(_, i)| **i == ino).map(|(k, _)| k.clone()) else { return false };
+            *p = other;
+            n.gone.store(false, Ordering::SeqCst);
+        }
+        true
+    }
+
+    /// The upper copy of `n` was made while the file had no name; give it the one it has by now, if any. The caller holds `cpl`.
+    fn publish(&self, ino: u64, n: &Node) -> R<()> {
+        let Some(t) = n.orphan.lock().clone() else { return Ok(()) };
+        if !self.named(ino, n) { return Ok(()); }
+        // The name stays while we hold `cpl`.
+        let (pino, name) = n.parent.lock().clone();
+        let pup = self.copy_up(pino, false)?;
+        self.ufs().rename(self.workd, &t, pup, &name, RenameFlags(0), &self.cx)?;
+        let old = n.orphan.lock().take();
+        drop(old);
+        self.ne(self.workd, &t); self.ne(pup, &name); self.nt(pup); self.nt(self.top(n).1);
+        Ok(())
     }
 
     /// Is directory `ino` the directory `top` or below it? For a caller that holds `ren`.
@@ -219,23 +254,22 @@ impl OvlFs {
     }
 
     /// Build a copy of lower object (`li`, `rino`) in the workdir and publish it at `to` = (upper directory, name); returns its
-    /// upper ino. Without `to` (the object has no name any more) it stays in the workdir until the next mount.
-    fn copy_object(&self, li: usize, rino: Ino, a: &Attr, to: Option<(Ino, &[u8])>, data: bool) -> R<Ino> {
+    /// upper ino. Without `to` (the object has no name) it stays in the workdir as `t`.
+    fn copy_object(&self, li: usize, rino: Ino, a: &Attr, t: &[u8], to: Option<(Ino, &[u8])>, data: bool) -> R<Ino> {
         let fs = self.ufs();
-        let t = self.tmpname();
         let mut link = Vec::new();
         let kind = a.kind();
         let e = match kind {
-            S_IFREG => fs.create(self.workd, &t, NewNode::Reg, 0o600, &self.cx)?,
-            S_IFDIR => fs.create(self.workd, &t, NewNode::Dir, 0o700, &self.cx)?,
+            S_IFREG => fs.create(self.workd, t, NewNode::Reg, 0o600, &self.cx)?,
+            S_IFDIR => fs.create(self.workd, t, NewNode::Dir, 0o700, &self.cx)?,
             S_IFLNK => {
                 self.layers[li].reading(|fs| fs.readlink(rino, &mut link))?;
-                fs.create(self.workd, &t, NewNode::Symlink(&link), 0o777, &self.cx)?
+                fs.create(self.workd, t, NewNode::Symlink(&link), 0o777, &self.cx)?
             }
-            S_IFCHR => fs.create(self.workd, &t, NewNode::Chr(a.rdev), 0o600, &self.cx)?,
-            S_IFBLK => fs.create(self.workd, &t, NewNode::Blk(a.rdev), 0o600, &self.cx)?,
-            S_IFIFO => fs.create(self.workd, &t, NewNode::Fifo, 0o600, &self.cx)?,
-            S_IFSOCK => fs.create(self.workd, &t, NewNode::Sock, 0o600, &self.cx)?,
+            S_IFCHR => fs.create(self.workd, t, NewNode::Chr(a.rdev), 0o600, &self.cx)?,
+            S_IFBLK => fs.create(self.workd, t, NewNode::Blk(a.rdev), 0o600, &self.cx)?,
+            S_IFIFO => fs.create(self.workd, t, NewNode::Fifo, 0o600, &self.cx)?,
+            S_IFSOCK => fs.create(self.workd, t, NewNode::Sock, 0o600, &self.cx)?,
             _ => return Err(EIO),
         };
         self.forget_previous(e.ino);
@@ -248,22 +282,29 @@ impl OvlFs {
             if kind != S_IFLNK { fs.setattr(e.ino, &mode, &self.cx)?; }
             if self.give(&e, a.uid, a.gid)? && kind != S_IFLNK && a.mode & 0o6000 != 0 { fs.setattr(e.ino, &mode, &self.cx)?; }
             let _ = fs.setattr(e.ino, &SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: a.atime_ns, mtime_ns: a.mtime_ns, ..SetAttr::default() }, &self.cx);
-            match to { Some((pup, name)) => fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx), None => Ok(()) }
+            match to { Some((pup, name)) => fs.rename(self.workd, t, pup, name, RenameFlags(0), &self.cx), None => Ok(()) }
         })();
-        if let Err(x) = r { self.rm_rf(self.workd, &t); self.ne(self.workd, &t); return Err(x); }
-        self.ne(self.workd, &t); self.nt(e.ino);
+        if let Err(x) = r { self.rm_rf(self.workd, t); self.ne(self.workd, t); return Err(x); }
+        self.ne(self.workd, t); self.nt(e.ino);
         if let Some((pup, name)) = to { self.ne(pup, name); self.nt(pup); }
         Ok(e.ino)
     }
 
     /// Copy node `ino` (and its parents, topmost first) up to the upper layer; returns its upper ino. The caller holds no
-    /// `Node::cpl`. A copy that fails or whose thread is killed leaves nothing, and the next one who needs it tries again.
+    /// `Node::cpl`, or `ino` is a directory and it holds that of a file. A copy that fails or whose thread is killed leaves
+    /// nothing, and the next one who needs it tries again.
     pub(crate) fn copy_up(&self, ino: u64, data: bool) -> R<Ino> {
         if !self.rw { return Err(EROFS); }
         let n = self.node(ino)?;
         loop {
             let (li, rino) = self.top(&n);
-            if li == 0 { return Ok(rino); }
+            if li == 0 {
+                if n.orphan.lock().is_some() && !n.gone.load(Ordering::SeqCst) {
+                    let _copying = self.hold_copy(&n)?;
+                    self.publish(ino, &n)?;
+                }
+                return Ok(rino);
+            }
             // The highest one whose parent is in the upper layer already.
             let (mut at, mut an) = (ino, n.clone());
             loop {
@@ -273,24 +314,28 @@ impl OvlFs {
                 if self.top(&pn).0 == 0 { break; }
                 (at, an) = (p, pn);
             }
-            self.copy_one(&an, at != ino || data)?;
+            self.copy_one(at, &an, at != ino || data)?;
         }
     }
 
     /// Copy `n` up unless another thread did so while this one waited.
-    fn copy_one(&self, n: &Node, data: bool) -> R<()> {
+    fn copy_one(&self, ino: u64, n: &Node, data: bool) -> R<()> {
         let _copying = self.hold_copy(n)?;
         let (li, rino) = self.top(n);
         if li == 0 { return Ok(()); }
-        // Neither changes while we hold `cpl`: who takes the name away needs it too.
-        let ((pino, name), gone) = { let p = n.parent.lock(); (p.clone(), n.gone.load(Ordering::SeqCst)) };
+        // Its name does not go while we hold `cpl`: who takes it away needs it too.
+        let named = self.named(ino, n);
+        let (pino, name) = n.parent.lock().clone();
         let (pli, pup) = self.top(&*self.node(pino)?);
-        if pli != 0 { return Ok(()); } // moved to another directory meanwhile: look again
+        if named && pli != 0 { return Ok(()); } // moved to another directory meanwhile: look again
         let a = self.layers[li].reading(|fs| fs.getattr(rino))?;
-        let new = self.copy_object(li, rino, &a, (!gone).then_some((pup, &name[..])), data)?;
+        let t = self.tmpname();
+        let new = self.copy_object(li, rino, &a, &t, named.then_some((pup, &name[..])), data)?;
+        if !named { *n.orphan.lock() = Some(t); }
         let mut st = n.stack.lock();
         if a.is_dir() { st.insert(0, (0, new)); } else { *st = alloc::vec![(0u16, new)]; }
-        Ok(())
+        drop(st);
+        self.publish(ino, n) // a lookup may have found another name meanwhile
     }
 
     pub(crate) fn w_setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> {
@@ -353,26 +398,40 @@ impl OvlFs {
             gid = da.gid;
             mode = if is_dir { mode | 0o2000 } else { cx.strip_sgid(mode, da.mode, da.gid) };
         }
+        // Asked before anything is made: a lower layer may take its time.
+        let opaque = is_dir && (had_wh || self.lower_has(&dstack, name)?);
         let t = self.tmpname();
         // The caller's file, made with the mounter's rights: no chown, so the mounter needs no CAP_CHOWN (Linux `ovl_setup_cred_for_create`).
         let e = fs.create(self.workd, &t, nn, mode, &Cx { fsuid: cx.fsuid, fsgid: gid, ..self.cx })?;
         self.forget_previous(e.ino);
+        let mut changing = None;
         let r = (|| -> R<()> {
             let chowned = self.give(&e, cx.fsuid, gid)?; // nothing to do unless the file system chose other ids
             // A file system may make a directory without the setgid bit, and a chown clears the setid bits of a file.
             if mode & 0o6000 != 0 && !is_link && (chowned || e.attr.mode & 0o6000 != mode & 0o6000) {
                 fs.setattr(e.ino, &SetAttr { mask: sa::MODE, mode: e.attr.mode & 0o1777 | mode & 0o6000, ..SetAttr::default() }, &self.cx)?;
             }
-            if is_dir && (had_wh || self.lower_has(&dstack, name)?) {
+            if opaque {
                 self.layers[0].changing(|fs| fs.xattr_set(e.ino, self.opaque_ns(), b"overlay.opaque", b"y", 0))?;
             }
-            if had_wh && is_dir { fs.unlink(pup, name, false, &self.cx)?; }
+            changing = Some(self.changing(&dn));
+            if had_wh && is_dir { fs.unlink(pup, name, false, &self.cx)?; self.ne(pup, name); }
             fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx)
         })();
-        if let Err(x) = r { self.rm_rf(self.workd, &t); self.ne(self.workd, &t); self.ne(pup, name); return Err(x); }
+        if let Err(x) = r {
+            if had_wh && is_dir { self.keep_whiteout(pup, name); }
+            self.rm_rf(self.workd, &t); self.ne(self.workd, &t); self.ne(pup, name);
+            return Err(x);
+        }
         self.ne(self.workd, &t); self.ne(pup, name); self.nt(pup); self.nt(e.ino);
-        self.changed(&dn, dir.0, name, None, None);
+        self.changed(dir.0, name, None, None);
+        drop(changing);
         self.lookup_nolock(dir, name, cx)
+    }
+
+    /// A directory was to take the place of the whiteout `parent/name` and did not: the whiteout must be there again.
+    fn keep_whiteout(&self, parent: Ino, name: &[u8]) {
+        if self.ufs().lookup(parent, name, &self.cx).err() == Some(ENOENT) { let _ = self.place_whiteout(parent, name); }
     }
 
     fn lookup_nolock(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> { InodeOps::lookup(self, dir, name, cx) }
@@ -396,6 +455,7 @@ impl OvlFs {
         let fs = self.ufs();
         let up = fs.lookup(pup, name, &self.cx);
         let upper_obj = matches!(&up, Ok(u) if !self.is_wh(0, self.dir_xwh(0, pup), u));
+        let _changing = self.changing(&dn);
         if upper_obj {
             if isdir {
                 let t = self.tmpname();
@@ -420,7 +480,7 @@ impl OvlFs {
         }
         self.ne(pup, name); self.nt(pup); self.ne(self.workd, b"#");
         if let Ok(u) = &up { self.nt(u.ino); }
-        self.changed(&dn, dir.0, name, None, Some(&vn));
+        self.changed(dir.0, name, None, Some(&vn));
         Ok(())
     }
 
@@ -433,18 +493,19 @@ impl OvlFs {
         let sn = self.node(ino.0)?;
         let (sli, sr) = self.top(&sn);
         if self.layers[sli].reading(|fs| fs.getattr(sr))?.is_dir() { return Err(EPERM); }
-        if sli != 0 && sn.gone.load(Ordering::SeqCst) { return Err(ENOENT); }
+        if (sli != 0 || sn.orphan.lock().is_some()) && !self.named(ino.0, &sn) { return Err(ENOENT); }
         let up = self.copy_up(ino.0, true)?;
         let pup = self.copy_up(dir.0, false)?;
         let fs = self.ufs();
         let t = self.tmpname();
         fs.link(up, self.workd, &t, &self.cx)?;
+        let _changing = self.changing(&dn);
         if let Err(x) = fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx) {
             let _ = fs.unlink(self.workd, &t, false, &self.cx);
             self.ne(self.workd, &t); self.nt(up);
             return Err(x);
         }
-        self.changed(&dn, dir.0, name, Some(ino.0), None);
+        self.changed(dir.0, name, Some(ino.0), None);
         self.ne(self.workd, &t); self.ne(pup, name); self.nt(pup); self.nt(up);
         let a = self.layers[0].reading(|fs| fs.getattr(up))?;
         Ok(Entry { ino, gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER })
@@ -498,8 +559,11 @@ impl OvlFs {
         let src_lower = self.lower_has(&sdstack, on)?;
         let dst_lower = self.lower_has(&ddstack, nn)?;
         let fs = self.ufs();
+        let _changing = (self.changing(&odn), across.then(|| self.changing(&ndn)));
+        let mut had_wh = false;
         if let Ok(d) = fs.lookup(dpup, nn, &self.cx) {
             if self.is_wh(0, self.dir_xwh(0, dpup), &d) {
+                had_wh = isdir;
                 if isdir { fs.unlink(dpup, nn, false, &self.cx)?; self.ne(dpup, nn); self.nt(dpup); }
             } else if d.attr.is_dir() {
                 let t = self.tmpname();
@@ -508,15 +572,18 @@ impl OvlFs {
                 self.rm_rf(self.workd, &t);
             }
         }
-        if let Some(r) = &redirect { self.layers[0].changing(|fs| fs.xattr_set(up, self.opaque_ns(), b"overlay.redirect", r, 0))?; }
-        else if isdir && dst_lower { self.layers[0].changing(|fs| fs.xattr_set(up, self.opaque_ns(), b"overlay.opaque", b"y", 0))?; }
-        fs.rename(spup, on, dpup, nn, RenameFlags(0), &self.cx)?;
+        let r = (|| -> R<()> {
+            if let Some(r) = &redirect { self.layers[0].changing(|fs| fs.xattr_set(up, self.opaque_ns(), b"overlay.redirect", r, 0))?; }
+            else if isdir && dst_lower { self.layers[0].changing(|fs| fs.xattr_set(up, self.opaque_ns(), b"overlay.opaque", b"y", 0))?; }
+            fs.rename(spup, on, dpup, nn, RenameFlags(0), &self.cx)
+        })();
+        if let Err(x) = r { if had_wh { self.keep_whiteout(dpup, nn); } return Err(x); }
         self.ne(spup, on); self.ne(dpup, nn); self.nt(spup); self.nt(dpup); self.nt(up);
         if src_lower { self.place_whiteout(spup, on)?; }
         let mut to = (nd.0, nn.to_vec());
         core::mem::swap(&mut *sn.parent.lock(), &mut to);
-        self.changed(&odn, od.0, on, None, None);
-        self.changed(&ndn, nd.0, nn, Some(se.ino.0), tn.as_deref());
+        self.changed(od.0, on, None, None);
+        self.changed(nd.0, nn, Some(se.ino.0), tn.as_deref());
         Ok(())
     }
 }

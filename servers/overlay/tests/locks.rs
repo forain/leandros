@@ -39,7 +39,7 @@ fn lk(o: &OvlFs, d: Ino, n: &str) -> R<Entry> { o.lookup(d, n.as_bytes(), &cx())
 const MTIME: SetAttr = SetAttr { mask: sa::MTIME, mode: 0, uid: 0, gid: 0, size: 0, atime_ns: 0, mtime_ns: 5, ctime_ns: 0 };
 
 /// Lower files `slow` (its data comes when `open` is set), `f` .. `k` and directories `d`, `e` with a file `x` each.
-struct Setup { up: Arc<RamFs>, o: Arc<OvlFs>, k: Arc<Kernel>, open: Arc<AtomicBool>, reads: Arc<AtomicU32>, work: Ino }
+struct Setup { up: Arc<RamFs>, lo: Arc<RamFs>, w: Ino, o: Arc<OvlFs>, k: Arc<Kernel>, open: Arc<AtomicBool>, reads: Arc<AtomicU32>, work: Ino }
 fn setup() -> Setup {
     let (up, lo) = (RamFs::new(), RamFs::new());
     let w = mk(&up, up.root(), "w", NewNode::Dir);
@@ -62,9 +62,14 @@ fn setup() -> Setup {
     let k = Arc::new(Kernel::default());
     o.set_waits(k.clone());
     let work = up.lookup(w, b"work", &cx()).unwrap().ino;
-    Setup { up, o, k, open, reads, work }
+    Setup { up, lo, w, o, k, open, reads, work }
 }
 impl Setup {
+    /// The same layers mounted once more, as after a restart.
+    fn again(&self) -> Arc<OvlFs> {
+        OvlFs::new_rw(vec![Layer::new(self.up.clone(), self.up.root()), Layer::new(self.lo.clone(), self.lo.root())], false, cx(), Layer::new(self.up.clone(), self.w))
+            .unwrap_or_else(|e| panic!("new_rw {:?}", e))
+    }
     fn scrap(&self) -> usize {
         struct N(usize);
         impl DirSink for N { fn push(&mut self, n: &[u8], _: Ino, _: DirKind, _: u64, _: Option<Entry>) -> bool { if n != b"." && n != b".." { self.0 += 1; } true } }
@@ -242,4 +247,78 @@ fn setgid_directories() {
     assert_eq!(new(p, b"d", NewNode::Dir, 0o755), (1001, 50, 0o2755));
     let d = lk(&o, p, "d").unwrap().ino;
     assert_eq!(new(d, b"l", NewNode::Symlink(b"x"), 0o777), (1001, 50, 0o777));
+}
+
+/// Two lower hard links are one object here. Both were looked up, one is removed: a change through the other, without another
+/// lookup, belongs to the name that is left.
+#[test]
+fn the_other_hard_link_takes_the_change() {
+    let s = setup();
+    let r = s.o.root();
+    let (lf, lg) = (s.lo.lookup(s.lo.root(), b"f", &cx()).unwrap().ino, s.lo.lookup(s.lo.root(), b"g", &cx()).unwrap().ino);
+    s.lo.link(lf, s.lo.root(), b"f2", &cx()).unwrap();
+    s.lo.link(lg, s.lo.root(), b"g2", &cx()).unwrap();
+    let i = lk(&s.o, r, "f").unwrap().ino;
+    assert_eq!(lk(&s.o, r, "f2").unwrap().ino, i);
+    s.o.unlink(r, b"f", false, &cx()).unwrap();
+    s.o.setattr(i, &MTIME, &cx()).unwrap();
+    assert!(s.up_has("f2"));
+    // A link to it is no error either.
+    let i = lk(&s.o, r, "g").unwrap().ino;
+    assert_eq!(lk(&s.o, r, "g2").unwrap().ino, i);
+    s.o.unlink(r, b"g", false, &cx()).unwrap();
+    assert_eq!(s.o.link(i, r, b"g3", &cx()).map(|e| e.ino), Ok(i));
+    s.o.setattr(i, &MTIME, &cx()).unwrap();
+    assert_eq!(s.scrap(), 0);
+    let o = s.again();
+    let r = o.root();
+    assert_eq!((lk(&o, r, "f").err(), lk(&o, r, "g").err()), (Some(ENOENT), Some(ENOENT)));
+    for n in ["f2", "g2", "g3"] { assert_eq!(lk(&o, r, n).map(|e| e.attr.mtime_ns), Ok(5), "{n}"); }
+}
+
+/// The other link is looked up only after a descriptor changed the nameless file: the next change gives the copy that name.
+#[test]
+fn a_nameless_copy_gets_the_name_found_later() {
+    let s = setup();
+    let r = s.o.root();
+    s.lo.link(s.lo.lookup(s.lo.root(), b"f", &cx()).unwrap().ino, s.lo.root(), b"f2", &cx()).unwrap();
+    let i = lk(&s.o, r, "f").unwrap().ino;
+    s.o.unlink(r, b"f", false, &cx()).unwrap();
+    assert_eq!(s.o.link(i, r, b"f3", &cx()).err(), Some(ENOENT));
+    s.o.setattr(i, &MTIME, &cx()).unwrap();
+    assert_eq!((s.scrap(), s.up_has("f2")), (1, false));
+    assert_eq!(lk(&s.o, r, "f2").unwrap().ino, i);
+    s.o.setattr(i, &MTIME, &cx()).unwrap();
+    assert_eq!((s.scrap(), s.up_has("f2")), (0, true));
+    assert_eq!(lk(&s.again(), r, "f2").map(|e| e.attr.mtime_ns), Ok(5));
+}
+
+/// A directory made or moved over a whiteout: no lookup meanwhile finds the removed lower directory.
+#[test]
+fn a_whiteout_replaced_by_a_directory_shows_nothing_old() {
+    let s = setup();
+    let r = s.o.root();
+    let d = lk(&s.o, r, "d").unwrap().ino;
+    s.o.unlink(d, b"x", false, &cx()).unwrap();
+    s.o.unlink(r, b"d", true, &cx()).unwrap();
+    let stop = AtomicBool::new(false);
+    scope(|sc| {
+        let looks: Vec<_> = (0..3).map(|_| sc.spawn(|| {
+            let mut old = 0;
+            while !stop.load(SeqCst) {
+                if let Ok(e) = lk(&s.o, r, "d") { if e.ino == d || lk(&s.o, e.ino, "x").is_ok() { old += 1; } }
+            }
+            old
+        })).collect();
+        for _ in 0..3000 {
+            s.o.create(r, b"d", NewNode::Dir, 0o755, &cx()).unwrap();
+            s.o.unlink(r, b"d", true, &cx()).unwrap();
+            s.o.create(r, b"n", NewNode::Dir, 0o755, &cx()).unwrap();
+            s.o.rename(r, b"n", r, b"d", RenameFlags(0), &cx()).unwrap();
+            s.o.unlink(r, b"d", true, &cx()).unwrap();
+        }
+        stop.store(true, SeqCst);
+        assert_eq!(looks.into_iter().map(|t| t.join().unwrap()).sum::<u32>(), 0);
+    });
+    assert_eq!((s.scrap(), s.k.critical.load(SeqCst)), (0, 0));
 }

@@ -145,6 +145,7 @@ const _: kmod_fs::abi::PollWakeFn = kapi_poll_cancel;
 const _: kmod_fs::abi::HasSignalFn = kapi_has_signal;
 const _: kmod_fs::abi::FsWaitFn = kapi_fs_wait_killable;
 const _: kmod_fs::abi::PollWakeFn = kapi_fs_wait_wake;
+const _: kmod_fs::abi::HasSignalFn = kapi_fs_dying;
 const _: kmod_fs::abi::CredOfFn = kapi_cred_of;
 const _: kmod_fs::abi::ChrdevRegisterFn = kapi_chrdev_register;
 const _: kmod_fs::abi::ChrdevUnregisterFn = kapi_chrdev_unregister;
@@ -507,6 +508,7 @@ ksymtab! {
     sym!("kapi_has_signal", kapi_has_signal),
     sym!("kapi_fs_wait_killable", kapi_fs_wait_killable),
     sym!("kapi_fs_wait_wake", kapi_fs_wait_wake),
+    sym!("kapi_fs_dying", kapi_fs_dying),
     sym!("kapi_cred_of", kapi_cred_of),
     sym!("kapi_i2c_adapter_register", kapi_i2c_adapter_register),
     sym!("kapi_i2c_adapter_unregister", kapi_i2c_adapter_unregister),

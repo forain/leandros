@@ -1,10 +1,11 @@
 //! The sleeping locks of the write side. A layer call may take as long as a FUSE daemon likes, so nothing that calls a layer
-//! may hold a spin lock; what must exclude others meanwhile is one of these flags. A thread waits for one asleep, a kill ends
-//! the wait, and from before the wait until the release a group kill leaves the thread to finish by itself
-//! ([`Waits::critical`]): the kill makes the layer call fail, the thread takes back what it had begun and releases the flag.
+//! may hold a spin lock; what must exclude others meanwhile is one of these flags. A thread waits for one asleep, a kill
+//! (or another signal the thread will die of) ends the wait, and from before the wait until the release a group kill leaves
+//! the thread to finish by itself ([`Waits::critical`]): the kill makes the layer call fail, the thread takes back what it had begun and releases the flag.
 //!
 //! Order (as Linux): `OvlFs::ren` (a rename between two directories), `Node::dirl` of directories (ancestor first), and last
-//! `Node::cpl` of one object; a holder of a `cpl` takes no other lock.
+//! `Node::cpl`: that of a file, then that of a directory above it (a parent to copy up); who holds that of a directory takes no
+//! other lock.
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 
@@ -16,9 +17,9 @@ pub(crate) const EINTR: Errno = Errno(4);
 pub trait Waits: Send + Sync {
     /// The calling thread holds (or waits for) something others need: a group kill waits until it is done.
     fn critical(&self, on: bool);
-    /// Sleep until `cond()` holds; false: a fatal signal ended the wait. `cond` is called with interrupts off.
+    /// Sleep until `cond()` holds; false: a signal the thread will die of ended the wait. `cond` is called with interrupts off.
     fn wait(&self, cond: &mut dyn FnMut() -> bool) -> bool;
-    /// The calling thread was killed: a long copy stops.
+    /// The calling thread was killed, or has a signal it will die of: a long copy stops.
     fn killed(&self) -> bool;
     /// Every thread in [`wait`](Self::wait) looks at its condition again.
     fn wake(&self);

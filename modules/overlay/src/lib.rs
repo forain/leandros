@@ -31,7 +31,7 @@ impl overlay_server::Waits for KernelWaits {
         let mut cond = cond;
         unsafe { sys_fsk::kapi_fs_wait_killable(Some(ask), &mut cond as *mut &mut dyn FnMut() -> bool as usize) != 0 }
     }
-    fn killed(&self) -> bool { filemap::PageStore::fatal(&self.0) }
+    fn killed(&self) -> bool { unsafe { sys_fsk::kapi_fs_dying() != 0 } }
     fn wake(&self) { unsafe { sys_fsk::kapi_fs_wait_wake() } }
 }
 
