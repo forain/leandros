@@ -268,6 +268,13 @@ pub fn released(inst: u32) {
     }
 }
 
+/// Live (inotify, fanotify) instances (for /proc/kobjcount).
+pub fn live_count() -> (usize, usize) {
+    let st = STATE.lock();
+    let fan = st.insts.values().filter(|i| i.fan).count();
+    (st.insts.len() - fan, fan)
+}
+
 pub fn exists(inst: u32) -> bool { STATE.lock().insts.contains_key(&inst) }
 
 /// Add (or update) a watch on `path`, whose inode is `id` (`nlink` names).

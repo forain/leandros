@@ -1815,30 +1815,54 @@ unsafe fn test_sendfile_offset(root: &[u8], name: &[u8]) -> bool {
 #[cfg(target_arch = "aarch64")] const KO_IOCTL: usize = 29;
 #[cfg(target_arch = "x86_64")]  const KO_IOCTL: usize = 16;
 const KO_FSOPEN: usize = 430;
+#[cfg(target_arch = "aarch64")] const KO_EPOLL_CREATE1: usize = 20;
+#[cfg(target_arch = "x86_64")]  const KO_EPOLL_CREATE1: usize = 291;
+#[cfg(target_arch = "aarch64")] const KO_MEMFD: usize = 279;
+#[cfg(target_arch = "x86_64")]  const KO_MEMFD: usize = 319;
+#[cfg(target_arch = "aarch64")] const KO_INOTIFY_INIT1: usize = 26;
+#[cfg(target_arch = "x86_64")]  const KO_INOTIFY_INIT1: usize = 294;
+#[cfg(target_arch = "aarch64")] const KO_FANOTIFY_INIT: usize = 262;
+#[cfg(target_arch = "x86_64")]  const KO_FANOTIFY_INIT: usize = 300;
+#[cfg(target_arch = "aarch64")] const KO_MQ_OPEN: usize = 180;
+#[cfg(target_arch = "x86_64")]  const KO_MQ_OPEN: usize = 240;
+#[cfg(target_arch = "aarch64")] const KO_MQ_UNLINK: usize = 181;
+#[cfg(target_arch = "x86_64")]  const KO_MQ_UNLINK: usize = 241;
 
-/// `name count` lines of /proc/kobjcount, in file order: pipe eventfd timerfd bpfprog fsctx kvmobj.
-unsafe fn kobj_read() -> Option<[i64; 6]> {
+/// The lines of /proc/kobjcount this suite makes objects of, by the kind number of `kobj_make`.
+const KO_KINDS: [&[u8]; 13] = [b"pipe", b"eventfd", b"timerfd", b"bpfprog", b"fsctx", b"kvmobj",
+    b"epoll", b"memfd", b"inotify", b"fanotify", b"pty", b"mq", b"ns"];
+const KO_NS: usize = 12;
+type KoCounts = [i64; KO_KINDS.len()];
+
+/// The counts of /proc/kobjcount, -1 for a line that is missing.
+unsafe fn kobj_read() -> Option<KoCounts> {
     let fd = open(b"/proc/kobjcount\0".as_ptr(), O_RDONLY, 0);
     if fd < 0 { return None; }
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 512];
     let n = read(fd, buf.as_mut_ptr(), buf.len());
     close(fd);
     if n <= 0 { return None; }
-    let mut out = [-1i64; 6];
-    let mut i = 0;
+    let mut out = [-1i64; KO_KINDS.len()];
     for line in buf[..n as usize].split(|&c| c == b'\n') {
-        if i >= 6 { break; }
-        if let Some(sp) = line.iter().position(|&c| c == b' ') {
-            let mut v = 0i64;
-            for &c in &line[sp + 1..] { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as i64; } }
-            out[i] = v;
-            i += 1;
-        }
+        let Some(sp) = line.iter().position(|&c| c == b' ') else { continue };
+        let Some(k) = KO_KINDS.iter().position(|&n| n == &line[..sp]) else { continue };
+        out[k] = line[sp + 1..].iter().fold(0, |v, &c| if c.is_ascii_digit() { v * 10 + (c - b'0') as i64 } else { v });
     }
     Some(out)
 }
 
-/// Create one object of kind `k` (0 pipe, 1 eventfd, 2 timerfd, 3 bpf prog, 4 fsopen ctx, 5 kvm vm); returns the fds.
+/// Waits for the count of kind `k` to be `want`: what a process held is released a little after wait4 returns.
+unsafe fn kobj_settles(k: usize, want: i64) -> bool {
+    for _ in 0..2000 {
+        if kobj_read().map_or(false, |c| c[k] == want) { return true; }
+        sched_yield();
+    }
+    false
+}
+
+/// Create one object of kind `k` (0 pipe, 1 eventfd, 2 timerfd, 3 bpf prog, 4 fsopen ctx, 5 kvm vm, 6 epoll, 7 memfd,
+/// 8 inotify, 9 fanotify, 10 pty pair, 11 message queue (unlinked), 12 IPC namespace, which this process enters); returns
+/// the fds.
 unsafe fn kobj_make(k: usize, fds: &mut [i32; 2]) -> bool {
     *fds = [-1, -1];
     match k {
@@ -1857,6 +1881,28 @@ unsafe fn kobj_make(k: usize, fds: &mut [i32; 2]) -> bool {
             fds[0] = r as i32; r >= 0
         }
         4 => { let r = syscall2(KO_FSOPEN, b"tmpfs\0".as_ptr() as usize, 0) as isize; fds[0] = r as i32; r >= 0 }
+        6 => { let r = syscall1(KO_EPOLL_CREATE1, 0) as isize; fds[0] = r as i32; r >= 0 }
+        7 => { let r = syscall2(KO_MEMFD, b"kobj\0".as_ptr() as usize, 0) as isize; fds[0] = r as i32; r >= 0 }
+        8 => { let r = syscall1(KO_INOTIFY_INIT1, 0) as isize; fds[0] = r as i32; r >= 0 }
+        9 => { let r = syscall2(KO_FANOTIFY_INIT, 0, 0) as isize; fds[0] = r as i32; r >= 0 }
+        10 => {
+            fds[0] = open(b"/dev/ptmx\0".as_ptr(), O_RDWR | 0x100, 0); // O_NOCTTY
+            if fds[0] < 0 { return false; }
+            let unlock = 0i32;
+            syscall3(KO_IOCTL, fds[0] as usize, 0x4004_5431, &unlock as *const i32 as usize); // TIOCSPTLCK
+            let r = syscall3(KO_IOCTL, fds[0] as usize, 0x5441, O_RDWR as usize | 0x100) as isize; // TIOCGPTPEER
+            fds[1] = r as i32; r >= 0
+        }
+        11 => {
+            let q = b"vfstest_kobj\0".as_ptr() as usize;
+            let r = syscall4(KO_MQ_OPEN, q, (O_CREAT | O_RDWR) as usize, 0o600, 0) as isize;
+            fds[0] = r as i32;
+            r >= 0 && syscall1(KO_MQ_UNLINK, q) as isize == 0
+        }
+        KO_NS => {
+            if syscall1(SYS_UNSHARE_RAW, 0x0800_0000) as isize != 0 { return false; } // CLONE_NEWIPC
+            fds[0] = open(b"/proc/self/ns/ipc\0".as_ptr(), O_RDONLY, 0); fds[0] >= 0
+        }
         _ => {
             let kfd = open(b"/dev/kvm\0".as_ptr(), O_RDWR, 0);
             if kfd < 0 { return false; }
@@ -1867,51 +1913,71 @@ unsafe fn kobj_make(k: usize, fds: &mut [i32; 2]) -> bool {
     }
 }
 
+/// Every way the last descriptor of kind `k` can go returns the object.
+unsafe fn kobj_kind(k: usize, sink: i32) -> bool {
+    let mut ok = true;
+    let mut fds = [-1i32; 2];
+    if k == KO_NS {
+        // This process stays in the first namespace it makes; the count starts from there.
+        if !kobj_make(k, &mut fds) { return true; }
+        close(fds[0]);
+    }
+    let Some(base) = kobj_read().map(|c| c[k]) else { return false };
+    if base < 0 { return false; } // no such line
+    if !kobj_make(k, &mut fds) { return true; } // bpf, kvm, fanotify may be unavailable: skip that kind
+    // The object is counted at all (an old namespace went as this one came).
+    if k != KO_NS && !kobj_settles(k, base + 1) { ok = false; }
+    close(fds[0]); if fds[1] >= 0 { close(fds[1]); }
+    // 1) create + close in a loop (8 live at once, exceeding nothing, many rounds).
+    for _ in 0..20 {
+        let mut held = [[-1i32; 2]; 8];
+        for h in held.iter_mut() { if !kobj_make(k, h) { ok = false; } }
+        for h in held.iter() { if h[0] >= 0 { close(h[0]); } if h[1] >= 0 { close(h[1]); } }
+    }
+    // 2) dup2 over the last fd (and over a dup'd one).
+    for _ in 0..50 {
+        let mut f = [-1i32; 2];
+        if !kobj_make(k, &mut f) { ok = false; break; }
+        if f[1] >= 0 { close(f[1]); }
+        let d = dup(f[0]);
+        if dup3(sink, f[0], 0) != f[0] { ok = false; }
+        close(f[0]);
+        if d >= 0 { close(d); }
+    }
+    if !kobj_settles(k, base) { ok = false; }
+    // 3) the last fd goes away with the process (close-on-exit), including a forked holder.
+    let pid = fork();
+    if pid == 0 {
+        let mut f = [-1i32; 2];
+        for _ in 0..4 { kobj_make(k, &mut f); }
+        exit(0);
+    }
+    let mut st: i32 = -1;
+    wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
+    ok && kobj_settles(k, base)
+}
+
 unsafe fn test_kobjcount(name: &[u8]) -> bool {
     let mut ok = true;
     let base = match kobj_read() { Some(b) => b, None => return report(name, false) };
-    let mut sink = open(b"/dev/null\0".as_ptr(), O_RDWR, 0);
-    for k in 0..6usize {
-        let mut fds = [-1i32; 2];
-        if !kobj_make(k, &mut fds) { continue; } // bpf / kvm may be unavailable: skip that kind
-        close(fds[0]); if fds[1] >= 0 { close(fds[1]); }
-        // 1) create + close in a loop (8 live at once, exceeding nothing, many rounds).
-        for _ in 0..20 {
-            let mut held = [[-1i32; 2]; 8];
-            for h in held.iter_mut() { if !kobj_make(k, h) { ok = false; } }
-            for h in held.iter() { if h[0] >= 0 { close(h[0]); } if h[1] >= 0 { close(h[1]); } }
+    let sink = open(b"/dev/null\0".as_ptr(), O_RDWR, 0);
+    for k in 0..KO_KINDS.len() {
+        let good = if k == KO_NS {
+            // In a process of its own: it leaves its IPC namespace.
+            let pid = fork();
+            if pid == 0 { exit(if kobj_kind(k, sink) { 0 } else { 1 }); }
+            pipe_wait_timeout(pid, 20_000) == Some(0)
+        } else {
+            kobj_kind(k, sink)
+        };
+        if !good || !kobj_settles(k, base[k]) {
+            ok = false;
+            write(1, b"INFO: kobjcount ".as_ptr(), 16);
+            write(1, KO_KINDS[k].as_ptr(), KO_KINDS[k].len());
+            write(1, b" wrong\n".as_ptr(), 7);
         }
-        // 2) dup2 over the last fd (and over a dup'd one).
-        for _ in 0..50 {
-            let mut f = [-1i32; 2];
-            if !kobj_make(k, &mut f) { ok = false; break; }
-            if f[1] >= 0 { close(f[1]); }
-            let d = dup(f[0]);
-            if dup3(sink, f[0], 0) != f[0] { ok = false; }
-            close(f[0]);
-            if d >= 0 { close(d); }
-        }
-        let mid = kobj_read().unwrap_or([-2; 6]);
-        if mid[k] != base[k] { ok = false; }
-        // 3) the last fd goes away with the process (close-on-exit), including a forked holder.
-        let pid = fork();
-        if pid == 0 {
-            let mut f = [-1i32; 2];
-            for _ in 0..4 { kobj_make(k, &mut f); }
-            exit(0);
-        }
-        let mut st: i32 = -1;
-        wait4(pid, &mut st as *mut i32, 0, core::ptr::null_mut());
-        // Teardown is asynchronous to wait4: give the VFS a few yields.
-        let mut now = kobj_read().unwrap_or([-2; 6]);
-        let mut spins = 0;
-        while now[k] != base[k] && spins < 2000 { sched_yield(); now = kobj_read().unwrap_or([-2; 6]); spins += 1; }
-        if now[k] != base[k] { ok = false; }
     }
-    if sink >= 0 { close(sink); sink = -1; }
-    let _ = sink;
-    let end = kobj_read().unwrap_or([-2; 6]);
-    if end != base { ok = false; }
+    if sink >= 0 { close(sink); }
     report(name, ok)
 }
 

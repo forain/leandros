@@ -52,6 +52,9 @@ static MQS: Mutex<Vec<Option<Mq>>> = Mutex::new(Vec::new());
 
 pub fn key(slot: usize) -> u64 { sched::poll_key(sched::poll_class::MQ, slot as u32) }
 
+/// Live queues, unlinked ones that are still open included (for /proc/kobjcount).
+pub fn live_count() -> usize { MQS.lock().iter().flatten().count() }
+
 fn clean_name(name: &[u8]) -> Result<&[u8], isize> {
     let n = name.strip_prefix(b"/").unwrap_or(name);
     if n.is_empty() { return Err(-22); }
