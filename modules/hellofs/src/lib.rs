@@ -3,8 +3,9 @@
 //! of the kernel (orch/designs/fskmod-plan.md, lane kfsabi). docs/design/fs-module-abi.md says how to write one.
 //!
 //! Tree: `hello.txt` (a fixed text), `lnk` -> `hello.txt`, `dir/inner` and, when mounted on a block
-//! device (`mount -t hellofs -o ro /dev/vdX /mnt`), `block0`: the device's first sector, read through
-//! `kapi_blk_raw_read`.
+//! device, `block0`: the device's first sector, read through `kapi_blk_raw_read`. As in Linux a type either
+//! needs a block device or gets none, whatever its source is called, so there are two: `hellofs` without
+//! one, and `hellobdev` (`mount -t hellobdev -o ro /dev/vdX /mnt`).
 #![no_std]
 extern crate alloc;
 
@@ -134,12 +135,13 @@ impl AddressSpaceOps for HelloFs {
     }
 }
 
-struct HelloType;
-static TYPE: HelloType = HelloType;
+/// `bdev`: the type that is mounted on a block device.
+struct HelloType { bdev: bool }
+static TYPES: [HelloType; 2] = [HelloType { bdev: false }, HelloType { bdev: true }];
 
 impl FsType for HelloType {
-    fn name(&self) -> &'static str { "hellofs" }
-    fn flags(&self) -> FsTypeFlags { FsTypeFlags(KFST_RDONLY_ONLY) }
+    fn name(&self) -> &'static str { if self.bdev { "hellobdev" } else { "hellofs" } }
+    fn flags(&self) -> FsTypeFlags { FsTypeFlags(KFST_RDONLY_ONLY | if self.bdev { FsTypeFlags::REQUIRES_DEV } else { 0 }) }
     fn params(&self) -> &'static [FsParam] { &[FsParam { name: "fd", kind: FsParamKind::Fd }] }
     fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
         let (dev, ss) = match ctx.dev {
@@ -290,30 +292,37 @@ fn selftest() -> String {
     String::from("ok serve")
 }
 
-static REG: spin::Mutex<Option<shim::Registration>> = spin::Mutex::new(None);
+static REG: spin::Mutex<Vec<shim::Registration>> = spin::Mutex::new(Vec::new());
 
 fn init() -> i32 {
     let free = unsafe { sys_fs::kapi_free_bytes() };
     if free == 0 { kerr!("hellofs: kapi_free_bytes is 0"); return -5; }
-    match shim::register(kmod_rt::owner(), &TYPE) {
-        Ok(r) => {
-            let name = b"hellochr";
-            let h = unsafe { sys_fsk::kapi_chrdev_register(kmod_rt::owner(), 10, 232, name.as_ptr(), name.len(), &CHR_OPS, CHR_CTX) };
-            if h <= 0 { kerr!("hellofs: chrdev register failed {}", h); let _ = shim::unregister(r); return h as i32; }
-            CHR.store(h, Ordering::SeqCst);
-            *REG.lock() = Some(r); kinfo!("hellofs: type registered, /dev/hellochr handle {}", h); 0
+    for t in &TYPES {
+        match shim::register(kmod_rt::owner(), t) {
+            Ok(r) => REG.lock().push(r),
+            Err(e) => { kerr!("hellofs: register {} failed {}", t.name(), e); unregister_types(); return e; }
         }
-        Err(e) => { kerr!("hellofs: register failed {}", e); e }
+    }
+    let name = b"hellochr";
+    let h = unsafe { sys_fsk::kapi_chrdev_register(kmod_rt::owner(), 10, 232, name.as_ptr(), name.len(), &CHR_OPS, CHR_CTX) };
+    if h <= 0 { kerr!("hellofs: chrdev register failed {}", h); unregister_types(); return h as i32; }
+    CHR.store(h, Ordering::SeqCst);
+    kinfo!("hellofs: types registered, /dev/hellochr handle {}", h);
+    0
+}
+
+fn unregister_types() {
+    let l = core::mem::take(&mut *REG.lock());
+    for r in l {
+        match shim::unregister(r) {
+            Ok(()) => kinfo!("hellofs: type unregistered"),
+            Err((e, _)) => kerr!("hellofs: unregister failed {}", e),
+        }
     }
 }
 
 fn exit() {
     let h = CHR.swap(0, Ordering::SeqCst);
     if h > 0 { let r = unsafe { sys_fsk::kapi_chrdev_unregister(h) }; if r != 0 { kerr!("hellofs: chrdev unregister failed {}", r); } }
-    if let Some(r) = REG.lock().take() {
-        match shim::unregister(r) {
-            Ok(()) => kinfo!("hellofs: type unregistered"),
-            Err((e, _)) => kerr!("hellofs: unregister failed {}", e),
-        }
-    }
+    unregister_types();
 }

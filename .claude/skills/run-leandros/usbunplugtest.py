@@ -754,12 +754,23 @@ def phase_readers(arch, run_id, env):
         nodes = re.findall(r"\b(event\d+)\b", sh("ls /dev/input", 20))
         if "event2" not in nodes: print(f"  no USB keyboard node: {nodes}"); return False
         rounds("boot", "/dev/input/event2")
-        drv("qmp", "device_del", json.dumps({"id": "usbkbd"}), timeout=60); time.sleep(3)
-        drv("qmp", "device_add", json.dumps({"driver": "usb-kbd", "bus": "xhci.0", "id": "kbdh"}), timeout=60); time.sleep(4)
-        nodes = re.findall(r"\b(event\d+)\b", sh("ls /dev/input", 20))
-        hot = [n for n in nodes if n not in ("event0", "event1") and n != "hotplug"]
-        if not hot: print(f"  hot-added keyboard has no node: {nodes}"); return False
-        rounds("hot", "/dev/input/" + hot[0])
+        # The keyboard's node is known by its name: the tablet and a PS/2 mouse have nodes of their own.
+        def kbd_nodes(want):
+            t0 = time.time()
+            while True:
+                l = re.findall(r"/sys/class/input/(event\d+)/", sh("grep -l 'USB Keyboard' /sys/class/input/event*/device/name", 20))
+                if bool(l) == want or time.time() - t0 > REPLUG_S: return l, time.time() - t0
+                time.sleep(0.5)
+        drv("qmp", "device_del", json.dumps({"id": "usbkbd"}), timeout=60)
+        left, t_del = kbd_nodes(False)
+        rc, o = drv("qmp", "device_add", json.dumps({"driver": "usb-kbd", "bus": "xhci.0", "id": "kbdh"}), timeout=60)
+        hot, t_add = kbd_nodes(True)
+        print(f"  keyboard gone after {t_del:.1f} s, back after {t_add:.1f} s as {hot} (device_add rc={rc})")
+        if left: ok = False; print(f"  FAIL: the unplugged keyboard kept its node: {left}")
+        elif not hot: ok = False; print(f"  FAIL: hot-added keyboard has no node: {o.strip()[-100:]}")
+        else: rounds("hot", "/dev/input/" + hot[0])
+        if not ok:
+            for l in [l for l in serial_log(run_id).splitlines() if re.search(r"\[(USB|XHCI|EVDEV)", l)][-15:]: print("  " + l.strip()[-150:])
     finally:
         drv("stop", timeout=60)
     return ok

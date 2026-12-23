@@ -7,7 +7,8 @@ private CONFIG_MODULES=y variant of the tree (KMOD_EXTRA=hellofs) and boots it w
   mount       mount -t hellofs -o ro: read a file (page cache fill through the module's read_run), list, readlink, subdir
   refuse      a read-write mount is EROFS; a bad option is refused by the module
   EBUSY       rmmod while mounted is refused and the module stays Live
-  device      mounted on the NVMe disk, block0 is the disk's first sector (kapi_blk_raw_read / kapi_blk_info)
+  device      the module's second type, hellobdev, needs a block device: mounted on the NVMe disk, block0 is the disk's first sector (kapi_blk_raw_read / kapi_blk_info);
+              hellofs itself takes none, whatever its source is called
   unload      umount, rmmod, type gone from /proc/filesystems, reload x3 with a mount each time
   autoload    (lane fsautoload) mount -t hellofs with the module NOT loaded loads it through the `fs hellofs hellofs` alias and
               mounts; fsopen does the same; an unknown / unaliased type name (nosuchfs, jfs, a path-like name) loads nothing
@@ -149,15 +150,17 @@ def main():
         # lane fusekapi: the generic module kapi set (kstore page cache, user copy, cred, poll wait, Serve callbacks) through /dev/hellochr
         o = run("echo selftest > /dev/hellochr; echo W_RC=$?; dd if=/dev/hellochr bs=64 count=1 2>/dev/null; echo; echo K_END")
         check("kapi selftest: kstore + copy + cred + poll wait + Serve callbacks", "W_RC=0" in o and re.search(r"\nok serve\s", o.replace("\r", "")) is not None, o.strip()[-300:])
-        o = run("umount /mnt/h; echo UM_RC=$?; mount -t hellofs -o ro /dev/nvme0n1 /mnt/h; echo DEVMNT_RC=$?; ls /mnt/h | tr '\\n' ' '; echo; head -c %d /mnt/h/block0; echo; echo D_END" % len(MAGIC))
+        o = run("umount /mnt/h; echo UM_RC=$?; mount -t hellofs -o ro /dev/nvme0n1 /mnt/h; echo NODEV_RC=$? NODEV_BLOCK0=$(ls /mnt/h | grep -c block0); umount /mnt/h; mount -t hellobdev -o ro /dev/nvme0n1 /mnt/h; echo DEVMNT_RC=$?; ls /mnt/h | tr '\\n' ' '; echo; head -c %d /mnt/h/block0; echo; echo D_END" % len(MAGIC))
         check("umount", "UM_RC=0" in o, o.strip()[-200:])
+        check("a type that needs no device takes none, also when its source is called like one",
+              "NODEV_RC=0 NODEV_BLOCK0=0" in o, o.strip()[-300:])
         check("mount on the NVMe disk", "DEVMNT_RC=0" in o, o.strip()[-300:])
         check("block0 is the disk's first sector (kapi_blk_raw_read)", MAGIC.decode() in o, o.strip()[-300:])
         # fd -> connection kapi and the chrdev busy kind
         o = run("mkdir -p /mnt/h2 /mnt/h3; exec 3<>/dev/hellochr; mount -t hellofs -o ro,fd=3 none /mnt/h2; echo FD_RC=$?; cat /mnt/h2/hello.txt; "
                 "mount -t hellofs -o ro,fd=77 none /mnt/h3; echo FDBAD_RC=$?; mount -t hellofs -o ro,fd=0 none /mnt/h3; echo FD0_RC=$?; "
                 "umount /mnt/h2; umount /mnt/h; echo UMX_RC=$?; kmodctl rmmod hellofs; echo CBUSY_RC=$?; grep '^hellofs ' /proc/modules; "
-                "exec 3>&-; mount -t hellofs -o ro /dev/nvme0n1 /mnt/h; echo REMNT_RC=$?; echo FD_END")
+                "exec 3>&-; mount -t hellobdev -o ro /dev/nvme0n1 /mnt/h; echo REMNT_RC=$?; echo FD_END")
         check("mount(fd=N): a /dev/hellochr descriptor resolves to its open file description", "FD_RC=0" in o and "hello from" in o, o.strip()[-300:])
         check("mount(fd=N): a bad fd and a non-hellochr fd are refused", re.search(r"FDBAD_RC=[1-9]", o) is not None and re.search(r"FD0_RC=[1-9]", o) is not None, o.strip()[-300:])
         check("rmmod refused (chrdev busy) while /dev/hellochr is open and nothing is mounted", "UMX_RC=0" in o and re.search(r"CBUSY_RC=[1-9]", o) is not None and re.search(r"^hellofs .*Live", o, re.M) is not None, o.strip()[-300:])
