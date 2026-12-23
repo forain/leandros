@@ -21,8 +21,11 @@ unsafe fn ovl_syncfs(opts: &[u8]) -> isize {
     r
 }
 
+pub(super) const RELEASED: &[u8] = b"/tmp/fuse-released\0";
+
 /// A daemon whose root holds the files "hang" (node 2: its OPEN is never answered), "rhang" (3: its READs are never
-/// answered) and "stream" (4: the same, opened with FOPEN_STREAM; WRITEs are answered).
+/// answered) and "stream" (4: the same, opened with FOPEN_STREAM; WRITEs are answered). A RELEASE of 3 or 4 leaves the
+/// file `RELEASED`.
 pub(super) unsafe fn daemon8(fd: i32) -> ! {
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 256] = [0; 256];
@@ -46,6 +49,7 @@ pub(super) unsafe fn daemon8(fd: i32) -> ! {
             14 if node >= 3 => { p64(&mut out[16..], 0, 1); p32(&mut out[16..], 8, if node == 4 { 1 | 16 } else { 1 }); blen = 16; }
             14 | 27 => { p64(&mut out[16..], 0, 1); blen = 16; }
             17 => { p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
+            18 if node >= 3 => { let f = open(RELEASED.as_ptr(), O_RDWR | O_CREAT, 0o644); if f >= 0 { close(f); } }
             28 | 25 | 18 | 29 | 38 => {}
             _ => err = -38,
         }

@@ -1737,6 +1737,8 @@ fn each_of<T>(tab: &Mutex<Vec<T>>, id: fn(&T) -> u32, get: for<'a> fn(&'a T) -> 
         let t = tab.lock();
         if t.len() <= ids.capacity() { ids.extend(t.iter().map(id)); break; }
     }
+    // Room for usual names, so that most are copied with one look.
+    if !ids.is_empty() && (row.device.try_reserve(64).is_err() || row.mountpoint.try_reserve(64).is_err()) { return false; }
     for (i, &want) in ids.iter().enumerate() {
         loop {
             let (nd, nm);
