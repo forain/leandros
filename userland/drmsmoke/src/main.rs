@@ -107,6 +107,7 @@ const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
 
 const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
+const ENOMEM: i32 = 12;
 const ETIME: i32 = 62;
 const ENOSYS: i32 = 38;
 const EACCES: i32 = 13;
@@ -503,6 +504,7 @@ extern "C" {
     pub fn mmap(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int,
                 fd: c_int, offset: i64) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, len: size_t) -> c_int;
+    pub fn mremap(addr: *mut c_void, old: size_t, new: size_t, flags: c_int, ...) -> *mut c_void;
     // Syncobj timeouts are ABSOLUTE CLOCK_MONOTONIC nanoseconds, so the test
     // has to read the same clock the kernel compares against.
     pub fn clock_gettime(clk_id: c_int, tp: *mut timespec) -> c_int;
@@ -2121,6 +2123,37 @@ unsafe fn maplife_check(fd: c_int, name: &[u8], base: *mut u8, n: usize, token: 
     fails
 }
 
+/// mremap of a dma-buf mapping: it may grow up to the end of the buffer and shows its frames there, but not past it (ENOMEM),
+/// and a refused one is left as it was. `size`: bytes of the buffer behind `fd`.
+unsafe fn dmabuf_grow(fd: c_int, size: usize) -> bool {
+    const MAYMOVE: c_int = 1;
+    let size = size.div_ceil(4096) * 4096;
+    if size < 2 * 4096 { return false; }
+    let all = mmap(core::ptr::null_mut(), size as size_t, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    let part = mmap(core::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if all as isize == -1 || part as isize == -1 { return false; }
+    let last = (all as *mut u8).add(size - 4) as *mut u32;
+    let keep = last.read_volatile();
+    last.write_volatile(0xD3A8_0F01);
+    // From one page past the end, and by one page from the whole buffer.
+    let a = mremap(part, 4096, (size + 4096) as size_t, MAYMOVE);
+    let ea = errno();
+    let b = mremap(all, size as size_t, (size + 4096) as size_t, MAYMOVE);
+    let eb = errno();
+    let refused = a as isize == -1 && ea == ENOMEM && b as isize == -1 && eb == ENOMEM;
+    // Both are still there; up to the end it works.
+    let mut ok = false;
+    if refused {
+        (part as *mut u32).write_volatile((part as *mut u32).read_volatile());
+        let g = mremap(part, 4096, size as size_t, MAYMOVE);
+        ok = g as isize != -1 && ((g as *mut u8).add(size - 4) as *mut u32).read_volatile() == 0xD3A8_0F01;
+        if g as isize != -1 { munmap(g, size as size_t); }
+        last.write_volatile(keep);
+        munmap(all, size as size_t);
+    }
+    refused && ok
+}
+
 // ── Lane drmtoken (L1.14): mmap tokens are scoped to the drm_file ─────────────
 // A creates a dumb BO and writes a secret; a forked child opens the node AFRESH
 // (its own drm_file, no handle on the BO), receives the token over a pipe and
@@ -2190,6 +2223,7 @@ unsafe fn tokenscope_cases(fd: c_int) -> (i32, i32) {
     let rc = if child > 0 && waitpid(child, &mut st, 0) == child && st & 0x7f == 0 { (st >> 8) & 0xff } else { 8 };
     if !report(b"TOKENSCOPE_FOREIGN_OPEN_REFUSED", rc & (1 | 4 | 8) == 0) { fails += 1; }
     if !report(b"TOKENSCOPE_PRIME_IMPORT_MAPS", rc & (2 | 4 | 8) == 0) { fails += 1; }
+    if !report(b"DMABUF_MREMAP_NOT_PAST_END", dmabuf_grow(ph.fd, c.size as usize)) { fails += 1; }
     close(ph.fd);
     let mut h = c.handle;
     ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut h as *mut u32);

@@ -1283,6 +1283,19 @@ unsafe fn ph_unmapmid() -> bool {
     pass(n, b"munmap of guest RAM under a running vCPU: NPT flush + kick, next fault exits INTERNAL_ERROR (17)")
 }
 
+/// inc %bx; mov %bx, 0x2000; jmp back: a store that the MMIO path can decode too.
+const G_STORE: [u8; 7] = [0x43, 0x89, 0x1e, 0x00, 0x20, 0xeb, 0xf9];
+
+unsafe fn ph_pinslot() -> bool {
+    let n = b"pinslot";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, &G_STORE) else { return false };
+    // Slot 0 ends before the page the guest stores to: that one is slot 1's.
+    if set_slot(x.vm, 0, 0, 0, 0, x.ram) != 0 || set_slot(x.vm, 0, 0, 0, 0x2000, x.ram) != 0 { return fail(n, b"slot 0 errno", errno() as u64); }
+    pin_slot(n, x.vm, x.vcpu, x.run, 0x2000)
+}
+
 unsafe fn ph_forkvm() -> bool {
     let n = b"forkvm";
     let kvm = open_kvm();
@@ -2412,10 +2425,10 @@ unsafe fn ph_vmstop() -> bool {
     pass(n, b"SIGSTOP and SIGCONT reach a VMM with a spinning guest, a halted one, and a thread that waits for the vCPU")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 42] = [
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 43] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
-    (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
+    (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"pinslot", ph_pinslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
     (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
     (b"specctrl", ph_specctrl), (b"hostinsn", ph_hostinsn), (b"drswitch", ph_drswitch), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev), (b"vcpushare", ph_vcpushare),
