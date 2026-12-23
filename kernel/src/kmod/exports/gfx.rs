@@ -45,12 +45,24 @@ pub extern "C" fn kapi_page_free_pinned(phys: u64, order: u32) -> bool {
     crate::kmod::lower::note_page_free(phys, order);
     // Untracked blocks go back to the buddy allocator through kva's gate (parked while a kernel unmap
     // shootdown is unacked, since a module's vmap of these pages may be the one still in flight).
-    if !mm::pageref::any_tracked(phys as usize, mm::buddy::PAGE_SIZE << order) {
-        mm::kva::free_frames(phys as usize, order as usize, mm::kva::buddy_free);
-        return false;
-    }
-    mm::pageref::free_block_pinned(phys as usize, order as usize)
+    drivers::drm_device_interface::pages_free(phys as usize, order as usize)
 }
+
+/// A zeroed block of 2^order pages for a buffer object, charged to the calling user. 0: no memory, or the user is at
+/// the limit. Free it with `kapi_page_free_pinned`.
+#[no_mangle]
+pub extern "C" fn kapi_gpu_pages_alloc(order: u32) -> u64 {
+    if order as usize >= mm::buddy::MAX_ORDER { return 0; }
+    let p = drivers::drm_device_interface::pages_alloc(order as usize).map_or(0, |p| p as u64);
+    crate::kmod::lower::note_page_alloc(p, order);
+    p
+}
+/// Charge pages the module already has to the calling user; false: the user is at the limit.
+#[no_mangle]
+pub extern "C" fn kapi_gpu_pages_charge(phys: u64, pages: usize) -> bool { drivers::drm_device_interface::pages_charge(phys as usize, pages) }
+/// Clear a large range, with windows for interrupts where they are allowed.
+#[no_mangle]
+pub extern "C" fn kapi_gpu_pages_zero(phys: u64, len: usize) { drivers::drm_device_interface::pages_zero(phys as usize, len) }
 
 /// `out[0]` = total pages, `out[1]` = free pages, `out[2]` = page size.
 #[no_mangle]

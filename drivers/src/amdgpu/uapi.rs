@@ -190,7 +190,7 @@ impl State {
             for o in self.opens.values_mut() { o.va.retain(|_, m| m.obj != obj); }
             crate::kenv::drm::offset_release(b.phys);
             if b.in_vram { VRAM_USED.fetch_sub(b.size, Ordering::Relaxed); } else { GTT_USED.fetch_sub(b.size, Ordering::Relaxed); }
-            crate::kenv::mm::pageref::free_block_pinned(b.phys as usize, b.order);
+            crate::kenv::drm::pages_free(b.phys as usize, b.order);
             ulog!(2, "bo {} freed ({} KiB)", obj, b.size >> 10);
         }
     }
@@ -323,10 +323,15 @@ fn gem_create(a: u64, open_id: u32) -> Result<usize, i32> {
     let in_vram = want_vram && vram_fits;
     if want_vram && !vram_fits && c.domains & (AMDGPU_GEM_DOMAIN_GTT | AMDGPU_GEM_DOMAIN_CPU) == 0 { return Err(ENOMEM); }
     let order = (size / 4096).next_power_of_two().trailing_zeros() as usize;
+    STATE.lock().open(open_id)?;
+    // A large object takes long to clear: not with the state locked.
+    let phys = crate::kenv::drm::pages_alloc(order).ok_or(ENOMEM)? as u64;
     let mut st = STATE.lock();
-    st.open(open_id)?;
-    let phys = crate::kenv::mm::buddy::alloc(order).ok_or(ENOMEM)? as u64;
-    unsafe { core::ptr::write_bytes(crate::kenv::mm::phys_to_virt(phys as usize) as *mut u8, 0, size as usize); }
+    if let Err(e) = st.open(open_id) {
+        drop(st);
+        crate::kenv::drm::pages_free(phys as usize, order);
+        return Err(e);
+    }
     if in_vram { VRAM_USED.fetch_add(size, Ordering::Relaxed); } else { GTT_USED.fetch_add(size, Ordering::Relaxed); }
     let obj = st.next_obj;
     st.next_obj += 1;

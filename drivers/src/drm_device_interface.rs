@@ -1481,7 +1481,7 @@ struct drm_virtgpu_context_init {
     ctx_set_params: u64,
 }
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use alloc::vec;
 use alloc::collections::VecDeque;
@@ -1641,13 +1641,12 @@ pub fn sg_pages_of_obj(obj: u32) -> Option<alloc::vec::Vec<usize>> {
 /// Return a dumb buffer's pages to the buddy allocator, contiguous or scattered.
 fn dumb_free_backing(b: &DumbBuf) {
     v3d_dumb_va_release(b.obj);
-    bo_uncharge(b.obj);
     if !b.sg {
-        bo_free_block(b.phys, b.order);
+        pages_free(b.phys, b.order);
         return;
     }
     if let Some(frames) = DUMB_SG.lock().remove(&b.obj) {
-        for (p, o) in frames { bo_free_block(p, o); }
+        for (p, o) in frames { pages_free(p, o); }
     }
 }
 
@@ -1665,36 +1664,146 @@ fn dumb_free_backing(b: &DumbBuf) {
 // `sys_mmap` installs them with `map_shared_frames`, whose VMA owns those pins.
 // munmap (also partial), mremap, fork (each child VMA takes its own +1) and
 // exit already release such a VMA page by page with `unref_or_free`. The BO's
-// own teardown releases its pages through `bo_free_block`, which frees the
-// block whole when nothing else holds a page of it, and otherwise drops the
-// owner's reference page by page so the last holder frees each page.
+// own teardown releases its pages through `pages_free`, which frees the
+// block whole when nothing else holds a page of it, and otherwise keeps it
+// until the last mapping is gone.
 //
 // Ordering: a pin finds the BO under its map lock; teardown removes the record
 // under that same lock before it frees. A pin therefore either lands before
 // the removal (and teardown sees the page tracked) or finds nothing.
 
-/// Buffer pages per user (`drm_quota`).
+/// Buffer pages per user (`drm_quota`). Leaf lock.
 static BO_LEDGER: Mutex<crate::drm_quota::Ledger> = Mutex::new(crate::drm_quota::Ledger::new());
 
-/// Charge the pages of a new BO object to the calling user: at most three
-/// quarters of the memory for one user, unlimited with CAP_SYS_RESOURCE (and
-/// for the kernel itself). ENOMEM above that, and nothing is charged.
-fn bo_charge(obj: u32, pages: usize) -> Result<(), DriverError> {
-    if sched::caps::host_capable(CAP_SYS_RESOURCE) { return Ok(()); }
-    let uid = sched::ruid_of(sched::current_pid());
-    if BO_LEDGER.lock().charge(uid, obj, pages, mm::buddy::total_pages() / 4 * 3) { Ok(()) } else { Err(DriverError::Errno(12)) }
+/// The calling user, and the pages they may have: three quarters of the
+/// memory. `None` with CAP_SYS_RESOURCE (and for the kernel itself): no limit, not counted.
+fn bo_limit() -> Option<(u32, usize)> {
+    const CAP_SYS_RESOURCE: u32 = 24;
+    if sched::caps::host_capable(CAP_SYS_RESOURCE) { return None; }
+    Some((sched::ruid_of(sched::current_pid()), mm::buddy::total_pages() / 4 * 3))
 }
 
-const CAP_SYS_RESOURCE: u32 = 24;
+/// Charge the pages `[phys, phys + pages * 4096)` of a new buffer to the
+/// calling user. False above the limit, and nothing is charged.
+/// The charge ends when `pages_free` has given the pages back.
+pub fn pages_charge(phys: usize, pages: usize) -> bool {
+    let Some((uid, limit)) = bo_limit() else { return true };
+    if BO_LEDGER.lock().charge(uid, phys >> 12, pages, limit) { return true; }
+    // Buffers that are gone may still be charged because their last unmapping was just now.
+    lingering_reap();
+    BO_LEDGER.lock().charge(uid, phys >> 12, pages, limit)
+}
 
-/// The object is gone.
-fn bo_uncharge(obj: u32) { BO_LEDGER.lock().uncharge(obj); }
+/// The same for an object that has no pages here: it counts as one.
+fn bo_charge_obj(obj: u32) -> Result<(), DriverError> {
+    let Some((uid, limit)) = bo_limit() else { return Ok(()) };
+    if BO_LEDGER.lock().charge_obj(uid, obj, limit) { Ok(()) } else { Err(DriverError::Errno(12)) }
+}
+fn bo_uncharge_obj(obj: u32) { BO_LEDGER.lock().uncharge_obj(obj); }
 
-/// Free a BO backing block of `2^order` pages at `phys`, honouring mmap pins.
-fn bo_free_block(phys: usize, order: usize) {
-    if mm::pageref::free_block_pinned(phys, order) {
-        BO_FREES_DEFERRED.fetch_add(1, Ordering::Relaxed);
+/// A zeroed block of `2^order` pages for a buffer, below the physical address `below`
+/// (`usize::MAX` = anywhere), charged to the calling user.
+/// `Err(true)`: the user is at the limit; `Err(false)`: no such block is free.
+fn block_alloc(order: usize, below: usize) -> Result<usize, bool> {
+    let get = || if below == usize::MAX { mm::buddy::alloc(order) } else { mm::buddy::alloc_below(order, below) };
+    let phys = match get() {
+        Some(p) => p,
+        None => { lingering_reap(); get().ok_or(false)? }
+    };
+    if !pages_charge(phys, 1 << order) { mm::buddy::free(phys, order); return Err(true); }
+    pages_zero(phys, 4096usize << order);
+    Ok(phys)
+}
+
+/// `block_alloc` for the GPU backends. Give the block back with `pages_free`.
+pub fn pages_alloc(order: usize) -> Option<usize> { block_alloc(order, usize::MAX).ok() }
+
+/// Clear `[phys, phys + len)`, which may be large: where interrupts are masked
+/// and no spin lock is held, they get a window every 2 MiB.
+pub fn pages_zero(phys: usize, len: usize) {
+    const STEP: usize = 2 << 20;
+    let base = mm::phys_to_virt(phys) as *mut u8;
+    let mut off = 0;
+    while off < len {
+        let n = (len - off).min(STEP);
+        unsafe { ptr::write_bytes(base.add(off), 0, n); }
+        off += n;
+        if off < len && sched::irqs_masked() && sched::current_pid() != 0
+            && !sched::irqctx::in_interrupt() && sched::irqctx::atomic_depth() == 0 && sched::spinheld::held() == 0 {
+            // No task switch: the caller holds pages nobody else knows about.
+            sched::preempt_disable();
+            sched::irq_window();
+            sched::preempt_enable_no_resched();
+        }
     }
+}
+
+/// A buffer is done with the `2^order` pages at `phys`. Pages of a charged
+/// block that is still mapped stay with the kernel, and charged, until the last
+/// mapping is gone, as in Linux, where a mapping holds the whole object. A
+/// block without a charge goes back page by page (`free_block_pinned`).
+/// True when some page was still held.
+pub fn pages_free(phys: usize, order: usize) -> bool {
+    let len = mm::buddy::PAGE_SIZE << order;
+    if !mm::pageref::any_tracked(phys, len) { block_give_back(phys, order); return false; }
+    BO_FREES_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    let queued = BO_LEDGER.lock().is_charged(phys >> 12) && {
+        let mut l = LINGERING.lock();
+        let ok = l.try_reserve(1).is_ok();
+        if ok { mm::pageref::watch_releases(true); l.push(Lingering { phys, order, clear: 0 }); }
+        ok
+    };
+    if queued {
+        // The last mapping may have gone before the push.
+        lingering_kick();
+    } else {
+        BO_LEDGER.lock().uncharge(phys >> 12, 1 << order);
+        mm::pageref::free_block_pinned(phys, order);
+    }
+    true
+}
+
+/// End the charge, then free: once free, the pages may be charged to somebody else.
+fn block_give_back(phys: usize, order: usize) {
+    BO_LEDGER.lock().uncharge(phys >> 12, 1 << order);
+    // Through kva's gate: a module's mapping of these pages may still be going away.
+    mm::kva::free_frames(phys, order, mm::kva::buddy_free);
+}
+
+/// A block whose buffer is gone and that some process still maps.
+struct Lingering {
+    phys: usize,
+    order: usize,
+    /// Bytes from the start that nobody maps. They stay so: only a mapping of
+    /// a page can give rise to another one.
+    clear: usize,
+}
+/// Leaf lock.
+static LINGERING: Mutex<Vec<Lingering>> = Mutex::new(Vec::new());
+
+/// Free the lingering blocks nobody maps any more. Task context, no lock held.
+fn lingering_reap() {
+    let mut list = ::core::mem::take(&mut *LINGERING.lock());
+    list.retain_mut(|b| {
+        let len = mm::buddy::PAGE_SIZE << b.order;
+        if let Some(off) = mm::pageref::first_tracked(b.phys + b.clear, len - b.clear) { b.clear += off; return true; }
+        block_give_back(b.phys, b.order);
+        mm::pageref::watch_releases(false);
+        false
+    });
+    if list.is_empty() { return; }
+    let mut l = LINGERING.lock();
+    // What was queued meanwhile is the shorter list.
+    ::core::mem::swap(&mut *l, &mut list);
+    l.append(&mut list);
+}
+
+/// Look at the lingering blocks soon. Any context: `mm::pageref` calls it after
+/// an unmapping gave pages back while there are such blocks.
+pub fn lingering_kick() {
+    extern "C" fn run(_: usize) { lingering_reap(); }
+    static WORK: sched::workqueue::Work = sched::workqueue::Work::new(run, 0);
+    sched::workqueue::queue_work(&WORK);
 }
 
 /// BO teardowns that found a page still mapped (diagnostic).
@@ -2347,7 +2456,7 @@ pub fn drm_release_open(open_id: u32) {
     // Its property blobs.
     {
         let mut own = BLOB_OWNERS.lock();
-        let ids: Vec<u32> = own.iter().filter(|(_, o)| o.0 == open_id).map(|(&id, _)| id).collect();
+        let ids: Vec<u32> = own.map.iter().filter(|(_, o)| o.0 == open_id).map(|(&id, _)| id).collect();
         for id in ids { prop_blob_drop(&mut own, id); }
     }
 
@@ -2808,8 +2917,10 @@ fn fb_set_resource_id(handle: u32, res_id: u32) {
 // to go. The console reclaim that follows a close (or the compositor's next
 // present) re-points it.
 
-/// Framebuffers one open may have.
-const FBS_PER_OPEN: usize = 4096;
+/// Framebuffers one user may have.
+const FBS_PER_USER: usize = 16384;
+/// How many each user has. Leaf lock.
+static FB_USERS: Mutex<crate::drm_quota::Users> = Mutex::new(crate::drm_quota::Users::new());
 
 /// Framebuffers removed while they were the live scanout (scanout disabled).
 static FB_SCANOUT_DISABLES: AtomicU64 = AtomicU64::new(0);
@@ -2917,7 +3028,7 @@ fn fb_release_open(open_id: u32) {
         gone
     };
     FB_SWEPT.fetch_add(gone.len() as u64, Ordering::Relaxed);
-    for fb in &gone { fb_unref_all(fb); }
+    for fb in &gone { FB_USERS.lock().sub(fb.uid, 1); fb_unref_all(fb); }
     ext_fb_destroy(&ext);
 }
 
@@ -3892,7 +4003,7 @@ fn blob_unref(obj: u32, detach_ctx: u32) -> bool {
     let dead = if zero { m.remove(&obj) } else { None };
     drop(m); // never hold a BO map across the device round-trip
     if let Some(o) = dead.as_ref() {
-        bo_uncharge(obj);
+        bo_uncharge_obj(obj);
         crate::drm_offset::release(o.phys as u64);
         crate::drm_offset::release(o.map_phys);
     }
@@ -3968,7 +4079,7 @@ fn blob_unref(obj: u32, detach_ctx: u32) -> bool {
             }
         }
         if o.phys != 0 {
-            bo_free_block(o.phys, o.order);
+            pages_free(o.phys, o.order);
         }
         let _ = o.size;
     }
@@ -4146,25 +4257,38 @@ pub fn blob_map_cache_type(phys: u64) -> u32 {
 // from later commits, so they must outlive the ioctl that created them.
 static BLOBS: Mutex<BTreeMap<u32, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
-/// Property blobs clients created: id -> (open, bytes). They end with their
-/// open and only it destroys them; the kernel's own blobs are not in here.
-/// Lock order: before `BLOBS`.
-static BLOB_OWNERS: Mutex<BTreeMap<u32, (u32, usize)>> = Mutex::new(BTreeMap::new());
+/// Property blobs clients created. They end with their open and only it
+/// destroys them; the kernel's own blobs are not in here. Lock order: before `BLOBS`.
+static BLOB_OWNERS: Mutex<PropOwners> = Mutex::new(PropOwners { map: BTreeMap::new(), kept: Vec::new(), users: crate::drm_quota::Users::new() });
+
+struct PropOwners {
+    /// id -> (open, bytes, user)
+    map: BTreeMap<u32, (u32, usize, u32)>,
+    /// Those without an open that are still some CRTC's mode.
+    kept: Vec<u32>,
+    /// Bytes per user.
+    users: crate::drm_quota::Users,
+}
+
 /// Take blob `id` from its creator. One that is a CRTC's current mode stays
 /// readable (owner 0) until the CRTC has another, as the mode state's own
 /// reference does in Linux.
-fn prop_blob_drop(own: &mut BTreeMap<u32, (u32, usize)>, id: u32) {
-    if let Some(o) = own.get_mut(&id) { o.0 = 0; }
+fn prop_blob_drop(own: &mut PropOwners, id: u32) {
+    let PropOwners { map, kept, users } = own;
+    if let Some(o) = map.get_mut(&id) {
+        if o.0 != 0 { o.0 = 0; kept.push(id); }
+    }
     let mut blobs = BLOBS.lock();
-    own.retain(|k, o| {
-        let keep = o.0 != 0 || CRTC_MODE_BLOB.iter().any(|b| b.load(Ordering::Relaxed) == *k);
-        if !keep { blobs.remove(k); }
-        keep
+    kept.retain(|k| {
+        if CRTC_MODE_BLOB.iter().any(|b| b.load(Ordering::Relaxed) == *k) { return true; }
+        if let Some((_, bytes, uid)) = map.remove(k) { users.sub(uid, bytes); }
+        blobs.remove(k);
+        false
     });
 }
 
-/// Bytes of property blobs one open may hold (each counts as 256 at least).
-const PROP_BLOB_BYTES_PER_OPEN: usize = 16 << 20;
+/// Bytes of property blobs one user may hold (each counts as 256 at least).
+const PROP_BLOB_BYTES_PER_USER: usize = 16 << 20;
 static NEXT_BLOB_ID: AtomicU32 = AtomicU32::new(0x1000);
 
 /// True once a client has taken DRM_CLIENT_CAP_ATOMIC. The legacy handlers stay
@@ -4617,6 +4741,8 @@ struct SyncObj {
     /// `open_may_reach` so there is one ownership rule in this file and not
     /// two that can drift.
     owner: u32,
+    /// The user it counts for (`SyncObjs::users`).
+    uid: u32,
     /// Binary: NULL / a signalled stub / one fence. Timeline: the point chain.
     payload: Payload,
     /// Live references. One per handle. The second reference a
@@ -4631,7 +4757,21 @@ struct SyncObj {
 /// Syncobj handles. A namespace of its own, disjoint from GEM handles by
 /// definition (upstream keeps a separate idr per `drm_file`), so this starts at
 /// 1 and does not have to dodge `NEXT_BLOB_HANDLE`.
-static SYNCOBJS: Mutex<BTreeMap<u32, SyncObj>> = Mutex::new(BTreeMap::new());
+static SYNCOBJS: Mutex<SyncObjs> = Mutex::new(SyncObjs { map: BTreeMap::new(), opens: BTreeSet::new(), users: crate::drm_quota::Users::new() });
+
+/// The sync objects by handle, those of each open, and how many each user has:
+/// neither a create nor a close looks at the objects of others.
+struct SyncObjs {
+    map: BTreeMap<u32, SyncObj>,
+    /// (open, handle)
+    opens: BTreeSet<(u32, u32)>,
+    users: crate::drm_quota::Users,
+}
+
+/// Objects come and go only through `syncobj_create` and `syncobj_put`.
+impl ::core::ops::Deref for SyncObjs { type Target = BTreeMap<u32, SyncObj>; fn deref(&self) -> &Self::Target { &self.map } }
+impl ::core::ops::DerefMut for SyncObjs { fn deref_mut(&mut self) -> &mut Self::Target { &mut self.map } }
+
 static NEXT_SYNCOBJ_HANDLE: AtomicU32 = AtomicU32::new(1);
 
 /// The virtio/v3d fences that have retired. Lock-free so an ISR can publish into it. The size is twice the
@@ -4743,11 +4883,14 @@ fn syncobj_herd() -> bool {
 /// Drop one reference on `handle`, removing it at zero. Takes the map the
 /// caller already holds: this is called from teardown loops and from DESTROY,
 /// and re-locking inside would be a nested acquisition of a leaf lock.
-fn syncobj_put(map: &mut BTreeMap<u32, SyncObj>, handle: u32) {
-    if let Some(s) = map.get_mut(&handle) {
-        s.refs = s.refs.saturating_sub(1);
-        if s.refs == 0 { map.remove(&handle); }
-    }
+fn syncobj_put(t: &mut SyncObjs, handle: u32) {
+    let Some(s) = t.map.get_mut(&handle) else { return };
+    s.refs = s.refs.saturating_sub(1);
+    if s.refs != 0 { return; }
+    let (owner, uid) = (s.owner, s.uid);
+    t.map.remove(&handle);
+    t.opens.remove(&(owner, handle));
+    t.users.sub(uid, 1);
 }
 
 /// Copy a user array of `count` `u32` syncobj handles into kernel memory.
@@ -4884,13 +5027,15 @@ fn wait_poll_deadline(dl: u64, ext: bool) -> u64 {
 /// sits next to — collect the keys, then drop the references, all under one
 /// acquisition of the leaf map and with no device round trip inside it.
 fn syncobj_release_open(open_id: u32) {
-    let mut map = SYNCOBJS.lock();
-    let dead: Vec<u32> = map
-        .iter()
-        .filter(|(_, s)| s.owner == open_id)
-        .map(|(h, _)| *h)
-        .collect();
-    for h in dead { syncobj_put(&mut map, h); }
+    // A few at a time, so that a large number does not keep the lock.
+    loop {
+        let mut t = SYNCOBJS.lock();
+        let mut dead = [0u32; 64];
+        let mut n = 0;
+        for &(_, h) in t.opens.range((open_id, 0)..=(open_id, u32::MAX)).take(dead.len()) { dead[n] = h; n += 1; }
+        if n == 0 { return; }
+        for &h in &dead[..n] { syncobj_put(&mut t, h); }
+    }
 }
 
 // ── The V3D submit seam ──────────────────────────────────────────────────────
@@ -5027,27 +5172,28 @@ pub fn syncobj_install(handle: u32, open_id: u32, point: u64, fence: u64) -> Res
     Ok(())
 }
 
-/// Sync objects one open may hold.
-const SYNCOBJS_PER_OPEN: usize = 1 << 16;
-
-/// May `open_id` have one more? Counted only once the table is that large.
-fn syncobj_room(map: &BTreeMap<u32, SyncObj>, open_id: u32) -> bool {
-    map.len() < SYNCOBJS_PER_OPEN || map.values().filter(|s| s.owner == open_id).count() < SYNCOBJS_PER_OPEN
-}
+/// Sync objects one user may hold.
+const SYNCOBJS_PER_USER: usize = 1 << 17;
 
 /// Mint a syncobj owned by `open_id` (`drm_syncobj_create` + `drm_syncobj_get_handle`), holding
-/// the signalled fence when `signaled`, else the NULL fence. Handles are never reused in a boot.
+/// the signalled fence when `signaled`, else the NULL fence. `None`: the user has too many.
+/// Handles count up, so a stale one names nothing; after 2^32 of them the numbers still in use are skipped.
 pub fn syncobj_create(open_id: u32, signaled: bool) -> Option<u32> {
-    let handle = NEXT_SYNCOBJ_HANDLE.fetch_add(1, Ordering::Relaxed);
-    if handle == 0 { return None; }
-    let mut map = SYNCOBJS.lock();
-    if !syncobj_room(&map, open_id) { return None; }
-    map.insert(handle, SyncObj {
-        owner: open_id,
-        payload: if signaled { Payload::signaled() } else { Payload::null() },
-        refs: 1,
-    });
-    Some(handle)
+    let uid = sched::ruid_of(sched::current_pid());
+    loop {
+        let handle = NEXT_SYNCOBJ_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let mut t = SYNCOBJS.lock();
+        if handle == 0 || t.map.contains_key(&handle) { continue; }
+        if !t.users.add(uid, 1, SYNCOBJS_PER_USER) { return None; }
+        t.opens.insert((open_id, handle));
+        t.map.insert(handle, SyncObj {
+            owner: open_id,
+            uid,
+            payload: if signaled { Payload::signaled() } else { Payload::null() },
+            refs: 1,
+        });
+        return Some(handle);
+    }
 }
 
 /// Block on a whole `syncobj_core::Fence` (an EXECBUFFER FENCE_FD_IN
@@ -8855,12 +9001,12 @@ impl DrmDeviceInterface {
         ucp_in(buf.as_mut_ptr(), data as u64, length);
 
         let id = NEXT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
+        let uid = sched::ruid_of(sched::current_pid());
         {
             let mut own = BLOB_OWNERS.lock();
-            let held: usize = own.values().filter(|o| o.0 == open_id).map(|o| o.1).sum();
             let cost = length.max(256);
-            if held + cost > PROP_BLOB_BYTES_PER_OPEN { return Err(DriverError::Errno(12)); }
-            own.insert(id, (open_id, cost));
+            if !own.users.add(uid, cost, PROP_BLOB_BYTES_PER_USER) { return Err(DriverError::Errno(12)); }
+            own.map.insert(id, (open_id, cost, uid));
             BLOBS.lock().insert(id, buf);
         }
         if DRM_STATS { BLOBS_CREATED.fetch_add(1, Ordering::Relaxed); }
@@ -8873,7 +9019,7 @@ impl DrmDeviceInterface {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         let id = uread::<u32>(arg)?;
         let mut own = BLOB_OWNERS.lock();
-        if !own.get(&id).map_or(false, |o| open_may_reach(open_id, o.0)) {
+        if !own.map.get(&id).map_or(false, |o| open_may_reach(open_id, o.0)) {
             return Err(DriverError::Errno(if BLOBS.lock().contains_key(&id) { 1 } else { 2 })); // EPERM, ENOENT
         }
         prop_blob_drop(&mut own, id);
@@ -10073,11 +10219,11 @@ impl DrmDeviceInterface {
         fb.fourcc = cmd2.pixel_format;
         fb.modifier = modifier;
         fb.owner = open_id;
+        fb.uid = sched::ruid_of(sched::current_pid());
         let fb_id = fb.id().0;
         {
             let mut d = get_drm_device().lock();
-            // Counted only once the list is that long.
-            if d.framebuffers.len() >= FBS_PER_OPEN && d.framebuffers.values().filter(|f| f.owner == open_id).count() >= FBS_PER_OPEN {
+            if !FB_USERS.lock().add(fb.uid, 1, FBS_PER_USER) {
                 drop(d);
                 fb_unref_all(&fb);
                 if fb.ext_fb != 0 { ext_fb_destroy(&[fb.ext_fb]); }
@@ -10166,6 +10312,7 @@ impl DrmDeviceInterface {
             fb_detach_scanout(&mut g, &fb, "RMFB");
             fb
         };
+        FB_USERS.lock().sub(fb.uid, 1);
         fb_unref_all(&fb);
         ext_fb_destroy(&[fb.ext_fb]);
         Ok(0)
@@ -10379,42 +10526,37 @@ impl DrmDeviceInterface {
         let pages = size.div_ceil(4096);
         let order = pages.next_power_of_two().trailing_zeros() as usize;
         let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
-        bo_charge(obj, pages)?;
         // Fast path: one contiguous block. Under fragmentation (or for a large
         // texture the power-of-two rounding would double) fall back to a list of
         // 2 MiB chunks and single pages covering exactly `pages`.
         let mut frames: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
-        let first = if force_scatter() { None } else { mm::buddy::alloc(order) };
+        let first = if force_scatter() { None } else {
+            match block_alloc(order, usize::MAX) { Ok(p) => Some(p), Err(true) if order == 0 => return Err(DriverError::Errno(12)), Err(_) => None }
+        };
         let phys = match first {
             Some(p) => p,
             None => {
                 let mut left = pages;
                 while left > 0 && frames.len() < 4096 {
                     let want = if left >= 512 { 9 } else { 0 };
-                    let got = mm::buddy::alloc(want).map(|p| (p, want))
-                        .or_else(|| if want > 0 { mm::buddy::alloc(0).map(|p| (p, 0)) } else { None });
+                    let got = block_alloc(want, usize::MAX).ok().map(|p| (p, want))
+                        .or_else(|| if want > 0 { block_alloc(0, usize::MAX).ok().map(|p| (p, 0)) } else { None });
                     match got {
                         Some((p, o)) => { frames.push((p, o)); left -= 1usize << o; }
                         None => break,
                     }
                 }
                 if left > 0 {
-                    for &(p, o) in &frames { mm::buddy::free(p, o); }
-                    bo_uncharge(obj);
-                    return Err(DriverError::Io);
+                    for &(p, o) in &frames { pages_free(p, o); }
+                    return Err(DriverError::Errno(12));
                 }
                 0
             }
         };
         let free_all = |frames: &[(usize, usize)]| {
-            bo_uncharge(obj);
-            if frames.is_empty() { mm::buddy::free(phys, order); }
-            else { for &(p, o) in frames { mm::buddy::free(p, o); } }
+            if frames.is_empty() { pages_free(phys, order); }
+            else { for &(p, o) in frames { pages_free(p, o); } }
         };
-
-        // Zeroed before anybody can map it, the whole of every block.
-        let zero = |p: usize, o: usize| unsafe { ptr::write_bytes(mm::phys_to_virt(p) as *mut u8, 0, 4096usize << o) };
-        if frames.is_empty() { zero(phys, order); } else { for &(p, o) in &frames { zero(p, o); } }
 
         let res_handle = {
             let mut guard = crate::vgpu::lock_sync();
@@ -11163,16 +11305,15 @@ impl DrmDeviceInterface {
 
         let size = req.size as usize;
         let order = vg::order_for_bytes(size);
-        // A blob in host memory takes no pages here and counts as one.
         let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
-        bo_charge(obj, if guest_backed { 1 << order } else { 1 })?;
         let phys = if guest_backed {
-            let Some(p) = mm::buddy::alloc(order) else { bo_uncharge(obj); return Err(DriverError::Io) };
-            unsafe { ::core::ptr::write_bytes(mm::phys_to_virt(p) as *mut u8, 0, (1usize << order) * 4096) };
-            p
+            block_alloc(order, usize::MAX).map_err(|_| DriverError::Errno(12))?
         } else {
+            // A blob in host memory takes no pages here and counts as one.
+            bo_charge_obj(obj)?;
             0
         };
+        let undo = || if phys != 0 { pages_free(phys, order); } else { bo_uncharge_obj(obj); };
 
         let ctx = ctx_lookup(open_id);
         let backing = if guest_backed { Some((phys as u64, size as u32)) } else { None };
@@ -11186,8 +11327,7 @@ impl DrmDeviceInterface {
         if req.cmd_size != 0 {
             const MAX_BLOB_CMD: u32 = 64 * 1024;
             if ctx == 0 || req.cmd == 0 || req.cmd_size > MAX_BLOB_CMD || req.cmd_size % 4 != 0 {
-                bo_uncharge(obj);
-                if phys != 0 { mm::buddy::free(phys, order); }
+                undo();
                 return Err(DriverError::InvalidParameter);
             }
             let mut cmds = vec![0u8; req.cmd_size as usize];
@@ -11197,8 +11337,7 @@ impl DrmDeviceInterface {
                 match guard.dev() { Some(mut gpu) => gpu.submit_3d(ctx, &cmds, None), None => Err(crate::vgpu::Submit3dErr::Other) }
             };
             if let Err(e) = sub {
-                bo_uncharge(obj);
-                if phys != 0 { mm::buddy::free(phys, order); }
+                undo();
                 if e == crate::vgpu::Submit3dErr::Busy {
                     sched::yield_now("gpu-fence-ceiling");
                     return Err(DriverError::Errno(11));
@@ -11212,8 +11351,7 @@ impl DrmDeviceInterface {
             let gpu = match guard.as_mut() {
                 Some(g) => g,
                 None => {
-                    bo_uncharge(obj);
-                if phys != 0 { mm::buddy::free(phys, order); }
+                    undo();
                     return Err(DriverError::NotFound);
                 }
             };
@@ -11249,8 +11387,7 @@ impl DrmDeviceInterface {
                 }
                 Err(()) => {
                     drop(guard);
-                    bo_uncharge(obj);
-                if phys != 0 { mm::buddy::free(phys, order); }
+                    undo();
                     return Err(DriverError::Io);
                 }
             }
@@ -11710,24 +11847,7 @@ impl DrmDeviceInterface {
         if c.flags & !DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
             return Err(DriverError::InvalidParameter);
         }
-        let handle = NEXT_SYNCOBJ_HANDLE.fetch_add(1, Ordering::Relaxed);
-        // Never reused within a boot, so a stale handle resolves to nothing
-        // rather than to somebody else's syncobj — the same property
-        // `NEXT_BO_OBJ` buys for BOs. 2^32 creates is not reachable.
-        if handle == 0 { return Err(DriverError::Io); }
-        {
-            let mut map = SYNCOBJS.lock();
-            if !syncobj_room(&map, open_id) { return Err(DriverError::Errno(12)); }
-            map.insert(handle, SyncObj {
-                owner: open_id,
-                payload: if c.flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
-                    Payload::signaled()
-                } else {
-                    Payload::null()
-                },
-                refs: 1,
-            });
-        }
+        let handle = syncobj_create(open_id, c.flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0).ok_or(DriverError::Errno(12))?;
         // Write-back with the map dropped: user memory, never under a lock.
         c.handle = handle;
         uwrite(arg, &c)?;
@@ -12412,22 +12532,20 @@ impl DrmDeviceInterface {
         // allocation stays a power of two (`alloc_bytes`, `BlobObj.size`).
         let va_bytes = (pages as u64) * 4096;
         let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
-        bo_charge(obj, 1 << order)?;
-        let phys = match mm::buddy::alloc(order) {
+        let phys = match pages_alloc(order) {
             Some(p) => p,
-            None => { bo_uncharge(obj); V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed); return Err(DriverError::Errno(12)); }
+            None => { V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed); return Err(DriverError::Errno(12)); }
         };
         // Zeroed, like every other BO this driver hands out. A GPU BO whose
         // contents are whatever the buddy allocator last had there is an
         // information leak across processes, and the one class of bug that
         // looks like a rendering artefact rather than like a security hole.
-        unsafe { ptr::write_bytes(mm::phys_to_virt(phys) as *mut u8, 0, alloc_bytes as usize); }
+        // `pages_alloc` clears the whole block.
 
         let va = match v3d_va_alloc(va_bytes) {
             Some(v) => v,
             None => {
-                bo_uncharge(obj);
-                mm::buddy::free(phys, order);
+                pages_free(phys, order);
                 V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed);
                 return Err(DriverError::Errno(12));
             }
@@ -12442,8 +12560,7 @@ impl DrmDeviceInterface {
             let r = (v.map_bo)(open_id, obj, va, phys as u64, va_bytes);
             if r < 0 {
                 v3d_va_free(va);
-                bo_uncharge(obj);
-                mm::buddy::free(phys, order);
+                pages_free(phys, order);
                 V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed);
                 // ENOMEM for every failure: EINTR would make drmIoctl() retry forever.
                 return Err(DriverError::Errno(12));
@@ -12858,22 +12975,14 @@ impl DrmDumbBuffer {
         crate::pci::rdebug(")\n");
 
         // Allocate physical memory for the framebuffer
-        // We use buddy_alloc to get contiguous physical memory
+        // Contiguous, and all of it zero: all of it can be mapped, not only `size` bytes.
         let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
-        bo_charge(obj, 1 << order)?;
-        let block = if limit == usize::MAX { mm::buddy::alloc(order) } else { mm::buddy::alloc_below(order, limit) };
-        let Some(phys_addr) = block else { bo_uncharge(obj); return Err(DriverError::Errno(12)) };
+        let phys_addr = block_alloc(order, limit).map_err(|_| DriverError::Errno(12))?;
         let phys_addr = phys_addr as u64;
 
         crate::pci::rdebug("[DRM-IF] Allocated at ");
         crate::pci::rdebug_hex_64(phys_addr);
         crate::pci::rdebug("\n");
-
-        // Zero the whole block: all of it can be mapped, not only `size` bytes.
-        let virt_addr = mm::phys_to_virt(phys_addr as usize) as *mut u8;
-        unsafe {
-            ptr::write_bytes(virt_addr, 0, 4096usize << order);
-        }
 
         let handle = Self::next_handle();
         // `refs: 1` is the gem handle itself; an exported dmabuf fd takes a

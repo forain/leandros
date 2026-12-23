@@ -185,16 +185,44 @@ pub fn try_get(phys: usize) -> Option<u32> {
 
 /// True when any 4 KiB frame in `[phys, phys + len)` has a tracked count,
 /// i.e. somebody besides its owner holds it. One acquisition, O(log n).
-pub fn any_tracked(phys: usize, len: usize) -> bool {
-    if len == 0 { return false; }
+pub fn any_tracked(phys: usize, len: usize) -> bool { first_tracked(phys, len).is_some() }
+
+/// Offset of the first such frame.
+pub fn first_tracked(phys: usize, len: usize) -> Option<usize> {
+    if len == 0 { return None; }
+    let mut hit = None;
     if array_on() {
         let mut rest = false;
         for i in 0..len.div_ceil(4096) {
-            match slot(phys + i * 4096) { Some(s) => if s.load(O::Acquire) != 0 { return true; }, None => rest = true }
+            match slot(phys + i * 4096) { Some(s) => if s.load(O::Acquire) != 0 { hit = Some(i * 4096); break; }, None => rest = true }
         }
-        if !rest { return false; }
+        if !rest { return hit; }
     }
-    crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS).range(phys..phys + len).next().is_some()
+    let end = phys + hit.unwrap_or(len);
+    crate::lockprof::lock(&PAGE_REFS, crate::lockprof::PAGE_REFS).range(phys..end).next().map(|(p, _)| p - phys).or(hit)
+}
+
+/// Blocks whose owner waits for the last mapping of them to go (GPU buffers).
+static WATCHED: AtomicUsize = AtomicUsize::new(0);
+static RELEASE_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// `f` runs after an unmapping gave pages back while a block is watched. It must not block.
+pub fn set_release_hook(f: fn()) { RELEASE_HOOK.store(f as usize, O::Release); }
+
+/// One more block is watched, or one less.
+pub fn watch_releases(on: bool) {
+    if on { WATCHED.fetch_add(1, O::SeqCst); } else { WATCHED.fetch_sub(1, O::SeqCst); }
+    core::sync::atomic::fence(O::SeqCst);
+}
+
+/// The caller dropped the references of an unmapped range or a whole address
+/// space, and some of the pages still have an owner.
+pub fn released() {
+    // Against `watch_releases`: either this sees the watcher or the watcher sees the references gone.
+    core::sync::atomic::fence(O::SeqCst);
+    if WATCHED.load(O::Relaxed) == 0 { return; }
+    let f = RELEASE_HOOK.load(O::Acquire);
+    if f != 0 { let f: fn() = unsafe { core::mem::transmute(f) }; f(); }
 }
 
 /// Drop one reference to `phys` without freeing it. Removes the tracking

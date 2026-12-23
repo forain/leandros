@@ -3119,7 +3119,7 @@ extern "C" fn kt_bl_set(_ctx: usize, duty: u32) -> bool { KT_BL_DUTY.store(duty,
 fn kmodkapi_k2b(t: &mut T) {
     use crate::kmod::{exports, registry};
     use kmod_abi::{KBootFb, KmodId, RegKind};
-    for n in ["kapi_boot_fb", "kapi_backlight_register", "kapi_page_ref_many", "kapi_page_free_pinned", "kapi_mem_info", "kapi_irq_save", "kapi_irq_restore"] {
+    for n in ["kapi_boot_fb", "kapi_backlight_register", "kapi_page_ref_many", "kapi_page_free_pinned", "kapi_gpu_pages_alloc", "kapi_gpu_pages_charge", "kapi_gpu_pages_zero", "kapi_mem_info", "kapi_irq_save", "kapi_irq_restore"] {
         t.check(exports::lookup(n).is_some(), "k2b export in KSYMTAB");
     }
     // boot framebuffer

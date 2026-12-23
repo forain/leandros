@@ -780,6 +780,18 @@ mod pageref_tests {
     }
 
     #[test]
+    fn first_tracked_finds_the_lowest_held_page() {
+        let b = 0x28_0000_0000;
+        assert_eq!(pageref::first_tracked(b, 8 * P), None);
+        pageref::inc_many(&[b + 5 * P, b + 3 * P]);
+        assert_eq!(pageref::first_tracked(b, 8 * P), Some(3 * P));
+        assert_eq!(pageref::first_tracked(b + 4 * P, 4 * P), Some(P));
+        assert_eq!(pageref::first_tracked(b, 3 * P), None);
+        for p in [b + 5 * P, b + 3 * P] { pageref::unref_or_free(p, 0); }
+        assert!(!pageref::any_tracked(b, 8 * P));
+    }
+
+    #[test]
     fn mapping_outlives_buffer_then_last_unmap_frees() {
         let b = 0x20_0000_0000;
         let pins: alloc::vec::Vec<usize> = (0..8).map(|i| b + i * P).collect();

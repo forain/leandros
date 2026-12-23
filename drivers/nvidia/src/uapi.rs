@@ -914,6 +914,11 @@ fn gem_new(arg: u64, open_id: u32) -> Result<usize, DriverError> {
         let phys = mm::virt_to_phys(cpu) as u64;
         // The direct-map alias stays valid; the RM mapping is not needed.
         let _ = o.c.unmap_cpu(o.dev, mem, cpu as *mut u8);
+        // To the user, until the RM's allocation gives the pages back (`mem::free_run`).
+        if !drivers::drm_device_interface::pages_charge(phys as usize, (size / 4096) as usize) {
+            let _ = o.c.free(o.dev, mem);
+            return Err(err(ENOMEM));
+        }
         (mem, phys)
     } else {
         let mem = o.c.alloc_memory(o.dev, o.sub, MemLocation::Vidmem, size, MemAttrs::default()).map_err(|e| {

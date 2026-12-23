@@ -335,6 +335,18 @@ pub mod mm {
         /// Free a block that mmap pins may still hold; true when some page was still held.
         pub fn free_block_pinned(phys: usize, order: usize) -> bool { unsafe { sys::kapi_page_free_pinned(phys as u64, order as u32) } }
     }
+
+    /// Pages of GPU buffer objects, charged to the calling user until they are free again.
+    pub mod gpu_pages {
+        use super::*;
+        /// A zeroed block of `2^order` pages; `None`: no memory, or the user is at the limit.
+        pub fn alloc(order: usize) -> Option<usize> {
+            match unsafe { sys::kapi_gpu_pages_alloc(order as u32) } { 0 => None, p => Some(p as usize) }
+        }
+        /// Charge pages from another allocator; false: the user is at the limit.
+        pub fn charge(phys: usize, pages: usize) -> bool { unsafe { sys::kapi_gpu_pages_charge(phys as u64, pages) } }
+        pub fn zero(phys: usize, len: usize) { unsafe { sys::kapi_gpu_pages_zero(phys as u64, len) } }
+    }
 }
 
 /// The kernel's `kdiag` (clock and bounded busy-wait) for driver sources that name `crate::kdiag`.

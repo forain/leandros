@@ -223,6 +223,9 @@ pub mod drm {
             _ => false,
         }
     }
+    pub use kmod_kapi::mm::gpu_pages::{alloc as pages_alloc, charge as pages_charge, zero as pages_zero};
+    /// Free such a block or a piece of it; while it is mapped it stays charged. True when some page was still held.
+    pub fn pages_free(phys: usize, order: usize) -> bool { kmod_kapi::mm::pageref::free_block_pinned(phys, order) }
     pub fn syncobj_exists(h: u32, open_id: u32) -> bool { kmod_kapi::drm::syncobj_exists(h, open_id) }
     pub fn syncobj_create(open_id: u32, signaled: bool) -> Option<u32> {
         match kmod_kapi::drm::syncobj_create(open_id, signaled) { 0 => None, h => Some(h) }
