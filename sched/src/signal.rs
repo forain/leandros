@@ -736,11 +736,14 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                     t.signal_pending &= !(1u64 << (sig - 1));
                 }
             }
+            // The report of a step whose tracer is gone.
+            let step = sig == 5 && rq.find_pid_mut(pid).map_or(false, super::ptrace::take_step_signal);
+            if step && !rq.find_pid(pid).map_or(false, super::ptrace::linked) { continue; }
             // The tracer decides first. The kill is claimed after its answer; a thread that leaves meanwhile finds that out
             // in the stop, and a sibling's SIGKILL ends it.
             if sig != SIGKILL && rq.find_pid(pid).map_or(false, super::ptrace::linked) {
                 drop(rq);
-                sig = super::ptrace::signal_stop(frame_ptr, sig, &mut info, restart);
+                sig = super::ptrace::signal_stop(frame_ptr, sig, step, &mut info, restart);
                 if sig == 0 {
                     leave_if_dying(pid);
                     continue;

@@ -133,6 +133,8 @@ pub struct Link {
     /// The CPU is asked to trap after the next instruction: x86_64 TF in the saved frame; aarch64 SPSR.SS there, and
     /// MDSCR_EL1.SS while the thread is in user mode.
     step: bool,
+    /// The SIGTRAP pending on the thread reports a step. It is for a tracer only.
+    step_sig: bool,
     resume_sig: u32,
     /// A running execve: the caller's thread id before it (a non-leader gets its leader's) and the number of the call.
     exec: (Pid, u32),
@@ -148,7 +150,7 @@ impl Link {
         v.push(Link {
             tracer: 0, seized: false, options: 0, cred: None, stopped: false, killed: false, reported: false, listening: false,
             trap: false, code: 0, msg: 0, info: None, phase: Phase::None, nr: NO_CALL, ret: 0, frame: 0,
-            step: false, resume_sig: 0, exec: (0, 0),
+            step: false, step_sig: false, resume_sig: 0, exec: (0, 0),
             dead: (0, 0, super::ExitStatus { code: 0, term_signal: 0 }), next: None,
         });
         let b: Box<[Link]> = v.into_boxed_slice();
@@ -539,12 +541,12 @@ pub(crate) fn trap(frame: usize, restart: &mut Option<(u64, u64)>) {
 fn own_info() -> SigInfo { SigInfo::user(super::current_pid(), super::current_uid()) }
 
 /// `sig` has been dequeued and is about to act: the tracer may take it, change it or let it through. Returns the signal that
-/// acts (0 = none), `info` then belongs to it.
-pub(crate) fn signal_stop(frame: usize, sig: u32, info: &mut SigInfo, restart: &mut Option<(u64, u64)>) -> u32 {
+/// acts (0 = none), `info` then belongs to it. `step`: it reports a step ([`take_step_signal`]), and without a tracer nothing acts.
+pub(crate) fn signal_stop(frame: usize, sig: u32, step: bool, info: &mut SigInfo, restart: &mut Option<(u64, u64)>) -> u32 {
     let left = stop_outside(Stop { code: sig, msg: 0, info: Some((sig, *info)), phase: Phase::None, nr: NO_CALL, frame }, restart);
     match left.end {
         // Leaving: a signal that ends the process still has to be handed to the thread that owns its end.
-        End::Untraced | End::Leaving => sig,
+        End::Untraced | End::Leaving => if step { 0 } else { sig },
         End::Killed => 0,
         End::Go(n) => {
             if n != 0 {
@@ -642,7 +644,7 @@ pub fn syscall_exit(frame: usize, nr: usize, ret: isize) -> (isize, bool) {
         let me = super::current_pid();
         let mut rq = RUN_QUEUE.lock();
         if let Some(t) = rq.find_pid_mut(me) { step_off(t, frame); }
-        if rq.find_pid(me).map_or(false, linked) { crate::signal::trap_traced(&mut rq, me, step_call_info(frame)); }
+        if rq.find_pid(me).map_or(false, linked) { step_signal(&mut rq, me, step_call_info(frame)); }
     }
     (ret, again)
 }
@@ -742,6 +744,18 @@ pub(crate) fn step_unload() {
     }
 }
 
+/// The SIGTRAP of a step, for the tracer of the calling thread `me`.
+fn step_signal(rq: &mut RunQueue, me: Pid, info: SigInfo) {
+    crate::signal::trap_traced(rq, me, info);
+    if let Some(l) = rq.find_pid_mut(me).and_then(|t| t.ptrace.as_deref_mut()) { l.step_sig = true; }
+}
+
+/// The calling thread `t` has dequeued a SIGTRAP: was it the report of a step? The tracer may have died since the step, and then
+/// the signal must not end the thread.
+pub(crate) fn take_step_signal(t: &mut Task) -> bool {
+    t.ptrace.as_deref_mut().map_or(false, |l| core::mem::take(&mut l.step_sig))
+}
+
 /// The CPU's step exception in user mode. False: the program set the trap flag itself, the signal is its own affair.
 pub fn step_trap(frame: usize) -> bool {
     let me = super::current_pid();
@@ -756,7 +770,7 @@ pub fn step_trap(frame: usize) -> bool {
     step_off(t, frame);
     // Not if the tracer has gone since.
     if t.seccomp.trace() & STEP != 0 {
-        crate::signal::trap_traced(&mut rq, me, SigInfo::fault(super::TRAP_TRACE, call_args(frame).1 as usize));
+        step_signal(&mut rq, me, SigInfo::fault(super::TRAP_TRACE, call_args(frame).1 as usize));
     }
     true
 }
