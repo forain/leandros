@@ -12364,6 +12364,13 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
         ovl_stage_drop(token);
         r
     };
+    // No overlay in this configuration: no such file system type.
+    #[cfg(not(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs")))]
+    let (ty, make) = {
+        let _ = (layers, work, userxattr, want_ro);
+        let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
+        (ty, |_port: u32| Err::<alloc::sync::Arc<dyn fscore::Fs>, _>(-19))
+    };
     match crate::fstype::serve_mount(&ty, None, mp, vfs::MountFlags { rdonly: ro, ..vfs::MountFlags::from_ms(c.flags) }, false, make) {
         Ok(port) => {
             // Pages of a file written through the overlay leave the overlay's page cache (it caches by overlay inode).
