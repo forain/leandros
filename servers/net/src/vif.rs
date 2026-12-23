@@ -37,6 +37,17 @@ pub(crate) fn ns_sids_dyn(ns: u16) -> Vec<Sid> {
     s.sids.iter().copied().filter(|&q| v[q as usize].as_ref().map_or(true, |x| x.master == NO_PEER)).collect()
 }
 
+/// The dynamic sid of `ns` with interface index `index`, lo included.
+pub(crate) fn sid_by_index(ns: u16, index: u32) -> Option<Sid> {
+    let n = NETNS.lock();
+    let st = n.get(&ns)?;
+    let v = VIFS.lock();
+    st.sids.iter().copied().find(|&s| v[s as usize].as_ref().map_or(false, |x| x.ifindex == index))
+}
+
+/// The interface index of a dynamic sid in its namespace.
+pub(crate) fn index_of(sid: Sid) -> Option<u32> { VIFS.lock().get(sid as usize)?.as_ref().map(|x| x.ifindex) }
+
 /// Every live dynamic sid, any namespace (for lookups by listener id, /proc).
 pub(crate) fn all_dyn_sids() -> Vec<Sid> {
     let v = VIFS.lock();

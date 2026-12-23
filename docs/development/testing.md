@@ -42,6 +42,7 @@ The suites live in [`userland/`](../../userland) and are installed in `/bin` on 
 | `sudotest` | su and sudo end to end as root, `leandro` (wheel) and `cosmic-greeter` (not wheel): ids and groups, environments, passwords, the credential cache, policy denial ([security](../servers/security.md#su-and-sudo)) |
 | `scmtest bind` | bind, listen, connect and accept ask for the family and the state of the socket (Linux's errors), and thousands of refused calls cost no name and no connection |
 | `scmtest cred` | `SO_PEERCRED` of a connector (who called `listen`, before and after the accept), of an accepted, a listening, a pair's and an unconnected socket; `getsockopt` writes no more than `*optlen` bytes |
+| `scmtest mcastns` | The multicast options (interface, join, source, filter) take only interfaces of the socket's network namespace: in a fresh one its lo and nothing else |
 | `nettest` | IPv4 basics through the net server with Linux's results: ICMP raw and ping sockets, non-blocking and `EINTR` cases, `MSG_PEEK`, UDP, TCP half-close and socket options, DNS over UDP and TCP |
 | `abitest` | `setsockopt`, `madvise`, `prctl` and `fcntl` with an option this kernel does not have: the errno Linux gives, so that a program takes its fallback |
 | `scmtest ping` | What a ping socket accepts, through `sendto` and `sendmsg` over 127.0.0.1 and ::1: an echo request of at least 8 bytes with code 0, else `EINVAL`; and an echo is still answered afterwards. As root also short messages on raw ICMP sockets |

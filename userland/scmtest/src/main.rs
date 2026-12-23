@@ -53,6 +53,7 @@ mod bench;
 mod msgshape;
 mod ping;
 mod peercred;
+mod mcastns;
 mod udpmax;
 mod unixaddr;
 use leandros_libc::*;
@@ -1450,6 +1451,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         }
         if !a1.is_null() && *a1 == b'c' && *a1.add(1) == b'r' {
             return peercred::run();
+        }
+        if !a1.is_null() && *a1 == b'm' && *a1.add(1) == b'c' {
+            return mcastns::run();
         }
         if !a1.is_null() && *a1 == b'u' && *a1.add(1) == b'd' {
             return udpmax::run();
