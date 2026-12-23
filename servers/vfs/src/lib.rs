@@ -6397,6 +6397,9 @@ use core::sync::atomic;
 
 // ── Static RamFS ──────────────────────────────────────────────────────────────
 
+/// Inode numbers of pipes without a name: this plus the name of the ring, its generation included.
+const PIPE_INO: u64 = 0x1000_0000;
+
 /// Inode number of the console character device.
 ///
 /// One identity shared by every route that can name the console: `fstat` on an
@@ -22258,12 +22261,12 @@ fn handle_fstat_inner(pid: u32, kind: VnodeKind, ofd_id: u32, stat_ptr: usize, d
     let mut pipe_owner = (0u32, 0u32);
     let (mode, size, ino): (u32, u64, u64) = match kind {
         VnodeKind::Pipe { ring, .. } => {
-            // st_size on a FIFO is 0 on Linux; the ring index is a stable,
-            // unique-per-pipe inode number, which is what `pipe:[N]` in
-            // /proc/self/fd already reports.
+            // st_size on a FIFO is 0 on Linux. The inode number is the one in
+            // `pipe:[N]` of /proc/<pid>/fd; the generation of the ring is in
+            // it, so a later pipe on the same ring has another.
             let m = pipe::meta(ring);
             pipe_owner = (m.uid, m.gid);
-            (S_IFIFO | m.mode as u32, 0, 0x1000_0000 + ring.index() as u64)
+            (S_IFIFO | m.mode as u32, 0, PIPE_INO + ring.to_bits())
         }
         // A pty end is a character device — `isatty()` is TCGETS, but
         // `ttyname()` additionally readlinks /proc/self/fd/N and demands that
@@ -22928,9 +22931,9 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
         }
         FdInfo::Pipe(r) => {
             let mut b = [0u8; 32]; let pref = b"pipe:["; b[..6].copy_from_slice(pref);
-            let mut n = 6; let mut v = r.index();
+            let mut n = 6; let mut v = PIPE_INO + r.to_bits();
             if v == 0 { b[n] = b'0'; n += 1; }
-            else { let mut d = [0u8; 10]; let mut di = 0; while v > 0 { d[di] = b'0'+(v%10) as u8; di += 1; v /= 10; } for i in (0..di).rev() { b[n] = d[i]; n += 1; } }
+            else { let mut d = [0u8; 20]; let mut di = 0; while v > 0 { d[di] = b'0'+(v%10) as u8; di += 1; v /= 10; } for i in (0..di).rev() { b[n] = d[i]; n += 1; } }
             b[n] = b']'; n += 1;
             let c = n.min(buf_len);
             unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, b.as_ptr(), c); }

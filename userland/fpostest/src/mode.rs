@@ -97,6 +97,26 @@ fn path_only(o: &mut Out, dir: &str) {
     let _ = std::fs::remove_file(file);
 }
 
+/// `pipe:[N]` in /proc/self/fd is the pipe's inode number, both ends have it, and no later pipe does.
+pub fn pipe_names(o: &mut Out) {
+    let (mut seen, mut twice, mut wrong) = (std::collections::HashSet::new(), 0, 0);
+    for _ in 0..500 {
+        let mut p = [-1i32; 2];
+        assert!(unsafe { pipe(p.as_mut_ptr()) } == 0);
+        let ino = p.map(|fd| {
+            let file = std::mem::ManuallyDrop::new(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+            let ino = std::os::unix::fs::MetadataExt::ino(&file.metadata().unwrap());
+            let link = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+            if link.to_str() != Some(format!("pipe:[{ino}]").as_str()) { wrong += 1; }
+            ino
+        });
+        if ino[0] != ino[1] { wrong += 1; }
+        if !seen.insert(ino[0]) { twice += 1; }
+        unsafe { close(p[0]); close(p[1]); }
+    }
+    o.say(twice == 0 && wrong == 0, "pipe names", "500 pipes", format!("{twice} had the number of an earlier one, {wrong} differ between fstat, readlink and the other end"));
+}
+
 fn fresh(p: &str, mode: u32) {
     let _ = std::fs::remove_file(p);
     std::fs::write(p, [b'o'; LEN]).unwrap();

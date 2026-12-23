@@ -40,6 +40,7 @@
 //!   mapswap          a thread maps a descriptor whose number goes to another file (dup2) meanwhile: the mapping, its access
 //!                    rights and the checks (open mode, seals, noexec mount) are all of the one file or all of the other
 //!   mapaccess        mmap by descriptors opened O_RDONLY, O_WRONLY, O_RDWR, O_PATH: refused or not, as on Linux
+//!   pipename         the inode number of a pipe is the one in its name in /proc/self/fd, and no later pipe gets it
 //!   openmode         every call that reads or changes contents, by descriptors opened O_RDONLY, O_WRONLY, O_RDWR, with access
 //!                    mode 3 and O_PATH, each with and without O_CREAT, by root and by uid 1000: done or refused as on
 //!                    Linux, and a refused call changes nothing
@@ -1504,7 +1505,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 52] = ["sendwait", "lockwaits", "splicewait", "bufgone", "openmode", "appendmix", "appendrules", "lockrace", "sealexec", "flockany", "lockowner", "locksignal", "lockwait", "lockrange", "lockclose", "kstore", "tidwords", "forkstall", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendpv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 53] = ["pipename", "sendwait", "lockwaits", "splicewait", "bufgone", "openmode", "appendmix", "appendrules", "lockrace", "sealexec", "flockany", "lockowner", "locksignal", "lockwait", "lockrange", "lockclose", "kstore", "tidwords", "forkstall", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendpv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1568,6 +1569,7 @@ fn main() {
                             "bufgone" => if !procs { for wr in [false, true] { map::buffer_goes(&mut o, d, wr); } },
                             "mapswap" => if !procs { map::swaps(&mut o, d); },
                             "mapaccess" => if !procs { map::access(&mut o, d); },
+                            "pipename" => if !procs { mode::pipe_names(&mut o); },
                             "openmode" => if !procs { mode::modes(&mut o, d); },
                             "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
                             "lockwaits" => if !procs { lockwait::waits(&mut o, d); },
