@@ -79,10 +79,11 @@ impl Net {
     }
     fn state(&self, h: SocketHandle) -> tcp::State { self.set.get::<tcp::Socket>(h).state() }
     /// `NetStack::reset_socket`.
-    fn reset(&mut self, h: SocketHandle) {
+    fn reset(&mut self, h: SocketHandle) { self.reset_by(h, 0) }
+    fn reset_by(&mut self, h: SocketHandle, uid: u32) {
         let sends = self.set.try_get_mut::<tcp::Socket>(h).is_some_and(resetq::abort);
         let now = self.tick();
-        if !sends || !self.resets.push(h, now) { sockfree::remove(&mut self.set, &mut self.dead, h); }
+        if !sends || !self.resets.push(h, now, uid) { sockfree::remove(&mut self.set, &mut self.dead, h); }
     }
     /// Bytes in the rings of all sockets, and how many sockets there are.
     fn cost(&self) -> (usize, usize) {
@@ -185,6 +186,37 @@ fn a_thousand_waiting() {
     n.card.full = false;
     for &(_, s) in &ends { n.reset(s); for _ in 0..3 { n.poll(); } assert_eq!(n.resets.len(), 0); }
     assert_eq!(n.cost(), (0, 0));
+}
+
+/// One user's many resets that cannot leave don't push out another's older ones.
+#[test]
+fn each_user_keeps_some() {
+    let mut n = Net::new();
+    let ends: Vec<_> = (0..600).map(|i| n.pair(1000 + i)).collect();
+    n.card.full = true;
+    let few: Vec<_> = ends[..20].iter().map(|e| e.0).collect();
+    for &h in &few { n.reset_by(h, 1000); }
+    n.poll();
+    n.ms += 100;
+    for e in &ends[20..] { n.reset_by(e.0, 1001); }
+    n.poll();
+    n.ms += 600;
+    n.poll();
+    assert_eq!(n.resets.len(), resetq::MAX);
+    assert!(few.iter().all(|&h| n.set.contains(h)));
+    // The many lost their oldest.
+    assert!(n.set.contains(ends[599].0) && !n.set.contains(ends[20].0));
+
+    // Two with too many each: they share.
+    let mut n = Net::new();
+    let ends: Vec<_> = (0..600).map(|i| n.pair(1000 + i)).collect();
+    n.card.full = true;
+    for (i, e) in ends.iter().enumerate() { n.reset_by(e.0, if i < 300 { 1 } else { 2 }); }
+    n.poll();
+    n.ms += 600;
+    n.poll();
+    let kept = |r: core::ops::Range<usize>| ends[r].iter().filter(|e| n.set.contains(e.0)).count();
+    assert_eq!((kept(0..300), kept(300..600)), (resetq::MAX / 2, resetq::MAX / 2));
 }
 
 /// A copy that is running keeps the buffers it points into.
