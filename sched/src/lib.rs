@@ -36,6 +36,7 @@ pub mod caps;
 pub mod fsctx;
 pub mod ns;
 pub mod cgcpu;
+pub mod cgweight;
 pub mod cgroup;
 pub mod pidns;
 pub mod cred;
@@ -8913,6 +8914,7 @@ pub fn set_percpu_check_ticks(n: u64) { PERCPU_CHECK_TICKS.store(n, Ordering::Re
 /// waits at most that long), `sched.check=N` on the kernel cmdline sets N
 /// (1 = every tick, as before), `sched.check=0` turns it off.
 fn percpu_check() {
+    cgweight::tick();
     static LAST: AtomicU64 = AtomicU64::new(0);
     let period = PERCPU_CHECK_TICKS.load(Ordering::Relaxed);
     if period == 0 { return; }

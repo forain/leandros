@@ -22,8 +22,9 @@
 //! - `cpu`, `on_rq`, `q_gen`, `vr`, `vd`: under `RQ[cpu]` (`cpu` of an
 //!   unqueued, off-CPU task is also changed by wake placement, which holds
 //!   TASKS and the target queue).
-//! - `weight`: copy of `Task::weight` for the queues; written under TASKS +
-//!   `RQ[cpu]` (renice) or before the task is inserted.
+//! - `weight`: `Task::weight` for the queues, scaled by the cgroup's share
+//!   (`cgweight`; usually not at all); written under `RQ[cpu]` or before the
+//!   task is inserted. `w_base` is the unscaled one.
 //! - `sb_slow`: "the switch-back must take TASKS" (stop_pending,
 //!   group_killed, or a non-owner moved the task out of Ready while it ran);
 //!   set under TASKS, cleared by the slow switch-back under TASKS.
@@ -131,6 +132,9 @@ pub struct SchedSlot {
     /// The task runs on another process's address space (vfork child before
     /// exec): its faults are its own, not the lender's `min_flt`/`maj_flt`.
     pub mm_borrowed: core::sync::atomic::AtomicBool,
+    /// `Task::weight`; `weight` is this one scaled by the task's cgroup (`cgweight`), usually the same. Written under
+    /// `RQ[cpu]`.
+    pub w_base: AtomicU32,
     /// Block-device reads this thread issued (`note_block_read`): what tells
     /// a major fault from a page-cache hit.
     pub io_rd: AtomicU64,
@@ -368,6 +372,18 @@ pub(crate) fn place(idx: usize, min_vr: u64) {
     s.vd.store(v + Task::slice_vt(weight(idx)), Ordering::Relaxed);
 }
 
+/// Give slot `idx` the queue weight `w`: what is left of its slice stays the same in real time.
+/// The caller holds `RQ[cpu]`.
+pub(crate) fn reweigh(idx: usize, w: u32) {
+    let s = &SCHED[idx];
+    let old = weight(idx);
+    if old == w { return; }
+    let v = s.vr.load(Ordering::Relaxed);
+    let left = s.vd.load(Ordering::Relaxed).saturating_sub(v);
+    s.vd.store(v.saturating_add((left as u128 * old as u128 / w.max(1) as u128) as u64), Ordering::Relaxed);
+    s.weight.store(w.max(1), Ordering::Relaxed);
+}
+
 /// Charge a dispatch that ran `run_ns`. A minimum of one unit (~10 µs) per
 /// dispatch (see `VT_PER_TICK`). Charged in ns, not ticks (lane percpu):
 /// with per-CPU queues the virtual time is compared ACROSS CPUs by the tick
@@ -552,7 +568,8 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     crate::cpuq::LAST_PULL[idx].store(0, Ordering::Relaxed);
     s.sb_slow.store(0, Ordering::Relaxed);
     s.yl.store(0, Ordering::Relaxed);
-    s.weight.store(t.weight.max(1), Ordering::Relaxed);
+    s.w_base.store(t.weight.max(1), Ordering::Relaxed);
+    s.weight.store(crate::cgweight::effective(t.weight, t.cgroup), Ordering::Relaxed);
     s.vr.store(0, Ordering::Relaxed);
     s.vd.store(0, Ordering::Relaxed);
     s.cpu_ns.store(0, Ordering::Relaxed);

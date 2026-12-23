@@ -2,7 +2,7 @@
 //! migration rules and the pids/cpu counters. The cgroupfs that exposes it
 //! (lane CG2) is a thin layer over this API.
 //!
-//! The cpu controller's limits are in `cgcpu.rs`.
+//! The cpu controller's limits are in `cgcpu.rs`, its weights in `cgweight.rs`.
 //!
 //! Hot state is atomic arrays in the `ns.rs` style, usable under RUN_QUEUE.
 //! Cold state (names, owners) sits behind one `Mutex<CgTree>` that is only

@@ -11,7 +11,7 @@ The image ships Alpine's container stack (`podman`, `crun`, `conmon`, `netavark`
 | Container root switch | `pivot_root(".", ".")`, `umount2(".", MNT_DETACH)`, `open_tree`/`move_mount`/`mount_setattr`; `readonlyPaths` as per-mount `ro` | same |
 | `/proc`, `/sys`, `/dev` | procfs/sysfs/devpts/mqueue/cgroup2 mounts per namespace; private devpts instance; `/dev/full`; `memfd` + `fexecve` for `crun`'s own copy | same, [vfs.md](../servers/vfs.md) |
 | Isolation | PID, UTS, IPC, cgroup namespaces; `setns` into a running container (`exec`); subreaper and ambient capabilities | [namespaces.md](../kernel/namespaces.md) |
-| Resource control | cgroup v2 in `user-<uid>.slice`, `pids.max`, `cpu.max` (`--cpus`), `cpu.stat`, `cgroup.kill`, device-controller eBPF | [namespaces.md](../kernel/namespaces.md#cgroup-v2) |
+| Resource control | cgroup v2 in `user-<uid>.slice`, `pids.max`, `cpu.max` (`--cpus`), `cpu.weight` (`--cpu-shares`), `cpu.stat`, `cgroup.kill`, device-controller eBPF | [namespaces.md](../kernel/namespaces.md#cgroup-v2) |
 | Network | `/dev/net/tun`, veth, bridge, netlink writes, NAT, `pasta` | [networking.md](../servers/networking.md#network-namespaces) |
 | Monitoring | `conmon` pidfd/`ppoll`, `inotify`, `SCM_CREDENTIALS`, `SOCK_SEQPACKET` attach sockets | [vfs.md](../servers/vfs.md#inotify) |
 

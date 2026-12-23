@@ -620,7 +620,7 @@ static int t_cg_child_ctrl_files(void)
     CHECK(rd(CGR "/cgt_cf/memory.max", b, sizeof b) > 0 && !strncmp(b, "67108864\n", 9));
     CHECK(wr(CGR "/cgt_cf/cpu.weight", "200") == 0);
     CHECK(rd(CGR "/cgt_cf/cpu.weight", b, sizeof b) > 0 && !strncmp(b, "200\n", 4));
-    CHECK(wr(CGR "/cgt_cf/cpu.weight", "0") == -EINVAL);
+    CHECK(wr(CGR "/cgt_cf/cpu.weight", "0") == -ERANGE);     /* as Linux; it was EINVAL while the file was only text */
     CHECK(wr(CGR "/cgt_cf/cpu.max", "50000 100000") == 0);
     CHECK(rd(CGR "/cgt_cf/cpu.max", b, sizeof b) > 0 && !strncmp(b, "50000 100000", 12));
     CHECK(wr(CGR "/cgt_cf/memory.current", "1") == -EACCES);
@@ -1184,10 +1184,113 @@ static int t_cpu_max_churn(void)
     return 0;
 }
 
+/* cpu.weight and cpu.weight.nice are two views of one value */
+static int t_cpu_weight_files(void)
+{
+    CHECK(mkdir(bp("cgt_g"), 0755) == 0);
+    const char *w = "cgt_g/cpu.weight", *n = "cgt_g/cpu.weight.nice";
+    CHECK(file_is(bp(w), "100\n") && file_is(bp(n), "0\n"));
+    CHECK(wr(bp(w), "0") == -ERANGE && wr(bp(w), "10001") == -ERANGE && wr(bp(w), "x") == -EINVAL);
+    CHECK(wr(bp(n), "-21") == -ERANGE && wr(bp(n), "20") == -ERANGE && wr(bp(n), "x") == -EINVAL);
+    static const struct { const char *f, *v, *weight, *nice; } c[] = {
+        { "cgt_g/cpu.weight", "1", "1\n", "19\n" }, { "cgt_g/cpu.weight", "200", "200\n", "-3\n" },
+        { "cgt_g/cpu.weight", "10000", "10000\n", "-20\n" }, { "cgt_g/cpu.weight.nice", "19", "1\n", "19\n" },
+        { "cgt_g/cpu.weight.nice", "-20", "8668\n", "-20\n" }, { "cgt_g/cpu.weight.nice", "5", "33\n", "5\n" },
+        { "cgt_g/cpu.weight.nice", "0", "100\n", "0\n" },
+    };
+    for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
+        CHECK(wr(bp(c[i].f), c[i].v) == 0);
+        CHECK(file_is(bp(w), c[i].weight) && file_is(bp(n), c[i].nice));
+    }
+    CHECK(wr(bp(w), "300") == 0 && rmdir(bp("cgt_g")) == 0);
+    CHECK(mkdir(bp("cgt_g"), 0755) == 0 && file_is(bp(w), "100\n") && rmdir(bp("cgt_g")) == 0);
+    return 0;
+}
+
+/* permille of their common CPU time that `a` got, of two cgroups, during `ms` */
+static int part_of(const char *a, const char *b, int ms)
+{
+    char fa[640], fb[640];
+    snprintf(fa, sizeof fa, "%s/cpu.stat", a);
+    snprintf(fb, sizeof fb, "%s/cpu.stat", b);
+    long long a0 = stat_of(fa, "usage_usec"), b0 = stat_of(fb, "usage_usec");
+    usleep(ms * 1000);
+    long long da = stat_of(fa, "usage_usec") - a0, db = stat_of(fb, "usage_usec") - b0;
+    return da + db > 0 ? (int)(da * 1000 / (da + db)) : -1;
+}
+
+/* the CPUs this process (and what it forks) may use: the first `n` of those it has now; the number it got */
+static int use_cpus(int n)
+{
+    cpu_set_t all, s;
+    int k = 0;
+    if (sched_getaffinity(0, sizeof all, &all) != 0) return 0;
+    CPU_ZERO(&s);
+    for (int i = 0; i < CPU_SETSIZE && k < n; i++) if (CPU_ISSET(i, &all)) { CPU_SET(i, &s); k++; }
+    return sched_setaffinity(0, sizeof s, &s) == 0 ? k : 0;
+}
+
+/* two cgroups on the same CPUs share them by weight */
+static int weight_share(int cpus)
+{
+    pid_t p[8];
+    int n = use_cpus(cpus);
+    CHECK(n > 0);
+    CHECK(mkdir(bp("cgt_a"), 0755) == 0 && mkdir(bp("cgt_b"), 0755) == 0);
+    char a[640], b[640];
+    snprintf(a, sizeof a, "%s", bp("cgt_a"));
+    snprintf(b, sizeof b, "%s", bp("cgt_b"));
+    CHECK(wr(bp("cgt_b/cpu.weight"), "300") == 0);
+    CHECK(loops_in(bp("cgt_a/cgroup.procs"), p, 2 * n) == 0 && loops_in(bp("cgt_b/cgroup.procs"), p + 2 * n, 2 * n) == 0);
+    usleep(500000);
+    NEAR(part_of(a, b, 3000), 250, 40);
+    /* turned round while they run */
+    CHECK(wr(bp("cgt_a/cpu.weight"), "900") == 0);
+    usleep(500000);
+    NEAR(part_of(a, b, 3000), 750, 40);
+    /* equal again: also with the default weight */
+    CHECK(wr(bp("cgt_a/cpu.weight"), "100") == 0 && wr(bp("cgt_b/cpu.weight"), "100") == 0);
+    usleep(500000);
+    NEAR(part_of(a, b, 3000), 500, 50);
+    end_all(p, 4 * n);
+    CHECK(rmdir_retry(a) == 0 && rmdir_retry(b) == 0);
+    return 0;
+}
+static int t_cpu_weight_one(void) { return weight_share(1); }
+static int t_cpu_weight_two(void) { return weight_share(2); }
+
+/* What a cgroup gets is divided inside it by weight. Both sides have the same number of tasks: Linux 7.3 gave five
+ * loops against one more than the weights say, older versions and LeandrOS do not. */
+static int t_cpu_weight_nested(void)
+{
+    pid_t p[4];
+    CHECK(use_cpus(1) == 1);
+    CHECK(mkdir(bp("cgt_a"), 0755) == 0 && mkdir(bp("cgt_b"), 0755) == 0);
+    CHECK(wr(bp("cgt_b/cgroup.subtree_control"), "+cpu") == 0);
+    CHECK(mkdir(bp("cgt_b/x"), 0755) == 0 && mkdir(bp("cgt_b/y"), 0755) == 0);
+    char a[640], b[640], x[640], y[640];
+    snprintf(a, sizeof a, "%s", bp("cgt_a"));
+    snprintf(b, sizeof b, "%s", bp("cgt_b"));
+    snprintf(x, sizeof x, "%s", bp("cgt_b/x"));
+    snprintf(y, sizeof y, "%s", bp("cgt_b/y"));
+    CHECK(wr(bp("cgt_a/cpu.weight"), "200") == 0 && wr(bp("cgt_b/cpu.weight"), "200") == 0);
+    CHECK(wr(bp("cgt_b/y/cpu.weight"), "400") == 0);
+    CHECK(loops_in(bp("cgt_a/cgroup.procs"), p, 2) == 0);
+    CHECK(loops_in(bp("cgt_b/x/cgroup.procs"), p + 2, 1) == 0 && loops_in(bp("cgt_b/y/cgroup.procs"), p + 3, 1) == 0);
+    usleep(500000);
+    NEAR(part_of(a, b, 4000), 500, 50);
+    NEAR(part_of(x, y, 4000), 200, 50);
+    end_all(p, 4);
+    CHECK(rmdir_retry(x) == 0 && rmdir_retry(y) == 0 && rmdir_retry(a) == 0 && rmdir_retry(b) == 0);
+    return 0;
+}
+
 struct tcase { const char *n; int (*f)(void); };
 static const struct tcase cpu_cases[] = {
     { "cpu_stat", t_cpu_stat }, { "cpu_max_files", t_cpu_max_files }, { "cpu_max_quota", t_cpu_max_quota },
     { "cpu_max_nested", t_cpu_max_nested }, { "cpu_max_stopped", t_cpu_max_stopped }, { "cpu_max_churn", t_cpu_max_churn },
+    { "cpu_weight_files", t_cpu_weight_files }, { "cpu_weight_one", t_cpu_weight_one }, { "cpu_weight_two", t_cpu_weight_two },
+    { "cpu_weight_nested", t_cpu_weight_nested },
 };
 
 static int run_cases(const struct tcase *cs, unsigned n)
@@ -1245,6 +1348,7 @@ int main(int argc, char **argv)
         { "cg_child_pids_enforced", t_cg_child_pids_enforced }, { "cg_dirfd_open", t_cg_dirfd_open },
         { "cg_kill_tree", t_cg_kill_tree }, { "cg_freeze_delegate", t_cg_freeze_delegate }, { "cg_freeze_real", t_cg_freeze_real }, { "cg_freeze_join", t_cg_freeze_join },
         { "cpu_stat", t_cpu_stat }, { "cpu_max_files", t_cpu_max_files }, { "cpu_max_churn", t_cpu_max_churn },
+        { "cpu_weight_files", t_cpu_weight_files },
     };
     return run_cases(cs, sizeof cs / sizeof *cs);
 }

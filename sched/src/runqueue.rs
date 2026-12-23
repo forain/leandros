@@ -550,6 +550,7 @@ impl RunQueue {
         crate::prof::stamp(24);
         let mut g = crate::cpuq::lock_slot(idx);
         crate::prof::stamp(25);
+        crate::cgweight::on_wake(idx);
         if s.on_cpu.load(Ordering::Acquire) != 0 || s.on_rq.load(Ordering::Relaxed) != 0 {
             crate::prof::ctr(3);
             crate::slot::place(idx, g.place_floor());
@@ -657,7 +658,9 @@ impl RunQueue {
     pub fn place_home(&mut self, idx: usize) {
         let Some(w) = self.tasks[idx].as_deref().map(|t| t.weight) else { return };
         let g = crate::cpuq::lock_slot(idx);
-        crate::slot::SCHED[idx].weight.store(w.max(1), Ordering::Relaxed);
+        let s = &crate::slot::SCHED[idx];
+        s.w_base.store(w.max(1), Ordering::Relaxed);
+        s.weight.store(crate::cgweight::effective(w, s.m_cg.load(Ordering::Relaxed)), Ordering::Relaxed);
         crate::slot::place(idx, g.place_floor());
     }
 

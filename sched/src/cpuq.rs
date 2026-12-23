@@ -84,6 +84,28 @@ impl CpuQueue {
 
     #[inline]
     pub fn is_queued(&self, idx: usize) -> bool { self.queued[idx / 64] & (1u64 << (idx % 64)) != 0 }
+
+    /// `f` for every waiting slot.
+    fn waiting(&self, mut f: impl FnMut(usize)) {
+        for sx in 0..SUM_WORDS {
+            let mut sw = self.summary[sx];
+            while sw != 0 {
+                let w = sx * 64 + sw.trailing_zeros() as usize;
+                sw &= sw - 1;
+                let mut bits = self.queued[w];
+                while bits != 0 {
+                    f(w * 64 + bits.trailing_zeros() as usize);
+                    bits &= bits - 1;
+                }
+            }
+        }
+    }
+
+    /// `f` for every waiting slot and the running one.
+    pub(crate) fn for_each(&self, mut f: impl FnMut(usize)) {
+        self.waiting(&mut f);
+        if self.curr != 0 { f(self.curr as usize - 1); }
+    }
 }
 
 #[repr(C, align(64))]
@@ -162,6 +184,8 @@ const PULL_HOLD_TICKS: u64 = 4;
 pub static TRY_FAIL: AtomicU64 = AtomicU64::new(0);
 /// Tasks pulled off a queue whose CPU their affinity excludes.
 pub static STRAND_SETS: AtomicU64 = AtomicU64::new(0);
+/// Tasks swapped between two CPUs to even out the weight of cgroups (`swap_weight`).
+static WEIGHT_SWAPS: AtomicU64 = AtomicU64::new(0);
 pub static STRAND_PULLS: AtomicU64 = AtomicU64::new(0);
 /// Queue `c` may hold a task its affinity excludes (set by the switch-back
 /// fallback under `RQ[c]`; cleared only by a scan holding `RQ[c]`).
@@ -543,6 +567,38 @@ fn strand_pull(g: &mut RqGuard, me: usize) -> bool {
     moved
 }
 
+/// CPU `a` carries `diff` more weight than `b`: swap a waiting task of each so that the difference gets as small as
+/// possible (`cgweight`). The number of tasks stays, so the count balance does not undo it. False if no swap helps or a
+/// queue is busy.
+pub(crate) fn swap_weight(a: usize, b: usize, diff: u64) -> bool {
+    let mut qa = lock(a);
+    let Some(mut qb) = try_lock(b) else { TRY_FAIL.fetch_add(1, Ordering::Relaxed); return false };
+    let tk = crate::ticks();
+    let free = |i: usize, dst: usize| pickable(i) && !filtered(i) && slot::allowed(i, dst)
+        && SCHED[i].yl.load(Ordering::Relaxed) != 1
+        && tk.wrapping_sub(LAST_PULL[i].load(Ordering::Relaxed)) >= PULL_HOLD_TICKS;
+    // A few candidates of each side are enough: equal cgroups have equal weights.
+    let (mut xs, mut ys, mut nx, mut ny) = ([0usize; 16], [0usize; 16], 0, 0);
+    qa.waiting(|i| if nx < xs.len() && free(i, b) { xs[nx] = i; nx += 1; });
+    qb.waiting(|i| if ny < ys.len() && free(i, a) { ys[ny] = i; ny += 1; });
+    let mut best: Option<(usize, usize, u64)> = None;
+    for &x in &xs[..nx] {
+        for &y in &ys[..ny] {
+            let (wx, wy) = (slot::weight(x) as u64, slot::weight(y) as u64);
+            // Afterwards the difference is |diff - 2 * (wx - wy)|; it must shrink by a quarter at least.
+            if wx <= wy { continue; }
+            let after = diff.abs_diff(2 * (wx - wy));
+            if after * 4 <= diff * 3 && best.map_or(true, |(_, _, b)| after < b) { best = Some((x, y, after)); }
+        }
+    }
+    let Some((x, y, _)) = best else { return false };
+    migrate(&mut qa, &mut qb, x);
+    migrate(&mut qb, &mut qa, y);
+    for i in [x, y] { LAST_PULL[i].store(tk, Ordering::Relaxed); }
+    WEIGHT_SWAPS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// 1 if CPU `c` is running a task that is not yield-light, else 0.
 #[inline]
 fn curr_heavy(c: usize) -> u32 {
@@ -742,6 +798,7 @@ pub fn stealable_work(me: usize) -> bool {
 
 pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    write!(f, " weight_swaps {}", l(&WEIGHT_SWAPS))?;
     write!(f, " steals {} cnt_pulls {} vt_pulls {} try_fail {} strand_pulls {} strand_sets {} any_misplaced {}",
         l(&STEALS), l(&CNT_PULLS), l(&VT_PULLS), l(&TRY_FAIL), l(&STRAND_PULLS), l(&STRAND_SETS), ANY_MISPLACED.load(Ordering::Relaxed) as u8)?;
     write!(f, "\n# cq gvt {} credit_max {} credit_big {} ready_wait_max_ms {}", GVT.load(Ordering::Relaxed),

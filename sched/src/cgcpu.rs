@@ -81,7 +81,8 @@ struct Bw {
 static BW: [AtomicPtr<Bw>; CG_MAX] = [const { AtomicPtr::new(core::ptr::null_mut()) }; CG_MAX];
 /// The nearest cgroup with a quota from here up to the root, this one included; 0 = none (the root has no limit).
 static TOP: [AtomicU16; CG_MAX] = [const { AtomicU16::new(0) }; CG_MAX];
-static CFG: Mutex<()> = Mutex::new(());
+/// Writes to the control files, here and in `cgweight`.
+pub(crate) static CFG: Mutex<()> = Mutex::new(());
 /// When the limited task on each CPU will have used up its budget (`u64::MAX` = no look needed before the tick).
 static LOOK_AT: [Pad<AtomicU64>; MAX_CPUS] = [const { Pad(AtomicU64::new(u64::MAX)) }; MAX_CPUS];
 
@@ -349,6 +350,7 @@ pub(crate) fn reset(cg: CgId) {
     let cfg = CFG.lock();
     let was = limit(cg).0 != NO_QUOTA;
     if let Some(b) = bw(cg) { apply(b, NO_QUOTA, DEFAULT_PERIOD_US, 0, true); }
+    crate::cgweight::reset(cg);
     if was { update_top(); } else { TOP[cg as usize].store(TOP[cgroup::parent(cg) as usize].load(Acquire), Release); }
     drop(cfg);
     if was { wake_below(cg); }
