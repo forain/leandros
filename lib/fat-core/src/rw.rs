@@ -44,6 +44,11 @@ const DIRS_ENTS_TOTAL: usize = 200_000;
 const DIRS_MAX: usize = 64;
 /// Inodes kept.
 const NODES_MAX: usize = 65_536;
+/// Pieces of 12 bytes in the cluster maps of all inodes before maps are dropped (48 MiB), and in the map of one.
+const RUNS_MAX: usize = 4 << 20;
+const RUNS_FILE: usize = 4 << 20;
+/// Smaller maps are not worth dropping: with NODES_MAX of them there is room for others.
+const RUNS_FEW: usize = 16;
 /// Clusters a FAT chain may be longer than its file before it counts as a loop.
 const SURPLUS_MAX: u64 = 65_536;
 const IO_BYTES: usize = 65_536;
@@ -108,7 +113,7 @@ struct Node {
     /// Start cluster and NoFatChain flag as the entry on the device has them.
     first: u32,
     nfc: bool,
-    /// Clusters of `ext` that the chain on the device has too. The rest was allocated since the last commit.
+    /// Clusters of `ext` (also when it was dropped, `drop_maps`) that the chain on the device has too. The rest was allocated since the last commit.
     dc: u32,
     /// The chain on the device goes on after cluster `dc`; its end is written with the next commit.
     cut: bool,
@@ -200,6 +205,10 @@ pub struct RwFs<D: BlockDevMut> {
     next_no: u64,
     /// Drop unused inodes when there are more than this.
     node_cap: usize,
+    /// Pieces read into cluster maps since they were last counted, on top of those counted, and the number to count again at.
+    runs: usize,
+    runs_max: usize,
+    runs_cap: usize,
     dirs: BTreeMap<u64, DirMap>,
     stamp: u64,
     /// Unlinked files still in use.
@@ -313,6 +322,9 @@ impl<D: BlockDevMut> RwFs<D> {
             by_pos: BTreeMap::new(),
             moved: BTreeSet::new(),
             next_no: COUNTER_BASE,
+            runs: 0,
+            runs_max: RUNS_MAX,
+            runs_cap: RUNS_MAX,
             node_cap: NODES_MAX,
             dirs: BTreeMap::new(),
             stamp: 0,
@@ -515,15 +527,22 @@ impl<D: BlockDevMut> RwFs<D> {
             None => (self.node(dir)?.ext.as_ref().ok_or(Error::NotDir)?.total() as u64 * self.cs / 32).min(u32::MAX as u64) as u32,
         })
     }
-    /// Device offset of slot `s` of directory `dir` (its clusters are loaded).
+    /// Device offset of slot `s` of directory `dir`.
     fn slot_off(&self, dir: u64, s: u32) -> Result<u64> {
         let b = s as u64 * 32;
         match self.fixed(dir) {
             Some((off, len)) if b < len => Ok(off + b),
             Some(_) => Err(Error::OutOfRange),
             None => {
-                let x = self.node(dir)?.ext.as_ref().ok_or(Error::NotDir)?;
-                let (c, _) = x.get((b / self.cs) as u32).ok_or(Error::OutOfRange)?;
+                let n = self.node(dir)?;
+                let i = b / self.cs;
+                let c = match &n.ext {
+                    Some(x) => x.get(i as u32).ok_or(Error::OutOfRange)?.0,
+                    None if !n.is_dir || i >= n.dc as u64 => return Err(Error::OutOfRange),
+                    // a commit that writes an entry after the map was dropped
+                    None if n.nfc => n.first + i as u32,
+                    None => vol!(self, v => crate::stream::cluster_at(v, n.first, false, i))?,
+                };
                 Ok(vol!(self, v => v.cluster_off(c))? + b % self.cs)
             }
         }
@@ -589,6 +608,41 @@ impl<D: BlockDevMut> RwFs<D> {
         if self.nodes.len() + self.by_pos.len() > self.node_cap {
             self.forget();
         }
+        self.trim_maps();
+    }
+    fn trim_maps(&mut self) {
+        if self.runs > self.runs_cap {
+            self.drop_maps(false);
+        }
+    }
+    /// For tests: the number of pieces kept.
+    pub fn limit_maps(&mut self, n: usize) {
+        (self.runs_max, self.runs_cap) = (n, n);
+    }
+    /// Drop cluster maps that can be read from the device again: those of inodes whose chain is there as the map has it. `all`: under
+    /// memory pressure; else because there are too many. Returns their number.
+    fn drop_maps(&mut self, all: bool) -> usize {
+        let (cs, exfat, few) = (self.cs, self.exfat, RUNS_FEW.min(self.runs_max));
+        let (mut left, mut gone) = (0, 0);
+        for (i, n) in self.nodes.iter_mut() {
+            let Some(x) = &n.ext else { continue };
+            let total = x.total();
+            // exFAT: the size says how much of the chain counts
+            let same = n.dc == total && !n.cut && (n.is_dir || !exfat || n.size.div_ceil(cs) == total as u64);
+            if *i == ROOT || total == 0 || !same || (!all && x.runs().len() < few) {
+                left += x.runs().len();
+                continue;
+            }
+            if n.is_dir && exfat {
+                (n.size, n.valid) = (total as u64 * cs, total as u64 * cs);
+            }
+            n.ext = None;
+            gone += 1;
+        }
+        self.runs = left;
+        // when most of them must stay, do not try again at every step
+        self.runs_cap = self.runs_max.max(left * 2);
+        gone
     }
     /// Drop every inode nothing depends on.
     fn forget(&mut self) {
@@ -597,7 +651,7 @@ impl<D: BlockDevMut> RwFs<D> {
             let parents: BTreeSet<u64> = self.nodes.values().map(|n| n.parent).collect();
             let (dirty, gaps, dirs) = (&self.dirty, &self.gaps, &mut self.dirs);
             self.nodes.retain(|i, n| {
-                let keep = *i == ROOT || n.users > 0 || n.dead || n.dc != n.ext.as_ref().map_or(0, |x| x.total()) || dirty.contains(i) || gaps.contains(i) || parents.contains(i);
+                let keep = *i == ROOT || n.users > 0 || n.dead || n.dc != n.ext.as_ref().map_or(n.dc, |x| x.total()) || n.cut || dirty.contains(i) || gaps.contains(i) || parents.contains(i);
                 if !keep {
                     dirs.remove(i);
                 }
@@ -621,11 +675,11 @@ impl<D: BlockDevMut> RwFs<D> {
         self.events.push(Event::Forget);
     }
 
-    /// Drop the directory maps (memory pressure). Returns their number.
+    /// Drop the directory and cluster maps (memory pressure). Returns their number.
     pub fn drop_dirs(&mut self) -> usize {
         let n = self.dirs.len();
         self.dirs.clear();
-        n
+        n + self.drop_maps(true)
     }
 
     fn ino_at(&mut self, pos: u64) -> u64 {
@@ -722,6 +776,11 @@ impl<D: BlockDevMut> RwFs<D> {
         Ok(ino)
     }
 
+    /// Pieces in the cluster maps in memory.
+    pub fn map_runs(&self) -> usize {
+        self.nodes.values().filter_map(|n| n.ext.as_ref()).map(|x| x.runs().len()).sum()
+    }
+
     /// Read the clusters of an inode.
     fn load_ext(&mut self, ino: u64) -> Result<()> {
         let n = self.node(ino)?;
@@ -744,8 +803,19 @@ impl<D: BlockDevMut> RwFs<D> {
                 let sized = self.exfat && ino != ROOT;
                 let limit = if n.is_dir { cap } else { want.saturating_add(SURPLUS_MAX) };
                 let mut w = vol!(self, v => Walker::new(v, n.first, false))?;
+                // A chain that comes back to a cluster it had never ends (Brent: compare with one that is moved up at every power of two).
+                let (mut mark, mut next) = (0, 1);
                 loop {
+                    if w.cur == mark {
+                        return Err(Error::ChainLoop);
+                    }
+                    if x.total() == next {
+                        (mark, next) = (w.cur, next.saturating_mul(2));
+                    }
                     x.push(w.cur, 1)?;
+                    if x.runs().len() > RUNS_FILE {
+                        return Err(Error::NoMem);
+                    }
                     if sized && x.total() as u64 >= want {
                         break;
                     }
@@ -760,7 +830,9 @@ impl<D: BlockDevMut> RwFs<D> {
         }
         let n = self.node_mut(ino)?;
         n.dc = x.total();
+        let runs = x.runs().len();
         n.ext = Some(x);
+        self.runs += runs;
         Ok(())
     }
 
@@ -774,6 +846,7 @@ impl<D: BlockDevMut> RwFs<D> {
         Ok((self.node_at(dir, s)?, exact))
     }
     pub fn stat(&mut self, ino: u64) -> Result<Stat> {
+        self.trim_maps();
         let mut nlink = 1;
         if self.node(ino)?.is_dir {
             self.ensure_map(ino)?;
@@ -800,6 +873,7 @@ impl<D: BlockDevMut> RwFs<D> {
     }
     /// The entries from slot `from` on: `f(name, inode, is a directory, slot to continue at)`, false stops.
     pub fn readdir(&mut self, dir: u64, from: u32, f: &mut dyn FnMut(&[u16], u64, bool, u32) -> bool) -> Result<()> {
+        self.trim_maps();
         self.ensure_map(dir)?;
         let mut at = from;
         loop {
@@ -986,8 +1060,13 @@ impl<D: BlockDevMut> RwFs<D> {
         }
         self.load_map()?;
         self.trim();
-        if self.st().held() > 4 << 20 || self.frees.len() > 8192 || self.dirty.len() > 8192 {
+        // maps of changed files can be dropped after a commit only
+        let maps = self.runs_cap > self.runs_max && self.runs > self.runs_max;
+        if self.st().held() > 4 << 20 || self.frees.len() > 8192 || self.dirty.len() > 8192 || (maps && self.pending()) {
             self.commit(false)?;
+            if maps {
+                self.drop_maps(false);
+            }
         }
         for _ in 0..3 {
             let m = self.st().mark();
@@ -1289,6 +1368,9 @@ impl<D: BlockDevMut> RwFs<D> {
         }
     }
     fn drop_node(&mut self, ino: u64) {
+        if self.load_ext(ino).is_err() {
+            self.was_dirty = true; // lost clusters: fsck must look
+        }
         self.shrink(ino, 0);
         self.nodes.remove(&ino);
         self.orphans.remove(&ino);
@@ -1663,6 +1745,7 @@ impl<D: BlockDevMut> RwFs<D> {
     /// Where bytes `off..off + len` of a file are. Fills `out` in file order and returns the number of pieces; fewer bytes than
     /// asked for: `out` is full, or the file ends. `write`: up to the clusters allocated instead of the size, never zeros.
     pub fn map(&mut self, ino: u64, off: u64, len: u64, write: bool, out: &mut [Seg]) -> Result<usize> {
+        self.trim_maps();
         self.load_ext(ino)?;
         let n = self.node(ino)?;
         let x = n.ext.as_ref().ok_or(Error::Io)?;
@@ -1695,7 +1778,7 @@ impl<D: BlockDevMut> RwFs<D> {
         self.activity += 1;
         let cs = self.cs;
         let Some(n) = self.nodes.get_mut(&ino) else { return };
-        let end = end.min(n.ext.as_ref().map_or(0, |x| x.total() as u64 * cs));
+        let end = end.min(n.ext.as_ref().map_or(n.dc, |x| x.total()) as u64 * cs);
         if end > n.valid {
             n.valid = end;
             let full = n.valid >= n.size;

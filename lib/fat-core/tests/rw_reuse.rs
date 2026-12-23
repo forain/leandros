@@ -596,6 +596,9 @@ fn clusters_change_hands_and_the_device_follows_the_model() {
             let mut r = Rng::new(9000 + 1000 * k as u64 + seed);
             let mut v = Vfs::open(img.clone(), ss, x);
             v.cache = (seed % 2 == 1).then(BTreeMap::new);
+            if seed % 4 > 1 || tag == "fat32" {
+                v.fs.limit_maps(seed as usize % 8); // cluster maps are dropped all the time
+            }
             fill(&mut v, 12 + 10 * (seed % 10));
             let mut m = Model::default();
             m.t = v.tree().unwrap();
@@ -659,6 +662,9 @@ fn power_cuts_while_clusters_change_hands() {
             let mut r = Rng::new(77_000 + 1000 * k as u64 + seed);
             let mut v = Vfs::open(img.clone(), ss, x);
             v.cache = (seed % 2 == 1).then(BTreeMap::new);
+            if seed % 4 > 1 || tag == "fat32" {
+                v.fs.limit_maps(seed as usize % 8); // cluster maps are dropped all the time
+            }
             fill(&mut v, 14 + 6 * (seed % 10));
             let mut m = Model::default();
             m.t = v.tree().unwrap();
