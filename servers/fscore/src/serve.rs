@@ -1244,6 +1244,15 @@ impl Serve {
         self.files.sum(|t| t.iter().flatten().filter(|f| !f.dir && f.flags & 3 != 0).count())
     }
     pub fn open_files(&self) -> usize { self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
+    /// Inode and path (cut to 128 bytes) of one open file, for reports.
+    pub fn an_open_file(&self) -> Option<(u64, [u8; 128], usize)> {
+        self.files.0[..FSHARDS].iter().find_map(|s| s.0.lock().iter().flatten().next().map(|f| {
+            let mut p = [0u8; 128];
+            let n = f.path.len().min(p.len());
+            p[..n].copy_from_slice(&f.path[..n]);
+            (f.ino, p, n)
+        }))
+    }
     /// Forget the cached attributes of `ino` (it changed through us): no filesystem callback, and an
     /// insert racing this is dropped.
     /// The VFS finished (or abandoned) the FIFO open that `open_finish_v` answered with `payload` (`gen24 << 32 | id`).

@@ -12794,6 +12794,87 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
     Some(r)
 }
 
+/// What keeps an f2fs volume from a plain umount, checked in the order the umount cares about.
+enum MountHolder { File, Mapping, Overlay, Cwd(u32), Root(u32) }
+
+fn f2fs_holder(port: u32, target: &str) -> Option<MountHolder> {
+    drain_map_holds();
+    let t = target.trim_end_matches('/').as_bytes(); // "/" -> "": every cwd/root is below it
+    let mns = sched::current_mntns();
+    if fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) { return Some(MountHolder::File); }
+    if mmap_files_on_port(port) { return Some(MountHolder::Mapping); }
+    if fscore::stack::pinned(port) { return Some(MountHolder::Overlay); }
+    if let Some(p) = sched::cwd_holder_under_ns(t, mns) { return Some(MountHolder::Cwd(p)); }
+    sched::root_holder_under_ns(t, mns).map(MountHolder::Root)
+}
+
+/// One log line naming what made a plain umount EBUSY (a holder may be gone before anybody can look in /proc).
+/// At most one a second.
+fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let (now, last) = (sched::monotonic_ns(), LAST.load(Relaxed));
+    if last != 0 && now.saturating_sub(last) < 1_000_000_000 { return; }
+    if LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() { return; }
+    struct Line { b: [u8; 384], n: usize }
+    impl core::fmt::Write for Line {
+        fn write_str(&mut self, t: &str) -> core::fmt::Result {
+            for c in t.chars() {
+                let k = c.len_utf8();
+                if self.n + k > self.b.len() { return Err(core::fmt::Error); }
+                c.encode_utf8(&mut self.b[self.n..]);
+                self.n += k;
+            }
+            Ok(())
+        }
+    }
+    let mut l = Line { b: [0; 384], n: 0 };
+    let show = |p: &[u8]| -> [u8; 128] {
+        let mut o = [0u8; 128];
+        for (d, &c) in o.iter_mut().zip(p) { *d = if (0x20..0x7f).contains(&c) { c } else { b'?' }; }
+        o
+    };
+    use core::fmt::Write;
+    let _ = write!(l, "[UMOUNT] {} is busy: ", target);
+    let _ = match why {
+        MountHolder::File => {
+            let sv = fscore::serve::get(port);
+            let n = sv.as_ref().map_or(0, |s| s.open_files());
+            match sv.and_then(|s| s.an_open_file()) {
+                Some((ino, p, len)) => {
+                    let p = show(&p[..len]);
+                    write!(l, "{} open file(s), one is inode {} ({})", n, ino, core::str::from_utf8(&p[..len]).unwrap_or("?"))
+                }
+                None => write!(l, "an open file, closed by now"),
+            }
+        }
+        MountHolder::Mapping => {
+            let m = MMAP_FILES.lock().v.iter().enumerate().find_map(|(i, e)| e.as_ref().filter(|e| e.port == port).map(|e| (i, e.ino, e.refs)));
+            match m {
+                Some((i, ino, refs)) => {
+                    let mut b = [0u8; 128];
+                    let len = exec_file_name(MMAP_CAP_BASE + i, &mut b);
+                    let p = show(&b[..len]);
+                    write!(l, "a mapping of inode {} ({}), {} reference(s)", ino, core::str::from_utf8(&p[..len]).unwrap_or("?"), refs)
+                }
+                None => write!(l, "a mapping, gone by now"),
+            }
+        }
+        MountHolder::Overlay => write!(l, "an overlay is stacked on it"),
+        MountHolder::Cwd(p) | MountHolder::Root(p) => {
+            let mut c = [0u8; 15];
+            let n = sched::comm_of(*p, &mut c).min(15);
+            let s = show(&c[..n]);
+            write!(l, "the {} of task {} ({})", if matches!(why, MountHolder::Cwd(_)) { "working directory" } else { "root" },
+                p, core::str::from_utf8(&s[..n]).unwrap_or("?"))
+        }
+    };
+    if l.n == l.b.len() { l.n -= 1; }
+    l.b[l.n] = b'\n';
+    l.n += 1;
+    crate::serial_print_str(core::str::from_utf8(&l.b[..l.n]).unwrap_or("[UMOUNT] busy\n"));
+}
+
 /// umount of an f2fs volume. Without MNT_FORCE / MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
 /// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
 /// back BEFORE the mount lock is taken (writepages takes it); the TOCTOU between check and teardown is accepted.
@@ -12814,12 +12895,9 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             return Some(r);
         }
     }
-    let busy = || {
-        drain_map_holds();
-        let t = target_str.trim_end_matches('/'); // "/" -> "": every cwd/root is below it
-        let mns = sched::current_mntns();
-        fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port) || fscore::stack::pinned(port)
-            || sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns)
+    let busy = || match f2fs_holder(port, target_str) {
+        Some(why) => { report_busy_umount(port, target_str, &why); true }
+        None => false,
     };
     if plain && busy() { return Some(-16); }
     // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
