@@ -6352,6 +6352,8 @@ fn own_mount_check(msg: &Message, path: &[u8], follow: bool) -> Result<(), i32> 
         let save = cur.len();
         cur.push(b'/');
         cur.extend_from_slice(&c);
+        // A link led onto a bind or alias mount: the walk of the call notices that too and comes back with the path there.
+        if hops > 0 && mnt::ns0::mount_at(&cur).is_some() { return Ok(()); }
         if todo.is_empty() && !follow { break; }
         let Some(t) = backing_readlink(&cur) else { continue };
         if tmpfs_path(&cur).is_none() && mount_of_path(&cur).map_or(false, |e| e.nosymfollow) { return Err(-40); }
@@ -6503,11 +6505,29 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
     }
     if !is_tmp_path(path) { return Ok(()); }
 
-    let resolved = tmp_resolve_links(path, follow)?;
+    let mut resolved = tmp_resolve_links(path, follow)?;
+    // A link that led out of the tmpfs may have led onto a bind or alias mount: its place in the file system there, its flags,
+    // and whether its own links may be followed. That can be a directory of this tmpfs again.
+    let (mut on, mut hops) = (None, 0);
+    while !is_tmp_path(&resolved) {
+        let (n, at) = redirect_mount(resolved)?;
+        (resolved, on) = (n, at);
+        if let Some((id, fl)) = at {
+            if fl & mnt::MNT_NOSYMFOLLOW != 0 { if let Some(root) = alias::source_of(id) { no_links_below(&root, &resolved, follow)?; } }
+        }
+        if !is_tmp_path(&resolved) { break; }
+        hops += 1;
+        if hops > SYMLINK_MAX_HOPS { return Err(-40); }
+        resolved = tmp_resolve_links(&resolved, follow)?;
+    }
+    if let Some((_, fl)) = on { if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, &resolved, fl)?; } }
     if resolved[..] == raw[..rlen] { return Ok(()); }
 
     *buf = resolved;
     buf.push(0); // handlers scan for the NUL
+    if let Some((id, fl)) = on {
+        mnt::callctx_set(pid, mnt::CallCtx { ptr: buf.as_ptr() as usize, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None });
+    }
     msg.data[idx * 8..idx * 8 + 8]
         .copy_from_slice(&(buf.as_ptr() as u64).to_le_bytes());
     Ok(())

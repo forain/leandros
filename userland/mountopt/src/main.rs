@@ -235,6 +235,35 @@ fn nosymfollow(t: &mut T) {
     }
 }
 
+/// A link outside leads onto a nosymfollow bind mount and to a second link there: that one is ELOOP, a file there is not. Once for
+/// a link on another mounted file system and once for one in /tmp itself; the source's own links are free.
+fn nosymfollow_second(t: &mut T) {
+    let (a, b, c) = (d("a"), d("b"), d("c"));
+    let r = (mnt(&["-t", "tmpfs", "none", &a]).0, mnt(&["-t", "tmpfs", "none", &c]).0);
+    let link = |to: &str, at: String| { let _ = fs::remove_file(&at); std::os::unix::fs::symlink(to, at) };
+    let made = fs::create_dir(format!("{a}/dir")).and_then(|_| fs::write(format!("{a}/dir/f"), "x"))
+        .and_then(|_| link("dir", format!("{a}/ld"))).and_then(|_| link("dir/f", format!("{a}/lf")));
+    let q = (mnt(&["-o", "bind", &a, &b]).0, remount_bind(&b, 256));
+    t.check("mo_nosymfollow_second_mounts", r == (0, 0) && q == (0, 0) && made.is_ok() && has(&b, &["nosymfollow"], &[]), (r, q, info(&b)));
+    for (name, from) in [("mount", format!("{c}/out")), ("tmp", d("out"))] {
+        let _ = link(&b, from.clone());
+        let at = |n: &str| fs::read(format!("{from}/{n}")).err().map(errno_of);
+        let r = (at("lf"), at("ld/f"), at("dir/f"), fs::read_link(format!("{from}/lf")).is_ok());
+        t.check(&format!("mo_nosymfollow_second_{name}"), r == (Some(40), Some(40), None, true), r);
+        // The last link is the outer one, its target the inner one.
+        let _ = link(&format!("{b}/lf"), format!("{from}2"));
+        let r = fs::read(format!("{from}2")).err().map(errno_of);
+        t.check(&format!("mo_nosymfollow_second_{name}_last"), r == Some(40), r);
+        let _ = (link(&a, from.clone()), link(&format!("{a}/lf"), format!("{from}2")));
+        let r = (at("lf"), at("ld/f"), fs::read(format!("{from}2")).err().map(errno_of));
+        t.check(&format!("mo_nosymfollow_second_{name}_source"), r == (None, None, None), r);
+        let _ = (fs::remove_file(&from), fs::remove_file(format!("{from}2")));
+    }
+    um(&b);
+    um(&c);
+    um(&a);
+}
+
 /// Does reading `file` move its access time, which is set to long before the last change first?
 fn read_moves_atime(file: &str) -> Option<bool> {
     let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
@@ -621,6 +650,7 @@ fn main() {
     nested(&mut t);
     own_ro(&mut t);
     nosymfollow(&mut t);
+    nosymfollow_second(&mut t);
     noatime_per_mount(&mut t);
     noexec_per_mount(&mut t);
     proc_dirs(&mut t);
