@@ -25,6 +25,16 @@ pub const STATUS_PU_EXHAUSTED: u32 = 16;
 /// Upper bound for a grown scratch buffer (stops a hostile stream from eating memory).
 pub const SCRATCH_MAX: usize = 96 << 20;
 
+/// Timeouts in a row after which the decoder is no longer reset but stays off.
+pub const RESETS_MAX: u32 = 3;
+
+/// Did switching the clock off and on reset the block? `before` / `after`: registers the job had programmed. Proven only when
+/// the firmware said the clock was off, and every one that was not 0 reads 0 now. A block that keeps its registers
+/// was only paused and may go on writing to the buffers of the job.
+pub fn reset_proven(clock_was_off: bool, before: &[u32], after: &[u32]) -> bool {
+    clock_was_off && before.len() == after.len() && before.iter().any(|&b| b != 0) && after.iter().all(|&a| a == 0)
+}
+
 pub const fn align_up(x: usize, a: usize) -> usize { (x + a - 1) / a * a }
 
 /// Linux `hevc_d_round_up_size`.

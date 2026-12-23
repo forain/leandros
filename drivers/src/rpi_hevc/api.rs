@@ -99,10 +99,13 @@ pub enum RunError {
     /// the buffer(s) with `sizing::next_size` and run again, as Linux does.
     Exhausted { pu: bool, coeff: bool },
     Phase2Timeout(u32),
+    /// Phase (1 or 2) and its status register: a timeout, after which the decoder was reset. The job failed, the hardware is
+    /// idle and its buffers can be used again.
+    TimedOut(u8, u32),
     Serror(u64),
     /// A guard region was overwritten (the buffer name); the decoder is disabled until reboot.
     Overrun(&'static str),
-    /// The decoder was disabled by an earlier overrun or timeout.
+    /// The decoder was disabled by an earlier overrun or a timeout it was not reset after.
     Disabled,
     /// A buffer the hardware would use is missing or too small.
     BadBuffer,

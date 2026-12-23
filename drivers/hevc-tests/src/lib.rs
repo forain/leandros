@@ -271,6 +271,18 @@ mod tests {
     }
 
     #[test]
+    fn reset_is_proven_by_cleared_registers_only() {
+        use super::sizing::reset_proven;
+        assert!(reset_proven(true, &[0x40, 0, 7], &[0, 0, 0]));
+        assert!(!reset_proven(false, &[0x40, 0, 7], &[0, 0, 0]), "the clock never went off");
+        assert!(!reset_proven(true, &[0x40, 0, 7], &[0x40, 0, 7]), "only paused");
+        assert!(!reset_proven(true, &[0x40, 0, 7], &[0, 0, 7]), "one register survived");
+        assert!(!reset_proven(true, &[0, 0, 0], &[0, 0, 0]), "nothing to tell by");
+        assert!(!reset_proven(true, &[1, 0], &[0]));
+        assert!(!reset_proven(true, &[1], &[0xffff_ffff]), "the block does not answer");
+    }
+
+    #[test]
     fn scaling_expansion_layout() {
         let m = ScalingMatrix { l4: [[1; 16]; 6], l8: [[2; 64]; 6], l16: [[3; 64]; 6], dc16: [9; 6], l32: [[4; 64]; 6], dc32: [7; 6] };
         let f = scaling_factors(&m);
