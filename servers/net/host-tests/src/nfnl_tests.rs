@@ -55,6 +55,7 @@ pub(crate) fn verdict(code: i32, to: Option<&str>) -> Vec<u8> {
 }
 pub(crate) fn rule(chain: &str, exprs: &[Vec<u8>]) -> Vec<u8> { nft(6, 0x400 | 0x800, &[st(1, "t"), st(2, chain), at(4 | NEST, &exprs.concat())]) }
 fn jump(from: &str, to: &str) -> Vec<u8> { rule(from, &[verdict(JUMP, Some(to))]) }
+pub(crate) fn del_table() -> Vec<u8> { nft(2, 0, &[st(1, "t")]) }
 fn flush(chain: &str) -> Vec<u8> { nft(8, 0, &[st(1, "t"), st(2, chain)]) }
 fn set(name: &str, flags: u32, key_len: u32) -> Vec<u8> { nft(9, 0x400, &[st(1, "t"), st(2, name), n32(3, flags), n32(5, key_len)]) }
 fn elems(cmd: u16, set: &str, vals: &[Vec<u8>]) -> Vec<u8> {

@@ -609,7 +609,6 @@ pub fn handle(ns: u16, pid: u32, admin: bool, data: &[u8]) -> Vec<Vec<u8>> {
         let empty = NfState::default();
         let (replies, next) = run(base.as_deref().unwrap_or(&empty), ns, pid, admin, &msgs);
         let Some(next) = next else { return pack(replies) };
-        let empty = next.tables.is_empty();
         let next = Arc::new(next);
         let mut g = NF.lock();
         let unchanged = match (g.get(&ns), &base) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false };
@@ -618,7 +617,6 @@ pub fn handle(ns: u16, pid: u32, admin: bool, data: &[u8]) -> Vec<Vec<u8>> {
         refresh_any(&g);
         drop(g);
         drop(old); // outside the lock
-        if empty { crate::nftrack::forget(ns); }
         return pack(replies);
     }
     msgs.first().map_or(Vec::new(), |m| pack(alloc::vec![nlerr(m.whole, pid, ERESTART)]))

@@ -3,7 +3,7 @@
 use crate::nfeval::{Ifc, Pkt, CT_EST, CT_INVALID, CT_REL, H_FWD};
 use crate::nfnl::forget;
 use crate::nfnl_tests::*;
-use crate::nftrack::{between, forget_port};
+use crate::nftrack::{between, count, forget_port};
 
 const SEC: u64 = 1_000_000_000;
 const FIN: u8 = 1;
@@ -76,11 +76,13 @@ fn flows_between_bridges() {
         assert!(go(b, 400_000, &tcp(v6, (4, 22), (3, 4000), ACK)));
         assert!(go(b, 400_000, &tcp(v6, (4, 22), (3, 4000), RST)));
         assert!(!go(b, 400_011, &tcp(v6, (4, 22), (3, 4000), ACK)));
-        // Datagrams: the answer passes, for half a minute, then for two.
+        // Datagrams: the answer passes, for half a minute, and for two after an exchange of some length.
         assert!(!go(b, 1, &udp(v6, (4, 22), (3, 5000))));
         assert!(go(a, 1, &udp(v6, (3, 5000), (4, 22))));
         assert!(go(b, 30, &udp(v6, (4, 22), (3, 5000))));
         assert!(go(b, 140, &udp(v6, (4, 22), (3, 5000))));
+        assert!(go(a, 1000, &udp(v6, (3, 5001), (4, 22))) && go(b, 1001, &udp(v6, (4, 22), (3, 5001))));
+        assert!(!go(b, 1032, &udp(v6, (4, 22), (3, 5001))));
         assert!(!go(b, 261, &udp(v6, (4, 22), (3, 5000))));
         // An error about it passes too, one about something else does not.
         let sent = udp(v6, (3, 6000), (4, 22));
@@ -113,15 +115,50 @@ fn flows_between_bridges() {
     for flags in [0, FIN, RST, SYN | ACK, ACK | FIN, SYN | FIN] { assert!(!go(b, 1, &tcp(false, (4, 80), (3, 4000), flags)), "{flags:x}"); }
     for flags in [SYN, ACK] { assert!(go(b, 1, &tcp(false, (4, 80), (3, 4000 + flags as u16), flags)), "{flags:x}"); }
 
-    // One container has its share of the flows; the others have room, and it has again when its flows are over or it is gone.
+    // Flows outlive the rules: flushed and loaded again.
+    forget(0);
+    let rules = || assert_eq!(batch(0, &[table(), base_policy("f", H_FWD, 0), rule("f", &state(CT_EST | CT_REL, 1)), rule("f", &ssh)]), 0);
+    rules();
+    assert!(go(a, 1, &tcp(false, (3, 4000), (4, 22), SYN)) && go(b, 1, &tcp(false, (4, 22), (3, 4000), SYN | ACK)));
+    assert_eq!(batch(0, &[del_table()]), 0);
+    rules();
+    assert!(go(b, 2, &tcp(false, (4, 22), (3, 4000), ACK)));
+    // The other side cannot open it once more.
+    assert!(!go(b, 2, &tcp(false, (4, 22), (3, 4000), SYN)));
+    // An error goes to who sent the packet it quotes, and to nobody else.
+    let live = tcp(false, (3, 4000), (4, 22), ACK);
+    let quote = [&[0; 4], &live[..]].concat();
+    assert!(go(b, 2, &icmp(false, 4, 3, 3, &quote)));
+    assert!(!go(b, 2, &icmp(false, 4, 5, 3, &quote)) && !go(b, 2, &icmp(false, 4, 4, 3, &quote)));
+    // Fragments of others do not push out the verdict.
+    assert!(go(a, 2, &frag(5, 22, true)));
+    for id in 0..100 { go(9, 2, &frag(id, 80, true)); }
+    assert!(go(a, 2, &frag(5, 22, false)));
+
+    // One container has its share of the flows, and the others have room.
     forget(0);
     assert_eq!(batch(0, &[table(), base("f", H_FWD)]), 0);
-    let some = |by: u8, now: u64, n: u32| (0..n).filter(|&i| go(by, now, &udp(false, (by, (i >> 8) as u16 + 1), (200, i as u16)))).count();
-    assert_eq!(some(7, 1, 6000), 4096);
-    assert_eq!(some(8, 1, 1000), 1000);
-    assert_eq!(some(7, 40, 100), 100);
-    assert_eq!(some(7, 40, 6000), 4096);
+    let conn = |by: u8, now: u64, i: u32, flags: &[u8]| {
+        let (me, to) = ((by, (i >> 8) as u16 + 1), (200, i as u16));
+        flags.iter().enumerate().all(|(n, &f)| if n % 2 == 0 { go(by, now, &tcp(false, me, to, f)) } else { go(99, now, &tcp(false, to, me, f)) })
+    };
+    let open = [SYN, SYN | ACK, ACK];
+    let all = [SYN, SYN | ACK, ACK | FIN, ACK | FIN, ACK];
+    // Short connections and questions in any number: closed and unanswered flows make room.
+    assert!((0..20_000).all(|i| conn(7, 1, i, &all)));
+    assert_eq!(count(7), 4096);
+    assert!((0..20_000u32).all(|i| go(6, 1, &udp(false, (6, (i >> 8) as u16 + 1), (200, i as u16)))));
+    assert_eq!(count(6), 4096);
+    // Open ones keep their place, so there is an end to them.
+    let held: Vec<u32> = (100_000..105_000).filter(|&i| conn(7, 1, i, &open)).collect();
+    assert_eq!(held.len(), 4096);
+    assert!((0..1000).all(|i| conn(8, 1, i, &open)));
+    assert!(held.iter().all(|&i| conn(7, 1, i, &[ACK])));
+    // One closes, one more opens.
+    assert!(conn(7, 1, held[0], &[RST]));
+    assert!((0..64).any(|_| conn(7, 1, 200_000, &open)));
     forget_port(7);
-    assert_eq!(some(7, 40, 6000), 4096);
+    assert_eq!((count(7), count(8)), (0, 1000));
+    assert!(conn(7, 1, 300_000, &open));
     forget(0);
 }

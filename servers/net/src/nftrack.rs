@@ -55,7 +55,7 @@ impl Key {
 
 #[derive(Clone, Copy)]
 struct Flow {
-    last: u64, replied: bool, est: bool, rst: bool, fins: u8, mark: u32,
+    since: u64, last: u64, replied: bool, est: bool, rst: bool, fins: u8, mark: u32,
     /// Who sent the first packet.
     by: Sid,
 }
@@ -68,22 +68,31 @@ impl Flow {
             (TCP, _) if self.est => 432_000,
             (TCP, true) => 60,
             (TCP, false) => 120,
-            (UDP, true) => 120,
+            // As Linux: answered for more than two seconds.
+            (UDP, true) if self.last.saturating_sub(self.since) > 2 * SEC => 120,
             (UDP | ICMP | ICMP6, _) => 30,
             _ => 600,
         }
     }
+    /// What Linux's early drop takes: closed or closing, or never an exchange of some length.
+    fn cheap(&self, l4: u8) -> bool { self.closed() || match l4 { TCP => !self.est, _ => self.ttl(l4) <= 30 * SEC } }
     fn closed(&self) -> bool { self.rst || self.fins == 3 }
     fn live(&self, now: u64, l4: u8) -> bool { now.saturating_sub(self.last) < self.ttl(l4) }
 }
+
+/// A first fragment: its datagram (addresses and identification), when it came, whether it was accepted.
+type Verdict = (Key, u32, u64, bool);
+const FRAGS: usize = 8;
 
 struct Flows {
     /// Sets of `WAYS` slots, a power of two of them; empty until the first flow.
     slots: Vec<Option<(Key, Flow)>>, max: usize, seed: u64,
     /// How many slots each sender's flows have, and what one may have.
     count: [u32; 256], each: u32, swept: u64,
-    /// Verdicts on first fragments: datagram, time, accepted.
-    frags: [Option<(Key, u32, u64, bool)>; 16], frag_at: usize,
+    /// Where `spare` goes on.
+    hand: usize,
+    /// By sender the latest verdicts on first fragments, and the next place.
+    frags: Vec<(Sid, [Option<Verdict>; FRAGS], usize)>,
 }
 
 impl Flows {
@@ -97,14 +106,14 @@ impl Flows {
     }
 
     /// A slot for `k`: a free one, else one of a flow that is over, else in a
-    /// larger table, else, as Linux, the oldest flow that nobody answered.
+    /// larger table, else the oldest one that is closed or that nobody answered.
     fn slot(&mut self, now: u64, k: &Key) -> Option<usize> {
         loop {
             let r = self.set(k);
             let old = |e: &Option<(Key, Flow)>| e.as_ref().map_or(true, |(k, f)| !f.live(now, k.l4));
             if let Some(i) = r.clone().find(|&i| self.slots[i].is_some_and(|e| e.0 == *k)).or_else(|| r.clone().find(|&i| old(&self.slots[i]))) { return Some(i); }
             if self.slots.len() >= self.max || !self.grow() {
-                return r.filter(|&i| self.slots[i].is_some_and(|e| !e.1.replied)).min_by_key(|&i| self.slots[i].map_or(0, |e| e.1.last));
+                return r.filter(|&i| self.slots[i].is_some_and(|e| !e.1.replied || e.1.closed())).min_by_key(|&i| self.slots[i].map_or(0, |e| e.1.last));
             }
         }
     }
@@ -119,6 +128,26 @@ impl Flows {
     /// Forget the flows that `gone` says are.
     fn sweep(&mut self, gone: impl Fn(&Key, &Flow) -> bool) {
         for i in 0..self.slots.len() { if self.slots[i].is_some_and(|(k, f)| gone(&k, &f)) { self.put(i, None); } }
+    }
+
+    /// Make room among the flows of `by`, which has its share: one that is over or
+    /// closed, else the oldest cheap one in the part of the table looked at.
+    fn spare(&mut self, now: u64, by: Sid) -> bool {
+        let n = self.slots.len();
+        let mut old: Option<(usize, u64)> = None;
+        for _ in 0..n.min(512) {
+            let i = self.hand % n;
+            self.hand = i + 1;
+            let Some((k, f)) = self.slots[i] else { continue };
+            if f.by != by || !f.cheap(k.l4) && f.live(now, k.l4) { continue; }
+            if f.closed() || !f.live(now, k.l4) { self.put(i, None); return true; }
+            if old.map_or(true, |o| f.last < o.1) { old = Some((i, f.last)); }
+        }
+        if let Some((i, _)) = old { self.put(i, None); return true; }
+        if now.saturating_sub(self.swept) < SEC { return false; }
+        self.swept = now;
+        self.sweep(|k, f| !f.live(now, k.l4));
+        self.count[by as usize] < self.each
     }
 
     /// Twice the slots. False without memory; nothing changes then.
@@ -188,7 +217,7 @@ fn quoted(v6: bool, q: &[u8]) -> Option<Key> {
 impl Track {
     /// Room for `max` flows, a power of two, `each` of them for one sender.
     fn new(max: usize, each: u32) -> Track {
-        Track(Mutex::new(Flows { slots: Vec::new(), max, seed: crate::flow_seed(), count: [0; 256], each, swept: 0, frags: [None; 16], frag_at: 0 }))
+        Track(Mutex::new(Flows { slots: Vec::new(), max, seed: crate::flow_seed(), count: [0; 256], each, swept: 0, hand: 0, frags: Vec::new() }))
     }
 
     /// Look the packet up and note it with its flow, if there is one.
@@ -201,6 +230,8 @@ impl Track {
             Kind::Invalid => return none(CT_INVALID),
             Kind::Error => {
                 let Some(q) = l4.get(8..).and_then(|q| quoted(i.v6, q)) else { return none(CT_INVALID) };
+                // It has to go to the one that sent what it quotes.
+                if q.a != addrs(i.v6, p).1 { return none(CT_INVALID); }
                 let mut g = self.0.lock();
                 // As Linux: the error goes the other way than the packet it is about.
                 let hit = match g.find(now, &q) { Some(f) => Some((f.mark, true)), None => g.find(now, &q.back()).map(|f| (f.mark, false)) };
@@ -212,6 +243,8 @@ impl Track {
         for (key, reply) in [(k, false), (k.back(), true)] {
             let Some(f) = g.find(now, &key) else { continue };
             if opens && f.closed() { break; } // the same ports again
+            // The other side does not open a connection there is (both at once may).
+            if opens && reply && f.replied { return none(CT_INVALID); }
             f.last = now;
             f.replied |= reply;
             if i.l4 == TCP {
@@ -240,52 +273,53 @@ impl Track {
         // The same ports from the other side, of a connection that is closed.
         let back = k.back();
         for i in g.set(&back) { if g.slots[i].is_some_and(|e| e.0 == back) { g.put(i, None); } }
-        if g.count[by as usize] >= g.each {
-            if now.saturating_sub(g.swept) < SEC { return false; }
-            g.swept = now;
-            g.sweep(|k, f| !f.live(now, k.l4));
-            if g.count[by as usize] >= g.each { return false; }
-        }
+        if g.count[by as usize] >= g.each && !g.spare(now, by) { return false; }
         let Some(at) = g.slot(now, k) else { return false };
-        g.put(at, Some((*k, Flow { last: now, replied: false, est: false, rst: false, fins: 0, mark, by })));
+        g.put(at, Some((*k, Flow { since: now, last: now, replied: false, est: false, rst: false, fins: 0, mark, by })));
         true
     }
 
-    fn first_fragment(&self, now: u64, k: Key, id: u32, ok: bool) {
+    fn first_fragment(&self, now: u64, by: Sid, k: Key, id: u32, ok: bool) {
         let mut g = self.0.lock();
-        let at = g.frag_at;
-        g.frags[at] = Some((k, id, now, ok));
-        g.frag_at = (at + 1) % g.frags.len();
+        let i = match g.frags.iter().position(|f| f.0 == by) {
+            Some(i) => i,
+            // Without memory the later ones are judged for themselves.
+            None => { if g.frags.try_reserve(1).is_err() { return; } g.frags.push((by, [None; FRAGS], 0)); g.frags.len() - 1 }
+        };
+        let (_, v, at) = &mut g.frags[i];
+        v[*at] = Some((k, id, now, ok));
+        *at = (*at + 1) % FRAGS;
     }
 
     /// The verdict on the first fragment of the datagram, if it was seen.
-    fn fragment(&self, now: u64, k: &Key, id: u32) -> Option<bool> {
-        self.0.lock().frags.iter().flatten().find(|f| f.0 == *k && f.1 == id && now.saturating_sub(f.2) < 30 * SEC).map(|f| f.3)
+    fn fragment(&self, now: u64, by: Sid, k: &Key, id: u32) -> Option<bool> {
+        self.0.lock().frags.iter().find(|f| f.0 == by)?.1.iter().flatten().find(|f| f.0 == *k && f.1 == id && now.saturating_sub(f.2) < 30 * SEC).map(|f| f.3)
     }
 
     /// Give `m`, the packet `i` at `p` from `by`, what is known of its flow, let
     /// `rules` decide about it and keep what follows.
     fn judge(&self, now: u64, by: Sid, i: &Ip, p: &[u8], m: &mut Pkt, rules: impl FnOnce(&mut Pkt) -> bool) -> bool {
         let (a, b) = addrs(i.v6, p);
-        let whole = Key { v6: i.v6, l4: 0, a, b, ap: by as u16, bp: 0 };
+        let whole = Key { v6: i.v6, l4: 0, a, b, ap: 0, bp: 0 };
         let seen = match i.frag {
             Some((id, false)) => {
-                if let Some(ok) = self.fragment(now, &whole, id) { return ok; }
+                if let Some(ok) = self.fragment(now, by, &whole, id) { return ok; }
                 Seen { ct: CT_NEW, reply: false, mark: 0, key: None, known: false }
             }
             _ => self.see(now, i, p),
         };
         (m.ct, m.reply, m.ctmark, m.tracked) = (seen.ct, seen.reply, seen.mark, seen.known);
         let ok = rules(m) && self.keep(now, &seen, m.ctmark, by);
-        if let Some((id, true)) = i.frag { self.first_fragment(now, whole, id, ok); }
+        if let Some((id, true)) = i.frag { self.first_fragment(now, by, whole, id, ok); }
         ok
     }
 }
 
-/// The flows from bridge to bridge, while the initial namespace has rules.
+/// The flows from bridge to bridge. They outlive the rules, as on Linux: a
+/// ruleset is often flushed and loaded again.
 static BRIDGED: Mutex<Option<Arc<Track>>> = Mutex::new(None);
 
-/// Namespace `ns` has no rules any more.
+/// Namespace `ns` is gone.
 pub(crate) fn forget(ns: u16) {
     if ns != 0 { return; }
     let old = BRIDGED.lock().take();
@@ -295,7 +329,11 @@ pub(crate) fn forget(ns: u16) {
 /// Port `by` is gone, and with it the flows it started.
 pub(crate) fn forget_port(by: Sid) {
     let t = BRIDGED.lock().clone();
-    if let Some(t) = t { t.0.lock().sweep(|_, f| f.by == by); }
+    if let Some(t) = t {
+        let mut g = t.0.lock();
+        g.sweep(|_, f| f.by == by);
+        g.frags.retain(|f| f.0 != by);
+    }
 }
 
 /// A packet that came in through bridge port `by` and is routed to another bridge
@@ -306,3 +344,7 @@ pub(crate) fn between(m: &mut Pkt, by: Sid, oif: Ifc, now: u64) -> bool {
     let t = BRIDGED.lock().get_or_insert_with(|| Arc::new(Track::new(MAX_BRIDGED, EACH_BRIDGED))).clone();
     t.judge(now, by, &i, p, m, |m| nfnl::forward(0, m, oif).is_some())
 }
+
+/// The flows of port `by`.
+#[cfg(test)]
+pub(crate) fn count(by: Sid) -> u32 { BRIDGED.lock().as_ref().map_or(0, |t| t.0.lock().count[by as usize]) }
