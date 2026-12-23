@@ -46,6 +46,8 @@ pub struct Data {
     /// task and of nothing keyed by its number: `on_remove` drops it on every way out of the run queue, a kill that
     /// never unwinds the kernel stack included, so no later task can get it. Carried across publishes.
     borrowed: Option<Arc<xattr::Cred>>,
+    /// File-system calls the task is in that were made by a stacking file system ([`Nested`]). Carried across publishes.
+    nested: u8,
 }
 
 /// Tasks with a borrowed credential (a cheap "anyone at all" gate).
@@ -97,8 +99,8 @@ impl Data {
 
 fn build(t: &Task, old: Option<&mut Data>) -> Data {
     let cred = crate::cred_of_task(t);
-    let (slash, borrowed) = old.map_or((None, None), |o| (o.slash.take(), o.borrowed.take()));
-    Data { root: t.root.clone(), cwd: t.cwd.clone(), slash, borrowed, mntns: t.mntns.id(), netns: t.netns.id(), ipcns: t.ipcns.id(), umask: t.umask, cred }
+    let (slash, borrowed, nested) = old.map_or((None, None, 0), |o| (o.slash.take(), o.borrowed.take(), o.nested));
+    Data { root: t.root.clone(), cwd: t.cwd.clone(), slash, borrowed, nested, mntns: t.mntns.id(), netns: t.netns.id(), ipcns: t.ipcns.id(), umask: t.umask, cred }
 }
 
 /// Re-publish `t`'s mirrored fields. Call next to every write of `root`,
@@ -220,6 +222,26 @@ pub fn borrow_cred(new: Option<Arc<xattr::Cred>>) -> Option<Arc<xattr::Cred>> {
     }
     crate::ksync::irq_restore(fl);
     if done { new } else { None }
+}
+
+/// The calling task is inside a call that a stacking file system makes to another one through the VFS. Each runs on the
+/// stack of the one before, whatever path led from one to the next, so they are counted where the call is made.
+pub struct Nested(());
+impl Nested {
+    /// None: `max` such calls are under way already.
+    pub fn enter(max: u8) -> Option<Nested> {
+        // Without a current task (early boot) nothing is counted, by the drop neither.
+        with_own(|d| { let ok = d.nested < max; if ok { d.nested += 1; } ok }).unwrap_or(true).then_some(Nested(()))
+    }
+}
+impl Drop for Nested { fn drop(&mut self) { with_own(|d| d.nested = d.nested.saturating_sub(1)); } }
+
+/// Run `f` on the calling task's cell. Not subject to `sched.fsctx=0`.
+fn with_own<R>(f: impl FnOnce(&mut Data) -> R) -> Option<R> {
+    let fl = crate::ksync::irq_save();
+    let r = crate::current_slot_idx_irqoff().and_then(|i| with_slot(i, f));
+    crate::ksync::irq_restore(fl);
+    r
 }
 
 /// The credential task `pid` has borrowed. Read from the slot the task itself occupies, never by its number alone.

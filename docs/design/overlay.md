@@ -45,7 +45,12 @@ generic layer adapter (section "Write side" at the end).
   the mounter's `Cx` captured at mount (`cred_override`/pseudo-pid are not needed on this path).
 * `upperdir=`/`workdir=` are validated (both directories, same mount, neither inside the other); with them the
   overlay is writable (see "Write side"). Without an upper layer, or with `MS_RDONLY`, every mutation is EROFS.
-* Overlay on overlay is EINVAL (a layer whose Serve is an overlay).
+* Overlay on overlay as on Linux: `upperdir` and `workdir` on an overlay are EINVAL; a lower layer may be on one, two levels deep in all
+  (`OvlMnt::depth`, `vfs::ovl::MAX_DEPTH`), the third is EINVAL. Such a layer always goes through `VfsFs`. A FUSE mount counts as no
+  level, since its daemon reads in its own threads. Every level runs on the caller's kernel stack, so the calls of `VfsFs` are counted per
+  thread too (`sched::fsctx::Nested`): a path that leads through more than two of them (an overlay mounted inside its own lower
+  directory in the initial namespace) is ELOOP; on Linux it ends, as the layer does not contain the mount. Podman in a container whose
+  storage is on an overlay sees the type in `statfs` and takes another driver, as on Linux.
 
 ## Known limits
 

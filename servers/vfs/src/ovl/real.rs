@@ -64,6 +64,8 @@ fn call(pid: u32, tag: u64, a: &[u64]) -> Result<i64, i32> {
     for (i, v) in a.iter().enumerate() {
         m.data[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
     }
+    // The depth is checked when an overlay is mounted, but a path can lead from a layer into a mount made below it later.
+    let _nested = sched::fsctx::Nested::enter(super::MAX_DEPTH).ok_or(40)?; // ELOOP
     let _g = super::enter(pid);
     let r = reply_val(&crate::handle_as(&m, pid));
     if r < 0 { Err((-r) as i32) } else { Ok(r) }

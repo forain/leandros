@@ -15,6 +15,9 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use spin::Mutex;
 
+/// Linux `FILESYSTEM_MAX_STACK_DEPTH`: an overlay whose lower layer is on an overlay is the deepest there is.
+pub const MAX_DEPTH: u8 = 2;
+
 /// Pseudo-pids live far above any scheduler pid (pid_max is 4194304).
 pub const OVL_PID_BASE: u32 = fscore::types::CX_STACK_PID;
 const OVL_PID_MASK: u32 = 0xF000_0000;

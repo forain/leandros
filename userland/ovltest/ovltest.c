@@ -1478,6 +1478,44 @@ static int layer_child(uid_t uid)
     if (r || layer_mount("L1/e", "R/u", "R/w", ux) || umount(MPT)) return 17;
     return 0;
 }
+/* Overlays on overlays, in a namespace of its own; `uid` as in ns_child. */
+static int stack_mount(const char *at, const char *lo, const char *up, const char *wk, int ux)
+{
+    char o[1200], p[256]; P(p, sizeof p, at);
+    snprintf(o, sizeof o, "lowerdir=%s/%s,upperdir=%s/%s,workdir=%s/%s%s", B, lo, B, up, B, wk, ux ? ",userxattr" : "");
+    errno = 0;
+    return mount("overlay", p, "overlay", 0, o);
+}
+static int stack_child(uid_t uid)
+{
+    char p[256]; int ux = uid != 0;
+    if (uid) {
+        if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid) || prctl(PR_SET_DUMPABLE, 1)) return 1;
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 2;
+        snprintf(p, sizeof p, "0 %u 1\n", uid);
+        if (wr_str("/proc/self/uid_map", p) || wr_str("/proc/self/setgroups", "deny") || wr_str("/proc/self/gid_map", p)) return 3;
+    } else if (unshare(CLONE_NEWNS)) return 2;
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 4;
+    if (stack_mount("N1", "L1", "U", "W", ux)) return 5;
+    mkd("N1/u"); mkd("N1/w"); mkf("N1/one", "1");
+    /* the upper layer and the workdir cannot be on an overlay */
+    if (stack_mount("N2", "L1", "N1/u", "N1/w", ux) != -1 || errno != EINVAL) return 6;
+    if (stack_mount("N2", "L1", "U2", "N1/w", ux) != -1 || errno != EINVAL) return 7;
+    if (stack_mount("N2", "L1", "N1/u", "W2", ux) != -1 || errno != EINVAL) return 8;
+    /* a lower layer can, once */
+    if (stack_mount("N2", "N1", "U2", "W2", ux)) return 9;
+    if (!content_is("N2/f", "lower-file") || !content_is("N2/one", "1") || !content_is("N2/d/x", "dx")) return 10;
+    P(p, sizeof p, "N2/f"); { int fd = open(p, O_WRONLY | O_APPEND); if (fd < 0 || write(fd, "+", 1) != 1) return 11; close(fd); }
+    if (!content_is("N2/f", "lower-file+") || !content_is("N1/f", "lower-file") || !content_is("U2/f", "lower-file+")) return 12;
+    P(p, sizeof p, "N2/one"); if (unlink(p) || !absent("N2/one") || !content_is("N1/one", "1")) return 13;
+    P(p, sizeof p, "N2/d/x"); { int fd = open(p, O_RDONLY); char *m = fd < 0 ? MAP_FAILED : mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+      if (m == MAP_FAILED || memcmp(m, "dx", 2)) return 14;
+      munmap(m, 4096); close(fd); }
+    if (stack_mount("N3", "N2", "U3", "W3", ux) != -1 || errno != EINVAL) return 15;
+    if (stack_mount("N3", "N2/d", "U3", "W3", ux) != -1 || errno != EINVAL) return 16;
+    P(p, sizeof p, "N2"); if (umount(p)) return 17;
+    P(p, sizeof p, "N1"); return umount(p) ? 18 : 0;
+}
 /* A user's own overlay gives no access the user does not have: a layer below a directory they cannot search, somebody
  * else's directory as upper or work, a root-only device node of the lower layer copied up by a rename. */
 static int esc_child(uid_t uid)
@@ -1570,7 +1608,21 @@ static void group_Z(const char *tag)
         int r; pid_t pid = fork(); if (pid == 0) _exit(layer_child(uid)); r = k_status(pid);
         if (r) printf("# layer mounts, uid %u: step %d\n", uid, r);
         T(i ? "ns_user_layer_mounts" : "ns_root_layer_mounts", r == 0);
+        build_rw_tree();
+        const char *dirs[] = { "N1", "N2", "N3", "U2", "W2", "U3", "W3", "U", "W", "L1", "L1/d", "L1/d/x", "L1/f" };
+        for (int k = 0; k < 13; k++) { if (k < 7) mkd(dirs[k]); P(p, sizeof p, dirs[k]); lchown(p, uid, uid); }
+        pid = fork(); if (pid == 0) _exit(stack_child(uid)); r = k_status(pid);
+        if (r) printf("# overlay on overlay, uid %u: step %d\n", uid, r);
+        T(i ? "ns_user_stacked" : "ns_root_stacked", r == 0);
     }
+    /* mounted inside its own lower directory: a path through the mount point again and again comes to an end */
+    build_rw_tree();
+    mkd("L1/m");
+    { char t[512]; P(t, sizeof t, "L1/m"); snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s", l1, u, w);
+      int ok = mount("overlay", t, "overlay", 0, o) == 0;
+      int k = strlen(t); for (int i = 0; i < 60; i++) { strcpy(t + k, "/m"); k += 2; }
+      T("inside_own_lower", ok && lstat(t, &sb) == -1 && (errno == ENOENT || errno == ELOOP));
+      P(t, sizeof t, "L1/m"); if (ok && umount(t)) umount2(t, MNT_DETACH); }
 #undef T
 }
 

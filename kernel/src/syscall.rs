@@ -11570,6 +11570,8 @@ struct OvlMnt {
     sbs: Vec<vfs::mnt::SbId>,
     /// `volatile`: syncfs does not reach the layers.
     volatile_: bool,
+    /// 1 + that of the deepest layer (Linux `s_stack_depth`; `vfs::ovl::MAX_DEPTH`).
+    depth: u8,
 }
 impl OvlMnt {
     /// The overlay is gone: give back what it held. Not under the `OVL_MOUNTS` lock.
@@ -11592,6 +11594,13 @@ fn ovl_normalize(p: &[u8]) -> Vec<u8> {
     for c in st { o.push(b'/'); o.extend_from_slice(c); }
     if o.is_empty() { o.push(b'/'); }
     o
+}
+
+/// How many overlays the mount served on `port` is made of: 0 when it is none. As on Linux a FUSE mount counts as 0, whatever
+/// its daemon reads from: the daemon's calls run in its own threads.
+fn ovl_depth(port: u32) -> u8 {
+    if !fscore::serve::get(port).is_some_and(|s| s.info.name == "overlay") { return 0; }
+    OVL_MOUNTS.lock().iter().find(|m| m.port == port).map_or(vfs::ovl::MAX_DEPTH, |m| m.depth)
 }
 
 /// The mount a layer directory `kp` lies on.
@@ -11625,7 +11634,8 @@ fn ovl_layer_mnt(kp: &KPath) -> Result<OvlLayerMnt, isize> {
 /// One overlay layer directory (`path`, relative to the caller's cwd or absolute, symlinks followed) as a stacking
 /// `Layer`. A mount served by fscore is used directly; any other mount (the legacy f2fs, the built-in tmpfs roots)
 /// goes through the generic `VfsFs` adapter over the VFS path operations, and so does every layer unless `direct`:
-/// the trait calls of a layer check no permissions, so only a mounter that passes every check anyway may use them.
+/// the trait calls of a layer check no permissions, so only a mounter that passes every check anyway may use them. A layer
+/// on an overlay always goes through the adapter, whose numbers and calls are independent of the overlay below.
 /// Err = errno.
 fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs::VfsFs>, run: &fscore::stack::RunAsFn, direct: bool) -> Result<(fscore::stack::Layer, Vec<u8>, OvlLayerMnt), isize> {
     let in_ns = sched::current_mntns() != 0;
@@ -11643,7 +11653,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
         let mut mnt = ovl_layer_mnt(&kp)?;
         let bp = kp.bytes().to_vec();
         let (port, plen) = vfs::route_port_of(&bp).unwrap_or((0, 0));
-        let Some(sv) = fscore::serve::get(port).filter(|_| direct) else {
+        let Some(sv) = fscore::serve::get(port).filter(|s| direct && s.info.name != "overlay") else {
             // Not an fscore mount: the generic VFS-path adapter, with the same symlink following (`ovl.vfsfs=0` on the
             // kernel command line refuses it, as before lane ovl2).
             if crate::boot_cmdline().map_or(false, |c| c.split_whitespace().any(|w| w == "ovl.vfsfs=0")) { return Err(-22); }
@@ -11823,17 +11833,20 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
         let under = |a: &[u8], b: &[u8]| a == b || (a.starts_with(b) && (b == b"/" || a.get(b.len()) == Some(&b'/')));
         // Linux `ovl_mount_dir_check`, `ovl_get_workdir`: EINVAL for a read-only mount and for two different ones.
         if um.rdonly || wm.rdonly || um.id != wm.id { return fail(-22); }
+        // Nor can an overlay be the upper layer.
+        if ovl_depth(ul.port) != 0 || ovl_depth(wl.port) != 0 { return fail(-22); }
         if ul.port != wl.port || under(&ub, &wb) || under(&wb, &ub) { return fail(-22); }
         hold(&ub);
         ad.set_statfs_path(&ub);
         layers.push(ul);
         work = Some(wl);
     }
+    let mut depth = 1u8;
     for l in &o.lower {
         let (ll, lb, _) = match ovl_layer(l, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
         hold(&lb);
-        // No overlay on overlay (design sec. 3.2 step 2).
-        if fscore::serve::get(ll.port).map_or(false, |s| s.info.name == "overlay") { return fail(-22); }
+        depth = depth.max(ovl_depth(ll.port) + 1);
+        if depth > vfs::ovl::MAX_DEPTH { return fail(-22); }
         layers.push(ll);
     }
     let has_upper = o.upper.is_some();
@@ -11897,7 +11910,7 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
                 }
             }));
             for p in &ports { fscore::stack::pin_port(*p); }
-            let m = OvlMnt { mp, port, layers: ports, mid, sbs: sbs.take(), volatile_ };
+            let m = OvlMnt { mp, port, layers: ports, mid, sbs: sbs.take(), volatile_, depth };
             OVL_MOUNTS.lock().push(m);
             Ok((mp, marked))
         }
