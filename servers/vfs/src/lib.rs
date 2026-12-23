@@ -15711,8 +15711,88 @@ fn lock_wake_key(key: LockKey) -> u64 {
 /// backstop for a release path added later without one.
 const LOCK_WAIT_BACKSTOP_NS: u64 = 1_000_000_000;
 
-/// Wake the waiters for a lock on `key` (after some record on it was cleared).
-fn locks_released(key: LockKey) { sched::wake_poll_key(lock_wake_key(key)); }
+/// Some record on `key` was cleared: wake the waiters, and tell the server of a remote file. Does not sleep.
+fn locks_released(key: LockKey) {
+    sched::wake_poll_key(lock_wake_key(key));
+    if let LockKey::Ino(port, ino) = key {
+        if fscore::fast::remote(port) { if let Some(sv) = fscore::serve::get(port) { sv.fs.locks_dropped(fscore::Ino(ino)); } }
+    }
+}
+
+/// The file of an NFS mount, whose locks other machines must see too. `flock`: a lock of flock(2).
+struct ServerFile { sv: alloc::sync::Arc<fscore::serve::Serve>, ino: fscore::Ino, fh: fscore::Fh }
+fn server_file(kind: &VnodeKind, flock: bool) -> Option<ServerFile> {
+    let VnodeKind::MountedFile { port, file_id } = *kind else { return None };
+    if !fscore::fast::remote(port) { return None; }
+    let sv = fscore::serve::get(port)?;
+    let (ino, dir, fh, ..) = sv.file_info(file_id as u64)?;
+    // Servers have no locks on directories.
+    if dir || !sv.fs.server_locks(flock) { return None; }
+    Some(ServerFile { sv, ino: fscore::Ino(ino), fh })
+}
+
+/// A lock on such a file. `me`, the range and `want` as for [`plock::Table::set`].
+struct ServerLock { file: ServerFile, me: LockOwner, start: u64, end: u64, want: Option<bool>, wait: bool, payer: sched::share::Payer,
+                    tid: u32, noted: bool, blocked: bool }
+
+impl fscore::LocalLock for ServerLock {
+    fn busy(&mut self) -> fscore::R<bool> {
+        let (me, exclusive) = (self.me, self.want == Some(true));
+        let r = with_locks(|t| {
+            let Some(b) = t.conflict(&me, self.start, self.end, exclusive) else { return Ok((false, false)) };
+            // As in `flock_on`: the lock to be converted goes first.
+            if me.flock { return Ok((true, t.drop_owner(&me))); }
+            if self.wait && me.ofd == 0 {
+                self.noted = true;
+                if t.wait(plock::Lock { by: me, start: self.start, end: self.end, exclusive }, b, self.tid) { return Err(fscore::Errno(35)); } // EDEADLK
+            }
+            Ok((true, false))
+        });
+        let (busy, freed) = r?;
+        if freed { sched::wake_poll_key(lock_wake_key(me.key)); }
+        self.blocked = busy;
+        Ok(busy)
+    }
+    fn set(&mut self) -> fscore::R<bool> {
+        let freed = with_locks(|t| t.set(&self.me, self.start, self.end, self.want, lock_room(self.payer))).map_err(|_| fscore::Errno(37))?; // ENOLCK
+        if freed { sched::wake_poll_key(lock_wake_key(self.me.key)); }
+        Ok(freed)
+    }
+}
+
+impl ServerLock {
+    /// Get or give back the lock: 0 or an errno. While another program here has it the task waits as in `lock_get`; while another
+    /// machine has it, the server is asked again and again, as on Linux (there is no callback channel). Without the file (`hold`)
+    /// after the first try.
+    fn run(&mut self, hold: FileRef) -> i32 {
+        const ERESTARTSYS: i32 = -512;
+        const FIRST_NS: u64 = 500_000_000;
+        const LAST_NS: u64 = 8_000_000_000;
+        let ends = || sched::has_deliverable_signal() || sched::signal::stop_or_exit_pending();
+        let (mut hold, mut pause) = (Some(hold), FIRST_NS);
+        let r = loop {
+            self.blocked = false;
+            let sv = self.file.sv.clone();
+            match sv.fs.set_lock(self.file.ino, self.file.fh, self.start, self.end, self.want, self) {
+                Ok(true) => break 0,
+                Ok(false) if !self.wait => break -11, // EAGAIN
+                Ok(false) => {}
+                Err(e) => break if e.0 == 4 { ERESTARTSYS } else { -e.0 },
+            }
+            drop(hold.take());
+            if ends() { break ERESTARTSYS; }
+            let ns = if self.blocked { LOCK_WAIT_BACKSTOP_NS } else { pause };
+            if !self.blocked { pause = (pause * 2).min(LAST_NS); }
+            sched::block_on_poll_prepare_tag(sched::monotonic_ns() + ns, &sched::PollTag::keyed(&[lock_wake_key(self.me.key)], 0));
+            // A release between the look at the table and the park.
+            let free = self.blocked && LOCKS.lock().conflict(&self.me, self.start, self.end, self.want == Some(true)).is_none();
+            if free || ends() { sched::block_on_poll_cancel(); continue; }
+            sched::block_on_poll_commit();
+        };
+        if self.noted { with_locks(|t| t.wait_over(self.tid)); }
+        r
+    }
+}
 
 /// The last fd naming open file description `id` is gone: drop its flock and
 /// OFD locks and wake who waits for them. The description of such a lock is
@@ -15863,14 +15943,29 @@ fn handle_fcntl_lock(pid: u32, fd: usize, e: FdEntry, hold: FileRef, multi: bool
                 write_flock(arg, if c.exclusive { F_WRLCK } else { F_RDLCK }, 0, c.start as i64, len,
                             if c.by.ofd != 0 { u32::MAX } else { c.by.pid })
             }
-            // Only the type changes.
-            None => write_flock(arg, F_UNLCK, l_whence, l_start, l_len, l_pid),
+            None => {
+                // Another machine's lock has no process here (Linux: 0).
+                let other = match (server_file(&e.kind, false), want) {
+                    (Some(f), Some(x)) => match f.sv.fs.test_lock(f.ino, f.fh, start, end, x) { Ok(o) => o, Err(e) => return err_reply(-e.0) },
+                    _ => None,
+                };
+                if let Some((s, e, x)) = other {
+                    let len = if e == u64::MAX { 0 } else { (e - s) as i64 };
+                    return if write_flock(arg, if x { F_WRLCK } else { F_RDLCK }, 0, s as i64, len, 0) { ok_reply() } else { err_reply(-14) };
+                }
+                // Only the type changes.
+                write_flock(arg, F_UNLCK, l_whence, l_start, l_len, l_pid)
+            }
         };
         return if ok { ok_reply() } else { err_reply(-14) };
     }
 
     // F_SETLK / F_SETLKW
+    let server = server_file(&e.kind, false);
     let Some(exclusive) = want else {
+        if let Some(file) = server {
+            return err_reply(ServerLock { file, me, start, end, want, wait: false, payer, tid: 0, noted: false, blocked: false }.run(hold));
+        }
         return match with_locks(|t| t.set(&me, start, end, None, lock_room(payer))) {
             Ok(freed) => { if freed { locks_released(key); } ok_reply() }
             Err(()) => err_reply(-37), // ENOLCK: the lock around the range would have to be split
@@ -15880,6 +15975,18 @@ fn handle_fcntl_lock(pid: u32, fd: usize, e: FdEntry, hold: FileRef, multi: bool
     // Its last close must come to `ofd_locks_dropped`. False: closed already.
     if is_ofd && !ofd::mark_watched(ofd) { return err_reply(-9); }
     let (wait, tid) = (cmd != F_SETLK, sched::current_pid());
+    // A close of the descriptor releases the process's locks. One that ran before a grant did not see the new one.
+    let still_open = || !multi || { let mut tbls = TblSlot::new(); find_tbl(pid, &mut tbls).map_or(false, |t| t.fds.used(fd) && t.fds[fd].ofd == ofd) };
+    // Without room to split a lock around the range, all go: that is what the close would have done.
+    let take_back = || if with_locks(|t| t.set(&me, start, end, None, lock_room(payer)).unwrap_or_else(|_| t.drop_owner(&me))) { locks_released(key); };
+    if let Some(file) = server {
+        let r = ServerLock { file, me, start, end, want, wait, payer, tid, noted: false, blocked: false }.run(hold);
+        if r != 0 { return err_reply(r); }
+        if is_ofd { lock_owner_check(ofd); return ok_reply(); }
+        if still_open() { return ok_reply(); }
+        take_back();
+        return err_reply(-9);
+    }
     let mut noted = false;
     let try_grant = || -> Option<Message> {
         // Over a lock of its own this can release bytes for others (exclusive to shared).
@@ -15894,11 +16001,8 @@ fn handle_fcntl_lock(pid: u32, fd: usize, e: FdEntry, hold: FileRef, multi: bool
         let freed = match set { Ok(f) => f, Err(e) => return Some(err_reply(e)) };
         if freed { locks_released(key); }
         if is_ofd { lock_owner_check(ofd); return Some(ok_reply()); }
-        // A close of the descriptor releases the process's locks. One that ran before this grant did not see it.
-        let same = !multi || { let mut tbls = TblSlot::new(); find_tbl(pid, &mut tbls).map_or(false, |t| t.fds.used(fd) && t.fds[fd].ofd == ofd) };
-        if same { return Some(ok_reply()); }
-        // Without room to split a lock around the range, all go: that is what the close would have done.
-        if with_locks(|t| t.set(&me, start, end, None, lock_room(payer)).unwrap_or_else(|_| t.drop_owner(&me))) { locks_released(key); }
+        if still_open() { return Some(ok_reply()); }
+        take_back();
         Some(err_reply(-9))
     };
     // F_SETLKW: parked on the domain's lock tag, woken by every release.
@@ -15942,6 +16046,15 @@ fn flock_on(pid: u32, e: Option<FdEntry>, hold: FileRef, op: u32) -> Message {
     let Some(key) = lock_key(&e.kind, ofd) else { return err_reply(-22) };
     let payer = sched::cred::payer();
     let me = LockOwner { key, flock: true, pid: sched::tgid_of(pid), files: 0, ofd, payer: payer.uid };
+    if let Some(file) = server_file(&e.kind, true) {
+        // For the server it is a record lock over the whole file, as with Linux. Unlike there, locks of flock(2) and fcntl(2) have
+        // one owner on the server, the file: here the table keeps them apart, so they do not exclude each other on one machine,
+        // but both exclude those of other machines.
+        if want.is_some_and(|x| !lock_mode_ok(&e, x)) || want.is_some() && !ofd::mark_watched(ofd) { return err_reply(-9); }
+        let r = ServerLock { file, me, start: 0, end: u64::MAX, want, wait: op & LOCK_NB == 0, payer, tid: 0, noted: false, blocked: false }.run(hold);
+        if r == 0 { lock_owner_check(ofd); }
+        return err_reply(r);
+    }
 
     let Some(exclusive) = want else {
         if with_locks(|t| t.drop_owner(&me)) { locks_released(key); }
@@ -22958,6 +23071,18 @@ pub static FSCORE_HOST: FscoreHost = FscoreHost;
 
 impl fscore::serve::Host for FscoreHost {
     fn cur_tid(&self) -> u32 { sched::current_pid() as u32 }
+    fn file_locks(&self, port: u32, ino: u64, posix: bool, flock: bool, out: &mut Vec<(u64, u64, bool)>) -> bool {
+        let of = |l: &plock::Lock| l.by.key == LockKey::Ino(port, ino) && if l.by.flock { flock } else { posix };
+        loop {
+            let n = LOCKS.lock().iter().filter(|l| of(l)).count();
+            if out.try_reserve(n).is_err() { return false; }
+            let t = LOCKS.lock();
+            // More have come since: the memory again, without the lock.
+            if t.iter().filter(|l| of(l)).count() > out.capacity() - out.len() { continue; }
+            out.extend(t.iter().filter(|l| of(l)).map(|l| (l.start, l.end, l.exclusive)));
+            return true;
+        }
+    }
     fn task_alive(&self, tid: u32) -> bool { sched::futex_owner_alive(tid) }
     fn task_start(&self, tid: u32) -> Option<u64> { if sched::futex_owner_alive(tid) { sched::task_start_ns(tid) } else { None } }
     fn fifo_busy(&self, port: u32, payload: u64) -> bool {

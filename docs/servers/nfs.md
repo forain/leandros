@@ -10,6 +10,7 @@
 |---|---|
 | [`lib/nfs4`](../../lib/nfs4) | the protocol: XDR, ONC RPC record marking, COMPOUND, sessions, opens, lease, recovery. `no_std`, no `unsafe`; clock, sleeping and connections come from the traits in `env.rs` |
 | `lib/nfs4/src/mock.rs` | an in-memory NFS 4.2 server for tests (feature `mock`): faults on demand, restart, revoked state |
+| `lib/nfs4/src/lockmap.rs`, `client/locks.rs` | which bytes the server has locked for us, and the requests that change it |
 | [`servers/nfs`](../../servers/nfs) | the file system on [fscore](fscore.md): inode numbers, attribute, access and page cache, mount options |
 | `servers/net/src/ksock.rs` | TCP connections the kernel opens for itself |
 
@@ -22,6 +23,7 @@
 - **Writing.** Dirty pages stay in the page cache until close, fsync, or the periodic round. Small write-backs go as one stable write, larger ones as unstable writes plus COMMIT; a changed write verifier (the server restarted and lost them) sends the data again. `sync(2)`, `syncfs(2)` and a reboot write everything back too. An append asks the server for the size first, so that clients that take turns do not overwrite each other; two at the same moment still can, as on Linux.
 - **Permissions** are the server's: each open and each directory search asks it (answers are kept as long as the attributes). A process whose user may not read a file does not get it from another user's cache either.
 - **Removed while open.** If the server does not keep such files, the file is renamed to `.nfs<number>` and removed after the last close, by the user who removed it.
+- **Locks.** Locks of `fcntl(2)` and `flock(2)` also hold against other machines. The server sees one lock owner per file: the kernel's own table decides between the programs here (so `flock` and `fcntl` locks, which share that owner, do not exclude each other on one machine, unlike with Linux's client; each excludes both kinds of other machines), and the server is asked only for what this machine does not have yet. As on Linux, a lock writes the file back and drops its cached pages, and an unlock writes back first; `flock` needs a descriptor open for reading (`LOCK_SH`) or writing (`LOCK_EX`). While another machine has the lock, a waiting program asks the server again after 0.5 s, then 1 s, up to 8 s. After a server restart the locks are claimed again with the open files. Locks that the server took away (its lease ran out) are lost: every read and write of the file on this machine gives `EIO` until the programs here have released their locks on it. (Linux gives the error only to the program that had the lock.) `nolock` and `local_lock=all`, `flock` or `posix` keep locks on this machine.
 - **Inode numbers** are the server's below 2^39. Larger numbers, and files on other file systems below the export, get a number of this mount, which is not the same after the next mount.
 - Also used where the server has them: SEEK (`SEEK_DATA`, `SEEK_HOLE`), ALLOCATE and DEALLOCATE (`fallocate`), COPY (`copy_file_range`), `user.*` extended attributes (RFC 8276).
 - **Memory and killed programs.** A mount remembers at most 65536 files and directories besides those in use. A killed program leaves only between requests; its request is seen through by `nfs-state`.
@@ -30,11 +32,10 @@ Replies are untrusted input: every length is checked before memory is taken, and
 
 ## Mounting
 
-With an address nothing else is needed: `mount -t nfs4 192.0.2.1:/srv /mnt`. A server's name is resolved by `mount.nfs` of Alpine's `nfs-utils`, which passes `addr=`; our `mount` does not run such helpers yet, so call it directly: `mount.nfs server:/srv /mnt -o vers=4.2` (not tried yet). Options with an effect: `ro`, `vers=4.2`, `addr`, `port`, `rsize`, `wsize`, `timeo`, `retrans`, `hard`, `soft`, `softerr`, `ac*`, `noac`, `sync`, `lookupcache`, `resvport` (default) and `noresvport`. Options of missing features that are harmless to ignore are accepted (`nolock`, `nconnect`, ...); unknown ones, `sec=` other than `sys`, and other versions are refused.
+With an address nothing else is needed: `mount -t nfs4 192.0.2.1:/srv /mnt`. A server's name is resolved by `mount.nfs` of Alpine's `nfs-utils`, which passes `addr=`; our `mount` does not run such helpers yet, so call it directly: `mount.nfs server:/srv /mnt -o vers=4.2` (not tried yet). Options with an effect: `ro`, `vers=4.2`, `addr`, `port`, `rsize`, `wsize`, `timeo`, `retrans`, `hard`, `soft`, `softerr`, `ac*`, `noac`, `sync`, `lookupcache`, `lock` (default), `nolock`, `local_lock`, `resvport` (default) and `noresvport`. Options of missing features that are harmless to ignore are accepted (`nconnect`, `nofsc`, ...); unknown ones, `sec=` other than `sys`, and other versions are refused.
 
 ## Missing
 
-- Byte-range locks are local to this machine; they are not sent to the server. Do not share a file that depends on locks between machines.
 - Delegations (never asked for), callbacks, pNFS, `nconnect`.
 - Kerberos and TLS. AUTH_SYS trusts the client and sends everything in the clear.
 - Names of owners: only numeric owners and groups are understood (Linux servers send these with AUTH_SYS); a name maps to `nobody`.

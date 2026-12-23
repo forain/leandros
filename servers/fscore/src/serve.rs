@@ -105,6 +105,9 @@ pub trait Host: Sync {
     /// The exec open found the file unreadable for the caller (Linux `would_dump`: the image is not dumpable).
     fn exec_unreadable(&self) {}
     fn log(&self, _s: &str) {}
+    /// The locks (start, end, exclusive) that programs have on file `ino` of the mount at `port`, those of fcntl(2) (`posix`) and of
+    /// flock(2) (`flock`), added to `out`. False: no memory.
+    fn file_locks(&self, _port: u32, _ino: u64, _posix: bool, _flock: bool, _out: &mut Vec<(u64, u64, bool)>) -> bool { true }
     /// A named-FIFO pipe ring keyed `(port, payload)` (the open reply's `gen24 << 32 | ino32`) is still in use (open end or
     /// buffered data). Default: always, so nothing is ever pruned.
     fn fifo_busy(&self, _port: u32, _payload: u64) -> bool { true }

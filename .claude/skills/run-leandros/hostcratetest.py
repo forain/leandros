@@ -27,6 +27,7 @@ CRATES = {d: [] for d in (
     "userland/shadowfix", "userland/sshd", "userland/sshd/unit")}
 CRATES["drivers"] = ["--lib"]   # not its examples in comments, they are no tests; drivers/*-tests have the drivers behind features
 CRATES["servers/nfs"] = ["--no-default-features", "--features", "hosttest"]   # without the kernel's own crates
+CRATES["lib/nfs4"] = ["--features", "mock"]   # the client's tests need the server in there
 CRATES["drivers/usb"] = ["--features", "uvc"]   # its test is in the camera driver
 SLOW = {"lib/xfs-core": [], "lib/xfs-log": []}
 # Not run here, and why.

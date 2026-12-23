@@ -181,7 +181,25 @@ pub trait InodeOps {
     fn acl_codec(&self) -> AclCodec { AclCodec::LinuxXattr }
 }
 
+/// One request for a record lock, as the VFS's lock table sees it. For [`FileOps::set_lock`], which calls it with no spin lock held.
+pub trait LocalLock {
+    /// Does a lock of somebody else on this machine stand in the way? (For flock(2) the caller's old lock goes then, as on Linux.)
+    fn busy(&mut self) -> R<bool>;
+    /// Note the lock, or the unlock. True: somebody may get a lock now that he did not get before.
+    fn set(&mut self) -> R<bool>;
+}
+
 pub trait FileOps {
+    /// Are locks on files here (`flock`: those of flock(2), else those of fcntl(2)) also the server's? Then the VFS asks the four
+    /// functions below; else its own table is all there is.
+    fn server_locks(&self, _flock: bool) -> bool { false }
+    /// Lock (`Some(exclusive)`) or unlock `[start, end)` of open file `fh`; an `end` of `u64::MAX` is the end of the file.
+    /// Does not wait for other lock holders: false = somebody has it, here (`local.busy()`) or elsewhere.
+    fn set_lock(&self, _ino: Ino, _fh: Fh, _start: u64, _end: u64, _want: Option<bool>, _local: &mut dyn LocalLock) -> R<bool> { Err(EOPNOTSUPP) }
+    /// The lock of another machine that `set_lock` would meet: (start, end, exclusive).
+    fn test_lock(&self, _ino: Ino, _fh: Fh, _start: u64, _end: u64, _exclusive: bool) -> R<Option<(u64, u64, bool)>> { Ok(None) }
+    /// The VFS has dropped locks on `ino` (a close, the end of a process). Must not sleep.
+    fn locks_dropped(&self, _ino: Ino) {}
     /// A stacking fs: the real file a mapping of (`ino`, open handle `fh`) must map. `shared`: a MAP_SHARED of a
     /// writable descriptor. Ok(None): map this fs's own inode (every non-stacking fs, or a read-only/private map
     /// the layer cannot redirect). Err(ENODEV): a shared writable map that cannot be redirected.

@@ -24,6 +24,8 @@ extern "C" {
     fn mmap(a: *mut c_void, n: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     fn munmap(a: *mut c_void, n: usize) -> c_int;
     fn sync();
+    fn flock(fd: c_int, op: c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn msync(a: *mut c_void, n: usize, flags: c_int) -> c_int;
 }
 const MNT: &str = "/tmp/nfsmnt";
@@ -193,6 +195,60 @@ fn sync_all(s: &Arc<Server>) -> Res {
     unsafe { sync() };
     want("server data", s.stable(s.find(ROOT_INO, b"synced").unwrap_or(0)) == data)
 }
+/// `struct flock` of both architectures.
+#[repr(C)]
+struct Flock { kind: i16, whence: i16, start: i64, len: i64, pid: i32 }
+/// fcntl(F_GETLK = 5, F_SETLK = 6, F_SETLKW = 7) on `start..start + len`; `kind`: 0 = shared, 1 = exclusive, 2 = none.
+fn record(f: &File, cmd: c_int, kind: i16, start: i64, len: i64) -> Result<Flock, i32> {
+    let mut l = Flock { kind, whence: 0, start, len, pid: 0 };
+    if unsafe { fcntl(f.as_raw_fd(), cmd, &mut l as *mut Flock) } == 0 { Ok(l) } else { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)) }
+}
+/// Locks reach the server, and those of other machines are respected.
+fn locks(s: &Arc<Server>) -> Res {
+    const EAGAIN: i32 = 11;
+    let mut f = e("create", OpenOptions::new().read(true).write(true).create(true).open(p("locked")))?;
+    e("write", f.write_all(b"0123456789"))?;
+    let id = s.find(ROOT_INO, b"locked").ok_or("no such file on the server")?;
+    want("F_SETLK", record(&f, 6, 1, 0, 4).is_ok())?;
+    want("the server has the lock", s.locked(id) == [(0, 4, true)])?;
+    want("it was written back first", s.stable(id) == b"0123456789")?;
+    want("F_UNLCK", record(&f, 6, 2, 1, 2).is_ok())?;
+    want("the server has the two parts", s.locked(id) == [(0, 1, true), (3, 4, true)])?;
+    // A foreign lock: refused, reported, and waited for.
+    s.foreign_lock(id, 100, 200, true);
+    want("a foreign lock refuses", record(&f, 6, 0, 150, 1).err() == Some(EAGAIN))?;
+    let l = record(&f, 5, 1, 150, 1).map_err(|n| format!("F_GETLK: errno {n}"))?;
+    want("F_GETLK shows it", (l.kind, l.start, l.len, l.pid) == (1, 100, 100, 0))?;
+    let s2 = s.clone();
+    let t = Instant::now();
+    let h = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(700)); s2.foreign_unlock(); });
+    let r = record(&f, 7, 1, 150, 1);
+    let _ = h.join();
+    want("F_SETLKW waits and gets it", r.is_ok() && t.elapsed() >= Duration::from_millis(700))?;
+    // Closing any descriptor of the file releases the process's locks, on the server as well.
+    drop(e("open", File::open(p("locked")))?);
+    want("released by a close", s.locked(id).is_empty())?;
+    want("flock", unsafe { flock(f.as_raw_fd(), 2) } == 0)?;
+    want("flock is a lock of the whole file", s.locked(id) == [(0, u64::MAX, true)])?;
+    let ro = e("open", File::open(p("locked")))?;
+    want("LOCK_EX needs a file open for writing", unsafe { flock(ro.as_raw_fd(), 2 | 4) } == -1)?;
+    // A process that ends without unlocking.
+    drop(f);
+    want("released by the last close", s.locked(id).is_empty())?;
+    let me = e("own program", std::env::current_exe())?;
+    let mut c = e("start", Command::new(&me).arg("--lock").spawn())?;
+    let held = until(|| s.locked(id) == [(0, u64::MAX, true)]);
+    e("kill", c.kill())?;
+    e("wait", c.wait())?;
+    want("another process has it", held)?;
+    want("released by a kill", until(|| s.locked(id).is_empty()))
+}
+/// The process that `locks` kills.
+fn lock_and_wait() -> ! {
+    let f = OpenOptions::new().write(true).open(p("locked")).expect("open");
+    let _ = record(&f, 6, 1, 0, 0);
+    loop { std::thread::sleep(Duration::from_secs(1)); }
+}
 /// A process with threads is killed while they use the mount and the server does not answer: the mount goes on for the others.
 fn killed_in_a_call(s: &Arc<Server>) -> Res {
     let me = e("own program", std::env::current_exe())?;
@@ -236,6 +292,7 @@ fn busy_and_unmount(s: &Arc<Server>) -> Res {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--true") { return; }
     if std::env::args().nth(1).as_deref() == Some("--busy") { busy(); }
+    if std::env::args().nth(1).as_deref() == Some("--lock") { lock_and_wait(); }
     let srv = Server::new();
     let l = TcpListener::bind("127.0.0.1:0").expect("listen");
     let port = l.local_addr().expect("address").port();
@@ -248,9 +305,9 @@ fn main() {
         ENODEV => { println!("nfstest: SKIP (this kernel has no NFS client)"); return; }
         n => { println!("mount: FAIL (errno {n})"); exit(1); }
     }
-    let cases: [(&str, fn(&Arc<Server>) -> Res); 13] = [("mounted", mounted), ("write_read", write_read), ("close_to_open", close_to_open), ("append_truncate", append_truncate),
+    let cases: [(&str, fn(&Arc<Server>) -> Res); 14] = [("mounted", mounted), ("write_read", write_read), ("close_to_open", close_to_open), ("append_truncate", append_truncate),
         ("directories", directories), ("mapping", mapping), ("removed_while_open", removed_while_open), ("permissions", permissions), ("execute", execute),
-        ("server_restart", server_restart), ("sync", sync_all), ("killed_in_a_call", killed_in_a_call), ("busy_and_unmount", busy_and_unmount)];
+        ("server_restart", server_restart), ("sync", sync_all), ("locks", locks), ("killed_in_a_call", killed_in_a_call), ("busy_and_unmount", busy_and_unmount)];
     let mut bad = 0;
     for (n, f) in cases {
         match f(&srv) { Ok(()) => println!("nfs_{n}: PASS"), Err(w) => { bad += 1; println!("nfs_{n}: FAIL ({w})"); } }

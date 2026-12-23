@@ -52,6 +52,7 @@ pub struct Table { v: Vec<Lock>, waits: Vec<Wait> }
 
 impl Table {
     pub const fn new() -> Self { Table { v: Vec::new(), waits: Vec::new() } }
+    pub fn iter(&self) -> impl Iterator<Item = &Lock> { self.v.iter() }
     /// Locks and waiting requests.
     pub fn len(&self) -> usize { self.v.len() + self.waits.len() }
 
