@@ -8067,6 +8067,8 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             // Contexts registered for the rewritten buffers die with them (a stale
             // entry would be found again when the allocator reuses the address).
             forget(&b0, &b1);
+            // The mount ended while the file was being opened.
+            if reply_val(&r) == mnt::moves::VFS_EMOVED as i64 && m.tag == VFS_OPEN && again < mnt::moves::TRIES { again += 1; continue; }
             // Only the callers of rename translate their names again.
             if reply_val(&r) == mnt::moves::VFS_EMOVED as i64 && m.tag != VFS_RENAME { r = err_reply(-16); }
             // (Of two paths: the calls that have two do it.)

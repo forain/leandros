@@ -46,6 +46,7 @@ fn bump(nss: &[NsId], all: bool) {
 pub const TRIES: u32 = 1000;
 /// The names of a call are out of date (never seen by user space): translate them again.
 pub const VFS_EMOVED: i32 = -4102;
+const _: () = assert!(fscore::serve::VFS_ESHUT == VFS_EMOVED, "`handle` repeats an open for both");
 /// The same for a path that only the kernel can translate again (it led through `/proc/PID/root`).
 pub(crate) const VFS_EMOVED_FAR: i32 = -4103;
 
