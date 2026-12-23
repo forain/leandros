@@ -144,6 +144,9 @@ source "$ROOT_DIR/scripts/lib/deny-warnings.sh"
 # virtio-gpu facade seam (modsplit-vg): callers go through drivers::vgpu.
 "$ROOT_DIR/scripts/check-vgpu-seam.sh" >/dev/null || { "$ROOT_DIR/scripts/check-vgpu-seam.sh"; echo "vgpu seam check failed"; exit 1; }
 
+# The lock files fit their manifests: cargo would silently rewrite a stale one here and take newer crates.
+"$ROOT_DIR/scripts/check-cargo-locks.sh" || { echo "stale lock file: see above"; exit 1; }
+
 # Pure kvm crate stays stateless (modsplit2 K1): no statics, it is built into the kernel and the kvm module.
 "$ROOT_DIR/scripts/check-kvm-nostatics.sh" >/dev/null || { "$ROOT_DIR/scripts/check-kvm-nostatics.sh"; echo "kvm no-statics check failed"; exit 1; }
 
