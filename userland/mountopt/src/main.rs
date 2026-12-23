@@ -971,6 +971,32 @@ fn by_link_rights(t: &mut T) {
     um(&a);
 }
 
+/// Links in a tmpfs that is bound elsewhere: `..` at the root of the bind mount is the directory it is mounted in, and a link can
+/// lead onto another mount in the same tmpfs.
+fn links_in_tmpfs(t: &mut T) {
+    let (a, b) = (d("a"), d("b"));
+    let r = mnt(&["-t", "tmpfs", "none", &a]).0;
+    let up = std::path::Path::new(&b).with_file_name("mo-up");
+    let ln = |to: &str, name: &str| std::os::unix::fs::symlink(to, format!("{a}/{name}")).is_ok();
+    let ok = r == 0 && ["src", "src/in", "n", "m"].iter().all(|p| fs::create_dir(format!("{a}/{p}")).is_ok()) && fs::write(format!("{a}/mo-up"), "source").is_ok()
+        && fs::write(&up, "here").is_ok() && fs::write(format!("{a}/src/f"), "in").is_ok() && fs::write(format!("{a}/n/f"), "over").is_ok()
+        && ln("../mo-up", "src/up") && ln("in/../../mo-up", "src/far") && ln("in/../f", "src/near") && ln("m", "over") && ln("src/../m/f", "file") && ln("../mo-none", "src/none");
+    let read = |p: String| fs::read_to_string(p).unwrap_or_else(|e| format!("{:?}", e.raw_os_error()));
+    for (opt, name) in [("bind", "mo_tmpfs_link_up"), ("bind,noexec", "mo_tmpfs_link_up_flags"), ("bind,ro", "mo_tmpfs_link_up_ro")] {
+        let q = mnt(&["-o", opt, &format!("{a}/src"), &b]).0;
+        let got = [read(format!("{b}/up")), read(format!("{b}/far")), read(format!("{b}/near")), read(format!("{a}/src/up"))];
+        let new = fs::write(format!("{b}/none"), "1").is_ok() && fs::remove_file(up.with_file_name("mo-none")).is_ok() && fs::metadata(format!("{a}/mo-none")).is_err();
+        t.check(name, ok && q == 0 && got == ["here", "here", "in", "source"] && new, (ok, q, got, new));
+        um(&b);
+    }
+    let q = mnt(&["-o", "bind", &format!("{a}/n"), &format!("{a}/m")]).0;
+    let got = [read(format!("{a}/over/f")), read(format!("{a}/file"))];
+    t.check("mo_tmpfs_link_over", q == 0 && got == ["over", "over"], (q, got));
+    um(&format!("{a}/m"));
+    let _ = fs::remove_file(&up);
+    um(&a);
+}
+
 /// A link counts for the mount where it leads.
 fn links_lead(t: &mut T) {
     let (a, b, c) = (d("a"), d("b"), d("c"));
@@ -1521,6 +1547,7 @@ fn main() {
     by_link(&mut t);
     by_link_rights(&mut t);
     links_lead(&mut t);
+    links_in_tmpfs(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);
