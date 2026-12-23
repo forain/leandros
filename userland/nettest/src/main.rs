@@ -31,8 +31,8 @@
 //!                           ENOTCONN
 //!   icmp_sockopt            SO_TYPE/SO_PROTOCOL of a ping socket are SOCK_DGRAM/IPPROTO_ICMP
 //!   tcp_nodelay             TCP_NODELAY reads back what was set (int, optlen 4) before and after connect, an accepted
-//!                           socket inherits it and SO_KEEPALIVE from the listener, and the TCP level is ENOPROTOOPT on
-//!                           UDP and EOPNOTSUPP on AF_UNIX, as on Linux
+//!                           socket inherits it and SO_KEEPALIVE from the listener, and the TCP level is on
+//!                           UDP ENOPROTOOPT to set and EOPNOTSUPP to get, EOPNOTSUPP both on AF_UNIX, as on Linux
 //!   tcp_nodelay_latency     informational (SKIP): write-write-read round time over 127.0.0.1 and the packet count of a
 //!                           small-write burst to the DNS server, Nagle vs NODELAY
 //!   tcp_keepalive           SO_KEEPALIVE and TCP_KEEPIDLE/INTVL/CNT: Linux defaults (0, 7200, 75, 9), set/get round
