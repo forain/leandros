@@ -75,7 +75,7 @@ pub(super) fn create(vm: &Arc<Vm>, pid: u32, id: usize) -> isize {
 
 pub(super) fn ioctl(v: &Arc<Vcpu>, pid: u32, cmd: usize, arg: usize) -> isize {
     use ::kvm::abi::ioctl::*;
-    if kenv::tgid_of(pid) != v.vm.tgid { return -5; }
+    if !v.vm.owned(pid) { return -5; }
     #[cfg(target_arch = "x86_64")]
     if cmd != KVM_RUN { if let Some(r) = archm::vcpu_ioctl(v, cmd, arg) { return r; } }
     match cmd {

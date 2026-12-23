@@ -518,6 +518,8 @@ static int t_cg_delegate(void)
 
 static int wr_fd(int fd, const char *s) { return write(fd, s, strlen(s)) < 0 ? -errno : 0; }
 
+#define CHECK_EXIT(n, c) do { if (!(c)) _exit(n); } while (0)
+
 /* the rights of an open cgroup.procs are those of the process that opened it */
 static int t_cg_open_rights(void)
 {
@@ -566,6 +568,39 @@ static int t_cg_open_rights(void)
     }
     CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st));
     if (WEXITSTATUS(st)) { printf("  opened by the user: step %d\n", WEXITSTATUS(st)); return 1; }
+    /* its owner opens a file again for writing that was open for reading; not through a mount that is read-only */
+    c = fork();
+    if (c == 0) {
+        char q[64];
+        CHECK_EXIT(1, seteuid(1000) == 0);
+        int ro = open(CGR "/cgt_r/cgroup.procs", O_RDONLY);
+        snprintf(q, sizeof q, "/proc/self/fd/%d", ro);
+        int w = open(q, O_WRONLY);
+        CHECK_EXIT(2, ro >= 0 && w >= 0);
+        CHECK_EXIT(3, seteuid(0) == 0);
+        CHECK_EXIT(4, wr(CGR "/cgt_r/cgroup.procs", "0") == 0);
+        CHECK_EXIT(5, mkdir(CGR "/cgt_r/in", 0755) == 0 && chown(CGR "/cgt_r/in", 1000, 1000) == 0);
+        CHECK_EXIT(6, seteuid(1000) == 0);
+        ro = open(CGR "/cgt_r/in/cgroup.procs", O_RDONLY);
+        snprintf(q, sizeof q, "/proc/self/fd/%d", ro);
+        CHECK_EXIT(7, wr(q, "0") == 0);
+        CHECK_EXIT(8, cg_of(getpid(), b, sizeof b) == 0 && !strcmp(b, "0::/cgt_r/in\n"));
+        CHECK_EXIT(9, wr(CGR "/cgt_r/cgroup.procs", "0") == 0);
+        CHECK_EXIT(10, seteuid(0) == 0 && rmdir_retry(CGR "/cgt_r/in") == 0);
+        if (unshare(CLONE_NEWNS) != 0) _exit(77);
+        mkdir("/tmp/cgt_ro", 0755);
+        CHECK_EXIT(11, mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0);
+        CHECK_EXIT(12, mount(CGR "/cgt_r", "/tmp/cgt_ro", NULL, MS_BIND, NULL) == 0);
+        CHECK_EXIT(13, mount(NULL, "/tmp/cgt_ro", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) == 0);
+        ro = open("/tmp/cgt_ro/cgroup.procs", O_RDONLY);
+        snprintf(q, sizeof q, "/proc/self/fd/%d", ro);
+        CHECK_EXIT(14, ro >= 0 && open(q, O_WRONLY) < 0 && errno == EROFS);
+        _exit(0);
+    }
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st));
+    rmdir("/tmp/cgt_ro");
+    if (WEXITSTATUS(st) == 77) printf("  no mount namespaces here, skipped\n");
+    else if (WEXITSTATUS(st)) { printf("  opened again: step %d\n", WEXITSTATUS(st)); return 1; }
     /* numbers are those of the pid namespace */
     c = fork();
     if (c == 0) {
@@ -859,8 +894,22 @@ static int t_cg_dirfd_open(void)
     CHECK(r >= 0);
     CHECK(read((int)r, b, sizeof b) > 0 && b[0] == '9');
     close((int)r);
-    close(d);
+    struct stat was, st;
+    CHECK(fstat(d, &was) == 0 && was.st_nlink > 0);
     CHECK(rmdir(CGR "/cgt_df") == 0);
+    CHECK(fstat(d, &st) == 0 && st.st_ino == was.st_ino);
+    /* the descriptor stays that directory's, also when other cgroups are made */
+    char n[64];
+    for (int i = 0; i < 8; i++) { snprintf(n, sizeof n, CGR "/cgt_df%d", i); CHECK(mkdir(n, 0755) == 0); }
+    CHECK(openat(d, "pids.max", O_RDONLY) < 0 && errno == ENOENT);
+    CHECK(fstat(d, &st) == 0 && st.st_ino == was.st_ino);
+    if (geteuid() == 0) (void)!fchown(d, 1000, 1000);
+    for (int i = 0; i < 8; i++) {
+        snprintf(n, sizeof n, CGR "/cgt_df%d", i);
+        CHECK(stat(n, &st) == 0 && st.st_uid == geteuid() && st.st_ino != was.st_ino);
+        CHECK(rmdir(n) == 0);
+    }
+    close(d);
     return 0;
 }
 

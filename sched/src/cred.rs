@@ -14,7 +14,7 @@
 //! subject to these checks — exactly as in-kernel `send_sig` is not on Linux.
 
 use crate::task::{self, Pid, Task, TaskState};
-use crate::{runqueue, RUN_QUEUE, current_pid, deliver_signal, deliver_signal_process, init_pid};
+use crate::{runqueue, RUN_QUEUE, current_pid, deliver_process_when, deliver_thread_when, init_pid};
 
 const EPERM: isize = -1;
 const ESRCH: isize = -3;
@@ -30,12 +30,37 @@ struct Caller { tgid: Pid, sid: Pid, uid: u32, euid: u32, gid: u32, pidns: crate
     /// `caps::ns_capable_in` cannot be called).
     cns: crate::ns::NsId, caps: u64 }
 
-fn caller(rq: &runqueue::RunQueue) -> Option<Caller> {
-    rq.find_pid(current_pid()).map(|t| Caller {
+fn caller(rq: &runqueue::RunQueue) -> Option<Caller> { rq.find_pid(current_pid()).map(who) }
+
+fn who(t: &Task) -> Caller {
+    Caller {
         tgid: t.tgid, sid: t.sid,
         uid: t.uid, euid: t.euid, gid: t.gid, pidns: t.pidns.id(),
         cns: t.userns.id(), caps: t.caps[0],
-    })
+    }
+}
+
+/// A thread or process that is ending, as the sender of the PR_SET_PDEATHSIG signals of its children.
+pub(crate) struct Dying(Caller);
+
+impl Dying {
+    /// `pid` itself, or the thread that ends it.
+    pub fn of(rq: &runqueue::RunQueue, pid: Pid) -> Option<Dying> { rq.find_pid(pid).map(who).or_else(|| caller(rq)).map(Dying) }
+    /// May it send `sig` to the process of leader `t` (Linux group_send_sig_info)?
+    pub fn may(&self, t: &Task, sig: u32) -> bool { may_signal(&self.0, t, sig) && !crate::pidns::init_drops(self.0.pidns, t, sig) }
+    pub fn info(&self, tn: crate::ns::NsId) -> task::SigInfo {
+        crate::pidns::fix_info(task::SigInfo::user(self.0.tgid, self.0.uid), tn, self.0.pidns)
+    }
+}
+
+/// Whether `c` may (still) send `sig` to process `pid`, in the hold in which the signal is posted.
+fn ok_now(rq: &runqueue::RunQueue, c: &Caller, pid: Pid, sig: u32) -> isize {
+    rq.find_pid(pid).map_or(ESRCH, |t| ok_for(c, t, sig))
+}
+fn ok_for(c: &Caller, t: &Task, sig: u32) -> isize {
+    // Not visible to the caller, or an init that ignores the signal: then it is not the process that was looked up.
+    if !crate::pidns::is_ancestor_or_eq(c.pidns, t.pidns.id()) || crate::pidns::init_drops(c.pidns, t, sig) { return ESRCH; }
+    if may_signal(c, t, sig) { 0 } else { EPERM }
 }
 
 const CAP_KILL: u32 = 5;
@@ -86,41 +111,42 @@ const DROPPED: isize = isize::MIN;
 
 /// `kill_check` plus the target's pid namespace and the caller's (for `si_pid`).
 /// A target outside the caller's namespace subtree does not exist (ESRCH).
-fn kill_check_ns(tgid: Pid, sig: u32) -> (isize, crate::ns::NsId, crate::ns::NsId) {
+fn kill_check_ns(tgid: Pid, sig: u32) -> (isize, crate::ns::NsId, Option<Caller>) {
     let rq = RUN_QUEUE.lock();
-    let c = match caller(&rq) { Some(c) => c, None => return (ESRCH, 0, 0) };
+    let c = match caller(&rq) { Some(c) => c, None => return (ESRCH, 0, None) };
     match rq.find_pid(tgid) {
         Some(t) if t.pid == t.tgid && !crate::reaped_zombie(t) => {
             let tn = t.pidns.id();
-            if !crate::pidns::is_ancestor_or_eq(c.pidns, tn) { return (ESRCH, tn, c.pidns); }
+            if !crate::pidns::is_ancestor_or_eq(c.pidns, tn) { return (ESRCH, tn, None); }
             let r = if may_signal(&c, t, sig) { 0 } else { EPERM };
             // A namespace init without a handler ignores this signal: dropped, success.
-            if r == 0 && sig != 0 && crate::pidns::init_drops(c.pidns, t, sig) { return (DROPPED, tn, c.pidns); }
-            (r, tn, c.pidns)
+            if r == 0 && sig != 0 && crate::pidns::init_drops(c.pidns, t, sig) { return (DROPPED, tn, None); }
+            (r, tn, Some(c))
         }
         // A zombie whose slot is already recycled (lane exitorder): Linux
         // kill() succeeds on an unreaped zombie and the signal is dropped.
-        None if crate::absent_zombie(tgid) => (DROPPED, 0, c.pidns),
-        _ => (ESRCH, 0, c.pidns),
+        None if crate::absent_zombie(tgid) => (DROPPED, 0, None),
+        _ => (ESRCH, 0, None),
     }
 }
 
 /// `kill(pid > 0, sig)`.
 pub fn kill_process(tgid: Pid, sig: u32, info: task::SigInfo) -> isize {
-    let (r, tn, sn) = kill_check_ns(tgid, sig);
+    let (r, tn, c) = kill_check_ns(tgid, sig);
     if r == DROPPED { return 0; }
     if r != 0 || sig == 0 { return r; }
-    deliver_signal_process(tgid, sig, crate::pidns::fix_info(info, tn, sn))
+    let Some(c) = c else { return ESRCH };
+    deliver_process_when(tgid, sig, crate::pidns::fix_info(info, tn, c.pidns), |rq| ok_now(rq, &c, tgid, sig))
 }
 
 /// `tkill(tid)` / `tgkill(tgid, tid)` (`tgid == None` for tkill): the thread
 /// must exist (and belong to `tgid`), then the usual kill permission against
 /// its process. Signal 0 stops after the checks.
 pub fn kill_thread(tgid: Option<Pid>, tid: Pid, sig: u32, info: task::SigInfo) -> isize {
-    let (tn, sn);
+    let (tn, c, group);
     {
         let rq = RUN_QUEUE.lock();
-        let c = match caller(&rq) { Some(c) => c, None => return ESRCH };
+        c = match caller(&rq) { Some(c) => c, None => return ESRCH };
         let t = match rq.find_pid(tid) { Some(t) => t, None => return ESRCH };
         if crate::reaped_zombie(t) { return ESRCH; }
         if let Some(g) = tgid { if t.tgid != g { return ESRCH; } }
@@ -129,10 +155,13 @@ pub fn kill_thread(tgid: Option<Pid>, tid: Pid, sig: u32, info: task::SigInfo) -
         if !may_signal(&c, owner, sig) { return EPERM; }
         if sig != 0 && crate::pidns::init_drops(c.pidns, owner, sig) { return 0; }
         tn = t.pidns.id();
-        sn = c.pidns;
+        group = t.tgid;
     }
     if sig == 0 { return 0; }
-    deliver_signal(tid, sig, crate::pidns::fix_info(info, tn, sn))
+    deliver_thread_when(tid, sig, crate::pidns::fix_info(info, tn, c.pidns), |rq| match rq.find_pid(tid) {
+        Some(t) if t.tgid == group => ok_for(&c, rq.find_pid(group).unwrap_or(t), sig),
+        _ => ESRCH,
+    })
 }
 
 /// `kill(-pgid, sig)` / `killpg`: every process in the group the caller may
@@ -144,11 +173,10 @@ pub fn kill_pgrp_checked(pgid: Pid, sig: u32, info: task::SigInfo) -> isize {
     if targets.try_reserve_exact(runqueue::MAX_TASKS).is_err() { return -12; } // ENOMEM
     let mut found = false;
     let mut dropped = false;
-    let sn;
+    let c;
     {
         let rq = RUN_QUEUE.lock();
-        let c = match caller(&rq) { Some(c) => c, None => return ESRCH };
-        sn = c.pidns;
+        c = match caller(&rq) { Some(c) => c, None => return ESRCH };
         for i in rq.live_slots() {
             if let Some(t) = rq.get(i) {
                 if t.pgid != pgid || t.pid != t.tgid || crate::reaped_zombie(t) { continue; }
@@ -166,7 +194,9 @@ pub fn kill_pgrp_checked(pgid: Pid, sig: u32, info: task::SigInfo) -> isize {
     if targets.is_empty() { return if dropped { 0 } else { EPERM }; }
     if sig != 0 {
         for &(pid, tn) in targets.iter() {
-            let _ = deliver_signal_process(pid, sig, crate::pidns::fix_info(info, tn, sn));
+            let _ = deliver_process_when(pid, sig, crate::pidns::fix_info(info, tn, c.pidns), |rq| {
+                if rq.find_pid(pid).is_some_and(|t| t.pgid != pgid) { ESRCH } else { ok_now(rq, &c, pid, sig) }
+            });
         }
     }
     0
@@ -182,11 +212,10 @@ pub fn kill_all_checked(sig: u32, info: task::SigInfo) -> isize {
     let mut targets: alloc::vec::Vec<(Pid, crate::ns::NsId)> = alloc::vec::Vec::new();
     if targets.try_reserve_exact(runqueue::MAX_TASKS).is_err() { return -12; } // ENOMEM
     let mut count = 0;
-    let sn;
+    let c;
     {
         let rq = RUN_QUEUE.lock();
-        let c = match caller(&rq) { Some(c) => c, None => return ESRCH };
-        sn = c.pidns;
+        c = match caller(&rq) { Some(c) => c, None => return ESRCH };
         for i in rq.live_slots() {
             if let Some(t) = rq.get(i) {
                 if t.pid != t.tgid || t.tgid == init || t.tgid == c.tgid || crate::reaped_zombie(t) { continue; }
@@ -205,7 +234,7 @@ pub fn kill_all_checked(sig: u32, info: task::SigInfo) -> isize {
     if count == 0 { return ESRCH; }
     if sig != 0 {
         for &(pid, tn) in targets.iter() {
-            let _ = deliver_signal_process(pid, sig, crate::pidns::fix_info(info, tn, sn));
+            let _ = deliver_process_when(pid, sig, crate::pidns::fix_info(info, tn, c.pidns), |rq| ok_now(rq, &c, pid, sig));
         }
     }
     0

@@ -394,16 +394,18 @@ pub fn slave_refs(pair: PairId) -> u32 {
 /// `sched::kill_pgrp` walks the run queue; taking that while holding `PTYS`
 /// inverts the lock order every other server observes, and the input path can
 /// generate a signal from inside a write. Collect, unlock, then deliver.
-struct Pending(Option<(u32, u32)>);
+///
+/// `(foreground group, session of the terminal, signal)`.
+struct Pending(Option<(u32, u32, u32)>);
 
 impl Pending {
     fn fire(self) {
-        if let Some((pgid, sig)) = self.0 {
+        if let Some((pgid, sid, sig)) = self.0 {
             if pgid != 0 {
                 // SI_KERNEL: a terminal-generated SIGINT/SIGQUIT/SIGTSTP has
                 // no sending process — Linux sends these with SEND_SIG_PRIV,
                 // which is exactly this si_code.
-                let _ = sched::kill_pgrp(pgid, sig, sched::SigInfo::KERNEL);
+                let _ = sched::kill_pgrp_in(pgid, sid, sig, sched::SigInfo::KERNEL);
             }
         }
     }
@@ -423,16 +425,17 @@ pub fn session_leader_exited(sid: u32) {
     {
         let mut ptys = PTYS.lock();
         for p in ptys.iter_mut() {
-            if p.in_use && p.vt == 0 && !p.hungup && p.sid == sid {
-                fg = p.pgrp;
+            if p.in_use && !p.hungup && p.sid == sid {
+                if p.vt == 0 { fg = p.pgrp; } // a virtual terminal only loses its session
                 p.sid = 0;
                 p.pgrp = 0;
                 break;
             }
         }
     }
+    crate::console_session_ended(sid);
     if fg != 0 {
-        let _ = sched::kill_pgrp(fg, 1, sched::SigInfo::KERNEL);
+        let _ = sched::kill_pgrp_in(fg, sid, 1, sched::SigInfo::KERNEL);
     }
 }
 
@@ -602,7 +605,7 @@ pub fn drop_ref(pair: PairId, is_master: bool) {
             // The controlling terminal went away: SIGHUP the foreground job.
             // Without this the child of a closed terminal emulator survives
             // as an orphan reading a pty nobody will ever write again.
-            pending = Pending(Some((p.pgrp, 1))); // SIGHUP
+            pending = Pending(Some((p.pgrp, p.sid, 1))); // SIGHUP
         }
         if p.master_refs == 0 && p.slave_refs == 0 {
             p.in_use = false;
@@ -837,7 +840,7 @@ unsafe fn master_write_k(pair: PairId, buf: *const u8, count: usize) -> isize {
         if !p.in_use {
             return -5; // EIO
         }
-        let mut sig: Option<(u32, u32)> = None;
+        let mut sig: Option<(u32, u32, u32)> = None;
         let mut i = 0usize;
         while i < count {
             let iflag = p.termios.c_iflag;
@@ -882,7 +885,7 @@ unsafe fn master_write_k(pair: PairId, buf: *const u8, count: usize) -> isize {
                     // One signal per write is enough: the burst that follows a
                     // held-down ^C would otherwise deliver a dozen.
                     if sig.is_none() {
-                        sig = Some((p.pgrp, s));
+                        sig = Some((p.pgrp, p.sid, s));
                     }
                     i += 1;
                     continue;
@@ -1198,7 +1201,7 @@ pub unsafe fn ioctl(pair: PairId, is_master: bool, cmd: usize, arg: usize) -> is
         if !p.in_use {
             return -25;
         }
-        let mut sig: Option<(u32, u32)> = None;
+        let mut sig: Option<(u32, u32, u32)> = None;
         rc = match cmd {
             TIOCGPTN => {
                 if arg == 0 {
@@ -1248,7 +1251,7 @@ pub unsafe fn ioctl(pair: PairId, is_master: bool, cmd: usize, arg: usize) -> is
                     // exists; a full-screen program that never gets it keeps
                     // drawing to the old geometry.
                     if changed && p.pgrp != 0 {
-                        sig = Some((p.pgrp, 28)); // SIGWINCH
+                        sig = Some((p.pgrp, p.sid, 28)); // SIGWINCH
                     }
                     0
                 }
@@ -1308,7 +1311,7 @@ pub unsafe fn ioctl(pair: PairId, is_master: bool, cmd: usize, arg: usize) -> is
                 if !(1..=64).contains(&s) {
                     -22
                 } else {
-                    sig = Some((p.pgrp, s as u32));
+                    sig = Some((p.pgrp, p.sid, s as u32));
                     0
                 }
             }

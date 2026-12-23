@@ -298,18 +298,25 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // CLONE_CHUNK_PAGES pages. Siblings stay quiesced for the whole loop,
         // so only a foreign locker can touch the AS in between; the lock
         // epoch catches that and the clone restarts (a dropped partial
-        // child undoes its own refcounts). The third attempt is one hold.
+        // child undoes its own refcounts). From the third attempt on only a
+        // change of the VMAs does that: others may lock this address space
+        // all the time (`/proc`). Pages they touch in between are copied as
+        // they are found; what a walk over all address spaces did meanwhile
+        // is done to the child again, by a mark taken before the copy.
         const CLONE_CHUNK_PAGES: usize = 2048;
         let mut as_raw_ptr = as_raw_ptr;
         let mut root = child_pt;
         let mut restarts = 0u32;
         let mut holds = 0usize;
         let mut vanished = false;
+        let mut early_mark = None;
         let cloned = 'outer: loop {
-            let budget = if restarts >= 2 { usize::MAX } else { CLONE_CHUNK_PAGES };
+            let lenient = restarts >= 2;
+            drop(early_mark.take());
+            if lenient { early_mark = Some(crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr })); }
             let mut cur = match unsafe { mm::cow::clone_as_begin(&*as_raw_ptr, root) } { Some(c) => c, None => break 'outer None };
             loop {
-                match unsafe { mm::cow::clone_as_step(&mut *as_raw_ptr, &mut cur, budget) } {
+                match unsafe { mm::cow::clone_as_step(&mut *as_raw_ptr, &mut cur, CLONE_CHUNK_PAGES) } {
                     Ok(true) => {
                         holds += cur.steps;
                         break 'outer Some(unsafe { mm::cow::clone_as_finish(&*as_raw_ptr, cur) });
@@ -321,13 +328,18 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                     Err(mm::cow::CloneErr::Shape) => { holds += cur.steps; drop(cur); restarts += 1; break; }
                 }
                 let epoch = unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) };
+                let shape = unsafe { (*as_raw_ptr).shape() };
                 unsafe { super::unlock_address_space(as_raw_ptr); }
                 super::irq_window();
+                // Being killed: nobody will see the child or this answer.
+                if super::signal::fatal_signal_pending() { holds += cur.steps; drop(cur); vanished = true; break 'outer None; }
                 as_raw_ptr = match super::lock_leader_address_space(parent_pid) {
                     Some(p) => p,
                     None => { holds += cur.steps; drop(cur); vanished = true; break 'outer None; }
                 };
-                if unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) } != epoch.wrapping_add(1) {
+                let changed = if lenient { unsafe { (*as_raw_ptr).shape() != shape } }
+                    else { unsafe { (*as_raw_ptr).lock_epoch.load(core::sync::atomic::Ordering::Relaxed) != epoch.wrapping_add(1) } };
+                if changed {
                     holds += cur.steps; drop(cur); restarts += 1; break;
                 }
             }
@@ -346,7 +358,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             return -3; // ESRCH — the task exited while the clone was unlocked
         }
         // Still under the parent's `busy`: which walks over all address spaces the child is up to date with.
-        let walks = crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr });
+        let walks = early_mark.unwrap_or_else(|| crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr }));
         unsafe { super::unlock_address_space(as_raw_ptr); }
         if quiesced { super::unquiesce_thread_group(); }
         FORK_HOLDS.store(holds, core::sync::atomic::Ordering::Relaxed);
@@ -598,7 +610,11 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             if zap { FORKS_REDONE[Kind::Zap as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
         };
         if opts.share_fs { join_fs_group(&mut rq, parent_pid, &mut child); }
-        if let Some(p) = rq.find_pid(parent_pid) { child.seccomp.inherit_from(&p.seccomp); }
+        if let Some(p) = rq.find_pid(parent_pid) {
+            child.seccomp.inherit_from(&p.seccomp);
+            child.exec_id = p.exec_id;
+            child.parent_exec_id = p.exec_id;
+        }
         if super::group_exiting_locked(&rq, parent_pid) {
             // Lane exitexec: see `group_exiting_locked`.
             drop(rq);
@@ -963,7 +979,11 @@ pub fn clone_thread(
         child.exit_signal = if flags & CLONE_THREAD == 0 { (flags & 0xff) as u8 } else { 0 };
         let mut rq = super::lock_rq_room(1);
         if flags & CLONE_FS != 0 { join_fs_group(&mut rq, parent_pid, &mut child); }
-        if let Some(p) = rq.find_pid(parent_pid) { child.seccomp.inherit_from(&p.seccomp); }
+        if let Some(p) = rq.find_pid(parent_pid) {
+            child.seccomp.inherit_from(&p.seccomp);
+            child.exec_id = p.exec_id;
+            child.parent_exec_id = if flags & CLONE_THREAD == 0 { p.exec_id } else { p.parent_exec_id };
+        }
         if super::group_exiting_locked(&rq, parent_pid) {
             // Lane exitexec: see `group_exiting_locked`.
             drop(rq);

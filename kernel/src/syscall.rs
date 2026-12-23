@@ -4131,33 +4131,39 @@ const UNMAP_CHUNK_PAGES: usize = mm::vmm::WALK_BUDGET;
 /// munmap without one unbounded IRQs-off hold: the resident pages of private
 /// lazy mappings in the range are dropped [`UNMAP_CHUNK_PAGES`] at a time
 /// (`drop_pages`, one hold and one TLB shootdown each, an interrupt window
-/// between holds, so siblings spinning on the busy flag get in too), then the
-/// now nearly empty VMAs go in one short final `unmap`. A sibling thread
-/// touching the range between holds sees the same thing as touching it just
-/// before munmap began; nothing outside the range is affected.
+/// between holds, so siblings spinning on the busy flag get in too). Then the
+/// VMAs go, with the pages that could not be dropped ahead of them, from the
+/// top down (`unmap_tail`), and last the page tables of a very large range
+/// (`prune_step`). A sibling thread touching the range between holds sees the
+/// same thing as touching it just before or just after the munmap; nothing
+/// outside the range is affected, and a part that is gone is not looked at
+/// again, so what a sibling maps there stays.
 fn unmap_chunked(virt: usize, size: usize) -> bool { unmap_chunked_inner(virt, size, false) }
 
-/// [`unmap_chunked`] for MAP_FIXED / MREMAP_FIXED destinations: the final hold
-/// leaves a PROT_NONE placeholder VMA instead of a hole, so a sibling thread's
-/// non-fixed mmap cannot be placed in the range before the caller's in-hold
-/// `unmap_range` + map (which replaces the placeholder atomically). Every
-/// caller goes straight from here to that hold, and a failed map there leaves
-/// the range unmapped, as on Linux.
+/// [`unmap_chunked`] for MAP_FIXED / MREMAP_FIXED destinations: each hold that
+/// removes VMAs leaves a PROT_NONE placeholder VMA instead of a hole, so a
+/// sibling thread's non-fixed mmap cannot be placed in the range before the
+/// caller's in-hold `unmap_range` + map (which replaces the placeholder
+/// atomically). Every caller goes straight from here to that hold, and a
+/// failed map there leaves the range unmapped, as on Linux.
 fn unmap_chunked_reserve(virt: usize, size: usize) { let _ = unmap_chunked_inner(virt, size, true); }
 
 fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) -> bool {
     let page = mm::buddy::PAGE_SIZE;
     let chunk = UNMAP_CHUNK_PAGES * page;
+    // The tables of so much are few enough to go along with the VMAs.
+    const TABLES_ALONG: usize = 1 << 30;
     // The caller's address-space root, noted inside the holds it already takes (no extra lock round).
     let mut root = 0usize;
+    let start = virt & !(page - 1);
+    let end = virt.saturating_add(size).saturating_add(page - 1) & !(page - 1);
     if size > chunk {
-        let end = virt.saturating_add(size);
         // The final unmap may need up to two VMA slots for its edge splits. Reserve them
         // before the strip loop drops any page, so ENOMEM happens before any change.
-        if with_current_address_space_mut(|as_| as_.reserve_vma_slots(virt & !(page - 1), end)) == Some(false) {
+        if with_current_address_space_mut(|as_| as_.reserve_vma_slots(start, end)) == Some(false) {
             return false;
         }
-        let mut at = virt & !(page - 1);
+        let mut at = start;
         let mut width = usize::MAX;
         while at < end {
             let next = with_current_address_space_mut(|as_| {
@@ -4173,22 +4179,48 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) -> bool {
             at = next.unwrap_or(end);
         }
     }
-    let ok = with_current_address_space_mut(|as_| {
-        root = as_.root();
-        let t0 = sched::monotonic_ns();
-        let ok = as_.unmap(virt, size);
-        if ok && reserve {
-            let pf = PageFlags::PRESENT | PageFlags::USER;
-            if as_.map_lazy(virt, size, pf, false) { as_.set_prot(virt, 0); }
+    let along = end - start <= TABLES_ALONG;
+    let (mut top, mut width, mut ok) = (end, usize::MAX, true);
+    while top > start && ok {
+        let left = with_current_address_space_mut(|as_| {
+            root = as_.root();
+            let t0 = sched::monotonic_ns();
+            let left = if size > chunk { as_.unmap_tail(start, top, along, &mut width) } else { as_.unmap(start, end - start).then_some(start) };
+            if let Some(lo) = left.filter(|_| reserve) {
+                let pf = PageFlags::PRESENT | PageFlags::USER;
+                if as_.map_lazy(lo, top - lo, pf, false) {
+                    as_.set_prot(lo, 0);
+                    // One placeholder in the end, whatever the number of holds.
+                    if top < end { as_.merge_anon_prev(top); }
+                }
+            }
+            sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
+            if sched::prof::on() { sched::prof::asc(5, sched::monotonic_ns().wrapping_sub(t0)); sched::prof::asc(6, 1); }
+            left
+        });
+        let td = if sched::prof::on() { sched::monotonic_ns() } else { 0 };
+        mm::vmm::drain_deferred_own(root);
+        if td != 0 { sched::prof::asc(7, sched::monotonic_ns().wrapping_sub(td)); }
+        match left {
+            None => break, // no address space
+            Some(None) => ok = false,
+            Some(Some(lo)) => top = lo,
         }
-        sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
-        if sched::prof::on() { sched::prof::asc(5, sched::monotonic_ns().wrapping_sub(t0)); sched::prof::asc(6, 1); }
-        ok
-    }).unwrap_or(true);
-    let td = if sched::prof::on() { sched::monotonic_ns() } else { 0 };
-    mm::vmm::drain_deferred_own(root);
-    if td != 0 { sched::prof::asc(7, sched::monotonic_ns().wrapping_sub(td)); }
+        if top > start { irq_window(); }
+    }
+    if ok && !along { free_empty_tables(start, end); }
     ok
+}
+
+/// The page tables of `[at, end)` that hold no entry any more go, in bounded holds.
+fn free_empty_tables(mut at: usize, end: usize) {
+    let mut root = 0usize;
+    while at < end {
+        let next = with_current_address_space_mut(|as_| { root = as_.root(); as_.prune_step(at, end) });
+        mm::vmm::drain_deferred_own(root);
+        irq_window();
+        at = next.unwrap_or(end);
+    }
 }
 
 /// After a call that replaced mappings: what was there is out of reach of every thread when the call returns, as after munmap.
@@ -4271,8 +4303,13 @@ fn sys_mremap(
     // L1.13: the checks above are done, so empty a MREMAP_FIXED destination in
     // bounded holds before the single move hold.
     if fixed && new_len > UNMAP_CHUNK_PAGES * PAGE { unmap_chunked_reserve(new_addr, new_len); }
-    let hold_t0 = monotonic_ns();
-    let r = with_current_address_space_mut(|as_| -> isize {
+    // A large mapping moves in three parts: its page-table entries go in bounded holds (a sibling that touches a page meanwhile
+    // gets the entry back), then the VMA moves in one short hold, then the entries come in at the new place.
+    let large = cur_len > UNMAP_CHUNK_PAGES * PAGE;
+    const NOT_YET: isize = isize::MIN;
+    let (mut hold_t0, mut hold_us) = (0u64, 0u64);
+    let mut attempt = |cleared: bool| with_current_address_space_mut(|as_| -> isize {
+        hold_t0 = monotonic_ns();
         // A sibling thread may have changed the range while it was unlocked.
         match as_.mremap_source(old_addr, cur_len) {
             Ok(s) if s.vmo == src.vmo && s.vmo_off == src.vmo_off => {}
@@ -4283,15 +4320,34 @@ fn sys_mremap(
             let r = as_.mremap_grow(old_addr, cur_len, new_len);
             if r >= 0 || r == -14 || flags & MREMAP_MAYMOVE == 0 { return r; }
         }
+        if large && !cleared && !src.device { return NOT_YET; }
         let dest = if fixed {
             as_.unmap_range(new_addr, new_len);
             new_addr
         } else {
             match mmap_place(as_, 0, new_len, MmapCand::Any) { Some(a) => a, None => return -12 }
         };
-        as_.mremap_move(old_addr, cur_len, dest, new_len, dontunmap)
+        let r = as_.mremap_move(old_addr, cur_len, dest, new_len, dontunmap);
+        hold_us = monotonic_ns().saturating_sub(hold_t0) / 1000;
+        r
     }).unwrap_or(-14);
-    let hold_us = monotonic_ns().saturating_sub(hold_t0) / 1000;
+    let mut r = attempt(false);
+    if r == NOT_YET {
+        let (mut at, mut width) = (old_addr, usize::MAX);
+        while at < old_addr + cur_len {
+            at = with_current_address_space_mut(|as_| as_.drop_entries(at, old_addr + cur_len, &mut width)).unwrap_or(usize::MAX);
+            irq_window();
+        }
+        free_empty_tables(old_addr, old_addr + cur_len);
+        r = attempt(true);
+        if r >= 0 {
+            let (mut at, to, mut width) = (r as usize, r as usize + cur_len, usize::MAX);
+            while at < to {
+                at = with_current_address_space_mut(|as_| as_.mprotect_pages(at, to, &mut width)).unwrap_or(usize::MAX);
+                irq_window();
+            }
+        }
+    }
     if hold_us > 5000 {
         extern "C" { fn arch_serial_putc(c: u8); fn print_number(n: u32); }
         let ps = |s: &str| for &b in s.as_bytes() { unsafe { arch_serial_putc(b) } };
@@ -4299,6 +4355,8 @@ fn sys_mremap(
         ps(" hold_us="); unsafe { print_number(hold_us as u32) };
         ps("\n");
     }
+    // A destination that was emptied ahead of a move that then failed must not keep its placeholder.
+    if r < 0 && fixed && new_len > UNMAP_CHUNK_PAGES * PAGE { unmap_chunked(new_addr, new_len); }
     replaced_flush();
     r
 }
@@ -6976,6 +7034,17 @@ fn sys_brk(new_end: usize) -> isize {
             }
         }
     }
+    // A large shrink: what is above the new break goes in bounded holds first. The break itself moves last, so that until then
+    // nothing else is placed there.
+    if new_end != 0 {
+        if let Some((start, cur)) = with_current_address_space(|a| (a.heap_start, a.heap_end)) {
+            let page = mm::buddy::PAGE_SIZE;
+            let to = new_end.saturating_add(page - 1) & !(page - 1);
+            if start != 0 && new_end >= start && to < cur && cur - to > UNMAP_CHUNK_PAGES * page && !unmap_chunked(to, cur - to) {
+                return cur as isize;
+            }
+        }
+    }
     let r = with_current_address_space_mut(|as_| as_.brk(new_end))
         .unwrap_or_else(|| enomem_site("brk/no-address-space"));
     if new_end != 0 && r >= 0 && (r as usize) < new_end {
@@ -8524,7 +8593,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     let (setid_uid, setid_gid) = if setid_unsafe_share(setid_uid, setid_gid) { (None, None) } else { (setid_uid, setid_gid) };
     sched::exec_commit_ids(setid_uid, setid_gid, at_secure || nodump);
     // Linux clears the parent-death signal when exec changes credentials.
-    if setid_uid.is_some() || setid_gid.is_some() { sched::set_pdeath_signal(0); }
+    if setid_uid.is_some() || setid_gid.is_some() || at_secure { sched::set_pdeath_signal(0); }
 
     // VFS_EXEC_CLOEXEC takes the owning pid explicitly and so bypasses the
     // tgid canonicalization vfs::handle applies to ordinary calls. fd tables
@@ -8587,6 +8656,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // signal_hook_registry chained to itself on the next signal — an unbounded,
     // stack-exhausting recursion that blocked the COSMIC session launcher.
     sched::reset_handlers_on_exec(fd_owner);
+    // The timers of timer_create(2) end with the program that made them; alarm(2) and setitimer(2) go on.
+    tty_server::exec_timers(fd_owner);
 
     // Unbox in an inner scope: `replace_address_space` never returns, so a
     // `Box` still alive in this frame is never deallocated — `*new_as` as the
@@ -23072,7 +23143,7 @@ fn sys_mq_timedreceive(fd: usize, buf_ptr: usize, len: usize, prio_ptr: usize, t
 fn sys_mq_notify(fd: usize, sev_ptr: usize) -> isize {
     let pid = current_pid();
     let of_fd = || vfs::mqueue::MqRef::of_fd(pid, fd);
-    if sev_ptr == 0 { return match of_fd() { Ok(q) => vfs::mqueue::notify(pid, q.id(), None), Err(e) => e }; }
+    if sev_ptr == 0 { return match of_fd() { Ok(q) => vfs::mqueue::notify(q.id(), None), Err(e) => e }; }
     // struct sigevent { sigev_value (8), sigev_signo (4), sigev_notify (4), ... }
     let w = match ua::read_user::<[u64; 2]>(sev_ptr) { Some(v) => v, None => return -14 };
     let (value, signo, notify) = (w[0], (w[1] & 0xffff_ffff) as u32, (w[1] >> 32) as u32);
@@ -23081,7 +23152,7 @@ fn sys_mq_notify(fd: usize, sev_ptr: usize) -> isize {
         1 => (0, 0), // SIGEV_NONE
         _ => return -22, // SIGEV_THREAD is a libc helper thread; not served here
     };
-    match of_fd() { Ok(q) => vfs::mqueue::notify(pid, q.id(), Some(how)), Err(e) => e }
+    match of_fd() { Ok(q) => vfs::mqueue::notify(q.id(), Some(how)), Err(e) => e }
 }
 
 fn sys_mq_getsetattr(fd: usize, new_ptr: usize, old_ptr: usize) -> isize {

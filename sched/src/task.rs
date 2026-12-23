@@ -368,6 +368,10 @@ pub struct Task {
     /// non-SIGCHLD child is a "clone child" that only `__WCLONE`/`__WALL`
     /// waits see.
     pub exit_signal:  u8,
+    /// Which program the process runs: a new number at every execve, the parent's after a fork (Linux `self_exec_id`).
+    pub exec_id:      u32,
+    /// The parent's `exec_id` when it made this process: `exit_signal` was meant for that program, another one gets SIGCHLD.
+    pub parent_exec_id: u32,
     /// sched_setaffinity(2) mask, CPU i = bit i; 0 = every CPU (never set).
     /// Stored and reported only: placement does not consult it yet.
     pub affinity:     u64,
@@ -692,7 +696,7 @@ pub struct Task {
     /// stack and dropped the Task, so wait4/SIGCHLD never precede the release.
     pub notice_deferred: bool,
     /// The parent notice built by `exit` for the deferred report (parent, status, uid, exit signal).
-    pub deferred_notice: Option<(Pid, crate::ExitStatus, u32, u8)>,
+    pub deferred_notice: Option<crate::ExitNotice>,
     /// L5.12: this group leader exited (`pthread_exit`) while other threads
     /// were still alive. It stays a Zombie in the run queue, so the
     /// process-level state it carries (pid == tgid, reply port, creds,
@@ -923,6 +927,8 @@ impl Task {
             c_maxrss_kb: 0,
             hwm_pages: 0,
             exit_signal: 17, // SIGCHLD
+            exec_id: 0,
+            parent_exec_id: 0,
             affinity: 0,
             pdeath_signal: 0,
             fs_id: 0,
@@ -1322,7 +1328,7 @@ impl Task {
         core::ptr::write_volatile(mm_released_ptr, false);
         let notice_deferred_ptr = (dest as usize + core::mem::offset_of!(Task, notice_deferred)) as *mut bool;
         core::ptr::write_volatile(notice_deferred_ptr, false);
-        let deferred_notice_ptr = (dest as usize + core::mem::offset_of!(Task, deferred_notice)) as *mut Option<(Pid, crate::ExitStatus, u32, u8)>;
+        let deferred_notice_ptr = (dest as usize + core::mem::offset_of!(Task, deferred_notice)) as *mut Option<crate::ExitNotice>;
         core::ptr::write(deferred_notice_ptr, None);
         let forced_exit_ptr = (dest as usize + core::mem::offset_of!(Task, forced_exit)) as *mut u32;
         core::ptr::write_volatile(forced_exit_ptr, 0);
@@ -1381,6 +1387,8 @@ impl Task {
             c_maxrss_kb: 0,
             hwm_pages: 0,
             exit_signal: 17, // SIGCHLD
+            exec_id: 0,
+            parent_exec_id: 0,
             affinity: 0,
             pdeath_signal: 0,
             fs_id: 0,

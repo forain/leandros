@@ -36,7 +36,7 @@ fn is_victim(pid: Pid) -> bool {
     VICTIMS.iter().any(|v| v.load(Ordering::Relaxed) == pid as u32)
 }
 
-struct Pick { pid: Pid, score: i64, anon: usize, file: usize, shmem: usize, tables: usize, adj: i32, vm: usize }
+struct Pick { pid: Pid, start: u64, score: i64, anon: usize, file: usize, shmem: usize, tables: usize, adj: i32, vm: usize }
 
 /// Process groups whose kill is held by a nofail scope that cannot end before memory comes: those with a task that waits in a
 /// scope with its pool empty, and the caller's own group when it is inside a scope. Killing one frees nothing now. A group whose
@@ -69,10 +69,10 @@ fn pick() -> Option<Pick> {
         if n == 0 { break; }
         for &pid in &buf[..n] {
             if is_victim(pid) || held[..nheld].contains(&pid) { continue; }
-            let adj = {
+            let (adj, start) = {
                 let rq = crate::RUN_QUEUE.lock();
                 match rq.find_pid(pid) {
-                    Some(t) if !t.kthread && t.state != crate::task::TaskState::Zombie => t.oom_score_adj,
+                    Some(t) if !t.kthread && t.state != crate::task::TaskState::Zombie => (t.oom_score_adj, t.start_ns),
                     _ => continue,
                 }
             };
@@ -83,7 +83,7 @@ fn pick() -> Option<Pick> {
             let tables = crate::proc_page_tables(pid);
             let score = (c.rss_anon + c.rss_file + c.rss_shmem + c.lists + tables) as i64 + kstack + adj as i64 * total / 1000;
             if best.as_ref().map_or(true, |b| score > b.score) {
-                best = Some(Pick { pid, score, anon: c.rss_anon, file: c.rss_file, shmem: c.rss_shmem, tables, adj, vm: c.size });
+                best = Some(Pick { pid, start, score, anon: c.rss_anon, file: c.rss_file, shmem: c.rss_shmem, tables, adj, vm: c.size });
             }
         }
         from = buf[n - 1] + 1;
@@ -121,7 +121,12 @@ fn kill(v: &Pick) {
     PENDING_NS.store(unsafe { crate::arch_monotonic_ns() }, Ordering::Relaxed);
     PROG_FREE.store(mm::buddy::free_pages(), Ordering::Relaxed);
     PROG_NS.store(unsafe { crate::arch_monotonic_ns() }, Ordering::Relaxed);
-    crate::deliver_signal_process(v.pid, 9, crate::task::SigInfo::KERNEL);
+    if crate::deliver_signal_to(v.pid, v.start, 9, crate::task::SigInfo::KERNEL) != 0 {
+        // It ended by itself; its number may already be another process's, which is no victim and gives no memory back.
+        let p = v.pid as u32;
+        let _ = VICTIMS[slot].compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed);
+        let _ = PENDING.compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 /// Free pages when the victim last made progress, and when that was (its teardown returns frames gradually).

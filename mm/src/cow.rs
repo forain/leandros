@@ -161,7 +161,7 @@ pub fn clone_as(src: &mut AddressSpace, new_page_table_root: usize) -> Option<Ad
 
 /// Clone up to `budget_pages` more pages. `Ok(true)` = done, `Ok(false)` = budget
 /// spent (the caller may drop the AS lock, then call again with the lock
-/// re-taken and `lock_epoch` unchanged), `Err(Shape)` = `src.regions` changed shape,
+/// re-taken and `shape` unchanged; pages may have come and gone, see `sched::aswalk` for what that takes), `Err(Shape)` = `src.regions` changed shape,
 /// `Err(Oom)` = no frame for a pinned page's copy (the caller fails the fork).
 ///
 /// `COW_LOCK` is taken per step: it guards the per-frame inc+downgrade
@@ -452,6 +452,12 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 // The child's table slot first (its chunk may need memory):
                 // nothing is referenced or copied yet when this fails.
                 if !dst_region.lazy_pages.try_prepare(i, i + 1) { return Err(CloneErr::Oom); }
+                // Written, or written back, since the child's bitmap was copied (between two steps).
+                let wr = region.is_written(i);
+                if wr != dst_region.is_written(i) {
+                    dst_region.set_written(i, wr);
+                    if wr && !dst_region.is_written(i) { return Err(CloneErr::Oom); }
+                }
                 if !is_shared {
                     // DMA-pinned private page: the parent keeps the frame and
                     // its mapping untouched; the child gets an eager copy.
