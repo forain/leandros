@@ -13,8 +13,8 @@ use super::*;
 /// Linux `signal_pending()`: a deliverable signal, the exit of the thread group, or a group stop. A thread inside
 /// [`must_finish`] is neither reaped nor stopped in place, so every wait and loop here has to end on all three.
 #[inline(always)] pub fn signal_pending() -> bool { sched::signal::has_deliverable_signal() || sched::signal::stop_or_exit_pending() }
-/// Linux `fatal_signal_pending()`: SIGKILL or the exit of the thread group.
-#[inline(always)] pub fn fatal_signal_pending() -> bool { sched::signal::fatal_signal_pending() }
+/// Linux `fatal_signal_pending()`: SIGKILL or the exit of the thread group. No lock while the thread has no signal work.
+#[inline(always)] pub fn fatal_signal_pending() -> bool { sched::signal::fatal_signal_pending_fast() }
 /// Root on the host (CAP_SYS_ADMIN outside any user namespace): /dev/kvm itself is open to every user.
 #[inline(always)] pub fn host_admin() -> bool { sched::caps::host_capable(21) }
 /// Begin / end a section that must run to its end: a kill of the group waits for it instead of throwing the kernel stack

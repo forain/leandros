@@ -29,10 +29,20 @@ impl VgicCell for VmVgic<'_> {
 /// Guest memory as the ITS sees it (command queue, LPI property table): the memslot's host mapping,
 /// read from the calling vCPU/VMM thread, which runs in the VMM's address space. An access can fault and sleep.
 /// It fails when the process is dying, so that a kill does not wait for the end of a large table.
-pub(super) struct VmMem<'a>(pub &'a Vm, pub Option<&'a Vcpu>);
+pub(super) struct VmMem<'a>(&'a Vm, Option<&'a Vcpu>, u32);
+impl<'a> VmMem<'a> {
+    pub(super) fn new(vm: &'a Vm, v: Option<&'a Vcpu>) -> Self { VmMem(vm, v, 0) }
+    /// Before every access: the tables can have millions of entries. The look for a kill may take the run queue lock (always
+    /// for a thread with KVM_SET_SIGNAL_MASK), so only one access in 64 has it.
+    fn may_go_on(&mut self) -> bool {
+        kenv::preempt_check();
+        self.2 = self.2.wrapping_add(1);
+        self.2 % 64 != 1 || !kenv::fatal_signal_pending()
+    }
+}
 impl ::kvm::vgic::its::GuestMem for VmMem<'_> {
     fn read(&mut self, mut gpa: u64, buf: &mut [u8]) -> bool {
-        if !may_go_on() { return false; }
+        if !self.may_go_on() { return false; }
         let mut done = 0;
         while done < buf.len() {
             let n = (4096 - (gpa as usize & 0xfff)).min(buf.len() - done);
@@ -44,7 +54,7 @@ impl ::kvm::vgic::its::GuestMem for VmMem<'_> {
         true
     }
     fn write(&mut self, mut gpa: u64, buf: &[u8]) -> bool {
-        if !may_go_on() { return false; }
+        if !self.may_go_on() { return false; }
         let mut done = 0;
         while done < buf.len() {
             let n = (4096 - (gpa as usize & 0xfff)).min(buf.len() - done);
@@ -58,9 +68,6 @@ impl ::kvm::vgic::its::GuestMem for VmMem<'_> {
         true
     }
 }
-
-/// Before every guest memory access: the tables can have millions of entries.
-fn may_go_on() -> bool { kenv::preempt_check(); !kenv::fatal_signal_pending() }
 
 /// KVM_DEV_TYPE_ARM_VGIC_ITS: its state lives in the vGIC (`Vgic::its`).
 pub struct ItsDev { vm: Arc<Vm> }
@@ -83,7 +90,7 @@ impl DeviceOps for ItsDev {
         // A register read changes nothing and needs no ITS lock (Linux reads GITS_CREADR without one too).
         let _its = if op == AttrOp::Set { Some(self.vm.arch.its_lock.lock_killable().ok_or(EINTR)?) } else { None };
         let mut cell = VmVgic::new(&self.vm).ok_or(ENODEV)?;
-        let mut mem = VmMem(&self.vm, None);
+        let mut mem = VmMem::new(&self.vm, None);
         let r = cell.its_attr_access(a.group, a.attr, &mut val, op == AttrOp::Set, &mut mem);
         if op == AttrOp::Set {
             kick::kick_mask(&self.vm, cell.finish());
@@ -122,7 +129,7 @@ impl Dev {
         let _its = self.vm.arch.its_lock.lock_killable().ok_or(EINTR)?;
         let mut cell = VmVgic::new(&self.vm).ok_or(ENODEV)?;
         cell.with(|g| g.attr_has(GRP_CTRL, CTRL_SAVE_PENDING_TABLES).and_then(|()| if g.inited { Ok(()) } else { Err(16) }))?;
-        cell.save_pending_tables(&mut VmMem(&self.vm, None))
+        cell.save_pending_tables(&mut VmMem::new(&self.vm, None))
     }
 
     /// GRP_CPU_SYSREGS (GICv3) / GRP_CPU_REGS (GICv2): the guest's CPU interface lives in the vCPU's
@@ -189,7 +196,7 @@ impl DeviceOps for Dev {
         if sync {
             let _its = self.vm.arch.its_lock.lock_killable().ok_or(EINTR)?;
             let mut cell = VmVgic::new(&self.vm).ok_or(ENODEV)?;
-            cell.lpi_pending_sync(&mut VmMem(&self.vm, None));
+            cell.lpi_pending_sync(&mut VmMem::new(&self.vm, None));
             kick::kick_mask(&self.vm, cell.finish());
         }
         if op == AttrOp::Get && sz != 0 {
