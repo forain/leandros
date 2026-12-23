@@ -3,11 +3,12 @@
 //! Aligned read/write round trip, misaligned EINVAL (offset, length, buffer), hole reads as zeros,
 //! write into a hole, short read at EOF, O_APPEND, buffered/direct coherency both ways, direct write
 //! then mmap read, a PROT_READ buffer is EFAULT, concurrent fork + direct read of a buffer both
-//! processes touch, a large (zero-copy size) direct read, statx STATX_DIOALIGN.
+//! processes touch, a truncate racing direct reads, a large (zero-copy size) direct read, statx STATX_DIOALIGN.
 
 use leandros_libc::*;
 use leandros_libc::syscall::{syscall3, syscall4, syscall5};
 use crate::churn::{out, out_dec, path};
+use crate::odreuse::{extents, shared_blocks};
 
 #[cfg(target_arch = "aarch64")]
 mod nr { pub const PREAD: usize = 67; pub const PWRITE: usize = 68; pub const MPROTECT: usize = 226; pub const STATX: usize = 291; pub const FSYNC: usize = 82; pub const FTRUNC: usize = 46; pub const FCNTL: usize = 25; }
@@ -247,6 +248,8 @@ pub unsafe fn odirect(dir: &[u8]) -> i32 {
     // 11d. truncate / reuse racing a direct read never exposes another file's data: X holds
     // pattern 1; a child truncates X, writes pattern-2 data to Z (reusing the freed blocks), and
     // regrows X with pattern 1. A direct read of X may see pattern 1, zeros or a short read: never 2.
+    // Only a verdict if Z got blocks X had in the same round, which the forward-moving log prevents unless the volume is
+    // nearly full: `f2fstest odreuse` (suite f2fsdio) is the test that can fail for truncate, punch and zero range.
     {
         let mut xb = [0u8; 256]; let xp = path(&mut xb, dir, b"odx", None);
         let mut zb = [0u8; 256]; let zp = path(&mut zb, dir, b"odz", None);
@@ -256,14 +259,19 @@ pub unsafe fn odirect(dir: &[u8]) -> i32 {
         let xd = open(xp, O_RDWR | O_DIRECT, 0);
         fill(w, xs, 1);
         write(xfd, w, xs); fsync(xfd);
+        let reused = mmap(core::ptr::null_mut(), P, 3, 0x21, -1, 0) as *mut u64; // shared with the child
+        if reused as isize == -1 { out(b"FAIL odirect mmap\n"); return 1; }
         let pid = fork();
         if pid == 0 {
             let cw = abuf(xs); fill(cw, xs, 1);
             let zw = abuf(xs); fill(zw, xs, 2);
             for _ in 0..200 {
+                let x = extents(xfd, 0);
                 syscall3(nr::FTRUNC, xfd as usize, 0, 0);
                 let zfd = open(zp, O_CREAT | O_RDWR | O_TRUNC, 0o644);
-                write(zfd, zw, xs); fsync(zfd); close(zfd);
+                write(zfd, zw, xs); fsync(zfd);
+                if let (Some(x), Some(z)) = (&x, &extents(zfd, 0)) { *reused += shared_blocks(x, z); }
+                close(zfd);
                 lseek(xfd, 0, 0); write(xfd, cw, xs);
             }
             exit(0);
@@ -283,6 +291,9 @@ pub unsafe fn odirect(dir: &[u8]) -> i32 {
         let mut st = 0i32;
         wait4(pid, &mut st, 0, core::ptr::null_mut());
         if bad { ok &= fail(b"foreign data after truncate race", 0); }
+        else if *reused == 0 { out(b"NO VERDICT odirect truncate race: no freed block was used again on this volume\n"); }
+        else { out(b"odirect truncate race: "); out_dec(*reused); out(b" blocks reused\n"); }
+        munmap(reused as *mut u8, P);
         close(xfd); close(xd); unlink(xp); unlink(zp);
     }
 

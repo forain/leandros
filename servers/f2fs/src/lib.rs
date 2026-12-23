@@ -1858,6 +1858,10 @@ struct MountState {
     /// The allocator ran out of space this run while protected blocks
     /// existed: `with_mount` runs a checkpoint and retries the request.
     space_short:  bool,
+    /// The inode this run needs free of direct reads (`dio_quiesce`).
+    dio_ino:      Option<u32>,
+    /// The wait for them was given up: `dio_quiesce` answers false.
+    dio_refused:  bool,
     /// Atomic checkpoints, roll-forward fsync, node-id reuse (lane f2fsync).
     dur:          durable::Durable,
     /// The magazine slot the current run's open took (applied only when the run is kept: `mag_post`).
@@ -2786,8 +2790,14 @@ fn with_mount_st<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Optio
     let mut rounds = 0u32;
     let mut space_cps = 0u32;
     let mut pressure_cps = 0u32;
+    // Once a run wanted a file free of direct reads, new ones stay out until the request is done, so every later run
+    // (also one that is not undone any more) finds the file idle.
+    let mut gate: Option<DioGate> = None;
+    let mut dio_refused = false;
     loop {
         let ms = mounts.iter_mut().flatten().find(|m| m.port == port)?;
+        ms.dio_ino = None;
+        ms.dio_refused = dio_refused;
         if !noio || rounds >= NOIO_MAX_ROUNDS {
             if noio {
                 NOIO_GAVE_UP.fetch_add(1, atomic::Ordering::Relaxed);
@@ -2802,6 +2812,23 @@ fn with_mount_st<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Optio
         ms.space_short = false;
         ms.cache.cp_wanted = false;
         let r = tracked(ms, &mut f);
+        if ms.cache.poisoned() {
+            if let Some(ino) = ms.dio_ino {
+                if gate.is_none() { gate = DioGate::new(port, ino); }
+                // Once the wait was given up, the run's misses are fetched as usual, until it can answer the error.
+                if !dio_refused && dio_busy(port, ino) {
+                    // Direct reads of the file are in flight: let them end, then run the request again.
+                    ms.cache.cp_wanted = false;
+                    ms.space_short = false;
+                    drop(r);
+                    let _ = probe_end(ms, &snap);
+                    drop(mounts);
+                    dio_refused = !dio_drain(port, ino);
+                    mounts = lock_mounts();
+                    continue;
+                }
+            }
+        }
         let bad = run_verdict(ms);
         if ms.cache.cp_wanted && pressure_cps >= 2 {
             // Two checkpoints did not free the cache: the request alone pins
@@ -2959,30 +2986,170 @@ fn gen_slot(port: u32, ino: u32) -> &'static atomic::AtomicU32 {
     &DATA_GEN[h as usize % GEN_SLOTS]
 }
 
-/// The data (or block map) of `ino` changed: redo any lock-free read in
-/// flight. Called with the mount-table lock held. (The kernel page cache is
-/// updated, not invalidated, by the request itself once it completes: see
-/// "Page cache glue".)
-/// Unlocked O_DIRECT reads in flight per hashed inode (as `DATA_GEN`): Linux `inode_dio_wait`.
-/// Incremented under the mount lock when the plan is made, decremented after the DMA ends; the
-/// DMA path takes no mount lock, so truncate/free (under it) may wait for it to drain and no
-/// other file's data can ever land in a user buffer that is still being filled.
-static DIO_INFLIGHT: [atomic::AtomicU32; GEN_SLOTS] = [const { atomic::AtomicU32::new(0) }; GEN_SLOTS];
+/// Direct reads of one inode in flight, and the requests that keep new ones out: Linux `inode_dio_wait`.
+///
+/// An unlocked O_DIRECT read lets the device write into the user's pages with no lock held. A generation mismatch
+/// afterwards is too late: another thread may already have looked at the buffer. So no block may get a new owner
+/// while a transfer planned on it is in flight:
+///  * truncate, `PUNCH_HOLE` and `ZERO_RANGE` call `dio_quiesce` before they free anything. While a transfer is in
+///    flight the run is doomed, and `with_mount` waits with the lock dropped and new transfers of the file kept out
+///    (`DioGate`);
+///  * the inode's last reference: a transfer in flight holds the inode like an open descriptor (`open_for_free`,
+///    `reclaim_orphan`), so its blocks stay until `reap_orphans` finds it idle.
+/// Nothing else takes a block away from a live file: writes stay in place and there is no migrating cleaner.
+///
+/// Only the device command itself is counted (`DioHold`). Pinning the buffer, allocating the bounce buffer and
+/// copying out of it can fault on memory backed by another filesystem, for as long as that one likes, and happen
+/// outside. So the driver's request timeout bounds a count, but for a command that never completed: the device may
+/// still write into the pinned pages, and its count stays (`hung`) until the controller was stopped, like the pins.
+struct DioEnt { port: u32, ino: u32, reads: u32, hung: u32, gates: u32 }
+const DIO_BUCKETS: usize = 64;
+/// Entries exist only while one of their counters is not zero. Leaf locks; counts and gates are raised under the
+/// mount lock, a count is dropped without it.
+static DIO_TAB: [Mutex<alloc::vec::Vec<DioEnt>>; DIO_BUCKETS] = [const { Mutex::new(alloc::vec::Vec::new()) }; DIO_BUCKETS];
+/// Timed-out transfers: (device, its `dma_epoch` at submission, port, inode).
+static DIO_PARKED: Mutex<alloc::vec::Vec<(usize, u64, u32, u32)>> = Mutex::new(alloc::vec::Vec::new());
+static DIO_PARKED_N: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+/// How long a request waits for the reset of a controller that lost a transfer.
+const DIO_HUNG_WAIT_NS: u64 = 10_000_000_000;
 
-fn dio_inflight_slot(port: u32, ino: u32) -> &'static atomic::AtomicU32 {
-    let h = ((port as u64) << 32 | ino as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54;
-    &DIO_INFLIGHT[h as usize % GEN_SLOTS]
+fn dio_bucket(port: u32, ino: u32) -> &'static Mutex<alloc::vec::Vec<DioEnt>> {
+    let h = ((port as u64) << 32 | ino as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    &DIO_TAB[h as usize % DIO_BUCKETS]
 }
 
-/// Wait (bounded: a stuck device must not wedge the mount) until no unlocked direct read of
-/// `ino` is in flight. Called before blocks are freed.
-fn dio_wait(port: u32, ino: u32) {
-    let c = dio_inflight_slot(port, ino);
-    let mut n = 0u64;
-    while c.load(atomic::Ordering::Acquire) != 0 && n < 200_000_000 { core::hint::spin_loop(); n += 1; }
+/// Change the counters of an inode; its entry is made on demand. False = no memory for one, nothing changed.
+fn dio_change(port: u32, ino: u32, f: impl FnOnce(&mut DioEnt)) -> bool {
+    let mut t = dio_bucket(port, ino).lock();
+    let i = match t.iter().position(|e| e.port == port && e.ino == ino) {
+        Some(i) => i,
+        None => {
+            if t.try_reserve(1).is_err() { return false; }
+            t.push(DioEnt { port, ino, reads: 0, hung: 0, gates: 0 });
+            t.len() - 1
+        }
+    };
+    f(&mut t[i]);
+    if t[i].reads == 0 && t[i].hung == 0 && t[i].gates == 0 { t.swap_remove(i); }
+    true
 }
 
-/// Zero `len` bytes of user memory at `dst` (a direct read that cannot return what it fetched).
+/// (transfers in flight, timed-out transfers the device may still finish, gates) of an inode.
+fn dio_state(port: u32, ino: u32) -> (u32, u32, u32) {
+    if DIO_PARKED_N.load(atomic::Ordering::Acquire) != 0 { dio_reap_parked(); }
+    let t = dio_bucket(port, ino).lock();
+    t.iter().find(|e| e.port == port && e.ino == ino).map_or((0, 0, 0), |e| (e.reads, e.hung, e.gates))
+}
+
+/// A direct read may still be filling a buffer from blocks of `ino`.
+fn dio_busy(port: u32, ino: u32) -> bool { let (r, h, _) = dio_state(port, ino); r != 0 || h != 0 }
+
+/// A truncate or punch of `ino` waits or runs.
+fn dio_gated(port: u32, ino: u32) -> bool { dio_state(port, ino).2 != 0 }
+
+/// Drop the counts of timed-out transfers whose controller has been stopped since.
+fn dio_reap_parked() {
+    let mut p = DIO_PARKED.lock();
+    let mut i = 0;
+    while i < p.len() {
+        let (dev, epoch, port, ino) = p[i];
+        if virtio_blk::dma_epoch(dev) > epoch {
+            p.swap_remove(i);
+            dio_change(port, ino, |e| e.hung -= 1);
+        } else { i += 1; }
+    }
+    DIO_PARKED_N.store(p.len(), atomic::Ordering::Release);
+}
+
+/// One transfer in flight. Others wait for it, so a group kill must not reap the task in between.
+struct DioHold { port: u32, ino: u32 }
+impl DioHold {
+    /// Under the mount lock, with the block map known to be current and no gate up. None = no memory.
+    fn new(port: u32, ino: u32) -> Option<Self> {
+        if !dio_change(port, ino, |e| e.reads += 1) { return None; }
+        sched::ksync::must_finish_begin();
+        Some(DioHold { port, ino })
+    }
+    /// For blocks planned at generation `gen`: None = the plan may be stale (or no memory), plan again.
+    fn renew(port: u32, ino: u32, gen: u32) -> Option<Self> {
+        let mounts = lock_mounts();
+        if !mounts.iter().flatten().any(|m| m.port == port) { return None; }
+        if dio_gated(port, ino) || gen_slot(port, ino).load(atomic::Ordering::Acquire) != gen { return None; }
+        Self::new(port, ino)
+    }
+    /// The command timed out: the device may still write until it was stopped after `epoch`.
+    fn park(self, dev: usize, epoch: u64) {
+        dio_change(self.port, self.ino, |e| e.hung += 1);
+        let mut p = DIO_PARKED.lock();
+        // No memory: the count stays for good, and truncate of this file keeps failing. Safe.
+        if p.try_reserve(1).is_ok() { p.push((dev, epoch, self.port, self.ino)); }
+        DIO_PARKED_N.store(p.len(), atomic::Ordering::Release);
+    }
+}
+impl Drop for DioHold {
+    fn drop(&mut self) {
+        dio_change(self.port, self.ino, |e| e.reads -= 1);
+        sched::ksync::must_finish_end();
+    }
+}
+
+/// Keeps new transfers of an inode out (taken under the mount lock).
+struct DioGate { port: u32, ino: u32 }
+impl DioGate {
+    fn new(port: u32, ino: u32) -> Option<Self> {
+        if !dio_change(port, ino, |e| e.gates += 1) { return None; }
+        sched::ksync::must_finish_begin();
+        Some(DioGate { port, ino })
+    }
+}
+impl Drop for DioGate {
+    fn drop(&mut self) {
+        dio_change(self.port, self.ino, |e| e.gates -= 1);
+        sched::ksync::must_finish_end();
+    }
+}
+
+/// Wait, with no lock held, until no transfer of `ino` is in flight. False = given up: this task is being killed,
+/// or a controller that lost a transfer was not reset in time.
+fn dio_drain(port: u32, ino: u32) -> bool {
+    let mut n = 0u32;
+    let mut hung_since = 0u64;
+    loop {
+        let (reads, hung, _) = dio_state(port, ino);
+        if reads == 0 && hung == 0 { return true; }
+        if reads == 0 {
+            let now = sched::monotonic_ns();
+            if hung_since == 0 { hung_since = now.max(1); }
+            if now.saturating_sub(hung_since) > DIO_HUNG_WAIT_NS {
+                dbg_str("[F2FS] a timed-out direct read may still be running: truncate/punch refused\n");
+                return false;
+            }
+        }
+        n += 1;
+        if n % 128 == 0 && sched::signal::fatal_signal_pending() { return false; }
+        nap(100_000);
+    }
+}
+
+/// Before a request frees data blocks of the live inode `ino`: true = no transfer is in flight and none starts
+/// before the request ends (or this run is doomed anyway). False = the wait was given up, or this context cannot
+/// wait long (reads under the lock, see `with_mount`): the caller must fail without freeing.
+fn dio_quiesce(ms: &mut MountState, ino: u32) -> bool {
+    ms.dio_ino = Some(ino);
+    if !dio_busy(ms.port, ino) { return true; }
+    if ms.dio_refused { return false; }
+    ms.cache.doom();
+    if ms.cache.poisoned() { return true; }
+    // A transfer in flight needs no lock held here to end.
+    let end = sched::monotonic_ns().saturating_add(2_000_000_000);
+    while dio_busy(ms.port, ino) {
+        if sched::monotonic_ns() >= end { dbg_str("[F2FS] a direct read did not end: truncate/punch refused\n"); return false; }
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// Zero `len` bytes of user memory at `dst`.
 fn zero_user(dst: *mut u8, len: usize) {
     static ZEROS: [u8; 4096] = [0; 4096];
     let mut o = 0;
@@ -2993,6 +3160,10 @@ fn zero_user(dst: *mut u8, len: usize) {
     }
 }
 
+/// The data (or block map) of `ino` changed: redo any lock-free read in
+/// flight. Called with the mount-table lock held. (The kernel page cache is
+/// updated, not invalidated, by the request itself once it completes: see
+/// "Page cache glue".)
 fn data_changed(ms: &MountState, ino: u32) {
     gen_slot(ms.port, ino).fetch_add(1, atomic::Ordering::AcqRel);
 }
@@ -3623,54 +3794,105 @@ fn reap_orphans() {
 const DIO_ZC_MIN: usize = 32 * 1024;
 const DIO_ZC_MAX: usize = 512 * 1024;
 
-/// Outcome of [`dio_read_run`]: `Hung` = a DMA timed out, the device may still write into the
-/// user buffer (pins parked), so the caller must fail with EIO and never retry or fall back.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DioRes { Ok, Err, Hung }
+/// Largest bounced device read, in blocks.
+const DIO_BOUNCE_BLKS: usize = 64;
 
-/// Read `nblk` device blocks at block `phys` into `dst` (user memory): pinned zero-copy DMA in
-/// chunks while the driver accepts it, the plain block read for the rest. The pages stay pinned for
-/// the whole DMA (a timed-out request keeps its pins forever: the device may still write into them).
-fn dio_read_run(dev: usize, phys: u64, dst: *mut u8, nblk: usize) -> DioRes {
-    let mut done = 0usize; // blocks
-    if nblk * BLOCK_SIZE >= DIO_ZC_MIN && (dst as usize) & (BLOCK_SIZE - 1) == 0 {
-        let mut pages = [0u64; DIO_ZC_MAX / BLOCK_SIZE];
-        while (nblk - done) * BLOCK_SIZE >= DIO_ZC_MIN {
-            let np = (nblk - done).min(DIO_ZC_MAX / BLOCK_SIZE);
-            let va = dst as usize + done * BLOCK_SIZE;
-            // The device writes into the pages: private, anonymous/tmpfs mappings only.
-            if !sched::pin_user_pages(va, true, &mut pages[..np]) { break; }
-            match virtio_blk::rw_pages(dev, false, phys + done as u64, &pages[..np]) {
-                virtio_blk::ZcRes::Done => { sched::unpin_user_pages(&pages[..np]); }
-                virtio_blk::ZcRes::NoZc => { sched::unpin_user_pages(&pages[..np]); break; }
-                virtio_blk::ZcRes::Failed => { sched::unpin_user_pages(&pages[..np]); return DioRes::Err; }
-                virtio_blk::ZcRes::Hung(epoch) => {
-                    // The controller may still DMA into these pages: keep them pinned until it
-                    // has been stopped (as the raw-disk path in vfs/block.rs).
-                    vfs_server::block::park_hung_pins(dev, epoch, &pages[..np]);
-                    return DioRes::Hung;
-                }
-            }
-            vfs_server::F2FS_DIO_ZC_BYTES.fetch_add((np * BLOCK_SIZE) as u64, atomic::Ordering::Relaxed);
-            done += np;
-        }
+/// Outcome of [`dio_transfer`]: `Retry` = plan again (the file changed, or a device error), `Fail` = the read
+/// ends with this errno.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DioRes { Ok, Retry, Fail(isize) }
+
+/// Make the bounce buffer `n` bytes long. The device overwrites every byte that is used, so it is not zeroed.
+fn bounce_size(b: &mut alloc::vec::Vec<u8>, n: usize) -> bool {
+    if b.len() < n {
+        b.clear();
+        if b.try_reserve_exact(n).is_err() { return false; }
+        // SAFETY: `u8`, within the capacity; only bytes a successful device read filled are looked at.
+        unsafe { b.set_len(n); }
     }
-    if done < nblk {
-        vfs_server::F2FS_DIO_BOUNCE_BYTES.fetch_add(((nblk - done) * BLOCK_SIZE) as u64, atomic::Ordering::Relaxed);
-        // Through a kernel buffer, 256 KiB at a time, then a fault-tolerant copy to the user pages:
-        // the driver's plain memcpy must not touch user memory (SMAP), and the cached-block copies
-        // (`copy_raw`) that precede this in the same request close the user-access window.
-        const CH: usize = 64;
-        let mut tmp: alloc::vec::Vec<u8> = alloc::vec![0u8; CH.min(nblk - done) * BLOCK_SIZE];
-        while done < nblk {
-            let n = CH.min(nblk - done);
-            if !virtio_blk::read_blocks(dev, phys + done as u64, &mut tmp[..n * BLOCK_SIZE]) { return DioRes::Err; }
-            if unsafe { sched::uaccess::copy_raw(dst.add(done * BLOCK_SIZE), tmp.as_ptr(), n * BLOCK_SIZE) } != 0 {
-                return DioRes::Err;
-            }
-            done += n;
+    true
+}
+
+/// Read the planned `runs` (block map of generation `gen`) of a direct read into user memory at `dst`: pinned
+/// zero-copy DMA in pieces while the driver accepts it, through `bounce` otherwise (the driver's plain memcpy must
+/// not touch user memory).
+///
+/// Each device command runs under a `DioHold`, and nothing else does: user memory is pinned before it and written
+/// after it. `hold` is the one a small read took with its plan (`bounce` then has room for all runs); a larger
+/// read takes one per piece, which fails once the file changed. So a waiting truncate waits for one piece only.
+fn dio_transfer(port: u32, dev: usize, ino: u32, gen: u32, runs: &[Run], dst: *mut u8,
+                bounce: &mut alloc::vec::Vec<u8>, hold: Option<DioHold>) -> DioRes {
+    let copy_out = |at: usize, src: &[u8]| unsafe { sched::uaccess::copy_raw(dst.add(at), src.as_ptr(), src.len()) } == 0;
+    let bounced = |n: usize| { vfs_server::F2FS_DIO_BOUNCE_BYTES.fetch_add(n as u64, atomic::Ordering::Relaxed); };
+    if let Some(hold) = hold {
+        let mut at = 0;
+        for r in runs {
+            let n = r.nblk * BLOCK_SIZE;
+            if !virtio_blk::read_blocks(dev, r.phys as u64, &mut bounce[at..at + n]) { return DioRes::Retry; }
+            at += n;
+        }
+        drop(hold);
+        bounced(at);
+        if gen_slot(port, ino).load(atomic::Ordering::Acquire) != gen { return DioRes::Retry; }
+        let mut at = 0;
+        for r in runs {
+            let n = r.nblk * BLOCK_SIZE;
+            if !copy_out(r.off, &bounce[at..at + n]) { return DioRes::Fail(-14); }
+            at += n;
         }
         return DioRes::Ok;
+    }
+    let mut zc = true;
+    for r in runs {
+        let mut done = 0usize; // blocks
+        while done < r.nblk {
+            let left = r.nblk - done;
+            let off = r.off + done * BLOCK_SIZE;
+            let phys = r.phys as u64 + done as u64;
+            let va = dst as usize + off;
+            if zc && left * BLOCK_SIZE >= DIO_ZC_MIN && va & (BLOCK_SIZE - 1) == 0 {
+                let np = left.min(DIO_ZC_MAX / BLOCK_SIZE);
+                let mut pages = [0u64; DIO_ZC_MAX / BLOCK_SIZE];
+                // The device writes into the pages: private, anonymous/tmpfs mappings only.
+                if sched::pin_user_pages(va, true, &mut pages[..np]) {
+                    let Some(hold) = DioHold::renew(port, ino, gen) else {
+                        sched::unpin_user_pages(&pages[..np]);
+                        return DioRes::Retry;
+                    };
+                    let res = virtio_blk::rw_pages(dev, false, phys, &pages[..np]);
+                    if let virtio_blk::ZcRes::Hung(epoch) = res {
+                        // The controller may still DMA into these pages from these blocks: both stay as they are
+                        // until it has been stopped (as the raw-disk path in vfs/block.rs). No retry, no fallback.
+                        vfs_server::block::park_hung_pins(dev, epoch, &pages[..np]);
+                        hold.park(dev, epoch);
+                        return DioRes::Fail(-5);
+                    }
+                    drop(hold);
+                    sched::unpin_user_pages(&pages[..np]);
+                    match res {
+                        virtio_blk::ZcRes::Done => {
+                            vfs_server::F2FS_DIO_ZC_BYTES.fetch_add((np * BLOCK_SIZE) as u64, atomic::Ordering::Relaxed);
+                            done += np;
+                            continue;
+                        }
+                        virtio_blk::ZcRes::NoZc => {} // not on this device: bounce
+                        _ => return DioRes::Retry,
+                    }
+                }
+                zc = false;
+            }
+            let n = left.min(DIO_BOUNCE_BLKS);
+            if !bounce_size(bounce, n * BLOCK_SIZE) { return DioRes::Fail(-12); }
+            let buf = &mut bounce[..n * BLOCK_SIZE];
+            let Some(hold) = DioHold::renew(port, ino, gen) else { return DioRes::Retry };
+            let ok = virtio_blk::read_blocks(dev, phys, buf);
+            drop(hold);
+            if !ok { return DioRes::Retry; }
+            bounced(buf.len());
+            // The blocks were the file's own for the whole command, so this is its data, if perhaps not the newest.
+            if !copy_out(off, buf) { return DioRes::Fail(-14); }
+            done += n;
+        }
     }
     DioRes::Ok
 }
@@ -6527,7 +6749,6 @@ fn free_inode_data_and_nodes(ms: &mut MountState, ino: u32) {
 }
 
 fn free_inode_data_and_nodes_walk(ms: &mut MountState, ino: u32) {
-    dio_wait(ms.port, ino);
     data_changed(ms, ino);
     // The inode is going away: so do its cached pages.
     freed_pages(ms, ino);
@@ -6613,6 +6834,7 @@ fn free_inode_data_and_nodes_walk(ms: &mut MountState, ino: u32) {
 /// stack copy, and a node with nothing live left is itself freed and unlinked
 /// from its parent. NAT entries for freed nids are deliberately left stale: nid
 /// reuse is unsafe without a free list, exactly as in the unlink path.
+/// The caller has called `dio_quiesce`.
 fn truncate_to(ms: &mut MountState, ino: u32, new_len: u64) {
     ms.cache.collect_all = true;
     truncate_to_walk(ms, ino, new_len);
@@ -6660,7 +6882,6 @@ fn free_block_range(ms: &mut MountState, ino: u32, iblk: &mut [u8; BLOCK_SIZE], 
 }
 
 fn truncate_to_walk(ms: &mut MountState, ino: u32, new_len: u64) {
-    dio_wait(ms.port, ino);
     data_changed(ms, ino);
     let iblkaddr = nat_lookup(ms, ino);
     if iblkaddr == 0 { return; }
@@ -6863,18 +7084,17 @@ fn read_file_data_planned(ms: &mut MountState, ino: u32, pos: u64, buf: *mut u8,
                 done += run * BLOCK_SIZE;
                 continue;
             }
-            let dst = unsafe {
-                core::slice::from_raw_parts_mut(buf.add(done), run * BLOCK_SIZE)
-            };
             if ms.cache.no_io() {
                 // No device I/O with the lock held (lane nostall): the run is
                 // this request's miss, fetched into the cache unlocked.
                 ms.cache.note_miss(phys as u64, run);
-                dst.fill(0);
+                zero_user(unsafe { buf.add(done) }, run * BLOCK_SIZE);
                 done += run * BLOCK_SIZE;
                 continue;
             }
-            if !data_read_fails(ms.dev) && io_read_blocks(IO_READ_DIRECT, ms.dev, phys as u64, dst) {
+            // The driver copies with plain stores: kernel buffers only (a direct read's is the user's).
+            if is_kernel_addr(buf as usize) && !data_read_fails(ms.dev) && io_read_blocks(IO_READ_DIRECT, ms.dev, phys as u64,
+                unsafe { core::slice::from_raw_parts_mut(buf.add(done), run * BLOCK_SIZE) }) {
                 done += run * BLOCK_SIZE;
                 continue;
             }
@@ -6917,13 +7137,18 @@ fn read_unlocked(port: u32, dst: *mut u8, len: usize,
 }
 
 /// [`read_unlocked`]; with `zc` (O_DIRECT) a large page-aligned run is DMA'd straight into the
-/// caller's pinned pages when the device can ([`dio_read_run`]).
+/// caller's pinned pages when the device can ([`dio_transfer`]).
 fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
                     resolve: &dyn Fn(&MountState) -> Result<(u32, u64), isize>,
                     finish: Option<&dyn Fn(&mut MountState, u32, u64, usize) -> bool>, zc: bool) -> isize {
-    enum Plan { Done(isize), Io { n: usize, dev: usize, ino: u32, pos: u64, gen: u32 } }
+    enum Plan { Done(isize), Gated(u32), Io { n: usize, dev: usize, ino: u32, pos: u64, gen: u32 } }
     let mut runs: alloc::vec::Vec<Run> = alloc::vec::Vec::new();
-    for _ in 0..UNLOCKED_READ_TRIES {
+    let mut bounce: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    let mut tries = 0;
+    while tries < UNLOCKED_READ_TRIES {
+        // A small direct read is counted from its final plan to the end of its transfer; a larger one takes the
+        // count per piece, after it pinned the piece's pages.
+        let mut hold: Option<DioHold> = None;
         let plan = with_mount(port, |ms| {
             act_code(VFS_READ);
             runs.clear();
@@ -6941,30 +7166,44 @@ fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
                 if let Some(f) = finish { f(ms, ino, pos, n); }
                 return Plan::Done(n as isize);
             }
-            if zc { dio_inflight_slot(ms.port, ino).fetch_add(1, atomic::Ordering::AcqRel); }
+            if zc {
+                if dio_gated(port, ino) { return Plan::Gated(ino); }
+                if len < DIO_ZC_MIN && !ms.cache.poisoned() {
+                    // Everything that can block on something else than the device comes before the count.
+                    if !bounce_size(&mut bounce, runs.iter().map(|r| r.nblk).sum::<usize>() * BLOCK_SIZE) { return Plan::Done(-12); }
+                    hold = DioHold::new(port, ino);
+                    if hold.is_none() { return Plan::Done(-12); }
+                }
+            }
             Plan::Io { n, dev: ms.dev, ino, pos, gen }
         });
         let (n, dev, ino, pos, gen) = match plan {
             None => return -9, // EBADF — no mount on this port
             Some(Plan::Done(r)) => return r,
+            // A truncate or punch of this file is waiting or running: after it (Linux: the inode lock).
+            Some(Plan::Gated(ino)) => {
+                let mut n = 0u32;
+                while dio_gated(port, ino) {
+                    n += 1;
+                    if n % 128 == 0 && sched::signal::fatal_signal_pending() { return -4; } // EINTR
+                    nap(100_000);
+                }
+                continue;
+            }
             Some(Plan::Io { n, dev, ino, pos, gen }) => (n, dev, ino, pos, gen),
         };
-        let mut hung = false;
-        let ok = runs.iter().all(|r| if zc {
-                match dio_read_run(dev, r.phys as u64, unsafe { dst.add(r.off) }, r.nblk) {
-                    DioRes::Ok => true,
-                    DioRes::Err => false,
-                    DioRes::Hung => { hung = true; false }
-                }
-            } else { !data_read_fails(dev) && virtio_blk::read_blocks(dev, r.phys as u64,
-                unsafe { core::slice::from_raw_parts_mut(dst.add(r.off), r.nblk * BLOCK_SIZE) }) });
-        if zc { dio_inflight_slot(port, ino).fetch_sub(1, atomic::Ordering::AcqRel); }
-        // A timed-out DMA: the device may still write the user buffer. No retry, no cached fallback.
-        if hung { return -5; }
+        tries += 1;
+        let ok = if zc {
+            match dio_transfer(port, dev, ino, gen, &runs, dst, &mut bounce, hold) {
+                DioRes::Ok => true,
+                DioRes::Retry => false,
+                DioRes::Fail(e) => return e,
+            }
+        } else {
+            runs.iter().all(|r| !data_read_fails(dev) && virtio_blk::read_blocks(dev, r.phys as u64,
+                unsafe { core::slice::from_raw_parts_mut(dst.add(r.off), r.nblk * BLOCK_SIZE) }))
+        };
         let fresh = ok && gen_slot(port, ino).load(atomic::Ordering::Acquire) == gen;
-        // Bytes of a stale or failed direct read are already in the user buffer (another file's
-        // data if the blocks were reused): never leave them there.
-        if zc && !fresh { zero_user(dst, n); }
         if fresh {
             let Some(f) = finish else { return n as isize };
             // The position update and atime, if the file (and, for read(2),
@@ -7779,7 +8018,7 @@ fn of_ino(ms: &MountState, slot: usize) -> Option<(u32, bool)> {
 /// The fast open path will kill its open-cache entry here (lane f2fsfopen); today this is `ino_is_open`. Not for the
 /// error-map sweep, which only reads open state.
 fn open_for_free(ms: &MountState, ino: u32) -> bool {
-    ino_is_open(ms, ino)
+    ino_is_open(ms, ino) || dio_busy(ms.port, ino)
 }
 
 /// Reclaim must skip an inode that is open — see the unlink path. Cheap linear
@@ -7796,7 +8035,7 @@ fn ino_is_open(ms: &MountState, ino: u32) -> bool {
 fn reclaim_orphan(ms: &mut MountState, ino: u32, ignore_pins: bool) -> bool {
     let held = if ignore_pins { ms.open_files.iter().enumerate().any(|(s, f)| f.in_use && if f.parked { parked_ino(ms.port, s) == ino } else { f.inode == ino }) }
                else { open_for_free(ms, ino) };
-    if held { return false; }
+    if held || dio_busy(ms.port, ino) { return false; }
     let a = nat_lookup(ms, ino);
     if a == 0 { return true; }
     // NAT(ino) may name a block that is no longer this inode: after the inode
@@ -8116,6 +8355,8 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
     let end = match offset.checked_add(len) { Some(e) if e <= i64::MAX as u64 => e, _ => return err_reply(-27) };
     let bs = BLOCK_SIZE as u64;
     let key = page_cache_key(ms.port, ino);
+    // Whole blocks of the range are freed: no direct read may still be filling a buffer from them.
+    if mode & (PUNCH_HOLE | ZERO_RANGE) != 0 && (offset + bs - 1) / bs < end / bs && !dio_quiesce(ms, ino) { return err_reply(-5); }
     data_changed(ms, ino);
     let iblkaddr = nat_lookup(ms, ino);
     if iblkaddr == 0 { return err_reply(-9); }
@@ -9200,6 +9441,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).prot_pending).write(alloc::collections::BTreeMap::new());
         core::ptr::addr_of_mut!((*p).prot_inflight).write(alloc::collections::BTreeMap::new());
         core::ptr::addr_of_mut!((*p).space_short).write(false);
+        core::ptr::addr_of_mut!((*p).dio_ino).write(None);
+        core::ptr::addr_of_mut!((*p).dio_refused).write(false);
         core::ptr::addr_of_mut!((*p).dur).write(durable::Durable::new(cp.ver, cp.active_pack));
         core::ptr::addr_of_mut!((*p).open_files).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*p).open_paths).write(alloc::vec::Vec::new());

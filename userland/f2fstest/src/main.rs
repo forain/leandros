@@ -19,6 +19,7 @@ mod fsbench;
 mod fsx;
 mod fsyncsub;
 mod odirect;
+mod odreuse;
 mod ogen;
 mod mag;
 mod stress;
@@ -108,6 +109,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             b"rerrmount" if argc >= 6 => return rerr::mounts(dir, arg(argv, 3), arg(argv, 4), arg(argv, 5)),
             b"rerrcheck" => return rerr::check(dir),
             b"odirect" => return odirect::odirect(dir),
+            b"odreuse" if argc >= 4 => return odreuse::odreuse(dir, arg(argv, 3)),
+            b"renamedir" => return odreuse::renamedir(dir),
             b"ogen" => return ogen::ogen(dir),
             b"pingen" => return ogen::pingen(dir),
             b"mag" | b"magspin" => {
