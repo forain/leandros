@@ -4924,6 +4924,8 @@ pub mod poll_class {
     pub const CHRDEV: u32 = 33;
     /// A thread that waits in semop, msgsnd or msgrcv, indexed by its tid.
     pub const SYSVIPC: u32 = 34;
+    /// A context of Linux AIO, indexed by its number: an event came, or the context is gone.
+    pub const AIO: u32 = 40;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a

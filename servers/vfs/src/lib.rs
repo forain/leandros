@@ -2105,6 +2105,8 @@ impl FileRef {
     /// It is a file (of a mounted volume, tmpfs, the initrd, a sysfs block node): the kinds that get a reference.
     #[inline]
     pub fn is_file(&self) -> bool { self.e.map_or(false, |e| is_file(&e.kind)) }
+    /// A block device's node.
+    pub fn is_block_dev(&self) -> bool { self.e.map_or(false, |e| matches!(e.kind, VnodeKind::BlockDev { .. })) }
     /// The number was not open (or is no number of this table) at the lookup.
     #[inline]
     pub fn is_none(&self) -> bool { self.e.is_none() }
@@ -4275,7 +4277,7 @@ fn proc_dir_on_synth(dir: &[u8]) -> bool { dir == b"/proc" || proc_synth_owned(d
 enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Ipc(usize), Uts(bool), Gen, Fixed(&'static [u8]) }
 impl SysK {
     /// Has a store; the others are 0444 and refuse to be opened for writing.
-    fn writable(&self) -> bool { !matches!(self, SysK::Uts(_) | SysK::Gen | SysK::Fixed(_)) }
+    fn writable(&self) -> bool { !matches!(self, SysK::Uts(_) | SysK::Gen | SysK::Fixed(_) | SysK::Inot(inotify::AIO_NOW)) }
 }
 /// Files of `SysK::Gen`, below /proc/.
 const PROC_SYS_GEN: [&str; 5] = ["sys/fs/nr_open", "sys/fs/file-max", "sys/fs/file-nr", "sys/kernel/random/boot_id", "sys/kernel/random/uuid"];
@@ -4325,6 +4327,9 @@ pub fn proc_sys_files() -> alloc::vec::Vec<(alloc::string::String, bool)> {
     }
     for (n, _) in xattr::PROTECTED_NAMES { v.push(alloc::format!("sys/fs/{}", n)); }
     v.push(alloc::string::String::from("sys/fs/epoll/max_user_watches"));
+    if AIO_ON.load(core::sync::atomic::Ordering::Relaxed) {
+        for f in ["sys/fs/aio-max-nr", "sys/fs/aio-nr"] { v.push(alloc::string::String::from(f)); }
+    }
     for c in sched::ns::NETCTL.iter() { if !c.path.is_empty() { v.push(alloc::format!("sys/net/{}", c.path)); } }
     for f in ["sys/kernel/hostname", "sys/kernel/domainname"].iter().chain(PROC_SYS_GEN.iter()) { v.push(alloc::string::String::from(*f)); }
     // The fixed ones; a RAMFS entry of a file made above is its old placeholder.
@@ -5215,6 +5220,16 @@ pub fn eventfd_fence_meta(pid: u32, fd: usize) -> Option<(u8, u64)> {
 // eventfd's name (`SlotId::to_bits`), which no later eventfd gets, and the
 // signalling side only ever try-locks, because a tick must not spin on a pool lock a
 // preempted task may hold.
+
+/// A reference to the eventfd that `fd` names, for [`eventfd_slot_signal`] and [`eventfd_slot_unref`]. EBADF; EINVAL: `fd` is
+/// something else.
+pub fn eventfd_ref_of(pid: u32, fd: usize) -> Result<usize, i32> {
+    let mut tbls = TblSlot::new();
+    let t = find_tbl(sched::tgid_of(pid), &mut tbls).ok_or(-9)?;
+    if !t.fds.used(fd) { return Err(-9); }
+    // Under the table's lock, so that the number still holds it.
+    match t.fds[fd].kind { VnodeKind::EventFd { slot } => { EVENTFDS.lock().hold(slot); Ok(slot.to_bits() as usize) } _ => Err(-22) }
+}
 
 /// Take one more reference on eventfd `slot` (`SlotId::to_bits`, as in all of these). Nothing happens when it is gone.
 pub fn eventfd_slot_ref(slot: usize) { EVENTFDS.lock().hold(SlotId::from_bits(slot as u64)); }
@@ -17454,9 +17469,19 @@ pub fn epoll_max_user_watches() -> usize {
     }
 }
 
-/// `/proc/sys/fs/inotify/<name>`, `/proc/sys/fs/epoll/max_user_watches` -> limit index.
+/// Linux AIO is there (`aio=1`, kernel/src/aio.rs), and with it the next two.
+pub static AIO_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// `/proc/sys/fs/aio-max-nr`: events that all contexts together may ask for.
+pub static AIO_MAX_NR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(65536);
+/// `/proc/sys/fs/aio-nr`: what they have asked for.
+pub static AIO_NR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// `/proc/sys/fs/inotify/<name>`, `/proc/sys/fs/epoll/max_user_watches`, `/proc/sys/fs/aio-*` -> limit index.
 fn inotify_sysctl(path: &[u8]) -> Option<usize> {
     if path == b"/proc/sys/fs/epoll/max_user_watches" { return Some(inotify::EPOLL); }
+    if AIO_ON.load(core::sync::atomic::Ordering::Relaxed) {
+        match path { b"/proc/sys/fs/aio-max-nr" => return Some(inotify::AIO_MAX), b"/proc/sys/fs/aio-nr" => return Some(inotify::AIO_NOW), _ => {} }
+    }
     match path.strip_prefix(b"/proc/sys/fs/inotify/")? {
         b"max_queued_events" => Some(0), b"max_user_instances" => Some(1), b"max_user_watches" => Some(2),
         b"events_queued" => Some(3), b"events_coalesced" => Some(4), b"events_overflow" => Some(5),

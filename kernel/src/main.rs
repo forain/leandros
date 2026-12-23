@@ -1942,6 +1942,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     mm::cow::set_forkskip(cmdline_knob("mm.forkskip").map_or(true, |v| v != "0"));
     // `mm.failinj=1` (test only, default off): /proc/sys/vm/failnth fails the Nth mm allocation (mm/src/failinj.rs).
     if cmdline_knob("mm.failinj").map_or(false, |v| v == "1") { mm::failinj::ENABLED.store(true, Ordering::Relaxed); }
+    // `aio=1` (default off): Linux AIO, io_setup and the calls after it (kernel/src/aio.rs).
+    if cmdline_knob("aio").map_or(false, |v| v == "1") { syscall::aio::enable(); }
     // `kmem.failinj=1` (test only, default off): /proc/sys/vm/kfail fails kernel-heap/buddy allocations of the writer's tgid (mm/src/kfail.rs).
     if cmdline_knob("kmem.failinj").map_or(false, |v| v == "1") {
         mm::kfail::set_tgid_hook(|| sched::current_tgid() as u32);

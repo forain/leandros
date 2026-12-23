@@ -78,7 +78,12 @@ impl Shares {
 
     /// One more entry for `uid`. False: no memory for a new user's record, and nothing is counted.
     #[must_use]
-    pub fn add(&mut self, uid: u32) -> bool {
+    pub fn add(&mut self, uid: u32) -> bool { self.add_n(uid, 1) }
+
+    /// `k` more entries for `uid`, all or none.
+    #[must_use]
+    pub fn add_n(&mut self, uid: u32, k: usize) -> bool {
+        if k == 0 { return true; }
         let mut n = self.find(uid).0;
         if n == 0 {
             if self.free == 0 && !self.grow() { return false; }
@@ -88,8 +93,8 @@ impl Shares {
             *self.at_mut(n) = User { uid, n: 0, next: self.head[b] };
             self.head[b] = n;
         }
-        self.at_mut(n).n += 1;
-        self.total += 1;
+        self.at_mut(n).n += k as u32;
+        self.total += k;
         true
     }
 

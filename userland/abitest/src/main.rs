@@ -3,6 +3,7 @@
 //! with an errno, so that the caller takes the fallback it has.
 //!
 //!   abitest              all cases
+//!   abitest aio          Linux AIO, on a kernel booted with aio=1
 //!
 //! Each case prints "<name>: PASS" or "<name>: FAIL (got N, want M)"; the exit
 //! status is the number of failures. All values are the raw kernel's -errno.
@@ -13,6 +14,7 @@
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
+mod aio;
 use rt::raw_syscall;
 
 extern "C" {
@@ -665,7 +667,15 @@ unsafe fn socket_namespace() {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
+pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
+    if argc > 1 {
+        match core::ffi::CStr::from_ptr((*argv.add(1)).cast()).to_bytes() {
+            b"aio" => { aio::on(); return FAILED; }
+            b"aionr" => return aio::count(),
+            _ => {}
+        }
+    }
+    aio::off();
     sockets();
     linger();
     many_ends();

@@ -136,16 +136,21 @@ The path table remains only as the fallback. The FID records of `fanotify` carry
 
 Kernel keyrings and `statmount`/`listmount` answer `ENOSYS` without a log line, as a Linux built without `CONFIG_KEYS` (or older than 6.8) does; podman, crun and systemd helpers probe them once and fall back to `/proc/self/mountinfo`. `statx` reports `STATX_MNT_ID` (`stx_mnt_id` at offset 144), the id `/proc/self/mountinfo` shows for the mount of that `st_dev`: libglnx's `chase` (flatpak, ostree) refuses a `statx` without it. A bind mount shares its source's id, which only makes mount-crossing checks lenient.
 
+### Linux AIO (`aio=1`)
+
+`io_setup`, `io_submit`, `io_getevents`, `io_pgetevents`, `io_cancel` and `io_destroy` exist with the boot option `aio=1`; without it they answer `ENOSYS` and programs use threads. An operation runs inside `io_submit`, in the caller, as on Linux for all but `O_DIRECT` files: it has the credentials, limits and address space of that call, exit and `execve` have nothing to cancel, and `io_cancel` answers `EINVAL`. So a program gains no parallel I/O yet. Files and block devices only; no `IOCB_CMD_POLL`. The ring lies in the process at the address that is the context's id and has Linux's layout, so libaio and QEMU read events from it without a call; the kernel believes nothing in it but the head. `/proc/sys/fs/aio-max-nr` limits all contexts together (one user: half of it), `/proc/sys/fs/aio-nr` is what is taken. A ring that the program unmaps, moves or maps over loses its events (`EINVAL`, as on Linux), and `io_destroy` leaves alone what is mapped there instead.
+
 ## Limitations and open work
 
 - The vDSO answers the clock calls without a system call where the counter allows it ([time.md](time.md)); on AArch64 a one-page `rt_sigreturn` trampoline is mapped at `0x7fff_ff00_0000` instead (musl installs handlers without `SA_RESTORER`).
-- Not implemented: `kexec_load`, kernel keyrings, `statmount`/`listmount`, io_uring, process accounting and swap. Open work is on the [project board](https://github.com/users/forain/projects/1).
+- Not implemented: `kexec_load`, kernel keyrings, `statmount`/`listmount`, io_uring, parallel Linux AIO, process accounting and swap. Open work is on the [project board](https://github.com/users/forain/projects/1).
 
 ## Code and tests
 
 | What | Where |
 |---|---|
 | Dispatcher, numbering, private calls, resolver, `mmap`, `execve` | [kernel/src/syscall.rs](../../kernel/src/syscall.rs) |
+| Linux AIO | [kernel/src/aio.rs](../../kernel/src/aio.rs), test `abitest aio` |
 | Entry stubs | [arch/x86_64/src/syscall.rs](../../arch/x86_64/src/syscall.rs), [arch/aarch64/src/exception_asm.s](../../arch/aarch64/src/exception_asm.s) |
 | Userspace wrappers for private calls | [userland/libc](../../userland/libc) |
 

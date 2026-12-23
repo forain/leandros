@@ -41,6 +41,8 @@ use vfs_server as vfs;
 mod syncfile_ioctl;
 #[path = "sysvipc.rs"]
 pub(crate) mod sysvipc;
+#[path = "aio.rs"]
+pub(crate) mod aio;
 #[path = "v4l2/mod.rs"]
 pub(crate) mod v4l2;
 #[cfg(feature = "drv-kvm")]
@@ -952,6 +954,12 @@ pub const SYS_SECPROBE: usize = 591;
 // ── AArch64 Linux syscall numbers ─────────────────────────────────────────────
 #[cfg(target_arch = "aarch64")]
 mod nr {
+    pub const IO_SETUP:       usize = 0;
+    pub const IO_DESTROY:     usize = 1;
+    pub const IO_SUBMIT:      usize = 2;
+    pub const IO_CANCEL:      usize = 3;
+    pub const IO_GETEVENTS:   usize = 4;
+    pub const IO_PGETEVENTS:  usize = 292;
     pub const RESTART_SYSCALL: usize = 128;
     pub const SET_ROBUST_LIST: usize = 99;
     pub const GET_ROBUST_LIST: usize = 100;
@@ -1231,6 +1239,12 @@ mod nr {
 // ── x86-64 Linux syscall numbers ──────────────────────────────────────────────
 #[cfg(not(target_arch = "aarch64"))]
 mod nr {
+    pub const IO_SETUP:       usize = 206;
+    pub const IO_DESTROY:     usize = 207;
+    pub const IO_GETEVENTS:   usize = 208;
+    pub const IO_SUBMIT:      usize = 209;
+    pub const IO_CANCEL:      usize = 210;
+    pub const IO_PGETEVENTS:  usize = 333;
     pub const RESTART_SYSCALL: usize = 219;
     pub const SET_ROBUST_LIST: usize = 273;
     pub const GET_ROBUST_LIST: usize = 274;
@@ -3062,6 +3076,14 @@ fn dispatch_inner(
         FSCONFIG => sys_fsconfig(a0, a1, a2, a3, a4),
         FSMOUNT => sys_fsmount(a0, a1, a2),
         FSPICK => sys_fspick(a0, a1, a2),
+
+        // Linux AIO, with `aio=1`.
+        IO_SETUP      if aio::on() => aio::sys_io_setup(a0, a1),
+        IO_DESTROY    if aio::on() => aio::sys_io_destroy(a0),
+        IO_SUBMIT     if aio::on() => aio::sys_io_submit(a0, a1, a2),
+        IO_CANCEL     if aio::on() => aio::sys_io_cancel(a0, a1, a2),
+        IO_GETEVENTS  if aio::on() => aio::sys_io_getevents(a0, a1, a2, a3, a4),
+        IO_PGETEVENTS if aio::on() => aio::sys_io_pgetevents(a0, a1, a2, a3, a4, a5),
 
         // Kernel keyrings and statmount/listmount: Linux without CONFIG_KEYS
         // (or before 6.8) answers ENOSYS without a trace; podman/crun/systemd
