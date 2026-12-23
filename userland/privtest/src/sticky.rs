@@ -10,7 +10,7 @@ const O_NOFOLLOW: i32 = if cfg!(target_arch = "aarch64") { 0o100000 } else { 0o4
 const ELOOP: i32 = 40;
 const NAMES: [(&str, u8, u8); 4] = [("symlinks", b'1', b'2'), ("hardlinks", b'1', b'2'), ("regular", b'2', b'3'), ("fifos", b'1', b'3')];
 
-extern "C" { fn unshare(flags: i32) -> i32; fn symlink(a: *const u8, b: *const u8) -> i32; fn lstat(p: *const u8, st: *mut Stat) -> i32; }
+extern "C" { fn unshare(flags: i32) -> i32; fn openat(d: i32, p: *const u8, fl: i32, ...) -> i32; fn symlink(a: *const u8, b: *const u8) -> i32; fn lstat(p: *const u8, st: *mut Stat) -> i32; }
 
 struct Dir { d: Buf<96>, tag: Buf<48> }
 impl Dir { fn f(&self, n: &str) -> Buf<128> { bf!(128, "{}/{}", self.d.s(), n) } }
@@ -149,6 +149,15 @@ unsafe fn guarded_user(a: *mut c_void) {
     want(&ds[0], "sysctl_read_user_eacces", try_open(k.p(), O_RDONLY), EACCES);
 }
 
+/// By a descriptor of the directory, as the user in a root that it is not in.
+unsafe fn outside(a: *mut c_void) {
+    let (d, root) = &*(a as *const (*const Dir, *const u8));
+    let d = &**d;
+    let dir = open(d.d.p(), O_RDONLY);
+    if dir < 0 || chroot(*root) != 0 || drop_to(u(), g()) < 0 { out!("sticky: FAIL (chroot)\n"); add_fail(1); return; }
+    want(d, "outside_follow_other_eacces", { let fd = openat(dir, b"ol\0".as_ptr(), O_RDONLY); if fd >= 0 { close(fd); 0 } else { -1 } }, EACCES);
+    want(d, "outside_open_other_ok", { let fd = openat(dir, b"of\0".as_ptr(), O_RDONLY); if fd >= 0 { close(fd); 0 } else { -1 } }, 0);
+}
 /// The same as the user in a mount namespace.
 unsafe fn swapped_ns(a: *mut c_void) {
     let d = &*(a as *const Dir);
@@ -219,6 +228,8 @@ unsafe fn cases_in(base: &str, fs: &str) {
     // Root is no exception.
     let s = &ds[0];
     add_fail(in_child(swapped_ns, s as *const _ as *mut c_void));
+    let mut o = (s as *const Dir, inside.p());
+    add_fail(in_child(outside, &mut o as *mut _ as *mut c_void));
     want(s, "root_follow_other_eacces", try_open(s.f("ol").p(), O_RDONLY), EACCES);
     want(s, "root_creat_other_eacces", try_open(s.f("of").p(), O_RDWR | O_CREAT), EACCES);
     want(s, "root_create_through_other_eacces", try_open(s.f("on").p(), O_CREAT | O_WRONLY), EACCES);

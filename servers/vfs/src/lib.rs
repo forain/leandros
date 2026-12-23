@@ -6666,10 +6666,13 @@ fn walk_links_strict(start: &[u8], rel: &[u8], o: &mnt::Outside, follow: bool, h
         // walk through a mount tree can translate.
         if proc_magic_hop(&cur) { return Err(-40); }
         if todo.is_empty() && !follow { break; }
-        if let Some(t) = backing_readlink(&cur) {
+        if let Some(mut t) = backing_readlink(&cur) {
+            // (With `host` nobody follows: it is about a name that was recorded.)
+            let link = host || !todo.is_empty() || link_follow_check(if save == 0 { b"/" } else { &cur[..save] }, &cur, &mut t)?;
             hops += 1;
             if hops > SYMLINK_MAX_HOPS { return Err(-40); }
             cur.truncate(save);
+            if !link { todo.push(c); continue; }
             if t.first() == Some(&b'/') {
                 if !host {
                     let mut p = match sched::current_root_arc() { Some(r) if r.len() > 1 => r.to_vec(), _ => Vec::new() };
