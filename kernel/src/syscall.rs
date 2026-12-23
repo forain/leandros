@@ -6977,6 +6977,10 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
         if r == Ok(true) { sched::futex_pi_taken(uaddr, private); }
         r
     };
+    // A locker that has waited stays in the queue until it returns: with the lock, or without it.
+    struct Leave(bool);
+    impl Drop for Leave { fn drop(&mut self) { if self.0 { sched::futex_pi_leave(); } } }
+    let mut waited = Leave(queued);
     let mut rounds = 0u32;
     loop {
         // The word can be changed all the time: stay interruptible.
@@ -7009,8 +7013,8 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
             match cas(w, marked) { Ok(true) => {}, Ok(false) => continue, Err(e) => return e }
             // It died with waiters: one of them, or we, get the lock from it
             // (Linux: exit_pi_state_list). Without any it is ESRCH.
-            // The word is looked at again after the queue: a waiter may have got the lock and left the queue
-            // since the exchange above, and then the word names it.
+            // A waiter leaves the queue only after the word names it. So look at the word again after the queue:
+            // one may have got the lock since the exchange above.
             if !queued && !sched::futex_pi_queued(uaddr, private, ktid) {
                 match ua::load_user_u32(uaddr) {
                     None => return -14,
@@ -7034,6 +7038,7 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
         if let Some(d) = deadline {
             if monotonic_ns() >= d { return -110; } // ETIMEDOUT
         }
+        waited.0 = true;
         match sched::futex_wait_pi(uaddr, expected, deadline, private, owner_k) {
             // FUTEX_UNLOCK_PI handed us the lock: the word is ours already.
             sched::FUTEX_HANDOFF => return 0,
