@@ -893,7 +893,7 @@ SUITES = {
     "inotify": ["/bin/inotifytest"],
     "inotifyforce": ["/bin/inotifytest force"],
     "gfilemon": ["/usr/bin/gfilemon /run /root"],
-    "cgroup": ["/bin/cgtest"],
+    "cgroup": ["/bin/cgtest", "/bin/killmt 2000 cgroup"],
     # The simulated Wi-Fi (kernel wifi_sim + wifi_mgr) self-test in its own boot.
     "wifisim": ["host:wifisimtest.py"],
     "psklog": ["host:psklogtest.py"],
