@@ -956,9 +956,54 @@ unsafe fn fsuid_user_child(_a: *mut c_void) {
     check("setfsuid_user_refused", setfsuid(0) == uu as i32 && setfsuid(u32::MAX) == uu as i32, "unprivileged setfsuid(0) took effect");
     check("setfsgid_user_refused", setfsgid(0) == gg as i32 && setfsgid(u32::MAX) == gg as i32, "unprivileged setfsgid(0) took effect");
 }
+/// What a thread is to do: take these filesystem ids, then make a pipe.
+struct PipeMaker { uid: u32, gid: u32, fds: [i32; 2] }
+extern "C" fn pipe_maker(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let m = &mut *(a as *mut PipeMaker);
+        setfsgid(m.gid);
+        setfsuid(m.uid);
+        if pipe(m.fds.as_mut_ptr()) != 0 { m.fds = [-1; 2]; }
+    }
+    core::ptr::null_mut()
+}
+/// Do both ends of the pipe belong to `uid` and `gid`? Closes them.
+unsafe fn pipe_owned_by(fds: [i32; 2], uid: u32, gid: u32) -> bool {
+    let mut ok = true;
+    for fd in fds {
+        let mut st = Stat::new();
+        ok &= fd >= 0 && fstat(fd, &mut st) == 0 && st.uid() == uid && st.gid() == gid;
+        if fd >= 0 { close(fd); }
+    }
+    ok
+}
+// A pipe belongs to the filesystem ids of the thread that makes it, not to those of the thread group's leader.
+unsafe fn fsuid_pipe_child(_a: *mut c_void) {
+    extern "C" {
+        fn pthread_create(t: *mut usize, attr: *const c_void, f: extern "C" fn(*mut c_void) -> *mut c_void, arg: *mut c_void) -> i32;
+        fn pthread_join(t: usize, ret: *mut *mut c_void) -> i32;
+    }
+    let (uu, gg) = (u(), g());
+    let by_thread = |uid, gid| {
+        let mut m = PipeMaker { uid, gid, fds: [-1; 2] };
+        let mut t = 0usize;
+        let ran = pthread_create(&mut t, core::ptr::null(), pipe_maker, &mut m as *mut PipeMaker as *mut c_void) == 0
+            && pthread_join(t, core::ptr::null_mut()) == 0;
+        if ran { m.fds } else { [-1; 2] }
+    };
+    let mut own = [-1i32; 2];
+    check("pipe_of_thread_with_own_fsuid", pipe_owned_by(by_thread(uu, gg), uu, gg), "not owned by the thread's fsuid/fsgid");
+    check("pipe_of_leader_beside_it", pipe(own.as_mut_ptr()) == 0 && pipe_owned_by(own, 0, 0), "not owned by the leader's ids");
+    setfsgid(gg);
+    setfsuid(uu);
+    check("pipe_of_root_thread", pipe_owned_by(by_thread(0, 0), 0, 0), "not owned by the thread's fsuid/fsgid");
+    own = [-1; 2];
+    check("pipe_of_leader_with_own_fsuid", pipe(own.as_mut_ptr()) == 0 && pipe_owned_by(own, uu, gg), "not owned by the leader's fsuid/fsgid");
+}
 unsafe fn root_fsuid_cases(c: &mut Ctx) {
     add_fail(in_child(fsuid_root_child, c as *mut Ctx as *mut c_void));
     add_fail(in_child(fsuid_user_child, core::ptr::null_mut()));
+    add_fail(in_child(fsuid_pipe_child, core::ptr::null_mut()));
 }
 
 /// The root-mode run; returns the failure count.
