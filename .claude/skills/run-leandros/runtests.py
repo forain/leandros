@@ -109,6 +109,7 @@ Options:
                              pktest   leandros-sysbus pk-test alone (PackageKit facade: install/remove htop over the network)
                              net      /bin/nettest alone
                              unixsock /bin/scmtest and /bin/scmtest bind (AF_UNIX state checks)
+                             peercred /bin/scmtest and /bin/scmtest cred (SO_PEERCRED, getsockopt lengths)
                              udp      /bin/udptest alone
                              tcpresv  /bin/tcpresv alone (large TCP send/recv, peek, close/RST stress)
                              vfs      /bin/vfstest alone (flock, POSIX + OFD byte-range locks, renames, perms)
@@ -630,7 +631,7 @@ SUITES = {
     "umountbusy": ["/bin/f2fstest umountbusy /home"],
     # lane fsquick: 8 processes open/close/stat/create/unlink on f2fs /home for 60 s, watchdog on a hang.
     "f2fsstress": ["/bin/f2fstest stress /home 60 8"],
-    "regress": ["/bin/vttest", "host:failevidtest.py", "host:oomsplittest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/scmtest bind", "/bin/fusetest",
+    "regress": ["/bin/vttest", "host:failevidtest.py", "host:oomsplittest.py", "/bin/sigtest", "/bin/sigtest2", "/bin/memtest", "/bin/scmtest", "/bin/scmtest bind", "/bin/scmtest cred", "/bin/fusetest",
                 "/bin/polltest", "/bin/fdmaxtest", "/bin/mqtest", "/bin/pipebw", "/bin/forktest", "/bin/shmtest", "/bin/exectest", "/bin/execdev", "/bin/memfdtest", "/bin/conmontest", "/bin/exitracetest", "/bin/pthreadtest", "/bin/futextest", "/bin/mmapfixrace", "/bin/tlbreuse 15",
                 "/bin/epolltest", "/bin/wakepolltest", "/bin/strtest", "/bin/floattest", "/bin/uinputtest", RAWLINE_CHECK, SYSFS_CHECK, "/bin/mnttest sysfsbind",
                 # Unlinked file held only by a mapping is reclaimed (lane f2fsfu).
@@ -830,6 +831,7 @@ SUITES = {
     "pktest": ["/bin/sh /usr/bin/dbus-run-session -- /usr/libexec/leandros-sysbus pk-test"],
     "net": ["/bin/nettest"],
     "unixsock": ["/bin/scmtest", "/bin/scmtest bind"],
+    "peercred": ["/bin/scmtest", "/bin/scmtest cred"],
     "netlink": ["/bin/netlinktest"],
     "nft": ["/bin/nfttest"],
     "tun": ["/bin/tuntest"],
