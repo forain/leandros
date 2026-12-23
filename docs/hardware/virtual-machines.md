@@ -57,9 +57,9 @@ A Raspberry Pi 5 running Linux is an aarch64 KVM host, and `run-qemu.sh` support
 
 ### LeandrOS as the hypervisor
 
-The table above is about QEMU as the host. The kernel can also be the KVM host (`CONFIG_KVM`, aarch64): it keeps EL2, runs QEMU `-accel kvm` guests, and is tested the same way on
+The table above is about QEMU as the host. The kernel can also be the KVM host (`CONFIG_KVM`; on by default on x86-64, where it uses AMD SVM, off on aarch64). On aarch64 it keeps EL2, runs QEMU `-accel kvm` guests, and is tested the same way on
 QEMU, which then has to provide EL2 itself. `./scripts/build-all.sh --arch aarch64 --kconfig kvm` (the fragment is `configs/kvm.config`, never used by release builds) builds the variant; the farm
-runs it with `RG_KCFG=kvm regress3.sh <ref> aarch64`. The harness starts `virt` with `virtualization=on` (`LEANDROS_VIRT=1`, EL2 with VHE) and, for the GICv2 variant, `LEANDROS_GIC=2`. The meta-suite
+runs it with `fleet run <sha> --arch aarch64 --kcfg kvm --suite kvmgate`. The harness starts `virt` with `virtualization=on` (`LEANDROS_VIRT=1`, EL2 with VHE) and, for the GICv2 variant, `LEANDROS_GIC=2`. The meta-suite
 `kvmgate` runs `kvm`, `kvmv2`, `kvmmte` and `kvmvhe` each in its own `runtests` process (they set process-wide environment) and is preceded by a `CONFIG_KVM` preflight. The same kernel on the real Pi 5
 is in [raspberry-pi-5.md](raspberry-pi-5.md#kvm-on-the-pi).
 

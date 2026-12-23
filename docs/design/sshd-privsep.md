@@ -1,5 +1,7 @@
 # sshd privilege separation
 
+> **Record.** Built as described here. Overview: [Security](../servers/security.md).
+
 Status: P1-P4 implemented (listener, per-connection `sshd -R`, monitor/net-child split,
 seccomp allow-list), plus the listener backstop for a stalled monitor and `close_range`
 before the id drop. Measured numbers are under "Cost measurements".

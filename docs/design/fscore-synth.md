@@ -1,5 +1,7 @@
 # synth: synthetic-tree filesystem and sysfs on it (lane kernfs, 2026-12-09)
 
+> **Record.** Built; `/sys` and `/proc` are on it. Current description: [fscore](../servers/fscore.md).
+
 `fscore::synth` (`servers/fscore/src/synth.rs`, host-tested in `servers/fscore/tests/synth.rs`) is the shared base for
 filesystems whose content is generated, not stored (Linux kernfs). `servers/sysfs` is its first user; procfs (lane 17)
 reuses it unchanged, so nothing sysfs-specific is in `synth`.

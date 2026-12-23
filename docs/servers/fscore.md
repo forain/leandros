@@ -59,7 +59,7 @@ A synthetic filesystem is a tree of attributes and providers declared in tables.
 
 ### Filesystem modules
 
-A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tristate`, default `y`). The module is the unchanged server crate behind a small versioned table (`kmod_fs::shim::OPS`, ABI v3) and the `kapi_fs_*` group of kernel services; `mount -t X` autoloads it through an `fs X` alias, `rmmod` is `EBUSY` while mounted, `modules.blacklist=` makes the mount `ENODEV`. Overlay stacks other mounts, so the kernel resolves and pins the layers and **stages** them for the module (`ovl.stage=N`). See [../kernel/modules.md](../kernel/modules.md) and [fs-module-abi](../design/fs-module-abi.md).
+A filesystem can be a loadable module (`XFS_FS`, `FAT_FS`, `FUSE_FS`, `OVERLAY_FS` are `tristate`, default `y`). The module is the unchanged server crate behind a small versioned table (`kmod_fs::shim::OPS`, ABI v3) and the `kapi_fs_*` group of kernel services; `mount -t X` autoloads it through an `fs X` alias, `rmmod` is `EBUSY` while mounted, `modules.blacklist=` makes the mount `ENODEV`. Overlay stacks other mounts, so the kernel resolves and pins the layers and **stages** them for the module (`ovl.stage=N`). See [../kernel/modules.md](../kernel/modules.md) and [fs-module-abi](../design/fs-module-abi.md).
 
 ## Kernel command-line knobs
 

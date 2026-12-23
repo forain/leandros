@@ -1,5 +1,7 @@
 # O_DIRECT (lane odirect, 2026-12-09; fscommon.md lane 10)
 
+> **Record.** Built; the f2fs function names below are from before f2fs moved to `Serve`. Current description: [fscore](../servers/fscore.md).
+
 * **`fscore::dio`**: the alignment rule and the iomap-style plan. `check_align(pos, len, addr)` = EINVAL unless all
   three are multiples of 512 (`DIO_OFFSET_ALIGN`/`DIO_MEM_ALIGN`; Linux checks the bdev logical block size and DMA
   alignment). `plan(aops, ino, size, pos, len, op)` walks `AddressSpaceOps::iomap_begin` (extent kinds `Mapped`,

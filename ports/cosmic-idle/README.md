@@ -1,5 +1,8 @@
 # ports/cosmic-idle: a screensaver inhibitor must not wake a blank screen
 
+> The image takes COSMIC from packages (`cosmic-leandros`, see [ports/alpine/world](../alpine/world)). This recipe is used only with
+> `LEANDROS_COSMIC_FROM_SOURCE=1` and needs the `m6-session-bins` directory, which is not published.
+
 One patch on the cosmic-idle tree in `leandros-artifacts/m6-session-bins/src/cosmic-idle`
 (0.1.0, built featureless). It fixes an upstream bug: upstream master has the same code. It was
 made in lane blankplay (2026-10-18), whose brief allows COSMIC patches for upstream bugs only.

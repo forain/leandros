@@ -1,6 +1,6 @@
-# KVM on AArch64
+# KVM
 
-LeandrOS can host virtual machines on AArch64 and, since December 2026, on x86-64 with AMD SVM, through `/dev/kvm`, with the Linux KVM ioctl ABI. The point is compatibility: an unmodified QEMU (`-accel kvm`) boots a Linux guest on a LeandrOS host, on the QEMU `virt` machine under TCG and on a real Raspberry Pi 5. The feature is **off by default**: the shipped kernels are not built with it, they drop to EL1 at boot exactly as before, and there is no `/dev/kvm` in them.
+LeandrOS can host virtual machines on AArch64 and, since December 2026, on x86-64 with AMD SVM, through `/dev/kvm`, with the Linux KVM ioctl ABI. The point is compatibility: an unmodified QEMU (`-accel kvm`) boots a Linux guest on a LeandrOS host, on the QEMU `virt` machine under TCG and on a real Raspberry Pi 5. On x86-64 the default kernel is built with it (`x86_64_defconfig`). On AArch64 it is **off by default**: the shipped kernels are not built with it, they drop to EL1 at boot, and there is no `/dev/kvm` in them. The sections below describe AArch64 unless they name x86-64.
 
 ## Overview
 
@@ -34,7 +34,7 @@ The kernel glue is split behind small traits (`kernel/src/kvm/iface.rs`: `ArchBa
 
 ### The run loop
 
-`KVM_RUN` (`kernel/src/kvm/run.rs`) enters the guest with the world switch and handles exits in the calling task: MMIO (`KVM_EXIT_MMIO`, with the `kvm_run` page mapped from the vCPU fd), WFI (the vCPU blocks until an interrupt), PSCI calls (CPU_ON, CPU_OFF, SYSTEM_OFF/RESET reach userspace as `KVM_EXIT_SYSTEM_EVENT`), system-register traps, and stage-2 faults. `KVM_CAP_IMMEDIATE_EXIT` and a signal kick (`kick.rs`) bring a blocked or running vCPU back to userspace with `KVM_EXIT_INTR`; `KVM_SET_SIGNAL_MASK` is accepted and ignored because QEMU kicks with `immediate_exit`. Registers are exposed through `KVM_GET/SET_ONE_REG` and `KVM_GET_REG_LIST`; `KVM_ARM_PREFERRED_TARGET` is the generic ARMv8 target. Exits are counted per vCPU for tests (private `KVM_LEANDROS_VCPU_EXITS`).
+`KVM_RUN` (`kernel/src/kvm/aarch64/run.rs`) enters the guest with the world switch and handles exits in the calling task: MMIO (`KVM_EXIT_MMIO`, with the `kvm_run` page mapped from the vCPU fd), WFI (the vCPU blocks until an interrupt), PSCI calls (CPU_ON, CPU_OFF, SYSTEM_OFF/RESET reach userspace as `KVM_EXIT_SYSTEM_EVENT`), system-register traps, and stage-2 faults. `KVM_CAP_IMMEDIATE_EXIT` and a signal kick (`kick.rs`) bring a blocked or running vCPU back to userspace with `KVM_EXIT_INTR`; `KVM_SET_SIGNAL_MASK` is accepted and ignored because QEMU kicks with `immediate_exit`. Registers are exposed through `KVM_GET/SET_ONE_REG` and `KVM_GET_REG_LIST`; `KVM_ARM_PREFERRED_TARGET` is the generic ARMv8 target. Exits are counted per vCPU for tests (private `KVM_LEANDROS_VCPU_EXITS`).
 
 **The virtual timer.** The guest's CNTV is multiplexed on the host's. While its output is already delivered and the timer interrupt (PPI 27) is masked, `timer::load` arms a 1 ms host one-shot, so a re-expiry that happens mid-run exits within about 1 ms instead of waiting for the next 10 ms host tick. `CNTVOFF` is VM-wide: setting `TIMER_CNT` moves every vCPU. `TIMER_CTL` reports `ISTATUS` computed on read and masks it on write.
 
@@ -64,7 +64,7 @@ A host frame must not carry stale tags into a guest, so each frame is stripped o
 
 ## Running on hardware and in QEMU
 
-- **Build.** `./scripts/build-all.sh --arch aarch64 --kconfig kvm` appends `configs/kvm.config` (`CONFIG_KVM=y`) to the kernel config; on the merge farm the same thing is `RG_KCFG=kvm regress3.sh <ref> aarch64`. `BUILD_KVM_SIBLING=1` also builds a KVM direct-boot kernel next to the normal one so a test can kexec between them.
+- **Build.** `./scripts/build-all.sh --arch aarch64 --kconfig kvm` appends `configs/kvm.config` (`CONFIG_KVM=y`) to the kernel config; on the merge farm it is the kernel variant `RG_KCFG=kvm`. `BUILD_KVM_SIBLING=1` also builds a KVM direct-boot kernel next to the normal one so a test can kexec between them.
 - **Under QEMU** the outer machine is `virt,virtualization=on` (TCG), or the Mac/farm equivalents; the launcher switch is `LEANDROS_VIRT=1`, and `LEANDROS_VIRT_MTE=1` adds `mte=on` with `-cpu max`.
 - **On the Pi 5** the firmware enters the kernel at EL1 unless an EL2 hand-over is arranged. The kernel installs the EL2 stub described in [boot.md](boot.md#the-el2-stub-and-kexec-across-kvm-and-non-kvm-kernels) at its own EL2 -> EL1 drop, and a kexec into a `KVM=y` kernel gets EL2 back through it. A `KVM=y` kernel logs `[el] running at EL2 (VHE)` and offers `/dev/kvm` with the GICv2 vGIC; Alpine's QEMU runs nested Linux guests (`-accel kvm -cpu host -M virt,gic-version=2`, up to `-smp 4`, virtio-blk and virtio-net over GICv2m MSI) and live migration with the dirty ring completes. The trusted firmware must leave `SCR_EL3.HCE` set; `kexec -l` pings the stub and falls back to an EL1 hand-over otherwise.
 
@@ -116,7 +116,7 @@ The merge-queue runs `kvmgate` when `arch/aarch64`, `kvm/` or `kernel/src/kvm` c
 
 ## Kernel seam and steal time (December 2026)
 
-The architecture-independent core and the x86 backend reach the rest of the kernel only through inline forwards in `kernel/src/kvm/kenv.rs`, and the aarch64 body does so through `kenv::a64`; a seam check in the build enforces it, so `KVM=m` (the `/dev/kvm` module) is prepared without changing the hot paths. A module publishes its ops table only after its init succeeds. On x86 a guest's steal time is reported to the guest and excluded from task run time (`/proc/stat` steal). The `kvmtest` suite gained an `exitbench` phase.
+The architecture-independent core and the x86 backend reach the rest of the kernel only through inline forwards in `kernel/src/kvm/kenv.rs`, and the aarch64 body does so through `kenv::a64`; a seam check in the build enforces it, so the same code also builds as a module (`KVM=m`, [modules.md](modules.md#6-which-drivers-are-modules)) without changing the hot paths. A module publishes its ops table only after its init succeeds. On x86 a guest's steal time is reported to the guest and excluded from task run time (`/proc/stat` steal). The `kvmtest` suite gained an `exitbench` phase.
 
 ## Limitations and open work
 

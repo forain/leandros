@@ -87,7 +87,6 @@ Writes to `/dev/fb0` are copied into the console shadow and transferred to the h
 
 - The vector-font path is dormant; only the bitmap font ships.
 - Kernel log lines go to VT 1's plane only (as with `console=tty1`).
-- On return to VT 1 from a compositor, the console text flashes until the compositor's first present, because the libseat shim never sets `KD_GRAPHICS` on that VT.
 - Combining marks are dropped rather than composed, and wide glyphs come from the same bitmap font, so coverage outside Latin is limited.
 - A scroll is still a full-surface blit and transfer.
 

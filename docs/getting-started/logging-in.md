@@ -11,7 +11,7 @@ Two accounts are provisioned by the image builder, usable from every login:
 | `root` | `root` | 0 | `/root` | `/bin/brush` |
 | `leandro` | `leandro` | 1000 | `/home/leandro` | `/bin/brush` |
 
-Passwords are stored as SHA-256 crypt entries (`$sha256$<salt>$<hex>`). Non-root sessions are fully supported, including a complete COSMIC desktop as `leandro`. Some regression suites exercise root-only behaviour and must be run as root; see [testing](../development/testing.md). Account and credential handling is described in [security](../servers/security.md).
+Passwords are stored as SHA-512 crypt entries (`$6$rounds=65536$<salt>$<hash>`). Non-root sessions are fully supported, including a complete COSMIC desktop as `leandro`. Some regression suites exercise root-only behaviour and must be run as root; see [testing](../development/testing.md). Account and credential handling is described in [security](../servers/security.md).
 
 ## The graphical login (default)
 
@@ -26,7 +26,7 @@ Things worth knowing:
   ```
 
   The serial and VT logins are unaffected. See [Running](running.md#gpu-paths) for how to get a GPU path; software rendering is opt-in with `touch /etc/leandros/allow-software-render`.
-- **Logs.** The chain's stdout and stderr — `cosmic-comp`, `cosmic-greeter`, `cosmic-session` and every applet — go to `/var/log/greetd.log`, rotated at 8 MiB to `/var/log/greetd.log.1`. They do not go to the console on purpose: the framebuffer console is what the compositor draws over, and a panel spinning on a dead Wayland connection once wrote over a gigabyte of log before the guest died.
+- **Logs.** The chain's stdout and stderr — `cosmic-comp`, `cosmic-greeter`, `cosmic-session` and every applet — go to `/var/log/greetd.log`, rotated at 4 MiB to `/var/log/greetd.log.1` … `.3`. They do not go to the console on purpose: the framebuffer console is what the compositor draws over, and a panel spinning on a dead Wayland connection once wrote over a gigabyte of log before the guest died.
 - **Respawn back-off.** A chain that dies quickly is restarted after 3, 6, 12, 24, then 30 s, and given up on after 20 consecutive short runs; one that ran for at least a minute is restarted promptly. When the chain dies, init also kills its orphaned clients, which would otherwise spin on a broken Wayland socket at a full CPU each.
 - **Memory guard.** When available memory stays below a floor (the larger of 96 MiB and a tenth of RAM), init kills the largest process outside the console logins, as `systemd-oomd` would. Programs started over SSH count too; sshd and the login's shell are spared. Firefox therefore needs the default 4 GiB of guest RAM.
 - **Runtime directories.** The VFS seeds `/run/user/0` at boot so the greeter and root sessions have a runtime directory from the first syscall; each login session gets its own `/run/user/<uid>` (mode 0700) created the same way. Console logins set `XDG_RUNTIME_DIR` too.
@@ -44,7 +44,7 @@ The greeter's role comes from its *account*, not its file name; greetd must run 
 Touch the marker and reboot to boot to the text logins only — init checks for it before starting the greetd chain:
 
 ```sh
-touch /etc/leandros/text-login     # persistent: it lives on the root F2FS volume
+touch /etc/leandros/text-login     # kept on the root volume until the next build rewrites it
 rm /etc/leandros/text-login        # back to the graphical login
 ```
 
@@ -55,7 +55,7 @@ touch /etc/leandros/text-login
 kill $(cat /run/greetd-init.pid)
 ```
 
-With the marker present init does not restart it. Remember to remove the marker afterwards; the image is persistent.
+With the marker present init does not restart it. Remember to remove the marker afterwards; it survives a reboot.
 
 ## The serial console
 

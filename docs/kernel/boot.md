@@ -117,7 +117,7 @@ Without `root=`, resolution is the old chain (QEMU's `vdb`, else the unique remo
 
 ### kexec: LeandrOS to LeandrOS
 
-`kexec_file_load` and `reboot(LINUX_REBOOT_CMD_KEXEC)` replace the running kernel with another `kernel-direct` image without going through firmware, on both architectures. It was built in October 2026 (plan: `artifacts/notes/kexec/PLAN.md`) so that kernel updates on the real laptop and the Pi 5 do not need a stick or card swap, and so that kernel changes can be chained in QEMU. The code is `kernel/src/kexec/`; the front end is `/bin/kexec` ([userland/kexec/kexec.c](../../userland/kexec/kexec.c)), a kexec-tools-compatible subset: `-l KERNEL [--initrd=F] [--append=S] [--reuse-cmdline]`, `-u`, `-e`, or `kexec KERNEL ...` for load plus exec, and `-c CPU` to start the jump from a chosen CPU (a test aid).
+`kexec_file_load` and `reboot(LINUX_REBOOT_CMD_KEXEC)` replace the running kernel with another `kernel-direct` image without going through firmware, on both architectures. It was built in October 2026 so that kernel updates on the real laptop and the Pi 5 do not need a stick or card swap, and so that kernel changes can be chained in QEMU. The code is `kernel/src/kexec/`; the front end is `/bin/kexec` ([userland/kexec/kexec.c](../../userland/kexec/kexec.c)), a kexec-tools-compatible subset: `-l KERNEL [--initrd=F] [--append=S] [--reuse-cmdline]`, `-u`, `-e`, or `kexec KERNEL ...` for load plus exec, and `-c CPU` to start the jump from a chosen CPU (a test aid).
 
 **The target image is entered through the protocols it already speaks.** x86-64 multiboot2 (`EAX = 0x36d76289`, `EBX` = a built multiboot info, 32-bit, paging off) and the arm64 Image protocol (`x0` = a freshly written FDT, MMU off, EL1). No private hand-off struct exists, except two optional tags/properties described below.
 
@@ -166,6 +166,9 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `tmpfs.memfs=` | `1` | `0` restores the previous VFS-served tmpfs | [fscore](../servers/fscore.md) |
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on memfs | [fscore](../servers/fscore.md) |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | xfs mount policy and cache | [filesystems](../servers/filesystems.md#xfs) |
+| `xfs.rw=`, `xfs.rw_uuid=` | `0`, none | `xfs.rw=1` allows read-write mounts of the volumes whose UUID is listed and that pass the feature gate | [filesystems](../servers/filesystems.md#xfs) |
+| `f2fs.ownerfix=` | off | `1` checks, `2` repairs block ownership at mount | [filesystems](../servers/filesystems.md) |
+| `f2fs.wbatch=`, `serve.fastw=` | `1`, `1` | `0` turns off batched f2fs writes, the direct write path of served file systems | [filesystems](../servers/filesystems.md) |
 | `f2fs.mra=` | `8` | f2fs metadata readahead batch | [filesystems](../servers/filesystems.md) |
 | `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
@@ -176,6 +179,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `fscore.fillg=`, `fscore.pattr=`, `vfs.fastopen=`, `vfs.fast=` | `1`, `1`, `1`, `0` | fscore and VFS fast-path knobs | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
 | `sched.fsctx=` | on | `0` disables the lock-free fs/credential snapshot | [processes](processes.md) |
 | `sched.prof=` | `0` | `1` enables per-path profiling counters | [scheduler](scheduler.md) |
+| `tlb.ipicast=` | `1` | `0` sends one shootdown IPI per CPU instead of one per x2APIC cluster | [arch-x86_64](arch-x86_64.md) |
 | `tlb.off=N` | `0` | TLB-shootdown experiment selector (test aid) | [memory](memory.md) |
 | `x86.sysret=` | `1` | `0` exits system calls with `iretq` | [arch-x86_64](arch-x86_64.md) |
 | `apic.x2apic=`, `timer.tscdeadline=` | on | `0` disables x2APIC / TSC-deadline under a hypervisor | [arch-x86_64](arch-x86_64.md) |
@@ -188,6 +192,16 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `nvme.queues=N`, `nvme.spin=NS` | auto, `0` | I/O queue pairs; microseconds an MSI-X waiter spins before parking (`0` parks at once) | [drivers](../hardware/drivers.md) |
 | `wdt.user=`, `tryboot.arm=SECS` | on, off | `/dev/watchdog`; arm a kexec trial deadline | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
 | `wdt.fch=SECS`, `trial.deadline=MIN` | off | AMD FCH hardware watchdog (a deadline trial turns it on at the default heartbeat) | [pc](../hardware/pc.md) |
+| `mm.forkskip=` | `1` | `0`: fork also shares the clean pages of private file mappings | [memory](memory.md#copy-on-write-fork) |
+| `mm.reserve=A-B` | none | keeps physical ranges out of the allocator | [memory](memory.md) |
+| `mm.failinj=`, `kmem.failinj=`, `tasktab.failgrow=` | off | allocation-failure injection (tests) | [memory](memory.md) |
+| `epoll.ready=`, `epoll.kids=`, `poll.ready=` | `1` | `0` returns to re-probing every descriptor after a wake | [event-loop](event-loop.md) |
+| `idle=`, `cpuidle.off=`, `cpuidle.max=`, `intel_idle.max_cstate=`, `idle.max_latency_us=` | `hlt` | x86-64 idle states | [scheduler](scheduler.md#idle-states) |
+| `stealtime=` | `1` | `0` ignores the hypervisor's steal-time record | [scheduler](scheduler.md) |
+| `thermal.crit_action=` | `poweroff` | `log`: only log a critical temperature | [drivers](../hardware/drivers.md) |
+| `hb=`, `hb.secs=` | on for the Pi 5, `300` | periodic heartbeat line on the console | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
+| `nvme.lat=1` | off | latency histograms in `/proc/nvme` | [drivers](../hardware/drivers.md) |
+| `i2c.dev_write=1`, `i2c.stub=1` | off | root may write through `/dev/i2c-N`; fake SMBus host | [i2c](i2c.md) |
 | `ena.keepalive=` | on | `0` ignores ENA keep-alive loss | [aws-ec2](../hardware/aws-ec2.md) |
 | `amdgpu.fake=1`, `drm.testfmts=1`, `mt7921.sim=1` | off | test backends | [drivers](../hardware/drivers.md) |
 
@@ -237,7 +251,7 @@ Every change to boot is verified by booting **both** architectures to a login pr
 
 ## EL2 / VHE (KVM builds only)
 
-Default builds (Kconfig `KVM` off, cargo feature `drv-kvm` off) drop every entry
+Default AArch64 builds (Kconfig `KVM` off, cargo feature `drv-kvm` off) drop every entry
 path from EL2 to EL1 as always: `check_el2` in `kernel/src/entry_aarch64.s` and the
 AP stub in `arch/aarch64/src/smp.rs` assemble with `KVM_VHE=0`, so the `.if KVM_VHE`
 blocks are not emitted and the instruction stream is the pre-KVM one.

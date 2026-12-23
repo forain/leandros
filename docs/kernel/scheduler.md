@@ -1,15 +1,16 @@
 # Scheduler and SMP
 
-The `sched` crate runs every task in the system — user threads, the kernel's own tasks and kernel threads — from **one global run queue** with an EEVDF policy, served by up to 64 CPUs. This page covers the run queue and dispatch, preemption and blocking, the context switch and the FP/SIMD policy, CPU bring-up and dense CPU indices, idle, affinity, the `Stopped` state, the tick watchdog and lock profiling, and the kernel-thread facilities. Processes, signals, futexes and timekeeping have their own pages ([processes.md](processes.md), [signals.md](signals.md), [threads-and-futex.md](threads-and-futex.md), [time.md](time.md)).
+The `sched` crate runs every task in the system — user threads, the kernel's own tasks and kernel threads — from **per-CPU run queues** with an EEVDF policy, on up to 64 CPUs. This page covers the task table, the run queues and dispatch, preemption and blocking, the context switch and the FP/SIMD policy, CPU bring-up and dense CPU indices, idle, affinity, the `Stopped` state, the tick watchdog and lock profiling, and the kernel-thread facilities. Processes, signals, futexes and timekeeping have their own pages ([processes.md](processes.md), [signals.md](signals.md), [threads-and-futex.md](threads-and-futex.md), [time.md](time.md)).
 
 ## Overview
 
 | Item | Value | Where |
 |---|---|---|
 | Policy | EEVDF (Earliest Eligible Virtual Deadline First), nice −20..19 → Linux's weight table | [sched/src/runqueue.rs](../../sched/src/runqueue.rs), [sched/src/task.rs](../../sched/src/task.rs) |
-| Run queue | One, shared by all CPUs, under the `RUN_QUEUE` `TrackedMutex` | [sched/src/lib.rs](../../sched/src/lib.rs) |
-| Tasks (threads) | `MAX_TASKS` = 32768 (processes: `MAX_PROCESSES` = 16384) | `runqueue.rs` |
-| Processes (thread groups) | `MAX_PROCESSES` = 512 | `runqueue.rs` |
+| Run queues | One per CPU, `RQ[c]`, each under its own lock | [sched/src/cpuq.rs](../../sched/src/cpuq.rs) |
+| Task table | One, with the pid index and wait registry, under the `RUN_QUEUE` `TrackedMutex` (the name is older than the split) | [sched/src/runqueue.rs](../../sched/src/runqueue.rs) |
+| Tasks (threads) | `MAX_TASKS` = 32768; the table's memory grows with use, 512 slots at a time ([mm/src/tasktab.rs](../../mm/src/tasktab.rs)) | `runqueue.rs` |
+| Processes (thread groups) | `MAX_PROCESSES` = 16384 | `runqueue.rs` |
 | CPUs | `MAX_CPUS` = 64 (dense logical index 0 = BSP) | `sched/src/lib.rs` |
 | Tick | 100 Hz per CPU, on an absolute grid, plus a per-CPU one-shot deadline timer | arch timers, [time.md](time.md) |
 | Slice | `BASE_SLICE_TICKS` = 4 ticks per deadline period (nice 0) | `task.rs` |
@@ -19,32 +20,36 @@ The `sched` crate runs every task in the system — user threads, the kernel's o
 
 ## How it works
 
-### The run queue and EEVDF
+### The task table, the run queues and EEVDF
 
 [sched/src/runqueue.rs](../../sched/src/runqueue.rs). Every runnable task carries a weight (from its nice value via Linux's `sched_prio_to_weight` table; one nice level ≈ 1.25× CPU share), a `vruntime` that advances by `ticks × VT_PER_TICK × NICE0_WEIGHT / weight` while it runs, and a `vdeadline = vruntime + slice/weight` renewed when it expires. A task is **eligible** when its `vruntime` is at or below the weighted average of the runnable set; `pick_next` returns the eligible task with the earliest virtual deadline. This is the same family as Linux ≥ 6.6's default scheduler. (Older documentation described "cooperative + preemptive round-robin with signed priority"; the signed priority survives as the nice value.)
 
-The queue is a fixed array of `Option<Box<Task>>` slots with four accelerators:
+**Per-CPU queues.** `RQ[c]` ([sched/src/cpuq.rs](../../sched/src/cpuq.rs)) owns only CPU `c`'s ready set, as a bitmap of table slots, and its dispatch state. An ordinary context switch — switch-back, pick, dispatch — takes only the CPU's own lock. The rules:
 
-- an **occupancy bitmap**, so scans skip empty slots. `RunQueue::live_slots()` iterates over a snapshot of it, and it is the only way the rest of `sched` walks tasks. Since lane procmax (2026-10-12) no loop runs over `0..MAX_TASKS`, so raising `MAX_TASKS` (1024 → 4096) costs nothing on the hot paths: a walk costs the live task count;
-- a **`maybe_ready` superset bitmap**, set whenever a `&mut Task` is handed out (the only way a task can become runnable — `tasks` is private so nothing bypasses it) and cleared only by `pick_next`; once per tick `pick_next` does a full scan that repairs it and counts misses (`ready_hint_miss`, 0 in every measured run). `pick_next` leaves the bit set for `Running` tasks. That makes the set a superset of everything runnable, so `min_vruntime`, which runs on every wake, walks this set rather than every task;
+- Lock order is `FUTEX_TABLE` → `RUN_QUEUE` → `RQ[i]`. The holder of an `RQ` lock never takes `RUN_QUEUE`, never allocates and never opens an IRQ window; no CPU waits for a second `RQ` lock while it holds one (balancing and stealing use `try_lock`).
+- A task goes between ready and running only on the CPU that owns it. A wake, which holds `RUN_QUEUE`, marks the slot, and `flush_woken` puts it on its target's queue at the latest when `RUN_QUEUE` is released.
+- A task that changes queue keeps its lag against the old queue's own reference, at most four ticks of it (`LAG_MAX`), and is placed anew against the reference of its new queue, so it can neither starve nor overrun its new neighbours.
+- An idle CPU steals from the others. The tick moves a task when another queue lags behind in virtual time by more than two ticks (`VT_PULL_THRESH`); tasks that only yield (`NR_LIGHT`) don't count as load.
+
+The task table is an array of `Option<Box<Task>>` slots, scanned only through accelerators:
+
+- an **occupancy bitmap**, so scans skip empty slots. `RunQueue::live_slots()` iterates over a snapshot of it, and it is the only way the rest of `sched` walks tasks. Since lane procmax (2026-10-12) no loop runs over `0..MAX_TASKS`, so raising `MAX_TASKS` costs nothing on the hot paths: a walk costs the live task count;
 - a **pid → slot index** (`4 × MAX_TASKS` entries, linear probing, backward-shift deletion, no tombstones). It is authoritative: every task with a non-zero pid is indexed, so a miss is final and does not fall back to a scan. A hit is still verified against the slot, and a failed verification falls back to the scan rather than give a wrong answer. The one in-place pid change, `take_over_leader`'s exchange, re-indexes both slots;
 - a **`parked` superset bitmap** of the tasks a wake scan must find: those parked on a port or wait channel, and timed futex waiters. `block_on_port_until` is the only writer of `blocked_on` and sets the bit, as does `note_timed_wait`. `unblock_port_tagged`, `widen_port_masks`, `wake_all_kwaiters` and the poll-deadline tick walk this set and clear bits lazily, and `pick_next`'s full scan repairs a missed bit (counted as a hint miss). Threads parked in untimed futex waits, which are most of a parallel build's threads, therefore never cost a poll wake.
 
 The lock-free `PID_TGID` side table (`tgid_of`) uses the same backward-shift scheme. It used to leave tombstones that only an insert recycled, so after a few thousand forks every miss walked the whole table.
-
-On the idle COSMIC desktop `pick_next` visits about 41 tasks instead of 256, at 873–1039 ns instead of ~1.85 µs (lane runqlock, 2026-09-25).
 
 ### Dispatch
 
 Each CPU runs `scheduler_run_loop` on its own static scheduler context:
 
 1. Open an `irq_window()` — the systemic guarantee that a CPU hosting only kernel wait loops still takes its local tick.
-2. Under one `RUN_QUEUE` hold: `pick_next`, set `on_cpu = Some(cpu)` and `Running`. The `on_cpu` claim guards against double dispatch: a task stays claimed until its CPU has switched back and its saved registers are complete.
+2. Under one hold of the CPU's own `RQ` lock: pick (or steal), set `on_cpu = Some(cpu)` and `Running`. The `on_cpu` claim guards against double dispatch: a task stays claimed until its CPU has switched back and its saved registers are complete.
 3. Publish the per-CPU identity — `CURRENT_PID`, `CURRENT_TGID`, `CURRENT_REPLY_PORT`, `CURRENT_AS` — set the kernel stack (TSS `rsp0` / per-CPU syscall stack on x86-64), load the task's page table, and `cpu_switch_to` the task.
-4. On switch-back: clear the per-CPU identity, **detach from the task's page table** (`arch_load_kernel_page_table`: reload the boot CR3 / clear TTBR0) so a freed table is never live on any CPU, then, under one `RUN_QUEUE` hold, charge vruntime and CPU time, release `on_cpu`, park a thread whose group was stopped meanwhile, and if the task is a Zombie log its exit status to `EXIT_LOG` *before* removing its slot (so a waiter on another CPU always finds it in one place or the other) and free its kernel stack.
-5. Nothing to run: `sti; hlt; cli` / `msr daifclr, #2; wfi; msr daifset, #2`.
+4. On switch-back: clear the per-CPU identity, **detach from the task's page table** (`arch_load_kernel_page_table`: reload the boot CR3 / clear TTBR0) so a freed table is never live on any CPU, then, under the same `RQ` lock (plus `RUN_QUEUE` only for a task that is a Zombie or was stopped), charge vruntime and CPU time, release `on_cpu`, park a thread whose group was stopped meanwhile, and if the task is a Zombie log its exit status to `EXIT_LOG` *before* removing its slot (so a waiter on another CPU always finds it in one place or the other) and free its kernel stack.
+5. Nothing to run: enter an [idle state](#idle-states).
 
-**One `RUN_QUEUE` acquisition per context switch.** The switch-back hold of step 4 is carried into the next iteration and used for its pick (step 2) instead of unlocking and re-locking (lane sigfast2). This only removes interleavings: "switch-back, then pick, with nothing between" was always a legal schedule. Three things must not run under the carried guard and so drop it: zombie teardown (exit hook, freeing the kernel stack), the idle path, and the loop's IRQ window — which therefore moved to just before the switch-back hold, after the per-CPU slots are cleared and the kernel page table is loaded, so every cycle still opens exactly one window. A `sched_yield` costs one `RUN_QUEUE` acquisition instead of four (the other two were the signal checks; see [signals.md](signals.md#the-lock-free-signal-hint)).
+**One run-queue lock acquisition per context switch.** The switch-back hold of step 4 is carried into the next iteration and used for its pick (step 2) instead of unlocking and re-locking (lane sigfast2). This only removes interleavings: "switch-back, then pick, with nothing between" was always a legal schedule. Three things must not run under the carried guard and so drop it: zombie teardown (exit hook, freeing the kernel stack), the idle path, and the loop's IRQ window — which therefore moved to just before the switch-back hold, after the per-CPU slots are cleared and the kernel page table is loaded, so every cycle still opens exactly one window. The signal checks on the way out need no lock either (see [signals.md](signals.md#the-lock-free-signal-hint)).
 
 **CPU accounting.** Each CPU keeps a syscall clock carried across context switches in `Task::sc_saved_*` (`sched::sysacct`), so `stime` in `/proc/<pid>/stat` and `getrusage` is the on-CPU time spent inside syscalls and `utime` is the rest (page faults, IRQs taken from user mode; kernel threads' time counts as `utime`). Before 2026-10-17 `stime` was 0 and all kernel time showed up as user time, which is how a desktop that spent 95–100 % of its CPU in `epoll_pwait` once looked like busy applications. The same clock records each syscall's entry time (`Task::sc_saved_t0`), so the census also has every completed call's wall time, and blocked time is wall minus on-CPU. A thread's CPU time moves to its leader when it is reaped (`dead_cpu_ns`), and a waited-for child's group total to the waiter's `c_cpu_ns` (`cutime`/`cstime`). `/proc/sysstat` breaks it down per thread and per (process, syscall); see [../development/debugging.md](../development/debugging.md#procfs-counters).
 
@@ -81,7 +86,7 @@ Publishing `Blocked` while still running is safe because IRQs are masked and `on
 
 The switch must save vector state because preemption interrupts a thread at an arbitrary instruction where every vector register may be live; the SysV "caller-saved" convention only covers calls the compiler can see. The first symptom was two MAME threads both running SSE `memcpy` and corrupting each other's XMM registers.
 
-The **kernel itself uses no FP/SIMD**. Both kernel targets are soft-float: x86-64 `-mmx,-sse,…,+soft-float`, AArch64 `+v8a,-neon,-fp-armv8` with the `softfloat` ABI ([targets/](../../targets)). Only the context-switch assembly touches vector registers, inside an explicit `.arch armv8-a+fp+simd` bracket on AArch64. This matters because the EL0 trap frame saves no vector state: when the AArch64 kernel was built `+neon`, LLVM lowered bulk copies on the file-backed fault path through `q0` and clobbered the faulting thread's `q0` on exactly 1 in 16 file-backed page touches ([arch-aarch64.md](arch-aarch64.md#a-soft-float-kernel)). No XSAVE/AVX state is managed on x86-64: `CR4.OSXSAVE` is never set, so userspace sees no AVX and libraries fall back to SSE paths.
+The **kernel itself uses no FP/SIMD**. Both kernel targets are soft-float: x86-64 `-mmx,-sse,…,+soft-float`, AArch64 `+v8a,-neon,-fp-armv8` with the `softfloat` ABI ([targets/](../../targets)). Only the context-switch assembly touches vector registers, inside an explicit `.arch armv8-a+fp+simd` bracket on AArch64. This matters because the EL0 trap frame saves no vector state: when the AArch64 kernel was built `+neon`, LLVM lowered bulk copies on the file-backed fault path through `q0` and clobbered the faulting thread's `q0` on exactly 1 in 16 file-backed page touches ([arch-aarch64.md](arch-aarch64.md#a-soft-float-kernel)). On x86-64 CPUs with AVX the switch also carries the upper halves of YMM0–15 ([arch-x86_64.md](arch-x86_64.md#fxsave-plus-avx-upper-halves)); AVX-512 state is not managed and not offered.
 
 ### CPU bring-up and dense CPU indices
 
@@ -98,7 +103,7 @@ APs initialise their per-CPU state and park in `sched::ap_entry` until the BSP c
 
 ### Lock-free per-CPU identity
 
-`current_pid()` and friends are on every syscall path, so they must not take `RUN_QUEUE`. The dispatch path publishes per-CPU slots for the running task's pid, tgid, reply port and address space; `tgid_of` for *another* pid uses a lock-free open-addressed pid→tgid side table (4096 slots, tombstones on removal) written only under `RUN_QUEUE` ([processes.md](processes.md#thread-groups-and-the-tgid-key)). The address-space slot lets the running task's page faults and mm syscalls take only the address space's `busy` flag ([memory.md](memory.md#address-spaces-and-vmas)).
+`current_pid()` and friends are on every syscall path, so they must not take `RUN_QUEUE`. The dispatch path publishes per-CPU slots for the running task's pid, tgid, reply port and address space; `tgid_of` for *another* pid uses a lock-free open-addressed pid→tgid side table (`4 × MAX_TASKS` slots, backward-shift deletion) written only under `RUN_QUEUE` ([processes.md](processes.md#thread-groups-and-the-tgid-key)). The address-space slot lets the running task's page faults and mm syscalls take only the address space's `busy` flag ([memory.md](memory.md#address-spaces-and-vmas)).
 
 ### Idle-CPU selection
 
@@ -106,7 +111,11 @@ APs initialise their per-CPU state and park in `sched::ap_entry` until the BSP c
 
 ### Affinity
 
-There is no per-task CPU pinning: the run queue is global and any CPU runs any task. `sched_getaffinity` reports one bit per online CPU; `sched_setaffinity` performs the permission check and otherwise accepts the mask without effect; `getcpu` reports CPU 0.
+`sched_setaffinity` stores the mask per thread (inherited by `clone` and `fork`) and enforces it: placement, stealing and balancing only use allowed CPUs, a caller that excludes its own CPU has moved before the call returns, and a mask without any online CPU is `EINVAL`. `sched_getaffinity` reports one bit per CPU the thread may use, `getcpu` the CPU it runs on.
+
+### Idle states
+
+The idle branch waits for an interrupt: `sti; hlt; cli` on x86-64, `wfi` on AArch64. On bare-metal Intel CPUs `idle=mwait` selects the MWAIT C-states instead ([arch/x86_64/src/cpuidle.rs](../../arch/x86_64/src/cpuidle.rs)): a ladder governor takes the deepest state whose residency fits the time to the next timer, and states deeper than C1E are used only when the local timer keeps running in them. A guest always halts. `/proc/cpuidle` (x86-64) lists the states with their use and time per CPU. Knobs: `idle=hlt|mwait|poll`, `cpuidle.off=1`, `cpuidle.max=N`, `intel_idle.max_cstate=N`, `idle.max_latency_us=N`.
 
 ### The `Stopped` state
 
@@ -157,9 +166,9 @@ Added 2026-10-07 for in-kernel drivers (the NVIDIA OpenRM shim is the first cons
 
 ## Design decisions
 
-### One global run queue, not per-CPU queues
+### From one global run queue to per-CPU queues
 
-*Choice:* one EEVDF queue under one lock, served by every CPU. *Why:* the workload is a few hundred threads on up to a handful of CPUs, and a single queue makes migration, wake-up placement and the `on_cpu` claim trivially correct; per-CPU queues bring load balancing and migration races. *Evidence that it holds up:* the lock's cost was measured rather than assumed. The "more than 50 % of ticks fail to take `RUN_QUEUE`" premise was **refuted** at 8.2 %, and there was no long holder — 99.9 % of holds were under 1 µs. The cost was *traffic*: ~760 k acquisitions/s on an "idle" desktop, four per synchronous server call. Removing those (a `send` to one's own port skips the wake scan; `call_port` takes a synchronous reply without the park protocol; `current_reply_port` reads a per-CPU slot) took tick lock failures from 8.2 % to 0.05–0.12 % (lane runq, 2026-09-18). Session start was the remaining hot spot — 338 k holds/s, 10.2 % of a CPU held, 18.9 % spent spinning, dominated by page faults looking up their own address space — and the per-CPU `CURRENT_AS` slot plus the pick bitmaps cut it to 38 k holds/s, 0.96 % held, 0.55 % contended (lane runqlock).
+*Choice:* one EEVDF queue under one lock at first, per-CPU queues since 2026-10-18; the task table, pids, wait channels and signals stay under the one `RUN_QUEUE` lock. *Why one queue at first:* the workload is a few hundred threads on a handful of CPUs, and a single queue makes migration, wake-up placement and the `on_cpu` claim trivially correct. *Why it was split:* with video playing on the laptop the pick and dispatch path spent about 0.3 CPU waiting for the lock, after everything cheaper had been done. *What came before the split:* the lock's cost was measured rather than assumed. The "more than 50 % of ticks fail to take `RUN_QUEUE`" premise was **refuted** at 8.2 %, and there was no long holder — 99.9 % of holds were under 1 µs. The cost was *traffic*: ~760 k acquisitions/s on an "idle" desktop, four per synchronous server call. Removing those (a `send` to one's own port skips the wake scan; `call_port` takes a synchronous reply without the park protocol; `current_reply_port` reads a per-CPU slot) took tick lock failures from 8.2 % to 0.05–0.12 % (lane runq, 2026-09-18). Session start was the remaining hot spot — 338 k holds/s, 10.2 % of a CPU held, 18.9 % spent spinning, dominated by page faults looking up their own address space — and the per-CPU `CURRENT_AS` slot plus the pick bitmaps cut it to 38 k holds/s, 0.96 % held, 0.55 % contended (lane runqlock).
 
 ### Kernel overhead is measured at the instruction, not guessed
 
@@ -183,10 +192,7 @@ A task left `Ready` on a CPU its affinity forbids while another CPU idles is pul
 
 ## Limitations and open work
 
-- No CPU affinity or pinning; `getcpu` reports 0 (it could now report `cpu_id()`).
 - No real-time scheduling classes; `sched_get_priority_max/min` return 0.
-- `pick_next` is still O(candidates) per dispatch; fine at today's task counts.
-- `RUN_QUEUE` contention is the remaining desktop cost: on the laptop during video playback the pick/dispatch path spun ~0.3 CPU waiting for the lock before the switch-back merge. Per-CPU run queues are the structural fix and have not been built; `/proc/rqhold` measures it.
 - More than 64 CPUs would need a wider TLB acknowledgement mask (and, on AArch64 beyond 256, a wider index table entry).
 - Plain `spin::Mutex` holders are invisible to `might_sleep()`; locks a sleeping path must not hold need to be `KSpinLock` or `TrackedMutex`.
 - (Fixed 2026-10-19, lane gpulock.) A console print made on a CPU that holds `VIRTIO_GPU` drained the console outbox into a framebuffer flush that spun for the lock it held. `fb_flush` now puts the dirty rectangle back when this CPU is the holder; the next flush, or the once-a-second console kick (`fb_flush_deferred`), sends it. `ktest=gpulock` reproduces it.
@@ -196,7 +202,7 @@ A task left `Ready` on a CPU its affinity forbids while another CPU idles is pul
 | What | Where |
 |---|---|
 | Dispatch, blocking, preemption, watchdog, per-CPU state | [sched/src/lib.rs](../../sched/src/lib.rs) |
-| Run queue and EEVDF | [sched/src/runqueue.rs](../../sched/src/runqueue.rs), [sched/src/task.rs](../../sched/src/task.rs) |
+| Task table, per-CPU queues, EEVDF | [sched/src/runqueue.rs](../../sched/src/runqueue.rs), [sched/src/cpuq.rs](../../sched/src/cpuq.rs), [sched/src/task.rs](../../sched/src/task.rs) |
 | Context switch | [sched/src/context.rs](../../sched/src/context.rs) |
 | Lock tracking and profiles | [sched/src/lockwatch.rs](../../sched/src/lockwatch.rs), [sched/src/idlestat.rs](../../sched/src/idlestat.rs), [sched/src/pcsample.rs](../../sched/src/pcsample.rs), [sched/src/gdwake.rs](../../sched/src/gdwake.rs) |
 | Kernel facilities | [sched/src/irqctx.rs](../../sched/src/irqctx.rs), [sched/src/ksync.rs](../../sched/src/ksync.rs), [sched/src/kthread.rs](../../sched/src/kthread.rs), [sched/src/workqueue.rs](../../sched/src/workqueue.rs), [sched/src/hrtimer.rs](../../sched/src/hrtimer.rs), [kernel/src/ktest.rs](../../kernel/src/ktest.rs) |

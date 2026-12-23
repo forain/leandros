@@ -1,5 +1,7 @@
 # vfast: per-CPU routing memo for plain stat (lane vfaststat, vp3 of docs vfspath)
 
+> **Historical numbers** (December 2026). The design description is current; the numbers are from that day.
+
 `fscore::vfast` (servers/fscore/src/vfast.rs) remembers only the ROUTING decision of a plain `stat`/`lstat`/`statx` path:
 normalised namespace path -> (port, `Serve`, volume-relative path <= 31 B, `st_dev`, ENOENT-definitive). The file state
 comes from the `Serve`'s own per-CPU path cache through `Serve::stat_peek` (the `lc_get(PC_KEY)` that `walk_fast` already

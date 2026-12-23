@@ -16,7 +16,8 @@ LeandrOS userland comes from three places and is linked three ways.
 | In-tree tests that need a full libc | `pthreadtest`, `sigtest`, `polltest`, `drmsmoke`, `vttest`, `ping` | musl, static (`<arch>-unknown-linux-musl`, clang/lld linker wrapper) | the same script (`MUSL_LINKED`) |
 | In-tree `std` crates and ports | `killmt`, `spawnwedge`, `ports/sysbus`, greetd, busd | musl, static (`-C relocation-model=static`) | each crate's own `build.sh` |
 | Sibling checkouts | brush, uutils coreutils, bottom, disks-rs | musl, static, through the clang musl wrapper | `scripts/build-all.sh` |
-| Prebuilt or cross-built third-party | COSMIC (including its panel applets, files, edit and screenshot), Mesa, libinput, Firefox, PipeWire, ripgrep, the portal | musl, **dynamic** against the shipped `ld-musl` | `ports/*` recipes, the artifacts tree, Alpine containers |
+| Alpine and `forain/leandros-apk` packages | COSMIC, Mesa, libinput, Firefox, git, ripgrep, podman, the portal, MAME | musl, **dynamic** against the shipped `ld-musl` (MAME is static) | the package lock in [ports/alpine](../../ports/alpine/) |
+| Repackaged or built C pieces | PipeWire with the LeandrOS sink, GStreamer's PipeWire plugin, the libseat/libudev shims | musl, dynamic | `ports/*` recipes, Alpine containers |
 
 All of it lands in one f2fs root image, packed by
 [scripts/mkfs-f2fs-populated.py](../../scripts/mkfs-f2fs-populated.py), which is also where
@@ -37,8 +38,8 @@ accounts, `/etc` files, icon themes and desktop entries are seeded.
   than a compatibility layer: it is how the desktop runs, and it works precisely because the
   kernel implements Linux's syscall numbers and semantics rather than a translation layer.
   When a port needs a change, the change goes into LeandrOS first, a build flag second, and a
-  source patch to the third-party project last — and never, by policy, into COSMIC (see
-  [../desktop/README.md](../desktop/README.md#almost-no-cosmic-source-patches)).
+  source patch to the third-party project last — into COSMIC only for upstream bugs (see
+  [../desktop/README.md](../desktop/README.md#few-cosmic-source-patches)).
 - **In-tree code is Rust by rule.** Programs, tests and probes written for LeandrOS are Rust
   crates under `userland/` or `ports/`; a capability worth keeping is rewritten as a crate
   rather than imported as C.

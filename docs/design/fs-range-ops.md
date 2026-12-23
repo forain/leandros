@@ -1,5 +1,7 @@
 # Range operations (lane fsrange)
 
+> **Record.** Built. Current description: [Filesystems](../servers/filesystems.md).
+
 fallocate, copy_file_range, the reflink ioctls, FIEMAP and SEEK_DATA/SEEK_HOLE
 (fscommon.md sec. 3/4, lane row 9). The pure Linux rules live in `servers/fscore/src/range.rs`
 (host-tested: `cargo test --lib range`); the VFS and the f2fs server act on the verdicts.

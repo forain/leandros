@@ -1,5 +1,7 @@
 # File-system perf baseline, 2026-12-08 (lane fsperf)
 
+> **Historical numbers** (2026-12-08, noisy host). Replaced by the [quiet baseline](fs-baseline-2026-12-10.md).
+
 x86_64 KVM, perfab `--groups fs --reps 3`, 2 vCPUs per guest, same f2fs / xfs images on both guests, Linux = Alpine edge 7.3.7-virt.
 **NOISY**: the host 1-min load was 9 to 34 during the run (limit for a clean baseline: 6) with other lanes' builds and farm runs active, so read the ratios as rough; re-take on a quiet host before gating on them. LeandrOS xfs is read-only; its `exec_small` row ran with errno 8 (ENOEXEC, xfs exec is not wired until lane 4; the time shown is the failing fork+exec, not a result).
 

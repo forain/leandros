@@ -188,7 +188,7 @@ Two further fixes landed with the bring-up:
   Device memory (runs of `0xDEAD`/`0xD0D0` vendor IDs) and raises **asynchronous** external aborts.
   Those sit pending behind `DAIF.A` until the scheduler unmasks for userspace, then all land at once
   as `[EXC] ESR=0xBE000011` (SError) with `ELR` at the userspace entry point — **implicating init,
-  which is innocent**. The cost is the RP1 devices (USB, Ethernet), none of which have drivers yet.
+  which is innocent**. The cost is the RP1 devices (USB, Ethernet), which had no drivers then; today the board code trains the link ([PCIe and RP1](#pcie-and-rp1)).
 - **`--rpi5` did not compile**: `sdhci` lacked the `read_blocks`/`flush` that `servers/f2fs` reaches
   through the `drivers::blkdev` alias.
 

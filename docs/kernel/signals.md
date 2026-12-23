@@ -13,7 +13,7 @@ LeandrOS implements POSIX signal delivery on both architectures with Linux's ABI
 | Syscalls (`kill`, `tgkill`, `rt_sigaction`, `rt_sigreturn`, `rt_sigsuspend`, `rt_sigtimedwait`, `pause`, `restart_syscall`) | [kernel/src/syscall.rs](../../kernel/src/syscall.rs) |
 | Return-to-user hooks | AArch64 [arch/aarch64/src/exception_asm.s](../../arch/aarch64/src/exception_asm.s); x86-64 [arch/x86_64/src/syscall.rs](../../arch/x86_64/src/syscall.rs) and [arch/x86_64/src/idt.rs](../../arch/x86_64/src/idt.rs) |
 
-Signals 1–64 are tracked as bitmasks: a per-thread `signal_pending` and `signal_mask`, a process-level `shared_signal_pending` on the leader, and dispositions (`signal_actions[64]`) on the leader. Each pending signal carries exactly one `SigInfo` payload.
+Signals 1–64 are tracked as bitmasks: a per-thread `signal_pending` and `signal_mask`, a process-level `shared_signal_pending` on the leader, and dispositions (`signal_actions[64]`) on the leader. A standard signal has one pending instance with one `SigInfo` payload; real-time signals (32–64) queue, each instance with its own payload.
 
 ## How it works
 
@@ -21,7 +21,7 @@ Signals 1–64 are tracked as bitmasks: a per-thread `signal_pending` and `signa
 
 - **Process-directed** (`kill(pid)`, `kill(-pgid)`, `killpg`, `kill(-1)`, timers, `SIGCHLD`): `deliver_signal_process` queues the bit on the leader's `shared_signal_pending` (Linux `signal->shared_pending`) and wakes a thread of the group that has the signal unmasked, *preferring a blocked one*. Whichever thread with it unmasked next returns to user space claims it; a signalfd read or `sigtimedwait` on any thread consumes it from there. Until lane epollsig the bit went straight into the chosen thread's private set, invisible to every other thread's signalfd (and stranded if that thread then blocked it). `SIGKILL`/`SIGSTOP` still go straight to the chosen thread, so no stale mask can hold them back. A thread id passed to `kill` names its process, as on Linux.
 - **Thread-directed** (`tgkill`, `tkill`, `raise()`, `pthread_kill`, `SIGEV_THREAD_ID` timers, synchronous faults): `deliver_signal` to that thread only.
-- **Permission**: `kill(2)` follows Linux `kill_ok_by_cred` (the sender's real or effective uid matches the target's real or saved uid, or the sender's euid is 0 — there are no capability sets), plus the exemptions for the caller's own thread group and `SIGCONT` within the caller's session. The check and the target lookup run under one `RUN_QUEUE` hold. The kernel's own sources — tty job control, `SIGCHLD`, POSIX timers, VT release/acquire — call `deliver_signal*` directly and are not subject to it, exactly as in-kernel `send_sig` is not on Linux.
+- **Permission**: `kill(2)` follows Linux `kill_ok_by_cred` (the sender's real or effective uid matches the target's real or saved uid, or the sender has `CAP_KILL` in the target's user namespace), plus the exemptions for the caller's own thread group and `SIGCONT` within the caller's session. The check and the target lookup run under one `RUN_QUEUE` hold. The kernel's own sources — tty job control, `SIGCHLD`, POSIX timers, VT release/acquire — call `deliver_signal*` directly and are not subject to it, exactly as in-kernel `send_sig` is not on Linux.
 - **Undeniable signals**: `SIGKILL` and `SIGSTOP` (`UNBLOCKABLE`) can never be blocked, caught or ignored. `sigprocmask` (and ppoll/pselect6 masks) silently strip them, `sigaction` rejects them with `EINVAL`, and process delivery does not gate them on any mask.
 - Every delivery also issues a broadcast poll wake, so a thread parked in `poll`/`epoll_wait`/`wait4`/`nanosleep` re-checks for a deliverable signal (see [event-loop.md](event-loop.md)).
 
@@ -124,7 +124,7 @@ Ctrl-T's task dump prints a stopped task as state `T` (see [../development/debug
 
 **Choice.** `signal_pending` is a bitmask and each signal has one `SigInfo` slot. Further instances of a real-time signal wait in one fixed pool (`sched/src/rtq.rs`), charged to the real user of the receiving process within its RLIMIT_SIGPENDING (default: 4096, a quarter of the pool) and to the creators of its user namespaces. What the namespaces of a user hold is counted apart from its own processes: all of them together get 4096, so containers that root starts share one allowance. The last quarter of the pool is kept for root of the initial namespace. Above the limit `sigqueue` and `timer_create` answer EAGAIN and a `kill` arrives without its payload; a POSIX timer reserves its place when it is created. `SigQ` in `/proc/<pid>/status` shows the count.
 
-**Why.** POSIX guarantees only a single pending instance of a standard signal, which is exactly what the bitmask models. A multi-entry queue per signal would multiply the per-signal cost inside `Task` — which `Task::new_kernel` materialises as a literal on the 128 KiB kernel stack (`scripts/check-stack-frames.py` guards that). Coalescing is visible where it matters: a POSIX timer whose signal is still pending counts the coalesced expiry as an overrun.
+**Why.** POSIX guarantees only a single pending instance of a standard signal, which is exactly what the bitmask models. A queue per signal would multiply the per-signal cost there — which `Task::new_kernel` materialises as a literal on the 128 KiB kernel stack (`scripts/check-stack-frames.py` guards that); a pool under the run-queue lock also needs no allocation when a timer posts from interrupt context. Coalescing is visible where it matters: a POSIX timer whose signal is still pending counts the coalesced expiry as an overrun.
 
 ### SIGKILL and SIGSTOP are enforced as undeniable
 
@@ -148,10 +148,8 @@ Ctrl-T's task dump prints a stopped task as state `T` (see [../development/debug
 
 ## Limitations and open work
 
-- No real-time signal queueing (above).
 - No core dumps; `WCOREDUMP` is never set.
 - `SIGEV_THREAD` has no kernel meaning (libc builds it on `SIGEV_THREAD_ID`); it is accepted and never signals.
-- `signalfd` reads carry `ssi_signo`, `ssi_code`, `ssi_pid`, `ssi_uid`, `ssi_status`, but not `ssi_overrun` or `ssi_ptr` for timer signals.
 - `TIOCSIG` on a pty takes the signal number by value, as Linux does (it was read through a pointer until lane tiocsig, 2026-10-24).
 - A default-kill signal that arrives while a non-leader `execve` is de-threading is forwarded to the exec rather than dropped; see [processes.md](processes.md#exec-fatal-signals-and-clone-racing-a-group-exit).
 

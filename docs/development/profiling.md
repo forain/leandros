@@ -7,7 +7,7 @@ samples taken since the previous read: `cpu tgid pid sc mode pc` (mode `u` user,
 masked): use `/proc/sysstat` for the user/kernel split and pcsample for where user time goes.
 
 `scripts/pcprof.py` symbolises a capture on the host from the binaries in the build output
-(`ports/firefox/out/<arch>` etc. mirrors the guest root) and the `/proc/<pid>/maps` captured at
+(any directory that mirrors the guest root) and the `/proc/<pid>/maps` captured at
 the same time:
 
 ```sh
@@ -16,7 +16,7 @@ cat /proc/pcsample >/dev/null; sleep 15; cat /proc/pcsample > /tmp/pcs.txt
 for p in $(ls /proc); do [ -r /proc/$p/maps ] && { echo "=== MAPS $p"; cat /proc/$p/maps; }; done >> /tmp/pcs.txt
 cat /tmp/pcs.txt
 # on the host:
-scripts/pcprof.py post.txt --root ports/firefox/out/aarch64 --tgid <content pid> --bucket 0x1000 --disasm 4
+scripts/pcprof.py post.txt --root <guest root copy> --tgid <content pid> --bucket 0x1000 --disasm 4
 ```
 
 It prints samples per thread and mode, per mapped file, the hottest symbols and addresses and

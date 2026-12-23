@@ -56,7 +56,7 @@ Zink was opt-in (`LEANDROS_ZINK=1`) until 2026-09-25, when GPU rendering became 
 Four independent blockers stood in the way:
 
 1. **The device.** OVMF needs VGA registers, so `virtio-gpu-gl-pci` could not be used on x86_64, and the runner's GL branch was dead code because `grep virtio-vga` also matches `virtio-vga-gl`. `virtio-vga-gl` satisfies both (`84f1d56`).
-2. **The guest driver.** Every Mesa in the tree was softpipe-only; it was rebuilt as `virgl,softpipe` — no LLVM needed.
+2. **The guest driver.** Every Mesa in the tree was softpipe-only; virgl had to be built in (it needs no LLVM).
 3. **Kernel gates.** The 3D gates demanded `VIRGL && RESOURCE_BLOB && CONTEXT_INIT`, and `virtio-vga-gl` without Venus offers no blob support, so every context was refused. The gate had to be fixed in both `ctx_create` and `submit_3d` (fixing only the first produced a context refused at its first draw). Upstream Linux creates a default capset-0 context lazily on the first `EXECBUFFER` and Mesa's virgl relies on it; `ctx_ensure()` does the same.
 4. **The DRM driver name.** card0 reported `leandros-drm` precisely so Mesa's loader would fall through to software; with virgl in the megadriver everything worked and Mesa still said `renderer: "softpipe"`. card0 now reports `virtio_gpu` ([drm-kms.md](drm-kms.md#driver-identity)).
 
@@ -114,7 +114,7 @@ Frame rates come from [`scripts/zinkbench.py`](../../scripts/zinkbench.py) (80 s
 
 ## Limitations and open work
 
-- Some upstream COSMIC defects remain visible on the GPU path (a cosmic-term exit use-after-free in iced's SCTK thread; cosmic-workspaces screencopy crashes under overview stress); policy is not to patch COSMIC except for approved correctness fixes such as the `weak_window` closed-window texture leak fix.
+- Some upstream COSMIC defects remain visible on the GPU path (a cosmic-term exit use-after-free in iced's SCTK thread; cosmic-workspaces screencopy crashes under overview stress); policy is not to patch COSMIC except for approved correctness fixes ([Desktop](../desktop/README.md#few-cosmic-source-patches)).
 - On the Mac, a Firefox content-area paint freeze appears in some long video runs on aarch64 (decode continues, no GPU errors); not root-caused.
 - virgl contexts are created with the debug name `leandros-venus` regardless of capset.
 
