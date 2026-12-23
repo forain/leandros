@@ -3516,6 +3516,32 @@ fn t_mkwrite() -> T {
     t.check(p.map_or(false, |p| a.finish_mkwrite(va, &p) == Fault::Handled) && a.write_user_buf(va, &[1, 2, 3]) && pc::dirty_in(key, key) == 1, "after the call it goes through, page dirty");
 
     clean();
+
+    // Between the holds of a large mprotect: the VMA has its new protection, the PTEs are still the old ones.
+    #[cfg(target_arch = "x86_64")]
+    let writable = |a: &AddressSpace, va: usize| { let e = mm::paging::leaf_pte(a.root(), va); e != 0 && e & 2 != 0 };
+    #[cfg(target_arch = "aarch64")]
+    let writable = |a: &AddressSpace, va: usize| { let e = mm::paging::leaf_pte(a.root(), va); e != 0 && e & (1 << 7) == 0 };
+    let rw = mm::vmm::PROT_READ | mm::vmm::PROT_WRITE;
+    for prot in [mm::vmm::PROT_READ, 0] {
+        a.wrprotect_cached(key, &[0]);
+        let p = plan(&mut a, base);
+        t.check(p.map_or(false, |p| a.finish_mkwrite(base, &p) == Fault::Handled) && writable(&a, base), "written page, writable");
+        t.check(a.mprotect_begin(base, P, prot), "first half of mprotect");
+        clean();
+        a.wrprotect_cached(key, &[0]);
+        t.check(!writable(&a, base), "written back meanwhile: no store without a fault");
+        t.check(a.mprotect(base, P, rw) && !writable(&a, base), "writable again: the first store still asks");
+    }
+    let anon = 0x6000_0000usize;
+    let child_root = unsafe { arch_alloc_page_table_root() };
+    t.check(child_root != 0 && a.map_lazy(anon, P, flags, false) && a.prefault_range(anon, 8).is_none() && writable(&a, anon), "anonymous page");
+    t.check(a.mprotect_begin(anon, P, 0), "first half of mprotect(PROT_NONE)");
+    if child_root != 0 {
+        let c = mm::cow::clone_as(&mut a, child_root);
+        t.check(c.is_some() && mm::paging::leaf_pte(a.root(), anon) == 0, "forked meanwhile: the parent keeps no entry of the shared page");
+    }
+    clean();
     drop(a);
     crate::syscall::mmap_file_ref(cap, false);
     pc::drop_file(key);

@@ -85,6 +85,8 @@ extern "C" {
     /// root `page_table_root` (not the root itself, never the kernel's shared
     /// nodes). Returns the number of 4 KiB table pages released.
     fn arch_free_user_page_tables(page_table_root: usize) -> usize;
+    /// Arch-provided: see [`count_user_page_tables`].
+    fn arch_count_user_tables(page_table_root: usize, from: usize, max: usize, next: *mut usize) -> usize;
     /// Arch-provided: unlink every user page-table node (below the root) that
     /// covers part of `[va, end)` and holds no entry at all, bottom-up, and
     /// hand each unlinked node's physical address to `sink(ctx, phys)`. The
@@ -155,6 +157,14 @@ pub fn user_reserved_range(i: usize) -> Option<(usize, usize)> {
 /// walk frees nodes, not frames. Returns the number of table pages freed.
 pub unsafe fn free_user_page_tables(page_table_root: usize) -> usize {
     arch_free_user_page_tables(page_table_root)
+}
+
+/// Page-table pages of a user address space (without the root) from address `from` on, in steps of about `max` directories of 1 GiB:
+/// the count and where to go on (`usize::MAX`: finished). The caller keeps the address space from changing during the call.
+pub unsafe fn count_user_page_tables(page_table_root: usize, from: usize, max: usize) -> (usize, usize) {
+    let mut next = usize::MAX;
+    let n = arch_count_user_tables(page_table_root, from, max, &mut next);
+    (n, next)
 }
 
 /// Map a single virtual page to a physical frame in the given address space.

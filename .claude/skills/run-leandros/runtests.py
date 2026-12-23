@@ -1022,6 +1022,7 @@ SUITES = {
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
     "oomtest": ["/bin/oomtest"],
+    "oomtables": ["/bin/oomtest sparse_tables"],  # kernel tables of large mappings count for their process (1G guest)
     "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait", "/bin/oomtest tmpfs_pwrite"],  # lane bufwait: fast
     "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
     "oomkheap": ["/bin/oomtest kheap_pressure"],  # lane kallocpol: kernel-heap OOM with a hog holding the rest (1G guest, like oomtest)
@@ -2101,6 +2102,7 @@ class FootTap:
 SMALL_RAM = {
     "oomtest": "1G",
     "oomfloor": "1G",
+    "oomtables": "1G",
     "oomkheap": "1G",
     "oomkfrag": "1G",
     "oomkslow": "1G",

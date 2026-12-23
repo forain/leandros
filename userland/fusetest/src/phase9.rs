@@ -101,6 +101,24 @@ pub unsafe fn phase9() {
     unlink(RELEASED.as_ptr());
     verdict(b"fpos_release_after_last_call", ok);
 
+    // an execve whose argument is in a mapped page that never comes waits alone: another program starts meanwhile, and a
+    // kill ends the one that waits
+    let map = mmap(core::ptr::null_mut(), 4096, 1, 2, f, 0) as *const u8;
+    let run = |arg: *const u8| child(|| {
+        let av = [b"fusetest\0".as_ptr(), arg, core::ptr::null()];
+        execve(b"/bin/fusetest\0".as_ptr(), av.as_ptr(), [core::ptr::null()].as_ptr());
+        2
+    });
+    let waiter = run(map);
+    let waits = wait_ms(waiter, 500) == -1;
+    let other = run(b"f4x\0".as_ptr());
+    let r = wait_ms(other, 3000);
+    syscall2(SYS_KILL, waiter as usize, 9);
+    let died = wait_ms(waiter, 3000) != -1;
+    if r == -1 { wait_ms(other, 3000); }
+    say(b"  execve waits="); num(waits as i64); say(b" another="); num(r as i64); say(b" killed="); num(died as i64); say(b"\n");
+    verdict(b"exec_args_wait_alone", map as isize > 0 && waits && r == 77 && died);
+
     // a stream: a write goes through while a read hangs
     let s = open(b"/tmp/fusemnt9/stream\0".as_ptr(), O_RDWR, 0);
     let holder = child(|| read1(s));
