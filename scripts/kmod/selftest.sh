@@ -41,6 +41,18 @@ build baddep; expect baddep deps python3 "$HERE/kmodpost.py" lib $arch kmod-badd
 # badfscore: a private copy of fscore state
 build badfscore || { echo "FAIL badfscore build"; tail -n 5 "$T/build-badfscore.log"; fail=1; }
 expect badfscore fscore-state python3 "$HERE/kmodpost.py" lib $arch kmod-badfscore "$SPEC" "$(lib badfscore)" "$NM"
+# whose static is it: fscore's own (also inside a function or an impl of fscore), or a module's in an impl of an fscore trait
+if python3 - "$HERE" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from kmodpost import SHARED_STATE as s
+theirs = ["_RNvNtCsgqeob90B2iT_6fscore5stack4PINS", "_RNvNvNtCs1_6fscore5vfast3tab3TAB", "_RNvNvMs0_NtCs1_6fscore7filemapNtB5_8Mappings3get1N",
+          "_RNvNvXs_NtC6fscore5synthNtB4_2FsNtNtB6_6traits8InodeOps4read1N", "_ZN6fscore5stack4PINS17h0123456789abcdefE"]
+ours = ["_RNvNvXs_NtCs2_10fat_server2rwNtB4_2FsNtNtCs1_6fscore6traits8InodeOps4read4DONE", "_RNvCs2_8kmod_fat3REG",
+        "_RNvNvXCs2_10fat_serverNtB2_2FsNtNtCs1_6fscore6traits3Dir4read4DONE"]
+sys.exit(not (all(map(s.match, theirs)) and not any(map(s.match, ours))))
+PY
+then echo "PASS fscore-owner"; else echo "FAIL fscore-owner"; fail=1; fi
 # badsimd: FP instruction in the text
 build badsimd || { echo "FAIL badsimd build"; tail -n 5 "$T/build-badsimd.log"; fail=1; }
 link "$(lib badsimd)" "$HERE/kmod.ld" "$T/badsimd.elf" && \

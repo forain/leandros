@@ -25,7 +25,9 @@ ALLOW_DEPS = {"nvidia-rm", "netctl-abi", "kmod-abi", "kmod-rt", "kmod-kapi", "km
 FORBIDDEN_CRATES = ["mm", "sched", "drivers", "usb", "kernel", "vfs", "boot", "ipc"]
 # fscore is linked into the kernel and into every file-system module. Its code may exist twice, its writable statics (mount
 # tables, hooks, counters) may not: the module's copy would silently differ from the kernel's.
-SHARED_STATE = re.compile(r"^(_ZN6fscore|_R.*?C(?:s[0-9a-zA-Z]*_)?6fscore)")
+# In a v0 name the first crate is the one that defines the symbol. A later fscore is only a type or trait in the path: a static
+# in a module's own `impl InodeOps for ...` is the module's.
+SHARED_STATE = re.compile(r"^(_ZN6fscore|_R(?:N[a-zA-Z]|[MX](?:s[0-9a-zA-Z]*_)?)*C(?:s[0-9a-zA-Z]*_)?6fscore)")
 FLAG_SOFTFLOAT_CHECKED, FLAG_PERMANENT, FLAG_UNLOADABLE = 1, 2, 4
 
 
