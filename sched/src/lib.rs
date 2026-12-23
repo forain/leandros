@@ -10148,6 +10148,9 @@ pub fn exit(code: i32) -> ! {
     };
     if pid != tgid { run_exit_teardown(pid); }
     if last { run_exit_teardown(tgid); }
+    // A leader that leaves before its threads: the process's resources stay, a
+    // descriptor table of its own goes with it as any thread's.
+    else if pid == tgid && fdkey::any() { run_own_table_hook(pid); }
 
     // `exithold` knob (lane grpkilltest): park here, so that a group kill finds
     // this thread inside exit() before every step below.
