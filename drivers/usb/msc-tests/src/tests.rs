@@ -666,19 +666,29 @@ fn cbw_tags_increment() {
     assert_eq!(bot.transport.0[2], bot.transport.0[0] + 2);
 }
 
+fn sync_cmds(d: &mut ScsiDisk<Mock>) -> usize { d.transport_mut().cmds.iter().filter(|&&c| c == 0x35).count() }
+
 #[test]
-fn flush_no_sense_and_recovered_are_success_and_cached() {
-    for key in [0u8, 1, 5] {
+fn refused_flush_is_not_sent_again() {
+    let mut d = ready(Mock::new(512, 64));
+    d.transport_mut().f.sync_key = Some(5); // ILLEGAL REQUEST
+    for _ in 0..3 { d.flush().unwrap(); }
+    assert!(d.sync_cache_unsupported());
+    assert_eq!(sync_cmds(&mut d), 1);
+}
+
+#[test]
+fn soft_error_does_not_stop_later_flushes() {
+    for key in [0u8, 1] { // NO SENSE, RECOVERED ERROR
         let mut d = ready(Mock::new(512, 64));
         d.transport_mut().f.sync_key = Some(key);
-        d.flush().unwrap();
-        assert!(d.sync_cache_unsupported(), "key {key}");
-        let n = d.transport_mut().cmds.iter().filter(|&&c| c == 0x35).count();
-        assert!(n >= 1);
-        d.flush().unwrap();
-        d.flush().unwrap();
-        let m = d.transport_mut().cmds.iter().filter(|&&c| c == 0x35).count();
-        assert_eq!(n, m, "SYNCHRONIZE CACHE re-issued after being found unsupported (key {key})");
+        for n in 1..=3 {
+            d.flush().unwrap();
+            assert_eq!(sync_cmds(&mut d), n, "one command per flush, no retries (key {key})");
+        }
+        assert!(!d.sync_cache_unsupported(), "key {key}");
+        d.transport_mut().f.sync_key = Some(3); // MEDIUM ERROR
+        assert!(d.flush().is_err(), "a real error after a soft one is reported (key {key})");
     }
 }
 

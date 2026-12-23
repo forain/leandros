@@ -188,6 +188,11 @@ impl<T: BulkTransport> ScsiDisk<T> {
         }
     }
 
+    /// SYNCHRONIZE CACHE did its work, though the device flags something: RECOVERED ERROR, or NO SENSE.
+    fn sync_done(e: &MscErr) -> bool {
+        matches!(e, MscErr::CheckCondition { key: SK_NO_SENSE | SK_RECOVERED_ERROR, .. })
+    }
+
     /// Error ladder: 3 attempts, then reset recovery, then 3 more.
     /// With `exact`, a data stage shorter than the buffer counts as failure.
     fn run(&mut self, cdb: &[u8], mut data: Data<'_>, exact: bool) -> Result<Completion, MscErr> {
@@ -222,7 +227,7 @@ impl<T: BulkTransport> ScsiDisk<T> {
                         return Ok(c);
                     }
                     Err(e) => {
-                        if !Self::retryable(&e) {
+                        if !Self::retryable(&e) || cdb[0] == 0x35 && Self::sync_done(&e) {
                             return Err(e);
                         }
                         last = e;
@@ -471,11 +476,11 @@ impl<T: BulkTransport> ScsiDisk<T> {
         Ok(())
     }
 
-    /// SYNCHRONIZE CACHE(10). Many USB sticks answer it with ILLEGAL REQUEST,
-    /// or with CHECK CONDITION carrying NO SENSE / RECOVERED ERROR (the
-    /// command completed but the bridge still flags it); none of these is a
-    /// data-loss condition, so they count as success and the command is not
-    /// issued again on this device.
+    /// SYNCHRONIZE CACHE(10). Many USB sticks answer it with ILLEGAL REQUEST:
+    /// they do not have the command, so it counts as success and is not issued
+    /// again on this device. CHECK CONDITION with NO SENSE or RECOVERED ERROR
+    /// says that this one flush was carried out; it says nothing about the
+    /// next, which is issued as ever.
     pub fn flush(&mut self) -> Result<(), MscErr> {
         if self.sync_cache_unsupported {
             return Ok(());
@@ -488,7 +493,8 @@ impl<T: BulkTransport> ScsiDisk<T> {
         self.bot.timeout_ms = saved;
         match r {
             Ok(_) => Ok(()),
-            Err(MscErr::CheckCondition { key: SK_ILLEGAL_REQUEST | SK_NO_SENSE | SK_RECOVERED_ERROR, .. }) => {
+            Err(e) if Self::sync_done(&e) => Ok(()),
+            Err(MscErr::CheckCondition { key: SK_ILLEGAL_REQUEST, .. }) => {
                 self.sync_cache_unsupported = true;
                 Ok(())
             }
