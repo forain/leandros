@@ -980,7 +980,7 @@ mod nr {
     pub const MKNOD:          usize = 33;
     pub const MKNODAT:        usize = 33;  // same on AArch64
     // poll / select / epoll (AArch64)
-    pub const SELECT:         usize = 270;
+    // No select here: only pselect6.
     pub const PSELECT6:       usize = 72;
     pub const EPOLL_CREATE1:  usize = 20;
     pub const EPOLL_CTL:      usize = 21;
@@ -2748,6 +2748,7 @@ fn dispatch_inner(
         TIME         => sys_time(a0),
 
         // ── poll / select / epoll (Phase 9) ───────────────────────────────────
+        #[cfg(not(target_arch = "aarch64"))]
         SELECT   => sys_select(a0, a1, a2, a3, a4, false, 0),
         PSELECT6 => sys_select(a0, a1, a2, a3, a4, true, a5),
         EPOLL_CREATE1  => sys_epoll_create1(a0),
