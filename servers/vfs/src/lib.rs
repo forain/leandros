@@ -7259,6 +7259,8 @@ fn link_walk(mid: u32, path: &[u8], follow: bool) -> Result<Option<Vec<u8>>, i32
         let mut p = if to == b"/" { Vec::new() } else { to.to_vec() };
         for c in todo.iter().rev().filter(|c| *c != b".") { p.push(b'/'); p.extend_from_slice(c); }
         if p.is_empty() { p.push(b'/'); }
+        // "name/.": the name is on the way there, too (`tmp_links`).
+        if todo.first().map_or(false, |c| c == b".") && is_tmp_path(&p) { p.extend_from_slice(b"/."); }
         Ok(Some(p))
     };
     let (mut todo, mut cur, mut links, mut pass) = (Vec::new(), root.clone(), 0, walks::Pass::new());
@@ -7854,7 +7856,14 @@ fn redirect_mount(n: Vec<u8>) -> Result<(Vec<u8>, Option<(u32, u8)>), i32> {
     // (Its links were followed before; one that appeared since is refused by the file system.)
     if sched::current_mntns() != 0 { return Ok((normalize_abs_floor(&n, 1), None)); }
     walks::spent(0, n.len())?;
-    ns0_mount_of(dots_walked(n)?)
+    let dot = n.ends_with(b"/.");
+    let (mut n, on) = ns0_mount_of(dots_walked(n)?)?;
+    // (Those two may drop a "/." at the end, which says for a link that it is not the last name: `tmp_links`.)
+    if dot && !n.ends_with(b"/.") && is_tmp_path(&n) {
+        n.truncate(strip_trailing_slash(&n).len());
+        n.extend_from_slice(b"/.");
+    }
+    Ok((n, on))
 }
 
 /// The path `n` of namespace 0 without `..`: each one is taken from where the names before it lead, links and mounts followed, as
@@ -9678,8 +9687,8 @@ fn tmp_links(input: &[u8], follow_final: bool, hops: &mut u32, work: &mut usize)
     // `cur` is a directory without links up to here, and the caller may search those on the way.
     let mut known = 0;
     let mut first = true;
-    // A link led to "name/.": what is found under the name is on the way, not the end of the path.
-    let mut dot_end = false;
+    // The path is, or a link led to, "name/.": what is found under the name is on the way, not the end of the path.
+    let mut dot_end = input.ends_with(b"/.");
     loop {
         if !core::mem::take(&mut first) { walks::look(*work)?; }
         let path = &cur[..];
