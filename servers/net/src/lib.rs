@@ -7638,13 +7638,6 @@ pub(crate) fn try_copy(s: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     Some(v)
 }
 
-/// Room for `more` bytes at the end of `v`, zeroed; false when memory cannot be had.
-pub(crate) fn try_grow(v: &mut alloc::vec::Vec<u8>, more: usize) -> bool {
-    if v.try_reserve(more).is_err() { return false; }
-    v.resize(v.len() + more, 0);
-    true
-}
-
 /// A `Vec<u8>` of length `n` with unspecified contents, for a buffer that is
 /// overwritten in full before anything reads it (a 128 KiB memset per segment
 /// was a visible share of loopback TCP). None when memory cannot be had.

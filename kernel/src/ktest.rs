@@ -241,7 +241,7 @@ fn t_vmatable() -> T {
                 let to = rnd(N - n + 1);
                 if full && a.find(va).is_some_and(|r| r.end >= va + n * PG) && m[to..to + n].iter().all(|p| p.is_none()) {
                     let d = MMAP_BASE + to * PG;
-                    if a.mremap_move(va, n * PG, d, n * PG, &[], false) != d as isize { bad += 1; }
+                    if a.mremap_move(va, n * PG, d, n * PG, false) != d as isize { bad += 1; }
                     else { for i in 0..n { m[to + i] = m[at + i].take(); } moves += 1; }
                 }
             }
