@@ -203,8 +203,9 @@ impl Vm {
     /// A nested translation is cached by (ASID, GPA): the whole guest is flushed on the next entry
     /// (no per-GPA INVLPGA for nested entries), which is also why range and page share this.
     fn npt_flush(&self) {
-        let vcpus: Vec<Option<Arc<Vcpu>>> = (0..KVM_MAX_VCPUS as usize).map(|i| self.vcpu(i)).collect();
-        let flush: Vec<&VcpuFlush> = self.arch.flush.iter().collect();
+        // No allocation: write-back gets here when memory is short.
+        let vcpus: [Option<Arc<Vcpu>>; KVM_MAX_VCPUS as usize] = core::array::from_fn(|i| self.vcpu(i));
+        let flush: [&VcpuFlush; KVM_MAX_VCPUS as usize] = self.arch.flush.each_ref();
         flush_all(&self.arch.flush_gen, &flush, |i| { if let Some(v) = &vcpus[i] { (kick_fn())(v); } }, core::hint::spin_loop);
     }
     pub(super) fn tlb_ipa(&self, _page: u64) { self.npt_flush(); }

@@ -71,6 +71,16 @@ impl Vm {
 
     /// Unmap `[ipa, ipa+len)` from stage 2: TLBI first, then unpin the frames.
     pub fn unmap_ipa(&self, ipa: u64, len: u64) {
+        // A small range without an allocation (`mm::vmm::HOOK_SMALL`): write-back comes here when memory is short.
+        const SMALL: usize = 64;
+        if ipa % 4096 == 0 && len <= SMALL as u64 * 4096 {
+            let (mut pas, mut n) = ([0u64; SMALL], 0usize);
+            self.s2.lock().unmap(ipa, len, |pa| { pas[n] = pa; n += 1; });
+            if n == 0 { return; }
+            self.tlb_range(ipa, len);
+            for &pa in &pas[..n] { if !archm::is_gicv_pa(pa) { kenv::unpin_user_page(pa as usize); } }
+            return;
+        }
         let mut pas: Vec<u64> = Vec::new();
         self.s2.lock().unmap(ipa, len, |pa| pas.push(pa));
         if pas.is_empty() { return; }
