@@ -82,8 +82,6 @@ pub const NOTIFY_DELETE: i32 = 6;
 
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
-#[cfg(feature = "kernel")]
-pub const S_IFLNK: u32 = 0o120000;
 
 pub fn u64_at(b: &[u8], o: usize) -> u64 {
     b.get(o..o + 8).map_or(0, |s| u64::from_le_bytes(s.try_into().unwrap()))
@@ -102,8 +100,6 @@ impl Attr {
         a[..n].copy_from_slice(&b[..n]);
         Attr(a)
     }
-    #[cfg(feature = "kernel")]
-    pub fn ino(&self) -> u64 { u64_at(&self.0, 0) }
     pub fn size(&self) -> u64 { u64_at(&self.0, 8) }
     pub fn blocks(&self) -> u64 { u64_at(&self.0, 16) }
     pub fn atime(&self) -> (i64, i64) { (u64_at(&self.0, 24) as i64, u32_at(&self.0, 48) as i64) }
@@ -114,8 +110,4 @@ impl Attr {
     pub fn uid(&self) -> u32 { u32_at(&self.0, 68) }
     pub fn gid(&self) -> u32 { u32_at(&self.0, 72) }
     pub fn rdev(&self) -> u32 { u32_at(&self.0, 76) }
-    #[cfg(feature = "kernel")]
-    pub fn is_dir(&self) -> bool { self.mode() & S_IFMT == S_IFDIR }
-    #[cfg(feature = "kernel")]
-    pub fn is_lnk(&self) -> bool { self.mode() & S_IFMT == S_IFLNK }
 }

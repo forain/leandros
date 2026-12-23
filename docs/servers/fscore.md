@@ -68,7 +68,7 @@ A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tr
 
 | Knob | Default | Meaning |
 |---|---|---|
-| `fscore.fs=` | all on | comma list; `none` or `-xfs`, `-fuse` keep that filesystem on its old server path (f2fs ignores the knob and `fscore=0\|1`: its old path was deleted) |
+| `fscore.fs=` | all on | comma list; `none` or `-xfs` keeps xfs on its old server path (f2fs and FUSE ignore the knob and `fscore=0\|1`: their old paths were deleted) |
 | `fscore.pcache=` | `1` | `0` off, `1` on, `verify` compare every hit with a fresh walk |
 | `tmpfs.memfs=` | `1` | `0` restores the old tmpfs in the VFS |
 | `memfd.memfs=` | `0` | `1`: `memfd_create` on memfs |

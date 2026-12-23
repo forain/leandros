@@ -102,8 +102,6 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         }
     }
     crate::fstype::init();
-    #[cfg(feature = "drv-fuse-fs")]
-    fuse_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     f2fs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     memfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     // /dev is a memfs instance (docs/design/devtmpfs.md).
