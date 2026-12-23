@@ -15664,9 +15664,7 @@ fn ns_ioctl(pid: u32, kind: u8, id: u16, cmd: usize, arg: usize) -> isize {
         0xb704 => { // NS_GET_OWNER_UID
             if k != 0 { return -22; }
             let uid = sched::ns::view_id(0, sched::ns::owner(id).0);
-            if arg == 0 { return -14; }
-            unsafe { sched::uaccess::copy_raw(arg as *mut u8, &uid as *const u32 as *const u8, 4); }
-            0
+            if sched::uaccess::write_user(arg, uid) { 0 } else { -14 }
         }
         _ => -25,
     }
