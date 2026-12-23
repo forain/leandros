@@ -36,24 +36,12 @@ stage_alpine() {
   PLAT="${LEANDROS_PW_PLATFORM:-$PLAT}"
   SNAP=$(mktemp -d "${TMPDIR:-/tmp}/pipewire-port-src.XXXXXX")
   cp "$HERE/build-in-alpine.sh" "$HERE"/*.c "$HERE"/*.h "$ROOT/ports/mesa/ssp_guard.c" "$SNAP/"
-  # sonames the image packs itself (keep in sync with ports/firefox/build.sh)
-  # ports/firefox/build.sh is gone (vanilla Alpine firefox); without it, pack everything
-  { sed -n '/^cat > "\$SNAP\/image-sonames.txt"/,/^EOF/p' "$ROOT/ports/firefox/build.sh" 2>/dev/null || true; } \
-    | sed '1d;$d' > "$SNAP/image-sonames.txt"
   # the locked packages: the container installs these files, without network (ports/alpine/portworld)
   rm -rf "$OUT/.pkgs-$ARCH".*; PKGS=$(mktemp -d "$OUT/.pkgs-$ARCH.XXXXXX")
   leandros_port_pkgs "$ROOT" pipewire "$ARCH" "$PLAT" "$PKGS" || { rm -rf "$SNAP" "$PKGS"; return 1; }
   MNT="-v $PKGS:/pkgs:ro"
   LIBC_DIR="$ART/musl-dynamic/sysroot/$ARCH/usr/lib"
   [ -f "$LIBC_DIR/libc.so" ] && MNT="$MNT -v $LIBC_DIR:/leandros-libc:ro"
-  n=0
-  for d in "$ART/m3-gl-stack/gpu-stage-$ARCH/usr/lib" \
-           "$ROOT/target/input-stack-sysroot/$ARCH/usr/lib" \
-           "$ART/m4-input-ship/$ARCH/usr/lib" \
-           "$ART/m3-gl-stack/sysroot-$ARCH/usr/lib"; do
-    [ -d "$d" ] || continue
-    MNT="$MNT -v $d:/imglib/$n:ro"; n=$((n + 1))
-  done
   # shellcheck disable=SC2086
   _rc=0
   LEANDROS_CT_ARGS="--network=none ${LEANDROS_CT_ARGS:-}" \
@@ -88,7 +76,7 @@ for ARCH in $ARCHS; do
     set -e
     echo "== $ARCH: Alpine pipewire + wireplumber + leandros-snd-sink =="
     stage_alpine "$ARCH" || { echo "Alpine staging failed (see $OUT/$ARCH.alpine.log)"; exit 1; }
-    grep -E '^(package|unresolved strong|sonames where)' "$OUT/$ARCH.alpine.log" || true
+    grep -E '^(package|unresolved strong)' "$OUT/$ARCH.alpine.log" || true
     T="$OUT/$ARCH"
     rm -rf "$T.new"
     cp -a "$OUT/$ARCH.alpine" "$T.new"
