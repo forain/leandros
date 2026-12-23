@@ -6466,19 +6466,15 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
         const ARCH_GET_FS: usize = 0x1003;
         const ARCH_GET_GS: usize = 0x1004;
         match code {
-            // A per-thread user GS base, restored on every return to user
-            // mode. wasm2c "segue" sandboxes (Firefox's RLBox libraries) put
+            // A per-thread user GS base. wasm2c "segue" sandboxes (Firefox's RLBox libraries) put
             // their memory base here and abort when this fails.
             ARCH_SET_GS => {
                 if addr >= 0x0000_8000_0000_0000 { return -1; } // EPERM: not a user address
-                sched::set_user_gs_base(addr as u64);
+                sched::context::set_current_gs_base(addr as u64);
                 0
             }
             ARCH_GET_GS => {
-                if !validate_user_ptr_aligned(addr, 8, 8) { return -14; }
-                let base = sched::get_user_gs_base();
-                let _ = sched::uaccess::write_user::<u64>(addr, base);
-                0
+                if sched::uaccess::write_user::<u64>(addr, sched::context::current_gs_base()) { 0 } else { -14 }
             }
             ARCH_SET_FS => {
                 // The register refuses a non-canonical address with #GP, here and at every switch back to the task.
@@ -6493,10 +6489,7 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
                 0
             }
             ARCH_GET_FS => {
-                if !validate_user_ptr_aligned(addr, 8, 8) { return -14; }
-                let base = sched::context::current_tls_base();
-                let _ = sched::uaccess::write_user::<u64>(addr, base);
-                0
+                if sched::uaccess::write_user::<u64>(addr, sched::context::current_tls_base()) { 0 } else { -14 }
             }
             _ => -22, // EINVAL
         }

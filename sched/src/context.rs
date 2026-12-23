@@ -34,6 +34,9 @@ pub struct CpuContext {
     /// 584. Saved/restored with vextractf128/vinsertf128 only while `AVX_ON`
     /// (CR4.OSXSAVE + XCR0 enabled by `arch::enable_sse`); zero otherwise.
     pub ymmh: [u8; 256],
+    /// The user GS base, at offset 840. While the kernel runs it is in `KERNEL_GS_BASE` (every entry from ring 3 does
+    /// `swapgs`, every exit does it again), so it is saved and loaded there.
+    pub gs_base: u64,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -118,7 +121,7 @@ impl UserFrame {
 #[cfg(target_arch = "x86_64")]
 const _: () = assert!(core::mem::offset_of!(CpuContext, rflags) == 576);
 #[cfg(target_arch = "x86_64")]
-const _: () = assert!(core::mem::offset_of!(CpuContext, ymmh) == 584);
+const _: () = assert!(core::mem::offset_of!(CpuContext, ymmh) == 584 && core::mem::offset_of!(CpuContext, gs_base) == 840);
 
 /// Non-zero once AVX state is enabled on this machine (set by the BSP in
 /// `arch::enable_sse` before any task switch that matters). Read by the
@@ -139,7 +142,7 @@ impl CpuContext {
             let mut fpu = [0u8; 512];
             fpu[0] = 0x7F; fpu[1] = 0x03;   // FCW
             fpu[24] = 0x80; fpu[25] = 0x1F; // MXCSR
-            Self { rbx: 0, rbp: 0, r12: 0, r13: 0, r14: 0, r15: 0, rsp: 0, fs_base: 0, fpu, rflags: 0, ymmh: [0; 256] }
+            Self { rbx: 0, rbp: 0, r12: 0, r13: 0, r14: 0, r15: 0, rsp: 0, fs_base: 0, fpu, rflags: 0, ymmh: [0; 256], gs_base: 0 }
         }
         #[cfg(target_arch = "aarch64")]
         {
@@ -260,6 +263,22 @@ pub fn current_tls_base() -> u64 {
     let v: u64;
     unsafe { core::arch::asm!("rdfsbase {}", out(reg) v, options(nomem, nostack, preserves_flags)); }
     v
+}
+
+/// The user GS base of the running task: user mode sets it without a system call too, with `wrgsbase`. See
+/// `CpuContext::gs_base` for where it is. Interrupts are off for the moment in which `gs:` is not this CPU's block.
+#[cfg(target_arch = "x86_64")]
+pub fn current_gs_base() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("pushfq", "cli", "swapgs", "rdgsbase {}", "swapgs", "popfq", out(reg) v); }
+    v
+}
+
+/// Set it. `base` is a user address: the instruction refuses a non-canonical one with #GP.
+#[cfg(target_arch = "x86_64")]
+pub fn set_current_gs_base(base: u64) {
+    debug_assert!(base < 1 << 47);
+    unsafe { core::arch::asm!("pushfq", "cli", "swapgs", "wrgsbase {}", "swapgs", "popfq", in(reg) base); }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -448,10 +467,12 @@ kthread_trampoline:
 .size kthread_trampoline, .-kthread_trampoline
 
 // One body, three entry points (lane ctxsw). The scheduler context never
-// uses FPU state (the kernel is soft-float) nor a user FS base, so the switch
+// uses FPU state (the kernel is soft-float) nor a user FS or GS base, so the switch
 // into it saves the task's and restores nothing, and the switch out of it
 // restores the task's and saves nothing: one FXSAVE and one FXRSTOR per task
 // switch instead of two of each, and no RDMSR/WRMSR pair for the scheduler.
+// Interrupts are off from the first CLI to the POPFQ: between the two SWAPGS
+// `gs:` is not this CPU's block. (An NMI, #MC or #DF does not rely on it.)
 .macro CPU_SWITCH name, savefs, savefpu, restfpu, restfs
 .global \name
 .type   \name, @function
@@ -475,9 +496,16 @@ kthread_trampoline:
     // Full x87/SSE state: live XMM registers of a preempted thread must
     // survive the switch (see CpuContext::fpu). Area is 16-byte aligned.
     pushfq
-    pop   rax
-    mov   [rdi + 576], rax
+    pop   r8
+    mov   [rdi + 576], r8
+    cli
 
+.if \savefs
+    swapgs
+    rdgsbase rax
+    swapgs
+    mov   [rdi + 840], rax
+.endif
 .if \savefpu
     fxsave64  [rdi + 64]
     cmp   byte ptr [rip + AVX_ON], 0
@@ -533,13 +561,17 @@ kthread_trampoline:
 
     // RFLAGS.AC <- the incoming task's (SMAP window); every other flag,
     // IF included, stays as it is now.
-    pushfq
-    pop   rax
-    and   rax, -0x40001
+.if \restfs
+    mov   rax, [rsi + 840]
+    swapgs
+    wrgsbase rax
+    swapgs
+.endif
+    and   r8, -0x40001
     mov   rdx, [rsi + 576]
     and   edx, 0x40000
-    or    rax, rdx
-    push  rax
+    or    r8, rdx
+    push  r8
     popfq
 
 .if \restfs
@@ -631,8 +663,6 @@ ymmh_load_live:
 .global iret_to_user
 .type   iret_to_user, @function
 iret_to_user:
-    // Establish this CPU's user-mode GS invariant (KERNEL_GS_BASE = per-CPU
-    // syscall block, GS_BASE = 0) before the first entry into user space.
     // Defined in arch-x86_64 (syscall.rs); resolved at kernel link time.
     call restore_user_gs
     mov ax, 0x1B
