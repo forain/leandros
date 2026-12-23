@@ -194,7 +194,7 @@ pub(crate) fn args_next(pid: u32, environ: bool, c: &mut SeqCur, out: &mut Vec<u
     }
 }
 
-/// All pieces of a producer as one [`Text`] (the paths that keep a snapshot in a tmpfs slot: `procfs.synth=0`).
+/// All pieces of a producer as one [`Text`] (`cmdline`, whose snapshot is kept in a tmpfs slot).
 pub(crate) fn whole(next: impl Fn(&mut SeqCur, &mut Vec<u8>) -> Result<bool, i32>) -> Text {
     let (mut t, mut c, mut b) = (Text::new(), SeqCur::default(), Vec::new());
     loop {
