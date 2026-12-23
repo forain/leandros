@@ -73,6 +73,7 @@ pub mod cmdline_redact;
 /// Overlay plumbing: real-layer helpers, per-mount pseudo-pid creds.
 pub mod ovl;
 mod tmppool;
+mod plock;
 mod procmem;
 pub use fscore::text::Text;
 use procmem::MapsKind;
@@ -2649,7 +2650,7 @@ pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
         tbl.fds.set(fd, handle_entry(h));
         replaced
     };
-    if let Some((old, old_ofd)) = replaced { let last = fdref_release(&old); release_vnode(old, pid, last); ofd::put(old_ofd); }
+    if let Some((old, old_ofd)) = replaced { posix_locks_closed(&old, pid); let last = fdref_release(&old); release_vnode(old, pid, last); ofd::put(old_ofd); }
     fd as isize
 }
 
@@ -13294,6 +13295,7 @@ fn handle_close(pid: u32, fd: usize) -> Message {
     let closed_ofd = tbl.fds[fd].ofd;
     tbl.fds.clear_counted(fd);
     drop(tbls);
+    posix_locks_closed(&kind, pid);
     // The object's reference goes after the table lock; for a mounted file the same step says whether another descriptor
     // (a dup, a queued copy) still names the open-file slot.
     let mut still_referenced = false;
@@ -13311,7 +13313,6 @@ fn handle_close(pid: u32, fd: usize) -> Message {
     }
     // Last reference anywhere → the epoll layer drops its registrations on it.
     ofd::put(closed_ofd);
-    if let Some(key) = lock_key_of(&kind) { release_locks(key, pid); }
 
     match kind {
         VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
@@ -13779,7 +13780,7 @@ pub fn clone_transfer(tf: &TransferFd) -> TransferFd {
 /// and for a `DynamicDevice` it sends VFS_CLOSE and recycles the open id.
 ///
 /// Releasing here was wrong on its own terms too: it passed the *receiver's*
-/// pid to `release_vnode`, so `release_locks` dropped whatever advisory locks
+/// pid to `release_vnode`, which then also dropped whatever advisory locks
 /// the receiver happened to hold on that vnode through an unrelated fd of its
 /// own — for a descriptor the receiver never even took delivery of.
 pub fn import_fd(pid: u32, tf: TransferFd, cloexec: bool) -> isize {
@@ -13876,9 +13877,9 @@ pub fn rekey_table(from: u32, to: u32) {
 /// reference, release the process's POSIX locks on it, send the mount's VFS_CLOSE when it was the last reference to
 /// the open-file slot, and drop the other kinds' refs as `pipe_ref_dec`. Caller must NOT hold the table lock.
 fn retire_replaced_fd(old: VnodeKind, old_ofd: u32, pid: u32) {
+    posix_locks_closed(&old, pid);
     let last = fdref_release(&old);
     ofd::put(old_ofd);
-    if let Some(key) = lock_key_of(&old) { release_locks(key, pid); }
     match old {
         VnodeKind::MountedFile { port, file_id } => {
             if last && fscore::serve::with_direct(port, |sv| sv.close_direct(file_id as u64)).is_none() {
@@ -13894,12 +13895,11 @@ fn retire_replaced_fd(old: VnodeKind, old_ofd: u32, pid: u32) {
 
 /// Release whatever the vnode behind a closed fd was holding: pipe endpoint
 /// refcounts, eventfd/timerfd pool slots, dynamic-device handles, ephemeral
-/// tmpfs entries, and advisory locks. Shared by every path that retires an fd
+/// tmpfs entries (not the POSIX locks: `posix_locks_closed`). Shared by every path that retires an fd
 /// (close_all on exit, the O_CLOEXEC sweep on exec) so they can't drift apart.
 /// Caller must NOT hold the FD_TABLES lock.
 /// `last_mount`: the answer of [`fdref_release`] (or the in-flight drop) for this entry.
 fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
-    if let Some(key) = lock_key_of(&kind) { release_locks(key, pid); }
     match kind {
         VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
             pipe_drop_ref(ring, is_write, rdwr);
@@ -13967,7 +13967,7 @@ fn handle_exec_cloexec(pid: u32) -> Message {
     // `$(...)` read_to_string and every `a | b` reader blocked forever waiting
     // for a writer count that could no longer reach zero.
     for e in closed {
-        if !matches!(e.kind, VnodeKind::None) { let last = fdref_release(&e.kind); release_vnode(e.kind, pid, last); }
+        if !matches!(e.kind, VnodeKind::None) { posix_locks_closed(&e.kind, pid); let last = fdref_release(&e.kind); release_vnode(e.kind, pid, last); }
     }
     ok_reply()
 }
@@ -13994,6 +13994,7 @@ fn handle_close_all(pid: u32) -> Message {
                 from = fd[0] + 1;
                 g.fds.clear_counted(fd[0])
             };
+            posix_locks_closed(&e.kind, owner);
             ofd::put(e.ofd);
             let last = fdref_release(&e.kind);
             release_vnode(e.kind, owner, last);
@@ -14005,68 +14006,29 @@ fn handle_close_all(pid: u32) -> Message {
 
 // ── Advisory file locking (flock + fcntl F_GETLK/F_SETLK/F_SETLKW) ──────────────
 //
-// Locks are keyed by vnode identity (tmpfs slot, or mount port + remote file_id)
-// rather than by fd, so dup()'d fds and separate opens of the same path share
-// the same lock domain. As on Linux, flock() and fcntl() locks live in one table
-// but never see each other. A flock() lock and an OFD lock belong to the open file
-// description: every descriptor that names it (a dup, a child's copy) may release
-// it, and the last close does. A POSIX fcntl lock belongs to the process.
+// Locks are keyed by the file (`lock_key`), not by the descriptor, so all opens of
+// one file share a lock domain. The table is `plock`. As on Linux, flock() and
+// fcntl() locks never see each other. A flock() lock and an OFD lock belong to the
+// open file description: every descriptor that names it (a dup, a child's copy) may
+// release it, and the last close does. A POSIX fcntl lock belongs to the process,
+// which loses all it has on a file as soon as it closes any descriptor of the file.
 //
 // A call holds the file while it finds out what to lock, but not while it waits
 // for the lock: that may take for ever, and a task with a reference cannot be
 // killed. After the grant it looks again (Linux `fcntl_setlk`): a lock whose
 // descriptor or description is gone by then is dropped, nobody else would.
 
-// 64 -> grown on demand up to this ceiling (lane fdmax): a database or a build
-// holding one lock per open file hit ENOLCK at 64 locks system-wide.
-const MAX_LOCKS: usize = 1 << 16;
+use plock::{LockKey, Owner as LockOwner};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LockKey { Tmp(usize), Mount(u32, u32), Ino(u32, u64) }
-
-#[derive(Clone, Copy)]
-struct LockRecord {
-    key:       LockKey, // lock domain: the inode (tmpfs index, or mount port + inode)
-    slot:      LockKey, // the open-file slot the lock was taken through (released by its close)
-    pid:       u32,
-    /// Owning open file description of a flock or OFD lock (F_OFD_SETLK);
-    /// 0 = a process-owned record (POSIX fcntl).
-    ofd:       u32,
-    /// flock(2): no conflict with the fcntl ones.
-    flock:     bool,
-    start:     u64,
-    end:       u64, // exclusive upper bound; u64::MAX == to EOF
-    exclusive: bool,
-    in_use:    bool,
-}
-
-impl LockRecord {
-    const fn empty() -> Self {
-        Self { key: LockKey::Tmp(0), slot: LockKey::Tmp(0), pid: 0, ofd: 0, flock: false, start: 0, end: 0, exclusive: false, in_use: false }
-    }
-}
-
-static LOCKS: Mutex<alloc::vec::Vec<LockRecord>> = Mutex::new(alloc::vec::Vec::new());
-/// Records in use in `LOCKS` (bumped under the lock): close skips the table scan (and its global lock) while no lock exists.
+static LOCKS: Mutex<plock::Table> = Mutex::new(plock::Table::new());
+/// Records in `LOCKS` (stored under its lock): close skips the table (and its global lock) while no lock exists.
 static LOCKS_LIVE: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
-/// Store `rec` in a free record, growing the table if none is free. False:
-/// ENOLCK.
-fn lock_insert(locks: &mut alloc::vec::Vec<LockRecord>, rec: LockRecord) -> bool {
-    if let Some(slot) = locks.iter_mut().find(|l| !l.in_use) { *slot = rec; LOCKS_LIVE.fetch_add(1, atomic::Ordering::Release); return true; }
-    if locks.len() >= MAX_LOCKS || locks.try_reserve(1).is_err() { return false; }
-    locks.push(rec);
-    LOCKS_LIVE.fetch_add(1, atomic::Ordering::Release);
-    true
-}
-
-/// Identify the lock domain of a vnode. Only regular tmpfs/mounted files are lockable.
-fn lock_key_of(kind: &VnodeKind) -> Option<LockKey> {
-    match kind {
-        VnodeKind::TmpFile { idx, .. }           => Some(LockKey::Tmp(*idx)),
-        VnodeKind::MountedFile { port, file_id }  => Some(LockKey::Mount(*port, *file_id)),
-        _ => None,
-    }
+fn with_locks<R>(f: impl FnOnce(&mut plock::Table) -> R) -> R {
+    let mut t = LOCKS.lock();
+    let r = f(&mut t);
+    LOCKS_LIVE.store(t.len(), atomic::Ordering::Release);
+    r
 }
 
 /// st_ino of an open mounted file, asked of its mount server. A mount server's
@@ -14149,36 +14111,45 @@ fn mounted_ino(port: u32, file_id: u32) -> Option<u64> {
     if ino == 0 { None } else { Some(ino) }
 }
 
-/// (lock domain, open-file slot) of a vnode. The domain is what conflicts are
-/// decided on; the slot is what a close releases.
-fn lock_domain_of(kind: &VnodeKind) -> Option<(LockKey, LockKey)> {
-    let slot = lock_key_of(kind)?;
-    let dom = match kind {
-        VnodeKind::MountedFile { port, file_id } =>
-            mounted_ino(*port, *file_id).map(|i| LockKey::Ino(*port, i)).unwrap_or(slot),
-        _ => slot,
-    };
-    Some((dom, slot))
-}
-
-fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
-    a_start < b_end && b_start < a_end
-}
-
-/// Find another pid's lock on `key` that conflicts with a request for `[start,end)`.
-/// A conflict requires either side to be exclusive (two shared locks never conflict).
+/// The file that locks on a descriptor of `kind` and description `ofd` are on (Linux: its inode). None: no locks here.
 ///
-/// `ofd != 0` asks as an open file description: only records of that same
-/// description are its own. `ofd == 0` asks as a process: its own records
-/// are the process-owned ones of `pid`; an OFD lock always conflicts.
-/// `flock`: which of the two kinds of lock is asked for.
-fn find_conflict(locks: &[LockRecord], key: LockKey, flock: bool, pid: u32, ofd: u32, start: u64, end: u64, exclusive: bool) -> Option<LockRecord> {
-    locks.iter().find(|l| {
-        l.in_use && l.key == key && l.flock == flock
-            && (if ofd != 0 { l.ofd != ofd } else { l.ofd != 0 || l.pid != pid })
-            && ranges_overlap(l.start, l.end, start, end)
-            && (exclusive || l.exclusive)
-    }).copied()
+/// The files of eventfd, timerfd and the like share one inode on Linux, so locks on two of them conflict; so they do here.
+fn lock_key(kind: &VnodeKind, ofd: u32) -> Option<LockKey> {
+    const DEV: u8 = 1;
+    const PIPE: u8 = 2;
+    const STATIC: u8 = 3;
+    const SYS: u8 = 4;
+    const NS: u8 = 5;
+    const MQ: u8 = 6;
+    const ANON: u8 = 7;
+    const DESC: u8 = 8;
+    Some(match *kind {
+        // A hard link has a slot of its own.
+        VnodeKind::TmpFile { idx, .. } => LockKey::Tmp(tmp_owner(&TMP_FILES.lock(), idx)),
+        VnodeKind::MountedFile { port, file_id } => {
+            // A remote filesystem is not asked: its daemon may never answer, and a close comes here too.
+            let ino = if fscore::fast::remote(port) { fscore::serve::get(port).and_then(|sv| sv.file_info(file_id as u64)).map(|f| f.0) }
+                      else { mounted_ino(port, file_id) };
+            ino.map_or(LockKey::Mount(port, file_id), |i| LockKey::Ino(port, i))
+        }
+        VnodeKind::Pipe { ring, .. } => LockKey::Other(PIPE, ring as u64),
+        VnodeKind::RamFile { data, is_dir: true, .. } => LockKey::Other(STATIC, path_ino(data, 3)),
+        VnodeKind::RamFile { data, .. } => LockKey::Other(STATIC, data.as_ptr() as u64),
+        VnodeKind::SysBlock { dev, level, .. } => LockKey::Other(SYS, (dev as u64) << 8 | level as u64),
+        VnodeKind::NsFd { kind, id } => LockKey::Other(NS, (kind as u64) << 32 | id as u64),
+        VnodeKind::Mq { slot } => LockKey::Other(MQ, slot as u64),
+        VnodeKind::BlockDev { dev, .. } => LockKey::Other(DEV, 1 << 63 | block::dev_rdev(dev)),
+        VnodeKind::DynamicDevice { port, dev_id, .. } => LockKey::Other(DEV, lookup_device_rdev(port, dev_id)),
+        VnodeKind::Pty { .. } | VnodeKind::DevStdio { .. } | VnodeKind::DevVt { .. } | VnodeKind::DevNull | VnodeKind::DevZero
+        | VnodeKind::DevFull | VnodeKind::DevMem { .. } | VnodeKind::DevWatchdog | VnodeKind::DevUrandom | VnodeKind::DevFb { .. } =>
+            LockKey::Other(DEV, char_dev_rdev(kind)),
+        VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::SignalFd { .. } | VnodeKind::Inotify { .. }
+        | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } => LockKey::Other(ANON, 0),
+        VnodeKind::PidFd { pid } => LockKey::Other(ANON, pid as u64),
+        // Nobody can open a socket a second time: its description is as good as its inode.
+        VnodeKind::SockAlias { .. } if ofd != 0 => LockKey::Other(DESC, ofd as u64),
+        _ => return None,
+    })
 }
 
 /// The key a waiter for a lock on `key` (F_SETLKW, blocking flock) parks on and
@@ -14192,6 +14163,8 @@ fn lock_wake_key(key: LockKey) -> u64 {
             0x8000_0000 | (port.wrapping_mul(0x9E37_79B1) ^ file_id) & 0x7fff_ffff,
         LockKey::Ino(port, ino) =>
             0x8000_0000 | (port.wrapping_mul(0x9E37_79B1) ^ (ino as u32) ^ ((ino >> 32) as u32).wrapping_mul(0x85EB_CA6B)) & 0x7fff_ffff,
+        LockKey::Other(class, n) =>
+            0x8000_0000 | ((class as u32).wrapping_mul(0x9E37_79B1) ^ (n as u32) ^ ((n >> 32) as u32).wrapping_mul(0x85EB_CA6B)) & 0x7fff_ffff,
     };
     sched::poll_key(sched::poll_class::FLOCK, index)
 }
@@ -14201,26 +14174,6 @@ fn lock_wake_key(key: LockKey) -> u64 {
 /// backstop for a release path added later without one.
 const LOCK_WAIT_BACKSTOP_NS: u64 = 1_000_000_000;
 
-/// Clear every record on `key` held by `pid` that `pick` selects, and wake
-/// the domain's waiters if any was cleared. Every release of a lock record
-/// goes through here (LOCK_UN, F_UNLCK, close, exit, exec, and a grant that
-/// supersedes the holder's own older range), so a waiter cannot miss one.
-/// Called with `locks` held; the wake happens after the caller drops it.
-#[must_use]
-fn locks_clear(locks: &mut [LockRecord], key: LockKey, flock: bool, pid: u32, ofd: u32,
-               mut pick: impl FnMut(&LockRecord) -> bool) -> bool {
-    let mut cleared = false;
-    for l in locks.iter_mut() {
-        let own = if ofd != 0 { l.ofd == ofd } else { l.ofd == 0 && l.pid == pid };
-        if l.in_use && l.key == key && l.flock == flock && own && pick(l) {
-            *l = LockRecord::empty();
-            LOCKS_LIVE.fetch_sub(1, atomic::Ordering::Release);
-            cleared = true;
-        }
-    }
-    cleared
-}
-
 /// Wake the waiters for a lock on `key` (after some record on it was cleared).
 fn locks_released(key: LockKey) { sched::wake_poll_key(lock_wake_key(key)); }
 
@@ -14229,34 +14182,20 @@ fn locks_released(key: LockKey) { sched::wake_poll_key(lock_wake_key(key)); }
 /// `watched`, so this runs from `ofd::release`, with no lock held.
 pub(crate) fn ofd_locks_dropped(id: u32) {
     while LOCKS_LIVE.load(atomic::Ordering::Acquire) != 0 {
-        let key = {
-            let mut locks = LOCKS.lock();
-            let Some(key) = locks.iter().find(|l| l.in_use && l.ofd == id).map(|l| l.key) else { return };
-            for l in locks.iter_mut() {
-                if l.in_use && l.ofd == id && l.key == key { *l = LockRecord::empty(); LOCKS_LIVE.fetch_sub(1, atomic::Ordering::Release); }
-            }
-            key
-        };
+        let Some(key) = with_locks(|t| t.drop_ofd(id)) else { return };
         locks_released(key);
     }
 }
 
-/// Release every POSIX lock `pid` holds on `key`.
-fn release_locks(slot: LockKey, pid: u32) {
+/// Process `pid` closed a descriptor of `kind`, which is out of the table: its POSIX locks on that file go, whatever
+/// descriptors of the file it still has. Before the descriptor's reference to the file does, so that the file can still
+/// be told. A process without such locks pays for one look at the table, and nobody does while there are no locks at all.
+fn posix_locks_closed(kind: &VnodeKind, pid: u32) {
     if LOCKS_LIVE.load(atomic::Ordering::Acquire) == 0 { return; }
     let pid = sched::tgid_of(pid);
-    let mut woke: Option<LockKey> = None;
-    {
-        let mut locks = LOCKS.lock();
-        for l in locks.iter_mut() {
-            if l.in_use && l.ofd == 0 && l.slot == slot && l.pid == pid {
-                woke = Some(l.key);
-                *l = LockRecord::empty();
-                LOCKS_LIVE.fetch_sub(1, atomic::Ordering::Release);
-            }
-        }
-    }
-    if let Some(k) = woke { locks_released(k); }
+    if !LOCKS.lock().has_posix(pid) { return; }
+    let Some(key) = lock_key(kind, 0) else { return };
+    if with_locks(|t| t.drop_owner(&LockOwner { key, flock: false, pid, ofd: 0 })) { locks_released(key); }
 }
 
 /// Get a lock: `try_grant` is the attempt, `Some` its reply. With `wait` the
@@ -14284,29 +14223,40 @@ fn lock_get(key: LockKey, hold: FileRef, wait: bool, mut try_grant: impl FnMut()
 /// closed meanwhile, that close may have come too early to see the new record.
 fn lock_owner_check(ofd: u32) { if !ofd::live(ofd) { ofd_locks_dropped(ofd); } }
 
-/// Resolve an `l_whence`/`l_start`/`l_len` triple (from `struct flock`) into an
-/// absolute `[start, end)` byte range. SEEK_CUR/SEEK_END are only resolvable for
-/// tmpfs vnodes, whose position/size VFS tracks directly.
-fn resolve_lock_range(kind: &VnodeKind, whence: i16, l_start: i64, l_len: i64) -> Option<(u64, u64)> {
-    const SEEK_SET: i16 = 0;
-    const SEEK_CUR: i16 = 1;
-    const SEEK_END: i16 = 2;
-    let base: i64 = match whence {
-        SEEK_SET => 0,
-        SEEK_CUR => match kind { VnodeKind::TmpFile { .. } => tmp_pos_get(kind) as i64, _ => return None },
-        SEEK_END => match kind {
-            VnodeKind::TmpFile { idx, .. } => TMP_FILES.lock()[*idx].len as i64,
-            _ => return None,
-        },
+/// What `l_whence` of a `struct flock` counts from: 0, the position of the description, the size of the file. As on
+/// Linux, 0 for what has none (a block device has a position, but its node has no size). None: no such `l_whence`.
+fn lock_base(e: &FdEntry, whence: i16) -> Option<i64> {
+    Some(match (whence, &e.kind) {
+        (0, _) => 0,
+        (1, VnodeKind::MountedFile { port, file_id }) => {
+            let mut m = Message::empty();
+            m.tag = VFS_LSEEK;
+            m.data[0..8].copy_from_slice(&(*file_id as u64).to_le_bytes());
+            m.data[16..24].copy_from_slice(&1u64.to_le_bytes());
+            reply_val(&call_port(*port, m)).max(0)
+        }
+        (1, VnodeKind::TmpFile { ofd, .. }) if *ofd != 0 => tmp_pos_get(&e.kind) as i64,
+        (1, VnodeKind::BlockDev { pos, .. } | VnodeKind::DevMem { pos }) => *pos as i64,
+        (1, VnodeKind::DevFb { pos }) => *pos as i64,
+        (1, _) => desc_pos(e) as i64,
+        (2, VnodeKind::MountedFile { port, file_id }) => mounted_stat(*port, *file_id).map_or(0, |s| s.1 as i64),
+        (2, VnodeKind::TmpFile { idx, .. }) => { let t = TMP_FILES.lock(); t[tmp_owner(&t, *idx)].len as i64 }
+        (2, VnodeKind::RamFile { data, is_dir: false, .. }) => data.len() as i64,
+        (2, _) => 0,
         _ => return None,
-    };
-    let mut start = base.checked_add(l_start)?;
-    let mut len = l_len;
-    if len < 0 { start = start.checked_add(len)?; len = -len; }
-    if start < 0 { return None; }
-    let start = start as u64;
-    let end = if len == 0 { u64::MAX } else { start.checked_add(len as u64)? };
-    Some((start, end))
+    })
+}
+
+/// May a lock of this type be set through the descriptor? Linux: a shared one needs it open for reading, an exclusive
+/// one for writing. Sockets and the anonymous files are open for both.
+fn lock_mode_ok(e: &FdEntry, exclusive: bool) -> bool {
+    match e.kind {
+        VnodeKind::Pipe { is_write, rdwr, .. } => rdwr || is_write == exclusive,
+        VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. } | VnodeKind::RamFile { .. } | VnodeKind::BlockDev { .. }
+        | VnodeKind::DevNull | VnodeKind::DevZero | VnodeKind::DevFull | VnodeKind::DevUrandom =>
+            e.flags & 3 != if exclusive { 0 } else { 1 },
+        _ => true,
+    }
 }
 
 /// Read a `struct flock` (Linux x86_64/aarch64 layout, 32 bytes) from user memory.
@@ -14344,72 +14294,62 @@ const F_UNLCK: i16 = 2;
 
 /// `e`: what `fd` named, `hold`: the reference to it, `multi`: other tasks use the descriptor table.
 fn handle_fcntl_lock(pid: u32, fd: usize, e: FdEntry, hold: FileRef, multi: bool, cmd: usize, arg: usize) -> Message {
-    let FdEntry { kind, ofd, .. } = e;
+    let ofd = e.ofd;
     const F_GETLK:  usize = 5;
     const F_SETLK:  usize = 6;
     const F_OFD_GETLK: usize = 36;
     // OFD commands are the POSIX ones owned by the open file description.
     let is_ofd = cmd >= F_OFD_GETLK;
     let cmd = if is_ofd { cmd - F_OFD_GETLK + F_GETLK } else { cmd }; // 36/37/38 -> 5/6/7
-    let own_ofd: u32 = if is_ofd { ofd } else { 0 };
 
+    if e.flags & 0o10000000 != 0 { return err_reply(-9); } // O_PATH
     let pid = sched::tgid_of(pid);
-    let (key, slot) = match lock_domain_of(&kind) { Some(k) => k, None => return err_reply(-22) }; // EINVAL
+    let Some(key) = lock_key(&e.kind, ofd) else { return err_reply(-22) }; // EINVAL
+    let me = LockOwner { key, flock: false, pid, ofd: if is_ofd { ofd } else { 0 } };
     let (l_type, l_whence, l_start, l_len, l_pid) = match read_flock(arg) {
         Some(v) => v, None => return err_reply(-14), // EFAULT
     };
-    if is_ofd {
-        // OFD locks: l_pid must be 0, and a description-less fd cannot own one.
-        if l_pid != 0 || ofd == 0 { return err_reply(-22); }
-        if cmd == F_GETLK && l_type == F_UNLCK { return err_reply(-22); }
-        // Its last close must come to `ofd_locks_dropped`. False: closed already.
-        if cmd != F_GETLK && l_type != F_UNLCK && !ofd::mark_watched(ofd) { return err_reply(-9); }
-    }
-    let (start, end) = match resolve_lock_range(&kind, l_whence, l_start, l_len) {
-        Some(r) => r, None => return err_reply(-22),
-    };
-
-    if l_type == F_UNLCK {
-        let cleared = locks_clear(&mut LOCKS.lock(), key, false, pid, own_ofd,
-                                  |l| ranges_overlap(l.start, l.end, start, end));
-        if cleared { locks_released(key); }
-        return ok_reply();
-    }
+    // OFD locks: l_pid must be 0, and a description-less fd cannot own one.
+    if is_ofd && (l_pid != 0 || ofd == 0) { return err_reply(-22); }
+    let want = match l_type { F_RDLCK => Some(false), F_WRLCK => Some(true), F_UNLCK if cmd != F_GETLK => None, _ => return err_reply(-22) };
+    let Some(base) = lock_base(&e, l_whence) else { return err_reply(-22) };
+    let (start, end) = match plock::range(base, l_start, l_len) { Ok(r) => r, Err(x) => return err_reply(x) };
 
     if cmd == F_GETLK {
-        let locks = LOCKS.lock();
-        match find_conflict(&*locks, key, false, pid, own_ofd, start, end, l_type == F_WRLCK) {
+        let found = LOCKS.lock().conflict(&me, start, end, l_type == F_WRLCK);
+        let ok = match found {
             Some(c) => {
-                drop(locks);
                 let len = if c.end == u64::MAX { 0 } else { (c.end - c.start) as i64 };
                 write_flock(arg, if c.exclusive { F_WRLCK } else { F_RDLCK }, 0, c.start as i64, len,
-                            if c.ofd != 0 { u32::MAX } else { c.pid });
+                            if c.by.ofd != 0 { u32::MAX } else { c.by.pid })
             }
-            None => { drop(locks); write_flock(arg, F_UNLCK, 0, 0, 0, 0); }
-        }
-        return ok_reply();
+            // Only the type changes.
+            None => write_flock(arg, F_UNLCK, l_whence, l_start, l_len, l_pid),
+        };
+        return if ok { ok_reply() } else { err_reply(-14) };
     }
 
     // F_SETLK / F_SETLKW
-    let exclusive = l_type == F_WRLCK;
+    let Some(exclusive) = want else {
+        return match with_locks(|t| t.set(&me, start, end, None)) {
+            Ok(freed) => { if freed { locks_released(key); } ok_reply() }
+            Err(()) => err_reply(-37), // ENOLCK: the lock around the range would have to be split
+        };
+    };
+    if !lock_mode_ok(&e, exclusive) { return err_reply(-9); }
+    // Its last close must come to `ofd_locks_dropped`. False: closed already.
+    if is_ofd && !ofd::mark_watched(ofd) { return err_reply(-9); }
     let try_grant = || -> Option<Message> {
-        let mut locks = LOCKS.lock();
-        if find_conflict(&*locks, key, false, pid, own_ofd, start, end, exclusive).is_some() { return None; }
-        // No sub-range splitting: a new grant simply supersedes any range
-        // this same pid already held that overlaps it — which can release
-        // bytes or downgrade exclusive to shared, so it wakes like a release.
-        let cleared = locks_clear(&mut locks, key, false, pid, own_ofd,
-                                  |l| ranges_overlap(l.start, l.end, start, end));
-        let ok = lock_insert(&mut locks, LockRecord { key, slot, pid, ofd: own_ofd, flock: false, start, end, exclusive, in_use: true });
-        drop(locks);
-        if cleared { locks_released(key); }
-        if !ok { return Some(err_reply(-37)); } // ENOLCK
-        if own_ofd != 0 { lock_owner_check(own_ofd); return Some(ok_reply()); }
+        // Over a lock of its own this can release bytes for others (exclusive to shared).
+        let set = with_locks(|t| if t.conflict(&me, start, end, exclusive).is_some() { None } else { Some(t.set(&me, start, end, Some(exclusive))) })?;
+        let Ok(freed) = set else { return Some(err_reply(-37)) }; // ENOLCK
+        if freed { locks_released(key); }
+        if is_ofd { lock_owner_check(ofd); return Some(ok_reply()); }
         // A close of the descriptor releases the process's locks. One that ran before this grant did not see it.
         let same = !multi || { let mut tbls = TblSlot::new(); find_tbl(pid, &mut tbls).map_or(false, |t| t.fds.used(fd) && t.fds[fd].ofd == ofd) };
         if same { return Some(ok_reply()); }
-        let cleared = locks_clear(&mut LOCKS.lock(), key, false, pid, 0, |l| ranges_overlap(l.start, l.end, start, end));
-        if cleared { locks_released(key); }
+        // Without room to split a lock around the range, all go: that is what the close would have done.
+        if with_locks(|t| t.set(&me, start, end, None).unwrap_or_else(|_| t.drop_owner(&me))) { locks_released(key); }
         Some(err_reply(-9))
     };
     // F_SETLKW: parked on the domain's lock tag, woken by every release.
@@ -14417,40 +14357,47 @@ fn handle_fcntl_lock(pid: u32, fd: usize, e: FdEntry, hold: FileRef, multi: bool
 }
 
 fn handle_flock(pid: u32, fd: usize, op: u32) -> Message {
-    const LOCK_SH: u32 = 1;
-    const LOCK_EX: u32 = 2;
+    let (e, hold) = {
+        let mut tbls = TblSlot::new();
+        match find_tbl(pid, &mut tbls) {
+            Some(t) if t.fds.used(fd) => (Some(t.fds[fd]), FileRef::new(t.fds[fd], t.multi)),
+            _ => (None, FileRef::none()),
+        }
+    };
+    flock_on(pid, e, hold, op)
+}
+
+/// flock(2) on a socket, whose description `ofd` the net server keeps (None: not open).
+pub fn flock_sock(pid: u32, ofd: Option<u32>, op: u32) -> isize {
+    let e = ofd.map(|ofd| FdEntry { kind: VnodeKind::SockAlias { sock: 0 }, flags: 2, in_use: true, ofd });
+    reply_val(&flock_on(pid, e, FileRef::none(), op)) as isize
+}
+
+fn flock_on(pid: u32, e: Option<FdEntry>, hold: FileRef, op: u32) -> Message {
     const LOCK_NB: u32 = 4;
-    const LOCK_UN: u32 = 8;
+    const LOCK_MAND: u32 = 32;
+    const O_PATH: u32 = 0o10000000;
 
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-    if !tbl.fds.used(fd) { return err_reply(-9); }
-    let FdEntry { kind, ofd, .. } = tbl.fds[fd];
-    let hold = FileRef::new(tbl.fds[fd], tbl.multi);
-    drop(tbls);
-    let pid = sched::tgid_of(pid);
-    let (key, slot) = match lock_domain_of(&kind) { Some(k) => k, None => return err_reply(-22) };
-
-    if op & LOCK_UN != 0 {
-        if ofd != 0 && locks_clear(&mut LOCKS.lock(), key, true, pid, ofd, |_| true) { locks_released(key); }
-        return ok_reply();
-    }
-
-    let exclusive = op & LOCK_EX != 0;
-    if !exclusive && op & LOCK_SH == 0 { return err_reply(-22); } // EINVAL
+    if op & LOCK_MAND != 0 { return ok_reply(); } // Linux ignores it since 5.18
+    let want = match op & !LOCK_NB { 1 => Some(false), 2 => Some(true), 8 => None, _ => return err_reply(-22) };
+    let Some(e) = e.filter(|e| e.flags & O_PATH == 0) else { return err_reply(-9) };
+    let ofd = e.ofd;
     if ofd == 0 { return err_reply(-37); } // ENOLCK: no description, no owner
+    let Some(key) = lock_key(&e.kind, ofd) else { return err_reply(-22) };
+    let me = LockOwner { key, flock: true, pid: sched::tgid_of(pid), ofd };
+
+    let Some(exclusive) = want else {
+        if with_locks(|t| t.drop_owner(&me)) { locks_released(key); }
+        return ok_reply();
+    };
     // Its last close must come to `ofd_locks_dropped`. False: closed already.
     if !ofd::mark_watched(ofd) { return err_reply(-9); }
 
     let try_grant = || -> Option<Message> {
-        let mut locks = LOCKS.lock();
-        if find_conflict(&*locks, key, true, pid, ofd, 0, u64::MAX, exclusive).is_some() { return None; }
         // A conversion replaces the holder's own lock (EX -> SH releases).
-        let cleared = locks_clear(&mut locks, key, true, pid, ofd, |_| true);
-        let ok = lock_insert(&mut locks, LockRecord { key, slot, pid, ofd, flock: true, start: 0, end: u64::MAX, exclusive, in_use: true });
-        drop(locks);
-        if cleared { locks_released(key); }
-        if !ok { return Some(err_reply(-37)); } // ENOLCK
+        let set = with_locks(|t| if t.conflict(&me, 0, u64::MAX, exclusive).is_some() { None } else { Some(t.set(&me, 0, u64::MAX, Some(exclusive))) })?;
+        let Ok(freed) = set else { return Some(err_reply(-37)) }; // ENOLCK
+        if freed { locks_released(key); }
         lock_owner_check(ofd);
         Some(ok_reply())
     };

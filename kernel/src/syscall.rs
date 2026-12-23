@@ -13838,6 +13838,8 @@ fn sys_utimes(dirfd: usize, path_ptr: usize, times_ptr: usize, is_utime: bool) -
 
 fn sys_flock(fd: usize, op: usize) -> isize {
     let pid = current_pid();
+    if is_sock_handle(fd) { return vfs::flock_sock(pid, net_server::fd_ofd(sched::tgid_of(pid), fd), op as u32); }
+    if is_epoll_handle(fd) { return -37; } // ENOLCK: it has no description that could own one
     let msg = make_vfs_msg(vfs::VFS_FLOCK, &[fd as u64, op as u64]);
     vfs_reply_val(&vfs::handle(&msg, pid))
 }
