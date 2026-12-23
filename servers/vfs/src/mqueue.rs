@@ -68,14 +68,13 @@ pub fn key(id: SlotId) -> u64 { sched::poll_key(sched::poll_class::MQ, id.index(
 
 impl Mq {
     fn meta(&self) -> xattr::FileMeta { xattr::FileMeta { mode: (0o100000 | self.mode) as u16, uid: self.uid, gid: self.gid } }
-    /// May the caller open it with `oflag`? 0 or -errno.
+    /// May the caller open it with `oflag`? 0 or -errno. Access mode 3 opens for neither and needs both permissions.
     fn may_open(&self, cred: &xattr::Cred, oflag: u32) -> isize {
         if oflag & O_PATH != 0 { return 0; }
         let mask = match oflag & O_ACCMODE {
             0 => xattr::MAY_READ,
             1 => xattr::MAY_WRITE,
-            2 => xattr::MAY_READ | xattr::MAY_WRITE,
-            _ => return -22,
+            _ => xattr::MAY_READ | xattr::MAY_WRITE,
         };
         if xattr::may_access(&self.meta(), cred, None, mask) { 0 } else { -13 }
     }
@@ -175,20 +174,23 @@ fn find(mqs: &[Option<Mq>], ns: u64, name: &[u8]) -> Option<usize> {
     mqs.iter().position(|q| matches!(q, Some(q) if !q.unlinked && q.ns == ns && q.name == name))
 }
 
-/// mq_open: look up or create `name` in `pid`'s IPC namespace and install an
+/// mq_open (the descriptor is always close-on-exec): look up or create `name` in `pid`'s IPC namespace and install an
 /// mqd. `attr` = (mq_maxmsg, mq_msgsize) when the caller passed one.
 pub fn open(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>) -> isize {
     let name = match clean_name(name) { Ok(n) => n, Err(e) => return e };
-    open_named(pid, name, oflag, mode, attr)
+    open_named(pid, name, oflag | O_CLOEXEC, mode, attr, false)
 }
 
-fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>) -> isize {
+fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>, by_path: bool) -> isize {
     let ns = ipc_key(pid);
     let (cred, umask) = (crate::cred_of(pid), sched::umask(u32::MAX));
     let (payer, limit) = if oflag & O_CREAT == 0 { (0, 0) } else {
         reap();
         (sched::cred_snap_of(pid).map_or(0, |s| s.ruid), sched::rlimit_of(pid, sched::task::RLIMIT_MSGQUEUE))
     };
+    // The maker's ids must be known in the user namespace that owns the queues' namespace.
+    let view = sched::ns::view_of_ns(sched::ns::owner_userns(NS_KIND_IPC, ns as _));
+    let mapped = { let v = xattr::IdView { ns: view.ns, n: view.n, ext: view.ext }; v.maps_k(0, cred.euid) && v.maps_k(1, cred.egid) };
     // Before the lock: memory for a queue that may have to be made.
     let mut own = Vec::new();
     if oflag & O_CREAT != 0 {
@@ -201,6 +203,7 @@ fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i
         match find(&mqs, ns, name).and_then(|s| mqs[s].as_mut()) {
             Some(q) => {
                 if oflag & O_CREAT != 0 && oflag & O_EXCL != 0 { return -17; } // EEXIST
+                if !by_path && oflag & O_ACCMODE == 3 { return -22; }
                 let r = q.may_open(&cred, oflag);
                 if r < 0 { return r; }
                 q.refs += 1;
@@ -208,7 +211,7 @@ fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i
             }
             None => {
                 if oflag & O_CREAT == 0 { return -2; }
-                if !cred.owner_mapped() { return -75; } // EOVERFLOW
+                if !mapped { return -75; } // EOVERFLOW
                 let (maxmsg, msgsize) = match attr {
                     Some((m, s)) => {
                         if m <= 0 || s <= 0 { return -22; }
@@ -250,7 +253,7 @@ fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i
 /// A descriptor for the queue `id`; the caller's reference goes to it.
 fn install_fd(pid: u32, id: SlotId, oflag: u32) -> isize {
     // An O_PATH descriptor names the queue only: neither reads nor writes.
-    let access = if oflag & O_PATH != 0 { O_PATH | O_ACCMODE } else { oflag & O_ACCMODE };
+    let access = if oflag & O_PATH != 0 { O_PATH } else { oflag & O_ACCMODE };
     let stored = (oflag & (O_NONBLOCK | O_CLOEXEC)) | access;
     let mut tbls = TblSlot::new();
     let fd = match get_or_create(pid, &mut tbls).and_then(|t| t.alloc_fd().map(|f| (t, f))) {
@@ -267,7 +270,7 @@ fn install_fd(pid: u32, id: SlotId, oflag: u32) -> isize {
 pub fn open_path(pid: u32, name: &[u8], oflag: u32, mode: u32) -> isize {
     if oflag & O_DIRECTORY != 0 { return -20; }
     let name = match clean_name(name) { Ok(n) => n, Err(-22) => return -21, Err(e) => return e };
-    open_named(pid, name, if oflag & O_PATH != 0 { oflag & !(O_CREAT | O_EXCL) } else { oflag }, mode, None)
+    open_named(pid, name, if oflag & O_PATH != 0 { oflag & !(O_CREAT | O_EXCL) } else { oflag }, mode, None, true)
 }
 
 /// One more reference. False: the queue is gone.

@@ -13451,8 +13451,10 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     r
 }
 
-fn sys_fchmod(fd: usize, mode: usize) -> isize {
-    let msg = make_vfs_msg(vfs::VFS_FCHMOD, &[fd as u64, mode as u64]);
+fn sys_fchmod(fd: usize, mode: usize) -> isize { fchmod_at(fd, mode, false) }
+/// `at`: an O_PATH descriptor is good too.
+fn fchmod_at(fd: usize, mode: usize, at: bool) -> isize {
+    let msg = make_vfs_msg(vfs::VFS_FCHMOD, &[fd as u64, mode as u64, at as u64]);
     on_file(fd, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file)))
 }
 
@@ -13466,7 +13468,7 @@ fn sys_fchmodat2(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> is
     if flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
         let empty = path_ptr == 0
             || (copy_user_path(path_ptr).map_or(false, |p| p.is_empty()));
-        if empty { return sys_fchmod(dirfd, mode); }
+        if empty { return fchmod_at(dirfd, mode, true); }
     }
     sys_fchmodat(dirfd, path_ptr, mode, flags & AT_SYMLINK_NOFOLLOW)
 }
@@ -13663,12 +13665,12 @@ fn sys_removexattr(target: usize, name: usize, is_fd: bool, nofollow: bool) -> i
 
 fn sys_fchown(fd: usize, uid: usize, gid: usize) -> isize {
     let (uid, gid) = match chown_kids(uid, gid) { Some(v) => v, None => return -22 }; // EINVAL: unmapped in the caller's userns
-    fchown_kids(fd, uid, gid)
+    fchown_kids(fd, uid, gid, false)
 }
 
-/// fchown with ids already translated by `chown_kids`.
-fn fchown_kids(fd: usize, uid: usize, gid: usize) -> isize {
-    let msg = make_vfs_msg(vfs::VFS_FCHOWN, &[fd as u64, uid as u64, gid as u64]);
+/// fchown with ids already translated by `chown_kids`. `at`: an O_PATH descriptor is good too.
+fn fchown_kids(fd: usize, uid: usize, gid: usize, at: bool) -> isize {
+    let msg = make_vfs_msg(vfs::VFS_FCHOWN, &[fd as u64, uid as u64, gid as u64, at as u64]);
     on_file(fd, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file)))
 }
 
@@ -13690,12 +13692,12 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, uid: usize, gid: usize, flags: us
     if flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
         let empty = path_ptr == 0
             || (copy_user_path(path_ptr).map_or(false, |p| p.is_empty()));
-        if empty { return fchown_kids(dirfd, uid, gid); }
+        if empty { return fchown_kids(dirfd, uid, gid, true); }
     }
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
         if let Some(h) = proc_own_tmp_inode_fd(path.ns_bytes()) {
-            return fchown_kids(h, uid, gid);
+            return fchown_kids(h, uid, gid, true);
         }
     }
     let pid = current_pid();

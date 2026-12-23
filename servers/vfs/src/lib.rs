@@ -6879,7 +6879,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_FLOCK            => handle_flock(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
         VFS_CHMOD            => handle_chmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, true),
         VFS_LCHMOD           => handle_chmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, false),
-        VFS_FCHMOD           => handle_fchmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, h),
+        VFS_FCHMOD           => handle_fchmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) != 0, h),
         VFS_CHOWN            => handle_chown(caller_pid, arg(msg,0) as usize,
                                               arg(msg,1) as u32, arg(msg,2) as u32, true),
         VFS_LCHOWN           => handle_chown(caller_pid, arg(msg,0) as usize,
@@ -6888,7 +6888,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_LUTIMENS         => handle_utimens(caller_pid, msg, false),
         VFS_FUTIMENS         => handle_futimens(caller_pid, msg, h),
         VFS_FCHOWN           => handle_fchown(caller_pid, arg(msg,0) as usize,
-                                               arg(msg,1) as u32, arg(msg,2) as u32, h),
+                                               arg(msg,1) as u32, arg(msg,2) as u32, arg(msg,3) != 0, h),
         VFS_POLL             => handle_poll(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
         VFS_PIVOT_ROOT       => handle_pivot_root(arg(msg,0) as usize, arg(msg,1) as usize),
         VFS_SYMLINK          => handle_symlink(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
@@ -12427,6 +12427,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
         VnodeKind::Mq { slot } => {
             let slot = *slot;
             let o = ent.ofd;
+            if ent.flags & 3 == 1 { return err_reply(-9); }
             drop(tbls);
             let txt = mqueue::qsize_text(slot);
             let pos = ofd::pos(o).unwrap_or(0) as usize;
@@ -18578,7 +18579,7 @@ fn desc_mnt_ro(ofd: u32) -> bool {
     }
 }
 
-fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
+fn handle_fchmod(pid: u32, fd: usize, mode: u32, at: bool, h: Held) -> Message {
     let Some(ent) = entry_copy(pid, fd, h) else { return err_reply(-9) };
     if desc_mnt_ro(ent.ofd) { return err_reply(-30); }
     match ent.kind {
@@ -18601,7 +18602,7 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
             proxy.data[8..16].copy_from_slice(&(mode as u64).to_le_bytes());
             call_port(port, proxy)
         }
-        VnodeKind::Mq { slot } => if ent.flags & O_PATH != 0 { err_reply(-9) } else { mqueue::chmod(pid, mqueue::Which::Id(slot), mode) },
+        VnodeKind::Mq { slot } => if ent.flags & O_PATH != 0 && !at { err_reply(-9) } else { mqueue::chmod(pid, mqueue::Which::Id(slot), mode) },
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 => {
             pts_chmod(pid, pair as usize, mode)
         }
@@ -18653,7 +18654,8 @@ fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool) -> 
     err_reply(-30) // EROFS
 }
 
-fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
+/// `at`: fchownat with an empty path, which takes an O_PATH descriptor (so fchmodat2 for [`handle_fchmod`]).
+fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, at: bool, h: Held) -> Message {
     let Some(ent) = entry_copy(pid, fd, h) else { return err_reply(-9) };
     if desc_mnt_ro(ent.ofd) { return err_reply(-30); }
     match ent.kind {
@@ -18671,7 +18673,7 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
             proxy.data[16..24].copy_from_slice(&(gid as u64).to_le_bytes());
             call_port(port, proxy)
         }
-        VnodeKind::Mq { slot } => if ent.flags & O_PATH != 0 { err_reply(-9) } else { mqueue::chown(pid, mqueue::Which::Id(slot), uid, gid) },
+        VnodeKind::Mq { slot } => if ent.flags & O_PATH != 0 && !at { err_reply(-9) } else { mqueue::chown(pid, mqueue::Which::Id(slot), uid, gid) },
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 => {
             pts_chown(pid, pair as usize, uid, gid)
         }
