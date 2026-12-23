@@ -175,7 +175,7 @@ mount option `fscore=0|1` per mount.
   fscore-filemap.md "FUSE shared mappings"): stores through `MAP_SHARED` are seen by other mappers and read(2) and reach the
   daemon on msync / close / the 5 s flusher / umount. `MAP_SHARED` + `PROT_WRITE` needs an O_RDWR descriptor (EACCES
   otherwise); DIRECT_IO files are ENODEV shared. An executable image is demand-paged through the handle exec opened; exec needs an x
-  bit and respects `MS_NOEXEC` (host namespace FUSE mounts record it: `vfs::set_mount_noexec`).
+  bit and respects `MS_NOEXEC` (the mount records it: `vfs::set_mount_flags`).
 * **POLL, IOCTL, COPY_FILE_RANGE**: `FUSE_POLL` carries the events the caller waits for plus POLLERR and POLLHUP, and asks
   for `NOTIFY_POLL`. An ioctl is restricted (sizes from the command number); `FUSE_IOCTL_RETRY` in its answer is EIO, as on
   Linux, where only CUSE devices have unrestricted ones. ENOSYS to these, FALLOCATE and RENAME2 is remembered.

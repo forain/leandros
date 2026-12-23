@@ -2662,6 +2662,155 @@ static int mro_noexec(int m) {
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 77) { printf("  noexec exec st=%d\n", st); return 11; }
     return 0;
 }
+/* The mount an open file is on counts, not the name it had. bit 0: unlinked before the check; 1: umount -l before it;
+ * 2: the noexec mount is a bind of a plain one (else the tmpfs itself); 3: in a mount namespace. */
+static int desc_flags(int mode) {
+    mkdir("/tmp/mrd", 0755); mkdir("/tmp/mre", 0755);
+    if (mode & 8) { if (unshare(CLONE_NEWNS) < 0) return 91; mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL); }
+    const char *on = (mode & 4) ? "/tmp/mre" : "/tmp/mrd";
+    if (mount("tmpfs", "/tmp/mrd", "tmpfs", (mode & 4) ? 0 : MS_NOEXEC, NULL) < 0) return 92;
+    int rc = 0, fd = -1, plain = -1;
+    if ((mode & 4) && (mount("/tmp/mrd", on, NULL, MS_BIND, NULL) < 0 || mount(NULL, on, NULL, MS_BIND | MS_REMOUNT | MS_NOEXEC, NULL) < 0)) rc = 93;
+    int in = open("/bin/mnttest", O_RDONLY), out = open("/tmp/mrd/m", O_WRONLY | O_CREAT, 0755);
+    char buf[4096]; ssize_t n;
+    while (in >= 0 && out >= 0 && (n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, n) != n) { rc = 94; break; }
+    close(in); close(out);
+    char p[64]; snprintf(p, sizeof p, "%s/m", on);
+    fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (mode & 4) plain = open("/tmp/mrd/m", O_RDONLY | O_CLOEXEC);
+    if (!rc && fd < 0) rc = 95;
+    if (mode & 1) unlink("/tmp/mrd/m");
+    if (mode & 2) { umount2(on, MNT_DETACH); if (mode & 4) umount2("/tmp/mrd", MNT_DETACH); }
+    if (!rc) {
+        errno = 0; void *a = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+        if (a != MAP_FAILED || errno != EPERM) { printf("  mode %d mmap errno=%d\n", mode, errno); rc = 10; }
+    }
+    for (int i = 0; !rc && i < 3; i++) {
+        /* 0: the descriptor, 1: its /proc name, 2: the same file through the plain mount. A file without a name is not run at all. */
+        if (i == 2 && (plain < 0 || mode & 3)) break;
+        pid_t c = fork();
+        if (c == 0) {
+            char *av[] = { "m", "child-ok", NULL }, *ev[] = { NULL };
+            snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+            if (i == 1) execve(p, av, ev); else syscall(SYS_execveat, i ? plain : fd, "", av, ev, 0x1000);
+            _exit(errno == EACCES ? 77 : 78);
+        }
+        int st = 0; waitpid(c, &st, 0);
+        int x = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (x != (i == 2 ? 42 : 77) && !(mode & 3 && x == 78)) { printf("  mode %d way %d st=%d\n", mode, i, st); rc = 11 + i; }
+    }
+    close(fd); close(plain);
+    if (!(mode & 2)) { if (mode & 4) umount(on); umount("/tmp/mrd"); }
+    return rc;
+}
+/* Run the set-ID file `fd` is open on as uid 1000: 44 with euid 0, 42 without, 78 not run. */
+static int fexec_euid(int fd) {
+    pid_t c = fork();
+    if (c == 0) {
+        char *av[] = { "m", "euid-chk", NULL }, *ev[] = { NULL };
+        if (setgid(1000) < 0 || setuid(1000) < 0) _exit(90);
+        syscall(SYS_execveat, fd, "", av, ev, 0x1000);
+        _exit(78);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+/* nosuid counts for a file opened below it, also without a name (gone = 1) or without the mount (2). The files are on the root
+ * file system and on a tmpfs. */
+static int nosuid_desc(int gone) {
+    if (unshare(CLONE_NEWNS) < 0) return 91;
+    mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL);
+    for (int k = 0; k < 2; k++) {
+        const char *src = k ? "/tmp/mnt" : "/mnttest-sid", *b = "/tmp/mnc";
+        char p[64], q[64], buf[4096]; ssize_t n; int rc = 0;
+        mkdir(src, 0755); mkdir(b, 0755);
+        if (k && mount("tmpfs", src, "tmpfs", 0, NULL) < 0) return 92;
+        snprintf(p, sizeof p, "%s/m", src); snprintf(q, sizeof q, "%s/m", b);
+        int in = open("/bin/mnttest", O_RDONLY), out = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        while (in >= 0 && out >= 0 && (n = read(in, buf, sizeof buf)) > 0) if (write(out, buf, n) != n) return 94;
+        close(in); close(out);
+        if (chown(p, 0, 0) < 0 || chmod(p, 04755) < 0) return 95;
+        if (mount(src, b, NULL, MS_BIND, NULL) < 0 || mount(NULL, b, NULL, MS_BIND | MS_REMOUNT | MS_NOSUID, NULL) < 0) return 96;
+        int plain = open(p, O_RDONLY | O_CLOEXEC), fd = open(q, O_RDONLY | O_CLOEXEC);
+        if (plain < 0 || fd < 0) return 97;
+        if (gone & 1) unlink(p);
+        if (gone & 2) umount2(b, MNT_DETACH);
+        int x = fexec_euid(plain), y = fexec_euid(fd);
+        printf("  %s gone=%d: plain %d, nosuid %d (44: set-ID, 42: not, 78: not run)\n", src, gone, x, y);
+        /* (a file without a name may not run at all) */
+        if (x != 44 && !(gone & 1 && x == 78)) rc = 10;
+        if (y != 42 && !(gone & 1 && y == 78)) rc = 11;
+        close(plain); close(fd);
+        if (!(gone & 1)) unlink(p);
+        if (!(gone & 2)) umount(b);
+        if (k) umount(src); else rmdir(src);
+        if (rc) return rc + 10 * k;
+    }
+    return 0;
+}
+/* A program that exits with 42, or if `interp` is given one that needs that interpreter. */
+static int tiny_elf(const char *path, const char *interp) {
+#if defined(__x86_64__)
+    static const unsigned char code[] = { 0xb8, 60, 0, 0, 0, 0xbf, 42, 0, 0, 0, 0x0f, 0x05 };
+    const unsigned short mach = 62;
+#else
+    static const unsigned char code[] = { 0xa8, 0x0b, 0x80, 0xd2, 0x40, 0x05, 0x80, 0xd2, 0x01, 0x00, 0x00, 0xd4 };
+    const unsigned short mach = 183;
+#endif
+    static unsigned char f[4096];
+    memset(f, 0, sizeof f);
+    memcpy(f, "\x7f" "ELF\x02\x01\x01", 7);
+    #define P16(o, v) do { unsigned short x_ = (v); memcpy(f + (o), &x_, 2); } while (0)
+    #define P32(o, v) do { unsigned x_ = (v); memcpy(f + (o), &x_, 4); } while (0)
+    #define P64(o, v) do { unsigned long x_ = (v); memcpy(f + (o), &x_, 8); } while (0)
+    int ph = 64, n = 0;
+    if (interp) {
+        size_t l = strlen(interp) + 1;
+        memcpy(f + 0x200, interp, l);
+        P32(ph, 3); P32(ph + 4, 4); P64(ph + 8, 0x200); P64(ph + 16, 0x200); P64(ph + 24, 0x200); P64(ph + 32, l); P64(ph + 40, l); P64(ph + 48, 1);
+        ph += 56; n++;
+    }
+    P32(ph, 1); P32(ph + 4, 5); P64(ph + 32, sizeof f); P64(ph + 40, sizeof f); P64(ph + 48, 4096); n++;
+    P16(16, 3); P16(18, mach); P32(20, 1); P64(24, 0x400); P64(32, 64); P16(52, 64); P16(54, 56); P16(56, n); P16(58, 64);
+    memcpy(f + 0x400, code, sizeof code);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (fd < 0) return -1;
+    int ok = write(fd, f, sizeof f) == (ssize_t)sizeof f;
+    close(fd);
+    return ok ? 0 : -1;
+}
+/* An ELF interpreter on a noexec mount is refused, whatever mount the program is on. */
+static int noexec_interp(int m) {
+    (void)m;
+    mkdir("/tmp/mrx", 0755); mkdir("/tmp/mry", 0755);
+    if (unshare(CLONE_NEWNS) < 0) return 91;
+    mount("", "/", NULL, MS_REC | MS_PRIVATE, NULL);
+    if (mount("tmpfs", "/tmp/mrx", "tmpfs", MS_NOEXEC, NULL) < 0 || mount("tmpfs", "/tmp/mry", "tmpfs", 0, NULL) < 0) return 92;
+    if (tiny_elf("/tmp/mrx/ld", NULL) || tiny_elf("/tmp/mry/ld", NULL) || tiny_elf("/tmp/mry/good", "/tmp/mry/ld") || tiny_elf("/tmp/mry/bad", "/tmp/mrx/ld")) return 93;
+    const char *t[] = { "/tmp/mry/ld", "/tmp/mry/good", "/tmp/mry/bad" };
+    for (int i = 0; i < 3; i++) {
+        pid_t c = fork();
+        if (c == 0) { execl(t[i], t[i], (char *)0); _exit(errno == EACCES ? 77 : 78); }
+        int st = 0; waitpid(c, &st, 0);
+        int x = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (x != (i == 2 ? 77 : 42)) { printf("  %s st=%d\n", t[i], st); return 10 + i; }
+    }
+    return 0;
+}
+/* A memfd is on no such mount. */
+static int memfd_runs(int m) {
+    (void)m;
+    int in = open("/bin/mnttest", O_RDONLY), fd = syscall(SYS_memfd_create, "m", 1u);
+    char buf[4096]; ssize_t n;
+    if (in < 0 || fd < 0) return 91;
+    while ((n = read(in, buf, sizeof buf)) > 0) if (write(fd, buf, n) != n) return 92;
+    if (mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) == MAP_FAILED) return 10;
+    pid_t c = fork();
+    char *av[] = { "m", "child-ok", NULL }, *ev[] = { NULL };
+    if (c == 0) { syscall(SYS_execveat, fd, "", av, ev, 0x1000); _exit(78); }
+    int st = 0; waitpid(c, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 42 ? 0 : 11;
+}
 static int mro_nodev(int m) {
     (void)m;
     mkdir("/tmp/mrn", 0755); mkdir("/tmp/mrv", 0755);
@@ -3819,6 +3968,16 @@ static void mro_suite(void) {
     report("mntro_fd_attr_erofs", nn_in_child(mro_fd_attr, 0));
     report("mntro_noexec_eacces", nn_in_child(mro_noexec, 0));
     report("mntro_nodev_eacces", nn_in_child(mro_nodev, 0));
+    for (int m = 0; m < 16; m++) {
+        char nm[48]; snprintf(nm, sizeof nm, "mnt_open_file_flags_%d", m);
+        report(nm, nn_in_child(desc_flags, m));
+    }
+    for (int m = 0; m < 4; m++) {
+        char nm[48]; snprintf(nm, sizeof nm, "mnt_open_file_nosuid_%d", m);
+        report(nm, nn_in_child(nosuid_desc, m));
+    }
+    report("mnt_noexec_interpreter", nn_in_child(noexec_interp, 0));
+    report("mnt_memfd_runs", nn_in_child(memfd_runs, 0));
     report("mntro_thread_fd_attr_erofs", nn_in_child(mro_thread_case, 0));
     report("mntro_thread_mmap_exec_denied", nn_in_child(mro_thread_case, 1));
     flatrun3_suite();

@@ -1507,7 +1507,7 @@ pub struct Alias {
     pub fstype: &'static str,
     /// The `mount(2)` source string, for /proc/mounts.
     pub device: Vec<u8>,
-    /// Per-mount `MNT_RDONLY | MNT_NODEV | MNT_NOEXEC` (enforced like a non-zero namespace's mount).
+    /// Per-mount `MNT_RDONLY | MNT_NODEV | MNT_NOEXEC` (enforced like a non-zero namespace's mount); nosuid is `suid`.
     pub flags: u8,
     /// Unique, monotonically increasing mount generation (what fds record).
     pub gen: u32,
@@ -1528,6 +1528,12 @@ pub fn covers(id: Option<u32>) -> super::Arc<[super::Box<[u8]>]> {
 
 /// The per-mount flags ns-0 mounts can carry and the VFS/exec paths enforce.
 pub const ENFORCED: u8 = super::MNT_RDONLY | super::MNT_NODEV | super::MNT_NOEXEC;
+
+/// What an open file keeps of its mount.
+const KEPT: u8 = ENFORCED | super::MNT_NOSUID;
+impl Alias {
+    fn kept(&self) -> u8 { self.flags & ENFORCED | if self.suid { 0 } else { super::MNT_NOSUID } }
+}
 
 static ALIASES: Mutex<Vec<Alias>> = Mutex::new(Vec::new());
 /// Mount points created by binding a path onto itself, with their flags.
@@ -1559,7 +1565,7 @@ pub fn mnt_ref(id: u32) {
 pub fn mnt_ref_at(id: u32, mfl: u8) {
     if !is_gen(id) { return; }
     mnt_ref(id);
-    let mfl = mfl & ENFORCED;
+    let mfl = mfl & KEPT;
     if mfl == 0 { return; }
     // Stamp unconditionally: while the mount is live `flags_by_id` reads the
     // live flags first, and `detach` (which may already have run, or may be
@@ -1579,9 +1585,7 @@ pub fn mnt_unref(id: u32) {
 /// Live records (for the leak check in /proc/mntselftest).
 pub fn mrefs_len() -> usize { MREFS.lock().len() }
 fn detach(id: u32, flags: u8) {
-    let flags = flags & ENFORCED;
-    let mut d = MREFS.lock();
-    if let Some(e) = d.get_mut(id) { if flags != 0 || e.1.is_some() { e.1 = Some(flags); } }
+    if let Some(e) = MREFS.lock().get_mut(id) { e.1 = Some(flags & KEPT); }
 }
 /// Number of ns-0 mounts (aliases + self-binds) with nonzero flags.
 static FLAGGED: AtomicUsize = AtomicUsize::new(0);
@@ -1613,12 +1617,12 @@ pub fn mount_at(p: &[u8]) -> Option<(u32, u8)> {
     if ACTIVE.load(Ordering::Acquire) == 0 && SELF_N.load(Ordering::Acquire) == 0 { return None; }
     let mut best: Option<(usize, u32, u8)> = None;
     for a in ALIASES.lock().iter() {
-        if under(p, &a.mountpoint) && best.map_or(true, |b| a.mountpoint.len() >= b.0) { best = Some((a.mountpoint.len(), a.gen, a.flags)); }
+        if under(p, &a.mountpoint) && best.map_or(true, |b| a.mountpoint.len() >= b.0) { best = Some((a.mountpoint.len(), a.gen, a.kept())); }
     }
     for m in SELF_BINDS.lock().iter() {
         if under(p, &m.0) && best.map_or(true, |b| m.0.len() >= b.0) { best = Some((m.0.len(), m.2, m.1)); }
     }
-    best.map(|b| (b.1, b.2 & ENFORCED))
+    best.map(|b| (b.1, b.2 & KEPT))
 }
 
 /// fspick in namespace 0: `(fstype, flags)` of the alias/bind mount at exactly `path`.
@@ -1626,10 +1630,10 @@ pub fn mount_info(path: &[u8]) -> Option<(&'static str, u8)> {
     ALIASES.lock().iter().find(|a| a.mountpoint == path).map(|a| (a.fstype, a.flags & ENFORCED))
 }
 
-/// Live flags of the ns-0 mount with identity `id`; None once it is gone.
+/// Flags of the ns-0 mount with identity `id`: the live ones, or those it had when it was removed. None: not known.
 pub fn flags_by_id(id: u32) -> Option<u8> {
-    for a in ALIASES.lock().iter() { if a.gen == id { return Some(a.flags & ENFORCED); } }
-    for m in SELF_BINDS.lock().iter() { if m.2 == id { return Some(m.1 & ENFORCED); } }
+    for a in ALIASES.lock().iter() { if a.gen == id { return Some(a.kept()); } }
+    for m in SELF_BINDS.lock().iter() { if m.2 == id { return Some(m.1 & KEPT); } }
     MREFS.lock().get(id).and_then(|d| d.1)
 }
 
@@ -1646,9 +1650,13 @@ pub fn suid_by_id(id: u32) -> bool {
 
 /// Replace the flags of the mount at exactly `mountpoint`. False when none is.
 pub fn set_flags(mountpoint: &[u8], flags: u8) -> bool {
-    let flags = flags & ENFORCED;
+    let flags = flags & KEPT;
     let mut hit = false;
-    if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.mountpoint == mountpoint) { a.flags = flags; hit = true; }
+    if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.mountpoint == mountpoint) {
+        a.flags = flags & ENFORCED;
+        if flags & super::MNT_NOSUID != 0 { a.suid = false; }
+        hit = true;
+    }
     else if let Some(m) = SELF_BINDS.lock().iter_mut().find(|m| m.0.as_slice() == mountpoint) { m.1 = flags; hit = true; }
     fscore::vfast::bump();
     recount();
@@ -1730,10 +1738,11 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         let old_dp = crate::devpts::inst_of_backing(&a.source);
         let old = tmpfs_inst_of(&a.source);
         if let Some((_, id)) = ns_src(&a.source) { crate::sched_ns_put(id); }
+        let was = a.kept();
         core::mem::swap(&mut a.source, &mut src);
         a.fstype = fstype;
         core::mem::swap(&mut a.device, &mut dev);
-        detach(a.gen, a.flags);
+        detach(a.gen, was);
         a.gen = next_id();
         a.flags = 0;
         a.suid = false;
@@ -1810,7 +1819,7 @@ pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8]) -> bo
     // Neither place may contain the other: a path under both would be ambiguous while ops routed before the move drain.
     if under(&cur, old) || under(old, &cur) || !f(&cur) { return false; }
     let gone = t.remove(idx);
-    detach(gone.gen, gone.flags);
+    detach(gone.gen, gone.kept());
     // Another volume under the same name stays there, and so do its other mounts.
     for a in t.iter_mut() { if under(&a.source, old) && (a.fstype != "f2fs" || a.device == device) { a.source = rebase(&a.source, old, &cur); } }
     ACTIVE.store(t.len(), Ordering::Release); fscore::vfast::bump();
@@ -1830,7 +1839,7 @@ pub fn remove(mountpoint: &[u8]) -> bool {
     let before = t.len();
     let gone = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| crate::devpts::inst_of_backing(&a.source));
     let tmp_inst = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| tmpfs_inst_of(&a.source));
-    if let Some(a) = t.iter().find(|a| a.mountpoint == mountpoint) { detach(a.gen, a.flags); }
+    if let Some(a) = t.iter().find(|a| a.mountpoint == mountpoint) { detach(a.gen, a.kept()); }
     t.retain(|a| a.mountpoint != mountpoint);
     ACTIVE.store(t.len(), Ordering::Release); fscore::vfast::bump();
     let removed = t.len() != before;
@@ -1905,12 +1914,14 @@ pub fn reverse(path: &[u8], root: Option<&[u8]>) -> Option<Vec<u8>> {
         .map(|a| rebase(path, &a.source, &a.mountpoint))
 }
 
-/// Does namespace path `path` lie under some alias mount point? Every alias
+/// Does namespace path `path` lie under some alias mount point, or a self bind made nosuid? Every alias
 /// mount is nosuid: they put the kernel's own trees (/proc, /dev, /sys) and
 /// bind-mounted host directories (/tmp, /home) into chroot jails, and no
 /// set-ID program should gain privileges from a path that only exists to
 /// make a jail work. /proc/mounts lists them `nosuid`.
 pub fn crosses(path: &[u8]) -> bool {
+    if SELF_N.load(Ordering::Acquire) != 0
+        && SELF_BINDS.lock().iter().any(|m| m.1 & super::MNT_NOSUID != 0 && under(path, &m.0)) { return true; }
     if ACTIVE.load(Ordering::Acquire) == 0 { return false; }
     ALIASES.lock().iter().any(|a| !a.suid && under(path, &a.mountpoint))
 }

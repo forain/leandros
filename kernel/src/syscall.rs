@@ -3215,7 +3215,7 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     let t0 = monotonic_ns();
     // A file on a noexec mount cannot be mapped executable (Linux: EPERM),
     // private or shared. The VMA remembers it so mprotect refuses too.
-    let noexec_file = !file.is_none() && vfs::fd_on_noexec_mount(current_pid(), fd, file);
+    let noexec_file = !file.is_none() && vfs::file_on_noexec_mount(file);
     if noexec_file && prot & 4 != 0 { return -1; } // EPERM
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
@@ -7298,24 +7298,24 @@ fn held_inode_perm(p: &mut ExecProbe, pid: u32) -> isize {
         Err(e) => e,
     }
 }
-/// Host path of the held file (VFS_FD_PATH through the private table): where the open actually landed, symlinks
-/// resolved.
-fn held_host_path(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> {
-    let mut out = try_zeroed(HOST_PATH_MAX)?;
-    let msg = make_vfs_msg(vfs::VFS_FD_PATH, &[p.fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
-    let n = vfs_reply_val(&vfs::handle(&msg, p.key));
-    if n <= 0 || n as usize > HOST_PATH_MAX || out[0] != b'/' { return None; }
-    out.truncate(n as usize);
-    Some(out)
-}
-/// (noexec, nosuid) of the mount the held file is on, symlinks resolved (Linux `path_noexec`, `mnt_may_suid` on the final
-/// file): the one it was opened through, and the one its path is on. A file without a path counts as nosuid.
+/// (noexec, nosuid) of the mount the held file is on (Linux `path_noexec`, `mnt_may_suid` on the final file): the one it was
+/// opened through, and the file system itself, whatever became of its name. A file on no mount (a memfd) counts as nosuid.
 fn held_mount(p: &ExecProbe) -> (bool, bool) {
     let (noexec, nosuid) = mnt_exec_flags(vfs::fd_mnt_rec(p.key, p.fd));
-    match held_host_path(p) {
-        Some(h) => (noexec || vfs::path_on_noexec_mount(&h), nosuid || vfs::path_on_nosuid_mount(&h)),
-        None => (noexec, true),
+    let own = vfs::fd_mount_flags(p.key, p.fd);
+    (noexec || own & vfs::mnt::MNT_NOEXEC != 0, nosuid || own & vfs::mnt::MNT_NOSUID != 0)
+}
+/// MNT_NOEXEC on a mount `kp` goes through.
+fn path_noexec(kp: &KPath) -> bool {
+    // The file's mount (mount namespaces other than the host's).
+    if mnt_exec_flags(kp.via).0 || kp.mnt_id != 0 && vfs::mnt::flags_of(kp.tree(), kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return true; }
+    // A path below a dirfd hidden from this namespace keeps its originating mount's flags.
+    if kp.ctx_pid != 0 {
+        if let Some(cx) = vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()) {
+            if cx.hidden_flags.map_or(false, |f| f & vfs::mnt::MNT_NOEXEC != 0) { return true; }
+        }
     }
+    vfs::path_on_noexec_mount(kp.bytes())
 }
 /// The held inode is the one `kp` names now (st_dev + st_ino of a path stat as the caller).
 fn held_is_path(p: &ExecProbe, kp: &KPath, pid: u32) -> bool {
@@ -7401,14 +7401,7 @@ fn parse_shebang(buf: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
 /// (ENOSYS: the initrd) falls back to the stat mode bits.
 fn exec_permitted(kp: &KPath, pid: u32) -> isize {
     const X_OK: u64 = 1;
-    // MS_NOEXEC on the file's mount (mount namespaces other than the host's).
-    if mnt_exec_flags(kp.via).0 || kp.mnt_id != 0 && vfs::mnt::flags_of(kp.tree(), kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return -13; }
-    // A path below a dirfd hidden from this namespace keeps its originating mount's flags.
-    if kp.ctx_pid != 0 {
-        if let Some(cx) = vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()) {
-            if cx.hidden_flags.map_or(false, |f| f & vfs::mnt::MNT_NOEXEC != 0) { return -13; }
-        }
-    }
+    if path_noexec(kp) { return -13; }
     let amsg = make_vfs_msg(vfs::VFS_ACCESS, &[kp.ptr() as u64, X_OK]);
     let ar = vfs_reply_val(&vfs::handle(&amsg, pid));
     // Only a refusal is an answer: a missing file (ENOENT) or a filesystem
@@ -11552,10 +11545,11 @@ fn may_mount() -> bool {
 /// O_PATH and mounts on the link). The VFS answers with the backing path, so
 /// it is mapped back through the caller's tree; a backing path with no name in
 /// the namespace (the hidden superblock space) never leaks out: EINVAL.
-/// `MS_RDONLY|MS_NODEV|MS_NOEXEC` of a mount(2) flags word as ns-0 mount flags.
+/// `MS_RDONLY|MS_NOSUID|MS_NODEV|MS_NOEXEC` of a mount(2) flags word as ns-0 mount flags.
 fn ns0_mnt_flags(flags: usize) -> u8 {
     let mut f = 0u8;
     if flags & 1 != 0 { f |= vfs::mnt::MNT_RDONLY; }
+    if flags & 2 != 0 { f |= vfs::mnt::MNT_NOSUID; }
     if flags & 4 != 0 { f |= vfs::mnt::MNT_NODEV; }
     if flags & 8 != 0 { f |= vfs::mnt::MNT_NOEXEC; }
     f

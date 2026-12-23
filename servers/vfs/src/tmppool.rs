@@ -51,6 +51,19 @@ pub(crate) const TMP_LINK_MAX: usize = crate::PATH_MAX - 1;
 /// "No slot" in the child index.
 const NIL: u16 = u16::MAX;
 
+/// The mount a file is on. It keeps it when it loses its name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TmpMnt {
+    /// None: a memfd, a dma-buf, a /proc snapshot.
+    Off,
+    /// `TMPFS_ROOTS[i]`.
+    Root(u8),
+    /// The tmpfs instance with this superblock id.
+    Inst(u32),
+    /// An instance that is gone, with the flags it had.
+    Gone(u8),
+}
+
 /// What the kernel made a slot for. Nothing a program does to a file, its name included, changes it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Snap {
@@ -95,6 +108,7 @@ pub(crate) struct TmpFileEntry {
     /// Lost its name while still referenced (`make_nameless`): readlink of
     /// a descriptor reads `<path> (deleted)`, as Linux d_path.
     unlinked: bool,
+    pub(crate) on: TmpMnt,
     /// Hard-link indirection, stored as owner + 1 so that 0 means "owns its
     /// own bytes" (see `tmp_owner`). Directories are never hard-linked.
     link_to:  usize,
@@ -135,7 +149,7 @@ pub(crate) struct TmpFileEntry {
 
 impl TmpFileEntry {
     const fn empty() -> Self {
-        Self { path: alloc::vec::Vec::new(), in_use: false, ephemeral: false, snap: Snap::No, unlinked: false,
+        Self { path: alloc::vec::Vec::new(), in_use: false, ephemeral: false, snap: Snap::No, unlinked: false, on: TmpMnt::Off,
                link_to: 0, link: alloc::vec::Vec::new(), len: 0,
                is_dir: false, is_fifo: false, is_link: false, is_sock: false, sock_id: 0, devtype: 0, rdev: 0,
                mode: 0, uid: 0, gid: 0,
@@ -398,6 +412,7 @@ impl TmpPool {
         e.serial = self.next_serial;
         let n = path.len().min(MAX_TMP_PATH - 1);
         e.path = path[..n].to_vec();
+        if !ephemeral { e.on = crate::tmp_mnt_of(path); }
         self.used[idx / 64] |= 1u64 << (idx % 64);
         self.count += 1;
         if !ephemeral { self.index_insert(idx); }
@@ -429,7 +444,7 @@ impl TmpPool {
         if named { self.index_remove(idx); }
         let n = path.len().min(MAX_TMP_PATH - 1);
         self.e[idx].path = path[..n].to_vec();
-        if named { self.index_insert(idx); }
+        if named { self.e[idx].on = crate::tmp_mnt_of(path); self.index_insert(idx); }
         self.fsck("set_path");
     }
 
