@@ -189,14 +189,14 @@ fn log_wm_once() {
 // ── KmsCursor hooks ─────────────────────────────────────────────────────────
 
 fn set(src: &KmsCursorSrc, x: i32, y: i32) -> bool {
-    let (phys, pitch, w, h) = if src.token != 0 {
-        match kms::fb_info(src.token) {
-            Some(f) if !f.tiled => (f.phys + f.offset as u64, f.pitch, f.width, f.height),
+    let (phys, pitch, w, h, _hold) = if src.token != 0 {
+        match kms::fb_hold(src.token) {
+            Some((f, hold)) if !f.tiled => (f.phys + f.offset as u64, f.pitch, f.width, f.height, Some(hold)),
             Some(_) => return false, // a cursor image is linear
             None => return false,
         }
     } else {
-        (src.phys, src.pitch, src.width, src.height)
+        (src.phys, src.pitch, src.width, src.height, None)
     };
     if phys == 0 || pitch < 4 { return false; }
     // Square 64/128/256 only (Linux's cursor size check): anything else is refused.
