@@ -1627,6 +1627,17 @@ impl Serve {
     /// How often a name is looked up again when its inode was gone at the next step: another file has got the name meanwhile, which
     /// may happen again and again. (On Linux the walk holds the inode.) A remote file system means something else by ESTALE.
     fn stale_tries(&self) -> u32 { if crate::fast::remote(self.port.load(Relaxed)) { 0 } else { 100 } }
+    /// The target of `ino`, which the walk has just found to be a link. ESTALE when it is none any more: the number went to a file
+    /// of another kind meanwhile, so the name is looked up again as for any inode that is gone.
+    fn link_target(&self, ino: u64, t: &mut Vec<u8>) -> R<()> {
+        match self.fs.readlink(Ino(ino), t) {
+            Err(e) if e == EINVAL && self.stale_tries() > 0 && self.fs.getattr(Ino(ino)).map_or(true, |a| a.kind() != S_IFLNK) => {
+                self.drop_inode(ino);
+                Err(ESTALE)
+            }
+            r => r,
+        }
+    }
 
     fn walk_once(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, chain: Option<&mut Vec<u64>>,
                  mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
@@ -1723,7 +1734,7 @@ impl Serve {
                 *links += 1;
                 if *links > MAX_LINKS { return Err(Wr::E(ELOOP)); }
                 let mut t = Vec::new();
-                self.fs.readlink(Ino(node.ino), &mut t)?;
+                self.link_target(node.ino, &mut t)?;
                 if t.is_empty() { return Err(Wr::E(ENOENT)); }
                 moved = true;
                 if t[0] == b'/' {
@@ -2256,19 +2267,37 @@ impl Serve {
         crate::filemap::read_uncached_pub(&fm, Ino(ino), a.size, pos, dst, len)
     }
 
+    /// The calling task is being killed: a long transfer ends.
+    fn stopped(&self) -> bool {
+        #[cfg(feature = "kstore")]
+        { use crate::filemap::PageStore; return crate::kstore::KSTORE.fatal(); }
+        #[cfg(not(feature = "kstore"))]
+        false
+    }
+
     // ── handlers ────────────────────────────────────────────────────────────────────────────
     /// Answer one VFS message. `caller` is the calling pid.
     /// `VFS_READ`: a read through the open descriptor at its position.
     fn read_arm(&self, msg: &Message, cx: &Cx) -> Message {
-        let (slot, buf, count) = (arg(msg, 0) as usize, arg(msg, 1), (arg(msg, 2) as usize).min(1 << 24));
-        let (ino, dir, pos, fh, direct) = match self.files.lock(slot as u64).get(slot).and_then(|f| f.as_ref()) {
+        // The file system is asked for a piece at a time, the reader gets all of it: read(2) is short only at the end of a file.
+        const PIECE: usize = 1 << 24;
+        let (slot, buf, all) = (arg(msg, 0) as usize, arg(msg, 1), arg(msg, 2) as usize);
+        let (ino, dir, start, fh, direct) = match self.files.lock(slot as u64).get(slot).and_then(|f| f.as_ref()) {
             Some(f) => (f.ino, f.dir, f.pos, f.fh, f.flags & 0o40000 != 0), None => return er(EBADF),
         };
         if dir { return er(EISDIR); }
-        if direct && crate::dio::is_user(buf as usize) { if let Err(e) = crate::dio::check_align(pos, count as u64, buf as u64) { return er(e); } }
-        let r = if self.pcread && direct && cfg!(feature = "kstore") && crate::dio::is_user(buf as usize) && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
+        if direct && crate::dio::is_user(buf as usize) { if let Err(e) = crate::dio::check_align(start, all as u64, buf as u64) { return er(e); } }
+        let piece = |pos: u64, buf: u64, count: usize| if self.pcread && direct && cfg!(feature = "kstore") && crate::dio::is_user(buf as usize) && count > 0 { self.read_at_direct(ino, pos, buf as *mut u8, count) } else if self.pcread { self.read_at(ino, pos, buf as *mut u8, count) } else { match self.fs.read_file(Ino(ino), fh, pos, buf as *mut u8, count, cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize } };
+        let mut r = piece(start, buf, all.min(PIECE));
         if r < 0 { return reply(r as i64); }
-        if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = pos + r as u64; }
+        let mut last = r as usize;
+        while last == PIECE && (r as usize) < all && !self.stopped() {
+            let n = piece(start + r as u64, buf + r as u64, (all - r as usize).min(PIECE));
+            if n <= 0 { break; } // what was read counts
+            last = n as usize;
+            r += n;
+        }
+        if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = start + r as u64; }
         reply(r as i64)
     }
 
@@ -2279,7 +2308,12 @@ impl Serve {
             if self.file(arg(msg, 0)).is_none() { return er(EBADF); }
             return match self.close_flush(arg(msg, 0)) { Ok(()) => reply(0), Err(e) => er(e) };
         }
-       
+        // fsync of a file in memory: there is nothing to write, so no question of rights and no credentials either.
+        if msg.tag == VFS_FSYNC && matches!(arg(msg, 1), FSYNC_KIND_FILE | FSYNC_KIND_DATA)
+            && self.info.wpolicy == WritePolicy::Memory && !self.info.features.has(FsFeatures::REMOTE) && self.fs.trait_mutations()
+        {
+            return match self.fsync_msg(arg(msg, 0), arg(msg, 1) == FSYNC_KIND_DATA) { Ok(()) => reply(0), Err(e) => er(e) };
+        }
         // A mount whose reads look at the reader's pid only (/proc) skips building the credentials.
         if msg.tag == VFS_READ && self.lean_read.load(Relaxed) && self.owner_gate.load(Relaxed) == 0 {
             return self.read_arm(msg, &Cx { pid: caller, ..Cx::default() });
@@ -2380,7 +2414,7 @@ impl Serve {
                     if n.v.attr.kind() != S_IFLNK { return er(EINVAL); }
                     if n.v.attr.attributes & ATTR_GATED != 0 { if let Err(e) = self.fs.gate(Ino(n.ino), Access::Readlink, &cx) { return er(e); } }
                     let mut t = Vec::new();
-                    match self.fs.readlink(Ino(n.ino), &mut t) {
+                    match self.link_target(n.ino, &mut t) {
                         // Replaced since the walk: what has the name now is read.
                         Err(e) if e == ESTALE && left > 0 => { left -= 1; self.drop_inode(n.ino); }
                         Err(e) => return er(e),
@@ -2642,7 +2676,7 @@ impl Serve {
                             let mut t = Vec::new();
                             // It appeared after the caller's links were resolved.
                             if host.strict_links() { return er(Errno(4100)); }
-                            if let Err(e) = self.fs.readlink(Ino(l.ino), &mut t) { return er(e); }
+                            if let Err(e) = self.link_target(l.ino, &mut t) { return er(e); }
                             if t.first() == Some(&b'/') {
                                 host.redirect_after(&normalize(full), &t, host.links_used(full) + 1);
                                 return reply(LINK_REDIRECT_ERR);

@@ -661,6 +661,37 @@ fn tmp_read_bounce(idx: usize, off: usize, dst: *mut u8, n: usize) -> usize {
     n - unsafe { sched::uaccess::copy_raw(dst, b.as_ptr(), n) }
 }
 
+/// The rest of a read longer than one round, `round` bytes per hold of the tmpfs locks; interrupts get in between, and a
+/// killed task stops. Returns the bytes delivered, short at the end of the file or where the destination has no page.
+#[cold]
+#[inline(never)]
+fn tmp_read_rest(idx: usize, off: usize, dst: *mut u8, count: usize, round: usize) -> usize {
+    let mut done = 0;
+    while done < count {
+        if sched::irqs_masked() { sched::irq_window(); }
+        if sched::signal::fatal_signal_pending_fast() { break; }
+        let at = off + done;
+        // SAFETY: `done < count`, the length of the caller's buffer.
+        let to = unsafe { dst.add(done) };
+        let (n, want) = {
+            let tmp = TMP_FILES.lock();
+            let vmos = TMP_VMOS.lock();
+            let mut want = (count - done).min(round).min(tmp[idx].len.saturating_sub(at));
+            if let Some(v) = vmos[idx].as_ref().filter(|v| v.borrowed) { want = want.min((v.pages.len() * 4096).saturating_sub(at)); }
+            // SAFETY: as above; the copy survives an absent page.
+            (unsafe { vmo_copy_out(vmos[idx].as_ref(), at, to, want) }, want)
+        };
+        if want == 0 { break; }
+        done += n;
+        if n < want {
+            let k = tmp_read_bounce(idx, at + n, unsafe { to.add(n) }, want - n);
+            if k == 0 { break; }
+            done += k;
+        }
+    }
+    done
+}
+
 /// The next bytes of a write whose source has an absent page: read into a
 /// buffer on the stack with no lock held, then handed to `round`. Always
 /// progress, however often the page leaves again. EFAULT when it cannot be
@@ -1089,7 +1120,7 @@ pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
 /// `Failed to create memory pool.: Create(Os { code: 12, kind: OutOfMemory })`
 /// that kills the `smithay-clipboard` thread in every COSMIC session: a spawned
 /// thread's `MultiPool::new` reaches `MmapMut::map_mut` on a memfd it created
-/// itself. `install_dmabuf_vmo` and `dmabuf_obj_of` already pass a TGID
+/// itself. `dmabuf_fd_new` and `dmabuf_obj_of` already pass a TGID
 /// explicitly (the same lesson, learnt once in 36f62d0); `tgid_of` is
 /// idempotent, so they are unaffected.
 fn tmpfile_owner_of(pid: u32, fd: usize) -> Option<usize> {
@@ -1333,86 +1364,83 @@ fn exe_memfd_kind(pid: u32, tgid: u32, flags: u32, still: &dyn Fn() -> bool) -> 
     reopen_tmp_idx(pid, idx, flags)
 }
 
-/// Promote the tmpfs inode behind `fd` into a **borrowed dmabuf VMO** for the
-/// GEM object `handle`. Called by the PRIME_HANDLE_TO_FD syscall intercept
-/// right after opening an ephemeral `/tmp/dmabuf:<n>` node. Returns false on a
-/// bad/non-tmpfs fd. The gem `handle` is stored so PRIME_FD_TO_HANDLE can
-/// resolve fd -> handle. No user memory is touched.
+/// A new descriptor of `pid` on a dma-buf: a pool file without a name whose **borrowed VMO** holds the DRM object `obj`. It
+/// counts for the user as other files without a name do, so a full /tmp does not stop exports.
+/// `name` is what readlink of the descriptor shows (as deleted).
 ///
-/// TWO SHAPES, one entry point:
+/// `pages` are the exporter's frames, so that a MAP_SHARED mapping of the fd hits the very pages of the MAP_DUMB / VIRTGPU_MAP
+/// mapping. Empty: the object has NO guest pages (a pure host-side Venus blob). That export still has to succeed, because
+/// Mesa calls `vkGetMemoryFdKHR` for every swapchain image, and the fd's real job is to be a token that PRIME_FD_TO_HANDLE
+/// turns back into a GEM handle. It is safe because a borrowed VMO's page list is immutable: `vmo_acquire_frames`, the write
+/// path and `handle_ftruncate` all refuse to grow it, so no mmap gets zeroed frames that have nothing to do with the resource.
 ///
-///   * `phys != 0` — the export aliases the BO's contiguous buddy block
-///     (`phys .. phys + (1<<order)*4096`), so a MAP_SHARED mmap of this fd hits
-///     the very same physical pages as the MAP_DUMB / VIRTGPU_MAP device
-///     mapping (coherent). This is the dumb-buffer and guest-backed-blob case.
-///   * `phys == 0` — the BO has NO guest pages: a pure host-side Venus blob.
-///     The export still has to succeed, because Mesa calls `vkGetMemoryFdKHR`
-///     for every swapchain image and fails swapchain creation outright if it
-///     errors, and the fd's real job is to be a token that PRIME_FD_TO_HANDLE
-///     turns back into a GEM handle. The page list is left EMPTY, and what
-///     makes that safe rather than silently wrong is that a borrowed VMO's page
-///     list is immutable: `vmo_acquire_frames`, the write path and
-///     `handle_ftruncate` all refuse to grow it. Without those guards an mmap
-///     would have been satisfied with freshly allocated zeroed anonymous
-///     frames that have nothing to do with the host resource — a coherence bug
-///     that reads as a Vulkan bug.
+/// `len` is what fstat and lseek report (GBM/EGL and Mesa's kms_swrast check it): the resource's own size for a blob, the
+/// whole buddy block for a dumb buffer (see `prime_export_acquire`).
 ///
-/// `len` is what fstat/lseek report. It is the resource's own size for a blob
-/// and the whole buddy block for a dumb buffer (see `prime_export_acquire`);
-/// it never exceeds the frames listed, so the clamp in the read path and the
-/// bound in `vmo_acquire_frames` are both satisfiable.
-///
-/// The frames are NOT owned here (see `TmpVmo.borrowed`); the DRM layer frees
-/// the whole order-N block once the last reference goes.
-///
-/// **`obj` transfers ownership of one DRM reference into this slot.** The
-/// caller took it in `prime_export_acquire`; on success it is the slot's, and
-/// `vmo_free_slot` hands it back for release. **On failure (`false`) the caller
-/// still owns it** and must release it with `bo_release_exported`, or the
-/// buffer leaks for the rest of the boot.
-pub fn install_dmabuf_vmo(pid: u32, fd: usize, phys: usize, n_pages: usize, len: usize,
-                          obj: u32) -> bool {
-    // `n_pages` contiguous frames from `phys` (a buddy block's 2^order, or a
-    // GPU backend's exact page count); `phys == 0` is a token-only export.
-    let pages = if phys == 0 {
-        alloc::vec::Vec::new()
-    } else {
-        let mut v = alloc::vec::Vec::new();
-        if v.try_reserve_exact(n_pages).is_err() { return false; }
-        for i in 0..n_pages { v.push(phys + i * 4096); }
-        v
+/// The frames are NOT owned here (`TmpVmo::borrowed`); the DRM layer frees them once the last reference goes.
+/// **`obj` brings one DRM reference**, taken in `prime_export_acquire`: it is the file's from success on, and `vmo_free_slot`
+/// hands it back for release. **After an error it is still the caller's**, for `bo_release_exported`.
+pub fn dmabuf_fd_new(pid: u32, name: &[u8], pages: alloc::vec::Vec<usize>, len: usize, obj: u32, cloexec: bool) -> Result<usize, i32> {
+    let cred = cred_of(pid);
+    let pid = sched::tgid_of(pid); // tables are per process; exports come from render threads
+    let pages = PageIdx::from_vec(pages).ok_or(-12)?;
+    let pos = tmpofd::alloc(0).ok_or(-23)?;
+    let kind = {
+        let mut tmp = TMP_FILES.lock();
+        let Some(idx) = tmp_free_slot(&mut tmp) else {
+            let full = tmp.count() >= MAX_TMP_FILES - tmppool::LIMITS.reserve; // else the user has its share
+            drop(tmp);
+            tmpofd::put(pos);
+            if full { tmpfs_pool_full(); }
+            return Err(-28); // ENOSPC
+        };
+        tmp.claim_nameless(idx, name);
+        (tmp[idx].uid, tmp[idx].gid, tmp[idx].mode, tmp[idx].len) = (cred.euid, cred.egid, 0o600, len);
+        tmp_stamp_new(&mut tmp[idx]);
+        TMP_VMOS.lock()[idx] = Some(TmpVmo {
+            pages, len, seals: 0, is_memfd: true, mname: [0; 32], mnlen: 0,
+            borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0,
+        });
+        // The descriptor's reference, before anybody can take the slot for one to collect.
+        let kind = VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: pos };
+        tmp_fdref_inc(&kind);
+        kind
     };
-    install_dmabuf_vmo_pages(pid, fd, pages, len, obj)
+    let desc = ofd::alloc();
+    let r = {
+        let mut tbls = TblSlot::new();
+        match get_or_create(pid, &mut tbls) {
+            None => Err(-23), // ENFILE
+            Some(tbl) => match tbl.alloc_fd() {
+                None => Err(tbl.no_fd),
+                Some(fd) => {
+                    tbl.fds.set_counted(fd, FdEntry { kind, flags: O_RDWR | if cloexec { O_CLOEXEC } else { 0 }, in_use: true, ofd: desc });
+                    Ok(fd)
+                }
+            },
+        }
+    };
+    if r.is_err() {
+        if desc != 0 { ofd::put(desc); }
+        tmpofd::put(pos);
+        let VnodeKind::TmpFile { idx, .. } = kind else { return r };
+        let mut tmp = TMP_FILES.lock();
+        // The object's reference stays with the caller: the VMO goes without `vmo_free_slot`.
+        TMP_VMOS.lock()[idx] = None;
+        tmp_fdref_dec(&kind);
+        tmp.release(idx);
+    }
+    r
 }
 
-/// [`install_dmabuf_vmo`] over an explicit page list, for a buffer whose
-/// backing is not one contiguous range (a scattered virgl resource, L1.10).
-/// Same ownership rules: the pages stay the exporter's (`borrowed`).
-pub fn install_dmabuf_vmo_pages(pid: u32, fd: usize, pages: alloc::vec::Vec<usize>, len: usize,
-                                obj: u32) -> bool {
-    let idx = match tmpfile_owner_of(pid, fd) { Some(i) => i, None => return false };
-    let pages = match PageIdx::from_vec(pages) { Some(p) => p, None => return false };
-    // Lock order FD_TABLES -> TMP_FILES -> TMP_VMOS (FD_TABLES already released
-    // by tmpfile_owner_of). Set the inode length so fstat/lseek report the
-    // buffer size (GBM/EGL fstat the dmabuf to validate it; Mesa's kms_swrast
-    // PRIME importer lseeks to SEEK_END and gives up if that fails).
-    let mut tmp = TMP_FILES.lock();
-    let mut vmos = TMP_VMOS.lock();
-    // Never overwrite a live VMO. The slot belongs to an ephemeral node the
-    // caller opened one instruction ago, so this cannot fire today — but if it
-    // ever did, the displaced slot's DRM reference would be dropped on the
-    // floor and its buffer pinned for the rest of the boot. Refusing hands the
-    // caller back a failure it already knows how to unwind.
-    if vmos[idx].is_some() {
-        return false;
+/// The `n` contiguous frames from `phys` as a page list for [`dmabuf_fd_new`]; none for `phys` 0. None: no memory.
+pub fn dmabuf_frames(phys: usize, n: usize) -> Option<alloc::vec::Vec<usize>> {
+    let mut v = alloc::vec::Vec::new();
+    if phys != 0 {
+        v.try_reserve_exact(n).ok()?;
+        v.extend((0..n).map(|i| phys + i * 4096));
     }
-    tmp[idx].len = len;
-    tmp[idx].on = TmpMnt::Off;
-    vmos[idx] = Some(TmpVmo {
-        pages, len, seals: 0, is_memfd: true, mname: [0; 32], mnlen: 0,
-        borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0,
-    });
-    true
+    Some(v)
 }
 
 /// The BO **object** id a dmabuf fd holds its reference on — the lifetime
@@ -6833,9 +6861,8 @@ pub fn init(owner_pid: u32) -> Option<u32> {
         let first = tmp_free_named(&mut *tmp);
         debug_assert_eq!(first, Some(0));
         tmp.claim(0, b"/run/user/0");
-        let e = &mut tmp[0];
-        e.is_dir = true;
-        e.mode   = 0o700;
+        tmp.set_dir(0);
+        tmp[0].mode = 0o700;
         // The hidden superblock space for namespace tmpfs instances: created
         // here, at boot, root-owned and 0711, before any user can run.
         let _ = tmpfs_inst_parents(&mut tmp);
@@ -7380,6 +7407,8 @@ fn link_walk(mid: u32, path: &[u8], follow: bool) -> Result<Option<Vec<u8>>, i32
         let mut p = if to == b"/" { Vec::new() } else { to.to_vec() };
         for c in todo.iter().rev().filter(|c| *c != b".") { p.push(b'/'); p.extend_from_slice(c); }
         if p.is_empty() { p.push(b'/'); }
+        // "name/.": the name is on the way there, too (`tmp_links`).
+        if todo.first().map_or(false, |c| c == b".") && is_tmp_path(&p) { p.extend_from_slice(b"/."); }
         Ok(Some(p))
     };
     let (mut todo, mut cur, mut links, mut pass) = (Vec::new(), root.clone(), 0, walks::Pass::new());
@@ -7979,7 +8008,14 @@ fn redirect_mount(n: Vec<u8>) -> Result<(Vec<u8>, Option<(u32, u8)>), i32> {
     // (Its links were followed before; one that appeared since is refused by the file system.)
     if sched::current_mntns() != 0 { return Ok((normalize_abs_floor(&n, 1), None)); }
     walks::spent(0, n.len())?;
-    ns0_mount_of(dots_walked(n)?)
+    let dot = n.ends_with(b"/.");
+    let (mut n, on) = ns0_mount_of(dots_walked(n)?)?;
+    // (Those two may drop a "/." at the end, which says for a link that it is not the last name: `tmp_links`.)
+    if dot && !n.ends_with(b"/.") && is_tmp_path(&n) {
+        n.truncate(strip_trailing_slash(&n).len());
+        n.extend_from_slice(b"/.");
+    }
+    Ok((n, on))
 }
 
 /// The path `n` of namespace 0 without `..`: each one is taken from where the names before it lead, links and mounts followed, as
@@ -8894,7 +8930,7 @@ fn should_lookup_ramfs<'a>(path: &'a [u8]) -> Option<&'a [u8]> {
 // own root nested inside it -- it must precede `/run` here, because
 // `tmpfs_root_of` takes the first match and the per-root index is the
 // anonymous st_dev (appending keeps the older roots' device numbers).
-static TMPFS_ROOTS: &[&[u8]] = &[b"/tmp", b"/dev/shm", b"/run/user", b"/run"];
+const TMPFS_ROOTS: &[&[u8]] = &[b"/tmp", b"/dev/shm", b"/run/user", b"/run"];
 
 /// Owner, group and permission bits of each `/dev/pts/N`, as devpts keeps
 /// them: a new pair's slave belongs to whoever opened `/dev/ptmx`, group tty,
@@ -9388,9 +9424,16 @@ fn tmp_alias_count(tmp: &TmpPool, owner: usize) -> usize {
 /// contributes nothing — which is how `ln a b; rm a; stat b` correctly reports
 /// 1 rather than 2.
 fn tmp_nlink(tmp: &TmpPool, idx: usize) -> u64 {
+    if tmp[idx].is_dir { return tmp.dir_nlink(idx); } // directories have no hard links
     let owner = tmp_owner(tmp, idx);
     let named = if tmp[owner].ephemeral() { 0 } else { 1 };
     named + tmp_alias_count(tmp, owner) as u64
+}
+
+/// `st_nlink` of a RAMFS_DIRS pseudo-directory: counted for the tmpfs roots, 1 ("not counted") for the others, whose entries come
+/// from several places.
+fn ramfs_dir_nlink(dir: &[u8]) -> u64 {
+    match TMPFS_ROOTS.iter().position(|&r| r == dir) { Some(r) => TMP_FILES.lock().root_nlink(r), None => 1 }
 }
 
 /// Drop one *name*. The inode (the data-owning slot) survives while any other
@@ -9810,8 +9853,8 @@ fn tmp_links(input: &[u8], follow_final: bool, hops: &mut u32, work: &mut usize)
     // `cur` is a directory without links up to here, and the caller may search those on the way.
     let mut known = 0;
     let mut first = true;
-    // A link led to "name/.": what is found under the name is on the way, not the end of the path.
-    let mut dot_end = false;
+    // The path is, or a link led to, "name/.": what is found under the name is on the way, not the end of the path.
+    let mut dot_end = input.ends_with(b"/.");
     loop {
         if !core::mem::take(&mut first) { walks::look(*work)?; }
         let path = &cur[..];
@@ -9945,9 +9988,8 @@ fn tmp_links(input: &[u8], follow_final: bool, hops: &mut u32, work: &mut usize)
 ///
 /// Lock order is the established FD_TABLES → TMP_FILES.
 ///
-/// A dmabuf export's slot dies HERE, on the last close of the exported fd: the
-/// PRIME intercept unlinks `/tmp/dmabuf:<n>` immediately, so the node is
-/// nameless and this is the only site that can collect it. The DRM reference is
+/// A dmabuf export's slot dies HERE, on the last close of the exported fd: it
+/// never had a name (`dmabuf_fd_new`), so this is the only site that can collect it. The DRM reference is
 /// therefore dropped after the `TMP_FILES` guard, at the bottom of this
 /// function — never inside it (see `DMABUF_RELEASE`).
 fn tmp_release_ephemeral(idx: usize) {
@@ -10768,7 +10810,7 @@ fn tmpfs_inst_mkdir(tmp: &mut TmpPool, path: &[u8], uid: u32, gid: u32, mode: u1
     if tmp_find(tmp, path).is_some() { return Err(-17); }
     let idx = tmp_free_named(tmp).ok_or(-28)?;
     tmp.claim(idx, path);
-    tmp[idx].is_dir = true;
+    tmp.set_dir(idx);
     tmp[idx].uid = uid;
     tmp[idx].gid = gid;
     tmp_init_created(tmp, idx, path, mode, 0, true, &xattr::Cred::ROOT);
@@ -12067,8 +12109,7 @@ fn proc_snapshot(fake: &[u8], data: &[u8], is_dir: bool) -> Option<VnodeKind> {
     let mut tmp = TMP_FILES.lock();
     let idx = tmp_free_slot(&mut *tmp)?;
     tmp.claim_snap(idx, fake, Snap::Proc);
-    tmp[idx].is_dir    = is_dir;
-    if is_dir { tmp[idx].mode = proc_folder_mode(fake) as _; }
+    if is_dir { tmp.set_dir(idx); tmp[idx].mode = proc_folder_mode(fake) as _; }
     if !tmp_fill_kernel(&mut tmp, idx, data) { tmp.release(idx); return None; }
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
 }
@@ -14338,12 +14379,12 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
                 if !cgroupfs::there(c) { return err_reply(-19); } // ENODEV: the cgroup or its controller is gone
             }
             // `entry.len` is the EOF for every regular file. A read is served
-            // whole (up to TMP_READ_MAX per call, which bounds how long the
-            // tmpfs locks are held): a short read from a regular file before
-            // EOF is legal but breaks callers that size one read() by st_size.
-            const TMP_READ_MAX: usize = 1 << 20;
+            // whole: a short read from a regular file before EOF is legal but
+            // breaks callers that size one read() by st_size. The tmpfs locks
+            // are held for TMP_READ_ROUND bytes at a time (`tmp_read_rest`).
+            const TMP_READ_ROUND: usize = 1 << 20;
             let remaining = tmp[idx].len.saturating_sub(cur);
-            let mut n = count.min(remaining).min(TMP_READ_MAX);
+            let mut n = count.min(remaining).min(TMP_READ_ROUND);
             if n == 0 { return val_reply(0); }
             // The VMO frames ARE the file, so read()↔mmap coherence is free;
             // holes (and a file with no VMO yet) read as zeros.
@@ -14375,6 +14416,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
                 tmp[idx].atime = now;
             }
             drop(tmp);
+            if n == TMP_READ_ROUND && n < count { n += tmp_read_rest(idx, cur + n, unsafe { buf.add(n) }, count - n, TMP_READ_ROUND); }
             if at.is_some() { return val_reply(n as u64); }
             tmp_pos_store(pid, fd, id, kind, cur + n);
             val_reply(n as u64)
@@ -15026,6 +15068,12 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
             // A directory has no tmpfs description: its cursor is the
             // generic description's (`desc_pos`).
             let generic = *tofd == 0 && TMP_FILES.lock()[idx].is_dir;
+            // From the start of a file: neither its size nor the old offset matters, so the pool stays unlocked.
+            if whence == SEEK_SET && !generic {
+                if offset < 0 { return err_reply(-22); }
+                tmp_pos_set(&mut ent.kind, offset as usize);
+                return val_reply(offset as u64);
+            }
             let cur = if generic { dpos } else { tmp_pos_get(&ent.kind) as i64 };
             let tmp = TMP_FILES.lock();
             let file_len = tmp[idx].len as i64;
@@ -17833,6 +17881,17 @@ pub fn fh_ident_flags(path: &[u8], fid: bool) -> Option<(u64, u64)> {
     inotify_ident(p).map(|i| i.id)
 }
 
+/// Why `path`, which has no handle, cannot be looked at at all: the -errno of an lstat, 0 when it is there.
+pub fn fh_gone(path: &[u8]) -> i64 {
+    let mut z = path.to_vec();
+    z.push(0);
+    let mut st = [0u8; STAT_SIZE];
+    match reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, false)) as i64 {
+        e @ (-2 | -13 | -20) => e,
+        _ => 0,
+    }
+}
+
 pub fn fh_ident(path: &[u8]) -> Option<(u64, u64)> { fh_ident_flags(path, false) }
 
 /// i_generation to put in a handle for `host` (0 where the filesystem has none).
@@ -19350,7 +19409,7 @@ fn handle_mkdir(pid: u32, path_ptr: usize, mode: u32) -> Message {
             None    => return err_reply(-28), // ENOSPC
         };
         tmp.claim(idx, path);
-        tmp[idx].is_dir = true;
+        tmp.set_dir(idx);
         tmp[idx].uid  = cred.euid;
         tmp[idx].gid  = cred.egid;
         let (m, um) = xattr::unpack_create_mode(mode as u64);
@@ -20935,7 +20994,9 @@ fn tmp_has_setid(tmp: &[TmpFileEntry], idx: usize) -> bool {
 
 /// Remove the file capabilities (`security.capability`) of the data-owning slot `o`. Unlike the set-ID bits they go whoever
 /// writes or changes the owner (Linux `security_inode_killpriv`).
+#[inline]
 fn tmp_kill_filecap(tmp: &mut TmpPool, o: usize) {
+    if !tmp.has_xattr(o) { return; } // nearly every file: nothing to search
     if xattr::find(&tmp.xattr(o)[..], xattr::IDX_SECURITY, b"capability").is_none() { return; }
     let _ = xattr::remove(&mut tmp.xattr_mut(o)[..], xattr::IDX_SECURITY, b"capability");
     tmp_touch_ctime(&mut tmp[o]);
@@ -22496,6 +22557,7 @@ fn handle_fstat_inner(pid: u32, kind: VnodeKind, ofd_id: u32, stat_ptr: usize, d
     // or `ln f g && stat f` and `ln f g && stat <fd>` disagree.
     let nlink = match kind {
         VnodeKind::TmpFile { idx, .. } => { let t = TMP_FILES.lock(); tmp_nlink(&t, idx) }
+        VnodeKind::RamFile { data, is_dir: true, .. } => ramfs_dir_nlink(data),
         _ => 1,
     };
     write_stat_full_rdev(stat_ptr, mode, nlink, size, ino, pipe_owner.0, pipe_owner.1, char_dev_rdev(&kind));
@@ -22745,14 +22807,15 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         // Known static directories.
         for &dir in RAMFS_DIRS {
             if lookup_path == dir && !proc_dir_on_synth(dir) {
-                write_stat(stat_ptr, ramfs_dir_mode(dir), 0, path_ino(dir, 3));
+                write_stat_full(stat_ptr, ramfs_dir_mode(dir), ramfs_dir_nlink(dir), 0, path_ino(dir, 3), 0, 0);
                 return ok_reply();
             }
         }
         // tmpfs directories.
         if let Some(tpath) = tmpfs_path(path) {
             let tmp = TMP_FILES.lock();
-            if let Some(e) = tmp_find(&tmp, tpath).map(|i| &tmp[i]).filter(|e| e.is_dir) {
+            if let Some((i, e)) = tmp_find(&tmp, tpath).map(|i| (i, &tmp[i])).filter(|(_, e)| e.is_dir) {
+                let nlink = tmp.dir_nlink(i);
                 // The slot's inode, the number fstat on an open directory
                 // reports. It used to be a hash of the path, so stat and
                 // fstat of one directory disagreed, and a program checking
@@ -22764,7 +22827,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
                 let (uid, gid) = (e.uid, e.gid);
                 let (at, mt, ct) = (e.atime, e.mtime, e.ctime);
                 drop(tmp);
-                write_stat_owned(stat_ptr, mode, 0, ino, uid, gid);
+                write_stat_full(stat_ptr, mode, nlink, 0, ino, uid, gid);
                 write_stat_times(stat_ptr, at, mt, ct);
                 return ok_reply();
             }

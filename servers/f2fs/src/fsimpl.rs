@@ -839,7 +839,7 @@ impl fscore::InodeOps for F2fsFs {
                 if idx == xattr::IDX_ACL_ACCESS {
                     let perm = xattr::acl_mode_bits(&summary);
                     if xattr::acl_is_trivial(&summary) {
-                        set_inode_perm_bits(ms, i, perm);
+                        set_inode_perm_bits(ms, i, perm, seen.acl_drops() as u16);
                         if xnid != 0 {
                             let _ = xattr::remove(&mut blk[..XBUF_LEN], xattr::IDX_ACL_ACCESS, b"");
                             persist_xattr_block(ms, i, xnid, &blk);
@@ -849,7 +849,7 @@ impl fscore::InodeOps for F2fsFs {
                     }
                     xattr::set(&mut blk[..XBUF_LEN], idx, suf, val, flags).map_err(Errno)?;
                     if persist_xattr_block(ms, i, xnid, &blk) == 0 { return Err(X_ENOSPC); }
-                    set_inode_perm_bits(ms, i, perm);
+                    set_inode_perm_bits(ms, i, perm, seen.acl_drops() as u16);
                     maybe_flush(ms);
                     return Ok(());
                 }

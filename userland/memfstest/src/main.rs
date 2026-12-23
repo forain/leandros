@@ -21,6 +21,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const O_TMPFILE: usize = 0o20040000; pub const O_DIRECTORY: usize = 0o40000;
     pub const MODE_OFF: usize = 16; pub const RDEV_OFF: usize = 32;
     pub const MEMFD_CREATE: usize = 279; pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const FCHOWNAT: usize = 54; pub const SETGROUPS: usize = 159; pub const KILL: usize = 129; pub const GETPID: usize = 172; pub const SETUID: usize = 146; pub const SETGID: usize = 144; pub const UTIMENSAT: usize = 88;
+    pub const FSTAT: usize = 80; pub const EXECVE: usize = 221; pub const EXECVEAT: usize = 281; pub const READLINKAT: usize = 78; pub const NAME_TO_HANDLE_AT: usize = 264;
 }
 #[cfg(target_arch = "x86_64")] mod nr {
     pub const MOUNT: usize = 165; pub const UMOUNT2: usize = 166; pub const OPENAT: usize = 257; pub const PREAD: usize = 17;
@@ -34,6 +35,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const O_TMPFILE: usize = 0o20200000; pub const O_DIRECTORY: usize = 0o200000;
     pub const MODE_OFF: usize = 24; pub const RDEV_OFF: usize = 40;
     pub const MEMFD_CREATE: usize = 319; pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const FCHOWNAT: usize = 260; pub const SETGROUPS: usize = 116; pub const KILL: usize = 62; pub const GETPID: usize = 39; pub const SETUID: usize = 105; pub const SETGID: usize = 106; pub const UTIMENSAT: usize = 280;
+    pub const FSTAT: usize = 5; pub const EXECVE: usize = 59; pub const EXECVEAT: usize = 322; pub const READLINKAT: usize = 267; pub const NAME_TO_HANDLE_AT: usize = 303;
 }
 use nr::*;
 
@@ -1340,6 +1342,135 @@ unsafe fn abs_mutations() {
     umnt(P);
 }
 
+/// `dir` + `name` + NUL.
+fn at(dir: &[u8], name: &[u8]) -> [u8; 96] {
+    let mut b = [0u8; 96];
+    b[..dir.len()].copy_from_slice(dir);
+    b[dir.len()..dir.len() + name.len()].copy_from_slice(name);
+    b
+}
+/// The link count in a stat buffer.
+fn nlink_of(st: &[u8; 256]) -> u64 {
+    if cfg!(target_arch = "aarch64") { u32::from_le_bytes(st[20..24].try_into().unwrap()) as u64 } else { u64::from_le_bytes(st[16..24].try_into().unwrap()) }
+}
+unsafe fn nlink(p: &[u8]) -> u64 {
+    let mut st = [0u8; 256];
+    if syscall4(NEWFSTATAT, AT_FDCWD, p.as_ptr() as usize, st.as_mut_ptr() as usize, 0x100) < 0 { return u64::MAX; }
+    nlink_of(&st)
+}
+unsafe fn fnlink(fd: isize) -> u64 {
+    let mut st = [0u8; 256];
+    if syscall3(FSTAT, fd as usize, st.as_mut_ptr() as usize, 0) < 0 { return u64::MAX; }
+    nlink_of(&st)
+}
+
+/// st_nlink of a directory: 2, and one for each directory in it.
+unsafe fn dir_links(dir: &[u8], tag: &[u8]) {
+    let (top, a, b, f, sub) = (at(dir, b"/nl"), at(dir, b"/nl/a"), at(dir, b"/nl/b"), at(dir, b"/nl/f"), at(dir, b"/nl/a/s"));
+    let say_v = |what: &[u8], ok: bool| verdict(&at(tag, what)[..tag.len() + what.len()], ok);
+    let rn = |x: &[u8], y: &[u8]| syscall5(RENAMEAT2, AT_FDCWD, x.as_ptr() as usize, AT_FDCWD, y.as_ptr() as usize, 0);
+    let rmd = |p: &[u8]| syscall3(UNLINKAT, AT_FDCWD, p.as_ptr() as usize, 0x200);
+    let up = { let mut z = at(dir, b""); z[dir.len()] = 0; z };
+    let was = nlink(&up);
+    let made = mkdir(&top, 0o755) == 0;
+    say_v(b"_nlink_empty_dir", made && nlink(&top) == 2);
+    say_v(b"_nlink_of_the_root", nlink(&up) == was + 1);
+    closef(openp(&f, O_CREAT | O_RDWR, 0o644));
+    say_v(b"_nlink_not_for_files", nlink(&top) == 2);
+    let ok = mkdir(&a, 0o755) == 0 && mkdir(&b, 0o755) == 0 && mkdir(&sub, 0o755) == 0;
+    say_v(b"_nlink_subdirs", ok && nlink(&top) == 4 && nlink(&a) == 3 && nlink(&sub) == 2);
+    let fd = openp(&top, O_RDONLY | O_DIRECTORY, 0);
+    say_v(b"_nlink_fstat", fnlink(fd) == 4);
+    let moved = at(dir, b"/nl/b/s");
+    say_v(b"_nlink_moved", rn(&sub, &moved) == 0 && nlink(&a) == 2 && nlink(&b) == 3 && nlink(&top) == 4);
+    // One directory takes the place of another one, which is empty.
+    say_v(b"_nlink_replaced", rn(&b, &a) == 0 && nlink(&top) == 3 && nlink(&a) == 3);
+    let deep = at(dir, b"/nl/a/s");
+    say_v(b"_nlink_removed", rmd(&deep) == 0 && nlink(&a) == 2 && rmd(&a) == 0 && nlink(&top) == 2);
+    unlinkp(&f);
+    say_v(b"_nlink_removed_open", rmd(&top) == 0 && fnlink(fd) == 0 && nlink(&up) == was);
+    closef(fd);
+}
+
+/// One read(2) gives all that is asked for, however much it is.
+unsafe fn long_read(dir: &[u8], name: &[u8]) {
+    const SIZE: usize = (17 << 20) + 5;
+    let marks = [0u64, (1 << 20) - 1, 1 << 20, (16 << 20) - 1, 16 << 20, SIZE as u64 - 1];
+    let f = at(dir, b"/longread");
+    let fd = openp(&f, O_CREAT | O_EXCL | O_RDWR, 0o600);
+    unlinkp(&f);
+    let made = fd >= 0 && marks.iter().enumerate().all(|(i, &o)| pwr(fd, &[i as u8 + 1], o) == 1);
+    let m = syscall6(MMAP, 0, SIZE + 4096, 3, 0x22, usize::MAX, 0);
+    let mut ok = made && m > 0;
+    if ok {
+        let b = m as *mut u8;
+        let r = syscall3(READ, fd as usize, b as usize, SIZE + 100);
+        let pos = syscall3(LSEEK, fd as usize, 0, 1);
+        ok = r == SIZE as isize && pos == r && marks.iter().enumerate().all(|(i, &o)| *b.add(o as usize) == i as u8 + 1) && *b.add(5000) == 0;
+        if !ok { note(b"read", r as i64); note(b"offset", pos as i64); }
+        // Positional, from the middle, up to the end.
+        *b.add(SIZE - 1) = 0;
+        let r = syscall4(PREAD, fd as usize, b.add(100) as usize, SIZE - 100, 100);
+        ok &= r == SIZE as isize - 100 && *b.add(SIZE - 1) == marks.len() as u8;
+        syscall3(MUNMAP, m as usize, SIZE + 4096, 0);
+    }
+    closef(fd);
+    verdict(name, ok);
+}
+
+/// name_to_handle_at(2) of a name that is not there.
+unsafe fn handle_no_name() {
+    for (n, p) in [(&b"handle_no_name_tmp"[..], &b"/tmp/memfst_none\0"[..]), (b"handle_no_name_mount", b"/tmp/memfsmnt/none\0"), (b"handle_no_name_proc", b"/proc/memfst_none\0")] {
+        let mut h = [0u32; 34];
+        h[0] = 128;
+        let mut id = 0i32;
+        let r = syscall5(NAME_TO_HANDLE_AT, AT_FDCWD, p.as_ptr() as usize, h.as_mut_ptr() as usize, &mut id as *mut i32 as usize, 0);
+        if r != -2 { note(b"handle", r as i64); }
+        verdict(n, r == -2);
+    }
+}
+
+/// `memfstest exe`: 42 if /proc/self/exe says that this program was deleted.
+unsafe fn exe_stage() -> i32 {
+    let mut b = [0u8; 256];
+    let n = syscall4(READLINKAT, AT_FDCWD, b"/proc/self/exe\0".as_ptr() as usize, b.as_mut_ptr() as usize, b.len());
+    if n > 0 && b[..n as usize].ends_with(b"/prog (deleted)") { 42 } else { 41 }
+}
+/// A deleted program that is still open runs, by its /proc link and by execveat.
+unsafe fn exec_deleted(dir: &[u8], tag: &[u8]) {
+    let f = at(dir, b"/prog");
+    let (from, to) = (openp(b"/proc/self/exe\0", O_RDONLY, 0), openp(&f, O_CREAT | O_EXCL | O_RDWR, 0o755));
+    let mut buf = [0u8; 16384];
+    let mut ok = from >= 0 && to >= 0;
+    while ok {
+        let r = syscall3(READ, from as usize, buf.as_mut_ptr() as usize, buf.len());
+        if r <= 0 { ok = r == 0; break; }
+        ok = syscall3(WRITE, to as usize, buf.as_ptr() as usize, r as usize) == r;
+    }
+    closef(from); closef(to);
+    let fd = openp(&f, O_RDONLY, 0);
+    ok &= fd >= 0 && unlinkp(&f) == 0;
+    let mut link = [0u8; 128];
+    pn(&mut link, b"/proc/self/fd/", fd.max(0) as u32);
+    let argv = [b"memfstest\0".as_ptr(), b"exe\0".as_ptr(), core::ptr::null()];
+    let envp = [core::ptr::null::<u8>()];
+    for (i, how) in [&b"_exec_deleted_link"[..], b"_exec_deleted_execveat"].into_iter().enumerate() {
+        let mut st = -1;
+        if ok {
+            let p = fork();
+            if p == 0 {
+                let r = if i == 0 { syscall3(EXECVE, link.as_ptr() as usize, argv.as_ptr() as usize, envp.as_ptr() as usize) }
+                        else { syscall5(EXECVEAT, fd as usize, b"\0".as_ptr() as usize, argv.as_ptr() as usize, envp.as_ptr() as usize, 0x1000) };
+                exit((-r) as i32 & 0x7f);
+            }
+            st = waitst(p);
+        }
+        if st != 42 << 8 { note(b"status", st as i64); }
+        verdict(&at(tag, how)[..tag.len() + how.len()], st == 42 << 8);
+    }
+    if fd >= 0 { closef(fd); }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
     // `memfstest race FILE`: only the race of chown and chmod, on a file of any mounted file system.
@@ -1348,6 +1479,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         chown_vs_chmod(b"chown_vs_chmod", core::slice::from_raw_parts(p, strlen(p) + 1));
         return FAILS as i32;
     }
+    if argc >= 2 && *(*argv.add(1)) == b'e' { return exe_stage(); }
     if argc >= 2 { bench(); return 0; }
     // memfs is the default since lane memfs2 (tmpfs.memfs=1); only an explicit tmpfs.memfs=0 selects the pool path.
     MEMFS = !cmdline_has(b"tmpfs.memfs=0");
@@ -1378,6 +1510,13 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     } else {
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }
     }
+    // The built-in tmpfs of /tmp, and a mounted one.
+    for (dir, tag) in [(&b"/tmp"[..], &b"tmp"[..]), (b"/tmp/memfsmnt", b"mounted")] {
+        dir_links(dir, tag);
+        long_read(dir, if tag == b"tmp" { b"tmp_long_read" } else { b"mounted_long_read" });
+        exec_deleted(dir, tag);
+    }
+    handle_no_name();
     abs_mutations();
     for (n, p) in [(&b"chown_vs_chmod_tmpfs"[..], &b"/tmp/memfsmnt/race\0"[..]), (b"chown_vs_chmod_home", b"/home/memfst_race\0")] {
         closef(openp(p, O_CREAT | O_RDWR, 0o644));

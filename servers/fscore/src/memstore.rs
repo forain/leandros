@@ -26,8 +26,27 @@ pub struct MemStore {
     base: usize,
     inner: Mutex<Inner>,
     pub dirty_limit: core::sync::atomic::AtomicUsize,
-    /// Fault injection: `copy_from` copies half and reports the rest as not copied.
+    /// Fault injection: the source of a copy is bad from its middle on, also for the next try of that copy or of its rest.
     pub fail_copy_from: core::sync::atomic::AtomicBool,
+    /// Where it is bad (0: not yet known).
+    bad_src: core::sync::atomic::AtomicUsize,
+    /// Pins count as cheap and `read_copy` works, as in the kernel's store.
+    pub cheap_pins: core::sync::atomic::AtomicBool,
+    /// Fault injection: the destination of a read is absent: `copy_to_nofault` copies half and reports up to 63 bytes too many.
+    pub absent_dst: core::sync::atomic::AtomicBool,
+    /// Fault injection: the source of a write is absent: `copy_from_nofault` does as `copy_to_nofault` with `absent_dst`.
+    pub absent_src: core::sync::atomic::AtomicBool,
+    /// Fault injection: the next `copy_from` outside `critical` finds the cache emptied (0 = off, else the key whose pages go).
+    pub drop_in_copy_from: core::sync::atomic::AtomicU64,
+    /// Fault injection: the destination of a read is no memory at all: `copy_to` copies nothing.
+    pub fail_copy_to: core::sync::atomic::AtomicBool,
+    /// Fault injection: the reader is killed where `copy_to` sleeps (a panic: nothing after it runs).
+    pub kill_in_copy_to: core::sync::atomic::AtomicBool,
+    /// Fault injection: the writer is killed at the n-th `copy_from` (a panic; 0: never). In a `critical` section a kill waits,
+    /// so the calls there do not count.
+    pub kill_in_copy_from: core::sync::atomic::AtomicUsize,
+    /// Fault injection: the next `pin_run` that finds pages is followed by a truncate to this size (`u64::MAX`: none).
+    pub truncate_at_pin: core::sync::atomic::AtomicU64,
     /// What `mapped_writable` answers.
     pub mapped_rw: core::sync::atomic::AtomicBool,
     /// Fault injection: a fatal signal is pending.
@@ -44,13 +63,22 @@ pub struct MemStore {
 }
 
 impl MemStore {
+    /// `fail_copy_from`: the bytes of `src` before the bad address. A copy that does not reach it gets a new one.
+    fn until_bad(&self, src: *const u8, len: usize) -> usize {
+        use core::sync::atomic::Ordering::Relaxed;
+        let (src, bad) = (src as usize, self.bad_src.load(Relaxed));
+        if (src..src + len).contains(&bad) { return bad - src; }
+        self.bad_src.store(src + len / 2, Relaxed);
+        len / 2
+    }
     /// A store with `pages` frames (a fill past that is `NoRoom`: served uncached).
     pub fn new(pages: usize) -> MemStore {
         let arena = alloc::vec![0u8; (pages + 1) * PG];
         let base = (arena.as_ptr() as usize + PG - 1) & !(PG - 1);
         MemStore { arena, base, inner: Mutex::new(Inner { files: BTreeMap::new(), used: alloc::vec![false; pages],
             refs: BTreeMap::new(), next_token: 1, epoch: 0, shrinks: 0 }), dirty_limit: core::sync::atomic::AtomicUsize::new(usize::MAX),
-            fail_copy_from: Default::default(), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
+            fail_copy_from: Default::default(), cheap_pins: Default::default(), absent_dst: Default::default(), absent_src: Default::default(), bad_src: Default::default(), drop_in_copy_from: Default::default(), fail_copy_to: Default::default(), kill_in_copy_to: Default::default(), kill_in_copy_from: Default::default(),
+            truncate_at_pin: core::sync::atomic::AtomicU64::new(u64::MAX), mapped_rw: Default::default(), fatal: Default::default(), critical: Default::default(), tick_ns: Default::default(), now: Default::default(), scan_refused: Default::default(), stat_fills: Default::default(), stat_fill_pages: Default::default() }
     }
     fn idx(&self, phys: usize) -> usize { (phys - self.base) / PG }
     fn unref(&self, g: &mut Inner, phys: usize) {
@@ -111,7 +139,26 @@ impl PageStore for MemStore {
         }
         if n == 0 { return if first_filling { Run::Busy } else { Run::Miss }; }
         for &ph in &out[..n] { *g.refs.get_mut(&ph).unwrap() += 1; }
+        drop(g);
+        let to = self.truncate_at_pin.swap(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+        if to != u64::MAX { self.truncate(key, to); }
         Run::Hit(n)
+    }
+    fn pins_cheap(&self) -> bool { self.cheap_pins.load(core::sync::atomic::Ordering::Relaxed) }
+    fn read_copy(&self, key: u64, pos: u64, out: &mut [u8]) -> Option<usize> {
+        if !self.pins_cheap() { return None; }
+        let g = self.inner.lock();
+        let Some(f) = g.files.get(&key) else { return Some(0) };
+        let mut done = 0;
+        while done < out.len() {
+            let at = pos + done as u64;
+            let Some(p) = f.pages.get(&(at / PAGE)).filter(|p| !p.filling) else { break };
+            let off = (at % PAGE) as usize;
+            let n = (PG - off).min(out.len() - done);
+            unsafe { core::ptr::copy_nonoverlapping((p.phys + off) as *const u8, out[done..].as_mut_ptr(), n); }
+            done += n;
+        }
+        Some(done)
     }
     fn unpin(&self, frames: &[usize]) { let mut g = self.inner.lock(); for &p in frames { self.unref(&mut g, p); } }
     fn page_ptr(&self, phys: usize) -> *mut u8 { phys as *mut u8 }
@@ -347,11 +394,35 @@ impl PageStore for MemStore {
     fn critical(&self, enter: bool) { self.critical.fetch_add(if enter { 1 } else { -1 }, core::sync::atomic::Ordering::SeqCst); }
     fn fatal(&self) -> bool { self.fatal.load(core::sync::atomic::Ordering::Relaxed) }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        use core::sync::atomic::Ordering::Relaxed;
+        if self.kill_in_copy_to.load(Relaxed) { panic!("the reader is killed"); }
+        if self.fail_copy_to.load(Relaxed) { return len; }
         unsafe { core::ptr::copy_nonoverlapping(src, dst, len); } 0
     }
+    fn copy_to_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        use core::sync::atomic::Ordering::Relaxed;
+        let n = if self.fail_copy_to.load(Relaxed) { 0 } else if self.absent_dst.load(Relaxed) { len / 2 } else { len };
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, n); }
+        if n < len { len - n + 63 } else { 0 }
+    }
+    fn copy_from_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        use core::sync::atomic::Ordering::Relaxed;
+        let absent = self.absent_src.load(Relaxed);
+        let n = if self.fail_copy_from.load(Relaxed) { self.until_bad(src, len) } else if absent { len / 2 } else { len };
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, n); }
+        if n < len && absent { len - n + 63 } else { len - n }
+    }
     fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
-        if self.fail_copy_from.load(core::sync::atomic::Ordering::Relaxed) {
-            let h = len / 2;
+        use core::sync::atomic::Ordering::Relaxed;
+        if self.critical.load(Relaxed) == 0 {
+            let n = self.kill_in_copy_from.load(Relaxed);
+            if n != 0 { self.kill_in_copy_from.store(n - 1, Relaxed); }
+            if n == 1 { panic!("the writer is killed"); }
+            let key = self.drop_in_copy_from.swap(0, Relaxed);
+            if key != 0 { let size = self.file_size(key).unwrap_or(0); self.truncate(key, 0); self.set_size(key, size); }
+        }
+        if self.fail_copy_from.load(Relaxed) {
+            let h = self.until_bad(src, len);
             unsafe { core::ptr::copy_nonoverlapping(src, dst, h); }
             return len - h;
         }

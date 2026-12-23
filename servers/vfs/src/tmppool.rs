@@ -120,6 +120,7 @@ pub(crate) struct TmpFileEntry {
     /// Logical size (EOF) of a regular file, or the symlink body length.
     /// Authoritative; mirrored into `TmpVmo.len` whenever a VMO exists.
     pub(crate) len:      usize,
+    /// Set by `TmpPool::set_dir`, which counts it for its parent's `st_nlink`.
     pub(crate) is_dir:   bool,
     /// mknod(S_IFIFO) node — reported as S_IFIFO/DT_FIFO, no FIFO semantics.
     pub(crate) is_fifo:  bool,
@@ -187,6 +188,9 @@ fn parent_of(p: &[u8]) -> &[u8] {
     }
 }
 
+/// The index of the tmpfs root `p`.
+fn root_of(p: &[u8]) -> Option<usize> { crate::TMPFS_ROOTS.iter().position(|&r| r == p) }
+
 pub(crate) struct TmpPool {
     e:      alloc::vec::Vec<TmpFileEntry>,
     /// Per-inode xattr arena (see the `xattr` crate), allocated on the first
@@ -201,6 +205,9 @@ pub(crate) struct TmpPool {
     first:  alloc::vec::Vec<u16>,
     next:   alloc::vec::Vec<u16>,
     prev:   alloc::vec::Vec<u16>,
+    /// Directories among `d`'s children, for `st_nlink`; `rootdirs` the same for the roots, which have no slot.
+    subdirs: alloc::vec::Vec<u16>,
+    rootdirs: [u16; crate::TMPFS_ROOTS.len()],
     /// `hash(path)` of a named slot (stale otherwise).
     hash:   alloc::vec::Vec<u32>,
     /// `hash(parent(path))` of a named slot, 0 otherwise.
@@ -235,6 +242,7 @@ impl TmpPool {
         use alloc::vec::Vec;
         Self { e: Vec::new(), xattr: Vec::new(),
                parent: Vec::new(), first: Vec::new(), next: Vec::new(), prev: Vec::new(),
+               subdirs: Vec::new(), rootdirs: [0; crate::TMPFS_ROOTS.len()],
                hash: Vec::new(), phash: Vec::new(), nalias: Vec::new(), used: Vec::new(),
                table: Vec::new(), count: 0, users: Shares::new(), named: Shares::new(), next_ino: 0, next_serial: 0 }
     }
@@ -265,6 +273,7 @@ impl TmpPool {
             || self.first.try_reserve_exact(add).is_err()
             || self.next.try_reserve_exact(add).is_err()
             || self.prev.try_reserve_exact(add).is_err()
+            || self.subdirs.try_reserve_exact(add).is_err()
             || self.hash.try_reserve_exact(add).is_err()
             || self.phash.try_reserve_exact(add).is_err()
             || self.nalias.try_reserve_exact(add).is_err()
@@ -279,6 +288,7 @@ impl TmpPool {
         self.first.resize(cap, NIL);
         self.next.resize(cap, NIL);
         self.prev.resize(cap, NIL);
+        self.subdirs.resize(cap, 0);
         self.hash.resize(cap, 0);
         self.phash.resize(cap, 0);
         self.nalias.resize(cap, 0);
@@ -316,9 +326,10 @@ impl TmpPool {
     fn link_child(&mut self, idx: usize) {
         let p = match self.find(parent_of(self.e[idx].path())) {
             Some(p) if p != idx && self.e[p].is_dir => p,
-            _ => { self.parent[idx] = NIL; return; }
+            _ => { self.parent[idx] = NIL; self.count_dir(idx, true); return; }
         };
         self.parent[idx] = p as u16;
+        self.count_dir(idx, true);
         let head = self.first[p];
         self.prev[idx] = NIL;
         self.next[idx] = head;
@@ -326,8 +337,37 @@ impl TmpPool {
         self.first[p] = idx as u16;
     }
 
+    /// Named slot `idx`, if it is a directory, comes to (`add`) or leaves the directory it is linked into.
+    fn count_dir(&mut self, idx: usize, add: bool) {
+        if !self.e[idx].is_dir { return; }
+        let p = self.parent[idx];
+        let c = if p != NIL { &mut self.subdirs[p as usize] }
+            else if let Some(r) = root_of(parent_of(self.e[idx].path())) { &mut self.rootdirs[r] }
+            else { return };
+        *c = if add { *c + 1 } else { c.saturating_sub(1) };
+    }
+
+    /// Slot `idx`, claimed just now, is a directory.
+    pub(crate) fn set_dir(&mut self, idx: usize) {
+        if self.e[idx].is_dir { return; }
+        self.e[idx].is_dir = true;
+        if self.e[idx].named() { self.count_dir(idx, true); }
+        self.fsck("set_dir");
+    }
+
+    /// `st_nlink` of directory slot `idx`: its name, its `.` and the `..` of every directory in it; 0 once it is removed.
+    pub(crate) fn dir_nlink(&self, idx: usize) -> u64 {
+        if self.e[idx].unlinked { 0 } else { 2 + self.subdirs[idx] as u64 }
+    }
+    /// The same of the root `TMPFS_ROOTS[r]`; `/run/user`, a root itself, is a directory of `/run`.
+    pub(crate) fn root_nlink(&self, r: usize) -> u64 {
+        let nested = crate::TMPFS_ROOTS.iter().filter(|p| parent_of(p) == crate::TMPFS_ROOTS[r]).count();
+        2 + self.rootdirs[r] as u64 + nested as u64
+    }
+
     /// Undo `link_child`.
     fn unlink_child(&mut self, idx: usize) {
+        self.count_dir(idx, false);
         let p = self.parent[idx];
         if p == NIL { return; }
         let (pr, nx) = (self.prev[idx], self.next[idx]);
@@ -408,11 +448,15 @@ impl TmpPool {
 
     /// Reset slot `idx` to a fresh in-use entry with `path` (all other fields
     /// zero, no xattrs), which counts for the calling task's user. Callers have length-checked `path` against `MAX_TMP_PATH`.
-    pub(crate) fn claim(&mut self, idx: usize, path: &[u8]) { self.claim_as(idx, path, Snap::No) }
+    pub(crate) fn claim(&mut self, idx: usize, path: &[u8]) { self.claim_as(idx, path, Snap::No, false) }
     /// The same for a snapshot of the kernel: an fd-owned slot that no lookup finds. `path` is only what readlink of the fd shows.
-    pub(crate) fn claim_snap(&mut self, idx: usize, path: &[u8], snap: Snap) { self.claim_as(idx, path, snap) }
-    fn claim_as(&mut self, idx: usize, path: &[u8], snap: Snap) {
-        let ephemeral = snap != Snap::No;
+    pub(crate) fn claim_snap(&mut self, idx: usize, path: &[u8], snap: Snap) { self.claim_as(idx, path, snap, true) }
+    /// The same for a file that never has a name (a dma-buf): `path` is shown as that of a deleted file.
+    pub(crate) fn claim_nameless(&mut self, idx: usize, path: &[u8]) {
+        self.claim_as(idx, path, Snap::No, true);
+        self.e[idx].unlinked = true;
+    }
+    fn claim_as(&mut self, idx: usize, path: &[u8], snap: Snap, ephemeral: bool) {
         self.release(idx);
         let uid = sched::cred::payer().uid;
         // No memory for a new user's count: this one goes uncounted.
@@ -455,6 +499,7 @@ impl TmpPool {
         // A directory is released only once empty (rmdir), so no child can
         // still point here; clear the head regardless.
         self.first[idx] = NIL;
+        self.subdirs[idx] = 0;
         self.fsck("release");
     }
 
@@ -545,6 +590,8 @@ impl TmpPool {
 
     // ── xattrs ──────────────────────────────────────────────────────────────
 
+    /// False: slot `idx` never had an extended attribute (true says nothing).
+    #[inline] pub(crate) fn has_xattr(&self, idx: usize) -> bool { self.xattr[idx].is_some() }
     /// Slot `idx`'s xattr arena; all zero (no attributes) when it has none.
     #[inline] pub(crate) fn xattr(&self, idx: usize) -> &XattrArena {
         self.xattr[idx].as_deref().unwrap_or(&EMPTY_XATTR)
@@ -588,6 +635,7 @@ impl TmpPool {
         let mut n = 0usize;
         let mut indexed = 0usize;
         let (mut links, mut total_alias) = (0usize, 0usize);
+        let (mut dirs, mut rootdirs) = (0usize, [0u16; crate::TMPFS_ROOTS.len()]);
         for i in 0..self.e.len() {
             let e = &self.e[i];
             let bit = self.used[i / 64] >> (i % 64) & 1 == 1;
@@ -603,6 +651,10 @@ impl TmpPool {
                     _ => NIL,
                 };
                 if self.parent[i] != want { bad += 1; }
+                if e.is_dir {
+                    if want != NIL { dirs += 1; }
+                    else if let Some(r) = root_of(parent_of(e.path())) { rootdirs[r] += 1; }
+                }
                 if want != NIL {
                     let mut c = self.first[want as usize];
                     let mut seen = false;
@@ -622,13 +674,14 @@ impl TmpPool {
             total_alias += self.nalias[i] as usize;
         }
         if links != total_alias { bad += 1; }
+        if self.subdirs.iter().map(|&n| n as usize).sum::<usize>() != dirs || self.rootdirs != rootdirs { bad += 1; }
         if n != self.count { bad += 1; }
         if self.e.iter().filter(|e| e.payer.is_some()).count() != self.users.total() { bad += 1; }
         if self.e.iter().filter(|e| e.payer.is_some() && e.named()).count() != self.named.total() { bad += 1; }
         if self.table.iter().filter(|&&v| v != 0).count() != indexed { bad += 1; }
         let cap = self.e.len();
         for l in [self.xattr.len(), self.parent.len(), self.first.len(), self.next.len(),
-                  self.prev.len(), self.hash.len(), self.phash.len(), self.nalias.len()] {
+                  self.prev.len(), self.subdirs.len(), self.hash.len(), self.phash.len(), self.nalias.len()] {
             if l != cap { bad += 1; }
         }
         if self.used.len() * 64 != cap { bad += 1; }

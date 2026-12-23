@@ -257,12 +257,34 @@ Not measured yet, so both knobs below stay off by default.
   with a name are charged by the page, as before.
 * **Built-in trees** (`tmpfs.builtin=all`, or a list of `tmp`, `shm`, `run`): at boot, before any program, each named tree gets a
   memfs instance as an alias mount over the pool's root; `/run/user` is a directory of `/run` then. The mount tables show the
-  instance only. `mount -t tmpfs` onto such a tree still only sets its flags. The kernel's own pool files (`/tmp/dmabuf:N`,
-  `/tmp/memfd:NAME`, `/proc` snapshots) name the pool directly and are not affected.
+  instance only. `mount -t tmpfs` onto such a tree still only sets its flags. The kernel's own pool files are not affected: dma-bufs
+  and `/proc` snapshots never have a name, `/tmp/memfd:NAME` names the pool directly.
 * **umount** of a tmpfs is EBUSY while a task of the same mount namespace has its cwd or root inside, whatever other mounts the
   instance has; a cwd of another namespace with the same text no longer counts. A cwd or root set before
   the mount was made lies below it and does not count either (`sched::cwd_or_root_in`). Open files and mappings, those of the
   pool too (`VmaRegion::via`), hold the mount they were opened through.
-* **Still on the pool:** dma-buf exports, `/proc` snapshots, and memfds and the built-in trees by default.
+* **Still on the pool:** memfds and the built-in trees by default, and dma-buf exports and `/proc` snapshots always. Those two use the
+  pool as a table of open files only: slots without a name, found by descriptor. With both knobs on nothing
+  a program names is in the pool, so what users keep in /tmp does not limit it. A table of their own would be the same
+  code again, so what goes away with the defaults is the name index of `tmppool.rs`, not the slots.
 * **To flip the defaults:** `runtests.py <arch> <tag> --suite memfsall`, then `/bin/memfdbench` with `memfd.memfs=0` and `=1` on
   the same build (create+mmap+fault and the wl_shm pattern must not be slower), on both architectures.
+
+## Less work per read, overwrite and fsync (2026-12-23)
+
+Written from reading the hot paths, not measured yet. What a call no longer does:
+
+* **Cached reads over 8 KiB, with `fscore.readpin=2`** (off by default until it is measured). They take the page-cache lock once per
+  8 KiB and copy every byte twice (`read_copy` into a buffer, then to the program). With the option, files in memory pin up to 64
+  pages in one lock hold and copy once; pages that lie one after the other are a single copy (`filemap::read_ex`). `1` does the
+  same for all file systems. It needs the reference array (`mm.prefarr`, on by default).
+  No page is brought in while the pins are held: a thread that sleeps in that fault can be removed there with its process, and
+  the pages would stay pinned for good. An absent page of the reader ends the copy, the pins go, and the rest of the read takes the
+  buffer. The size of a file in memory is read again after the pins, so a read beside a truncate ends at the new end.
+* **An overwrite inside one cached page** asks for the size and copies in one lock hold, not two (`filemap::write_pages`).
+  That is every policy, f2fs too.
+* **fsync of an open file** is answered before the credentials are fetched and the mutation dispatch runs (`Serve::handle`).
+
+Measure, both architectures, main against the branch, and `fscore.readpin=2` against the default on the same build:
+`FSROWS="seqread_cached seqread_cold randread_4k_cached write_fsync_4k copy_rw" scripts/perfab/perfab.sh --groups fs` (rows `fs_tmpfs/*`;
+`fs_f2fs/*` must stay within 2 %). stat (`stat_cold`, `stat_hot_t1`) is not changed by this.

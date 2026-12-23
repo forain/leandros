@@ -99,7 +99,7 @@ The tmpfs roots are `/tmp`, `/dev/shm`, `/run/user` and `/run` (`TMPFS_ROOTS`). 
 
 `mmap(MAP_SHARED)` of a tmpfs or memfd fd maps the inode's VMO frames directly (`vmo_acquire_frames` → `map_shared_frames`): no copy-on-write, eager PTEs, and no `PROT_WRITE` requirement, so a compositor mapping a client's pool read-only aliases it. This is load-bearing for Wayland — `wl_shm` pools *are* shared memfd mappings passed over SCM_RIGHTS — and `memfd` seals (`F_ADD_SEALS`/`F_GET_SEALS`, `F_SEAL_SHRINK`) are honoured. `userland/scmtest`'s `test_shared_memfd_pixels` walks the same path and asserts that a write made after both mappings exist is visible on the other side. A long investigation of a frozen panel clock instrumented this path inside a live COSMIC session and proved it correct; the freeze was a kernel epoll bug (a nested epoll fd reporting `POLLNVAL` as readiness) and a panel redraw problem, not memory coherence.
 
-PRIME-exported dmabufs use the same mechanism (`/tmp/dmabuf:<n>`, unlinked immediately after install).
+PRIME-exported dmabufs are pool files that never have a name (`dmabuf_fd_new`; readlink shows `/tmp/dmabuf:<n> (deleted)`).
 
 ### Pipes and descriptor-only objects
 

@@ -530,6 +530,9 @@ pub struct KStoreOps {
     pub note_grown_if: extern "C" fn(u64, u64, u32) -> u32,
     /// Mappings of the file (check `size`, older kernels end above).
     pub users: extern "C" fn(u64) -> u32,
+    /// `sched::uaccess::copy_raw_nofault`: `copy_raw` that brings no page in, for a caller that holds pins. It may report up to
+    /// 63 bytes too many as not copied (check `size`, older kernels end above).
+    pub copy_raw_nofault: extern "C" fn(*mut u8, *const u8, usize) -> usize,
 }
 
 /// Character-device operations a module serves (`kapi_chrdev_register`). `open_id` is the kernel's

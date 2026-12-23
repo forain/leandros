@@ -8965,12 +8965,13 @@ fn persist_xattr_block(ms: &mut MountState, ino: u32, xnid: u32, xbuf: &[u8; XBU
 
 /// Replace only i_mode's 9 permission bits, keeping type/setuid/setgid/sticky —
 /// the mode<->ACL invariant (`acl_mode_bits`) that setxattr and chmod maintain.
-fn set_inode_perm_bits(ms: &mut MountState, ino: u32, perm: u16) {
+/// `drops`: bits beside them that go as well (`SetAttr::acl_drops`).
+fn set_inode_perm_bits(ms: &mut MountState, ino: u32, perm: u16, drops: u16) {
     let addr = nat_lookup(ms, ino);
     {
         let iblk = ms.cache.get_mut(ms.dev, addr as u64);
         let cur = inode_mode(iblk);
-        w16(iblk, INO_MODE, (cur & !0o777) | (perm & 0o777));
+        w16(iblk, INO_MODE, (cur & !(0o777 | drops)) | (perm & 0o777));
     }
     nat_update(ms, ino, addr);
 }
