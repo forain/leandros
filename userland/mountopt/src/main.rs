@@ -271,6 +271,102 @@ fn fresh(src: &str, dir: &str, ty: &str, link: &str) -> i32 {
     if !um(dir) || !ok { 1 } else { 0 }
 }
 
+fn mnt2(src: &str, dir: &str, ty: &str, flags: c_ulong) -> i32 {
+    en(unsafe { mount(cs(src).as_ptr(), cs(dir).as_ptr(), cs(ty).as_ptr(), flags, std::ptr::null()) })
+}
+
+/// Every flag of a read-only mount of the volume `src`, shown and in force, given at the mount and by a later change of it.
+/// The volume has `f1` (a file), `sl` (a link to it), `x` (mode 0755, not a program) and `null` (a node with /dev/null's numbers).
+fn volume_flags(t: &mut T, src: &str, dir: &str, ty: &str) {
+    const RO: c_ulong = 1;
+    let p = |n: &str| format!("{dir}/{n}");
+    // (what running x, opening null and reading sl answer: a file that is no program is ENOEXEC where running is allowed)
+    let look = || (run(&p("x")), fs::File::open(p("null")).err().map_or(0, errno_of), fs::read(p("sl")).err().map_or(0, errno_of));
+    const FREE: (i32, i32, i32) = (-8, 0, 0);
+    let all = ["nosuid", "nodev", "noexec", "noatime", "nodiratime", "nosymfollow", "relatime"];
+    let cases: [(&str, c_ulong, &[&str], (i32, i32, i32)); 9] = [
+        ("none", 0, &["relatime"], FREE),
+        ("nosuid", 2, &["nosuid", "relatime"], FREE),
+        ("nodev", 4, &["nodev", "relatime"], (-8, 13, 0)),
+        ("noexec", 8, &["noexec", "relatime"], (-13, 0, 0)),
+        ("noatime", 1024, &["noatime"], FREE),
+        ("nodiratime", 2048, &["nodiratime", "relatime"], FREE),
+        ("strictatime", 1 << 24, &[], FREE),
+        ("nosymfollow", 256, &["nosymfollow", "relatime"], (-8, 0, 40)),
+        ("several", 2 | 4 | 8 | 1024 | 256, &["nosuid", "nodev", "noexec", "noatime", "nosymfollow"], (-13, 13, 40)),
+    ];
+    for (name, flags, words, want) in cases {
+        let not: Vec<&str> = all.into_iter().filter(|w| !words.contains(w)).collect();
+        let good = |dir: &str| has(dir, words, &not) && has(dir, &["ro"], &["rw"]);
+        let r = mnt2(src, dir, ty, RO | flags);
+        t.check(&format!("vf_{name}_at_the_mount"), r == 0 && good(dir) && look() == want, (r, info(dir), look()));
+        // ro is not taken away by a flag beside it
+        let w = (fs::OpenOptions::new().write(true).open(p("f1")).err().map(errno_of), fs::create_dir(p("no")).err().map(errno_of));
+        t.check(&format!("vf_{name}_read_only"), w == (Some(30), Some(30)), w);
+        t.check(&format!("vf_{name}_umount"), um(dir), info(dir));
+        // the same by a change of a mount without flags, and back
+        let r = (mnt2(src, dir, ty, RO), en(remount_raw(dir, RO | flags)));
+        t.check(&format!("vf_{name}_by_a_change"), r == (0, 0) && good(dir) && look() == want, (r, info(dir), look()));
+        let r = en(remount_raw(dir, RO | 1 << 21));
+        t.check(&format!("vf_{name}_taken_back"), r == 0 && has(dir, &["ro", "relatime"], &all[..6]) && look() == FREE, (r, info(dir), look()));
+        um(dir);
+    }
+}
+fn remount_raw(dir: &str, flags: c_ulong) -> c_int {
+    unsafe { mount(std::ptr::null(), cs(dir).as_ptr(), std::ptr::null(), MS_REMOUNT_BIND | flags, std::ptr::null()) }
+}
+
+/// The volume `src` cannot be written. The new mount calls refuse a read-write mount of it as mount(2) does, and mount it read-only.
+fn protected_volume(t: &mut T, src: &str, dir: &str, ty: &str) {
+    const FSCONFIG_SET_FLAG: c_long = 0;
+    const FSCONFIG_SET_STRING: c_long = 1;
+    const FSCONFIG_CMD_CREATE: c_long = 6;
+    const FSCONFIG_CMD_RECONFIGURE: c_long = 7;
+    let sys = |r: c_long| if r < 0 { -errno_of(std::io::Error::last_os_error()) } else { r as i32 };
+    let null = std::ptr::null::<c_char>();
+    let config = |fd: i32, cmd: c_long, key: Option<&str>, val: Option<&str>| {
+        let (k, v) = (key.map(cs), val.map(cs));
+        sys(unsafe { syscall(431, fd as c_long, cmd, k.as_ref().map_or(null, |s| s.as_ptr()), v.as_ref().map_or(null, |s| s.as_ptr()), 0 as c_long) })
+    };
+    let open = |ro: bool| {
+        let fd = sys(unsafe { syscall(430, cs(ty).as_ptr(), 1 as c_long) });
+        let a = config(fd, FSCONFIG_SET_STRING, Some("source"), Some(src));
+        let b = if ro { config(fd, FSCONFIG_SET_FLAG, Some("ro"), None) } else { 0 };
+        (fd, if a != 0 { a } else { b })
+    };
+    let no = |e: i32| e == -30 || e == -13; // EROFS; Linux: EACCES from some versions on
+    let r = -mnt2(src, dir, ty, 0);
+    t.check("vp_mount_rw_refused", no(r) && info(dir).is_none(), (r, info(dir)));
+    let (fd, r) = open(false);
+    t.check("vp_context", fd >= 0 && r == 0, (fd, r));
+    let c = config(fd, FSCONFIG_CMD_CREATE, None, None);
+    let m = sys(unsafe { syscall(432, fd as c_long, 1 as c_long, 0 as c_long) });
+    t.check("vp_create_rw_refused", no(c) && m == -22, (c, m));
+    // read-only asked for the mount alone comes too late
+    unsafe { close(fd) };
+    let (fd, _) = open(false);
+    let c = config(fd, FSCONFIG_CMD_CREATE, None, None);
+    let m = sys(unsafe { syscall(432, fd as c_long, 1 as c_long, 1 as c_long) });
+    t.check("vp_ro_of_the_mount_alone_refused", no(c) && m == -22, (c, m));
+    unsafe { close(fd) };
+    let (fd, r) = open(true);
+    let c = config(fd, FSCONFIG_CMD_CREATE, None, None);
+    let m = sys(unsafe { syscall(432, fd as c_long, 1 as c_long, (8 | 0x10) as c_long) });
+    t.check("vp_ro_created", r == 0 && c == 0 && m >= 0, (r, c, m));
+    let v = sys(unsafe { syscall(429, m as c_long, cs("").as_ptr(), -100 as c_long, cs(dir).as_ptr(), 4 as c_long) });
+    unsafe { close(m); close(fd) };
+    t.check("vp_ro_shown", v == 0 && has(dir, &["ro", "noexec", "noatime"], &["rw"]), (v, info(dir)));
+    let p = |n: &str| format!("{dir}/{n}");
+    let w = (fs::read(p("f1")).map_err(errno_of), fs::OpenOptions::new().write(true).open(p("f1")).err().map(errno_of), fs::create_dir(p("no")).err().map(errno_of));
+    t.check("vp_ro_reads_and_is_not_written", w == (Ok(b"one\n".to_vec()), Some(30), Some(30)), &w);
+    let fd = sys(unsafe { syscall(433, -100 as c_long, cs(dir).as_ptr(), 1 as c_long) });
+    let r = (config(fd, FSCONFIG_SET_FLAG, Some("rw"), None), config(fd, FSCONFIG_CMD_RECONFIGURE, None, None));
+    unsafe { close(fd) };
+    let w = fs::create_dir(p("no")).err().map(errno_of);
+    t.check("vp_no_change_to_rw", fd >= 0 && r.0 == 0 && r.1 < 0 && has(dir, &["ro"], &["rw"]) && w == Some(30), (fd, r, info(dir), w));
+    t.check("vp_umount", um(dir) && info(dir).is_none(), info(dir));
+}
+
 /// nosymfollow: a link on the mount is ELOOP where it would be followed; its text can be read.
 fn nosymfollow(t: &mut T) {
     let (a, l, u, work) = (d("a"), d("l"), d("u"), d("w"));
@@ -1673,6 +1769,13 @@ fn main() {
         exit(0);
     }
     if args.len() == 6 && args[1] == "fresh" { exit(fresh(&args[2], &args[3], &args[4], &args[5])); }
+    if args.len() == 5 && (args[1] == "volume-flags" || args[1] == "protected") {
+        let mut t = T { fails: 0 };
+        let f = if args[1] == "protected" { protected_volume } else { volume_flags };
+        f(&mut t, &args[2], &args[3], &args[4]);
+        println!("{}: {} ({} failures)", args[1], if t.fails == 0 { "PASS" } else { "FAIL" }, t.fails);
+        exit((t.fails != 0) as i32);
+    }
     if args.len() == 4 && args[1] == "child-ns" { exit(child_ns(&args[2], &args[3])); }
     if unsafe { geteuid() } != 0 { println!("mountopt: SKIP (not root)"); return; }
     um_all();

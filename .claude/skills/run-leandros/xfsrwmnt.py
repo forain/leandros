@@ -16,7 +16,10 @@ Boots the guest twice with private copies of the boot image and extra virtio dis
         chmod + fsync of the file, then the VM is killed (no umount): a Linux loop mount of a COPY replays the log and shows the new
         mode, so the acknowledged fsync reached the log.
     RS  control for the fence: an unmounted volume takes a raw write (the same dd that A refused), so the refusal proves the fence.
-  boot 2, default command line (xfs.rw=0): A and B mounted rw are refused (EROFS), `-o ro` works, every image is byte-identical.
+    P   write-protected disk, listed: `mountopt protected`: a rw mount is refused by mount(2) and by fsopen/fsconfig, `ro` works through
+        fsopen/fsmount, no change to rw.
+    V   `mountopt volume-flags`: each mount flag of a read-only mount, shown and in force, at the mount and by a remount.
+  boot 2, default command line (xfs.rw=0): P again, and A and B mounted rw are refused (EROFS), `-o ro` works, every image is byte-identical.
 
 After each guest stops the host re-hashes the images. Image FILES only: nothing here touches a block device or /data.
 Usage: LEANDROS_RUN_ID=<lane> python3 xfsrwmnt.py [aarch64|x86_64]
@@ -126,8 +129,8 @@ def linux_attrs(img, tmp):
 FINDL = 'findl() { for x in /dev/vd?; do [ "$(dd if=$x bs=1 skip=108 count=3 2>/dev/null)" = "$1" ] && echo $x && return; done; }; '
 
 
-def boot(arch, tmp, name, cmdline, imgs):
-    """Start QEMU on a private boot image with `cmdline` appended and `imgs` as extra virtio disks."""
+def boot(arch, tmp, name, cmdline, imgs, protected=()):
+    """Start QEMU on a private boot image with `cmdline` appended and `imgs` as extra virtio disks (those in `protected` write-protected)."""
     import imgclone
     src = os.path.join(REPO, f"leandros-limine-{arch}.img")
     bi = os.path.join(tmp, f"boot-{name}-{arch}.img")
@@ -137,7 +140,7 @@ def boot(arch, tmp, name, cmdline, imgs):
         shutil.copyfile(src, bi)
     if cmdline:
         subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), bi, cmdline], check=True, stdout=subprocess.DEVNULL)
-    extra = [f"-drive if=none,id=xw{i},format=raw,file={f} -device virtio-blk-pci,drive=xw{i},disable-legacy=on" for i, f in enumerate(imgs)]
+    extra = [f"-drive if=none,id=xw{i},format=raw,file={f}{',readonly=on' if f in protected else ''} -device virtio-blk-pci,drive=xw{i},disable-legacy=on" for i, f in enumerate(imgs)]
     env = dict(os.environ, LEANDROS_DISK_IMAGE=bi, LEANDROS_QEMU_EXTRA=" ".join(extra))
     rc, out = drv("start", arch, timeout=300, env=env)
     if rc != 0:
@@ -169,19 +172,21 @@ def main():
     os.makedirs(tmp)
     imgs = {}
     uu = {}
-    for n, lab, par in (("a", "rwa", 0), ("b", "rwb", 0), ("c", "rwc", 0), ("d", "rwd", 1), ("s", "rws", 0)):
+    for n, lab, par in (("a", "rwa", 0), ("b", "rwb", 0), ("c", "rwc", 0), ("d", "rwd", 1), ("s", "rws", 0), ("p", "rwp", 0), ("v", "rwv", 0)):
         imgs[n] = os.path.join(tmp, f"{n}.img")
         uu[n] = mkimg(imgs[n], lab, par)
     assert len({uu[n] for n in uu}) == len(uu), "uuids must differ"
-    order = ["a", "b", "c", "d", "s"]
+    order = ["a", "b", "c", "d", "s", "p", "v"]
     ok = False
     try:
         check("setup: Linux writes the ACL, capability and immutable files", linux_attrs(imgs["a"], tmp))
+        r = linuxtool.mount_run(imgs["v"], "xfs", "cd /mnt/t && echo no program > x && chmod 755 x && mknod -m 666 null c 1 3", writable=True, options="nouuid")
+        check("setup: Linux writes the files for the mount flags", r.returncode == 0, r.stdout + r.stderr)
         # ---------------- boot 1: xfs.rw=1 ----------------
         for n in order:
             subprocess.run(["cp", "--sparse=always", imgs[n], imgs[n] + ".orig"], check=True)
-        listed = f"{uu['a']},{uu['c']},{uu['d']}"
-        if not boot(arch, tmp, "rw", f"xfs.rw=1 xfs.rw_uuid={listed}", [imgs[n] for n in order]):
+        listed = f"{uu['a']},{uu['c']},{uu['d']},{uu['p']}"
+        if not boot(arch, tmp, "rw", f"xfs.rw=1 xfs.rw_uuid={listed}", [imgs[n] for n in order], protected=[imgs["p"]]):
             return 1
         out = guest(
             "A=$(findl rwa); mkdir -p /mnt/a /mnt/a2; "
@@ -265,6 +270,10 @@ def main():
         check("A statfs answers", "A_DF=" in out and val(out, "A_UMNT") == "0", out)
         check("B (uuid not listed): rw refused, ro works", val(out, "B_RW") not in (None, "0") and val(out, "B_RO") == "0" and val(out, "B_LS") == "4", out)
         check("D (parent pointers): rw refused, ro works", val(out, "D_RW") not in (None, "0") and val(out, "D_RO") == "0", out)
+        out = guest("mkdir -p /mnt/p; V=$(findl rwv); /bin/mountopt volume-flags $V /mnt/p xfs; echo V_RC=$?; P=$(findl rwp); /bin/mountopt protected $P /mnt/p xfs; echo P_RC=$?")
+        print("\n".join(l for l in out.splitlines() if "FAIL" in l or "_RC=" in l))
+        check("V: every mount flag is shown and in force, at the mount and by a remount", val(out, "V_RC") == "0", out)
+        check("P (write-protected, uuid listed): rw refused by mount(2) and by the new mount calls, ro works", val(out, "P_RC") == "0", out)
         # processes killed in the middle of changes and syncs leave a mount that can go read-only and be unmounted
         out = guest("C=$(findl rwc); mkdir -p /mnt/c; mount -t xfs $C /mnt/c; echo M_MNT=$?; /bin/killmt 200 fsmark /mnt/c; echo M_RC=$?; "
                     "grep -c ' /mnt/c ' /proc/mounts; mount -t xfs $C /mnt/c && chmod 644 /mnt/c/f1 /mnt/c/f2; echo M_AGAIN=$?; umount /mnt/c; echo M_UMNT=$?; echo END_M", timeout=400)
@@ -289,6 +298,7 @@ def main():
             return r.stdout.splitlines()[:6] if r.returncode else []
         check("B image identical after the refused rw mount and the ro mount", same(imgs["b"] + ".orig", imgs["b"]), str(diff("b")))
         check("D image identical after the refused rw mount and the ro mount", same(imgs["d"] + ".orig", imgs["d"]), str(diff("d")))
+        check("V image identical after the read-only mounts", same(imgs["v"] + ".orig", imgs["v"]), str(diff("v")))
         check("A image changed (the setattrs)", not same(imgs["a"] + ".orig", imgs["a"]))
         r = run(["xfs_repair", "-n", imgs["a"]])
         check("A: xfs_repair -n clean", r.returncode == 0, r.stdout + r.stderr)
@@ -322,7 +332,7 @@ def main():
         fresh_b = imgs["b"]
         for f in (fresh_a, fresh_b):
             subprocess.run(["cp", "--sparse=always", f, f + ".pre"], check=True)
-        if not boot(arch, tmp, "ro", "", [fresh_a, fresh_b]):
+        if not boot(arch, tmp, "ro", "", [fresh_a, fresh_b, imgs["p"]], protected=[imgs["p"]]):
             return 1
         out = guest(
             "A=$(findl rwa); B=$(findl rwb); mkdir -p /mnt/a /mnt/b; "
@@ -334,6 +344,8 @@ def main():
             "/bin/mountopt fresh $A /mnt/a xfs sl; echo K_FRESH=$?; "
             "echo K=\"$(dmesg | grep -E 'XFS\\] (mounted|read-write)')\"; echo END_BOOT2", timeout=240)
         print(out.strip()[-1500:])
+        pout = guest("mkdir -p /mnt/p; P=$(findl rwp); /bin/mountopt protected $P /mnt/p xfs; echo P_RC=$?")
+        check("xfs.rw=0: the write-protected volume is refused rw and works ro, through mount(2) and the new mount calls", val(pout, "P_RC") == "0", pout)
         try:
             drv("stop", timeout=60)
         except subprocess.TimeoutExpired:
