@@ -3614,7 +3614,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     let tmp_private_big_ro = flags & MAP_SHARED == 0 && eager_too_big
         && off % mm::buddy::PAGE_SIZE == 0 && len <= ANON_MAP_MAX_BYTES;
     if flags & MAP_SHARED != 0 || tmp_private_big_ro {
-        if let Some(vfs::VnodeKind::TmpFile { idx, .. }) = kind {
+        if let Some(vfs::VnodeKind::TmpFile { idx, writable, .. }) = kind {
             // MAP_SHARED aliases the VMO frames with no copy, so the eager
             // ceiling does not apply (only the address-space cap does).
             if len > ANON_MAP_MAX_BYTES { return -22; }
@@ -3634,7 +3634,9 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                             match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
                         };
                         let ok = as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64);
-                        Some((mmap_fixup(as_, at, len, prot, bars, ok), at))
+                        let ok = mmap_fixup(as_, at, len, prot, bars, ok);
+                        if ok && writable { as_.mark_writer(at); }
+                        Some((ok, at))
                     });
                     return match placed {
                         Some(Some((true, at))) => at as isize,
@@ -3674,6 +3676,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                         // /proc/<pid>/maps find it through this.
                         let ok = mmap_fixup(as_, at, len, prot, bars, ok);
                         if ok { as_.set_vmo(at, vmo_id, off as u64); }
+                        if ok && writable { as_.mark_writer(at); }
                         Some((ok, at))
                     });
                     // No room: nothing consumed the pins (same as the no-AS case).

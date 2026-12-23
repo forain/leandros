@@ -447,6 +447,8 @@ struct TmpVmo {
     /// A VMO destroyed while this is non-zero lives on in `TMP_ZOMBIES`, so the
     /// pages a lazy mapping has not faulted in yet can still be found.
     maps: u32,
+    /// Those of `maps` that were made through a descriptor open for writing.
+    wmaps: u32,
 }
 
 /// Objects whose last descriptor/name went away while VMAs still map them
@@ -550,7 +552,7 @@ impl TmpVmo {
     /// An empty, owning VMO (no pages: the whole file is a hole).
     const fn new_owned(is_memfd: bool) -> Self {
         TmpVmo { pages: PageIdx::new(), len: 0, seals: 0, is_memfd, mname: [0; 32], mnlen: 0,
-                 borrowed: false, dmabuf_handle: 0, dmabuf_obj: 0, id: 0, maps: 0 }
+                 borrowed: false, dmabuf_handle: 0, dmabuf_obj: 0, id: 0, maps: 0, wmaps: 0 }
     }
 
     /// The frame backing page `i`, or 0 for a hole.
@@ -869,13 +871,14 @@ fn vmo_free_owned(vmo: TmpVmo) -> Option<u32> {
 
 /// One more VMA names VMO `id` (`mm::vmm::VmoRefFn`). Takes only the leaf
 /// VMO locks.
-pub fn vmo_retain(id: u64) {
+pub fn vmo_retain(id: u64, writer: bool) {
     if id == 0 { return; }
     let idx = vmo_id_slot(id);
     {
         let mut vmos = TMP_VMOS.lock();
         if let Some(v) = vmos.get_mut(idx).and_then(|v| v.as_mut()).filter(|v| v.id == id) {
             v.maps += 1;
+            v.wmaps += writer as u32;
             return;
         }
     }
@@ -883,13 +886,14 @@ pub fn vmo_retain(id: u64) {
 }
 
 /// A VMA naming VMO `id` went away; the last one frees a zombie object.
-pub fn vmo_release(id: u64) {
+pub fn vmo_release(id: u64, writer: bool) {
     if id == 0 { return; }
     let idx = vmo_id_slot(id);
     {
         let mut vmos = TMP_VMOS.lock();
         if let Some(v) = vmos.get_mut(idx).and_then(|v| v.as_mut()).filter(|v| v.id == id) {
             v.maps = v.maps.saturating_sub(1);
+            v.wmaps = v.wmaps.saturating_sub(writer as u32);
             return;
         }
     }
@@ -1235,7 +1239,7 @@ pub fn install_dmabuf_vmo_pages(pid: u32, fd: usize, pages: alloc::vec::Vec<usiz
     tmp[idx].len = len;
     vmos[idx] = Some(TmpVmo {
         pages, len, seals: 0, is_memfd: true, mname: [0; 32], mnlen: 0,
-        borrowed: true, dmabuf_handle: handle, dmabuf_obj: obj, id: 0, maps: 0,
+        borrowed: true, dmabuf_handle: handle, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0,
     });
     true
 }
@@ -8003,6 +8007,9 @@ static TMP_INFLIGHT: Mutex<[u16; MAX_TMP_FILES]> = Mutex::new([0u16; MAX_TMP_FIL
 /// and rename used to make to learn whether a slot was still open.
 static TMP_FDREFS: [atomic::AtomicU32; MAX_TMP_FILES] =
     [const { atomic::AtomicU32::new(0) }; MAX_TMP_FILES];
+/// Those of `TMP_FDREFS` that are open for writing.
+static TMP_WRREFS: [atomic::AtomicU32; MAX_TMP_FILES] =
+    [const { atomic::AtomicU32::new(0) }; MAX_TMP_FILES];
 
 /// Open references (fd-table entries plus queued SCM_RIGHTS copies) to each
 /// block-device registry slot. Same discipline as `TMP_FDREFS`.
@@ -8066,8 +8073,11 @@ pub(crate) fn blk_open_count(dev: u16) -> u32 {
 #[inline]
 fn tmp_fdref_inc(kind: &VnodeKind) {
     match *kind {
-        VnodeKind::TmpFile { idx, .. } => {
-            if idx < MAX_TMP_FILES { TMP_FDREFS[idx].fetch_add(1, atomic::Ordering::AcqRel); }
+        VnodeKind::TmpFile { idx, writable, .. } => {
+            if idx < MAX_TMP_FILES {
+                TMP_FDREFS[idx].fetch_add(1, atomic::Ordering::AcqRel);
+                if writable { TMP_WRREFS[idx].fetch_add(1, atomic::Ordering::AcqRel); }
+            }
         }
         VnodeKind::MountedFile { port, file_id } => mount_fdref_add(port, file_id, true),
         VnodeKind::BlockDev { dev, .. } => {
@@ -8081,8 +8091,9 @@ fn tmp_fdref_inc(kind: &VnodeKind) {
 #[inline]
 fn tmp_fdref_dec(kind: &VnodeKind) {
     match *kind {
-        VnodeKind::TmpFile { idx, .. } => {
+        VnodeKind::TmpFile { idx, writable, .. } => {
             if idx < MAX_TMP_FILES {
+                if writable { let _ = TMP_WRREFS[idx].fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire, |n| Some(n.saturating_sub(1))); }
                 let _ = TMP_FDREFS[idx].fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire,
                                                      |n| Some(n.saturating_sub(1)));
             }
@@ -19292,11 +19303,9 @@ pub fn exec_text_busy(key: u32, fd: usize) -> bool {
     match vfs_get_node_kind(key, fd) {
         Some(VnodeKind::MountedFile { port, file_id }) => fscore::serve::get(port).map_or(false, |sv| sv.open_for_write(file_id as u64)),
         Some(VnodeKind::TmpFile { idx, .. }) if idx < MAX_TMP_FILES => {
-            // Only our own descriptor: nothing to look for.
-            if TMP_FDREFS[idx].load(atomic::Ordering::Acquire) <= 1 { return false; }
-            if TMP_VMOS.lock()[idx].as_ref().map_or(false, |v| v.is_memfd) { return false; }
-            all_tables().iter().any(|t| t.lock().fds.iter_used()
-                .any(|(_, e)| matches!(e.kind, VnodeKind::TmpFile { idx: i, writable: true, .. } if i == idx)))
+            // Descriptors, also those on their way over a socket, and mappings that are left of closed ones.
+            let open = TMP_WRREFS[idx].load(atomic::Ordering::Acquire) != 0;
+            TMP_VMOS.lock()[idx].as_ref().map_or(open, |v| !v.is_memfd && (open || v.wmaps != 0))
         }
         _ => false,
     }

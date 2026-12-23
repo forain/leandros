@@ -21,7 +21,12 @@ extern "C" {
     fn ptrace(req: c_long, pid: pid_t, addr: *mut c_void, data: *mut c_void) -> c_long;
     fn rename(a: *const u8, b: *const u8) -> c_int;
     fn getpid() -> pid_t;
+    fn socketpair(d: c_int, t: c_int, p: c_int, s: *mut c_int) -> c_int;
+    fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    fn munmap(a: *mut c_void, len: usize) -> c_int;
 }
+
+const O_RDWR: c_int = 2;
 
 const PR_GET_DUMPABLE: c_int = 3;
 const AT_SECURE: u64 = 23;
@@ -109,6 +114,17 @@ pub unsafe fn stage_copy(dst: &[u8], mode: u32, mark: bool) -> bool {
 /// Fork; child drops to uid/gid 1000, runs `pre` and execs `path arg`; returns the child's exit code (255 = exec
 /// returned with errno 0, otherwise exec's errno), None on a signal or a fork failure. A caller that is not root keeps
 /// its ids.
+/// Send descriptor `fd` over the socket `s`.
+unsafe fn send_fd(s: c_int, fd: c_int) -> bool {
+    extern "C" { fn sendmsg(s: c_int, m: *const u64, flags: c_int) -> isize; }
+    let c = 0u8;
+    let iov = [&c as *const u8 as u64, 1];
+    // cmsghdr (length 20, SOL_SOCKET, SCM_RIGHTS), the descriptor.
+    let cm = [20u64, 1 | 1 << 32, fd as u32 as u64];
+    let m = [0u64, 0, iov.as_ptr() as u64, 1, cm.as_ptr() as u64, 24, 0];
+    sendmsg(s, m.as_ptr(), 0) == 1
+}
+
 pub unsafe fn run_as_user(path: &[u8], arg: &[u8], pre: unsafe fn()) -> Option<c_int> {
     let child = fork();
     if child < 0 { return None; }
@@ -404,6 +420,26 @@ unsafe fn test_errnos() -> c_int {
         if w >= 0 { close(w); }
         if !expect(after, run_as_user(p, b"--exit0\0", nothing), 0) { f += 1; }
         if r >= 0 { close(r); }
+        // Nor does a writer have to be a descriptor of a process: one on its way over a socket, a mapping it left.
+        if p.starts_with(b"/tmp") {
+            let mut s = [-1 as c_int; 2];
+            let w = open(p.as_ptr(), O_RDWR);
+            if socketpair(1, 1, 0, s.as_mut_ptr()) != 0 || !send_fd(s[0], w) { f += 1; fail_at(b"exec_etxtbsy_send\0", 1); }
+            close(w);
+            if !expect(b"exec_writer_in_flight_etxtbsy\0", run_as_user(p, b"--exit0\0", nothing), ETXTBSY) { f += 1; }
+            for x in s { close(x); }
+            if !expect(b"exec_after_writer_in_flight\0", run_as_user(p, b"--exit0\0", nothing), 0) { f += 1; }
+            for (flags, busy, name) in [(O_RDWR, ETXTBSY, b"exec_writer_mapping_etxtbsy\0".as_slice()), (O_RDONLY, 0, b"exec_reader_mapping\0")] {
+                let w = open(p.as_ptr(), flags);
+                let m = mmap(core::ptr::null_mut(), 8192, 1, 1, w, 0);
+                close(w);
+                // A part of it is enough.
+                munmap(m, 4096);
+                if !expect(name, run_as_user(p, b"--exit0\0", nothing), busy) { f += 1; }
+                munmap((m as *mut u8).add(4096) as *mut c_void, 4096);
+            }
+            if !expect(b"exec_after_writer_mapping\0", run_as_user(p, b"--exit0\0", nothing), 0) { f += 1; }
+        }
         unlink(p.as_ptr());
     }
     f
