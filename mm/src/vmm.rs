@@ -817,9 +817,7 @@ const USER_VA_END: usize = 0x0000_8000_0000_0000;
 /// What `mremap` learns about its source range ([`AddressSpace::mremap_source`]).
 #[derive(Clone, Copy, Debug)]
 pub struct MremapSource {
-    /// tmpfs/memfd object the range aliases (0: none). Growing such a
-    /// mapping needs the object's frames for the new pages, which the caller
-    /// acquires from the VFS before it takes the address space.
+    /// tmpfs/memfd object the range aliases (0: none).
     pub vmo: u64,
     /// Byte offset of the range's first page in that object.
     pub vmo_off: u64,
@@ -2179,7 +2177,8 @@ impl AddressSpace {
         }
 
         // A tmpfs/memfd page that is absent was taken away by a truncate or
-        // a hole punch of the object (its frames are installed at map time).
+        // a hole punch of the object (its frames are installed at map time),
+        // or lies in the part mremap added.
         // Map the object's page again if it has one now (the file grew back,
         // or the hole is read as zeros, as on Linux); past its end it is
         // SIGBUS. Zero-filling privately would detach this mapping from the
@@ -2557,7 +2556,9 @@ impl AddressSpace {
                 // copy-on-write would fault (the PTE is read-only for the
                 // kernel too) — possibly under a lock the fault path cannot
                 // take. Prefaulting promises no fault afterwards, so give
-                // this side its private copy now.
+                // this side its private copy now. Without memory for it the
+                // page stays shared and read-only: the store faults, and a
+                // write pin refuses the page (`pin_user_page_inner`).
                 let _ = self.unshare_cow_page(va, true);
                 // Same promise for a clean private file page, whose PTE is
                 // read-only until its first write (see `VmaRegion::written`).
@@ -3306,12 +3307,9 @@ impl AddressSpace {
 
     /// `mremap` growing `[addr, addr+old_len)` to `new_len` bytes where it
     /// is (Linux's `vma_expandable`): the range must end its VMA and the room
-    /// above must be free. `tail` holds the frames of the new pages of a
-    /// tmpfs/memfd VMA (see [`MremapSource::vmo`]), empty for every other
-    /// kind, whose new pages fault in as usual; they are taken over only
-    /// when this returns `addr`. Errors: EFAULT (-14) if the old range is
+    /// above must be free. The new pages fault in. Errors: EFAULT (-14) if the old range is
     /// not inside one VMA, ENOMEM (-12) if it cannot grow here.
-    pub fn mremap_grow(&mut self, addr: usize, old_len: usize, new_len: usize, tail: &[usize]) -> isize {
+    pub fn mremap_grow(&mut self, addr: usize, old_len: usize, new_len: usize) -> isize {
         if addr & (PAGE_SIZE - 1) != 0 { return -22; }
         let old_end = match addr.checked_add(old_len) { Some(e) => e, None => return -14 };
         let new_end = match addr.checked_add(new_len) { Some(e) => e, None => return -12 };
@@ -3326,20 +3324,17 @@ impl AddressSpace {
             if old_end > r.end { return -14; }
             if old_end != r.end || r.file_cap == usize::MAX || new_end > USER_VA_END
                 || new_end <= old_end
-                || (r.vmo != 0 && tail.len() != (new_end - old_end) / PAGE_SIZE)
             {
                 return -12;
             }
         }
         if !self.range_is_free(old_end, new_end - old_end) { return -12; }
         notify_range_invalidate(self.page_table_root, addr, old_len);
-        let pt = self.page_table_root;
         let r = self.regions[idx].as_mut().unwrap();
         if !r.try_make_lazy() { return -12; }
-        let old_pages = r.pages();
         self.shape += 1;
         r.end = new_end;
-        r.extend_tail(pt, old_pages, tail);
+        r.extend_file_len();
         addr as isize
     }
 
@@ -3349,12 +3344,11 @@ impl AddressSpace {
     /// backing do not, so a moved shared mapping (shared anonymous memory, a
     /// shared file, a tmpfs/memfd object) keeps sharing with every other
     /// mapper, and a private one keeps its copy-on-write state. A grown tail
-    /// faults in through the VMA's object or file as usual; a tmpfs/memfd
-    /// VMA's tail is `tail` (taken over only on success). With `dontunmap`
+    /// faults in through the VMA's object or file as usual. With `dontunmap`
     /// (MREMAP_DONTUNMAP, private anonymous only) the old range stays mapped,
     /// empty. Returns `dest` or a negative errno.
     pub fn mremap_move(&mut self, addr: usize, old_len: usize, dest: usize, new_len: usize,
-                       tail: &[usize], dontunmap: bool) -> isize {
+                       dontunmap: bool) -> isize {
         if addr & (PAGE_SIZE - 1) != 0 || dest & (PAGE_SIZE - 1) != 0 || new_len < old_len
             || old_len == 0
         {
@@ -3367,7 +3361,6 @@ impl AddressSpace {
         if self.overlap_end(dest, new_len).is_some() { return -12; }
         let src = match self.mremap_source(addr, old_len) { Ok(s) => s, Err(e) => return e };
         let grow_pages = (new_len - old_len) / PAGE_SIZE;
-        if src.vmo != 0 && tail.len() != grow_pages { return -12; }
         if dontunmap && !src.private_anon { return -22; }
         if src.device {
             // A device aperture is never split or grown (Linux: EFAULT for a
@@ -3446,7 +3439,7 @@ impl AddressSpace {
             }
         }
         r.end = new_end;
-        r.extend_tail(pt, old_pages, tail);
+        r.extend_file_len();
         #[cfg(target_arch = "aarch64")]
         if r.flags.contains(PageFlags::EXECUTE) {
             unsafe { core::arch::asm!("ic ialluis", "dsb ish", "isb"); }
@@ -3946,9 +3939,9 @@ impl AddressSpace {
     /// [`unpin_user_page`] runs. `write` requires a private, writable frame
     /// (CoW is broken first). Call with this address space locked (it is the
     /// same work the fault path does). Returns None for an unmapped address,
-    /// a PROT-incompatible VMA, a device mapping, or an absent file page
-    /// (the caller faults it in unlocked, via `sched::prefault_user_page`, and
-    /// retries).
+    /// a PROT-incompatible VMA, a device mapping, no memory for the private
+    /// copy, or an absent file page (the caller faults it in unlocked, via
+    /// `sched::prefault_user_page`, and retries).
     pub fn pin_user_page(&mut self, hva: usize, write: bool) -> Option<usize> {
         self.pin_user_page_inner(hva, write, false)
     }
@@ -3987,10 +3980,13 @@ impl AddressSpace {
         // An eager (contiguous buddy block) VMA frees its frames whole at
         // munmap/exit, never looking at pins: convert it to per-page frames,
         // whose release goes through the reference counts.
-        if let Some(r) = self.regions.iter_mut().flatten().find(|r| hva >= r.start && hva < r.end) {
-            if !r.try_make_lazy() { return None; }
-        }
+        let cow = match self.regions.iter_mut().flatten().find(|r| hva >= r.start && hva < r.end) {
+            Some(r) => { if !r.try_make_lazy() { return None; } r.cow }
+            None => return None,
+        };
         let phys = self.virt_to_phys(hva)? & !(PAGE_SIZE - 1);
+        // The prefault found no memory for the private copy.
+        if write && cow && crate::pageref::sharers(phys) > 1 { return None; }
         crate::pageref::pin(phys);
         Some(phys)
     }
@@ -4329,33 +4325,14 @@ pub const MAP_FILE_COPY: u32 = 1 << 29;
 impl VmaRegion {
     fn pages(&self) -> usize { (self.end - self.start) / PAGE_SIZE }
 
-    /// After `end` moved up from `old_pages` pages (mremap grow): a mmap(2)
-    /// file mapping's span is its extent (EOF is checked at fault time), and
-    /// a tmpfs/memfd VMA takes `tail`, the object's frames for the new pages
-    /// (one reference each, the caller's), installed at once like
-    /// `map_shared_frames` does. Every other kind's new pages fault in.
-    fn extend_tail(&mut self, root: usize, old_pages: usize, tail: &[usize]) {
+    /// After `end` moved up (mremap grow): a mmap(2) file mapping's span is
+    /// its extent (EOF is checked at fault time). The new pages of every kind
+    /// fault in; those of a tmpfs/memfd VMA too: the fault knows the object's
+    /// end and a truncate that runs beside it, and installs a private alias
+    /// read-only.
+    fn extend_file_len(&mut self) {
         if is_file_backed(self.file_cap) && self.map_flags & MAP_EOF_SIGBUS != 0 {
             self.file_len = (self.end - self.start) as u64;
-        }
-        if self.vmo == 0 || tail.is_empty() { return; }
-        let need = old_pages + tail.len();
-        if !self.lazy_pages.try_prepare(old_pages, need) {
-            // Out of memory for the table: leave the new pages absent (they
-            // fault in later) and drop the caller's references.
-            for &phys in tail { crate::pageref::unref_or_free(phys, 0); }
-            return;
-        }
-        let access = self.prot & PROT_ACCESS != 0;
-        for (k, &phys) in tail.iter().enumerate() {
-            let idx = old_pages + k;
-            if access && !unsafe { map_page(root, self.start + idx * PAGE_SIZE, phys, self.flags) } {
-                // No page table: leave the page absent (SIGBUS on touch).
-                crate::pageref::unref_or_free(phys, 0);
-                continue;
-            }
-            self.lazy_pages[idx] = phys;
-            self.lazy_count += 1;
         }
     }
 

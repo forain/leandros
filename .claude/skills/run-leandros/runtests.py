@@ -580,6 +580,7 @@ SUITES = {
     "priv": ["/bin/privtest"],
     "memtest5": ["/bin/memtest"] * 5,
     "memtest25": ["/bin/memtest"] * 25,
+    "tmpgrow": ["/bin/memtest tmpgrow"],  # private and shared maps of tmpfs files and memfds grown by mremap (also in memtest)
     "bigmap": ["host:bigmaptest.py"],  # memtest bigmap in its own 768M guest: private tmpfs maps on fully fragmented memory, per-page copy path required (also in regress)
     "timertest5": ["/bin/timertest"] * 5,
     "schedstress3": ["/bin/schedstress short"] * 3,

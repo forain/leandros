@@ -1038,16 +1038,16 @@ pub fn vmo_release(id: u64) {
 /// Prepare a lazy `MAP_SHARED` mapping of `[off, off+len)` of the tmpfs/memfd
 /// behind `fd`: promote the file to a VMO if it has none and return the
 /// object id, WITHOUT allocating, zeroing or pinning any frame. The pages
-/// are found at fault time (`vmo_fault_frame`). None (caller maps eagerly)
-/// for a dmabuf/borrowed object, or a range reaching past EOF (a fault
-/// there would be SIGBUS, which the eager path never raised).
+/// are found at fault time (`vmo_fault_frames`), against the size the file has
+/// then: the range may reach past EOF, where an access is SIGBUS until the
+/// file has grown. None (caller maps eagerly) for a dmabuf/borrowed object.
 pub fn vmo_lazy_prepare(pid: u32, fd: usize, off: usize, len: usize) -> Option<u64> {
     tmp_lazy_prepare(tmpfile_owner_of(pid, fd)?, off, len)
 }
 /// [`vmo_lazy_prepare`] for the tmpfs file `idx`, which the caller holds ([`FileRef`]).
 pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
     if len == 0 || off % 4096 != 0 { return None; }
-    let end = off.checked_add(len)?.checked_add(4095)? & !4095;
+    off.checked_add(len)?.checked_add(4095)?;
     let tmp = TMP_FILES.lock();
     let mut vmos = TMP_VMOS.lock();
     if vmos[idx].is_none() {
@@ -1056,7 +1056,7 @@ pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
         vmos[idx] = Some(v);
     }
     let vmo = vmos[idx].as_mut().unwrap();
-    if vmo.borrowed || ((vmo.len + 4095) & !4095) < end { return None; }
+    if vmo.borrowed { return None; }
     Some(vmo_assign_id(vmo, idx))
 }
 
@@ -1682,33 +1682,6 @@ pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
         mm::gap2::set_watch(idx);
     }
     Some((out, id))
-}
-
-/// `vmo_acquire_frames` by VMO identity (`mremap` growing a tmpfs/memfd
-/// mapping, which has no descriptor at hand): the frames of pages
-/// `[off, off+len)` of the object `id`, one `pageref` reference each.
-/// None if the object is gone, is a dmabuf export that does not cover the
-/// range, or tmpfs is full.
-pub fn vmo_acquire_frames_by_id(id: u64, off: usize, len: usize) -> Option<alloc::vec::Vec<usize>> {
-    if id == 0 || len == 0 || off % 4096 != 0 { return None; }
-    let idx = vmo_id_slot(id);
-    let first = off / 4096;
-    let n = (len + 4095) / 4096;
-    let need_pages = first.checked_add(n)?;
-    let mut vmos = TMP_VMOS.lock();
-    let vmo = vmos.get_mut(idx)?.as_mut().filter(|v| v.id == id)?;
-    if vmo.borrowed && need_pages > vmo.pages.len() { return None; }
-    for p in first..need_pages {
-        if vmo.ensure_page(p, true).is_err() { return None; }
-    }
-    let mut out = alloc::vec::Vec::new();
-    if out.try_reserve_exact(n).is_err() { return None; }
-    for p in first..need_pages {
-        let phys = vmo.pages[p];
-        mm::pageref::inc(phys);
-        out.push(phys);
-    }
-    Some(out)
 }
 
 /// The page fault of a MAP_SHARED tmpfs/memfd mapping whose page a truncate

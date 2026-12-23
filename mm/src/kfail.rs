@@ -8,6 +8,7 @@
 //! * `size S [K]`: every heap allocation of at least S bytes from that tgid fails (simulated fragmentation), after the first K of
 //!   them (memory that runs out in the middle of a call)
 //! * `order K`: every kernel-class buddy allocation of order >= K from that tgid fails
+//! * `pages`: every such allocation fails, single pages (user memory too) included (`order 0` disarms, like `0`)
 //! * `atomic 1|0`: also fail allocations made in interrupt context while the interrupted task is that tgid
 //!
 //! Probes of the allocator slow path (lane kallocpol). Unlike the modes above, which are injections the slow path
@@ -442,6 +443,12 @@ fn inject(tg: u32, cmd: &[u8]) -> Result<(), ()> {
         (b"nth", Some(v)) => (0, parse_num(v).ok_or(())?),
         (b"size", Some(v)) => (1, parse_num(v).ok_or(())?),
         (b"order", Some(v)) => (2, parse_num(v).ok_or(())?),
+        (b"pages", None) => {
+            ARMED.store(false, Relaxed);
+            MODE.store(2, Relaxed); TGID.store(tg, Relaxed); SHOWN.store(0, Relaxed); ORDER.store(0, Relaxed);
+            ARMED.store(true, Relaxed);
+            return Ok(());
+        }
         (v, None) => (0, parse_num(v).ok_or(())?),
         _ => return Err(()),
     };
