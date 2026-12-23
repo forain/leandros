@@ -65,6 +65,8 @@
 //!                    after that is not touched
 //!   lockwaits        a thread waits in fcntl(F_SETLKW), F_OFD_SETLKW or flock: a signal ends the wait (EINTR, or it goes on with
 //!                    SA_RESTART), so does SIGKILL; when the descriptor is closed meanwhile, no lock stays behind
+//!   sendwait         sendfile to a terminal, a pipe and a stream socket that take no more: it waits, or says how much went and
+//!                    then EAGAIN with O_NONBLOCK; a signal, SIGKILL and an exit in another thread end the wait
 //!   getdents         every name of a directory exactly once
 //!   sendfile, splice, copyrange   without offsets, from the shared description. Linux takes no lock for these,
 //!                    so they are run and counted (`INFO`), not judged
@@ -95,6 +97,7 @@ mod map;
 mod mode;
 mod seal;
 mod sealexec;
+mod sendf;
 mod stall;
 mod trim;
 
@@ -1500,7 +1503,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 50] = ["lockwaits", "splicewait", "bufgone", "openmode", "appendmix", "appendrules", "lockrace", "sealexec", "flockany", "lockowner", "locksignal", "lockwait", "lockrange", "lockclose", "kstore", "tidwords", "forkstall", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 51] = ["sendwait", "lockwaits", "splicewait", "bufgone", "openmode", "appendmix", "appendrules", "lockrace", "sealexec", "flockany", "lockowner", "locksignal", "lockwait", "lockrange", "lockclose", "kstore", "tidwords", "forkstall", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1573,6 +1576,7 @@ fn main() {
                             "sealwrite" => if !procs { seal::seals(&mut o); },
                             "pipefault" => if !procs { seal::pipe_fault(&mut o); seal::pipe_two_pages(&mut o); seal::pipe_sock(&mut o); seal::pipe_exec(&mut o); },
                             "sealdio" => if !procs { seal::seal_dio(&mut o, d); },
+                            "sendwait" => if !procs { sendf::run(&mut o, d); },
                             "sealexec" => if !procs { sealexec::run(&mut o); },
                             "lockrange" => if !procs { lock::ranges(&mut o, d); },
                             "lockclose" => if !procs { lock::posix_close(&mut o, d); },
