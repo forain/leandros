@@ -11,7 +11,7 @@
 | FUSE | [`servers/fuse`](../../servers/fuse) | December 2026 | page cache, writeback cache, shared mappings; optional module |
 | tmpfs (memfd opt-in) | [`servers/memfs`](../../servers/memfs) | default on | one hidden superblock per tmpfs mount |
 | sysfs | `fscore::synth` | default | the path intercepts in the VFS are gone |
-| `/proc` | `fscore::synth` through `servers/procfs` | default (`procfs.synth=1`) | per-family migration, see below |
+| `/proc` | `fscore::synth` through `servers/procfs` | always | per-family migration, see below |
 | `/dev` | `memfs` (devtmpfs) | always | see [filesystems.md](filesystems.md#dev-on-memfs) |
 | f2fs | [`servers/f2fs`](../../servers/f2fs) | only path | the old server path was deleted (`fscore.fs=-f2fs` and `fscore=0` are ignored with a log line) |
 | overlay | [`servers/overlay`](../../servers/overlay) | default | stacks other mounts; optional module |
@@ -44,8 +44,8 @@ Design records with the measurements behind each row are under [`docs/design/`](
 
 A synthetic filesystem is a tree of attributes and providers declared in tables. sysfs (`/sys`, including `/sys/kernel` and `/sys/module`) is one; registries push change events into the tree instead of the tree polling. `/proc` moves onto it one family at a time:
 
-- **`procfs.synth=1|0`** (default on) routes the migrated paths through the synth mount; `0` restores the legacy VFS intercepts for them (a comparison switch; a migrated path must not be slower than `0`, `proctest bench` is the gate).
-- Migrated: `/proc/self`, the root listing (batched, pid-namespace aware), `/proc/<pid>/{status,stat,statm,comm,environ,maps,smaps,smaps_rollup}`, task directories, `sys` writes.
+- One predicate (`vfs_server::proc_claim`) decides which paths the synth mount answers; the old code of a migrated path is deleted, and so are the options that brought it back (`procfs.synth=0`, `procfs.piddirs=0`).
+- Migrated: `/proc/self`, the root listing (batched, pid-namespace aware), `/proc/<pid>/{status,stat,statm,comm,environ,maps,smaps,smaps_rollup}`, task directories, all of `/proc/sys`.
 - **Open-time gates.** A node can carry a gate evaluated once at open and kept in the handle: `environ`, `maps` and `smaps` run the same ptrace-read check as Linux (dumpable, credentials, and a token that dies at `execve`, so a handle opened before an exec reads empty); a `/proc/sys` write checks privilege at open. Before this, `maps`/`smaps` had no permission check at all.
 - Reads go by handle: chunked reads of one descriptor cut one snapshot instead of regenerating the text per 4 KiB.
 - Not migrated yet: `thread-self/<file>`, `/proc/net`, the writable `comm` owner rule. A pid listing never shows a task whose pid cannot be translated into the reader's pid namespace (it used to show the kernel pid).
@@ -64,7 +64,6 @@ A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tr
 |---|---|---|
 | `fscore.fs=` | all on | comma list; `none` or `-xfs`, `-fuse` keep that filesystem on its old server path (f2fs ignores the knob and `fscore=0\|1`: its old path was deleted) |
 | `fscore.pcache=` | `1` | `0` off, `1` on, `verify` compare every hit with a fresh walk |
-| `procfs.synth=` | `1` | `0` or `off` restores the legacy `/proc` intercepts |
 | `tmpfs.memfs=` | `1` | `0` restores the old tmpfs in the VFS |
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on an anonymous-file memfs instance (seals, exe pin); off because it measured slower than the VMO pool |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, recover, `8` | force read-only; `norecovery` or `refuse` for a dirty log; block cache size (1 to 256 MiB) |
@@ -72,9 +71,8 @@ A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tr
 | `f2fs.mra=` | `8` | metadata read-ahead batch |
 | `fscore.fillg=` | `1` | `0` turns off the per-shard fill guards (generation counters that stop a racing lookup from caching a stale dentry or inode) |
 | `fscore.pattr=` | `1` | namespace mutators return the parent's post-operation attributes, which replace the cached ones in place; `0` drops and re-fetches, `2` compares |
-| `procfs.piddirs=` | `1` | `/proc/<pid>` and task directories on the synth path; `0` restores the legacy route |
 | `vfs.fastopen=` | `1` | typed kernel open and cheaper close; `0` turns it off ([vfastopen](../development/perf/vfastopen.md)) |
-| `vfs.fast=` | `0` | `1` and `2` enable the per-CPU stat routing memo and negative-lookup shortcuts |
+| `vfs.fast=` | `0` | `1` and `2` enable the per-CPU stat and open routing memos and negative-lookup shortcuts |
 
 ## Limitations and open work
 

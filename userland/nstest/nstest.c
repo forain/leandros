@@ -657,6 +657,57 @@ static int ub_listing(void) {
 }
 PCASE(proc_listing, ub_listing)
 
+/* /proc/1 of a new pid namespace and of the outer one are two directories: neither is served as the other, and what
+ * one side opened stays the process it is while the other side looks at its own. */
+static int g_dir1, g_comm1;
+static char g_text1[64];
+static ino_t g_ino1;
+static int same_outer1(void)
+{
+    char b[64] = {0};
+    struct stat sb;
+    if (pread(g_comm1, b, sizeof b - 1, 0) <= 0 || strcmp(b, g_text1)) { printf("proc_dirs: outer comm now '%s'\n", b); return 0; }
+    return fstat(g_dir1, &sb) == 0 && sb.st_ino == g_ino1;
+}
+static int ib_dirs(void)
+{
+    char b[64];
+    struct stat sb;
+    if (prctl(PR_SET_NAME, "nsinner1") != 0) return 1;
+    for (int i = 0; i < 50; i++) {
+        if (slurp("/proc/1/comm", b, sizeof b) <= 0) return 2;
+        if (strcmp(b, "nsinner1\n")) { printf("proc_dirs: inner comm '%s'\n", b); return 3; }
+        if (stat("/proc/1", &sb) != 0 || sb.st_ino == g_ino1) return 4;
+        /* the listing reports the number stat reports */
+        DIR *d = opendir("/proc");
+        struct dirent *e;
+        int seen = 0;
+        while (d && (e = readdir(d))) if (!strcmp(e->d_name, "1")) seen = e->d_ino == sb.st_ino ? 1 : -1;
+        if (d) closedir(d);
+        if (seen != 1) return 5;
+        if (!same_outer1()) return 6;
+    }
+    int fd = open("/proc/1/task", O_RDONLY | O_DIRECTORY);
+    if (fd < 0 || fstatat(fd, "1", &sb, 0) != 0) return 7;
+    close(fd);
+    return 0;
+}
+static int ub_dirs(void)
+{
+    struct stat sb;
+    CHECK((g_dir1 = open("/proc/1", O_RDONLY | O_DIRECTORY)) >= 0 && fstat(g_dir1, &sb) == 0);
+    g_ino1 = sb.st_ino;
+    CHECK((g_comm1 = open("/proc/1/comm", O_RDONLY)) >= 0 && pread(g_comm1, g_text1, sizeof g_text1 - 1, 0) > 0);
+    CHECK(strcmp(g_text1, "nsinner1\n") != 0);
+    CHECK(in_init(ib_dirs) == 0);
+    char b[64];
+    CHECK(slurp("/proc/1/comm", b, sizeof b) > 0 && strcmp(b, g_text1) == 0);
+    CHECK(same_outer1());
+    close(g_dir1); close(g_comm1);
+    return 0;
+}
+PCASE(proc_dirs_per_pidns, ub_dirs)
+
 /* Outside reader sees host pid + 1, and three levels when nested. */
 static int ub_status_views(void)
 {
@@ -3785,7 +3836,7 @@ static int run_userns_cases(void)
         { "zap_leaderless", t_zap_leaderless }, { "zap_forkrace", t_zap_forkrace }, { "kill_minus1_scoped", t_kill_minus1_scoped },
         { "sid_pgid", t_sid_pgid }, { "byid_calls", t_byid_calls }, { "peercred", t_peercred },
         { "proc_self_tgid", t_proc_self_tgid }, { "proc_self_init", t_proc_self_init },
-        { "proc_listing", t_proc_listing }, { "status_views", t_status_views },
+        { "proc_listing", t_proc_listing }, { "proc_dirs_per_pidns", t_proc_dirs_per_pidns }, { "status_views", t_status_views },
         { "ff_seq_identity", t_ff_seq_identity }, { "ff_seq_nsroot", t_ff_seq_nsroot }, { "ns_links", t_ns_links }, { "void_root_link", t_void_root_link },
         { "setid_guard", t_setid_guard }, { "root_einval", t_root_einval }, { "id_translate", t_id_translate },
         { "procsysnet_defaults", t_procsysnet_defaults }, { "procsysnet_ifdirs", t_procsysnet_ifdirs }, { "ip_forward_fanout", t_ip_forward_fanout }, { "ifdir_isolated", t_ifdir_isolated }, { "procsysnet_netns_isolated", t_procsysnet_netns_isolated }, { "procsysnet_root_write", t_procsysnet_root_write }, { "procsysnet_unpriv_denied", t_procsysnet_unpriv_denied }, { "procsys_user_open_gate", t_procsys_user_open_gate }, { "procsysnet_port_start", t_procsysnet_port_start }, { "procsysnet_ping_range", t_procsysnet_ping_range }, { "netns_sendfam", t_netns_sendfam }, { "netns_sees_only_lo", t_netns_sees_only_lo }, { "netns_lo_up_ack", t_netns_lo_up_ack }, { "netns_siocsifflags_lo", t_netns_siocsifflags_lo }, { "netns_siocsifflags_lo_userns", t_netns_siocsifflags_lo_userns }, { "netns_ipcns", t_netns_ipcns }, { "netns_isolate_reverse", t_netns_isolate_reverse },

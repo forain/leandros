@@ -5355,7 +5355,7 @@ static void sysfspoll_suite(void) {
     close(ep); close(fd);
 }
 
-/* /sys/module/<m>/parameters/<p>: built-in `module.sig_enforce` plus every `module.param=value` of the kernel command line, read-only. */
+/* /sys/module/<m>/parameters/<p>: built-in `module.sig_enforce` plus every `module.param=value` of the kernel command line, read-only, and one that can be written. */
 static void sysfsmodparam_suite(void) {
     char b[256], path[320];
     int fd = open("/sys/module/module/parameters/sig_enforce", O_RDONLY), n = 0, ok = 1, seen = 0, found = 0;
@@ -5388,6 +5388,31 @@ static void sysfsmodparam_suite(void) {
     }
     report("sysfsmodparam_cmdline_params", ok);
     printf("sysfsmodparam: %d cmdline params checked\n", seen);
+    /* A parameter that can be changed: 0644, shows what is written, refuses what is no number in range, root only. The old value
+     * is put back. */
+    static const char W[] = "/sys/module/f2fs/parameters/mra";
+    char old[32] = "", now[32] = "";
+    fd = open(W, O_RDWR);
+    n = fd >= 0 ? read(fd, old, sizeof old - 1) : -1;
+    report("sysfsmodparam_writable", stat(W, &st) == 0 && (st.st_mode & 0777) == 0644 && n > 1);
+    if (fd < 0 || n <= 1) { if (fd >= 0) close(fd); return; }
+    int up = write(fd, "0\n", 2) < 0 && errno == EINVAL, junk = write(fd, "4x", 2) < 0 && errno == EINVAL, big = write(fd, "99999999999\n", 12) < 0 && errno == EINVAL;
+    report("sysfsmodparam_bad_value", up && junk && big);
+    const char *want = strcmp(old, "4\n") ? "4\n" : "3\n";
+    int w = write(fd, want, 2) == 2, rfd = open(W, O_RDONLY);
+    if (rfd < 0 || read(rfd, now, sizeof now - 1) < 0) w = 0;
+    if (rfd >= 0) close(rfd);
+    report("sysfsmodparam_set", w && !strcmp(now, want));
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(2);
+        _exit(open(W, O_WRONLY) < 0 && errno == EACCES ? 0 : 3);
+    }
+    int cs = -1; waitpid(c, &cs, 0);
+    report("sysfsmodparam_user_refused", cs == 0);
+    w = write(fd, old, strlen(old)) == (ssize_t)strlen(old);
+    close(fd);
+    report("sysfsmodparam_restore", w);
 }
 
 static void sysfshotplug_suite(void) {

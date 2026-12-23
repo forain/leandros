@@ -94,6 +94,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/auxv.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -490,6 +491,188 @@ static void lstat_magic(void) {
 
 /* /proc/self and /proc/thread-self are symlinks (lstat: S_IFLNK 0777, size =
  * strlen(target)); every following call lands on the /proc/<tgid> directory. */
+/* Every name listed below /proc/sys/<dir> can be looked up, with the number and type the listing gave; `want` (space separated)
+ * must be among them. Files that can be read are read (root may be refused by the mode: drop_caches). Returns the entry count. */
+static int sysctl_dir_ok(const char *n, const char *dir, const char *want) {
+    char p[400], names[4096] = " ";
+    snprintf(p, sizeof p, "/proc/sys/%s", dir);
+    struct stat ds, st;
+    if (lstat(p, &ds) || !S_ISDIR(ds.st_mode) || (ds.st_mode & 0222)) { fail(n, "%s: %s mode %o (want a directory nobody may write)", p, strerror(errno), ds.st_mode); return -1; }
+    DIR *d = opendir(p);
+    if (!d) { fail(n, "opendir %s: %s", p, strerror(errno)); return -1; }
+    int k = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        k++;
+        size_t l = strlen(names);
+        snprintf(names + l, sizeof names - l, "%s ", e->d_name);
+        snprintf(p, sizeof p, "/proc/sys/%s/%s", dir, e->d_name);
+        if (lstat(p, &st)) { fail(n, "%s is listed but lstat says %s", p, strerror(errno)); closedir(d); return -1; }
+        if (st.st_ino != e->d_ino || st.st_dev != ds.st_dev || e->d_type != (S_ISDIR(st.st_mode) ? DT_DIR : DT_REG)) {
+            fail(n, "%s: d_ino %llu st_ino %llu d_type %d mode %o", p, (unsigned long long)e->d_ino, (unsigned long long)st.st_ino, e->d_type, st.st_mode);
+            closedir(d); return -1;
+        }
+        if (S_ISREG(st.st_mode) && (st.st_mode & 0444)) {
+            char b[512];
+            int fd = open(p, O_RDONLY);
+            if (fd < 0 || read(fd, b, sizeof b) <= 0) { fail(n, "read %s: %s", p, strerror(errno)); if (fd >= 0) close(fd); closedir(d); return -1; }
+            close(fd);
+        }
+    }
+    closedir(d);
+    char w[64];
+    while (sscanf(want, "%63s", w) == 1) {
+        char pat[70];
+        snprintf(pat, sizeof pat, " %s ", w);
+        if (!strstr(names, pat)) { fail(n, "/proc/sys/%s does not list %s:%s", dir, w, names); return -1; }
+        want = strstr(want, w) + strlen(w);
+    }
+    return k;
+}
+
+/* The directories below /proc/sys list what is there. */
+static void proc_sys_tree(void) {
+    const char *n = "proc_sys_tree";
+    static const char *const t[][2] = {
+        { "fs/inotify", "max_queued_events max_user_instances max_user_watches" },
+        { "kernel/random", "boot_id uuid" },
+        { "user", "max_user_namespaces max_net_namespaces" },
+        { "net/ipv4/conf", "all default lo" },
+        { "net/ipv4/conf/lo", "forwarding rp_filter arp_notify" },
+    };
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) if (sysctl_dir_ok(n, t[i][0], t[i][1]) < 0) return;
+    /* These hold files a reader may be refused (or that differ by kernel): only the names. */
+    static const char *const f[] = { "fs/inotify", "fs/nr_open", "fs/file-max", "kernel/pid_max", "kernel/hostname", "kernel/random", "vm/drop_caches", "vm/max_map_count", "net/ipv4" };
+    for (unsigned i = 0; i < sizeof f / sizeof *f; i++) {
+        char p[100]; int hit = 0;
+        snprintf(p, sizeof p, "/proc/sys/%s", f[i]);
+        char *sl = strrchr(p, '/'); *sl = 0;
+        DIR *d = opendir(p);
+        struct dirent *e;
+        while (d && (e = readdir(d))) if (!strcmp(e->d_name, sl + 1)) hit++;
+        if (d) closedir(d);
+        if (hit != 1) { fail(n, "%s lists %s %d times", p, sl + 1, hit); return; }
+    }
+    struct stat st;
+    if (stat("/proc/sys/kernel/no_such_sysctl", &st) == 0 || errno != ENOENT) { fail(n, "a name that does not exist: %s", strerror(errno)); return; }
+    /* A read-only sysctl cannot be opened for writing, not even by root. */
+    int fd = open("/proc/sys/kernel/osrelease", O_WRONLY);
+    if (fd >= 0 || errno != EACCES) { fail(n, "write open of kernel/osrelease: fd %d %s (want EACCES)", fd, strerror(errno)); if (fd >= 0) close(fd); return; }
+    /* The hostname is the one of the reader's UTS namespace. */
+    char h[70] = "", g[70] = "";
+    fd = open("/proc/sys/kernel/hostname", O_RDONLY);
+    ssize_t r = fd >= 0 ? read(fd, h, sizeof h - 1) : -1;
+    if (fd >= 0) close(fd);
+    gethostname(g, sizeof g - 2);
+    strcat(g, "\n");
+    if (r <= 0 || strcmp(h, g)) { fail(n, "kernel/hostname '%s' gethostname '%s'", h, g); return; }
+    pass(n);
+}
+
+/* conf/ has a directory per link of the reader's network namespace, and only of that one: a name seen a moment ago in another
+ * namespace is gone (ENOENT). */
+static void proc_sys_conf_netns(void) {
+    const char *n = "proc_sys_conf_netns";
+    char link[64] = "", p[200];
+    DIR *d = opendir("/proc/sys/net/ipv4/conf");
+    if (!d) { fail(n, "opendir: %s", strerror(errno)); return; }
+    struct dirent *e;
+    while ((e = readdir(d))) if (e->d_name[0] != '.' && strcmp(e->d_name, "all") && strcmp(e->d_name, "default") && strcmp(e->d_name, "lo")) snprintf(link, sizeof link, "%s", e->d_name);
+    closedir(d);
+    if (!link[0]) { skip(n, "(no network link but lo)"); return; }
+    snprintf(p, sizeof p, "net/ipv4/conf/%s", link);
+    if (sysctl_dir_ok(n, p, "forwarding rp_filter") < 0) return;
+    snprintf(p, sizeof p, "/proc/sys/net/ipv4/conf/%s/forwarding", link);
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        struct stat st;
+        if (stat(p, &st)) _exit(10);
+        if (unshare(CLONE_NEWNET) && unshare(CLONE_NEWUSER | CLONE_NEWNET)) _exit(77);
+        if (stat(p, &st) == 0) _exit(11);
+        if (errno != ENOENT) _exit(12);
+        if (open(p, O_RDONLY) >= 0) _exit(13);
+        d = opendir("/proc/sys/net/ipv4/conf");
+        int lo = 0, other = 0;
+        while (d && (e = readdir(d))) { if (!strcmp(e->d_name, "lo")) lo++; if (!strcmp(e->d_name, link)) other++; }
+        _exit(lo == 1 && !other ? 0 : 14);
+    }
+    int s = -1;
+    waitpid(c, &s, 0);
+    if (WIFEXITED(s) && WEXITSTATUS(s) == 77) { skip(n, "(no new network namespace)"); return; }
+    if (s) { fail(n, "child status %x (link %s)", s, link); return; }
+    pass(n);
+}
+
+/* An open sysctl belongs to the network namespace of whoever opened it: a task of another namespace that has the descriptor reads
+ * that value, a write from there needs the right over that namespace, and the lookups of the other namespace do not end it. */
+static void proc_sys_fd_netns(void) {
+    const char *n = "proc_sys_fd_netns";
+    char link[64] = "", p[2][200], was[2][16];
+    int fd[2] = { -1, -1 };
+    DIR *d = opendir("/proc/sys/net/ipv4/conf");
+    struct dirent *e;
+    while (d && (e = readdir(d))) if (e->d_name[0] != '.' && strcmp(e->d_name, "all") && strcmp(e->d_name, "default") && strcmp(e->d_name, "lo")) snprintf(link, sizeof link, "%s", e->d_name);
+    if (d) closedir(d);
+    /* One file every namespace has, and one that only this one has. */
+    snprintf(p[0], sizeof p[0], "/proc/sys/net/ipv4/ping_group_range");
+    snprintf(p[1], sizeof p[1], "/proc/sys/net/ipv4/conf/%s/rp_filter", link);
+    int k = link[0] ? 2 : 1;
+    for (int i = 0; i < k; i++) {
+        memset(was[i], 0, sizeof was[i]);
+        fd[i] = open(p[i], O_RDONLY);
+        if (fd[i] < 0 || pread(fd[i], was[i], sizeof was[i] - 1, 0) <= 0) { fail(n, "%s: %s", p[i], strerror(errno)); return; }
+    }
+    int go[2], done[2];
+    if (pipe(go) || pipe(done)) { fail(n, "pipe"); return; }
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        char b[16], x;
+        if (unshare(CLONE_NEWNET) && unshare(CLONE_NEWUSER | CLONE_NEWNET)) _exit(77);
+        for (int i = 0; i < k; i++) {
+            struct stat st;
+            memset(b, 0, sizeof b);
+            if (fstat(fd[i], &st)) _exit(20 + i);
+            if (pread(fd[i], b, sizeof b - 1, 0) <= 0) _exit(30 + i);
+            if (strcmp(b, was[i])) _exit(40 + i);
+        }
+        /* A new namespace starts with "1 0" there: the path is this namespace's file. */
+        int f = open(p[0], O_RDONLY);
+        memset(b, 0, sizeof b);
+        if (f < 0 || pread(f, b, sizeof b - 1, 0) <= 0) _exit(50);
+        if (strcmp(b, "1\t0\n")) _exit(51);
+        close(f);
+        /* Many new names below /proc: whatever tidies up there now runs in this namespace. */
+        for (int i = 0; i < 300; i++) {
+            pid_t g = fork();
+            if (g == 0) { char q[64]; struct stat st; snprintf(q, sizeof q, "/proc/%d/stat", (int)getpid()); int h = open(q, O_RDONLY); (void)stat(q, &st); _exit(h < 0); }
+            if (g < 0) _exit(60);
+            waitpid(g, NULL, 0);
+        }
+        if (write(done[1], "x", 1) != 1 || read(go[0], &x, 1) != 1) _exit(61);
+        _exit(0);
+    }
+    char x; int s = -1, bad = 0;
+    close(done[1]);
+    if (read(done[0], &x, 1) == 1) {
+        for (int i = 0; i < k && !bad; i++) {
+            char b[16] = "";
+            if (pread(fd[i], b, sizeof b - 1, 0) <= 0) { fail(n, "%s read again: %s", p[i], strerror(errno)); bad = 1; }
+            else if (strcmp(b, was[i])) { fail(n, "%s was '%s' is '%s'", p[i], was[i], b); bad = 1; }
+        }
+    }
+    (void)!write(go[1], "x", 1);
+    waitpid(c, &s, 0);
+    close(go[0]); close(go[1]); close(done[0]);
+    for (int i = 0; i < k; i++) close(fd[i]);
+    if (bad) return;
+    if (WIFEXITED(s) && WEXITSTATUS(s) == 77) { skip(n, "(no new network namespace)"); return; }
+    if (s) { fail(n, "child status %x (link '%s')", s, link); return; }
+    pass(n);
+}
+
 /* readdir("/proc") d_ino agrees with stat() for the process directories, the dirs that are not synth-served and the
  * synth-served files; the listing has "self" and the caller's pid exactly once. */
 static void proc_root_dirino(void) {
@@ -553,6 +736,12 @@ static void proc_self_link(void) {
             if (rr < 0) { fail(n, "readlinkat(fd,\"\") %s: %s", l, strerror(errno)); close(fd); return; }
             rb[rr] = 0;
             if (strcmp(rb, wants[i])) { fail(n, "readlinkat(fd,\"\") %s = %s want %s", l, rb, wants[i]); close(fd); return; }
+            char lp[40];
+            snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
+            rr = readlink(lp, rb, sizeof rb - 1);
+            if (rr < 0) { fail(n, "readlink %s of %s: %s", lp, l, strerror(errno)); close(fd); return; }
+            rb[rr] = 0;
+            if (strcmp(rb, l)) { fail(n, "readlink %s = %s want %s", lp, rb, l); close(fd); return; }
             if (fstatat(fd, "", &fs, AT_EMPTY_PATH) != 0 || !S_ISLNK(fs.st_mode)) { fail(n, "fstatat(fd,\"\",AT_EMPTY_PATH) not a link"); close(fd); return; }
         }
         close(fd);
@@ -1849,6 +2038,49 @@ static void dead_pid(void) {
     pass(n);
 }
 
+/* A pid that did not exist when /proc/<pid> was opened exists as soon as a process gets it: the miss is not remembered. */
+static void pid_miss_then_live(void) {
+    const char *n = "pid_miss_then_live";
+    char p[64];
+    pid_t c = fork();
+    if (c == 0) _exit(0);
+    if (c < 0 || waitpid(c, NULL, 0) != c) { fail(n, "fork: %s", strerror(errno)); return; }
+    int tried = 0;
+    for (int round = 0; round < 20; round++) {
+        enum { AHEAD = 6 };
+        char missed[AHEAD + 1] = {0};
+        for (int i = 1; i <= AHEAD; i++) {
+            snprintf(p, sizeof p, "/proc/%d", (int)c + i);
+            int f = open(p, O_RDONLY | O_DIRECTORY);
+            if (f >= 0) close(f); else if (errno == ENOENT) missed[i] = 1;
+            snprintf(p, sizeof p, "/proc/%d/status", (int)c + i);
+            f = open(p, O_RDONLY);
+            if (f >= 0) { close(f); missed[i] = 0; }
+        }
+        pid_t base = c;
+        fflush(stdout);
+        c = fork();
+        if (c == 0) { pause(); _exit(0); }
+        if (c < 0) { fail(n, "fork: %s", strerror(errno)); return; }
+        int d = (int)c - (int)base, bad = 0;
+        if (d >= 1 && d <= AHEAD && missed[d]) {
+            tried++;
+            static const char *const f[] = { "", "/status", "/task", "/comm" };
+            for (unsigned i = 0; i < 4 && !bad; i++) {
+                snprintf(p, sizeof p, "/proc/%d%s", (int)c, f[i]);
+                int fd = open(p, O_RDONLY);
+                if (fd < 0) { bad = errno; break; }
+                close(fd);
+            }
+        }
+        kill(c, SIGKILL);
+        waitpid(c, NULL, 0);
+        if (bad) { fail(n, "open %s of a new process: %s", p, strerror(bad)); return; }
+    }
+    if (!tried) { skip(n, "(no process got a pid that was looked up before)"); return; }
+    pass(n);
+}
+
 /* /proc/<pid>/task: lists every live thread, is a directory, exited threads vanish. */
 static void task_dir(void) {
     const char *n = "task_dir";
@@ -1869,6 +2101,25 @@ static void task_dir(void) {
     snprintf(p, sizeof p, "/proc/%d/task/%d/status", me, tid);
     snprintf(want, sizeof want, "Pid:\t%d", tid);
     if (pt_slurp(p, s, sizeof s) <= 0 || !strstr(s, want)) { fail(n, "task/%d/status has no '%s'", tid, want); goto out; }
+    /* Every file of a thread directory answers below /proc/self too, also with stat and by a relative open. */
+    static const char *tf[] = { "stat", "status", "statm", "comm", "maps", "smaps", "smaps_rollup", "environ", "limits", "cgroup",
+        "mountinfo", "mounts", "wchan", "cmdline" };
+    for (unsigned i = 0; i < sizeof tf / sizeof *tf; i++) {
+        snprintf(p, sizeof p, "/proc/self/task/%d/%s", tid, tf[i]);
+        if (stat(p, &st) || !S_ISREG(st.st_mode)) { fail(n, "stat %s: %s", p, strerror(errno)); goto out; }
+        int f = open(p, O_RDONLY);
+        if (f < 0) { fail(n, "open %s: %s", p, strerror(errno)); goto out; }
+        ssize_t r = read(f, s, sizeof s - 1);
+        close(f);
+        if (r < 0) { fail(n, "read %s: %s", p, strerror(errno)); goto out; }
+        if (i == 1) { s[r] = 0; if (!strstr(s, want)) { fail(n, "%s has no '%s'", p, want); goto out; } }
+    }
+    snprintf(p, sizeof p, "/proc/self/task/%d", tid);
+    int td = open(p, O_RDONLY | O_DIRECTORY), rf = td >= 0 ? openat(td, "stat", O_RDONLY) : -1;
+    if (rf < 0) { fail(n, "openat(%s, stat): %s", p, strerror(errno)); if (td >= 0) close(td); goto out; }
+    close(rf); close(td);
+    snprintf(p, sizeof p, "/proc/self/task/%d/no_such_file", tid);
+    if (stat(p, &st) == 0 || errno != ENOENT) { fail(n, "stat %s: %s (want ENOENT)", p, strerror(errno)); goto out; }
     td_stop = 1;
     pthread_join(th, NULL);
     snprintf(p, sizeof p, "/proc/self/task/%d", tid);
@@ -1928,6 +2179,29 @@ reap:
 }
 
 /* An unlinked-but-open file: fd link ends in " (deleted)", stat through the link still reaches the inode. */
+/* /proc/self/fd/N of an open directory names it, for the generated filesystems too: bwrap opens a bind source O_PATH and mounts
+ * /proc/self/fd/N, and flatpak binds /sys/block into every sandbox. */
+static void fd_link_dirs(void) {
+    const char *n = "fd_link_dirs";
+    static const char *const d[] = { "/sys", "/sys/block", "/sys/class", "/sys/class/net", "/sys/devices/system/cpu", "/proc/sys", "/proc/sys/kernel", "/dev" };
+    for (unsigned i = 0; i < sizeof d / sizeof *d; i++) for (int k = 0; k < 2; k++) {
+        int fd = open(d[i], (k ? O_PATH : O_RDONLY) | O_DIRECTORY);
+        if (fd < 0) { fail(n, "open %s: %s", d[i], strerror(errno)); return; }
+        char lp[40], l[256];
+        snprintf(lp, sizeof lp, "/proc/self/fd/%d", fd);
+        ssize_t r = readlink(lp, l, sizeof l - 1);
+        int e = errno;
+        struct stat a, b;
+        int ok = fstat(fd, &a) == 0 && stat(lp, &b) == 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev;
+        close(fd);
+        if (r < 0) { fail(n, "readlink of %s: %s", d[i], strerror(e)); return; }
+        l[r] = 0;
+        if (strcmp(l, d[i])) { fail(n, "link '%s' want '%s'", l, d[i]); return; }
+        if (!ok) { fail(n, "%s: stat through the link differs from fstat", d[i]); return; }
+    }
+    pass(n);
+}
+
 static void deleted_fd(const char *dir) {
     char nm[64];
     snprintf(nm, sizeof nm, "deleted_fd[%s]", dir);
@@ -2141,6 +2415,18 @@ static void proc_write_files(void) {
     }
     int st = 0; waitpid(p, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st)) { printf("  comm, oom_score_adj: child st=%#x\n", st); bad++; }
+    /* the file is about that process: once it is gone a write fails, whoever has the number now */
+    int g[2]; char gp[48];
+    if (pipe(g) == 0) {
+        p = fork();
+        if (p == 0) { char x; close(g[1]); read(g[0], &x, 1); _exit(0); }
+        snprintf(gp, sizeof gp, "/proc/%d/oom_score_adj", p);
+        int o = open(gp, O_WRONLY);
+        close(g[0]); close(g[1]); waitpid(p, &st, 0);
+        errno = 0;
+        if (o < 0 || write(o, "100", 3) != -1 || errno != ESRCH) { printf("  oom_score_adj of a process that is gone: %s (want ESRCH)\n", strerror(errno)); bad++; }
+        if (o >= 0) close(o);
+    }
     /* without the right */
     p = fork();
     if (p == 0) {
@@ -2153,7 +2439,7 @@ static void proc_write_files(void) {
             if (open(path, O_WRONLY) >= 0 || errno != EACCES) { printf("  %s: open as uid 1000: %s\n", path, strerror(errno)); e++; }
             if (f[i].own || fds[i] < 0) continue;
             errno = 0;
-            if (write(fds[i], "0", 1) != -1 || (errno != EPERM && errno != EACCES)) { printf("  %s: write as uid 1000: %s\n", path, strerror(errno)); e++; }
+            if (write(fds[i], "0", 1) != -1 || (errno != EPERM && (errno != EACCES || !strncmp(path, "/proc/sys/", 10)))) { printf("  %s: write as uid 1000: %s\n", path, strerror(errno)); e++; }
             snprintf(lp, sizeof lp, "/proc/self/fd/%d", fds[i]);
             if (open(lp, O_WRONLY) >= 0) { printf("  %s: opened again as uid 1000\n", path); e++; }
         }
@@ -2164,6 +2450,63 @@ static void proc_write_files(void) {
     if (!WIFEXITED(st) || WEXITSTATUS(st)) { printf("  uid 1000: child st=%#x\n", st); bad++; }
     for (int i = 0; i < N; i++) if (fds[i] >= 0) close(fds[i]);
     if (bad) fail(n, "%d wrong", bad); else pass(n);
+}
+
+/* user, system and idle of the first line of /proc/stat, and btime */
+static int stat_times(unsigned long long v[4]) {
+    static char b[16384];
+    unsigned long long nice;
+    if (pt_slurp("/proc/stat", b, sizeof b) <= 0 || sscanf(b, "cpu %llu %llu %llu %llu", &v[0], &nice, &v[1], &v[2]) != 4) return -1;
+    char *t = strstr(b, "\nbtime ");
+    return t && sscanf(t, "\nbtime %llu", &v[3]) == 1 ? 0 : -1;
+}
+static void spin_ms(int ms, int sys) {
+    struct timespec a, t;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    volatile unsigned x = 0;
+    char z[4096];
+    int fd = open("/dev/zero", O_RDONLY);
+    do {
+        for (int i = 0; i < 2000; i++) { if (sys) { if (read(fd, z, sizeof z) < 0) break; } else for (int k = 0; k < 500; k++) x += k; }
+        clock_gettime(CLOCK_MONOTONIC, &t);
+    } while ((t.tv_sec - a.tv_sec) * 1000 + (t.tv_nsec - a.tv_nsec) / 1000000 < ms);
+    if (fd >= 0) close(fd);
+}
+/* /proc/stat tells system calls from computing, and when the machine was started. */
+static void stat_split(void) {
+    const char *n = "stat_split";
+    unsigned long long a[4], b[4], c[4];
+    struct timespec up;
+    if (stat_times(a)) { fail(n, "no cpu or btime line"); return; }
+    clock_gettime(CLOCK_BOOTTIME, &up);
+    long long want = (long long)time(NULL) - up.tv_sec, off = (long long)a[3] - want;
+    if (off < -2 || off > 2) { fail(n, "btime %llu, now - uptime is %lld", a[3], want); return; }
+    spin_ms(1000, 1);
+    if (stat_times(b)) { fail(n, "second read"); return; }
+    spin_ms(1000, 0);
+    if (stat_times(c)) { fail(n, "third read"); return; }
+    printf("  reading /dev/zero 1 s: user +%llu system +%llu; computing 1 s: user +%llu system +%llu\n", b[0] - a[0], b[1] - a[1], c[0] - b[0], c[1] - b[1]);
+    if (b[0] < a[0] || b[1] < a[1] || c[0] < b[0] || c[1] < b[1]) { fail(n, "a figure went back"); return; }
+    /* 100 jiffies each; other tasks only add to them */
+    if (b[1] - a[1] < 40 || c[0] - b[0] < 60) { fail(n, "system +%llu while reading (want 40), user +%llu while computing (want 60)", b[1] - a[1], c[0] - b[0]); return; }
+    pass(n);
+}
+/* The vDSO and its data page have their Linux names and rights in maps. */
+static void maps_vdso(void) {
+    const char *n = "maps_vdso";
+    unsigned long at = getauxval(33); /* AT_SYSINFO_EHDR */
+    if (!at) { skip(n, "no vDSO"); return; }
+    FILE *f = fopen("/proc/self/maps", "r");
+    char l[512]; int vdso = 0, vvar = 0;
+    while (f && fgets(l, sizeof l, f)) {
+        unsigned long s, e; char pr[8] = "";
+        if (sscanf(l, "%lx-%lx %7s", &s, &e, pr) != 3) continue;
+        if (strstr(l, "[vdso]")) { vdso += s <= at && at < e && !strcmp(pr, "r-xp") ? 1 : 100; }
+        if (strstr(l, "[vvar]")) { vvar += !strcmp(pr, "r--p") ? 1 : 100; }
+    }
+    if (f) fclose(f);
+    if (vdso != 1 || vvar != 1) { fail(n, "[vdso] %d [vvar] %d (want 1 and 1)", vdso, vvar); return; }
+    pass(n);
 }
 
 static void maps_other_uid(void) {
@@ -2178,6 +2521,37 @@ static void maps_other_uid(void) {
         if (fd >= 0 || errno != EACCES) _exit(12);
         fd = open("/proc/1/smaps", O_RDONLY);
         if (fd >= 0 || errno != EACCES) _exit(13);
+        _exit(0);
+    }
+    int st = 0; waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fail(n, "child st=%#x", st); return; }
+    pass(n);
+}
+
+/* The kernel's own diagnostic files are for the administrator: 0400, EACCES for others; module addresses read 0. */
+static void diag_files_root_only(void) {
+    const char *n = "diag_files_root_only";
+    static const char *f[] = { "sysstat", "kmemstat", "kobjcount", "wakestat", "epollstat", "pollfds", "rqhold", "lockstat", "lockdep", "kstackstat", "vtstat", "vtgrid" };
+    char p[64]; struct stat sb;
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    for (unsigned i = 0; i < sizeof f / sizeof *f; i++) {
+        snprintf(p, sizeof p, "/proc/%s", f[i]);
+        int fd = open(p, O_RDONLY);
+        if (fd < 0) { fail(n, "root open %s: %s", p, strerror(errno)); return; }
+        close(fd);
+        if (stat(p, &sb) || (sb.st_mode & 07777) != 0400) { fail(n, "%s mode %o", p, (unsigned)sb.st_mode); return; }
+    }
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(1000) || setuid(1000)) _exit(1);
+        for (unsigned i = 0; i < sizeof f / sizeof *f; i++) {
+            snprintf(p, sizeof p, "/proc/%s", f[i]);
+            if (open(p, O_RDONLY) >= 0 || errno != EACCES) _exit(10 + (int)i);
+        }
+        FILE *m = fopen("/proc/modules", "r");
+        char l[256];
+        if (!m) _exit(2);
+        while (fgets(l, sizeof l, m)) { char *a = strstr(l, " 0x"); if (a && strspn(a + 3, "0") != strcspn(a + 3, "\n")) _exit(3); }
         _exit(0);
     }
     int st = 0; waitpid(c, &st, 0);
@@ -2733,6 +3107,9 @@ int main(int argc, char **argv) {
     lstat_magic();
     proc_self_link();
     proc_root_dirino();
+    proc_sys_tree();
+    proc_sys_conf_netns();
+    proc_sys_fd_netns();
     exec_proc_self_exe();
     for (int i = 0; i < ndirs; i++) { fd_rename_follow(dirs[i]); fd_deleted(dirs[i]); }
 
@@ -2758,7 +3135,9 @@ int main(int argc, char **argv) {
 
     task_dir();
     dead_pid();
+    pid_miss_then_live();
     zombie();
+    fd_link_dirs();
     for (int i = 0; i < ndirs; i++) deleted_fd(dirs[i]);
     for (int i = 0; i < ndirs; i++) fd_reopen_romount(dirs[i]);
     proc_stable_ino();
@@ -2766,7 +3145,10 @@ int main(int argc, char **argv) {
     environ_fdpass();
     proc_write_files();
     maps_other_uid();
+    stat_split();
+    maps_vdso();
     syscall_wchan_gate();
+    diag_files_root_only();
     mountinfo_dead_ns();
     mountinfo_unrelated_ns();
     environ_after_exec();

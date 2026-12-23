@@ -1759,12 +1759,12 @@ pub fn personality(want: u32) -> u32 {
 pub fn oom_score_adj_of(pid: Pid) -> Option<i32> { RUN_QUEUE.lock().find_pid(pid).map(|t| t.oom_score_adj) }
 
 /// Write /proc/<pid>/oom_score_adj on every thread of `pid`'s group. Lowering
-/// the value needs CAP_SYS_RESOURCE (Linux oom_score_adj_min rule).
-pub fn set_oom_score_adj(caller: Pid, pid: Pid, v: i32) -> isize {
+/// the value needs CAP_SYS_RESOURCE (Linux oom_score_adj_min rule). ESRCH when `pid` is not the task that started at `start` any more.
+pub fn set_oom_score_adj(caller: Pid, pid: Pid, start: u64, v: i32) -> isize {
     if !(-1000..=1000).contains(&v) { return -22; }
     let cap = RUN_QUEUE.lock().find_pid(caller).map_or(false, |t| t.userns.id() == 0 && t.caps[0] >> 24 & 1 != 0); // CAP_SYS_RESOURCE in the initial userns (Linux capable())
     let mut rq = RUN_QUEUE.lock();
-    let tgid = match rq.find_pid(pid) { Some(t) => { if v < t.oom_score_adj && !cap { return -13; } t.tgid } None => return -3 };
+    let tgid = match rq.find_pid(pid).filter(|t| t.start_ns == start) { Some(t) => { if v < t.oom_score_adj && !cap { return -13; } t.tgid } None => return -3 };
     for i in rq.live_slots() {
         if let Some(t) = rq.get_mut(i) { if t.tgid == tgid { t.oom_score_adj = v; } }
     }
@@ -9122,6 +9122,7 @@ fn scheduler_run_loop() -> ! {
             let cur_sc = CUR_SYSCALL[id].swap(NO_SYSCALL, Ordering::Relaxed);
             let (sys, nr, acc, t0) = sysacct::on_switch_back(id, cur_sc, out_ns);
             slot::account(idx, run_ns, sys, nr, acc, t0);
+            CPU_SYS_NS[id].fetch_add(if page_table == 0 { run_ns } else { sys.min(run_ns) }, Ordering::Relaxed);
             {
                 // ru_nvcsw / ru_nivcsw (Linux: a switch-out still runnable,
                 // sched_yield included, is involuntary).
@@ -9450,13 +9451,16 @@ fn scheduler_run_loop() -> ! {
             }
             // x86_64: HLT by default, POLL/MWAIT by knob (arch cpuidle);
             // aarch64: wfi. Entered and left with IRQs masked.
+            let idle_acc = &CPU_IDLE_NS[id.min(MAX_CPUS - 1)];
+            let before = idle_acc.load(Ordering::Relaxed);
+            idle_acc.store(NAPPING | (before.wrapping_sub(t_idle) & !NAPPING), Ordering::Relaxed);
             unsafe { arch_cpu_idle(id); }
             // Woken from idle (any interrupt): cheap dead-local-tick check (one
             // rdtsc on the live path, see timer::check_alive).
             #[cfg(target_arch = "x86_64")]
             unsafe { arch_timer_check_alive(); }
             let idle_ns = unsafe { arch_monotonic_ns() }.saturating_sub(t_idle);
-            CPU_IDLE_NS[id.min(MAX_CPUS - 1)].fetch_add(idle_ns, Ordering::Relaxed);
+            idle_acc.store(before + idle_ns, Ordering::Relaxed);
             if idlestat::enabled() {
                 idlestat::on_idle(id, idle_ns);
             }
@@ -9464,12 +9468,33 @@ fn scheduler_run_loop() -> ! {
     }
 }
 
-/// Nanoseconds each CPU has spent parked in the idle instruction (hlt/wfi).
+/// Nanoseconds each CPU has spent parked in the idle instruction (hlt/wfi). Written by that CPU only. While it is parked: `NAPPING`
+/// and, modulo 2^63, that sum minus the time the nap began, so that one load tells a reader the sum with the running nap in it.
 static CPU_IDLE_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
-/// Cumulative idle nanoseconds of `cpu` (feeds /proc/stat and /proc/uptime).
+/// Nanoseconds each CPU ran system calls and tasks without a user address space. Written by that CPU at switch-back.
+static CPU_SYS_NS: [Pad<AtomicU64>; MAX_CPUS] = [const { Pad(AtomicU64::new(0)) }; MAX_CPUS];
+/// Cumulative kernel nanoseconds of `cpu` (/proc/stat); what runs there right now counts once it is switched out.
+pub fn cpu_sys_ns(cpu: usize) -> u64 { CPU_SYS_NS[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed) }
+
+const NAPPING: u64 = 1 << 63;
+
+/// Cumulative idle nanoseconds of `cpu` (feeds /proc/stat), a nap that is not over included.
 pub fn cpu_idle_ns(cpu: usize) -> u64 {
-    CPU_IDLE_NS[cpu.min(MAX_CPUS - 1)].load(Ordering::Relaxed)
+    let acc = &CPU_IDLE_NS[cpu.min(MAX_CPUS - 1)];
+    let mut v = acc.load(Ordering::Acquire);
+    let now = loop {
+        if v & NAPPING == 0 { return v; }
+        let now = monotonic_ns();
+        // The nap must still be on after the clock was read, or time after its end would count.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let w = acc.load(Ordering::Acquire);
+        if w == v { break now; }
+        v = w;
+    };
+    let sum = v.wrapping_add(now) & !NAPPING;
+    // More than there was time for: the first nap began after `now` by the clock of that CPU.
+    if sum > now { 0 } else { sum }
 }
 
 /// Run the registered fd/pipe/socket teardown for `pid`, if one is installed.
@@ -9958,6 +9983,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
          l.reply_port, l.wait_reported)
     };
     let rlimits = rq.get(lidx).unwrap().rlimits; // per process: lives on the leader
+    let start_ns = rq.get(lidx).unwrap().start_ns; // so does the start time: it is the same process (Linux de_thread)
     // The old leader never runs its own exit: the caller walks its robust
     // list (owner TID `tgid`) before the address space is replaced.
     robust::stash(tgid, tgid, core::mem::take(&mut rq.get_mut(lidx).unwrap().robust_list));
@@ -9979,6 +10005,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     {
         let me = rq.get_mut(me_idx).unwrap();
         me.rlimits = rlimits;
+        me.start_ns = start_ns;
         me.pid  = tgid;
         me.ppid = ppid; me.pgid = pgid; me.sid = sid;
         // The thread's exit_signal was 0: as the leader it reports with

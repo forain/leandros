@@ -33,8 +33,7 @@
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// User VA of the data page; the image follows it.
-pub const VVAR_VA: usize = 0x0000_7fff_fe00_0000;
-pub const VDSO_VA: usize = VVAR_VA + 0x1000;
+pub use mm::vmm::{VDSO_VA, VVAR_VA};
 /// Offset of the code within the image page. The asm below hard-codes
 /// `0x1000 + BLOB_OFF` as the distance back to the data page.
 const BLOB_OFF: usize = 0x400;
