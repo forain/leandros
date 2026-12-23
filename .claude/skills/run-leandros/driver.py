@@ -1387,7 +1387,7 @@ def _build_direct_cmd(arch):
             "qemu-system-x86_64",
             "-machine", "q35", "-smp", "4,sockets=1,cores=2,threads=2", "-cpu", "max", "-m", _guest_mem(), "-accel", "tcg",
             "-kernel", kernel,
-            "-append", "root=/dev/vda",
+            "-append", "root=/dev/vda leandros.vmimage=1",
             "-device", f"loader,file={initrd},addr=0x10000000,force-raw=on",
             "-drive", f"if=none,id=data0,format=raw,file={data0}",
             "-device", "virtio-blk-pci,drive=data0",

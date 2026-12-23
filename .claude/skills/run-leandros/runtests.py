@@ -470,6 +470,7 @@ SPLIT_PARTS = [
         (SSHP + "quick,options,forwarding,accounts_extra,sshdcfg --sections match,forward", 0.145),
         (SSHP + "sshdcfg --sections certs,matchhost,principals", 0.196),
         (SSHP + "sshdcfg --sections revoked,env,rehash", 0.133),
+        (SSHP + "sshdcfg --sections access", 0.1),
         (SSHP + "sshdcfg2,privsep_isolation,privsep_hooks,privsep_grace --sections dflag,apc", 0.175),
         (SSHP + "sshdcfg2 --sections stream", 0.177),
         (SSHP + "privsep_stalled_monitor,privsep_highfd,privsep_perf,privsep_bulk,privsep_crash,privsep_count", 0.123)]),

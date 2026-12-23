@@ -756,6 +756,12 @@ def sshd2_start(ssh, user, pw, conf, env="", flags=""):
     return rc == 0
 
 
+def with_base(base, extra):
+    """`base` + `extra` without the base lines whose keyword `extra` sets before its first Match: the first value counts."""
+    own = {l.split()[0].lower() for l in re.split(r"(?m)^Match ", extra)[0].splitlines() if l.strip()}
+    return "".join(l + "\n" for l in base.splitlines() if l.split()[0].lower() not in own) + extra
+
+
 def cert_run(ssh2, user, ukey, cert, cmd, extra=()):
     argv = ["ssh", *ssh2.base_opts(), "-o", "PreferredAuthentications=publickey", "-o", "BatchMode=yes",
             "-o", "IdentitiesOnly=yes", "-i", ukey, *(["-o", f"CertificateFile={cert}"] if cert else []), *extra,
@@ -786,7 +792,7 @@ def sshdcfg(ssh, user, pw, tmp):
     base = "HostKey /etc/ssh/ssh_host_ed25519_key\nPermitRootLogin no\nPasswordAuthentication yes\nPubkeyAuthentication yes\n"
 
     def conf(extra):
-        ok = sshd2_start(ssh, user, pw, base + extra)
+        ok = sshd2_start(ssh, user, pw, with_base(base, extra))
         if not ok:
             step("cfg_second_sshd_starts", False, extra[:80].replace("\n", "|"))
         return ok
@@ -847,6 +853,52 @@ def sshdcfg(ssh, user, pw, tmp):
         step("cfg_forcecommand_original_command", out.strip() == "orig=hello world", f"rc={rc} out={out.strip()!r}")
         rc, out, err = sudo_sh(ssh, user, pw, f"printf 'Match Bogus x\\\\n' > /tmp/sshdcfg-bad.conf; {SSHD2_BIN} -t -f /tmp/sshdcfg-bad.conf")
         step("cfg_match_bad_criterion_rejected", rc != 0, f"rc={rc} err={err.strip()[-100:]!r}")
+
+    if section_on("access"):
+        # --- AllowUsers, DenyUsers, AllowGroups, DenyGroups, unsupported keywords ----
+        for name, extra, want in (
+                ("allowusers_listed", f"AllowUsers nobody-such {user}\n", True),
+                ("allowusers_pattern", f"AllowUsers {user[:3]}*\n", True),
+                ("allowusers_other", "AllowUsers nobody-such\n", False),
+                ("allowusers_lines_add_up", f"AllowUsers nobody-such\nAllowUsers {user}\n", True),
+                ("allowusers_address", f"AllowUsers {user}@127.0.0.0/8\n", True),
+                ("allowusers_other_address", f"AllowUsers {user}@192.0.2.0/24\n", False),
+                ("denyusers", f"AllowUsers {user}\nDenyUsers {user}\n", False),
+                ("allowgroups", f"AllowGroups {gname}\n", True),
+                ("allowgroups_other", "AllowGroups nobody-such\n", False),
+                ("denygroups", f"DenyGroups {gname}\n", False),
+                ("allowusers_in_match", f"AllowUsers nobody-such\nMatch User {user}\n  AllowUsers {user}\n", True),
+                ("first_value_counts", "PubkeyAuthentication no\nPubkeyAuthentication yes\n", False)):
+            if conf(extra):
+                rc, out, err = login()
+                step(f"cfg_{name}", (rc == 0 and out.strip() == user) if want else rc == 255, f"rc={rc} err={err.strip()[-100:]!r}")
+        if conf("DenyUsers nobody-such\nAllowGroups nobody-such\n"):
+            rc, out, err = login(password=True)
+            step("cfg_rules_apply_to_passwords", rc == 255, f"rc={rc}")
+        for name, line, good in (
+                ("unknown", "AlowUsers x", False), ("authenticationmethods", "AuthenticationMethods publickey,password", False),
+                ("chroot", "ChrootDirectory /srv", False), ("include", "Include /etc/ssh/more.conf", False),
+                ("in_match", "Match all\n  PermitTTY no", False), ("harmless", "X11Forwarding no\nUsePAM yes", True)):
+            rc, out, err = sudo_sh(ssh, user, pw, write_cmd("/tmp/sshdcfg-kw.conf", line) + f"; {SSHD2_BIN} -t -f /tmp/sshdcfg-kw.conf")
+            step(f"cfg_keyword_{name}", rc == 0 if good else (rc == 1 and "line " in out + err), f"rc={rc} err={(out + err).strip()[-120:]!r}")
+        # --- development password: accepted here, because this image was built for a VM ----
+        rc, out, err = ssh.run(user, "cat /proc/cmdline", key=True)
+        step("cfg_vm_image_mark", "leandros.vmimage=1" in out.split(), f"cmdline={out.strip()[-160:]!r}")
+        if pw == user and conf("DevPasswordAuthentication no\n"):
+            rc, out, err = login(password=True)
+            step("cfg_dev_password_no", rc == 255, f"rc={rc}")
+        # --- key files: only a regular file of a sane size, a refusal comes at once ----
+        conf("AuthorizedKeysFile .ssh/sshsmoke_keys\n")
+        for name, make, want in (("regular", f"cp .ssh/authorized_keys {{f}}; chmod 600 {{f}}", True),
+                                 ("device", "ln -s /dev/zero {f}", False), ("fifo", "mkfifo {f}; chmod 600 {f}", False),
+                                 ("large", "cp .ssh/authorized_keys {f}; chmod 600 {f}; dd if=/dev/zero of={f} bs=1M seek=2 count=1", False)):
+            f = ".ssh/sshsmoke_keys"
+            ssh.run(user, f"rm -f {f}; " + make.format(f=f), key=True)
+            t0 = time.time()
+            rc, out, err = login()
+            took = time.time() - t0
+            step(f"cfg_keyfile_{name}", (rc == 0) if want else (rc == 255 and took < 60), f"rc={rc} {took:.1f}s err={err.strip()[-100:]!r}")
+        ssh.run(user, "rm -f .ssh/sshsmoke_keys", key=True)
 
     if section_on("forward"):
         # --- AllowTcpForwarding -----------------------------------------------
@@ -1310,7 +1362,7 @@ def sshdcfg2(ssh, user, pw, tmp):
     base = "HostKey /etc/ssh/ssh_host_ed25519_key\nPermitRootLogin no\nPasswordAuthentication yes\nPubkeyAuthentication yes\n"
 
     def conf(extra, flags=""):
-        ok = sshd2_start(ssh, user, pw, base + extra, flags=flags)
+        ok = sshd2_start(ssh, user, pw, with_base(base, extra), flags=flags)
         if not ok:
             step("cfg2_second_sshd_starts", False, extra[:80].replace("\n", "|"))
         return ok

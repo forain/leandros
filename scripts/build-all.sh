@@ -489,8 +489,10 @@ create_disk_image() {
     # mkfs-f2fs-populated.py writes), so extra virtio disks a test adds
     # cannot reorder which disk becomes /dev/root. Only this image's copy:
     # write-usb.sh adds root=PARTUUID= to the stick's copy of the repo file.
+    # leandros.vmimage=1 marks an image built for a virtual machine: sshd accepts the
+    # development passwords only there (userland/sshd/src/access.rs). No other image gets it.
     local qemu_conf="limine-qemu-$arch.conf"
-    awk '{ print } /^[ \t]*path:.*kernel/ && !done { print "\tcmdline: root=LABEL=leandros-root"; done = 1 }' \
+    awk '{ print } /^[ \t]*path:.*kernel/ && !done { print "\tcmdline: root=LABEL=leandros-root leandros.vmimage=1"; done = 1 }' \
         limine/limine.conf > "$qemu_conf"
     grep -q "root=LABEL=leandros-root" "$qemu_conf" || { echo "limine.conf: no kernel path line" >&2; exit 1; }
     mcopy -oi "$temp_fat" "$qemu_conf" ::/limine.conf

@@ -106,9 +106,19 @@ reason the monitor can trust the unprivileged child: it cannot vouch for a login
   `LocalPort`, or `all`; comma pattern lists with `*`/`?` and `!` negation, CIDR for `Address`) are
   evaluated per connection once the login name is known and may set `PasswordAuthentication`,
   `PubkeyAuthentication`, `PermitRootLogin`, `AllowTcpForwarding`, `ForceCommand`,
-  `PermitUserEnvironment`, `AuthorizedKeysFile` and `DevPasswordAuthentication` (other keywords
-  inside a block are logged and ignored; `X11Forwarding`/`Banner` do not exist here). A matching
+  `PermitUserEnvironment`, `AuthorizedKeysFile`, `DevPasswordAuthentication`, `DisableForwarding`, `RevokedKeys` and the four access lists. A matching
   block overrides the global section; among matching blocks the first value of a keyword wins.
+- **Who may log in.** `AllowUsers`, `DenyUsers`, `AllowGroups` and `DenyGroups` work as in OpenSSH (`*`/`?`
+  patterns, `USER@HOST` with an address pattern or CIDR, several lines add up, the lists of a matching `Match`
+  block replace the global ones), and so does `DisableForwarding`. Of any other repeated keyword the first value counts.
+  A keyword this server does not implement is logged and ignored only when that lets nobody in
+  (`X11Forwarding`, `UsePAM`, `Banner`, `Ciphers`, ...). With an unknown keyword, or one that restricts access and is not
+  implemented (`AuthenticationMethods`, `ChrootDirectory`, `PermitTTY no`, `Include`, ...), `sshd` prints the
+  line and does not start, as OpenSSH does (`src/access.rs`).
+- **Development passwords.** A password equal to the user name is accepted only in an image built for a virtual
+  machine (`DevPasswordAuthentication local`, the default). `build-all.sh` marks its QEMU disk image with
+  `leandros.vmimage=1` on the kernel command line; USB, Raspberry Pi and EC2 images and installed systems have no mark,
+  whatever network they are on. There, use a key or set a password.
 - **User certificates.** `ssh-*-cert-v01@openssh.com` user certificates (ed25519, ecdsa, rsa) are accepted
   when signed by a CA listed in `TrustedUserCAKeys` (principal must include the login name) or by
   a `cert-authority` key in the user's `authorized_keys` (the line may carry `principals="a,b*"`,
@@ -122,7 +132,8 @@ reason the monitor can trust the unprivileged child: it cannot vouch for a login
   `StreamLocalBindUnlink`) follow OpenSSH.
 - **Authentication.** Passwords are checked against `/etc/shadow` in the system's
   sha512-crypt `$6$` format (legacy `$sha256$` fields still verify and are rewritten to `$6$rounds=65536` on the next successful login, atomically via `/etc/shadow.sshd-new` + rename), as `/bin/login` checks them. `keyboard-interactive` is offered with one hidden `Password:` prompt and the same checks as `password` (sshd implements the conversation itself; it does not load `pam-leandros`). Public keys come from
-  `~/.ssh/authorized_keys`, with OpenSSH's StrictModes ownership and mode checks. Key options `from=` (globs, `!`
+  `~/.ssh/authorized_keys`, with OpenSSH's StrictModes ownership and mode checks. Key and principals files are opened with the user's identity
+  and must be regular files of at most 1 MiB. Key options `from=` (globs, `!`
   negation, CIDR), `command=` (forced command; the client's command goes to
   `SSH_ORIGINAL_COMMAND`; sftp is refused), `no-pty`, `no-port-forwarding`, `restrict`, `permitopen="host:port"`, `permitlisten="[host:]port"`, `expiry-time="YYYYMMDD[HHMM[SS]][Z]"` (UTC) and `environment="N=v"` (only with `PermitUserEnvironment yes`) are
   enforced; a line with any other option is skipped, never half-applied. root may log in with a key but not with a password
