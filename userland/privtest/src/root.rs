@@ -773,6 +773,14 @@ unsafe fn ways_in(what: &str, t: pid_t, allowed: bool) {
            sc!(SYS_GET_ROBUST_LIST, t, &mut head as *mut usize, &mut len as *mut usize), call);
     expect(bf!(64, "access_{}_getfd", what).s(), getfd_of(t), call);
 }
+/// The list of descriptors has mode 0500 and no other rule: 0, or the errno of the open.
+unsafe fn open_fd_list(t: pid_t) -> i64 {
+    let fd = open(bf!(64, "/proc/{}/fd", t).p(), O_RDONLY);
+    let e = errno();
+    if fd >= 0 { close(fd); }
+    set_errno(e);
+    fd as i64
+}
 unsafe fn open_oom_adj(t: pid_t) -> i64 {
     let fd = open(bf!(64, "/proc/{}/oom_score_adj", t).p(), O_WRONLY);
     let e = errno();
@@ -788,6 +796,9 @@ unsafe fn access_as_user(a: *mut c_void) {
     ways_in("more_caps", t[2], false);
     // The user who made the namespace has every capability in it.
     ways_in("own_userns", t[3], true);
+    expect("fd_list_same_user_ok", open_fd_list(t[0]), 0);
+    expect("fd_list_undumpable_eacces", open_fd_list(t[1]), EACCES);
+    expect("fd_list_more_caps_ok", open_fd_list(t[2]), 0);
     expect("oom_adj_same_user_ok", open_oom_adj(t[0]), 0);
     expect("oom_adj_undumpable_eacces", open_oom_adj(t[1]), EACCES);
 }

@@ -1133,14 +1133,10 @@ pub fn exe_pin_gc(keep: u32) {
 }
 
 /// A fresh open of `tgid`'s pinned exe memfd (`flags` as for open).
-fn exe_memfd_kind(pid: u32, tgid: u32, flags: u32) -> Result<VnodeKind, i32> {
-    let (idx, served) = {
-        let t = EXE_PINS.lock();
-        match t.iter().find_map(|e| match e { Some((g, r)) if *g == tgid => Some((r.idx, r.served)), _ => None }) {
-            Some(i) => i,
-            None => return Err(-2),
-        }
-    };
+fn exe_memfd_kind(pid: u32, tgid: u32, flags: u32, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
+    let pin = EXE_PINS.lock().iter().find_map(|e| match e { Some((g, r)) if *g == tgid => Some((r.idx, r.served)), _ => None });
+    if !still() { return Err(PROC_STALE); }
+    let Some((idx, served)) = pin else { return Err(-2) };
     if let Some((port, fid)) = served {
         return match fscore::fast::dup_open(port, fid, flags, pid) {
             Some(n) => Ok(VnodeKind::MountedFile { port, file_id: n as _ }),
@@ -2738,7 +2734,7 @@ fn proc_pid_fd_number(path: &[u8]) -> Option<(u32, usize)> {
 /// filesystem, a pipe, a device) stay ENOENT as before; a socket alias is
 /// ENXIO, as on Linux.
 fn reopen_fd_kind(pid: u32, fd: usize, flags: u32, rm: &mut ReopenMnt) -> Result<VnodeKind, i32> {
-    reopen_fd_kind_of(pid, pid, fd, flags, rm)
+    reopen_fd_kind_of(pid, pid, fd, flags, rm, &|| true)
 }
 
 /// As `reopen_fd_kind`, but fd `fd` is looked up in `target`'s table (the
@@ -2748,9 +2744,10 @@ fn reopen_fd_kind(pid: u32, fd: usize, flags: u32, rm: &mut ReopenMnt) -> Result
 /// Carried per request through `handle_open_m`'s out-parameter; `dispatch_inner` applies it once the fd is installed.
 type ReopenMnt = Option<(u16, u32, u8)>;
 
-fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut ReopenMnt) -> Result<VnodeKind, i32> {
+/// `still`: see [`proc_gated`]; Err(PROC_STALE) when it said no.
+fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut ReopenMnt, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
     *rm = None;
-    let r = reopen_fd_kind_of_inner(pid, target, fd, flags);
+    let r = reopen_fd_kind_of_inner(pid, target, fd, flags, still);
     // The reopened description keeps the mount of the descriptor it came from: ro/noexec/nosuid still apply to it.
     if matches!(r, Ok(VnodeKind::TmpFile { .. }) | Ok(VnodeKind::MountedFile { .. })) {
         if let (Some((ns, mid)), Some(mfl)) = (fd_mnt(target, fd), fd_mnt_flags(target, fd)) {
@@ -2760,8 +2757,11 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Reop
     r
 }
 
-fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Result<VnodeKind, i32> {
-    let kind = match vfs_get_node_kind(target, fd) { Some(k) => k, None => return Err(-2) };
+fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
+    let kind = vfs_get_node_kind(target, fd);
+    // What is read from the table after this is compared with `kind`, or asks again.
+    if !still() { return Err(PROC_STALE); }
+    let Some(kind) = kind else { return Err(-2) };
     // Linux: open(O_CREAT|O_EXCL) of an existing name (a magic link is one) is EEXIST.
     if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) && matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }) { return Err(-17); }
     // The descriptor keeps its mount: a write or truncating reopen through a read-only mount (bind, alias,
@@ -2784,6 +2784,7 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Resu
             let Some(FdEntry { kind: VnodeKind::Pipe { ring, is_write, wsnap, .. }, .. }) = t.fds.get(fd).copied() else { return Err(-2) };
             let w = match flags & 0x3 { O_WRONLY => true, O_RDWR => is_write, _ => false };
             let k = VnodeKind::Pipe { ring, is_write: w, rdwr: false, wsnap };
+            if !still() { return Err(PROC_STALE); }
             pipe_ref_inc(&k);
             Ok(k)
         }).unwrap_or(Err(-2)),
@@ -2812,6 +2813,7 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32) -> Resu
             }
             let mut buf = [0u8; 512];
             let r = reply_val(&handle_fd_path(target, fd, buf.as_mut_ptr() as usize, buf.len() - 1, None));
+            if !still() { return Err(PROC_STALE); }
             if r <= 0 { return Err(-2); }
             let n = (r as usize).min(buf.len() - 1);
             buf[n] = 0;
@@ -3481,8 +3483,16 @@ pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, reader: u3
         }
         // Linux proc_pid_syscall (lock_trace): the access check is at show.
         b"syscall" => {
-            if sched::cred::ptrace_attach_fscreds_check(reader, tpid) == 0 { if let Some(t) = sched::proc_syscall(tpid) { out.extend_from_slice(t.as_bytes()); } }
-            return;
+            // The registers must be those of the image the answer was given for.
+            let tg = sched::tgid_of(tpid);
+            loop {
+                let seq = sched::exec_seq(tg);
+                if sched::cred::ptrace_attach_fscreds_check(reader, tpid) != 0 { return; }
+                let t = sched::proc_syscall(tpid);
+                if sched::exec_seq(tg) != seq { continue; }
+                if let Some(t) = t { out.extend_from_slice(t.as_bytes()); }
+                return;
+            }
         }
         _ => {}
     }
@@ -10293,7 +10303,7 @@ fn snap_right(w: SnapSet, who: &sched::ns::Opener, file: &sched::ns::Opener) -> 
     const SYS_ADMIN: u32 = 21;
     const SYS_RESOURCE: u32 = 24;
     match w {
-        SnapSet::Comm(t) | SnapSet::Oom(t) => who.capable(0, CAP_DAC_OVERRIDE) || sched::cred::proc_owner_may_write(who.target(), who.fsuid(), t),
+        SnapSet::Comm(t) | SnapSet::Oom(t) => who.capable(0, CAP_DAC_OVERRIDE) || sched::cred::proc_owner_or_self(who.target(), who.fsuid(), t),
         SnapSet::Cgroup(cg, _) => who.capable(0, CAP_DAC_OVERRIDE) || who.fsuid() == sched::cgroup::dir_owner(cg).0,
         SnapSet::NetCtl(_) => who.capable(sched::ns::owner_userns(2, file.netns()), NET_ADMIN),
         SnapSet::NsLimit(_) => match file.userns() {
@@ -10682,6 +10692,31 @@ pub fn proc_ptrace_gate(caller: u32, target: u32) -> Result<u64, i32> {
     Ok(((tg as u64) << 32) | seq as u64)
 }
 
+/// What a function called by [`proc_gated`] answers when the target executed a new image. No errno.
+const PROC_STALE: i32 = i32::MIN;
+
+/// Take something out of `target` for `caller` after [`proc_ptrace_gate`]. `f` gets `still`: is the target still the image that
+/// the gate answered for? It asks after it has read from the target and before it hands anything out, and returns PROC_STALE
+/// for a no; then the gate is asked again.
+fn proc_gated<T>(caller: u32, target: u32, mut f: impl FnMut(&dyn Fn() -> bool) -> Result<T, i32>) -> Result<T, i32> {
+    if sched::tgid_of(caller) == sched::tgid_of(target) { return f(&|| true); }
+    loop {
+        let tok = proc_ptrace_gate(caller, target)?;
+        let r = f(&|| proc_token_live(tok));
+        if !matches!(r, Err(PROC_STALE)) { return r; }
+    }
+}
+
+/// Is the target of a [`proc_ptrace_gate`] token still there, with the same image?
+pub fn proc_token_live(tok: u64) -> bool { proc_tok_target(tok).is_some() }
+
+/// May `caller` list /proc/<target>/fd? Mode 0500: the own process, the owner that stat shows, or the capabilities for it.
+fn proc_fd_list_allowed(caller: u32, target: u32) -> bool {
+    const CAP_DAC_READ_SEARCH: u32 = 2;
+    sched::cred::proc_owner_or_self(caller, sched::fsuid_of(caller), target)
+        || sched::caps::host_capable_of(caller, sched::caps::CAP_DAC_OVERRIDE) || sched::caps::host_capable_of(caller, CAP_DAC_READ_SEARCH)
+}
+
 /// The file's gate for `/proc/<tgid>/<file>` shows: the target the token names, or None when it is gone or exec'd since open.
 fn proc_tok_target(tok: u64) -> Option<u32> {
     let (tg, seq) = ((tok >> 32) as u32, tok as u32);
@@ -11026,9 +11061,11 @@ fn proc_fdinfo_file(path: &[u8], me: u32) -> Option<(u32, usize)> {
 }
 
 /// The text of `/proc/<pid>/fdinfo/N`: `pos`, `flags` (octal), `mnt_id`.
-fn gen_proc_fdinfo(path: &[u8], target: u32, fd: usize) -> Result<VnodeKind, i32> {
-    let kind = vfs_get_node_kind(target, fd).ok_or(-2)?;
+fn gen_proc_fdinfo(path: &[u8], target: u32, fd: usize, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
+    let kind = vfs_get_node_kind(target, fd);
     let flags = fd_flags(target, fd).unwrap_or(0);
+    if !still() { return Err(PROC_STALE); }
+    let kind = kind.ok_or(-2)?;
     let pos: u64 = match kind {
         VnodeKind::TmpFile { pos, .. } => pos as u64,
         VnodeKind::RamFile { pos, .. } => pos as u64,
@@ -11690,10 +11727,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             // /proc/<pid>/fdinfo/N: pos, flags, mnt_id of one descriptor.
             if sched::proc_stat_of(tpid).is_none() || sched::leaderless(tpid) { return err_reply(-2); }
             if flags & 0o3 != 0 { return err_reply(-13); }
-            if sched::tgid_of(tpid) != sched::tgid_of(pid) && !proc_environ_allowed(pid, tpid) {
-                return err_reply(-13);
-            }
-            match gen_proc_fdinfo(lookup_path, tpid, n) {
+            match proc_gated(pid, tpid, |still| gen_proc_fdinfo(lookup_path, tpid, n, still)) {
                 Ok(k) => k,
                 Err(e) => return err_reply(e),
             }
@@ -11703,9 +11737,10 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         } else if let Some(t) = lookup_path.strip_prefix(b"/proc/.memfd-exe/").and_then(proc_parse_num) {
             // open("/proc/self/exe") of a task running a memfd image. The kernel's own name for it, but the rights are
             // asked here, where every open of it arrives: the rule of the `exe` link, and no writing to a running image.
-            if let Err(e) = proc_ptrace_gate(pid, t) { return err_reply(e); }
-            if flags & O_PATH == 0 && flags & (0o3 | O_TRUNC) != 0 { return err_reply(-26); } // ETXTBSY
-            match exe_memfd_kind(pid, t, flags) {
+            match proc_gated(pid, t, |still| {
+                if flags & O_PATH == 0 && flags & (0o3 | O_TRUNC) != 0 { return Err(-26); } // ETXTBSY
+                exe_memfd_kind(pid, t, flags, still)
+            }) {
                 Ok(k) => k,
                 Err(e) => return err_reply(e),
             }
@@ -11721,12 +11756,9 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
         } else if let Some((tpid, n)) = proc_pid_fd_number(lookup_path) {
             // open("/proc/<pid>/fd/N") of another process: reopen against the
-            // target's table (ptrace-read-like: same euid or root).
+            // target's table.
             if sched::proc_stat_of(tpid).is_none() || sched::leaderless(tpid) { return err_reply(-2); }
-            if sched::tgid_of(tpid) != sched::tgid_of(pid) && !proc_environ_allowed(pid, tpid) {
-                return err_reply(-13);
-            }
-            match reopen_fd_kind_of(pid, tpid, n, flags, rm) {
+            match proc_gated(pid, tpid, |still| reopen_fd_kind_of(pid, tpid, n, flags, rm, still)) {
                 Ok(k) => k,
                 Err(e) => return err_reply(e),
             }
@@ -11776,7 +11808,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
             if flags & 0o3 == 0o0 { return err_reply(-13); }
             if !sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE)
-                && !sched::cred::proc_owner_may_write(pid, sched::fsuid_of(pid), tpid) { return err_reply(-13); }
+                && !sched::cred::proc_owner_or_self(pid, sched::fsuid_of(pid), tpid) { return err_reply(-13); }
             match gen_proc_oom_writable(pid, tpid) {
                 Some(v) => v,
                 None    => return err_reply(-23),
@@ -11787,7 +11819,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
             if flags & 0o3 == 0o0 { return err_reply(-13); }
             if !sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE)
-                && !sched::cred::proc_owner_may_write(pid, sched::fsuid_of(pid), tpid) { return err_reply(-13); } // EACCES
+                && !sched::cred::proc_owner_or_self(pid, sched::fsuid_of(pid), tpid) { return err_reply(-13); } // EACCES
             match gen_proc_comm_writable(pid, tpid) {
                 Some(v) => v,
                 None    => return err_reply(-23),
@@ -11824,12 +11856,13 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
         } else if let Some(tpid) = if lookup_path == b"/proc/thread-self/fd" || lookup_path == b"/proc/thread-self/fdinfo" { Some(sched::current_pid()) }
                                    else { proc_pid_fd_dir(lookup_path) } {
-            // /proc/<pid>/fd of any live process the caller may inspect
-            // (own uid or root, like /proc/<pid>/environ).
+            // The list /proc/<pid>/fd has mode 0500 and no other rule, as on Linux (`proc_fd_permission`); its entries
+            // and all of fdinfo ask the access rule.
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
             if flags & 0o3 != 0 { return err_reply(-21); }
-            if !proc_environ_allowed(pid, tpid) { return err_reply(-13); }
-            match gen_proc_fd_dir(tpid, lookup_path.ends_with(b"/fdinfo")) {
+            let info = lookup_path.ends_with(b"/fdinfo");
+            if !(!info && proc_fd_list_allowed(pid, tpid)) && !proc_environ_allowed(pid, tpid) { return err_reply(-13); }
+            match gen_proc_fd_dir(tpid, info) {
                 Some(v) => v,
                 None    => return err_reply(-23),
             }

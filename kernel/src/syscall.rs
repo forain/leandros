@@ -10936,6 +10936,8 @@ fn follow_magic_final_open(kp: KPath) -> Result<KPath, isize> { follow_magic_fin
 
 fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
     let b = kp.bytes();
+    // The name below is for the VFS only (it numbers processes as the caller sees them); no caller has it.
+    if b.starts_with(b"/proc/.memfd-exe") { return Err(-2); }
     if let Some((pid, rest)) = proc_magic(b, b"exe") {
         if rest.is_empty() {
             if sched::exists_probe(pid) != 0 { return Err(-2); }
@@ -10943,7 +10945,7 @@ fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
             let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
             return Ok(match sched::exe_path(sched::tgid_of(pid), &mut kb) {
                 Some(n) if kb[..n].starts_with(b"/memfd:") =>
-                    KPath::raw(alloc::format!("/proc/.memfd-exe/{}", sched::tgid_of(pid)).as_bytes()),
+                    KPath::raw(alloc::format!("/proc/.memfd-exe/{}", sched::pidns::out(sched::tgid_of(pid))).as_bytes()),
                 Some(n) => KPath::raw(&kb[..n]),
                 None => KPath::raw(b"/bin/init"),
             });
@@ -14842,7 +14844,17 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
     0
 }
 
+/// A link of another process was read while it executed a new image: the caller asks for the rights again. No errno.
+const LINK_STALE: isize = isize::MIN;
+
 fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -> isize {
+    loop {
+        let r = readlinkat_once(dirfd, path_ptr, buf_ptr, size);
+        if r != LINK_STALE { return r; }
+    }
+}
+
+fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -> isize {
     if size == 0 || !validate_user_buf(buf_ptr, size) { return -14; }
     prefault_user(buf_ptr, size);
 
@@ -14864,7 +14876,11 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     // The magic links. Each answers with a path as the CALLER sees it (its
     // chroot stripped, alias mounts mapped back), as Linux's d_path does
     // relative to the reader's root.
+    // The answer goes out only for the image that `allowed` was asked about.
+    let tok = core::cell::Cell::new(None::<u64>);
+    let allowed = |pid: u32| proc_link_token(pid).map(|t| tok.set(t)).is_some();
     let reply = |bytes: &[u8]| -> isize {
+        if tok.get().is_some_and(|t| !vfs_server::proc_token_live(t)) { return LINK_STALE; }
         let n = bytes.len().min(size);
         if unsafe { sched::uaccess::copy_to_user(buf_ptr, bytes.as_ptr(), n) } != 0 { return -14; }
         n as isize
@@ -14879,7 +14895,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     if let Some((pid, rest)) = proc_magic(path, b"exe") {
         if rest.is_empty() {
             if sched::exists_probe(pid) != 0 { return -2; }
-            if !proc_link_allowed(pid) { return -13; }
+            if !allowed(pid) { return -13; }
             // A leaderless group (leader pthread_exited) has no exe, as on Linux.
             if sched::leaderless(sched::tgid_of(pid)) { return -2; }
             let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
@@ -14892,7 +14908,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     // /proc/<pid>/cwd and /proc/<pid>/root.
     if let Some((pid, rest)) = proc_magic(path, b"cwd") {
         if rest.is_empty() {
-            if sched::exists_probe(pid) == 0 && !proc_root_allowed(pid) { return -13; }
+            if sched::exists_probe(pid) == 0 && !(allowed(pid) && proc_same_mntns(pid)) { return -13; }
             return match sched::cwd_arc_of(pid) {
                 Some(c) => reply(&jail_relative(&c)),
                 None => -2,
@@ -14901,7 +14917,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     }
     if let Some((pid, k)) = proc_ns_link(path) {
         if sched::exists_probe(pid) != 0 { return -2; }
-        if !proc_link_allowed(pid) { return -13; }
+        if !allowed(pid) { return -13; }
         let mut b = [0u8; 48];
         let name = sched::ns::NS_NAMES[k];
         let mut n = name.len();
@@ -14917,7 +14933,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     if let Some((pid, rest)) = proc_magic(path, b"root") {
         if rest.is_empty() {
             if sched::exists_probe(pid) != 0 { return -2; }
-            if !proc_root_allowed(pid) { return -13; }
+            if !(allowed(pid) && proc_same_mntns(pid)) { return -13; }
             return match sched::root_arc_of(pid) {
                 Some(r) => reply(&jail_relative(&r)),
                 None => reply(&jail_relative(b"/")),
@@ -14935,7 +14951,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
         if valid && sched::exists_probe(pid) == 0 {
             if sched::leaderless(pid) { return -2; }
             let tgt = sched::tgid_of(pid);
-            if !proc_link_allowed(pid) { return -13; }
+            if !allowed(pid) { return -13; }
             let mut fd = 0usize;
             for &d in num_str { fd = fd * 10 + (d - b'0') as usize; }
             let me = if tgt == sched::current_tgid() { current_pid() } else { tgt };
@@ -15197,9 +15213,13 @@ fn proc_ns_link(p: &[u8]) -> Option<(u32, usize)> {
 
 /// `/proc/<pid|self|thread-self>/<what>` → (pid, rest after `<what>`).
 /// ptrace-read check for exe/cwd/root of another process (`vfs_server::proc_ptrace_gate`).
-fn proc_link_allowed(pid: u32) -> bool {
+fn proc_link_allowed(pid: u32) -> bool { proc_link_token(pid).is_some() }
+
+/// The same with the token of the target's image (`vfs_server::proc_token_live`), Some(None) for the own process.
+fn proc_link_token(pid: u32) -> Option<Option<u64>> {
     // Linux proc_fd_access_allowed: ptrace_may_access(READ_FSCREDS), the one helper every /proc/<pid> gate shares.
-    sched::tgid_of(pid) == sched::current_tgid() || vfs_server::proc_ptrace_gate(current_pid() as u32, pid).is_ok()
+    if sched::tgid_of(pid) == sched::current_tgid() { return Some(None); }
+    vfs_server::proc_ptrace_gate(current_pid() as u32, pid).ok().map(Some)
 }
 
 /// `proc_link_allowed` for the /proc/<pid>/{root,cwd} links, which are path
@@ -15207,8 +15227,10 @@ fn proc_link_allowed(pid: u32) -> bool {
 /// through that namespace's tree, a link into a different mount namespace is
 /// refused (EACCES) instead of being resolved in the caller's view.
 fn proc_root_allowed(pid: u32) -> bool {
-    proc_link_allowed(pid) && sched::ns::mntns_of(pid) == sched::current_mntns()
+    proc_link_allowed(pid) && proc_same_mntns(pid)
 }
+
+fn proc_same_mntns(pid: u32) -> bool { sched::ns::mntns_of(pid) == sched::current_mntns() }
 
 /// The `/proc/<pid>/root/<rest>` hop (not cwd): allowed into the caller's own
 /// mount namespace or into another non-zero one, whose tree translates the rest.

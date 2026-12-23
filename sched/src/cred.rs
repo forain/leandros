@@ -567,10 +567,10 @@ pub fn ptrace_attach_fscreds_check(caller: Pid, target: Pid) -> isize { proc_ans
 
 fn proc_answer(r: isize) -> isize { if r == EPERM { EACCES } else { r } }
 
-/// May someone with the filesystem user id `fsuid`, in the process of thread `who`, write a file of /proc/<target> that its
-/// owner may write (mode 0644)? The owner is the one that stat shows, so root for a target that isn't dumpable. The own process
-/// always may. Without the capability to override, which the caller looks at.
-pub fn proc_owner_may_write(who: Pid, fsuid: u32, target: Pid) -> bool {
+/// Does someone with the filesystem user id `fsuid`, in the process of thread `who`, have the owner's rights on a file of
+/// /proc/<target>? The owner is the one that stat shows, so root for a target that isn't dumpable. The own process always has
+/// them. Without the capability to override, which the caller looks at.
+pub fn proc_owner_or_self(who: Pid, fsuid: u32, target: Pid) -> bool {
     crate::tgid_of(who) == crate::tgid_of(target) || proc_dump_owner(target).0 == fsuid
 }
 
