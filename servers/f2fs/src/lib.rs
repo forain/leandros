@@ -20,6 +20,7 @@ use spin::Mutex;
 use drivers::blkdev as virtio_blk;
 
 mod cpflags;
+mod evictflag;
 mod lxchain;
 mod resv;
 mod slotmag;
@@ -592,6 +593,8 @@ struct BlockCache {
     /// Data blocks the last roll-forward record bound that no newer record has sealed (U, lane
     /// f2fs1fl): never written in place by eviction or a checkpoint before that record is durable.
     unsealed: USet,
+    /// Blocks written in place that the next roll-forward record must not outrun.
+    evicted: evictflag::EvictFlag,
     /// The emergency seal for the last record (see `durable::ESeal`); `f2fs.eseal=0` turns it off.
     eseal: durable::ESeal,
     eseal_on: bool,
@@ -749,6 +752,7 @@ impl BlockCache {
             ndirty: 0,
             npinned: 0,
             unsealed: USet::new(),
+            evicted: evictflag::EvictFlag::new(),
             eseal: durable::ESeal::new(),
             eseal_on: drivers::nvidia_probe::cmdline_opt("f2fs.eseal").map_or(true, |v| v != 0),
             spare: None,
@@ -1289,7 +1293,7 @@ impl BlockCache {
             return usize::MAX;
         }
         // A later roll-forward record must not outrun this write.
-        durable::EVICT_UNFLUSHED.store(true, atomic::Ordering::Release);
+        self.evicted.note();
         self.set_flags(i, false, false);
         self.hash_remove(i);
         self.meta[i].blk_no = NULL_BLK;

@@ -411,7 +411,6 @@ fn rf_full_note() {
 /// the emergency (zero-copy) commit path. `f2fs.cpfail=2`: every `cp_prepare` fails.
 /// `f2fs.cpfail=3`: every `cp_prepare` AND every emergency commit fails (nothing
 /// is written, every block stays dirty): fsync must report EIO (lane cpseqfix).
-pub(crate) static EVICT_UNFLUSHED: atomic::AtomicBool = atomic::AtomicBool::new(false);
 static CPFAIL_DEV: atomic::AtomicUsize = atomic::AtomicUsize::new(usize::MAX);
 static CPFAIL_N: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static CPFAIL_MODE: atomic::AtomicU8 = atomic::AtomicU8::new(1);
@@ -1731,7 +1730,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     struct P1 { dev: usize, runs: Vec<(u64, Vec<u8>)>, rec: Vec<u8>, at: u64, era: u64, pos: u32,
                 chain: Vec<u8>, chain_at: u64, chain_n: u32, first: bool,
                 seal_rec: Vec<u8>, seal_at: u64, nb: Vec<(u32, u32)>, fl_bound: Vec<u32>, flushed_mode: bool,
-                tail: Option<(u32, u32, u32, Box<[u8; BLOCK_SIZE]>)>, need: u32 }
+                tail: Option<(u32, u32, u32, Box<[u8; BLOCK_SIZE]>)>, need: u32, evicted: bool }
     let p1 = {
         let mut mounts = lock_mounts();
         let ms = mounts.iter_mut().flatten().find(|m| m.port == port)?;
@@ -1964,7 +1963,7 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
         let at = pack_base(ms, ms.dur.durable_pack) + pos as u64;
         WB_INFLIGHT.store(true, atomic::Ordering::Release);
         P1 { dev: ms.dev, runs, rec, at, era: ms.dur.durable_ver, pos, chain, chain_at, chain_n, first,
-             seal_rec, seal_at, nb, fl_bound, flushed_mode, tail, need }
+             seal_rec, seal_at, nb, fl_bound, flushed_mode, tail, need, evicted: ms.cache.evicted.take() }
     };
     // Phase 2: [seal, flush], data, [flush #1 if needed], chain, record, flush #2. Every step is
     // gated on `ok`; a failed seal must never be followed by the overwrite it protects.
@@ -1982,9 +1981,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     let mut wb = WB::new(p1.dev);
     if !dropped { for (start, data) in &p1.runs { if ok { wb.add(*start, data); } } }
     let has_chain = !p1.chain.is_empty();
-    let ev = EVICT_UNFLUSHED.swap(false, atomic::Ordering::AcqRel);
     // M6: the first chain write of an era is preceded by a flush, even with no data runs.
-    let f1 = ev || (has_chain && p1.first) || (!p1.runs.is_empty() && p1.flushed_mode);
+    let f1 = p1.evicted || (has_chain && p1.first) || (!p1.runs.is_empty() && p1.flushed_mode);
     if ok && f1 {
         ok &= wb.finish();
         if ok { RF_FLUSH.fetch_add(1, atomic::Ordering::Relaxed); ok &= dflush(p1.dev); }
