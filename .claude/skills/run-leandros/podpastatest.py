@@ -147,6 +147,7 @@ def main():
             leak.append(f"mounts: {mnt} (baseline {base_mnt})")
         check("pasta_leaks", not leak, "; ".join(leak))
     finally:
+        driver.print_abi_answers(ser, arch)
         srv.shutdown()
         ser.close()
     ok = all(res) and len(res) >= 5

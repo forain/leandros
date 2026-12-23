@@ -8,6 +8,9 @@
 //! * `size S [K]`: every heap allocation of at least S bytes from that tgid fails (simulated fragmentation), after the first K of
 //!   them (memory that runs out in the middle of a call)
 //! * `order K`: every kernel-class buddy allocation of order >= K from that tgid fails
+//! * `scatter K`: heap requests above 4 KiB of order >= K from that tgid find no contiguous block, as on fragmented memory, and get
+//!   scattered pages (mm::vheap); other buddy allocations of order >= K fail
+//! * `scatterfail N`: the N-th page from now on that a heap block of scattered pages asks for is refused, once (any task; 0: off)
 //! * `atomic 1|0`: also fail allocations made in interrupt context while the interrupted task is that tgid
 //!
 //! Probes of the allocator slow path (lane kallocpol). Unlike the modes above, which are injections the slow path
@@ -53,7 +56,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, AtomicU32, Ordering::Relaxed};
 /// `kmem.failinj=1` at boot: the control file exists.
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
 pub static ARMED: AtomicBool = AtomicBool::new(false);
-static MODE: AtomicU32 = AtomicU32::new(0); // 0 nth, 1 size, 2 order, 3 retry probe, 4 starve probe
+static MODE: AtomicU32 = AtomicU32::new(0); // 0 nth, 1 size, 2 order, 3 retry probe, 4 starve probe, 5 nofail force, 6 scatter
 static TGID: AtomicU32 = AtomicU32::new(0);
 static LEFT: AtomicUsize = AtomicUsize::new(0);
 static SIZE: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -90,6 +93,30 @@ fn injected_slow(size: usize) -> Option<*mut u8> {
     if hit(size, usize::MAX) { Some(core::ptr::null_mut()) } else { None }
 }
 
+/// How the heap serves a request above its size classes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Large { Usual, Contiguous, Scattered }
+
+/// `Usual` unless an injection or a probe is armed for this task.
+#[inline(always)]
+pub fn large(order: usize) -> Large { if ARMED.load(Relaxed) { large_slow(order) } else { Large::Usual } }
+#[cold]
+#[inline(never)]
+fn large_slow(order: usize) -> Large {
+    if tgid() != TGID.load(Relaxed) || crate::atomic_pool::in_irq_context() { return Large::Usual; }
+    match MODE.load(Relaxed) {
+        6 if order >= ORDER.load(Relaxed) => Large::Scattered,
+        6 => Large::Usual,
+        _ => Large::Contiguous,
+    }
+}
+
+static SCATTER_LEFT: AtomicUsize = AtomicUsize::new(0);
+/// Must this page for a block of scattered pages be refused?
+pub fn fail_scatter() -> bool {
+    SCATTER_LEFT.load(Relaxed) != 0 && SCATTER_LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)) == Ok(1)
+}
+
 /// Should this kernel-class buddy allocation of `order` fail now?
 #[inline(always)]
 pub fn fail_order(order: usize) -> bool { ARMED.load(Relaxed) && hit(0, order) }
@@ -99,7 +126,7 @@ pub fn fail_order(order: usize) -> bool { ARMED.load(Relaxed) && hit(0, order) }
 /// OOM killer for an injected failure, as Linux's failslab does.
 #[cold]
 pub fn order_injected(order: usize) -> bool {
-    ARMED.load(Relaxed) && MODE.load(Relaxed) == 2 && order >= ORDER.load(Relaxed)
+    ARMED.load(Relaxed) && matches!(MODE.load(Relaxed), 2 | 6) && order >= ORDER.load(Relaxed)
         && (ATOMIC.load(Relaxed) || !crate::atomic_pool::in_irq_context()) && tgid() == TGID.load(Relaxed)
 }
 
@@ -441,6 +468,8 @@ fn inject(tg: u32, cmd: &[u8]) -> Result<(), ()> {
         (b"atomic", Some(v)) => { ATOMIC.store(parse_num(v).ok_or(())? != 0, Relaxed); return Ok(()); }
         (b"nth", Some(v)) => (0, parse_num(v).ok_or(())?),
         (b"size", Some(v)) => (1, parse_num(v).ok_or(())?),
+        (b"scatterfail", Some(v)) => { SCATTER_LEFT.store(parse_num(v).ok_or(())?, Relaxed); return Ok(()); }
+        (b"scatter", Some(v)) => (6, parse_num(v).ok_or(())?),
         (b"order", Some(v)) => (2, parse_num(v).ok_or(())?),
         (v, None) => (0, parse_num(v).ok_or(())?),
         _ => return Err(()),

@@ -363,7 +363,12 @@ pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
     let pid = crate::current_pid();
     let mut rq = crate::RUN_QUEUE.lock();
     match rq.find_pid_mut(pid) {
-        Some(t) => { let o = core::mem::replace(&mut t.mntns, n); crate::fsctx::publish(t); Ok(o) }
+        Some(t) => {
+            t.fs_id = 0; // CLONE_NEWNS implies CLONE_FS: root and cwd belong to one namespace
+            let o = core::mem::replace(&mut t.mntns, n);
+            crate::fsctx::publish(t);
+            Ok(o)
+        }
         None => Err(-3),
     }
 }
@@ -563,7 +568,8 @@ pub fn userns_of(pid: u32) -> NsId {
 }
 
 /// unshare(CLONE_NEWUSER) for the calling thread: it moves into a fresh user
-/// namespace and gets a full capability set there. Single-threaded callers
+/// namespace, gets a full capability set there and stops sharing its
+/// filesystem context (CLONE_FS). Single-threaded callers
 /// only (the caller checks). 0 or a negative errno.
 pub fn unshare_user() -> isize {
     let pid = crate::current_pid();
@@ -581,6 +587,7 @@ pub fn unshare_user() -> isize {
         match rq.find_pid_mut(pid) {
             Some(t) => {
                 t.caps = crate::caps::userns_root_caps(t.caps[3]);
+                t.fs_id = 0; // CLONE_NEWUSER implies CLONE_FS
                 let o = core::mem::replace(&mut t.userns, new);
                 crate::fsctx::publish(t);
                 crate::cred::bump_gen();
@@ -1072,7 +1079,7 @@ pub fn owner_userns(kind: usize, id: NsId) -> NsId {
 }
 
 /// The caller's state a join is checked against.
-struct Ctx { userns: NsId, admin: bool, chroot: bool, pidns: NsId, euid: u32 }
+struct Ctx { userns: NsId, admin: bool, chroot: bool, pidns: NsId, euid: u32, fs_shared: bool }
 
 fn cap_in(ctx: &Ctx, target_userns: NsId) -> bool { ctx.admin && covers(ctx.userns, target_userns) }
 
@@ -1084,6 +1091,9 @@ fn check_join(ctx: &mut Ctx, kind: usize, id: NsId, alone: bool, chrooted: bool)
         0 => {
             if id == ctx.userns { return -22; }
             if !alone { return -22; }
+            // Linux userns_install: root and cwd shared with another task
+            // (CLONE_FS) would change under a task outside that namespace.
+            if ctx.fs_shared { return -22; }
             if chrooted { return -1; }
             let creator = id != 0 && PARENT[id as usize].load(Acquire) == ctx.userns
                 && OWNER_EUID[id as usize].load(Acquire) == ctx.euid;
@@ -1117,7 +1127,8 @@ pub fn join(items: alloc::vec::Vec<(usize, NsRef)>, alone: bool, chrooted: bool)
     let mut ctx = {
         let rq = crate::RUN_QUEUE.lock();
         match rq.find_pid(pid) {
-            Some(t) => Ctx { userns: t.userns.id(), admin: t.caps[0] >> 21 & 1 != 0, chroot: t.caps[0] >> 18 & 1 != 0, pidns: t.pidns.id(), euid: t.euid },
+            Some(t) => Ctx { userns: t.userns.id(), admin: t.caps[0] >> 21 & 1 != 0, chroot: t.caps[0] >> 18 & 1 != 0, pidns: t.pidns.id(), euid: t.euid,
+                               fs_shared: crate::fs_shared_locked(&rq, pid, false) },
             None => return -3,
         }
     };
@@ -1131,16 +1142,11 @@ pub fn join(items: alloc::vec::Vec<(usize, NsRef)>, alone: bool, chrooted: bool)
     let mut old: alloc::vec::Vec<NsRef> = alloc::vec::Vec::new();
     {
         let mut rq = crate::RUN_QUEUE.lock();
-        let Some(t) = rq.find_pid(pid) else { return -3 };
-        // A mount-namespace join replaces the task's fs struct view: refuse
-        // while root/cwd are shared with other tasks (CLONE_FS), before any
-        // entry is applied.
-        if items.iter().any(|(k, _)| *k == 4) && t.fs_id != 0 {
-            let fid = t.fs_id;
-            if rq.live_slots().filter_map(|i| rq.get(i)).any(|o| o.pid != pid && o.fs_id == fid && o.state != crate::task::TaskState::Zombie) {
-                return -22;
-            }
-        }
+        // A mount-namespace join replaces the task's fs struct view, and a
+        // user-namespace join grants rights that must not reach the root of
+        // a task outside it: refuse while root/cwd are shared with other
+        // tasks (CLONE_FS), before any entry is applied.
+        if items.iter().any(|(k, _)| matches!(*k, 0 | 4)) && crate::fs_shared_locked(&rq, pid, false) { return -22; }
         let Some(t) = rq.find_pid_mut(pid) else { return -3 };
         for (kind, n) in items {
             match kind {
@@ -1241,6 +1247,10 @@ pub fn setns_fd(kind: usize, id: NsId, nstype: usize, alone: bool, chrooted: boo
 pub fn setns_pid(tgid: u32, flags: usize, alone: bool, chrooted: bool) -> isize {
     const KNOWN: usize = CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
     if flags == 0 || flags & !KNOWN != 0 { return -22; }
+    // Linux validate_nsset: the right to look into the process, as for its
+    // /proc/<pid>/ns files.
+    let r = crate::cred::ptrace_attach_check(tgid);
+    if r < 0 { return r; }
     let mut items = alloc::vec::Vec::new();
     {
         let rq = crate::RUN_QUEUE.lock();

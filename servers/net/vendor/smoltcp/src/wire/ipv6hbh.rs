@@ -61,6 +61,9 @@ impl<'a, T: AsRef<[u8]> + AsMut<[u8]> + ?Sized> Header<&'a mut T> {
 #[derive(Debug, PartialEq, Eq, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Repr<'a> {
+    /// LEANDROS: at most IPV6_HBH_MAX_OPTIONS, the rest is left out: who must
+    /// look at every option of a received header iterates over them
+    /// (`Ipv6OptionsIterator`), as `process_hopbyhop` does.
     pub options: heapless::Vec<Ipv6OptionRepr<'a>, { crate::config::IPV6_HBH_MAX_OPTIONS }>,
 }
 
