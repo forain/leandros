@@ -8824,8 +8824,7 @@ fn vfs_write(pid: u32, fd: usize, file: &vfs::FileRef, ap: u64, nonblock: bool, 
     if !nonblock && !file.is_held() && count > vfs::PIPE_BUF && vfs::pipe_end_of(pid, fd).map_or(false, |(_, w)| w) {
         let mut done = 0usize;
         while done < count {
-            let rem = count - done;
-            prefault_user(buf_ptr + done, rem.min(vfs::PIPE_RING_SIZE));
+            let rem = count - done; // absent pages: the VFS brings them in when its copy meets one
             let m = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, (buf_ptr + done) as u64, rem as u64, ap]);
             let mut n = block_until_ready(false,
                 || vfs_reply_val(&vfs::handle_held(&m, pid, file)),
