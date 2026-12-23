@@ -3019,7 +3019,9 @@ impl AddressSpace {
             let right_count = if tail.len() <= split_idx { tail.count_present() } else { had - r.lazy_pages.count_present().min(had) };
             r.lazy_count = had - right_count.min(had);
             self.rss = self.rss.saturating_sub(had - r.lazy_count);
-            let right_off = r.file_off + split_bytes;
+            // Only the bytes of a file or a tmpfs object have an offset. Plain memory keeps 0, or `try_join` would never take
+            // the two halves for equal again.
+            let right_off = if r.file_cap == 0 && r.vmo == 0 && r.map_flags & MAP_FILE_COPY == 0 { r.file_off } else { r.file_off + split_bytes };
             let right_len = orig_len.saturating_sub(split_bytes);
             if is_file_backed(r.file_cap) && r.file_len > split_bytes {
                 r.file_len = split_bytes;
