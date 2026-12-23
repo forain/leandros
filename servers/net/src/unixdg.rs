@@ -275,7 +275,7 @@ pub(super) fn autobind(pid: u32, fd: usize) -> Result<(), i32> {
             if tries > 0x10_0000 { return Err(-98); }
         }
         let Some(idx) = bound.iter().position(|b| !b.in_use) else { return Err(-12) };
-        bound[idx] = BoundPath { in_use: true, path: pbytes, path_len: 6, sock_id, is_abstract: true,
+        bound[idx] = BoundPath { in_use: true, path: pbytes, path_len: 6, sock_id, shut: 0, is_abstract: true,
                                  sock_type: SOCK_DGRAM as u8, netns: nsid, refs: 1,
                                  _owner_pid: pid, _owner_sock: slot };
         idx

@@ -91,9 +91,9 @@ fn bcast_net() -> bool {
     v == 2
 }
 
-/// What a UDP socket's shutdown adds to poll (Linux `datagram_poll`): SHUT_RD
+/// What the shutdown of a UDP or TCP socket adds to poll (Linux `datagram_poll`, `tcp_poll`): SHUT_RD
 /// is readable-at-EOF, both directions a hangup.
-fn udp_shut_events(shut: u8) -> u64 {
+fn shut_events(shut: u8) -> u64 {
     let mut ev = 0;
     if shut & SHUT_RD_BIT != 0 { ev |= POLLIN | POLLRDHUP; }
     if shut & (SHUT_RD_BIT | SHUT_WR_BIT) == SHUT_RD_BIT | SHUT_WR_BIT { ev |= POLLHUP; }
@@ -1108,6 +1108,8 @@ struct BoundPath {
     sock_type:  u8,
     /// Network namespace of the binder: abstract names are scoped by it.
     netns:      u16,
+    /// shutdown() of a listener (`SHUT_RD_BIT`, `SHUT_WR_BIT`).
+    shut:       u8,
     /// How many things still hold this bound address: one per `UnixListening`
     /// fd naming it, plus one per in-flight SCM_RIGHTS copy. The address stops
     /// resolving only when the LAST of them goes away.
@@ -1126,7 +1128,7 @@ struct BoundPath {
 impl BoundPath {
     const fn new() -> Self {
         Self { in_use: false, path: [0u8; PATH_MAX], path_len: 0,
-               sock_id: 0, is_abstract: false, sock_type: 0, netns: 0, refs: 0,
+               sock_id: 0, is_abstract: false, sock_type: 0, netns: 0, shut: 0, refs: 0,
                _owner_pid: 0, _owner_sock: 0 }
     }
 }
@@ -1354,7 +1356,7 @@ struct SockOpts {
     /// UDP_SEGMENT (UDP GSO) as a socket option: a send longer than this
     /// leaves as datagrams of this size. 0 = off.
     gso:       u16,
-    /// shutdown() of a UDP socket: `SHUT_RD_BIT` / `SHUT_WR_BIT`.
+    /// shutdown() of a datagram or TCP socket: `SHUT_RD_BIT` / `SHUT_WR_BIT`.
     shut:      u8,
     /// IP_MULTICAST_LOOP turned off (Linux default: on).
     mc_noloop: bool,
@@ -4872,7 +4874,7 @@ pub fn force_bind_unix(path_str: &str, _port: u32) {
             path,
             path_len,
             sock_id: alloc_sock_id(),
-            is_abstract: false, sock_type: 0, netns: 0,
+            is_abstract: false, sock_type: 0, netns: 0, shut: 0,
             // No fd names this one — it is bound on behalf of the system, and
             // the single reference is what keeps it alive for good.
             refs: 1,
@@ -5297,7 +5299,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Optio
                 None => return err_reply(-12),
             };
             bound[idx] = BoundPath { in_use: true, path: pbytes, path_len,
-                                     sock_id, is_abstract, sock_type: bind_ty, netns: if is_abstract { nsid_b } else { 0 }, refs: 1,
+                                     sock_id, is_abstract, sock_type: bind_ty, shut: 0, netns: if is_abstract { nsid_b } else { 0 }, refs: 1,
                                      _owner_pid: pid, _owner_sock: slot };
             drop(bound);
             // A datagram socket receives into an inbox keyed by its sock_id,
@@ -5549,12 +5551,12 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
             // Only pair a pending connect that targeted *this* listener's
             // address (matched by its unique sock_id), so multiple concurrent
             // listeners each accept their own connectors.
-            let listen_sock_id = {
+            let (listen_sock_id, shut) = {
                 let bound = BOUND_PATHS.lock();
                 if bound_idx >= MAX_BOUND || !bound[bound_idx].in_use {
                     return err_reply(-11); // listener's address gone → nothing to accept
                 }
-                bound[bound_idx].sock_id
+                (bound[bound_idx].sock_id, bound[bound_idx].shut)
             };
             let l_pc = sock_opts(listen_ofd).passcred;
             let mut tbls = SOCK_TABLES.lock();
@@ -5656,6 +5658,8 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                     sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::UNIX, conn_idx as u32));
                     val_reply((new_slot + SOCK_FD_BASE) as u64)
                 }
+                // shutdown(SHUT_RD) of the listener, and its backlog is empty.
+                None if shut & SHUT_RD_BIT != 0 => err_reply(-22),
                 None => {
                     // SOCK_TABLES is still held by the scan above, and a
                     // per-byte serial write takes the console's lock — release
@@ -5935,6 +5939,8 @@ fn inet_disconnect(pid: u32, slot: usize) -> Option<Message> {
 fn tcp_unconnect(tbl: &mut ProcSockTable, slot: usize, lock: u8, addr: IpAddress) {
     let e = &mut tbl.socks[slot];
     e.connecting = false;
+    let mut o = sock_opts(e.ofd);
+    if o.shut != 0 { o.shut = 0; set_sock_opts(e.ofd, o); }
     if lock & BIND_PORT_LOCK != 0 && e.bound_port != 0 {
         e.state = SockState::InetBound { domain: e.domain, sock_type: e.sock_type,
                                          local_endpoint: IpEndpoint::new(addr, e.bound_port) };
@@ -6236,6 +6242,9 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
         // A stream or seqpacket connect to another kind of socket (a datagram
         // name) is EPROTOTYPE, before any embryo exists.
         if tgt_ty != 0 && sock_entry(pid, fd).map_or(false, |e| e.sock_type & 0xf != tgt_ty) { return err_reply(-91); }
+
+        // A listener that was shut down takes nobody any more.
+        if BOUND_PATHS.lock().iter().any(|b| b.in_use && b.sock_id == sock_id && b.shut & SHUT_RD_BIT != 0) { return err_reply(-111); }
 
         // The connecting socket becomes end A at accept time; capture its creds.
         let cred = Ucred { pid, uid: sched::euid_of(pid), gid: sched::egid_of(pid) };
@@ -7316,7 +7325,8 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                             let e = tcp_connect_status(pid, fd);
                             return if e < 0 && e != -11 { err_reply(e as i32) } else { val_reply(0) };
                         }
-                        return err_reply(-11);
+                        // shutdown(SHUT_RD): end of file.
+                        return if sock_opts(ofd).shut & SHUT_RD_BIT != 0 { val_reply(0) } else { err_reply(-11) };
                     }
                     // Sized to what is queued: a 64 KiB read() of a socket
                     // holding one segment does not zero 64 KiB.
@@ -8740,6 +8750,27 @@ fn handle_shutdown(pid: u32, fd: usize, how: usize) -> Message {
     };
 
     if let Some(e) = unixdg::dg_entry(pid, fd) { return unixdg::shutdown(&e, how); }
+    let bits = match how { SHUT_RD => SHUT_RD_BIT, SHUT_WR => SHUT_WR_BIT, _ => SHUT_RD_BIT | SHUT_WR_BIT };
+
+    // A listener: this is how another thread is told to stop accepting (a
+    // close() does not reach its blocked accept(), see `hold`). accept()
+    // answers EINVAL from now on, connect() ECONNREFUSED. A TCP listener is
+    // unconnected again (Linux inet_shutdown: tcp_disconnect).
+    match state {
+        SockState::InetListening { .. } =>
+            return if bits & SHUT_RD_BIT != 0 { inet_disconnect(pid, slot).unwrap_or_else(|| err_reply(-9)) } else { ok_reply() },
+        SockState::UnixListening { bound_idx } => {
+            let sock_id = {
+                let mut bound = BOUND_PATHS.lock();
+                let Some(b) = bound.get_mut(bound_idx).filter(|b| b.in_use) else { return err_reply(-9) };
+                b.shut |= bits;
+                b.sock_id
+            };
+            sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::UNIX, sock_id as u32));
+            return ok_reply();
+        }
+        _ => {}
+    }
 
     let unix_end = match state {
         SockState::UnixConnected { conn_idx, is_a } => Some((conn_idx, is_a)),
@@ -8773,7 +8804,6 @@ fn handle_shutdown(pid: u32, fd: usize, how: usize) -> Message {
         // wants: its thread blocked in recvfrom returns 0. Unconnected, the
         // same happens and the answer is ENOTCONN.
         if sock_type == SOCK_DGRAM as u8 {
-            let bits = match how { SHUT_RD => SHUT_RD_BIT, SHUT_WR => SHUT_WR_BIT, _ => SHUT_RD_BIT | SHUT_WR_BIT };
             let mut o = sock_opts(ofd);
             o.shut |= bits;
             set_sock_opts(ofd, o);
@@ -8785,13 +8815,19 @@ fn handle_shutdown(pid: u32, fd: usize, how: usize) -> Message {
         // Retiring the write direction on TCP is the FIN and nothing else: the
         // fd, the smoltcp handle and the port stay this socket's until
         // handle_close tears them down (and parks the port in TIME_WAIT).
-        // SHUT_RD has no wire effect: accepted and nothing done, as on Linux.
+        // SHUT_RD has no wire effect: a recv() that finds nothing queued
+        // answers end of file, also one that is blocked now (its waiters are
+        // woken on the way out); what still arrives can be read, as on Linux.
         // Only a stream socket has a `tcp::Socket` behind the handle; `get_mut`
         // on the wrong socket type panics.
-        if sock_type == SOCK_STREAM as u8 && (how == SHUT_WR || how == SHUT_RDWR) {
+        if sock_type == SOCK_STREAM as u8 {
+            let mut o = sock_opts(ofd);
+            o.shut |= bits;
+            set_sock_opts(ofd, o);
             let mut stack = stack_for(sid);
             if let Some(ref mut s) = *stack {
-                s.socket_set.get_mut::<tcp::Socket>(socket_handle).close();
+                if bits & SHUT_WR_BIT != 0 { s.socket_set.get_mut::<tcp::Socket>(socket_handle).close(); }
+                bump_seq(s, socket_handle);
             }
         }
         return ok_reply();
@@ -10446,9 +10482,9 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             // against any listener in the system. Without this filter a connect
             // to one listener made every listener report POLLIN — spurious
             // wakeups / thundering herd under real blocking (K1-C handoff #1).
-            let listen_sock_id = {
+            let (listen_sock_id, shut) = {
                 let bound = BOUND_PATHS.lock();
-                if !bound[bound_idx].in_use { 0 } else { bound[bound_idx].sock_id }
+                if !bound[bound_idx].in_use { (0, 0) } else { (bound[bound_idx].sock_id, bound[bound_idx].shut) }
             };
             let pending = listen_sock_id != 0
                 && unix_backlog_head(&UNIX_CONNS.lock(), listen_sock_id).is_some();
@@ -10458,7 +10494,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
                 // Foreign: connect() wakes it bit-only (handle_connect).
                 Some(sched::PollTag::foreign(sched::poll_tag(sched::poll_class::UNIX, listen_sock_id as u32)))
             } else { None };
-            (if pending { POLLIN } else { 0 }, None, tag)
+            (if pending { POLLIN } else { 0 } | shut_events(shut), None, tag)
         }
         // A wildcard UDP server: readable when any of its stacks holds a
         // datagram; its edge-seq is the sum of its sockets' (any one moving
@@ -10484,12 +10520,12 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
                 if sd == sid { writable = u.can_send(); }
             }
             let mut ev = (if readable { POLLIN } else { 0 }) | (if writable { POLLOUT } else { 0 });
-            ev |= udp_shut_events(shut);
+            ev |= shut_events(shut);
             (ev, Some(seq), sock_tag(&ent))
         }
         SockState::InetConnected { socket_handle, sid, .. } => {
             drop(tbls);
-            let shut = if sock_type == SOCK_DGRAM as u8 { sock_opts(ofd).shut } else { 0 };
+            let shut = sock_opts(ofd).shut;
             let mut stack = stack_for(sid);
             // TCP and UDP carry the edge-seq (see NetStack::inet_seq) so
             // EPOLLET works: tokio registers every TcpStream and UdpSocket
@@ -10529,7 +10565,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
                         return net_poll_reply(ev, None,
                             sock_tag(&ent));
                     }
-                    ev
+                    ev | shut_events(shut)
                 } else {
                     seq = Some(s.inet_seq.get(&socket_handle).copied().unwrap_or(0));
                     let socket = s.socket_set.get_mut::<udp::Socket>(socket_handle);
@@ -10541,7 +10577,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
                     // (EAGAIN) becomes writable again when the daemon drains
                     // it, which is the edge an EPOLLET writer waits for.
                     if socket.can_send() { ev |= POLLOUT; }
-                    ev | udp_shut_events(shut)
+                    ev | shut_events(shut)
                 }
             } else {
                 0

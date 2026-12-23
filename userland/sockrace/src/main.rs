@@ -441,6 +441,51 @@ fn redirect_send(o: &mut Out) {
 
 extern "C" fn nothing(_: i32) {}
 
+/// shutdown() is how a thread stops another one that is blocked: it wakes the call also when close() follows.
+fn stop(o: &mut Out) {
+    for (name, dom, ty) in KINDS {
+        for (what, call) in [(Do::Recv, "recv"), (Do::RecvMsg, "recvmsg")] {
+            for how in [0, 2] {
+                let s = link(dom, ty);
+                let t = block(s[0], what);
+                let rc = unsafe { shutdown(s[0], how) };
+                shut(s[0]);
+                let r = t.wait().map(|x| x.0);
+                o.say(rc == 0 && r == Some(Ok(0)), &format!("shutdown({how}) and close stop a {call}, {name}"), &format!("shutdown {rc}, returned {r:?}"));
+                shut(s[1]);
+            }
+        }
+        if ty == DGRAM { continue; }
+        for how in [0, 2] {
+            let (l, a) = sock(dom, ty);
+            let t = block(l, Do::Accept);
+            let d = unsafe { dup(l) };
+            let rc = unsafe { shutdown(l, how) };
+            shut(l);
+            let r = t.wait().map(|x| x.0);
+            let c = conn(dom, ty, &a);
+            let again = res(unsafe { accept(d, std::ptr::null_mut(), std::ptr::null_mut()) } as isize);
+            o.say(rc == 0 && r == Some(Err(22)) && c == Err(111) && again == Err(22), &format!("shutdown({how}) and close stop an accept, {name}"),
+                  &format!("shutdown {rc}, returned {r:?}, connect afterwards {c:?}, accept afterwards {again:?}"));
+            shut(d);
+        }
+    }
+    // What was queued, and what still arrives, can be read after shutdown(SHUT_RD) of a TCP socket.
+    let s = link(INET, STREAM);
+    put(s[1], b"abc");
+    ms(50);
+    let mut b = [0u8; 8];
+    let mut get = || { let n = res(unsafe { recv(s[0], b.as_mut_ptr(), 8, 0) }); (n, b[..n.unwrap_or(0)].to_vec()) };
+    unsafe { shutdown(s[0], 0); }
+    let (x, y) = (get(), get());
+    put(s[1], b"de");
+    ms(50);
+    let z = get();
+    o.say(x.1 == b"abc" && y.0 == Ok(0) && z.1 == b"de", "recv after shutdown(SHUT_RD), tcp", &format!("queued {x:?}, then {y:?}, after another send {z:?}"));
+    shut(s[0]);
+    shut(s[1]);
+}
+
 /// Each way a call can end after its descriptor went: the socket goes with it.
 fn ends(o: &mut Out) {
     let a = SigAct { f: nothing as *const () as usize, mask: [0; 16], flags: 0, rest: 0 };
@@ -691,7 +736,7 @@ fn main() {
         Some("-sleep") => { ms(20_000); return; }
         Some("-c") if a.len() >= 2 => a[1].as_str(),
         None => "",
-        _ => { eprintln!("usage: sockrace [-c foreign|redirect|accept|send|ends|twice|nomem [secs] | -b]"); std::process::exit(2); }
+        _ => { eprintln!("usage: sockrace [-c foreign|redirect|accept|send|stop|ends|twice|nomem [secs] | -b]"); std::process::exit(2); }
     };
     let secs = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
     let mut o = Out { bad: 0 };
@@ -700,6 +745,7 @@ fn main() {
     if on("redirect") { redirect(&mut o); }
     if on("accept") { redirect_accept(&mut o); }
     if on("send") { redirect_send(&mut o); }
+    if on("stop") { stop(&mut o); }
     if on("ends") { ends(&mut o); }
     if on("twice") { twice(&mut o); }
     if only == "nomem" { nomem(&mut o, a.get(2).map_or(true, |s| s != "off")); }
