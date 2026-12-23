@@ -9964,7 +9964,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         ms.cache.run_bad = false;
         if !stuck && (recovered > 0 || reaped > 0 || foreign || lx_mount_cp) && !ms.read_only {
             // A commit that could not read or write what it needs leaves the volume as it was; the next mount recovers again.
-            let _cp = if sched::irqctx::can_sleep() && sched::current_pid() != 0 { Some(CP_MUTEX.lock()) } else { None };
+            let _cp = if sched::irqctx::can_sleep() && sched::current_pid() != 0 { Some(CP_SEQ[place.idx].lock.lock()) } else { None };
             stuck = !write_checkpoint(ms, false) && io_err(dev_idx);
         }
         if stuck && ms.cache.no_slot { *shared_out = Some(MountRes::Failed(-12)); return None; }
