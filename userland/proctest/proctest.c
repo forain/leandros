@@ -2678,6 +2678,23 @@ static void task_links(void) {
         snprintf(p, sizeof p, "%s/setgroups", d);
         if (pt_slurp(p, a, sizeof a) <= 0 || (strcmp(a, "allow\n") && strcmp(a, "deny\n"))) goto bad;
     }
+    /* The folder a process went to by /proc/self is its own, also for its child. */
+    t = 20;
+    snprintf(p, sizeof p, "child");
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        if (chdir("/proc/self")) _exit(1);
+        snprintf(b, sizeof b, "/proc/%d", (int)getpid());
+        pid_t g = fork();
+        if (g == 0) _exit(!getcwd(a, sizeof a) || strcmp(a, b) || stat(".", &st) || stat(b, &want) || st.st_ino != want.st_ino);
+        int s = -1;
+        waitpid(g, &s, 0);
+        _exit(s ? 2 : 0);
+    }
+    int cs = -1;
+    waitpid(c, &cs, 0);
+    if (cs) goto bad;
     /* A thread of another process is not there. */
     t = 30;
     snprintf(p, sizeof p, "/proc/1/task/%d/cwd", td_tid);

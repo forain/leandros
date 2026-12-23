@@ -12960,6 +12960,24 @@ pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
     (b"loginuid", 8, 0o644, true), (b"sessionid", 8, 0o444, true),
     (b"exe", 10, 0o777, true), (b"cwd", 10, 0o777, true), (b"root", 10, 0o777, true),
 ];
+/// Why [`mode_allows`] refuses a write: a text of /proc has an errno of its own when the descriptor is open for writing.
+fn no_write_errno(kind: &VnodeKind, flags: u32) -> i32 {
+    match kind {
+        VnodeKind::TmpFile { idx, .. } if flags & O_PATH == 0 && matches!(flags & 3, O_WRONLY | O_RDWR) => proc_write_errno(*idx),
+        _ => -9,
+    }
+}
+/// A write to a text of /proc that takes none, through a descriptor open for writing: EINVAL for a file of a process
+/// (`gen_proc_self_file`), EIO for one of the system, as on Linux. EBADF for what is no such text.
+fn proc_write_errno(idx: usize) -> i32 {
+    let tmp = TMP_FILES.lock();
+    match tmp[idx].snap() {
+        Snap::Proc => match tmp[idx].path().strip_prefix(b"/tmp/.proc_") { Some(n) if n == b"cmdline" || n.first().is_some_and(|c| c.is_ascii_digit()) => -22, _ => -5 },
+        Snap::System => -5,
+        _ => -9,
+    }
+}
+
 /// The `i`-th row of [`PROC_PID_ENTRIES`] visible in a process directory (`with_task`) or a thread directory.
 pub fn proc_pid_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8, u32)> {
     PROC_PID_ENTRIES.iter().filter(|e| e.3 || with_task).nth(i).map(|e| (e.0, e.1, e.2))
@@ -15034,7 +15052,11 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
     if count == 0 { return val_reply(0); }
     let (mut tbls, mut own) = (TblSlot::new(), None);
     let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
-    if !mode_allows(&ent.kind, ent.flags, true) { return err_reply(-9); }
+    if !mode_allows(&ent.kind, ent.flags, true) {
+        let (kind, flags) = (ent.kind, ent.flags);
+        drop(tbls);
+        return err_reply(no_write_errno(&kind, flags));
+    }
     let buf = buf_ptr as *const u8;
     match &mut ent.kind {
         VnodeKind::DevFull => err_reply(-28), // ENOSPC
@@ -15119,8 +15141,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             match snap {
                 Snap::No => {}
                 Snap::Set(w) => return snap_write(pid, idx, w, buf, count),
-                Snap::Proc => return err_reply(-22),
-                Snap::System => return err_reply(-5),
+                Snap::Proc | Snap::System => return err_reply(proc_write_errno(idx)),
                 Snap::Cgroup(_) => return err_reply(-9),
             }
             // RLIMIT_FSIZE (RUN_QUEUE: before the tmpfs locks).
@@ -19906,6 +19927,7 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
     // A DRM reference released from a clobbered destination inode, held until
     // the TMP_FILES guard is gone (see `DMABUF_RELEASE`).
     let mut clobbered_obj: Option<u32> = None;
+    let mut clobbered = false;
     let mut tmp = TMP_FILES.lock();
     // Search on the source's parent legitimises the lookup that follows.
     let old_parent = match tmp_parent(old) { Some(p) => p, None => return err_reply(-16) };
@@ -19967,12 +19989,15 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
         // but the reference is threaded out regardless rather than relying on
         // that, and it is released only once TMP_FILES is gone.
         clobbered_obj = tmp_drop_name(&mut tmp, didx, open_fds);
+        clobbered = true;
     }
 
     if !src_is_dir {
         tmp.set_path(idx, new);
         drop(tmp);
         dmabuf_release(clobbered_obj.unwrap_or(0));
+        if clobbered { pool_exe_moved(new, None); }
+        pool_exe_moved(old, Some(new));
         return ok_reply();
     }
 
@@ -19989,8 +20014,16 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
     }
     drop(tmp);
     dmabuf_release(clobbered_obj.unwrap_or(0));
+    pool_exe_moved(old, Some(new));
     ok_reply()
 }
+
+/// A program was run from the tmpfs pool since the boot: until then its renames and removals have nobody to tell.
+static POOL_RAN: atomic::AtomicBool = atomic::AtomicBool::new(false);
+/// `path` is going to be the program of a process.
+pub fn exe_runs(path: &[u8]) { if is_tmp_path(path) { POOL_RAN.store(true, atomic::Ordering::Release); } }
+/// `/proc/<pid>/exe` follows a file of the pool (`sched::exe_moved`; the other file systems tell it by `fscore::textbusy::MOVED`).
+fn pool_exe_moved(old: &[u8], new: Option<&[u8]>) { if POOL_RAN.load(atomic::Ordering::Acquire) { sched::exe_moved(old, new, false); } }
 
 /// bindpin: unlinking the source of a file bind keeps the inode alive for the
 /// bind (Linux pins the dentry). The name moves to a hidden sibling and every
@@ -20093,6 +20126,7 @@ fn handle_unlink(pid: u32, path_ptr: usize) -> Message {
         // TMP_FILES gone before the device is touched (see `DMABUF_RELEASE`).
         drop(tmp);
         dmabuf_release(freed_obj.unwrap_or(0));
+        if reply_val(&reply) >= 0 { pool_exe_moved(path, None); }
         return reply;
     }
     if let Some(port) = find_mount_port(raw) {
