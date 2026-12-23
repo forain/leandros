@@ -33,6 +33,7 @@ impl SuperOps for Late {
     fn statfs(&self) -> R<StatFs> { self.ram.statfs() }
     fn sync_fs(&self, w: bool) -> R<()> { self.ram.sync_fs(w) }
     fn iget(&self, i: Ino, g: Gen) -> R<Attr> { self.ram.iget(i, g) }
+    fn trait_mutations(&self) -> bool { true }
 }
 impl InodeOps for Late {
     fn lookup(&self, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.ram.lookup(d, n, cx) }
@@ -66,6 +67,7 @@ fn a_name_made_again_during_its_removal_is_found() {
             _ => call(sv, VFS_MKDIR, &[xp, 0o755]),
         };
         let fd = call(&sv, VFS_OPEN, &[yp, 0o302, 0o644]);
+        assert!(fd >= 0, "{fd}");
         assert_eq!(call(&sv, VFS_CLOSE, &[fd as u64]), 0);
         assert_eq!(make(&sv, if rmdir { VFS_MKDIR } else { VFS_OPEN }), 0);
         let other = sv.clone();
