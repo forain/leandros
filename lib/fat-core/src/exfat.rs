@@ -406,14 +406,18 @@ impl<D: BlockDev> ExfatVolume<D> {
         }
         Ok(b[0] >> (i % 8) & 1 != 0)
     }
-    /// Number of allocated clusters according to the bitmap.
+    /// Number of allocated clusters according to the bitmap. Reads as much of it as the volume has clusters, whatever its length says.
     pub fn count_allocated(&self) -> Result<u64> {
         let total = self.g.cluster_count as u64;
         let mut buf = [0u8; 4096];
         let mut off = 0u64;
         let mut n = 0u64;
-        while off < self.bitmap.len {
-            let got = read_stream(self, &self.bitmap, off, &mut buf)?;
+        let len = self.bitmap.len.min(total.div_ceil(8));
+        let mut hint = Hint::default();
+        while off < len {
+            let want = (len - off).min(buf.len() as u64) as usize;
+            let part = buf.get_mut(..want).ok_or(Error::OutOfRange)?;
+            let got = read_stream_hint(self, &self.bitmap, off, part, &mut hint)?;
             if got == 0 {
                 return Err(Error::ChainShort);
             }

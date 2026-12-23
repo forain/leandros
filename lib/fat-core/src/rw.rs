@@ -5,12 +5,14 @@
 //!   1. the dirty flag; chains and bitmap bits of new clusters. Nothing points at them yet. File data was written before.
 //!   2. the link from the old last cluster of a grown file to the new ones; the source name of a rename that replaces a file.
 //!   3. directory entries: new names, sizes, start clusters.
-//!   4. removed names; the new end of a chain that was cut.
+//!   4. removed names; after them the new end of a chain that was cut.
 //!   5. freed clusters, FSInfo.
 //! A cut leaves lost clusters, or a chain longer than its file, never a file that uses another one's clusters. The one exception
 //! is a plain move to a name in another sector: the new name is written first, as Linux does, so for a moment both exist.
+//! (FAT12 only: one entry in 341 lies in two sectors. They go out in one request, but a device that tears it leaves a wrong link.)
 //! What a commit frees (clusters, directory slots, names) is not used again before it is through: an operation that needs it is
-//! undone, the batch is committed, and it runs again (`NeedCommit`).
+//! undone, the batch is committed, and it runs again (`NeedCommit`). Only file clusters that never were on the device are free
+//! at once: no staged sector lies in them.
 //!
 //! DATA goes from the caller straight to the device (`map` tells where); only sizes and chains pass through here. `valid` is the
 //! length up to which the device holds the file's own bytes; what lies between it and the size reads as zeros. exFAT stores
@@ -42,6 +44,11 @@ const DIRS_ENTS_TOTAL: usize = 200_000;
 const DIRS_MAX: usize = 64;
 /// Inodes kept.
 const NODES_MAX: usize = 65_536;
+/// Pieces of 12 bytes in the cluster maps of all inodes before maps are dropped (48 MiB), and in the map of one.
+const RUNS_MAX: usize = 4 << 20;
+const RUNS_FILE: usize = 4 << 20;
+/// Smaller maps are not worth dropping: with NODES_MAX of them there is room for others.
+const RUNS_FEW: usize = 16;
 /// Clusters a FAT chain may be longer than its file before it counts as a loop.
 const SURPLUS_MAX: u64 = 65_536;
 const IO_BYTES: usize = 65_536;
@@ -106,7 +113,7 @@ struct Node {
     /// Start cluster and NoFatChain flag as the entry on the device has them.
     first: u32,
     nfc: bool,
-    /// Clusters of `ext` that the chain on the device has too. The rest was allocated since the last commit.
+    /// Clusters of `ext` (also when it was dropped, `drop_maps`) that the chain on the device has too. The rest was allocated since the last commit.
     dc: u32,
     /// The chain on the device goes on after cluster `dc`; its end is written with the next commit.
     cut: bool,
@@ -198,6 +205,10 @@ pub struct RwFs<D: BlockDevMut> {
     next_no: u64,
     /// Drop unused inodes when there are more than this.
     node_cap: usize,
+    /// Pieces read into cluster maps since they were last counted, on top of those counted, and the number to count again at.
+    runs: usize,
+    runs_max: usize,
+    runs_cap: usize,
     dirs: BTreeMap<u64, DirMap>,
     stamp: u64,
     /// Unlinked files still in use.
@@ -207,7 +218,7 @@ pub struct RwFs<D: BlockDevMut> {
 
     // the batch
     dirty: BTreeSet<u64>,
-    /// Clusters freed on the device by the next commit (start, len) and their number.
+    /// Clusters freed on the device by the next commit (start, len) and their number; a removed directory's may be free there already.
     frees: Vec<(u32, u32)>,
     freed: u64,
     /// Clusters allocated in memory only.
@@ -217,8 +228,11 @@ pub struct RwFs<D: BlockDevMut> {
     /// Slots (device offset) and names (folded, with their directory) whose removal is not on the device.
     del_slots: BTreeSet<u64>,
     del_names: BTreeSet<(u64, Vec<u16>)>,
-    /// Slots to give to the directory maps after the commit.
+    /// Slots to give to the directory maps after the commit. Like `del_names` by inode number, so without those of removed
+    /// directories: the number may be another directory's before the commit.
     give: Vec<(u64, u32, u32)>,
+    /// The batch moves a directory to another parent.
+    dir_moved: bool,
     /// Something was written since the last flush.
     unflushed: bool,
 
@@ -308,6 +322,9 @@ impl<D: BlockDevMut> RwFs<D> {
             by_pos: BTreeMap::new(),
             moved: BTreeSet::new(),
             next_no: COUNTER_BASE,
+            runs: 0,
+            runs_max: RUNS_MAX,
+            runs_cap: RUNS_MAX,
             node_cap: NODES_MAX,
             dirs: BTreeMap::new(),
             stamp: 0,
@@ -321,6 +338,7 @@ impl<D: BlockDevMut> RwFs<D> {
             del_slots: BTreeSet::new(),
             del_names: BTreeSet::new(),
             give: Vec::new(),
+            dir_moved: false,
             unflushed: false,
             op_alloc: Vec::new(),
             op_grow: Vec::new(),
@@ -509,15 +527,22 @@ impl<D: BlockDevMut> RwFs<D> {
             None => (self.node(dir)?.ext.as_ref().ok_or(Error::NotDir)?.total() as u64 * self.cs / 32).min(u32::MAX as u64) as u32,
         })
     }
-    /// Device offset of slot `s` of directory `dir` (its clusters are loaded).
+    /// Device offset of slot `s` of directory `dir`.
     fn slot_off(&self, dir: u64, s: u32) -> Result<u64> {
         let b = s as u64 * 32;
         match self.fixed(dir) {
             Some((off, len)) if b < len => Ok(off + b),
             Some(_) => Err(Error::OutOfRange),
             None => {
-                let x = self.node(dir)?.ext.as_ref().ok_or(Error::NotDir)?;
-                let (c, _) = x.get((b / self.cs) as u32).ok_or(Error::OutOfRange)?;
+                let n = self.node(dir)?;
+                let i = b / self.cs;
+                let c = match &n.ext {
+                    Some(x) => x.get(i as u32).ok_or(Error::OutOfRange)?.0,
+                    None if !n.is_dir || i >= n.dc as u64 => return Err(Error::OutOfRange),
+                    // a commit that writes an entry after the map was dropped
+                    None if n.nfc => n.first + i as u32,
+                    None => vol!(self, v => crate::stream::cluster_at(v, n.first, false, i))?,
+                };
                 Ok(vol!(self, v => v.cluster_off(c))? + b % self.cs)
             }
         }
@@ -583,6 +608,41 @@ impl<D: BlockDevMut> RwFs<D> {
         if self.nodes.len() + self.by_pos.len() > self.node_cap {
             self.forget();
         }
+        self.trim_maps();
+    }
+    fn trim_maps(&mut self) {
+        if self.runs > self.runs_cap {
+            self.drop_maps(false);
+        }
+    }
+    /// For tests: the number of pieces kept.
+    pub fn limit_maps(&mut self, n: usize) {
+        (self.runs_max, self.runs_cap) = (n, n);
+    }
+    /// Drop cluster maps that can be read from the device again: those of inodes whose chain is there as the map has it. `all`: under
+    /// memory pressure; else because there are too many. Returns their number.
+    fn drop_maps(&mut self, all: bool) -> usize {
+        let (cs, exfat, few) = (self.cs, self.exfat, RUNS_FEW.min(self.runs_max));
+        let (mut left, mut gone) = (0, 0);
+        for (i, n) in self.nodes.iter_mut() {
+            let Some(x) = &n.ext else { continue };
+            let total = x.total();
+            // exFAT: the size says how much of the chain counts
+            let same = n.dc == total && !n.cut && (n.is_dir || !exfat || n.size.div_ceil(cs) == total as u64);
+            if *i == ROOT || total == 0 || !same || (!all && x.runs().len() < few) {
+                left += x.runs().len();
+                continue;
+            }
+            if n.is_dir && exfat {
+                (n.size, n.valid) = (total as u64 * cs, total as u64 * cs);
+            }
+            n.ext = None;
+            gone += 1;
+        }
+        self.runs = left;
+        // when most of them must stay, do not try again at every step
+        self.runs_cap = self.runs_max.max(left * 2);
+        gone
     }
     /// Drop every inode nothing depends on.
     fn forget(&mut self) {
@@ -591,7 +651,7 @@ impl<D: BlockDevMut> RwFs<D> {
             let parents: BTreeSet<u64> = self.nodes.values().map(|n| n.parent).collect();
             let (dirty, gaps, dirs) = (&self.dirty, &self.gaps, &mut self.dirs);
             self.nodes.retain(|i, n| {
-                let keep = *i == ROOT || n.users > 0 || n.dead || n.dc != n.ext.as_ref().map_or(0, |x| x.total()) || dirty.contains(i) || gaps.contains(i) || parents.contains(i);
+                let keep = *i == ROOT || n.users > 0 || n.dead || n.dc != n.ext.as_ref().map_or(n.dc, |x| x.total()) || n.cut || dirty.contains(i) || gaps.contains(i) || parents.contains(i);
                 if !keep {
                     dirs.remove(i);
                 }
@@ -615,11 +675,11 @@ impl<D: BlockDevMut> RwFs<D> {
         self.events.push(Event::Forget);
     }
 
-    /// Drop the directory maps (memory pressure). Returns their number.
+    /// Drop the directory and cluster maps (memory pressure). Returns their number.
     pub fn drop_dirs(&mut self) -> usize {
         let n = self.dirs.len();
         self.dirs.clear();
-        n
+        n + self.drop_maps(true)
     }
 
     fn ino_at(&mut self, pos: u64) -> u64 {
@@ -716,6 +776,11 @@ impl<D: BlockDevMut> RwFs<D> {
         Ok(ino)
     }
 
+    /// Pieces in the cluster maps in memory.
+    pub fn map_runs(&self) -> usize {
+        self.nodes.values().filter_map(|n| n.ext.as_ref()).map(|x| x.runs().len()).sum()
+    }
+
     /// Read the clusters of an inode.
     fn load_ext(&mut self, ino: u64) -> Result<()> {
         let n = self.node(ino)?;
@@ -738,8 +803,19 @@ impl<D: BlockDevMut> RwFs<D> {
                 let sized = self.exfat && ino != ROOT;
                 let limit = if n.is_dir { cap } else { want.saturating_add(SURPLUS_MAX) };
                 let mut w = vol!(self, v => Walker::new(v, n.first, false))?;
+                // A chain that comes back to a cluster it had never ends (Brent: compare with one that is moved up at every power of two).
+                let (mut mark, mut next) = (0, 1);
                 loop {
+                    if w.cur == mark {
+                        return Err(Error::ChainLoop);
+                    }
+                    if x.total() == next {
+                        (mark, next) = (w.cur, next.saturating_mul(2));
+                    }
                     x.push(w.cur, 1)?;
+                    if x.runs().len() > RUNS_FILE {
+                        return Err(Error::NoMem);
+                    }
                     if sized && x.total() as u64 >= want {
                         break;
                     }
@@ -754,7 +830,9 @@ impl<D: BlockDevMut> RwFs<D> {
         }
         let n = self.node_mut(ino)?;
         n.dc = x.total();
+        let runs = x.runs().len();
         n.ext = Some(x);
+        self.runs += runs;
         Ok(())
     }
 
@@ -768,6 +846,7 @@ impl<D: BlockDevMut> RwFs<D> {
         Ok((self.node_at(dir, s)?, exact))
     }
     pub fn stat(&mut self, ino: u64) -> Result<Stat> {
+        self.trim_maps();
         let mut nlink = 1;
         if self.node(ino)?.is_dir {
             self.ensure_map(ino)?;
@@ -794,6 +873,7 @@ impl<D: BlockDevMut> RwFs<D> {
     }
     /// The entries from slot `from` on: `f(name, inode, is a directory, slot to continue at)`, false stops.
     pub fn readdir(&mut self, dir: u64, from: u32, f: &mut dyn FnMut(&[u16], u64, bool, u32) -> bool) -> Result<()> {
+        self.trim_maps();
         self.ensure_map(dir)?;
         let mut at = from;
         loop {
@@ -895,7 +975,9 @@ impl<D: BlockDevMut> RwFs<D> {
         if (have as u64) < n.size.min(n.valid).div_ceil(self.cs) {
             return Err(Error::ChainShort); // a damaged file: its chain ends before its data does
         }
-        if n.cut {
+        if n.cut && !n.dead {
+            // the link to the new clusters and the new end of the chain are written in different phases; no commit writes a chain of a
+            // file without a name
             return Err(Error::NeedCommit);
         }
         let free = self.map.as_ref().map_or(0, |m| m.free());
@@ -920,25 +1002,27 @@ impl<D: BlockDevMut> RwFs<D> {
     /// Cut inode `ino` to `keep` clusters and free the rest.
     fn shrink(&mut self, ino: u64, keep: u32) {
         let Some(n) = self.nodes.get_mut(&ino) else { return };
-        let (dc, Some(x)) = (n.dc, n.ext.as_mut()) else { return };
+        let (dc, is_dir, Some(x)) = (n.dc, n.is_dir, n.ext.as_mut()) else { return };
         if x.total() > keep {
             self.free_gen += 1;
         }
         let (frees, freed, map, mem_only, was_dirty) = (&mut self.frees, &mut self.freed, &mut self.map, &mut self.mem_only, &mut self.was_dirty);
         x.truncate(keep, |fc, start, len| {
-            // the part that is on the device is freed there first, the rest was never seen
+            // The part that is on the device is freed there first, the rest was never seen. A directory keeps that too until
+            // the batch is through: changed sectors of it may be staged, and the commit writes them.
             let on = dc.saturating_sub(fc).min(len);
-            if on > 0 {
+            let hold = if is_dir { len } else { on };
+            if hold > 0 {
                 if frees.try_reserve(1).is_ok() {
-                    frees.push((start, on));
-                    *freed += on as u64;
+                    frees.push((start, hold));
+                    *freed += hold as u64;
                 } else {
                     *was_dirty = true; // lost clusters: fsck must look
                 }
             }
             if on < len {
-                if let Some(m) = map {
-                    m.release(start + on, len - on);
+                if let Some(m) = map.as_mut().filter(|_| hold < len) {
+                    m.release(start + hold, len - hold);
                 }
                 *mem_only = mem_only.saturating_sub((len - on) as u64);
             }
@@ -976,8 +1060,13 @@ impl<D: BlockDevMut> RwFs<D> {
         }
         self.load_map()?;
         self.trim();
-        if self.st().held() > 4 << 20 || self.frees.len() > 8192 || self.dirty.len() > 8192 {
+        // maps of changed files can be dropped after a commit only
+        let maps = self.runs_cap > self.runs_max && self.runs > self.runs_max;
+        if self.st().held() > 4 << 20 || self.frees.len() > 8192 || self.dirty.len() > 8192 || (maps && self.pending()) {
             self.commit(false)?;
+            if maps {
+                self.drop_maps(false);
+            }
         }
         for _ in 0..3 {
             let m = self.st().mark();
@@ -1270,6 +1359,8 @@ impl<D: BlockDevMut> RwFs<D> {
         self.dirty.remove(&ino);
         self.gaps.remove(&ino);
         self.dirs.remove(&ino);
+        self.give.retain(|g| g.0 != ino);
+        self.del_names.retain(|d| d.0 != ino);
         if users == 0 {
             self.drop_node(ino);
         } else {
@@ -1277,6 +1368,9 @@ impl<D: BlockDevMut> RwFs<D> {
         }
     }
     fn drop_node(&mut self, ino: u64) {
+        if self.load_ext(ino).is_err() {
+            self.was_dirty = true; // lost clusters: fsck must look
+        }
         self.shrink(ino, 0);
         self.nodes.remove(&ino);
         self.orphans.remove(&ino);
@@ -1439,6 +1533,11 @@ impl<D: BlockDevMut> RwFs<D> {
                 }
                 p = self.node(p)?.parent;
             }
+            if od != nd && self.dir_moved {
+                // Between the new names and the removal of the old ones the device has both. With one move that is a directory under
+                // two names, with two it can be a loop: b moved out of a, then a into b.
+                return Err(Error::NeedCommit);
+            }
         }
         let dst = self.find_slot(nd, nn);
         match dst {
@@ -1484,6 +1583,7 @@ impl<D: BlockDevMut> RwFs<D> {
                 self.moved_to(ino, nd, p);
             }
         }
+        self.dir_moved |= is_dir && od != nd;
         self.touch(od, now);
         self.touch(nd, now);
         Ok(())
@@ -1645,6 +1745,7 @@ impl<D: BlockDevMut> RwFs<D> {
     /// Where bytes `off..off + len` of a file are. Fills `out` in file order and returns the number of pieces; fewer bytes than
     /// asked for: `out` is full, or the file ends. `write`: up to the clusters allocated instead of the size, never zeros.
     pub fn map(&mut self, ino: u64, off: u64, len: u64, write: bool, out: &mut [Seg]) -> Result<usize> {
+        self.trim_maps();
         self.load_ext(ino)?;
         let n = self.node(ino)?;
         let x = n.ext.as_ref().ok_or(Error::Io)?;
@@ -1677,7 +1778,7 @@ impl<D: BlockDevMut> RwFs<D> {
         self.activity += 1;
         let cs = self.cs;
         let Some(n) = self.nodes.get_mut(&ino) else { return };
-        let end = end.min(n.ext.as_ref().map_or(0, |x| x.total() as u64 * cs));
+        let end = end.min(n.ext.as_ref().map_or(n.dc, |x| x.total()) as u64 * cs);
         if end > n.valid {
             n.valid = end;
             let full = n.valid >= n.size;
@@ -1961,10 +2062,14 @@ impl<D: BlockDevMut> RwFs<D> {
             self.st().write_phase(P_ENTRY, io)?;
             self.unflushed = true;
         }
-        // 4. removed names, cut chains
-        if plans.iter().any(|p| p.cut) || !self.st().phase_empty(P_DEL) {
+        // 4. removed names, then cut chains: a file that moved and was cut would else be longer than its chain under the old name
+        if !self.st().phase_empty(P_DEL) {
             self.barrier()?;
             self.st().write_phase(P_DEL, io)?;
+            self.unflushed = true;
+        }
+        if plans.iter().any(|p| p.cut) {
+            self.barrier()?;
             let mut w = Window::new(self.dev(), self.ss, self.fat, io.get_mut(..4096).ok_or(Error::OutOfRange)?);
             for p in plans.iter().filter(|p| p.cut) {
                 let (c, _) = self.node(p.ino)?.ext.as_ref().and_then(|x| x.get(p.nc - 1)).ok_or(Error::Io)?;
@@ -2060,6 +2165,7 @@ impl<D: BlockDevMut> RwFs<D> {
         self.fresh.clear();
         self.del_slots.clear();
         self.del_names.clear();
+        self.dir_moved = false;
         for (d, s, n) in core::mem::take(&mut self.give) {
             if let Some(f) = self.dirs.get_mut(&d).and_then(|m| m.free.as_mut()) {
                 f.give(s, n);
