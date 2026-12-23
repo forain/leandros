@@ -4577,6 +4577,14 @@ unsafe fn fsx_params_body() -> bool {
     let n = fsx_log(f, &mut b);
     ok = ok && fsx_stage(11, n > 0 && b[0] == b'e' && b[2] == b'f');
     close(f as i32); close(fd as i32);
+    // vfat is only read without fat.rw=1: CREATE says so, and with "ro" it has nothing against it. The device is opened by the
+    // attach, which this test leaves out.
+    let v = fsx_open(b"vfat\0");
+    if v == -19 { return ok; } // built without it
+    ok = ok && fsx_stage(12, v >= 0 && fsx_str(v, b"source\0", b"/dev/none\0") == 0 && fsx_cmd(v, FSC_CREATE) == FSX_NEG_EROFS);
+    let r = fsx_open(b"vfat\0");
+    ok = ok && fsx_stage(13, r >= 0 && fsx_str(r, b"source\0", b"/dev/none\0") == 0 && fsx_flag(r, b"ro\0") == 0 && fsx_cmd(r, FSC_CREATE) == 0);
+    close(v as i32); close(r as i32);
     ok
 }
 unsafe fn test_fsctx_params() -> bool { fsx_in_ns(b"fsctx_params\0", fsx_params_body) }
