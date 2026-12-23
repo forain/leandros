@@ -758,6 +758,11 @@ pub fn is_amsdu(frame: &[u8]) -> bool {
 /// De-aggregate an A-MSDU data frame, passing each subframe converted to
 /// Ethernet II to `f`. Returns the number of subframes delivered; a
 /// malformed trailing subframe ends the walk.
+///
+/// As mac80211 (`ieee80211_amsdu_to_8023s`), nothing is taken from a group
+/// addressed A-MSDU, from one that begins with an LLC/SNAP header (then it
+/// is a single MSDU), and from one of the AP with a subframe for another
+/// station.
 pub fn amsdu_to_ethernet(
     frame: &[u8],
     crypto_hdr: usize,
@@ -772,6 +777,17 @@ pub fn amsdu_to_ethernet(
         _ => return 0,
     }
     let body = &frame[l.start..l.end];
+    let from_ap = frame[1] & 0x03 == 0x02;
+    if frame[4] & 1 != 0 || body.starts_with(&LLC_SNAP_RFC1042) || body.starts_with(&LLC_SNAP_BRIDGE_TUNNEL) {
+        return 0;
+    }
+    let mut off = 0;
+    while let (true, Some(h)) = (from_ap, body.get(off..off + 14)) {
+        if h[0] & 1 == 0 && h[..6] != l.da {
+            return 0;
+        }
+        off += (14 + u16::from_be_bytes([h[12], h[13]]) as usize + 3) & !3;
+    }
     let mut off = 0;
     let mut count = 0;
     let mut buf: Vec<u8> = Vec::new();
@@ -892,6 +908,10 @@ pub enum RxReject {
     Replay,
     /// Too short to carry the header it claims.
     Malformed,
+    /// Not encrypted, on a link that has or is about to get keys.
+    Unprotected,
+    /// Encrypted, but not with a key that is in use for frames of this kind.
+    NoKey,
 }
 
 /// TID slots: 0..=15 for QoS data, 16 for non-QoS data.
@@ -903,6 +923,12 @@ const RX_TID_SLOTS: usize = 17;
 pub struct RxGuard {
     bssid: [u8; 6],
     own: [u8; 6],
+    /// The link is encrypted: from the association on, not only once the keys are there.
+    secured: bool,
+    /// The pairwise key (key index 0) is installed.
+    pairwise: bool,
+    /// The key indices with a group key, one bit each.
+    group: u8,
     last_seq: [Option<u16>; RX_TID_SLOTS],
     /// Highest accepted PN per key index (0 pairwise, 1-3 group) and TID slot.
     pn: [[Option<u64>; RX_TID_SLOTS]; 4],
@@ -920,9 +946,19 @@ pub fn ccmp_pn(hdr: &[u8]) -> Option<(u64, u8)> {
     Some((pn, h[3] >> 6))
 }
 
+/// The key index of a frame that was decrypted, from the CCMP or TKIP header
+/// which is still in it. `None`: there is no such header.
+pub fn rx_key_id(frame: &[u8]) -> Option<u8> {
+    let iv = frame.get(hdr_len(frame_control(frame)?)..)?.get(..8)?;
+    // Both kinds have the Extended IV bit set.
+    if iv[3] & 0x20 != 0 { Some(iv[3] >> 6) } else { None }
+}
+
 impl RxGuard {
-    pub fn new(bssid: [u8; 6], own: [u8; 6]) -> RxGuard {
-        RxGuard { bssid, own, last_seq: [None; RX_TID_SLOTS], pn: [[None; RX_TID_SLOTS]; 4], tkip_group: false }
+    /// `secured`: the association has an RSN element, so nothing but EAPOL
+    /// is taken in the clear. False only for an open network.
+    pub fn new(bssid: [u8; 6], own: [u8; 6], secured: bool) -> RxGuard {
+        RxGuard { bssid, own, secured, pairwise: false, group: 0, last_seq: [None; RX_TID_SLOTS], pn: [[None; RX_TID_SLOTS]; 4], tkip_group: false }
     }
 
     /// The group key is TKIP (mixed mode) or CCMP.
@@ -930,20 +966,60 @@ impl RxGuard {
         self.tkip_group = tkip;
     }
 
-    /// A (new) key was installed at `key_idx`: its replay counters restart.
-    pub fn reset_key(&mut self, key_idx: u8) {
-        self.pn[(key_idx & 3) as usize] = [None; RX_TID_SLOTS];
+    /// A new pairwise key (key index 0) is in the hardware: its frames are
+    /// taken from now on, and its replay counters restart.
+    pub fn pairwise_key(&mut self) {
+        self.pairwise = true;
+        self.pn[0] = [None; RX_TID_SLOTS];
+    }
+
+    /// The same for a new group key at `key_idx`, which the AP has used up to
+    /// the packet number `rsc`.
+    pub fn group_key(&mut self, key_idx: u8, rsc: u64) {
+        self.group |= 1 << (key_idx & 3);
+        self.pn[(key_idx & 3) as usize] = [Some(rsc); RX_TID_SLOTS];
     }
 
     /// Admit or refuse a received data frame. `ccmp` is true when the frame
     /// is protected and the 8-byte CCMP header follows the MAC header (the
     /// firmware decrypted it and verified the MIC). Accepting a frame
-    /// records its sequence number and PN. Both halves below in one call:
+    /// records its sequence number and PN. All steps below in one call:
     /// for frames that are not reordered.
     pub fn check(&mut self, frame: &[u8], ccmp: bool) -> Result<(), RxReject> {
         self.check_addr(frame)?;
+        self.check_key(frame, if ccmp { Some(rx_key_id(frame).ok_or(RxReject::Malformed)?) } else { None })?;
         self.check_seq(frame, ccmp)
     }
+
+    /// Is the frame encrypted as this link requires (what mac80211 does in
+    /// `ieee80211_frame_allowed`)? After [`check_addr`], before a reorder
+    /// buffer. `key`: the hardware decrypted the frame with the key of this
+    /// index and its integrity check passed; `None`: it did not.
+    ///
+    /// On an open network only unencrypted frames pass. Otherwise a unicast
+    /// frame needs the pairwise key, a group frame an installed group key,
+    /// and the one frame taken without is a plain EAPOL frame to us: the
+    /// handshake comes before the keys, and its last messages may be
+    /// repeated after them. The supplicant checks those itself.
+    pub fn check_key(&self, frame: &[u8], key: Option<u8>) -> Result<(), RxReject> {
+        let fcv = frame_control(frame).ok_or(RxReject::Malformed)?;
+        let group = *frame.get(4).ok_or(RxReject::Malformed)? & 1 != 0;
+        let Some(k) = key else {
+            if fcv & fc::PROTECTED != 0 { return Err(RxReject::NoKey); }
+            let eapol = || {
+                let llc = frame.get(hdr_len(fcv)..).and_then(|b| b.get(..8));
+                !group && !is_amsdu(frame) && llc.map_or(false, |l| l[..6] == LLC_SNAP_RFC1042 && l[6..] == [0x88, 0x8e])
+            };
+            return if !self.secured || eapol() { Ok(()) } else { Err(RxReject::Unprotected) };
+        };
+        let ok = self.secured && fcv & fc::PROTECTED != 0
+            && if group { k != 0 && k < 4 && self.group & (1 << k) != 0 } else { k == 0 && self.pairwise };
+        if ok { Ok(()) } else { Err(RxReject::NoKey) }
+    }
+
+    /// Is this Ethernet frame EAPOL for our supplicant? One with another
+    /// destination is nobody's.
+    pub fn eapol_for_us(&self, eth: &[u8]) -> bool { is_eapol(eth) && eth[..6] == self.own }
 
     /// The first half of [`check`]: addresses, fragments, framing. What
     /// can be judged before an RX Block Ack reorder buffer (mac80211 runs

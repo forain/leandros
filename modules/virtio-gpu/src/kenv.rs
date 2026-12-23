@@ -26,7 +26,7 @@ pub mod pci {
 }
 
 pub mod mm {
-    pub use kmod_kapi::mm::{paging, phys_to_virt, virt_to_phys};
+    pub use kmod_kapi::mm::{paging, phys_to_virt, virt_to_phys_range};
     pub mod buddy {
         pub use kmod_kapi::mm::buddy::{alloc, free};
         pub const MAX_ORDER: usize = 19;

@@ -542,7 +542,7 @@ pub struct Task {
     // ââ Signal state ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
     /// Bitmask of pending signals (bit N = signal N+1 is pending).
     pub signal_pending: u64,
-    /// Bitmask of blocked (masked) signals.
+    /// Bitmask of blocked (masked) signals. Written through `set_signal_mask` only.
     pub signal_mask:    u64,
     /// Process-level pending signals (bit N = signal N+1), meaningful only on
     /// the thread-group leader. A process-directed signal (child-exit SIGCHLD,
@@ -825,6 +825,17 @@ impl Task {
     pub fn sig_kick(&self) {
         self.sig_hint.store(1, core::sync::atomic::Ordering::Release);
     }
+
+    /// The only way to store a signal mask that comes from user space, a saved frame or another task: SIGKILL and SIGSTOP
+    /// are dropped (Linux `set_current_blocked`). The caller then calls [`Self::sig_kick`]: an unblock can make a
+    /// pending signal deliverable.
+    #[inline]
+    pub fn set_signal_mask(&mut self, mask: u64) { self.signal_mask = mask & !crate::signal::UNBLOCKABLE; }
+
+    /// The signals delivery must hold back. Without SIGKILL and SIGSTOP whatever `signal_mask` says, so that a store that
+    /// goes around `set_signal_mask` cannot hold those two back either.
+    #[inline]
+    pub fn blocked_signals(&self) -> u64 { self.signal_mask & !crate::signal::UNBLOCKABLE }
 
     /// Virtual-time length of one slice for a task of `weight`.
     pub fn slice_vt(weight: u32) -> u64 {

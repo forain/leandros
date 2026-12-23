@@ -80,8 +80,8 @@ fn pick() -> Option<Pick> {
             let (c, threads) = match crate::proc_mem_of(pid) { Some(x) => x, None => continue };
             let kstack = threads as i64 * (crate::KERNEL_STACK_SIZE / mm::buddy::PAGE_SIZE) as i64;
             // What the kernel holds for the mappings, as Linux's oom_badness() adds mm_pgtables_bytes().
-            let tables = c.lists + crate::proc_page_tables(pid);
-            let score = (c.rss_anon + c.rss_file + c.rss_shmem + tables) as i64 + kstack + adj as i64 * total / 1000;
+            let tables = crate::proc_page_tables(pid);
+            let score = (c.rss_anon + c.rss_file + c.rss_shmem + c.lists + tables) as i64 + kstack + adj as i64 * total / 1000;
             if best.as_ref().map_or(true, |b| score > b.score) {
                 best = Some(Pick { pid, score, anon: c.rss_anon, file: c.rss_file, shmem: c.rss_shmem, tables, adj, vm: c.size });
             }
@@ -155,9 +155,10 @@ fn victim_pending(me: Pid) -> bool {
         return false;
     }
     if !gone && age < if p as Pid == me { SELF_GRACE_NS } else { GRACE_NS } { return true; }
-    if gone && age < 2 * GRACE_NS {
+    if (gone || p as Pid != me) && age < 2 * GRACE_NS {
         // "No address space" is the start of the teardown, not its end: judging the next process here killed
-        // a login shell 4 ms after the 800 MiB hog (kheap_pressure, aarch64).
+        // a login shell 4 ms after the 800 MiB hog (kheap_pressure, aarch64). A victim with many threads may
+        // need longer than the grace to get there: as long as memory comes back nobody else is judged.
         let free = mm::buddy::free_pages();
         if free > PROG_FREE.load(Ordering::Relaxed) {
             PROG_FREE.store(free, Ordering::Relaxed);

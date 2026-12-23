@@ -345,10 +345,12 @@ impl<B: SdioBus> Fwil for Brcmf<B> {
         let mut elapsed = 0u32;
         loop {
             let n = self.pump(32, None)?;
-            while let Some((_, f)) = self.pending.pop_front() {
-                if f.len() >= 14 && u16::from_be_bytes([f[12], f[13]]) == ETH_P_LINK_CTL {
+            while let Some((chan, f)) = self.pending.pop_front() {
+                // Only the event channel carries the firmware's events; the EtherType alone says nothing (Linux
+                // `brcmf_rx_frame`). On the data channel it is nobody's.
+                if chan == sdpcm::CHAN_EVENT {
                     sink.on_event(&f);
-                } else {
+                } else if f.len() < 14 || u16::from_be_bytes([f[12], f[13]]) != ETH_P_LINK_CTL {
                     sink.on_data(&f);
                 }
             }

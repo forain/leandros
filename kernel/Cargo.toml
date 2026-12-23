@@ -117,6 +117,7 @@ mod-thermal-sim = []
 [dependencies]
 mm         = { path = "../mm" }
 kmod-abi   = { path = "../lib/kmod-abi" }
+abi-noop   = { path = "../lib/abi-noop" }
 kmod-elf   = { path = "../lib/kmod-elf" }
 kmod-fs    = { path = "../lib/kmod-fs" }
 kmod-kapi  = { path = "../lib/kmod-kapi", optional = true }

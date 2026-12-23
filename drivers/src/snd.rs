@@ -2,7 +2,7 @@
 
 // Kernel APIs come through `kenv` so the same source builds as a module (kmod-kapi shim).
 use crate::kenv::{pci, DriverError};
-use crate::kenv::mm::{phys_to_virt, virt_to_phys, buddy};
+use crate::kenv::mm::{phys_to_virt, buddy};
 use crate::kenv::mm::paging::{map_kernel_device, PageFlags};
 use leandros_lib;
 use core::sync::atomic::{self, Ordering};
@@ -117,10 +117,15 @@ const PERSISTENT_ORDER: usize = {
     pages.next_power_of_two().trailing_zeros() as usize
 };
 
+/// Device address of an address inside the block at `va`, which starts at physical address `phys`.
+fn dma_of(va: usize, phys: usize) -> impl Fn(usize) -> u64 { move |a| (phys + (a - va)) as u64 }
+
 pub struct VirtioSnd {
     common_cfg: usize, notify_cfg: usize, notify_off_multiplier: u32,
     vqs: [Option<VirtQueue>; 4],
     persistent: *mut VirtioSndPersistent,
+    /// Physical address of `persistent` (one block of the page allocator).
+    persistent_phys: usize,
     initialized: bool, stream_active: bool, stream_started: bool,
     tx_count: u32,
     tx_len: [u16; QUEUE_SIZE],
@@ -136,7 +141,7 @@ impl VirtioSnd {
     pub const fn new() -> Self {
         Self {
             common_cfg: 0, notify_cfg: 0, notify_off_multiplier: 0,
-            vqs: [None, None, None, None], persistent: core::ptr::null_mut(),
+            vqs: [None, None, None, None], persistent: core::ptr::null_mut(), persistent_phys: 0,
             initialized: false, stream_active: false, stream_started: false, tx_count: 0,
             tx_len: [0; QUEUE_SIZE],
             last_freq: 44100, last_channels: 2,
@@ -161,6 +166,7 @@ impl VirtioSnd {
 
         let phys = buddy::alloc(PERSISTENT_ORDER).ok_or(DriverError::Io)?;
         self.persistent = phys_to_virt(phys) as *mut VirtioSndPersistent;
+        self.persistent_phys = phys;
         core::ptr::write_bytes(self.persistent as *mut u8, 0, (1 << PERSISTENT_ORDER) * 4096);
 
         self.parse_caps(&dev)?;
@@ -429,6 +435,7 @@ impl VirtioSnd {
         let code = unsafe { *(cmd as *const T as *const u32) };
         pci::rdebug("[SND] CTRL CMD "); pci::rdebug_hex(code); pci::rdebug(" -> ");
 
+        let dma = dma_of(self.persistent as usize, self.persistent_phys);
         let vq_id;
         let notify_off;
         let _head = {
@@ -449,10 +456,10 @@ impl VirtioSnd {
                 leandros_lib::mmio::write(&mut (*self.persistent).ctrl_status.code, 0xFFFF);
                 let h = vq.free_head;
                 let d1 = vq.desc.add(h as usize);
-                (*d1).addr = virt_to_phys((*self.persistent).ctrl_cmd.as_ptr() as usize) as u64;
+                (*d1).addr = dma((*self.persistent).ctrl_cmd.as_ptr() as usize);
                 (*d1).len = core::mem::size_of::<T>() as u32; (*d1).flags = 1;
                 let d2 = vq.desc.add((*d1).next as usize);
-                (*d2).addr = virt_to_phys(&(*self.persistent).ctrl_status as *const _ as usize) as u64;
+                (*d2).addr = dma(&(*self.persistent).ctrl_status as *const _ as usize);
                 (*d2).len = 4; (*d2).flags = 2;
                 vq.free_head = (*d2).next; vq.num_free -= 2;
                 (*vq.avail).ring[vq.last_avail_idx as usize % vq.size as usize] = h;
@@ -537,6 +544,7 @@ impl VirtioSnd {
         let vq_id = vq.id;
         let notify_off = vq.notify_off;
         unsafe {
+            let dma = dma_of(self.persistent as usize, self.persistent_phys);
             let slot = vq.last_avail_idx as usize % QUEUE_SIZE;
             (*self.persistent).tx_xfer[slot].stream_id = 0;
             core::ptr::copy_nonoverlapping(data.as_ptr(), (*self.persistent).tx_data[slot].as_mut_ptr(), chunk_len);
@@ -544,13 +552,13 @@ impl VirtioSnd {
             
             let h = vq.free_head;
             let d1 = vq.desc.add(h as usize);
-            (*d1).addr = virt_to_phys(&(*self.persistent).tx_xfer[slot] as *const _ as usize) as u64;
+            (*d1).addr = dma(&(*self.persistent).tx_xfer[slot] as *const _ as usize);
             (*d1).len = 4; (*d1).flags = 1;
             let d2 = vq.desc.add((*d1).next as usize);
-            (*d2).addr = virt_to_phys((*self.persistent).tx_data[slot].as_ptr() as usize) as u64;
+            (*d2).addr = dma((*self.persistent).tx_data[slot].as_ptr() as usize);
             (*d2).len = chunk_len as u32; (*d2).flags = 1;
             let d3 = vq.desc.add((*d2).next as usize);
-            (*d3).addr = virt_to_phys(&(*self.persistent).tx_status[slot] as *const _ as usize) as u64;
+            (*d3).addr = dma(&(*self.persistent).tx_status[slot] as *const _ as usize);
             (*d3).len = 8; (*d3).flags = 2;
             
             vq.free_head = (*d3).next; vq.num_free -= 3;

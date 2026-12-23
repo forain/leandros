@@ -21,6 +21,12 @@ pub mod v3d_va_core;
 #[path = "../../src/drm_fmt.rs"]
 pub mod drm_fmt;
 
+#[path = "../../src/drm_quota.rs"]
+pub mod drm_quota;
+
+#[cfg(test)]
+mod drm_quota_tests;
+
 #[path = "../../src/uapi_window.rs"]
 pub mod uapi_window;
 

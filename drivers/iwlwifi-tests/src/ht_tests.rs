@@ -241,7 +241,7 @@ fn downlink_qos_frame_converts_back() {
     let mut out = [0u8; 200];
     let n = wf::data_to_ethernet(&f, 0, 0, &mut out).unwrap();
     assert_eq!(&out[..n], &eth(7)[..]);
-    let mut g = wf::RxGuard::new(AP, STA);
+    let mut g = wf::RxGuard::new(AP, STA, false);
     assert_eq!(g.check(&f, false), Ok(()));
     // Group addressed and no-ack frames are not reordered.
     let mut b = eth(1);
@@ -255,8 +255,8 @@ fn downlink_qos_frame_converts_back() {
 #[test]
 fn guard_split_matches_the_single_check() {
     let f = build_qos_data_from_ap(&eth(1), &AP, 0, 10, false).unwrap();
-    let mut a = wf::RxGuard::new(AP, STA);
-    let mut b = wf::RxGuard::new(AP, STA);
+    let mut a = wf::RxGuard::new(AP, STA, false);
+    let mut b = wf::RxGuard::new(AP, STA, false);
     assert_eq!(a.check(&f, false), Ok(()));
     assert_eq!(b.check_addr(&f), Ok(()));
     assert_eq!(b.check_seq(&f, false), Ok(()));

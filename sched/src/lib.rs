@@ -78,7 +78,8 @@ pub use percpu::{SchedStatsLine, wake_up_an_idle_cpu_sync, flush_sync_kick};
 pub use clone::{fork_current, fork_current_with, ForkOpts, clone_thread};
 pub use signal::{check_and_deliver_signals, restore_signal_frame, sys_sigaction, sys_sigprocmask, sys_sigaltstack, has_deliverable_signal, reset_handlers_on_exec, fault_signal, force_sigsys_seccomp};
 pub use futex::{futex_wait, futex_wake, futex_requeue, futex_wait_keyed, futex_wait_intr, FUTEX_INTERRUPTED, futex_wake_keyed, futex_requeue_keyed};
-pub use futex::{futex_wait_intr_realtime, futex_has_waiters, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
+pub use futex::{futex_wait_bitset, futex_wake_bitset, futex_wait_requeue_pi, futex_requeue_pi, FUTEX_REQUEUED, futex_wait_multiple, WaitvEntry};
+pub use futex::{futex_has_waiters, task_exists as futex_task_exists, futex_wait_pi, futex_unlock_pi, FUTEX_HANDOFF, futex_key, FutexKey};
 pub use task::{SigInfo, SI_USER, SI_KERNEL, SI_TIMER, SI_TKILL, CLD_EXITED, CLD_KILLED, CLD_DUMPED,
                CLD_STOPPED, CLD_CONTINUED,
                SEGV_MAPERR, SEGV_ACCERR, BUS_ADRALN, BUS_ADRERR, ILL_ILLOPC, FPE_INTDIV, FPE_FLTINV,
@@ -558,6 +559,20 @@ fn log_exit_q(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_
 /// reaped means a waiter has consumed the leader's exit, or the leader is gone
 /// from the run queue altogether.
 pub fn process_exit_state(tgid: Pid) -> (bool, bool) {
+    let (exited, reaped, _) = exit_state_and_start(tgid);
+    (exited, reaped)
+}
+
+/// [`process_exit_state`] of the process that started at `start_ns` ([`process_is`]): once it has been reaped the answer stays
+/// `(true, true)`, whoever has the number.
+pub fn process_exit_state_of(pid: Pid, start_ns: u64) -> (bool, bool) {
+    let reused = PIDS_REUSED.load(Ordering::Acquire);
+    let (exited, reaped, start) = exit_state_and_start(pid);
+    if reused && start != start_ns { (true, true) } else { (exited, reaped) }
+}
+
+/// [`process_exit_state`], and the start time of the process that has the number (0: nobody).
+fn exit_state_and_start(tgid: Pid) -> (bool, bool, u64) {
     // Lane percpu: pidfd probes (~9 k/s on the laptop desktop) answered from
     // the generation-tagged cache without RUN_QUEUE; one in 256 fast answers
     // is re-derived under the lock as a check (`pexit_miss`, must stay 0).
@@ -566,7 +581,9 @@ pub fn process_exit_state(tgid: Pid) -> (bool, bool) {
     if let Some((a, false)) = fast { return a; }
     let rq = RUN_QUEUE.lock();
     let gen = percpu::pexit_gen();
-    let a = process_exit_state_locked(&rq, tgid);
+    let (exited, reaped) = process_exit_state_locked(&rq, tgid);
+    let start = rq.find_pid(tgid).map(|t| t.start_ns).or_else(|| exit_logged_start(tgid)).unwrap_or(0);
+    let a = (exited, reaped, start);
     match fast {
         Some((f, true)) => percpu::pexit_check(f, a, gen_then, gen),
         _ => percpu::pexit_store(tgid, gen, a),
@@ -643,6 +660,7 @@ fn reap_delayed_leader(rq: &mut RunQueue, tgid: Pid) -> Option<alloc::boxed::Box
 /// releases the reply port owned by `tgid`, free the kernel stack, drop the
 /// Box and with it the leader's Arc on the address space).
 fn finish_reaped_leader(t: alloc::boxed::Box<Task>, sole: bool) {
+    if t.group_killed { futex::remove_waiter(t.pid); }
     let hook_ptr = TASK_EXIT_HOOK.load(Ordering::Acquire);
     if !hook_ptr.is_null() {
         let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
@@ -1673,6 +1691,21 @@ pub fn thread_count(tgid: Pid) -> usize {
 pub fn unshare_fs() {
     let pid = current_pid();
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) { t.fs_id = 0; }
+}
+
+/// Does a live task other than `pid` share its filesystem context (Linux
+/// `fs->users`)? With `outside`, only tasks of other thread groups count: the
+/// threads of one process always share it.
+pub(crate) fn fs_shared_locked(rq: &runqueue::RunQueue, pid: Pid, outside: bool) -> bool {
+    let (fid, tgid) = match rq.find_pid(pid) { Some(t) => (t.fs_id, t.tgid), None => return false };
+    fid != 0 && rq.live_slots().filter_map(|i| rq.get(i))
+        .any(|o| o.fs_id == fid && o.pid != pid && o.state != TaskState::Zombie && !(outside && o.tgid == tgid))
+}
+
+/// Does a process other than the caller's share its cwd, root and umask
+/// (CLONE_FS)? Exec grants no set-ID ids then (Linux LSM_UNSAFE_SHARE).
+pub fn fs_shared_outside_group() -> bool {
+    fs_shared_locked(&RUN_QUEUE.lock(), current_pid(), true)
 }
 
 /// The tasks that see a cwd/root/umask change made by `pid`: itself and,
@@ -3245,7 +3278,11 @@ pub fn pending_signals() -> u64 {
 /// signalfd case — was reported again on every read, forever, because the
 /// shared half was never cleared. Two functions answering "consume this
 /// signal" is how that happened; there is now one.
+///
+/// Never SIGKILL or SIGSTOP: nothing but their default action may consume them
+/// (callers drop both from the set they wait for, see [`acceptable_signals`]).
 pub fn accept_pending_signal(signo: u32) -> task::SigInfo {
+    if signo != 0 && signo <= 64 && acceptable_signals(1u64 << (signo - 1)) == 0 { return task::SigInfo::NONE; }
     finish_dequeued(accept_pending_signal_locked(signo))
 }
 
@@ -3391,11 +3428,15 @@ pub(crate) fn rt_give_private(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32,
     if let Some(t) = rq.find_pid(pid) { t.sig_kick(); }
 }
 
+/// The signals of `set` that sigtimedwait(2) or a signalfd may take: all but SIGKILL and SIGSTOP.
+pub fn acceptable_signals(set: u64) -> u64 { set & !signal::UNBLOCKABLE }
+
+/// Install `new_mask` as the running thread's signal mask (see `Task::set_signal_mask`); returns the old one.
 pub fn replace_signal_mask(new_mask: u64) -> u64 {
     let pid = current_pid();
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
         let old = t.signal_mask;
-        t.signal_mask = new_mask;
+        t.set_signal_mask(new_mask);
         t.sig_kick(); // an unblock can make a pending signal deliverable
         old
     } else { 0 }
@@ -4180,6 +4221,11 @@ pub fn cred_snap_of(pid: Pid) -> Option<CredSnap> {
     rq.find_pid(pid).map(cred_of_task)
 }
 
+/// Real, effective and saved uids and gids of `pid`; `None` for an unknown pid.
+pub fn res_ids_of(pid: Pid) -> Option<([u32; 3], [u32; 3])> {
+    RUN_QUEUE.lock().find_pid(pid).map(|t| ([t.uid, t.euid, t.suid], [t.gid, t.egid, t.sgid]))
+}
+
 /// The [`CredSnap`] of a task (RUN_QUEUE held).
 pub(crate) fn cred_of_task(t: &task::Task) -> CredSnap {
     CredSnap {
@@ -4615,11 +4661,11 @@ pub struct PollTag {
     pub bits: u64,
     pub n:    u8,
     pub keys: [u64; 3],
-    /// `slot + 1` when this answer is a nested epoll instance's (its `bits`
+    /// The instance (the kernel's `EpollInstance::id`) when this answer is a nested epoll instance's (its `bits`
     /// then OR its interests' bits, keyless): the park collector expands it
     /// into the inner interests' own tags instead (see the kernel's
     /// `epoll_collect`). 0 = not an epoll fd.
-    pub nested: u32,
+    pub nested: u64,
     /// The object's readiness is never published by a keyed wake
     /// (`wake_poll_key`): only bit-only wakes (`wake_poll_tagged`, the
     /// timerfd/deadline tick, broadcasts) reach it. Its bits then need no
@@ -6615,7 +6661,11 @@ pub fn process_start_ns(tgid: Pid) -> Option<u64> {
     let rq = RUN_QUEUE.lock();
     if let Some(t) = rq.find_pid(tgid) { return Some(t.start_ns); }
     drop(rq);
-    // An exited, unreaped process (a zombie) keeps the identity it had.
+    exit_logged_start(tgid)
+}
+
+/// An exited, unreaped process (a zombie) keeps the identity it had.
+fn exit_logged_start(tgid: Pid) -> Option<u64> {
     let mut hit = None;
     EXIT_LOG.lock().any_pending(|e| { if e.pid == tgid && e.is_process && !e.consumed && e.start_ns != 0 { hit = Some(e.start_ns); true } else { false } });
     hit
@@ -6624,7 +6674,7 @@ pub fn process_start_ns(tgid: Pid) -> Option<u64> {
 /// Is `pid` still the process that started at `start_ns` ([`process_start_ns`])? A pid number may be given out again once its
 /// process has been reaped; the pair is never the same twice. A zombie nobody has waited for is still the process.
 pub fn process_is(pid: Pid, start_ns: u64) -> bool {
-    !PIDS_REUSED.load(Ordering::Acquire) || process_start_ns(pid) == Some(start_ns)
+    !PIDS_REUSED.load(Ordering::Acquire) || start_ns != 0 && exit_state_and_start(pid).2 == start_ns
 }
 
 /// Set before a pid number can be handed out a second time. Until then a number alone names one process.
@@ -9407,6 +9457,8 @@ fn scheduler_run_loop() -> ! {
 
             if let Some(l) = late_leader.take() { finish_reaped_leader(l, leader_sole); }
             if let Some(t) = zombie {
+                // Killed on its way into a futex wait: still in the table.
+                if t.group_killed { futex::remove_waiter(t.pid); }
                 if asfree::any_armed() { asfree::drop_delay(t.tgid); }
                 // This CPU ran the task to its death and holds the only
                 // reference now — safe to run the exit hook and free its
@@ -10648,7 +10700,7 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
 
     let (tpid, on_cpu, tppid, tpgid, t_is_proc, t_reported, t_term_signal, had_vfork, unmasked_pending) = {
         let t = rq.get_mut(idx).unwrap();
-        let unmasked_pending = t.signal_pending & (!t.signal_mask | signal::UNBLOCKABLE);
+        let unmasked_pending = t.signal_pending & !t.blocked_signals();
         t.set_state(TaskState::Zombie);
         t.group_killed = true;
         t.exit_code = exit_code;

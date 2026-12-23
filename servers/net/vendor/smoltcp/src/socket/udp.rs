@@ -335,6 +335,13 @@ impl<'a> Socket<'a> {
         !self.tx_buffer.is_empty()
     }
 
+    /// LEANDROS: a socket bound to an address sends to that family only.
+    fn same_family(&self, meta: &UdpMetadata) -> bool {
+        meta.local_address
+            .or(self.endpoint.addr)
+            .map_or(true, |a| a.version() == meta.endpoint.addr.version())
+    }
+
     /// LEANDROS: the connected peer (see `peer`).
     pub fn peer(&self) -> Option<IpEndpoint> {
         self.peer
@@ -503,6 +510,9 @@ impl<'a> Socket<'a> {
         if meta.endpoint.port == 0 {
             return Err(SendError::Unaddressable);
         }
+        if !self.same_family(&meta) {
+            return Err(SendError::Unaddressable);
+        }
 
         let payload_buf = self
             .tx_buffer
@@ -540,6 +550,9 @@ impl<'a> Socket<'a> {
             return Err(SendError::Unaddressable);
         }
         if meta.endpoint.port == 0 {
+            return Err(SendError::Unaddressable);
+        }
+        if !self.same_family(&meta) {
             return Err(SendError::Unaddressable);
         }
 
@@ -788,6 +801,11 @@ impl<'a> Socket<'a> {
                 packet_meta.endpoint,
                 payload_buf.len()
             );
+
+            // LEANDROS: no packet has two address families.
+            if src_addr.version() != packet_meta.endpoint.addr.version() {
+                return Ok(());
+            }
 
             let repr = UdpRepr {
                 src_port: endpoint.port,

@@ -704,6 +704,46 @@ pub fn setid_kill_bits_c(meta: &FileMeta, cred: &Cred) -> u16 {
     setid_kill_bits(meta.mode)
 }
 
+// ── fs.protected_* ───────────────────────────────────────────────────────────
+
+/// Names of the sysctls below `/proc/sys/fs/`, in the order of [`PROTECTED`], with the highest value each takes.
+pub const PROTECTED_NAMES: [(&str, u32); 4] =
+    [("protected_symlinks", 1), ("protected_hardlinks", 1), ("protected_regular", 2), ("protected_fifos", 2)];
+/// Their values. On from the start, as the major Linux distributions set them.
+pub static PROTECTED: [core::sync::atomic::AtomicU32; 4] = {
+    use core::sync::atomic::AtomicU32 as A;
+    [A::new(1), A::new(1), A::new(2), A::new(1)]
+};
+#[inline]
+fn protected(i: usize) -> u32 { PROTECTED[i].load(core::sync::atomic::Ordering::Relaxed) }
+
+/// Can a link in a directory of mode `dir_mode` be refused to anybody (sticky, and everyone may write to it)? Asked before
+/// the owner of the link or the caller's credentials are fetched.
+#[inline]
+pub fn follow_guarded(dir_mode: u16) -> bool {
+    const S_IWOTH: u16 = 0o0002;
+    dir_mode & (S_ISVTX | S_IWOTH) == (S_ISVTX | S_IWOTH) && protected(0) != 0
+}
+
+/// fs.protected_symlinks (Linux `may_follow_link`): the last component of a path is a link of `link_uid` in `dir`. In a
+/// sticky directory everyone may write to it is followed only by its owner, or when the directory's owner made it. For
+/// everyone, root included; EACCES.
+#[inline]
+pub fn follow_denied(dir: &FileMeta, link_uid: u32, cred: &Cred) -> bool {
+    follow_guarded(dir.mode) && link_uid != cred.euid && link_uid != dir.uid
+}
+
+/// fs.protected_regular and fs.protected_fifos (Linux `may_create_in_sticky`): an open with O_CREAT, without O_EXCL, found
+/// `file` in `dir`. In a sticky directory everyone may write to (with 2, or its group) a file of somebody who is neither the
+/// caller nor the directory's owner is not opened. For everyone, root included; EACCES.
+pub fn create_open_denied(dir: &FileMeta, file: &FileMeta, cred: &Cred) -> bool {
+    const S_IFDIR: u16 = 0o040000;
+    const S_IFIFO: u16 = 0o010000;
+    if dir.mode & S_ISVTX == 0 || file.uid == cred.euid || file.uid == dir.uid { return false; }
+    let level = match file.mode & S_IFMT { S_IFDIR => return false, S_IFREG => protected(2), S_IFIFO => protected(3), _ => 1 };
+    level != 0 && dir.mode & 0o0002 != 0 || level >= 2 && dir.mode & 0o0020 != 0
+}
+
 /// fs.protected_hardlinks (Linux `may_linkat`, on by default on every major
 /// distribution): a caller that does not own the source may hard-link it only
 /// if it is a regular file, not set-uid, not set-gid-and-group-executable,
@@ -722,7 +762,7 @@ pub fn hardlink_denied(src: &FileMeta, may_rw: bool) -> bool {
 /// `hardlink_denied` with CAP_FOWNER over the source inode (Linux `may_linkat`
 /// exempts the owner and `capable_wrt_inode_uidgid(CAP_FOWNER)`).
 pub fn hardlink_denied_c(src: &FileMeta, cred: &Cred, may_rw: bool) -> bool {
-    if cred.euid == src.uid || cred.cap_inode(CAP_FOWNER, src.uid, src.gid) { return false; }
+    if protected(1) == 0 || cred.euid == src.uid || cred.cap_inode(CAP_FOWNER, src.uid, src.gid) { return false; }
     hardlink_denied(src, may_rw)
 }
 

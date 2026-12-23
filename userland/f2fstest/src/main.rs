@@ -102,6 +102,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             b"tailinj" if argc >= 6 => return tailinj::tailinj(dir, arg(argv, 3), arg(argv, 4), arg(argv, 5)),
             b"odirect" => return odirect::odirect(dir),
             b"ogen" => return ogen::ogen(dir),
+            b"pingen" => return ogen::pingen(dir),
             b"mag" | b"magspin" => {
                 let n = |i: usize, d: u64| if argc as usize > i { let mut v = 0u64; for &c in arg(argv, i) { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as u64; } } v } else { d };
                 return if arg(argv, 1) == b"mag" { mag::mag(dir, n(3, 20), n(4, 8)) } else { mag::magspin(dir, n(3, 30)) };
