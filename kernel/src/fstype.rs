@@ -695,15 +695,17 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
     let busy = |(name, open): (&str, bool)| name != "overlay" && (open || (name != "fuse" && sched::any_cwd_under_ns(target.as_bytes(), sched::current_mntns())));
     if check && in_use().is_some_and(busy) { return Some(-16); }
     // What takes long is written while the mount is still there: a caller who is killed meanwhile leaves it as it was.
+    // MNT_DETACH of a mount in use has nothing to wait for: the last user's close brings the sync.
     let sv = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| m.serve.clone());
-    if let Some(sv) = sv.filter(|sv| !sv.info.features.has(fscore::FsFeatures::REMOTE)) {
+    let keeps = detach && !force && in_use().is_some_and(|(name, open)| open && name != "fuse");
+    if let Some(sv) = sv.filter(|_| !keeps).filter(|sv| !sv.info.features.has(fscore::FsFeatures::REMOTE)) {
         if sv.sync_before_umount().is_err() { return Some(-4); }
     }
     // Asked after that: a file opened meanwhile makes the mount busy, or keeps it after MNT_DETACH.
     let mut held = false;
     if check || detach {
         if let Some((name, open)) = in_use() {
-            held = open && name != "fuse"; // FUSE tears down at once (its daemon owns the handles)
+            held = keeps || open && name != "fuse"; // FUSE tears down at once (its daemon owns the handles)
             if check && busy((name, open)) { return Some(-16); }
         }
     }

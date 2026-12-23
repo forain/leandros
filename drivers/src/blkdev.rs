@@ -261,8 +261,9 @@ pub fn remove_disk_sync(idx: usize, ms: u64) -> (usize, bool) {
 
 static CLAIMS: Mutex<crate::blockdev::Claims> = Mutex::new(crate::blockdev::Claims::new());
 
-/// Held by a mount until it is in the tables of its file system, or by an eject.
-pub struct DiskClaim(usize);
+/// Held by a mount until it is in the tables of its file system, or by an eject. Its thread is not removed before the drop,
+/// also when it is killed: a claim left behind would refuse every later eject or mount of the disk.
+pub struct DiskClaim(usize, #[allow(dead_code)] sched::ksync::MustFinish);
 impl Drop for DiskClaim {
     fn drop(&mut self) { CLAIMS.lock().done(self.0); }
 }
@@ -270,12 +271,18 @@ impl Drop for DiskClaim {
 /// A mount of entry `idx` begins. `None`: its disk is being ejected (EBUSY).
 pub fn claim_mount(idx: usize) -> Option<DiskClaim> {
     let disk = get_any(idx).and_then(|e| e.parent).map_or(idx, |p| p as usize);
-    CLAIMS.lock().mount(disk).ok().map(|()| DiskClaim(disk))
+    let finish = sched::ksync::MustFinish::new();
+    CLAIMS.lock().mount(disk).ok()?;
+    Some(DiskClaim(disk, finish))
 }
 
 /// Whole disk `idx` is about to be ejected or stopped: until the claim is dropped no mount begins. `None`: one is under way.
 /// What is mounted already is for the caller to check, with the claim held.
-pub fn claim_eject(idx: usize) -> Option<DiskClaim> { CLAIMS.lock().eject(idx).ok().map(|()| DiskClaim(idx)) }
+pub fn claim_eject(idx: usize) -> Option<DiskClaim> {
+    let finish = sched::ksync::MustFinish::new();
+    CLAIMS.lock().eject(idx).ok()?;
+    Some(DiskClaim(idx, finish))
+}
 
 /// [`BlockDevice::start_stop`] on whole disk `idx`; -errno on failure. When the medium has left, the disk and its
 /// partitions go away as after an unplug: there is no block device without a medium here.
