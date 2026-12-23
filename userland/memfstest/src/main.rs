@@ -20,7 +20,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 63; pub const WRITE: usize = 64; pub const CLOSE: usize = 57;
     pub const O_TMPFILE: usize = 0o20040000; pub const O_DIRECTORY: usize = 0o40000;
     pub const MODE_OFF: usize = 16; pub const RDEV_OFF: usize = 32;
-    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const SETUID: usize = 146; pub const SETGID: usize = 144;
+    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const SETUID: usize = 146; pub const SETGID: usize = 144; pub const UTIMENSAT: usize = 88;
 }
 #[cfg(target_arch = "x86_64")] mod nr {
     pub const MOUNT: usize = 165; pub const UMOUNT2: usize = 166; pub const OPENAT: usize = 257; pub const PREAD: usize = 17;
@@ -33,7 +33,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 0; pub const WRITE: usize = 1; pub const CLOSE: usize = 3;
     pub const O_TMPFILE: usize = 0o20200000; pub const O_DIRECTORY: usize = 0o200000;
     pub const MODE_OFF: usize = 24; pub const RDEV_OFF: usize = 40;
-    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const SETUID: usize = 105; pub const SETGID: usize = 106;
+    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const SETUID: usize = 105; pub const SETGID: usize = 106; pub const UTIMENSAT: usize = 280;
 }
 use nr::*;
 
@@ -649,6 +649,33 @@ unsafe fn chown_vs_chmod(name: &[u8], f: &[u8]) {
     verdict(name, ok);
 }
 
+/// An overlay whose layers are directories of the built-in /tmp: attribute changes go to them by path.
+unsafe fn overlay_on_tmp() {
+    let dirs: [&[u8]; 4] = [b"/tmp/mfo_l\0", b"/tmp/mfo_u\0", b"/tmp/mfo_w\0", b"/tmp/mfo_m\0"];
+    for d in dirs { mkdir(d, 0o755); }
+    let (t, o) = (b"overlay\0".as_ptr() as usize, b"lowerdir=/tmp/mfo_l,upperdir=/tmp/mfo_u,workdir=/tmp/mfo_w\0".as_ptr() as usize);
+    let r = syscall5(MOUNT, t, dirs[3].as_ptr() as usize, t, 0, o);
+    verdict(b"overlay_on_tmp_mount", r == 0);
+    if r != 0 { note(b"rc", r as i64); return; }
+    let f = b"/tmp/mfo_m/f\0";
+    closef(openp(f, O_CREAT | O_RDWR, 0o644));
+    let old = [5u64, 0, 5, 0];
+    let r1 = syscall4(UTIMENSAT, AT_FDCWD, f.as_ptr() as usize, old.as_ptr() as usize, 0);
+    let t1 = mtime(f);
+    let r2 = syscall4(UTIMENSAT, AT_FDCWD, f.as_ptr() as usize, 0, 0);
+    let t2 = mtime(f);
+    if t2 <= 5 { note(b"mtime", t2); }
+    verdict(b"overlay_on_tmp_times", r1 == 0 && t1 == 5 && r2 == 0 && t2 > 5);
+    chown_vs_chmod(b"chown_vs_chmod_overlay_on_tmp", f);
+    unlink(f.as_ptr());
+    verdict(b"overlay_on_tmp_umount", umnt(dirs[3]) == 0);
+}
+unsafe fn mtime(p: &[u8]) -> i64 {
+    let mut st = [0u8; 256];
+    if syscall4(NEWFSTATAT, AT_FDCWD, p.as_ptr() as usize, st.as_mut_ptr() as usize, 0x100) < 0 { return -1; }
+    i64::from_le_bytes(st[88..96].try_into().unwrap())
+}
+
 unsafe fn setgid_strip() {
     if !fresh(b"\0") { verdict(b"setgid_mount", false); return; }
     mkdir(b"/tmp/memfsmnt2/sg\0", 0o777);
@@ -857,6 +884,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         chown_vs_chmod(n, p);
         unlink(p.as_ptr());
     }
+    overlay_on_tmp();
     chown_vs_chmod(b"chown_vs_chmod_sysfs", b"/sys/kernel/uevent_seqnum\0");
     verdict(b"umount", umnt(M) == 0);
     FAILS as i32

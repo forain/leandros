@@ -200,11 +200,13 @@ impl InodeOps for VfsFs {
             r.map_err(en)?;
         }
         if sa.mask & (sa::ATIME | sa::MTIME) != 0 {
-            let s = self.st(&p)?;
             let any = SetAttr::default();
-            let sp = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
-            let at = if sa.mask & sa::ATIME != 0 { sp(sa.atime_ns) } else { s.atime };
-            let mt = if sa.mask & sa::MTIME != 0 { sp(sa.mtime_ns) } else { s.mtime };
+            let sp = |set: u32, is_now: u32, ns: i64| match sa.mask {
+                m if m & set == 0 => (0, crate::UTIME_OMIT),
+                m if m & is_now != 0 => sched::clock_ts(),
+                _ => (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000)),
+            };
+            let (at, mt) = (sp(sa::ATIME, sa::ATIME_NOW, sa.atime_ns), sp(sa::MTIME, sa::MTIME_NOW, sa.mtime_ns));
             real::utimens(self.pid, &p, at, mt, if sa.mask & (sa::MODE | sa::UID | sa::GID) == 0 { &seen } else { &any }).map_err(en)?;
         }
         self.getattr(ino)
