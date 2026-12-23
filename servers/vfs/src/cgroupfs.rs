@@ -8,10 +8,10 @@
 //!
 //! The tree is a thin view of `sched::cgroup` (the hierarchy, membership and
 //! limits live there). The view root of a reader is its cgroup namespace root.
-//! Every DAC check uses the host fsuid (kuid), so an in-userns root gets no
-//! override on host-root-owned directories. Files are owned by their cgroup's
-//! directory owner; chown of a file is therefore a no-op that succeeds only
-//! when it asks for the current owner.
+//! DAC is that of any filesystem of the initial user namespace: the owner (by
+//! kernel id), or `CAP_DAC_OVERRIDE` / `CAP_CHOWN` over the inode, which root of
+//! a user namespace has only when the file's owner and group are mapped in it.
+//! Who owns a file nobody has chowned: see [`file_owner`].
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -183,7 +183,14 @@ pub fn lookup(pid: u32, path: &[u8]) -> Option<Node> {
     Some(match file { Some(f) => Node::File(cg, f), None => Node::Dir(cg) })
 }
 
-fn may_write(pid: u32, owner: u32) -> bool { sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE) || sched::fsuid_of(pid) == owner }
+fn may_write(who: &xattr::Cred, owner: (u32, u32)) -> bool { who.euid == owner.0 || who.cap_inode(xattr::CAP_DAC_OVERRIDE, owner.0, owner.1) }
+
+/// Linux chown_ok and chgrp_ok: 0 or EPERM.
+fn may_chown(who: &xattr::Cred, owner: (u32, u32), uid: u32, gid: u32) -> isize {
+    if who.cap_inode(xattr::CAP_CHOWN, owner.0, owner.1) || uid == u32::MAX && gid == u32::MAX { return 0; }
+    let ok = who.euid == owner.0 && (uid == u32::MAX || uid == owner.0) && (gid == u32::MAX || gid == owner.1 || who.in_group(gid));
+    if ok { 0 } else { -1 }
+}
 
 fn limit_text(v: u32, out: &mut String) {
     if v == UNLIMITED { out.push_str("max\n"); } else { push_u(out, v as u64); out.push('\n'); }
@@ -310,13 +317,12 @@ fn parse_cpu_max(d: &[u8]) -> Option<(u64, Option<u64>)> {
 
 /// A write of `data` by `pid` to the control file `c` was opened as; 0 or -errno. `by` opened it: every right asked here is
 /// that process's as it was then, whoever writes (Linux `of->file->f_cred`). `pid` only says what the numbers in `data` mean.
-pub fn write(pid: u32, by: sched::ns::FileCred, c: Ctl, data: &[u8]) -> isize {
-    let allowed = |owner: u32| by.capable(0, sched::caps::CAP_DAC_OVERRIDE) || by.fsuid() == owner;
+pub fn write(pid: u32, by: &xattr::Cred, c: Ctl, data: &[u8]) -> isize {
     let Ctl { cg, f, gen, root } = c;
     let _one = CHANGE.lock(); // the cgroup stays the one that was opened until the write is done
     if !cgroup::alive(cg) || cgroup::generation(cg) != gen { return -19; } // ENODEV
     if read_only(f) { return -13; }
-    if !allowed(file_owner(cg, f).0) { return -13; }
+    if !may_write(by, file_owner(cg, f)) { return -13; }
     // The limits of the cgroup a namespace starts at come from outside (Linux: nsdelegate).
     // What counts is the namespace the file was opened in, not the one of the writer.
     if cg != 0 && !delegatable(f) && cg == root { return -1; } // EPERM
@@ -338,11 +344,10 @@ pub fn write(pid: u32, by: sched::ns::FileCred, c: Ctl, data: &[u8]) -> isize {
             if sched::proc_stat_of(tgid).is_none() { return -3; }
             let src = cgroup::cg_of(tgid);
             // Moving needs write access on the destination and on the common
-            // ancestor (Linux cgroup_procs_write_permission) and an opener
-            // that owns the target process (or is host root).
+            // ancestor (Linux cgroup_procs_write_permission). Whose process it
+            // is doesn't matter in v2.
             let anc = cgroup::common_ancestor(src, cg);
-            if !allowed(file_owner(anc, F::Procs).0) { return -13; }
-            if !by.host_root() && by.fsuid() != sched::euid_of(tgid) && by.fsuid() != sched::ruid_of(tgid) { return -13; }
+            if !may_write(by, file_owner(anc, F::Procs)) { return -13; }
             let r = cgroup::migrate_tgid(tgid, cg, root);
             // The mover adopts the destination's freezer state (Linux
             // cgroup_freezer_migrate_task): into a frozen cgroup it stops, out
@@ -489,7 +494,7 @@ pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
                 if f == F::Kill { return Open::Err(-22); }
                 return Open::Read(read(pid, cg, f));
             }
-            if read_only(f) || !may_write(pid, file_owner(cg, f).0) {
+            if read_only(f) || !may_write(&crate::cred_of(pid), file_owner(cg, f)) {
                 return Open::Err(-13);
             }
             Open::Write(Ctl { cg, f, gen: cgroup::generation(cg), root: view_root(pid) }, read(pid, cg, f))
@@ -503,7 +508,7 @@ pub fn reopen(pid: u32, c: Ctl) -> Result<(Ctl, Text), i32> {
     let _one = CHANGE.lock();
     let Ctl { cg, f, gen, .. } = c;
     if !cgroup::alive(cg) || cgroup::generation(cg) != gen || ctrl_of(f) & !cgroup::controllers(cg) != 0 { return Err(-19); } // ENODEV
-    if read_only(f) || !may_write(pid, file_owner(cg, f).0) { return Err(-13); }
+    if read_only(f) || !may_write(&crate::cred_of(pid), file_owner(cg, f)) { return Err(-13); }
     Ok((Ctl { cg, f, gen, root: view_root(pid) }, read(pid, cg, f)))
 }
 
@@ -522,12 +527,12 @@ pub fn mkdir(pid: u32, path: &[u8]) -> isize {
         Some(Node::File(..)) | Some(Node::Static(_)) => return -20,
         None => return -2,
     };
-    let fsuid = sched::fsuid_of(pid);
-    if !may_write(pid, cgroup::dir_owner(cg).0) { return -13; }
+    let who = crate::cred_of(pid);
+    if !may_write(&who, cgroup::dir_owner(cg)) { return -13; }
     let Ok(n) = core::str::from_utf8(name) else { return -22 };
     // A name that collides with a control file of the parent is EEXIST.
     if file_by_name(cg, name).is_some() { return -17; }
-    match cgroup::create(cg, n, fsuid, sched::fsgid_of(pid), forget_knobs) { Ok(_) => 0, Err(e) => e }
+    match cgroup::create(cg, n, who.euid, who.egid, forget_knobs) { Ok(_) => 0, Err(e) => e }
 }
 
 /// rmdir(path) by `pid`; 0 or -errno.
@@ -539,7 +544,7 @@ pub fn rmdir(pid: u32, path: &[u8]) -> isize {
         Some(Node::Dir(cg)) => {
             if cg == view_root(pid) { return -16; }
             let p = cgroup::parent(cg);
-            if !may_write(pid, cgroup::dir_owner(p).0) { return -13; }
+            if !may_write(&crate::cred_of(pid), cgroup::dir_owner(p)) { return -13; }
             cgroup::remove(cg, forget_knobs)
         }
     }
@@ -547,26 +552,23 @@ pub fn rmdir(pid: u32, path: &[u8]) -> isize {
 
 /// chown(path, uid, gid) by `pid` (u32::MAX = unchanged); 0 or -errno.
 pub fn chown(pid: u32, path: &[u8], uid: u32, gid: u32) -> isize {
+    let who = crate::cred_of(pid);
     let _one = CHANGE.lock(); // what is looked up is not removed before it is used
     let cg = match lookup(pid, path) {
         None => return -2,
         Some(Node::File(c, f)) => {
             let (u, g) = file_owner(c, f);
-            let same = (uid == u32::MAX || uid == u) && (gid == u32::MAX || gid == g);
-            if same { return 0; }
-            if !sched::caps::host_capable_of(pid, sched::caps::CAP_CHOWN) { return -1; }
+            let r = may_chown(&who, (u, g), uid, gid);
+            if r != 0 || (uid == u32::MAX || uid == u) && (gid == u32::MAX || gid == g) { return r; }
             FILE_OWNERS.lock().insert((c, f as u8), (if uid == u32::MAX { u } else { uid }, if gid == u32::MAX { g } else { gid }));
             return 0;
         }
         Some(Node::Static(_)) => return -1,
         Some(Node::Dir(c)) => c,
     };
-    if !sched::caps::host_capable_of(pid, sched::caps::CAP_CHOWN) { 
-        let (u, g) = cgroup::dir_owner(cg);
-        let same = (uid == u32::MAX || uid == u) && (gid == u32::MAX || gid == g);
-        return if same { 0 } else { -1 };
-    }
     let (u, g) = cgroup::dir_owner(cg);
+    let r = may_chown(&who, (u, g), uid, gid);
+    if r != 0 { return r; }
     cgroup::set_dir_owner(cg, if uid == u32::MAX { u } else { uid }, if gid == u32::MAX { g } else { gid });
     0
 }

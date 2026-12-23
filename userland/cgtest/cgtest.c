@@ -43,7 +43,7 @@
 #define CLONE_NEWUSER 0x10000000
 #endif
 
-static int npass, nfail;
+static int npass, nfail, nskip;
 #define CHECK(c) do { if (!(c)) { printf("  FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); fflush(stdout); return 1; } } while (0)
 
 static int link_of(const char *path, char *buf, size_t n)
@@ -557,6 +557,65 @@ static int t_cg_open_rights(void)
     if (WEXITSTATUS(st) == 77) printf("  no pid namespaces here, skipped\n");
     else if (WEXITSTATUS(st)) { printf("  pid namespace: step %d\n", WEXITSTATUS(st)); return 1; }
     CHECK(rmdir_retry(CGR "/cgt_r") == 0);
+    return 0;
+}
+
+/* A cgroup handed to a user who runs a user namespace with a range of ids in it (Delegate= with User=): root of that
+ * namespace has the rights over the files whose owner and group are mapped, and over no others. */
+static int t_cg_userns_rights(void)
+{
+    CHECK(mnt() == 0);
+    if (geteuid() != 0) { printf("  not root, skipped\n"); return 0; }
+    CHECK(mkdir(CGR "/cgt_u", 0755) == 0 && mkdir(CGR "/cgt_v", 0755) == 0);
+    CHECK(chown(CGR "/cgt_u", 1000, 1000) == 0);
+    int up[2], dn[2], st;
+    char z, q[64];
+    CHECK(pipe(up) == 0 && pipe(dn) == 0);
+    pid_t c = fork();
+    if (c == 0) {
+        close(up[0]); close(dn[1]);
+        if (wr(CGR "/cgt_u/cgroup.procs", "0") || setgroups(0, NULL) || setgid(1000) || setuid(1000)) _exit(1);
+        if (unshare(CLONE_NEWUSER) != 0) _exit(77);
+        if (write(up[1], "r", 1) != 1 || read(dn[0], &z, 1) != 1) _exit(2);
+        if (geteuid() != 0) _exit(3);
+        /* its own directory goes to another id of the namespace, and stays writable for the namespace's root */
+        if (mkdir(CGR "/cgt_u/sub", 0755) || chown(CGR "/cgt_u/sub", 1, 1)) _exit(4);
+        struct stat s;
+        if (stat(CGR "/cgt_u/sub", &s) || s.st_uid != 1 || s.st_gid != 1) _exit(5);
+        if (chown(CGR "/cgt_u/sub", 5000, 5000) == 0 || errno != EINVAL) _exit(6);      /* not mapped */
+        if (mkdir(CGR "/cgt_u/sub/in", 0755) || rmdir(CGR "/cgt_u/sub/in")) _exit(7);
+        /* a process of another id */
+        pid_t p = fork();
+        if (p == 0) {
+            if (setgid(1) || setuid(1) || write(up[1], "p", 1) != 1) _exit(1);
+            for (;;) pause();
+        }
+        if (p < 0 || read(dn[0], &z, 1) != 1) _exit(8);
+        int r = wrpid(CGR "/cgt_u/sub/cgroup.procs", p), r2 = wrpid(CGR "/cgt_u/cgroup.procs", p);
+        kill(p, SIGKILL);
+        waitpid(p, NULL, 0);
+        if (r || r2) _exit(9);
+        /* what belongs to the host's root does not */
+        if (wr(CGR "/cgt_v/cgroup.procs", "0") != -EACCES || wr(CGR "/cgroup.procs", "0") != -EACCES) _exit(10);
+        if (chown(CGR "/cgt_v", 0, 0) == 0 || errno != EPERM) _exit(11);
+        if (mkdir(CGR "/cgt_v/in", 0755) == 0 || errno != EACCES) _exit(12);
+        if (wr(CGR "/cgt_u/cgroup.max.depth", "7") != -EACCES) _exit(13);               /* limits stay with their owner */
+        if (rmdir_retry(CGR "/cgt_u/sub")) _exit(14);
+        _exit(0);
+    }
+    close(up[1]); close(dn[0]);
+    if (read(up[0], &z, 1) == 1) {
+        snprintf(q, sizeof q, "/proc/%d/uid_map", (int)c);
+        CHECK(wr(q, "0 1000 1\n1 100000 1000\n") == 0);
+        snprintf(q, sizeof q, "/proc/%d/gid_map", (int)c);
+        CHECK(wr(q, "0 1000 1\n1 100000 1000\n") == 0);
+        CHECK(write(dn[1], "m", 1) == 1);
+        if (read(up[0], &z, 1) == 1) CHECK(write(dn[1], "g", 1) == 1);
+    }
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st));
+    if (WEXITSTATUS(st) == 77) printf("  no user namespaces here, skipped\n");
+    else if (WEXITSTATUS(st)) { printf("  user namespace: step %d\n", WEXITSTATUS(st)); return 1; }
+    CHECK(rmdir_retry(CGR "/cgt_u") == 0 && rmdir_retry(CGR "/cgt_v") == 0);
     return 0;
 }
 
@@ -1557,12 +1616,13 @@ static int run_cases(const struct tcase *cs, unsigned n)
             ok = c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0;
             if (!ok && c > 0 && WIFEXITED(st) && WEXITSTATUS(st) == BUSY) busy++;
         } while (!ok && ++k < cs[i].tries);
-        if (!ok && busy && busy == k) { printf("  the machine is busy, not measured\n"); ok = 1; }
-        printf("%s %s\n", ok ? "PASS" : "FAIL", cs[i].n);
+        int skip = !ok && busy && busy == k;
+        if (skip) printf("SKIP %s: the machine is busy, not measured\n", cs[i].n);
+        else printf("%s %s\n", ok ? "PASS" : "FAIL", cs[i].n);
         fflush(stdout);
-        if (ok) npass++; else nfail++;
+        if (skip) nskip++; else if (ok) npass++; else nfail++;
     }
-    printf("cgtest: %d passed, %d failed\n", npass, nfail);
+    printf("cgtest: %d passed, %d failed, %d skipped\n", npass, nfail, nskip);
     return nfail != 0;
 }
 
@@ -1601,7 +1661,7 @@ int main(int argc, char **argv)
         { "cg_boot_mounted", t_cg_boot_mounted }, { "cg_magic", t_cg_magic }, { "cg_mkdir_rmdir", t_cg_mkdir_rmdir },
         { "cg_files", t_cg_files }, { "cg_busy_noproc", t_cg_busy_noproc },
         { "cg_migrate", t_cg_migrate }, { "cg_cgns_rel", t_cg_cgns_rel },
-        { "cg_delegate", t_cg_delegate }, { "cg_open_rights", t_cg_open_rights }, { "cg_pids_balance", t_cg_pids_balance },
+        { "cg_delegate", t_cg_delegate }, { "cg_open_rights", t_cg_open_rights }, { "cg_userns_rights", t_cg_userns_rights }, { "cg_pids_balance", t_cg_pids_balance },
         { "cg_pids_max", t_cg_pids_max }, { "cg_proc_files", t_cg_proc_files },
         { "cg_boot_controllers", t_cg_boot_controllers }, { "cg_child_ctrl_files", t_cg_child_ctrl_files },
         { "cg_child_pids_enforced", t_cg_child_pids_enforced }, { "cg_dirfd_open", t_cg_dirfd_open },

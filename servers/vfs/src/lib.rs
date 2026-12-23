@@ -10350,13 +10350,13 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
             let sysctl = matches!(w, SnapSet::NetCtl(_) | SnapSet::NsLimit(_) | SnapSet::Inotify(_) | SnapSet::Duid | SnapSet::DropCaches);
             return err_reply(if sysctl { -1 } else { -13 }); // proc_sys_call_handler says EPERM
         }
-        (op.userns(), op.netns(), op.cred())
+        (op.userns(), op.netns(), opener_cred(op))
     };
     let mut s = data;
     while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
     let r: isize = match w {
         SnapSet::NsMap(_) => -22, // above
-        SnapSet::Cgroup(c) => cgroupfs::write(pid, by, c, data),
+        SnapSet::Cgroup(c) => cgroupfs::write(pid, &by, c, data),
         SnapSet::NetCtl(k) => sched::ns::netctl_set(netns, k, data),
         SnapSet::NsLimit(c) => match snap_num(s) { Some(v) => sched::ns::limit_set_in(userns, c, v), None => -22 },
         SnapSet::Inotify(k) => match snap_num(s) { Some(v) => inotify::limit_set(k, v as usize).map_or_else(|e| e as isize, |_| 0), None => -22 },
@@ -19006,16 +19006,24 @@ fn host_root_of(pid: u32) -> bool {
     sched::euid_of(pid) == 0 && sched::ns::userns_of(pid) == 0
 }
 
+fn id_view(ns: sched::ns::NsId) -> xattr::IdView {
+    if ns == 0 { return xattr::IdView::HOST; }
+    let sv = sched::ns::view_of_ns(ns);
+    xattr::IdView { ns: sv.ns, n: sv.n, ext: sv.ext }
+}
+
+/// The credentials a file was opened with, for the owner's and the capability check (without supplementary groups).
+fn opener_cred(op: &sched::ns::Opener) -> xattr::Cred {
+    xattr::Cred::new(op.fsuid(), op.egid()).with_ns(id_view(op.userns()), op.caps())
+}
+
 /// Attach the caller's user-namespace view and effective capabilities to
 /// `c` from an already-read snapshot (no run-queue access). `real` = the
 /// `access(2)` flavour: capabilities follow the REAL uid (Linux
 /// `access_override_creds`).
 fn cred_with_snap(c: xattr::Cred, s: &sched::CredSnap, real: bool) -> xattr::Cred {
     let ns = s.userns;
-    let v = if ns == 0 { xattr::IdView::HOST } else {
-        let sv = sched::ns::view_of_ns(ns);
-        xattr::IdView { ns: sv.ns, n: sv.n, ext: sv.ext }
-    };
+    let v = id_view(ns);
     let caps = if !real || s.euid == c.euid { s.caps[0] }
         else if sched::ns::root_k(ns) == Some(c.euid) { s.caps[1] } else { 0 };
     c.with_ns(v, caps)
