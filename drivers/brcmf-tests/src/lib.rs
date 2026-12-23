@@ -6,6 +6,14 @@ pub mod brcmf;
 /// Shared 802.11 parsing the brcmf scan results are checked against (lane pibrcmf-net).
 #[path = "../../src/wifi_frame.rs"]
 pub mod wifi_frame;
+/// The table a radio registers; `kenv` stands in for the kernel it registers with.
+#[path = "../../src/wifi_radio.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+pub mod wifi_radio;
+mod kenv {
+    use crate::wifi_radio::{KLegacy, KWifiRadioOps};
+    pub fn wifi_register(_: *const KWifiRadioOps, _: usize, _: *const KLegacy) -> i32 { -19 }
+}
 #[path = "../../src/wifi_crypto.rs"]
 pub mod wifi_crypto;
 #[path = "../../src/wifi_sae.rs"]
