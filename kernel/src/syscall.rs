@@ -512,15 +512,19 @@ fn exec_files_on_port(port: u32) -> usize { EXEC_FILES.lock().iter().flatten().f
 /// mapping of a file opened for writing, a deleted file still in use. Linux refuses to remount it read-only then
 /// (`sb_prepare_remount_readonly`). Takes address spaces: no filesystem lock held.
 fn f2fs_has_writers(port: u32) -> bool {
-    if fscore::serve::get(port).map_or(false, |s| s.open_writers() > 0) { return true; }
+    fscore::serve::get(port).map_or(false, |s| s.open_writers() > 0) || mapped_for_write(|e| e.port == port) || f2fs_server::has_held_orphans(port)
+}
+
+/// Is a file whose registry entry `sel` accepts mapped shared from a descriptor that could write? Takes address spaces.
+fn mapped_for_write(sel: impl Fn(&MmapFileEntry) -> bool) -> bool {
     let mut caps: Vec<usize> = Vec::new();
     {
         let tbl = MMAP_FILES.lock();
-        let n = tbl.v.iter().flatten().filter(|e| e.port == port).count();
+        let n = tbl.v.iter().flatten().filter(|e| sel(e)).count();
         if caps.try_reserve_exact(n).is_err() { return true; } // cannot tell: as if there were one
-        caps.extend(tbl.v.iter().enumerate().filter(|(_, e)| e.map_or(false, |e| e.port == port)).map(|(i, _)| MMAP_CAP_BASE + i));
+        caps.extend(tbl.v.iter().enumerate().filter(|(_, e)| e.as_ref().map_or(false, &sel)).map(|(i, _)| MMAP_CAP_BASE + i));
     }
-    sched::shared_may_write_all(&caps) > 0 || f2fs_server::has_held_orphans(port)
+    sched::shared_may_write_all(&caps) > 0
 }
 
 /// True when a live mapping (or one being set up) still names a file of the mount on `port`, or one an overlay on `port` opened.
@@ -11376,12 +11380,18 @@ fn do_mount(
             if n.len() > 1 && n.ends_with(b"/") { &n[..n.len() - 1] } else { n }
         };
         if flags & 4096 != 0 && vfs::alias::is_mountpoint(alias_mp) {
-            vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
+            let fl = ns0_remount_flags(alias_mp, flags);
+            if let Some(id) = vfs::alias::id_at(alias_mp).filter(|&id| fl & vfs::mnt::MNT_RDONLY != 0 && vfs::alias::flags_by_id(id).map_or(false, |f| f & vfs::mnt::MNT_RDONLY == 0)) {
+                if !mount_to_ro(&|| mnt_has_writers(u16::MAX, id), &|ro| vfs::alias::set_ro(id, ro)) { return -16; }
+            }
+            vfs::alias::set_flags(alias_mp, fl);
             return 0;
         }
         // The same on the mount point of a file system: read-only is then a matter of this mount.
         if flags & 4096 != 0 {
             let Some(e) = vfs::mount_at_prefix(t) else { return -22 };
+            let writers = || vfs::ofd::writer_on_first(e.port) || mapped_for_write(|m| m.via == MapVia { mnt: (0, 0), port: e.port });
+            if flags & MS_RDONLY != 0 && !e.mnt_ro && !mount_to_ro(&writers, &|ro| vfs::set_mount_ro(e.prefix, ro)) { return -16; }
             set_mount_flags(e.prefix, flags);
             vfs::set_mount_own(e.prefix, Some(flags & MS_RDONLY != 0), flags & vfs::MS_NOSYMFOLLOW != 0);
             return 0;
@@ -12463,7 +12473,7 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
         None => 0,
         Some(ro) if mns != 0 => {
             let (set, clr) = if ro { (vfs::mnt::MNT_RDONLY, 0) } else { (0, vfs::mnt::MNT_RDONLY) };
-            match vfs::mnt::setattr(mns, &target, set, clr, 0, false) { Ok(()) => 0, Err(e) => e as isize }
+            ns_setattr(mns, Ok(&target[..]), set, clr, 0, false)
         }
         Some(ro) => {
             let t = core::str::from_utf8(&target).unwrap_or("");
@@ -12635,11 +12645,38 @@ fn fsctx_setattr(cid: u32, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
             if ns == 0 { return newmnt_ns0(); }
             vfs::mnt::reap();
             if id == 0 { return -22; }
-            match vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) { Ok(()) => 0, Err(e) => e as isize }
+            ns_setattr(ns, Err(id), set, clr, prop, rec)
         }
         Some(Err(e)) => e,
         None => -9,
     }
+}
+
+/// Make a mount that is read-write read-only with `set(true)`: false, and nothing changed, while `writers` are on it (Linux
+/// `mnt_hold_writers`). Asked again once it is read-only: a file opened in between is found then. (An open that passed the
+/// check of the flag before and has no descriptor yet is not.)
+fn mount_to_ro(writers: &dyn Fn() -> bool, set: &dyn Fn(bool)) -> bool {
+    if writers() { return false; }
+    set(true);
+    if writers() { set(false); return false; }
+    true
+}
+
+/// Is a file open for writing, or mapped shared and writable, that was opened through mount `id` of namespace `ns` (u16::MAX: a
+/// bind or alias mount of the first one)?
+fn mnt_has_writers(ns: u16, id: u32) -> bool {
+    vfs::ofd::writer_through(ns, id) || mapped_for_write(|m| m.via.mnt == (ns, id))
+}
+
+/// Change the flags and the propagation of a mount of namespace `ns`, named by its path or its id (`rec`: and of those below).
+/// EBUSY, with nothing changed, when that makes a mount read-only that has a file open for writing.
+fn ns_setattr(ns: sched::ns::NsId, at: Result<&[u8], u32>, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
+    const RO: u8 = vfs::mnt::MNT_RDONLY;
+    let ids = if set & RO != 0 { vfs::mnt::to_rdonly(ns, at, rec) } else { Vec::new() };
+    let ro = |on: bool| for &id in &ids { let _ = vfs::mnt::setattr_id(ns, id, if on { RO } else { 0 }, if on { 0 } else { RO }, 0, false); };
+    if !ids.is_empty() && !mount_to_ro(&|| ids.iter().any(|&id| mnt_has_writers(ns, id)), &ro) { return -16; }
+    let r = match at { Ok(path) => vfs::mnt::setattr(ns, path, set, clr, prop, rec), Err(id) => vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) };
+    match r { Ok(()) => 0, Err(e) => { ro(false); e as isize } }
 }
 
 fn sys_mount_setattr(dfd: usize, path_ptr: usize, flags: usize, attr_ptr: usize, size: usize) -> isize {
@@ -12693,7 +12730,7 @@ fn sys_mount_setattr(dfd: usize, path_ptr: usize, flags: usize, attr_ptr: usize,
         Err(e) => return e,
     };
     if vfs::mnt::is_sb_path(&path) { return -2; }
-    match vfs::mnt::setattr(ns, &path, set, clr, prop as usize, flags & AT_RECURSIVE != 0) { Ok(()) => 0, Err(e) => e as isize }
+    ns_setattr(ns, Ok(&path[..]), set, clr, prop as usize, flags & AT_RECURSIVE != 0)
 }
 
 /// stat(2) the backing file of `kp`: Ok(is_dir).
@@ -12764,7 +12801,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     if flags & MS_REMOUNT != 0 && flags & MS_MOVE == 0 {
         let target = match resolve_mount_target(target_m) { Ok(p) => p, Err(e) => return e };
         let (set, clr) = vfs::ms_set_clear(flags);
-        return match vfs::mnt::setattr(mns, &target, set, clr, 0, flags & MS_REC != 0) { Ok(()) => 0, Err(e) => e as isize };
+        return ns_setattr(mns, Ok(&target[..]), set, clr, 0, flags & MS_REC != 0);
     }
     if flags & (MS_REMOUNT | MS_MOVE) != 0 || (flags & MS_PROPAGATION != 0 && flags & MS_BIND == 0) { return -22; }
     let target = match mount_target_kpath(target_m) { Ok(p) => p, Err(e) => return e };

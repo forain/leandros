@@ -183,6 +183,27 @@ fn remount_bind(dir: &str, flags: c_ulong) -> i32 {
     unsafe { mount(std::ptr::null(), cs(dir).as_ptr(), std::ptr::null(), MS_REMOUNT_BIND | flags, std::ptr::null()) }
 }
 
+/// `remount,bind,ro` of `a` with a writer on it, then with one on `b`, the same directory by way of another mount (it has a file `x`).
+/// 0, or the number of the step that failed.
+fn ro_with_writer(a: &str, b: &str) -> i32 {
+    let open = |p: &str, w: bool| fs::OpenOptions::new().read(true).write(w).open(format!("{p}/x"));
+    let busy = || remount_bind(a, 1) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(16) && has(a, &["rw"], &["ro"]);
+    let Ok(f) = open(a, true) else { return 1 };
+    if !busy() { return 2; }
+    // A shared mapping that can write holds the mount like the file it was made from.
+    let m = unsafe { mmap(std::ptr::null_mut(), 4096, 1, 1, f.as_raw_fd(), 0) };
+    drop(f);
+    if m as isize == -1 { return 3; }
+    let held = busy();
+    unsafe { munmap(m, 4096) };
+    if !held { return 4; }
+    let (Ok(_r), Ok(_w)) = (open(a, false), open(b, true)) else { return 5 };
+    if remount_bind(a, 1) != 0 || !has(a, &["ro"], &["rw"]) || open(b, true).is_err() { return 6; }
+    if open(a, true).err().map(errno_of) != Some(30) { return 7; }
+    if remount_bind(a, 0) != 0 || open(a, true).is_err() { return 8; }
+    0
+}
+
 /// `remount,bind,ro` at the mount point of a file system: that mount is read-only, a bind mount of it is not.
 fn own_ro(t: &mut T) {
     let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
@@ -198,6 +219,9 @@ fn own_ro(t: &mut T) {
     t.check("mo_own_ro_reads", fs::read(format!("{a}/x")).is_ok_and(|x| x == b"x"), "read through the read-only mount");
     t.check("mo_own_ro_bind_writes", e(format!("{b}/x")).is_none(), e(format!("{b}/x")));
     t.check("mo_own_ro_undone", remount_bind(&a, 0) == 0 && has(&a, &["rw"], &["ro"]) && e(format!("{a}/x")).is_none(), info(&a));
+    // EBUSY while a file is open for writing on that mount, and nothing changes; a writer on the other mount does not matter.
+    let r = (ro_with_writer(&a, &b), ro_with_writer(&b, &a));
+    t.check("mo_bind_ro_writer_ebusy", r == (0, 0), r);
     um(&b);
     um(&a);
 }
@@ -271,7 +295,8 @@ fn child_ns(dir: &str, a: &str) -> i32 {
         if fs::metadata(format!("{a}/{n}")).err().map(errno_of) != Some(40) { return 12; }
     }
     if remount_bind(a, 0) != 0 || !has(a, &["noatime"], &["nosymfollow"]) || fs::read(format!("{a}/l")).is_err() { return 9; }
-    0
+    if fs::write(format!("{dir}/x"), "x").is_err() { return 13; }
+    match ro_with_writer(a, dir) { 0 => 0, n => 20 + n }
 }
 
 /// noexec belongs to the mount a file is reached through, not to its file system.

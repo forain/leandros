@@ -4055,6 +4055,13 @@ pub fn set_mount_own(prefix: &str, ro: Option<bool>, nosymfollow: bool) {
     own_flags_recount(&m);
 }
 
+/// Make the mount at exactly `prefix`, and not its file system, read-only or not.
+pub fn set_mount_ro(prefix: &str, ro: bool) {
+    let mut m = MOUNTS.lock();
+    if let Some(e) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) { e.mnt_ro = ro; }
+    own_flags_recount(&m);
+}
+
 /// Some mount may be noatime.
 static ANY_NOATIME: atomic::AtomicBool = atomic::AtomicBool::new(false);
 
@@ -12305,7 +12312,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     Some(fd) => {
                         // A second descriptor on fd N's object: the reference dup takes, before anybody can close either.
                         if aliased { pipe_ref_inc(&kind); }
-                        tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc() });
+                        tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc_file(writer_port(&kind, flags)) });
                         Ok(fd)
                     }
                 }
@@ -18742,6 +18749,14 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool) -> Message {
     err_reply(-30) // EROFS
 }
 
+/// `ofd::alloc_file` of a file opened as `kind` with `flags`: the port of its mount when it can be written through (Linux
+/// `file_get_write_access`: not a device or a FIFO).
+#[inline]
+fn writer_port(kind: &VnodeKind, flags: u32) -> u32 {
+    if !matches!(flags & 3, 1 | 2) || flags & O_PATH != 0 { return 0; }
+    match *kind { VnodeKind::MountedFile { port, .. } => port, VnodeKind::TmpFile { .. } | VnodeKind::RamFile { .. } => ofd::WPORT_VFS, _ => 0 }
+}
+
 /// Tag `pid`'s fd with the mount it was opened through (see `ofd::set_mnt`).
 fn fd_note_mnt(pid: u32, fd: usize, ns: u16, mid: u32, mfl: u8) {
     let mut tbls = TblSlot::new();
@@ -21299,7 +21314,8 @@ pub mod op {
             return if v >= -4095 { OpenRes::Done(v as isize) } else { OpenRes::Slow };
         }
         let kind = VnodeKind::MountedFile { port: rt.port, file_id: v as u32 };
-        let ofd_id = match mnt { Some(m) => ofd::alloc_mnt(m.max(1), 0), None => ofd::alloc() };
+        let w = writer_port(&kind, flags);
+        let ofd_id = match mnt { Some(m) => ofd::alloc_mnt(m.max(1), 0, w), None => ofd::alloc_file(w) };
         tmp_fdref_inc(&kind);
         let installed = {
             let mut tbls = TblSlot::new();

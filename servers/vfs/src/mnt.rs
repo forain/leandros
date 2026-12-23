@@ -751,6 +751,20 @@ pub fn setattr(ns: NsId, path: &[u8], set: u8, clr: u8, prop: usize, rec: bool) 
     Ok(())
 }
 
+/// The mounts that [`setattr`] of `at` with MNT_RDONLY in `set` would make read-only and that are not yet: their ids.
+pub fn to_rdonly(ns: NsId, at: Result<&[u8], u32>, rec: bool) -> Vec<u32> {
+    let g = NS.lock();
+    let Some(t) = g.get(&ns).map(|n| &n.mnts) else { return Vec::new() };
+    let i = match at {
+        Ok(path) => walk_idx(t, path).filter(|&(_, off)| off == path.len() || (path == b"/" && off == 0)).map(|(i, _)| i),
+        Err(id) => t.iter().position(|m| m.id == id),
+    };
+    let Some(i) = i else { return Vec::new() };
+    let mut idx: Vec<usize> = alloc::vec![i];
+    if rec { idx.extend(descendants(t, t[i].id)); }
+    idx.iter().filter(|&&k| t[k].flags & MNT_RDONLY == 0).map(|&k| t[k].id).collect()
+}
+
 /// Id of the mount whose mount point is exactly `path` in namespace `ns` (the top of that stack).
 pub fn mount_id_at(ns: NsId, path: &[u8]) -> Option<u32> {
     let g = NS.lock();
@@ -1639,6 +1653,15 @@ pub fn flags_by_id(id: u32) -> Option<u8> {
     for a in ALIASES.lock().iter() { if a.gen == id { return Some(a.flags & ENFORCED); } }
     for m in SELF_BINDS.lock().iter() { if m.2 == id { return Some(m.1 & ENFORCED); } }
     MREFS.lock().get(id).and_then(|d| d.1)
+}
+
+/// Set or clear only the read-only flag of the mount with generation `id`.
+pub fn set_ro(id: u32, ro: bool) {
+    let f = |fl: &mut u8| if ro { *fl |= super::MNT_RDONLY } else { *fl &= !super::MNT_RDONLY };
+    if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.gen == id) { f(&mut a.flags); }
+    else if let Some(m) = SELF_BINDS.lock().iter_mut().find(|m| m.2 == id) { f(&mut m.1); }
+    fscore::vfast::bump();
+    recount();
 }
 
 /// Replace the flags of the mount at exactly `mountpoint`. False when none is.
