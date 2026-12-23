@@ -166,3 +166,11 @@ fn fault_access_s1ptw_is_a_write_never_exec() {
     // Non-abort exits need no mapping.
     assert_eq!(fault_access(&Exit::Irq), (false, false));
 }
+
+#[test]
+fn abort_status_codes() {
+    use kvm::esr::{fault_class, FaultClass as C};
+    for f in 0x04..=0x0f { assert_eq!(fault_class(f), C::Stage2, "{f:#x}"); }
+    for f in [0x00, 0x03, 0x10, 0x14, 0x17, 0x18, 0x1f] { assert_eq!(fault_class(f), C::External, "{f:#x}"); }
+    for f in [0x11, 0x21, 0x30, 0x34] { assert_eq!(fault_class(f), C::Unsupported, "{f:#x}"); }
+}

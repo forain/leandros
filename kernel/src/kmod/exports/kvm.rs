@@ -302,12 +302,13 @@ mod imp {
         unsafe { (o as *mut arch_aarch64::kvm::RawExit).write(arch_aarch64::kvm::enter(&mut *(hw as *mut arch_aarch64::kvm::VcpuHw))) };
         true
     }
-    /// TLB maintenance: op 0 all, 1 ipa (`vttbr`, `ipa`), 2 range (`vttbr`, `ipa`, `len`), 3 vmid (`vttbr`).
+    /// TLB maintenance: op 0 all, 1 ipa (`vttbr`, `ipa`), 2 range (`vttbr`, `ipa`, `len`), 3 vmid (`vttbr`),
+    /// 4 stage 1 of the vmid on this CPU (`vttbr`).
     #[cfg(target_arch = "aarch64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_a64_tlbi(owner: KmodId, op: u32, vttbr: u64, ipa: u64, len: u64) {
         use arch_aarch64::kvm::tlb;
         if !ok(owner) { return; }
-        unsafe { match op { 0 => tlb::tlbi_all(), 1 => tlb::tlbi_ipa(vttbr, ipa), 2 => tlb::tlbi_range(vttbr, ipa, len), 3 => tlb::tlbi_vmid(vttbr), _ => {} } }
+        unsafe { match op { 0 => tlb::tlbi_all(), 1 => tlb::tlbi_ipa(vttbr, ipa), 2 => tlb::tlbi_range(vttbr, ipa, len), 3 => tlb::tlbi_vmid(vttbr), 4 => tlb::tlbi_local_vcpu(vttbr), _ => {} } }
     }
     /// `kvm::bhb::Mitigation` of this host into `o` (type-erased).
     #[cfg(target_arch = "aarch64")]

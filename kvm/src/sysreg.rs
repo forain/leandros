@@ -251,8 +251,9 @@ pub fn sanitize_id_mte(id: u64, host_val: u64, mte: bool) -> u64 {
         (6, _) => v = 0,
         // ID_AA64MMFR0: no FGT, no ECV.
         (7, 0) => v = clr(v, 63, 56),
-        // ID_AA64MMFR1: no TWED, HCX, TIDCP1.
+        // ID_AA64MMFR1: no LORegions, TWED, HCX, TIDCP1.
         (7, 1) => {
+            v = clr(v, 19, 16);
             v = clr(v, 35, 32);
             v = clr(v, 43, 40);
             v = clr(v, 55, 52);
@@ -544,11 +545,14 @@ pub fn trap(hw: &mut VcpuHw, iss: u32) -> TrapResult {
     } else if e5 == (2, 0, 1, 1, 4) {
         // OSLSR_EL1: OS lock model implemented, not locked
         if read { Some(0x8) } else { None }
+    } else if op0 == 2 && op1 == 1 {
+        // trace unit (CPTR_EL2.TTA): DFR0.TraceVer is hidden
+        None
     } else if op0 == 2 || e5 == (3, 0, 1, 0, 1) {
         // external debug registers and ACTLR_EL1: RAZ/WI
         Some(0)
     } else {
-        // PMU (crn 9), AMU, SPE, everything unknown: UNDEF
+        // PMU (crn 9), AMU, SPE, trace filter, RAS error records, LORegions, PAuth keys, everything unknown: UNDEF
         None
     };
     match out {

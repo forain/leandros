@@ -18,6 +18,14 @@ const DEV_ID_BITS: u32 = 16;
 const ENOENT: i32 = 2;
 const EFAULT: i32 = 14;
 const ENOSPC: i32 = 28;
+/// Event mappings one ITS holds. An LPI may be mapped by one event only, so a guest never needs more than
+/// there are LPIs.
+pub const MAX_ITES: usize = 1 << LPI_ID_BITS;
+/// Work one pass over the command queue may do with the vGIC lock held, in LPIs looked at. Every command can walk
+/// all mapped LPIs; the rest of the queue waits for the next pass.
+pub const ITS_PASS_WORK: usize = 1 << 17;
+/// Interrupt translation entries one RESTORE_TABLES reads at most.
+const RESTORE_MAX_ITES_READ: u64 = 1 << 22;
 
 pub trait GuestMem {
     fn read(&mut self, gpa: u64, buf: &mut [u8]) -> bool;
@@ -25,6 +33,21 @@ pub trait GuestMem {
     fn write(&mut self, _gpa: u64, _buf: &[u8]) -> bool { false }
 }
 pub struct NoMem;
+
+/// Reads single bytes of a guest table in ascending order, 512 at a time (a chunk never crosses a page, so it is
+/// readable exactly when the byte is).
+struct TableBytes { at: Option<u64>, ok: bool, buf: [u8; 512] }
+impl TableBytes {
+    fn new() -> Self { TableBytes { at: None, ok: false, buf: [0; 512] } }
+    fn get(&mut self, mem: &mut dyn GuestMem, gpa: u64) -> Option<u8> {
+        let chunk = gpa & !511;
+        if self.at != Some(chunk) {
+            self.ok = mem.read(chunk, &mut self.buf);
+            self.at = Some(chunk);
+        }
+        if self.ok { Some(self.buf[(gpa & 511) as usize]) } else { None }
+    }
+}
 impl GuestMem for NoMem {
     fn read(&mut self, _gpa: u64, _buf: &mut [u8]) -> bool { false }
 }
@@ -50,6 +73,10 @@ pub struct Its {
     baser: [u64; 8],
     devs: BTreeMap<u32, Dev>,
     colls: BTreeMap<u32, usize>,
+    /// Entries in all `Dev::ites` together (at most `MAX_ITES`).
+    nites: usize,
+    /// The command at CREADR could not be read: wait for the next CWRITER/CTLR write.
+    stalled: bool,
 }
 
 /// Read-only: entry size (52:48), type (58:56) and the page size (9:8, always 64K as `vgic_sanitise_its_baser`).
@@ -65,9 +92,19 @@ impl Its {
         let mut baser = [0u64; 8];
         for (n, b) in baser.iter_mut().enumerate() { *b = baser_reset(n); }
         Its { base: None, inited: false, enabled: false, cbaser: 0, cwriter: 0, creadr: 0, baser,
-              devs: BTreeMap::new(), colls: BTreeMap::new() }
+              devs: BTreeMap::new(), colls: BTreeMap::new(), nites: 0, stalled: false }
     }
     fn qsize(&self) -> u64 { ((self.cbaser & 0xff) + 1) * 4096 }
+    /// Commands wait between CREADR and CWRITER and can be run.
+    fn queued(&self) -> bool {
+        self.enabled && !self.stalled && self.cbaser >> 63 != 0 && self.creadr != self.cwriter && self.cwriter < self.qsize()
+    }
+    /// Take device `dev` out of the table together with its events.
+    fn dev_remove(&mut self, dev: u32) -> Option<Dev> {
+        let d = self.devs.remove(&dev)?;
+        self.nites -= d.ites.len();
+        Some(d)
+    }
 }
 
 impl Vgic {
@@ -144,7 +181,7 @@ impl Vgic {
                 let Some(dte) = self.dte_gpa(dev as u64, mem) else { return };
                 if valid && bits > LPI_ID_BITS { return; }
                 let nevents = 1u32 << bits.min(LPI_ID_BITS);
-                if let Some(old) = self.its.as_mut().unwrap().devs.remove(&dev) {
+                if let Some(old) = self.its.as_mut().unwrap().dev_remove(dev) {
                     for (eid, ite) in old.ites.iter() { self.lpi_remove(ite.intid); Self::zap_ite(mem, old.itt_addr, *eid); }
                 }
                 if !valid { let _ = mem.write(dte, &[0u8; 8]); }
@@ -170,13 +207,17 @@ impl Vgic {
                 let Some(&target) = its.colls.get(&icid) else { return };
                 let Some(d) = its.devs.get(&dev) else { return };
                 if eid >= d.nevents || !(LPI_BASE..(1 << LPI_ID_BITS)).contains(&intid) { return; }
-                if let Some(old) = d.ites.get(&eid).copied() { self.lpi_remove(old.intid); }
-                self.its.as_mut().unwrap().devs.get_mut(&dev).unwrap().ites.insert(eid, Ite { intid, icid });
+                let old = d.ites.get(&eid).copied();
+                if old.is_none() && its.nites >= MAX_ITES { return; }
+                if let Some(old) = old { self.lpi_remove(old.intid); }
+                let its = self.its.as_mut().unwrap();
+                if its.devs.get_mut(&dev).unwrap().ites.insert(eid, Ite { intid, icid }).is_none() { its.nites += 1; }
                 self.lpi_add(intid, target, mem);
             }
             0x0f => { // DISCARD
                 let gone = self.its.as_mut().unwrap().devs.get_mut(&dev).and_then(|d| d.ites.remove(&eid).map(|i| (i, d.itt_addr)));
                 if let Some((ite, itt)) = gone {
+                    self.its.as_mut().unwrap().nites -= 1;
                     self.lpi_remove(ite.intid);
                     Self::zap_ite(mem, itt, eid);
                 }
@@ -205,8 +246,14 @@ impl Vgic {
             }
             0x0d => { // INVALL
                 let Some(&t) = self.its.as_ref().unwrap().colls.get(&icid) else { return };
-                let ids: alloc::vec::Vec<u32> = self.lpis.iter().filter(|(_, l)| l.vcpu == t).map(|(k, _)| *k).collect();
-                for id in ids { self.lpi_load_prop(id, mem); }
+                let (base, count) = (self.prop_addr(), 1u32 << ((self.propbaser & 0x1f) as u32 + 1).min(31));
+                let mut tab = TableBytes::new();
+                for (&intid, l) in self.lpis.iter_mut().filter(|(_, l)| l.vcpu == t) {
+                    let n = intid - LPI_BASE;
+                    let b = if n < count && base != 0 { tab.get(mem, base + n as u64) } else { None };
+                    l.irq.enabled = b.map_or(false, |b| b & 1 != 0);
+                    l.irq.prio = b.unwrap_or(0) & 0xfc;
+                }
                 self.kick_one(t);
             }
             0x01 => { // MOVI
@@ -230,27 +277,36 @@ impl Vgic {
 
     /// Point every LPI of collection `icid` at `target` (usize::MAX = unmapped).
     fn its_retarget(&mut self, icid: u32, target: usize) {
-        let ids: alloc::vec::Vec<u32> = self.its.as_ref().unwrap().devs.values()
-            .flat_map(|d| d.ites.values()).filter(|i| i.icid == icid).map(|i| i.intid).collect();
-        for id in ids { if let Some(l) = self.lpis.get_mut(&id) { l.vcpu = target; } }
+        let Some(its) = self.its.as_ref() else { return };
+        for i in its.devs.values().flat_map(|d| d.ites.values()).filter(|i| i.icid == icid) {
+            if let Some(l) = self.lpis.get_mut(&i.intid) { l.vcpu = target; }
+        }
     }
 
-    /// Run the command queue from CREADR to CWRITER.
+    /// Run the command queue from CREADR towards CWRITER, about `ITS_PASS_WORK` at a time (at least one command).
+    /// Whoever holds the vGIC lock drops it between passes while `its_queued` says there is more.
     fn its_process(&mut self, mem: &mut dyn GuestMem) {
-        let Some(its) = self.its.as_ref() else { return };
-        if !its.enabled || its.cbaser >> 63 == 0 { return; }
-        let (qbase, qsize) = (its.cbaser & 0x000f_ffff_ffff_f000, its.qsize());
-        loop {
-            let its = self.its.as_ref().unwrap();
-            if its.creadr == its.cwriter || its.cwriter >= qsize { break; }
+        let mut work = 0;
+        while work < ITS_PASS_WORK {
+            let Some(its) = self.its.as_mut().filter(|i| i.queued()) else { return };
             let mut raw = [0u8; 32];
-            if !mem.read(qbase + its.creadr, &mut raw) { break; }
+            if !mem.read((its.cbaser & 0x000f_ffff_ffff_f000) + its.creadr, &mut raw) { its.stalled = true; return; }
             let mut c = [0u64; 4];
             for (i, w) in c.iter_mut().enumerate() { *w = u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap()); }
+            work += 1 + self.lpis.len() + self.its.as_ref().map_or(0, |i| i.nites);
             self.its_cmd(c, mem);
             let its = self.its.as_mut().unwrap();
-            its.creadr = (its.creadr + 32) % qsize;
+            its.creadr = (its.creadr + 32) % its.qsize();
         }
+    }
+
+    /// The last pass stopped before the end of the command queue.
+    pub fn its_queued(&self) -> bool { self.its.as_ref().map_or(false, |i| i.queued()) }
+
+    /// One more pass over the command queue; true when commands are still left after it.
+    pub fn its_step(&mut self, mem: &mut dyn GuestMem) -> bool {
+        self.its_process(mem);
+        self.its_queued()
     }
 
     pub(crate) fn its_rd32(&self, off: u64) -> u32 {
@@ -270,7 +326,8 @@ impl Vgic {
         }
     }
 
-    pub(crate) fn its_wr32(&mut self, off: u64, val: u32, mem: &mut dyn GuestMem) {
+    /// `ua`: a device attribute write by userspace (save/restore), not a guest access.
+    pub(crate) fn its_wr32(&mut self, off: u64, val: u32, ua: bool, mem: &mut dyn GuestMem) {
         let hi = off & 4 != 0;
         let Some(its) = self.its.as_mut() else { return };
         let merge = |old: u64| -> u64 {
@@ -280,6 +337,7 @@ impl Vgic {
             0x0 if !hi => {
                 let en = val & 1 != 0;
                 its.enabled = en;
+                its.stalled = false;
                 if en { self.its_process(mem); self.kick_all(); }
             }
             0x80 if !its.enabled => {
@@ -289,9 +347,11 @@ impl Vgic {
             }
             0x88 => {
                 its.cwriter = merge(its.cwriter) & 0xf_ffe0;
-                if !hi { self.its_process(mem); }
+                // The upper half (a 64-bit write comes in two) has no pointer bits: not a new doorbell.
+                if !hi { its.stalled = false; self.its_process(mem); }
             }
-            0x90 => its.creadr = merge(its.creadr) & 0xf_ffe0,
+            // Read-only for the guest (Linux: only the uaccess handler writes it).
+            0x90 if ua => its.creadr = merge(its.creadr) & 0xf_ffe0,
             o @ 0x100..=0x138 if !its.enabled => {
                 let n = ((o - 0x100) / 8) as usize;
                 if baser_reset(n) != 0 {
@@ -313,7 +373,7 @@ impl Vgic {
             if !write { *val = 0; }
             return true;
         }
-        self.sized(off, len, write, val, false, |s, o| s.its_rd32(o), |s, o, v| s.its_wr32(o, v, mem));
+        self.sized(off, len, write, val, false, |s, o| s.its_rd32(o), |s, o, v| s.its_wr32(o, v, false, mem));
         true
     }
 
@@ -322,13 +382,13 @@ impl Vgic {
         let is64 = matches!(off, 0x8 | 0x80 | 0x88 | 0x90 | 0x100..=0x138);
         if write {
             if is64 {
-                self.its_wr32(off & !7, *val as u32, mem);
-                self.its_wr32((off & !7) + 4, (*val >> 32) as u32, mem);
+                self.its_wr32(off & !7, *val as u32, true, mem);
+                self.its_wr32((off & !7) + 4, (*val >> 32) as u32, true, mem);
             } else if off & !3 == 0x4 {
                 // GITS_IIDR is read-only; a restore writes the saved value back first. Accept it
                 // without side effects (it must not alias GITS_CTLR).
             } else {
-                self.its_wr32(off & !3, *val as u32, mem);
+                self.its_wr32(off & !3, *val as u32, true, mem);
             }
         } else {
             let lo = self.its_rd32(off & !7) as u64;
@@ -481,6 +541,7 @@ impl Vgic {
             if let Some(its) = self.its.as_mut() {
                 let ids: alloc::vec::Vec<u32> = its.devs.values().flat_map(|d| d.ites.values()).map(|i| i.intid).collect();
                 its.devs.clear();
+                its.nites = 0;
                 its.colls.clear();
                 for id in ids { self.lpi_remove(id); }
             }
@@ -491,6 +552,7 @@ impl Vgic {
     fn its_restore_tables_inner(&mut self, mem: &mut dyn GuestMem) -> Result<(), i32> {
         let its = self.its.as_ref().ok_or(abi_shim::ENXIO)?;
         let (dbaser, cbaser) = (its.baser[0], its.baser[1]);
+        let mut left = RESTORE_MAX_ITES_READ;
         if cbaser >> 63 != 0 {
             let (base, size) = (baser_addr(cbaser), baser_size(cbaser));
             let mut off = 0;
@@ -505,13 +567,13 @@ impl Vgic {
         if dbaser >> 63 != 0 {
             let (base, size) = (baser_addr(dbaser), baser_size(dbaser));
             if dbaser >> 62 & 1 == 0 {
-                self.restore_dte_range(base, 0, size / ESZ, mem)?;
+                self.restore_dte_range(base, 0, size / ESZ, &mut left, mem)?;
             } else {
                 for l1 in 0..size / 8 {
                     let e = rd64(mem, base + l1 * 8)?;
                     if e >> 63 == 0 { continue; }
                     // Stop once an L2 page reports the last device (`handle_l1_dte_table`).
-                    if self.restore_dte_range(e & 0x000f_ffff_ffff_0000, l1 * (PAGE64 / ESZ), PAGE64 / ESZ, mem)? { break; }
+                    if self.restore_dte_range(e & 0x000f_ffff_ffff_0000, l1 * (PAGE64 / ESZ), PAGE64 / ESZ, &mut left, mem)? { break; }
                 }
             }
         }
@@ -520,7 +582,7 @@ impl Vgic {
 
     /// Scan `count` device-table entries at `gpa` (first device id `id0`), following the next offsets.
     /// Returns true when the last device (next == 0) was reached.
-    fn restore_dte_range(&mut self, gpa: u64, id0: u64, count: u64, mem: &mut dyn GuestMem) -> Result<bool, i32> {
+    fn restore_dte_range(&mut self, gpa: u64, id0: u64, count: u64, left: &mut u64, mem: &mut dyn GuestMem) -> Result<bool, i32> {
         let mut i = 0;
         while i < count {
             let (valid, next, itt_addr, bits) = dte_decode(rd64(mem, gpa + i * ESZ)?);
@@ -529,10 +591,11 @@ impl Vgic {
                 if id64 >> DEV_ID_BITS != 0 || bits > LPI_ID_BITS { return Err(abi_shim::EINVAL); }
                 let id = id64 as u32;
                 let nevents = 1u32 << bits;
-                if let Some(old) = self.its.as_mut().unwrap().devs.insert(id, Dev { nevents, itt_addr, ites: BTreeMap::new() }) {
+                if let Some(old) = self.its.as_mut().unwrap().dev_remove(id) {
                     for ite in old.ites.values() { self.lpi_remove(ite.intid); }
                 }
-                self.restore_itt(id, mem)?;
+                self.its.as_mut().unwrap().devs.insert(id, Dev { nevents, itt_addr, ites: BTreeMap::new() });
+                self.restore_itt(id, left, mem)?;
                 if next == 0 { return Ok(true); }
                 i += next;
             } else {
@@ -542,15 +605,18 @@ impl Vgic {
         Ok(false)
     }
 
-    fn restore_itt(&mut self, id: u32, mem: &mut dyn GuestMem) -> Result<(), i32> {
+    fn restore_itt(&mut self, id: u32, left: &mut u64, mem: &mut dyn GuestMem) -> Result<(), i32> {
         let (base, nevents) = { let d = &self.its.as_ref().unwrap().devs[&id]; (d.itt_addr, d.nevents as u64) };
         let mut eid = 0u64;
         while eid < nevents {
+            *left = left.checked_sub(1).ok_or(abi_shim::EINVAL)?;
             let (next, intid, icid) = ite_decode(rd64(mem, base + eid * ESZ)?);
             if intid == 0 { eid += 1; continue; } // unused entry
             if !(LPI_BASE..(1 << LPI_ID_BITS)).contains(&intid) { return Err(abi_shim::EINVAL); }
             let target = *self.its.as_ref().unwrap().colls.get(&icid).ok_or(abi_shim::EINVAL)?;
-            self.its.as_mut().unwrap().devs.get_mut(&id).unwrap().ites.insert(eid as u32, Ite { intid, icid });
+            let its = self.its.as_mut().unwrap();
+            if its.nites >= MAX_ITES { return Err(abi_shim::EINVAL); }
+            if its.devs.get_mut(&id).unwrap().ites.insert(eid as u32, Ite { intid, icid }).is_none() { its.nites += 1; }
             self.lpi_add(intid, target, mem);
             if next == 0 { break; }
             eid += next;
@@ -588,10 +654,10 @@ impl Vgic {
             if self.cpus[v].pendbaser >> 62 & 1 != 0 { continue; }
             let base = self.cpus[v].pendbaser & 0x000f_ffff_ffff_0000;
             if base == 0 { continue; }
+            let mut tab = TableBytes::new();
             for (&intid, l) in self.lpis.iter_mut() {
                 if l.vcpu != v { continue; }
-                let mut b = [0u8; 1];
-                if mem.read(base + (intid / 8) as u64, &mut b) { l.irq.latch = b[0] >> (intid % 8) & 1 != 0; }
+                if let Some(b) = tab.get(mem, base + (intid / 8) as u64) { l.irq.latch = b >> (intid % 8) & 1 != 0; }
             }
             self.kick_one(v);
         }

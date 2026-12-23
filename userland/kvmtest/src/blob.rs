@@ -124,6 +124,18 @@ pub static EXC_UNDEF: [u32; 6] = [
     0x14000000, // b .
 ];
 
+/// hostregs: as exc undef with FP, SVE and SME on in CPACR_EL1; the test replaces word 6
+pub static EXC_HOSTREG: [u32; 8] = [
+    0xd2a80000, // movz x0, #0x4000, lsl #16
+    0xf2810000, // movk x0, #0x800
+    0xd518c000, // msr vbar_el1, x0
+    0xd2a06662, // movz x2, #0x333, lsl #16
+    0xd5181042, // msr cpacr_el1, x2
+    0xd5033fdf, // isb
+    0xd503201f, // nop
+    0x14000000, // b .
+];
+
 /// exc undef2: as exc undef, but SCTLR_EL1.SPAN cleared and SCTLR_EL1.DSSBS set first
 pub static EXC_UNDEF2: [u32; 10] = [
     0xd2a80000, // movz x0, #0x4000, lsl #16
@@ -308,6 +320,22 @@ pub static S1PTW_LOAD: [u32; 3] = [
     0xb94000e6, // ldr w6, [x7]
     0xb9000126, // str w6, [x9]
     0x14000000, // b .
+];
+
+/// s1ptwhd: store through a clean writable L3 entry (x7), read it back, report the value
+pub static S1PTW_STORE: [u32; 5] = [
+    0x52800b46, // movz w6, #0x5a
+    0xb90000e6, // str w6, [x7]
+    0xb94000e8, // ldr w8, [x7]
+    0xb9000128, // str w8, [x9]
+    0x14000000, // b .
+];
+
+/// asidvcpu: load from the VA in x7 and report it, forever
+pub static LOAD_LOOP: [u32; 3] = [
+    0xb94000e6, // ldr w6, [x7]
+    0xb9000126, // str w6, [x9]
+    0x17fffffe, // b #-8
 ];
 
 /// s1ptwro prologue (MMU off): like S1PTW_PRE plus VBAR_EL1 = x6 (host-set); no HAFDBS report.

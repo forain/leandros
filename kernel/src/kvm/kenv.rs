@@ -129,6 +129,7 @@ pub mod a64 {
     #[inline(always)] pub unsafe fn tlbi_ipa(vttbr: u64, ipa: u64) { unsafe { akvm::tlb::tlbi_ipa(vttbr, ipa) } }
     #[inline(always)] pub unsafe fn tlbi_range(vttbr: u64, ipa: u64, len: u64) { unsafe { akvm::tlb::tlbi_range(vttbr, ipa, len) } }
     #[inline(always)] pub unsafe fn tlbi_vmid(vttbr: u64) { unsafe { akvm::tlb::tlbi_vmid(vttbr) } }
+    #[inline(always)] pub unsafe fn tlbi_local_vcpu(vttbr: u64) { unsafe { akvm::tlb::tlbi_local_vcpu(vttbr) } }
     #[inline(always)] pub fn bhb_init() -> ::kvm::bhb::Mitigation { akvm::bhb::init() }
     #[inline(always)] pub fn gich_va() -> usize { akvm::vgic_hw::gich_va() }
     #[inline(always)] pub fn set_gich_va(va: usize) { akvm::vgic_hw::set_gich_va(va) }
