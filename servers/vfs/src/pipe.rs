@@ -73,8 +73,8 @@ pub(super) struct PipeRing {
     /// last writer closed → EOF/HUP, last reader closed → EPIPE/ERR). The
     /// epoll layer emulates edge-triggered (EPOLLET) delivery by remembering
     /// the seq it last reported for an interest and re-firing only when the
-    /// seq advances — so a pipe stuck permanently readable at EOF (POLLIN|
-    /// POLLHUP) can't pin tokio's reactor in a level-triggered epoll spin, and
+    /// seq advances — so a pipe stuck hung up for good (POLLHUP)
+    /// can't pin tokio's reactor in a level-triggered epoll spin, and
     /// a self-pipe byte written between two epoll_waits is never lost.
     pub(super) seq:         u64,
     /// Bytes promised to splice(2)s that are reading their source right now
@@ -135,10 +135,11 @@ impl PipeRing {
         if self.taking != 0 { self.taking = AWAITED; }
         self.taking != 0
     }
-    /// The readiness of the read end, opened at `wsnap`: EPOLLIN for bytes or the end of input, EPOLLHUP.
+    /// The readiness of the read end, opened at `wsnap`. As on Linux the end of input is EPOLLHUP alone: a program that reads
+    /// while there is EPOLLIN, and ends at EPOLLHUP without it, would never end.
     pub(super) fn read_events(&mut self, wsnap: u32) -> u32 {
         if self.busy() { return 0; }
-        (if self.count > 0 { POLLIN } else { 0 }) | if self.hup(wsnap) { POLLIN | POLLHUP } else { 0 }
+        (if self.count > 0 { POLLIN } else { 0 }) | if self.hup(wsnap) { POLLHUP } else { 0 }
     }
 
     /// True when a read on an empty ring returns EOF: no writer (Linux `pipe_read`; a non-blocking reader

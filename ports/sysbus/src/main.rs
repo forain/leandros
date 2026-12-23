@@ -19,6 +19,7 @@
 //!   leandros-sysbus packagekit  org.freedesktop.PackageKit (apk backend; sudo runs leandros-pk-helper for writes)
 //!   leandros-sysbus pkcon <args>  PackageKit command-line client (/usr/bin/pkcon); pk-test = its self-test
 //!   leandros-sysbus pk-auth-test   the password question of package changes (as root)
+//!   leandros-sysbus seat-test  self-test of leandros-seat (src/bin/leandros-seat.rs), as root
 //!   leandros-sysbus probe    client: exercises all of them, prints PASS/FAIL
 //!   leandros-sysbus portal <settings|screenshot|open-file|all> [timeout_s]
 //!                            client of org.freedesktop.portal.Desktop (ports/portal)
@@ -57,6 +58,7 @@ mod power_profiles;
 mod portal_probe;
 mod probe;
 mod rtkit;
+mod seat_test;
 mod svc_test;
 mod switcheroo;
 mod timedate1;
@@ -84,10 +86,10 @@ pub(crate) fn log(service: &str, msg: std::fmt::Arguments<'_>) {
 /// shared by every worktree, so a sysbus rebuilt by a lane on an older tree
 /// would otherwise silently drop e.g. `bluez` or `power`. Add every new
 /// subcommand here.
-const SERVICES: &str = "leandros-sysbus-services:login1,locale1,upower,power-profiles,polkit,rtkit,networkmanager,packagekit,pk-test,pk-auth-test,pkcon,bluez,bluez-test,probe,power,portal,activate,timedate1,switcheroo,a11y,svc-test,activation-test,act-claim;";
+const SERVICES: &str = "leandros-sysbus-services:login1,locale1,upower,power-profiles,polkit,rtkit,networkmanager,packagekit,pk-test,pk-auth-test,pkcon,bluez,bluez-test,probe,power,portal,activate,timedate1,switcheroo,a11y,svc-test,activation-test,act-claim,seat-test;";
 
 fn usage() -> ExitCode {
-    eprintln!("usage: leandros-sysbus <login1|locale1|upower|power-profiles|polkit|rtkit|timedate1|switcheroo|a11y|svc-test|activation-test|act-claim NAME MODE|networkmanager|packagekit|pk-test|pk-auth-test|pkcon ARGS|bluez|bluez-test|probe|power <PowerOff|Reboot|Halt|CanPowerOff|CanReboot|CanHalt>|portal [settings|screenshot|open-file|all] [timeout_s]|activate NAME TIMEOUT_S>");
+    eprintln!("usage: leandros-sysbus <login1|locale1|upower|power-profiles|polkit|rtkit|timedate1|switcheroo|a11y|svc-test|activation-test|seat-test|act-claim NAME MODE|networkmanager|packagekit|pk-test|pk-auth-test|pkcon ARGS|bluez|bluez-test|probe|power <PowerOff|Reboot|Halt|CanPowerOff|CanReboot|CanHalt>|portal [settings|screenshot|open-file|all] [timeout_s]|activate NAME TIMEOUT_S>");
     eprintln!("{SERVICES}");
     ExitCode::from(2)
 }
@@ -110,6 +112,14 @@ fn main() -> ExitCode {
                 act_test::run().await.1 == 0
             }
         });
+        return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
+    }
+    if which == "seat-test" {
+        let ok = match std::env::args().nth(2) {
+            Some(what) if what == "ping" => seat_test::ping(&std::env::args().nth(3).unwrap_or_default()),
+            Some(mode) => seat_test::login(&mode),
+            None => seat_test::run(),
+        };
         return if ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
     }
     // The portal lives on the session bus proper.

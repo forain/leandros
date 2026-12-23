@@ -8951,7 +8951,11 @@ fn etc_on_disk(path: &[u8]) -> bool {
 /// serves itself while /dev is a memfs instance.
 fn dev_special(path: &[u8]) -> bool {
     let Some(rest) = path.strip_prefix(b"/dev/".as_slice()) else { return false };
-    if rest.starts_with(b"disk/by-id/") { return true; } // block-registry links (nvme-<model>_<serial>), not devtmpfs nodes
+    // The block registry's own links, nvme-<model>_<serial>: they are there without udevd. All others in that directory (usb-*,
+    // and nvme-<wwid>) are symlinks that udevd made in the devtmpfs, as in the other directories of /dev/disk.
+    if let Some(l) = rest.strip_prefix(b"disk/by-id/nvme-".as_slice()) {
+        return ![&b"eui."[..], b"uuid.", b"nvme."].iter().any(|w| l.starts_with(w));
+    }
     if !matches!(rest.first(), Some(b'p' | b's' | b'm' | b'.')) { return false; }
     let first = rest.split(|&c| c == b'/').next().unwrap_or(b"");
     matches!(first, b"pts" | b"shm" | b"mqueue" | b".devpts")
@@ -18649,8 +18653,8 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
     let r: (u32, u64, u64) = match kind {
         VnodeKind::Pipe { ring, is_write: false, rdwr, wsnap } => {
             let r = *ring;
-            let Some(mut ring) = pipe::lock(r) else { return (POLLIN | POLLHUP, 0, 0, None) }; // closed meanwhile
-            let mut ev = ring.read_events(*wsnap); // EOF after a writer: read() returns 0 without blocking
+            let Some(mut ring) = pipe::lock(r) else { return (POLLHUP, 0, 0, None) }; // closed meanwhile
+            let mut ev = ring.read_events(*wsnap);
             let mut tag = sched::poll_key_bit(pipe_rkey(r));
             if *rdwr {
                 // An O_RDWR FIFO descriptor is also its own write end.
@@ -18662,13 +18666,8 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
         VnodeKind::Pipe { ring, is_write: true, .. } => {
             let r = *ring;
             let Some(ring) = pipe::lock(r) else { return (POLLERR, 0, 0, None) };
-            let ev = if ring.readers == 0 {
-                POLLERR // reader gone: next write() gets EPIPE
-            } else if ring.free() >= PIPE_BUF {
-                POLLOUT // a PIPE_BUF-sized write will not block (Linux rule)
-            } else {
-                0
-            };
+            // POLLOUT: a PIPE_BUF-sized write will not block (Linux rule). POLLERR: no reader, the next write() gets EPIPE.
+            let ev = if ring.free() >= PIPE_BUF { POLLOUT } else { 0 } | if ring.readers == 0 { POLLERR } else { 0 };
             (ev, ring.seq, sched::poll_key_bit(pipe_wkey(r)))
         }
         // The pty pool owns the only honest answer here: `poll_mask` mirrors

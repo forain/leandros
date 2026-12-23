@@ -138,8 +138,9 @@ starts services from `/usr/share/dbus-1/system-services` as their `User=` throug
 `dbus-daemon-launch-helper` (root:messagebus 04750). This is the bus fprintd needs
 (see the fingerprint-reader notes in [pc.md](../hardware/pc.md)); the COSMIC session still aliases `DBUS_SYSTEM_BUS_ADDRESS` to its session
 busd, so the desktop facades above are unchanged. The `leandros-sysbus` PolicyKit1 facade is activatable here as root
-(`ports/dbus/system-pkg`): it grants fprintd's `net.reactivated.fprint.device.verify`/`enroll` to any local uid
-(resolved from the bus with `GetConnectionUnixUser` for `system-bus-name` subjects), everything else to root only.
+(`ports/dbus/system-pkg`): it grants fprintd's `net.reactivated.fprint.device.verify`/`enroll`, like mounting removable media, to a login user whose
+process belongs to the active local session (user and process come from the bus for `system-bus-name` subjects, init knows
+the sessions), everything else to root only.
 `/bin/systembus-test` (runtests suite `sysbus`) checks the round trips, activation as a non-root user and the policy
 denials. Alpine's own `dbus-run-session` and `session.conf` are dropped from the image: the session bus stays busd.
 

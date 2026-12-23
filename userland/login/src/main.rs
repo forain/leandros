@@ -424,9 +424,9 @@ unsafe fn lookup_groups(username: &str, out: &mut [u32; 32]) -> usize {
 unsafe fn do_login(rec: &UserRec) -> ! {
     // utmp/wtmp/lastlog while still root; the shell keeps this pid, so init
     // closes the record when it reaps the session.
+    let mut line = [0u8; 32];
+    let n = utmpx::tty_line(0, &mut line);
     {
-        let mut line = [0u8; 32];
-        let n = utmpx::tty_line(0, &mut line);
         // A pipe/socket stdin (a scripted login) is no terminal: nothing would
         // ever close that record, so it would stay in `who` forever.
         let l = &line[..n];
@@ -434,10 +434,16 @@ unsafe fn do_login(rec: &UserRec) -> ! {
             utmpx::login(utmpx::getpid(), l, &rec.name[..rec.name_len], b"", rec.uid);
         }
     }
-    leandros_libc::cgsession::join(rec.uid, rec.gid);
-    if !leandros_libc::cgsession::new_login(rec.uid) {
+    let session = leandros_libc::cgsession::new_login(rec.uid);
+    if !session {
         write_str("login: cannot set the login uid\n");
     }
+    // On a virtual terminal: for a compositor started from the shell.
+    let seat = match line[..n] {
+        [b't', b't', b'y', vt @ b'1'..=b'9'] if session => leandros_libc::cgsession::start_seat(vt - b'0'),
+        _ => None,
+    };
+    leandros_libc::cgsession::join(rec.uid, rec.gid);
     // Supplementary groups first: setgroups needs root, which setresuid
     // below gives up.
     let name = core::str::from_utf8(&rec.name[..rec.name_len]).unwrap_or("");
@@ -510,7 +516,12 @@ unsafe fn do_login(rec: &UserRec) -> ! {
     static PATH_ENV: &[u8] = b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\0";
     static TERM_ENV: &[u8] = b"TERM=xterm-256color\0";
 
-    let envp: [*const u8; 8] = [
+    let mut seat_env = [0u8; 48];
+    if let Some(s) = &seat {
+        build_env(&mut seat_env, "SEATD_SOCK", s.path());
+    }
+
+    let envp: [*const u8; 9] = [
         home_env.as_ptr(),
         shell_env.as_ptr(),
         user_env.as_ptr(),
@@ -518,6 +529,7 @@ unsafe fn do_login(rec: &UserRec) -> ! {
         PATH_ENV.as_ptr(),
         TERM_ENV.as_ptr(),
         xdg_env.as_ptr(),
+        if seat.is_some() { seat_env.as_ptr() } else { core::ptr::null() },
         core::ptr::null(),
     ];
 

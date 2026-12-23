@@ -197,3 +197,17 @@ if [ "$LEANDROS_RENDERER_PATH" = refused ]; then
     echo "profile: refusing to start a software-rendered COSMIC session" >&2
     exit 78
 fi
+
+# ---- the greeter's compositor without root (off by default) ----------------
+# With `seat=1 greeter=user` on the kernel command line the login's seat process
+# opens the devices, so the compositor needs no root: greeter-launch becomes the
+# greeter's account first and then starts it. The command is greetd.conf's own.
+if [ -n "${GREETD_SOCK:-}" ] && [ -n "${SEATD_SOCK:-}" ]; then
+    read -r _cmdline < /proc/cmdline
+    case " $_cmdline " in
+        *" greeter=user "*)
+            exec /bin/greeter-launch --compositor /bin/cosmic-comp /bin/greeter-launch --no-xwayland
+            ;;
+    esac
+    unset _cmdline
+fi

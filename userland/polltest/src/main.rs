@@ -174,6 +174,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_socketpair_epoll_readiness_and_real_recv() { failures += 1; }
     if !test_epoll_wait_times_out_then_sees_write() { failures += 1; }
     if !test_pipe_hup_reflects_writer_refcount() { failures += 1; }
+    if !test_pipe_end_is_hup_alone() { failures += 1; }
     if !test_poll_timeout_wake_latency() { failures += 1; }
     if !test_epoll_close_drops_registration() { failures += 1; }
     if !test_epoll_fork_child_keeps_registration() { failures += 1; }
@@ -867,6 +868,51 @@ unsafe fn test_pipe_hup_reflects_writer_refcount() -> bool {
 
     close(rfd);
     report(name, no_hup_while_writer_open && hup_after_last_writer)
+}
+
+// Linux pipe_poll: bytes are POLLIN, also after the last writer left; the end of input is POLLHUP without POLLIN. udevd reads the
+// output of its helpers until it sees that, so with POLLIN it never stopped when a helper had printed nothing. For select the end
+// is readable, and a pipe without a reader is writable (nothing blocks).
+unsafe fn test_pipe_end_is_hup_alone() -> bool {
+    let name = b"pipe_end_is_hup_alone\0";
+    let ep = epoll_create1(0);
+    if ep < 0 { return report(name, false); }
+    let mut out: [epoll_event; 4] = core::mem::zeroed();
+    let mut ok = true;
+    for wrote in [false, true] {
+        let (rfd, wfd) = new_pipe();
+        let mut ev = epoll_event { events: EPOLLIN, data: epoll_data { fd: rfd } };
+        ok &= epoll_ctl(ep, EPOLL_CTL_ADD, rfd, &mut ev) == 0;
+        if wrote { write(wfd, b"x".as_ptr(), 1); }
+        close(wfd);
+        let mut pfd = pollfd { fd: rfd, events: POLLIN, revents: 0 };
+        if wrote {
+            ok &= poll(&mut pfd, 1, 0) == 1 && pfd.revents == POLLIN | POLLHUP;
+            ok &= epoll_wait(ep, out.as_mut_ptr(), 4, 0) == 1 && out[0].events == EPOLLIN | EPOLLHUP;
+            let mut b = [0u8; 2];
+            ok &= read(rfd, b.as_mut_ptr(), 2) == 1;
+        }
+        ok &= poll(&mut pfd, 1, 0) == 1 && pfd.revents == POLLHUP;
+        ok &= epoll_wait(ep, out.as_mut_ptr(), 4, 0) == 1 && out[0].events == EPOLLHUP;
+        let mut set = fd_set::zeroed();
+        set.set(rfd as usize);
+        let mut tv = timeval { tv_sec: 0, tv_usec: 0 };
+        ok &= select(rfd + 1, &mut set, core::ptr::null_mut(), core::ptr::null_mut(), &mut tv) == 1 && set.is_set(rfd as usize);
+        close(rfd);
+    }
+    close(ep);
+
+    const POLLERR: c_short = 0x008;
+    let (rfd, wfd) = new_pipe();
+    close(rfd);
+    let mut pfd = pollfd { fd: wfd, events: POLLOUT, revents: 0 };
+    ok &= poll(&mut pfd, 1, 0) == 1 && pfd.revents == POLLOUT | POLLERR;
+    let mut set = fd_set::zeroed();
+    set.set(wfd as usize);
+    let mut tv = timeval { tv_sec: 0, tv_usec: 0 };
+    ok &= select(wfd + 1, core::ptr::null_mut(), &mut set, core::ptr::null_mut(), &mut tv) == 1 && set.is_set(wfd as usize);
+    close(wfd);
+    report(name, ok)
 }
 
 // ── 7. Timed-poll wake latency: how late does a 10 ms poll() come back? ─────
