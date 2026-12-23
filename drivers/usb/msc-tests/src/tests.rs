@@ -42,6 +42,8 @@ struct Mock {
     fua_asc: u8,
     fua_writes: u32,
     plain_writes: u32,
+    /// INQUIRY says that the medium is removable.
+    rmb: bool,
     max_lun: u8,
     /// LUN 0 has no medium when `max_lun > 0`.
     lun0_empty: bool,
@@ -66,7 +68,7 @@ struct Mock {
 impl Mock {
     fn new(ss: usize, sectors: u64) -> Self {
         Mock {
-            ss, sectors, store: HashMap::new(), wp: false, dpofua: false, fua_reject: false, fua_asc: 0x24, fua_writes: 0, plain_writes: 0, max_lun: 0, lun0_empty: false,
+            ss, sectors, store: HashMap::new(), wp: false, dpofua: false, fua_reject: false, fua_asc: 0x24, fua_writes: 0, plain_writes: 0, rmb: false, max_lun: 0, lun0_empty: false,
             cap10_saturates: false, f: Faults::default(), stage: Stage::Idle, sense: [0; 3],
             tag: 0, lun: 0, resets: 0, clears_in: 0, clears_out: 0, halted_in: false,
             halted_out: false, cmds: vec![], max_rw_bytes: 0, skip_data: None,
@@ -130,6 +132,7 @@ impl Mock {
             0x12 => {
                 let mut d = vec![0u8; 36];
                 d[0] = 0;
+                d[1] = (self.rmb as u8) << 7;
                 d[8..16].copy_from_slice(b"MOCK    ");
                 d.truncate(dlen);
                 Stage::DataIn(d)
@@ -378,6 +381,14 @@ fn init_512_and_4096() {
         assert_eq!(d.capacity_sectors(), 2048);
         assert!(!d.read_only());
     }
+}
+
+#[test]
+fn removable_is_the_inquiry_bit() {
+    assert!(!ready(Mock::new(512, 64)).removable());
+    let mut m = Mock::new(512, 64);
+    m.rmb = true;
+    assert!(ready(m).removable());
 }
 
 #[test]

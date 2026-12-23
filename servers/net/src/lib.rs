@@ -6204,7 +6204,7 @@ fn handle_socketpair(pid: u32, domain: usize, sock_type: usize) -> Message {
 }
 
 fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize, addrlen: usize) -> Message {
-    if let Some(o) = nlsock::of(pid, fd) { return nlsock::send_buf(o, buf_ptr, len); }
+    if let Some(o) = nlsock::of(pid, fd) { return nlsock::send_buf(o, buf_ptr, len, addr_ptr, addrlen); }
     // A UDP socket with UDP_SEGMENT set splits a long send (see `udp_send_gso`).
     if GSO_USED.load(Ordering::Relaxed) {
         let seg = fd_ofd(pid, fd).map_or(0, |o| sock_opts(o).gso) as usize;
@@ -8759,7 +8759,7 @@ fn handle_getpeername(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) 
 /// caller relies on the effect is refused as by a Linux without the feature.
 fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                      optval_ptr: usize, optlen: usize) -> Message {
-    // Netlink: group membership is honoured, the rest has its answer in `abi_noop`.
+    // Netlink: group membership, credentials and the receive buffer are honoured, the rest has its answer in `abi_noop`.
     if let Some(o) = nlsock::of(pid, fd) {
         if level == 270 && (optname == 1 || optname == 2) && optlen >= 4 {
             if let Some(g) = sched::uaccess::read_user::<u32>(optval_ptr) { return nlsock::membership(o, optname, g); }
@@ -8768,6 +8768,10 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         if level == SOL_SOCKET as usize && optname == SO_PASSCRED && optlen >= 4 {
             if let Some(v) = sched::uaccess::read_user::<u32>(optval_ptr) { nlsock::set_passcred(o, v != 0); }
             return ok_reply();
+        }
+        if level == SOL_SOCKET as usize && matches!(optname, 8 | 33) && optlen >= 4 { // SO_RCVBUF, SO_RCVBUFFORCE
+            let Some(v) = sched::uaccess::read_user::<u32>(optval_ptr) else { return err_reply(-14) };
+            return nlsock::set_rcvbuf(o, v, optname == 33);
         }
         // The programs that filter uevents in the socket (libudev) filter what they read again.
         if level == SOL_SOCKET as usize && optname == SO_ATTACH_FILTER { return ok_reply(); }

@@ -16,6 +16,8 @@ struct ModDisk {
     class: &'static str,
     name: Option<&'static str>,
     gate: Option<alloc::sync::Arc<crate::kmod::gate::Gate>>,
+    /// `BlockDevice::sys_parent`, vendor and model of a disk on USB; empty for others.
+    place: (String, String, String),
 }
 
 fn cstr(b: &[u8]) -> &[u8] { &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())] }
@@ -66,6 +68,8 @@ impl BlockDevice for ModDisk {
         }
     }
     fn flush(&self) -> Result<(), BlkErr> { err(self.up(|| (self.ops.flush)(self.ctx))) }
+    fn sys_parent(&self) -> &str { &self.place.0 }
+    fn product(&self) -> (&str, &str) { (&self.place.1, &self.place.2) }
     fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { self.class }
     fn read_only(&self) -> bool { self.read_only }
@@ -76,8 +80,14 @@ impl BlockDevice for ModDisk {
 #[no_mangle]
 pub extern "C" fn kapi_blk_register(owner: KmodId, desc: *const KBlkDesc, ops: *const KBlkOps, ctx: usize) -> i64 {
     if desc.is_null() || ops.is_null() { return -22; }
-    let d = unsafe { *desc };
-    if (d.size as usize) < core::mem::size_of::<KBlkDesc>() || unsafe { (*ops).size as usize } < kmod_abi::KBLK_OPS_V0_SIZE { return -22; }
+    let dsize = unsafe { (*desc).size as usize };
+    if dsize < kmod_abi::KBLK_DESC_V0_SIZE || unsafe { (*ops).size as usize } < kmod_abi::KBLK_OPS_V0_SIZE { return -22; }
+    // A descriptor from before `usb_handle` is shorter: copy what the module has, the rest is 0.
+    let d = {
+        let mut d = KBlkDesc::zeroed();
+        unsafe { core::ptr::copy_nonoverlapping(desc as *const u8, &mut d as *mut KBlkDesc as *mut u8, dsize.min(core::mem::size_of::<KBlkDesc>())); }
+        d
+    };
     // A table from before `rw_pages` is shorter: read the rest of it only when `size` says it is there.
     // Copy only the `size` bytes the module's (older, shorter) table has; the fields it lacks are None.
     let o = {
@@ -98,6 +108,7 @@ pub extern "C" fn kapi_blk_register(owner: KmodId, desc: *const KBlkDesc, ops: *
     let md: &'static ModDisk = Box::leak(Box::new(ModDisk {
         ops: o, ctx, ss: d.sector_size, nsectors: d.nsectors, removable: d.removable != 0,
         read_only: d.read_only != 0, class, name: leak_str(&d.name), gate,
+        place: if d.usb_handle == 0 { Default::default() } else { super::usbfn::disk_place(d.usb_handle).unwrap_or_default() },
     }));
     match drivers::blkdev::register(md) {
         Ok(idx) => {

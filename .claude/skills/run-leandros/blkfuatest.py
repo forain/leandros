@@ -6,6 +6,9 @@ The kernel self-test drives `drivers::blkdev::raw_write_flags` on memory disks w
 life cycle) and on a real scratch disk: `--dev nvme` (nvme1n1, nvme.rw=1) or `--dev virtio` (vda,
 cache=writeback; root stays on NVMe). Usage: LEANDROS_RUN_ID=<lane> [LEANDROS_TEST_ARCH=aarch64]
 python3 blkfuatest.py [--dev nvme|virtio]
+
+`ktest=blkreuse` runs in the same boot: 400 plug-ins of a mock disk (block registry slots are reused, old
+indices stay dead).
 """
 import imgclone
 import os, subprocess, sys, time
@@ -39,7 +42,7 @@ def main():
     if subprocess.run([*imgclone.CPC, base, boot_img]).returncode != 0:
         import shutil; shutil.copyfile(base, boot_img)
     subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), boot_img,
-                    "nvme.quirks=amzn nvme.rw=1 ktest=blkfua ktest.blkdev=" + ("nvme1n1" if dev == "nvme" else "virtio")], check=True, stdout=subprocess.DEVNULL)
+                    "nvme.quirks=amzn nvme.rw=1 ktest=blkfua,blkreuse ktest.blkdev=" + ("nvme1n1" if dev == "nvme" else "virtio")], check=True, stdout=subprocess.DEVNULL)
     env = dict(os.environ)
     env["LEANDROS_DISK_IMAGE"] = boot_img
     env["LEANDROS_ROOTFS_BUS"] = "nvme"
@@ -59,10 +62,10 @@ def main():
             time.sleep(5)
             log = serial_log(run_id)
             if "[KTEST] summary:" in log: break
-        lines = [l for l in log.splitlines() if "[KTEST]" in l and ("blkfua" in l or "FAIL" in l or "summary" in l)]
+        lines = [l for l in log.splitlines() if "[KTEST]" in l and ("blkfua" in l or "blkreuse" in l or "FAIL" in l or "summary" in l)]
         print("\n".join(lines[-30:]))
         # The real-disk half must have run too: without `ktest.blkdev` the kernel test passes on the mocks alone.
-        ok = "[KTEST] blkfua PASS" in log and "[KTEST] summary:" in log and "ok   real disk: unfenced write works" in log
+        ok = "[KTEST] blkfua PASS" in log and "[KTEST] blkreuse PASS" in log and "[KTEST] summary:" in log and "ok   real disk: unfenced write works" in log
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass

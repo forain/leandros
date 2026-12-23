@@ -88,10 +88,12 @@ pub const LVL_LOOP: u8 = 6; // /sys/class/block/<name>/loop
 /// The raw disk backend, registered once at boot from `kernel/src/init.rs`.
 /// See the module docs for why this is a vtable and not a direct dependency.
 pub struct DiskOps {
-    /// Number of backend entries (whole disks and the partitions the kernel
-    /// found on them). Grows at runtime when a disk is hot-plugged; indices
-    /// are append-only, so `0..disk_count()` only ever gains entries.
-    pub disk_count: fn() -> usize,
+    /// Slots of the backend's table that were ever used (whole disks and the partitions the
+    /// kernel found on them); at most [`MAX_BACKEND`].
+    pub disk_slots: fn() -> usize,
+    /// Index of the live entry in a slot. An index names one entry for good; the slot is
+    /// reused after the entry is gone, for an entry with another index.
+    pub disk_at: fn(usize) -> Option<usize>,
     /// Name, parent and geometry of entry `idx`. Must not perform I/O (it is
     /// called with the registry lock held).
     pub describe: fn(usize) -> Option<DiskInfo>,
@@ -118,8 +120,8 @@ pub struct DiskOps {
     pub io_stats: fn(usize) -> [u64; 11],
     /// Writes merged into another request (diskstats write-merges column).
     pub io_merges: fn(usize) -> u64,
-    /// Changes whenever a backend entry is removed (an unplugged USB disk).
-    pub removed_gen: fn() -> usize,
+    /// Changes whenever a backend entry appears or goes away.
+    pub registry_gen: fn() -> usize,
     /// Enable writes on whole disk `idx` (an NVMe disk) until the next boot.
     pub set_rw: fn(usize) -> bool,
     /// Make whole disk `idx` (an NVMe disk) read-only again.
@@ -192,13 +194,24 @@ pub struct DiskInfo {
     pub special: bool,
     /// NVMe controller identity (disks and their partitions).
     pub ident: Option<DiskIdent>,
+    /// Directory below `/sys/devices` of the device a disk is on (`platform/usb1/1-3/1-3:1.0`); empty: none known.
+    pub sys_parent: &'static str,
+    /// Vendor and model as the device names itself; empty: unknown.
+    pub product: (&'static str, &'static str),
 }
 
 static DISK_OPS: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
-/// How many backend entries the registry below already mirrors.
-static KNOWN_DISKS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+/// `registry_gen` of the backend when the registry below was last brought up to date.
+static SEEN_GEN: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+/// Most slots a backend table has.
+const MAX_BACKEND: usize = 256;
+/// Per backend slot: index + 1 of the entry mirrored last (0: none). Each entry is mirrored once: a
+/// partition node that BLKPG or BLKRRPART dropped here does not come back before the backend knows.
+/// Only touched with `BDEVS` held.
+static MIRRORED: [core::sync::atomic::AtomicU32; MAX_BACKEND] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; MAX_BACKEND];
 
 fn ops() -> Option<&'static DiskOps> {
     let p = DISK_OPS.load(core::sync::atomic::Ordering::Acquire);
@@ -210,7 +223,7 @@ fn ops() -> Option<&'static DiskOps> {
 #[derive(Clone, Copy, PartialEq)]
 enum Backing {
     /// Whole disk `idx` of the backend.
-    Disk(u8),
+    Disk(u32),
     /// Loop device `n` (bound or not — the node always exists).
     Loop(u8),
     /// Partition `pno` of registry slot `parent`.
@@ -220,6 +233,9 @@ enum Backing {
 #[derive(Clone, Copy)]
 struct BDev {
     in_use: bool,
+    /// Registration number, never given out twice: the generation of the node's sysfs handles and
+    /// its disk sequence number. Set by `place`.
+    seq: u32,
     name: [u8; NAME_MAX],
     nlen: u8,
     backing: Backing,
@@ -240,12 +256,16 @@ struct BDev {
     /// 0600 root:root instead of 0660 root:disk (the whole SD card).
     private: bool,
     ident: Option<DiskIdent>,
+    /// See `DiskInfo`.
+    sys_parent: &'static str,
+    product: (&'static str, &'static str),
 }
 
 impl BDev {
     const fn empty() -> Self {
         Self {
             in_use: false,
+            seq: 0,
             name: [0; NAME_MAX],
             nlen: 0,
             backing: Backing::Disk(0),
@@ -259,6 +279,8 @@ impl BDev {
             special: false,
             private: false,
             ident: None,
+            sys_parent: "",
+            product: ("", ""),
         }
     }
     fn name(&self) -> &[u8] { &self.name[..self.nlen as usize] }
@@ -321,9 +343,9 @@ fn add_loop_node(b: &mut [BDev; MAX_BDEV], l: usize) -> bool {
     let mut v = l;
     loop { digits[nd] = b'0' + (v % 10) as u8; nd += 1; v /= 10; if v == 0 { break; } }
     for k in 0..nd { name[4 + k] = digits[nd - 1 - k]; }
-    let slot = match free_slot(b) { Some(s) => s, None => return false };
-    b[slot] = BDev {
+    place(b, BDev {
         in_use: true,
+        seq: 0,
         name,
         nlen: (4 + nd) as u8,
         backing: Backing::Loop(l as u8),
@@ -337,8 +359,9 @@ fn add_loop_node(b: &mut [BDev; MAX_BDEV], l: usize) -> bool {
         special: false,
         private: false,
         ident: None,
-    };
-    true
+        sys_parent: "",
+        product: ("", ""),
+    }).is_some()
 }
 
 /// Drop the node of an unbound loop device and its partition nodes.
@@ -351,105 +374,94 @@ fn remove_loop_node(b: &mut [BDev; MAX_BDEV], l: usize) {
     crate::devtmpfs::mark_dirty();
 }
 
-/// Mirror backend entries registered since the last call (boot disks on the
-/// first call; a USB disk and its partitions whenever it shows up). Runs with
-/// `BDEVS` held: `describe` is a lock-and-copy in the driver registry, never
-/// I/O, and that registry never calls back into the VFS, so this adds no
-/// cycle to the lock graph.
-/// Slots whose disk was unplugged (bit per slot): never handed out again,
-/// so a file still open on one fails instead of reaching a new device.
-static RETIRED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static SEEN_REMOVED_GEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-fn free_slot(b: &[BDev; MAX_BDEV]) -> Option<usize> {
-    let r = RETIRED.load(core::sync::atomic::Ordering::Acquire);
-    b.iter().enumerate().position(|(i, e)| !e.in_use && (i >= 64 || r & (1 << i) == 0))
+/// Put `e` into a free slot: not in use and no open file on it (a file still open on an unplugged
+/// disk must fail, not reach a new device). Round robin, so a slot rests as
+/// long as possible. `None` when the registry is full.
+fn place(b: &mut [BDev; MAX_BDEV], mut e: BDev) -> Option<usize> {
+    use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    static SEQ: AtomicU32 = AtomicU32::new(1);
+    let from = NEXT.load(Ordering::Relaxed);
+    let free = |i: usize| !b[i].in_use && crate::blk_open_count(i as u16) == 0;
+    let slot = (0..MAX_BDEV).map(|k| (from + k) % MAX_BDEV).find(|&i| free(i))?;
+    NEXT.store(slot + 1, Ordering::Relaxed);
+    e.seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    b[slot] = e;
+    Some(slot)
 }
 
 /// Drop the nodes of disks the backend removed, and their partitions.
 fn retire_removed(b: &mut [BDev; MAX_BDEV], o: &DiskOps) {
-    use core::sync::atomic::Ordering;
-    let retire = |b: &mut [BDev; MAX_BDEV], i: usize| {
-        b[i].in_use = false;
-        crate::devtmpfs::mark_dirty();
-        if i < 64 { RETIRED.fetch_or(1 << i, Ordering::AcqRel); }
-    };
+    let mut any = false;
     for i in 0..MAX_BDEV {
         if let (true, Backing::Disk(d)) = (b[i].in_use, b[i].backing) {
-            if (o.describe)(d as usize).map_or(true, |x| x.gone) { retire(b, i); }
+            if (o.describe)(d as usize).map_or(true, |x| x.gone) { b[i].in_use = false; any = true; }
         }
     }
+    if !any { return; }
     for i in 0..MAX_BDEV {
         if let (true, Backing::Part { parent, .. }) = (b[i].in_use, b[i].backing) {
-            if !b[parent as usize].in_use { retire(b, i); }
+            if !b[parent as usize].in_use { b[i].in_use = false; }
         }
     }
 }
 
+/// Mirror the backend's table: drop what it lost, add what it gained (boot disks on the first call; a
+/// USB disk and its partitions whenever it shows up). Runs with `BDEVS` held: `describe` is a
+/// lock-and-copy in the driver registry, never I/O, and that registry never calls back into the VFS,
+/// so this adds no cycle to the lock graph.
 fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
     use core::sync::atomic::Ordering;
-    let o = match ops() { Some(o) => o, None => return };
-    let n = (o.disk_count)();
-    let mut i = KNOWN_DISKS.load(Ordering::Acquire);
-    while i < n {
-        let d = match (o.describe)(i) { Some(d) => d, None => break };
-        if d.gone { i += 1; continue; }
-        let slot = match free_slot(b) { Some(s) => s, None => break };
-        // 254 is what QEMU/Linux hands virtio-blk, 8 is SCSI/USB disks; 16
-        // minors per disk leaves room for its partition nodes.
-        let major = if d.nvme { 259 } else if d.scsi { 8 } else if d.mmc { 179 } else { 254 };
-        let base_minor = d.ordinal as u32 * 16;
-        let entry = match d.parent {
-            None if i <= u8::MAX as usize => Some(BDev {
-                in_use: true,
-                name: d.name,
-                nlen: d.nlen,
-                backing: Backing::Disk(i as u8),
-                start: 0,
-                size: d.bytes,
-                lbs: d.lbs,
-                major,
-                minor: base_minor,
-                removable: d.removable,
-                ro: d.ro,
-                special: d.special,
-                private: d.private,
-                ident: d.ident,
-            }),
-            Some(p) => b.iter()
-                .position(|e| e.in_use && e.backing == Backing::Disk(p as u8))
-                // A BLKPG/BLKRRPART node already made for this partition
-                // (the registry entry follows it) is not mirrored twice.
-                .filter(|&ps| !b.iter().any(|e| e.in_use
-                    && e.backing == (Backing::Part { parent: ps as u16, pno: d.pno })))
-                .map(|ps| BDev {
-                    in_use: true,
-                    name: d.name,
-                    nlen: d.nlen,
-                    backing: Backing::Part { parent: ps as u16, pno: d.pno },
-                    start: d.start,
-                    size: d.bytes,
-                    lbs: d.lbs,
-                    major,
-                    minor: base_minor + d.pno,
-                    removable: d.removable,
-                    ro: d.ro,
-                    special: d.special,
-                    private: d.private,
-                    ident: d.ident,
-                }),
-            None => None,
-        };
-        if let Some(e) = entry {
-            b[slot] = e;
-            if d.mmc && d.parent.is_none() && slot < 64 {
-                PENDING_SCAN.fetch_or(1 << slot, Ordering::AcqRel);
-            }
+    let Some(o) = ops() else { return };
+    // Read before the walk: an entry added meanwhile is found by the next call at the latest.
+    let gen = (o.registry_gen)();
+    if gen == SEEN_GEN.load(Ordering::Acquire) { return; }
+    retire_removed(b, o);
+    let n = (o.disk_slots)().min(MAX_BACKEND);
+    // Whole disks first: a partition's entry may sit in a lower slot than its disk's.
+    for parts in [false, true] {
+        for k in 0..n {
+            let Some(id) = (o.disk_at)(k) else { continue };
+            if MIRRORED[k].load(Ordering::Relaxed) == id as u32 + 1 { continue; }
+            let Some(d) = (o.describe)(id).filter(|d| !d.gone && d.parent.is_some() == parts) else { continue };
+            // No room: the entry stays unmarked and is tried again after the next change.
+            if mirror(b, id, &d) { MIRRORED[k].store(id as u32 + 1, Ordering::Relaxed); }
         }
-        i += 1;
     }
-    if i != KNOWN_DISKS.load(Ordering::Acquire) { crate::devtmpfs::mark_dirty(); crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK); }
-    KNOWN_DISKS.store(i, Ordering::Release);
+    SEEN_GEN.store(gen, Ordering::Release);
+    crate::devtmpfs::mark_dirty();
+    crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
+}
+
+/// Add the node of backend entry `id`. False when the registry is full.
+fn mirror(b: &mut [BDev; MAX_BDEV], id: usize, d: &DiskInfo) -> bool {
+    // 254 is what QEMU/Linux hands virtio-blk, 8 is SCSI/USB disks; 16
+    // minors per disk leaves room for its partition nodes.
+    let major = if d.nvme { 259 } else if d.scsi { 8 } else if d.mmc { 179 } else { 254 };
+    let base_minor = d.ordinal as u32 * 16;
+    let (backing, minor) = match d.parent {
+        None => (Backing::Disk(id as u32), base_minor),
+        Some(p) => {
+            // Without its disk (registry full) the partition waits, too.
+            let Some(ps) = b.iter().position(|e| e.in_use && e.backing == Backing::Disk(p as u32)) else { return false };
+            let part = Backing::Part { parent: ps as u16, pno: d.pno };
+            // A BLKPG/BLKRRPART node already made for this partition (the registry entry follows
+            // it) is not mirrored twice.
+            if b.iter().any(|e| e.in_use && e.backing == part) { return true; }
+            (part, base_minor + d.pno)
+        }
+    };
+    let entry = BDev {
+        in_use: true, seq: 0, name: d.name, nlen: d.nlen, backing, start: d.start, size: d.bytes, lbs: d.lbs,
+        major, minor, removable: d.removable, ro: d.ro, special: d.special, private: d.private, ident: d.ident,
+        sys_parent: d.sys_parent, product: d.product,
+    };
+    let Some(slot) = place(b, entry) else { return false };
+    if d.mmc && d.parent.is_none() {
+        PENDING_SCAN[slot / 64].fetch_or(1 << (slot % 64), core::sync::atomic::Ordering::AcqRel);
+        SCAN_WANTED.store(true, core::sync::atomic::Ordering::Release);
+    }
+    true
 }
 
 /// `BDEVS`, brought up to date with the backend first. Every path that
@@ -458,34 +470,28 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
 fn synced() -> spin::MutexGuard<'static, [BDev; MAX_BDEV]> {
     use core::sync::atomic::Ordering;
     let b = synced_inner();
-    if PENDING_SCAN.load(Ordering::Acquire) == 0 { return b; }
+    if !SCAN_WANTED.load(Ordering::Acquire) { return b; }
     // First sight of an SD card: read its MBR into partition nodes, as Linux
     // does at probe. I/O cannot run under BDEVS (leaf lock), so drop it.
     drop(b);
-    let p = PENDING_SCAN.swap(0, Ordering::AcqRel);
-    for slot in 0..64u16 {
-        if p & (1 << slot) != 0 { let _ = rrpart(slot); }
+    SCAN_WANTED.store(false, Ordering::Release);
+    for (w, bits) in PENDING_SCAN.iter().enumerate() {
+        let p = bits.swap(0, Ordering::AcqRel);
+        for i in (0..64).filter(|i| p & (1 << i) != 0) { let _ = rrpart((w * 64 + i) as u16); }
     }
     synced_inner()
 }
 
 /// Whole disks (registry slot bits) whose partition table the VFS still has
 /// to read (see `DiskInfo::mmc`).
-static PENDING_SCAN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static PENDING_SCAN: [core::sync::atomic::AtomicU64; MAX_BDEV / 64] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_BDEV / 64];
+/// Some bit of `PENDING_SCAN` is set.
+static SCAN_WANTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn synced_inner() -> spin::MutexGuard<'static, [BDev; MAX_BDEV]> {
     let mut b = BDEVS.lock();
-    if let Some(o) = ops() {
-        let gen = (o.removed_gen)();
-        if gen != SEEN_REMOVED_GEN.load(core::sync::atomic::Ordering::Acquire) {
-            SEEN_REMOVED_GEN.store(gen, core::sync::atomic::Ordering::Release);
-            retire_removed(&mut b, o);
-            crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
-        }
-        if (o.disk_count)() > KNOWN_DISKS.load(core::sync::atomic::Ordering::Acquire) {
-            sync_disks(&mut b);
-        }
-    }
+    sync_disks(&mut b);
     b
 }
 
@@ -618,10 +624,12 @@ pub fn devtmpfs_nodes() -> alloc::vec::Vec<(alloc::vec::Vec<u8>, u32, u32, bool)
     b.iter().filter(|e| e.in_use).map(|e| (e.name().to_vec(), e.major, e.minor, e.private)).collect()
 }
 
+/// Bring the registry up to date with the backend.
+pub fn settle() { drop(synced()); }
+
 /// True when the disk backend has devices the registry has not seen yet (or lost some).
 pub fn stale() -> bool {
-    use core::sync::atomic::Ordering;
-    match ops() { Some(o) => (o.disk_count)() > KNOWN_DISKS.load(Ordering::Acquire) || (o.removed_gen)() != SEEN_REMOVED_GEN.load(Ordering::Acquire), None => false }
+    ops().map_or(false, |o| (o.registry_gen)() != SEEN_GEN.load(core::sync::atomic::Ordering::Acquire))
 }
 
 /// Name of the `idx`-th registry entry, for enumerating `/dev`.
@@ -673,7 +681,7 @@ pub fn dev_ino(dev: u16) -> u64 { 0x4000_0000 + dev as u64 }
 
 #[derive(Clone, Copy)]
 enum Root {
-    Disk(u8),
+    Disk(u32),
     Loop(u8),
 }
 
@@ -872,7 +880,7 @@ fn zc_candidate(root: Root, abs: u64, buf_ptr: usize, len: usize) -> bool {
 /// Try to move `n` bytes (a multiple of 4096, at least `ZC_MIN`) at absolute disk offset `abs`
 /// straight between the device and the caller's pages at `buf_ptr`. `Some(result)` is final
 /// (bytes moved, or a negative errno); `None` means nothing happened and the bounce path runs.
-fn zc_xfer(idx: u8, write: bool, abs: u64, buf_ptr: usize, n: usize) -> Option<isize> {
+fn zc_xfer(idx: u32, write: bool, abs: u64, buf_ptr: usize, n: usize) -> Option<isize> {
     if n < ZC_MIN || buf_ptr & (DISK_BLOCK - 1) != 0 || abs & (DISK_BLOCK as u64 - 1) != 0 { return None; }
     let o = ops()?;
     let np = n.min(ZC_MAX) / DISK_BLOCK;
@@ -904,7 +912,7 @@ pub enum ZcRes {
     Hung(u64),
 }
 
-struct HungPins { idx: u8, epoch: u64, pages: Vec<u64> }
+struct HungPins { idx: u32, epoch: u64, pages: Vec<u64> }
 static HUNG: spin::Mutex<Vec<HungPins>> = spin::Mutex::new(Vec::new());
 
 /// Unpin the pages of timed-out requests whose controller has since been reset with CC.EN = 0
@@ -925,7 +933,7 @@ fn reap_hung(o: &DiskOps) {
 /// controller has been stopped past `epoch` (used by the f2fs O_DIRECT read path).
 pub fn park_hung_pins(idx: usize, epoch: u64, pages: &[u64]) {
     if let Some(o) = ops() { reap_hung(o); }
-    HUNG.lock().push(HungPins { idx: idx as u8, epoch, pages: pages.to_vec() });
+    HUNG.lock().push(HungPins { idx: idx as u32, epoch, pages: pages.to_vec() });
 }
 
 /// Pages still pinned for timed-out zero-copy requests (diagnostics).
@@ -981,7 +989,7 @@ pub fn sd_policy_text() -> alloc::string::String {
     let b = BDEVS.lock();
     for e in b.iter().filter(|e| e.in_use && e.nlen >= 7 && &e.name[..7] == b"mmcblk0") {
         let name = core::str::from_utf8(&e.name[..e.nlen as usize]).unwrap_or("?");
-        let disk = match e.backing { Backing::Disk(i) => Some((i, e.start)), Backing::Part { parent, .. } => Some((parent as u8, e.start)), _ => None };
+        let disk = match e.backing { Backing::Disk(i) => Some((i, e.start)), Backing::Part { parent, .. } => match b[parent as usize].backing { Backing::Disk(i) => Some((i, e.start)), _ => None }, _ => None };
         let busy = disk.map_or(false, |(i, st)| ops().map_or(false, |o| (o.busy_hits)(i as usize, st, e.size as usize)));
         // Every policy that applies, '+'-joined: a read-only node that overlaps
         // the mounted root is EROFS outside the root range and EBUSY inside it.
@@ -1066,7 +1074,7 @@ struct WrWinRange { start: u64, len: u64 }
 struct WrWin { count: u32, flags: u32, r: [WrWinRange; WRWIN_MAX_RANGES] }
 
 #[derive(Clone, Copy)]
-struct WinSlot { used: bool, disk: u8, ofd: u32, n: u8, r: [(u64, u64); WRWIN_MAX_RANGES] }
+struct WinSlot { used: bool, disk: u32, ofd: u32, n: u8, r: [(u64, u64); WRWIN_MAX_RANGES] }
 
 static WINDOWS: Mutex<[WinSlot; WRWIN_SLOTS]> =
     Mutex::new([WinSlot { used: false, disk: 0, ofd: 0, n: 0, r: [(0, 0); WRWIN_MAX_RANGES] }; WRWIN_SLOTS]);
@@ -1075,7 +1083,7 @@ enum WinCheck { None, Inside, Outside }
 
 /// Windows of disk `i` whose description is still open. Stale slots are
 /// dropped here (and logged), which is the "closed" half of the window life.
-fn window_check(i: u8, abs: u64, n: u64) -> WinCheck {
+fn window_check(i: u32, abs: u64, n: u64) -> WinCheck {
     let mut w = WINDOWS.lock();
     let mut any = false;
     let mut inside = false;
@@ -1235,6 +1243,51 @@ pub fn sysfs_dir_path(dev: u16, level: u8) -> Option<alloc::vec::Vec<u8>> {
     Some(p)
 }
 
+/// Place of disk or partition `name` in the device tree, from /sys: `devices/platform/disks/block/vda/vda1`. The sysfs server
+/// builds the tree from this; the attributes stay with the functions below, which know the device as
+/// `/sys/class/block/<name>`. `drivers::blkdev` sends uevents with the same path.
+pub fn sys_devpath(name: &[u8]) -> Option<alloc::string::String> {
+    let b = synced();
+    let e = b[find_name(&b, name)? as usize];
+    let disk = match e.backing { Backing::Part { parent, .. } => b[parent as usize], _ => e };
+    drop(b);
+    let mut p = alloc::string::String::from("devices/");
+    p.push_str(match disk.backing { Backing::Loop(_) => "virtual", _ if disk.sys_parent.is_empty() => "platform/disks", _ => disk.sys_parent });
+    p.push_str("/block/");
+    p.push_str(core::str::from_utf8(disk.name()).ok()?);
+    if matches!(e.backing, Backing::Part { .. }) {
+        p.push('/');
+        p.push_str(core::str::from_utf8(e.name()).ok()?);
+    }
+    Some(p)
+}
+
+/// Sequence number of the disk `name` is or belongs to (BLKGETDISKSEQ).
+pub fn diskseq(name: &[u8]) -> Option<u32> {
+    let b = synced();
+    let i = find_name(&b, name)? as usize;
+    Some(match b[i].backing { Backing::Part { parent, .. } => b[parent as usize].seq, _ => b[i].seq })
+}
+
+/// The lines of the `uevent` file of disk or partition `name`.
+pub fn uevent_props(name: &[u8]) -> Option<alloc::vec::Vec<(&'static str, alloc::string::String)>> {
+    let seq = diskseq(name)?;
+    let b = synced();
+    let dev = find_name(&b, name)?;
+    let e = b[dev as usize];
+    drop(b);
+    let (mode, gid) = dev_perm(dev);
+    let mut v = alloc::vec![
+        ("MAJOR", alloc::format!("{}", e.major)), ("MINOR", alloc::format!("{}", e.minor)),
+        ("DEVNAME", core::str::from_utf8(name).ok()?.into()),
+        ("DEVTYPE", (if matches!(e.backing, Backing::Part { .. }) { "partition" } else { "disk" }).into()),
+        ("DISKSEQ", alloc::format!("{}", seq)),
+        ("DEVMODE", alloc::format!("{:#05o}", mode).replacen("0o", "0", 1)), ("DEVGID", alloc::format!("{}", gid)),
+    ];
+    if let Backing::Part { pno, .. } = e.backing { v.push(("PARTN", alloc::format!("{}", pno))); }
+    Some(v)
+}
+
 /// Resolve `path` to a sysfs *directory*, as `(registry slot, level)`.
 pub fn sysfs_dir(path: &[u8]) -> Option<(u16, u8)> {
     if path == SYS_BLOCK { return Some((NO_DEV, LVL_BLOCK)); }
@@ -1268,9 +1321,9 @@ pub fn sysfs_dir(path: &[u8]) -> Option<(u16, u8)> {
 // any table: a directory is `SYS_DIR_BASE + dev*8 + level`, an attribute is
 // `SYS_ATTR_BASE + (dev*8 + level)*32 + index` (its position in the parent's
 // `sysfs_dirent` listing). The handle's generation is the node's registration
-// generation: the bind generation for `loop/` and its attributes, 1 for the
-// rest (a retired disk slot is never handed out again). A removed node, or one
-// re-added under the same id with a new generation, is ESTALE.
+// generation: the bind generation for `loop/` and its attributes, the device's
+// registration number for the rest. A removed node, or one re-added under the
+// same id with a new generation, is ESTALE.
 
 pub const SYS_DIR_BASE: u64 = 0x5100_0000;
 pub const SYS_ATTR_BASE: u64 = 0x5200_0000;
@@ -1292,7 +1345,7 @@ fn dir_gen(dev: u16, level: u8) -> Option<u32> {
     match (level, e.backing) {
         (LVL_LOOP, Backing::Loop(n)) => { let l = LOOPS.lock()[n as usize]; if l.bound { Some(l.gen) } else { None } }
         (LVL_LOOP, _) => None,
-        _ => Some(1),
+        _ => Some(e.seq),
     }
 }
 
@@ -1397,6 +1450,8 @@ fn sub_attr(e: &BDev, level: u8, leaf: &[u8], out: &mut [u8]) -> Option<usize> {
             _ => None,
         },
         LVL_DEVICE => match leaf {
+            b"model" if !e.product.1.is_empty() => { let p = put(out, 0, e.product.1.as_bytes()); Some(put(out, p, b"\n")) }
+            b"vendor" if !e.product.0.is_empty() => { let p = put(out, 0, e.product.0.as_bytes()); Some(put(out, p, b"\n")) }
             b"model" => Some(put(out, 0, match e.backing {
                 Backing::Loop(_) => b"Loopback\n".as_slice(),
                 _ if e.major == 8 => b"Mass Storage Device\n".as_slice(),
@@ -1655,7 +1710,12 @@ fn ioctl_inner(pid: u32, ofd_id: u32, dev: u16, cmd: usize, arg: usize) -> isize
             0
         }
         BLKGETDISKSEQ => {
-            put_user(arg, dev as u64 + 1)
+            // A partition reports the number of its disk, as on Linux.
+            let b = BDEVS.lock();
+            let d = match backing { Backing::Part { parent, .. } => parent as usize, _ => dev as usize };
+            let seq = b[d].seq;
+            drop(b);
+            put_user(arg, seq as u64)
         }
         BLKALIGNOFF | BLKDISCARDZEROES => {
             put_user(arg, 0i32)
@@ -2097,9 +2157,9 @@ fn add_partition(dev: u16, pno: u32, start: i64, length: i64) -> isize {
     let mut name = [0u8; NAME_MAX];
     let nlen = match part_name(b[d].name(), pno, &mut name) { Some(n) => n, None => return -22 };
     let (major, base_minor, lbs, removable, ro, private) = (b[d].major, b[d].minor, b[d].lbs, b[d].removable, b[d].ro, b[d].private);
-    let slot = match free_slot(&b) { Some(s) => s, None => return -28 };
-    b[slot] = BDev {
+    let new = BDev {
         in_use: true,
+        seq: 0,
         name,
         nlen: nlen as u8,
         backing: Backing::Part { parent: dev as u16, pno },
@@ -2114,8 +2174,10 @@ fn add_partition(dev: u16, pno: u32, start: i64, length: i64) -> isize {
         special: false,
         private,
         ident: None,
+        sys_parent: "",
+        product: ("", ""),
     };
-    0
+    if place(&mut b, new).is_some() { 0 } else { -28 } // ENOSPC
 }
 
 fn del_partition(dev: u16, pno: u32) -> isize {
@@ -2210,8 +2272,7 @@ pub fn proc_diskstats(buf: &mut [u8]) -> usize {
         let mut st = [0u64; 11];
         let mut wm = 0u64;
         if let Some(o) = o {
-            let n = (o.disk_count)();
-            for k in 0..n {
+            for k in (0..(o.disk_slots)()).filter_map(o.disk_at) {
                 let d = match (o.describe)(k) { Some(d) => d, None => continue };
                 if d.gone { continue; }
                 let mine = match e.backing {
@@ -2240,7 +2301,7 @@ pub fn proc_diskstats(buf: &mut [u8]) -> usize {
 pub fn total_read_sectors() -> u64 {
     let o = match ops() { Some(o) => o, None => return 0 };
     let mut sec = 0u64;
-    for k in 0..(o.disk_count)() {
+    for k in (0..(o.disk_slots)()).filter_map(o.disk_at) {
         if let Some(d) = (o.describe)(k) { if !d.gone { sec += (o.io_stats)(k)[1]; } }
     }
     sec

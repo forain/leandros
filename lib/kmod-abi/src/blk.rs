@@ -15,12 +15,18 @@ pub struct KBlkDesc {
     pub class: [u8; 16],
     pub name: [u8; 32],
     pub model: [u8; 48],
+    /// Added after `model`: present only when `size` covers it. The `KUsbIf::handle` of the interface the disk is on, 0 for a disk
+    /// that is not on USB. The kernel takes the place in /sys/devices, vendor and model from it.
+    pub usb_handle: u64,
 }
+/// `KBlkDesc::size` up to and including `model` (modules built before `usb_handle` existed).
+pub const KBLK_DESC_V0_SIZE: usize = 120;
+const _: () = assert!(core::mem::offset_of!(KBlkDesc, usb_handle) == KBLK_DESC_V0_SIZE);
 
 impl KBlkDesc {
     pub const fn zeroed() -> KBlkDesc {
         KBlkDesc { size: core::mem::size_of::<KBlkDesc>() as u32, sector_size: 512, nsectors: 0, removable: 0,
-                   read_only: 0, class: [0; 16], name: [0; 32], model: [0; 48] }
+                   read_only: 0, class: [0; 16], name: [0; 32], model: [0; 48], usb_handle: 0 }
     }
 }
 

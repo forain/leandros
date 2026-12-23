@@ -1,0 +1,3 @@
+# LeandrOS: replaces eudev's file of the same name. No GROUP or MODE here: the kernel gives them in the event (DEVMODE, DEVGID).
+ACTION=="remove", ENV{REMOVE_CMD}!="", RUN+="$env{REMOVE_CMD}"
+ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", IMPORT{builtin}="usb_id"

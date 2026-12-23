@@ -1,0 +1,13 @@
+#!/bin/sh
+# udev-env <program> [args]: start a program that needs udevd's data, with the libudev that reads it (not the shim in /usr/lib).
+# It waits until udevd has looked at the devices that were there at boot, but not long: without udevd the program just sees no sticks.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+read -r boot < /proc/sys/kernel/random/boot_id
+i=0
+while [ ! -e "/run/udev/ready.$boot" ] && [ $i -lt 50 ]; do
+    [ $i -ge 15 ] && [ ! -S /run/udev/control ] && break
+    sleep 0.2
+    i=$((i + 1))
+done
+export LD_LIBRARY_PATH=/usr/lib/eudev
+exec "$@"

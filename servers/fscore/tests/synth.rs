@@ -263,6 +263,54 @@ fn seq_errors_and_changes_during_the_read() {
 }
 
 #[test]
+fn requests_written_to_a_uevent_file() {
+    assert_eq!(uevent_action(b"add"), Some(("add", "0")));
+    assert_eq!(uevent_action(b"change\n"), Some(("change", "0")));
+    let u = "fe4d7c9d-b8c6-4a70-9ef1-3d8a58d18eed";
+    assert_eq!(uevent_action(format!("add {u} A=1 B=abc\n").as_bytes()), Some(("add", u)));
+    for bad in [&b""[..], b"\n", b"plug", b"add x", b"add fe4d7c9d-b8c6-4a70-9ef1-3d8a58d18eeg", b"\xff"] { assert_eq!(uevent_action(bad), None); }
+}
+
+#[test]
+fn a_mount_event_is_reported_once_per_open_file() {
+    // the token is the namespace here; each has its own version
+    static VER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static OPEN_AS: AtomicU64 = AtomicU64::new(0);
+    let change = |s: &Synth, ns: usize| { VER[ns].fetch_add(1, Ordering::Relaxed); s.notify_pages() };
+    let s = Synth::new("proc");
+    s.set_page_events(|tok| VER[tok as usize].load(Ordering::Relaxed));
+    let ino = s.add(ROOT, b"mountinfo", Spec::pages(Arc::new(|t, _cx, _tok| { t.push_str("x"); Ok(()) }))
+        .gated(Arc::new(|_, _| Ok(OPEN_AS.load(Ordering::Relaxed))))).unwrap();
+    let other = s.add(ROOT, b"comm", Spec::attr(Arc::new(|o: &mut Vec<u8>| o.push(b'c')))).unwrap();
+    let (a, _) = s.open(Ino(ino), 0, &Cx::root()).unwrap();
+    let ev = |fh| s.poll(Ino(ino), fh, POLLIN | POLLOUT).unwrap();
+    assert_eq!(ev(a), POLLIN, "nothing changed since the open");
+    change(&s, 0);
+    let (b, _) = s.open(Ino(ino), 0, &Cx::root()).unwrap();
+    assert_eq!(ev(b), POLLIN, "opened after the change");
+    assert_eq!(ev(a), POLLIN | POLLPRI | POLLERR);
+    assert_eq!(ev(a), POLLIN, "the poll took the event, no read is needed");
+    change(&s, 0);
+    change(&s, 0);
+    assert_eq!((ev(a), ev(b)), (POLLIN | POLLPRI | POLLERR, POLLIN | POLLPRI | POLLERR));
+    assert_eq!((ev(a), ev(b)), (POLLIN, POLLIN));
+    assert!(s.poll_info(Ino(ino), a).is_some());
+    let (c, _) = s.open(Ino(other), 0, &Cx::root()).unwrap();
+    assert!(s.poll_info(Ino(other), c).is_none(), "no source of events: the caller treats it as always ready");
+    // another namespace: its change is no event here, and this one's is none there
+    OPEN_AS.store(1, Ordering::Relaxed);
+    let (d, _) = s.open(Ino(ino), 0, &Cx::root()).unwrap();
+    let seq = |fh| s.poll_info(Ino(ino), fh).unwrap().1;
+    let (sa, sd) = (seq(a), seq(d));
+    change(&s, 1);
+    assert_eq!((ev(a), ev(d)), (POLLIN, POLLIN | POLLPRI | POLLERR));
+    assert_eq!((seq(a), seq(d)), (sa, sd + 1), "no new edge for EPOLLET either");
+    change(&s, 0);
+    rd(&s, ino, a, 0, 16).unwrap();
+    assert_eq!((ev(a), ev(d)), (POLLIN | POLLPRI | POLLERR, POLLIN), "a read does not take the event");
+}
+
+#[test]
 fn pages_snapshot_and_bin() {
     let s = Synth::new("proc");
     let n = Arc::new(AtomicU64::new(3000));

@@ -2311,11 +2311,14 @@ pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
     let sv = find_if(port, |sv| sv.is_direct())?;
     Some(f(&sv))
 }
-/// The one mount whose files report readiness through `Serve::poll_file` (sysfs); 0 = none. Every other mounted file stays
-/// "always ready" in the VFS poll probe, which only compares its port with this number.
-static POLL_PORT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-pub fn set_poll_port(port: u32) { POLL_PORT.store(port, Relaxed); }
-#[inline] pub fn poll_port() -> u32 { POLL_PORT.load(Relaxed) }
+/// The mounts whose files report readiness through `Serve::poll_file` (sysfs, procfs); 0 = none. Every other mounted file
+/// stays "always ready" in the VFS poll probe, which only compares its port with these numbers.
+static POLL_PORTS: [core::sync::atomic::AtomicU32; 2] = [const { core::sync::atomic::AtomicU32::new(0) }; 2];
+/// Add `port` to them (each filesystem once, at its mount).
+pub fn set_poll_port(port: u32) {
+    let _ = POLL_PORTS.iter().any(|p| p.compare_exchange(0, port, Relaxed, Relaxed).is_ok());
+}
+#[inline] pub fn is_poll_port(port: u32) -> bool { port != 0 && POLL_PORTS.iter().any(|p| p.load(Relaxed) == port) }
 
 impl Serve {
     /// Readiness of open file `fid` (revents, wake index, change seq); None when the filesystem has no poll source for it.

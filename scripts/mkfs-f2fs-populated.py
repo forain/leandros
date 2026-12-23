@@ -732,6 +732,7 @@ def main():
     etc_files.append(("group", (
         b"root:x:0:\n"
         b"tty:x:5:\n"
+        b"disk:x:6:\n"
         b"sshd:x:22:\n"
         b"wheel:x:10:leandro\n"
         b"audio:x:29:leandro\n"
@@ -1931,6 +1932,20 @@ def main():
                     m5_exec_files.append(("/etc/service/" + _svc, _fn, os.path.join(_sd, _fn)))
                 else:
                     m4_share_files.append(("/etc/service/" + _svc, _fn, os.path.join(_sd, _fn)))
+
+    # udevd, udisks2, gvfs (ports/udev): our rules, the start wrapper, the bus activation files that use it, and the real libudev.
+    _ud = "ports/udev"
+    for _sub, _dest in (("rules.d", "/etc/udev/rules.d"), ("udisks2", "/etc/udisks2"), ("system-services", "/usr/local/share/dbus-1/system-services"),
+                        ("services", "/usr/local/share/dbus-1/services")):
+        _parts = _dest.split("/")[1:]
+        m4_share_dirs.update("/" + "/".join(_parts[:i + 1]) for i in range(len(_parts)))
+        for _fn in sorted(os.listdir(os.path.join(_ud, _sub))):
+            m4_share_files.append((_dest, _fn, os.path.join(_ud, _sub, _fn)))
+    m5_exec_files.append(("/usr/libexec", "udev-env", os.path.join(_ud, "udev-env")))
+    import alpinepkgs as _ap
+    for _dest, _h in _ap.lk.private_files(arch):
+        m4_share_dirs.add(os.path.dirname(_dest))
+        m4_share_files.append((os.path.dirname(_dest), os.path.basename(_dest), _h))
 
     # System bus (lane fp-bus, ports/dbus/system-pkg): activation services + policy for the self-test names and the
     # leandros-sysbus PolicyKit1 facade, and the guest self-test script (runtests suite `sysbus`).

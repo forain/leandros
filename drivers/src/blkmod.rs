@@ -53,12 +53,16 @@ fn put(dst: &mut [u8], s: &str) {
 }
 
 /// Register `d` with the kernel block layer; returns its registry index.
-pub fn register(d: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
+pub fn register(d: &'static dyn BlockDevice) -> Result<usize, BlkErr> { register_on_usb(d, 0) }
+
+/// [`register`] for a disk on the USB interface `handle` (`KUsbIf::handle`), which becomes its parent in /sys/devices.
+pub fn register_on_usb(d: &'static dyn BlockDevice, handle: u64) -> Result<usize, BlkErr> {
     let mut desc = KBlkDesc::zeroed();
     desc.sector_size = d.sector_size();
     desc.nsectors = d.capacity_sectors();
     desc.removable = d.removable() as u8;
     desc.read_only = d.read_only() as u8;
+    desc.usb_handle = handle;
     put(&mut desc.class, d.name_class());
     if let Some(n) = d.disk_name() { put(&mut desc.name, n); }
     let ctx = alloc::boxed::Box::leak(alloc::boxed::Box::new(d)) as *const Dev as usize;

@@ -1,0 +1,5 @@
+# Single files of packages that cannot be installed as packages, because the image has its own version of them. They go to a
+# directory of their own; only programs started with LD_LIBRARY_PATH see them. Pins: <arch>.privlock (scripts/alpine-lock.py private).
+# <package> <member path in the apk, symlinks followed> <path in the image>
+# libudev that talks to udevd, for udisksd and the gvfs volume monitor. /usr/lib/libudev.so.1 is ports/input-stack/shims/libudev.
+eudev-libs usr/lib/libudev.so.1 /usr/lib/eudev/libudev.so.1

@@ -14,7 +14,7 @@ Phase 2 (not ready, `--notready` or default both): boot with the fault knob
 12 s). The boot must not wait for it; the disk must appear later (logged
 "became ready ... in the background") and read correctly.
 
-Usage: LEANDROS_RUN_ID=<lane> python3 usbunplugtest.py [aarch64|x86_64] [unplug|notready|fastreplug|hub|hid|all]
+Usage: LEANDROS_RUN_ID=<lane> python3 usbunplugtest.py [aarch64|x86_64] [unplug|notready|fastreplug|hub|hid|many|all]
 """
 import imgclone
 import hashlib, json, os, re, subprocess, sys, time
@@ -278,6 +278,59 @@ def phase_fastreplug(arch, run_id, env):
         for f in (ia, ib, ic):
             try: os.unlink(f)
             except OSError: pass
+    return ok
+
+
+def phase_many(arch, run_id, env):
+    """One stick with two partitions, plugged in MANY times (3 registry entries each, more than the 128 the driver
+    registry has): it must come back every time. A file stays open on the first one: it must keep failing. Not part
+    of `all` (about 5 minutes); `usbunplugtest.py <arch> many`."""
+    MANY = 60
+    ok = True
+    img = os.path.join(REPO, f"usbunplug-many-{run_id}.img")
+    data = bytearray(os.urandom(32 * MIB))
+    data[446:512] = b"".join(bytes([0, 0, 0, 0, 0x83, 0, 0, 0]) + (s * 2048).to_bytes(4, "little") + (4096).to_bytes(4, "little")
+                             for s in (1, 4)) + bytes(32) + b"\x55\xaa"
+    with open(img, "wb") as f: f.write(data)
+    want = hashlib.sha256(bytes(data[2048 * 512:(2048 + 1024) * 512])).hexdigest()
+    env = dict(env)
+    env["LEANDROS_QEMU_EXTRA"] = "-device qemu-xhci,id=xhs"
+    try:
+        if not boot(arch, env): return False
+        def plug(n):
+            a = drv("qmp", "blockdev-add", json.dumps({"driver": "raw", "node-name": f"m{n}", "read-only": True,
+                    "file": {"driver": "file", "filename": img, "read-only": True}}), timeout=60)[0]
+            b = drv("qmp", "device_add", json.dumps({"driver": "usb-storage", "bus": "xhs.0", "drive": f"m{n}", "id": f"s{n}"}), timeout=60)[0]
+            return a == 0 and b == 0
+        def wait(there, secs=20):
+            t0 = time.time()
+            while time.time() - t0 < secs:
+                if ("YES" in sh("[ -b /dev/sda2 ] && echo Y''ES || echo N''O", 20)) == there: return True
+                time.sleep(0.3)
+            return False
+        for n in range(MANY):
+            if not plug(n) or not wait(True):
+                print(f"FAIL: plug-in {n + 1}: /dev/sda2 did not appear"); return False
+            if n % 10 == 0 or n == MANY - 1:
+                got = sh("dd if=/dev/sda1 bs=512k count=1 iflag=fullblock 2>/dev/null | sha256sum", 30)
+                if want not in got: print(f"FAIL: plug-in {n + 1}: wrong data on /dev/sda1: {got.strip()[-120:]}"); return False
+            if n == 0:
+                sh("sh -c 'exec 9</dev/sda1; while :; do sleep 1; [ -e /tmp/many.go ] && break; done; "
+                   "dd bs=512 count=1 <&9 >/dev/null 2>&1; echo OLD=$? > /tmp/many.old' </dev/null >/dev/null 2>&1 & true", 20)
+                time.sleep(2)
+            if n < MANY - 1:
+                drv("qmp", "device_del", json.dumps({"id": f"s{n}"}), timeout=60)
+                if not wait(False): print(f"FAIL: unplug {n + 1}: /dev/sda2 still there"); return False
+                drv("qmp", "blockdev-del", json.dumps({"node-name": f"m{n}"}), timeout=60)
+        sh("touch /tmp/many.go", 20); time.sleep(3)
+        m = re.search(r"OLD=(\d+)", sh("cat /tmp/many.old", 20))
+        print(f"{MANY} plug-ins; read of the file open since the first one: rc={m and m.group(1)}")
+        if not m or m.group(1) == "0": ok = False; print("FAIL: the old descriptor reads the new stick")
+    finally:
+        try: drv("stop", timeout=60)
+        except subprocess.TimeoutExpired: pass
+        try: os.unlink(img)
+        except OSError: pass
     return ok
 
 
@@ -665,8 +718,9 @@ def phase_readers(arch, run_id, env):
 
 
 def main():
-    arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "aarch64")
-    which = sys.argv[2] if len(sys.argv) > 2 else "all"
+    args = [a for a in sys.argv[1:] if a not in ("aarch64", "x86_64")]
+    arch = next((a for a in sys.argv[1:] if a not in args), os.environ.get("LEANDROS_TEST_ARCH", "aarch64"))
+    which = args[0] if args else "all"
     # Own run id: under runtests.py the caller's id is already claimed (and its VM up).
     caller = os.environ.get("LEANDROS_RUN_ID", "")
     run_id = f"{caller}-usbunplug" if caller else "x"
@@ -687,6 +741,9 @@ def main():
         if which in (name, "all"):
             r = fn(arch, run_id, env); ok &= r
             print(f"{name} phase: " + ("PASS" if r else "FAIL"))
+    if which == "many":
+        r = phase_many(arch, run_id, env); ok &= r
+        print("many phase: " + ("PASS" if r else "FAIL"))
     print("PASS usbunplug" if ok else "FAIL usbunplug")
     return 0 if ok else 1
 
