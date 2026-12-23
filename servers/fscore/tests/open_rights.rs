@@ -248,3 +248,26 @@ fn sticky_directory_of_a_server_that_hangs() {
     assert_eq!(second.join().unwrap(), 0);
     assert_eq!(remove(&sv, 3, "/mnt/pub/b"), 0);
 }
+
+/// fchmod and fchown of an open FIFO follow the rules of its inode, and are refused on a read-only mount.
+#[test]
+fn an_open_fifo_is_changed_by_its_inode() {
+    let (fs, sv) = mount();
+    let e = fs.create(fs.root(), b"f", NewNode::Fifo, 0o4755, &Cx::root()).unwrap();
+    let id = (e.attr.gen as u64 & 0xff_ffff) << 32 | e.ino.0;
+    let now = || { let a = fs.getattr(e.ino).unwrap(); (a.uid, a.gid, a.mode & 0o7777) };
+    let keep = u32::MAX;
+    sv.set_ro(true);
+    for to in [Ok(0o600), Err((1, 1))] { assert_eq!(sv.fifo_change(&Users, id, 0, to), Some(EROFS.neg())); }
+    sv.set_ro(false);
+    for to in [Ok(0o600), Err((1, 1))] { assert_eq!(sv.fifo_change(&Users, id, 1, to), Some(EPERM.neg())); }
+    assert_eq!(now(), (0, 0, 0o4755));
+    assert_eq!(sv.fifo_change(&Users, id, 0, Err((1, 1))), Some(0));
+    assert_eq!(now(), (1, 1, 0o755));
+    assert_eq!(sv.fifo_change(&Users, id, 1, Ok(0o640)), Some(0));
+    assert_eq!(sv.fifo_change(&Users, id, 1, Err((keep, 7))), Some(EPERM.neg()));
+    assert_eq!(now(), (1, 1, 0o640));
+    fs.unlink(fs.root(), b"f", false, &Cx::root()).unwrap();
+    sv.drop_inode(e.ino.0);
+    assert_eq!(sv.fifo_change(&Users, id, 1, Ok(0o600)), None);
+}
