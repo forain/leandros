@@ -859,7 +859,7 @@ impl Serve {
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
             owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), fastw: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false), aliases: core::sync::atomic::AtomicBool::new(false),
-            maps: crate::filemap::Mappings::new(), syncs: core::sync::atomic::AtomicU32::new(0), local_rw: core::sync::atomic::AtomicBool::new(false), changes: core::sync::atomic::AtomicU32::new(0),
+            maps: crate::filemap::Mappings::counted(), syncs: core::sync::atomic::AtomicU32::new(0), local_rw: core::sync::atomic::AtomicBool::new(false), changes: core::sync::atomic::AtomicU32::new(0),
         };
         let Some(p) = Arc::get_mut(&mut me) else { unreachable!() }; // nobody else has it yet
         p.write(sv);

@@ -1102,7 +1102,7 @@ fn maps_of(port: u32) -> &'static fscore::filemap::Mappings {
         LAST_PORT.store(port, atomic::Ordering::Release);
         return m;
     }
-    let m: &'static fscore::filemap::Mappings = alloc::boxed::Box::leak(alloc::boxed::Box::new(fscore::filemap::Mappings::new()));
+    let m: &'static fscore::filemap::Mappings = alloc::boxed::Box::leak(alloc::boxed::Box::new(fscore::filemap::Mappings::counted()));
     g.insert(port, m);
     m
 }
