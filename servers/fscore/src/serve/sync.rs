@@ -91,6 +91,8 @@ impl Serve {
     pub fn msync_with(&self, store: &dyn PageStore, ino: u64) -> R<()> {
         if self.info.wpolicy != WritePolicy::Back || !self.local_rw.load(Relaxed) { return Ok(()); }
         let Some((fm, key)) = self.fm_with(store).and_then(|fm| fm.key(Ino(ino)).map(|k| (fm, k))) else { return Ok(()) };
+        // No descriptor keeps the mount: with the mapping gone, an umount may run now. It writes everything itself.
+        let Some(_g) = self.sync_enter(store) else { return Ok(()) };
         let mut since = self.wb_sample(ino);
         let data = syncer::write_back(&fm, key, key, true);
         let meta = self.fs.fsync(Ino(ino), Fh(0), false);

@@ -607,6 +607,34 @@ unsafe fn mmap_coherence() {
     unlinkp(b"/tmp/memfsmnt/mm\0");
 }
 
+/// What was stored through a shared mapping is still there after msync, munmap and a drop of every page that may go: the pages
+/// are the only copy.
+unsafe fn msync_keeps() {
+    const N: usize = 64;
+    let drop_all = || { let fd = openp(b"/proc/sys/vm/drop_caches\0", 1, 0); if fd < 0 { return false; } let r = syscall3(WRITE, fd as usize, b"3\n".as_ptr() as usize, 2); closef(fd); r == 2 };
+    for (names, f) in [([&b"msync_sync_instance"[..], b"msync_async_instance"], &b"/tmp/memfsmnt/ms\0"[..]), ([b"msync_sync_tmp", b"msync_async_tmp"], b"/tmp/.memfs-ms\0")] {
+        for (name, how) in names.into_iter().zip([4usize /* MS_SYNC */, 1 /* MS_ASYNC */]) {
+            unlinkp(f);
+            let fd = openp(f, O_CREAT | O_RDWR, 0o644);
+            syscall3(FTRUNCATE, fd as usize, N * 4096, 0);
+            let p = syscall6(MMAP, 0, N * 4096, 3, 1, fd as usize, 0);
+            if fd < 0 || p <= 0 { verdict(name, false); closef(fd); continue; }
+            for i in 0..N { core::ptr::write_volatile((p as *mut u8).add(i * 4096 + i), i as u8 + 1); }
+            let r = syscall3(MSYNC, p as usize, N * 4096, how);
+            syscall3(nr::MUNMAP, p as usize, N * 4096, 0);
+            let dropped = drop_all();
+            let mut lost = 0;
+            for i in 0..N { let mut b = [0u8; 1]; if prd(fd, &mut b, (i * 4096 + i) as u64) != 1 || b[0] != i as u8 + 1 { lost += 1; } }
+            if r != 0 { note(b"msync", r as i64); }
+            if lost != 0 { note(b"pages lost", lost); }
+            if !dropped { note(b"drop_caches not written", 1); }
+            verdict(name, r == 0 && lost == 0 && dropped);
+            closef(fd);
+            unlinkp(f);
+        }
+    }
+}
+
 unsafe fn basic() {
     let fd = openp(b"/tmp/memfsmnt/b\0", O_CREAT | O_RDWR, 0o644);
     verdict(b"basic_create", fd >= 0);
@@ -1334,6 +1362,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     specials();
     rename_flags();
     mmap_coherence();
+    msync_keeps();
     window_faults(openp(b"/tmp/memfsmnt/win\0", O_CREAT | O_EXCL | O_RDWR, 0o600), b"window_named");
     unlinkp(b"/tmp/memfsmnt/win\0");
     window_faults(syscall3(MEMFD_CREATE, b"win\0".as_ptr() as usize, 0, 0), b"window_memfd");
