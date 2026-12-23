@@ -19548,8 +19548,9 @@ fn is_kind_name(path: &[u8]) -> bool {
 /// made by mknod has attributes and a name of its own.
 fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, on: &OpenMnt, from: Option<(u32, DevNode, &[u8])>) -> Message {
     let kind = match devnode_kind(pid, is_blk, rdev, flags) { Ok(k) => k, Err(e) => return err_reply(e) };
-    // A pty end is known by its pair (devpts, VT sessions), and what /dev/tty (5:0) opens by the terminal it stands for.
-    let from = from.filter(|f| f.1.ino != 0 && !matches!(kind, VnodeKind::Pty { .. }) && (is_blk || dev_major_minor(rdev as u64) != (5, 0)));
+    // A pty end is known by its pair (devpts, VT sessions). What /dev/tty (5:0) opens stays that node, whatever terminal it is.
+    let ctty = !is_blk && dev_major_minor(rdev as u64) == (5, 0);
+    let from = from.filter(|f| f.1.ino != 0 && (ctty || !matches!(kind, VnodeKind::Pty { .. })));
     let id = match from {
         Some((port, n, path)) => ofd::alloc_dev(ofd::DevAt { port, gen: n.gen, ino: n.ino }, if dev_kind_name(&kind) == Some(path) { None } else { Some(path) }),
         None => ofd::alloc(),
@@ -22528,15 +22529,6 @@ fn stat_mount_call(port: u32, path_ptr: usize, stat_ptr: usize, follow: bool, sr
 const STAT_AGAIN: i64 = -(1 << 20);
 
 fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool, src: &mut DevSrc) -> Message {
-    // /dev/tty is per caller (its controlling terminal), which a memfs node cannot say: answered below like /dev/console.
-    if devtmpfs::on() && path == b"/dev/tty" {
-        if let Some(n) = tty_server::pty::ctty_for_sid(sched::current_sid()) {
-            let rdev = match tty_server::pty::vt_of(n) { 0 => pts_rdev(tty_server::pty::ident(n).1 as u32), v => makedev(4, v as u32) };
-            write_stat_full_rdev(stat_ptr, 0o020620, 1, 0, pty_ino(n.slot(), false), 0, 0, rdev);
-            if let Some(s) = pts_slot(n) { tty_stat_times(stat_ptr, s); }
-            return ok_reply();
-        }
-    }
     // /dev is a memfs mount (devtmpfs.memfs): its nodes are answered by the mount, none of the synthesised
     // /proc, /dev/pts, mqueue or namespace-file cases below can apply, so go straight to it.
     if devtmpfs::on() && path.starts_with(b"/dev/") && !dev_special(path) {

@@ -176,6 +176,34 @@ unsafe fn root_audio_cases() {
     let b = open(AUDIO_NODE.as_ptr(), O_WRONLY);
     expect("root_audio_reopen_after_close_ok", b as i64, 0);
     if b >= 0 { close(b); }
+    root_audio_mode_cases();
+}
+
+/// Who may use the audio port is what the device node says now: chmod of the node opens and closes it, as it does for an open.
+/// The node has its mode back at the end.
+unsafe fn root_audio_mode_cases() {
+    if audio_port().is_none() { skip("root_audio_port_mode", "no audio port in auxv"); return; }
+    for (mode, gid, want, name) in [
+        (0o666, 1000, 0, "root_audio_port_0666_everybody"),
+        (0o600, 29, EACCES, "root_audio_port_0600_not_the_group"),
+        (0o660, 29, 0, "root_audio_port_0660_the_group"),
+        (0o660, 1000, EACCES, "root_audio_port_0660_nobody_else"),
+    ] {
+        if chmod(AUDIO_NODE.as_ptr(), mode) != 0 { check("root_audio_chmod", false, "chmod of the node"); break; }
+        let p = fork();
+        if p == 0 {
+            if drop_to(1000, gid) != 0 { _exit(200); }
+            // The open first: the port takes the device for as long as the process lives.
+            let f = open(AUDIO_NODE.as_ptr(), O_WRONLY);
+            let o = if f >= 0 { close(f); 0 } else { errno() };
+            let e = if audio_ipc_set_params() == 0 { 0 } else { errno() };
+            _exit(if e == want && o == want { 0 } else if e != want { 100 + e.min(99) } else { 1 + o.min(98) });
+        }
+        let mut st = 0;
+        waitpid(p, &mut st, 0);
+        check(name, p > 0 && st == 0, "the open or the port gave another answer (exit status 1..: open, 100..: port)");
+    }
+    chmod(AUDIO_NODE.as_ptr(), 0o660);
 }
 
 unsafe fn root_cases(c: &Ctx) {
