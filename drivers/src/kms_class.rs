@@ -189,7 +189,8 @@ pub struct KKmsModesetAOps {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct KKmsOverlayReq {
-    pub token: u32, pub src: [u32; 4], pub crtc_x: i32, pub crtc_y: i32, pub crtc_w: u32, pub crtc_h: u32,
+    /// `src`: x, y, w, h in 16.16 (`Fx16` is a transparent u32).
+    pub token: u32, pub src: [crate::fx16::Fx16; 4], pub crtc_x: i32, pub crtc_y: i32, pub crtc_w: u32, pub crtc_h: u32,
     pub zpos: u32, pub alpha: u16, pub blend: u8,
 }
 

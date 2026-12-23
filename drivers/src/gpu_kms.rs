@@ -36,6 +36,7 @@
 //!   * `KmsCursor` — a hardware cursor plane: the DRM cursor plane is exposed
 //!     while a backend is registered only when this is.
 
+use crate::fx16::Fx16;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use crate::DriverError;
@@ -624,11 +625,11 @@ pub fn modes_a() -> ([KmsTiming; 32], usize) {
 /// Maximum overlay planes per CRTC the core exposes.
 pub const OVERLAY_MAX: usize = 4;
 
-/// One overlay plane's requested state (CRTC rectangle, source rectangle 16.16).
+/// One overlay plane's requested state (CRTC rectangle in pixels, source rectangle x, y, w, h).
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct KmsOverlayReq {
     pub token: u32,
-    pub src: [u32; 4],
+    pub src: [Fx16; 4],
     pub crtc_x: i32,
     pub crtc_y: i32,
     pub crtc_w: u32,

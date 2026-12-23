@@ -3,6 +3,7 @@
 //! This module provides the kernel-side interface that userspace applications
 //! like DOOM can use to communicate with the DRM subsystem.
 
+use crate::fx16::Fx16;
 use ::core::slice;
 use ::core::ptr;
 use super::drm::*;
@@ -4175,7 +4176,7 @@ static PLANE_X_CRTC: [[AtomicU32; 2]; 2] = [const { [const { AtomicU32::new(0) }
 /// Overlay planes: the CRTC id each is bound to, its last request, alpha and blend.
 static OV_CRTC: [AtomicU32; OV_TOTAL] = [const { AtomicU32::new(0) }; OV_TOTAL];
 static OV_STATE: Mutex<[crate::gpu_kms::KmsOverlayReq; OV_TOTAL]> = Mutex::new([crate::gpu_kms::KmsOverlayReq {
-    token: 0, src: [0; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL]);
+    token: 0, src: [Fx16::ZERO; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL]);
 
 /// The console owns the scanout again (VT switch away, last close): the extra
 /// pipes go dark (their backend hook) and the core forgets their bindings.
@@ -4187,7 +4188,7 @@ fn ext_extras_off() {
     if crate::gpu_kms::extra_crtcs() == 0 { return; }
     crate::gpu_kms::console_restore_extras();
     for o in OV_CRTC.iter() { o.store(0, Ordering::Relaxed); }
-    *OV_STATE.lock() = [crate::gpu_kms::KmsOverlayReq { token: 0, src: [0; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL];
+    *OV_STATE.lock() = [crate::gpu_kms::KmsOverlayReq { token: 0, src: [Fx16::ZERO; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL];
     EXT_OWNER.store(0, Ordering::Relaxed);
     for c in CRTC_ACTIVE.iter().skip(1) { c.store(0, Ordering::Relaxed); }
     for c in CRTC_MODE_BLOB.iter().skip(1) { c.store(0, Ordering::Relaxed); }
@@ -4239,10 +4240,10 @@ struct OvReq {
 struct AtomicPlaneReq {
     crtc_id: Option<u32>,
     fb_id: Option<u32>,
-    src_x: Option<u32>,
-    src_y: Option<u32>,
-    src_w: Option<u32>,
-    src_h: Option<u32>,
+    src_x: Option<Fx16>,
+    src_y: Option<Fx16>,
+    src_w: Option<Fx16>,
+    src_h: Option<Fx16>,
     crtc_x: Option<i32>,
     crtc_y: Option<i32>,
     crtc_w: Option<u32>,
@@ -9087,11 +9088,11 @@ impl DrmDeviceInterface {
                                 if val != 0 && !fb_fits_plane(obj, val as u32) { return Err(DriverError::InvalidParameter); }
                                 p.fb_id = Some(val as u32)
                             }
-                            // SRC_* are 16.16 fixed point.
-                            PROP_SRC_X => p.src_x = Some((val >> 16) as u32),
-                            PROP_SRC_Y => p.src_y = Some((val >> 16) as u32),
-                            PROP_SRC_W => p.src_w = Some((val >> 16) as u32),
-                            PROP_SRC_H => p.src_h = Some((val >> 16) as u32),
+                            // 16.16 fixed point, kept as such up to the driver.
+                            PROP_SRC_X => p.src_x = Some(Fx16::from_prop(val).ok_or(DriverError::InvalidParameter)?),
+                            PROP_SRC_Y => p.src_y = Some(Fx16::from_prop(val).ok_or(DriverError::InvalidParameter)?),
+                            PROP_SRC_W => p.src_w = Some(Fx16::from_prop(val).ok_or(DriverError::InvalidParameter)?),
+                            PROP_SRC_H => p.src_h = Some(Fx16::from_prop(val).ok_or(DriverError::InvalidParameter)?),
                             PROP_CRTC_X => p.crtc_x = Some(val as i32),
                             PROP_CRTC_Y => p.crtc_y = Some(val as i32),
                             PROP_CRTC_W => p.crtc_w = Some(val as u32),
@@ -9185,7 +9186,7 @@ impl DrmDeviceInterface {
                             let fit = get_drm_device().lock().get_framebuffer(DrmObjectId(fb)).map(|f| (f.width, f.height, f.pitch));
                             if let Some((fw, fh, fp)) = fit {
                                 let (hd, vd) = (t.h[0] as u64, t.v[0] as u64);
-                                let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0) as u64, primary_x[xi].src_y.unwrap_or(0) as u64);
+                                let (sx, sy) = (primary_x[xi].src_x.map_or(0, |v| v.trunc()) as u64, primary_x[xi].src_y.map_or(0, |v| v.trunc()) as u64);
                                 if (fw as u64) < sx + hd || (fh as u64) < sy + vd || (fp as u64) < (sx + hd) * 4 { return Err(DriverError::InvalidParameter); }
                             }
                         }
@@ -9264,7 +9265,7 @@ impl DrmDeviceInterface {
             // A visible overlay needs an active CRTC and a nonempty rectangle.
             if q.token != 0 {
                 let active = if ci == 0 { true } else { xs[ci].act != 0 };
-                if !active || q.crtc_w == 0 || q.crtc_h == 0 || q.src[2] == 0 || q.src[3] == 0 { return Err(DriverError::InvalidParameter); }
+                if !active || q.crtc_w == 0 || q.crtc_h == 0 || q.src[2].trunc() == 0 || q.src[3].trunc() == 0 { return Err(DriverError::InvalidParameter); }
             }
             (o.check)(ci, oi % crate::gpu_kms::OVERLAY_MAX, &q)?;
             ov_reqs[oi] = Some((oi, q, crtc_id));
@@ -9301,7 +9302,7 @@ impl DrmDeviceInterface {
         // nor an extra pipe can refuse its framebuffer once another pipe's flip is queued.
         for xi in 1..=nx {
             if !touch_x[xi] || !xs[xi].fb { continue; }
-            let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
+            let (sx, sy) = (primary_x[xi].src_x.map_or(0, |v| v.trunc()), primary_x[xi].src_y.map_or(0, |v| v.trunc()));
             if let Some(f) = crate::gpu_kms::pipe_x(xi).and_then(|p| p.flip_check) { f(xs[xi].token, sx, sy)?; }
         }
         let a_check = |asyn: bool| -> Result<(), DriverError> {
@@ -9309,7 +9310,7 @@ impl DrmDeviceInterface {
             match ext_fb_token(fb) {
                 0 if touch_any_x && get_drm_device().lock().get_framebuffer(DrmObjectId(fb)).is_none() => Err(DriverError::InvalidParameter),
                 0 => Ok(()),
-                t => crate::gpu_kms::flip().and_then(|f| f.flip_check).map_or(Ok(()), |f| f(t, primary.src_x.unwrap_or(0), primary.src_y.unwrap_or(0), asyn)),
+                t => crate::gpu_kms::flip().and_then(|f| f.flip_check).map_or(Ok(()), |f| f(t, primary.src_x.map_or(0, |v| v.trunc()), primary.src_y.map_or(0, |v| v.trunc()), asyn)),
             }
         };
         a_check(false)?;
@@ -9525,7 +9526,7 @@ impl DrmDeviceInterface {
             let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
             let ev_x = ev_pre[xi].replace(0);
             if xs[xi].fb {
-                let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
+                let (sx, sy) = (primary_x[xi].src_x.map_or(0, |v| v.trunc()), primary_x[xi].src_y.map_or(0, |v| v.trunc()));
                 let r = match px.queue_fenced {
                     Some(qf) if fence_x == Some(xi) && !fenced_ids.is_empty() => qf(xs[xi].token, sx, sy, ev_x, &fenced_ids),
                     _ => (px.queue)(xs[xi].token, sx, sy, ev_x),
@@ -9594,7 +9595,7 @@ impl DrmDeviceInterface {
                     // with no DRM lock held ("Backend framebuffers"); with
                     // real-vblank flips only queued, and the event cookie
                     // goes with it.
-                    let src = (primary.src_x.unwrap_or(0), primary.src_y.unwrap_or(0));
+                    let src = (primary.src_x.map_or(0, |v| v.trunc()), primary.src_y.map_or(0, |v| v.trunc()));
                     let ext = if hw_flip.is_some() {
                         let r = ext_present_async(fb_id, open_id, src, hw_ev, flags & DRM_MODE_PAGE_FLIP_ASYNC != 0, &fenced_ids);
                         if r.is_some() { hw_ev_owned.set(false); }

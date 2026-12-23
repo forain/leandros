@@ -262,6 +262,9 @@ pub fn any_master() -> bool { kmod_kapi::drm::any_master() }
 #[path = "../../../drivers/src/gpu_kms.rs"]
 #[allow(dead_code)]
 mod gpu_kms;
+#[path = "../../../drivers/src/fx16.rs"]
+#[allow(dead_code)]
+mod fx16;
 #[path = "../../../drivers/src/drm_fmt.rs"]
 #[allow(dead_code)]
 mod drm_fmt;
@@ -356,7 +359,7 @@ pub mod kms {
     #[repr(C)] #[derive(Clone, Copy)]
     struct KModesetAOps { size: u32, modeset: extern "C" fn(usize, *const KTiming) -> i32, check: extern "C" fn(usize, *const KTiming) -> i32 }
     #[repr(C)] #[derive(Clone, Copy, Default)]
-    struct KOverlayReq { token: u32, src: [u32; 4], crtc_x: i32, crtc_y: i32, crtc_w: u32, crtc_h: u32, zpos: u32, alpha: u16, blend: u8 }
+    struct KOverlayReq { token: u32, src: [crate::fx16::Fx16; 4], crtc_x: i32, crtc_y: i32, crtc_w: u32, crtc_h: u32, zpos: u32, alpha: u16, blend: u8 }
     #[repr(C)] #[derive(Clone, Copy)]
     struct KOverlayOps {
         size: u32,

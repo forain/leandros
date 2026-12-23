@@ -10,6 +10,7 @@
 //! against the CRTC moves the first fetched pixel (offset into the BO) and trims the size.
 
 use super::regs::*;
+use crate::fx16::Fx16;
 
 /// Words of one unity plane entry.
 pub const WORDS: usize = 8;
@@ -47,12 +48,12 @@ pub struct Fb {
     pub argb: bool,
 }
 
-/// One plane's requested state: source rectangle 16.16, CRTC rectangle, alpha (16 bit, 0xffff
+/// One plane's requested state: source rectangle (x, y, w, h), CRTC rectangle, alpha (16 bit, 0xffff
 /// opaque), blend 0 premultiplied / 1 coverage / 2 none (Linux values).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Req {
     pub fb: Fb,
-    pub src: [u32; 4],
+    pub src: [Fx16; 4],
     pub x: i32,
     pub y: i32,
     pub w: u32,
@@ -93,8 +94,8 @@ pub fn place(r: &Req, cw: u32, ch: u32) -> Result<Option<Placed>, PlaneErr> {
     if f.phys == 0 || f.phys & 3 != 0 || f.phys >> 40 != 0 || f.pitch < 4 || f.pitch & 3 != 0 || f.pitch > PTR2_PITCH_MASK {
         return Err(PlaneErr::BadAddress);
     }
-    if r.src.iter().any(|v| v & 0xffff != 0) { return Err(PlaneErr::Fractional); }
-    let (sx, sy, sw, sh) = (r.src[0] >> 16, r.src[1] >> 16, r.src[2] >> 16, r.src[3] >> 16);
+    // Linux filters a sub-pixel source with the scaler, which is not programmed here: refused, the client composes.
+    let [Some(sx), Some(sy), Some(sw), Some(sh)] = r.src.map(Fx16::whole) else { return Err(PlaneErr::Fractional) };
     if sw == 0 || sh == 0 || r.w == 0 || r.h == 0 { return Ok(None); }
     if sw != r.w || sh != r.h { return Err(PlaneErr::Scaled); }
     if sw > POS_MASK + 1 || sh > POS_MASK + 1 { return Err(PlaneErr::TooBig); }
