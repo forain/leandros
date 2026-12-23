@@ -189,7 +189,7 @@ pub fn thread_state(pid: Pid) -> Option<ThreadState> {
     let rq = RUN_QUEUE.lock();
     let t = rq.find_pid(pid).filter(|t| t.tgid == tgid && t.kernel_stack != 0 && (pid == me || t.on_cpu().is_none()))?;
     // Both entry stubs build the frame there, for a system call as for a fault or an interrupt.
-    let f = unsafe { &*((t.kernel_stack + KERNEL_STACK_SIZE - ((UserFrame::SIZE + 15) & !15)) as *const UserFrame) };
+    let f = unsafe { &*((t.kernel_stack + KERNEL_STACK_SIZE - UserFrame::ON_STACK) as *const UserFrame) };
     let nr = if pid == me { crate::NO_SYSCALL } else { t.sc_saved_nr() };
     #[cfg(target_arch = "x86_64")]
     let regs = {

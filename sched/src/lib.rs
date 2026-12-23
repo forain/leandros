@@ -6233,10 +6233,10 @@ pub fn task_rows(out: &mut [TaskCensusRow]) -> usize {
             };
             // Trap frame: the syscall entry stub switches to the kernel stack
             // top and pushes [ss, rsp, rflags, cs, rip] then the GPRs, so the
-            // UserFrame sits at top - SIZE. Only meaningful for a parked task.
+            // UserFrame sits at top - ON_STACK. Only meaningful for a parked task.
             if matches!(t.state, task::TaskState::Blocked) && t.on_cpu().is_none() && t.kernel_stack != 0 {
                 let top = t.kernel_stack + KERNEL_STACK_SIZE;
-                let f = unsafe { &*((top - context::UserFrame::SIZE) as *const context::UserFrame) };
+                let f = unsafe { &*((top - context::UserFrame::ON_STACK) as *const context::UserFrame) };
                 #[cfg(target_arch = "x86_64")]
                 { out[n].urip = f.rip; out[n].ursp = f.rsp; }
                 #[cfg(target_arch = "aarch64")]
@@ -6274,7 +6274,7 @@ pub fn dump_group_stacks(tgid: Pid, words: usize) -> bool {
         let t = match rq.get(i) { Some(t) => t, None => continue };
         if t.tgid != tgid || !matches!(t.state, task::TaskState::Blocked) || t.on_cpu().is_some() || t.kernel_stack == 0 { continue; }
         let top = t.kernel_stack + KERNEL_STACK_SIZE;
-        let f = unsafe { &*((top - context::UserFrame::SIZE) as *const context::UserFrame) };
+        let f = unsafe { &*((top - context::UserFrame::ON_STACK) as *const context::UserFrame) };
         #[cfg(target_arch = "x86_64")]
         let (rip, sp) = (f.rip as usize, f.rsp as usize);
         #[cfg(target_arch = "aarch64")]
@@ -7328,7 +7328,7 @@ pub fn task_waits(out: &mut alloc::vec::Vec<TaskWait>) {
                 && t.blocked_futex != 0 && t.kernel_stack != 0 {
                 fut = t.blocked_futex;
                 let top = t.kernel_stack + KERNEL_STACK_SIZE;
-                let f = unsafe { &*((top - context::UserFrame::SIZE) as *const context::UserFrame) };
+                let f = unsafe { &*((top - context::UserFrame::ON_STACK) as *const context::UserFrame) };
                 #[cfg(target_arch = "x86_64")]
                 { urip = f.rip; ursp = f.rsp; }
                 #[cfg(target_arch = "aarch64")]
@@ -9247,13 +9247,13 @@ pub fn dump_tasks() {
         // syscall, a fault or the tick — so a task spinning in a fault or
         // syscall loop shows that loop (printed as `last=`, since the task
         // may since have moved on). aarch64 only.
-        // x86_64: the same frame lives at top - UserFrame::SIZE (see task_rows).
+        // x86_64: the same frame lives at top - UserFrame::ON_STACK (see task_rows).
         // For a Running task it is its most recent kernel entry (syscall or
         // IRQ) — enough to place a userland busy loop.
         #[cfg(target_arch = "x86_64")]
         if t.kernel_stack != 0 && t.state != TaskState::Zombie && rq.find_pid(t.tgid).map_or(false, |l| l.address_space.is_some()) {
             let top = t.kernel_stack + KERNEL_STACK_SIZE;
-            let f = unsafe { &*((top - context::UserFrame::SIZE) as *const context::UserFrame) };
+            let f = unsafe { &*((top - context::UserFrame::ON_STACK) as *const context::UserFrame) };
             print_str(if t.state == TaskState::Blocked { " pc=" } else { " last pc=" }); ph(f.rip as usize);
             print_str(" sp="); ph(f.rsp as usize);
             print_str(" rax="); ph(f.rax as usize);
@@ -9284,7 +9284,7 @@ pub fn dump_tasks() {
         }
         #[cfg(target_arch = "aarch64")]
         if t.kernel_stack != 0 && t.state != TaskState::Zombie && rq.find_pid(t.tgid).map_or(false, |l| l.address_space.is_some()) {
-            let frame = t.kernel_stack + KERNEL_STACK_SIZE - 288;
+            let frame = t.kernel_stack + KERNEL_STACK_SIZE - context::UserFrame::ON_STACK;
             let f = unsafe { &*(frame as *const crate::context::UserFrame) };
             print_str(if t.state == TaskState::Blocked { " pc=" } else { " last pc=" }); ph(f.elr_el1 as usize);
             print_str(" lr="); ph(f.x[30] as usize);

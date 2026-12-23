@@ -495,7 +495,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // isn't 16-byte aligned, and the raw UserFrame size (280) is not a
         // multiple of 16. QEMU TCG doesn't model this check, which masked the
         // bug. 288 also matches exception_asm.s's `sub sp, sp, #288` frame.
-        const FRAME_SIZE: usize = (UserFrame::SIZE + 15) & !15;
+        const FRAME_SIZE: usize = UserFrame::ON_STACK;
         let frame_offset    = stack_size - FRAME_SIZE;
         let child_frame_ptr = (stack_base_virt + frame_offset) as *mut UserFrame;
 
@@ -922,7 +922,7 @@ pub fn clone_thread(
         // ── Copy parent's UserFrame to top of child kernel stack ──────────────
         // Round up to keep the child's kernel SP 16-byte aligned — see the
         // matching comment in fork_current (SCTLR_EL1.SA fault under HVF).
-        const FRAME_SIZE: usize = (UserFrame::SIZE + 15) & !15;
+        const FRAME_SIZE: usize = UserFrame::ON_STACK;
         let frame_offset    = stack_size - FRAME_SIZE;
         let child_frame_ptr = (stack_base_virt + frame_offset) as *mut UserFrame;
 
