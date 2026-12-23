@@ -614,6 +614,8 @@ pub struct KOvlStage {
 pub const OVL_F_VOLATILE: u64 = 1;
 /// `KOvlStage::flags`: `metacopy=on`.
 pub const OVL_F_METACOPY: u64 = 2;
+/// `KOvlStage::flags`: `read(2)` uses the layers' page cache (`ovl.layer_read=1`); an older module goes on with its own.
+pub const OVL_F_LAYER_READ: u64 = 4;
 
 pub type KstoreOpsFn = unsafe extern "C" fn() -> *const KStoreOps;
 pub type CopyRawFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> usize;

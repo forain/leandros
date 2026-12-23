@@ -78,6 +78,9 @@ generic layer adapter (section "Write side" at the end).
 * xattr-form whiteouts (`overlay.whiteout` on a zero-size regular file inside a directory whose `overlay.opaque` is `x`,
   as Linux; that directory is merged with those below it, only `y` is opaque) are honoured on the read side (lookup, readdir, "does a lower have it", write-side whiteout detection);
   they are never created (whiteouts are chr 0:0). `index=on` and `nfs_export=on` are EINVAL.
+  `ovl.layer_read=1` on the kernel command line (off by default) leaves `PCREAD` out for overlays whose layers are all served by
+  fscore and not read by path: `read(2)` then goes through `read_user` to the page cache of the layer's file, which mappings
+  use too, and nothing is cached twice. Off until measured: `scripts/perfab/perfab.sh --no-a --groups fsw`, and `OVLBENCH=1 ovltest`.
 * mmap of an overlay file maps the REAL layer file (lane ovlmmap, Linux `ovl_mmap`): `sys_mmap_inner` asks
   `fscore::fast::real_target` (overlay `FileOps::map_target` -> `Layer.real`) for the real `(port, ino)` of the open file
   and registers THAT inode in the mmap registry, so faults, `page_mkwrite`, write-back and msync run on the real fs's
@@ -89,8 +92,9 @@ generic layer adapter (section "Write side" at the end).
   dropped. A shared map with no target (legacy-tmpfs layer) is ENODEV on `=y` and `=m` alike,
   never a silent copy; other errors never fall through to the eager private copy. Counters `ovl_map_redirect` /
   `ovl_map_fallback` in `/proc/pcache`. Known limit (Linux documents the same): a read-only mapping made before a
-  copy-up keeps the LOWER frames and does not see later upper writes. Still open (tracked on the project board): exec/interp images keep
-  the overlay key, overlay reads still use `PCREAD` (lane 2). The `=m` module redirects like `=y` (ABI v5, see fs-module-abi.md); sys_mmap also checks that the target port is still bound to the target's superblock and is a pinned layer port of that overlay mount (ENODEV otherwise).
+  copy-up keeps the LOWER frames and does not see later upper writes. A program and its ELF interpreter are mapped the
+  same way (`image_inode`): all containers over one image run the same pages. Without a target that can be mapped they use the
+  overlay key. The `=m` module redirects like `=y` (ABI v5, see fs-module-abi.md); sys_mmap also checks that the target port is still bound to the target's superblock and is a pinned layer port of that overlay mount (ENODEV otherwise).
 * Access ACLs decide on overlay objects as on any file system (`FsFeatures::ACL`); they are read from the topmost copy. A `VfsFs`
   layer reads and writes them with the mounter's credential; that one is marked `xattr::Cred::acl_raw`, so getxattr and setxattr
   leave the stored kernel ids alone. An ACL is copied up as it is, also with ids that the mounter's user namespace does not have
@@ -186,6 +190,9 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   operations check that credential: a mount in a user namespace gives no access the mounter did not have. Such a mount is
   `nodev` and implies `userxattr`; device nodes of a lower layer are not copied up (EPERM), and a copy-up that cannot keep the
   owner fails instead of giving the file to the mounter.
+* A user's overlay without an upper layer does not imply `userxattr`. Its marks are `trusted.overlay.*`, which only `CAP_SYS_ADMIN` in the
+  initial user namespace can read, so redirects, metacopy, opaque marks and whiteouts stored as files do not count there
+  (ovltest `_Z_ns_user_marks_ignored*`).
 * `volatile`: `fsync`, `O_SYNC` and `syncfs` on the overlay do nothing. `work/incompat/volatile/dirty` is created and any later
   mount with that workdir is EINVAL until the directory is removed. The mark is the last step of building the
   mount, and is taken away again when the finished mount cannot be attached (Linux leaves it).
@@ -216,16 +223,22 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   layers hold it (its own redirect when it already has one, else the parent's lower path plus its name), and the old name
   gets a whiteout when a lower layer has it. No `opaque` is set on a redirected directory: its lower layers come from the
   redirect, never from the lower entry at its new name.
-* Lookup of an upper directory with a redirect builds the stack from the redirect path (directories only, a whiteout or an
-  opaque directory ends it; relative values name an entry in the lower layers of the parent). `redirect_dir=follow` (and the
+* A lookup goes down the layers once (`OvlFs::lookup_layers`, `look_in`; Linux `ovl_lookup`). A redirect on a directory of any
+  layer but the lowest says where the layers BELOW that one hold it: an absolute path counts from their roots, one name takes the
+  place of the last one. So a layer in which directories were renamed, also one that Linux made, can be a lower layer of the next
+  overlay. On the way of an absolute path the directories passed count too: an opaque one or a whiteout ends the search below that
+  layer, a redirect of theirs changes the path for the layers below. The path has at most 4096 bytes: a longer one is ENAMETOOLONG
+  in a lookup and EXDEV in the rename that would make it. `redirect_dir=follow` (and the
   default) reads redirects but never creates one; with `off`/`nofollow` the lookup of a directory that has one is EPERM (Linux). An opaque
-  directory's redirect does not matter. Under `=m` the options travel in the appended `KOvlStage.redir` field (size-handshake safe: an old side never sees it; bit 3 = valid)
+  directory's redirect does not matter. The marks of a directory are read when it is looked up: one xattr read more for a directory
+  of a lower layer that is not the lowest. Under `=m` the options travel in the appended `KOvlStage.redir` field (size-handshake safe: an old side never sees it; bit 3 = valid)
   (layout in lib/kmod-fs/src/abi.rs; without it the module follows redirects and never creates them).
-* A redirect is a path from the lower roots or one name. With an empty component the lookup of the directory fails with EINVAL,
+* A redirect is a path from the lower roots or one name. With an empty component, or empty in a lower layer, the lookup of the directory fails with EINVAL,
   and with EACCES when the path comes to `.` or `..` (Linux too): on some file systems `..` is an entry like any other. With
   `userxattr` no redirect is followed or made (EPERM as with `nofollow`), and `redirect_dir=on|follow` is EINVAL there: every
   owner of an upper directory could write one.
 * `xino=on` is accepted (already effective: inode numbers carry the layer index when the layers are on different filesystems).
 * ovltest group `_D*_` (redirect off/on/follow/nofollow, bad redirects, `userxattr`, nested lower dir, move to another parent, re-rename keeps the original
-  path, rename back onto the whiteout, persistence across remount) plus the host test `redirect_dir_rename_of_lower_dir`.
+  path, rename back onto the whiteout, persistence across remount) plus the host tests `redirect_dir_rename_of_lower_dir` and `tests/redirects.rs` (redirects in lower
+  layers; in ovltest `_D*_lower_*`).
 

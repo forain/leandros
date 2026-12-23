@@ -235,8 +235,8 @@ fn exec_file_register(port: u32, file_id: u32, mnt: (u16, u32)) -> Option<usize>
         if !mmap_file_adopt(cap, port, file_id as u64) { MAP_HOLD_DROP.lock().push((port, file_id as u64)); }
         return Some(cap);
     }
-    if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
-        .and_then(|(sb, ino)| mmap_file_register(port, sb, ino, MapVia { mnt, port }))
+    if let Some(cap) = image_inode(port, file_id as u64)
+        .and_then(|(at, sb, ino)| mmap_file_register(at, sb, ino, MapVia { mnt, port }))
     {
         fscore::fast::close(port, file_id as u64);
         return Some(cap);
@@ -264,6 +264,38 @@ fn exec_file_register(port: u32, file_id: u32, mnt: (u16, u32)) -> Option<usize>
     let cap = mmap_file_register(port, sb, ino, MapVia { mnt, port })?;
     fscore::fast::close(port, file_id as u64);
     Some(cap)
+}
+
+/// The layer's file that a mapping of open file `file_id` maps when `port` is an overlay (Linux `ovl_mmap`): `(port, superblock,
+/// inode)`. None: the file itself is mapped. `shared`: stores through the mapping must reach the file, so without a layer's file
+/// that is an error.
+fn layer_file(port: u32, file_id: u64, shared: bool) -> Result<Option<(u32, fscore::SbId, u64)>, isize> {
+    use core::sync::atomic::Ordering::Relaxed;
+    match fscore::fast::real_target(port, file_id, shared) {
+        None => Ok(None),
+        // The target must be an inode of the superblock the port is bound to NOW (ports are rebound after an umount)
+        // and of a layer port pinned by THIS overlay mount; otherwise ENODEV, never a foreign inode.
+        Some(Ok(Some(fscore::stack::RealTarget::Ino { port: at, sb, ino }))) if fscore::fast::sb_of(at) == Some(sb) && ovl_layer_port_ok(port, at) => {
+            vfs::OVL_MAP_REDIRECT.fetch_add(1, Relaxed);
+            Ok(Some((at, sb, ino)))
+        }
+        // Only a shared mapping must not fall back (its stores would land on the overlay key); a read-only or
+        // private one maps the overlay file itself, as before the redirect existed.
+        Some(Ok(t)) => {
+            vfs::OVL_MAP_FALLBACK.fetch_add(1, Relaxed);
+            if shared && t.is_some() { Err(-19) } else { Ok(None) }
+        }
+        Some(Err(e)) => Err(e),
+    }
+}
+
+/// The inode that the pages of a program or its interpreter, open as `file_id`, are read and cached by. On an overlay it is the
+/// layer's: every container over the same image runs the same pages, as with the libraries it maps, and they are not cached twice.
+fn image_inode(port: u32, file_id: u64) -> Option<(u32, fscore::SbId, u64)> {
+    match layer_file(port, file_id, false) {
+        Ok(Some(t)) if fscore::fast::can_exec(t.0) && !fscore::fast::remote(t.0) => Some(t),
+        _ => fscore::fast::ino_of(port, file_id).map(|(sb, ino)| (port, sb, ino)),
+    }
 }
 
 /// Can the open file `file_id` back a demand-paged executable image? On a REMOTE mount (FUSE) not when it is a DIRECT_IO file,
@@ -3999,25 +4031,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
             // A stacking fs (overlay): map the REAL layer file (Linux `ovl_mmap`), so mapped stores reach the real fs's
             // write-back and every reader of that file. `shared` is MAP_SHARED on an O_RDWR fd, not `prot & PROT_WRITE`
             // (an mprotect upgrade must land on the real key too). An error is returned, never an eager copy.
-            let mut tgt: Option<(u32, fscore::SbId, u64)> = None;
-            match fscore::fast::real_target(port, file_id as u64, shared_cached) {
-                // The target must be an inode of the superblock the port is bound to NOW (ports are rebound after an umount)
-                // and of a layer port pinned by THIS overlay mount; otherwise ENODEV, never a foreign inode.
-                Some(Ok(Some(fscore::stack::RealTarget::Ino { port: rp, sb, ino }))) => {
-                    if fscore::fast::sb_of(rp) != Some(sb) || !ovl_layer_port_ok(port, rp) {
-                        vfs::OVL_MAP_FALLBACK.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                        // Only a shared mapping must not fall back (its stores would land on the overlay key); a read-only or
-                        // private one maps the overlay file itself, as before the redirect existed.
-                        if shared_cached { return -19; }
-                    } else {
-                        vfs::OVL_MAP_REDIRECT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                        tgt = Some((rp, sb, ino));
-                    }
-                }
-                Some(Ok(None)) => { vfs::OVL_MAP_FALLBACK.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
-                Some(Err(e)) => return e,
-                None => {}
-            }
+            let tgt = match layer_file(port, file_id as u64, shared_cached) { Ok(t) => t, Err(e) => return e };
             let mnt = match file.mnt().or_else(|| vfs::fd_mnt(pid, fd)) {
                 // A record without a mount of its own: the file system's first one, as `ofd::writer_on_first` takes it.
                 Some((u16::MAX, m)) if !vfs::alias::is_gen(m) && m != vfs::MNT_GONE.1 => (0, 0),
@@ -8219,10 +8233,10 @@ fn interp_lazy(p: &ExecProbe, kp: &KPath) -> Option<(usize, alloc::vec::Vec<u8>)
     let Some(vfs::VnodeKind::MountedFile { port, file_id }) = vfs::vfs_get_node_kind(p.key, p.fd) else { return None };
     if !exec_lazy_ok(port, file_id as u64) { return None; }
     let hdr = exec_header_held(p.key, p.fd, false, &p.buf)?;
-    let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
+    let (at, sb, ino) = image_inode(port, file_id as u64)?;
     let via = MapVia { mnt: exec_mnt(p.key, p.fd, kp), port };
     let stay = sched::ksync::must_finish();
-    let cap = mmap_file_register(port, sb, ino, via)?;
+    let cap = mmap_file_register(at, sb, ino, via)?;
     drop(exec_file_swap(Some(sched::TaskKept::new(|cap, _| exec_file_release(cap as usize), cap as u64, 0))));
     drop(stay);
     // A remote file's mappings need an open handle of their own.
@@ -13022,6 +13036,10 @@ fn ovl_layer_mnt(kp: &KPath) -> Result<OvlLayerMnt, isize> {
     Ok(OvlLayerMnt { id, rdonly: fs_ro || flags & vfs::mnt::MNT_RDONLY != 0 })
 }
 
+/// Is `word` on the kernel command line?
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
+fn ovl_knob(word: &str) -> bool { crate::boot_cmdline().is_some_and(|c| c.split_whitespace().any(|w| w == word)) }
+
 /// One overlay layer directory (`path`, relative to the caller's cwd or absolute, symlinks followed) as a stacking
 /// `Layer`. A mount served by fscore is used directly; any other mount (the legacy f2fs, the built-in tmpfs roots)
 /// goes through the generic `VfsFs` adapter over the VFS path operations, and so does every layer unless `direct`:
@@ -13048,7 +13066,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
         let Some(sv) = fscore::serve::get(port).filter(|s| direct && s.info.name != "overlay") else {
             // Not an fscore mount: the generic VFS-path adapter, with the same symlink following (`ovl.vfsfs=0` on the
             // kernel command line refuses it, as before lane ovl2).
-            if crate::boot_cmdline().map_or(false, |c| c.split_whitespace().any(|w| w == "ovl.vfsfs=0")) { return Err(-22); }
+            if ovl_knob("ovl.vfsfs=0") { return Err(-22); }
             let mut cur = bp.clone();
             loop {
                 let ino = ad.ino_of(&cur).map_err(|e| e.neg() as isize)?;
@@ -13274,6 +13292,7 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
     let want_ro = flags & 1 != 0;
     let ro = !has_upper || want_ro;
     let volatile_ = o.volatile_ && !ro;
+    let layer_read = ovl_knob("ovl.layer_read=1");
     let marked = if volatile_ { work.clone().map(|w| (w, cx)) } else { None };
     #[cfg(feature = "drv-overlay-fs")]
     let (ty, built) = {
@@ -13282,6 +13301,7 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
         fs.set_redirect(o.redirect_on, o.redirect_follow);
         fs.set_waits(alloc::sync::Arc::new(OvlWaits));
         fs.set_metacopy(o.metacopy);
+        fs.set_layer_read(layer_read);
         let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
         (ty, fs)
     };
@@ -13298,7 +13318,8 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
     let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
     #[cfg(feature = "mod-overlay-fs")]
     let token = ovl_stage_put(layers, work, has_upper, userxattr, want_ro, cx, 8 | (o.redirect_on as u32) | ((o.redirect_follow as u32) << 1),
-        (if volatile_ { kmod_fs::abi::OVL_F_VOLATILE } else { 0 }) | (if o.metacopy { kmod_fs::abi::OVL_F_METACOPY } else { 0 }));
+        (if volatile_ { kmod_fs::abi::OVL_F_VOLATILE } else { 0 }) | (if o.metacopy { kmod_fs::abi::OVL_F_METACOPY } else { 0 })
+            | (if layer_read { kmod_fs::abi::OVL_F_LAYER_READ } else { 0 }));
     #[cfg(feature = "mod-overlay-fs")]
     let make = |_port: u32| {
         let Some(fst) = ty.def().module.clone() else { return Err(-22) };

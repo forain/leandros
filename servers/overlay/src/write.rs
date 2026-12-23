@@ -159,7 +159,7 @@ impl OvlFs {
         for &(li, r) in stack {
             if li == 0 { continue; }
             match self.layers[li as usize].fs.lookup(r, name, &self.cx) {
-                Ok(e) => return Ok(!self.is_wh(li, self.dir_xwh(li, r), &e)),
+                Ok(e) => return Ok(!self.whited(li, r, &e)),
                 Err(e) if e == ENOENT => continue,
                 Err(e) => return Err(e),
             }
@@ -490,7 +490,7 @@ impl OvlFs {
         let fs = self.ufs();
         let upstate = fs.lookup(pup, name, &self.cx);
         let (mode, acls) = self.created(pup, &nn, mode)?;
-        let had_wh = matches!(&upstate, Ok(e) if self.is_wh(0, self.dir_xwh(0, pup), e));
+        let had_wh = matches!(&upstate, Ok(e) if self.whited(0, pup, e));
         let (is_dir, is_link) = (matches!(nn, NewNode::Dir), matches!(nn, NewNode::Symlink(_)));
         // In a setgid directory a new object takes the directory's group, a new directory the bit too (Linux
         // `inode_init_owner`): the upper file system sees only the workdir, which has none.
@@ -581,7 +581,7 @@ impl OvlFs {
         let lower = self.lower_has(&dstack, name)?;
         let fs = self.ufs();
         let up = fs.lookup(pup, name, &self.cx);
-        let upper_obj = matches!(&up, Ok(u) if !self.is_wh(0, self.dir_xwh(0, pup), u));
+        let upper_obj = matches!(&up, Ok(u) if !self.whited(0, pup, u));
         let _changing = self.changing(&dn);
         if upper_obj {
             if isdir {
@@ -673,7 +673,9 @@ impl OvlFs {
             let upper_only = { let st = sn.stack.lock(); st.copies.len() == 1 && st.copies[0].0 == 0 };
             if !upper_only {
                 if !self.redirect_on.load(Ordering::Relaxed) { return Err(EXDEV); }
-                redirect = Some(self.lower_path(se.ino.0)?);
+                let p = self.lower_path(se.ino.0)?;
+                if p.len() > crate::MAX_PATH { return Err(EXDEV); } // no lookup would follow it
+                redirect = Some(p);
             }
         }
         let spup = self.copy_up(od.0, Need::Meta)?;
@@ -689,7 +691,7 @@ impl OvlFs {
         let _changing = (self.changing(&odn), across.then(|| self.changing(&ndn)));
         // What a directory replaces: a whiteout (`Some(true)`: a device node, good at any place) or an empty directory.
         let over = match fs.lookup(dpup, nn, &self.cx) {
-            Ok(d) if self.is_wh(0, self.dir_xwh(0, dpup), &d) => isdir.then_some(crate::is_whiteout(&d.attr)),
+            Ok(d) if self.whited(0, dpup, &d) => isdir.then_some(crate::is_whiteout(&d.attr)),
             Ok(d) if d.attr.is_dir() => Some(false),
             _ => None,
         };
