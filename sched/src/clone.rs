@@ -199,6 +199,7 @@ fn join_fs_group(rq: &mut crate::runqueue::RunQueue, parent: u32, child: &mut ta
     child.cwd = p.cwd.clone();
     child.root = p.root.clone();
     child.umask = p.umask;
+    child.fs_at = p.fs_at;
 }
 
 /// [`fork_current`] with clone flags applied (see [`ForkOpts`]).
@@ -443,7 +444,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         let pipc = if opts.ipcns != 0 { opts.ipcns } else { pipc };
         let (caps, puser) = if opts.userns != 0 { (crate::caps::userns_root_caps(caps[3]), opts.userns) } else { (caps, puser) };
         let (heap_start, heap_end, pid, parent_tgid, pgid, sid, uid, gid, euid, egid, suid, sgid, cwd, tls_base,
-             nice, umask, root, signal_mask, groups, altstack, no_new_privs) = {
+             nice, (umask, fs_at), root, signal_mask, groups, altstack, no_new_privs) = {
             let rq = super::RUN_QUEUE.lock();
             if let Some(t) = rq.find_pid(parent_pid) {
                 let leader = rq.find_pid(t.tgid).unwrap_or(t);
@@ -454,7 +455,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
                     .unwrap_or((0, 0));
                 (hs, he, t.pid, t.tgid, t.pgid, t.sid,
                  t.uid, t.gid, t.euid, t.egid, t.suid, t.sgid, t.cwd.clone(), t.tls_base,
-                 t.priority, t.umask, t.root.clone(), t.signal_mask, (t.ngroups, t.groups),
+                 t.priority, (t.umask, t.fs_at), t.root.clone(), t.signal_mask, (t.ngroups, t.groups),
                  (t.altstack_sp, t.altstack_size, t.altstack_flags),
                  (t.no_new_privs, t.fsuid, t.fsgid, t.dumpable))
             } else {
@@ -552,6 +553,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         child.umask         = umask;
         // A chrooted parent's children stay in the jail.
         child.root          = root;
+        child.fs_at         = fs_at;
         // POSIX fork(2): the child inherits the calling *thread's* signal
         // mask and the process's signal dispositions; only the pending set
         // starts empty (which `Task::new_kernel` already guarantees).
@@ -834,7 +836,7 @@ pub fn clone_thread(
         let (pcg, pcgns) = super::RUN_QUEUE.lock().find_pid(parent_pid)
             .map(|t| (t.cgroup, t.cgns.id())).unwrap_or((0, 0));
         let (page_table, parent_tgid, pgid, sid, uid, gid, euid, egid, suid, sgid, heap_start, heap_end,
-             ctid_phys, ptid_phys, cwd, leader_as, nice, umask, root, signal_mask, groups,
+             ctid_phys, ptid_phys, cwd, leader_as, nice, (umask, fs_at), root, signal_mask, groups,
              no_new_privs) = {
             let rq = super::RUN_QUEUE.lock();
             match rq.find_pid(parent_pid) {
@@ -865,7 +867,7 @@ pub fn clone_thread(
                     // note at the assignment).
                     (t.page_table, t.tgid, t.pgid, t.sid,
                      t.uid, t.gid, t.euid, t.egid, t.suid, t.sgid, hs, he, cp, pp, t.cwd.clone(),
-                     leader.address_space.clone(), t.priority, t.umask, t.root.clone(),
+                     leader.address_space.clone(), t.priority, (t.umask, t.fs_at), t.root.clone(),
                      t.signal_mask, (t.ngroups, t.groups),
                      (t.no_new_privs, t.fsuid, t.fsgid, t.dumpable))
                 }
@@ -955,6 +957,7 @@ pub fn clone_thread(
         child.weight     = task::nice_to_weight(nice);
         child.umask      = umask;
         child.root       = root;
+        child.fs_at      = fs_at;
         // A new thread starts with its creator's signal mask (POSIX
         // pthread_create), and so does a vfork-style child (fork semantics).
         // Dispositions live on the thread-group leader, so a CLONE_THREAD

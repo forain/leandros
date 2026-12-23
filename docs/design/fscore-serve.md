@@ -43,13 +43,22 @@ implementing the fscore traits. The old path walker (`ops.rs::run`) stays select
 `fscore.fs=<list>` (FUSE on unless the list has `none` or `-fuse`; `fscore.fs=none` = legacy) and the
 mount option `fscore=0|1` per mount.
 
-* **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts) -> unique`, `wait(unique)`, `post` (no reply),
-  `init()`, `dead()`. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next
+* **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts, held, how) -> unique`, `wait(unique, how)`, `post` (no
+  reply), `init()`, `dead()`. The nodes a request names (`FuseFs::call`, `call2` for two) are not FORGOTten before the
+  answer is there, whatever `drop_caches`, `evict` or the table limit want meanwhile. That also holds when the caller
+  goes away on a signal or a deadline: a request the daemon has not read is taken back, for one it has read the transport
+  keeps the nodes and returns them with `FuseFs::answered` at the late answer or the end of the connection. After 1024
+  such requests of one user only SIGKILL and deadlines end that user's waits; after 2048 the user's new requests wait
+  before they are sent, except written pages, FLUSH and RELEASE. Other users do not notice. Request ids are even; the
+  INTERRUPT of a request has its id plus one, and the daemon may answer it (ENOSYS: send no more; EAGAIN: send it again).
+* **Writes to `/dev/fuse`** are one whole message each, else EINVAL (header length = byte count, a reply at most 1 MiB of
+  data, a notification 4 MiB); nothing is kept between writes. An answer nobody waits for is ENOENT; without
+  memory for an answer its caller gets ENOMEM. `writev` is gathered into one message. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next
   implementation. Every request carries the caller's uid/gid/pid (`Cx`; getattr/readdir/readlink/xattr, which have
   no `Cx` in the trait, use the calling task).
 * **INIT 7.40**: offered flags `ASYNC_READ ATOMIC_O_TRUNC EXPORT_SUPPORT BIG_WRITES AUTO_INVAL_DATA
   DO_READDIRPLUS READDIRPLUS_AUTO PARALLEL_DIROPS ABORT_ERROR MAX_PAGES SETXATTR_EXT`; only the intersection with
-  the reply is used (`InitInfo`). Server errors outside -1..-511 are EIO.
+  the reply is used (`InitInfo`). A server error outside -1..-511 is refused (EINVAL).
 * **Node table** (`FuseFs::st.nodes`): node id = `Ino`; per node `nlookup`, file type, generation. Every entry
   reply (LOOKUP, CREATE, MKDIR, MKNOD, SYMLINK, LINK, READDIRPLUS entries except `.`/`..`) is counted, also an
   entry whose attributes are invalid (given back at once with FORGET) and entries the caller's buffer could not take.
@@ -67,7 +76,9 @@ mount option `fscore=0|1` per mount.
   validated: `NOTIFY_INVAL_INODE`/`INVAL_ENTRY`/`DELETE` only for node ids the table knows, names checked, wire
   lengths bounded; they call `Serve::inval_inode`/`inval_entry` (targeted, `inval_seq` guards racing inserts).
   STORE/RETRIEVE/POLL stay for lane fuse2.
-* **Access**: without `allow_other` only the mounting uid AND gid may use the mount (root is no exception);
+* **Access**: without `allow_other` only the mounting uid AND gid may use the mount (root is no exception): the real,
+  effective and saved ids must all be the owner's (`serve::owner_ok`, Linux `fuse_permissible_uidgid`). Read, write, seek,
+  getdents, fsync, fallocate, poll and close work for whoever holds the descriptor (`proto::open_file_io`);
   without `default_permissions` the daemon decides access (`FsFeatures::NOPERM`: fscore skips mode-bit checks,
   `Serve::mayf`), with it fscore checks mode bits/sticky/ownership before the trait call.
 * **Generic additions in fscore** (opt-in, xfs unchanged): `SuperOps::trait_mutations` makes `Serve` route
@@ -92,7 +103,9 @@ mount option `fscore=0|1` per mount.
   least recently answered half is FORGOTten (no full `drop_caches` per lookup). Trailing slashes never reach the
   filesystem today (the VFS strips them in `servers/vfs`), so the fscore handling is untested end to end.
 * **Open limits**: stat reports the node id as `st_ino`; `ftruncate`/`fstat` do not pass the file handle to the
-  daemon. The data path is described in "FUSE data path" below; POLL, IOCTL and COPY_FILE_RANGE are still open.
+  daemon. The data path is described in "FUSE data path" below.
+* **`fuseblk`** (built-in FUSE only): the source is a block device and the mount claims it, EBUSY both ways against every
+  other mount of the device (`fuse_server::dev_mounted`). The daemon does the I/O through its own descriptor.
 * **Tests**: `/bin/fusetest` (runtests suite key `fuse`): hello daemon (8 original cases, allow_other off) and a
   counting/hostile daemon (`fuse2_*`: TTL 0 vs long, notify invalidation, negative TTL, READDIRPLUS, credentials per
   request, FORGET sum == lookups at umount via BATCH_FORGET, evil symlink/type/read/dirent/errno/attr/notify).
@@ -121,9 +134,18 @@ mount option `fscore=0|1` per mount.
   `WRITE` with `FUSE_WRITE_CACHE` using the credentials and handle of a writable open of the inode (`writer_of`).
   Write back happens on FLUSH/release (before the handle goes), `fsync`, `sync_fs`, SETATTR, `SEEK_DATA/HOLE`, direct
   write, fallocate, unmount, and the dirty throttle; then the kernel's mtime/ctime is pushed with SETATTR and the
-  overlay dropped. Writeback `WRITE`s carry a 30 s deadline (a dead connection fails them at once): the page is dropped
-  and the error is recorded in the inode's errseq (seen once per handle by fsync/flush), so a silent daemon cannot
-  wedge a flush for good. There is no background writeback thread yet (open edge), writers are throttled by `balance_dirty`.
+  overlay dropped. A writeback `WRITE` waits for its answer without a limit; only an error answer or the end of the
+  connection fails it. The page is clean then and the error is recorded in the inode's errseq (seen once per handle by
+  fsync/flush). Who waits: fsync, close, a throttled writer, plain umount. SIGKILL ends that wait after at most a second
+  without an answer: the WRITE stays in `Pc::late` until it is answered, pages that were not sent stay dirty, and the
+  closed handle stays in `Pc::closing` until the daemon has them all. Who does not wait: the kernel thread `fuse-flush`
+  (writes what stayed dirty for a 5 s round, at most `MAX_BACKGROUND` batches per connection at a time), sync(2) (so
+  also suspend and shutdown; it waits for room to send, at most a second without progress), msync(MS_ASYNC),
+  `drop_caches`, RELEASE. Memory reclaim never writes FUSE pages. `umount -f` aborts the connection and loses what was not
+  written, but a mount in use stays (EBUSY) as with a plain umount;
+  `umount -l` takes the mount out of the tree, open files and mappings go on working, and when the last one is gone a thread
+  writes the rest, waits for the daemon or its end, and ends the connection. READs and WRITEs of a range wait
+  for a `late` WRITE of it. Writers are throttled by `balance_dirty`.
   Kill-priv (set-id bits) is done by `Serve::kill_priv` at write time, before the data is cached, so no
   `HANDLE_KILLPRIV` negotiation is needed.
 * **Notify**: `INVAL_INODE` with `off < 0` = attributes only, `len 0` = to EOF; pages are dropped only when none are
@@ -138,16 +160,18 @@ mount option `fscore=0|1` per mount.
 * **SEEK_DATA / SEEK_HOLE**: `VFS_LSEEK` whence 3/4 -> `FileOps::seek_data_hole(ino, fh, off, whence, size, cx)`;
   FUSE sends `FUSE_LSEEK` (ENOSYS remembered, then the generic whole-file-is-data answer), the reply is checked to lie
   inside `[off, size]`.
-* **fallocate**: `FUSE_FALLOCATE` with the handle; hole modes drop the cache once they reach it. The VFS
-  (`handle_fallocate`, lane fsrange's file) still refuses everything but mode 0/KEEP_SIZE on mounted files.
+* **fallocate**: `FUSE_FALLOCATE` with the handle, for modes made of KEEP_SIZE, PUNCH_HOLE and ZERO_RANGE; the others are
+  EOPNOTSUPP without asking the daemon (Linux). After a punch or zero range the whole pages inside go from the cache, dirty
+  or not (Linux `truncate_pagecache_range`), so a store through a mapping during the call cannot write the old page back
+  into the hole; edge pages stay and only their part of the hole is zeroed.
 * **mmap / exec**: file mappings are demand-paged page-cache frames with a per-mapping open handle (lane fusemmap, see
   fscore-filemap.md "FUSE shared mappings"): stores through `MAP_SHARED` are seen by other mappers and read(2) and reach the
   daemon on msync / close / the 5 s flusher / umount. `MAP_SHARED` + `PROT_WRITE` needs an O_RDWR descriptor (EACCES
   otherwise); DIRECT_IO files are ENODEV shared. An executable image is still read eagerly (`can_exec` false); exec needs an x
   bit and respects `MS_NOEXEC` (host namespace FUSE mounts record it: `vfs::set_mount_noexec`).
-* **Open (not done in this lane)**: POLL (+ `NOTIFY_POLL`), restricted IOCTL and COPY_FILE_RANGE need VFS/kernel routing
-  for mounted files (`handle_ioctl` answers ENOTTY, `copy_file_range` is `sendfile` on the descriptors' own offsets, poll
-  treats mounted files as always ready); `STORE` does not extend the size.
+* **POLL, IOCTL, COPY_FILE_RANGE**: `FUSE_POLL` carries the events the caller waits for plus POLLERR and POLLHUP, and asks
+  for `NOTIFY_POLL`. An ioctl is restricted (sizes from the command number); `FUSE_IOCTL_RETRY` in its answer is EIO, as on
+  Linux, where only CUSE devices have unrestricted ones. ENOSYS to these, FALLOCATE and RENAME2 is remembered.
 * **Tests** (`/bin/fusetest` phase 4, key `fuse`): counting daemon, mount A (write-through) and mount B (WRITEBACK_CACHE,
   noexec): `fuse4_mmap_read`, `_exec`, `_exec_without_x_bit`, `_noexec_mount`, `_mmap_shared_write_on_rdonly_fd_eacces`,
   `_readahead_few_reads`, `_cached_reread_no_reads`, keep_cache / no_keep_cache / direct_io, `_write_through_immediate`,

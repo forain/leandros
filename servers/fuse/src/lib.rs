@@ -30,6 +30,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use ipc::{port, Message};
 use proto::*;
 use spin::Mutex;
+use transport::{Fail, Wait};
 
 pub(crate) const ENOTCONN: i32 = -107;
 
@@ -45,10 +46,22 @@ pub(crate) struct OFile {
     pub path: Vec<u8>,
 }
 
+/// A request without its answer. `held`: nodes (0: none) that stay held for a `Left` one until the answer is there.
+/// `uid`: whose limit of `Left` requests it counts for, if anybody's.
+pub(crate) struct Req { pub unique: u64, pub op: u32, pub who: Who, pub held: [u64; 2], pub uid: Option<u32> }
+/// Who takes the answer: the caller that waits, nobody (it did not want one), or nobody any more.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Who { Caller, Nobody, Left }
+
 #[cfg_attr(not(feature = "kernel"), allow(dead_code))] // some fields are only read by the built-in server (ops.rs)
 pub(crate) struct Conn {
     pub open_id: u32,
     pub mounted: bool,
+    /// Registered with the VFS: an umount finds the mount from here on.
+    pub live: bool,
+    /// The block device a `fuseblk` mount claims.
+    #[cfg(feature = "kernel")]
+    pub dev: Option<usize>,
     pub port: u32,
     pub prefix: &'static str,
     pub dead: bool,
@@ -56,18 +69,24 @@ pub(crate) struct Conn {
     pub gid: u32,
     pub allow_other: bool,
     pub rdonly: bool,
+    /// Even: an INTERRUPT has the id of its request, plus one.
     pub next_unique: u64,
+    /// The daemon answered an INTERRUPT with ENOSYS: it gets no more.
+    pub no_interrupt: bool,
     pub pending: VecDeque<Vec<u8>>,
-    /// (unique, opcode, someone waits for the reply)
-    pub inflight: Vec<(u64, u32, bool)>,
+    pub inflight: Vec<Req>,
+    /// How many of `inflight` are `Who::Left`.
+    pub nleft: usize,
     pub replies: Vec<(u64, i32, Vec<u8>)>,
-    pub wbuf: Vec<u8>,
     pub init_done: bool,
     pub max_write: u32,
     pub files: Vec<Option<OFile>>,
     pub seq: u64,
     /// Replies taken from the daemon so far (a stalled-writeback latch clears when this moves).
     pub nreplies: u64,
+    /// `nreplies` when the write-back of an ending process gave up waiting (`u64::MAX`: never): until the daemon answers
+    /// something again, others that end do not wait at all.
+    pub stalled: u64,
     pub init: transport::InitInfo,
     pub default_perms: bool,
     /// Requests go through `fscore::serve` over a `FuseFs` (else the legacy path walker in ops.rs).
@@ -203,7 +222,7 @@ fn build(op: u32, unique: u64, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Vec<u8> 
     v
 }
 
-/// Queue a request that gets no reply (FORGET, INTERRUPT).
+/// Queue a request that gets no reply (FORGET).
 #[cfg(feature = "kernel")]
 pub(crate) fn post(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) { post_g(ci, None, op, nodeid, c, parts) }
 
@@ -218,7 +237,7 @@ pub(crate) fn post_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
         let mut g = CONNS.lock();
         let Some(cn) = conn_g(&mut g, ci, gen) else { return };
         if cn.dead { return; }
-        let u = cn.next_unique; cn.next_unique += 1;
+        let u = cn.next_unique; cn.next_unique += 2;
         cn.pending.push_back(build(op, u, nodeid, c, parts));
         cn.seq += 1;
     }
@@ -230,52 +249,104 @@ pub(crate) fn post_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
 pub const POLL_CLASS: u32 = 31;
 
 #[cfg(feature = "kernel")]
-pub(crate) fn push(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<u64, i32> { push_g(ci, None, op, nodeid, c, parts) }
+pub(crate) fn push(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], how: &Wait) -> Result<u64, i32> { push_g(ci, None, op, nodeid, c, parts, [0; 2], how) }
 
-pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<u64, i32> {
-    let unique;
-    {
-        let mut g = CONNS.lock();
-        let cn = conn_g(&mut g, ci, gen).ok_or(ENOTCONN)?;
-        if cn.dead { return Err(ENOTCONN); }
-        unique = cn.next_unique; cn.next_unique += 1;
-        cn.inflight.push((unique, op, true));
-        cn.pending.push_back(build(op, unique, nodeid, c, parts));
-        cn.seq += 1;
-    }
+pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], held: [u64; 2], how: &Wait) -> Result<u64, i32> {
+    // What must reach the daemon never waits here: written pages and the last requests of a handle.
+    let must = how.nosig || how.keep || how.nowait;
+    let unique = loop {
+        {
+            let mut g = CONNS.lock();
+            let cn = conn_g(&mut g, ci, gen).ok_or(ENOTCONN)?;
+            if cn.dead { return Err(ENOTCONN); }
+            if must || cn.left_of(c.uid) < 2 * MAX_LEFT {
+                let u = cn.next_unique; cn.next_unique += 2;
+                // Written pages may go out for somebody else than the writer.
+                let uid = if how.nosig || how.nowait { None } else { Some(c.uid) };
+                let who = if how.nowait { cn.nleft += 1; Who::Left } else { Who::Caller };
+                cn.inflight.push(Req { unique: u, op, who, held, uid });
+                cn.pending.push_back(build(op, u, nodeid, c, parts));
+                cn.seq += 1;
+                break u;
+            }
+        }
+        if kenv::has_signal() { return Err(-4); }
+        kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
+        kenv::poll_commit();
+    };
     // FUSE's own traffic wakes the daemon and the waiters (broadcast-mask sleepers), not the pollers of FUSE files: each of
     // those wakes would make a poller send FUSE_POLL again (a spin). Those are woken by NOTIFY_POLL and by connection death.
     kenv::wake_class(POLL_CLASS, 1);
     Ok(unique)
 }
 
-/// Park until the daemon answers `unique`. `Ok(body)` or `Err(-errno)`.
-#[cfg(feature = "kernel")]
-pub(crate) fn wait(ci: usize, unique: u64, c: &Cr) -> Result<Vec<u8>, i32> { wait_g(ci, None, unique, c) }
+/// Requests the daemon has taken whose caller went away, for one user of a connection. With this many only SIGKILL
+/// still ends a wait of that user (on Linux nothing at all does once the daemon has the request, so a task never has
+/// more than one). With twice as many their new requests wait, until a signal, for the daemon to answer some: it cannot make
+/// the kernel keep more and more of them, and nobody else notices.
+const MAX_LEFT: usize = 1024;
 
-pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &Cr) -> Result<Vec<u8>, i32> { wait_dl(ci, gen, unique, c, 0, false) }
+impl Conn {
+    /// How many requests user `uid` left behind; 0 while all users together are below the limit.
+    fn left_of(&self, uid: u32) -> usize {
+        if self.nleft < MAX_LEFT { return 0; }
+        self.inflight.iter().filter(|e| e.who == Who::Left && e.uid == Some(uid)).count()
+    }
 
-/// `wait_g` with a deadline (monotonic ns; 0 = none): the request is interrupted and `-ETIMEDOUT` returned.
-/// `nosig`: a pending signal does not interrupt the wait (writeback WRITEs: an interrupted flush would lose data).
-pub(crate) fn wait_dl(ci: usize, gen: Option<u32>, unique: u64, c: &Cr, deadline: u64, nosig: bool) -> Result<Vec<u8>, i32> {
+    /// Tell the daemon that nobody waits for the answer to `unique` any more.
+    fn interrupt(&mut self, unique: u64) {
+        if self.no_interrupt { return; }
+        self.pending.push_back(build(INTERRUPT, unique | 1, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[&unique.to_le_bytes()]));
+        self.seq += 1;
+    }
+}
+/// How long the write-back of a process that ends still waits for one answer, as long as the daemon answers anything at all.
+const EXIT_GRACE_NS: u64 = 1_000_000_000;
+
+/// Wait for the answer to `unique` as `how` says. After a signal a request the daemon has not read yet is
+/// taken back; one it has read stays noted as `Left` until its answer comes.
+pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &Cr, how: &Wait) -> Result<Vec<u8>, Fail> {
+    // Too many were given up already: only SIGKILL counts.
+    let mut full = false;
+    let start = kenv::monotonic_ns();
     loop {
-        if let Some(r) = take_reply(ci, gen, unique) { return r; }
-        let late = deadline != 0 && kenv::monotonic_ns() >= deadline;
-        if late || (!nosig && kenv::has_signal()) {
-            {
+        if let Some(r) = take_reply(ci, gen, unique) { return r.map_err(Fail::from); }
+        // Written pages: no signal, only the end of the process, and that after a moment. The answer is awaited by others.
+        let end = if how.nosig {
+            kenv::store().fatal() && {
                 let mut g = CONNS.lock();
-                if let Some(cn) = conn_g(&mut g, ci, gen) {
-                    if let Some(i) = cn.inflight.iter().position(|e| e.0 == unique) { cn.inflight[i].2 = false; }
-                    cn.replies.retain(|r| r.0 != unique);
-                }
+                conn_g(&mut g, ci, gen).map_or(true, |cn| {
+                    if kenv::monotonic_ns() - start >= EXIT_GRACE_NS { cn.stalled = cn.nreplies; }
+                    cn.stalled == cn.nreplies
+                })
             }
-            post_g(ci, gen, INTERRUPT, 0, c, &[&unique.to_le_bytes()]);
-            return Err(if late { -110 } else { -4 });
+        } else if full { kenv::store().fatal() } else { kenv::has_signal() };
+        if end {
+            let err = -4;
+            // The request leaves the queue here and is freed after the lock.
+            let mut _unread = None;
+            let (left, read) = {
+                let mut g = CONNS.lock();
+                let Some(cn) = conn_g(&mut g, ci, gen) else { return Err(Fail::from(ENOTCONN)) };
+                // Answered, or the connection died, since the look above.
+                if cn.dead || cn.replies.iter().any(|r| r.0 == unique) { continue; }
+                let Some(i) = cn.inflight.iter().position(|e| e.unique == unique) else { return Err(Fail::from(err)) };
+                let at = cn.pending.iter().position(|r| u64_at(r, 8) == unique);
+                match at {
+                    Some(k) if !how.keep => { _unread = cn.pending.remove(k); cn.inflight.remove(i); (false, false) }
+                    _ if !how.nosig && !full && cn.left_of(c.uid) >= MAX_LEFT => { full = true; continue; }
+                    _ => {
+                        cn.inflight[i].who = Who::Left; cn.nleft += 1;
+                        if at.is_none() && !how.nosig { cn.interrupt(unique); }
+                        (true, at.is_none())
+                    }
+                }
+            };
+            if read { kenv::wake_class(POLL_CLASS, 1); }
+            return Err(Fail { err, left });
         }
-        let mut until = kenv::monotonic_ns() + 2_000_000;
-        if deadline != 0 { until = until.min(deadline); }
-        kenv::poll_prepare_until(until);
-        if let Some(r) = take_reply(ci, gen, unique) { kenv::poll_cancel(); return r; }
+        kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
+        if let Some(r) = take_reply(ci, gen, unique) { kenv::poll_cancel(); return r.map_err(Fail::from); }
         kenv::poll_commit();
     }
 }
@@ -295,8 +366,10 @@ pub(crate) fn notify_reply_g(ci: usize, gen: Option<u32>, unique: u64, nodeid: u
 /// Send a request and park until the daemon answers. `Ok(body)` or `Err(-errno)`.
 #[cfg(feature = "kernel")]
 pub(crate) fn call(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<Vec<u8>, i32> {
-    let u = push(ci, op, nodeid, c, parts)?;
-    wait(ci, u, c)
+    // The last requests of a handle reach the daemon also when the caller is being killed.
+    let how = Wait { keep: matches!(op, FLUSH | RELEASE | RELEASEDIR), ..Wait::default() };
+    let u = push(ci, op, nodeid, c, parts, &how)?;
+    wait_g(ci, None, u, c, &how).map_err(|f| f.err)
 }
 
 fn take_reply(ci: usize, gen: Option<u32>, unique: u64) -> Option<Result<Vec<u8>, i32>> {
@@ -304,11 +377,11 @@ fn take_reply(ci: usize, gen: Option<u32>, unique: u64) -> Option<Result<Vec<u8>
     let Some(cn) = conn_g(&mut g, ci, gen) else { return Some(Err(ENOTCONN)) };
     if let Some(i) = cn.replies.iter().position(|r| r.0 == unique) {
         let (_, e, d) = cn.replies.remove(i);
-        cn.inflight.retain(|x| x.0 != unique);
+        cn.inflight.retain(|x| x.unique != unique);
         return Some(if e < 0 { Err(e) } else { Ok(d) });
     }
     if cn.dead {
-        cn.inflight.retain(|x| x.0 != unique);
+        cn.inflight.retain(|x| x.unique != unique);
         return Some(Err(ENOTCONN));
     }
     None
@@ -324,13 +397,14 @@ pub fn dev_open(open_id: u32) {
     let mut g = CONNS.lock();
     if conn_by_open(&g, open_id).is_some() { return; }
     let cn = Conn {
-        open_id, mounted: false, port: 0, prefix: "", dead: false, uid: 0, gid: 0,
-        allow_other: false, rdonly: false, next_unique: 1, pending: VecDeque::new(),
-        inflight: Vec::new(), replies: Vec::new(), wbuf: Vec::new(), init_done: false,
-        max_write: 4096, files: Vec::new(), seq: 0, nreplies: 0,
+        open_id, mounted: false, live: false, port: 0, prefix: "", dead: false, uid: 0, gid: 0,
+        allow_other: false, rdonly: false, next_unique: 2, no_interrupt: false, pending: VecDeque::new(),
+        inflight: Vec::new(), nleft: 0, replies: Vec::new(), init_done: false,
+        max_write: 4096, files: Vec::new(), seq: 0, nreplies: 0, stalled: u64::MAX,
         init: transport::InitInfo::default(), default_perms: false,
         #[cfg(feature = "kernel")] serve: None,
         fsx: None,
+        #[cfg(feature = "kernel")] dev: None,
     };
     match g.iter().position(|c| c.is_none()) {
         Some(i) => g[i] = Some(cn),
@@ -355,33 +429,66 @@ pub fn dev_read(open_id: u32, buf: *mut u8, count: usize) -> i64 {
     req.len() as i64
 }
 
-/// write(2) on the device: replies and notifications from the daemon.
+/// The largest answer to a request: the data of the largest READ. A notification (STORE) may be larger, up to `MAX_NOTE`.
+const MAX_REPLY: usize = OUT_HDR + (1 << 20);
+const MAX_NOTE: usize = 4 << 20;
+
+/// write(2) on the device: exactly one reply or notification of the daemon, whole. Anything else is EINVAL, as on Linux:
+/// nothing is kept for a later write. ENOENT: nobody asked, or the answer is there already. Without memory for the answer the
+/// request ends with ENOMEM, for the caller too: the daemon will not send it again.
 pub fn dev_write(open_id: u32, buf: *const u8, count: usize) -> i64 {
-    if count > (4 << 20) { return -22; }
-    let mut data = alloc::vec![0u8; count];
-    let left = unsafe { kenv::copy_raw(data.as_mut_ptr(), buf, count) };
-    if left != 0 { return -14; }
+    if count < OUT_HDR || count > MAX_NOTE { return -22; }
+    let mut h = [0u8; OUT_HDR];
+    if unsafe { kenv::copy_raw(h.as_mut_ptr(), buf, OUT_HDR) } != 0 { return -14; }
+    let (code, unique) = (u32_at(&h, 4) as i32, u64_at(&h, 8));
+    if u32_at(&h, 0) as usize != count || unique != 0 && count > MAX_REPLY { return -22; }
+    // A server error is -1..-511.
+    if unique != 0 && (code > 0 || code <= -512) { return -22; }
+    let n = count - OUT_HDR;
+    if unique & 1 != 0 { return interrupt_reply(open_id, unique & !1, code, n).map_or_else(|e| e, |_| count as i64); }
+    let mut body: Vec<u8> = Vec::new();
+    let nomem = body.try_reserve_exact(n).is_err();
+    if nomem && unique == 0 { return -12; }
+    let (code, n) = if nomem { (-12, 0) } else { (code, n) };
+    body.resize(n, 0);
+    if n != 0 && unsafe { kenv::copy_raw(body.as_mut_ptr(), buf.wrapping_add(OUT_HDR), n) } != 0 { return -14; }
     let mut g = CONNS.lock();
     let Some(ci) = conn_by_open(&g, open_id) else { return -19 };
     let cn = conn_mut(&mut g, ci).unwrap();
     if cn.dead { return -19; }
-    cn.wbuf.extend_from_slice(&data);
-    let mut woke = false;
-    let mut notes: Vec<(i32, Vec<u8>)> = Vec::new();
-    loop {
-        if cn.wbuf.len() < OUT_HDR { break; }
-        let len = u32_at(&cn.wbuf, 0) as usize;
-        if len < OUT_HDR { cn.wbuf.clear(); return -22; }
-        if cn.wbuf.len() < len { break; }
-        let m: Vec<u8> = cn.wbuf.drain(..len).collect();
-        if u64_at(&m, 8) == 0 { notes.push((u32_at(&m, 4) as i32, m[OUT_HDR..].to_vec())); continue; }
-        woke |= process_reply(cn, &m);
-    }
     let fsx = cn.fsx.clone();
+    if unique == 0 {
+        drop(g);
+        if let Some(f) = fsx { f.notify(code, &body); }
+        return count as i64;
+    }
+    let got = process_reply(cn, unique, code, body);
     drop(g);
-    if let Some(f) = fsx { for (code, body) in &notes { f.notify(*code, body); } }
-    if woke { kenv::wake_class(POLL_CLASS, 1); }
-    count as i64
+    match got {
+        Got::Wake => kenv::wake_class(POLL_CLASS, 1),
+        Got::Left(nodes, res) => if let Some(f) = fsx { f.answered(nodes, unique, res) },
+        Got::Nothing => {}
+        Got::Unknown => return -2,
+    }
+    if nomem { -12 } else { count as i64 }
+}
+
+/// The daemon answers the INTERRUPT of `unique`: ENOSYS, it does not know them; EAGAIN, not yet, ask again. Anything else
+/// changes nothing. ENOENT: the request itself was answered meanwhile.
+fn interrupt_reply(open_id: u32, unique: u64, err: i32, body: usize) -> Result<(), i64> {
+    {
+        let mut g = CONNS.lock();
+        let cn = conn_by_open(&g, open_id).and_then(|ci| conn_mut(&mut g, ci)).filter(|c| !c.dead).ok_or(-19)?;
+        if !cn.inflight.iter().any(|e| e.unique == unique) { return Err(-2); }
+        if body != 0 { return Err(-22); }
+        match err {
+            -38 => { cn.no_interrupt = true; return Ok(()); }
+            -11 => cn.interrupt(unique),
+            _ => return Ok(()),
+        }
+    }
+    kenv::wake_class(POLL_CLASS, 1);
+    Ok(())
 }
 
 /// poll(2): `(events, change counter)`.
@@ -415,47 +522,81 @@ fn dev_handle(msg: &Message, _caller: u32, _port: u32) -> Message {
     }
 }
 
-/// Handle one reply message; true when a waiter should be woken.
-fn process_reply(cn: &mut Conn, m: &[u8]) -> bool {
-    let mut err = u32_at(m, 4) as i32;
-    // A server error is -1..-511; anything else is a protocol violation, answered as EIO.
-    if err > 0 || err <= -512 { err = -5; }
-    let unique = u64_at(m, 8);
-    if unique == 0 { return false; }
-    let Some(i) = cn.inflight.iter().position(|e| e.0 == unique) else { return false };
-    let (_, op, waited) = cn.inflight[i];
-    if op == INIT {
+/// What a reply was.
+enum Got {
+    /// Its caller waits.
+    Wake,
+    /// Its caller went away on a signal or never waited: the nodes that were held for it, and the error or the first word of
+    /// the answer (a WRITE: how much was written).
+    Left([u64; 2], Result<u32, i32>),
+    Nothing,
+    /// There is no such request, or not any more.
+    Unknown,
+}
+
+/// Handle one reply: `err` and `body` answer request `unique`.
+fn process_reply(cn: &mut Conn, unique: u64, err: i32, body: Vec<u8>) -> Got {
+    let Some(i) = cn.inflight.iter().position(|e| e.unique == unique) else { return Got::Unknown };
+    if cn.inflight[i].op == INIT {
         cn.inflight.remove(i);
-        if err != 0 || u32_at(m, 16) != 7 { cn.dead = true; return true; }
-        let body = &m[OUT_HDR..];
-        let minor = u32_at(body, 4);
-        let flags = if body.len() >= 16 { u32_at(body, 12) & WANT_FLAGS } else { 0 };
-        let flags2 = if flags & F_INIT_EXT != 0 && body.len() >= 36 { u32_at(body, 32) & WANT_FLAGS2 } else { 0 };
-        let mw = if body.len() >= 24 { u32_at(body, 20) } else { 0 };
+        if err != 0 || u32_at(&body, 0) != 7 { cn.dead = true; return Got::Wake; }
+        let minor = u32_at(&body, 4);
+        let flags = if body.len() >= 16 { u32_at(&body, 12) & WANT_FLAGS } else { 0 };
+        let flags2 = if flags & F_INIT_EXT != 0 && body.len() >= 36 { u32_at(&body, 32) & WANT_FLAGS2 } else { 0 };
+        let mw = if body.len() >= 24 { u32_at(&body, 20) } else { 0 };
         let mp = if body.len() >= 30 && flags & F_MAX_PAGES != 0 { u16::from_le_bytes([body[28], body[29]]) as u32 } else { 0 };
         let cap = if mp >= 256 { 1u32 << 20 } else { 1 << 17 };
         cn.max_write = if mw == 0 { 4096 } else { mw.min(cap) };
         cn.init = transport::InitInfo { done: true, minor, flags, flags2, max_write: cn.max_write, max_pages: mp,
-                                        time_gran: if body.len() >= 28 { u32_at(body, 24) } else { 0 } };
+                                        time_gran: if body.len() >= 28 { u32_at(&body, 24) } else { 0 } };
         cn.init_done = true;
-        return true;
+        return Got::Wake;
     }
-    if !waited { cn.inflight.remove(i); return false; }
+    match cn.inflight[i].who {
+        Who::Nobody => { cn.inflight.remove(i); return Got::Nothing; }
+        Who::Left => {
+            cn.nleft -= 1;
+            cn.nreplies += 1;
+            let res = if err < 0 { Err(err) } else { Ok(if body.len() >= 4 { u32_at(&body, 0) } else { 0 }) };
+            return Got::Left(cn.inflight.remove(i).held, res);
+        }
+        Who::Caller => {}
+    }
+    // A second answer before the caller took the first one.
+    if cn.replies.iter().any(|r| r.0 == unique) { return Got::Unknown; }
     cn.nreplies += 1;
-    cn.replies.push((unique, err, m[OUT_HDR..].to_vec()));
-    true
+    cn.replies.push((unique, err, body));
+    Got::Wake
 }
 
 /// Abort the connection of device open `open_id` (daemon closed or died).
 fn abort(open_id: u32) {
-    let mut g = CONNS.lock();
+    let g = CONNS.lock();
     let Some(ci) = conn_by_open(&g, open_id) else { return };
-    let cn = conn_mut(&mut g, ci).unwrap();
+    drop(g);
+    abort_g(ci, open_id);
+}
+
+/// [`abort`] of the connection `ci` (generation `open_id`), whose daemon may be alive: it reads ENODEV from now on.
+pub(crate) fn abort_g(ci: usize, open_id: u32) {
+    let mut g = CONNS.lock();
+    let Some(cn) = conn_g(&mut g, ci, Some(open_id)) else { return };
     cn.dead = true;
-    cn.pending.clear();
+    let _unread = core::mem::take(&mut cn.pending);
+    // Nothing is answered any more; callers that still wait see `dead`.
+    let reqs = core::mem::take(&mut cn.inflight);
+    let fsx = cn.fsx.clone();
     if !cn.mounted { g[ci] = None; }
     drop(g);
+    if let Some(f) = fsx { for r in reqs.iter().filter(|r| r.who == Who::Left) { f.answered(r.held, r.unique, Err(ENOTCONN)); } }
     kenv::wake_poll();
+}
+
+/// umount(2) with MNT_FORCE of the FUSE mount on `port`, before it is known whether it is busy (Linux `fuse_umount_begin`).
+#[cfg(feature = "kernel")]
+pub fn umount_begin(port: u32) {
+    let c = CONNS.lock().iter().enumerate().find_map(|(i, c)| c.as_ref().filter(|c| c.live && c.port == port).map(|c| (i, c.open_id)));
+    if let Some((ci, id)) = c { abort_g(ci, id); }
 }
 
 // ── Mount ────────────────────────────────────────────────────────────────────
@@ -499,30 +640,35 @@ fn attach(open_id: u32, prefix: &'static str, port: u32, o: &MountOpts, rdonly: 
     init.extend_from_slice(&WANT_FLAGS.to_le_bytes());
     init.extend_from_slice(&WANT_FLAGS2.to_le_bytes());
     init.extend_from_slice(&[0u8; 44]);
-    let u = cn.next_unique; cn.next_unique += 1;
-    cn.inflight.push((u, INIT, false));
+    let u = cn.next_unique; cn.next_unique += 2;
+    cn.inflight.push(Req { unique: u, op: INIT, who: Who::Nobody, held: [0; 2], uid: None });
     cn.pending.push_back(build(INIT, u, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[&init]));
     cn.seq += 1;
     cn.default_perms = o.default_permissions;
     Ok(ci)
 }
 
-/// Queue DESTROY and give the daemon a bounded time to take it: a daemon that does not answer must not wedge umount.
+/// Queue DESTROY and give the daemon a bounded time to take it: a daemon that does not answer must not wedge umount. The
+/// daemon of a `fuseblk` mount writes its device then: umount waits for the answer, as on Linux, or for SIGKILL.
 fn send_destroy_wait(ci: usize, open_id: Option<u32>) {
     let c = Cr { uid: 0, gid: 0, pid: 0 };
+    #[cfg(feature = "kernel")]
+    let blk = conn_g(&mut CONNS.lock(), ci, open_id).map_or(false, |cn| cn.dev.is_some());
+    #[cfg(not(feature = "kernel"))]
+    let blk = false;
     {
         let mut g = CONNS.lock();
         let Some(cn) = conn_g(&mut g, ci, open_id) else { return };
-        let u = cn.next_unique; cn.next_unique += 1;
-        cn.inflight.push((u, DESTROY, false));
+        let u = cn.next_unique; cn.next_unique += 2;
+        cn.inflight.push(Req { unique: u, op: DESTROY, who: Who::Nobody, held: [0; 2], uid: None });
         cn.pending.push_back(build(DESTROY, u, 0, &c, &[]));
         cn.seq += 1;
     }
     kenv::wake_poll();
     let end = kenv::monotonic_ns() + 300_000_000;
     loop {
-        let done = { let mut g = CONNS.lock(); match conn_g(&mut g, ci, open_id) { Some(cn) => cn.dead || cn.pending.is_empty() && cn.inflight.is_empty(), None => true } };
-        if done || kenv::monotonic_ns() > end { break; }
+        let done = { let mut g = CONNS.lock(); match conn_g(&mut g, ci, open_id) { Some(cn) => cn.dead || if blk { !cn.inflight.iter().any(|e| e.op == DESTROY) } else { cn.pending.is_empty() && cn.inflight.is_empty() }, None => true } };
+        if done || if blk { kenv::store().fatal() } else { kenv::monotonic_ns() > end } { break; }
         kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
         kenv::poll_commit();
     }
@@ -548,7 +694,7 @@ pub(crate) fn conn_destroy(ci: usize, open_id: u32) {
 pub fn mod_mount(open_id: u32, o: &MountOpts, rdonly: bool) -> Result<Arc<fs::FuseFs>, i32> {
     let ci = attach(open_id, "", 0, o, rdonly)?;
     let cfg = fs::FuseCfg {
-        default_perms: o.default_permissions, rdonly, readdirplus: true,
+        default_perms: o.default_permissions, readdirplus: true,
         owner: if o.allow_other { None } else { Some((o.user_id, o.group_id)) },
     };
     let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
@@ -561,58 +707,144 @@ pub fn mod_mount(open_id: u32, o: &MountOpts, rdonly: bool) -> Result<Arc<fs::Fu
 #[cfg(feature = "module")]
 pub fn mod_reset() { let mut g = CONNS.lock(); g.clear(); g.shrink_to_fit(); }
 
-/// Attach the daemon's device open `open_id` to a new mount at `prefix`.
+/// Does a `fuseblk` mount claim block device `dev`?
+#[cfg(feature = "kernel")]
+pub fn dev_mounted(dev: usize) -> bool { CONNS.lock().iter().flatten().any(|c| c.dev == Some(dev)) }
+
+/// Attach the daemon's device open `open_id` to a new mount at `prefix`. `dev`: the block device it claims (`fuseblk`;
+/// EBUSY when another FUSE mount has it).
 #[cfg(feature = "kernel")]
 pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &'static str,
-             o: &MountOpts, rdonly: bool) -> isize {
+             o: &MountOpts, rdonly: bool, dev: Option<usize>) -> isize {
+    let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => return e as isize };
     let Some(p) = port::create(0) else { return -12 };
-    let ci = match attach(open_id, prefix, p, o, rdonly) { Ok(ci) => ci, Err(e) => { port::close(p); return e as isize; } };
+    if dev.is_some() {
+        let mut g = CONNS.lock();
+        let busy = g.iter().flatten().any(|c| c.dev == dev);
+        match conn_by_open(&g, open_id).and_then(|i| conn_mut(&mut g, i)) {
+            Some(c) if !busy && !c.mounted => c.dev = dev,
+            _ => { drop(g); port::close(p); return if busy { -16 } else { -22 }; }
+        }
+    }
+    let ci = match attach(open_id, prefix, p, o, rdonly) { Ok(ci) => ci, Err(e) => {
+        if dev.is_some() { let mut g = CONNS.lock(); if let Some(c) = conn_by_open(&g, open_id).and_then(|i| conn_mut(&mut g, i)) { c.dev = None; } }
+        port::close(p);
+        return e as isize;
+    } };
     port::register_kernel_handler(p, ops::dispatch);
     if o.fscore.unwrap_or_else(|| FSCORE_ON.load(Ordering::Relaxed)) {
-        let cfg = fs::FuseCfg { default_perms: o.default_permissions, rdonly, readdirplus: true, owner: None };
+        let cfg = fs::FuseCfg { default_perms: o.default_permissions, readdirplus: true, owner: None };
         let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
         let sv = fscore::serve::Serve::new(fsx.clone(), prefix);
+        if rdonly { sv.set_ro(true); } // a state of the mount, not of the file system: a remount can end it
         fsx.bind(Arc::downgrade(&sv));
         fsx.set_port(p);
         fscore::serve::register(p, sv.clone());
         let mut g = CONNS.lock();
         if let Some(cn) = conn_mut(&mut g, ci) { cn.serve = Some(sv); cn.fsx = Some(fsx); }
     }
-    vfs_server::register_mount(prefix, p, source, fstype);
+    vfs_server::register_mount(slot, prefix, p, source, fstype);
     vfs_server::set_mount_rdonly_by_port(p, rdonly);
     if let Some(sb) = vfs_server::mount_sb_by_port(p) { fscore::fast::attach(p, sb, &FUSE_FAST); }
+    if let Some(cn) = conn_mut(&mut CONNS.lock(), ci) { cn.live = true; }
     kenv::wake_poll();
     0
 }
 
-/// umount(2) of the FUSE mount at `prefix`. `force`: MNT_FORCE/MNT_DETACH.
+/// remount of the FUSE mount on `port` as read-only or read-write (Linux: the daemon isn't told, the kernel stops sending changes).
+/// Read-only: EBUSY with a file open for writing or a change the daemon doesn't answer; what is dirty goes to the daemon first.
 #[cfg(feature = "kernel")]
-pub fn unmount(prefix: &str, force: bool) -> isize {
-    let Some(ci) = ({ let g = CONNS.lock(); g.iter().position(|c| c.as_ref().map_or(false, |c| c.mounted && c.prefix == prefix)) })
-        else { return -22 };
-    let (alive, busy, p) = {
+pub fn remount(port: u32, ro: bool) -> isize {
+    let sv = {
         let mut g = CONNS.lock();
-        let cn = conn_mut(&mut g, ci).unwrap();
-        (!cn.dead, cn.files.iter().any(|f| f.is_some()) || cn.serve.as_ref().map_or(false, |s| s.open_files() > 0), cn.port)
+        let Some(cn) = g.iter_mut().flatten().find(|c| c.live && c.port == port) else { return -22 };
+        match &cn.serve {
+            Some(sv) => sv.clone(),
+            None => { // the old request path (`fscore=0`) doesn't record how a file was opened: any open one counts
+                if ro && !cn.rdonly && cn.files.iter().flatten().any(|f| !f.dir) { return -16; }
+                cn.rdonly = ro;
+                drop(g);
+                vfs_server::set_mount_rdonly_by_port(port, ro);
+                return 0;
+            }
+        }
     };
-    if busy && !force { return -16; }
-    if alive {
-        // Every node the server was told about is FORGOTten (exact counts, BATCH_FORGET) before DESTROY.
-        let sv = { let mut g = CONNS.lock(); conn_mut(&mut g, ci).and_then(|c| c.serve.clone()) };
-        if let Some(sv) = sv { sv.drop_caches(); }
-        send_destroy_wait(ci, None);
-    }
-    vfs_server::unregister_mount(prefix);
-    port::close(p);
-    let mut g = CONNS.lock();
-    let cn = conn_mut(&mut g, ci).unwrap();
-    if let Some(sv) = cn.serve.take() { fscore::serve::unregister(p); sv.shutdown(); }
-    let fsx = cn.fsx.take();
-    cn.mounted = false;
-    cn.files.clear();
-    let drop_it = cn.dead;
-    if drop_it { g[ci] = None; }
-    drop(g);
-    if let Some(x) = fsx { x.pc_shutdown(); }
+    if ro { if let Err(e) = sv.prepare_ro() { return e.neg() as isize; } } else { sv.set_ro(false); }
+    vfs_server::set_mount_rdonly_by_port(port, ro);
     0
+}
+
+/// A mount that has left the tree. Its connection keeps its place until [`Gone::finish`], and open files go on working.
+#[cfg(feature = "kernel")]
+#[derive(Clone, Copy)]
+pub struct Gone { ci: usize, open_id: u32, pub port: u32 }
+
+/// umount(2) of the FUSE mount at `prefix`: takes it out of the tree. The caller runs [`Gone::finish`], for a lazy umount when no
+/// file is open or mapped any more; true: that has to wait for the daemon, so not in the calling task.
+/// Written pages the daemon does not have yet: plain, wait for it (SIGKILL: EINTR and the mount stays); `lazy` (MNT_DETACH), the only
+/// thing that takes a mount in use away, `finish` waits for it. MNT_FORCE has aborted the connection before (`umount_begin`).
+#[cfg(feature = "kernel")]
+pub fn unmount(prefix: &str, lazy: bool) -> Result<(Gone, bool), i32> {
+    use fscore::SuperOps;
+    fn used(cn: &Conn) -> bool { cn.files.iter().any(|f| f.is_some()) || cn.serve.as_ref().map_or(false, |s| s.open_files() > 0) }
+    // Of several umounts at once one takes the mount (`live`); for the others there is none any more. The connection's place can be
+    // free or another one's after each time the lock is let go, so it is looked up with its open.
+    let (gone, fsx, blk) = {
+        let g = CONNS.lock();
+        let Some((ci, cn)) = g.iter().enumerate().find_map(|(i, c)| c.as_ref().filter(|c| c.live && c.prefix == prefix).map(|c| (i, c))) else { return Err(-22) };
+        if !lazy && used(cn) { return Err(-16); }
+        (Gone { ci, open_id: cn.open_id, port: cn.port }, cn.fsx.clone().filter(|_| !cn.dead), cn.dev.is_some())
+    };
+    let mut later = false;
+    if let Some(f) = fsx {
+        if lazy { later = f.sync_fs(false) == Err(fscore::EAGAIN) || blk; }
+        else if f.sync_fs(true) == Err(fscore::Errno(4)) { return Err(-4); }
+    }
+    {
+        let mut g = CONNS.lock();
+        let Some(cn) = conn_g(&mut g, gone.ci, Some(gone.open_id)).filter(|c| c.live) else { return Err(-22) };
+        if !lazy && used(cn) { return Err(-16); } // opened while this waited
+        cn.live = false;
+    }
+    vfs_server::unregister_mount_keep_fast(prefix, gone.port);
+    Ok((gone, later))
+}
+
+#[cfg(feature = "kernel")]
+impl Gone {
+    /// Is a file open?
+    pub fn used(&self) -> bool {
+        let mut g = CONNS.lock();
+        conn_g(&mut g, self.ci, Some(self.open_id)).map_or(false, |cn| cn.files.iter().any(|f| f.is_some()) || cn.serve.as_ref().map_or(false, |s| s.open_files() > 0))
+    }
+    /// Write back what is left, tell the daemon, free everything. An abort of the connection ends every wait here.
+    pub fn finish(self) {
+        use fscore::SuperOps;
+        let (ci, id, p) = (self.ci, self.open_id, self.port);
+        let (alive, fsx) = {
+            let mut g = CONNS.lock();
+            let Some(cn) = conn_g(&mut g, ci, Some(id)) else { return };
+            (!cn.dead, cn.fsx.clone())
+        };
+        if alive {
+            if let Some(f) = fsx { let _ = f.sync_fs(true); }
+            // Every node the server was told about is FORGOTten (exact counts, BATCH_FORGET) before DESTROY.
+            let sv = { let mut g = CONNS.lock(); conn_g(&mut g, ci, Some(id)).and_then(|c| c.serve.clone()) };
+            if let Some(sv) = sv { sv.drop_caches(); }
+            send_destroy_wait(ci, Some(id));
+        }
+        fscore::fast::detach(p);
+        port::close(p);
+        let mut g = CONNS.lock();
+        let Some(cn) = conn_g(&mut g, ci, Some(id)) else { return };
+        if let Some(sv) = cn.serve.take() { fscore::serve::unregister(p); sv.shutdown(); }
+        let fsx = cn.fsx.take();
+        cn.mounted = false;
+        cn.dev = None;
+        cn.files.clear();
+        let drop_it = cn.dead;
+        if drop_it { g[ci] = None; }
+        drop(g);
+        if let Some(x) = fsx { x.pc_shutdown(); }
+    }
 }

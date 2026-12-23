@@ -25,6 +25,8 @@ static mut BIGSZ: u64 = 0;
 static mut FAILW: bool = false;
 static mut APPSZ: u64 = 0;
 static mut PUNCH: (u64, u64) = (0, 0);
+/// Shared with the daemons: 1 = the hole of a FALLOCATE on "wb" is made and the answer waits, 2 = go on.
+static mut STEP: *mut u32 = core::ptr::null_mut();
 static mut D4: [u32; 24] = [0; 24];
 const READS: usize = 0; const WRITES: usize = 1; const OPENS: usize = 2; const WCACHE: usize = 3; const WUID: usize = 4; const LSEEKS: usize = 5;
 const FAS: usize = 6; const FAMODE: usize = 7; const FAOFF: usize = 8; const FALEN: usize = 9; const RETLEN: usize = 10; const RETB0: usize = 11;
@@ -184,6 +186,11 @@ unsafe fn daemon4(fd: i32, wb: bool) -> ! {
                 let (off, len, mode) = (u64at(body, 8), u64at(body, 16), u32at(body, 24));
                 D4[FAS] += 1; D4[FAMODE] = mode; D4[FAOFF] = off as u32; D4[FALEN] = len as u32;
                 if mode & 2 != 0 { PUNCH = (off, off + len); }
+                if mode & 2 != 0 && node == WB {
+                    WBBUF[off as usize..(off + len) as usize].fill(0);
+                    // The hole is made, the caller still waits: now the test's child stores through its mapping.
+                    if !STEP.is_null() { STEP.write_volatile(1); for _ in 0..300 { if STEP.read_volatile() == 2 { break; } usleep(10_000); } }
+                }
             }
             46 => {
                 D4[LSEEKS] += 1;
@@ -315,7 +322,156 @@ unsafe fn umount_frees_cache() {
     }
 }
 
+/// remount,ro of a FUSE mount: EBUSY with a file open for writing, then no change gets through until remount,rw. It used to answer 0
+/// and leave the mount writable. Also of a mount that began read-only, and of one whose daemon is dead.
+unsafe fn remount_ro() {
+    const MZ: &[u8] = b"/tmp/fusemnt4b\0";
+    let again = |fl: usize| { let r = mount(core::ptr::null(), MZ.as_ptr(), core::ptr::null(), 32 | fl, core::ptr::null()); if r == 0 { 0 } else { get_errno() } };
+    for wb in [false, true] {
+        let Some(p) = mount4(MB, wb, 2) else { verdict(b"fuse4_remount_ro", false); return };
+        let f = open_in(MB, b"wb", O_RDWR);
+        let mut b = [b'r'; 100];
+        let w = write(f, b.as_ptr(), 100) == 100;
+        let busy = again(1 | 2);
+        let w2 = write(f, b.as_ptr(), 100) == 100; // refused: still read-write
+        close(f);
+        let ro = again(1 | 2);
+        let g = open_in(MB, b"wb", O_RDWR);
+        let ge = get_errno();
+        if g >= 0 { close(g); }
+        let h = open_in(MB, b"wb", O_RDONLY);
+        let rd = read(h, b.as_mut_ptr(), 100) == 100 && b[0] == b'r';
+        close(h);
+        let rw = again(2);
+        let f = open_in(MB, b"wb", O_RDWR);
+        let w3 = write(f, b.as_ptr(), 100) == 100;
+        close(f);
+        kill_child(p);
+        let dead = again(1 | 2); // nothing is dirty or open: no call to the daemon is needed
+        umount2(MZ.as_ptr(), 2);
+        say(b"  open for writing="); num(busy as i64); say(b" ro="); num(ro as i64); say(b" open="); num(ge as i64);
+        say(b" rw="); num(rw as i64); say(b" dead="); num(dead as i64); say(b"\n");
+        verdict(if wb { b"fuse4_remount_ro_writeback" } else { b"fuse4_remount_ro" },
+                w && busy == 16 && w2 && ro == 0 && g < 0 && ge == 30 && rd && rw == 0 && w3 && dead == 0);
+    }
+    // A mount that began read-only can be made writable.
+    let Some(p) = mount4(MB, false, 1 | 2) else { verdict(b"fuse4_remount_rw_after_ro_mount", false); return };
+    let g = open_in(MB, b"wb", O_RDWR);
+    let ge = get_errno();
+    let rw = again(2);
+    let f = open_in(MB, b"wb", O_RDWR);
+    if f >= 0 { close(f); }
+    kill_child(p);
+    umount2(MZ.as_ptr(), 2);
+    verdict(b"fuse4_remount_rw_after_ro_mount", g < 0 && ge == 30 && rw == 0 && f >= 0);
+}
+
+/// umount -f ends the connection first (the daemon reads ENODEV, calls get ENOTCONN) and then follows the rule of every umount:
+/// EBUSY while a file is open. Also by way of a bind mount of the file system.
+unsafe fn umount_force_busy() {
+    const MZ: &[u8] = b"/tmp/fusemnt4b\0"; const BZ: &[u8] = b"/tmp/fusebind4\0"; const B: &[u8] = b"/tmp/fusebind4";
+    mkdir(BZ.as_ptr(), 0o755);
+    for bind in [false, true] {
+        let Some(p) = mount4(MB, false, 2) else { verdict(b"fuse4_umount_force_busy", false); return };
+        let b = if bind { mount(MZ.as_ptr(), BZ.as_ptr(), core::ptr::null(), 4096, core::ptr::null()) } else { 0 };
+        let (at, dir) = if bind { (BZ, B) } else { (MZ, MB) };
+        let f = open_in(dir, b"nokeep", O_RDONLY);
+        let mut x = [0u8; 16];
+        let ok = f >= 0 && rd_at(f, 0, &mut x) == 16;
+        let plain = if umount2(at.as_ptr(), 0) == 0 { 0 } else { get_errno() };
+        let alive = rd_at(f, 16, &mut x) == 16; // a plain one leaves the daemon alone
+        let force = if umount2(at.as_ptr(), 1) == 0 { 0 } else { get_errno() };
+        let rd = if rd_at(f, 32768, &mut x) >= 0 { 0 } else { get_errno() };
+        // The daemon ends by itself: its read of /dev/fuse failed.
+        let mut st = -1;
+        let mut gone = false;
+        for _ in 0..50 { if wait4(p, &mut st, 1, core::ptr::null_mut()) == p { gone = true; break; } usleep(100_000); }
+        if !gone { kill_child(p); }
+        close(f);
+        let last = umount2(at.as_ptr(), 0);
+        if bind { umount2(MZ.as_ptr(), 2); }
+        say(b"  plain="); num(plain as i64); say(b" force="); num(force as i64); say(b" read="); num(rd as i64);
+        say(b" daemon ended="); num(gone as i64); say(b" last="); num(last as i64); say(b"\n");
+        verdict(if bind { b"fuse4_umount_force_busy_bind" } else { b"fuse4_umount_force_busy" },
+                b == 0 && ok && plain == 16 && alive && force == 16 && rd != 0 && gone && last == 0);
+        if last != 0 { umount2(at.as_ptr(), 2); umount2(MZ.as_ptr(), 2); }
+    }
+}
+
+/// Four umounts at once of a mount whose daemon is dead: one does it, for the others there is no mount (EINVAL). The kernel once
+/// stopped when the slower one found the connection gone.
+unsafe fn umount_dead_daemon_race() {
+    let mut ok = true;
+    for _ in 0..40 {
+        let Some(p) = mount4(MB, false, 2) else { ok = false; break };
+        kill_child(p);
+        let at = now_ns() + 20_000_000;
+        let mut kids = [0i32; 4];
+        for k in kids.iter_mut() {
+            *k = fork();
+            if *k == 0 {
+                while now_ns() < at {}
+                let r = umount2(b"/tmp/fusemnt4b\0".as_ptr(), 2);
+                exit(if r == 0 { 0 } else { get_errno() });
+            }
+        }
+        let (mut done, mut none) = (0, 0);
+        for k in kids {
+            let mut st = -1;
+            if k > 0 { wait4(k, &mut st, 0, core::ptr::null_mut()); }
+            match st { 0 => done += 1, 0x1600 => none += 1, _ => { say(b"  umount status "); num(st as i64); say(b"\n"); } }
+        }
+        if (done, none) != (1, 3) { ok = false; umount2(b"/tmp/fusemnt4b\0".as_ptr(), 2); break; }
+    }
+    verdict(b"fuse4_umount_race_dead_daemon", ok);
+}
+
+/// A store through a mapping while the daemon punches a hole: no byte from before the hole comes back, neither in the
+/// mapping nor (written back with the page) in the daemon's file. What lies next to the hole in its first and last
+/// page stays, a store there too.
+unsafe fn punch_and_mapped_store() {
+    const N: usize = 5 * 4096;
+    const LO: usize = 2048; const HI: usize = 4 * 4096 + 1024;
+    static mut BUF: [u8; N] = [0; N];
+    let buf = &mut *(&raw mut BUF);
+    let f = open_in(MB, b"wb", O_RDWR);
+    buf.fill(b'O');
+    let mut ok = f >= 0 && !STEP.is_null() && syscall4(nr4::PWRITE64, f as usize, buf.as_ptr() as usize, N, 0) == N as isize
+        && syscall1(nr4::FSYNC, f as usize) == 0;
+    let p = mmap(core::ptr::null_mut(), N, 3, 1, f, 0);
+    ok &= p as isize != -1;
+    if ok {
+        for i in 0..5 { ok &= core::ptr::read_volatile(p.add(i * 4096)) == b'O'; }
+        STEP.write_volatile(0);
+        let pid = fork();
+        if pid == 0 {
+            for _ in 0..300 { if STEP.read_volatile() == 1 { break; } usleep(10_000); }
+            if STEP.read_volatile() != 1 { exit(1); }
+            for at in [0, 4096 + 5, 3 * 4096 + 7, N - 1] { core::ptr::write_volatile(p.add(at), b'n'); }
+            STEP.write_volatile(2);
+            exit(0);
+        }
+        let r = syscall4(nr4::FALLOCATE, f as usize, 3, LO, HI - LO);
+        let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
+        let good = |b: &[u8]| b.iter().enumerate().all(|(i, &c)| if i >= LO && i < HI { c == 0 } else { c == if i == 0 || i == N - 1 { b'n' } else { b'O' } });
+        let mapped = good(core::slice::from_raw_parts(p, N));
+        let y = syscall1(nr4::FSYNC, f as usize);
+        munmap(p, N);
+        close(f);
+        // no KEEP_CACHE: this open drops the cached pages, the bytes are the daemon's
+        let g = open_in(MB, b"wb", O_RDONLY);
+        let n = rd_at(g, 0, buf);
+        let stored = n == N as isize && good(buf);
+        close(g);
+        say(b"  punch="); num(r as i64); say(b" child="); num(st as i64); say(b" fsync="); num(y as i64); say(b" mapping ok="); num(mapped as i64); say(b" daemon ok="); num(stored as i64); say(b"\n");
+        ok = ok && r == 0 && st == 0 && y == 0 && mapped && stored;
+    } else if f >= 0 { close(f); }
+    verdict(b"fuse4_punch_hole_during_mapped_store", ok);
+}
+
 pub unsafe fn phase4() {
+    let step = mmap(core::ptr::null_mut(), 4096, 3, 0x21, -1, 0); // MAP_SHARED | MAP_ANONYMOUS
+    if step as isize != -1 { STEP = step as *mut u32; }
     // The binary the daemon serves for the exec tests (this very program).
     let n = slurp(b"/bin/fusetest\0", &mut *(&raw mut BINBUF));
     BINLEN = if n > 0 { n as usize } else { 0 };
@@ -453,9 +609,11 @@ pub unsafe fn phase4() {
     let _ = rd_at(f, 0, &mut buf);
     let r = syscall4(nr4::FALLOCATE, f as usize, 0, 0, 8192);
     verdict(b"fuse4_fallocate_args", r == 0 && st4(MA, b"fas=") == 1 && st4(MA, b"famode=") == 0 && st4(MA, b"faoff=") == 0 && st4(MA, b"falen=") == 8192);
-    // KEEP_SIZE passes the VFS; the hole modes stop in handle_fallocate (EOPNOTSUPP, lane fsrange's file).
     let r = syscall4(nr4::FALLOCATE, f as usize, 1, 8192, 4096);
     verdict(b"fuse4_fallocate_keep_size_mode", r == 0 && st4(MA, b"famode=") == 1 && st4(MA, b"faoff=") == 8192 && st4(MA, b"fas=") == 2);
+    // COLLAPSE_RANGE and INSERT_RANGE are EOPNOTSUPP without asking the daemon (Linux).
+    let r = [8usize, 0x20].map(|m| syscall4(nr4::FALLOCATE, f as usize, m, 0, 4096));
+    verdict(b"fuse4_fallocate_moving_modes_refused", r == [-95, -95] && st4(MA, b"fas=") == 2);
     close(f);
 
     // O_APPEND race: two writers, 100 records of 16 bytes each, no lost or overwritten record.
@@ -576,6 +734,7 @@ pub unsafe fn phase4() {
       let r2 = if f >= 0 { close(f) } else { -1 };
       say(b"  close of the duplicate="); num(r as i64); say(b" errno="); num(e as i64); say(b", of the last one="); num(r2 as i64); say(b"\n");
       verdict(b"fuse4_dup_close_reports_writeback_error", w == 100 && armed && r < 0 && e == 5 && r2 == 0); }
+    punch_and_mapped_store();
     kill_child(pb);
     umount2(b"/tmp/fusemnt4b\0".as_ptr(), 0);
     // A daemon claiming a 2 TiB executable must not take the exec down with an allocation abort.
@@ -589,6 +748,9 @@ pub unsafe fn phase4() {
         umount2(b"/tmp/fusemnt4a\0".as_ptr(), 0);
     } }
     umount_frees_cache();
+    umount_dead_daemon_race();
+    remount_ro();
+    umount_force_busy();
     perf4();
     let _ = syscall3;
 }

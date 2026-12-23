@@ -8,7 +8,7 @@ configuration and mount path. Design reference: orch fscommon.md sec. 3-4.
 * `fscore::mountapi` (host-testable, `cargo test --lib --no-default-features`):
   * `TypeRegistry` of `FsType`s plus the builtin table `BUILTIN` (name, `FsTypeFlags`, parameter
     table) for tmpfs, proc, sysfs, devpts, mqueue, cgroup2, devtmpfs, overlay, f2fs, xfs, fuse,
-    fuseblk. `fuse.<sub>` is the `fuse` type. `REQUIRES_DEV` / `USERNS_MOUNT` mirror Linux's
+    fuseblk. `fuse.<sub>` is the `fuse` type, `fuseblk.<sub>` is `fuseblk`. `REQUIRES_DEV` / `USERNS_MOUNT` mirror Linux's
     `FS_REQUIRES_DEV` / `FS_USERNS_MOUNT` (userns-mountable: tmpfs, proc, sysfs, devpts, mqueue,
     cgroup2, overlay, fuse).
   * `FsContext` methods `set_flag/set_string/set_binary/set_fd_or_path/parse_monolithic`. Each
@@ -72,11 +72,11 @@ Tests: vfstest `fsctx_tmpfs`, `fsctx_params`, `fsctx_attr`, `fsctx_reconfigure`,
 
 `kernel/src/fstype.rs` holds the one global table of file-system types. `sys_mount`, `sys_umount2`, the
 remount paths (mount(2) and fsconfig reconfigure) and `fsopen`/`fspick`/`mount_data_check` call
-`fstype::get(name)` (`fuse.<sub>` is `fuse`) and use the type's `mount` / `umount` / `remount` /
+`fstype::get(name)` (`fuse.<sub>` is `fuse`, `fuseblk.<sub>` is `fuseblk`) and use the type's `mount` / `umount` / `remount` /
 `reconf` entry points and its `mountapi::TypeEntry` parameter table; no mount path names a
 file-system crate. An unknown type is ENODEV (Linux); a registered type without a `mount` entry
-(alias-served proc/sysfs/devtmpfs/devpts/mqueue/cgroup2 reach mount through the alias path, overlay
-and fuseblk are parameter-only) is EINVAL as before.
+(alias-served proc/sysfs/devtmpfs/devpts/mqueue/cgroup2 reach mount through the alias path; `fuseblk` when
+FUSE is a module) is EINVAL as before.
 
 - Pin: `get` returns a `TypeRef`; a Serve mount keeps one while mounted. `unregister` is EBUSY while a
   pin is held. Everything is built in today; a module registers at init and unregisters at exit, and
@@ -101,7 +101,8 @@ and behaves the same.
   `legacy` hook. `--no-default-features` is the module-facing subset: `types`, `errno`, `traits`, `proto`, `open`,
   `acl`, `dio`, `range`, `mountapi`, `testfs`, and the pure parts of `fast` (the `FastFs` trait and the page-cache
   key arithmetic). It builds and its host tests run (`cargo test -p fscore --no-default-features --target
-  x86_64-unknown-linux-gnu`); the filemap and serve tests need the default feature (`required-features`).
+  x86_64-unknown-linux-gnu`), but it leaves out the tests of the stateful parts (filemap, serve, syncer, ...), which need the default
+  feature (`required-features`): `cargo test -p fscore --target x86_64-unknown-linux-gnu` runs everything.
 - **Plain data across the boundary.** `Cx` is `repr(C)` with the groups inline (`groups[32]` + `ngroups`,
   `set_groups`/`groups()`), 160 bytes, no allocation per request. `Attr`, `SetAttr`, `Entry`, `StatFs`,
   `DirtyPage`, `QIds`, `DQuot` are `repr(C)`; the id newtypes are `repr(transparent)`. Const assertions pin the
@@ -139,5 +140,5 @@ the generic path takes size/type from the attribute cache), randread_4k_cold 71.
 
 `fscore::stack` (`Layer`, `ReadFn`, `pin_port`/`unpin_port`/`pinned`) is the generic "path -> mounted fs handle + ops with
 refcounts" a stacking file system uses; the overlay resolves each layer directory to a `Layer` at mount time and pins the
-layer's mount port, so `umount(2)` of a mount an overlay stands on is EBUSY (not with MNT_FORCE/MNT_DETACH). See
+layer's mount port, so `umount(2)` of a mount an overlay stands on is EBUSY (not with MNT_DETACH). See
 docs/design/overlay.md.

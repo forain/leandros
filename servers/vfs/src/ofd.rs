@@ -53,7 +53,7 @@ const OFD_GROW: usize = 1024;
 /// file has its own description table (`TMP_OFDS`), a mounted file's offset
 /// lives in its filesystem server, keyed per open.
 #[derive(Clone, Copy)]
-struct Slot { refs: u32, gen: u16, watched: bool, pos: u64, mnt: u32, mns: u16, mfl: u8 }
+struct Slot { refs: u32, gen: u16, watched: bool, pos: u64, mnt: u32, mns: u16, mfl: u8, /** [`alloc_file`] */ wport: u32 }
 
 struct Table {
     s:       alloc::vec::Vec<Slot>,
@@ -154,27 +154,34 @@ fn split(id: u32) -> Option<(usize, u16)> {
 }
 
 /// A new description with one reference, or 0 when the table is full.
-pub fn alloc() -> u32 { alloc_with(0, 0) }
+pub fn alloc() -> u32 { alloc_with(0, 0, 0) }
 
-/// [`alloc`] and [`set_mnt`] of an ns-0 mount `(mnt, mfl)` in one lock round.
-pub fn alloc_mnt(mnt: u32, mfl: u8) -> u32 {
-    let id = alloc_with(mnt, mfl);
+/// The `wport` of a file no mount port serves (the built-in tmpfs).
+pub const WPORT_VFS: u32 = u32::MAX;
+
+/// [`alloc`] for an opened file. `wport`: 0, or for a file that is open for writing the port of its mount: remounting that one
+/// mount read-only asks for them.
+pub fn alloc_file(wport: u32) -> u32 { alloc_with(0, 0, wport) }
+
+/// [`alloc_file`] and [`set_mnt`] of an ns-0 mount `(mnt, mfl)` in one lock round.
+pub fn alloc_mnt(mnt: u32, mfl: u8, wport: u32) -> u32 {
+    let id = alloc_with(mnt, mfl, wport);
     if id != 0 { crate::mnt::ns0::mnt_ref_at(mnt, mfl); }
     id
 }
 
-fn alloc_with(mnt: u32, mfl: u8) -> u32 {
+fn alloc_with(mnt: u32, mfl: u8, wport: u32) -> u32 {
     let mut t = OFDS.lock();
     // Slot 0 is id 0 ("none") and is never handed out: it stays busy.
     if t.s.is_empty() {
         if t.s.try_reserve(OFD_GROW).is_err() || !pos_ensure(1) { return 0; }
-        t.s.push(Slot { refs: u32::MAX, gen: 0, watched: false, pos: 0, mnt: 0, mns: 0, mfl: 0 });
+        t.s.push(Slot { refs: u32::MAX, gen: 0, watched: false, pos: 0, mnt: 0, mns: 0, mfl: 0, wport: 0 });
     }
     let n = t.s.len();
     // Every slot busy (slot 0 included): grow instead of a full rescan.
     let m = (n + OFD_GROW).min(MAX_OFDS);
     if t.live + 1 >= n && n < MAX_OFDS && t.s.try_reserve(OFD_GROW).is_ok() && pos_ensure(m) {
-        t.s.resize(m, Slot { refs: 0, gen: 0, watched: false, pos: 0, mnt: 0, mns: 0, mfl: 0 });
+        t.s.resize(m, Slot { refs: 0, gen: 0, watched: false, pos: 0, mnt: 0, mns: 0, mfl: 0, wport: 0 });
     }
     let n = t.s.len();
     if n > 1 {
@@ -186,7 +193,7 @@ fn alloc_with(mnt: u32, mfl: u8) -> u32 {
                 pos_refs(i, 1);
                 t.s[i].watched = false;
                 t.s[i].pos = 0;
-                t.s[i].mnt = mnt; t.s[i].mfl = mfl;
+                t.s[i].mnt = mnt; t.s[i].mfl = mfl; t.s[i].wport = wport;
                 t.s[i].mns = if mnt != 0 { u16::MAX } else { 0 };
                 t.cursor = if i + 1 >= n { 1 } else { i + 1 };
                 t.live += 1;
@@ -334,6 +341,30 @@ pub fn mnt_of(id: u32) -> Option<(u16, u32)> {
     let (i, g) = split(id)?;
     let t = OFDS.lock();
     t.s.get(i).filter(|e| e.gen == g && e.refs != 0 && e.mnt != 0).map(|e| (e.mns, e.mnt))
+}
+
+/// Is a description opened through mount `mnt` of namespace `ns` still open? (umount asks; ns-0 mounts count theirs in
+/// `mnt::ns0`.)
+pub fn opened_through(ns: u16, mnt: u32) -> bool { any_open(|e| e.mnt == mnt && e.mns == ns) }
+
+/// Is a file open for writing that was opened through mount `mnt` of namespace `ns` (u16::MAX: a bind or alias mount of ns-0)?
+pub fn writer_through(ns: u16, mnt: u32) -> bool { any_open(|e| e.wport != 0 && e.mnt == mnt && e.mns == ns) }
+
+/// The same for the mount of ns-0 that the file system on `port` was mounted at: a file opened through it records no mount.
+pub fn writer_on_first(port: u32) -> bool {
+    any_open(|e| e.wport == port && (e.mnt == 0 || (e.mns == u16::MAX && !crate::mnt::ns0::is_gen(e.mnt))))
+}
+
+/// Does `f` hold for an open description? The table can hold a million slots, so the lock is given back in between.
+fn any_open(f: impl Fn(&Slot) -> bool) -> bool {
+    let mut i = 0;
+    loop {
+        let t = OFDS.lock();
+        if i >= t.s.len() { return false; }
+        let end = (i + 4096).min(t.s.len());
+        if t.s[i..end].iter().any(|e| e.refs != 0 && f(e)) { return true; }
+        i = end;
+    }
 }
 
 /// The mount flags recorded by `set_mnt` at open time.

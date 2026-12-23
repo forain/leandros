@@ -208,7 +208,7 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
   load; the built-in server creates it itself). rmmod is EBUSY while any open file description of the device lives.
 * **mount**: `mount_module` (no block device); `fd=N` -> `kapi_fd_chrdev` -> the connection; `FuseFs` is the `Fs` the shim wraps. The type pin
   keeps the module while mounted. `umount` is EBUSY with open files (like the built-in), the kernel calls `Fs::shutdown` which FORGETs every node
-  and sends DESTROY (bounded 300 ms) before the connection is released. Mount flags `nosuid`/`noexec` now apply to every module mount.
+  and sends DESTROY (bounded 300 ms) before the connection is released. It first writes back what is dirty and waits for the daemon; `umount -f` calls the optional slot `umount_begin` before that, which aborts the connection. Mount flags `nosuid`/`noexec` now apply to every module mount.
 * **Without `allow_other`** only the mounting uid/gid reaches the mount: `kapi_serve_set_owner(sb, uid, gid)` (called from `bind_kernel_serve`) arms
   `Serve::set_owner_only`, checked at `handle` entry for every request except close (an open descriptor keeps working, as in Linux).
 * **Page cache**: `FuseFs` runs `fscore::filemap::Fm` over `ModKStore`; its key space comes from `kapi_serve_sbid` (`Serve::sb_id`). The kernel's
@@ -224,7 +224,8 @@ no `fscore=0`). `kenv.rs` is the only file that names a kernel crate or a kapi; 
   Farm: `RG_KCFG=fusemod regress3.sh <ref> x86_64 --suite fusemod --suite fuse`.
 * `fusetest` and `fusemini` `mknod` the 10:229 node when it is missing (`EEXIST` under `=y`).
 * Not done: `/dev/fuse` is not created before the first load (a static `mknod` in the image or a udev-like rule would be needed for tools that
-  open it without `mknod`); FuseFast-vs-ServeFast perf A/B (perfab has no FUSE row); `fuseblk`.
+  open it without `mknod`); FuseFast-vs-ServeFast perf A/B (perfab has no FUSE row); `fuseblk` (EINVAL under `=m`; the
+  built-in server has it).
 ## Overlay as a module (lane ovlmod, step 8 of fskmod-plan)
 
 `OVERLAY_FS` is a tristate (default y). `=y` registers the `overlay` type in `fstype::init` (`drv-overlay-fs`); `=m` (`mod-overlay-fs`) builds
@@ -266,6 +267,8 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 **msync(MS_ASYNC) write-back (lane fusemsync, appended after the v6 slots).** `flush_pages(sb, ino)` is appended after `writeback` (slot 62) and is `FileOps::flush_pages`: start write-back of the inode's dirty mapped pages, with no error result and without consuming any open handle's writeback-error sample (the error stays for a later fsync / MS_SYNC / close). An empty slot does nothing.
 
 **Finish and mkwrite (lane xfsw3, appended after `flush_pages`).** `finish(sb) -> 0 | -errno` is `SuperOps::finish`: at reboot, poweroff, kexec and remount read-only, after every dirty page was written back, commit and leave the medium clean; it may sleep; an empty slot has nothing to finish. `page_mkwrite(sb, ino, pgoff) -> 0 | -errno` is `AddressSpaceOps::page_mkwrite`: called, sleeping and with no kernel lock held, before a clean page of a shared mapping becomes writable; an error (ENOSPC) is the store's SIGBUS. It is called only when the module's `info` set `KFSI_MKWRITE` (64) and the slot is present. The minor version counts the two new slots.
+
+**Forced umount (appended after `page_mkwrite`).** `umount_begin(sb)` is `SuperOps::umount_begin`: umount(2) with MNT_FORCE calls it before it looks whether the mount is busy; the module ends the calls that wait for its server and must not wait itself. An empty slot has nobody to wait for.
 
 ## ABI v6 (lane fsabi6)
 

@@ -7,7 +7,7 @@ namespace rules, rename rules and open-file table all come from `serve.rs` / `se
 
 * **Knob**: kernel command line `tmpfs.memfs=1` (off by default). When on, `mount("tmpfs", ...)` in the host mount
   namespace at a non-root target creates a `MemFs` volume registered like a FUSE/xfs mount
-  (`vfs_server::register_mount(prefix, port, "tmpfs", "tmpfs")`, fast path attached). Not covered yet (they keep
+  (`vfs_server::register_mount(slot, prefix, port, "tmpfs", "tmpfs")`, fast path attached). Not covered yet (they keep
   using the old tmpfs, knob or not): mounts inside a mount namespace (`sys_mount_ns`), `fsopen/fsmount` tmpfs,
   the built-in tmpfs roots (`/tmp`, `/run`, ...), `MS_REMOUNT` of a memfs mount, bind mounts of one.
 * **Inodes**: `BTreeMap<u64, Node>`; serials start at 1 (root), come from a 64-bit counter and are never reused
@@ -88,7 +88,7 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
 * **set-group-ID.** `Cx::strip_sgid` is Linux `mode_strip_sgid` (memfs create path). f2fs has no set-group-ID
   directory handling at all (not changed here).
 * **Mounts.** `umount` is EBUSY with open files, mappings (pins) or a task cwd inside; `MNT_DETACH` removes the path
-  at once and keeps the instance (`DETACHED`) until the last handle and mapping goes; `MNT_FORCE` tears down.
+  at once and keeps the instance (`DETACHED`) until the last handle and mapping goes; `MNT_FORCE` changes nothing.
   Remount: ro with writers open is EBUSY, `size=`/`nr_inodes=` go through `reconfigure_opts` (below current use or
   limiting an unlimited mount is EINVAL, like `shmem_reconfigure`), `nodev` (EACCES on device-node opens in
   `Serve`) and `noexec` are refreshed. `size=N%` is not capped at 100 (as Linux). Each instance owns a
@@ -174,7 +174,8 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
   per mount binding. With every tmpfs mount now a memfs, the budget ran out; `sb_bound` then returned None and `MemFs::write`
   answered EIO. The table is now chunked (512 slots per chunk, 4096 chunks, allocated on demand) and `latest(port)` walks a
   per-port hash chain (`head[port % 1024]`, `Slot::prev`), so lookups stay O(1) however many dead slots there are.
-* vfs `MOUNTS` (legacy mount entries) is a growable `Vec` (it was a fixed 128 and silently dropped registrations when full).
+* vfs `MOUNTS` (legacy mount entries) is a growable `Vec` (it was a fixed 128 and silently dropped registrations when full); a mount reserves its slot
+  with `mount_slot` before it makes anything and gives it to `register_mount`.
 * With `tmpfs.memfs=0`, `rmdir` of a pool-tmpfs instance root answers EBUSY like a mount point.
 
 ## Lane memfsperf (2026-12-10): data-path performance
@@ -226,6 +227,31 @@ reference that does not live in a BTree, a batched fill for sequential writes, a
 * `umount_ebusy_with_mapping` / `umount_ebusy_with_cwd` / `umount_after_unmap` were NOT a cascade: since memfs2 every tmpfs mount is an
   alias/mount-namespace mount of a hidden instance, so `sys_umount2` never reached `memfs_server::unmount` (its busy check) and
   `vfs::alias::remove` / `vfs::mnt::umount` just dropped the mount. Now the last mount of an instance (`sb_refs` equals the mounts
-  of it in this namespace) is EBUSY without MNT_DETACH/MNT_FORCE while a file is open, a mapping pins an inode, or a task's cwd is
-  inside (`memfs_server::sb_busy`, `vfs::alias::tmpfs_sb_at`, `vfs::mnt::sole_sb_at`). Open: bind mounts / other namespace copies
-  of the instance are never busy-checked (Linux checks per mount).
+  of it in this namespace) is EBUSY without MNT_DETACH while a file is open, a mapping pins an inode, or a task's cwd is
+  inside (`memfs_server::sb_busy`, `vfs::alias::tmpfs_sb_at`, `vfs::mnt::sole_sb_at`). A cwd or root inside is checked for every
+  mount of the instance since the migration step below; open files only for its last mount.
+
+## Migration step (2026-12-23): cheaper shared faults, built-in trees, umount
+
+Not measured yet, so both knobs below stay off by default.
+
+* **Shared faults.** A fault of a shared mapping that missed the page cache read its window twice through buffers (64 KiB zeroed,
+  filled through an 8 KiB bounce, then thrown away: a shared mapping maps the cached frames). It now only fills the cache
+  (`mm::vmm::file_fill` -> `FastFs::fault_fill` -> `filemap::populate`); without memory, or when somebody else fills the page, the
+  old read follows. The fill counts as a fault, so it may exceed the cache cap, as a mapping must.
+* **Write faults.** The neighbours of a write fault are looked up, allowed (`FastFs::pages_wnear`, a bit per page) and dirtied as one
+  run: three lock holds a window, not four a page.
+* **Memfds** (`memfd.memfs=1`): the whole window of a write fault is charged at once. Its pages are in the cache already, so one
+  fault serves 16 pages. `st_blocks` and SEEK_DATA of a memfd then show the window as data, as large folios do on Linux. Files
+  with a name are charged by the page, as before.
+* **Built-in trees** (`tmpfs.builtin=all`, or a list of `tmp`, `shm`, `run`): at boot, before any program, each named tree gets a
+  memfs instance as an alias mount over the pool's root; `/run/user` is a directory of `/run` then. The mount tables show the
+  instance only. `mount -t tmpfs` onto such a tree still only sets its flags. The kernel's own pool files (`/tmp/dmabuf:N`,
+  `/tmp/memfd:NAME`, `/proc` snapshots) name the pool directly and are not affected.
+* **umount** of a tmpfs is EBUSY while a task of the same mount namespace has its cwd or root inside, whatever other mounts the
+  instance has; a cwd of another namespace with the same text no longer counts. A cwd or root set before
+  the mount was made lies below it and does not count either (`sched::cwd_or_root_in`). Open files and mappings, those of the
+  pool too (`VmaRegion::via`), hold the mount they were opened through.
+* **Still on the pool:** dma-buf exports, `/proc` snapshots, and memfds and the built-in trees by default.
+* **To flip the defaults:** `runtests.py <arch> <tag> --suite memfsall`, then `/bin/memfdbench` with `memfd.memfs=0` and `=1` on
+  the same build (create+mmap+fault and the wl_shm pattern must not be slower), on both architectures.
