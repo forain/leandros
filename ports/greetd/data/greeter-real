@@ -39,7 +39,6 @@ echo "GREETER-REAL: renderer=$LEANDROS_RENDERER_PATH GL_RENDERER='$LEANDROS_GL_R
 cd "$XDG_RUNTIME_DIR"
 
 echo "GREETER-REAL: launching greetd"
-# Greeter-side stderr (greetd, cosmic-comp, the greeter) otherwise goes to
-# pipes; keep it in /tmp/greeter.log (one rotated generation).
-[ -f /tmp/greeter.log ] && mv -f /tmp/greeter.log /tmp/greeter.log.1 2>/dev/null
-exec /bin/greetd 2>>/tmp/greeter.log
+# stdout and stderr of greetd, the greeter and its compositor go to init's
+# logger, which keeps them in /var/log/greetd.log (rotated, a few boots back).
+exec /bin/greetd

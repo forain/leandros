@@ -170,7 +170,7 @@ fn hop_by_hop_discard_param_problem(#[case] medium: Medium) {
         },
         IpPayload::Icmpv6(Icmpv6Repr::ParamProblem {
             reason: Icmpv6ParamProblem::UnrecognizedOption,
-            pointer: 40,
+            pointer: 42, // LEANDROS: the option itself
             header: Ipv6Repr {
                 src_addr: Ipv6Address::new(0xfdbe, 0, 0, 0, 0, 0, 0, 2),
                 dst_addr: Ipv6Address::new(0xfdbe, 0, 0, 0, 0, 0, 0, 1),
@@ -228,7 +228,7 @@ fn hop_by_hop_discard_with_multicast(#[case] medium: Medium) {
         },
         IpPayload::Icmpv6(Icmpv6Repr::ParamProblem {
             reason: Icmpv6ParamProblem::UnrecognizedOption,
-            pointer: 40,
+            pointer: 42, // LEANDROS: the option itself
             header: Ipv6Repr {
                 src_addr: Ipv6Address::new(0xfdbe, 0, 0, 0, 0, 0, 0, 2),
                 dst_addr: Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0, 1),
@@ -439,27 +439,8 @@ fn unknown_proto_with_multicast_dst_address(#[case] medium: Medium) {
         0x0, 0x0, 0x0, 0x0, 0x1,
     ];
 
-    let response = Some(Packet::new_ipv6(
-        Ipv6Repr {
-            src_addr: Ipv6Address::from_parts(&[0xfdbe, 0, 0, 0, 0, 0, 0, 0x0001]),
-            dst_addr: Ipv6Address::from_parts(&[0xfdbe, 0, 0, 0, 0, 0, 0, 0x0002]),
-            hop_limit: 64,
-            next_header: IpProtocol::Icmpv6,
-            payload_len: 48,
-        },
-        IpPayload::Icmpv6(Icmpv6Repr::ParamProblem {
-            reason: Icmpv6ParamProblem::UnrecognizedNxtHdr,
-            pointer: 40,
-            header: Ipv6Repr {
-                src_addr: Ipv6Address::from_parts(&[0xfdbe, 0, 0, 0, 0, 0, 0, 0x0002]),
-                dst_addr: Ipv6Address::from_parts(&[0xff02, 0, 0, 0, 0, 0, 0, 0x0001]),
-                hop_limit: 64,
-                next_header: IpProtocol::Unknown(0x0c),
-                payload_len: 0,
-            },
-            data: &[],
-        }),
-    ));
+    // LEANDROS: no error about a multicast packet (RFC 4443 2.4 e.3).
+    let response = None;
 
     let (mut iface, mut sockets, _device) = setup(medium);
 
@@ -557,6 +538,20 @@ fn ndsic_neighbor_advertisement_ethernet(#[case] medium: Medium) {
     let response = None;
 
     let (mut iface, mut sockets, _device) = setup(medium);
+
+    // LEANDROS: an answer nobody asked for adds no entry (Linux ndisc_recv_na).
+    let target = IpAddress::Ipv6(Ipv6Address::from_parts(&[0xfe80, 0, 0, 0, 0, 0, 0, 0x0002]));
+    iface.inner.process_ipv6(
+        &mut sockets,
+        PacketMeta::default(),
+        &Ipv6Packet::new_checked(&data[..]).unwrap(),
+        &mut iface.fragments,
+    );
+    assert_eq!(
+        iface.inner.neighbor_cache.lookup(&target, iface.inner.now),
+        NeighborAnswer::NotFound,
+    );
+    iface.inner.neighbor_cache.note_request(target, iface.inner.now);
 
     assert_eq!(
         iface.inner.process_ipv6(
@@ -669,6 +664,20 @@ fn ndsic_neighbor_advertisement_ieee802154(#[case] medium: Medium) {
     let response = None;
 
     let (mut iface, mut sockets, _device) = setup(medium);
+
+    // LEANDROS: an answer nobody asked for adds no entry (Linux ndisc_recv_na).
+    let target = IpAddress::Ipv6(Ipv6Address::from_parts(&[0xfe80, 0, 0, 0, 0, 0, 0, 0x0002]));
+    iface.inner.process_ipv6(
+        &mut sockets,
+        PacketMeta::default(),
+        &Ipv6Packet::new_checked(&data[..]).unwrap(),
+        &mut iface.fragments,
+    );
+    assert_eq!(
+        iface.inner.neighbor_cache.lookup(&target, iface.inner.now),
+        NeighborAnswer::NotFound,
+    );
+    iface.inner.neighbor_cache.note_request(target, iface.inner.now);
 
     assert_eq!(
         iface.inner.process_ipv6(

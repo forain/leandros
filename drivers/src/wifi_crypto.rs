@@ -1162,10 +1162,15 @@ pub struct Supplicant {
     ap_ies: Option<(Vec<Vec<u8>>, Option<Vec<u8>>)>,
     /// Our RSNXE, as sent in the association request (repeated in message 2).
     own_rsnxe: Option<Vec<u8>>,
+    /// The group keys handed to the caller, by key index, and the IGTKs.
+    gtks: [Vec<u8>; 4],
+    igtks: [Option<[u8; 16]>; 2],
 }
 
 impl Drop for Supplicant {
     fn drop(&mut self) {
+        for k in &mut self.gtks { zeroize(k); }
+        for k in self.igtks.iter_mut().flatten() { zeroize(k); }
         zeroize(&mut self.pmk);
         zeroize(&mut self.snonce);
         // `ptk` zeroes itself on drop.
@@ -1202,6 +1207,8 @@ impl Supplicant {
             ver: 0,
             ap_ies: None,
             own_rsnxe: None,
+            gtks: [const { Vec::new() }; 4],
+            igtks: [None; 2],
         }
     }
 
@@ -1240,6 +1247,24 @@ impl Supplicant {
 
     pub fn is_complete(&self) -> bool {
         self.complete
+    }
+
+    /// The events for the group keys in verified key data. A key that is
+    /// already in use is not installed again: that would restart its packet
+    /// numbers (as wpa_supplicant's `wpa_supplicant_install_gtk`).
+    fn group_keys(&mut self, gtk: Gtk, rsc: [u8; 8], data: &[u8], ev: &mut Vec<HsEvent>) {
+        if !self.gtks.iter().any(|k| *k == gtk.key) {
+            let slot = &mut self.gtks[(gtk.key_id & 3) as usize];
+            zeroize(slot);
+            *slot = gtk.key.clone();
+            ev.push(HsEvent::InstallGtk { key_id: gtk.key_id, key: gtk.key, rsc });
+        }
+        if let Some(ig) = find_igtk_kde(data) {
+            if !self.igtks.contains(&Some(ig.key)) {
+                self.igtks[(ig.key_id & 1) as usize] = Some(ig.key);
+                ev.push(HsEvent::InstallIgtk { key_id: ig.key_id, key: ig.key, ipn: ig.ipn });
+            }
+        }
     }
 
     fn err(msg: &'static str) -> Vec<HsEvent> {
@@ -1330,7 +1355,7 @@ impl Supplicant {
                 None => return Self::err("message 3 key data unwrap failed"),
             }
         } else {
-            k.key_data.to_vec()
+            return Self::err("message 3 key data is not encrypted");
         };
         if let Some((rsne, rsnxe)) = self.ap_ies.as_ref() {
             let m3 = find_element(&data, 48);
@@ -1362,14 +1387,7 @@ impl Supplicant {
         if !self.complete {
             self.complete = true;
             ev.push(HsEvent::InstallPtk(ptk.tk));
-            ev.push(HsEvent::InstallGtk {
-                key_id: gtk.key_id,
-                key: gtk.key,
-                rsc: k.rsc,
-            });
-            if let Some(ig) = find_igtk_kde(&data) {
-                ev.push(HsEvent::InstallIgtk { key_id: ig.key_id, key: ig.key, ipn: ig.ipn });
-            }
+            self.group_keys(gtk, k.rsc, &data, &mut ev);
             if let Some(td) = find_td_kde(&data) { ev.push(HsEvent::TransitionDisable(td)); }
             ev.push(HsEvent::Complete);
         }
@@ -1392,7 +1410,7 @@ impl Supplicant {
                 None => return Self::err("group key data unwrap failed"),
             }
         } else {
-            k.key_data.to_vec()
+            return Self::err("group key data is not encrypted");
         };
         let Some(gtk) = find_gtk_kde(&data) else {
             return Self::err("group message has no GTK");
@@ -1410,17 +1428,8 @@ impl Supplicant {
             &[],
         );
         eapol_set_mic(&ptk.kck, &mut reply);
-        let mut ev = vec![
-            HsEvent::Send(reply),
-            HsEvent::InstallGtk {
-                key_id: gtk.key_id,
-                key: gtk.key,
-                rsc: k.rsc,
-            },
-        ];
-        if let Some(ig) = find_igtk_kde(&data) {
-            ev.push(HsEvent::InstallIgtk { key_id: ig.key_id, key: ig.key, ipn: ig.ipn });
-        }
+        let mut ev = vec![HsEvent::Send(reply)];
+        self.group_keys(gtk, k.rsc, &data, &mut ev);
         ev
     }
 }
@@ -1602,6 +1611,12 @@ pub fn tkip_tsc(iv: &[u8]) -> Option<(u64, u8)> {
 /// (TSC0 first): (iv32, iv16).
 pub fn tkip_rsc_split(rsc: &[u8; 8]) -> (u32, u16) {
     (u32::from_le_bytes([rsc[2], rsc[3], rsc[4], rsc[5]]), u16::from_le_bytes([rsc[0], rsc[1]]))
+}
+
+/// The packet number of a key RSC field: the last one the AP has sent with
+/// the key (CCMP and TKIP, lowest byte first).
+pub fn rsc_pn(rsc: &[u8; 8]) -> u64 {
+    u64::from_le_bytes([rsc[0], rsc[1], rsc[2], rsc[3], rsc[4], rsc[5], 0, 0])
 }
 
 /// Decrypt a TKIP MPDU body (ciphertext followed by the 4-byte ICV) in

@@ -41,6 +41,7 @@ def main():
         print(f"podman_run_smoke: {'PASS' if ok else 'FAIL'} " + ("" if ok else f"rc={rc} " + out.strip()[-300:].replace("\n", " | ")), flush=True)
         return 0 if ok else 1
     finally:
+        driver.print_abi_answers(ser, arch)
         try:
             ser.close()
         except Exception:

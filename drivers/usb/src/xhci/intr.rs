@@ -85,7 +85,6 @@ pub struct IntrPipe {
     dci: usize,
     ep_addr: u8,
     iface: u8,
-    chunk: usize,
     /// (TRB pointer, buffer index) of every TD on the ring, oldest first.
     pending: Vec<(u64, u8)>,
     state: State,
@@ -108,13 +107,12 @@ impl IntrPipe {
     /// Queue TDs on every free buffer. Lock held.
     fn prime(&mut self, x: &mut Xhci) {
         let Some(ep) = x.ep_mut(self.slot, self.dci) else { return };
-        let Some(buf) = ep.bounce.as_ref() else { return };
-        let base = buf.phys();
+        let Some(base) = ep.bounce.as_ref().map(|b| b.phys()) else { return };
         let mut queued = false;
         for idx in 0..NTDS as u8 {
             if self.pending.iter().any(|p| p.1 == idx) { continue; }
-            let t = Trb::new(TRB_NORMAL, base + (idx as usize * self.chunk) as u64,
-                             self.chunk as u32, TRB_ISP | TRB_IOC);
+            let Some((off, len)) = ep.buf_at(idx as usize) else { break };
+            let t = Trb::new(TRB_NORMAL, base + off as u64, len as u32, TRB_ISP | TRB_IOC);
             let mut p = [0u64; 1];
             ep.ring.enqueue_td(&[t], &mut p);
             self.pending.push((p[0], idx));
@@ -217,22 +215,21 @@ impl IntrPipe {
     }
 
     fn harvest(&mut self, x: &mut Xhci, out: &mut Reports) {
-        let (slot, dci, chunk) = (self.slot, self.dci, self.chunk);
+        let (slot, dci) = (self.slot, self.dci);
         let Some(ep) = x.ep_mut(slot, dci) else { self.state = State::Dead; return };
         if ep.events.is_empty() { return; }
-        // Disjoint fields: the filed events and the report buffers.
-        let Endpoint { events, bounce, .. } = ep;
-        let Some(buf) = bounce.as_ref() else { self.state = State::Dead; return };
+        let Some(buf) = ep.bounce.as_ref() else { self.state = State::Dead; return };
         buf.sync_for_cpu();
         let mut failed: Option<u8> = None;
-        for ev in events.iter() {
+        for ev in ep.events.iter() {
             let Some(k) = self.pending.iter().position(|p| p.0 == ev.ptr) else { continue };
             let (_, idx) = self.pending.remove(k);
             match ev.cc {
                 CC_SUCCESS | CC_SHORT => {
+                    let Some((off, chunk)) = ep.buf_at(idx as usize) else { continue };
                     let len = chunk.saturating_sub(ev.residual as usize).min(REPORT_MAX);
                     if len > 0 && out.n < NTDS {
-                        buf.copy_out(idx as usize * chunk, &mut out.data[out.n][..len]);
+                        buf.copy_out(off, &mut out.data[out.n][..len]);
                         out.len[out.n] = len as u8;
                         out.n += 1;
                     }
@@ -242,7 +239,7 @@ impl IntrPipe {
         }
         // `clear`, not `take`: the vector keeps its capacity, so filing
         // events from IRQ context never allocates.
-        events.clear();
+        ep.events.clear();
         if let Some(cc) = failed {
             self.recoveries += 1;
             if self.recoveries > MAX_RECOVERIES {
@@ -308,6 +305,23 @@ pub struct HidPipe {
     pub pipe: IntrPipe,
 }
 
+/// The interrupt-IN endpoint of `d`, with its [`NTDS`] report buffers.
+fn report_ep(d: &HidIfaceDesc, speed: u8, dma32: bool) -> Result<Endpoint, &'static str> {
+    let mps = d.mps & 0x7FF;
+    // HS periodic: bits 12:11 are additional transactions per µframe.
+    let burst = if speed >= SPEED_SS { d.ss_burst }
+        else if speed == SPEED_HS { ((d.mps >> 11) & 3) as u8 } else { 0 };
+    let ring = ProducerRing::new(dma32).ok_or("oom: interrupt ring")?;
+    let mut ep = Endpoint::new(ring, EP_TYPE_INTR_IN, mps, burst, interval_field(speed, false, d.interval), mps.max(8))
+        .with_bufs(NTDS, (mps as usize).clamp(8, 1024), dma32).ok_or("oom: report buffers")?;
+    ep.esit = if speed >= SPEED_SS && d.ss_bytes_per_interval != 0 {
+        d.ss_bytes_per_interval as u32
+    } else {
+        mps as u32 * (burst as u32 + 1)
+    };
+    Ok(ep)
+}
+
 /// Configure every boot HID interface in `ifaces` on `slot`: endpoint
 /// contexts (one Configure Endpoint), SET_CONFIGURATION, then per interface
 /// SET_INTERFACE (alt ≠ 0), SET_PROTOCOL(boot), SET_IDLE(0) and, for a
@@ -315,45 +329,9 @@ pub struct HidPipe {
 pub(super) fn setup_hid(hc: &Arc<Hc>, slot: u8, speed: u8, config_value: u8,
                         ifaces: &[HidIfaceDesc], leds: u8) -> Result<Vec<HidPipe>, &'static str> {
     let dma32 = hc.lock().dma32;
-    let mut add = 0u32;
-    {
-        let mut x = hc.lock();
-        let s = x.slot_mut(slot).ok_or("slot vanished")?;
-        for d in ifaces {
-            let dci = dci_of(d.ep_addr);
-            let mps = d.mps & 0x7FF;
-            // HS periodic: bits 12:11 are additional transactions per µframe.
-            let (burst, mult) = if speed >= SPEED_SS {
-                (d.ss_burst, 0u32)
-            } else if speed == SPEED_HS {
-                (((d.mps >> 11) & 3) as u8, 0u32)
-            } else {
-                (0, 0)
-            };
-            let esit = if speed >= SPEED_SS && d.ss_bytes_per_interval != 0 {
-                d.ss_bytes_per_interval as u32
-            } else {
-                mps as u32 * (burst as u32 + 1) * (mult + 1)
-            };
-            let chunk = (mps as usize).clamp(8, 1024);
-            let ring = ProducerRing::new(dma32).ok_or("oom: interrupt ring")?;
-            let bounce = DmaBuf::new((NTDS * chunk).next_power_of_two().max(4096), dma32)
-                .ok_or("oom: report buffers")?;
-            let mut ep = Endpoint::new(ring, EP_TYPE_INTR_IN, mps, burst,
-                                       interval_field(speed, false, d.interval), mps.max(8));
-            ep.esit = esit;
-            ep.bounce = Some(bounce);
-            s.eps[dci] = Some(ep);
-            add |= 1 << dci;
-        }
-    }
-    let in_phys = hc.lock().build_configure_input(slot, 0, add).ok_or("slot vanished")?;
-    let (cc, _) = run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, in_phys, 0, (slot as u32) << 24))
-        .map_err(|_| "Configure Endpoint timed out")?;
-    if cc != CC_SUCCESS {
-        usb_dbg!("[XHCI] Configure Endpoint (HID) cc={}\n", cc);
-        return Err("Configure Endpoint failed");
-    }
+    let mut eps = Vec::with_capacity(ifaces.len());
+    for d in ifaces { eps.push((dci_of(d.ep_addr), report_ep(d, speed, dma32)?)); }
+    configure_eps(hc, slot, eps)?;
     control(hc, slot, 0x00, 9, config_value as u16, 0, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
         .map_err(|_| "SET_CONFIGURATION failed")?;
 
@@ -377,9 +355,8 @@ pub(super) fn setup_hid(hc: &Arc<Hc>, slot: u8, speed: u8, config_value: u8,
             let _ = control(hc, slot, 0x21, HID_SET_REPORT, 0x0200, i, CtrlData::Out(&[leds]), ENUM_CTRL_TIMEOUT_MS);
         }
         let dci = dci_of(d.ep_addr);
-        let chunk = ((d.mps & 0x7FF) as usize).clamp(8, 1024);
         let mut pipe = IntrPipe {
-            hc: hc.clone(), slot, dci, ep_addr: d.ep_addr, iface: d.iface, chunk,
+            hc: hc.clone(), slot, dci, ep_addr: d.ep_addr, iface: d.iface,
             pending: Vec::with_capacity(NTDS), state: State::Running, recoveries: 0, cmd_deadline: 0,
             ctrl: None, ctrl_broken: false, reported_gone: false,
         };
@@ -401,37 +378,13 @@ pub fn open_on(f: &super::isoch::UsbFunction, d: &HidIfaceDesc) -> Result<IntrPi
     let (slot, speed) = (f.slot, f.speed);
     let dma32 = hc.lock().dma32;
     let dci = dci_of(d.ep_addr);
-    let mps = d.mps & 0x7FF;
-    let (burst, mult) = if speed >= SPEED_SS { (d.ss_burst, 0u32) }
-        else if speed == SPEED_HS { (((d.mps >> 11) & 3) as u8, 0u32) } else { (0, 0) };
-    let esit = if speed >= SPEED_SS && d.ss_bytes_per_interval != 0 {
-        d.ss_bytes_per_interval as u32
-    } else {
-        mps as u32 * (burst as u32 + 1) * (mult + 1)
-    };
-    let chunk = (mps as usize).clamp(8, 1024);
-    {
-        let mut x = hc.lock();
-        let s = x.slot_mut(slot).ok_or("slot vanished")?;
-        let ring = ProducerRing::new(dma32).ok_or("oom: interrupt ring")?;
-        let bounce = DmaBuf::new((NTDS * chunk).next_power_of_two().max(4096), dma32)
-            .ok_or("oom: report buffers")?;
-        let mut ep = Endpoint::new(ring, EP_TYPE_INTR_IN, mps, burst,
-                                   interval_field(speed, false, d.interval), mps.max(8));
-        ep.esit = esit;
-        ep.bounce = Some(bounce);
-        s.eps[dci] = Some(ep);
-    }
-    let in_phys = hc.lock().build_configure_input(slot, 0, 1 << dci).ok_or("slot vanished")?;
-    let (cc, _) = run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, in_phys, 0, (slot as u32) << 24))
-        .map_err(|_| "Configure Endpoint timed out")?;
-    if cc != CC_SUCCESS { return Err("Configure Endpoint failed"); }
+    configure_eps(hc, slot, alloc::vec![(dci, report_ep(d, speed, dma32)?)])?;
     if d.alt != 0 {
         control(hc, slot, 0x01, 11, d.alt as u16, d.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
             .map_err(|_| "SET_INTERFACE failed")?;
     }
     let mut pipe = IntrPipe {
-        hc: hc.clone(), slot, dci, ep_addr: d.ep_addr, iface: d.iface, chunk,
+        hc: hc.clone(), slot, dci, ep_addr: d.ep_addr, iface: d.iface,
         pending: Vec::with_capacity(NTDS), state: State::Running, recoveries: 0, cmd_deadline: 0,
         ctrl: None, ctrl_broken: false, reported_gone: false,
     };

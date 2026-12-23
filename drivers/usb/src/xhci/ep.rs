@@ -41,34 +41,24 @@ pub fn config_eps(f: &UsbFunction, iface: u8, alt: u8, set_alt: bool) -> Result<
     let hc = &f.hc;
     let eps: Vec<EpDesc> = scan_eps(&f.cfg, iface, alt).into_iter().filter(|e| matches!(e.attr & 3, 2 | 3)).collect();
     let dma32 = hc.lock().dma32;
-    let mut mask = 0u32;
-    {
-        let mut x = hc.lock();
-        let s = x.slot_mut(f.slot).ok_or("slot vanished")?;
-        for e in &eps {
-            let dci = dci_of(e.addr);
-            if s.eps.get(dci).map_or(true, |x| x.is_some()) { continue; }
-            let (intr, inp) = (e.attr & 3 == 3, e.addr & 0x80 != 0);
-            let ty = match (intr, inp) {
-                (false, true) => EP_TYPE_BULK_IN, (false, false) => EP_TYPE_BULK_OUT,
-                (true, true) => EP_TYPE_INTR_IN, (true, false) => EP_TYPE_INTR_OUT,
-            };
-            let mps = e.mps & 0x7FF;
-            let burst = if f.speed >= SPEED_SS { e.burst } else if f.speed == SPEED_HS && intr { ((e.mps >> 11) & 3) as u8 } else { 0 };
-            let interval = if intr { interval_field(f.speed, false, e.interval) } else { 0 };
-            let ring = ProducerRing::new(dma32).ok_or("oom: endpoint ring")?;
-            let mut ep = Endpoint::new(ring, ty, mps, burst, interval, if intr { mps.max(8) } else { 3072 });
-            if intr { ep.esit = mps as u32 * (burst as u32 + 1); }
-            s.eps[dci] = Some(ep);
-            mask |= 1 << dci;
-        }
+    let mut add: Vec<(usize, Endpoint)> = Vec::new();
+    for e in &eps {
+        let dci = dci_of(e.addr);
+        if hc.lock().ep_mut(f.slot, dci).is_some() { continue; }
+        let (intr, inp) = (e.attr & 3 == 3, e.addr & 0x80 != 0);
+        let ty = match (intr, inp) {
+            (false, true) => EP_TYPE_BULK_IN, (false, false) => EP_TYPE_BULK_OUT,
+            (true, true) => EP_TYPE_INTR_IN, (true, false) => EP_TYPE_INTR_OUT,
+        };
+        let mps = e.mps & 0x7FF;
+        let burst = if f.speed >= SPEED_SS { e.burst } else if f.speed == SPEED_HS && intr { ((e.mps >> 11) & 3) as u8 } else { 0 };
+        let interval = if intr { interval_field(f.speed, false, e.interval) } else { 0 };
+        let ring = ProducerRing::new(dma32).ok_or("oom: endpoint ring")?;
+        let mut ep = Endpoint::new(ring, ty, mps, burst, interval, if intr { mps.max(8) } else { 3072 });
+        if intr { ep.esit = mps as u32 * (burst as u32 + 1); }
+        add.push((dci, ep));
     }
-    if mask != 0 {
-        let in_phys = hc.lock().build_configure_input(f.slot, 0, mask).ok_or("slot vanished")?;
-        let (cc, _) = run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, in_phys, 0, (f.slot as u32) << 24))
-            .map_err(|_| "Configure Endpoint timed out")?;
-        if cc != CC_SUCCESS { return Err("Configure Endpoint failed"); }
-    }
+    configure_eps(hc, f.slot, add)?;
     if set_alt || alt != 0 {
         control(hc, f.slot, 0x01, 11, alt as u16, iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
             .map_err(|_| "SET_INTERFACE failed")?;
@@ -76,21 +66,23 @@ pub fn config_eps(f: &UsbFunction, iface: u8, alt: u8, set_alt: bool) -> Result<
     Ok(())
 }
 
-/// Whether endpoint `ep` has a transfer ring.
+/// Whether endpoint `ep` has a transfer ring. Never true for endpoint 0,
+/// which has only control transfers.
 pub fn configured(f: &UsbFunction, ep: u8) -> bool {
-    f.hc.lock().ep_mut(f.slot, dci_of(ep)).is_some()
+    dci_of(ep) >= 2 && f.hc.lock().ep_mut(f.slot, dci_of(ep)).is_some()
 }
 
 /// One synchronous transfer (IN when bit 7 of `ep` is set). Ok(bytes). A short packet ends it.
 pub fn xfer(f: &UsbFunction, ep: u8, buf: &mut [u8], timeout_ms: u32) -> Result<usize, UsbErr> {
     let dci = dci_of(ep);
+    if dci < 2 { return Err(UsbErr::Disconnected); }
     if ep & 0x80 != 0 { bulk(&f.hc, f.slot, dci, None, Some(buf), timeout_ms) }
     else { bulk(&f.hc, f.slot, dci, Some(&*buf), None, timeout_ms) }
 }
 
 /// Reset the endpoint on the host side and CLEAR_FEATURE(ENDPOINT_HALT) on the device.
 pub fn clear_halt(f: &UsbFunction, ep: u8) -> Result<(), UsbErr> {
-    reset_ep_toggle(&f.hc, f.slot, dci_of(ep))?;
+    if dci_of(ep) >= 2 { reset_ep_toggle(&f.hc, f.slot, dci_of(ep))?; }
     control(&f.hc, f.slot, 0x02, 1, 0, ep as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS)?;
     Ok(())
 }

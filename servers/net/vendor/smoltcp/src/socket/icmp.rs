@@ -14,7 +14,7 @@ use crate::wire::{Icmpv4Packet, Icmpv4Repr, Ipv4Repr};
 #[cfg(feature = "proto-ipv6")]
 use crate::wire::{Icmpv6Packet, Icmpv6Repr, Ipv6Repr};
 use crate::wire::{IpAddress, IpListenEndpoint, IpProtocol, IpRepr};
-use crate::wire::{UdpPacket, UdpRepr};
+use crate::wire::{UdpPacket, UDP_HEADER_LEN};
 
 /// Error returned by [`Socket::bind`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -143,6 +143,11 @@ impl<'a> Socket<'a> {
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
         }
+    }
+
+    /// LEANDROS: what the socket is bound to.
+    pub fn endpoint(&self) -> Endpoint {
+        self.endpoint
     }
 
     /// Register a waker for receive operations.
@@ -421,7 +426,7 @@ impl<'a> Socket<'a> {
 
     /// Filter determining which packets received by the interface are appended to
     /// the given sockets received buffer.
-    pub(crate) fn accepts(&self, cx: &mut Context, ip_repr: &IpRepr, icmp_repr: &IcmpRepr) -> bool {
+    pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, icmp_repr: &IcmpRepr) -> bool {
         match (&self.endpoint, icmp_repr) {
             // If we are bound to ICMP errors associated to a UDP port, only
             // accept Destination Unreachable or Time Exceeded messages with
@@ -431,39 +436,27 @@ impl<'a> Socket<'a> {
             (
                 &Endpoint::Udp(endpoint),
                 &IcmpRepr::Ipv4(
-                    Icmpv4Repr::DstUnreachable { data, header, .. }
-                    | Icmpv4Repr::TimeExceeded { data, header, .. },
+                    Icmpv4Repr::DstUnreachable { data, .. }
+                    | Icmpv4Repr::TimeExceeded { data, .. },
                 ),
             ) if endpoint.addr.is_none() || endpoint.addr == Some(ip_repr.dst_addr()) => {
-                let packet = UdpPacket::new_unchecked(data);
-                match UdpRepr::parse(
-                    &packet,
-                    &header.src_addr.into(),
-                    &header.dst_addr.into(),
-                    &cx.checksum_caps(),
-                ) {
-                    Ok(repr) => endpoint.port == repr.src_port,
-                    Err(_) => false,
-                }
+                // LEANDROS: an error quotes as little as 8 bytes of the
+                // datagram, so its length and checksum say nothing here.
+                data.len() >= UDP_HEADER_LEN
+                    && UdpPacket::new_unchecked(data).src_port() == endpoint.port
             }
             #[cfg(feature = "proto-ipv6")]
             (
                 &Endpoint::Udp(endpoint),
                 &IcmpRepr::Ipv6(
-                    Icmpv6Repr::DstUnreachable { data, header, .. }
-                    | Icmpv6Repr::TimeExceeded { data, header, .. },
+                    Icmpv6Repr::DstUnreachable { data, .. }
+                    | Icmpv6Repr::TimeExceeded { data, .. },
                 ),
             ) if endpoint.addr.is_none() || endpoint.addr == Some(ip_repr.dst_addr()) => {
-                let packet = UdpPacket::new_unchecked(data);
-                match UdpRepr::parse(
-                    &packet,
-                    &header.src_addr.into(),
-                    &header.dst_addr.into(),
-                    &cx.checksum_caps(),
-                ) {
-                    Ok(repr) => endpoint.port == repr.src_port,
-                    Err(_) => false,
-                }
+                // LEANDROS: an error quotes as little as 8 bytes of the
+                // datagram, so its length and checksum say nothing here.
+                data.len() >= UDP_HEADER_LEN
+                    && UdpPacket::new_unchecked(data).src_port() == endpoint.port
             }
             // If we are bound to a specific ICMP identifier value, only accept an
             // Echo Request/Reply with the identifier field matching the endpoint
@@ -579,7 +572,17 @@ impl<'a> Socket<'a> {
                             return Ok(());
                         }
                     };
-                    let packet = Icmpv4Packet::new_unchecked(&*packet_buf);
+                    // LEANDROS: the queue holds what a program wrote.
+                    let packet = match Icmpv4Packet::new_checked(&*packet_buf) {
+                        Ok(x) => x,
+                        Err(_) => {
+                            net_trace!(
+                                "icmp:{}: malformed packet in queue, dropping",
+                                remote_endpoint
+                            );
+                            return Ok(());
+                        }
+                    };
                     let repr = match Icmpv4Repr::parse(&packet, &ChecksumCapabilities::ignored()) {
                         Ok(x) => x,
                         Err(_) => {
@@ -611,7 +614,16 @@ impl<'a> Socket<'a> {
                             return Ok(());
                         }
                     };
-                    let packet = Icmpv6Packet::new_unchecked(&*packet_buf);
+                    let packet = match Icmpv6Packet::new_checked(&*packet_buf) {
+                        Ok(x) => x,
+                        Err(_) => {
+                            net_trace!(
+                                "icmp:{}: malformed packet in queue, dropping",
+                                remote_endpoint
+                            );
+                            return Ok(());
+                        }
+                    };
                     let repr = match Icmpv6Repr::parse(
                         &src_addr.into(),
                         &dst_addr.into(),
@@ -661,7 +673,7 @@ impl<'a> Socket<'a> {
 #[cfg(test)]
 mod tests_common {
     pub use super::*;
-    pub use crate::wire::IpAddress;
+    pub use crate::wire::{IpAddress, UdpRepr};
 
     pub fn buffer(packets: usize) -> PacketBuffer<'static> {
         PacketBuffer::new(vec![PacketMetadata::EMPTY; packets], vec![0; 66 * packets])
@@ -1267,5 +1279,100 @@ mod test_ipv6 {
             Ok((&*packet.into_inner(), REMOTE_IPV6.into()))
         );
         assert!(!socket.can_recv());
+    }
+}
+
+/// LEANDROS: whatever is queued, `dispatch` sends a well-formed message or none.
+#[cfg(all(test, feature = "proto-ipv4", feature = "proto-ipv6", feature = "medium-ethernet"))]
+mod test_queued_messages {
+    use super::tests_common::*;
+    use crate::phy::Medium;
+    use crate::tests::setup;
+    use crate::wire::{Ipv4Address, Ipv6Address};
+
+    fn out(data: &[u8], to: IpAddress) -> bool {
+        let (mut iface, _, _) = setup(Medium::Ethernet);
+        let mut s = socket(
+            PacketBuffer::new(vec![PacketMetadata::EMPTY; 1], vec![0; 64]),
+            PacketBuffer::new(vec![PacketMetadata::EMPTY; 1], vec![0; 2048]),
+        );
+        s.bind(Endpoint::Raw).unwrap();
+        s.send_slice(data, to).unwrap();
+        let mut sent = false;
+        s.dispatch(iface.context(), |_, (ip, repr)| {
+            sent = true;
+            let caps = ChecksumCapabilities::default();
+            let mut b = vec![0xa5; repr_len(&repr)];
+            match repr {
+                IcmpRepr::Ipv4(r) => r.emit(&mut Icmpv4Packet::new_unchecked(&mut b[..]), &caps),
+                IcmpRepr::Ipv6(r) => r.emit(
+                    &ip.src_addr(),
+                    &ip.dst_addr(),
+                    &mut Icmpv6Packet::new_unchecked(&mut b[..]),
+                    &caps,
+                ),
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert!(!s.send_pending());
+        sent
+    }
+
+    fn repr_len(r: &IcmpRepr) -> usize {
+        match r {
+            IcmpRepr::Ipv4(r) => r.buffer_len(),
+            IcmpRepr::Ipv6(r) => r.buffer_len(),
+        }
+    }
+
+    #[test]
+    fn test_short_messages_are_dropped() {
+        let v4 = IpAddress::Ipv4(Ipv4Address([192, 168, 1, 2]));
+        let v6 = IpAddress::Ipv6(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
+        for (to, ty) in [(v4, 8u8), (v6, 128)] {
+            let m = [ty, 0, 0, 0, 1, 2, 3, 4, 5];
+            for n in 0..8 {
+                assert!(!out(&m[..n], to), "{to} {n}");
+            }
+            assert!(out(&m[..8], to));
+            assert!(out(&m, to));
+        }
+    }
+
+    #[test]
+    fn test_any_message_is_sent_whole_or_dropped() {
+        let v4 = IpAddress::Ipv4(Ipv4Address([192, 168, 1, 2]));
+        let v6 = IpAddress::Ipv6(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut sent = 0;
+        for i in 0..200_000usize {
+            let n = if i % 50 == 0 { 1400 + next() as usize % 600 } else { next() as usize % 160 };
+            let mut m: Vec<u8> = (0..n).map(|_| next() as u8).collect();
+            // Mostly code 0 and small option lengths, or little gets past the first check.
+            if n > 1 && next() % 4 != 0 {
+                m[1] = 0;
+            }
+            for at in [8usize, 16, 24, 40] {
+                if n > at + 1 && next() % 2 == 0 {
+                    m[at] = 1 + next() as u8 % 5;
+                    m[at + 1] = next() as u8 % 8;
+                }
+            }
+            let known = [1u8, 2, 3, 4, 128, 129, 130, 133, 134, 135, 136, 137, 143];
+            let known4 = [0u8, 3, 8, 11];
+            let to = if i % 3 == 0 { v4 } else { v6 };
+            if n > 0 {
+                m[0] = if to == v4 { known4[i % 4] } else { known[i % 13] };
+            }
+            sent += out(&m, to) as usize;
+        }
+        assert!(sent > 10_000, "{sent}");
     }
 }
