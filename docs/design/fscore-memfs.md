@@ -174,6 +174,8 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
   per mount binding. With every tmpfs mount now a memfs, the budget ran out; `sb_bound` then returned None and `MemFs::write`
   answered EIO. The table is now chunked (512 slots per chunk, 4096 chunks, allocated on demand) and `latest(port)` walks a
   per-port hash chain (`head[port % 1024]`, `Slot::prev`), so lookups stay O(1) however many dead slots there are.
+  Since 2026-12 (`fast/slots.rs`) the place of a mount that is gone is used again once 1024 younger ones are gone too: chains and
+  `port_ino_of_key` no longer get longer with every mount since boot, and the limit is 262144 mounts at a time.
 * vfs `MOUNTS` (legacy mount entries) is a growable `Vec` (it was a fixed 128 and silently dropped registrations when full); a mount reserves its slot
   with `mount_slot` before it makes anything and gives it to `register_mount`.
 * With `tmpfs.memfs=0`, `rmdir` of a pool-tmpfs instance root answers EBUSY like a mount point.

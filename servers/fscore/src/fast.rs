@@ -85,6 +85,9 @@ pub fn key_of(sb: SbId, ino: u64) -> Option<u64> {
     if ino >= 1u64 << 40 || sb.0 as u64 + 1 >= 1u64 << 24 { return None; }
     Some(((sb.0 as u64 + 1) << 40) | ino)
 }
+#[cfg(any(feature = "kernel", test))]
+#[cfg_attr(not(feature = "kernel"), allow(dead_code))]
+mod slots;
 #[cfg(feature = "kernel")]
 mod table;
 /// The per-boot port -> backend table and the direct-call entry points (kernel only: it is global state
