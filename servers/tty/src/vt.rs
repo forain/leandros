@@ -1518,6 +1518,12 @@ pub fn graphical_vt_of(pid: u32) -> Option<usize> {
     vt_of_login(sched::audit::session_of(pid)?).filter(|v| v.1).map(|v| v.0)
 }
 
+/// The thread group whose graphical session VT `n` (1-based) belongs to, 0 for none.
+pub fn session_holder(n: usize) -> u32 {
+    let m = MODES.lock();
+    n.checked_sub(1).and_then(|i| m.get(i)).map_or(0, |v| v.session)
+}
+
 /// True while a `VT_PROCESS` release is outstanding: the outgoing console has
 /// been asked to let go of the display and has not yet answered. [`ACTIVE`]
 /// still names the outgoing VT in that window, so anything derived from it (DRM

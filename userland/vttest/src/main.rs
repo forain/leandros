@@ -3185,6 +3185,62 @@ unsafe fn t_evdev_leader_places(tty0: c_int) -> bool {
     report(NAME, shown && told && b == [16, 16])
 }
 
+/// Once the process that holds the graphical session opens an input device
+/// itself, the session's others open none but gamepads and lose what they had;
+/// what it hands on works, and its opens do not take the places of root. That
+/// ends with the session.
+unsafe fn t_evdev_broker(tty0: c_int) -> bool {
+    const NAME: &[u8] = b"evdev_broker";
+    let (Some((u1, pad)), Some((u2, combo))) = (make_pad(false), make_pad(true)) else { return report(NAME, false); };
+    let (mut go, mut up) = ([-1 as c_int; 2], [-1 as c_int; 2]);
+    if pipe(go.as_mut_ptr()) != 0 || pipe(up.as_mut_ptr()) != 0 { return report(NAME, false); }
+    let mut b = [255u8; 9];
+    let worker = fork();
+    if worker == 0 {
+        let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
+        if t4 < 0 || !new_login() || set_mode(t4, KD_GRAPHICS) != 0 { exit(8); }
+        write(up[1], b.as_ptr() as *const c_void, 1);
+        read(go[0], b.as_mut_ptr() as *mut c_void, 1); // the VT is on screen
+        let before = Reader::new();
+        b[0] = before.try_start(1000) as u8;
+        let mine = kbd();
+        b[1] = before.verdict() as u8;
+        b[2] = open_as_user(0, false) as u8;
+        b[3] = open_as_user(combo, false) as u8;
+        b[4] = open_as_user(pad, false) as u8;
+        let c = fork();
+        if c == 0 { setgid(104); setuid(1000); exit(revoked(mine)); }
+        let mut st: c_int = -1;
+        waitpid(c, &mut st, 0);
+        b[5] = (st >> 8) as u8;
+        b[6] = 1;
+        while b[6] < 100 && kbd() >= 0 { b[6] += 1; }
+        write(up[1], b.as_ptr() as *const c_void, 7);
+        read(go[0], b.as_mut_ptr() as *mut c_void, 1); // root has looked
+        set_mode(t4, KD_TEXT);
+        set_mode(t4, KD_GRAPHICS);
+        b[0] = open_as_user(0, false) as u8;
+        write(up[1], b.as_ptr() as *const c_void, 1);
+        loop { sleep_ms(1000); }
+    }
+    let shown = poll_in(up[0], 5000) && read(up[0], b.as_mut_ptr() as *mut c_void, 1) == 1 && switch_to(tty0, 4);
+    write(go[1], b"g".as_ptr() as *const c_void, 1);
+    b = [255; 9];
+    let told = poll_in(up[0], 10000) && read(up[0], b.as_mut_ptr() as *mut c_void, 7) == 7;
+    b[7] = (nodes() & 1) as u8;
+    write(go[1], b"g".as_ptr() as *const c_void, 1);
+    if poll_in(up[0], 10000) { read(up[0], b[8..].as_mut_ptr() as *mut c_void, 1); }
+    kill(worker, 9);
+    waitpid(worker, core::ptr::null_mut(), 0);
+    switch_to(tty0, 1);
+    for fd in [u1, u2, go[0], go[1], up[0], up[1]] { close(fd); }
+    out(b"  before, revoked, keyboard, both, pad, handed on, opens, root, next session:");
+    for v in b { out(b" "); out_int(v as c_int); }
+    out(b"\n");
+    let no = EACCES as u8;
+    report(NAME, shown && told && b[..6] == [0, 1, no, no, 0, 0] && (16..=32).contains(&b[6]) && b[7..] == [1, 0])
+}
+
 /// An open is one client: the grab that one of the processes sharing it took
 /// goes when another one revokes it, and any of them may release it.
 unsafe fn t_shared_open_grab() -> bool {
@@ -3297,7 +3353,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     out(b"vttest: virtual consoles\n");
     let mut passed = 0usize;
-    let total = 68usize;
+    let total = 69usize;
 
     if t_open_and_state(tty0) { passed += 1; }
     if t_activate(tty0) { passed += 1; }
@@ -3367,6 +3423,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if t_evdev_login_gate(tty0) { passed += 1; }
     if t_evdev_reader_limit(tty0) { passed += 1; }
     if t_evdev_leader_places(tty0) { passed += 1; }
+    if t_evdev_broker(tty0) { passed += 1; }
 
     // Whatever happened, leave the machine usable: VT 1, text mode, the
     // default keyboard mode. A suite that fails halfway through a KD_GRAPHICS

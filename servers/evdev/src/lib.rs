@@ -266,6 +266,9 @@ struct EvClient {
     user: Option<u32>,
     /// It has one of the [`LEADER_CLIENTS`] places.
     leader: bool,
+    /// Opened by the process that opens the devices of its graphical session,
+    /// see [`EvdevState::brokered`].
+    broker: bool,
     /// Opened by the node's mode alone, see [`open_node`].
     early: bool,
     /// Clock id selected with EVIOCSCLOCKID, plus one; 0 = never set, which
@@ -294,6 +297,7 @@ impl EvClient {
             graphical: false,
             user: None,
             leader: false,
+            broker: false,
             early: false,
             clk: 0,
         }
@@ -425,6 +429,11 @@ struct EvdevState {
     /// thread group)`: the first process of the login to open a keyboard,
     /// mouse or touchpad, as long as it lives.
     leaders: [(u32, u32); tty_server::vt::VT_COUNT],
+    /// The graphical session on each VT has its devices opened for it: the
+    /// process that holds it (`tty_server::vt::session_holder`), privileged and
+    /// in a login session, has opened an input device itself. Until the session
+    /// ends.
+    brokered: [bool; tty_server::vt::VT_COUNT],
 }
 
 impl EvdevState {
@@ -434,6 +443,7 @@ impl EvdevState {
             clients: [const { EvClient::empty() }; MAX_CLIENTS],
             tick: 0,
             leaders: [(0, 0); tty_server::vt::VT_COUNT],
+            brokered: [false; tty_server::vt::VT_COUNT],
         }
     }
 
@@ -497,6 +507,7 @@ impl EvdevState {
         c.graphical = o.graphical;
         c.user = o.user;
         c.leader = leader;
+        c.broker = o.broker;
         c.early = o.early;
         c.clk = 0;
         true
@@ -1518,13 +1529,15 @@ fn client_key(msg: &Message) -> (u32, u32) {
 #[derive(Clone, Copy)]
 struct Opener {
     vt: u32, system: bool, graphical: bool, user: Option<u32>, early: bool,
+    /// It opens the devices of its graphical session, see [`EvdevState::brokered`].
+    broker: bool,
     /// It may be its session's compositor: the entry of `EvdevState::leaders`
     /// it replaces or has, and its own.
     leads: Option<((u32, u32), (u32, u32))>,
 }
 
 /// The in-kernel console drain: it follows the VT on screen.
-const CONSOLE_OPENER: Opener = Opener { vt: 0, system: true, graphical: false, user: None, early: false, leads: None };
+const CONSOLE_OPENER: Opener = Opener { vt: 0, system: true, graphical: false, user: None, early: false, broker: false, leads: None };
 
 /// open(2) of node `dev` by task `pid`, after the check of the node's mode.
 /// 0, or a negative errno.
@@ -1535,6 +1548,12 @@ const CONSOLE_OPENER: Opener = Opener { vt: 0, system: true, graphical: false, u
 /// session (`/proc/<pid>/sessionid`) of the VT on screen. A gamepad opens for
 /// the login session of any VT. A login without a VT, as over ssh, and a
 /// service have neither: EACCES.
+///
+/// Where the process that holds the graphical session opens the devices itself,
+/// as seatd and logind do, and hands them to the compositor, nobody else of the
+/// session opens a keyboard, a mouse or a touchpad, unless privileged: EACCES.
+/// What they had open before is revoked. Its opens count for the login's user and
+/// have the compositor's places.
 ///
 /// For a process without a login id the node's mode decides alone until a
 /// graphical session with one begins (`tty_server::vt::logins_kept`): the
@@ -1553,8 +1572,12 @@ fn open_node(dev: u32, open_id: u32, pid: u32) -> i32 {
         let sessions = SESSION_GEN.load(Ordering::SeqCst);
         let o = if sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN) {
             let g = tty_server::vt::graphical_vt_of(pid);
+            let me = sched::tgid_of(pid);
+            let login = sched::audit::of(pid).filter(|a| a.1 != sched::audit::UNSET
+                && g.map_or(false, |vt| tty_server::vt::session_holder(vt) == me));
             Opener { vt: g.unwrap_or_else(tty_server::vt::active) as u32,
-                     system: g.is_none(), graphical: g.is_some(), user: None, early: false, leads: None }
+                     system: g.is_none(), graphical: g.is_some(), user: login.map(|l| l.0), early: false,
+                     broker: login.is_some(), leads: login.map(|l| ((l.1, me), (l.1, me))) }
         } else if let Some((uid, login)) = sched::audit::of(pid).filter(|a| a.1 != sched::audit::UNSET) {
             let Some((vt, graphical)) = tty_server::vt::vt_of_login(login) else { return -13 };
             if !pad && vt != tty_server::vt::active() { return -13; }
@@ -1563,25 +1586,69 @@ fn open_node(dev: u32, open_id: u32, pid: u32) -> i32 {
                 let alive = l.0 == login && sched::audit::session_of(l.1) == Some(login);
                 (l == me || (!alive && !pad)).then_some((l, me))
             });
-            Opener { vt: vt as u32, system: false, graphical, user: Some(uid), early: false, leads }
+            Opener { vt: vt as u32, system: false, graphical, user: Some(uid), early: false, broker: false, leads }
         } else {
             if tty_server::vt::logins_kept() { return -13; }
             report_no_logins();
             let g = tty_server::vt::graphical_vt_of(pid);
             Opener { vt: g.unwrap_or_else(tty_server::vt::active) as u32, system: false,
-                     graphical: g.is_some(), user: Some(sched::euid_of(pid)), early: true, leads: None }
+                     graphical: g.is_some(), user: Some(sched::euid_of(pid)), early: true,
+                     broker: false, leads: None }
         };
         let f = unsafe { arch_interrupt_save() };
         let done = {
             let mut st = STATE.lock();
-            (SESSION_GEN.load(Ordering::SeqCst) == sessions).then(|| st.register(dev, open_id, pid, o))
+            (SESSION_GEN.load(Ordering::SeqCst) == sessions).then(|| {
+                if !o.graphical || o.user.is_none() { return (st.register(dev, open_id, pid, o), false); }
+                let i = o.vt as usize - 1;
+                if o.broker { if let Some((_, me)) = o.leads { st.leaders[i] = me; } }
+                else if !pad && st.brokered[i] { return (false, true); }
+                let placed = st.register(dev, open_id, pid, o);
+                (placed, o.broker && placed && !core::mem::replace(&mut st.brokered[i], true))
+            })
         };
         unsafe { arch_interrupt_restore(f); }
         match done {
-            Some(true) => { log_registration(dev, open_id, pid, o.vt); return 0; }
-            Some(false) => return -24, // EMFILE: no place
+            Some((true, first)) => {
+                if first { revoke_for_broker(o.vt); }
+                log_registration(dev, open_id, pid, o.vt);
+                return 0;
+            }
+            Some((false, refused)) => return if refused { -13 } else { -24 }, // EMFILE: no place
             None => {}
         }
+    }
+}
+
+/// The graphical session on VT `vt` has its devices opened for it from now on:
+/// what its processes opened themselves is revoked, but for gamepads.
+/// Task context, no lock held.
+fn revoke_for_broker(vt: u32) {
+    let mut woken = 0u32;
+    for i in 0..MAX_CLIENTS {
+        let own = |c: &EvClient| c.in_use && !c.revoked && c.vt == vt && c.graphical && c.user.is_some() && !c.broker;
+        let f = unsafe { arch_interrupt_save() };
+        let key = {
+            let st = STATE.lock();
+            let c = &st.clients[i];
+            own(c).then_some((c.dev_id, c.open_id, c.pid))
+        };
+        unsafe { arch_interrupt_restore(f); }
+        let Some((dev, open_id, pid)) = key.filter(|k| !uinput::is_gamepad(k.0 as usize)) else { continue };
+        let f = unsafe { arch_interrupt_save() };
+        {
+            let mut st = STATE.lock();
+            let c = &st.clients[i];
+            // Still the same open.
+            if own(c) && c.dev_id == dev && client_matches(c, open_id, pid) && st.revoke(dev, open_id, pid) == 0 {
+                tty_server::vt::stats::EV_REVOKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                woken |= 1 << dev;
+            }
+        }
+        unsafe { arch_interrupt_restore(f); }
+    }
+    for dev in 0..MAX_DEVICES as u32 {
+        if woken & (1 << dev) != 0 { wake_dev(dev); }
     }
 }
 
@@ -1642,6 +1709,11 @@ static SESSION_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 pub extern "C" fn evdev_vt_session(vt: u32, owner: u32, what: u32) {
     use tty_server::vt::{GRAPHICAL_STARTS, TEXT_ENDS};
     SESSION_GEN.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    if what != TEXT_ENDS {
+        let f = unsafe { arch_interrupt_save() };
+        if let Some(b) = STATE.lock().brokered.get_mut((vt as usize).wrapping_sub(1)) { *b = false; }
+        unsafe { arch_interrupt_restore(f); }
+    }
     let mut woken = 0u32;
     for i in 0..MAX_CLIENTS {
         let f = unsafe { arch_interrupt_save() };
