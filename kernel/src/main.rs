@@ -2009,6 +2009,9 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
     #[cfg(target_arch = "x86_64")]
     unsafe { power::init_acpi((*core::ptr::addr_of!(BOOT_INFO)).rsdp_addr, hhdm_offset); }
     early_mark(9);
+    // Which PCI buses are worth a probe: before the first walk over them, the USB handoff.
+    #[cfg(target_arch = "x86_64")]
+    drivers::pci::init_root_buses(unsafe { (*core::ptr::addr_of!(BOOT_INFO)).rsdp_addr }, hhdm_offset, cmdline_knob("pci.scan") == Some("flat"));
     // USB legacy (BIOS SMM) ownership of every xHCI/EHCI ends here, before
     // the i8042 probe, as Linux's PCI-fixup-time `quirk_usb_early_handoff`
     // does (`usb.early_handoff=0` defers it to the xHCI driver again).

@@ -329,6 +329,10 @@ pub unsafe fn find_power_info(rsdp_phys: u64, hhdm_offset: u64) -> Option<AcpiPo
     Some(p)
 }
 
+/// Does the AML contain the name segment `name`? A byte search: it may find a match inside other data (a false yes),
+/// never miss a name.
+pub fn aml_names(aml: &[u8], name: &[u8; 4]) -> bool { aml.windows(4).any(|w| w == name) }
+
 /// Call `f` with the AML of the DSDT and of every SSDT (raw table bytes,
 /// header included). For cheap byte-pattern scans, not interpretation.
 ///

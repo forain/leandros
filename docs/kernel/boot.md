@@ -171,6 +171,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `mm.fawin=`, `mm.faalign=`, `mm.faadapt=` | `16`, forward, `0` | fault-around window in pages, window alignment, adaptive growth | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `kstack.trace=` | `0` | `1` records the deepest kernel stacks per syscall in `/proc/kstackstat` | [invariants](invariants.md) |
+| `pci.scan=` | (auto) | `flat` probes all 256 PCI buses also in a virtual machine with one root bus | [drivers](../hardware/drivers.md) |
 | `usb-storage.fua=` | `1` | `0` never sends SCSI FUA writes | [drivers](../hardware/drivers.md) |
 | `net.syndiag=` | `0` | `1` traces SYN handling (diagnostic) | [networking](../servers/networking.md) |
 | `fscore.fillg=`, `fscore.pattr=`, `procfs.piddirs=`, `vfs.fastopen=`, `vfs.fast=` | `1`, `1`, `1`, `1`, `0` | fscore and VFS fast-path knobs | [fscore](../servers/fscore.md#kernel-command-line-knobs) |

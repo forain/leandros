@@ -284,15 +284,28 @@ pub fn scan() -> Vec<PciDevice> {
         #[cfg(target_arch = "aarch64")]
         mmio_next: 0x1000_0000,
         visited: [false; 256],
+        #[cfg(target_arch = "x86_64")]
+        behind: [false; 256],
         last_bus: 0,
     };
 
-    // x86_64: legacy config space reaches every bus, so probe all 256 flat.
+    // x86_64: legacy config space reaches every bus, so probe all 256 flat; with a single root bus only those a bridge leads
+    // to (see `init_root_buses`), in the same order. The firmware numbered the bridges, a bus behind one is always higher.
     // aarch64: only the ECAM slices that were mapped exist; walk the tree from
     // bus 0 through PCI-to-PCI bridges (secondary bus numbers), numbering any
     // bridge firmware left unconfigured, up to the ECAM window's last bus.
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     for bus in 0..=255u8 { scan_bus(&mut c, bus, false); }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let one = single_root();
+        for bus in 0..=255u8 {
+            if !one || bus == 0 || c.behind[bus as usize] { scan_bus(&mut c, bus, one); }
+        }
+        if one {
+            serial_line(format_args!("[PCI] one root bus: scanned {} of 256 buses (pci.scan=flat: all)", c.visited.iter().filter(|v| **v).count()));
+        }
+    }
     #[cfg(target_arch = "aarch64")]
     scan_bus(&mut c, 0, true);
 
@@ -311,11 +324,48 @@ static PCI_MAX_BUS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8:
 /// See [`PCI_MAX_BUS`].
 pub fn set_max_bus(bus: u8) { PCI_MAX_BUS.store(bus, core::sync::atomic::Ordering::Relaxed); }
 
+/// x86_64 virtual machine whose ACPI tables have no `_BBN` object: bus 0 is the only PCI root bus.
+#[cfg(target_arch = "x86_64")]
+static SINGLE_ROOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Is bus 0 the only root bus, so that a bus no bridge leads to need not be probed? False when that is not known.
+#[cfg(target_arch = "x86_64")]
+pub fn single_root() -> bool { SINGLE_ROOT.load(core::sync::atomic::Ordering::Relaxed) }
+
+/// Find out whether bus 0 is the only PCI root bus, before the first walk over the buses. Every probe of an empty slot is
+/// two VM exits in a virtual machine, about 16000 for all 256 buses. ACPI wants a `_BBN` for every other root bus (ACPI 6.5
+/// section 6.5.5; QEMU's expander bridges have it). A root bus without one, or with one only in a table that AML loads
+/// later, is not seen here: `flat` (boot option `pci.scan=flat`) keeps the probe of all buses, as on bare metal. No
+/// allocation.
+#[cfg(target_arch = "x86_64")]
+pub fn init_root_buses(rsdp_phys: u64, hhdm: u64, flat: bool) {
+    if flat || core::arch::x86_64::__cpuid(1).ecx & (1 << 31) == 0 { return; }
+    let (mut tables, mut bbn) = (0, false);
+    // SAFETY: the ACPI tables are readable through the HHDM.
+    unsafe { boot::acpi::for_each_aml_table(rsdp_phys, hhdm, &mut |aml| { tables += 1; bbn |= boot::acpi::aml_names(aml, b"_BBN"); }) };
+    SINGLE_ROOT.store(tables != 0 && !bbn, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bus behind the PCI-to-PCI bridge `bus:dev.func`, as the firmware numbered it. None: not a bridge, or not numbered.
+#[cfg(target_arch = "x86_64")]
+pub fn bus_behind(bus: u8, dev: u8, func: u8) -> Option<u8> {
+    // SAFETY: config space reads through the ports.
+    unsafe {
+        if pci_read_config_8(bus, dev, func, 0x0E) & 0x7f != 1 { return None; }
+        let r = pci_read_config(bus, dev, func, 0x18);
+        let (sec, sub) = ((r >> 8) as u8, (r >> 16) as u8);
+        (sec > bus && sub >= sec).then_some(sec)
+    }
+}
+
 struct ScanCtx {
     devices: Vec<PciDevice>,
     #[cfg(target_arch = "aarch64")]
     mmio_next: usize,
     visited: [bool; 256],
+    /// Buses that a bridge seen so far leads to.
+    #[cfg(target_arch = "x86_64")]
+    behind: [bool; 256],
     /// Highest bus number reached so far (for numbering new bridges).
     last_bus: u8,
 }
@@ -335,10 +385,17 @@ fn scan_bus(c: &mut ScanCtx, bus: u8, recurse: bool) {
     }
 }
 
+/// Note the bus behind a bridge; `scan` comes to it later. One the firmware left without a number has nothing behind it.
+#[cfg(target_arch = "x86_64")]
+fn scan_bridge(c: &mut ScanCtx, bus: u8, dev: u8, func: u8) {
+    if let Some(b) = bus_behind(bus, dev, func) { c.behind[b as usize] = true; }
+}
+
 /// Walk the bus behind a PCI-to-PCI bridge. A bridge whose secondary bus is
 /// unset (no firmware) is numbered here: secondary = next free bus,
 /// subordinate = the last bus found below it; on that path its memory window
 /// is also set to cover the BARs assigned to the devices behind it.
+#[cfg(not(target_arch = "x86_64"))]
 fn scan_bridge(c: &mut ScanCtx, bus: u8, dev: u8, func: u8) {
     let max = PCI_MAX_BUS.load(core::sync::atomic::Ordering::Relaxed);
     let busreg = unsafe { pci_read_config(bus, dev, func, 0x18) };
