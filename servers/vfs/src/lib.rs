@@ -12779,10 +12779,8 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             drop(tbls);
             let ofd = match kind { VnodeKind::TmpFile { ofd, .. } => ofd, _ => 0 };
             // A writable /proc/<tid>/comm snapshot: the bytes are the new name.
-            let setid;
             let comm_tid = {
                 let tmp = TMP_FILES.lock();
-                setid = tmp_has_setid(&tmp, idx);
                 let e = &tmp[idx];
                 if e.in_use() && e.ephemeral() && e.path().starts_with(PROC_COMM_W) {
                     let mut t = 0u32;
@@ -13037,13 +13035,23 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
                 sched::set_comm(tid, &name[..l]);
                 return val_reply(count as u64);
             }
-            // Looked up before TMP_FILES is retaken, and only for a file
-            // that has a set-ID bit to lose.
-            let kcred = if setid { cred_of(pid) } else { xattr::Cred::ROOT };
             // RLIMIT_FSIZE (RUN_QUEUE: before the tmpfs locks).
             let fsize = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
-            let mut tmp = TMP_FILES.lock();
-            if setid { tmp_kill_setid(&mut tmp, idx, &kcred); }
+            // The set-ID bits are looked at in the hold that writes: one that a chmod sets in between is dropped too. The
+            // caller's credentials (RUN_QUEUE: not under the tmpfs locks) are fetched only for a file that has a bit to lose.
+            let mut kcred = None;
+            let mut tmp = loop {
+                let t = TMP_FILES.lock();
+                if kcred.is_some() || !tmp_has_setid(&t, idx) { break t; }
+                drop(t);
+                kcred = Some(cred_of(pid));
+            };
+            if count != 0 {
+                match &kcred {
+                    Some(c) => tmp_kill_setid(&mut tmp, idx, c),
+                    None => { let o = tmp_owner(&tmp, idx); tmp_kill_filecap(&mut tmp, o) }
+                }
+            }
             let mut vmos = TMP_VMOS.lock();
             // The starting offset is read under TMP_FILES and the shared one
             // advanced before it is released, so writers sharing a description
@@ -18630,7 +18638,7 @@ fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool) -> 
         }
         let mut tmp = TMP_FILES.lock();
         return match tmp_find(&tmp, path) {
-            Some(idx) => { let o = tmp_owner(&tmp, idx); apply_chown(&mut tmp[o], &cred, uid, gid) }
+            Some(idx) => { let o = tmp_owner(&tmp, idx); apply_chown(&mut tmp, o, &cred, uid, gid) }
             None => err_reply(-2), // ENOENT
         };
     }
@@ -18655,7 +18663,7 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
             let o = tmp_owner(&tmp, idx);
-            apply_chown(&mut tmp[o], &cred, uid, gid)
+            apply_chown(&mut tmp, o, &cred, uid, gid)
         }
         VnodeKind::MountedFile { port, file_id } => {
             let mut proxy = Message::empty();
@@ -18676,7 +18684,11 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
 /// change the owning uid (a non-root owner may restate its own); the owner may
 /// change the gid only to a group it belongs to, which with no supplementary
 /// groups means its egid; anyone else is EPERM. All-or-nothing.
-fn apply_chown(e: &mut TmpFileEntry, cred: &xattr::Cred, uid: u32, gid: u32) -> Message {
+///
+/// A new owner does not take over what the old one set up: anything but a directory loses S_ISUID, S_ISGID when the group may
+/// execute, and its file capabilities, whoever calls (Linux `chown_common`). `o`: the data-owning slot.
+fn apply_chown(tmp: &mut TmpPool, o: usize, cred: &xattr::Cred, uid: u32, gid: u32) -> Message {
+    let e = &mut tmp[o];
     // Linux chown_ok/chgrp_ok: CAP_CHOWN over the inode (held in the caller's
     // user namespace, owner and group of the inode mapped there), else the
     // owner restating its uid and moving the group to one of its own.
@@ -18687,7 +18699,12 @@ fn apply_chown(e: &mut TmpFileEntry, cred: &xattr::Cred, uid: u32, gid: u32) -> 
     }
     if uid != u32::MAX { e.uid = uid; }
     if gid != u32::MAX { e.gid = gid; }
+    if !e.is_dir {
+        e.mode &= !0o4000;
+        if e.mode & 0o2010 == 0o2010 { e.mode &= !0o2000; }
+    }
     tmp_touch_ctime(e);
+    if !e.is_dir { tmp_kill_filecap(tmp, o); }
     ok_reply()
 }
 
@@ -18808,11 +18825,20 @@ fn tmp_has_setid(tmp: &[TmpFileEntry], idx: usize) -> bool {
     xattr::setid_kill_bits(tmp_meta(&tmp[tmp_owner(tmp, idx)]).mode) != 0
 }
 
-/// Strip the set-ID bits of tmpfs file `idx` as a write, truncate or O_TRUNC
-/// open by `fsuid` requires (`xattr::setid_kill_bits`, Linux
-/// `file_remove_privs`).
-fn tmp_kill_setid(tmp: &mut [TmpFileEntry], idx: usize, cred: &xattr::Cred) {
+/// Remove the file capabilities (`security.capability`) of the data-owning slot `o`. Unlike the set-ID bits they go whoever
+/// writes or changes the owner (Linux `security_inode_killpriv`).
+fn tmp_kill_filecap(tmp: &mut TmpPool, o: usize) {
+    if xattr::find(&tmp.xattr(o)[..], xattr::IDX_SECURITY, b"capability").is_none() { return; }
+    let _ = xattr::remove(&mut tmp.xattr_mut(o)[..], xattr::IDX_SECURITY, b"capability");
+    tmp_touch_ctime(&mut tmp[o]);
+}
+
+/// Strip the set-ID bits and the file capabilities of tmpfs file `idx` as a
+/// write, truncate or O_TRUNC open by `fsuid` requires
+/// (`xattr::setid_kill_bits`, Linux `file_remove_privs`).
+fn tmp_kill_setid(tmp: &mut TmpPool, idx: usize, cred: &xattr::Cred) {
     let o = tmp_owner(tmp, idx);
+    tmp_kill_filecap(tmp, o);
     let kill = xattr::setid_kill_bits_c(&tmp_meta(&tmp[o]), cred);
     if kill != 0 {
         tmp[o].mode &= !(kill as u32);

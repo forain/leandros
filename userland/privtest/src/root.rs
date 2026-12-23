@@ -321,7 +321,7 @@ unsafe fn root_setid_exec_cases() {
 // ── set-ID bits stripped by writes (Linux file_remove_privs) ───────────────
 // A write, ftruncate or O_TRUNC open by anyone but root clears S_ISUID, and
 // S_ISGID when group execute is set. Root (CAP_FSETID) keeps them.
-struct WrArg { path: *const u8, how: i32 } // 0 write, 1 ftruncate, 2 O_TRUNC
+struct WrArg { path: *const u8, how: i32 } // 0 write, 1 ftruncate, 2 O_TRUNC, 3 fallocate
 unsafe fn wr_as_user(a: *mut c_void) {
     let w = &*(a as *const WrArg);
     if drop_to(u(), g()) != 0 { _exit(90); }
@@ -329,6 +329,7 @@ unsafe fn wr_as_user(a: *mut c_void) {
     if fd < 0 { _exit(91); }
     if w.how == 0 && write(fd, b"x".as_ptr() as *const c_void, 1) != 1 { _exit(92); }
     if w.how == 1 && ftruncate(fd, 0) != 0 { _exit(93); }
+    if w.how == 3 && fallocate(fd, 0, 0, 4096) != 0 { _exit(94); }
     close(fd);
 }
 unsafe fn mode_of(p: *const u8) -> u32 { let mut st = Stat::new(); if stat(p, &mut st) == 0 { st.mode() & 0o7777 } else { 0 } }
@@ -337,8 +338,8 @@ unsafe fn setid_write_cases_in(dir: &str, fs: &str) {
     let mut fd = open(f.p(), O_CREAT | O_WRONLY | O_TRUNC, 0o600u32);
     if fd < 0 { skip(bf!(96, "setid_write_{}", fs).s(), "cannot create the file"); return; }
     close(fd);
-    let how = ["write", "ftruncate", "otrunc"];
-    for h in 0..3 {
+    let how = ["write", "ftruncate", "otrunc", "fallocate"];
+    for h in 0..4 {
         let mut w = WrArg { path: f.p(), how: h };
         chmod(f.p(), 0o6777);
         let st = in_child(wr_as_user, &mut w as *mut WrArg as *mut c_void);
@@ -364,6 +365,85 @@ unsafe fn root_setid_write_cases() {
     if mkdir(b"/var/tmp\0".as_ptr(), 0o1777) == 0 { chmod(b"/var/tmp\0".as_ptr(), 0o1777); }
     setid_write_cases_in("/var/tmp", "disk");
     setid_write_cases_in("/tmp", "tmpfs");
+}
+
+// ── a new owner does not take over set-ID bits and file capabilities ────────
+// Linux chown_common: everything but a directory loses S_ISUID, S_ISGID when the
+// group may execute, and security.capability, root's chown included.
+extern "C" {
+    fn fallocate(fd: i32, mode: i32, off: i64, len: i64) -> i32;
+    fn lchown(p: *const u8, u: u32, g: u32) -> i32;
+    fn fchownat(dir: i32, p: *const u8, u: u32, g: u32, flags: i32) -> i32;
+    fn setxattr(p: *const u8, name: *const u8, val: *const u8, size: usize, flags: i32) -> i32;
+    fn getxattr(p: *const u8, name: *const u8, val: *mut u8, size: usize) -> isize;
+}
+const CAP_NAME: *const u8 = b"security.capability\0".as_ptr();
+/// Revision 2, permitted: CAP_NET_BIND_SERVICE.
+unsafe fn set_filecap(p: *const u8) -> bool {
+    let v: [u8; 20] = [0, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    setxattr(p, CAP_NAME, v.as_ptr(), v.len(), 0) == 0 && has_filecap(p)
+}
+unsafe fn has_filecap(p: *const u8) -> bool { let mut b = [0u8; 64]; getxattr(p, CAP_NAME, b.as_mut_ptr(), b.len()) > 0 }
+unsafe fn chown_as(how: usize, p: *const u8, uid: u32, gid: u32) -> i32 {
+    match how {
+        0 => chown(p, uid, gid),
+        1 => lchown(p, uid, gid),
+        2 => { let fd = open(p, O_RDONLY); if fd < 0 { return -1; } let r = fchown(fd, uid, gid); close(fd); r }
+        _ => fchownat(-100, p, uid, gid, 0),
+    }
+}
+unsafe fn setid_chown_cases_in(dir: &str, fs: &str, write_kills_cap: bool) {
+    let f = bf!(128, "{}/privtest-ch.{}", dir, getpid());
+    let fd = open(f.p(), O_CREAT | O_WRONLY | O_TRUNC, 0o600u32);
+    if fd < 0 { skip(bf!(96, "setid_chown_{}", fs).s(), "cannot create the file"); return; }
+    let wrote = write(fd, b"body".as_ptr() as *const c_void, 4) == 4;
+    close(fd);
+    let how = ["chown", "lchown", "fchown", "fchownat"];
+    for h in 0..4 {
+        let ok = chown(f.p(), u(), g()) == 0 && chmod(f.p(), 0o6755) == 0 && mode_of(f.p()) == 0o6755;
+        let n = bf!(96, "{}_drops_setid_{}", how[h], fs);
+        check(n.s(), ok && chown_as(h, f.p(), 0, 0) == 0 && mode_of(f.p()) == 0o755, "mode not 0755 after the owner changed");
+        // S_ISGID without group execute is not set-group-ID: it stays.
+        let ok = chmod(f.p(), 0o6745) == 0 && mode_of(f.p()) == 0o6745;
+        let n = bf!(96, "{}_keeps_sgid_without_gx_{}", how[h], fs);
+        check(n.s(), ok && chown_as(h, f.p(), 0, 0) == 0 && mode_of(f.p()) == 0o2745, "mode not 02745 after the owner changed");
+        let n = bf!(96, "{}_drops_filecap_{}", how[h], fs);
+        if !set_filecap(f.p()) { skip(n.s(), "security.capability cannot be set here"); }
+        else { check(n.s(), chown_as(h, f.p(), 0, 0) == 0 && !has_filecap(f.p()), "the file capabilities survived"); }
+    }
+    let mut b = [0u8; 8];
+    let fd = open(f.p(), O_RDONLY);
+    let n = bf!(96, "chown_keeps_content_{}", fs);
+    check(n.s(), wrote && fd >= 0 && read(fd, b.as_mut_ptr() as *mut c_void, 8) == 4 && b[..4] == *b"body", "the content changed");
+    if fd >= 0 { close(fd); }
+    if write_kills_cap {
+        // Whoever writes, root too.
+        let how = ["write", "ftruncate", "otrunc", "fallocate"];
+        for h in 0..4 {
+            let n = bf!(96, "{}_drops_filecap_{}", how[h], fs);
+            if !set_filecap(f.p()) { skip(n.s(), "security.capability cannot be set here"); continue; }
+            let fd = open(f.p(), O_WRONLY | if h == 2 { O_TRUNC } else { 0 });
+            let ok = fd >= 0 && match h {
+                0 => write(fd, b"x".as_ptr() as *const c_void, 1) == 1,
+                1 => ftruncate(fd, 0) == 0,
+                3 => fallocate(fd, 0, 0, 4096) == 0,
+                _ => true,
+            };
+            if fd >= 0 { close(fd); }
+            check(n.s(), ok && !has_filecap(f.p()), "the file capabilities survived");
+        }
+    }
+    unlink(f.p());
+    let d = bf!(128, "{}/privtest-chd.{}", dir, getpid());
+    let ok = mkdir(d.p(), 0o755) == 0 && chmod(d.p(), 0o6755) == 0 && chown(d.p(), u(), g()) == 0;
+    let n = bf!(96, "chown_keeps_directory_bits_{}", fs);
+    check(n.s(), ok && mode_of(d.p()) == 0o6755, "a directory lost its bits");
+    rmdir(d.p());
+}
+unsafe fn root_setid_chown_cases() {
+    if mkdir(b"/var/tmp\0".as_ptr(), 0o1777) == 0 { chmod(b"/var/tmp\0".as_ptr(), 0o1777); }
+    setid_chown_cases_in("/var/tmp", "disk", false);
+    setid_chown_cases_in("/tmp", "tmpfs", true);
 }
 
 // ── chmod by a non-member of the file's group drops S_ISGID ─────────────────
@@ -715,6 +795,7 @@ pub unsafe fn root_main(c: &mut Ctx) -> i32 {
     root_cases(c);
     root_setid_exec_cases();
     root_setid_write_cases();
+    root_setid_chown_cases();
     root_nosuid_cases();
     root_sgid_chmod_cases();
     root_tmpfs_flag_cases();
