@@ -98,3 +98,18 @@ fn direct_open_is_opt_in() {
     let sb = Box::into_raw(Box::new(ram)) as usize;
     assert!(!ModFs::new("v7nodir", KSb { ops: &OPS, sb }, None).unwrap().direct_open());
 }
+
+static MAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+extern "C" fn mapped(sb: usize, ino: u64) { MAPPED.store(sb as u64 + ino, std::sync::atomic::Ordering::SeqCst); }
+
+#[test]
+fn map_direct_slot_and_fallback() {
+    let mut t = table(info);
+    t.map_direct = Some(mapped);
+    let ops = Box::leak(Box::new(t));
+    let fs = ModFs::new("v7md", KSb { ops, sb: 0x7700 }, None).unwrap();
+    fs.map_direct(Ino(5));
+    let ops = Box::leak(Box::new(table(info)));
+    ModFs::new("v7md0", KSb { ops, sb: 0x7800 }, None).unwrap().map_direct(Ino(9)); // an empty slot does nothing
+    assert_eq!(MAPPED.load(std::sync::atomic::Ordering::SeqCst), 0x7705);
+}

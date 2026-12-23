@@ -883,6 +883,7 @@ impl FileOps for FuseFs {
     }
     /// msync(MS_ASYNC): it only starts.
     fn flush_pages(&self, ino: Ino) { let _ = self.flush_inode_all(ino, None, false); }
+    fn map_direct(&self, ino: Ino) { self.pc_drop_all(ino); }
     fn release(&self, ino: Ino, fh: Fh) { self.do_release(ino, fh, &Self::cx_now()) }
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()> {
         self.known(ino)?;

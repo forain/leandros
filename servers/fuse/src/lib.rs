@@ -142,6 +142,10 @@ impl fscore::fast::FastFs for FuseFast {
             _ => -9,
         }
     }
+    fn map_direct(&self, port: u32, file_id: u64) {
+        let Some(sv) = fscore::serve::get(port) else { return };
+        if let Some((ino, false, ..)) = sv.file_info(file_id) { sv.fs.map_direct(fscore::Ino(ino)); }
+    }
     fn flush_file(&self, port: u32, file_id: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
         match sv.file_info(file_id) {

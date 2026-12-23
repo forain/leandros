@@ -107,6 +107,7 @@ pub fn open_flags(port: u32, file_id: u64) -> u32 { find(port).map_or(0, |x| x.1
 pub fn fsync_file(port: u32, file_id: u64, datasync: bool) -> isize { find(port).map_or(-9, |x| x.1.fsync_file(port, file_id, datasync)) }
 pub fn flush_file(port: u32, file_id: u64) -> isize { find(port).map_or(-9, |x| x.1.flush_file(port, file_id)) }
 pub fn set_noatime(port: u32, file_id: u64) { if let Some((_, f)) = find(port) { f.set_noatime(port, file_id); } }
+pub fn map_direct(port: u32, file_id: u64) { if let Some((_, f)) = find(port) { f.map_direct(port, file_id); } }
 pub fn close(port: u32, file_id: u64) {
     if let Some((_, f)) = find(port) { f.close(port, file_id); }
 }

@@ -282,6 +282,8 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 
 **Compared attribute changes (appended after `unpin_inode`).** `xattr_change(sb, ino, ns, name, nlen, value, vlen, flags, seen) -> 0 | -errno` is `InodeOps::xattr_change`: an `xattr_set`, or with `KXA_REMOVE` in the flags an `xattr_remove`, that is made only while the inode has the owner, group and mode in `seen` (else -EAGAIN). A table with this slot also has to honour `sa::IF_SAME` in `setattr` and `setattr_fh`; for a table without it the kernel compares just before the call and clears the flag. A table with fewer slots than the kernel knows is logged at registration.
 
+**Private mappings of direct-I/O files (appended after `xattr_change`).** `map_direct(sb, ino)` is `FileOps::map_direct`: such a file is about to be mapped privately, so its cached pages go (dirty ones are written first) and the faults read it anew. An empty slot has nothing cached.
+
 ## ABI v6 (lane fsabi6)
 
 Build-id pairing stays the load-time guarantee; there is no cross-build compatibility promise.

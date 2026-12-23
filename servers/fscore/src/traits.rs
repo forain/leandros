@@ -228,6 +228,9 @@ pub trait FileOps {
     /// msync(MS_ASYNC): start write-back of the dirty mapped pages of `ino`. Reports no error and consumes no handle's
     /// writeback-error sample (the error stays for a later fsync / MS_SYNC / close). Default: nothing to start.
     fn flush_pages(&self, _ino: Ino) {}
+    /// A DIRECT_IO file is about to be mapped privately: its cached pages go (dirty ones are written first), so that the
+    /// mapping's faults read what the file holds now.
+    fn map_direct(&self, _ino: Ino) {}
     /// Write through an open handle (`src` is kernel or user memory). Only with `trait_mutations`.
     fn write_file(&self, _ino: Ino, _fh: Fh, _off: u64, _src: *const u8, _len: usize, _cx: &Cx) -> R<usize> { Err(EROFS) }
     /// `fallocate` through an open handle; default: `fallocate`.

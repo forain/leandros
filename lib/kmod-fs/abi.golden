@@ -1,4 +1,4 @@
-abi 1.70
+abi 1.71
 slot 0 kill_sb fn(usize) offset 8
 slot 1 info fn(usize, *mut KFsInfo) offset 16
 slot 2 root fn(usize) -> u64 offset 24
@@ -76,7 +76,8 @@ slot 67 pin_inode fn(usize, u64, u32) -> i32 offset 544
 slot 68 unpin_inode fn(usize, u64) offset 552
 slot 69 xattr_change fn(usize, u64, u32, *const u8, usize, *const u8, usize, u32, *const SetAttr)
 -> i32 offset 560
-KFsOps size 568
+slot 70 map_direct fn(usize, u64) offset 568
+KFsOps size 576
 fscore Attr size 88
 fscore SetAttr size 48
 fscore Entry size 120
