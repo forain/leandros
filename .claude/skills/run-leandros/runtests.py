@@ -559,6 +559,15 @@ OVLREUSE = ("B=/home/.ovlreuse; hid=0; nl=0; i=0; while [ $i -lt 40 ]; do i=$((i
             "ls -d $B/W/work >/dev/null 2>&1 || hid=$((hid+1)); [ \"$(stat -c %h $B/W)\" = 3 ] || nl=$((nl+1)); "
             "umount $B/M; rm -rf $B 2>/dev/null; [ -d $B ] && { echo 2 > /proc/sys/vm/drop_caches; ls $B/W; rm -rf $B; }; sync; done; "
             "echo \"ovlreuse: hidden=$hid nlink=$nl of $i\"; [ $hid = 0 ] && [ $nl = 0 ]")
+# New objects on an overlay have the modes (and, where the image has setfacl, the ACLs) they have on plain f2fs.
+OVLMODE = ("B=/home/.ovlmode; umount $B/M 2>/dev/null; rm -rf $B; mkdir -p $B/L/low $B/U $B/W $B/M $B/P/low; bad=0; "
+           "mount -t overlay ovl -o lowerdir=$B/L,upperdir=$B/U,workdir=$B/W $B/M || bad=99; "
+           "acl=0; command -v setfacl >/dev/null && command -v getfacl >/dev/null && acl=1; "
+           "for d in $B/P $B/M; do mkdir $d/a; [ $acl = 0 ] || setfacl -d -m u:7:rwx,g::rx,o::- $d/a; "
+           "for m in 000 022 027 077; do for w in . low a; do ( umask $m; cd $d/$w && : > f$m && mkdir d$m && mkfifo p$m && ln -s x l$m && mkdir -m 1777 s$m && : > d$m/f ) || bad=$((bad+1)); done; done; "
+           "( cd $d && find . | sort | while read n; do stat -c '%n %a %F' $n; [ $acl = 0 ] || [ -L $n ] || getfacl $n; done ) > $d.txt; done; "
+           "diff $B/P.txt $B/M.txt || bad=$((bad+1)); [ \"$(stat -c %a $B/M/f022)$(stat -c %a $B/M/low/d077)\" = 644700 ] || bad=$((bad+1)); "
+           "echo \"ovlmode: $(wc -l < $B/M.txt) lines, acl=$acl, bad=$bad\"; umount $B/M; rm -rf $B; [ $bad = 0 ]")
 OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; i=0; while [ $i -lt 8 ]; do i=$((i+1)); "
            "/bin/ovltest > /tmp/.ovlout 2>&1 || { bad=$((bad+1)); grep 'FAIL\\|work_clean:' /tmp/.ovlout; }; done; "
            "touch /tmp/.ovlstop; wait; rm -f /tmp/.ovlstop /tmp/.ovlout; echo \"ovlloop: $bad of $i passes failed\"; [ $bad = 0 ]")
@@ -884,6 +893,7 @@ SUITES = {
     "nsrun": ["/bin/mnttest nsrun"],
     "ovl": ["/bin/ovltest", OVLREUSE],
     "ovlreuse": [OVLREUSE],
+    "ovlmode": [OVLMODE],
     # 5 x 8 ovltest passes (each < 60 s on aarch64 TCG) while a sibling keeps committing checkpoints (f2fs recycles inode numbers only then).
     "ovlloop": [": pass set %d; " % i + OVLLOOP for i in range(5)],
     "ovlmknod": ["/bin/ovlmknodtest"],
