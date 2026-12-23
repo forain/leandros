@@ -413,3 +413,11 @@ Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of c
 - `abort_and_free()`: like `abort()`, and frees both buffers at once, for a
   socket without an owner that only waits for its RST to be sent.
 - Test: `servers/net/host-tests/src/resetq_tests.rs`.
+
+## Counters and the neighbour list
+
+- `iface/stats.rs`: `Interface::stats()` / `take_stats()`, packets received,
+  dropped, sent and resent under the names of `/proc/net/snmp`. Plain numbers
+  in `InterfaceInner`, counted where the packet is dropped or handed on.
+- `Interface::neighbors(now)`: the entries of the neighbour cache and the
+  addresses asked for without an answer yet.

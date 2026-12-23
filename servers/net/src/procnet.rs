@@ -219,6 +219,17 @@ pub fn generate(name: &[u8], out: &mut Text) -> bool {
         b"udp6" => inet6(&mut w, false),
         b"raw" => raw(&mut w),
         b"raw6" => raw6(&mut w),
+        b"arp" | b"snmp" | b"sockstat" | b"sockstat6" => {
+            let ns = sched::ns::netns_of(sched::current_pid());
+            let ok = match name {
+                b"arp" => crate::procstat::arp(&mut w, ns),
+                b"snmp" => crate::procstat::snmp(&mut w, ns),
+                _ => crate::procstat::sockstat(&mut w, ns, name == b"sockstat6"),
+            };
+            if ok.is_none() { w.0.set_oom(); }
+        }
+        b"snmp6" => crate::procstat::snmp6(&mut w, sched::ns::netns_of(sched::current_pid())),
+        b"netstat" => crate::procstat::netstat(&mut w, sched::ns::netns_of(sched::current_pid())),
         b"packet" => crate::packet::proc_packet(&mut w, sched::ns::netns_of(sched::current_pid())),
         _ => return false,
     }

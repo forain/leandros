@@ -232,7 +232,12 @@ pub(crate) fn free_vifs(list: &[(u16, Sid)]) {
     }
     for &(_, sid) in list { crate::l2::forget(sid); }
     // No table lock is held: the stack locks are taken alone.
-    for &(_, sid) in list { crate::bump_stack_gen(); *crate::STACKS[sid as usize].lock() = None; crate::bump_stack_gen(); }
+    for &(ns, sid) in list {
+        crate::bump_stack_gen();
+        let mut st = crate::STACKS[sid as usize].lock().take();
+        crate::bump_stack_gen();
+        if let Some(s) = st.as_mut() { crate::procstat::leave(ns, s); }
+    }
     for &(_, sid) in list { crate::mcast::forget_sid(sid, false); }
     // The VIFS slot (the sid allocator's "taken" mark) is released only after
     // the stack is gone: freeing it first let a new veth reuse the sid and have

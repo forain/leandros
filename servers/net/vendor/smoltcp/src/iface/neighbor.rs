@@ -19,6 +19,15 @@ pub struct Neighbor {
     expires_at: Instant,
 }
 
+/// LEANDROS: a neighbor for a listing. No hardware address: asked for, no
+/// answer yet. `fresh`: confirmed within the lifetime of an entry.
+#[derive(Debug, Clone, Copy)]
+pub struct Neigh {
+    pub addr: IpAddress,
+    pub hardware_addr: Option<HardwareAddress>,
+    pub fresh: bool,
+}
+
 /// An answer to a neighbor cache lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -275,6 +284,23 @@ impl Cache {
         } else {
             Answer::NotFound
         }
+    }
+
+    /// LEANDROS: the entries as Linux's neighbour table shows them, and the
+    /// addresses that were asked for a short time ago without an answer.
+    pub(crate) fn entries(&self, now: Instant) -> impl Iterator<Item = Neigh> + '_ {
+        let known = self.storage.iter().filter(move |(_, n)| now < n.expires_at + Self::STALE_LIFETIME).map(move |(a, n)| Neigh {
+            addr: *a,
+            hardware_addr: Some(n.hardware_addr),
+            fresh: now < n.expires_at,
+        });
+        let asked = self
+            .asked
+            .iter()
+            .flatten()
+            .filter(move |(a, at)| now < *at + Self::ANSWER_TIME && !self.storage.contains_key(a))
+            .map(|(a, _)| Neigh { addr: *a, hardware_addr: None, fresh: false });
+        known.chain(asked)
     }
 
     pub(crate) fn limit_rate(&mut self, timestamp: Instant) {

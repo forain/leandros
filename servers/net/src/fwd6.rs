@@ -60,6 +60,10 @@ impl L6 { pub(crate) const fn new() -> L6 { L6 { lrn: Vec::new(), park: Vec::new
     pub(crate) fn lrn_len(&self) -> usize { self.lrn.len() }
     pub(crate) fn park_len(&self) -> usize { self.park.len() } }
 pub(crate) struct Nd { nic: u8, ip: [u8; 16], mac: [u8; 6], t: u64 }
+impl Nd {
+    /// NIC, IPv6, address, MAC and when it was heard of.
+    pub(crate) fn entry(&self) -> (u8, bool, [u8; 16], [u8; 6], u64) { (self.nic, true, self.ip, self.mac, self.t) }
+}
 pub(crate) struct Pend6 { nic: u8, ip: [u8; 16], t: u64, frames: Vec<Vec<u8>> }
 
 static USED6: AtomicBool = AtomicBool::new(false);

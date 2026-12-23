@@ -1119,7 +1119,7 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
         x.admin_up = false; x.addrs.clear(); x.rxq.clear(); x.rxsrc.clear(); x.own.clear();
         sync_carriers(&mut v);
     }
-    if let Some(s) = stack_for(sid).as_mut() { s.interface.set_net_ns(tns); }
+    if let Some(s) = stack_for(sid).as_mut() { crate::procstat::leave(ns, s); s.interface.set_net_ns(tns); }
     sync_addrs(sid, &[]);
     crate::mcast::forget_sid(sid, true);
     0

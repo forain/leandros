@@ -8,6 +8,7 @@ pub mod nftables;
 /// `/dev/netctl` (docs/servers/netctl.md).
 pub mod netctl;
 mod procnet;
+mod procstat;
 pub(crate) mod shard;
 pub mod pollwake;
 pub mod rtnetlink;

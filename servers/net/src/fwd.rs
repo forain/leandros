@@ -143,6 +143,20 @@ pub(crate) fn note_rx_run(n: usize) { if n > 1 { STAT[S_RX_RUN].fetch_max(n, Ord
 #[inline] pub(crate) fn stat6(i: usize) { STAT[i].fetch_add(1, Ordering::Relaxed); }
 #[inline] fn stat(i: usize) { STAT[i].fetch_add(1, Ordering::Relaxed); }
 
+/// The neighbours on the NICs' networks that forwarding knows, after those in `out` that a stack knows itself.
+pub(crate) fn neighbours(out: &mut Vec<crate::rtnetlink::Neigh>) -> Option<()> {
+    let now = sched::monotonic_ns();
+    let g = FWD.lock();
+    let v4 = g.arp.iter().map(|a| { let mut w = [0; 16]; w[..4].copy_from_slice(&a.ip); (a.nic, false, w, a.mac, a.t) });
+    for (nic, v6, addr, mac, t) in v4.chain(g.nd.iter().map(|n| n.entry())) {
+        let index = nic_if(nic).idx;
+        if out.iter().any(|n| (n.index, n.v6, n.addr) == (index, v6, addr)) { continue; }
+        out.try_reserve(1).ok()?;
+        out.push(crate::rtnetlink::Neigh { index, v6, addr, mac: Some(mac), fresh: now.saturating_sub(t) < 60_000_000_000 });
+    }
+    Some(())
+}
+
 pub(crate) fn dump_stats(w: &mut dyn core::fmt::Write) {
     let _ = write!(w, "fwd_stats:");
     for (n, i) in ["ing_udp", "ing_ttl", "ing_noroute", "ing_nft_drop", "ing_nopick", "emit", "arp_hit", "arp_miss", "pend_exp",

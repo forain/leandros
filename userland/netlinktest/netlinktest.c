@@ -1143,10 +1143,105 @@ static void sockdiag_tests(void) {
     close(l); close(c); close(u); close(s);
 }
 
+/* The value of column `col` of the table `name` in a file like /proc/net/snmp, -1 without it. */
+static long long snmp_val(const char *file, const char *name, const char *col) {
+    FILE *f = fopen(file, "r");
+    char h[2048], v[2048];
+    long long got = -1;
+    while (f && got < 0 && fgets(h, sizeof h, f) && fgets(v, sizeof v, f)) {
+        char *a, *b, *x = strtok_r(h, " \n", &a), *y = strtok_r(v, " \n", &b);
+        if (!x || strncmp(x, name, strlen(name)) || x[strlen(name)] != ':') continue;
+        while ((x = strtok_r(NULL, " \n", &a)) && (y = strtok_r(NULL, " \n", &b))) if (!strcmp(x, col)) got = atoll(y);
+    }
+    if (f) fclose(f);
+    return got;
+}
+static void counter_tests(void) {
+    const char *snmp = "/proc/net/snmp";
+    long long in = snmp_val(snmp, "Udp", "InDatagrams"), out = snmp_val(snmp, "Udp", "OutDatagrams"), no = snmp_val(snmp, "Udp", "NoPorts"),
+              act = snmp_val(snmp, "Tcp", "ActiveOpens"), seg = snmp_val(snmp, "Tcp", "OutSegs"), rcv = snmp_val(snmp, "Ip", "InReceives");
+    CHECK("snmp: the tables are there", in >= 0 && out >= 0 && no >= 0 && act >= 0 && seg >= 0 && rcv >= 0 && snmp_val(snmp, "Tcp", "RetransSegs") >= 0);
+    CHECK("netstat: TcpExt is there", snmp_val("/proc/net/netstat", "TcpExt", "TCPTimeouts") >= 0);
+    int u = socket(AF_INET, SOCK_DGRAM, 0), l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0), on = 1;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(5095), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }, b = a;
+    struct pollfd p = { .fd = u, .events = POLLIN };
+    b.sin_port = htons(5096);
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    int ok = bind(u, (void *)&a, sizeof a) == 0 && bind(l, (void *)&a, sizeof a) == 0 && listen(l, 2) == 0;
+    for (int i = 0; i < 5; i++) ok = ok && sendto(u, "x", 1, 0, (void *)&a, sizeof a) == 1;
+    ok = ok && poll(&p, 1, 2000) == 1 && connect(c, (void *)&a, sizeof a) == 0 && sendto(u, "x", 1, 0, (void *)&b, sizeof b) == 1;
+    usleep(200000);
+    CHECK("snmp: test traffic", ok);
+    CHECK("snmp: datagrams are counted", snmp_val(snmp, "Udp", "InDatagrams") >= in + 5 && snmp_val(snmp, "Udp", "OutDatagrams") >= out + 6);
+    CHECK("snmp: and those to no port", snmp_val(snmp, "Udp", "NoPorts") >= no + 1);
+    CHECK("snmp: a connection is counted", snmp_val(snmp, "Tcp", "ActiveOpens") >= act + 1 && snmp_val(snmp, "Tcp", "OutSegs") >= seg + 2 && snmp_val(snmp, "Tcp", "CurrEstab") >= 1);
+    CHECK("snmp: packets are counted", snmp_val(snmp, "Ip", "InReceives") >= rcv + 8);
+    CHECK("snmp6 and sockstat are there", proc_has("/proc/net/snmp6", "Ip6InReceives") && proc_has("/proc/net/sockstat", "TCP: inuse ") && proc_has("/proc/net/sockstat6", "TCP6: inuse "));
+    close(u); close(l); close(c);
+    CHECK("arp: the header is there", proc_has("/proc/net/arp", "IP address       HW type     Flags"));
+}
+/* Two namespaces on a veth pair: each knows the other after a ping of its datagrams. */
+static int neigh_body(void) {
+    static char buf[16384];
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (nl_newlink_kind(s, "na0", "veth", "nb0") != 0) return 3;
+    int ia = if_nametoindex("na0"), ib = if_nametoindex("nb0");
+    int go[2], up[2];
+    if (pipe(go) || pipe(up)) return 4;
+    pid_t p = fork();
+    char ch = 0;
+    if (p == 0) {
+        if (unshare(CLONE_NEWNET) != 0 || write(up[1], &ch, 1) != 1 || read(go[0], &ch, 1) != 1) _exit(1);
+        int t = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), i = if_nametoindex("nb0");
+        if (nl_addr(t, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, i, "10.96.0.2", 24) || nl_link(t, RTM_NEWLINK, 0, i, IFF_UP, IFF_UP, 0, NULL, NULL)) _exit(1);
+        if (write(up[1], &ch, 1) != 1) _exit(1);
+        read(go[0], &ch, 1);
+        _exit(0);
+    }
+    if (read(up[0], &ch, 1) != 1) return 5;
+    struct ifinfomsg li;
+    memset(&li, 0, sizeof li);
+    li.ifi_index = ib;
+    struct nlb m;
+    nl_begin(&m, RTM_NEWLINK, 0, &li, sizeof li);
+    nl_attr(&m, 19 /* IFLA_NET_NS_PID */, &p, 4);
+    if (nl_do(s, &m) != 0 || write(go[1], &ch, 1) != 1 || read(up[0], &ch, 1) != 1) return 6;
+    if (nl_addr(s, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, ia, "10.96.0.1", 24) || nl_link(s, RTM_NEWLINK, 0, ia, IFF_UP, IFF_UP, 0, NULL, NULL)) return 7;
+    int u = socket(AF_INET, SOCK_DGRAM, 0), found = 0;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9) };
+    inet_pton(AF_INET, "10.96.0.2", &a.sin_addr);
+    for (int k = 0; k < 30 && !found; k++) {
+        sendto(u, "x", 1, 0, (void *)&a, sizeof a);
+        usleep(100000);
+        int n = dump_fam(s, 30 /* RTM_GETNEIGH */, 77, AF_INET, buf, sizeof buf);
+        for (struct nlmsghdr *h = (void *)buf; n > 0 && NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+            unsigned char *b = NLMSG_DATA(h);   /* struct ndmsg, then NDA_DST and NDA_LLADDR */
+            if (h->nlmsg_type == 28 && h->nlmsg_len >= 16 + 12 + 8 + 12 && *(int *)(b + 4) == ia && !memcmp(b + 16, &a.sin_addr, 4)) found = 1;
+        }
+    }
+    int arp = proc_has("/proc/net/arp", "10.96.0.2");
+    if (write(go[1], &ch, 1) != 1) return 8;
+    waitpid(p, NULL, 0);
+    return !found ? 9 : !arp ? 10 : 0;
+}
+static void neigh_tests(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) _exit(neigh_body());
+    int st = -1;
+    waitpid(p, &st, 0);
+    char msg[80];
+    snprintf(msg, sizeof msg, "neigh: a veth peer is listed (exit %d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    CHECK(msg, WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
 int main(void) {
     genl_tests();
     rcvbuf_tests();
     sockdiag_tests();
+    counter_tests();
+    neigh_tests();
     rtnl_write_tests();
     nl_opener();
     mcgone();

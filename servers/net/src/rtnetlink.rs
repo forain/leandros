@@ -51,6 +51,10 @@ const RTM_GETADDR: u16 = 22;
 const RTM_GETROUTE: u16 = 26;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_GETNEIGH: u16 = 30;
+const RTM_NEWNEIGH: u16 = 28;
+const NDA_DST: u16 = 1;
+const NDA_LLADDR: u16 = 2;
+const NDA_IFINDEX: u16 = 8;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PREFSRC: u16 = 7;
@@ -406,11 +410,63 @@ pub struct Env<'a> {
     pub routes: &'a [RouteEnt],
     pub route: &'a dyn Fn([u8; 4]) -> Option<RouteHit>,
     pub lo_set: &'a dyn Fn(bool) -> bool,
+    /// The neighbours, None without memory for them.
+    pub neighs: &'a dyn Fn() -> Option<Vec<Neigh>>,
     /// Applies a parsed write to an interface of the caller's namespace;
     /// 0 or a positive errno.
     pub apply: &'a dyn Fn(RtOp) -> i32,
     /// The caller holds CAP_NET_ADMIN over the namespace (D7).
     pub admin: bool,
+}
+
+/// A neighbour of interface `index`. An IPv4 address is in the first four bytes. Without `mac`: asked for,
+/// no answer yet; `fresh`: confirmed a short time ago.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Neigh { pub index: u32, pub v6: bool, pub addr: [u8; 16], pub mac: Option<[u8; 6]>, pub fresh: bool }
+
+impl Neigh {
+    fn dst(&self) -> &[u8] { if self.v6 { &self.addr } else { &self.addr[..4] } }
+}
+
+/// RTM_NEWNEIGH: struct ndmsg, NDA_DST, NDA_LLADDR.
+fn neigh_msg(n: &Neigh, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+    const NUD_INCOMPLETE: u16 = 1;
+    const NUD_REACHABLE: u16 = 2;
+    const NUD_STALE: u16 = 4;
+    let mut v = Vec::new();
+    let s = begin_msg(&mut v, RTM_NEWNEIGH, flags, seq, pid);
+    v.extend_from_slice(&[if n.v6 { AF_INET6 } else { AF_INET }, 0, 0, 0]);
+    put32(&mut v, n.index);
+    put16(&mut v, if n.mac.is_none() { NUD_INCOMPLETE } else if n.fresh { NUD_REACHABLE } else { NUD_STALE });
+    v.extend_from_slice(&[0, RTN_UNICAST]);
+    attr(&mut v, NDA_DST, n.dst());
+    if let Some(m) = &n.mac { attr(&mut v, NDA_LLADDR, m); }
+    end_msg(&mut v, s);
+    v
+}
+
+/// RTM_GETNEIGH: the neighbours, of one family or one interface if the request says so, or the one asked for.
+fn get_neigh(msg: &[u8], dump: bool, env: &Env, seq: u32, pid: u32, out: &mut Vec<Vec<u8>>) -> Result<(), i32> {
+    const NTF_PROXY: u8 = 8;
+    // Old programs send a shorter header with a dump.
+    let (fam, index) = (msg.get(16).copied().unwrap_or(AF_UNSPEC), if msg.len() >= 28 { rd32(msg, 20) } else { 0 });
+    let proxy = msg.len() >= 28 && msg[26] & NTF_PROXY != 0;
+    if dump {
+        let index = find_attr(msg, 12, NDA_IFINDEX).filter(|a| a.len() >= 4).map_or(index, |a| rd32(a, 0));
+        if !proxy {
+            let list = (env.neighs)().ok_or(105)?;
+            pack(list.iter().filter(|n| (index == 0 || n.index == index) && (fam == AF_UNSPEC || fam == if n.v6 { AF_INET6 } else { AF_INET }))
+                .map(|n| neigh_msg(n, NLM_F_MULTI, seq, pid)).collect(), out);
+        }
+        out.push(done_msg(seq, pid));
+        return Ok(());
+    }
+    let dst = find_attr(msg, 12, NDA_DST).ok_or(22)?;
+    if msg.len() < 28 || index == 0 || dst.len() != if fam == AF_INET6 { 16 } else { 4 } { return Err(22); }
+    if !env.links.iter().any(|l| l.index == index) { return Err(19); }
+    let n = (env.neighs)().ok_or(105)?.into_iter().find(|n| !proxy && n.index == index && n.v6 == (fam == AF_INET6) && n.dst() == dst).ok_or(2)?;
+    out.push(neigh_msg(&n, 0, seq, pid));
+    Ok(())
 }
 
 /// A rtnetlink write, parsed and validated by [`parse_write`].
@@ -708,7 +764,7 @@ fn new_addr(msg: &[u8], flags: u16, env: &Env) -> i32 {
 /// [`handle_request`] with a route lookup for non-dump RTM_GETROUTE.
 pub fn handle_request_r(req: &[u8], links: &[Link], pid: u32,
                         route: &dyn Fn([u8; 4]) -> Option<RouteHit>) -> Vec<Vec<u8>> {
-    handle_request_env(req, pid, &Env { addrs6: &[], routes6: &[], route6: &|_| None, links, routes: &[], route, lo_set: &|_| false, apply: &|_| 95, admin: true })
+    handle_request_env(req, pid, &Env { addrs6: &[], routes6: &[], route6: &|_| None, links, routes: &[], route, lo_set: &|_| false, neighs: &|| Some(Vec::new()), apply: &|_| 95, admin: true })
 }
 
 /// Answer the netlink request(s) in `req` from `env`.
@@ -781,7 +837,10 @@ pub fn handle_request_env(req: &[u8], pid: u32, env: &Env) -> Vec<Vec<u8>> {
                 Some((d, h)) => out.push(route_msg(d, h, links, seq, pid)),
                 None => { out.push(error_msg(101, msg, seq, pid)); ack = false; } // ENETUNREACH
             },
-            RTM_GETNEIGH if dump => out.push(done_msg(seq, pid)),
+            RTM_GETNEIGH => if let Err(e) = get_neigh(msg, dump, env, seq, pid, &mut out) {
+                out.push(error_msg(e, msg, seq, pid));
+                ack = false;
+            },
             RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE | RTM_DELROUTE
                 if flags & NLM_F_REQUEST != 0 && !env.admin => {
                 out.push(error_msg(1, msg, seq, pid)); ack = false; // EPERM
@@ -1211,8 +1270,42 @@ mod tests {
         v
     }
 
+    fn neighs() -> Vec<Neigh> {
+        let mut six = [0; 16];
+        (six[0], six[15]) = (0xfd, 1);
+        let mut four = [0; 16];
+        four[..4].copy_from_slice(&[10, 0, 2, 2]);
+        alloc::vec![Neigh { index: 2, v6: false, addr: four, mac: Some([2; 6]), fresh: true }, Neigh { index: 3, v6: false, addr: four, mac: None, fresh: false },
+                    Neigh { index: 2, v6: true, addr: six, mac: Some([4; 6]), fresh: false }]
+    }
+
+    #[test]
+    fn neighbours_are_listed() {
+        let ask = |flags: u16, fam: u8, index: u32, dst: &[u8]| {
+            let mut v = Vec::new();
+            let s = begin_msg(&mut v, RTM_GETNEIGH, flags, 5, 0);
+            v.extend_from_slice(&[fam, 0, 0, 0]);
+            put32(&mut v, index);
+            put32(&mut v, 0);
+            if !dst.is_empty() { attr(&mut v, NDA_DST, dst); }
+            end_msg(&mut v, s);
+            run(&v, &links(), &[], false)
+        };
+        let all = ask(0x301, AF_UNSPEC, 0, &[]);
+        assert_eq!(all.iter().map(|m| m.0).collect::<Vec<_>>(), [RTM_NEWNEIGH, RTM_NEWNEIGH, RTM_NEWNEIGH, NLMSG_DONE]);
+        // Family, interface, state; the address and the MAC.
+        assert_eq!(all[0].1, [&[AF_INET, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 1, 8, 0, 1, 0, 10, 0, 2, 2, 10, 0, 2, 0][..], &[2; 6], &[0, 0]].concat());
+        assert_eq!((all[1].1[8], all[1].1.len(), all[2].1[8], all[2].1.len()), (1, 20, 4, 12 + 20 + 12));
+        assert_eq!((ask(0x301, AF_INET6, 0, &[]).len(), ask(0x301, AF_INET, 2, &[]).len(), ask(0x301, 7, 0, &[]).len()), (2, 2, 1));
+        assert_eq!(ask(1, AF_INET, 2, &[10, 0, 2, 2])[0].0, RTM_NEWNEIGH);
+        for (index, dst, e) in [(2, &[10, 0, 2, 9][..], 2), (9, &[10, 0, 2, 2], 19), (2, &[], 22), (2, &[10], 22), (0, &[10, 0, 2, 2], 22)] {
+            let m = ask(1, AF_INET, index, dst);
+            assert_eq!((m[0].0, rd32(&m[0].1, 0) as i32), (NLMSG_ERROR, -e));
+        }
+    }
+
     fn run(req: &[u8], ls: &[Link], routes: &[RouteEnt], lo: bool) -> Vec<(u16, Vec<u8>)> {
-        let env = Env { addrs6: &[], routes6: &[], route6: &|_| None, links: ls, routes, route: &|_| None, lo_set: &|_| lo, apply: &|_| 95, admin: true };
+        let env = Env { addrs6: &[], routes6: &[], route6: &|_| None, links: ls, routes, route: &|_| None, lo_set: &|_| lo, neighs: &|| Some(neighs()), apply: &|_| 95, admin: true };
         split(&handle_request_env(req, 1, &env).concat())
     }
 
