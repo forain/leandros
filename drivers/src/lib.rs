@@ -365,10 +365,14 @@ pub mod iostats;
 /// (`blkdev.rs`): virtio disks at boot, USB disks via `blkdev::register` at
 /// any time, partitions scanned from both. On rpi5/raspi4b it stays the
 /// compile-time SD-card path (`blkdev_sdhci.rs` over `sdhci`; no PCI bus
-/// exists on either target). Both expose the same functions.
+/// exists on either target), with the registry behind it for loop devices only. Both expose the same functions.
 #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
 #[path = "blkdev_sdhci.rs"]
 pub mod blkdev;
+/// The runtime registry on such a board: it holds the mounted loop devices only, `blkdev` passes their indices on to it.
+#[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
+#[path = "blkdev.rs"]
+pub mod blkreg;
 #[cfg(not(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci")))]
 pub mod blkdev;
 
