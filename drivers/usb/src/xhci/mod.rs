@@ -105,6 +105,9 @@ struct Endpoint {
     /// Bounce buffer for bulk data (grown on demand, ≤ TD_MAX_BYTES), or
     /// an interrupt pipe's report buffers.
     bounce: Option<DmaBuf>,
+    /// Bytes per report buffer when `bounce` is cut into equal ones, each
+    /// with its own TD ([`with_bufs`](Self::with_bufs)); 0 otherwise.
+    chunk: usize,
     /// Max ESIT Payload (periodic endpoints; 0 for bulk/control).
     esit: u32,
 }
@@ -117,7 +120,21 @@ const EP_EVENTS_MAX: usize = 64;
 impl Endpoint {
     fn new(ring: ProducerRing, ep_type: u32, mps: u16, burst: u8, interval: u32, avg_trb: u16) -> Self {
         Endpoint { ring, events: Vec::with_capacity(EP_EVENTS_MAX), ep_type, mps, burst, interval, avg_trb,
-                   bounce: None, esit: 0 }
+                   bounce: None, chunk: 0, esit: 0 }
+    }
+
+    /// Allocate `n` report buffers of `chunk` bytes each.
+    fn with_bufs(mut self, n: usize, chunk: usize, dma32: bool) -> Option<Self> {
+        self.bounce = Some(DmaBuf::new((n * chunk).next_power_of_two().max(4096), dma32)?);
+        self.chunk = chunk;
+        Some(self)
+    }
+
+    /// Offset and size of report buffer `idx`, if the buffer this endpoint
+    /// has now contains it.
+    fn buf_at(&self, idx: usize) -> Option<(usize, usize)> {
+        let (off, len) = (idx * self.chunk, self.bounce.as_ref()?.len());
+        (self.chunk != 0 && off + self.chunk <= len).then_some((off, self.chunk))
     }
 }
 
@@ -458,6 +475,25 @@ impl Xhci {
         self.slot_mut(slot)?.eps.get_mut(dci)?.as_mut()
     }
 
+    /// Put new endpoints into the slot: the only way one gets there. EP0
+    /// (DCI 1) and an endpoint that is in use are never replaced, because
+    /// the controller and the owner of that endpoint still use its ring and
+    /// its buffers. All or none.
+    fn add_eps(&mut self, slot: u8, eps: Vec<(usize, Endpoint)>) -> Result<u32, &'static str> {
+        let s = self.slot_mut(slot).ok_or("slot vanished")?;
+        if s.gone { return Err("device gone"); }
+        let mut mask = 0u32;
+        for (dci, _) in &eps {
+            match s.eps.get(*dci) {
+                Some(None) if *dci >= 2 && mask & (1 << dci) == 0 => mask |= 1 << dci,
+                Some(Some(_)) if *dci >= 2 => return Err("endpoint already configured"),
+                _ => return Err("bad endpoint address"),
+            }
+        }
+        for (dci, e) in eps { s.eps[dci] = Some(e); }
+        Ok(mask)
+    }
+
     fn ep_state(&self, slot: u8, dci: usize) -> Option<u32> {
         let s = self.slot(slot)?;
         s.out_ctx.sync_for_cpu();
@@ -703,6 +739,73 @@ fn wait_td(hc: &Hc, slot: u8, dci: usize, td: &Td, timeout_ms: u32) -> Result<us
         }
         platform::relax();
     }
+}
+
+/// Add endpoints to a slot and tell the controller (Configure Endpoint). A
+/// refusal takes them out again; after a timeout they stay, because the
+/// controller may still have accepted them.
+fn configure_eps(hc: &Hc, slot: u8, eps: Vec<(usize, Endpoint)>) -> Result<(), &'static str> {
+    let (mask, in_phys) = {
+        let mut x = hc.lock();
+        let mask = x.add_eps(slot, eps)?;
+        (mask, x.build_configure_input(slot, 0, mask).ok_or("slot vanished")?)
+    };
+    if mask == 0 { return Ok(()); }
+    let (cc, _) = run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, in_phys, 0, (slot as u32) << 24))
+        .map_err(|_| "Configure Endpoint timed out")?;
+    if cc == CC_SUCCESS { return Ok(()); }
+    usb_log!("[XHCI] slot {}: Configure Endpoint cc={}{}\n", slot, cc,
+             if cc == CC_BANDWIDTH { " (not enough bandwidth)" } else { "" });
+    let _old = take_eps(&mut hc.lock(), slot, mask);
+    Err("Configure Endpoint failed")
+}
+
+/// Take the endpoints of `mask` out of the slot, for the caller to free.
+fn take_eps(x: &mut Xhci, slot: u8, mask: u32) -> Vec<Endpoint> {
+    let Some(s) = x.slot_mut(slot) else { return Vec::new() };
+    (2..32usize).filter(|d| mask & (1 << d) != 0).filter_map(|d| s.eps.get_mut(d)?.take()).collect()
+}
+
+/// A class driver let go of the function: stop and drop every endpoint it
+/// left configured, and select the configuration again so that the device
+/// starts over too (alternate settings and data toggles), for the driver
+/// that gets the function next. Task context.
+pub fn release_eps(hc: &Hc, slot: u8, config_value: u8) {
+    let mask = {
+        let x = hc.lock();
+        if x.dead || !x.port_connected(slot) { return; } // freed with the slot
+        let Some(s) = x.slot(slot) else { return };
+        (2..32usize).filter(|&d| s.eps.get(d).is_some_and(|e| e.is_some())).fold(0u32, |m, d| m | 1 << d)
+    };
+    if mask == 0 { return; }
+    for dci in (2..32usize).filter(|d| mask & (1 << d) != 0) {
+        let _ = run_cmd(hc, ep_cmd(TRB_STOP_EP, slot, dci)); // an error means it does not run
+    }
+    // The input context takes the number of entries from the endpoints that
+    // are left, so they leave the slot first and come back on a failure.
+    let old: Vec<(usize, Endpoint)> = {
+        let mut x = hc.lock();
+        let Some(s) = x.slot_mut(slot) else { return };
+        (2..32usize).filter(|d| mask & (1 << d) != 0).filter_map(|d| Some((d, s.eps.get_mut(d)?.take()?))).collect()
+    };
+    let in_phys = hc.lock().build_configure_input(slot, mask, 0);
+    let r = match in_phys {
+        Some(p) => run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, p, 0, (slot as u32) << 24)),
+        None => Err(UsbErr::Disconnected),
+    };
+    if !matches!(r, Ok((CC_SUCCESS, _))) {
+        usb_log!("[XHCI] slot {}: endpoints not released ({:?})\n", slot, r);
+        if let Some(s) = hc.lock().slot_mut(slot) {
+            for (d, e) in old {
+                if s.eps[d].is_none() { s.eps[d] = Some(e); } else { core::mem::forget(e); }
+            }
+        } else {
+            core::mem::forget(old); // the controller may still use them
+        }
+        return;
+    }
+    drop(old);
+    let _ = control(hc, slot, 0x00, 9, config_value as u16, 0, CtrlData::None, ENUM_CTRL_TIMEOUT_MS);
 }
 
 fn ep_cmd(ty: u32, slot: u8, dci: usize) -> Trb {
@@ -1114,6 +1217,16 @@ fn enumerate_port(hc: &Arc<Hc>, port: u8) -> Result<Enumerated, &'static str> {
     }
 }
 
+fn desc_speed(speed: u8) -> crate::cfgdesc::Speed {
+    use crate::cfgdesc::Speed;
+    match speed {
+        SPEED_LS => Speed::Low,
+        SPEED_FS => Speed::Full,
+        SPEED_HS => Speed::High,
+        _ => Speed::Super,
+    }
+}
+
 /// `port` is the root port; `route` the route string below it and `tt` the
 /// slot context DW2 (transaction translator) for a device behind a hub.
 fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u32)
@@ -1163,8 +1276,8 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u
     let mut dd = [0u8; 18];
     control(hc, slot, 0x80, 6, 0x0100, 0, CtrlData::In(&mut dd[..8]), ENUM_CTRL_TIMEOUT_MS)
         .map_err(|_| "GET_DESCRIPTOR(device, 8) failed")?;
-    let real_mps0 = if speed >= SPEED_SS { 1u16 << dd[7].min(15) } else { dd[7] as u16 };
-    if real_mps0 != mps0 && real_mps0 >= 8 {
+    let real_mps0 = crate::cfgdesc::ep0_packet(desc_speed(speed), dd[7]).ok_or("invalid endpoint 0 packet size")?;
+    if real_mps0 != mps0 {
         let in_phys = {
             let mut x = hc.lock();
             let s = x.slot_mut(slot).ok_or("slot vanished")?;
@@ -1200,6 +1313,14 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u
     let got = control(hc, slot, 0x80, 6, 0x0200, 0, CtrlData::In(&mut cfg), ENUM_CTRL_TIMEOUT_MS)
         .map_err(|_| "GET_DESCRIPTOR(config) failed")?;
     cfg.truncate(got);
+    // Every driver works on this checked copy, never on what the device sent.
+    let sent = cfg;
+    let cfg = crate::cfgdesc::clean(&sent, desc_speed(speed)).ok_or("bad configuration descriptor")?;
+    if cfg != sent {
+        usb_log!("[XHCI] slot {}: {:04x}:{:04x}: configuration descriptor corrected ({} -> {} bytes)\n",
+                 slot, vendor, product, sent.len(), cfg.len());
+    }
+    drop(sent);
     let ci = parse_config(&cfg);
 
     // Strings are best-effort (many devices have none).
@@ -1245,6 +1366,8 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u
                 Ok(p) => hid = p,
                 Err(e) => usb_log!("[XHCI] slot {}: HID setup failed: {}\n", slot, e),
             }
+            // Nothing for the HID driver: another driver may get the device.
+            if hid.is_empty() { release_eps(hc, slot, ci.value); }
         }
         for p in &hid {
             info.hid |= if p.desc.protocol == crate::hid::HID_PROTO_KEYBOARD {
@@ -1294,22 +1417,7 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u
     // alt setting) on the device — Linux's order (bandwidth first).
     let dci_in = dci_of(bot.ep_in.addr);
     let dci_out = dci_of(bot.ep_out.addr);
-    let in_phys = {
-        let mut x = hc.lock();
-        let s = x.slot_mut(slot).ok_or("slot vanished")?;
-        for (dci, e, ty) in [(dci_in, bot.ep_in, EP_TYPE_BULK_IN), (dci_out, bot.ep_out, EP_TYPE_BULK_OUT)] {
-            let ring = ProducerRing::new(dma32).ok_or("oom: bulk ring")?;
-            // Bulk: Interval 0, average TRB length 3 KiB (xHCI §4.14.1.1).
-            s.eps[dci] = Some(Endpoint::new(ring, ty, e.mps, e.burst, 0, 3072));
-        }
-        x.build_configure_input(slot, 0, (1 << dci_in) | (1 << dci_out)).ok_or("slot vanished")?
-    };
-    let (cc, _) = run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, in_phys, 0, (slot as u32) << 24))
-        .map_err(|_| "Configure Endpoint timed out")?;
-    if cc != CC_SUCCESS {
-        usb_dbg!("[XHCI] Configure Endpoint cc={}\n", cc);
-        return Err("Configure Endpoint failed");
-    }
+    configure_eps(hc, slot, bulk_pair(&bot, dma32)?)?;
     control(hc, slot, 0x00, 9, ci.value as u16, 0, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
         .map_err(|_| "SET_CONFIGURATION failed")?;
     if bot.alt != 0 {
@@ -1344,6 +1452,17 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u
     })
 }
 
+/// The two bulk endpoints of a bulk-only interface.
+fn bulk_pair(bot: &BotIface, dma32: bool) -> Result<Vec<(usize, Endpoint)>, &'static str> {
+    let mut v = Vec::with_capacity(2);
+    for (e, ty) in [(bot.ep_in, EP_TYPE_BULK_IN), (bot.ep_out, EP_TYPE_BULK_OUT)] {
+        let ring = ProducerRing::new(dma32).ok_or("oom: bulk ring")?;
+        // Bulk: Interval 0, average TRB length 3 KiB (xHCI §4.14.1.1).
+        v.push((dci_of(e.addr), Endpoint::new(ring, ty, e.mps, e.burst, 0, 3072)));
+    }
+    Ok(v)
+}
+
 /// Module path (CONFIG_USB_STORAGE=m): configure the bulk-only interface of a class-claimed
 /// function's configuration (the enumerator did SET_CONFIGURATION) and hand back its transport.
 /// `iface` selects the interface number.
@@ -1356,18 +1475,7 @@ pub fn open_bulk_on(f: &isoch::UsbFunction, iface: u8) -> Result<XhciBulk, &'sta
     let dci_in = dci_of(bot.ep_in.addr);
     let dci_out = dci_of(bot.ep_out.addr);
     let _ = speed;
-    let in_phys = {
-        let mut x = hc.lock();
-        let s = x.slot_mut(slot).ok_or("slot vanished")?;
-        for (dci, e, ty) in [(dci_in, bot.ep_in, EP_TYPE_BULK_IN), (dci_out, bot.ep_out, EP_TYPE_BULK_OUT)] {
-            let ring = ProducerRing::new(dma32).ok_or("oom: bulk ring")?;
-            s.eps[dci] = Some(Endpoint::new(ring, ty, e.mps, e.burst, 0, 3072));
-        }
-        x.build_configure_input(slot, 0, (1 << dci_in) | (1 << dci_out)).ok_or("slot vanished")?
-    };
-    let (cc, _) = run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, in_phys, 0, (slot as u32) << 24))
-        .map_err(|_| "Configure Endpoint timed out")?;
-    if cc != CC_SUCCESS { return Err("Configure Endpoint failed"); }
+    configure_eps(hc, slot, bulk_pair(&bot, dma32)?)?;
     if bot.alt != 0 {
         control(hc, slot, 0x01, 11, bot.alt as u16, bot.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
             .map_err(|_| "SET_INTERFACE failed")?;
