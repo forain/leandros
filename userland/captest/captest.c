@@ -156,6 +156,7 @@ static int drop_eff(unsigned bit)
 }
 static int mkfile(const char *path)
 {
+    unlink(path); /* of an earlier run */
     int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600); if (fd < 0) return -1; close(fd);
     return chown(path, 1000, 1000);
 }

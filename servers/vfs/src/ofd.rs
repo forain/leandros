@@ -57,7 +57,7 @@ const SHARD_BLOCKS: usize = MAX_OFDS / BLOCK / SHARDS;
 /// `pos` is the description's own offset for the objects whose offset lives
 /// in neither the object nor its server: a directory's getdents cursor and a
 /// static RamFS file's read position (see the VFS's `desc_pos`). A tmpfs
-/// file has its own description table (`TMP_OFDS`), a mounted file's offset
+/// file has its own description table (`tmpofd`), a mounted file's offset
 /// lives in its filesystem server, keyed per open.
 /// `dev`: of a device, the node it was opened through; `name`: that node's path where the kind of the device does not tell it
 /// (a node made by mknod; boxed twice to keep the slot small).
@@ -191,11 +191,10 @@ impl Drop for PosGuard {
     fn drop(&mut self) { if let Some(p) = self.0 { p.m.unlock(); } }
 }
 
-/// Take the lock [`pos_of_id`] returned, and whether that took a wait. None: the caller was killed while waiting.
-pub(crate) fn pos_lock(p: &'static PosLock) -> Option<(PosGuard, bool)> {
-    let waited = !p.m.try_lock();
-    if waited && !p.m.lock_killable() { return None; }
-    Some((PosGuard(Some(p)), waited))
+/// Take the lock [`pos_of_id`] returned. None: the caller was killed while waiting.
+pub(crate) fn pos_lock(p: &'static PosLock) -> Option<PosGuard> {
+    if !p.m.try_lock() && !p.m.lock_killable() { return None; }
+    Some(PosGuard(Some(p)))
 }
 
 static RELEASE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -405,7 +404,6 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
     t.live -= 1;
     drop(t);
     drop(name);
-    crate::ofd_locks_dropped(id);
     if let Some(m) = m { crate::mnt::ns0::mnt_unref(m); }
     (true, w)
 }
@@ -413,6 +411,7 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
 /// Run the release hook for `id`, whose last reference `put_deferred` dropped
 /// with `watched` set.
 pub fn release(id: u32) {
+    crate::ofd_locks_dropped(id);
     crate::inotify::released(id);
     let f = RELEASE_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if f != 0 {
@@ -442,7 +441,7 @@ pub fn live(id: u32) -> bool {
     with_slot(id, |_| ()).is_some()
 }
 
-/// Epoll registered `id`: its last `put` must call the release hook. Returns
+/// Epoll registered `id`, or it got a file lock: its last `put` must call the release hook. Returns
 /// `live(id)` as of the marking (see the kernel's epoll_ctl for the race this
 /// closes).
 pub fn mark_watched(id: u32) -> bool {

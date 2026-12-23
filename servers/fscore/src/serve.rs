@@ -78,6 +78,9 @@ pub trait Host: Sync {
     fn jail_root(&self) -> Vec<u8> { Vec::new() }
     /// The caller is chrooted (`jail_root` longer than "/"), without building the path.
     fn jailed(&self) -> bool { self.jail_root().len() > 1 }
+    /// The directory the way to the file `path` led through when the file is a mount of its own (a bind of one file): the
+    /// one that holds the mount point. None: the one the file is in.
+    fn file_mount_dir(&self, _path: &[u8]) -> Option<xattr::FileMeta> { None }
     /// The calling thread is inside the kernel's own exec open (Linux `open_exec`/FMODE_EXEC): the open of a regular
     /// file needs MAY_EXEC on the inode, not read. Set only by the kernel, never by an open flag.
     fn exec_open(&self) -> bool { false }
@@ -1101,6 +1104,8 @@ impl Serve {
                     if let Some(cn) = canon.as_mut() { cn.push(b'/'); cn.extend_from_slice(cp); }
                     return Some(Ok(node));
                 }
+                // `link/.`: the way leads through the link, it isn't the last component. (The general walk tells them apart.)
+                if next.is_none() && rel.ends_with(b"/.") { return None; }
                 if next.is_none() && Self::follow_denied(&cur.v, &node.v, || lc.cred()) { return Some(Err(Wr::E(EACCES))); }
                 if hops >= 4 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
 
@@ -1206,7 +1211,7 @@ impl Serve {
             if dir.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(dir.ino), Access::Search, cx)?; }
             let node = self.lookup_child(host, dir.ino, &cp, cx)?;
             if node.v.attr.kind() == S_IFLNK && (!last || follow) {
-                if last && Self::follow_denied(&dir.v, &node.v, || c) { return Err(Wr::E(EACCES)); }
+                if comps.iter().all(|x| x.is_empty()) && Self::follow_denied(&dir.v, &node.v, || c) { return Err(Wr::E(EACCES)); }
                 if host.strict_links() {
                     let mut t = Vec::new();
                     let same = self.strict_samedir.load(core::sync::atomic::Ordering::Relaxed) && self.fs.readlink(Ino(node.ino), &mut t).is_ok()
@@ -1267,9 +1272,12 @@ impl Serve {
         if flags & (O_CREAT | O_EXCL) != O_CREAT || n.v.attr.uid == c.euid || n.v.attr.is_dir() { return Ok(n); }
         let mut chain = Vec::new();
         let n = self.walk_inner(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon)?;
-        if chain.len() >= 2 {
-            let d = self.iview(host, chain[chain.len() - 2], None, None)?;
-            if xattr::create_open_denied(&Self::meta(&d), &Self::meta(&n.v), c) { return Err(Wr::E(EACCES)); }
+        let d = match host.file_mount_dir(full) {
+            None if chain.len() >= 2 => Some(Self::meta(&self.iview(host, chain[chain.len() - 2], None, None)?)),
+            d => d,
+        };
+        if let Some(d) = d {
+            if xattr::create_open_denied(&d, &Self::meta(&n.v), c) { return Err(Wr::E(EACCES)); }
         }
         Ok(n)
     }
@@ -1304,8 +1312,10 @@ impl Serve {
         let lc = LazyCred::new(host, pid);
         let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return Some(e.neg()) };
         // The caller truncates (`truncate_fid`) once it knows the file is still the one it meant; the right is asked here.
-        if flags & (O_TRUNC | O_PATH) == O_TRUNC && !self.mayl(&lc, &v, xattr::MAY_WRITE) { return Some(EACCES.neg()); }
-        let flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
+        // (A gate that decides write opens itself does that in `open_finish_v`, and has to see the flag.)
+        let gated = v.attr.attributes & ATTR_GATE_WR != 0;
+        if flags & (O_TRUNC | O_PATH) == O_TRUNC && !gated && !self.mayl(&lc, &v, xattr::MAY_WRITE) { return Some(EACCES.neg()); }
+        let flags = flags & !(O_CREAT | O_EXCL | if gated { 0 } else { O_TRUNC });
         Some(self.open_finish_v(host, Node { ino, v }, &path, flags, &lc, false, &[]))
     }
     /// `O_TRUNC` of regular open file `fid` (set-id bits dropped first), for a reopen by handle that checked its target first.
@@ -2523,5 +2533,38 @@ mod fifo_ids_tests {
         let reused = f.id(&env, 0, 7779, 1).unwrap();
         assert!(reused == id || f.free.contains(&id));
         assert!(!f.map.contains_key(&(1, 1)));
+    }
+    /// Creating FIFOs for ever does not use the range up: `next` is the most that were alive at once, and only a FIFO
+    /// that nobody uses gives its id to another. (2^32 creations would take a guest days; the numbers are what counts.)
+    #[test] fn churn_stays_in_the_first_ids() {
+        let env = Env::new(); let mut f = FifoIds::default();
+        env.tid.set(1);
+        for i in 0..200_000u64 {
+            let id = f.id(&env, 0, (1 << 32) - 100_000 + i, i).unwrap(); // the inode numbers pass 2^32 on the way
+            assert!(id >= FIFO_ID_BASE);
+            f.ack(&env, id);
+        }
+        assert!(f.next as usize <= FIFO_SWEEP_MIN + 1, "{}", f.next);
+        assert_eq!(f.map.len() + f.free.len(), f.next as usize);
+    }
+    /// The last ids of the range, reached directly: they are handed out, the open after them fails instead of wrapping to
+    /// an inode number below the range, and an id that comes free is used again.
+    #[test] fn range_end_fails_and_recovers() {
+        let env = Env::new(); let mut f = FifoIds::default();
+        f.next = u32::MAX - FIFO_ID_BASE - 1;
+        env.tid.set(1); env.busy.set(true);
+        assert_eq!(f.id(&env, 0, 1, 1), Some(u32::MAX - 1));
+        assert_eq!(f.id(&env, 0, 2, 1), Some(u32::MAX));
+        for i in 0..FIFO_SWEEP_MIN as u64 { assert_eq!(f.id(&env, 0, 100 + i, 1), None); }
+        assert_eq!(f.map.len(), 2);
+        // An open that found no id leaves nothing behind; the live FIFOs keep theirs.
+        assert_eq!(f.id(&env, 0, 1, 1), Some(u32::MAX - 1));
+        // Fillers from below the end let the sweep run; ino 2 goes idle and its id is the one to be had.
+        f.free.extend(FIFO_ID_BASE..FIFO_ID_BASE + FIFO_SWEEP_MIN as u32);
+        for i in 0..FIFO_SWEEP_MIN as u64 { assert!(f.id(&env, 0, 200 + i, 1).is_some()); }
+        assert_eq!(f.id(&env, 0, 300, 1), None);
+        f.ack(&env, u32::MAX);
+        env.busy.set(false);
+        assert_eq!(f.id(&env, 0, 300, 1), Some(u32::MAX));
     }
 }

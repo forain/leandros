@@ -66,17 +66,24 @@ pub trait FastFs: Sync {
     /// memfd seals of the file behind open-file slot `file_id` (None: not a seal-capable file => EINVAL).
     fn seals(&self, _port: u32, _file_id: u64) -> Option<u32> { None }
     /// `F_ADD_SEALS`: 0 or a negative errno (EINVAL: not seal-capable / unknown bit, EPERM: sealed with F_SEAL_SEAL,
-    /// EBUSY: F_SEAL_WRITE with a writable shared mapping alive).
+    /// EBUSY: F_SEAL_WRITE with a writable shared mapping alive), or [`SEALS_MORE`].
     fn add_seals(&self, _port: u32, _file_id: u64, _bits: u32) -> isize { -22 }
     /// mmap of the open file: true = refuse with EPERM (shared writable mapping of a file with F_SEAL_WRITE or
     /// F_SEAL_FUTURE_WRITE).
     fn deny_map(&self, _port: u32, _file_id: u64, _shared_write: bool) -> bool { false }
     /// memfd label of the file (for `/proc/self/exe` = "/memfd:<name> (deleted)").
     fn memfd_name(&self, _port: u32, _file_id: u64) -> Option<([u8; 32], usize)> { None }
-    fn set_memfd_name(&self, _port: u32, _file_id: u64, _name: &[u8]) {}
+    /// Name a new anonymous file and give it its first seals (memfd_create). Nothing happens to any other file.
+    fn set_memfd_name(&self, _port: u32, _file_id: u64, _name: &[u8], _seals: u32) {}
     /// A second open-file slot on the same inode with access mode `flags & 3` (exe pin of an anonymous file).
     fn dup_open(&self, _port: u32, _file_id: u64, _flags: u32, _pid: u32) -> Option<u64> { None }
 }
+
+/// The seals of the contents of a memfd: F_SEAL_SHRINK, F_SEAL_GROW, F_SEAL_WRITE and F_SEAL_FUTURE_WRITE.
+pub const SEAL_CONTENTS: u32 = 2 | 4 | 8 | 0x10;
+/// Answer of [`FastFs::add_seals`] to F_SEAL_EXEC of an executable file without all of [`SEAL_CONTENTS`]: nothing was added,
+/// ask again with those. (The caller has to look for writable mappings before F_SEAL_WRITE.)
+pub const SEALS_MORE: isize = -4103;
 
 /// Page-cache key of `(sb, ino)`: 24 bits of superblock id over 40 bits of inode number, so keys of
 /// different filesystems and inodes can never overlap. None when either does not fit (the caller
