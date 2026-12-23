@@ -50,6 +50,7 @@ PUSH = [sys.executable, os.path.join(REPO, "scripts/pi-serial-push.py"), "--port
 ALL = "gpu,fb,console,heap"
 KEPT = os.path.splitext(driver.SERIAL_FULL_LOG)[0] + "-failed-"  # + the case + ".log"
 RES = []
+CASES = ["gpu", "all", "panic", "fault", "nested", "restart", "cross", "resetlog"]
 
 
 def verdict(name, ok, detail=""):
@@ -333,13 +334,15 @@ def resetlog(name, arch):
 
 
 def main(argv):
-    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "fault", "nested", "restart", "cross", "resetlog"]
+    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), CASES
     it = iter(argv)
     for a in it:
         if a in ("aarch64", "x86_64"):
             arch = a
         elif a == "--only":
             only = next(it).split(",")
+            if not set(only) <= set(CASES):
+                sys.exit(f"stoplocktest: no such case: {', '.join(sorted(set(only) - set(CASES)))}")
     for old in glob.glob(glob.escape(KEPT) + "*.log"):
         os.unlink(old)
     if "gpu" in only:

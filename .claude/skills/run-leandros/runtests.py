@@ -472,7 +472,8 @@ def rawline_run(c, timeout, arch):
 
 # Long suites split into parts that run as separate commands (lane slowsplit), so a merge-queue shard
 # never waits on one 20-minute suite. Every case runs exactly once across the parts of a suite
-# (sshsmoke: PHASES x --sections of sshsmoke.py; trialwatch: setup + --cases; f2fsckpt: count + cut per pattern).
+# (sshsmoke: PHASES x --sections of sshsmoke.py; trialwatch: setup + --cases; f2fsckpt: count + cut per pattern; harnesstest
+# checks it for the others).
 # The third value is the part's share of the unsplit command's recorded duration (SPLIT_SEED, below),
 # measured on aarch64 TCG (first run after the split; later runs use each part's own record).
 # privsep_count (sshsmoke) leaves the guest without sshd on some trees: its part stays the LAST ssh part.
@@ -499,6 +500,22 @@ SPLIT_PARTS = [
         ("host:f2fsckpttest.py --cpfsync --cpfail 2", 0.1),
         ("host:f2fsckpttest.py --cpseq", 0.1),
         ("host:f2fsckpttest.py --rfnid", 0.03)]),
+    # The shares of these are estimates (boots and fixed waits of the cases) until the parts have been run.
+    ("host:stoplocktest.py", [
+        ("host:stoplocktest.py --only gpu,all,cross,resetlog", 0.15),
+        ("host:stoplocktest.py --only panic", 0.2),
+        ("host:stoplocktest.py --only fault", 0.22),
+        ("host:stoplocktest.py --only nested", 0.21),
+        ("host:stoplocktest.py --only restart", 0.24)]),
+    ("host:espresettest.py", [
+        ("host:espresettest.py --only fault", 0.6),
+        ("host:espresettest.py --only hang", 0.6)]),
+    ("host:usbunplugtest.py", [
+        ("host:usbunplugtest.py unplug,notready,leak,hid,readers", 0.55),
+        ("host:usbunplugtest.py fastreplug,hub,emptyhot,sysfsinput", 0.5)]),
+    ("host:hostcratetest.py", [
+        ("host:hostcratetest.py --part 1/2", 0.55),
+        ("host:hostcratetest.py --part 2/2", 0.55)]),
 ]
 PARTS = {old: [c for c, _ in parts] for old, parts in SPLIT_PARTS}
 
@@ -534,7 +551,7 @@ ALONENEW = [
                 "host:kexecacpitest.py",
                 "host:kexecfdttest.py",
                 "host:kexectrybootest.py",
-                "host:stoplocktest.py",
+                *PARTS["host:stoplocktest.py"],
                 "host:kstackguardtest.py",
                 "host:kmodflushtest.py",
                 "host:kstackracetest.py",
@@ -880,7 +897,8 @@ SUITES = {
                 "host:blkfaulttest.py",
                 # cargo test of every stand-alone host test crate, which no build compiles (host only, no boot; ~40 s cold).
                 "host:hostunittest.py",
-                "host:hostcratetest.py",
+                *PARTS["host:hostcratetest.py"],
+                "host:hostcratetest.py lib/ext4-core",
                 "host:hostcratetest.py lib/xfs-core",
                 "host:hostcratetest.py lib/xfs-log",
                 # Every loadable module builds, links against the kernel export table and validates (host only, no boot; ~30 s warm; lane i915mod).
@@ -902,9 +920,9 @@ SUITES = {
                 # overlay as a module (OVERLAY_FS=m): autoload, copy-up, EBUSY while mounted, ovltest, reload x3, race, blacklist (lane ovlmod).
                 "host:ovlmodtest.py",
                 # Console must not starve serial RX; NVMe MSI-X vectors (<30 s each; lane suitefail).
-                "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:nvmedroptest.py", "host:a64itstest.py", "host:zen4boottest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", "host:espresettest.py", "host:a64acpitest.py", "host:cmdlinetest.py", "host:kerneltagtest.py",
+                "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:nvmedroptest.py", "host:a64itstest.py", "host:zen4boottest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", *PARTS["host:espresettest.py"], "host:a64acpitest.py", "host:cmdlinetest.py", "host:kerneltagtest.py",
                 # Out-of-tree host suites that were solo-green 3x x86_64 KVM + aarch64 TCG (lane hostcov 2026-11-22): USB unplug, F2FS checkpoint, power control (~2-5 min each).
-                "host:usbunplugtest.py", "host:f2fscptest.py", "host:powerctltest.py",
+                *PARTS["host:usbunplugtest.py"], "host:f2fscptest.py", "host:powerctltest.py",
                 # Input event paths in the running VM (lane regresscov2; ~20 s total).
                 "host:evbtntest.py", "host:evclocktest.py", "host:hidkeytest.py",
                 # Root `podman run --rm alpine echo hi` (OCI masked /proc paths; lane procbind). Skips without the alpine image.
@@ -1139,7 +1157,7 @@ SUITES = {
     "hdmiaud": ["host:hdmiaudtest.py"],
     # All stand-alone host test crates (drivers/*-tests, servers/*-tests, ...), hdmi-audio-tests included.
     "hostunit": ["host:hostunittest.py"],
-    "hostcrate": ["host:hostcratetest.py", "host:hostcratetest.py lib/xfs-core", "host:hostcratetest.py lib/xfs-log"],  # host tests of the crates of the system
+    "hostcrate": [*PARTS["host:hostcratetest.py"], "host:hostcratetest.py lib/ext4-core", "host:hostcratetest.py lib/xfs-core", "host:hostcratetest.py lib/xfs-log"],  # host tests of the crates of the system
     # every loadable module builds + links against the kernel export table (kapi drift guard, host only).
     "kmodbuild": ["host:kmodbuildtest.py"],
     # lane kmodsuite: private =m variant build; kmodctl load/unload of virtio_net x3, nvme (+EBUSY), iwlwifi/brcmf/ena/r8169/sdhci smoke.
@@ -1253,7 +1271,7 @@ SUITES = {
     "virgl": ["host:virglsessiontest.py audio", "host:virglsessiontest.py video",
               "host:virglsessiontest.py clickmove", "host:virglsessiontest.py udevhot"],
     "blkhang": ["host:blkhangtest.py"],
-    "espreset": ["host:espresettest.py"],
+    "espreset": [*PARTS["host:espresettest.py"]],
     "evbtn": ["host:evbtntest.py"],
     "evclock": ["host:evclocktest.py"],
     "f2fscp": ["host:f2fscptest.py"],
@@ -1292,7 +1310,7 @@ SUITES = {
     "batlow": ["host:batlowtest.py"],  # lane battlow: critical battery -> warning levels, grace period, clean power-off (x86_64 fake battery; aarch64 SKIP)
     "reboot": ["host:reboottest.py"],
     # lane rebootlock: reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks; the last log lines survive a restart (own boots).
-    "stoplock": ["host:stoplocktest.py"],
+    "stoplock": [*PARTS["host:stoplocktest.py"]],
     "stoprep": ["host:stoplocktest.py", "host:stackoverflowtest.py"] * 5,  # both failed once in a while. Opt-in.
     # lane piwdt: /dev/watchdog uapi + softdog reset (own boot) + host logic (sched/wdtcore-tests).
     "wdt": ["host:wdttest.py"],
@@ -1300,7 +1318,7 @@ SUITES = {
     "conlossnoise": ["host:conlossnoisetest.py"],
     "uartgap": ["host:uartgaptest.py"],
     "usbstall": ["host:usbstalltest.py"],
-    "usbunplug": ["host:usbunplugtest.py"],
+    "usbunplug": [*PARTS["host:usbunplugtest.py"]],
     "blkevent": ["host:blkeventtest.py"],  # a stick is plugged in: block uevents, /sys/devices tree, uevent files
     "udisks": ["host:udiskstest.py"],  # udevd, udisks2 and gvfs: a stick is listed, mounted by the user, pulled; start with a failing udevd
     "usbmany": ["host:usbunplugtest.py many"],  # block registry slots are reused: 60 plug-ins of a stick with two partitions
@@ -1310,7 +1328,7 @@ SUITES = {
     # which stays ~10 min); gate with `--suite slow` (box: regress2.sh <ref> <arch> --suite slow).
     # Per-suite timeouts live in HOST_TIMEOUTS.
     "slow": ["host:f2fsorphantest.py", "host:f2fscptest.py", "host:f2fscrashtest.py",
-             "host:pagecache-crashtest.py", "host:usbunplugtest.py", "host:powerctltest.py",
+             "host:pagecache-crashtest.py", *PARTS["host:usbunplugtest.py"], "host:powerctltest.py",
              "host:f2fsfulltest.py", *PARTS["host:trialwatchtest.py"]],
     "rootpick": ["host:rootpicktest.py"],
     "rootstrict": ["host:rootstricttest.py"],

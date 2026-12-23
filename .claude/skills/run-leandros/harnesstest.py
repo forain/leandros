@@ -8,7 +8,7 @@
    box/regress.sh -> ssh quoting (printf %q round trip)
 Usage: harnesstest.py [arch]   (arch ignored)
 """
-import contextlib, io, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import ast, contextlib, io, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 # A run id of its own, before driver is imported: this also runs beside a live VM of the caller (suite hostunit), and
@@ -465,6 +465,28 @@ _kexecs = {c.split()[0][5:] for l in runtests.SUITES.values() for c in l if c.st
            and re.search(r"--kexec-exec|pi-serial-kexec", open(os.path.join(HERE, c.split()[0][5:]), encoding="utf-8").read())}
 check("tests_that_kexec_in_the_shared_vm_are_known", _kexecs == runtests.KEXECS_SHARED_VM)
 check("a_program_that_asks_for_a_login_is_no_hangup", not driver._at_login(b"\r\nout\r\nlogin: ") and not driver._at_login(b"\nLeandrOS\n\nlogin: root\n"))
+
+# A long test in parts (SPLIT_PARTS): together the parts are the whole test, each case once, and no list has only some of them
+# (but for a suite that is one part and nothing else).
+def _cases(script, name="CASES"):
+    """CASES of a test, read without importing it."""
+    for n in ast.parse(open(os.path.join(HERE, script), encoding="utf-8").read()).body:
+        if isinstance(n, ast.Assign) and [getattr(t, "id", "") for t in n.targets] == [name]:
+            return ast.literal_eval(n.value)
+
+
+for _s in ("stoplocktest.py", "espresettest.py", "usbunplugtest.py"):
+    _got = [x for c in runtests.PARTS["host:" + _s] for x in c.split()[-1].split(",")]
+    check(f"the_parts_of_{_s[:-3]}_are_all_its_cases", len(_got) > 1 and sorted(_got) == sorted(_cases(_s)))
+_got = [c.split()[-1] for c in runtests.PARTS["host:hostcratetest.py"]]
+check("the_parts_of_hostcratetest_are_all_crates", _got == [f"{i + 1}/{len(_got)}" for i in range(len(_got))])
+_got = {f"host:hostcratetest.py {c}" for c in _cases("hostcratetest.py", "SLOW")}
+check("the_slow_crates_have_commands_of_their_own", _got and all(_got <= set(runtests.SUITES[s]) for s in ("regress", "hostcrate")))
+for _whole, _parts in runtests.PARTS.items():
+    _bad = [n for n, l in runtests.SUITES.items() if len(set(l)) > 1 and (k := [l.count(p) for p in _parts]) != [0] * len(k) and (k != [1] * len(k) or _whole in l)]
+    check(f"no_list_loses_a_part_of_{_whole[5:-3]}", not _bad and any(_parts[0] in l for l in runtests.SUITES.values()))
+check("every_part_is_in_the_full_run", {p for w in ("stoplocktest", "espresettest", "usbunplugtest", "hostcratetest") for p in runtests.PARTS[f"host:{w}.py"]}
+      <= set(runtests.SUITES["regress"]) | set(runtests.SUITES["alonenight"]))
 
 # None of this may touch the files of a VM the caller has running.
 if caller:

@@ -14,7 +14,7 @@ Phase 2 (not ready, `--notready` or default both): boot with the fault knob
 12 s). The boot must not wait for it; the disk must appear later (logged
 "became ready ... in the background") and read correctly.
 
-Usage: LEANDROS_RUN_ID=<lane> python3 usbunplugtest.py [aarch64|x86_64] [unplug|notready|leak|fastreplug|hub|hid|many|all]
+Usage: LEANDROS_RUN_ID=<lane> python3 usbunplugtest.py [aarch64|x86_64] [<case>[,<case>...]]   (one of CASES, or many; default: all of CASES)
 """
 import imgclone
 import hashlib, json, os, re, subprocess, sys, time
@@ -22,6 +22,7 @@ import hashlib, json, os, re, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
+CASES = ["unplug", "notready", "leak", "fastreplug", "hub", "hid", "emptyhot", "readers", "sysfsinput"]
 MIB = 1024 * 1024
 UNPLUG_EIO_S = 6.0
 REPLUG_S = 20.0
@@ -768,28 +769,30 @@ def phase_readers(arch, run_id, env):
 def main():
     args = [a for a in sys.argv[1:] if a not in ("aarch64", "x86_64")]
     arch = next((a for a in sys.argv[1:] if a not in args), os.environ.get("LEANDROS_TEST_ARCH", "aarch64"))
-    which = args[0] if args else "all"
+    which = args[0].split(",") if args and args[0] != "all" else CASES
+    if not set(which) <= {*CASES, "many"}:
+        sys.exit(f"usbunplugtest: no such case: {', '.join(sorted(set(which) - {*CASES, 'many'}))}")
     # Own run id: under runtests.py the caller's id is already claimed (and its VM up).
     caller = os.environ.get("LEANDROS_RUN_ID", "")
     run_id = f"{caller}-usbunplug" if caller else "x"
     os.environ["LEANDROS_RUN_ID"] = run_id
     sys.path.insert(0, HERE)
     import driver  # noqa: E402
-    driver.claim_run_id("usbunplugtest.py " + which, run_id)
+    driver.claim_run_id("usbunplugtest.py " + ",".join(which), run_id)
     env = dict(os.environ)
     ok = True
-    if which in ("unplug", "all"):
+    if "unplug" in which:
         r = phase_unplug(arch, run_id, env); ok &= r
         print("unplug phase: " + ("PASS" if r else "FAIL"))
-    if which in ("notready", "all"):
+    if "notready" in which:
         r = phase_notready(arch, run_id, env); ok &= r
         print("notready phase: " + ("PASS" if r else "FAIL"))
     for name, fn in (("leak", phase_leak), ("fastreplug", phase_fastreplug), ("hub", phase_hub), ("hid", phase_hid), ("emptyhot", phase_emptyhot),
                      ("readers", phase_readers), ("sysfsinput", phase_sysfsinput)):
-        if which in (name, "all"):
+        if name in which:
             r = fn(arch, run_id, env); ok &= r
             print(f"{name} phase: " + ("PASS" if r else "FAIL"))
-    if which == "many":
+    if "many" in which:
         r = phase_many(arch, run_id, env); ok &= r
         print("many phase: " + ("PASS" if r else "FAIL"))
     print("PASS usbunplug" if ok else "FAIL usbunplug")
