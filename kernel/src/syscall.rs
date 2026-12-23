@@ -20830,13 +20830,12 @@ fn select_wait(nfds: usize, rfds: usize, wfds: usize, efds: usize, deadline: u64
 /// what cosmic-config/atomicwrites does for every state write; ignoring the
 /// dirfds resolved those names against the cwd and answered ENOENT).
 ///
-/// RENAMEAT2 flag support: RENAME_NOREPLACE passes through to the filesystem;
-/// RENAME_EXCHANGE / RENAME_WHITEOUT answer EINVAL, which is exactly what
-/// Linux reports for a filesystem without support — callers (rustix,
-/// atomicwrites) treat that as "fall back to plain rename".
+/// The filesystem decides which of the renameat2 flags it has (EXCHANGE: memfs, f2fs, fuse; WHITEOUT: memfs, fuse) and
+/// answers EINVAL to the others, like Linux: callers (rustix, atomicwrites) treat that as "fall back to plain rename".
 fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
                 newdirfd: usize, new_path_ptr: usize, flags: usize) -> isize {
-    const RENAME_NOREPLACE: usize = 1;
+    // NOREPLACE (1) | EXCHANGE (2) | WHITEOUT (4); EXCHANGE goes with neither of the others.
+    if flags & !7 != 0 || (flags & 2 != 0 && flags & 5 != 0) { return -22; } // EINVAL
     let old = match resolve_at_path_ex(olddirfd, old_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
     let new = match resolve_at_path_ex(newdirfd, new_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
     // A destination spelled with a trailing slash names a directory: a source that is not one (a symlink included,
@@ -20848,9 +20847,6 @@ fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
             }
         }
     }
-    // EXCHANGE (2) / WHITEOUT (4) only where the filesystem implements them (memfs); EINVAL elsewhere.
-    let extra_ok = flags & !(RENAME_NOREPLACE | 6) == 0 && memfs_server::covers(old.bytes()) && memfs_server::covers(new.bytes());
-    if flags & !RENAME_NOREPLACE != 0 && !extra_ok { return -22; } // EINVAL
     let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_RENAME,
                            &[old.ptr() as u64, new.ptr() as u64, flags as u64]);

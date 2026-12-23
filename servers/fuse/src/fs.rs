@@ -503,7 +503,8 @@ impl InodeOps for FuseFs {
         } else {
             let mut h = [0u8; 16];
             p64(&mut h, 0, nd.0); p32(&mut h, 8, f.0);
-            self.call(RENAME2, od.0, &cr, &[&h, &nul(on), &nul(nn)]).map(|_| ())
+            // A daemon without RENAME2 has none of the flags.
+            self.call(RENAME2, od.0, &cr, &[&h, &nul(on), &nul(nn)]).map(|_| ()).map_err(|e| if e == ENOSYS { EINVAL } else { e })
         }
     }
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {

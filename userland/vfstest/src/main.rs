@@ -1210,8 +1210,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_crossuser\0", 3) { failures += 1; }
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_poll\0", 4) { failures += 1; }
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_reuse\0", 5) { failures += 1; }
-    if !test_rename_unsupported_flags(b"/home/.vfstest", b"rename_flags_einval_f2fs\0") { failures += 1; }
-    if !test_rename_unsupported_flags(b"/tmp", b"rename_flags_einval_tmpfs\0") { failures += 1; }
+    if !test_rename_unsupported_flags(b"/home/.vfstest", b"rename_flags_einval_f2fs\0", &[4, 5, 3, 6, 8]) { failures += 1; }
+    if !test_rename_unsupported_flags(b"/tmp", b"rename_flags_einval_tmpfs\0", &[2, 4]) { failures += 1; }
+    if !test_rename_exchange(b"/home/.vfstest", b"rename_exchange_f2fs\0") { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_priv\0", 0) { failures += 1; }
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_priv\0", 0) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_chdir\0", 1) { failures += 1; }
@@ -1526,10 +1527,10 @@ unsafe fn test_rename_replace(dir: &[u8], name: &[u8]) -> bool {
     report(name, noreplace_ok)
 }
 
-/// renameat2(RENAME_EXCHANGE / RENAME_WHITEOUT) on a filesystem that implements neither (f2fs, the
-/// old tmpfs) is EINVAL and overwrites nothing (lane memfs: a symlink out of memfs used to reach
-/// these with the flags ignored).
-unsafe fn test_rename_unsupported_flags(dir: &[u8], name: &[u8]) -> bool {
+/// renameat2 flags the filesystem does not implement (the old tmpfs: RENAME_EXCHANGE and RENAME_WHITEOUT; f2fs: only the
+/// latter), and combinations no filesystem takes, are EINVAL and overwrite nothing (lane memfs: a symlink out of memfs used
+/// to reach these with the flags ignored).
+unsafe fn test_rename_unsupported_flags(dir: &[u8], name: &[u8], flags: &[usize]) -> bool {
     let mut a = [0u8; 64]; let mut b = [0u8; 64];
     a[..dir.len()].copy_from_slice(dir); b[..dir.len()].copy_from_slice(dir);
     a[dir.len()..dir.len() + 6].copy_from_slice(b"/rx_a\0");
@@ -1540,17 +1541,82 @@ unsafe fn test_rename_unsupported_flags(dir: &[u8], name: &[u8]) -> bool {
         write(fd, d.as_ptr(), 3);
         close(fd);
     }
-    let rx = syscall5(SYS_RENAMEAT2, -100isize as usize, a.as_ptr() as usize, -100isize as usize, b.as_ptr() as usize, 2);
-    let rw = syscall5(SYS_RENAMEAT2, -100isize as usize, a.as_ptr() as usize, -100isize as usize, b.as_ptr() as usize, 4);
+    let refused = flags.iter().all(|&f| syscall5(SYS_RENAMEAT2, -100isize as usize, a.as_ptr() as usize, -100isize as usize, b.as_ptr() as usize, f) == -22);
     let rb = |p: &[u8; 64]| -> [u8; 3] {
         let mut x = [0u8; 3];
         let fd = open(p.as_ptr(), O_RDONLY, 0);
         if fd >= 0 { read(fd, x.as_mut_ptr(), 3); close(fd); }
         x
     };
-    let ok = rx == -22 && rw == -22 && &rb(&a) == b"AAA" && &rb(&b) == b"BBB";
+    let ok = refused && &rb(&a) == b"AAA" && &rb(&b) == b"BBB";
     unlink(a.as_ptr()); unlink(b.as_ptr());
     report(name, ok)
+}
+
+/// renameat2(RENAME_EXCHANGE): the two names change places, whatever they are; `..`, link counts, open descriptors and
+/// what a lookup had cached follow. A missing name is ENOENT, a directory into itself EINVAL.
+unsafe fn test_rename_exchange(dir: &[u8], name: &[u8]) -> bool {
+    fn at(dir: &[u8], rel: &[u8]) -> [u8; 96] {
+        let mut p = [0u8; 96];
+        p[..dir.len()].copy_from_slice(dir);
+        p[dir.len()] = b'/';
+        p[dir.len() + 1..dir.len() + 1 + rel.len()].copy_from_slice(rel);
+        p
+    }
+    let xchg = |a: &[u8], b: &[u8]| {
+        let (a, b) = (at(dir, a), at(dir, b));
+        syscall5(SYS_RENAMEAT2, -100isize as usize, a.as_ptr() as usize, -100isize as usize, b.as_ptr() as usize, 2)
+    };
+    // (inode, link count), (0, 0) when the name is not there.
+    let id = |rel: &[u8]| -> (u64, u64) {
+        let p = at(dir, rel);
+        let mut st = [0u64; 24];
+        if syscall4(SYS_NEWFSTATAT_, AT_FDCWD as usize, p.as_ptr() as usize, st.as_mut_ptr() as usize, 0) < 0 { return (0, 0); }
+        #[cfg(target_arch = "x86_64")] let nlink = st[2];
+        #[cfg(target_arch = "aarch64")] let nlink = st[2] >> 32;
+        (st[1], nlink)
+    };
+    let clean = || {
+        for f in [&b"rxp/d/in"[..], b"rxq/f/in", b"rxp/f", b"rxp/d", b"rxq/f", b"rxp/g"] { let p = at(dir, f); unlink(p.as_ptr()); }
+        for d in [&b"rxp/d"[..], b"rxq/f", b"rxp/g", b"rxp", b"rxq"] { let p = at(dir, d); rmdir(p.as_ptr()); }
+    };
+    clean();
+    for d in [&b"rxp"[..], b"rxq", b"rxp/d"] { let p = at(dir, d); if mkdir(p.as_ptr(), 0o755) != 0 { return report(name, false); } }
+    for f in [&b"rxp/d/in"[..], b"rxq/f"] {
+        let p = at(dir, f);
+        let fd = open(p.as_ptr(), O_CREAT | O_RDWR, 0o644);
+        if fd < 0 { return report(name, false); }
+        close(fd);
+    }
+    let p = at(dir, b"rxq/f");
+    let held = open(p.as_ptr(), O_RDWR, 0);
+    let (d, f, inn, pi, qi) = (id(b"rxp/d"), id(b"rxq/f"), id(b"rxp/d/in"), id(b"rxp"), id(b"rxq"));
+    // A directory for a file in another directory.
+    let mut ok = held >= 0 && (pi.1, qi.1) == (3, 2) && xchg(b"rxp/d", b"rxq/f") == 0
+        && id(b"rxp/d") == f && id(b"rxq/f") == d && id(b"rxq/f/in") == inn && id(b"rxp/d/in") == (0, 0)
+        && id(b"rxq/f/..").0 == qi.0 && id(b"rxp").1 == 2 && id(b"rxq").1 == 3;
+    // The open file is the one that moved.
+    ok = ok && write(held, b"xyz".as_ptr(), 3) == 3 && {
+        let p = at(dir, b"rxp/d");
+        let fd = open(p.as_ptr(), O_RDONLY, 0);
+        let mut b = [0u8; 4];
+        let n = read(fd, b.as_mut_ptr(), 4);
+        close(fd);
+        n == 3 && &b[..3] == b"xyz"
+    };
+    close(held);
+    // In one directory, and back.
+    let p = at(dir, b"rxp/g");
+    ok = ok && mkdir(p.as_ptr(), 0o755) == 0;
+    let g = id(b"rxp/g");
+    ok = ok && xchg(b"rxp/g", b"rxp/d") == 0 && id(b"rxp/g") == f && id(b"rxp/d") == g && id(b"rxp").1 == 3
+        && xchg(b"rxp/d", b"rxp/g") == 0 && id(b"rxp/g") == g && id(b"rxp/d") == f;
+    // Refused, and nothing has changed.
+    ok = ok && xchg(b"rxp/d", b"rxp/no") == -2 && xchg(b"rxp/no", b"rxp/d") == -2
+        && xchg(b"rxq", b"rxq/f") == -22 && xchg(b"rxq/f", b"rxq") == -22 && id(b"rxp/d") == f && id(b"rxq/f") == d;
+    clean();
+    let p = at(dir, b"rxp");
+    report(name, ok && xstat_mode(p.as_ptr(), true) == -1)
 }
 
 /// An exclusive flock() must cause a non-blocking

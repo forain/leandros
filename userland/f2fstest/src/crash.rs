@@ -15,8 +15,10 @@
 //!   U id            n<id> was unlinked (not durable)
 //!   T k g size      tmp t<k> written with gen g (then fsynced, renamed to r<k>)
 //!   R k g           the rename of gen g to r<k> returned (not durable)
+//!   Y n             the n-th RENAME_EXCHANGE of p0/e (first a directory) and p1/e (first a file) is about to be made
+//!   X n             ... and an fsync of the file made it durable
 //!
-//! `crashscan` prints what survived (`SA`, `SO`, `SN`, `SR` lines; `bad`
+//! `crashscan` prints what survived (`SA`, `SO`, `SN`, `SR`, `SX` lines; `bad`
 //! marks content that is not the pattern it should be) and the harness
 //! compares it with those claims.
 //!
@@ -37,6 +39,9 @@ const ZGEN: u64 = 1 << 40;
 
 #[cfg(target_arch = "aarch64")] const SYS_FALLOCATE: usize = 47;
 #[cfg(target_arch = "x86_64")]  const SYS_FALLOCATE: usize = 285;
+
+#[cfg(target_arch = "aarch64")] const SYS_RENAMEAT2: usize = 276;
+#[cfg(target_arch = "x86_64")]  const SYS_RENAMEAT2: usize = 316;
 
 static mut CBUF: [u8; 65536] = [0; 65536];
 
@@ -111,6 +116,17 @@ pub unsafe fn crash(dir: &[u8], seed: u64) -> i32 {
         if !fsync(fd) { out(b"FSYNC_FAIL\n"); return 3; }
         close(fd);
     }
+    // The pair that is exchanged: p0/e a directory with one file in it, p1/e a file.
+    for k in 0..2 { if mkdir(path(&mut pb, dir, b"p", Some(k)), 0o755) != 0 { return fail(b"CRASH mkdir"); } }
+    if mkdir(path(&mut pb, dir, b"p0/e", None), 0o755) != 0 { return fail(b"CRASH mkdir"); }
+    for n in [&b"p0/e/m"[..], b"p1/e"] {
+        let fd = open(path(&mut pb, dir, n, None), O_CREAT | O_RDWR | O_TRUNC, 0o644);
+        if fd < 0 { return fail(b"CRASH create"); }
+        if !write_all(fd, b"pair") { return fail(b"WRITE_FAIL"); }
+        if !fsync(fd) { out(b"FSYNC_FAIL\n"); return 3; }
+        close(fd);
+    }
+    let mut nx = 0u64;
     out(b"SETUP\n");
     let mut rng = Rng(0x5EED_C0DE_0000_0000 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut gen = 0u64;
@@ -208,6 +224,19 @@ pub unsafe fn crash(dir: &[u8], seed: u64) -> i32 {
             close(fd);
             if rename(t, path(&mut pc, dir, b"r", Some(k as u64))) != 0 { return fail(b"CRASH rename"); }
             line(b"R", &[k as u64, g]);
+        } else if r < 95 {
+            // Exchange the pair; fsync the file at times.
+            nx += 1;
+            line(b"Y", &[nx]);
+            if leandros_libc::syscall::syscall5(SYS_RENAMEAT2, -100isize as usize, path(&mut pb, dir, b"p0/e", None) as usize,
+                                                -100isize as usize, path(&mut pc, dir, b"p1/e", None) as usize, 2) != 0 { return fail(b"CRASH exchange"); }
+            if rng.below(2) == 0 {
+                let fd = open(path(&mut pb, dir, if nx % 2 == 1 { b"p0/e" } else { b"p1/e" }, None), O_RDWR, 0);
+                if fd < 0 { return fail(b"CRASH open"); }
+                if !fsync(fd) { out(b"FSYNC_FAIL\n"); return 3; }
+                close(fd);
+                line(b"X", &[nx]);
+            }
         } else {
             // Directory churn (link counts).
             let j = rng.below(6);
@@ -301,6 +330,14 @@ pub unsafe fn crashscan(dir: &[u8]) -> i32 {
             }
         }
     }
+    // What p0/e and p1/e are: 1 the directory, 2 the file, 0 neither.
+    let mut is = [0u64; 2];
+    for (k, v) in is.iter_mut().enumerate() {
+        let (e, m): (&[u8], &[u8]) = if k == 0 { (b"p0/e", b"p0/e/m") } else { (b"p1/e", b"p1/e/m") };
+        if slurp(path(&mut pb, dir, m, None), &mut big[..8]) == Some(4) && &big[..4] == b"pair" { *v = 1; }
+        else if slurp(path(&mut pb, dir, e, None), &mut big[..8]) == Some(4) && &big[..4] == b"pair" { *v = 2; }
+    }
+    line(b"SX", &is);
     // n<id>: every name in DIR.
     let fd = open(path(&mut pb, dir, b"", None), O_RDONLY | 0o200000, 0);
     if fd < 0 { out(b"SCAN no dir\n"); return 1; }

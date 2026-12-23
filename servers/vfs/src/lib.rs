@@ -6738,7 +6738,25 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             let dst = if looked { new.as_deref().and_then(inotify_ident) } else { None };
             let r = dispatch_inner(msg, pid, h);
             if let (Some(o), Some(n)) = (old, new) {
-                if o != n && reply_val(&r) >= 0 {
+                let ex = arg(msg, 2) as usize & RENAME_EXCHANGE != 0;
+                if ex {
+                    // Linux tells of two moves; nothing is replaced. Two names of one file: nothing happened.
+                    let same = matches!((&src, &dst), (Some(a), Some(b)) if a.id == b.id);
+                    if o != n && reply_val(&r) >= 0 && !same {
+                        for (from, to, it) in [(&o, &n, &src), (&n, &o, &dst)] {
+                            let Some(it) = it else { continue };
+                            let dir = if it.isdir { IN_ISDIR } else { 0 };
+                            let cookie = new_cookie();
+                            if let (Some((fp, fname)), Some((tp, tname))) = (inotify_split(from), inotify_split(to)) {
+                                dirent(fp, fname, IN_MOVED_FROM | dir, cookie);
+                                dirent(tp, tname, IN_MOVED_TO | dir, cookie);
+                                fan_rename(from, to, it.isdir);
+                            }
+                            dirent_id(from, b"", IN_MOVE_SELF | dir, 0, Some(it.id));
+                        }
+                        renamed(&o, &n, true);
+                    }
+                } else if o != n && reply_val(&r) >= 0 {
                     if let Some(si) = src {
                         let isdir = si.isdir;
                         let cookie = new_cookie();
@@ -6753,7 +6771,7 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
                         }
                         dirent_id(&o, b"", IN_MOVE_SELF | dir, 0, Some(si.id));
                     }
-                    renamed(&o, &n);
+                    renamed(&o, &n, false);
                 }
             }
             r
@@ -17322,6 +17340,9 @@ pub fn sync_port(port: u32) -> i64 {
     reply_val(&call_port(port, m))
 }
 
+/// renameat2(2): the two names change places.
+const RENAME_EXCHANGE: usize = 2;
+
 // NOTE — every handler below asks `tmpfs_path()` *before* `find_mount_port()`.
 // See the comment on `tmpfs_path` for why the reverse order silently routed
 // all of /tmp's mutating operations at the pivoted-root F2FS mount.
@@ -17347,7 +17368,7 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
                     proxy.data[8..16].copy_from_slice(&(new_ptr as u64).to_le_bytes());
                     proxy.data[16..24].copy_from_slice(&(flags as u64).to_le_bytes());
                     // A socket node this rename replaces loses its last name: its listener binding goes with it.
-                    let doomed = mounted_sock_last_link(op, &nbuf[..nlen]);
+                    let doomed = if flags & RENAME_EXCHANGE != 0 { None } else { mounted_sock_last_link(op, &nbuf[..nlen]) };
                     let r = call_port(op, proxy);
                     if let (true, Some(ino)) = (reply_val(&r) >= 0, doomed) { mounted_sock_forget(op, ino); }
                     r
