@@ -1121,6 +1121,8 @@ SUITES = {
     "blkevent": ["host:blkeventtest.py"],  # a stick is plugged in: block uevents, /sys/devices tree, uevent files
     "udisks": ["host:udiskstest.py"],  # udevd, udisks2 and gvfs: a stick is listed, mounted by the user, pulled; start with a failing udevd
     "usbmany": ["host:usbunplugtest.py many"],  # block registry slots are reused: 60 plug-ins of a stick with two partitions
+    # With --venus: a Venus session leaves no context, buffer or handle behind (the gpu_ lines of /proc/kobjcount).
+    "venusleak": ["/bin/sh -c 'g() { grep ^gpu_ /proc/kobjcount; }; a=$(g); /bin/venustest; r=$?; for i in 1 2 3 4 5 6 7 8 9 10; do b=$(g); [ \"$a\" = \"$b\" ] && break; sleep 1; done; echo before $a; echo after $b; [ $r = 0 ] && [ -n \"$a\" ] && [ \"$a\" = \"$b\" ]'"],
     # slow group: each boots its own VM and takes 2-6 min (too slow for regress,
     # which stays ~10 min); gate with `--suite slow` (box: regress2.sh <ref> <arch> --suite slow).
     # Per-suite timeouts live in HOST_TIMEOUTS.
