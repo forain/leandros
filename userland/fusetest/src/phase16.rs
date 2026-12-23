@@ -130,6 +130,7 @@ unsafe fn truncate(path: &[u8], len: usize) -> isize { syscall2(TRUNCATE, path.a
 /// By path: one SETATTR and no OPEN. A mapping loses the pages past the new end at once.
 unsafe fn truncate_by_path() {
     const F: &[u8] = b"/tmp/fusemnt16/f\0";
+    let rel = asked(18);
     let f = open(F.as_ptr(), O_RDONLY, 0);
     let p = mmap(core::ptr::null_mut(), 4096, 1, 2, f, 0); // PROT_READ, MAP_PRIVATE
     let had = p as isize != -1 && *p == b'f';
@@ -145,6 +146,7 @@ unsafe fn truncate_by_path() {
     if p as isize != -1 { munmap(p, 4096); }
     close(f);
     truncate(F, 4096);
+    released(rel); // it comes a moment after the munmap: not among those the next test counts
 }
 
 /// A mapping goes on with the handle of its descriptor: no other OPEN, and one RELEASE, after both are gone.
