@@ -1322,7 +1322,240 @@ unsafe fn fmts_cases(fd: c_int) -> i32 {
     } else { report_skip(b"FMTS_ATOMIC_XRGB_ON_CURSOR_REFUSED"); }
     let mut dh = h;
     let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dh as *mut u32);
-    failures
+    failures + fbargs_cases(fd) + handle_scope_cases(fd)
+}
+
+/// Framebuffer creation: ADDFB, ADDFB2 and CREATE_FB (0x1002) share one set of
+/// checks (Linux framebuffer_check + drm_gem_fb_size_check), and the render
+/// node takes the DRM_RENDER_ALLOW ioctls only.
+unsafe fn fbargs_cases(fd: c_int) -> i32 {
+    const ADDFB: c_ulong = 0xC01C64AE;
+    const CREATE_FB: c_ulong = 0x1002;
+    const EACCES: c_int = 13;
+    let mut fails = 0;
+    let mut check = |name: &[u8], ok: bool| if !report(name, ok) { fails += 1; };
+    let mut cd = DrmModeCreateDumb::default();
+    cd.width = 128; cd.height = 128; cd.bpp = 32;
+    if ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut cd as *mut _) != 0 { report(b"FBARGS_CREATE_DUMB", false); return 1; }
+    let (h, p) = (cd.handle, cd.pitch);
+
+    // drm_mode_fb_cmd: fb_id, width, height, pitch, bpp, depth, handle
+    let addfb = |f: c_int, w: u32, ht: u32, pitch: u32, bpp: u32, depth: u32, handle: u32| -> c_int {
+        let mut c = [0u32, w, ht, pitch, bpp, depth, handle];
+        if ioctl(f, ADDFB, c.as_mut_ptr()) != 0 { return errno(); }
+        if c[0] == 0 || !rmfb(f, c[0]) { return -1; }
+        0
+    };
+    check(b"ADDFB_VALID", addfb(fd, 128, 128, p, 32, 24, h) == 0 && addfb(fd, 128, 128, p, 32, 32, h) == 0
+        && addfb(fd, 64, 32, p, 32, 24, h) == 0);
+    check(b"ADDFB_LARGER_THAN_BUFFER_REFUSED", addfb(fd, 128, 256, p, 32, 24, h) == EINVAL
+        && addfb(fd, 256, 128, p * 2, 32, 24, h) == EINVAL && addfb(fd, 16384, 16384, 65536, 32, 24, h) == EINVAL);
+    check(b"ADDFB_SIZE_LIMITS_REFUSED", addfb(fd, 0, 128, p, 32, 24, h) == EINVAL && addfb(fd, 128, 0, p, 32, 24, h) == EINVAL
+        && addfb(fd, 128, u32::MAX, p, 32, 24, h) == EINVAL && addfb(fd, 1 << 30, 128, p, 32, 24, h) == EINVAL);
+    check(b"ADDFB_PITCH_REFUSED", addfb(fd, 128, 64, p - 4, 32, 24, h) == EINVAL && addfb(fd, 128, 64, 0, 32, 24, h) == EINVAL
+        && addfb(fd, 128, 64, u32::MAX, 32, 24, h) == EINVAL);
+    check(b"ADDFB_FORMAT_REFUSED", addfb(fd, 128, 64, p, 24, 24, h) == EINVAL && addfb(fd, 128, 64, p, 0, 0, h) == EINVAL);
+    check(b"ADDFB_UNKNOWN_HANDLE_REFUSED", addfb(fd, 64, 64, 256, 32, 24, 0) != 0 && addfb(fd, 64, 64, 256, 32, 24, h + 1000) != 0);
+
+    let addfb2 = |w: u32, ht: u32, fourcc: u32, pitch: u32, offset: u32| -> c_int {
+        let mut f = DrmModeFbCmd2::default();
+        f.width = w; f.height = ht; f.pixel_format = fourcc;
+        f.handles[0] = h; f.pitches[0] = pitch; f.offsets[0] = offset;
+        if ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut f as *mut _) != 0 { return errno(); }
+        if f.fb_id == 0 || !rmfb(fd, f.fb_id) { return -1; }
+        0
+    };
+    check(b"ADDFB2_OFFSET_INSIDE_FITS", addfb2(128, 64, DRM_FORMAT_XRGB8888, p, p * 64) == 0);
+    check(b"ADDFB2_OFFSET_REFUSED", addfb2(128, 64, DRM_FORMAT_XRGB8888, p, p * 65) == EINVAL
+        && addfb2(128, 64, DRM_FORMAT_XRGB8888, p, u32::MAX - 3) == EINVAL);
+    check(b"ADDFB2_UNKNOWN_FORMAT_REFUSED", addfb2(64, 64, 0x5A5A_5A5A, p, 0) == EINVAL && addfb2(64, 64, 0, p, 0) == EINVAL);
+    check(b"ADDFB2_PITCH_REFUSED", addfb2(128, 64, DRM_FORMAT_XRGB8888, 0, 0) == EINVAL
+        && addfb2(128, 64, DRM_FORMAT_XRGB8888, 256, 0) == EINVAL);
+    destroy_dumb(fd, h);
+
+    let dumb = |w: u32, ht: u32, bpp: u32| {
+        let mut c = DrmModeCreateDumb::default();
+        c.width = w; c.height = ht; c.bpp = bpp;
+        if ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut c as *mut _) != 0 { return errno(); }
+        destroy_dumb(fd, c.handle);
+        0
+    };
+    check(b"CREATE_DUMB_SIZE_REFUSED", dumb(65536, 65536, 32) == EINVAL && dumb(1 << 30, 4, 32) == EINVAL
+        && dumb(0, 64, 32) == EINVAL && dumb(64, 0, 32) == EINVAL && dumb(64, 64, 0) == EINVAL);
+
+    let mut c = [64u32, 64, DRM_FORMAT_XRGB8888, 0, 0, 0];
+    let made = ioctl(fd, CREATE_FB, c.as_mut_ptr()) == 0 && c[3] != 0 && c[5] != 0;
+    let mut ok = made;
+    if made {
+        let m = map_at(fd, 64 * 64 * 4, c[5] as u64);
+        ok = m as isize != MAP_FAILED_P;
+        if ok { *(m as *mut u32).add(64 * 64 - 1) = 0x55; munmap(m, 64 * 64 * 4); }
+        ok &= rmfb(fd, c[3]);
+    }
+    check(b"CREATE_FB_VALID_MAPS", ok);
+    let mut c = [65536u32, 65536, DRM_FORMAT_XRGB8888, 0, 0, 0];
+    let mut z = [0u32, 64, DRM_FORMAT_XRGB8888, 0, 0, 0];
+    check(b"CREATE_FB_SIZE_REFUSED", ioctl(fd, CREATE_FB, c.as_mut_ptr()) != 0 && ioctl(fd, CREATE_FB, z.as_mut_ptr()) != 0);
+
+    let r = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
+    if r < 0 { report_skip(b"RENDER_NODE_KMS_REFUSED"); report_skip(b"RENDER_NODE_ALLOWED"); return fails; }
+    let eacces = |rc: c_int| rc != 0 && errno() == EACCES;
+    let mut cd = DrmModeCreateDumb::default();
+    cd.width = 64; cd.height = 64; cd.bpp = 32;
+    let mut res = [0u64; 8];
+    let mut fb2 = DrmModeFbCmd2::default();
+    let mut id = 0u32;
+    let mut c = [64u32, 64, DRM_FORMAT_XRGB8888, 0, 0, 0];
+    let ok = eacces(ioctl(r, DRM_IOCTL_MODE_CREATE_DUMB, &mut cd as *mut _))
+        && eacces(ioctl(r, 0xC04064A0, res.as_mut_ptr())) // GETRESOURCES
+        && addfb(r, 64, 64, 256, 32, 24, 1) == EACCES
+        && eacces(ioctl(r, DRM_IOCTL_MODE_ADDFB2, &mut fb2 as *mut _))
+        && eacces(ioctl(r, DRM_IOCTL_MODE_RMFB, &mut id as *mut u32))
+        && eacces(ioctl(r, DRM_IOCTL_SET_MASTER_T, 0usize))
+        && eacces(ioctl(r, CREATE_FB, c.as_mut_ptr()));
+    check(b"RENDER_NODE_KMS_REFUSED", ok);
+    let mut cap = [0x5u64, 0]; // DRM_CAP_PRIME
+    let mut ver = [0u64; 8];
+    let mut so = [0u32; 2];
+    let ok = ioctl(r, 0xC010640C, cap.as_mut_ptr()) == 0 && ioctl(r, 0xC0406400, ver.as_mut_ptr()) == 0
+        && ioctl(r, 0xC00864BF, so.as_mut_ptr()) == 0 && so[0] != 0 && ioctl(r, 0xC00864C0, so.as_mut_ptr()) == 0;
+    check(b"RENDER_NODE_ALLOWED", ok);
+    close(r);
+    fails
+}
+
+/// GEM handles belong to one open: another open's calls miss them, and get a
+/// handle of their own by importing the dma-buf.
+unsafe fn handle_scope_cases(fd: c_int) -> i32 {
+    let mut fails = 0;
+    let mut check = |name: &[u8], ok: bool| if !report(name, ok) { fails += 1; };
+    let b = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    let mut cd = DrmModeCreateDumb::default();
+    cd.width = 64; cd.height = 64; cd.bpp = 32;
+    if b < 0 || ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut cd as *mut _) != 0 {
+        check(b"HANDLE_SCOPE_SETUP", false);
+        if b >= 0 { close(b); }
+        return fails;
+    }
+    let h = cd.handle;
+    let len = 64 * 64 * 4;
+    let mapped = |f: c_int, handle: u32| -> *mut u32 {
+        let mut md = DrmModeMapDumb { handle, pad: 0, offset: 0 };
+        if ioctl(f, DRM_IOCTL_MODE_MAP_DUMB, &mut md as *mut _) != 0 { return core::ptr::null_mut(); }
+        let p = map_at(f, len, md.offset);
+        if p as isize == MAP_FAILED_P { core::ptr::null_mut() } else { p as *mut u32 }
+    };
+    let p = mapped(fd, h);
+    check(b"HANDLE_SCOPE_OWN_MAPS", !p.is_null());
+    if !p.is_null() { core::ptr::write_volatile(p, 0x1234_5678); }
+
+    check(b"HANDLE_SCOPE_MAP_REFUSED", mapped(b, h).is_null());
+    let mut f = DrmModeFbCmd2::default();
+    f.width = 64; f.height = 64; f.pixel_format = DRM_FORMAT_XRGB8888; f.handles[0] = h; f.pitches[0] = cd.pitch;
+    check(b"HANDLE_SCOPE_ADDFB2_REFUSED", ioctl(b, DRM_IOCTL_MODE_ADDFB2, &mut f as *mut _) != 0);
+    let mut ph = DrmPrimeHandle { handle: h, flags: 0, fd: -1 };
+    check(b"HANDLE_SCOPE_EXPORT_REFUSED", ioctl(b, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut ph as *mut _) != 0);
+    destroy_dumb(b, h);
+    let mut gc = [h, 0];
+    let _ = ioctl(b, 0x40086409, gc.as_mut_ptr()); // GEM_CLOSE
+    let q = mapped(fd, h);
+    check(b"HANDLE_SCOPE_CLOSE_KEEPS_OWNER", !q.is_null() && core::ptr::read_volatile(q) == 0x1234_5678);
+    if !q.is_null() { munmap(q as *mut c_void, len); }
+
+    // Import: an own handle on the same pages; closing it leaves the owner's.
+    let mut ph = DrmPrimeHandle { handle: h, flags: 0, fd: -1 };
+    let mut ok = ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut ph as *mut _) == 0 && ph.fd >= 0;
+    if ok {
+        let mut pi = DrmPrimeHandle { handle: 0, flags: 0, fd: ph.fd };
+        ok = ioctl(b, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut pi as *mut _) == 0 && pi.handle != 0 && pi.handle != h;
+        if ok {
+            let r = mapped(b, pi.handle);
+            ok = !r.is_null() && core::ptr::read_volatile(r) == 0x1234_5678;
+            if !r.is_null() { munmap(r as *mut c_void, len); }
+            f.handles[0] = pi.handle;
+            ok &= ioctl(b, DRM_IOCTL_MODE_ADDFB2, &mut f as *mut _) == 0 && rmfb(b, f.fb_id);
+            destroy_dumb(b, pi.handle);
+            ok &= mapped(b, pi.handle).is_null();
+        }
+        close(ph.fd);
+        let q = mapped(fd, h);
+        ok &= !q.is_null();
+        if !q.is_null() { munmap(q as *mut c_void, len); }
+    }
+    check(b"HANDLE_SCOPE_IMPORT_OWN_HANDLE", ok);
+
+    // A new buffer reads as zero, up to the end of what can be mapped.
+    let mut big = DrmModeCreateDumb::default();
+    big.width = 64; big.height = 128; big.bpp = 32; // 8 pages
+    let mut small = DrmModeCreateDumb::default();
+    small.width = 64; small.height = 80; small.bpp = 32; // 5 pages
+    let mut clean = true;
+    for _ in 0..8 {
+        if ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut big as *mut _) != 0 { clean = false; break; }
+        let p = mapped(fd, big.handle);
+        if !p.is_null() {
+            for i in 0..4096 { core::ptr::write_volatile(p.add(i), 0xA5A5_A5A5); }
+            munmap(p as *mut c_void, len);
+        }
+        destroy_dumb(fd, big.handle);
+        if ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut small as *mut _) != 0 { clean = false; break; }
+        let mut md = DrmModeMapDumb { handle: small.handle, pad: 0, offset: 0 };
+        if ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mut md as *mut _) != 0 { clean = false; }
+        for l in [5 * 4096usize, 8 * 4096] {
+            let q = map_at(fd, l, md.offset);
+            if q as isize == MAP_FAILED_P { clean &= l != 5 * 4096; continue; } // the longer one may be refused
+            for i in 0..l / 4 { clean &= core::ptr::read_volatile((q as *const u32).add(i)) == 0; }
+            munmap(q as *mut c_void, l);
+        }
+        destroy_dumb(fd, small.handle);
+    }
+    check(b"DUMB_NEW_BUFFER_READS_ZERO", clean);
+
+    // Property blobs belong to the open that created them.
+    let mk = |f: c_int| -> u32 {
+        let d = [7u8; 64];
+        let mut c = [0u32; 4]; // u64 data, u32 length, u32 blob_id
+        let p = d.as_ptr() as u64;
+        c[0] = p as u32; c[1] = (p >> 32) as u32; c[2] = 64;
+        if ioctl(f, DRM_IOCTL_MODE_CREATEPROPBLOB_C2, c.as_mut_ptr()) == 0 { c[3] } else { 0 }
+    };
+    let rm = |f: c_int, mut id: u32| if ioctl(f, 0xC00464BE, &mut id as *mut u32) != 0 { errno() } else { 0 };
+    let has = |id: u32| {
+        let mut g = [id, 0, 0, 0]; // u32 blob_id, u32 length, u64 data
+        ioctl(fd, 0xC01064AC, g.as_mut_ptr()) == 0 && g[1] == 64
+    };
+    let id = mk(b);
+    check(b"PROP_BLOB_DESTROY_OTHER_OPEN_EPERM", id != 0 && rm(fd, id) == 1 && has(id));
+    check(b"PROP_BLOB_DESTROY_OWNER", rm(b, id) == 0 && !has(id) && rm(b, id) == 2);
+    let c2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    let id = if c2 >= 0 { mk(c2) } else { 0 };
+    let there = id != 0 && has(id);
+    if c2 >= 0 { close(c2); }
+    check(b"PROP_BLOB_ENDS_WITH_ITS_OPEN", there && !has(id));
+    let mut n = 0;
+    let c2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    while c2 >= 0 && n < 70_000 && mk(c2) != 0 { n += 1; }
+    if c2 >= 0 { close(c2); }
+    check(b"PROP_BLOB_LIMIT_PER_OPEN", n >= 1024 && n < 70_000);
+
+    // PRIME calls on something that is no DRM node: ENOTTY.
+    let prime = |f: c_int| {
+        let mut e = DrmPrimeHandle { handle: h, flags: 0, fd: -1 };
+        let a = if ioctl(f, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut e as *mut _) != 0 { errno() } else { 0 };
+        let mut i = DrmPrimeHandle { handle: 0, flags: 0, fd: 0 };
+        let c = if ioctl(f, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut i as *mut _) != 0 { errno() } else { 0 };
+        (a, c)
+    };
+    let null = open(b"/dev/null\0".as_ptr(), O_RDWR);
+    let mut pp = [-1 as c_int; 2];
+    let _ = pipe(pp.as_mut_ptr());
+    check(b"PRIME_NOT_A_DRM_NODE_ENOTTY", prime(null) == (25, 25) && prime(pp[0]) == (25, 25));
+    for x in [null, pp[0], pp[1]] { if x >= 0 { close(x); } }
+    check(b"PRIME_CLOSED_FD_EBADF", prime(null) == (9, 9));
+    if !p.is_null() { munmap(p as *mut c_void, len); }
+    destroy_dumb(fd, h);
+    close(b);
+    fails
 }
 
 unsafe fn dumb_fb(fd: c_int, w: u32, h: u32) -> (u32, u32) {
@@ -1419,7 +1652,7 @@ unsafe fn fb_lifetime_cases(fd: c_int, kms: bool, restore_fb: u32,
     let s0 = gp(fd, VIRTGPU_PARAM_LEANDROS_FB_STATS).unwrap_or(0) >> 16;
     let fd2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
     let (h2, fb2) = if fd2 >= 0 { dumb_fb(fd2, 64, 64) } else { (0, 0) };
-    let o2 = obj_of(fd, h2);
+    let o2 = if fd2 >= 0 { obj_of(fd2, h2) } else { 0 };
     let mid = obj_refs(fd, o2);
     if fd2 >= 0 { close(fd2); }
     let after = obj_refs(fd, o2);
@@ -1964,6 +2197,11 @@ unsafe fn fbtoken_cases(fd: c_int) -> i32 {
     } else {
         munmap(q, 4096);
         report(b"FBTOKEN_MASTER_MAPS", true);
+        // No page past the end of the framebuffer (none is 1 GiB large).
+        let q = map_at(fd, 1 << 30, 0);
+        let refused = q as isize == MAP_FAILED_P;
+        if !refused { munmap(q, 1 << 30); }
+        if !report(b"FBTOKEN_LENGTH_BOUNDED", refused) { fails += 1; }
     }
     ioctl(fd, DRM_IOCTL_DROP_MASTER_T, 0usize);
     fails
@@ -1976,28 +2214,16 @@ unsafe fn fbtoken_cases(fd: c_int) -> i32 {
 /// with a short struct still fills bo_handle (offset 8) and zero-fills the
 /// missing tail; a GETPARAM short of its value pointer fails like a null
 /// pointer, not as an unknown ioctl.
-/// write(2) to the card node with the largest legal count: the kernel bounces
-/// at most the framebuffer, so it must not fail with ENOMEM (it used to try to
-/// reserve the whole count) and returns the bytes it copied (<= fb size).
-unsafe fn hugewrite_case(fd: c_int) -> i32 {
-    const HUGE: usize = 0x7fff_f000;
-    const MAP_PRIVATE: c_int = 0x2;
-    const MAP_NORESERVE: c_int = 0x4000;
-    let (h, fb) = dumb_fb(fd, 256, 128);
-    if fb == 0 { report_skip(b"DRM_WRITE_HUGE"); if h != 0 { destroy_dumb(fd, h); } return 0; }
-    let p = mmap(core::ptr::null_mut(), HUGE, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if p as isize <= 0 { report_skip(b"DRM_WRITE_HUGE"); rmfb(fd, fb); destroy_dumb(fd, h); return 0; }
-    let n = write(fd, p, HUGE);
-    let e = errno();
+/// A DRM node has no write(2): EINVAL whatever the count, on both nodes.
+unsafe fn write_case(fd: c_int) -> i32 {
+    let buf = [0u8; 64];
     let mut fails = 0;
-    // EIO: the scanout framebuffer has no CPU-addressable backing (a scattered
-    // or host-only buffer), so there is nothing to copy into.
-    if n < 0 && e == 5 { report_skip(b"DRM_WRITE_HUGE"); }
-    else if !report_errno(b"DRM_WRITE_HUGE", n > 0 && (n as usize) <= 64 << 20, e) { fails += 1; }
-    munmap(p, HUGE);
-    rmfb(fd, fb);
-    destroy_dumb(fd, h);
+    let refused = |f: c_int, n: usize| { let r = write(f, buf.as_ptr() as *const c_void, n); r == -1 && errno() == EINVAL };
+    if !report(b"DRM_WRITE_REFUSED", refused(fd, 64) && refused(fd, 1)) { fails += 1; }
+    let r = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
+    if r < 0 { report_skip(b"DRM_WRITE_RENDER_REFUSED"); return fails; }
+    if !report(b"DRM_WRITE_RENDER_REFUSED", refused(r, 64)) { fails += 1; }
+    close(r);
     fails
 }
 
@@ -5275,7 +5501,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     }
     // Lane kbound2: write(2) of a 2 GiB buffer copies at most the framebuffer.
     {
-        failures += hugewrite_case(fd);
+        failures += write_case(fd);
     }
     if force_scatter {
         gp_in(fd, VIRTGPU_PARAM_LEANDROS_SCATTER, 4);

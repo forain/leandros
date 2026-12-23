@@ -526,7 +526,8 @@ impl NfsFs {
         if self.down.swap(true, AcqRel) { return; }
         // After `umount -l` this is a thread for all file systems, which nobody can kill: a server that is gone must not hold it.
         self.c.finish_within(self.o.last.0, self.o.last.1);
-        if self.flush_all().is_err() { self.env.log("unmounted, but not all data could be written to the server"); }
+        // (Also what the flush thread lost before, unless syncfs has told of it.)
+        if self.flush_all().is_err() || self.maps.sb.pending() { self.env.log("unmounted, but not all data could be written to the server"); }
         self.remove_silly();
         self.fl.stop.store(true, Release);
         nfs4::env::signal(&*self.env, &self.fl.ev);

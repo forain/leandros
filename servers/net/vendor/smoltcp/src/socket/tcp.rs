@@ -25,6 +25,9 @@ fn stat(i: usize) { RECOVERY_STATS[i].fetch_add(1, AtomicOrdering::Relaxed); }
 /// send SACK blocks only on passive ones (the behaviour before active-open SACK
 /// was recorded), 2 = full SACK (default).
 pub static SACK_MODE: AtomicU8 = AtomicU8::new(2);
+/// LEANDROS: a peer cannot make us send smaller segments than this (Linux
+/// net.ipv4.tcp_min_snd_mss).
+const MIN_REMOTE_MSS: usize = 48;
 fn sack_mode() -> u8 { SACK_MODE.load(AtomicOrdering::Relaxed) }
 /// LEANDROS: congestion-control knobs, set once by netd from the kernel
 /// command line: `tcp.cc=none|reno|cubic` (0/1/2, default 2), `tcp.iw` (segments),
@@ -2475,7 +2478,7 @@ impl<'a> Socket<'a> {
                         tcp_trace!("received SYNACK with zero MSS, ignoring");
                         return None;
                     }
-                    self.remote_mss = max_seg_size as usize
+                    self.remote_mss = (max_seg_size as usize).max(MIN_REMOTE_MSS)
                 }
 
                 self.tuple = Some(Tuple {
@@ -2519,7 +2522,7 @@ impl<'a> Socket<'a> {
                         tcp_trace!("received SYNACK with zero MSS, ignoring");
                         return None;
                     }
-                    self.remote_mss = max_seg_size as usize;
+                    self.remote_mss = (max_seg_size as usize).max(MIN_REMOTE_MSS);
                 }
 
                 self.remote_seq_no = repr.seq_number + 1;

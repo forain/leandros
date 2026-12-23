@@ -415,6 +415,48 @@ fn unmount_without_a_server() {
     assert!(env.logs.lock().unwrap().iter().any(|l| l.contains("not all data")));
 }
 
+/// Data that the server refuses: sync says so, and so does the end of the mount, also when the flush thread met it before.
+#[test]
+fn a_refused_write_is_told() {
+    let s = Server::new();
+    let logged = |by_thread: bool, refuse: bool| {
+        let env = s.env();
+        let fs = NfsFs::mount(env.clone(), opts("")).unwrap();
+        let sv = Serve::new(fs.clone(), "/");
+        let w: std::sync::Weak<dyn std::any::Any + Send + Sync> = Arc::downgrade(&sv) as _;
+        fs.bind_serve(w);
+        let _ = Box::leak(Box::new(sv));
+        let name = [b'0' + by_thread as u8 * 2 + refuse as u8];
+        let (ino, fh) = create(&fs, fs.root(), &name);
+        write(&fs, ino, fh, 0, b"data").unwrap();
+        if refuse { s.fault(op::WRITE, Fault::Status(st::NOSPC)); }
+        if by_thread {
+            fs.sync_fs(false).unwrap();
+            until("the flush thread tried", || s.lock().faults.is_empty() && s.lock().done.get(&op::WRITE).is_some());
+            // One thread writes everything: when a later file is there, it is done with this one.
+            let after = [b'a' + refuse as u8];
+            let (i2, f2) = create(&fs, fs.root(), &after);
+            write(&fs, i2, f2, 0, b"after").unwrap();
+            fs.sync_fs(false).unwrap();
+            until("the flush thread wrote on", || s.stable(s.find(ROOT_INO, &after).unwrap()) == b"after");
+        }
+        fs.shutdown();
+        let l = env.logs.lock().unwrap().iter().any(|l| l.contains("not all data"));
+        l
+    };
+    assert!(!logged(false, false));
+    assert!(logged(false, true));
+    assert!(!logged(true, false));
+    assert!(logged(true, true));
+    let fs = mount(&s, "");
+    let (ino, fh) = create(&fs, fs.root(), b"sync");
+    write(&fs, ino, fh, 0, b"data").unwrap();
+    s.fault(op::WRITE, Fault::Status(st::NOSPC));
+    assert_eq!(fs.sync_fs(true), Err(Errno(28)));
+    fs.sync_fs(true).unwrap();
+    fs.shutdown();
+}
+
 #[test]
 fn two_writers_one_append() {
     let s = Server::new();
