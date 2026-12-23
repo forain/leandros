@@ -454,7 +454,8 @@ fn api_frames_roundtrip_through_a_split_stream() {
     let msgs = vec![
         Msg::Connect { req: 1, addr: PAD, psm: 0x11 }, Msg::Listen { psm: 0x13 }, Msg::Send { cid: 0x40, data: vec![1, 2, 3] },
         Msg::Close { cid: 0x41 }, Msg::Scan { secs: 10 }, Msg::Devices, Msg::Pair { addr: PAD }, Msg::Remove { addr: PAD },
-        Msg::Info, Msg::Disconnect { addr: PAD }, Msg::CancelPair { addr: PAD }, Msg::ConnectResult { req: 1, status: 0, cid: 0x40, peer_mtu: 185 },
+        Msg::Info, Msg::Disconnect { addr: PAD }, Msg::CancelPair { addr: PAD },
+        Msg::Block { addr: PAD, on: true }, Msg::Power { on: false }, Msg::ConnectResult { req: 1, status: 0, cid: 0x40, peer_mtu: 185 },
         Msg::Recv { cid: 0x40, data: vec![9; 300] }, Msg::Closed { cid: 0x40, reason: 10 },
         Msg::Incoming { cid: 0x42, addr: PAD, psm: 0x11, peer_mtu: 672 },
         Msg::Device(DeviceInfo { addr: PAD, flags: 3, rssi: -40, class: 0x2508, name: "Pad".into() }),
@@ -1205,4 +1206,158 @@ fn a_client_queue_is_bounded_and_keeps_the_order() {
     while q.push(&m) { n += 1; q.flush(|_| Ok::<_, ()>(0)).unwrap(); assert!(n < 1000); }
     assert!(q.len() <= OutQueue::LIMIT && !q.push(&m) && q.len() <= OutQueue::LIMIT);
     assert_eq!(q.flush(|_| Err(32)), Err(32));
+}
+
+#[test]
+fn settings_file_roundtrip() {
+    use crate::settings::Settings;
+    let s = Settings::parse("# comment\npowered off\nblocked 06:05:04:03:02:01\nblocked 06:05:04:03:02:01\nblocked nonsense\nfuture x\n");
+    assert_eq!(s, Settings { powered: false, blocked: vec![PAD] });
+    assert_eq!(Settings::parse(&s.serialize()), s);
+    assert!(Settings::parse("").powered);
+    let mut s = Settings::default();
+    for i in 0..5000u32 { let b = i.to_le_bytes(); s.block(Addr([b[0], b[1], 0, 0, 0, 1]), true); }
+    assert_eq!(s.blocked.len(), Settings::MAX_BLOCKED);
+}
+
+#[test]
+fn a_blocked_device_is_cut_off_and_stays_blocked() {
+    let mut vc = Vc::new();
+    vc.peer_has_key = true;
+    let mut h = ready(&mut vc, bonded());
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    vc.run(&mut h);
+    let e = evs(&mut h);
+    let Msg::ConnectResult { status: 0, cid, .. } = e[0].1 else { panic!("{:?}", e) };
+    vc.commands.clear();
+    h.request(4, Msg::Block { addr: PAD, on: true });
+    assert_eq!(evs(&mut h), vec![(3, Msg::Closed { cid, reason: status::BLOCKED }), (4, Msg::Result { op: aop::BLOCK, status: 0 })]);
+    vc.run(&mut h);
+    assert!(vc.commands.contains(&op::DISCONNECT));
+    assert!(!vc.commands.contains(&op::CREATE_CONN));
+    assert_eq!(device_flags(&mut h), 1 | 32, "still paired");
+    let file = h.take_settings_dirty().unwrap();
+    // The same after a restart.
+    let mut h = Host::with_settings("LeandrOS", bonded(), crate::settings::Settings::parse(&file), 0);
+    vc.run(&mut h);
+    vc.commands.clear();
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    h.request(3, Msg::Connect { req: 2, addr: PAD, psm: 0x01 });
+    h.request(3, Msg::Pair { addr: PAD });
+    assert_eq!(evs(&mut h), vec![
+        (3, Msg::ConnectResult { req: 1, status: status::BLOCKED, cid: 0, peer_mtu: 0 }),
+        (3, Msg::ConnectResult { req: 2, status: status::BLOCKED, cid: 0, peer_mtu: 0 }),
+        (3, Msg::Result { op: aop::PAIR, status: status::BLOCKED }),
+    ]);
+    feed(&mut h, CONN_REQ);
+    assert_eq!(ops(&mut h), vec![op::REJECT_CONN]);
+    h.on_packet(&Vc::cs(op::REJECT_CONN));
+    // Unblocked: connectable and usable again with its key.
+    h.request(3, Msg::Block { addr: PAD, on: false });
+    h.request(3, Msg::Connect { req: 3, addr: PAD, psm: 0x11 });
+    vc.run(&mut h);
+    assert!(has_connect_ok(&evs(&mut h)));
+    assert!(vc.commands.contains(&op::WRITE_SCAN_ENABLE));
+    assert_eq!(h.take_settings_dirty().unwrap(), "powered on\n");
+}
+
+#[test]
+fn blocking_while_a_connection_is_made() {
+    let mut vc = Vc::new();
+    let mut h = ready(&mut vc, bonded());
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    outs(&mut h);
+    h.request(3, Msg::Block { addr: PAD, on: true });
+    assert!(evs(&mut h).contains(&(3, Msg::ConnectResult { req: 1, status: status::BLOCKED, cid: 0, peer_mtu: 0 })));
+    h.on_packet(&Vc::cs(op::CREATE_CONN));
+    assert_eq!(ops(&mut h), vec![op::CREATE_CONN_CANCEL]);
+    h.on_packet(&Vc::cc(op::CREATE_CONN_CANCEL, &[0x0b]));
+    outs(&mut h);
+    h.on_packet(&Vc::cc(op::WRITE_SCAN_ENABLE, &[0]));
+    // Too late: it came up all the same.
+    feed(&mut h, CONN_OK_PLAIN);
+    assert_eq!(ops(&mut h), vec![op::DISCONNECT]);
+    // Removing the device forgets the block.
+    h.request(3, Msg::Remove { addr: PAD });
+    assert_eq!(h.take_settings_dirty().unwrap(), "powered on\n");
+}
+
+fn info_state(h: &mut Host) -> u8 {
+    h.request(98, Msg::Info);
+    evs(h).iter().find_map(|(_, m)| match m { Msg::InfoRsp { state, .. } => Some(*state), _ => None }).unwrap()
+}
+
+/// Nothing works while the radio is off; switched on, everything does.
+fn check_off_and_on(vc: &mut Vc, h: &mut Host) {
+    assert_eq!((h.state, info_state(h)), (State::Off, 3));
+    assert!(!h.busy(), "no timers while off");
+    vc.commands.clear();
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    h.request(3, Msg::Pair { addr: PAD });
+    h.request(3, Msg::Scan { secs: 1 });
+    assert_eq!(evs(h), vec![
+        (3, Msg::ConnectResult { req: 1, status: status::NOT_READY, cid: 0, peer_mtu: 0 }),
+        (3, Msg::Result { op: aop::PAIR, status: status::NOT_READY }),
+        (3, Msg::Result { op: aop::SCAN, status: status::NOT_READY }),
+    ]);
+    feed(h, CONN_REQ);
+    assert_eq!(ops(h), vec![op::REJECT_CONN]);
+    h.on_packet(&Vc::cs(op::REJECT_CONN));
+    // On again: not before the controller has settled, then the whole set-up.
+    h.request(4, Msg::Power { on: true });
+    assert!(h.busy());
+    h.tick(1000);
+    assert_eq!(info_state(h), 3, "still waking");
+    vc.run(h);
+    assert_eq!((h.state, info_state(h)), (State::Ready, 1));
+    assert_eq!(vc.commands.first(), Some(&op::RESET));
+    assert_eq!(vc.commands.last(), Some(&op::WRITE_SCAN_ENABLE));
+    h.request(3, Msg::Connect { req: 2, addr: PAD, psm: 0x11 });
+    vc.run(h);
+    assert!(has_connect_ok(&evs(h)));
+}
+
+#[test]
+fn power_off_ends_everything_and_resets_the_controller() {
+    let mut vc = Vc::new();
+    vc.peer_has_key = true;
+    let mut h = ready(&mut vc, bonded());
+    h.request(2, Msg::Listen { psm: 0x11 });
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    vc.run(&mut h);
+    h.request(5, Msg::Scan { secs: 10 });
+    vc.run(&mut h);
+    evs(&mut h);
+    vc.commands.clear();
+    h.request(4, Msg::Power { on: false });
+    assert_eq!(info_state(&mut h), 3);
+    vc.run(&mut h);
+    h.tick(100);
+    vc.run(&mut h);
+    for o in [op::INQUIRY_CANCEL, op::LE_SET_SCAN_ENABLE, op::LE_SET_ADV_ENABLE, op::WRITE_SCAN_ENABLE, op::DISCONNECT] {
+        assert!(vc.commands.contains(&o), "0x{:04x} missing", o);
+    }
+    assert_eq!(vc.commands.last(), Some(&op::RESET));
+    assert_eq!(h.channel_count(), 0);
+    let file = h.take_settings_dirty().unwrap();
+    evs(&mut h);
+    check_off_and_on(&mut vc, &mut h);
+    // The same after a restart: set up, never connectable, then off.
+    let mut vc = Vc::new();
+    vc.peer_has_key = true;
+    let mut h = Host::with_settings("LeandrOS", bonded(), crate::settings::Settings::parse(&file), 0);
+    for t in 1..4 { vc.run(&mut h); h.tick(t * 100); }
+    vc.run(&mut h);
+    check_off_and_on(&mut vc, &mut h);
+}
+
+#[test]
+fn power_off_does_not_wait_for_ever() {
+    let mut h = secured();
+    h.request(4, Msg::Power { on: false });
+    let mut seen = ops(&mut h);
+    // The controller answers nothing.
+    for t in 1..80 { h.tick(t * 100); seen.extend(ops(&mut h)); }
+    assert!(seen.contains(&op::RESET));
+    assert_eq!(h.state, State::Off);
 }

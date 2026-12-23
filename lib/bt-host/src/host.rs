@@ -17,6 +17,7 @@
 use crate::api::{dev_flags, op as aop, status, DeviceInfo, Msg};
 use crate::hci::{self, ev, op};
 use crate::keys::{self, Key, KeyStore};
+use crate::settings::Settings;
 use crate::{le16, Addr};
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -55,6 +56,12 @@ const REASON_USER: u8 = 0x13;
 /// after this long, at most this often.
 const SEC_RETRY_MS: u64 = 500;
 const SEC_RETRIES: u8 = 10;
+/// HCI "Remote Device Terminated due to Power Off".
+const REASON_POWER_OFF: u8 = 0x15;
+/// How long the links may take to go down before the radio goes off.
+const POWER_OFF_MS: u64 = 2000;
+/// Some controllers lose commands in the first 100 ms after a reset.
+const RESET_SETTLE_MS: u64 = 150;
 /// How long a link we end may take to go down.
 const LEAVE_MS: u64 = 10_000;
 /// Remembered devices; beyond that the oldest one that is neither paired nor connected goes.
@@ -66,7 +73,13 @@ const SCAN_OFF: u8 = 0;
 const SCAN_PAGE: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum State { Init, Ready, Dead }
+pub enum State {
+    Init,
+    Ready,
+    /// Switched off by the user: the controller is reset and idle.
+    Off,
+    Dead,
+}
 
 #[derive(Default, Clone, Debug)]
 pub struct Info {
@@ -179,6 +192,14 @@ pub struct Host {
     pub name: String,
     pub devices: Vec<Device>,
     pub keys: KeyStore,
+    settings: Settings,
+    settings_dirty: bool,
+    /// Switching off: when the radio goes off at the latest (0: not switching off).
+    off_by: u64,
+    /// In State::Off: when the controller was reset.
+    off_at: u64,
+    /// Initialising after State::Off; clients still see the radio as off.
+    waking: bool,
     now: u64,
     init_step: usize,
     cmdq: VecDeque<Vec<u8>>,
@@ -221,7 +242,11 @@ fn hex(b: &[u8]) -> String {
 impl Host {
     /// `now`: the same monotonic ms clock later passed to [`Host::tick`].
     pub fn new(name: &str, keys: KeyStore, now: u64) -> Host {
+        Host::with_settings(name, keys, Settings::default(), now)
+    }
+    pub fn with_settings(name: &str, keys: KeyStore, settings: Settings, now: u64) -> Host {
         let mut h = Host {
+            settings, settings_dirty: false, off_by: 0, off_at: 0, waking: false,
             state: State::Init, info: Info::default(), name: String::from(name), devices: Vec::new(), keys,
             now, init_step: 0, cmdq: VecDeque::new(), inflight: None, credits: 1, out: VecDeque::new(),
             events: VecDeque::new(), logs: VecDeque::new(), links: Vec::new(), chans: Vec::new(),
@@ -233,6 +258,7 @@ impl Host {
         for k in h.keys.keys.clone() {
             h.devices.push(Device { addr: k.addr, name: k.name, psrm: 1, ..Default::default() });
         }
+        for a in h.settings.blocked.clone() { h.remember(a); }
         h.init_next();
         h
     }
@@ -251,9 +277,16 @@ impl Host {
         self.keys_dirty = false;
         Some(self.keys.serialize())
     }
+    /// The settings file contents when they changed since the last call.
+    pub fn take_settings_dirty(&mut self) -> Option<String> {
+        if !self.settings_dirty { return None; }
+        self.settings_dirty = false;
+        Some(self.settings.serialize())
+    }
     /// True while timers matter (btd polls with a short timeout only then).
     pub fn busy(&self) -> bool {
-        self.inflight.is_some() || self.scan.is_some() || !self.pairs.is_empty()
+        self.inflight.is_some() || (self.state == State::Ready && !self.settings.powered)
+            || (self.state == State::Off && self.settings.powered) || self.scan.is_some() || !self.pairs.is_empty()
             || self.links.iter().any(|l| l.unsecured_at != 0 || l.sec_retry_at != 0 || l.refused)
             || self.chans.iter().any(|c| c.state != ChanState::Open)
             || self.links.iter().any(|l| l.state == LinkState::Connecting
@@ -284,6 +317,7 @@ impl Host {
         loop {
             let Some(&o) = INIT.get(self.init_step) else {
                 self.state = State::Ready;
+                if self.settings.powered { self.waking = false; }
                 let i = &self.info;
                 let s = format!("ready bdaddr={} hci_ver={} lmp_subver=0x{:04x} manufacturer={} acl={}x{} le={}",
                     i.addr, i.hci_ver, i.lmp_subver, i.manufacturer, i.acl_mtu, i.acl_pkts, i.le());
@@ -402,6 +436,7 @@ impl Host {
                 };
                 self.key_size(le16(&params, 0), size);
             }
+            op::RESET => self.off_at = self.now,
             op::DISCONNECT if st != 0 && params.len() >= 2 => {
                 // No such connection any more.
                 if let Some(i) = self.link_by_handle(le16(&params, 0)) {
@@ -491,7 +526,7 @@ impl Host {
                 need!(10);
                 let a = Addr::from_slice(p);
                 let existing = self.links.iter().position(|l| l.addr == a && !l.le);
-                let known = self.bonded(a) || self.pairing(a) || existing.is_some();
+                let known = self.on() && !self.blocked(a) && (self.bonded(a) || self.pairing(a) || existing.is_some());
                 let ok = p[9] == 1 && self.state == State::Ready && known
                     && existing.map_or(true, |i| self.links[i].state == LinkState::Connecting && !self.links[i].accepting);
                 if ok {
@@ -514,7 +549,7 @@ impl Host {
                     // Duplicate request while we are already accepting: nothing to do.
                 } else {
                     let mut c = a.0.to_vec();
-                    if !known { self.log(format!("incoming connection from {} refused: not paired", a)); }
+                    if !known { self.log(format!("incoming connection from {} refused: {}", a, if self.blocked(a) { "blocked" } else { "not paired" })); }
                     c.push(if known { 0x0d } else { 0x0f });
                     self.send_cmd(op::REJECT_CONN, &c);
                 }
@@ -792,7 +827,7 @@ impl Host {
             Some(i) => (i, false),
             None => {
                 if self.devices.len() >= MAX_DEVICES {
-                    let old = self.devices.iter().position(|d| !self.bonded(d.addr) && !self.links.iter().any(|l| l.addr == d.addr));
+                    let old = self.devices.iter().position(|d| !self.bonded(d.addr) && !self.blocked(d.addr) && !self.links.iter().any(|l| l.addr == d.addr));
                     if let Some(k) = old { self.devices.remove(k); }
                 }
                 self.devices.push(Device { addr: a, le, ..Default::default() });
@@ -830,13 +865,14 @@ impl Host {
         if (0..self.links.len()).any(|i| self.links[i].addr == d.addr && self.links[i].state == LinkState::Up
             && (self.links[i].le || !bonded || self.secure(i))) { flags |= dev_flags::CONNECTED; }
         if d.key_rejected { flags |= dev_flags::KEY_REJECTED; }
+        if self.blocked(d.addr) { flags |= dev_flags::BLOCKED; }
         if d.le { flags |= dev_flags::LE; }
         if d.random { flags |= dev_flags::LE_RANDOM; }
         DeviceInfo { addr: d.addr, flags, rssi: d.rssi, class: d.class, name: d.name.clone() }
     }
 
     fn req_scan(&mut self, owner: Owner, secs: u8) {
-        if self.state != State::Ready { return self.result(owner, aop::SCAN, status::NOT_READY); }
+        if !self.on() { return self.result(owner, aop::SCAN, status::NOT_READY); }
         if secs == 0 {
             if let Some(s) = self.scan.take() {
                 if s.inquiry { self.send_cmd(op::INQUIRY_CANCEL, &[]); }
@@ -933,6 +969,14 @@ impl Host {
 
     fn acl_by_handle(&self, h: u16) -> Option<usize> { self.link_by_handle(h).filter(|&i| !self.links[i].le) }
 
+    /// The controller is up and the user has not switched it off.
+    fn on(&self) -> bool { self.state == State::Ready && self.settings.powered }
+    fn blocked(&self, a: Addr) -> bool { self.settings.is_blocked(a) }
+    fn remember(&mut self, a: Addr) {
+        if !self.devices.iter().any(|d| d.addr == a) {
+            self.devices.push(Device { addr: a, psrm: 1, ..Default::default() });
+        }
+    }
     fn bonded(&self, a: Addr) -> bool { self.keys.get(a).is_some() }
     /// The user has asked to pair with `a` and that request is still open.
     fn pairing(&self, a: Addr) -> bool { self.pairs.iter().any(|p| p.1 == a) }
@@ -946,7 +990,8 @@ impl Host {
 
     /// Connectable only while a bonded device may call or a pairing is open.
     fn wanted_scan_mode(&self) -> u8 {
-        if self.keys.keys.is_empty() && self.pairs.is_empty() { SCAN_OFF } else { SCAN_PAGE }
+        let callers = self.keys.keys.iter().any(|k| !self.blocked(k.addr)) || !self.pairs.is_empty();
+        if callers && self.settings.powered { SCAN_PAGE } else { SCAN_OFF }
     }
     fn sync_scan_mode(&mut self) {
         let m = self.wanted_scan_mode();
@@ -1062,6 +1107,69 @@ impl Host {
         for o in done { self.result(o, aop::PAIR, st); }
     }
 
+    /// Ends whatever there is with `a`.
+    fn end_device(&mut self, a: Addr, reason: u8, st: u8) {
+        self.fail_users(a, st);
+        for i in 0..self.links.len() {
+            if self.links[i].addr != a { continue; }
+            if self.links[i].state == LinkState::Up { self.drop_link(i, reason, st); continue; }
+            // Not up yet: if it still comes up it is ended at once.
+            self.links[i].refused = true;
+            if self.links[i].paging { self.send_cmd(op::CREATE_CONN_CANCEL, &a.0); }
+        }
+    }
+
+    // ── power ──────────────────────────────────────────────────────────────
+    fn set_power(&mut self, on: bool) {
+        if self.settings.powered == on { return; }
+        self.settings.powered = on;
+        self.settings_dirty = true;
+        self.log(format!("power {}", if on { "on" } else { "off" }));
+        self.power_tick();
+    }
+
+    /// Moves the controller towards the state the user asked for.
+    fn power_tick(&mut self) {
+        match (self.state, self.settings.powered) {
+            (State::Ready, true) if self.off_by != 0 => self.off_by = 0, // changed their mind in time
+            (State::Ready, false) if self.off_by == 0 => {
+                self.off_by = self.now + POWER_OFF_MS;
+                if let Some(s) = self.scan.take() {
+                    if s.inquiry { self.send_cmd(op::INQUIRY_CANCEL, &[]); }
+                    if s.le { self.send_cmd(op::LE_SET_SCAN_ENABLE, &[0, 0]); }
+                    self.result(s.owner, aop::SCAN, status::NOT_READY);
+                }
+                self.sync_scan_mode();
+                if self.info.le() { self.send_cmd(op::LE_SET_ADV_ENABLE, &[0]); }
+                let mut all: Vec<Addr> = self.links.iter().map(|l| l.addr).collect();
+                all.extend(self.chans.iter().map(|c| c.addr));
+                all.extend(self.pairs.iter().map(|p| p.1));
+                for a in all { self.end_device(a, REASON_POWER_OFF, status::NOT_READY); }
+            }
+            (State::Ready, false) => {
+                let quiet = self.links.is_empty() && self.cmdq.is_empty() && self.inflight.is_none();
+                if !quiet && self.now < self.off_by { return; }
+                while !self.links.is_empty() { self.link_down(0, status::NOT_READY); }
+                self.off_by = 0;
+                self.cmdq.clear();
+                self.acl_txq.clear();
+                // A reset controller is in standby: no scan, no links, no advertising.
+                self.state = State::Off;
+                self.scan_mode = SCAN_OFF;
+                self.off_at = self.now;
+                self.send_cmd(op::RESET, &[]);
+                self.log(String::from("radio off"));
+            }
+            (State::Off, true) if self.inflight.is_none() && self.cmdq.is_empty() && self.now >= self.off_at + RESET_SETTLE_MS => {
+                self.state = State::Init;
+                self.waking = true;
+                self.init_step = 0;
+                self.init_next();
+            }
+            _ => {}
+        }
+    }
+
     /// Somebody still wants the link to `a`.
     fn wanted(&self, a: Addr) -> bool { self.pairing(a) || self.chans.iter().any(|c| c.addr == a) }
 
@@ -1161,7 +1269,7 @@ impl Host {
         if l.state == LinkState::Up { self.acl_txq.retain(|q| q.0 != l.handle); }
         if l.le { return; } // channels and pairings belong to BR/EDR links
         // Requests that came after we had ended this link get a new one.
-        let again = l.leaving_at != 0 && self.wanted(a);
+        let again = l.leaving_at != 0 && self.wanted(a) && self.on();
         if !again { self.fail_users(a, st); }
         if l.state == LinkState::Up { self.link_event(a, false, l.incoming); }
         if again && self.ensure_link(a).is_none() { self.fail_users(a, st); }
@@ -1360,7 +1468,7 @@ impl Host {
                     return self.sig_raw(h, 0x03, id, &r);
                 };
                 let Some(li) = self.up_link(a) else { return };
-                if psm != PSM_SDP && ((!self.bonded(a) && !self.pairing(a)) || self.links[li].refused) {
+                if self.links[li].refused || (psm != PSM_SDP && !self.bonded(a) && !self.pairing(a)) {
                     self.log(format!("{}: refusing psm 0x{:04x}: not paired", a, psm));
                     let mut r = vec![0, 0];
                     r.extend_from_slice(&scid.to_le_bytes());
@@ -1546,7 +1654,8 @@ impl Host {
         match m {
             Msg::Connect { req, addr, psm } => {
                 let fail = |s: &mut Self, st| s.emit(owner, Msg::ConnectResult { req, status: st, cid: 0, peer_mtu: 0 });
-                if self.state != State::Ready { return fail(self, status::NOT_READY); }
+                if !self.on() { return fail(self, status::NOT_READY); }
+                if self.blocked(addr) { return fail(self, status::BLOCKED); }
                 if psm & 0x0101 != 0x0001 { return fail(self, status::BAD_REQUEST); }
                 if psm != PSM_SDP && !self.bonded(addr) && !self.pairing(addr) {
                     // A connection never pairs by itself: that takes a PAIR request.
@@ -1598,7 +1707,8 @@ impl Host {
                 self.result(owner, aop::DEVICES, status::OK);
             }
             Msg::Pair { addr } => {
-                if self.state != State::Ready { return self.result(owner, aop::PAIR, status::NOT_READY); }
+                if !self.on() { return self.result(owner, aop::PAIR, status::NOT_READY); }
+                if self.blocked(addr) { return self.result(owner, aop::PAIR, status::BLOCKED); }
                 if self.ensure_link(addr).is_none() { return self.result(owner, aop::PAIR, status::REFUSED); }
                 self.pairs.push((owner, addr, self.now + PAIR_WINDOW_MS));
                 self.advance(addr);
@@ -1606,10 +1716,13 @@ impl Host {
             Msg::Remove { addr } => {
                 let had = self.keys.remove(addr);
                 if had { self.keys_dirty = true; }
+                // Forgetting a device forgets that it was blocked.
+                let was_blocked = self.blocked(addr);
+                if was_blocked { self.settings.block(addr, false); self.settings_dirty = true; }
                 self.end_pairing(addr, status::LOCAL_CLOSE);
                 if let Some(i) = self.up_link(addr) { self.drop_link(i, REASON_USER, status::LINK_LOST); }
                 self.devices.retain(|d| d.addr != addr);
-                self.result(owner, aop::REMOVE, if had { status::OK } else { status::BAD_REQUEST });
+                self.result(owner, aop::REMOVE, if had || was_blocked { status::OK } else { status::BAD_REQUEST });
             }
             Msg::Disconnect { addr } => {
                 let st = match self.up_link(addr) {
@@ -1630,9 +1743,34 @@ impl Host {
                 }
                 self.result(owner, aop::CANCEL_PAIR, if open { status::OK } else { status::BAD_REQUEST });
             }
+            Msg::Block { addr, on } => {
+                let mut st = status::OK;
+                if self.blocked(addr) != on {
+                    if self.settings.block(addr, on) {
+                        self.settings_dirty = true;
+                        self.log(format!("{}: {}", addr, if on { "blocked" } else { "no longer blocked" }));
+                        if on {
+                            self.remember(addr);
+                            self.end_device(addr, REASON_USER, status::BLOCKED);
+                        }
+                    } else {
+                        st = status::NO_RESOURCES;
+                    }
+                }
+                self.result(owner, aop::BLOCK, st);
+            }
+            Msg::Power { on } => {
+                self.set_power(on);
+                self.result(owner, aop::POWER, status::OK);
+            }
             Msg::Info => {
                 let i = &self.info;
-                let st = match self.state { State::Init => 0, State::Ready => 1, State::Dead => 2 };
+                let st = match self.state {
+                    State::Init if !self.waking => 0,
+                    State::Ready if self.settings.powered => 1,
+                    State::Dead => 2,
+                    _ => 3,
+                };
                 let m = Msg::InfoRsp { addr: i.addr, hci_ver: i.hci_ver, lmp_subver: i.lmp_subver, manufacturer: i.manufacturer, state: st, name: self.name.clone() };
                 self.emit(owner, m);
             }
@@ -1737,6 +1875,7 @@ impl Host {
             li += 1;
         }
         self.scan_tick();
+        self.power_tick();
         self.sync_scan_mode();
         self.pump_cmds();
         self.pump_acl();

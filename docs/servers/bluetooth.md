@@ -11,7 +11,7 @@ by hand, `btd &` as root once `/dev/hci0` exists. Without a controller btd print
 inherited fd, any byte stream), `--sock PATH`, `--keys PATH`. Other flags: `--idle-ms N` (idle ACL
 disconnect, default 5 s), `--grace-ms N` (grace for incoming links from bonded devices, default 20 s),
 `--accept-peripheral` (see [Incoming links](#g-incoming-links-page-crossing-and-reconnect)).
-`btctl show|scan [SECS]|devices|list|paired-devices|pair ADDR|connect ADDR [PSM]|disconnect ADDR|remove ADDR`
+`btctl show|scan [SECS]|devices|list|paired-devices|pair ADDR|connect ADDR [PSM]|disconnect ADDR|remove ADDR|block ADDR|unblock ADDR|power on|off`
 is the command-line client.
 
 Layering:
@@ -81,6 +81,8 @@ Requests (client -> btd):
 | 0x14 | INFO    | -                             | INFO |
 | 0x15 | DISCONNECT | bdaddr[6]                  | RESULT(op=0x15) |
 | 0x16 | CANCEL_PAIR | bdaddr[6]                 | RESULT(op=0x16); each open PAIR gets status 11 |
+| 0x17 | BLOCK   | bdaddr[6] on:u8               | RESULT(op=0x17) |
+| 0x18 | POWER   | on:u8                         | RESULT(op=0x18), before the change is complete (see INFO) |
 
 Replies / events (btd -> client):
 
@@ -91,13 +93,13 @@ Replies / events (btd -> client):
 | 0x84 | CLOSED         | cid:u16 reason:u8 (status code) |
 | 0x85 | INCOMING       | cid:u16 bdaddr[6] psm:u16 peer_mtu:u16 |
 | 0x86 | LINK           | bdaddr[6] up:u8 incoming:u8 (BR/EDR ACL up/down; sent to LISTEN owners) |
-| 0x90 | DEVICE         | bdaddr[6] flags:u8 (1 paired, 2 connected, 4 LE, 8 LE-random, 16 stored key not accepted) rssi:i8 class:u24 name… (UTF-8, rest of frame) |
+| 0x90 | DEVICE         | bdaddr[6] flags:u8 (1 paired, 2 connected, 4 LE, 8 LE-random, 16 stored key not accepted, 32 blocked) rssi:i8 class:u24 name… (UTF-8, rest of frame) |
 | 0x91 | RESULT         | op:u8 status:u8 |
-| 0x92 | INFO           | bdaddr[6] hci_ver:u8 lmp_subver:u16 manufacturer:u16 state:u8 (0 init, 1 ready, 2 dead) name… |
+| 0x92 | INFO           | bdaddr[6] hci_ver:u8 lmp_subver:u16 manufacturer:u16 state:u8 (0 init, 1 ready, 2 dead, 3 switched off) name… |
 
 Status codes: 0 ok, 1 no controller/not ready, 2 page timeout (unreachable), 3 auth failed,
 4 refused (PSM not supported), 5 security block, 6 no resources, 7 busy, 8 bad request,
-9 timeout, 10 remote closed / link lost, 11 local close.
+9 timeout, 10 remote closed / link lost, 11 local close, 12 device blocked.
 
 Semantics:
 - CONNECT brings up the ACL link if needed (Create_Connection). For any PSM other than SDP (1) the
@@ -121,6 +123,10 @@ Semantics:
 - Link keys: `/var/lib/bluetooth/linkkeys`, one line per device:
   `AA:BB:CC:DD:EE:FF <32 hex key> <key type> <name>`; written atomically (tmp + rename; after a failed write the old
   file stays). File 0600, directory 0700, both root's.
+- BLOCK ends the link and pairing with a device and refuses all its connections and pairings until it is unblocked or
+  removed; its key stays. POWER off ends every link, stops scanning and advertising and then resets the controller, which
+  leaves it in standby; every request for a connection gets status 1. POWER on sets the controller up again. Both are kept in
+  `/var/lib/bluetooth/settings` (0600; `powered on|off`, `blocked ADDR` lines) and apply again after a restart.
 - LE: scan only (advertising reports -> DEVICE with flag 4). Incoming LE links get ATT (MTU 23,
   everything else "request not supported") and SMP ("pairing not supported") stubs. HOGP later.
 
@@ -135,7 +141,7 @@ StopDiscovery (10 min cap); Pair = PAIR (`Already Exists` for a paired device); 
 Connect on an input-class device (major class 5) pairs it first if it is not paired, then appends `AA:BB:CC:DD:EE:FF` to bthid's spool
 `/run/bluetooth/bthid.connect` (bthid creates it root:bluetooth 0660) and waits up to 15 s for the link; other
 devices get an SDP channel held open until Disconnect. Connected/Paired come from btd DEVICES,
-polled every 1.5 s. Powered is a soft switch (btd keeps the controller up). Agents are accepted
+polled every 1.5 s. Powered = POWER (the adapter object stays while it is off), Blocked = BLOCK. Agents are accepted
 and never called (btd pairs just-works). When a paired device does not accept its key, Connect fails with
 `br-connection-key-missing` (as BlueZ), and when the device called by itself the shim shows a desktop notification (at most
 one in 10 minutes for a device); the user removes the device and pairs it again. CancelPairing = CANCEL_PAIR. Test: `dbus-run-session -- leandros-sysbus bluez-test`

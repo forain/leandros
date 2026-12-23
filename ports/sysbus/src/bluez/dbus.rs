@@ -45,6 +45,15 @@ fn io_err(e: std::io::Error) -> BzError {
     BzError::NotReady(format!("btd: {e}"))
 }
 
+/// The outcome of a setting btd keeps, as a property write reports it.
+fn setting(r: std::io::Result<u8>) -> zbus::fdo::Result<()> {
+    match r {
+        Ok(status::OK) => Ok(()),
+        Ok(s) => Err(zbus::fdo::Error::Failed(status::name(s).into())),
+        Err(e) => Err(zbus::fdo::Error::Failed(format!("btd: {e}"))),
+    }
+}
+
 pub struct Adapter(pub Sh);
 
 #[zbus::interface(name = "org.bluez.Adapter1")]
@@ -70,13 +79,13 @@ impl Adapter {
         let Some(a) = super::path_addr(device.as_str()) else {
             return Err(BzError::DoesNotExist("Does Not Exist".into()));
         };
-        let paired = match self.0.lock().devs.get(&a.0) {
-            Some(d) => d.paired,
+        let stored = match self.0.lock().devs.get(&a.0) {
+            Some(d) => d.paired || d.blocked,
             None => return Err(BzError::DoesNotExist("Does Not Exist".into())),
         };
         self.0.drop_held(&a);
         let _ = super::btd_op(Msg::Disconnect { addr: a }, op::DISCONNECT, 5).await;
-        if paired {
+        if stored {
             let s = super::btd_op(Msg::Remove { addr: a }, op::REMOVE, 5).await.map_err(io_err)?;
             if s != status::OK {
                 return Err(status_err(s));
@@ -121,17 +130,28 @@ impl Adapter {
     fn powered(&self) -> bool {
         self.0.lock().powered
     }
-    /// Soft power: btd keeps the controller up; off stops discovery and
-    /// drops the links this shim holds, and refuses new discovery.
+    /// btd ends all links and switches the radio off or on, and remembers it.
     #[zbus(property)]
-    fn set_powered(&self, v: bool) {
-        self.0.lock().powered = v;
+    async fn set_powered(&self, v: bool) -> zbus::fdo::Result<()> {
         if !v {
             self.0.stop_scan();
             self.0.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         log(format_args!("Powered = {v}"));
-        self.0.kick();
+        setting(super::btd_op(Msg::Power { on: v }, op::POWER, 5).await)?;
+        // Switching on sets the controller up again.
+        let t0 = std::time::Instant::now();
+        loop {
+            super::poll(&self.0).await;
+            if self.0.lock().powered == v {
+                self.0.kick();
+                return Ok(());
+            }
+            if t0.elapsed().as_secs() >= 10 {
+                return Err(zbus::fdo::Error::Failed("the Bluetooth controller does not answer".into()));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     }
     #[zbus(property)]
     fn power_state(&self) -> String {
@@ -247,6 +267,9 @@ impl Device {
         if !ready || !powered {
             return Err(BzError::NotReady("Resource Not Ready".into()));
         }
+        if self.get(|d| d.blocked) {
+            return Err(BzError::Failed("the device is blocked".into()));
+        }
         if le {
             return Err(BzError::NotSupported("LE connections are not supported yet".into()));
         }
@@ -352,11 +375,17 @@ impl Device {
         self.get(|d| d.blocked)
     }
     #[zbus(property)]
-    fn set_blocked(&self, v: bool) {
+    async fn set_blocked(&self, v: bool) -> zbus::fdo::Result<()> {
+        if v {
+            self.sh.drop_held(&self.addr);
+        }
+        setting(super::btd_op(Msg::Block { addr: self.addr, on: v }, op::BLOCK, 5).await)?;
+        log(format_args!("{} Blocked = {v}", self.addr));
         if let Some(d) = self.sh.lock().devs.get_mut(&self.addr.0) {
             d.blocked = v;
         }
         self.sh.kick();
+        Ok(())
     }
     #[zbus(property)]
     fn wake_allowed(&self) -> bool {

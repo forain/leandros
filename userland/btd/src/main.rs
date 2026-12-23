@@ -7,7 +7,9 @@
 //! ```
 //! Owns the raw HCI node (whole H4 packets per read/write; a byte stream is
 //! re-framed too), runs the bt-host core, serves /run/bluetooth/btd.sock
-//! (root only, 0600) and persists link keys in /var/lib/bluetooth/linkkeys.
+//! (root:bluetooth 0660) and persists link keys in /var/lib/bluetooth/linkkeys and
+//! power and blocked devices in /var/lib/bluetooth/settings (for another --keys
+//! PATH: PATH.settings).
 //! Exits 1 when there is no controller. Contract: docs/servers/bluetooth.md.
 #![no_std]
 #![no_main]
@@ -21,6 +23,7 @@ use bt_host::api::{op, status, FrameBuf, Msg, OutQueue};
 use bt_host::hci;
 use bt_host::host::{Host, Owner, State};
 use bt_host::keys::KeyStore;
+use bt_host::settings::Settings;
 use btd::sys::{self, PollFd, POLLERR, POLLHUP, POLLIN, POLLOUT};
 
 /// Clients other than root's served at a time; further connections are closed at once.
@@ -47,19 +50,21 @@ unsafe fn arg(argv: *const *const u8, i: isize) -> &'static [u8] {
     core::slice::from_raw_parts(p, n + 1) // keeps the NUL
 }
 
-fn load_keys(path: &[u8]) -> KeyStore {
-    let Ok(fd) = sys::open(path, sys::O_RDONLY | sys::O_CLOEXEC, 0) else { return KeyStore::default() };
+/// The file's text, empty when there is none.
+fn load(path: &[u8]) -> alloc::string::String {
+    let Ok(fd) = sys::open(path, sys::O_RDONLY | sys::O_CLOEXEC, 0) else { return Default::default() };
     let mut v = Vec::new();
     let mut b = [0u8; 1024];
     while let Ok(n) = sys::read(fd, &mut b) { if n == 0 { break; } v.extend_from_slice(&b[..n]); }
     sys::close(fd);
-    KeyStore::parse(&alloc::string::String::from_utf8_lossy(&v))
+    alloc::string::String::from_utf8_lossy(&v).into_owned()
 }
 
-fn save_keys(path: &[u8], tmp: &[u8], text: &str) {
+/// Replaces `path` with `text` through `tmp`. `what` names it in messages.
+fn save(path: &[u8], tmp: &[u8], text: &str, what: &str) {
     let fd = match sys::open(tmp, sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC | sys::O_CLOEXEC, 0o600) {
         Ok(fd) => fd,
-        Err(e) => return eprintln!("[btd] cannot write link keys: errno {}", e),
+        Err(e) => return eprintln!("[btd] cannot write {}: errno {}", what, e),
     };
     let mut b = text.as_bytes();
     while !b.is_empty() { match sys::write(fd, b) { Ok(n) if n > 0 => b = &b[n..], _ => break } }
@@ -68,9 +73,9 @@ fn save_keys(path: &[u8], tmp: &[u8], text: &str) {
     if !whole {
         // The file in place still holds the previous set of keys.
         sys::unlink(tmp);
-        return eprintln!("[btd] cannot write link keys: disk full or I/O error, keeping the old file");
+        return eprintln!("[btd] cannot write {}: disk full or I/O error, keeping the old file", what);
     }
-    if let Err(e) = sys::rename(tmp, path) { eprintln!("[btd] cannot store link keys: errno {}", e); }
+    if let Err(e) = sys::rename(tmp, path) { eprintln!("[btd] cannot store {}: errno {}", what, e); }
 }
 
 /// Writes one H4 packet; waits for POLLOUT on EAGAIN.
@@ -154,6 +159,12 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     let shown = core::str::from_utf8(&dev_path[..dev_path.len() - 1]).unwrap_or("?");
     let mut keys_tmp = keys[..keys.len() - 1].to_vec();
     keys_tmp.extend_from_slice(b".tmp\0");
+    // Beside the keys: a test's key file brings its own settings.
+    let mut settings = keys[..keys.len() - 1].to_vec();
+    settings.extend_from_slice(b".settings\0");
+    if keys == btd::KEYS_PATH { settings = btd::SETTINGS_PATH.to_vec(); }
+    let mut settings_tmp = settings[..settings.len() - 1].to_vec();
+    settings_tmp.extend_from_slice(b".tmp\0");
     let opened = match dev_fd { Some(fd) => Ok(fd), None => sys::open(dev_path, sys::O_RDWR | sys::O_NONBLOCK | sys::O_CLOEXEC, 0) };
     let dev = match opened {
         Ok(fd) => { sys::set_nonblock(fd); fd }
@@ -191,7 +202,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         None => eprintln!("[btd] controller {} open, initialising", shown),
     }
 
-    let mut host = Host::new(name, load_keys(keys), sys::now_ms());
+    let mut host = Host::with_settings(name, KeyStore::parse(&load(keys)), Settings::parse(&load(&settings)), sys::now_ms());
     if let Some(v) = idle_ms { host.idle_ms = v; }
     if let Some(v) = grace_ms { host.incoming_grace_ms = v; }
     host.trace = trace;
@@ -206,7 +217,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         while let Some(p) = host.take_out() {
             if !write_pkt(dev, &p) { return 1; }
         }
-        if let Some(text) = host.take_keys_dirty() { save_keys(keys, &keys_tmp, &text); }
+        if let Some(text) = host.take_keys_dirty() { save(keys, &keys_tmp, &text, "link keys"); }
+        if let Some(text) = host.take_settings_dirty() { save(&settings, &settings_tmp, &text, "settings"); }
         deliver(&mut host, &mut clients);
         for c in clients.iter_mut().filter(|c| !c.dead) {
             let fd = c.fd;

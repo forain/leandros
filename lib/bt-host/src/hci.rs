@@ -43,6 +43,7 @@ pub mod op {
     pub const READ_ENC_KEY_SIZE: u16 = 0x1408;
     pub const LE_SET_EVENT_MASK: u16 = 0x2001;
     pub const LE_READ_BUFFER_SIZE: u16 = 0x2002;
+    pub const LE_SET_ADV_ENABLE: u16 = 0x200a;
     pub const LE_SET_SCAN_PARAMS: u16 = 0x200b;
     pub const LE_SET_SCAN_ENABLE: u16 = 0x200c;
 }

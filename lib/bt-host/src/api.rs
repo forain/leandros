@@ -17,12 +17,14 @@ pub mod status {
     pub const TIMEOUT: u8 = 9;
     pub const LINK_LOST: u8 = 10;
     pub const LOCAL_CLOSE: u8 = 11;
+    /// The user has blocked the device.
+    pub const BLOCKED: u8 = 12;
 
     pub fn name(s: u8) -> &'static str {
         match s {
             0 => "ok", 1 => "no controller", 2 => "page timeout", 3 => "authentication failed",
             4 => "refused", 5 => "security block", 6 => "no resources", 7 => "busy",
-            8 => "bad request", 9 => "timeout", 10 => "link lost", 11 => "closed", _ => "error",
+            8 => "bad request", 9 => "timeout", 10 => "link lost", 11 => "closed", 12 => "blocked", _ => "error",
         }
     }
 }
@@ -39,6 +41,8 @@ pub mod op {
     pub const INFO: u8 = 0x14;
     pub const DISCONNECT: u8 = 0x15;
     pub const CANCEL_PAIR: u8 = 0x16;
+    pub const BLOCK: u8 = 0x17;
+    pub const POWER: u8 = 0x18;
     pub const CONNECT_RESULT: u8 = 0x81;
     pub const RECV: u8 = 0x83;
     pub const CLOSED: u8 = 0x84;
@@ -56,6 +60,8 @@ pub mod dev_flags {
     pub const LE_RANDOM: u8 = 8;
     /// The device did not accept the stored key; it must be removed and paired again.
     pub const KEY_REJECTED: u8 = 16;
+    /// The user has blocked the device.
+    pub const BLOCKED: u8 = 32;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +88,8 @@ pub enum Msg {
     Disconnect { addr: Addr },
     /// Closes the open PAIR requests for `addr`.
     CancelPair { addr: Addr },
+    Block { addr: Addr, on: bool },
+    Power { on: bool },
     // btd -> client
     ConnectResult { req: u16, status: u8, cid: u16, peer_mtu: u16 },
     Recv { cid: u16, data: Vec<u8> },
@@ -112,6 +120,8 @@ impl Msg {
             Msg::Info => out.push(op::INFO),
             Msg::Disconnect { addr } => { out.push(op::DISCONNECT); out.extend_from_slice(&addr.0); }
             Msg::CancelPair { addr } => { out.push(op::CANCEL_PAIR); out.extend_from_slice(&addr.0); }
+            Msg::Block { addr, on } => { out.push(op::BLOCK); out.extend_from_slice(&addr.0); out.push(*on as u8); }
+            Msg::Power { on } => { out.push(op::POWER); out.push(*on as u8); }
             Msg::ConnectResult { req, status, cid, peer_mtu } => {
                 out.push(op::CONNECT_RESULT); w16(out, *req); out.push(*status); w16(out, *cid); w16(out, *peer_mtu);
             }
@@ -155,6 +165,8 @@ impl Msg {
             op::INFO => Msg::Info,
             op::DISCONNECT => { need(6)?; Msg::Disconnect { addr: addr(0) } }
             op::CANCEL_PAIR => { need(6)?; Msg::CancelPair { addr: addr(0) } }
+            op::BLOCK => { need(7)?; Msg::Block { addr: addr(0), on: p[6] != 0 } }
+            op::POWER => { need(1)?; Msg::Power { on: p[0] != 0 } }
             op::CONNECT_RESULT => { need(7)?; Msg::ConnectResult { req: le16(p, 0), status: p[2], cid: le16(p, 3), peer_mtu: le16(p, 5) } }
             op::RECV => { need(2)?; Msg::Recv { cid: le16(p, 0), data: p[2..].to_vec() } }
             op::CLOSED => { need(3)?; Msg::Closed { cid: le16(p, 0), reason: p[2] } }

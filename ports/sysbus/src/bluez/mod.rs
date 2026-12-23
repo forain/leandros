@@ -17,7 +17,8 @@
 //! Connect on an unpaired input device pairs it first, as BlueZ does;
 //! Connect on an input device = the bthid hook (see `hid_hook`), otherwise an
 //! SDP channel held open until Disconnect; Disconnect = btd DISCONNECT;
-//! RemoveDevice = btd REMOVE (forgets the link key). State is re-read from btd
+//! RemoveDevice = btd REMOVE (forgets the link key); Powered = btd POWER and
+//! Blocked = btd BLOCK, both kept by btd over restarts. State is re-read from btd
 //! (INFO + DEVICES) every 1.5 s.
 
 mod dbus;
@@ -250,6 +251,7 @@ impl Model {
         e.connected = d.flags & bt_host::api::dev_flags::CONNECTED != 0;
         e.le = d.flags & bt_host::api::dev_flags::LE != 0;
         e.random = d.flags & bt_host::api::dev_flags::LE_RANDOM != 0;
+        e.blocked = d.flags & bt_host::api::dev_flags::BLOCKED != 0;
         e.key_rejected = d.flags & bt_host::api::dev_flags::KEY_REJECTED != 0;
         if from_scan {
             e.seen = now;
@@ -426,10 +428,13 @@ pub async fn poll(sh: &Sh) {
     let mut m = sh.lock();
     match r {
         Ok(Ok((Msg::InfoRsp { addr, state, name, .. }, list))) => {
-            if !m.ready && state == 1 {
+            // 3: switched off by the user; the adapter stays, with Powered false.
+            let ready = state == 1 || state == 3;
+            if !m.ready && ready {
                 log(format_args!("adapter {addr} \"{name}\" ready"));
             }
-            m.ready = state == 1;
+            m.ready = ready;
+            m.powered = state == 1;
             m.addr = addr;
             m.name = name;
             let listed: HashSet<[u8; 6]> = list.iter().map(|d| d.addr.0).collect();

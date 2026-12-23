@@ -12,6 +12,7 @@ pub use bt_host::Addr;
 pub const SOCK_PATH: &[u8] = b"/run/bluetooth/btd.sock\0";
 pub const KEYS_PATH: &[u8] = b"/var/lib/bluetooth/linkkeys\0";
 pub const KEYS_TMP: &[u8] = b"/var/lib/bluetooth/linkkeys.tmp\0";
+pub const SETTINGS_PATH: &[u8] = b"/var/lib/bluetooth/settings\0";
 
 pub mod sys {
     use leandros_libc::syscall::{nr, syscall3, syscall4, syscall5, syscall6};
@@ -295,6 +296,10 @@ pub mod client {
         pub fn close(&mut self, cid: u16) -> Result<(), Error> { self.send_msg(&Msg::Close { cid }) }
         pub fn pair(&mut self, addr: Addr) -> Result<(), Error> { self.op(Msg::Pair { addr }, op::PAIR) }
         pub fn cancel_pair(&mut self, addr: Addr) -> Result<(), Error> { self.op(Msg::CancelPair { addr }, op::CANCEL_PAIR) }
+        /// The user's block on a device; it survives restarts.
+        pub fn block(&mut self, addr: Addr, on: bool) -> Result<(), Error> { self.op(Msg::Block { addr, on }, op::BLOCK) }
+        /// Radio on or off; it survives restarts. Returns before the change is complete (see `info`).
+        pub fn power(&mut self, on: bool) -> Result<(), Error> { self.op(Msg::Power { on }, op::POWER) }
         pub fn remove(&mut self, addr: Addr) -> Result<(), Error> { self.op(Msg::Remove { addr }, op::REMOVE) }
         pub fn disconnect(&mut self, addr: Addr) -> Result<(), Error> { self.op(Msg::Disconnect { addr }, op::DISCONNECT) }
         /// Collects DEVICE replies until the RESULT for `o` (SCAN or DEVICES); `each` sees them as they arrive.
