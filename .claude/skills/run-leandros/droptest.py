@@ -6,7 +6,7 @@ Boots with the xfs `xs` fixture (tests/xfs, from $XFSIMG, default ~/xfsimg) as a
 mm.kshrink=1 runs /bin/droptest short; in the first one, without the option, nothing of it may run.
 Usage: LEANDROS_RUN_ID=<lane> python3 droptest.py [aarch64|x86_64]
 """
-import os, shutil, subprocess, sys
+import os, re, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -44,10 +44,10 @@ def main():
             good = f"droptest {fs}: PASS" in out
             print(f"{'PASS' if good else 'FAIL'} droptest {fs}")
             ok &= good
-        rc, out = drv("run", "cat /proc/leandros_shrink /proc/vmstat", "60", timeout=100)
+        rc, out = drv("run", "cat /proc/leandros_shrink /proc/vmstat; echo THREAD=$(cat /proc/[0-9]*/comm | grep -c kshrink)", "60", timeout=100)
         print(out.strip()[-800:])
-        rc, out = drv("run", "echo RUNS=$(sed -n 's/.* pressure //p' /proc/leandros_shrink) THREAD=$(cat /proc/[0-9]*/comm | grep -c kshrink)", "60", timeout=100)
-        good = "RUNS=0 THREAD=0" in out
+        runs = re.search(r"drop_pagecache \d+ drop_slab \d+ pressure (\d+)", out)
+        good = runs is not None and runs[1] == "0" and "THREAD=0" in out
         print(f"{'PASS' if good else 'FAIL'} droptest off by default" + ("" if good else f" [{out.strip()[-200:]}]"))
         ok &= good
         drv("stop", timeout=60)
