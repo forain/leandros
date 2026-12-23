@@ -39,6 +39,7 @@ pub mod uvc;
 pub mod uvcenv;
 pub mod isocdesc;
 pub mod cfgdesc;
+pub mod binding;
 pub mod class;
 
 pub use descriptor::*;

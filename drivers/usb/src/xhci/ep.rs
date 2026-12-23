@@ -39,6 +39,7 @@ pub fn scan_eps(cfg: &[u8], iface: u8, alt: u8) -> Vec<EpDesc> {
 /// SET_INTERFACE when `set_alt` (or `alt` != 0). Task context.
 pub fn config_eps(f: &UsbFunction, iface: u8, alt: u8, set_alt: bool) -> Result<(), &'static str> {
     let hc = &f.hc;
+    f.check()?;
     let eps: Vec<EpDesc> = scan_eps(&f.cfg, iface, alt).into_iter().filter(|e| matches!(e.attr & 3, 2 | 3)).collect();
     let dma32 = hc.lock().dma32;
     let mut add: Vec<(usize, Endpoint)> = Vec::new();
@@ -69,19 +70,20 @@ pub fn config_eps(f: &UsbFunction, iface: u8, alt: u8, set_alt: bool) -> Result<
 /// Whether endpoint `ep` has a transfer ring. Never true for endpoint 0,
 /// which has only control transfers.
 pub fn configured(f: &UsbFunction, ep: u8) -> bool {
-    dci_of(ep) >= 2 && f.hc.lock().ep_mut(f.slot, dci_of(ep)).is_some()
+    dci_of(ep) >= 2 && f.check().is_ok() && f.hc.lock().ep_mut(f.slot, dci_of(ep)).is_some()
 }
 
 /// One synchronous transfer (IN when bit 7 of `ep` is set). Ok(bytes). A short packet ends it.
 pub fn xfer(f: &UsbFunction, ep: u8, buf: &mut [u8], timeout_ms: u32) -> Result<usize, UsbErr> {
     let dci = dci_of(ep);
-    if dci < 2 { return Err(UsbErr::Disconnected); }
+    if dci < 2 || f.check().is_err() { return Err(UsbErr::Disconnected); }
     if ep & 0x80 != 0 { bulk(&f.hc, f.slot, dci, None, Some(buf), timeout_ms) }
     else { bulk(&f.hc, f.slot, dci, Some(&*buf), None, timeout_ms) }
 }
 
 /// Reset the endpoint on the host side and CLEAR_FEATURE(ENDPOINT_HALT) on the device.
 pub fn clear_halt(f: &UsbFunction, ep: u8) -> Result<(), UsbErr> {
+    f.check().map_err(|_| UsbErr::Disconnected)?;
     if dci_of(ep) >= 2 { reset_ep_toggle(&f.hc, f.slot, dci_of(ep))?; }
     control(&f.hc, f.slot, 0x02, 1, 0, ep as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS)?;
     Ok(())
