@@ -494,11 +494,11 @@ fn dump(xl: &XLog<SimDev>, var: &str, name: &str) {
 /// by extent, is changed with a reservation far below its size, loses its levels again, and the file is
 /// removed in chains of bounded length. The commits check the reservation (an overrun shuts the volume down).
 #[test]
-fn a_huge_file_is_changed_and_removed_with_bounded_log_space() {
+fn a_huge_file_is_changed_with_bounded_log_space() {
     let Some(mut xl) = open("XFS_ATTR_IMG") else { return };
     let mut io = DataIo::new(&xl);
-    let ino = new_file(&mut xl, "huge");
-    let before = xfs_log::rwgate::live_counters(&xl).unwrap().2;
+    // (the directories of a 1 KiB volume have blocks of 4 KiB, which `create` refuses: a file mkfs made)
+    let ino = empty_file(&xl, 0);
     comb(&mut xl, &mut io, ino, 66_000);
     let fk = load_ro(&xl, ino).unwrap().0;
     let tree = fk.bmbt.len() as u32 * (xl.sb.blocksize + 256);
@@ -519,17 +519,33 @@ fn a_huge_file_is_changed_and_removed_with_bounded_log_space() {
         XLog::open(xl.dev, sb).unwrap()
     };
     let mut io = DataIo::new(&xl);
-    // down to a few extents: the tree loses its levels one by one
     io.unmap_blocks(&mut xl, ino, 90_000, 1 << 40).unwrap();
-    assert!(!xl.is_shutdown());
     let left = load_ro(&xl, ino).unwrap().0;
     assert!(left.exts.len() > 80_000 && left.shape.len() >= 3);
+    // down to a few extents: the tree loses its levels
+    let few: Vec<Ext> = left.exts.iter().filter(|e| e.off < 20).map(|e| Ext { len: e.len.min((20 - e.off) as u32), ..*e }).collect();
+    io.unmap_blocks(&mut xl, ino, 20, 1 << 40).unwrap();
+    let left = load_ro(&xl, ino).unwrap().0;
+    assert!(!xl.is_shutdown() && left.exts == few && left.shape.len() < 3, "{} extents, {} levels", left.exts.len(), left.shape.len());
+    xl.unmount().unwrap();
+    dump(&xl, "XFS_ATTR_IMG", "short");
+}
+
+/// rm of a file with many extents: freed in chains of bounded size, and everything comes back.
+#[test]
+fn a_file_of_many_extents_is_removed() {
+    let Some(mut xl) = open("XFS_DATA_IMG") else { return };
+    let mut io = DataIo::new(&xl);
+    let ino = new_file(&mut xl, "many");
+    let before = xfs_log::rwgate::live_counters(&xl).unwrap().2;
+    comb(&mut xl, &mut io, ino, 20_000);
     let root = xl.sb.rootino;
-    let (gone, last) = unlink(&mut xl, root, b"huge", (1_700_000_001, 0)).unwrap();
+    let (gone, last) = unlink(&mut xl, root, b"many", (1_700_000_001, 0)).unwrap();
     assert!(gone == ino && last);
     inactivate(&mut xl, ino).unwrap();
+    assert!(!xl.is_shutdown());
     xl.unmount().unwrap();
-    dump(&xl, "XFS_ATTR_IMG", "gone");
+    dump(&xl, "XFS_DATA_IMG", "gone");
     let after = xfs_log::rwgate::live_counters(&xl).unwrap().2;
     // (an inode chunk may stay)
     assert!(before - after.min(before) < 64, "{before} free blocks before, {after} after");

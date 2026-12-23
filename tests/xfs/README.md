@@ -517,4 +517,4 @@ xfs-core does, `xfs_repair -n` clean. N seeded workloads with a crash at a rando
 
 `xfsext-test.sh`: files with a huge number of extents. The host tests `extedit` and `extstore` (skipped without an image) and the
 reservation tests of `src/bmap.rs` on an image made with an `mkfs.xfs` prototype file (no mount, no root); then `xfs_repair -n`
-of the image with the edited file and of the one after it was removed.
+of the image with the edited file, of the same file cut short, and of a volume after such a file was removed.
