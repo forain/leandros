@@ -6566,6 +6566,15 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
     let cas = |old: u32, new: u32| -> Result<bool, isize> {
         match ua::cmpxchg_user_u32(uaddr, old, new) { Some(s) => Ok(s == old), None => Err(-14) }
     };
+    // Take the word. Those who stay queued (FUTEX_WAITERS) wait for us then,
+    // which must be on record before a kill can end us.
+    let take = |old: u32, new: u32| -> Result<bool, isize> {
+        if new & FUTEX_WAITERS == 0 { return cas(old, new); }
+        let _end = sched::ksync::MustFinish::new();
+        let r = cas(old, new);
+        if r == Ok(true) { sched::futex_pi_taken(uaddr, private); }
+        r
+    };
     let mut rounds = 0u32;
     loop {
         // The word can be changed all the time: stay interruptible.
@@ -6581,7 +6590,7 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
             // queued, so our unlock comes through the kernel and wakes them.
             let mut new = tid | (w & FUTEX_OWNER_DIED);
             if sched::futex_has_waiters(uaddr, private, ktid) { new |= FUTEX_WAITERS; }
-            match cas(w, new) { Ok(true) => return 0, Ok(false) => {}, Err(e) => return e }
+            match take(w, new) { Ok(true) => return 0, Ok(false) => {}, Err(e) => return e }
             continue;
         }
         if owner == tid { return -35; } // EDEADLK
@@ -6600,7 +6609,7 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
             // (Linux: exit_pi_state_list). Without any it is ESRCH.
             if !queued && !sched::futex_pi_queued(uaddr, private, ktid) { return -3; }
             let waiters = if sched::futex_has_waiters(uaddr, private, ktid) { FUTEX_WAITERS } else { 0 };
-            match cas(marked, tid | FUTEX_OWNER_DIED | waiters) { Ok(true) => return 0, Ok(false) => continue, Err(e) => return e }
+            match take(marked, tid | FUTEX_OWNER_DIED | waiters) { Ok(true) => return 0, Ok(false) => continue, Err(e) => return e }
         }
         // Held: make the owner's unlock come to the kernel, then park
         // expecting exactly that word. FUTEX_WAITERS goes in BEFORE any

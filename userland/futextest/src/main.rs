@@ -1802,6 +1802,108 @@ fn pi_owner_killed() -> bool {
     c.report("pi_owner_killed")
 }
 
+/// The first waiter of a shared PI lock is killed while the lock is released to
+/// it, and another process asks for the lock at that moment. Whoever gets the lock
+/// is named by the word until it releases it.
+fn pi_unlock_killed() -> bool {
+    let mut c = Check(Vec::new());
+    let base = map(4096, MAP_SHARED | MAP_ANON, -1);
+    let (lock, bad, go) = (word(base), word(unsafe { base.add(4) }), word(unsafe { base.add(8) }));
+    let take = || futex(lock, FUTEX_LOCK_PI, 0, core::ptr::null(), 0);
+    let release = || futex(lock, FUTEX_UNLOCK_PI, 0, core::ptr::null(), 0);
+    // Take the lock, watch the word for a while, release the lock.
+    let user = || {
+        if take() != 0 { bad.fetch_add(1, SeqCst); }
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_micros(300) {
+            if lock.load(SeqCst) & TID_MASK != gettid() { bad.fetch_add(1, SeqCst); break; }
+        }
+        if release() != 0 { bad.fetch_add(1, SeqCst); }
+        unsafe { _exit(0); }
+    };
+    let parked = |pid: i32| {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) {
+            if lock.load(SeqCst) & FUTEX_WAITERS != 0 && thread_state(pid as u32) == 'S' { return true; }
+            thread::sleep(Duration::from_millis(1));
+        }
+        false
+    };
+    for round in 0..200u64 {
+        lock.store(0, SeqCst);
+        go.store(0, SeqCst);
+        c.eq("lock", take(), 0);
+        let first = unsafe { fork() };
+        if first == 0 { take(); loop { thread::sleep(Duration::from_secs(60)); } }
+        c.ok("first waiter", parked(first));
+        let second = unsafe { fork() };
+        if second == 0 { user(); }
+        c.ok("second waiter", parked(second));
+        let late = unsafe { fork() };
+        if late == 0 {
+            while go.load(SeqCst) == 0 { core::hint::spin_loop(); }
+            user();
+        }
+        let killer = unsafe { fork() };
+        if killer == 0 {
+            while go.load(SeqCst) == 0 { core::hint::spin_loop(); }
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_micros(round % 40) { core::hint::spin_loop(); }
+            unsafe { kill(first, SIGKILL); _exit(0); }
+        }
+        go.store(1, SeqCst);
+        c.eq("unlock", release(), 0);
+        let t0 = Instant::now();
+        let left = |pid: i32| thread_state(pid as u32) != 'Z' && t0.elapsed() < Duration::from_secs(10);
+        while left(second) || left(late) { thread::sleep(Duration::from_millis(1)); }
+        let stuck = t0.elapsed() >= Duration::from_secs(10);
+        c.ok(&format!("round {}: the lock is lost", round), !stuck);
+        for p in [first, second, late, killer] { if stuck { unsafe { kill(p, SIGKILL); } } wait_child(p); }
+        if stuck || bad.load(SeqCst) != 0 { break; }
+    }
+    c.eq("wrong results", bad.load(SeqCst) as i64, 0);
+    unsafe { munmap(base, 4096); }
+    c.report("pi_unlock_killed")
+}
+
+/// A waiter of FUTEX_WAIT_REQUEUE_PI is moved to a held lock, and the lock's owner
+/// is killed: the waiter gets the lock. No FUTEX_LOCK_PI waits in this test.
+fn requeue_pi_owner_killed() -> bool {
+    let mut c = Check(Vec::new());
+    let base = map(4096, MAP_SHARED | MAP_ANON, -1);
+    let (lock, cond) = (word(base), word(unsafe { base.add(4) }));
+    let owner = unsafe { fork() };
+    if owner == 0 {
+        futex(lock, FUTEX_LOCK_PI, 0, core::ptr::null(), 0);
+        loop { thread::sleep(Duration::from_secs(60)); }
+    }
+    c.ok("owner", wake_word(lock, owner as u32));
+    let waiter = unsafe { fork() };
+    if waiter == 0 {
+        let ts = mono_plus(10000);
+        let r = futex6(cond, FUTEX_WAIT_REQUEUE_PI, 0, &ts as *const Timespec as usize, lock, 0);
+        let mine = lock.load(SeqCst) & TID_MASK == gettid();
+        let st = if r != 0 { 1 } else if !mine { 2 } else if futex(lock, FUTEX_UNLOCK_PI, 0, core::ptr::null(), 0) != 0 { 3 } else { 0 };
+        unsafe { _exit(st); }
+    }
+    let t0 = Instant::now();
+    let mut n = 0;
+    while n == 0 && t0.elapsed() < Duration::from_secs(5) {
+        n = futex6(cond, FUTEX_CMP_REQUEUE_PI, 1, 0, lock, 0);
+        if n == 0 { thread::sleep(Duration::from_millis(1)); }
+    }
+    c.eq("requeue", n, 1);
+    thread::sleep(Duration::from_millis(50));
+    let t0 = Instant::now();
+    unsafe { kill(owner, SIGKILL); }
+    wait_child(owner);
+    c.eq("waiter", wait_child(waiter) as i64, 0);
+    c.ok("the waiter waited for its time-out", t0.elapsed() < Duration::from_secs(5));
+    c.eq("lock word at the end", (lock.load(SeqCst) & TID_MASK) as i64, 0);
+    unsafe { munmap(base, 4096); }
+    c.report("requeue_pi_owner_killed")
+}
+
 /// Wait until `w` names task `tid`.
 fn wake_word(w: &AtomicU32, tid: u32) -> bool {
     let t0 = Instant::now();
@@ -1969,6 +2071,8 @@ fn main() {
         ("pi_handoff", pi_handoff),
         ("pi_dead_owner", pi_dead_owner),
         ("pi_owner_killed", pi_owner_killed),
+        ("pi_unlock_killed", pi_unlock_killed),
+        ("requeue_pi_owner_killed", requeue_pi_owner_killed),
         ("key_reuse", key_reuse),
         ("wake_bitset", wake_bitset),
         ("wake_op", wake_op),

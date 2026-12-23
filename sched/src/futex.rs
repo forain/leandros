@@ -51,7 +51,7 @@
 use super::{CURRENT_CTX, SCHEDULER_CTX, RUN_QUEUE, cpu_id, current_pid, arch_set_page_table};
 use super::context;
 use super::task::TaskState;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use spin::Mutex;
 
 /// The identity of a futex (see the module docs and [`futex_key`]).
@@ -212,10 +212,13 @@ impl ExtTable {
 static EXT_TABLE: Mutex<ExtTable> = Mutex::new(ExtTable { aux: [AUX_NONE; EXT_WAITERS], user: [(0, 0); EXT_USERS], user_end: 0, used: 0 });
 
 /// Of a slot whose waiter is a locker of a PI lock: the task that has the lock.
-/// 0: not known. Written with `FUTEX_TABLE` held.
+/// 0: not known, which is always safe: the end of any task wakes the waiter then.
+/// Written with `FUTEX_TABLE` held.
 static PI_OWNER: [AtomicU32; ALL_WAITERS] = [const { AtomicU32::new(0) }; ALL_WAITERS];
-/// There has been such a waiter: without one, the end of a task costs one load.
-static PI_SEEN: AtomicBool = AtomicBool::new(false);
+/// How many such slots there are: with none, the end of a task costs one load.
+/// Written with `FUTEX_TABLE` held. A locker is counted before it looks whether
+/// the lock's owner lives, and a task has ended before it looks here.
+static PI_QUEUED: AtomicUsize = AtomicUsize::new(0);
 
 /// What a wait needs besides a plain slot.
 enum Extra<'a> {
@@ -319,7 +322,8 @@ impl FutexTable {
 
     /// Free slot `i` (no-op if already free).
     fn free(&mut self, i: usize) {
-        if self.slot[i].is_none() { return; }
+        let Some(w) = self.slot[i] else { return };
+        if w.pi & PI_LOCKER != 0 { PI_QUEUED.fetch_sub(1, Ordering::SeqCst); }
         self.unlink(i);
         self.slot[i] = None;
         self.used[i / 64] &= !(1u64 << (i % 64));
@@ -327,6 +331,19 @@ impl FutexTable {
             let mut ext = EXT_TABLE.lock();
             let user = ext.aux[i - MAX_FUTEX_WAITERS].user;
             ext.uncharge(user);
+        }
+    }
+
+    /// Record `to(recorded owner)` as the owner of the PI lock `key` for every
+    /// locker that is queued on it.
+    fn set_owner(&self, key: &FutexKey, to: impl Fn(u32) -> u32) {
+        let mut i = self.head[bucket(key)];
+        while i != NIL {
+            let cur = i as usize;
+            i = self.next[cur];
+            if self.slot[cur].is_some_and(|w| w.pi & PI_LOCKER != 0 && w.key == *key) {
+                PI_OWNER[cur].store(to(PI_OWNER[cur].load(Ordering::Relaxed)), Ordering::Relaxed);
+            }
         }
     }
 
@@ -446,7 +463,6 @@ pub const FUTEX_HANDOFF: isize = 1;
 /// [`futex_unlock_pi`]'s hand-off, and returns [`FUTEX_HANDOFF`] when it got
 /// the lock that way. `owner` has the lock; the wait ends with 0 when it dies.
 pub fn futex_wait_pi(uaddr: usize, expected: u32, deadline: Option<u64>, private: bool, owner: u32) -> isize {
-    PI_SEEN.store(true, Ordering::SeqCst);
     match futex_key(uaddr, private) {
         Ok(key) => wait_key(key, uaddr, expected, deadline, None, PI_LOCKER, Extra::Owner(owner)),
         Err(e)  => e,
@@ -507,7 +523,15 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
                     None    => return -11, // table full — let the caller retry
                 },
                 Extra::Owner(o) => match tbl.insert(w) {
-                    Some(i) => { PI_OWNER[i].store(o, Ordering::Relaxed); i }
+                    Some(i) => {
+                        PI_QUEUED.fetch_add(1, Ordering::SeqCst);
+                        PI_OWNER[i].store(o, Ordering::Relaxed);
+                        // The lock may have been taken in user space since the
+                        // others queued. The word may have changed again too,
+                        // so where the records differ the owner isn't known.
+                        tbl.set_owner(&key, |was| if was == o { o } else { 0 });
+                        i
+                    }
                     None    => return -11,
                 },
                 Extra::Ext(a, uid) => match tbl.insert_ext(w, a, uid) {
@@ -1010,6 +1034,14 @@ pub fn futex_pi_queued(uaddr: usize, private: bool, except: u32) -> bool {
     false
 }
 
+/// The caller took the PI lock at `uaddr`, whose word named nobody or a dead
+/// task: those who are queued wait for the caller now. Between the exchange of
+/// the word and this the caller must not be killed (`ksync::MustFinish`).
+pub fn futex_pi_taken(uaddr: usize, private: bool) {
+    let me = current_pid();
+    if let Ok(key) = futex_key(uaddr, private) { FUTEX_TABLE.lock().set_owner(&key, |_| me); }
+}
+
 /// FUTEX_UNLOCK_PI with ownership hand-off (Linux `wake_futex_pi`): the
 /// caller (TID `tid`) must own the lock word at `uaddr` (else -EPERM). If a
 /// FUTEX_LOCK_PI waiter is queued, the first one becomes the owner — the word
@@ -1023,8 +1055,9 @@ pub fn futex_pi_queued(uaddr: usize, private: bool, except: u32) -> bool {
 /// again if a deadline or signal releases it), write the word with no lock
 /// held, then commit (`handoff = 2`) and make it runnable. A claimed waiter
 /// killed before the commit (its slot vanishes) has the lock handed on to
-/// the next one, or released: only the owner ever rewrites the TID bits, so
-/// the word can still be rewritten safely.
+/// the next one, or released, unless somebody has taken it over by then. So
+/// the word is only exchanged while it names the caller, or the waiter that the
+/// caller wrote there last.
 ///
 /// User space can change the word all the time, so the exchange has a bound.
 /// After it the claim is taken back, and the whole is tried again later; -EAGAIN
@@ -1039,23 +1072,30 @@ pub fn futex_unlock_pi(uaddr: usize, private: bool, tid: u32) -> isize {
         Some(w) if w & TID_MASK != tid => return -1, // EPERM
         Some(_) => {}
     }
+    let mut holder = tid;
     for _ in 0..1000 {
         // Killed between the steps, the caller would leave the claimed waiter
         // asleep for good.
         crate::ksync::must_finish_begin();
-        let r = unlock_pi_round(uaddr, key);
+        let r = unlock_pi_round(uaddr, key, tid, &mut holder);
         crate::ksync::must_finish_end();
         if let Some(r) = r { return r; }
         crate::kthread::cond_resched();
         if super::signal::stop_or_exit_pending() { break; }
     }
-    -11
+    if holder == tid { return -11; }
+    // The lock is the caller's no more, but of a waiter that died with it: the
+    // others take it from there themselves.
+    wake_key::<false>(key, u32::MAX, MATCH_ANY);
+    0
 }
 
-/// The steps of [`futex_unlock_pi`]. `None`: the word kept changing, and nothing
-/// is claimed.
-fn unlock_pi_round(uaddr: usize, key: FutexKey) -> Option<isize> {
+/// The steps of [`futex_unlock_pi`] by the task `tid`. `holder`: whom the word
+/// names, the caller or a waiter that died with the lock. `None`: the word kept
+/// changing, and nothing is claimed.
+fn unlock_pi_round(uaddr: usize, key: FutexKey, tid: u32, holder: &mut u32) -> Option<isize> {
     const WAITERS: u32 = 0x8000_0000;
+    const TID_MASK: u32 = 0x3fff_ffff;
     loop {
         // Step 1: claim the first unclaimed PI waiter.
         let pick = {
@@ -1076,16 +1116,26 @@ fn unlock_pi_round(uaddr: usize, key: FutexKey) -> Option<isize> {
             }
             found
         };
-        // Step 2: the word names the new owner (or nobody). Only the owner
-        // changes the TID bits; lockers only add FUTEX_WAITERS, so retry the
-        // cas (up to a bound). FUTEX_OWNER_DIED goes with the old ownership.
-        // An unreadable word ends it too: step 3 still releases the waiter.
-        let new = match pick { Some((_, p)) => crate::pidns::own_v(p) | WAITERS, None => 0 };
-        let done = (0..128).any(|_| {
+        // Step 2: the word names the new owner (or nobody). Lockers add
+        // FUTEX_WAITERS, so retry the cas (up to a bound). FUTEX_OWNER_DIED
+        // goes with the old ownership. An unreadable word ends it too: step 3
+        // still releases the waiter. A word that names somebody else is no
+        // longer ours to give away.
+        let heir = match pick { Some((_, p)) => crate::pidns::own_v(p), None => 0 };
+        let new = if pick.is_some() { heir | WAITERS } else { 0 };
+        let mut taken = false;
+        let ended = (0..128).any(|_| {
             let Some(w) = crate::uaccess::load_user_u32(uaddr) else { return true };
-            crate::uaccess::cmpxchg_user_u32(uaddr, w, new).is_none_or(|seen| seen == w)
+            taken = w & TID_MASK != *holder;
+            taken || crate::uaccess::cmpxchg_user_u32(uaddr, w, new).is_none_or(|seen| seen == w)
         });
+        let done = ended && !taken;
+        // Either the caller's own word was changed behind its back, or the dead
+        // waiter's lock has a new owner, who will pass it on.
+        let lost = if *holder == tid { -1 } else { 0 };
+        if done { *holder = heir; }
         let Some((idx, pid)) = pick else {
+            if taken { return Some(lost); }
             if !done { return None; }
             wake_key::<false>(key, 1, MATCH_ANY);
             return Some(0);
@@ -1103,15 +1153,8 @@ fn unlock_pi_round(uaddr: usize, key: FutexKey) -> Option<isize> {
                 }
                 _ => false,
             };
-            if ours && done {
-                // The others wait for the new owner now.
-                let mut i = tbl.head[bucket(&key)];
-                while i != NIL {
-                    let cur = i as usize;
-                    i = tbl.next[cur];
-                    if tbl.slot[cur].is_some_and(|w| w.pi & PI_LOCKER != 0 && w.key == key) { PI_OWNER[cur].store(pid, Ordering::Relaxed); }
-                }
-            }
+            // The others wait for the new owner now.
+            if ours && done { tbl.set_owner(&key, |_| pid); }
             if ours {
                 if let Some(t) = rq.find_pid_mut(pid) {
                     if t.state == TaskState::Blocked {
@@ -1125,10 +1168,9 @@ fn unlock_pi_round(uaddr: usize, key: FutexKey) -> Option<isize> {
             }
             ours
         };
-        if committed {
-            super::wake_up_an_idle_cpu();
-            return done.then_some(0);
-        }
+        if committed { super::wake_up_an_idle_cpu(); }
+        if taken { return Some(lost); }
+        if committed { return done.then_some(0); }
         if !done { return None; }
         // The claimed waiter was torn down before it could take the lock:
         // hand it to the next one.
@@ -1150,18 +1192,23 @@ pub fn owner_alive(pid: u32) -> bool {
 /// them is woken, and the first to get there takes it (Linux: `exit_pi_state_list`).
 /// So does a waiter whose lock's owner isn't known.
 pub fn owner_died(pid: u32) {
-    if !PI_SEEN.load(Ordering::SeqCst) { return; }
+    if PI_QUEUED.load(Ordering::SeqCst) == 0 { return; }
     let mut resched = false;
     {
         let mut tbl = FUTEX_TABLE.lock();
         let mut rq  = RUN_QUEUE.lock();
+        // The lockers still to be found.
+        let mut left = PI_QUEUED.load(Ordering::SeqCst);
         for k in 0..tbl.used.len() {
+            if left == 0 { break; }
             let mut bits = tbl.used[k];
             while bits != 0 {
                 let i = k * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let Some(w) = tbl.slot[i].as_mut() else { continue };
-                if w.pi & PI_LOCKER == 0 || w.woken { continue; }
+                if w.pi & PI_LOCKER == 0 { continue; }
+                left = left.saturating_sub(1);
+                if w.woken { continue; }
                 let owner = PI_OWNER[i].load(Ordering::Relaxed);
                 if owner != pid && owner != 0 { continue; }
                 let Some(t) = rq.find_pid_mut(w.pid) else { continue };
@@ -1325,6 +1372,7 @@ pub fn futex_requeue_pi(uaddr: usize, uaddr2: usize, max: u32, private: bool) ->
         }
         if let Some(slot) = tbl.slot[cur].as_mut() {
             slot.pi = PI_REQUEUED;
+            PI_QUEUED.fetch_add(1, Ordering::SeqCst);
             PI_OWNER[cur].store(0, Ordering::Relaxed);
             // One that doesn't sleep (about to park, or just released) takes
             // the news on its way and competes for the lock itself.
