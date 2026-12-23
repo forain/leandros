@@ -3184,8 +3184,8 @@ fn proc_synth_owned(path: &[u8]) -> bool {
 }
 
 /// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, the global names, `self` and
-/// `thread-self` (links the Serve walk follows), `<pid>[/task/<tid>]/<moved file>` and
-/// `self/<moved file>`, `thread-self/<moved file>` (the walk follows the link; the reader is live, so no liveness test).
+/// `thread-self` (links the Serve walk follows), `<pid>`, `<pid>/task`, `<pid>/task/<tid>`, `<pid>[/task/<tid>]/<moved file>`, the
+/// same names below `self`, and `thread-self/<moved file>`.
 pub fn proc_claim(rem: &[u8]) -> bool {
     if rem.is_empty() || rem == b"/" { return true; }
     if rem == b"/sys" || rem.starts_with(b"/sys/") { return proc_sys_claim(rem); }
@@ -3194,7 +3194,7 @@ pub fn proc_claim(rem: &[u8]) -> bool {
     if r.first().map_or(false, |c| c.is_ascii_digit()) { return proc_pid_file_claim(rem); }
     if r == b"self" || r == b"thread-self" || PROC_SYNTH_NAMES.contains(&r) { return true; }
     if let Some(f) = r.strip_prefix(b"thread-self/") { return proc_moved_file(f); }
-    match r.strip_prefix(b"self/") { Some(f) => proc_moved_file(f) || proc_moved_dir(f, None), None => false }
+    r.strip_prefix(b"self/").is_some_and(proc_below_pid_claim)
 }
 
 /// `st_ino` of a /proc path, the number `stat` reports (a hash of the canonical path): the synth root listing gives its
@@ -3302,15 +3302,6 @@ pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"com
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
 fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) }
-/// `task` or `task/<digits>` below a process: the directories the synth tree owns (`live` = the process, when to be tested).
-fn proc_moved_dir(f: &[u8], live: Option<&[u8]>) -> bool {
-    if let Some(v) = live { if proc_vname_pid(v).is_none() { return false; } }
-    match f.strip_prefix(b"task") {
-        Some(b"") => true,
-        Some(t) => t.strip_prefix(b"/").map_or(false, |t| !t.is_empty() && t.iter().all(|b| b.is_ascii_digit()) && live.map_or(true, |v| proc_task_tid(v, t).is_some())),
-        None => false,
-    }
-}
 
 /// Real pid behind `/proc/<vname>` for the calling task's pid namespace, when it is alive.
 fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
@@ -3362,13 +3353,18 @@ pub fn proc_pid_file_claim(rem: &[u8]) -> bool {
     // Only the shape of the names is looked at: whether the process is alive is the mount's to answer when it builds or opens
     // the node (ENOENT for a dead one), so the route test, which runs several times per call, resolves no pid.
     let Some(sl) = r.iter().position(|&b| b == b'/') else { return proc_name_syntax(r) }; // /proc/<pid> itself
-    let (v, f) = (&r[..sl], &r[sl + 1..]);
-    if let Some(t) = f.strip_prefix(b"task/") {
-        let Some(sl2) = t.iter().position(|&b| b == b'/') else { return proc_name_syntax(v) && proc_name_syntax(t) };
-        return proc_moved_file(&t[sl2 + 1..]) && proc_name_syntax(v) && proc_name_syntax(&t[..sl2]);
+    proc_name_syntax(&r[..sl]) && proc_below_pid_claim(&r[sl + 1..])
+}
+/// The names below a process directory (`/proc/<pid>/` or `/proc/self/`) that the synth tree owns: `task`, `task/<tid>`, a moved
+/// file and `task/<tid>/<moved file>`.
+fn proc_below_pid_claim(f: &[u8]) -> bool {
+    let Some(t) = f.strip_prefix(b"task") else { return proc_moved_file(f) };
+    if t.is_empty() { return true; }
+    let Some(t) = t.strip_prefix(b"/") else { return false };
+    match t.iter().position(|&b| b == b'/') {
+        Some(sl) => proc_name_syntax(&t[..sl]) && proc_moved_file(&t[sl + 1..]),
+        None => proc_name_syntax(t),
     }
-    if f == b"task" { return proc_name_syntax(v); }
-    proc_moved_file(f) && proc_name_syntax(v)
 }
 /// 1-9 decimal digits: the shape of a pid or tid name (what `proc_vname_pid` accepts before it resolves one).
 #[inline] fn proc_name_syntax(n: &[u8]) -> bool { !n.is_empty() && n.len() <= 9 && n.iter().all(|b| b.is_ascii_digit()) }

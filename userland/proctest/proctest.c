@@ -2025,6 +2025,25 @@ static void task_dir(void) {
     snprintf(p, sizeof p, "/proc/%d/task/%d/status", me, tid);
     snprintf(want, sizeof want, "Pid:\t%d", tid);
     if (pt_slurp(p, s, sizeof s) <= 0 || !strstr(s, want)) { fail(n, "task/%d/status has no '%s'", tid, want); goto out; }
+    /* Every file of a thread directory answers below /proc/self too, also with stat and by a relative open. */
+    static const char *tf[] = { "stat", "status", "statm", "comm", "maps", "smaps", "smaps_rollup", "environ", "limits", "cgroup",
+        "mountinfo", "mounts", "wchan", "cmdline" };
+    for (unsigned i = 0; i < sizeof tf / sizeof *tf; i++) {
+        snprintf(p, sizeof p, "/proc/self/task/%d/%s", tid, tf[i]);
+        if (stat(p, &st) || !S_ISREG(st.st_mode)) { fail(n, "stat %s: %s", p, strerror(errno)); goto out; }
+        int f = open(p, O_RDONLY);
+        if (f < 0) { fail(n, "open %s: %s", p, strerror(errno)); goto out; }
+        ssize_t r = read(f, s, sizeof s - 1);
+        close(f);
+        if (r < 0) { fail(n, "read %s: %s", p, strerror(errno)); goto out; }
+        if (i == 1) { s[r] = 0; if (!strstr(s, want)) { fail(n, "%s has no '%s'", p, want); goto out; } }
+    }
+    snprintf(p, sizeof p, "/proc/self/task/%d", tid);
+    int td = open(p, O_RDONLY | O_DIRECTORY), rf = td >= 0 ? openat(td, "stat", O_RDONLY) : -1;
+    if (rf < 0) { fail(n, "openat(%s, stat): %s", p, strerror(errno)); if (td >= 0) close(td); goto out; }
+    close(rf); close(td);
+    snprintf(p, sizeof p, "/proc/self/task/%d/no_such_file", tid);
+    if (stat(p, &st) == 0 || errno != ENOENT) { fail(n, "stat %s: %s (want ENOENT)", p, strerror(errno)); goto out; }
     td_stop = 1;
     pthread_join(th, NULL);
     snprintf(p, sizeof p, "/proc/self/task/%d", tid);
