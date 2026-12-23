@@ -3199,19 +3199,19 @@ fn handle_eapol(sup: &mut crate::wifi_crypto::Supplicant, eth: &[u8], sent: &mut
                 if st != cmd::ADD_STA_SUCCESS { return Err(Err::Status("group key (TKIP)", st)); }
                 with_dev(|d| {
                     d.tkip_group = Some(TkipRx { key: tk, p1k: Some((iv32, p1k)), mic_fail_ms: [0; 2] });
-                    if let Some(g) = d.guard.as_mut() { g.set_tkip_group(true); g.group_key(key_id); }
+                    if let Some(g) = d.guard.as_mut() { g.set_tkip_group(true); g.group_key(key_id, crate::wifi_crypto::rsc_pn(&rsc)); }
                 });
                 wm::gk::note_install(key_id, true);
                 ilog!("group key {} (TKIP) installed", key_id);
             }
-            HsEvent::InstallGtk { key_id, key, rsc: _ } => {
+            HsEvent::InstallGtk { key_id, key, rsc } => {
                 if key.len() != 16 { return Err(Err::Other(String::from("group key is not CCMP-128"))); }
                 let mut k = [0u8; 16];
                 k.copy_from_slice(&key);
                 let r = send(cmd::ADD_STA_KEY, None, &asc::add_sta_key_ccmp(AP_STA_ID, 1 + (key_id & 1), key_id, &k, true))?;
                 let st = cmd::le32(&r, 0).unwrap_or(0) & 0xff;
                 if st != cmd::ADD_STA_SUCCESS { return Err(Err::Status("group key", st)); }
-                with_dev(|d| if let Some(g) = d.guard.as_mut() { g.group_key(key_id); });
+                with_dev(|d| if let Some(g) = d.guard.as_mut() { g.group_key(key_id, crate::wifi_crypto::rsc_pn(&rsc)); });
                 wm::gk::note_install(key_id, false);
                 ilog!("group key {} (CCMP) installed", key_id);
             }

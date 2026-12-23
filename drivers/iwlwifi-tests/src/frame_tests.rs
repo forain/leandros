@@ -589,7 +589,7 @@ fn eapol_payload() -> Vec<u8> {
 fn keyed() -> RxGuard {
     let mut g = RxGuard::new(BSSID, OWN, true);
     g.pairwise_key();
-    g.group_key(1);
+    g.group_key(1, 0);
     g
 }
 
@@ -637,7 +637,7 @@ fn encrypted_frames_need_the_key_of_their_kind() {
     g.pairwise_key();
     assert_eq!(g.check(&rx_frame(&OWN, 2, false, 2, 0, None), true), Ok(()));
     assert_eq!(g.check(&rx_frame(&BC, 2, false, 2, 1, None), true), Err(RxReject::NoKey));
-    g.group_key(1);
+    g.group_key(1, 0);
     assert_eq!(g.check(&rx_frame(&BC, 3, false, 3, 1, None), true), Ok(()));
     // Unicast with a group key, a group frame with the pairwise one, a key that is not there.
     assert_eq!(g.check(&rx_frame(&OWN, 4, false, 4, 1, None), true), Err(RxReject::NoKey));
@@ -661,12 +661,21 @@ fn encrypted_frames_need_the_key_of_their_kind() {
 fn group_rekey_keeps_both_keys_and_the_pairwise_one() {
     let mut g = keyed();
     assert_eq!(g.check(&rx_frame(&BC, 1, false, 50, 1, None), true), Ok(()));
-    g.group_key(2);
+    g.group_key(2, 0);
     // The AP changes over when every station has the new key.
     assert_eq!(g.check(&rx_frame(&BC, 2, false, 51, 1, None), true), Ok(()));
     assert_eq!(g.check(&rx_frame(&BC, 3, false, 1, 2, None), true), Ok(()));
     assert_eq!(g.check(&rx_frame(&OWN, 4, false, 9, 0, None), true), Ok(()));
     assert_eq!(g.check(&rx_frame(&BC, 5, false, 1, 2, None), true), Err(RxReject::Replay));
+}
+
+#[test]
+fn group_key_starts_at_the_ap_s_packet_number() {
+    let mut g = RxGuard::new(BSSID, OWN, true);
+    g.pairwise_key();
+    g.group_key(1, 700);
+    assert_eq!(g.check(&rx_frame(&BC, 1, false, 700, 1, None), true), Err(RxReject::Replay));
+    assert_eq!(g.check(&rx_frame(&BC, 2, false, 701, 1, None), true), Ok(()));
 }
 
 #[test]
@@ -738,7 +747,7 @@ fn guard_replay_protection() {
     assert_eq!(g.check(&rx_frame(&bc, 7, false, 5, 1, None), true), Ok(()));
     assert_eq!(g.check(&rx_frame(&bc, 8, false, 5, 1, None), true), Err(RxReject::Replay));
     // A rekey restarts the counter of that key index only.
-    g.group_key(1);
+    g.group_key(1, 0);
     assert_eq!(g.check(&rx_frame(&bc, 9, false, 1, 1, None), true), Ok(()));
     assert_eq!(g.check(&rx_frame(&OWN, 10, false, 101, 0, None), true), Err(RxReject::Replay));
     // An EAPOL frame in the clear carries no PN.

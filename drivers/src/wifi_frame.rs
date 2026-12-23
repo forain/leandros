@@ -973,10 +973,11 @@ impl RxGuard {
         self.pn[0] = [None; RX_TID_SLOTS];
     }
 
-    /// The same for a new group key at `key_idx`.
-    pub fn group_key(&mut self, key_idx: u8) {
+    /// The same for a new group key at `key_idx`, which the AP has used up to
+    /// the packet number `rsc`.
+    pub fn group_key(&mut self, key_idx: u8, rsc: u64) {
         self.group |= 1 << (key_idx & 3);
-        self.pn[(key_idx & 3) as usize] = [None; RX_TID_SLOTS];
+        self.pn[(key_idx & 3) as usize] = [Some(rsc); RX_TID_SLOTS];
     }
 
     /// Admit or refuse a received data frame. `ccmp` is true when the frame
