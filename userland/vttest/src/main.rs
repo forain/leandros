@@ -3214,9 +3214,16 @@ unsafe fn t_evdev_broker(tty0: c_int) -> bool {
         waitpid(c, &mut st, 0);
         b[5] = (st >> 8) as u8;
         b[6] = 1;
-        while b[6] < 100 && kbd() >= 0 { b[6] += 1; }
+        let mut more = [-1 as c_int; 99];
+        for m in more.iter_mut() {
+            *m = kbd();
+            if *m < 0 { break; }
+            b[6] += 1;
+        }
         write(up[1], b.as_ptr() as *const c_void, 7);
         read(go[0], b.as_mut_ptr() as *mut c_void, 1); // root has looked
+        // Its own opens outlive its session, and these have every place of the user.
+        for m in more { if m >= 0 { close(m); } }
         set_mode(t4, KD_TEXT);
         set_mode(t4, KD_GRAPHICS);
         b[0] = open_as_user(0, false) as u8;
