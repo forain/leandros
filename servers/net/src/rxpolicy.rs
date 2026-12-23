@@ -70,21 +70,20 @@ pub enum Rx<T> {
     Frame(T),
     /// A frame somebody else has taken (the forwarder, another interface's stack).
     Elsewhere,
-    /// A frame a filter dropped: the run ends here.
+    /// A frame a filter dropped.
     Dropped,
 }
 
-/// The next frame for the stack, or `None` to end its ingress run. Frames that go elsewhere are
-/// passed over in a loop, in order; every frame taken counts against `max`, so a flood of them ends
-/// the run too and the rest waits for the next pass.
+/// The next frame for the stack, or `None` to end its ingress run. Frames that go elsewhere or were
+/// dropped are passed over in a loop, in order; every frame taken counts against `max`, so a flood of
+/// them ends the run too and the rest waits for the next pass.
 pub fn rx_next<T>(batch: &mut u32, max: u32, mut take: impl FnMut() -> Rx<T>) -> Option<T> {
     loop {
         if *batch >= max { *batch = 0; return None; }
         match take() {
             Rx::Empty => return None,
             Rx::Frame(f) => { *batch += 1; return Some(f); }
-            Rx::Elsewhere => *batch += 1,
-            Rx::Dropped => { *batch += 1; return None; }
+            Rx::Elsewhere | Rx::Dropped => *batch += 1,
         }
     }
 }

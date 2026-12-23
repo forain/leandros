@@ -3385,7 +3385,7 @@ pub static NFTABLES: Mutex<nftables::NftablesEngine> = Mutex::new(nftables::Nfta
 /// driver keeps all device state).
 pub struct NicDevice {
     pub netif: drivers::netdev::Netif,
-    /// Frames handed to smoltcp since the last `None` (see `RX_BATCH`).
+    /// Frames taken since a run last ended at its limit (see `RX_BATCH`).
     pub batch: u32,
     /// Frames taken from the NIC during this daemon pass.
     pub pass_rx: u64,
@@ -3398,8 +3398,11 @@ impl NicDevice {
 /// smoltcp's ingress loop takes frames until the device says `None`, and only
 /// then runs egress (ACKs, window updates). Ending a run every `RX_BATCH`
 /// frames lets one ACK go out per 64 frames of a burst rather than one per
-/// pass; `Interface::poll` loops back into ingress while either side
-/// progressed, so nothing is left behind.
+/// pass. All frames count, also those that go elsewhere or that nft dropped.
+/// `Interface::poll` loops back into ingress while either side progressed. A
+/// run in which no frame was for the stack is no progress and ends the poll:
+/// what is left in the ring then waits for the next pass, which `rx_rearm`
+/// starts at once.
 const RX_BATCH: u32 = 64;
 
 /// `monotonic_ns()` of the last frame received or sent on any NIC: the
