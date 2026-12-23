@@ -309,6 +309,8 @@ kfs_ops! {
     /// (sb, ino, pgoff) -> 0 or -errno: `AddressSpaceOps::page_mkwrite` before a clean page of a shared mapping becomes writable.
     /// May sleep; an error is the store's SIGBUS. Called only when the module set `KFSI_MKWRITE`; no kernel lock held.
     page_mkwrite: fn(usize, u64, u64) -> i32;
+    /// (sb, ino) -> st_ino: `SuperOps::stat_ino`, for numbers from `INO_ALIAS` on (memory only). Empty: the number itself.
+    stat_ino: fn(usize, u64) -> u64;
 }
 
 /// `gate` access kinds.

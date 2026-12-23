@@ -58,7 +58,10 @@ fn setup() -> Setup {
         unsafe { std::ptr::write_bytes(dst, 0, n) };
         Ok(n)
     }));
-    let o = OvlFs::new_rw(vec![Layer::new(up.clone(), up.root()), l], false, cx(), Layer::new(up.clone(), w)).unwrap_or_else(|e| panic!("new_rw {:?}", e));
+    let mut u = Layer::new(up.clone(), up.root());
+    // SAFETY: as above; the test file system keeps no data, the upper layer reads as `u`s.
+    u.read = Some(Arc::new(|_, _, dst, len| { unsafe { std::ptr::write_bytes(dst, b'u', len) }; Ok(len) }));
+    let o = OvlFs::new_rw(vec![u, l], false, cx(), Layer::new(up.clone(), w)).unwrap_or_else(|e| panic!("new_rw {:?}", e));
     let k = Arc::new(Kernel::default());
     o.set_waits(k.clone());
     let work = up.lookup(w, b"work", &cx()).unwrap().ino;
@@ -249,48 +252,86 @@ fn setgid_directories() {
     assert_eq!(new(d, b"l", NewNode::Symlink(b"x"), 0o777), (1001, 50, 0o777));
 }
 
-/// Two lower hard links are one object here. Both were looked up, one is removed: a change through the other, without another
-/// lookup, belongs to the name that is left.
-#[test]
-fn the_other_hard_link_takes_the_change() {
+/// Three lower hard links `f`, `f2`, `f3`.
+fn linked() -> (Setup, Ino) {
     let s = setup();
+    let lf = s.lo.lookup(s.lo.root(), b"f", &cx()).unwrap().ino;
+    for n in ["f2", "f3"] { s.lo.link(lf, s.lo.root(), n.as_bytes(), &cx()).unwrap(); }
     let r = s.o.root();
-    let (lf, lg) = (s.lo.lookup(s.lo.root(), b"f", &cx()).unwrap().ino, s.lo.lookup(s.lo.root(), b"g", &cx()).unwrap().ino);
-    s.lo.link(lf, s.lo.root(), b"f2", &cx()).unwrap();
-    s.lo.link(lg, s.lo.root(), b"g2", &cx()).unwrap();
-    let i = lk(&s.o, r, "f").unwrap().ino;
-    assert_eq!(lk(&s.o, r, "f2").unwrap().ino, i);
-    s.o.unlink(r, b"f", false, &cx()).unwrap();
-    s.o.setattr(i, &MTIME, &cx()).unwrap();
-    assert!(s.up_has("f2"));
-    // A link to it is no error either.
-    let i = lk(&s.o, r, "g").unwrap().ino;
-    assert_eq!(lk(&s.o, r, "g2").unwrap().ino, i);
-    s.o.unlink(r, b"g", false, &cx()).unwrap();
-    assert_eq!(s.o.link(i, r, b"g3", &cx()).map(|e| e.ino), Ok(i));
-    s.o.setattr(i, &MTIME, &cx()).unwrap();
+    (s, r)
+}
+/// (mtime changed by the test, st_nlink) of `n`.
+fn state(o: &OvlFs, n: &str) -> R<(bool, u32)> { lk(o, o.root(), n).map(|e| (e.attr.mtime_ns == 5, e.attr.nlink)) }
+fn shown(o: &OvlFs, n: &str) -> u64 { o.stat_ino(lk(o, o.root(), n).unwrap().ino) }
+
+/// Linux without the index: a copy-up breaks a hard link. The name in use gets the copy, the others keep the lower file, at once and
+/// after a remount.
+#[test]
+fn a_copy_up_breaks_a_hard_link() {
+    let (s, r) = linked();
+    let [i, i2, i3] = ["f", "f2", "f3"].map(|n| lk(&s.o, r, n).unwrap().ino);
+    assert!(i != i2 && i2 != i3 && i != i3);
+    assert_eq!((shown(&s.o, "f"), shown(&s.o, "f3")), (shown(&s.o, "f2"), shown(&s.o, "f2")));
+    let (fh, _) = s.o.open(i2, 0, &cx()).unwrap();
+    s.o.setattr(i2, &MTIME, &cx()).unwrap();
+    assert_eq!((s.up_has("f"), s.up_has("f2"), s.up_has("f3")), (false, true, false));
+    assert!(shown(&s.o, "f2") != shown(&s.o, "f") && shown(&s.o, "f3") == shown(&s.o, "f"));
+    assert_eq!(lk(&s.o, r, "f2").unwrap().ino, i2);
+    s.o.release(i2, fh);
+    for o in [s.o.clone(), s.again()] {
+        assert_eq!((state(&o, "f"), state(&o, "f2"), state(&o, "f3")), (Ok((false, 3)), Ok((true, 1)), Ok((false, 3))));
+    }
     assert_eq!(s.scrap(), 0);
-    let o = s.again();
-    let r = o.root();
-    assert_eq!((lk(&o, r, "f").err(), lk(&o, r, "g").err()), (Some(ENOENT), Some(ENOENT)));
-    for n in ["f2", "g2", "g3"] { assert_eq!(lk(&o, r, n).map(|e| e.attr.mtime_ns), Ok(5), "{n}"); }
 }
 
-/// The other link is looked up only after a descriptor changed the nameless file: the next change gives the copy that name.
+/// A descriptor opened for reading sees what is written later through the same name, one of another name does not.
 #[test]
-fn a_nameless_copy_gets_the_name_found_later() {
-    let s = setup();
-    let r = s.o.root();
-    s.lo.link(s.lo.lookup(s.lo.root(), b"f", &cx()).unwrap().ino, s.lo.root(), b"f2", &cx()).unwrap();
-    let i = lk(&s.o, r, "f").unwrap().ino;
+fn descriptors_of_hard_links() {
+    let (s, r) = linked();
+    let (i, i2) = (lk(&s.o, r, "f").unwrap().ino, lk(&s.o, r, "f2").unwrap().ino);
+    let (h, h2) = (s.o.open(i, 0, &cx()).unwrap().0, s.o.open(i2, 0, &cx()).unwrap().0);
+    let w = s.o.open(i2, 1, &cx()).unwrap().0;
+    s.open.store(true, SeqCst);
+    let read = |i, h| { let mut b = [9u8; 3]; assert_eq!(s.o.read_file(i, h, 0, b.as_mut_ptr(), 3, &cx()), Ok(3)); b };
+    assert_eq!((read(i, h), read(i2, h2)), ([0; 3], *b"uuu"));
+    for (i, h) in [(i, h), (i2, h2), (i2, w)] { s.o.release(i, h); }
+}
+
+/// One of three is removed: a change through the second goes to the second, never to the third.
+#[test]
+fn a_change_goes_to_the_name_in_use() {
+    let (s, r) = linked();
+    let [i, i2, _] = ["f", "f2", "f3"].map(|n| lk(&s.o, r, n).unwrap().ino);
     s.o.unlink(r, b"f", false, &cx()).unwrap();
-    assert_eq!(s.o.link(i, r, b"f3", &cx()).err(), Some(ENOENT));
+    // The removed one, still open: nobody else sees its change.
+    assert_eq!(s.o.link(i, r, b"f4", &cx()).err(), Some(ENOENT));
     s.o.setattr(i, &MTIME, &cx()).unwrap();
-    assert_eq!((s.scrap(), s.up_has("f2")), (1, false));
-    assert_eq!(lk(&s.o, r, "f2").unwrap().ino, i);
-    s.o.setattr(i, &MTIME, &cx()).unwrap();
-    assert_eq!((s.scrap(), s.up_has("f2")), (0, true));
-    assert_eq!(lk(&s.again(), r, "f2").map(|e| e.attr.mtime_ns), Ok(5));
+    assert_eq!(s.o.getattr(i).map(|a| a.mtime_ns), Ok(5));
+    assert_eq!((state(&s.o, "f2"), state(&s.o, "f3")), (Ok((false, 3)), Ok((false, 3))));
+    s.o.link(i2, r, b"f5", &cx()).unwrap();
+    s.o.setattr(i2, &MTIME, &cx()).unwrap();
+    for o in [s.o.clone(), s.again()] {
+        assert_eq!(lk(&o, o.root(), "f").err(), Some(ENOENT));
+        assert_eq!((state(&o, "f2"), state(&o, "f3"), state(&o, "f5")), (Ok((true, 2)), Ok((false, 3)), Ok((true, 2))));
+        assert_eq!(lk(&o, o.root(), "f2").unwrap().ino, lk(&o, o.root(), "f5").unwrap().ino);
+    }
+}
+
+/// Renaming one of them, also onto another one, moves that name.
+#[test]
+fn rename_of_a_hard_link() {
+    let (s, r) = linked();
+    for n in ["f", "f2", "f3"] { lk(&s.o, r, n).unwrap(); }
+    let d = lk(&s.o, r, "d").unwrap().ino;
+    s.o.rename(r, b"f2", d, b"q", RenameFlags(0), &cx()).unwrap();
+    s.o.setattr(lk(&s.o, d, "q").unwrap().ino, &MTIME, &cx()).unwrap();
+    assert_eq!((state(&s.o, "f"), state(&s.o, "f2"), state(&s.o, "f3")), (Ok((false, 3)), Err(ENOENT), Ok((false, 3))));
+    s.o.rename(r, b"f3", r, b"f", RenameFlags(0), &cx()).unwrap();
+    for o in [s.o.clone(), s.again()] {
+        assert_eq!((state(&o, "f"), state(&o, "f2"), state(&o, "f3")), (Ok((false, 1)), Err(ENOENT), Err(ENOENT)));
+        assert_eq!(lk(&o, lk(&o, o.root(), "d").unwrap().ino, "q").map(|e| (e.attr.mtime_ns, e.attr.nlink)), Ok((5, 1)));
+    }
+    assert_eq!(s.scrap(), 0);
 }
 
 /// A directory made or moved over a whiteout: no lookup meanwhile finds the removed lower directory.
@@ -321,4 +362,81 @@ fn a_whiteout_replaced_by_a_directory_shows_nothing_old() {
         assert_eq!(looks.into_iter().map(|t| t.join().unwrap()).sum::<u32>(), 0);
     });
     assert_eq!((s.scrap(), s.k.critical.load(SeqCst)), (0, 0));
+}
+
+/// An overlay as the lower layer of another one: its hard links have numbers of their own already. Read-only or not, a name keeps
+/// its number, and both show one.
+#[test]
+fn hard_links_of_a_nested_overlay() {
+    let (s, r) = linked();
+    let up = RamFs::new();
+    let w = mk(&up, up.root(), "w", NewNode::Dir);
+    let ro = OvlFs::new(vec![Layer::new(s.o.clone(), r)], false, false, cx()).unwrap_or_else(|e| panic!("new {:?}", e));
+    let rw = OvlFs::new_rw(vec![Layer::new(up.clone(), up.root()), Layer::new(s.o.clone(), r)], false, cx(), Layer::new(up.clone(), w)).unwrap_or_else(|e| panic!("new_rw {:?}", e));
+    for o in [&ro, &rw] {
+        assert_eq!(lk(o, o.root(), "f").unwrap().ino, lk(o, o.root(), "f").unwrap().ino);
+        assert_eq!(shown(o, "f"), shown(o, "f2"));
+        assert!(shown(o, "f") < INO_ALIAS);
+    }
+    rw.setattr(lk(&rw, rw.root(), "f2").unwrap().ino, &MTIME, &cx()).unwrap();
+    assert_eq!((state(&rw, "f"), state(&rw, "f2"), state(&s.o, "f2")), (Ok((false, 3)), Ok((true, 1)), Ok((false, 3))));
+    assert_ne!(shown(&rw, "f"), shown(&rw, "f2"));
+}
+
+/// The disk is full when the new directory is to take the whiteout's place: the removed lower directory stays away. With and without
+/// RENAME_EXCHANGE in the upper file system.
+#[test]
+fn a_failed_mkdir_keeps_the_whiteout() {
+    for (no_exchange, nth) in [(false, 1), (true, 2)] {
+        let s = setup();
+        s.up.probe.no_exchange.store(no_exchange, SeqCst);
+        let r = s.o.root();
+        let d = lk(&s.o, r, "d").unwrap().ino;
+        s.o.unlink(d, b"x", false, &cx()).unwrap();
+        s.o.unlink(r, b"d", true, &cx()).unwrap();
+        s.o.create(r, b"n", NewNode::Dir, 0o755, &cx()).unwrap();
+        // Without the exchange the whiteout is moved away, then the directory in.
+        s.up.probe.rename_full.store(nth, SeqCst);
+        assert_eq!(s.o.create(r, b"d", NewNode::Dir, 0o755, &cx()).err(), Some(ENOSPC));
+        s.up.probe.rename_full.store(nth, SeqCst);
+        assert_eq!(s.o.rename(r, b"n", r, b"d", RenameFlags(0), &cx()), Err(ENOSPC));
+        assert_eq!((lk(&s.o, r, "d").err(), s.scrap(), s.up.probe.rename_full.load(SeqCst)), (Some(ENOENT), 0, 0));
+        assert_eq!(lk(&s.again(), r, "d").err(), Some(ENOENT));
+        // Now it works: over the whiteout, and over an empty directory that hides a lower one.
+        s.o.rename(r, b"n", r, b"d", RenameFlags(0), &cx()).unwrap();
+        s.o.create(r, b"n", NewNode::Dir, 0o755, &cx()).unwrap();
+        s.o.rename(r, b"n", r, b"d", RenameFlags(0), &cx()).unwrap();
+        // The old name has a lower directory of its own: it needs a whiteout.
+        let e = lk(&s.o, r, "e").unwrap().ino;
+        s.o.unlink(e, b"x", false, &cx()).unwrap();
+        s.o.unlink(r, b"e", true, &cx()).unwrap();
+        s.o.rename(r, b"d", r, b"e", RenameFlags(0), &cx()).unwrap();
+        for o in [s.o.clone(), s.again()] {
+            assert_eq!((lk(&o, r, "d").err(), lk(&o, r, "n").err()), (Some(ENOENT), Some(ENOENT)));
+            assert_eq!((lk(&o, lk(&o, r, "e").unwrap().ino, "x").err(), s.scrap()), (Some(ENOENT), 0));
+        }
+    }
+}
+
+/// Two first lookups of one name: one has the answer of the lower layer when the other one is done and the file copied up and changed.
+/// There is one node, and it has the change. For a file with one name and with several.
+#[test]
+fn a_slow_first_lookup_does_not_undo_a_copy_up() {
+    for name in ["f", "g"] {
+        let (s, r) = linked();
+        let (held, go) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
+        let (h, g) = (held.clone(), go.clone());
+        *s.lo.probe.on_lookup.lock() = Some(Arc::new(move |_| if h.fetch_add(1, SeqCst) == 0 { while !g.load(SeqCst) { sleep(Duration::from_millis(1)); } }));
+        scope(|sc| {
+            let slow = sc.spawn(|| lk(&s.o, r, name).map(|e| (e.ino, e.attr.mtime_ns)));
+            while held.load(SeqCst) == 0 { sleep(Duration::from_millis(1)); }
+            let i = lk(&s.o, r, name).unwrap().ino;
+            s.o.setattr(i, &MTIME, &cx()).unwrap();
+            go.store(true, SeqCst);
+            assert_eq!(slow.join().unwrap(), Ok((i, 5)), "{name}");
+            assert_eq!(lk(&s.o, r, name).map(|e| (e.ino, e.attr.mtime_ns)), Ok((i, 5)));
+            s.o.setattr(lk(&s.o, r, name).unwrap().ino, &SetAttr { mask: sa::MODE, mode: 0o600, ..SetAttr::default() }, &cx()).unwrap();
+        });
+        assert_eq!(lk(&s.again(), r, name).map(|e| (e.attr.mtime_ns, e.attr.mode & 0o777)), Ok((5, 0o600)));
+    }
 }

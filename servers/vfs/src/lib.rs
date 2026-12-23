@@ -6202,13 +6202,15 @@ pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, floor
     Ok(Some((cur, x.backing, x.mnt_id)))
 }
 
-/// `(st_dev, st_ino)` of backing path `root`, `None` when it cannot be stat'ed.
+/// Identity (`st_dev`, `node_ino`) of backing path `root`, `None` when it cannot be stat'ed.
 fn stat_id_of(root: &[u8]) -> Option<(u64, u64)> {
     let mut p = root.to_vec();
     p.push(0);
     let mut buf = [0u8; 256];
     let r = handle_stat(p.as_ptr() as usize, buf.as_mut_ptr() as usize);
-    if reply_val(&r) < 0 { None } else { Some(read_stat_id(buf.as_ptr() as usize)) }
+    if reply_val(&r) < 0 { return None; }
+    let (dev, ino) = read_stat_id(buf.as_ptr() as usize);
+    Some((dev, node_ino(root, ino)))
 }
 
 /// mntiso-bindpin (D5): a pinned bind root must still be the object that was
@@ -6502,7 +6504,13 @@ fn inotify_arg(msg: &Message, n: usize) -> Option<Vec<u8>> {
     Some(tmpfs_path(raw).unwrap_or_else(|| strip_trailing_slash(raw)).to_vec())
 }
 
-/// Inode identity of an existing path: `(st_dev, st_ino)`, link count, kind.
+/// The number that identifies the object at `path` (last link not followed) whose `st_ino` is `ino`: the same but for a file whose
+/// `st_ino` changes while it lives (a lower hard link of an overlay, at copy-up).
+fn node_ino(path: &[u8], ino: u64) -> u64 {
+    find_mount_port(path).and_then(fscore::serve::get).map_or(ino, |sv| sv.node_of_path(&FSCORE_HOST, path, ino))
+}
+
+/// Inode identity of an existing path: `(st_dev, st_ino)` (see `node_ino`), link count, kind.
 struct InoIdent { id: inotify::Id, nlink: u64, isdir: bool }
 
 #[cfg(target_arch = "x86_64")]
@@ -6532,7 +6540,7 @@ fn inotify_ident(path: &[u8]) -> Option<InoIdent> {
     let nlink = rd64(ST_NLINK_OFF);
     #[cfg(target_arch = "aarch64")]
     let nlink = unsafe { ((st.as_ptr() as usize + ST_NLINK_OFF) as *const u32).read_unaligned() } as u64;
-    Some(InoIdent { id: (rd64(0), rd64(8)), nlink, isdir: mode & 0o170000 == 0o040000 })
+    Some(InoIdent { id: (rd64(0), node_ino(path, rd64(8))), nlink, isdir: mode & 0o170000 == 0o040000 })
 }
 
 fn inotify_kind(path: &[u8]) -> Option<bool> { inotify_ident(path).map(|i| i.isdir) }
@@ -14074,7 +14082,8 @@ fn mounted_stat(port: u32, file_id: u32) -> Option<(u64, u64)> {
     let r = call_port(port, proxy);
     if reply_val(&r) != 0 { return None; }
     // st_ino at 8 and st_size at 48 on both ABIs.
-    Some((u64::from_le_bytes(st[8..16].try_into().unwrap()), u64::from_le_bytes(st[48..56].try_into().unwrap())))
+    let node = fscore::serve::get(port).and_then(|sv| sv.node_of_file(file_id as u64));
+    Some((node.unwrap_or(u64::from_le_bytes(st[8..16].try_into().unwrap())), u64::from_le_bytes(st[48..56].try_into().unwrap())))
 }
 
 /// What `copy_file_range(2)` needs to know about an open descriptor (see `fscore::range`).
@@ -14129,6 +14138,7 @@ fn mounted_iflags(port: u32, file_id: u32) -> u32 {
 }
 
 fn mounted_ino(port: u32, file_id: u32) -> Option<u64> {
+    if let Some(sv) = fscore::serve::get(port) { return sv.node_of_file(file_id as u64); }
     let mut st = [0u8; 160];
     let mut proxy = Message::empty();
     proxy.tag = VFS_FSTAT;
