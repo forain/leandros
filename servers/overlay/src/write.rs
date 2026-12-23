@@ -164,6 +164,9 @@ impl OvlFs {
                 Err(e) => return Err(e),
             }
             match self.ufs().xattr_set(dst, ns, rest, &v, 0) {
+                // A mounter in a user namespace may not write file capabilities here. The copy goes without: that takes rights
+                // away and gives none (Linux writes them bound to the namespace, a form this kernel does not have).
+                Err(e) if e == EPERM && ns == XattrNs::Security && rest == b"capability" => {}
                 Err(e) if must || !may_lack(e) => return Err(e),
                 _ => {}
             }

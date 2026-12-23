@@ -237,7 +237,10 @@ impl InodeOps for VfsFs {
     }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, _cx: &Cx) -> R<Entry> {
         let p = join(&self.path(dir)?, name);
-        let perm = mode & 0o7777;
+        // The overlay has settled the mode (umask, default ACL); a request's umask is only here when somebody else asks.
+        let (m, umask) = xattr::unpack_create_mode(mode as u64);
+        let perm = (m & !umask) as u32;
+        let fixed = matches!(n, NewNode::Symlink(_) | NewNode::Whiteout);
         match n {
             NewNode::Reg => {
                 let fd = real::open(self.pid, &p, O_ACCMODE & 1 | O_CREAT | O_EXCL, perm).map_err(en)?;
@@ -251,6 +254,14 @@ impl InodeOps for VfsFs {
             NewNode::Fifo => real::mknod_dev(self.pid, &p, S_IFIFO | perm, 0).map_err(en)?,
             NewNode::Sock => real::mknod_dev(self.pid, &p, S_IFSOCK | perm, 0).map_err(en)?,
             NewNode::Tmpfile => return Err(EOPNOTSUPP),
+        }
+        let e = self.entry(&p)?;
+        if fixed || e.attr.mode & 0o7777 == perm { return Ok(e); }
+        // The VFS takes the calling thread's umask off for a device, FIFO or socket (Linux: the mode is the overlay's to say).
+        if let Err(x) = real::chmod(self.pid, &p, perm) {
+            let _ = if e.attr.is_dir() { real::rmdir(self.pid, &p) } else { real::unlink(self.pid, &p) };
+            self.forget(&p);
+            return Err(en(x));
         }
         self.entry(&p)
     }

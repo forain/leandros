@@ -121,8 +121,12 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
 * A new object's mode and ACLs are computed from its real parent (`OvlFs::created`, `xattr::acl_create`): the caller's umask,
   or the parent's default ACL in its place. They are set on the object in the workdir, before the rename. `work` itself
   has no ACLs; they are removed at mount. Test: `ovlmode` (runtests.py) compares with plain f2fs.
-* Copy-up copies all ACLs and `security.*` attributes or fails, and the lower object stays (Linux `ovl_must_copy_xattr`). Of
-  the other attributes, those that the upper file system does not have or the mounter may not set are left out.
+* Copy-up copies all ACLs and `security.*` attributes or fails, and the lower object stays (Linux `ovl_must_copy_xattr`). One
+  exception: a mounter in a user namespace may not write `security.capability`, and the copy goes without file
+  capabilities (Linux writes them bound to the namespace; this kernel has no such form). Of the other attributes, those that
+  the upper file system does not have or the mounter may not set are left out.
+* `VfsFs` sets the mode again after a create when it is not the one asked for: the VFS takes the umask of the calling thread
+  off for devices, FIFOs and sockets.
 
 ### redirect_dir (lane ovlwrite)
 
