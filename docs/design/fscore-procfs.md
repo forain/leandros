@@ -3,7 +3,8 @@
 FS plan row 17 asked for /proc on `fscore::synth`. /proc is still answered by the VFS path intercepts (about 200
 `/proc` branches in `servers/vfs/src/lib.rs`, snapshots parked in ephemeral tmp slots by `proc_snapshot`), not by a
 synth mount. This lane fixed the user-visible semantics row 17 names inside that structure and added the tests
-that a synth port must keep green. The synth port has since landed in steps (see "Synth port"; `procfs.synth=1` is the default).
+that a synth port must keep green. What such a slot is, and what a write to it sets, is a value the kernel gives it (`tmppool::Snap`), never
+its name; the right to is asked of who opened it and of who writes. The synth port has since landed in steps (see "Synth port"; `procfs.synth=1` is the default).
 
 ## Done
 * **Stable handles**: `proc_ino(path)` = hash of the canonical path (`/proc/self` -> `/proc/<tgid>`,
