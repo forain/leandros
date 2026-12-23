@@ -826,7 +826,7 @@ unsafe fn setgid_strip() {
 
 /// After a chown the file has no set-id bit, whatever its owner sets while the call runs: once root owns it, that user's
 /// chmod is refused, so nothing can bring a bit back before the look at the mode.
-unsafe fn chown_vs_chmod() {
+unsafe fn chown_drops_setid() {
     if !fresh(b"\0") { verdict(b"chown_chmod_mount", false); return; }
     let p = b"/tmp/memfsmnt2/c\0";
     let own = |u: usize| syscall5(FCHOWNAT, AT_FDCWD, p.as_ptr() as usize, u, u, 0);
@@ -1065,7 +1065,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         many_files(); rename_special();
         big_file(); xattrs(); acl_mode(); acl_inherit();
         size_enospc(); nr_inodes(); options(); punch_frees();
-        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); chown_vs_chmod(); overlay_upper(); xattr_budget();
+        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); chown_drops_setid(); overlay_upper(); xattr_budget();
         umount_pins(); umount_lazy(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
     } else {
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }
