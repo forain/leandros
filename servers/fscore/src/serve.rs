@@ -82,6 +82,9 @@ pub trait Host: Sync {
     /// A named-FIFO pipe ring keyed `(port, payload)` (the open reply's `gen24 << 32 | ino32`) is still in use (open end or
     /// buffered data). Default: always, so nothing is ever pruned.
     fn fifo_busy(&self, _port: u32, _payload: u64) -> bool { true }
+    /// `old` was renamed to `new` in the mount at `port` (`exchange`: and `new` to `old`): `inos` (0: none) are what moved, a device
+    /// or a directory at least.
+    fn dev_renamed(&self, _port: u32, _inos: [u64; 2], _old: &[u8], _new: &[u8], _exchange: bool) {}
     /// The calling task (thread) and whether a task still exists: pending FIFO ids of an exited opener are dropped.
     fn cur_tid(&self) -> u32 { 0 }
     fn task_alive(&self, _tid: u32) -> bool { true }

@@ -184,9 +184,11 @@ the node's inode and generation (`fscore::serve::DevNode`; in a message reply be
 them (`ofd::alloc_dev`): fstat asks that inode for its attributes, so it reports the identity, mode, owner and times of the node
 that was opened, also of a copy made by mknod. A path is stored only where the kind of the device does not tell it (block and
 registered devices, `/dev/console`, `/dev/random`, mknod copies): an open of `/dev/null` allocates nothing. An unlinked node reads
-as `<path> (deleted)`; its fstat falls back to what the kind of the device tells. The stored path does not follow a rename.
+as `<path> (deleted)`; its fstat falls back to what the kind of the device tells. A rename of the
+node or of a directory above it moves the stored path along (`ofd::renamed`; a node opened by the name its kind tells gets one then);
+in a mount through which no device was ever opened a rename looks at no description.
 Not covered: nodes of the tmpfs pool (`/tmp`, `/dev/shm`, `/run`), pty ends (their pair is the identity) and `/dev/tty`, which still
-reports the terminal it stands for (Linux: the 5:0 node). Tests: cdevtest `dev_fd_identity`, `dev_fd_copy`.
+reports the terminal it stands for (Linux: the 5:0 node). Tests: cdevtest `dev_fd_identity`, `dev_fd_copy`, `dev_fd_rename`.
 
 ## Open perf profile (lane openfast2, 2026-12-11)
 
