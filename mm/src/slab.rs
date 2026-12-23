@@ -590,7 +590,10 @@ fn slow_path(size: usize) -> *mut u8 {
     let order = if size_class_idx(size).is_some() { 0 }
         else { match pages_to_order((size + PAGE_SIZE - 1) / PAGE_SIZE) { Some(o) => o, None => return null } };
     // An injected buddy-order failure is a simulated failure: report it as is.
-    if crate::kfail::order_injected(order) && !nofail::covers_heap(size) { return null; }
+    // `pages` refuses single pages too, but a small request nobody guards is served: its caller could not take the null.
+    if crate::kfail::order_injected(order) && !nofail::covers_heap(size) {
+        return if order <= COSTLY_ORDER { crate::kfail::let_through(|| alloc(size)).unwrap_or(null) } else { null };
+    }
     let h = SLOW_HOOKS.load(Ordering::Acquire);
     if h.is_null() { return null; }
     let h = unsafe { &*h };

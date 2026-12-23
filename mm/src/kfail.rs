@@ -8,7 +8,9 @@
 //! * `size S [K]`: every heap allocation of at least S bytes from that tgid fails (simulated fragmentation), after the first K of
 //!   them (memory that runs out in the middle of a call)
 //! * `order K`: every kernel-class buddy allocation of order >= K from that tgid fails
-//! * `pages`: every such allocation fails, single pages (user memory too) included (`order 0` disarms, like `0`)
+//! * `pages`: every such allocation fails, single pages (user memory too) included (`order 0` disarms, like `0`).
+//!   A heap request of up to 32 KiB outside a nofail scope still gets its block when the caches have none: most such callers
+//!   cannot take a null, and without the injection they wait for memory. `nth` and `size` fail those
 //! * `atomic 1|0`: also fail allocations made in interrupt context while the interrupted task is that tgid
 //!
 //! Probes of the allocator slow path (lane kallocpol). Unlike the modes above, which are injections the slow path
@@ -104,6 +106,19 @@ pub fn order_injected(order: usize) -> bool {
         && (ATOMIC.load(Relaxed) || !crate::atomic_pool::in_irq_context()) && tgid() == TGID.load(Relaxed)
 }
 
+/// Tasks inside [`let_through`].
+static THROUGH: AtomicUsize = AtomicUsize::new(0);
+/// `pages` mode: run the heap allocation `f` without the refusal. Another task of the same process may slip through meanwhile.
+/// None: not in that mode.
+#[cold]
+pub fn let_through(f: impl FnOnce() -> Option<*mut u8>) -> Option<*mut u8> {
+    if MODE.load(Relaxed) != 2 || ORDER.load(Relaxed) != 0 { return None; }
+    THROUGH.fetch_add(1, Relaxed);
+    let p = f();
+    THROUGH.fetch_sub(1, Relaxed);
+    p
+}
+
 fn note(size: usize, order: usize) {
     let c = if order != usize::MAX { 4 } else if size <= 64 { 0 } else if size <= 512 { 1 } else if size <= 4096 { 2 } else { 3 };
     FIRED[c].fetch_add(1, Relaxed);
@@ -130,7 +145,7 @@ fn hit(size: usize, order: usize) -> bool {
         3 => return order != usize::MAX && (order == ORDER.load(Relaxed) || ORDER.load(Relaxed) == usize::MAX) && LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)).is_ok(),
         4 => return order == ORDER.load(Relaxed) && crate::buddy::below_reserve(64),
         5 => return false, // `nofail force`: see `injected_slow`
-        _ => order != usize::MAX && order >= ORDER.load(Relaxed),
+        _ => order != usize::MAX && order >= ORDER.load(Relaxed) && THROUGH.load(Relaxed) == 0,
     };
     if go {
         if m == 0 { ARMED.store(false, Relaxed); }
