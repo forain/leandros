@@ -73,6 +73,7 @@ pub mod cmdline_redact;
 /// Overlay plumbing: real-layer helpers, per-mount pseudo-pid creds.
 pub mod ovl;
 mod tmppool;
+mod tmpofd;
 mod procmem;
 pub use fscore::text::Text;
 use procmem::MapsKind;
@@ -1659,50 +1660,6 @@ pub fn vmo_release_frames(frames: &[usize]) {
     }
 }
 
-// ── Shared open file descriptions (tmpfs offsets) ──────────────────────────────
-//
-// POSIX: dup(2), fork(2) and SCM_RIGHTS copy a *descriptor*, and every copy
-// shares one open file description — one offset. A tmpfs fd used to carry its
-// offset inside its own `VnodeKind::TmpFile`, i.e. per descriptor, so
-// `(seq 1 10000; seq 1 10) > /tmp/x` wrote the second child's bytes over the
-// first child's from offset 0 (48894 bytes instead of 48915), and a session
-// whose many children inherit one redirected stderr ended up with a log as
-// long as its single largest writer — "50 KB of logs, wc -c says 4089".
-// f2fs never had the bug: its offset lives in the mount server's open-file slot.
-//
-// One entry per open(2) of a tmpfs regular file, refcounted by every fd copy
-// (`pipe_ref_inc` / `pipe_ref_dec` / `release_vnode` / `handle_close`). Leaf
-// lock: may be taken under FD_TABLES, never held while taking another lock.
-const MAX_TMP_OFDS: usize = 4096;
-
-#[derive(Clone, Copy)]
-struct TmpOfd { pos: usize, refs: u32 }
-
-static TMP_OFDS: Mutex<[TmpOfd; MAX_TMP_OFDS]> =
-    Mutex::new([TmpOfd { pos: 0, refs: 0 }; MAX_TMP_OFDS]);
-
-/// Claim a description with one reference and offset `pos`; 0 when the table
-/// is full (the fd then keeps a private offset, the pre-2026-10-01 behaviour).
-fn tmp_ofd_alloc(pos: usize) -> u16 {
-    let mut t = TMP_OFDS.lock();
-    for i in 1..MAX_TMP_OFDS {
-        if t[i].refs == 0 { t[i] = TmpOfd { pos, refs: 1 }; return i as u16; }
-    }
-    0
-}
-
-fn tmp_ofd_get(ofd: u16) {
-    if ofd != 0 { let mut t = TMP_OFDS.lock(); t[ofd as usize].refs += 1; }
-}
-
-fn tmp_ofd_put(ofd: u16) {
-    if ofd != 0 {
-        let mut t = TMP_OFDS.lock();
-        let e = &mut t[ofd as usize];
-        e.refs = e.refs.saturating_sub(1);
-    }
-}
-
 /// Store the offset a read or write of `fd` ended at. Another thread may have closed `fd` meanwhile and even opened
 /// something else under the number: the descriptor is only touched while it still names the same description `id`; the
 /// description of `kind` gets the offset in any case (the caller's [`PosGuard`] keeps it alive).
@@ -1723,7 +1680,7 @@ fn tmp_idx_of(kind: &VnodeKind) -> usize {
 /// The offset of a tmpfs fd: its shared description's, or its own.
 fn tmp_pos_get(kind: &VnodeKind) -> usize {
     match *kind {
-        VnodeKind::TmpFile { ofd, .. } if ofd != 0 => TMP_OFDS.lock()[ofd as usize].pos,
+        VnodeKind::TmpFile { ofd, .. } if ofd != 0 => tmpofd::pos(ofd),
         VnodeKind::TmpFile { pos, .. } => pos,
         _ => 0,
     }
@@ -1732,7 +1689,7 @@ fn tmp_pos_get(kind: &VnodeKind) -> usize {
 fn tmp_pos_set(kind: &mut VnodeKind, new_pos: usize) {
     if let VnodeKind::TmpFile { pos, ofd, .. } = kind {
         *pos = new_pos;
-        if *ofd != 0 { TMP_OFDS.lock()[*ofd as usize].pos = new_pos; }
+        if *ofd != 0 { tmpofd::set_pos(*ofd, new_pos); }
     }
 }
 
@@ -1777,12 +1734,12 @@ pub enum VnodeKind {
     Pty { pair: u16, is_master: bool },
     /// Writable entry in the TmpFiles pool (idx into TMP_FILES).
     ///
-    /// `ofd` names the shared open file description (`TMP_OFDS`) whose offset
+    /// `ofd` names the shared open file description (`tmpofd`) whose offset
     /// every dup/fork/SCM_RIGHTS copy of this fd shares, as POSIX requires;
-    /// 0 = none (directories, which keep their getdents cursor in `pos`, and
-    /// the rare open that found the description table full). Always go through
-    /// `tmp_pos_get`/`tmp_pos_set` for the offset of a regular file.
-    TmpFile { idx: usize, pos: usize, writable: bool, ofd: u16 },
+    /// 0 = none (directories, which keep their getdents cursor in `pos`).
+    /// Always go through `tmp_pos_get`/`tmp_pos_set` for the offset of a
+    /// regular file.
+    TmpFile { idx: usize, pos: usize, writable: bool, ofd: u32 },
     /// eventfd: counter value; read returns counter as u64, write adds to it.
     EventFd { slot: usize },
     /// POSIX message queue descriptor (mq_open, or open of /dev/mqueue/NAME).
@@ -1935,7 +1892,7 @@ impl FileRef {
         if !multi || e.ofd == 0 || !is_file(&e.kind) { return FileRef { e: Some(e), held: false, desc: false, pin: None }; }
         sched::ksync::must_finish_begin();
         tmp_fdref_inc(&e.kind);
-        if let VnodeKind::TmpFile { ofd, .. } = e.kind { tmp_ofd_get(ofd); }
+        if let VnodeKind::TmpFile { ofd, .. } = e.kind { tmpofd::get(ofd); }
         // The offset of these lives in the description (`desc_pos`); a watch finds the file through it.
         let desc = matches!(e.kind, VnodeKind::RamFile { .. } | VnodeKind::SysBlock { .. } | VnodeKind::TmpFile { ofd: 0, .. }) || inotify::armed();
         if desc { ofd::get(e.ofd); }
@@ -1987,7 +1944,7 @@ impl FileRef {
                 m.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
                 let _ = call_port(port, m);
             },
-            VnodeKind::TmpFile { idx, ofd, .. } => { tmp_fdref_dec(&e.kind); tmp_ofd_put(ofd); tmp_release_ephemeral(idx); }
+            VnodeKind::TmpFile { idx, ofd, .. } => { tmp_fdref_dec(&e.kind); tmpofd::put(ofd); tmp_release_ephemeral(idx); }
             _ => {}
         }
         if self.desc { ofd::put(e.ofd); }
@@ -4261,7 +4218,7 @@ fn pipe_ref_inc(kind: &VnodeKind) {
         // inheritance and SCM_RIGHTS export — they all funnel through here.
         VnodeKind::DynamicDevice { open_id, .. } => device_open_inc(*open_id),
         // The copy shares the open file description, and with it the offset.
-        VnodeKind::TmpFile { ofd, .. } => tmp_ofd_get(*ofd),
+        VnodeKind::TmpFile { ofd, .. } => tmpofd::get(*ofd),
         _ => {}
     }
 }
@@ -4351,7 +4308,7 @@ fn pipe_ref_dec(kind: &VnodeKind) {
             device_close(*port, *dev_id, *open_id);
         }
         // A dup2/dup3 overwriting a tmpfs fd drops its description reference.
-        VnodeKind::TmpFile { ofd, .. } => tmp_ofd_put(*ofd),
+        VnodeKind::TmpFile { ofd, .. } => tmpofd::put(*ofd),
         _ => {}
     }
 }
@@ -12034,10 +11991,16 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         }
     }
     // A regular tmpfs file gets its own open file description, so every
-    // dup/fork copy of this fd shares one offset (see `TMP_OFDS`).
+    // dup/fork copy of this fd shares one offset (see `tmpofd`).
     let mut kind = kind;
     if let VnodeKind::TmpFile { idx, pos, ofd, .. } = &mut kind {
-        if !TMP_FILES.lock()[*idx].is_dir { *ofd = tmp_ofd_alloc(*pos); }
+        if !TMP_FILES.lock()[*idx].is_dir {
+            let Some(n) = tmpofd::alloc(*pos) else {
+                tmp_release_ephemeral(*idx);
+                return err_reply(-23); // ENFILE
+            };
+            *ofd = n;
+        }
     }
     // `/dev/stdin|stdout|stderr` name whatever object fd 0/1/2 holds at the
     // moment of the open (Linux reopens it through /proc/self/fd/N; the BSDs
@@ -12127,7 +12090,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                 // No fd owns the description (or, for a /proc snapshot, the
                 // ephemeral slot) this open claimed.
                 VnodeKind::TmpFile { idx, ofd, .. } => {
-                    tmp_ofd_put(ofd);
+                    tmpofd::put(ofd);
                     tmp_release_ephemeral(idx);
                 }
                 _ => {}
@@ -13050,7 +13013,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             // (or appending) never land on the same bytes.
             let cur = if append { tmp[idx].len }
                       else if let Some(o) = at { o }
-                      else if ofd != 0 { TMP_OFDS.lock()[ofd as usize].pos }
+                      else if ofd != 0 { tmpofd::pos(ofd) }
                       else { tmp_pos_get(&kind) };
             // EFBIG at the file-size limit, and a write straddling it is cut
             // short there (Linux generic_write_checks).
@@ -13116,7 +13079,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             let new_pos = cur + n;
             if new_pos > len { vmo.len = new_pos; tmp[idx].len = new_pos; }
             tmp_touch_mtime(&mut tmp[idx]);
-            if ofd != 0 && at.is_none() { TMP_OFDS.lock()[ofd as usize].pos = new_pos; }
+            if ofd != 0 && at.is_none() { tmpofd::set_pos(ofd, new_pos); }
             drop(vmos);
             drop(tmp);
             if at.is_some() { return val_reply(n as u64); }
@@ -13365,7 +13328,7 @@ fn handle_close(pid: u32, fd: usize) -> Message {
             }
             if flushed < 0 { return err_reply(flushed as i32); }
         }
-        VnodeKind::TmpFile { idx, ofd, .. } => { tmp_ofd_put(ofd); tmp_release_ephemeral(idx) }
+        VnodeKind::TmpFile { idx, ofd, .. } => { tmpofd::put(ofd); tmp_release_ephemeral(idx) }
         _ => {}
     }
     ok_reply()
@@ -13943,7 +13906,7 @@ fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
                 let _ = call_port(port, proxy);
             }
         }
-        VnodeKind::TmpFile { idx, ofd, .. } => { tmp_ofd_put(ofd); tmp_release_ephemeral(idx) }
+        VnodeKind::TmpFile { idx, ofd, .. } => { tmpofd::put(ofd); tmp_release_ephemeral(idx) }
         _ => {}
     }
 }
