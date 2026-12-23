@@ -2365,6 +2365,7 @@ impl<'a> Socket<'a> {
         self.remote_win_scale = None;
         self.remote_win_shift = 0;
         self.set_state(State::SynReceived);
+        cx.stats.count_tcp(TcpStat::PassiveOpens);
         self.timer.set_for_idle(cx.now(), self.keep_alive);
     }
 
