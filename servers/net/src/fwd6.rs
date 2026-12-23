@@ -199,8 +199,10 @@ pub(crate) fn divert(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, again: b
     USED6.store(true, Ordering::Relaxed);
     fwd::USED.store(true, Ordering::Relaxed);
     fwd::sweep_pub(&mut st, now);
-    let found = st.ct6.iter().position(|e| e.kind == 0 && e.proto == p.proto && e.br == br && e.port == port && e.cip == p.src && e.cport == p.sport
-        && e.rip == p.dst && e.rport == rport);
+    let key = |e: &Ct6| e.kind == 0 && e.proto == p.proto && e.br == br && e.port == port && e.cip == p.src && e.cport == p.sport
+        && e.rip == p.dst && e.rport == rport;
+    fwd::reopen(&mut st.ct6, p.proto, p.flags, key);
+    let found = st.ct6.iter().position(key);
     let (nat, snat) = match found {
         Some(i) => {
             { let e = &mut st.ct6[i]; e.last = now; e.talk.packet(now, true); e.cmac = cmac; }
@@ -429,6 +431,7 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
     let now = sched::monotonic_ns();
     let key = |e: &Ct6| e.nic == nic && e.proto == p.proto && e.nicip == p.dst && e.nat == p.dport
         && e.rip == p.src && (p.proto == PROTO_ICMP6 || e.rport == p.sport) && e.kind < 2;
+    fwd::reopen(&mut st.ct6, p.proto, p.flags, key);
     let first = p.proto != PROTO_ICMP6 && !st.ct6.iter().any(|e| key(e));
     if first {
         match new_in6(&mut st, nic, &p, now, &f, again) { 0 => return false, 1 => return true, _ => {} }
@@ -508,6 +511,8 @@ fn bridge_for6(ip: [u8; 16]) -> Option<Tgt6> {
     None
 }
 
+impl fwd::Tracked for Ct6 { fn tcp(&self) -> &crate::tcptrack::Track { &self.tcp } }
+
 fn is_new_flow(p: &P6) -> bool { p.proto == PROTO_UDP || (p.proto == PROTO_TCP && p.flags & 0x12 == 0x02) }
 
 /// Give the packet another source. An echo has one id for both sides.
@@ -568,8 +573,10 @@ fn new_in6(st: &mut fwd::St, nic: u8, p: &P6, now: u64, frame: &[u8], again: boo
 fn reply_in6(br: Sid, port: Sid, f: &mut Vec<u8>, p: &P6) -> bool {
     let mut st = FWD.lock();
     let now = sched::monotonic_ns();
-    let Some(e) = st.ct6.iter_mut().find(|e| e.kind == 1 && e.proto == p.proto && e.br == br && e.port == port
-        && e.cip == p.src && e.cport == p.sport && e.seen_peer() == (p.dst, p.dport)) else { return false };
+    let key = |e: &Ct6| e.kind == 1 && e.proto == p.proto && e.br == br && e.port == port
+        && e.cip == p.src && e.cport == p.sport && e.seen_peer() == (p.dst, p.dport);
+    fwd::reopen(&mut st.ct6, p.proto, p.flags, key);
+    let Some(e) = st.ct6.iter_mut().find(|e| key(e)) else { return false };
     e.last = now; e.talk.packet(now, false); e.replied = true;
     if p.proto == PROTO_TCP { fwd::tcp_step(&mut e.tcp, &f[54..], false); }
     let (nic, nicip, nat, peer) = (e.nic, e.nicip, e.nat, (e.rip, e.rport));
@@ -604,12 +611,15 @@ fn hair6(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &P6, again: bool
     let mut st = FWD.lock();
     // An echo tells its direction itself: both sides use the same id.
     let (ask, answer) = if p.proto == PROTO_ICMP6 { (f[54] == 128, f[54] == 129) } else { (true, true) };
-    let mut hit = st.ct6.iter().position(|e| ask && (e.kind == 2 || e.kind == 3) && e.proto == p.proto && e.br == br && e.port == port
-        && e.cip == p.src && e.cport == p.sport && e.rip == p.dst && e.rport == p.dport);
+    let there = |e: &Ct6| ask && (e.kind == 2 || e.kind == 3) && e.proto == p.proto && e.br == br && e.port == port
+        && e.cip == p.src && e.cport == p.sport && e.rip == p.dst && e.rport == p.dport;
+    let back = |e: &Ct6| answer && e.proto == p.proto && e.tbr == br && e.tip == p.src && e.tport == p.sport
+        && ((e.kind == 2 && e.nicip == p.dst && e.nat == p.dport) || (e.kind == 3 && e.cip == p.dst && e.cport == p.dport));
+    fwd::reopen(&mut st.ct6, p.proto, p.flags, |e| there(e) || back(e));
+    let mut hit = st.ct6.iter().position(there);
     let mut rev = false;
-    if hit.is_none() && answer {
-        hit = st.ct6.iter().position(|e| e.proto == p.proto && e.tbr == br && e.tip == p.src && e.tport == p.sport
-            && ((e.kind == 2 && e.nicip == p.dst && e.nat == p.dport) || (e.kind == 3 && e.cip == p.dst && e.cport == p.dport)));
+    if hit.is_none() {
+        hit = st.ct6.iter().position(back);
         rev = hit.is_some();
     }
     if let Some(i) = hit {

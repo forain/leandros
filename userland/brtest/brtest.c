@@ -1425,6 +1425,26 @@ static int fwd_body(void) {
         ok = fd >= 0;
         if (fd >= 0) close(fd);
     }
+    else if (g_fwd_mode == 7) { /* the same ports again after a reset: a new connection for the rules */
+        char srv[64]; fwd_resolver(srv);
+        for (int k = 0; k < 2; k++) {
+            int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+            struct timeval tv = { 5, 0 };
+            struct linger lg = { 1, 0 };
+            struct sockaddr_in me = { .sin_family = AF_INET, .sin_port = htons(40777) }, to = { .sin_family = AF_INET, .sin_port = htons(53) };
+            inet_pton(AF_INET, srv, &to.sin_addr);
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+            setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+            if (bind(fd, (struct sockaddr *)&me, sizeof me)) return 8;
+            ok = connect(fd, (struct sockaddr *)&to, sizeof to) == 0;
+            close(fd);
+            if (k) break;
+            if (!ok) return 9;
+            write(done_[1], &ch, 1);
+            if (rd_to(ctl[0], &ch) != 1) return 7;
+        }
+    }
     else if (g_fwd_mode >= 4) { /* hold an established TCP flow open until released */
         char srv[64]; fwd_resolver(srv);
         int fd = tcp_conn(srv, 53);
@@ -1518,11 +1538,11 @@ static void fwd_case(const char *name, int mode, int ipfwd) {
             snprintf(msg, sizeof msg, "%s: host bind() to the in-use NAT port gets EADDRINUSE (port %d)", name, natp);
             CHECK(msg, natp > 0 && nat_inuse(natp));
             write(cc[1], &ch, 1);
-        } else if (mode == 10) {
+        } else if (mode == 10 || mode == 7) {
             /* a filter rule added while the flow is established must bite its next packets */
             FILE *nf = fopen("/tmp/fn.nft", "w");
-            if (nf) { fputs("table inet midflow {\n chain FORWARD { type filter hook forward priority filter; policy accept;\n  ct state established drop\n }\n}\n", nf); fclose(nf); }
-            snprintf(msg, sizeof msg, "%s: nft -f adds `ct state established drop` mid-flow", name);
+            if (nf) { fprintf(nf, "table inet midflow {\n chain FORWARD { type filter hook forward priority filter; policy accept;\n  ct state %s drop\n }\n}\n", mode == 7 ? "new" : "established"); fclose(nf); }
+            snprintf(msg, sizeof msg, "%s: nft -f adds `ct state %s drop` mid-flow", name, mode == 7 ? "new" : "established");
             CHECK(msg, system("nft -f /tmp/fn.nft >/tmp/fn.err 2>&1") == 0);
             usleep(200000);
             write(cc[1], &ch, 1);
@@ -1582,6 +1602,7 @@ static void fwd_case(const char *name, int mode, int ipfwd) {
     else if (g_fwd_nft) snprintf(msg, sizeof msg, "%s: %s", name, g_fwd_expect ? "UDP DNS query is answered: the subnet has a masquerade rule" : "UDP DNS query gets no reply: no masquerade rule for the subnet (internal)");
     else if (mode == 6) snprintf(msg, sizeof msg, "%s: connect to the bridge address reaches the host 0.0.0.0 listener", name);
     else if (mode == 10) snprintf(msg, sizeof msg, "%s: established TCP flow is dropped by a rule added mid-flow (FORWARD sees established packets)", name);
+    else if (mode == 7) snprintf(msg, sizeof msg, "%s: a SYN on the ports of a finished connection is `ct state new`", name);
     else if (mode == 8) snprintf(msg, sizeof msg, "%s: victim flow survives another netns deleting a link with its MAC", name);
     else if (mode == 9) snprintf(msg, sizeof msg, "%s: spoofed MAC does not steal the victim's return traffic", name);
     else if (mode == 2) snprintf(msg, sizeof msg, "%s: TCP DNS query to the resolver%s is answered through NAT", name, g_http ? " and an HTTP GET" : "");
@@ -1608,7 +1629,7 @@ static void fwd_case(const char *name, int mode, int ipfwd) {
     }
     ip_forward_set(0);
     if (g_fwd_nft) system("nft delete table inet netavark");
-    if (mode == 10) system("nft delete table inet midflow");
+    if (mode == 10 || mode == 7) system("nft delete table inet midflow");
     if (hl >= 0) close(hl);
     if (iv > 0) link_del(s, iv);
     link_del(s, bidx);
@@ -2240,6 +2261,7 @@ static void fwd_mac_steal(void) { fwd_case("fwd_mac_steal", 9, 1); }
 static void fwd_hostlisten(void) { fwd_case("fwd_hostlisten", 6, 1); }
 static void fwd_hostlisten_early(void) { g_early_listen = 1; fwd_case("fwd_hostlisten_early", 6, 1); g_early_listen = 0; }
 static void nftfwd_midflow(void) { g_fwd_expect_ovr = 0; fwd_case("nftfwd_midflow_established", 10, 1); g_fwd_expect_ovr = -1; }
+static void nftfwd_reopened(void) { g_fwd_expect_ovr = 0; fwd_case("nftfwd_reopened", 7, 1); g_fwd_expect_ovr = -1; }
 static void fwd_reap(void) { fwd_case("fwd_reap", 5, 1); }
 /* ICMP errors of a tracked flow are `ct state related`: with a default-drop FORWARD policy they pass only when a rule accepts them. */
 static const char FR_RULES_OFF[] =
@@ -3095,6 +3117,7 @@ int main(int argc, char **argv) {
     if (want("nftnat_masq_ok")) nftnat_masq_ok();
     if (want("fwd_udp")) fwd_udp();
     if (want("nftfwd_midflow_established")) nftfwd_midflow();
+    if (want("nftfwd_reopened")) nftfwd_reopened();
     if (want("nftfwd6_midflow_established")) nftfwd6_midflow();
     if (want("nftnat6_nonat_route")) nftnat6_nonat_route();
     if (want("nftnat6_postnomasq")) nftnat6_postnomasq();

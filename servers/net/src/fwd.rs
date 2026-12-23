@@ -507,8 +507,10 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt, again: boo
     let mut st = FWD.lock();
     USED.store(true, Ordering::Relaxed);
     sweep(&mut st, now);
-    let found = st.ct.iter().position(|e| e.kind == 0 && e.proto == p.proto && e.br == br && e.port == port && e.cip == p.src && e.cport == p.sport
-        && e.rip == p.dst && e.rport == rport);
+    let key = |e: &Ct| e.kind == 0 && e.proto == p.proto && e.br == br && e.port == port && e.cip == p.src && e.cport == p.sport
+        && e.rip == p.dst && e.rport == rport;
+    reopen(&mut st.ct, p.proto, p.flags, key);
+    let found = st.ct.iter().position(key);
     let (nat, snat) = match found {
         Some(i) => {
             { let e = &mut st.ct[i]; e.last = now; e.talk.packet(now, true); e.cmac = cmac; }
@@ -709,6 +711,7 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
     let now = sched::monotonic_ns();
     let key = |e: &Ct| e.nic == nic && e.proto == p.proto && e.nicip == p.dst && e.nat == p.dport
         && e.rip == p.src && (p.proto == PROTO_ICMP || e.rport == p.sport) && e.kind < 2;
+    reopen(&mut st.ct, p.proto, p.flags, key);
     let first = !st.ct.iter().any(|e| key(e));
     if first {
         match new_in(&mut st, nic, &p, now, &f, again) { 0 => return false, 1 => return true, _ => {} }
@@ -1131,6 +1134,14 @@ fn put_dst(f: &mut [u8], p: &Pkt, ip: [u8; 4], port: u16) {
     f[o..o + 2].copy_from_slice(&port.to_be_bytes());
 }
 
+/// A SYN with `flags` begins a connection where an old one that is over still has its entry (`key`): the old entry goes
+/// (nf_conntrack_tcp_packet), so the rules see a new connection and it is translated as they say now.
+pub(crate) fn reopen<E: Tracked>(ct: &mut Vec<E>, proto: u8, flags: u8, key: impl Fn(&E) -> bool) {
+    if proto == PROTO_TCP && flags & 0x12 == 0x02 { ct.retain(|e| !(e.tcp().reopened(flags) && key(e))); }
+}
+pub(crate) trait Tracked { fn tcp(&self) -> &Track; }
+impl Tracked for Ct { fn tcp(&self) -> &Track { &self.tcp } }
+
 fn is_new_flow(p: &Pkt) -> bool { p.proto == PROTO_UDP || (p.proto == PROTO_TCP && p.flags & 0x12 == 0x02) }
 
 /// A new packet from the NIC to an address of this host: PREROUTING DNAT, then FORWARD must accept.
@@ -1173,8 +1184,10 @@ fn reply_in(br: Sid, port: Sid, f: &mut Vec<u8>, p: &Pkt) -> bool {
     if !USED.load(Ordering::Relaxed) && !nfnl::has_tables(0) { return false; }
     let mut st = FWD.lock();
     let now = sched::monotonic_ns();
-    let Some(e) = st.ct.iter_mut().find(|e| e.kind == 1 && e.proto == p.proto && e.br == br && e.port == port
-        && e.cip == p.src && e.cport == p.sport && e.seen_peer() == (p.dst, p.dport)) else { return false };
+    let key = |e: &Ct| e.kind == 1 && e.proto == p.proto && e.br == br && e.port == port
+        && e.cip == p.src && e.cport == p.sport && e.seen_peer() == (p.dst, p.dport);
+    reopen(&mut st.ct, p.proto, p.flags, key);
+    let Some(e) = st.ct.iter_mut().find(|e| key(e)) else { return false };
     e.last = now; e.talk.packet(now, false); e.replied = true;
     if p.proto == PROTO_TCP { tcp_step(&mut e.tcp, &f[14 + p.ihl..], false); }
     let (nic, nicip, nat, peer) = (e.nic, e.nicip, e.nat, (e.rip, e.rport));
@@ -1209,12 +1222,15 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt, again: bool
     let mut st = FWD.lock();
     // An echo tells its direction itself: both sides use the same id.
     let (ask, answer) = if p.proto == PROTO_ICMP { (f[14 + p.ihl] == 8, f[14 + p.ihl] == 0) } else { (true, true) };
-    let mut hit = st.ct.iter().position(|e| ask && (e.kind == 2 || e.kind == 3) && e.proto == p.proto && e.br == br && e.port == port
-        && e.cip == p.src && e.cport == p.sport && e.rip == p.dst && e.rport == p.dport);
+    let there = |e: &Ct| ask && (e.kind == 2 || e.kind == 3) && e.proto == p.proto && e.br == br && e.port == port
+        && e.cip == p.src && e.cport == p.sport && e.rip == p.dst && e.rport == p.dport;
+    let back = |e: &Ct| answer && e.proto == p.proto && e.tbr == br && e.tip == p.src && e.tport == p.sport
+        && ((e.kind == 2 && e.nicip == p.dst && e.nat == p.dport) || (e.kind == 3 && e.cip == p.dst && e.cport == p.dport));
+    reopen(&mut st.ct, p.proto, p.flags, |e| there(e) || back(e));
+    let mut hit = st.ct.iter().position(there);
     let mut rev = false;
-    if hit.is_none() && answer {
-        hit = st.ct.iter().position(|e| e.proto == p.proto && e.tbr == br && e.tip == p.src && e.tport == p.sport
-            && ((e.kind == 2 && e.nicip == p.dst && e.nat == p.dport) || (e.kind == 3 && e.cip == p.dst && e.cport == p.dport)));
+    if hit.is_none() {
+        hit = st.ct.iter().position(back);
         rev = hit.is_some();
     }
     let existed = hit.is_some();
