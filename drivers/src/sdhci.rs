@@ -649,8 +649,11 @@ impl SdhciDevice {
             let ok = self.do_io_multi_dma(is_write, sector, count, buf);
             DMA_BUSY.store(false, Ordering::Release);
             if ok { return true; }
-            self.abort_multi();
-            if DMA_FAILS.fetch_add(1, Ordering::Relaxed) + 1 >= DMA_FAIL_LIMIT {
+            // A read that could not be stopped may still fill the bounce buffer, and a later write would
+            // take that data to the card: the buffer is not used again.
+            let stopped = self.abort_multi();
+            if !stopped { crate::kenv::pci::serial_debug("[sdhci] CMD/DAT reset did not finish; DMA is off from now on\n"); }
+            if !stopped || DMA_FAILS.fetch_add(1, Ordering::Relaxed) + 1 >= DMA_FAIL_LIMIT {
                 DMA_ON.store(false, Ordering::Relaxed);
             }
         }
@@ -1066,7 +1069,9 @@ impl SdhciDevice {
     /// Deliberately *not* `SWRST_ALL`: that would also clear Clock Control and
     /// Host Control 1, silently undoing a negotiated bus width or clock and
     /// leaving the host and the card disagreeing about both.
-    unsafe fn reset_cmd_dat(&self) {
+    ///
+    /// False: the controller did not finish the reset, so a DMA transfer may still be running.
+    unsafe fn reset_cmd_dat(&self) -> bool {
         self.w8(REG_SOFTWARE_RESET, SWRST_CMD | SWRST_DAT);
         let mut spins: u32 = 0;
         while self.r8(REG_SOFTWARE_RESET) & (SWRST_CMD | SWRST_DAT) != 0 {
@@ -1077,6 +1082,7 @@ impl SdhciDevice {
         }
         self.w16(REG_NORMAL_INT_STATUS, NI_ALL);
         self.w16(REG_ERROR_INT_STATUS, EI_ALL);
+        self.r8(REG_SOFTWARE_RESET) & (SWRST_CMD | SWRST_DAT) == 0
     }
 
     unsafe fn wait_cmd_inhibit_clear(&self, also_dat: bool) {
@@ -1321,8 +1327,8 @@ impl SdhciDevice {
     /// After a failed multi-block transfer: reset CMD/DAT, send a manual
     /// CMD12 so a card left in the data or receive state returns to
     /// transfer state (an error reply from a card already there is fine),
-    /// and reset again.
-    unsafe fn abort_multi(&self) {
+    /// and reset again. False: the last reset did not finish (`reset_cmd_dat`).
+    unsafe fn abort_multi(&self) -> bool {
         self.reset_cmd_dat();
         self.w32(REG_ARGUMENT1, 0);
         self.wait_cmd_inhibit_clear(false);
@@ -1332,7 +1338,7 @@ impl SdhciDevice {
             | CMD_CRC_CHECK | CMD_IDX_CHECK | CMD_TYPE_ABORT);
         let _ = self.wait_normal_int(NI_CMD_COMPLETE);
         self.wait_cmd_inhibit_clear(true);
-        self.reset_cmd_dat();
+        self.reset_cmd_dat()
     }
 
     /// Raw sector I/O confined to the scratch window. Every access (reads

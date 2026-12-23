@@ -78,6 +78,13 @@ def main():
               ["PASS blkzctest xit", "BLKZC_RC=0", "ALIVE_AFTER_XIT"]),
         phase(arch, run_id, "xitb", slow, ["blkzctest /dev/nvme1n1 xit; echo BLKZC_RC=$?", "echo ALIVE_AFTER_XIT"],
               ["PASS blkzctest xit", "BLKZC_RC=0", "ALIVE_AFTER_XIT"], cmdline="nvme.zc=0"),
+        # A read that times out on a controller whose reset fails: the controller is cut off the bus, so the pages are
+        # given back (PinnedPages returns to its baseline) instead of staying pinned for good. The first 512 KiB read
+        # goes through, the second would take 16 s: 2 s timeout, 10 s for the abort, then the reset.
+        phase(arch, run_id, "dead", "-drive if=none,id=nv,format=raw,file={img},throttling.bps-read=32768",
+              ["blkzctest /dev/nvme1n1 err; echo BLKZC_RC=$?", "dmesg | grep 'controller marked dead'; echo ALIVE_AFTER_DEAD"],
+              ["PASS blkzctest err", "BLKZC_RC=0", "failure injected", "ALIVE_AFTER_DEAD"],
+              cmdline="nvme.io_timeout=2 nvme.noreset=1"),
     ]
     print("PASS blkzc" if all(results) else "FAIL blkzc")
     return 0 if all(results) else 1
