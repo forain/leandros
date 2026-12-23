@@ -23,6 +23,7 @@ use spin::Mutex;
 
 use crate::drm_device_interface as dri;
 use crate::gpu_kms::{self, KmsBackend, KmsFbReq};
+use crate::drm_fmt as fmt;
 use crate::{kms_v3d, DriverError};
 
 /// Where presented pixels go. `present` gets the visible window of the BO (physical address of its
@@ -36,7 +37,25 @@ pub struct Sink {
     pub flip: Option<fn(obj: u32, phys: u64, w: u32, h: u32, pitch: u32) -> Result<(), DriverError>>,
 }
 
-struct Fb { obj: u32, phys: u64, w: u32, h: u32, pitch: u32, argb: bool }
+struct Fb {
+    obj: u32,
+    phys: u64,
+    w: u32,
+    h: u32,
+    pitch: u32,
+    argb: bool,
+    /// A 2-plane YUV framebuffer: only an overlay plane of `pi_kms` shows it (`pi.kms.yuv=1`).
+    yuv: Option<crate::pi_kms::yuv::Fb>,
+    /// Bytes from `phys` to write back from the CPU caches before the HVS reads them (0: a GPU buffer).
+    clean: usize,
+}
+
+/// The RGB framebuffer `token` for a path that scans out or copies one pixel plane.
+fn rgb_fb(g: &BTreeMap<u32, Fb>, token: u32) -> Result<&Fb, DriverError> {
+    let fb = g.get(&token).ok_or(DriverError::NotFound)?;
+    if fb.yuv.is_some() { return Err(DriverError::InvalidParameter); }
+    Ok(fb)
+}
 
 static FBS: Mutex<BTreeMap<u32, Fb>> = Mutex::new(BTreeMap::new());
 static NEXT_TOKEN: AtomicU32 = AtomicU32::new(1);
@@ -122,7 +141,7 @@ static HVS: Sink = Sink { name: "hvs", mode: fw_mode, present: hvs_never_copy, f
 fn f_queue(token: u32, src_x: u32, src_y: u32, ev: u32) -> Result<(), DriverError> {
     let (obj, phys, w, h, pitch) = {
         let g = FBS.lock();
-        let fb = g.get(&token).ok_or(DriverError::NotFound)?;
+        let fb = rgb_fb(&g, token)?;
         (fb.obj, fb.phys, fb.w, fb.h, fb.pitch)
     };
     if src_x >= w || src_y >= h { return Err(DriverError::InvalidParameter); }
@@ -186,7 +205,7 @@ fn pk_plane_req(r: &gpu_kms::KmsOverlayReq) -> Option<(u32, crate::pi_kms::plane
     let g = FBS.lock();
     let fb = g.get(&r.token)?;
     Some((fb.obj, crate::pi_kms::plane::Req {
-        fb: crate::pi_kms::plane::Fb { phys: fb.phys, pitch: fb.pitch, w: fb.w, h: fb.h, argb: fb.argb },
+        fb: crate::pi_kms::plane::Fb { phys: fb.phys, pitch: fb.pitch, w: fb.w, h: fb.h, argb: fb.argb, yuv: fb.yuv },
         src: r.src, x: r.crtc_x, y: r.crtc_y, w: r.crtc_w, h: r.crtc_h, alpha: r.alpha, blend: r.blend,
     }))
 }
@@ -209,6 +228,8 @@ fn pk_ov_set(crtc: usize, idx: usize, r: &gpu_kms::KmsOverlayReq) -> Result<(), 
     if crtc == 0 { crate::pi_kms::overlay_zpos(idx, r.zpos)?; }
     // The GPU wrote the BO: its last job retires before the HVS reads it.
     if !dri::v3d_scanout_wait(obj, 200_000_000) { log("[kms] pi-scanout: overlay BO job wait timed out, showing anyway\n"); }
+    let clean = FBS.lock().get(&r.token).filter(|f| f.obj == obj).map_or(0, |f| f.clean);
+    if clean != 0 { kms_v3d::dc_range(mm::phys_to_virt(q.fb.phys as usize) as usize, clean, true); }
     if crtc == 1 { crate::pi_kms::crtcb::overlay_set(idx, Some((obj, q))) } else { crate::pi_kms::overlay_set(idx, Some((obj, q))) }
 }
 fn pk_ov_zpos(crtc: usize, idx: usize) -> u32 { if crtc == 0 { crate::pi_kms::overlay_zpos_get(idx) } else { 1 + idx as u32 } }
@@ -219,7 +240,7 @@ fn pk_cur_img(src: &gpu_kms::KmsCursorSrc) -> Option<(u64, u32, u32, u32)> {
     if src.token != 0 {
         let (obj, phys, pitch, w, h) = {
             let g = FBS.lock();
-            let fb = g.get(&src.token)?;
+            let fb = rgb_fb(&g, src.token).ok()?;
             (fb.obj, fb.phys, fb.pitch, fb.w, fb.h)
         };
         if !dri::v3d_scanout_wait(obj, 50_000_000) { return None; }
@@ -285,7 +306,7 @@ fn pb_disable() { crate::pi_kms::crtcb::disable() }
 fn pb_queue(token: u32, src_x: u32, src_y: u32, ev: u32) -> Result<(), DriverError> {
     let (obj, phys, w, h, pitch) = {
         let g = FBS.lock();
-        let fb = g.get(&token).ok_or(DriverError::NotFound)?;
+        let fb = rgb_fb(&g, token)?;
         (fb.obj, fb.phys, fb.w, fb.h, fb.pitch)
     };
     if src_x >= w || src_y >= h { return Err(DriverError::InvalidParameter); }
@@ -299,7 +320,7 @@ fn pb_restore() { crate::pi_kms::crtcb::restore() }
 fn pb_queue_fenced(token: u32, src_x: u32, src_y: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError> {
     let (obj, phys, w, h, pitch) = {
         let g = FBS.lock();
-        let fb = g.get(&token).ok_or(DriverError::NotFound)?;
+        let fb = rgb_fb(&g, token)?;
         (fb.obj, fb.phys, fb.w, fb.h, fb.pitch)
     };
     if src_x >= w || src_y >= h { return Err(DriverError::InvalidParameter); }
@@ -325,7 +346,7 @@ pikms_b!(PIKMS_B_CUR, Some(&PIKMS_CURSOR_B));
 fn pb_flip_check(token: u32, src_x: u32, src_y: u32) -> Result<(), DriverError> {
     let (phys, w, h, pitch) = {
         let g = FBS.lock();
-        let fb = g.get(&token).ok_or(DriverError::NotFound)?;
+        let fb = rgb_fb(&g, token)?;
         (fb.phys, fb.w, fb.h, fb.pitch)
     };
     if src_x >= w || src_y >= h { return Err(DriverError::InvalidParameter); }
@@ -370,7 +391,54 @@ static PIKMS_OUTPUTS: gpu_kms::KmsOutputs = gpu_kms::KmsOutputs { count: po_coun
 const MOD_LINEAR: u64 = 0;
 const MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
+/// Formats of the overlay planes with `pi.kms.yuv=1` (Linux `vc4_plane_format_mod_supported`: NV12
+/// linear or SAND128, P030 SAND128 only; the column height travels in the modifier).
+static YUV_OVL_FMTS: fmt::PlaneFmts = fmt::PlaneFmts {
+    formats: &[fmt::XR24, fmt::AR24, fmt::NV12, fmt::P030],
+    mods: &[(fmt::MOD_LINEAR, 0b0111), (fmt::MOD_SAND128, 0b1100)],
+};
+fn yuv_overlay(sel: gpu_kms::KmsPlaneSel) -> bool { sel.kind == gpu_kms::KmsPlaneKind::Overlay && sel.crtc < 2 && crate::pi_kms::yuv_planes() }
+fn pk_fmt_table(sel: gpu_kms::KmsPlaneSel) -> Option<fmt::PlaneFmts> { if yuv_overlay(sel) { Some(YUV_OVL_FMTS) } else { None } }
+fn pk_fmt_ok(sel: gpu_kms::KmsPlaneSel, fourcc: u32, modifier: u64) -> bool {
+    if yuv_overlay(sel) {
+        let m = if fmt::is_broadcom_sand(modifier) { fmt::broadcom_base(modifier) } else { modifier };
+        return YUV_OVL_FMTS.supports(fourcc, m);
+    }
+    modifier == MOD_LINEAR && (fourcc == fmt::AR24 || (fourcc == fmt::XR24 && sel.kind != gpu_kms::KmsPlaneKind::Cursor))
+}
+static PIKMS_FMTS: gpu_kms::KmsPlaneFmts = gpu_kms::KmsPlaneFmts { table: pk_fmt_table, format_mod_supported: Some(pk_fmt_ok) };
+
+/// A 2-plane YUV framebuffer. The core has checked formats, pitches and that both planes fit their
+/// buffer (`addfb2_multiplane`). Both planes must be in one buffer, as decoders lay them out.
+fn yuv_fb_create(req: &KmsFbReq, open_id: u32) -> Option<Result<u32, DriverError>> {
+    use crate::pi_kms::yuv;
+    let bad = Some(Err(DriverError::InvalidParameter));
+    if !crate::pi_kms::yuv_planes() { return bad; }
+    let layout = match req.modifier.unwrap_or(MOD_LINEAR) {
+        MOD_LINEAR => yuv::Layout::Linear,
+        m if fmt::broadcom_base(m) == fmt::MOD_SAND128 && fmt::sand_param(m) <= yuv::TILE_HEIGHT_MAX as u64 => yuv::Layout::Sand128 { param: fmt::sand_param(m) as u32 },
+        _ => return bad,
+    };
+    let bo = dri::video_scanout_ref(req.handle, open_id)?;
+    let second = dri::video_scanout_ref(req.handle1, open_id);
+    let same = second.as_ref().map_or(false, |s| s.obj == bo.obj);
+    if let Some(s) = second { dri::v3d_scanout_unref(s.obj); }
+    if !same {
+        dri::v3d_scanout_unref(bo.obj);
+        return bad;
+    }
+    let y = yuv::Fb {
+        fmt: if req.fourcc == fmt::P030 { yuv::Format::P030 } else { yuv::Format::Nv12 }, layout,
+        phys: [bo.phys + req.offset as u64, bo.phys + req.offset1 as u64], pitch: [req.pitch, req.pitch1], w: req.width, h: req.height,
+    };
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    FBS.lock().insert(token, Fb { obj: bo.obj, phys: y.phys[0], w: req.width, h: req.height, pitch: req.pitch, argb: false, yuv: Some(y),
+        clean: if bo.dumb { (bo.size - (req.offset as u64).min(bo.size)) as usize } else { 0 } });
+    Some(Ok(token))
+}
+
 fn fb_create(req: &KmsFbReq, open_id: u32) -> Option<Result<u32, DriverError>> {
+    if matches!(req.fourcc, fmt::NV12 | fmt::P030) { return yuv_fb_create(req, open_id); }
     let bo = dri::v3d_scanout_ref(req.handle, open_id)?;
     let mod_ok = req.modifier.map_or(true, |m| m == MOD_LINEAR || m == MOD_INVALID);
     if !mod_ok || !kms_v3d::fb_acceptable(req.fourcc, req.width, req.height, req.pitch, req.offset, bo.size) {
@@ -378,7 +446,7 @@ fn fb_create(req: &KmsFbReq, open_id: u32) -> Option<Result<u32, DriverError>> {
         return Some(Err(DriverError::InvalidParameter));
     }
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    FBS.lock().insert(token, Fb { obj: bo.obj, phys: bo.phys, w: req.width, h: req.height, pitch: req.pitch, argb: req.fourcc == kms_v3d::FOURCC_AR24 });
+    FBS.lock().insert(token, Fb { obj: bo.obj, phys: bo.phys, w: req.width, h: req.height, pitch: req.pitch, argb: req.fourcc == kms_v3d::FOURCC_AR24, yuv: None, clean: 0 });
     Some(Ok(token))
 }
 
@@ -390,7 +458,7 @@ fn fb_destroy(token: u32) {
 fn present(token: u32, src_x: u32, src_y: u32, _rects: Option<&[(i32, i32, i32, i32)]>) -> Result<(), DriverError> {
     let (obj, phys, w, h, pitch) = {
         let g = FBS.lock();
-        let fb = g.get(&token).ok_or(DriverError::NotFound)?;
+        let fb = rgb_fb(&g, token)?;
         (fb.obj, fb.phys, fb.w, fb.h, fb.pitch)
     };
     let sink = sink().ok_or(DriverError::NotFound)?;
@@ -454,6 +522,7 @@ pub fn register(cmdline: &str, serror_check: fn() -> Option<u64>) {
     if core::ptr::eq(s, &PIKMS) {
         gpu_kms::register_flip(&PIKMS_FLIP);
         if crate::pi_kms::overlay_count() != 0 { gpu_kms::register_overlay(&PIKMS_OVL); gpu_kms::set_zpos_mutable(0); }
+        if crate::pi_kms::yuv_planes() { gpu_kms::register_plane_fmts(&PIKMS_FMTS); }
         if crate::pi_kms::cursor_available() { gpu_kms::register_cursor(&PIKMS_CURSOR); }
         if crate::pi_kms::modeset_ready() {
             gpu_kms::register_modeset_a(&PIKMS_MODESET_A);

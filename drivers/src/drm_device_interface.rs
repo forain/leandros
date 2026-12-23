@@ -5587,7 +5587,13 @@ fn v3d_fence_done(fence: u64) -> bool {
 
 /// A v3d BO pinned for scanout by a KMS backend (`v3d_scanout`).
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]
-pub struct V3dScanoutBo { pub obj: u32, pub phys: u64, pub size: u64 }
+pub struct V3dScanoutBo {
+    pub obj: u32,
+    pub phys: u64,
+    pub size: u64,
+    /// Ordinary (cacheable) memory the CPU may have written, not a GPU buffer.
+    pub dumb: bool,
+}
 
 /// Take a framebuffer reference on the v3d BO `handle` names (None: not a v3d BO this open may
 /// reach). The reference keeps the pages alive past GEM_CLOSE until `v3d_scanout_unref`.
@@ -5596,21 +5602,29 @@ pub fn v3d_scanout_ref(handle: u32, open_id: u32) -> Option<V3dScanoutBo> {
     let b = blob_lookup(handle, open_id)?;
     if b.v3d_va == 0 || b.phys == 0 { return None; }
     let obj = fb_bo_ref(handle, open_id)?;
-    Some(V3dScanoutBo { obj, phys: b.phys as u64, size: b.size })
+    Some(V3dScanoutBo { obj, phys: b.phys as u64, size: b.size, dumb: false })
+}
+
+/// `v3d_scanout_ref`, or the same for a contiguous dumb object: the video decoder's CAPTURE buffers
+/// are such objects, and PRIME import gives the opener a handle on them.
+#[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]
+pub fn video_scanout_ref(handle: u32, open_id: u32) -> Option<V3dScanoutBo> {
+    if let Some(b) = v3d_scanout_ref(handle, open_id) { return Some(b); }
+    if blob_lookup(handle, open_id).is_some() { return None; }
+    let b = dumb_lookup(handle).filter(|b| !b.sg && b.phys != 0)?;
+    let obj = fb_bo_ref(handle, open_id)?;
+    // The handle may have been closed and reused between the lookup and the reference.
+    if obj != b.obj { fb_bo_unref(obj); return None; }
+    Some(V3dScanoutBo { obj, phys: b.phys as u64, size: 4096u64 << b.order, dumb: true })
 }
 
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]
 pub fn v3d_scanout_unref(obj: u32) { fb_bo_unref(obj); }
 
-/// One more reference on the v3d BO `obj` (from `V3dScanoutBo`), for a scanout engine that keeps
+/// One more reference on the BO `obj` (from `V3dScanoutBo`), for a scanout engine that keeps
 /// reading it after the framebuffer is gone. Released with `v3d_scanout_unref`. False: not a live BO.
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
-pub fn v3d_scanout_ref_obj(obj: u32) -> bool {
-    match BLOB_OBJS.lock().get_mut(&obj) {
-        Some(o) => { o.refs = o.refs.saturating_add(1); true }
-        None => false,
-    }
-}
+pub fn v3d_scanout_ref_obj(obj: u32) -> bool { bo_acquire_obj(obj) }
 
 /// Wait (task context, bounded) for the last job that named BO `obj`. False on timeout.
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]

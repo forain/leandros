@@ -343,7 +343,7 @@ fn teardown(why: &str) {
     for o in [b.cur_obj, b.pend_obj].into_iter().chain(ovs).filter(|&o| o != 0).chain(b.retire.iter().map(|x| x.0)) { dri::v3d_scanout_unref(o); }
     if let Some(s) = STATE.lock().as_mut() {
         s.upm.free(b.upm.0, b.upm.2);
-        for u in b.slots.upm.iter().flatten() { s.upm.free(u.0, u.2); }
+        for u in b.slots.blocks() { s.upm.free(u.0, u.2); }
         for u in b.upm_stale.iter() { s.upm.free(u.0, u.1); }
     }
     log(&format!("[pikms] crtcb: CRTC B off ({})\n", why));
@@ -575,12 +575,18 @@ struct Comp {
     cursor: Option<(usize, plane::Placed)>,
 }
 
+/// Hide slot `i`; its HVS memory is freed once the HVS has surely left it.
+fn hide_slot(b: &mut B, i: usize) {
+    let B { slots, upm_stale, frames, .. } = b;
+    slots.hide(i, &mut |base, h| upm_stale.push((base, h, *frames)));
+}
+
 /// Write a list showing `p` plus every visible plane; takes one BO reference per plane (and the primary).
 fn compose(b: &mut B, p: &Prim) -> Result<Comp, DriverError> {
     if p.obj != 0 && !dri::v3d_scanout_ref_obj(p.obj) { return Err(DriverError::NotFound); }
     let (cw, chh) = (b.mode.hdisplay, b.mode.vdisplay);
     let (vw, vh) = (p.w.min(cw), p.h.min(chh));
-    let req = plane::Req { fb: plane::Fb { phys: p.phys, pitch: p.pitch, w: p.w, h: p.h, argb: false }, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(vw), Fx16::px(vh)], x: 0, y: 0, w: vw, h: vh, alpha: 0xffff, blend: 2 };
+    let req = plane::Req { fb: plane::Fb { phys: p.phys, pitch: p.pitch, w: p.w, h: p.h, argb: false, yuv: None }, src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(vw), Fx16::px(vh)], x: 0, y: 0, w: vw, h: vh, alpha: 0xffff, blend: 2 };
     let placed = match plane::place(&req, cw, chh) {
         Ok(Some(pl)) => pl,
         _ => { if p.obj != 0 { dri::v3d_scanout_unref(p.obj); } return Err(DriverError::InvalidParameter); }
@@ -595,6 +601,7 @@ fn compose(b: &mut B, p: &Prim) -> Result<Comp, DriverError> {
     };
     let c = b.slots.compose(&prim_words, cw, chh, &mut s.upm, &mut |base, h| retired.push((base, h)),
         &mut |_, o| dri::v3d_scanout_ref_obj(o));
+    if c.no_mem { proc::set_err("crtcb: no HVS memory for a plane"); }
     b.upm_stale.extend(retired.into_iter().map(|(base, h)| (base, h, frames)));
     let head = s.alloc.alloc(c.len, |at, n| (0..n).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 }));
     drop(g);
@@ -683,10 +690,7 @@ pub fn overlay_set(idx: usize, plane_req: Option<(u32, plane::Req)>) -> Result<(
         Some((obj, r)) => { b.slots.req[idx] = Some(r); b.slots.obj[idx] = obj; }
         None => {
             if b.slots.req[idx].is_none() { return Ok(()); }
-            let frames = b.frames;
-            let mut gone = None;
-            b.slots.hide(idx, &mut |base, h| gone = Some((base, h, frames)));
-            b.upm_stale.extend(gone);
+            hide_slot(b, idx);
         }
     }
     OVL_SETS.fetch_add(1, Ordering::Relaxed);
@@ -717,7 +721,7 @@ pub fn cursor_set(src_phys: u64, pitch: u32, size: u32, x: i32, y: i32) -> bool 
     let mut g = BS.lock();
     let Some(b) = g.as_mut() else { return false };
     b.slots.req[plane::CURSOR] = Some(plane::Req {
-        fb: plane::Fb { phys: dst_phys, pitch: size * 4, w: size, h: size, argb: true },
+        fb: plane::Fb { phys: dst_phys, pitch: size * 4, w: size, h: size, argb: true, yuv: None },
         src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(size), Fx16::px(size)], x, y, w: size, h: size, alpha: 0xffff, blend: 0,
     });
     b.slots.obj[plane::CURSOR] = 0;
@@ -763,10 +767,7 @@ pub fn cursor_hide() {
     let mut g = BS.lock();
     let Some(b) = g.as_mut() else { return };
     if b.slots.req[plane::CURSOR].is_none() { return; }
-    let frames = b.frames;
-    let mut gone = None;
-    b.slots.hide(plane::CURSOR, &mut |base, h| gone = Some((base, h, frames)));
-    b.upm_stale.extend(gone);
+    hide_slot(b, plane::CURSOR);
     let _ = rebuild(&mut g);
     drop(g);
     after_rebuild();

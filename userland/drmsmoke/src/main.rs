@@ -1178,7 +1178,7 @@ unsafe fn fmts_cases(fd: c_int) -> i32 {
     const XR24: u32 = 0x3432_5258;
     const AR24: u32 = 0x3432_5241;
     const FB_MODIFIERS: u32 = 2;
-    const SAND128: u64 = (7u64 << 56) | (3 << 12);
+    const SAND128: u64 = (7u64 << 56) | 4;
     let mut failures = 0i32;
 
     let mut prim = [0u32; 16];

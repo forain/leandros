@@ -44,7 +44,7 @@ pub fn run(delay_s: u64) {
     let Some(cup) = contiguous(4, 64 * 64 * 4) else { log("[pikms] planetest FAIL no memory\n"); return };
     fill_argb(cup, 64, 64, |x, y| if x + y < 64 && x < 40 { if x < 3 || y < 3 || x + y > 61 { 0xff00_0000 } else { 0xffff_ffff } } else { 0 });
     let req = plane::Req {
-        fb: plane::Fb { phys: ovp, pitch: ow * 4, w: ow, h: oh, argb: true },
+        fb: plane::Fb { phys: ovp, pitch: ow * 4, w: ow, h: oh, argb: true, yuv: None },
         src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(ow), Fx16::px(oh)], x: 100, y: 100, w: ow, h: oh, alpha: 0xffff, blend: 0,
     };
     let chk = overlay_check(0, &req);

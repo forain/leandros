@@ -71,6 +71,14 @@ fn p030_min_pitch() {
 fn sand128_pitch_is_column_height() {
     assert!(is_broadcom_sand(MOD_SAND128));
     assert!(is_broadcom_sand(mod_sand128(1632)));
+    // The numbers of Linux drm_fourcc.h: DRM_FORMAT_MOD_BROADCOM_SAND128 and _COL_HEIGHT(1632).
+    assert_eq!(MOD_SAND128, 0x0700_0000_0000_0004);
+    assert_eq!(mod_sand128(1632), 0x0700_0000_0006_6004);
+    assert_eq!(sand_param(mod_sand128(1632)), 1632);
+    assert_eq!(broadcom_base(mod_sand128(1632)), MOD_SAND128);
+    // SAND32/64/256, and the neighbours that are not SAND (VC4_T_TILED = 1, UIF = 6).
+    assert_eq!([2u64, 3, 5].map(|c| sand_col_width((7 << 56) | c)), [Some(32), Some(64), Some(256)]);
+    assert!(!is_broadcom_sand((7 << 56) | 1) && !is_broadcom_sand((7 << 56) | 6));
     assert!(!is_broadcom_sand(MOD_LINEAR));
     assert!(!is_broadcom_sand(MOD_INVALID));
     let mut r = nv12(1920, 1080);
@@ -271,4 +279,19 @@ fn size_sand_p030() {
     let info = format_info(P030).unwrap();
     assert_eq!(plane_min_bo_size(info, &r, 0), 32 * 128 + 16 * 128);
     assert_eq!(plane_min_bo_size(info, &r, 1), 32 * 128 + 8 * 128);
+}
+
+#[test]
+fn size_sand_huge_column_height_does_not_wrap() {
+    let mut r = nv12_sand_huge();
+    let info = framebuffer_check(&r, 16384, 16384).unwrap();
+    assert_eq!(fb_size_check(info, &r, &[u32::MAX as u64; 4]), Err(FbErr::Inval));
+    r.modifier = [mod_sand128(64), mod_sand128(64), 0, 0];
+    assert!(fb_size_check(info, &r, &[u32::MAX as u64; 4]).is_ok());
+}
+
+fn nv12_sand_huge() -> Fb2 {
+    let m = mod_sand128(u64::MAX);
+    Fb2 { width: 16384, height: 64, pixel_format: NV12, flags: FB_MODIFIERS,
+          handles: [1, 1, 0, 0], pitches: [64, 64, 0, 0], offsets: [0, 0, 0, 0], modifier: [m, m, 0, 0] }
 }

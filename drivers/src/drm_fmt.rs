@@ -35,26 +35,36 @@ pub const YV12: u32 = fourcc(b'Y', b'V', b'1', b'2');
 pub const MOD_LINEAR: u64 = 0;
 pub const MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 const MOD_VENDOR_BROADCOM: u64 = 0x07;
-const SAND_VAL_MASK: u64 = 0x00ff_ffff_ffff_f000;
+/// `fourcc_mod_broadcom_code(val, params)` (Linux `drm_fourcc.h`): the layout code sits in bits 0..8,
+/// its 48-bit parameter (the column height of a SAND layout) in bits 8..56.
+const BROADCOM_CODE_MASK: u64 = 0xff;
+const BROADCOM_PARAM_SHIFT: u32 = 8;
+const BROADCOM_PARAM_MASK: u64 = 0xffff_ffff_ffff;
 
-/// `DRM_FORMAT_MOD_BROADCOM_SAND128` with column height `param`.
-pub const fn mod_sand128(param: u64) -> u64 { (MOD_VENDOR_BROADCOM << 56) | (3 << 12) | (param & 0xfff) }
+/// `DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(param)`.
+pub const fn mod_sand128(param: u64) -> u64 {
+    (MOD_VENDOR_BROADCOM << 56) | ((param & BROADCOM_PARAM_MASK) << BROADCOM_PARAM_SHIFT) | 4
+}
+/// `DRM_FORMAT_MOD_BROADCOM_SAND128`: no column height in the modifier (the pitch carries it).
 pub const MOD_SAND128: u64 = mod_sand128(0);
 
 /// SAND32/64/128/256 (Broadcom, any parameter): the pitch of such a plane is
 /// the column height, not a row length, so the generic minimum-pitch rule does
 /// not apply (Linux vc4 patches the command before the core check for this).
 pub fn is_broadcom_sand(m: u64) -> bool {
-    (m >> 56) == MOD_VENDOR_BROADCOM && matches!((m & SAND_VAL_MASK) >> 12, 1..=4)
+    (m >> 56) == MOD_VENDOR_BROADCOM && matches!(m & BROADCOM_CODE_MASK, 2..=5)
 }
 
-/// Column width in bytes of a Broadcom SAND modifier (SAND32/64/128/256 = 1..=4).
+/// Column width in bytes of a Broadcom SAND modifier (codes 2..=5 = SAND32/64/128/256).
 pub fn sand_col_width(m: u64) -> Option<u64> {
-    if is_broadcom_sand(m) { Some(16u64 << ((m & SAND_VAL_MASK) >> 12)) } else { None }
+    if is_broadcom_sand(m) { Some(8u64 << (m & BROADCOM_CODE_MASK)) } else { None }
 }
 
 /// The column height parameter (lines) of a SAND modifier.
-pub fn sand_param(m: u64) -> u64 { m & 0xfff }
+pub fn sand_param(m: u64) -> u64 { (m >> BROADCOM_PARAM_SHIFT) & BROADCOM_PARAM_MASK }
+
+/// `fourcc_mod_broadcom_mod`: the modifier without its parameter.
+pub fn broadcom_base(m: u64) -> u64 { m & !(BROADCOM_PARAM_MASK << BROADCOM_PARAM_SHIFT) }
 
 pub const FB_INTERLACED: u32 = 1 << 0;
 pub const FB_MODIFIERS: u32 = 1 << 1;
@@ -146,7 +156,8 @@ pub fn plane_min_bo_size(info: &FormatInfo, r: &Fb2, plane: usize) -> u64 {
             let param = sand_param(r.modifier[plane]);
             let lines = if param != 0 { param } else { r.pitches[plane] as u64 };
             let rows = info.plane_height(r.height, plane) as u64;
-            return r.offsets[plane] as u64 + ncols.saturating_sub(1) * lines * cw + rows * cw;
+            // The column height is a 48-bit field of the caller's modifier: saturate, never wrap.
+            return (ncols.saturating_sub(1) * cw).saturating_mul(lines).saturating_add(r.offsets[plane] as u64 + rows * cw);
         }
     }
     info.plane_min_size(plane, r.width, r.height, r.pitches[plane], r.offsets[plane])

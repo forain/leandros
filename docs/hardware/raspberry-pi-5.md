@@ -494,7 +494,7 @@ What `pi.kms=2` provides:
   and sends the `change card0 drm` uevent so `cosmic-comp` rescans. `pi.kms.hpd=off` disables the thread, `pi.kms.hpdirq=0` keeps the pure poll.
 - **Planes.** CRTC A gets two overlay planes (zpos 1 and 2) and a cursor plane on top (up to 256x256 ARGB) after the primary in the same list; a cursor move rewrites
   only `POS0` of the live list, a geometry change builds a new one. The overlay zpos of CRTC A can be changed (stacking order in the list, cursor fixed on top;
-  DRM `zpos` writable only where a backend opts in). Unity-scale linear XRGB/ARGB8888 only. Knobs `pi.kms.cursor=0` and `pi.kms.overlays=0`.
+  DRM `zpos` writable only where a backend opts in). Unity-scale linear XRGB/ARGB8888 only. Knobs `pi.kms.cursor=0` and `pi.kms.overlays=0`; `pi.kms.yuv=1` adds NV12/P030 video buffers to the overlays (off by default, untested on hardware).
 - **HDMI1 as a second output (CRTC B).** `HDMI-A-2` on HVS channel 1 and PV1 (vblank SPI 110) with its own two overlays and cursor, `possible_crtcs` bit 1. HDMI0 and HDMI1 share
   the HSM and BVB firmware clocks, which are never retuned under a live HDMI0, so CRTC B runs only a mode of its sink whose pixel clock is the one HDMI0 runs now; every
   other mode is refused by the atomic check and not offered (at most four are listed). `pi.kms.crtcb=0` (or `pi.kms.hpd=off`) disables it.
