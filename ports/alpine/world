@@ -80,3 +80,9 @@ runit
 cosmic-leandros
 # Desktop portal frontend with the Camera/PipeWire loop-leave fix; provides Alpine's xdg-desktop-portal at the same version.
 xdg-desktop-portal-leandros
+
+# USB sticks and camera cards in the desktop: eudev's udevd (service udevd) names them, udisks2 mounts them, gvfs shows them to
+# cosmic-files. eudev-libs is not here: libudev.so.1 is the LeandrOS shim, the real one goes to /usr/lib/eudev (private.list).
+eudev
+udisks2
+gvfs

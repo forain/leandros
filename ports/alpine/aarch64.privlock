@@ -1,0 +1,3 @@
+# release edge
+# packages of private.list; scripts/alpine-lock.py private
+pkg eudev-libs 3.2.15-r1 main Q12iYDg39j+5NKTEidFColruUoPFY= cfca2e7fb0ff274fa68b16e86999c33577c0d4ec41bae52848bb6069d0978293 -

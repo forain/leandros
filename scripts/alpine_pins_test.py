@@ -852,6 +852,20 @@ class Follow(Base):
         self.follow()
         self.assertEqual(self.generated, ["aarch64", "aarch64"])
 
+    def test_private_packages_follow_alpine(self):
+        """private.list: pinned, served and moved like every other lock, but not part of the image's package list."""
+        self.write("private.list", "gen usr/lib/x.so.1 /usr/lib/gen/x.so.1\n")
+        self.lock(self.LOCK)
+        self.alpine(self.BASE + [entry("gen", "1.0")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.follow()
+        self.assertEqual({n: p["ver"] for n, p in lk.read_privlock("aarch64").items()}, {"gen": "1.0"})
+        self.assertNotIn("gen", self.names())
+        self.assertIn("x86_64.privlock", [x for p in pins.all_pins() if p["name"] == "gen" for x in p["locks"]])
+        self.alpine(self.BASE + [entry("gen", "1.1")])
+        self.assertEqual(self.ensure()[0], 0)
+        self.assertEqual(lk.read_privlock("x86_64")["gen"]["ver"], "1.1")
+
     def test_generator_tools_follow_alpine(self):
         """A new version of a tool moves the genlock and makes the tar again, though no package of the image changed."""
         self.write("genworld", "gen\n")
