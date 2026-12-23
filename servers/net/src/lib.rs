@@ -1286,6 +1286,14 @@ impl SockTables {
         self.slots.iter_mut().map(deref as fn(&mut TableBox) -> &mut ProcSockTable)
     }
 
+    /// The table of `pid`'s process, and its index. The key is looked up once,
+    /// not for each table on the way.
+    fn of(&self, pid: u32) -> Option<&ProcSockTable> { self.pos_of(pid).map(|i| &self[i]) }
+    fn pos_of(&self, pid: u32) -> Option<usize> {
+        let key = tk(pid);
+        self.slots.iter().position(|t| t.in_use && t.pid == key)
+    }
+
     /// A free table, allocating one if every allocated table is live.
     fn claim(&mut self) -> Option<usize> {
         if let Some(pos) = self.iter().position(|t| !t.in_use) { return Some(pos); }
@@ -1653,11 +1661,11 @@ pub fn sock_cloexec(key: u32, fd: usize) -> bool {
 }
 
 fn find_tbl<'a>(pid: u32, tbls: &'a mut SockTables) -> Option<&'a mut ProcSockTable> {
-    tbls.iter_mut().find(|t| t.in_use && t.pid == tk(pid))
+    find_tbl_key(tk(pid), tbls)
 }
 
 fn get_or_create<'a>(pid: u32, tbls: &'a mut SockTables) -> Option<&'a mut ProcSockTable> {
-    if let Some(pos) = tbls.iter().position(|t| t.in_use && t.pid == tk(pid)) {
+    if let Some(pos) = tbls.pos_of(pid) {
         return Some(&mut tbls[pos]);
     }
     if let Some(pos) = tbls.claim() {
@@ -1736,7 +1744,7 @@ fn close_held(t: usize) {
 pub fn open_fds(pid: u32) -> alloc::vec::Vec<usize> {
     let pid = sched::tgid_of(pid);
     let tbls = SOCK_TABLES.read();
-    match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
+    match tbls.of(pid) {
         Some(t) => t.socks.iter().enumerate().filter(|(_, e)| e.is_open()).map(|(i, _)| i + SOCK_FD_BASE).collect(),
         None => alloc::vec::Vec::new(),
     }
@@ -1748,7 +1756,7 @@ pub fn fd_ofd(pid: u32, fd: usize) -> Option<u32> {
     let pid = sched::tgid_of(pid);
     let slot = fd_to_slot(fd)?;
     let tbls = SOCK_TABLES.read();
-    let t = tbls.iter().find(|t| t.in_use && t.pid == tk(pid))?;
+    let t = tbls.of(pid)?;
     if slot < t.socks.len() && t.socks[slot].in_use { Some(t.socks[slot].ofd) } else { None }
 }
 
@@ -1778,14 +1786,14 @@ pub fn ofd_holder(pid: u32, id: u32) -> Option<(u32, usize)> {
     let tbls = SOCK_TABLES.read();
     let find = |t: &ProcSockTable| t.socks.iter().position(|e| e.is_open() && e.ofd == id)
         .map(|s| (t.pid, s + SOCK_FD_BASE));
-    if let Some(r) = tbls.iter().find(|t| t.in_use && t.pid == tk(pid)).and_then(find) { return Some(r); }
+    if let Some(r) = tbls.of(pid).and_then(find) { return Some(r); }
     tbls.iter().filter(|t| t.in_use && t.pid != tk(pid)).find_map(find)
 }
 
 /// Network namespace captured when the socket at `slot` was created. Takes the
 /// table read lock: never call it with SOCK_TABLES held.
 fn sock_netns(pid: u32, slot: usize) -> u16 {
-    SOCK_TABLES.read().iter().find(|t| t.in_use && t.pid == tk(pid))
+    SOCK_TABLES.read().of(pid)
         .and_then(|t| t.socks.get(slot)).filter(|e| e.in_use)
         .map(|e| e.netns()).unwrap_or_else(|| sched::ns::netns_of(pid))
 }
@@ -1867,7 +1875,7 @@ fn inet_shareable(e: &SockEntry) -> bool {
 /// them, with SOCK_TABLES held (it is the `tbls` passed) and no stack lock.
 /// An unshared socket costs one leaf-lock probe.
 fn share_state(tbls: &mut SockTables, pid: u32, slot: usize) {
-    let Some(src) = tbls.iter().find(|t| t.in_use && t.pid == tk(pid))
+    let Some(src) = tbls.of(pid)
         .and_then(|t| t.socks.get(slot).cloned()) else { return };
     // Only inet states (and an AF_INET socket not bound yet, for
     // SO_REUSEADDR): an AF_UNIX object (a bound address, a connection end) is
@@ -2477,7 +2485,7 @@ fn wake_tag_of(e: &SockEntry) -> Option<sched::PollTag> {
 fn inet_sock_info(pid: u32, fd: usize) -> Option<(SockState, u8, u16)> {
     let slot = fd_to_slot(fd)?;
     let tbls = SOCK_TABLES.read();
-    let tbl = tbls.iter().find(|t| t.in_use && t.pid == tk(pid))?;
+    let tbl = tbls.of(pid)?;
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return None; }
     Some((tbl.socks[slot].state, tbl.socks[slot].sock_type, tbl.socks[slot].bound_port))
 }
@@ -2614,7 +2622,7 @@ fn xfer_export(pid: u32, fd: usize) -> Option<XferFd> {
     // concurrent close could be the last one, and a reference taken after that
     // lands on whatever took the connection's or the address's slot.
     let tbls = SOCK_TABLES.read();
-    let tbl = tbls.iter().find(|t| t.in_use && t.pid == tk(pid))?;
+    let tbl = tbls.of(pid)?;
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return None; }
     let mut entry = tbl.socks[slot].clone();
     // Another thread may have closed the descriptor since it was looked up; the
@@ -5177,7 +5185,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Optio
             let mut tbls = SOCK_TABLES.lock();
             // The entry (and its SO_REUSEADDR) is read through a shared
             // borrow, before the mutable one below.
-            let me = match tbls.iter().find(|t| t.in_use && t.pid == tk(pid))
+            let me = match tbls.of(pid)
                 .and_then(|t| t.socks.get(slot).cloned()).filter(|e| e.in_use)
             {
                 Some(e) => e,
@@ -5478,7 +5486,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
 
     let (state, _bound_port, sock_type, listen_ofd, lnetns) = {
         let tbls = SOCK_TABLES.read();
-        let tbl = match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
+        let tbl = match tbls.of(pid) {
             Some(t) => t, None => return err_reply(-9),
         };
         if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
@@ -6089,7 +6097,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
         // same socket set: an established flow stays on its interface.
         let (bound_addr, dgram_ofd) = {
             let tbls = SOCK_TABLES.read();
-            let e = tbls.iter().find(|t| t.in_use && t.pid == tk(pid))
+            let e = tbls.of(pid)
                 .and_then(|t| t.socks.get(slot).filter(|e| e.in_use).cloned());
             (e.clone().and_then(|e| match e.state {
                 SockState::InetBound { local_endpoint, .. } => Some(local_endpoint.addr),
@@ -6480,7 +6488,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
     // Shared: a send only reads the table (lane ipcfast: the write lock here
     // serialized every send in the system and stalled all readers).
     let tbls = SOCK_TABLES.read();
-    let tbl = match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
+    let tbl = match tbls.of(pid) {
         Some(t) => t, None => return err_reply(-9),
     };
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
@@ -7210,7 +7218,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
     }
     let slot = match fd_to_slot(fd) { Some(s) => s, None => return err_reply(-9) };
     let tbls = SOCK_TABLES.read();
-    let tbl = match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
+    let tbl = match tbls.of(pid) {
         Some(t) => t, None => return err_reply(-9),
     };
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
@@ -7446,7 +7454,7 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
 fn unix_dgram_connected(pid: u32, fd: usize) -> bool {
     let Some(slot) = fd_to_slot(fd) else { return false };
     let tbls = SOCK_TABLES.read();
-    tbls.iter().find(|t| t.in_use && t.pid == tk(pid)).map_or(false, |t| {
+    tbls.of(pid).map_or(false, |t| {
         slot < t.socks.len() && t.socks[slot].in_use
             && t.socks[slot].sock_type != SOCK_STREAM as u8
             && matches!(t.socks[slot].state, SockState::UnixConnected { .. })
@@ -7464,7 +7472,7 @@ fn unix_conn_end(pid: u32, fd: usize) -> Option<(usize, bool)> {
 fn unix_stream_end(pid: u32, fd: usize) -> Option<(usize, bool)> {
     let slot = fd_to_slot(fd)?;
     let tbls = SOCK_TABLES.read();
-    let tbl = tbls.iter().find(|t| t.in_use && t.pid == tk(pid))?;
+    let tbl = tbls.of(pid)?;
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return None; }
     if tbl.socks[slot].sock_type != SOCK_STREAM as u8 { return None; }
     match tbl.socks[slot].state {
@@ -8091,7 +8099,7 @@ fn udp_dgram_limit(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize) -> usiz
     let (dom, peer) = {
         let slot = match fd_to_slot(fd) { Some(s) => s, None => return UDP_MAX_PAYLOAD };
         let tbls = SOCK_TABLES.read();
-        match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
+        match tbls.of(pid) {
             Some(t) if slot < t.socks.len() && t.socks[slot].in_use => (t.socks[slot].domain as usize, match t.socks[slot].state {
                 SockState::InetConnected { remote_endpoint, .. } => remote_endpoint,
                 _ => None,
@@ -8120,7 +8128,7 @@ const MSG_TRUNC: i32 = 0x20;
 fn inet_dgram(pid: u32, fd: usize) -> bool {
     let slot = match fd_to_slot(fd) { Some(s) => s, None => return false };
     let tbls = SOCK_TABLES.read();
-    match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
+    match tbls.of(pid) {
         Some(t) if slot < t.socks.len() && t.socks[slot].in_use =>
             matches!(t.socks[slot].state, SockState::IcmpUnbound | SockState::IcmpBound { .. })
                 || (is_inet(t.socks[slot].domain) && t.socks[slot].sock_type == SOCK_DGRAM as u8),
@@ -8781,7 +8789,7 @@ fn handle_shutdown(pid: u32, fd: usize, how: usize) -> Message {
     // stack lock is taken (K2 lock order), exactly as handle_recv does.
     let (state, sock_type, ofd) = {
         let tbls = SOCK_TABLES.read();
-        let tbl = match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
+        let tbl = match tbls.of(pid) {
             Some(t) => t, None => return err_reply(-9),
         };
         if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
@@ -9026,7 +9034,7 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         let Some(v) = val else { return err_reply(if optlen < 4 { -22 } else { -14 }) };
         let slot = match fd_to_slot(fd) { Some(s) => s, None => return err_reply(-9) };
         let tbls = SOCK_TABLES.read();
-        let Some(e) = tbls.iter().find(|t| t.in_use && t.pid == tk(pid))
+        let Some(e) = tbls.of(pid)
             .and_then(|t| t.socks.get(slot).cloned()).filter(|e| e.in_use) else { return err_reply(-9) };
         drop(tbls);
         let mut o = sock_opts(e.ofd);
@@ -9169,7 +9177,7 @@ pub fn sock_timeo(pid: u32, fd: usize, send: bool) -> u64 {
 fn sock_entry(pid: u32, fd: usize) -> Option<SockEntry> {
     let slot = fd_to_slot(fd)?;
     let tbls = SOCK_TABLES.read();
-    tbls.iter().find(|t| t.in_use && t.pid == tk(pid))
+    tbls.of(pid)
         .and_then(|t| t.socks.get(slot).cloned()).filter(|e| e.in_use)
 }
 
@@ -9649,7 +9657,7 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         const SO_REUSEADDR: usize = 2;
         let entry = fd_to_slot(fd).and_then(|slot| {
             let tbls = SOCK_TABLES.read();
-            let t = tbls.iter().find(|t| t.in_use && t.pid == tk(pid))?;
+            let t = tbls.of(pid)?;
             if slot < t.socks.len() && t.socks[slot].in_use { Some(t.socks[slot].clone()) } else { None }
         });
         let Some(e) = entry else { return err_reply(-9) };
@@ -9896,7 +9904,7 @@ fn handle_fork_dup(parent: u32, child: u32) -> Message {
     // Work by table index, copying one SockEntry at a time. Snapshotting the
     // whole `socks` array (as `let x = t.socks`) would put a ~24 KB copy
     // (MAX_SOCKS * SockEntry) on the kernel stack at every fork.
-    match tbls.iter().find(|t| t.in_use && t.pid == tk(parent)) {
+    match tbls.of(parent) {
         None => return ok_reply(), // parent has no sockets — nothing to do
         // A table whose sockets are all closed: nothing to inherit, so do not
         // claim (and possibly heap-allocate, 32 KiB) a table for the child.
@@ -9908,8 +9916,8 @@ fn handle_fork_dup(parent: u32, child: u32) -> Message {
     if get_or_create(child, &mut *tbls).is_none() {
         return err_reply(-12);
     }
-    let parent_pos = tbls.iter().position(|t| t.in_use && t.pid == tk(parent)).unwrap();
-    let child_pos  = tbls.iter().position(|t| t.in_use && t.pid == tk(child)).unwrap();
+    let parent_pos = tbls.pos_of(parent).unwrap();
+    let child_pos  = tbls.pos_of(child).unwrap();
 
     // TEMPORARY: (slot, conn_idx) of each inherited pending connector, printed
     // after both locks are released. `Vec::new` does not allocate, and nothing
@@ -9991,7 +9999,7 @@ fn handle_exec_cloexec(pid: u32) -> Message {
     loop {
         let is_cloexec = {
             let tbls = SOCK_TABLES.read();
-            match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
+            match tbls.of(pid) {
                 Some(t) if slot < t.socks.len() => t.socks[slot].in_use && t.socks[slot].cloexec,
                 _ => return ok_reply(),
             }
@@ -10030,7 +10038,7 @@ fn handle_setfl(pid: u32, sockfd: usize, flags: u32) -> Message {
 fn handle_queue_len(pid: u32, sockfd: usize, outq: bool) -> Message {
     let slot = match fd_to_slot(sockfd) { Some(s) => s, None => return err_reply(-9) };
     let tbls = SOCK_TABLES.read();
-    let tbl = match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) { Some(t) => t, None => return err_reply(-9) };
+    let tbl = match tbls.of(pid) { Some(t) => t, None => return err_reply(-9) };
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
     let state = tbl.socks[slot].state;
     let sock_type = tbl.socks[slot].sock_type;
@@ -10091,7 +10099,7 @@ fn handle_queue_len(pid: u32, sockfd: usize, outq: bool) -> Message {
 fn handle_getfl(pid: u32, sockfd: usize) -> Message {
     let slot = match fd_to_slot(sockfd) { Some(s) => s, None => return err_reply(-9) };
     let tbls = SOCK_TABLES.read();
-    let tbl = match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) { Some(t) => t, None => return err_reply(-9) };
+    let tbl = match tbls.of(pid) { Some(t) => t, None => return err_reply(-9) };
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
     val_reply(if tbl.socks[slot].nonblock { 0x800 } else { 0 })
 }
@@ -10117,7 +10125,7 @@ fn handle_getfd(pid: u32, sockfd: usize) -> Message {
     let slot = match fd_to_slot(sockfd) { Some(s) => s, None => return err_reply(-9) };
     let cloexec = {
         let tbls = SOCK_TABLES.read();
-        match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
+        match tbls.of(pid) {
             Some(t) if slot < t.socks.len() && t.socks[slot].in_use => Some(t.socks[slot].cloexec),
             _ => None,
         }
@@ -10190,7 +10198,7 @@ pub fn sock_is_hidden(pid: u32, fd: usize) -> bool {
     let pid = sched::tgid_of(pid);
     let Some(slot) = fd_to_slot(fd) else { return false };
     let tbls = SOCK_TABLES.read();
-    tbls.iter().find(|t| t.in_use && t.pid == tk(pid))
+    tbls.of(pid)
         .map_or(false, |t| slot < t.socks.len() && t.socks[slot].in_use && t.is_hidden(slot))
 }
 
@@ -10200,7 +10208,7 @@ pub fn sock_is_hidden(pid: u32, fd: usize) -> bool {
 pub fn open_sock_fds(pid: u32) -> alloc::vec::Vec<usize> {
     let pid = sched::tgid_of(pid);
     let tbls = SOCK_TABLES.read();
-    match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
+    match tbls.of(pid) {
         Some(t) => t.socks.iter().enumerate().filter(|(_, e)| e.is_open()).map(|(i, _)| SOCK_FD_BASE + i).collect(),
         None => alloc::vec::Vec::new(),
     }
@@ -10212,7 +10220,7 @@ pub fn sock_is_dgram(pid: u32, fd: usize) -> bool {
     let pid = sched::tgid_of(pid);
     let Some(slot) = fd_to_slot(fd) else { return false };
     let tbls = SOCK_TABLES.read();
-    tbls.iter().find(|t| t.in_use && t.pid == tk(pid))
+    tbls.of(pid)
         .map_or(false, |t| slot < t.socks.len() && t.socks[slot].in_use
             && matches!(t.socks[slot].sock_type & 0xf, x if x == SOCK_DGRAM as u8 || x == 3))
 }
@@ -10221,7 +10229,7 @@ pub fn sock_is_open(pid: u32, fd: usize) -> bool {
     let pid = sched::tgid_of(pid);
     let Some(slot) = fd_to_slot(fd) else { return false };
     let tbls = SOCK_TABLES.read();
-    tbls.iter().find(|t| t.in_use && t.pid == tk(pid))
+    tbls.of(pid)
         .map_or(false, |t| slot < t.socks.len() && t.socks[slot].is_open())
 }
 
@@ -10434,7 +10442,7 @@ fn unix_end_keys(conn_idx: usize, is_a: bool, requested: u32) -> sched::PollTag 
 fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
     let slot = match fd_to_slot(fd) { Some(s) => s, None => return err_reply(-9) };
     let tbls = SOCK_TABLES.read();
-    let tbl = match tbls.iter().find(|t| t.in_use && t.pid == tk(pid)) {
+    let tbl = match tbls.of(pid) {
         Some(t) => t, None => return err_reply(-9),
     };
     if slot >= tbl.socks.len() || !tbl.socks[slot].is_open() { return err_reply(-9); }
