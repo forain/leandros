@@ -14033,6 +14033,8 @@ fn handle_close_all(pid: u32) -> Message {
 // 64 -> grown on demand up to this ceiling (lane fdmax): a database or a build
 // holding one lock per open file hit ENOLCK at 64 locks system-wide.
 const MAX_LOCKS: usize = 1 << 16;
+/// One user holds a quarter of the records; the last eighth is for privileged tasks.
+const LOCK_LIMITS: sched::share::Limits = sched::share::Limits { max: MAX_LOCKS, reserve: MAX_LOCKS / 8, share: MAX_LOCKS / 4 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LockKey { Tmp(usize), Mount(u32, u32), Ino(u32, u64) }
@@ -14049,11 +14051,13 @@ struct LockRecord {
     end:       u64, // exclusive upper bound; u64::MAX == to EOF
     exclusive: bool,
     in_use:    bool,
+    /// The user the record counts for.
+    payer:     u32,
 }
 
 impl LockRecord {
     const fn empty() -> Self {
-        Self { key: LockKey::Tmp(0), slot: LockKey::Tmp(0), pid: 0, ofd: 0, start: 0, end: 0, exclusive: false, in_use: false }
+        Self { key: LockKey::Tmp(0), slot: LockKey::Tmp(0), pid: 0, ofd: 0, start: 0, end: 0, exclusive: false, in_use: false, payer: 0 }
     }
 }
 
@@ -14061,10 +14065,16 @@ static LOCKS: Mutex<alloc::vec::Vec<LockRecord>> = Mutex::new(alloc::vec::Vec::n
 /// Records in use in `LOCKS` (bumped under the lock): close skips the table scan (and its global lock) while no lock exists.
 static LOCKS_LIVE: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
-/// Store `rec` in a free record, growing the table if none is free. False:
+/// Store `rec` for `payer` in a free record, growing the table if none is free. False:
 /// ENOLCK.
-fn lock_insert(locks: &mut alloc::vec::Vec<LockRecord>, rec: LockRecord) -> bool {
-    if let Some(slot) = locks.iter_mut().find(|l| !l.in_use) { *slot = rec; LOCKS_LIVE.fetch_add(1, atomic::Ordering::Release); return true; }
+fn lock_insert(locks: &mut alloc::vec::Vec<LockRecord>, payer: sched::share::Payer, mut rec: LockRecord) -> bool {
+    let (mut free, mut mine) = (None, 0);
+    for (i, l) in locks.iter().enumerate() {
+        if !l.in_use { if free.is_none() { free = Some(i); } } else if l.payer == payer.uid { mine += 1; }
+    }
+    if LOCK_LIMITS.check(payer, mine, LOCKS_LIVE.load(atomic::Ordering::Relaxed)).is_err() { return false; }
+    rec.payer = payer.uid;
+    if let Some(i) = free { locks[i] = rec; LOCKS_LIVE.fetch_add(1, atomic::Ordering::Release); return true; }
     if locks.len() >= MAX_LOCKS || locks.try_reserve(1).is_err() { return false; }
     locks.push(rec);
     LOCKS_LIVE.fetch_add(1, atomic::Ordering::Release);
@@ -14381,6 +14391,7 @@ fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize
 
     // F_SETLK / F_SETLKW
     let exclusive = l_type == F_WRLCK;
+    let payer = sched::cred::payer();
     let try_grant = || -> Option<Message> {
         let mut locks = LOCKS.lock();
         if find_conflict(&*locks, key, pid, own_ofd, start, end, exclusive).is_some() { return None; }
@@ -14389,7 +14400,7 @@ fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize
         // bytes or downgrade exclusive to shared, so it wakes like a release.
         let cleared = locks_clear(&mut locks, key, pid, own_ofd,
                                   |l| ranges_overlap(l.start, l.end, start, end));
-        let ok = lock_insert(&mut locks, LockRecord { key, slot, pid, ofd: own_ofd, start, end, exclusive, in_use: true });
+        let ok = lock_insert(&mut locks, payer, LockRecord { key, slot, pid, ofd: own_ofd, start, end, exclusive, in_use: true, payer: 0 });
         drop(locks);
         if cleared { locks_released(key); }
         Some(if ok { ok_reply() } else { err_reply(-37) }) // ENOLCK
@@ -14422,12 +14433,13 @@ fn handle_flock(pid: u32, fd: usize, op: u32) -> Message {
     if !exclusive && op & LOCK_SH == 0 { return err_reply(-22); } // EINVAL
     let nonblock = op & LOCK_NB != 0;
 
+    let payer = sched::cred::payer();
     let try_grant = || -> Option<Message> {
         let mut locks = LOCKS.lock();
         if find_conflict(&*locks, key, pid, 0, 0, u64::MAX, exclusive).is_some() { return None; }
         // A conversion replaces the holder's own lock (EX -> SH releases).
         let cleared = locks_clear(&mut locks, key, pid, 0, |_| true);
-        let ok = lock_insert(&mut locks, LockRecord { key, slot, pid, ofd: 0, start: 0, end: u64::MAX, exclusive, in_use: true });
+        let ok = lock_insert(&mut locks, payer, LockRecord { key, slot, pid, ofd: 0, start: 0, end: u64::MAX, exclusive, in_use: true, payer: 0 });
         drop(locks);
         if cleared { locks_released(key); }
         Some(if ok { ok_reply() } else { err_reply(-37) }) // ENOLCK
