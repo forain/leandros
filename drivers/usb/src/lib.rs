@@ -252,13 +252,14 @@ pub enum HotEvent {
 /// Configured hubs (bus, ports), polled by [`hotplug_scan`].
 static HUBS: Mutex<Vec<(u8, xhci::HubPorts)>> = Mutex::new(Vec::new());
 
-/// (bus, root port, route) whose device failed to enumerate: not retried
-/// until the port reports a disconnect or a connection change.
 /// `usb.tbxhci=0` (set by the kernel from the command line): skip the
 /// controller-gone guard in [`hotplug_scan`].
 pub static TBXHCI_GUARD_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Buses whose controller was seen reading all-ones.
 static GONE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// (bus, root port, route) whose device failed to enumerate or was removed
+/// on request: left alone until the port reports a disconnect or a
+/// connection change.
 static HOT_FAILED: Mutex<Vec<(u8, u8, u32)>> = Mutex::new(Vec::new());
 
 /// Whether `route` is `at` or a port below it (same root port).
@@ -281,6 +282,7 @@ fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>
         g
     };
     HUBS.lock().retain(|(b, h)| !(*b == bus && h.root_port == port && under(h.route, route)));
+    HOT_FAILED.lock().retain(|&(b, p, r)| !(b == bus && p == port && under(r, route)));
     if !gone.is_empty() { devices_changed(); }
     for i in &gone {
         xhci::mark_slot_gone(hc, i.slot);
@@ -349,6 +351,41 @@ fn scan_hubs(bus: u8, hc: &Controller, ev: &mut Vec<HotEvent>) -> usize {
     added
 }
 
+/// A device that is to leave the system although it stays plugged in ([`request_remove`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Removal { bus: u8, port: u8, route: u32, address: u8, detached: bool }
+static REMOVALS: Mutex<[Option<Removal>; 8]> = Mutex::new([None; 8]);
+
+/// Linux's `remove` attribute of a USB device: detach the device at (bus, root port, route) and everything behind it. The
+/// next [`hotplug_scan`] does it; the port is left alone until its connection changes. False: too many requests are
+/// waiting, try again. Success with a device that is not there any more: nothing to do.
+pub fn request_remove(bus: u8, port: u8, route: u32, address: u8) -> bool {
+    let mut r = REMOVALS.lock();
+    if r.iter().flatten().any(|x| (x.bus, x.port, x.route, x.address) == (bus, port, route, address)) { return true; }
+    let Some(free) = r.iter_mut().find(|x| x.is_none()) else { return false };
+    *free = Some(Removal { bus, port, route, address, detached: false });
+    true
+}
+
+/// True while a requested removal is not finished: the class drivers have let go of the device when it is.
+pub fn remove_pending(bus: u8, port: u8, route: u32, address: u8) -> bool {
+    REMOVALS.lock().iter().flatten().any(|x| (x.bus, x.port, x.route, x.address) == (bus, port, route, address))
+}
+
+/// Carry out the requested removals.
+fn scan_removals(ctrls: &[Controller], ev: &mut Vec<HotEvent>) {
+    let todo = *REMOVALS.lock();
+    for r in todo.into_iter().flatten().filter(|r| !r.detached) {
+        let there = DEVICES.lock().iter().any(|d| (d.bus, d.port, d.route, d.address) == (r.bus, r.port, r.route, r.address));
+        if let (true, Some(hc)) = (there, ctrls.get((r.bus as usize).wrapping_sub(1))) {
+            usb_log!("[USB] bus {} {}: removed on request\n", r.bus, loc_name(r.port, r.route));
+            detach(r.bus, hc, r.port, r.route, ev);
+            HOT_FAILED.lock().push((r.bus, r.port, r.route));
+        }
+        for x in REMOVALS.lock().iter_mut().flatten().filter(|x| **x == r) { x.detached = true; }
+    }
+}
+
 /// Compare every root port and hub port with the device list (lanes
 /// usbunplug, usbhot2): a port whose connection dropped, or whose
 /// connect-change latch (PORTSC.CSC, hub C_PORT_CONNECTION) shows a
@@ -356,9 +393,12 @@ fn scan_hubs(bus: u8, hc: &Controller, ev: &mut Vec<HotEvent>) -> usize {
 /// everything behind it; a newly connected port is enumerated.
 /// Sleeps (port reset, enumeration): task context only.
 pub fn hotplug_scan() -> Vec<HotEvent> {
+    // The caller has worked through the events of the last scan: the removals in it are finished.
+    for x in REMOVALS.lock().iter_mut().filter(|x| x.is_some_and(|r| r.detached)) { *x = None; }
     if PM_ACTIVE.load(core::sync::atomic::Ordering::Acquire) { return Vec::new(); }
     let ctrls: Vec<Controller> = CONTROLLERS.lock().clone();
     let mut ev = Vec::new();
+    scan_removals(&ctrls, &mut ev);
     for (i, hc) in ctrls.iter().enumerate() {
         let bus = (i + 1) as u8;
         if !TBXHCI_GUARD_OFF.load(core::sync::atomic::Ordering::Relaxed) {

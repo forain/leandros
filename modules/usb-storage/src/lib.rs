@@ -127,6 +127,12 @@ impl BlockDevice for UsbDisk {
         if g.sync_cache_unsupported() { return Ok(()); }
         g.flush().map_err(map_err)
     }
+    fn start_stop(&self, op: u8) -> Option<Result<bool, BlkErr>> {
+        if let Err(e) = self.alive() { return Some(Err(e)); }
+        let mut g = self.disk.lock();
+        if let Err(e) = self.alive() { return Some(Err(e)); }
+        Some(g.start_stop(op).map_err(map_err))
+    }
     fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { "sd" }
     fn read_only(&self) -> bool { self.read_only }

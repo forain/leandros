@@ -38,6 +38,29 @@ fn nvme_ident(d: &drivers::blockdev::DiskDesc) -> Option<vfs_server::block::Disk
     })
 }
 
+/// A write to `/sys/.../remove` of a USB device (`sysfs_server::usb::remove_attr`): commit the write caches of the disks on
+/// it, as Linux does when a drive that still answers leaves, then have the hot-plug thread detach it and wait for that.
+fn usb_remove(bus: u8, port: u8, route: u32, address: u8) -> i32 {
+    let mut at = alloc::format!("platform/usb{bus}/{bus}-{port}");
+    let mut r = route;
+    while r & 0xF != 0 { at.push_str(&alloc::format!(".{}", r & 0xF)); r >>= 4; }
+    for i in (0..drivers::blkdev::device_count()).filter_map(drivers::blkdev::id_at) {
+        let on_it = drivers::blkdev::describe(i).is_some_and(|d| d.parent.is_none()
+            && d.sys_parent.strip_prefix(at.as_str()).is_some_and(|x| x.starts_with(['/', '.'])));
+        if on_it { drivers::blkdev::flush(i); }
+    }
+    while !usb::request_remove(bus, port, route, address) {
+        if sched::has_deliverable_signal() { return -4; }
+        sched::kthread::msleep(50);
+    }
+    // Longer only while a request on the drive hangs: the removal goes on without the caller then.
+    for _ in 0..1500 {
+        if !usb::remove_pending(bus, port, route, address) || sched::has_deliverable_signal() { break; }
+        sched::kthread::msleep(20);
+    }
+    0
+}
+
 pub fn init_task_main(boot_info: &boot::BootInfo) {
     serial_print_str("[INIT] Kernel init task starting\n");
     // Hardware watchdog first (lane pisdmisc): a hang in any later bring-up resets the Pi.
@@ -296,6 +319,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         part_mounted: |i, pno| drivers::blkdev::part_indices(i).into_iter().any(|x| {
             (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
+        start_stop: |i, op| {
+            let mounted = |x: usize| f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x);
+            // Linux lets a disk go with its mounts (only a CD drive answers EBUSY); here nothing is lost by accident.
+            if op & 1 == 0 && (drivers::blkdev::busy_range(i).is_some() || mounted(i) || drivers::blkdev::part_indices(i).into_iter().any(mounted)) { return -16; }
+            drivers::blkdev::start_stop(i, op)
+        },
         read_blocks: |i, blk, buf| drivers::blkdev::read_blocks(i, blk, buf),
         write_block: |i, blk, buf| match <&[u8; 4096]>::try_from(buf) {
             Ok(b) => drivers::blkdev::write_block(i, blk, b),
@@ -346,6 +375,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         speed_mbps: match d.speed { 2 => "1.5", 1 => "12", 3 => "480", 4 => "5000", 5 => "10000", _ => "unknown" },
         class: d.class, manufacturer: d.manufacturer, product_name: d.product_name, storage: d.mass_storage.then_some(d.interface),
     }).collect());
+    sysfs_server::usb::set_remover(usb_remove);
     drivers::usb_hcd::init();
     // USB Bluetooth (btusb + Intel firmware): a kthread that registers
     // /dev/hci0 once the controller is set up ([btusb] lines).

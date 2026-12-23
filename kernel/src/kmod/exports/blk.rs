@@ -68,6 +68,14 @@ impl BlockDevice for ModDisk {
         }
     }
     fn flush(&self) -> Result<(), BlkErr> { err(self.up(|| (self.ops.flush)(self.ctx))) }
+    fn start_stop(&self, op: u8) -> Option<Result<bool, BlkErr>> {
+        let f = self.ops.start_stop?;
+        match self.up(|| f(self.ctx, op as u32)) {
+            -25 => None,
+            r if r >= 0 => Some(Ok(r != 0)),
+            r => Some(err(r).map(|()| false)),
+        }
+    }
     fn sys_parent(&self) -> &str { &self.place.0 }
     fn product(&self) -> (&str, &str) { (&self.place.1, &self.place.2) }
     fn removable(&self) -> bool { self.removable }

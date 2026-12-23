@@ -225,6 +225,20 @@ pub fn remove_disk(idx: usize) -> usize {
     out.len()
 }
 
+/// [`BlockDevice::start_stop`] on whole disk `idx`; -errno on failure. When the medium has left, the disk and its
+/// partitions go away as after an unplug: there is no block device without a medium here.
+pub fn start_stop(idx: usize, op: u8) -> isize {
+    let Some(e) = get(idx).filter(|e| e.parent.is_none()) else { return -6 };
+    match e.dev.start_stop(op) {
+        None => -25,
+        Some(Err(_)) => -5,
+        Some(Ok(left)) => {
+            if left { remove_disk(idx); }
+            0
+        }
+    }
+}
+
 /// `/dev/<name>` of disk `idx` and of its live partitions (a mount names one of them).
 pub fn family_paths(idx: usize) -> alloc::vec::Vec<&'static str> {
     let t = REG.lock();

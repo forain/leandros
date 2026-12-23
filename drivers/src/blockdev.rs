@@ -112,6 +112,9 @@ pub trait BlockDevice: Send + Sync {
     /// it and its partitions before it reaches the driver; the VFS answers
     /// EROFS and `mount` refuses a read-write mount.
     fn read_only(&self) -> bool { false }
+    /// SCSI START STOP UNIT: `op` 0 stops the drive, 1 starts it, 2 ejects the medium, 3 loads it; the write cache is
+    /// flushed before 0 and 2. `None`: not a drive with that command. `Some(Ok(true))`: the medium has left.
+    fn start_stop(&self, _op: u8) -> Option<Result<bool, BlkErr>> { None }
     /// A fixed disk name (`nvme0n1`) instead of `<class><letter>`.
     fn disk_name(&self) -> Option<&'static str> { None }
     /// Directory below `/sys/devices` of the device the disk is on (`platform/usb1/1-3/1-3:1.0`); empty when it has none.

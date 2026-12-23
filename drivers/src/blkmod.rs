@@ -41,10 +41,13 @@ extern "C" fn rw_pages(ctx: usize, write: u32, lba: u64, pages: *const u64, npag
     match dev(ctx).rw_pages(write != 0, lba, p) { None => kmod_abi::KBLK_NOZC, Some(r) => code(r) }
 }
 extern "C" fn flush(ctx: usize) -> i32 { code(dev(ctx).flush()) }
+extern "C" fn start_stop(ctx: usize, op: u32) -> i32 {
+    match dev(ctx).start_stop(op as u8) { None => -25, Some(Ok(left)) => left as i32, Some(Err(e)) => code(Err(e)) }
+}
 
 static OPS: KBlkOps = KBlkOps {
     size: core::mem::size_of::<KBlkOps>() as u32,
-    read, write, try_write: Some(try_write), flush, inflight: None, wait_ns: None, rw_pages: Some(rw_pages),
+    read, write, try_write: Some(try_write), flush, inflight: None, wait_ns: None, rw_pages: Some(rw_pages), start_stop: Some(start_stop),
 };
 
 fn put(dst: &mut [u8], s: &str) {

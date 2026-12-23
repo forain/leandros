@@ -142,6 +142,9 @@ pub struct DiskOps {
     /// A filesystem is mounted on partition `pno` of whole disk `idx`
     /// (`pno` 0: on any partition of it).
     pub part_mounted: fn(usize, u32) -> bool,
+    /// START STOP UNIT on whole disk `idx`: 0 stop, 1 start, 2 eject, 3 load. EBUSY for 0 and 2 while a filesystem on it is
+    /// mounted, ENOTTY for a disk without the command.
+    pub start_stop: fn(usize, u8) -> isize,
 }
 
 /// NVMe controller identity (model / serial strings are already trimmed).
@@ -1623,6 +1626,9 @@ const BLKROGET: usize = 0x125E;
 const BLKRRPART: usize = 0x125F;
 const BLKGETSIZE: usize = 0x1260;
 const BLKFLSBUF: usize = 0x1261;
+const CDROMEJECT: usize = 0x5309;
+const CDROMCLOSETRAY: usize = 0x5319;
+const SG_IO: usize = 0x2285;
 const BLKSSZGET: usize = 0x1268;
 const BLKPG: usize = 0x1269;
 const BLKGETSIZE64: usize = 0x8008_1272;
@@ -1668,14 +1674,88 @@ fn put_user<T: Copy>(arg: usize, v: T) -> isize {
     if sched::uaccess::write_user(arg, v) { 0 } else { -14 }
 }
 
-pub fn ioctl(pid: u32, ofd_id: u32, dev: u16, cmd: usize, arg: usize) -> isize {
-    let r = ioctl_inner(pid, ofd_id, dev, cmd, arg);
+pub fn ioctl(pid: u32, ofd_id: u32, dev: u16, wr: bool, cmd: usize, arg: usize) -> isize {
+    let r = ioctl_inner(pid, ofd_id, dev, wr, cmd, arg);
     // (loop ioctls: LOOP_SET_STATUS64 PARTSCAN rescans too) A partition-table change adds/retires/resizes /dev/<disk>pN nodes: the /dev instance must see it before the caller's next lookup.
-    if cmd == BLKRRPART || cmd == BLKPG || (0x4C00..0x4D00).contains(&cmd) { crate::devtmpfs::changed(); }
+    if cmd == BLKRRPART || cmd == BLKPG || cmd == CDROMEJECT || cmd == SG_IO || (0x4C00..0x4D00).contains(&cmd) { crate::devtmpfs::changed(); }
     r
 }
 
-fn ioctl_inner(pid: u32, ofd_id: u32, dev: u16, cmd: usize, arg: usize) -> isize {
+/// START STOP UNIT for an open node, for `CDROMEJECT`, `CDROMCLOSETRAY` and [`SG_IO`]. Linux: a partition passes such
+/// commands on to the disk only with CAP_SYS_RAWIO.
+fn start_stop(pid: u32, backing: Backing, op: u8) -> isize {
+    let disk = match backing {
+        Backing::Disk(i) => i,
+        Backing::Part { parent, .. } if sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_RAWIO) => match BDEVS.lock()[parent as usize].backing {
+            Backing::Disk(i) => i,
+            _ => return ENOTTY,
+        },
+        _ => return ENOTTY,
+    };
+    ops().map_or(ENOTTY, |o| (o.start_stop)(disk as usize, op))
+}
+
+/// `struct sg_io_hdr` (64 bit).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SgIoHdr {
+    interface_id: i32,
+    dxfer_direction: i32,
+    cmd_len: u8,
+    mx_sb_len: u8,
+    iovec_count: u16,
+    dxfer_len: u32,
+    dxferp: usize,
+    cmdp: usize,
+    sbp: usize,
+    timeout: u32,
+    flags: u32,
+    pack_id: i32,
+    _pad: u32,
+    usr_ptr: usize,
+    status: u8,
+    masked_status: u8,
+    msg_status: u8,
+    sb_len_wr: u8,
+    host_status: u16,
+    driver_status: u16,
+    resid: i32,
+    duration: u32,
+    info: u32,
+    _pad2: u32,
+}
+const _: () = assert!(core::mem::size_of::<SgIoHdr>() == 88);
+
+/// `SG_IO`: only the two commands without data that udisks sends before it switches a drive off, SYNCHRONIZE CACHE(10) and
+/// START STOP UNIT; any other is ENOTTY, as on a disk without SCSI. The device's own answer is in the header, as on Linux.
+fn sg_io(pid: u32, backing: Backing, dev: u16, wr: bool, arg: usize) -> isize {
+    let Some(mut h) = sched::uaccess::read_user::<SgIoHdr>(arg) else { return -14 };
+    if h.interface_id != b'S' as i32 { return -22; }
+    let scsi = match backing { Backing::Disk(i) => ops().and_then(|o| (o.describe)(i as usize)).map_or(false, |d| d.scsi), _ => false };
+    if !scsi || h.dxfer_len != 0 { return ENOTTY; }
+    let Some(cmd) = sched::uaccess::read_user::<[u8; 6]>(h.cmdp) else { return -14 };
+    if !matches!((cmd[0], h.cmd_len), (0x35, 10) | (0x1B, 6)) { return ENOTTY; }
+    if !wr { return -1; } // EPERM
+    let r = match (cmd[0], h.cmd_len) {
+        (0x35, 10) => flush_dev(dev),
+        _ => match start_stop(pid, backing, cmd[4] & 3) {
+            r @ (-16 | ENOTTY) => return r,
+            r => r,
+        },
+    };
+    h.status = 0;
+    h.masked_status = 0;
+    h.msg_status = 0;
+    h.sb_len_wr = 0;
+    h.host_status = if r == 0 { 0 } else { 7 }; // DID_ERROR
+    h.driver_status = 0;
+    h.resid = 0;
+    h.duration = 0;
+    h.info = (r != 0) as u32; // SG_INFO_CHECK
+    put_user(arg, h)
+}
+
+fn ioctl_inner(pid: u32, ofd_id: u32, dev: u16, wr: bool, cmd: usize, arg: usize) -> isize {
     if dev == LOOP_CONTROL { return loop_control_ioctl(cmd, arg); }
     let (backing, size, lbs, ro) = {
         let b = BDEVS.lock();
@@ -1790,6 +1870,9 @@ fn ioctl_inner(pid: u32, ofd_id: u32, dev: u16, cmd: usize, arg: usize) -> isize
             _ => 0,
         },
         BLKFLSBUF => flush_dev(dev),
+        CDROMEJECT => start_stop(pid, backing, 2),
+        CDROMCLOSETRAY => start_stop(pid, backing, 3),
+        SG_IO => sg_io(pid, backing, dev, wr, arg),
         BLKPG => blkpg(dev, arg),
         LOOP_SET_FD | LOOP_CLR_FD | LOOP_SET_STATUS64 | LOOP_GET_STATUS64
         | LOOP_SET_CAPACITY => match backing {

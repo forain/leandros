@@ -892,6 +892,22 @@ impl BlockDevice for UsbDisk {
         r
     }
 
+    fn start_stop(&self, op: u8) -> Option<Result<bool, BlkErr>> {
+        if let Err(e) = self.alive() { return Some(Err(e)); }
+        // Write class: it never overtakes a queued write.
+        let (mut g, note) = self.lock(OP_FLUSH, 0, 0, LockClass::Fifo);
+        if let Err(e) = self.alive() { return Some(Err(e)); }
+        self.begin(OP_FLUSH, 0, 0);
+        let r = g.start_stop(op);
+        self.end();
+        drop(g);
+        self.report_wait(note);
+        Some(r.map_err(|e| {
+            log_err("START STOP UNIT failed", e);
+            map_err(e)
+        }))
+    }
+
     fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { "sd" }
 }

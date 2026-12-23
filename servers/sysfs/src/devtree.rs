@@ -174,6 +174,7 @@ impl UsbDev {
         let props = usb::props(d);
         v.push(("uevent".into(), uevent("usb", usb_path(d), Arc::new(move || Some(props.clone())))));
         v.push(("subsystem".into(), up(4, "bus/usb")));
+        v.push(("remove".into(), usb::remove_attr(d)));
         if let Some(i) = d.storage {
             let name = format!("{}:1.{i}", usb::name(d));
             let path = format!("{}/{name}", usb_path(d));

@@ -161,6 +161,7 @@ pub fn raw_flush(_idx: usize) -> bool { false }
 /// The SD card is fixed and USB disks never register on this build, so
 /// there is nothing to unplug.
 pub fn remove_disk(_idx: usize) -> usize { 0 }
+pub fn start_stop(_idx: usize, _op: u8) -> isize { -25 }
 
 /// FUA/PREFLUSH variant. The SD card path has no native FUA: PREFLUSH = flush
 /// first, FUA = flush after (a flush is a real CMD13 program-done wait).
