@@ -10,7 +10,16 @@ use super::*;
 #[inline(always)] pub fn monotonic_ns() -> u64 { sched::monotonic_ns() }
 #[inline(always)] pub fn realtime_ns() -> u64 { sched::realtime_ns() }
 #[inline(always)] pub fn preempt_check() { sched::preempt_check() }
-#[inline(always)] pub fn has_deliverable_signal() -> bool { sched::signal::has_deliverable_signal() }
+/// Linux `signal_pending()`: a deliverable signal, the exit of the thread group, or a group stop. A thread inside
+/// [`must_finish`] is neither reaped nor stopped in place, so every wait and loop here has to end on all three.
+#[inline(always)] pub fn signal_pending() -> bool { sched::signal::has_deliverable_signal() || sched::signal::stop_or_exit_pending() }
+/// Linux `fatal_signal_pending()`: SIGKILL or the exit of the thread group.
+#[inline(always)] pub fn fatal_signal_pending() -> bool { sched::signal::fatal_signal_pending() }
+/// Root on the host (CAP_SYS_ADMIN outside any user namespace): /dev/kvm itself is open to every user.
+#[inline(always)] pub fn host_admin() -> bool { sched::caps::host_capable(21) }
+/// Begin / end a section that must run to its end: a kill of the group waits for it instead of throwing the kernel stack
+/// away with the references and locks on it.
+#[inline(always)] pub fn must_finish(on: bool) { if on { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() } }
 #[inline(always)] pub unsafe fn cpu_id() -> usize { unsafe { sched::cpu_id() } }
 #[inline(always)] pub fn set_vcpu_in_guest(in_guest: bool) {
     sched::set_current_vcpu_mode(if in_guest { sched::task::VCPU_IN_GUEST } else { sched::task::VCPU_OUTSIDE })

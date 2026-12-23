@@ -697,6 +697,8 @@ pub mod sys {
         pub fn kapi_kvm_tgid_of(pid: u32) -> u32;
         pub fn kapi_kvm_preempt_check();
         pub fn kapi_kvm_has_signal() -> bool;
+        pub fn kapi_kvm_fatal_signal() -> bool;
+        pub fn kapi_kvm_must_finish(on: bool);
         pub fn kapi_kvm_cpu_id() -> usize;
         pub fn kapi_kvm_set_vcpu_mode(in_guest: bool);
         pub fn kapi_kvm_block_prepare(deadline_ns: u64, tag: u64);

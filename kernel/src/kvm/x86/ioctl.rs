@@ -109,7 +109,7 @@ pub fn vm_ioctl(vm: &Arc<Vm>, cmd: usize, arg: usize) -> Option<isize> {
     })
 }
 
-fn st_of<'a>(g: &'a mut spin::MutexGuard<'_, RunState>, vm: &Vm, id: u32) -> Result<&'a mut XState, isize> {
+fn st_of<'a>(g: &'a mut RunState, vm: &Vm, id: u32) -> Result<&'a mut XState, isize> {
     if g.st.is_none() { g.st = Some(XState::new(vm, id)?); }
     Ok(g.st.as_mut().unwrap())
 }
@@ -146,7 +146,8 @@ fn fpu_set(st: &XState, f: &KvmFpu) {
 
 /// vCPU-fd ioctls. None = not an x86 vCPU ioctl (the common code handles it).
 pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
-    let mut g = v.run.lock();
+    let mut g = match v.run.lock(|| (kick_fn())(v)) { Ok(g) => g, Err(e) => return Some(e) };
+    if cmd == ::kvm::abi::ioctl::KVM_LEANDROS_VCPU_EXITS { return Some(wr(arg, &g.total_exits)); }
     let st = match st_of(&mut g, &v.vm, v.id) { Ok(s) => s, Err(e) => return Some(e) };
     Some(match cmd {
         KVM_GET_REGS => wr(arg, &st.get_regs()),

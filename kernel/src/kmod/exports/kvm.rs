@@ -85,7 +85,11 @@ mod imp {
     // ---- sched ----
     #[no_mangle] pub extern "C" fn kapi_kvm_tgid_of(pid: u32) -> u32 { sched::tgid_of(pid) }
     #[no_mangle] pub extern "C" fn kapi_kvm_preempt_check() { sched::preempt_check() }
-    #[no_mangle] pub extern "C" fn kapi_kvm_has_signal() -> bool { sched::signal::has_deliverable_signal() }
+    /// A deliverable signal, the exit of the thread group, or a group stop.
+    #[no_mangle] pub extern "C" fn kapi_kvm_has_signal() -> bool { sched::signal::has_deliverable_signal() || sched::signal::stop_or_exit_pending() }
+    #[no_mangle] pub extern "C" fn kapi_kvm_fatal_signal() -> bool { sched::signal::fatal_signal_pending() }
+    /// Begin / end a section that a kill or stop of the group waits for (balanced by the module, on one thread).
+    #[no_mangle] pub extern "C" fn kapi_kvm_must_finish(on: bool) { if on { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() } }
     #[no_mangle] pub extern "C" fn kapi_kvm_cpu_id() -> usize { unsafe { sched::cpu_id() } }
     #[no_mangle] pub extern "C" fn kapi_kvm_set_vcpu_mode(in_guest: bool) {
         sched::set_current_vcpu_mode(if in_guest { sched::task::VCPU_IN_GUEST } else { sched::task::VCPU_OUTSIDE })
@@ -363,12 +367,14 @@ mod syms {
     use super::imp::*;
     use kmod_abi::KSym;
     macro_rules! ks { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
-    #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_ANY: [KSym; 30] = [
+    #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_ANY: [KSym; 32] = [
         ks!("kapi_kvm_register", kapi_kvm_register),
         ks!("kapi_kvm_hook", kapi_kvm_hook),
         ks!("kapi_kvm_tgid_of", kapi_kvm_tgid_of),
         ks!("kapi_kvm_preempt_check", kapi_kvm_preempt_check),
         ks!("kapi_kvm_has_signal", kapi_kvm_has_signal),
+        ks!("kapi_kvm_fatal_signal", kapi_kvm_fatal_signal),
+        ks!("kapi_kvm_must_finish", kapi_kvm_must_finish),
         ks!("kapi_kvm_cpu_id", kapi_kvm_cpu_id),
         ks!("kapi_kvm_set_vcpu_mode", kapi_kvm_set_vcpu_mode),
         ks!("kapi_kvm_block_prepare", kapi_kvm_block_prepare),

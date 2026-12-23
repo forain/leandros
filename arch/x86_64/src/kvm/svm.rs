@@ -336,7 +336,9 @@ static LAST_VMCB: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS
 /// caller has filled the VMCB (intercepts incl. VMRUN, INTR and NMI, V_INTR_MASKING, guest state).
 /// `check` adds the ABI canary and the host-state comparison. `abort` is evaluated once more with interrupts and GIF off
 /// (after the caller's own pre-entry check): true = return `aborted` without entering. Preemption is off for the entry and
-/// restored (with a possible reschedule) on return; the vCPU may be on another CPU next time.
+/// restored on return, without a reschedule: the caller still has the vCPU marked as in the guest (`in_guest`, the NPT flush
+/// state), and an NPT flush waits for it.
+/// The run loop clears the marks and then calls `preempt_check`; the vCPU may be on another CPU next time.
 ///
 /// # Safety
 /// `hw.vmcb` is a valid VMCB page that no other CPU is running; ring 0.
@@ -344,7 +346,7 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>
     let c = caps().ok_or(RunErr::NoSvm)?;
     sched::preempt_disable();
     let cpu = crate::smp::arch_cpu_id().min(MAX_CPUS - 1);
-    if let Err(e) = ensure_enabled(cpu) { sched::preempt_enable(); return Err(RunErr::Enable(e)); }
+    if let Err(e) = ensure_enabled(cpu) { sched::preempt_enable_no_resched(); return Err(RunErr::Enable(e)); }
 
     // Close the window first: a kick IPI sent after the caller's pre-entry check stays pending behind IF=0/GIF=0 and makes
     // the guest exit the moment VMRUN sets GIF; the abort check below sees every request published before the IPI.
@@ -355,7 +357,7 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>
         if a() {
             asm!("stgi", "sti", "nop", "nop", "cli", options(nomem, nostack));
             if flags & (1 << 9) != 0 { asm!("sti", options(nomem, nostack)); }
-            sched::preempt_enable();
+            sched::preempt_enable_no_resched();
             return Ok(RunOut { cpu, abi_bad: 0, state_changed: false, aborted: true });
         }
     }
@@ -410,6 +412,6 @@ pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>
     // the guest exit through INTR is pending and must be taken now, or the next entry exits again.
     asm!("stgi", "sti", "nop", "nop", "cli", options(nomem, nostack));
     if flags & (1 << 9) != 0 { asm!("sti", options(nomem, nostack)); }
-    sched::preempt_enable();
+    sched::preempt_enable_no_resched();
     Ok(RunOut { cpu, abi_bad, state_changed, aborted: false })
 }

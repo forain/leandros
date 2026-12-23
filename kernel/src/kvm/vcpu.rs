@@ -17,8 +17,11 @@ pub struct Vcpu {
     /// Level of the CPU IRQ/FIQ lines driven by KVM_IRQ_LINE type CPU.
     pub irq_lines: AtomicU8,
     pub mp_state: AtomicU32,
-    /// KVM_RUN loop state (only the vCPU's own thread locks it; see `run.rs`).
+    /// KVM_RUN loop state (only the vCPU's own thread locks it; see `run.rs`). x86 holds it for the whole KVM_RUN.
+    #[cfg(not(target_arch = "x86_64"))]
     pub run: Mutex<archm::RunState>,
+    #[cfg(target_arch = "x86_64")]
+    pub run: archm::RunLock,
     /// Request bits (`kick.rs`): set by kick(), consumed by the run loop.
     pub req: AtomicU32,
     /// True while the thread executes guest code; `guest_cpu` is where.
@@ -59,7 +62,11 @@ pub(super) fn create(vm: &Arc<Vm>, pid: u32, id: usize) -> isize {
     let v = Arc::new(Vcpu {
         id: id as u32, vm: vm.clone(), run_pa, pio_pa, arch: Mutex::new(arch), init: Mutex::new(if cfg!(target_arch = "x86_64") { Some(KvmVcpuInit::default()) } else { None }),
         irq_lines: AtomicU8::new(0), mp_state: AtomicU32::new(KVM_MP_STATE_UNINITIALIZED),
-        run: Mutex::new(archm::RunState::default()), req: AtomicU32::new(0),
+        #[cfg(not(target_arch = "x86_64"))]
+        run: Mutex::new(archm::RunState::default()),
+        #[cfg(target_arch = "x86_64")]
+        run: archm::RunLock::new(archm::RunState::default()),
+        req: AtomicU32::new(0),
         in_guest: AtomicBool::new(false), guest_cpu: AtomicUsize::new(0),
         wait_tag: 1u64 << (next_serial() & 63), boot: Mutex::new(None), ring,
     });
@@ -105,6 +112,7 @@ pub(super) fn ioctl(v: &Arc<Vcpu>, pid: u32, cmd: usize, arg: usize) -> isize {
             Ok(_) => -22,
             Err(e) => e,
         },
+        #[cfg(not(target_arch = "x86_64"))]
         KVM_LEANDROS_VCPU_EXITS => wr(arg, &v.run.lock().total_exits),
         KVM_ENABLE_CAP => -22,
         _ => -25,

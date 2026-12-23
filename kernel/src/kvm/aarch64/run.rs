@@ -165,7 +165,7 @@ fn vcpu_irq_pending(vm: &Vm, v: &Vcpu) -> bool {
 fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isize {
     loop {
         kenv::preempt_check();
-        if unsafe { (*run).immediate_exit } != 0 || kenv::has_deliverable_signal() {
+        if unsafe { (*run).immediate_exit } != 0 || kenv::signal_pending() {
             set_exit(run, KVM_EXIT_INTR);
             return -EINTR;
         }
@@ -266,7 +266,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
         core::sync::atomic::fence(Ordering::SeqCst);
         let abort = v.req.load(Ordering::SeqCst) != 0
             || unsafe { (*run).immediate_exit } != 0
-            || kenv::has_deliverable_signal();
+            || kenv::signal_pending();
         let raw = if abort { None } else { Some(unsafe { kenv::a64::enter(hw) }) };
         vm.vmid_exit(vmid);
         // A virtual SError stays pending until the guest takes it (hardware clears HCR.VSE

@@ -54,7 +54,7 @@ fn is_mmio(vm: &Vm, gpa: u64) -> bool {
 /// KVM_RUN.
 pub(super) fn run(vm: &Arc<Vm>, v: &Arc<Vcpu>) -> isize {
     let run = run_ptr(v);
-    let mut guard = v.run.lock();
+    let mut guard = match v.run.lock_for_run() { Ok(g) => g, Err(e) => return e };
     let RunState { total_exits, st } = &mut *guard;
     if st.is_none() {
         match XState::new(vm, v.id) { Ok(s) => *st = Some(s), Err(e) => return e }
@@ -120,7 +120,7 @@ fn complete_pending(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmR
 }
 
 fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, mut emul: Emul, mut regs: emul::Regs, mut o: Outcome) -> Flow {
-    // Over the budget the guest goes on from the registers reached so far: the run loop sees signals.
+    // Over the budget the guest goes on from the registers reached so far: the run loop sees signals and reschedules.
     let mut budget = KernelBudget::default();
     loop {
         if matches!(&o, Outcome::Io(req) if budget.stop_before(req)) { o = Outcome::Restart; }
@@ -269,10 +269,13 @@ fn prepare_entry(vm: &Vm, st: &mut XState, run: *mut KvmRun) {
     }
 }
 
+/// KVM_RUN has to return -EINTR: a signal, a stop or the end of the process, or a waiter of `RunLock` with a signal.
+fn must_leave(v: &Vcpu) -> bool { v.run.asked_to_leave() || kenv::signal_pending() }
+
 fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, total: &mut u64) -> isize {
     loop {
         kenv::preempt_check();
-        if unsafe { (*run).immediate_exit } != 0 || kenv::has_deliverable_signal() {
+        if unsafe { (*run).immediate_exit } != 0 || must_leave(v) {
             unsafe { set_exit(run, kx::KVM_EXIT_INTR); }
             return -EINTR;
         }
@@ -290,7 +293,7 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, tota
         v.in_guest.store(true, Ordering::SeqCst);
         kenv::set_vcpu_in_guest(true);
         core::sync::atomic::fence(Ordering::SeqCst);
-        let abort_now = || v.req.load(Ordering::SeqCst) != 0 || unsafe { (*run).immediate_exit } != 0 || kenv::has_deliverable_signal();
+        let abort_now = || v.req.load(Ordering::SeqCst) != 0 || unsafe { (*run).immediate_exit } != 0 || must_leave(v);
         let mut ran = false;
         let mut err = None;
         if !abort_now() {
@@ -378,9 +381,9 @@ fn apic_prepare(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState) -> Prep {
 
 /// Sleep this vCPU's thread until `deadline_ns` (monotonic, u64::MAX = none), a kick, a signal or immediate_exit.
 fn block_until(v: &Vcpu, deadline_ns: u64, run: *mut KvmRun) {
-    kenv::block_on_poll_prepare_masked(deadline_ns, v.wait_tag);
+    kenv::block_on_poll_prepare_masked(deadline_ns.min(kenv::monotonic_ns().saturating_add(super::super::MAX_BLOCK_NS)), v.wait_tag);
     // Re-check after publishing "blocked": a kick that raced us is not lost.
-    if v.req.load(Ordering::SeqCst) != 0 || kenv::has_deliverable_signal() || unsafe { (*run).immediate_exit } != 0 {
+    if v.req.load(Ordering::SeqCst) != 0 || must_leave(v) || unsafe { (*run).immediate_exit } != 0 {
         kenv::block_on_poll_cancel();
         return;
     }

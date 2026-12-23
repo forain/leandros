@@ -222,6 +222,20 @@ g_spin_s:
   jmp 1b
 .globl g_spin_e
 g_spin_e:
+.globl g_touch_s
+g_touch_s:
+  mov $0x1000, %ax
+1:
+  mov %ax, %ds
+  incw 0
+  add $0x100, %ax
+  cmp $0x8000, %ax
+  jne 1b
+2:
+  incw 0
+  jmp 2b
+.globl g_touch_e
+g_touch_e:
 .globl g_ro_s
 g_ro_s:
   mov $0x8000, %ax
@@ -586,7 +600,7 @@ g_la_e:
 
 extern "C" {
     static g_basic_s: u8; static g_basic_e: u8; static g_cpuid_s: u8; static g_cpuid_e: u8; static g_pio_s: u8; static g_pio_e: u8;
-    static g_hlt_s: u8; static g_hlt_e: u8; static g_irq_s: u8; static g_irq_e: u8; static g_h20_s: u8; static g_h20_e: u8;
+    static g_touch_s: u8; static g_touch_e: u8; static g_hlt_s: u8; static g_hlt_e: u8; static g_irq_s: u8; static g_irq_e: u8; static g_h20_s: u8; static g_h20_e: u8;
     static g_h02_s: u8; static g_h02_e: u8; static g_smp_s: u8; static g_smp_e: u8; static g_spin_s: u8; static g_spin_e: u8;
     static g_ro_s: u8; static g_ro_e: u8; static g_dirty_s: u8; static g_dirty_e: u8; static g_long_s: u8; static g_long_e: u8;
     static g_pv_s: u8; static g_pv_e: u8; static g_tsc_s: u8; static g_tsc_e: u8; static g_adj_s: u8; static g_adj_e: u8; static g_spec_s: u8; static g_spec_e: u8;
@@ -1368,6 +1382,7 @@ const KVM_CHECK_EXTENSION_: usize = 0xAE03;
 /// LeandrOS private read-only caps: kvm.srso mode (1 = IBPB on every exit) and the exit-IBPB count.
 const KVM_CAP_LEANDROS_SRSO: usize = 0x7ff0_0001;
 const KVM_CAP_LEANDROS_IBPB_EXITS: usize = 0x7ff0_0002;
+const KVM_CAP_LEANDROS_VMS: usize = 0x7ff0_0003;
 
 /// Guest SPEC_CTRL (dynamic passthrough after the first non-zero write), VIRT_SSBD, and the kvm.srso knob: with
 /// ibpb_exit every exit issues an IBPB (the count follows the exits), with off none does. Also prints the round-trip
@@ -1995,12 +2010,302 @@ unsafe fn ph_repdev() -> bool {
     pass(n, b"a signal ends KVM_RUN in REP STOS/MOVS on the LAPIC page and REP OUTS to an ioeventfd with 2^36 iterations, registers consistent")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 36] = [
+extern "C" {
+    fn sched_setaffinity(pid: c_int, len: usize, mask: *const u64) -> c_int;
+    fn sched_getaffinity(pid: c_int, len: usize, mask: *mut u64) -> c_int;
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+    fn geteuid() -> u32;
+}
+const SIGKILL: c_int = 9;
+const SIGCONT: c_int = 18;
+const SIGSTOP: c_int = 19;
+const WNOHANG: c_int = 1;
+const WUNTRACED: c_int = 2;
+
+/// Pin the calling thread (and the threads it creates from now on) to its first CPU; returns the old mask.
+unsafe fn pin_one_cpu() -> Option<[u64; 16]> {
+    let mut old = [0u64; 16];
+    if sched_getaffinity(0, 128, old.as_mut_ptr()) < 0 || old[0] == 0 { return None; }
+    let mut one = [0u64; 16];
+    one[0] = old[0] & old[0].wrapping_neg();
+    if sched_setaffinity(0, 128, one.as_ptr()) != 0 { return None; }
+    Some(old)
+}
+
+struct Share { vcpu: c_int, target: usize, rc: c_int }
+extern "C" fn share_thread(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let s = &mut *(a as *mut Share);
+        // Runs only when the scheduler takes the CPU from the vCPU thread.
+        for _ in 0..20 { usleep(1000); }
+        let mut t = 0usize;
+        KICK_TARGET = s.target;
+        pthread_create(&mut t, null(), kick_thread, null_mut());
+        let mut r = Regs::default();
+        s.rc = ioctl(s.vcpu, KVM_GET_REGS, &mut r as *mut Regs); // waits for the end of KVM_RUN
+        pthread_join(t, null_mut());
+    }
+    null_mut()
+}
+
+/// A guest that only computes must not keep its CPU for itself: other threads pinned there go on.
+unsafe fn ph_vcpushare() -> bool {
+    let n = b"vcpushare";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_spin_s, g_spin_e)) else { return false };
+    signal(SIGUSR1, on_usr1 as *const () as usize);
+    let Some(old) = pin_one_cpu() else { return fail(n, b"pin to one CPU errno", errno() as u64) };
+    let mut s = Share { vcpu: x.vcpu, target: pthread_self(), rc: -1 };
+    let mut t = 0usize;
+    pthread_create(&mut t, null(), share_thread, &mut s as *mut Share as *mut c_void);
+    let t0 = now_ns();
+    let (rc, e) = xrun(&x);
+    let dt = (now_ns() - t0) / 1_000_000;
+    pthread_join(t, null_mut());
+    sched_setaffinity(0, 128, old.as_ptr());
+    if rc != -1 || e != EINTR_ { return fail(n, b"KVM_RUN after SIGUSR1 (want EINTR), exit reason", exit_reason(&x) as u64); }
+    if s.rc != 0 { return fail(n, b"KVM_GET_REGS of a second thread", s.rc as u64); }
+    if dt > 5000 { return fail(n, b"ms until the threads on the same CPU were done", dt); }
+    pass(n, b"threads on the CPU of a spinning guest run; an ioctl of another thread on the vCPU waits for KVM_RUN")
+}
+
+struct Flush { vm: c_int, run: *mut u8, ram: *mut u8, target: usize, rounds: u64, err: u64, done: core::sync::atomic::AtomicBool }
+extern "C" fn flush_thread(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let f = &mut *(a as *mut Flush);
+        let page = f.ram.add(0x2000);
+        let t0 = now_ns();
+        while now_ns() - t0 < 2_000_000_000 && f.err == 0 {
+            // Each step takes the page the guest writes out of its nested table, which waits for the vCPU.
+            if mprotect(page as *mut c_void, 4096, 1) != 0 || mprotect(page as *mut c_void, 4096, 3) != 0 { f.err = 1; }
+            if munmap(page as *mut c_void, 4096) != 0 { f.err = 2; }
+            if mmap(page as *mut c_void, 4096, 3, 0x32, -1, 0) as *mut u8 != page { f.err = 3; }
+            if set_slot(f.vm, 1, 0, 0x2000, 0, page) != 0 || set_slot(f.vm, 1, 1, 0x2000, 4096, page) != 0 { f.err = 4; }
+            if set_slot(f.vm, 1, 0, 0x2000, 4096, page) != 0 { f.err = 5; }
+            f.rounds += 1;
+            // The guest gets the page back now and then, else there is nothing to flush.
+            if f.rounds % 4 == 0 { usleep(1000); }
+        }
+        f.done.store(true, core::sync::atomic::Ordering::SeqCst);
+        wr8(f.run, R_IMM, 1); // for a KVM_RUN that starts after the signal
+        pthread_kill(f.target, SIGUSR1);
+    }
+    null_mut()
+}
+
+/// Guest memory changes from a thread on the CPU of a spinning guest: the nested TLB flush waits until the vCPU is out of
+/// the guest.
+unsafe fn ph_flushshare() -> bool {
+    let n = b"flushshare";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_spin_s, g_spin_e)) else { return false };
+    // The page the guest writes gets a slot of its own, so that the code stays mapped.
+    if set_slot(x.vm, 0, 0, 0, 0, x.ram) != 0 || set_slot(x.vm, 0, 0, 0, 0x2000, x.ram) != 0
+        || set_slot(x.vm, 1, 0, 0x2000, 4096, x.ram.add(0x2000)) != 0 { return fail(n, b"memslots errno", errno() as u64); }
+    signal(SIGUSR1, on_usr1 as *const () as usize);
+    let Some(old) = pin_one_cpu() else { return fail(n, b"pin to one CPU errno", errno() as u64) };
+    let mut f = Flush { vm: x.vm, run: x.run, ram: x.ram, target: pthread_self(), rounds: 0, err: 0, done: core::sync::atomic::AtomicBool::new(false) };
+    let fp = &mut f as *mut Flush;
+    let mut t = 0usize;
+    let t0 = now_ns();
+    pthread_create(&mut t, null(), flush_thread, fp as *mut c_void);
+    let mut bad = None;
+    while !(*fp).done.load(core::sync::atomic::Ordering::SeqCst) {
+        let (rc, e) = xrun(&x);
+        // Without the slot the write is an MMIO exit, without the host page EFAULT.
+        let ok = if rc == 0 { exit_reason(&x) == X_MMIO_ } else { e == EINTR_ || e == EFAULT_ };
+        if !ok && bad.is_none() { bad = Some(if rc == 0 { exit_reason(&x) as u64 } else { 1000 + e as u64 }); }
+    }
+    pthread_join(t, null_mut());
+    let dt = (now_ns() - t0) / 1_000_000;
+    sched_setaffinity(0, 128, old.as_ptr());
+    if let Some(b) = bad { return fail(n, b"KVM_RUN: exit reason, or 1000 + errno", b); }
+    if (*fp).err != 0 { return fail(n, b"memory change failed, step", (*fp).err); }
+    if (*fp).rounds < 10 { return fail(n, b"rounds of memory changes in 2 s (want 10)", (*fp).rounds); }
+    if dt > 20_000 { return fail(n, b"ms for 2 s of memory changes", dt); }
+    pass(n, b"mprotect, munmap/mmap and memslot changes from a thread on the CPU of a spinning guest")
+}
+const X_MMIO_: u32 = 6;
+
+unsafe fn live_vms(kvm: c_int) -> c_int { ioctl(kvm, KVM_CHECK_EXTENSION_, KVM_CAP_LEANDROS_VMS) }
+
+/// A line of /proc/kobjcount.
+unsafe fn kobj(name: &[u8]) -> Option<u64> {
+    extern "C" { fn read(fd: c_int, buf: *mut u8, n: usize) -> isize; }
+    let fd = open(b"/proc/kobjcount\0".as_ptr(), 0);
+    if fd < 0 { return None; }
+    let mut b = [0u8; 512];
+    let r = read(fd, b.as_mut_ptr(), b.len());
+    close(fd);
+    let l = b[..r.max(0) as usize].split(|c| *c == b'\n').find(|l| l.starts_with(name) && l.get(name.len()) == Some(&b' '))?;
+    Some(l[name.len() + 1..].iter().take_while(|c| c.is_ascii_digit()).fold(0, |v, c| v * 10 + (*c - b'0') as u64))
+}
+
+/// waitpid with a time limit; None when it is over.
+unsafe fn wait_ms(pid: c_int, opts: c_int, ms: u64) -> Option<c_int> {
+    let t0 = now_ns();
+    loop {
+        let mut st = 0 as c_int;
+        if waitpid(pid, &mut st, opts | WNOHANG) == pid { return Some(st); }
+        if now_ns() - t0 > ms * 1_000_000 { return None; }
+        usleep(1000);
+    }
+}
+unsafe fn vms_back(kvm: c_int, want: c_int) -> bool {
+    let t0 = now_ns();
+    while live_vms(kvm) != want { if now_ns() - t0 > 5_000_000_000 { return false; } usleep(1000); }
+    true
+}
+
+/// Written by the vCPU thread of a child, read by the parent (a shared page).
+struct Runs { returned: core::sync::atomic::AtomicU64 }
+struct RunCtx { vcpu: c_int, runs: *const Runs }
+extern "C" fn run_for_ever(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let c = &*(a as *const RunCtx);
+        loop {
+            let _ = vrun(c.vcpu);
+            (*c.runs).returned.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+/// The child's side: a VM whose vCPU runs in a second thread on the same CPU. Halted needs an in-kernel LAPIC.
+unsafe fn vmm_child(n: &[u8], halted: bool, runs: *const Runs) -> c_int {
+    let kvm = open_kvm();
+    if kvm < 0 { _exit(3); }
+    let vcpu = if halted {
+        let Some((_, _, xs)) = split_vm(n, kvm, code!(g_hlt_s, g_hlt_e), 1) else { _exit(4) };
+        xs[0].as_ref().unwrap().vcpu
+    } else {
+        let Some(x) = setup_x(n, kvm, code!(g_touch_s, g_touch_e)) else { _exit(4) };
+        x.vcpu
+    };
+    if pin_one_cpu().is_none() { _exit(5); }
+    static mut CTX: RunCtx = RunCtx { vcpu: -1, runs: null() };
+    CTX = RunCtx { vcpu, runs };
+    let mut t = 0usize;
+    if pthread_create(&mut t, null(), run_for_ever, core::ptr::addr_of_mut!(CTX) as *mut c_void) != 0 { _exit(6); }
+    vcpu
+}
+unsafe fn shared_runs(n: &[u8]) -> Option<*const Runs> {
+    let p = mmap(null_mut(), 4096, 3, 0x21, -1, 0);
+    if p as isize == -1 { fail(n, b"mmap shared errno", errno() as u64); return None; }
+    Some(p as *const Runs)
+}
+
+/// The end of a VMM whose vCPU thread is in KVM_RUN, or switched out in the middle of it, gives everything back.
+unsafe fn ph_vmkill() -> bool {
+    let n = b"vmkill";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    if geteuid() != 0 { return skip(n, b"only root can read the VM count"); }
+    let base = live_vms(kvm);
+    let Some(runs) = shared_runs(n) else { return false };
+    const ROUNDS: u64 = 60;
+    let (Some(obj0), Some(pins0)) = (kobj(b"kvmobj"), kobj(b"pins")) else { return fail(n, b"no kvmobj or pins in /proc/kobjcount", 0) };
+    for round in 0..ROUNDS {
+        let by_kill = round % 2 == 0;
+        let pid = fork();
+        if pid < 0 { return fail(n, b"fork errno", errno() as u64); }
+        if pid == 0 {
+            vmm_child(n, false, runs);
+            // Busy, so that the vCPU thread is often switched out in KVM_RUN when the end comes.
+            let t0 = now_ns();
+            while by_kill || now_ns() - t0 < (20 + round % 7) * 1_000_000 { core::hint::spin_loop(); }
+            _exit(0);
+        }
+        if by_kill {
+            // Wait until the VM exists, then let the guest touch its memory.
+            let t0 = now_ns();
+            while live_vms(kvm) == base && now_ns() - t0 < 5_000_000_000 { usleep(500); }
+            usleep(20_000 + (round % 7) as u32 * 1000);
+            kill(pid, SIGKILL);
+        }
+        let Some(st) = wait_ms(pid, 0, 10_000) else { kill(pid, SIGKILL); return fail(n, b"the VMM did not end in 10 s, round", round) };
+        if st != if by_kill { SIGKILL } else { 0 } { return fail(n, b"wait status", st as u64); }
+        if !vms_back(kvm, base) { return fail(n, b"a VM is left behind, round", round); }
+        // A leaked guest keeps 112 pages pinned. Other programs (a GPU driver) may pin a few meanwhile.
+        let t0 = now_ns();
+        loop {
+            let (obj, pins) = (kobj(b"kvmobj").unwrap_or(u64::MAX), kobj(b"pins").unwrap_or(u64::MAX));
+            if obj <= obj0 && pins <= pins0 + 64 { break; }
+            if now_ns() - t0 > 5_000_000_000 {
+                if obj > obj0 { return fail(n, b"KVM objects left behind", obj - obj0); }
+                return fail(n, b"pinned pages left behind", pins - pins0);
+            }
+            usleep(1000);
+        }
+    }
+    pass(n, b"kill -9 and exit_group with a spinning guest leave no VM, KVM object or pinned page behind")
+}
+
+/// A signal for one thread (there is no libc wrapper to rely on).
+unsafe fn tgkill(tgid: c_int, tid: c_int, sig: c_int) {
+    core::arch::asm!("syscall", inlateout("rax") 234usize => _, in("rdi") tgid as usize, in("rsi") tid as usize, in("rdx") sig as usize,
+        lateout("rcx") _, lateout("r11") _, options(nostack));
+}
+
+/// SIGSTOP and SIGCONT of a VMM: the vCPU thread leaves KVM_RUN for the stop, whether its guest spins or sleeps in HLT.
+unsafe fn ph_vmstop() -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    let n = b"vmstop";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    if geteuid() != 0 { return skip(n, b"only root can read the VM count"); }
+    let base = live_vms(kvm);
+    let Some(runs) = shared_runs(n) else { return false };
+    // 0: spinning guest, 1: halted guest, 2: spinning guest while the main thread waits for the vCPU and gets the signal.
+    for mode in 0..3u64 {
+        let pid = fork();
+        if pid < 0 { return fail(n, b"fork errno", errno() as u64); }
+        if pid == 0 {
+            let vcpu = vmm_child(n, mode == 1, runs);
+            loop {
+                usleep(1000);
+                let mut r = Regs::default();
+                if mode == 2 && ioctl(vcpu, KVM_GET_REGS, &mut r as *mut Regs) != 0 { _exit(7); }
+            }
+        }
+        let t0 = now_ns();
+        while live_vms(kvm) == base && now_ns() - t0 < 5_000_000_000 { usleep(500); }
+        usleep(100_000);
+        let mut why: Option<&[u8]> = None;
+        for _ in 0..10 {
+            let before = (*runs).returned.load(SeqCst);
+            if mode == 2 { tgkill(pid, pid, SIGSTOP); } else { kill(pid, SIGSTOP); }
+            match wait_ms(pid, WUNTRACED, 5000) {
+                Some(st) if st & 0xffff == (SIGSTOP << 8) | 0x7f => {}
+                _ => { why = Some(b"no stop status within 5 s, mode"); break; }
+            }
+            // Longer than the 100 ms after which a halted vCPU looks: all threads are parked now.
+            usleep(150_000);
+            let parked = (*runs).returned.load(SeqCst);
+            usleep(50_000);
+            if (*runs).returned.load(SeqCst) != parked { why = Some(b"the vCPU thread runs in a stopped process, mode"); break; }
+            kill(pid, SIGCONT);
+            let t0 = now_ns();
+            while (*runs).returned.load(SeqCst) == before && now_ns() - t0 < 5_000_000_000 { usleep(1000); }
+            if (*runs).returned.load(SeqCst) == before { why = Some(b"KVM_RUN did not return for the stop, mode"); break; }
+            usleep(5000);
+        }
+        kill(pid, SIGKILL);
+        let ended = wait_ms(pid, 0, 10_000);
+        if let Some(w) = why { return fail(n, w, mode); }
+        if ended != Some(SIGKILL) { return fail(n, b"end after SIGKILL, mode", mode); }
+        if !vms_back(kvm, base) { return fail(n, b"a VM is left behind, mode", mode); }
+    }
+    pass(n, b"SIGSTOP and SIGCONT reach a VMM with a spinning guest, a halted one, and a thread that waits for the vCPU")
+}
+
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 40] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
     (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
-    (b"specctrl", ph_specctrl), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev),
+    (b"specctrl", ph_specctrl), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev), (b"vcpushare", ph_vcpushare),
+    (b"flushshare", ph_flushshare), (b"vmkill", ph_vmkill), (b"vmstop", ph_vmstop),
 ];
 

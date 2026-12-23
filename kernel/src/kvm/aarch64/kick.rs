@@ -46,9 +46,9 @@ impl Vcpu {
     /// (monotonic; `u64::MAX` = none), a kick, or a signal. Spurious returns are fine:
     /// the run loop re-evaluates everything.
     pub fn block_until(&self, deadline_ns: u64) {
-        kenv::block_on_poll_prepare_masked(deadline_ns, self.wait_tag);
+        kenv::block_on_poll_prepare_masked(deadline_ns.min(kenv::monotonic_ns().saturating_add(super::super::MAX_BLOCK_NS)), self.wait_tag);
         // Re-check after publishing "blocked": a kick that raced us is not lost.
-        if self.req.load(Ordering::SeqCst) != 0 || kenv::has_deliverable_signal()
+        if self.req.load(Ordering::SeqCst) != 0 || kenv::signal_pending()
             || unsafe { (*self.run_ptr()).immediate_exit } != 0 {
             kenv::block_on_poll_cancel();
             return;

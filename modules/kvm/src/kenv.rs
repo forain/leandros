@@ -15,7 +15,10 @@ use kmod_abi::sys;
 #[inline(always)] pub fn monotonic_ns() -> u64 { unsafe { sys::kapi_monotonic_ns() } }
 #[inline(always)] pub fn realtime_ns() -> u64 { unsafe { sys::kapi_realtime_ns() } }
 #[inline(always)] pub fn preempt_check() { unsafe { sys::kapi_kvm_preempt_check() } }
-#[inline(always)] pub fn has_deliverable_signal() -> bool { unsafe { sys::kapi_kvm_has_signal() } }
+#[inline(always)] pub fn signal_pending() -> bool { unsafe { sys::kapi_kvm_has_signal() } }
+#[inline(always)] pub fn fatal_signal_pending() -> bool { unsafe { sys::kapi_kvm_fatal_signal() } }
+#[inline(always)] pub fn host_admin() -> bool { unsafe { sys::kapi_host_capable(21) } }
+#[inline(always)] pub fn must_finish(on: bool) { unsafe { sys::kapi_kvm_must_finish(on) } }
 #[inline(always)] pub unsafe fn cpu_id() -> usize { unsafe { sys::kapi_kvm_cpu_id() } }
 #[inline(always)] pub fn set_vcpu_in_guest(in_guest: bool) { unsafe { sys::kapi_kvm_set_vcpu_mode(in_guest) } }
 #[inline(always)] pub fn block_on_poll_prepare_masked(deadline_ns: u64, tag: u64) { unsafe { sys::kapi_kvm_block_prepare(deadline_ns, tag) } }

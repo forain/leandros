@@ -89,14 +89,19 @@ Values of the guest and the VMM that the host loads into registers are checked f
 
 A REP string instruction on a device inside the kernel (LAPIC page, ioeventfd) goes back to the run loop after 64 device accesses, reads and writes together (one more if the 64th was the read of a `MOVS` or `OUTS`), and after 1024 iterations on RAM. The registers then stand between two iterations. So the longest work between two checks for a signal does not depend on the guest's count (`emul::KernelBudget`).
 
-Guest tests: `kvmtest hostregs`, `xsetbvcpl`, `repdev`.
+A vCPU's state is behind a sleeping lock that KVM_RUN holds (`RunLock`), so the timer tick can take the CPU from a guest that only computes. The switch happens at the top of the run loop only: `svm::run` ends without a reschedule, because until the loop has cleared the vCPU's "in guest" marks an NPT flush waits for it with interrupts off.
+
+- An ioctl of another thread on the same vCPU sleeps until KVM_RUN returns. Only the death of the process ends that wait (`EINTR`); a second KVM_RUN returns `EINTR` for any signal. A waiter that gets another signal (`SIGSTOP`, say) makes the running KVM_RUN return `EINTR`, takes its turn and then handles the signal. The lock is not fair: a thread that calls KVM_RUN in a loop can keep the others waiting, so kick it out first.
+- Every ioctl on a VM, vCPU or device is a `must_finish` section: a kill of the process waits until the thread has let go of its references. A group stop waits as well, so the run loop returns `EINTR` for both, and a halted vCPU wakes at least every 100 ms to look.
+
+Guest tests: `kvmtest hostregs`, `xsetbvcpl`, `repdev`, `vcpushare`, `flushshare` (memory changes from a thread on the CPU of a spinning guest), `vmkill` (kill -9 and exit_group leave no VM, no KVM object and no pinned page behind, counted by `/proc/kobjcount`), `vmstop` (SIGSTOP and SIGCONT with a spinning and a halted guest, and with a thread that waits for the vCPU).
 
 ### Trust model
 
 - **Default (`ibpb_exit`)**: guests are treated as untrusted. A guest cannot steer the host's or another guest's indirect branches or returns through predictor state it trained. Use this for anything that runs code you do not control.
 - **`kvm.srso=off`**: the per-exit IBPB is dropped. Do this **only when every guest is trusted** (a build farm running images you made, benchmarking): a hostile guest can then attempt SRSO-style host attacks. The other mitigations above (RSB fill, IBPB on VMCB switch, AutoIBRS) stay on.
 - The knob is boot-time only. There is no runtime switch, so a user with `/dev/kvm` cannot turn the protection off.
-- LeandrOS private, read-only `KVM_CHECK_EXTENSION` answers for tests: `0x7ff00001` = 1 with `ibpb_exit`, 0 with `off`; `0x7ff00002` = exit IBPBs issued since boot (low 31 bits).
+- LeandrOS private, read-only `KVM_CHECK_EXTENSION` answers for tests: `0x7ff00001` = 1 with `ibpb_exit`, 0 with `off`; `0x7ff00002` = exit IBPBs issued since boot (low 31 bits); `0x7ff00003` = VMs that exist now, 0 for everybody but root.
 
 ### Cost of the default
 
