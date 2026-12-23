@@ -221,6 +221,30 @@ impl<T> Bucket<T> {
     }
 }
 
+/// Regular files that were seen without file capabilities (see `Serve::drop_caps`): per shard a count of the changes, so that an
+/// answer from before one is not kept, and the last few inode numbers. A number that is given to a new file stays right: a new
+/// file has none.
+struct NoCap(Box<[Mutex<(u64, [Option<u64>; 4], usize)>]>);
+impl NoCap {
+    fn new() -> NoCap { NoCap((0..64).map(|_| Mutex::new((0, [None; 4], 0))).collect::<Vec<_>>().into_boxed_slice()) }
+    fn sh(&self, ino: u64) -> &Mutex<(u64, [Option<u64>; 4], usize)> { &self.0[fnv(ino, b"") % self.0.len()] }
+    fn has(&self, ino: u64) -> bool { self.sh(ino).lock().1.contains(&Some(ino)) }
+    fn gen(&self, ino: u64) -> u64 { self.sh(ino).lock().0 }
+    /// `gen`: what `gen` said before the filesystem was asked.
+    fn put(&self, ino: u64, gen: u64) {
+        let mut s = self.sh(ino).lock();
+        if s.0 != gen || s.1.contains(&Some(ino)) { return; }
+        let at = s.2 % 4;
+        s.1[at] = Some(ino);
+        s.2 = at + 1;
+    }
+    fn forget(&self, ino: u64) {
+        let mut s = self.sh(ino).lock();
+        s.0 += 1;
+        for e in s.1.iter_mut() { if *e == Some(ino) { *e = None; } }
+    }
+}
+
 fn fnv(parent: u64, name: &[u8]) -> usize {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ parent.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     for &b in name { h ^= b as u64; h = h.wrapping_mul(0x0000_0100_0000_01B3); }
@@ -363,6 +387,7 @@ pub struct Serve {
     /// entries instead of every per-CPU entry (`cgen`, which still validates the whole-path entries).
     ngen: Box<[AtomicU64]>,
     igen: Box<[AtomicU64]>,
+    nocap: NoCap,
     dc: Split<Mutex<Bucket<DEnt>>, 2, { DBUCKETS / 2 }>,
     ic: Split<Mutex<Bucket<IEnt>>, 1, IBUCKETS>,
     files: Files,
@@ -565,6 +590,7 @@ impl Serve {
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
+            nocap: NoCap::new(),
             lc: Split::new(|| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }),
             dc: Split::new(|| Mutex::new(Bucket::new())), ic: Split::new(|| Mutex::new(Bucket::new())),
             files: Files::new(), stats: Stats::default(),
@@ -653,6 +679,7 @@ impl Serve {
     pub fn inval_inode_nocb(&self, ino: u64, off: u64, len: u64) { self.inval_inode_cb(ino, off, len, false); }
     fn inval_inode_cb(&self, ino: u64, off: u64, len: u64, cb: bool) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
+        self.nocap.forget(ino);
         let g = &self.igen[gi_ino(ino)];
         g.fetch_add(1, SeqCst);
         self.ic[fnv(ino, b"") % IBUCKETS].lock().v.retain(|e| e.ino != ino);

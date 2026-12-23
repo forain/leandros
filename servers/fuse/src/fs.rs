@@ -62,8 +62,8 @@ pub struct FuseFs {
     pub(crate) sv: kenv::ServeBind,
     pub ctr: Counters,
     pc: Pc,
-    /// The daemon answered ENOSYS: POLL / IOCTL / COPY_FILE_RANGE / FALLOCATE / RENAME2 are not asked again.
-    no_poll: AtomicBool, no_ioctl: AtomicBool, no_copy: AtomicBool, no_falloc: AtomicBool, no_rename2: AtomicBool, no_flush: AtomicBool,
+    /// The daemon answered ENOSYS: POLL / IOCTL / COPY_FILE_RANGE / FALLOCATE / RENAME2 / GETXATTR are not asked again.
+    no_poll: AtomicBool, no_ioctl: AtomicBool, no_copy: AtomicBool, no_falloc: AtomicBool, no_rename2: AtomicBool, no_flush: AtomicBool, no_getxattr: AtomicBool,
     /// Bumped by FUSE_NOTIFY_POLL (the poll edge counter).
     poll_gen: AtomicU64,
 }
@@ -115,7 +115,7 @@ impl FuseFs {
         nodes.insert(1, Node { nlookup: 1, kind: S_IFDIR, gen: 0, tick: 0, busy: 0, gone: false });
         FuseFs {
             tr, cfg, sv: kenv::ServeBind::new(), ctr: Counters::default(), pc: Pc::new(),
-            no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), no_falloc: AtomicBool::new(false), no_rename2: AtomicBool::new(false), no_flush: AtomicBool::new(false), poll_gen: AtomicU64::new(0),
+            no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), no_falloc: AtomicBool::new(false), no_rename2: AtomicBool::new(false), no_flush: AtomicBool::new(false), no_getxattr: AtomicBool::new(false), poll_gen: AtomicU64::new(0),
             st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
         }
     }
@@ -673,10 +673,12 @@ impl InodeOps for FuseFs {
     }
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
         self.known(ino)?;
+        if self.no_getxattr.load(Relaxed) { return Err(EOPNOTSUPP); }
         let full = xname(ns, name);
         let mut h = [0u8; 8];
         p32(&mut h, 0, 1 << 16);
-        let r = self.call(GETXATTR, ino.0, &Self::cr(&Self::cx_now()), &[&h, &nul(&full)]).map_err(|e| if e == ENOSYS { EOPNOTSUPP } else { e })?;
+        // (every write asks for the file capabilities)
+        let r = self.call(GETXATTR, ino.0, &Self::cr(&Self::cx_now()), &[&h, &nul(&full)]).map_err(|e| if e == ENOSYS { self.no_getxattr.store(true, Relaxed); EOPNOTSUPP } else { e })?;
         if r.len() > 1 << 16 { return Err(EIO); }
         out.extend_from_slice(&r);
         Ok(r.len())
