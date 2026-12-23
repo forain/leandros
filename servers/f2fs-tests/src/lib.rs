@@ -8,6 +8,91 @@ pub mod slotmag;
 #[cfg(test)]
 #[path = "../../f2fs/src/errdevs.rs"]
 mod errdevs;
+#[cfg(test)]
+extern crate alloc;
+#[cfg(test)]
+#[path = "../../f2fs/src/trim_scan.rs"]
+mod trim_scan;
+
+#[cfg(test)]
+mod trim_tests {
+    use super::trim_scan::*;
+    use std::collections::BTreeMap;
+
+    const A: Area = Area { main: 1000, segs: 100, bps: 512 };
+    const ALL: (u64, u64) = (0, u64::MAX);
+    const FREE: [u64; 8] = [0; 8];
+
+    fn run(seg: u32, range: (u64, u64), min: u32, take: u32, map: impl FnMut(u32) -> Seg) -> (Option<Next>, Vec<(u32, u32)>, BTreeMap<u32, [u64; 8]>) {
+        let (mut runs, mut hold) = (Vec::with_capacity(1024), BTreeMap::new());
+        // Something of the batch before: must never survive.
+        runs.push((1, 1));
+        hold.insert(99, [!0; 8]);
+        let n = collect(A, seg, range, min, take, 1024, &mut runs, &mut hold, map);
+        (n, runs, hold)
+    }
+
+    /// The runs and the held blocks are the same set, and none of them is busy or outside the range.
+    fn check(runs: &[(u32, u32)], hold: &BTreeMap<u32, [u64; 8]>, range: (u64, u64), busy: impl Fn(u32, u32) -> bool) {
+        let mut named = BTreeMap::new();
+        for &(at, n) in runs {
+            for b in at..at + n {
+                assert!((range.0..range.1).contains(&(b as u64)), "block {b} is outside the range");
+                let o = b - A.main as u32;
+                assert!(o / 512 < A.segs && !busy(o / 512, o % 512), "block {b} is in use");
+                named.entry(o / 512).or_insert([0u64; 8])[(o % 512) as usize / 64] |= 1 << (o % 64);
+            }
+        }
+        assert_eq!(&named, hold);
+    }
+
+    #[test]
+    fn an_unreadable_map_ends_the_batch_with_nothing() {
+        for bad in [0u32, 1, 54, 55, 63] {
+            let (n, runs, hold) = run(0, ALL, 1, 64, |s| if s == bad { Seg::Unread } else { Seg::Busy(FREE) });
+            assert!(n.is_none() && runs.is_empty() && hold.is_empty(), "segment {bad}");
+        }
+    }
+
+    #[test]
+    fn only_free_blocks_in_the_range_are_named() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+        for round in 0..300u64 {
+            let maps: Vec<[u64; 8]> = (0..100).map(|_| core::array::from_fn(|_| match round % 3 { 0 => rnd(), 1 => rnd() & rnd() & rnd(), _ => rnd() | rnd() | rnd() })).collect();
+            let lo = rnd() % 60_000;
+            let range = (lo, lo + rnd() % 60_000);
+            let min = 1 + (rnd() % 20) as u32;
+            let busy = |s: u32, b: u32| s % 7 == 3 || maps[s as usize][b as usize / 64] >> (b % 64) & 1 != 0;
+            let mut seg = 0;
+            loop {
+                let (n, runs, hold) = run(seg, range, min, 64, |s| if s % 7 == 3 { Seg::Skip } else { Seg::Busy(maps[s as usize]) });
+                check(&runs, &hold, range, busy);
+                assert!(runs.iter().all(|r| r.1 >= min) && runs.len() <= 1024);
+                let n = n.unwrap();
+                if n.end { break; }
+                assert!(n.seg > seg);
+                seg = n.seg;
+            }
+        }
+    }
+
+    #[test]
+    fn neighbours_join_and_the_batch_is_bounded() {
+        let (n, runs, hold) = run(2, ALL, 1, 3, |_| Seg::Busy(FREE));
+        assert_eq!((runs, hold.len(), n.unwrap().seg), (vec![(1000 + 2 * 512, 3 * 512)], 3, 5));
+    }
+
+    #[test]
+    fn mark_covers_exactly_the_blocks_of_the_area() {
+        let mut m = BTreeMap::new();
+        mark(A, &mut m, 1000 + 510, 4);
+        assert_eq!(m, BTreeMap::from([(0, [0, 0, 0, 0, 0, 0, 0, 3 << 62]), (1, [3, 0, 0, 0, 0, 0, 0, 0])]));
+        mark(A, &mut m, 998, 2); // before the area
+        mark(A, &mut m, 1000 + 100 * 512, 9); // behind it
+        assert_eq!(m.len(), 2);
+    }
+}
 
 #[cfg(test)]
 mod errdevs_tests {

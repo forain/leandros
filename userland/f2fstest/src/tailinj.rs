@@ -1,9 +1,10 @@
-//! `f2fstest tailinj DIR SITE N umount|sync|bigumount|bigsync|coldumount|coldsync`: files in rounds (each round deletes a third of the previous one's and ends
+//! `f2fstest tailinj DIR SITE N umount|sync|bigumount|bigsync|coldumount|coldsync|coldtrim`: files in rounds (each round deletes a third of the previous one's and ends
 //! with a checkpoint, so both checkpoint packs hold valid, different summaries), then one more round whose checkpoint
 //! runs with the N-th `SITE` failure of /proc/sys/vm/failnth armed (0: none; `N+`: all from the N-th). The big ones add
 //! 2400 empty files to the first round and change the mode of every other one in the last: 1200 old inode blocks, none
 //! next to another, so the journal needs a second index block and the write batch 1200 pieces.
-//! The cold ones drop f2fs's clean blocks before the failure is armed: the checkpoint reads its tables again. The host (f2fstailtest.py) checks the
+//! The cold ones drop f2fs's clean blocks before the failure is armed: the checkpoint reads its tables again.
+//! coldtrim syncs first, so that not the checkpoint but the search for free blocks of FITRIM reads them. The host (f2fstailtest.py) checks the
 //! volume with Linux. Prints `TAILINJ op=<result> fired=<failures>`.
 
 use leandros_libc::*;
@@ -11,8 +12,12 @@ use crate::churn::{out, out_dec};
 
 #[cfg(target_arch = "aarch64")]
 const SYS_SYNCFS: usize = 267;
+#[cfg(target_arch = "aarch64")]
+const SYS_IOCTL: usize = 29;
 #[cfg(target_arch = "x86_64")]
 const SYS_SYNCFS: usize = 306;
+#[cfg(target_arch = "x86_64")]
+const SYS_IOCTL: usize = 16;
 
 const ROUNDS: usize = 5;
 const FILES: usize = 40;
@@ -61,6 +66,17 @@ unsafe fn syncfs(dir: *const u8) -> isize {
     r
 }
 
+/// FITRIM over the whole volume.
+unsafe fn fitrim(dir: *const u8) -> isize {
+    const FITRIM: usize = 0xC018_5879;
+    let mut range = [0u64, u64::MAX, 0];
+    let fd = open(dir, O_RDONLY, 0);
+    if fd < 0 { return -9; }
+    let r = leandros_libc::syscall::syscall3(SYS_IOCTL, fd as usize, FITRIM, range.as_mut_ptr() as usize) as isize;
+    close(fd);
+    r
+}
+
 /// The failures fired so far, all sites (every number of failnth but the first).
 unsafe fn fired() -> u64 {
     let fd = open(b"/proc/sys/vm/failnth\0".as_ptr(), O_RDONLY, 0);
@@ -91,12 +107,13 @@ pub unsafe fn tailinj(dir: &[u8], site: &[u8], n: &[u8], op: &[u8]) -> i32 {
     }
     if !round(dir, ROUNDS - 1) { out(b"TAILINJ setup failed\n"); return 2; }
     if big { for i in (0..BIG).step_by(2) { if chmod(big_name(&mut nb, dir, i), 0o600) != 0 { out(b"TAILINJ setup failed\n"); return 2; } } }
+    if op == b"trim" && syncfs(db.as_ptr()) != 0 { out(b"TAILINJ setup failed\n"); return 2; }
     if cold {
         let fd = open(b"/proc/f2fsdropcache\0".as_ptr(), O_RDONLY, 0);
         if fd < 0 { out(b"TAILINJ setup failed\n"); return 2; }
         close(fd);
         // The server drops them at its next request.
-        if chmod(db.as_ptr(), 0o700) != 0 { out(b"TAILINJ setup failed\n"); return 2; }
+        if op != b"trim" && chmod(db.as_ptr(), 0o700) != 0 { out(b"TAILINJ setup failed\n"); return 2; }
     }
     let before = fired();
     if n != b"0" {
@@ -109,7 +126,11 @@ pub unsafe fn tailinj(dir: &[u8], site: &[u8], n: &[u8], op: &[u8]) -> i32 {
         if fd < 0 || write(fd, c.as_ptr(), l) != l as _ { out(b"TAILINJ cannot arm\n"); return 2; }
         close(fd);
     }
-    let r = if op == b"umount" { umount2(db.as_ptr(), 0) as isize } else { syncfs(db.as_ptr()) };
+    let r = match op {
+        b"umount" => umount2(db.as_ptr(), 0) as isize,
+        b"trim" => fitrim(db.as_ptr()),
+        _ => syncfs(db.as_ptr()),
+    };
     out(if r == 0 { b"TAILINJ op=ok" } else { b"TAILINJ op=failed" });
     out(b" fired="); out_dec(fired() - before); out(b"\n");
     0

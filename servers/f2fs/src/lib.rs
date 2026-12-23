@@ -26,6 +26,7 @@ mod errdevs;
 mod durable;
 mod ownerfix;
 mod trim;
+mod trim_scan;
 pub use ownerfix::scan_by_port as owner_scan_by_port;
 mod fsimpl;
 
@@ -1795,7 +1796,11 @@ struct MountState {
     /// failed.
     prot_inflight: alloc::collections::BTreeMap<u32, SegMap>,
     /// Free blocks a FITRIM is discarding with the lock dropped (`trim`): not to be allocated until it is done.
-    trim_hold: alloc::collections::BTreeMap<u32, SegMap>,
+    trim_hold: trim::SegMaps,
+    /// Free blocks whose discard failed, perhaps only by a timeout: never allocated again before the next boot.
+    trim_lost: trim::SegMaps,
+    /// Held by a running FITRIM; an unmount takes it after setting `unmounting`.
+    trim_lock: trim::Lock,
     /// The allocator ran out of space this run while protected blocks
     /// existed: `with_mount` runs a checkpoint and retries the request.
     space_short:  bool,
@@ -4802,8 +4807,15 @@ pub(crate) fn sit_entry_loc(ms: &MountState, seg: u32) -> (u64, usize) {
 /// Segment `seg`'s blocks that may not be allocated: valid now, or freed
 /// since the last durable checkpoint.
 fn seg_busy_map(ms: &mut MountState, seg: u32) -> SegMap {
+    // Not read: a run that is done again takes anything; after a failed read nothing there may be used.
+    seg_map(ms, seg).unwrap_or(if ms.cache.poisoned() { [0; 8] } else { [u64::MAX; 8] })
+}
+
+/// [`seg_busy_map`]; None when the SIT block is not in memory: it could not be read, or this run is done again with it.
+fn seg_map(ms: &mut MountState, seg: u32) -> Option<SegMap> {
     let (blkno, off) = sit_entry_loc(ms, seg);
-    let blk = ms.cache.read(ms.dev, blkno);
+    let i = ms.cache.load(ms.dev, blkno)?;
+    let blk = ms.cache.data(i);
     let mut m: SegMap = [0; 8];
     for (w, word) in m.iter_mut().enumerate() {
         let o = off + SIT_VMAP_OFF + w * 8;
@@ -4813,7 +4825,7 @@ fn seg_busy_map(ms: &mut MountState, seg: u32) -> SegMap {
         *word = u64::from_le_bytes(bytes);
     }
     for (w, word) in m.iter_mut().enumerate() { *word |= prot_word(ms, seg, w); }
-    m
+    Some(m)
 }
 
 /// First usable block of `seg` at or after `from`.
@@ -4906,13 +4918,15 @@ fn prot_note_free(ms: &mut MountState, seg: u32, b: u32) {
 }
 
 fn prot_word(ms: &MountState, seg: u32, w: usize) -> u64 {
-    let hold = if ms.trim_hold.is_empty() { 0 } else { ms.trim_hold.get(&seg).map_or(0, |m| m[w]) };
+    let mut hold = if ms.trim_hold.is_empty() { 0 } else { ms.trim_hold.get(&seg).map_or(0, |m| m[w]) };
+    if !ms.trim_lost.is_empty() { hold |= ms.trim_lost.get(&seg).map_or(0, |m| m[w]); }
     ms.prot_pending.get(&seg).map_or(0, |m| m[w]) | ms.prot_inflight.get(&seg).map_or(0, |m| m[w]) | hold
 }
 
 fn prot_any(ms: &MountState, seg: u32) -> bool {
     ms.prot_pending.contains_key(&seg) || ms.prot_inflight.contains_key(&seg)
         || (!ms.trim_hold.is_empty() && ms.trim_hold.contains_key(&seg))
+        || (!ms.trim_lost.is_empty() && ms.trim_lost.contains_key(&seg))
 }
 
 fn prot_nonempty(ms: &MountState) -> bool {
@@ -9100,6 +9114,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).prot_pending).write(alloc::collections::BTreeMap::new());
         core::ptr::addr_of_mut!((*p).prot_inflight).write(alloc::collections::BTreeMap::new());
         core::ptr::addr_of_mut!((*p).trim_hold).write(alloc::collections::BTreeMap::new());
+        core::ptr::addr_of_mut!((*p).trim_lost).write(trim::lost_take(dev_idx));
+        core::ptr::addr_of_mut!((*p).trim_lock).write(alloc::sync::Arc::new(sched::ksync::KMutex::new(())));
         core::ptr::addr_of_mut!((*p).space_short).write(false);
         core::ptr::addr_of_mut!((*p).dio_ino).write(None);
         core::ptr::addr_of_mut!((*p).dio_refused).write(false);
@@ -9457,12 +9473,13 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
                 Some(m) => {
                     if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { return Some(-16); }
                     m.unmounting = true;
-                    Some(m.port)
+                    Some((m.port, m.trim_lock.clone()))
                 }
                 None => None,
             }
         };
-        if early_port.is_some() { trim::drain(); }
+        // Wait for the FITRIM batch on its way; `unmounting` ends that FITRIM and lets no other start.
+        let early_port = early_port.map(|(port, trim)| { drop(trim.lock()); port });
         let early_sv = early_port.and_then(fsimpl::unregister_early);
         let g = lock_mounts();
         let cur = g.iter().flatten().find(|m| m.mount_prefix == mount_point).map(|m| m.port);
@@ -9528,6 +9545,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
             // us, so release its pins now.
             MMAP_PINS.lock().retain(|&(p, _)| p != ms.port);
             ro_overlay_clear(ms.dev);
+            trim::lost_keep(ms.dev, core::mem::take(&mut ms.trim_lost));
             // Close IPC port (implicitly unregisters handler)
             port::close(ms.port);
             // Unregister from VFS
