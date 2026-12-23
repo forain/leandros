@@ -388,6 +388,7 @@ impl InodeOps for RamFs {
         let exists = n.xattrs.contains_key(&key);
         if flags & 1 != 0 && exists { return Err(EEXIST); }
         if flags & 2 != 0 && !exists { return Err(ENODATA); }
+        if ns == XattrNs::System && name == b"posix_acl_access" { n.attr.mode &= !seen.acl_drops(); }
         n.xattrs.insert(key, v.to_vec());
         Ok(())
     }

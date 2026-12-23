@@ -496,7 +496,17 @@ pub(crate) fn xattr(m: &XMount, rw: &rw::Rw, ino: u64, ns: XattrNs, name: &[u8],
         live(xl, ino)?;
         as_seen(xl, ino, seen)?;
         match v {
-            Some((val, flags)) => ops_ns::xattr_set(xl, &CFG, ino, &full, val, flags, now),
+            Some((val, flags)) => {
+                // Set-gid goes first, and comes back if the ACL is refused: ended in between, the file has a bit too few and
+                // never one too many. (The permission bits stay, so an ACL that is there is not touched by this.)
+                let mode = be16(&xl.inode_view(ino)?, 2);
+                let kept = mode & !(seen.acl_drops() as u16);
+                let bits = |m: u16| ops_ns::SetAttr { mode: Some(m & 0o7777), ..Default::default() };
+                if kept != mode { ops_ns::setattr(xl, &CFG, ino, &bits(kept), now)?; }
+                let r = ops_ns::xattr_set(xl, &CFG, ino, &full, val, flags, now);
+                if r.is_err() && kept != mode { let _ = ops_ns::setattr(xl, &CFG, ino, &bits(mode), now); }
+                r
+            }
             None => ops_ns::xattr_remove(xl, &CFG, ino, &full, now),
         }
     })

@@ -293,8 +293,15 @@ impl Serve {
         Ok(0)
     }
 
-    /// After an access ACL was set by `c`: set-gid goes unless the caller is in the file's group or has CAP_FSETID over it (Linux
-    /// `posix_acl_update_mode`; whether the group may execute does not matter). The mode is read again: the ACL just changed it.
+    /// The mode an inode with `at` keeps when `c` sets its access ACL: set-gid goes unless the caller is in the file's group or has
+    /// CAP_FSETID over it (Linux `posix_acl_update_mode`; whether the group may execute does not matter).
+    fn acl_mode(&self, at: &Attr, c: &xattr::Cred) -> u32 {
+        let cur = at.mode & 0o7777;
+        if self.noperm { return cur; }
+        xattr::chmod_filter_mode_c(c, &xattr::FileMeta { mode: at.mode as u16, uid: at.uid, gid: at.gid }, cur)
+    }
+    /// After an access ACL was set by `c`: the same for a filesystem that does not do it with the ACL (`sa::ACL_SGID`: an overlay
+    /// over a path, an older module); for the others there is nothing left to do. The mode is read again: the ACL just changed it.
     /// A remote filesystem's server decides that itself.
     fn acl_drop_sgid(&self, n: &Node, c: &xattr::Cred, cx: &Cx) -> R<()> {
         if self.info.features.has(FsFeatures::REMOTE) || self.noperm { return Ok(()); }
@@ -304,7 +311,7 @@ impl Serve {
             // Given away since: a chown has its own rule for the bit, and the caller has no say any more.
             if at.uid != n.v.attr.uid { return Ok(()); }
             let cur = at.mode & 0o7777;
-            let mode = xattr::chmod_filter_mode_c(c, &xattr::FileMeta { mode: at.mode as u16, uid: at.uid, gid: at.gid }, cur);
+            let mode = self.acl_mode(&at, c);
             if mode == cur { return Ok(()); }
             // (as the caller: who may set the ACL may change the mode, and `CX_KILLPRIV` keeps set-gid without group execute)
             match self.fs.setattr(Ino(n.ino), &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }.if_same(&at), cx) {
@@ -656,6 +663,8 @@ impl Serve {
                     }
                     let _pin = self.pin(&n)?;
                     if ns == XattrNs::Security { self.nocap.forget(n.ino); }
+                    let mut now = now;
+                    if idx == xattr::IDX_ACL_ACCESS && now.mask & sa::IF_SAME != 0 && self.acl_mode(&n.v.attr, c) != n.v.attr.mode & 0o7777 { now.mask |= sa::ACL_SGID; }
                     let r = self.fs.xattr_change(Ino(n.ino), ns, name, Some(&val), a(4) as u32, &now);
                     if ns == XattrNs::Security { self.nocap.forget(n.ino); }
                     if r.is_ok() && idx == xattr::IDX_ACL_ACCESS { self.acl_drop_sgid(&n, c, cx) } else { r }

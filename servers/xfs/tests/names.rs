@@ -409,6 +409,41 @@ fn an_attribute_needs_the_checked_owner() {
     end(m);
 }
 
+/// An access ACL that takes set-gid takes it with the permission bits; one that is refused leaves the mode as it was.
+#[test]
+fn an_acl_takes_set_gid() {
+    let _g = no_faults();
+    let Some(m) = mount() else { return };
+    let fs = &*m.fs;
+    let f = touch(fs, fs.root(), "f", 1).unwrap().ino;
+    let acl = |e: &[(u16, u16, u32)]| -> Vec<u8> {
+        let mut v = 2u32.to_le_bytes().to_vec();
+        for (t, p, id) in e { v.extend(t.to_le_bytes()); v.extend(p.to_le_bytes()); v.extend(id.to_le_bytes()); }
+        v
+    };
+    const NO: u32 = u32::MAX;
+    let good = acl(&[(1, 7, NO), (2, 5, 9), (4, 5, NO), (0x10, 5, NO), (0x20, 1, NO)]);
+    let twice = acl(&[(1, 7, NO), (2, 5, 9), (2, 4, 9), (4, 5, NO), (0x10, 5, NO), (0x20, 1, NO)]);
+    let set = |v: &[u8], more: u32| {
+        let mut seen = SetAttr::default().if_same(&fs.getattr(f).unwrap());
+        seen.mask |= more;
+        fs.xattr_change(f, XattrNs::System, b"posix_acl_access", Some(v), 0, &seen)
+    };
+    let mode = || fs.getattr(f).unwrap().mode & 0o7777;
+    let chmod = |mode: u32| fs.setattr(f, &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &cx(0)).unwrap();
+    chmod(0o6755);
+    assert!(set(&twice, sa::ACL_SGID).is_err());
+    assert_eq!(mode(), 0o6755);
+    set(&good, 0).unwrap();
+    assert_eq!(mode(), 0o6751, "nobody asked for the bit");
+    set(&good, sa::ACL_SGID).unwrap();
+    assert_eq!(mode(), 0o4751);
+    let mut v = Vec::new();
+    fs.xattr_get(f, XattrNs::System, b"posix_acl_access", &mut v).unwrap();
+    assert_eq!(v, good);
+    end(m);
+}
+
 /// The comparison is part of the change: once a chown has returned, no attribute is set for the owner before it.
 #[test]
 fn a_chown_beside_an_attribute_change() {

@@ -21,8 +21,9 @@ impl Host for Users {
     fn redirect(&self, _: &[u8], _: &[u8]) {}
 }
 
-/// A file system that lets another change in before the next `setattr` or (not with `late`) `xattr_change`.
-struct Between { inner: Arc<RamFs>, first: Mutex<Option<SetAttr>>, late: bool }
+/// A file system that lets another change in before the next `setattr` or (not with `late`) `xattr_change`. An `old` one does not
+/// know `sa::ACL_SGID`.
+struct Between { inner: Arc<RamFs>, first: Mutex<Option<SetAttr>>, late: bool, old: bool }
 impl Between {
     fn other(&self, i: Ino) {
         let first = self.first.lock().unwrap().take();
@@ -46,7 +47,8 @@ impl InodeOps for Between {
     }
     fn xattr_change(&self, i: Ino, ns: XattrNs, n: &[u8], v: Option<&[u8]>, f: u32, seen: &SetAttr) -> R<()> {
         if !self.late { self.other(i); }
-        self.inner.xattr_change(i, ns, n, v, f, seen)
+        let seen = SetAttr { mask: if self.old { seen.mask & !sa::ACL_SGID } else { seen.mask }, ..*seen };
+        self.inner.xattr_change(i, ns, n, v, f, &seen)
     }
     fn readdir(&self, d: Ino, c: u64, p: bool, s: &mut dyn DirSink) -> R<()> { self.inner.readdir(d, c, p, s) }
     fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { self.inner.readlink(i, o) }
@@ -69,7 +71,7 @@ fn race_in(uid: u32, gid: u32, mode: u32, first: SetAttr, op: impl Fn(&Serve, u6
     let f = ram.create(ram.root(), b"f", NewNode::Reg, 0o644, &Cx::root()).unwrap().ino;
     ram.setattr(f, &SetAttr { mask: sa::UID | sa::GID, uid, gid, ..SetAttr::default() }, &Cx::root()).unwrap();
     ram.setattr(f, &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &Cx::root()).unwrap();
-    let fs = Arc::new(Between { inner: ram.clone(), first: Mutex::new(Some(first)), late: false });
+    let fs = Arc::new(Between { inner: ram.clone(), first: Mutex::new(Some(first)), late: false, old: false });
     let sv = Serve::new(fs, "/mnt");
     let name = std::ffi::CString::new("/mnt/f").unwrap();
     let r = op(&sv, name.as_ptr() as u64, f);
@@ -138,7 +140,8 @@ fn times_and_acls_of_a_file_given_away_are_refused() {
     assert_eq!(race(1, 0o600, owner(2), |sv, f, _| call(sv, 1, VFS_SETXATTR, &[f, user, 0, 0, 0])).0, -13);
 }
 
-/// Setting an ACL takes set-gid from a file whose group the caller is not in. A change that comes between the two steps stays, and
+/// Setting an ACL takes set-gid from a file whose group the caller is not in. A change that comes between the two steps of an older
+/// module stays, and
 /// the ACL is not set twice (XATTR_CREATE would find the first).
 #[test]
 fn the_set_gid_step_of_an_acl_keeps_a_change_that_came_first() {
@@ -148,17 +151,21 @@ fn the_set_gid_step_of_an_acl_keeps_a_change_that_came_first() {
         acl.extend_from_slice(&perm.to_le_bytes());
         acl.extend_from_slice(&u32::MAX.to_le_bytes());
     }
-    let run = |start: u32, first: SetAttr| {
+    let go = |start: u32, first: SetAttr, old: bool| {
         let ram = RamFs::new();
         let f = ram.create(ram.root(), b"f", NewNode::Reg, 0o644, &Cx::root()).unwrap().ino;
         ram.setattr(f, &SetAttr { mask: sa::UID | sa::GID, uid: 1, gid: 9, ..SetAttr::default() }, &Cx::root()).unwrap();
         ram.setattr(f, &mode(start), &Cx::root()).unwrap();
-        let sv = Serve::new(Arc::new(Between { inner: ram.clone(), first: Mutex::new(Some(first)), late: true }), "/mnt");
+        let sv = Serve::new(Arc::new(Between { inner: ram.clone(), first: Mutex::new(Some(first)), late: true, old }), "/mnt");
         let (path, name) = (c"/mnt/f".as_ptr() as u64, c"system.posix_acl_access".as_ptr() as u64);
         let r = call(&sv, 1, VFS_SETXATTR, &[path, name, acl.as_ptr() as u64, acl.len() as u64, 1]);
         let a = ram.getattr(f).unwrap();
         (r, a.uid, a.gid, a.mode & 0o7777)
     };
+    // A file system that does it with the ACL needs no second step, before which something could come.
+    assert_eq!(go(0o2755, mode(0o600), false), (0, 1, 9, 0o755));
+    assert_eq!(go(0o6711, mode(0o600), false), (0, 1, 9, 0o4711));
+    let run = |start, first| go(start, first, true);
     assert_eq!(run(0o2755, mode(0o2755)), (0, 1, 9, 0o755), "nothing came between");
     assert_eq!(run(0o2755, mode(0o600)), (0, 1, 9, 0o600));
     assert_eq!(run(0o2755, mode(0o2700)), (0, 1, 9, 0o700));

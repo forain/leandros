@@ -119,6 +119,9 @@ pub mod sa {
     pub const MTIME_NOW: u32 = 256;
     /// Only if owner, group and mode are still those that the caller checked ([`SetAttr::if_same`]), else EAGAIN.
     pub const IF_SAME: u32 = 512;
+    /// `xattr_change` of an access ACL, beside `IF_SAME`: set-gid goes in the same hold that sets the ACL and the permission
+    /// bits ([`SetAttr::acl_drops`]). A filesystem that does not know it leaves the bit; `Serve` takes it afterwards then.
+    pub const ACL_SGID: u32 = 1024;
 }
 
 #[repr(C)]
@@ -140,6 +143,8 @@ impl SetAttr {
     pub fn if_same(self, a: &Attr) -> SetAttr {
         SetAttr { mask: self.mask | sa::IF_SAME, size: a.uid as u64 | (a.gid as u64) << 32, ctime_ns: a.mode as i64, ..self }
     }
+    /// The mode bits that an access ACL set with this `seen` takes from the inode, beside the permission bits it replaces.
+    pub fn acl_drops(&self) -> u32 { if self.mask & sa::ACL_SGID != 0 { 0o2000 } else { 0 } }
     /// May the change be made to an inode that has this owner, group and mode now?
     pub fn same(&self, uid: u32, gid: u32, mode: u32) -> bool {
         self.mask & sa::IF_SAME == 0 || (self.size == uid as u64 | (gid as u64) << 32 && self.ctime_ns == mode as i64)

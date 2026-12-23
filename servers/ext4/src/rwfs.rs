@@ -670,9 +670,10 @@ impl fscore::InodeOps for ExtRw {
             // the permission bits follow the ACL, and one that says no more than they do is not stored
             let s = xattr::acl_validate(v).map_err(|_| EINVAL)?;
             let acl = if xattr::acl_is_trivial(&s) { Vec::new() } else { acl_from_posix(v).map_err(|e| errno(&e))? };
+            let keep = 0o7000 & !(seen.acl_drops() as u16);
             return self.run(|st| {
                 as_seen(st, ino, seen)?;
-                let mode = st.fs.stat(ino)?.mode & 0o7000 | xattr::acl_mode_bits(&s) & 0o777;
+                let mode = st.fs.stat(ino)?.mode & keep | xattr::acl_mode_bits(&s) & 0o777;
                 st.fs.set_attr(ino, &Set { mode: Some(mode), acl: Some(&acl), ..Set::default() })
             });
         }
