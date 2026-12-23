@@ -244,7 +244,7 @@ const SOCK: &[Opt] = &[
     o(SOL_IPV6, 4, "IPV6_2292DSTOPTS", Errno(ENOPROTOOPT)),
     o(SOL_IPV6, 5, "IPV6_2292RTHDR", Errno(ENOPROTOOPT)),
     o(SOL_IPV6, 6, "IPV6_2292PKTOPTIONS", Errno(ENOPROTOOPT)),
-    o(SOL_IPV6, 7, "IPV6_CHECKSUM", Errno(ENOPROTOOPT)),
+    o(SOL_IPV6, 7, "IPV6_CHECKSUM", Errno(EINVAL)), // as Linux on a raw ICMPv6 socket
     o(SOL_IPV6, 8, "IPV6_2292HOPLIMIT", Errno(ENOPROTOOPT)),
     o(SOL_IPV6, 9, "IPV6_NEXTHOP", Errno(ENOPROTOOPT)),
     o(SOL_IPV6, 10, "IPV6_AUTHHDR", Errno(ENOPROTOOPT)),
@@ -304,6 +304,7 @@ const SOCK: &[Opt] = &[
     o(SOL_IPV6, 77, "IPV6_RECVFRAGSIZE", Ignored("the control message is missing, which a reader sees")),
     o(SOL_IPV6, 78, "IPV6_FREEBIND", Ignored("bind still refuses an address that is not here")),
     o(SOL_RAW, 1, "ICMP_FILTER", Ignored("the reader gets more messages and looks at the type itself")),
+    o(SOL_RAW, 7, "IPV6_CHECKSUM", Ignored("the checksum of ICMPv6 is always filled in")),
     o(SOL_NETLINK, 1, "NETLINK_ADD_MEMBERSHIP", Real),
     o(SOL_NETLINK, 2, "NETLINK_DROP_MEMBERSHIP", Real),
     o(SOL_NETLINK, 3, "NETLINK_PKTINFO", Ignored("the control message is missing, which a reader sees")),
