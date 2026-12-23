@@ -244,11 +244,11 @@ Major numbers are 254 for `vd` and 8 for `sd`; minor = ordinal × 16 + partition
 The contract was set by disks-rs, which needs no udev, no `/proc` and no `readlink` — only:
 
 - `/sys/class/block/<name>/{size,partition,start,dev,removable,queue/logical_block_size,device/model,loop/backing_file}` via `read_dir` + `read_to_string`, with partitions listed both at the top level and inside their disk's directory. `size` and `start` are always in 512-byte sectors regardless of the logical block size, because consumers multiply straight back by 512.
-- `/dev/loop-control` with `LOOP_CTL_GET_FREE`, and `/dev/loop0..7` with `LOOP_SET_FD`, `LOOP_SET_STATUS64`, `LOOP_CLR_FD` (eight nodes exist from boot whether or not attached, Linux's `max_loop` default; `LOOP_CTL_REMOVE` takes any of them away, `EBUSY` while it is bound or open).
+- `/dev/loop-control` with `LOOP_CTL_GET_FREE`, and `/dev/loop0..7` with `LOOP_SET_FD`, `LOOP_CONFIGURE`, `LOOP_CHANGE_FD`, `LOOP_SET_STATUS64` (offset, size limit, autoclear, partscan), `LOOP_SET_CAPACITY` and `LOOP_CLR_FD`, which with other openers only marks the device for the last close (eight nodes exist from boot whether or not attached, Linux's `max_loop` default; `LOOP_CTL_REMOVE` takes any of them away, `EBUSY` while it is bound or open).
 - BLKPG add/delete partition (in bytes), `seek(End(0))` for device size, and `fsync` on the block fd. `BLKRRPART` and BLKPG add/delete also update the block registry, so a partition created at run time is mountable by `/dev` name, `LABEL=` and `PARTUUID=` (`EBUSY` for a mounted one, as Linux; the write policy stays per PARTUUID, so a rescan never widens write access).
 - Raw writes to a block node go to the device as one `write_blocks` request for the head, body and tail (only a partial first and last block is read first), instead of a request per 4 KiB.
 
-Block ioctls are routed by **fd kind**. A loop device takes its **own** open of the backing file, so the backing fd can be closed. Block-device opens require `root:disk 0660` (enforced at `open` and `access`); before that, uid 1000 could read `/dev/vdb` raw.
+Block ioctls are routed by **fd kind**. A loop device holds a reference to the **open file** it was given, so the backing fd can be closed, and the device is read-only when that fd or the device's own was not open for writing. Block-device opens require `root:disk 0660` (enforced at `open` and `access`); before that, uid 1000 could read `/dev/vdb` raw.
 
 `lsblk` ([`userland/lsblk`](../../userland/lsblk)) asks the kernel for registry names through `SYS_BLKDEV_NAME` (523), so it prints `/dev/vda1` rather than a name derived from the slot index.
 
@@ -256,7 +256,7 @@ Block ioctls are routed by **fd kind**. A loop device takes its **own** open of 
 
 - **Synthesise sysfs, never store it.** Materialising `/sys/class/block` would cost tmpfs slots and create a coherence problem: every BLKPG change, every `LOOP_SET_FD`/`LOOP_CLR_FD` and every `ftruncate` of a backing file would have to rewrite the tree, and any path that forgot would serve a stale `size`. Directories are `VnodeKind::SysBlock { dev, level }` — no path string, the pair *is* the identity — and attribute files are generated into an ephemeral slot at open time.
 - **Own only `/sys/class/block`.** See the black-desktop regression in [vfs.md](vfs.md#routing-a-path).
-- **Leaf locks only.** `BDEVS` and `LOOPS` are never held across a call out of the module: loop I/O re-enters the VFS on the same thread, so every path copies what it needs, drops the lock, then does I/O.
+- **Leaf locks only.** A loop request holds `LOOP_FILES[n]` (a sleeping lock) shared while it uses the backing file and a change of the binding holds it exclusively, so no request reaches a file bound after it began. `BDEVS` and `LOOPS` are never held across a call out of the module: loop I/O re-enters the VFS on the same thread, so every path copies what it needs, drops the lock, then does I/O.
 - **No yielding inside block I/O.** Syscalls run with interrupts off under IRQ-off spinlocks, so a yield there deadlocks; USB I/O spins with preemption disabled, like virtio.
 - **An fd's offset belongs to the fd.** `VnodeKind::BlockDev { dev, pos }` keeps the offset per descriptor: two opens of `/dev/loop0` seek independently, and the `gpt` crate sizes a device by seeking its own handle to the end while the partitioner holds another.
 
