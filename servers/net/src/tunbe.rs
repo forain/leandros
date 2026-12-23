@@ -148,30 +148,31 @@ fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle, by: tundev::Caller)
 }
 
 fn detach(h: TunHandle, keep: Option<tundev::Owner>) {
-    let found = {
-        let nss = NETNS.lock();
-        let v = VIFS.lock();
-        nss.iter().find_map(|(&ns, st)| st.sids.iter().copied()
-            .find(|&s| v[s as usize].as_ref().map_or(false, |x| x.tun == h && is_tun_kind(x.kind)))
-            .map(|s| (ns, s)))
-    };
-    let Some((ns, sid)) = found else { return };
-    if keep.is_some() {
-        let mut v = VIFS.lock();
-        if let Some(x) = v[sid as usize].as_mut() { x.tun = NO_TUN; x.persist = keep; x.rxq.clear(); x.rxsrc.clear(); x.own.clear(); }
-        sync_carriers(&mut v);
-        drop(v);
-        crate::nlsock::poll_notify();
-        return;
-    }
-    {
-        // Out of its namespace first: whoever takes it from there frees it (the reaper of a dead namespace, or this).
+    let (ns, sid) = {
+        // Found and let go of in one hold: in between, a move could take it to another namespace, where it stayed with a
+        // handle that is gone.
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
-        let Some(st) = nss.get_mut(&ns).filter(|st| st.sids.contains(&sid)) else { return };
-        st.sids.retain(|&s| s != sid);
-        if let Some(x) = v[sid as usize].as_mut() { x.tun = NO_TUN; }
-    }
+        let found = nss.iter_mut().find_map(|(&ns, st)| {
+            let at = st.sids.iter().position(|&s| v[s as usize].as_ref().is_some_and(|x| x.tun == h && is_tun_kind(x.kind)))?;
+            Some((ns, st, at))
+        });
+        let Some((ns, st, at)) = found else {
+            // Its namespace is gone and the reaper has it: no more frames for the handle.
+            for x in v.iter_mut().flatten() { if x.tun == h && is_tun_kind(x.kind) { x.tun = NO_TUN; } }
+            return;
+        };
+        let sid = st.sids[at];
+        // Out of its namespace first: whoever takes it from there frees it (the reaper of a dead namespace, or this).
+        if keep.is_none() { st.sids.remove(at); }
+        if let Some(x) = v[sid as usize].as_mut() {
+            x.tun = NO_TUN;
+            if keep.is_some() { x.persist = keep; x.rxq.clear(); x.rxsrc.clear(); x.own.clear(); }
+        }
+        if keep.is_some() { sync_carriers(&mut v); }
+        (ns, sid)
+    };
+    if keep.is_some() { crate::nlsock::poll_notify(); return; }
     crate::vif::free_vifs(&[(ns, sid)]);
     crate::nlsock::poll_notify(); // DELLINK for the vanished tap
 }
@@ -1103,6 +1104,8 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
         nss.entry(tns).or_insert_with(|| NetNsState::new(tns));
+        // Deleted or moved away meanwhile: who took it out of `ns` has it.
+        if !nss.get(&ns).is_some_and(|st| st.sids.contains(&sid)) { return 19; }
         if nss[&tns].sids.len() + 1 > ns_sid_cap(tns) { return 23; }
         let Some(cur) = v[sid as usize].as_ref().map(|x| x.name) else { return 19 };
         let nm = &cur[..name_len(&cur)];

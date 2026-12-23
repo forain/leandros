@@ -19701,6 +19701,21 @@ fn unix_bind_step(pid: u32, path: &[u8], sock_id: u64, on: Option<(u32, u8)>) ->
 /// put there meanwhile stays.
 pub fn unix_unbind_node(path: &[u8], sock_id: u64) {
     mnt::name_gen_bump();
+    // On a mounted filesystem the entry says where the node is: the path that led there may name another place in a mount
+    // namespace, or over a link. The number was made for this bind alone.
+    let bound = {
+        let mut t = MOUNTED_SOCKS.lock();
+        t.iter().position(|e| e.sock_id == sock_id).map(|i| t.swap_remove(i))
+    };
+    if let Some(MountedSock { port, ino, path: mut p, .. }) = bound {
+        if !matches!(mounted_lstat(port, &p), Ok((_, _, _, i)) if i == ino) || p.try_reserve(1).is_err() { return; }
+        p.push(0);
+        let mut m = Message::empty();
+        m.tag = VFS_UNLINK;
+        m.data[0..8].copy_from_slice(&(p.as_ptr() as u64).to_le_bytes());
+        let _ = call_port(port, m);
+        return;
+    }
     let mut cur = path.to_vec();
     for _ in 0..=8 {
         let Ok(r) = tmp_resolve_links(&cur, false) else { return };
@@ -19711,20 +19726,6 @@ pub fn unix_unbind_node(path: &[u8], sock_id: u64) {
             let freed = i.and_then(|i| tmp_drop_name(&mut tmp, i, open_fds));
             drop(tmp);
             dmabuf_release(freed.unwrap_or(0));
-            return;
-        }
-        // By path too: the bind that won may have put this socket on a mounted filesystem as well.
-        let bound = {
-            let mut t = MOUNTED_SOCKS.lock();
-            t.iter().position(|e| e.sock_id == sock_id && e.path == r).map(|i| t.swap_remove(i))
-        };
-        if let Some(MountedSock { port, ino, path: mut p, .. }) = bound {
-            if !matches!(mounted_lstat(port, &p), Ok((_, _, _, i)) if i == ino) || p.try_reserve(1).is_err() { return; }
-            p.push(0);
-            let mut m = Message::empty();
-            m.tag = VFS_UNLINK;
-            m.data[0..8].copy_from_slice(&(p.as_ptr() as u64).to_le_bytes());
-            let _ = call_port(port, m);
             return;
         }
         match link_redirect_next(&r) { Some(n) => cur = n, None => return }
@@ -19929,14 +19930,19 @@ fn mounted_sock_bind(rpath: &[u8], sock_id: u64, on: Option<(u32, u8)>) -> i32 {
     m.data[24..32].copy_from_slice(&0u64.to_le_bytes());
     let r = call_port_on(port, m, &pb, on);
     if r < 0 { return r as i32; } // -17 EEXIST, -2 ENOENT, -13 EACCES, -28 ENOSPC...
-    let ino = match mounted_lstat_n(port, rpath, on) { Ok((_, _, _, i, _)) => i, Err(e) => return e };
-    if mounted_sock_enter(payer, MountedSock { port, ino, sock_id, path, payer: payer.uid }) { return 0; }
-    // Others took the last places meanwhile: the node must not stay without its listener.
+    let r = match mounted_lstat_n(port, rpath, on) {
+        Ok((_, _, _, ino, _)) => {
+            if mounted_sock_enter(payer, MountedSock { port, ino, sock_id, path, payer: payer.uid }) { return 0; }
+            -28
+        }
+        Err(e) => e,
+    };
+    // Others took the last places meanwhile, or no memory to look: the node must not stay without its listener.
     let mut m = Message::empty();
     m.tag = VFS_UNLINK;
     m.data[0..8].copy_from_slice(&(pb.as_ptr() as u64).to_le_bytes());
     let _ = call_port_on(port, m, &pb, on);
-    -28
+    r
 }
 
 fn mounted_sock_resolve(pid: u32, rpath: &[u8], on: Option<(u32, u8)>) -> i64 {
