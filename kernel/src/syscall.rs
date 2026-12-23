@@ -9969,11 +9969,12 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
         // parent's read must block until the child's exec/exit closes the
         // peer); O_NONBLOCK ones (mio/tokio) see EAGAIN immediately.
         f if is_sock_handle(f) => {
+            // read(2) of nothing asks nothing of the socket (Linux sock_read_iter): it does not wait, report an error or
+            // use up a datagram. recv(2) does.
+            if count == 0 { return if net_server::sock_is_open(current_pid(), fd) { 0 } else { -9 }; }
             if !is_kernel {
-                if count != 0 && !validate_user_buf(buf_ptr, count) { return -14; }
-                if count != 0 {
-                    prefault_user(buf_ptr, count);
-                }
+                if !validate_user_buf(buf_ptr, count) { return -14; }
+                prefault_user(buf_ptr, count);
             }
             let pid = current_pid();
             let msg = make_vfs_msg(net_server::NET_RECV,
@@ -10209,6 +10210,11 @@ fn readv_once(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
         // already queued, like one recvmsg over the whole vector.
         f if is_sock_handle(f) => {
             const MSG_DONTWAIT: usize = 0x40;
+            match iov_total(iov_ptr, iovcnt) {
+                None => return -14,
+                Some(0) => return sys_read(fd, 0, 0),
+                Some(_) => {}
+            }
             // One recvmsg over the whole vector: a datagram / SEQPACKET record
             // is scattered over the iovecs and never spills into the next one.
             {

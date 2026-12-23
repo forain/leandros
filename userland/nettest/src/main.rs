@@ -46,6 +46,7 @@
 //!                           than without one
 //!   socket_errnos           error numbers of the socket calls for arguments and sockets that don't fit, as on Linux
 //!   accept_no_descriptor    accept() without a free descriptor is EMFILE and the connection waits for the next one
+//!   empty_read              read() of 0 bytes takes no datagram and does not wait, recv() of 0 bytes takes one
 //!   tcp_cork                a corked partial segment waits for the uncork, or about 200 ms
 //!   tcp_user_timeout        an idle connection stays, one with a closed window ends with ETIMEDOUT
 //!   so_rcvbuf               doubled and bounded when read back, inherited on accept, bounds what waits unread
@@ -66,6 +67,7 @@
 mod icmp;
 mod opts;
 mod proc;
+mod small;
 mod sys;
 mod tcp;
 mod udp;
@@ -122,6 +124,7 @@ fn main() {
     if want("tcp_keepalive") { tcp::keepalive(); }
     if want("socket_errnos") { opts::errnos(); }
     if want("accept_no_descriptor") { opts::accept_no_descriptor(); }
+    if want("empty_read") { small::empty_read(); }
     if want("tcp_cork") { opts::cork(); }
     if want("tcp_user_timeout") { opts::user_timeout(); }
     if want("so_rcvbuf") { opts::rcvbuf(); }

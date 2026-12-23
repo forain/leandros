@@ -47,6 +47,8 @@ impl Sock {
         let fd = unsafe { libc::socket(domain, ty, proto) };
         if fd < 0 { Err(errno()) } else { Ok(Sock(unsafe { OwnedFd::from_raw_fd(fd) })) }
     }
+    /// The socket `fd`, which nobody else closes.
+    pub fn from_raw(fd: c_int) -> Sock { Sock(unsafe { OwnedFd::from_raw_fd(fd) }) }
     pub fn tcp() -> Result<Sock, i32> { Sock::new(libc::AF_INET, libc::SOCK_STREAM, 0) }
     pub fn udp() -> Result<Sock, i32> { Sock::new(libc::AF_INET, libc::SOCK_DGRAM, 0) }
     pub fn fd(&self) -> c_int { self.0.as_raw_fd() }
