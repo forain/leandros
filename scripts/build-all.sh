@@ -272,8 +272,6 @@ kconfig_features() {
 # OpenRM (drivers/nvidia, modules/nvidia): libnvrm.a. build.sh is incremental (seconds when up to date)
 # and fetches the pinned source + firmware on first use.
 build_openrm() {
-    ( source "$ROOT_DIR/ports/openrm/version.sh"; [[ -f "$OPENRM_FW_DIR/gsp_ga10x.bin" ]] ) \
-        || "$ROOT_DIR/ports/openrm/fetch.sh"
     "$ROOT_DIR/ports/openrm/build.sh"
 }
 
@@ -1469,6 +1467,13 @@ done
 if [[ -d "$(sibling_dir doomgeneric)" ]]; then
     phase soundfont python3 "$ROOT_DIR/scripts/soundfont.py"
 fi
+
+# NVIDIA's GSP firmware is in every x86_64 image (the packer takes it from the cache). NVIDIA ships it only inside the driver
+# installer (358 MB, downloaded once per machine, pinned hashes); it is never part of this repository.
+fetch_gsp_firmware() {
+    "$ROOT_DIR/ports/openrm/fetch.sh" firmware || port_failed openrm-firmware x86_64 "the GSP firmware cannot be fetched"
+}
+[[ "$ARCH" == aarch64 || "${KMOD_ONLY:-}" == 1 ]] || phase gsp_firmware fetch_gsp_firmware
 
 # Determine architectures to build
 if [[ "$ARCH" == "both" ]]; then

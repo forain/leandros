@@ -13,7 +13,7 @@
 ./scripts/build-all.sh --help
 ```
 
-`--nvidia` builds `libnvrm.a` first (`ports/openrm/build.sh`, which fetches the pinned OpenRM source and GSP firmware on first use) and enables the kernel's `nvidia` feature; see [PC hardware](../hardware/pc.md). `--rpi5` selects the BCM2712 UART, GIC and MMU addresses and links the direct-boot kernel at the Pi firmware's load address; see [Raspberry Pi 5](../hardware/raspberry-pi-5.md).
+`--nvidia` builds `libnvrm.a` first (`ports/openrm/build.sh`, which fetches the pinned OpenRM source on first use) and enables the kernel's `nvidia` feature; see [PC hardware](../hardware/pc.md). `--rpi5` selects the BCM2712 UART, GIC and MMU addresses and links the direct-boot kernel at the Pi firmware's load address; see [Raspberry Pi 5](../hardware/raspberry-pi-5.md). Every x86_64 image carries the GSP firmware for it, so the first x86_64 build of a machine downloads NVIDIA's 358 MB installer once and keeps two files of it (`ports/openrm/fetch.sh firmware`, pinned hashes, cache `~/.cache/leandros/openrm`); `LEANDROS_OPTIONAL_PORTS=openrm-firmware` builds without.
 
 A full build from clean takes from several minutes on a fast machine to most of an hour on a small laptop; incremental builds are much shorter. The container-staged ports are the slow first step and are skipped while up to date.
 

@@ -980,7 +980,7 @@ def main():
     # kernel's nv_get_firmware reads it (drivers/nvidia/src/fw.rs). Taken from
     # the OpenRM cache that ports/openrm/fetch.sh fills ($OPENRM_CACHE, default
     # ~/.cache/leandros/openrm); NVIDIA-redistributable but never committed.
-    # Absent cache -> silently skipped. ga10x covers GA10x/AD10x (RTX 30/40),
+    # build-all.sh fills the cache; without it the image has no firmware, and LEANDROS_IMAGE_STRICT=1 stops. ga10x covers GA10x/AD10x (RTX 30/40),
     # tu10x Turing + GA100.
     if arch == "x86_64":
         _orm_ver = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "openrm", "version.sh")
@@ -1000,6 +1000,8 @@ def main():
                         m4_share_dirs.add(d)
                     m4_share_files.append((_fw_dir, _fw, _p))
                     print(f"  NVIDIA firmware: {_fw_dir}/{_fw} ({os.path.getsize(_p)} bytes)")
+                else:
+                    print(f"WARNING: no NVIDIA firmware {_fw} in the image ({_p} is missing: ports/openrm/fetch.sh firmware)")
 
     # The boot-time network self-test (net.test=1 on the kernel command line:
     # init runs /bin/net-autotest, which runs /bin/netcheck).
