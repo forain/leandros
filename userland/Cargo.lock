@@ -154,6 +154,7 @@ name = "kmodtools"
 version = "0.1.0"
 dependencies = [
  "leandros-libc",
+ "modconf",
 ]
 
 [[package]]
@@ -276,6 +277,10 @@ dependencies = [
 
 [[package]]
 name = "mmapbench"
+version = "0.1.0"
+
+[[package]]
+name = "modconf"
 version = "0.1.0"
 
 [[package]]
