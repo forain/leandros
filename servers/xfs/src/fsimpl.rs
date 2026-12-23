@@ -13,10 +13,9 @@ const ATTR_BAD: u8 = ATTR_PARENT | ATTR_INCOMPLETE;
 
 pub(crate) struct XfsFs {
     m: Arc<XMount>,
-    /// Recently listed directories keyed by inode (cookie = entry index + 1): a getdents sequence
-    /// reads the on-disk directory once, not once per buffer, and one directory being listed does
-    /// not evict another's snapshot (cookie 0 refreshes). Small LRU, most recent last.
-    dents: Mutex<Vec<(u64, Arc<Vec<xfs_core::read::DirEnt>>)>>,
+    /// The block maps of recently listed directories keyed by inode: a getdents sequence checks the map once, not once per
+    /// buffer (read-only mounts, the directory does not change). Small LRU, most recent last.
+    dirs: Mutex<Vec<(u64, Arc<ExtentMap>)>>,
     /// Parsed inodes the page-cache fills read through (one `read_run` per readahead run: the kernel's
     /// generic read path calls it per run, not once per read). The volume is read-only and fenced, so an
     /// inode never changes while mounted; cleared by drop_caches. Small LRU, most recent last.
@@ -24,7 +23,7 @@ pub(crate) struct XfsFs {
 }
 
 impl XfsFs {
-    pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: m.clone(), dents: Mutex::new(Vec::new()), runs: Mutex::new(Vec::new()) } }
+    pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: m.clone(), dirs: Mutex::new(Vec::new()), runs: Mutex::new(Vec::new()) } }
     fn mount(&self) -> R<Arc<XMount>> { Ok(self.m.clone()) }
     fn rw(&self) -> R<&rw::Rw> { self.m.rw.as_ref().ok_or(fscore::EROFS) }
     fn run_inode(&self, ino: Ino) -> R<Arc<Inode>> {
@@ -39,13 +38,17 @@ impl XfsFs {
     }
 }
 
-/// The attributes of `ip`. On a read-write mount an attribute fork outside the inode is read as the log sees it, with the
+/// Most bytes of attribute names one listing collects. A buffer for them is 64 KiB at most; there is room for names that the caller
+/// may not see.
+const LIST_MAX: usize = 1 << 20;
+
+/// The attributes of `ip` with their values, when they have to come from the log writer (None: read the volume). On a read-write mount an attribute fork outside the inode is read as the log sees it, with the
 /// inode, under the transaction mutex: its home blocks are stale until the log pushes them, and a stale ACL or file
 /// capability would keep granting what a chmod or chown just took away.
-fn attrs(m: &XMount, ip: &Inode) -> R<Vec<xfs_core::read::AttrEnt>> {
+fn attrs(m: &XMount, ip: &Inode) -> R<Option<Vec<xfs_core::read::AttrEnt>>> {
     if let Some(rw) = &m.rw {
         if ip.d.has_attr_fork() && ip.d.aformat != xfs_core::inode::FMT_LOCAL {
-            let r = rw.locked(true, |g| {
+            return rw.locked(true, |g| {
                 let Some(xl) = g.as_ref() else { return Err(fscore::EIO) };
                 match xfs_log::attr::attr_list(xl, ip.ino) {
                     Ok(v) => Ok(Some(v.into_iter().map(|a| xfs_core::read::AttrEnt { name: a.name, value: a.value, flags: a.flags }).collect())),
@@ -53,11 +56,10 @@ fn attrs(m: &XMount, ip: &Inode) -> R<Vec<xfs_core::read::AttrEnt>> {
                     Err(LogError::Unsupported(_)) => Ok(None),
                     Err(e) => Err(Errno(xfs_log::ops_ns::errno(&e))),
                 }
-            }).map_err(|e| Errno(-e))??;
-            if let Some(v) = r { return Ok(v); }
+            }).map_err(|e| Errno(-e))?;
         }
     }
-    m.fs.attr_list(ip).map_err(ferr)
+    Ok(None)
 }
 
 fn ferr(e: Error) -> Errno { Errno(-errno_of(e)) }
@@ -87,21 +89,32 @@ pub(crate) fn dirkind(ftype: u8) -> DirKind {
                   6 => DirKind::Sock, 7 => DirKind::Lnk, _ => DirKind::Unknown }
 }
 
-/// The on-disk attribute that holds (`ns`, `name`) and how a value is turned into the wire form.
-fn want_attr(at: &xfs_core::read::AttrEnt, ns: XattrNs, name: &[u8]) -> bool {
-    if at.flags & ATTR_BAD != 0 { return false; }
-    let root = at.flags & ATTR_ROOT != 0;
-    let sec = at.flags & ATTR_SECURE != 0;
-    let acl = root && (at.name == SGI_ACL_FILE || at.name == SGI_ACL_DEFAULT);
+/// The namespace flags and the name that (`ns`, `name`) has on the volume; None: such an attribute does not exist.
+fn disk_name(ns: XattrNs, name: &[u8]) -> Option<(u8, &[u8])> {
     match ns {
-        XattrNs::User => !root && !sec && at.name == name,
-        XattrNs::Security => sec && at.name == name,
-        XattrNs::Trusted => root && !acl && at.name == name,
-        XattrNs::System => {
-            root && ((name == b"posix_acl_access" && at.name == SGI_ACL_FILE)
-                  || (name == b"posix_acl_default" && at.name == SGI_ACL_DEFAULT))
-        }
+        XattrNs::User => Some((0, name)),
+        XattrNs::Security => Some((ATTR_SECURE, name)),
+        XattrNs::Trusted => (name != SGI_ACL_FILE && name != SGI_ACL_DEFAULT).then_some((ATTR_ROOT, name)),
+        XattrNs::System => match name {
+            b"posix_acl_access" => Some((ATTR_ROOT, SGI_ACL_FILE)),
+            b"posix_acl_default" => Some((ATTR_ROOT, SGI_ACL_DEFAULT)),
+            _ => None,
+        },
     }
+}
+
+/// Add the full name of an attribute to a listxattr answer.
+fn list_name(out: &mut Vec<u8>, flags: u8, name: &[u8]) -> Result<()> {
+    if flags & ATTR_BAD != 0 { return Ok(()); }
+    let full;
+    let n: &[u8] = if flags & ATTR_ROOT != 0 && name == SGI_ACL_FILE { b"system.posix_acl_access" }
+        else if flags & ATTR_ROOT != 0 && name == SGI_ACL_DEFAULT { b"system.posix_acl_default" }
+        else { match xattr_full_name(flags, name) { Some(f) => { full = f; &full }, None => return Ok(()) } };
+    if out.len() + n.len() + 1 > LIST_MAX { return Err(Error::Unsupported("too many attribute names")); }
+    out.try_reserve(n.len() + 1).map_err(|_| Error::NoMemory)?;
+    out.extend_from_slice(n);
+    out.push(0);
+    Ok(())
 }
 
 impl fscore::SuperOps for XfsFs {
@@ -160,6 +173,7 @@ impl fscore::SuperOps for XfsFs {
     }
     fn drop_block_caches(&self) { self.drop_block_caches_counted(); }
     fn drop_block_caches_counted(&self) -> (usize, usize) {
+        let dirs = core::mem::take(&mut *self.dirs.lock()); drop(dirs);
         let mut r = self.runs.lock(); let nr = r.len(); r.clear(); drop(r);
         let nr = nr + self.m.rw.as_ref().map_or(0, |rw| rw.names.drop_dirs());
         { self.m.fs.forget_verified(); (self.m.fs.dev().drop_cache() + nr + self.m.drop_icache(), 0) }
@@ -247,26 +261,22 @@ impl fscore::InodeOps for XfsFs {
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let m = self.mount()?;
         if let Some(rw) = &m.rw { return names::readdir(rw, dir.0, cookie, sink); }
-        let cached = if cookie == 0 { None } else { self.dents.lock().iter().find(|c| c.0 == dir.0).map(|c| c.1.clone()) };
-        let ents = match cached {
+        let ip = m.iget(dir.0).map_err(|e| Errno(-e))?;
+        let cached = self.dirs.lock().iter().find(|c| c.0 == dir.0).map(|c| c.1.clone());
+        let map = match cached {
             Some(v) => v,
             None => {
-                let ip = m.iget(dir.0).map_err(|e| Errno(-e))?;
-                let v = Arc::new(m.fs.readdir(&ip).map_err(ferr)?);
-                let mut g = self.dents.lock();
-                g.retain(|c| c.0 != dir.0);
-                if g.len() >= 16 { g.remove(0); }
+                let v = Arc::new(m.fs.dir_map(&ip).map_err(ferr)?);
+                let mut g = self.dirs.lock();
+                let old = if g.len() >= 16 { Some(g.remove(0)) } else { None };
                 g.push((dir.0, v.clone()));
+                drop(g);
+                drop(old);
                 v
             }
         };
-        let mut i = cookie as usize;
-        while i < ents.len() {
-            let en = &ents[i];
-            if !sink.push(&en.name, Ino(en.ino), dirkind(en.ftype), (i + 1) as u64, None) { break; }
-            i += 1;
-        }
-        Ok(())
+        // the cookie is the place behind an entry
+        m.fs.readdir_from(&ip, &map, cookie, |en, behind| sink.push(en.name, Ino(en.ino), dirkind(en.ftype), behind, None)).map_err(ferr)
     }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         let m = self.mount()?;
@@ -307,28 +317,24 @@ impl fscore::InodeOps for XfsFs {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         if ip.d.forkoff == 0 { return Err(fscore::ENODATA); }
-        let attrs = attrs(&m, &ip)?;
-        for at in attrs.iter().filter(|a| want_attr(a, ns, name)) {
-            let v = if ns == XattrNs::System { fscore::acl::sgi_to_posix_max(&at.value, fscore::acl::SGI_MAX_V5)? } else { at.value.clone() };
-            out.clear();
-            out.extend_from_slice(&v);
-            return Ok(v.len());
-        }
-        Err(fscore::ENODATA)
+        let Some((flags, name)) = disk_name(ns, name) else { return Err(fscore::ENODATA) };
+        let v = match attrs(&m, &ip)? {
+            Some(l) => l.into_iter().find(|a| a.flags & (ATTR_ROOT | ATTR_SECURE | ATTR_BAD) == flags && a.name == name).map(|a| a.value),
+            None => m.fs.attr_get(&ip, flags, name).map_err(ferr)?,
+        };
+        let v = v.ok_or(fscore::ENODATA)?;
+        *out = if ns == XattrNs::System { fscore::acl::sgi_to_posix_max(&v, fscore::acl::SGI_MAX_V5)? } else { v };
+        Ok(out.len())
     }
     fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         if ip.d.forkoff == 0 { return Ok(()); }
-        for at in attrs(&m, &ip)? {
-            if at.flags & ATTR_BAD != 0 { continue; }
-            if at.flags & ATTR_ROOT != 0 && at.name == SGI_ACL_FILE { out.extend_from_slice(b"system.posix_acl_access\0"); continue; }
-            if at.flags & ATTR_ROOT != 0 && at.name == SGI_ACL_DEFAULT { out.extend_from_slice(b"system.posix_acl_default\0"); continue; }
-            let Some(full) = xattr_full_name(at.flags, &at.name) else { continue };
-            out.extend_from_slice(&full);
-            out.push(0);
-        }
-        Ok(())
+        let r = match attrs(&m, &ip)? {
+            Some(l) => l.iter().try_for_each(|a| list_name(out, a.flags, &a.name)),
+            None => m.fs.attr_names(&ip, |name, flags| list_name(out, flags, name)),
+        };
+        r.map_err(|e| if matches!(e, Error::Unsupported(_)) { fscore::errno::E2BIG } else { ferr(e) })
     }
     fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
         names::xattr(&self.m, self.rw()?, ino.0, ns, name, Some((v, flags)))

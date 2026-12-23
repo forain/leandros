@@ -91,6 +91,7 @@ impl From<CoreError> for LogError {
     fn from(e: CoreError) -> Self {
         match e {
             CoreError::UnknownLogIncompat(b) => LogError::UnknownLogIncompat(b),
+            CoreError::NoMemory => LogError::NoMemory,
             e => LogError::Core(e),
         }
     }

@@ -212,7 +212,11 @@ impl Dir {
         }
         let (fk, _) = load_ro(xl, ino)?;
         // only the node form has blocks behind the first leaf block (at least one free-index block)
-        if fk.exts.last().is_some_and(|e| e.end() > g.leafdb + 1) {
+        if let Some(end) = fk.exts.last().map(|e| e.end()).filter(|&end| end > g.leafdb + 1) {
+            // one free-index entry for each block below the leaves
+            if end > (DIR2_FREE_OFFSET / g.bs as u64) + g.leafdb.div_ceil((g.bs as u64 - 64) / 2) {
+                return Err(LogError::Corrupt("dir: blocks behind the free index"));
+            }
             d.parent = dir_parent(xl, ino)?;
             d.form = Form::Node;
             d.node = Some(NodeDir::new(ino, g.bs, fk.exts, xl.dir_break));

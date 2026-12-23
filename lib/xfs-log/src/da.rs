@@ -292,6 +292,8 @@ pub(crate) trait DaLeaf {
 pub(crate) struct Path {
     pub nodes: Vec<(u64, usize)>,
     pub leaf: u64,
+    /// The leaf the path was made for: `next` does not come back to it.
+    first: u64,
 }
 
 /// A da btree: its root is file block `root`, all its blocks lie in [root, end).
@@ -313,15 +315,15 @@ impl<T: DaLeaf> Da<T> {
     }
 
     /// Go down from `at` (a block of level `lvl`, None: the root, any level): towards the first leaf that can hold
-    /// `h`, or the leftmost one.
-    fn walk<S: Src>(&self, xl: &S, bl: &Blocks, mut at: u64, mut lvl: Option<usize>, h: Option<u32>, p: &mut Vec<(u64, usize)>) -> Result<u64> {
+    /// `h`, or the leftmost one. Returns the leaf and the leaf it names as the one before it.
+    fn walk<S: Src>(&self, xl: &S, bl: &Blocks, mut at: u64, mut lvl: Option<usize>, h: Option<u32>, p: &mut Vec<(u64, usize)>) -> Result<(u64, u64)> {
         loop {
             let b = bl.peek(xl, at)?;
             if !is_node(&b) {
                 if be16(&b, 8) != T::MAGIC || lvl.is_some_and(|l| l != 0) || !T::check(&b) {
                     return Err(LogError::Corrupt("da: bad leaf block"));
                 }
-                return Ok(at);
+                return Ok((at, back(&b)));
             }
             let (n, l) = (cnt(&b), be16(&b, LEVEL) as usize);
             if n == 0 || n > max_ents(bl.bs) || l == 0 || l > MAX_LEVEL || lvl.is_some_and(|x| x != l) {
@@ -341,16 +343,17 @@ impl<T: DaLeaf> Da<T> {
     /// The path to the first leaf that can hold hash `h` (the last leaf when every hash is smaller).
     pub fn descend<S: Src>(&self, xl: &S, bl: &Blocks, h: u32) -> Result<Path> {
         let mut nodes = Vec::new();
-        let leaf = self.walk(xl, bl, self.root, None, Some(h), &mut nodes)?;
-        Ok(Path { nodes, leaf })
+        let leaf = self.walk(xl, bl, self.root, None, Some(h), &mut nodes)?.0;
+        Ok(Path { nodes, leaf, first: leaf })
     }
     /// The path to the first leaf.
     pub fn first<S: Src>(&self, xl: &S, bl: &Blocks) -> Result<Path> {
         let mut nodes = Vec::new();
-        let leaf = self.walk(xl, bl, self.root, None, None, &mut nodes)?;
-        Ok(Path { nodes, leaf })
+        let leaf = self.walk(xl, bl, self.root, None, None, &mut nodes)?.0;
+        Ok(Path { nodes, leaf, first: leaf })
     }
-    /// Move `p` to the next leaf; false at the last one.
+    /// Move `p` to the next leaf; false at the last one. The leaf has to name the one before it, so no leaf comes twice, however
+    /// often the nodes name it.
     pub fn next<S: Src>(&self, xl: &S, bl: &Blocks, p: &mut Path) -> Result<bool> {
         // up to the first node that has a child further right (looked for before `p` changes)
         let mut k = p.nodes.len();
@@ -371,7 +374,11 @@ impl<T: DaLeaf> Da<T> {
         if c <= self.root || c >= self.end || l == 0 {
             return Err(LogError::Corrupt("da: child outside the tree's area"));
         }
-        p.leaf = self.walk(xl, bl, c, Some(l - 1), None, &mut p.nodes)?;
+        let (leaf, before) = self.walk(xl, bl, c, Some(l - 1), None, &mut p.nodes)?;
+        if before != p.leaf || leaf == p.first {
+            return Err(LogError::Corrupt("da: leaf sibling link"));
+        }
+        p.leaf = leaf;
         Ok(true)
     }
 
@@ -833,6 +840,43 @@ mod tests {
         for seed in 1..4 {
             run(0, seed * 991, 12).unwrap();
         }
+    }
+
+    /// Leaves that name each other in a ring, and nodes that name one leaf many times: the walk ends.
+    #[test]
+    fn leaves_do_not_come_twice() {
+        // children of the root, then the links (before, after) of leaves 101 and 102
+        let walk = |kids: &[u32], l1: (u64, u64), l2: (u64, u64)| {
+            let mut bl = Blocks::whole(1, BS);
+            let mut r = alloc::vec![0u8; BS];
+            r[8..10].copy_from_slice(&DA3_NODE_MAGIC.to_be_bytes());
+            r[LEVEL + 1] = 1;
+            for (i, k) in kids.iter().enumerate() {
+                set_ent(&mut r, i, (5, *k));
+            }
+            set_cnt(&mut r, kids.len());
+            bl.create(100, r).unwrap();
+            for (at, l) in [(101, l1), (102, l2)] {
+                let mut b = alloc::vec![0u8; BS];
+                b[8..10].copy_from_slice(&DIR3_LEAFN_MAGIC.to_be_bytes());
+                set_back(&mut b, l.0);
+                set_forw(&mut b, l.1);
+                bl.create(at, b).unwrap();
+            }
+            let t: Da<LeafN> = Da { root: 100, end: 100_000, brk: 0, t: PhantomData };
+            let mut p = t.first(&NoSrc, &bl).unwrap();
+            let mut n = 1;
+            while t.next(&NoSrc, &bl, &mut p)? {
+                n += 1;
+            }
+            Ok::<_, LogError>(n)
+        };
+        assert_eq!(walk(&[101, 102], (0, 102), (101, 0)), Ok(2));
+        assert!(walk(&[101; 8], (0, 101), (0, 0)).is_err());
+        assert!(walk(&[101; 8], (101, 101), (0, 0)).is_err());
+        assert!(walk(&[101, 102, 101, 102, 101, 102], (102, 102), (101, 101)).is_err());
+        assert!(walk(&[101, 102, 101, 102], (0, 102), (101, 101)).is_err());
+        assert!(walk(&[101, 102, 102, 102], (0, 102), (101, 102)).is_err());
     }
 
     /// The checker sees a tree whose parents' hashes or sibling chains are not kept.

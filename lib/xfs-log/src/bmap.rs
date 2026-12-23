@@ -460,24 +460,24 @@ pub fn load_ro<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<(Fork, u64)> {
     Ok((parse(xl, ino, &ip)?, be64(&ip, 56)))
 }
 
-/// The extents as Linux accepts them (xfs_bmap_validate_extent and the order check of its btree and
-/// extent list): not empty, ascending without overlap, inside the file offset space, inside one AG
-/// and off its headers, off the log. The batch loops and every data write rely on it.
-fn check_exts(sb: &xfs_core::sb::Superblock, v: &[Ext]) -> Result<()> {
+/// One extent as Linux accepts it: not empty, behind the one before it (`prev`: where that one ends), inside the file offset
+/// space, inside one AG and off its headers, off the log. The batch loops and every data write rely on it. Returns its end.
+fn check_ext(sb: &xfs_core::sb::Superblock, e: &Ext, prev: u64) -> Result<u64> {
     let agmask = (1u64 << sb.agblklog) - 1;
     // superblock, AGF, AGI and AGFL: four sectors
     let hdr = (4 * 512u64).div_ceil(sb.blocksize as u64);
-    let mut prev = 0u64;
-    for e in v {
-        let (ag, bno, len) = (e.fsb >> sb.agblklog, e.fsb & agmask, e.len as u64);
-        let space = ag < sb.agcount as u64 && bno >= hdr && bno + len <= sb.ag_blocks(ag as u32) as u64;
-        let log = e.fsb < sb.logstart + sb.logblocks as u64 && e.fsb + len > sb.logstart && sb.logstart != 0;
-        if len == 0 || e.off < prev || e.end() > 1 << 54 || !space || log {
-            return Err(LogError::Corrupt("bmap: bad extent record"));
-        }
-        prev = e.end();
+    let (ag, bno, len) = (e.fsb >> sb.agblklog, e.fsb & agmask, e.len as u64);
+    let space = ag < sb.agcount as u64 && bno >= hdr && bno + len <= sb.ag_blocks(ag as u32) as u64;
+    let log = e.fsb < sb.logstart + sb.logblocks as u64 && e.fsb + len > sb.logstart && sb.logstart != 0;
+    if len == 0 || e.off < prev || e.end() > xfs_core::btree::MAX_FILE_BLOCKS || !space || log {
+        return Err(LogError::Corrupt("bmap: bad extent record"));
     }
-    Ok(())
+    Ok(e.end())
+}
+
+/// `check_ext` for a whole list.
+pub(crate) fn check_exts(sb: &xfs_core::sb::Superblock, v: &[Ext]) -> Result<()> {
+    v.iter().try_fold(0, |prev, e| check_ext(sb, e, prev)).map(|_| ())
 }
 
 fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
@@ -501,18 +501,20 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
         3 => {
             let (lvl, nr) = (be16(&fk, 0), be16(&fk, 2) as usize);
             let maxr = (fk.len() - 4) / 16;
-            if lvl == 0 || lvl > 12 || nr > maxr {
+            if lvl == 0 || lvl > xfs_core::btree::bmbt_max_level(xl.sb.blocksize) || nr > maxr {
                 return Err(LogError::Corrupt("bmap: bad btree root"));
             }
-            // no more extents than blocks: a hostile count does not ask for the memory of a huge list
-            f.exts.try_reserve_exact(n.min(xl.sb.dblocks as usize) + FORK_SLACK).map_err(|_| LogError::NoMemory)?;
+            // the list grows with what the tree has: a wrong count does not ask for the memory of a huge one
+            f.exts.try_reserve_exact(n.min(4096) + FORK_SLACK).map_err(|_| LogError::NoMemory)?;
             f.shape = vec![Vec::new(); lvl as usize];
             for i in 0..nr {
-                walk(xl, ino, be64(&fk, 4 + maxr * 8 + i * 8), lvl - 1, &mut f)?;
+                walk(xl, ino, be64(&fk, 4 + maxr * 8 + i * 8), lvl - 1, n, &mut f)?;
             }
             if f.exts.len() != n {
                 return Err(LogError::Corrupt("bmap: extent count differs from the tree"));
             }
+            f.exts.try_reserve(FORK_SLACK).map_err(|_| LogError::NoMemory)?;
+            return Ok(f); // `walk` checked every extent
         }
         _ => return Err(LogError::Unsupported("bmap: data fork format")),
     }
@@ -520,7 +522,9 @@ fn parse<D: LogDev>(xl: &XLog<D>, ino: u64, ip: &[u8]) -> Result<Fork> {
     Ok(f)
 }
 
-fn walk<D: LogDev>(xl: &XLog<D>, ino: u64, fsb: u64, level: u16, f: &mut Fork) -> Result<()> {
+/// The part of the tree below block `fsb`, `n` extents in the whole tree at most. Every block has to add extents in rising order,
+/// so a block that is reached twice ends the walk.
+fn walk<D: LogDev>(xl: &XLog<D>, ino: u64, fsb: u64, level: u16, n: usize, f: &mut Fork) -> Result<()> {
     let bs = xl.sb.blocksize as usize;
     let mut b = vec![0u8; bs];
     xl.read_cached(xl.sb.fsb_daddr(fsb), &mut b)?;
@@ -531,19 +535,21 @@ fn walk<D: LogDev>(xl: &XLog<D>, ino: u64, fsb: u64, level: u16, f: &mut Fork) -
     f.bmbt.push(fsb);
     let nr = be16(&b, 6) as usize;
     let maxb = (bs - BM_HDR) / 16;
-    if nr > maxb {
+    if nr == 0 || nr > maxb || (level == 0 && f.exts.len() + nr > n) {
         return Err(LogError::Corrupt("bmap: bmbt numrecs"));
     }
-    let key = if nr == 0 { 0 } else if level == 0 { BmbtRec::parse(&b[BM_HDR..BM_HDR + 16]).startoff } else { be64(&b, BM_HDR) };
+    let key = if level == 0 { BmbtRec::parse(&b[BM_HDR..BM_HDR + 16]).startoff } else { be64(&b, BM_HDR) };
     f.shape[level as usize].try_reserve(1).map_err(|_| LogError::NoMemory)?;
     f.shape[level as usize].push(Nd { fsb, n: nr, key });
     for i in 0..nr {
         if level == 0 {
             let r = BmbtRec::parse(&b[BM_HDR + i * 16..BM_HDR + i * 16 + 16]);
+            let e = Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: r.unwritten };
+            check_ext(&xl.sb, &e, f.exts.last().map_or(0, |p| p.end()))?;
             f.exts.try_reserve(1).map_err(|_| LogError::NoMemory)?;
-            f.exts.push(Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: r.unwritten });
+            f.exts.push(e);
         } else {
-            walk(xl, ino, be64(&b, BM_HDR + maxb * 8 + i * 8), level - 1, f)?;
+            walk(xl, ino, be64(&b, BM_HDR + maxb * 8 + i * 8), level - 1, n, f)?;
         }
     }
     Ok(())

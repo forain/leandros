@@ -42,7 +42,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 use xfs_log::{LogError, XLog};
 use xfs_core::attr::{ATTR_INCOMPLETE, ATTR_PARENT, ATTR_ROOT, ATTR_SECURE};
-use xfs_core::read::{BlockDev, Fs, Inode};
+use xfs_core::read::{BlockDev, ExtentMap, Fs, Inode};
 use xfs_core::{Error, Result};
 
 const BLOCK: usize = 4096;
@@ -387,6 +387,7 @@ impl Drop for XMount {
 fn errno_of(e: Error) -> i32 {
     match e {
         Error::Io => EIO,
+        Error::NoMemory => ENOMEM,
         Error::Short | Error::BadMagic | Error::BadCrc | Error::BadUuid | Error::BadLocation
         | Error::BadOwner | Error::BadField(_) => EUCLEAN,
         Error::UnknownIncompat(_) | Error::UnknownLogIncompat(_) | Error::Unsupported(_) => EINVAL,

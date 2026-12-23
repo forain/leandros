@@ -31,7 +31,9 @@ Images go to `$XFS_IMG_DIR` (default `$XFSIMG`, the variable of the run-leandros
 `fmt-test.sh` runs the `lib/xfs-core` host tests (on-disk format crate, lane xfsfmt): every
 structure of `xs`/`xm`/xdirty parsed and CRC-verified, fields cross-checked against `xfs_db`
 print output, the whole directory tree/attrs/symlinks/parent pointers/rmap against the Linux
-mount manifest, plus corrupt-CRC / misplaced-block / unknown-feature refusals.
+mount manifest, plus corrupt-CRC / misplaced-block / unknown-feature refusals. `--test damaged` needs no image: volumes made in
+memory with right checksums and wrong contents must be refused after few reads and with little memory (the write library has the
+same in `lib/xfs-log/tests/damaged.rs`, on `xs.img`).
 
 ## Log parser and in-memory replay (lane xfslogrd, `lib/xfs-log`)
 
