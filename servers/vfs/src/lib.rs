@@ -1863,7 +1863,7 @@ pub enum VnodeKind {
     ///
     /// No path string is stored: the pair *is* the identity, which is what
     /// keeps this variant inside the 32-byte `VnodeKind` budget below.
-    SysBlock { dev: u16, level: u8, pos: u32 },
+    SysBlock { dev: u16, level: u8, pos: u32, /** a cgroup's (`cgroupfs::dev_key`) */ gen: u32 },
     /// pidfd_open(2) / CLONE_PIDFD: names process `pid` (a thread-group id).
     /// No pool behind it — pids are never reused, so the number alone is a
     /// stable identity and close needs no teardown. POLLIN once the process
@@ -2833,7 +2833,7 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
             let Some(me) = sched::ns::opener(pid) else { return Err(-13) };
             if !snap_right(w, &me) { return Err(-13); }
         }
-        Snap::Proc | Snap::System | Snap::Cgroup if want_write => return Err(-13),
+        Snap::Proc | Snap::System | Snap::Cgroup(_) if want_write => return Err(-13),
         _ => {}
     }
     let mut tmp = TMP_FILES.lock();
@@ -9721,7 +9721,7 @@ fn gen_pcache() -> Option<VnodeKind> {
 }
 
 /// A cgroupfs control file opened for writing: handle_write hands the bytes to cgroupfs.
-fn gen_cgroup_writable(pid: u32, cg: sched::cgroup::CgId, f: cgroupfs::F, data: &Text) -> Option<VnodeKind> {
+fn gen_cgroup_writable(pid: u32, cg: sched::cgroup::CgKey, f: cgroupfs::F, data: &Text) -> Option<VnodeKind> {
     let op = sched::ns::opener(pid)?;
     let kind = snap_of(b"/tmp/.cgw", data, Snap::Set(SnapSet::Cgroup(cg, f)))?;
     let VnodeKind::TmpFile { idx, pos, ofd, .. } = kind else { return None };
@@ -10140,7 +10140,7 @@ fn snap_right(w: SnapSet, who: &sched::ns::Opener) -> bool {
     const SYS_ADMIN: u32 = 21;
     match w {
         SnapSet::Oom(t) => who.capable(0, CAP_DAC_OVERRIDE) || who.euid() == sched::euid_of(t),
-        SnapSet::Cgroup(cg, _) => who.capable(0, CAP_DAC_OVERRIDE) || who.fsuid() == sched::cgroup::dir_owner(cg).0,
+        SnapSet::Cgroup(cg, _) => who.capable(0, CAP_DAC_OVERRIDE) || cg.hold().is_some_and(|h| who.fsuid() == sched::cgroup::dir_owner(h.id()).0),
         SnapSet::NsMap(_) => true, // `sched::ns::write_map` has rules of its own for both
         SnapSet::Hvs | SnapSet::DrmHold | SnapSet::Timer | SnapSet::AsFree | SnapSet::CallTrace => who.capable(0, SYS_ADMIN),
     }
@@ -10167,6 +10167,8 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
     if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), buf, n) } != 0 { return err_reply(-14); }
     let data = &data[..n];
     let Some(writer) = sched::ns::opener(pid) else { return err_reply(-1) };
+    // The cgroup may be gone, and its number may be another one's.
+    let held = if let SnapSet::Cgroup(k, _) = w { let Some(h) = k.hold() else { return err_reply(-19) }; Some(h) } else { None };
     {
         let g = SNAP_OPENERS.lock();
         let Some(op) = g.get(idx).and_then(|o| o.as_ref()) else { return err_reply(-1) };
@@ -10184,7 +10186,7 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
     while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
     let r: isize = match w {
         SnapSet::NsMap(_) => -22, // above
-        SnapSet::Cgroup(cg, f) => cgroupfs::write(pid, cg, f, data),
+        SnapSet::Cgroup(_, f) => held.as_ref().map_or(-19, |h| cgroupfs::write(pid, h.id(), f, data)),
         SnapSet::Oom(tid) => {
             let (neg, digits) = match s.split_first() { Some((b'-', d)) => (true, d), _ => (false, s) };
             match snap_num(digits) {
@@ -11202,7 +11204,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         }
     }
     let kind = if let Some(l) = self_link {
-        VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
+        VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0, gen: 0 }
     } else if let Some(lookup_path) = if dev_pre.is_some() { None } else { should_lookup_ramfs(path).filter(|_| !mount_only_path(path) && !proc_synth_owned(path)) } {
         if let Some((maj, min)) = cdev::builtin_by_path(lookup_path) {
             // Built-in character devices (null, zero, mem, tty, console, ttyN, fb0, ...):
@@ -11223,8 +11225,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         } else if cgroupfs::is_path(lookup_path) {
             match cgroupfs::open(pid, lookup_path, flags) {
                 cgroupfs::Open::Err(e) => return err_reply(e),
-                cgroupfs::Open::Dir(cg) => VnodeKind::SysBlock { dev: cgroupfs::DEV_BASE | cg, level: cgroupfs::LVL, pos: 0 },
-                cgroupfs::Open::Read(d) => match snap_of(b"/tmp/.cgr", &d, Snap::Cgroup) {
+                cgroupfs::Open::Dir(k) => VnodeKind::SysBlock { dev: cgroupfs::DEV_BASE | k.slot(), level: cgroupfs::LVL, pos: 0, gen: k.gen() },
+                cgroupfs::Open::Read(k, d) => match snap_of(b"/tmp/.cgr", &d, Snap::Cgroup(k)) {
                     Some(v) => v,
                     None => return err_reply(-12),
                 },
@@ -12242,6 +12244,9 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             let id = ent.ofd;
             drop(tbls);
             let mut tmp = TMP_FILES.lock();
+            if let Snap::Cgroup(k) | Snap::Set(SnapSet::Cgroup(k, _)) = tmp[idx].snap() {
+                if !k.alive() { return err_reply(-19); } // ENODEV: the cgroup was removed
+            }
             // `entry.len` is the EOF for every regular file. A read is served
             // whole (up to TMP_READ_MAX per call, which bounds how long the
             // tmpfs locks are held): a short read from a regular file before
@@ -12647,7 +12652,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             match snap {
                 Snap::No => {}
                 Snap::Set(w) => return snap_write(pid, idx, w, buf, count),
-                Snap::Proc | Snap::System | Snap::Cgroup => return err_reply(-9),
+                Snap::Proc | Snap::System | Snap::Cgroup(_) => return err_reply(-9),
             }
             // Looked up before TMP_FILES is retaken, and only for a file
             // that has a set-ID bit to lose.
@@ -14336,9 +14341,11 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
     // A synthesized sysfs directory has no path to walk and no static table to
     // sweep — the block registry is enumerated directly. Handled here rather
     // than in the sweeps below because nothing in them applies.
-    if let VnodeKind::SysBlock { dev, .. } = ent.kind {
+    if let VnodeKind::SysBlock { dev, gen, .. } = ent.kind {
       if cgroupfs::is_dev(dev) {
-        let list = cgroupfs::entries(cgroupfs::dev_cg(dev));
+        let Some(held) = cgroupfs::dev_key(dev, gen).hold() else { return err_reply(-2) }; // a removed directory: ENOENT
+        let list = cgroupfs::entries(held.id());
+        drop(held);
         let buf = buf_ptr as *mut u8;
         let mut off = 0usize;
         let mut cur = desc_pos(&*ent);
@@ -15118,15 +15125,12 @@ pub fn bpf_prog_of_fd(pid: u32, fd: usize) -> Result<u32, i32> {
 
 /// The live cgroup a directory fd names (bpf attach target): `Ok(cg)`, or
 /// `Err(-9)` for a closed fd / anything that is not a cgroupfs directory.
-pub fn cgroup_of_fd(pid: u32, fd: usize) -> Result<sched::cgroup::CgId, i32> {
+pub fn cgroup_of_fd(pid: u32, fd: usize) -> Result<sched::cgroup::Held, i32> {
     if fd >= FD_NUMBER_CEIL { return Err(-9); }
     let pid = sched::tgid_of(pid);
     let kind = with_tbl(pid, |t| t.fds.get(fd).map(|e| e.kind)).flatten().ok_or(-9)?;
     match kind {
-        VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(dev) => {
-            let cg = cgroupfs::dev_cg(dev);
-            if sched::cgroup::alive(cg) { Ok(cg) } else { Err(-9) }
-        }
+        VnodeKind::SysBlock { dev, gen, .. } if cgroupfs::is_dev(dev) => cgroupfs::dev_key(dev, gen).hold().ok_or(-9),
         _ => Err(-9),
     }
 }
@@ -19467,7 +19471,7 @@ fn handle_fstatfs(pid: u32, fd: usize, buf_ptr: usize) -> Message {
         // A /proc snapshot is procfs, not tmpfs: crun checks fstatfs(procfd).f_type == PROC_SUPER_MAGIC.
         match tmp[idx].snap() {
             Snap::No => {}
-            Snap::Cgroup | Snap::Set(SnapSet::Cgroup(..)) => is_cg = true,
+            Snap::Cgroup(_) | Snap::Set(SnapSet::Cgroup(..)) => is_cg = true,
             Snap::Proc | Snap::System | Snap::Set(_) => is_proc = true,
         }
     }
@@ -19666,12 +19670,12 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
     // A synthesized sysfs directory. musl's `fdopendir` (issued by every
     // `opendir`, and therefore by `fs::read_dir`) fstats the fd and answers
     // ENOTDIR unless this says S_IFDIR.
-    if let VnodeKind::SysBlock { dev, .. } = kind {
+    if let VnodeKind::SysBlock { dev, gen, .. } = kind {
         if cgroupfs::is_dev(dev) {
-            let cg = cgroupfs::dev_cg(dev);
-            let (u, g) = sched::cgroup::dir_owner(cg);
-            write_stat_full(stat_ptr, S_IFDIR | 0o755, (2 + sched::cgroup::nr_children(cg)) as u64, 0,
-                            cgroupfs::dir_ino(cg), u, g);
+            let key = cgroupfs::dev_key(dev, gen);
+            // Removed: the number stays, no link is left.
+            let (links, (u, g)) = key.hold().map_or((0, (0, 0)), |h| (2 + sched::cgroup::nr_children(h.id()), sched::cgroup::dir_owner(h.id())));
+            write_stat_full(stat_ptr, S_IFDIR | 0o755, links as u64, 0, cgroupfs::dir_ino(key), u, g);
             return ok_reply();
         }
     }
@@ -20226,7 +20230,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 }
 
 enum FdInfo { Static(&'static [u8]), Pipe(usize), RamData(*const u8), TmpIdx(usize),
-              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId), Dev(u32, u32), Node(u32), Bad }
+              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgKey), Dev(u32, u32), Node(u32), Bad }
 
 fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) -> Message {
     if buf_ptr == 0 || buf_len == 0 { return err_reply(-14); }
@@ -20309,7 +20313,7 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             VnodeKind::MountedFile { port, file_id } => FdInfo::Mounted(*port, *file_id),
             // A cgroupfs directory fd names its tree path, so openat/openat2
             // relative to it (crun) resolve.
-            VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(*dev) => FdInfo::Cg(cgroupfs::dev_cg(*dev)),
+            VnodeKind::SysBlock { dev, gen, .. } if cgroupfs::is_dev(*dev) => FdInfo::Cg(cgroupfs::dev_key(*dev, *gen)),
             // An O_PATH|O_NOFOLLOW descriptor of the link /proc/self or /proc/thread-self (the only other user of this
             // kind; a directory below /sys is a `MountedFile`).
             VnodeKind::SysBlock { level, .. } => FdInfo::Static(if *level == LVL_SELF_THREAD { b"/proc/thread-self" } else { b"/proc/self" }),
@@ -20373,7 +20377,9 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, b.as_ptr(), c); }
             val_reply(c as u64)
         }
-        FdInfo::Cg(cg) => {
+        FdInfo::Cg(key) => {
+            let Some(held) = key.hold() else { return err_reply(-2) };
+            let cg = held.id();
             let mut p = alloc::vec::Vec::from(cgroupfs::ROOT);
             let rel = sched::cgroup::path_rel(cg, 0);
             if rel != "/" { p.extend_from_slice(rel.as_bytes()); }
