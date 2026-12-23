@@ -183,6 +183,7 @@ dependencies = [
  "fscrc",
  "ipc",
  "mm",
+ "overlay-server",
  "sched",
  "spin",
  "vfs-server",

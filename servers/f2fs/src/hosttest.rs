@@ -85,10 +85,12 @@ fn mount_image(img: Vec<u8>) -> (&'static Disk, F2fsFs, u32) {
     (d, F2fsFs::new(port, false), port)
 }
 /// `f` in a child process that has mounted `img`.
-fn after_crash(img: &[u8], f: impl Fn(&F2fsFs) -> i32 + std::panic::RefUnwindSafe) -> i32 {
+fn after_crash(img: &[u8], f: impl Fn(&F2fsFs) -> i32 + std::panic::RefUnwindSafe) -> i32 { after_crash_on(img, |port| f(&F2fsFs::new(port, false))) }
+/// The same with the port of the mount.
+fn after_crash_on(img: &[u8], f: impl Fn(u32) -> i32 + std::panic::RefUnwindSafe) -> i32 {
     match unsafe { fork() } {
         0 => {
-            let r = std::panic::catch_unwind(|| f(&mount_image(img.to_vec()).1)).unwrap_or(99);
+            let r = std::panic::catch_unwind(|| f(mount_image(img.to_vec()).2)).unwrap_or(99);
             unsafe { _exit(r) }
         }
         pid => { let mut st = 0; unsafe { assert_eq!(waitpid(pid, &mut st, 0), pid) }; assert_eq!(st & 0x7F, 0, "child died"); st >> 8 }
@@ -101,10 +103,65 @@ fn lk(f: &F2fsFs, d: Ino, n: &str) -> Option<Ino> { f.lookup(d, n.as_bytes(), &c
 fn xchg(f: &F2fsFs, a: Ino, an: &str, b: Ino, bn: &str) -> R<()> { f.rename_x(a, an.as_bytes(), b, bn.as_bytes(), RenameFlags(RenameFlags::EXCHANGE), &cx()).map(|_| ()) }
 fn links(f: &F2fsFs, i: Ino) -> u32 { f.getattr(i).unwrap().nlink }
 
-/// One test: the GS base belongs to the thread that set it, and the mounts to the process.
+/// One test: the GS base belongs to the thread that set it, the mounts to the process, and it forks.
 #[test]
-fn rename_exchange() {
+fn on_the_host() {
     kernel_like();
+    rename_exchange();
+    overlay_replaces_a_whiteout_in_one_step();
+}
+
+/// An overlay with f2fs as its upper layer: a directory takes the place of a whiteout (mkdir, rename). The volume is committed
+/// and a crash follows after each step the overlay takes there: the lower directory never shows again.
+fn overlay_replaces_a_whiteout_in_one_step() {
+    use fscore::stack::Layer;
+    use overlay_server::OvlFs;
+    use std::sync::Arc;
+    type Shots = Arc<Lock<Vec<Vec<u8>>>>;
+    fn overlay(f: Arc<dyn Fs>, shots: Option<(&'static Disk, Shots)>) -> Arc<OvlFs> {
+        let r = f.root();
+        let at = |n: &[u8]| Layer::new(f.clone(), f.lookup(r, n, &cx()).unwrap().ino);
+        let mut up = at(b"up");
+        if let Some((disk, shots)) = shots {
+            let f = f.clone();
+            up.notify = Some(Arc::new(move |_, name| if name.is_some() { f.sync_fs(true).unwrap(); shots.lock().unwrap().push(disk.image()); }));
+        }
+        let mounter = Cx { caps: u64::MAX, ..cx() };
+        OvlFs::new_rw(vec![up, at(b"low")], false, mounter, at(b"work")).unwrap()
+    }
+    let tmp = Tmp::new();
+    let (disk, f, _) = mount_image(tmp.mkfs());
+    let r = f.root();
+    let low = mk(&f, r, "low", true);
+    for n in ["a", "b"] { let d = mk(&f, low, n, true); mk(&f, d, "x", false); }
+    mk(&f, r, "up", true);
+    mk(&f, r, "work", true);
+    let shots = Shots::default();
+    let o = overlay(Arc::new(f), Some((disk, shots.clone())));
+    let (c, root) = (cx(), o.root());
+    let ino = |n: &[u8]| o.lookup(root, n, &c).unwrap().ino;
+    for n in [&b"a"[..], b"b"] {
+        o.unlink(ino(n), b"x", false, &c).unwrap();
+        o.unlink(root, n, true, &c).unwrap();
+    }
+    o.create(root, b"new", NewNode::Dir, 0o755, &c).unwrap();
+    *shots.lock().unwrap() = vec![disk.image()];
+    o.create(root, b"a", NewNode::Dir, 0o755, &c).unwrap();
+    o.rename(root, b"new", root, b"b", RenameFlags(0), &c).unwrap();
+    let shots = core::mem::take(&mut *shots.lock().unwrap());
+    // Bit 0/1: `a`/`b` is there. 8: with what was in the lower one.
+    let seen: Vec<i32> = shots.iter().map(|img| after_crash_on(img, |port| {
+        let o = overlay(Arc::new(F2fsFs::new(port, false)), None);
+        let mut st = 0;
+        for (bit, n) in [&b"a"[..], b"b"].into_iter().enumerate() {
+            if let Ok(e) = o.lookup(o.root(), n, &cx()) { st |= 1 << bit; if o.lookup(e.ino, b"x", &cx()).is_ok() { st |= 8; } }
+        }
+        st
+    })).collect();
+    assert!(seen.first() == Some(&0) && seen.last() == Some(&3) && seen.windows(2).all(|w| w[0] & !w[1] == 0), "{seen:?}");
+}
+
+fn rename_exchange() {
     let tmp = Tmp::new();
     let (disk, f, port) = mount_image(tmp.mkfs());
     let f = &f;
