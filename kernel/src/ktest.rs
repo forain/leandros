@@ -4614,9 +4614,9 @@ fn t_blkfua() -> T {
     blkdev::remove_disk(inat);
     // 7. A real scratch disk, when one was given.
     if let Some(want) = crate::boot_cmdline().and_then(|c| opt(c, "ktest.blkdev")) {
-        // The scratch disk is exactly 256 MiB; `want=virtio` picks the virtio disk of that size (the
+        // The scratch disk is exactly 264 MiB (blkfuatest.py); `want=virtio` picks the virtio disk of that size (the
         // boot image and the others are never written).
-        let scratch = |i: usize| blkdev::raw_geometry(i).map_or(false, |g| g.1 == 256 << 20);
+        let scratch = |i: usize| blkdev::raw_geometry(i).map_or(false, |g| g.1 == 264 << 20);
         let mut idx = None;
         for _ in 0..200 {
             idx = if want == "virtio" { ["vda", "vdb", "vdc", "vdd", "vde", "vdf", "vdg", "vdh"].iter().filter_map(|n| blkdev::lookup_name(n)).find(|&i| scratch(i)) } else { blkdev::lookup_name(want) };
@@ -4624,7 +4624,7 @@ fn t_blkfua() -> T {
             kthread::msleep(100);
         }
         let Some(idx) = idx else { t.check(false, &format!("disk {} appears", want)); return t; };
-        if !scratch(idx) || blkdev::describe(idx).map_or(true, |d| d.parent.is_some()) { t.check(false, "ktest.blkdev is a whole 256 MiB scratch disk"); return t; }
+        if !scratch(idx) || blkdev::describe(idx).map_or(true, |d| d.parent.is_some()) { t.check(false, "ktest.blkdev is a whole 264 MiB scratch disk"); return t; }
         let ss = blkdev::raw_geometry(idx).map_or(512, |g| g.0 as usize);
         let off = 64 * 1024u64;
         let d: Vec<u8> = (0..ss).map(|i| (i as u8) ^ 0x5C).collect();
