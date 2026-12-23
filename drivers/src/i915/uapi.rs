@@ -1245,9 +1245,9 @@ fn ctx_setparam_ioctl(a: u64, open_id: u32) -> Result<usize, i32> {
         // Linux replaces the context's engines with new logical contexts
         // (fresh state); ours are created again at the next submission.
         let gen = st.open(open_id)?.gen;
-        drop(st);
+        // Under STATE: not between another thread's `admit` and `submit`.
         super::exec::release(|k| k.0 == gen && k.1 == p.ctx_id);
-        st_drop_fake_regs(gen, Some(p.ctx_id));
+        st.fake_regs.retain(|&(_, k), _| !(k.0 == gen && k.1 == p.ctx_id));
     }
     Ok(0)
 }
