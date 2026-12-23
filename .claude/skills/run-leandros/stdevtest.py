@@ -184,6 +184,16 @@ def main():
               f"{g3('FDU_RC')} {g3('FDLINK')!r} stray={g3('STRAY')}")
         check("double_mount_alias_cwd_ebusy", g3("CWDB_RC") not in ("", "0") and g3("FDU2_RC") == "0" and g3("FDU3_RC") == "0" and "DONE3" in out3,
               f"{g3('CWDB_RC')} {g3('FDU2_RC')} {g3('FDU3_RC')} {out3.strip()[-200:] if 'DONE3' not in out3 else ''}")
+        # Another volume on the first mount point of one that has two: its umount takes it away and moves nothing.
+        rc, out4 = drv("run", f"mount -t f2fs /dev/{db} /mnt/sda && echo B > /mnt/sda/who; umount /mnt/sda; "
+                       f"mount -t f2fs /dev/{da} /mnt/sda && echo A > /mnt/sda/who; mount -t f2fs /dev/{da} /mnt/dup; "
+                       f"mount -t f2fs /dev/{db} /mnt/sda; echo OVER_RC=$? $(cat /mnt/sda/who); "
+                       f"umount /mnt/sda; echo OV1_RC=$? $(cat /mnt/sda/who) $(cat /mnt/dup/who) $(grep -c /dev/{db} /proc/mounts); "
+                       "umount /mnt/sda; echo OV2_RC=$? $(cat /mnt/dup/who) $(ls /mnt/sda | wc -l); rm -f /mnt/dup/who; "
+                       f"umount /mnt/dup; echo OV3_RC=$? $(grep -c /dev/{da} /proc/mounts); echo DONE4", "120", timeout=200)
+        g4 = lambda tag: (re.search(rf"^{tag}=(.*)$", out4, re.M) or [None, ""])[1].strip()
+        check("double_mount_covered_by_another_volume", g4("OVER_RC") == "0 B" and g4("OV1_RC") == "0 A A 0" and g4("OV2_RC") == "0 A 0"
+              and g4("OV3_RC") == "0 0" and "DONE4" in out4, f"{g4('OVER_RC')!r} {g4('OV1_RC')!r} {g4('OV2_RC')!r} {g4('OV3_RC')!r}")
         drv("stop", timeout=60)
         fr = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), os.path.join(tmp, "d0.img"), "--strict-links"],
                             capture_output=True, text=True, errors="replace", timeout=300, cwd=REPO)

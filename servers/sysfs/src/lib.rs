@@ -94,7 +94,7 @@ pub fn mount(rpi5: bool) -> isize {
     port::register_kernel_handler(p, dispatch);
     vfs_server::mnt::sb_get(sb);
     let dev = vfs_server::mnt::sb_dev(sb);
-    vfs_server::register_mount_dev(slot, "/sys", p, "sysfs", "sysfs", dev);
+    vfs_server::register_mount_dev(slot, "/sys", p, "sysfs", "sysfs", dev, Default::default());
     *g = Some(Mnt { port: p, fs });
     0
 }

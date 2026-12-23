@@ -107,7 +107,9 @@ unsafe fn mount11() -> i32 {
     pid
 }
 /// Two mounts on one name, "a" below "b", each with a daemon. `b_first`: the connection of the upper one is the older one.
-unsafe fn mount_two(b_first: bool) -> Option<(i32, i32)> {
+unsafe fn mount_two(b_first: bool) -> Option<(i32, i32)> { mount_two_with(b_first, 0, 0) }
+/// `fa`, `fb`: their mount(2) flags.
+unsafe fn mount_two_with(b_first: bool, fa: usize, fb: usize) -> Option<(i32, i32)> {
     for i in 0..4 { set(i, 0); }
     let (x, y) = (open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0), open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0));
     if x < 0 || y < 0 { return None; }
@@ -117,10 +119,10 @@ unsafe fn mount_two(b_first: bool) -> Option<(i32, i32)> {
     let pb = fork();
     if pb == 0 { close(a); daemon11(b); }
     let mut ok = true;
-    for (fd, src) in [(a, &b"t11a\0"[..]), (b, b"t11b\0")] {
+    for (fd, src, fl) in [(a, &b"t11a\0"[..], fa), (b, b"t11b\0", fb)] {
         let mut o = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
         o[3] = b'0' + (fd / 100 % 10) as u8; o[4] = b'0' + (fd / 10 % 10) as u8; o[5] = b'0' + (fd % 10) as u8;
-        ok &= mount(src.as_ptr(), M11.as_ptr(), b"fuse.t11\0".as_ptr(), 0, o.as_ptr()) == 0;
+        ok &= mount(src.as_ptr(), M11.as_ptr(), b"fuse.t11\0".as_ptr(), fl as _, o.as_ptr()) == 0;
         close(fd);
     }
     if !ok { umount2(M11.as_ptr(), 1); umount2(M11.as_ptr(), 1); kill_child(pa); kill_child(pb); return None; }
@@ -133,6 +135,44 @@ unsafe fn listed() -> i32 {
     let n = slurp(b"/proc/mounts\0", b).max(0) as usize;
     let has = |w: &[u8]| b[..n].windows(w.len()).any(|x| x == w) as i32;
     has(b"t11a /tmp/fusemnt11 ") | has(b"t11b /tmp/fusemnt11 ") << 1
+}
+/// The flags /proc/mounts shows for the mount of `src` ("t11a"), as mount(2) bits: 2 nosuid, 4 nodev, 8 noexec. -1: not listed.
+unsafe fn flags_of(src: &[u8]) -> i32 {
+    static mut B: [u8; 32768] = [0; 32768];
+    let b = &mut *(&raw mut B);
+    let n = slurp(b"/proc/mounts\0", b).max(0) as usize;
+    let Some(l) = b[..n].split(|&c| c == b'\n').find(|l| l.starts_with(src) && l.get(src.len()) == Some(&b' ')) else { return -1 };
+    let has = |w: &[u8]| l.split(|&c| c == b' ' || c == b',').any(|x| x == w) as i32;
+    has(b"nosuid") << 1 | has(b"nodev") << 2 | has(b"noexec") << 3
+}
+/// Can "f" be mapped to run code? 0, or the errno.
+unsafe fn map_exec() -> i32 {
+    let f = open(F11.as_ptr(), O_RDONLY, 0);
+    if f < 0 { return -1; }
+    let m = mmap(core::ptr::null_mut(), 4096, 5, 2, f, 0);
+    let e = if m as isize == -1 { get_errno() } else { munmap(m, 4096); 0 };
+    close(f);
+    e
+}
+/// Each of two mounts on one name has its own flags, through mount, remount and umount of the upper one.
+unsafe fn flags_on_one_name() {
+    let mut ok = true;
+    for (below, above, again) in [(2 | 8, 0, 4), (0, 2 | 8, 0), (4, 8, 2 | 8)] {
+        let Some((pa, pb)) = mount_two_with(false, below, above) else { verdict(b"fuse11_flags_of_two_mounts", false); return };
+        let exec = |f: usize| if f & 8 != 0 { 1 } else { 0 };
+        let new = [flags_of(b"t11a"), flags_of(b"t11b"), map_exec()];
+        let rem = mount(b"none\0".as_ptr(), M11.as_ptr(), b"none\0".as_ptr(), (32 | again) as _, core::ptr::null());
+        let then = [flags_of(b"t11a"), flags_of(b"t11b"), map_exec()];
+        let gone = ended(umounter(0));
+        let left = [flags_of(b"t11a"), flags_of(b"t11b"), map_exec()];
+        let last = ended(umounter(0));
+        for v in [new, then, left] { say(b"  "); for x in v { num(x as i64); say(b" "); } }
+        say(b"\n");
+        ok &= rem == 0 && gone == 0 && last == 0 && new == [below as i32, above as i32, exec(above)] && then == [below as i32, again as i32, exec(again)]
+            && left == [below as i32, -1, exec(below)];
+        kill_child(pa); kill_child(pb);
+    }
+    verdict(b"fuse11_flags_of_two_mounts", ok);
 }
 /// A process that calls umount2; its exit status is the errno (0: done).
 unsafe fn umounter(flags: i32) -> i32 {
@@ -337,4 +377,5 @@ pub unsafe fn phase11() {
     kill_child(dp);
 
     for b_first in [false, true] { two_on_one_name(b_first); }
+    flags_on_one_name();
 }

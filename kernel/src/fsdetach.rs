@@ -59,7 +59,7 @@ impl fscore::detach::Detached for F2fsDetached {
     }
     fn finalize(&self) {
         // Pages that could not be written back keep the volume: a later reap retries.
-        if f2fs_server::flush_all(self.port) && f2fs_server::unmount(self.key) {
+        if f2fs_server::flush_all(self.port) && f2fs_server::unmount(self.key, self.port) {
             fscore::fast::detach(self.port); // the registry entry left earlier with its fast table kept
             if let Some((lo, hi)) = self.range { mm::pagecache::drop_range(lo, hi); }
         } else {
@@ -75,7 +75,7 @@ impl fscore::detach::Detached for F2fsDetached {
 /// went into the detach registry (the path is free from here on).
 pub(crate) fn detach_f2fs(target: &str, port: u32) -> bool {
     let range = fscore::fast::key_range_of_port(port);
-    let Some(key) = f2fs_server::detach_rekey(target) else { return false };
+    let Some(key) = f2fs_server::detach_rekey(target, port) else { return false };
     vfs_server::unregister_mount_keep_fast(target, port);
     fscore::detach::register(Arc::new(F2fsDetached { port, key, range }));
     start_reaper();

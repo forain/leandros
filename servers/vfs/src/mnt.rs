@@ -1769,18 +1769,19 @@ pub fn tmpfs_sb_at(mountpoint: &[u8]) -> Option<(u32, u32)> {
     Some((sb, super::sb_refs(sb)?))
 }
 
-/// Mount points of the aliases that are further mounts of the f2fs instance served at `source` (lane f2fsdblmnt2).
-pub fn f2fs_mounts_of(source: &[u8]) -> Long<Vec<u8>> {
-    gather(|| ALIASES.lock(), |t| t.iter().filter(|a| is_f2fs_of(a, source)).count(),
-        |t, l| for a in t.iter().filter(|a| is_f2fs_of(a, source)) { l.push(a.mountpoint.clone()); })
+/// Mount points of the aliases that are further mounts of the f2fs volume of `device` served at `source` (lane f2fsdblmnt2).
+/// (Another volume may stand on the same name.)
+pub fn f2fs_mounts_of(source: &[u8], device: &[u8]) -> Long<Vec<u8>> {
+    gather(|| ALIASES.lock(), |t| t.iter().filter(|a| is_f2fs_of(a, source, device)).count(),
+        |t, l| for a in t.iter().filter(|a| is_f2fs_of(a, source, device)) { l.push(a.mountpoint.clone()); })
 }
-fn is_f2fs_of(a: &Alias, source: &[u8]) -> bool { a.fstype == "f2fs" && a.source == source }
+fn is_f2fs_of(a: &Alias, source: &[u8], device: &[u8]) -> bool { a.fstype == "f2fs" && a.source == source && a.device == device }
 /// Is there one at all?
-pub fn any_f2fs_mount_of(source: &[u8]) -> bool { ALIASES.lock().iter().any(|a| is_f2fs_of(a, source)) }
+pub fn any_f2fs_mount_of(source: &[u8], device: &[u8]) -> bool { ALIASES.lock().iter().any(|a| is_f2fs_of(a, source, device)) }
 
-/// The prefix of the f2fs instance an alias mounted exactly at `mountpoint` shows.
-pub fn f2fs_source_at(mountpoint: &[u8]) -> Option<Vec<u8>> {
-    ALIASES.lock().iter().find(|a| a.fstype == "f2fs" && a.mountpoint == mountpoint).map(|a| a.source.clone())
+/// The prefix and the device of the f2fs instance an alias mounted exactly at `mountpoint` shows.
+pub fn f2fs_source_at(mountpoint: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    ALIASES.lock().iter().find(|a| a.fstype == "f2fs" && a.mountpoint == mountpoint).map(|a| (a.source.clone(), a.device.clone()))
 }
 
 /// Does some alias mount point (any kind) lie below `prefix`? (Mounts nested inside a volume.)
@@ -1789,14 +1790,14 @@ pub fn any_mountpoint_below(prefix: &[u8]) -> bool {
         || SELF_BINDS.lock().iter().any(|m| m.0.as_slice() != prefix && under(&m.0, prefix))
 }
 
-/// The instance served at prefix `old` leaves it (its primary mount is being unmounted while the f2fs alias mounted at `mp`
+/// The instance of `device` served at prefix `old` leaves it (its primary mount is being unmounted while the f2fs alias mounted at `mp`
 /// keeps it alive): the alias at `mp` becomes the instance's place, `new` = the backing path of the directory `mp` stands on.
 /// `f(new)` moves the mount registration; it runs with the alias table locked, so no path translates between the
 /// move and the retargeting of every other alias that showed `old`. False (nothing changed) when no such alias is left
 /// (it was unmounted meanwhile), `new` would lie inside the volume itself, or `f` refuses.
-pub fn promote(old: &[u8], mp: &[u8], f: impl FnOnce(&[u8]) -> bool) -> bool {
+pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8]) -> bool) -> bool {
     let mut t = ALIASES.lock();
-    let Some(idx) = t.iter().position(|a| a.fstype == "f2fs" && a.mountpoint == mp && a.source == old) else { return false };
+    let Some(idx) = t.iter().position(|a| a.mountpoint == mp && is_f2fs_of(a, old, device)) else { return false };
     // The directory the alias covers: `mp` translated through every OTHER alias.
     let mut cur: Vec<u8> = mp.to_vec();
     for _ in 0..8 {
@@ -1810,7 +1811,8 @@ pub fn promote(old: &[u8], mp: &[u8], f: impl FnOnce(&[u8]) -> bool) -> bool {
     if under(&cur, old) || under(old, &cur) || !f(&cur) { return false; }
     let gone = t.remove(idx);
     detach(gone.gen, gone.flags);
-    for a in t.iter_mut() { if under(&a.source, old) { a.source = rebase(&a.source, old, &cur); } }
+    // Another volume under the same name stays there, and so do its other mounts.
+    for a in t.iter_mut() { if under(&a.source, old) && (a.fstype != "f2fs" || a.device == device) { a.source = rebase(&a.source, old, &cur); } }
     ACTIVE.store(t.len(), Ordering::Release); fscore::vfast::bump();
     drop(t);
     recount();
