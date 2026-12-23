@@ -3413,84 +3413,93 @@ const IDLE_CAP_NS: u64 = 1_000_000_000;
 /// only wants to transmit: the driver's drain kick normally ends it first.
 const TX_HELD_FALLBACK_NS: u64 = 10_000_000;
 
+/// Take one frame from `netif` and decide who gets it: this netif's stack (`Rx::Frame`), or the
+/// forwarder or another interface's stack, which have queued their own copy (`Rx::Elsewhere`).
+fn rx_one(netif: drivers::netdev::Netif, buf: &mut [u8; 2048], pass_rx: &mut u64) -> rxpolicy::Rx<alloc::vec::Vec<u8>> {
+    use rxpolicy::Rx;
+    // This host's own multicast and broadcast first (see "Local copies").
+    if let Some(f) = take_injected(netif.id) {
+        if f.len() >= 78 && f[12] == 0x86 && f[13] == 0xdd { ip6::dad_snoop(netif.id, &f[14..]); }
+        return Rx::Frame(f);
+    }
+    let Some(len) = netif.recv(buf) else { return Rx::Empty };
+    *pass_rx += 1;
+    let stats = &iface::STATS[netif.id as usize];
+    stats.rx(len);
+    if len >= 14 {
+        let eth_proto = u16::from_be_bytes([buf[12], buf[13]]);
+        // A tentative address is not in the stack yet, so smoltcp drops the DAD probe another
+        // node sends for it (solicited-node group not joined): look at it here.
+        if eth_proto == 0x86dd && len >= 78 { ip6::dad_snoop(netif.id, &buf[14..len]); }
+        if eth_proto == 0x0800 {
+            if len >= 34 {
+                let proto = buf[23];
+                let src_ip = IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_bytes(&buf[26..30]));
+                let dst_ip = IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_bytes(&buf[30..34]));
+                let mut src_port = None;
+                let mut dst_port = None;
+                if proto == 6 || proto == 17 {
+                    if len >= 38 {
+                        src_port = Some(u16::from_be_bytes([buf[34], buf[35]]));
+                        dst_port = Some(u16::from_be_bytes([buf[36], buf[37]]));
+                    }
+                }
+
+                let mut engine = NFTABLES.lock();
+                let verdict = engine.evaluate(
+                    nftables::Hook::Prerouting,
+                    proto,
+                    src_ip,
+                    dst_ip,
+                    src_port,
+                    dst_port,
+                );
+
+                if verdict == nftables::Verdict::Drop {
+                    stats.rx_drop.fetch_add(1, Ordering::Relaxed);
+                    return Rx::Dropped;
+                }
+            }
+        }
+    }
+
+    if fwd::nic_rx(netif.id, &buf[..len]) { return Rx::Elsewhere; }
+    let mut data = alloc::vec![0u8; len];
+    data.copy_from_slice(&buf[..len]);
+    // Weak host: a unicast packet for another interface's address
+    // goes to that interface's stack, addressed to its MAC.
+    if len >= 34 && u16::from_be_bytes([buf[12], buf[13]]) == 0x0800 && buf[0] & 1 == 0 {
+        let dst = [buf[30], buf[31], buf[32], buf[33]];
+        if let Some(sid) = iface::weak_host_holder(netif.id, dst) {
+            if let Some(mac) = drivers::netdev::get((sid - 1) as usize).and_then(|n| n.mac()) {
+                data[..6].copy_from_slice(&mac);
+                stats.rx_weak_host.fetch_add(1, Ordering::Relaxed);
+                inject_frame(sid, data);
+                return Rx::Elsewhere;
+            }
+        }
+    }
+    Rx::Frame(data)
+}
+
 impl<'a> smoltcp::phy::Device for NicDevice {
     type RxToken<'b> = RxToken where Self: 'b;
     type TxToken<'b> = TxToken where Self: 'b;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if self.batch >= RX_BATCH {
-            self.batch = 0;
-            return None;
-        }
-        // This host's own multicast and broadcast first (see "Local copies").
-        if let Some(f) = take_injected(self.netif.id) {
-            self.batch += 1;
-            if f.len() >= 78 && f[12] == 0x86 && f[13] == 0xdd { ip6::dad_snoop(self.netif.id, &f[14..]); }
-            return Some((RxToken { buf: f }, TxToken { netif: self.netif }));
-        }
+        let (netif, pass_rx) = (self.netif, &mut self.pass_rx);
+        // One buffer for the whole run: frames that go elsewhere are taken in a loop. This function
+        // used to call itself for each, up to RX_BATCH deep with a buffer each: more than the
+        // kernel stack holds.
         let mut buf = [0u8; 2048];
-        if let Some(len) = self.netif.recv(&mut buf) {
-            self.batch += 1;
-            self.pass_rx += 1;
-            let stats = &iface::STATS[self.netif.id as usize];
-            stats.rx(len);
-            if len >= 14 {
-                let eth_proto = u16::from_be_bytes([buf[12], buf[13]]);
-                // A tentative address is not in the stack yet, so smoltcp drops the DAD probe another
-                // node sends for it (solicited-node group not joined): look at it here.
-                if eth_proto == 0x86dd && len >= 78 { ip6::dad_snoop(self.netif.id, &buf[14..len]); }
-                if eth_proto == 0x0800 {
-                    if len >= 34 {
-                        let proto = buf[23];
-                        let src_ip = IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_bytes(&buf[26..30]));
-                        let dst_ip = IpAddress::Ipv4(smoltcp::wire::Ipv4Address::from_bytes(&buf[30..34]));
-                        let mut src_port = None;
-                        let mut dst_port = None;
-                        if proto == 6 || proto == 17 {
-                            if len >= 38 {
-                                src_port = Some(u16::from_be_bytes([buf[34], buf[35]]));
-                                dst_port = Some(u16::from_be_bytes([buf[36], buf[37]]));
-                            }
-                        }
-
-                        let mut engine = NFTABLES.lock();
-                        let verdict = engine.evaluate(
-                            nftables::Hook::Prerouting,
-                            proto,
-                            src_ip,
-                            dst_ip,
-                            src_port,
-                            dst_port,
-                        );
-
-                        if verdict == nftables::Verdict::Drop {
-                            stats.rx_drop.fetch_add(1, Ordering::Relaxed);
-                            return None;
-                        }
-                    }
-                }
-            }
-
-            if fwd::nic_rx(self.netif.id, &buf[..len]) { return self.receive(_timestamp); }
-            let mut data = alloc::vec![0u8; len];
-            data.copy_from_slice(&buf[..len]);
-            // Weak host: a unicast packet for another interface's address
-            // goes to that interface's stack, addressed to its MAC.
-            if len >= 34 && u16::from_be_bytes([buf[12], buf[13]]) == 0x0800 && buf[0] & 1 == 0 {
-                let dst = [buf[30], buf[31], buf[32], buf[33]];
-                if let Some(sid) = iface::weak_host_holder(self.netif.id, dst) {
-                    if let Some(mac) = drivers::netdev::get((sid - 1) as usize).and_then(|n| n.mac()) {
-                        data[..6].copy_from_slice(&mac);
-                        stats.rx_weak_host.fetch_add(1, Ordering::Relaxed);
-                        inject_frame(sid, data);
-                        return self.receive(_timestamp);
-                    }
-                }
-            }
-            Some((RxToken { buf: data }, TxToken { netif: self.netif }))
-        } else {
-            None
-        }
+        let mut elsewhere = 0usize;
+        let data = rxpolicy::rx_next(&mut self.batch, RX_BATCH, || {
+            let r = rx_one(netif, &mut buf, pass_rx);
+            if matches!(r, rxpolicy::Rx::Elsewhere) { elsewhere += 1; }
+            r
+        });
+        fwd::note_rx_run(elsewhere);
+        Some((RxToken { buf: data? }, TxToken { netif }))
     }
 
     fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>> {
