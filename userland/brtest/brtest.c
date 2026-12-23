@@ -1618,7 +1618,8 @@ static void fwd_case(const char *name, int mode, int ipfwd) {
 
 /* ---- routed forwarding without NAT: bridge A -> host (ip_forward) -> bridge B -------------------------------- */
 static int g_rt_role; /* 0 client in 10.97.0.0/24, 1 UDP server in 10.98.0.0/24 */
-static int g_rt_expect; /* client: 1 = reply with the untranslated source expected */
+static int g_rt_expect; /* client: 1 = a reply is expected */
+static const char *g_rt_src = "10.97.0.2"; /* the source the server is to see */
 static int rt_body(void) {
     const char *ip = g_rt_role ? "10.98.0.2" : "10.97.0.2", *gw = g_rt_role ? "10.98.0.1" : "10.97.0.1";
     int s = nl_sock();
@@ -1658,15 +1659,33 @@ static int rt_body(void) {
         int ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
         if (n > 0) {
             b[n] = 0; got = 1; printf("DETAIL routed reply '%s' try %d (%d ms)\n", b, k, ms); fflush(stdout);
-            if (strcmp(b, "from=10.97.0.2")) return 5;
+            if (strncmp(b, "from=", 5) || strcmp(b + 5, g_rt_src)) return 5;
             /* cold neighbour caches on both bridges: the first packet is parked, not dropped */
             { char m2[96]; snprintf(m2, sizeof m2, "routed first packet is not lost (try %d, %d ms < 100)", k, ms); CHECK(m2, k == 0 && ms < 100); }
         }
     }
+    if (got && g_rt_expect && strcmp(g_rt_src, "10.97.0.2")) {
+        /* Translated flows: a second datagram of the first one, another flow, and an echo. */
+        char b[64];
+        if (sendto(u, "hi", 2, 0, (struct sockaddr *)&to, sizeof to) != 2 || recv(u, b, sizeof b, 0) <= 0) return 7;
+        int u2 = socket(AF_INET, SOCK_DGRAM, 0);
+        setsockopt(u2, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        if (sendto(u2, "hi", 2, 0, (struct sockaddr *)&to, sizeof to) != 2 || recv(u2, b, sizeof b, 0) <= 0) return 8;
+        if (!icmp_ping("10.98.0.2") || !icmp_ping("10.98.0.2")) return 9;
+        /* A closed port: the error comes back to the socket through the translation. */
+        int u3 = socket(AF_INET, SOCK_DGRAM, 0);
+        setsockopt(u3, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        to.sin_port = htons(7999);
+        if (connect(u3, (struct sockaddr *)&to, sizeof to) || send(u3, "hi", 2, 0) != 2) return 10;
+        if (recv(u3, b, sizeof b, 0) >= 0 || errno != ECONNREFUSED) return 11;
+        close(u2); close(u3);
+    }
     return got == g_rt_expect ? 0 : 4 + got;
 }
+static const char *g_rt_what; /* what the case shows, if it is not one of the plain ones */
+static int g_rt_blocked;      /* the loaded rules let no flow begin */
 static void routed_case(const char *name, int ipfwd) {
-    char msg[96];
+    char msg[160];
     int fs_base = fwd_state_sum(NULL, 0);
     int s = nl_sock();
     unsigned char m0[6] = { 0x02, 0x00, 0x5e, 0x97, 0x00, 0x01 }, m1[6] = { 0x02, 0x00, 0x5e, 0x98, 0x00, 0x01 };
@@ -1676,7 +1695,7 @@ static void routed_case(const char *name, int ipfwd) {
         && addr_add(s, b1, "10.98.0.1", 24) == 0 && link_set_up(s, b1) == 0;
     snprintf(msg, sizeof msg, "%s: br0 10.97.0.1/24 and br1 10.98.0.1/24 up", name); CHECK(msg, ok);
     snprintf(msg, sizeof msg, "%s: ip_forward=%d", name, ipfwd); CHECK(msg, ip_forward_set(ipfwd) == 0);
-    g_rt_expect = ipfwd;
+    g_rt_expect = ipfwd && !g_rt_blocked;
     char ch = 'g';
     g_rt_role = 1;
     pid_t sv = spawn_ns(rt_body);
@@ -1698,7 +1717,8 @@ static void routed_case(const char *name, int ipfwd) {
     int rc = wait_child(cl);
     kill(sv, SIGKILL); wait_child(sv);
     if (rc != 0) { printf("DIAG %s child rc %d\n", name, rc); nat_dump(); fflush(stdout); printf("DIAG nft ruleset:\n"); fflush(stdout); system("nft list ruleset 2>&1; echo DIAG ip_forward all default br0 br1; cat /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv4/conf/all/forwarding /proc/sys/net/ipv4/conf/default/forwarding /proc/sys/net/ipv4/conf/br0/forwarding /proc/sys/net/ipv4/conf/br1/forwarding 2>&1"); }
-    if (ipfwd) snprintf(msg, sizeof msg, "%s: UDP crosses br0 -> host -> br1 routed, source address kept (no NAT)", name);
+    if (g_rt_what) snprintf(msg, sizeof msg, "%s: %s (exit %d)", name, g_rt_what, rc);
+    else if (ipfwd) snprintf(msg, sizeof msg, "%s: UDP crosses br0 -> host -> br1 routed, source address kept (no NAT)", name);
     else snprintf(msg, sizeof msg, "%s: ip_forward=0 means nothing is routed between the bridges", name);
     CHECK(msg, rc == 0);
     ip_forward_set(0);
@@ -1709,6 +1729,40 @@ static void routed_case(const char *name, int ipfwd) {
 }
 static void routed_on(void) { routed_case("routed_l3", 1); }
 static void routed_off(void) { routed_case("routed_l3_off", 0); }
+/* The same path with rules loaded. */
+static int rules_load(const char *name, const char *rules) {
+    char msg[96];
+    FILE *nf = fopen("/tmp/rt.nft", "w");
+    if (nf) { fputs(rules, nf); fclose(nf); }
+    snprintf(msg, sizeof msg, "%s: nft -f loads the ruleset", name);
+    int ok = nf && system("nft -f /tmp/rt.nft >/tmp/rt.err 2>&1") == 0;
+    CHECK(msg, ok);
+    if (!ok) { system("cat /tmp/rt.err"); }
+    return ok;
+}
+static void routed_rules(const char *name, const char *rules, const char *what) {
+    if (!rules_load(name, rules)) return;
+    g_rt_what = what;
+    routed_case(name, 1);
+    g_rt_what = NULL;
+    system("nft delete table inet rtstate");
+}
+#define RT_STATE "table inet rtstate {\n chain fw { type filter hook forward priority filter; policy drop;\n  ct state established,related accept\n"
+static void routed_state(void) {
+    routed_rules("routed_l3_state", RT_STATE "  ip saddr 10.97.0.0/24 ct state new accept\n }\n}\n", "br0's side may begin a flow, the answers are established");
+}
+static void routed_state_none(void) {
+    g_rt_blocked = 1;
+    routed_rules("routed_l3_state_none", RT_STATE " }\n}\n", "a first packet is not `ct state established`");
+    g_rt_blocked = 0;
+}
+/* Postrouting asks for a masquerade: the server sees the address of its own bridge. */
+#define RT_MASQ(m) RT_STATE "  ct state new accept\n }\n chain post { type nat hook postrouting priority srcnat; policy accept;\n  " m "\n }\n}\n"
+static void routed_masq(void) {
+    g_rt_src = "10.98.0.1";
+    routed_rules("routed_l3_masq", RT_MASQ("ip saddr 10.97.0.0/24 ip daddr != 10.97.0.0/24 masquerade"), "UDP and echoes cross br0 -> host -> br1 masqueraded");
+    g_rt_src = "10.97.0.2";
+}
 
 /* A re-created link must start from conf/default, not inherit the deleted link's per-interface forwarding
  * (stale sysctl state made routed_l3 fail after nftnat_xbridge/hairpin: br1 kept forwarding=0 from an earlier case). */
@@ -2650,6 +2704,7 @@ static void stale_race(void) {
 
 /* ---- routed IPv6 without NAT: br0 (fd00:97::/64) -> host (ipv6 forwarding) -> br1 (fd00:98::/64) ----------------- */
 static int g_rt6_role, g_rt6_mode; /* role 0 client / 1 UDP server; mode 0 routed, 1 forwarding=0, 2 hop limit 1, 3 no such host */
+static const char *g_rt6_src = "fd00:97::2"; /* the source the server is to see */
 static int rt6_body(void) {
     g_ip6 = g_rt6_role ? "fd00:98::2" : "fd00:97::2";
     int e = v6_conf_eth0(); if (e) return e;
@@ -2695,7 +2750,7 @@ static int rt6_body(void) {
         if (n > 0) {
             b[n] = 0; got = 1 + k * 0;
             printf("DETAIL routed6 reply '%s' try %d (%d ms)\n", b, k, ms); fflush(stdout);
-            if (strcmp(b, "from=fd00:97::2")) return 8;
+            if (strncmp(b, "from=", 5) || strcmp(b + 5, g_rt6_src)) return 8;
             if (k) got = 2;
         } else if (errno != EAGAIN && errno != EWOULDBLOCK) err = errno;
     }
@@ -2747,6 +2802,13 @@ static void routed6_on(void) {
     int fs_base = fwd_state_sum(NULL, 0);
     routed6_case("routed6_l3", 0, "UDP crosses br0 -> host -> br1 routed, source address kept (no NAT), first packet parked not lost");
     FWD_STATE_CHECK("routed6_l3", fs_base);
+}
+static void routed6_masq(void) {
+    if (!rules_load("routed6_l3_masq", RT_MASQ("ip6 saddr fd00:97::/64 ip6 daddr != fd00:97::/64 masquerade"))) return;
+    g_rt6_src = "fd00:98::1";
+    routed6_case("routed6_l3_masq", 0, "UDP crosses br0 -> host -> br1 masqueraded");
+    g_rt6_src = "fd00:97::2";
+    system("nft delete table inet rtstate");
 }
 static void routed6_off(void) { routed6_case("routed6_l3_off", 1, "ipv6 forwarding=0 means nothing is routed between the bridges"); }
 static void routed6_ttl(void) { routed6_case("routed6_l3_hoplimit", 2, "hop limit 1 is answered with ICMPv6 time exceeded"); }
@@ -3002,10 +3064,14 @@ int main(int argc, char **argv) {
     if (want("nftnat_hairpin_icmp_dropped")) nftnat_hairpin_icmp_off();
     if (want("routed6_l3")) routed6_on();
     if (want("routed6_l3_off")) routed6_off();
+    if (want("routed6_l3_masq")) routed6_masq();
     if (want("routed6_l3_hoplimit")) routed6_ttl();
     if (want("routed6_l3_park")) routed6_park();
     if (want("routed_l3")) routed_on();
     if (want("routed_l3_off")) routed_off();
+    if (want("routed_l3_state")) routed_state();
+    if (want("routed_l3_state_none")) routed_state_none();
+    if (want("routed_l3_masq")) routed_masq();
     if (want("ifctl_recreate")) ifctl_recreate();
     if (want("fwd_ping")) fwd_ping();
     if (want("fwd_burst")) fwd_burst_ping();
