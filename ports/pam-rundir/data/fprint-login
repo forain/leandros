@@ -15,12 +15,15 @@ LINE='-auth      sufficient     pam_fprintd.so max-tries=3 timeout=10'
 
 die() { echo "fprint-login: $1" >&2; exit 1; }
 
+# Does line $1 use the module? PAM ignores everything from a # on.
+uses() {
+    case ${1%%#*} in *pam_fprintd.so*) return 0 ;; esac
+    return 1
+}
+
 is_on() {
-    while IFS= read -r l; do
-        case $l in
-            '#'*) ;;
-            *pam_fprintd.so*) return 0 ;;
-        esac
+    while IFS= read -r l || [ -n "$l" ]; do
+        uses "$l" && return 0
     done < "$SLOT"
     return 1
 }
@@ -30,16 +33,16 @@ missing() {
     [ -e "$SERVICE" ] || echo "the fingerprint service (package fprintd)"
 }
 
-# The slot without its module line, commented or not, then the wanted one. A new
-# file is renamed over the old one, so a login never reads half a file.
+# The slot without any line that uses the module, however it was written, and
+# without our own commented one, then the wanted line. A new file is renamed over
+# the old one, so a login never reads half a file.
 write_slot() {
     new=$SLOT.new.$$
     {
-        while IFS= read -r l; do
-            case $l in
-                -auth*pam_fprintd.so*|'#-auth'*pam_fprintd.so*) ;;
-                *) printf '%s\n' "$l" ;;
-            esac
+        while IFS= read -r l || [ -n "$l" ]; do
+            uses "$l" && continue
+            case $l in '#-auth'*pam_fprintd.so*) continue ;; esac
+            printf '%s\n' "$l"
         done < "$SLOT"
         printf '%s\n' "$1"
     } > "$new" && chmod 644 "$new" && mv -f "$new" "$SLOT" && return 0
@@ -58,11 +61,13 @@ case $1 in
         m=$(missing)
         [ -z "$m" ] || die "not installed: $m"
         write_slot "$LINE"
+        is_on || die "$SLOT does not name the module after the change"
         echo "fingerprint login is on; each user adds fingers with fprintd-enroll"
         ;;
     disable)
         [ "$(id -u)" = 0 ] || die "must run as root"
         write_slot "#$LINE"
+        ! is_on || die "$SLOT still names the module: fingerprint login is on"
         echo "fingerprint login is off"
         ;;
     *) echo "usage: fprint-login status|enable|disable" >&2; exit 2 ;;
