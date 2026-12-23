@@ -230,6 +230,8 @@ unsafe fn absent_buffers() -> bool {
     if inj >= 0 {
         let inj = inj as i32;
         let arm = b"1+ uaccess";
+        // The hole again: a mapping made since (`ro`) has the lowest free address, which was there.
+        sc6(nr::MUNMAP, src + 2 * PAGE, PAGE, 0, 0, 0, 0);
         wr(inj, arm.as_ptr() as usize, arm.len());
         let w1 = wr(p[1], src, PAGE);
         let w2 = wr(p[1], src + PAGE, PAGE);
