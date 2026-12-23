@@ -14,6 +14,7 @@ pub mod rtnetlink;
 mod addrcheck;
 mod nlsock;
 mod nfeval;
+mod nfpkt;
 mod nfnl;
 mod iface;
 mod ip6;
@@ -3482,7 +3483,7 @@ impl<'a> smoltcp::phy::Device for NicDevice {
                 }
             }
 
-            if fwd::nic_rx(self.netif.id, &buf[..len]) { return self.receive(_timestamp); }
+            if fwd::nic_rx(self.netif.id, &buf[..len], false) { return self.receive(_timestamp); }
             let mut data = alloc::vec![0u8; len];
             data.copy_from_slice(&buf[..len]);
             // Weak host: a unicast packet for another interface's address

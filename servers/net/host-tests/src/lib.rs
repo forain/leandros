@@ -31,6 +31,9 @@ pub(crate) mod sockfree;
 #[path = "../../src/nfeval.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it
 pub(crate) mod nfeval;
+#[path = "../../src/nfpkt.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+pub(crate) mod nfpkt;
 #[path = "../../src/nfnl.rs"]
 #[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
 pub(crate) mod nfnl;

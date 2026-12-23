@@ -26,7 +26,7 @@ use core::sync::atomic::Ordering::Relaxed;
 use spin::Mutex;
 
 use crate::nfeval::{self, Counter, Cx, Flow, Op};
-pub use crate::nfeval::{ct_state, Ifc, Nat, Pkt, CT_EST, CT_NEW, CT_REL, H_FWD, H_OUT, H_POST, H_PRE};
+pub use crate::nfeval::{ct_state, Ifc, Nat, Pkt, CT_EST, CT_REL, H_FWD, H_OUT, H_POST, H_PRE};
 
 pub const NETLINK_NETFILTER: usize = 12;
 
@@ -326,7 +326,11 @@ struct Names { chains: BTreeMap<Vec<u8>, u32>, sets: BTreeMap<Vec<u8>, u32> }
 
 /// A base chain: where it hooks and where it is.
 #[derive(Clone, Copy)]
-struct Base { hook: u32, prio: i32, table: u32, chain: u32 }
+struct Base {
+    hook: u32, prio: i32, table: u32, chain: u32,
+    /// Type `nat`: sees the first packet of a flow only.
+    nat: bool,
+}
 
 #[derive(Clone, Default)]
 pub struct NfState {
@@ -343,11 +347,6 @@ static NF: Mutex<BTreeMap<u16, Arc<NfState>>> = Mutex::new(BTreeMap::new());
 
 /// The committed state of `ns`; it does not change under the reader.
 fn state(ns: u16) -> Option<Arc<NfState>> { NF.lock().get(&ns).cloned() }
-
-/// Does any base chain of `ns` see packets of `family` (2: IPv4, 10: IPv6) at `hook`?
-pub fn has_hook(ns: u16, hook: u32, family: u8) -> bool {
-    state(ns).map_or(false, |st| st.base.iter().any(|b| b.hook == hook && (st.tables[b.table as usize].family == 1 || st.tables[b.table as usize].family == family)))
-}
 
 /// Any namespace has a table: lets the datapath skip the NF lock when nothing is configured.
 /// Refreshed under the NF lock after every change (`refresh_any`).
@@ -733,7 +732,7 @@ fn finish(st: &mut NfState, ns: u16) -> Result<(), i32> {
                         st.why = Some(NOT_ALL[hook.min(H_POST) as usize]);
                         return Err(EOPNOTSUPP);
                     }
-                    st.base.push(Base { hook, prio, table: ti as u32, chain: ci as u32 });
+                    st.base.push(Base { hook, prio, table: ti as u32, chain: ci as u32, nat: c.ctype.as_deref() == Some(b"nat") });
                 }
             }
             for r in &c.rules { rule_dnat_ports(&r.exprs, &mut st.dnat); }
@@ -1178,18 +1177,59 @@ pub fn eval(ns: u16, hook: u32, m: &mut Pkt) -> (bool, Nat) {
     match state(ns) { Some(st) => eval_in(&st, hook, m), None => (true, Nat::None) }
 }
 
+/// A packet to be forwarded, before anything is translated: through prerouting,
+/// forward and postrouting in this order, out of `oif`. None: it is dropped,
+/// else what postrouting asks for. A translation of the destination has to be
+/// asked for by the caller (`eval` on prerouting, then [`routed`]): one that comes
+/// up here is for a destination that is not translated, and drops the packet.
+pub fn forward(ns: u16, m: &mut Pkt, oif: Ifc) -> Option<Nat> {
+    match eval(ns, H_PRE, m) { (true, Nat::None) => routed(ns, m, oif), _ => None }
+}
+
+/// The rest of the way for a packet that has passed prerouting: forward, with
+/// the TTL already lower as on Linux, and postrouting.
+pub fn routed(ns: u16, m: &mut Pkt, oif: Ifc) -> Option<Nat> {
+    m.oif = oif;
+    m.aged = 1;
+    let Some(st) = state(ns) else { return Some(Nat::None) };
+    if !eval_in(&st, H_FWD, m).0 { return None; }
+    match eval_in(&st, H_POST, m) { (true, nat) => Some(nat), _ => None }
+}
+
+/// A packet of a known flow on its way: prerouting sees it as it came, the
+/// others with the destination `to` that the flow gives it (None: its own).
+/// False: dropped. `ct mark` is in `m` afterwards, to be kept.
+pub fn follow(ns: u16, m: &mut Pkt, to: Option<Nat>, oif: Ifc) -> bool {
+    m.tracked = true;
+    if !eval(ns, H_PRE, m).0 { return false; }
+    if let Some(n) = to { redirect(m, n); }
+    routed(ns, m, oif).is_some()
+}
+
+/// Give the packet the destination of `n`; port 0 keeps its own.
+fn redirect(m: &mut Pkt, n: Nat) {
+    let p = match n {
+        Nat::Dnat(a, p) => { m.dst = a; p }
+        Nat::Dnat6(a, p) => { if let Some(v) = &mut m.v6 { v.1 = a; } p }
+        _ => return,
+    };
+    if p != 0 { m.dport = p; }
+    m.local = false; // a container's address
+}
+
+/// All base chains of the hook. A destination translation is in `m` afterwards.
 fn eval_in(st: &NfState, hook: u32, m: &mut Pkt) -> (bool, Nat) {
     let fam = if m.v6.is_some() { 10 } else { 2 };
     let mut nat = Nat::None;
     let mut left = nfeval::EVAL_BUDGET;
     for b in st.base.iter().filter(|b| b.hook == hook) {
+        if b.nat && (m.tracked || nat != Nat::None) { continue; }
         let t = &st.tables[b.table as usize];
         if t.family != 1 && t.family != fam { continue; }
         let c = &t.chains[b.chain as usize];
         let mut cx = Cx { t, m: &mut *m, nat, depth: 0, left };
         let f = nfeval::run_rules(&mut cx, c);
-        nat = cx.nat;
-        left = cx.left;
+        if cx.nat != nat { nat = cx.nat; left = cx.left; redirect(m, nat); } else { left = cx.left; }
         if f == Flow::Drop || (f == Flow::Fall && c.policy == Some(0)) { return (false, nat); }
     }
     (true, nat)

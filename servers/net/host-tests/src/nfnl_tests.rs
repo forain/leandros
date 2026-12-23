@@ -1,7 +1,7 @@
 //! nf_tables control plane and evaluation (`nfnl.rs`): what a commit refuses,
 //! that a refused one changes nothing, and the per-packet budget.
 
-use crate::nfnl::{dnat_ports, eval, forget, handle, has_hook, has_tables, Ifc, Nat, Pkt, CT_EST, CT_REL, H_FWD, H_POST, H_PRE};
+use crate::nfnl::{dnat_ports, eval, follow, forget, forward, handle, has_tables, routed, Ifc, Nat, Pkt, CT_EST, CT_REL, H_FWD, H_POST, H_PRE};
 use std::time::Instant;
 
 const EPERM: i32 = 1;
@@ -241,7 +241,6 @@ fn hooks_and_dnat_ports_follow_the_commit() {
     let cmp = expr("cmp", &[n32(1, 1), n32(2, 0), at(3 | NEST, &at(1, &8080u16.to_be_bytes()))]);
     let port = expr("payload", &[n32(1, 1), n32(2, 2), n32(3, 2), n32(4, 2)]);
     assert_eq!(batch(ns, &[table(), base("pre", H_PRE), rule("pre", &[port, cmp, val(2, &[10, 9, 8, 7]), val(3, &80u16.to_be_bytes()), nat])]), 0);
-    assert!(has_hook(ns, H_PRE, 2) && has_hook(ns, H_PRE, 10) && !has_hook(ns, H_FWD, 2));
     assert_eq!(dnat_ports(ns), [(8080, 8080)]);
     assert_eq!(eval(ns, H_PRE, &mut pkt(false, 8080)), (true, Nat::Dnat([10, 9, 8, 7], 80)));
     assert_eq!(eval(ns, H_PRE, &mut pkt(false, 8081)), (true, Nat::None));
@@ -461,7 +460,7 @@ fn netavark_2_separates_networks() {
     let (one, two, nic) = (Ifc::new(b"podman1", 17), Ifc::new(b"podman2", 18), Ifc::new(b"eth0", 2));
     let (a, b, far) = ([10, 89, 1, 2], [10, 89, 2, 2], [192, 0, 2, 9]);
     let fwd = |iif, src, oif, dst, ct, ctmark| eval(ns, H_FWD, &mut Pkt { iif, src, oif, dst, ct, ctmark, ..pkt(false, 80) }).0;
-    for ct in [crate::nfnl::CT_NEW, CT_EST, CT_REL] {
+    for ct in [crate::nfeval::CT_NEW, CT_EST, CT_REL] {
         assert!(!fwd(one, a, two, b, ct, 0) && !fwd(two, b, one, a, ct, 0));
         assert!(fwd(one, a, two, b, ct, 0x1000) && fwd(two, b, one, a, ct, 0x1000));
         assert!(fwd(one, a, nic, far, ct, 0) && fwd(nic, far, one, a, ct, 0));
@@ -476,5 +475,172 @@ fn netavark_2_separates_networks() {
     let post = |oif, dst| eval(ns, H_POST, &mut Pkt { iif: one, src: a, oif, dst, ..pkt(false, 80) }).1;
     assert_eq!(post(nic, far), Nat::Masq);
     assert_eq!(post(one, [10, 89, 1, 3]), Nat::None);
+    forget(ns);
+}
+
+/// An IPv4 packet: `frag` is the flags and offset field, `body` what follows the header.
+fn ip4(l4: u8, frag: u16, body: &[u8]) -> Vec<u8> {
+    let mut p = vec![0x45, 0];
+    p.extend_from_slice(&(20 + body.len() as u16).to_be_bytes());
+    p.extend_from_slice(&[0, 9]);
+    p.extend_from_slice(&frag.to_be_bytes());
+    p.extend_from_slice(&[64, l4, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+    p.extend_from_slice(body);
+    p
+}
+fn to_port(p: u16, n: usize) -> Vec<u8> { let mut b = vec![0x12, 0x34]; b.extend_from_slice(&p.to_be_bytes()); b.resize(n, 0); b }
+fn dport(p: u16) -> Vec<Vec<u8>> { vec![expr("payload", &[n32(1, 1), n32(2, 2), n32(3, 2), n32(4, 2)]), cmp(0, &p.to_be_bytes())] }
+
+#[test]
+fn ports_of_short_and_fragmented_packets() {
+    let ns = 132;
+    let hit = |p: &[u8]| hits(ns, &dport(53), Pkt::of(p).unwrap());
+    // A datagram matches however little it holds, also with Ethernet padding behind it.
+    for n in 8..16 {
+        assert!(hit(&ip4(17, 0, &to_port(53, n))), "{n}");
+        assert!(!hit(&ip4(17, 0, &to_port(54, n))), "{n}");
+        let mut padded = ip4(17, 0, &to_port(53, n));
+        padded.resize(46, 0);
+        assert!(hit(&padded));
+        assert_eq!(Pkt::of(&padded).unwrap().raw.len(), 20 + n);
+    }
+    assert!(hit(&ip4(6, 0, &to_port(53, 20))));
+    // The first fragment has the ports, a later one only bytes.
+    assert!(hit(&ip4(17, 0x2000, &to_port(53, 8))));
+    let later = ip4(17, 3, &to_port(53, 8));
+    assert!(!hit(&later));
+    let m = Pkt::of(&later).unwrap();
+    assert!(m.frag && (m.sport, m.dport) == (0, 0));
+    assert!(hits(ns, &[load("meta", 16), cmp(0, &[17])], m));
+    // Headers cut off, in a fragment or not, are no packet; nor is a TCP fragment that begins inside its header.
+    for p in [ip4(17, 0, &to_port(53, 7)), ip4(17, 0x2000, &to_port(53, 4)), ip4(6, 0, &to_port(53, 19)), ip4(6, 0x2000, &to_port(53, 8)),
+              ip4(6, 1, &[0; 40]), ip4(1, 0, &[8, 0, 0, 0]), vec![0x45; 19], vec![]] {
+        assert!(Pkt::of(&p).is_none(), "{p:?}");
+    }
+    let mut p = ip4(17, 0, &to_port(53, 8));
+    p[3] = 200; // longer than what is there
+    assert!(Pkt::of(&p).is_none());
+    p = ip4(17, 0, &to_port(53, 8));
+    p[0] = 0x44;
+    assert!(Pkt::of(&p).is_none());
+    // IPv6: behind an extension header; a later fragment; a header that ends nowhere.
+    let six = |nh: u8, body: &[u8]| {
+        let mut p = vec![0x60, 0, 0, 0];
+        p.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        p.extend_from_slice(&[nh, 64]);
+        p.extend_from_slice(&[1; 16]);
+        p.extend_from_slice(&[2; 16]);
+        p.extend_from_slice(body);
+        p
+    };
+    assert!(hit(&six(17, &to_port(53, 9))));
+    assert!(hit(&six(0, &[&[17, 0, 1, 4, 0, 0, 0, 0], &to_port(53, 9)[..]].concat())));
+    assert!(hit(&six(44, &[&[17, 0, 0, 1, 0, 0, 0, 5], &to_port(53, 8)[..]].concat())));
+    assert!(!hit(&six(44, &[&[17, 0, 0, 8, 0, 0, 0, 5], &to_port(53, 8)[..]].concat())));
+    assert!(Pkt::of(&six(17, &to_port(53, 7))).is_none());
+    assert!(Pkt::of(&six(0, &[17, 9, 0, 0, 0, 0, 0, 0])).is_none());
+    assert!(Pkt::of(&six(0, &[0; 80])).is_none());
+}
+
+/// A base chain of type nat.
+fn nat_base(name: &str, hook: u32) -> Vec<u8> {
+    nft(3, 0x400, &[st(1, "t"), st(3, name), at(4 | NEST, &[n32(1, hook), n32(2, 0)].concat()), st(7, "nat")])
+}
+fn set_mark(kind: &str, key: u32, v: u32) -> Vec<Vec<u8>> {
+    let sreg = if kind == "ct" { 4 } else { 3 };
+    vec![expr("immediate", &[n32(1, 1), at(2 | NEST, &at(1, &host(v)))]), expr(kind, &[n32(2, key), n32(sreg, 1)])]
+}
+fn and(mut a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> Vec<Vec<u8>> { a.extend(b); a }
+fn dnat(port: &[u16]) -> Vec<Vec<u8>> {
+    let mut e = vec![expr("immediate", &[n32(1, 1), at(2 | NEST, &at(1, &[10, 89, 0, 2]))])];
+    let mut a = vec![n32(1, 1), n32(2, 2), n32(3, 1), n32(7, 2)];
+    for (i, p) in port.iter().enumerate() {
+        e.push(expr("immediate", &[n32(1, 2 + i as u32), at(2 | NEST, &at(1, &p.to_be_bytes()))]));
+        a.push(n32(5 + i as u16, 2 + i as u32));
+    }
+    e.push(expr("nat", &a));
+    e
+}
+
+/// Prerouting, forward and postrouting, in this order, each with the marks of the ones before.
+#[test]
+fn a_forwarded_packet_passes_the_hooks_in_order() {
+    let ns = 133;
+    let (br, nic) = (Ifc::new(b"podman1", 17), Ifc::new(b"eth0", 2));
+    let ttl = |v: u8| vec![expr("payload", &[n32(1, 1), n32(2, 1), n32(3, 8), n32(4, 1)]), cmp(0, &[v])];
+    let mark = |v: u32| vec![load("meta", 3), cmp(0, &host(v))];
+    let flow = |v: u32| vec![load("ct", 3), cmp(0, &host(v))];
+    let ok = vec![verdict(1, None)];
+    assert_eq!(batch(ns, &[table(),
+        // On the way in there is no output interface yet, and the TTL is the one of the wire.
+        base("pre", H_PRE), rule("pre", &and(and(ttl(64), vec![load("meta", 7), cmp(0, &[0; 16])]), and(set_mark("meta", 3, 5), set_mark("ct", 3, 7)))),
+        base_policy("fwd", H_FWD, 0), rule("fwd", &and(and(ttl(63), mark(5)), and(flow(7), and(set_mark("meta", 3, 6), ok.clone())))),
+        nat_base("post", H_POST), rule("post", &and(mark(6), and(flow(7), vec![expr("masq", &[])])))]), 0);
+    let raw = ip4(17, 0, &to_port(53, 8));
+    let new = || Pkt { iif: br, ..Pkt::of(&raw).unwrap() };
+    let mut m = new();
+    assert_eq!(forward(ns, &mut m, nic), Some(Nat::Masq));
+    assert_eq!((m.ctmark, m.oif), (7, nic));
+    // Of a known flow nobody decides on the translation again; the rest is the same.
+    let mut m = Pkt { ct: CT_EST, ..new() };
+    assert!(follow(ns, &mut m, None, nic));
+    assert_eq!(m.ctmark, 7);
+    // Dropped in forward.
+    let mut m = new();
+    assert_eq!(routed(ns, &mut m, nic), None);
+    forget(ns);
+    assert_eq!(forward(ns, &mut new(), nic), Some(Nat::None));
+}
+
+#[test]
+fn a_translated_destination_is_not_local() {
+    let ns = 134;
+    let local = |hit: u32| vec![expr("fib", &[n32(1, 1), n32(2, 3), n32(3, 2)]), cmp(hit, &host(2))];
+    assert_eq!(batch(ns, &[table(), nat_base("pre", H_PRE), rule("pre", &and(local(0), and(dport(53), dnat(&[5353])))),
+        base_policy("fwd", H_FWD, 0), rule("fwd", &and(local(1), and(dport(5353), vec![expr("counter", &[]), verdict(1, None)])))]), 0);
+    let raw = ip4(17, 0, &to_port(53, 8));
+    let nic = Ifc::new(b"eth0", 2);
+    let new = || Pkt { iif: nic, local: true, ..Pkt::of(&raw).unwrap() };
+    let mut m = new();
+    assert_eq!(eval(ns, H_PRE, &mut m), (true, Nat::Dnat([10, 89, 0, 2], 5353)));
+    assert_eq!((m.dst, m.dport, m.local), ([10, 89, 0, 2], 5353, false));
+    assert_eq!(routed(ns, &mut m, nic), Some(Nat::None));
+    // The next packet: the flow knows its destination.
+    let to = Some(Nat::Dnat([10, 89, 0, 2], 5353));
+    assert!(follow(ns, &mut new(), to, nic));
+    assert!(!follow(ns, &mut new(), None, nic));
+    // One that waited for a neighbour is not counted again: 28 bytes twice.
+    assert!(follow(ns, &mut Pkt { again: true, ..new() }, to, nic));
+    let want = [at(1, &56u64.to_be_bytes()), at(2, &2u64.to_be_bytes())].concat();
+    assert!(dump(ns).concat().windows(want.len()).any(|w| w == want));
+    // A destination that is translated where the caller does not do it.
+    assert_eq!(forward(ns, &mut new(), nic), None);
+    forget(ns);
+}
+
+#[test]
+fn translation_ranges() {
+    let ns = 135;
+    let to = |port: u16, r: &[u16]| {
+        assert_eq!(batch(ns, &[table(), nat_base("pre", H_PRE), rule("pre", &dnat(r))]), 0);
+        let raw = ip4(17, 0, &to_port(port, 8));
+        let n = eval(ns, H_PRE, &mut Pkt::of(&raw).unwrap()).1;
+        forget(ns);
+        n
+    };
+    let at_port = |p| Nat::Dnat([10, 89, 0, 2], p);
+    assert_eq!(to(8001, &[]), at_port(0));
+    assert_eq!(to(8001, &[80]), at_port(80));
+    // Inside the range the port stays, else it becomes one of the range.
+    assert_eq!(to(8001, &[8000, 8002]), at_port(8001));
+    assert_eq!(to(9001, &[8000, 8002]), at_port(8000));
+    // What is not done is refused.
+    assert_eq!(batch(ns, &[table(), nat_base("pre", H_PRE), nat_base("post", H_POST)]), 0);
+    let base = [n32(1, 1), n32(2, 2), n32(3, 1)];
+    let nat = |more: Vec<u8>| expr("nat", &[base.concat(), more]);
+    for more in [n32(4, 2), n32(7, 64), n32(7, 32)] { refused(ns, &[rule("pre", &[nat(more)])], EOPNOTSUPP); }
+    for more in [n32(4, 1), n32(7, 4), n32(7, 24)] { assert_eq!(batch(ns, &[rule("pre", &[nat(more)])]), 0); }
+    refused(ns, &[rule("post", &[expr("masq", &[n32(1, 2), n32(2, 1)])])], EOPNOTSUPP);
+    assert_eq!(batch(ns, &[rule("post", &[expr("masq", &[n32(1, 16)])])]), 0);
     forget(ns);
 }

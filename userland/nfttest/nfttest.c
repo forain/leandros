@@ -267,6 +267,11 @@ int main(void)
           run("nft add rule inet t c iifname 'pod*' oifname != eth0 counter drop 2>&1 && nft add rule inet t c iif lo accept 2>&1 && "
               "nft add rule inet t c 'tcp flags & (syn|ack) == syn' drop 2>&1 && nft add rule inet t c icmp type echo-request accept 2>&1 && "
               "nft add rule inet t c ct state established,related ct mark 0x1 accept 2>&1", out, sizeof out) == 0);
+    CHECK("dnat to a range of ports accepted, to a range of addresses refused",
+          run("nft add table ip t2 2>&1 && nft add chain ip t2 p '{ type nat hook prerouting priority -100 ; }' 2>&1 && "
+              "nft add rule ip t2 p tcp dport 5000-5002 dnat to 10.9.9.9:5000-5002 2>&1", out, sizeof out) == 0
+          && run("nft add rule ip t2 p dnat to 10.9.9.8-10.9.9.9 2>&1", out, sizeof out) != 0
+          && run("nft delete table ip t2 2>&1", out, sizeof out) == 0);
     CHECK("nft -c reports what a load would refuse", run("nft -c 'add chain inet t j; add rule inet t j jump j' 2>&1", out, sizeof out) != 0
           && run("nft list chain inet t j 2>&1", out, sizeof out) != 0);
     run("nft flush ruleset 2>&1", out, sizeof out);

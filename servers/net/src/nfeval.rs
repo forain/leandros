@@ -73,6 +73,14 @@ pub struct Pkt<'a> {
     pub raw: &'a [u8],
     /// Offset of the transport header in `raw`; 0: right after an IP header without extensions.
     pub l4off: usize,
+    /// A fragment after the first: it has no transport header.
+    pub frag: bool,
+    /// The TTL or hop limit of `raw` is this much higher than the packet's by now.
+    pub aged: u8,
+    /// Not the first packet of its flow: its translation is decided, `nat` chains do not see it.
+    pub tracked: bool,
+    /// Seen before (it waited for a neighbour): counters have counted it.
+    pub again: bool,
 }
 
 impl Pkt<'_> {
@@ -80,6 +88,7 @@ impl Pkt<'_> {
     pub const BLANK: Pkt<'static> = Pkt {
         l4: 0, src: [0; 4], dst: [0; 4], sport: 0, dport: 0, iif: Ifc::NONE, oif: Ifc::NONE, mark: 0, ctmark: 0,
         local: false, v6: None, ct: CT_NEW, reply: false, raw: &[], l4off: 0,
+        frag: false, aged: 0, tracked: false, again: false,
     };
 
     fn net_len(&self) -> usize {
@@ -101,11 +110,13 @@ impl Pkt<'_> {
             if self.raw.is_empty() && i == 0 { return Some(0x45); }
             if self.raw.is_empty() && i == 9 { return Some(self.l4); }
         }
-        self.raw.get(i).copied()
+        let b = self.raw.get(i).copied()?;
+        Some(if i == if self.v6.is_some() { 7 } else { 8 } { b.saturating_sub(self.aged) } else { b })
     }
 
     /// Byte `i` of the transport header.
     fn th(&self, i: usize) -> Option<u8> {
+        if self.frag { return None; }
         if matches!(self.l4, PROTO_TCP | PROTO_UDP) && i < 4 {
             return Some(match i { 0 => self.sport >> 8, 1 => self.sport, 2 => self.dport >> 8, _ => self.dport } as u8);
         }
@@ -146,7 +157,8 @@ pub(crate) enum Op {
     Verdict(Flow),
     Break,
     Jump { to: Box<[u8]>, goto: bool },
-    Dnat { v6: bool, addr: u8, port: Option<u8> },
+    /// `port`: the registers of the lowest and the highest one.
+    Dnat { v6: bool, addr: u8, port: Option<(u8, u8)> },
     Snat { v6: bool, addr: u8 },
     Masq,
     Count(Counter),
@@ -255,15 +267,22 @@ pub(crate) fn compile(exprs: &[u8]) -> Result<Vec<Op>, Refused> {
             b"nat" => {
                 let v6 = match g(2) { Some(10) => true, Some(2) => false, _ => return Err(BAD) };
                 if g(3).is_none() { return Err(no("translation of a port alone")); }
+                // The other flags only say how to choose among several ports.
+                if g(4).is_some_and(|r| Some(r) != g(3)) || g(7).unwrap_or(0) & (NAT_PROTO_OFFSET | NAT_NETMAP) != 0 {
+                    return Err(no("translation to a range of addresses or with an offset"));
+                }
                 let addr = reg(g(3), if v6 { 16 } else { 4 })?;
                 match g(1) {
                     Some(0) if g(5).is_some() => return Err(no("source translation to a given port")),
                     Some(0) => Op::Snat { v6, addr },
-                    Some(1) => Op::Dnat { v6, addr, port: match g(5) { Some(r) => Some(reg(Some(r), 2)?), None => None } },
+                    Some(1) => Op::Dnat { v6, addr, port: match g(5) { Some(r) => Some((reg(Some(r), 2)?, reg(g(6).or(Some(r)), 2)?)), None => None } },
                     _ => return Err(BAD),
                 }
             }
-            b"masq" => Op::Masq,
+            b"masq" => {
+                if g(2).is_some() || g(3).is_some() { return Err(no("masquerading to given ports")); }
+                Op::Masq
+            }
             b"counter" => {
                 let n = |t: u16| AtomicU64::new(find(&d, t).and_then(be64).unwrap_or(0));
                 Op::Count(Arc::new((n(2), n(1))))
@@ -273,6 +292,10 @@ pub(crate) fn compile(exprs: &[u8]) -> Result<Vec<Op>, Refused> {
     }
     Ok(ops)
 }
+
+// NF_NAT_RANGE_*.
+const NAT_PROTO_OFFSET: u32 = 32;
+const NAT_NETMAP: u32 = 64;
 
 const META_LEN: u32 = 0;
 const META_PROTOCOL: u32 = 1;
@@ -399,7 +422,9 @@ fn run_ops(cx: &mut Cx, ops: &[Op]) -> Flow {
             Op::Dnat { v6, addr, port } => {
                 // An inet table mixes targets of both families: one of the other family does not apply.
                 if *v6 != cx.m.v6.is_some() { return Flow::Fall; }
-                let p = port.map_or(0, |r| u16::from_be_bytes([regs[r as usize], regs[r as usize + 1]]));
+                let at = |r: u8| u16::from_be_bytes([regs[r as usize], regs[r as usize + 1]]);
+                // As Linux: a port inside the range stays.
+                let p = port.map_or(0, |(min, max)| if (at(min)..=at(max)).contains(&cx.m.dport) { cx.m.dport } else { at(min) });
                 let a = *addr as usize;
                 cx.nat = if *v6 {
                     let mut x = [0u8; 16];
@@ -419,6 +444,7 @@ fn run_ops(cx: &mut Cx, ops: &[Op]) -> Flow {
                 return Flow::Accept;
             }
             Op::Masq => { cx.nat = Nat::Masq; return Flow::Accept; }
+            Op::Count(_) if cx.m.again => {}
             Op::Count(c) => { c.0.fetch_add(1, Relaxed); c.1.fetch_add(cx.m.raw.len() as u64, Relaxed); }
         }
     }
