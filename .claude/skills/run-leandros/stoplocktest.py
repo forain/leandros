@@ -20,7 +20,8 @@ right before the stop. Own boots, each on a clone of the images:
          fault part has the opposite: one of its boots runs with panic=0 and must stay.)
 
   fiq    hold=irqmask with stop.fiq=1 (aarch64, GICv3): a CPU that spins with interrupts masked is stopped too, by a
-         kernel fault, a reboot and a power-off, and the report names none
+         kernel fault, a reboot and a power-off, and the report names none. Only with `--only fiq`: a machine with a
+         GICv2 (KVM on a Pi 5) has no such interrupt, and there the part is a skip of its own in the summary of runtests
 
   cross  hold=panic (x86_64):       the reboot's stop NMI hits a CPU that is already panicking: it still reports
   resetlog  ramlog=<free RAM>:      after `reboot` the next boot prints the device hooks' lines as `[prevreset]`, once only
@@ -29,6 +30,7 @@ Every step with a hold also requires the kernel's own `[STOPTEST] cpuNN holds <l
 """
 import glob
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -53,6 +55,7 @@ PUSH = [sys.executable, os.path.join(REPO, "scripts/pi-serial-push.py"), "--port
 ALL = "gpu,fb,console,heap"
 KEPT = os.path.splitext(driver.SERIAL_FULL_LOG)[0] + "-failed-"  # + the case + ".log"
 RES = []
+SKIPPED = []
 
 
 def verdict(name, ok, detail=""):
@@ -192,12 +195,23 @@ def kexec(name, arch, hold):
     return verdict(f"{name} kexec", rc == 0 and held(t, hold), "" if rc == 0 else tail(t))
 
 
+def stop_fiq(name, text):
+    """Did the kernel turn the stop FIQ on? It says so either way, and no line is a failure. A GICv2 cannot have it."""
+    m = re.search(r"\[GIC\] stop FIQ (on|off: [^\r\n]*)", text)
+    said = m.group(1) if m else "no line about it"
+    if said == "off: no GICv3" and re.search(r"\[GIC\] [^\r\n]*-> GICv2", text):
+        SKIPPED.append("this machine has a GICv2, the stop FIQ needs a GICv3")
+        print(f"[SKIP] {name}: {SKIPPED[-1]}", flush=True)
+        return False
+    return verdict(f"{name} stop FIQ on", said == "on", "" if said == "on" else said)
+
+
 def cycle(name, arch, hold, with_kexec, extra=""):
     with Vm(arch, f"stop.test_hold={hold}{extra}") as vm:
         scale = driver.wait_scale(arch, "uefi")
         if not verdict(f"{name} boot", vm.rc == 0 and login(scale), "" if vm.rc == 0 else vm.out[-200:]):
             return
-        if extra and not verdict(f"{name} stop FIQ on", "[GIC] stop FIQ on" in log()):
+        if extra and not stop_fiq(name, log()):
             return
         if with_kexec and not kexec(name, arch, hold):
             return
@@ -338,7 +352,7 @@ def resetlog(name, arch):
 
 
 def main(argv):
-    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "fault", "nested", "restart", "cross", "resetlog", "fiq"]
+    arch, only = os.environ.get("LEANDROS_TEST_ARCH", "aarch64"), ["gpu", "all", "panic", "fault", "nested", "restart", "cross", "resetlog"]
     it = iter(argv)
     for a in it:
         if a in ("aarch64", "x86_64"):
@@ -370,13 +384,21 @@ def main(argv):
         if arch == "x86_64":  # aarch64 has PSCI alone: a fault there ends in the hardware watchdog, or stays
             restart("restart broken", arch, "fault", -1, broken=True)
     if "fiq" in only and arch == "aarch64":
-        fault("fiq fault", arch, "irqmask", " stop.fiq=1")
         cycle("fiq", arch, "irqmask", True, " stop.fiq=1")
+        if not SKIPPED:
+            fault("fiq fault", arch, "irqmask", " stop.fiq=1")
     if "cross" in only and arch == "x86_64":  # aarch64: the panicking CPU has the stop SGI masked
         cross("cross", arch)
     if "resetlog" in only:
         resetlog("resetlog", arch)
+    if only == ["fiq"] and arch != "aarch64":
+        print(f"SKIP stoplocktest.py --only fiq: aarch64 only (this run is {arch})")
+        return 0
     ok = bool(RES) and all(v for _, v in RES)
+    if ok and SKIPPED and only == ["fiq"]:
+        # runtests counts this line as a skip on an aarch64 KVM host alone. QEMU has a GICv3 everywhere else.
+        print(f"stoplocktest: SKIP ({SKIPPED[0]})")
+        return 0 if platform.machine() == "aarch64" else 1
     print(f"stoplocktest {arch}: {'PASS' if ok else 'FAIL ' + ', '.join(n for n, v in RES if not v)}")
     return 0 if ok else 1
 
