@@ -242,17 +242,14 @@ unsafe fn rd_at(fd: i32, off: u64, buf: &mut [u8]) -> isize { syscall4(nr4::PREA
 unsafe fn pat_ok(buf: &[u8], off: u64, xor: u8) -> bool { buf.iter().enumerate().all(|(k, b)| *b == pat(off + k as u64) ^ xor) }
 unsafe fn open_in(mnt: &[u8], name: &[u8], fl: i32) -> i32 { let mut p = [0u8; 80]; open(pth(&mut p, mnt, name), fl, 0) }
 
-unsafe fn mount4(mnt: &[u8], wb: bool, mflags: usize) -> Option<i32> { mount4x(mnt, wb, mflags, false) }
-/// `legacy`: mount with `fscore=0` (the pre-fscore fuse1 path walker).
-unsafe fn mount4x(mnt: &[u8], wb: bool, mflags: usize, legacy: bool) -> Option<i32> {
+unsafe fn mount4(mnt: &[u8], wb: bool, mflags: usize) -> Option<i32> {
     let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     if fd < 0 { return None; }
     let mut mp = [0u8; 80]; mp[..mnt.len()].copy_from_slice(mnt);
     mkdir(mp.as_ptr(), 0o755);
     let pid = fork();
     if pid == 0 { daemon4(fd, wb); }
-    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other,fscore=0\0";
-    if !legacy { opts[54] = 0; }
+    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
     opts[3] = b'0' + (fd / 100 % 10) as u8; opts[4] = b'0' + (fd / 10 % 10) as u8; opts[5] = b'0' + (fd % 10) as u8;
     let r = mount(b"fuse4fs\0".as_ptr(), mp.as_ptr(), b"fuse.fuse4fs\0".as_ptr(), mflags, opts.as_ptr());
     close(fd);
@@ -265,11 +262,11 @@ pub unsafe fn exec_child_main(argc: i32, argv: *const *const u8) -> Option<i32> 
     None
 }
 
-/// fuse1 (legacy path walker) vs fuse2 (fscore) in the same boot: open+read+close and a 1 MiB sequential read.
+/// Prints open+read+close and a 1 MiB sequential read, twice.
 unsafe fn perf4() {
     const MP: &[u8] = b"/tmp/fusemnt4p";
-    for rd in 0..4 { let legacy = rd % 2 == 0;
-        let Some(pp) = mount4x(MP, false, 2, legacy) else { continue };
+    for _ in 0..2 {
+        let Some(pp) = mount4(MP, false, 2) else { continue };
         let mut buf = [0u8; 4096];
         let t0 = now_ns();
         for _ in 0..300 { let f = open_in(MP, b"nokeep", O_RDONLY); if f >= 0 { let _ = read(f, buf.as_mut_ptr(), 4096); close(f); } }
@@ -279,7 +276,7 @@ unsafe fn perf4() {
         let t2 = now_ns();
         for _ in 0..8 { let f = open_in(MP, b"perf", O_RDONLY); if f >= 0 { loop { let n = read(f, (&raw mut MB1).cast::<u8>(), 65536); if n <= 0 { break; } tot += n; } close(f); } }
         let t3 = now_ns();
-        say(if legacy { b"  perf fuse1(fscore=0):" } else { b"  perf fuse2(fscore):   " });
+        say(b"  perf:");
         say(b" open+read+close ns/op="); num((t1 - t0) / 300);
         say(b" 1MiB seq read us="); num((t3 - t2) / 8000); say(b" bytes="); num(tot as i64); say(b"\n");
         kill_child(pp);

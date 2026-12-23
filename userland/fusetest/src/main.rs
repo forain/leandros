@@ -201,7 +201,7 @@ unsafe fn slurp(path: &[u8], buf: &mut [u8]) -> isize {
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
     if let Some(c) = phase4::exec_child_main(argc, argv) { return c; }
     if argc >= 2 && **argv.add(1) == b'n' { return 0; } // "nothing" (phase 11)
-    if argc >= 2 { let p = *argv.add(1); if *p == b'b' && *p.add(1) == b'e' { bench(false); bench(true); return 0; } }
+    if argc >= 2 { let p = *argv.add(1); if *p == b'b' && *p.add(1) == b'e' { bench(); return 0; } }
     // FUSE_FS=m: /dev/fuse does not exist before the module's first load; the first open of a 10:229 node loads it.
     #[cfg(target_arch = "x86_64")] const SYS_MKNODAT: usize = 259;
     #[cfg(target_arch = "aarch64")] const SYS_MKNODAT: usize = 33;
@@ -744,17 +744,16 @@ unsafe fn now_ns() -> i64 {
     ts.tv_sec * 1_000_000_000 + ts.tv_nsec
 }
 
-/// `fusetest bench`: stat / open+read+close of a long-TTL file through the counting daemon, legacy path
-/// (`fscore=0`) against fscore::serve (`fscore=1`). Prints ns per operation.
-unsafe fn bench(serve: bool) {
+/// `fusetest bench`: stat / open+read+close of a long-TTL file through the counting daemon.
+/// Prints ns per operation.
+unsafe fn bench() {
     let fd = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     if fd < 0 { return; }
     mkdir(MNT2.as_ptr(), 0o755);
     let pid = fork();
     if pid == 0 { daemon2(fd); }
-    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other,fscore=0\0";
+    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
     opts[3] = b'0' + (fd / 100 % 10) as u8; opts[4] = b'0' + (fd / 10 % 10) as u8; opts[5] = b'0' + (fd % 10) as u8;
-    if serve { opts[opts.len() - 2] = b'1'; }
     let r = mount(b"fuse2fs\0".as_ptr(), MNT2.as_ptr(), b"fuse.fuse2fs\0".as_ptr(), 2, opts.as_ptr());
     if r != 0 { kill_child(pid); return; }
     close(fd);
@@ -766,7 +765,7 @@ unsafe fn bench(serve: bool) {
     let mut buf = [0u8; 16];
     for _ in 0..1000 { let f = open(b"/tmp/fusemnt2/b\0".as_ptr(), O_RDONLY, 0); if f >= 0 { read(f, buf.as_mut_ptr(), 4); close(f); } }
     let t2 = now_ns();
-    say(if serve { b"bench fscore=1 stat_ns=" } else { b"bench fscore=0 stat_ns=" });
+    say(b"bench stat_ns=");
     num((t1 - t0) / n); say(b" open_read_close_ns="); num((t2 - t1) / 1000); say(b"\n");
     umount2(MNT2.as_ptr(), 0);
     kill_child(pid);
