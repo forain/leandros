@@ -3489,6 +3489,9 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
 
     if phys_addr != 0 {
         // This is a device mapping — map the physical address directly.
+        // MAP_PRIVATE gets no copy here: its stores reach the device as well, so it needs a file opened for writing too.
+        let bars = MmapBars { write: acc != O_RDWR, ..bars };
+        if acc == O_WRONLY || bars.write && prot & PROT_WRITE != 0 { return -13; } // EACCES
         if eager_too_big { return -22; }
         //
         // WRITECOMBINE rather than NOCACHE: on AArch64 NOCACHE means Device
@@ -3564,7 +3567,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
             };
             let ok = match &pinned {
-                None => as_.map_device(at, phys_addr, len, dev_flags),
+                None => as_.map_device(at, phys_addr, len, dev_flags, !bars.write),
                 Some(frames) => {
                     // Consumes the pins on success and on failure alike.
                     pins_consumed = true;
