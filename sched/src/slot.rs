@@ -92,7 +92,6 @@ pub struct SchedSlot {
     pub m_as: AtomicUsize,
     pub m_sighint: AtomicUsize,
     pub m_seccomp: AtomicUsize,
-    pub m_gs: AtomicU64,
     pub m_rseq_addr: AtomicUsize,
     pub m_rseq_sig: AtomicU32,
     pub m_reply: AtomicU32,
@@ -407,7 +406,7 @@ pub(crate) fn account(idx: usize, run_ns: u64, sys: u64, nr: u32, acc: u64, t0: 
 
 /// The dispatch values derived from `t`, in mirror order.
 #[inline]
-fn values(t: &Task) -> [u64; 10] {
+fn values(t: &Task) -> [u64; 9] {
     let as_ptr = t.address_space.as_ref()
         .map_or(0usize, |a| alloc::sync::Arc::as_ptr(a) as usize);
     [
@@ -417,7 +416,6 @@ fn values(t: &Task) -> [u64; 10] {
         as_ptr as u64,
         ((t.rseq.addr as u64) ^ ((t.rseq.sig as u64) << 48)),
         &t.sig_hint as *const _ as u64,
-        t.user_gs_base,
         t.reply_port as u64,
         t.pid as u64,
         t.tgid as u64,
@@ -425,7 +423,7 @@ fn values(t: &Task) -> [u64; 10] {
 }
 
 #[inline]
-fn mirror(idx: usize) -> [u64; 10] {
+fn mirror(idx: usize) -> [u64; 9] {
     let s = &SCHED[idx];
     [
         s.m_ctx.load(Ordering::Relaxed) as u64,
@@ -434,7 +432,6 @@ fn mirror(idx: usize) -> [u64; 10] {
         s.m_as.load(Ordering::Relaxed) as u64,
         (s.m_rseq_addr.load(Ordering::Relaxed) as u64) ^ ((s.m_rseq_sig.load(Ordering::Relaxed) as u64) << 48),
         s.m_sighint.load(Ordering::Relaxed) as u64,
-        s.m_gs.load(Ordering::Relaxed),
         s.m_reply.load(Ordering::Relaxed) as u64,
         s.m_pid.load(Ordering::Relaxed) as u64,
         s.m_tgid.load(Ordering::Relaxed) as u64,
@@ -456,7 +453,6 @@ pub fn publish(t: &Task) {
     s.m_rseq_sig.store(t.rseq.sig, Ordering::Relaxed);
     s.m_sighint.store(&t.sig_hint as *const _ as usize, Ordering::Relaxed);
     s.m_seccomp.store(&t.seccomp as *const _ as usize, Ordering::Relaxed);
-    s.m_gs.store(t.user_gs_base, Ordering::Relaxed);
     s.m_reply.store(t.reply_port, Ordering::Relaxed);
     s.m_pid.store(t.pid, Ordering::Relaxed);
     s.mm_borrowed.store(t.mm_borrowed, Ordering::Relaxed);
@@ -471,7 +467,7 @@ pub fn check_mirror(idx: usize, t: &Task) {
     let v = values(t);
     let m = mirror(idx);
     if v != m {
-        let f = (0..10).find(|&i| v[i] != m[i]).unwrap_or(0);
+        let f = (0..9).find(|&i| v[i] != m[i]).unwrap_or(0);
         MIRROR_MISS.fetch_add(1, Ordering::Relaxed);
         MIRROR_MISS_FIELD.store(f as u32 + 1, Ordering::Relaxed);
         publish(t);
@@ -486,7 +482,6 @@ pub(crate) struct Dispatch {
     pub as_ptr: usize,
     pub sighint: usize,
     pub seccomp: usize,
-    pub gs: u64,
     pub rseq_addr: usize,
     pub rseq_sig: u32,
     pub reply: u32,
@@ -502,7 +497,7 @@ pub(crate) fn dispatch_values(idx: usize) -> Dispatch {
     Dispatch {
         ctx: s.m_ctx.load(Ordering::Relaxed), kst: s.m_kst.load(Ordering::Relaxed),
         pt: s.m_pt.load(Ordering::Relaxed), as_ptr: s.m_as.load(Ordering::Relaxed),
-        sighint: s.m_sighint.load(Ordering::Relaxed), seccomp: s.m_seccomp.load(Ordering::Relaxed), gs: s.m_gs.load(Ordering::Relaxed),
+        sighint: s.m_sighint.load(Ordering::Relaxed), seccomp: s.m_seccomp.load(Ordering::Relaxed),
         rseq_addr: s.m_rseq_addr.load(Ordering::Relaxed), rseq_sig: s.m_rseq_sig.load(Ordering::Relaxed),
         reply: s.m_reply.load(Ordering::Relaxed), pid: s.m_pid.load(Ordering::Relaxed), tgid,
         pidns: s.m_pidns.load(Ordering::Relaxed),

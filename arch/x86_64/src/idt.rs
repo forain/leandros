@@ -562,10 +562,8 @@ fatal_no_err_handler!(exc_misc, 0xFE);    // catch-all for other vectors
 // RSP+8 alignment. Same-privilege (kernel-mode) faults are aligned the same
 // way by the CPU.
 //
-// GS: from ring 3, `swapgs` on entry as the other handlers do, and the
-// migration-proof `restore_user_gs` on exit (see syscall.rs). A kernel-mode
-// fault leaves GS alone — the kernel does not use it, and the syscall exit
-// that eventually follows restores the user invariant itself.
+// GS: from ring 3, `swapgs` on entry as the other handlers do, and again on
+// exit (`restore_user_gs`, see syscall.rs). A kernel-mode fault leaves GS alone.
 macro_rules! fault_stub {
     ($name:literal, $vector:literal, $push_zero:literal) => {
         core::arch::global_asm!(concat!(r#"
@@ -673,12 +671,8 @@ iretq_to_user:
     lea   rcx, [rip + iretq_to_user]
     cmp   rax, rcx
     je    3f
-    lea   rcx, [rip + user_gs_load]
-    cmp   rax, rcx
-    je    4f
     // Kernel-mode fault on a demand-paged user address, interrupt of the kernel.
     call  fault_common
-5:
     POP_USER_REGS
     iretq
 3:
@@ -692,10 +686,6 @@ iretq_to_user:
     mov   rsi, r12
     mov   rdx, r13
     jmp   2b
-4:
-    // The user GS base was refused: load 0 instead (UserFrame.rax holds it).
-    mov   qword ptr [rsp + 96], 0
-    jmp   5b
 "#);
 
 /// `iretq_to_user` faulted. `at` is the frame of that fault: the user's general registers, then the kernel's RIP and stack

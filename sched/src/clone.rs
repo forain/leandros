@@ -479,7 +479,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // the Task gave the child a stale or null TLS base.
         let tls_base = opts.tls.unwrap_or_else(crate::context::current_tls_base);
         #[cfg(target_arch = "x86_64")]
-        { child_ctx.fs_base = tls_base; }
+        { child_ctx.fs_base = tls_base; child_ctx.gs_base = crate::context::current_gs_base(); }
         #[cfg(target_arch = "aarch64")]
         { child_ctx.tpidr_el0 = tls_base; }
 
@@ -490,8 +490,6 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             child_pid, 0, stack_base_virt, stack_size, child_pt,
         );
         child.ctx           = child_ctx;
-        // fork copies the user GS base along with everything else (Linux).
-        child.user_gs_base  = super::get_user_gs_base();
         child_as.owner_tgid.store(child_pid as usize, core::sync::atomic::Ordering::Relaxed);
         child.address_space = Some(alloc::sync::Arc::new(child_as));
         child.ppid          = pid;
@@ -801,6 +799,8 @@ pub fn clone_thread(
             }
             child_ctx.rsp = child_ksp as u64;
             child_ctx.fs_base = child_tls;
+            // A thread starts with its creator's GS base, as on Linux.
+            child_ctx.gs_base = crate::context::current_gs_base();
         }
 
         // ── Collect parent credentials and page table ─────────────────────────
@@ -881,8 +881,6 @@ pub fn clone_thread(
             child_pid, 0, stack_base_virt, stack_size, page_table,
         );
         child.ctx        = child_ctx;
-        // A thread starts with its creator's GS base, as on Linux.
-        child.user_gs_base = super::get_user_gs_base();
         child.ppid       = parent_pid;
         child.tgid       = if flags & CLONE_THREAD != 0 { parent_tgid } else { child_pid };
         // Every child aliases the same Arc — not a copy: the whole point of

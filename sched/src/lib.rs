@@ -1200,7 +1200,6 @@ extern "C" {
     fn arch_set_kernel_stack(rsp: u64);
     /// x86-64: the user GS.base the next return to user mode on this CPU
     /// loads. AArch64: no-op.
-    fn arch_set_user_gs(base: u64);
     #[cfg(not(target_arch = "x86_64"))]
     fn arch_cpu_id() -> usize;
     fn arch_timer_check_alive() -> bool;
@@ -8996,7 +8995,6 @@ fn scheduler_run_loop() -> ! {
             let kernel_stack_top_virt = d.kst + KERNEL_STACK_SIZE;
             let page_table = d.pt;
             let as_ptr = d.as_ptr as *mut mm::vmm::AddressSpace;
-            unsafe { arch_set_user_gs(d.gs); }
             rseq::on_dispatch(id, &rseq::RseqReg { addr: d.rseq_addr, len: 0, sig: d.rseq_sig });
             if d.rseq_addr != 0 { rseq::cid_acquire(id, tgid); }
             CURRENT_SIGHINT[id].store(d.sighint as *mut AtomicU32, Ordering::Relaxed);
@@ -10641,22 +10639,6 @@ pub fn set_clear_child_tid(tidptr: usize) {
     }
 }
 
-/// arch_prctl(ARCH_SET_GS): record the calling thread's user GS base and make
-/// this CPU's next return to user mode load it.
-pub fn set_user_gs_base(addr: u64) {
-    let pid = current_pid();
-    if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) {
-        t.user_gs_base = addr;
-        slot::publish(t);
-    }
-    unsafe { arch_set_user_gs(addr); }
-}
-
-pub fn get_user_gs_base() -> u64 {
-    let pid = current_pid();
-    RUN_QUEUE.lock().find_pid(pid).map(|t| t.user_gs_base).unwrap_or(0)
-}
-
 pub fn replace_address_space(
     new_as: mm::vmm::AddressSpace,
     pt_root: usize,
@@ -10715,14 +10697,12 @@ pub fn replace_address_space(
             // The new program starts with a TLS base of 0 (Linux `start_thread`). The
             // register is what counts: the next switch away from this task saves it
             // over the copy in ctx. arch_execve_return zeroes tpidr_el0 on aarch64;
-            // on x86-64 the FS base is cleared here.
-            t.user_gs_base = 0;
+            // on x86-64 the FS and GS bases are cleared here.
             slot::publish(t);
-            unsafe { arch_set_user_gs(0); }
             #[cfg(target_arch = "aarch64")]
             { t.ctx.tpidr_el0 = 0; }
             #[cfg(target_arch = "x86_64")]
-            { t.ctx.fs_base = 0; unsafe { core::arch::asm!("wrfsbase {}", in(reg) 0u64, options(nomem, nostack, preserves_flags)); } }
+            { t.ctx.fs_base = 0; t.ctx.gs_base = 0; context::set_current_gs_base(0); unsafe { core::arch::asm!("wrfsbase {}", in(reg) 0u64, options(nomem, nostack, preserves_flags)); } }
             // The TID-clear address belongs to the old image (Linux drops it
             // in `mm_release` on exec). Left in place, `exit` would write a
             // zero into whatever the new image put at that address; the new
