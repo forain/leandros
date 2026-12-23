@@ -157,6 +157,18 @@ fn flows_between_bridges() {
     // One closes, one more opens.
     assert!(conn(7, 1, held[0], &[RST]));
     assert!((0..64).any(|_| conn(7, 1, 200_000, &open)));
+    // Answered pings of many containers fill the table and give way; what is open stays.
+    let mut lost = 0;
+    for by in 20..36u8 {
+        for i in 0..4000u32 {
+            let id = [i as u8, (i >> 8) as u8];
+            if !(go(by, 7000, &icmp(false, by, 200, 8, &id)) && go(99, 7000, &icmp(false, 200, by, 0, &id))) { lost += 1; }
+        }
+    }
+    assert_eq!(lost, 0);
+    assert!((0..1000).all(|i| conn(10, 7000, i, &open)));
+    assert!((0..1000).all(|i| conn(8, 7000, i, &[ACK])) && (0..1000).all(|i| conn(10, 7000, i, &[ACK])));
+    assert_eq!((count(8), count(10)), (1000, 1000));
     forget_port(7);
     assert_eq!((count(7), count(8)), (0, 1000));
     assert!(conn(7, 1, 300_000, &open));

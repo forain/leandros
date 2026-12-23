@@ -1103,7 +1103,7 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt, again: bool
         m.local = true;
         let (acc, nat) = nfnl::eval(0, nfnl::H_PRE, &mut m);
         let nfnl::Nat::Dnat(cip, _) = nat else { return !acc };
-        let (cport, Some(t)) = (m.dport, bridge_for(cip)) else { return false };
+        let (cport, Some(t)) = (m.dport, bridge_for(cip)) else { return true };
         if f[22] <= 1 { return true; }
         // Masquerade (netavark SETMARK: same-network clients) rewrites the source; an unmarked
         // cross-network flow is DNATed and routed with the client's own address (kind 3).
