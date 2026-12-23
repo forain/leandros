@@ -199,6 +199,17 @@ def main():
         o = sh(f"udevadm info /dev/{part}")
         check("and it was not formatted", "ID_FS_LABEL=STICK1" in o, o)
 
+        # Asks as the shell that runs it: may it use the fingerprint reader? (fprintd puts the same question.)
+        sh("printf 'read -r l < /proc/$$/stat\\nset -- ${l##*) }\\nn=${20}\\nfor a in verify enroll setusername; do\\necho \"$a $(gdbus call --system --timeout 30 "
+           "--dest org.freedesktop.PolicyKit1 --object-path /org/freedesktop/PolicyKit1/Authority --method org.freedesktop.PolicyKit1.Authority.CheckAuthorization "
+           "\"(\\047unix-process\\047, {\\047pid\\047: <uint32 $$>, \\047start-time\\047: <uint64 $n>})\" net.reactivated.fprint.device.$a \"{}\" 0 \"\" 2>&1)\"\\ndone\\n' "
+           "> /tmp/fp.sh; chmod 644 /tmp/fp.sh")
+
+        def prints(o):
+            return [bool(re.search(rf"^{a} \(\(true, false", o, re.M)) if re.search(rf"^{a} \(\((true|false), false", o, re.M) else None for a in ("verify", "enroll", "setusername")]
+        o = sh("sh /tmp/fp.sh")
+        check("the fingerprint actions are root's", prints(o) == [True, True, True], o)
+
         # Logged in over ssh: a session, but not one at the machine.
         host = re.search(r"^(\S+) (\d+)$", d("ssh-target")[1], re.M)
         if check("there is an ssh client and a target", shutil.which("ssh") is not None and host is not None):
@@ -214,12 +225,14 @@ def main():
             o = remote(f"udisksctl mount --no-user-interaction -b /dev/{part} 2>&1")
             check("over ssh the user cannot mount it", denied(o), o)
             o = remote(f"udisksctl power-off --no-user-interaction -b /dev/{disk} 2>&1")
+            f = remote("sh /tmp/fp.sh")
+            check("nor verify or enroll a finger", prints(f) == [False, False, False], f)
             check("nor switch it off", denied(o) and "NONODE" not in sh(f"test -e /dev/{disk} || echo NO''NODE"), o)
 
         # On a virtual terminal: only while it is on the screen.
         sh("rm -f /tmp/vt.*; printf 'echo $(tty) > /tmp/vt.id\\nid -un >> /tmp/vt.id\\nfor i in 1 2; do\\nuntil [ -e /tmp/vt.go$i ]; do sleep 1; done\\n"
            f"udisksctl mount --no-user-interaction -b /dev/{part} > /tmp/vt.o$i 2>&1\\necho VTRC=$? >> /tmp/vt.o$i\\ndone\\n"
-           f"udisksctl unmount -b /dev/{part}\\necho > /tmp/vt.done\\n' > /tmp/vt.sh; chmod 644 /tmp/vt.sh; vttest chvt 2")
+           f"udisksctl unmount -b /dev/{part}\\nsh /tmp/fp.sh > /tmp/vt.fp 2>&1\\necho > /tmp/vt.done\\n' > /tmp/vt.sh; chmod 644 /tmp/vt.sh; vttest chvt 2")
         time.sleep(2)
         vt_login()
         o = until("cat /tmp/vt.id", lambda o: re.search(r"^leandro$", o, re.M), 20)
@@ -232,7 +245,9 @@ def main():
             o = until("cat /tmp/vt.o2", lambda o: re.search(r"^VTRC=\d", o, re.M), 60)
             check("on the screen, the same process can", "Mounted" in o, o)
             until("test -e /tmp/vt.done && echo DO''NE", lambda o: "DONE" in o, 30)
-        sh("vttest chvt 1; rm -f /tmp/vt.*")
+            o = sh("cat /tmp/vt.fp")
+            check("and verify and enroll the user's own fingers", prints(o) == [True, True, False], o)
+        sh("vttest chvt 1; rm -f /tmp/vt.* /tmp/fp.sh")
 
         o = user(f"udisksctl mount -b /dev/{part}")
         m = re.search(r"Mounted /dev/\S+ at (/run/media/leandro/STICK1)\b", o)

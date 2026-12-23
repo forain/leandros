@@ -17,7 +17,7 @@
 //! can register, and the first one stays as long as it is on the bus.
 //!
 //! On the system bus (lane fp-bus) the caller is usually a `system-bus-name`; its uid comes from the
-//! broker. fprintd's verify/enroll actions are granted to any login user, mounting removable media to one whose process belongs
+//! broker. fprintd's verify/enroll actions and mounting removable media are granted to a login user whose process belongs
 //! to the active local session, see `authorize`. init knows the sessions (`session <pid>` on `/run/user/initctl`).
 
 use std::collections::HashMap;
@@ -153,6 +153,15 @@ const REMOVABLE_MEDIA: [&str; 3] = [
     "org.freedesktop.udisks2.power-off-drive",
 ];
 
+/// fprintd's actions on the caller's own prints. Its policy file says yes for the active local session and no for everyone else, e.g.
+/// over ssh: whoever is not at the machine neither uses its reader nor adds a finger that opens the account there.
+const OWN_PRINTS: [&str; 2] = ["net.reactivated.fprint.device.verify", "net.reactivated.fprint.device.enroll"];
+
+/// Does the answer depend on the caller's session?
+fn asks_for_session(action_id: &str) -> bool {
+    REMOVABLE_MEDIA.contains(&action_id) || OWN_PRINTS.contains(&action_id)
+}
+
 const MOUNT: &str = "org.freedesktop.udisks2.filesystem-mount";
 
 /// What a user may mount. `id.type` is what udev found on the disk, not what the caller asked for. That udisks2 then uses the driver of
@@ -183,15 +192,14 @@ fn user_volume(details: &HashMap<String, String>, fstab: &str) -> bool {
 }
 
 /// Static rule table; `active`: the caller belongs to the active local session. Removable media: see [`REMOVABLE_MEDIA`]; which volumes
-/// may be mounted is [`user_volume`]'s matter. polkit always authorizes root. fprintd's actions: verifying and enrolling are granted to
-/// root and regular user uids only (not nobody, greeter-style or system uids). Enroll acts on the caller's own
+/// may be mounted is [`user_volume`]'s matter. polkit always authorizes root. fprintd's actions: see [`OWN_PRINTS`];
+/// regular user uids only (not nobody, greeter-style or system uids). Enroll acts on the caller's own
 /// prints: fprintd only acts on another user after `setusername`, which stays root-only, so a non-root caller can
 /// never enroll for someone else. Everything else: root only.
 fn authorize(action_id: &str, uid: Option<u32>, active: bool) -> bool {
     match (action_id, uid) {
         (_, Some(0)) => true,
-        ("net.reactivated.fprint.device.verify" | "net.reactivated.fprint.device.enroll", Some(u)) => is_user_uid(u),
-        (a, Some(u)) if REMOVABLE_MEDIA.contains(&a) => active && is_user_uid(u),
+        (a, Some(u)) if asks_for_session(a) => active && is_user_uid(u),
         _ => false,
     }
 }
@@ -295,7 +303,7 @@ impl Authority {
             None => bus_name_uid(conn, &subject).await,
         };
         let active = match uid {
-            Some(u) if u != 0 && REMOVABLE_MEDIA.contains(&action_id.as_str()) => in_active_session(conn, &subject, u).await,
+            Some(u) if u != 0 && asks_for_session(&action_id) => in_active_session(conn, &subject, u).await,
             _ => false,
         };
         let authorized = authorize(&action_id, uid, active)
@@ -487,8 +495,8 @@ mod tests {
     #[test]
     fn system_and_nobody_uids_get_nothing() {
         for u in [1u32, 999, 65534, u32::MAX] {
-            assert!(!authorize("net.reactivated.fprint.device.verify", Some(u), false));
-            assert!(!authorize("net.reactivated.fprint.device.enroll", Some(u), false));
+            assert!(!authorize("net.reactivated.fprint.device.verify", Some(u), true));
+            assert!(!authorize("net.reactivated.fprint.device.enroll", Some(u), true));
         }
     }
 
@@ -499,16 +507,21 @@ mod tests {
     }
 
     #[test]
-    fn fprint_verify_and_enroll_open_to_local_users() {
-        assert!(authorize("net.reactivated.fprint.device.verify", Some(1000), false));
-        assert!(authorize("net.reactivated.fprint.device.enroll", Some(1000), false));
+    fn fprint_verify_and_enroll_belong_to_the_active_session() {
+        for a in OWN_PRINTS {
+            assert!(asks_for_session(a));
+            assert!(authorize(a, Some(1000), true), "{a}");
+            assert!(!authorize(a, Some(1000), false), "{a}");
+            assert!(authorize(a, Some(0), false), "{a}: the login screen and sudo ask as root");
+        }
     }
 
     #[test]
     fn everything_else_is_root_only_or_unknown_caller_denied() {
-        assert!(!authorize("net.reactivated.fprint.device.setusername", Some(1000), false));
+        assert!(!authorize("net.reactivated.fprint.device.setusername", Some(1000), true));
+        assert!(!asks_for_session("net.reactivated.fprint.device.setusername"));
         assert!(!authorize("org.freedesktop.login1.reboot", Some(1000), false));
-        assert!(!authorize("net.reactivated.fprint.device.verify", None, false));
+        assert!(!authorize("net.reactivated.fprint.device.verify", None, true));
         assert!(!authorize("org.example.anything", None, false));
     }
 }
