@@ -6411,6 +6411,27 @@ pub fn thread_clock(tid: Pid, tgid: Pid, user: bool) -> Option<u64> {
     Some(slot::cpu_ns_live(t.slot as usize, unsafe { arch_monotonic_ns() }, |c| unsafe { arch_steal_ns(c) }))
 }
 
+/// Who is behind a pid whose CPU time a timer measures.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClockTask {
+    /// A thread or process that can still run, and when it started: a later one with the same pid started at another time.
+    Runs(u64),
+    /// A process that has ended and was not waited for yet.
+    Ended,
+    Gone,
+}
+
+/// Process `id`, or with a `group` other than 0 thread `id` of that group.
+pub fn clock_task(id: Pid, group: Pid) -> ClockTask {
+    {
+        let rq = RUN_QUEUE.lock();
+        if let Some(t) = rq.find_pid(id) {
+            return if t.tgid == if group != 0 { group } else { id } { ClockTask::Runs(t.start_ns) } else { ClockTask::Gone };
+        }
+    }
+    if group == 0 && process_start_ns(id).is_some() { ClockTask::Ended } else { ClockTask::Gone }
+}
+
 fn group_cpu_sys(rq: &runqueue::RunQueue, tgid: Pid) -> (u64, u64) {
     // Threads already reaped are kept on the leader (`exit_acct`).
     let (mut c, mut s) = rq.find_pid(tgid).map_or((0, 0), |l| (l.dead_cpu_ns, l.dead_sys_ns));
@@ -6724,16 +6745,16 @@ pub fn yield_now(reason: &str) {
 // its timers are checked on that group's own returns to user space (the
 // syscall return and the tick's preemption return both run
 // `check_and_deliver_signals`). The timer owner (the tty server's timer
-// table) registers the groups that have one armed; every other return pays
-// one relaxed load.
-const CPU_TIMER_SLOTS: usize = 64;
-static CPU_TIMER_TGIDS: [AtomicU32; CPU_TIMER_SLOTS] = [const { AtomicU32::new(0) }; CPU_TIMER_SLOTS];
-/// `monotonic_ns` of each registered group's last check (rate limit).
-static CPU_TIMER_LAST: [AtomicU64; CPU_TIMER_SLOTS] = [const { AtomicU64::new(0) }; CPU_TIMER_SLOTS];
-/// Registered groups; `u32::MAX` once the table overflowed (then every
-/// return checks — slower, never wrong).
+// table) counts the armed ones per group; without any, a return pays one
+// relaxed load.
+/// Armed timers of the groups whose tgid falls into each bucket: a group that
+/// shares one with another is checked for nothing now and then, never missed.
+const CPU_TIMER_BUCKETS: usize = 1024;
+static CPU_TIMER_ARMED: [AtomicU32; CPU_TIMER_BUCKETS] = [const { AtomicU32::new(0) }; CPU_TIMER_BUCKETS];
+/// Armed timers in all.
 static CPU_TIMER_N: AtomicU32 = AtomicU32::new(0);
-static CPU_TIMER_OVERFLOW: AtomicU32 = AtomicU32::new(0);
+/// The group each CPU checked last, and when (`monotonic_ns`): the rate limit.
+static CPU_TIMER_LAST: [Pad<(AtomicU32, AtomicU64)>; MAX_CPUS] = [const { Pad((AtomicU32::new(0), AtomicU64::new(0))) }; MAX_CPUS];
 static CPU_TIMER_HOOK: AtomicUsize = AtomicUsize::new(0);
 /// Checks closer together than this are skipped: CPU time is accounted at
 /// dispatch granularity (a tick at most) anyway.
@@ -6769,28 +6790,16 @@ pub fn register_cpu_timer_hook(f: fn(Pid)) {
     CPU_TIMER_HOOK.store(f as usize, Ordering::Release);
 }
 
-/// Record whether thread group `tgid` has a CPU-clock timer armed. Callers
-/// serialize per group (the timer table's lock).
+/// A timer on the CPU time of thread group `tgid` was armed, or disarmed. The
+/// caller reports every change of every timer, once.
 pub fn cpu_timers_note(tgid: Pid, armed: bool) {
-    if tgid == 0 { return; }
-    let pos = CPU_TIMER_TGIDS.iter().position(|s| s.load(Ordering::Relaxed) == tgid);
-    match (armed, pos) {
-        (true, None) => {
-            for (i, s) in CPU_TIMER_TGIDS.iter().enumerate() {
-                if s.compare_exchange(0, tgid, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                    CPU_TIMER_LAST[i].store(0, Ordering::Relaxed);
-                    CPU_TIMER_N.fetch_add(1, Ordering::Release);
-                    return;
-                }
-            }
-            CPU_TIMER_OVERFLOW.store(1, Ordering::Release);
-        }
-        (false, Some(i)) => {
-            if CPU_TIMER_TGIDS[i].compare_exchange(tgid, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                CPU_TIMER_N.fetch_sub(1, Ordering::Release);
-            }
-        }
-        _ => {}
+    let b = &CPU_TIMER_ARMED[tgid as usize % CPU_TIMER_BUCKETS];
+    if armed {
+        b.fetch_add(1, Ordering::AcqRel);
+        CPU_TIMER_N.fetch_add(1, Ordering::Release);
+    } else {
+        b.fetch_sub(1, Ordering::AcqRel);
+        CPU_TIMER_N.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -6798,9 +6807,7 @@ pub fn cpu_timers_note(tgid: Pid, armed: bool) {
 /// thread's group has a CPU-clock timer armed.
 #[inline]
 pub fn cpu_timer_check() {
-    if CPU_TIMER_N.load(Ordering::Relaxed) == 0 && CPU_TIMER_OVERFLOW.load(Ordering::Relaxed) == 0 {
-        return;
-    }
+    if CPU_TIMER_N.load(Ordering::Relaxed) == 0 { return; }
     cpu_timer_check_slow();
 }
 
@@ -6809,17 +6816,12 @@ fn cpu_timer_check_slow() {
     let pid = current_pid();
     if pid == 0 { return; }
     let tgid = current_tgid();
+    if CPU_TIMER_ARMED[tgid as usize % CPU_TIMER_BUCKETS].load(Ordering::Relaxed) == 0 { return; }
     let now = monotonic_ns();
-    let hit = match CPU_TIMER_TGIDS.iter().position(|s| s.load(Ordering::Relaxed) == tgid) {
-        Some(i) => {
-            let last = CPU_TIMER_LAST[i].load(Ordering::Relaxed);
-            if now.saturating_sub(last) < CPU_TIMER_PERIOD_NS { return; }
-            CPU_TIMER_LAST[i].store(now, Ordering::Relaxed);
-            true
-        }
-        None => CPU_TIMER_OVERFLOW.load(Ordering::Relaxed) != 0,
-    };
-    if !hit { return; }
+    let (last_tgid, last) = &CPU_TIMER_LAST[unsafe { cpu_id() }.min(MAX_CPUS - 1)].0;
+    if last_tgid.load(Ordering::Relaxed) == tgid && now.saturating_sub(last.load(Ordering::Relaxed)) < CPU_TIMER_PERIOD_NS { return; }
+    last_tgid.store(tgid, Ordering::Relaxed);
+    last.store(now, Ordering::Relaxed);
     let h = CPU_TIMER_HOOK.load(Ordering::Acquire);
     if h != 0 {
         let f: fn(Pid) = unsafe { core::mem::transmute(h) };
@@ -9946,6 +9948,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
          l.reply_port, l.wait_reported)
     };
     let rlimits = rq.get(lidx).unwrap().rlimits; // per process: lives on the leader
+    let start_ns = rq.get(lidx).unwrap().start_ns; // the process goes on (Linux de_thread)
     // The old leader never runs its own exit: the caller walks its robust
     // list (owner TID `tgid`) before the address space is replaced.
     robust::stash(tgid, tgid, core::mem::take(&mut rq.get_mut(lidx).unwrap().robust_list));
@@ -9967,6 +9970,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
     {
         let me = rq.get_mut(me_idx).unwrap();
         me.rlimits = rlimits;
+        me.start_ns = start_ns;
         me.pid  = tgid;
         me.ppid = ppid; me.pgid = pgid; me.sid = sid;
         // The thread's exit_signal was 0: as the leader it reports with

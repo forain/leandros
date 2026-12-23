@@ -253,6 +253,17 @@ static int t_timers(void)
     CHECK(waitpid(p, NULL, 0) == p);
     while (sig_within(SIGUSR1, 20)) { }
     CHECK(arm(t, 1000000, 0) == -ESRCH && del(t) == 0 && del(t) == -EINVAL);
+    /* one that has ended already but was not waited for: Linux still arms a timer on it, LeandrOS says ESRCH; both do
+     * once it is gone */
+    siginfo_t si;
+    p = fork();
+    if (p == 0) _exit(0);
+    CHECK(waitid(P_PID, p, &si, WEXITED | WNOWAIT) == 0);
+    CHECK(create(ID(p, 2), SIGUSR1, &t) == 0);
+    int r = arm(t, 1, 0);
+    CHECK(r == 0 || r == -ESRCH);
+    CHECK(waitpid(p, NULL, 0) == p);
+    CHECK(arm(t, 1, 0) == -ESRCH && !sig_within(SIGUSR1, 50) && del(t) == 0);
     /* and an owner that ends first */
     p = burner(1, &fd);
     CHECK(p > 0 && read(fd, &c, 1) == 1);
@@ -266,10 +277,47 @@ static int t_timers(void)
     return 0;
 }
 
+/* more processes with an armed CPU timer than any fixed table: each still gets its signal, and nobody else's */
+static int t_many(void)
+{
+    enum { N = 100 };
+    pid_t p[N];
+    int go[2], bad = 0;
+    char c;
+    CHECK(pipe(go) == 0);
+    for (int i = 0; i < N; i++) {
+        p[i] = fork();
+        CHECK(p[i] >= 0);
+        if (p[i] == 0) {
+            int t, u;
+            sigset_t s;
+            sigemptyset(&s);
+            sigaddset(&s, SIGUSR1);
+            sigprocmask(SIG_BLOCK, &s, NULL);
+            close(go[1]);
+            /* one that comes due and one that stays armed to the end */
+            if (create(CLOCK_PROCESS_CPUTIME_ID, SIGUSR1, &t) || arm(t, 5000000, 0)) _exit(1);
+            if (create(ID(getppid(), 2), 0, &u) || arm(u, 1000000000000LL, 0)) _exit(2);
+            (void)!read(go[0], &c, 1);          /* until all are armed */
+            if (sig_within(SIGUSR1, 1)) _exit(3);
+            burn(15);
+            _exit(sig_within(SIGUSR1, 5000) ? 0 : 4);
+        }
+    }
+    close(go[0]);
+    close(go[1]);
+    for (int i = 0; i < N; i++) {
+        int st;
+        CHECK(waitpid(p[i], &st, 0) == p[i]);
+        if (!WIFEXITED(st) || WEXITSTATUS(st)) { printf("  process %d: status %x\n", i, st); bad = 1; }
+    }
+    return bad;
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *n; int (*f)(void); } c[] = {
-        { "ids", t_ids }, { "tai", t_tai }, { "thread", t_thread }, { "process", t_process }, { "timers", t_timers },
+        { "ids", t_ids }, { "tai", t_tai }, { "thread", t_thread }, { "process", t_process }, { "timers", t_timers }, { "many", t_many },
     };
     int bad = 0, n = 0;
     setvbuf(stdout, NULL, _IOLBF, 0);
