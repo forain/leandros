@@ -355,7 +355,7 @@ Saved connections live in `/etc/leandros/network/profiles.a` and `profiles.b`:
 
 | Path | Owner and mode |
 |---|---|
-| The directory `/etc/leandros/network/` | `root:netdev 0770` (members write the slots and may create files here, e.g. a lock file) |
+| The directory `/etc/leandros/network/` | `root:netdev 0770` (members replace the slots, so they create files here) |
 | Each slot file | `root:netdev 0660` |
 
 mkfs pre-creates both slots, empty. **A zero-length slot counts as absent:** with every existing slot empty, `status` is `NO_FILE` (not `CORRUPT`). One empty slot plus one invalid slot is `CORRUPT`.
@@ -428,10 +428,12 @@ Bytes of an entry beyond 288 are ignored, so entries may grow.
 1. Read both slots.
 2. Take `seq = max(valid seq) + 1`.
 3. Serialize the full new list (`profiles::serialize`).
-4. Write it to the slot that is **not** the current winner: `open(O_WRONLY|O_TRUNC)`, write, `fsync`, close.
+4. Write it to the slot that is **not** the current winner, always as a new file: relative to the opened directory, create `profiles.X.new` with `O_CREAT|O_EXCL|O_NOFOLLOW`, give it the directory's group and mode 0660, write, `fsync`, `renameat` over the slot. An existing slot is never opened for writing.
 5. Issue `NETCTL_RELOAD_PROFILES`.
 
-Two concurrent writers serialize with `flock(LOCK_EX)` on `profiles.a` when the VFS provides it. Otherwise the last writer wins, and a writer re-reads after its reload and retries if its `seq` lost. Writers preserve entries and `global_flags` they do not understand by round-tripping the list.
+Readers and writers open a slot with `O_NOFOLLOW`. A name that is not a regular file with one link counts as an invalid slot, and the next write replaces it. A slot that belongs to neither root nor the directory's group, or that others may write, is an error, and so is a directory that is not root's.
+
+Two concurrent writers serialize with `flock(LOCK_EX)` on `profiles.a` when the VFS provides it; since a write replaces the file, the holder checks after locking that the name still means the locked file, and opens it again if not. Otherwise the last writer wins, and a writer re-reads after its reload and retries if its `seq` lost. Writers preserve entries and `global_flags` they do not understand by round-tripping the list.
 
 **Legacy credentials.** `/etc/leandros/wifi.conf` (`ssid=`/`psk=` lines) and the `wifi.ssid=`/`wifi.psk=` cmdline keep working. This keeps SSH reachable before login on the laptop. The kernel merges them as one extra profile:
 

@@ -439,6 +439,54 @@ fn mkprof(ssid: &[u8], secret: &[u8]) -> Profile {
     Profile::new_wifi(new_uuid(), ssid, if secret.is_empty() { akm::NONE } else { akm::AUTO }, secret).unwrap()
 }
 
+/// A slot is always a plain file of its own: a write puts a new file in place and leaves
+/// anything else the name stood for as it was.
+fn case_slot_files(rw: &Netctl) {
+    use leandros_libc::syscall::{syscall3, syscall5};
+    #[cfg(target_arch = "aarch64")] const SYMLINKAT: usize = 36;
+    #[cfg(target_arch = "x86_64")]  const SYMLINKAT: usize = 266;
+    #[cfg(target_arch = "aarch64")] const LINKAT: usize = 37;
+    #[cfg(target_arch = "x86_64")]  const LINKAT: usize = 265;
+    const CWD: i32 = AT_FDCWD as i32;
+    const OTHER: &[u8] = b"/etc/leandros/netctltest.other\0";
+    const TEXT: &[u8] = b"not a profile slot\n";
+    let slot_file = |s: pf::Slot| -> &'static [u8] {
+        match s { pf::Slot::A => b"/etc/leandros/network/profiles.a\0", pf::Slot::B => b"/etc/leandros/network/profiles.b\0" }
+    };
+    for hard in [false, true] {
+        let _ = sys_unlinkat(CWD, OTHER);
+        let made = match sys_openat(CWD, OTHER, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600) {
+            Ok(fd) => { let w = sys_write(fd, TEXT); sys_close(fd); w == Ok(TEXT.len()) }
+            Err(_) => false,
+        };
+        // Two good writes, so that both slots are valid; the next one goes to the older slot.
+        let p = mkprof(b"NetctlTestSlot", b"slot-secret-1");
+        let old = write_profiles(&[p.clone()], 0);
+        let new = write_profiles(&[p.clone()], 0);
+        let next = match (&old, &new) { (Ok((o, _)), Ok((n, _))) if o != n => *o, _ => { check!("slot_files", false, "writes {:?} {:?}", old.is_ok(), new.is_ok()); continue; } };
+        let name = slot_file(next);
+        let _ = sys_unlinkat(CWD, name);
+        let l = unsafe {
+            if hard { syscall5(LINKAT, AT_FDCWD as usize, OTHER.as_ptr() as usize, AT_FDCWD as usize, name.as_ptr() as usize, 0) }
+            else { syscall3(SYMLINKAT, OTHER.as_ptr() as usize, AT_FDCWD as usize, name.as_ptr() as usize) }
+        };
+        let w = write_profiles(&[p.clone(), mkprof(b"NetctlTestSlot2", b"slot-secret-2")], 0);
+        let st = sys_lstatat(CWD, name);
+        let plain = matches!(&st, Ok(s) if s.is_reg() && s.nlink == 1 && s.uid == 0 && s.gid == GID_NETDEV && s.mode & 0o7777 == 0o660);
+        let mut b = [0u8; 64];
+        let same = match sys_open(OTHER, O_RDONLY | O_CLOEXEC) {
+            Ok(fd) => { let n = sys_read(fd, &mut b).unwrap_or(0); sys_close(fd); &b[..n] == TEXT }
+            Err(_) => false,
+        };
+        let left = sys_lstatat(CWD, b"/etc/leandros/network/profiles.a.new\0").is_ok() || sys_lstatat(CWD, b"/etc/leandros/network/profiles.b.new\0").is_ok();
+        let r = rw.reload();
+        check!("slot_files", made && l == 0 && matches!(&w, Ok((s, _)) if *s == next) && plain && same && !left
+               && matches!(&r, Ok(r) if r.status == profiles_status::OK),
+               "kind {} made {} link {} write {:?} stat {:?} same {} left {}", hard as u8, made, l, w.as_ref().map(|x| x.1), st, same, left);
+        let _ = sys_unlinkat(CWD, OTHER);
+    }
+}
+
 fn case_profiles() {
     let rw = match Netctl::open(O_RDWR) { Ok(n) => n, Err(e) => return check!("profiles", false, "open {}", errname(e)) };
     let watcher = match Netctl::open(O_RDONLY | O_NONBLOCK) { Ok(n) => n, Err(e) => return check!("profiles", false, "open ro {}", errname(e)) };
@@ -491,7 +539,7 @@ fn case_profiles() {
         // Corrupt the newer slot (slot2) by truncating its CRC.
         let mut img = alloc::vec![0u8; pf::FILE_MAX];
         let len = pf::serialize(99, 0, &[p1.clone()], &mut img).unwrap();
-        let _ = write_file(slot_path(*slot2), &img[..len - 2]);
+        let _ = write_slot(*slot2, &img[..len - 2]);
         let r3 = rw.reload();
         let fell_back = matches!(&r3, Ok(r) if r.status == profiles_status::OK && r.count as usize == 2 + n_legacy_before
                                  && r.source == match slot { pf::Slot::A => profiles_source::SLOT_A, pf::Slot::B => profiles_source::SLOT_B });
@@ -510,9 +558,11 @@ fn case_profiles() {
     });
     check!("profiles_member_writes", ok, "step {}", step);
 
+    case_slot_files(&rw);
+
     // Restore: both slots empty -> no saved profiles (legacy only).
-    let e1 = write_file(slot_path(pf::Slot::A), b"");
-    let e2 = write_file(slot_path(pf::Slot::B), b"");
+    let e1 = write_slot(pf::Slot::A, b"");
+    let e2 = write_slot(pf::Slot::B, b"");
     let r = rw.reload();
     check!("profiles_restore_empty", e1.is_ok() && e2.is_ok()
            && matches!(&r, Ok(r) if r.status == profiles_status::NO_FILE && r.count as usize == n_legacy_before),

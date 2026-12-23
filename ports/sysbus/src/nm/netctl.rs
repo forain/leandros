@@ -48,7 +48,7 @@ impl NetctlBackend {
             fd,
             writable,
             features: 0,
-            store: DirStore { dir: netctl_abi::PROFILES_DIR.into(), create: false },
+            store: DirStore { dir: netctl_abi::PROFILES_DIR.into() },
         };
         let mut v = NcVersion::new();
         b.ioctl(netctl_abi::NETCTL_GET_VERSION, &mut v)?;
