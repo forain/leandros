@@ -190,6 +190,9 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   operations check that credential: a mount in a user namespace gives no access the mounter did not have. Such a mount is
   `nodev` and implies `userxattr`; device nodes of a lower layer are not copied up (EPERM), and a copy-up that cannot keep the
   owner fails instead of giving the file to the mounter.
+* A user's overlay without an upper layer does not imply `userxattr`. Its marks are `trusted.overlay.*`, which only `CAP_SYS_ADMIN` in the
+  initial user namespace can read, so redirects, metacopy, opaque marks and whiteouts stored as files do not count there
+  (ovltest `_Z_ns_user_marks_ignored*`).
 * `volatile`: `fsync`, `O_SYNC` and `syncfs` on the overlay do nothing. `work/incompat/volatile/dirty` is created and any later
   mount with that workdir is EINVAL until the directory is removed. The mark is the last step of building the
   mount, and is taken away again when the finished mount cannot be attached (Linux leaves it).

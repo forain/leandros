@@ -1233,6 +1233,8 @@ static void group_K(const char *tag)
 #define FD_SZ 32
 /* f_sh[0]: "slow" files may be read. f_sh[1]: reads of them that came so far. */
 static volatile int *f_sh;
+/* "other" has the marks of a metadata-only copy (trusted.overlay.*); set before the fork. */
+static int f_marks;
 static const char *const f_names[] = { "who", "hang", "slow", "slow2", "other" };     /* nodes 2.. */
 /* Root: "who" (a read answers "<uid> <pid> <requests so far with a uid other than 0>"; LOOKUPs do not
  * count, Linux revalidates a name as the caller), "hang" (reads are never answered), "slow" and "slow2" (reads are answered
@@ -1278,6 +1280,14 @@ static void f_daemon(int fd)
         case 28: { uint64_t off; memcpy(&off, (uint8_t *)(h + 1) + 8, 8);     /* READDIR */
             if (off) break;
             P8(0, 2); P8(8, 1); P4(16, 3); P4(20, 8); memcpy(b + 24, "who", 3); len = 32; break; }
+        case 22: {                                                    /* GETXATTR */
+            if (!f_marks) { err = -ENOSYS; break; }
+            uint32_t sz; memcpy(&sz, h + 1, 4); const char *nm = (char *)(h + 1) + 8, *v = NULL;
+            if (h->node == 6 && !strcmp(nm, "trusted.overlay.metacopy")) v = "";
+            if (h->node == 6 && !strcmp(nm, "trusted.overlay.redirect")) v = "/who";
+            if (!v) { err = -ENODATA; break; }
+            if (!sz) { P4(0, strlen(v)); len = 8; break; }
+            len = strlen(v); memcpy(b, v, len); break; }
         case 17: P4(40, 4096); P4(44, 255); P4(48, 4096); len = 80; break;    /* STATFS */
         case 18: case 29: case 25: break;                             /* RELEASE RELEASEDIR FLUSH */
         case 2: case 42: case 36: continue;                           /* FORGET BATCH_FORGET INTERRUPT */
@@ -1790,6 +1800,67 @@ static int entered(void)
     int s = k_status(m);
     return r ? r : s ? 30 + s : 0;
 }
+/* A user's overlay of lower layers only, without userxattr. Its marks would be trusted.overlay.*, which that user may not read:
+ * the layers' marks do not exist for this mount (Linux), whatever file system the layer is on. */
+static int marks_child(uid_t uid, const char *layer, int fuse)
+{
+    char p[256], o[1200]; struct stat sb;
+    if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid) || prctl(PR_SET_DUMPABLE, 1)) return 1;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 2;
+    snprintf(p, sizeof p, "0 %u 1\n", uid);
+    if (wr_str("/proc/self/uid_map", p) || wr_str("/proc/self/setgroups", "deny") || wr_str("/proc/self/gid_map", p)) return 3;
+    snprintf(o, sizeof o, "lowerdir=%s/%s:%s/L1", B, layer, B);
+    if (mount("overlay", MPT, "overlay", 0, o)) { printf("# marks mount: errno=%d\n", errno); return 4; }
+    if (!content_is("M/mv", "mv-data")) return 5; /* of the layer below */
+    if (fuse) {
+        char want[FD_SZ + 1]; memset(want, 'd', FD_SZ); want[FD_SZ] = 0;
+        P(p, sizeof p, "M/other"); if (stat(p, &sb) || sb.st_size != FD_SZ) return 6;
+        return content_is("M/other", want) ? 0 : 7;
+    }
+    if (!content_is("M/f", "0123456789")) return 8;                                    /* metacopy, and a redirect to /mv */
+    if (!content_is("M/mvd/own", "o") || !content_is("M/mvd/z", "z") || !absent("M/mvd/x")) return 9;    /* redirect to /d */
+    if (!content_is("M/e/new", "n") || !content_is("M/e/y", "ey")) return 10;          /* opaque */
+    if (!exists("M/cd/k")) return 11;                                                  /* a whiteout stored as a file */
+    return 0;
+}
+static int marks_run(const char *layer, int fuse) { pid_t pid = fork(); if (pid == 0) _exit(marks_child(1000, layer, fuse)); return k_status(pid); }
+static void marks(const char *tag)
+{
+    char c[NAME_N], p[256], o[1200]; int r, fd;
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_Z_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+#define X(rel, name, v) (P(p, sizeof p, rel), setxattr(p, "trusted.overlay." name, v, strlen(v), 0) == 0)
+    build_rw_tree();
+    mkd("A"); mkf("A/f", "0123456789"); mkd("A/mvd"); mkf("A/mvd/own", "o"); mkd("A/e"); mkf("A/e/new", "n"); mkd("A/cd"); mkf("A/cd/k", "");
+    T("marks_set", X("A/f", "metacopy", "") && X("A/f", "redirect", "/mv") && X("A/mvd", "redirect", "/d") && X("A/e", "opaque", "y")
+        && X("A/cd", "opaque", "x") && X("A/cd/k", "whiteout", "y"));
+    /* they count for root */
+    snprintf(o, sizeof o, "lowerdir=%s/A:%s/L1", B, B);
+    T("marks_root_mount", mnt(o) == 0);
+    { struct stat sb; P(p, sizeof p, "M/f"); T("marks_root_metacopy", lstat(p, &sb) == -1 && errno == EPERM); }
+    T("marks_root", content_is("M/mvd/x", "dx") && absent("M/mvd/z") && absent("M/e/y") && absent("M/cd/k"));
+    um();
+    r = marks_run("A", 0); if (r) printf("# marks, user: step %d\n", r);
+    T("ns_user_marks_ignored", r == 0);
+    /* a layer on FUSE */
+    mkd("F");
+    mknod("/dev/fuse", S_IFCHR | 0666, makedev(10, 229));
+    fd = open("/dev/fuse", O_RDWR); T("marks_open_dev_fuse", fd >= 0); if (fd < 0) return;
+    f_marks = 1; pid_t dp = fork(); if (dp == 0) f_daemon(fd);
+    f_marks = 0;
+    snprintf(o, sizeof o, "fd=%d,rootmode=40000,user_id=0,group_id=0,allow_other", fd);
+    P(p, sizeof p, "F"); T("marks_mount_fuse", mount("ovlf", p, "fuse.ovlf", 0, o) == 0);
+    close(fd);
+    snprintf(o, sizeof o, "lowerdir=%s/F:%s/L1", B, B);
+    T("marks_fuse_root_mount", mnt(o) == 0);
+    { struct stat sb; P(p, sizeof p, "M/other"); T("marks_fuse_root_metacopy", lstat(p, &sb) == -1 && errno == EPERM); }
+    um();
+    r = marks_run("F", 1); if (r) printf("# marks on FUSE, user: step %d\n", r);
+    T("ns_user_marks_ignored_fuse", r == 0);
+    if (dp > 0) { kill(dp, SIGKILL); waitpid(dp, NULL, 0); }
+    P(p, sizeof p, "F"); if (umount(p)) umount2(p, MNT_DETACH);
+#undef X
+#undef T
+}
 static void group_Z(const char *tag)
 {
     char c[NAME_N], p[256], o[2400], l1[256], u[256], w[256]; struct stat sb;
@@ -1889,6 +1960,7 @@ static void group_Z(const char *tag)
       T("inside_own_lower", ok && lstat(t, &sb) == -1 && (errno == ENOENT || errno == ELOOP));
       P(t, sizeof t, "L1/m"); if (ok && umount(t)) umount2(t, MNT_DETACH); }
 #undef T
+    marks(tag);
 }
 
 /* remount,ro and back: refused while a file is open for writing, then nothing on the mount can be changed, then everything again */
