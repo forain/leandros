@@ -46,6 +46,7 @@ const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const MAP_SHARED: c_int = 1;
 const ENOENT: i32 = 2;
+const EACCES: i32 = 13;
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
 
@@ -1270,9 +1271,13 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     // ADDFB2 of an i915 object (LINEAR XR24, larger than any GOP mode the
     // laptop or QEMU boots with) binds it into the scanout GGTT window; an
     // X-tiled modifier is accepted at a 512-byte pitch (IN_FORMATS offers LINEAR and X_TILED); RMFB
-    // unbinds and drops the framebuffer's reference.
+    // unbinds and drops the framebuffer's reference. All on card0: the render
+    // node refuses mode setting calls (EACCES), as on Linux.
     let mut cap = GetCap { capability: 0x10 /* ADDFB2_MODIFIERS */, value: 0 };
     if io(fd, DRM_IOCTL_GET_CAP, &mut cap).is_ok() && cap.value == 1 {
+        let rfd = fd;
+        let fd = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+        report(b"kms_open_card0", fd >= 0);
         let (w, hgt, pitch) = (2560u32, 1600u32, 10240u32);
         let fbh = gem_create(fd, pitch as u64 * hgt as u64);
         let mut fc = FbCmd2 { width: w, height: hgt, pixel_format: 0x3432_5258, flags: 2, ..Default::default() };
@@ -1280,6 +1285,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         fc.pitches[0] = pitch;
         let added = io(fd, DRM_IOCTL_MODE_ADDFB2, &mut fc).is_ok() && fc.fb_id != 0;
         report(b"kms_addfb2_linear", added);
+        let mut fr = FbCmd2 { width: w, height: hgt, pixel_format: 0x3432_5258, flags: 2, ..Default::default() };
+        fr.handles[0] = fbh;
+        fr.pitches[0] = pitch;
+        report(b"kms_addfb2_render_node_eacces", io(rfd, DRM_IOCTL_MODE_ADDFB2, &mut fr) == Err(EACCES));
         let mut ft = FbCmd2 { width: w, height: hgt, pixel_format: 0x3432_5258, flags: 2, ..Default::default() };
         ft.handles[0] = fbh;
         ft.pitches[0] = pitch;
@@ -1329,6 +1338,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         let mut id = fc.fb_id;
         report(b"kms_rmfb", added && io(fd, DRM_IOCTL_MODE_RMFB, &mut id).is_ok());
         let _ = gem_close(fd, fbh);
+        close(fd);
         kms_async();
         FAILS += vbltest::run(b"/dev/dri/card0\0") as i32;
     } else {

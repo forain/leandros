@@ -2050,15 +2050,19 @@ unsafe fn tokenscope_cases(fd: c_int) -> (i32, i32) {
         close(fds[1]);
         let mut tok: u64 = 0;
         if read(fds[0], &mut tok as *mut u64 as *mut c_void, 8) != 8 { _exit(4); }
-        let mut b = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
-        if b < 0 { b = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR); }
+        // MAP_DUMB is a card0 call; the render node is asked for the token as well, where there is one.
+        let b = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
         if b < 0 { _exit(4); }
+        let r = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
         let mut rc = 0;
         // B holds no handle on A's BO: the token must not map.
-        let q = mmap(core::ptr::null_mut(), n as size_t, PROT_READ, MAP_SHARED, b, tok as i64);
-        if q as isize != -1 {
-            if *(q as *const u32) == secret { puts(b"drmsmoke: tokenscope: foreign open READ the secret\n\0".as_ptr()); }
-            rc |= 1;
+        for f in [b, r] {
+            if f < 0 { continue; }
+            let q = mmap(core::ptr::null_mut(), n as size_t, PROT_READ, MAP_SHARED, f, tok as i64);
+            if q as isize != -1 {
+                if *(q as *const u32) == secret { puts(b"drmsmoke: tokenscope: foreign open READ the secret\n\0".as_ptr()); }
+                rc |= 1;
+            }
         }
         // After a PRIME import B holds its own handle: map through it.
         let mut pi = DrmPrimeHandle::default();
