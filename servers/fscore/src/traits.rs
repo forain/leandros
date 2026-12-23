@@ -206,6 +206,11 @@ pub trait FileOps {
     /// through the stack is that file too.
     fn backing_fd(&self, _fh: Fh) -> Option<(u32, usize)> { None }
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()>;
+    /// REMOTE file systems: where a new open file of `ino` starts to look for write-back errors, and the one recorded since
+    /// `since`, once (`ErrSeq::sample` / `check`). For a file system whose server may give several open files one handle, so
+    /// that `fsync` cannot tell them apart. Defaults: `fsync` reports them all.
+    fn late_sample(&self, _ino: Ino) -> u32 { 0 }
+    fn late_error(&self, _ino: Ino, _since: &mut u32) -> R<()> { Ok(()) }
     fn fallocate(&self, _ino: Ino, _mode: u32, _off: u64, _len: u64) -> R<()> { Err(EOPNOTSUPP) }
     /// Filesystem-private ioctls only.
     fn ioctl(&self, _ino: Ino, _fh: Fh, _cmd: u32, _arg: &mut IoctlArg) -> R<i64> { Err(ENOTTY) }

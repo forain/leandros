@@ -113,3 +113,22 @@ fn map_direct_slot_and_fallback() {
     ModFs::new("v7md0", KSb { ops, sb: 0x7800 }, None).unwrap().map_direct(Ino(9)); // an empty slot does nothing
     assert_eq!(MAPPED.load(std::sync::atomic::Ordering::SeqCst), 0x7705);
 }
+
+extern "C" fn sample(sb: usize, ino: u64) -> u32 { sb as u32 + ino as u32 }
+extern "C" fn late(_sb: usize, _ino: u64, since: *mut u32) -> i32 { unsafe { if *since == 4 { return 0; } *since = 4; } -28 }
+
+#[test]
+fn late_error_slots_and_fallback() {
+    let mut t = table(info);
+    t.late_sample = Some(sample);
+    t.late_error = Some(late);
+    let ops = Box::leak(Box::new(t));
+    let fs = ModFs::new("v7le", KSb { ops, sb: 0x7900 }, None).unwrap();
+    let mut s = fs.late_sample(Ino(5));
+    assert_eq!(s, 0x7905);
+    assert_eq!(fs.late_error(Ino(5), &mut s), Err(Errno(28)));
+    assert_eq!((s, fs.late_error(Ino(5), &mut s)), (4, Ok(())));
+    let ops = Box::leak(Box::new(table(info)));
+    let fs = ModFs::new("v7le0", KSb { ops, sb: 0x7a00 }, None).unwrap();
+    assert_eq!((fs.late_sample(Ino(5)), fs.late_error(Ino(5), &mut s)), (0, Ok(())));
+}

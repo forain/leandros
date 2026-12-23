@@ -494,6 +494,10 @@ impl FileOps for ModFs {
         }
     }
     fn flush_pages(&self, ino: Ino) { if let Some(f) = self.ops.flush_pages { f(self.sb, ino.0); } }
+    fn late_sample(&self, ino: Ino) -> u32 { self.ops.late_sample.map_or(0, |f| f(self.sb, ino.0)) }
+    fn late_error(&self, ino: Ino, since: &mut u32) -> R<()> {
+        match self.ops.late_error.map_or(0, |f| f(self.sb, ino.0, since)) { r if r < 0 => Err(e(r)), _ => Ok(()) }
+    }
     fn map_direct(&self, ino: Ino) { if let Some(f) = self.ops.map_direct { f(self.sb, ino.0); } }
     fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         let f = self.ops.write_file.ok_or(EROFS)?;

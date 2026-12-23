@@ -284,6 +284,8 @@ of the layer mount SIGBUSes the mapping. Fallback mappings (legacy-tmpfs layers)
 
 **Private mappings of direct-I/O files (appended after `xattr_change`).** `map_direct(sb, ino)` is `FileOps::map_direct`: such a file is about to be mapped privately, so its cached pages go (dirty ones are written first) and the faults read it anew. An empty slot has nothing cached.
 
+**Write-back errors by open file (appended after `map_direct`).** `late_sample(sb, ino) -> sample` and `late_error(sb, ino, sample in/out) -> 0 | -errno` are `FileOps::late_sample` and `late_error`: `Serve` keeps the sample with each open file of a REMOTE mount and asks after `fsync`, because a server may give several open files the same handle. Empty slots: `fsync` reports every error itself.
+
 ## ABI v6 (lane fsabi6)
 
 Build-id pairing stays the load-time guarantee; there is no cross-build compatibility promise.
