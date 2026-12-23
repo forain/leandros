@@ -344,8 +344,8 @@ pub struct Synth {
     caller_pid: core::sync::atomic::AtomicUsize,
     /// statfs/info magic (`SYNTH_MAGIC` unless a tree reports a Linux one, e.g. PROC_SUPER_MAGIC).
     magic: core::sync::atomic::AtomicU32,
-    /// Only [`Kind::Pages`] files have a poll source (procfs): a write to any other file is no event for its pollers.
-    poll_pages: core::sync::atomic::AtomicBool,
+    /// Version of what a [`Kind::Pages`] file with this open-time token shows (see [`Synth::set_page_events`]).
+    page_ver: spin::Once<fn(u64) -> u64>,
     /// Lock-free revalidation memo: the table of published stamps and the key function (see [`Synth::set_memo_key`]).
     memo: MemoTab,
     memo_key: spin::Once<fn() -> Option<u64>>,
@@ -368,7 +368,7 @@ impl Synth {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node { parent: ROOT, name: Vec::new(), spec: Spec::dir(0o755), gen: 1, tok: 0, dead: false, dynamic: false,
             kids: Some(Kids::new()), ver: 0, mode: None, uid: None, gid: None, stamp: None, opens: 0 });
-        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new(), gen_floor: 0, rtombs: BTreeMap::new(), dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC), poll_pages: core::sync::atomic::AtomicBool::new(false),
+        Arc::new(Synth { name, st: Mutex::new(St { nodes, next_ino: 2, handles: HTab::new(), tombs: BTreeMap::new(), gen_floor: 0, rtombs: BTreeMap::new(), dyn_new: 0, sweep_cursor: 0, stamp_pool: Vec::new() }), copy_out, copy_in, caller: core::sync::atomic::AtomicUsize::new(0), caller_pid: core::sync::atomic::AtomicUsize::new(0), magic: core::sync::atomic::AtomicU32::new(SYNTH_MAGIC), page_ver: spin::Once::new(),
             memo: MemoTab { slot: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }; MEMO_SLOTS] }, memo_key: spin::Once::new(), waker: spin::Once::new() })
     }
 
@@ -379,7 +379,13 @@ impl Synth {
     /// Set once, before the tree is served.
     pub fn set_memo_key(&self, f: fn() -> Option<u64>) { self.memo_key.call_once(|| f); }
     pub fn set_magic(&self, m: u32) { self.magic.store(m, core::sync::atomic::Ordering::Relaxed); }
-    pub fn set_poll_pages(&self) { self.poll_pages.store(true, core::sync::atomic::Ordering::Relaxed); }
+    /// Only [`Kind::Pages`] files have a poll source in this tree (procfs: mounts, mountinfo); a write to any other file is no event
+    /// for its pollers. `ver` gives the version of the table that an open file with this gate token shows: each open file has an
+    /// event exactly when its own table changed. It is called under the tree's lock and only reads memory.
+    pub fn set_page_events(&self, ver: fn(u64) -> u64) { self.page_ver.call_once(|| ver); }
+    fn ver_of(&self, n: &Node, tok: u64) -> u64 {
+        match self.page_ver.get() { Some(f) if matches!(n.spec.kind, Kind::Pages { .. }) => f(tok), _ => n.ver }
+    }
     pub fn set_caller(&self, f: fn() -> Cx) { self.caller.store(f as usize, core::sync::atomic::Ordering::Release); }
     /// Like [`Synth::set_caller`] but only `Cx::pid` has to be right: used for link targets, which never look at credentials.
     pub fn set_caller_pid(&self, f: fn() -> Cx) { self.caller_pid.store(f as usize, core::sync::atomic::Ordering::Release); }
@@ -505,14 +511,14 @@ impl Synth {
         if hit { if let Some(w) = self.waker.get() { w(ino); } }
     }
 
-    /// The mount table changed: every [`Kind::Pages`] file (mounts, mountinfo) gets a new version.
+    /// A mount table changed (its version already moved): wake the pollers of every [`Kind::Pages`] file. Those whose own table is
+    /// the same find no event and sleep on.
     pub fn notify_pages(&self) {
         let mut hit: Vec<u64> = Vec::new();
         {
-            let mut st = self.st.lock();
-            for (&ino, n) in st.nodes.iter_mut() {
+            let st = self.st.lock();
+            for (&ino, n) in st.nodes.iter() {
                 if !matches!(n.spec.kind, Kind::Pages { .. }) { continue; }
-                n.ver += 1;
                 // Without memory for the list only the wake is lost: the next poll sees the new version.
                 if hit.try_reserve(1).is_ok() { hit.push(ino); }
             }
@@ -1071,8 +1077,9 @@ impl FileOps for Synth {
         } else if wr { return Err(EACCES); }
             // `opens` counts the handles of a retired node only (`retire_dyn` counts the ones open at that moment): a handle opened on a
             // live node whose epoch is still current at release needs no node lookup there. Epoch 0 = opened on a retired node (counted).
+            let seen = self.ver_of(n, tok);
             let epoch = if n.dead { n.opens += 1; 0 } else { RETIRE_EPOCH.load(core::sync::atomic::Ordering::Acquire) };
-            break stm.handles.insert(Handle { seq: None, snap: empty_snap(), have: false, seen: n.ver, wr, tok, ino: ino.0, gen: n.gen, parent: n.parent, epoch });
+            break stm.handles.insert(Handle { seq: None, snap: empty_snap(), have: false, seen, wr, tok, ino: ino.0, gen: n.gen, parent: n.parent, epoch });
         };
         let due = st.dyn_new >= 16;
         drop(st);
@@ -1094,9 +1101,9 @@ impl FileOps for Synth {
         let st = self.st.lock();
         let n = st.nodes.get(&ino.0)?;
         if !matches!(n.spec.kind, Kind::Attr { .. } | Kind::AttrCx { .. } | Kind::AttrTok { .. } | Kind::Seq { .. } | Kind::Pages { .. } | Kind::Bin(_)) { return None; }
-        if self.poll_pages.load(core::sync::atomic::Ordering::Relaxed) && !matches!(n.spec.kind, Kind::Pages { .. }) { return None; }
-        st.handles.get(&fh.0)?;
-        Some((ino.0 as u32, n.ver))
+        if self.page_ver.get().is_some() && !matches!(n.spec.kind, Kind::Pages { .. }) { return None; }
+        let h = st.handles.get(&fh.0)?;
+        Some((ino.0 as u32, self.ver_of(n, h.tok)))
     }
     fn poll(&self, ino: Ino, fh: Fh, ev: u32) -> R<u32> {
         let mut st = self.st.lock();
@@ -1105,7 +1112,7 @@ impl FileOps for Synth {
         if matches!(n.spec.kind, Kind::Pages { .. }) {
             // mounts, mountinfo: a change is reported once per open file and the poll itself takes it (Linux `mounts_poll`);
             // GLib and udisks read the table through another open.
-            let ver = n.ver;
+            let Some(ver) = st.handles.get(&fh.0).map(|h| self.ver_of(n, h.tok)) else { return Ok(ev & POLLIN) };
             return match st.handles.get_mut(&fh.0) {
                 Some(h) if h.seen != ver => { h.seen = ver; Ok((ev & POLLIN) | POLLPRI | POLLERR) }
                 _ => Ok(ev & POLLIN),
@@ -1149,7 +1156,9 @@ impl FileOps for Synth {
                 let snap = Arc::new(snap);
                 let mut st = self.st.lock();
                 let h = st.handles.get_mut(&fh.0).ok_or(EBADF)?;
-                h.snap = snap.clone(); h.have = true; h.seen = ver;
+                h.snap = snap.clone(); h.have = true;
+                // the event of a mount table is taken by poll alone
+                if !matches!(*snap, Snap::Pages(_)) { h.seen = ver; }
                 snap
             }
         };

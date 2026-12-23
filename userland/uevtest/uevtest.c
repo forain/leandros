@@ -2,6 +2,7 @@
 // uevtest init           : open+bind like libusb's hotplug init; exit 0 when that works.
 // uevtest ctrunc [secs] : one event with a too-short control buffer must set MSG_CTRUNC.
 // uevtest overflow [secs]: queue overflow reports ENOBUFS once (the host floods hotplug events, then touches /tmp/uevgo).
+// uevtest user           : messages between programs, as udevd and libudev use them (root; no device needed).
 // uevtest log [secs]     : print every event as one line "UEV KEY=VAL|KEY=VAL|...".
 // uevtest wait [secs]    : print kernel uevents until `secs` (default 60) pass or both a USB "add" and a
 //                          "remove" arrived from the kernel (pid 0, group 1, uid-0 credentials); exit 0 then.
@@ -14,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <linux/netlink.h>
 
 static int open_uevent(void) {
@@ -96,7 +98,80 @@ static const char *val(const char *m, size_t n, const char *key) {
     return NULL;
 }
 
+static int user_fails;
+static void check(const char *what, int ok) {
+    int e = errno;
+    printf("uevtest user: %s: %s%s%s\n", ok ? "ok" : "FAIL", what, ok ? "" : ", last errno ", ok ? "" : strerror(e));
+    user_fails += !ok;
+}
+
+// A uevent socket that listens to `groups`, and its port id.
+static int open_port(unsigned groups, unsigned *port) {
+    int fd = socket(PF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_groups = groups };
+    socklen_t len = sizeof sa;
+    int one = 1;
+    if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof sa) || getsockname(fd, (struct sockaddr *)&sa, &len)
+        || setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &one, sizeof one)) { perror("uevtest user: socket"); exit(1); }
+    *port = sa.nl_pid;
+    return fd;
+}
+
+static ssize_t send_to(int fd, unsigned port, unsigned groups, const char *msg) {
+    struct sockaddr_nl to = { .nl_family = AF_NETLINK, .nl_pid = port, .nl_groups = groups };
+    struct iovec iov = { (void *)msg, strlen(msg) };
+    struct msghdr mh = { .msg_name = &to, .msg_namelen = sizeof to, .msg_iov = &iov, .msg_iovlen = 1 };
+    return sendmsg(fd, &mh, 0);
+}
+
+// The next message is `msg` from `port`, addressed to `groups`, with this process's credentials.
+static int got(int fd, const char *msg, unsigned port, unsigned groups) {
+    char buf[256], ctl[64];
+    struct iovec iov = { buf, sizeof buf };
+    struct sockaddr_nl from;
+    struct msghdr mh = { .msg_name = &from, .msg_namelen = sizeof from, .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof ctl };
+    ssize_t n = recvmsg(fd, &mh, 0);
+    if (n != (ssize_t)strlen(msg) || memcmp(buf, msg, n)) return 0;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
+    if (!c || c->cmsg_type != SCM_CREDENTIALS) return 0;
+    struct ucred *u = (struct ucred *)CMSG_DATA(c);
+    return from.nl_pid == port && from.nl_groups == groups && u->pid == getpid() && u->uid == 0 && u->gid == 0;
+}
+
+static int do_user(void) {
+    unsigned pa, pb, pc, pd;
+    char c;
+    int a = open_port(0, &pa), b = open_port(2, &pb), other = open_port(4, &pc);
+    check("every socket has its own port id", pa && pb && pc && pa != pb && pb != pc && pa != pc);
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK, .nl_pid = pa };
+    int d = socket(PF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    check("a port in use is refused", bind(d, (struct sockaddr *)&sa, sizeof sa) < 0 && errno == EADDRINUSE);
+    close(d);
+    check("send to a group", send_to(a, 0, 2, "one") == 3);
+    check("the listener has it", got(b, "one", pa, 2));
+    check("another group does not", recv(other, &c, 1, 0) < 0 && errno == EAGAIN);
+    check("send to one port", send_to(a, pc, 0, "two") == 3);
+    check("its socket has it", got(other, "two", pa, 0));
+    check("the group listener does not", recv(b, &c, 1, 0) < 0 && errno == EAGAIN);
+    check("a group without a listener is no error", send_to(a, 0, 1 << 10, "none") == 4);
+    d = open_port(0, &pd);
+    close(d);
+    check("a port nobody has is refused", send_to(a, pd, 0, "none") < 0 && errno == ECONNREFUSED);
+    fflush(stdout);
+    pid_t p = fork();
+    if (!p) {
+        if (setgid(1000) || setuid(1000)) _exit(2);
+        _exit(send_to(a, 0, 2, "bad") < 0 && errno == EPERM ? 0 : 1);
+    }
+    int st = -1;
+    waitpid(p, &st, 0);
+    check("a program without CAP_NET_ADMIN cannot send", st == 0 && recv(b, &c, 1, 0) < 0 && errno == EAGAIN);
+    printf("uevtest user: %s\n", user_fails ? "FAILED" : "PASS");
+    return user_fails != 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "user")) return do_user();
     if (argc >= 2 && !strcmp(argv[1], "init")) {
         int fd = open_uevent();
         if (fd < 0) { puts("uevtest init: FAIL"); return 1; }

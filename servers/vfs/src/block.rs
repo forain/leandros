@@ -1273,13 +1273,16 @@ pub fn diskseq(name: &[u8]) -> Option<u32> {
 pub fn uevent_props(name: &[u8]) -> Option<alloc::vec::Vec<(&'static str, alloc::string::String)>> {
     let seq = diskseq(name)?;
     let b = synced();
-    let e = b[find_name(&b, name)? as usize];
+    let dev = find_name(&b, name)?;
+    let e = b[dev as usize];
     drop(b);
+    let (mode, gid) = dev_perm(dev);
     let mut v = alloc::vec![
         ("MAJOR", alloc::format!("{}", e.major)), ("MINOR", alloc::format!("{}", e.minor)),
         ("DEVNAME", core::str::from_utf8(name).ok()?.into()),
         ("DEVTYPE", (if matches!(e.backing, Backing::Part { .. }) { "partition" } else { "disk" }).into()),
         ("DISKSEQ", alloc::format!("{}", seq)),
+        ("DEVMODE", alloc::format!("{:#05o}", mode).replacen("0o", "0", 1)), ("DEVGID", alloc::format!("{}", gid)),
     ];
     if let Backing::Part { pno, .. } = e.backing { v.push(("PARTN", alloc::format!("{}", pno))); }
     Some(v)

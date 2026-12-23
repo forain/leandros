@@ -3500,10 +3500,22 @@ fn proc_limits_text(pid: u32, out: &mut alloc::vec::Vec<u8>) {
 /// Open-time capture for `mountinfo` / `mounts` of `/proc/<vname>[/task/<tname>]`: the target's mount namespace and its slot
 /// generation (`1 | ns << 16 | gen << 32`, never 0). No permission gate (Linux `mounts_open_common` has none beyond the task existing).
 pub fn proc_mnt_open(vname: &[u8], tname: Option<&[u8]>) -> Result<u64, i32> {
-    let t = proc_family_tid(vname, tname).ok_or(-2)?;
-    let ns = sched::ns::mntns_of(t);
+    Ok(proc_mnt_token(proc_family_tid(vname, tname).ok_or(-2)?))
+}
+
+/// The token of [`proc_mnt_open`] for the mount namespace of task `pid`.
+pub fn proc_mnt_token(pid: u32) -> u64 {
+    let ns = sched::ns::mntns_of(pid);
     let gen = if ns != 0 { sched::ns::mntns_gen(ns) } else { 0 };
-    Ok(1 | (ns as u64) << 16 | (gen as u64) << 32)
+    1 | (ns as u64) << 16 | (gen as u64) << 32
+}
+
+/// Version of the table that an open file with token `tok` shows (the poll source of `mounts` and `mountinfo`). A namespace that
+/// died has one last version of its own: its reader gets one event and then an empty table, and nothing from the slot's next user.
+pub fn proc_mnt_version(tok: u64) -> u64 {
+    let ns = ((tok >> 16) & 0xffff) as sched::ns::NsId;
+    if ns != 0 && sched::ns::mntns_gen(ns) != (tok >> 32) as u32 { return u64::MAX; }
+    sched::ns::mnt_events(ns)
 }
 
 /// Text of `mountinfo` (`info`) or `mounts` for the token of [`proc_mnt_open`]. A namespace that died since the open (slot
@@ -3516,9 +3528,6 @@ pub fn proc_mnt_show(info: bool, tok: u64, out: &mut Text) {
     let mark = out.len();
     if mnt::render_tree(ns, info, out) && dead() { out.truncate(mark); }
 }
-
-/// `/proc/mounts` as the reading task `pid` sees it.
-pub fn proc_mounts_show(pid: u32, out: &mut Text) { gen_mount_view(sched::ns::mntns_of(pid), false, out); }
 
 /// Open-time gate of a [`PROC_PID_GATED_FILES`] file of `/proc/<vname>[/task/<tname>]` for `caller`: the token of
 /// [`proc_ptrace_gate`] or a negative errno.

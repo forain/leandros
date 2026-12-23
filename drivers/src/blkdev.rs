@@ -187,6 +187,10 @@ fn uevent(action: &str, e: &Entry) {
         ("DEVNAME", alloc::string::String::from(name)),
         ("DEVTYPE", alloc::string::String::from(if e.parent.is_some() { "partition" } else { "disk" })),
     ];
+    // The node's permissions (`dev_perm` there): udevd sets what the event says, else it would make every node 0600.
+    let (mode, gid) = if e.class == "mmcblk" { ("0600", "0") } else { ("0660", "6") };
+    props.push(("DEVMODE", mode.into()));
+    props.push(("DEVGID", gid.into()));
     if e.parent.is_some() { props.push(("PARTN", alloc::format!("{}", e.pno))); }
     let at = match e.dev.sys_parent() { "" => "platform/disks", p => p };
     let mut path = alloc::format!("/devices/{}/block/", at);

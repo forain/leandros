@@ -157,6 +157,7 @@ fn uevent(action: &str, i: &UsbDeviceInfo) {
         ("MINOR", format!("{}", minor)),
         ("DEVNAME", format!("bus/usb/{:03}/{:03}", i.bus, i.address)),
         ("DEVTYPE", String::from("usb_device")),
+        ("DEVMODE", String::from("0600")), // the node is root's: raw access to every device on the bus
         ("PRODUCT", format!("{:x}/{:x}/0", i.vendor, i.product)),
         ("TYPE", format!("{:x}/0/0", i.class)),
         ("BUSNUM", format!("{:03}", i.bus)),

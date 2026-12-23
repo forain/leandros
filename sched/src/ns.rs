@@ -373,6 +373,11 @@ pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
 static MNT_GEN: [AtomicU32; NS_MAX] = [ZERO32; NS_MAX];
 pub fn mntns_gen(ns: NsId) -> u32 { MNT_GEN[ns as usize].load(Acquire) }
 
+/// Changes of each mount namespace's table so far (Linux `mnt_namespace::event`). A slot's next user goes on counting.
+static MNT_EVENTS: [AtomicU64; NS_MAX] = [ZERO64; NS_MAX];
+pub fn mnt_event(ns: NsId) { if let Some(e) = MNT_EVENTS.get(ns as usize) { e.fetch_add(1, AcqRel); } }
+pub fn mnt_events(ns: NsId) -> u64 { MNT_EVENTS.get(ns as usize).map_or(0, |e| e.load(Acquire)) }
+
 /// Mount namespace of `pid` (0 = initial, also when `pid` is unknown).
 pub fn mntns_of(pid: u32) -> NsId {
     if !mnt_active() { return 0; } // a task holds a reference on its namespace: none live, none used

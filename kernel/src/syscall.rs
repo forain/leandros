@@ -11221,9 +11221,10 @@ fn nsfd_bind_source(source_m: MStr) -> Option<Vec<u8>> {
     vfs::nsfd_bind_source(current_pid(), fd?)
 }
 
-/// Result `r` of a syscall that changes the mount table: success wakes whoever polls `/proc/<pid>/mountinfo` or `mounts`.
+/// Result `r` of a syscall that changes the caller's mount table (nothing propagates to other namespaces): success wakes whoever
+/// polls the `mountinfo` or `mounts` file of a process in it.
 fn mnt_event(r: isize) -> isize {
-    if r == 0 { procfs_server::mounts_changed(); }
+    if r == 0 { procfs_server::mounts_changed(sched::current_mntns()); }
     r
 }
 
@@ -12461,7 +12462,10 @@ fn fsctx_setattr(cid: u32, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
             if ns == 0 { return newmnt_ns0(); }
             vfs::mnt::reap();
             if id == 0 { return -22; }
-            match vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) { Ok(()) => 0, Err(e) => e as isize }
+            match vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) {
+                Ok(()) => { if ns != sched::current_mntns() { procfs_server::mounts_changed(ns); } 0 }
+                Err(e) => e as isize,
+            }
         }
         Some(Err(e)) => e,
         None => -9,

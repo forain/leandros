@@ -75,7 +75,7 @@ fn minor(d: &Dev) -> u32 { (d.bus as u32).saturating_sub(1) * 128 + (d.address a
 pub fn props(d: &Dev) -> Vec<(&'static str, String)> {
     alloc::vec![
         ("MAJOR", "189".into()), ("MINOR", format!("{}", minor(d))),
-        ("DEVNAME", format!("bus/usb/{:03}/{:03}", d.bus, d.address)), ("DEVTYPE", "usb_device".into()),
+        ("DEVNAME", format!("bus/usb/{:03}/{:03}", d.bus, d.address)), ("DEVTYPE", "usb_device".into()), ("DEVMODE", "0600".into()),
         ("PRODUCT", format!("{:x}/{:x}/0", d.vendor, d.product)), ("TYPE", format!("{:x}/0/0", d.class)),
         ("BUSNUM", format!("{:03}", d.bus)), ("DEVNUM", format!("{:03}", d.address)),
     ]

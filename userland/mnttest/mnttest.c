@@ -5295,6 +5295,31 @@ static void mntpoll_suite(void) {
         if (!k) (void)epoll_wait(ep, &got, 1, 0);
         report(k ? "mntpoll_wakes_epoll" : "mntpoll_wakes_poll", st == 0 && r == EV);
     }
+    /* a mount in another namespace is an event there and none here; an open file of that namespace gets it from outside too */
+    int c2p[2], p2c[2];
+    if (!pipe(c2p) && !pipe(p2c)) {
+        char ch = 0, path[64];
+        pid_t c = fork();
+        if (c == 0) {
+            int bad = unshare(CLONE_NEWNS) != 0 || mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0;
+            int mine = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
+            bad |= write(c2p[1], "a", 1) != 1 || read(p2c[0], &ch, 1) != 1;
+            bad |= mount("none", "/tmp/mpoll", "tmpfs", 0, NULL) != 0;
+            bad |= mntpoll_ev(mine, 0) != EV || mntpoll_ev(mine, 0) != 0;
+            bad |= write(c2p[1], "b", 1) != 1 || read(p2c[0], &ch, 1) != 1;
+            _exit(bad);
+        }
+        int r1 = read(c2p[0], &ch, 1);
+        snprintf(path, sizeof path, "/proc/%d/mountinfo", (int)c);
+        int other = open(path, O_RDONLY | O_CLOEXEC), own = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
+        int w1 = write(p2c[1], "x", 1), r2 = read(c2p[0], &ch, 1);
+        int eo = mntpoll_ev(other, 0), em = mntpoll_ev(own, 0), st = -1;
+        int w2 = write(p2c[1], "x", 1);
+        waitpid(c, &st, 0);
+        if (st || eo != EV || em) printf("  mntpoll ns: child %#x other %#x own %#x\n", st, eo, em);
+        report("mntpoll_other_namespace", r1 == 1 && r2 == 1 && w1 == 1 && w2 == 1 && st == 0 && eo == EV && em == 0);
+        close(other); close(own); close(c2p[0]); close(c2p[1]); close(p2c[0]); close(p2c[1]);
+    }
     close(ep); close(fd); rmdir("/tmp/mpoll");
 }
 
