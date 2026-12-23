@@ -1056,8 +1056,24 @@ unsafe fn t_no_memory() {
     let (sa, sb) = sockpair();
     let ep = epoll();
     ok &= ep_add(ep, r, 1) == 0;
+    // Each time in a new process: a list that got its memory keeps it when the next allocation fails, and this process may
+    // still have the chunk of an earlier high number.
+    let (mut fails, mut last) = (0, false);
+    for n in 1..MAX_N {
+        let worker = fork() as isize;
+        if worker == 0 {
+            arm(ctl, n);
+            let r = dup2(w, HIGH);
+            let left = armed(ctl);
+            arm(ctl, 0);
+            if !expect(b"dup2 high in a new process", r, if left { HIGH } else { ENOMEM }) || is_open(HIGH) != left || !is_open(w) { _exit(1); }
+            _exit(if left { 0 } else { 2 });
+        }
+        match status_of(worker) { 0 => { last = true; break; } 0x200 => fails += 1, _ => break }
+    }
+    puts(b"  dup2: failures "); putn(fails as u64); puts(b"\n");
+    ok &= last && fails >= 3; // two lists and a chunk
     ok &= expect(b"dup2 high", each_failure(b"dup2 high", ctl, &mut hits, || dup2(w, HIGH)), HIGH);
-    ok &= hits >= 3; // two lists and a chunk
     // Onto itself again: the entry is replaced, which needs no memory.
     let h = hits;
     ok &= expect(b"dup2 again", each_failure(b"dup2 again", ctl, &mut hits, || dup2(w, HIGH)), HIGH) && hits == h;
@@ -1242,9 +1258,10 @@ unsafe fn t_no_memory_handles() {
     }
 
     // execve of a process that shares its table: without memory for the copy it ends by SIGSEGV, the sharer keeps all.
+    // Opening the program needs memory first, while the old image can still be told: ENOMEM.
     let (sa, sb) = sockpair();
     let ep = epoll();
-    let (mut hits, mut ran) = (0u64, false);
+    let (mut hits, mut told, mut ran) = (0u64, 0u64, false);
     for n in 1..MAX_N {
         let (go_r, go_w) = pipe();
         let (res_r, res_w) = pipe();
@@ -1260,8 +1277,7 @@ unsafe fn t_no_memory_handles() {
             }
             if child < 0 { _exit(2); }
             arm(ctl, n);
-            exec_self(b"n\0", 0);
-            _exit(3);
+            _exit(if exec_self(b"n\0", 0) == ENOMEM { 3 } else { 4 });
         }
         close(go_r); close(res_w);
         let st = status_of(worker);
@@ -1272,11 +1288,12 @@ unsafe fn t_no_memory_handles() {
         ok &= expect(b"sharer after execve", rd(res_r, &mut b), 1);
         close(res_r);
         if left { ran = expect(b"execve", st, 0); break; }
+        if st == 0x300 && hits == 0 { told += 1; continue; }
         hits += 1;
         if !expect(b"execve without memory", st & 0x7f, 11) { break; }
     }
     ok &= ran && hits >= 4; // the table and its list, the handles, the socket table
-    puts(b"  execve: failures "); putn(hits); puts(b"\n");
+    puts(b"  execve: failures "); putn(hits); puts(b", before the point of no return "); putn(told); puts(b"\n");
 
     // Killed at any point of unshare and clone: what the copies took is given back.
     for i in 0..80 {
