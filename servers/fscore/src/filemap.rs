@@ -151,6 +151,9 @@ pub trait PageStore: Sync {
     /// Copy kernel -> user-or-kernel `dst` / user-or-kernel `src` -> kernel `dst`; bytes NOT copied.
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize;
     fn copy_from(&self, dst: *mut u8, src: *const u8, len: usize) -> usize;
+    /// [`copy_from`](Self::copy_from) that never brings a page in (the caller holds a spin lock): it ends short instead and
+    /// may report some bytes more as not copied than there are.
+    fn copy_from_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize { self.copy_from(dst, src, len) }
     /// Make `len` bytes at `ptr` visible to the page's other users (D-cache clean).
     fn flush(&self, _ptr: *mut u8, _len: usize) {}
     /// Bracket a fill's I/O (the kernel keeps the thread from being cancelled midway).
@@ -528,6 +531,12 @@ fn write_through(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *con
     done as isize
 }
 
+/// A writer's bytes. Memory-backed files are written under the inode's spin lock: no page may be read in there.
+#[inline]
+fn user_in(fm: &Fm, dst: *mut u8, src: *const u8, n: usize) -> usize {
+    if fm.policy == WritePolicy::Memory { fm.store.copy_from_nofault(dst, src, n) } else { fm.store.copy_from(dst, src, n) }
+}
+
 /// Fill page `pg` for a write: the user bytes land in the frame BEFORE it is published, so a lock-free
 /// reader or a mapping never sees the zero/old content first. Ok(copied): the page is published (caller marks
 /// it dirty when copied > 0). A short copy into a page that was not read from the fs (Zero) aborts the fill:
@@ -550,7 +559,7 @@ fn fill_write(fm: &Fm, ino: Ino, key: u64, pg: u64, mode: Mode, poff: usize, src
         Err(e) => { st.abort_fill(key, token, pg, 1); st.critical(false); st.free_run(base, 1); return Err(FillErr::Io(e)); }
     };
     if mode == Mode::Zero { buf[..poff].fill(0); buf[poff + n..].fill(0); } else { buf[got..].fill(0); } // a new page: the span the copy overwrites needs no zeroing
-    let left = st.copy_from(unsafe { ptr.add(poff) }, src, n);
+    let left = user_in(fm, unsafe { ptr.add(poff) }, src, n);
     if left != 0 && mode == Mode::Zero {
         st.abort_fill(key, token, pg, 1); st.critical(false); st.free_run(base, 1);
         return Ok(0);
@@ -595,7 +604,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
         if !(poff == 0 && pg * PAGE >= old_size) {
             let mut bounce = core::mem::MaybeUninit::<[u8; PG]>::uninit();
             let bp = bounce.as_mut_ptr() as *mut u8;
-            if st.copy_from(bp, unsafe { src.add((cur - pos) as usize) }, n) == 0 {
+            if user_in(fm, bp, unsafe { src.add((cur - pos) as usize) }, n) == 0 {
                 let b = unsafe { core::slice::from_raw_parts(bp as *const u8, n) };
                 if st.write_copy(key, pg, poff, b) == Some(true) { cur += n as u64; continue; }
             }
@@ -642,7 +651,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
             let frame = one[0];
             let c = match prefilled.take() {
                 Some(c) => c, // the bytes are already in the frame
-                None => n - st.copy_from(unsafe { st.page_ptr(frame).add(poff) }, unsafe { src.add((cur - pos) as usize) }, n),
+                None => n - user_in(fm, unsafe { st.page_ptr(frame).add(poff) }, unsafe { src.add((cur - pos) as usize) }, n),
             };
             let ok = c == 0 || st.mark_dirty(key, pg, frame);
             st.unpin(&one);
