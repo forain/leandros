@@ -547,7 +547,7 @@ fn dad_step(sid: Sid, mac: [u8; 6], rx: &VecDeque<Vec<u8>>, now_ms: u64, next_ms
     let mut out = Vec::new();
     let mut changed = false;
     for f in rx.iter() {
-        if f.len() < 14 + 40 + 24 || f[12] != 0x86 || f[13] != 0xdd || f[14 + 6] != 58 { continue; }
+        if f.len() < 14 + 40 + 24 || f[12] != 0x86 || f[13] != 0xdd || f[14 + 6] != 58 || f[14 + 7] != 255 { continue; }
         let ty = f[14 + 40];
         let unspec_ns = ty == 135 && f[14 + 8..14 + 24].iter().all(|&b| b == 0);
         if !(ty == 136 || unspec_ns) { continue; }

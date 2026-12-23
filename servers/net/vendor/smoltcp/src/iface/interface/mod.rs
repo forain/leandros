@@ -1617,6 +1617,15 @@ impl InterfaceInner {
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
         let (src_addr, dst_addr) = (ip_repr.src_addr(), ip_repr.dst_addr());
+        // LEANDROS: a connection has two unicast ends (Linux tcp_v4_rcv,
+        // tcp_v4_conn_request, tcp_v6_conn_request).
+        if !src_addr.is_unicast()
+            || !dst_addr.is_unicast()
+            || self.is_broadcast(&src_addr)
+            || self.is_broadcast(&dst_addr)
+        {
+            return None;
+        }
         let tcp_packet = check!(TcpPacket::new_checked(ip_payload));
         let tcp_repr = check!(TcpRepr::parse(
             &tcp_packet,
@@ -1901,6 +1910,7 @@ impl InterfaceInner {
 
         // The request got dispatched, limit the rate on the cache.
         self.neighbor_cache.limit_rate(self.now);
+        self.neighbor_cache.note_request(dst_addr, self.now);
         neighbor_stat(NS_PENDING);
         Err(DispatchError::NeighborPending)
     }
@@ -1920,7 +1930,9 @@ impl InterfaceInner {
         frag: &mut Fragmenter,
     ) -> Result<(), DispatchError> {
         let mut ip_repr = packet.ip_repr();
-        assert!(!ip_repr.dst_addr().is_unspecified());
+        if ip_repr.dst_addr().is_unspecified() {
+            return Err(DispatchError::NoRoute);
+        }
 
         // Dispatch IEEE802.15.4:
 
@@ -2080,7 +2092,9 @@ impl InterfaceInner {
                         repr.payload_len = first_frag_ip_len - repr.buffer_len();
 
                         // Emit the IP header to the buffer.
-                        emit_ip(&ip_repr, &mut frag.buffer, false);
+                        // LEANDROS: only as long as the packet; the buffer may
+                        // still have the length of a larger one.
+                        emit_ip(&ip_repr, &mut frag.buffer[..total_ip_len], false);
 
                         let mut ipv4_packet = Ipv4Packet::new_unchecked(&mut frag.buffer[..]);
                         frag.ipv4.ident = ipv4_id;
@@ -2189,7 +2203,9 @@ impl InterfaceInner {
                             frag.ipv6.dst_hardware_addr = dst_hardware_addr;
                         }
                         // The whole packet: header, then payload.
-                        emit_ip(&ip_repr, &mut frag.buffer, false);
+                        // LEANDROS: only as long as the packet; the buffer may
+                        // still have the length of a larger one.
+                        emit_ip(&ip_repr, &mut frag.buffer[..total_ip_len], false);
                         let repr = match &ip_repr { IpRepr::Ipv6(r) => *r, _ => unreachable!() };
                         frag.is_v6 = true;
                         frag.packet_len = total_ip_len;
