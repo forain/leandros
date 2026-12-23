@@ -422,6 +422,7 @@ unsafe fn notify_inval_entry(fd: i32, parent: u64, name: &[u8], declared: u32) {
 }
 
 unsafe fn daemon2(fd: i32) -> ! {
+    let mut refused = 0u32; // replies with an error number that is none: EINVAL, and the request waits for a proper one
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 70000] = [0; 70000];
     loop {
@@ -551,7 +552,7 @@ unsafe fn daemon2(fd: i32) -> ! {
                 for i in 2..32 { l += LN[i]; f += FN[i]; if LN[i] != FN[i] { ok = false; if bad == 0 { bad = i as u32; } } }
                 let mut t = [0u8; 120]; let mut o = 0;
                 o = kv(&mut t, o, b"bad=", bad); o = kv(&mut t, o, b"bl=", LN[bad as usize]); o = kv(&mut t, o, b"bf=", FN[bad as usize]);
-                o = kv(&mut t, o, b"ok=", ok as u32); o = kv(&mut t, o, b"nl=", l); o = kv(&mut t, o, b"nf=", f); o = kv(&mut t, o, b"batch=", C.bforget);
+                o = kv(&mut t, o, b"ok=", ok as u32); o = kv(&mut t, o, b"nl=", l); o = kv(&mut t, o, b"nf=", f); o = kv(&mut t, o, b"batch=", C.bforget); o = kv(&mut t, o, b"refused=", refused);
                 let w = open(STAT_FILE.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o644);
                 if w >= 0 { write(w, t.as_ptr(), o); close(w); }
             }
@@ -563,7 +564,11 @@ unsafe fn daemon2(fd: i32) -> ! {
             HOLD = false; PEND[..16 + blen].copy_from_slice(&out[..16 + blen]); PEND_LEN = 16 + blen; PEND_UNIQ = uniq;
             continue;
         }
-        write(fd, out.as_ptr(), 16 + blen);
+        if write(fd, out.as_ptr(), 16 + blen) == -1 && get_errno() == 22 && (err > 0 || err <= -512) {
+            refused += 1;
+            p32(out, 0, 16); p32(out, 4, -5i32 as u32);
+            write(fd, out.as_ptr(), 16);
+        }
     }
 }
 
@@ -738,6 +743,7 @@ unsafe fn phase2() {
     if n > 0 { say(b"  "); say(&fb[..n as usize]); }
     verdict(b"fuse2_lookup_count_forget_balanced", n > 0 && kvget(&fb[..n as usize], b"ok=") == 1 && kvget(&fb[..n as usize], b"nl=") > 10);
     verdict(b"fuse2_batch_forget_used", n > 0 && kvget(&fb[..n as usize], b"batch=") >= 1);
+    verdict(b"fuse2_evil_bad_errno_refused", n > 0 && kvget(&fb[..n as usize], b"refused=") >= 2);
     kill_child(pid);
 }
 
