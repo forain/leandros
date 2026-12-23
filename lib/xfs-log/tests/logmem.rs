@@ -1,6 +1,7 @@
 //! Lane xfslogstream: the log path (log_force, ail_push, evict_clean) allocates no block that grows with the size of the
 //! checkpoint, the AIL or the cache. A counting allocator measures the largest single allocation and the peak of live
 //! bytes made inside each call, for a CIL of thousands of items, an AIL of thousands and a cache at its limit.
+//! And write-back of a long run of pages gets on when the allocator refuses every large block.
 //! Needs XFS_SAFE_IMG (first path); nothing is written to it. LOGMEM_PRINT=1 prints the numbers.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -17,6 +18,9 @@ struct Meter;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static BIG: AtomicUsize = AtomicUsize::new(0);
+/// While armed: requests above this many bytes fail.
+static REFUSE: AtomicUsize = AtomicUsize::new(usize::MAX);
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
 }
@@ -39,6 +43,9 @@ fn sub(n: usize) {
 
 unsafe impl GlobalAlloc for Meter {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if armed() && l.size() > REFUSE.load(SeqCst) {
+            return std::ptr::null_mut();
+        }
         add(l.size());
         System.alloc(l)
     }
@@ -47,6 +54,9 @@ unsafe impl GlobalAlloc for Meter {
         System.alloc_zeroed(l)
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        if armed() && n > REFUSE.load(SeqCst) {
+            return std::ptr::null_mut();
+        }
         add(n);
         sub(l.size());
         System.realloc(p, l, n)
@@ -100,6 +110,7 @@ fn log_path_allocations_are_bounded() {
         eprintln!("SKIP: XFS_SAFE_IMG not set");
         return;
     };
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let f = File::open(&path).unwrap();
     let sb = open_sb(&f);
     let mut xl = XLog::open(Quiet(SimDev::new(f)), sb).expect("open log");
@@ -138,5 +149,33 @@ fn log_path_allocations_are_bounded() {
     }
     if print {
         println!("LOGMEM largest over the log path: {lim}");
+    }
+}
+
+/// 2000 pages in one extent, and no block above 32 KiB to be had: the data still goes to the device, in pieces.
+#[test]
+fn writeback_gets_on_without_large_blocks() {
+    let Some(path) = std::env::var("XFS_SAFE_IMG").ok().map(|p| p.split(':').next().unwrap().to_string()) else {
+        eprintln!("SKIP: XFS_SAFE_IMG not set");
+        return;
+    };
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let f = File::open(&path).unwrap();
+    let sb = open_sb(&f);
+    let root = sb.rootino;
+    for refuse in [usize::MAX, 32768] {
+        let mut xl = XLog::open(Quiet(SimDev::new(f.try_clone().unwrap())), sb.clone()).expect("open log");
+        let mut io = xfs_log::ops_data::DataIo::new(&xl);
+        let ino = create_file(&mut xl, &CFG, root, b"wbmem", 0o644, &CR, None, NOW).unwrap();
+        let data: Vec<u8> = (0..2000 * io.bs).map(|i| (i / 7 % 251) as u8).collect();
+        assert_eq!(io.write(&mut xl, ino, 0, &data).unwrap(), data.len());
+        REFUSE.store(refuse, SeqCst);
+        let (r, big, _) = measure(|| io.fsync(&mut xl, ino, false));
+        REFUSE.store(usize::MAX, SeqCst);
+        r.unwrap();
+        assert!(big <= refuse);
+        // what the device holds, through a new cache
+        let mut fresh = xfs_log::ops_data::DataIo::new(&xl);
+        assert!(fresh.read(&xl, ino, 0, data.len()).unwrap() == data, "refuse {refuse}");
     }
 }
