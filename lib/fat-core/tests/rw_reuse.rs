@@ -334,8 +334,10 @@ impl Model {
 }
 
 /// The volume after a power cut: untouched files as they were, the others with a content they had, or part of the way from one to the
-/// next. `late`: exFAT stores the size of data that is still in the page cache; it reads as zeros.
-fn judge(img: &[u8], x: bool, s: &Safe, late: bool, ctx: &str) {
+/// next. `late`: exFAT stores the size of data that is still in the page cache; it reads as zeros. `up`: the cluster size when
+/// fsck.exfat was there: where a chain is longer than its file it makes the size that of the clusters ("more clusters are allocated"),
+/// and the end reads as zeros.
+fn judge(img: &[u8], x: bool, s: &Safe, late: bool, up: Option<usize>, ctx: &str) {
     let t = parse(img, x).unwrap_or_else(|e| panic!("{}: {}", ctx, e));
     no_foreign_data(&t, ctx);
     for (p, d) in &s.t {
@@ -353,7 +355,9 @@ fn judge(img: &[u8], x: bool, s: &Safe, late: bool, ctx: &str) {
         let was = |id: &u8| {
             let h = &s.hist[id];
             let (lo, hi) = (h.iter().map(Vec::len).min().unwrap(), h.iter().map(Vec::len).max().unwrap());
-            (lo..=hi).contains(&d.len()) && d.iter().enumerate().all(|(i, b)| h.iter().any(|v| v.get(i) == Some(b)) || (late && *b == 0 && i >= lo))
+            let grown = |v: &Vec<u8>| up.is_some_and(|cs| v.len() < d.len() && v.len().next_multiple_of(cs) == d.len());
+            ((lo..=hi).contains(&d.len()) || h.iter().any(grown))
+                && d.iter().enumerate().all(|(i, b)| h.iter().any(|v| v.get(i) == Some(b) || (*b == 0 && i >= v.len() && grown(v))) || (late && *b == 0 && i >= lo))
         };
         assert!(ids.iter().any(was), "{}: {} ({} bytes) has a content it never had", ctx, p, d.len());
     }
@@ -686,6 +690,7 @@ fn power_cuts_while_clusters_change_hands() {
             m.synced(&mut safe, n + 1);
             safe.pop();
             let late = x && v.cache.is_some();
+            let cs = v.fs.cluster_size() as usize;
             for at in (0..=n).step_by(every) {
                 for mode in 0..3 {
                     let c = cut(&base, &v.dev.0.borrow().log, at, ss, &mut r, mode, &whole);
@@ -698,7 +703,7 @@ fn power_cuts_while_clusters_change_hands() {
                         // only a move shows a file under two names
                         assert!(touched.iter().any(|t| a.starts_with(t.as_str())) && touched.iter().any(|t| b.starts_with(t.as_str())), "{}: {} and {}", ctx, a, b);
                     }
-                    judge(&c, x, safe, late, &ctx);
+                    judge(&c, x, safe, late, None, &ctx);
                     // the tools' verdict on some of them
                     if r.below(if tag == "fat32" { 10 } else { 40 }) == 0 && rep.twice.is_empty() {
                         if let Some(c) = repair(&c, x, &dir) {
@@ -707,7 +712,7 @@ fn power_cuts_while_clusters_change_hands() {
                             if let Err(e) = check_image(&c, x) {
                                 assert!(x && e.contains("lost clusters"), "{} repaired: {}", ctx, e);
                             }
-                            judge(&c, x, safe, late, &format!("{} repaired", ctx));
+                            judge(&c, x, safe, late, x.then_some(cs), &format!("{} repaired", ctx));
                         }
                     }
                 }
