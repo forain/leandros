@@ -259,37 +259,14 @@ impl IsochPipe {
         let interval = interval_field(speed, true, d.interval);
         let ival_us = 125u32 << interval.min(15);
         let chunk = (esit as usize).next_power_of_two().max(64);
-        let (dma32, cmd_ok) = {
-            let mut x = hc.lock();
-            let dma32 = x.dma32;
-            let s = x.slot_mut(slot).ok_or("slot vanished")?;
-            if s.gone { return Err("device gone"); }
-            if s.eps.get(dci).map_or(true, |e| e.is_some()) { return Err("endpoint already configured"); }
-            let ring = ProducerRing::new(dma32).ok_or("oom: isoch ring")?;
-            let bounce = DmaBuf::new(ntds * chunk, dma32).ok_or("oom: isoch buffers")?;
-            let ty = if dir_in { EP_TYPE_ISOCH_IN } else { EP_TYPE_ISOCH_OUT };
-            let mut ep = Endpoint::new(ring, ty, mps as u16, burst as u8, interval, esit.min(0xFFFF) as u16);
-            ep.esit = esit;
-            ep.bounce = Some(bounce);
-            ep.events = Vec::with_capacity(2 * ntds + 8);
-            s.eps[dci] = Some(ep);
-            (dma32, x.build_configure_input(slot, 0, 1 << dci))
-        };
-        let _ = dma32;
-        let fail = |why: &'static str| -> Result<IsochPipe, &'static str> {
-            if let Some(s) = hc.lock().slot_mut(slot) { s.eps[dci] = None; }
-            Err(why)
-        };
-        let Some(in_phys) = cmd_ok else { return fail("slot vanished") };
-        match run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, in_phys, 0, (slot as u32) << 24)) {
-            Ok((CC_SUCCESS, _)) => {}
-            Ok((cc, _)) => {
-                usb_log!("[USB-ISOCH] slot {} ep {:02x}: Configure Endpoint cc={}{}\n", slot, d.ep_addr, cc,
-                         if cc == CC_BANDWIDTH { " (not enough bandwidth)" } else { "" });
-                return fail("Configure Endpoint failed");
-            }
-            Err(_) => return fail("Configure Endpoint timed out"),
-        }
+        let dma32 = hc.lock().dma32;
+        let ring = ProducerRing::new(dma32).ok_or("oom: isoch ring")?;
+        let ty = if dir_in { EP_TYPE_ISOCH_IN } else { EP_TYPE_ISOCH_OUT };
+        let mut ep = Endpoint::new(ring, ty, mps as u16, burst as u8, interval, esit.min(0xFFFF) as u16)
+            .with_bufs(ntds, chunk, dma32).ok_or("oom: isoch buffers")?;
+        ep.esit = esit;
+        ep.events = Vec::with_capacity(2 * ntds + 8);
+        configure_eps(hc, slot, vec![(dci, ep)])?;
         if control(hc, slot, 0x01, 11, d.alt as u16, d.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS).is_err() {
             let _ = drop_endpoint(hc, slot, dci);
             return Err("SET_INTERFACE failed");
@@ -401,8 +378,9 @@ impl IsochPipe {
             }
             let idx = self.next_idx;
             let len = if self.dir_in { self.esit } else { self.next_out_len() };
-            let off = idx * self.chunk;
-            let ep = x.ep_mut(self.slot, self.dci).unwrap();
+            // `chunk` is the endpoint's own, and `len` fits in it.
+            let Some(ep) = x.ep_mut(self.slot, self.dci) else { self.state = State::Dead; return };
+            let Some((off, _)) = ep.buf_at(idx).filter(|b| b.1 == self.chunk) else { self.state = State::Dead; return };
             let Some(buf) = ep.bounce.as_ref() else { self.state = State::Dead; return };
             if self.dir_in {
                 buf.sync_range_for_device(off, self.chunk);
@@ -473,10 +451,9 @@ impl IsochPipe {
     fn harvest(&mut self, x: &mut Xhci) {
         let Some(ep) = x.ep_mut(self.slot, self.dci) else { self.state = State::Dead; return };
         if ep.events.is_empty() { return; }
-        let Endpoint { events, bounce, .. } = ep;
-        let Some(buf) = bounce.as_ref() else { self.state = State::Dead; return };
+        let Some(buf) = ep.bounce.as_ref() else { self.state = State::Dead; return };
         let (mut missed, mut underrun, mut errors, mut tds) = (0u64, 0u64, 0u64, 0u64);
-        for ev in events.iter() {
+        for ev in ep.events.iter() {
             if ev.cc == CC_RING_UNDERRUN || ev.cc == CC_RING_OVERRUN {
                 // The ring ran empty: every TD before this point is done, so
                 // one still pending lost its event (counted as skipped).
@@ -500,7 +477,7 @@ impl IsochPipe {
                     let got = (p.len as u32).saturating_sub(ev.residual) as usize;
                     self.done_bytes += if self.dir_in { got as u64 } else { p.len as u64 };
                     if self.dir_in && got > 0 {
-                        let off = p.idx as usize * self.chunk;
+                        let Some((off, _)) = ep.buf_at(p.idx as usize).filter(|b| b.1 == self.chunk) else { errors += 1; continue };
                         buf.sync_range_for_cpu(off, self.chunk);
                         let space = self.fifo.len() - (self.wr - self.rd) as usize;
                         let mask = self.fifo.len() - 1;
@@ -529,7 +506,7 @@ impl IsochPipe {
                 _ => errors += 1,
             }
         }
-        events.clear();
+        ep.events.clear();
         self.count(missed, underrun, errors, tds);
     }
 

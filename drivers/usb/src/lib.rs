@@ -38,6 +38,7 @@ pub mod uvc;
 #[cfg(feature = "uvc")]
 pub mod uvcenv;
 pub mod isocdesc;
+pub mod cfgdesc;
 pub mod class;
 
 pub use descriptor::*;
