@@ -288,14 +288,13 @@ extern "C" fn c_open(ctx: usize, id: u32, _pid: u32) -> i32 {
 extern "C" fn c_close(ctx: usize, id: u32) {
     let d = dev_of(ctx);
     if let Some(o) = open_of(d, id) {
-        let alts: Vec<u8> = {
+        let ifaces: Vec<u8> = {
             let mut st = o.st.lock();
             for u in st.pending.iter() { u.stop.store(-2, Ordering::Release); }
             st.completed.clear();
-            st.claimed.iter().filter(|c| c.1 != 0).map(|c| c.0).collect()
+            st.claimed.iter().map(|c| c.0).collect()
         };
-        // The next owner starts with setting 0. The claim lasts until that is done.
-        for i in alts { set_iface(d, &o, i, 0); }
+        for i in ifaces { release(d, &o, i); }
         d.opens.lock().retain(|x| x.id != id);
     }
     let me = DEVS.lock().iter().find(|x| core::ptr::eq(Arc::as_ptr(x), d)).cloned();
@@ -363,20 +362,11 @@ extern "C" fn c_ioctl(ctx: usize, id: u32, cmd: u32, arg: usize, _pid: u32) -> i
         }
         U_CLAIMINTERFACE => match user_u32(arg) { Ok(i) => claim(d, &o, i as u8), Err(e) => e },
         U_DISCONNECT_CLAIM => match rd::<8>(arg) { Ok(b) => claim(d, &o, g32(&b, 0) as u8), Err(e) => e },
-        U_RELEASEINTERFACE => match user_u32(arg) {
-            Ok(i) => {
-                let i = i as u8;
-                let Some(alt) = o.st.lock().claimed.iter().find(|c| c.0 == i).map(|c| c.1) else { return EINVAL };
-                if alt != 0 { set_iface(d, &o, i, 0); } // the next owner starts with setting 0
-                o.st.lock().claimed.retain(|c| c.0 != i);
-                0
-            }
-            Err(e) => e,
-        },
+        U_RELEASEINTERFACE => match user_u32(arg) { Ok(i) => release(d, &o, i as u8), Err(e) => e },
         U_SETINTERFACE => match rd::<8>(arg) {
             Ok(b) => {
                 let (i, a) = (g32(&b, 0) as u8, g32(&b, 4) as u8);
-                if !o.st.lock().claimed.iter().any(|c| c.0 == i) { return EINVAL; }
+                if claimed_alt(&o, i).is_none() { return EINVAL; }
                 if eps_of(&d.cfg, i, a).is_empty() && !alt_exists(&d.cfg, i, a) { return EINVAL; }
                 set_iface(d, &o, i, a)
             }
@@ -394,7 +384,10 @@ extern "C" fn c_ioctl(ctx: usize, id: u32, cmd: u32, arg: usize, _pid: u32) -> i
             Ok(e) => {
                 let ep = e as u8;
                 if !ep_claimed(d, &o, ep) { return EINVAL; }
-                match usb::ep_clear_halt(d.handle, ep) { Ok(()) => 0, Err(e) => e as i64 }
+                if !ep_lock(d, 0) { return ENODEV; }
+                let r = usb::ep_clear_halt(d.handle, ep);
+                ep_unlock(d, 0);
+                match r { Ok(()) => 0, Err(e) => e as i64 }
             }
             Err(e) => e,
         },
@@ -424,17 +417,40 @@ fn alt_exists(cfg: &[u8], iface: u8, alt: u8) -> bool {
     false
 }
 
-/// SET_INTERFACE: end the transfers on every endpoint of the interface, replace the endpoints of the old
-/// alternate setting with those of `alt`.
+/// The bit of `Dev::ep_busy` that no endpoint has (0x80 is none): changes of claims and alternate settings
+/// run one at a time.
+const SETTINGS: u8 = 0x80;
+
+/// SETINTERFACE of an interface that `o` claimed.
 fn set_iface(d: &Dev, o: &Open, iface: u8, alt: u8) -> i64 {
+    if !ep_lock(d, SETTINGS) { return ENODEV; }
+    // Another thread of the caller may have released it while this one waited.
+    let r = if claimed_alt(o, iface).is_none() { EINVAL } else { change_alt(d, o, iface, alt) };
+    ep_unlock(d, SETTINGS);
+    r
+}
+
+/// Give `iface` up. The next owner starts with setting 0, so the claim lasts until the device has it.
+fn release(d: &Dev, o: &Open, iface: u8) -> i64 {
+    let there = ep_lock(d, SETTINGS);
+    let had = claimed_alt(o, iface);
+    if there && had.is_some_and(|a| a != 0) { change_alt(d, o, iface, 0); }
+    o.st.lock().claimed.retain(|c| c.0 != iface);
+    if there { ep_unlock(d, SETTINGS); }
+    if had.is_some() { 0 } else { EINVAL }
+}
+
+fn claimed_alt(o: &Open, iface: u8) -> Option<u8> { o.st.lock().claimed.iter().find(|c| c.0 == iface).map(|c| c.1) }
+
+/// End the transfers on every endpoint of the interface and replace the endpoints of the old alternate setting
+/// with those of `alt`. `SETTINGS` is held.
+fn change_alt(d: &Dev, o: &Open, iface: u8, alt: u8) -> i64 {
     let mut eps: Vec<u8> = Vec::new();
     for a in 0..=255u8 {
         for (e, _) in eps_of(&d.cfg, iface, a) { if e & 0x0f != 0 && !eps.contains(&e) { eps.push(e); } }
     }
     eps.sort_unstable();
     let mask = eps.iter().fold(0u32, |m, &e| m | ep_bit(e));
-    // 0x80 is no endpoint of its own: its bit lets one SET_INTERFACE run at a time.
-    if !ep_lock(d, 0x80) { return ENODEV; }
     for p in d.opens.lock().iter() {
         for u in p.st.lock().pending.iter() {
             if u.kind != URB_CONTROL && mask & ep_bit(u.ep) != 0 {
@@ -445,21 +461,31 @@ fn set_iface(d: &Dev, o: &Open, iface: u8, alt: u8) -> i64 {
     d.ep_reset.store(mask, Ordering::Release);
     let n = eps.iter().take_while(|&&e| ep_lock(d, e)).count();
     d.ep_reset.store(0, Ordering::Release);
-    let r = if n < eps.len() { ENODEV } else {
-        match usb::ep_config(d.handle, iface, alt, true) {
+    // Endpoint 0 last: whoever holds it waits for no other endpoint.
+    let r = if n < eps.len() || !ep_lock(d, 0) { ENODEV } else {
+        let r = usb::ep_config(d.handle, iface, alt, true);
+        ep_unlock(d, 0);
+        match r {
+            // Before the endpoints are free again: a transfer goes by the setting it finds here (`ep_mps`).
             Ok(()) => { for c in o.st.lock().claimed.iter_mut() { if c.0 == iface { c.1 = alt; } } 0 }
             Err(e) => e as i64,
         }
     };
     for &e in &eps[..n] { ep_unlock(d, e); }
-    ep_unlock(d, 0x80);
     r
 }
 
 fn claim(d: &Dev, o: &Open, iface: u8) -> i64 {
     if !has_iface(&d.cfg, iface) { return ENOENT; }
+    if !ep_lock(d, SETTINGS) { return ENODEV; }
+    let r = claim_locked(d, o, iface);
+    ep_unlock(d, SETTINGS);
+    r
+}
+
+fn claim_locked(d: &Dev, o: &Open, iface: u8) -> i64 {
     for p in d.opens.lock().iter() {
-        if p.st.lock().claimed.iter().any(|c| c.0 == iface) { return if p.id == o.id { 0 } else { EBUSY }; }
+        if claimed_alt(p, iface).is_some() { return if p.id == o.id { 0 } else { EBUSY }; }
     }
     if let Err(e) = usb::ep_config(d.handle, iface, 0, false) { return e as i64; }
     o.st.lock().claimed.push((iface, 0));
@@ -504,20 +530,24 @@ fn ioctl_bulk(d: &Dev, o: &Open, arg: usize) -> i64 {
     }
 }
 
-/// Max packet size of endpoint `ep` from the configuration descriptor (64 when unknown): the largest one
-/// of all alternate settings, so that a buffer of this size takes a packet in any of them.
-fn ep_mps(cfg: &[u8], ep: u8) -> usize {
-    let mut best = 0usize;
-    let mut i = 0usize;
-    while i + 2 <= cfg.len() {
-        let len = cfg[i] as usize;
-        if len < 2 || i + len > cfg.len() { break; }
-        if cfg[i + 1] == 5 && len >= 7 && cfg[i + 2] == ep {
-            best = best.max((g16(cfg, i + 4) & 0x7ff) as usize);
+/// Max packet size of endpoint `ep` in the setting the device has now (the caller holds `ep`, so that stays):
+/// the one its interface was claimed with, else setting 0. 64 when unknown.
+fn ep_mps(d: &Dev, ep: u8) -> usize {
+    let claims: Vec<(u8, u8)> = d.opens.lock().iter().flat_map(|o| o.st.lock().claimed.clone()).collect();
+    let alt = |iface: u8| claims.iter().find(|c| c.0 == iface).map_or(0, |c| c.1);
+    let (mut i, mut inside) = (0usize, false);
+    while i + 2 <= d.cfg.len() {
+        let len = d.cfg[i] as usize;
+        if len < 2 || i + len > d.cfg.len() { break; }
+        let b = &d.cfg[i..i + len];
+        match b[1] {
+            0x04 if len >= 9 => inside = b[3] == alt(b[2]),
+            0x05 if inside && len >= 7 && b[2] == ep => match (g16(b, 4) & 0x7ff) as usize { 0 => {} n => return n },
+            _ => {}
         }
         i += len;
     }
-    if best == 0 { 64 } else { best }
+    64
 }
 
 fn xfer_stop(d: &Dev, ep: u8, stop: Option<&AtomicI32>) -> Option<i32> {
@@ -547,7 +577,7 @@ fn run_xfer(d: &Dev, ep: u8, buf: &mut [u8], total_ms: u32, stop: Option<&Atomic
             if k < n || done >= len { return Ok(done); }
         }
     }
-    let mps = ep_mps(&d.cfg, ep);
+    let mps = ep_mps(d, ep);
     let mut waited = 0u64; // ms spent waiting without data
     let mut nap = 2u64;
     loop {
