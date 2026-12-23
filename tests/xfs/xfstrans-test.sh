@@ -43,8 +43,7 @@ linux_replay() { # IMG: mount (replays), umount; refuses anything that is not a 
   m="$(mktemp -d "$W/mnt.XXXXXX")"
   sudo mount -o loop,nouuid,noatime,nodiratime "$img" "$m" 2>"$W/mnterr.$(basename "$img").txt" || { rmdir "$m"; return 1; }
   xfs_note_mount "$m" "$(basename "$img")"
-  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
-  mountpoint -q "$m" && xfs_die "could not unmount $m"
+  xfs_umount "$m"
   rmdir "$m"; rm -f "$W/mnterr.$(basename "$img").txt"
 }
 export -f linux_replay xfs_guard_image xfs_die
@@ -69,7 +68,7 @@ runcase() { # seed base vt k ev mode tag
   ours="$("$T/xfstrans" state "$img" "$man" replay 2>&1 | tail -1)"
   rm -f "$lx"; cp --sparse=always "$img" "$lx"
   if ! linux_replay "$lx"; then echo "FAIL seed=$s $tag $vt k=$k/$ev mode=$mode linux-refused ours: $ours" >> "$OUT"; return; fi
-  rep="$(xfs_repair -n "$lx" 2>&1)"; rrc=$?
+  rep="$(xfs_repair_n "$lx" 2>&1)"; rrc=$?
   lin="$("$T/xfstrans" state "$lx" "$man" 2>&1 | tail -1)"
   cmp="$("$T/xlog" cmp "$img" "$lx" 2>&1 | tail -1)"
   st=PASS
@@ -94,7 +93,7 @@ cleanone() {
   # Linux must mount it without replaying: see xfs_was_clean_mount
   linux_replay "$f" || st=FAIL-mount
   xfs_was_clean_mount "$(basename "$f")" || st=FAIL-notclean-mount
-  xfs_repair -n "$f" >/dev/null 2>&1 || st=FAIL-repair
+  xfs_repair_n "$f" >/dev/null 2>&1 || st=FAIL-repair
   echo "$st clean seed=$s" >> "$OUT"
   [ $st = PASS ] && rm -f "$f"
 }

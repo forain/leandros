@@ -40,8 +40,7 @@ linux_mount() { # IMG MODE(ro|rw) CMD...: mount the image file, run CMD with the
   sudo mount -o "loop,$mode,nouuid,noatime,nodiratime" "$img" "$m" 2>"$W/mnterr.txt" || { cat "$W/mnterr.txt"; rmdir "$m"; return 1; }
   xfs_note_mount "$m" "$(basename "$img")"
   "$@" "$m"; rc=$?
-  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
-  mountpoint -q "$m" && xfs_die "could not unmount $m"
+  xfs_umount "$m"
   rmdir "$m"; return $rc
 }
 listing() { sudo find "$1" -printf '/%P %i %y %n\n' 2>/dev/null | sed 's/ f / 1 /; s/ d / 2 /; s/ l / 7 /' | LC_ALL=C sort > "$out.find"
@@ -75,7 +74,7 @@ for sk in "$W"/soak-x[gq]/*.img; do
   linux_mount "$sk" rw true || { echo "FAIL mount $sk"; nb=$((nb + 1)); continue; }
   [ $((seed % 3)) = 0 ] || no_warning "$sk" || { echo "FAIL Linux complains about $(basename "$sk")"; nb=$((nb + 1)); }
   case "$sk" in */full-*) continue;; esac
-  xfs_repair -n "$sk" >/dev/null 2>&1 || { echo "FAIL xfs_repair -n $sk"; nb=$((nb + 1)); }
+  xfs_repair_n "$sk" >/dev/null 2>&1 || { echo "FAIL xfs_repair -n $sk"; nb=$((nb + 1)); }
 done
 [ $ns = 72 ] && [ $nb = 0 ] && echo "PASS $ns images: mounted, clean" || { echo "FAIL $nb of $ns"; fail=1; }
 
@@ -91,7 +90,7 @@ echo "xattrs Linux reads: $(wc -l < "$out.xattr") ($(awk '{print $2":"$3}' "$out
 grep -q "user.user.k" "$out.xattr" || { echo "FAIL: no user.k attribute (user.user.k as Linux names it) on the full image"; fail=1; }
 awk '$2=="user.user.k"&&$3!=3000{bad=1} END{exit bad}' "$out.xattr" || { echo "FAIL: attribute size differs"; fail=1; }
 cat "$out.sizes"
-if rep="$(xfs_repair -n "$out" 2>&1)"; then echo "PASS xfs_repair -n clean"; else echo "FAIL xfs_repair -n:"; echo "$rep" | tail -8; fail=1; fi
+if rep="$(xfs_repair_n "$out" 2>&1)"; then echo "PASS xfs_repair -n clean"; else echo "FAIL xfs_repair -n:"; echo "$rep" | tail -8; fail=1; fi
 agcmp=0
 while read -r _ ag _ fr _ fl _ bt _; do
   d="$(xfs_db -r -c "agf $ag" -c 'p freeblks flcount btreeblks' "$out" | awk '{printf "%s ", $3}')"
@@ -105,11 +104,11 @@ sbf="$(xfs_db -r -c 'sb 0' -c 'p fdblocks' "$out" | awk '{print $3}')"; ours="$(
 # (the disk is full for Linux too: removing the filler must give the space back, and new files must fit)
 rw() { sudo rm "$1/work/a/filler" && sudo touch "$1/work/linux-new" && sudo dd if=/dev/zero of="$1/work/linux-big" bs=1M count=64 status=none && sudo rm "$1/work/linux-new" && sync -f "$1" 2>/dev/null; true; }
 linux_mount "$out" rw rw && echo "PASS linux writes on our full image" || { echo "FAIL linux rw mount of our full image"; fail=1; }
-xfs_repair -n "$out" >/dev/null 2>&1 && echo "PASS xfs_repair -n clean after Linux wrote" || { echo "FAIL repair after Linux wrote"; fail=1; }
+xfs_repair_n "$out" >/dev/null 2>&1 && echo "PASS xfs_repair -n clean after Linux wrote" || { echo "FAIL repair after Linux wrote"; fail=1; }
 
 # the same on 64 small AGs: every one is filled to its floor by our allocator
 out2="$W/out2.img"
-"$T/xfsspace" fill "$sq" "$out2" >"$W/fill2.txt" && linux_mount "$out2" rw true && no_warning "$out2" && xfs_repair -n "$out2" >/dev/null 2>&1 && echo "PASS 64 small AGs: full, Linux has room for its reserves, clean" || { echo "FAIL: 64 small AGs, full"; tail -2 "$W/fill2.txt"; fail=1; }
+"$T/xfsspace" fill "$sq" "$out2" >"$W/fill2.txt" && linux_mount "$out2" rw true && no_warning "$out2" && xfs_repair_n "$out2" >/dev/null 2>&1 && echo "PASS 64 small AGs: full, Linux has room for its reserves, clean" || { echo "FAIL: 64 small AGs, full"; tail -2 "$W/fill2.txt"; fail=1; }
 
 echo "== floor against Linux statfs (fresh image)"
 fresh="$W/fresh.img"; cp --sparse=always "$base" "$fresh"
@@ -144,7 +143,7 @@ for k in xg xq; do
   l="$W/lfull-$k.img"; [ $k = xg ] && cp --sparse=always "$base" "$l" || cp --sparse=always "$sq" "$l"
   linux_mount "$l" rw lfill || { echo "FAIL: Linux fill $k"; fail=1; }
   if "$T/xfsspace" linuxfull "$l" "$l.out"; then
-    linux_mount "$l.out" rw true && no_warning "$l.out" && xfs_repair -n "$l.out" >/dev/null 2>&1 && echo "PASS $k: emptied on the full disk, Linux finds it clean" || { echo "FAIL $k: Linux rejects the result"; fail=1; }
+    linux_mount "$l.out" rw true && no_warning "$l.out" && xfs_repair_n "$l.out" >/dev/null 2>&1 && echo "PASS $k: emptied on the full disk, Linux finds it clean" || { echo "FAIL $k: Linux rejects the result"; fail=1; }
   else echo "FAIL $k: work on the disk Linux filled"; fail=1; fi
 done
 if [ "${KEEP:-0}" != 1 ]; then rm -rf "$W"; fi

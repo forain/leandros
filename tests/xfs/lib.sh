@@ -31,7 +31,7 @@ xfs_check_version() {
 # writer difference). Mount and unmount once so the base image is in the state Linux leaves.
 # Only a plain file under WORKDIR is ever mounted.
 xfs_normalize_img() {
-  local img="$1" w="$2" q m i
+  local img="$1" w="$2" q m
   xfs_guard_image "$img"
   case "$(readlink -f "$img")" in "$w"/*) ;; *) xfs_die "not under $w: $img";; esac
   q="$(xfs_db -r -c 'sb 0' -c 'p uquotino' "$img" | awk '{print $3}')"
@@ -39,8 +39,7 @@ xfs_normalize_img() {
   [ -z "$(losetup -j "$img" 2>/dev/null)" ] || xfs_die "stale loop device on $img"
   m="$(mktemp -d "$w/nmnt.XXXXXX")"
   sudo mount -o loop,nouuid,noatime "$img" "$m" || { rmdir "$m"; xfs_die "normalize mount failed"; }
-  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
-  mountpoint -q "$m" && xfs_die "could not unmount $m"
+  xfs_umount "$m"
   rmdir "$m"
 }
 
@@ -58,3 +57,44 @@ xfs_was_clean_mount() { # NAME
   case "$l" in *"Starting recovery"*) return 1;; *"Ending clean mount"*) return 0;; *) return 1;; esac
 }
 export -f xfs_note_mount xfs_was_clean_mount
+
+# xfs_umount MNT: unmount a loop-mounted image and wait until its loop device is gone. umount(8) can return while another
+# mount namespace (a service that copied the mounts a moment ago) still holds the file system: it then writes to the image
+# until that holder is gone, under the feet of whatever reads the image next. What the kernel said about the device is kept
+# in IMAGE.kmsg until `xfs_repair_n` finds the image clean.
+xfs_umount() {
+  local m="$1" dev img i
+  dev="$(findmnt -n -o SOURCE "$m")"; img="$(losetup -n -O BACK-FILE "$dev" 2>/dev/null)"
+  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
+  mountpoint -q "$m" && xfs_die "could not unmount $m"
+  [ -n "$img" ] && [ -f "$img" ] || return 0
+  for ((i = 0; i < 300; i++)); do [ -z "$(losetup -j "$img" 2>/dev/null)" ] && break; sleep 0.1; done
+  sudo dmesg | grep -F "($(basename "$dev"))" | awk '/: Mounting /{b=""} {b=b $0 "\n"} END{printf "%s", b}' > "$img.kmsg"
+  [ "$i" -lt 300 ] || xfs_die "$dev still holds $img 30 s after the unmount (see $img.kmsg)"
+  [ "$i" = 0 ] || echo "note: $dev was released $((i / 10)).$((i % 10)) s after the unmount of $img" >&2
+}
+
+# xfs_repair_n IMG: `xfs_repair -n IMG` (its output, its status). When it finds something, IMG.evidence.txt tells a damaged
+# image from one that somebody still wrote to: the loop devices and mounts of that moment, the kernel's messages, and a second
+# run over the same file. The status stays that of the first run.
+xfs_repair_n() {
+  local img="$1" out rc h1 h2 rc2
+  out="$(xfs_repair -n "$img" 2>&1)"; rc=$?
+  printf '%s\n' "$out"
+  if [ "$rc" = 0 ]; then rm -f "$img.kmsg"; return 0; fi
+  # (a few are enough: the runs with a writer broken on purpose fail by the dozen)
+  [ "$(find "$(dirname "$img")" -maxdepth 1 -name '*.evidence.txt' | wc -l)" -lt 5 ] || return "$rc"
+  {
+    echo "== first run, status $rc"; printf '%s\n' "$out"
+    echo "== loop devices"; losetup -l 2>&1
+    echo "== mounts"; findmnt -t xfs 2>&1
+    echo "== kernel"; cat "$img.kmsg" 2>/dev/null
+    h1="$(sha256sum < "$img")"; sleep 2
+    echo "== second run"; xfs_repair -n "$img" 2>&1; rc2=$?
+    h2="$(sha256sum < "$img")"
+    echo "status $rc2"
+    [ "$h1" = "$h2" ] && echo "the image did not change meanwhile" || echo "THE IMAGE CHANGED: something still writes to it"
+  } > "$img.evidence.txt"
+  return "$rc"
+}
+export -f xfs_umount xfs_repair_n xfs_die
