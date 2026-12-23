@@ -7395,6 +7395,14 @@ fn tmpfs_root_of(path: &[u8]) -> Option<&'static [u8]> {
     TMPFS_ROOTS.iter().copied().find(|&r| under(r))
 }
 
+/// Did a memfs instance take the place of the built-in root `root` at boot (`tmpfs.builtin=`)? The mount tables then show the
+/// instance only.
+fn tmpfs_root_replaced(root: &[u8]) -> bool {
+    TMPFS_REPLACED.load(atomic::Ordering::Relaxed) && alias::covered(root)
+}
+static TMPFS_REPLACED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+pub fn set_tmpfs_replaced() { TMPFS_REPLACED.store(true, atomic::Ordering::Relaxed); }
+
 /// Return true if `path` lives under any tmpfs mount root (root or descendant).
 fn is_tmp_path(path: &[u8]) -> bool {
     tmpfs_root_of(path).is_some() && !(TMP_NESTED_MOUNTS.load(atomic::Ordering::Relaxed) != 0 && mounted_inside_tmpfs(path))
@@ -8205,7 +8213,7 @@ fn write_mtab_lines(w: &mut Text) {
     // registered mount, but they are mounts all the same (statfs answers
     // TMPFS_MAGIC for them). Without these lines `df /tmp` matched "/" and
     // reported the root f2fs volume.
-    for root in TMPFS_ROOTS.iter() {
+    for root in TMPFS_ROOTS.iter().filter(|r| !tmpfs_root_replaced(r)) {
         w.extend_from_slice(b"tmpfs ");
         w.extend_from_slice(root);
         w.extend_from_slice(b" tmpfs ");
@@ -8342,7 +8350,7 @@ fn write_mountinfo_lines(w: &mut Text) {
     }
     // tmpfs roots — see write_mtab_lines. Each gets its own minor so `df`
     // (which de-duplicates mounts by device number) lists all of them.
-    for (ri, root) in TMPFS_ROOTS.iter().enumerate() {
+    for (ri, root) in TMPFS_ROOTS.iter().enumerate().filter(|(_, r)| !tmpfs_root_replaced(r)) {
         text_u32(w, reg().by_prefix(root).map_or(mount_id, |r| r.mnt_id));
         w.extend_from_slice(b" ");
         text_u32(w, root_id);
@@ -9023,12 +9031,11 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
     let mut have_root = false;
     for m in mounts().filter(|m| !mnt::is_sb_path(m.prefix.as_bytes())) {
         if m.prefix == "/" { have_root = true; }
-        let mut fl = mnt::MNT_RELATIME;
         let fl = mnt::MNT_RELATIME | mount_flags(&m);
         add(m.prefix.as_bytes(), m.prefix.as_bytes(), m.fstype, m.device.as_bytes(), fl)?;
     }
     if !have_root { add(b"/", b"/", "rootfs", b"rootfs", mnt::MNT_RELATIME)?; } // the shortest one, so first after the sort
-    for r in TMPFS_ROOTS.iter() { add(r, r, "tmpfs", b"tmpfs", mnt::MNT_RELATIME)?; }
+    for r in TMPFS_ROOTS.iter().filter(|r| !tmpfs_root_replaced(r)) { add(r, r, "tmpfs", b"tmpfs", mnt::MNT_RELATIME)?; }
     for (p, fs) in [(&b"/proc"[..], "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts")] {
         if p == b"/dev" { continue; }
         add(p, p, fs, fs.as_bytes(), mnt::MNT_RELATIME)?;

@@ -66,6 +66,8 @@ A filesystem can be a loadable module (`XFS_FS`, `FUSE_FS`, `OVERLAY_FS` are `tr
 | `fscore.pcache=` | `1` | `0` off, `1` on, `verify` compare every hit with a fresh walk |
 | `procfs.synth=` | `1` | `0` or `off` restores the legacy `/proc` intercepts |
 | `tmpfs.memfs=` | `1` | `0` restores the old tmpfs in the VFS |
+| `memfd.memfs=` | `0` | `1`: `memfd_create` on memfs |
+| `tmpfs.builtin=` | none | `all`, or a list of `tmp`, `shm`, `run`: the trees that exist from boot are memfs instances too |
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on an anonymous-file memfs instance (seals, exe pin); off because it measured slower than the VMO pool |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, recover, `8` | force read-only; `norecovery` or `refuse` for a dirty log; block cache size (1 to 256 MiB) |
 | `xfs.direct=` | `1` | `0` takes xfs open/stat/close through the message path again (default: the VFS calls `Serve` directly, like f2fs and memfs) |

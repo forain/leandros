@@ -111,6 +111,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         if r != 0 { panic!("devtmpfs: mounting /dev on memfs failed (rc={}); refusing to boot with a degraded /dev", r); }
         serial_print_str("[INIT] devtmpfs on memfs\n");
     }
+    // tmpfs.builtin=: /tmp, /dev/shm and /run on memfs instances (docs/design/fscore-memfs.md).
+    if crate::syscall::mount_builtin_tmpfs() != 0 { serial_print_str("[INIT] built-in tmpfs trees on memfs\n"); }
     #[cfg(feature = "drv-fuse-fs")]
     if let Some(p) = fuse_server::init(0) {
         serial_print_str("[INIT] fuse server port: ");

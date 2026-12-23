@@ -27,6 +27,9 @@ pub trait FastFs: Sync {
     fn ino_of(&self, _port: u32, _file_id: u64) -> Option<u64> { None }
     /// Fill `dst` from inode `ino` for a page fault (mapping holds a pin, no descriptor).
     fn fault_page(&self, _port: u32, _ino: u64, _dst: *mut u8, _len: usize, _pos: u64) -> isize { EBADF }
+    /// [`fault_page`](Self::fault_page) that only puts the pages into the page cache: a shared mapping maps those frames and has
+    /// no use for a copy. The valid bytes; None: not supported or not possible now, the caller reads with `fault_page`.
+    fn fault_fill(&self, _port: u32, _ino: u64, _len: usize, _pos: u64) -> Option<isize> { None }
     /// Read through an open-file slot a demand-paged exec image keeps (the per-open fallback).
     fn exec_read(&self, _port: u32, _file_id: u64, _dst: *mut u8, _len: usize, _pos: u64) -> isize { EBADF }
     /// May executables / mappings be demand-paged from this filesystem at all.
@@ -60,9 +63,10 @@ pub trait FastFs: Sync {
     fn page_mkwrite_sleep(&self, _port: u32, _ino: u64, _pgoff: u64) -> isize { 0 }
     /// Memory-backed (no write-back): a write fault may map the fault-around neighbours writable at once.
     fn wfault_around(&self, _port: u32) -> bool { false }
-    /// A fault-around neighbour may be mapped writable without a store: only when its page is already
-    /// charged (never charge a page nobody wrote: SEEK_DATA / st_blocks / statfs must not see it).
-    fn page_wnear(&self, _port: u32, _ino: u64, _pgoff: u64) -> bool { false }
+    /// Which of the `n` (at most 64) fault-around neighbours from page `pgoff` on may be mapped writable without a store of
+    /// their own (bit 0: `pgoff`): pages that are already charged. A page of a file with a name is never charged here, SEEK_DATA,
+    /// st_blocks and statfs would show a page nobody wrote.
+    fn pages_wnear(&self, _port: u32, _ino: u64, _pgoff: u64, _n: usize) -> u64 { 0 }
     /// memfd seals of the file behind open-file slot `file_id` (None: not a seal-capable file => EINVAL).
     fn seals(&self, _port: u32, _file_id: u64) -> Option<u32> { None }
     /// `F_ADD_SEALS`: 0 or a negative errno (EINVAL: not seal-capable / unknown bit, EPERM: sealed with F_SEAL_SEAL,
