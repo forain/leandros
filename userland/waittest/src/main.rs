@@ -91,6 +91,8 @@ extern "C" {
     pub fn sched_setaffinity(pid: pid_t, size: size_t, mask: *const c_void) -> c_int;
     pub fn sched_getaffinity(pid: pid_t, size: size_t, mask: *mut c_void) -> c_int;
 
+    fn syscall(nr: c_long, ...) -> c_long;
+    fn pthread_create(t: *mut usize, attr: *const c_void, f: extern "C" fn(*mut c_void) -> *mut c_void, arg: *mut c_void) -> c_int;
     pub fn nanosleep(rqtp: *const timespec, rmtp: *mut timespec) -> c_int;
 }
 
@@ -101,7 +103,7 @@ extern "C" {
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let mut failures = 0;
-    let mut failed_cases: [bool; 10] = [false; 10];
+    let mut failed_cases: [bool; 11] = [false; 11];
 
     if !test_wnohang_poll_until_exit() { failures += 1; failed_cases[0] = true; }
     if !test_blocking_wait_for_exit() { failures += 1; failed_cases[1] = true; }
@@ -113,13 +115,14 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_segfault_reports_sigsegv() { failures += 1; failed_cases[7] = true; }
     if !test_bad_opcode_reports_sigill() { failures += 1; failed_cases[8] = true; }
     if !test_musl_waitid_getcpu() { failures += 1; failed_cases[9] = true; }
+    if !test_waitid_without_wexited() { failures += 1; failed_cases[10] = true; }
 
     puts(b"--- waittest done ---\n\0".as_ptr());
 
     if failures == 0 {
         puts(b"WAITTEST: PASS\0".as_ptr());
     } else {
-        let labels: [u8; 10] = [b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j'];
+        let labels: [u8; 11] = [b'a', b'b', b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', b'k'];
         for (i, &failed) in failed_cases.iter().enumerate() {
             if failed {
                 let prefix = b"WAITTEST: FAIL ";
@@ -413,4 +416,60 @@ unsafe fn test_musl_waitid_getcpu() -> bool {
     let ok = cpu >= 0 && ga == 0 && all != 0 && pid > 0 && r == 0
         && signo == 17 && code == 1 && spid == pid && status == 7;
     report(b"relibc_waitid_getcpu\0", ok)
+}
+
+const WSTOPPED: c_int = 2;
+const WEXITED: c_int = 4;
+const WNOWAIT: c_int = 0x0100_0000;
+#[cfg(target_arch = "x86_64")] const SYS_EXIT: c_long = 60;
+#[cfg(target_arch = "aarch64")] const SYS_EXIT: c_long = 93;
+
+extern "C" fn last_thread(_: *mut c_void) -> *mut c_void {
+    sleep_ms(600);
+    unsafe { _exit(3) }
+}
+
+/// waitid(P_PID, pid, options): 0 or the errno.
+unsafe fn waitid_err(pid: pid_t, options: c_int) -> c_int {
+    let mut si = [0u8; 128];
+    if waitid(1, pid as u32, si.as_mut_ptr(), options) == 0 { 0 } else { *__errno_location() }
+}
+
+// A wait for stopped children only: a child that has exited does not count, from the moment it can be waited for (ECHILD, with
+// and without WNOHANG), and stays there for a wait with WEXITED. A child that runs counts, also when only its first thread ended.
+unsafe fn test_waitid_without_wexited() -> bool {
+    let mut exited = true;
+    for round in 0..200 {
+        let pid = fork();
+        if pid == 0 { _exit(5); }
+        if waitid_err(pid, WEXITED | WNOWAIT) != 0 { exited = false; }
+        // At once, and in some rounds after the kernel has freed the task.
+        if round % 50 == 49 { sleep_ms(50); }
+        if waitid_err(pid, WSTOPPED | WNOHANG) != ECHILD { exited = false; }
+        if waitid_err(pid, WSTOPPED) != ECHILD { exited = false; }
+        let mut st = 0;
+        if waitpid(pid, &mut st, 0) != pid || !wifexited(st) || wexitstatus(st) != 5 { exited = false; }
+    }
+    // Exits while the parent waits for a stop.
+    let pid = fork();
+    if pid == 0 { sleep_ms(200); _exit(6); }
+    let running = waitid_err(pid, WSTOPPED | WNOHANG) == 0;
+    let ends = waitid_err(pid, WSTOPPED) == ECHILD;
+    let mut st = 0;
+    let left = waitpid(pid, &mut st, 0) == pid && wexitstatus(st) == 6;
+
+    let pid = fork();
+    if pid == 0 {
+        let mut t = 0usize;
+        if pthread_create(&mut t, core::ptr::null(), last_thread, core::ptr::null_mut()) != 0 { _exit(9); }
+        syscall(SYS_EXIT, 0 as c_long);
+    }
+    sleep_ms(200);
+    let threads = waitid_err(pid, WSTOPPED | WNOHANG) == 0;
+    let after = waitid_err(pid, WSTOPPED) == ECHILD;
+    let reaped = waitpid(pid, &mut st, 0) == pid && wexitstatus(st) == 3;
+    let a = report(b"waitid_stopped_only_exited_child_echild\0", exited);
+    let b = report(b"waitid_stopped_only_child_exits_meanwhile\0", running && ends && left);
+    let c = report(b"waitid_stopped_only_leader_gone_still_child\0", threads && after && reaped);
+    a && b && c
 }
