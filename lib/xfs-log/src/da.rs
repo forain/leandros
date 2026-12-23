@@ -1,5 +1,5 @@
-//! The da btree in core: the hash tree above the leaves of a node-form directory (and, later, of a node-form
-//! attribute fork), and the block store the edits work on.
+//! The da btree in core: the hash tree above the leaves of a node-form directory (`dirnode.rs`) and of a node-form
+//! attribute fork (`attrnode.rs`), and the block store the edits work on.
 //!
 //! Written from the book ("Variable Length Record B+trees", "Directory Structure"); no Linux/xfsprogs source.
 //!
@@ -596,7 +596,11 @@ impl<T: DaLeaf> Da<T> {
         self.collapse(xl, bl)
     }
 
-    fn collapse<S: Src>(&self, xl: &S, bl: &mut Blocks) -> Result<()> {
+    /// A root node with one child takes the child's contents.
+    pub fn collapse<S: Src>(&self, xl: &S, bl: &mut Blocks) -> Result<()> {
+        if self.brk == 10 {
+            return Ok(());
+        }
         for _ in 0..=MAX_LEVEL {
             let c = {
                 let r = bl.peek(xl, self.root)?;

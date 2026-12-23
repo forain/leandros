@@ -45,17 +45,17 @@ impl XfsFs {
 /// may not see.
 const LIST_MAX: usize = 1 << 20;
 
-/// The attributes of `ip` with their values, when they have to come from the log writer (None: read the volume). On a read-write mount an attribute fork outside the inode is read as the log sees it, with the
-/// inode, under the transaction mutex: its home blocks are stale until the log pushes them, and a stale ACL or file
-/// capability would keep granting what a chmod or chown just took away.
-fn attrs(m: &XMount, ip: &Inode) -> R<Option<Vec<xfs_core::read::AttrEnt>>> {
+/// `f` on the log writer's view of the attributes of `ip`, when they have to come from there (None: read the volume). On a read-write
+/// mount an attribute fork outside the inode is read under the transaction mutex: its home blocks are stale until the log pushes
+/// them, and a stale ACL or file capability would keep granting what a chmod or chown just took away.
+fn attrs<T>(m: &XMount, ip: &Inode, f: impl FnOnce(&XLog<rw::KDev>) -> core::result::Result<T, LogError>) -> R<Option<T>> {
     if let Some(rw) = &m.rw {
         if ip.d.has_attr_fork() && ip.d.aformat != xfs_core::inode::FMT_LOCAL {
             return rw.locked(true, |g| {
                 let Some(xl) = g.as_ref() else { return Err(fscore::EIO) };
-                match xfs_log::attr::attr_list(xl, ip.ino) {
-                    Ok(v) => Ok(Some(v.into_iter().map(|a| xfs_core::read::AttrEnt { name: a.name, value: a.value, flags: a.flags }).collect())),
-                    // a form the writer does not know (da-node, btree fork): it refuses to change it, so the home blocks are current
+                match f(xl) {
+                    Ok(v) => Ok(Some(v)),
+                    // a form the writer does not know (btree fork): it refuses to change it, so the home blocks are current
                     Err(LogError::Unsupported(_)) => Ok(None),
                     Err(e) => Err(Errno(xfs_log::ops_ns::errno(&e))),
                 }
@@ -339,8 +339,8 @@ impl fscore::InodeOps for XfsFs {
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         if ip.d.forkoff == 0 { return Err(fscore::ENODATA); }
         let Some((flags, name)) = disk_name(ns, name) else { return Err(fscore::ENODATA) };
-        let v = match attrs(&m, &ip)? {
-            Some(l) => l.into_iter().find(|a| a.flags & (ATTR_ROOT | ATTR_SECURE | ATTR_BAD) == flags && a.name == name).map(|a| a.value),
+        let v = match attrs(&m, &ip, |xl| xfs_log::attr::attr_get(xl, ip.ino, flags, name))? {
+            Some(v) => v,
             None => m.fs.attr_get(&ip, flags, name).map_err(ferr)?,
         };
         let v = v.ok_or(fscore::ENODATA)?;
@@ -351,8 +351,14 @@ impl fscore::InodeOps for XfsFs {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         if ip.d.forkoff == 0 { return Ok(()); }
-        let r = match attrs(&m, &ip)? {
-            Some(l) => l.iter().try_for_each(|a| list_name(out, a.flags, &a.name)),
+        let mut names = Vec::new();
+        let full = attrs(&m, &ip, |xl| {
+            let mut r = Ok(());
+            xfs_log::attr::attr_names(xl, ip.ino, &mut |fl, n| { if r.is_ok() { r = list_name(&mut names, fl, n); } Ok(()) })?;
+            Ok(r)
+        })?;
+        let r = match full {
+            Some(r) => { out.append(&mut names); r }
             None => m.fs.attr_names(&ip, |name, flags| list_name(out, flags, name)),
         };
         r.map_err(|e| if matches!(e, Error::Unsupported(_)) { fscore::errno::E2BIG } else { ferr(e) })

@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use xfs_core::sb::Superblock;
+use xfs_core::util::be64;
 use xfs_log::*;
 
 mod common;
@@ -98,29 +99,107 @@ fn mode_errors() {
     assert!(matches!(attr_set(&mut xl, ino, 0x80, b"v", b"", SetMode::Any, NOW), Err(LogError::Invalid(_))));
 }
 
-/// A leaf that would need the da-node form is refused and nothing changes (inode bytes, attributes).
+/// More attributes than one block holds: the node form grows, is listed, shrinks and goes away again. (Blocks below 4 KiB: refused, and
+/// nothing changes.)
 #[test]
-fn node_form_is_refused_before_anything_changes() {
-    let Some((mut xl, f, _)) = setup() else { return };
+fn node_form_grows_and_goes() {
+    let Some((mut xl, f, bs)) = setup() else { return };
     let ino = f[2];
-    let mut n = 0;
-    let err = loop {
-        let before = xl.inode_view(ino).unwrap();
-        match attr_set(&mut xl, ino, NS_USER, format!("name_{:05}", n).as_bytes(), &val(40, n as u8), SetMode::Any, NOW) {
-            Ok(()) => n += 1,
-            Err(e) => {
-                assert_eq!(xl.inode_view(ino).unwrap(), before, "a refused set changed the inode");
-                break e;
-            }
-        }
-        assert!(n < 2000);
+    let blocks0 = be64(&xl.inode_view(ino).unwrap(), 64);
+    let mut rng = Rng(5);
+    type Model = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
+    let mut model = Model::new();
+    let same = |xl: &XLog<SimDev>, model: &Model| {
+        let mut l: Vec<_> = attr_list(xl, ino).unwrap().into_iter().map(|a| (a.name, a.value)).collect();
+        l.sort();
+        assert!(l.iter().map(|(n, v)| (n, v)).eq(model.iter()), "{} attributes, not {}", l.len(), model.len());
     };
-    assert_eq!(err, LogError::Unsupported("attr da-node form"));
-    assert_eq!(attr_list(&xl, ino).unwrap().len(), n);
-    for i in 0..n {
-        assert_eq!(attr_get(&xl, ino, NS_USER, format!("name_{:05}", i).as_bytes()).unwrap().unwrap(), val(40, i as u8));
+    let set = |xl: &mut XLog<SimDev>, n: &[u8], v: &[u8], mode| {
+        let before = xl.inode_view(ino).unwrap();
+        let r = attr_set(xl, ino, NS_USER, n, v, mode, NOW);
+        assert!(r.is_ok() || xl.inode_view(ino).unwrap() == before, "a refused set changed the inode");
+        r
+    };
+    for n in 0..700u32 {
+        let name = format!("name_{n:05}").into_bytes();
+        // some of them outside the leaf
+        let v = val(if n % 90 == 0 { 9000 } else { rng.below(60) as usize }, n as u8);
+        match set(&mut xl, &name, &v, SetMode::Create) {
+            Ok(()) => drop(model.insert(name, v)),
+            Err(e) if bs < 4096 => {
+                assert_eq!(e, LogError::Unsupported("attr da-node form"));
+                same(&xl, &model);
+                xl.unmount().unwrap();
+                return;
+            }
+            Err(e) => panic!("{n}: {e:?}"),
+        }
     }
+    same(&xl, &model);
+    assert!(attr_load(&xl, ino).is_err(), "still one block");
+    let names: Vec<Vec<u8>> = model.keys().cloned().collect();
+    assert_eq!(set(&mut xl, &names[3], b"x", SetMode::Create), Err(LogError::Exists));
+    assert_eq!(set(&mut xl, b"none", b"x", SetMode::Replace), Err(LogError::NotFound));
+    assert_eq!(attr_remove(&mut xl, ino, NS_USER, b"none", NOW), Err(LogError::NotFound));
+    assert_eq!(attr_get(&xl, ino, NS_ROOT, &names[3]).unwrap(), None);
+    // other values, in and out of the leaves; the log is forced in between
+    for i in 0..300 {
+        let n = &names[rng.below(700) as usize];
+        let v = val(if i % 40 == 0 { 5000 } else { rng.below(300) as usize }, i as u8);
+        set(&mut xl, n, &v, SetMode::Replace).unwrap();
+        model.insert(n.clone(), v);
+        if i % 60 == 0 {
+            xl.log_force().unwrap();
+            same(&xl, &model);
+        }
+    }
+    same(&xl, &model);
+    let mut left = names;
+    while !left.is_empty() {
+        let n = left.swap_remove(rng.below(left.len() as u64) as usize);
+        attr_remove(&mut xl, ino, NS_USER, &n, NOW).unwrap();
+        model.remove(&n);
+        if left.len() % 50 == 0 {
+            same(&xl, &model);
+        }
+    }
+    let ip = xl.inode_view(ino).unwrap();
+    assert_eq!((ip[82], be64(&ip, 64)), (0, blocks0), "blocks or the fork stayed");
     xl.unmount().unwrap();
+}
+
+/// A tree with one entry, as Linux can leave it (the root keeps its only child): the entry goes, and with it the whole fork.
+#[test]
+fn the_last_entry_of_a_tree() {
+    for remote in [false, true] {
+        let Some((mut xl, f, bs)) = setup() else { return };
+        if bs < 4096 {
+            return;
+        }
+        let ino = f[2];
+        let blocks0 = be64(&xl.inode_view(ino).unwrap(), 64);
+        let names: Vec<Vec<u8>> = (0..200u32).map(|n| format!("name_{n:05}").into_bytes()).collect();
+        for n in &names {
+            attr_set(&mut xl, ino, NS_USER, n, &val(60, 1), SetMode::Create, NOW).unwrap();
+        }
+        let v = val(if remote { 9000 } else { 60 }, 2);
+        attr_set(&mut xl, ino, NS_USER, &names[0], &v, SetMode::Replace, NOW).unwrap();
+        xl.dir_break = 10;
+        for n in &names[1..] {
+            attr_remove(&mut xl, ino, NS_USER, n, NOW).unwrap();
+        }
+        xl.dir_break = 0;
+        assert!(attr_load(&xl, ino).is_err(), "no tree any more");
+        assert_eq!(attr_get(&xl, ino, NS_USER, &names[0]).unwrap().unwrap(), v);
+        attr_remove(&mut xl, ino, NS_USER, &names[0], NOW).unwrap();
+        let ip = xl.inode_view(ino).unwrap();
+        assert_eq!((ip[82], be64(&ip, 64)), (0, blocks0), "blocks or the fork stayed");
+        assert!(attr_list(&xl, ino).unwrap().is_empty());
+        xl.log_force().unwrap();
+        attr_set(&mut xl, ino, NS_USER, b"again", b"1", SetMode::Create, NOW).unwrap();
+        assert_eq!(attr_get(&xl, ino, NS_USER, b"again").unwrap().unwrap(), b"1");
+        xl.unmount().unwrap();
+    }
 }
 
 /// Attributes next to a data fork that grows: the extent list moves to a btree root in the space the attributes left.

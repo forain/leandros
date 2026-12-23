@@ -413,7 +413,7 @@ pub struct XLog<D: LogDev> {
     /// Tests: a deliberately broken variant of the directory writer (0 = none), see `dir.rs`:
     /// 1 no best-free table in data blocks, 2 leaf table unsorted, 3 (unused), 4 mkdir does not raise the parent's link count, 5 ".." not updated by a move,
     /// 6 ftype 0 in new entries, 7 the node form's parent hashes are not kept, 8 its free index is not kept, 9 a split
-    /// leaf's sibling pointer is not set.
+    /// leaf's sibling pointer is not set. 10 is no fault: a root keeps its only child, as Linux can leave it.
     pub dir_break: u32,
     /// Tests: deliberately broken variants of the write-path fixes (`WR_BREAK_*` bits).
     pub wr_break: u32,

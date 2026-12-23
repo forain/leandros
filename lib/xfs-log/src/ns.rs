@@ -530,7 +530,10 @@ pub fn inactivate<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
                     Ext { off: r.startoff, fsb: r.startblock, len: r.blockcount, unw: false }
                 })
                 .collect();
-            let mut tp = xl.trans_alloc_blocks(res_for(xl, ino, 8)?, crate::resv::inactivate_blocks(xl, ino, exts.len() as u64)?, Resv::Free)?;
+            // (every block is logged as cancelled)
+            let blocks = exts.iter().fold(0u32, |n, e| n.saturating_add(e.len));
+            let res = res_for(xl, ino, 8)?.saturating_add(blocks.saturating_mul(128));
+            let mut tp = xl.trans_alloc_blocks(res, crate::resv::inactivate_blocks(xl, ino, exts.len() as u64)?, Resv::Free)?;
             let mut d = Dfops::new();
             let mut a = Alloc::new(xl, &mut tp);
             lock_fork_ags(&mut a, ino, &Fork { exts: exts.clone(), ..Default::default() }, &[(0, u64::MAX)])?;

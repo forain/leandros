@@ -573,7 +573,7 @@ pub(crate) fn node_store<D: LogDev>(a: &mut Alloc<D>, d: &mut Dfops, n: &NodeDir
     Ok(())
 }
 
-fn stamp_id(b: &mut [u8], h: &Hdr, daddr: u64, uuid: &[u8; 16], ino: u64) {
+pub(crate) fn stamp_id(b: &mut [u8], h: &Hdr, daddr: u64, uuid: &[u8; 16], ino: u64) {
     b[h.blkno..h.blkno + 8].copy_from_slice(&daddr.to_be_bytes());
     b[h.uuid..h.uuid + 16].copy_from_slice(uuid);
     b[h.owner..h.owner + 8].copy_from_slice(&ino.to_be_bytes());
