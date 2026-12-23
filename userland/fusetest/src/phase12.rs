@@ -2,13 +2,13 @@
 //! gets one INTERRUPT) or not; a signal that ends the process ends the wait and takes back a request that was not read; a daemon
 //! that answers no WRITE holds a writer at the mount's share of dirty pages. A page fault waits for its READ like that too, and the
 //! daemon hears nothing; a process that is ended there reports the signal, not SIGBUS. No FORGET names a file that is open.
-//! A reader that waits for a page another one's READ will bring can be ended. A LOOKUP, OPEN or CREATE that is answered after its
-//! caller has ended leaves the daemon no lookup and no open handle.
+//! A reader that waits for a page another one's READ will bring can be ended. A request that hands out nodes or a handle and is
+//! answered after its caller has ended leaves the daemon no lookup and no open handle.
 use super::*;
 use leandros_libc::syscall::{syscall4, syscall5};
 
-#[cfg(target_arch = "x86_64")] mod nr { pub const SIGACTION: usize = 13; pub const PPOLL: usize = 271; }
-#[cfg(target_arch = "aarch64")] mod nr { pub const SIGACTION: usize = 134; pub const PPOLL: usize = 73; }
+#[cfg(target_arch = "x86_64")] mod nr { pub const SIGACTION: usize = 13; pub const PPOLL: usize = 271; pub const MKNODAT: usize = 259; pub const SYMLINKAT: usize = 266; pub const LINKAT: usize = 265; pub const GETDENTS: usize = 217; }
+#[cfg(target_arch = "aarch64")] mod nr { pub const SIGACTION: usize = 134; pub const PPOLL: usize = 73; pub const MKNODAT: usize = 33; pub const SYMLINKAT: usize = 36; pub const LINKAT: usize = 37; pub const GETDENTS: usize = 61; }
 #[cfg(target_arch = "x86_64")] core::arch::global_asm!(".globl fuse12_restorer", "fuse12_restorer:", "mov eax, 15", "syscall");
 #[cfg(target_arch = "aarch64")] core::arch::global_asm!(".globl fuse12_restorer", "fuse12_restorer:", "mov x8, #139", "svc #0");
 extern "C" { fn fuse12_restorer(); }
@@ -19,11 +19,12 @@ const R12: &[u8] = b"/tmp/fusemnt12/r\0"; // node 3, one page of 'R'
 const D12: &[u8] = b"/tmp/fusemnt12/new\0";
 const L12: &[u8] = b"/tmp/fusemnt12/l\0";
 const C12: &[u8] = b"/tmp/fusemnt12/c\0";
+const N12: &[u8] = b"/tmp/fusemnt12/n\0";
 const SHARE: usize = 0x400_0000; // the most the writer tries, 4 KiB at a time, over and over in a file of that size
 /// Shared with the daemon: 0 = answer MKDIR and WRITE only when this is 0, 1 = MKDIRs read, 2 = INTERRUPTs of the held MKDIR,
 /// 3 = read nothing while this is 1, 4 = it reads nothing now, 5 = handler runs, 6 = 4 KiB blocks written, 7 = WRITEs read,
 /// 8 = READs held while 0 is not 0, 9 = INTERRUPTs of one, 10 = FORGETs of node 3 while it was open,
-/// 11 = the opcode to hold for "l" (node 20) and "c" (node 21) until this is 0, 12 = held ones, 13 and 14 = lookups and open handles
+/// 11 = the opcode to hold for "l" (node 20), "c" and "n" (node 21) and the list of the root ("l") until this is 0, 12 = held ones, 13 and 14 = lookups and open handles
 /// of node 20, 15 and 16 = those of node 21, 17 = an open one of these was forgotten.
 static mut SH: *mut u32 = core::ptr::null_mut();
 unsafe fn sh(i: usize) -> u32 { SH.add(i).read_volatile() }
@@ -38,13 +39,34 @@ unsafe fn attr12(b: &mut [u8], n: u64) {
     p64(b, 0, n); p64(b, 8, if n == 2 { SHARE as u64 } else { 4096 }); p32(b, 60, match n { 2 => 0o100666, 3 | 20 | 21 => 0o100644, _ => 0o040755 }); p32(b, 64, 1); p32(b, 80, 4096);
 }
 
-/// The answer to LOOKUP, OPEN or CREATE of node 20 or 21, counted; its length.
+/// The node (20, 21) a request hands out or opens. 0: another request.
+unsafe fn gives(op: u32, node: u64, body: &[u8]) -> u64 {
+    match op {
+        14 if node >= 20 => node,
+        1 if body == b"l\0" => 20,
+        35 if body.ends_with(b"c\0") => 21,
+        8 | 9 if body.ends_with(b"n\0") => 21,
+        6 if body.starts_with(b"n\0") => 21,
+        13 if body.ends_with(b"n\0") => u64at(body, 0),
+        44 if u64at(body, 8) == 0 => 20,
+        _ => 0,
+    }
+}
+
+/// The answer to such a request, counted; its length.
 unsafe fn give(out: &mut [u8], op: u32, n: u64) -> usize {
     let i = 13 + (n as usize - 20) * 2;
     for x in out.iter_mut() { *x = 0; }
     if op != 14 { set(i, sh(i) + 1); p64(&mut out[16..], 0, n); attr12(&mut out[56..], n); }
-    if op != 1 { set(i + 1, sh(i + 1) + 1); }
-    match op { 1 => 128, 14 => { p64(&mut out[16..], 0, 5); 16 } _ => { p64(&mut out[144..], 0, 5); 144 } }
+    match op { 9 => p32(&mut out[56..], 60, 0o040755), 6 => p32(&mut out[56..], 60, 0o120777), 8 => p32(&mut out[56..], 60, 0o100644), _ => {} }
+    if op == 14 || op == 35 { set(i + 1, sh(i + 1) + 1); }
+    match op {
+        1 | 6 | 8 | 9 | 13 => 128,
+        // one entry: ino, off, namelen, type (DT_REG), name
+        44 => { p64(&mut out[144..], 0, n); p64(&mut out[144..], 8, 1); p32(&mut out[144..], 16, 1); p32(&mut out[144..], 20, 8); out[168] = b'l'; 160 }
+        14 => { p64(&mut out[16..], 0, 5); 16 }
+        _ => { p64(&mut out[144..], 0, 5); 144 }
+    }
 }
 unsafe fn forgot(n: u64, by: u64) {
     if n != 20 && n != 21 { return; }
@@ -89,8 +111,8 @@ unsafe fn daemon12(fd: i32) -> ! {
         for x in out[..256].iter_mut() { *x = 0; }
         let (mut err, mut blen) = (0i32, 0usize);
         match op {
-            // INIT: FUSE_WRITEBACK_CACHE
-            26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 31); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 12, 1 << 16); p32(&mut out[16..], 20, 65536); blen = 64; }
+            // INIT: FUSE_WRITEBACK_CACHE, FUSE_DO_READDIRPLUS
+            26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 31); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 12, 1 << 16 | 1 << 13); p32(&mut out[16..], 20, 65536); blen = 64; }
             2 => { forgot(node, u64at(body, 0)); if node == 3 && open3 > 0 { set(10, sh(10) + 1); } continue }
             42 => {
                 for i in 0..(u32at(body, 0) as usize).min((body.len() - 8) / 16) { forgot(u64at(body, 8 + i * 16), u64at(body, 16 + i * 16)); if u64at(body, 8 + i * 16) == 3 && open3 > 0 { set(10, sh(10) + 1); } }
@@ -98,8 +120,8 @@ unsafe fn daemon12(fd: i32) -> ! {
             }
             // (a READ that is interrupted fails, as a daemon may let it)
             36 => { let u = u64at(body, 0); if u == mk { set(2, sh(2) + 1); } if u == rd && rd != 0 { set(9, sh(9) + 1); rd = 0; answer(out, u, -4, 0); } continue }
-            1 | 14 | 35 if node >= 20 || body == b"l\0" || op == 35 && body.ends_with(b"c\0") => {
-                let n = if node >= 20 { node } else if op == 35 { 21 } else { 20 };
+            _ if gives(op, node, body) != 0 => {
+                let n = gives(op, node, body);
                 if sh(11) == op { late = (uniq, op, n); set(12, sh(12) + 1); continue; }
                 blen = give(out, op, n);
             }
@@ -120,7 +142,7 @@ unsafe fn daemon12(fd: i32) -> ! {
                 p64(&mut out[16..], 0, n as u64); blen = 8;
             }
             17 => { p32(&mut out[16..], 40, 4096); p32(&mut out[16..], 44, 255); blen = 80; }
-            25 | 18 | 20 | 28 | 29 | 38 => {}
+            25 | 18 | 20 | 28 | 29 | 38 | 44 => {}
             _ => err = -38,
         }
         answer(out, uniq, err, blen);
@@ -266,11 +288,28 @@ pub unsafe fn phase12() {
     }
 
     // the answer comes after its caller was killed: the daemon gets back what it handed out
-    for (what, op, path, i) in [(&b"fuse12_late_lookup"[..], 1u32, L12, 13usize), (b"fuse12_late_open", 14, L12, 13), (b"fuse12_late_create", 35, C12, 15)] {
+    for (what, op, path, i) in [(&b"fuse12_late_lookup"[..], 1u32, L12, 13usize), (b"fuse12_late_open", 14, L12, 13), (b"fuse12_late_create", 35, C12, 15),
+        (b"fuse12_late_mkdir", 9, N12, 15), (b"fuse12_late_mknod", 8, N12, 15), (b"fuse12_late_symlink", 6, N12, 15), (b"fuse12_late_link", 13, N12, 13),
+        (b"fuse12_late_readdirplus", 44, M12, 13)] {
         let n = sh(12);
         set(17, 0); set(11, op);
         let m = fork();
-        if m == 0 { open(path.as_ptr(), if op == 35 { O_RDWR | 0x40 } else { O_RDONLY }, 0o644); exit(0); }
+        if m == 0 {
+            let (at, new) = (-100isize as usize, path.as_ptr() as usize);
+            match op {
+                9 => { mkdir(path.as_ptr(), 0o755); }
+                8 => { syscall4(nr::MKNODAT, at, new, 0o100644, 0); }
+                6 => { syscall4(nr::SYMLINKAT, b"f\0".as_ptr() as usize, at, new, 0); }
+                13 => { syscall5(nr::LINKAT, at, L12.as_ptr() as usize, at, new, 0); }
+                44 => {
+                    let mut b = [0u8; 1024];
+                    let d = open(path.as_ptr(), O_RDONLY, 0);
+                    syscall4(nr::GETDENTS, d as usize, b.as_mut_ptr() as usize, b.len(), 0);
+                }
+                _ => { open(path.as_ptr(), if op == 35 { O_RDWR | 0x40 } else { O_RDONLY }, 0o644); }
+            }
+            exit(0);
+        }
         let read1 = until(5000, || sh(12) == n + 1);
         syscall2(SYS_KILL, m as usize, 9);
         let r = phase8::wait_ms(m, 5000);
