@@ -189,6 +189,7 @@ fn release_one(owner: KmodId, kind: RegKind, handle: u64) -> bool {
         RegKind::BRINGUP => true,
         RegKind::FSTYPE => super::exports::fs_release(handle),
         RegKind::CHRDEV => super::exports::chrdev_release(handle),
+        RegKind::PARAM => { super::exports::param_release(handle); true }
         RegKind::I2C => { super::exports::i2c_release_owner(owner); true }
         // Reserved (no claim group yet): nothing to take back.
         RegKind::BDEV => true,

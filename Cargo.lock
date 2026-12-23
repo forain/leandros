@@ -33,6 +33,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags 2.11.1",
  "boot",
+ "cputopo",
  "drivers",
  "evdev-server",
  "kvm",
@@ -84,6 +85,10 @@ name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+
+[[package]]
+name = "cputopo"
+version = "0.1.0"
 
 [[package]]
 name = "defmt"
@@ -309,6 +314,7 @@ dependencies = [
  "arch-x86_64",
  "bitflags 2.11.1",
  "boot",
+ "cputopo",
  "drivers",
  "drm-server",
  "elf",
@@ -1232,9 +1238,11 @@ name = "sysfs-server"
 version = "0.1.0"
 dependencies = [
  "boot",
+ "cputopo",
  "f2fs-server",
  "fscore",
  "ipc",
+ "mm",
  "sched",
  "spin",
  "tty-server",

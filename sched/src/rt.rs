@@ -28,8 +28,8 @@ pub const SCHED_IDLE: u8 = 5;
 
 /// Linux WEIGHT_IDLEPRIO.
 const IDLE_WEIGHT: u32 = 3;
-const PERIOD_NS: u64 = 1_000_000_000;
-const RUNTIME_NS: u64 = 950_000_000;
+pub const PERIOD_NS: u64 = 1_000_000_000;
+pub const RUNTIME_NS: u64 = 950_000_000;
 /// Linux RR_TIMESLICE, 100 ms, in ticks.
 const RR_TICKS: u8 = 10;
 pub const RR_SLICE_NS: u64 = RR_TICKS as u64 * slot::NS_PER_TICK;

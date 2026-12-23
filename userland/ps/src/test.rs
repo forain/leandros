@@ -1350,8 +1350,9 @@ unsafe fn test_ps_simple(me: i32) {
         l::close(m);
         l::close(hold[1]);
         l::close(rep[0]);
-        // /dev/tty of a pty session: the pty's own device number
-        let ok = rdev_of(b"/dev/tty\0", -1) == Some(makedev(136 + ptn as u64 / 256, ptn as u64 % 256));
+        // /dev/tty is a node of its own (5:0) in every session, by name and as a descriptor, as on Linux.
+        let t = l::open(b"/dev/tty\0".as_ptr(), O_RDWR, 0);
+        let ok = rdev_of(b"/dev/tty\0", -1) == Some(makedev(5, 0)) && t >= 0 && rdev_of(b"", t) == Some(makedev(5, 0));
         let sl = l::fork();
         if sl == 0 {
             let mut x = [0u8; 1];
@@ -1383,7 +1384,7 @@ unsafe fn test_ps_simple(me: i32) {
     let tty_nr = stat_u64(sp.bytes(), 7);
     check(rdev_of(slave.bytes(), -1) == Some(pts) && tty_nr == Some(pts),
           "st_rdev of /dev/pts/N is 136:N, the same number as tty_nr");
-    check(u32::from_ne_bytes(msg[4..8].try_into().unwrap()) == 1, "st_rdev of /dev/tty in a pty session is the pty's");
+    check(u32::from_ne_bytes(msg[4..8].try_into().unwrap()) == 1, "st_rdev of /dev/tty in a pty session is 5:0");
     check(rdev_of(b"", m) == Some(makedev(5, 2)) && rdev_of(b"/dev/ptmx\0", -1) == Some(makedev(5, 2)),
           "st_rdev of the pty master and /dev/ptmx is 5:2");
     check(rdev_of(b"/dev/console\0", -1) == Some(makedev(5, 1)) && rdev_of(b"/dev/tty1\0", -1) == Some(makedev(4, 1))

@@ -35,10 +35,14 @@ pub fn params() -> Vec<(String, String, String)> {
             None => v.push((p.module.into(), p.name.into(), p.text())),
         }
     }
+    crate::params::of_modules(&mut |m, n, x| match v.iter_mut().find(|r| r.0 == m && r.1 == n) {
+        Some(r) => r.2 = x.to_string(),
+        None => v.push((m.into(), n.into(), x.to_string())),
+    });
     v
 }
 
-/// `/sys/module/<name>/parameters`: one file per parameter of the module, writable (by root) for those of [`crate::params`].
+/// `/sys/module/<name>/parameters`: one file per parameter of the module, writable (by root) for those of [`crate::params`] and those a module registered.
 struct Params { module: String }
 impl DirProvider for Params {
     fn lookup(&self, n: &[u8]) -> Option<Spec> {
@@ -48,6 +52,16 @@ impl DirProvider for Params {
             let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::Cx| {
                 if !(cx.userns == 0 && cx.caps & (1u64 << 1) != 0) { return Err(fscore::EACCES); } // CAP_DAC_OVERRIDE
                 p.store(d).map(|_| d.len())
+            });
+            return Some(Spec::attr_rw(show, store));
+        }
+        if crate::params::module_value(&self.module, n).is_some() {
+            let (m, n) = (self.module.clone(), n.to_string());
+            let (m2, n2) = (m.clone(), n.clone());
+            let show: Show = Arc::new(move |o: &mut Vec<u8>| if let Some(v) = crate::params::module_value(&m, &n) { o.extend_from_slice(format!("{v}\n").as_bytes()) });
+            let store: fscore::synth::Store = Arc::new(move |d: &[u8], cx: &fscore::Cx| {
+                if !(cx.userns == 0 && cx.caps & (1u64 << 1) != 0) { return Err(fscore::EACCES); } // CAP_DAC_OVERRIDE
+                crate::params::module_store(&m2, &n2, d).map(|_| d.len())
             });
             return Some(Spec::attr_rw(show, store));
         }

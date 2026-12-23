@@ -67,7 +67,7 @@ use alloc::vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
-const RING: usize = 2 << 20;
+pub const RING: usize = 2 << 20;
 static mut RING_BUF: [u8; RING] = [0; RING];
 static HEAD: AtomicUsize = AtomicUsize::new(0);
 
@@ -147,7 +147,57 @@ pub fn push(b: u8) {
     let i = HEAD.fetch_add(1, Ordering::SeqCst);
     unsafe { *(core::ptr::addr_of_mut!(RING_BUF) as *mut u8).add(i % RING) = b; }
     WRITERS.fetch_sub(1, Ordering::Release);
+    if b == b'\n' { mark(i); crate::kmsg::line_pushed(); }
 }
+
+/// When what was pushed: (position, time) pairs in a ring of their own, at most one per millisecond. `/dev/kmsg` takes the time of
+/// a line from the last one at or before its end.
+const MARKS: usize = 8192;
+static MARK_POS: [AtomicU64; MARKS] = [const { AtomicU64::new(0) }; MARKS];
+static MARK_NS: [AtomicU64; MARKS] = [const { AtomicU64::new(0) }; MARKS];
+static MARK_N: AtomicUsize = AtomicUsize::new(0);
+static MARK_LAST: AtomicU64 = AtomicU64::new(0);
+
+/// Any context: a clock read, and four stores when a millisecond has passed.
+fn mark(pos: usize) {
+    let ns = sched::monotonic_ns();
+    if ns.saturating_sub(MARK_LAST.load(Ordering::Relaxed)) < 1_000_000 { return; }
+    MARK_LAST.store(ns, Ordering::Relaxed);
+    let i = MARK_N.fetch_add(1, Ordering::Relaxed) % MARKS;
+    MARK_NS[i].store(ns, Ordering::Relaxed);
+    MARK_POS[i].store(pos as u64, Ordering::Release);
+}
+
+/// Time (monotonic ns) at which the byte at `pos` was pushed; that of the oldest mark for older ones. Two CPUs that mark at once may
+/// give a neighbour's time.
+pub fn time_of(pos: usize) -> u64 {
+    let n = MARK_N.load(Ordering::Relaxed);
+    let (mut lo, mut hi) = (n.saturating_sub(MARKS - 16), n);
+    if lo == hi { return 0; }
+    // The first mark after `pos` is in lo..=hi.
+    let first = lo;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if MARK_POS[mid % MARKS].load(Ordering::Acquire) <= pos as u64 { lo = mid + 1; } else { hi = mid; }
+    }
+    MARK_NS[lo.saturating_sub(1).max(first) % MARKS].load(Ordering::Relaxed)
+}
+
+/// Bytes pushed since boot.
+pub fn head() -> usize { HEAD.load(Ordering::SeqCst) }
+/// Copy `b.len()` bytes from position `pos`; the caller checks afterwards that they were not overwritten (`head`).
+pub fn copy_at(pos: usize, b: &mut [u8]) {
+    let base = core::ptr::addr_of!(RING_BUF) as *const u8;
+    let mut done = 0;
+    while done < b.len() {
+        let idx = (pos + done) % RING;
+        let c = (b.len() - done).min(RING - idx);
+        // SAFETY: idx + c <= RING; a byte that is written meanwhile may be read old or new.
+        unsafe { core::ptr::copy_nonoverlapping(base.add(idx), b.as_mut_ptr().add(done), c); }
+        done += c;
+    }
+}
+pub fn byte_at(pos: usize) -> u8 { let mut b = [0u8; 1]; copy_at(pos, &mut b); b[0] }
 
 /// Record a whole line (or write) as ONE contiguous run of the ring (lane
 /// loginhang): bytes pushed one at a time from two CPUs interleaved byte by
@@ -162,6 +212,8 @@ pub fn push_bytes(bytes: &[u8]) {
         unsafe { *base.add((i + k) % RING) = b; }
     }
     WRITERS.fetch_sub(1, Ordering::Release);
+    mark(i);
+    if bytes.contains(&b'\n') { crate::kmsg::line_pushed(); }
 }
 
 /// Pushers between their reservation and the end of their copy. The flusher
@@ -177,7 +229,7 @@ static LAST_STABLE: AtomicUsize = AtomicUsize::new(0);
 /// reservation become visible on another CPU before the WRITERS increment, so
 /// the flusher saw HEAD advanced with WRITERS==0 and read unwritten slots as
 /// NUL, L8.12); the loads here are SeqCst to match.
-fn stable_head() -> usize {
+pub fn stable_head() -> usize {
     for _ in 0..100_000 {
         if WRITERS.load(Ordering::SeqCst) == 0 {
             let h = HEAD.load(Ordering::SeqCst);

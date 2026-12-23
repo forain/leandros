@@ -139,6 +139,7 @@ fuse-server = { path = "../servers/fuse", optional = true }
 nfs-client = { path = "../servers/nfs", optional = true }
 memfs-server = { path = "../servers/memfs" }
 overlay-server = { path = "../servers/overlay" }
+cputopo    = { path = "../lib/cputopo" }
 sysfs-server = { path = "../servers/sysfs" }
 procfs-server = { path = "../servers/procfs" }
 drm-server = { path = "../servers/drm" }

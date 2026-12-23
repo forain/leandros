@@ -55,7 +55,7 @@ pub fn node(path: &str) -> Option<Spec> {
     });
     let writable = sysclass::is_writable(p);
     let video = sysclass::is_video_writable(p);
-    if !writable && !video { return Some(Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false }); }
+    if !writable && !video { return Some(Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 }); }
     let pw: Vec<u8> = p.to_vec();
     let store: Store = Arc::new(move |data: &[u8], cx: &Cx| {
         if !sysclass::write_allowed(cx.userns == 0 && cx.caps & (1u64 << 1) != 0, /* CAP_DAC_OVERRIDE */ cx.fsgid, &cx.groups, writable, video) { return Err(EACCES); }
@@ -64,7 +64,7 @@ pub fn node(path: &str) -> Option<Spec> {
         if r < 0 { Err(Errno((-r) as i32)) } else { Ok(data.len()) }
     });
     Some(Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 },
-                mode: if video { 0o664 } else { 0o644 }, uid: 0, gid: if video { sysclass::VIDEO_GID } else { 0 }, gate: None, gate_wr: false, per_caller: false })
+                mode: if video { 0o664 } else { 0o644 }, uid: 0, gid: if video { sysclass::VIDEO_GID } else { 0 }, gate: None, gate_wr: false, per_caller: false, mute: 0 })
 }
 
 /// The `idx`-th raw entry name of directory `path`.
@@ -76,7 +76,7 @@ pub fn raw_entry(path: &[u8], idx: usize) -> Option<Vec<u8>> {
     }
     if block::is_sysfs_path(path) {
         let (dev, level) = block::sysfs_dir(path)?;
-        let mut n16 = [0u8; block::NAME_MAX];
+        let mut n16 = [0u8; block::DIRENT_MAX];
         let (n, _) = block::sysfs_dirent(dev, level, idx, &mut n16)?;
         return Some(n16[..n].to_vec());
     }
@@ -94,18 +94,18 @@ impl DirProvider for Legacy {
         node(&p)
     }
     fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> {
-        let mut want = idx;
-        let mut raw = 0usize;
+        let mut at = 0;
+        for _ in 0..idx { at = self.entry_from(at)?.0; }
+        self.entry_from(at).map(|(_, n, s)| (n, s))
+    }
+    /// The cursor is the position in the raw listing: a name that is skipped (gone by the time we look) moves no other.
+    fn entry_from(&self, cursor: u64) -> Option<(u64, Vec<u8>, Spec)> {
+        let mut raw = cursor as usize;
         loop {
             let name = raw_entry(self.path.as_bytes(), raw)?;
             raw += 1;
             if self.skip.iter().any(|s| s.as_bytes() == &name[..]) { continue; }
-            if want == 0 {
-                if let Some(spec) = self.lookup(&name) { return Some((name, spec)); }
-                // listed but gone by the time we look: skip it
-                continue;
-            }
-            want -= 1;
+            if let Some(spec) = self.lookup(&name) { return Some((raw as u64, name, spec)); }
         }
     }
     fn token(&self, name: &[u8]) -> u64 {

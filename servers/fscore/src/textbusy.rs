@@ -23,6 +23,10 @@ const BUCKETS: usize = 256;
 /// Running files per hash of their key.
 static HELD: [AtomicU32; BUCKETS] = [const { AtomicU32::new(0) }; BUCKETS];
 
+/// Told of new names, so that the names of running programs follow: the old path, the new one (None: removed), and
+/// whether the two were exchanged. Called without locks for every directory, and for a file that is [`busy`].
+pub static MOVED: spin::Once<fn(&[u8], Option<&[u8]>, bool)> = spin::Once::new();
+
 fn bucket(k: &Key) -> &'static AtomicU32 {
     let h = (k.ino ^ k.fs << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     &HELD[(h >> 56) as usize]

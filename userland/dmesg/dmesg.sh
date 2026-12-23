@@ -3,15 +3,18 @@
 # /proc/klog. Works with no ESP (Raspberry Pi 5) and with no grep installed.
 #   dmesg            the whole snapshot
 #   dmesg <text>     only lines containing <text> (e.g. dmesg brcmf)
+# With kernel.dmesg_restrict=1 only root (CAP_SYSLOG) may read it.
 # POSIX sh (/bin/sh is brush).
 
-if [ ! -r /proc/klog ]; then
-    echo "dmesg: /proc/klog not available (kernel too old)" >&2
+if ! err=$(cat /proc/klog 2>&1 >/dev/null); then
+    echo "dmesg: cannot read the kernel log: ${err#cat: }" >&2
+    case "$err" in
+        *ermi*) echo "dmesg: kernel.dmesg_restrict=1: run it as root" >&2 ;;
+    esac
     exit 1
 fi
 if [ -z "$1" ]; then
-    cat /proc/klog
-    exit 0
+    exec cat /proc/klog
 fi
 while IFS= read -r line; do
     case "$line" in

@@ -19,7 +19,7 @@ CARGO = os.path.join(HERE, "../../../scripts/lib/deny-warnings/cargo")   # shows
 
 # crate directory: more arguments for cargo test
 CRATES = {d: [] for d in (
-    "arch/x86_64", "boot", "kvm", "lib/abi-noop", "lib/bt-host",
+    "arch/x86_64", "boot", "kvm", "lib/abi-noop", "lib/bt-host", "lib/cputopo",
     "lib/ebpf-cgdev", "lib/ext4-core", "lib/fat-core", "lib/fscrc", "lib/hevcparse",
     "lib/instsetup", "lib/kmod-abi", "lib/kmod-elf", "lib/kmod-fs", "lib/lockdep-core", "lib/mntopts", "lib/modconf", "lib/netctl-abi", "lib/nfs4",
     "lib/seccomp-bpf", "lib/sockfilter", "mm", "ports/sysbus", "servers/f2fs", "servers/fscore",

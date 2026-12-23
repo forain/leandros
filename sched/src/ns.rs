@@ -1359,9 +1359,13 @@ pub fn setns_cgroup(id: NsId) -> isize {
 // ── /proc/sys/net (per network namespace) ────────────────────────────────────
 
 pub struct NetCtl { pub path: &'static str, pub def: u32, pub max: u32, pub pair: bool }
-pub const NETCTL_N: usize = 46;
+pub const NETCTL_N: usize = 49;
 /// Slot of `core/loshard` (netns-0 loopback shard count, 0 = off; lane loshardB).
 pub const NETCTL_LOSHARD: usize = 45;
+/// Slot of `ipv4/tcp_keepalive_time`; `_intvl` and `_probes` follow.
+pub const NETCTL_KEEPALIVE: usize = 46;
+/// The congestion control of the network server: 0 none, 1 reno, 2 cubic.
+pub static TCP_CC: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(2);
 pub fn loshard() -> u32 { netctl_get(0, NETCTL_LOSHARD) }
 /// Entries with `pair` own this slot and the next ("lo hi" files); the next has an empty path.
 pub static NETCTL: [NetCtl; NETCTL_N] = [
@@ -1411,6 +1415,9 @@ pub static NETCTL: [NetCtl; NETCTL_N] = [
     NetCtl { path: "ipv4/route/mtu_expires", def: 600, max: 2147483, pair: false },
     NetCtl { path: "ipv6/route/mtu_expires", def: 600, max: 2147483, pair: false },
     NetCtl { path: "core/loshard", def: 0, max: 16, pair: false },
+    NetCtl { path: "ipv4/tcp_keepalive_time", def: 7200, max: 32767, pair: false },
+    NetCtl { path: "ipv4/tcp_keepalive_intvl", def: 75, max: 32767, pair: false },
+    NetCtl { path: "ipv4/tcp_keepalive_probes", def: 9, max: 127, pair: false },
 ];
 const fn netctl_init() -> [[AtomicU32; NETCTL_N]; NS_MAX] {
     let mut out = [const { [const { AtomicU32::new(0) }; NETCTL_N] }; NS_MAX];

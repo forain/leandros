@@ -1,0 +1,9 @@
+# CPU topology and caches from CPUID, the ACPI PPTT or the device tree, and their text under /sys/devices/system/cpu.
+# Pure functions on byte slices. Tests: cargo test -p cputopo --target <host triple>
+[package]
+name = "cputopo"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib"]

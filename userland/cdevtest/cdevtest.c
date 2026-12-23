@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -182,6 +183,37 @@ static void dev_fd_identity(void) {
         }
         close(f); close(g);
     }
+}
+
+/* /dev/tty is the node 5:0 in a pty session too, and its descriptor is not the one of the terminal it leads to. */
+static void dev_tty_identity(void) {
+    int m = posix_openpt(O_RDWR | O_NOCTTY);
+    char *s;
+    if (m < 0 || grantpt(m) || unlockpt(m) || !(s = ptsname(m))) { printf("cdevtest: dev_tty_identity: no pty, errno %d (skipped)\n", errno); return; }
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        struct stat a, b, t; char l[128];
+        setsid();
+        int p = open(s, O_RDWR), f;
+        if (p < 0 || ioctl(p, TIOCSCTTY, 0)) _exit(1);
+        if ((f = open("/dev/tty", O_RDWR)) < 0) _exit(2);
+        if (fstat(f, &a) || stat("/dev/tty", &b) || fstat(p, &t)) _exit(3);
+        if (a.st_rdev != makedev(5, 0) || b.st_rdev != makedev(5, 0)) _exit(4);
+        if (a.st_ino != b.st_ino || a.st_dev != b.st_dev || a.st_mode != b.st_mode) _exit(5);
+        if (a.st_ino == t.st_ino && a.st_dev == t.st_dev) _exit(6);
+        fd_name(f, l, sizeof l);
+        if (strcmp(l, "/dev/tty")) _exit(7);
+        fd_name(p, l, sizeof l);
+        if (strcmp(l, s)) _exit(8);
+        if (!isatty(f) || write(f, "x", 1) != 1) _exit(9);
+        _exit(0);
+    }
+    int st = -1; char x = 0;
+    if (c > 0) waitpid(c, &st, 0);
+    if (st) { printf("cdevtest: FAIL dev_tty_identity status %x\n", st); fails++; }
+    else if (read(m, &x, 1) != 1 || x != 'x') { printf("cdevtest: FAIL dev_tty_identity: got %d from the terminal\n", x); fails++; }
+    close(m);
 }
 
 /* The same for a copy made by mknod on a disk or in /dev: it is not /dev/null, although it opens the same driver. */
@@ -526,6 +558,7 @@ int main(int argc, char **argv) {
     dev_default_modes();
     devtmpfs_dynamic();
     dev_fd_identity();
+    dev_tty_identity();
     dev_fd_copy("/home");
     dev_fd_copy("/dev");
     dev_fd_rename("/home");

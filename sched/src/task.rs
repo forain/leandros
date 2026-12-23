@@ -689,6 +689,8 @@ pub struct Task {
     /// Thread-group leader only: the signal that stopped the group, or 0
     /// while it is running. `wait4(WUNTRACED)` reports it as `WSTOPSIG`.
     pub stop_signal: u8,
+    /// Leader only: the name of the process once its last thread has ended (`/proc/<pid>/comm`, `Name:` of a zombie).
+    pub end_comm: Option<crate::Comm>,
     /// Leader only: the current stop has been reported to a waiter (so the
     /// same stop is never reported twice).
     pub stop_reported: bool,
@@ -1061,6 +1063,7 @@ impl Task {
             stop_pending: false,
             frozen: false,
             stop_signal: 0,
+            end_comm: None,
             stop_reported: false,
             cont_pending: false,
             group_exit_owner: 0,
@@ -1545,6 +1548,7 @@ impl Task {
             stop_pending: false,
             frozen: false,
             stop_signal: 0,
+            end_comm: None,
             stop_reported: false,
             cont_pending: false,
             group_exit_owner: 0,

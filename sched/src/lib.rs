@@ -292,7 +292,11 @@ struct ExitRecord {
     start_ns: u64,
     /// The process's own `(cpu_ns, sys_ns)`, without the children it waited for (`process_clock`).
     own_cpu: (u64, u64),
+    /// See `Task::end_comm`.
+    comm: Option<Comm>,
 }
+/// A thread name and its length.
+pub type Comm = ([u8; 15], u8);
 
 /// A process's lifetime totals as its parent's `wait` collects them: CPU time
 /// of the whole group (reaped threads and its own waited-for children
@@ -628,7 +632,8 @@ fn log_exit_q(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_
     // Linux do_notify_parent: only a SIGCHLD child is auto-reaped.
     let consumed = consumed || (is_process && exit_signal_for(rq, parent_tgid, exit_signal, parent_exec_id) == 17 && parent_autoreaps(rq, parent_tgid));
     let own_cpu = rq.find_pid(pid).map_or((0, 0), |t| (acct.cpu_ns.saturating_sub(t.c_cpu_ns), acct.sys_ns.saturating_sub(t.c_sys_ns)));
-    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, parent_exec_id, hold: false, start_ns, own_cpu });
+    let comm = rq.find_pid(pid).and_then(|t| t.end_comm);
+    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, parent_exec_id, hold: false, start_ns, own_cpu, comm });
     // /proc visibility of an exited process (a zombie until waited for) follows this record: the name-resolution memo must see it.
     runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
     // A parent parked in wait4 on this child: every exit passes through here
@@ -4978,6 +4983,8 @@ pub mod poll_class {
     pub const SECCOMP: u32 = 36;
     /// A thread that waits for a listener's answer, or for a descriptor it passes to one, indexed by its tid.
     pub const SECCOMP_THREAD: u32 = 37;
+    /// The kernel log (/dev/kmsg, /proc/kmsg, syslog(2)), index 0: a line was finished while somebody waited.
+    pub const KMSG: u32 = 39;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a
@@ -6392,16 +6399,25 @@ pub fn exec_kept_swap(which: usize, mut k: Option<TaskKept>) -> Option<TaskKept>
     k
 }
 
-struct ExePaths {
-    /// The path, the mount it was run from (the VFS's `MntRec`), and the (st_dev, st_ino) of the file, when exec knew it,
-    /// and the hold on the file.
-    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, Option<ExeMnt>, Option<(u64, u64)>, Option<ExeText>)>,
+#[derive(Clone)]
+struct ExeRec {
+    /// The path it was run by.
+    path: alloc::boxed::Box<[u8]>,
+    /// Its path after a rename, or with " (deleted)" behind it ([`exe_moved`]).
+    now: Option<alloc::boxed::Box<[u8]>>,
+    /// The mount it was run from (the VFS's `MntRec`).
+    mnt: Option<ExeMnt>,
+    /// The (st_dev, st_ino) of the file, when exec knew it.
+    id: Option<(u64, u64)>,
+    /// Only for its clones and its drop: the hold on the file.
+    _text: Option<ExeText>,
 }
+struct ExePaths { map: alloc::collections::BTreeMap<Pid, ExeRec> }
 impl ExePaths {
     #[inline]
     fn get(&self, tgid: Pid) -> Option<&[u8]> {
         if tgid == 0 { return None; }
-        self.map.get(&tgid).map(|b| &b.0[..])
+        self.map.get(&tgid).map(|b| &b.path[..])
     }
 }
 /// Diagnostics read this with `try_lock` from IRQ context. Path buffers are
@@ -6425,18 +6441,63 @@ fn set_exe_path_as(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64
     let path: alloc::boxed::Box<[u8]> = bytes[..n].into();
     // Last, so that nothing sleeps while only this frame has it.
     let text = if exec { RUN_QUEUE.lock().find_pid_mut(current_pid()).and_then(|t| t.exec_text[EXEC_PROGRAM].take()) } else { None };
-    let old = EXE_PATHS.lock().map.insert(tgid, (path, mnt, id, text));
+    let old = EXE_PATHS.lock().map.insert(tgid, ExeRec { path, now: None, mnt, id, _text: text });
     drop(old);
 }
 
-/// [`exe_path`], the mount the program was run from, and its (st_dev, st_ino): `/proc/<pid>/exe` names it on
-/// that mount. All are of the same program, whatever the process executes meanwhile.
-pub fn exe_path_of(tgid: Pid, out: &mut [u8]) -> Option<(usize, Option<ExeMnt>, Option<(u64, u64)>)> {
+/// The path the program of `tgid` has now ([`exe_path`] is the one it was run by), the mount it was run from, its
+/// (st_dev, st_ino), and whether it was moved or removed since: `/proc/<pid>/exe` names it on that mount. All are of the
+/// same program, whatever the process executes meanwhile.
+pub fn exe_path_of(tgid: Pid, out: &mut [u8]) -> Option<(usize, Option<ExeMnt>, Option<(u64, u64)>, bool)> {
     let t = EXE_PATHS.lock();
-    let (p, m, id, _) = t.map.get(&tgid).filter(|_| tgid != 0)?;
+    let e = t.map.get(&tgid).filter(|_| tgid != 0)?;
+    let p = e.now.as_ref().unwrap_or(&e.path);
     let n = p.len().min(out.len());
     out[..n].copy_from_slice(&p[..n]);
-    Some((n, *m, *id))
+    Some((n, e.mnt, e.id, e.now.is_some()))
+}
+
+/// The file or directory `old` got the name `new` (`exchange`: and the other way round), or was removed (None). Programs
+/// that run from there follow. Process context, no locks held. Out of memory: the old name stays.
+pub fn exe_moved(old: &[u8], new: Option<&[u8]>, exchange: bool) {
+    // The parts of the new path of a program with path `p`.
+    fn to<'a>(p: &'a [u8], old: &[u8], new: Option<&'a [u8]>) -> Option<(&'a [u8], &'a [u8])> {
+        let rest = p.strip_prefix(old)?;
+        match new {
+            Some(n) if rest.is_empty() || rest[0] == b'/' => Some((n, rest)),
+            None if rest.is_empty() => Some((p, b" (deleted)")),
+            _ => None,
+        }
+    }
+    let find = |p: &'_ [u8], out: &mut alloc::vec::Vec<u8>| -> Option<usize> {
+        let (a, b) = to(p, old, new).or_else(|| if exchange { to(p, new?, Some(old)) } else { None })?;
+        let n = (a.len() + b.len()).min(EXE_PATH_MAX);
+        if out.capacity() >= n { out.clear(); out.extend(a.iter().chain(b).take(n)); }
+        Some(n)
+    };
+    let mut from = 0;
+    let mut room = alloc::vec::Vec::new();
+    loop {
+        // Memory is taken and given back with the table unlocked.
+        let mut spent = None;
+        let hit = EXE_PATHS.lock().map.range_mut(from..).find_map(|(&g, e)| {
+            let n = find(e.now.as_ref().unwrap_or(&e.path), &mut room)?;
+            if room.capacity() != n || n == 0 { return Some((g, n, false)); }
+            spent = e.now.replace(core::mem::take(&mut room).into_boxed_slice());
+            Some((g, n, true))
+        });
+        drop(spent);
+        match hit {
+            None => return,
+            Some((g, _, true)) | Some((g, 0, _)) => from = g + 1,
+            Some((g, n, false)) => {
+                from = g;
+                room = alloc::vec::Vec::new();
+                if room.try_reserve_exact(n).is_err() { return; }
+                if room.capacity() != n { from = g + 1; }
+            }
+        }
+    }
 }
 
 /// Copy `tgid`'s executable path into `out`; returns its length, or None if
@@ -6635,6 +6696,9 @@ pub fn comm_of(tid: Pid, out: &mut [u8; 15]) -> usize {
     let mut exe = [0u8; 256];
     let tgid = tgid_of(tid);
     let n = exe_basename(tgid, &mut exe).unwrap_or(0);
+    if n == 0 {
+        if let Some((b, n)) = ended_comm(tid) { *out = b; return n as usize; }
+    }
     let path: &[u8] = if n > 0 {
         &exe[..n]
     } else if tgid == 1 || !is_kernel_task(tid) {
@@ -6650,6 +6714,27 @@ pub fn comm_of(tid: Pid, out: &mut [u8; 15]) -> usize {
     let m = base.len().min(15);
     out[..m].copy_from_slice(&base[..m]);
     m
+}
+
+/// The name a process that has ended had, until its parent has waited for it.
+fn ended_comm(tid: Pid) -> Option<Comm> {
+    let rq = RUN_QUEUE.lock();
+    match rq.find_pid(tid) {
+        Some(t) => t.end_comm,
+        None => EXIT_LOG.lock().pending_of(tid).and_then(|e| e.comm),
+    }
+}
+
+/// A leader that never ran `exit` itself is gone: drop its names ([`clear_exe_path`]) but keep the last one for `/proc` in its
+/// exit record. No locks held.
+fn end_names(tgid: Pid) {
+    if EXE_PATHS.lock().map.contains_key(&tgid) {
+        let mut b = [0u8; 15];
+        let n = comm_of(tgid, &mut b) as u8;
+        let _rq = RUN_QUEUE.lock(); // before EXIT_LOG
+        if let Some(e) = EXIT_LOG.lock().pending_of_mut(tgid) { e.comm = Some((b, n)); }
+    }
+    clear_exe_path(tgid);
 }
 
 // ── argv / envp areas (/proc/<pid>/cmdline, /proc/<pid>/environ) ────────────
@@ -10291,7 +10376,7 @@ fn scheduler_run_loop() -> ! {
                 // A leader reaped here never ran `exit` itself when a sibling's
                 // group kill took it off-CPU: release its /proc/self/exe slot,
                 // or its path leaks (and a reused tgid would inherit a stale name).
-                if t.pid == t.tgid { clear_exe_path(t.pid); sysacct::free_tgid(t.pid); }
+                if t.pid == t.tgid { end_names(t.pid); sysacct::free_tgid(t.pid); }
         clear_comm(t.pid);
                 free_kstack(t.kernel_stack);
                 reap_close_space(&t, zombie_sole);
@@ -11350,10 +11435,14 @@ pub fn exit(code: i32) -> ! {
     release_exiting_address_space(pid);
     if asfree::any_armed() { asfree::exit_race(pid, tgid); }
 
+    // The process keeps its name while it is a zombie; the tables of the names are cleaned below.
+    let end_comm = last.then(|| { let mut b = [0u8; 15]; let n = comm_of(tgid, &mut b) as u8; (b, n) });
+
     let reaped_leader = {
         let mut rq = RUN_QUEUE.lock();
         // The process can have been ended as a whole since the look above.
         let code = if killunwind::ever_on() { rq.find_pid(tgid).filter(|l| l.group_dying != 0).map_or(code, |l| l.group_exit_code) } else { code };
+        if end_comm.is_some() { if let Some(l) = rq.find_pid_mut(tgid) { l.end_comm = end_comm; } }
         let (uid, had_vfork) = match rq.find_pid_mut(pid) {
             Some(t) => {
                 t.set_state(TaskState::Zombie);
@@ -11413,7 +11502,8 @@ pub fn exit(code: i32) -> ! {
     // Release the /proc/self/exe side-table slot when the process leader dies.
     if last { clear_exe_path(tgid); sysacct::free_tgid(tgid); }
     if last && dying_ns != 0 { killunwind::note_kill(monotonic_ns().saturating_sub(dying_ns), false); }
-    clear_comm(pid);
+    // A leader that leaves before its threads still names the process.
+    if last || pid != tgid { clear_comm(pid); }
     // Hand this process's children to init. `exit_group` already did this
     // with the whole group live; a second pass finds nothing and is harmless.
     if last { reparent_children(tgid); }
@@ -11867,7 +11957,7 @@ fn kill_next_group_member(exit_code: i32, skip: Pid) -> GroupKillStep {
         // A leader reaped here never ran `exit` itself when a sibling's
         // group kill took it off-CPU: release its /proc/self/exe slot,
         // or its path leaks (and a reused tgid would inherit a stale name).
-        if t.pid == t.tgid { clear_exe_path(t.pid); sysacct::free_tgid(t.pid); }
+        if t.pid == t.tgid { end_names(t.pid); sysacct::free_tgid(t.pid); }
         clear_comm(t.pid);
         free_kstack(t.kernel_stack);
     }

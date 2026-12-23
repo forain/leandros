@@ -1062,6 +1062,7 @@ mod nr {
     pub const CLOCK_ADJTIME:  usize = 266;
     pub const CLOCK_SETTIME:  usize = 112;
     pub const SYSINFO:        usize = 179;
+    pub const SYSLOG:         usize = 116;
     pub const GETRLIMIT:      usize = 163;
     pub const SETRLIMIT:      usize = 164;
     pub const SENDFILE:       usize = 71;
@@ -1352,6 +1353,7 @@ mod nr {
     pub const CLOCK_ADJTIME:  usize = 305;
     pub const CLOCK_SETTIME:  usize = 227;
     pub const SYSINFO:        usize = 99;
+    pub const SYSLOG:         usize = 103;
     pub const TIME:           usize = 201;
     pub const GETRLIMIT:      usize = 97;
     pub const SETRLIMIT:      usize = 160;
@@ -2942,6 +2944,7 @@ fn dispatch_inner(
         ADJTIMEX => crate::timex::sys_adjtimex(a0),
         CLOCK_ADJTIME => crate::timex::sys_clock_adjtime(a0 as i32, a1),
         SYSINFO      => sys_sysinfo(a0),
+        SYSLOG       => sys_syslog(a0, a1, a2),
         SENDFILE     => sys_sendfile(a0, a1, a2, a3),
         // copy_file_range(fd_in, off_in, fd_out, off_out, len, flags) puts the
         // descriptors in a0/a2 with *offset pointers* in a1/a3, whereas
@@ -6583,6 +6586,13 @@ fn sys_time(tloc: usize) -> isize {
     t as isize
 }
 
+/// syslog(type, buf, len), see `crate::kmsg`. Only SYSLOG_ACTION_READ waits.
+fn sys_syslog(action: usize, buf: usize, len: usize) -> isize {
+    let pid = current_pid();
+    block_until_ready(false, || crate::kmsg::syslog(pid, action as i32, buf, len as i32),
+        || (sched::PollTag::bits(crate::kmsg::read_tag()), u64::MAX))
+}
+
 /// sys_sysinfo(info_ptr) — fill Linux `struct sysinfo` (112 bytes).
 fn sys_sysinfo(info_ptr_user: usize) -> isize {
     // struct sysinfo {
@@ -8500,7 +8510,9 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // file actually loaded (the held inode), the interpreter of a `#!` script,
     // never the script itself. Applied past the point of no return below.
     nosuid |= !own && path_ignores_setid(&kpath);
-    let mut exe_mnt = exe_mnt.or_else(|| kpath.mnt()).or(if nosuid { Some(MNT_GONE) } else { None });
+    // (A bind or alias mount of namespace 0: the open does not record it.)
+    let mnt0 = || probe.as_ref().map(|p| exec_mnt(p.key, p.fd, &kpath)).filter(|m| m.0 == u16::MAX).and_then(|m| Some((m.0, m.1, vfs::alias::flags_by_id(m.1)?)));
+    let mut exe_mnt = exe_mnt.filter(|m| *m != MNT_GONE).or_else(mnt0).or(exe_mnt).or_else(|| kpath.mnt()).or(if nosuid { Some(MNT_GONE) } else { None });
     // From here to `exec_commit_ids` nobody attaches; a tracer that is there already may cost the program its set-ID bits.
     let trace_guard = sched::ptrace::exec_begin();
     let (mut setid_uid0, mut setid_gid0) = if nosuid { (None, None) } else { exec_setid(&kpath, pid, probe.as_ref().map(|p| &p.st)) };
@@ -10277,6 +10289,13 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize, ap: u64
             if net_server::tundev::device_port() == Some(port) {
                 return vfs_reply_val(&net_server::tundev::writev(open_id, iov_ptr, iovcnt));
             }
+            // One record of the kernel log.
+            if crate::kmsg::is_port(port) {
+                let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
+                if total > crate::kmsg::WRITE_MAX { return -22; }
+                if total == 0 { return 0; }
+                return match gather_iov(iov_ptr, iovcnt, total) { Ok(b) => vfs_write(pid, fd, r, 0, true, b.as_ptr() as usize, total), Err(e) => e };
+            }
             // A reply of a FUSE daemon: header and data in one message.
             if vfs::dynamic_device_number(port, dev_id) == Some(FUSE_DEV) {
                 let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
@@ -11952,7 +11971,9 @@ fn follow_magic_final_x(kp: KPath, open: bool) -> Result<KPath, isize> {
             if sched::exists_probe(pid) != 0 { return Err(-2); }
             return proc_linked(pid, || {
                 let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
-                let (n, m, id) = sched::exe_path_of(sched::tgid_of(pid), &mut kb).unwrap_or((0, None, None));
+                let (n, m, id, moved) = sched::exe_path_of(sched::tgid_of(pid), &mut kb).unwrap_or((0, None, None, false));
+                // Removed: another file may have the name by now.
+                if moved && kb[..n].ends_with(b" (deleted)") { return Err(-2); }
                 let mut kp = match &kb[..n] {
                     b"" => KPath::raw(b"/bin/init"),
                     p if p.starts_with(b"/memfd:") => KPath::raw(alloc::format!("/proc/.memfd-exe/{}", sched::pidns::out(sched::tgid_of(pid))).as_bytes()),
@@ -16817,9 +16838,8 @@ fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -
             // A leaderless group (leader pthread_exited) has no exe, as on Linux.
             if sched::leaderless(sched::tgid_of(pid)) { return -2; }
             let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
-            // A file bound over another name is one file with two names: the one it was run by.
             return match sched::exe_path_of(sched::tgid_of(pid), &mut kb) {
-                Some((len, m, _)) => reply(&host_to_view_hint(&kb[..len], match m { Some((ns, id, _)) if ns == sched::current_mntns() => id, _ => 0 })),
+                Some((len, m, id, moved)) => reply(&exe_name(&kb[..len], m, id, moved)),
                 None => reply(b"/bin/init"),
             };
         }
@@ -17278,7 +17298,7 @@ fn proc_ns_link(p: &[u8]) -> Option<(u32, usize)> {
     Some((pid, k))
 }
 
-/// `/proc/<pid|self|thread-self>/<what>` → (pid, rest after `<what>`).
+/// `/proc/<pid|self|thread-self>[/task/<tid>]/<what>` → (pid or tid, rest after `<what>`).
 /// ptrace-read check for exe/cwd/root of another process (`vfs_server::proc_ptrace_gate`).
 /// The token of the target's image (`vfs_server::proc_token_live`), None for the own process, or the errno: EACCES, ENOENT for a
 /// target that is gone, EINTR for a caller that is being killed.
@@ -17311,19 +17331,26 @@ fn proc_magic<'a>(p: &'a [u8], what: &[u8]) -> Option<(u32, &'a [u8])> {
     let rest = p.strip_prefix(b"/proc/")?;
     let slash = rest.iter().position(|&b| b == b'/')?;
     let (who, tail) = (&rest[..slash], &rest[slash + 1..]);
+    // `/proc/<pid>/task/<tid>/<what>`: the same links of one thread.
+    let (tid, tail) = match tail.strip_prefix(b"task/") {
+        Some(t) => { let i = t.iter().position(|&b| b == b'/')?; (Some(&t[..i]), &t[i + 1..]) }
+        None => (None, tail),
+    };
     let tail = tail.strip_prefix(what)?;
     if !(tail.is_empty() || tail[0] == b'/') { return None; }
-    let pid = if who == b"self" || who == b"thread-self" {
-        if who == b"self" { sched::current_tgid() } else { current_pid() }
-    } else {
+    let num = |who: &[u8]| {
         if who.is_empty() || who.len() > 9 || !who.iter().all(|b| b.is_ascii_digit()) { return None; }
         let mut n = 0u32;
         for &d in who { n = n * 10 + (d - b'0') as u32; }
         // Translate through the caller's pid namespace: invisible pids are
         // ENOENT, and 1 names the namespace init, not the global init.
-        sched::pidns::from_cur(n).ok()?
+        sched::pidns::from_cur(n).ok()
     };
-    Some((pid, tail))
+    let pid = match who { b"self" => sched::current_tgid(), b"thread-self" => current_pid(), _ => num(who)? };
+    let Some(tid) = tid else { return Some((pid, tail)) };
+    // A thread of this process only.
+    let tid = num(tid)?;
+    (sched::exists_probe(tid) == 0 && sched::tgid_of(tid) == sched::tgid_of(pid)).then_some((tid, tail))
 }
 
 /// The backing path for namespace path `ns`, or `None` when it is the same:
@@ -17786,6 +17813,42 @@ fn host_to_view(p: &[u8]) -> Vec<u8> { host_to_view_hint(p, 0) }
 /// a file bind-mounted over another (bwrap's /dev/urandom, /proc/sys covers)
 /// is named by the mount it was opened through, as Linux d_path does.
 fn host_to_view_hint(p: &[u8], hint: u32) -> Vec<u8> { view_of(p, hint, false) }
+
+/// The text of a link `exe`: backing path `p` as named on the mount `m` it was run from, with the file's identity `id` and
+/// `moved` as in `sched::exe_path_of`. A file bound over another name is one file with two names: the one it was run by.
+/// A mount of another mount namespace names it as seen there (Linux `d_path`).
+fn exe_name(p: &[u8], m: Option<vfs::MntRec>, id: Option<(u64, u64)>, moved: bool) -> Vec<u8> {
+    // A memfd's name is no path.
+    if !p.starts_with(b"/") || p.starts_with(b"/memfd:") { return p.to_vec(); }
+    let (base, gone) = match p.strip_suffix(b" (deleted)") { Some(b) if moved => (b, true), _ => (p, false) };
+    // The name exec used may lead over symlinks. If the caller cannot find the file by it, it stays as it is.
+    let found = if gone || id.is_none() { None } else { vfs::outside_object(base, id).ok() };
+    let base = found.as_deref().unwrap_or(base);
+    let cur = sched::current_mntns();
+    let live = |ns, id| if ns == 0 { vfs::alias::name_in(id, base, None) } else { vfs::mnt::reverse_via(ns, base, id) };
+    let mut v = match m {
+        Some((u16::MAX, id, _)) if vfs::alias::is_gen(id) => match live(0, id) {
+            Some(n) if cur == 0 => below_root(n),
+            Some(n) => n,
+            None => host_to_view(base),
+        },
+        // Run in namespace 0, from no mount of the table.
+        None if cur != 0 && !vfs::mnt::is_sb_path(base) => base.to_vec(),
+        Some((ns, id, _)) if ns != u16::MAX && ns != cur => live(ns, id).unwrap_or_else(|| host_to_view(base)),
+        Some((ns, id, _)) if ns == cur => host_to_view_hint(base, id),
+        _ => host_to_view(base),
+    };
+    if gone { v.extend_from_slice(b" (deleted)"); }
+    v
+}
+
+/// A path of the caller's namespace below its root; one outside of it stays as it is.
+fn below_root(p: Vec<u8>) -> Vec<u8> {
+    match sched::current_root_arc().as_deref() {
+        Some(r) if r.len() > 1 && vfs::alias::under(&p, r) => if p.len() == r.len() { b"/".to_vec() } else { p[r.len()..].to_vec() },
+        _ => p,
+    }
+}
 
 /// [`host_to_view_hint`]; `at_base`: the result is an `*at()` / fchdir base (fd_abs_path), so an ns-0 hidden
 /// superblock path no alias names (a lazily detached tmpfs) stays the backing path, which still names that

@@ -216,7 +216,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `stop.test_hang=sync` | off | test: a shutdown sleeps for ever before its first sync (suite `wdt`) | [drivers](../hardware/drivers.md) |
 | `idle=hlt\|mwait\|poll`, `cpuidle.max=N\|NAME`, `idle.max_latency_us=N`, `cpuidle.governor=ladder\|teo` | `hlt`, all, no limit, `ladder` | x86_64 idle states (MWAIT: Skylake and Kaby Lake on bare metal); `/proc/cpuidle` shows use and package residency | [arch-x86_64](arch-x86_64.md) |
 | `wdt.user=`, `tryboot.arm=SECS` | on, off | `/dev/watchdog`; arm a kexec trial deadline | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
-| `panic=SECS` | `0` (Pi 5: `5`) | restart after a panic; `0` stays, negative restarts at once | [boot](#panic-and-fatal-kernel-faults) |
+| `panic=SECS` | `0` (Pi 5: `5`) | restart after a panic; `0` stays, negative restarts at once; the sysctl `kernel.panic` changes it at runtime | [boot](#panic-and-fatal-kernel-faults) |
 | `ramlog=PHYS` | `0x0b000000` on the Pi 5, else off | 16 KiB of RAM that keep the last log lines over a restart; `0` = off | below |
 | `wdt.fch=SECS`, `trial.deadline=MIN` | off | AMD FCH hardware watchdog (a deadline trial turns it on at the default heartbeat) | [pc](../hardware/pc.md) |
 | `mm.forkskip=` | `1` | `0`: fork also shares the clean pages of private file mappings | [memory](memory.md#copy-on-write-fork) |

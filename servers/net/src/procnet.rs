@@ -7,7 +7,8 @@
 //!
 //! The VFS calls [`generate`] (registered with `vfs::set_proc_net_gen`) on
 //! every open and parks the bytes in an ephemeral snapshot, like the rest of
-//! /proc. Nothing here holds a VFS lock. Lock order is the net server's own:
+//! /proc. The files are those of `/proc/<pid>/net`, so they show the network
+//! namespace the VFS asks for, whoever reads. Nothing here holds a VFS lock. Lock order is the net server's own:
 //! SOCK_TABLES alone (snapshotted, then released), then BOUND_PATHS alone,
 //! then one stack at a time.
 //!
@@ -180,25 +181,28 @@ fn nic(w: &mut Out) {
                      n[2].load(Ordering::Relaxed), n[3].load(Ordering::Relaxed));
 }
 
-/// `name` is the part after "/proc/net/". False for a file this module does
-/// not generate (the VFS then falls back to its static table).
-pub fn generate(name: &[u8], out: &mut Text) -> bool {
+/// The file `name` of `/proc/<pid>/net` as network namespace `ns` has it. The
+/// caller holds the namespace. The NICs, their DHCP and the loopback shards
+/// belong to namespace 0: elsewhere those files are empty.
+pub fn generate(ns: u16, name: &[u8], out: &mut Text) {
     let mut w = Out(out);
     match name {
-        b"route" => route(&mut w),
-        b"dev"   => dev(&mut w),
-        b"tcp"   => inet(&mut w, true),
-        b"udp"   => inet(&mut w, false),
-        b"unix"  => unix(&mut w),
-        b"if_inet6" => crate::ip6::proc_if_inet6(&mut w),
+        b"dhcp6" | b"nic" | b"loshard" | b"wifi" if ns != 0 => {}
+        b"fib_trie" => { let _ = w.write_str("Main:\n  +-- 0.0.0.0/0\n"); }
+        b"route" => route(&mut w, ns),
+        b"dev"   => dev(&mut w, ns),
+        b"tcp"   => inet(&mut w, true, ns),
+        b"udp"   => inet(&mut w, false, ns),
+        b"unix"  => unix(&mut w, ns),
+        b"if_inet6" => crate::ip6::proc_if_inet6(&mut w, ns),
         b"dhcp6" => crate::dhcp6::proc_dhcp6(&mut w),
-        b"ipv6_route" => crate::ip6::proc_ipv6_route(&mut w),
+        b"ipv6_route" => crate::ip6::proc_ipv6_route(&mut w, ns),
         b"nic"   => nic(&mut w),
-        b"tcpsnd" => tcpsnd(&mut w),
-        b"listen" => super::listen::proc_listen(&mut w),
+        b"tcpsnd" => tcpsnd(&mut w, ns),
+        b"listen" => super::listen::proc_listen(&mut w, ns),
         b"loshard" => crate::shard::proc_loshard(&mut w),
-        b"igmp"  => crate::mcast::proc_igmp(&mut w),
-        b"igmp6" => crate::mcast::proc_igmp6(&mut w),
+        b"igmp"  => crate::mcast::proc_igmp(&mut w, ns),
+        b"igmp6" => crate::mcast::proc_igmp6(&mut w, ns),
         b"wifi"  => {
             let mut t = alloc::string::String::new();
             drivers::iwlwifi::scan_lines(&mut t);
@@ -214,15 +218,30 @@ pub fn generate(name: &[u8], out: &mut Text) -> bool {
                 }
             }
         }
-        b"tcp6" => inet6(&mut w, true),
-        b"udp6" => inet6(&mut w, false),
-        b"raw" => raw(&mut w),
-        b"raw6" => raw6(&mut w),
-        b"packet" => crate::packet::proc_packet(&mut w, sched::ns::netns_of(sched::current_pid())),
-        _ => return false,
+        b"tcp6" => inet6(&mut w, true, ns),
+        b"udp6" => inet6(&mut w, false, ns),
+        b"raw" => raw(&mut w, ns),
+        b"raw6" => raw6(&mut w, ns),
+        b"packet" => crate::packet::proc_packet(&mut w, ns),
+        _ => {}
     }
-    true
 }
+
+/// The stacks of namespace `ns`. (Those of one that has ended stay for a while, and its number may be another's by then: the
+/// namespace's own list tells.) Takes the interface table's lock: not under a stack's.
+pub(crate) fn sids(ns: u16) -> Vec<Sid> {
+    let mut v = Vec::new();
+    if ns == 0 {
+        v.push(LO);
+        v.extend(iface::nic_sids());
+        v.extend(crate::shard::built_sids());
+    }
+    v.extend(crate::vif::ns_sids_dyn(ns));
+    v
+}
+
+/// The owner of a socket as the reader's user namespace calls it.
+fn uid_of(pid: u32) -> u32 { sched::ns::view_id(0, sched::euid_of(pid)) }
 
 struct Out<'a>(&'a mut Text);
 
@@ -251,8 +270,8 @@ fn mask_of(prefix: u8) -> [u8; 4] {
 
 /// /proc/net/route: the main table, which is each interface's default route
 /// plus its lease's on-link subnet (the loopback stack's 127/8 is in Linux's
-/// local table, not here).
-fn route(w: &mut Out) {
+/// local table, not here), then the routes of its tun, veth and bridge links.
+fn route(w: &mut Out, ns: u16) {
     let start = w.0.len();
     let _ = w.write_str("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT");
     w.pad_line(start, 127);
@@ -261,7 +280,7 @@ fn route(w: &mut Out) {
     // Lowest metric first, so a reader taking the first default route (as
     // `nettest` and most scripts do) gets the one new flows use. A netif
     // without carrier is listed last: it takes no new flows.
-    let mut nifs: Vec<_> = drivers::netdev::iter().map(|n| (n, iface::rt(n.id))).collect();
+    let mut nifs: Vec<_> = drivers::netdev::iter().filter(|_| ns == 0).map(|n| (n, iface::rt(n.id))).collect();
     nifs.sort_by_key(|(n, r)| (!r.carrier, r.metric, n.id));
     for (nif, r) in nifs {
         let cfg = match r.cfg { Some(c) => c, None => continue };
@@ -281,19 +300,28 @@ fn route(w: &mut Out) {
                        name, hex_ip(net), 0, RTF_UP, metric, hex_ip(mask));
         w.pad_line(start, 127);
     }
+    let links = crate::sysnet::links(ns);
+    for r in crate::tunbe::routes(ns) {
+        let Some(l) = links.iter().find(|l| l.index == r.oif) else { continue };
+        let start = w.0.len();
+        let _ = write!(w, "{}\t{:08X}\t{:08X}\t{:04X}\t0\t0\t0\t{:08X}\t0\t0\t0",
+                       l.name, hex_ip(r.dst), hex_ip(r.gw.unwrap_or([0; 4])), RTF_UP | if r.gw.is_some() { RTF_GATEWAY } else { 0 },
+                       hex_ip(mask_of(r.prefix)));
+        w.pad_line(start, 127);
+    }
 }
 
 /// /proc/net/dev. lo's traffic never leaves smoltcp's Loopback phy and is not
 /// counted; a netif counts frames at the driver boundary, a tun/tap, veth or
-/// bridge at its queues (`sysnet::links`). The reader's namespace only.
-fn dev(w: &mut Out) {
+/// bridge at its queues (`sysnet::links`).
+fn dev(w: &mut Out, ns: u16) {
     let _ = w.write_str("Inter-|   Receive                                                |  Transmit\n");
     let _ = w.write_str(" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n");
     let mut line = |name: &str, rb: u64, rp: u64, rd: u64, tb: u64, tp: u64, td: u64| {
         let _ = write!(w, "{:>6}: {:7} {:7} {:4} {:4} {:4} {:5} {:10} {:9} {:8} {:7} {:4} {:4} {:4} {:5} {:7} {:10}\n",
                        name, rb, rp, 0, rd, 0, 0, 0, 0, tb, tp, 0, td, 0, 0, 0, 0);
     };
-    for l in crate::sysnet::links(sched::ns::netns_of(sched::current_pid())) {
+    for l in crate::sysnet::links(ns) {
         line(&l.name, l.rx[0], l.rx[1], l.rx[2], l.tx[0], l.tx[1], l.tx[2]);
     }
 }
@@ -301,7 +329,7 @@ fn dev(w: &mut Out) {
 /// One socket-table entry, copied out so no table lock is held while the
 /// stacks are consulted.
 #[derive(Clone, Copy)]
-struct Snap { pid: u32, state: SockState, sock_type: u8, domain: u8, bound_port: u16, ofd: u32 }
+struct Snap { pid: u32, ns: u16, state: SockState, sock_type: u8, domain: u8, bound_port: u16, ofd: u32 }
 
 /// Every live entry of `domain`, one per open file description (a socket
 /// shared by fork or dup appears once, under the first table holding it).
@@ -316,7 +344,7 @@ fn snapshot(domain: usize) -> Option<Vec<Snap>> {
             if !e.in_use || e.domain as usize != domain { continue; }
             if e.ofd != 0 && v.iter().any(|s| s.ofd == e.ofd) { continue; }
             v.try_reserve(1).ok()?;
-            v.push(Snap { pid: t.pid, state: e.state, sock_type: e.sock_type,
+            v.push(Snap { pid: t.pid, ns: e.netns(), state: e.state, sock_type: e.sock_type,
                           domain: e.domain, bound_port: e.bound_port, ofd: e.ofd });
         }
     }
@@ -369,7 +397,7 @@ fn a16(a: IpAddress) -> [u8; 16] {
 }
 
 /// /proc/net/tcp6 and udp6.
-fn inet6(w: &mut Out, tcp_wanted: bool) { inet_fam(w, tcp_wanted, true) }
+fn inet6(w: &mut Out, tcp_wanted: bool, ns: u16) { inet_fam(w, tcp_wanted, true, ns) }
 
 /// Format an address for the v4 (`v6` false) or v6 table.
 fn fa(a: &([u8; 16], u16), v6: bool) -> alloc::string::String {
@@ -381,10 +409,10 @@ fn fa(a: &([u8; 16], u16), v6: bool) -> alloc::string::String {
 
 /// /proc/net/tcpsnd (LeandrOS-specific): the sender state of every TCP socket
 /// that has data in flight or queued (see `SenderSnapshot`).
-fn tcpsnd(w: &mut Out) {
+fn tcpsnd(w: &mut Out, ns: u16) {
     let _ = writeln!(w, "local-remote una nxt flight wnd ws mss q nagle timer t_ms delay srtt rttvar rto rc dup rec cwnd ssth sent rtx acks dupacks rtofired fast partial bytes_acked");
     let now = crate::stack_now();
-    for sid in 0..MAX_STACKS as Sid {
+    for sid in sids(ns) {
         let stack = stack_for(sid);
         let Some(s) = stack.as_ref() else { continue };
         for (_, sock) in s.socket_set.iter() {
@@ -402,9 +430,9 @@ fn tcpsnd(w: &mut Out) {
 }
 
 /// /proc/net/tcp (`tcp`) or /proc/net/udp.
-fn inet(w: &mut Out, tcp_wanted: bool) { inet_fam(w, tcp_wanted, false) }
+fn inet(w: &mut Out, tcp_wanted: bool, ns: u16) { inet_fam(w, tcp_wanted, false, ns) }
 
-fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool) {
+fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool, ns: u16) {
     let start = w.0.len();
     if v6 {
         let _ = w.write_str(if tcp_wanted {
@@ -424,8 +452,8 @@ fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool) {
     let mut rows: Vec<InetRow> = Vec::new();
     let Some(snaps) = snapshot(if v6 { AF_INET6 } else { AF_INET }) else { w.0.set_oom(); return };
     for s in snaps {
-        if s.sock_type != want_type { continue; }
-        let uid = sched::euid_of(s.pid);
+        if s.sock_type != want_type || s.ns != ns { continue; }
+        let uid = uid_of(s.pid);
         let row = match s.state {
             // rx_queue of a listener: connections waiting for accept(), as
             // on Linux.
@@ -455,7 +483,10 @@ fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool) {
     if tcp_wanted {
         // Connections whose fd is closed but which are still shutting down
         // (FIN_WAIT, LAST_ACK, ...): Linux lists them too, owned by nobody.
-        for sid in 0..MAX_STACKS as Sid {
+        // Whether the socket was a v4 or a v6 one is gone with the fd; the
+        // addresses tell which table shows it.
+        let root = sched::ns::view_id(0, 0);
+        for sid in sids(ns) {
             let mut handles: Vec<SocketHandle> = Vec::new();
             match stack_for(sid).as_ref() {
                 Some(s) if handles.try_reserve_exact(s.orphans.len()).is_ok() => handles.extend(s.orphans.iter().map(|&(h, ..)| h)),
@@ -464,9 +495,10 @@ fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool) {
             }
             for h in handles {
                 if let Some((st, l, r, tx, rx)) = tcp_info(sid, h) {
+                    if l.or(r).is_some_and(|e| matches!(e.addr, IpAddress::Ipv6(_))) != v6 { continue; }
                     if rows.try_reserve(1).is_err() { w.0.set_oom(); return; }
                     rows.push(InetRow { local: ep4(l), remote: ep4(r), st: tcp_st(st),
-                                        txq: tx, rxq: rx, uid: 0, inode: 0 });
+                                        txq: tx, rxq: rx, uid: root, inode: 0 });
                 }
             }
         }
@@ -490,28 +522,28 @@ fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool) {
 /// /proc/net/raw: the AF_INET SOCK_RAW sockets. The only raw protocol is
 /// ICMP, so each row's local "port" is IPPROTO_ICMP (1), as on Linux; st 07
 /// (TCP_CLOSE) because a raw socket is never connected here.
-fn raw(w: &mut Out) {
+fn raw(w: &mut Out, ns: u16) {
     let _ = w.write_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
     let mut sl = 0;
     for s in snapshot(AF_INET).unwrap_or_else(|| { w.0.set_oom(); Vec::new() }) {
-        if s.sock_type != SOCK_RAW as u8 { continue; }
+        if s.sock_type != SOCK_RAW as u8 || s.ns != ns { continue; }
         if !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { continue; }
         let _ = writeln!(w, "{:4}: {:08X}:{:04X} {:08X}:{:04X} 07 00000000:00000000 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
-                         sl, 0, 1, 0, 0, sched::euid_of(s.pid), 0, s.ofd);
+                         sl, 0, 1, 0, 0, uid_of(s.pid), 0, s.ofd);
         sl += 1;
     }
 }
 
 /// /proc/net/raw6: the AF_INET6 ICMPv6 sockets (local "port" is IPPROTO_ICMPV6, 58).
-fn raw6(w: &mut Out) {
+fn raw6(w: &mut Out, ns: u16) {
     let _ = w.write_str("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
     let mut sl = 0;
     for s in snapshot(AF_INET6).unwrap_or_else(|| { w.0.set_oom(); Vec::new() }) {
-        if s.sock_type != SOCK_RAW as u8 { continue; }
+        if s.sock_type != SOCK_RAW as u8 || s.ns != ns { continue; }
         if !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { continue; }
         let z = ([0u8; 16], 58u16);
         let _ = writeln!(w, "{:4}: {} {} 07 00000000:00000000 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
-                         sl, fa(&z, true), fa(&([0u8; 16], 0), true), sched::euid_of(s.pid), 0, s.ofd);
+                         sl, fa(&z, true), fa(&([0u8; 16], 0), true), uid_of(s.pid), 0, s.ofd);
         sl += 1;
     }
 }
@@ -519,7 +551,7 @@ fn raw6(w: &mut Out) {
 /// /proc/net/unix. Path is the bound address of a listener (`@name` for the
 /// abstract namespace); connected ends show none, since which listener
 /// accepted them is not recorded per end.
-fn unix(w: &mut Out) {
+fn unix(w: &mut Out, ns: u16) {
     let _ = w.write_str("Num       RefCount Protocol Flags    Type St Inode Path\n");
     const SS_UNCONNECTED: u8 = 1;
     const SS_CONNECTING: u8 = 2;
@@ -528,7 +560,7 @@ fn unix(w: &mut Out) {
     let Some(snaps) = snapshot(AF_UNIX) else { w.0.set_oom(); return };
     let mut rows: Vec<(u32, u16, u8, u32, Option<usize>)> = Vec::new(); // flags, type, st, inode, bound_idx
     if rows.try_reserve_exact(snaps.len()).is_err() { w.0.set_oom(); return; }
-    for s in snaps.iter() {
+    for s in snaps.iter().filter(|s| s.ns == ns) {
         let ty = s.sock_type as u16;
         let row = match s.state {
             SockState::UnixListening { bound_idx } => (if unix_listening(bound_idx) { SO_ACCEPTCON } else { 0 }, ty, SS_UNCONNECTED, s.ofd, Some(bound_idx)),

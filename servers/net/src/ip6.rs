@@ -145,9 +145,8 @@ pub(crate) fn sync(nif: netdev::Netif, admin_down: bool) {
 }
 
 /// `/proc/net/if_inet6`: `addr ifindex prefixlen scope flags name`, hex.
-pub(crate) fn proc_if_inet6(out: &mut impl Write) {
-    // A task in another netns sees that netns's own links (its lo and vifs), not the NICs.
-    let ns = sched::ns::netns_of(sched::current_pid() as u32);
+pub(crate) fn proc_if_inet6(out: &mut impl Write, ns: u16) {
+    // Another netns has its own links (its lo and vifs), not the NICs.
     if ns != 0 {
         if !lo_addrs6(ns).is_empty() { let _ = writeln!(out, "00000000000000000000000000000001 01 80 10 80       lo"); }
         crate::tunbe::proc_if_inet6(out, ns);
@@ -676,7 +675,21 @@ fn slaac_inner(nif: netdev::Netif, s: &mut crate::NetStack, admin_down: bool, no
 }
 
 /// `/proc/net/ipv6_route`: `dest plen src slen nexthop metric refcnt use flags dev`.
-pub(crate) fn proc_ipv6_route(out: &mut impl Write) {
+/// The NICs' routes belong to namespace 0; every namespace has those of its tun, veth and bridge links.
+pub(crate) fn proc_ipv6_route(out: &mut impl Write, ns: u16) {
+    let hex = |o: &mut dyn Write, a: &[u8; 16]| { for b in a { let _ = write!(o, "{:02x}", b); } };
+    let z = [0u8; 16];
+    if ns == 0 { nic_routes(out); }
+    let links = crate::sysnet::links(ns);
+    for r in crate::tunbe::routes6(ns) {
+        let Some(l) = links.iter().find(|l| l.index == r.oif) else { continue };
+        hex(out, &r.dst); let _ = write!(out, " {:02x} ", r.plen); hex(out, &z); let _ = write!(out, " 00 ");
+        hex(out, &r.gw.unwrap_or(z));
+        let _ = writeln!(out, " {:08x} 00000000 00000000 {:08x} {:>8}", r.metric, if r.gw.is_some() { 3 } else { 1 }, l.name);
+    }
+}
+
+fn nic_routes(out: &mut impl Write) {
     let hex = |o: &mut dyn Write, a: &[u8; 16]| { for b in a { let _ = write!(o, "{:02x}", b); } };
     let z = [0u8; 16];
     let nm = |sid: Sid| netdev::iter().find(|n| iface::sid_of(n.id) == sid).map(|n| alloc::string::String::from(n.name()));

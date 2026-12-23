@@ -12,6 +12,12 @@ static OWNER: AtomicU16 = AtomicU16::new(0);
 pub fn set_owner(id: KmodId) { OWNER.store(id.0, Ordering::SeqCst); }
 pub fn owner() -> KmodId { KmodId(OWNER.load(Ordering::SeqCst)) }
 
+/// A setting of the module that may change at any moment, `/sys/module/<module>/parameters/<name>`: a number from 0 to `max`.
+/// Dropped with the module. Err = -errno.
+pub fn param_register(name: &str, max: u64, get: kmod_abi::KParamGetFn, set: kmod_abi::KParamSetFn, ctx: usize) -> Result<(), i32> {
+    match unsafe { kmod_abi::sys::kapi_param_register(owner(), name.as_ptr(), name.len(), max, get, set, ctx) } { 0 => Ok(()), e => Err(e) }
+}
+
 pub mod blk;
 pub mod ksync;
 pub mod plat;

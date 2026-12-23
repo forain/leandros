@@ -130,7 +130,14 @@ impl RegKind {
     pub const ACPI_NOTIFY: RegKind = RegKind(35);
     /// The powercap provider's `KPowercapOps` table (`kapi_powercap_register`); withdrawn on unload.
     pub const POWERCAP: RegKind = RegKind(36);
+    /// A setting under `/sys/module/<module>/parameters` (`kapi_param_register`); dropped on unload.
+    pub const PARAM: RegKind = RegKind(37);
 }
+
+/// `ctx` -> the value in force.
+pub type KParamGetFn = extern "C" fn(usize) -> u64;
+/// `(ctx, value)`: 0, or -errno (the value stays as it was).
+pub type KParamSetFn = extern "C" fn(usize, u64) -> i32;
 
 /// One raw I2C message of `KI2cAdapterOps::master_xfer`. `buf` is kernel memory of `len` bytes.
 #[repr(C)]
@@ -572,6 +579,7 @@ pub mod sys {
     pub type PmRegisterFn = unsafe extern "C" fn(KmodId, Option<super::KPmFn>, Option<super::KPmFn>,
                                                  Option<super::KPmFn>, usize) -> i32;
 
+    pub type ParamRegisterFn = unsafe extern "C" fn(KmodId, *const u8, usize, u64, super::KParamGetFn, super::KParamSetFn, usize) -> i32;
     extern "C" {
         pub fn kapi_pci_enable(bdf: u32, bus_master: bool) -> i32;
         pub fn kapi_pci_find_cap(bdf: u32, cap_id: u8) -> u16;
@@ -809,6 +817,9 @@ pub mod sys {
         pub fn kapi_secret_peek(owner: KmodId, key: *const u8, klen: usize, buf: *mut u8, cap: usize) -> isize;
         pub fn kapi_ext_event_stats(out: *mut u64) -> i32;
         pub fn kapi_proc_prime(buf: *mut u8, cap: usize) -> isize;
+        /// A setting of the module that may change at any moment: `/sys/module/<module>/parameters/<name>`, a number from 0 to
+        /// `max`, mode 0644. The calls come from process context and stop with the unload. 0, -17 the name is taken, -22, -12, -19.
+        pub fn kapi_param_register(owner: KmodId, name: *const u8, len: usize, max: u64, get: super::KParamGetFn, set: super::KParamSetFn, ctx: usize) -> i32;
         pub fn kapi_wq_create(owner: KmodId, name: *const u8, len: usize) -> usize;
         pub fn kapi_wq_queue(owner: KmodId, wq: usize, f: Option<extern "C" fn(usize)>, ctx: usize) -> i32;
         pub fn kapi_wq_flush(owner: KmodId, wq: usize) -> i32;
