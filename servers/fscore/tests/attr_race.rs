@@ -1,0 +1,102 @@
+//! chmod, chown and the set-id kill of a write act on the inode that the caller's rights were checked with: what happens
+//! between the check and the change makes them look again.
+use fscore::proto::*;
+use fscore::serve::{Host, Serve};
+use fscore::testfs::RamFs;
+use fscore::*;
+use ipc::Message;
+use std::sync::{Arc, Mutex};
+
+/// The process number is the user: 0 is root.
+struct Users;
+impl Host for Users {
+    fn cred(&self, pid: u32) -> xattr::Cred { if pid == 0 { xattr::Cred::ROOT } else { xattr::Cred::new(pid, pid) } }
+    fn cstr<'a>(&self, p: u64) -> &'a [u8] { unsafe { core::ffi::CStr::from_ptr(p as *const _).to_bytes() } }
+    fn put(&self, _: u64, _: &[u8]) -> bool { true }
+    fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+    fn write_statfs(&self, _: u64, _: &StatFs) {}
+    fn now_ns(&self) -> u64 { 0 }
+    fn strict_links(&self) -> bool { false }
+    fn redirect(&self, _: &[u8], _: &[u8]) {}
+}
+
+/// A file system that lets another change in before the next `setattr`.
+struct Between { inner: Arc<RamFs>, first: Mutex<Option<SetAttr>> }
+impl SuperOps for Between {
+    fn info(&self) -> FsInfo { self.inner.info() }
+    fn root(&self) -> Ino { self.inner.root() }
+    fn statfs(&self) -> R<StatFs> { self.inner.statfs() }
+    fn sync_fs(&self, w: bool) -> R<()> { self.inner.sync_fs(w) }
+    fn iget(&self, i: Ino, g: Gen) -> R<Attr> { self.inner.iget(i, g) }
+    fn trait_mutations(&self) -> bool { true }
+}
+impl InodeOps for Between {
+    fn lookup(&self, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.inner.lookup(d, n, cx) }
+    fn getattr(&self, i: Ino) -> R<Attr> { self.inner.getattr(i) }
+    fn setattr(&self, i: Ino, s: &SetAttr, cx: &Cx) -> R<Attr> {
+        let first = self.first.lock().unwrap().take();
+        if let Some(f) = first { self.inner.setattr(i, &f, &Cx::root()).unwrap(); }
+        self.inner.setattr(i, s, cx)
+    }
+    fn readdir(&self, d: Ino, c: u64, p: bool, s: &mut dyn DirSink) -> R<()> { self.inner.readdir(d, c, p, s) }
+    fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { self.inner.readlink(i, o) }
+    fn create(&self, d: Ino, n: &[u8], k: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { self.inner.create(d, n, k, m, cx) }
+    fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.inner.link(i, d, n, cx) }
+    fn unlink(&self, d: Ino, n: &[u8], r: bool, cx: &Cx) -> R<()> { self.inner.unlink(d, n, r, cx) }
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.inner.rename(od, on, nd, nn, f, cx) }
+    fn xattr_get(&self, i: Ino, ns: XattrNs, n: &[u8], out: &mut Vec<u8>) -> R<usize> { self.inner.xattr_get(i, ns, n, out) }
+}
+impl FileOps for Between { fn fsync(&self, i: Ino, f: Fh, d: bool) -> R<()> { self.inner.fsync(i, f, d) } }
+impl AddressSpaceOps for Between {}
+
+/// A file of `uid` with `mode`; `first` is what comes in between; then (result of `op`, owner, group, mode).
+fn race(uid: u32, mode: u32, first: SetAttr, op: impl Fn(&Serve, u64, Ino) -> i64) -> (i64, u32, u32, u32) {
+    let ram = RamFs::new();
+    let f = ram.create(ram.root(), b"f", NewNode::Reg, 0o644, &Cx::root()).unwrap().ino;
+    ram.setattr(f, &SetAttr { mask: sa::UID | sa::GID, uid, gid: uid, ..SetAttr::default() }, &Cx::root()).unwrap();
+    ram.setattr(f, &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &Cx::root()).unwrap();
+    let fs = Arc::new(Between { inner: ram.clone(), first: Mutex::new(Some(first)) });
+    let sv = Serve::new(fs, "/mnt");
+    let name = std::ffi::CString::new("/mnt/f").unwrap();
+    let r = op(&sv, name.as_ptr() as u64, f);
+    let a = ram.getattr(f).unwrap();
+    (r, a.uid, a.gid, a.mode & 0o7777)
+}
+fn call(sv: &Serve, pid: u32, tag: u64, args: &[u64]) -> i64 {
+    let mut m = Message::empty();
+    m.tag = tag;
+    for (i, a) in args.iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&a.to_le_bytes()); }
+    i64::from_le_bytes(sv.handle(&Users, &m, pid).data[..8].try_into().unwrap())
+}
+fn owner(uid: u32) -> SetAttr { SetAttr { mask: sa::UID | sa::GID, uid, gid: uid, ..SetAttr::default() } }
+fn mode(mode: u32) -> SetAttr { SetAttr { mask: sa::MODE, mode, ..SetAttr::default() } }
+
+#[test]
+fn chmod_is_refused_when_the_file_was_given_away() {
+    for to in [0, 2] {
+        assert_eq!(race(1, 0o755, owner(to), |sv, f, _| call(sv, 1, VFS_CHMOD, &[f, 0o4755])), (-1, to, to, 0o755));
+        assert_eq!(race(1, 0o755, owner(to), |sv, f, _| call(sv, 1, VFS_CHOWN, &[f, u32::MAX as u64, 1])), (-1, to, to, 0o755));
+    }
+    // root may still; the new owner may where the old one was in the way
+    assert_eq!(race(1, 0o755, owner(2), |sv, f, _| call(sv, 0, VFS_CHMOD, &[f, 0o700])), (0, 2, 2, 0o700));
+}
+
+#[test]
+fn chmod_asks_for_the_group_of_that_moment() {
+    let group = SetAttr { mask: sa::GID, gid: 5, ..SetAttr::default() };
+    assert_eq!(race(1, 0o755, group, |sv, f, _| call(sv, 1, VFS_CHMOD, &[f, 0o2755])), (0, 1, 5, 0o755));
+}
+
+#[test]
+fn chown_keeps_a_chmod_that_came_first() {
+    let give = |sv: &Serve, f, _| call(sv, 0, VFS_CHOWN, &[f, 2, 2]);
+    assert_eq!(race(1, 0o4755, mode(0o600), give), (0, 2, 2, 0o600));
+    assert_eq!(race(1, 0o755, mode(0o6750), give), (0, 2, 2, 0o750));
+}
+
+#[test]
+fn a_write_keeps_a_chmod_that_came_first() {
+    let kill = |sv: &Serve, _, i: Ino| sv.kill_priv(&Users, i.0, &xattr::Cred::new(3, 3), &Cx::root()).map_or_else(|e| -(e.0 as i64), |_| 0);
+    assert_eq!(race(1, 0o4777, mode(0o600), kill), (0, 1, 1, 0o600));
+    assert_eq!(race(1, 0o4777, mode(0o4722), kill), (0, 1, 1, 0o722));
+}

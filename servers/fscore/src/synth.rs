@@ -901,6 +901,8 @@ impl InodeOps for Synth {
     fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
         // sa::SIZE (O_TRUNC) is ignored like Linux kernfs: attributes have no stored length.
         let mut st = self.st.lock();
+        let a = self.attr_of(&st, ino.0)?;
+        if !sa.same(a.uid, a.gid, a.mode) { return Err(EAGAIN); }
         let n = st.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
         if sa.mask & sa::MODE != 0 { n.mode = Some(sa.mode & 0o7777); }
         if sa.mask & sa::UID != 0 { n.uid = Some(sa.uid); }

@@ -182,6 +182,11 @@ impl InodeOps for VfsFs {
     fn getattr(&self, ino: Ino) -> R<Attr> { Ok(attr_of(&self.st(&self.path(ino)?)?)) }
     fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
         let p = self.path(ino)?;
+        if sa.mask & sa::IF_SAME != 0 {
+            // Not in one hold with the change: these calls go by path, each with a lock of its own.
+            let a = attr_of(&self.st(&p)?);
+            if !sa.same(a.uid, a.gid, a.mode) { return Err(EAGAIN); }
+        }
         if sa.mask & sa::MODE != 0 { real::chmod(self.pid, &p, sa.mode & 0o7777).map_err(en)?; }
         if sa.mask & (sa::UID | sa::GID) != 0 {
             let u = if sa.mask & sa::UID != 0 { sa.uid } else { u32::MAX };
