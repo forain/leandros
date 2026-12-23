@@ -7665,7 +7665,8 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         // stale pool path) is exec'd through the VFS' by-identity route.
         let host = if match vfs::vfs_get_node_kind(current_pid(), dirfd) {
                 Some(vfs::VnodeKind::TmpFile { .. }) => true,
-                Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_some(),
+                Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_some()
+                    || fscore::serve::get(port).is_some_and(|s| s.is_unnamed(file_id as u64)),
                 _ => false,
             } {
             alloc::format!("/proc/self/fd/{}", dirfd).into_bytes()
@@ -14284,7 +14285,8 @@ fn utimens_resolve(sec: i64, nsec: i64, now: (i64, i64)) -> Result<(i64, i64, bo
 /// Send a resolved `VFS_UTIMENS`/`VFS_LUTIMENS`/`VFS_FUTIMENS`.
 fn utimens_send(tag: u64, target: u64, at: (i64, i64, bool), mt: (i64, i64, bool)) -> isize {
     let mut flags = 0u64;
-    if at.2 || mt.2 { flags |= vfs::UTIMENS_EXPLICIT; }
+    // Write permission is enough for "both now" only: one time left alone counts as chosen (Linux ATTR_TIMES_SET).
+    if at.2 || mt.2 || at.1 == vfs::UTIME_OMIT || mt.1 == vfs::UTIME_OMIT { flags |= vfs::UTIMENS_EXPLICIT; }
     let pid = current_pid();
     let msg = make_vfs_msg(tag, &[target, at.0 as u64, at.1 as u64, mt.0 as u64, mt.1 as u64, flags]);
     if tag == vfs::VFS_FUTIMENS { return on_file(target as usize, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file))); }
@@ -14707,18 +14709,32 @@ fn sys_linkat(
     const AT_SYMLINK_FOLLOW: usize = 0x400;
     const AT_EMPTY_PATH: usize = 0x1000;
     // linkat(fd, "", .., AT_EMPTY_PATH) and linkat(AT_FDCWD, "/proc/self/fd/N", .., AT_SYMLINK_FOLLOW) name the open file
-    // itself (the way an O_TMPFILE descriptor gets its name).
+    // itself (the way an O_TMPFILE descriptor gets its name). `/proc/<pid>/fd/N` of another process does too, for a caller
+    // that may look into that process.
+    let mut of = current_pid();
     let by_fd: Option<usize> = match copy_user_path(oldpath_ptr) {
         Ok(raw) if raw.is_empty() && flags & AT_EMPTY_PATH != 0 => Some(olddirfd as u32 as usize),
-        Ok(raw) if flags & AT_SYMLINK_FOLLOW != 0 => match proc_own_fd(&raw) { Some((fd, b"")) => Some(fd), _ => None },
+        Ok(raw) if flags & AT_SYMLINK_FOLLOW != 0 => match proc_any_fd(&raw) {
+            Some((pid, fd, b"")) => {
+                if sched::tgid_of(pid) != sched::current_tgid() {
+                    if sched::exists_probe(pid) != 0 { return -2; }
+                    if !proc_link_allowed(pid) { return -13; }
+                    of = pid;
+                }
+                Some(fd)
+            }
+            _ => None,
+        },
         _ => None,
     };
+    let mounted = by_fd.filter(|&fd| matches!(vfs::vfs_get_node_kind(of, fd), Some(vfs::VnodeKind::MountedFile { .. })));
     let old = match by_fd {
-        Some(fd) => match fd_host_path(fd) { Some(h) => KPath::raw(&h), None => return -2 },
+        Some(fd) => match fd_host_path_of(of, fd) { Some(h) => KPath::raw(&h), None => return -2 },
         None => match resolve_at_path(olddirfd, oldpath_ptr) { Ok(p) => p, Err(e) => return e },
     };
     let new = match resolve_at_path_ex(newdirfd, newpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
-    let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64]);
+    let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64, mounted.map_or(0, |fd| fd as u64 + 1), 0,
+                                            if of == current_pid() { 0 } else { of as u64 }]);
     vfs_reply_val(&vfs::handle(&msg, current_pid()))
 }
 
@@ -15689,6 +15705,12 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], fd: usize) -> Result<KPath, isize
 /// the caller's own descriptor table only (`self`, `thread-self` or a pid of
 /// the calling thread group).
 fn proc_own_fd(p: &[u8]) -> Option<(usize, &[u8])> {
+    let (pid, fd, below) = proc_any_fd(p)?;
+    (sched::tgid_of(pid) == sched::current_tgid()).then_some((fd, below))
+}
+
+/// `/proc/<pid>/fd/N[/rest]` of any process → (pid, N, rest). The caller checks that it may look there.
+fn proc_any_fd(p: &[u8]) -> Option<(u32, usize, &[u8])> {
     let (pid, rest) = proc_magic(p, b"fd")?;
     let rest = rest.strip_prefix(b"/")?;
     let (num, below) = match rest.iter().position(|&b| b == b'/') {
@@ -15696,10 +15718,9 @@ fn proc_own_fd(p: &[u8]) -> Option<(usize, &[u8])> {
         None => (rest, &b""[..]),
     };
     if num.is_empty() || num.len() >= 10 || !num.iter().all(|d| d.is_ascii_digit()) { return None; }
-    if sched::tgid_of(pid) != sched::current_tgid() { return None; }
     let mut fd = 0usize;
     for &d in num { fd = fd * 10 + (d - b'0') as usize; }
-    Some((fd, below))
+    Some((pid, fd, below))
 }
 
 /// A host-absolute (backing) path as the calling task sees it: alias mounts
@@ -15876,7 +15897,10 @@ fn fd_abs_path(fd: usize) -> Option<Vec<u8>> {
 }
 
 /// The host-absolute (backing) path `fd` was opened by; see [`fd_abs_path`].
-fn fd_host_path(fd: usize) -> Option<Vec<u8>> {
+fn fd_host_path(fd: usize) -> Option<Vec<u8>> { fd_host_path_of(current_pid(), fd) }
+
+/// [`fd_host_path`] of a descriptor of process `pid`.
+fn fd_host_path_of(pid: u32, fd: usize) -> Option<Vec<u8>> {
     // Descriptors the VFS does not own at all (sockets, epoll) would be
     // misinterpreted as VFS fd numbers — reject them up front.
     if fd >= net_server::SOCK_FD_BASE { return None; }
@@ -15885,7 +15909,7 @@ fn fd_host_path(fd: usize) -> Option<Vec<u8>> {
     out.resize(HOST_PATH_MAX, 0);
     let msg = make_vfs_msg(vfs::VFS_FD_PATH,
                            &[fd as u64, out.as_mut_ptr() as u64, HOST_PATH_MAX as u64]);
-    let n = vfs_reply_val(&vfs::handle(&msg, current_pid()));
+    let n = vfs_reply_val(&vfs::handle(&msg, pid));
     if n <= 0 { return None; }
     let n = n as usize;
     // Only a real absolute path can serve as a resolution base; the synthetic

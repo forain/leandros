@@ -1,0 +1,162 @@
+//! Host tests for who may open, link, stamp and remove a file through `serve::Serve`.
+use fscore::proto::*;
+use fscore::serve::{Host, Serve};
+use fscore::testfs::RamFs;
+use fscore::*;
+use ipc::Message;
+use std::sync::Arc;
+
+/// The process number is the user: 0 is root.
+struct Users;
+impl Host for Users {
+    fn cred(&self, pid: u32) -> xattr::Cred { if pid == 0 { xattr::Cred::ROOT } else { xattr::Cred::new(pid, pid) } }
+    fn cstr<'a>(&self, p: u64) -> &'a [u8] { unsafe { core::ffi::CStr::from_ptr(p as *const _).to_bytes() } }
+    fn put(&self, _: u64, _: &[u8]) -> bool { true }
+    fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+    fn write_statfs(&self, _: u64, _: &StatFs) {}
+    fn now_ns(&self) -> u64 { 0 }
+    fn strict_links(&self) -> bool { false }
+    fn redirect(&self, _: &[u8], _: &[u8]) {}
+}
+
+fn call(sv: &Serve, pid: u32, tag: u64, args: &[u64]) -> i64 {
+    let mut m = Message::empty();
+    m.tag = tag;
+    for (i, a) in args.iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&a.to_le_bytes()); }
+    i64::from_le_bytes(sv.handle(&Users, &m, pid).data[..8].try_into().unwrap())
+}
+fn p(s: &str) -> std::ffi::CString { std::ffi::CString::new(s).unwrap() }
+
+const O_RDWR: u64 = 2;
+const O_TMPFILE: u64 = 0o20200000;
+
+/// `/pub` (1777) and `/priv` (0700, of user 1).
+fn mount() -> (Arc<RamFs>, Arc<Serve>) {
+    let fs = RamFs::new();
+    let root = fs.root();
+    let cx = Cx::root();
+    fs.create(root, b"pub", NewNode::Dir, 0o1777, &cx).unwrap();
+    let d = fs.create(root, b"priv", NewNode::Dir, 0o700, &cx).unwrap();
+    fs.setattr(d.ino, &SetAttr { mask: sa::UID | sa::GID, uid: 1, gid: 1, ..SetAttr::default() }, &cx).unwrap();
+    (fs.clone(), Serve::new(fs, "/mnt"))
+}
+fn ino_of(fs: &RamFs, path: &[&[u8]]) -> Option<Ino> {
+    let mut d = fs.root();
+    for n in path { d = fs.lookup(d, n, &Cx::root()).ok()?.ino; }
+    Some(d)
+}
+
+#[test]
+fn unnamed_file_has_no_name() {
+    let (fs, sv) = mount();
+    for dir in ["/mnt/priv", "/mnt/pub"] {
+        let d = p(dir);
+        let fd = call(&sv, 1, VFS_OPEN, &[d.as_ptr() as u64, O_TMPFILE | O_RDWR, 0o666]);
+        assert!(fd >= 0);
+        assert!(sv.is_unnamed(fd as u64));
+        let ino = sv.file_info(fd as u64).unwrap().0;
+        for tail in ["", " (deleted)"] {
+            let (name, to) = (p(&format!("{dir}/#tmpfile:{ino}{tail}")), p("/mnt/pub/taken"));
+            for pid in [1, 2] {
+                assert!(call(&sv, pid, VFS_OPEN, &[name.as_ptr() as u64, O_RDWR, 0]) < 0);
+                assert!(sv.open_direct(&Users, name.as_bytes(), O_RDWR, pid).is_none_or(|v| v < 0));
+                assert!(call(&sv, pid, VFS_LINK, &[name.as_ptr() as u64, to.as_ptr() as u64, 0]) < 0);
+            }
+            assert!(ino_of(&fs, &[b"pub", b"taken"]).is_none());
+        }
+        // Through the descriptor it opens again, and gets a name.
+        assert!(sv.reopen_fid(&Users, fd as u64, O_RDWR, 1).unwrap() >= 0);
+        let (any, to) = (p("/mnt/gone"), p("/mnt/pub/named"));
+        assert_eq!(call(&sv, 1, VFS_LINK, &[any.as_ptr() as u64, to.as_ptr() as u64, fd as u64 + 1]), 0);
+        assert_eq!(ino_of(&fs, &[b"pub", b"named"]), Some(Ino(ino)));
+        assert!(!sv.is_unnamed(fd as u64));
+        assert_eq!(call(&sv, 1, VFS_UNLINK, &[to.as_ptr() as u64]), 0);
+    }
+}
+
+#[test]
+fn file_called_like_an_unnamed_one_is_itself() {
+    let (fs, sv) = mount();
+    let d = p("/mnt/pub");
+    let fd = call(&sv, 1, VFS_OPEN, &[d.as_ptr() as u64, O_TMPFILE | O_RDWR, 0o666]);
+    let ino = sv.file_info(fd as u64).unwrap().0;
+    let (name, to) = (p(&format!("/mnt/pub/#tmpfile:{ino}")), p("/mnt/pub/l"));
+    let own = call(&sv, 2, VFS_OPEN, &[name.as_ptr() as u64, O_RDWR | 0o100, 0o600]);
+    assert!(own >= 0);
+    assert!(!sv.is_unnamed(own as u64));
+    assert_eq!(call(&sv, 2, VFS_LINK, &[name.as_ptr() as u64, to.as_ptr() as u64, own as u64 + 1]), 0);
+    assert_eq!(ino_of(&fs, &[b"pub", b"l"]), Some(Ino(sv.file_info(own as u64).unwrap().0)));
+}
+
+#[test]
+fn one_time_now_needs_the_owner() {
+    const NOW: u64 = (1 << 30) - 1;
+    const OMIT: u64 = (1 << 30) - 2;
+    let (fs, sv) = mount();
+    let f = fs.create(fs.root(), b"f", NewNode::Reg, 0o666, &Cx::root()).unwrap().ino;
+    let old = SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: 1_000_000_007, mtime_ns: 2_000_000_009, ..SetAttr::default() };
+    fs.setattr(f, &old, &Cx::root()).unwrap();
+    let name = p("/mnt/f");
+    let set = |pid, an, mn| call(&sv, pid, VFS_UTIMENS, &[name.as_ptr() as u64, 0, an, 0, mn, UTIMENS_EXPLICIT]);
+    let times = || { let a = fs.getattr(f).unwrap(); (a.atime_ns, a.mtime_ns) };
+    let was = times();
+    for (an, mn) in [(NOW, OMIT), (OMIT, NOW), (5, NOW), (OMIT, 5)] { assert_eq!(set(1, an, mn), -1, "{an} {mn}"); }
+    assert_eq!(times(), was);
+    assert_eq!(set(1, OMIT, OMIT), 0);
+    assert_eq!(times(), was);
+    assert_eq!(set(1, NOW, NOW), 0);
+    assert_eq!(set(0, NOW, OMIT), 0);
+}
+
+#[test]
+fn noatime_is_for_the_owner() {
+    const O_NOATIME: u64 = 0o1000000;
+    let (fs, sv) = mount();
+    let f = fs.create(fs.root(), b"f", NewNode::Reg, 0o666, &Cx::root()).unwrap().ino;
+    fs.setattr(f, &SetAttr { mask: sa::UID, uid: 1, ..SetAttr::default() }, &Cx::root()).unwrap();
+    let name = p("/mnt/f");
+    let open = |pid, flags| call(&sv, pid, VFS_OPEN, &[name.as_ptr() as u64, flags, 0]);
+    assert!(open(0, O_NOATIME) >= 0);
+    assert!(open(1, O_NOATIME) >= 0);
+    let fd = open(2, 0);
+    assert!(fd >= 0);
+    assert_eq!(open(2, O_NOATIME), -1);
+    assert_eq!(sv.reopen_fid(&Users, fd as u64, O_NOATIME, 2), Some(-1));
+    assert!(open(2, O_NOATIME | 0o10000000) >= 0, "a path handle reads nothing");
+}
+
+/// In a sticky directory nobody else removes or moves away a file, however the names change at the same time.
+#[test]
+fn sticky_directory_keeps_a_new_file() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let (_fs, sv) = mount();
+    let done = AtomicBool::new(false);
+    let (x, y) = (p("/mnt/pub/x"), p("/mnt/pub/y"));
+    let make = |pid, n: &std::ffi::CString| call(&sv, pid, VFS_OPEN, &[n.as_ptr() as u64, O_RDWR | 0o300, 0o600]);
+    std::thread::scope(|s| {
+        // User 1 makes the file, and removes or moves whatever is there.
+        s.spawn(|| {
+            let mut i = 0u32;
+            while !done.load(SeqCst) {
+                let fd = make(1, &x);
+                if fd >= 0 { call(&sv, 1, VFS_CLOSE, &[fd as u64]); }
+                i += 1;
+                if i % 2 == 0 { call(&sv, 1, VFS_UNLINK, &[x.as_ptr() as u64]); }
+                else { call(&sv, 1, VFS_RENAME, &[x.as_ptr() as u64, y.as_ptr() as u64, 0]); call(&sv, 1, VFS_UNLINK, &[y.as_ptr() as u64]); }
+            }
+        });
+        let (mut made, mut lost) = (0u32, 0u32);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < end {
+            let fd = make(2, &x);
+            if fd < 0 { continue; }
+            made += 1;
+            for _ in 0..50 { std::hint::spin_loop(); }
+            if call(&sv, 2, VFS_UNLINK, &[x.as_ptr() as u64]) != 0 { lost += 1; }
+            call(&sv, 2, VFS_CLOSE, &[fd as u64]);
+        }
+        done.store(true, SeqCst);
+        assert!(made > 100, "the second user hardly got a turn: {made}");
+        assert_eq!(lost, 0, "of {made} files");
+    });
+}

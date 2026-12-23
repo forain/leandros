@@ -56,6 +56,7 @@ const O_TRUNC: u64 = 0o1000;
 const O_NOFOLLOW: u64 = 0o400000;
 const O_DIRECTORY: u64 = 0o200000;
 const O_PATH: u64 = 0o10000000;
+const O_NOATIME: u64 = 0o1000000;
 
 /// Everything the generic handler needs from the VFS side: user memory, stat layout, clock,
 /// credentials, redirect parking. Implemented once by the vfs crate.
@@ -278,12 +279,45 @@ impl Files {
         None
     }
     fn each_mut(&self, mut f: impl FnMut(&mut OFile)) { for s in &self.0[..FSHARDS] { for o in s.0.lock().iter_mut().flatten() { f(o); } } }
-    fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0[..FSHARDS].iter().any(|s| s.0.lock().iter().flatten().any(|o| f(o))) }
     fn clear(&self) { for s in &self.0[..FSHARDS] { let mut g = s.0.lock(); g.v.clear(); g.free.clear(); } }
     fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock())).sum() }
 }
 
+/// Locks for the names of sticky directories, by inode number.
+const NAME_LOCKS: usize = 16;
+/// A lock that is held across calls of the filesystem: it sleeps.
+struct NameLock {
+    #[cfg(feature = "kstore")] l: sched::ksync::KRawMutex,
+    #[cfg(not(feature = "kstore"))] l: core::sync::atomic::AtomicBool,
+}
+#[cfg(feature = "kstore")]
+impl NameLock {
+    const fn new() -> NameLock { NameLock { l: sched::ksync::KRawMutex::new() } }
+    /// False: the caller was killed while it waited.
+    fn lock(&self) -> bool { self.l.lock_killable() }
+    fn unlock(&self) { self.l.unlock() }
+}
+/// Host tests and builds without the scheduler.
+#[cfg(not(feature = "kstore"))]
+impl NameLock {
+    const fn new() -> NameLock { NameLock { l: core::sync::atomic::AtomicBool::new(false) } }
+    fn lock(&self) -> bool { while self.l.swap(true, SeqCst) { core::hint::spin_loop(); } true }
+    fn unlock(&self) { self.l.store(false, SeqCst) }
+}
+/// The locks of up to two directories, see [`Serve::hold_names`].
+struct NameHold<'a>([Option<&'a NameLock>; 2]);
+impl Drop for NameHold<'_> { fn drop(&mut self) { for l in self.0.iter().rev().flatten() { l.unlock(); } } }
+
 struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32 }
+
+/// The owner of the inode, or CAP_FOWNER over it: who may read without a trace (O_NOATIME, Linux `inode_owner_or_capable`).
+fn owns(c: &xattr::Cred, v: &IView) -> bool { c.euid == v.attr.uid || c.cap_inode(xattr::CAP_FOWNER, v.attr.uid, v.attr.gid) }
+
+/// Is `path` what `open_tmpfile` put down for the unnamed inode `ino`, `<dir>/#tmpfile:<ino>`?
+fn unnamed_path(ino: u64, path: &[u8]) -> bool {
+    path.rsplit(|&b| b == b'/').next().and_then(|n| n.strip_prefix(b"#tmpfile:".as_slice()))
+        .and_then(|n| core::str::from_utf8(n).ok()).and_then(|n| n.parse::<u64>().ok()) == Some(ino)
+}
 
 /// Cache statistics (`/proc`-style counters for the perf notes).
 #[derive(Default)]
@@ -331,6 +365,8 @@ pub struct Serve {
     /// Reads of this mount need the reader's pid only: `VFS_READ` gets a `Cx` without credentials.
     pub lean_read: core::sync::atomic::AtomicBool,
     walk_memo: Mutex<Vec<WMemo>>,
+    /// See [`Serve::hold_names`].
+    names: [NameLock; NAME_LOCKS],
     ns_gen: AtomicU64,
     /// Extra epoch source (a `fn() -> u64` as usize, 0 = none): folded into every cache epoch, so a mount whose attributes follow
     /// outside state (/proc owners follow task credentials) drops its cached entries when that state moves.
@@ -533,7 +569,7 @@ impl Serve {
         Arc::new(Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
+            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), names: [const { NameLock::new() }; NAME_LOCKS], ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             lc: (0..LC_CPUS).map(|_| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }).collect::<Vec<_>>().into_boxed_slice(),
@@ -796,6 +832,24 @@ impl Serve {
             Err(e) if e == ENODATA || e == EOPNOTSUPP => Ok(None),
             Err(_) => Err(EIO),
         }
+    }
+
+    /// Keep the names in the sticky ones of directories `a` and `b` on their inodes until the guard goes, from the lookup that
+    /// the sticky rule is asked for to the removal, which goes by name. A name gets another inode only after it was removed or
+    /// replaced, so unlink, rmdir and rename take this and a create need not. Two locks are taken in the order of the array.
+    /// Not on a REMOTE mount: the holder of a lock cannot be killed, and the wait for its server may never end.
+    fn hold_names(&self, a: &Node, b: &Node) -> Result<NameHold<'_>, Wr> {
+        let mut h = NameHold([None, None]);
+        if self.info.features.has(FsFeatures::REMOTE) { return Ok(h); }
+        let at = |n: &Node| (n.v.attr.mode & 0o1000 != 0).then_some(n.ino as usize % NAME_LOCKS);
+        let (x, y) = (at(a), at(b));
+        let (first, second) = if x <= y { (x, y) } else { (y, x) };
+        for (i, k) in [first, second.filter(|_| x != y)].into_iter().enumerate() {
+            let Some(k) = k else { continue };
+            if !self.names[k].lock() { return Err(Wr::E(Errno(4))); } // EINTR; `h` gives back the first
+            h.0[i] = Some(&self.names[k]);
+        }
+        Ok(h)
     }
 
     /// Cached attributes + ACL of `ino` (`seed`: attributes the filesystem just returned).
@@ -1236,6 +1290,10 @@ impl Serve {
         let flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
         Some(self.open_finish_v(host, Node { ino, v }, &path, flags, &lc, false, &[]))
     }
+    /// Is open file `fid` an O_TMPFILE file that has no name yet? Its path only shows what it is: no call finds the file by it.
+    pub fn is_unnamed(&self, fid: u64) -> bool {
+        self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).is_some_and(|f| unnamed_path(f.ino, &f.path))
+    }
     /// `O_TRUNC` of regular open file `fid` (set-id bits dropped first), for a reopen by handle that checked its target first.
     pub fn truncate_fid(&self, host: &dyn Host, fid: u64, pid: u32) -> i64 {
         let Some((ino, dir, ..)) = self.file_info(fid) else { return erv(EBADF) };
@@ -1298,6 +1356,20 @@ impl Serve {
     pub fn fifo_ack(&self, host: &dyn Host, payload: u64) {
         let id = payload as u32;
         if id >= FIFO_ID_BASE { self.fifo_ids.lock().ack(host, id); }
+    }
+    /// The FIFO inode that an open answered with `payload` belongs to, while it has a name.
+    fn fifo_node(&self, host: &dyn Host, payload: u64) -> Option<Node> {
+        let id = payload as u32;
+        let ino = if id >= FIFO_ID_BASE { self.fifo_ids.lock().by_id.get(&id)?.0 } else { id as u64 };
+        let v = self.iview(host, ino, None, None).ok()?;
+        (v.attr.kind() == S_IFIFO && v.attr.nlink != 0 && v.attr.gen as u64 & 0xff_ffff == payload >> 32 & 0xff_ffff).then_some(Node { ino, v })
+    }
+    /// Mode, owner and group of that FIFO.
+    pub fn fifo_meta(&self, host: &dyn Host, payload: u64) -> Option<xattr::FileMeta> { self.fifo_node(host, payload).map(|n| mutate::fm(&n.v)) }
+    /// May `pid` open that FIFO with the rights `want`? None: the inode is gone.
+    pub fn fifo_may(&self, host: &dyn Host, payload: u64, want: u8, pid: u32) -> Option<bool> {
+        let n = self.fifo_node(host, payload)?;
+        Some(self.mayf(&host.cred(pid), &n.v, want))
     }
     pub fn drop_inode(&self, ino: u64) {
         self.inval_seq.fetch_add(1, SeqCst); self.cgen.fetch_add(1, SeqCst);
@@ -1794,7 +1866,6 @@ impl Serve {
         if flags & O_CREAT != 0 || flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000)
             || self.owner_gate.load(SeqCst) != 0 { return None; }
         if self.canon.load(Relaxed) { return self.open_direct_canon(host, full, flags, pid); }
-        if self.tmpfile_src(full).is_some() { return None; }
         let lc = LazyCred::new(host, pid);
         let node = match self.walk_fast(host, self.rl(full), flags & O_NOFOLLOW == 0, &lc, None)? {
             Ok(n) => n,
@@ -1810,7 +1881,7 @@ impl Serve {
     /// `open_x` would after it; a miss, a truncating open and an `ESTALE` (the caller maps it) take the message path, with
     /// nothing observable done.
     fn open_direct_canon(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
-        if !self.direct_open.load(Relaxed) || self.walk_memo_ns.load(Relaxed) == 0 || flags & O_TRUNC != 0 || self.tmpfile_src(full).is_some() { return None; }
+        if !self.direct_open.load(Relaxed) || self.walk_memo_ns.load(Relaxed) == 0 || flags & O_TRUNC != 0 { return None; }
         let rl = self.rl(full);
         let follow = flags & O_NOFOLLOW == 0;
         // A path that was never remembered for this caller (a symlink in it needs the general walk) pays no credential build.
@@ -1881,10 +1952,6 @@ impl Serve {
         let flags = a(1);
         // O_TMPFILE (__O_TMPFILE | O_DIRECTORY): an unnamed regular file in the directory `full`.
         if flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000) { return self.open_tmpfile(host, msg, full, c, cx); }
-        // `/proc/<pid>/fd/N` of an O_TMPFILE descriptor reopens through its reported path `<dir>/#tmpfile:<ino>`.
-        if flags & O_CREAT == 0 {
-            if let Some((ino, path)) = self.tmpfile_src(full) { return self.reopen_tmpfile(host, ino, path, flags, c, cx); }
-        }
         let ro = self.is_ro();
         // O_CREAT|O_EXCL never follows a final symlink (dangling or not): the name exists => EEXIST.
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
@@ -1974,6 +2041,7 @@ impl Serve {
                 if acc != 1 { want |= xattr::MAY_READ; }
                 if acc != 0 || flags & O_TRUNC != 0 { want |= xattr::MAY_WRITE; }
                 if !self.mayl(lc, &node.v, want) { return erv(EACCES); }
+                if flags & O_NOATIME != 0 && !owns(lc.cred(), &node.v) { return erv(EPERM); }
                 if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return erv(EACCES); }
                 if kind == S_IFIFO {
                     let id = if node.ino < 0x8000_0000 { node.ino as u32 } else {
@@ -2003,6 +2071,7 @@ impl Serve {
         // A gate that decides write opens itself (/proc/sys) replaces the owner/mode check of the write bit; it runs in `open` below.
         let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
         if !self.mayl(lc, &node.v, chk) { return erv(EACCES); }
+        if flags & (O_NOATIME | O_PATH) == O_NOATIME && !owns(lc.cred(), &node.v) { return erv(EPERM); }
         if exec_open && !self.mayl(lc, &node.v, xattr::MAY_READ) { host.exec_unreadable(); }
         let trunc = !dir && flags & O_TRUNC != 0 && self.fs.trait_mutations();
         self.fs.open_window();

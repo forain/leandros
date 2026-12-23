@@ -177,7 +177,13 @@ impl InodeOps for RamFs {
             n.attr.blocks = (sa.size + 511) / 512;
             n.attr.mtime_ns = t;
         }
-        if sa.mask & sa::MODE != 0 { n.attr.mode = (n.attr.mode & S_IFMT) | (sa.mode & 0o7777); }
+        // A chown drops the set-id bits and the file capabilities itself, like the real file systems.
+        let chown = sa.mask & (sa::UID | sa::GID) != 0;
+        if chown && !n.attr.is_dir() {
+            n.attr.mode &= if n.attr.mode & 0o2010 == 0o2010 { !0o6000 } else { !0o4000 };
+            n.xattrs.remove(&(ns_idx(XattrNs::Security), b"capability".to_vec()));
+        }
+        if sa.mask & sa::MODE != 0 && !chown { n.attr.mode = (n.attr.mode & S_IFMT) | (sa.mode & 0o7777); }
         if sa.mask & sa::UID != 0 { n.attr.uid = sa.uid; }
         if sa.mask & sa::GID != 0 { n.attr.gid = sa.gid; }
         if sa.mask & sa::ATIME != 0 { n.attr.atime_ns = sa.atime_ns; }
@@ -206,7 +212,8 @@ impl InodeOps for RamFs {
         Ok(())
     }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
-        check_name(name)?;
+        // An unnamed file comes with an empty name.
+        if !matches!(n, NewNode::Tmpfile) { check_name(name)?; }
         let full = &self.probe.create_full;
         if full.load(core::sync::atomic::Ordering::Relaxed) != 0 && full.fetch_sub(1, core::sync::atomic::Ordering::Relaxed) == 1 { return Err(ENOSPC); }
         let mut i = self.inner.lock();

@@ -308,12 +308,11 @@ impl OvlFs {
                 if meta_only { fs.setattr(e.ino, &SetAttr { mask: sa::SIZE, size: a.size, ..SetAttr::default() }, &self.cx)?; }
                 else { held = Some(self.copy_data(src, e.ino, a.size)?); }
             }
+            // The owner first: a chown takes the set-id bits and the file capabilities away. Then the attributes, then the mode,
+            // which also has the bits that setting an ACL took.
+            self.give(&e, a.uid, a.gid)?;
             self.copy_xattrs(li, rino, e.ino)?;
-            // The mode while the copy is still the mounter's (afterwards it takes CAP_FOWNER), then the owner, as Linux
-            // `ovl_set_attr`. Our chown clears the setid bits, so a file that has them gets its mode once more.
-            let mode = SetAttr { mask: sa::MODE, mode: a.mode & 0o7777, ..SetAttr::default() };
-            if kind != S_IFLNK { fs.setattr(e.ino, &mode, &self.cx)?; }
-            if self.give(&e, a.uid, a.gid)? && kind != S_IFLNK && a.mode & 0o6000 != 0 { fs.setattr(e.ino, &mode, &self.cx)?; }
+            if kind != S_IFLNK { fs.setattr(e.ino, &SetAttr { mask: sa::MODE, mode: a.mode & 0o7777, ..SetAttr::default() }, &self.cx)?; }
             let _ = fs.setattr(e.ino, &SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: a.atime_ns, mtime_ns: a.mtime_ns, ..SetAttr::default() }, &self.cx);
             // Nothing held an object that was not open (the metadata of a file whose data is further down among them): what was
             // read may be another one's.
