@@ -78,7 +78,7 @@ pub fn forget_knobs(cg: CgId) { KNOBS.lock().retain(|k, _| k.0 != cg); }
 fn ctrl_of(f: F) -> u8 {
     match f {
         F::PidsCurrent | F::PidsMax | F::PidsPeak | F::PidsEvents => C_PIDS,
-        F::CpuMax | F::CpuWeight | F::CpuStat => C_CPU,
+        F::CpuMax | F::CpuWeight => C_CPU,
         F::IoMax | F::IoWeight | F::IoStat => C_IO,
         F::MemCurrent | F::MemMax | F::MemHigh | F::MemLow | F::MemMin | F::MemSwapMax
         | F::MemSwapCurrent | F::MemEvents | F::MemStat | F::MemOomGroup => C_MEMORY,
@@ -98,7 +98,6 @@ fn knob_default(f: F) -> &'static str {
         F::CpuMax => "max 100000\n",
         F::CpuWeight => "100\n",
         F::Freeze => "0\n",
-        F::CpuStat => "usage_usec 0\nuser_usec 0\nsystem_usec 0\n",
         F::IoWeight => "default 100\n",
         _ => "",
     }
@@ -218,6 +217,14 @@ pub fn read(cg: CgId, f: F) -> Text {
         F::PidsCurrent => { push_u(&mut s, cgroup::subtree_tasks(cg) as u64); s.push('\n'); }
         F::PidsMax => limit_text(cgroup::pids_max(cg), &mut s),
         F::PidsPeak => { push_u(&mut s, cgroup::pids_peak(cg) as u64); s.push('\n'); }
+        // In every cgroup, the root included, with or without the cpu controller.
+        F::CpuStat => {
+            let (u, k) = cgroup::cpu_usage_ns(cg);
+            s.push_str("usage_usec "); push_u(&mut s, u / 1000 + k / 1000);
+            s.push_str("\nuser_usec "); push_u(&mut s, u / 1000);
+            s.push_str("\nsystem_usec "); push_u(&mut s, k / 1000);
+            s.push('\n');
+        }
         F::PidsEvents => { s.push_str("max "); push_u(&mut s, cgroup::pids_events_max(cg) as u64); s.push('\n'); }
         _ => match KNOBS.lock().get(&(cg, f as u8)) {
             Some(v) => s = v.clone(),

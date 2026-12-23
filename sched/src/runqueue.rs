@@ -1799,7 +1799,8 @@ impl RunQueue {
             crate::slot::clear_woken(idx);
             if task.state != TaskState::Zombie { crate::uidcount::dec(task.uid); }
             if task.exec_open != 0 { crate::EXEC_OPEN_N.fetch_sub(1, Ordering::Release); }
-            crate::cgroup::uncharge(task.cgroup, task.cpu_ns().saturating_sub(task.sys_ns()), task.sys_ns());
+            let (u, s) = crate::slot::cg_time(idx, task.cpu_ns(), task.sys_ns(), false);
+            crate::cgroup::uncharge(task.cgroup, u, s);
             crate::slot::on_remove(idx, task);
             drop(g);
         }

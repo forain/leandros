@@ -107,6 +107,10 @@ pub struct SchedSlot {
     /// `monotonic_ns()` at that syscall's entry (lane procfix `sc_saved_t0`).
     pub sc_t0: AtomicU64,
     pub sc_nr: AtomicU32,
+    /// `cpu_ns` and `sys_ns` when the task joined its cgroup: that part was charged to the cgroup it left
+    /// (`cg_time`). Written under TASKS.
+    pub cg_cpu0: AtomicU64,
+    pub cg_sys0: AtomicU64,
     /// Dispatch-in-flight state, on its own cache line (see `RunAcct`).
     pub run: RunAcct,
     // ── line 4: per-thread rusage (lane procfs) ──
@@ -403,6 +407,19 @@ pub(crate) fn account(idx: usize, run_ns: u64, sys: u64, nr: u32, acc: u64, t0: 
     s.yl.store((s.yl.load(Ordering::Relaxed) >= 2 && run_ns < YL_MAX_RUN_NS) as u8, Ordering::Relaxed);
 }
 
+/// `(user_ns, sys_ns)` slot `idx` has used in its present cgroup, from its totals `cpu` and `sys`. `leave`: it moves to
+/// another one now, which starts at zero. The caller holds TASKS.
+pub(crate) fn cg_time(idx: usize, cpu: u64, sys: u64, leave: bool) -> (u64, u64) {
+    let s = &SCHED[idx];
+    let c = cpu.saturating_sub(s.cg_cpu0.load(Ordering::Relaxed));
+    let y = sys.saturating_sub(s.cg_sys0.load(Ordering::Relaxed)).min(c);
+    if leave {
+        s.cg_cpu0.store(cpu, Ordering::Relaxed);
+        s.cg_sys0.store(sys, Ordering::Relaxed);
+    }
+    (c - y, y)
+}
+
 // ── Dispatch mirror ─────────────────────────────────────────────────────────
 
 /// The dispatch values derived from `t`, in mirror order.
@@ -538,6 +555,8 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.sc_ns.store(0, Ordering::Relaxed);
     s.sc_t0.store(0, Ordering::Relaxed);
     s.sc_nr.store(crate::NO_SYSCALL, Ordering::Relaxed);
+    s.cg_cpu0.store(0, Ordering::Relaxed);
+    s.cg_sys0.store(0, Ordering::Relaxed);
     for c in [&s.nvcsw, &s.nivcsw, &s.minflt, &s.majflt, &s.io_rd] { c.store(0, Ordering::Relaxed); }
     s.lm_full.store(0, Ordering::Relaxed);
     s.state.store(state_code(t.state), Ordering::Release);

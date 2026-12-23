@@ -8,7 +8,11 @@
  * /sys/fs/cgroup (statfs magic, mkdir/rmdir, no-internal-process rule,
  * migration and /proc/<pid>/cgroup, ns-relative paths incl. "/..", delegation
  * with a chowned directory, pids.current balance, /proc/filesystems,
- * /proc/cgroups and mountinfo).
+ * /proc/cgroups and mountinfo). cpu_*: the cpu controller; `cgtest cpu` runs
+ * only these, with the ones that measure CPU shares. They work below any
+ * cgroup the caller may write to, so they also run on Linux without root:
+ *   systemd-run --user --scope -p Delegate=yes sh -c \
+ *     'exec ./cgtest cpu /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)'
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -22,6 +26,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -36,7 +41,7 @@
 #endif
 
 static int npass, nfail;
-#define CHECK(c) do { if (!(c)) { printf("  FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); return 1; } } while (0)
+#define CHECK(c) do { if (!(c)) { printf("  FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); fflush(stdout); return 1; } } while (0)
 
 static int link_of(const char *path, char *buf, size_t n)
 {
@@ -854,6 +859,140 @@ static int t_cg_freeze_delegate(void)
     return 0;
 }
 
+/* ---- the cpu controller ------------------------------------------------- */
+
+static char base[512] = CGR;            /* the cgroup the cpu tests work below */
+
+/* path of `f` below the base; one of 8 rotating buffers */
+static const char *bp(const char *f)
+{
+    static char b[8][640];
+    static int i;
+    i = (i + 1) & 7;
+    snprintf(b[i], sizeof b[i], "%s/%s", base, f);
+    return b[i];
+}
+
+/* field `k` of a cpu.stat file, -1 if it is missing */
+static long long stat_of(const char *file, const char *k)
+{
+    char b[1024];
+    size_t n = strlen(k);
+    if (rd(file, b, sizeof b) <= 0) return -1;
+    for (char *l = b; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
+        if (!strncmp(l, k, n) && l[n] == ' ') return atoll(l + n + 1);
+    return -1;
+}
+
+static long long rusage_us(const struct rusage *r)
+{
+    return (r->ru_utime.tv_sec + r->ru_stime.tv_sec) * 1000000LL + r->ru_utime.tv_usec + r->ru_stime.tv_usec;
+}
+
+/* the calling process computes until it has used `us` of CPU time, a part of it in system calls */
+static void burn_us(long long us)
+{
+    struct rusage r;
+    do {
+        for (volatile int i = 0; i < 20000; i++) { }
+        for (int i = 0; i < 20; i++) (void)syscall(SYS_getppid);
+        getrusage(RUSAGE_SELF, &r);
+    } while (rusage_us(&r) < us);
+}
+
+/* cpu.stat counts what the members used, keeps it when they are gone or have moved, and is hierarchical */
+static int t_cpu_stat(void)
+{
+    mkdir(bp("cgt_s"), 0755);
+    CHECK(mkdir(bp("cgt_s/in"), 0755) == 0);
+    CHECK(mkdir(bp("cgt_s/other"), 0755) == 0);
+    /* in every cgroup, with or without the controller, and all zero in a new one */
+    CHECK(stat_of(bp("cpu.stat"), "usage_usec") > 0);
+    CHECK(stat_of(bp("cgt_s/in/cpu.stat"), "usage_usec") == 0);
+    CHECK(stat_of(bp("cgt_s/in/cpu.stat"), "user_usec") == 0);
+    CHECK(stat_of(bp("cgt_s/in/cpu.stat"), "system_usec") == 0);
+    CHECK(wr(bp("cgt_s/in/cpu.stat"), "0") == -EACCES || getuid() == 0);
+    int dn[2], up[2];
+    char z;
+    CHECK(pipe(dn) == 0 && pipe(up) == 0);
+    pid_t c = fork();
+    if (c == 0) {
+        (void)!read(dn[0], &z, 1);
+        burn_us(400000);
+        (void)!write(up[1], "d", 1);
+        (void)!read(dn[0], &z, 1);
+        burn_us(600000);
+        _exit(0);
+    }
+    CHECK(wrpid(bp("cgt_s/in/cgroup.procs"), c) == 0);
+    CHECK(write(dn[1], "x", 1) == 1);
+    long long last = 0, v;
+    for (int i = 0; i < 20; i++) {          /* never runs backwards */
+        v = stat_of(bp("cgt_s/in/cpu.stat"), "usage_usec");
+        CHECK(v >= last);
+        last = v;
+        usleep(10000);
+    }
+    CHECK(last > 0);
+    CHECK(read(up[0], &z, 1) == 1);
+    CHECK(wrpid(bp("cgt_s/other/cgroup.procs"), c) == 0);      /* what it used stays behind */
+    long long in = stat_of(bp("cgt_s/in/cpu.stat"), "usage_usec");
+    CHECK(in >= 370000 && in < 480000);
+    CHECK(write(dn[1], "x", 1) == 1);
+    struct rusage ru;
+    int st;
+    CHECK(wait4(c, &st, 0, &ru) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    CHECK(stat_of(bp("cgt_s/in/cpu.stat"), "usage_usec") == in);
+    long long ot = stat_of(bp("cgt_s/other/cpu.stat"), "usage_usec");
+    long long all = stat_of(bp("cgt_s/cpu.stat"), "usage_usec"), want = rusage_us(&ru);
+    CHECK(ot >= 170000 && ot < 280000);
+    CHECK(all >= in + ot - 10 && all <= in + ot + 10);
+    CHECK(all > want - want / 20 && all < want + want / 20);
+    long long u = stat_of(bp("cgt_s/cpu.stat"), "user_usec"), s = stat_of(bp("cgt_s/cpu.stat"), "system_usec");
+    CHECK(u > 0 && s > 0 && u + s >= all - 2 && u + s <= all + 2);
+    /* a removed child leaves its time to the parent */
+    CHECK(rmdir_retry(bp("cgt_s/in")) == 0 && rmdir_retry(bp("cgt_s/other")) == 0);
+    v = stat_of(bp("cgt_s/cpu.stat"), "usage_usec");
+    CHECK(v >= all - 10 && v <= all + 10);
+    CHECK(rmdir_retry(bp("cgt_s")) == 0);
+    return 0;
+}
+
+struct tcase { const char *n; int (*f)(void); };
+static const struct tcase cpu_cases[] = {
+    { "cpu_stat", t_cpu_stat },
+};
+
+static int run_cases(const struct tcase *cs, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++) {
+        pid_t c = fork();
+        if (c == 0) _exit(cs[i].f());
+        int ok = wait_ok(c);
+        printf("%s %s\n", ok ? "PASS" : "FAIL", cs[i].n);
+        fflush(stdout);
+        if (ok) npass++; else nfail++;
+    }
+    printf("cgtest: %d passed, %d failed\n", npass, nfail);
+    return nfail != 0;
+}
+
+/* cgtest cpu [cgroup]: the cpu controller below `cgroup` (default: the root cgroup) */
+static int cpu_main(const char *dir)
+{
+    if (dir) snprintf(base, sizeof base, "%s", dir);
+    else if (mnt() != 0) { printf("cgtest: no cgroup2 filesystem\n"); return 1; }
+    if (dir) {      /* a cgroup with processes cannot have children with controllers: move into a leaf */
+        mkdir(bp("cgt_self"), 0755);
+        if (wrpid(bp("cgt_self/cgroup.procs"), getpid()) != 0) { printf("cgtest: cannot move below %s\n", base); return 1; }
+    }
+    if (wr(bp("cgroup.subtree_control"), "+cpu") != 0) {
+        printf("cgtest: cannot enable the cpu controller below %s\n", base);
+        return 1;
+    }
+    return run_cases(cpu_cases, sizeof cpu_cases / sizeof *cpu_cases);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--print")) {
@@ -862,8 +1001,9 @@ int main(int argc, char **argv)
         printf("%s\n", a);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "cpu")) return cpu_main(argc > 2 ? argv[2] : NULL);
     if (getuid() != 0) { printf("cgtest: needs root\n"); return 1; }
-    static const struct { const char *n; int (*f)(void); } cs[] = {
+    static const struct tcase cs[] = {
         { "ns_initial", t_initial }, { "ns_unshare_changes", t_unshare_changes },
         { "ns_fork_inherits", t_fork_inherits }, { "ns_thread_shares", t_thread_shares },
         { "ns_exec_keeps", t_exec_keeps }, { "ns_clone_new", t_clone_new },
@@ -877,14 +1017,7 @@ int main(int argc, char **argv)
         { "cg_boot_controllers", t_cg_boot_controllers }, { "cg_child_ctrl_files", t_cg_child_ctrl_files },
         { "cg_child_pids_enforced", t_cg_child_pids_enforced }, { "cg_dirfd_open", t_cg_dirfd_open },
         { "cg_kill_tree", t_cg_kill_tree }, { "cg_freeze_delegate", t_cg_freeze_delegate }, { "cg_freeze_real", t_cg_freeze_real }, { "cg_freeze_join", t_cg_freeze_join },
+        { "cpu_stat", t_cpu_stat },
     };
-    for (unsigned i = 0; i < sizeof cs / sizeof *cs; i++) {
-        pid_t c = fork();
-        if (c == 0) _exit(cs[i].f());
-        int ok = wait_ok(c);
-        printf("%s %s\n", ok ? "PASS" : "FAIL", cs[i].n);
-        if (ok) npass++; else nfail++;
-    }
-    printf("cgtest: %d passed, %d failed\n", npass, nfail);
-    return nfail != 0;
+    return run_cases(cs, sizeof cs / sizeof *cs);
 }

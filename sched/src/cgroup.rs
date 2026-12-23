@@ -75,9 +75,13 @@ static PIDS_PEAK: [AtomicU32; CG_MAX] = [Z32; CG_MAX];
 static PIDS_EV_MAX: [AtomicU32; CG_MAX] = [Z32; CG_MAX];
 static MAX_DEPTH_LIM: [AtomicU32; CG_MAX] = [UNL32; CG_MAX];
 static MAX_DESC_LIM: [AtomicU32; CG_MAX] = [UNL32; CG_MAX];
-/// CPU time (ns) of exited tasks and removed children, charged to the node.
+/// CPU time (ns) of exited tasks, of tasks that moved away and of removed children, charged to the node. The time of
+/// the members is added when `cpu.stat` is read (`cpu_usage_ns`), so the scheduler's hot path has nothing to count.
 static DEAD_USER_NS: [AtomicU64; CG_MAX] = [Z64; CG_MAX];
 static DEAD_SYS_NS: [AtomicU64; CG_MAX] = [Z64; CG_MAX];
+/// The user and system time `cpu_usage_ns` reported last: neither may run backwards. Written under RUN_QUEUE.
+static STAT_USER_NS: [AtomicU64; CG_MAX] = [Z64; CG_MAX];
+static STAT_SYS_NS: [AtomicU64; CG_MAX] = [Z64; CG_MAX];
 
 struct CgTree {
     names: Vec<String>,
@@ -225,6 +229,8 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32) -> Result<CgId, i
             MAX_DESC_LIM[i].store(UNLIMITED, Release);
             DEAD_USER_NS[i].store(0, Release);
             DEAD_SYS_NS[i].store(0, Release);
+            STAT_USER_NS[i].store(0, Release);
+            STAT_SYS_NS[i].store(0, Release);
             GEN[i].fetch_add(1, AcqRel);
             t.names[i] = String::from(name);
             t.owner[i] = (uid, gid);
@@ -419,8 +425,17 @@ pub fn migrate_tgid(tgid: u32, dst: CgId, scope: CgId) -> isize {
         PIDS_PEAK[a as usize].fetch_max(v, AcqRel);
         a = parent(a);
     }
+    let now = crate::monotonic_ns();
     for i in rq.live_slots() {
-        if let Some(t) = rq.get_mut(i) { if t.tgid == tgid { t.cgroup = dst; } }
+        if let Some(t) = rq.get_mut(i) {
+            if t.tgid != tgid { continue; }
+            // The time used so far stays with the old cgroup (Linux: usage is not moved).
+            let (c, s) = (crate::slot::cpu_ns_live(i, now, |c| crate::cpu_steal_ns(c)), t.sys_ns());
+            let (u, s) = crate::slot::cg_time(i, c, s, true);
+            DEAD_USER_NS[src as usize].fetch_add(u, AcqRel);
+            DEAD_SYS_NS[src as usize].fetch_add(s, AcqRel);
+            t.cgroup = dst;
+        }
     }
     0
 }
@@ -477,16 +492,37 @@ pub fn set_max_depth(cg: CgId, v: u32) { MAX_DEPTH_LIM[cg as usize % CG_MAX].sto
 pub fn max_descendants(cg: CgId) -> u32 { MAX_DESC_LIM[cg as usize % CG_MAX].load(Acquire) }
 pub fn set_max_descendants(cg: CgId, v: u32) { MAX_DESC_LIM[cg as usize % CG_MAX].store(v, Release) }
 
-/// (user_ns, sys_ns) of exited tasks and removed children in the subtree of
-/// `cg`. Add the live members' times for `cpu.stat`.
-pub fn dead_cpu_ns(cg: CgId) -> (u64, u64) {
-    let (mut u, mut s) = (0u64, 0u64);
+/// `(user_ns, sys_ns)` used in the subtree of `cg` (`cpu.stat`): what tasks that are gone left behind plus the time
+/// of the members, the running stretch included. For the root that is every task there is or was.
+pub fn cpu_usage_ns(cg: CgId) -> (u64, u64) {
+    let (mut total, mut sys) = (0u64, 0u64);
+    let rq = crate::RUN_QUEUE.lock();
     for i in 0..CG_MAX {
         if alive(i as CgId) && in_subtree(i as CgId, cg) {
-            u += DEAD_USER_NS[i].load(Acquire);
-            s += DEAD_SYS_NS[i].load(Acquire);
+            let s = DEAD_SYS_NS[i].load(Acquire);
+            total += DEAD_USER_NS[i].load(Acquire) + s;
+            sys += s;
         }
     }
+    let now = crate::monotonic_ns();
+    for i in rq.live_slots() {
+        let Some(t) = rq.get(i) else { continue };
+        if !in_subtree(t.cgroup, cg) { continue; }
+        let s = t.sys_ns();
+        let c = crate::slot::cpu_ns_live(i, now, |c| crate::cpu_steal_ns(c));
+        let (u, s) = crate::slot::cg_time(i, c, s, false);
+        total += u + s;
+        sys += s;
+    }
+    // The split lags behind the total (a system call in progress counts as user time until the task is switched out),
+    // so keep both parts monotonic, as Linux's cputime_adjust does.
+    let (pu, ps) = (STAT_USER_NS[cg as usize].load(Relaxed), STAT_SYS_NS[cg as usize].load(Relaxed));
+    if total <= pu + ps { return (pu, ps); }
+    let mut s = sys.max(ps).min(total);
+    let mut u = total - s;
+    if u < pu { u = pu; s = total - pu; }
+    STAT_USER_NS[cg as usize].store(u, Relaxed);
+    STAT_SYS_NS[cg as usize].store(s, Relaxed);
     (u, s)
 }
 
