@@ -3359,10 +3359,24 @@ impl AddressSpace {
 
     /// Every page of every cached file or tmpfs object that this space can fault in again is dropped: all pages
     /// of shared mappings (the object holds the data), clean pages of private ones. For the child of a fork that
-    /// a truncate or invalidation walk missed (`sched::aswalk`). A private page already copied on write stays, also
-    /// past a new end of file (Linux drops those too; no data of the file is in them).
+    /// a truncate or invalidation walk missed (`sched::aswalk`). A private page already copied on write goes only when
+    /// it lies past the end its file has now, as the truncate's own walk does. A truncate changes the size in the page
+    /// cache before it walks, so the size read here is the one the missed walk was for, or a newer one. Not known here,
+    /// and so left alone: the size of a tmpfs object (`vmo`), and that a file shrank and grew again since.
     pub fn zap_all_refaultable(&mut self) -> usize {
-        self.zap_backing_if(0, u64::MAX, |r| r.vmo != 0 || (is_file_backed(r.file_cap) && file_key(r.file_cap) != 0), true)
+        let mut n = self.zap_backing_if(0, u64::MAX, |r| r.vmo != 0 || (is_file_backed(r.file_cap) && file_key(r.file_cap) != 0), true);
+        for i in 0..self.regions.len() {
+            // What is still present in a private file mapping are its own copies (and pages of no cached file).
+            let key = match self.regions[i].as_ref() {
+                Some(r) if r.lazy && r.lazy_count != 0 && r.vmo == 0 && r.map_flags & MAP_SHARED == 0 && is_file_backed(r.file_cap) => file_key(r.file_cap),
+                _ => 0,
+            };
+            if key == 0 { continue; }
+            let Some(size) = crate::pagecache::file_size(key) else { continue };
+            let end = size.div_ceil(PAGE_SIZE as u64).saturating_mul(PAGE_SIZE as u64);
+            n += self.zap_backing_if(end, u64::MAX, |r| r.vmo == 0 && r.map_flags & MAP_SHARED == 0 && is_file_backed(r.file_cap) && file_key(r.file_cap) == key, false);
+        }
+        n
     }
 
     /// Write-back of the page-cache pages `pgoffs` (sorted) of file `key` is

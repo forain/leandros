@@ -16,7 +16,9 @@
 //! hold that enqueues the child it asks [`ForkMark::missed`], and if a walk ran
 //! in between it first does to the whole child what the walk does to the pages
 //! it names (write-protect every written page of a shared file mapping, drop
-//! every page that can be faulted in again), then enqueues. The walker never
+//! every page that can be faulted in again and every private copy past the end of
+//! its file), then enqueues. A newer truncate can have moved an end meanwhile, so
+//! the drop is repeated for it, a few times at most. The walker never
 //! waits for a fork (write-back may be what the fork is waiting for) and need
 //! not look twice.
 //!
@@ -67,6 +69,12 @@ impl ForkMark {
     #[inline]
     pub fn missed(&self, k: Kind) -> bool {
         self.walking[k as usize] || GATES[k as usize].gen.load(SeqCst) != self.gen[k as usize]
+    }
+    /// The whole child is treated now, for every walk that has begun: [`missed`](Self::missed) is true again only after
+    /// a newer one. Call before the treatment.
+    pub fn renew(&mut self, k: Kind) {
+        self.gen[k as usize] = GATES[k as usize].gen.load(SeqCst);
+        self.walking[k as usize] = false;
     }
 }
 
