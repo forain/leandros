@@ -1,6 +1,9 @@
 //! Host tests for the f2fs server's checkpoint-flag module (included verbatim).
+extern crate alloc;
 #[path = "../../f2fs/src/cpflags.rs"]
 pub mod cpflags;
+#[path = "../../f2fs/src/sane.rs"]
+pub mod sane;
 #[path = "../../f2fs/src/lxchain.rs"]
 pub mod lxchain;
 #[path = "../../f2fs/src/slotmag.rs"]
@@ -364,5 +367,261 @@ mod slotmag_tests {
         assert_eq!(w.bad.load(SeqCst), 0, "a slot was owned twice or a push failed");
         let m = w.mag.lock().unwrap();
         assert!(m.len() <= m.parked() && m.parked() <= PARKED_MAX);
+    }
+}
+
+#[cfg(test)]
+mod sane_tests {
+    use super::sane::*;
+    use std::collections::HashMap;
+
+    const BLOCK: usize = 4096;
+    fn w32(b: &mut [u8], o: usize, v: u32) { b[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
+
+    // ── superblock ──
+
+    /// A superblock with these areas, one after the other from segment 1 on (block 512), `main` segments of main area.
+    fn sb(ckpt: u32, sit: u32, nat: u32, ssa: u32, main: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 3072];
+        let mut at = 512;
+        for (cnt, addr, n) in [(52, 76, ckpt), (56, 80, sit), (60, 84, nat), (64, 88, ssa), (68, 92, main)] {
+            w32(&mut b, cnt, n);
+            w32(&mut b, addr, at);
+            at += n * 512;
+        }
+        w32(&mut b, 36, at);
+        w32(&mut b, 96, 3);
+        b
+    }
+    fn blocks(b: &[u8]) -> u64 { u32::from_le_bytes(b[36..40].try_into().unwrap()) as u64 }
+
+    #[test]
+    fn the_layouts_of_our_own_images_are_accepted() {
+        for (sit, main) in [(2, 20), (2, 500), (2, 28_160), (4, 50_000)] {
+            let b = sb(2, sit, 2, 1 + main / 512, main);
+            assert_eq!(check_super(&b, blocks(&b)), Ok(Fit::Whole));
+            assert_eq!(check_super(&b, 0), Ok(Fit::Whole));
+        }
+    }
+
+    #[test]
+    fn a_shorter_device_is_noticed() {
+        let b = sb(2, 2, 2, 1, 100);
+        let n = blocks(&b);
+        assert_eq!(check_super(&b, n + 7), Ok(Fit::Whole));
+        assert_eq!(check_super(&b, n - 1), Ok(Fit::Cut));
+        assert!(check_super(&b, n - 100 * 512).is_err());
+    }
+
+    #[test]
+    fn each_field_is_checked() {
+        let good = sb(2, 2, 2, 1, 100);
+        assert_eq!(check_super(&good, 0), Ok(Fit::Whole));
+        for (o, vals) in [
+            (36, &[0u32, 512, 1024][..]),               // blocks of the volume
+            (52, &[0, 1, 3, 17, u32::MAX]),             // checkpoint segments
+            (56, &[0, 3, u32::MAX]),                    // SIT
+            (60, &[0, 1, 3, 4000, u32::MAX]),           // NAT
+            (64, &[0, 2, u32::MAX]),                    // SSA
+            (68, &[0, 101, u32::MAX]),                  // main
+            (76, &[0, 1, 513, u32::MAX]),               // the areas' places
+            (80, &[0, 512, 1537, u32::MAX]),
+            (84, &[0, 1536, 2561, u32::MAX]),
+            (88, &[0, 3583, 3585, u32::MAX]),
+            (92, &[0, 512, 4095, 5000, u32::MAX]),
+            (96, &[0, 512 * 455, u32::MAX]),            // root inode
+            (1664, &[504, 512, 0x10_0000, u32::MAX]),   // checkpoint payload
+        ] {
+            for &v in vals {
+                let mut b = good.clone();
+                w32(&mut b, o, v);
+                assert!(check_super(&b, 0).is_err(), "field at {o} = {v}");
+            }
+        }
+        // the SIT has an entry for every main segment
+        let b = sb(2, 2, 2, 60, 512 * 55 + 1);
+        assert!(check_super(&b, 0).is_err());
+    }
+
+    /// What the host's own mkfs.f2fs makes (skipped where there is none).
+    #[test]
+    fn superblocks_of_mkfs_are_accepted() {
+        for mb in [64u64, 200, 2048] {
+            let p = std::env::temp_dir().join(format!("f2fs-sane-{}-{mb}.img", std::process::id()));
+            std::fs::File::create(&p).unwrap().set_len(mb << 20).unwrap();
+            let out = std::process::Command::new("mkfs.f2fs").arg("-q").arg(&p).output();
+            let mut b = vec![0u8; BLOCK];
+            {
+                use std::io::Read;
+                std::fs::File::open(&p).unwrap().read_exact(&mut b).unwrap();
+            }
+            let _ = std::fs::remove_file(&p);
+            match out {
+                Ok(o) if o.status.success() => {}
+                _ => { eprintln!("no mkfs.f2fs: {mb} MiB skipped"); continue; }
+            }
+            assert_eq!(check_super(&b[1024..], (mb << 20) / 4096), Ok(Fit::Whole), "{mb} MiB");
+        }
+    }
+
+    // ── directories ──
+
+    #[test]
+    fn directory_sizes_end_at_what_an_inode_maps() {
+        assert_eq!(dir_blocks(0), Some(0));
+        assert_eq!(dir_blocks(1), Some(1));
+        assert_eq!(dir_blocks(8192), Some(2));
+        assert_eq!(dir_blocks(MAX_FILE_BLOCKS * 4096), Some(MAX_FILE_BLOCKS));
+        for size in [MAX_FILE_BLOCKS * 4096 + 1, 1 << 62, i64::MAX as u64, u64::MAX] { assert_eq!(dir_blocks(size), None); }
+    }
+
+    // ── trees ──
+
+    /// Nodes in memory; node `n` is at block `n + 1000`.
+    #[derive(Default)]
+    struct Vol { b: HashMap<u32, Box<[u8; BLOCK]>>, reads: u32, lost: u32 }
+    impl Nodes for Vol {
+        fn nat(&mut self, nid: u32) -> u32 { if self.b.contains_key(&nid) { nid + 1000 } else { 0 } }
+        fn read(&mut self, addr: u32, b: &mut [u8; BLOCK]) -> bool {
+            self.reads += 1;
+            *b = **self.b.get(&(addr - 1000)).unwrap();
+            addr != self.lost
+        }
+        fn direct(&self, _: &[u8; BLOCK]) -> (usize, usize) { (360, 923) }
+    }
+    const INO: u32 = 7;
+    const XATTR: u32 = 0x1FFF_FFFF;
+    impl Vol {
+        fn put(&mut self, nid: u32, ino: u32, ofs: u32, slots: &[(usize, u32)]) {
+            let mut b = Box::new([0u8; BLOCK]);
+            for &(i, v) in slots { w32(&mut b[..], i * 4, v); }
+            w32(&mut b[..], 4072, nid);
+            w32(&mut b[..], 4076, ino);
+            w32(&mut b[..], 4080, ofs << 3 | 2);
+            self.b.insert(nid, b);
+        }
+        fn set(&mut self, nid: u32, at: usize, v: u32) { w32(&mut self.b.get_mut(&nid).unwrap()[..], at, v); }
+        /// A file with one node of every kind.
+        fn file() -> Vol {
+            let n = N as u32;
+            let mut v = Vol::default();
+            // xattr node (byte 76), direct slot 0, i_nid[0..5] (byte 4052)
+            v.put(INO, INO, 0, &[(19, 20), (90, 5000), (1013, 10), (1014, 11), (1015, 12), (1016, 13), (1017, 14)]);
+            v.put(20, INO, XATTR, &[(3, 99)]);
+            v.put(10, INO, 1, &[(0, 5001), (1017, 5002)]);
+            v.put(11, INO, 2, &[(5, 5003)]);
+            v.put(12, INO, 3, &[(0, 30), (1017, 31)]);
+            v.put(30, INO, 4, &[(1, 5004)]);
+            v.put(31, INO, 4 + 1017, &[(1, 5005)]);
+            v.put(13, INO, 4 + n, &[(2, 32)]);
+            v.put(32, INO, 5 + n + 2, &[(1, 5006)]);
+            v.put(14, INO, 5 + 2 * n, &[(1, 15)]);
+            v.put(15, INO, 6 + 2 * n + (n + 1), &[(3, 33)]);
+            v.put(33, INO, 6 + 2 * n + (n + 1) + 1 + 3, &[(1, u32::MAX)]);
+            v
+        }
+    }
+    fn err(v: &mut Vol) -> Bad { tree(v, INO, 1 << 20).err().expect("the walk accepted the tree") }
+
+    #[test]
+    fn a_sound_tree_is_complete() {
+        let mut v = Vol::file();
+        let t = tree(&mut v, INO, 1 << 20).ok().unwrap();
+        let mut nodes: Vec<u32> = t.nodes.iter().map(|n| n.0).collect();
+        nodes.sort();
+        assert_eq!(nodes, [7, 10, 11, 12, 13, 14, 15, 20, 30, 31, 32, 33]);
+        assert!(t.nodes.iter().all(|n| n.1 == n.0 + 1000));
+        assert_eq!(v.reads, 12);
+        assert_eq!(t.data, [(5000, 7, 0), (5001, 10, 0), (5002, 10, 1017), (5003, 11, 5), (5004, 30, 1), (5005, 31, 1),
+                            (5006, 32, 1), (u32::MAX, 33, 1)]);
+        assert_eq!(tree(&mut v, 8, 100).ok().unwrap().nodes.len(), 0);
+    }
+
+    #[test]
+    fn a_node_is_visited_in_one_place_only() {
+        // the double indirect node names itself everywhere
+        let mut v = Vol::file();
+        for i in 0..N { v.set(14, i * 4, 14); }
+        assert_eq!(err(&mut v), Bad::Wrong);
+        assert!(v.reads <= 12);
+        // ... or one indirect node, or one direct node, many times
+        for (at, child) in [(14, 15), (15, 33), (12, 30), (13, 32)] {
+            let mut v = Vol::file();
+            for i in 0..N { v.set(at, i * 4, child); }
+            assert_eq!(err(&mut v), Bad::Wrong, "{at}");
+            assert!(v.reads <= 14, "{at}: {} reads", v.reads);
+        }
+        // the inode names one node twice, or itself
+        for (slot, nid) in [(1014, 10), (1016, 12), (1017, 12), (1013, INO), (19, 10)] {
+            let mut v = Vol::file();
+            v.set(INO, slot * 4, nid);
+            assert_eq!(err(&mut v), Bad::Wrong, "slot {slot}");
+        }
+    }
+
+    #[test]
+    fn a_node_has_one_owner_and_its_own_number() {
+        for nid in [INO, 10, 11, 12, 13, 14, 15, 20, 30, 31, 32, 33] {
+            for (at, v0) in [(4072, 77), (4076, 8), (4080, 9 << 3)] {
+                let mut v = Vol::file();
+                v.set(nid, at, v0);
+                assert_eq!(err(&mut v), Bad::Wrong, "node {nid} field {at}");
+            }
+            // the flag bits below the position do not matter
+            let mut v = Vol::file();
+            let ofs = u32::from_le_bytes(v.b[&nid][4080..4084].try_into().unwrap());
+            v.set(nid, 4080, ofs ^ 7);
+            assert!(tree(&mut v, INO, 1 << 20).is_ok());
+            assert!(node_at(&v.b[&nid][..], nid, ofs >> 3) && node_is(&v.b[&nid][..], nid, INO, ofs >> 3));
+            assert!(!node_is(&v.b[&nid][..], nid, INO + 1, ofs >> 3));
+        }
+    }
+
+    #[test]
+    fn limits_and_lost_blocks_end_the_walk() {
+        let mut v = Vol::file();
+        assert!(tree(&mut v, INO, 20).is_ok());
+        assert_eq!(tree(&mut v, INO, 19).err(), Some(Bad::Wrong));
+        v.lost = 1032;
+        assert_eq!(err(&mut v), Bad::Io);
+    }
+
+    #[test]
+    fn list_differences() {
+        let a = sorted([5, 3, 3, 9].into_iter()).unwrap();
+        assert_eq!(a, [3, 5, 9]);
+        let mut out = vec![1];
+        minus(&a, &[4, 5], &mut out).unwrap();
+        assert_eq!(out, [1, 3, 9]);
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::lxchain::{grouped, upto_mark};
+
+    #[test]
+    fn nodes_up_to_the_last_mark_of_their_owner_stay() {
+        let c = [(1, false), (2, true), (1, true), (3, false), (1, false), (2, false), (2, true)];
+        assert_eq!(upto_mark(c.into_iter()).unwrap(), [true, true, true, false, false, true, true]);
+        assert!(upto_mark([].into_iter()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn groups_keep_the_order_of_the_list() {
+        assert_eq!(grouped([9, 4, 9, 7, 4, 9].into_iter()).unwrap(), [(0, 0), (0, 2), (0, 5), (1, 1), (1, 4), (3, 3)]);
+        assert!(grouped([].into_iter()).unwrap().is_empty());
+    }
+
+    /// Both agree with the plain definition, and a long chain of many owners takes no quadratic time.
+    #[test]
+    fn long_chains() {
+        let mut x = 1u32;
+        let c: Vec<(u32, bool)> = (0..2000).map(|_| { x = x.wrapping_mul(1103515245).wrapping_add(12345); (x >> 16 & 63, x >> 24 & 3 == 0) }).collect();
+        let keep = upto_mark(c.iter().copied()).unwrap();
+        for (i, e) in c.iter().enumerate() { assert_eq!(keep[i], c[i..].iter().any(|f| f.0 == e.0 && f.1)); }
+        let n = 100_000u32;
+        assert!(upto_mark((0..n).map(|i| (i, true))).unwrap().iter().all(|k| *k));
+        assert!(grouped(0..n).unwrap().iter().enumerate().all(|(i, g)| *g == (i as u32, i as u32)));
     }
 }

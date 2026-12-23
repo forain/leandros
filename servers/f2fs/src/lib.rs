@@ -23,6 +23,7 @@ mod cpflags;
 mod lxchain;
 mod slotmag;
 mod errdevs;
+mod sane;
 mod durable;
 mod ownerfix;
 pub use ownerfix::scan_by_port as owner_scan_by_port;
@@ -624,6 +625,10 @@ struct BlockCache {
     /// The current run got zeros instead of a block (failed read, or an inode with a wrong checksum): what it
     /// computed is worthless, and `with_mount` reports it as EIO (see `fail_run`).
     run_bad: bool,
+    /// ... and that because of what is on the medium, not of the disk: EUCLEAN instead of EIO (see `damaged`).
+    corrupt: bool,
+    /// The mount is read-only: what is dirty (the journal's blocks, a roll-forward) stays in memory and is never written.
+    ro: bool,
     /// A block had no place in the cache (no memory, or nothing evictable): the mount tells that from a lost block.
     no_slot: bool,
     /// What the next read is for: `RD_META`, `RD_DATA` (a file's data, only read) or `RD_RMW` (a data block about to
@@ -759,7 +764,9 @@ impl BlockCache {
             backstop_force: drivers::nvidia_probe::cmdline_opt("f2fs.backstop_force").unwrap_or(0) as u64,
             probe: PROBE_OFF,
             run_bad: false,
+            corrupt: false,
             no_slot: false,
+            ro: false,
             rd_kind: RD_META,
             bad_sum: NULL_BLK,
             icsum: None,
@@ -807,6 +814,19 @@ impl BlockCache {
         if io && self.rd_kind == RD_META { io_err_mark(dev); }
     }
 
+    /// The current run came to a block that is not what it was reached as. Like a wrong inode checksum: the request is taken
+    /// back and answers an error, the volume goes on. Nothing a doomed run sees counts.
+    fn damaged(&mut self) {
+        if self.poisoned() { return; }
+        self.read_failed = true;
+        self.run_bad = true;
+        self.corrupt = true;
+        if self.probe != PROBE_OFF {
+            self.probe = PROBE_MISSED;
+            self.nmiss = 0;
+        }
+    }
+
     #[inline]
     fn gen_idx(blk: u64) -> usize {
         (blk.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52) as usize % GEN_BLK_SLOTS
@@ -819,6 +839,7 @@ impl BlockCache {
     fn probe_start(&mut self) {
         self.probe = PROBE_ON;
         self.run_bad = false;
+        self.corrupt = false;
         self.read_failed = false;
         self.rd_kind = RD_META;
         self.collect_all = false;
@@ -1200,6 +1221,7 @@ impl BlockCache {
             self.meta[i].uep = 0;
             return i;
         }
+        if self.ro { return usize::MAX; }
         // Backstop: nothing evictable and the cache may not grow. Write one
         // pinned block back in place, under the lock (the pre-f2fsperf
         // eviction). Returns `usize::MAX` (no slot) when it doomed the
@@ -1603,7 +1625,7 @@ impl SbInfo {
             cp_payload:      r32(sb, SB_CP_PAYLOAD),
             multi_dev:       sb[SB_DEVS0_PATH] != 0,
             log_blocksize:   r32(sb, SB_LOG_BLOCKSIZE),
-            blocks_per_seg:  1u32 << log_bps,
+            blocks_per_seg:  1u32.checked_shl(log_bps).unwrap_or(0),
             block_count:     r64(sb, SB_BLOCK_COUNT),
             seg_cnt_ckpt:    r32(sb, SB_SEG_CNT_CKPT),
             seg_cnt_sit:     r32(sb, SB_SEG_CNT_SIT),
@@ -1765,6 +1787,10 @@ struct MountState {
     /// be reaped then): kept until the remount read-write reaps it, so the
     /// first read-write checkpoint cannot drop it (lane f2fsorph3).
     pub(crate) ro_orphans: alloc::vec::Vec<u32>,
+    /// Orphans whose block tree is damaged (`stuck_add`): not freed and not tried again, only listed in every checkpoint.
+    pub(crate) stuck: alloc::vec::Vec<u32>,
+    /// Counts the names added, by a hash of the directory: a look at a large directory in steps notices that it has to start again.
+    dir_adds: [u32; DIR_ADDS],
     /// `monotonic_ns` of the last checkpoint.
     last_cp_ns:   u64,
     /// `monotonic_ns` of the first mutating request since the last
@@ -1878,6 +1904,16 @@ struct MountState {
 
 /// One bit per block of a segment (f2fs segments are 512 blocks).
 type SegMap = [u64; 8];
+
+impl MountState {
+    fn set_ro(&mut self, ro: bool) {
+        self.read_only = ro;
+        self.cache.ro = ro;
+    }
+}
+
+/// Slots of `MountState::dir_adds`.
+const DIR_ADDS: usize = 64;
 
 /// Slots of `MountState::ino_mod` (32 KiB per mount).
 const INO_MOD_SLOTS: usize = 4096;
@@ -2761,8 +2797,15 @@ fn run_verdict(ms: &mut MountState) -> bool {
 fn with_mount<R>(port: u32, f: impl FnMut(&mut MountState) -> R) -> Option<R> { with_mount_st(port, f).map(|r| r.0) }
 
 /// `with_mount_st`; None (EIO) also when the request could not read a block it needed. Nothing was changed then.
-fn with_mount_ok<R>(port: u32, f: impl FnMut(&mut MountState) -> R) -> Option<R> {
-    match with_mount_st(port, f) { Some((r, false)) => Some(r), _ => None }
+fn with_mount_ok<R>(port: u32, f: impl FnMut(&mut MountState) -> R) -> Option<R> { with_mount_e(port, f).ok() }
+
+/// `with_mount_ok` with the errno: EIO, or EUCLEAN when what it needed is there but wrong.
+fn with_mount_e<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Result<R, i32> {
+    match with_mount_st(port, |ms| { let r = f(ms); (r, ms.cache.corrupt) }) {
+        Some(((r, _), false)) => Ok(r),
+        Some(((_, true), true)) => Err(EUCLEAN),
+        _ => Err(-5),
+    }
 }
 
 /// Run `f` on the mount behind `port` with F2FS_MOUNTS held and no device
@@ -2830,6 +2873,11 @@ fn with_mount_st<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Optio
             }
         }
         let bad = run_verdict(ms);
+        if bad && ms.cache.poisoned() {
+            // The volume is damaged there (`damaged`; only blocks that were there count): another run finds the same.
+            let _ = probe_end(ms, &snap);
+            return Some((r, true));
+        }
         if ms.cache.cp_wanted && pressure_cps >= 2 {
             // Two checkpoints did not free the cache: the request alone pins
             // it. Run it for real; the backstop writes in place (last resort).
@@ -3576,8 +3624,11 @@ fn cp_throttle(ms: &MountState) -> bool {
 /// write-back policy (`dispatch_locked`'s, for calls not shaped as messages).
 /// None: no such mount, or a block it needed could not be read. Nothing was
 /// changed then: the caller answers EIO.
-fn run_mutating<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option<R> {
-    let (r, throttle, kick) = with_mount_ok(port, |ms| {
+fn run_mutating<R>(port: u32, f: impl FnMut(&mut MountState) -> R) -> Option<R> { run_mutating_e(port, f).ok() }
+
+/// `run_mutating` with the errno, as `with_mount_e`.
+fn run_mutating_e<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Result<R, i32> {
+    let (r, throttle, kick) = with_mount_e(port, |ms| {
         let r = f(ms);
         let c = &ms.cache;
         let rw = !ms.read_only;
@@ -3589,7 +3640,7 @@ fn run_mutating<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Option
     } else if throttle || kick {
         kick_writeback(port);
     }
-    Some(r)
+    Ok(r)
 }
 
 /// Where a write goes.
@@ -3762,7 +3813,12 @@ fn reap_orphans() {
             while let Some(Some(ino)) = with_mount(port, |ms| ms.orphans.get(at).copied()) {
                 at += 1;
                 if done.try_reserve(1).is_err() { break; }
-                if with_mount_ok(port, |ms| reclaim_orphan(ms, ino, false)) == Some(true) { done.push(ino); }
+                match with_mount_e(port, |ms| reclaim_orphan(ms, ino, false)) {
+                    Ok(true) => done.push(ino),
+                    // Its tree is damaged and stays so: no use in trying every second. Kept for the next mount (or fsck).
+                    Err(EUCLEAN) => { with_mount(port, |ms| stuck_add(ms, ino)); done.push(ino); }
+                    _ => {}
+                }
             }
             done
         });
@@ -4649,21 +4705,21 @@ fn cp_sig_foreign(b: &[u8; BLOCK_SIZE]) -> bool {
 /// the checkpoint's (with the checkpoint crc in the high half when
 /// CP_CRC_RECOVERY_FLAG is set). A file is recovered when one of its nodes
 /// carries an FSYNC or DENT mark; its nodes up to the last marked one are
-/// replayed. Returns those nodes in chain order, or None when the chain holds
+/// replayed. Returns those nodes in chain order, or `Bad` when the chain holds
 /// something this mount cannot replay (nodes below the first indirect level,
-/// a corrupt footer, I/O error (`lost`)): the volume then stays read-only.
-fn linux_chain(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], flags: u32, lost: &mut bool) -> Option<alloc::vec::Vec<durable::LxChain>> {
+/// a corrupt footer) and `Io` when one cannot be read: the volume then stays read-only.
+fn linux_chain(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], flags: u32) -> Result<alloc::vec::Vec<durable::LxChain>, durable::JErr> {
     let seg = r32(cp, CP_CUR_NODE_SEGNO + 4) as u64;
     let off = r16(cp, CP_CUR_NODE_BLKOFF + 2) as u64;
     let bps = sb.blocks_per_seg as u64;
-    if seg >= sb.seg_cnt_main as u64 || off >= bps { return None; }
+    if seg >= sb.seg_cnt_main as u64 || off >= bps { return Err(durable::JErr::Bad); }
     let ver = r64(cp, CP_VER);
     let crc = if cpflags::cp_crc_recovery(flags) {
         let co = r32(cp, durable::CP_CHKSUM_FIELD) as usize;
-        if co + 4 > BLOCK_SIZE { return None; }
+        if co + 4 > BLOCK_SIZE { return Err(durable::JErr::Bad); }
         Some(r32(cp, co))
     } else { None };
-    let want = cpflags::chain_want(ver, crc, flags)?;
+    let want = cpflags::chain_want(ver, crc, flags).ok_or(durable::JErr::Bad)?;
     let main = sb.main_blkaddr as u64;
     let end = main + sb.seg_cnt_main as u64 * bps;
     let ft = NODE_FOOTER;
@@ -4671,22 +4727,24 @@ fn linux_chain(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], flags: u32, lost:
     let mut all: alloc::vec::Vec<(durable::LxChain, bool)> = alloc::vec::Vec::new();
     let mut b = [0u8; BLOCK_SIZE];
     while addr >= main && addr < end {
-        if all.len() > 100_000 { return None; }
-        if !mount_read(dev, addr, &mut b) { *lost = true; return None; }
+        if all.len() > 100_000 { return Err(durable::JErr::Bad); }
+        if !mount_read(dev, addr, &mut b) { return Err(durable::JErr::Io); }
         if !cpflags::chain_matches(want, r64(&b, ft + 12), flags) { break; }
         let (nid, ino, fl) = (r32(&b, ft), r32(&b, ft + 4), r32(&b, ft + 8));
         let ofs = fl >> 3;
+        all.try_reserve(1).map_err(|_| durable::JErr::NoMem)?;
         all.push((durable::LxChain { addr: addr as u32, nid, ino, ofs, dent: fl & 4 != 0 && nid == ino }, cpflags::node_is_fsync_mark(fl)));
         addr = r32(&b, ft + 20) as u64;
     }
+    let keep = lxchain::upto_mark(all.iter().map(|(e, m)| (e.ino, *m))).ok_or(durable::JErr::NoMem)?;
     let mut out = alloc::vec::Vec::new();
-    for (i, (e, _)) in all.iter().enumerate() {
-        let last = all.iter().rposition(|(x, m)| *m && x.ino == e.ino);
-        if last.map_or(true, |l| i > l) { continue; }
-        if ofs_bad(e) { return None; }
-        out.push(durable::LxChain { ..*e });
+    out.try_reserve_exact(all.len()).map_err(|_| durable::JErr::NoMem)?;
+    for ((e, _), k) in all.iter().zip(keep) {
+        if !k { continue; }
+        if ofs_bad(e) { return Err(durable::JErr::Bad); }
+        out.push(*e);
     }
-    Some(out)
+    Ok(out)
 }
 
 fn ofs_bad(e: &durable::LxChain) -> bool {
@@ -6565,6 +6623,8 @@ fn inode_logical_to_phys(ms: &mut MountState, ino: u32, idx: u64) -> u32 {
 /// F2FS `NEW_ADDR`: a block reserved (preallocated) but not yet written. It owns no device block
 /// and reads as zeros, so the data paths see it as a hole; SEEK_DATA / FIEMAP use the raw value.
 const NEW_ADDR: u32 = 0xFFFF_FFFF;
+/// Linux EFSCORRUPTED.
+const EUCLEAN: i32 = -117;
 #[inline]
 fn data_addr(a: u32) -> u32 { if a == NEW_ADDR { 0 } else { a } }
 
@@ -6613,96 +6673,42 @@ fn slot_fill(ms: &mut MountState, nid: u32, ofs: usize, raw: u32, reserve: bool)
 }
 
 /// `inode_logical_to_phys` keeping `NEW_ADDR` visible.
-fn inode_logical_to_phys_raw(ms: &mut MountState, ino: u32, idx: u64) -> u32 {
-    let iblkaddr = nat_lookup(ms, ino);
-    let iblk = ms.cache.read(ms.dev, iblkaddr as u64);
-    let iblk = unsafe { &*(iblk as *const [u8; BLOCK_SIZE]) }; // detach lifetime
+fn inode_logical_to_phys_raw(ms: &mut MountState, ino: u32, idx: u64) -> u32 { slot_span(ms, ino, idx).0 }
 
-    let max_direct = inode_max_direct(iblk) as u64;
-    if idx < max_direct {
-        return inode_get_blkaddr(iblk, idx as usize);
+/// Node `nid`, met on the way through file `ino`, is another node, or another file's: the volume is damaged. The request ends
+/// with an error and nothing of it stays.
+fn bad_node(ms: &mut MountState, nid: u32, ino: u32) {
+    if ms.cache.poisoned() || ms.cache.run_bad { return; }
+    static N: atomic::AtomicU32 = atomic::AtomicU32::new(0);
+    if N.fetch_add(1, atomic::Ordering::Relaxed) < 16 {
+        dbg_str("[F2FS] "); dbg_str(virtio_blk::dev_path(ms.dev));
+        dbg_str(": inode "); dbg_dec(ino as usize);
+        dbg_str(": node "); dbg_dec(nid as usize);
+        dbg_str(" is not the node it should be; run fsck\n");
     }
+    ms.cache.damaged();
+}
 
-    let mut rem = idx - max_direct;
-    let apd = ADDRS_PER_BLOCK as u64;
-    let npb = ADDRS_PER_BLOCK as u64;  // 1019
+/// `b` is node `nid` of file `ino` at tree position `ofs`; else `bad_node`. Asked before anything `b` points at is freed or changed.
+fn own_node(ms: &mut MountState, b: &[u8], nid: u32, ino: u32, ofs: u32) -> bool {
+    if sane::node_is(b, nid, ino, ofs) { return true; }
+    bad_node(ms, nid, ino);
+    false
+}
 
-    // Direct node 0: i_nid[0]
-    if rem < apd {
-        let nid = inode_get_nid(iblk, 0);
-        if nid == 0 { return 0; }
-        let dblkaddr = nat_lookup(ms, nid);
-        let dblk = ms.cache.read(ms.dev, dblkaddr as u64);
-        return dnode_get_blkaddr(dblk, rem as usize);
+/// A mounted volume's nodes for the walks in `sane`.
+struct Cached<'a>(&'a mut MountState);
+impl sane::Nodes for Cached<'_> {
+    fn nat(&mut self, nid: u32) -> u32 { nat_lookup(self.0, nid) }
+    fn read(&mut self, addr: u32, b: &mut [u8; BLOCK_SIZE]) -> bool {
+        let ms = &mut *self.0;
+        let before = core::mem::take(&mut ms.cache.read_failed);
+        b.copy_from_slice(ms.cache.read(ms.dev, addr as u64));
+        let ok = !ms.cache.read_failed;
+        ms.cache.read_failed |= before;
+        ok
     }
-    rem -= apd;
-
-    // Direct node 1: i_nid[1]
-    if rem < apd {
-        let nid = inode_get_nid(iblk, 1);
-        if nid == 0 { return 0; }
-        let dblkaddr = nat_lookup(ms, nid);
-        let dblk = ms.cache.read(ms.dev, dblkaddr as u64);
-        return dnode_get_blkaddr(dblk, rem as usize);
-    }
-    rem -= apd;
-
-    // Indirect node 0: i_nid[2]
-    let blocks_per_indirect = npb * apd;
-    if rem < blocks_per_indirect {
-        let nid = inode_get_nid(iblk, 2);
-        if nid == 0 { return 0; }
-        let ind_blkaddr = nat_lookup(ms, nid);
-        let ind_blk = ms.cache.read(ms.dev, ind_blkaddr as u64);
-        let dnode_idx = rem / apd;
-        let dnode_off = rem % apd;
-        let dnid = dnode_get_blkaddr(ind_blk, dnode_idx as usize);
-        if dnid == 0 { return 0; }
-        let dblkaddr = nat_lookup(ms, dnid);
-        let dblk = ms.cache.read(ms.dev, dblkaddr as u64);
-        return dnode_get_blkaddr(dblk, dnode_off as usize);
-    }
-    rem -= blocks_per_indirect;
-
-    // Indirect node 1: i_nid[3]
-    if rem < blocks_per_indirect {
-        let nid = inode_get_nid(iblk, 3);
-        if nid == 0 { return 0; }
-        let ind_blkaddr = nat_lookup(ms, nid);
-        let ind_blk = ms.cache.read(ms.dev, ind_blkaddr as u64);
-        let dnode_idx = rem / apd;
-        let dnode_off = rem % apd;
-        let dnid = dnode_get_blkaddr(ind_blk, dnode_idx as usize);
-        if dnid == 0 { return 0; }
-        let dblkaddr = nat_lookup(ms, dnid);
-        let dblk = ms.cache.read(ms.dev, dblkaddr as u64);
-        return dnode_get_blkaddr(dblk, dnode_off as usize);
-    }
-    rem -= blocks_per_indirect;
-
-    // Double indirect node: i_nid[4]
-    let blocks_per_dindirect = npb * blocks_per_indirect;
-    if rem < blocks_per_dindirect {
-        let nid = inode_get_nid(iblk, 4);
-        if nid == 0 { return 0; }
-        let dind_blkaddr = nat_lookup(ms, nid);
-        let dind_blk = ms.cache.read(ms.dev, dind_blkaddr as u64);
-        let ind_idx = rem / blocks_per_indirect;
-        let ind_rem = rem % blocks_per_indirect;
-        let ind_nid = dnode_get_blkaddr(dind_blk, ind_idx as usize);
-        if ind_nid == 0 { return 0; }
-        let ind_blkaddr = nat_lookup(ms, ind_nid);
-        let ind_blk = ms.cache.read(ms.dev, ind_blkaddr as u64);
-        let dnode_idx = ind_rem / apd;
-        let dnode_off = ind_rem % apd;
-        let dnid = dnode_get_blkaddr(ind_blk, dnode_idx as usize);
-        if dnid == 0 { return 0; }
-        let dblkaddr = nat_lookup(ms, dnid);
-        let dblk = ms.cache.read(ms.dev, dblkaddr as u64);
-        return dnode_get_blkaddr(dblk, dnode_off as usize);
-    }
-
-    0
+    fn direct(&self, b: &[u8; BLOCK_SIZE]) -> (usize, usize) { (inode_addr_base(b), inode_max_direct(b)) }
 }
 
 /// Copy a block out of the cache onto the stack.
@@ -6720,11 +6726,12 @@ fn read_block_copy(ms: &mut MountState, blkaddr: u32) -> [u8; BLOCK_SIZE] {
 
 /// Free every data block reachable through direct node `nid` (1019 slots),
 /// then the direct-node block itself.
-fn free_dnode(ms: &mut MountState, nid: u32) {
+fn free_dnode(ms: &mut MountState, nid: u32, ino: u32, ofs: u32) {
     if nid == 0 { return; }
     let dblkaddr = nat_lookup(ms, nid);
     if dblkaddr == 0 { return; }
     let dblk = read_block_copy(ms, dblkaddr);
+    if !own_node(ms, &dblk, nid, ino, ofs) { return; }
     let apd = ADDRS_PER_BLOCK;
     for i in 0..apd {
         free_block(ms, dnode_get_blkaddr(&dblk, i));
@@ -6742,10 +6749,22 @@ fn free_dnode(ms: &mut MountState, nid: u32) {
 /// or re-initialise the inode. NAT entries and nids are deliberately *not*
 /// recycled here — see the module notes on why nid reuse is unsafe without a
 /// free list.
-fn free_inode_data_and_nodes(ms: &mut MountState, ino: u32) {
+///
+/// False: a node is not the file's. In a request the caller need not look, all of it is taken back; at mount and unmount
+/// nothing was freed.
+fn free_inode_data_and_nodes(ms: &mut MountState, ino: u32) -> bool {
+    if ms.cache.probe == PROBE_OFF {
+        // Nothing can be taken back here: the whole tree is looked at before the first block of it is freed.
+        match sane::walk(&mut Cached(ms), ino, &mut |_| Ok(())) {
+            Ok(()) => {}
+            Err(sane::Bad::Wrong) => { bad_node(ms, ino, ino); return false; }
+            Err(_) => { ms.cache.run_bad = true; return false; }
+        }
+    }
     ms.cache.collect_all = true;
     free_inode_data_and_nodes_walk(ms, ino);
     ms.cache.collect_all = false;
+    !ms.cache.run_bad
 }
 
 fn free_inode_data_and_nodes_walk(ms: &mut MountState, ino: u32) {
@@ -6767,8 +6786,8 @@ fn free_inode_data_and_nodes_walk(ms: &mut MountState, ino: u32) {
     }
 
     // i_nid[0], i_nid[1]: direct nodes.
-    free_dnode(ms, inode_get_nid(&iblk, 0));
-    free_dnode(ms, inode_get_nid(&iblk, 1));
+    free_dnode(ms, inode_get_nid(&iblk, 0), ino, node_ofs_dnode(0));
+    free_dnode(ms, inode_get_nid(&iblk, 1), ino, node_ofs_dnode(1));
 
     let npb = ADDRS_PER_BLOCK;
 
@@ -6779,8 +6798,9 @@ fn free_inode_data_and_nodes_walk(ms: &mut MountState, ino: u32) {
         let ind_blkaddr = nat_lookup(ms, ind_nid);
         if ind_blkaddr == 0 { continue; }
         let ind_blk = read_block_copy(ms, ind_blkaddr);
+        if !own_node(ms, &ind_blk, ind_nid, ino, node_ofs_ind(slot)) { continue; }
         for i in 0..npb {
-            free_dnode(ms, dnode_get_blkaddr(&ind_blk, i));
+            free_dnode(ms, dnode_get_blkaddr(&ind_blk, i), ino, node_ofs_ind_child(slot, i));
         }
         free_block(ms, ind_blkaddr);
         durable::node_freed(ms, ind_nid);
@@ -6792,20 +6812,24 @@ fn free_inode_data_and_nodes_walk(ms: &mut MountState, ino: u32) {
         let dind_blkaddr = nat_lookup(ms, dind_nid);
         if dind_blkaddr != 0 {
             let dind_blk = read_block_copy(ms, dind_blkaddr);
-            for i in 0..npb {
+            let ok = own_node(ms, &dind_blk, dind_nid, ino, NODE_OFS_DIND);
+            for i in 0..if ok { npb } else { 0 } {
                 let ind_nid = dnode_get_blkaddr(&dind_blk, i);
                 if ind_nid == 0 { continue; }
                 let ind_blkaddr = nat_lookup(ms, ind_nid);
                 if ind_blkaddr == 0 { continue; }
                 let ind_blk = read_block_copy(ms, ind_blkaddr);
+                if !own_node(ms, &ind_blk, ind_nid, ino, node_ofs_dind_ind(i)) { continue; }
                 for j in 0..npb {
-                    free_dnode(ms, dnode_get_blkaddr(&ind_blk, j));
+                    free_dnode(ms, dnode_get_blkaddr(&ind_blk, j), ino, node_ofs_dind_dnode(i, j));
                 }
                 free_block(ms, ind_blkaddr);
                 durable::node_freed(ms, ind_nid);
             }
-            free_block(ms, dind_blkaddr);
-            durable::node_freed(ms, dind_nid);
+            if ok {
+                free_block(ms, dind_blkaddr);
+                durable::node_freed(ms, dind_nid);
+            }
         }
     }
 
@@ -6817,7 +6841,10 @@ fn free_inode_data_and_nodes_walk(ms: &mut MountState, ino: u32) {
     let xnid = r32(&iblk, I_XATTR_NID);
     if xnid != 0 {
         let xaddr = nat_lookup(ms, xnid);
-        if xaddr != 0 { free_block(ms, xaddr); durable::node_freed(ms, xnid); }
+        if xaddr != 0 {
+            let xblk = read_block_copy(ms, xaddr);
+            if own_node(ms, &xblk, xnid, ino, NODE_OFS_XATTR) { free_block(ms, xaddr); durable::node_freed(ms, xnid); }
+        }
     }
 }
 
@@ -6862,7 +6889,7 @@ fn free_block_range(ms: &mut MountState, ino: u32, iblk: &mut [u8; BLOCK_SIZE], 
     // i_nid[0], i_nid[1]: direct nodes.
     for slot in 0..=1usize {
         let nid = inode_get_nid(iblk, slot);
-        if truncate_dnode(ms, ino, nid, base, keep, hi, &mut freed) { inode_set_nid(iblk, slot, 0); }
+        if truncate_dnode(ms, ino, nid, node_ofs_dnode(slot), base, keep, hi, &mut freed) { inode_set_nid(iblk, slot, 0); }
         base += apd;
     }
 
@@ -6870,7 +6897,7 @@ fn free_block_range(ms: &mut MountState, ino: u32, iblk: &mut [u8; BLOCK_SIZE], 
     let per_ind = npb * apd;
     for slot in 2..=3usize {
         let nid = inode_get_nid(iblk, slot);
-        if truncate_indirect(ms, ino, nid, base, keep, hi, &mut freed) { inode_set_nid(iblk, slot, 0); }
+        if truncate_indirect(ms, ino, nid, node_ofs_ind(slot), base, keep, hi, &mut freed) { inode_set_nid(iblk, slot, 0); }
         base += per_ind;
     }
 
@@ -6921,7 +6948,7 @@ fn truncate_to_walk(ms: &mut MountState, ino: u32, new_len: u64) {
 /// (its slots cover indices `[base, base + 1019)`). Returns `true` when the
 /// node block itself was freed because nothing live remained, so the caller
 /// must clear its pointer.
-fn truncate_dnode(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u64, hi: u64, freed: &mut u64) -> bool {
+fn truncate_dnode(ms: &mut MountState, ino: u32, nid: u32, ofs: u32, base: u64, keep: u64, hi: u64, freed: &mut u64) -> bool {
     let apd = ADDRS_PER_BLOCK;
     if nid == 0 { return false; }
     // Wholly within the kept region: nothing to do, and skipping avoids reading
@@ -6930,6 +6957,7 @@ fn truncate_dnode(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u64,
     let dblkaddr = nat_lookup(ms, nid);
     if dblkaddr == 0 { return false; }
     let mut dblk = read_block_copy(ms, dblkaddr);
+    if !own_node(ms, &dblk, nid, ino, ofs) { return false; }
     let mut any_kept = false;
     for i in 0..apd {
         if base + i as u64 >= keep && base + (i as u64) < hi {
@@ -6952,7 +6980,7 @@ fn truncate_dnode(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u64,
 
 /// One level up from `truncate_dnode`: an indirect node holding up to 1019
 /// direct-node nids, each covering 1019 logical indices.
-fn truncate_indirect(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u64, hi: u64, freed: &mut u64) -> bool {
+fn truncate_indirect(ms: &mut MountState, ino: u32, nid: u32, ofs: u32, base: u64, keep: u64, hi: u64, freed: &mut u64) -> bool {
     let npb = ADDRS_PER_BLOCK;
     let apd = ADDRS_PER_BLOCK as u64;
     if nid == 0 { return false; }
@@ -6960,12 +6988,13 @@ fn truncate_indirect(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: u
     let ind_blkaddr = nat_lookup(ms, nid);
     if ind_blkaddr == 0 { return false; }
     let mut ind_blk = read_block_copy(ms, ind_blkaddr);
+    if !own_node(ms, &ind_blk, nid, ino, ofs) { return false; }
     let mut any_kept = false;
     for i in 0..npb {
         let child_nid = dnode_get_blkaddr(&ind_blk, i);
         if child_nid == 0 { continue; }
         let child_base = base + i as u64 * apd;
-        if truncate_dnode(ms, ino, child_nid, child_base, keep, hi, freed) {
+        if truncate_dnode(ms, ino, child_nid, ofs + 1 + i as u32, child_base, keep, hi, freed) {
             dnode_set_blkaddr(&mut ind_blk, i, 0);
         } else {
             any_kept = true;
@@ -6992,12 +7021,13 @@ fn truncate_dindirect(ms: &mut MountState, ino: u32, nid: u32, base: u64, keep: 
     let dind_blkaddr = nat_lookup(ms, nid);
     if dind_blkaddr == 0 { return false; }
     let mut dind_blk = read_block_copy(ms, dind_blkaddr);
+    if !own_node(ms, &dind_blk, nid, ino, NODE_OFS_DIND) { return false; }
     let mut any_kept = false;
     for i in 0..npb {
         let child_nid = dnode_get_blkaddr(&dind_blk, i);
         if child_nid == 0 { continue; }
         let child_base = base + i as u64 * per_ind;
-        if truncate_indirect(ms, ino, child_nid, child_base, keep, hi, freed) {
+        if truncate_indirect(ms, ino, child_nid, node_ofs_dind_ind(i), child_base, keep, hi, freed) {
             dnode_set_blkaddr(&mut dind_blk, i, 0);
         } else {
             any_kept = true;
@@ -7359,6 +7389,7 @@ fn slot_for_write(
         }
         let dnblkaddr = nat_lookup(ms, nid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
+        if !own_node(ms, &dnblk_copy, nid, ino, node_ofs_dnode(0)) && !ms.cache.poisoned() { return 0; }
         let raw = dnode_get_blkaddr(&dnblk_copy, rem as usize);
         if let Some(p) = slot_have(raw, reserve) { return p; }
         if let Some((v, add)) = slot_fill(ms, nid, rem as usize, raw, reserve) {
@@ -7386,6 +7417,7 @@ fn slot_for_write(
         }
         let dnblkaddr = nat_lookup(ms, nid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
+        if !own_node(ms, &dnblk_copy, nid, ino, node_ofs_dnode(1)) && !ms.cache.poisoned() { return 0; }
         let raw = dnode_get_blkaddr(&dnblk_copy, rem as usize);
         if let Some(p) = slot_have(raw, reserve) { return p; }
         if let Some((v, add)) = slot_fill(ms, nid, rem as usize, raw, reserve) {
@@ -7414,6 +7446,7 @@ fn slot_for_write(
         }
         let ind_blkaddr = nat_lookup(ms, nid);
         let mut ind_blk = *ms.cache.read(ms.dev, ind_blkaddr as u64);
+        if !own_node(ms, &ind_blk, nid, ino, NODE_OFS_IND1) && !ms.cache.poisoned() { return 0; }
         let dnode_idx = rem / apd;
         let dnode_off = rem % apd;
         let mut dnid = dnode_get_blkaddr(&ind_blk, dnode_idx as usize);
@@ -7429,6 +7462,7 @@ fn slot_for_write(
         }
         let dnblkaddr = nat_lookup(ms, dnid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
+        if !own_node(ms, &dnblk_copy, dnid, ino, node_ofs_ind_child(2, dnode_idx as usize)) && !ms.cache.poisoned() { return 0; }
         let raw = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
         if let Some(p) = slot_have(raw, reserve) { return p; }
         if let Some((v, add)) = slot_fill(ms, dnid, dnode_off as usize, raw, reserve) {
@@ -7456,6 +7490,7 @@ fn slot_for_write(
         }
         let ind_blkaddr = nat_lookup(ms, nid);
         let mut ind_blk = *ms.cache.read(ms.dev, ind_blkaddr as u64);
+        if !own_node(ms, &ind_blk, nid, ino, NODE_OFS_IND2) && !ms.cache.poisoned() { return 0; }
         let dnode_idx = rem / apd;
         let dnode_off = rem % apd;
         let mut dnid = dnode_get_blkaddr(&ind_blk, dnode_idx as usize);
@@ -7471,6 +7506,7 @@ fn slot_for_write(
         }
         let dnblkaddr = nat_lookup(ms, dnid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
+        if !own_node(ms, &dnblk_copy, dnid, ino, node_ofs_ind_child(3, dnode_idx as usize)) && !ms.cache.poisoned() { return 0; }
         let raw = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
         if let Some(p) = slot_have(raw, reserve) { return p; }
         if let Some((v, add)) = slot_fill(ms, dnid, dnode_off as usize, raw, reserve) {
@@ -7499,6 +7535,7 @@ fn slot_for_write(
         }
         let dind_blkaddr = nat_lookup(ms, nid);
         let mut dind_blk = *ms.cache.read(ms.dev, dind_blkaddr as u64);
+        if !own_node(ms, &dind_blk, nid, ino, NODE_OFS_DIND) && !ms.cache.poisoned() { return 0; }
         let ind_idx = rem / blocks_per_indirect;
         let ind_rem = rem % blocks_per_indirect;
         let mut ind_nid = dnode_get_blkaddr(&dind_blk, ind_idx as usize);
@@ -7514,6 +7551,7 @@ fn slot_for_write(
         }
         let ind_blkaddr = nat_lookup(ms, ind_nid);
         let mut ind_blk = *ms.cache.read(ms.dev, ind_blkaddr as u64);
+        if !own_node(ms, &ind_blk, ind_nid, ino, node_ofs_dind_ind(ind_idx as usize)) && !ms.cache.poisoned() { return 0; }
         let dnode_idx = ind_rem / apd;
         let dnode_off = ind_rem % apd;
         let mut dnid = dnode_get_blkaddr(&ind_blk, dnode_idx as usize);
@@ -7529,6 +7567,7 @@ fn slot_for_write(
         }
         let dnblkaddr = nat_lookup(ms, dnid);
         let mut dnblk_copy = *ms.cache.read(ms.dev, dnblkaddr as u64);
+        if !own_node(ms, &dnblk_copy, dnid, ino, node_ofs_dind_dnode(ind_idx as usize, dnode_idx as usize)) && !ms.cache.poisoned() { return 0; }
         let raw = dnode_get_blkaddr(&dnblk_copy, dnode_off as usize);
         if let Some(p) = slot_have(raw, reserve) { return p; }
         if let Some((v, add)) = slot_fill(ms, dnid, dnode_off as usize, raw, reserve) {
@@ -7638,6 +7677,8 @@ fn dir_lookup_ft(ms: &mut MountState, dir_ino: u32, name: &[u8]) -> (u32, u8) {
 fn dir_add_entry(ms: &mut MountState, dir_ino: u32, name: &[u8], child_ino: u32, ftype: u8) -> bool {
     if name.is_empty() || name.len() > NAME_MAX { return false; }
     let ok = dir_add_entry_lx(ms, dir_ino, name, child_ino, ftype);
+    let k = dir_ino as usize % DIR_ADDS;
+    ms.dir_adds[k] = ms.dir_adds[k].wrapping_add(1);
     if ok { touch_dir_mtime(ms, dir_ino); }
     ok
 }
@@ -8047,7 +8088,7 @@ fn reclaim_orphan(ms: &mut MountState, ino: u32, ignore_pins: bool) -> bool {
     if ms.cache.run_bad { return false; }
     if !mine || links != 0 || mode == 0 { return true; }
     if !ignore_pins { mm::pagecache::drop_file(page_cache_key(ms.port, ino)); }
-    free_inode_data_and_nodes(ms, ino);
+    if !free_inode_data_and_nodes(ms, ino) { return false; }
     free_block(ms, a);
     durable::node_freed(ms, ino);
     namespace_changed(ms);
@@ -8062,6 +8103,11 @@ fn reclaim_orphans_last(ms: &mut MountState) {
         if !reclaim_orphan(ms, ino, true) && ms.cache.run_bad { ms.orphans.push(ino); }
     }
     ms.cache.run_bad = false;
+}
+
+/// The blocks of orphan `ino` cannot be told from other files' (its tree is damaged): it keeps them until fsck or a later mount.
+fn stuck_add(ms: &mut MountState, ino: u32) {
+    if ms.stuck.len() < durable::CPJ_ORPHAN_MAX && !ms.stuck.contains(&ino) { ms.stuck.push(ino); }
 }
 
 /// Mount: reclaim every inode of the committed orphan list (lane f2fsorphan)
@@ -8082,12 +8128,15 @@ fn reap_persisted_orphans(ms: &mut MountState, list: &[u32]) -> usize {
         };
         // Its inode has a wrong checksum: it stays an orphan, for the next checkpoint's list and the next mount.
         if ms.cache.run_bad {
-            if !ms.orphans.contains(&ino) { ms.orphans.push(ino); }
+            if ms.orphans.len() < durable::CPJ_ORPHAN_MAX && !ms.orphans.contains(&ino) { ms.orphans.push(ino); }
             orphan_note(ms, ino);
             continue;
         }
         if !orphan { continue; }
-        free_inode_data_and_nodes(ms, ino);
+        if !free_inode_data_and_nodes(ms, ino) {
+            stuck_add(ms, ino);
+            continue;
+        }
         free_block(ms, a);
         durable::node_freed(ms, ino);
         n += 1;
@@ -8268,13 +8317,29 @@ fn chown_inode(ms: &mut MountState, ino: u32, uid: u32, gid: u32,
     ok_reply()
 }
 
-/// True if directory `dir_ino` contains no entries other than "." and "..".
-fn dir_is_empty(ms: &mut MountState, dir_ino: u32) -> bool {
+/// Number of blocks of directory `ino`, whose inode is `iblk`. A size no directory has is damage (`damaged`), and 0.
+fn dir_len(ms: &mut MountState, iblk: &[u8; BLOCK_SIZE], ino: u32) -> u64 {
+    if let Some(n) = sane::dir_blocks(inode_size(iblk)) { return n; }
+    if !ms.cache.poisoned() { dbg_str("[F2FS] directory inode "); dbg_dec(ino as usize); dbg_str(": impossible size; run fsck\n"); }
+    ms.cache.damaged();
+    0
+}
+
+/// Places of a directory's block map one hold of the lock looks at: every volume waits for it.
+const DIR_STEPS: u32 = 256;
+
+enum DirScan {
+    /// It has a name besides "." and "..".
+    Name,
+    Empty,
+    /// Nothing up to this block.
+    More(u64),
+}
+
+/// Does directory `dir_ino` hold names besides "." and ".." from block `from` on? One step of at most [`DIR_STEPS`].
+fn dir_scan(ms: &mut MountState, dir_ino: u32, from: u64) -> DirScan {
     let iblkaddr = nat_lookup(ms, dir_ino);
-    let iblk_copy = {
-        let b = ms.cache.read(ms.dev, iblkaddr as u64);
-        let mut c = [0u8; BLOCK_SIZE]; c.copy_from_slice(b); c
-    };
+    let iblk_copy = read_block_copy(ms, iblkaddr);
     if lx_inline_dir(&iblk_copy) {
         let (st, en) = inline_area(&iblk_copy);
         let a = &iblk_copy[st..en];
@@ -8286,37 +8351,34 @@ fn dir_is_empty(ms: &mut MountState, dir_ino: u32) -> bool {
             let n = no + slot * 8;
             let dot = nl == 1 && a[n] == b'.';
             let dotdot = nl == 2 && &a[n..n + 2] == b"..";
-            if !dot && !dotdot { return false; }
+            if !dot && !dotdot { return DirScan::Name; }
             slot += nl.div_ceil(8).max(1);
         }
-        return true;
+        return DirScan::Empty;
     }
-    let fsize = inode_size(&iblk_copy);
-    let n_data_blks = fsize.div_ceil(BLOCK_SIZE as u64) as usize;
-
-    for blk_idx in 0..n_data_blks {
-        if ms.cache.poisoned() { break; }
-        let phys = inode_logical_to_phys(ms, dir_ino, blk_idx as u64);
-        if phys == 0 { continue; }
+    let len = dir_len(ms, &iblk_copy, dir_ino);
+    let mut at = from;
+    let mut steps = 0;
+    while at < len && !ms.cache.poisoned() {
+        if steps == DIR_STEPS { return DirScan::More(at); }
+        steps += 1;
+        let (raw, span) = slot_span(ms, dir_ino, at);
+        let phys = data_addr(raw);
+        if phys == 0 { at += if raw == 0 { span } else { 1 }; continue; }
+        at += 1;
         let dblk = ms.cache.read(ms.dev, phys as u64);
-        let dblk = unsafe { &*(dblk as *const [u8; BLOCK_SIZE]) };
         let mut slot = 0usize;
         while slot < NR_DENTRY_IN_BLK {
-            let byte = slot / 8;
-            let bit  = slot % 8;
-            if byte >= DENTRY_BITMAP_SIZE { break; }
-            if (dblk[byte] & (1 << bit)) == 0 { slot += 1; continue; }
-            let e_off    = DENTRY_ENTRIES_OFF + slot * DENTRY_ENTRY_SIZE;
-            let name_len = r16(dblk, e_off + 8) as usize;
+            if (dblk[slot / 8] & (1 << (slot % 8))) == 0 { slot += 1; continue; }
+            let name_len = r16(dblk, DENTRY_ENTRIES_OFF + slot * DENTRY_ENTRY_SIZE + 8) as usize;
             let n_off    = DENTRY_NAMES_OFF + slot * DENTRY_SLOT_LEN;
-            let is_dot    = name_len == 1 && n_off + 1 <= BLOCK_SIZE && dblk[n_off] == b'.';
-            let is_dotdot = name_len == 2 && n_off + 2 <= BLOCK_SIZE && &dblk[n_off..n_off + 2] == b"..";
-            if !is_dot && !is_dotdot { return false; }
-            let slots_used = (name_len + DENTRY_SLOT_LEN - 1) / DENTRY_SLOT_LEN;
-            slot += slots_used.max(1);
+            let is_dot    = name_len == 1 && dblk[n_off] == b'.';
+            let is_dotdot = name_len == 2 && &dblk[n_off..n_off + 2] == b"..";
+            if !is_dot && !is_dotdot { return DirScan::Name; }
+            slot += 1;
         }
     }
-    true
+    DirScan::Empty
 }
 
 /// `VFS_FALLOCATE(file_id, mode, offset, len)` — the VFS has already validated the range (no
@@ -8505,36 +8567,42 @@ fn slot_span(ms: &mut MountState, ino: u32, idx: u64) -> (u32, u64) {
     let bpi = apd * apd;
     let bpd = apd * bpi;
     let mut rem = idx - d;
-    fn slot(ms: &mut MountState, nid: u32, i: u64) -> u32 {
+    // Only the node's number and place are checked, not its owner: data under a wrong owner can still be read.
+    let slot = |ms: &mut MountState, nid: u32, ofs: u32, i: u64| -> u32 {
         let a = nat_lookup(ms, nid);
         if a == 0 { return 0; }
-        dnode_get_blkaddr(ms.cache.read(ms.dev, a as u64), i as usize)
-    }
+        let b = ms.cache.read(ms.dev, a as u64);
+        if sane::node_at(b, nid, ofs) { return dnode_get_blkaddr(b, i as usize); }
+        bad_node(ms, nid, ino);
+        0
+    };
     if rem < 2 * apd {
-        let nid = inode_get_nid(iblk, (rem / apd) as usize);
+        let k = (rem / apd) as usize;
+        let nid = inode_get_nid(iblk, k);
         let off = rem % apd;
-        return if nid == 0 { (0, apd - off) } else { (slot(ms, nid, off), 1) };
+        return if nid == 0 { (0, apd - off) } else { (slot(ms, nid, node_ofs_dnode(k), off), 1) };
     }
     rem -= 2 * apd;
-    for seg in 0..2usize {
+    for seg in 2..4usize {
         if rem < bpi {
-            let nid = inode_get_nid(iblk, 2 + seg);
+            let nid = inode_get_nid(iblk, seg);
             if nid == 0 { return (0, bpi - rem); }
-            let dnid = slot(ms, nid, rem / apd);
+            let k = rem / apd;
+            let dnid = slot(ms, nid, node_ofs_ind(seg), k);
             let off = rem % apd;
-            return if dnid == 0 { (0, apd - off) } else { (slot(ms, dnid, off), 1) };
+            return if dnid == 0 { (0, apd - off) } else { (slot(ms, dnid, node_ofs_ind_child(seg, k as usize), off), 1) };
         }
         rem -= bpi;
     }
     if rem < bpd {
         let nid = inode_get_nid(iblk, 4);
         if nid == 0 { return (0, bpd - rem); }
-        let ind = slot(ms, nid, rem / bpi);
-        let r2 = rem % bpi;
+        let (j, r2) = (rem / bpi, rem % bpi);
+        let ind = slot(ms, nid, NODE_OFS_DIND, j);
         if ind == 0 { return (0, bpi - r2); }
-        let dnid = slot(ms, ind, r2 / apd);
-        let off = r2 % apd;
-        return if dnid == 0 { (0, apd - off) } else { (slot(ms, dnid, off), 1) };
+        let (k, off) = (r2 / apd, r2 % apd);
+        let dnid = slot(ms, ind, node_ofs_dind_ind(j as usize), k);
+        return if dnid == 0 { (0, apd - off) } else { (slot(ms, dnid, node_ofs_dind_dnode(j as usize, k as usize), off), 1) };
     }
     (0, u64::MAX / 2)
 }
@@ -8561,31 +8629,64 @@ fn node_new_addrs(b: &[u8], nid: u32) -> Option<u64> {
     Some(b[from..to].chunks_exact(4).filter(|s| *s == [0xff; 4]).count() as u64)
 }
 
-/// Every reservation of the volume: each NAT block and each live node block is read once. None: one of them cannot be read or
-/// is not what the NAT says, or there is no memory.
-fn count_reserved_blocks(ms: &mut MountState) -> Option<u64> {
+/// Where [`count_reserved_step`] is: next NAT block, reservations so far.
+#[derive(Default)]
+struct ResvCount { nb: u32, total: u64 }
+
+/// Every reservation of the volume: each NAT block and each live node block is read once. Goes on until `until`
+/// (`monotonic_ns`); Some(true): done. None: a block cannot be read or is not what the NAT says, or there is no memory.
+fn count_reserved_step(ms: &mut MountState, c: &mut ResvCount, until: u64) -> Option<bool> {
     let per = NAT_ENTRY_PER_BLK as u32;
     let last = ms.cp.next_free_nid.min(ms.sb.seg_cnt_nat / 2 * ms.sb.blocks_per_seg * per);
     let mut nat: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     nat.try_reserve_exact(BLOCK_SIZE).ok()?;
-    let mut total = 0u64;
-    for nb in 0..last.div_ceil(per) {
-        let at = ms.sb.nat_addr(nb) as u64;
+    while c.nb < last.div_ceil(per) {
+        let at = ms.sb.nat_addr(c.nb) as u64;
         nat.clear();
         peek_block(ms, at, |b| nat.extend_from_slice(b))?;
-        for i in 0..per.min(last - nb * per) {
+        for i in 0..per.min(last - c.nb * per) {
             let a = r32(&nat, i as usize * NAT_ENTRY_SIZE + 5);
             if a < ms.sb.main_blkaddr || a == NEW_ADDR { continue; }
-            total += peek_block(ms, a as u64, |b| node_new_addrs(b, nb * per + i))??;
+            c.total += peek_block(ms, a as u64, |b| node_new_addrs(b, c.nb * per + i))??;
         }
+        c.nb += 1;
+        if sched::monotonic_ns() >= until { return Some(c.nb >= last.div_ceil(per)); }
     }
-    Some(total)
+    Some(true)
+}
+
+/// [`count_reserved_step`] in one go: for a mount, whose state nobody else waits for.
+fn count_reserved_blocks(ms: &mut MountState) -> Option<u64> {
+    let mut c = ResvCount::default();
+    count_reserved_step(ms, &mut c, u64::MAX)?;
+    Some(c.total)
+}
+
+/// The reservations of the read-only mount behind `port`, if they have to be counted before it may write. Nothing changes them
+/// while it is read-only, so the lock is let go between the steps.
+fn count_before_rw(port: u32) -> Option<u64> {
+    let mut c = ResvCount::default();
+    loop {
+        {
+            let mut mounts = lock_mounts();
+            let ms = mounts.iter_mut().flatten().find(|m| m.port == port)?;
+            if !ms.read_only || !ms.resv_bad || ms.salvage { return None; }
+            let until = sched::monotonic_ns().saturating_add(2_000_000);
+            if count_reserved_step(ms, &mut c, until)? { return Some(c.total); }
+        }
+        sched::kthread::cond_resched();
+    }
 }
 
 /// Replace a reservation count that cannot be trusted by a walk. Where the walk fails, the count stays (at mount: what the
 /// checkpoint has over the SIT) and so does `resv_bad`. The count is for statfs and ENOSPC only: no reason to refuse a mount.
 fn resv_recount(ms: &mut MountState) {
-    match count_reserved_blocks(ms) {
+    let n = count_reserved_blocks(ms);
+    resv_counted(ms, n);
+}
+
+fn resv_counted(ms: &mut MountState, n: Option<u64>) {
+    match n {
         Some(n) => {
             dbg_str("[F2FS] reservations recounted from the NAT\n");
             ms.reserved_blocks = n;
@@ -9047,6 +9148,37 @@ fn shared_outcome(mounts: &MountsGuard, dev_idx: usize, read_only: bool, share: 
     }
 }
 
+/// The devices whose mount runs, from the first look at the volume until it is in the mount table. A mount reads the whole
+/// table of nodes and may write; the lock of the mount table, which every request to every volume needs, is not held meanwhile.
+static MOUNTING: Mutex<[usize; 16]> = Mutex::new([NO_DEV; 16]);
+const NO_DEV: usize = usize::MAX;
+struct Claim(usize);
+impl Claim {
+    /// None: another mount of `dev` runs (or 16 of other devices).
+    fn new(dev: usize) -> Option<Claim> {
+        let mut m = MOUNTING.lock();
+        if m.contains(&dev) { return None; }
+        *m.iter_mut().find(|d| **d == NO_DEV)? = dev;
+        Some(Claim(dev))
+    }
+}
+impl Drop for Claim {
+    fn drop(&mut self) { for d in MOUNTING.lock().iter_mut() { if *d == self.0 { *d = NO_DEV; } } }
+}
+fn mounting(dev: usize) -> bool { MOUNTING.lock().contains(&dev) }
+
+/// The place in the mount table and the port of a mount that runs. Dropped before `done`: the mount failed, they are free again.
+struct Place { idx: usize, port: u32, dev: usize, done: bool }
+impl Drop for Place {
+    fn drop(&mut self) {
+        if self.done { return; }
+        CP_SEQ[self.idx].port.store(0, atomic::Ordering::Release);
+        let _ = mag_teardown(self.idx);
+        ro_overlay_clear(self.dev);
+        port::close(self.port);
+    }
+}
+
 /// Say that a block the mount needs is lost.
 fn mount_lost(dev_idx: usize, what: &str, then: &str) {
     dbg_str("[F2FS] ");
@@ -9063,23 +9195,52 @@ const LOST_RO: &str = ": read-only with what is left, recent changes may be miss
 fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, mut read_only: bool, salvage: bool,
                      share: Option<(&[u8], bool)>, shared_out: &mut Option<MountRes>, again: &mut bool) -> Option<u32> {
     // Already mounted: share it (or refuse) before any further read of the volume.
-    {
-        let mounts = lock_mounts();
-        if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
-    }
+    let _claim = loop {
+        {
+            let mounts = lock_mounts();
+            if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
+            if let Some(c) = Claim::new(dev_idx) { break c; }
+        }
+        // Another mount of the device runs: when it is through, this one shares its volume.
+        if sched::signal::fatal_signal_pending() { *shared_out = Some(MountRes::Failed(-4)); return None; }
+        sched::kthread::msleep(5);
+    };
     // Read and parse superblock
     let mut block0 = [0u8; BLOCK_SIZE];
     // Test only: injected read failures hit the volume that is being mounted.
     if mm::failinj::ENABLED.load(atomic::Ordering::Relaxed) { durable::test_volume(dev_idx, mount_point); }
     // The second superblock is a copy of the first (Linux takes it too).
-    if !mount_read(dev_idx, 0, &mut block0) && !mount_read(dev_idx, 1, &mut block0) {
+    let mut second = !mount_read(dev_idx, 0, &mut block0);
+    if second && !mount_read(dev_idx, 1, &mut block0) {
         mount_lost(dev_idx, "the superblock", ": not mounting\n");
         *shared_out = Some(MountRes::Failed(-5));
         return None;
     }
     // A block was lost, or writing would drop something: this mount is read-only and stays so.
     let mut lost = salvage;
-    let sb = SbInfo::parse(&block0)?;
+    let dev_blocks = virtio_blk::raw_geometry(dev_idx).map_or(0, |g| g.1 / BLOCK_SIZE as u64);
+    let sb = loop {
+        let sb = SbInfo::parse(&block0)?;
+        // (what is refused further down for its format has other areas)
+        if !sb.lxnode || sb.blocks_per_seg != 512 || sb.log_blocksize != 12 { break sb; }
+        match sane::check_super(&block0[F2FS_SB_OFFSET..], dev_blocks) {
+            Ok(sane::Fit::Whole) => break sb,
+            Ok(sane::Fit::Cut) => {
+                mount_lost(dev_idx, "the end of the volume, which is larger than the device", LOST_RO);
+                read_only = true;
+                lost = true;
+                break sb;
+            }
+            Err(why) => {
+                dbg_str("[F2FS] "); dbg_str(virtio_blk::dev_path(dev_idx));
+                dbg_str(": the superblock is damaged ("); dbg_str(why);
+                if !second && mount_read(dev_idx, 1, &mut block0) { second = true; dbg_str("); taking its copy\n"); continue; }
+                dbg_str("); not mounting\n");
+                *shared_out = Some(MountRes::Failed(EUCLEAN as isize));
+                return None;
+            }
+        }
+    };
     // The legacy LeandrOS-private node layout (volumes made before lane
     // lxdefault, `init_version` neither "LeandrOS lxnode" nor "Linux
     // version") is no longer read or written: refuse it before touching
@@ -9247,6 +9408,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             if !mount_read(dev_idx, base + k, &mut ob) { orphan_unread = true; unread = true; break; }
             let ec = r32(&ob, 4088) as usize;
             if ec > 1020 { orphan_unread = true; break; }
+            if cp_orphans.try_reserve(ec).is_err() { *shared_out = Some(MountRes::Failed(-12)); return None; }
             for q in 0..ec { cp_orphans.push(r32(&ob, 4 * q)); }
         }
         if !orphan_unread {
@@ -9288,10 +9450,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         } else if foreign && fl & CP_UMOUNT_FLAG == 0 && !{
             // Unclean Linux shutdown: fine when the fsync chain (if any) can
             // be rolled forward here, and an orphan checkpoint needs no chain.
-            match linux_chain(dev_idx, &sb, pbuf, fl, &mut unread) {
-                Some(c) if !c.is_empty() => { lx_chain = c; true }
-                Some(_) => fl & CP_ORPHAN_PRESENT != 0 && !orphan_unread,
-                None => false,
+            match linux_chain(dev_idx, &sb, pbuf, fl) {
+                Ok(c) if !c.is_empty() => { lx_chain = c; true }
+                Ok(_) => fl & CP_ORPHAN_PRESENT != 0 && !orphan_unread,
+                Err(durable::JErr::NoMem) => { *shared_out = Some(MountRes::Failed(-12)); return None; }
+                Err(e) => { unread |= matches!(e, durable::JErr::Io); false }
             }
         } {
             Some("unclean Linux shutdown; mount it on Linux once to recover")
@@ -9367,17 +9530,25 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         dbg_str(" is NOT a clean unmount: the previous shutdown was unclean (writes after it were lost)\n");
     }
 
-    // Allocate a slot in the global mount table
-    let mut mounts = lock_mounts();
-    // Atomic decision: another mount may have installed this device since the early check. Never two instances on one device.
-    if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
-    let slot_idx = mounts.iter().position(|s| s.is_none())?;
-    // No instance of this volume is left (checked just above, under the lock), so nothing derived from the zeros of an
-    // earlier failed read is either: the mark goes, and only what fails from here on counts.
-    IO_ERR_DEVS.clear(dev_idx, mounts.iter().flatten().map(|m| m.dev));
-
-    let port = port::create(owner_pid)?;
-    port::register_kernel_handler(port, f2fs_dispatch);
+    // A slot in the global mount table. The claim kept every other mount of the device out, so there is no instance of it.
+    let mut place = {
+        let mounts = lock_mounts();
+        let idx = (0..MAX_MOUNTS).find(|&i| mounts[i].is_none() && CP_SEQ[i].port.load(atomic::Ordering::Acquire) == 0)?;
+        // Nothing derived from the zeros of an earlier failed read is left either: the mark goes, and only what fails
+        // from here on counts.
+        let others = MOUNTING.lock();
+        IO_ERR_DEVS.clear(dev_idx, mounts.iter().flatten().map(|m| m.dev).chain(others.iter().copied().filter(|&d| d != dev_idx && d != NO_DEV)));
+        drop(others);
+        let port = port::create(owner_pid)?;
+        port::register_kernel_handler(port, f2fs_dispatch);
+        let s = &CP_SEQ[idx];
+        s.done.store(s.started.load(atomic::Ordering::SeqCst), atomic::Ordering::SeqCst);
+        durable::committed_init(idx, cp.ver);
+        mag_setup(idx, port);
+        s.port.store(port, atomic::Ordering::Release);
+        Place { idx, port, dev: dev_idx, done: false }
+    };
+    let port = place.port;
 
     // Build the mount state directly in its heap allocation, field by field.
     //
@@ -9402,7 +9573,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         v
     };
     let mut uninit: Box<core::mem::MaybeUninit<MountState>> = Box::new_uninit();
-    let state: Box<MountState> = unsafe {
+    let mut state: Box<MountState> = unsafe {
         let p = uninit.as_mut_ptr();
         core::ptr::addr_of_mut!((*p).dev).write(dev_idx);
         core::ptr::addr_of_mut!((*p).igen).write((cp.ver as u32).wrapping_mul(0x9E37_79B1) & 0x00FF_FFFF);
@@ -9414,6 +9585,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).dirty_writes).write(0);
         core::ptr::addr_of_mut!((*p).orphans).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*p).ro_orphans).write(alloc::vec::Vec::new());
+        core::ptr::addr_of_mut!((*p).stuck).write(alloc::vec::Vec::new());
+        core::ptr::addr_of_mut!((*p).dir_adds).write([0; DIR_ADDS]);
         core::ptr::addr_of_mut!((*p).last_cp_ns).write(sched::monotonic_ns());
         core::ptr::addr_of_mut!((*p).first_dirty_ns).write(0);
         core::ptr::addr_of_mut!((*p).last_cp_pos).write([u32::MAX; 6]);
@@ -9448,7 +9621,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).open_paths).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*p).cache).write(BlockCache::new(cache_cap()));
         (*p).cache.spare = Some(spare);
-        (*p).cache.dev_blocks = sb.block_count;
+        (*p).cache.dev_blocks = if dev_blocks == 0 { sb.block_count } else { sb.block_count.min(dev_blocks) };
+        (*p).cache.ro = read_only;
         if sb.feat & SB_FEAT_INODE_CHKSUM != 0 { (*p).cache.icsum = Some((sb.icsum_seed, sb.nat_blkaddr)); }
         // The emergency checkpoint's index arrays (never allocated later).
         let ecap = (*p).cache.cap * 2;
@@ -9456,14 +9630,10 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         let _ = (*p).dur.emerg_b.try_reserve_exact(ecap);
         uninit.assume_init()
     };
-    mounts[slot_idx] = Some(state);
-    let s = &CP_SEQ[slot_idx];
-    s.done.store(s.started.load(atomic::Ordering::SeqCst), atomic::Ordering::SeqCst);
-    durable::committed_init(slot_idx, cp.ver);
-    mag_setup(slot_idx, port);
-    s.port.store(port, atomic::Ordering::Release);
     durable::crash_arm(dev_idx, mount_point);
-    if let Some(ms) = mounts[slot_idx].as_deref_mut() {
+    // Nobody else knows the state yet, so all this runs without the lock: it takes as long as the volume has nodes.
+    {
+        let ms = &mut *state;
         // Lane f2fsync: the committed journal home (a crash may have cut
         // the home writes short), then the SIT check, then roll-forward of
         // the fsync records written after that checkpoint; a recovered
@@ -9474,7 +9644,6 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             Err(()) => {
                 mount_lost(dev_idx, "a block of the checkpoint's journal at its home", LOST_RO);
                 *again = true;
-                mount_undo(mounts, slot_idx);
                 return None;
             }
         };
@@ -9501,12 +9670,14 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // Everything up to here is needed to write: a table block, or a node of a file that was rolled forward
         // (`run_bad`: its inode's checksum is wrong). Nothing has been written but the journal's blocks, which any
         // later mount writes again. A read-only mount shows what there is; a wrong or unreadable inode answers EIO.
-        if ms.cache.no_slot { *shared_out = Some(MountRes::Failed(-12)); mount_undo(mounts, slot_idx); return None; }
+        if ms.cache.no_slot { *shared_out = Some(MountRes::Failed(-12)); return None; }
         if io_err(dev_idx) || (ms.cache.run_bad && !ms.read_only) {
             mount_lost(dev_idx, "the volume's tables or a recovered file", LOST_RO);
-            if !ms.read_only { *again = true; mount_undo(mounts, slot_idx); return None; }
+            if !ms.read_only { *again = true; return None; }
             ms.salvage = true;
         }
+        // (a roll-forward that stopped half way is good enough to read, never to write)
+        ms.salvage |= ms.cache.run_bad;
         // Lane f2fsorphan: inodes unlinked while open when that checkpoint
         // was cut; nothing holds them now. After roll-forward, so a record
         // can no longer bring one back over freed blocks.
@@ -9558,19 +9729,20 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         ms.cache.run_bad = false;
         if !stuck && (recovered > 0 || reaped > 0 || foreign || lx_mount_cp) && !ms.read_only {
             // A commit that could not read or write what it needs leaves the volume as it was; the next mount recovers again.
+            let _cp = if sched::irqctx::can_sleep() && sched::current_pid() != 0 { Some(CP_MUTEX.lock()) } else { None };
             stuck = !write_checkpoint(ms, false) && io_err(dev_idx);
         }
-        if stuck && ms.cache.no_slot { *shared_out = Some(MountRes::Failed(-12)); mount_undo(mounts, slot_idx); return None; }
+        if stuck && ms.cache.no_slot { *shared_out = Some(MountRes::Failed(-12)); return None; }
         if stuck {
             mount_lost(dev_idx, "an orphan, or a block of the first checkpoint", LOST_RO);
             *again = true;
-            mount_undo(mounts, slot_idx);
             return None;
         }
         ms.dur.ext_free = durable::count_ext_free(ms);
     }
 
-    drop(mounts);
+    lock_mounts()[place.idx] = Some(state);
+    place.done = true;
     fsync_cfg_load();
     pc_configure();
     start_wb_thread();
@@ -9585,16 +9757,6 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     ownerfix::at_mount(port);
 
     Some(port)
-}
-
-/// A mount that failed after its state was in the table (nothing outside f2fs knows it yet): take the state out again,
-/// with everything that is dirty in its cache.
-fn mount_undo(mut mounts: MountsGuard, slot_idx: usize) {
-    let Some(ms) = mounts[slot_idx].take() else { return };
-    CP_SEQ[slot_idx].port.store(0, atomic::Ordering::Release);
-    let _ = mag_teardown(slot_idx);
-    ro_overlay_clear(ms.dev);
-    port::close(ms.port);
 }
 
 /// Positional read for the kernel's demand-paged exec path.
@@ -9750,7 +9912,8 @@ pub fn sysfs_mounts() -> alloc::vec::Vec<SysfsMount> {
 
 /// True when an F2FS volume is mounted on block device `dev_idx`.
 pub fn dev_mounted(dev_idx: usize) -> bool {
-    lock_mounts().iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx))
+    // (in this order: a mount that ends meanwhile is in the table before its claim goes)
+    mounting(dev_idx) || lock_mounts().iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx))
 }
 
 /// IPC port of the volume mounted at `prefix`.
@@ -9934,6 +10097,7 @@ const RO_QUIET_MS: u32 = 10;
 /// Linux refuses whenever a file is open for writing or mapped shared and writable. We do not: a store that comes
 /// later than [`RO_QUIET_MS`] through such a mapping cannot be written, its fsync/msync reports EIO.
 pub fn remount_by_port(port: u32, ro: bool) -> isize {
+    let counted = if ro { None } else { count_before_rw(port) };
     let mut tries = 0;
     let mut mounts = loop {
         if ro && !fsimpl::flush_all(port) { return -5; }
@@ -9958,12 +10122,12 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
                 // this umount CP, so `settle` never opened a chain era (B).
                 if ro && !ms.read_only {
                     if write_checkpoint(ms, true) {
-                        ms.read_only = true;
+                        ms.set_ro(true);
                     } else {
                         ms.cp.flags &= !CP_UMOUNT_FLAG;
                         dbg_str("[F2FS] remount ro: checkpoint failed, the mount stays read-write and is not clean\n");
                         // Fail-stop device: read-only is all that is left.
-                        if io_err(ms.dev) { ms.read_only = true; }
+                        if io_err(ms.dev) { ms.set_ro(true); }
                         rc = -5;
                     }
                 } else if !ro && ms.read_only && ms.sb.native && !NATIVE_IMPORT_SAFE {
@@ -9972,7 +10136,9 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
                     dbg_str("[F2FS] remount rw refused: a block could not be read, or the volume needs a new mount to be writable (see the mount's messages)\n");
                     rc = -30;
                 } else if !ro && ms.read_only {
-                    ms.read_only = false;
+                    ms.set_ro(false);
+                    // Before the reap: `free_block` refunds the reaped reservations.
+                    if ms.resv_bad { resv_counted(ms, counted); }
                     // Lane f2fsorph3: the committed orphan list a read-only
                     // mount could not reap. Reap it now, then commit, exactly
                     // as a read-write mount does.
@@ -9985,11 +10151,9 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
                     }
                     // The count is maintained across the read-only mount (seeded and adjusted
                     // exactly as at a read-write mount) and `free_block` refunds the reaped
-                    // reservations: no NAT walk unless that count underflowed or the mount would have counted, only the
+                    // reservations: no NAT walk unless that count underflowed or the mount would have counted (above), only the
                     // f2fs.reservecheck=1 cross-check.
-                    if ms.resv_bad {
-                        resv_recount(ms);
-                    } else if reaped > 0 && drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
+                    if !ms.resv_bad && reaped > 0 && drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
                         let walked = count_reserved_blocks(ms).unwrap_or(u64::MAX);
                         dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
                         dbg_dec(ms.reserved_blocks as usize);
@@ -10000,7 +10164,7 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
                     if !list.is_empty() { write_checkpoint(ms, false); }
                     if io_err(ms.dev) {
                         // A block was lost meanwhile: nothing can be written, so it is not a read-write mount.
-                        ms.read_only = true;
+                        ms.set_ro(true);
                         rc = -30;
                     }
                 }
@@ -10042,7 +10206,7 @@ pub fn shutdown_all() -> usize {
                     ms.cp.flags &= !CP_UMOUNT_FLAG;
                     dbg_str("[F2FS] shutdown: umount checkpoint FAILED, the volume is not marked clean\n");
                 }
-                ms.read_only = true;
+                ms.set_ro(true);
             }
         }
     }

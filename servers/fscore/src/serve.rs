@@ -2004,16 +2004,19 @@ impl Serve {
             Some(f) => (f.ino, f.dir, f.pos), None => return erv(EBADF),
         };
         if !dir { return erv(ENOTDIR); }
-        struct Sink { out: Vec<u8>, cap: usize, next: u64, refused: bool }
+        struct Sink { out: Vec<u8>, cap: usize, next: u64, refused: bool, bad: bool }
         impl DirSink for Sink {
             // the smallest record (1-byte name) is 24 bytes
             fn room(&self) -> usize { self.cap.saturating_sub(self.out.len()) / 24 }
+            // (ready records come from the kernel's own file systems, whose names need no check)
             fn blob(&mut self, recs: &[u8], last: u64) -> bool {
                 if self.out.len() + recs.len() > self.cap { return false; }
                 self.out.reserve_exact(recs.len());
                 self.out.extend_from_slice(recs); self.next = last; true
             }
             fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
+                // Linux verify_dirent_name: what the medium calls a name is not one. The list ends before it.
+                if name.is_empty() || name.contains(&b'/') { self.bad = true; return false; }
                 let reclen = (19 + name.len() + 1 + 7) & !7;
                 if self.out.len() + reclen > self.cap { self.refused = true; return false; }
                 if self.out.capacity() == 0 { self.out.reserve(self.cap.min(4096)); }
@@ -2028,8 +2031,9 @@ impl Serve {
                 true
             }
         }
-        let mut sink = Sink { out: Vec::new(), cap: count, next: pos, refused: false };
+        let mut sink = Sink { out: Vec::new(), cap: count, next: pos, refused: false, bad: false };
         if let Err(e) = self.fs.readdir(Ino(ino), pos, false, &mut sink) { return erv(e); }
+        if sink.out.is_empty() && sink.bad { return erv(EIO); }
         if sink.out.is_empty() && sink.refused { return erv(EINVAL); }
         if !host.put(buf, &sink.out) { return erv(Errno(14)); }
         if let Some(Some(f)) = self.files.lock(slot as u64).get_mut(slot) { f.pos = sink.next; }
@@ -2137,7 +2141,8 @@ impl Serve {
         struct Sink { ents: Vec<(Vec<u8>, u64, DirKind)>, next: u64 }
         impl DirSink for Sink {
             fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
-                self.ents.push((name.to_vec(), ino.0, kind)); self.next = next; true
+                if !name.contains(&b'/') { self.ents.push((name.to_vec(), ino.0, kind)); }
+                self.next = next; true
             }
         }
         let mut q: VecDeque<(u64, Vec<u8>)> = VecDeque::new();

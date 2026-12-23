@@ -2,6 +2,8 @@
 //! `f2fs.lxchain`). Free of device access so the host tests in
 //! `servers/f2fs-tests` include it verbatim. See design-f2fsnodelog-p1.md.
 
+use alloc::vec::Vec;
+
 pub const BLOCK: usize = 4096;
 /// Footer offsets inside a node block (struct node_footer, 24 bytes at 4072).
 #[allow(dead_code)] // on-disk format
@@ -80,3 +82,37 @@ pub fn head_block(cp_buf: &[u8; BLOCK], big: bool) -> [u8; BLOCK] {
 
 /// The CRC field of the head commit block (what Linux's cur_cp_crc reads).
 pub fn head_crc(cp_buf: &[u8; BLOCK], big: bool) -> u32 { r32(&head_block(cp_buf, big), CP_CRC_OFF) }
+
+/// Of a chain of nodes (owner, fsync mark): is there a marked node of the same owner at it or behind it? Only those nodes were
+/// promised. None: no memory.
+pub fn upto_mark(chain: impl ExactSizeIterator<Item = (u32, bool)>) -> Option<Vec<bool>> {
+    let n = chain.len();
+    let mut keep = Vec::new();
+    keep.try_reserve_exact(n).ok()?;
+    let mut by: Vec<(u32, u32, bool)> = Vec::new();
+    by.try_reserve_exact(n).ok()?;
+    for (i, (ino, mark)) in chain.enumerate() { by.push((ino, i as u32, mark)); keep.push(false); }
+    by.sort_unstable_by_key(|e| (e.0, e.1));
+    let mut marked = None;
+    for &(ino, i, mark) in by.iter().rev() {
+        if mark { marked = Some(ino); }
+        keep[i as usize] = marked == Some(ino);
+    }
+    Some(keep)
+}
+
+/// The indices of a list by the value there: (index of the value's first occurrence, index), in the order of the first
+/// occurrences. None: no memory.
+pub fn grouped(list: impl ExactSizeIterator<Item = u32>) -> Option<Vec<(u32, u32)>> {
+    let mut by: Vec<(u32, u32)> = Vec::new();
+    by.try_reserve_exact(list.len()).ok()?;
+    for (i, v) in list.enumerate() { by.push((v, i as u32)); }
+    by.sort_unstable();
+    let (mut val, mut first) = (0, 0);
+    for (k, e) in by.iter_mut().enumerate() {
+        if k == 0 || e.0 != val { (val, first) = *e; }
+        e.0 = first;
+    }
+    by.sort_unstable();
+    Some(by)
+}
