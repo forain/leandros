@@ -197,7 +197,8 @@ impl InodeOps for RamFs {
         Ok(())
     }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
-        check_name(name)?;
+        // An unnamed file comes with an empty name.
+        if !matches!(n, NewNode::Tmpfile) { check_name(name)?; }
         let mut i = self.inner.lock();
         if i.dir(dir)?.names.contains_key(name) { return Err(EEXIST); }
         let perm = mode & 0o7777;

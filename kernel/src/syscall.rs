@@ -7388,7 +7388,8 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
         // stale pool path) is exec'd through the VFS' by-identity route.
         let host = if match vfs::vfs_get_node_kind(current_pid(), dirfd) {
                 Some(vfs::VnodeKind::TmpFile { .. }) => true,
-                Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_some(),
+                Some(vfs::VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_some()
+                    || fscore::serve::get(port).is_some_and(|s| s.is_unnamed(file_id as u64)),
                 _ => false,
             } {
             alloc::format!("/proc/self/fd/{}", dirfd).into_bytes()
@@ -14217,12 +14218,13 @@ fn sys_linkat(
         Ok(raw) if flags & AT_SYMLINK_FOLLOW != 0 => match proc_own_fd(&raw) { Some((fd, b"")) => Some(fd), _ => None },
         _ => None,
     };
+    let mounted = by_fd.filter(|&fd| matches!(vfs::vfs_get_node_kind(current_pid(), fd), Some(vfs::VnodeKind::MountedFile { .. })));
     let old = match by_fd {
         Some(fd) => match fd_host_path(fd) { Some(h) => KPath::raw(&h), None => return -2 },
         None => match resolve_at_path(olddirfd, oldpath_ptr) { Ok(p) => p, Err(e) => return e },
     };
     let new = match resolve_at_path_ex(newdirfd, newpath_ptr, PathMode::Create) { Ok(p) => p, Err(e) => return e };
-    let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64]);
+    let msg = make_vfs_msg(vfs::VFS_LINK, &[old.ptr() as u64, new.ptr() as u64, mounted.map_or(0, |fd| fd as u64 + 1)]);
     vfs_reply_val(&vfs::handle(&msg, current_pid()))
 }
 

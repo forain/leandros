@@ -419,6 +419,66 @@ unsafe fn tmpfile_link() {
     unlinkp(b"/tmp/memfsmnt/linked\0");
 }
 
+/// "<pre><n>\0".
+fn numbered(pre: &[u8], n: u64) -> [u8; 96] {
+    let mut p = [0u8; 96];
+    p[..pre.len()].copy_from_slice(pre);
+    let (mut t, mut i, mut v) = ([0u8; 20], 20, n);
+    loop { i -= 1; t[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    p[pre.len()..pre.len() + 20 - i].copy_from_slice(&t[i..]);
+    p
+}
+
+/// An unnamed file is reached through its descriptor only: what the descriptor reports as path opens and links nothing.
+unsafe fn tmpfile_no_name() {
+    const D: &[u8] = b"/tmp/memfsmnt/open\0"; const P: &[u8] = b"/tmp/memfsmnt/priv\0";
+    mkdir(D, 0o777); syscall4(FCHMODAT, AT_FDCWD, D.as_ptr() as usize, 0o1777, 0);
+    mkdir(P, 0o700);
+    for (dir, pre, refused, linked) in [(D, &b"/tmp/memfsmnt/open/#tmpfile:"[..], &b"o_tmpfile_not_found_by_path"[..], &b"o_tmpfile_link_is_the_own_file"[..]),
+                                        (P, &b"/tmp/memfsmnt/priv/#tmpfile:"[..], &b"o_tmpfile_not_found_by_path_private"[..], &b""[..])] {
+        let fd = syscall4(OPENAT, AT_FDCWD, dir.as_ptr() as usize, O_TMPFILE | O_RDWR, 0o666);
+        if fd < 0 { skip(refused); continue; }
+        pwr(fd, b"unnamed", 0);
+        let link = numbered(b"/proc/self/fd/", fd as u64);
+        syscall4(FCHMODAT, AT_FDCWD, link.as_ptr() as usize, 0o666, 0);
+        let mut st = [0u8; 256];
+        syscall4(NEWFSTATAT, fd as usize, b"\0".as_ptr() as usize, st.as_mut_ptr() as usize, 0x1000);
+        let name = numbered(pre, u64::from_le_bytes(st[8..16].try_into().unwrap()));
+        let pid = fork();
+        if pid == 0 {
+            syscall3(SETGID, 1000, 0, 0); syscall3(SETUID, 1000, 0, 0);
+            let no = |r: isize| r == -2 || r == -13;
+            if !no(openp(&name, O_RDWR, 0)) { exit(1); }
+            let to = b"/tmp/memfsmnt/open/taken\0";
+            if !no(syscall5(LINKAT, AT_FDCWD, name.as_ptr() as usize, AT_FDCWD, to.as_ptr() as usize, 0)) { exit(2); }
+            if stat(to).is_some() { exit(3); }
+            if linked.is_empty() { exit(0); }
+            // A file of our own that is called the same: its descriptor links that file, not the unnamed one.
+            let own = openp(&name, O_CREAT | O_RDWR, 0o600);
+            if own < 0 || pwr(own, b"mine", 0) != 4 { exit(4); }
+            if syscall5(LINKAT, own as usize, b"\0".as_ptr() as usize, AT_FDCWD, to.as_ptr() as usize, 0x1000) != 0 { exit(5); }
+            let g = openp(to, O_RDONLY, 0);
+            let mut b = [0u8; 8];
+            if g < 0 || prd(g, &mut b, 0) != 4 || &b[..4] != b"mine" { exit(6); }
+            exit(0);
+        }
+        let st = waitst(pid);
+        let code = (st >> 8) & 0xff;
+        if code != 0 { note(b"tmpfile_no_name_step", code as i64); }
+        verdict(refused, sig_of(st) == 0 && (code == 0 || code > 3));
+        if !linked.is_empty() { verdict(linked, st == 0); }
+        // The owner opens it again through the descriptor.
+        let g = openp(&link, O_RDONLY, 0);
+        let mut b = [0u8; 8];
+        verdict(b"o_tmpfile_reopen_by_descriptor", g >= 0 && prd(g, &mut b, 0) == 7 && &b[..7] == b"unnamed");
+        if g >= 0 { closef(g); }
+        closef(fd);
+        unlinkp(&name); unlinkp(b"/tmp/memfsmnt/open/taken\0");
+    }
+    syscall3(UNLINKAT, AT_FDCWD, D.as_ptr() as usize, 0x200);
+    syscall3(UNLINKAT, AT_FDCWD, P.as_ptr() as usize, 0x200);
+}
+
 unsafe fn punch_frees() {
     mkdir(M2, 0o755);
     if mnt(b"tmpfs\0", M2, b"size=4m\0") != 0 { verdict(b"punch_mount", false); return; }
@@ -794,6 +854,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const 
     rename_flags();
     mmap_coherence();
     tmpfile_link();
+    tmpfile_no_name();
     if MEMFS {
         many_files(); rename_special();
         big_file(); xattrs(); acl_inherit();
