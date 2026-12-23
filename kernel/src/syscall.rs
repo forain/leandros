@@ -18001,6 +18001,9 @@ const EPOLL_EVENT_DATA_OFF: usize = 8;
 static EPOLL_INSTANCES: sched::lockwatch::TrackedMutex<alloc::vec::Vec<EpollInstance>, { sched::lockwatch::L_EPOLL }> =
     sched::lockwatch::TrackedMutex::new_typed(alloc::vec::Vec::new());
 
+/// Live epoll instances (for /proc/kobjcount).
+pub fn epoll_live() -> usize { EPOLL_INSTANCES.lock().iter().filter(|e| e.in_use).count() }
+
 /// Close an epoll fd alias: drop its fd entry; release the instance slot
 /// (and all interests with it) when the last alias goes away.
 fn sys_epoll_close(epfd: usize) -> isize {

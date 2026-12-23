@@ -1052,6 +1052,11 @@ pub fn anon_prefix() -> Option<&'static str> {
     Some(ANON_PREFIX)
 }
 
+/// Files alive in the anonymous-file instance (for /proc/kobjcount): every node but its root.
+pub fn anon_live() -> usize {
+    match find_mnt(ANON_PREFIX) { Some(m) => m.fs.st.lock().nodes.len().saturating_sub(1), None => 0 }
+}
+
 /// A fresh memfs on a hidden superblock root (`vfs::mnt::sb_create`): the caller exposes `sb_root` with
 /// `alias::add` / `mnt::add_mount`, so every mount namespace copy keeps its own reference to the instance.
 /// The instance is torn down by [`sb_destroy`] (the superblock's destroy hook).

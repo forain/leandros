@@ -8777,6 +8777,8 @@ fn try_zeroed(n: usize) -> Option<alloc::vec::Vec<u8>> {
 /// `/proc/kobjcount`: live kernel objects behind fds, one `name count` line per kind. Counted
 /// from the owning tables (no hot-path counters), so a kind-specific release arm that forgets
 /// its `put` shows up as a count that does not return to baseline.
+///
+/// `ns` counts namespaces, not descriptors on them: a lost descriptor shows once its namespace has no process left.
 fn gen_kobjcount() -> Option<VnodeKind> {
     let pipes = PIPE_RINGS.lock().iter().filter(|r| r.readers > 0 || r.writers > 0).count();
     let evfd = EVENTFD_REFS.lock().iter().filter(|&&r| r > 0).count();
@@ -8785,8 +8787,12 @@ fn gen_kobjcount() -> Option<VnodeKind> {
         let f = KVM_OBJ_COUNT.load(atomic::Ordering::Acquire);
         if f == 0 { 0 } else { let f: fn() -> usize = unsafe { core::mem::transmute(f) }; f() }
     };
+    // Those in the tmpfs pool, and those the kernel counts for us.
+    let pool_memfds = TMP_VMOS.lock().iter().flatten().filter(|v| v.is_memfd).count();
+    let (epolls, fs_memfds) = KERNEL_OBJ_COUNT.get().map_or((0, 0), |f| f());
+    let (inotifys, fanotifys) = inotify::live_count();
     // A stack buffer: this file is read under memory pressure, where `format!` would abort the kernel.
-    struct Sb { b: [u8; 192], n: usize }
+    struct Sb { b: [u8; 512], n: usize }
     impl core::fmt::Write for Sb {
         fn write_str(&mut self, t: &str) -> core::fmt::Result {
             let k = t.len().min(self.b.len() - self.n);
@@ -8795,10 +8801,13 @@ fn gen_kobjcount() -> Option<VnodeKind> {
             Ok(())
         }
     }
-    let mut sb = Sb { b: [0; 192], n: 0 };
-    let _ = core::fmt::Write::write_fmt(&mut sb, format_args!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\nfifoids {}\n",
+    let mut sb = Sb { b: [0; 512], n: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut sb, format_args!("pipe {}\neventfd {}\ntimerfd {}\nbpfprog {}\nfsctx {}\nkvmobj {}\nfifoids {}\n\
+         epoll {}\nmemfd {}\ninotify {}\nfanotify {}\npty {}\nmq {}\nns {}\n",
         pipes, evfd, tmfd, sched::bpfcg::prog_count(), fsctx::live_count(), kvm,
-        fscore::serve::FIFO_IDS_TOTAL.load(atomic::Ordering::Relaxed)));
+        fscore::serve::FIFO_IDS_TOTAL.load(atomic::Ordering::Relaxed),
+        epolls, pool_memfds + fs_memfds, inotifys, fanotifys, tty_server::pty::live_count(), mqueue::live_count(),
+        sched::ns::live_count()));
     proc_snapshot(b"/tmp/.kobjcount", &sb.b[..sb.n], false)
 }
 
@@ -15826,6 +15835,10 @@ pub fn install_bpf_prog(pid: u32, id: u32) -> isize {
     tbl.fds.set(fd, FdEntry { kind: VnodeKind::BpfProg { id }, flags: O_CLOEXEC, in_use: true, ofd: ofd::alloc() });
     fd as isize
 }
+
+/// Counts the objects kept outside this crate: (epoll instances, memfds on memfs). Set once at boot.
+static KERNEL_OBJ_COUNT: spin::Once<fn() -> (usize, usize)> = spin::Once::new();
+pub fn set_kernel_obj_count(f: fn() -> (usize, usize)) { KERNEL_OBJ_COUNT.call_once(|| f); }
 
 /// KVM object reference hooks (set once by the kernel's kvm module; unset = no-ops).
 static KVM_OBJ_GET: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
