@@ -14393,10 +14393,10 @@ fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize
             Some(c) => {
                 drop(locks);
                 let len = if c.end == u64::MAX { 0 } else { (c.end - c.start) as i64 };
-                write_flock(arg, if c.exclusive { F_WRLCK } else { F_RDLCK }, 0, c.start as i64, len,
-                            if c.ofd != 0 { u32::MAX } else { c.pid });
+                if !write_flock(arg, if c.exclusive { F_WRLCK } else { F_RDLCK }, 0, c.start as i64, len,
+                                if c.ofd != 0 { u32::MAX } else { c.pid }) { return err_reply(-14); }
             }
-            None => { drop(locks); write_flock(arg, F_UNLCK, 0, 0, 0, 0); }
+            None => { drop(locks); if !write_flock(arg, F_UNLCK, 0, 0, 0, 0) { return err_reply(-14); } }
         }
         return ok_reply();
     }
