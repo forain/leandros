@@ -5,6 +5,47 @@ pub mod cpflags;
 pub mod lxchain;
 #[path = "../../f2fs/src/slotmag.rs"]
 pub mod slotmag;
+#[cfg(test)]
+#[path = "../../f2fs/src/errdevs.rs"]
+mod errdevs;
+
+#[cfg(test)]
+mod errdevs_tests {
+    use super::errdevs::*;
+
+    #[test]
+    fn every_device_id_can_be_marked() {
+        for dev in [0, 1, 31, 32, 33, 63, 64, 255, 4095, 4096, 70_000, u32::MAX as usize] {
+            let e = ErrDevs::new();
+            assert!(!e.has(dev));
+            assert!(e.mark(dev), "first mark of {dev}");
+            assert!(e.has(dev), "device {dev} keeps writing after an error");
+            assert!(!e.mark(dev), "second mark of {dev}");
+        }
+    }
+
+    #[test]
+    fn a_mark_leaves_the_other_devices_alone() {
+        let e = ErrDevs::new();
+        e.mark(40);
+        assert!((0..BITS).all(|d| e.has(d) == (d == 40)));
+        assert!(e.has(40 + BITS)); // shares the bit: stops, never the other way round
+    }
+
+    #[test]
+    fn a_fresh_mount_clears_only_its_own_mark() {
+        let e = ErrDevs::new();
+        for d in [7, 8, 200] { e.mark(d); }
+        e.clear(7, [8usize, 200].into_iter());
+        assert!(!e.has(7) && e.has(8) && e.has(200));
+        assert!(e.mark(7), "the next error counts as new");
+        // A mounted volume whose id shares the bit may be the one with the error.
+        e.clear(7, [7 + BITS].into_iter());
+        assert!(e.has(7 + BITS));
+        e.clear(7, core::iter::empty());
+        assert!(!e.has(7 + BITS));
+    }
+}
 
 #[cfg(test)]
 mod tests {

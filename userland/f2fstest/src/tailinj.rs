@@ -1,8 +1,9 @@
-//! `f2fstest tailinj DIR SITE N umount|sync|bigumount|bigsync`: files in rounds (each round deletes a third of the previous one's and ends
+//! `f2fstest tailinj DIR SITE N umount|sync|bigumount|bigsync|coldumount|coldsync`: files in rounds (each round deletes a third of the previous one's and ends
 //! with a checkpoint, so both checkpoint packs hold valid, different summaries), then one more round whose checkpoint
 //! runs with the N-th `SITE` failure of /proc/sys/vm/failnth armed (0: none; `N+`: all from the N-th). The big ones add
 //! 2400 empty files to the first round and change the mode of every other one in the last: 1200 old inode blocks, none
-//! next to another, so the journal needs a second index block and the write batch 1200 pieces. The host (f2fstailtest.py) checks the
+//! next to another, so the journal needs a second index block and the write batch 1200 pieces.
+//! The cold ones drop f2fs's clean blocks before the failure is armed: the checkpoint reads its tables again. The host (f2fstailtest.py) checks the
 //! volume with Linux. Prints `TAILINJ op=<result> fired=<failures>`.
 
 use leandros_libc::*;
@@ -76,6 +77,7 @@ pub unsafe fn tailinj(dir: &[u8], site: &[u8], n: &[u8], op: &[u8]) -> i32 {
     if dir.len() > 200 || site.len() + n.len() > 40 { return 2; }
     db[..dir.len()].copy_from_slice(dir);
     let (big, op) = match op.strip_prefix(b"big") { Some(o) => (true, o), None => (false, op) };
+    let (cold, op) = match op.strip_prefix(b"cold") { Some(o) => (true, o), None => (false, op) };
     let mut nb = [0u8; 256];
     if big {
         for i in 0..BIG {
@@ -89,6 +91,13 @@ pub unsafe fn tailinj(dir: &[u8], site: &[u8], n: &[u8], op: &[u8]) -> i32 {
     }
     if !round(dir, ROUNDS - 1) { out(b"TAILINJ setup failed\n"); return 2; }
     if big { for i in (0..BIG).step_by(2) { if chmod(big_name(&mut nb, dir, i), 0o600) != 0 { out(b"TAILINJ setup failed\n"); return 2; } } }
+    if cold {
+        let fd = open(b"/proc/f2fsdropcache\0".as_ptr(), O_RDONLY, 0);
+        if fd < 0 { out(b"TAILINJ setup failed\n"); return 2; }
+        close(fd);
+        // The server drops them at its next request.
+        if chmod(db.as_ptr(), 0o700) != 0 { out(b"TAILINJ setup failed\n"); return 2; }
+    }
     let before = fired();
     if n != b"0" {
         let mut c = [0u8; 48];
