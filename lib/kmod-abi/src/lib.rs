@@ -722,6 +722,8 @@ pub mod sys {
         pub fn kapi_kvm_as_root(root: *mut usize) -> bool;
         pub fn kapi_kvm_as_id(id: *mut u64) -> bool;
         pub fn kapi_kvm_pin_user_page_with(owner: super::KmodId, hva: usize, write: bool, mte_check: bool, cb: extern "C" fn(*mut u8, usize) -> u8, ctx: *mut u8) -> i32;
+        #[cfg(target_arch = "x86_64")]
+        pub fn kapi_kvm_pin_user_block_with(owner: super::KmodId, hva: usize, cb: extern "C" fn(*mut u8, usize) -> u8, ctx: *mut u8) -> i32;
         pub fn kapi_kvm_map_shared(owner: super::KmodId, virt: usize, len: usize, fixed: bool, place: u32, frames: *const usize, n: usize, prot: usize, at: *mut usize) -> u32;
         #[cfg(target_arch = "aarch64")]
         pub fn kapi_kvm_pin_user_page(owner: super::KmodId, hva: usize, write: bool, pa: *mut usize) -> bool;

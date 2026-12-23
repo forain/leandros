@@ -57,6 +57,13 @@ pub fn pin_user_page_with(hva: usize, write: bool, mte_check: bool, cb: unsafe f
         Some(unsafe { cb(ctx, pa) })
     }).flatten()
 }
+/// The same for the 2 MiB from `hva` on, for writing: `cb` gets the address of one block of memory with every page pinned.
+/// `None` = there is no such block (the caller takes single pages) and nothing is pinned.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn pin_user_block_with(hva: usize, cb: unsafe fn(*mut u8, usize) -> u8, ctx: *mut u8) -> Option<u8> {
+    sched::pin_user_block_with(hva, |pa| unsafe { cb(ctx, pa) })
+}
 /// Map `frames` shared into the current address space (kvm_run / dirty-ring mmap). Returns
 /// `(consumed, mapped_at)`: `consumed` = the references moved into the VMA path (caller must not drop them),
 /// `mapped_at` = `Some(addr)` on success.

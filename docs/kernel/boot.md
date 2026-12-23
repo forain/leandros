@@ -209,6 +209,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `kvm.srso=` | `ibpb_exit` | `off`: no IBPB per VM exit (trusted guests only) | [kvm](kvm.md) |
 | `kvm.irqchip=` | `off` | `on`: VMs may have PIC, IOAPIC and PIT in the kernel (x86_64) | [kvm](kvm.md) |
 | `kvm.tsc_scaling=` | `off` | `on`: a guest TSC may have another rate than the host's (x86_64, CPUs with TSC_RATIO) | [kvm](kvm.md) |
+| `kvm.large_pages=` | `off` | `on`: guest memory in 2 MiB nested-table entries where possible (x86_64) | [kvm](kvm.md) |
 | `net.lopoll=`, `net.loshard=`, `net.txresv=`, `net.rxresv=`, `tcp.sack=` | `1`, `0`, `4096`, `4096`, `2` | loopback and socket-path tuning | [networking](../servers/networking.md) |
 | `nvme.queues=N`, `nvme.spin=NS` | auto, `0` | I/O queue pairs; microseconds an MSI-X waiter spins before parking (`0` parks at once) | [drivers](../hardware/drivers.md) |
 | `stop.test_hang=sync` | off | test: a shutdown sleeps for ever before its first sync (suite `wdt`) | [drivers](../hardware/drivers.md) |

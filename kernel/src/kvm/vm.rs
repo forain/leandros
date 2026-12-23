@@ -1,6 +1,6 @@
 //! The VM object: stage 2, VMID, vCPU table, VM-fd ioctls.
 use super::*;
-use ::kvm::s2::{FrameAlloc, Stage2};
+use ::kvm::s2::{FrameAlloc, Stage2, BLOCK_PAGES, BLOCK_TAG};
 use ::kvm::ioevent::IoEvent;
 use ::kvm::memslot::SlotTable;
 
@@ -23,6 +23,13 @@ impl FrameAlloc for KFrames {
     }
     fn free_pages(&mut self, pa: u64, n: usize) { kenv::buddy_free(pa as usize, n.trailing_zeros() as usize); }
 }
+
+/// Give up what an unmap of stage 2 reported: a page, or the pages of a block ([`BLOCK_TAG`]).
+fn unpin(pa: u64) {
+    if pa & BLOCK_TAG != 0 { unpin_block((pa & !BLOCK_TAG) as usize); }
+    else if !archm::is_gicv_pa(pa) { kenv::unpin_user_page(pa as usize); }
+}
+pub(super) fn unpin_block(pa: usize) { for k in 0..BLOCK_PAGES { kenv::unpin_user_page(pa + k * 4096); } }
 
 pub struct Vm {
     pub id: u32,
@@ -80,7 +87,7 @@ impl Vm {
             if n == 0 && tables.is_empty() { return; }
             self.tlb_range(ipa, len);
             if !tables.is_empty() { self.s2.lock().free_tables(tables); }
-            for &pa in &pas[..n] { if !archm::is_gicv_pa(pa) { kenv::unpin_user_page(pa as usize); } }
+            for &pa in &pas[..n] { unpin(pa); }
             return;
         }
         let mut pas: Vec<u64> = Vec::new();
@@ -88,7 +95,7 @@ impl Vm {
         if pas.is_empty() && tables.is_empty() { return; }
         self.tlb_range(ipa, len);
         if !tables.is_empty() { self.s2.lock().free_tables(tables); }
-        for pa in pas { if !archm::is_gicv_pa(pa) { kenv::unpin_user_page(pa as usize); } }
+        for pa in pas { unpin(pa); }
     }
 }
 
@@ -99,7 +106,7 @@ impl Drop for Vm {
         let mut pas: Vec<u64> = Vec::new();
         self.s2.get_mut().unmap_all(|pa| pas.push(pa));
         self.arch_release();
-        for pa in pas { if !archm::is_gicv_pa(pa) { kenv::unpin_user_page(pa as usize); } }
+        for pa in pas { unpin(pa); }
         self.drop_ioevents();
         self.drop_irqfds();
         NVMS.fetch_sub(1, Ordering::AcqRel);

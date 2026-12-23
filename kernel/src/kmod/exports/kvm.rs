@@ -129,6 +129,14 @@ mod imp {
             Some(cb(ctx, pa))
         }).flatten() { Some(r) => r as i32, None => -1 }
     }
+    /// Pin the 2 MiB from `hva` on as one physical block and run `cb(ctx, pa)` with the address space still locked. -1 = there
+    /// is no such block, else `cb`'s result.
+    #[cfg(target_arch = "x86_64")]
+    #[no_mangle]
+    pub extern "C" fn kapi_kvm_pin_user_block_with(owner: KmodId, hva: usize, cb: extern "C" fn(*mut u8, usize) -> u8, ctx: *mut u8) -> i32 {
+        if !ok(owner) { return -1; }
+        sched::pin_user_block_with(hva, |pa| cb(ctx, pa)).map_or(-1, |r| r as i32)
+    }
     /// Map `frames[..n]` shared into the current address space. Returns bit0 = references consumed, bit1 = mapped
     /// (`*at` = address). `prot` is the mmap PROT_* mask, `place` a `KKVM_PLACE_*`.
     #[no_mangle]
@@ -382,7 +390,7 @@ mod syms {
     macro_rules! ks { ($n:literal, $f:ident) => { KSym { name: concat!($n, "\0").as_ptr(), addr: $f as *const () } }; }
     const NANY: usize = 33;
     #[cfg(target_arch = "aarch64")] const NARCH: usize = 23;
-    #[cfg(target_arch = "x86_64")] const NARCH: usize = 9;
+    #[cfg(target_arch = "x86_64")] const NARCH: usize = 10;
     pub(in super::super) const NKSYMS: usize = NANY + NARCH;
     #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_ANY: [KSym; NANY] = [
         ks!("kapi_kvm_register", kapi_kvm_register),
@@ -446,6 +454,7 @@ mod syms {
     ];
     #[cfg(target_arch = "x86_64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_X86_64: [KSym; NARCH] = [
         ks!("kapi_kvm_monotonic_raw_ns", kapi_kvm_monotonic_raw_ns),
+        ks!("kapi_kvm_pin_user_block_with", kapi_kvm_pin_user_block_with),
         ks!("kapi_kvm_x86_raw", kapi_kvm_x86_raw),
         ks!("kapi_kvm_x86_selftest_counts", kapi_kvm_x86_selftest_counts),
         ks!("kapi_kvm_x86_caps", kapi_kvm_x86_caps),

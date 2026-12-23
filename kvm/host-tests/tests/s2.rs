@@ -435,6 +435,53 @@ mod npt_only {
     }
 
     #[test]
+    fn blocks() {
+        let (mut s, a) = mkn(40);
+        let live = a.live();
+        let (ipa, pa) = (0x4020_0000u64, 0x9000_0000u64);
+        assert_eq!(s.map_block(ipa + 4096, pa, Perm::RW), Err(S2Err::Unaligned));
+        assert_eq!(s.map_block(ipa, pa + 4096, Perm::RW), Err(S2Err::Unaligned));
+        assert_eq!(s.map_block(1 << 40, pa, Perm::RW), Err(S2Err::IpaRange));
+        assert!(s.block_free(ipa + 0x5123) && !s.block_free(1 << 40));
+        s.map_block(ipa, pa, Perm::RW).unwrap();
+        assert!(!s.block_free(ipa) && !s.block_free(ipa + BLOCK_SIZE - 1) && s.block_free(ipa + BLOCK_SIZE) && s.block_free(ipa - 1));
+        assert_eq!(a.live(), live + 2, "no table of pages");
+        assert_eq!(s.leaf_count(), BLOCK_PAGES);
+        assert_eq!(s.walk(ipa + 0x12_3456), Some((pa + 0x12_3456, Perm::RW)));
+        assert_eq!((s.walk(ipa - 1), s.walk(ipa + BLOCK_SIZE)), (None, None));
+        assert_eq!(s.walk_desc(ipa).unwrap(), pa | NPT_P | NPT_RW | NPT_US | NPT_A | NPT_PS | NPT_NX);
+        // Neither a page nor another block replaces it.
+        assert_eq!(s.map(ipa + 0x3000, pa + 0x3000, Perm::RW, Attr::Normal), Err(S2Err::Exists));
+        assert_eq!(s.map_block(ipa, pa, Perm::RW), Err(S2Err::Exists));
+        let mut buf = [0u64; 4];
+        assert_eq!(s.leaves(ipa + 0x1f_e000, 1 << 40, &mut buf).0, 2);
+        assert_eq!(buf[..2], [pa + 0x1f_e000, pa + 0x1f_f000]);
+        // The dirty log: one page of the range protects the block, and no page of it gets the right back alone.
+        assert!(s.protect(ipa, Perm { read: true, write: true, exec: true }));
+        assert_eq!(s.write_protect_range(ipa + 0x5000, 4096), 1);
+        assert_eq!(s.walk(ipa).unwrap().1, Perm::RX);
+        assert!(!s.relax_write(ipa + 0x5000));
+        assert!(!s.protect(ipa + 0x5000, Perm::RW));
+        assert!(s.protect(ipa + 0x5000, Perm::RO));
+        // An unmap of one page takes all of it.
+        let mut got = vec![];
+        assert_eq!(s.unmap(ipa + 0x5000, 4096, |pa| got.push(pa)), BLOCK_PAGES);
+        assert_eq!(got, [pa | BLOCK_TAG]);
+        assert_eq!((s.leaf_count(), a.live()), (0, live));
+        // Pages in the range: no block until they are gone.
+        s.map(ipa + 0x7000, pa, Perm::RW, Attr::Normal).unwrap();
+        assert!(!s.block_free(ipa));
+        assert_eq!(s.map_block(ipa, pa, Perm::RW), Err(S2Err::Exists));
+        s.unmap(ipa + 0x7000, 4096, |_| ());
+        assert!(s.block_free(ipa));
+        s.map_block(ipa, pa, Perm::RW).unwrap();
+        assert_eq!(s.unmap_all(|_| ()), BLOCK_PAGES);
+        assert_eq!(a.live(), live);
+        // AArch64 has none.
+        assert_eq!(mk(40).0.map_block(ipa, pa, Perm::RW), Err(S2Err::BadPerm));
+    }
+
+    #[test]
     fn read_only_slot_mapping_never_writable() {
         let (mut s, _) = mkn(40);
         s.map(0x1000, 0x8000_0000, Perm::RO, Attr::Normal).unwrap();

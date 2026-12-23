@@ -14,7 +14,7 @@ pub(super) mod uapi;
 
 pub(super) use state::XState;
 
-/// Nested page table format of this backend: x86-64 4-level, 4 KiB leaves, GPAs capped at 48 bits.
+/// Nested page table format of this backend: x86-64 4-level, 4 KiB leaves and 2 MiB blocks, GPAs capped at 48 bits.
 pub type S2Fmt = Npt4;
 
 /// Per-VM architecture state (filled in by the svm lanes).
@@ -154,10 +154,21 @@ fn srso_knob() {
                          else { "[KVM] kvm.srso=off: no IBPB on VM exit (trusted guests only)\n" });
     }
 }
+/// `kvm.large_pages=on|off` (default off): guest memory in 2 MiB entries where the VMM's memory allows it.
+static LARGE: AtomicBool = AtomicBool::new(false);
+/// Such entries made since boot (`CAP_LEANDROS_BLOCKS`).
+pub(super) static BLOCKS: AtomicU32 = AtomicU32::new(0);
+pub(super) fn large_pages() -> bool { LARGE.load(Ordering::Relaxed) }
+fn large_knob() {
+    if !opt_on("kvm.large_pages=") { return; }
+    LARGE.store(true, Ordering::Relaxed);
+    serial_print_str("[KVM] kvm.large_pages=on: guest memory in 2 MiB entries where possible\n");
+}
 pub(super) fn install_backends() {
     time::knob();
     apic::knob();
     srso_knob();
+    large_knob();
     set_run_fn(run::run);
     set_kick_fn(run::kick);
     kenv::set_kick_hook(run::kick_cpu);
@@ -168,6 +179,8 @@ pub(super) fn mmap_size() -> usize { 8192 }
 pub const CAP_LEANDROS_SRSO: usize = 0x7ff0_0001;
 pub const CAP_LEANDROS_IBPB_EXITS: usize = 0x7ff0_0002;
 pub const CAP_LEANDROS_VMS: usize = 0x7ff0_0003;
+/// 0: `kvm.large_pages` is off. Else 1 + the 2 MiB entries made since boot.
+pub const CAP_LEANDROS_BLOCKS: usize = 0x7ff0_0004;
 /// KVM_CHECK_EXTENSION on x86 (svm-A.md 2.1 "Caps nonzero in M1"); everything not listed answers 0.
 pub(super) fn check_extension(c: u32) -> Option<i32> {
     use uapi::*;
@@ -196,6 +209,7 @@ pub(super) fn check_extension(c: u32) -> Option<i32> {
         CAP_LEANDROS_SRSO => kenv::x86::ibpb_exit() as i32,
         CAP_LEANDROS_IBPB_EXITS => (kenv::x86::ibpb_exit_count() & 0x7fff_ffff) as i32,
         // Private too: VMs of all users that exist now, for the leak tests; 0 for everybody but root.
+        CAP_LEANDROS_BLOCKS => if large_pages() { 1 + (BLOCKS.load(Ordering::Relaxed) & 0x3fff_ffff) as i32 } else { 0 },
         CAP_LEANDROS_VMS => if kenv::host_admin() { super::vm::NVMS.load(Ordering::Acquire) as i32 } else { 0 },
         _ => 0,
     })

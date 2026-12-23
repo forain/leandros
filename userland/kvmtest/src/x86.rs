@@ -245,6 +245,17 @@ g_pic_0:
   iret
 .globl g_pic_e
 g_pic_e:
+// largepages: report the word at 0x2000 and add one, again and again
+.globl g_large_s
+g_large_s:
+  mov $0x80, %dx
+1:
+  mov 0x2000, %ax
+  out %ax, %dx
+  incw 0x2000
+  jmp 1b
+.globl g_large_e
+g_large_e:
 // manyvms: report the word at 0x2000 again and again
 .globl g_peek_s
 g_peek_s:
@@ -751,6 +762,7 @@ extern "C" {
     static g_pv_s: u8; static g_pv_e: u8; static g_tsc_s: u8; static g_tsc_e: u8; static g_adj_s: u8; static g_adj_e: u8; static g_spec_s: u8; static g_spec_e: u8;
     static g_hv_s: u8; static g_hv_e: u8; static g_x2_s: u8; static g_x2_e: u8; static g_td_s: u8; static g_td_e: u8;
     static g_ip0_s: u8; static g_ip0_e: u8; static g_ip1_s: u8; static g_ip1_e: u8; static g_wm_s: u8; static g_wm_e: u8;
+    static g_large_s: u8; static g_large_e: u8;
     static g_wf_s: u8; static g_wf_e: u8; static g_we_s: u8; static g_we_e: u8; static g_la_s: u8; static g_la_e: u8;
 }
 unsafe fn blob(s: *const u8, e: *const u8) -> &'static [u8] { core::slice::from_raw_parts(s, e as usize - s as usize) }
@@ -1478,6 +1490,55 @@ unsafe fn ph_manyvms() -> bool {
     }
     pass(n, b"seven VMs of one process follow their shared memory through MADV_DONTNEED")
 }
+/// Memory that `kvm.large_pages=on` maps in 2 MiB entries: the same results with and without, and with it the entries are made.
+unsafe fn ph_largepages() -> bool {
+    extern "C" { fn madvise(a: *mut c_void, l: usize, adv: c_int) -> c_int; }
+    const BLOCK: usize = 2 << 20;
+    let n = b"largepages";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_large_s, g_large_e)) else { return false };
+    let Some(m) = guest_ram(n, 2 * BLOCK) else { return false };
+    let mem = m.add((m as usize).wrapping_neg() & (BLOCK - 1));
+    let gpa = 16 * BLOCK as u64;
+    let slot = |flags: u32| set_slot(x.vm, 1, flags, gpa, BLOCK as u64, mem);
+    if slot(0) != 0 { return fail(n, b"slot errno", errno() as u64); }
+    let mut s: Sregs = core::mem::zeroed();
+    if ioctl(x.vcpu, KVM_GET_SREGS, &mut s as *mut Sregs) != 0 { return fail(n, b"GET_SREGS errno", errno() as u64); }
+    s.ds.base = gpa - 0x2000;
+    if ioctl(x.vcpu, KVM_SET_SREGS, &s as *const Sregs) != 0 { return fail(n, b"SET_SREGS errno", errno() as u64); }
+    let blocks = || ioctl(kvm, KVM_CHECK_EXTENSION_, KVM_CAP_LEANDROS_BLOCKS);
+    let step = |want: u16| {
+        if !expect_io(n, &x, b"count", 0x80, true, 2) { return false; }
+        let got = (pio(&x) as *const u16).read_volatile();
+        got == want || fail(n, b"the guest reads a wrong count", got as u64)
+    };
+    let word = mem as *const u16;
+    let b0 = blocks();
+    if !step(0) || !step(1) { return false; }
+    if b0 != 0 && blocks() == b0 { return fail(n, b"kvm.large_pages=on made no 2 MiB entry, entries", b0 as u64); }
+    if word.read_volatile() != 1 { return fail(n, b"the VMM does not see the guest's count", word.read_volatile() as u64); }
+    // The dirty log counts pages also where one entry had all of them.
+    #[repr(C)] struct DirtyLog { slot: u32, pad: u32, bitmap: *mut u64 }
+    if slot(1) != 0 { return fail(n, b"dirty log on errno", errno() as u64); }
+    for want in 2..=3u16 {
+        if !step(want) { return false; }
+        let mut bm = [0u64; BLOCK / 4096 / 64];
+        let d = DirtyLog { slot: 1, pad: 0, bitmap: bm.as_mut_ptr() };
+        if ioctl(x.vm, KVM_GET_DIRTY_LOG, &d as *const DirtyLog) != 0 { return fail(n, b"GET_DIRTY_LOG errno", errno() as u64); }
+        if bm[0] != 1 || bm[1..].iter().any(|&w| w != 0) { return fail(n, b"dirty log (want page 0 only)", bm[0]); }
+    }
+    if slot(0) != 0 { return fail(n, b"dirty log off errno", errno() as u64); }
+    // One page given back, then all: the guest follows.
+    if madvise(mem.add(5 * 4096) as *mut c_void, 4096, 4 /* MADV_DONTNEED */) != 0 { return fail(n, b"madvise errno", errno() as u64); }
+    if !step(4) { return false; }
+    let b1 = blocks();
+    if madvise(mem as *mut c_void, BLOCK, 4) != 0 { return fail(n, b"madvise errno", errno() as u64); }
+    // The guest stands behind its read of 4: it adds one to memory that is zero again.
+    if !step(1) || !step(2) { return false; }
+    if b0 != 0 && blocks() == b1 { return fail(n, b"no 2 MiB entry after MADV_DONTNEED, entries", b1 as u64); }
+    pass(n, if b0 != 0 { b"2 MiB entries: contents, dirty log per page, MADV_DONTNEED" } else { b"kvm.large_pages is off: contents, dirty log per page, MADV_DONTNEED" })
+}
 unsafe fn madvise_dontfork(p: *mut u8) {
     extern "C" { fn madvise(a: *mut c_void, l: usize, adv: c_int) -> c_int; }
     madvise(p as *mut c_void, RAM, 10 /* MADV_DONTFORK */);
@@ -1709,6 +1770,7 @@ const KVM_CHECK_EXTENSION_: usize = 0xAE03;
 const KVM_CAP_LEANDROS_SRSO: usize = 0x7ff0_0001;
 const KVM_CAP_LEANDROS_IBPB_EXITS: usize = 0x7ff0_0002;
 const KVM_CAP_LEANDROS_VMS: usize = 0x7ff0_0003;
+const KVM_CAP_LEANDROS_BLOCKS: usize = 0x7ff0_0004;
 
 /// Guest SPEC_CTRL (dynamic passthrough after the first non-zero write), VIRT_SSBD, and the kvm.srso knob: with
 /// ibpb_exit every exit issues an IBPB (the count follows the exits), with off none does. Also prints the round-trip
@@ -2740,7 +2802,7 @@ unsafe fn ph_vmstop() -> bool {
     pass(n, b"SIGSTOP and SIGCONT reach a VMM with a spinning guest, a halted one, and a thread that waits for the vCPU")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 47] = [
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 48] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"pinslot", ph_pinslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
@@ -2748,5 +2810,6 @@ pub const PHASES: [(&[u8], unsafe fn() -> bool); 47] = [
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
     (b"specctrl", ph_specctrl), (b"hostinsn", ph_hostinsn), (b"drswitch", ph_drswitch), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev), (b"vcpushare", ph_vcpushare),
     (b"flushshare", ph_flushshare), (b"vmkill", ph_vmkill), (b"vmstop", ph_vmstop), (b"manyvms", ph_manyvms), (b"pic", ph_pic), (b"ioapic", ph_ioapic),
+    (b"largepages", ph_largepages),
 ];
 

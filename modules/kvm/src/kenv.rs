@@ -59,6 +59,13 @@ pub fn pin_user_page_with(hva: usize, write: bool, mte_check: bool, cb: unsafe f
     let r = unsafe { sys::kapi_kvm_pin_user_page_with(owner(), hva, write, mte_check, pin_tramp, &mut c as *mut PinCall as *mut u8) };
     if r < 0 { None } else { Some(r as u8) }
 }
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn pin_user_block_with(hva: usize, cb: unsafe fn(*mut u8, usize) -> u8, ctx: *mut u8) -> Option<u8> {
+    let mut c = PinCall { cb, ctx };
+    let r = unsafe { sys::kapi_kvm_pin_user_block_with(owner(), hva, pin_tramp, &mut c as *mut PinCall as *mut u8) };
+    if r < 0 { None } else { Some(r as u8) }
+}
 #[inline(always)]
 pub fn map_shared_frames(virt: usize, len: usize, fixed: bool, place: MmapCand, frames: &[usize], pf: PageFlags) -> (bool, Option<usize>) {
     let place = match place { MmapCand::Any => kmod_abi::kvm::KKVM_PLACE_ANY, MmapCand::Hint => kmod_abi::kvm::KKVM_PLACE_HINT, MmapCand::Exact => kmod_abi::kvm::KKVM_PLACE_EXACT };

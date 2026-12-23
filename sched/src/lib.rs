@@ -8569,6 +8569,37 @@ pub fn prefault_user_page_for(addr: usize, write: bool) -> bool {
     }
 }
 
+/// Pin the 2 MiB of the current address space from `va` on as one physical block ([`mm::vmm::AddressSpace::pin_user_block`],
+/// which says for which memory) and run `f` on its address with the address space still locked. Memory that was not touched
+/// yet gets a new block, unless free memory is short. `None`: there is no block, and nothing is pinned.
+pub fn pin_user_block_with(va: usize, f: impl FnOnce(usize) -> u8) -> Option<u8> {
+    use mm::vmm::{UserBlock, BLOCK_ORDER};
+    let mut f = Some(f);
+    let mut fresh = None;
+    // The first round finds out whether memory is needed. It is taken and cleared with nothing locked.
+    for _ in 0..2 {
+        let r = with_current_address_space_mut(|a| match a.pin_user_block(va, &mut fresh) {
+            UserBlock::Pinned(pa) => Ok(f.take().map(|f| f(pa))),
+            other => Err(other),
+        });
+        match r {
+            Some(Ok(r)) => { free_block(fresh); return r; }
+            Some(Err(UserBlock::Untouched)) if fresh.is_none() => {}
+            _ => break,
+        }
+        if mm::buddy::below_reserve(1 << BLOCK_ORDER) { break; }
+        fresh = mm::memcg::alloc(BLOCK_ORDER, || mm::buddy::try_alloc_nodrain(BLOCK_ORDER));
+        let Some(pa) = fresh else { break };
+        unsafe { (mm::phys_to_virt(pa) as *mut u8).write_bytes(0, mm::buddy::PAGE_SIZE << BLOCK_ORDER); }
+    }
+    free_block(fresh);
+    None
+}
+/// A block of [`pin_user_block_with`] that was not used.
+fn free_block(b: Option<usize>) {
+    if let Some(pa) = b { mm::buddy::free(pa, mm::vmm::BLOCK_ORDER); }
+}
+
 /// Pin `out.len()` consecutive user pages starting at the page-aligned `ptr` of the current
 /// process for device DMA: each frame gets an extra `pageref` reference (it survives munmap and
 /// exit until [`unpin_user_pages`]) and its physical address is stored in `out`. `write` means the
