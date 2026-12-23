@@ -7076,7 +7076,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_SYMLINK          => handle_symlink(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
         VFS_READLINK         => handle_readlink(arg(msg,0) as usize, arg(msg,1) as usize,
                                                 arg(msg,2) as usize),
-        VFS_LINK             => handle_link(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize, arg(msg,2) as usize, h),
+        VFS_LINK             => handle_link(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize, arg(msg,2) as usize, arg(msg,4) as u32, h),
         VFS_LSTAT            => { let r = stat_common(arg(msg,0) as usize, arg(msg,1) as usize, false); if reply_val(&r) >= 0 { bindpin_orphan_nlink(arg(msg,0) as usize, arg(msg,1) as usize); } r }
         VFS_SETXATTR | VFS_LSETXATTR
                              => handle_setxattr(caller_pid, msg.tag, arg(msg,0) as usize,
@@ -18459,9 +18459,11 @@ fn handle_readlink(path_ptr: usize, buf_ptr: usize, buf_len: usize) -> Message {
 /// directory hard links for the filesystem's own "." and ".." and refuses them
 /// to userspace, because a directory cycle has no safe unwind).
 /// `src`: the descriptor (+ 1) that was given in place of a name, on a mounted filesystem; `old_ptr` is the path it reports.
-fn handle_link(pid: u32, old_ptr: usize, new_ptr: usize, src: usize, h: Held) -> Message {
+fn handle_link(pid: u32, old_ptr: usize, new_ptr: usize, src: usize, of: u32, h: Held) -> Message {
     let held = if src == 0 { None } else {
-        match entry_copy(pid, src - 1, h).map(|e| e.kind) {
+        // The descriptor is the caller's, or that of process `of`, which the caller may look into.
+        if of != 0 && proc_ptrace_gate(pid, of).is_err() { return err_reply(-13); }
+        match (if of == 0 { entry_copy(pid, src - 1, h) } else { entry_copy(of, src - 1, None) }).map(|e| e.kind) {
             Some(VnodeKind::MountedFile { port, file_id }) => Some((port, file_id)),
             _ => return err_reply(-2),
         }

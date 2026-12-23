@@ -20,7 +20,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 63; pub const WRITE: usize = 64; pub const CLOSE: usize = 57;
     pub const O_TMPFILE: usize = 0o20040000; pub const O_DIRECTORY: usize = 0o40000;
     pub const MODE_OFF: usize = 16; pub const RDEV_OFF: usize = 32;
-    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const SETUID: usize = 146; pub const SETGID: usize = 144;
+    pub const FCHMODAT: usize = 53; pub const CHDIR: usize = 49; pub const GETPID: usize = 172; pub const SETUID: usize = 146; pub const SETGID: usize = 144;
 }
 #[cfg(target_arch = "x86_64")] mod nr {
     pub const MOUNT: usize = 165; pub const UMOUNT2: usize = 166; pub const OPENAT: usize = 257; pub const PREAD: usize = 17;
@@ -33,7 +33,7 @@ use leandros_libc::syscall::{syscall3, syscall4, syscall5, syscall6};
     pub const READ: usize = 0; pub const WRITE: usize = 1; pub const CLOSE: usize = 3;
     pub const O_TMPFILE: usize = 0o20200000; pub const O_DIRECTORY: usize = 0o200000;
     pub const MODE_OFF: usize = 24; pub const RDEV_OFF: usize = 40;
-    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const SETUID: usize = 105; pub const SETGID: usize = 106;
+    pub const FCHMODAT: usize = 268; pub const CHDIR: usize = 80; pub const GETPID: usize = 39; pub const SETUID: usize = 105; pub const SETGID: usize = 106;
 }
 use nr::*;
 
@@ -430,6 +430,14 @@ fn numbered(pre: &[u8], n: u64) -> [u8; 96] {
 }
 
 /// An unnamed file is reached through its descriptor only: what the descriptor reports as path opens and links nothing.
+/// "/proc/<pid>/fd/<fd>\0".
+fn far_fd(pid: u64, fd: u64) -> [u8; 96] {
+    let mut p = numbered(b"/proc/", pid);
+    let n = p.iter().position(|&c| c == 0).unwrap();
+    p[n..n + 4].copy_from_slice(b"/fd/");
+    numbered(&{ let mut q = [0u8; 96]; q[..n + 4].copy_from_slice(&p[..n + 4]); q }[..n + 4], fd)
+}
+
 unsafe fn tmpfile_no_name() {
     const D: &[u8] = b"/tmp/memfsmnt/open\0"; const P: &[u8] = b"/tmp/memfsmnt/priv\0";
     mkdir(D, 0o777); syscall4(FCHMODAT, AT_FDCWD, D.as_ptr() as usize, 0o1777, 0);
@@ -467,6 +475,22 @@ unsafe fn tmpfile_no_name() {
         if code != 0 { note(b"tmpfile_no_name_step", code as i64); }
         verdict(refused, sig_of(st) == 0 && (code == 0 || code > 3));
         if !linked.is_empty() { verdict(linked, st == 0); }
+        // Another process of the same user links it through /proc/<pid>/fd; a user who may not look there does not.
+        if !linked.is_empty() {
+            let far = far_fd(syscall3(GETPID, 0, 0, 0) as u64, fd as u64);
+            for (uid, want, to, name) in [(1000usize, -13isize, &b"/tmp/memfsmnt/open/far1\0"[..], &b"o_tmpfile_link_of_a_foreign_process_refused"[..]),
+                                          (0, 0, b"/tmp/memfsmnt/open/far0\0", b"o_tmpfile_link_through_another_process")] {
+                let pid = fork();
+                if pid == 0 {
+                    closef(fd);
+                    if uid != 0 { syscall3(SETGID, uid, 0, 0); syscall3(SETUID, uid, 0, 0); }
+                    let r = syscall5(LINKAT, AT_FDCWD, far.as_ptr() as usize, AT_FDCWD, to.as_ptr() as usize, 0x400);
+                    exit(if r == want && stat(to).is_some() == (want == 0) { 0 } else { 1 });
+                }
+                verdict(name, waitst(pid) == 0);
+                unlinkp(to);
+            }
+        }
         // The owner opens it again through the descriptor.
         let g = openp(&link, O_RDONLY, 0);
         let mut b = [0u8; 8];
