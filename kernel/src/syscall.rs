@@ -11610,7 +11610,7 @@ fn do_mount(
         // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance.
         if vfs::mount_at_prefix(t).is_none() {
             let inst = vfs::alias::f2fs_source_at(target_path.ns_bytes())
-                .and_then(|src| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..]));
+                .and_then(|(src, dev)| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..] && e.device.as_bytes() == &dev[..]));
             if let Some(e) = inst {
                 let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
                 if r == 0 { vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags)); }
@@ -13150,7 +13150,7 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
     let plain = !force && !detach;
     // Another mount of the volume (a second mount of the device, lane f2fsdblmnt2) keeps it: this mount point only
     // goes away, and only a task whose cwd/root lies below THIS mount point makes that busy (open files are the volume's).
-    if f2fs_server::has_other_mounts(target_str) {
+    if f2fs_server::has_other_mounts(target_str, port) {
         if plain {
             let t = target_str.trim_end_matches('/');
             let mns = sched::current_mntns();
@@ -13180,7 +13180,7 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             return Some(0);
         }
         // detach_rekey refuses when an alias joined meanwhile: leave the shared instance, never tear it down.
-        if f2fs_server::has_other_mounts(target_str) {
+        if f2fs_server::has_other_mounts(target_str, port) {
             return Some(f2fs_server::leave_shared(target_str, port).unwrap_or(-16));
         }
     }

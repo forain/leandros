@@ -8577,7 +8577,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // Already mounted: share it (or refuse) before any further read of the volume.
     {
         let mounts = lock_mounts();
-        if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
+        if let Some(r) = shared_outcome(&mounts, dev_idx, vfs_server::MountFlags { rdonly: read_only, ..fl }, share) { *shared_out = Some(r); return None; }
     }
     // A place in the mount table before the volume is touched.
     let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => { *shared_out = Some(MountRes::Failed(e as isize)); return None; } };
@@ -8799,7 +8799,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // Allocate a slot in the global mount table
     let mut mounts = lock_mounts();
     // Atomic decision: another mount may have installed this device since the early check. Never two instances on one device.
-    if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
+    if let Some(r) = shared_outcome(&mounts, dev_idx, vfs_server::MountFlags { rdonly: read_only, ..fl }, share) { *shared_out = Some(r); return None; }
     let slot_idx = mounts.iter().position(|s| s.is_none())?;
 
     let port = port::create(owner_pid)?;
@@ -9135,8 +9135,13 @@ pub fn dev_mounted(dev_idx: usize) -> bool {
     lock_mounts().iter().any(|s| s.as_ref().map_or(false, |m| m.dev == dev_idx))
 }
 
-/// Is the volume mounted at `prefix` also shown at another mount point (`mount_shared`)?
-pub fn has_other_mounts(prefix: &str) -> bool { vfs_server::alias::any_f2fs_mount_of(prefix.as_bytes()) }
+/// Is the volume on `port`, mounted at `prefix`, also shown at another mount point (`mount_shared`)?
+pub fn has_other_mounts(prefix: &str, port: u32) -> bool {
+    let dev = lock_mounts().iter().flatten().find(|m| m.port == port).map(|m| m.dev);
+    dev.is_some_and(|d| shown_elsewhere(prefix, d))
+}
+/// The same for the volume of block device `dev`.
+fn shown_elsewhere(prefix: &str, dev: usize) -> bool { vfs_server::alias::any_f2fs_mount_of(prefix.as_bytes(), virtio_blk::dev_path(dev).as_bytes()) }
 
 /// True when a lazily unmounted (detached) volume still holds block device `dev_idx`: a second mount of it would run two
 /// independent instances over one device, so the mount is refused (EBUSY).
@@ -9151,7 +9156,7 @@ pub fn detach_rekey(prefix: &str, port: u32) -> Option<&'static str> {
     let ms = g.iter_mut().flatten().find(|m| m.port == port && m.mount_prefix == prefix)?;
     // Under the lock: an alias that joined since the caller's unlocked `has_other_mounts` check keeps the volume
     // attached to its mount point (the caller leaves the shared instance instead).
-    if ms.unmounting || ms.mounting || vfs_server::alias::any_f2fs_mount_of(prefix.as_bytes()) { return None; }
+    if ms.unmounting || ms.mounting || shown_elsewhere(prefix, ms.dev) { return None; }
     // Keep the "/mnt/" family (it selects the test nid cap) when re-keying.
     let key = alloc::format!("{}/.leandros-detached/p{}", if prefix.starts_with("/mnt/") { "/mnt" } else { "" }, ms.port);
     let key: &'static str = alloc::boxed::Box::leak(key.into_boxed_str());
@@ -9175,7 +9180,9 @@ pub fn unmount(mount_point: &str, port: u32) -> bool { unmount_ex(mount_point, p
 pub fn leave_shared(mount_point: &str, port: u32) -> Option<isize> {
     let mut mounts = lock_mounts();
     let slot_idx = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.port == port && m.mount_prefix == mount_point))?;
-    let mut others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).into_iter().peekable();
+    let dev_idx = mounts[slot_idx].as_ref()?.dev;
+    let dev = virtio_blk::dev_path(dev_idx).as_bytes();
+    let mut others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes(), dev).into_iter().peekable();
     if others.peek().is_none() { return None; }
     if mounts[slot_idx].as_ref().map_or(false, |m| m.mounting) { return Some(-16); }
     // The volume's root and a volume with mounts nested inside it cannot change place.
@@ -9186,7 +9193,7 @@ pub fn leave_shared(mount_point: &str, port: u32) -> Option<isize> {
     }
     for mp in others {
         let ms = mounts[slot_idx].as_deref_mut()?;
-        let moved = vfs_server::alias::promote(mount_point.as_bytes(), &mp, |new| {
+        let moved = vfs_server::alias::promote(mount_point.as_bytes(), dev, &mp, |new| {
             let Ok(n) = core::str::from_utf8(new) else { return false };
             let n: &'static str = Box::leak(alloc::string::String::from(n).into_boxed_str());
             if !vfs_server::rename_mount(mount_point, port, n) { return false; }
@@ -9196,7 +9203,7 @@ pub fn leave_shared(mount_point: &str, port: u32) -> Option<isize> {
         if moved { return Some(0); }
     }
     // The other mounts are all gone or refused to take over: if one still stands, the volume stays.
-    if vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) { Some(-16) } else { None }
+    if shown_elsewhere(mount_point, dev_idx) { Some(-16) } else { None }
 }
 
 /// [`unmount`] with the errno: None = no volume is mounted at `mount_point`; Some(0) = unmounted; Some(-16) = another
@@ -9213,7 +9220,7 @@ pub fn unmount_ex(mount_point: &str, port: u32) -> Option<isize> {
             let mut g = lock_mounts();
             match g.iter_mut().flatten().find(|m| m.port == port && m.mount_prefix == mount_point) {
                 Some(m) => {
-                    if m.mounting || vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) { return Some(-16); }
+                    if m.mounting || shown_elsewhere(mount_point, m.dev) { return Some(-16); }
                     m.unmounting = true;
                     Some(m.port)
                 }
@@ -9229,7 +9236,7 @@ pub fn unmount_ex(mount_point: &str, port: u32) -> Option<isize> {
     };
     if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.port == port && m.mount_prefix == mount_point)) {
         // Unreachable while `unmounting` holds new mounts off; kept as a guard. The Serve goes back OUTSIDE the lock.
-        if vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) {
+        if mounts[slot_idx].as_ref().is_some_and(|m| shown_elsewhere(mount_point, m.dev)) {
             let port = mounts[slot_idx].as_deref_mut().map(|ms| { ms.unmounting = false; ms.port });
             drop(mounts);
             if let (Some(sv), Some(port)) = (early_sv, port) { fscore::serve::register(port, sv); }

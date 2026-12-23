@@ -3225,6 +3225,9 @@ pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, devi
     recount_tmp_nested(&*m);
     drop(m);
     reg().insert(made);
+    // A remount or a change to read-only that came in between is in the table only.
+    let e = MOUNTS.lock().iter().find(|e| e.in_use && e.port == port && e.prefix == prefix).copied();
+    if let Some(e) = e.filter(|e| (e.rdonly, e.nosuid) != (fl.rdonly, fl.nosuid)) { reg_set_flags(&e); }
     fuse_pc_clear();
 }
 
