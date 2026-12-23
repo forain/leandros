@@ -42,3 +42,17 @@ pub unsafe fn join(uid: u32, gid: u32) {
     let fd = open(f.as_ptr(), O_WRONLY, 0);
     if fd >= 0 { write(fd, b"0".as_ptr(), 1); close(fd); }
 }
+
+/// Start a login session of `uid` for the calling process and all it will
+/// start: writes `/proc/self/loginuid`, as pam_loginuid does. False when that
+/// failed; the session then gets no input devices of its terminal.
+pub unsafe fn new_login(uid: u32) -> bool {
+    let mut t = [0u8; 10];
+    let (mut i, mut v) = (t.len(), uid);
+    loop { i -= 1; t[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+    let fd = open(b"/proc/self/loginuid\0".as_ptr(), O_WRONLY, 0);
+    if fd < 0 { return false; }
+    let n = write(fd, t[i..].as_ptr(), t.len() - i);
+    close(fd);
+    n == (t.len() - i) as isize
+}

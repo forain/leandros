@@ -123,10 +123,10 @@ extern "C" {
     fn evdev_vt_activated(n: u32);
     /// Tell the pollers of `/sys/class/tty/tty0/active`. Task context.
     fn sysfs_vt_switched();
-    /// The graphical session of VT `n` (1-based) begins (`starts`) or ends:
-    /// revoke the input devices opened on it that are not the new session's.
-    /// `owner` is its process, 0 when it is dead. Task context, no lock held.
-    fn evdev_vt_session(n: u32, owner: u32, starts: bool);
+    /// A session on VT `n` (1-based) begins or ends, see [`GRAPHICAL_ENDS`] ff.:
+    /// revoke the input devices opened on it that are not to stay. `owner` is
+    /// the graphical one's process, 0 when it is dead. Task context, no lock held.
+    fn evdev_vt_session(n: u32, owner: u32, what: u32);
     /// Draw `len` bytes of a text session's output through the framebuffer
     /// console's own VT emulator and flush once. A no-op while the console is
     /// gated off. Task context only.
@@ -874,6 +874,8 @@ struct VtState {
     /// when somebody else changes the mode). See [`graphical_vt_of`] and
     /// `evdev_vt_session`.
     session: u32,
+    /// The login session (`sched::audit`) of that process, if it has one.
+    login: Option<u32>,
     /// Keyboard mode biased by one: 0 means "never set", which is the boot
     /// default, [`K_DEFAULT`].
     kb_mode_p1: u8,
@@ -896,6 +898,7 @@ impl VtState {
             graphics: false,
             gfx_owner: 0,
             session: 0,
+            login: None,
             kb_mode_p1: 0,
             mode: VT_AUTO,
             waitv: 0,
@@ -1498,18 +1501,19 @@ fn complete_switch(to: usize) {
 
 /// The VT (1-based) of the graphical session `pid` belongs to: the one whose
 /// `VtState::session` is `pid`'s process or an ancestor of it (greetd's
-/// session worker, or a compositor for its clients). `None` outside of one.
+/// session worker, or a compositor for its clients), or is in the same login
+/// session as `pid`. `None` outside of one.
 /// Task context, no lock held.
 pub fn graphical_vt_of(pid: u32) -> Option<usize> {
     let owners = { let m = MODES.lock(); core::array::from_fn::<u32, VT_COUNT, _>(|i| m[i].session) };
     if owners.iter().all(|&o| o == 0) { return None; }
-    let mut p = sched::tgid_of(pid);
+    let mut next = Some(sched::tgid_of(pid));
     for _ in 0..64 {
-        if p <= 1 { return None; }
+        let Some(p) = next.filter(|&p| p > 1) else { break };
         if let Some(i) = owners.iter().position(|&o| o == p) { return Some(i + 1); }
-        p = sched::tgid_of(sched::task_ppid(p)?);
+        next = sched::task_ppid(p).map(sched::tgid_of);
     }
-    None
+    vt_of_login(sched::audit::session_of(pid)?).filter(|v| v.1).map(|v| v.0)
 }
 
 /// True while a `VT_PROCESS` release is outstanding: the outgoing console has
@@ -1724,18 +1728,46 @@ fn set_active_text_now(idx: usize) {
     repaint(idx);
 }
 
-/// Session `sid` is about to lose its terminal: if that is a virtual one (the
-/// console is VT 1's), the input devices opened on it end with the login, as
-/// with a graphical session's. Not while a graphical session has that VT: they
-/// are its own then. Task context, no lock held.
-pub(crate) fn text_session_ends(sid: u32) {
-    let n = match crate::pty::ctty_of_sid(sid) {
-        Some((_, vt, _)) => vt as usize,
-        None if crate::console_is_ctty_of(sid) => 1,
-        None => return,
-    };
-    if n == 0 || n > VT_COUNT || MODES.lock()[n - 1].session != 0 { return; }
-    unsafe { evdev_vt_session(n as u32, 0, false) }
+/// What `evdev_vt_session` is told.
+pub const GRAPHICAL_ENDS: u32 = 0;
+pub const GRAPHICAL_STARTS: u32 = 1;
+/// A text login's end leaves the devices of a graphical session on the same VT
+/// alone, however late that one began.
+pub const TEXT_ENDS: u32 = 2;
+
+/// The virtual terminal (1-based) that session `sid` has as its controlling
+/// one, 0 for none. The console is VT 1's.
+pub(crate) fn text_vt_of(sid: u32) -> u32 {
+    match crate::pty::ctty_of_sid(sid) {
+        Some((_, vt, _)) => vt as u32,
+        None => crate::console_is_ctty_of(sid) as u32,
+    }
+}
+
+/// The text login on VT `n` (0: none) has lost its terminal: the input devices
+/// opened in it end too. After the hangup, so that none is opened in it any
+/// more. Task context, no lock held.
+pub(crate) fn text_session_ended(n: u32) {
+    if n != 0 { unsafe { evdev_vt_session(n, 0, TEXT_ENDS) } }
+}
+
+/// The login session (`sched::audit`) VT `idx` belongs to: the graphical one's,
+/// else that of the text login whose terminal it is; and whether it is graphical.
+fn login_on(idx: usize) -> Option<(u32, bool)> {
+    let g = { let m = MODES.lock(); (m[idx].session != 0).then_some(m[idx].login) };
+    if let Some(l) = g { return l.map(|l| (l, true)); }
+    let sid = if idx == 0 { crate::console_sid() } else { crate::pty::sid_of_vt(idx as u8 + 1) };
+    if sid == 0 { return None; }
+    sched::audit::session_of(sid).map(|l| (l, false))
+}
+
+/// The VT (1-based) of login session `login`, and whether it is a graphical
+/// one: the VT on screen if that is one of its, else another. None for a login
+/// that has no virtual terminal, as over ssh. Task context, no lock held.
+pub fn vt_of_login(login: u32) -> Option<(usize, bool)> {
+    let front = active_idx();
+    core::iter::once(front).chain((0..VT_COUNT).filter(|&i| i != front))
+        .find_map(|i| login_on(i).filter(|l| l.0 == login).map(|l| (i + 1, l.1)))
 }
 
 /// A process exited — release any VT it held in `VT_PROCESS`.
@@ -1757,7 +1789,7 @@ pub fn cleanup_pid(pid: u32) {
     // Before the VT is a text console again: what the session's processes left
     // open must not read what is typed there next.
     for i in 0..VT_COUNT {
-        if ended & (1 << i) != 0 { unsafe { evdev_vt_session(i as u32 + 1, 0, false) }; }
+        if ended & (1 << i) != 0 { unsafe { evdev_vt_session(i as u32 + 1, 0, GRAPHICAL_ENDS) }; }
     }
 
     let _guard = SWITCH_LOCK.lock();
@@ -2035,9 +2067,10 @@ pub unsafe fn ioctl(vt: usize, cmd: usize, arg: usize) -> isize {
                     if e { m[idx].session = 0; }
                     e
                 };
-                if ended { evdev_vt_session(idx as u32 + 1, me, false); }
+                if ended { evdev_vt_session(idx as u32 + 1, me, GRAPHICAL_ENDS); }
             }
             let starts = graphics && graphical_vt_of(me) != Some(idx + 1);
+            let login = if starts { sched::audit::session_of(sched::current_pid()) } else { None };
             // A switch reads the mode and publishes it with this lock held.
             let guard = SWITCH_LOCK.lock();
             let changed = {
@@ -2045,7 +2078,7 @@ pub unsafe fn ioctl(vt: usize, cmd: usize, arg: usize) -> isize {
                 let prev = m[idx].graphics;
                 m[idx].graphics = graphics;
                 m[idx].gfx_owner = if graphics { me } else { 0 };
-                if starts { m[idx].session = me; }
+                if starts { (m[idx].session, m[idx].login) = (me, login); }
                 m[idx].allocated = true;
                 prev != graphics
             };
@@ -2067,7 +2100,7 @@ pub unsafe fn ioctl(vt: usize, cmd: usize, arg: usize) -> isize {
                 }
             }
             drop(guard);
-            if starts { evdev_vt_session(idx as u32 + 1, me, true); }
+            if starts { evdev_vt_session(idx as u32 + 1, me, GRAPHICAL_STARTS); }
             0
         }
 

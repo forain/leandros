@@ -24,6 +24,7 @@ extern crate alloc;
 
 pub mod clone;
 pub mod oom;
+pub mod audit;
 pub mod asfree;
 pub mod aswalk;
 pub mod wedge;

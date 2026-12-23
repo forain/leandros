@@ -60,3 +60,23 @@ pub unsafe fn join(procs: &CString) {
         libc::close(fd);
     }
 }
+
+/// Child side, after fork and before the uid drop: a login session of its own
+/// (`/proc/self/loginuid`, as pam_loginuid). Best effort. Syscalls only.
+pub unsafe fn new_login(uid: u32) {
+    let mut t = [0u8; 10];
+    let (mut i, mut v) = (t.len(), uid);
+    loop {
+        i -= 1;
+        t[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let fd = libc::open(c"/proc/self/loginuid".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+    if fd >= 0 {
+        libc::write(fd, t[i..].as_ptr().cast(), t.len() - i);
+        libc::close(fd);
+    }
+}

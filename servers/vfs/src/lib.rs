@@ -10917,7 +10917,7 @@ fn snap_right(w: SnapSet, who: &sched::ns::Opener) -> bool {
     use sched::caps::CAP_DAC_OVERRIDE;
     const SYS_ADMIN: u32 = 21;
     match w {
-        SnapSet::Oom(t, _) => who.capable(0, CAP_DAC_OVERRIDE) || who.euid() == sched::euid_of(t),
+        SnapSet::Oom(t, _) | SnapSet::LoginUid(t) => who.capable(0, CAP_DAC_OVERRIDE) || who.euid() == sched::euid_of(t),
         SnapSet::Cgroup(_) => true, // at a write only (a reopen is a new open): `cgroupfs::write` asks once it knows that the cgroup still exists
         SnapSet::NsMap(_) => true, // `sched::ns::write_map` has rules of its own for both
         SnapSet::Hvs | SnapSet::DrmHold | SnapSet::Timer | SnapSet::AsFree | SnapSet::CallTrace => who.capable(0, SYS_ADMIN),
@@ -10947,7 +10947,7 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
     let Some(writer) = sched::ns::opener(pid) else { return err_reply(-1) };
     // The process may be gone, and its number may be another one's.
     if let SnapSet::Oom(t, start) = w { if sched::task_start_ns(t) != Some(start) { return err_reply(-3); } }
-    let by = {
+    let (by, userns) = {
         let g = SNAP_OPENERS.lock();
         let Some(op) = g.get(idx).and_then(|o| o.as_ref()) else { return err_reply(-1) };
         if let SnapSet::NsMap(k) = w {
@@ -10955,11 +10955,11 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
             return if r < 0 { err_reply(r as i32) } else { val_reply(count as u64) };
         }
         // For oom_score_adj Linux asks the writer only when the value goes down.
-        let opener_only = matches!(w, SnapSet::Oom(..));
+        let opener_only = matches!(w, SnapSet::Oom(..) | SnapSet::LoginUid(_));
         if !snap_right(w, op) || (!opener_only && !snap_right(w, &writer)) {
             return err_reply(-13);
         }
-        opener_cred(op)
+        (opener_cred(op), op.userns())
     };
     let mut s = data;
     while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
@@ -10971,6 +10971,16 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
             match snap_num(digits) {
                 Some(v) => { let v = v.min(i32::MAX as u32) as i32; sched::set_oom_score_adj(pid, tid, start, if neg { -v } else { v }) }
                 None => -22,
+            }
+        }
+        SnapSet::LoginUid(tid) => {
+            // Linux proc_loginuid_write: a task sets its own only.
+            if tid != sched::current_pid() { return err_reply(-1); }
+            let id = core::str::from_utf8(s).ok().and_then(|t| t.parse::<u32>().ok());
+            match id {
+                None => -22,
+                Some(sched::audit::UNSET) => sched::audit::set_loginuid(sched::audit::UNSET),
+                Some(id) => sched::ns::to_k(0, userns, id).map_or(-22, sched::audit::set_loginuid),
             }
         }
         SnapSet::Hvs => {
@@ -11283,6 +11293,7 @@ pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
     (b"smaps_rollup", 8, 0o444, true), (b"mountinfo", 8, 0o444, true), (b"mounts", 8, 0o444, true), (b"cgroup", 8, 0o444, true),
     (b"wchan", 8, 0o444, true), (b"syscall", 8, 0o400, true), (b"uid_map", 8, 0o644, true), (b"gid_map", 8, 0o644, true),
     (b"setgroups", 8, 0o644, true), (b"oom_score_adj", 8, 0o644, true),
+    (b"loginuid", 8, 0o644, true), (b"sessionid", 8, 0o444, true),
     (b"exe", 10, 0o777, true), (b"cwd", 10, 0o777, true), (b"root", 10, 0o777, true),
 ];
 /// The `i`-th row of [`PROC_PID_ENTRIES`] visible in a process directory (`with_task`) or a thread directory.
@@ -11300,6 +11311,28 @@ fn proc_oom_target(path: &[u8], caller: u32) -> Option<u32> {
     let who = rest.strip_suffix(b"/oom_score_adj")?;
     if who == b"self" { return Some(caller); }
     proc_parse_num(who)
+}
+
+/// `/proc/<pid|self|thread-self>[/task/<tid>]/loginuid` -> the task it names.
+fn proc_loginuid_target(path: &[u8], caller: u32) -> Option<u32> {
+    if let Some(r) = proc_task_parse(path, caller) {
+        return match r {
+            Some(ProcTask::File { tid, name, .. }) if name == b"loginuid" => Some(tid),
+            _ => None,
+        };
+    }
+    let who = path.strip_prefix(b"/proc/")?.strip_suffix(b"/loginuid")?;
+    if who == b"self" { return Some(sched::tgid_of(caller)); }
+    proc_parse_num(who)
+}
+
+/// Text of `loginuid` (`session` false: as the reader's user namespace calls it) or `sessionid` of task `tid`.
+fn audit_text(reader: u32, tid: u32, session: bool) -> Option<Vec<u8>> {
+    let (uid, sid) = sched::audit::of(tid)?;
+    let v = if session { sid } else if uid == sched::audit::UNSET { uid } else {
+        sched::ns::from_k_munged(0, sched::ns::userns_of(reader), uid)
+    };
+    Some(alloc::format!("{}", v).into_bytes())
 }
 
 fn oom_text(v: i32, out: &mut [u8; 12]) -> usize {
@@ -11385,6 +11418,9 @@ fn gen_proc_self_file(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
         let n = oom_text(sched::oom_score_adj_of(pid)?, &mut b);
         return proc_snapshot(b"/tmp/.proc_oom", &b[..n], false);
     }
+    if path.ends_with(b"/loginuid") || path.ends_with(b"/sessionid") {
+        return proc_snapshot(b"/tmp/.proc_audit", &audit_text(reader, pid, path.ends_with(b"/sessionid"))?, false);
+    }
     if path.ends_with(b"/cmdline") {
         // Anyone may read it.
         return proc_snapshot_text(b"/tmp/.proc_cmdline", &procmem::whole(|c, out| procmem::args_next(pid, false, c, out)));
@@ -11438,7 +11474,7 @@ const PROC_SYSTEM_FILES: &[&[u8]] = &[b"/proc/meminfo", b"/proc/uptime", b"/proc
                                       b"/proc/sys/fs/nr_open", b"/proc/sys/fs/file-max", b"/proc/sys/fs/file-nr",
                                       b"/proc/sys/fs/ovl_selftest", b"/proc/sys/kernel/random/boot_id", b"/proc/sys/kernel/random/uuid", b"/proc/kmod_initrd", b"/proc/kmod_buildid"];
 const PROC_PID_FILES: &[&[u8]] = &[b"stat", b"status", b"statm", b"cmdline", b"comm", b"maps", b"smaps",
-                                   b"smaps_rollup", b"environ", b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"cgroup",
+                                   b"smaps_rollup", b"environ", b"uid_map", b"gid_map", b"setgroups", b"oom_score_adj", b"loginuid", b"sessionid", b"cgroup",
                                    b"mountinfo", b"mounts", b"wchan", b"syscall"];
 
 /// `/proc/<pid|self>/root` or `/proc/<pid|self>/root/<rest>` → `rest`
@@ -12302,6 +12338,14 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             let me = sched::euid_of(pid);
             if !sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE) && me != sched::euid_of(tpid) { return err_reply(-13); }
             match gen_proc_oom_writable(pid, tpid) {
+                Some(v) => v,
+                None    => return err_reply(-23),
+            }
+        } else if flags & 0o3 != 0 && proc_loginuid_target(lookup_path, pid).is_some() {
+            let tpid = proc_loginuid_target(lookup_path, pid).unwrap();
+            if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
+            if !sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE) && sched::euid_of(pid) != sched::euid_of(tpid) { return err_reply(-13); }
+            match audit_text(pid, tpid, false).and_then(|t| snap_writable(pid, b"/tmp/.proc_audit", SnapSet::LoginUid(tpid), &t)) {
                 Some(v) => v,
                 None    => return err_reply(-23),
             }
@@ -21041,7 +21085,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if let Some(k) = proc_stat_kind(path) {
         let Some((dir, owner, name)) = k else { return err_reply(-2) };
         let (u, g) = sched::cred::proc_dump_owner(owner);
-        let mode = if dir { 0o040555 } else if name == b"comm" || name == b"uid_map" || name == b"gid_map" || name == b"setgroups" || name == b"oom_score_adj" { 0o100644 } else { 0o100444 };
+        let mode = if dir { 0o040555 } else if name == b"comm" || name == b"uid_map" || name == b"gid_map" || name == b"setgroups" || name == b"oom_score_adj" || name == b"loginuid" { 0o100644 } else { 0o100444 };
         write_stat_full(stat_ptr, mode, if dir { 2 } else { 1 }, 0, proc_ino(path), u, g);
         return ok_reply();
     }

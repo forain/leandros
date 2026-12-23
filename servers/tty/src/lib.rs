@@ -262,7 +262,7 @@ fn console_hang_up(sid: u32) -> Option<u32> {
 /// controlling terminal, whichever kind it is, with SIGHUP and SIGCONT to the
 /// foreground group (Linux `disassociate_ctty(1)`).
 pub fn session_leader_exited(sid: u32) {
-    vt::text_session_ends(sid);
+    let vt = vt::text_vt_of(sid);
     pty::session_leader_exited(sid);
     if let Some(fg) = console_hang_up(sid) {
         if fg != 0 {
@@ -270,6 +270,7 @@ pub fn session_leader_exited(sid: u32) {
             let _ = sched::kill_pgrp(fg, 18, sched::SigInfo::KERNEL);
         }
     }
+    vt::text_session_ended(vt);
 }
 
 /// `vhangup(2)`: hang up the caller's controlling terminal, if it has one.
@@ -278,10 +279,11 @@ pub fn session_leader_exited(sid: u32) {
 /// caller has checked CAP_SYS_TTY_CONFIG.
 pub fn vhangup() {
     let (sid, _) = sched::current_sid_pgid();
-    vt::text_session_ends(sid);
+    let vt = vt::text_vt_of(sid);
     if pty::hang_up_session(sid) || console_hang_up(sid).is_some() {
         sched::deliver_signal_process(sid, 1, sched::SigInfo::KERNEL);
         sched::deliver_signal_process(sid, 18, sched::SigInfo::KERNEL);
+        vt::text_session_ended(vt);
     }
 }
 
@@ -290,6 +292,9 @@ pub fn console_fg_pgid() -> u32 { *CONSOLE_FG_PGID.lock() }
 
 /// Does session `sid` hold the console as its controlling terminal?
 pub fn console_is_ctty_of(sid: u32) -> bool { sid != 0 && *CONSOLE_SID.lock() == sid }
+
+/// The session the console controls; 0 = none.
+pub(crate) fn console_sid() -> u32 { *CONSOLE_SID.lock() }
 
 /// Session `sid`'s controlling terminal as Linux numbers it, for
 /// `/proc/<pid>/stat`: `(major, minor, foreground pgrp)`. A pty slave is

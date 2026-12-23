@@ -466,6 +466,9 @@ unsafe fn do_login(rec: &UserRec) -> ! {
         }
     }
     leandros_libc::cgsession::join(rec.uid, rec.gid);
+    if !leandros_libc::cgsession::new_login(rec.uid) {
+        write_str("login: cannot set the login uid\n");
+    }
     // Supplementary groups first: setgroups needs root, which setresuid
     // below gives up.
     let name = core::str::from_utf8(&rec.name[..rec.name_len]).unwrap_or("");

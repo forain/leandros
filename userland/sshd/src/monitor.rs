@@ -1124,6 +1124,7 @@ impl Mon {
                 if let Some(p) = &scope_procs {
                     crate::cgsession::join(p);
                 }
+                crate::cgsession::new_login(uid);
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -1207,6 +1208,7 @@ impl Mon {
         if pid == 0 {
             unsafe {
                 libc::close(fds[0]);
+                crate::cgsession::new_login(uid);
                 if uid != 0
                     && (libc::setgroups(groups.len() as _, groups.as_ptr()) != 0
                         || libc::setresgid(gid, gid, gid) != 0
@@ -1318,6 +1320,7 @@ impl Mon {
                     let _ = rpc::send(b, rpc::ERR, 0, &w.0, &[]);
                     libc::_exit(1)
                 };
+                crate::cgsession::new_login(uid);
                 if uid != 0 {
                     if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0
                         || libc::setresgid(gid, gid, gid) != 0
@@ -1422,6 +1425,7 @@ impl Mon {
                     let _ = rpc::send(b, rpc::ERR, 0, &w.0, &[]);
                     libc::_exit(1)
                 };
+                crate::cgsession::new_login(uid);
                 if uid != 0 {
                     if libc::setgroups(groups.len() as _, groups.as_ptr()) != 0
                         || libc::setresgid(gid, gid, gid) != 0

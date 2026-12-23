@@ -574,6 +574,11 @@ pub fn ctty_of_sid(sid: u32) -> Option<(usize, u8, u32)> {
     Some((i, ptys[i].vt, ptys[i].pgrp))
 }
 
+/// The session virtual terminal `vt` controls; 0 = none.
+pub(crate) fn sid_of_vt(vt: u8) -> u32 {
+    PTYS.lock().iter().find(|p| p.in_use && p.vt == vt && !p.hungup).map_or(0, |p| p.sid)
+}
+
 /// Every allocated pty number, for `getdents64("/dev/pts")`.
 pub fn each_allocated(mut f: impl FnMut(usize)) {
     let ptys = PTYS.lock();

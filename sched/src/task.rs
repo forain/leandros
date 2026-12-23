@@ -492,6 +492,8 @@ pub struct Task {
     pub oom_score_adj: i32,
     /// personality(2) word, inherited by fork and kept across execve.
     pub persona: u32,
+    /// Login uid and session id, `/proc/<pid>/{loginuid,sessionid}`: see [`crate::audit`].
+    pub audit: (u32, u32),
     /// User namespace (0 = initial); one counted reference.
     pub userns: crate::ns::NsRef,
     /// Linux `mm->user_ns`: the user namespace of the task at exec (mm creation). Copied across
@@ -982,6 +984,7 @@ impl Task {
             child_subreaper: false,
             oom_score_adj: 0,
             persona: 0,
+            audit: crate::audit::NONE,
             rlimits: RLIMIT_DEFAULTS,
             signal_pending: 0,
             signal_mask: 0,
@@ -1443,6 +1446,7 @@ impl Task {
             child_subreaper: false,
             oom_score_adj: 0,
             persona: 0,
+            audit: crate::audit::NONE,
             rlimits: RLIMIT_DEFAULTS,
             signal_pending: 0,
             signal_mask: 0,

@@ -16,9 +16,10 @@ use std::os::unix::fs::OpenOptionsExt;
 
 /// The greeter's own account is not a login.
 pub fn session_open(user: &str) {
-    set_graphics(true);
     let Ok(c) = std::ffi::CString::new(user) else { return };
     unsafe {
+        new_login(&c);
+        set_graphics(true); // the terminal's session is the one just begun
         join_session_cgroup(&c);
         if user != "cosmic-greeter" {
             let uid = libc::getpwnam(c.as_ptr()).as_ref().map(|p| p.pw_uid).unwrap_or(0);
@@ -53,6 +54,16 @@ fn set_graphics(on: bool) {
     });
     if let Err(e) = done {
         eprintln!("greetd: tty{vt}: graphics mode {}: {e}", if on { "on" } else { "off" });
+    }
+}
+
+/// A login session of its own for this process and the user's session it forks
+/// (`/proc/self/loginuid`, as pam_loginuid does). The kernel lets only the
+/// login session of the terminal on screen open its keyboard and mouse.
+unsafe fn new_login(user: &CStr) {
+    let Some(pw) = libc::getpwnam(user.as_ptr()).as_ref() else { return };
+    if let Err(e) = fs::write("/proc/self/loginuid", pw.pw_uid.to_string()) {
+        eprintln!("greetd: login uid: {e}");
     }
 }
 
