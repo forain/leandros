@@ -10,7 +10,6 @@ const O_NOFOLLOW: i32 = if cfg!(target_arch = "aarch64") { 0o100000 } else { 0o4
 const O_DIRECTORY: i32 = if cfg!(target_arch = "aarch64") { 0o40000 } else { 0o200000 };
 const O_PATH: i32 = 0o10000000;
 const ELOOP: i32 = 40;
-const ENOTDIR: i32 = 20;
 const NAMES: [(&str, u8, u8); 4] = [("symlinks", b'1', b'2'), ("hardlinks", b'1', b'2'), ("regular", b'2', b'3'), ("fifos", b'1', b'3')];
 
 extern "C" { fn symlink(a: *const u8, b: *const u8) -> i32; fn lstat(p: *const u8, st: *mut Stat) -> i32; }
@@ -51,6 +50,17 @@ unsafe fn guarded(d: &Dir, who: &str, own: &str, others: &str) {
     t("stat_other_eacces", stat(l.p(), &mut st) as i64, EACCES);
     t("lstat_other_ok", lstat(l.p(), &mut st) as i64, 0);
     t("nofollow_other_eloop", try_open(l.p(), O_RDONLY | O_NOFOLLOW), ELOOP);
+    // The link itself is only opened with O_PATH, whoever owns it.
+    for (o, w) in [(others, "other"), (own, "own")] {
+        let l = n(o, "l");
+        t(bf!(48, "nofollow_write_{}_eloop", w).s(), try_open(l.p(), O_WRONLY | O_NOFOLLOW), ELOOP);
+        t(bf!(48, "nofollow_path_{}_ok", w).s(), try_open(l.p(), O_PATH | O_NOFOLLOW), 0);
+    }
+    if !d.tag.s().starts_with("home") {
+        let fd = open(n(own, "l").p(), O_PATH | O_NOFOLLOW);
+        t("reopen_link_eloop", try_open(bf!(48, "/proc/self/fd/{}", fd).p(), O_RDONLY), ELOOP);
+        close(fd);
+    }
     t("create_through_other_eacces", try_open(new.p(), O_CREAT | O_WRONLY), EACCES);
     // Only the last component is judged.
     t("way_through_other_ok", try_open(bf!(160, "{}/file", dl.s()).p(), O_RDONLY), 0);
