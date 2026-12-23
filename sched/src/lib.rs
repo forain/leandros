@@ -156,6 +156,7 @@ static TASK_EXIT_HOOK:  AtomicPtr<()>   = AtomicPtr::new(core::ptr::null_mut());
 /// dying task is still current, still runnable, and still owns its address
 /// space. Registered by the kernel to run the same fd/pipe/socket teardown
 /// the `EXIT` syscall performs — see `register_exit_teardown_hook`.
+static EXIT_SETTLE_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 static EXIT_TEARDOWN_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// See [`register_group_settled_hook`].
 static GROUP_SETTLED_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
@@ -2500,6 +2501,13 @@ pub fn thread_ids_from(tgid: Pid, from: Pid, out: &mut [Pid]) -> usize {
     }
     out[..n].sort_unstable();
     n
+}
+
+/// [`is_kernel_task`], but not for a process that is exiting and has given up its address space.
+pub fn is_kernel_only(pid: Pid) -> bool {
+    let rq = RUN_QUEUE.lock();
+    rq.find_pid(pid).is_some_and(|t| t.kthread || (!t.exiting && t.address_space.is_none()
+        && rq.find_pid(t.tgid).map_or(true, |l| l.address_space.is_none())))
 }
 
 /// True for a kernel task: no address space of its own nor its leader's.
@@ -11633,6 +11641,12 @@ pub fn exit(code: i32) -> ! {
     // the task turns Zombie and becomes waitable (Linux: `exit_mm` precedes
     // `exit_notify`).
     release_exiting_address_space(pid);
+    // What the closed files and the freed mappings left to finish (Linux: `exit_task_work`, also before `exit_notify`).
+    let settle = EXIT_SETTLE_HOOK.load(Ordering::Acquire);
+    if !settle.is_null() {
+        let hook: fn() = unsafe { core::mem::transmute(settle) };
+        hook();
+    }
     if asfree::any_armed() { asfree::exit_race(pid, tgid); }
 
     // The process keeps its name while it is a zombie; the tables of the names are cleaned below.
@@ -12622,6 +12636,12 @@ pub fn register_task_exit_hook(hook: fn(u32)) {
 /// the context the `EXIT` syscall already calls `vfs_close_all_current()` from.
 pub fn register_exit_teardown_hook(hook: fn(u32)) {
     EXIT_TEARDOWN_HOOK.store(hook as *mut (), Ordering::Release);
+}
+
+/// Register what [`exit`] runs in the dying task once its descriptors are closed and its address space is gone, before anybody is
+/// told of the exit. It may sleep.
+pub fn register_exit_settle_hook(hook: fn()) {
+    EXIT_SETTLE_HOOK.store(hook as *mut (), Ordering::Release);
 }
 
 /// Register what a thread group's killer (exit_group, a fatal signal, execve) runs once every other thread of the group is

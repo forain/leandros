@@ -1,6 +1,8 @@
 //! Lazy umount (MNT_DETACH) support shared by every filesystem: the reaper task that finalizes detached mounts
 //! (`fscore::detach` holds the registry) and the f2fs entry. A detached mount is gone from the path tree and
 //! /proc/mounts, but its server, port, device fence and open files and mappings live until the last holder releases.
+//! The last holder finishes the mount itself before it returns to user space or its exit is reported (`settle`), so that the
+//! device is free then, as on Linux; the reaper does what no such task comes to do.
 //!
 //! Hot-path cost while nothing is detached: `kick_reap` is one relaxed load of `fscore::detach::count()`.
 #[cfg(feature = "drv-f2fs-fs")]
@@ -8,7 +10,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Set by the paths that cannot sleep (munmap / exec teardown under the address-space spin, fast-path close); the
-/// reaper task (or the next sleepable `fscore::detach::reap`) does the actual teardown.
+/// reaper task, the caller on its way out (`settle`) or the next sleepable `fscore::detach::reap` does the actual teardown.
 static REAP_PENDING: AtomicBool = AtomicBool::new(false);
 static REAP_WQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
 static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
@@ -18,6 +20,24 @@ pub(crate) fn kick_reap() {
     if fscore::detach::count() != 0 || kmod_fs::adapter::deferred_pending() != 0 {
         REAP_PENDING.store(true, Ordering::Release);
         REAP_WQ.wake_one();
+    }
+}
+
+/// The current task released a file or a mapping of the mount on `port`, in a context that must not sleep.
+pub(crate) fn released(port: u32) {
+    fscore::detach::note(sched::current_pid(), port);
+    kick_reap(); // also with the note: this may be a kernel thread, or a task that is reaped before it settles
+}
+
+/// End of every system call and of a task's exit: finish the mounts whose last user the current task was. No lock is held.
+#[inline]
+pub(crate) fn settle() { if fscore::detach::noted() { settle_noted(); } }
+#[cold]
+fn settle_noted() {
+    let did = crate::fstype::masked(|| fscore::detach::settle(sched::current_pid(), &mut || sched::kthread::msleep(1)));
+    if did {
+        kmod_fs::adapter::reap_deferred();
+        request_reap(); // a loop device that the mount was the last user of
     }
 }
 
@@ -36,6 +56,8 @@ fn reaper() -> ! {
         REAP_WQ.wait_event(|| REAP_PENDING.load(Ordering::Acquire));
         if REAP_PENDING.swap(false, Ordering::AcqRel) {
             let f = unsafe { arch_interrupt_save() };
+            // Kernel threads settle nothing.
+            fscore::detach::forget(sched::is_kernel_only);
             crate::fstype::reap_detached();
             unsafe { arch_interrupt_restore(f) };
             kmod_fs::adapter::reap_deferred();
@@ -46,7 +68,7 @@ fn reaper() -> ! {
 /// Start the reaper task (once) and hook it to every open-file release. False: it could not be started, a later call tries again.
 pub(crate) fn start_reaper() -> bool {
     if REAPER_STARTED.swap(true, Ordering::AcqRel) { return true; }
-    fscore::serve::set_release_hook(kick_reap);
+    fscore::serve::set_release_hook(released);
     fscore::detach::set_kick_hook(kick_reap);
     let ok = sched::spawn(reaper, 0).map(|p| sched::set_comm(p, b"serve-reap")).is_some();
     if !ok { REAPER_STARTED.store(false, Ordering::Release); }

@@ -693,7 +693,7 @@ pub(crate) fn mmap_file_ref(cap: usize, inc: bool) {
                 if hold != 0 { drop_later(port, hold - 1); }
                 file_name_forget(cap);
                 mm::pagecache::key_put(key);
-                crate::fsdetach::kick_reap(); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
+                crate::fsdetach::released(port); // the last mapping of a lazily unmounted mount may have gone; teardown sleeps, so it is deferred
                 return;
             }
         }
@@ -1671,6 +1671,7 @@ pub extern "C" fn syscall_dispatch(
         None => dispatch(number, a0, a1, a2, a3, a4, a5, frame_ptr),
         Some(r) => r,
     };
+    crate::fsdetach::settle();
     sched::prof::stamp(17);
     if ret < 0 && ret > -4096 && ret != ERESTARTSYS && ret != ERESTARTNOHAND
         && ret != ERESTART_RESTARTBLOCK && sched::errtrace_enabled() {
@@ -15110,6 +15111,7 @@ struct FuseDetached(fuse_server::Gone);
 impl fscore::detach::Detached for FuseDetached {
     fn port(&self) -> u32 { self.0.port }
     fn busy(&self) -> bool { self.0.used() || mmap_files_on_port(self.0.port) }
+    fn by_last_user(&self) -> bool { false } // which may be the daemon
     fn finalize(self: alloc::sync::Arc<Self>) {
         // What is written may wait for the daemon: not in the task that reaps for everybody.
         let (g, mark) = (self.0, self.0.mark());
@@ -19051,6 +19053,7 @@ fn read_user_short_str(ptr: usize) -> Result<Vec<u8>, isize> {
 /// no knowledge of the VFS, which is why this goes through a function pointer.
 pub fn init_exit_teardown() {
     sched::register_exit_teardown_hook(vfs_close_all_for);
+    sched::register_exit_settle_hook(crate::fsdetach::settle);
     sched::register_group_settled_hook(net_server::drop_holds);
     vfs::set_handle_close_hook(close_displaced);
     sched::register_own_table_hook(close_own_table);

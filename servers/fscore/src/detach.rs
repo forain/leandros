@@ -6,6 +6,10 @@
 //! Hot-path cost while no mount is detached: one relaxed load of `count()` (every hook is gated on it).
 //! `reap` sleeps (sync, port close): sleepable callers only; contexts that cannot sleep ask the kernel's
 //! reaper task through the kick hook (`kernel/src/fsdetach.rs`).
+//!
+//! The last user's close(2), munmap(2) or exit returns after the device is free, as on Linux: the release only notes
+//! `(task, port)` ([`note`]), and the task finishes the mount itself, or waits for the reaper, on its way out of the kernel
+//! ([`settle`]).
 use alloc::sync::Arc;
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
@@ -20,6 +24,9 @@ pub trait Detached: Send + Sync {
     fn dev(&self) -> Option<usize> { None }
     /// True while an open file, a mapping or another holder keeps the mount alive.
     fn busy(&self) -> bool;
+    /// May the task whose release made the mount idle finish it? False: only the reaper (a teardown that waits for a daemon,
+    /// which may be that very task).
+    fn by_last_user(&self) -> bool { true }
     /// Final teardown, outside the registry lock. Called once, unless it [`register`]s itself again because it could not finish.
     fn finalize(self: Arc<Self>);
 }
@@ -34,11 +41,12 @@ pub enum Who { Dev(usize), Port(u32) }
 impl Who { pub fn of(dev: Option<usize>, port: u32) -> Who { dev.map_or(Who::Port(port), Who::Dev) } }
 /// The mounts that left the registry (or their mount list) but whose server still syncs and holds the device's fence.
 /// Lock order: the filesystem's own mount list -> LIST -> FINALIZING.
-/// With the number of the entry, which only grows.
-static FINALIZING: Mutex<Vec<(Who, u64)>> = Mutex::new(Vec::new());
+/// With the number of the entry, which only grows, and the port for [`settle`] ([`NO_PORT`]: not to be waited for).
+static FINALIZING: Mutex<Vec<(Who, u64, u32)>> = Mutex::new(Vec::new());
 /// The next number. Under the lock of `FINALIZING`.
 static NEXT: AtomicU64 = AtomicU64::new(0);
-fn push(l: &mut Vec<(Who, u64)>, who: Who) { l.push((who, NEXT.fetch_add(1, Ordering::Relaxed))); }
+const NO_PORT: u32 = u32::MAX;
+fn push(l: &mut Vec<(Who, u64, u32)>, who: Who, port: u32) { l.push((who, NEXT.fetch_add(1, Ordering::Relaxed), port)); }
 
 /// Number of detached mounts (relaxed): the gate of every hook.
 pub fn count() -> usize { N.load(Ordering::Relaxed) }
@@ -63,7 +71,7 @@ pub fn dev_busy(dev: usize) -> bool {
 pub fn dev_of(port: u32) -> Option<usize> { LIST.lock().get(&port).and_then(|e| e.dev()) }
 /// A mount is leaving its list and will be finalized by the caller (plain umount): the device stays fenced and sync(2) waits
 /// meanwhile.
-pub fn finalizing_begin(who: Who) { push(&mut FINALIZING.lock(), who); }
+pub fn finalizing_begin(who: Who) { push(&mut FINALIZING.lock(), who, NO_PORT); }
 /// Unmounts of block-device mounts under way (plain umount or reaper).
 pub fn finalizing() -> bool { FINALIZING.lock().iter().any(|e| matches!(e.0, Who::Dev(_))) }
 /// The youngest entry of `who` goes: one teardown may be marked twice (by the umount that was killed and by the reaper), and
@@ -115,34 +123,86 @@ fn critical(on: bool) { use crate::filemap::PageStore; crate::kstore::KSTORE.cri
 #[cfg(not(feature = "kstore"))]
 fn critical(_on: bool) {}
 
-/// Finish the detached mounts nothing holds any more, a few at a time: the lists do not grow with their number. Sleeps.
+/// Finish the detached mounts nothing holds any more. Sleeps.
 pub fn reap() {
     if count() == 0 { return; }
     critical(true);
-    reap_all();
+    // One at a time: one whose teardown is slow keeps no other from its own last user ([`settle`]). By port, so that one that
+    // registers itself again is not looked at twice.
+    let mut from = 0;
+    while let Some(e) = take(from..=u32::MAX, |_| true) {
+        let port = e.port();
+        finish(e);
+        let Some(next) = port.checked_add(1) else { break };
+        from = next;
+    }
     critical(false);
 }
 
-fn reap_all() {
-    const BATCH: usize = 64;
-    let mut done: Vec<Arc<dyn Detached>> = Vec::new();
-    while count() != 0 {
-        done.reserve_exact(BATCH);
-        {
-            let mut g = LIST.lock();
-            let mut fin = FINALIZING.lock();
-            g.retain(|_, e| {
-                if done.len() == BATCH || e.busy() { return true; }
-                push(&mut fin, Who::of(e.dev(), e.port()));
-                done.push(e.clone());
-                false
-            });
-            N.store(g.len(), Ordering::Relaxed);
+/// The first idle mount with a port in `ports`: out of the registry, its device marked in the same step.
+fn take(ports: core::ops::RangeInclusive<u32>, ok: impl Fn(&dyn Detached) -> bool) -> Option<Arc<dyn Detached>> {
+    let mut g = LIST.lock();
+    let port = *g.range(ports).find(|(_, e)| ok(&***e) && !e.busy())?.0;
+    let e = g.remove(&port)?;
+    push(&mut FINALIZING.lock(), Who::of(e.dev(), port), if e.by_last_user() { port } else { NO_PORT });
+    N.store(g.len(), Ordering::Relaxed);
+    Some(e)
+}
+fn finish(e: Arc<dyn Detached>) { let who = Who::of(e.dev(), e.port()); e.finalize(); finalizing_end(who); }
+
+/// Who released something of which mount: `task << 32 | port`, 0: free. Written where nothing may sleep or allocate.
+/// When it is full the oldest go: those mounts are the reaper's alone.
+static NOTES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static NOTED: AtomicUsize = AtomicUsize::new(0);
+static NOTE_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// Task `task` (not 0) closed a file or dropped a mapping of the mount on `port`, any mount: [`settle`] sorts it out. Safe
+/// under any lock. The caller wakes the reaper as well, for a task that is reaped before it gets there.
+pub fn note(task: u32, port: u32) {
+    if task == 0 || (count() == 0 && !finalizing()) { return; }
+    let v = (task as u64) << 32 | port as u64;
+    if NOTES.iter().any(|n| n.load(Ordering::Relaxed) == v) { return; }
+    // Counted first: the count is never too low.
+    NOTED.fetch_add(1, Ordering::SeqCst);
+    let at = NOTE_AT.fetch_add(1, Ordering::Relaxed) % NOTES.len();
+    if NOTES[at].swap(v, Ordering::SeqCst) != 0 { NOTED.fetch_sub(1, Ordering::SeqCst); }
+}
+/// Has any task something to [`settle`]? The gate of the system call path: one relaxed load.
+#[inline] pub fn noted() -> bool { NOTED.load(Ordering::Relaxed) != 0 }
+/// Take a note `pick` wants (given the task).
+fn unnote(pick: impl Fn(u32) -> bool) -> Option<u32> {
+    if !noted() { return None; }
+    NOTES.iter().find_map(|n| {
+        let v = n.load(Ordering::SeqCst);
+        if v == 0 || !pick((v >> 32) as u32) || n.compare_exchange(v, 0, Ordering::SeqCst, Ordering::SeqCst).is_err() { return None; }
+        NOTED.fetch_sub(1, Ordering::SeqCst);
+        Some(v as u32)
+    })
+}
+/// Drop the notes of the tasks `gone` names: they will not settle them.
+pub fn forget(gone: impl Fn(u32) -> bool) { while unnote(&gone).is_some() {} }
+
+/// `task`, which is the caller and holds no lock, leaves the kernel: the mounts it was the last user of are finished when this
+/// returns, by itself or by the reaper that was faster. `pause` sleeps for a moment. True: there was one.
+pub fn settle(task: u32, pause: &mut dyn FnMut()) -> bool {
+    let mut any = false;
+    // (Finishing one may close the last file of another.)
+    while let Some(port) = unnote(|t| t == task) {
+        critical(true);
+        if let Some(e) = take(port..=port, |e| e.by_last_user()) {
+            finish(e);
+            any = true;
+        } else {
+            // By its number: the port may be another mount's soon. Only what left the registry; one still in it has users.
+            let n = FINALIZING.lock().iter().find(|e| e.2 == port).map(|e| e.1);
+            if let Some(n) = n {
+                while FINALIZING.lock().iter().any(|e| e.1 == n) { pause(); }
+                any = true;
+            }
         }
-        let last = done.len() < BATCH;
-        for e in done.drain(..) { let who = Who::of(e.dev(), e.port()); e.finalize(); finalizing_end(who); }
-        if last { return; }
+        critical(false);
     }
+    any
 }
 
 static KICK: AtomicUsize = AtomicUsize::new(0);
