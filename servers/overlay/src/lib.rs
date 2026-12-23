@@ -73,19 +73,26 @@ pub(crate) struct Node {
     pub(crate) changes: AtomicU32,
     /// Of a directory, held while its names change (Linux: the inode's rwsem). See `lock.rs`.
     pub(crate) dirl: AtomicBool,
-    /// Held while the object is copied up or loses its name (Linux: `ovl_inode_lock`).
+    /// Held while the object is copied up or loses its name (Linux: `ovl_inode_lock`), and while a change is made to its upper object.
     pub(crate) cpl: AtomicBool,
+    /// Its copy was made when it had no name left, and is in the workdir.
+    pub(crate) nameless: AtomicBool,
+    /// Open files of it that are of a lower layer, and opens under way.
+    pub(crate) below: AtomicU32,
+    /// Its upper object, held open for those of `below` since its name is gone: (upper ino, handle).
+    pub(crate) kept: Mutex<Option<(Ino, Fh)>>,
 }
 impl Node {
     fn new(stack: Vec<(u16, Ino)>, data: Option<Data>, gen: u32, shown: u64, parent: (u64, Vec<u8>)) -> Arc<Node> {
         Arc::new(Node { stack: Mutex::new(Stack { copies: stack, data }), gen, shown: AtomicU64::new(shown), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
-            dirl: AtomicBool::new(false), cpl: AtomicBool::new(false) })
+            dirl: AtomicBool::new(false), cpl: AtomicBool::new(false), nameless: AtomicBool::new(false), below: AtomicU32::new(0), kept: Mutex::new(None) })
     }
     fn is_root(&self) -> bool { self.parent.lock().1.is_empty() }
     fn shows(&self, ino: u64) -> u64 { match self.shown.load(Ordering::Relaxed) { 0 => ino, s => s } }
 }
 
-struct OFile { li: u16, rino: Ino, fh: Fh }
+/// `below`: the node, for a file of a lower layer (`Node::below` counts it).
+struct OFile { li: u16, rino: Ino, fh: Fh, below: Option<Arc<Node>> }
 
 #[derive(Default)]
 pub(crate) struct St {
@@ -730,31 +737,28 @@ impl OvlFs {
 }
 
 impl FileOps for OvlFs {
-    fn open(&self, ino: Ino, mut flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
+    fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
         let n = self.node(ino.0)?;
-        let d = self.data_of(&n);
-        let (mut li, mut r) = (d.li as usize, d.ino);
-        let a = self.layers[li].reading(|fs| fs.getattr(r))?;
-        if a.is_dir() { return Ok((Fh(0), OpenFlags(0))); }
-        d.check(&a)?;
-        if flags & 3 != 0 || flags & 0o1000 != 0 {
-            if !self.rw { return Err(EROFS); }
-            // O_TRUNC discards the data: no need to copy it.
-            let up = self.copy_up(ino.0, if flags & 0o1000 != 0 { Need::Nothing } else { Need::Data })?;
-            li = 0; r = up;
-        }
-        if self.is_volatile() { flags &= !0o4010000; } // O_SYNC, O_DSYNC
-        let l = &self.layers[li];
-        let (fh, of) = l.fs.open(r, flags, &self.cx)?;
+        let _counted = self.waits.finishing();
+        // Counted before it is known which layer it will be: who takes the name away meanwhile keeps the upper object.
+        n.below.fetch_add(1, Ordering::SeqCst);
+        let r = self.open_layer(ino, &n, flags);
+        let lower = matches!(&r, Ok(Some((li, ..))) if *li != 0);
+        if !lower { self.below_done(&n); }
+        let Some((li, rino, fh, of)) = r? else { return Ok((Fh(0), OpenFlags(0))) };
         let mut st = self.st.lock();
         st.next_fh += 1;
         let id = st.next_fh;
-        st.files.insert(id, OFile { li: li as u16, rino: r, fh });
+        st.files.insert(id, OFile { li, rino, fh, below: lower.then_some(n) });
         Ok((Fh(id), of))
     }
     fn release(&self, _ino: Ino, fh: Fh) {
+        let _counted = self.waits.finishing();
         let f = self.st.lock().files.remove(&fh.0); // the lock is not held in the layer's `release`
-        if let Some(f) = f { self.layers[f.li as usize].reading(|fs| fs.release(f.rino, f.fh)); }
+        if let Some(f) = f {
+            self.layers[f.li as usize].reading(|fs| fs.release(f.rino, f.fh));
+            if let Some(n) = f.below { self.below_done(&n); }
+        }
     }
     fn backing_fd(&self, fh: Fh) -> Option<(u32, usize)> {
         let f = self.ofile(fh)?;
@@ -828,6 +832,23 @@ impl FileOps for OvlFs {
 }
 
 impl OvlFs {
+    /// Open the file of a layer that an open of node `n` (`ino`) is for: (layer, its ino there, handle, flags). None: a directory.
+    fn open_layer(&self, ino: Ino, n: &Node, mut flags: u32) -> R<Option<(u16, Ino, Fh, OpenFlags)>> {
+        let d = self.data_of(n);
+        let a = self.layers[d.li as usize].reading(|fs| fs.getattr(d.ino))?;
+        if a.is_dir() { return Ok(None); }
+        d.check(&a)?;
+        if self.is_volatile() { flags &= !0o4010000; } // O_SYNC, O_DSYNC
+        if flags & 3 != 0 || flags & 0o1000 != 0 {
+            // O_TRUNC discards the data: no need to copy it.
+            return self.with_upper(ino.0, if flags & 0o1000 != 0 { Need::Nothing } else { Need::Data }, false, |_, up| {
+                let (fh, of) = self.layers[0].fs.open(up, flags, &self.cx)?;
+                Ok(Some((0, up, fh, of)))
+            });
+        }
+        let (fh, of) = self.layers[d.li as usize].fs.open(d.ino, flags, &self.cx)?;
+        Ok(Some((d.li, d.ino, fh, of)))
+    }
     /// (layer, real ino, layer fh) of open file `fh`.
     fn ofile(&self, fh: Fh) -> Option<(u16, Ino, Fh)> { self.st.lock().files.get(&fh.0).map(|f| (f.li, f.rino, f.fh)) }
 }

@@ -129,6 +129,10 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   process, ends the wait. The thread that holds a lock is not reaped by a group kill before it
   has let go of it (`must_finish_begin`): the kill makes its FUSE request fail (a long copy looks for it before each chunk), it
   removes its scrap, and the next thread that needs the copy starts anew. Kernel side: `overlay_server::Waits`.
+* A change of attributes or xattrs, a truncate, a link and an open for writing hold the `cpl` of the file from its copy-up until they are
+  done (`OvlFs::with_upper`): an unlink cannot take the copy away in between, and a change that found the file by its name reaches it, as
+  on Linux. A descriptor of the lower file, opened before the copy-up, holds no copy; when such a file loses its name, the unlink or rename
+  opens the copy (`Node::kept`) until the last such descriptor is closed. A file without a name cannot be linked (ENOENT).
 * Lookups take none of these locks. `Node::changes` is odd while a directory's names change in the layers and moves on after it;
   what a lookup found meanwhile does not count, and after a few attempts it asks with the directory's lock held. An object
   whose name is gone (`Node::gone`) is still copied up when a descriptor changes it, but the copy gets no name: it stays in the
