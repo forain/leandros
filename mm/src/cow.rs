@@ -84,6 +84,7 @@ pub fn clone_as_begin(src: &AddressSpace, new_page_table_root: usize) -> Option<
     dst.heap_start = src.heap_start;
     dst.heap_end   = src.heap_end;
     dst.stack_top  = src.stack_top;
+    dst.copy_flips(src);
     dst.membarrier = core::sync::atomic::AtomicU32::new(src.membarrier.load(core::sync::atomic::Ordering::Relaxed));
     // Only as many slots as the parent really uses: its table is index-keyed and
     // keeps its trailing holes after munmap churn (1500 joined threads left a

@@ -287,6 +287,24 @@ fn t_vmatable() -> T {
     let left = a.regions.iter().flatten().count();
     let same = (0..64).all(|i| { let mut b = [0u8; 8]; a.read_user_buf(MMAP_BASE + i * PG, &mut b) && u64::from_le_bytes(b) == i as u64 + 1 });
     t.check(ok && cut == 64 && left == 1 && same && a.table_consistent(), &format!("mprotect: {} pieces, {} after they are equal again, data kept: {}", cut, left, same));
+    // Pages whose protection goes back and forth stay by themselves, but only the last few; the others are joined again.
+    a.unmap_range(MMAP_BASE, N * PG);
+    let ok = a.map_lazy(MMAP_BASE, 64 * PG, flags(3), false);
+    let (mut most, mut kept) = (0, 0);
+    for page in (1..64).step_by(2) {
+        let v = MMAP_BASE + page * PG;
+        for i in 0..8 {
+            a.mprotect(v, PG, if i % 2 == 0 { 1 } else { 3 });
+            let (alone, gone) = a.protect_again(v, v + PG);
+            if alone { kept += 1; } else { a.merge_anon(v, v + PG); }
+            if let Some((s, e)) = gone { a.merge_anon(s, e); }
+        }
+        most = most.max(a.regions.iter().flatten().count());
+    }
+    t.check(ok && kept == 32 * 5 && most <= 1 + 2 * 8 && a.unjoined(MMAP_BASE, MMAP_BASE + 64 * PG) && a.table_consistent(),
+        &format!("one page back and forth: {} calls without a join, {} pieces at most", kept, most));
+    a.merge_anon(MMAP_BASE, MMAP_BASE + 64 * PG);
+    t.check(a.regions.iter().flatten().count() == 1, "and one mapping again when it is asked for");
     // More pieces than one hold joins: it takes several, and the table is right after each.
     a.unmap_range(MMAP_BASE, N * PG);
     const PIECES: usize = 2 * mm::vmm::WALK_BUDGET + 100;

@@ -4424,6 +4424,8 @@ fn sys_mremap(
         if new_addr < old_addr + old_len && new_addr + new_len > old_addr { return -22; }
     }
 
+    // The range must be one VMA: join what mprotect left apart.
+    if with_current_address_space(|a| a.unjoined(old_addr, old_addr + old_len)).unwrap_or(false) { join_vmas(old_addr, old_addr + old_len); }
     let src = match with_current_address_space(|a| a.mremap_source(old_addr, old_len)) {
         Some(Ok(s)) => s,
         Some(Err(e)) => return e,
@@ -7159,6 +7161,15 @@ fn sys_arch_prctl(code: usize, addr: usize) -> isize {
 
 // ── Memory stubs (Phase 6 will expand) ───────────────────────────────────────
 
+/// Join the equal VMAs of the caller in and beside `[start, end)`, in bounded holds.
+fn join_vmas(start: usize, end: usize) {
+    let mut at = Some(start);
+    while let Some(a) = at {
+        at = with_current_address_space_mut(|as_| as_.merge_anon_step(a, end)).flatten();
+        if at.is_some() { irq_window(); if sched::signal::fatal_signal_pending() { return; } }
+    }
+}
+
 fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     if addr == 0 || len == 0 { return -22; }
     let a0 = addr & !(4096 - 1);
@@ -7167,6 +7178,7 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     let mut hole = false;
     let data_lim = if prot & 2 != 0 { sched::current_rlimit(sched::task::RLIMIT_DATA) } else { sched::task::RLIM_INFINITY };
     let mut join = None; // where to go on joining VMAs, once the pages are done
+    let (mut alone, mut gone) = (false, None); // see `protect_again`
     // One hold for the checks and the change: another thread may put a mapping with other limits there in between.
     let r = with_current_address_space_mut(|as_| {
         // The change goes up to the first hole, which makes the answer ENOMEM. What is behind the hole isn't looked at.
@@ -7186,7 +7198,8 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         hole = end < e0;
         e0 = end;
         at = as_.mprotect_pages(a0, e0, &mut width);
-        if at >= e0 { join = as_.merge_anon_step(a0, e0); } // pieces an earlier mprotect cut may be equal again
+        (alone, gone) = as_.protect_again(a0, e0);
+        if at >= e0 && !alone { join = as_.merge_anon_step(a0, e0); } // pieces an earlier mprotect cut may be equal again
         0
     }).unwrap_or(-1);
     // A range with many resident pages, or many pieces, takes more holds.
@@ -7196,9 +7209,10 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         (at, join) = with_current_address_space_mut(|as_| {
             if at >= e0 { return (e0, join.and_then(|j| as_.merge_anon_step(j, e0))); }
             let next = as_.mprotect_pages(at, e0, &mut width);
-            (next, if next >= e0 { as_.merge_anon_step(a0, e0) } else { None })
+            (next, if next >= e0 && !alone { as_.merge_anon_step(a0, e0) } else { None })
         }).unwrap_or((e0, None));
     }
+    if let Some((s, e)) = gone { join_vmas(s, e); }
     if r == 0 && hole { -12 } else { r }
 }
 
