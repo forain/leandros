@@ -2,7 +2,7 @@
 //! boot knob `kmem.failinj=1`, `size 32769` refuses what the kernel heap really refuses when memory is fragmented.
 //!
 //! * `read`:   an inotify read with a 2 MiB buffer and thousands of events queued gives them all, whole and in order
-//! * `queue`:  thousands of events arrive while no large block is to be had: a queue that cannot grow ends with IN_Q_OVERFLOW
+//! * `queue`:  thousands of events arrive while no large block is to be had: a queue that cannot grow ends with IN_Q_OVERFLOW, and only once
 //! * `mounts`: remount and umount with 600 mounts in the table
 
 use std::ffi::{c_char, c_void, CString};
@@ -87,6 +87,7 @@ fn inotify(kf: i32, queue: bool) -> Result<String, String> {
     let n = got.len() - over as usize;
     if over && !queue { return Err("the queue overflowed without a reason".into()); }
     if (!over && n != want.len()) || got[..n] != want[..n] { return Err(format!("{n} events, overflow {over}, want {} in order", want.len())); }
+    if queue && !over { return Err("the queue grew without an overflow although large blocks were refused".into()); }
     if queue && n < 500 { return Err(format!("only {n} events before the overflow")); }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     if unsafe { inotify_add_watch(ino, c.as_ptr(), CREATE | DELETE) } < 0 { return Err(format!("second watch: errno {}", err())); }
@@ -101,6 +102,27 @@ fn inotify(kf: i32, queue: bool) -> Result<String, String> {
     let _ = std::fs::remove_dir_all(dir);
     unsafe { close(ino); }
     Ok(format!("{n} events in {reads} reads, the largest {most} bytes, overflow {over}"))
+}
+
+/// A second overflow while the event of the first one still waits in the queue is not told again, as on Linux.
+fn one_marker() -> Result<(), String> {
+    const LIMIT: &str = "/proc/sys/fs/inotify/max_queued_events";
+    let was = std::fs::read_to_string(LIMIT).map_err(|e| e.to_string())?;
+    let (dir, mut b) = ("/tmp/ckbuf.one", [0u8; 8192]);
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(LIMIT, "16").map_err(|e| format!("{LIMIT}: {e}"))?;
+    let ino = unsafe { inotify_init1(0o4000) };
+    unsafe { inotify_add_watch(ino, CString::new(dir).unwrap().as_ptr(), CREATE); }
+    let make = |from: usize| for i in from..from + 40 { let _ = std::fs::write(format!("{dir}/{i:03}"), b""); };
+    make(0);
+    let first = unsafe { read(ino, b.as_mut_ptr(), 64) }; // two events
+    make(100);
+    let _ = std::fs::write(LIMIT, was.trim());
+    let r = unsafe { read(ino, b.as_mut_ptr(), b.len()) };
+    unsafe { close(ino); }
+    let _ = std::fs::remove_dir_all(dir);
+    if first != 64 || r <= 0 { return Err(format!("reads of a full queue: {first}, {r}")); }
+    match events(&b[..r as usize])?.iter().filter(|e| e.0 == OVERFLOW).count() { 1 => Ok(()), n => Err(format!("{n} overflow events in one queue")) }
 }
 
 fn mounts(kf: i32) -> Result<String, String> {
@@ -138,6 +160,6 @@ fn mounts(kf: i32) -> Result<String, String> {
 pub fn run(what: &str) -> i32 {
     let kf = unsafe { open(c"/proc/sys/vm/kfail".as_ptr(), 2 | 0o2000000, 0) };
     if kf < 0 { println!("ckbuf: FAIL no /proc/sys/vm/kfail (boot with kmem.failinj=1)"); return 1; }
-    let r = match what { "read" => inotify(kf, false), "queue" => inotify(kf, true), "mounts" => mounts(kf), _ => Err("read, queue or mounts".into()) };
+    let r = match what { "read" => inotify(kf, false), "queue" => one_marker().and_then(|()| inotify(kf, true)), "mounts" => mounts(kf), _ => Err("read, queue or mounts".into()) };
     match r { Ok(m) => { println!("ckbuf {what}: PASS {m}"); 0 } Err(m) => { println!("ckbuf {what}: FAIL {m}"); 1 } }
 }
