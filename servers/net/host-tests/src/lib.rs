@@ -26,10 +26,12 @@ pub(crate) mod pollwake;
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod sockfree;
 #[path = "../../src/nfnl.rs"]
-#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+#[allow(dead_code)] // shared source: the kernel build checks it
 pub(crate) mod nfnl;
 /// What `nfnl` needs of the interface table.
 mod vif { pub(crate) fn claim(_ns: u16) {} }
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn console_line(_msg: &str) {}
 
 #[cfg(test)]
 mod tests;

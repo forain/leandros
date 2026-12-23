@@ -135,6 +135,12 @@ fn tx_held_episode(id: usize, now_ms: i64, held: u64) {
     }
 }
 
+/// One line on the serial console.
+pub(crate) fn console_line(msg: &str) {
+    extern "C" { fn arch_serial_putc(c: u8); }
+    for &b in msg.as_bytes().iter().chain(b"\n") { unsafe { arch_serial_putc(b); } }
+}
+
 fn dbg(msg: &str) {
     if !NET_DEBUG { return; }
     extern "C" { fn arch_serial_putc(c: u8); }

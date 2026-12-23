@@ -241,6 +241,18 @@ int main(void)
         CHECK(n == 15 ? "16 levels accepted" : "17 levels refused", (rc == 0) == (n == 15));
     }
 
+    /* a chain whose drops would have no effect is refused, not loaded in vain; forward chains filter, others may accept. */
+    run("nft flush ruleset 2>&1", out, sizeof out);
+    CHECK("input chain with policy drop refused",
+          run("printf 'table inet fw { chain in { type filter hook input priority 0; policy drop; tcp dport 22 accept; } }' | nft -f - 2>&1", out, sizeof out) != 0);
+    CHECK("output chain with a drop rule refused",
+          run("printf 'table inet fw { chain o { type filter hook output priority 0; tcp dport 25 drop; } }' | nft -f - 2>&1", out, sizeof out) != 0);
+    CHECK("nothing of them is listed", run("nft list ruleset 2>&1", got, sizeof got) == 0 && strstr(got, "table") == NULL);
+    CHECK("forward chain with policy drop accepted",
+          run("printf 'table inet fw { chain f { type filter hook forward priority 0; policy drop; tcp dport { 80-90, 443 } accept; } }' | nft -f - 2>&1", out, sizeof out) == 0);
+    CHECK("input chain that accepts accepted",
+          run("nft add chain inet fw in '{ type filter hook input priority 0; policy accept; }' && nft add rule inet fw in tcp dport 22 accept", out, sizeof out) == 0);
+
     /* an expression outside the supported subset is refused loudly. */
     run("nft flush ruleset 2>&1", out, sizeof out);
     run("nft add table inet t && nft add chain inet t c", out, sizeof out);

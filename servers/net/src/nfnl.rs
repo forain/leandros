@@ -20,6 +20,8 @@ use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Bound;
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use spin::Mutex;
 
 pub const NETLINK_NETFILTER: usize = 12;
@@ -201,6 +203,8 @@ struct Rule {
     jumps: Vec<Vec<u8>>,
     /// Sets its lookups name.
     sets: Vec<Vec<u8>>,
+    /// Has a verdict that drops.
+    drops: bool,
 }
 
 #[derive(Clone)]
@@ -220,16 +224,22 @@ struct Elems {
     /// Raw NFTA_SET_ELEM_LIST_ELEMENTS entries (bodies of each LIST_ELEM).
     list: BTreeMap<u64, Vec<u8>>,
     keys: BTreeMap<Vec<u8>, u64>,
-    /// Key values with the number of elements that have them.
-    vals: BTreeMap<Vec<u8>, u32>,
+    /// Key values with the number of elements that have them: (elements or
+    /// interval starts, interval ends).
+    vals: BTreeMap<Vec<u8>, (u32, u32)>,
     /// Lengths `vals` has or had, as bits: normally the set's key length only.
     /// A value longer than the registers never matches and has no bit.
     lens: u128,
     bytes: usize,
 }
 
-/// The key value a lookup compares with.
-fn elem_val(e: &[u8]) -> Option<Vec<u8>> { find(&attrs(e), 1).and_then(dval).map(|v| v.to_vec()) }
+/// The key value a lookup compares with, and whether it ends an interval
+/// (NFT_SET_ELEM_INTERVAL_END).
+fn elem_val(e: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let a = attrs(e);
+    let v = find(&a, 1).and_then(dval)?;
+    Some((v.to_vec(), find(&a, 3).and_then(be32).unwrap_or(0) & 1 != 0))
+}
 
 impl Elems {
     /// False when an element with the same identity is there.
@@ -238,9 +248,10 @@ impl Elems {
         if self.keys.contains_key(&k) { return false; }
         self.next += 1;
         self.keys.insert(k, self.next);
-        if let Some(v) = elem_val(e) {
+        if let Some((v, end)) = elem_val(e) {
             if v.len() <= 64 { self.lens |= 1 << v.len(); }
-            *self.vals.entry(v).or_insert(0) += 1;
+            let n = self.vals.entry(v).or_insert((0, 0));
+            if end { n.1 += 1; } else { n.0 += 1; }
         }
         self.bytes += OBJ_COST + e.len();
         self.list.insert(self.next, e.to_vec());
@@ -251,19 +262,27 @@ impl Elems {
         let Some(n) = self.keys.remove(&elem_key(e)) else { return false };
         let Some(old) = self.list.remove(&n) else { return false };
         self.bytes -= OBJ_COST + old.len();
-        if let Some(v) = elem_val(&old) {
-            let left = self.vals.get_mut(&v).map_or(0, |c| { *c -= 1; *c });
-            if left == 0 { self.vals.remove(&v); }
+        if let Some((v, end)) = elem_val(&old) {
+            let left = self.vals.get_mut(&v).map_or((0, 0), |n| { if end { n.1 -= 1; } else { n.0 -= 1; } *n });
+            if left == (0, 0) { self.vals.remove(&v); }
         }
         true
     }
-    /// Is some element's value what the registers hold from byte `o` on?
-    fn hit(&self, regs: &[u8; 64], o: usize) -> bool {
+    /// Is some element's value what the registers hold from byte `o` on? In an
+    /// `interval` set: is the greatest value up to it the start of an interval
+    /// (the end is the first value past it)?
+    fn hit(&self, regs: &[u8; 64], o: usize, interval: bool) -> bool {
         let mut left = self.lens;
         while left != 0 {
             let len = left.trailing_zeros() as usize;
             left &= left - 1;
-            if o + len <= 64 && self.vals.contains_key(&regs[o..o + len]) { return true; }
+            if o + len > 64 { continue; }
+            let key = &regs[o..o + len];
+            if interval {
+                // Values of one set have one length, so byte order is their order.
+                let below = self.vals.range::<[u8], _>((Bound::Unbounded, Bound::Included(key))).next_back();
+                if below.map_or(false, |(_, n)| n.0 > 0) { return true; }
+            } else if self.vals.contains_key(key) { return true; }
         }
         false
     }
@@ -276,6 +295,8 @@ struct Set {
     attrs: Vec<(u16, Vec<u8>)>,
     /// NFT_SET_ANONYMOUS: goes with the last rule that uses it.
     anon: bool,
+    /// NFT_SET_INTERVAL: the elements are the starts and ends of ranges.
+    interval: bool,
     elems: Elems,
 }
 
@@ -341,9 +362,9 @@ fn find_table<'a>(st: &'a mut NfState, family: u8, name: &[u8]) -> Option<&'a mu
 }
 
 /// What a rule's resolved expressions refer to: the chains its verdicts jump to
-/// and the sets its lookups name.
-fn refs(exprs: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    let (mut jumps, mut sets) = (Vec::new(), Vec::new());
+/// and the sets its lookups name; and whether a verdict drops.
+fn refs(exprs: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, bool) {
+    let (mut jumps, mut sets, mut drops) = (Vec::new(), Vec::new(), false);
     for (_, e) in attrs(exprs) {
         let ea = attrs(e);
         let Some(d) = find(&ea, 2) else { continue };
@@ -351,13 +372,15 @@ fn refs(exprs: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
             Some(b"immediate") => {
                 let Some(data) = find(&attrs(d), 2) else { continue };
                 let Some(vd) = find(&attrs(data), 2) else { continue };
-                if let Some(n) = find(&attrs(vd), 2) { jumps.push(cstr(n).to_vec()); }
+                let va = attrs(vd);
+                if let Some(n) = find(&va, 2) { jumps.push(cstr(n).to_vec()); }
+                drops |= find(&va, 1).and_then(be32) == Some(0);
             }
             Some(b"lookup") => if let Some(n) = find(&attrs(d), 1) { sets.push(cstr(n).to_vec()); },
             _ => {}
         }
     }
-    (jumps, sets)
+    (jumps, sets, drops)
 }
 
 // ---- expression resolution -----------------------------------------------
@@ -395,6 +418,7 @@ fn resolve_exprs(body: &[u8], t: &Table) -> Result<Vec<u8>, i32> {
 
 fn resolve_lookup(d: &[u8], t: &Table) -> Result<Vec<u8>, i32> {
     let da = attrs(d);
+    if find(&da, 3).is_some() { return Err(EOPNOTSUPP); } // DREG: maps and verdict maps are not evaluated
     let mut set_name: Option<Vec<u8>> = find(&da, 1).map(|s| cstr(s).to_vec());
     if let Some(id) = find(&da, 4).and_then(be32) {
         let s = t.sets.iter().find(|s| s.id == id && id != 0).ok_or(ENOENT)?;
@@ -615,7 +639,7 @@ fn run(real: &NfState, ns: u16, pid: u32, admin: bool, msgs: &[Hdr]) -> (Vec<Vec
     // A batch without END is committed when it ended with the data.
     let Some((begin, mut st)) = batch else { return (replies, None) };
     if !dirty { return (replies, None); }
-    match finish(&mut st, if ns == 0 { MAX_BYTES_INIT } else { MAX_BYTES_NS }) {
+    match finish(&mut st, ns) {
         Ok(()) => (replies, Some(st)),
         // As Linux: a refused commit is reported on the batch's first message.
         Err(e) => { replies.insert(0, nlerr(begin.whole, pid, e)); (replies, None) }
@@ -626,8 +650,9 @@ fn run(real: &NfState, ns: u16, pid: u32, admin: bool, msgs: &[Hdr]) -> (Vec<Vec
 /// anonymous sets go, the limits and the jump graph are checked, the names, base
 /// chains and DNAT ports are indexed for the datapath, the batch ids end and the
 /// generation moves on.
-fn finish(st: &mut NfState, max_bytes: usize) -> Result<(), i32> {
+fn finish(st: &mut NfState, ns: u16) -> Result<(), i32> {
     if st.tables.len() > MAX_TABLES { return Err(ENOSPC); }
+    let max_bytes = if ns == 0 { MAX_BYTES_INIT } else { MAX_BYTES_NS };
     let (mut chains, mut sets, mut rules, mut elems, mut bytes) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let opt = |o: &Option<Vec<u8>>| o.as_ref().map_or(0, |v| v.len());
     let mut jumps = 0u64;
@@ -658,7 +683,8 @@ fn finish(st: &mut NfState, max_bytes: usize) -> Result<(), i32> {
         let mut names = Names::default();
         for (i, c) in t.chains.iter().enumerate() { names.chains.insert(c.name.clone(), i as u32); }
         for (i, s) in t.sets.iter().enumerate() { names.sets.insert(s.name.clone(), i as u32); }
-        jumps = jumps.saturating_add(check_jumps(t, &names)?);
+        let g = check_jumps(t, &names)?;
+        jumps = jumps.saturating_add(g.expanded);
         if jumps > MAX_EXPANDED_JUMPS { return Err(EMLINK); }
         t.names = Arc::new(names);
         for (ci, c) in t.chains.iter_mut().enumerate() {
@@ -666,6 +692,10 @@ fn finish(st: &mut NfState, max_bytes: usize) -> Result<(), i32> {
                 let ha = attrs(h);
                 if let Some(hook) = find(&ha, 1).and_then(be32) {
                     let prio = find(&ha, 2).and_then(be32).unwrap_or(0) as i32;
+                    if (g.drops[ci] || c.policy == Some(0)) && !drop_works(t.family, hook) {
+                        log_refused(ns, hook);
+                        return Err(EOPNOTSUPP);
+                    }
                     st.base.push(Base { hook, prio, table: ti as u32, chain: ci as u32 });
                 }
             }
@@ -684,10 +714,32 @@ fn finish(st: &mut NfState, max_bytes: usize) -> Result<(), i32> {
     Ok(())
 }
 
+/// Would a drop in a base chain of `family` on `hook` take effect? Only the
+/// forward chains of the inet, ip and ip6 families decide over every packet they
+/// are for (outside the initial namespace nothing is forwarded). The others see
+/// some translated flows only, so a ruleset that drops there is refused instead
+/// of loaded without effect; one that accepts or translates is taken.
+fn drop_works(family: u8, hook: u32) -> bool { hook == H_FWD && matches!(family, 1 | 2 | 10) }
+
+/// Say on the console why a ruleset was refused; the first few times only.
+fn log_refused(ns: u16, hook: u32) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_update(Relaxed, Relaxed, |n| (n < 8).then_some(n + 1)).is_err() { return; }
+    let name = ["prerouting", "input", "forward", "output", "postrouting"].get(hook as usize).copied().unwrap_or("?");
+    crate::console_line(&alloc::format!("nftables: ruleset of network namespace {} refused: a chain on hook {} drops packets, which is only evaluated for forwarded ones", ns, name));
+}
+
+/// What `check_jumps` finds out about the chains of a table.
+struct Graph {
+    /// Jumps the base chains expand to.
+    expanded: u64,
+    /// By chain: a drop verdict is in it or in a chain it reaches.
+    drops: Vec<bool>,
+}
+
 /// The jump graph of a table: ELOOP when a chain reaches itself, EMLINK when a
-/// path from a base chain has more than `MAX_LEVELS` chains; else how many jumps
-/// the base chains expand to. No recursion: chains are taken in topological order.
-fn check_jumps(t: &Table, names: &Names) -> Result<u64, i32> {
+/// path from a base chain has more than `MAX_LEVELS` chains. No recursion: chains are taken in topological order.
+fn check_jumps(t: &Table, names: &Names) -> Result<Graph, i32> {
     let n = t.chains.len();
     let mut out: Vec<Vec<u32>> = alloc::vec![Vec::new(); n];
     let mut into = alloc::vec![0u32; n];
@@ -717,11 +769,13 @@ fn check_jumps(t: &Table, names: &Names) -> Result<u64, i32> {
     if deepest > MAX_LEVELS { return Err(EMLINK); }
     let mut expanded = alloc::vec![0u64; n];
     let mut total = 0u64;
+    let mut drops: Vec<bool> = t.chains.iter().map(|c| c.rules.iter().any(|r| r.drops)).collect();
     for &i in order.iter().rev() {
+        if out[i].iter().any(|&to| drops[to as usize]) { drops[i] = true; }
         expanded[i] = out[i].iter().fold(0u64, |s, &to| s.saturating_add(expanded[to as usize]).saturating_add(1));
         if t.chains[i].hook.is_some() { total = total.saturating_add(expanded[i]); }
     }
-    Ok(total)
+    Ok(Graph { expanded: total, drops })
 }
 
 
@@ -882,7 +936,7 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
             if let Some(i) = existing {
                 if h.flags & NLM_F_EXCL != 0 { return Err(EEXIST); }
                 let c = Arc::make_mut(&mut t.chains[i]);
-                if c.hook.is_some() { if let Some(p) = find(&a, 5).and_then(be32) { c.policy = Some(p); } }
+                if c.hook.is_some() { if let Some(p) = find(&a, 5).and_then(be32) { c.policy = Some(policy(p)?); } }
                 if id != 0 { c.id = id; }
                 return Ok(());
             }
@@ -891,7 +945,11 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
             let hook = find(&a, 4).map(|x| x.to_vec());
             let ctype = find(&a, 7).map(|x| cstr(x).to_vec());
             if hook.is_some() && ctype.is_none() { return Err(EINVAL); }
-            let policy = if hook.is_some() { Some(find(&a, 5).and_then(be32).unwrap_or(1)) } else { None };
+            if let Some(h) = &hook {
+                // Linux: a hook the chain type does not have.
+                if find(&attrs(h), 1).and_then(be32).ok_or(ENOENT)? > H_POST { return Err(EOPNOTSUPP); }
+            }
+            let policy = if hook.is_some() { Some(policy(find(&a, 5).and_then(be32).unwrap_or(1))?) } else { None };
             t.next_h += 1;
             t.chains.push(Arc::new(Chain {
                 name: name.to_vec(), handle: t.next_h, id, hook, ctype, policy,
@@ -923,7 +981,7 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
                 t.chains.iter().position(|c| c.name == n)
             }.ok_or(ENOENT)?;
             let exprs = resolve_exprs(find(&a, 4).unwrap_or(&[]), t)?;
-            let (jumps, sets) = refs(&exprs);
+            let (jumps, sets, drops) = refs(&exprs);
             let rid = find(&a, 9).and_then(be32).unwrap_or(0);
             let userdata = find(&a, 7).map(|u| u.to_vec());
             let mut pos = find(&a, 6).and_then(be64);
@@ -937,11 +995,11 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
                 let hd = hd_given.ok_or(EINVAL)?;
                 let c = Arc::make_mut(&mut t.chains[ci]);
                 let i = c.rules.iter().position(|r| r.handle == hd).ok_or(ENOENT)?;
-                c.rules[i] = Arc::new(Rule { handle: hd, id: rid, exprs, userdata, jumps, sets });
+                c.rules[i] = Arc::new(Rule { handle: hd, id: rid, exprs, userdata, jumps, sets, drops });
                 return Ok(());
             }
             t.next_h += 1;
-            let nr = Arc::new(Rule { handle: t.next_h, id: rid, exprs, userdata, jumps, sets });
+            let nr = Arc::new(Rule { handle: t.next_h, id: rid, exprs, userdata, jumps, sets, drops });
             let c = Arc::make_mut(&mut t.chains[ci]);
             let at = match pos {
                 Some(p) => {
@@ -998,8 +1056,8 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
             t.next_h += 1;
             let mut at: Vec<(u16, Vec<u8>)> = Vec::new();
             for (ty, p) in &a { if !matches!(*ty, 1 | 2 | 10 | 15) { at.push((*ty, p.to_vec())); } }
-            let anon = find(&a, 3).and_then(be32).unwrap_or(0) & 1 != 0;
-            t.sets.push(Arc::new(Set { name: nm, handle: t.next_h, id, attrs: at, anon, elems: Elems::default() }));
+            let sf = find(&a, 3).and_then(be32).unwrap_or(0);
+            t.sets.push(Arc::new(Set { name: nm, handle: t.next_h, id, attrs: at, anon: sf & 1 != 0, interval: sf & 4 != 0, elems: Elems::default() }));
             Ok(())
         }
         DELSET => {
@@ -1024,6 +1082,8 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
             let s = Arc::make_mut(&mut t.sets[si]);
             if msg == NEWSETELEM {
                 for e in elems {
+                    // KEY_END: ranges over several fields are not evaluated.
+                    if find(&attrs(e), 10).is_some() { return Err(EOPNOTSUPP); }
                     if !s.elems.insert(e) && h.flags & NLM_F_EXCL != 0 { return Err(EEXIST); }
                 }
             } else if list.is_none() {
@@ -1036,6 +1096,9 @@ fn apply_inner(st: &mut NfState, msg: u16, h: &Hdr) -> Result<(), i32> {
         _ => Err(EOPNOTSUPP),
     }
 }
+
+/// A base chain's policy: drop (0) or accept (1), nothing else.
+fn policy(p: u32) -> Result<u32, i32> { if p <= 1 { Ok(p) } else { Err(EINVAL) } }
 
 /// Identity of a set element for add/delete: KEY (1) + FLAGS (3: interval end) attributes.
 fn elem_key(e: &[u8]) -> Vec<u8> {
@@ -1216,7 +1279,7 @@ fn rule_inner(cx: &mut Cx, exprs: &[u8]) -> Option<Flow> {
             b"lookup" => {
                 let sn = find(&d, 1).map(cstr)?;
                 let set = cx.t.names.sets.get(sn).and_then(|&i| cx.t.sets.get(i as usize))?;
-                let hit = set.elems.hit(&regs, roff(g(2)?));
+                let hit = set.elems.hit(&regs, roff(g(2)?), set.interval);
                 if hit == (g(5).unwrap_or(0) & 1 != 0) { return None; }
             }
             b"immediate" => {

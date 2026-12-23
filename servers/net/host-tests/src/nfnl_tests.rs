@@ -40,10 +40,11 @@ fn nft(cmd: u16, flags: u16, body: &[Vec<u8>]) -> Vec<u8> { msg(10 << 8 | cmd, f
 
 fn table() -> Vec<u8> { nft(0, 0x400, &[st(1, "t")]) }
 fn chain(name: &str) -> Vec<u8> { nft(3, 0x400, &[st(1, "t"), st(3, name)]) }
-fn base(name: &str, hook: u32) -> Vec<u8> {
+fn base_policy(name: &str, hook: u32, policy: u32) -> Vec<u8> {
     let h = [n32(1, hook), n32(2, 0)].concat();
-    nft(3, 0x400, &[st(1, "t"), st(3, name), at(4 | NEST, &h), n32(5, 1), st(7, "filter")])
+    nft(3, 0x400, &[st(1, "t"), st(3, name), at(4 | NEST, &h), n32(5, policy), st(7, "filter")])
 }
+fn base(name: &str, hook: u32) -> Vec<u8> { base_policy(name, hook, 1) }
 fn expr(name: &str, data: &[Vec<u8>]) -> Vec<u8> { at(1 | NEST, &[st(1, name), at(2 | NEST, &data.concat())].concat()) }
 fn verdict(code: i32, to: Option<&str>) -> Vec<u8> {
     let mut v = n32(1, code as u32);
@@ -239,5 +240,45 @@ fn hooks_and_dnat_ports_follow_the_commit() {
     assert_eq!(eval(ns, H_PRE, &mut pkt(false, 8081)), (true, Nat::None));
     assert_eq!(batch(ns, &[flush("pre")]), 0);
     assert!(dnat_ports(ns).is_empty());
+    forget(ns);
+}
+
+/// A chain whose drops would have no effect is refused, whichever way they are
+/// reached; one that only accepts is taken (netavark's INPUT).
+#[test]
+fn a_drop_without_effect_is_refused() {
+    for ns in [0, 110] {
+        for hook in [0u32, 1, 3, 4] {
+            refused(ns, &[table(), base_policy("in", hook, 0)], EOPNOTSUPP);
+            assert_eq!(batch(ns, &[table(), base("in", hook), chain("a"), chain("b"), jump("in", "a"), jump("a", "b"),
+                                   rule("b", &[ct(), verdict(1, None)]), chain("unused"), rule("unused", &[verdict(0, None)])]), 0);
+            refused(ns, &[rule("in", &[ct(), verdict(0, None)])], EOPNOTSUPP);
+            refused(ns, &[rule("b", &[ct(), verdict(0, None)])], EOPNOTSUPP);
+            refused(ns, &[jump("b", "unused")], EOPNOTSUPP);
+            refused(ns, &[base_policy("in", hook, 0)], EOPNOTSUPP);
+            forget(ns);
+        }
+        assert_eq!(batch(ns, &[table(), base_policy("fwd", H_FWD, 0)]), 0);
+        for v6 in [false, true] { assert!(!eval(ns, H_FWD, &mut pkt(v6, 1)).0); }
+        refused(ns, &[base("odd", 5)], EOPNOTSUPP);
+        refused(ns, &[base_policy("odd", H_FWD, 2)], EINVAL);
+        forget(ns);
+    }
+}
+
+#[test]
+fn interval_sets_match_their_ranges() {
+    let ns = 111;
+    let edge = |p: u16, end: bool| at(1 | NEST, &[at(1 | NEST, &at(1, &p.to_be_bytes())), if end { n32(3, 1) } else { vec![] }].concat());
+    // 80-90, 91-99, 443: adjacent ranges share the value 91.
+    let list = [edge(80, false), edge(91, true), edge(91, false), edge(100, true), edge(443, false), edge(444, true)].concat();
+    let port = expr("payload", &[n32(1, 1), n32(2, 2), n32(3, 2), n32(4, 2)]);
+    let drop_in = rule("in", &[port.clone(), expr("lookup", &[st(1, "s"), n32(2, 1)]), verdict(0, None)]);
+    assert_eq!(batch(ns, &[table(), base("in", H_FWD), set("s", 4, 2), nft(12, 0x400, &[st(1, "t"), st(2, "s"), at(3 | NEST, &list)]), drop_in]), 0);
+    for (p, want) in [(79, true), (80, false), (85, false), (90, false), (91, false), (99, false), (100, true), (442, true), (443, false), (444, true), (65535, true)] {
+        for v6 in [false, true] { assert_eq!(eval(ns, H_FWD, &mut pkt(v6, p)).0, want, "{p}"); }
+    }
+    // A map lookup has nothing to evaluate it.
+    refused(ns, &[rule("in", &[port, expr("lookup", &[st(1, "s"), n32(2, 1), n32(3, 0)])])], EOPNOTSUPP);
     forget(ns);
 }
