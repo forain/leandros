@@ -274,12 +274,17 @@ fn note_gone(new: Vec<Gone>) {
     let mut old: Vec<Gone> = Vec::new();
     let len = GONE.lock().len();
     if len + new.len() > GONE_SWEEP.load(Ordering::Relaxed) && old.try_reserve_exact(len).is_ok() {
-        if let Some(used) = crate::ofd::mounts_used() {
+        let used = crate::ofd::MountsUsed::find();
+        // Without an answer, not again with every unmount from now on.
+        if used.is_none() { GONE_SWEEP.store(len + new.len() + GONE_MIN, Ordering::Relaxed); }
+        if let Some(used) = used {
             let mut g = GONE.lock();
-            let mut i = 0;
-            while i < g.len() && old.len() < old.capacity() {
-                if used.binary_search(&g[i].id).is_err() { old.push(g.swap_remove(i)); } else { i += 1; }
-            }
+            used.with(|open| {
+                let mut i = 0;
+                while i < g.len() && old.len() < old.capacity() {
+                    if !open(g[i].id) { old.push(g.swap_remove(i)); } else { i += 1; }
+                }
+            });
             GONE_SWEEP.store((2 * (g.len() + new.len())).max(GONE_MIN), Ordering::Relaxed);
         }
     }
