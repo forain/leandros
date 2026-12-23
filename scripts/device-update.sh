@@ -3,7 +3,7 @@
 #                  [--append ARGS] [--persist ARGS] [--sync-root]
 #
 # Deploy the kernel built in THIS tree to the laptop or the Pi, boot it once,
-# verify it, and promote it, all inside ONE lock3.sh hold (the wrong-promote
+# verify it, and promote it, all inside ONE device-lock.sh hold (the wrong-promote
 # rule: verify the trial id + uname and promote in the same hold).
 #
 #   laptop: remote.py deploy-kernel --reboot [--via-linux ...]  (needs LEANDROS_REMOTE; on the
@@ -28,7 +28,6 @@
 #           sync leaves the previous good kernel in place; run it again to finish the root.
 #           Not together with --trial-only, which must leave the device as it was.
 #   LEANDROS_REMOTE=qemu uses the qemu lock kind and no netwatch wait (QEMU test).
-#   LOCK3=PATH: the lock script; default orch/box/lock3.sh in LEANDROS_ARTIFACTS (~/code/leandros-artifacts).
 #   DEVUPDATE_NETWATCH_WAIT=S overrides the netwatch observation window (laptop).
 set -u
 usage() { echo "usage: $0 <laptop|pi> <expected-tag> [--via-linux USER@HOST] [--trial-only] [--append ARGS] [--persist ARGS] [--sync-root]" >&2; exit 2; }
@@ -51,7 +50,7 @@ case $DEV in laptop|pi) ;; *) usage;; esac
 [ -z "$TRIAL_ONLY" ] || [ -z "$SYNC_ROOT" ] || usage
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-LOCK=${LOCK3:-${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/orch/box/lock3.sh}
+LOCK=$REPO/scripts/device-lock.sh
 RM="python3 $REPO/scripts/remote.py"
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/device-update.XXXXXX")
 fail() { echo "DEVICE-UPDATE FAILED ($DEV): $*" >&2; echo "NOT promoted; the previous good kernel stays." >&2; exit 1; }

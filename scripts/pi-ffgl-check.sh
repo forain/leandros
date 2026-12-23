@@ -3,8 +3,8 @@
 #
 # Verify Firefox on the Pi 5 renders on the GPU (V3D): compositor is WebRender
 # (hardware, not software), WebGL 1/2 work on a V3D renderer, no GPU device
-# reset. Run with LEANDROS_REMOTE=pi LEANDROS_PI_HOST=<ip>. Holds lock3.sh pi
-# for the whole session (short). It logs in through greetd when no session
+# reset. Run with LEANDROS_REMOTE=pi LEANDROS_PI_HOST=<ip>. Holds the Pi
+# (device-lock.sh) for the whole session (short). It logs in through greetd when no session
 # runs (desktop-login.sh), installs a TEST-ONLY autoconfig (general.config.*)
 # that dumps Troubleshoot.snapshot().graphics to Firefox's stdout, launches
 # Firefox on a WebGL probe page and reads the result from /tmp/ffgl/ff.log.
@@ -13,7 +13,7 @@
 # Exit: 0 PASS, 1 FAIL.
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-LOCK=${LOCK3:-${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/orch/box/lock3.sh}
+LOCK=$REPO/scripts/device-lock.sh
 CREDS=${1:?usage: pi-ffgl-check.sh CREDENTIALS_FILE}
 if [ -z "${PIFFGL_LOCKED:-}" ]; then PIFFGL_LOCKED=1 exec bash "$LOCK" pi bash "$0" "$@"; fi
 RM="python3 $REPO/scripts/remote.py"

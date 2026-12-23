@@ -16,7 +16,7 @@
 #                                  [--kernel <kvm kernel-direct ELF>] [--initrd <initrd>]
 #         --serial-log: the file the permanent `cat /dev/ttyUSB0 >> file` logger writes
 #         (must be running; this script only reads it, filtered).
-# The whole soak holds `lock3.sh pi` (the lock is taken by re-executing this script
+# The whole soak holds `device-lock.sh pi` (the lock is taken by re-executing this script
 # under it). Never uses pi-card or pi-promote. The serial log is only ever read through
 #   grep -viE 'cmdline|command line|psk|wifi.key|passphrase|password'
 # Exit 0 = every run stayed up; 1 = a reset or a failed step (details on stdout).
@@ -24,7 +24,7 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
-LOCK=${LOCK3:-${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/orch/box/lock3.sh}
+LOCK=$HERE/device-lock.sh
 RUNS=3; CONTROL=0; HOST=${LEANDROS_PI_HOST:-}; SLOG=; KERNEL=; INITRD=; INNER=0
 IDLE_S=${SOAK_IDLE_S:-3600}; SSH_S=${SOAK_SSH_S:-1800}; SSH_EVERY=${SOAK_SSH_EVERY:-300}
 while [ $# -gt 0 ]; do case $1 in
