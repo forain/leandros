@@ -3789,8 +3789,9 @@ fn take_injected(id: u8) -> Option<alloc::vec::Vec<u8>> {
 }
 
 /// IP_MULTICAST_IF's stack for a datagram to `dst` (multicast or the
-/// limited broadcast) from description `ofd`, if one is set and exists.
-fn mcast_if_sid(ofd: u32, dst: IpAddress) -> Option<Sid> {
+/// limited broadcast) from description `ofd` of namespace `ns`, if one is set
+/// and still an interface of that namespace.
+fn mcast_if_sid(ns: u16, ofd: u32, dst: IpAddress) -> Option<Sid> {
     match dst {
         IpAddress::Ipv4(d) => if !d.is_multicast() && d.0 != [255; 4] { return None; },
         IpAddress::Ipv6(d) => if !d.is_multicast() { return None; },
@@ -3799,7 +3800,7 @@ fn mcast_if_sid(ofd: u32, dst: IpAddress) -> Option<Sid> {
     if ifx == 0 { return None; }
     let sid = ifx - 1;
     // lo takes IPv6 multicast only (the local copy of `inject_frame`).
-    ((sid != LO || matches!(dst, IpAddress::Ipv6(_))) && (sid as usize) < MAX_STACKS && stack_for(sid).is_some()).then_some(sid)
+    ((sid != LO || matches!(dst, IpAddress::Ipv6(_))) && iface::ns_sids(ns).contains(&sid) && stack_for(sid).is_some()).then_some(sid)
 }
 
 mod listen;
@@ -5563,6 +5564,8 @@ fn udp_migrate(pid: u32, fd: usize, handle: SocketHandle, from: Sid, to: Sid) ->
     let Some(tbl) = find_tbl(pid, &mut *tbls) else { return false };
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return false; }
     if udpany::of(tbl.socks[slot].ofd).is_some() { return false; }
+    // Only to an interface of the socket's own namespace.
+    if !iface::ns_sids(tbl.socks[slot].netns()).contains(&to) { return false; }
     let remote = match tbl.socks[slot].state {
         SockState::InetConnected { socket_handle, remote_endpoint, sid }
             if socket_handle == handle && sid == from => remote_endpoint,
@@ -5692,7 +5695,7 @@ fn udp_materialize(pid: u32, slot: usize, dest: Option<IpAddress>, scope: u32, s
     };
     // Multicast and limited broadcast leave through IP_MULTICAST_IF's
     // interface when one is set (Linux udp_sendmsg: oif = mc_index).
-    let sid = match dest.and_then(|d| mcast_if_sid(tbl.socks[slot].ofd, d)) {
+    let sid = match dest.and_then(|d| mcast_if_sid(tbl.socks[slot].netns(), tbl.socks[slot].ofd, d)) {
         Some(m) if local_addr.map_or(true, |a| a.is_unspecified()) => m,
         _ => sid,
     };
@@ -6490,7 +6493,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 }
             }
             // IP_MULTICAST_IF's interface for multicast and limited broadcast.
-            let mc_sid = if sock_type == SOCK_DGRAM as u8 { dest.and_then(|ep| mcast_if_sid(ofd, ep.addr)) } else { None };
+            let mc_sid = if sock_type == SOCK_DGRAM as u8 { dest.and_then(|ep| mcast_if_sid(sock_netns(pid, slot), ofd, ep.addr)) } else { None };
             // A wildcard UDP server answers from the stack the destination
             // routes through (its source address is that interface's).
             let mirrors = if sock_type == SOCK_DGRAM as u8 { udpany::of(ofd) } else { None };
@@ -8982,8 +8985,8 @@ fn ipv6_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optle
             let Some(ifindex) = sched::uaccess::read_user::<i32>(optval_ptr + 16) else { return err_reply(-14) };
             if is_tcp_entry(&e) { return err_reply(-71); }
             if !mcast::is_mcast(&group) { return err_reply(-22); }
-            let r = if optname == IPV6_JOIN_GROUP { mcast::join(e.ofd, group, [0; 4], ifindex) }
-                    else { mcast::leave(e.ofd, group, [0; 4], ifindex) };
+            let r = if optname == IPV6_JOIN_GROUP { mcast::join(e.netns(), e.ofd, group, [0; 4], ifindex) }
+                    else { mcast::leave(e.netns(), e.ofd, group, [0; 4], ifindex) };
             return match r { Ok(()) => ok_reply(), Err(x) => err_reply(x) };
         }
         _ => {}
@@ -9023,9 +9026,8 @@ fn ipv6_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optle
         IPV6_MULTICAST_IF => {
             if v == 0 { o.mc_if = 0; o.mc_addr = [0; 4]; }
             else {
-                let sid = v - 1;
-                if v < 0 || sid as usize >= iface::SHARD_BASE || stack_for(sid as Sid).is_none() { return err_reply(-19); }
-                o.mc_if = sid as u8 + 1;
+                let Some(sid) = iface::sid_in_ns(e.netns(), v) else { return err_reply(-19) }; // ENODEV
+                o.mc_if = sid + 1;
             }
         }
         IPV6_RECVPKTINFO => flag(&mut o, RECV6_PKTINFO),
@@ -9123,17 +9125,10 @@ fn ip_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optlen:
                 o.mc_if = 0;
                 o.mc_addr = [0; 4];
             } else {
-                let sid = if ifindex > 0 {
-                    let s = (ifindex - 1) as usize;
-                    if s >= iface::SHARD_BASE || stack_for(s as Sid).is_none() { return err_reply(-19); } // ENODEV
-                    s as Sid
-                } else {
-                    let a = IpAddress::Ipv4(smoltcp::wire::Ipv4Address(addr));
-                    match if is_loopback_addr(a) { Some(LO) } else { iface::holder_of(a) } {
-                        Some(s) => s,
-                        None => return err_reply(-99), // EADDRNOTAVAIL
-                    }
-                };
+                // EADDRNOTAVAIL for an index and an address alike (Linux).
+                let Some(sid) = (if ifindex != 0 { iface::sid_in_ns(e.netns(), ifindex) }
+                                 else { iface::sid_of_addr(e.netns(), IpAddress::Ipv4(smoltcp::wire::Ipv4Address(addr))) })
+                else { return err_reply(-99) };
                 o.mc_if = sid + 1;
                 o.mc_addr = addr;
             }
@@ -9149,9 +9144,9 @@ fn ip_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optlen:
             if is_tcp_entry(&e) { return err_reply(-71); } // EPROTO
             if group[0] & 0xf0 != 0xe0 { return err_reply(-22); }
             let r = if optname == IP_ADD_MEMBERSHIP {
-                mcast::join(e.ofd, mcast::m4(group), addr, ifindex)
+                mcast::join(e.netns(), e.ofd, mcast::m4(group), addr, ifindex)
             } else {
-                mcast::leave(e.ofd, mcast::m4(group), addr, ifindex)
+                mcast::leave(e.netns(), e.ofd, mcast::m4(group), addr, ifindex)
             };
             return match r { Ok(()) => ok_reply(), Err(x) => err_reply(x) };
         }
@@ -9169,7 +9164,7 @@ fn ip_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optlen:
                 IP_BLOCK_SOURCE => mcast::SrcOp::Block,
                 _ => mcast::SrcOp::Unblock,
             };
-            return match mcast::source(e.ofd, op, mcast::m4(group), addr, 0, mcast::m4(src)) { Ok(()) => ok_reply(), Err(x) => err_reply(x) };
+            return match mcast::source(e.netns(), e.ofd, op, mcast::m4(group), addr, 0, mcast::m4(src)) { Ok(()) => ok_reply(), Err(x) => err_reply(x) };
         }
         MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | MCAST_JOIN_SOURCE_GROUP | MCAST_LEAVE_SOURCE_GROUP
         | MCAST_BLOCK_SOURCE | MCAST_UNBLOCK_SOURCE => return mcast_group_req(&e, false, optname, optval_ptr, optlen),
@@ -9189,7 +9184,7 @@ fn ip_setsockopt(pid: u32, fd: usize, optname: usize, optval_ptr: usize, optlen:
                 let Some(a) = sched::uaccess::read_user::<[u8; 4]>(optval_ptr + 16 + 4 * i) else { return err_reply(-14) };
                 srcs.push(mcast::m4(a));
             }
-            return match mcast::msfilter_set(e.ofd, mcast::m4(group), addr, 0, fmode == 1, &srcs) {
+            return match mcast::msfilter_set(e.netns(), e.ofd, mcast::m4(group), addr, 0, fmode == 1, &srcs) {
                 Ok(()) => ok_reply(), Err(x) => err_reply(x) };
         }
         _ => return ok_reply(),
@@ -9213,7 +9208,7 @@ fn mcast_msfilter_set(e: &SockEntry, v6: bool, optval_ptr: usize, optlen: usize)
     for i in 0..n as usize {
         match mcast_read_sa(optval_ptr + 144 + 128 * i, v6) { Ok(a) => srcs.push(a), Err(x) => return err_reply(x) }
     }
-    match mcast::msfilter_set(e.ofd, group, [0; 4], ifindex, fmode == 1, &srcs) { Ok(()) => ok_reply(), Err(x) => err_reply(x) }
+    match mcast::msfilter_set(e.netns(), e.ofd, group, [0; 4], ifindex, fmode == 1, &srcs) { Ok(()) => ok_reply(), Err(x) => err_reply(x) }
 }
 
 /// A sockaddr_in / sockaddr_in6 at `ptr` as a 16-byte group key.
@@ -9233,7 +9228,7 @@ fn mcast_msfilter_get(e: &SockEntry, v6: bool, optval_ptr: usize, optlen_ptr: us
     let Some(ifindex) = sched::uaccess::read_user::<i32>(optval_ptr) else { return err_reply(-14) };
     let group = match mcast_read_sa(optval_ptr + 8, v6) { Ok(g) => g, Err(x) => return err_reply(x) };
     let Some(room) = sched::uaccess::read_user::<u32>(optval_ptr + 140) else { return err_reply(-14) };
-    let (inc, srcs) = match mcast::msfilter_get(e.ofd, group, [0; 4], ifindex) { Ok(r) => r, Err(x) => return err_reply(x) };
+    let (inc, srcs) = match mcast::msfilter_get(e.netns(), e.ofd, group, [0; 4], ifindex) { Ok(r) => r, Err(x) => return err_reply(x) };
     let n = srcs.len().min(room as usize).min((cap as usize - 144) / 128);
     let mut b = alloc::vec![0u8; 144 + 128 * n];
     b[..4].copy_from_slice(&ifindex.to_ne_bytes());
@@ -9269,12 +9264,12 @@ fn mcast_group_req(e: &SockEntry, v6: bool, optname: usize, optval_ptr: usize, o
     if is_tcp_entry(e) { return err_reply(-71); }
     if !mcast::is_mcast(&group) { return err_reply(-22); }
     let r = match optname {
-        MCAST_JOIN_GROUP => mcast::join(e.ofd, group, [0; 4], ifindex),
-        MCAST_LEAVE_GROUP => mcast::leave(e.ofd, group, [0; 4], ifindex),
-        MCAST_JOIN_SOURCE_GROUP => mcast::source(e.ofd, mcast::SrcOp::Add, group, [0; 4], ifindex, src),
-        MCAST_LEAVE_SOURCE_GROUP => mcast::source(e.ofd, mcast::SrcOp::Drop, group, [0; 4], ifindex, src),
-        MCAST_BLOCK_SOURCE => mcast::source(e.ofd, mcast::SrcOp::Block, group, [0; 4], ifindex, src),
-        _ => mcast::source(e.ofd, mcast::SrcOp::Unblock, group, [0; 4], ifindex, src),
+        MCAST_JOIN_GROUP => mcast::join(e.netns(), e.ofd, group, [0; 4], ifindex),
+        MCAST_LEAVE_GROUP => mcast::leave(e.netns(), e.ofd, group, [0; 4], ifindex),
+        MCAST_JOIN_SOURCE_GROUP => mcast::source(e.netns(), e.ofd, mcast::SrcOp::Add, group, [0; 4], ifindex, src),
+        MCAST_LEAVE_SOURCE_GROUP => mcast::source(e.netns(), e.ofd, mcast::SrcOp::Drop, group, [0; 4], ifindex, src),
+        MCAST_BLOCK_SOURCE => mcast::source(e.netns(), e.ofd, mcast::SrcOp::Block, group, [0; 4], ifindex, src),
+        _ => mcast::source(e.netns(), e.ofd, mcast::SrcOp::Unblock, group, [0; 4], ifindex, src),
     };
     match r { Ok(()) => ok_reply(), Err(x) => err_reply(x) }
 }
@@ -9470,7 +9465,7 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                     IPV6_UNICAST_HOPS => Some(if o.ttl == 0 && !o.hops0 { 64 } else { o.ttl as u32 }),
                     IPV6_MULTICAST_HOPS => Some(o.mc_ttl as u32),
                     IPV6_MULTICAST_LOOP => Some((!o.mc_noloop) as u32),
-                    IPV6_MULTICAST_IF => Some(if o.mc_if == 0 { 0 } else { o.mc_if as u32 }),
+                    IPV6_MULTICAST_IF => Some(if o.mc_if == 0 { 0 } else { vif::index_of(o.mc_if - 1).unwrap_or(o.mc_if as u32) }),
                     IPV6_MULTICAST_ALL => Some(mcast::all(e.ofd) as u32),
                     IPV6_TCLASS => Some(o.tos as u32),
                     IPV6_RECVPKTINFO => Some((o.recv6 & RECV6_PKTINFO != 0) as u32),
@@ -9544,7 +9539,7 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             let Some(group) = sched::uaccess::read_user::<[u8; 4]>(optval_ptr) else { return err_reply(-14) };
             let Some(addr) = sched::uaccess::read_user::<[u8; 4]>(optval_ptr + 4) else { return err_reply(-14) };
             let Some(room) = sched::uaccess::read_user::<u32>(optval_ptr + 12) else { return err_reply(-14) };
-            let (inc, srcs) = match mcast::msfilter_get(e.ofd, mcast::m4(group), addr, 0) {
+            let (inc, srcs) = match mcast::msfilter_get(e.netns(), e.ofd, mcast::m4(group), addr, 0) {
                 Ok(r) => r, Err(x) => return err_reply(x) };
             let n = (srcs.len()).min(room as usize).min((cap as usize - 16) / 4);
             let mut b = alloc::vec![0u8; 16 + 4 * n];
