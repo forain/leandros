@@ -2,7 +2,7 @@
 //! listen(), before the accept and after it, whoever accepts; an accepted
 //! socket sees who connected; a socket without a peer reports pid 0 and ids
 //! -1. Data sent before SO_PASSCRED was set reports nobody, unless it was sent
-//! before the accept. And getsockopt() writes no more than `*optlen` bytes, says how many,
+//! before the accept, and a message read in parts names its sender in each. And getsockopt() writes no more than `*optlen` bytes, says how many,
 //! and refuses a negative length. As root the listener runs as uid 1000.
 
 use super::*;
@@ -131,6 +131,46 @@ unsafe fn late(ty: usize) -> bool {
     ok
 }
 
+/// Messages read in parts: every part names the sender, and a descriptor comes with the first part only.
+unsafe fn parts(with_fd: bool) -> bool {
+    let mut p = [0i32; 2];
+    let on = 1i32;
+    if raw_socketpair(AF_UNIX, SOCK_STREAM, 0, p.as_mut_ptr()) != 0 { return false; }
+    let mut ok = syscall6(SYS_SETSOCKOPT, p[1] as usize, SOL, 16, &on as *const i32 as usize, 4, 0) == 0;
+    let mut data = *b"0123456789";
+    if with_fd {
+        // One SCM_RIGHTS message with one descriptor: length 20, level 1, type 1.
+        let mut c = [20u64, 1 | 1 << 32, p[0] as u32 as u64];
+        let mut iv = [iovec { iov_base: data.as_mut_ptr(), iov_len: 10 }];
+        let h = msghdr { msg_name: core::ptr::null_mut(), msg_namelen: 0, msg_iov: iv.as_mut_ptr(), msg_iovlen: 1,
+                         msg_control: c.as_mut_ptr() as *mut _, msg_controllen: 24, msg_flags: 0 };
+        ok &= raw_sendmsg(p[0], &h, 0) == 10;
+    } else {
+        ok &= write(p[0], data.as_ptr(), 10) == 10;
+    }
+    ok &= write(p[0], data.as_ptr(), 10) == 10;
+    for (i, len) in [5usize, 5, 10].into_iter().enumerate() {
+        let mut c = [0u8; 64];
+        let mut iv = [iovec { iov_base: data.as_mut_ptr(), iov_len: len }];
+        let mut h = msghdr { msg_name: core::ptr::null_mut(), msg_namelen: 0, msg_iov: iv.as_mut_ptr(), msg_iovlen: 1,
+                             msg_control: c.as_mut_ptr() as *mut _, msg_controllen: 64, msg_flags: 0 };
+        ok &= syscall3(SYS_RECVMSG, p[1] as usize, &mut h as *mut _ as usize, MSG_DONTWAIT as usize) == len as isize;
+        let w = |o: usize| u32::from_ne_bytes([c[o], c[o + 1], c[o + 2], c[o + 3]]);
+        let (mut named, mut fds, mut o) = (false, 0, 0usize);
+        let have = (h.msg_controllen as usize).min(64);
+        while o + 16 <= have {
+            let l = w(o) as usize;
+            if l < 16 || o + l > have { break; }
+            if w(o + 12) == 2 && l >= 28 { named = [w(o + 16), w(o + 20), w(o + 24)] == [getpid() as u32, geteuid(), getegid()]; }
+            if w(o + 12) == 1 { for k in 0..(l - 16) / 4 { fds += 1; close(w(o + 16 + 4 * k) as i32); } }
+            o += (l + 7) & !7;
+        }
+        ok &= named && fds == (with_fd && i == 0) as usize;
+    }
+    close(p[0]); close(p[1]);
+    ok
+}
+
 unsafe fn lengths() -> bool {
     let mut p = [0i32; 2];
     if syscall4(SYS_SOCKETPAIR, 1, 1, 0, p.as_mut_ptr() as usize) != 0 { return false; }
@@ -168,6 +208,7 @@ pub unsafe fn run() -> i32 {
     check(b"peer of a connector is who listens, stream\0", listener(1));
     check(b"peer of a connector is who listens, seqpacket\0", listener(5));
     check(b"credentials of data sent before they were asked for\0", late(1) && late(5));
+    check(b"a message read in parts keeps its credentials\0", parts(false) && parts(true));
     check(b"no peer: pid 0, ids -1\0", no_peer());
     check(b"getsockopt lengths\0", lengths());
     fails

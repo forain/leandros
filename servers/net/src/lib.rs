@@ -7585,7 +7585,14 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
             out.fds = Some(clones);
         }
     } else {
-        let fds = take_first_fds(c.rx_fdq(is_a));
+        let end = rstart + out.nread as u64;
+        let q = c.rx_fdq(is_a);
+        let fds = if q[0].cred.is_some() && end < q[0].end_byte {
+            // The rest of the message keeps its credentials; the descriptors go with this read.
+            q[0].seq_byte = end;
+            q[0].fds.unqueued();
+            ::core::mem::take(&mut q[0].fds).into_vec()
+        } else { take_first_fds(q) };
         if want_fds { out.fds = Some(fds); } else { out.discard.extend(fds); }
     }
     out
