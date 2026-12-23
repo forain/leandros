@@ -428,10 +428,13 @@ pub(crate) const YL_MAX_RUN_NS: u64 = 1_000_000;
 pub(crate) fn account(idx: usize, run_ns: u64, sys: u64, nr: u32, acc: u64, t0: u64) {
     let s = &SCHED[idx];
     let c = s.cpu_ns.load(Ordering::Relaxed) + run_ns;
-    s.cpu_ns.store(c, Ordering::Relaxed);
-    // After cpu_ns: a reader that saw the old run_t0 and the new cpu_ns sees
-    // run_t0 change on its re-read and retries (`running_elapsed`).
-    s.run.run_t0.store(0, Ordering::Release);
+    // run_t0 first, and cpu_ns with Release: a reader (`cpu_ns_live`) that had
+    // the old run_t0 and sees the new cpu_ns finds run_t0 changed when it reads
+    // it again, and retries. The other way round it would count this stretch
+    // twice. In between it misses the stretch, and `hw` keeps the clock from
+    // going back.
+    s.run.run_t0.store(0, Ordering::Relaxed);
+    s.cpu_ns.store(c, Ordering::Release);
     s.sys_ns.store((s.sys_ns.load(Ordering::Relaxed) + sys).min(c), Ordering::Relaxed);
     s.sc_nr.store(nr, Ordering::Relaxed);
     s.sc_ns.store(acc, Ordering::Relaxed);

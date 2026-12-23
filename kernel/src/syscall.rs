@@ -4989,8 +4989,7 @@ fn cpu_clock(clkid: i32, gettime: bool) -> Option<CpuClock> {
     let ns = if thread {
         sched::thread_clock(id, group, user)?
     } else {
-        let (cpu, sys) = sched::process_clock(id)?;
-        if user { cpu.saturating_sub(sys) } else { cpu }
+        sched::process_clock(id, user)?
     };
     let kind = match (thread, user) {
         (false, false) => tty_server::CK_PROF,
