@@ -1839,6 +1839,12 @@ pub fn suid_at(mountpoint: &[u8]) -> bool {
     ALIASES.lock().iter().any(|a| a.mountpoint == mountpoint && a.suid)
 }
 
+/// Do set-ID bits count on the mount `id` of this namespace? Not on one that is gone.
+pub fn honours_suid(id: u32) -> bool {
+    if let Some(a) = ALIASES.lock().iter().find(|a| a.gen == id) { return a.suid && a.flags & super::MNT_NOSUID == 0; }
+    SELF_BINDS.lock().iter().find(|m| m.2 == id).map_or(false, |m| m.1 & super::MNT_NOSUID == 0)
+}
+
 /// The mount point of the alias whose mount point is exactly `path`.
 pub fn is_mountpoint(path: &[u8]) -> bool {
     if ACTIVE.load(Ordering::Acquire) == 0 { return SELF_BINDS.lock().iter().any(|m| m.0.as_slice() == path); }

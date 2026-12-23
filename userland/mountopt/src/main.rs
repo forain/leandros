@@ -14,6 +14,9 @@ extern "C" {
     fn umount2(dst: *const c_char, flags: c_int) -> c_int;
     fn mknod(p: *const c_char, mode: c_uint, dev: u64) -> c_int;
     fn geteuid() -> c_uint;
+    fn setgroups(n: usize, list: *const c_uint) -> c_int;
+    fn setgid(id: c_uint) -> c_int;
+    fn setuid(id: c_uint) -> c_int;
     fn fork() -> c_int;
     fn unshare(flags: c_int) -> c_int;
     fn chroot(p: *const c_char) -> c_int;
@@ -321,6 +324,44 @@ fn nodev_of_which(t: &mut T) {
     }
 }
 
+/// Set-ID bits count by the mount the program is on, whatever name leads there.
+fn set_id(t: &mut T) {
+    let (a, b, c) = (d("a"), d("b"), d("c"));
+    let r = [&a, &c].map(|x| mnt(&["-t", "tmpfs", "none", x]).0);
+    let s = format!("{a}/s");
+    put_prog(&s);
+    let _ = fs::set_permissions(&s, fs::Permissions::from_mode(0o4755));
+    // As another user: does the program run with user id 0?
+    let root = |p: &str| -> Option<bool> {
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            if unsafe { setgroups(0, std::ptr::null()) != 0 || setgid(1000) != 0 || setuid(1000) != 0 } { exit(9); }
+            use std::os::unix::process::CommandExt;
+            let _ = Command::new(p).arg("euid").exec();
+            exit(8);
+        }
+        let mut st = -1;
+        if pid < 0 || unsafe { waitpid(pid, &mut st, 0) } != pid { return None; }
+        match st >> 8 { 0 => Some(true), 1 => Some(false), _ => None }
+    };
+    for (to, name) in [(format!("{b}/s"), "file"), (b.clone(), "dir")] { let _ = std::os::unix::fs::symlink(to, format!("{c}/{name}")); }
+    let by = [format!("{b}/s"), format!("{c}/file"), format!("{c}/dir/s"), format!("/proc/self/root{c}/dir/s")];
+    let plain = root(&s);
+    if plain.is_none() { println!("mo_setid: SKIP (no other user)"); um(&c); um(&a); return; }
+    let m = mnt(&["-o", "bind,nosuid", &a, &b]);
+    let e = by.each_ref().map(|p| root(p));
+    t.check("mo_setid_nosuid", r == [0, 0] && m.0 == 0 && e == [Some(false); 4], (r, &m, e));
+    um(&b);
+    // LeandrOS has every bind mount without them; Linux only one with nosuid. By every name the same.
+    let m = mnt(&["-o", "bind", &a, &b]);
+    let e = by.each_ref().map(|p| root(p));
+    t.check("mo_setid_bind", m.0 == 0 && e[0].is_some() && e.iter().all(|x| *x == e[0]), (&m, e));
+    t.check("mo_setid_source", root(&s) == plain, (plain, root(&s)));
+    um(&b);
+    um(&c);
+    um(&a);
+}
+
 /// The flags of a bind mount are in force whatever name leads to it, also /proc/<pid>/cwd and root.
 fn proc_dirs(t: &mut T) {
     let (a, b) = (d("a"), d("b"));
@@ -625,7 +666,11 @@ fn helper(t: &mut T) {
 }
 
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("child") { exit(42); }
+    match std::env::args().nth(1).as_deref() {
+        Some("child") => exit(42),
+        Some("euid") => exit((unsafe { geteuid() } != 0) as i32),
+        _ => {}
+    }
     if unsafe { geteuid() } != 0 { println!("mountopt: SKIP (not root)"); return; }
     um_all();
     let _ = fs::remove_dir_all(BASE);
@@ -636,6 +681,7 @@ fn main() {
     nested(&mut t);
     noexec_per_mount(&mut t);
     per_mount_more(&mut t);
+    set_id(&mut t);
     nodev_of_which(&mut t);
     proc_dirs(&mut t);
     proc_flags(&mut t);

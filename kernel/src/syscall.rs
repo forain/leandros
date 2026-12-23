@@ -6978,6 +6978,13 @@ fn held_on_noexec(p: &ExecProbe, kp: &KPath) -> bool {
         _ => vfs::path_on_noexec_mount(&h),
     })
 }
+/// Do set-ID bits not count on the mount the held file was opened on? None recorded: its file system decides.
+fn held_mnt_nosuid(p: &ExecProbe) -> bool {
+    let Some((n, m)) = vfs::fd_mnt(p.key, p.fd) else { return false };
+    if n == u16::MAX && vfs::alias::is_gen(m) { return !vfs::alias::honours_suid(m); }
+    let live = if n == u16::MAX { None } else if n != sched::current_mntns() { return true } else { vfs::mnt::flags_opt(n, m) };
+    live.or_else(|| vfs::fd_mnt_flags(p.key, p.fd)).map_or(true, |f| f & vfs::mnt::MNT_NOSUID != 0)
+}
 /// MS_NOEXEC of the mount `kp` lies in: a bind mount or a further mount of a volume has its own answer.
 fn kpath_noexec(kp: &KPath) -> bool {
     match kp.mnt0 { Some((_, fl)) => fl & vfs::mnt::MNT_NOEXEC != 0, None => vfs::path_on_noexec_mount(kp.bytes()) }
@@ -7556,7 +7563,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
             if p.honoured { let r = held_inode_perm(p, pid); if r != 0 { return r; } }
             // MS_NOSUID of the mount the held file is on: the path check in exec_setid reads `kpath` as written,
             // so a symlink (file or directory component) into a nosuid mount escaped it.
-            let nosuid = held_host_path(p).map_or(true, |h| vfs::path_on_nosuid_mount(&h));
+            let nosuid = held_mnt_nosuid(p) || held_host_path(p).map_or(true, |h| vfs::path_on_nosuid_mount(&h));
             if nosuid || !held_is_path(p, &kpath, pid) { setid_uid0 = None; setid_gid0 = None; }
         }
     }
