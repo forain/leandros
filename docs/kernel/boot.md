@@ -173,16 +173,6 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `mm.fawin=`, `mm.faalign=`, `mm.faadapt=` | `16`, forward, `0` | fault-around window in pages, window alignment, adaptive growth | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
-| `mm.forkskip=` | `1` | `0`: fork also shares the clean pages of private file mappings | [memory](memory.md#copy-on-write-fork) |
-| `mm.reserve=A-B` | none | keeps physical ranges out of the allocator | [memory](memory.md) |
-| `mm.failinj=`, `kmem.failinj=`, `tasktab.failgrow=` | off | allocation-failure injection (tests) | [memory](memory.md) |
-| `epoll.ready=`, `epoll.kids=`, `poll.ready=` | `1` | `0` returns to re-probing every descriptor after a wake | [event-loop](event-loop.md) |
-| `idle=`, `cpuidle.off=`, `cpuidle.max=`, `intel_idle.max_cstate=`, `idle.max_latency_us=` | `hlt` | x86-64 idle states | [scheduler](scheduler.md#idle-states) |
-| `stealtime=` | `1` | `0` ignores the hypervisor's steal-time record | [scheduler](scheduler.md) |
-| `thermal.crit_action=` | `poweroff` | `log`: only log a critical temperature | [drivers](../hardware/drivers.md) |
-| `hb=`, `hb.secs=` | on for the Pi 5, `300` | periodic heartbeat line on the console | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
-| `nvme.lat=1` | off | latency histograms in `/proc/nvme` | [drivers](../hardware/drivers.md) |
-| `i2c.dev_write=1`, `i2c.stub=1` | off | root may write through `/dev/i2c-N`; fake SMBus host | [i2c](i2c.md) |
 | `kstack.trace=` | `0` | `1` records the deepest kernel stacks per syscall in `/proc/kstackstat` | [invariants](invariants.md) |
 | `usb-storage.fua=` | `1` | `0` never sends SCSI FUA writes | [drivers](../hardware/drivers.md) |
 | `net.syndiag=` | `0` | `1` traces SYN handling (diagnostic) | [networking](../servers/networking.md) |
@@ -202,6 +192,16 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `nvme.queues=N`, `nvme.spin=NS` | auto, `0` | I/O queue pairs; microseconds an MSI-X waiter spins before parking (`0` parks at once) | [drivers](../hardware/drivers.md) |
 | `wdt.user=`, `tryboot.arm=SECS` | on, off | `/dev/watchdog`; arm a kexec trial deadline | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
 | `wdt.fch=SECS`, `trial.deadline=MIN` | off | AMD FCH hardware watchdog (a deadline trial turns it on at the default heartbeat) | [pc](../hardware/pc.md) |
+| `mm.forkskip=` | `1` | `0`: fork also shares the clean pages of private file mappings | [memory](memory.md#copy-on-write-fork) |
+| `mm.reserve=A-B` | none | keeps physical ranges out of the allocator | [memory](memory.md) |
+| `mm.failinj=`, `kmem.failinj=`, `tasktab.failgrow=` | off | allocation-failure injection (tests) | [memory](memory.md) |
+| `epoll.ready=`, `epoll.kids=`, `poll.ready=` | `1` | `0` returns to re-probing every descriptor after a wake | [event-loop](event-loop.md) |
+| `idle=`, `cpuidle.off=`, `cpuidle.max=`, `intel_idle.max_cstate=`, `idle.max_latency_us=` | `hlt` | x86-64 idle states | [scheduler](scheduler.md#idle-states) |
+| `stealtime=` | `1` | `0` ignores the hypervisor's steal-time record | [scheduler](scheduler.md) |
+| `thermal.crit_action=` | `poweroff` | `log`: only log a critical temperature | [drivers](../hardware/drivers.md) |
+| `hb=`, `hb.secs=` | on for the Pi 5, `300` | periodic heartbeat line on the console | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
+| `nvme.lat=1` | off | latency histograms in `/proc/nvme` | [drivers](../hardware/drivers.md) |
+| `i2c.dev_write=1`, `i2c.stub=1` | off | root may write through `/dev/i2c-N`; fake SMBus host | [i2c](i2c.md) |
 | `ena.keepalive=` | on | `0` ignores ENA keep-alive loss | [aws-ec2](../hardware/aws-ec2.md) |
 | `amdgpu.fake=1`, `drm.testfmts=1`, `mt7921.sim=1` | off | test backends | [drivers](../hardware/drivers.md) |
 

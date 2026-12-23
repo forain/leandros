@@ -157,6 +157,7 @@ The counter is read in user mode (`lfence; rdtsc` on x86_64, `isb; mrs cntvct_el
 ## Limitations and open work
 
 - **Live migration / host TSC rescale** of a KVM guest is not followed: the TSCs are aligned once per CPU at start-up from the pvclock records, not re-read afterwards. S3 resume re-runs the AP bring-up path.
+
 - No NTP discipline (`adjtimex`/`clock_adjtime` are not implemented); the wall clock is the RTC at boot plus the counter.
 - Wake latency is bounded by one-shot timer granularity plus `RUN_QUEUE` contention: tens of microseconds on KVM, coarser under TCG; a `[WDOG]`-class IRQ-masked stall still shows up as multi-millisecond lateness.
 
