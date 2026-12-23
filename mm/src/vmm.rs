@@ -4313,7 +4313,8 @@ impl AddressSpace {
 
     /// A debugger's store into one page: also where the user may read but not write, if the mapping is private. The page then
     /// becomes the process's own copy and keeps its protection (Linux `FOLL_FORCE`). A shared mapping is written only where
-    /// the user may write it, a device never.
+    /// the user may write it, a device never. A read-only shared mapping of a file opened for reading is kept as a private one;
+    /// [`MAP_NOMAYWRITE`] tells.
     pub fn debug_store(&mut self, va: usize, src: &[u8]) -> DebugStore {
         let root = self.page_table_root;
         let page_va = va & !(PAGE_SIZE - 1);
@@ -4326,7 +4327,7 @@ impl AddressSpace {
             if !present || mkwrite { return DebugStore::Fault(self.plan_user_page_fault(va, true)); }
             return if self.write_user_buf(va, src) { DebugStore::Done } else { DebugStore::Refused };
         }
-        let private = r.map_flags & MAP_SHARED == 0 && r.shm.is_none() && (r.vmo == 0 || r.tracks_cow_vmo());
+        let private = r.map_flags & (MAP_SHARED | MAP_NOMAYWRITE) == 0 && r.shm.is_none() && (r.vmo == 0 || r.tracks_cow_vmo());
         if !private || r.prot & PROT_WRITE != 0 || !r.try_make_lazy() { return DebugStore::Refused; }
         let idx = (page_va - r.start) / PAGE_SIZE;
         let phys = r.lazy_pages.get(idx).copied().unwrap_or(0);

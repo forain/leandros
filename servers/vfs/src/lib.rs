@@ -1276,6 +1276,15 @@ pub fn exe_unpin(port: u32, id: u64) {
 static EXE_PINS: spin::Mutex<[Option<(u32, ExeRef)>; 16]> =
     spin::Mutex::new([const { None }; 16]);
 
+/// Is the open file `k`, which the caller holds, one without a name from the start: a memfd or an exported dma-buf?
+pub fn is_memfd(k: &VnodeKind) -> bool {
+    match *k {
+        VnodeKind::MountedFile { port, file_id } => fscore::fast::memfd_name(port, file_id as u64).is_some(),
+        VnodeKind::TmpFile { idx, .. } => TMP_VMOS.lock().get(idx).and_then(|v| v.as_ref()).map_or(false, |v| v.is_memfd),
+        _ => false,
+    }
+}
+
 /// Is `fd` of `pid` a memfd? Nothing is pinned, so the answer does not depend on free memory or a free slot.
 pub fn fd_is_memfd(pid: u32, fd: usize) -> bool {
     if let Some(VnodeKind::MountedFile { port, file_id }) = vfs_get_node_kind(pid, fd) {
@@ -9524,8 +9533,6 @@ fn is_tmp_path(path: &[u8]) -> bool {
     tmpfs_root_of(path).is_some() && !(TMP_NESTED_MOUNTS.load(atomic::Ordering::Relaxed) != 0 && mounted_inside_tmpfs(path))
 }
 
-/// Is the backing path `path` in the tmpfs pool of the VFS itself (`tmpfs.memfs=0`)?
-pub fn in_old_tmpfs(path: &[u8]) -> bool { is_tmp_path(path) }
 /// Is the backing path `path` a directory that the VFS serves itself, whatever the file systems have there? Nobody can rename it.
 pub fn own_dir(path: &[u8]) -> bool {
     RAMFS_DIRS.contains(&path) || [&b"/proc"[..], b"/sys", b"/dev"].iter().any(|r| alias::under(path, r))
@@ -9726,6 +9733,31 @@ fn tmp_parent(path: &[u8]) -> Option<&[u8]> {
 fn tmp_find(tmp: &TmpPool, path: &[u8]) -> Option<usize> {
     tmp.find(path)
 }
+
+/// Tell a watched call (`sched::landlock`) what the walk to `path`, which has no links, finds in the pool, as the file systems do
+/// it (`fscore::serve::Host::walked`): each root is a volume of its own. `acts`: the call goes on to open or change it, under the
+/// same lock. False: it may not. A name that is not there is not told.
+fn tmp_walked(tmp: &TmpPool, path: &[u8], acts: bool) -> bool {
+    if !sched::landlock::watched() { return true; }
+    let Some(root) = tmpfs_root_of(path) else { return true };
+    // No server has these numbers.
+    let port = u32::MAX - 16 - TMPFS_ROOTS.iter().position(|&r| r == root).unwrap_or(TMPFS_ROOTS.len()) as u32;
+    let mut chain: Vec<u64> = Vec::new();
+    if chain.try_reserve_exact(1 + path[root.len()..].iter().filter(|&&b| b == b'/').count()).is_err() {
+        sched::landlock::refuse();
+        return false;
+    }
+    // (No file has this number.)
+    chain.push(0);
+    let ends = (root.len() + 1..=path.len()).filter(|&i| i == path.len() || path[i] == b'/');
+    for end in ends {
+        let Some(i) = tmp_find(tmp, &path[..end]) else { return true };
+        chain.push(tmp[tmp_owner(tmp, i)].ino as u64);
+    }
+    sched::landlock::walked(port, &chain, acts)
+}
+/// [`tmp_walked`] for a call that makes or removes the name `path`: what it works on is the directory.
+fn tmp_walked_to_parent(tmp: &TmpPool, path: &[u8]) -> bool { tmp_parent(path).map_or(true, |p| tmp_walked(tmp, p, true)) }
 
 /// True when any pool entry (other than `skip`) lives under directory `dir`.
 ///
@@ -10285,7 +10317,7 @@ fn tmp_links(input: &[u8], follow_final: bool, hops: &mut u32, work: &mut usize)
 
         // Mount-namespace task whose path was already resolved in ns space: a
         // link met here appeared after that scan (a race) — never follow it.
-        if strict { return Err(VFS_ELINKRACE); }
+        if strict || sched::landlock::watched() { return Err(VFS_ELINKRACE); }
 
         *hops += 1;
         if *hops > SYMLINK_MAX_HOPS { return Err(-40); } // ELOOP
@@ -13826,6 +13858,9 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
             let mount_dir = if foreign { file_mount_dir(path) } else { None };
 
             let mut tmp = TMP_FILES.lock();
+            if !(if tmp_find(&tmp, path).is_some() { tmp_walked(&tmp, path, true) } else { !create || tmp_walked_to_parent(&tmp, path) }) {
+                return err_reply(VFS_ELINKRACE);
+            }
             // A mkdir'd tmpfs directory opens as a directory vnode — the
             // TmpFile slot it already has, with `pos` doubling as the
             // getdents64 cursor. Before this, the file lookup below skipped
@@ -19942,6 +19977,16 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
     if let Err(e) = tmp_dir_may(&tmp, old_parent, &cred, xattr::MAY_EXEC) { return err_reply(e); }
     let idx = match tmp_find(&tmp, old) { Some(i) => i, None => return err_reply(-2) };
     let src_is_dir = tmp[idx].is_dir;
+    if !tmp_walked_to_parent(&tmp, old) || !tmp_walked_to_parent(&tmp, new) { return err_reply(VFS_ELINKRACE); }
+    if sched::landlock::watched() {
+        let file = |i: usize| {
+            let e = &tmp[tmp_owner(&tmp, i)];
+            let kind = if tmp[i].is_dir { 0o040000 } else if tmp[i].is_link { 0o120000 } else if e.is_sock { 0o140000 } else if e.is_fifo { 0o010000 }
+                else { match e.devtype { 1 => 0o020000, 2 => 0o060000, _ => 0o100000 } };
+            (e.ino as u64, kind)
+        };
+        if !sched::landlock::renames(file(idx), tmp_find(&tmp, new).map(file)) { return err_reply(VFS_ELINKRACE); }
+    }
 
     // "mv d d/sub" would detach the subtree from the namespace.
     if new.len() > old.len() && new.starts_with(old) && new[old.len()] == b'/' {
@@ -20110,6 +20155,7 @@ fn handle_unlink(pid: u32, path_ptr: usize) -> Message {
         let open_fds = tmp_open_fd_mask(); // before TMP_FILES: FD_TABLES → TMP_FILES
         let mut tmp = TMP_FILES.lock();
         let parent = match tmp_parent(path) { Some(p) => p, None => return err_reply(-21) };
+        if !tmp_walked(&tmp, parent, true) { return err_reply(VFS_ELINKRACE); }
         if let Err(e) = tmp_dir_may(&tmp, parent, &cred, xattr::MAY_EXEC) { return err_reply(e); }
         let (reply, freed_obj) = match tmp_find(&tmp, path) {
             Some(idx) if tmp[idx].is_dir => (err_reply(-21), None), // EISDIR — use rmdir()
@@ -20171,6 +20217,7 @@ fn handle_mkdir(pid: u32, path_ptr: usize, mode: u32) -> Message {
         // rather than silently producing an orphaned "/tmp/a/b" — and the
         // caller needs write + search on the parent, checked in Linux's
         // order (see `tmp_create_gate`: EEXIST before the write check).
+        if !tmp_walked_to_parent(&tmp, path) { return err_reply(VFS_ELINKRACE); }
         if let Err(e) = tmp_create_gate(&tmp, path, &cred) { return err_reply(e); }
         let idx = match tmp_free_named(&mut *tmp) {
             Some(i) => i,
@@ -20234,6 +20281,7 @@ fn handle_mknod(pid: u32, path_ptr: usize, mode: u32, dev: u64) -> Message {
         if path.len() > MAX_TMP_PATH - 1 { return err_reply(-36); }    // ENAMETOOLONG
         let cred = cred_of(pid);
         let mut tmp = TMP_FILES.lock();
+        if !tmp_walked_to_parent(&tmp, path) { return err_reply(VFS_ELINKRACE); }
         if let Err(e) = tmp_create_gate(&tmp, path, &cred) { return err_reply(e); }
         let idx = match tmp_free_named(&mut *tmp) {
             Some(i) => i,
@@ -20607,7 +20655,7 @@ fn links_done(f: impl FnOnce() -> i64) -> i64 {
     let was = sched::set_strict_links(true);
     let r = f();
     sched::set_strict_links(was);
-    if r == VFS_ELINKRACE as i64 { -40 } else { r }
+    if r == VFS_ELINKRACE as i64 { sched::landlock::refuse(); -40 } else { r }
 }
 
 /// `f` with the mount that the call's path `path` lies in, `(id, flags)`. The context of the path rests meanwhile: the calls
@@ -20682,6 +20730,7 @@ fn unix_bind_step(pid: u32, path: &[u8], sock_id: u64, on: Option<(u32, u8)>) ->
     let cred = cred_of(pid);
     let mut tmp = TMP_FILES.lock();
     // A socket node is an entry like any other: write + search on the parent.
+    if !tmp_walked_to_parent(&tmp, tpath) { return Ok(VFS_ELINKRACE); }
     if let Err(e) = tmp_create_gate(&tmp, tpath, &cred) { return Ok(e); }
     if ro { return Ok(-30); } // EROFS
     let idx = match tmp_free_named(&mut *tmp) {
@@ -21030,6 +21079,7 @@ fn handle_symlink(pid: u32, target_ptr: usize, link_ptr: usize) -> Message {
         if tlen > TMP_LINK_MAX { return err_reply(-36); }             // ENAMETOOLONG
         let cred = cred_of(pid);
         let mut tmp = TMP_FILES.lock();
+        if !tmp_walked_to_parent(&tmp, path) { return err_reply(VFS_ELINKRACE); }
         if let Err(e) = tmp_create_gate(&tmp, path, &cred) { return err_reply(e); }
         let idx = match tmp_free_named(&mut *tmp) {
             Some(i) => i,
@@ -21225,6 +21275,7 @@ fn handle_link(pid: u32, old_ptr: usize, new_ptr: usize, src: usize, bare: u64, 
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
             let src = match tmp_find(&tmp, old) { Some(i) => i, None => return err_reply(-2) };
+            if !tmp_walked(&tmp, old, true) || !tmp_walked_to_parent(&tmp, new) { return err_reply(VFS_ELINKRACE); }
             if tmp[src].is_dir { return err_reply(-1); } // EPERM
             if let Err(e) = tmp_create_gate(&tmp, new, &cred) { return err_reply(e); }
             let owner = tmp_owner(&tmp, src);
@@ -21295,6 +21346,7 @@ fn handle_rmdir(pid: u32, path_ptr: usize) -> Message {
         let open_fds = tmp_open_fd_mask();
         let mut tmp = TMP_FILES.lock();
         let parent = match tmp_parent(path) { Some(p) => p, None => return err_reply(-16) };
+        if !tmp_walked(&tmp, parent, true) { return err_reply(VFS_ELINKRACE); }
         if let Err(e) = tmp_dir_may(&tmp, parent, &cred, xattr::MAY_EXEC) { return err_reply(e); }
         let idx = match tmp_find(&tmp, path) { Some(i) => i, None => return err_reply(-2) };
         if !tmp[idx].is_dir { return err_reply(-20); } // ENOTDIR
@@ -23558,6 +23610,11 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     if let Some(k) = proc_stat_kind(path) {
         let Some((dir, owner, name)) = k else { return err_reply(-2) };
         let (u, g) = sched::cred::proc_dump_owner(owner);
+        // What the synth mount has it also opens: Landlock has to know its walk.
+        if sched::landlock::watched() && proc_synth_owned(strip_trailing_slash(path)) {
+            let mut st = [0u8; STAT_SIZE];
+            if let Some(port) = find_mount_port(path) { let _ = stat_mount_call(port, path_ptr, st.as_mut_ptr() as usize, follow, &mut DevSrc::Path); }
+        }
         let mode = if dir { 0o040000 | proc_folder_mode(path) } else if name == b"comm" || name == b"uid_map" || name == b"gid_map" || name == b"setgroups" || name == b"oom_score_adj" || name == b"loginuid" { 0o100644 } else { 0o100444 };
         write_stat_full(stat_ptr, mode, if dir { 2 } else { 1 }, 0, proc_ino(path), u, g);
         return ok_reply();
@@ -23581,6 +23638,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         // Known static directories.
         for &dir in RAMFS_DIRS {
             if lookup_path == dir && !proc_dir_on_synth(dir) {
+                if is_tmpfs_root(dir) && is_tmp_path(dir) { tmp_walked(&TMP_FILES.lock(), dir, false); }
                 write_stat_full(stat_ptr, ramfs_dir_mode(dir), ramfs_dir_nlink(dir), 0, path_ino(dir, 3), 0, 0);
                 return ok_reply();
             }
@@ -23589,6 +23647,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         if let Some(tpath) = tmpfs_path(path) {
             let tmp = TMP_FILES.lock();
             if let Some((i, e)) = tmp_find(&tmp, tpath).map(|i| (i, &tmp[i])).filter(|(_, e)| e.is_dir) {
+                tmp_walked(&tmp, tpath, false);
                 let nlink = tmp.dir_nlink(i);
                 // The slot's inode, the number fstat on an open directory
                 // reports. It used to be a hash of the path, so stat and
@@ -23712,6 +23771,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
             if let Some(idx) = tmp_find(&tmp, tpath) {
                 // The directories were looked at above.
                 if tmp[idx].is_dir { return err_reply(STAT_AGAIN as i32); }
+                tmp_walked(&tmp, tpath, false);
                 // Hard links share one inode, so both st_ino and st_nlink must
                 // come from the data-owning slot — `ls -i` and `stat` are how
                 // callers verify a link took, and a per-name inode number would

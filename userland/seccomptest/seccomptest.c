@@ -206,7 +206,7 @@ static int c_verifier(void) {
     errno = 0;
     if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &pf) != -1 || errno != EFAULT) return 4;
     errno = 0;
-    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 8 /*unknown flag*/, &prog) != -1 || errno != EINVAL) return 5;
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 1 << 30 /*unknown flag*/, &prog) != -1 || errno != EINVAL) return 5;
     return prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 0 ? 0 : 7;   /* nothing got installed */
 }
 static int c_strict_ok(void) {

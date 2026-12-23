@@ -11,6 +11,9 @@ DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 RUN_ID = os.environ.get("LEANDROS_RUN_ID", "")
 
 
+BAD = []   # the cases that failed, again at the end: a report shows the last lines only
+
+
 def drv(*args, timeout=200, env=None):
     try:
         p = subprocess.run(DRV + list(args), capture_output=True, text=True, errors="replace",
@@ -33,6 +36,7 @@ def one(arch, img, scope):
             print(f"FAIL: scope {scope}: root login"); return False
         rc, o = drv("run", f"/bin/exectest ptrace {scope}", "240", arch, env=env, timeout=300)
         print(f"scope {scope}:\n" + "\n".join(l for l in o.splitlines() if l.startswith(("ptrace_", "EXECTEST"))))
+        BAD.extend(f"scope {scope}: {l}" for l in o.splitlines() if l.startswith("ptrace_") and "FAIL" in l)
         return rc == 0 and "EXECTEST PTRACE: PASS" in o
     finally:
         drv("stop", timeout=60)
@@ -48,7 +52,7 @@ def main():
     if subprocess.run([*imgclone.CPC, src, img]).returncode != 0:
         shutil.copyfile(src, img)
     ok = all([one(arch, img, s) for s in os.environ.get("PTRACE_SCOPES", "1 0 2 3").split()])
-    print("PASS" if ok else "FAIL")
+    print("\n".join(BAD + ["PASS" if ok else "FAIL"]))
     return 0 if ok else 1
 
 
