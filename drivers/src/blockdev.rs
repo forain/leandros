@@ -102,6 +102,9 @@ pub trait BlockDevice: Send + Sync {
         if flags & WRITE_FUA != 0 && volatile && !self.supports_fua() { self.flush()?; }
         Ok(())
     }
+    /// Tell the device that `nsect` sectors from `lba` hold nothing of value (Linux `REQ_OP_DISCARD`: NVMe
+    /// Deallocate). What they read as afterwards is the device's choice. `Unsupported`: it cannot, nothing happened.
+    fn discard(&self, _lba: u64, _nsect: u32) -> Result<(), BlkErr> { Err(BlkErr::Unsupported) }
     /// True for hot-pluggable media (USB mass storage, SD readers).
     fn removable(&self) -> bool;
     /// Linux name class: `"vd"` for virtio-blk, `"sd"` for SCSI/USB mass

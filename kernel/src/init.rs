@@ -311,6 +311,19 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         flush: |i| drivers::blkdev::flush(i),
         io_stats: |i| drivers::blkdev::io_stats(i),
         io_merges: |i| drivers::blkdev::io_write_merges(i),
+        io_discards: |i| drivers::blkdev::io_discards(i),
+        discard: |i, off, len| {
+            use drivers::blockdev::{BlkErr, RawWriteErr as E};
+            match drivers::blkdev::raw_discard(i, off, len) {
+                Ok(()) => 0,
+                Err(E::Io(BlkErr::Unsupported)) => -95,
+                Err(E::ReadOnly | E::Io(BlkErr::ReadOnly)) => -1,
+                Err(E::Fenced) => -16,
+                Err(E::Unaligned | E::OutOfRange) => -22,
+                Err(E::NoDevice | E::Io(BlkErr::NoDevice)) => -6,
+                Err(_) => -5,
+            }
+        },
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
                 core::str::from_utf8(&d.name[..d.nlen as usize])

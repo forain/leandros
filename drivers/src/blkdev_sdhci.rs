@@ -268,6 +268,10 @@ pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::n
 /// See [`crate::iostats::NSTAT`] for the layout; device `dev_idx`.
 pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] { IO_STATS.get(dev_idx) }
 
+/// The SD path has no discard (CMD32/33/38 erase is not sent).
+pub fn io_discards(_dev_idx: usize) -> [u64; 3] { [0; 3] }
+pub fn raw_discard(_idx: usize, _byte_off: u64, _len: u64) -> Result<(), RawWriteErr> { Err(RawWriteErr::Io(BlkErr::Unsupported)) }
+
 /// Writes absorbed into another request; the SD path never merges.
 pub fn io_write_merges(_dev_idx: usize) -> u64 { 0 }
 

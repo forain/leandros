@@ -44,6 +44,8 @@ pub const KBLK_NOZC: i32 = -95;
 /// Count of confirmed stops of the controller's DMA: the pages of a zero-copy transfer that ended with
 /// -110 (no completion) are given back once it has grown.
 pub type KBlkDmaEpoch = extern "C" fn(ctx: usize) -> u64;
+/// Discard `nblk` sectors at `lba`: 0 or -errno, -95 = the device cannot.
+pub type KBlkDiscard = extern "C" fn(ctx: usize, lba: u64, nblk: u32) -> i32;
 /// `KBlkOps::size` up to and including `wait_ns` (modules built before `rw_pages` existed).
 pub const KBLK_OPS_V0_SIZE: usize = core::mem::offset_of!(KBlkOps, rw_pages);
 
@@ -62,6 +64,8 @@ pub struct KBlkOps {
     pub rw_pages: Option<KBlkPages>,
     /// Added after `rw_pages`. None: such pages stay pinned.
     pub dma_epoch: Option<KBlkDmaEpoch>,
+    /// Added after `rw_pages`, same rule.
+    pub discard: Option<KBlkDiscard>,
 }
 
 pub mod sys_blk {

@@ -8,10 +8,10 @@ cache=writeback; root stays on NVMe). Usage: LEANDROS_RUN_ID=<lane> [LEANDROS_TE
 python3 blkfuatest.py [--dev nvme|virtio]
 
 `ktest=blkreuse` runs in the same boot: 400 plug-ins of a mock disk (block registry slots are reused, old
-indices stay dead).
+indices stay dead). Then `vfstest discard` runs on the scratch disk: BLKDISCARD works on NVMe and is EOPNOTSUPP on virtio-blk.
 """
 import imgclone
-import os, subprocess, sys, time
+import os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
@@ -66,6 +66,11 @@ def main():
         print("\n".join(lines[-30:]))
         # The real-disk half must have run too: without `ktest.blkdev` the kernel test passes on the mocks alone.
         ok = "[KTEST] blkfua PASS" in log and "[KTEST] blkreuse PASS" in log and "[KTEST] summary:" in log and "ok   real disk: unfenced write works" in log
+        rc, out = drv("login", "root", "root", "240", timeout=500, env=env)
+        node, can = ("/dev/nvme1n1", "yes") if dev == "nvme" else ("/dev/vda", "no")
+        rc, out = drv("run", f"/bin/vfstest discard {node} {can}; echo DISCARD_RC=$?", "120", timeout=300, env=env)
+        print("\n".join(l for l in out.splitlines() if "discard" in l.lower()))
+        ok = ok and re.search(r"^DISCARD_RC=0\s*$", out, re.M) is not None
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass

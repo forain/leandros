@@ -136,6 +136,8 @@ const PCI_CMD_BUS_MASTER: u16 = 1 << 2;
 const IO_FLUSH: u8 = 0x00;
 const IO_WRITE: u8 = 0x01;
 const IO_READ: u8 = 0x02;
+/// Dataset Management (ONCS bit 2); sent for a discard only.
+const IO_DSM: u8 = 0x09;
 
 const FEAT_POWER_MGMT: u32 = 0x02;
 const FEAT_NUM_QUEUES: u32 = 0x07;
@@ -1112,6 +1114,8 @@ struct Ctrl {
     rtd3e_us: u32,
     timeout_ms: u64,
     vwc: bool,
+    /// Dataset Management supported (ONCS bit 2).
+    dsm: bool,
     /// Amazon (EBS / instance-store) controller.
     amzn: bool,
     /// I/O command timeout before a controller reset.
@@ -1543,10 +1547,10 @@ impl Ctrl {
         let mut ch: Vec<Chunk> = Vec::with_capacity(reqs.len());
         for (i, r) in reqs.iter().enumerate() {
             let mx = if r.pages.is_null() { self.max_xfer } else { self.max_zc };
-            let n = if r.op == IO_FLUSH || r.len == 0 { 1 } else { r.len.div_ceil(mx) };
+            let n = if r.op == IO_FLUSH || r.op == IO_DSM || r.len == 0 { 1 } else { r.len.div_ceil(mx) };
             for k in 0..n {
                 let off = k * mx;
-                let len = if r.op == IO_FLUSH { 0 } else { (r.len - off).min(mx) };
+                let len = if r.op == IO_FLUSH || r.op == IO_DSM { 0 } else { (r.len - off).min(mx) };
                 ch.push(Chunk { r: i, off, len, slot: NO_SLOT, gen: 0, tries: 0, t0: 0, limit: self.io_timeout_ns, aborted: false, done: false, sent: None });
             }
         }
@@ -1582,6 +1586,17 @@ impl Ctrl {
                     let r = &reqs[c.r];
                     let cmd = if r.op == IO_FLUSH {
                         Cmd::new(IO_FLUSH, nsid)
+                    } else if r.op == IO_DSM {
+                        // One range (attributes 0, blocks, first block) in the slot's buffer; CDW10 = ranges - 1,
+                        // CDW11 bit 2 = deallocate.
+                        unsafe {
+                            let d = slot.data as *mut u32;
+                            d.write_volatile(0);
+                            d.add(1).write_volatile((r.len / ss) as u32);
+                            d.add(2).write_volatile(r.lba as u32);
+                            d.add(3).write_volatile((r.lba >> 32) as u32);
+                        }
+                        Cmd::new(IO_DSM, nsid).prp(slot.data_phys as u64, 0).dw(10, 0).dw(11, 1 << 2)
                     } else {
                         let (prp1, p2) = if r.pages.is_null() {
                             if r.op == IO_WRITE {
@@ -1659,6 +1674,7 @@ impl Ctrl {
                             match op {
                                 IO_READ => { self.rd_cmds.fetch_add(1, Ordering::Relaxed); self.rd_bytes.fetch_add(c.len as u64, Ordering::Relaxed); }
                                 IO_WRITE => { self.wr_cmds.fetch_add(1, Ordering::Relaxed); self.wr_bytes.fetch_add(c.len as u64, Ordering::Relaxed); }
+                                IO_DSM => {}
                                 _ => { self.flushes.fetch_add(1, Ordering::Relaxed); }
                             }
                             c.done = true;
@@ -1733,7 +1749,7 @@ impl Ns {
     }
 
     fn log_fail(&self, r: &Req) {
-        let op = match r.op { IO_WRITE => "WRITE", IO_READ => "READ", _ => "FLUSH" };
+        let op = match r.op { IO_WRITE => "WRITE", IO_READ => "READ", IO_DSM => "DISCARD", _ => "FLUSH" };
         if let Some(e) = r.err {
             self.ctrl.errors.fetch_add(1, Ordering::Relaxed);
             nlog!("{}: {} lba {} x {} failed: {}", self.name, op, r.lba, r.len / self.ss(), e);
@@ -1850,6 +1866,17 @@ impl BlockDevice for Ns {
             }
         }
         out
+    }
+    fn discard(&self, lba: u64, nsect: u32) -> Result<(), BlkErr> {
+        let c = self.ctrl;
+        if c.read_only.load(Ordering::Relaxed) { return Err(self.refuse_write()); }
+        if !c.dsm { return Err(BlkErr::Unsupported); }
+        let len = nsect as usize * self.ss();
+        self.check(lba, len)?;
+        let mut r = [Req { op: IO_DSM, lba, ptr: core::ptr::null_mut(), len, fua: false, pages: core::ptr::null(), err: None, hung: None, segs: core::ptr::null(), nsegs: 0 }];
+        c.exec_reqs(self.nsid, self.ss(), &mut r, false);
+        if r[0].err.is_some() { self.log_fail(&r[0]); return Err(BlkErr::Io); }
+        Ok(())
     }
     /// The controller's per-command limit (MDTS-bounded; grows with PRP lists).
     fn max_transfer(&self) -> usize { self.ctrl.max_xfer }
@@ -2342,6 +2369,7 @@ fn probe(dev: &PciDevice, index: usize) {
         rtd3e_us: rtd3e,
         timeout_ms: to_ms,
         vwc,
+        dsm: oncs & 4 != 0,
         amzn,
         io_timeout_ns,
         ident,
