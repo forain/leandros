@@ -249,6 +249,11 @@ impl fscore::detach::Detached for ServeDetached {
     }
     fn by_last_user(&self) -> bool { !is_remote(&self.0.serve) }
     fn finalize(self: Arc<Self>) {
+        // A file opened just now keeps the mount after all.
+        if self.0.ending.load(Ordering::Acquire) == 0 && !self.0.serve.shut_unless(|| crate::syscall::mmap_files_on_port(self.0.port)) {
+            fscore::detach::register(self);
+            return crate::fsdetach::kick_reap();
+        }
         if !is_remote(&self.0.serve) { return self.finish(); }
         // What is written may wait for the daemon: not in the task that reaps for everybody.
         self.0.ending();
@@ -775,6 +780,8 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return Ok(false) };
+        // Opened since the caller looked. (A server's mount has left the path tree already.)
+        if !is_remote(&m.serve) && !m.serve.shut_unless(|| crate::syscall::mmap_files_on_port(port)) { return Err(-16); }
         m.ending();
         g.remove(i);
     }
@@ -829,19 +836,29 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
         // Asked again: a file opened meanwhile makes the mount busy, or (below) keeps it after MNT_DETACH.
         if !detach { crate::syscall::drain_map_holds(); if busy() { return Some(-16); } }
     }
-    // Lazy: until the last file or mapping goes, or the daemon has what was written.
-    if detach && (keeps || used() || remote && sv.fs.sync_fs(false) == Err(fscore::EAGAIN)) {
+    // Lazy: until the last file or mapping goes, or the daemon has what was written. A mount with a medium of its own goes this
+    // way in any case: it leaves the path tree first, and a file that was opened before that keeps it.
+    let held = detach && (keeps || used() || remote && sv.fs.sync_fs(false) == Err(fscore::EAGAIN));
+    if held || detach && !remote {
         if !crate::fsdetach::start_reaper() { return Some(-12); }
-        {
+        let m = MOUNTS.lock().iter().find(|m| m.port == port).cloned()?;
+        let d = match fscore::room::arc(ServeDetached(m.clone(), fscore::fast::key_range_of_port(port))) { Ok(d) => d, Err(e) => return Some(e as isize) };
+        let mark = {
             // Move MOUNTS -> DETACHED under one MOUNTS lock (dev_mounted takes MOUNTS then DETACHED): the device never looks free.
             let mut g = MOUNTS.lock();
-            let m = match g.iter().position(|m| m.port == port) { Some(i) => g.remove(i), None => return None };
-            let range = fscore::fast::key_range_of_port(port);
-            fscore::detach::register(Arc::new(ServeDetached(m, range)));
-        }
+            let i = g.iter().position(|x| Arc::ptr_eq(x, &m))?;
+            // Once out of the list only this thread knows the mount: a kill of the process lets it finish.
+            sched::ksync::must_finish_begin();
+            let mark = if held { fscore::detach::register(d.clone()); None } else { Some(fscore::detach::Finalizing::of(m.who())) };
+            g.remove(i);
+            mark
+        };
         // Path and /proc/mounts gone, but the fast-path table keeps serving open files and mappings until the final teardown.
         vfs_server::unregister_mount_keep_fast(target, port);
         if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }
+        if !held { fscore::detach::Detached::finalize(d); }
+        drop(mark);
+        sched::ksync::must_finish_end();
         reap_detached(); // the last file may have closed in the meantime
         kmod_fs::adapter::reap_deferred();
         return Some(0);

@@ -378,14 +378,20 @@ impl FileTab {
 /// The open-file table in `FSHARDS` shards (lane vp5): a file id is `shard << 16 | slot`, so open/close on different CPUs
 /// take different locks. An open picks the shard of its CPU; every later access finds it again from the id.
 const FSHARDS: usize = 8;
+/// Answer of an open that came when the mount was just ending ([`Serve::shut_unless`]), never seen by user space: the VFS
+/// translates the path again and no longer comes to this mount.
+pub const VFS_ESHUT: i32 = -4102;
 #[repr(align(64))]
 struct FShard(Mutex<FileTab>);
 struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ Box<[AtomicU32; NPATHS]>,
-    /** `TAKES`, or `ENDING` or `GONE`: read with a shard locked before a file goes in. */ AtomicU32);
+    /** `TAKES`, `ENDING`, `GONE` or `SHUT`: read with a shard locked before a file goes in. Who changes it looks at the shards
+    afterwards: either that one sees the file, or the opener the change. */ AtomicU32);
 const TAKES: u32 = 0;
 /// The mount is being unmounted (`Serve::end_opens`): a new open waits for how that ends.
 const ENDING: u32 = 1;
 const GONE: u32 = 2;
+/// The mount ends and has left the path tree, or is about to (`Serve::shut_unless`): a new open is `VFS_ESHUT`.
+const SHUT: u32 = 3;
 const NPATHS: usize = 256;
 /// The class of an open file's path: its length and its last eight bytes.
 fn npath(p: &[u8]) -> usize {
@@ -424,7 +430,7 @@ impl Files {
         self.0[if s < FSHARDS { s } else { FSHARDS }].0.lock()
     }
     /// The id of `f` in the table. ENOMEM: no memory for more slots; EMFILE: every shard is full; ENOENT: the mount is gone (it
-    /// was there when the name was looked up; now the name leads nowhere); EINTR: killed while it waited for an unmount to end.
+    /// was there when the name was looked up; now the name leads nowhere); `VFS_ESHUT`: look the name up again; EINTR: killed while it waited for an unmount to end.
     fn insert(&self, f: OFile) -> Result<usize, Errno> {
         let s0 = crate::registry::rd_cpu() % FSHARDS;
         // Counted before it can be found, and until it no longer can.
@@ -437,7 +443,7 @@ impl Files {
             match self.0[s].insert(&mut f, &self.2) {
                 Ok(i) => return Ok(s << 16 | i),
                 Err(e) if e == EAGAIN => {
-                    if self.2.load(SeqCst) == GONE { err = ENOENT; break; }
+                    match self.2.load(SeqCst) { GONE => { err = ENOENT; break; } SHUT => { err = Errno(-VFS_ESHUT); break; } _ => {} }
                     if !moment() { err = Errno(4); break; }
                     continue;
                 }
@@ -2065,6 +2071,15 @@ impl Serve {
         crate::textbusy::Key { fs: self.id, ino, gen: gen as u64 }
     }
     pub fn open_files(&self) -> usize { self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
+    /// The unmount is about to end the mount for good: no file is opened from here on. False, and nothing has changed: a file is
+    /// open, or `used` finds another user.
+    #[must_use]
+    pub fn shut_unless(&self, used: impl FnOnce() -> bool) -> bool {
+        if self.files.2.compare_exchange(TAKES, SHUT, SeqCst, SeqCst) == Err(ENDING) { return false; }
+        let free = self.open_files() == 0 && !used();
+        if !free { let _ = self.files.2.compare_exchange(SHUT, TAKES, SeqCst, SeqCst); }
+        free
+    }
     /// Inode and path (cut to 128 bytes) of one open file, for reports.
     pub fn an_open_file(&self) -> Option<(u64, [u8; 128], usize)> {
         self.files.0[..FSHARDS].iter().find_map(|s| s.0.lock().iter().flatten().next().map(|f| {

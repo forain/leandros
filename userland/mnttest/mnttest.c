@@ -4892,9 +4892,10 @@ static void strict_ns_suite(void) {
     unlink("/tmp/mntiso-strict-l");
 }
 
-/* mntiso-bindpin (D5): a bind root is pinned by (dev, ino). The source is swapped on the host side
- * (ns 0) after the bind; access through the bind must be ESTALE (or ELOOP for a link), never the
- * replacement. m: 0 dir swap (NEW), 1 link swap (host sentinel), 2 unrelated renames keep working. */
+/* mntiso-bindpin (D5): a bind is of the directory, not of its name. The source is swapped on the host side (ns 0) after
+ * the bind; the bind goes on showing the old directory, wherever that is now, and never the replacement. m: 0 another
+ * directory gets the name (NEW), 1 a link does (host sentinel), 2 unrelated renames, 3 the directory is removed and
+ * another one made: nothing is left to show (ESTALE). */
 static int bp_child(int m, int rd, int wr) {
     if (unshare(CLONE_NEWNS) < 0) return 91;
     if (mount("/tmp/bp/vol", "/tmp/bp/mp", NULL, MS_BIND, NULL) < 0) return 92;
@@ -4902,11 +4903,17 @@ static int bp_child(int m, int rd, int wr) {
     if (slurp("/tmp/bp/mp/f", b, sizeof b) <= 0 || strncmp(b, "OLD", 3)) return 93;
     if (write(wr, &c, 1) != 1) return 94;
     if (read(rd, &c, 1) != 1) return 95;
+    int n, e;
+    if (m == 1) {
+        memset(b, 0, sizeof b); errno = 0;
+        n = slurp("/tmp/bp/mp/mntiso-secret", b, sizeof b); e = errno;
+        if (n > 0) { printf("  reached replacement: %s\n", b); return 11; }
+        if (e != ENOENT) { printf("  secret: n=%d errno=%d\n", n, e); return 13; }
+    }
     memset(b, 0, sizeof b); errno = 0;
-    int n = slurp(m == 1 ? "/tmp/bp/mp/mntiso-secret" : "/tmp/bp/mp/f", b, sizeof b), e = errno;
-    if (n > 0 && (!strncmp(b, "NEW", 3) || !strncmp(b, "HOST", 4))) { printf("  reached replacement: %s\n", b); return 11; }
-    if (m == 2) return n > 0 && !strncmp(b, "OLD", 3) ? 0 : 12;
-    if (n > 0 || (e != ESTALE && !(m == 1 && e == ELOOP))) { printf("  n=%d errno=%d\n", n, e); return 12; }
+    n = slurp("/tmp/bp/mp/f", b, sizeof b); e = errno;
+    if (n > 0 && !strncmp(b, "NEW", 3)) { printf("  reached replacement: %s\n", b); return 11; }
+    if (m == 3 ? n > 0 || e != ESTALE : n <= 0 || strncmp(b, "OLD", 3)) { printf("  n=%d errno=%d\n", n, e); return 12; }
     return 0;
 }
 static int bp_case(int m) {
