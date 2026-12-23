@@ -3,8 +3,9 @@
 //! Handshakes in progress and completed connections are counted apart:
 //!
 //! * completed connections wait for accept(): one more than the backlog of
-//!   listen(2), as on Linux, but never more than [`ACCEPT_MAX`] (each holds
-//!   its buffers);
+//!   listen(2), as on Linux, with a backlog of [`ACCEPT_MAX`] at most (each
+//!   holds its buffers). Only new handshakes stop there; those in progress may
+//!   still complete, so up to [`HALF_OPEN`] more can wait;
 //! * at most [`HALF_OPEN`] handshakes are in progress. When one more starts,
 //!   the sender with the most of them loses its oldest, without a reset, so
 //!   one that never finishes any takes no place from the others.
@@ -164,7 +165,8 @@ pub(crate) fn maintain_one(set: &mut SocketSet<'static>, dead: &mut Vec<SocketHa
         half -= 1;
     }
     if ready > l.backlog {
-        // Full: the interface drops SYNs until accept() takes one.
+        // Full: the interface drops SYNs until accept() takes one. Handshakes
+        // that are in progress still complete, HALF_OPEN of them at most.
         if let Some(a) = l.arm.take() { crate::sockfree::remove(set, dead, a); }
     } else if l.arm.is_none() {
         // A failed re-arm (no memory) is retried by the next call; the
