@@ -259,7 +259,7 @@ The connection pool (grows to 8192) and bound-address pool (512) are global; a C
 - `getsockopt` answers `ENOPROTOOPT` for `SO_ACCEPTCONN` and the `IP_*` options (`TCP_INFO` returns only a 104-byte prefix); add each when a real caller needs it. `TCP_USER_TIMEOUT` is not implemented.
 - Clearing `TCP_NODELAY` on a connected socket does not flush (moot: the next tick sends anyway).
 - A raw ICMP receive returns the ICMP message without Linux's 20-byte IPv4 header; `/proc/net/raw` has no ICMP rows.
-- nftables: `nat` chains outside the initial namespace are taken but do not translate, a datagram that output drops is no error for its sender, and IGMP and MLD reports do not go through output; traffic routed between two bridges and packets to a published port keep their source address also where a rule asks for masquerading (tracked on the [project board](https://github.com/users/forain/projects/1)).
+- nftables: `nat` chains outside the initial namespace are taken but do not translate, a datagram that output drops is no error for its sender, and IGMP and MLD reports do not go through output; between two bridges, fragments, protocols other than TCP, UDP and ICMP echo, and TCP connections from before the rules keep their source address also where a rule asks for masquerading (tracked on the [project board](https://github.com/users/forain/projects/1)).
 
 ## Code and tests
 

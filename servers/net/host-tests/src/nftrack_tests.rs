@@ -1,9 +1,9 @@
 //! `ct state` for what is routed from bridge to bridge (`nftrack.rs`).
 
-use crate::nfeval::{Ifc, Pkt, CT_EST, CT_INVALID, CT_REL, H_FWD};
+use crate::nfeval::{Ifc, Nat, Pkt, CT_EST, CT_INVALID, CT_REL, H_FWD, H_POST};
 use crate::nfnl::forget;
 use crate::nfnl_tests::*;
-use crate::nftrack::{between, count, forget_port};
+use crate::nftrack::{between, count, forget_port, Way};
 
 const SEC: u64 = 1_000_000_000;
 const FIN: u8 = 1;
@@ -50,14 +50,41 @@ pub(crate) fn icmp(v6: bool, from: u8, to: u8, ty: u8, rest: &[u8]) -> Vec<u8> {
     ip(v6, from, to, if v6 { 58 } else { 1 }, &b)
 }
 /// From the container on port `by`.
-fn go(by: u8, now: u64, p: &[u8]) -> bool {
-    let Some(mut m) = Pkt::of(p) else { return false };
-    between(&mut m, by, Ifc::new(b"podman2", 18), now * SEC)
+fn go(by: u8, now: u64, p: &[u8]) -> bool { way(by, now, p, false) == Way::Plain }
+/// `can`: its source could be translated.
+fn way(by: u8, now: u64, p: &[u8], can: bool) -> Way {
+    let Some(mut m) = Pkt::of(p) else { return Way::Drop };
+    between(&mut m, by, Ifc::new(b"podman2", 18), now * SEC, can)
 }
 
 pub(crate) fn state(s: u32, v: i32) -> Vec<Vec<u8>> {
     vec![load("ct", 0), expr("bitwise", &[n32(1, 1), n32(2, 1), n32(3, 4), at(4 | NEST, &at(1, &host(s))), at(5 | NEST, &at(1, &host(0)))]),
          cmp(1, &host(0)), verdict(v, None)]
+}
+
+/// A masquerade is asked for with the first packet of a flow, and the flow is the caller's then.
+#[test]
+fn masquerade_between_bridges() {
+    let _one = NS0.lock();
+    forget(0);
+    let post = nft(3, 0x400, &[st(1, "t"), st(3, "post"), at(4 | NEST, &[n32(1, H_POST), n32(2, 0)].concat()), st(7, "nat")]);
+    assert_eq!(batch(0, &[table(), base("f", H_FWD), post, rule("post", &[expr("masq", &[])])]), 0);
+    for v6 in [false, true] {
+        let sent = udp(v6, (3, 5000), (4, 53));
+        for _ in 0..2 { assert_eq!(way(1, 1, &sent, true), Way::From(Nat::Masq)); }
+        assert_eq!(count(1), 0);
+        // One that can't be translated goes on as it is, and so does the rest of its flow.
+        assert_eq!(way(1, 1, &sent, false), Way::Plain);
+        assert_eq!((way(1, 1, &sent, true), way(2, 1, &udp(v6, (4, 53), (3, 5000)), true)), (Way::Plain, Way::Plain));
+        // What belongs to no flow is not translated.
+        assert_eq!(way(1, 1, &tcp(v6, (3, 4000), (4, 80), RST), true), Way::Plain);
+        forget(0);
+        let post = nft(3, 0x400, &[st(1, "t"), st(3, "post"), at(4 | NEST, &[n32(1, H_POST), n32(2, 0)].concat()), st(7, "nat")]);
+        assert_eq!(batch(0, &[table(), base("f", H_FWD), post, rule("post", &[expr("masq", &[])])]), 0);
+    }
+    assert_eq!(batch(0, &[rule("f", &[verdict(0, None)])]), 0);
+    assert_eq!(way(1, 1, &udp(false, (3, 5000), (4, 53)), true), Way::Drop);
+    forget(0);
 }
 
 #[test]

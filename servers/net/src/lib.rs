@@ -35,6 +35,7 @@ mod framedev;
 mod l2;
 mod fwd;
 mod fwd6;
+mod icmperr;
 pub mod netwatch;
 
 use iface::{Sid, LO, MAX_STACKS};

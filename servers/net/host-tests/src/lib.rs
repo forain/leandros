@@ -122,6 +122,11 @@ mod tcptrack_tests;
 #[cfg(test)]
 mod nftrack_tests;
 #[cfg(test)]
+#[path = "../../src/icmperr.rs"]
+mod icmperr;
+#[cfg(test)]
+mod icmperr_tests;
+#[cfg(test)]
 mod nfhook_tests;
 #[cfg(test)]
 mod netavark21;

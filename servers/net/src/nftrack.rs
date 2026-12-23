@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
 
-use crate::nfeval::{Ifc, Pkt, CT_EST, CT_INVALID, CT_NEW, CT_REL, CT_UNTRACKED};
+use crate::nfeval::{Ifc, Nat, Pkt, CT_EST, CT_INVALID, CT_NEW, CT_REL, CT_UNTRACKED};
 use crate::nfnl;
 use crate::nfpkt::{self, Ip};
 use crate::vifsel::Sid;
@@ -328,7 +328,8 @@ impl Track {
             }
             _ => self.see(now, i, p),
         };
-        (m.ct, m.reply, m.ctmark, m.tracked) = (seen.ct, seen.reply, seen.mark, seen.known);
+        // As Linux: `nat` chains see the first packet of a flow, and none that belongs to no flow.
+        (m.ct, m.reply, m.ctmark, m.tracked) = (seen.ct, seen.reply, seen.mark, seen.known || seen.key.is_none());
         let ok = rules(m) && self.keep(now, &seen, m.ctmark, by);
         if let Some((id, true)) = i.frag { self.first_fragment(now, by, whole, id, ok); }
         ok
@@ -362,13 +363,23 @@ pub(crate) fn forget_port(by: Sid) {
     }
 }
 
-/// A packet that came in through bridge port `by` and is routed to another bridge
-/// as it is: may it pass prerouting, forward and postrouting? `m` is as it came in.
-pub(crate) fn between(m: &mut Pkt, by: Sid, oif: Ifc, now: u64) -> bool {
+/// What becomes of a packet from bridge to bridge.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Way { Drop, Plain, /** With the source postrouting asks for; the flow is the caller's to keep. */ From(Nat) }
+
+/// A packet that came in through bridge port `by` and is to be routed to another bridge:
+/// may it pass prerouting, forward and postrouting, and with which source? `m` is as it
+/// came in. `can`: the caller can translate its source; otherwise it keeps its own.
+pub(crate) fn between(m: &mut Pkt, by: Sid, oif: Ifc, now: u64, can: bool) -> Way {
     let p = m.raw;
-    let Some(i) = nfpkt::parse(p) else { return false };
+    let Some(i) = nfpkt::parse(p) else { return Way::Drop };
     let t = BRIDGED.lock().get_or_insert_with(|| Arc::new(Track::new(MAX_BRIDGED, EACH_BRIDGED))).clone();
-    t.judge(now, by, &i, p, m, |m| nfnl::forward(0, m, oif).is_some())
+    let mut from = None;
+    let ok = t.judge(now, by, &i, p, m, |m| match nfnl::forward(0, m, oif) {
+        Some(n @ (Nat::Masq | Nat::Snat(_) | Nat::Snat6(_))) if can => { from = Some(n); false }
+        to => to.is_some(),
+    });
+    match from { Some(n) => Way::From(n), None if ok => Way::Plain, None => Way::Drop }
 }
 
 /// The flows of port `by`.
