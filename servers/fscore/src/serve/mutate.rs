@@ -4,6 +4,8 @@
 use super::*;
 
 const O_ACCMODE_: u64 = 3;
+/// End of the path of an unnamed file opened with O_EXCL: `linkat` must not name it.
+const TMPFILE_EXCL: &[u8] = b"x";
 const NOW: i64 = (1 << 30) - 1;
 const OMIT: i64 = (1 << 30) - 2;
 
@@ -230,6 +232,7 @@ impl Serve {
             VFS_LINK => (|| {
                 let (of, nf) = (host.cstr(a(0)), host.cstr(a(1)));
                 let tmpf = self.tmpfile_src(of);
+                let excl = tmpf.as_ref().is_some_and(|(_, p)| p.ends_with(TMPFILE_EXCL));
                 let src = match &tmpf {
                     Some((ino, _)) => { let ino = *ino; Node { ino, v: self.iview(host, ino, None, None)? } }
                     None => self.walk(host, rel(self.pfx(), of), of, false, c, cx)?,
@@ -242,6 +245,8 @@ impl Serve {
                 // permission checks the caller is taken to be allowed to open the source read-write.
                 let rw = self.noperm || (Self::may(c, &src.v, xattr::MAY_READ) && Self::may(c, &src.v, xattr::MAY_WRITE));
                 if xattr::hardlink_denied_c(&fm(&src.v), c, rw) { return Err(Wr::E(EPERM)); }
+                // Opened with O_TMPFILE|O_EXCL: the file never gets a name.
+                if excl { return Err(Wr::E(ENOENT)); }
                 let (sq, _, ep) = self.seed_pre(p.ino, &name);
                 let (g0, gs) = (self.ig_now(p.ino), self.ig_now(src.ino));
                 let e = self.fs.link_x(Ino(src.ino), Ino(p.ino), &name, cx);
@@ -476,7 +481,7 @@ impl Serve {
     /// creation (EEXIST without O_EXCL: the name appeared behind our back) re-runs the open.
     /// `open(dir, O_TMPFILE | O_RDWR/O_WRONLY)`: an unnamed inode (nlink 0) opened for writing. It reads in
     /// the open-file table as `<dir>/#tmpfile:<ino>`; `linkat` of that descriptor (AT_EMPTY_PATH or
-    /// /proc/self/fd/N) names it (`VFS_LINK` below).
+    /// /proc/self/fd/N) names it (`VFS_LINK` above). With O_EXCL the path ends in [`TMPFILE_EXCL`] and `linkat` is ENOENT.
     pub(super) fn open_tmpfile(&self, host: &dyn Host, msg: &Message, full: &[u8], c: &xattr::Cred, cx: &Cx) -> Message {
         let flags = arg(msg, 1);
         let r: Result<i64, Wr> = (|| {
@@ -493,6 +498,7 @@ impl Serve {
             while path.len() > 1 && path.last() == Some(&b'/') { path.pop(); }
             if path.last() != Some(&b'/') { path.push(b'/'); }
             path.extend_from_slice(alloc::format!("#tmpfile:{}", e.ino.0).as_bytes());
+            if flags & O_EXCL != 0 { path.extend_from_slice(TMPFILE_EXCL); }
             let f = OFile { ino: e.ino.0, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: 0 };
             match self.add_file(f) {
                 Some(slot) => Ok(slot as i64),
@@ -524,7 +530,8 @@ impl Serve {
         // An unlinked descriptor reads as `<path> (deleted)` (VFS_FD_PATH).
         let p = p.strip_suffix(b" (deleted)".as_slice()).unwrap_or(p);
         let i = p.iter().rposition(|&x| x == b'/')?;
-        let ino: u64 = core::str::from_utf8(p[i + 1..].strip_prefix(b"#tmpfile:")?).ok()?.parse().ok()?;
+        let n = p[i + 1..].strip_prefix(b"#tmpfile:")?;
+        let ino: u64 = core::str::from_utf8(n.strip_suffix(TMPFILE_EXCL).unwrap_or(n)).ok()?.parse().ok()?;
         self.files.any(|f| f.ino == ino && f.path == p).then(|| (ino, p.to_vec()))
     }
 
