@@ -109,14 +109,14 @@ struct LinkDir { id: Id, sub: Sub }
 /// Value of an attribute; an error is what read(2) answers.
 type Val = Result<String, Errno>;
 
-const TOP: &[&str] = &["addr_len", "address", "broadcast", "carrier", "dev_id", "dev_port", "dormant", "duplex", "flags", "ifindex", "iflink",
-    "link_mode", "mtu", "operstate", "speed", "tx_queue_len", "type", "uevent"];
+const TOP: &[&str] = &["addr_assign_type", "addr_len", "address", "broadcast", "carrier", "carrier_changes", "carrier_down_count", "carrier_up_count", "dev_id", "dev_port", "dormant", "duplex", "flags", "ifindex", "iflink",
+    "link_mode", "mtu", "name_assign_type", "operstate", "speed", "tx_queue_len", "type", "uevent"];
 const STATS: &[&str] = &["collisions", "multicast", "rx_bytes", "rx_compressed", "rx_crc_errors", "rx_dropped", "rx_errors", "rx_fifo_errors",
     "rx_frame_errors", "rx_length_errors", "rx_missed_errors", "rx_nohandler", "rx_over_errors", "rx_packets", "tx_aborted_errors", "tx_bytes",
     "tx_carrier_errors", "tx_compressed", "tx_dropped", "tx_errors", "tx_fifo_errors", "tx_heartbeat_errors", "tx_packets", "tx_window_errors"];
 const BRIDGE: &[&str] = &["ageing_time", "bridge_id", "forward_delay", "hello_time", "max_age", "priority", "root_id", "root_path_cost", "root_port",
     "stp_state", "topology_change", "vlan_filtering"];
-const BRPORT: &[&str] = &["path_cost", "port_no", "priority", "state"];
+const BRPORT: &[&str] = &["designated_port", "path_cost", "port_id", "port_no", "priority", "state"];
 
 fn mac_text(m: &[u8]) -> String {
     let mut s = String::with_capacity(18);
@@ -127,17 +127,23 @@ fn mac_text(m: &[u8]) -> String {
 fn top_value(l: &Link, name: &str) -> Val {
     let (lo, tun) = (l.kind == Kind::Lo, l.kind == Kind::Tun);
     let wifi = matches!(l.kind, Kind::Nic { wifi: true, .. });
-    // Linux asks the driver for speed and duplex only while the link runs; lo and Wi-Fi don't have them.
-    let media = if lo || wifi || !l.running { Err(EINVAL) } else { Ok(()) };
+    // Linux asks the driver for speed and duplex only while the interface is up; lo and Wi-Fi don't have them.
+    let media = if lo || wifi || !l.up { Err(EINVAL) } else { Ok(()) };
+    // A NIC without a link has neither.
+    let no_link = matches!(l.kind, Kind::Nic { .. }) && !l.running;
     Ok(match name {
+        "addr_assign_type" => format!("{}", l.addr_type),
         "addr_len" => if tun { "0".into() } else { "6".into() },
         "address" => if tun { String::new() } else { mac_text(&l.mac) },
         "broadcast" => if tun { String::new() } else { mac_text(&[if lo { 0 } else { 0xff }; 6]) },
         "carrier" => { if !l.up { return Err(EINVAL); } if l.running { "1".into() } else { "0".into() } }
+        "carrier_changes" => format!("{}", l.carrier_changes[0].wrapping_add(l.carrier_changes[1])),
+        "carrier_up_count" => format!("{}", l.carrier_changes[0]),
+        "carrier_down_count" => format!("{}", l.carrier_changes[1]),
         "dev_id" => "0x0".into(),
         "dev_port" | "link_mode" => "0".into(),
         "dormant" => { if !l.up { return Err(EINVAL); } "0".into() }
-        "duplex" => { media?; if l.full_duplex { "full".into() } else { "half".into() } }
+        "duplex" => { media?; if no_link || l.kind == Kind::Bridge { "unknown".into() } else if l.full_duplex { "full".into() } else { "half".into() } }
         "flags" => format!("{:#x}", l.up as u32 | match l.kind {
             Kind::Lo => 0x8,          // LOOPBACK
             Kind::Tun => 0x1090,      // POINTOPOINT NOARP MULTICAST
@@ -146,8 +152,9 @@ fn top_value(l: &Link, name: &str) -> Val {
         "ifindex" => format!("{}", l.index),
         "iflink" => format!("{}", if l.peer != 0 { l.peer } else { l.index }),
         "mtu" => format!("{}", l.mtu),
-        "operstate" => (if lo { "unknown" } else if l.running { "up" } else { "down" }).into(),
-        "speed" => { media?; if l.speed == 0 { "-1".into() } else { format!("{}", l.speed) } }
+        "name_assign_type" => { if l.name_type == 0 { return Err(EINVAL); } format!("{}", l.name_type) }
+        "operstate" => ["unknown", "notpresent", "down", "lowerlayerdown", "testing", "dormant", "up"].get(l.oper as usize).copied().unwrap_or("unknown").into(),
+        "speed" => { media?; if no_link || l.speed == 0 { "-1".into() } else { format!("{}", l.speed) } }
         "tx_queue_len" => "1000".into(),
         "type" => (if lo { "772" } else if tun { "65534" } else { "1" }).into(),
         "uevent" => {
@@ -186,7 +193,9 @@ fn port_value(l: &Link, name: &str) -> Val {
     if l.master == 0 { return Err(ENODEV); }
     Ok(match name {
         "path_cost" => "2".into(),
-        "port_no" => format!("{:#x}", l.index),
+        "port_no" => format!("{:#x}", l.port_no),
+        "port_id" => format!("{:#x}", 0x8000 | l.port_no as u32),
+        "designated_port" => format!("{}", 0x8000 | l.port_no as u32),
         "priority" => "32".into(),
         _ => (if l.running { "3" } else { "0" }).into(), // forwarding, disabled
     })

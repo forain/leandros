@@ -30,6 +30,15 @@ pub struct Link {
     pub up: bool,
     /// Up, and there is a carrier.
     pub running: bool,
+    /// Operational state (IF_OPER_*).
+    pub oper: u8,
+    /// Where the name comes from (NET_NAME_*, 0 = not told) and the address (NET_ADDR_*).
+    pub name_type: u8,
+    pub addr_type: u8,
+    /// How often the carrier came and went.
+    pub carrier_changes: [u32; 2],
+    /// The number of this port in its bridge, else 0.
+    pub port_no: u8,
     /// Mbit/s; 0 = the driver doesn't say.
     pub speed: u32,
     pub full_duplex: bool,

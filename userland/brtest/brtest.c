@@ -2805,6 +2805,13 @@ static int sf_list(const char *dir, const char *name, int *hit) {
 /* LeandrOS shows the reader's namespace in every /sys. A sysfs of Linux shows the one it was mounted from. */
 static void sf_fresh(void) { mount("sysfs", "/sys", "sysfs", 0, NULL); }
 
+/* The operational state follows a change a little later on Linux. */
+static int sf_wait(const char *link, const char *state) {
+    char path[128], b[32];
+    snprintf(path, sizeof path, "/sys/class/net/%s/operstate", link);
+    for (int i = 0; i < 150 && strcmp(sf_read(path, b, sizeof b), state); i++) usleep(20000);
+    return sf_is(link, "operstate", state);
+}
 static void sysfs_net_body(void) {
     int s = nl_sock(), hit;
     CHECK("sysfs_net_create", br_new(s, "sfbr0", NULL) == 0 && veth_new(s, "sfa", "sfb", -1) == 0);
@@ -2826,11 +2833,18 @@ static void sysfs_net_body(void) {
           && sf_is("sfa", "type", "1") && sf_is("sfa", "mtu", "1500") && sf_isnum("sfa", "ifindex", ai) && sf_isnum("sfa", "iflink", bidx)
           && sf_isnum("sfb", "iflink", pi) && sf_is("sfa", "uevent", ue));
     CHECK("sysfs_net_down", sf_is("sfa", "flags", "0x1002") && sf_is("sfa", "operstate", "down") && sf_is("sfa", "carrier", "read errno 22")
-          && sf_is("sfa", "duplex", "read errno 22"));
-    CHECK("sysfs_net_enslave", link_set_master(s, ai, bi) == 0 && link_set_up(s, bi) == 0 && link_set_up(s, ai) == 0 && link_set_up(s, bidx) == 0);
-    for (int i = 0; i < 100 && strcmp(sf_read("/sys/class/net/sfa/operstate", id, sizeof id), "up"); i++) usleep(20000);
+          && sf_is("sfa", "duplex", "read errno 22") && sf_is("sfa", "name_assign_type", "3") && sf_is("sfa", "addr_assign_type", "1")
+          && sf_is("lo", "name_assign_type", "2") && sf_is("lo", "operstate", "down"));
+    /* Up without a carrier: the peer is down. A new bridge has one until it gets a port. */
+    CHECK("sysfs_net_no_carrier", link_set_up(s, bi) == 0 && link_set_up(s, ai) == 0 && sf_wait("sfa", "lowerlayerdown") && sf_is("sfa", "carrier", "0")
+          && sf_is("sfa", "duplex", "full") && sf_is("sfa", "speed", "10000") && sf_wait("sfbr0", "unknown") && sf_is("sfbr0", "carrier", "1")
+          && sf_is("sfbr0", "duplex", "unknown") && sf_is("sfbr0", "speed", "-1"));
+    long cc = sf_num("sfa", "carrier_changes");
+    CHECK("sysfs_net_enslave", link_set_master(s, ai, bi) == 0 && sf_wait("sfbr0", "down") && sf_is("sfbr0", "carrier", "0") && link_set_up(s, bidx) == 0);
+    sf_wait("sfa", "up");
     CHECK("sysfs_net_up", sf_is("sfa", "flags", "0x1303") && sf_is("sfb", "flags", "0x1003") && sf_is("sfa", "operstate", "up") && sf_is("sfa", "carrier", "1")
-          && sf_is("sfa", "duplex", "full") && sf_is("sfa", "speed", "10000"));
+          && sf_is("sfa", "duplex", "full") && sf_is("sfa", "speed", "10000") && sf_isnum("sfa", "carrier_changes", cc + 1)
+          && sf_wait("sfbr0", "up") && sf_is("sfbr0", "speed", "10000"));
     link_info(s, "sfbr0", &br);
     snprintf(id, sizeof id, "8000.%02x%02x%02x%02x%02x%02x", br.mac[0], br.mac[1], br.mac[2], br.mac[3], br.mac[4], br.mac[5]);
     snprintf(ue, sizeof ue, "DEVTYPE=bridge\nINTERFACE=sfbr0\nIFINDEX=%d", bi);
@@ -2838,6 +2852,7 @@ static void sysfs_net_body(void) {
           && sf_isnum("sfbr0", "bridge/forward_delay", br.fwd) && sf_isnum("sfbr0", "bridge/stp_state", br.stp) && sf_is("sfbr0", "uevent", ue));
     CHECK("sysfs_net_port", sf_list("/sys/class/net/sfbr0/brif", "sfa", &hit) == 1 && hit && sf_link("/sys/class/net/sfbr0/brif/sfa", "../../sfa/brport")
           && sf_link("/sys/class/net/sfa/master", "../sfbr0") && sf_link("/sys/class/net/sfa/brport/bridge", "../../sfbr0")
+          && sf_is("sfa", "brport/port_no", "0x1") && sf_is("sfa", "brport/port_id", "0x8001")
           && access("/sys/class/net/sfb/brport", F_OK) != 0 && access("/sys/class/net/sfb/bridge", F_OK) != 0);
     /* Something to count: an ARP request for a neighbour that doesn't exist. */
     long rx0 = sf_num("sfa", "statistics/rx_packets"), tx0 = sf_num("sfb", "statistics/tx_packets");
@@ -2866,7 +2881,7 @@ static void sysfs_net_body(void) {
     int fd = open("/sys/class/net/sfa/mtu", O_RDONLY | O_CLOEXEC);
     char x[8];
     CHECK("sysfs_net_gone", link_del(s, ai) == 0 && access("/sys/class/net/sfa", F_OK) != 0 && access("/sys/devices/virtual/net/sfb", F_OK) != 0
-          && fd >= 0 && read(fd, x, sizeof x) < 0 && sf_list("/sys/class/net/sfbr0/brif", "sfa", &hit) == 0);
+          && fd >= 0 && read(fd, x, sizeof x) < 0 && errno == ENODEV && sf_wait("sfbr0", "down") && sf_list("/sys/class/net/sfbr0/brif", "sfa", &hit) == 0);
     close(fd); close(s);
 }
 /* In a network namespace of its own, so also without root where user namespaces are allowed. */

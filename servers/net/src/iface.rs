@@ -27,7 +27,7 @@
 //! netif's carrier, address, route or DNS changed. Link-only events also go
 //! through `drivers::netdev::set_link_hook`.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use smoltcp::wire::IpAddress;
 use spin::Mutex;
 
@@ -324,6 +324,8 @@ pub(crate) fn reset_nic(id: u8) {
 }
 
 pub(crate) static STATS: [Stats; MAX_NETIF] = [const { Stats::new() }; MAX_NETIF];
+/// How often a NIC's carrier came and went.
+pub(crate) static CARRIER: [[AtomicU32; 2]; MAX_NETIF] = [const { [const { AtomicU32::new(0) }; 2] }; MAX_NETIF];
 
 // ── per-netif DHCP client state (/proc/net/nic) ─────────────────────────────
 

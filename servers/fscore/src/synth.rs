@@ -1102,7 +1102,8 @@ impl FileOps for Synth {
         let snap = match cached {
             Some(s) => s,
             None => {
-                let current = self.handle_current(ino.0, hgen, hpar, hep);
+                // In sysfs what goes away is a device.
+                let current = self.handle_current(ino.0, hgen, hpar, hep).map_err(|e| if self.name == "sysfs" { ENODEV } else { e });
                 // A handle that read before has its producer in the state; its version can only be old at offset 0.
                 let kind = if seq.is_some() && off != 0 { None } else { match self.kind_of(ino.0) {
                     Ok((Kind::Seq { next }, ver)) => {

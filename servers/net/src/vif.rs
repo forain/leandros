@@ -149,7 +149,7 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
         name[..2].copy_from_slice(b"lo");
         v[sid] = Some(Vif {
             netns: ns, ifindex: 1, name, kind: VifKind::Lo, admin_up: true, mtu: 65536, mac: [0; 6],
-            addrs: alloc::vec![([127, 0, 0, 1], 8)], addrs6: Vec::new(), routes6: Vec::new(), rxq: Default::default(), rxsrc: Default::default(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER,
+            addrs: alloc::vec![([127, 0, 0, 1], 8)], addrs6: Vec::new(), routes6: Vec::new(), rxq: Default::default(), rxsrc: Default::default(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER, report: crate::vifsel::Report::LO,
         });
         st.lo = Some(sid as Sid);
         st.sids.insert(0, sid as Sid);
@@ -205,6 +205,8 @@ pub(crate) fn free_vifs(list: &[(u16, Sid)]) {
     {
         let mut v = VIFS.lock();
         for &(_, sid) in list { if let Some(x) = v[sid as usize].take() { gone.push((x.netns, x.name)); } }
+        // A bridge may have lost its last port.
+        crate::vifsel::sync_carriers(&mut v);
     }
     for (ns, name) in gone { forget_ifctl(ns, &name); }
 }

@@ -109,6 +109,8 @@ pub struct Link {
     pub mtu: u32,
     pub up: bool,
     pub running: bool,
+    /// IFLA_OPERSTATE (IF_OPER_*).
+    pub oper: u8,
     pub loopback: bool,
     /// A tun/tap device (IFLA_INFO_KIND "tun").
     pub tap: bool,
@@ -197,8 +199,7 @@ pub fn link_msg(l: &Link, f6: u32, seq: u32, pid: u32) -> Vec<u8> {
     attr(&mut v, IFLA_ADDRESS, &l.mac);
     attr(&mut v, IFLA_BROADCAST, if l.loopback { &[0u8; 6] } else { &[0xff; 6] });
     attr(&mut v, IFLA_MTU, &l.mtu.to_ne_bytes());
-    // IF_OPER_UNKNOWN for lo, IF_OPER_UP / IF_OPER_DOWN otherwise.
-    attr(&mut v, IFLA_OPERSTATE, &[if l.loopback { 0 } else if l.running { 6 } else { 2 }]);
+    attr(&mut v, IFLA_OPERSTATE, &[l.oper]);
     attr(&mut v, IFLA_TXQLEN, &1000u32.to_ne_bytes());
     if l.veth && l.peer != 0 { attr(&mut v, IFLA_LINK, &l.peer.to_ne_bytes()); }
     {
@@ -960,7 +961,7 @@ pub fn current_links(ns: u16) -> Vec<Link> {
         let up = sched::ns::lo_admin_up(ns);
         v.push(Link {
             index: 1, name: String::from("lo"), mac: [0; 6], mtu: 65536,
-            up, running: up, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true,
+            up, running: up, oper: if up { 0 } else { 2 }, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true,
             addr: if up { Some(([127, 0, 0, 1], 8)) } else { None },
         });
         v.extend(super::tunbe::links(ns));
@@ -968,7 +969,7 @@ pub fn current_links(ns: u16) -> Vec<Link> {
     }
     v.push(Link {
         index: 1, name: String::from("lo"), mac: [0; 6], mtu: 65536,
-        up: true, running: true, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true, addr: Some(([127, 0, 0, 1], 8)),
+        up: true, running: true, oper: 0, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true, addr: Some(([127, 0, 0, 1], 8)),
     });
     for s in super::iface::snapshot() {
         v.push(Link {
@@ -977,7 +978,7 @@ pub fn current_links(ns: u16) -> Vec<Link> {
             mac: s.mac.unwrap_or([0; 6]),
             mtu: 1500,
             up: s.admin_up,
-            running: s.carrier && s.admin_up,
+            running: s.carrier && s.admin_up, oper: if s.carrier && s.admin_up { 6 } else { 2 },
             tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false,
             addr: if s.admin_up { s.addr } else { None },
         });
@@ -1013,11 +1014,11 @@ mod tests {
 
     fn links() -> Vec<Link> {
         alloc::vec![
-            Link { index: 1, name: "lo".into(), mac: [0; 6], mtu: 65536, up: true, running: true,
+            Link { index: 1, name: "lo".into(), mac: [0; 6], mtu: 65536, up: true, running: true, oper: 6,
                    tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true, addr: Some(([127, 0, 0, 1], 8)) },
             Link { index: 2, name: "eth0".into(), mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56], mtu: 1500,
-                   up: true, running: true, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: Some(([10, 0, 2, 15], 24)) },
-            Link { index: 3, name: "wifi0".into(), mac: [2; 6], mtu: 1500, up: true, running: false,
+                   up: true, running: true, oper: 6, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: Some(([10, 0, 2, 15], 24)) },
+            Link { index: 3, name: "wifi0".into(), mac: [2; 6], mtu: 1500, up: true, running: false, oper: 2,
                    tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: None },
         ]
     }
@@ -1159,7 +1160,7 @@ mod tests {
         let mut ls = Vec::new();
         for i in 0..100 {
             ls.push(Link { index: i + 1, name: alloc::format!("eth{}", i), mac: [1; 6], mtu: 1500,
-                           up: true, running: true, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: Some(([10, 0, 0, 1], 24)) });
+                           up: true, running: true, oper: 6, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: Some(([10, 0, 0, 1], 24)) });
         }
         let out = handle_request(&req(RTM_GETLINK, 0x301, 1), &ls, 1);
         assert!(out.len() > 2);
