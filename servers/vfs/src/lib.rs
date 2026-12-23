@@ -15039,11 +15039,14 @@ pub fn pipe_new(pid: u32, flags: u32, put: impl FnOnce([u32; 2]) -> bool) -> i32
     let inherited = flags & (O_CLOEXEC | O_NONBLOCK);
     let _end;
     let ring_idx = {
-        let me = cred_of(pid); // RUN_QUEUE: before the lock
+        let (payer, owner) = sched::cred::payer_and_owner();
+        let (uid, gid) = match owner {
+            Some(o) if pid == sched::current_tgid() => o,
+            _ => { let me = cred_of(pid); (me.euid, me.egid) } // RUN_QUEUE: before the lock
+        };
         let Some(buf) = pipe::new_buf() else { return -23 };
-        let payer = sched::cred::payer();
         _end = sched::ksync::MustFinish::new();
-        match pipe::new_pipe(buf, payer, xattr::FileMeta { mode: 0o600, uid: me.euid, gid: me.egid }) {
+        match pipe::new_pipe(buf, payer, xattr::FileMeta { mode: 0o600, uid, gid }) {
             Ok(i) => i,
             Err(e) => return pipe::no_pipe(e),
         }

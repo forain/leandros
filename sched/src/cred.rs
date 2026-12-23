@@ -91,10 +91,19 @@ fn may_signal(c: &Caller, t: &Task, sig: u32) -> bool {
 /// Who pays for a place in a table of all users ([`crate::share`]) that the calling task takes: its real user, or for a task in a
 /// user namespace the creator of the outermost one, so that a range of subordinate ids gives no more shares. Takes no lock of
 /// the scheduler. Before the first task, and with the credential snapshots switched off, the kernel pays.
-pub fn payer() -> crate::share::Payer {
+pub fn payer() -> crate::share::Payer { payer_and_owner().0 }
+
+/// [`payer`], and with one look the user and group that a new object of the calling task belongs to (its fsuid and fsgid).
+/// None for the owner: the task runs with a borrowed credential, or has no published one.
+pub fn payer_and_owner() -> (crate::share::Payer, Option<(u32, u32)>) {
     const LIFTS: u64 = 1 << crate::caps::CAP_SYS_ADMIN | 1 << crate::caps::CAP_SYS_RESOURCE;
-    let (uid, mut ns, caps) = crate::fsctx::with_current(|d| (d.cred.ruid, d.cred.userns, d.cred.caps[0])).unwrap_or((0, 0, LIFTS));
-    if ns == 0 { return crate::share::Payer { uid, privileged: caps & LIFTS != 0 }; }
+    let (uid, ns, caps, owner) = crate::fsctx::with_current(|d| (d.cred.ruid, d.cred.userns, d.cred.caps[0],
+        if d.borrows() { None } else { Some((d.cred.fsuid, d.cred.fsgid)) })).unwrap_or((0, 0, LIFTS, None));
+    (payer_of(uid, ns, caps & LIFTS != 0), owner)
+}
+
+fn payer_of(uid: u32, mut ns: crate::ns::NsId, lifts: bool) -> crate::share::Payer {
+    if ns == 0 { return crate::share::Payer { uid, privileged: lifts }; }
     loop {
         let up = crate::ns::parent(ns);
         if up == 0 { return crate::share::Payer { uid: crate::ns::owner(ns).0, privileged: false }; }

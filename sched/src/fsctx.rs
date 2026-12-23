@@ -87,6 +87,10 @@ pub static MISS: AtomicU64 = AtomicU64::new(0);
 pub fn set_enabled(on: bool) { ENABLED.store(on, Ordering::Relaxed); }
 
 impl Data {
+    /// Does the task run file-system calls with a credential that is not its own ([`borrow_cred`])?
+    #[inline]
+    pub(crate) fn borrows(&self) -> bool { self.borrowed.is_some() }
+
     /// The working directory, "/" when unset.
     #[inline]
     pub fn cwd_arc(&mut self) -> Arc<[u8]> {
