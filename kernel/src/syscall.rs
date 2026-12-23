@@ -2770,7 +2770,12 @@ fn dispatch_inner(
         SCHED_GETPARAM     => sys_sched_getparam(a0, a1),
         SCHED_SETAFFINITY  => sys_sched_setaffinity(a0, a1, a2),
         SCHED_GETAFFINITY  => sys_sched_getaffinity(a0, a1, a2),
-        SCHED_GET_PRIORITY_MAX | SCHED_GET_PRIORITY_MIN => 0,
+        // FIFO and RR have 1 to 99, the other classes only 0.
+        SCHED_GET_PRIORITY_MAX | SCHED_GET_PRIORITY_MIN => match a0 as i32 {
+            1 | 2 => if number == SCHED_GET_PRIORITY_MAX { 99 } else { 1 },
+            0 | 3 | 5 | 6 => 0,
+            _ => -22,
+        },
         SETPRIORITY        => sys_setpriority(a0, a1, a2),
         GETPRIORITY        => sys_getpriority(a0, a1),
         GETCPU             => sys_getcpu(a0, a1, a2),
@@ -4866,7 +4871,7 @@ fn sys_getrandom(buf_ptr: usize, count: usize, flags: usize) -> isize {
 /// sys_prctl(option, arg2..5) — process control.
 ///
 /// PR_SET_NAME (15) / PR_GET_NAME (16): per-thread name (sched::set_comm/comm_of).
-/// All others: return 0 (silently ignore).
+/// An option without an arm gets its answer from the table in `abi_noop`.
 fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isize {
     const PR_GET_SECCOMP: usize = 21;
     const PR_SET_SECCOMP: usize = 22;
@@ -4889,6 +4894,11 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
     const PR_SET_CHILD_SUBREAPER: usize = 36;
     const PR_GET_CHILD_SUBREAPER: usize = 37;
     const PR_CAP_AMBIENT: usize = 47;
+    const PR_GET_TIMING: usize = 13;
+    const PR_SET_TIMING: usize = 14;
+    const PR_GET_TIMERSLACK: usize = 30;
+    const PR_MCE_KILL_GET: usize = 34;
+    const PR_GET_THP_DISABLE: usize = 42;
     match option {
         PR_GET_KEEPCAPS => sched::caps::keepcaps(),
         PR_SET_KEEPCAPS => sched::caps::set_keepcaps(arg2),
@@ -4958,6 +4968,13 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
         // real one, so its page_size() was 0 and bottom showed every
         // process's memory as 0 B. On EINVAL it reads /proc/self/auxv.
         PR_GET_AUXV => -22,
+        // Statistical timing (0) is the only kind, here as on Linux.
+        PR_GET_TIMING => 0,
+        PR_SET_TIMING => if arg2 == 0 { 0 } else { -22 },
+        // The default of Linux in nanoseconds; setting it has no effect.
+        PR_GET_TIMERSLACK => 50_000,
+        PR_MCE_KILL_GET => 2, // PR_MCE_KILL_DEFAULT
+        PR_GET_THP_DISABLE => 0,
         // Accepted silently before set-ID exec existed; now that execve can
         // grant privileges it has to be honoured (exec_setid). Linux: only
         // the value 1 with the remaining arguments zero, and never unset.
@@ -4981,7 +4998,7 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
             2 => sched::seccomp::set_mode_filter(0, a3),
             _ => -22,
         },
-        _ => 0, // silently accept anything else
+        _ => abi_noop::prctl(option) as isize,
     }
 }
 
@@ -6576,12 +6593,18 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
 }
 
 /// `madvise(2)`. MADV_DONTNEED really drops the pages (see
-/// `AddressSpace::discard_range`); every other advice is a hint this kernel
-/// may ignore, MADV_FREE included (its contract allows the old data to stay).
+/// `AddressSpace::discard_range`). Advice without an implementation gets its
+/// answer from `abi_noop`: hints are accepted (MADV_FREE included, its contract
+/// allows the old data to stay), advice with a promised effect is EINVAL.
 fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     const MADV_DONTNEED: usize = 4;
     const MADV_DONTFORK: usize = 10;
     const MADV_DOFORK: usize = 11;
+    // Linux looks at the advice before the range.
+    if !matches!(advice, 0..=2 | MADV_DONTNEED | MADV_DONTFORK | MADV_DOFORK) {
+        let r = abi_noop::madvise(advice);
+        return if r != 0 { r as isize } else if addr & 0xFFF != 0 { -22 } else { 0 };
+    }
     if addr & 0xFFF != 0 { return -22; } // EINVAL
     // Linux: a DONTFORK range is not inherited by the child, DOFORK restores it.
     if (advice == MADV_DONTFORK || advice == MADV_DOFORK) && len != 0 {
@@ -6598,7 +6621,7 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
             None    => -22,
         };
     }
-    if advice != MADV_DONTNEED || len == 0 { return 0; }
+    if len == 0 { return 0; }
     match with_current_address_space_mut(|as_| as_.discard_range(addr, len)) {
         Some(true)  => 0,
         Some(false) => -12, // ENOMEM: part of the range is not mapped
@@ -13408,6 +13431,16 @@ fn net_fd_nonblock(pid: u32, fd: usize) -> bool {
     v >= 0 && v & 0x800 != 0
 }
 
+/// fcntl commands that a socket, an epoll or the console descriptor has no arm for.
+fn fcntl_rest(cmd: usize) -> isize {
+    match cmd {
+        1025 => 2,             // F_GETLEASE: F_UNLCK, there are no leases
+        1031 | 1032 => -9,     // F_SETPIPE_SZ / F_GETPIPE_SZ: not a pipe
+        1033 | 1034 => -22,    // F_ADD_SEALS / F_GET_SEALS: not a memfd
+        _ => abi_noop::fcntl(cmd) as isize,
+    }
+}
+
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     let pid = current_pid();
     if is_epoll_handle(fd) {
@@ -13460,7 +13493,7 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
                 let msg = make_vfs_msg(net_server::NET_GETFD, &[fd as u64]);
                 net_reply_val(&net_server::handle(&msg, pid))
             }
-            _ => 0,
+            _ => fcntl_rest(cmd),
         };
     }
     // Only the implicit console has the per-process stdio flags; an fd 0-2
@@ -13487,7 +13520,7 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
                 stdio_flags(sched::tgid_of(pid)) as isize
             }
             F_SETFL => { set_stdio_flags(pid, arg as u32); 0 }
-            _ => 0, // F_GETFD/F_SETFD/etc: no real close-on-exec semantics needed for stdio
+            _ => fcntl_rest(cmd), // F_GETFD/F_SETFD among them: no real close-on-exec semantics needed for stdio
         };
     }
     // F_GETFL/F_SETFL carry open(2) status flags: translate them between the
@@ -17716,7 +17749,7 @@ fn epoll_fcntl(epfd: usize, cmd: usize, arg: usize) -> isize {
                 None => -24, // EMFILE
             }
         }
-        _ => if EPOLL_FDS.lock().held(i, tgid).is_some() { 0 } else { -9 }, // F_GETFL/F_SETFL
+        _ => if EPOLL_FDS.lock().held(i, tgid).is_some() { fcntl_rest(cmd) } else { -9 }, // F_GETFL/F_SETFL among them
     }
 }
 
