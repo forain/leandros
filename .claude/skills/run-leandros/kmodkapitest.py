@@ -73,8 +73,10 @@ def main():
             last = [l for l in log.splitlines() if "KTEST" in l][-4:]
             print(f"no verdict within 240 s; guest state in {state}\n{out.strip()}\nlast [KTEST] lines: {last}")
         if EXPECT:
-            check(f"{KT}: expected report /{EXPECT}/", re.search(EXPECT, log) is not None, log[-300:])
-            check("no [WDOG] tick warning during the test", "[WDOG]" not in log)
+            m = re.search(EXPECT, log)
+            check(f"{KT}: expected report /{EXPECT}/", m is not None, log[-300:])
+            # The report ends the CPU's work for good; two seconds later the watchdog rightly says so, and a slow poll reads that too.
+            check("no [WDOG] tick warning before the report", "[WDOG]" not in (log[:m.start()] if m else log))
             print(f"ktest {KT} {arch}: {'PASS' if not fails else 'FAIL ' + ', '.join(fails)}")
             return 1 if fails else 0
         fails_in_log = [l for l in log.splitlines() if re.search(r"\[KTEST\] \S+(: | )FAIL( |$)", l)]

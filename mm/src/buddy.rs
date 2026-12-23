@@ -198,7 +198,7 @@ pub fn refuse_for_memory(extra: usize) -> bool {
 
 /// Memory parked behind unacked kernel-VA shootdowns (kva ranges/frames, kstack slots, module pages) is released (with a
 /// bounded wait) before a user allocation is refused or the OOM killer is reached.
-fn drain_kernel_parked() { crate::kva::drain(true); crate::kstack::drain(true); crate::kmodwin::try_drain(); }
+fn drain_kernel_parked() { crate::kva::drain(true); crate::kstack::drain(true); crate::kmodwin::try_drain(); crate::vheap::purge(false); }
 
 static USER_REFUSED: AtomicUsize = AtomicUsize::new(0);
 /// How many user-driven allocations were refused by the reserve.

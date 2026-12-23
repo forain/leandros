@@ -2,9 +2,14 @@
 use super::*;
 
 /// Physical address of a DMA-able kernel virtual address. `u64::MAX` for anything outside the
-/// direct map: module statics and bss live in the module window and cannot be DMA targets.
+/// direct map: module statics and bss live in the module window and cannot be DMA targets, and heap memory above 4 KiB may
+/// consist of scattered pages (`mm::vheap`; that refusal is logged). Any range inside one direct-map block is contiguous.
 #[no_mangle]
 pub extern "C" fn kapi_virt_to_phys(va: usize) -> u64 {
+    if mm::vheap::in_window(va) {
+        mm::vheap::refuse(va, 0, None);
+        return u64::MAX;
+    }
     let base = mm::mm_get_hhdm_offset() as usize;
     if va < base || va - base >= (1usize << 44) { return u64::MAX; }
     mm::virt_to_phys(va) as u64
@@ -49,13 +54,15 @@ pub extern "C" fn kapi_iounmap(va: usize, _len: usize) { if va != 0 { let _ = mm
 #[no_mangle]
 pub extern "C" fn kapi_dma_sync(va: usize, len: usize, dir: u32) {
     if len == 0 || dir > 4 { return; }
+    // Cache maintenance goes by virtual address: scattered heap pages are as good as any.
+    let scattered = mm::vheap::in_window(va);
     if dir >= 3 {
-        if kapi_virt_to_phys(va) == u64::MAX && !mm::kva::in_window(va) { return; }
+        if !scattered && kapi_virt_to_phys(va) == u64::MAX && !mm::kva::in_window(va) { return; }
         #[cfg(target_arch = "aarch64")]
         { if dir == 3 { mm::dma_cache::clean_range(va, len); } else { mm::dma_cache::invalidate_range(va, len); } }
         return;
     }
-    if kapi_virt_to_phys(va) == u64::MAX { return; }
+    if !scattered && kapi_virt_to_phys(va) == u64::MAX { return; }
     if dir != 1 { mm::dma_cache::sync_for_device(va, len); }
     if dir != 0 { mm::dma_cache::sync_for_cpu(va, len); }
 }
