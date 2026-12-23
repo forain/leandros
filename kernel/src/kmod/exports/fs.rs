@@ -198,6 +198,18 @@ pub fn fs_busy(owner: KmodId, handle: u64) -> bool {
     TYPES.lock().iter().find(|e| e.handle == handle as i64).map_or(false, busy)
 }
 
+/// Last step before the unload goes on: no lookup finds the type any more. False = in use after all.
+/// Without it a mount that looks the type up now would make the module's own unregister fail with EBUSY.
+pub fn fs_seal(handle: u64) -> bool {
+    let name = match TYPES.lock().iter().find(|e| e.handle == handle as i64) { Some(e) => e.name, None => return true };
+    crate::fstype::seal(name)
+}
+
+pub fn fs_unseal(handle: u64) {
+    let name = match TYPES.lock().iter().find(|e| e.handle == handle as i64) { Some(e) => e.name, None => return };
+    crate::fstype::unseal(name);
+}
+
 /// Failed init / forced release: take the type back (always possible once nothing is live).
 pub fn fs_release(handle: u64) -> bool {
     let name = match TYPES.lock().iter().find(|e| e.handle == handle as i64) { Some(e) => e.name, None => return true };
