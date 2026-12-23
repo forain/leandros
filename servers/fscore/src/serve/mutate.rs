@@ -86,12 +86,12 @@ impl Serve {
         let mut dir = Vec::new();
         let p = self.walk_inner(host, rel(self.pfx(), pf), pf, true, c, cx, want_chain.then_some(&mut chain), if creating { None } else { Some(&mut dir) })?;
         if !p.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
-        Ok(Pw { p, name: name.to_vec(), chain, trailing, dir })
+        Ok(Pw { p, name: name.to_vec(), chain, trailing, dir }) // bounded: name_max above
     }
 
     /// EBUSY when something is mounted on the name (Linux `is_local_mountpoint`).
     fn not_mounted_on(&self, host: &dyn Host, w: &Pw) -> Result<(), Wr> {
-        let mut at = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+        let mut at = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() }; // bounded: PATH_MAX
         if w.dir != b"/" { at.extend_from_slice(&w.dir); }
         at.push(b'/');
         at.extend_from_slice(&w.name);

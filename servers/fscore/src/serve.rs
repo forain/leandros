@@ -1623,7 +1623,7 @@ impl Serve {
         let (asks, mut moved) = (!self.canon.load(Relaxed), false);
         let crosses = |names: &[Vec<u8>], cp: &[u8], comps: &VecDeque<Vec<u8>>, links: u32| -> bool {
             if !host.may_lead(cp) { return false; }
-            let mut dir = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+            let mut dir = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() }; // bounded: PATH_MAX
             for n in names { dir.push(b'/'); dir.extend_from_slice(n); }
             if dir.is_empty() { dir.push(b'/'); }
             let Some(mut to) = host.step_leads(full, &dir, cp) else { return false };
@@ -1747,7 +1747,7 @@ impl Serve {
         if !n.v.attr.is_dir() { return Err(Some(ENOTDIR)); }
         if !self.mayf(lc.cred(), &n.v, xattr::MAY_EXEC) { return Err(Some(EACCES)); }
         if n.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(n.ino), Access::Search, lc.cx()).map_err(Some)?; }
-        let mut p = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+        let mut p = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() }; // bounded: PATH_MAX
         if at != b"/" { p.extend_from_slice(&at); }
         if p.is_empty() { p.push(b'/'); }
         Ok((p, links))
@@ -2927,7 +2927,7 @@ impl Serve {
         struct Sink { ents: Vec<(Vec<u8>, u64, DirKind)>, next: u64 }
         impl DirSink for Sink {
             fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
-                if !name.contains(&b'/') { self.ents.push((name.to_vec(), ino.0, kind)); }
+                if !name.contains(&b'/') { self.ents.push((name.to_vec(), ino.0, kind)); } // bounded: a name in a directory
                 self.next = next; true
             }
         }

@@ -107,9 +107,9 @@ impl Snapshot {
     /// Empty, with room for `n` mounts.
     fn with_room(n: usize) -> Box<Snapshot> {
         Box::new(Snapshot {
-            first: Vec::with_capacity(n.min(PIECE)),
-            lens: Vec::with_capacity(n.min(PIECE)),
-            more: (1..n.div_ceil(PIECE)).map(|i| Vec::with_capacity((n - i * PIECE).min(PIECE))).collect(),
+            first: Vec::with_capacity(n.min(PIECE)), // bounded: a page
+            lens: Vec::with_capacity(n.min(PIECE)), // bounded: a page
+            more: (1..n.div_ceil(PIECE)).map(|i| Vec::with_capacity((n - i * PIECE).min(PIECE))).collect(), // bounded: a page each
         })
     }
     /// [`Snapshot::with_room`], or `None` when memory is short.
