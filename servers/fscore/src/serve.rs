@@ -385,13 +385,32 @@ pub struct LazyCred<'a> {
     bx: Option<&'a Cx>,
     c: core::cell::OnceCell<xattr::Cred>,
     x: core::cell::OnceCell<Cx>,
+    /// The device node an open answered with its number (`-DEVNODE_BASE` codes).
+    node: core::cell::Cell<DevNode>,
+}
+/// Which inode of a mount a device was opened through. `ino` 0: not known.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct DevNode { pub ino: u64, pub gen: u32 }
+impl DevNode {
+    /// From the reply of a `VFS_OPEN` message (behind the result code).
+    pub fn of_reply(m: &Message) -> DevNode {
+        let mut i = [0u8; 8];
+        let mut g = [0u8; 4];
+        i.copy_from_slice(&m.data[8..16]);
+        g.copy_from_slice(&m.data[16..20]);
+        DevNode { ino: u64::from_le_bytes(i), gen: u32::from_le_bytes(g) }
+    }
+    fn put(self, m: &mut Message) {
+        m.data[8..16].copy_from_slice(&self.ino.to_le_bytes());
+        m.data[16..20].copy_from_slice(&self.gen.to_le_bytes());
+    }
 }
 impl<'a> LazyCred<'a> {
     pub fn new(host: &'a dyn Host, pid: u32) -> Self {
-        LazyCred { host, pid, bc: None, bx: None, c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new() }
+        LazyCred { host, pid, bc: None, bx: None, c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default() }
     }
     fn built(host: &'a dyn Host, pid: u32, c: &'a xattr::Cred, cx: &'a Cx) -> Self {
-        LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new() }
+        LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default() }
     }
     /// The credential was materialised (so a walk cannot be cred-independent).
     fn is_built(&self) -> bool { self.bc.is_some() || self.c.get().is_some() }
@@ -1727,6 +1746,10 @@ impl Serve {
     /// means "take the message path" (create, O_TMPFILE, canon mounts, owner gate, symlinks, `..`, chroot): nothing
     /// observable happened. `Some(v)` is the value `handle(VFS_OPEN)` would put in the reply (fid, `-errno`, device/FIFO code).
     pub fn open_direct(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
+        self.open_direct_node(host, full, flags, pid, &mut DevNode::default())
+    }
+    /// [`Serve::open_direct`], and into `dev` the node when the answer is a device code.
+    pub fn open_direct_node(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32, dev: &mut DevNode) -> Option<i64> {
         if flags & O_CREAT != 0 || flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000)
             || self.owner_gate.load(SeqCst) != 0 { return None; }
         if self.canon.load(Relaxed) { return self.open_direct_canon(host, full, flags, pid); }
@@ -1738,6 +1761,7 @@ impl Serve {
             Err(Wr::Redirect) => return None,
         };
         let v = self.open_finish_v(host, node, full, flags, &lc, false, &[]);
+        *dev = lc.node.get();
         // Generation mismatch (inode number reused since the lookup): nothing observable happened; the message path retries.
         if v == ESTALE.neg() { return None; }
         Some(v)
@@ -1875,7 +1899,8 @@ impl Serve {
     fn open_finish(&self, host: &dyn Host, msg: &Message, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8], budget: u32) -> Message {
         let ino = node.ino;
         let r = self.open_finish_v(host, node, full, flags, lc, want_canon, canon_path);
-        if r != ESTALE.neg() { return reply(r); }
+        let rep = |r: i64| { let mut m = reply(r); if r <= -DEVNODE_BASE && r > -FIFO_BASE { lc.node.get().put(&mut m); } m };
+        if r != ESTALE.neg() { return rep(r); }
         // The inode number was freed and reused between the lookup and the open (generation mismatch): drop the
         // stale cached view and look the name up once more (Linux LOOKUP_REVAL).
         self.drop_inode(ino);
@@ -1885,7 +1910,7 @@ impl Serve {
         let walked = if want_canon { self.walk_inner(host, self.rl(full), full, follow, cred, lc.cx(), None, Some(&mut fresh)) }
                      else { self.walk(host, self.rl(full), full, follow, cred, lc.cx()) };
         match walked {
-            Ok(n) => reply(self.open_finish_v(host, n, full, flags, lc, want_canon, &fresh)),
+            Ok(n) => rep(self.open_finish_v(host, n, full, flags, lc, want_canon, &fresh)),
             // The name vanished with the old inode: an O_CREAT open creates it (Linux does).
             Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 && !self.is_ro() && self.fs.trait_mutations() =>
                 self.open_create(host, msg, full, cred, lc.cx(), budget),
@@ -1922,6 +1947,7 @@ impl Serve {
                 }
                 let rd = node.v.attr.rdev;
                 if kind == S_IFCHR && rd as u32 == 0 { return erv(ENXIO); } // whiteout
+                lc.node.set(DevNode { ino: node.ino, gen: node.v.attr.gen });
                 return rv(-(DEVNODE_BASE + (((kind == S_IFBLK) as i64) << 32 | (rd & 0xFFFF_FFFF) as i64)));
             }
             _ => return erv(ENXIO),

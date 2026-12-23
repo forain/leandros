@@ -38,6 +38,7 @@
 
 #![no_std]
 
+use fscore::serve::DevNode;
 use ipc::{Message, port};
 use spin::Mutex;
 use alloc::vec::Vec;
@@ -11121,9 +11122,10 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
 /// One open(2) on the mount behind `port`: straight into an fscore mount when it allows (no message, no handle
 /// prologue), else the VFS_OPEN message. `raw` is the path exactly as the caller gave it, `fwd_ptr` the pointer a
 /// message would carry. Returns the reply's value (`file_id_raw`).
-fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, flags: u32, mode: u32) -> i64 {
+/// `dev`: of a device code, the node it came from.
+fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, flags: u32, mode: u32, dev: &mut DevNode) -> i64 {
     if raw_ok {
-        if let Some(Some(v)) = fscore::serve::with_direct_open(port, |sv| sv.open_direct(&FSCORE_HOST, raw, flags as u64, pid)) { return v; }
+        if let Some(Some(v)) = fscore::serve::with_direct_open(port, |sv| sv.open_direct_node(&FSCORE_HOST, raw, flags as u64, pid, dev)) { return v; }
     }
     let mut proxy = Message::empty();
     proxy.tag = VFS_OPEN;
@@ -11132,6 +11134,7 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
     // Forward the real creation mode (a hardcoded 0 was invisible only because f2fs ignored it).
     proxy.data[16..24].copy_from_slice(&(mode as u64).to_le_bytes());
     let reply = call_port(port, proxy);
+    *dev = DevNode::of_reply(&reply);
     i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]))
 }
 
@@ -11241,12 +11244,13 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     // /dev as a memfs instance: a plain node below /dev goes straight to its mount's direct entry, ahead of the RAMFS
     // chain and the per-open route scan (the result is the same either way: such a path is the mount's).
     let mut dev_pre: Option<(u32, i64)> = None;
+    let mut dev_node = DevNode::default();
     if raw_ok && self_link.is_none() && devtmpfs::on() && path.starts_with(b"/dev/") && !dev_special(path) {
         // A changed table settles at once; a disk the registry has not mirrored yet (the driver-polling half of
         // `pending`) matters only to a node that is missing (ENOENT) or a block node (it may be gone).
         if devtmpfs::dirty() { devtmpfs::settle(); }
         if let Some(port) = dev_route_port() {
-            let go = || fscore::serve::with_direct(port, |sv| sv.open_direct(&FSCORE_HOST, &pbuf[..plen], flags as u64, pid));
+            let mut go = || fscore::serve::with_direct(port, |sv| sv.open_direct_node(&FSCORE_HOST, &pbuf[..plen], flags as u64, pid, &mut dev_node));
             let mut r = go();
             if let Some(Some(v)) = r {
                 let blk = v <= -DEVNODE_BASE && v > -FIFO_BASE && (-v - DEVNODE_BASE) >> 32 & 1 == 1;
@@ -11391,7 +11395,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                         drop(tmp);
                         // A device node on a nodev tmpfs mount is not openable (Linux: EACCES).
                         if tmpfs_flags_of(path) & TMPFS_MS_NODEV != 0 { return err_reply(-13); }
-                        return devnode_open(pid, blk, rdev, flags, mode);
+                        return devnode_open(pid, blk, rdev, flags, None);
                     }
                     // A named FIFO: a pipe ring keyed by the entry's 64-bit object serial (never reused, never wraps), like a mounted filesystem's FIFO. Opened after the locks drop.
                     if tmp[idx].is_fifo && flags & O_PATH == 0 {
@@ -11954,7 +11958,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
             if found.is_none() {
                 if let Some(port) = find_mount_port(path) {
-                    let file_id_raw = mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode);
+                    let file_id_raw = mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode, &mut dev_node);
                     if file_id_raw <= -FIFO_BASE {
                         match fifo_open(port, (-file_id_raw - FIFO_BASE) as u64, flags, path) {
                             Ok((k, w)) => { found = Some(k); fifo_pending = w; }
@@ -11963,7 +11967,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     } else {
                     if file_id_raw <= -DEVNODE_BASE {
                         let v = (-file_id_raw - DEVNODE_BASE) as u64;
-                        return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, mode);
+                        return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, Some((port, dev_node, path)));
                     }
                     if file_id_raw < 0 {
                         return make_reply(file_id_raw);
@@ -11978,7 +11982,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         // Only mounts should be checked if we are NOT looking up RAMFS
         let routed = match dev_pre {
             Some(r) => Some(r),
-            None => find_mount_port(path).map(|port| (port, mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode))),
+            None => find_mount_port(path).map(|port| (port, mount_open(port, &pbuf[..plen], raw_ok, fwd_ptr, pid, flags, mode, &mut dev_node))),
         };
         if let Some((port, file_id_raw)) = routed {
             if file_id_raw <= -FIFO_BASE {
@@ -11989,7 +11993,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             } else {
             if file_id_raw <= -DEVNODE_BASE {
                 let v = (-file_id_raw - DEVNODE_BASE) as u64;
-                return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, mode);
+                return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, Some((port, dev_node, path)));
             }
             if file_id_raw < 0 {
                 return make_reply(file_id_raw);
@@ -17887,7 +17891,27 @@ pub fn fifo_wait_ready(w: FifoWait) -> bool {
 /// The poll-wake bit a blocked FIFO open parks on (the opposite end's open wakes `pipe_rkey(ring)`).
 pub fn fifo_wait_mask(w: FifoWait) -> u64 { sched::poll_key_bit(pipe_rkey(w.0)) }
 
-fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, _mode: u32) -> Message {
+/// Path a descriptor of `kind` has when nothing else is known, where the kind tells it.
+fn dev_kind_name(kind: &VnodeKind) -> Option<&'static [u8]> {
+    Some(match kind {
+        VnodeKind::DevNull => b"/dev/null",
+        VnodeKind::DevZero => b"/dev/zero",
+        VnodeKind::DevFull => b"/dev/full",
+        VnodeKind::DevMem { .. } => b"/dev/mem",
+        VnodeKind::DevWatchdog => b"/dev/watchdog",
+        VnodeKind::DevUrandom => b"/dev/urandom",
+        VnodeKind::DevVt { vt, .. } => match vt {
+            0 => b"/dev/tty0", 1 => b"/dev/tty1", 2 => b"/dev/tty2", 3 => b"/dev/tty3",
+            4 => b"/dev/tty4", 5 => b"/dev/tty5", _ => b"/dev/tty6",
+        },
+        _ => return None,
+    })
+}
+
+/// Open the device behind a node that the mount at `from.0` answered (`from`: port, node, path; None: a node of the tmpfs pool).
+/// The description remembers the node, so that fstat and /proc/self/fd tell the one that was opened, as on Linux: a copy
+/// made by mknod has attributes and a name of its own.
+fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, from: Option<(u32, DevNode, &[u8])>) -> Message {
     if exec_regular_only() { return err_reply(-13); } // kernel exec open: regular files only, no driver open
     let (major, minor) = dev_major_minor(rdev as u64);
     // devpts slaves (majors 136..143) are served by the pty pool, not the char table.
@@ -17901,25 +17925,32 @@ fn devnode_open(pid: u32, is_blk: bool, rdev: u32, flags: u32, _mode: u32) -> Me
             Err(e) => return err_reply(e),
         }
     };
-    install_dev_fd(pid, kind, flags)
+    // A pty end is known by its pair (devpts, VT sessions), and what /dev/tty (5:0) opens by the terminal it stands for.
+    let from = from.filter(|f| f.1.ino != 0 && !matches!(kind, VnodeKind::Pty { .. }) && (is_blk || (major, minor) != (5, 0)));
+    let id = match from {
+        Some((port, n, path)) => ofd::alloc_dev(ofd::DevAt { port, gen: n.gen, ino: n.ino }, if dev_kind_name(&kind) == Some(path) { None } else { Some(path) }),
+        None => ofd::alloc(),
+    };
+    install_dev_fd(pid, kind, flags, id)
 }
 
 /// Install a freshly opened device in the caller's fd table (the tail of `handle_open` for
 /// a node that reached its driver through `devnode_open`).
-fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32) -> Message {
+fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32, ofd_id: u32) -> Message {
     let installed = {
         let mut tbls = TblSlot::new();
         match get_or_create(pid, &mut tbls) {
             None => Err(-23),
             Some(tbl) => match tbl.alloc_fd() {
                 None => Err(-24),
-                Some(fd) => { tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc() }); Ok(fd) }
+                Some(fd) => { tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd_id }); Ok(fd) }
             },
         }
     };
     match installed {
         Ok(fd) => val_reply(fd as u64),
         Err(e) => {
+            ofd::put(ofd_id);
             match kind {
                 VnodeKind::DynamicDevice { port, dev_id, open_id } => device_close(port, dev_id, open_id),
                 VnodeKind::Pty { pair, is_master } => tty_server::pty::drop_ref(pair as usize, is_master),
@@ -20063,11 +20094,11 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
 
     if stat_ptr == 0 { return err_reply(-14); }
 
-    let kind = {
+    let (kind, ofd_id) = {
         let mut tbls = TblSlot::new();
         let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
         if !tbl.fds.used(fd) { return err_reply(-9); }
-        tbl.fds[fd].kind
+        (tbl.fds[fd].kind, tbl.fds[fd].ofd)
     };
 
     // A mounted file's real type, size and owner live in the mount server's
@@ -20089,6 +20120,21 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
         let r = call_port(port, proxy);
         if reply_val(&r) == 0 { *dev_out = Some(mount_dev_by_port(port)); }
         return r;
+    }
+
+    // A device opened through a node of a served mount: the attributes that node has now. An unlinked one has no inode
+    // any more: then what the kind of the device tells.
+    if let Some(d) = ofd::dev_of(ofd_id) {
+        if let Some(v) = fscore::serve::get(d.port).and_then(|sv| sv.iview(&FSCORE_HOST, d.ino, None, None).ok()) {
+            if v.gen == d.gen && matches!(v.attr.mode & 0o170000, S_IFCHR | 0o060000) {
+                let mut a = v.attr;
+                // (Linux says 0. Programs of this system size a disk by it, see below.)
+                if let VnodeKind::BlockDev { dev, .. } = kind { a.size = block::dev_size(dev); }
+                fscore::serve::Host::write_stat(&FSCORE_HOST, stat_ptr as u64, d.ino, &a);
+                *dev_out = Some(mount_dev_by_port(d.port));
+                return ok_reply();
+            }
+        }
     }
 
     // A block device node. `S_IFBLK` is load-bearing: `fs::metadata().is_file()`
@@ -20667,7 +20713,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 }
 
 enum FdInfo { Static(&'static [u8]), Pipe(usize), RamData(*const u8), TmpIdx(usize),
-              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId), SysDir(u16, u8), Dev(u32, u32), Bad }
+              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId), SysDir(u16, u8), Dev(u32, u32), Node(u32), Bad }
 
 fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) -> Message {
     if buf_ptr == 0 || buf_len == 0 { return err_reply(-14); }
@@ -20697,6 +20743,8 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
         let (mut tbls, mut own) = (TblSlot::new(), None);
         let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
         match &ent.kind {
+            // A device opened through a node with a name of its own.
+            k if !matches!(k, VnodeKind::MountedFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::Pipe { .. }) && ofd::name_of(ent.ofd, &mut []) != 0 => FdInfo::Node(ent.ofd),
             VnodeKind::DevNull => FdInfo::Static(b"/dev/null"),
             VnodeKind::DevZero => FdInfo::Static(b"/dev/zero"),
             VnodeKind::DevFull => FdInfo::Static(b"/dev/full"),
@@ -20766,6 +20814,17 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
     };
     match info {
         FdInfo::Bad => err_reply(-9),
+        FdInfo::Node(id) => {
+            let Some(mut p) = try_zeroed(HOST_PATH_MAX) else { return err_reply(-12) };
+            let n = ofd::name_of(id, &mut p).min(p.len());
+            if n == 0 { return err_reply(-9); } // closed meanwhile
+            p.truncate(n);
+            let there = ofd::dev_of(id).and_then(|d| fscore::serve::get(d.port)?.iview(&FSCORE_HOST, d.ino, None, None).ok().map(|v| v.gen == d.gen && v.attr.nlink != 0));
+            if there != Some(true) && p.try_reserve(10).is_ok() { p.extend_from_slice(b" (deleted)"); }
+            let c = p.len().min(buf_len);
+            unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, p.as_ptr(), c); }
+            val_reply(c as u64)
+        }
         FdInfo::Dev(port, dev_id) => {
             // Unregistered while open (a hot-unplugged input device): the node is gone.
             let p = cdev::path_of_port(port, dev_id).map_or(&b"/dev/unknown (deleted)"[..], |p| p.as_bytes());
