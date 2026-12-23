@@ -63,6 +63,7 @@ extern "C" {
     pub fn kill(pid: c_int, sig: c_int) -> c_int;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     pub fn _exit(code: c_int) -> !;
+    pub fn setresuid(r: u32, e: u32, s: u32) -> c_int;
     pub fn ftruncate(fd: c_int, len: i64) -> c_int;
     pub fn socketpair(domain: c_int, ty: c_int, proto: c_int, sv: *mut c_int) -> c_int;
     pub fn sendmsg(fd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
@@ -109,6 +110,7 @@ const I915_GEM_EXECBUFFER2_WR: c_ulong = 0xC040_6469;
 const I915_GEM_CONTEXT_CREATE_EXT: c_ulong = 0xC010_646D;
 const I915_GEM_CONTEXT_DESTROY: c_ulong = 0x4008_646E;
 const I915_GEM_CONTEXT_GETPARAM: c_ulong = 0xC018_6474;
+const I915_GEM_CONTEXT_SETPARAM: c_ulong = 0xC018_6475;
 const I915_GEM_VM_CREATE: c_ulong = 0xC010_647A;
 const I915_GEM_VM_DESTROY: c_ulong = 0x4010_647B;
 const I915_REG_READ: c_ulong = 0xC010_6471;
@@ -622,6 +624,24 @@ unsafe fn coherency(fd: c_int) {
     coh_cross_engine(fd);
     coh_two_process(fd);
     ctx_engine_slots(fd);
+    ctx_priority(fd);
+}
+
+/// CONTEXT_PARAM_PRIORITY: above 0 only with CAP_SYS_NICE, below for everybody.
+unsafe fn ctx_priority(fd: c_int) {
+    let set = |v: i64| {
+        let mut p = CtxParam { ctx: 0, size: 0, param: 0x6, value: v as u64 };
+        io(fd, I915_GEM_CONTEXT_SETPARAM, &mut p)
+    };
+    report(b"ctx_priority_raise_with_cap", set(100).is_ok() && set(0).is_ok());
+    let pid = fork();
+    if pid == 0 {
+        let ok = setresuid(1000, 1000, 1000) == 0 && set(1) == Err(1) && set(-1).is_ok() && set(0).is_ok();
+        _exit(if ok { 0 } else { 1 });
+    }
+    let mut st = -1;
+    waitpid(pid, &mut st, 0);
+    report(b"ctx_priority_raise_eperm", pid > 0 && st == 0);
 }
 
 /// One logical context per engine-map slot (lane/compfix). iris on gen9

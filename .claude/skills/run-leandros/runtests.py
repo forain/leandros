@@ -1250,7 +1250,7 @@ SUITES = {
     # lane v4l2gaps: the V4L2 compliance tool (Alpine v4l-utils) against the vdec-test node with asynchronous jobs.
     "v4l2comp": ["/usr/bin/v4l2-compliance -d /dev/video13"],
     # Fake UVC camera (module uvc, uvc.fake=1): the real capture path through kernel/src/v4l2/camera.rs.
-    "uvc": ["/bin/camtest --probe", "/bin/camtest 8"],
+    "uvc": ["/bin/camtest --probe", "/bin/camtest 8", "/bin/camtest --reopen"],
     # Synthetic sysfs: /sys/class/{drm,input} and the /sys/dev/char node
     # identity libdrm/udev consumers read (lane sysfs).
     "sysfs": [SYSFS_CHECK, "/bin/mnttest sysfsbind", "/bin/mnttest sysfspoll", "/bin/mnttest sysfsmodparam"],

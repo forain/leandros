@@ -3491,6 +3491,15 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         // This is a device mapping — map the physical address directly.
         if eager_too_big { return -22; }
         //
+        // Offset 0 of a DRM node is the firmware framebuffer: no page past its end.
+        if off == 0 {
+            if let Some(vfs::VnodeKind::DynamicDevice { port, dev_id, .. }) = kind {
+                if vfs::dynamic_device_major(port, dev_id) == Some(226) {
+                    let size = drivers::framebuffer::get_hardware_fb_info().map_or(0, |(_, _, h, p)| p as usize * h as usize);
+                    if len > (size + 4095) & !4095 { return -22; }
+                }
+            }
+        }
         // WRITECOMBINE rather than NOCACHE: on AArch64 NOCACHE means Device
         // memory (MAIR index 3), which forbids unaligned access and is wrong for
         // a buffer userspace memcpys through. WRITECOMBINE is Normal
@@ -15946,6 +15955,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // `prime_export_acquire` and `install_dmabuf_vmo`).
     // struct drm_prime_handle { u32 handle@0; u32 flags@4; s32 fd@8; } = 12 bytes.
     const DRM_IOCTL_PRIME_HANDLE_TO_FD: usize = 0xC00C642D;
+    use syncfile_ioctl::DRM_MAJOR;
     const DRM_IOCTL_PRIME_FD_TO_HANDLE: usize = 0xC00C642E;
     if cmd == DRM_IOCTL_PRIME_HANDLE_TO_FD {
         if arg == 0 || !validate_user_buf(arg, 12) { return -14; } // EFAULT
@@ -15958,16 +15968,9 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         const DRM_CLOEXEC: u32 = 0x2;
         let prime_flags = match sched::uaccess::read_user::<u32>(arg + 4) { Some(v) => v, None => return -14 };
         let open_cloexec: u64 = if prime_flags & DRM_CLOEXEC != 0 { 0x8_0000 } else { 0 };
-        // Scope the lookup to the calling open, exactly as every other
-        // handle-consuming virtgpu ioctl does (b80ab5a). A card/render fd
-        // carries a per-open identity; anything else resolves to 0, which
-        // `blob_lookup` treats as "no identity to check in either direction" —
-        // the same rule the legacy Driver::handle path already relies on. Dumb
-        // buffers are unscoped either way, by the note on `open_may_reach`.
-        let open_id = match vfs::vfs_get_node_kind(pid, fd) {
-            Some(vfs::VnodeKind::DynamicDevice { open_id, .. }) => open_id,
-            _ => 0,
-        };
+        // The handle is one of the open behind `fd`, which must be a DRM node.
+        let drm = match vfs::device_ref(pid, fd, DRM_MAJOR) { Ok(d) => d, Err(e) => return e };
+        let open_id = drm.open_id();
         // Takes ONE reference on the BO object, which this syscall now owns and
         // must dispose of on every path: `install_dmabuf_vmo` accepts it on
         // success, `bo_release_exported` takes it back on failure. That
@@ -16016,7 +16019,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         }
         // The tmpfs fd table is keyed by TGID: vfs::handle canonicalises caller_pid
         // via sched::tgid_of, so the fd just opened lives in the *process* table,
-        // not this thread's. install_dmabuf_vmo/dmabuf_handle_of index the table
+        // not this thread's. install_dmabuf_vmo/dmabuf_obj_of index the table
         // directly (find_tbl, no remap), so they MUST be handed the same TGID — a
         // compositor issues PRIME from a render thread whose TID != TGID (this is
         // exactly why cosmic-comp's first few exports, on the main thread, worked
@@ -16030,9 +16033,9 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         } else { None };
         let installed = match sg_pages {
             Some(pages) => vfs::install_dmabuf_vmo_pages(vpid, newfd as usize, pages,
-                                                          backing.len, backing.obj, handle),
+                                                          backing.len, backing.obj),
             None => vfs::install_dmabuf_vmo(vpid, newfd as usize, backing.phys, n_pages,
-                                            backing.len, backing.obj, handle),
+                                            backing.len, backing.obj),
         };
         if !installed {
             // Never leak the ephemeral node/fd on the failure path: close the fd
@@ -16068,31 +16071,17 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         if arg == 0 || !validate_user_buf(arg, 12) { return -14; } // EFAULT
         let dfd = match sched::uaccess::read_user::<i32>(arg + 8) { Some(v) => v, None => return -14 };
         // Same TGID canonicalisation as HANDLE_TO_FD: the dmabuf fd lives in the
-        // process (TGID) table, but dmabuf_handle_of indexes it directly.
+        // process (TGID) table, but dmabuf_obj_of indexes it directly.
         let tgid = sched::tgid_of(pid);
-        let exporter_handle = match vfs::dmabuf_handle_of(tgid, dfd as usize) {
-            Some(h) => h,
-            None => return -22, // EINVAL
-        };
-        // A blob is reachable only by the open that owns a handle on it, so the
-        // importer needs a handle of its own (`prime_import_blob`); echoing the
-        // exporter's handle is right only for a dumb buffer, whose handles are
-        // global. The import is scoped to the calling open exactly as the
-        // export above is.
-        let open_id = match vfs::vfs_get_node_kind(pid, fd) {
-            Some(vfs::VnodeKind::DynamicDevice { open_id, .. }) => open_id,
-            _ => 0,
-        };
-        // A dumb / virgl 3D object gets a per-open alias the same way
-        // (`prime_import_dumb`): echoing the exporter's number let the
-        // importer's GEM_CLOSE retire the exporter's handle.
-        let obj = vfs::dmabuf_obj_of(tgid, dfd as usize);
-        let handle = obj
-            .and_then(|obj| drivers::drm_device_interface::prime_import_blob(obj, open_id))
-            .or_else(|| obj.and_then(|obj| drivers::drm_device_interface::prime_import_dumb(obj, open_id)))
-            .unwrap_or(exporter_handle);
+        let drm = match vfs::device_ref(pid, fd, DRM_MAJOR) { Ok(d) => d, Err(e) => return e };
+        let open_id = drm.open_id();
+        let Some(obj) = vfs::dmabuf_obj_of(tgid, dfd as usize) else { return -22 }; // EINVAL
+        // Handles belong to one open: the importer gets its own on the object,
+        // or the one it already has (`prime_import_blob`, `prime_import_dumb`).
+        let Some(handle) = drivers::drm_device_interface::prime_import_blob(obj, open_id)
+            .or_else(|| drivers::drm_device_interface::prime_import_dumb(obj, open_id)) else { return -22 };
         if FD_PROVENANCE_BT { prime_import_note(open_id, handle, user_backtrace(frame_ptr)); }
-        drivers::i915::ptecheck_fd_to_handle(dfd, open_id, obj, handle);
+        drivers::i915::ptecheck_fd_to_handle(dfd, open_id, Some(obj), handle);
         return if sched::uaccess::write_user(arg, handle) { 0 } else { -14 };
     }
 
