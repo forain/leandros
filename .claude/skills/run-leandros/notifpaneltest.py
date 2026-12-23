@@ -136,7 +136,7 @@ try:
 
     # Handshake info: short commands only (long serial command lines get mangled).
     HS = {}
-    for f in (PANELLOG, "/tmp/cosmic-session-1000.log", "/tmp/cosmic-notifications-1000.log"):
+    for f in (PANELLOG, "/run/user/1000/cosmic-session.log", "/tmp/cosmic-notifications-1000.log"):
         o = sh(f"grep -aE 'otifications daemon|on fd|panel dbus|start notif|notifications applet' {f} | cut -c1-160 | head -n 8", 30)
         cb.log("HS", f, tail(o, 1400))
         HS[f] = o

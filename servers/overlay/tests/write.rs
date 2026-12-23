@@ -211,3 +211,41 @@ fn recycled_upper_ino_is_a_new_node() {
     assert_eq!(ls(&o, e), [".", ".."]);
     assert_eq!(lk(&o, e, "x").err(), Some(ENOENT));
 }
+
+/// The caller of the opens below: uid 1000, or root.
+struct Caller(u32);
+impl fscore::serve::Host for Caller {
+    fn cred(&self, _: u32) -> xattr::Cred { xattr::Cred::new(self.0, self.0) }
+    fn cstr<'a>(&self, _: u64) -> &'a [u8] { b"" }
+    fn put(&self, _: u64, _: &[u8]) -> bool { true }
+    fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+    fn write_statfs(&self, _: u64, _: &StatFs) {}
+    fn now_ns(&self) -> u64 { 0 }
+    fn strict_links(&self) -> bool { false }
+    fn redirect(&self, _: &[u8], _: &[u8]) {}
+}
+
+/// Truncating at the open asks for write permission in every access mode, before a file of the lower layer is copied up.
+#[test]
+fn truncating_open_needs_write_permission() {
+    const O_TRUNC: u64 = 0o1000;
+    let (up, lo, o) = setup();
+    let f = lo.lookup(lo.root(), b"f", &cx()).unwrap().ino;
+    lo.setattr(f, &SetAttr { mask: sa::SIZE, size: 5, ..SetAttr::default() }, &cx()).unwrap();
+    let sv = fscore::serve::Serve::new(o, "/mnt");
+    let open = |uid: u32, flags: u64| {
+        let r = sv.open_direct(&Caller(uid), b"/mnt/f", flags, 1).expect("answered without the message path");
+        if r >= 0 { sv.close_direct(r as u64); }
+        r
+    };
+    for flags in [O_TRUNC, 1, 1 | O_TRUNC, 2, 2 | O_TRUNC, 3, 3 | O_TRUNC] {
+        assert_eq!(open(1000, flags), -13, "flags {flags:o}");
+        assert!(up.lookup(up.root(), b"f", &cx()).is_err(), "flags {flags:o}: copied up");
+    }
+    assert!(open(1000, 0) >= 0);
+    assert_eq!(lo.getattr(f).unwrap().size, 5);
+    // Who may write the file empties it, in the upper layer.
+    assert!(open(0, O_TRUNC) >= 0);
+    assert_eq!(up.lookup(up.root(), b"f", &cx()).unwrap().attr.size, 0);
+    assert_eq!(lo.getattr(f).unwrap().size, 5);
+}

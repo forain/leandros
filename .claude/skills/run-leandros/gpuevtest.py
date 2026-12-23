@@ -58,7 +58,7 @@ scan)
       b=$(tr '\000' '\n' < $p/environ 2>/dev/null | grep '^ICED_BACKEND=')
       echo "P|${p#/proc/}|$c|$l|$n|$b"
     done
-    grep -a 'GL_RENDERER=' /tmp/greeter.log | tail -n 1 | while IFS= read -r x; do echo "L|cosmic-comp|$x"; done
+    grep -a 'GL_RENDERER=' /var/log/greetd.log | tail -n 1 | while IFS= read -r x; do echo "L|cosmic-comp|$x"; done
     grep -a 'name: "' /var/log/greetd.log | cut -c1-330 | tail -n 40 | while IFS= read -r x; do echo "L|greetd|$x"; done
     grep -a cosmic-panel /var/log/greetd.log | grep -ao 'GL Renderer.*' | cut -c1-160 | tail -n 2 | while IFS= read -r x; do echo "L|cosmic-panel|$x"; done
     for a in files store; do [ -f $D/$a.log ] && grep -a 'name: "' $D/$a.log | cut -c1-200 | head -n 3 | while IFS= read -r x; do echo "L|cosmic-$a|$x"; done; done
@@ -227,7 +227,7 @@ try:
     cb.save("1-apps")
     red = [x for x in results if x[2]]
     if red:
-        reason = host_reason(sh("grep -a 'wgpu=' /tmp/greeter.log", 30)["output"])
+        reason = host_reason(sh("grep -a 'wgpu=' /var/log/greetd.log", 30)["output"])
     ok = not red and bool(results)
     if NEG:
         neg = [p for p in (data or ([], {}))[0] if is_neg(p)]
