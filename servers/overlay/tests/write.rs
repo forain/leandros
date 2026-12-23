@@ -249,3 +249,40 @@ fn truncating_open_needs_write_permission() {
     assert_eq!(up.lookup(up.root(), b"f", &cx()).unwrap().attr.size, 0);
     assert_eq!(lo.getattr(f).unwrap().size, 5);
 }
+
+const CAP: &[u8] = &[1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+#[test]
+fn copy_up_keeps_owner_mode_and_capabilities() {
+    let (up, lo, o) = setup();
+    let f = lo.lookup(lo.root(), b"f", &cx()).unwrap().ino;
+    lo.setattr(f, &SetAttr { mask: sa::UID | sa::GID, uid: 7, gid: 8, ..SetAttr::default() }, &cx()).unwrap();
+    lo.setattr(f, &SetAttr { mask: sa::MODE, mode: 0o6755, ..SetAttr::default() }, &cx()).unwrap();
+    lo.xattr_set(f, XattrNs::Security, b"capability", CAP, 0).unwrap();
+    lo.xattr_set(f, XattrNs::User, b"note", b"n", 0).unwrap();
+    let e = lk(&o, o.root(), "f").unwrap();
+    o.setattr(e.ino, &SetAttr { mask: sa::MTIME, mtime_ns: 5, ..SetAttr::default() }, &cx()).unwrap();
+    let u = up.lookup(up.root(), b"f", &cx()).unwrap();
+    assert_eq!((u.attr.uid, u.attr.gid, u.attr.mode & 0o7777), (7, 8, 0o6755));
+    for (ns, n, want) in [(XattrNs::Security, &b"capability"[..], CAP), (XattrNs::User, b"note", b"n")] {
+        let mut v = Vec::new();
+        up.xattr_get(u.ino, ns, n, &mut v).unwrap();
+        assert_eq!(v, want);
+    }
+    // a chown through the overlay takes them, as on any file system
+    o.setattr(e.ino, &SetAttr { mask: sa::UID, uid: 9, ..SetAttr::default() }, &cx()).unwrap();
+    let u = up.lookup(up.root(), b"f", &cx()).unwrap();
+    assert_eq!((u.attr.uid, u.attr.mode & 0o7777), (9, 0o755));
+    assert_eq!(up.xattr_get(u.ino, XattrNs::Security, b"capability", &mut Vec::new()), Err(ENODATA));
+}
+
+#[test]
+fn a_user_creates_a_set_id_file() {
+    let (up, _lo, o) = setup();
+    let user = Cx { fsuid: 7, fsgid: 8, ..cx() };
+    for (n, k, mode) in [("a", NewNode::Reg, 0o4755), ("b", NewNode::Reg, 0o2755), ("c", NewNode::Fifo, 0o6711), ("d2", NewNode::Dir, 0o1755), ("e", NewNode::Reg, 0o640)] {
+        let e = o.create(o.root(), n.as_bytes(), k, mode, &user).unwrap();
+        assert_eq!((e.attr.uid, e.attr.gid, e.attr.mode & 0o7777), (7, 8, mode), "{n}");
+        assert_eq!(up.lookup(up.root(), n.as_bytes(), &cx()).unwrap().attr.mode & 0o7777, mode, "{n}");
+    }
+}

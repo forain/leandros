@@ -739,6 +739,41 @@ unsafe fn chown_vs_chmod() {
     umnt(M2);
 }
 
+/// An overlay with its upper layer on tmpfs: a copy-up keeps owner, set-id bits and file capabilities, and a user's new file
+/// has the set-id bit that was asked for.
+unsafe fn overlay_upper() {
+    if !fresh(b"\0") { verdict(b"overlay_upper_mount", false); return; }
+    for d in [&b"/tmp/memfsmnt2/l\0"[..], b"/tmp/memfsmnt2/u\0", b"/tmp/memfsmnt2/w\0", b"/tmp/memfsmnt2/m\0"] { mkdir(d, 0o755); }
+    syscall4(FCHMODAT, AT_FDCWD, b"/tmp/memfsmnt2/u\0".as_ptr() as usize, 0o777, 0);
+    let (lf, mf) = (b"/tmp/memfsmnt2/l/f\0", b"/tmp/memfsmnt2/m/f\0");
+    let cap = [1u8, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    closef(openp(lf, O_CREAT | O_RDWR, 0o755));
+    syscall5(FCHOWNAT, AT_FDCWD, lf.as_ptr() as usize, 1000, 1000, 0);
+    syscall4(FCHMODAT, AT_FDCWD, lf.as_ptr() as usize, 0o4755, 0);
+    let set = setx(lf, b"security.capability\0", &cap, 0) == 0;
+    let r = syscall5(MOUNT, b"overlay\0".as_ptr() as usize, b"/tmp/memfsmnt2/m\0".as_ptr() as usize, b"overlay\0".as_ptr() as usize, 0,
+                     b"lowerdir=/tmp/memfsmnt2/l,upperdir=/tmp/memfsmnt2/u,workdir=/tmp/memfsmnt2/w\0".as_ptr() as usize);
+    verdict(b"overlay_upper_mount", r == 0 && set);
+    if r == 0 {
+        // A new user attribute copies the file up and changes nothing else.
+        let up = setx(mf, b"user.x\0", b"y", 0) == 0;
+        let mut v = [0u8; 32];
+        let kept = getx(b"/tmp/memfsmnt2/u/f\0", b"security.capability\0", &mut v) == 20 && v[..20] == cap;
+        verdict(b"overlay_copy_up_keeps_filecap", up && kept);
+        verdict(b"overlay_copy_up_keeps_setid", stat(b"/tmp/memfsmnt2/u/f\0").is_some_and(|s| s.0 & 0o7777 == 0o4755));
+        let pid = fork();
+        if pid == 0 {
+            syscall3(SETGID, 1000, 0, 0); syscall3(SETUID, 1000, 0, 0);
+            let n = b"/tmp/memfsmnt2/m/n\0";
+            if openp(n, O_CREAT | O_EXCL | O_RDWR, 0o4711) < 0 { exit(2); }
+            exit(if stat(n).is_some_and(|s| s.0 & 0o7777 == 0o4711) { 0 } else { 1 });
+        }
+        verdict(b"overlay_user_creates_setid", waitst(pid) == 0);
+        umnt(b"/tmp/memfsmnt2/m\0");
+    }
+    umnt(M2);
+}
+
 unsafe fn xattr_budget() {
     if !fresh(b"nr_inodes=4\0") { verdict(b"xattr_budget_mount", false); return; }
     let fd = openp(b"/tmp/memfsmnt2/x\0", O_CREAT | O_RDWR, 0o644);
@@ -911,7 +946,7 @@ pub unsafe extern "C" fn main(argc: i32, _argv: *const *const u8, _envp: *const 
         many_files(); rename_special();
         big_file(); xattrs(); acl_inherit();
         size_enospc(); nr_inodes(); options(); punch_frees();
-        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); chown_vs_chmod(); xattr_budget();
+        symlink_exchange(); mmap_charge(); seek_after_mmap(); truncate_race(); setgid_strip(); chown_vs_chmod(); overlay_upper(); xattr_budget();
         umount_pins(); umount_lazy(); remount_ro(); remount_size(); nodev_open(); punch_mapped();
     } else {
         for n in [&b"many_files"[..], b"rename_exchange_whiteout", b"big_file", b"xattrs", b"acl_inherit", b"size_enospc", b"nr_inodes", b"options", b"punch_frees"] { skip(n); }
