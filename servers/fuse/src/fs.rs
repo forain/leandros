@@ -159,7 +159,7 @@ impl FuseFs {
         let a = match self.pin(nodeid) { Ok(p) => Some(p), Err(_) if matches!(op, FLUSH | RELEASE | RELEASEDIR | WRITE) => None, Err(e) => return Err(e) };
         let b = match other { Some(o) => Some(self.pin(o)?), None => None };
         let id = |p: &Option<Pin<'_>>| p.as_ref().map_or(0, |p| p.id);
-        let u = self.tr.push(op, nodeid, cr, parts, [id(&a), id(&b)]).map_err(eno)?;
+        let u = self.tr.push(op, nodeid, cr, parts, [id(&a), id(&b)], how).map_err(eno)?;
         self.tr.wait(u, cr, how).map_err(|f| {
             // The transport has them now.
             if f.left { core::mem::forget((a, b)); }

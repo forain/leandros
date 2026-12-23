@@ -43,12 +43,14 @@ implementing the fscore traits. The old path walker (`ops.rs::run`) stays select
 `fscore.fs=<list>` (FUSE on unless the list has `none` or `-fuse`; `fscore.fs=none` = legacy) and the
 mount option `fscore=0|1` per mount.
 
-* **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts, held) -> unique`, `wait(unique, how)`, `post` (no
+* **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts, held, how) -> unique`, `wait(unique, how)`, `post` (no
   reply), `init()`, `dead()`. The nodes a request names (`FuseFs::call`, `call2` for two) are not FORGOTten before the
   answer is there, whatever `drop_caches`, `evict` or the table limit want meanwhile. That also holds when the caller
   goes away on a signal or a deadline: a request the daemon has not read is taken back, for one it has read the transport
   keeps the nodes and returns them with `FuseFs::answered` at the late answer or the end of the connection. After 1024
-  such requests only SIGKILL and deadlines end a wait, after 2048 new requests get ETIMEDOUT.
+  such requests of one user only SIGKILL and deadlines end that user's waits; after 2048 the user's new requests wait
+  before they are sent, except written pages, FLUSH and RELEASE. Other users do not notice. Request ids are even; the
+  INTERRUPT of a request has its id plus one, and the daemon may answer it (ENOSYS: send no more; EAGAIN: send it again).
 * **Writes to `/dev/fuse`** are one whole message each, else EINVAL (header length = byte count, a reply at most 1 MiB of
   data, a notification 4 MiB); nothing is kept between writes. An answer nobody waits for is ENOENT; without
   memory for an answer its caller gets ENOMEM. `writev` is gathered into one message. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next
