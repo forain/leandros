@@ -435,6 +435,18 @@ fn priority(op: &Op) -> Result<(), isize> {
 fn transfer(pid: u32, op: &Op, file: &vfs::FileRef, iov: &[[usize; 2]], write: bool) -> isize {
     let ap: u64 = if op.rw & RWF_NOAPPEND != 0 { 1 } else if op.rw & RWF_APPEND != 0 { 2 } else { 0 };
     let nowait = op.rw & RWF_NOWAIT != 0;
+    // Several buffers that are appended are one piece, as in `rw_vectored_on`: the position lock, then the append lock.
+    let whole = write && iov.len() > 1 && file.append_key(ap).is_some();
+    let mut at_pos = match if !whole { Ok(vfs::PosGuard::none()) }
+        else if nowait { vfs::fd_pos_try_lock_on(pid, op.fd, file) } // EAGAIN
+        else { vfs::fd_pos_lock_on(pid, op.fd, file) } { Ok(g) => g, Err(e) => return e };
+    if whole { at_pos.override_append(file, ap); }
+    let _append = match append_lock_for(&at_pos) {
+        Some(m) if nowait => match m.try_lock() { Some(g) => Some(g), None => return EAGAIN },
+        m => m.map(|m| m.lock()),
+    };
+    // Under the locks each buffer goes where they were taken for, whatever another thread does to O_APPEND now.
+    let ap = if whole { at_pos.append_arg() } else { ap };
     let mut total = 0usize;
     for &[base, len] in iov {
         let full = iov_budget(len, total);
@@ -444,9 +456,9 @@ fn transfer(pid: u32, op: &Op, file: &vfs::FileRef, iov: &[[usize; 2]], write: b
         if len == 0 || !validate_user_buf(base, len) { return if total > 0 { total as isize } else { EFAULT }; }
         if write { prefault_user_ro(base, len); } else { prefault_user(base, len); }
         let at = (op.off as usize).saturating_add(total);
-        let mut n = if write { pwrite_at(pid, op.fd, file, base, len, at, ap, nowait) } else { pread_at(pid, op.fd, file, base, len, at) };
+        let mut n = if write { pwrite_at(pid, op.fd, file, base, len, at, ap, nowait, whole) } else { pread_at(pid, op.fd, file, base, len, at) };
         if write && (n == EFAULT || n == 0) {
-            n = write_retry_prefix(n, base, len, &mut |l| pwrite_at(pid, op.fd, file, base, l, at, ap, nowait)).0;
+            n = write_retry_prefix(n, base, len, &mut |l| pwrite_at(pid, op.fd, file, base, l, at, ap, nowait, whole)).0;
         }
         if n < 0 { return if total > 0 { total as isize } else { n }; }
         total += n as usize;

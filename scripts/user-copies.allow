@@ -43,6 +43,7 @@ drivers/src/drm_device_interface.rs virtgpu_handle_wait cast=1 kernel copy made 
 drivers/src/v3d/ops.rs submit_cl cast=1 kernel copy made by handle_ioctl
 drivers/src/v3d/ops.rs submit_csd cast=1 kernel copy made by handle_ioctl
 drivers/src/v3d/ops.rs submit_tfu cast=1 kernel copy made by handle_ioctl
+kernel/src/aio.rs take copy=1 user_range_ok, in the same condition
 kernel/src/kmod/exports/fsk.rs - copy=1 a wrapper without a check: its users are listed
 kernel/src/kmod/exports/fsk.rs kapi_copy_raw copy=1 a wrapper without a check: its users are listed
 kernel/src/kmod/exports/fsk.rs ks_copy_raw copy=1 a wrapper without a check: its users are listed
