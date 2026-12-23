@@ -1801,7 +1801,7 @@ pub enum VnodeKind {
     /// `cmd 2>&1 >FILE` send stderr into FILE once fd 1 was redirected, and
     /// `/dev/console` write into whatever file stdin had been redirected from.
     DevStdio { target_fd: usize },
-    /// /dev/fb0 — linear framebuffer.
+    /// /dev/fb0 — linear framebuffer. `pos`: see `BlockDev`.
     DevFb { pos: usize },
     /// Dynamically registered device proxy.
     ///
@@ -1850,8 +1850,8 @@ pub enum VnodeKind {
     /// A block device node: `/dev/vda`, a partition of one, `/dev/loopN`, or
     /// the `/dev/loop-control` character node (`dev == block::LOOP_CONTROL`).
     ///
-    /// `pos` is the fd's byte offset, kept here rather than in the block
-    /// registry because it is a property of the *descriptor*: two opens of
+    /// The byte offset belongs to the open file description (`desc_pos`; `pos` is used
+    /// only without one): copies of a descriptor share it, two opens of
     /// `/dev/loop0` seek independently, and the `gpt` crate sizes a device by
     /// `lseek(fd, 0, SEEK_END)` on its own handle while the partitioner holds
     /// another.
@@ -12302,9 +12302,10 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             }
             val_reply(n as u64)
         }
-        VnodeKind::DevMem { pos } => {
-            let r = devmem_xfer(*pos, buf as usize, count, false);
-            if r > 0 { *pos += r as u64; }
+        VnodeKind::DevMem { .. } => {
+            let pos = desc_pos(ent) as u64;
+            let r = devmem_xfer(pos, buf as usize, count, false);
+            if r > 0 { set_dir_pos(ent, pos as usize + r as usize); }
             if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) }
         }
         VnodeKind::DevWatchdog => err_reply(-22), // Linux watchdog_dev has no read(2)
@@ -12364,14 +12365,14 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             if !target_ok { return err_reply(-9); }
             handle_read(pid, 0, buf_ptr, count, None, None)
         }
-        VnodeKind::DevFb { pos } => {
+        VnodeKind::DevFb { .. } => {
             let base = FB_BASE.load(atomic::Ordering::SeqCst);
             if base == 0 { return err_reply(-19); } // ENODEV
             let height = FB_HEIGHT.load(atomic::Ordering::SeqCst) as usize;
             let pitch  = FB_PITCH.load(atomic::Ordering::SeqCst) as usize;
             let total_size = height * pitch;
 
-            let cur = *pos;
+            let cur = desc_pos(ent);
             if cur >= total_size { return val_reply(0); }
             let n = count.min(total_size - cur);
 
@@ -12383,26 +12384,21 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             if unsafe { sched::uaccess::copy_raw(buf, fb_virt as *const u8, n) } != 0 {
                 return err_reply(-14);
             }
-            *pos = cur + n;
+            set_dir_pos(ent, cur + n);
             val_reply(n as u64)
         }
         // A block device. The FD table lock is released before any I/O:
         // a loop device's read re-enters the VFS (`call_port` to the mount
         // holding its backing file), and the user buffer is touched with
         // nothing held so a demand-paging fault there resolves normally.
-        VnodeKind::BlockDev { dev, pos, .. } => {
-            let (d, p, id) = (*dev, *pos, ent.ofd);
+        VnodeKind::BlockDev { dev, seq, .. } => {
+            let (d, sq) = (*dev, *seq);
+            let (p, id) = (desc_pos(ent) as u64, ent.ofd);
             drop(tbls);
             if block::dev_is_char(d) { return val_reply(0); } // /dev/loop-control
             let n = block::read_at(d, p, buf_ptr, count);
             if n < 0 { return make_reply(n as i64); }
-            let mut tbls2 = TblSlot::new();
-            if let Some(t) = find_tbl(pid, &mut tbls2) {
-                // The number may name something else by now.
-                if t.fds.used(fd) && t.fds[fd].ofd == id {
-                    if let VnodeKind::BlockDev { pos, .. } = &mut t.fds[fd].kind { *pos = p + n as u64; }
-                }
-            }
+            block_moved(pid, fd, id, sq, p + n as u64);
             val_reply(n as u64)
         }
         VnodeKind::DynamicDevice { port, dev_id, open_id } => {
@@ -12738,9 +12734,10 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
     let buf = buf_ptr as *const u8;
     match &mut ent.kind {
         VnodeKind::DevFull => err_reply(-28), // ENOSPC
-        VnodeKind::DevMem { pos } => {
-            let r = devmem_xfer(*pos, buf as usize, count, true);
-            if r > 0 { *pos += r as u64; }
+        VnodeKind::DevMem { .. } => {
+            let pos = desc_pos(ent) as u64;
+            let r = devmem_xfer(pos, buf as usize, count, true);
+            if r > 0 { set_dir_pos(ent, pos as usize + r as usize); }
             if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) }
         }
         VnodeKind::DevUrandom | VnodeKind::DevNull | VnodeKind::DevZero =>
@@ -12778,20 +12775,14 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
         }
         // See the read arm: locks dropped before I/O and before the user
         // buffer is read.
-        VnodeKind::BlockDev { dev, pos, .. } => {
-            let (d, p, id, fl) = (*dev, *pos, ent.ofd, ent.flags);
+        VnodeKind::BlockDev { dev, seq, .. } => {
+            let (d, sq, fl) = (*dev, *seq, ent.flags);
+            let (p, id) = (desc_pos(ent) as u64, ent.ofd);
             drop(tbls);
             if block::dev_is_char(d) { return err_reply(-9); } // EBADF on loop-control
             let (n, synced) = block::write_at(d, p, buf_ptr, count, fl & 0o10000 != 0);
             if n < 0 { return make_reply(n as i64); }
-            let mut tbls2 = TblSlot::new();
-            if let Some(t) = find_tbl(pid, &mut tbls2) {
-                // The number may name something else by now.
-                if t.fds.used(fd) && t.fds[fd].ofd == id {
-                    if let VnodeKind::BlockDev { pos, .. } = &mut t.fds[fd].kind { *pos = p + n as u64; }
-                }
-            }
-            drop(tbls2);
+            block_moved(pid, fd, id, sq, p + n as u64);
             make_reply(if synced < 0 { synced } else { n } as i64) // written, but maybe not durable
         }
         VnodeKind::Pty { pair, is_master } => {
@@ -13276,14 +13267,14 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             if !target_ok { return err_reply(-9); }
             handle_write(pid, 0, buf_ptr, count, 0, None, None)
         }
-        VnodeKind::DevFb { pos } => {
+        VnodeKind::DevFb { .. } => {
             let base = FB_BASE.load(atomic::Ordering::SeqCst);
             if base == 0 { return err_reply(-19); } // ENODEV
             let height = FB_HEIGHT.load(atomic::Ordering::SeqCst) as usize;
             let pitch  = FB_PITCH.load(atomic::Ordering::SeqCst) as usize;
             let total_size = height * pitch;
 
-            let cur = *pos;
+            let cur = desc_pos(ent);
             if cur >= total_size { return val_reply(0); }
             let n = count.min(total_size - cur);
 
@@ -13301,7 +13292,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
 
             if !ok { return err_reply(-14); } // EFAULT
 
-            *pos += n;
+            set_dir_pos(ent, cur + n);
 
             // Flush any console text still pending, then put the rows this
             // write touched on screen. `fb_flush` alone transfers only the
@@ -13496,7 +13487,7 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
     const SEEK_HOLE: u32 = 4;
     let mut own = None;
     let Some(ent) = entry_of(pid, fd, h, tbls, &mut own) else { return err_reply(-9) };
-    // A directory's cursor and a static file's offset are the description's
+    // A directory's cursor and the offset of a static file or a device are the description's
     // (`desc_pos`), so the seek moves every dup/fork copy along with it.
     let dpos = desc_pos(&*ent) as i64;
     match &mut ent.kind {
@@ -13514,28 +13505,28 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
             set_dir_pos(ent, new_pos as usize);
             val_reply(new_pos as u64)
         }
-        VnodeKind::DevMem { pos } => {
+        VnodeKind::DevMem { .. } => {
             let new_pos = match whence {
                 SEEK_SET => offset,
-                SEEK_CUR => (*pos as i64).wrapping_add(offset),
+                SEEK_CUR => dpos.wrapping_add(offset),
                 _        => return err_reply(-22),
             };
             if new_pos < 0 { return err_reply(-22); }
-            *pos = new_pos as u64;
+            set_dir_pos(ent, new_pos as usize);
             val_reply(new_pos as u64)
         }
-        VnodeKind::DevFb { pos } => {
+        VnodeKind::DevFb { .. } => {
             let height = FB_HEIGHT.load(atomic::Ordering::SeqCst) as usize;
             let pitch  = FB_PITCH.load(atomic::Ordering::SeqCst) as usize;
             let len = (height * pitch) as i64;
             let new_pos = match whence {
                 SEEK_SET => offset,
-                SEEK_CUR => (*pos as i64).wrapping_add(offset),
+                SEEK_CUR => dpos.wrapping_add(offset),
                 SEEK_END => len.wrapping_add(offset),
                 _        => return err_reply(-22),
             };
             if new_pos < 0 { return err_reply(-22); }
-            *pos = new_pos as usize;
+            set_dir_pos(ent, new_pos as usize);
             val_reply(new_pos as u64)
         }
         VnodeKind::TmpFile { idx, ofd: tofd, .. } => {
@@ -13586,17 +13577,17 @@ fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32, h
         // capacity: the `gpt` crate finds the backup GPT header with
         // `seek(SeekFrom::End(0))` (gpt-4.1.0 header/mod.rs:384) and gives up
         // with "too small for backup" if that answers 0.
-        VnodeKind::BlockDev { dev, pos, .. } => {
+        VnodeKind::BlockDev { dev, .. } => {
             let d = *dev;
             let len = block::dev_size(d) as i64;
             let new_pos = match whence {
                 SEEK_SET => offset,
-                SEEK_CUR => (*pos as i64).wrapping_add(offset),
+                SEEK_CUR => dpos.wrapping_add(offset),
                 SEEK_END => len.wrapping_add(offset),
                 _        => return err_reply(-22),
             };
             if new_pos < 0 { return err_reply(-22); }
-            *pos = new_pos as u64;
+            set_dir_pos(ent, new_pos as usize);
             val_reply(new_pos as u64)
         }
         // A sysfs directory's `pos` is the getdents cursor, so
@@ -14804,19 +14795,35 @@ fn set_dir_pos(e: &mut FdEntry, new_pos: usize) {
         VnodeKind::RamFile { pos, .. } => *pos = new_pos,
         VnodeKind::TmpFile { pos, .. }  => *pos = new_pos,
         VnodeKind::SysBlock { pos, .. } => *pos = new_pos as u32,
+        VnodeKind::BlockDev { pos, .. } | VnodeKind::DevMem { pos } => *pos = new_pos as u64,
+        VnodeKind::DevFb { pos } => *pos = new_pos,
         _ => return,
     }
     ofd::set_pos(e.ofd, new_pos as u64);
 }
 
-/// The description offset of a directory fd (`set_dir_pos`), or of a static
-/// RamFS file: the open file description's when the fd has one, else the
+/// A transfer on the block device description `id` ended at `end`. The I/O ran without the table lock, so the number `fd`
+/// may name something else by now. No lock on the position: Linux takes one for regular files and directories only.
+fn block_moved(pid: u32, fd: usize, id: u32, dev_seq: u32, end: u64) {
+    if id != 0 { return ofd::set_pos(id, end); }
+    let mut tbls = TblSlot::new();
+    if let Some(t) = find_tbl(pid, &mut tbls) {
+        if t.fds.used(fd) && t.fds[fd].ofd == 0 {
+            if let VnodeKind::BlockDev { pos, seq, .. } = &mut t.fds[fd].kind { if *seq == dev_seq { *pos = end; } }
+        }
+    }
+}
+
+/// The description offset of a directory fd (`set_dir_pos`), of a static RamFS file, a block device, /dev/mem
+/// or the framebuffer: the open file description's when the fd has one, else the
 /// copy in the vnode.
 fn desc_pos(e: &FdEntry) -> usize {
     let local = match e.kind {
         VnodeKind::RamFile { pos, .. } => pos,
         VnodeKind::TmpFile { pos, .. } => pos,
         VnodeKind::SysBlock { pos, .. } => pos as usize,
+        VnodeKind::BlockDev { pos, .. } | VnodeKind::DevMem { pos } => pos as usize,
+        VnodeKind::DevFb { pos } => pos,
         _ => return 0,
     };
     if e.ofd == 0 { return local; }

@@ -563,10 +563,11 @@ impl<T: BulkTransport> ScsiDisk<T> {
     }
 
     /// SYNCHRONIZE CACHE(10). Many USB sticks answer it with ILLEGAL REQUEST:
-    /// they do not have the command, so it counts as success is not issued
-    /// again on this device, and `has_volatile_cache` is false. CHECK CONDITION with NO SENSE or RECOVERED ERROR
-    /// says that this one flush was carried out; it says nothing about the
-    /// next, which is issued as ever.
+    /// they do not have the command, so it counts as success, is not issued
+    /// again on this device, and `has_volatile_cache` is false from then on.
+    /// CHECK CONDITION with NO SENSE or RECOVERED ERROR says that this one
+    /// flush was carried out; it says nothing about the next, which is issued
+    /// as ever.
     pub fn flush(&mut self) -> Result<(), MscErr> {
         if self.sync_cache_unsupported {
             return Ok(());
