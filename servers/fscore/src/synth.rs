@@ -506,10 +506,15 @@ impl Synth {
         Ok(())
     }
 
-    /// Give directory `ino` a provider for dynamic children (static children stay). ENOTDIR for a non-directory.
+    /// Give directory `ino` a provider for dynamic children (static children stay). ENOTDIR for a non-directory, EEXIST when it has
+    /// a provider already: a second one would take the first one's children away.
     pub fn set_provider(&self, ino: u64, p: Arc<dyn DirProvider>) -> R<()> {
         let mut st = self.st.lock();
-        match st.nodes.get_mut(&ino).map(|n| &mut n.spec.kind) { Some(Kind::Dir(slot)) => { *slot = Some(p); Ok(()) } _ => Err(ENOTDIR) }
+        match st.nodes.get_mut(&ino).map(|n| &mut n.spec.kind) {
+            Some(Kind::Dir(Some(_))) => Err(EEXIST),
+            Some(Kind::Dir(slot)) => { *slot = Some(p); Ok(()) }
+            _ => Err(ENOTDIR),
+        }
     }
 
     /// Remove a static node by path.

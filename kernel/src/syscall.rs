@@ -9590,9 +9590,10 @@ fn on_file(fd: usize, f: impl Fn(u32, &vfs::FileRef) -> isize) -> isize {
 /// `held`: the caller (writev) holds the position and append locks; the open file, and `PosGuard::append_arg`.
 fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::FileRef, u64)>) -> isize {
     let count = rw_clamp(buf_ptr, count);
-    if count == 0 { return 0; }
-
-    if !validate_user_buf(buf_ptr, count) { return -14; }
+    if count == 0 {
+        // Nothing to write, except on a socket that works by message: there an empty one is sent, as on Linux.
+        if !is_sock_handle(fd) || net_server::sock_is_stream(current_pid(), fd) { return 0; }
+    } else if !validate_user_buf(buf_ptr, count) { return -14; }
     // Fault the source in before it reaches VFS/f2fs: taking a demand-page
     // fault inside the filesystem (its lock held) would deadlock, and the
     // fd 1/2 fast path's read_user_buf would fail with EFAULT on a
