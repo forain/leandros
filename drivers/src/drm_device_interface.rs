@@ -4485,6 +4485,20 @@ fn blob_timing(blob: u32) -> Option<crate::gpu_kms::KmsTiming> {
     if t.h[0] == 0 || t.v[0] == 0 { None } else { Some(t) }
 }
 
+/// Would a KMS backend's hardware cursor take what `req` shows? Asked before a commit is applied, TEST_ONLY
+/// included: `KmsCursor::set` can only refuse once everything else is on its way, and the client would believe
+/// that its pointer is on the screen (Linux `intel_check_cursor`, `vc4_plane_atomic_check`).
+fn cursor_check(c: &crate::gpu_kms::KmsCursor, req: &AtomicPlaneReq) -> Result<(), DriverError> {
+    let Some(fb) = req.fb_id.filter(|&f| f != 0 && req.crtc_id != Some(0)) else { return Ok(()) };
+    let d = get_drm_device();
+    let g = d.lock();
+    let f = g.get_framebuffer(DrmObjectId(fb)).ok_or(DriverError::InvalidParameter)?;
+    // The sizes the i915 and the Pi cursor have; the image is linear and packed in 32 bit texels.
+    let ok = f.width == f.height && matches!(f.width, 64 | 128 | 256) && f.width <= c.size
+        && f.modifier == 0 && f.pitch >= f.width * 4 && (f.ext_fb != 0 || f.cpu_pixels().is_some());
+    if ok { Ok(()) } else { Err(DriverError::InvalidParameter) }
+}
+
 /// Per extra pipe, resolved state of one atomic commit.
 #[derive(Default, Clone, Copy)]
 struct XState {
@@ -9562,6 +9576,10 @@ impl DrmDeviceInterface {
             if cursor != AtomicPlaneReq::default() && crate::gpu_kms::cursor().is_none() {
                 return Err(DriverError::InvalidParameter);
             }
+        }
+        if let Some(c) = crate::gpu_kms::cursor() { cursor_check(c, &cursor)?; }
+        for xi in 1..=nx {
+            if let Some(c) = crate::gpu_kms::pipe_x(xi).and_then(|p| p.cursor) { cursor_check(c, &cursor_x[xi])?; }
         }
 
         // Every primary-plane flip of the commit, as its driver would judge it: asked for a real

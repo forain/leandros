@@ -3213,6 +3213,24 @@ unsafe fn hotplug_sim() -> i32 {
             _ => false,
         };
         if !report(b"HP_CURSOR_DDB_REPLANNED", shown && ok) { failures += 1; }
+        // An image the cursor plane doesn't have (48x48) is refused as a whole, before B flips.
+        let mut co = DrmModeFbCmd2::default();
+        co.width = 48; co.height = 48; co.pixel_format = 0x3432_5241;
+        co.handles[0] = cd.handle; co.pitches[0] = cd.pitch;
+        let odd = made && ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut co as *mut _) == 0;
+        let mut t = Ab::new();
+        t.plane(31, 1, co.fb_id, 48, 48);
+        let test = t.go(fd, DRM_MODE_ATOMIC_TEST_ONLY) != 0 && errno() == EINVAL;
+        let mut both = Ab::new();
+        both.plane(31, 1, co.fb_id, 48, 48).plane(32, 2, fb1, 1280, 720);
+        let refused = both.go(fd, FL) != 0 && errno() == EINVAL;
+        let mut pfd = pollfd { fd, events: POLLIN, revents: 0 };
+        let quiet = poll(&mut pfd as *mut _, 1, 150) == 0;
+        let mut again = Ab::new();
+        again.plane(32, 2, fb0, 1280, 720);
+        let usable = again.go(fd, FL) == 0 && mc_events(fd, 1) == 0b010;
+        if !report(b"HP_CURSOR_ODD_SIZE_REFUSED", odd && test && refused && quiet && usable) { failures += 1; }
+        if odd { rmfb(fd, co.fb_id); }
         let mut cf0 = Ab::new();
         cf0.plane(31, 1, 0, 0, 0);
         cf0.go(fd, 0);
