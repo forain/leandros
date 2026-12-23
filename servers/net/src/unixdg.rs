@@ -24,7 +24,7 @@ pub(super) struct DgMsg {
     /// The sender's bound name as getsockname reports it; empty = unnamed.
     pub from: Vec<u8>,
     pub cred: Ucred,
-    pub fds: Vec<XferFd>,
+    pub fds: FdBatch,
 }
 
 struct Inbox {
@@ -122,7 +122,7 @@ pub(super) fn destroy(sid: u64) {
     if let Some(ib) = ib {
         for m in ib.q {
             wmem_release(m.sender, m.data.len() + DGRAM_OVERHEAD);
-            for x in m.fds { xfer_drop(x); }
+            fds_release(m.fds);
         }
         sched::wake_poll_key(rd_key(sid));
         sched::wake_poll_key(wr_key(sid));
@@ -164,7 +164,7 @@ pub(super) fn pop(sid: u64, peek: bool) -> Pop {
     let Some(ib) = m.get_mut(&sid) else { return Pop::Gone };
     if peek {
         return match ib.q.front() {
-            Some(h) => Pop::Msg(DgMsg { sender: h.sender, data: h.data.clone(), from: h.from.clone(), cred: h.cred, fds: Vec::new() }),
+            Some(h) => Pop::Msg(DgMsg { sender: h.sender, data: h.data.clone(), from: h.from.clone(), cred: h.cred, fds: FdBatch(None) }),
             None => Pop::Empty { shut: ib.shut_rd },
         };
     }
@@ -395,10 +395,14 @@ fn send_data(pid: u32, fd: usize, e: &SockEntry, data: Vec<u8>, name: Option<(us
     let me = sock_entry(pid, fd).unwrap_or_else(|| e.clone());
     let (my_sid, from) = my_name(&me);
     let cred = explicit.unwrap_or(Ucred { pid, uid: sched::ruid_of(pid), gid: sched::rgid_of(pid) });
+    let fds = match FdBatch::new(fds) {
+        Ok(b) => b,
+        Err(fds) => { drop_fds(fds); return err_reply(-12); } // ENOMEM
+    };
     match push(my_sid, dst, DgMsg { sender: ofd, data, from, cred, fds }) {
         Ok(n) => val_reply(n as u64),
         Err((er, m)) => {
-            drop_fds(m.fds);
+            fds_release(m.fds);
             let mut o = sock_opts(ofd);
             if er == -11 && o.dg_wait != dst {
                 o.dg_wait = dst;
@@ -489,13 +493,13 @@ pub(super) fn recv(sid: u64, buf_ptr: usize, len: usize, addr_ptr: usize, addrle
     match pop(sid, peek) {
         Pop::Msg(m) => {
             let n = m.data.len().min(len);
-            if n > 0 && !ucopy_out(buf_ptr, &m.data[..n]) { drop_fds(m.fds); return err_reply(-14); }
+            if n > 0 && !ucopy_out(buf_ptr, &m.data[..n]) { fds_release(m.fds); return err_reply(-14); }
             if addr_ptr != 0 && addrlen_ptr != 0 {
                 if m.from.is_empty() { wr_user(addrlen_ptr, 0u32); }
                 else { put_sockaddr_un(addr_ptr, addrlen_ptr, &m.from); }
             }
             let full = m.data.len();
-            drop_fds(m.fds);
+            fds_release(m.fds);
             val_reply((if flags & MSG_TRUNC as usize != 0 { full } else { n }) as u64)
         }
         Pop::Empty { shut: true } => val_reply(0),
@@ -532,7 +536,7 @@ pub(super) fn recvmsg(pid: u32, e: &SockEntry, sid: u64, msghdr_ptr: usize, syn:
     for &(b, l) in iovs.iter() {
         if off >= full { break; }
         let k = l.min(full - off);
-        if k > 0 && !ucopy_out(b, &m.data[off..off + k]) { drop_fds(m.fds); return err_reply(-14); }
+        if k > 0 && !ucopy_out(b, &m.data[off..off + k]) { fds_release(m.fds); return err_reply(-14); }
         off += k;
     }
     if !syn {
@@ -542,7 +546,7 @@ pub(super) fn recvmsg(pid: u32, e: &SockEntry, sid: u64, msghdr_ptr: usize, syn:
         }
     }
     let cred = if sock_opts(e.ofd).passcred { Some(m.cred) } else { None };
-    let fds = if m.fds.is_empty() { None } else { Some(m.fds) };
+    let fds = if m.fds.is_empty() { None } else { Some(m.fds.into_vec()) };
     let (ctrl_written, ctrunc) = deliver_scm(pid, fds, cred, ctrl_ptr, ctrl_cap, flags);
     let truncated = full > off;
     let mflags = (if truncated { MSG_TRUNC } else { 0 }) | (if ctrunc { MSG_CTRUNC } else { 0 });
@@ -596,7 +600,7 @@ impl GcInboxes {
     /// Lift the queued fds out of the inbox of `sid` (the GC found it
     /// unreachable) into `out` from `k` on; false when it is full. The
     /// datagrams stay, without their descriptors.
-    pub(super) fn take(&mut self, sid: u64, out: &mut [Vec<XferFd>], k: &mut usize) -> bool {
+    pub(super) fn take(&mut self, sid: u64, out: &mut [FdBatch], k: &mut usize) -> bool {
         let Some(ib) = self.0.get_mut(&sid) else { return true };
         for d in ib.q.iter_mut().filter(|d| !d.fds.is_empty()) {
             if *k == out.len() { return false; }

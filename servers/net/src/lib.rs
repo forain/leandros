@@ -843,9 +843,41 @@ enum XferFd {
 struct PendingFdBatch {
     seq_byte: u64,
     end_byte: u64,
-    fds:      alloc::vec::Vec<XferFd>,
+    fds:      FdBatch,
     /// SCM_CREDENTIALS captured at send time (host pid/uid/gid).
     cred:     Option<Ucred>,
+}
+
+/// The descriptors of one queued message. They sit in an allocation of their own with a link, made by the send, which may
+/// fail for want of memory. So releasing them needs none: a batch met while others are being released is linked to those
+/// (`fds_release`). Dropping one that holds descriptors would leak their references.
+#[derive(Default)]
+struct FdBatch(Option<alloc::boxed::Box<FdNode>>);
+
+struct FdNode {
+    next: FdBatch,
+    fds:  alloc::vec::Vec<XferFd>,
+}
+
+impl FdBatch {
+    /// `fds` come back when there is no memory. No descriptors need none.
+    fn new(fds: alloc::vec::Vec<XferFd>) -> Result<Self, alloc::vec::Vec<XferFd>> {
+        if fds.is_empty() { return Ok(Self(None)); }
+        let mut v = alloc::vec::Vec::new();
+        if v.try_reserve_exact(1).is_err() { return Err(fds); }
+        v.push(FdNode { next: Self(None), fds });
+        // The buffer has room for exactly this one, so it becomes the box.
+        let p = alloc::boxed::Box::into_raw(v.into_boxed_slice()) as *mut FdNode;
+        // SAFETY: a boxed slice of one element has the layout of a box of that element.
+        Ok(Self(Some(unsafe { alloc::boxed::Box::from_raw(p) })))
+    }
+
+    fn into_vec(self) -> alloc::vec::Vec<XferFd> { self.0.map_or(alloc::vec::Vec::new(), |n| n.fds) }
+}
+
+impl ::core::ops::Deref for FdBatch {
+    type Target = [XferFd];
+    fn deref(&self) -> &[XferFd] { self.0.as_ref().map_or(&[], |n| &n.fds) }
 }
 
 /// The fd queues of a connection, lifted out of it under UNIX_CONNS: to
@@ -857,9 +889,7 @@ struct Lifted([alloc::vec::Vec<PendingFdBatch>; 2]);
 impl Lifted {
     const fn none() -> Self { Self([alloc::vec::Vec::new(), alloc::vec::Vec::new()]) }
     fn drop_all(self) {
-        for b in self.0.into_iter().flatten() {
-            for x in b.fds { xfer_drop(x); }
-        }
+        for b in self.0.into_iter().flatten() { fds_release(b.fds); }
     }
 }
 
@@ -2716,9 +2746,75 @@ fn xfer_import(pid: u32, x: XferFd, cloexec: bool) -> isize {
     }
 }
 
+/// A task that is releasing queued descriptors, on its own stack.
+struct FdDrain {
+    tid:  u32,
+    /// Batches met on the way, linked.
+    todo: FdBatch,
+    next: *mut FdDrain,
+}
+struct FdDrains(*mut FdDrain);
+// SAFETY: the entries are only touched with FD_DRAINS held, and each is taken out before its stack frame ends.
+unsafe impl Send for FdDrains {}
+static FD_DRAINS: spin::Mutex<FdDrains> = spin::Mutex::new(FdDrains(::core::ptr::null_mut()));
+
+/// Release the descriptors of a queued message that nobody will receive.
+/// Caller must hold neither UNIX_CONNS nor BOUND_PATHS.
+fn fds_release(b: FdBatch) { if b.0.is_some() { fds_drain(b, None); } }
+
 /// Release an in-flight descriptor that never reached a receiver.
 /// Caller must hold neither UNIX_CONNS nor BOUND_PATHS.
 fn xfer_drop(x: XferFd) {
+    // Only a socket can have a queue of its own.
+    if matches!(x, XferFd::Vfs(_)) { return xfer_release(x); }
+    fds_drain(FdBatch(None), Some(x));
+}
+
+/// Release `one` and the batch `b`. One of them may be the last reference to a socket with descriptors in its queue, which may
+/// again be such sockets, and so on. So within a release a batch is only linked to the list of the outermost call of the
+/// task, which takes them one after the other. That needs no memory and no more stack for a longer chain.
+fn fds_drain(mut b: FdBatch, one: Option<XferFd>) {
+    let mut d = FdDrain { tid: sched::current_pid(), todo: FdBatch(None), next: ::core::ptr::null_mut() };
+    // A kill that reaped the task in here would leave its entry in the list, and the rest unreleased.
+    sched::ksync::must_finish_begin();
+    let dp = &raw mut d;
+    let outer = {
+        let mut l = FD_DRAINS.lock();
+        let mut p = l.0;
+        // SAFETY: see `FdDrains`.
+        unsafe {
+            while !p.is_null() && (*p).tid != (*dp).tid { p = (*p).next; }
+            if p.is_null() {
+                (*dp).next = l.0;
+                l.0 = dp;
+            } else if let Some(mut n) = b.0.take() {
+                n.next = ::core::mem::take(&mut (*p).todo);
+                (*p).todo = FdBatch(Some(n));
+            }
+        }
+        p.is_null()
+    };
+    if let Some(x) = one { xfer_release(x); }
+    while outer {
+        if let Some(n) = b.0.take() { for x in n.fds { xfer_release(x); } }
+        let mut l = FD_DRAINS.lock();
+        // SAFETY: as above.
+        unsafe {
+            b = ::core::mem::take(&mut (*dp).todo);
+            if let Some(n) = b.0.as_mut() {
+                (*dp).todo = ::core::mem::take(&mut n.next);
+                continue;
+            }
+            let mut p = &raw mut l.0;
+            while *p != dp { p = &raw mut (**p).next; }
+            *p = (*dp).next;
+        }
+        break;
+    }
+    sched::ksync::must_finish_end();
+}
+
+fn xfer_release(x: XferFd) {
     inflight_adj(&x, false);
     match x {
         XferFd::Vfs(tf) => vfs::drop_transfer(tf),
@@ -2850,7 +2946,7 @@ static GC_SCRATCH: Mutex<GcScratch> =
 const GC_LIFT: usize = 16;
 struct GcOut {
     batches: [alloc::vec::Vec<PendingFdBatch>; GC_LIFT],
-    fds:     [alloc::vec::Vec<XferFd>; GC_LIFT],
+    fds:     [FdBatch; GC_LIFT],
     /// Garbage was left behind.
     more:    bool,
 }
@@ -2877,10 +2973,8 @@ fn unix_gc() {
         if GC_ACTIVE.swap(true, AcqRel) { GC_AGAIN.store(true, Release); return; }
         GC_AGAIN.store(false, Release);
         let dead = unix_gc_collect();
-        for b in dead.batches.into_iter().flatten() {
-            for x in b.fds { xfer_drop(x); }
-        }
-        for x in dead.fds.into_iter().flatten() { xfer_drop(x); }
+        for b in dead.batches.into_iter().flatten() { fds_release(b.fds); }
+        for b in dead.fds { fds_release(b); }
         GC_ACTIVE.store(false, Release);
         if !GC_AGAIN.swap(false, AcqRel) && !dead.more { return; }
     }
@@ -2889,7 +2983,7 @@ fn unix_gc() {
 /// Steps 1 to 3 above. Returns the fds lifted off the garbage sockets' queues.
 /// Allocates nothing.
 fn unix_gc_collect() -> GcOut {
-    let mut out = GcOut { batches: [const { alloc::vec::Vec::new() }; GC_LIFT], fds: [const { alloc::vec::Vec::new() }; GC_LIFT], more: false };
+    let mut out = GcOut { batches: [const { alloc::vec::Vec::new() }; GC_LIFT], fds: [const { FdBatch(None) }; GC_LIFT], more: false };
     let mut scratch = GC_SCRATCH.lock();
     let GcScratch { inflight, st, stack } = &mut *scratch;
     let listeners = INFLIGHT_LISTENERS.load(core::sync::atomic::Ordering::Acquire) != 0;
@@ -7056,7 +7150,7 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
     {
         let q = c.rx_fdq(is_a);
         while q.first().map_or(false, |b| b.seq_byte < rstart) {
-            out.discard.extend(q.remove(0).fds);
+            out.discard.extend(q.remove(0).fds.into_vec());
         }
     }
     let limit = match c.rx_fdq(is_a).first() {
@@ -7104,7 +7198,7 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
     out.cred = c.rx_fdq(is_a)[0].cred;
     if peek {
         if want_fds {
-            let batch = c.rx_fdq(is_a)[0].fds.clone();
+            let batch = c.rx_fdq(is_a)[0].fds.to_vec();
             let mut clones = alloc::vec::Vec::with_capacity(batch.len());
             for x in batch.iter() {
                 if let Some(y) = xfer_clone_locked(&mut conns[..], x) { clones.push(y); }
@@ -7112,7 +7206,7 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
             out.fds = Some(clones);
         }
     } else {
-        let fds = c.rx_fdq(is_a).remove(0).fds;
+        let fds = c.rx_fdq(is_a).remove(0).fds.into_vec();
         if want_fds { out.fds = Some(fds); } else { out.discard.extend(fds); }
     }
     out
@@ -7178,7 +7272,7 @@ fn unix_dgram_read_locked(conns: &mut [UnixConn], conn_idx: usize, is_a: bool,
     {
         let q = c.rx_fdq(is_a);
         while q.first().map_or(false, |b| b.seq_byte < rstart) {
-            out.discard.extend(q.remove(0).fds);
+            out.discard.extend(q.remove(0).fds.into_vec());
         }
     }
     let ring = if is_a { &mut c.ring_ba } else { &mut c.ring_ab };
@@ -7189,7 +7283,7 @@ fn unix_dgram_read_locked(conns: &mut [UnixConn], conn_idx: usize, is_a: bool,
     out.cred = c.rx_fdq(is_a)[0].cred;
     if peek {
         if want_fds {
-            let batch = c.rx_fdq(is_a)[0].fds.clone();
+            let batch = c.rx_fdq(is_a)[0].fds.to_vec();
             let mut clones = alloc::vec::Vec::with_capacity(batch.len());
             for x in batch.iter() {
                 if let Some(y) = xfer_clone_locked(&mut conns[..], x) { clones.push(y); }
@@ -7197,7 +7291,7 @@ fn unix_dgram_read_locked(conns: &mut [UnixConn], conn_idx: usize, is_a: bool,
             out.fds = Some(clones);
         }
     } else {
-        let fds = c.rx_fdq(is_a).remove(0).fds;
+        let fds = c.rx_fdq(is_a).remove(0).fds.into_vec();
         if want_fds { out.fds = Some(fds); } else { out.discard.extend(fds); }
     }
     out
@@ -7797,7 +7891,11 @@ fn unix_dgram_send_fds(pid: u32, fd: usize, conn_idx: usize, is_a: bool, data: &
         }
     }
     let sndbuf = unix_sndbuf(fd_ofd(pid, fd).unwrap_or(0));
-    let fail = |batch: alloc::vec::Vec<XferFd>, e: i32| { for tf in batch { xfer_drop(tf); } err_reply(e) };
+    let batch = match FdBatch::new(batch) {
+        Ok(b) => b,
+        Err(batch) => { for tf in batch { xfer_drop(tf); } return err_reply(-12); } // ENOMEM
+    };
+    let fail = |batch: FdBatch, e: i32| { fds_release(batch); err_reply(e) };
     let mut conns = UNIX_CONNS.lock();
     let conn = &mut conns[conn_idx];
     if !conn.in_use || (if is_a { conn.closed_b } else { conn.closed_a })
@@ -7963,6 +8061,10 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
             None => { for tf in batch { xfer_drop(tf); } return err_reply(-9); } // EBADF
         }
     }
+    let batch = match FdBatch::new(batch) {
+        Ok(b) => b,
+        Err(batch) => { for tf in batch { xfer_drop(tf); } return err_reply(-12); } // ENOMEM
+    };
 
     // Pre-read the iov descriptors before taking the lock.
     let mut iovs = [(0usize, 0usize); 16];
@@ -7972,7 +8074,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
         let iov = iov_ptr + i * 16;
         iovs[i] = match (one.map_or_else(|| rd_usize(iov), |o| Ok(o.0)), one.map_or_else(|| rd_usize(iov + 8), |o| Ok(o.1))) {
             (Ok(b), Ok(l)) if l == 0 || sched::uaccess::user_range_ok(b, l) => (b, l),
-            _ => { for tf in batch { xfer_drop(tf); } return err_reply(-14); }
+            _ => { fds_release(batch); return err_reply(-14); }
         };
         requested += iovs[i].1;
     }
@@ -7989,7 +8091,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // requested there is no byte to ride and no EAGAIN retry could ever place
     // one — drop the batch (Linux does not queue fds for a zero-length send).
     if requested == 0 {
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return val_reply(0);
     }
 
@@ -7999,20 +8101,20 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     let conn = &mut conns[conn_idx];
     if !conn.in_use {
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return err_reply(-32);
     }
     let peer_closed = if is_a { conn.closed_b } else { conn.closed_a };
     if peer_closed {
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return err_reply(-32); // EPIPE
     }
     // Half-close, same rule as handle_send: our write direction or the peer's
     // read direction retired is EPIPE; the peer's write direction is not.
     if conn.wr_shut(is_a) || conn.rd_shut(!is_a) {
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return err_reply(-32); // EPIPE
     }
     // Bound the in-flight SCM_RIGHTS fds on this direction. Past the cap the
@@ -8025,7 +8127,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     };
     if queued + nfd > QUEUED_FD_CAP {
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return err_reply(ETOOMANYREFS);
     }
     // Reserve ring space, copy from the caller with UNIX_CONNS released
@@ -8041,7 +8143,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
         if !conn.in_use || (if is_a { conn.closed_b } else { conn.closed_a })
             || conn.wr_shut(is_a) || conn.rd_shut(!is_a) {
             drop(conns);
-            for tf in batch { xfer_drop(tf); }
+            fds_release(batch);
             return err_reply(-32); // EPIPE
         }
     };
@@ -8053,19 +8155,19 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // must the fds be (pushing them would pin them in a dead queue).
     if total > 0 && (!conn.in_use || (if is_a { conn.closed_b } else { conn.closed_a })) {
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return val_reply(total as u64);
     }
     if total == 0 && fault {
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return err_reply(-14); // EFAULT
     }
     if total == 0 {
         // Couldn't place even the first byte; the blocking wrapper will retry.
         // Release the batch so the retry re-exports a fresh copy.
         drop(conns);
-        for tf in batch { xfer_drop(tf); }
+        fds_release(batch);
         return err_reply(-11); // EAGAIN
     }
     let end = seq + total as u64;
