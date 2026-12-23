@@ -191,7 +191,7 @@ impl BtUsb {
             .with_bufs(NTDS, (e.bulk_in_mps as usize).clamp(8, 1024), dma32).ok_or("oom: buffers")?;
         let tx = Endpoint::new(ring()?, EP_TYPE_BULK_OUT, e.bulk_out_mps, 0, 0, 3072);
         f.check()?;
-        configure_eps(hc, slot, alloc::vec![(di, ev), (dbi, acl), (dbo, tx)])?;
+        configure_eps(hc, slot, f.serial, alloc::vec![(di, ev), (dbi, acl), (dbo, tx)])?;
         let mut d = BtUsb {
             hc: hc.clone(), slot, serial: f.serial, eps: e, dci_out: dbo,
             ev: InPipe { dci: di, pending: Vec::with_capacity(NTDS), failed: None, recoveries: 0, good: false },
@@ -216,14 +216,14 @@ impl BtUsb {
     /// One HCI command (`op_lo op_hi plen params…`, no H4 type byte) on EP0.
     pub fn send_cmd(&mut self, pkt: &[u8]) -> Result<(), UsbErr> {
         self.check()?;
-        control(&self.hc, self.slot, 0x20, 0, 0, self.eps.iface as u16, CtrlData::Out(pkt), CMD_TIMEOUT_MS).map(|_| ())
+        control_on(&self.hc, self.slot, self.serial, 0x20, 0, 0, self.eps.iface as u16, CtrlData::Out(pkt), CMD_TIMEOUT_MS).map(|_| ())
     }
 
     /// A vendor control IN on EP0 (device recipient): MediaTek register reads
     /// (bRequest 0x63) and WMT answers (bRequest 1, wValue 0x30).
     pub fn vendor_in(&mut self, req: u8, value: u16, index: u16, buf: &mut [u8]) -> Result<usize, UsbErr> {
         self.check()?;
-        control(&self.hc, self.slot, 0xC0, req, value, index, CtrlData::In(buf), CMD_TIMEOUT_MS)
+        control_on(&self.hc, self.slot, self.serial, 0xC0, req, value, index, CtrlData::In(buf), CMD_TIMEOUT_MS)
     }
 
     /// One packet on the bulk OUT endpoint (ACL data; secure-send commands in
@@ -260,9 +260,9 @@ impl BtUsb {
             usb_log!("[USB-BT] slot {} dci {}: transfer error cc {}, resetting endpoint\n", self.slot, p.dci, cc);
             // recover_ep_inner, not recover_ep: a failed recovery must not
             // take the whole controller (and the USB root disk) down.
-            if p.recoveries > MAX_RECOVERIES || recover_ep_inner(&self.hc, self.slot, p.dci, None).is_err() {
+            if p.recoveries > MAX_RECOVERIES || recover_ep_inner(&self.hc, self.slot, self.serial, p.dci, None).is_err() {
                 usb_log!("[USB-BT] slot {} dci {}: endpoint unrecoverable\n", self.slot, p.dci);
-                quarantine_slot(&self.hc, self.slot, "BT endpoint unrecoverable");
+                quarantine_slot(&self.hc, self.slot, self.serial, "BT endpoint unrecoverable");
                 self.dead = true;
                 return BtPoll::Gone;
             }

@@ -41,12 +41,12 @@ pub fn config_eps(f: &UsbFunction, iface: u8, alt: u8, set_alt: bool) -> Result<
     if set_alt { return set_interface(f, iface, alt, &new, dma32); }
     let mut add: Vec<(usize, Endpoint)> = Vec::new();
     for e in &new {
-        if f.hc.lock().ep_mut(f.slot, dci_of(e.addr)).is_some() { continue; }
+        if f.hc.lock().ep_of(f.slot, f.serial, dci_of(e.addr)).is_some() { continue; }
         add.push(endpoint_for(f, e, dma32)?);
     }
-    configure_eps(&f.hc, f.slot, add)?;
+    configure_eps(&f.hc, f.slot, f.serial, add)?;
     if alt != 0 {
-        control(&f.hc, f.slot, 0x01, 11, alt as u16, iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
+        control_on(&f.hc, f.slot, f.serial, 0x01, 11, alt as u16, iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
             .map_err(|_| "SET_INTERFACE failed")?;
     }
     Ok(())
@@ -63,19 +63,19 @@ fn set_interface(f: &UsbFunction, iface: u8, alt: u8, new: &[EpDesc], dma32: boo
     for e in scan_eps(&f.cfg, iface, None) {
         let dci = dci_of(e.addr);
         if dci < 2 || old_mask & (1 << dci) != 0 { continue; }
-        let Some((ty, mps, burst, interval, avg, esit)) = hc.lock().ep_mut(f.slot, dci)
+        let Some((ty, mps, burst, interval, avg, esit)) = hc.lock().ep_of(f.slot, f.serial, dci)
             .map(|o| (o.ep_type, o.mps, o.burst, o.interval, o.avg_trb, o.esit)) else { continue };
         let mut c = Endpoint::new(ProducerRing::new(dma32).ok_or("oom: endpoint ring")?, ty, mps, burst, interval, avg);
         c.esit = esit;
         old.push((dci, c));
         old_mask |= 1 << dci;
     }
-    for (dci, _) in &old { let _ = run_cmd(hc, ep_cmd(TRB_STOP_EP, f.slot, *dci)); } // an error means it does not run
-    if old_mask != 0 { drop_eps(hc, f.slot, old_mask)?; }
+    for (dci, _) in &old { let _ = run_cmd_on(hc, f.slot, f.serial, ep_cmd(TRB_STOP_EP, f.slot, *dci)); } // an error means it does not run
+    if old_mask != 0 { drop_eps(hc, f.slot, f.serial, old_mask)?; }
     let new_mask = add.iter().fold(0u32, |m, (d, _)| m | 1 << d);
-    let mut r = configure_eps(hc, f.slot, add);
+    let mut r = configure_eps(hc, f.slot, f.serial, add);
     if r.is_ok() {
-        r = match control(hc, f.slot, 0x01, 11, alt as u16, iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS) {
+        r = match control_on(hc, f.slot, f.serial, 0x01, 11, alt as u16, iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS) {
             Ok(_) => return Ok(()),
             // A device with one setting may refuse the request; the data toggles start over by hand then.
             Err(UsbErr::Stall) if crate::cfgdesc::alt_settings(&f.cfg, iface) == 1 => {
@@ -84,37 +84,37 @@ fn set_interface(f: &UsbFunction, iface: u8, alt: u8, new: &[EpDesc], dma32: boo
             }
             Err(_) => Err("SET_INTERFACE failed"),
         };
-        if new_mask != 0 { drop_eps(hc, f.slot, new_mask)?; }
+        if new_mask != 0 { drop_eps(hc, f.slot, f.serial, new_mask)?; }
     }
     // Back to the setting before, which the device still has.
     let addrs: Vec<u8> = old.iter().map(|(d, _)| (*d / 2) as u8 | if d & 1 != 0 { 0x80 } else { 0 }).collect();
-    if configure_eps(hc, f.slot, old).is_ok() { for a in addrs { clear_toggle(f, a); } }
+    if configure_eps(hc, f.slot, f.serial, old).is_ok() { for a in addrs { clear_toggle(f, a); } }
     r
 }
 
 /// The host's side of `ep` is new: let the device start with DATA0 as well.
 fn clear_toggle(f: &UsbFunction, ep: u8) {
-    let _ = control(&f.hc, f.slot, 0x02, 1, 0, ep as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS);
+    let _ = control_on(&f.hc, f.slot, f.serial, 0x02, 1, 0, ep as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS);
 }
 
 /// Whether endpoint `ep` has a transfer ring. Never true for endpoint 0,
 /// which has only control transfers.
 pub fn configured(f: &UsbFunction, ep: u8) -> bool {
-    dci_of(ep) >= 2 && f.check().is_ok() && f.hc.lock().ep_mut(f.slot, dci_of(ep)).is_some()
+    dci_of(ep) >= 2 && f.check().is_ok() && f.hc.lock().ep_of(f.slot, f.serial, dci_of(ep)).is_some()
 }
 
 /// One synchronous transfer (IN when bit 7 of `ep` is set). Ok(bytes). A short packet ends it.
 pub fn xfer(f: &UsbFunction, ep: u8, buf: &mut [u8], timeout_ms: u32) -> Result<usize, UsbErr> {
     let dci = dci_of(ep);
     if dci < 2 || f.check().is_err() { return Err(UsbErr::Disconnected); }
-    if ep & 0x80 != 0 { bulk(&f.hc, f.slot, dci, None, Some(buf), timeout_ms) }
-    else { bulk(&f.hc, f.slot, dci, Some(&*buf), None, timeout_ms) }
+    if ep & 0x80 != 0 { bulk(&f.hc, f.slot, f.serial, dci, None, Some(buf), timeout_ms) }
+    else { bulk(&f.hc, f.slot, f.serial, dci, Some(&*buf), None, timeout_ms) }
 }
 
 /// Reset the endpoint on the host side and CLEAR_FEATURE(ENDPOINT_HALT) on the device.
 pub fn clear_halt(f: &UsbFunction, ep: u8) -> Result<(), UsbErr> {
     f.check().map_err(|_| UsbErr::Disconnected)?;
-    if dci_of(ep) >= 2 { reset_ep_toggle(&f.hc, f.slot, dci_of(ep))?; }
-    control(&f.hc, f.slot, 0x02, 1, 0, ep as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS)?;
+    if dci_of(ep) >= 2 { reset_ep_toggle(&f.hc, f.slot, f.serial, dci_of(ep))?; }
+    control_on(&f.hc, f.slot, f.serial, 0x02, 1, 0, ep as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS)?;
     Ok(())
 }
