@@ -223,7 +223,7 @@ Keys of `SUITES` in `runtests.py` (the earlier suites are above). The help text 
 | `x86exit`, `x86exitnull`, `vdsotest`, `kvmx86`, `kvmqemux86` | non-canonical-RIP exits, the vDSO clock, the x86 KVM backend and an unmodified QEMU guest on it |
 | `svc` | runit supervision of `/etc/service` (sshd under runit) |
 | `taskmax`, `oomtest` | task-table limits, out-of-memory census. `taskmax` boots a 16 GB guest, so nothing runs it by itself: run it after a change to the task tables. Its cases that fit in every guest (`limits`, `loops`, `mounts`, `ptys`, `devpts`) are in `regress` |
-| `alonenight` | crash, recovery and roaming tests of 100 to 950 s each, about 50 minutes together. Not in `regress`; the farm has to start it by itself once a night on `main` |
+| `alonenight` | crash, recovery, unmount and roaming tests of 100 to 950 s each and the USB stick of `udisks`, about an hour together. Not in `regress`; the farm has to start it by itself once a night on `main` |
 | `wdt`, `zen4boot` | `/dev/watchdog` (host logic test and boots), the 32-CPU AMD boot test |
 | `amdfake`, `drmfmts`, `mt7921sim` | the fake AMD UAPI backend, DRM format and framebuffer checks, the MT7921 simulator |
 

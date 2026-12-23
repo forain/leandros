@@ -8,7 +8,7 @@
    box/regress.sh -> ssh quoting (printf %q round trip)
 Usage: harnesstest.py [arch]   (arch ignored)
 """
-import contextlib, io, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import contextlib, io, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 # A run id of its own, before driver is imported: this also runs beside a live VM of the caller (suite hostunit), and
@@ -16,6 +16,7 @@ sys.path.insert(0, HERE)
 caller = os.environ.get("LEANDROS_RUN_ID", "")
 os.environ["LEANDROS_RUN_ID"] = f"{caller}-harness{os.getpid()}".lstrip("-")
 import driver
+PATHS = {n: getattr(driver, n) for n in ("SERIAL_SOCK", "SERIAL_LOG", "MONITOR_SOCK", "PID_FILE", "QEMU_STDERR_LOG")}   # as `driver.py`, a process of its own, has them
 had_qmp = os.path.exists(f"/tmp/leandros-{caller}-qmp-sockpath")
 
 fails = 0
@@ -239,6 +240,231 @@ check("a_banner_after_the_password_is_no_prompt", not driver._login_prompt_seen(
 check("shell_prompts_are_seen", all(driver._at_prompt(b"\n" + p) for p in (b"brush-0.5# ", b"# ", b"$ ", b"user@host:~$ "))
       and driver._login_prompt_seen(b"\n" + _banner.encode() + b"brush-0.5# "))
 check("a_start_waits_for_the_login_behind_a_banner", (_boot(["\n######\n## ", "NO GPU RENDERER\n######\n", "login: "], 0.7, timeout=6)[0] or "").endswith("login: "))
+
+
+class _Guest:
+    """A console with a shell and a login that are just good enough for driver.serial_run and `driver.py login`."""
+    LOGIN = "\r\nLeandrOS\r\n\r\nlogin: "
+    BOOT = driver._BOOT_MARK.decode() + ". Memmap len: 9\r\n"
+
+    def __init__(self):
+        self.srv = socket.socket(socket.AF_UNIX)
+        self.srv.bind(driver.SERIAL_SOCK)
+        self.srv.listen(1)
+        self.log = open(driver.SERIAL_FULL_LOG, "a")   # (a start begins it anew)
+        self.c, self.ask, self.ran, self.next = None, "shell", [], ""
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def say(self, t):
+        self.log.write(t)
+        self.log.flush()
+        if self.c:
+            with contextlib.suppress(OSError):
+                self.c.sendall(t.encode())
+
+    def serve(self):
+        while True:
+            try:
+                self.c = self.srv.accept()[0]
+            except OSError:
+                return
+            line = ""
+            while d := self.c.recv(64):
+                for ch in d.decode():
+                    if ch == "\x03":
+                        line = ""
+                        self.say("^C\r\nsh$ ")
+                    elif ch in "\r\n":
+                        self.say("\r\n")
+                        self.line(line.strip())
+                        line = ""
+                    else:
+                        line += ch
+                        self.say("" if self.ask == "password" else ch)
+            self.c = None
+
+    def die(self, how):
+        """The end of the fake QEMU of _whole_run."""
+        with open(driver.PID_FILE) as f:
+            pid = int(f.read())
+        self.log.write("last words of the guest\r\n")
+        self.log.flush()
+        os.kill(pid, signal.SIGUSR1 if how in ("die-exit", "poweroff") else signal.SIGKILL)
+        while driver._pid_alive(pid):
+            time.sleep(0.01)
+        self.ask = "login"
+        if how in ("die", "poweroff"):   # (the others still give their status)
+            self.c.shutdown(socket.SHUT_RDWR)
+
+    def line(self, l):
+        if self.ask != "shell":
+            self.say("Password: " if self.ask == "login" else "\r\nsh$ ")
+            self.ask = "password" if self.ask == "login" else "shell"
+            return
+        if l:
+            self.ran.append(l.split(";")[0])
+        if l.startswith("hangup"):
+            self.ask = "login"
+            return self.say("last words\r\n" + self.LOGIN + "[   12.345678] [FORK] tgid=9\r\n")
+        what = l.split(" ")[0]
+        if what in ("die-after", "die-exit"):
+            self.die(what)
+        if self.next and (l or self.next == "early"):
+            what, self.next = self.next if self.next != "early" else "crash", ""
+        if what == "die":
+            return self.die(what)
+        if what == "poweroff":
+            return self.die("poweroff")
+        if what in ("crash", "reboot"):   # the kernel crashes and starts again
+            self.ask = "login"
+            return self.say("panic\r\n" + self.BOOT + self.LOGIN)
+        m = re.search(r"<<LRC:(\w+):", l)
+        self.say((f"out\r\n<<LRC:{m[1]}:0>>\r\n" if m else "") + "sh$ ")
+        if what in ("later", "oops"):   # after the status: a process left behind hangs up the console, or the kernel crashes
+            self.ask = "login"
+            self.say(("panic\r\n" + self.BOOT if what == "oops" else "") + self.LOGIN)
+        elif what == "/bin/kexec":   # another kernel, and somebody has logged in there
+            self.say(self.BOOT + "sh$ ")
+        elif what in ("next-crash", "next-oops", "next-early", "next-die"):   # the next line, a query of the harness, meets it
+            self.next = what[5:]
+
+    def close(self):
+        self.srv.close()
+        self.log.close()
+        for f in (driver.SERIAL_SOCK, driver.SERIAL_LOG, driver.SERIAL_FULL_LOG):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(f)
+
+
+@contextlib.contextmanager
+def _guest():
+    old = {n: getattr(driver, n) for n in PATHS}
+    for n, p in PATHS.items():
+        setattr(driver, n, p)
+    g = _Guest()
+    try:
+        yield g
+    finally:
+        g.close()
+        for n, p in old.items():
+            setattr(driver, n, p)
+
+
+with contextlib.redirect_stdout(io.StringIO()), _guest() as _g:
+    runtests.console_is_ours()
+    _t, _lost, _r = time.time(), [], []
+    for _c in ("hangup one", "echo two", "later three", "echo four", "crash five", "echo six", "oops seven", "echo eight", "later nine", "echo ten"):
+        _r.append(runtests.guest_run(_c, 40, None, 0.2, lambda how: _lost.append((how, _c))))
+    _t = time.time() - _t
+check("a_hangup_fails_the_command", _r[0]["rc"] is None and _r[0]["status"] == "hangup" and "last words" in _r[0]["output"]
+      and "logged in again: yes" in _r[0]["output"])
+check("a_crash_during_a_command_is_a_reboot", _r[4]["rc"] is None and _r[4]["status"] == "reboot" and "booted again" in _r[4]["output"])
+check("the_next_commands_have_a_shell", [(x["rc"], x["status"]) for x in _r[1:4] + _r[5:]] == [(0, "ok")] * 8)
+check("a_console_lost_between_commands_is_told", _lost == [("hangup", "echo four"), ("reboot", "echo eight"), ("hangup", "echo ten")])
+check("every_command_ran_once", [x.split()[-1] for x in _g.ran] == "one two three four five six seven eight nine ten".split())
+check("no_time_limit_was_waited_for", _t < 40)
+
+
+# `driver.py` with a start that needs no QEMU: a process with a monitor that knows `quit`, and the guest above behind the console.
+_FAKE_DRV = """
+import os, subprocess, sys
+sys.path.insert(0, HERE)
+import driver
+QEMU = '''
+import os, signal, socket, sys
+signal.signal(signal.SIGUSR1, lambda *a: os._exit(0))
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+s.listen(1)
+while True:
+    c = s.accept()[0]
+    c.sendall(b"(qemu) ")
+    if b"quit" in c.recv(100):
+        os._exit(0)
+'''
+if sys.argv[1] != "start":
+    os.execv(sys.executable, [sys.executable, os.path.join(HERE, "driver.py")] + sys.argv[1:])
+if os.path.exists(driver.MONITOR_SOCK):
+    os.unlink(driver.MONITOR_SOCK)
+open(driver.SERIAL_FULL_LOG, "w").close()
+with open(driver.QEMU_STDERR_LOG, "wb") as err:
+    p = subprocess.Popen([sys.executable, "-c", QEMU, driver.MONITOR_SOCK], stdout=err, stderr=err)
+with open(driver.PID_FILE, "w") as f:
+    f.write(str(p.pid))
+"""
+
+
+def _whole_run(*cmds):
+    """runtests.main() with this guest as its VM: the exit status, the rows of the summary, what it printed."""
+    tmp = tempfile.mkdtemp(prefix="harness-lost-")
+    env, saved = dict(os.environ), [(o, n, getattr(o, n)) for o, n in (
+        (runtests, "DRV"), (runtests, "set_cmdline"), (runtests, "record_durations"), (driver, "claim_run_id"))]
+    img, drv = os.path.join(tmp, "no-image.img"), os.path.join(tmp, "drv.py")
+    with open(img, "wb") as f:
+        f.write(bytes(4096))
+    with open(drv, "w") as f:
+        f.write(f"HERE = {HERE!r}\n" + _FAKE_DRV)
+    os.environ.update(FFSESSION_OUT=tmp, RUNTESTS_FLAKE_LEDGER=os.path.join(tmp, "flake.tsv"), LEANDROS_DISK_IMAGE=img, RUNTESTS_SHARDS="1",
+                      RUNTESTS_RETRY_FAILED="0")
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as said, _guest() as g:
+            g.ask = "login"
+            runtests.DRV = drv
+            runtests.set_cmdline = lambda *a: None
+            runtests.record_durations = lambda *a: None
+            driver.claim_run_id = lambda *a: None
+            rc = runtests.main(["x86_64", "lost", "--timeout", "20", *cmds])
+        with open(os.path.join(tmp, "tests-lost", "summary.json")) as f:
+            rows = json.load(f)["runs"][0]["results"]
+        return rc, [(r["cmd"], r["rc"], r["fails"]) for r in rows], said.getvalue()
+    finally:
+        for o, n, f in saved:
+            setattr(o, n, f)
+        os.environ.clear()
+        os.environ.update(env)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+_reboot, _hangup = ("console-hangup", 1, ["console_reboot"]), ("console-hangup", 1, ["console_hangup"])
+_ok = lambda c: (c, 0, [])
+_rc, _rows, _ = _whole_run("echo one", "echo two")
+check("a_quiet_run_passes", (_rc, _rows) == (0, [_ok("echo one"), _ok("echo two")]))
+_rc, _rows, _out = _whole_run("oops one", "echo two", "later three")
+check("a_crash_between_commands_fails_the_run", (_rc, _rows) == (1, [_ok("oops one"), _reboot, _ok("echo two"), _ok("later three"), _hangup]))
+check("the_failure_names_the_command_before_it", "=== console guard: FAIL the guest has booted again (after oops one)" in _out)
+_rc, _rows, _ = _whole_run("next-crash one", "echo two")
+check("a_crash_in_the_guard_query_fails_the_run", (_rc, _rows) == (1, [_ok("next-crash one"), _reboot, _ok("echo two")]))
+_rc, _rows, _ = _whole_run("next-early one", "echo two")
+check("a_crash_before_a_line_is_typed_fails_the_run", (_rc, _rows) == (1, [_ok("next-early one"), _reboot, _ok("echo two")]))
+_rc, _rows, _ = _whole_run("echo one", "next-oops two")
+check("a_crash_after_the_last_query_fails_the_run", (_rc, _rows) == (1, [_ok("echo one"), _ok("next-oops two"), _reboot]))
+_rc, _rows, _ = _whole_run("next-oops one", "echo two")
+check("a_crash_before_the_next_command_fails_the_run", (_rc, _rows) == (1, [_ok("next-oops one"), _reboot, _ok("echo two")]))
+
+# QEMU itself is gone, and nobody stopped it.
+_linux = sys.platform.startswith("linux")   # elsewhere the exit code stays unknown
+_killed = ("qemu-ended", 1, ["qemu_signal_9" if _linux else "qemu_ended"])
+_quit = ("qemu-ended", 1, ["qemu_exit_0" if _linux else "qemu_ended"])
+_rc, _rows, _out = _whole_run("die-after one", "echo two")
+check("a_dead_qemu_fails_the_run_and_the_rest_still_runs", (_rc, _rows) == (1, [_ok("die-after one"), _killed, _ok("echo two")]))
+check("the_failure_names_the_end_and_the_last_lines", "ended by itself" + (", signal 9" if _linux else "") in _out
+      and "(after die-after one)" in _out and "    | last words of the guest" in _out)
+_rc, _rows, _ = _whole_run("echo one", "die-exit two")
+check("a_qemu_that_ends_after_the_last_command_fails_the_run", (_rc, _rows) == (1, [_ok("echo one"), _ok("die-exit two"), _quit]))
+_rc, _rows, _ = _whole_run("next-die one", "echo two")
+check("a_qemu_that_ends_in_the_guard_query_fails_the_run", (_rc, _rows) == (1, [_ok("next-die one"), _killed, _ok("echo two")]))
+_rc, _rows, _ = _whole_run("poweroff", "echo two")
+check("a_power_off_on_purpose_is_no_such_failure", [r[0] for r in _rows] == ["poweroff", "echo two"] and _rows[1] == _ok("echo two"))
+_rc, _rows, _ = _whole_run("reboot", "echo two")
+check("a_reboot_on_purpose_is_no_such_failure", [r[0] for r in _rows] == ["reboot", "echo two"] and _rows[1] == _ok("echo two"))
+_rc, _rows, _ = _whole_run("/bin/kexec -e", "echo two")
+check("a_kexec_on_purpose_is_no_failure", (_rc, _rows) == (0, [_ok("/bin/kexec -e"), _ok("echo two")]))
+check("what_ends_the_guest_on_purpose", all(map(runtests.ends_guest, ("poweroff", "/sbin/reboot -f", "/bin/kexec -e", "host:kexecfdttest.py")))
+      and not any(map(runtests.ends_guest, ("/bin/sh -c 'kexec -l x; kexec -u'", "/bin/kexectest", "echo reboot", "host:sshsmoke.py"))))
+_kexecs = {c.split()[0][5:] for l in runtests.SUITES.values() for c in l if c.startswith("host:") and not runtests.self_boots(c)
+           and re.search(r"--kexec-exec|pi-serial-kexec", open(os.path.join(HERE, c.split()[0][5:]), encoding="utf-8").read())}
+check("tests_that_kexec_in_the_shared_vm_are_known", _kexecs == runtests.KEXECS_SHARED_VM)
+check("a_program_that_asks_for_a_login_is_no_hangup", not driver._at_login(b"\r\nout\r\nlogin: ") and not driver._at_login(b"\nLeandrOS\n\nlogin: root\n"))
 
 # None of this may touch the files of a VM the caller has running.
 if caller:

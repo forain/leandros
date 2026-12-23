@@ -685,6 +685,27 @@ def _login_prompt_seen(buf: bytes) -> bool:
     return bool(re.search(r"[^\s#][#$] ", text))
 
 
+# What /bin/login prints when it starts, and nothing after it. The banner belongs to it: a program under test may ask
+# "login: " too.
+_LOGIN_TAIL_RE = re.compile(r"\nLeandrOS\n\n+login: \Z")
+
+
+def _at_login(buf: bytes) -> bool:
+    """True iff `buf` ends at a login that nobody has answered: the session on the console is over."""
+    text = _strip_ansi(_KLOG_LINE_RE.sub(b"", buf[-4096:])).decode("utf-8", errors="replace")
+    return bool(_LOGIN_TAIL_RE.search(text.replace("\r", "")))
+
+
+def console_at_login() -> bool:
+    """The same for the console as it is now, from QEMU's own log of it (complete without a client, too)."""
+    try:
+        with open(SERIAL_FULL_LOG, "rb") as f:
+            f.seek(max(0, f.seek(0, os.SEEK_END) - 4096))
+            return _at_login(f.read())
+    except OSError:
+        return False
+
+
 def _at_prompt(buf: bytes) -> bool:
     """True iff `buf` ends at an interactive shell prompt."""
     # Only the tail can match, and this runs per received chunk, so never
@@ -2166,17 +2187,21 @@ def _echo_seen(buf: bytes, line: str) -> bool:
     return want in re.sub(r"\s", "", _lrc_clean(buf[-(8 * len(line) + 8192):], True))
 
 
-def _type_line(ser, line, echo_timeout, attempts=3, pace=True):
+def _type_line(ser, line, echo_timeout, attempts=3, pace=True, watch_login=False):
     """Type `line` at the prompt and submit it once its echo is intact.
-    Returns True when submitted after a verified echo."""
+    Returns True when submitted after a verified echo. `watch_login`: None,
+    with nothing typed, when there is a login in place of the prompt."""
     for attempt in range(attempts):
         # At a prompt first: CR on an empty line repaints it.
         mark = len(ser.buf)
         ser.send(b"\r")
-        if not ser.pump(echo_timeout, until=lambda b: _at_prompt(b[mark:])):
+        if not ser.pump(echo_timeout, until=lambda b: _at_prompt(b[mark:]) or watch_login and _at_login(b)):
             ser.send(b"\x03")           # something is still running/typed
             mark = len(ser.buf)
             ser.pump(echo_timeout, until=lambda b: _at_prompt(b[mark:]))
+        if watch_login and _at_login(ser.buf):
+            ser.submit_at = len(ser.buf)
+            return None
         mark = len(ser.buf)
         ser.send(("  " + line).encode(), pace=pace)
         if ser.pump(echo_timeout, until=lambda b: _echo_seen(b[mark:], line)):
@@ -2236,14 +2261,18 @@ def print_abi_answers(ser, arch=None):
         print(f"abi: not read: {e!r}", flush=True)
 
 
-def serial_run(command, timeout=120, echo_timeout=None, arch=None, ser=None, raw=False):
+def serial_run(command, timeout=120, echo_timeout=None, arch=None, ser=None, raw=False, watch_login=False):
     """Run `command` in the serial shell; return a dict
     {rc, status, output, secs}. status: 'ok' (sentinel seen), 'rc-file'
     (status read back from the guest file), 'timeout' (still running at the
     deadline; it was interrupted with ^C), 'lost' (no status anywhere).
     `ser`: a held `_Serial` to run over (left open); default: a fresh one.
     `raw`: type the line as one unpaced burst and never stage it through a
-    guest file, however long (the rawline suite: serial input throughput)."""
+    guest file, however long (the rawline suite: serial input throughput).
+    `watch_login`: also stop, with status 'hangup', when the command has ended
+    the session on the console and a new login waits there. Its shell is gone,
+    so no exit status can come any more; the caller has to log in again.
+    `echo_ok` is None if the login was there before the command was typed."""
     if echo_timeout is None:
         echo_timeout = 10.0 * (wait_scale(arch) if arch else 1.0)
     nonce = os.urandom(4).hex()
@@ -2257,11 +2286,24 @@ def serial_run(command, timeout=120, echo_timeout=None, arch=None, ser=None, raw
         if len(wrapped) > _LONG_LINE and not raw:
             wrapped = _stage_long(ser, wrapped, nonce, echo_timeout)
         ser.pump(0.2)
-        echo_ok = _type_line(ser, wrapped, echo_timeout, attempts=1 if raw else 3, pace=not raw)
+        echo_ok = _type_line(ser, wrapped, echo_timeout, attempts=1 if raw else 3, pace=not raw, watch_login=watch_login)
+        if echo_ok is None:
+            return {"rc": None, "status": "hangup", "output": "", "secs": round(time.time() - t0, 1), "echo_ok": None}
         # The drain thread may already hold a fast command's output: count
         # from the submit, not from now.
         start = ser.submit_at
-        got = ser.pump(timeout, until=lambda b: _lrc_find(b[start:][-65536:], "LRC", nonce) is not None)
+        quiet, login = 3.0 * (wait_scale(arch) if arch else 1.0), [0, 0.0]  # bytes seen, since when no more came
+
+        def over(b):
+            if _lrc_find(b[start:][-65536:], "LRC", nonce) is not None:
+                return True
+            if not watch_login or not _at_login(b[start:]):
+                return False
+            if len(b) != login[0]:
+                login[:] = [len(b), time.time()]
+            return time.time() - login[1] >= quiet
+
+        got = ser.pump(timeout, until=over)
         raw = ser.buf[start:]
         out = _paste_body(raw)
         cut = out.rfind("<<LRC:")
@@ -2271,6 +2313,9 @@ def serial_run(command, timeout=120, echo_timeout=None, arch=None, ser=None, raw
                "secs": round(time.time() - t0, 1), "echo_ok": echo_ok}
         if got:
             m = _lrc_find(raw[-65536:], "LRC", nonce)
+            if m is None:
+                res["status"] = "hangup"
+                return res
             res["rc"] = int(m.group(1)) if m.group(1) else None
             res["status"] = "ok" if res["rc"] is not None else "lost"
             ser.pump(3.0 * (wait_scale(arch) if arch else 1.0),

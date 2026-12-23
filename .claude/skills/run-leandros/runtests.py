@@ -176,6 +176,8 @@ Exit status 0 iff every command returned 0 with a known status.
 LEANDROS_RUN_ID defaults to "runtests" (scopes driver.py's sockets/logs).
 """
 import ast
+import contextlib
+import ctypes
 import functools
 import json
 import platform
@@ -579,7 +581,7 @@ ALONENEW = [
                 "host:v6injecttest.py",
 ]
 
-# Slow (100-950 s each; ~2850 s together): own suite for a nightly run, not in regress (lane alonesuites).
+# Slow (100-950 s each; ~3150 s together without udiskstest): own suite for a nightly run, not in regress (lane alonesuites).
 ALONENIGHT = [
                 "host:autologintest.py",
                 "host:f2fscrashtest.py",
@@ -588,10 +590,12 @@ ALONENIGHT = [
                 "host:f2fsorphantest.py",
                 "host:f2fsrfdroptest.py",
                 "host:f2fsscantest.py",
+                "host:f2fsumdltest.py",  # 6 rounds of 40 s and a boot: about 5 min, limit 15
                 "host:kexecstealtest.py",
                 "host:netroamtest.py",
                 "host:nvmeqtest.py",
                 "host:pagecache-crashtest.py",
+                "host:udiskstest.py",  # two boots, not timed yet: limit 30 min
                 "host:xfsrecov.py",
 ]
 
@@ -1924,6 +1928,72 @@ def _qemu_stderr_tail():
         return ""
 
 
+class _Child:
+    """The end of a process that became a child of this one, for driver._started."""
+    def __init__(self, pid):
+        self.pid, self.code = pid, None
+
+    def poll(self):
+        if self.code is None:
+            try:
+                pid, st = os.waitpid(self.pid, os.WNOHANG)
+                self.code = os.waitstatus_to_exitcode(st) if pid else None
+            except ChildProcessError:
+                pass
+        return self.code
+
+
+_vm = None  # the QEMU that boot_and_login started last, until its end has been asked for
+
+
+def start_vm(cmd):
+    """Run `driver.py start`. It ends at once, and the parent of its QEMU is then this process, not init: only a parent
+    learns the exit code. (Linux only; elsewhere the code stays unknown.)"""
+    global _vm
+    def adopt(on):
+        with contextlib.suppress(OSError, AttributeError):
+            ctypes.CDLL(None).prctl(36, on, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+    if _vm in driver._started:
+        driver._exit_code(_vm)  # (reaps the one before)
+    adopt(1)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=900)
+    finally:
+        adopt(0)
+    _vm = driver._qemu_pid()
+    if _vm is not None:
+        driver._started[_vm] = _Child(_vm)
+    return r
+
+
+def vm_ended():
+    """How the VM of boot_and_login ended if nobody stopped it, else None; told once. `driver.py stop` and the other ways to
+    end it remove the pid file, so one that names a dead process is of a QEMU that ended by itself."""
+    global _vm
+    if _vm is None or driver._qemu_pid() is not None:
+        return None
+    pid, _vm = _vm, None
+    try:
+        with open(driver.PID_FILE) as f:
+            if f.read().strip() != str(pid):
+                return None
+    except OSError:
+        return None
+    os.unlink(driver.PID_FILE)
+    return pid
+
+
+# Tests in the shared VM that start other kernels there. (harnesstest finds one that is missing here.)
+KEXECS_SHARED_VM = {"kexecblktest.py", "kexecfdttest.py", "kexecstealtest.py", "kexectrybootest.py", "serialxfertest.py"}
+
+
+def ends_guest(c):
+    """Is it the purpose of command c to end the kernel or the VM? What it leaves behind is no failure then."""
+    if c.startswith("host:"):
+        return c.split()[0][len("host:"):] in KEXECS_SHARED_VM
+    return re.match(r"(/\w+)*/?(poweroff|halt|reboot)\b|(/\w+)*/?kexec\s+-e\b", c.strip()) is not None
+
+
 def boot_and_login(arch, mode, gpu, scale, run):
     """Start runtests' VM and log in as root (2 attempts). True when it is up.
     A hostfwd port clash (another run took the auto-picked port between the
@@ -1933,7 +2003,7 @@ def boot_and_login(arch, mode, gpu, scale, run):
     attempt = 0
     clashes = 0
     while attempt < 2:
-        r = subprocess.run(start, capture_output=True, text=True, errors="replace", timeout=900)
+        r = start_vm(start)
         if (r.returncode != 0 and clashes < 5 and os.environ.get("RUNTESTS_AUTO_HOSTFWD")
                 and HOSTFWD_CLASH in (r.stdout + r.stderr + _qemu_stderr_tail())):
             clashes += 1
@@ -1947,6 +2017,7 @@ def boot_and_login(arch, mode, gpu, scale, run):
                                  str(int(60 * scale))],
                                 capture_output=True, text=True, errors="replace", timeout=900)
             if lg.returncode == 0:
+                console_is_ours()
                 return True
             print(f"run {run}: login failed (attempt {attempt}): {lg.stdout[-300:]}{lg.stderr[-300:]}", flush=True)
         else:
@@ -1958,6 +2029,90 @@ def boot_and_login(arch, mode, gpu, scale, run):
                 pass
         subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
     return False
+
+
+def relogin(arch, scale):
+    """Log in on a console whose session has ended. False: the VM is stopped, so the next command starts it again."""
+    r = subprocess.run([sys.executable, DRV, "login", "root", "root", str(int(60 * scale))],
+                       capture_output=True, text=True, errors="replace", timeout=900)
+    if r.returncode == 0:
+        console_is_ours()
+        return True
+    subprocess.run([sys.executable, DRV, "stop"], capture_output=True, timeout=120)
+    return False
+
+
+_ours = 0  # how long the console's log was at the last login, or when the last command was typed
+
+
+def console_is_ours():
+    global _ours
+    _ours = _ev_size(driver.SERIAL_FULL_LOG) or 0
+
+
+def lost_console():
+    """How the session on the console ended since the last command gave its status ("reboot" or "hangup"), None while there
+    is one. A crash ends at a login prompt as well as a hangup does; only the first lines of a kernel tell them apart."""
+    try:
+        with open(driver.SERIAL_FULL_LOG, "rb") as f:
+            f.seek(_ours if _ours <= f.seek(0, os.SEEK_END) else 0)  # (shorter: another VM's log)
+            new = f.read()
+    except OSError:
+        return None
+    if driver._BOOT_MARK in re.split(rb"<<LRC:\w+:\d+>>", new)[-1]:  # (the typed line has no number there)
+        return "reboot"
+    return "hangup" if driver.console_at_login() else None
+
+
+HOW_LOST = {"reboot": "the guest has booted again", "hangup": "the console was hung up"}
+
+
+def guest_run(c, timeout, arch, scale, lost):
+    """driver.serial_run for a command of the shared VM. A command that hangs up the console, or during which the guest
+    reboots, fails, as one without an exit status always does, but the ones after it get a shell again instead of running
+    into their time limits one by one. `lost(how)` is called when that has happened before the command: no command
+    has failed for it, so the caller has to."""
+    for _ in range(3):
+        how = lost_console()
+        if how:
+            lost(how)
+            if not relogin(arch, scale):
+                raise RuntimeError("no login after a " + how)
+        console_is_ours()
+        r = driver.serial_run(c, timeout=timeout, arch=arch, watch_login=True)
+        if r["status"] != "hangup" or r["echo_ok"] is not None:
+            break  # else it was lost just now, before the command was typed
+    if r["status"] == "hangup":
+        r["status"] = how = lost_console() or "hangup"
+        r["output"] += f"\n--- {HOW_LOST[how]} during the command; logged in again: " + ("yes" if relogin(arch, scale) else "no, VM stopped") + " ---\n"
+    return r
+
+
+def lost_row(how, after, entry, res):
+    """The failure of a run whose console was lost between two commands."""
+    print(f"=== console guard: FAIL {HOW_LOST[how]} (after {after})", flush=True)
+    res.write(f"=== console guard: FAIL {HOW_LOST[how]} after {after}\n")
+    entry["results"].append({"cmd": "console-hangup", "rc": 1, "status": "ok", "secs": 0, "fails": [f"console_{how}"]})
+
+
+def vm_row(pid, after, entry, res, rdir):
+    """The failure of a run whose QEMU was gone although nobody had stopped it. To be called before the next boot, which
+    begins the logs anew."""
+    how, code = driver._own_end(pid), driver._exit_code(pid)
+    keep = f"serial-full-ended-{pid}.log"
+    try:
+        with open(driver.SERIAL_FULL_LOG, "rb") as f:
+            log = f.read()
+        with open(os.path.join(rdir, keep), "wb") as f:
+            f.write(log)
+    except OSError:
+        log = b""
+    said = [l.rstrip() for l in log[-8192:].decode(errors="replace").splitlines() if l.strip()][-12:]
+    text = "\n".join([f"=== vm guard: FAIL {how} (after {after}); the last lines on the console ({keep}):"] + ["    | " + l[:400] for l in said])
+    print(text, flush=True)
+    res.write(text + "\n")
+    entry["results"].append({"cmd": "qemu-ended", "rc": 1, "status": "ok", "secs": 0, "fails": [
+        "qemu_ended" if code is None else f"qemu_signal_{-code}" if code < 0 else f"qemu_exit_{code}"]})
 
 
 def self_boots(c):
@@ -2677,8 +2832,24 @@ def main(argv, _claimed=False):
         miss_seen = kill_seen = False
         link_seen = False
         with open(os.path.join(rdir, "results.txt"), "w") as res:
+            after = "the login"
+
+            def lost(how):
+                nonlocal all_ok
+                if not ends_guest(after):
+                    all_ok = False
+                    lost_row(how, after, entry, res)
+
+            def check_vm():
+                nonlocal all_ok
+                pid = vm_ended()
+                if pid is not None and not ends_guest(after):
+                    all_ok = False
+                    vm_row(pid, after, entry, res, rdir)
             for c in cmds:
                 def attempt(c, first=True):
+                    nonlocal after
+                    check_vm()
                     try:
                         snap = snapshot_start()
                     except Exception:  # noqa: BLE001
@@ -2698,7 +2869,7 @@ def main(argv, _claimed=False):
                         elif c.startswith("rawline:"):
                             r = rawline_run(c, timeout, arch)
                         else:
-                            r = driver.serial_run(c, timeout=timeout, arch=arch)
+                            r = guest_run(c, timeout, arch, scale, lost)
                             if r["status"] == "timeout":
                                 # A hang leaves no other trace (nmtest flake, lane
                                 # nmflake): record every process left behind after
@@ -2713,6 +2884,9 @@ def main(argv, _claimed=False):
                                     pass
                     except Exception as e:  # noqa: BLE001
                         r = {"rc": None, "status": str(e) if str(e) == "reboot failed" else f"error {e}", "output": "", "secs": 0}
+                    after = c
+                    if ends_guest(c) and not driver.console_at_login():
+                        console_is_ours()  # the kernels in the log are its own
                     fails = find_fails(r["output"])
                     rc = r["rc"] if r["rc"] is not None else "?"
                     ok = r["rc"] == 0 and r["status"] in ("ok", "rc-file", "skip")
@@ -2799,6 +2973,7 @@ def main(argv, _claimed=False):
                 res.flush()
                 entry["results"].append({"cmd": c, "rc": r["rc"], "status": r["status"],
                                          "secs": r["secs"], "fails": fails})
+                check_vm()
                 # sig_kick guard: any writer of signal state that forgot sig_kick
                 # shows up as `miss` > 0 in /proc/rqhold (cumulative since boot).
                 # Checked after each command that ran on this VM; the first
@@ -2807,7 +2982,7 @@ def main(argv, _claimed=False):
                 # (sched/src/killcheck.rs).
                 if not (miss_seen and kill_seen and link_seen) and not self_boots(c) and driver._qemu_pid() is not None:
                     try:
-                        q = driver.serial_run("grep -E '^# sigfast|link_bad' /proc/rqhold; grep '^kill_' /proc/leandros_asfree", timeout=60, arch=arch)
+                        q = guest_run("grep -E '^# sigfast|link_bad' /proc/rqhold; grep '^kill_' /proc/leandros_asfree", 60, arch, scale, lost)
                         left = [f"{k}={v}" for k, v in re.findall(r"^kill_(stale_nodes|pinned_reaped) (\d+)", q["output"], re.M) if int(v)]
                         if left and not kill_seen:
                             kill_seen = True
@@ -2834,8 +3009,14 @@ def main(argv, _claimed=False):
                             res.write(f"=== task list guard: FAIL after {c}\n{q['output']}\n")
                             entry["results"].append({"cmd": "link_bad-guard", "rc": 1, "status": "ok",
                                                      "secs": 0, "fails": ["link_bad"]})
+                        if q["status"] in HOW_LOST:  # left behind by c, not by the query
+                            lost(q["status"])
                     except Exception:  # noqa: BLE001
                         pass
+            check_vm()
+            how = lost_console() if driver._qemu_pid() is not None else None
+            if how:  # no command follows that would notice
+                lost(how)
         if os.path.exists(driver.SERIAL_LOG):
             subprocess.run(["cp", driver.SERIAL_LOG, os.path.join(rdir, "serial.log")])
         if os.path.exists(driver.SERIAL_FULL_LOG):
