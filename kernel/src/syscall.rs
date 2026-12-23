@@ -12233,6 +12233,29 @@ fn ns0_remount_flags(mp: &[u8], flags: usize) -> u8 {
     vfs::ms_to_mnt(vfs::alias::shown_flags(mp), flags, true) & !vfs::mnt::MNT_NOSUID
 }
 
+/// The file system on top of the alias or bind mount at the name `ns` (`backing`: where that leads). None: the alias or bind mount
+/// itself is on top, or there is none.
+fn ns0_over(ns: &[u8], backing: &[u8]) -> Option<vfs::MountEntry> {
+    let cut = |p: &'_ [u8]| if p.len() > 1 && p.ends_with(b"/") { p.len() - 1 } else { p.len() };
+    let (ns, backing) = (&ns[..cut(ns)], &backing[..cut(backing)]);
+    vfs::top_mount_at(core::str::from_utf8(backing).ok()?).filter(|e| vfs::alias::is_over(ns, e.made))
+}
+
+/// What fspick and FSCONFIG_CMD_RECONFIGURE mean by the name `ns` of namespace 0: the file system of the mount on top, and is that
+/// mount an alias or bind mount? None: not a mount point.
+fn ns0_picked(ns: &[u8]) -> Option<(Option<vfs::MountEntry>, bool)> {
+    let backing = vfs::alias::translate(ns);
+    let b = backing.as_deref().unwrap_or(ns);
+    let fs = |p: &[u8]| core::str::from_utf8(p).ok().and_then(vfs::top_mount_at);
+    if let Some(e) = ns0_over(ns, b) { return Some((Some(e), false)); }
+    if !vfs::alias::is_mountpoint(ns) { return fs(b).map(|e| (Some(e), false)); }
+    if let Some((src, dev)) = vfs::alias::f2fs_source_at(ns) {
+        return Some((vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..] && e.device.as_bytes() == &dev[..]), true));
+    }
+    // (Bound onto itself: the file system that is there, if any.)
+    Some((if vfs::mnt::is_sb_path(b) || b == ns { fs(b) } else { None }, true))
+}
+
 fn mstr_kpath(m: MStr) -> Result<KPath, isize> {
     match m { MStr::User(p) => resolve_user_path(p), MStr::Kernel(b) => KPath::from_ns(b.to_vec()) }
 }
@@ -12396,8 +12419,6 @@ fn do_mount(
     if flags & MS_REMOUNT != 0 {
         let target_path = match mstr_kpath(target_m) { Ok(p) => p, Err(e) => return e };
         let t = match core::str::from_utf8(target_path.bytes()) { Ok(s) => s, Err(_) => return -22 };
-        // A tmpfs root (/tmp, /dev/shm, /run/user): nosuid/nodev/noexec.
-        if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
         // MS_REMOUNT|MS_BIND changes the flags of that one mount and never the file system below it, which a bind of a
         // whole mount (`t` is then the mount point of its source) would otherwise reach.
@@ -12405,7 +12426,11 @@ fn do_mount(
             let n = target_path.ns_bytes();
             if n.len() > 1 && n.ends_with(b"/") { &n[..n.len() - 1] } else { n }
         };
-        if flags & 4096 != 0 && vfs::alias::is_mountpoint(alias_mp) {
+        // Another file system may be mounted on the alias or bind mount: then that one is meant everywhere below.
+        let alias = vfs::alias::is_mountpoint(alias_mp) && ns0_over(alias_mp, t.as_bytes()).is_none();
+        // A tmpfs root (/tmp, /dev/shm, /run/user): nosuid/nodev/noexec.
+        if !alias && vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
+        if flags & 4096 != 0 && alias {
             let fl = ns0_remount_flags(alias_mp, flags);
             if let Some(id) = vfs::alias::id_at(alias_mp).filter(|&id| fl & vfs::mnt::MNT_RDONLY != 0 && vfs::alias::flags_by_id(id).map_or(false, |f| f & vfs::mnt::MNT_RDONLY == 0)) {
                 if !mount_to_ro(&|| mnt_has_writers(u16::MAX, id), &|ro| vfs::alias::set_ro(id, ro)) { return -16; }
@@ -12434,7 +12459,7 @@ fn do_mount(
         // flags to this mount. Asked by the name the caller sees: `t` is where the volume's first mount stands.
         // (MS_REMOUNT | MS_BIND changes the flags of this mount alone, above.)
         {
-            let inst = vfs::alias::f2fs_source_at(alias_mp)
+            let inst = if alias { vfs::alias::f2fs_source_at(alias_mp) } else { None }
                 .and_then(|(src, dev)| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..] && e.device.as_bytes() == &dev[..]));
             if let Some(e) = inst {
                 // The volume and the mount say the same afterwards, also when the process is killed.
@@ -12451,7 +12476,7 @@ fn do_mount(
             Some(e) => e,
             // An alias mount (proc/devtmpfs/sysfs/bind) has no flags to
             // change; anything else is not a mount point.
-            None if vfs::alias::is_mountpoint(target_path.ns_bytes()) => {
+            None if alias => {
                 // Per-mount flags of an ns-0 alias/bind mount (replaced, as a Linux remount does).
                 vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
                 return 0;
@@ -12467,7 +12492,6 @@ fn do_mount(
         if r == 0 {
             // The flags are those of the mount named. A bind mount of another mount leaves its source's alone; a tmpfs
             // instance keeps them with its hidden mount (enforced there) and with the alias (listed there).
-            let alias = vfs::alias::is_mountpoint(alias_mp);
             if !alias || vfs::mnt::is_sb_path(entry.prefix.as_bytes()) {
                 vfs::set_mount_flags(entry.port, vfs::MountFlags::from_ms(flags));
                 vfs::set_mount_atime(entry.port, flags, flags & 32 != 0);
@@ -12612,7 +12636,16 @@ fn do_mount(
     let ty = match crate::fstype::get_or_load(fstype_str) { Some(t) => t, None => return -19 }; // ENODEV
     let mount = match ty.def().mount { Some(f) => f, None => return -22 }; // EINVAL: registered, not mountable
     let _loops = crate::loopdisk::Mounting;
-    mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex })
+    let on = vfs::alias::id_at(target_path.ns_bytes());
+    let over = match on.map(vfs::alias::over).transpose() { Ok(o) => o, Err(e) => return e as isize };
+    let r = mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex });
+    // (tmpfs takes the place of the alias mount instead: `id_at` has another answer then.)
+    if let Some(o) = over.filter(|_| r == 0) {
+        if vfs::alias::id_at(target_path.ns_bytes()) == on {
+            if let Some(e) = vfs::top_mount_at(target_str) { o.made(e.made); }
+        }
+    }
+    r
 }
 
 /// Is `target` a mount point of an f2fs volume that is mounted at another place as well? The volume's further mounts are known by the
@@ -12674,7 +12707,8 @@ pub(crate) fn mount_builtin_tmpfs() -> usize {
 /// flags (its contents stay). Elsewhere: a fresh instance, exposed as an alias mount.
 pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
     let (target_path, flags, data_m, ex) = (c.target, c.flags, c.data, c.ex);
-    if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
+    // (Not where one is bound.)
+    if target_path.ns_bytes() == target_path.bytes() && vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
     // Anywhere else: a fresh instance, exposed as an alias mount. The
     // alias holds the reference that keeps it alive; umount frees it.
     let mp = target_path.ns_bytes();
@@ -13825,9 +13859,8 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
     let r = match ro {
         None if mns == 0 && !mdata.is_empty() => {
             // Option-only reconfigure: the mounted type applies them (tmpfs/memfs knows how).
-            let t = core::str::from_utf8(&target).unwrap_or("");
             let data = || Ok(mdata.clone());
-            let hit = vfs::top_mount_at(t);
+            let hit = ns0_picked(&target).and_then(|p| p.0);
             match hit.and_then(|e| crate::fstype::get(e.fstype).and_then(|ty| ty.def().reconf.map(|f| f(e.prefix, &data)))) {
                 Some(Some(r)) => r,
                 _ => 0,
@@ -13839,18 +13872,20 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
             ns_setattr(mns, Ok(&target[..]), set, clr, 0, false)
         }
         Some(ro) => {
-            let t = core::str::from_utf8(&target).unwrap_or("");
-            if let Some(e) = vfs::top_mount_at(t) {
-                let data = || Ok(mdata.clone());
-                let _stay = sched::ksync::must_finish(); // as in mount(2) with MS_REMOUNT
-                match crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount.and_then(|f| f(e.prefix, e.port, ro, None, &data))) {
-                    Some(r) => r,
-                    None => -95,
+            let Some((fs, alias)) = ns0_picked(&target) else { return -22 };
+            let _stay = sched::ksync::must_finish(); // as in mount(2) with MS_REMOUNT
+            let r = match fs {
+                Some(e) => {
+                    let data = || Ok(mdata.clone());
+                    crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount.and_then(|f| f(e.prefix, e.port, ro, None, &data))).unwrap_or(-95)
                 }
-            } else if let Some((_, fl)) = vfs::mnt::ns0::mount_info(&target) {
-                let fl = if ro { fl | vfs::mnt::MNT_RDONLY } else { fl & !vfs::mnt::MNT_RDONLY };
-                vfs::mnt::ns0::set_flags(&target, fl); 0
-            } else { -22 }
+                None => 0,
+            };
+            if r == 0 && alias {
+                let fl = vfs::mnt::ns0::shown_flags(&target);
+                vfs::mnt::ns0::set_flags(&target, if ro { fl | vfs::mnt::MNT_RDONLY } else { fl & !vfs::mnt::MNT_RDONLY });
+            }
+            r
         }
     };
     vfs::fsctx::with(id, |c| {
@@ -13916,9 +13951,7 @@ fn sys_fspick(dfd: usize, path_ptr: usize, flags: usize) -> isize {
     let fstype: Option<&'static str> = if mns != 0 {
         vfs::mnt::mount_info_at(mns, &target).map(|i| i.0)
     } else {
-        let t = core::str::from_utf8(&target).unwrap_or("");
-        vfs::top_mount_at(t).map(|e| e.fstype)
-            .or_else(|| vfs::mnt::ns0::mount_info(&target).map(|i| i.0))
+        ns0_picked(&target).and_then(|(fs, _)| fs.map(|e| e.fstype).or_else(|| vfs::mnt::ns0::mount_info(&target).map(|i| i.0)))
     };
     let (fstype, ty) = match fstype.and_then(|f| crate::fstype::get(f).map(|t| (f, t.def().entry))) { Some(x) => x, None => return -22 };
     let id = match vfs::fsctx::create(ty, fstype.as_bytes(), vfs::fsctx::Phase::Reconfig, target, fsctx_owner()) { Ok(i) => i, Err(e) => return e as isize };
@@ -14352,15 +14385,19 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     // Only MNT_DETACH skips the checks. MNT_FORCE is for file systems that wait for a server (`umount_serve_port`, FUSE): there it
     // ends the waiting calls; a local file system in use stays EBUSY, as on Linux.
     let lazy = umount_flags & 2 != 0;
-    if umount_flags & 1 != 0 { umount_force_begin(&target_path, vfs::alias::is_mountpoint(target_path.ns_bytes())); }
+    // A file system mounted on an alias mount goes first.
+    let over = ns0_over(target_path.ns_bytes(), target_path.bytes());
+    if umount_flags & 1 != 0 { umount_force_begin(&target_path, over.is_none() && vfs::alias::is_mountpoint(target_path.ns_bytes())); }
     // An alias mount (bind, tmpfs, devpts, a further f2fs mount) is busy while a file opened through it is open or mapped,
     // and while a task's cwd or root is inside.
-    if !lazy {
+    if let Some(e) = &over {
+        if !lazy && cwd_or_root_in(target_path.ns_bytes(), mns, e.made) { return -16; }
+    } else if !lazy {
         if let Some(id) = vfs::alias::id_at(target_path.ns_bytes()) {
             if vfs::alias::open_refs(id) != 0 || mapped_through(u16::MAX, id) || cwd_or_root_in(target_path.ns_bytes(), mns, vfs::alias::made(id)) { return -16; }
         }
     }
-    if !lazy && vfs::alias::tmpfs_sb_at(target_path.ns_bytes()).map_or(false, |(sb, refs)| refs <= 1 && memfs_server::sb_busy(sb)) { return -16; }
+    if !lazy && over.is_none() && vfs::alias::tmpfs_sb_at(target_path.ns_bytes()).map_or(false, |(sb, refs)| refs <= 1 && memfs_server::sb_busy(sb)) { return -16; }
     // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).
     if !lazy {
         if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {
@@ -14372,7 +14409,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     }
     // An alias mount (a chroot's /proc, a bind mount) is named by where the
     // caller sees it, i.e. its namespace path.
-    if vfs::alias::remove(target_path.ns_bytes()) { return 0; }
+    if over.is_none() && vfs::alias::remove(target_path.ns_bytes()) { return 0; }
     let target_str = match core::str::from_utf8(target_path.bytes()) {
         Ok(s) => s,
         Err(_) => return -22, // EINVAL
@@ -14528,7 +14565,7 @@ fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
 
 /// umount of an f2fs volume. Without MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
 /// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
-/// back BEFORE the mount lock is taken (writepages takes it); the TOCTOU between check and teardown is accepted.
+/// back BEFORE the mount lock is taken (writepages takes it), and who uses the volume is asked again after that.
 /// MNT_FORCE does not skip the check (a deleted file that is still open would lose its blocks); it only lets a volume go whose
 /// dirty pages cannot be written any more.
 pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize> {
@@ -14546,8 +14583,8 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             let t = target_str.trim_end_matches('/');
             let mns = sched::current_mntns();
             if sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port)) { return Some(-16); }
-            // Open files record the further mount they were opened through; the rest came through this one. Program
-            // images record none: not counted. The further mounts first: a close in between then only hides a file.
+            // Open files record the further mount they were opened through; the rest came through this one, but for the
+            // files of running programs, which record none. The further mounts first: a close in between then only hides a file.
             let further = vfs::mounts().find(|e| e.port == port).map_or(Vec::new(), |e| vfs::alias::f2fs_ids_of(e.prefix.as_bytes(), e.device.as_bytes()));
             let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
             if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further) { return Some(-16); }

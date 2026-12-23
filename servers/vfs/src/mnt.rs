@@ -2123,6 +2123,40 @@ pub fn id_at(mountpoint: &[u8]) -> Option<u32> {
     own.or_else(|| ALIASES.lock().iter().find(|a| a.mountpoint == mountpoint).map(|a| a.gen))
 }
 
+/// File systems mounted on top of an alias or bind mount, `(id of the alias, MountEntry::made)`. The table of file systems has
+/// them under the source's path, where the name of the mount point leads; which of the two mounts is on top it cannot tell.
+static OVER: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+/// The place in `OVER` for a file system that is about to be mounted on the mount `id`. Taken before that, because a mount that is
+/// made cannot fail for want of memory. Dropped without [`Over::made`], it is free again.
+#[must_use]
+pub struct Over { id: u32, made: u64 }
+/// `made` of a place whose file system is not mounted yet: this and a number.
+const OVER_NOT_YET: u64 = 1 << 63;
+/// Take a place for [`Over::made`]. The mounts that are gone make room.
+pub fn over(id: u32) -> Result<Over, i32> {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let mut i = 0;
+    while let Some(e) = { let t = OVER.lock(); t.get(i).copied() } {
+        if e.1 & OVER_NOT_YET != 0 || is_live(e.0) && crate::mounts().any(|m| m.made == e.1) { i += 1; continue; }
+        OVER.lock().retain(|x| *x != e);
+    }
+    let o = Over { id, made: OVER_NOT_YET | NEXT.fetch_add(1, Ordering::Relaxed) };
+    lock_room(&OVER, 1)?.push((o.id, o.made));
+    Ok(o)
+}
+impl Over {
+    /// The file system mounted at time `made` stands on the mount.
+    pub fn made(self, made: u64) {
+        let mut t = OVER.lock();
+        if let Some(e) = t.iter_mut().find(|e| **e == (self.id, self.made)) { e.1 = made; }
+        drop(t); // the drop of `self` takes the lock
+    }
+}
+impl Drop for Over { fn drop(&mut self) { OVER.lock().retain(|e| *e != (self.id, self.made)); } }
+/// Does the file system mounted at time `made` stand on the alias or bind mount at `mountpoint`?
+pub fn is_over(mountpoint: &[u8], made: u64) -> bool { id_at(mountpoint).is_some_and(|id| OVER.lock().contains(&(id, made))) }
+
 /// The generations of the further mounts of the f2fs instance at `source`.
 pub fn f2fs_ids_of(source: &[u8], device: &[u8]) -> Vec<u32> {
     ALIASES.lock().iter().filter(|a| is_f2fs_of(a, source, device)).map(|a| a.gen).collect()

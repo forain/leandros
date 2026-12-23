@@ -1163,6 +1163,25 @@ fn links_in_ns(t: &mut T) {
     let _ = fs::remove_dir_all(&shut);
 }
 
+/// A file system mounted on a bind mount: a remount and an umount of the name mean the one on top.
+fn over_bind(t: &mut T) {
+    let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
+    if mnt(&["-o", "bind", &a, &b]).0 != 0 { t.check("mo_over_bind", false, "bind"); return; }
+    let r = mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &b]);
+    if r.0 != 0 { println!("mo_over_bind: SKIP ({})", r.1.trim()); um(&b); return; }
+    let put = |dir: &str| fs::write(format!("{dir}/mo-over"), "").err().map_or(0, errno_of);
+    let q = remount_bind(&b, 1);
+    t.check("mo_over_bind_remount", q == 0 && put(&b) == 30, (q, put(&b)));
+    let q = remount_bind(&b, 0);
+    t.check("mo_over_bind_remount_back", q == 0 && put(&b) == 0, (q, put(&b)));
+    let e = um_err(&b);
+    let _ = fs::write(format!("{a}/mo-below"), "");
+    t.check("mo_over_bind_umount", e == 0 && fs::metadata(format!("{b}/mo-below")).is_ok() && put(&b) == 0, (e, put(&b)));
+    t.check("mo_over_bind_umount_both", um_err(&b) == 0 && fs::metadata(format!("{b}/mo-below")).is_err(), info(&b));
+    for f in ["mo-over", "mo-below"] { let _ = fs::remove_file(format!("{a}/{f}")); }
+    let _ = fs::remove_file(format!("{u}/mo-over"));
+}
+
 /// A link counts for the mount where it leads.
 fn links_lead(t: &mut T) {
     let (a, b, c) = (d("a"), d("b"), d("c"));
@@ -1746,6 +1765,7 @@ fn main() {
     links_in_tmp(&mut t);
     links_in_tmpfs(&mut t);
     links_in_ns(&mut t);
+    over_bind(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);
