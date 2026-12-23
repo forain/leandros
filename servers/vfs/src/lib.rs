@@ -1998,9 +1998,13 @@ impl FileRef {
 
 /// The open file behind `fd`, for a call that uses it more than once. A closed `fd`: [`FileRef::none`].
 #[inline]
-pub fn fd_ref(pid: u32, fd: usize) -> FileRef {
+pub fn fd_ref(pid: u32, fd: usize) -> FileRef { tbl_ref(sched::tgid_of(pid), fd) }
+
+/// [`fd_ref`] by the key of the descriptor table, as the message handlers have it.
+#[inline]
+fn tbl_ref(key: u32, fd: usize) -> FileRef {
     let mut tbls = TblSlot::new();
-    match find_tbl(sched::tgid_of(pid), &mut tbls) {
+    match find_tbl(key, &mut tbls) {
         Some(t) if t.fds.used(fd) => FileRef::new(t.fds[fd], t.multi),
         _ => FileRef::none(),
     }
@@ -14003,9 +14007,15 @@ fn handle_close_all(pid: u32) -> Message {
 //
 // Locks are keyed by vnode identity (tmpfs slot, or mount port + remote file_id)
 // rather than by fd, so dup()'d fds and separate opens of the same path share
-// the same lock domain. flock() and fcntl() locks share one table: this is
-// stricter than POSIX (real Linux keeps the two lock classes independent) but
-// never grants access that either model would have denied on its own.
+// the same lock domain. As on Linux, flock() and fcntl() locks live in one table
+// but never see each other. A flock() lock and an OFD lock belong to the open file
+// description: every descriptor that names it (a dup, a child's copy) may release
+// it, and the last close does. A POSIX fcntl lock belongs to the process.
+//
+// A call holds the file while it finds out what to lock, but not while it waits
+// for the lock: that may take for ever, and a task with a reference cannot be
+// killed. After the grant it looks again (Linux `fcntl_setlk`): a lock whose
+// descriptor or description is gone by then is dropped, nobody else would.
 
 // 64 -> grown on demand up to this ceiling (lane fdmax): a database or a build
 // holding one lock per open file hit ENOLCK at 64 locks system-wide.
@@ -14019,9 +14029,11 @@ struct LockRecord {
     key:       LockKey, // lock domain: the inode (tmpfs index, or mount port + inode)
     slot:      LockKey, // the open-file slot the lock was taken through (released by its close)
     pid:       u32,
-    /// Owning open file description for an OFD lock (F_OFD_SETLK); 0 = a
-    /// process-owned record (flock, POSIX fcntl).
+    /// Owning open file description of a flock or OFD lock (F_OFD_SETLK);
+    /// 0 = a process-owned record (POSIX fcntl).
     ofd:       u32,
+    /// flock(2): no conflict with the fcntl ones.
+    flock:     bool,
     start:     u64,
     end:       u64, // exclusive upper bound; u64::MAX == to EOF
     exclusive: bool,
@@ -14030,7 +14042,7 @@ struct LockRecord {
 
 impl LockRecord {
     const fn empty() -> Self {
-        Self { key: LockKey::Tmp(0), slot: LockKey::Tmp(0), pid: 0, ofd: 0, start: 0, end: 0, exclusive: false, in_use: false }
+        Self { key: LockKey::Tmp(0), slot: LockKey::Tmp(0), pid: 0, ofd: 0, flock: false, start: 0, end: 0, exclusive: false, in_use: false }
     }
 }
 
@@ -14159,9 +14171,10 @@ fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
 /// `ofd != 0` asks as an open file description: only records of that same
 /// description are its own. `ofd == 0` asks as a process: its own records
 /// are the process-owned ones of `pid`; an OFD lock always conflicts.
-fn find_conflict(locks: &[LockRecord], key: LockKey, pid: u32, ofd: u32, start: u64, end: u64, exclusive: bool) -> Option<LockRecord> {
+/// `flock`: which of the two kinds of lock is asked for.
+fn find_conflict(locks: &[LockRecord], key: LockKey, flock: bool, pid: u32, ofd: u32, start: u64, end: u64, exclusive: bool) -> Option<LockRecord> {
     locks.iter().find(|l| {
-        l.in_use && l.key == key
+        l.in_use && l.key == key && l.flock == flock
             && (if ofd != 0 { l.ofd != ofd } else { l.ofd != 0 || l.pid != pid })
             && ranges_overlap(l.start, l.end, start, end)
             && (exclusive || l.exclusive)
@@ -14194,12 +14207,12 @@ const LOCK_WAIT_BACKSTOP_NS: u64 = 1_000_000_000;
 /// supersedes the holder's own older range), so a waiter cannot miss one.
 /// Called with `locks` held; the wake happens after the caller drops it.
 #[must_use]
-fn locks_clear(locks: &mut [LockRecord], key: LockKey, pid: u32, ofd: u32,
+fn locks_clear(locks: &mut [LockRecord], key: LockKey, flock: bool, pid: u32, ofd: u32,
                mut pick: impl FnMut(&LockRecord) -> bool) -> bool {
     let mut cleared = false;
     for l in locks.iter_mut() {
         let own = if ofd != 0 { l.ofd == ofd } else { l.ofd == 0 && l.pid == pid };
-        if l.in_use && l.key == key && own && pick(l) {
+        if l.in_use && l.key == key && l.flock == flock && own && pick(l) {
             *l = LockRecord::empty();
             LOCKS_LIVE.fetch_sub(1, atomic::Ordering::Release);
             cleared = true;
@@ -14211,19 +14224,24 @@ fn locks_clear(locks: &mut [LockRecord], key: LockKey, pid: u32, ofd: u32,
 /// Wake the waiters for a lock on `key` (after some record on it was cleared).
 fn locks_released(key: LockKey) { sched::wake_poll_key(lock_wake_key(key)); }
 
-/// The last fd naming open file description `id` is gone: drop its OFD locks.
-/// Runs from `ofd::put_deferred`, possibly under FD_TABLES, so it only takes
-/// LOCKS (a leaf) and does not wake: a parked F_OFD_SETLKW re-probes on its
-/// backstop timeout.
+/// The last fd naming open file description `id` is gone: drop its flock and
+/// OFD locks and wake who waits for them. The description of such a lock is
+/// `watched`, so this runs from `ofd::release`, with no lock held.
 pub(crate) fn ofd_locks_dropped(id: u32) {
-    if LOCKS_LIVE.load(atomic::Ordering::Acquire) == 0 { return; }
-    let mut locks = LOCKS.lock();
-    for l in locks.iter_mut() {
-        if l.in_use && l.ofd == id { *l = LockRecord::empty(); LOCKS_LIVE.fetch_sub(1, atomic::Ordering::Release); }
+    while LOCKS_LIVE.load(atomic::Ordering::Acquire) != 0 {
+        let key = {
+            let mut locks = LOCKS.lock();
+            let Some(key) = locks.iter().find(|l| l.in_use && l.ofd == id).map(|l| l.key) else { return };
+            for l in locks.iter_mut() {
+                if l.in_use && l.ofd == id && l.key == key { *l = LockRecord::empty(); LOCKS_LIVE.fetch_sub(1, atomic::Ordering::Release); }
+            }
+            key
+        };
+        locks_released(key);
     }
 }
 
-/// Release every lock `pid` holds on `key`.
+/// Release every POSIX lock `pid` holds on `key`.
 fn release_locks(slot: LockKey, pid: u32) {
     if LOCKS_LIVE.load(atomic::Ordering::Acquire) == 0 { return; }
     let pid = sched::tgid_of(pid);
@@ -14241,18 +14259,30 @@ fn release_locks(slot: LockKey, pid: u32) {
     if let Some(k) = woke { locks_released(k); }
 }
 
-/// Park a lock waiter: `try_grant` runs once before parking and once after
-/// the park is published, so a release between the two cannot be missed
-/// (the release wakes the published park). `Some` is the grant's reply.
-fn lock_wait(key: LockKey, mut try_grant: impl FnMut() -> Option<Message>) -> Message {
+/// Get a lock: `try_grant` is the attempt, `Some` its reply. With `wait` the
+/// task parks between attempts, without the file (`hold`). `try_grant` runs once
+/// before parking and once after the park is published, so a release between the
+/// two cannot be missed (the release wakes the published park). A signal ends the
+/// wait (Linux: -ERESTARTSYS).
+fn lock_get(key: LockKey, hold: FileRef, wait: bool, mut try_grant: impl FnMut() -> Option<Message>) -> Message {
+    const ERESTARTSYS: i32 = -512;
+    if let Some(m) = try_grant() { return m; }
+    drop(hold);
+    if !wait { return err_reply(-11); } // EAGAIN
     loop {
-        if let Some(m) = try_grant() { return m; }
+        if sched::has_deliverable_signal() { return err_reply(ERESTARTSYS); }
         sched::block_on_poll_prepare_tag(sched::monotonic_ns() + LOCK_WAIT_BACKSTOP_NS,
                                          &sched::PollTag::keyed(&[lock_wake_key(key)], 0));
         if let Some(m) = try_grant() { sched::block_on_poll_cancel(); return m; }
+        if sched::has_deliverable_signal() { sched::block_on_poll_cancel(); return err_reply(ERESTARTSYS); }
         sched::block_on_poll_commit();
+        if let Some(m) = try_grant() { return m; }
     }
 }
+
+/// After a grant to the open file description `ofd`: if its last descriptor was
+/// closed meanwhile, that close may have come too early to see the new record.
+fn lock_owner_check(ofd: u32) { if !ofd::live(ofd) { ofd_locks_dropped(ofd); } }
 
 /// Resolve an `l_whence`/`l_start`/`l_len` triple (from `struct flock`) into an
 /// absolute `[start, end)` byte range. SEEK_CUR/SEEK_END are only resolvable for
@@ -14312,7 +14342,9 @@ const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
 
-fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize) -> Message {
+/// `e`: what `fd` named, `hold`: the reference to it, `multi`: other tasks use the descriptor table.
+fn handle_fcntl_lock(pid: u32, fd: usize, e: FdEntry, hold: FileRef, multi: bool, cmd: usize, arg: usize) -> Message {
+    let FdEntry { kind, ofd, .. } = e;
     const F_GETLK:  usize = 5;
     const F_SETLK:  usize = 6;
     const F_OFD_GETLK: usize = 36;
@@ -14330,13 +14362,15 @@ fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize
         // OFD locks: l_pid must be 0, and a description-less fd cannot own one.
         if l_pid != 0 || ofd == 0 { return err_reply(-22); }
         if cmd == F_GETLK && l_type == F_UNLCK { return err_reply(-22); }
+        // Its last close must come to `ofd_locks_dropped`. False: closed already.
+        if cmd != F_GETLK && l_type != F_UNLCK && !ofd::mark_watched(ofd) { return err_reply(-9); }
     }
     let (start, end) = match resolve_lock_range(&kind, l_whence, l_start, l_len) {
         Some(r) => r, None => return err_reply(-22),
     };
 
     if l_type == F_UNLCK {
-        let cleared = locks_clear(&mut LOCKS.lock(), key, pid, own_ofd,
+        let cleared = locks_clear(&mut LOCKS.lock(), key, false, pid, own_ofd,
                                   |l| ranges_overlap(l.start, l.end, start, end));
         if cleared { locks_released(key); }
         return ok_reply();
@@ -14344,7 +14378,7 @@ fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize
 
     if cmd == F_GETLK {
         let locks = LOCKS.lock();
-        match find_conflict(&*locks, key, pid, own_ofd, start, end, l_type == F_WRLCK) {
+        match find_conflict(&*locks, key, false, pid, own_ofd, start, end, l_type == F_WRLCK) {
             Some(c) => {
                 drop(locks);
                 let len = if c.end == u64::MAX { 0 } else { (c.end - c.start) as i64 };
@@ -14360,20 +14394,26 @@ fn handle_fcntl_lock(pid: u32, kind: VnodeKind, ofd: u32, cmd: usize, arg: usize
     let exclusive = l_type == F_WRLCK;
     let try_grant = || -> Option<Message> {
         let mut locks = LOCKS.lock();
-        if find_conflict(&*locks, key, pid, own_ofd, start, end, exclusive).is_some() { return None; }
+        if find_conflict(&*locks, key, false, pid, own_ofd, start, end, exclusive).is_some() { return None; }
         // No sub-range splitting: a new grant simply supersedes any range
         // this same pid already held that overlaps it — which can release
         // bytes or downgrade exclusive to shared, so it wakes like a release.
-        let cleared = locks_clear(&mut locks, key, pid, own_ofd,
+        let cleared = locks_clear(&mut locks, key, false, pid, own_ofd,
                                   |l| ranges_overlap(l.start, l.end, start, end));
-        let ok = lock_insert(&mut locks, LockRecord { key, slot, pid, ofd: own_ofd, start, end, exclusive, in_use: true });
+        let ok = lock_insert(&mut locks, LockRecord { key, slot, pid, ofd: own_ofd, flock: false, start, end, exclusive, in_use: true });
         drop(locks);
         if cleared { locks_released(key); }
-        Some(if ok { ok_reply() } else { err_reply(-37) }) // ENOLCK
+        if !ok { return Some(err_reply(-37)); } // ENOLCK
+        if own_ofd != 0 { lock_owner_check(own_ofd); return Some(ok_reply()); }
+        // A close of the descriptor releases the process's locks. One that ran before this grant did not see it.
+        let same = !multi || { let mut tbls = TblSlot::new(); find_tbl(pid, &mut tbls).map_or(false, |t| t.fds.used(fd) && t.fds[fd].ofd == ofd) };
+        if same { return Some(ok_reply()); }
+        let cleared = locks_clear(&mut LOCKS.lock(), key, false, pid, 0, |l| ranges_overlap(l.start, l.end, start, end));
+        if cleared { locks_released(key); }
+        Some(err_reply(-9))
     };
-    if cmd == F_SETLK { return try_grant().unwrap_or_else(|| err_reply(-11)); } // EAGAIN
     // F_SETLKW: parked on the domain's lock tag, woken by every release.
-    lock_wait(key, try_grant)
+    lock_get(key, hold, cmd != F_SETLK, try_grant)
 }
 
 fn handle_flock(pid: u32, fd: usize, op: u32) -> Message {
@@ -14385,33 +14425,37 @@ fn handle_flock(pid: u32, fd: usize, op: u32) -> Message {
     let mut tbls = TblSlot::new();
     let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
     if !tbl.fds.used(fd) { return err_reply(-9); }
-    let kind = tbl.fds[fd].kind;
+    let FdEntry { kind, ofd, .. } = tbl.fds[fd];
+    let hold = FileRef::new(tbl.fds[fd], tbl.multi);
     drop(tbls);
     let pid = sched::tgid_of(pid);
     let (key, slot) = match lock_domain_of(&kind) { Some(k) => k, None => return err_reply(-22) };
 
     if op & LOCK_UN != 0 {
-        release_locks(slot, pid);
+        if ofd != 0 && locks_clear(&mut LOCKS.lock(), key, true, pid, ofd, |_| true) { locks_released(key); }
         return ok_reply();
     }
 
     let exclusive = op & LOCK_EX != 0;
     if !exclusive && op & LOCK_SH == 0 { return err_reply(-22); } // EINVAL
-    let nonblock = op & LOCK_NB != 0;
+    if ofd == 0 { return err_reply(-37); } // ENOLCK: no description, no owner
+    // Its last close must come to `ofd_locks_dropped`. False: closed already.
+    if !ofd::mark_watched(ofd) { return err_reply(-9); }
 
     let try_grant = || -> Option<Message> {
         let mut locks = LOCKS.lock();
-        if find_conflict(&*locks, key, pid, 0, 0, u64::MAX, exclusive).is_some() { return None; }
+        if find_conflict(&*locks, key, true, pid, ofd, 0, u64::MAX, exclusive).is_some() { return None; }
         // A conversion replaces the holder's own lock (EX -> SH releases).
-        let cleared = locks_clear(&mut locks, key, pid, 0, |_| true);
-        let ok = lock_insert(&mut locks, LockRecord { key, slot, pid, ofd: 0, start: 0, end: u64::MAX, exclusive, in_use: true });
+        let cleared = locks_clear(&mut locks, key, true, pid, ofd, |_| true);
+        let ok = lock_insert(&mut locks, LockRecord { key, slot, pid, ofd, flock: true, start: 0, end: u64::MAX, exclusive, in_use: true });
         drop(locks);
         if cleared { locks_released(key); }
-        Some(if ok { ok_reply() } else { err_reply(-37) }) // ENOLCK
+        if !ok { return Some(err_reply(-37)); } // ENOLCK
+        lock_owner_check(ofd);
+        Some(ok_reply())
     };
-    if nonblock { return try_grant().unwrap_or_else(|| err_reply(-11)); } // EWOULDBLOCK
     // Parked on the domain's lock tag, woken by every release (see F_SETLKW).
-    lock_wait(key, try_grant)
+    lock_get(key, hold, op & LOCK_NB == 0, try_grant)
 }
 
 fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
@@ -14499,10 +14543,10 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
             ok_reply()
         }
         F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK..=F_OFD_SETLKW => {
-            let kind = tbl.fds[fd].kind;
-            let ofd = tbl.fds[fd].ofd;
+            let (e, multi) = (tbl.fds[fd], tbl.multi);
+            let hold = FileRef::new(e, multi);
             drop(tbls);
-            handle_fcntl_lock(pid, kind, ofd, cmd, arg)
+            handle_fcntl_lock(pid, fd, e, hold, multi, cmd, arg)
         }
         // Pipe capacity is fixed at PIPE_RING_SIZE. Report it honestly rather
         // than accepting a larger request we cannot satisfy: brush sizes a pipe
@@ -14540,6 +14584,7 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
         }
         F_GET_SEALS => {
             let kind = tbl.fds[fd].kind;
+            let _held = FileRef::new(tbl.fds[fd], tbl.multi);
             drop(tbls);
             if let VnodeKind::TmpFile { idx, .. } = kind {
                 let vmos = TMP_VMOS.lock();
@@ -19439,12 +19484,8 @@ fn handle_fsetxattr(pid: u32, fd: usize, name_ptr: usize,
 }
 
 fn handle_fgetxattr(pid: u32, fd: usize, name_ptr: usize, val_ptr: usize, size: usize) -> Message {
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-        if !tbl.fds.used(fd) { return err_reply(-9); }
-        tbl.fds[fd].kind
-    };
+    let file = tbl_ref(pid, fd);
+    let Some(kind) = file.kind() else { return err_reply(-9) };
     match kind {
         VnodeKind::TmpFile { idx, .. } => {
             let cred = cred_of(pid);
@@ -19459,12 +19500,8 @@ fn handle_fgetxattr(pid: u32, fd: usize, name_ptr: usize, val_ptr: usize, size: 
 }
 
 fn handle_flistxattr(pid: u32, fd: usize, list_ptr: usize, size: usize) -> Message {
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-        if !tbl.fds.used(fd) { return err_reply(-9); }
-        tbl.fds[fd].kind
-    };
+    let file = tbl_ref(pid, fd);
+    let Some(kind) = file.kind() else { return err_reply(-9) };
     match kind {
         VnodeKind::TmpFile { idx, .. } => {
             let euid = sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN);
@@ -19903,11 +19940,10 @@ fn handle_fstatfs(pid: u32, fd: usize, buf_ptr: usize) -> Message {
     let mut is_cg = false;
     let mut is_ns = false;
     let mut is_proc = false;
+    let file = tbl_ref(pid, fd);
     let port = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-        if !tbl.fds.used(fd) { return err_reply(-9); }
-        match tbl.fds[fd].kind {
+        let Some(kind) = file.kind() else { return err_reply(-9) };
+        match kind {
             VnodeKind::NsFd { .. } => { is_ns = true; None }
             // /proc and its pseudo-directories (data = the directory's own path).
             VnodeKind::RamFile { data, is_dir: true, .. } if data == &b"/proc"[..] || data.starts_with(b"/proc/") => { is_proc = true; None }
@@ -20015,9 +20051,12 @@ fn procfs_statfs() -> StatfsVals {
 /// is the one remaining gap.
 fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize) -> Message {
     let mut dev = None;
-    let r = handle_fstat_inner(pid, fd, stat_ptr, &mut dev);
+    if stat_ptr == 0 { return err_reply(-14); }
+    let file = tbl_ref(pid, fd);
+    let Some(kind) = file.kind() else { return err_reply(-9) };
+    let r = handle_fstat_inner(pid, fd, kind, stat_ptr, &mut dev);
     if reply_val(&r) == 0 {
-        if dev.is_none() { dev = fd_kind_stat_dev(pid, fd); }
+        if dev.is_none() { dev = kind_stat_dev(kind); }
         fill_stat_dev(stat_ptr, DevSrc::Keep, &[], dev);
     }
     r
@@ -20030,13 +20069,7 @@ pub fn pseudo_dev(path: &[u8]) -> Option<u64> { stat_dev_of_path(path) }
 
 /// Registry dev of an fd whose vnode has no mount server behind it: the same value
 /// `stat_dev_of_path` gives the path the fd was opened from.
-fn fd_kind_stat_dev(pid: u32, fd: usize) -> Option<u64> {
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = find_tbl(pid, &mut tbls)?;
-        if !tbl.fds.used(fd) { return None; }
-        tbl.fds[fd].kind
-    };
+fn kind_stat_dev(kind: VnodeKind) -> Option<u64> {
     match kind {
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 =>
             stat_dev_of_path(b"/dev/pts/0"),
@@ -20053,21 +20086,12 @@ fn fd_kind_stat_dev(pid: u32, fd: usize) -> Option<u64> {
     }
 }
 
-fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option<u64>) -> Message {
+fn handle_fstat_inner(pid: u32, fd: usize, kind: VnodeKind, stat_ptr: usize, dev_out: &mut Option<u64>) -> Message {
     const S_IFIFO: u32 = 0o010000;
     const S_IFCHR: u32 = 0o020000;
     const S_IFDIR: u32 = 0o040000;
     const S_IFREG: u32 = 0o100000;
     const S_IFSOCK: u32 = 0o140000;
-
-    if stat_ptr == 0 { return err_reply(-14); }
-
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-        if !tbl.fds.used(fd) { return err_reply(-9); }
-        tbl.fds[fd].kind
-    };
 
     // A mounted file's real type, size and owner live in the mount server's
     // inode — only it can tell a directory fd from a regular-file fd. Proxy the

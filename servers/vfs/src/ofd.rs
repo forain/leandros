@@ -241,7 +241,6 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
     e.mnt = 0; e.mns = 0;
     t.live -= 1;
     drop(t);
-    crate::ofd_locks_dropped(id);
     if let Some(m) = m { crate::mnt::ns0::mnt_unref(m); }
     (true, w)
 }
@@ -249,6 +248,7 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
 /// Run the release hook for `id`, whose last reference `put_deferred` dropped
 /// with `watched` set.
 pub fn release(id: u32) {
+    crate::ofd_locks_dropped(id);
     crate::inotify::released(id);
     let f = RELEASE_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if f != 0 {
@@ -289,7 +289,7 @@ pub fn live(id: u32) -> bool {
     }
 }
 
-/// Epoll registered `id`: its last `put` must call the release hook. Returns
+/// Epoll registered `id`, or it got a file lock: its last `put` must call the release hook. Returns
 /// `live(id)` as of the marking (see the kernel's epoll_ctl for the race this
 /// closes).
 pub fn mark_watched(id: u32) -> bool {
