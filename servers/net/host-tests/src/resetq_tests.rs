@@ -58,6 +58,7 @@ impl Net {
             if end { sockfree::remove(set, dead, h); }
             end
         });
+        self.resets.reserve(self.set.slot_count());
     }
     fn sock(&mut self) -> SocketHandle {
         self.set.add(tcp::Socket::new(tcp::SocketBuffer::new(vec![0; CAP]), tcp::SocketBuffer::new(vec![0; CAP])))
