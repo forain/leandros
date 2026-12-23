@@ -40,8 +40,8 @@
  *   tcp_http                GET / from -t, expects an "HTTP/1." status line
  *   tcp_shutdown            over 127.0.0.1: SHUT_WR on the client is EOF for
  *                           the server while the server's reply still reaches
- *                           the client; shutdown() of an unconnected socket and
- *                           of a listener is ENOTCONN
+ *                           the client; shutdown() of an unconnected socket is
+ *                           ENOTCONN, of a listener it ends the listening
  *   icmp_sockopt            SO_TYPE/SO_PROTOCOL of a ping socket are
  *                           SOCK_DGRAM/IPPROTO_ICMP
  *   tcp_nodelay             TCP_NODELAY reads back what was set (int, optlen
@@ -524,8 +524,17 @@ static void tcp_shutdown(void) {
     if (l < 0 || bind(l, (struct sockaddr *)&a, sizeof a) < 0 || listen(l, 4) < 0) {
         fail(N, "listener: %s", strerror(errno)); if (l >= 0) close(l); return;
     }
+    /* A listener stops listening (Linux tcp_disconnect); one of its own, l is still needed. */
+    int l2 = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a2 = sin4("127.0.0.1", 0);
+    if (l2 < 0 || bind(l2, (struct sockaddr *)&a2, sizeof a2) < 0 || listen(l2, 4) < 0) {
+        fail(N, "second listener: %s", strerror(errno)); if (l2 >= 0) close(l2); close(l); return;
+    }
+    int rl = shutdown(l2, SHUT_RDWR);
     errno = 0;
-    int rl = shutdown(l, SHUT_RDWR), el = errno;
+    int al = accept(l2, NULL, NULL), el = errno;
+    if (al >= 0) close(al);
+    close(l2);
     int u = socket(AF_INET, SOCK_STREAM, 0);
     errno = 0;
     int ru = shutdown(u, SHUT_WR), eu = errno;
@@ -554,9 +563,9 @@ static void tcp_shutdown(void) {
     else if (!srv_ok) fail(N, "server read %zd bytes before EOF (want \"ping\" then EOF)", n1);
     else if (w != 4 || n2 != 4 || memcmp(b, "pong", 4) != 0) fail(N, "reply after SHUT_WR: sent %zd, client read %zd", w, n2);
     else if (wc >= 0 || ew != EPIPE) fail(N, "send after SHUT_WR = %zd errno %s (want EPIPE)", wc, strerror((int)ew));
-    else if (rl == 0 || el != ENOTCONN) fail(N, "shutdown(listener) = %d errno %s (want ENOTCONN)", rl, strerror(el));
+    else if (rl != 0 || al >= 0 || el != EINVAL) fail(N, "shutdown(listener) = %d, accept then %d errno %s (want 0, EINVAL)", rl, al, strerror(el));
     else if (ru == 0 || eu != ENOTCONN) fail(N, "shutdown(unconnected) = %d errno %s (want ENOTCONN)", ru, strerror(eu));
-    else { printf("%s: half-close both ways, ENOTCONN on listener/unconnected\n", N); pass(N); }
+    else { printf("%s: half-close both ways, a listener stops, ENOTCONN on unconnected\n", N); pass(N); }
 }
 
 /* A process killed while it holds the last copy of an accepted socket must

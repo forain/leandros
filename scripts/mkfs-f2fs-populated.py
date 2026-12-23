@@ -1853,6 +1853,11 @@ def main():
     if os.path.exists(p):
         bin_files.append(("fpostest", p, 0o100755))
 
+    # sockrace: a socket closed by one thread while another is inside a call on it.
+    p = f"userland/sockrace/target/{_musl_triple}/release/sockrace"
+    if os.path.exists(p):
+        bin_files.append(("sockrace", p, 0o100755))
+
     # blanktest: inside a Wayland session, powers every output off and checks
     # that frame callbacks keep coming (and a window mapped while off gets its
     # first one) without the compositor turning the output back on.
