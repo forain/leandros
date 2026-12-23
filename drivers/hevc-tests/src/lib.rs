@@ -31,6 +31,18 @@ mod tests {
     use super::regs::*;
 
     #[test]
+    fn frame_memory_is_counted_in_blocks_and_limited() {
+        use super::sizing::{block_bytes, frame_limit, sand_frame_bytes, GUARD_MIN};
+        assert_eq!(block_bytes(sand_frame_bytes(1920, 1080)), 4 << 20);
+        assert_eq!(block_bytes(sand_frame_bytes(3840, 2160)), 16 << 20);
+        assert_eq!(block_bytes((4 << 20) - GUARD_MIN), 4 << 20);
+        assert_eq!(block_bytes((4 << 20) - GUARD_MIN + 1), 8 << 20);
+        assert_eq!((frame_limit(2 << 30), frame_limit(4 << 30), frame_limit(16 << 30)), (512 << 20, 1 << 30, 1 << 30));
+        // One stream of the largest usual picture always fits, with all its 17 frames.
+        assert!(17 * block_bytes(sand_frame_bytes(3840, 2160)) <= frame_limit(2 << 30));
+    }
+
+    #[test]
     fn direct_capture_needs_reach_alignment_and_a_guard() {
         use super::sizing::{direct_guard, sand_frame_bytes, GUARD_MAX, GUARD_MIN};
         const LIM: usize = 1 << 32;
@@ -268,6 +280,19 @@ mod tests {
         let p = plan1(&sp, &pps(1, 1), &[Slice { qp_delta: -38, ..islice() }]).unwrap();
         assert_eq!(p.cmds.iter().find(|c| c.addr == RPI_QP).unwrap().data, 0);
         assert!(plan1(&sp, &pps(1, 1), &[Slice { qp_delta: -39, ..islice() }]).is_err());
+    }
+
+    #[test]
+    fn checksum_sees_every_byte() {
+        use super::sizing::checksum;
+        let mut b = vec![0u8; 131];
+        let zero = checksum(&b);
+        for i in 0..b.len() {
+            b[i] = 1;
+            assert_ne!(checksum(&b), zero, "byte {}", i);
+            b[i] = 0;
+        }
+        assert_eq!(checksum(&b), zero);
     }
 
     #[test]

@@ -19006,12 +19006,13 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
             None => return -22, // EINVAL: no BO this open may reach
         };
         // Linux keeps ONE dma-buf per GEM object: a re-export while one is
-        // alive is a new fd on that same file. Do the same (i915 objects for
-        // now) — every fresh export below costs a slot of the global tmpfs
+        // alive is a new fd on that same file. Do the same (i915 and amdgpu
+        // objects for now) — every fresh export below costs a slot of the global tmpfs
         // pool, which the laptop's Firefox/YouTube session ran dry. The
         // existing slot already holds its own reference on the object, so
         // the one just acquired goes straight back.
-        if drivers::i915::prime_dedup(backing.obj) {
+        let amdgpu = drivers::gpu_uapi::backend().map_or(false, |b| b.name == "amdgpu");
+        if amdgpu || drivers::i915::prime_dedup(backing.obj) {
             if let Some(nfd) = vfs::dmabuf_share_existing(pid, backing.obj, open_cloexec != 0) {
                 drivers::drm_device_interface::bo_release_exported(backing.obj);
                 return if sched::uaccess::write_user(arg + 8, nfd as i32) { 0 } else { -14 };

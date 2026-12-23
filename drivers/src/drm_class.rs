@@ -14,7 +14,7 @@ use crate::DriverError;
 
 pub const KDRM_NOT_MINE: i64 = i64::MIN;
 
-/// PRIME export answer, C layout (mirror of `UapiPrime`).
+/// PRIME export answer, C layout (mirror of `UapiPrime`; `obj` 0 = refused).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct KDrmPrime { pub phys: usize, pub order: usize, pub pages: usize, pub len: usize, pub obj: u32 }

@@ -224,7 +224,7 @@ impl<'a> Ctx<'a> {
                 cmds: &self.cmds, pu: &self.pu, coeff: &self.coeff,
                 out_y: cur.0, out_c: cur.0 + hh as u64 * 128, luma_stride: cs, chroma_stride: cs,
                 refs, mv_base: if plan.mk_aux { cur.1 } else { 0 }, col_base: col, colmv_stride: sizing::colmv_stride(self.w) as u32,
-                extra: &extra,
+                extra: &extra, direct_len: 0,
             };
             match self.core.run(&plan, &bufs, self.serror) {
                 Ok(()) => break,

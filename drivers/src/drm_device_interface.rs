@@ -4643,6 +4643,7 @@ pub fn kernel_buf_alloc(pages: u32, limit: usize) -> Option<(u32, usize, usize)>
 pub fn prime_export_acquire(handle: u32, open_id: u32) -> Option<PrimeExport> {
     if let Some(b) = crate::gpu_uapi::backend() {
         if let Some(e) = (b.prime_export)(handle, open_id) {
+            if e.refused() { return None; }
             return Some(PrimeExport { phys: e.phys, order: e.order, pages: e.pages, len: e.len, obj: e.obj });
         }
     }

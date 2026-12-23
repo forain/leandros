@@ -345,7 +345,7 @@ fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb
             cmds: hw.cmds.as_ref().ok_or("no cmd buffer")?, pu: hw.pu.as_ref().ok_or("no pu buffer")?, coeff: hw.coeff.as_ref().ok_or("no coeff buffer")?,
             out_y: cur_y, out_c: cur_y + hh * 128, luma_stride: cs, chroma_stride: cs,
             refs, mv_base: if plan.mk_aux { cur_mv } else { 0 }, col_base: col, colmv_stride: sizing::colmv_stride(w) as u32,
-            extra: &extra,
+            extra: &extra, direct_len: if direct != 0 { fb } else { 0 },
         };
         match hw.core.run(&plan, &bufs, hw.serror) {
             Ok(()) => return Ok(()),
