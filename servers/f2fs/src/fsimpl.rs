@@ -265,6 +265,12 @@ fn rename_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8]) -> R
                 free_inode_data_and_nodes(ms, dst_ino);
                 free_block(ms, dia);
                 durable::node_freed(ms, dst_ino);
+            } else {
+                // Still open: an orphan until its last holder is gone, as in `unlink_core`.
+                let b = ms.cache.get_mut(ms.dev, dia as u64);
+                w32(b, INO_LINKS, 0);
+                if !ms.orphans.contains(&dst_ino) { ms.orphans.push(dst_ino); }
+                crate::orphan_note(ms, dst_ino);
             }
         } else {
             drop_name(ms, dst_ino, dia);
@@ -304,6 +310,7 @@ fn truncate_ino(ms: &mut MountState, ino: u32, length: u64) -> R<()> {
     if iblkaddr == 0 { return Err(X_ESTALE); }
     let old_size = { let b = ms.cache.read(ms.dev, iblkaddr as u64); inode_size(b) };
     if length < old_size {
+        if !dio_quiesce(ms, ino) { return Err(X_EIO); }
         truncate_to(ms, ino, length);
         let iblkaddr = nat_lookup(ms, ino);
         let b = ms.cache.get_mut(ms.dev, iblkaddr as u64);
@@ -672,6 +679,10 @@ impl fscore::FileOps for F2fsFs {
     fn ioctl(&self, _ino: Ino, fh: Fh, cmd: u32, arg: &mut fscore::IoctlArg) -> R<i64> {
         let pid = arg.pid;
         let user = arg.user;
+        if cmd == crate::trim::FITRIM {
+            let r = crate::trim::fitrim(self.port, pid, user as usize);
+            return if r < 0 { Err(eneg(r as i32)) } else { Ok(0) };
+        }
         let m = run_mutating(self.port, |ms| {
             act_code(VFS_IOCTL);
             ms.cred = vfs_server::cred_of(pid);

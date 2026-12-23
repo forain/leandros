@@ -22,6 +22,7 @@ extern "C" {
 fn task_exit_cleanup(pid: u32) {
     ipc::port::release_by_owner(pid);
     evdev_server::release_pid(pid);
+    crate::loopdisk::task_gone(pid);
 }
 
 /// The main entry point for the kernel's init task.
@@ -261,11 +262,13 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         serial_print_str("\n");
     }
     static DISK_OPS: vfs_server::block::DiskOps = vfs_server::block::DiskOps {
-        disk_count: || drivers::blkdev::device_count(),
+        disk_slots: || drivers::blkdev::device_count(),
+        disk_at: |slot| drivers::blkdev::id_at(slot),
         // Names, parents and sizes straight from the registry (no I/O): the
         // VFS mirrors every disk and kernel-scanned partition, including ones
         // a USB disk registers long after boot.
-        describe: |i| drivers::blkdev::describe(i).map(|d| vfs_server::block::DiskInfo {
+        // (Not a mounted loop device: that has its node.)
+        describe: |i| drivers::blkdev::describe(i).filter(|d| d.class != "loop").map(|d| vfs_server::block::DiskInfo {
             name: d.name,
             nlen: d.nlen,
             parent: d.parent,
@@ -283,8 +286,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             gone: d.gone,
             special: d.special,
             ident: nvme_ident(&d),
+            sys_parent: d.sys_parent,
+            product: d.product,
         }),
-        removed_gen: || drivers::blkdev::removed_generation(),
+        registry_gen: || drivers::blkdev::registry_generation(),
         busy: |i| drivers::blkdev::busy_range(i),
         busy_hits: |i, off, len| drivers::blkdev::busy_hits(i, off, len),
         part_add: |i, pno, start, bytes| drivers::blkdev::part_add(i, pno, start, bytes).is_ok(),
@@ -308,6 +313,20 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         flush: |i| drivers::blkdev::flush(i),
         io_stats: |i| drivers::blkdev::io_stats(i),
         io_merges: |i| drivers::blkdev::io_write_merges(i),
+        io_discards: |i| drivers::blkdev::io_discards(i),
+        discard_info: |i| drivers::blkdev::discard_info(i),
+        discard: |i, off, len| {
+            use drivers::blockdev::{BlkErr, RawWriteErr as E};
+            match drivers::blkdev::raw_discard(i, off, len) {
+                Ok(()) => 0,
+                Err(E::Io(BlkErr::Unsupported)) => -95,
+                Err(E::ReadOnly | E::Io(BlkErr::ReadOnly)) => -1,
+                Err(E::Fenced) => -16,
+                Err(E::Unaligned | E::OutOfRange) => -22,
+                Err(E::NoDevice | E::Io(BlkErr::NoDevice)) => -6,
+                Err(_) => -5,
+            }
+        },
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
                 core::str::from_utf8(&d.name[..d.nlen as usize])
@@ -341,7 +360,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     sysfs_server::usb::set_source(|| usb::devices().into_iter().map(|d| sysfs_server::usb::Dev {
         bus: d.bus, port: d.port, route: d.route, address: d.address, vendor: d.vendor, product: d.product,
         speed_mbps: match d.speed { 2 => "1.5", 1 => "12", 3 => "480", 4 => "5000", 5 => "10000", _ => "unknown" },
-        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name,
+        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name, storage: d.mass_storage.then_some(d.interface),
     }).collect());
     drivers::usb_hcd::init();
     // USB Bluetooth (btusb + Intel firmware): a kthread that registers

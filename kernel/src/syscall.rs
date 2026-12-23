@@ -2671,9 +2671,9 @@ fn dispatch_inner(
         #[cfg(not(target_arch = "aarch64"))]
         ACCESS      => sys_faccessat(AT_FDCWD, a0, a1, 0),
 
-        MOUNT       => sys_mount(a0, a1, a2, a3, a4),
-        UMOUNT2     => sys_umount2(a0, a1),
-        PIVOT_ROOT  => sys_pivot_root(a0, a1),
+        MOUNT       => mnt_event(sys_mount(a0, a1, a2, a3, a4)),
+        UMOUNT2     => mnt_event(sys_umount2(a0, a1)),
+        PIVOT_ROOT  => mnt_event(sys_pivot_root(a0, a1)),
 
         // ── Socket syscalls ───────────────────────────────────────────────────
         SOCKET      => sys_socket(a0, a1, a2),
@@ -2893,8 +2893,8 @@ fn dispatch_inner(
         // New mount API: open_tree/move_mount/mount_setattr, and the fs_context
         // calls fsopen/fsconfig/fsmount/fspick (docs/design/fscore-mount.md).
         OPEN_TREE => sys_open_tree(a0, a1, a2),
-        MOVE_MOUNT => sys_move_mount(a0, a1, a2, a3, a4),
-        MOUNT_SETATTR => sys_mount_setattr(a0, a1, a2, a3, a4),
+        MOVE_MOUNT => mnt_event(sys_move_mount(a0, a1, a2, a3, a4)),
+        MOUNT_SETATTR => mnt_event(sys_mount_setattr(a0, a1, a2, a3, a4)),
         FSOPEN => sys_fsopen(a0, a1),
         FSCONFIG => sys_fsconfig(a0, a1, a2, a3, a4),
         FSMOUNT => sys_fsmount(a0, a1, a2),
@@ -11230,6 +11230,13 @@ fn nsfd_bind_source(source_m: MStr) -> Option<Vec<u8>> {
     vfs::nsfd_bind_source(current_pid(), fd?)
 }
 
+/// Result `r` of a syscall that changes the caller's mount table (nothing propagates to other namespaces): success wakes whoever
+/// polls the `mountinfo` or `mounts` file of a process in it.
+fn mnt_event(r: isize) -> isize {
+    if r == 0 { procfs_server::mounts_changed(sched::current_mntns()); }
+    r
+}
+
 fn sys_mount(source_ptr: usize, target_ptr: usize, fstype_ptr: usize, flags: usize, data_ptr: usize) -> isize {
     do_mount(MStr::User(source_ptr), MStr::User(target_ptr), MStr::User(fstype_ptr), flags, MStr::User(data_ptr), &MountExtra::current())
 }
@@ -11436,6 +11443,7 @@ fn do_mount(
     // Resolve the type in the registry; each type mounts itself.
     let ty = match crate::fstype::get_or_load(fstype_str) { Some(t) => t, None => return -19 }; // ENODEV
     let mount = match ty.def().mount { Some(f) => f, None => return -22 }; // EINVAL: registered, not mountable
+    let _loops = crate::loopdisk::Mounting;
     mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex })
 }
 
@@ -11495,7 +11503,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     const MS_RDONLY: usize = 1;
     // Source forms: `/dev/root` (resolved now — see blkdev::resolve_root),
     // `/dev/<registry name>` (vdb, sda2, …), `LABEL=`/`PARTUUID=`, or a bare
-    // registry index.
+    // registry slot number.
     let dev_idx = if source_str == "/dev/root" {
         match drivers::blkdev::resolve_root(crate::boot_cmdline(), crate::boot_disk()) {
             Ok(i) => {
@@ -11525,17 +11533,17 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
             Err(drivers::blkdev::RootErr::Ambiguous) => return Err(-76), // ENOTUNIQ
         }
     } else if let Some(name) = source_str.strip_prefix("/dev/") {
-        match drivers::blkdev::lookup_name(name) {
-            Some(i) => i,
-            None => return Err(-6), // ENXIO, as an out-of-range /dev/vdX always was
+        match crate::loopdisk::find(name).unwrap_or_else(|| drivers::blkdev::lookup_name(name).ok_or(-6)) {
+            Ok(i) => i,
+            Err(e) => return Err(e), // ENXIO, as an out-of-range /dev/vdX always was
         }
-    } else if let Ok(idx) = source_str.parse::<usize>() {
-        idx
+    } else if let Ok(slot) = source_str.parse::<usize>() {
+        match drivers::blkdev::id_at(slot) { Some(i) => i, None => return Err(-6) } // ENXIO
     } else {
         return Err(-22); // EINVAL
     };
 
-    if dev_idx >= drivers::blkdev::device_count() {
+    if drivers::blkdev::describe(dev_idx).map_or(true, |d| d.gone) {
         return Err(-6); // ENXIO
     }
 
@@ -11933,23 +11941,35 @@ const MS_NOSUID_BIT: usize = 2;
 pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
     let Some(fst) = ty.def().module.clone() else { return -22 };
-    mount_fstype(c, &ty, &*fst)
+    // A type that can write is asked to when this mount wants it and the administrator allowed it; get_tree sees `ctx.rdonly`.
+    let rw = fst.flags().has(fscore::FsTypeFlags::RW) && fs_rw_allowed(c.fstype);
+    let tree: RwTree<'_> = &|_, x| fst.get_tree(x);
+    mount_fstype(c, &ty, &*fst, rw.then_some(tree))
+}
+
+/// `<type>.rw=1` on the kernel command line (`fat.rw=1` for vfat and exfat): this type may be mounted read-write.
+fn fs_rw_allowed(fstype: &str) -> bool {
+    let n = if matches!(fstype, "vfat" | "exfat") { "fat" } else { fstype };
+    crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t.strip_prefix(n) == Some(".rw=1"))
 }
 
 /// `vfat` / `exfat` built into the kernel (CONFIG_FAT_FS=y): the same `FsType` the loadable module registers, mounted by
-/// the module path (device resolved from the source, read-only only, device fenced).
+/// the module path (device resolved from the source, read-only only, device fenced). With `fat.rw=1` on the kernel command line
+/// a read-write request is served too; the file system then owns the device's write fence.
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_vfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("vfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::VFAT)
+    mount_fstype(c, &ty, &fat_server::FatType::VFAT, fs_rw_allowed("vfat").then_some(&|d, x| fat_server::get_tree_rw(d, x, false)))
 }
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_exfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("exfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::EXFAT)
+    mount_fstype(c, &ty, &fat_server::FatType::EXFAT, fs_rw_allowed("exfat").then_some(&|d, x| fat_server::get_tree_rw(d, x, true)))
 }
+/// Builds the read-write instance of a type that is `RDONLY_ONLY` without it, on the block device given; it owns the device's write fence.
+type RwTree<'a> = &'a dyn Fn(usize, &fscore::FsContext) -> fscore::R<alloc::sync::Arc<dyn fscore::Fs>>;
 
-fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType) -> isize {
+fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType, rw: Option<RwTree<'_>>) -> isize {
     fn any_dev(_: usize) -> bool { true }
     let fl = fst.flags();
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
@@ -11959,7 +11979,8 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
         (None, c.flags & 1 != 0, mount_point_static(c.target_str))
     };
     let ro_only = fl.has(fscore::FsTypeFlags::RDONLY_ONLY);
-    if ro_only && !read_only { return -30; } // EROFS
+    let rw = rw.filter(|_| !read_only).zip(dev);
+    if ro_only && !read_only && rw.is_none() { return -30; } // EROFS
     let mut ctx = fscore::FsContext::new(c.fstype);
     ctx.source = Some(alloc::string::String::from(c.source));
     ctx.rdonly = read_only;
@@ -11971,8 +11992,12 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
             None => ctx.params.push((alloc::string::String::from(opt), None)),
         }
     }
-    match crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only,
-                                     |_port| fst.get_tree(&ctx).map_err(|e| -e.0)) {
+    let r = match rw {
+        Some((tree, d)) => crate::fstype::serve_mount_ex(ty, dev, mount_point, false, false,
+            |_port| tree(d, &ctx).map(|fs| crate::fstype::ServeBuilt { fs, ro: None, fence: Some(false) }).map_err(|e| -e.0)),
+        None => crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only, |_port| fst.get_tree(&ctx).map_err(|e| -e.0)),
+    };
+    match r {
         Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); vfs::set_mount_noexec(mount_point, c.flags & 8 != 0); 0 }
         Err(e) => e as isize,
     }
@@ -11980,6 +12005,10 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
 
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
+    if !crate::loopdisk::f2fs_ok(dev_idx) {
+        crate::serial_print_str("[F2FS] mount: the file of this loop device is on f2fs, overlay or FUSE itself, or its place is not known; not supported\n");
+        return -95; // EOPNOTSUPP
+    }
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     if f2fs_server::dev_detached(dev_idx) { return -16; } // a lazily unmounted volume still holds the device
     // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
@@ -12462,7 +12491,10 @@ fn fsctx_setattr(cid: u32, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
             if ns == 0 { return newmnt_ns0(); }
             vfs::mnt::reap();
             if id == 0 { return -22; }
-            match vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) { Ok(()) => 0, Err(e) => e as isize }
+            match vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) {
+                Ok(()) => { if ns != sched::current_mntns() { procfs_server::mounts_changed(ns); } 0 }
+                Err(e) => e as isize,
+            }
         }
         Some(Err(e)) => e,
         None => -9,
@@ -12773,6 +12805,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     crate::fstype::for_each(&mut |d| {
         if r.is_none() { if let Some(u) = d.umount { r = u(target_str, umount_flags); } }
     });
+    crate::loopdisk::reap();
     // EINVAL: nothing mounted there -- unless the name does not exist at all (ENOENT, a dangling link).
     // Only asked on this failure path: a stat of a live mount point could call into its own server.
     r.unwrap_or_else(|| if umount_flags & 8 == 0 { follow_exists(&target_path).err().unwrap_or(-22) } else { -22 })
@@ -12942,7 +12975,8 @@ const BLKDEV_INFO_SIZE: usize = 24;
 
 fn sys_blkdev_info(index: usize, out_ptr: usize) -> isize {
     if !validate_user_buf(out_ptr, BLKDEV_INFO_SIZE) { return -14; } // EFAULT
-    let info = match drivers::blkdev::info(index) {
+    // User space counts slots (SYS_BLKDEV_COUNT of them); an empty one is ENODEV.
+    let info = match drivers::blkdev::id_at(index).and_then(drivers::blkdev::info) {
         Some(i) => i,
         None => return -19, // ENODEV
     };
@@ -12958,8 +12992,8 @@ fn sys_blkdev_info(index: usize, out_ptr: usize) -> isize {
 }
 
 fn sys_blkdev_name(index: usize, out_ptr: usize) -> isize {
-    let d = match drivers::blkdev::describe(index) {
-        Some(d) if !d.gone => d,
+    let d = match drivers::blkdev::id_at(index).and_then(drivers::blkdev::describe) {
+        Some(d) => d,
         _ => return -19, // ENODEV (never registered, or unplugged)
     };
     let name = d.name();
@@ -15845,7 +15879,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     }
 
     // File-range ioctls (lane fsrange): chattr flags, FIEMAP and the reflink family on a regular file.
-    if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
+    if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0xc018_5879 | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
         let file = vfs::fd_ref(pid, fd);
         if file.regular_flags().is_some() {
             let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);

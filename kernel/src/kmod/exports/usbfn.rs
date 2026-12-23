@@ -415,6 +415,13 @@ pub fn usb_class_teardown(p: u64) {
 
 // ── generic bulk / interrupt endpoints (usbfs) ──
 
+/// Place in /sys/devices, vendor and model for a disk on the interface `handle` was probed with (`usb::disk_place`).
+pub(super) fn disk_place(handle: u64) -> Option<(alloc::string::String, alloc::string::String, alloc::string::String)> {
+    let slot = func(handle)?.slot;
+    let m = MATCHES.lock().iter().find(|e| e.0 == handle).map(|e| e.1)?;
+    usb::disk_place(m.bus, slot, m.iface)
+}
+
 /// Where the function's device sits: bus number, USB address, speed. 0 or -errno.
 #[no_mangle]
 pub extern "C" fn kapi_usb_dev_info(handle: u64, out: *mut kmod_abi::KUsbDevInfo) -> i32 {

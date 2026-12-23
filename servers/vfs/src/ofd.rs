@@ -266,6 +266,12 @@ pub fn shared(id: u32) -> bool {
     }
 }
 
+/// How many fds and in-flight copies name `id`; 0 for id 0 or a dead id.
+pub fn refs(id: u32) -> u32 {
+    let Some((i, g)) = split(id) else { return 0 };
+    OFDS.lock().s.get(i).map_or(0, |e| if e.gen == g { e.refs as u32 } else { 0 })
+}
+
 /// The description's offset (see `Slot::pos`); None for id 0 or a dead id.
 pub fn pos(id: u32) -> Option<u64> {
     let (i, g) = split(id)?;

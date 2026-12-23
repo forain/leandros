@@ -61,6 +61,16 @@ mod tests {
     }
 
     #[test]
+    fn discards_are_kept_apart() {
+        let s: IoStats<2> = IoStats::new();
+        io(&s, 1, Kind::Discard, 1 << 20, 3, true);
+        io(&s, 1, Kind::Discard, 4096, 2, false);
+        // Not a write; the time counts as busy time, also that of the failed one.
+        assert_eq!(s.get(1), [0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 5]);
+        assert_eq!((s.discards(1), s.discards(0), s.discards(2)), ([1, 2048, 3], [0; 3], [0; 3]));
+    }
+
+    #[test]
     fn out_of_range_is_ignored() {
         let s: IoStats<2> = IoStats::new();
         io(&s, 2, Kind::Write, 4096, 1, true);

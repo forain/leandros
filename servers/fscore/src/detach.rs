@@ -43,6 +43,8 @@ pub fn register(e: Arc<dyn Detached>) {
 pub fn dev_busy(dev: usize) -> bool {
     LIST.lock().iter().any(|e| e.dev() == Some(dev)) || FINALIZING.lock().contains(&dev)
 }
+/// The block device of the detached mount on `port`.
+pub fn dev_of(port: u32) -> Option<usize> { LIST.lock().iter().find(|e| e.port() == port).and_then(|e| e.dev()) }
 /// A mount is leaving its list and will be finalized by the caller (plain umount): the device stays fenced meanwhile.
 pub fn finalizing_begin(dev: Option<usize>) { if let Some(d) = dev { FINALIZING.lock().push(d); } }
 /// Unmounts of block-device mounts under way (plain umount or reaper).

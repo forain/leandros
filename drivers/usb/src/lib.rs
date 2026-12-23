@@ -134,7 +134,7 @@ pub unsafe fn probe_xhci(base: usize, len: usize) -> Result<usize, &'static str>
 }
 
 /// Linux sysfs name of a device: "1-3" on a root port, "1-3.1.2" behind hubs.
-fn sys_name(bus: u8, port: u8, route: u32) -> String {
+pub fn sys_name(bus: u8, port: u8, route: u32) -> String {
     let mut s = format!("{}-{}", bus, port);
     let mut r = route;
     while r & 0xF != 0 {
@@ -144,10 +144,19 @@ fn sys_name(bus: u8, port: u8, route: u32) -> String {
     s
 }
 
+/// Directory of a device below /sys/devices/platform (the tree is built in `servers/sysfs/src/devtree.rs`).
+pub fn sys_path(i: &UsbDeviceInfo) -> String { format!("usb{}/{}", i.bus, sys_name(i.bus, i.port, i.route)) }
+
+/// For a disk on interface `iface` of the device on (`bus`, `slot`): the interface's directory below /sys/devices, and the device's
+/// vendor and model strings. None when the device already left.
+pub fn disk_place(bus: u8, slot: u8, iface: u8) -> Option<(String, String, String)> {
+    let d = DEVICES.lock().iter().find(|d| d.bus == bus && d.slot == slot).cloned()?;
+    Some((format!("platform/{}/{}:1.{}", sys_path(&d), sys_name(d.bus, d.port, d.route), iface), d.manufacturer, d.product_name))
+}
+
 /// NETLINK_KOBJECT_UEVENT add/remove for a USB device (the usb_device kobject).
 fn uevent(action: &str, i: &UsbDeviceInfo) {
-    let name = sys_name(i.bus, i.port, i.route);
-    let path = format!("/devices/platform/usb{}/{}", i.bus, name);
+    let path = format!("/devices/platform/{}", sys_path(i));
     let minor = (i.bus as u32).saturating_sub(1) * 128 + (i.address as u32).saturating_sub(1);
     ipc::uevent::emit(action, &path, &[
         ("SUBSYSTEM", String::from("usb")),
@@ -155,6 +164,7 @@ fn uevent(action: &str, i: &UsbDeviceInfo) {
         ("MINOR", format!("{}", minor)),
         ("DEVNAME", format!("bus/usb/{:03}/{:03}", i.bus, i.address)),
         ("DEVTYPE", String::from("usb_device")),
+        ("DEVMODE", String::from("0600")), // the node is root's: raw access to every device on the bus
         ("PRODUCT", format!("{:x}/{:x}/0", i.vendor, i.product)),
         ("TYPE", format!("{:x}/0/0", i.class)),
         ("BUSNUM", format!("{:03}", i.bus)),

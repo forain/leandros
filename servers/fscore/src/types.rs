@@ -253,6 +253,9 @@ impl FsTypeFlags {
     pub const USERNS_MOUNT: u32 = 2;
     /// Module file systems: only read-only mounts, behind the block-layer write fence.
     pub const RDONLY_ONLY: u32 = 1 << 8;
+    /// With `RDONLY_ONLY`: asked for read-write (`FsContext::rdonly` false) the type can do that too; it then owns the device's
+    /// write fence. The kernel asks only where the administrator allowed it.
+    pub const RW: u32 = 1 << 9;
     pub const fn has(self, b: u32) -> bool { self.0 & b != 0 }
 }
 

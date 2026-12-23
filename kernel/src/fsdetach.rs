@@ -20,6 +20,12 @@ pub(crate) fn kick_reap() {
     }
 }
 
+/// The same, asked for by something else than a detached mount (a loop device whose mounter died).
+pub(crate) fn request_reap() {
+    REAP_PENDING.store(true, Ordering::Release);
+    REAP_WQ.wake_one();
+}
+
 fn reaper() -> ! {
     extern "C" {
         fn arch_interrupt_save() -> usize;
@@ -29,7 +35,7 @@ fn reaper() -> ! {
         REAP_WQ.wait_event(|| REAP_PENDING.load(Ordering::Acquire));
         if REAP_PENDING.swap(false, Ordering::AcqRel) {
             let f = unsafe { arch_interrupt_save() };
-            fscore::detach::reap();
+            crate::fstype::reap_detached();
             unsafe { arch_interrupt_restore(f) };
             kmod_fs::adapter::reap_deferred();
         }

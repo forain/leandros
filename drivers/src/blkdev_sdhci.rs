@@ -90,6 +90,8 @@ pub fn describe(idx: usize) -> Option<DiskDesc> {
         // The whole card: the VFS scans its MBR into mmcblk0p1..p4 itself.
         class: if whole { "mmcblk" } else { "vd" },
         ordinal: if whole { 0 } else { idx as u16 },
+        sys_parent: "",
+        product: ("", ""),
     })
 }
 
@@ -147,6 +149,8 @@ pub fn register(_dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
     Err(BlkErr::Unsupported)
 }
 
+pub fn register_plugged(_dev: alloc::sync::Arc<dyn BlockDevice>) -> Result<usize, BlkErr> { Err(BlkErr::Unsupported) }
+
 /// No log partition support on the SD-card boards.
 pub fn find_log_partition(_boot: Option<BootDisk>) -> Option<usize> { None }
 
@@ -159,6 +163,9 @@ pub fn raw_flush(_idx: usize) -> bool { false }
 /// The SD card is fixed and USB disks never register on this build, so
 /// there is nothing to unplug.
 pub fn remove_disk(_idx: usize) -> usize { 0 }
+pub fn remove_disk_sync(_idx: usize, _ms: u64) -> (usize, bool) { (0, true) }
+/// Kept for good; module disks never register on this build, so nothing grows.
+pub fn intern_name(s: &str) -> Option<&'static str> { Some(alloc::string::String::from(s).leak()) }
 
 /// FUA/PREFLUSH variant. The SD card path has no native FUA: PREFLUSH = flush
 /// first, FUA = flush after (a flush is a real CMD13 program-done wait).
@@ -180,7 +187,9 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
 }
 
 /// Nothing is ever unplugged on this build (see `remove_disk`).
-pub fn removed_generation() -> usize { 0 }
+pub fn registry_generation() -> usize { device_count() }
+/// Index of the entry in slot `slot`: here they are the same.
+pub fn id_at(slot: usize) -> Option<usize> { (slot < device_count()).then_some(slot) }
 
 /// `blk.rw=` policy: the SD facade has no per-disk write policy (boot FAT is read-only by construction).
 pub fn set_rw_list(_cmdline: &str) {}
@@ -263,6 +272,11 @@ pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::n
 
 /// See [`crate::iostats::NSTAT`] for the layout; device `dev_idx`.
 pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] { IO_STATS.get(dev_idx) }
+
+/// The SD path has no discard (CMD32/33/38 erase is not sent).
+pub fn io_discards(_dev_idx: usize) -> [u64; 3] { [0; 3] }
+pub fn discard_info(_idx: usize) -> Option<[u64; 3]> { None }
+pub fn raw_discard(_idx: usize, _byte_off: u64, _len: u64) -> Result<(), RawWriteErr> { Err(RawWriteErr::Io(BlkErr::Unsupported)) }
 
 /// Writes absorbed into another request; the SD path never merges.
 pub fn io_write_merges(_dev_idx: usize) -> u64 { 0 }

@@ -19,6 +19,7 @@ mod fsbench;
 mod fsx;
 mod fsyncsub;
 mod odirect;
+mod odreuse;
 mod ogen;
 mod mag;
 mod stress;
@@ -70,7 +71,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 let seed = if argc >= 4 {
                     arg(argv, 3).iter().fold(0u64, |a, &c| a * 10 + (c.wrapping_sub(b'0')) as u64)
                 } else { 1 };
-                return crash::crash(dir, seed);
+                return crash::crash(dir, seed, argc >= 5 && arg(argv, 4) == b"loop");
             }
             b"crashscan" => return crash::crashscan(dir),
             b"wberr" => return wberr::wberr(dir),
@@ -101,6 +102,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             b"trunc_cold" => return trunc::trunc_cold(dir),
             b"tailinj" if argc >= 6 => return tailinj::tailinj(dir, arg(argv, 3), arg(argv, 4), arg(argv, 5)),
             b"odirect" => return odirect::odirect(dir),
+            b"odreuse" if argc >= 4 => return odreuse::odreuse(dir, arg(argv, 3)),
+            b"renamedir" => return odreuse::renamedir(dir),
             b"ogen" => return ogen::ogen(dir),
             b"mag" | b"magspin" => {
                 let n = |i: usize, d: u64| if argc as usize > i { let mut v = 0u64; for &c in arg(argv, i) { if c.is_ascii_digit() { v = v * 10 + (c - b'0') as u64; } } v } else { d };

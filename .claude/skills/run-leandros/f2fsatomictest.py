@@ -5,7 +5,9 @@ spin lock and reads /etc/brcmf.ctl through request_firmware (-> VFS_OPEN from at
 The root disk's writes are throttled (LEANDROS_ROOTFS_BPS_WRITE, default 600000 B/s) and a
 bulk write (F2FSATOMIC_MB MiB, default 100) runs while a probe loop times `cat`/`ls`.
 Before the fix every such open counted as a writer, hit cp_throttle and ran a locked
-checkpoint (56-200 s F2FS_MOUNTS holds). Gates: worst probe < 500 ms, no VIRTIO_BLK [LOCKHOLD] >= 1 s, no `[F2FS] long hold`
+checkpoint (56-200 s F2FS_MOUNTS holds). Gates: worst probe < 500 ms, no
+reader waits >= 500 ms for another request of the disk, no VIRTIO_BLK* [LOCKHOLD] >= 1 s that is
+longer than the one request it covers, no `[F2FS] long hold`
 >= 1000 ms in the serial log, no `[WDOG]` line.
 Usage: LEANDROS_RUN_ID=<id> python3 f2fsatomictest.py [aarch64|x86_64]
 """
@@ -18,7 +20,7 @@ RUN_ID = os.environ.get("LEANDROS_RUN_ID", "")
 LOG = f"/tmp/leandros{'-' + RUN_ID if RUN_ID else ''}-serial-full.log"
 MB = int(os.environ.get("F2FSATOMIC_MB", "100"))
 GATE_CS = int(os.environ.get("F2FSATOMIC_GATE_CS", "50"))
-CMDLINE = "ktest=spinfw"
+CMDLINE = "ktest=spinfw virtio_blk.slow_ms=900"
 
 GUEST = (
     "rm -rf /root/atom; mkdir -p /root/atom; "
@@ -75,12 +77,21 @@ def main():
         print(f"long holds: {sorted(holds)[-5:]}  spinfw polls: {len(re.findall(r'spinfw: \d+ polls', log))}")
         if any(h >= 1000 for h in holds):
             ok = False; print("FAIL: a long hold >= 1 s")
-        # The virtio-blk disk lock is dropped between 256 KiB chunks (lane vblkchunk): no hold may
-        # approach the old 4 MiB-at-600 KB/s 7 s; one chunk is ~440 ms at the throttle.
-        lh = [int(x) for x in re.findall(r"\[LOCKHOLD\] VIRTIO_BLK: .*?held it (\d+) ms", log)]
-        print(f"VIRTIO_BLK lock holds: {sorted(lh)[-3:]}")
-        if any(h >= 1000 for h in lh):
-            ok = False; print("FAIL: a VIRTIO_BLK hold >= 1 s")
+        # virtio-blk has one lane per kind of request, held for one request of at most 256 KiB
+        # (~440 ms at the throttle). A host that takes seconds for one flush or write (a Raspberry
+        # Pi writing its SD card) makes that lane's hold as long, and the driver logs the request
+        # (slow_ms above); a longer hold covers more than one request. Readers must not notice.
+        slow = {}
+        for t, ms in re.findall(r"slow request: type (\d+) sector \d+ completed after (\d+) ms", log):
+            slow.setdefault({"0": "RD", "1": "WR", "4": "FLUSH"}.get(t, t), []).append(int(ms))
+        lh = [(n, int(x)) for n, x in re.findall(r"\[LOCKHOLD\] VIRTIO_BLK_(\w+): .*?held it (\d+) ms", log)]
+        print(f"VIRTIO_BLK lane holds: {sorted(lh, key=lambda h: h[1])[-3:]}  slow requests: { {k: max(v) for k, v in slow.items()} }")
+        for n, h in lh:
+            if h >= 1000 and (n in ("RD", "ATOMIC") or h > max(slow.get(n, [0])) + 200):
+                ok = False; print(f"FAIL: a VIRTIO_BLK_{n} hold of {h} ms")
+        lw = [int(x) for x in re.findall(r"\[LOCKWAIT\] VIRTIO_BLK_(?:RD|ATOMIC): .*?slept (\d+) ms", log)]
+        if lw:
+            ok = False; print(f"FAIL: readers waited {sorted(lw)[-3:]} ms for the disk")
         if "[WDOG]" in log:
             ok = False; print("FAIL: watchdog line in the serial log")
             wl = [l for l in log.splitlines() if "[WDOG]" in l]

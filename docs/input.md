@@ -126,7 +126,7 @@ Real **libinput**, **libevdev**, **mtdev** and **libxkbcommon** with xkeyboard-c
 
 **The kernel's `/sys/class/input` is generated, not staged.** [`servers/vfs/src/sysinput.rs`](../servers/vfs/src/sysinput.rs) builds `/sys/class/input/event<N>` (and `/sys/dev/char/13:<64+N>`) from the evdev server's live registry, so a hot-plugged node appears the moment it registers and vanishes on unplug, and `capabilities/{ev,key,rel,abs,msc,led,sw,ff,snd}` are exactly what `EVIOCGBIT` answers. `input<N>` carries `name`, `phys`, `uniq`, `id/*` and `uevent`. The overlay claims only those two prefixes (a broader `/sys` shadow once blacked out the desktop); the `/sys/dev/char` directory stays on disk, so lookups by number work but a listing does not show `13:*`. See [VFS](servers/vfs.md).
 
-There is no seatd and no udevd. Measured across VT round trips, cosmic-comp drops and retakes DRM master itself through this shim, so no kernel-forced drop or `VT_PROCESS` handshake is needed.
+There is no seatd, and input does not use udevd (that one serves USB sticks, [`ports/udev`](../ports/udev/README.md)). Measured across VT round trips, cosmic-comp drops and retakes DRM master itself through this shim, so no kernel-forced drop or `VT_PROCESS` handshake is needed.
 
 ## Delivery is lossless, and the instrument said otherwise
 

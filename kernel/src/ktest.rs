@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 23] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
+const EXTRA: [&str; 24] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -101,6 +101,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "mkwrite" => t_mkwrite(),
             "blkbatch" => t_blkbatch(),
             "blkfua" => t_blkfua(),
+            "blkreuse" => t_blkreuse(),
             "pinrace" => t_pinrace(),
             "kvalow" => t_kvalow(),
             "kmodflush" => t_kmodflush(),
@@ -1708,7 +1709,27 @@ fn t_kmodkapi() -> T {
         use kmod_abi::{KBlkDesc, KBlkOps};
         let r = crate::kmod::exports::kapi_blk_register(KmodId(0), core::ptr::null::<KBlkDesc>(), core::ptr::null::<KBlkOps>(), 0);
         t.check(r == -22, "kapi_blk_register null desc/ops -> -22");
+        extern "C" fn io(_: usize, _: u64, _: *mut u8, _: u32) -> i32 { -5 }
+        extern "C" fn flush(_: usize) -> i32 { 0 }
+        let ops = KBlkOps { size: core::mem::size_of::<KBlkOps>() as u32, read: io, write: io, try_write: None, flush, inflight: None, wait_ns: None, rw_pages: None, dma_epoch: None, discard: None, discard_limits: None };
+        let mut d = KBlkDesc::zeroed();
+        d.size = kmod_abi::KBLK_DESC_V0_SIZE as u32 - 1;
+        t.check(crate::kmod::exports::kapi_blk_register(KmodId(0), &d, &ops, 0) == -22, "kapi_blk_register short desc -> -22");
         t.check(crate::kmod::exports::kapi_blk_remove(-1) == -22, "kapi_blk_remove(-1) -> -22");
+    {
+        // What a file-system module that writes uses: a stale fence id reaches no device, and a scope ends with its token.
+        use crate::kmod::exports as x;
+        t.check(x::kapi_blk_write(0, 0, [0u8; 512].as_ptr(), 512, 0) == -30 && x::kapi_blk_fence_release(0) == -2, "a write without a fence is EROFS");
+        let pool = x::kapi_nofail_new(2);
+        t.check(pool != 0 && x::kapi_nofail_refill(pool) == 0, "no-fail pool made and filled");
+        let tok = x::kapi_nofail_enter(pool, 1, 0);
+        let (inside, again) = (x::kapi_nofail_state(), x::kapi_nofail_enter(pool, 0, 0));
+        x::kapi_nofail_exit(tok);
+        x::kapi_nofail_exit(tok);
+        let after = x::kapi_nofail_state();
+        x::kapi_nofail_free(pool);
+        t.check(tok != 0 && inside & 1 != 0 && again == 0 && after & 1 == 0, &format!("no-fail scope: token {} inside {} nested {} after {}", tok, inside, again, after));
+    }
     }
     kmodplat_checks(&mut t);
     let find = sym!("kapi_pci_find", sys::PciFindFn);
@@ -3722,6 +3743,58 @@ impl drivers::blockdev::BlockDevice for MockNative {
         if flags & WRITE_PREFLUSH != 0 { self.0.do_flush()?; }
         self.0.put(lba, buf, flags & WRITE_FUA != 0, flags & WRITE_FUA != 0)
     }
+}
+
+/// `ktest=blkreuse`: a disk with two partitions is plugged in and out far more often than either block
+/// registry has slots, and freed each time. Every round it gets its nodes, and an index of an earlier round never works again.
+fn t_blkreuse() -> T {
+    use drivers::blkdev;
+    use vfs_server::block;
+    const ROUNDS: usize = 400;
+    let mut t = T::new("blkreuse");
+    let sec = alloc::vec![0x5Au8; 512];
+    let mut old: Vec<usize> = Vec::new();
+    let (mut names, mut done) = (None, 0);
+    for round in 0..ROUNDS {
+        let dev = alloc::sync::Arc::new(MockPlain(MockCore::new(128)));
+        let seen = alloc::sync::Arc::downgrade(&dev);
+        // Every other round a request is still in the device at the unplug: it is freed after that, not before.
+        let inside = (round % 2 == 1).then(|| dev.clone());
+        let d = match blkdev::register_plugged(dev) {
+            Ok(d) => d,
+            Err(drivers::blockdev::BlkErr::Unsupported) => { t.skip("no runtime block registry on this build (SD-card facade)"); return t; }
+            Err(e) => { t.check(false, &format!("round {}: register: {:?}", round, e)); break; }
+        };
+        let (Ok(p1), Ok(p2)) = (blkdev::part_add(d, 1, 8 * 512, 16 * 512), blkdev::part_add(d, 2, 32 * 512, 64 * 512)) else {
+            t.check(false, &format!("round {}: partitions added", round)); break;
+        };
+        let paths = blkdev::family_paths(d);
+        let first: &Vec<&'static str> = names.get_or_insert_with(|| paths.clone());
+        let nodes: Vec<Option<u16>> = paths.iter().map(|p| block::lookup_dev_node(p.as_bytes())).collect();
+        let good = [d, p1, p2].iter().all(|i| !old.contains(i))
+            && paths.len() == 3 && paths.iter().all(|p| first.contains(p))
+            && nodes.iter().all(|n| n.is_some())
+            && blkdev::io_stats(p1)[2] == 0
+            && blkdev::raw_write(p1, 0, &sec, false) && blkdev::io_stats(p1)[2] == 1
+            && blkdev::part_indices(d).len() == 2
+            && blkdev::lookup_name(&paths[0][5..]).is_some();
+        if !good { t.check(false, &format!("round {}: disk {} parts {} {} paths {:?} nodes {:?} writes {}", round, d, p1, p2, paths, nodes, blkdev::io_stats(p1)[2])); break; }
+        let (_, quiet) = blkdev::remove_disk_sync(d, 0);
+        let kept = quiet == inside.is_none() && seen.strong_count() == inside.is_some() as usize;
+        drop(inside);
+        if !kept || seen.strong_count() != 0 {
+            t.check(false, &format!("round {}: the disk object: quiet {}, {} references left", round, quiet, seen.strong_count())); break;
+        }
+        // The old indices are dead now and stay so when their slots have new owners.
+        for i in [d, p1, p2] { old.push(i); }
+        let dead = old.iter().all(|&i| !blkdev::raw_write(i, 0, &sec, false) && blkdev::describe(i).map_or(true, |x| x.gone))
+            && blkdev::remove_disk(old[0]) == 0
+            && paths.iter().all(|p| block::lookup_dev_node(p.as_bytes()).is_none());
+        if !dead { t.check(false, &format!("round {}: an old index or node still works", round)); break; }
+        done += 1;
+    }
+    t.check(done == ROUNDS, &format!("{} of {} plug-ins", done, ROUNDS));
+    t
 }
 
 /// `ktest=blkfua`: `blkdev::raw_write_flags` and the owned write fence, on memory disks with a volatile
