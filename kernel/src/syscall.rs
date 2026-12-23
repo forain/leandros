@@ -11436,7 +11436,7 @@ fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
     let rn = copy_user_cstr_small(path_ptr, &mut raw)?;
     let abs = raw[0] == b'/';
     if !abs && dirfd as u32 as i32 as isize as usize != AT_FDCWD { return None; }
-    if path_needs_walk(&raw[..rn]).0 { return None; }
+    if path_needs_walk(&raw[..rn]).0 || dots_ask(&raw[..rn]) { return None; }
     // One mount's own read-only state, which matters to opens for writing only. (With a nosymfollow mount somewhere the walk below
     // ends at the first link: that one may lead there.)
     if flags & 3 != 0 && vfs::own_flags() & 1 != 0 { return None; }
@@ -12001,8 +12001,9 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
     let (mut hops, mut swapped) = (0u32, 0u32);
 
     while let Some(comp) = todo.pop() {
-        if comp == b"." { continue; }
+        if comp == b"." { may_leave(&cur)?; continue; }
         if comp == b".." {
+            may_leave(&cur)?;
             if cur == anchor || (cur.len() <= anchor.len() && anchor.starts_with(&cur)) {
                 if resolve & RESOLVE_BENEATH != 0 { return Err(-18); }
                 cur = anchor.clone();
@@ -14968,7 +14969,7 @@ fn stat_fast(dirfd: usize, path_ptr: usize, statbuf: usize, follow: bool, stash:
     let abs = raw[0] == b'/';
     if !abs && dirfd as u32 as i32 as isize as usize != AT_FDCWD { return None; }
     // A trailing slash or a `..` after a name needs the component walk (resolve_at_ns_ex).
-    if path_needs_walk(&raw[..rn]).0 { return None; }
+    if path_needs_walk(&raw[..rn]).0 || dots_ask(&raw[..rn]) { return None; }
     let mut out = [0u8; 256];
     let on = sched::with_fs_borrowed(|root, cwd, mns| {
         if mns != 0 || root.map_or(false, |r| r.len() > 1) { return None; }
@@ -17565,14 +17566,23 @@ fn tree_below(rel: &[u8], at: &FdPlace) -> Option<Result<Next, isize>> {
         None => return Some(hidden_below(host.to_vec(), rel, at)),
     };
     let rel = match rel.iter().position(|&b| b == 0) { Some(i) => &rel[..i], None => rel };
-    let mut out: Vec<u8> = Vec::new();
-    for c in p.split(|&b| b == b'/').chain(rel.split(|&b| b == b'/')) {
-        if c.is_empty() || c == b"." { continue; }
-        if c == b".." { while let Some(x) = out.pop() { if x == b'/' { break; } } continue; }
-        out.push(b'/'); out.extend_from_slice(c);
-    }
-    if out.is_empty() { out.push(b'/'); }
-    Some(Ok(Next::At(out, n, None)))
+    // Up to the last `..` the way is walked, with its links and rights.
+    let up = rel.split(|&b| b == b'/').scan(0, |at, c| { *at += c.len() + 1; Some((*at - 1, c)) }).filter(|c| c.1 == b"..").last().map_or(0, |c| c.0);
+    let join = |mut out: Vec<u8>, rel: &[u8]| {
+        for c in rel.split(|&b| b == b'/').filter(|c| !c.is_empty() && *c != b".") {
+            if out.last() != Some(&b'/') { out.push(b'/'); }
+            out.extend_from_slice(c);
+        }
+        if out.is_empty() { out.push(b'/'); }
+        out
+    };
+    if up == 0 { return Some(Ok(Next::At(join(p, rel), n, None))); }
+    let head = [&p[..], b"/", &rel[..up]].concat();
+    Some(match vfs::ns_resolve_links(n, &head, true) {
+        Ok(Some((to, q, _, _))) => Ok(Next::At(join(q, &rel[up..]), to, None)),
+        Ok(None) => Err(-2),
+        Err(e) => Err(e as isize),
+    })
 }
 
 /// `host`/`rel` as a verbatim backing path. Lexical `..` may not climb above
@@ -17581,7 +17591,7 @@ fn tree_below(rel: &[u8], at: &FdPlace) -> Option<Result<Next, isize>> {
 /// (A task and a descriptor of namespace 0; else [`outside_below`].)
 fn hidden_below(mut host: Vec<u8>, rel: &[u8], at: &FdPlace) -> Result<Next, isize> {
     let rel = match rel.iter().position(|&b| b == 0) { Some(n) => &rel[..n], None => rel };
-    if sched::current_mntns() != 0 || at.covered() || sched::current_root_arc().map_or(false, |r| r.len() > 1)
+    if sched::current_mntns() != 0 || at.covered() || rel.split(|&b| b == b'/').any(|c| c == b"..") || sched::current_root_arc().map_or(false, |r| r.len() > 1)
         || at.mnt.map_or(false, |(n, _, _)| n != 0 && n != u16::MAX) { return outside_below(&host, rel, at); }
     let base = host.len();
     for comp in rel.split(|&b| b == b'/') {
@@ -17986,6 +17996,39 @@ fn path_needs_walk(raw: &[u8]) -> (bool, bool) {
     (walk, dir)
 }
 
+/// Does `raw` have a `..`, or end in `.`, for a caller who may not search every directory? Then the directories these are looked for in
+/// have to be asked ([`dots_may`], `resolve_scoped`), and the short ways are none.
+#[inline]
+fn dots_ask(raw: &[u8]) -> bool {
+    let raw = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
+    raw.contains(&b'.') && (raw.split(|&b| b == b'/').any(|c| c == b"..") || raw.rsplit(|&b| b == b'/').next() == Some(b"."))
+        && !(sched::caps::host_capable(1) || sched::caps::host_capable(2))
+}
+/// May the caller look for `.` or `..` in the directory `ns`, a path without links in its mount namespace?
+fn may_leave(ns: &[u8]) -> Result<(), isize> {
+    if sched::caps::host_capable(1) || sched::caps::host_capable(2) { return Ok(()); }
+    // (A place that has no name any more is for the call to judge.)
+    let Ok(kp) = KPath::from_ns(ns.to_vec()) else { return Ok(()) };
+    vfs::may_leave(kp.bytes()).map_err(|e| e as isize)
+}
+/// The leading `.` and `..` of `raw`, a path without any after a name, from the directory `base`: each takes the right to search
+/// the directory it is looked for in.
+fn dots_may(base: &[u8], raw: &[u8]) -> Result<(), isize> {
+    if !dots_ask(raw) { return Ok(()); }
+    let root = sched::current_root_arc().filter(|r| r.len() > 1);
+    let mut cur = base.to_vec();
+    for c in raw.split(|&b| b == b'/' || b == 0) {
+        if c.is_empty() { continue; }
+        if c != b"." && c != b".." { break; }
+        may_leave(&cur)?;
+        if c == b".." && root.as_deref().map_or(true, |r| r != &cur[..]) {
+            let up = cur.iter().rposition(|&b| b == b'/').unwrap_or(0);
+            cur.truncate(up.max(1));
+        }
+    }
+    Ok(())
+}
+
 /// Component-wise resolution of a path with a trailing slash or a `..` after a name: every name before a `..` or
 /// the final slash must exist and be a directory (or a symlink to one, followed); the result is the canonical
 /// namespace path, which `resolve_ns` then only has to vet. Cold: the plain path never gets here.
@@ -18092,7 +18135,10 @@ fn resolve_at_ns_in(dirfd: usize, raw: &[u8], mode: PathMode, dir: Option<&FdPla
     let (walk, need_dir) = path_needs_walk(raw);
     // An absolute path ignores the dirfd entirely, per POSIX.
     if dirfd == AT_FDCWD || raw.first() == Some(&b'/') {
-        return if walk { resolve_ns(&path_walk(dirfd, None, raw, mode, need_dir)?) } else { resolve_ns(raw) };
+        return if walk { resolve_ns(&path_walk(dirfd, None, raw, mode, need_dir)?) } else {
+            if dots_ask(raw) { dots_may(&resolve_ns(if raw.first() == Some(&b'/') { b"/" } else { b"." })?, raw)?; }
+            resolve_ns(raw)
+        };
     }
     let own;
     let at = match dir { Some(a) => a, None => { own = FdPlace::of(dirfd); &own } };
@@ -18105,6 +18151,7 @@ fn resolve_at_ns_in(dirfd: usize, raw: &[u8], mode: PathMode, dir: Option<&FdPla
         Some(b) => b,
         None    => return resolve_ns(raw),
     };
+    dots_may(&base, raw)?;
     // base + '/' + relative, then normalise "." / ".." the usual way.
     let mut joined = base;
     if joined.last() != Some(&b'/') { joined.push(b'/'); }

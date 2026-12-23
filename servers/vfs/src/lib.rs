@@ -7113,8 +7113,9 @@ fn ns_resolve_once(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     let mut cur: Vec<u8> = Vec::new(); // "" == "/"
     let mut hops = 0u32;
     while let Some(c) = todo.pop() {
-        if c == b"." { continue; }
-        if c == b".." {
+        if c == b"." || c == b".." {
+            may_leave(&mnt::translate(ns, if cur.is_empty() { b"/" } else { &cur }).ok_or(-2)?.backing)?;
+            if c == b"." { continue; }
             // (From outside, the way up ends at the caller's root too, when it leads there.)
             if cur.len() > floor.len() && !(ns == own && cur == root) {
                 if let Some(i) = cur.iter().rposition(|&b| b == b'/') { cur.truncate(i); }
@@ -7412,9 +7413,23 @@ fn ns0_step(at: &[u8], dir: &[u8], name: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// May the caller look up names in the directory `dir` (a backing path without links)?
-fn may_search(dir: &[u8]) -> bool {
-    let p = path_join(dir, b"\x01");
-    if is_tmp_path(dir) { tmp_resolve_links(&p, false) != Err(-13) } else { backing_link(&p) != Err(-13) }
+fn may_search(dir: &[u8]) -> bool { may_leave(dir) != Err(-13) }
+
+/// May the caller look for `.` or `..` in `dir` (a backing path without links)? As for any other name it takes the right to search
+/// it: EACCES, and ENOTDIR for what is no directory.
+pub fn may_leave(dir: &[u8]) -> Result<(), i32> {
+    // CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH
+    if sched::caps::host_capable(1) || sched::caps::host_capable(2) { return Ok(()); }
+    let meta = meta_at(dir).map(|m| m.0);
+    if meta.as_ref().is_some_and(|m| m.mode & 0o170000 != 0o040000) { return Err(-20); }
+    let pid = sched::current_pid();
+    let z = [dir, b"\0"].concat();
+    match reply_val(&handle_access(pid, z.as_ptr() as usize, 1 /* X_OK */, true)) {
+        e @ (-13 | -20) => Err(e as i32),
+        // What cannot tell (/proc, the root of a tmpfs) is judged by what stat shows.
+        -38 => if meta.map_or(true, |m| xattr::may_access(&m, &cred_of(pid), None, xattr::MAY_EXEC)) { Ok(()) } else { Err(-13) },
+        _ => Ok(()),
+    }
 }
 
 /// Where in namespace 0 the backing path `path`, in the mount `mid`, goes on when one of its links leaves that mount: the walk up
@@ -7558,8 +7573,9 @@ fn walk_links_strict(start: &[u8], rel: &[u8], o: &mnt::Outside, follow: bool, h
     let mut todo = split(rel);
     let mut hops = 0u32;
     while let Some(c) = todo.pop() {
-        if c == b"." { continue; }
-        if c == b".." {
+        if c == b"." || c == b".." {
+            if !host { may_leave(if cur.is_empty() { b"/" } else { &cur })?; }
+            if c == b"." { continue; }
             if cur.len() <= floor.len() { if o.is_root { continue; } else { return Err(-18); } }
             let i = cur.iter().rposition(|&b| b == b'/').unwrap_or(0);
             cur.truncate(i);

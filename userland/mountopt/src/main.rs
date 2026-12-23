@@ -48,6 +48,8 @@ extern "C" {
     fn ptsname_r(fd: c_int, buf: *mut c_char, len: usize) -> c_int;
 }
 const BASE: &str = "/tmp/mountopt";
+/// O_NOFOLLOW
+const NOFOLLOW: c_int = if cfg!(target_arch = "aarch64") { 0o100000 } else { 0o400000 };
 const TABLE: &str = "/tmp/mountopt/fstab";
 const HELPER: &str = "/sbin/mount.mopttest";
 const MS_REMOUNT_BIND: c_ulong = 32 | 4096;
@@ -1157,6 +1159,34 @@ fn links_in_ns(t: &mut T) {
         fs::read(format!("{shut}/l/f")).err().map_or(0, errno_of)
     });
     t.check("mo_ns_link_dir_rights", ok && r == 13, r);
+    // `.` and `..` are looked for in a directory like every other name: in a path, in a link, from the working directory and from a
+    // descriptor, as the last name and with O_PATH.
+    let ok = fs::create_dir(format!("{shut}/in")).is_ok() && std::os::unix::fs::symlink(format!("{shut}/../c/to/f"), format!("{c}/up")).is_ok()
+        && std::os::unix::fs::symlink(format!("{to}/../to/f"), format!("{c}/fine")).is_ok();
+    let dots = || {
+        let Ok(dir) = fs::File::open(&shut) else { return 2 };
+        if std::env::set_current_dir(&shut).is_err() { return 3; }
+        let gone = unsafe { setgroups(0, std::ptr::null()) == 0 && setgid(1000) == 0 && setuid(1000) == 0 };
+        if !gone { return 4; }
+        let shut_now = [format!("{shut}/../c/to/f"), format!("{c}/up"), format!("{shut}/.."), format!("{shut}/."), "../c/to/f".into(), "..".into(), ".".into()];
+        for (i, p) in shut_now.iter().enumerate() {
+            for (j, flags) in [0, 0o10000000, 0o10000000 | NOFOLLOW].into_iter().enumerate() {
+                if j == 2 && i == 1 { continue; } // the link itself
+                let fd = unsafe { openat(-100, cs(p).as_ptr(), flags, 0) };
+                if fd >= 0 || errno_of(std::io::Error::last_os_error()) != 13 { return 10 + (i * 3 + j) as i32; }
+            }
+        }
+        for (i, p) in ["..", "../c/to/f"].iter().enumerate() { if ofile(&dir, p, 0).err() != Some(13) { return 40 + i as i32; } }
+        // Where the caller may search it is as before.
+        if !is_to(format!("{c}/fine")) || !is_to(format!("{c}/to/../to/f")) { return 50; }
+        if std::env::set_current_dir(&to).is_err() || !is_to("../to/f".into()) || !is_to("./f".into()) { return 51; }
+        0
+    };
+    let r = in_ns(&dots);
+    t.check("mo_ns_dots_rights", ok && r == 0, r);
+    let r = in_child(dots);
+    t.check("mo_dots_rights", ok && r == 0, r);
+    for f in ["up", "fine"] { let _ = fs::remove_file(format!("{c}/{f}")); }
     let _ = fs::remove_file(link);
     let _ = fs::remove_dir(dir);
     let _ = fs::remove_dir_all(&to);
