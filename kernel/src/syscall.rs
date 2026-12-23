@@ -2397,7 +2397,7 @@ fn dispatch_inner(
         SYS_IPC_SEND => sys_send(a0, a1, a2),
         SYS_IPC_RECV => sys_recv(a0, a1),
         SYS_IPC_CALL => sys_call(a0, a1, a2),
-        SYS_PORT_CREATE => match port::create(current_pid()) {
+        SYS_PORT_CREATE => match port::create_for_user(current_pid()) {
             Some(p) => p as isize,
             None    => enomem_site("port_create/table-full"),
         },

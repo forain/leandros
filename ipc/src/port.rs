@@ -22,10 +22,10 @@
 //! ports get a 4-deep queue (~1.9 KiB), and the live count is bounded only by
 //! `MAX_LIVE_PORTS`, which is 16x the task table.
 
-#[cfg(not(feature = "kernel"))]
 use spin::Mutex;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use super::message::Message;
+use sched::share::Shares;
 
 extern crate alloc;
 use alloc::boxed::Box;
@@ -60,6 +60,11 @@ const IDX_BITS: u32 = 20;
 const IDX_MASK: u32 = (1 << IDX_BITS) - 1;
 const GEN_MAX: u16 = 0xFFE;
 const _: () = assert!(MAX_LIVE_PORTS < IDX_MASK as usize);
+
+/// Ports that processes create themselves (`create_for_user`): a quarter of the table, so that the kernel's own ports and the
+/// reply ports, one for each thread, always find room. One user holds 1024; the last part is for privileged tasks.
+const USER_LIMITS: sched::share::Limits =
+    sched::share::Limits { max: MAX_LIVE_PORTS / 4, reserve: MAX_LIVE_PORTS / 32, share: 1024 };
 const _: () = assert!(((GEN_MAX as u32) << IDX_BITS | IDX_MASK) < 0xFFFF_FF00);
 
 /// Free-list terminator.
@@ -87,6 +92,8 @@ struct PortEntry {
     /// Set by `register_kernel_handler`: the handler trusts pointers in the
     /// message (VFS/f2fs buffers), so only in-kernel callers may reach it.
     kernel_only: bool,
+    /// The user the port counts for in [`PORT_USERS`].
+    payer:     Option<u32>,
     queue:     Queue,
 }
 
@@ -196,8 +203,9 @@ impl PortTable {
 
     /// Close the port in slot `idx` and return its queue, which the caller
     /// frees after dropping the lock.
-    fn remove(&mut self, idx: usize) -> Option<Queue> {
+    fn remove(&mut self, users: &mut Shares, idx: usize) -> Option<Queue> {
         let e = self.slots[idx].entry.take()?;
+        if let Some(uid) = e.payer { users.sub(uid); }
         let g = self.slots[idx].gen;
         dh_remove(make_id(g, idx));
         self.slots[idx].gen = if g >= GEN_MAX { 0 } else { g + 1 };
@@ -279,6 +287,10 @@ fn dh_remove(id: u32) {
 }
 
 #[cfg(feature = "kernel")]
+/// The ports of `create_for_user` by user. Taken before PORT_TABLE by whoever removes a port or sets its payer, so that count
+/// and entry change in one hold; apart from it, because a new user's record is allocated.
+static PORT_USERS: Mutex<Shares> = Mutex::new(Shares::new());
+
 static PORT_TABLE: sched::lockwatch::TrackedMutex<PortTable> =
     sched::lockwatch::TrackedMutex::new(sched::lockwatch::L_PORT_TABLE, PortTable::new());
 #[cfg(not(feature = "kernel"))]
@@ -319,6 +331,7 @@ pub fn release_by_owner(pid: u32) {
         let mut closed: [Option<(Port, Queue)>; BATCH] = [const { None }; BATCH];
         let mut n_closed = 0usize;
         {
+            let mut users = PORT_USERS.lock();
             let mut table = PORT_TABLE.lock();
             if table.live == 0 { return; }
             let mut idx = 0;
@@ -326,7 +339,7 @@ pub fn release_by_owner(pid: u32) {
                 let owned = table.slots[idx].entry.as_ref().map_or(false, |e| e.owner_pid == pid);
                 if owned {
                     let id = make_id(table.slots[idx].gen, idx);
-                    if let Some(q) = table.remove(idx) {
+                    if let Some(q) = table.remove(&mut users, idx) {
                         closed[n_closed] = Some((id, q));
                         n_closed += 1;
                     }
@@ -347,9 +360,10 @@ pub fn release_by_owner(pid: u32) {
 /// Close a single port.  No-op if the port does not exist.
 pub fn close(port: Port) {
     let q = {
+        let mut users = PORT_USERS.lock();
         let mut table = PORT_TABLE.lock();
         match table.index_of(port) {
-            Some(idx) => table.remove(idx),
+            Some(idx) => table.remove(&mut users, idx),
             None => None,
         }
     };
@@ -368,7 +382,7 @@ fn create_with_depth(pid: u32, depth: usize) -> Option<Port> {
         Some(q) => q,
         None => { report_table_full(PORT_TABLE.lock().live, "out of memory for the queue"); return None; }
     };
-    let mut entry = PortEntry { owner_pid: pid, head: 0, tail: 0, handler: None, user_filter: None, kernel_only: false, queue };
+    let mut entry = PortEntry { owner_pid: pid, head: 0, tail: 0, handler: None, user_filter: None, kernel_only: false, payer: None, queue };
     // A grown slab is allocated with the lock dropped (the allocator is never
     // entered under PORT_TABLE), then swapped in if nobody grew it meanwhile.
     let mut spare: Option<Vec<Slot>> = None;
@@ -418,6 +432,22 @@ fn create_with_depth(pid: u32, depth: usize) -> Option<Port> {
 /// Allocate a new port owned by `pid`.  Returns the port number.
 pub fn create(pid: u32) -> Option<Port> {
     create_with_depth(pid, QUEUE_DEPTH)
+}
+
+/// Allocate a port that the process `pid` asked for itself; it counts for the calling task's user. None also when that user
+/// has its share.
+pub fn create_for_user(pid: u32) -> Option<Port> {
+    let payer = sched::cred::payer();
+    let port = create(pid)?;
+    {
+        let mut users = PORT_USERS.lock();
+        if USER_LIMITS.check(payer, users.of(payer.uid), users.total()).is_ok() && users.add(payer.uid) {
+            if let Some(e) = PORT_TABLE.lock().entry_mut(port) { e.payer = Some(payer.uid); return Some(port); }
+            users.sub(payer.uid);
+        }
+    }
+    close(port);
+    None
 }
 
 /// Allocate a per-thread reply port (a shallower queue: one call at a time).

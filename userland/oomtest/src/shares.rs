@@ -1,4 +1,4 @@
-//! `oomtest shares offsets|pipes|ptys|locks|socks|tmpfs`: tables that all users have in common. One user takes its share and is
+//! `oomtest shares offsets|pipes|ptys|ports|locks|socks|tmpfs`: tables that all users have in common. One user takes its share and is
 //! refused with the right errno; another user and root still get a place; when the first one's processes are killed (or its files
 //! removed) it can take places again. `offsets`: thousands of open tmpfs files, and each still shares its offset with its dup.
 //! Run as root.
@@ -32,6 +32,7 @@ fn c(s: &str) -> CString { CString::new(s).unwrap() }
 
 const A: u32 = 30001;
 const B: u32 = 30002;
+const ENOMEM: i32 = 12;
 const ENFILE: i32 = 23;
 const ENOSPC: i32 = 28;
 const ENOLCK: i32 = 37;
@@ -141,6 +142,12 @@ fn take_file(n: u32) -> Result<(), i32> {
     Ok(())
 }
 
+/// LeandrOS's own call: an IPC port, closed with the thread that made it.
+fn take_port(_: u32) -> Result<(), i32> {
+    extern "C" { fn syscall(n: i64, ...) -> i64; }
+    if unsafe { syscall(514) } > 0 { Ok(()) } else { Err(err()) }
+}
+
 fn open_dir(d: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::remove_dir_all(d);
@@ -186,12 +193,13 @@ pub fn run(what: &str) -> i32 {
         // An eighth of RAM in buffers of 16 KiB, at most a quarter of the table.
         "pipes" => share(take_pipe, 4000, 1024..=32768, ENFILE, || ()),
         "ptys" => share(take_pty, 400, 1024..=1024, ENOSPC, || ()),
+        "ports" => share(take_port, 300, 1024..=1024, ENOMEM, || ()),
         "locks" => std::fs::write(LOCKED, b"").map_err(|e| e.to_string())
             .and_then(|_| { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(LOCKED, PermissionsExt::from_mode(0o666)).map_err(|e| e.to_string()) })
             .and_then(|_| share(take_lock, 6000, 16384..=16384, ENOLCK, || ())),
         "socks" => open_dir(SOCKS).and_then(|_| share(take_sock, 5000, 4096..=4096, ENOSPC, || empty(SOCKS))),
         "tmpfs" => open_dir(FILES).and_then(|_| share(take_file, 20000, 16384..=16384, ENOSPC, || empty(FILES))),
-        _ => Err("offsets, pipes, ptys, locks, socks or tmpfs".into()),
+        _ => Err("offsets, pipes, ptys, ports, locks, socks or tmpfs".into()),
     };
     for d in [SOCKS, FILES] { let _ = std::fs::remove_dir_all(d); }
     let _ = std::fs::remove_file(LOCKED);
