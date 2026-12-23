@@ -23,6 +23,7 @@ use fscore::*;
 
 pub use lock::Waits;
 use write::Need;
+pub use write::unmark_volatile;
 pub use opts::{parse as parse_opts, OvlOpts};
 
 /// `OVERLAYFS_SUPER_MAGIC`.

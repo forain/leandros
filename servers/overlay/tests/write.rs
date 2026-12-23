@@ -418,6 +418,22 @@ fn volatile_failure_leaves_no_mark() {
     }
 }
 
+/// The mount could not be attached: the mark goes, whatever else is in the workdir stays.
+#[test]
+fn volatile_mark_of_a_mount_never_attached() {
+    let (up, lo, o) = setup();
+    o.set_volatile().unwrap();
+    drop(o);
+    let w = up.lookup(up.root(), b"w", &cx()).unwrap().ino;
+    overlay_server::unmark_volatile(&Layer::new(up.clone(), w), &cx());
+    let work = up.lookup(w, b"work", &cx()).unwrap().ino;
+    assert_eq!(up.lookup(work, b"incompat", &cx()).err(), Some(ENOENT));
+    let o = again(&up, &lo).unwrap();
+    // Without a mark there is nothing to do.
+    overlay_server::unmark_volatile(&Layer::new(up.clone(), w), &cx());
+    assert!(lk(&o, o.root(), "f").is_ok());
+}
+
 /// Only "no such xattr" and "no xattrs here" say that a file is complete.
 #[test]
 fn metacopy_xattr_errors_are_reported() {

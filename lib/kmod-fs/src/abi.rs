@@ -510,7 +510,8 @@ pub struct KLayer {
     pub run_as: Option<extern "C" fn(usize, extern "C" fn(usize), usize)>,
     /// `RunAs::always`.
     pub run_always: u32,
-    pub _pad: u32,
+    /// `Layer::by_path`; 0 from a kernel that does not know the field.
+    pub by_path: u32,
 }
 
 /// `kapi_ovl_stage_info`: the staged mount a module's `get_tree` builds its overlay from.

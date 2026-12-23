@@ -244,6 +244,7 @@ adapter, and pins the layer ports. For `=m` it then **stages** the resolved laye
   module wraps it in the existing `ModFs` adapter and gets an `Arc<dyn Fs>` back. `fs_id` identifies the underlying object (`sb` = 0 repeats an
   earlier layer's file system), which keeps `Arc::ptr_eq` (samefs, work-on-upper check) true. The layer's page-cache `read` and dentry `notify`
   closures cross as `extern "C"` callbacks plus a `release(ctx)`.
+  `by_path` (the former padding, 0 before) says that an open file of the layer is read by its handle (`Layer::read_open`).
   `run_as(ctx, f, arg)` and `run_always` are appended to `KLayer`: the kernel runs `f(arg)` with the mounter's credential
   (`fscore::stack::RunAs`). An older module does not see them and leaves only its calls without a `Cx` with the caller's credential.
 * `kapi_serve_pc_inval(sb, ino, off, len)`: the overlay's own page-cache invalidation (`OvlFs::set_inval_sb`, armed in `bind_kernel_serve`).

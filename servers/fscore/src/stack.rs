@@ -7,7 +7,7 @@ use spin::Mutex;
 
 use crate::errno::*;
 use crate::traits::Fs;
-use crate::types::Ino;
+use crate::types::{Cx, Fh, Ino};
 
 /// Page-cache-aware read of a layer inode: `(ino, off, dst, len)` -> bytes read. A layer whose type reads through the
 /// kernel's generic page cache (`FsFeatures::PCREAD`) has no `read_user`; the glue supplies this instead.
@@ -49,13 +49,19 @@ pub struct Layer {
     pub real: Option<RealFn>,
     /// None: the file system does not need it (`VfsFs` runs everything as the mounter itself).
     pub run_as: Option<RunAs>,
+    /// The file system finds its files by path and reads an open one by its handle (`VfsFs`): see `read_open`.
+    pub by_path: bool,
 }
 
 impl Layer {
-    pub fn new(fs: Arc<dyn Fs>, root: Ino) -> Layer { Layer { fs, root, read: None, port: 0, notify: None, real: None, run_as: None } }
+    pub fn new(fs: Arc<dyn Fs>, root: Ino) -> Layer { Layer { fs, root, read: None, port: 0, notify: None, real: None, run_as: None, by_path: false } }
     /// Read `len` bytes of `ino` at `off` into kernel-or-user memory `dst`.
     pub fn read_at(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         self.reading(|fs| match &self.read { Some(f) => f(ino, off, dst, len), None => fs.read_user(ino, off, dst, len) })
+    }
+    /// As `read_at` for a file the caller has open as `fh`: a path-based layer reads the open file, not what has its name by now.
+    pub fn read_open(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
+        if self.by_path { self.reading(|fs| fs.read_file(ino, fh, off, dst, len, cx)) } else { self.read_at(ino, off, dst, len) }
     }
     /// A call without a `Cx` that reads, closes or syncs, as the mounter.
     #[inline]

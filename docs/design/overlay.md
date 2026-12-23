@@ -140,7 +140,7 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   chmod, chown (chmod again for setid bits), utimes, and one `rename` into the upper dir. A crash leaves only `#<seq>` scrap in the workdir; it is
   removed (recursively) at the next mount. The lower file is open during the copy, and its generation must be that of the lookup: a lower layer
   changed directly (unsupported, as on Linux) gives ESTALE, never the data of another file. This goes for both files of a metadata-only copy (`metacopy=on`, below). FAT has no generations and cannot tell, nor can a
-  path-based layer (`VfsFs`), which knows its files by name. Triggers: write open (not O_TRUNC data), truncate, chmod/chown/utimes,
+  path-based layer (`VfsFs`), which knows its files by name; its copy reads the file it opened, whatever has the name by then. Triggers: write open (not O_TRUNC data), truncate, chmod/chown/utimes,
   set/removexattr, link source, rename source, parents of every create/unlink.
 * Whiteouts are chr 0:0 nodes built in the workdir and renamed over the upper entry (atomic). `mkdir` over a whiteout
   or over a name present in a lower layer, and a directory renamed over a lower name, get `overlay.opaque=y`
@@ -167,7 +167,8 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   `nodev` and implies `userxattr`; device nodes of a lower layer are not copied up (EPERM), and a copy-up that cannot keep the
   owner fails instead of giving the file to the mounter.
 * `volatile`: `fsync`, `O_SYNC` and `syncfs` on the overlay do nothing. `work/incompat/volatile/dirty` is created and any later
-  mount with that workdir is EINVAL until the directory is removed. The mark is the last step of the mount that can fail.
+  mount with that workdir is EINVAL until the directory is removed. The mark is the last step of building the
+  mount, and is taken away again when the finished mount cannot be attached (Linux leaves it).
 * `metacopy=on` (implies `redirect_dir=on`): chmod, chown, utimes and xattr changes copy only the metadata up. The upper file has
   the full size, no data and an empty `trusted.overlay.metacopy`; `Stack::data` (one lock with the layer list) names the layer that has the data and reads, maps
   and execs go there. A write open, a truncate to a non-zero size, a rename or a link copies the data first, syncs it, and

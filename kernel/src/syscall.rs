@@ -11683,7 +11683,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                         _ => None,
                     }
                 });
-                let layer = fscore::stack::Layer { fs: ad.clone() as alloc::sync::Arc<dyn fscore::Fs>, root: ino, read: None, port, notify: None, real: Some(real), run_as: None };
+                let layer = fscore::stack::Layer { fs: ad.clone() as alloc::sync::Arc<dyn fscore::Fs>, root: ino, read: None, port, notify: None, real: Some(real), run_as: None, by_path: true };
                 return Ok((layer, cur, mnt));
             }
         };
@@ -11729,7 +11729,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
             Some(alloc::sync::Arc::new(move |i, _fh| sv4.sb_id().map(|s| fscore::stack::RealTarget::Ino { port, sb: fscore::SbId(s), ino: i.0 })))
         };
         let run_as = Some(fscore::stack::RunAs { run: run.clone(), always: fscore::fast::remote(port) });
-        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real, run_as }, bp, mnt));
+        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real, run_as, by_path: false }, bp, mnt));
     }
 }
 
@@ -11756,7 +11756,7 @@ impl overlay_server::Waits for OvlWaits {
 /// mount -t overlay in the initial mount namespace.
 pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
     match ovl_mount_at(c.data, c.flags, c.target_str, false) {
-        Ok(mp) => { vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0); 0 }
+        Ok((mp, _)) => { vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0); 0 }
         Err(e) => e,
     }
 }
@@ -11768,8 +11768,12 @@ fn mount_overlay_ns(mns: sched::ns::NsId, tns: &[u8], source_m: MStr, flags: usi
     let device: &[u8] = if device.is_empty() { b"overlay" } else { &device };
     fn destroy(root: &[u8]) { if let Ok(r) = core::str::from_utf8(root) { let _ = umount_overlay(r, 2); } } // MNT_DETACH
     let (sb, root) = vfs::mnt::sb_create("overlay", Some(destroy));
-    let r = match core::str::from_utf8(&root) { Ok(r) => ovl_mount_at(data_m, flags, r, true).map(|_| ()), Err(_) => Err(-22) };
-    let r = r.and_then(|_| vfs::mnt::add_mount(mns, tns, &root, sb, "overlay", device, mflags).map_err(|e| e as isize));
+    let r = match core::str::from_utf8(&root) { Ok(r) => ovl_mount_at(data_m, flags, r, true), Err(_) => Err(-22) };
+    let r = r.and_then(|(_, marked)| vfs::mnt::add_mount(mns, tns, &root, sb, "overlay", device, mflags).map_err(|e| {
+        // The mounter's credential is still registered here: the overlay goes with its superblock, below.
+        if let Some((work, cx)) = marked { overlay_server::unmark_volatile(&work, &cx); }
+        e as isize
+    }));
     // Without a mount node the superblock has no reference: putting it takes the overlay down again.
     match r { Ok(_) => 0, Err(e) => { vfs::mnt::sb_put(sb); e } }
 }
@@ -11785,7 +11789,8 @@ fn ovl_sb_busy(sb: vfs::mnt::SbId) -> bool {
 /// Build and serve an overlay at backing path `target`. With `upperdir`/`workdir` it is writable (copy-up, whiteouts,
 /// dirops); layers may be on any mounted file system. Without an upper layer, or with `ro`, it is read-only.
 /// `hidden`: `target` is a hidden superblock root (a mount namespace's overlay).
-fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Result<&'static str, isize> {
+/// Returns its mount point and, when it marked the workdir (`volatile`), what `overlay_server::unmark_volatile` takes.
+fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Result<(&'static str, Option<(fscore::stack::Layer, fscore::Cx)>), isize> {
     // Linux takes one page of options; containers/storage's four absolute paths are already past 256 bytes.
     let data = if data_m.is_null() { Vec::new() } else { data_m.copy(4096)? };
     let Ok(ds) = core::str::from_utf8(&data) else { return Err(-22) };
@@ -11804,7 +11809,7 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
     // Superblocks of a namespace's tmpfs that hold a layer: they live as long as the overlay does.
     let sbs: core::cell::RefCell<Vec<vfs::mnt::SbId>> = core::cell::RefCell::new(Vec::new());
     let hold = |bp: &[u8]| if hidden { if let Some(sb) = vfs::mnt::sb_get_of_path(bp) { sbs.borrow_mut().push(sb); } };
-    let fail = |e: isize| -> Result<&'static str, isize> {
+    let fail = |e: isize| -> Result<(&'static str, Option<(fscore::stack::Layer, fscore::Cx)>), isize> {
         vfs::ovl::unregister(mid);
         for sb in sbs.take() { vfs::mnt::sb_put(sb); }
         Err(e)
@@ -11839,6 +11844,7 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
     let want_ro = flags & 1 != 0;
     let ro = !has_upper || want_ro;
     let volatile_ = o.volatile_ && !ro;
+    let marked = if volatile_ { work.clone().map(|w| (w, cx)) } else { None };
     #[cfg(feature = "drv-overlay-fs")]
     let (ty, built) = {
         let built = match work {
@@ -11893,7 +11899,7 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
             for p in &ports { fscore::stack::pin_port(*p); }
             let m = OvlMnt { mp, port, layers: ports, mid, sbs: sbs.take(), volatile_ };
             OVL_MOUNTS.lock().push(m);
-            Ok(mp)
+            Ok((mp, marked))
         }
         Err(e) => fail(e as isize),
     }
@@ -11945,6 +11951,7 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
     } else { (&kmod_fs::shim::OPS as *const kmod_fs::abi::KFsOps, 0) };
     let root = l.root.0;
     let port = l.port;
+    let by_path = l.by_path as u32;
     let (has_ra, always) = l.run_as.as_ref().map_or((false, 0), |r| (true, r.always as u32));
     let l_real = l.real.is_some();
     let ctx = Box::into_raw(Box::new(l)) as usize;
@@ -11981,7 +11988,7 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
     let real = l_real.then_some(rl as extern "C" fn(usize, u64, u64, *mut kmod_fs::abi::KRealTarget) -> i32);
     let full = kmod_fs::abi::KLayer { size: core::mem::size_of::<kmod_fs::abi::KLayer>() as u32, port, ops, sb, fs_id, root, ctx,
         read: Some(rd), notify: Some(nt), release: Some(rel), real,
-        run_as: has_ra.then_some(ra as extern "C" fn(usize, extern "C" fn(usize), usize)), run_always: always, _pad: 0 };
+        run_as: has_ra.then_some(ra as extern "C" fn(usize, extern "C" fn(usize), usize)), run_always: always, by_path };
     // Size handshake: the kernel never writes more than the module's declared size (`size` 0 = the v4 length, up to `real`).
     let v4 = core::mem::offset_of!(kmod_fs::abi::KLayer, real);
     let n = match out.size as usize { 0 => v4, s => s.min(core::mem::size_of::<kmod_fs::abi::KLayer>()) };

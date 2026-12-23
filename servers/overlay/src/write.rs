@@ -48,6 +48,24 @@ fn ns_split(full: &[u8]) -> Option<(XattrNs, &[u8])> {
 struct Opened<'a> { l: &'a fscore::stack::Layer, li: usize, ino: Ino, fh: Fh }
 impl Drop for Opened<'_> { fn drop(&mut self) { self.l.reading(|fs| fs.release(self.ino, self.fh)); } }
 
+/// Take the mark of a `volatile` mount away again (`OvlFs::set_volatile`): the mount was made but could not be attached, so
+/// nobody has used it. `work` is its workdir layer, `cx` its mounter. (Linux leaves the mark.)
+pub fn unmark_volatile(work: &fscore::stack::Layer, cx: &Cx) {
+    let fs = &work.fs;
+    let mut path: Vec<(Ino, &[u8])> = Vec::new();
+    let mut d = work.root;
+    for name in [&b"work"[..], b"incompat", b"volatile", b"dirty"] {
+        let Ok(e) = fs.lookup(d, name, cx) else { break };
+        path.push((d, name));
+        d = e.ino;
+    }
+    // `work` itself stays.
+    for &(d, name) in path.iter().skip(1).rev() {
+        if fs.unlink(d, name, name != b"dirty", cx).is_err() { return; }
+        if let Some(n) = &work.notify { n(d.0, Some(name)); n(d.0, None); }
+    }
+}
+
 /// See `OvlFs::changing`.
 struct Changing<'a>(&'a Node);
 impl Drop for Changing<'_> { fn drop(&mut self) { self.0.changes.fetch_add(1, Ordering::SeqCst); } }
@@ -202,7 +220,7 @@ impl OvlFs {
             while off < size {
                 if self.waits.killed() { return Err(EINTR); }
                 let want = ((size - off) as usize).min(CHUNK);
-                let n = l.read_at(src, off, buf.as_mut_ptr(), want)?;
+                let n = l.read_open(src, held.fh, off, buf.as_mut_ptr(), want, &self.cx)?;
                 if n == 0 { break; }
                 // Holes stay holes: all-zero chunks are skipped (the size is set at the end).
                 if buf[..n].iter().any(|&b| b != 0) {

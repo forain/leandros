@@ -80,12 +80,12 @@ fn import(token: u64, idx: u32, seen: &mut Vec<(usize, Arc<dyn Fs>)>) -> R<Layer
     };
     // Likewise `run_as`. The closure crosses as a thin pointer to its fat one; the kernel calls it before `ra` returns.
     extern "C" fn tramp(p: usize) { let f = unsafe { &mut *(p as *mut &mut dyn FnMut()) }; f() }
-    let has_run = k.size as usize >= core::mem::offset_of!(KLayer, run_always) + core::mem::size_of::<u32>();
+    let has_run = k.size as usize >= core::mem::offset_of!(KLayer, by_path) + core::mem::size_of::<u32>();
     let run_as = match k.run_as {
         Some(ra) if has_run => Some(RunAs { run: Arc::new(move |mut f: &mut dyn FnMut()| ra(c4.0, tramp, &mut f as *mut &mut dyn FnMut() as usize)), always: k.run_always != 0 }),
         _ => None,
     };
-    Ok(Layer { fs, root: Ino(k.root), read: Some(read), port: k.port, notify: Some(notify), real, run_as })
+    Ok(Layer { fs, root: Ino(k.root), read: Some(read), port: k.port, notify: Some(notify), real, run_as, by_path: has_run && k.by_path != 0 })
 }
 
 impl FsType for OvlType {
