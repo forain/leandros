@@ -2509,20 +2509,17 @@ fn xfer_export(pid: u32, fd: usize) -> Option<XferFd> {
         // Ordinary VFS descriptor (memfd, pipe, file).
         return vfs::export_fd(pid, fd).map(XferFd::Vfs);
     };
-    let mut entry = {
-        let tbls = SOCK_TABLES.read();
-        let tbl = tbls.iter().find(|t| t.in_use && t.pid == tk(pid))?;
-        if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return None; }
-        let e = tbl.socks[slot].clone();
-        // An inet socket: the in-flight copy is one more holder of its
-        // description, which is the socket's refcount (see "Shared inet
-        // sockets"), so the reference is taken in the same SOCK_TABLES hold
-        // the entry was read in — a concurrent last close cannot release the
-        // handles in between. One with no description cannot be shared.
-        if !inet_shareable(&e) { return None; }
-        if inet_family(&e) { vfs::ofd::get(e.ofd); }
-        e
-    };
+    // Every reference is taken in the SOCK_TABLES hold the entry was read in: a
+    // concurrent close could be the last one, and a reference taken after that
+    // lands on whatever took the connection's or the address's slot.
+    let tbls = SOCK_TABLES.read();
+    let tbl = tbls.iter().find(|t| t.in_use && t.pid == tk(pid))?;
+    if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return None; }
+    let mut entry = tbl.socks[slot].clone();
+    // An inet socket: the in-flight copy is one more holder of its
+    // description, which is the socket's refcount (see "Shared inet
+    // sockets"). One with no description cannot be shared.
+    if !inet_shareable(&entry) { return None; }
     match entry.state {
         // The case this exists for: handing a peer a listening socket.
         SockState::UnixListening { bound_idx } => bound_ref_inc(bound_idx),
@@ -2554,12 +2551,13 @@ fn xfer_export(pid: u32, fd: usize) -> Option<XferFd> {
             drop(conns);
             entry.state = SockState::UnixConnected { conn_idx, is_a: true };
         }
-        // Referenced above.
+        // Its description is all there is.
         ref s if is_inet_state(s) => {}
         _ => return None,
     }
     // The in-flight copy names the same description.
-    if !inet_family(&entry) { vfs::ofd::get(entry.ofd); }
+    vfs::ofd::get(entry.ofd);
+    drop(tbls);
     let x = XferFd::Sock(entry);
     inflight_adj(&x, true);
     Some(x)
@@ -9954,28 +9952,9 @@ fn handle_dup(key: u32, sockfd: usize, cloexec: bool, hidden: bool) -> Message {
     // cosmic-panel died with exit 1 the moment any `X-HostWaylandDisplay=true`
     // applet (CosmicAppletTiling, CosmicAppletMinimize) was configured.
     else if let SockState::UnixListening { bound_idx } = entry.state {
-        // BOUND_PATHS is a leaf lock and SOCK_TABLES is held here, so the
-        // increment cannot be done inline; take it after dropping the table.
-        // `new_slot` was chosen under the lock just dropped, so it is re-picked
-        // below rather than trusted across the gap.
-        drop(tbls);
+        // Under SOCK_TABLES, as in fork (BOUND_PATHS is a leaf): once it is
+        // free, a sibling's close may drop the last reference.
         bound_ref_inc(bound_idx);
-        let mut tbls = SOCK_TABLES.lock();
-        let placed = match find_tbl_key(key, &mut *tbls) {
-            Some(t) => match t.alloc() {
-                Some(s) => { let mut e = entry.clone(); e.cloexec = cloexec; t.socks[s] = e; t.set_hidden(s, hidden); Some(s) }
-                None => None,
-            },
-            None => None,
-        };
-        drop(tbls);
-        if placed.is_some() { vfs::ofd::get(entry.ofd); }
-        return match placed {
-            Some(s) => val_reply((s + SOCK_FD_BASE) as u64),
-            // Nothing was installed, so hand the reference straight back
-            // rather than leaking the address for the life of the system.
-            None => { free_bound_idx(bound_idx); err_reply(-24) } // EMFILE
-        };
     }
     // An inet socket: the dup is one more holder of the description, which is
     // the socket's refcount (see "Shared inet sockets"); `vfs::ofd::get` below

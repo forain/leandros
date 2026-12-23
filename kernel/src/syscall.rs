@@ -5271,19 +5271,20 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
 /// fdatasync is still treated like fsync: the checkpoint is all-or-nothing,
 /// so collapsing them is conservative, never wrong.
 fn sys_fsync(fd: usize, kind: u64) -> isize {
-    let pid = current_pid();
-    let msg = make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]);
-    let mut r = vfs_reply_val(&vfs::handle(&msg, pid));
-    // An overlay holds no data of its own: syncfs goes to the mounts of its layers (Linux `ovl_sync_fs`).
-    if kind == vfs::FSYNC_KIND_SYNCFS && r == 0 {
-        if let Some(vfs::VnodeKind::MountedFile { port, .. }) = vfs::vfs_get_node_kind(pid, fd) {
-            let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.1 == port).map_or(Vec::new(), |m| m.2.clone());
-            ports.sort_unstable();
-            ports.dedup();
-            for p in ports { let e = vfs::sync_port(p) as isize; if e < 0 && r == 0 { r = e; } }
+    on_file(fd, |pid, file| {
+        let msg = make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]);
+        let mut r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
+        // An overlay holds no data of its own: syncfs goes to the mounts of its layers (Linux `ovl_sync_fs`).
+        if kind == vfs::FSYNC_KIND_SYNCFS && r == 0 {
+            if let Some((port, _)) = file.mounted() {
+                let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.1 == port).map_or(Vec::new(), |m| m.2.clone());
+                ports.sort_unstable();
+                ports.dedup();
+                for p in ports { let e = vfs::sync_port(p) as isize; if e < 0 && r == 0 { r = e; } }
+            }
         }
-    }
-    r
+        r
+    })
 }
 
 /// sync_file_range(2). With a WAIT flag the caller is told that the range was written, so the whole file is (as
@@ -5313,10 +5314,13 @@ pub(crate) fn sync_all() {
 
 /// sys_ftruncate(fd, length) — set tmpfs file size.
 fn sys_ftruncate(fd: usize, length: usize) -> isize {
-    let pid = current_pid();
+    on_file(fd, |pid, file| ftruncate_on(pid, fd, file, length))
+}
+
+fn ftruncate_on(pid: u32, fd: usize, file: &vfs::FileRef, length: usize) -> isize {
     // RLIMIT_FSIZE: growing a file past it is SIGXFSZ + EFBIG (Linux
     // inode_newsize_ok). Only regular files have a size to limit.
-    if (length as isize) >= 0 && fd_is_regular_file(pid, fd) {
+    if (length as isize) >= 0 && file.regular_flags().is_some() {
         let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
         if lim != sched::task::RLIM_INFINITY && length as u64 > lim {
             let _ = sched::fsize_check(pid, lim, u64::MAX, 0);
@@ -5329,13 +5333,10 @@ fn sys_ftruncate(fd: usize, length: usize) -> isize {
     // kept the frame the page cache had just dropped (a private copy that
     // no longer was the file). Growing leaves nothing to drop: pages past
     // the old end were never resident.
-    let mapped = match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::MountedFile { port, file_id }) =>
-            fscore::fast::ino_of(port, file_id as u64).and_then(|(sb, ino)| mmap_cap_get(sb, ino)),
-        _ => None,
-    };
+    let mapped = file.mounted().and_then(|(port, id)| fscore::fast::ino_of(port, id as u64))
+        .and_then(|(sb, ino)| mmap_cap_get(sb, ino));
     let msg = make_vfs_msg(vfs::VFS_FTRUNCATE, &[fd as u64, length as u64]);
-    let r = vfs_reply_val(&vfs::handle(&msg, pid));
+    let r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
     if let Some(cap) = mapped {
         if r == 0 {
             let from = (length as u64).saturating_add(4095) & !4095;
@@ -5346,23 +5347,19 @@ fn sys_ftruncate(fd: usize, length: usize) -> isize {
     r
 }
 
-/// Is `fd` a regular file (f2fs or tmpfs)? Size limits apply to nothing else.
-fn fd_is_regular_file(pid: u32, fd: usize) -> bool {
-    if fd >= net_server::SOCK_FD_BASE { return false; }
-    matches!(vfs::vfs_get_node_kind(pid, fd),
-             Some(vfs::VnodeKind::MountedFile { .. }) | Some(vfs::VnodeKind::TmpFile { .. }))
-}
-
 /// fallocate(fd, mode, offset, len) — see vfs::handle_fallocate for the
 /// supported modes. This used to answer 0 without doing anything, so
 /// posix_fallocate reported success and left the file at its old size.
 fn sys_fallocate(fd: usize, mode: usize, offset: usize, len: usize) -> isize {
     // Sockets and epoll instances live outside the VFS fd table.
     if fd >= net_server::SOCK_FD_BASE { return -29; } // ESPIPE
-    let pid = current_pid();
+    on_file(fd, |pid, file| fallocate_on(pid, fd, file, mode, offset, len))
+}
+
+fn fallocate_on(pid: u32, fd: usize, file: &vfs::FileRef, mode: usize, offset: usize, len: usize) -> isize {
     // RLIMIT_FSIZE, as for ftruncate (Linux checks offset + len whatever
     // the mode).
-    if (offset as isize) >= 0 && (len as isize) > 0 && fd_is_regular_file(pid, fd) {
+    if (offset as isize) >= 0 && (len as isize) > 0 && file.regular_flags().is_some() {
         let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
         if lim != sched::task::RLIM_INFINITY && (offset as u64).saturating_add(len as u64) > lim {
             let _ = sched::fsize_check(pid, lim, u64::MAX, 0);
@@ -5371,14 +5368,10 @@ fn sys_fallocate(fd: usize, mode: usize, offset: usize, len: usize) -> isize {
     }
     // A punched range of a mapped file drops out of every mapping (next touch re-faults a zero page).
     let punch_cap = if mode & 2 != 0 {
-        match vfs::vfs_get_node_kind(pid, fd) {
-            Some(vfs::VnodeKind::MountedFile { port, file_id }) =>
-                fscore::fast::ino_of(port, file_id as u64).and_then(|(sb, ino)| mmap_cap_get(sb, ino)),
-            _ => None,
-        }
+        file.mounted().and_then(|(port, id)| fscore::fast::ino_of(port, id as u64)).and_then(|(sb, ino)| mmap_cap_get(sb, ino))
     } else { None };
     let msg = make_vfs_msg(vfs::VFS_FALLOCATE, &[fd as u64, mode as u64, offset as u64, len as u64]);
-    let r = vfs_reply_val(&vfs::handle(&msg, pid));
+    let r = vfs_reply_val(&vfs::handle_held(&msg, pid, file));
     if let Some(cap) = punch_cap {
         if r == 0 {
             let from = (offset as u64).saturating_add(4095) & !4095;
@@ -8733,6 +8726,18 @@ fn sigpipe_if(fd: usize, r: isize, flags: usize) -> isize {
 /// Kernel-internal answer of one attempt of a read or write that moved nothing and whose descriptor number was given to
 /// something else while it waited (`vfs::fd_moved`): begin again. Never returned to user space.
 const FD_MOVED: isize = -1012;
+
+/// A call on the file `fd` names now: `f` works on that file to its end, also when another thread closes the number
+/// meanwhile and it (or the file's place in a server's table) goes to something else.
+fn on_file(fd: usize, f: impl Fn(u32, &vfs::FileRef) -> isize) -> isize {
+    let pid = current_pid();
+    loop {
+        let file = vfs::fd_ref(pid, fd);
+        if file.is_none() { return -9; }
+        let r = f(pid, &file);
+        if r != -9 || !vfs::fd_moved(pid, fd, &file) { return r; }
+    }
+}
 
 /// `held`: the caller (writev) holds the position and append locks; the open file, and `PosGuard::append_arg`.
 fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::FileRef, u64)>) -> isize {
@@ -13429,9 +13434,8 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
 }
 
 fn sys_fchmod(fd: usize, mode: usize) -> isize {
-    let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_FCHMOD, &[fd as u64, mode as u64]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    on_file(fd, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file)))
 }
 
 /// fchmodat2(dirfd, path, mode, flags): fchmodat with the flags argument the
@@ -13541,6 +13545,7 @@ fn sys_setxattr(
         vfs::VFS_SETXATTR
     };
     let msg = make_vfs_msg(tag, &[arg0, kname.as_ptr() as u64, kval.as_ptr() as u64, size as u64, flags as u64]);
+    if is_fd { return on_file(target, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file))); }
     vfs_reply_val(&vfs::handle(&msg, pid))
 }
 
@@ -13634,6 +13639,7 @@ fn sys_removexattr(target: usize, name: usize, is_fd: bool, nofollow: bool) -> i
         vfs::VFS_REMOVEXATTR
     };
     let msg = make_vfs_msg(tag, &[arg0, kname.as_ptr() as u64]);
+    if is_fd { return on_file(target, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file))); }
     vfs_reply_val(&vfs::handle(&msg, pid))
 }
 
@@ -13644,9 +13650,8 @@ fn sys_fchown(fd: usize, uid: usize, gid: usize) -> isize {
 
 /// fchown with ids already translated by `chown_kids`.
 fn fchown_kids(fd: usize, uid: usize, gid: usize) -> isize {
-    let pid = current_pid();
     let msg = make_vfs_msg(vfs::VFS_FCHOWN, &[fd as u64, uid as u64, gid as u64]);
-    vfs_reply_val(&vfs::handle(&msg, pid))
+    on_file(fd, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file)))
 }
 
 /// chown family ids are taken in the caller's namespace view; an id with no
@@ -13745,6 +13750,7 @@ fn utimens_send(tag: u64, target: u64, at: (i64, i64, bool), mt: (i64, i64, bool
     if at.2 || mt.2 { flags |= vfs::UTIMENS_EXPLICIT; }
     let pid = current_pid();
     let msg = make_vfs_msg(tag, &[target, at.0 as u64, at.1 as u64, mt.0 as u64, mt.1 as u64, flags]);
+    if tag == vfs::VFS_FUTIMENS { return on_file(target as usize, |pid, file| vfs_reply_val(&vfs::handle_held(&msg, pid, file))); }
     vfs_reply_val(&vfs::handle(&msg, pid))
 }
 
@@ -15813,9 +15819,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
 
     // File-range ioctls (lane fsrange): chattr flags, FIEMAP and the reflink family on a regular file.
     if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
-        if let Some(vfs::VnodeKind::MountedFile { .. } | vfs::VnodeKind::TmpFile { .. }) = vfs::vfs_get_node_kind(pid, fd) {
+        let file = vfs::fd_ref(pid, fd);
+        if file.regular_flags().is_some() {
             let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
-            return vfs_reply_val(&vfs::handle(&msg, pid));
+            return vfs_reply_val(&vfs::handle_held(&msg, pid, &file));
         }
     }
 
@@ -15845,8 +15852,10 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     if !is_evdev && !is_drm && fd < net_server::SOCK_FD_BASE && cmd != 0x541B && cmd != 0x5450 && cmd != 0x5451 {
         if let Some(vfs::VnodeKind::MountedFile { port, .. }) = vfs::vfs_get_node_kind(pid, fd) {
             if vfs::fuse_port(port) {
+                let file = vfs::fd_ref(pid, fd);
+                if file.mounted().map_or(true, |(p, _)| !vfs::fuse_port(p)) { return -9; } // closed since
                 let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);
-                return vfs_reply_val(&vfs::handle(&msg, pid));
+                return vfs_reply_val(&vfs::handle_held(&msg, pid, &file));
             }
         }
     }
