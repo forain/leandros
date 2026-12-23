@@ -59,20 +59,20 @@ pub(crate) enum Snap {
     /// Text or directory of /proc; `System`: `PSYS_ORIGIN` has its path.
     Proc,
     System,
-    /// Text of a cgroup file.
-    Cgroup,
+    /// Text of a file of this cgroup.
+    Cgroup(sched::cgroup::CgKey),
     /// A file of /proc or of a cgroup opened for writing: what a write sets.
     Set(SnapSet),
 }
-/// With the thread, slot or file it is about.
+/// With the thread or file it is about. (The files of /proc/sys and comm are nodes of the synth tree, not snapshots.)
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SnapSet {
-    Comm(u32), Oom(u32),
+    /// Its number and start time (`sched::task_start_ns`).
+    Oom(u32, u64),
     /// uid_map, gid_map, setgroups.
     NsMap(usize),
-    Cgroup(sched::cgroup::CgId, crate::cgroupfs::F),
-    NetCtl(usize), NsLimit(usize), Inotify(usize),
-    Hvs, Duid, DrmHold, Timer, AsFree, DropCaches, CallTrace,
+    Cgroup(sched::cgroup::CgKey, crate::cgroupfs::F),
+    Hvs, DrmHold, Timer, AsFree, CallTrace,
 }
 
 type XattrArena = [u8; xattr::TMP_XATTR_ARENA];

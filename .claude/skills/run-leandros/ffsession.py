@@ -477,6 +477,8 @@ PANELTRACE = "--paneltrace" in A or os.environ.get("FFS_PANELTRACE") == "1"
 # surfaces?  A /bin/cosmic-panel wrapper logs its start (uptime + realtime),
 # runs the panel with WAYLAND_DEBUG=1 and samples the panel's threads in
 # /proc/sysstat ('w' lines: state, syscall, time in it) every 0.2 s for 30 s.
+# /proc/sysstat is root's, so a root watcher (PANEL_WATCH, started before login) starts
+# the sampler for each start the wrapper logs; its output is /run/lrf-panel/<uid>.log, a directory of root's (0700).
 PANEL_SAMP = r"""P=$1; S=$2; i=0
 # Also sample the bus daemons' threads (lane panelprof): the panel's first
 # step is a blocking session-bus connect, so a stall shows up in busd too.
@@ -486,10 +488,14 @@ while [ $i -lt 120 ]; do read u x </proc/uptime; echo "@ $u" >>$S
 if [ $((i%8)) = 0 ]; then grep -E "^(w [0-9]+|t [0-9]+|s) ($B) " /proc/sysstat; else grep -E "^w [0-9]+ ($B) " /proc/sysstat; fi | cut -c1-110 >>$S; i=$((i+1)); sleep 0.15; done
 echo END >>$S; grep -E "^([st] [0-9]+|s) $P " /proc/sysstat >>$S
 """
+PANEL_WATCH = r"""SEEN=" "
+while :; do for f in /tmp/plsamp-*.log; do [ -f "$f" ] || continue; U=${f#/tmp/plsamp-}; U=${U%.log}
+for p in $(sed -n 's/^start .* pid=\([0-9][0-9]*\)$/\1/p' "$f"); do case "$SEEN" in *" $p "*) ;; *) SEEN="$SEEN$p "
+/bin/sh /usr/libexec/lrf/plsamp.sh $p "/run/lrf-panel/$U.log" </dev/null >/dev/null 2>&1 & ;; esac; done; done; sleep 0.1; done
+"""
 PANEL_WRAP = r"""#!/bin/sh
 U=$(id -u); S=/tmp/plsamp-$U.log
 read u x </proc/uptime; echo "start up=$u x rt=$(date +%s%N) pid=$$" >>$S
-/bin/sh /usr/libexec/lrf/plsamp.sh $$ $S </dev/null >/dev/null 2>>$S &
 export WAYLAND_DEBUG=1
 [ -n "$PANEL_RUST_LOG" ] && export RUST_LOG="$PANEL_RUST_LOG"
 [ -r /usr/libexec/lrf/panel-rust-log ] && export RUST_LOG="$(cat /usr/libexec/lrf/panel-rust-log)"
@@ -511,6 +517,9 @@ def install_panel_wrap():
     open(f"{OUT}/plsamp.sh", "w").write(PANEL_SAMP)
     put_file(f"{OUT}/plsamp.sh", "/usr/libexec/lrf/plsamp.sh")
     sh("chmod 755 /bin/cosmic-panel")
+    open(f"{OUT}/plwatch.sh", "w").write(PANEL_WATCH)
+    put_file(f"{OUT}/plwatch.sh", "/usr/libexec/lrf/plwatch.sh")
+    sh("rm -f /tmp/plsamp-*.log; rm -rf /run/lrf-panel; mkdir -m 700 /run/lrf-panel && (/bin/sh /usr/libexec/lrf/plwatch.sh </dev/null >/dev/null 2>&1 &)")
     # FFS_PANEL_RUST_LOG=<filter>: the panel's own tracing (e.g. zbus=trace)
     # timestamps each startup step; the session env does not reach the panel.
     rl = PANEL_RUST_LOG
@@ -520,7 +529,7 @@ def install_panel_wrap():
 def panel_diag():
     """Save the panel's start, layer-surface and first-commit times (uptime s)."""
     L = "/tmp/cosmic-panel-1000.log"
-    c = ("cat /tmp/plsamp-1000.log; echo ===UP; cat /proc/uptime; echo ===WL; "
+    c = ("cat /tmp/plsamp-1000.log /run/lrf-panel/1000.log; echo ===UP; cat /proc/uptime; echo ===WL; "
          f"grep -m2 -n 'get_registry' {L} | cut -c1-160; grep -m4 -n 'get_layer_surface' {L} | cut -c1-160; "
          f"grep -m4 -n 'zwlr_layer_surface_v1[#@][0-9]+[.]configure' {L} | cut -c1-160; "
          f"grep -m6 -n -e '-> wl_surface[#@][0-9]+[.]attach' {L} | cut -c1-160; "

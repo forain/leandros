@@ -119,6 +119,7 @@ fn put(mut id: NsId) {
                 }
             }
         }
+        MNT_GEN[id as usize].fetch_add(1, AcqRel);
         // A cgroup namespace unpins its root cgroup (its owner userns, held as
         // PARENT, is released by the loop below).
         if CGNS_FLAG[id as usize].swap(0, AcqRel) != 0 {
@@ -338,7 +339,12 @@ pub fn owner_user(id: NsId) -> NsId { if id == 0 { 0 } else { OWNER_USER[id as u
 /// Create a mount namespace id owned by user namespace `owner_user`.
 pub fn new_mntns(owner_user: NsId) -> Result<NsRef, isize> {
     if !quota_owner_ok(owner_user, 2) || !charge(2) { return Err(-28); }
-    for id in 1..NS_MAX {
+    // Ids go round: one that became free is used again as late as possible, so that a lookup that still has it finds no other
+    // namespace in its place.
+    static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let start = NEXT.fetch_add(1, Relaxed);
+    for i in 0..NS_MAX - 1 {
+        let id = 1 + start.wrapping_add(i) % (NS_MAX - 1);
         if REFS[id].compare_exchange(0, 1, AcqRel, Relaxed).is_ok() {
             SLOT_KIND[id].store(2, Release);
             PARENT[id].store(0, Release);
@@ -373,8 +379,8 @@ pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
     }
 }
 
-/// Reuse generation of each mount namespace slot: bumped by `reap` before the tree is freed, so a token that names (slot, generation)
-/// can tell its namespace is gone even after the slot was handed to another namespace.
+/// Reuse generation of each namespace slot: bumped when the namespace ends (a mount namespace: by `reap` before the tree is freed),
+/// so a token that names (slot, generation) can tell its namespace is gone even after the slot was handed to another namespace.
 static MNT_GEN: [AtomicU32; NS_MAX] = [ZERO32; NS_MAX];
 pub fn mntns_gen(ns: NsId) -> u32 { MNT_GEN[ns as usize].load(Acquire) }
 
@@ -408,6 +414,9 @@ pub fn reap(mut free: impl FnMut(NsId)) {
 
 /// True when a dead mount namespace awaits `reap`.
 pub fn has_zombies() -> bool { ZOMBIES.iter().any(|z| z.load(Relaxed) != 0) }
+
+/// Has the last reference to namespace `id` gone? Its data may stay until `reap`.
+pub fn is_dying(id: NsId) -> bool { REFS.get(id as usize).map_or(true, |r| r.load(Acquire) == DYING) }
 
 /// Number of parked (DYING) mount namespaces.
 pub fn dying_count() -> usize { (1..NS_MAX).filter(|&i| REFS[i].load(Relaxed) == DYING).count() }
@@ -779,14 +788,13 @@ pub struct Cr(NsId, u32, u32, u64); // user namespace, euid, egid, effective cap
 /// Identity of a process frozen at open() time, like Linux `file->f_cred` of a
 /// map file or sysctl, plus the target namespace captured at open (a counted reference,
 /// so the slot cannot be reused under the fd) and the target thread group.
-pub struct Opener { cr: Cr, fsuid: u32, _own: NsRef, net: NsRef, tns: NsRef, tgid: u32 }
+pub struct Opener { cr: Cr, fsuid: u32, _own: NsRef, tns: NsRef, tgid: u32 }
 impl Opener {
     pub fn euid(&self) -> u32 { self.cr.1 }
     pub fn fsuid(&self) -> u32 { self.fsuid }
     /// The process the file is about: for [`opener`], who opened it.
     pub fn target(&self) -> u32 { self.tgid }
     pub fn userns(&self) -> NsId { self.cr.0 }
-    pub fn netns(&self) -> NsId { self.net.id() }
     /// `caps::pid_capable_in` with what the task had then.
     pub fn capable(&self, target: NsId, cap: u32) -> bool { crate::caps::capable_snap(self.cr.0, self.cr.1, self.cr.3, target, cap) }
 }
@@ -798,7 +806,7 @@ pub fn snapshot(pid: u32, target: u32) -> Option<Opener> {
     let rq = crate::RUN_QUEUE.lock();
     let o = rq.find_pid(pid)?;
     let t = rq.find_pid(target)?;
-    Some(Opener { cr: Cr(o.userns.id(), o.euid, o.egid, o.caps[0]), fsuid: o.fsuid, _own: o.userns.clone(), net: o.netns.clone(), tns: t.userns.clone(), tgid: target })
+    Some(Opener { cr: Cr(o.userns.id(), o.euid, o.egid, o.caps[0]), fsuid: o.fsuid, _own: o.userns.clone(), tns: t.userns.clone(), tgid: target })
 }
 
 fn writer_info(pid: u32) -> Option<Cr> {
@@ -1026,6 +1034,17 @@ pub fn hold_checked(kind: u8, id: NsId) -> bool {
         if v == 0 || v & DYING != 0 { return false; }
         if r.compare_exchange(v, v + 1, AcqRel, Relaxed).is_ok() { return true; }
     }
+}
+/// A number that names namespace `id` (which the caller's task is in, or holds) for as long as the system runs: never 0, and
+/// never another namespace's, also when the slot is used again.
+pub fn token(id: NsId) -> u64 { 1 | (id as u64) << 16 | (MNT_GEN[id as usize].load(Acquire) as u64) << 32 }
+/// The namespace of link `kind` that [`token`] named, held; None when it has ended.
+pub fn by_token(kind: u8, tok: u64) -> Option<NsRef> {
+    let id = (tok >> 16) as u16;
+    if tok & 1 == 0 || !hold_checked(kind, id) { return None; }
+    let r = NsRef(id);
+    // Held now, so the generation stands still.
+    if MNT_GEN[id as usize].load(Acquire) == (tok >> 32) as u32 { Some(r) } else { None }
 }
 /// Drop a reference taken by `hold_raw`.
 pub fn put_raw(id: NsId) { drop(NsRef(id)); }
@@ -1442,6 +1461,22 @@ fn if_exists(ns: NsId, name: &[u8]) -> bool {
         if i > 64 { return false; }
     }
 }
+/// `idx`-th link of netns `ns` that has per-interface sysctls of its own (`lo` has static ones), for listing `conf/`.
+pub fn ifctl_link(ns: NsId, idx: usize, out: &mut [u8; 16]) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i <= 64 {
+        let l = if_name(ns, i, out);
+        if l == 0 { break; }
+        if &out[..l] != b"lo" { if n == idx { return l; } n += 1; }
+        i += 1;
+    }
+    0
+}
+/// Does `ifctl_link` list `name` in netns `ns`?
+pub fn ifctl_has(ns: NsId, name: &[u8]) -> bool { name != b"lo" && if_exists(ns, name) }
+/// File names below `/proc/sys/net/<ipv>/conf/<if>/` (`ipv`: "ipv4" or "ipv6").
+pub fn ifctl_fields(ipv: &str) -> impl Iterator<Item = &'static str> + '_ { IF_FIELDS.iter().filter(move |f| f.0 == ipv).map(|f| f.1) }
+
 fn static_field(ns: NsId, scope: &str, ipv: &str, field: &str) -> u32 {
     let mut buf = [0u8; 64]; let mut n = 0;
     for part in [ipv, "/conf/", scope, "/", field] { for &c in part.as_bytes() { buf[n] = c; n += 1; } }

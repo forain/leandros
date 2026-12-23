@@ -58,6 +58,8 @@ static DEPTH: [AtomicU8; CG_MAX] = [Z8; CG_MAX];
 static GEN: [AtomicU32; CG_MAX] = [Z32; CG_MAX];
 /// Threads in the node and all descendants (zombies included until reap).
 static NR_TASKS: [AtomicU32; CG_MAX] = [Z32; CG_MAX];
+/// Calls that work on slot `i` right now (see [`Held`]): it is not given to a new cgroup meanwhile.
+static USERS: [AtomicU32; CG_MAX] = [Z32; CG_MAX];
 /// cgroup.freeze requested on this cgroup itself (hierarchical: see `freeze_effective`).
 static FREEZE_REQ: [AtomicU8; CG_MAX] = [Z8; CG_MAX];
 /// Threads in the node itself.
@@ -114,6 +116,42 @@ pub fn freeze_effective(mut cg: CgId) -> bool {
 pub fn alive(cg: CgId) -> bool {
     cg == 0 || ((cg as usize) < CG_MAX && ALIVE[cg as usize].load(Acquire) == 1)
 }
+
+/// One cgroup for good: its slot is given to others after it is removed, this is not (Linux: the kernfs node id). What an open
+/// file or directory keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CgKey { cg: CgId, gen: u32 }
+
+impl CgKey {
+    /// The cgroup that is in slot `cg` now.
+    pub fn of(cg: CgId) -> CgKey { CgKey { cg, gen: generation(cg) } }
+    pub fn new(cg: CgId, gen: u32) -> CgKey { CgKey { cg, gen } }
+    pub fn gen(self) -> u32 { self.gen }
+    pub fn slot(self) -> CgId { self.cg }
+    /// Not removed yet.
+    pub fn alive(self) -> bool { alive(self.cg) && generation(self.cg) == self.gen }
+    /// To work on it. None: it was removed (ENODEV).
+    pub fn hold(self) -> Option<Held> {
+        // Before the count: a thread reaped in between would keep the slot for ever.
+        crate::ksync::must_finish_begin();
+        USERS[self.cg as usize % CG_MAX].fetch_add(1, SeqCst);
+        let h = Held(self.cg);
+        // `create` marks the slot first and looks at USERS then: either it sees this user or this sees the mark.
+        core::sync::atomic::fence(SeqCst);
+        if self.alive() { Some(h) } else { None }
+    }
+}
+
+/// While it lives its slot belongs to this cgroup, removed or not.
+pub struct Held(CgId);
+impl Held { pub fn id(&self) -> CgId { self.0 } }
+impl Drop for Held {
+    fn drop(&mut self) {
+        USERS[self.0 as usize % CG_MAX].fetch_sub(1, SeqCst);
+        crate::ksync::must_finish_end();
+    }
+}
+
 pub fn generation(cg: CgId) -> u32 { if cg == 0 { 1 } else { GEN[cg as usize % CG_MAX].load(Acquire) } }
 pub fn parent(cg: CgId) -> CgId { PARENT[cg as usize % CG_MAX].load(Acquire) }
 pub fn depth(cg: CgId) -> u8 { DEPTH[cg as usize % CG_MAX].load(Acquire) }
@@ -208,7 +246,9 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32) -> Result<CgId, i
         a = parent(a);
     }
     for i in 1..CG_MAX {
-        if ALIVE[i].compare_exchange(0, 2, AcqRel, Relaxed).is_ok() {
+        if ALIVE[i].compare_exchange(0, 2, SeqCst, Relaxed).is_ok() {
+            core::sync::atomic::fence(SeqCst);
+            if USERS[i].load(SeqCst) != 0 { ALIVE[i].store(0, Release); continue; }
             PARENT[i].store(parent_cg, Release);
             DEPTH[i].store(nd, Release);
             NR_TASKS[i].store(0, Release);

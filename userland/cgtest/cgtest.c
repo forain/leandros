@@ -309,6 +309,30 @@ static int t_cg_mkdir_rmdir(void)
     return 0;
 }
 
+/* What was opened in a cgroup stays with it: removed, it answers ENODEV, also when a new one took its place. */
+static int t_cg_open_files_of_a_removed_one(void)
+{
+    CHECK(mnt() == 0);
+    char b[256];
+    struct stat was, now;
+    CHECK(mkdir(CGR "/cgt_old", 0755) == 0);
+    int w = open(CGR "/cgt_old/cgroup.max.depth", O_RDWR), r = open(CGR "/cgt_old/cgroup.events", O_RDONLY);
+    int d = open(CGR "/cgt_old", O_RDONLY | O_DIRECTORY);
+    CHECK(w >= 0 && r >= 0 && d >= 0);
+    CHECK(write(w, "7", 1) == 1 && fstat(d, &was) == 0);
+    CHECK(rmdir(CGR "/cgt_old") == 0);
+    CHECK(mkdir(CGR "/cgt_new", 0755) == 0);
+    int e1 = write(w, "3", 1) == -1 ? errno : 0, e2 = pread(r, b, sizeof b, 0) == -1 ? errno : 0;
+    int e3 = openat(d, "cgroup.procs", O_RDONLY) == -1 ? errno : 0;
+    int same = fstat(d, &now) == 0 && now.st_ino == was.st_ino, taken = stat(CGR "/cgt_new", &now) == 0 && now.st_ino == was.st_ino;
+    int depth = rd(CGR "/cgt_new/cgroup.max.depth", b, sizeof b) > 0 && !strncmp(b, "max", 3);
+    close(w); close(r); close(d);
+    CHECK(rmdir(CGR "/cgt_new") == 0);
+    CHECK(e1 == ENODEV && e2 == ENODEV && e3 == ENOENT);
+    CHECK(same && !taken && depth);
+    return 0;
+}
+
 static int t_cg_files(void)
 {
     CHECK(mnt() == 0);
@@ -870,6 +894,7 @@ int main(int argc, char **argv)
         { "ns_eperm_nonroot", t_eperm_nonroot }, { "ns_userns_unshare", t_userns_unshare },
         { "membership_churn", t_churn }, { "ns_leak", t_ns_leak },
         { "cg_boot_mounted", t_cg_boot_mounted }, { "cg_magic", t_cg_magic }, { "cg_mkdir_rmdir", t_cg_mkdir_rmdir },
+        { "cg_open_files_of_a_removed_one", t_cg_open_files_of_a_removed_one },
         { "cg_files", t_cg_files }, { "cg_busy_noproc", t_cg_busy_noproc },
         { "cg_migrate", t_cg_migrate }, { "cg_cgns_rel", t_cg_cgns_rel },
         { "cg_delegate", t_cg_delegate }, { "cg_pids_balance", t_cg_pids_balance },

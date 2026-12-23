@@ -7,6 +7,8 @@ use core::ffi::c_void;
 
 const OTHER: u32 = 4242;
 const O_NOFOLLOW: i32 = if cfg!(target_arch = "aarch64") { 0o100000 } else { 0o400000 };
+const O_DIRECTORY: i32 = if cfg!(target_arch = "aarch64") { 0o40000 } else { 0o200000 };
+const O_PATH: i32 = 0o10000000;
 const ELOOP: i32 = 40;
 const NAMES: [(&str, u8, u8); 4] = [("symlinks", b'1', b'2'), ("hardlinks", b'1', b'2'), ("regular", b'2', b'3'), ("fifos", b'1', b'3')];
 
@@ -48,6 +50,17 @@ unsafe fn guarded(d: &Dir, who: &str, own: &str, others: &str) {
     t("stat_other_eacces", stat(l.p(), &mut st) as i64, EACCES);
     t("lstat_other_ok", lstat(l.p(), &mut st) as i64, 0);
     t("nofollow_other_eloop", try_open(l.p(), O_RDONLY | O_NOFOLLOW), ELOOP);
+    // The link itself is only opened with O_PATH, whoever owns it.
+    for (o, w) in [(others, "other"), (own, "own")] {
+        let l = n(o, "l");
+        t(bf!(48, "nofollow_write_{}_eloop", w).s(), try_open(l.p(), O_WRONLY | O_NOFOLLOW), ELOOP);
+        t(bf!(48, "nofollow_path_{}_ok", w).s(), try_open(l.p(), O_PATH | O_NOFOLLOW), 0);
+    }
+    if !d.tag.s().starts_with("home") {
+        let fd = open(n(own, "l").p(), O_PATH | O_NOFOLLOW);
+        t("reopen_link_eloop", try_open(bf!(48, "/proc/self/fd/{}", fd).p(), O_RDONLY), ELOOP);
+        close(fd);
+    }
     t("create_through_other_eacces", try_open(new.p(), O_CREAT | O_WRONLY), EACCES);
     // Only the last component is judged.
     t("way_through_other_ok", try_open(bf!(160, "{}/file", dl.s()).p(), O_RDONLY), 0);
@@ -95,6 +108,24 @@ unsafe fn knob_set(i: usize, v: u8) -> i64 {
     if r == 2 { 0 } else { -1 }
 }
 
+/// Who may write the settings is a matter of the user id, not of capabilities: root without any may, another user with
+/// CAP_SYS_ADMIN may not.
+unsafe fn knob_writer_child(_a: *mut c_void) {
+    let mut hdr = crate::CapHdr { version: 0x20080522, pid: 0 };
+    let mut caps = [crate::CapData { eff: 0, perm: 0, inh: 0 }; 2];
+    if sc!(SYS_CAPGET, &mut hdr as *mut crate::CapHdr, caps.as_mut_ptr()) != 0 { skip("protected_writer_*", "capget failed"); return; }
+    let v = knob(0);
+    // The effective set goes with the user id; the permitted one stays while the saved id is 0.
+    if setresuid(u32::MAX, u(), u32::MAX) != 0 || sc!(SYS_CAPSET, &mut hdr as *mut crate::CapHdr, caps.as_mut_ptr()) != 0 {
+        check("protected_writer_setup", false, "cannot be another user with capabilities"); return;
+    }
+    expect("protected_write_user_with_caps_eacces", knob_set(0, v), EACCES);
+    if setresuid(u32::MAX, 0, u32::MAX) != 0 { check("protected_writer_back", false, "cannot be root again"); return; }
+    for c in &mut caps { c.eff = 0; }
+    if sc!(SYS_CAPSET, &mut hdr as *mut crate::CapHdr, caps.as_mut_ptr()) != 0 { check("protected_writer_drop", false, "capset failed"); return; }
+    expect("protected_write_root_without_caps_ok", knob_set(0, v), 0);
+}
+
 unsafe fn cases_in(base: &str, fs: &str) {
     let top = bf!(80, "{}/privtest.{}.prot", base, getpid());
     let mk = |k: &str| Dir { d: bf!(96, "{}/{}", top.s(), k), tag: bf!(48, "{}_{}", fs, match k { "s" => "sticky", "g" => "group", _ => "plain" }) };
@@ -124,6 +155,13 @@ unsafe fn cases_in(base: &str, fs: &str) {
     want(s, "root_open_other_ok", try_open(s.f("of").p(), O_RDWR), 0);
     let new = bf!(128, "{}/new", top.s());
     want(s, "nothing_created", access(new.p(), 0) as i64, ENOENT);
+    // A last symlink with O_NOFOLLOW, one that nothing guards.
+    let l = ds[1].f("rl");
+    for (n, fl, w) in [("rdonly_eloop", O_RDONLY, ELOOP), ("trunc_eloop", O_WRONLY | O_TRUNC, ELOOP), ("creat_eloop", O_WRONLY | O_CREAT, ELOOP),
+                       ("creat_excl_eexist", O_WRONLY | O_CREAT | O_EXCL, EEXIST), ("directory_enotdir", O_DIRECTORY, ENOTDIR),
+                       ("path_ok", O_PATH, 0), ("path_directory_enotdir", O_PATH | O_DIRECTORY, ENOTDIR)] {
+        want(&ds[1], bf!(48, "nofollow_{}", n).s(), try_open(l.p(), fl | O_NOFOLLOW), w);
+    }
     // Switched off, each rule is gone.
     for (i, f, fl) in [(0, "ol", O_RDONLY), (2, "of", O_RDWR | O_CREAT), (3, "op", O_RDWR | O_NONBLOCK | O_CREAT)] {
         let old = knob(i);
@@ -148,6 +186,7 @@ pub unsafe fn root_sticky_cases() {
         expect(bf!(64, "protected_{}_range_einval", n).s(), knob_set(i, *bad), EINVAL);
         check(bf!(64, "protected_{}_kept", n).s(), knob(i) == v, "changed by a refused write");
     }
+    add_fail(in_child(knob_writer_child, core::ptr::null_mut()));
     cases_in("/tmp", "tmp");
     cases_in("/dev/shm", "shm");
     cases_in("/home", "home");
