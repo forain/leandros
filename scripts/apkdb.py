@@ -226,6 +226,17 @@ def index_checksum(index_tar_gz, pkg):
     raise KeyError(pkg)
 
 
+def xattr_checksum(pax_headers):
+    """What apk writes behind the mode in an a: line: SHA-1 over the extended attributes of a member, by name, each as
+    length (32 bit, big endian) and bytes of the name, then of the value. None without attributes."""
+    pre = "SCHILY.xattr."
+    raw = lambda s: s.encode("utf-8", "surrogateescape")
+    attrs = sorted((raw(k[len(pre):]), raw(v)) for k, v in pax_headers.items() if k.startswith(pre))
+    if not attrs:
+        return None
+    return _b64sha1(b"".join(struct.pack(">I", len(x)) + x for a in attrs for x in a))
+
+
 def apk_stanza(apk_path, index_tar_gz=None, segs=None):
     """Installed-db record of a real .apk (what `apk add` would have written).
     With index_tar_gz, asserts C: equals the repo index's (so apk sees the
@@ -258,7 +269,7 @@ def apk_stanza(apk_path, index_tar_gz=None, segs=None):
         L.append("i:" + " ".join(info["install_if"]))
     # file records grouped per directory, like apk's db (a package need not ship
     # explicit directory entries for every directory it puts files in)
-    groups = {}
+    groups, sums, xattrs = {}, {}, False
     for m, content in members:
         if m.isdir():
             g = groups.setdefault(m.name.rstrip("/"), {"meta": None, "files": []})
@@ -266,15 +277,24 @@ def apk_stanza(apk_path, index_tar_gz=None, segs=None):
             continue
         d, _, n = m.name.rpartition("/")
         f = ["R:" + n]
-        if m.mode & 0o7777 != 0o644 or m.uid or m.gid:
-            f.append("a:%d:%d:%o" % (m.uid, m.gid, m.mode & 0o7777))
+        xsum = xattr_checksum(m.pax_headers)
+        xattrs = xattrs or xsum is not None
+        if m.mode & 0o7777 != 0o644 or m.uid or m.gid or xsum:
+            f.append("a:%d:%d:%o%s" % (m.uid, m.gid, m.mode & 0o7777, ":" + xsum if xsum else ""))
         if m.issym():
-            f.append("Z:" + _b64sha1(m.linkname.encode()))
+            chk = _b64sha1(m.linkname.encode())
+        elif m.islnk():
+            chk = sums[m.linkname]              # a hard link has no content of its own: the record is its target's
         else:
             sha = m.pax_headers.get("APK-TOOLS.checksum.SHA1")
-            f.append("Z:Q1" + base64.b64encode(bytes.fromhex(sha)).decode() if sha
-                     else "Z:" + _b64sha1(content))
+            chk = "Q1" + base64.b64encode(bytes.fromhex(sha)).decode() if sha else _b64sha1(content)
+        sums[m.name] = chk
+        f.append("Z:" + chk)
         groups.setdefault(d, {"meta": None, "files": []})["files"].extend(f)
+    if xattrs:
+        # The image's files carry no extended attributes. That is what apk notes when a file system refused them, and
+        # `apk audit` then does not report these files.
+        L.append("f:x")
     for d, g in groups.items():
         L.append("F:" + d)
         if g["meta"] and g["meta"] != (0, 0, 0o755):      # apk omits the default dir mode

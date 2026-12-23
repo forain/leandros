@@ -7,4 +7,5 @@ gstreamer gstreamer gstreamer-tools gst-plugins-base gst-plugins-good gst-libav 
 gstreamer pipewire-dev gstreamer-dev gst-plugins-base-dev glib-dev util-linux-dev pcre2-dev binutils file patchelf build-base
 libflatpak flatpak ostree xdg-dbus-proxy
 libflatpak flatpak-dev ostree-dev json-glib-dev libxmlb-dev glib-dev util-linux-dev pcre2-dev binutils file patchelf build-base
+nvk-tests build-base patchelf file
 cross binutils file patchelf clang lld pkgconf alpine-keys

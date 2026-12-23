@@ -97,4 +97,6 @@ for f in pipewire gstreamer libflatpak; do
   ! grep -v '^ *#' "$HERE/../ports/$f/build-in-alpine.sh" | grep 'apk add\|APK add' | grep -qv -- '--no-network --repositories-file /dev/null' \
     && ok "$f installs locked packages only" || bad "$f installs from a repository"
 done
+! grep -v '^ *#' "$HERE/../ports/nvk-tests/build.sh" | grep 'apk add' | grep -qv -- '--no-network --repositories-file /dev/null' \
+  && ok "nvk-tests installs locked packages only" || bad "nvk-tests installs from a repository"
 exit $fail
