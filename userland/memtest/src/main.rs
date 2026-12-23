@@ -4135,7 +4135,7 @@ unsafe fn cq_line(tag: &[u8]) -> bool {
 }
 
 /// Shared page of the teardown test: [0] stop, [1] window-open time (ns, 0 = closed), [2..] max
-/// gap per spinner (ns), [64] victim's exit start (ns).
+/// gap per spinner (ns), [64] victim's exit start (ns), [65] latest tick while the victim filled its memory (ms).
 unsafe fn spinner(shared: *mut u64, slot: usize) -> ! {
     let mut prev = now_ns();
     loop {
@@ -4179,6 +4179,10 @@ unsafe fn test_teardown_irq_latency() -> bool {
             if p as isize == -1 { exit(1); }
             let mut o = 0; while o < CHUNK { core::ptr::write_volatile(p.add(o), 1); o += PAGE; }
         }
+        // Reading resets the kernel's counter. The seconds of page faults before this point are not the teardown under
+        // test: on a loaded host a vCPU that is off its CPU for 260 ms at any time in them failed the test. The
+        // spinners' gaps count from here on too.
+        core::ptr::write_volatile(shared.add(65), late_tick_max_ms().unwrap_or(0) as u64);
         core::ptr::write_volatile(shared.add(64), now_ns());
         core::ptr::write_volatile(shared.add(1), now_ns());
         exit(0);
@@ -4191,6 +4195,7 @@ unsafe fn test_teardown_irq_latency() -> bool {
     for i in 0..SPIN { wait4(sp[i], core::ptr::null_mut(), 0, core::ptr::null_mut()); }
     let t_exit = core::ptr::read_volatile(shared.add(64));
     let teardown = if t_exit == 0 { 0 } else { t_reaped.saturating_sub(t_exit) };
+    let late_fill = core::ptr::read_volatile(shared.add(65));
     let mut worst = 0u64;
     for i in 0..SPIN { worst = worst.max(core::ptr::read_volatile(shared.add(2 + i))); }
     munmap(shared as *mut u8, PAGE);
@@ -4201,6 +4206,7 @@ unsafe fn test_teardown_irq_latency() -> bool {
         Some(l) => say_kb(b" late_tick_max_ms=", l),
         None => { write(STDOUT_FILENO, b" late_tick_max_ms=?".as_ptr(), 19); }
     }
+    say_kb(b" late_tick_while_filling_ms=", late_fill as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     let _ = cq_line(b"  cq");
     let victim_ok = (st & 0x7f) == 0 && ((st >> 8) & 0xff) == 0;
