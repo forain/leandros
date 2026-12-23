@@ -1056,6 +1056,7 @@ struct Waiting {
 fn new_scsi(t: XhciBulk) -> ScsiDisk<XhciBulk> {
     let (vid, pid) = t.vid_pid();
     let mut disk = ScsiDisk::new(t, delay_ms);
+    disk.set_ids(vid, pid);
     disk.set_no_fua(fua_disabled() || usb::msc::scsi::broken_fua(vid, pid));
     disk.set_want_unmap(crate::nvidia_probe::cmdline_opt("usb-storage.discard").map_or(false, |v| v != 0));
     disk.set_atomic_probe(|| !sched::irqctx::can_sleep());

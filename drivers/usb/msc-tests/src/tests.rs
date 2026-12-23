@@ -22,6 +22,40 @@ struct Faults {
     max_lun_stall: bool,
     /// SYNCHRONIZE CACHE answers CHECK CONDITION with this sense key.
     sync_key: Option<u8>,
+    /// Additional sense code that goes with `sync_key`.
+    sync_asc: u8,
+    /// How REQUEST SENSE answers.
+    sense_reply: SenseReply,
+    modes: Modes,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum SenseReply {
+    #[default]
+    Fixed,
+    Descriptor,
+    /// The command itself fails.
+    Refused,
+    /// This many bytes, then the end of the data stage.
+    Short(usize),
+    /// This many bytes, then zeros up to 18.
+    Padded(usize),
+}
+
+/// What MODE SENSE(6) for all pages answers after the header.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Modes {
+    /// Another page, then a caching page with WCE.
+    #[default]
+    WriteBack,
+    /// A caching page without WCE.
+    WriteThrough,
+    /// The header and a page that says nothing about a cache.
+    NoCachePage,
+    /// As `WriteBack`, but only 4 bytes are ever sent.
+    HeaderOnly,
+    /// ILLEGAL REQUEST.
+    Refused,
 }
 
 enum Stage {
@@ -133,9 +167,17 @@ impl Mock {
                 s[7] = 10;
                 s[12] = self.sense[1];
                 s[13] = self.sense[2];
+                if self.f.sense_reply == SenseReply::Descriptor {
+                    s = vec![0x72, self.sense[0], self.sense[1], self.sense[2], 0, 0, 0, 0];
+                }
                 self.sense = [0; 3];
+                if let SenseReply::Short(n) | SenseReply::Padded(n) = self.f.sense_reply { s.truncate(n); }
                 s.truncate(dlen);
-                Stage::DataIn(s)
+                match self.f.sense_reply {
+                    SenseReply::Refused => Stage::Csw { residue: dlen as u32, status: 1 },
+                    SenseReply::Padded(n) => { s.truncate(n); s.resize(dlen, 0); Stage::DataIn(s) }
+                    _ => Stage::DataIn(s),
+                }
             }
             0x12 if cdb[1] & 1 != 0 => {
                 let d = match (cdb[2], self.b0) {
@@ -182,8 +224,18 @@ impl Mock {
                 Stage::DataIn(d)
             }
             0x1A => {
-                let d = vec![3, 0, (if self.wp { 0x80 } else { 0 }) | (if self.dpofua { 0x10 } else { 0 }), 0];
-                Stage::DataIn(d)
+                let mut d = vec![0, 0, (if self.wp { 0x80 } else { 0 }) | (if self.dpofua { 0x10 } else { 0 }), 8];
+                d.extend([0; 8]); // block descriptor
+                d.extend([0x01, 10, 0xC4, 8, 0, 0, 0, 0, 0, 0, 0, 0]); // error recovery: bit 2 set is not WCE
+                d.extend([0x5C, 0x01, 0, 2, 4, 4]); // with a subpage: long header
+                if self.f.modes != Modes::NoCachePage {
+                    d.extend([0x08, 18, if self.f.modes == Modes::WriteThrough { 0 } else { 0x04 }]);
+                    d.extend([0; 17]);
+                }
+                d[0] = d.len() as u8 - 1;
+                if self.f.modes == Modes::HeaderOnly { d.truncate(4); }
+                d.truncate(dlen);
+                if self.f.modes == Modes::Refused { self.check(5, 0x24, 0) } else { Stage::DataIn(d) }
             }
             0x28 | 0x88 => {
                 assert_eq!(flags, 0x80);
@@ -229,7 +281,7 @@ impl Mock {
                 }
             }
             0x35 => match self.f.sync_key {
-                Some(k) => self.check(k, 0, 0),
+                Some(k) => self.check(k, self.f.sync_asc, 0),
                 None => self.check(5, 0x20, 0), // not supported: ILLEGAL REQUEST
             },
             _ => self.check(5, 0x20, 0),
@@ -714,6 +766,52 @@ fn cbw_tags_increment() {
 
 fn sync_cmds(d: &mut ScsiDisk<Mock>) -> usize { d.transport_mut().cmds.iter().filter(|&&c| c == 0x35).count() }
 
+/// A stick that says it has no write cache, or does not say, gets no SYNCHRONIZE CACHE: it may take seconds
+/// over one or fail it.
+#[test]
+fn flush_only_with_a_write_cache() {
+    for (modes, cache) in [(Modes::WriteBack, true), (Modes::WriteThrough, false), (Modes::NoCachePage, false),
+                           (Modes::HeaderOnly, false), (Modes::Refused, false)] {
+        let mut m = Mock::new(512, 64);
+        m.f.modes = modes;
+        m.f.sync_key = Some(3); // MEDIUM ERROR, if it is sent
+        m.dpofua = true;
+        let mut d = ready(m);
+        assert_eq!((d.write_cache(), d.supports_fua(), d.read_only()), (cache, cache, false));
+        assert_eq!(d.flush().is_err(), cache);
+        assert_eq!(sync_cmds(&mut d) != 0, cache);
+        d.write_sectors_fua(3, &[7; 512], true).unwrap();
+        assert_eq!((d.transport_mut().fua_writes, d.transport_mut().plain_writes), if cache { (1, 0) } else { (0, 1) });
+    }
+}
+
+#[test]
+fn write_protected_disk_has_nothing_to_flush() {
+    let mut m = Mock::new(512, 64);
+    m.wp = true;
+    let mut d = ready(m);
+    assert_eq!((d.read_only(), d.write_cache()), (true, false));
+    d.flush().unwrap();
+    assert_eq!(sync_cmds(&mut d), 0);
+}
+
+/// Devices that hide their cache, or choke on MODE SENSE.
+#[test]
+fn write_cache_quirks() {
+    for (vid, pid, modes, asked, cache) in [
+        (0x0480, 0xd010, Modes::WriteThrough, false, true), (0x0bc2, 0x2300, Modes::NoCachePage, true, true),
+        (0x0bc2, 0x2300, Modes::WriteThrough, true, false), (0x0951, 0x1697, Modes::WriteBack, false, false),
+        (0x1234, 0x5678, Modes::NoCachePage, true, false),
+    ] {
+        let mut m = Mock::new(512, 64);
+        m.f.modes = modes;
+        let mut d = ScsiDisk::new(m, |_| {});
+        d.set_ids(vid, pid);
+        d.init().unwrap();
+        assert_eq!((d.transport_mut().cmds.contains(&0x1A), d.write_cache()), (asked, cache), "{vid:04x}:{pid:04x}");
+    }
+}
+
 #[test]
 fn refused_flush_is_not_sent_again() {
     let mut d = ready(Mock::new(512, 64));
@@ -728,6 +826,7 @@ fn soft_error_does_not_stop_later_flushes() {
     for key in [0u8, 1] { // NO SENSE, RECOVERED ERROR
         let mut d = ready(Mock::new(512, 64));
         d.transport_mut().f.sync_key = Some(key);
+        d.transport_mut().f.sync_asc = 0x17; // without a code NO SENSE is a failure, see below
         for n in 1..=3 {
             d.flush().unwrap();
             assert_eq!(sync_cmds(&mut d), n, "one command per flush, no retries (key {key})");
@@ -736,6 +835,35 @@ fn soft_error_does_not_stop_later_flushes() {
         d.transport_mut().f.sync_key = Some(3); // MEDIUM ERROR
         assert!(d.flush().is_err(), "a real error after a soft one is reported (key {key})");
     }
+}
+
+/// A flush that failed is only done when the device says so.
+#[test]
+fn flush_without_a_readable_reason_fails() {
+    use SenseReply::*;
+    for (reply, key) in [(Fixed, 0u8), (Descriptor, 0), (Refused, 1), (Short(0), 1), (Short(2), 1), (Padded(0), 1), (Padded(2), 1)] {
+        let mut d = ready(Mock::new(512, 64));
+        d.transport_mut().f.sync_key = Some(key);
+        d.transport_mut().f.sense_reply = reply;
+        assert!(d.flush().is_err());
+        assert!(!d.sync_cache_unsupported());
+        d.transport_mut().f.sense_reply = Fixed;
+        d.transport_mut().f.sync_key = Some(1);
+        d.flush().unwrap();
+    }
+}
+
+#[test]
+fn descriptor_sense_is_understood() {
+    let mut d = ready(Mock::new(512, 64));
+    d.transport_mut().f.sense_reply = SenseReply::Descriptor;
+    d.transport_mut().f.sync_key = Some(1); // RECOVERED ERROR
+    d.flush().unwrap();
+    d.transport_mut().f.sync_key = Some(3); // MEDIUM ERROR
+    assert_eq!(d.flush(), Err(MscErr::CheckCondition { key: 3, asc: 0, ascq: 0 }));
+    d.transport_mut().f.sync_key = Some(5); // ILLEGAL REQUEST
+    d.flush().unwrap();
+    assert!(d.sync_cache_unsupported());
 }
 
 #[test]

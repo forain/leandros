@@ -26,6 +26,7 @@ const READY_POLL_MS: u32 = 250;
 const SK_NO_SENSE: u8 = 0x00;
 const SK_RECOVERED_ERROR: u8 = 0x01;
 const SK_NOT_READY: u8 = 0x02;
+const SK_HARDWARE_ERROR: u8 = 0x04;
 const SK_ILLEGAL_REQUEST: u8 = 0x05;
 const SK_UNIT_ATTENTION: u8 = 0x06;
 const SK_DATA_PROTECT: u8 = 0x07;
@@ -37,6 +38,8 @@ pub enum MscErr {
     Protocol,
     /// CHECK CONDITION with the decoded sense triple.
     CheckCondition { key: u8, asc: u8, ascq: u8 },
+    /// The command failed and REQUEST SENSE did not tell why.
+    SenseFailed,
     /// Fewer bytes than requested were transferred.
     ShortTransfer,
     /// No LUN became ready.
@@ -55,6 +58,24 @@ struct Sense {
     key: u8,
     asc: u8,
     ascq: u8,
+}
+
+/// Decode the answer to REQUEST SENSE after a command that failed, `None` if it
+/// is too short to name a reason. A device that names none at all still
+/// reported a failure: like Linux usb-storage, that is a hardware error.
+fn parse_sense(b: &[u8]) -> Option<Sense> {
+    let at = |i: usize| b.get(i).copied().unwrap_or(0);
+    let descriptor = matches!(at(0) & 0x7F, 0x72 | 0x73);
+    let key = at(if descriptor { 1 } else { 2 });
+    if b.len() < 3 { return None; }
+    let (asc, ascq) = if descriptor { (at(2), at(3)) } else { (at(12), at(13)) };
+    // Fixed format: filemark, end of medium and wrong length are a reason too.
+    let flags = if descriptor { 0 } else { key & 0xE0 };
+    let key = key & 0x0F;
+    if key == SK_NO_SENSE && asc == 0 && ascq == 0 && flags == 0 {
+        return Some(Sense { key: SK_HARDWARE_ERROR, asc: 0, ascq: 0 });
+    }
+    Some(Sense { key, asc, ascq })
 }
 
 impl From<Sense> for MscErr {
@@ -101,6 +122,36 @@ pub fn unmap_limits(cap16: &[u8], b0: &[u8], b2: &[u8]) -> Option<Unmap> {
     Some(Unmap { max, granularity: gran, alignment })
 }
 
+/// (vendor, product, MODE SENSE is never sent, write cache assumed when the device does not tell):
+/// Linux `US_FL_ALWAYS_SYNC`, `US_FL_WRITE_CACHE` and `US_FL_NO_WP_DETECT` (unusual_devs.h), without the
+/// revision ranges.
+const MODE_QUIRKS: &[(u16, u16, bool, bool)] = &[
+    (0x0480, 0xd010, true, true), (0x4971, 0x8024, true, true),
+    (0x0bc2, 0x2300, false, true), (0x1058, 0x070a, false, true),
+    (0x046b, 0xff40, true, false), (0x054c, 0x0010, true, false), (0x059f, 0x0651, true, false),
+    (0x071b, 0x3203, true, false), (0x071b, 0x32bb, true, false), (0x0951, 0x1697, true, false),
+    (0x0bc2, 0x3332, true, false), (0x0fce, 0xd008, true, false),
+];
+
+/// WCE of the caching page (or of the RBC device parameters page) in a MODE SENSE(6) answer. None: no such page.
+fn parse_wce(b: &[u8]) -> Option<bool> {
+    let len = b.len().min(*b.first()? as usize + 1);
+    let mut at = 4 + *b.get(3)? as usize;
+    // Header and descriptors, then pages: code, length, data; with SPF set the length is at 2..4.
+    while at + 2 < len {
+        let (code, spf) = (b[at] & 0x3F, b[at] & 0x40 != 0);
+        match code {
+            0x08 => return Some(b[at + 2] & 0x04 != 0),
+            0x06 => return Some(b[at + 2] & 0x01 == 0), // WCD
+            _ => {}
+        }
+        at += if !spf { 2 + b[at + 1] as usize }
+              else if at + 3 < len { 4 + u16::from_be_bytes([b[at + 2], b[at + 3]]) as usize }
+              else { return None };
+    }
+    None
+}
+
 pub struct ScsiDisk<T: BulkTransport> {
     bot: Bot<T>,
     delay_ms: fn(u32),
@@ -119,6 +170,11 @@ pub struct ScsiDisk<T: BulkTransport> {
     /// honours the FUA bit of READ/WRITE (Linux `sdkp->DPOFUA`). Cleared when
     /// a FUA write is refused with ILLEGAL REQUEST.
     dpofua: bool,
+    /// The device has a volatile write cache (Linux `sdkp->WCE`). Without one a flush has nothing to do.
+    write_cache: bool,
+    /// `MODE_QUIRKS` of this device.
+    skip_mode_sense: bool,
+    assume_write_cache: bool,
     /// Never use FUA on this device (bridge quirk or `usb-storage.fua=0`).
     no_fua: bool,
     /// Look for UNMAP at `init` (`usb-storage.discard=1`), and what it found.
@@ -139,7 +195,9 @@ impl<T: BulkTransport> ScsiDisk<T> {
 
     /// `delay_ms` blocks the caller for at least the given milliseconds.
     pub fn new(transport: T, delay_ms: fn(u32)) -> Self {
-        ScsiDisk { bot: Bot::new(transport), delay_ms, atomic: || false, lun: 0, sector_size: 0, sectors: 0, read_only: false, removable: false, sync_cache_unsupported: false, dpofua: false, no_fua: false,
+        ScsiDisk { bot: Bot::new(transport), delay_ms, atomic: || false, lun: 0, sector_size: 0, sectors: 0, read_only: false, removable: false, sync_cache_unsupported: false, dpofua: false,
+                   // Until the device was asked a flush is sent.
+                   write_cache: true, skip_mode_sense: false, assume_write_cache: false, no_fua: false,
                    want_unmap: false, unmap: None,
                    ready_timeout_ms: READY_TIMEOUT_MS, fault_not_ready_until_ns: 0 }
     }
@@ -168,12 +226,22 @@ impl<T: BulkTransport> ScsiDisk<T> {
         self.sync_cache_unsupported
     }
     /// A completed write may still sit in a cache that `flush` can commit.
-    /// False for a write-protected medium, and once the device refused
+    /// False without a write cache, for a write-protected medium, and once the device refused
     /// SYNCHRONIZE CACHE: nothing can commit a cache then, so the device
     /// counts as write-through, as Linux assumes for USB disks ("Assuming
     /// drive cache: write through").
     pub fn has_volatile_cache(&self) -> bool {
-        !self.read_only && !self.sync_cache_unsupported
+        self.write_cache && !self.read_only && !self.sync_cache_unsupported
+    }
+    /// True when the device has a volatile write cache, so that [`ScsiDisk::flush`] sends a command.
+    pub fn write_cache(&self) -> bool {
+        self.write_cache
+    }
+    /// Tell which device this is, for `MODE_QUIRKS`; call before `init`.
+    pub fn set_ids(&mut self, vid: u16, pid: u16) {
+        if let Some(&(_, _, skip, wce)) = MODE_QUIRKS.iter().find(|q| (q.0, q.1) == (vid, pid)) {
+            (self.skip_mode_sense, self.assume_write_cache) = (skip, wce);
+        }
     }
     /// True when WRITE commands may carry the FUA bit (device reported DPOFUA
     /// and has not refused it since).
@@ -209,11 +277,10 @@ impl<T: BulkTransport> ScsiDisk<T> {
         let mut buf = [0u8; 18];
         let cdb = [0x03, 0, 0, 0, 18, 0];
         let c = self.bot.execute(self.lun, &cdb, Data::In(&mut buf)).map_err(Self::map_bot)?;
-        if c.status != 0 || c.transferred < 3 {
-            return Ok(Sense { key: 0, asc: 0, ascq: 0 });
-        }
-        let (asc, ascq) = if c.transferred >= 14 { (buf[12], buf[13]) } else { (0, 0) };
-        Ok(Sense { key: buf[2] & 0x0F, asc, ascq })
+        if c.status != 0 { return Err(MscErr::SenseFailed); }
+        // Not the residue: devices that count it wrong are common, and what
+        // such a device pads with zeros names no reason anyway.
+        parse_sense(&buf[..c.transferred.min(18)]).ok_or(MscErr::SenseFailed)
     }
 
     /// One attempt. CHECK CONDITION is resolved to `Err(CheckCondition)` via
@@ -236,7 +303,8 @@ impl<T: BulkTransport> ScsiDisk<T> {
         }
     }
 
-    /// SYNCHRONIZE CACHE did its work, though the device flags something: RECOVERED ERROR, or NO SENSE.
+    /// SYNCHRONIZE CACHE did its work, though the device flags something: RECOVERED ERROR, or NO SENSE
+    /// with a further code.
     fn sync_done(e: &MscErr) -> bool {
         matches!(e, MscErr::CheckCondition { key: SK_NO_SENSE | SK_RECOVERED_ERROR, .. })
     }
@@ -346,7 +414,8 @@ impl<T: BulkTransport> ScsiDisk<T> {
 
         self.wait_ready()?;
         self.read_capacity()?;
-        self.read_only = self.probe_write_protect();
+        // Reduced block commands: such a device is not asked for its cache (as in Linux usb-storage).
+        self.probe_modes(inq[0] & 0x1F == 0x0E);
         // SPC-3 or later only: older devices have none of these pages.
         let modern = c.transferred >= 3 && inq[2] >= 5;
         self.unmap = if self.want_unmap && modern && !self.read_only { self.probe_unmap() } else { None };
@@ -451,23 +520,32 @@ impl<T: BulkTransport> ScsiDisk<T> {
         unmap_limits(&cap[..ncap], &b0[..n0], &b2[..n2])
     }
 
-    fn probe_write_protect(&mut self) -> bool {
-        let mut r = [0u8; 4];
-        // MODE SENSE(6), all pages, allocation length 4. Single attempt:
-        // any failure means "assume writable".
-        match self.once(&[0x1A, 0, 0x3F, 0, 4, 0], Data::In(&mut r)) {
-            Ok(c) if c.transferred >= 3 => {
-                self.dpofua = r[2] & 0x10 != 0 && !self.no_fua;
-                r[2] & 0x80 != 0
-            }
-            Ok(_) => false,
-            Err(MscErr::Transport(_)) | Err(MscErr::Protocol) => {
-                // The failure may have left the pipes unusable; BOT already
-                // recovered in the paths that need it.
-                false
-            }
-            Err(_) => false,
+    /// Write protection, FUA and the write cache, from MODE SENSE(6) for all pages. 192 bytes is what Windows and
+    /// Linux ask for: many devices answer no other length. Single attempts: a device that does not answer is
+    /// writable. One that does not say whether it caches writes has no cache, as in Linux ("assuming drive
+    /// cache: write through"): such sticks take seconds over a flush, or fail it.
+    fn probe_modes(&mut self, rbc: bool) {
+        let mut r = [0u8; 192];
+        let mut n = 0;
+        if !self.skip_mode_sense {
+            n = self.mode_sense(&mut r);
+            if n < 3 { n = self.mode_sense(&mut r[..4]); }
         }
+        let wp = n >= 3 && r[2] & 0x80 != 0;
+        let wce = if rbc { None } else { parse_wce(&r[..n]) };
+        self.read_only = wp;
+        self.write_cache = wce.unwrap_or(self.assume_write_cache) && !wp;
+        // Without a cache every write is on the medium when its command completes.
+        self.dpofua = self.write_cache && n >= 3 && r[2] & 0x10 != 0 && !self.no_fua;
+        crate::usb_log!("[USB-MSC] lun {}: {}drive cache: write {}\n", self.lun,
+                        if wce.is_none() { "assuming " } else { "" }, if self.write_cache { "back" } else { "through" });
+    }
+
+    /// MODE SENSE(6), all pages, current values: the length of the answer, 0 for none.
+    fn mode_sense(&mut self, r: &mut [u8]) -> usize {
+        let cdb = [0x1A, 0, 0x3F, 0, r.len() as u8, 0];
+        // After a transport error BOT already recovered in the paths that need it.
+        self.once(&cdb, Data::In(r)).map_or(0, |c| c.transferred)
     }
 
     // ---- I/O --------------------------------------------------------------
@@ -562,14 +640,14 @@ impl<T: BulkTransport> ScsiDisk<T> {
         Ok(())
     }
 
-    /// SYNCHRONIZE CACHE(10). Many USB sticks answer it with ILLEGAL REQUEST:
+    /// SYNCHRONIZE CACHE(10), if the device has a write cache. Many USB sticks answer it with ILLEGAL REQUEST:
     /// they do not have the command, so it counts as success, is not issued
     /// again on this device, and `has_volatile_cache` is false from then on.
     /// CHECK CONDITION with NO SENSE or RECOVERED ERROR says that this one
     /// flush was carried out; it says nothing about the next, which is issued
     /// as ever.
     pub fn flush(&mut self) -> Result<(), MscErr> {
-        if self.sync_cache_unsupported {
+        if !self.write_cache || self.sync_cache_unsupported {
             return Ok(());
         }
         let saved = self.bot.timeout_ms;

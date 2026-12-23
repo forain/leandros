@@ -177,6 +177,7 @@ extern "C" fn probe(intf: *const KUsbIf, _ctx: usize) -> i32 {
     let mut disk = ScsiDisk::new(KBulk { pipe, iface: i.iface }, delay_ms);
     disk.set_atomic_probe(|| !kmod_kapi::blk::env::sched::irqctx::can_sleep());
     disk.set_ready_timeout_ms(PROBE_READY_MS);
+    disk.set_ids(i.vid, i.pid);
     disk.set_want_unmap(kmod_kapi::blk::env::cmdline_opt("usb-storage.discard").map_or(false, |v| v != 0));
     if let Err(e) = disk.init() {
         kmod_rt::kerr!("[USB-MSC] slot {}: no usable LUN ({:?})", i.slot, e);
