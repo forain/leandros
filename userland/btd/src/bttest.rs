@@ -260,6 +260,16 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             check("info_fields", addr == Addr::parse("11:22:33:44:55:66").unwrap() && lmp_subver == 0x6119 && name == "bttest", "");
         }
         let pad = Addr(PAD);
+        // A client that asks and never reads neither blocks btd nor stays.
+        let mut slow = Bt::open_at(SOCK).ok();
+        let mut refused = false;
+        if let Some(s) = slow.as_mut() {
+            for _ in 0..400_000 { if s.send_msg(&Msg::Info).is_err() { refused = true; break; } }
+        }
+        let t = sys::now_ms();
+        let answers = matches!(bt.info(), Ok(Msg::InfoRsp { .. }));
+        check("slow_client_disconnected", refused && answers && sys::now_ms() - t < 2000, "");
+        drop(slow);
         let mut seen = false;
         let r = bt.devices(Msg::Scan { secs: 1 }, aop::SCAN, |d| seen |= d.addr == pad && d.name == "LeandrOS Test Pad");
         check("scan_finds_pad", r.is_ok() && seen, "");

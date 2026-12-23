@@ -1178,3 +1178,31 @@ fn a_busy_controller_gets_the_security_command_again() {
     }
     assert!(n < 12, "{}", n);
 }
+
+#[test]
+fn a_client_queue_is_bounded_and_keeps_the_order() {
+    use crate::api::OutQueue;
+    let mut q = OutQueue::default();
+    // A socket that takes a few bytes at a time, then none.
+    let (mut wire, mut room) = (vec![], 10usize);
+    let mut sent = vec![];
+    for i in 0..5000u16 {
+        let m = Msg::Recv { cid: i, data: vec![i as u8; (i % 90) as usize] };
+        assert!(q.push(&m), "{} waiting", q.len());
+        sent.push(m);
+        room += 60;
+        q.flush(|b| { let n = b.len().min(room).min(7); room -= n; wire.extend_from_slice(&b[..n]); Ok::<_, ()>(n) }).unwrap();
+    }
+    q.flush(|b| { wire.extend_from_slice(b); Ok::<_, ()>(b.len()) }).unwrap();
+    assert!(q.is_empty());
+    let mut fb = FrameBuf::default();
+    fb.push(&wire);
+    let got: Vec<Msg> = std::iter::from_fn(|| fb.next().map(|m| m.unwrap())).collect();
+    assert_eq!(got, sent);
+    // Nobody reads: the queue refuses at its limit and stays there.
+    let m = Msg::Recv { cid: 1, data: vec![0; 600] };
+    let mut n = 0;
+    while q.push(&m) { n += 1; q.flush(|_| Ok::<_, ()>(0)).unwrap(); assert!(n < 1000); }
+    assert!(q.len() <= OutQueue::LIMIT && !q.push(&m) && q.len() <= OutQueue::LIMIT);
+    assert_eq!(q.flush(|_| Err(32)), Err(32));
+}

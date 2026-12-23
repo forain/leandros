@@ -17,13 +17,28 @@ extern crate alloc;
 extern crate btd;
 
 use alloc::vec::Vec;
-use bt_host::api::{op, status, FrameBuf, Msg};
+use bt_host::api::{op, status, FrameBuf, Msg, OutQueue};
 use bt_host::hci;
 use bt_host::host::{Host, Owner, State};
 use bt_host::keys::KeyStore;
 use btd::sys::{self, PollFd, POLLERR, POLLHUP, POLLIN, POLLOUT};
 
-struct Client { fd: i32, id: Owner, fb: FrameBuf, dead: bool, root: bool }
+/// Clients other than root's served at a time; further connections are closed at once.
+const MAX_CLIENTS: usize = 64;
+
+struct Client { fd: i32, id: Owner, fb: FrameBuf, out: OutQueue, dead: bool, root: bool }
+
+/// Queues the host's events for their clients. A client whose queue is full does not read: it goes.
+fn deliver(host: &mut Host, clients: &mut [Client]) {
+    while let Some((o, m)) = host.take_event() {
+        if let Some(c) = clients.iter_mut().find(|c| c.id == o && !c.dead) {
+            if !c.out.push(&m) {
+                eprintln!("[btd] client {} does not read, disconnecting it", c.id);
+                c.dead = true;
+            }
+        }
+    }
+}
 
 unsafe fn arg(argv: *const *const u8, i: isize) -> &'static [u8] {
     let p = *argv.offset(i);
@@ -192,12 +207,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             if !write_pkt(dev, &p) { return 1; }
         }
         if let Some(text) = host.take_keys_dirty() { save_keys(keys, &keys_tmp, &text); }
-        while let Some((o, m)) = host.take_event() {
-            if let Some(c) = clients.iter_mut().find(|c| c.id == o && !c.dead) {
-                let mut b = Vec::new();
-                m.encode(&mut b);
-                if sys::send_all(c.fd, &b).is_err() { c.dead = true; }
-            }
+        deliver(&mut host, &mut clients);
+        for c in clients.iter_mut().filter(|c| !c.dead) {
+            let fd = c.fd;
+            if c.out.flush(|b| sys::send_some(fd, b)).is_err() { c.dead = true; }
         }
         while let Some(l) = host.take_log() { eprintln!("[btd] {}", l); }
         if host.state == State::Dead { eprintln!("[btd] controller dead, exiting"); return 1; }
@@ -211,7 +224,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         let mut fds: Vec<PollFd> = Vec::with_capacity(2 + clients.len());
         fds.push(PollFd { fd: dev, events: POLLIN, revents: 0 });
         fds.push(PollFd { fd: lfd, events: POLLIN, revents: 0 });
-        for c in &clients { fds.push(PollFd { fd: c.fd, events: POLLIN, revents: 0 }); }
+        for c in &clients { fds.push(PollFd { fd: c.fd, events: if c.out.is_empty() { POLLIN } else { POLLIN | POLLOUT }, revents: 0 }); }
         // Timers matter only while something is in flight; idle btd sleeps without wakeups.
         let timeout = if host.busy() { 100 } else { -1 };
         let _ = sys::poll(&mut fds, timeout);
@@ -238,31 +251,38 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         if fds[1].revents & POLLIN != 0 {
             if let Ok(fd) = sys::accept(lfd) {
                 let root = sys::peer_uid(fd) == Some(0);
-                clients.push(Client { fd, id: next_id, fb: FrameBuf::default(), dead: false, root });
-                next_id = next_id.wrapping_add(1).max(1);
+                if !root && clients.iter().filter(|c| !c.root).count() >= MAX_CLIENTS {
+                    sys::close(fd);
+                } else {
+                    sys::set_nonblock(fd);
+                    clients.push(Client { fd, id: next_id, fb: FrameBuf::default(), out: OutQueue::default(), dead: false, root });
+                    next_id = next_id.wrapping_add(1).max(1);
+                }
             }
         }
         for (k, f) in fds[2..].iter().enumerate() {
-            if f.revents == 0 { continue; }
-            let c = &mut clients[k];
-            match sys::read(c.fd, &mut buf) {
+            // POLLOUT alone: the flush above does the work.
+            if f.revents & !POLLOUT == 0 { continue; }
+            match sys::read(clients[k].fd, &mut buf) {
                 Ok(n) if n > 0 => {
-                    c.fb.push(&buf[..n]);
-                    while let Some(m) = c.fb.next() {
+                    clients[k].fb.push(&buf[..n]);
+                    while !clients[k].dead {
+                        let c = &mut clients[k];
+                        let Some(m) = c.fb.next() else { break };
                         match m {
                             // Services on the well-known PSMs are root's (Linux: CAP_NET_BIND_SERVICE below 0x1001).
                             Some(Msg::Listen { psm }) if psm < 0x1001 && !c.root => {
-                                let mut b = Vec::new();
-                                Msg::Result { op: op::LISTEN, status: status::REFUSED }.encode(&mut b);
-                                if sys::send_all(c.fd, &b).is_err() { c.dead = true; }
+                                if !c.out.push(&Msg::Result { op: op::LISTEN, status: status::REFUSED }) { c.dead = true; }
                             }
                             Some(m) => host.request(c.id, m),
                             None => {}
                         }
+                        // One request can answer with the whole device list: keep what waits bounded.
+                        deliver(&mut host, &mut clients);
                     }
                 }
                 Err(sys::EINTR) | Err(sys::EAGAIN) => {}
-                _ => c.dead = true,
+                _ => clients[k].dead = true,
             }
         }
     }

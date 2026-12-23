@@ -110,6 +110,8 @@ Semantics:
 - Channels belong to the client socket that opened/accepted them; when it disconnects btd closes
   them and drops its LISTENs. A PSM can be listened by one client only (second -> status 7 busy), and PSMs below
   0x1001 only by root (status 4), as on Linux. A device may have 16 channels at a time.
+- btd never waits for a client: up to 256 KiB of answers and events wait for each one, then it is disconnected. At most
+  64 clients that are not root's are connected at a time.
 - Incoming channels on a listened PSM are, once the link is secure, accepted and configured by btd; the client sees INCOMING
   only when the channel is open. Unlistened PSMs get "PSM not supported".
 - SEND payload <= peer_mtu (larger SDUs are dropped with a log line). btd fragments into ACL.

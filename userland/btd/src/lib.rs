@@ -53,6 +53,13 @@ pub mod sys {
     pub fn write(fd: i32, b: &[u8]) -> Result<usize, i32> {
         res(unsafe { syscall3(nr::WRITE, fd as usize, b.as_ptr() as usize, b.len()) })
     }
+    /// Writes to a non-blocking socket without raising SIGPIPE; Ok(0) when it is full.
+    pub fn send_some(fd: i32, b: &[u8]) -> Result<usize, i32> {
+        match res(unsafe { syscall6(nr::SENDTO, fd as usize, b.as_ptr() as usize, b.len(), MSG_NOSIGNAL, 0, 0) }) {
+            Err(EAGAIN) | Err(EINTR) => Ok(0),
+            r => r,
+        }
+    }
     /// Writes all of `b` to a socket without raising SIGPIPE.
     pub fn send_all(fd: i32, mut b: &[u8]) -> Result<(), i32> {
         while !b.is_empty() {

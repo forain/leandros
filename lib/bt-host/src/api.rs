@@ -194,3 +194,45 @@ impl FrameBuf {
         Some(m)
     }
 }
+
+/// Frames waiting for one client. btd writes what the socket takes and keeps
+/// the rest here; a client that does not read long enough is disconnected.
+#[derive(Default)]
+pub struct OutQueue {
+    buf: Vec<u8>,
+    /// Bytes at the front of `buf` that are already written.
+    done: usize,
+}
+
+impl OutQueue {
+    /// Bytes that may wait: several times the longest device list.
+    pub const LIMIT: usize = 256 * 1024;
+
+    pub fn is_empty(&self) -> bool { self.done == self.buf.len() }
+    pub fn len(&self) -> usize { self.buf.len() - self.done }
+    /// Appends one frame; false (nothing queued) when the limit is reached.
+    #[must_use]
+    pub fn push(&mut self, m: &Msg) -> bool {
+        let start = self.buf.len();
+        m.encode(&mut self.buf);
+        if self.len() > Self::LIMIT { self.buf.truncate(start); return false; }
+        true
+    }
+    /// Hands the waiting bytes to `write` (returns how many it took) until it
+    /// takes none or nothing waits. Err: what `write` reported.
+    pub fn flush<E>(&mut self, mut write: impl FnMut(&[u8]) -> Result<usize, E>) -> Result<(), E> {
+        while !self.is_empty() {
+            let n = write(&self.buf[self.done..])?;
+            if n == 0 { break; }
+            self.done = (self.done + n).min(self.buf.len());
+        }
+        if self.is_empty() {
+            self.buf.clear();
+            self.done = 0;
+        } else if self.done > Self::LIMIT / 4 {
+            self.buf.drain(..self.done);
+            self.done = 0;
+        }
+        Ok(())
+    }
+}
