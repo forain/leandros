@@ -19296,12 +19296,18 @@ fn open_table(pid: u32) -> u32 {
     }
 }
 
+/// Where memfs keeps the files of memfd_create when they are its own (`memfs::ANON_PREFIX`).
+pub const MEMFD_MOUNT: &str = "/.leandros-sb/memfd";
+
 /// Is the file held as `fd` of the private table `key` open for writing somewhere (Linux `exe_file_deny_write_access`:
 /// execve answers ETXTBSY)? As on Linux the descriptor memfd_create returned does not count; here no descriptor of a
 /// memfd does.
 pub fn exec_text_busy(key: u32, fd: usize) -> bool {
     match vfs_get_node_kind(key, fd) {
-        Some(VnodeKind::MountedFile { port, file_id }) => fscore::serve::get(port).map_or(false, |sv| sv.open_for_write(file_id as u64)),
+        // Open files only: a mapping left of a closed descriptor is not counted on a mounted filesystem (a mounted tmpfs
+        // included), where Linux does count it. The hidden mount holds nothing but memfds (`memfd.memfs=1`).
+        Some(VnodeKind::MountedFile { port, file_id }) =>
+            fscore::serve::get(port).map_or(false, |sv| sv.pfx() != MEMFD_MOUNT && sv.open_for_write(file_id as u64)),
         Some(VnodeKind::TmpFile { idx, .. }) if idx < MAX_TMP_FILES => {
             // Descriptors, also those on their way over a socket, and mappings that are left of closed ones.
             let open = TMP_WRREFS[idx].load(atomic::Ordering::Acquire) != 0;
