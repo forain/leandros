@@ -13,8 +13,9 @@ Three shapes recur, and each port's recipe says which it uses:
 | Shape | Used for | How |
 |---|---|---|
 | **Cross-built from source, static musl** | busd, greetd, `leandros-sysbus`, brush, coreutils | `cargo +nightly` for `*-unknown-linux-musl`, `-C relocation-model=static`, Rust's or Alpine's musl ([libc.md](libc.md#static-musl)); each port's `build.sh` owns its toolchain details |
-| **Cross-built from source, dynamic musl** | COSMIC, Mesa, the libseat/libudev shims, pop-launcher, xdg-desktop-portal-cosmic | the shared toolchain in the artifacts tree (`build-rust.sh`, `gen-cargo-config.sh`, merged sysroots); meson cross files for C libraries |
-| **Repackaged from Alpine (edge)** | Firefox, PipeWire + WirePlumber, the xdg-desktop-portal frontend, the GPU Mesa stage | `apk add` inside Alpine of the lock's release (edge) for the target architecture (a podman/docker container on the host, a chroot staged with `apk.static` inside LeandrOS — see [In-guest builds](#in-guest-builds-apk-without-containers)), collect the `DT_NEEDED` closure, keep the ELFs as Alpine built them (no soname rewrite or SSP shim for PipeWire, GStreamer, the portal and the GPU Mesa stage; Firefox and git still rewrite), write a rootfs-shaped tree to `ports/<name>/out/<arch>/` that mkfs overlays |
+| **Cross-built from source, dynamic musl** | the libseat/libudev shims, libdrm, sudo-rs, the installer (and COSMIC with `LEANDROS_COSMIC_FROM_SOURCE=1`) | the shared toolchain in the artifacts tree (`build-rust.sh`, `gen-cargo-config.sh`, merged sysroots); meson cross files for C libraries |
+| **Packages from the lock** | COSMIC, Mesa, Firefox, the portal, podman, fonts, tools | unmodified `.apk` files from Alpine edge and forain/leandros-apk, unpacked by mkfs ([below](#live-root-apk)); nothing is built |
+| **Repackaged from Alpine (edge)** | PipeWire + WirePlumber, GStreamer's PipeWire plugin, libflatpak | `apk add` inside Alpine of the lock's release (edge) for the target architecture (a podman/docker container on the host, a chroot staged with `apk.static` inside LeandrOS — see [In-guest builds](#in-guest-builds-apk-without-containers)), collect the `DT_NEEDED` closure, keep the ELFs as Alpine built them (no soname rewrite or SSP shim), write a rootfs-shaped tree to `ports/<name>/out/<arch>/` that mkfs overlays |
 
 Repackaging was chosen where compiling the upstream C/C++ stack would have been the whole
 project (Gecko, GLib): the same binaries run on Linux, and LeandrOS's job is to be Linux enough
@@ -25,17 +26,17 @@ audio stack or portal is worse than a clear error. A container tool must *answer
 `LEANDROS_CT_TIMEOUT` (20 s), so a hung daemon is a fast failure, not a build that waits
 forever.
 
-**Which Alpine.** Every port and the image itself take the Alpine release from one place: the first line of [`ports/alpine/toolchain.lock`](../../ports/alpine/toolchain.lock) (`# release edge` or `vX.Y`), read by [`scripts/lib/alpine-release.sh`](../../scripts/lib/alpine-release.sh) and sourced through `container-lib.sh` (`ALPINE_REL`, `ALPINE_IMAGE`, `ALPINE_REPO_BASE`). No script hard-codes a release. The image tracks **Alpine edge** (rolling): `scripts/alpine-lock.py refresh` re-resolves the lock, and the per-arch lock files pin exactly what was resolved (versions and sha256), so a build is reproducible until the next refresh. The edge lock carries musl 1.2.6, Firefox 161, podman 6.1, netavark 2.1, crun 1.31, bubblewrap 0.13 and PipeWire 1.6 at the time of writing. A refresh needs the full test set, because it moves libc and every library at once.
+**Which Alpine.** Every port and the image itself take the Alpine release from one place: the first line of [`ports/alpine/toolchain.lock`](../../ports/alpine/toolchain.lock) (`# release edge` or `vX.Y`), read by [`scripts/lib/alpine-release.sh`](../../scripts/lib/alpine-release.sh) and sourced through `container-lib.sh` (`ALPINE_REL`, `ALPINE_IMAGE`, `ALPINE_REPO_BASE`). No script hard-codes a release. The image tracks **Alpine edge** (rolling): `scripts/alpine-lock.py refresh` re-resolves the lock, and the per-arch lock files pin exactly what was resolved (versions and sha256), so a build is reproducible until the next refresh. A refresh needs the full test set, because it moves libc and every library at once.
 
 **Following Alpine.** Alpine edge deletes a package version as soon as the next one is published, so a lock stops being fetchable from Alpine within days. We do not keep copies of Alpine's files: the locks follow Alpine. The sha256 in the lock still decides every file (cache, then the package repository; a file with another hash is never used), and when neither has a pinned version the build stops and says to run `follow`. [`scripts/alpine-pins.py`](../../scripts/alpine-pins.py) `follow` moves ALL locks (both architectures, the dev locks, the toolchain lock and the firmware lock) to what Alpine serves now, with the resolver of [`alpine-lock.py`](../../scripts/alpine-lock.py), both architectures from the same index state, and prints a table (package, old, new); a package with the same version and hash leaves its file alone. Our own packages from forain/leandros-apk always match the version of their vanilla counterpart: when Alpine is already ahead of one, the package is kept and reported as "own package behind" (the leandros-apk rebuild is due), a vanilla package is never mixed in. The same holds for a library: when one of our packages still needs a soname Alpine has moved on from, the locked package that provides it stays, with what depends on it. A package older than the locked one is refused (a stale mirror), unless `ports/alpine/pins` caps it, and any failure puts every lock file back. `ports/alpine/holdback` (`<name> <YYYY-MM-DD> <reason>`) keeps one package at its locked version; every `follow` report lists it until the line is removed. In a build, `alpine-pins.py ensure` (run by `build-all.sh`) compares the locks with Alpine's APKINDEX files (a few requests): a normal local build runs `follow` when a pinned version is gone, says which packages were upgraded and builds with them; `LEANDROS_APK_LOCKED=1` or a FleetCI build (`FLEET_SHA` set) builds exactly the committed locks, so that what was tested is what is merged, the cache may serve a vanished version and a missing one stops the build; offline, the lock and the cache are used with a warning. `alpine-pins.py check` lists every pin Alpine no longer serves. linux-firmware is the exception for the files: `firmware.lock` pins each file with a permanent URL (the linux-firmware tag at kernel.org, the RPi-Distro commits Alpine builds from), used when Alpine no longer serves the package at the locked version.
 
-**The LeandrOS APK repository.** Packages that need LeandrOS-specific patches are not ports in this tree: they ship as APKs from a public, signed Alpine repository, [forain/leandros-apk](https://github.com/forain/leandros-apk), built by GitHub Actions and served from GitHub Pages (`https://forain.github.io/leandros-apk/edge/leandros`, the line written to the image's `/etc/apk/repositories`). `leandros` is a third repository beside `main` and `community` in [`alpine-lock.py`](../../scripts/alpine-lock.py): its index signature is verified against the key in [`ports/apk/keys`](../../ports/apk/keys) (`LEANDROS_APK_KEY` names another), Alpine's own indexes against Alpine's keys in [`ports/alpine/keys`](../../ports/alpine/keys/README.md). The signed index vouches for a package's control part and that for its data part (`datahash`); both are checked before a package enters a lock, and the lock's sha256 is the pin afterwards. `LEANDROS_APK_URL` points a build at another copy, including a `file://` mirror for offline builds or packages from a pull request (`alpine-lock.py mirror <arch>` writes one into `LEANDROS_APK_MIRROR`). Today it carries `e2fsprogs-leandros` (the undo-durable and shrink-guard patches the installer's ext4 shrink needs), the patched `xdg-desktop-portal-leandros` (taken by the [portal](../../ports/portal/) port build), and on aarch64 `rpi-ffmpeg9-*`, FFmpeg 9.1 with the Raspberry Pi patch set (V4L2 request HEVC hwaccel, `hevc_v4l2m2m`, SAND frames), which replaces the `ffmpeg-lib*` names. Alpine's `ffmpeg8-libavcodec` (`libavcodec.so.62`) is installed beside it on both arches for software that still links the older libavcodec; x86_64 uses stock Alpine FFmpeg. New custom userland goes into that repository, not into a new `ports/` directory.
+**The LeandrOS APK repository.** Packages that need LeandrOS-specific patches are not ports in this tree: they ship as APKs from a public, signed Alpine repository, [forain/leandros-apk](https://github.com/forain/leandros-apk), built by GitHub Actions and served from GitHub Pages (`https://forain.github.io/leandros-apk/edge/leandros`, the line written to the image's `/etc/apk/repositories`). `leandros` is a third repository beside `main` and `community` in [`alpine-lock.py`](../../scripts/alpine-lock.py): its index signature is verified against the key in [`ports/apk/keys`](../../ports/apk/keys) (`LEANDROS_APK_KEY` names another), Alpine's own indexes against Alpine's keys in [`ports/alpine/keys`](../../ports/alpine/keys/README.md). The signed index vouches for a package's control part and that for its data part (`datahash`); both are checked before a package enters a lock, and the lock's sha256 is the pin afterwards. `LEANDROS_APK_URL` points a build at another copy, including a `file://` mirror for offline builds or packages from a pull request (`alpine-lock.py mirror <arch>` writes one into `LEANDROS_APK_MIRROR`). Today it carries `e2fsprogs-leandros` (the undo-durable and shrink-guard patches the installer's ext4 shrink needs), the patched `xdg-desktop-portal-leandros`, `mesa-leandros` ([Mesa](../graphics/mesa.md)), the COSMIC rebuilds `cosmic-*-leandros` behind the metapackage `cosmic-leandros` ([Desktop](../desktop/README.md)), `mame-leandros` ([below](#mame)), and on aarch64 `rpi-ffmpeg9-*`, FFmpeg 9.1 with the Raspberry Pi patch set (V4L2 request HEVC hwaccel, `hevc_v4l2m2m`, SAND frames), which replaces the `ffmpeg-lib*` names. Alpine's `ffmpeg8-libavcodec` (`libavcodec.so.62`) is installed beside it on both arches for software that still links the older libavcodec; x86_64 uses stock Alpine FFmpeg. New custom userland goes into that repository, not into a new `ports/` directory.
 
 **Fetch retries.** Host-side fetches (curl, wget and git in `build-all.sh`, the port fetchers, `alpine-lock.py`, the soundfont) go through [`scripts/lib/netretry.sh`](../../scripts/lib/netretry.sh) and `netretry.py`: five attempts with 1 to 8 s backoff, on transient failures only (DNS, connect, timeout, HTTP 429 and 5xx), because the build hosts' resolver occasionally drops replies under load. A 404 or a checksum failure is never retried. Inside the Alpine build containers `apk`, `pip` and `wget` retry the same way (`net_apk`, `net_pip`, `net_shim`; an unsatisfiable dependency fails at once).
 
 **`build-all.sh` exit status.** A failing build step now fails the script (`phase()` no longer runs its step in a context that swallows the exit status), so a half-built image cannot pass as a build.
 
-**COSMIC binary cache.** The COSMIC cargo builds (cosmic-apps, the applets, the panel applets, the installer, cosmic-comp, cosmic-idle) sit behind a content-keyed cache, [`scripts/lib/cosmic-cache.sh`](../../scripts/lib/cosmic-cache.sh). The key is a hash of the scripts and patches, the source tree contents (and git HEAD and status), the generated cargo config, the toolchain wrappers, rustc and cargo versions, the build environment and a listing of the sysroot it links (`alpine-dev` rewrites sysroot files at every build, so a content listing, not an mtime, decides). On a hit the cached binaries are staged into the tree's `target/m6-out` ([`scripts/lib/m6out.sh`](../../scripts/lib/m6out.sh); `LEANDROS_M6_OUT` overrides, the old shared directory is only a per-file fallback baseline) and cargo does not run; on a miss the build runs and the binaries are stored by key (`[cosmic-cache] hit|miss <label> <arch> <key8>` is logged; `flock` serialises two trees that miss at once; the newest 6 keys per binary are kept). Two things keep the cargo target directories shared between trees: the apps link a content-named, shared `ssp_guard` object instead of a per-tree path (the per-tree rustflag used to re-hash about 640 crates in every tree, about 18 GB per hour of cache growth), and `cosmic-apps` builds one cargo target directory per libcosmic revision, grouping apps whose `Cargo.lock` pins the same one.
+**COSMIC binary cache.** COSMIC comes from packages; `LEANDROS_COSMIC_FROM_SOURCE=1` builds it from source instead. Those cargo builds (cosmic-apps, the applets, the panel applets, the installer, cosmic-comp, cosmic-idle) sit behind a content-keyed cache, [`scripts/lib/cosmic-cache.sh`](../../scripts/lib/cosmic-cache.sh). The key is a hash of the scripts and patches, the source tree contents (and git HEAD and status), the generated cargo config, the toolchain wrappers, rustc and cargo versions, the build environment and a listing of the sysroot it links (`alpine-dev` rewrites sysroot files at every build, so a content listing, not an mtime, decides). On a hit the cached binaries are staged into the tree's `target/m6-out` ([`scripts/lib/m6out.sh`](../../scripts/lib/m6out.sh); `LEANDROS_M6_OUT` overrides, the old shared directory is only a per-file fallback baseline) and cargo does not run; on a miss the build runs and the binaries are stored by key (`[cosmic-cache] hit|miss <label> <arch> <key8>` is logged; `flock` serialises two trees that miss at once; the newest 6 keys per binary are kept). Two things keep the cargo target directories shared between trees: the apps link a content-named, shared `ssp_guard` object instead of a per-tree path (the per-tree rustflag used to re-hash about 640 crates in every tree, about 18 GB per hour of cache growth), and `cosmic-apps` builds one cargo target directory per libcosmic revision, grouping apps whose `Cargo.lock` pins the same one.
 
 ### In-guest builds: apk without containers
 
@@ -68,7 +69,7 @@ apk-tools-static and alpine-keys are pinned by version and sha256. It runs as a
 
 | Image path | What |
 |---|---|
-| `/usr/sbin/apk.static` | apk-tools 2.14.6, statically linked: it runs on LeandrOS as-is |
+| `/usr/sbin/apk.static` | apk-tools, statically linked: it runs on LeandrOS as-is |
 | `/usr/sbin/alpine-sysroot` | `alpine-sysroot [--arch A] ROOT PKG...`: seeds `ROOT/etc/apk` with the keys, repositories and `resolv.conf`, then runs `apk.static --root ROOT [--initdb] --arch <native> add PKG...` |
 | `/etc/apk/keys`, `/etc/apk/repositories` | the Alpine release keys, and the locked release's main + community over https |
 | `/etc/ssl/certs/ca-certificates.crt`, `/etc/ssl/cert.pem` | Alpine's CA bundle. The image had no CA store before; Firefox uses NSS's own |
@@ -122,20 +123,8 @@ provide and then hit the file conflict). An image refresh (pi_sync, the installe
 deploy) rewrites `installed` and `world`: files of user-installed packages stay on disk but the
 database forgets them. [scripts/apkroot-smoke.sh](../../scripts/apkroot-smoke.sh) drives it.
 
-Running Alpine binaries *outside* a chroot, against the guest's libc, is a separate matter:
-
-- `DT_NEEDED libc.musl-<arch>.so.1` needs neither a rewrite nor a symlink for the dynamic
-  linker. musl's `load_library` treats any `libc.*` name as itself (the reserved-name check
-  in `ldso/dynlink.c`), and the guest's interpreter is that same musl.
-- (Obsolete: the guest `libc.so` exports exactly the then-current Alpine musl's dynamic symbols, including
-  `__stack_chk_guard`; no preload is needed.) The old obstacle was aarch64's `__stack_chk_guard`, which the guest `libc.so` does not
-  export. This was the (since retired) zig-built libc's ld.lld visibility problem recorded in the musl-dynamic notes.
-  Until libc exports it, use `LD_PRELOAD=/usr/lib/libleandros_ssp.so.1` for such binaries.
-  The repackaged ports keep their `patchelf` rewrite, which is still the right tool for
-  shipping into the image.
-- This was verified in-guest on 2026-10-12. Alpine's `make` run from an unjailed root works
-  on x86_64. On aarch64 it fails with `__stack_chk_guard: symbol not found`, and works with
-  the preload.
+Alpine binaries also run *outside* a chroot: the guest's libc is Alpine's own `musl` package ([libc.md](libc.md#alpine-musl-as-the-runtime-libc)),
+so they run as they are, without a rewrite or a preload.
 
 Verified on 2026-10-12 on both architectures, aarch64 under HVF and x86_64 under TCG on the
 Mac:
@@ -160,12 +149,7 @@ It also needed one f2fs fix: `rename` keeps `DT_LNK`.
 
 Known gaps:
 
-- **`/proc` inside a chroot.** It does not appear, and `mount -t proc` onto the root fails.
-  Busybox `readlink /proc/self/exe` fails there.
-- **Path length.** Paths are limited to 255 bytes, and that limit includes the jail
-  prefix, so keep `LEANDROS_ALPINE_DIR` short.
-- **f2fs symlinks to tmpfs.** An f2fs symlink whose target is on tmpfs (`/tmp`) does not
-  resolve.
+- **`/proc` inside a chroot.** The helper does not mount it; `mount -t proc` into the root works.
 - **`/usr/sbin` on `PATH`.** The root shell's `PATH` is only `/bin`, so call
   `/usr/sbin/alpine-sysroot` by full path.
 - **Copy cost.** Each run copies the base root (about 7 MiB) and every `-v` directory.
@@ -174,31 +158,32 @@ Known gaps:
 
 | Port | Contents | Notes |
 |---|---|---|
-| [mesa](../../ports/mesa/) | the GPU Mesa ship-set: Zink, virgl and softpipe gallium drivers (+ v3d for the Raspberry Pi 5), the Venus Vulkan ICD and loader, built in an Alpine container; two patches; `gpuprobe` | [NOTES.md](../../ports/mesa/NOTES.md), [../graphics/mesa.md](../graphics/mesa.md) |
-| [gl-stack](../../ports/gl-stack/) | GL support libraries, the shared cross toolchain wrappers and meson cross files, and test clients (`kmscube`); the history of the first dynamic binaries | [NOTES.md](../../ports/gl-stack/NOTES.md) |
+| [mesa](../../ports/mesa/) | build scripts for libdrm, libffi and libwayland (cross sysroot); Mesa itself is the `mesa-leandros` package | [NOTES.md](../../ports/mesa/NOTES.md), [../graphics/mesa.md](../graphics/mesa.md) |
+| [gl-stack](../../ports/gl-stack/) | GL support libraries, the shared cross toolchain wrappers and meson cross files; the history of the first dynamic binaries | [NOTES.md](../../ports/gl-stack/NOTES.md) |
+| [gputests](../../ports/gputests/) | the GPU test tools `gpuprobe`, `es31test`, `vkprobe`, `vkquery` | [build.sh](../../ports/gputests/build.sh) |
 | [input-stack](../../ports/input-stack/) | the **libseat / libudev shims** (libinput, libevdev, mtdev, libxkbcommon, pixman, libdisplay-info, xkeyboard-config are Alpine packages: `ports/alpine/world`, -dev halves via `scripts/alpine-dev.py`) | [NOTES.md](../../ports/input-stack/NOTES.md), [../input.md](../input.md) |
-| [busd](../../ports/busd/) | the session D-Bus broker actually used, and its five patches | [README.md](../../ports/busd/README.md), [../desktop/session.md](../desktop/session.md#busd) |
-| [dbus](../../ports/dbus/) | the reference `dbus-daemon` runtime notes, a zbus test client, and the **session package**: `dbus-run-session`, `session.conf`, the `.service` files | [RUNTIME-NOTES.md](../../ports/dbus/RUNTIME-NOTES.md) |
-| [sysbus](../../ports/sysbus/) | `leandros-sysbus`: login1, locale1, UPower, power-profiles, PolicyKit1, RealtimeKit1, and the `probe` client | [README.md](../../ports/sysbus/README.md) |
+| [busd](../../ports/busd/) | the session D-Bus broker and its patches | [README.md](../../ports/busd/README.md), [../desktop/session.md](../desktop/session.md#busd) |
+| [dbus](../../ports/dbus/) | the reference `dbus-daemon` runtime notes, a zbus test client, the **session package** (`dbus-run-session`, `session.conf`, the `.service` files) and the system bus's configuration (`system-pkg`) | [RUNTIME-NOTES.md](../../ports/dbus/RUNTIME-NOTES.md) |
+| [sysbus](../../ports/sysbus/) | `leandros-sysbus`: login1, locale1, timedate1, UPower, power-profiles, PolicyKit1, RealtimeKit1, NetworkManager, BlueZ, PackageKit, SwitcherooControl, the accessibility bus, and the `probe` client | [README.md](../../ports/sysbus/README.md) |
 | [greetd](../../ports/greetd/) | upstream greetd, its config, its launchers, linked against Alpine's real Linux-PAM (stack in `/etc/pam.d/greetd`) | [README.md](../../ports/greetd/README.md), [../desktop/login.md](../desktop/login.md) |
-| [cosmic-greeter](../../ports/cosmic-greeter/) | greeter build configuration (`--no-default-features`), and why there is no patch | [README.md](../../ports/cosmic-greeter/README.md) |
+| [cosmic-greeter](../../ports/cosmic-greeter/) | notes on the greeter's build configuration (shipped as `cosmic-greeter-leandros`), and why there is no patch | [README.md](../../ports/cosmic-greeter/README.md) |
 | [cosmic-session](../../ports/cosmic-session/) | session build recipe, and the retired `env_rx` patch with its retirement measurement | [README.md](../../ports/cosmic-session/README.md) |
-| [cosmic-comp](../../ports/cosmic-comp/) | the one approved COSMIC patch (closed-window texture leak) and its build | [README.md](../../ports/cosmic-comp/README.md) |
+| [cosmic-comp](../../ports/cosmic-comp/) | the three cosmic-comp patches (closed-window texture leak, two for powered-off outputs) and a source build | [README.md](../../ports/cosmic-comp/README.md) |
 | [cosmic-wgpu](../../ports/cosmic-wgpu/) | rebuilds the libcosmic clients with iced's wgpu renderer, by feature flags only | [build-wgpu-clients.sh](../../ports/cosmic-wgpu/build-wgpu-clients.sh) |
-| [pop-launcher](../../ports/pop-launcher/) | the launcher's search backend, unmodified | [README.md](../../ports/pop-launcher/README.md) |
-| [cosmic-applets-panel](../../ports/cosmic-applets-panel/) | the upstream panel applets (time, battery, notifications, status-area, workspaces, input-sources, a11y, app-list) with their `.desktop` files, staged together or not at all | [build.sh](../../ports/cosmic-applets-panel/build.sh), [../desktop/session.md](../desktop/session.md#the-panel-and-its-applets) |
-| [cosmic-applet-power](../../ports/cosmic-applet-power/), [cosmic-applet-bluetooth](../../ports/cosmic-applet-bluetooth/) | the power and Bluetooth applets; the latter links `libdbus-1.so.3` from Alpine's dbus-libs (client library only, sha256-pinned) | [../desktop/session.md](../desktop/session.md#the-panel-and-its-applets) |
-| [cosmic-apps](../../ports/cosmic-apps/) | cosmic-files, cosmic-edit and cosmic-screenshot (epoch-1.3.0, no gvfs or io-uring) with icons | [../desktop/session.md](../desktop/session.md#the-panel-and-its-applets) |
+| [pop-launcher](../../ports/pop-launcher/) | notes on the launcher's search backend (an Alpine package) | [README.md](../../ports/pop-launcher/README.md) |
+| [cosmic-applets-panel](../../ports/cosmic-applets-panel/) | the panel's `plugins_wings` file (adds the workspaces applet), and a source build of the upstream applets | [build.sh](../../ports/cosmic-applets-panel/build.sh), [../desktop/session.md](../desktop/session.md#the-panel-and-its-applets) |
+| [cosmic-applet-power](../../ports/cosmic-applet-power/), [cosmic-applet-bluetooth](../../ports/cosmic-applet-bluetooth/) | source builds of the power and Bluetooth applets (the image uses Alpine's `cosmic-applets`) | [../desktop/session.md](../desktop/session.md#the-panel-and-its-applets) |
+| [cosmic-apps](../../ports/cosmic-apps/) | source builds of the COSMIC applications (the image uses packages) | [../desktop/session.md](../desktop/session.md#the-panel-and-its-applets) |
 | ripgrep (vanilla Alpine package, [lock](../../ports/alpine/)) | `rg`, behind the `grep` shim | [programs.md](programs.md) |
-| [portal](../../ports/portal/) | xdg-desktop-portal frontend (Alpine) + xdg-desktop-portal-cosmic (cross-built, unmodified) | [build.sh](../../ports/portal/build.sh), [../desktop/session.md](../desktop/session.md#the-desktop-portal) |
+| [portal](../../ports/portal/) | the portal configuration and a source build; the image uses the packages `xdg-desktop-portal-leandros` and `xdg-desktop-portal-cosmic` | [build.sh](../../ports/portal/build.sh), [../desktop/session.md](../desktop/session.md#the-desktop-portal) |
 | [apk](../../ports/apk/) | `apk.static`, `alpine-sysroot`, Alpine keys/repositories and a CA bundle for in-guest builds; `claude-code-install` and its `claude` launcher | [build.sh](../../ports/apk/build.sh), [In-guest builds](#in-guest-builds-apk-without-containers), [below](#the-claude-code-cli) |
 | git (vanilla Alpine package, [lock](../../ports/alpine/)) | git + git-remote-https, less, nano, OpenSSH's `sftp-server` and `/etc/terminfo`, symlinks in the staged tree become hard links in the image | [programs.md](programs.md#sshd) |
-| [pipewire](../../ports/pipewire/) | PipeWire + WirePlumber from Alpine (version per the lock; 1.6 at the time of writing), the `leandros-snd-sink` virtio-snd sink, `pipewire-pulse`, `cosmic-applet-audio`, a ScreenCast-enabled `cosmic.portal` | [build.sh](../../ports/pipewire/build.sh), [../audio.md](../audio.md) |
-| [gstreamer](../../ports/gstreamer/) | GStreamer 1.24.11 (core, plugins-base/good whitelist, gst-libav on FFmpeg 6.1) and the PipeWire plugin from Alpine (1.2.7 when this row was written; 1.6 on the edge lock), `gst-launch-1.0`/`gst-inspect-1.0`, a 30 s test clip, and the `-dev` files merged into the cross sysroot for cosmic-player's gstreamer-rs crates | this file |
-| iso-codes (vanilla Alpine package, [lock](../../ports/alpine/)) | Debian iso-codes 4.18.0 JSON tables (sha256-pinned) for Settings' Region page | [world](../../ports/alpine/world) |
+| [pipewire](../../ports/pipewire/) | PipeWire + WirePlumber from Alpine (version per the lock; 1.6 at the time of writing), the `leandros-snd-sink` virtio-snd sink, the `leandros-snd-source` microphone node, `pipewire-pulse`, a ScreenCast-enabled `cosmic.portal` | [build.sh](../../ports/pipewire/build.sh), [../audio.md](../audio.md) |
+| [gstreamer](../../ports/gstreamer/) | Alpine's GStreamer (core, plugins-base/good whitelist, gst-libav) and the patched PipeWire plugin, `gst-launch-1.0`/`gst-inspect-1.0`, a 30 s test clip, and the `-dev` files merged into the cross sysroot for cosmic-player's gstreamer-rs crates | this file |
+| iso-codes (vanilla Alpine package, [lock](../../ports/alpine/)) | the ISO JSON tables for Settings' Region page | [world](../../ports/alpine/world) |
 | kbd-bkeymaps (Alpine) + [kbd-keymaps](../../ports/kbd-keymaps/) | `/usr/share/bkeymaps/<dir>/<name>.bmap.gz` for `loadkmap` (aliases for kbd names such as `de-latin1`, `uk`); the README and `gen-defkeymap.py` (kernel default map) stay |
 | firefox (vanilla Alpine package, [lock](../../ports/alpine/)) | Alpine's prebuilt Firefox, its closure, FFmpeg and libpulse, the launcher and prefs | [below](#firefox) |
-| [sudo-rs](../../ports/sudo-rs/) | `su` and `sudo` (sudo-rs v0.2.15, dynamic musl, real Linux-PAM), five patches, `/etc/sudoers` and `/etc/shells` | [README.md](../../ports/sudo-rs/README.md), [../servers/security.md](../servers/security.md#su-and-sudo) |
+| [sudo-rs](../../ports/sudo-rs/) | `su` and `sudo` (sudo-rs, dynamic musl, real Linux-PAM), two patches, `/etc/sudoers` and `/etc/shells` | [README.md](../../ports/sudo-rs/README.md), [../servers/security.md](../servers/security.md#su-and-sudo) |
 | [brush](../../ports/brush/) | the pin and patches for the sibling brush checkout, and `sync.sh` | [README.md](../../ports/brush/README.md), [below](#brush) |
 | dosfstools, xfsprogs (vanilla Alpine packages, [lock](../../ports/alpine/)) | `mkfs.fat`, `mkfs.xfs` for disks-rs, found by bare name via /bin symlinks |
 | [openrm](../../ports/openrm/) | NVIDIA's open GPU resource manager built freestanding for the x86_64 kernel (feature `nvidia`) | [../hardware/pc.md](../hardware/pc.md) |
@@ -223,9 +208,7 @@ Known gaps:
   shared objects, because their consumers bind a C ABI, and need only `libc.so`. Their limits — no seatd broker, so the
   greeter's compositor must stay root — are recorded in
   [../desktop/limitations.md](../desktop/limitations.md#login-and-privilege).
-- **mesa**: Mesa 25.3.6, no LLVM. The early softpipe-only stage was built on the Mac with
-  clang; the current GPU stage (Zink, virgl, softpipe, the Venus ICD, optionally v3d and
-  NVK) is built natively in an Alpine container. Patch `0001` makes EGL report a missing
+- **mesa**: a package of forain/leandros-apk, see [Mesa](../graphics/mesa.md). Patch `0001` makes EGL report a missing
   robust-access extension as `EGL_BAD_ATTRIBUTE`, so wgpu-hal retries without robustness on
   hosts like ANGLE/Metal; patch `0002` stops virgl emitting triangle fans on GLES hosts,
   because ANGLE-on-MoltenVK draws only the first triangle of a fan (which painted magenta
@@ -235,10 +218,10 @@ Known gaps:
 
 - **cosmic-greeter / cosmic-session / cosmic-comp** document the zero-patch policy in
   practice: the greeter's patch replaced by a staging decision, the session's patch retired
-  after two kernel fixes with a before/after measurement, and the single approved compositor
-  patch with its upstream references and a "remove when upstream merges" note
-  ([../desktop/README.md](../desktop/README.md#almost-no-cosmic-source-patches)).
-- **cosmic-wgpu** turns on libcosmic's `wgpu` feature for the greeter, launcher,
+  after two kernel fixes with a before/after measurement, and the approved compositor
+  patches with their upstream references
+  ([../desktop/README.md](../desktop/README.md#few-cosmic-source-patches)).
+- **cosmic-wgpu** (source builds; the packages set the same features) turns on libcosmic's `wgpu` feature for the greeter, launcher,
   notifications, OSD, workspaces and files applet (Settings, App Library and the terminal
   already had it). wgpu's Vulkan and GLES backends are `dlopen`ed, so no `DT_NEEDED` changes;
   `/bin/gpu-env` decides the backend at run time. Panel applets stay on tiny-skia for the
@@ -250,15 +233,9 @@ Known gaps:
 - **dbus**: the reference `dbus-daemon` and a static zbus client were runtime-verified in
   Alpine containers on both architectures before anything was booted, which is how busd's
   routing was known to work on Linux when LeandrOS-side symptoms appeared.
-- **greetd**: three patches (`/proc/self/exe` re-exec, fakegreet's `canonicalize`, the
-  socket directory), a dynamic link against Alpine's real `libpam.so.0`, and a Landmines section worth reading before touching the login path
+- **greetd**: four patches (listed in [../desktop/login.md](../desktop/login.md)), a dynamic link against Alpine's real `libpam.so.0`, and a Landmines section worth reading before touching the login path
   ([../desktop/login.md](../desktop/login.md)).
-- **pop-launcher**: built at exactly the revision `cosmic-launcher` pins, because the JSON
-  wire protocol has no version field; plugins as hardlinks to the multicall binary.
-- **portal** and **pipewire** are both Alpine repackages plus one cross-built or compiled
-  LeandrOS piece (the COSMIC backend; the virtio-snd sink). The real `libpipewire-0.3.so.0`
-  replaces an inert stub that cosmic-settings-daemon and the portal backend were originally
-  linked against (same ABI, no rebuild). PipeWire's sink is the graph driver, timed like
+- **pipewire** is an Alpine repackage plus the LeandrOS sink and source nodes. The sink is the graph driver, timed like
   spa-alsa's timer-based scheduling against a `GET_DELAY` ioctl, rather than a blocking writer
   that would have kept the kernel spool full and spun a CPU.
 - **sysbus** is one binary with one subcommand per service, so busd's `.service` files are
@@ -270,8 +247,6 @@ Known gaps:
 
 ### Data ports
 
-- **iso-codes**: only the three tables locales-rs reads (~2 MB), from a sha256-pinned Debian
-  tarball.
 - **kbd-keymaps**: generated with kbd 2.10.0's `loadkeys -b`; `de` is deliberately an alias
   of `de-latin1`, because kbd's own `de` is the 7-bit DIN 66003 layout nobody writing
   `KEYMAP=de` on a UTF-8 system wants. The kernel's built-in map is Linux's
@@ -285,14 +260,14 @@ audio.
 
 **Sandboxes are on by default** (since 2026-11-08): the parent and fork server are unsandboxed; content, GMP (ClearKey), RDD, socket and utility processes run with `Seccomp: 2`, `NoNewPrivs: 1`, a user namespace (plus net and IPC where Firefox asks for them) and the void chroot. `LEANDROS_FIREFOX_SANDBOX=0` in `ports/firefox/firefox.sh` disables them. The kernel mechanisms are in [../kernel/namespaces.md](../kernel/namespaces.md#firefoxs-content-sandbox); the harness is `.claude/skills/run-leandros/ffsandbox.py`. `/etc/ld.so.conf` and `/etc/localtime` ship on disk because the sandbox policy reads them.
 
-**Gecko is not compiled.** Firefox is Alpine's prebuilt package, staged by mkfs from the lock `ports/alpine/<arch>.lock` together with its closure (GTK3, NSS, fonts, system FFmpeg and `libpulse`) like every other vanilla Alpine package ([above](#how-ports-are-built)); `ports/firefox/` holds only the launcher, the prefs file, the desktop entry and the icon list. The pinned version is whatever the lock says (161.0 on the edge lock at the time of writing). Libraries Firefox `dlopen`s rather than links (FFmpeg, `libpulse`) are invisible to a `DT_NEEDED` walk, so they are named in `ports/alpine/world` explicitly. Without FFmpeg, Firefox fell back to Cisco's OpenH264 plugin, a glibc build whose load failure crashed the media process; without `libpulse` there was no audio backend.
+**Gecko is not compiled.** Firefox is Alpine's prebuilt package, staged by mkfs from the lock `ports/alpine/<arch>.lock` together with its closure (GTK3, NSS, fonts, system FFmpeg and `libpulse`) like every other vanilla Alpine package ([above](#how-ports-are-built)); `ports/firefox/` holds only the launcher, the prefs file, the desktop entry and the icon list. The pinned version is whatever the lock says. Libraries Firefox `dlopen`s rather than links (FFmpeg, `libpulse`) are invisible to a `DT_NEEDED` walk, so they are named in `ports/alpine/world` explicitly. Without FFmpeg, Firefox fell back to Cisco's OpenH264 plugin, a glibc build whose load failure crashed the media process; without `libpulse` there was no audio backend.
 
 `/bin/firefox` ([firefox.sh](../../ports/firefox/firefox.sh)) refuses to start without a GPU
 renderer rather than let WebRender fall back to software, and
 [leandros-policy.js (+ leandros-tuning.js)](../../ports/firefox/leandros-policy.js) holds the distro policy (updates and telemetry off, the W+X pref); stock WebRender, Fission and VA-API are left on. The launcher is thin: it refuses to start without `/dev/dri/renderD128` (exit 78; `LEANDROS_FIREFOX_ALLOW_SOFTWARE=1` overrides for debugging), switches the sandboxes off only on `LEANDROS_FIREFOX_SANDBOX=0`, and otherwise leaves Firefox's own defaults to decide WebRender, Wayland, VA-API and the process model; the distro prefs are installed as `/usr/lib/firefox/defaults/pref/leandros-*.js`. Its RDD sandbox broker can read iHD's device attributes because sysfs stages `device`, `driver`, `irq`, `resource` and `modalias` in the DRM PCI directory. The rest (I/O and
 startup tuning for slow storage) is in leandros-tuning.js.
 
-**Fewer disk writes (lane quietio, lane ffchurn).** On the PC's USB 2.0 stick a write command costs up to 1 s and stalls the whole system, so the profile writes as little as it can: the disk cache is off (`browser.cache.disk.enable` false, memory cache 256 MiB), session store snapshots every 5 minutes instead of 15 s, Safe Browsing list downloads, telemetry, Normandy/studies, search and add-on update checks, speculative prefetch and Contile are off. `security.remote_settings.intermediates.enabled=false` stops the intermediate-CA preloading churn: on a new profile Remote Settings fetches the 1771 certificate attachments of `security-state/intermediates` and caches each as an IndexedDB Blob, i.e. one file and one `fsync` per certificate (PC boot 17: files 1..380, one about every 5 s, each fsync a multi-second F2FS checkpoint). Measured on a new profile in the first 6 minutes in QEMU on example.com: aarch64 4568 to 623 fsyncs and 1993 to 49 blob files, x86_64 4533 to 671. The certificates only help TLS servers that send an incomplete chain. Two prefs that did nothing were dropped: `services.settings.server=""` (release builds ignore any override of the server URL, so it never turned Remote Settings off) and `toolkit.storage.synchronous` (the pref does not exist in Firefox 136; IndexedDB runs WAL with `synchronous=NORMAL`, so a commit does not fsync, only WAL checkpoints and Blob files do). With `f2fs.fsync=lazy` ([filesystems.md](../servers/filesystems.md#performance-on-slow-media)) the remaining fsyncs return at once.
+**Fewer disk writes (lane quietio, lane ffchurn).** On the PC's USB 2.0 stick a write command costs up to 1 s and stalls the whole system, so the profile writes as little as it can: the disk cache is off (`browser.cache.disk.enable` false, memory cache 256 MiB), session store snapshots every 5 minutes instead of 15 s, Safe Browsing list downloads, telemetry, Normandy/studies, search and add-on update checks, speculative prefetch and Contile are off. `security.remote_settings.intermediates.enabled=false` stops the intermediate-CA preloading churn: on a new profile Remote Settings fetches the 1771 certificate attachments of `security-state/intermediates` and caches each as an IndexedDB Blob, i.e. one file and one `fsync` per certificate (PC boot 17: files 1..380, one about every 5 s, each fsync a multi-second F2FS checkpoint). Measured on a new profile in the first 6 minutes in QEMU on example.com: aarch64 4568 to 623 fsyncs and 1993 to 49 blob files, x86_64 4533 to 671. The certificates only help TLS servers that send an incomplete chain. Two prefs that did nothing were dropped: `services.settings.server=""` (release builds ignore any override of the server URL, so it never turned Remote Settings off) and `toolkit.storage.synchronous` (the pref does not exist; IndexedDB runs WAL with `synchronous=NORMAL`, so a commit does not fsync, only WAL checkpoints and Blob files do). With `f2fs.fsync=lazy` ([filesystems.md](../servers/filesystems.md#performance-on-slow-media)) the remaining fsyncs return at once.
 
 Bringing it up was a sustained kernel-compatibility exercise; the instructive defects were:
 the content process `_exit(127)`ing because `dup3` onto fds 5/6 of a socket fd was routed to
@@ -326,6 +301,8 @@ patch, so only one architecture's images had a `/bin/sh` whose `cmd & exec other
 | `0004` | `TryFrom<OpenFile> for Stdio` duplicates the shell's stdio instead of inheriting, so `cmd >&2` and `2>&1` go where they should when the shell's own stdio is redirected |
 | `0005` | a child is `chdir`ed into the shell's tracked cwd only when the process is not already there, so `su leandro -c …` started from root's `0700` home no longer fails every command with `EACCES` |
 | `0006` | `export` assigns and exports `NAME=value` / `NAME+=value` words that come out of an expansion (`export $(cat file)` used to export nothing, so the COSMIC Store never got its GPU variables) |
+| `0007` (interactive) | a late cursor-position reply no longer ends the shell |
+| `0007` (interp) | a compound command or function in a pipeline runs in a task with a shell of its own, so the next element is started while it runs; a broken pipe ends the element with 141 |
 
 All of these reproduce on Linux; each patch adds upstream tests (`brush-interactive-tests`,
 compat cases compared against bash), and the guest-side check is `scripts/shjobs.py`. Known
@@ -352,7 +329,7 @@ through KMS, or `/dev/fb0` as a fallback; DRM master is per VT, so both can run 
 KMS program started from a terminal inside the desktop is invisible on Linux too, which is why
 the Wayland path exists rather than a kernel exception
 ([lane-doomvis](../../artifacts/notes/lane-doomvis-2026-10-06.md)). DOOM's General MIDI music
-uses a pinned SoundFont. x86_64 audio clipping, from DOOM's own mixing, is open.
+uses a pinned SoundFont.
 
 ## MAME
 
@@ -363,8 +340,8 @@ version (0.285 today; autoupdate follows Alpine) plus our patch series: a musl c
 header and a `drawbgfx` guard. Alpine's own mame (SDL OSD) does not run here: it links desktop `libGL.so.1`, which
 `mesa-leandros` (EGL/GLES only) does not ship. The package is one static non-PIE binary with no runtime dependencies and
 CI builds it per arch with a ccache that survives re-runs (a cold build needs more than one run).
-Points worth knowing before touching the OSD: GENie needs `--PLATFORM` and an empty `ARCH=` in the sub-make; `USE_QTDEBUG`
-must be forced to 0 before `modules.lua` runs, with a stub `qtdbg_leandros` project satisfying the unconditional link;
+Points worth knowing before touching the OSD: GENie needs `--PLATFORM` and an empty `ARCH=` in the sub-make; the Qt
+debugger must be off before `modules.lua` runs, with a stub project satisfying the unconditional link;
 musl's `PAGE_SIZE` macro collides with MAME member names; version symbols need `extern const char[]`. ROM sets are zips in
 `/` (`mame -rompath / <game>`); the image builder copies a local `roms/captcomm.zip` for the tests, no ROM is in any repo.
 
@@ -433,7 +410,7 @@ alpine-run tmux                 # any other command of the Alpine root, as the c
   - **Mounts.** It mounts, idempotently, `proc` on `/proc`, `/dev`, `/tmp` and `/home` into
     the root. It also binds the caller's home when that lies outside `/home` (root's
     `/root`). Bun reads `/proc/self/exe` and aborts without it. The terminal is a
-    `/dev/pts` node. AF_UNIX sockets bind only on tmpfs.
+    `/dev/pts` node.
   - **Identity.** It appends the caller's `passwd` line and groups to the root's
     `/etc/passwd` and `/etc/group`, so `~`, `whoami` and `id` work.
   - **Dropping privileges.** It chroots, then drops every privilege before anything of the
@@ -443,11 +420,11 @@ alpine-run tmux                 # any other command of the Alpine root, as the c
     that is visible in the root (under `/home`, `/tmp` or the home). Otherwise it uses the
     home. It then runs the CLI with the caller's environment minus `LD_*`, and with
     `PATH`, `SHELL=/bin/bash`, `HOME`, `USER` and `LOGNAME` set for the root.
-  - **Why setuid.** The usual Linux ways of avoiding setuid do not work here.
+  - **Why setuid.**
     - Starting the musl binary outside the root through Alpine's loader breaks Bun, which
       reads its bundled code from `/proc/self/exe`.
     - The CLI needs Alpine's bash, ripgrep and git.
-    - `chroot` needs privilege, and there are no user namespaces.
+    - `mount` and `chroot` need privilege.
 - **No credential is ever placed in the image.** The network check
   ([scripts/claudecode-smoke.sh](../../scripts/claudecode-smoke.sh), step 5) uses a made-up
   API key and expects the server's `401 authentication_error`.
@@ -482,18 +459,18 @@ Alpine repackage, same recipe as `ports/pipewire` (`build-in-alpine.sh` in a con
 architecture, closure walk; ELFs unmodified, the runtime libc is Alpine musl). It stages `usr/lib/gstreamer-1.0` (53 plugins: no alsa/pulse/v4l2/soup/gtk/gl),
 `gst-plugin-scanner`, and `clip-mpeg4-vorbis.mkv` (30 s, MPEG-4 + Vorbis, generated in the container).
 GLib and FFmpeg are byte-identical to the copies the Firefox and PipeWire ports already stage, so the
-image grows by about 46 MiB (aarch64; the staged tree is 119 MiB before overlap). The same script
+image grows little; where a package owns the same library, the package's copy is kept. The same script
 installs `gstreamer-dev`, `gst-plugins-base-dev`, `glib-dev`, `util-linux-dev` and `pcre2-dev` and merges
 headers, `.pc` files and ELF-fixed linkable libraries into `m3-gl-stack/sysroot-<arch>` (`cp -n`, nothing
-is overwritten). `cosmic-player` (`ports/cosmic-apps`) builds against it with upstream default features.
+is overwritten), for a `cosmic-player` built from source.
 
-- `autoaudiosink` finds no sink (pipewiresink has rank NONE, there is no pulse/alsa plugin): the
-  `.desktop` file launches `env GST_PLUGIN_FEATURE_RANK=pipewiresink:PRIMARY cosmic-player`.
+- pipewiresink has rank NONE, so `autoaudiosink` picks it only with
+  `GST_PLUGIN_FEATURE_RANK=pipewiresink:PRIMARY` in the environment.
 - `gst-launch-1.0` needs `/usr/bin` on `PATH` (the serial shell's default `PATH` lacks it).
-- Verified on aarch64 only (QEMU, virgl): `gst-inspect-1.0` lists 53 plugins / 1007 features, a 30-buffer
+- Checked on aarch64 (QEMU, virgl): `gst-inspect-1.0` lists 53 plugins / 1007 features, a 30-buffer
   `videotestsrc ! fakesink` and the clip's demux/avdec_mpeg4/vorbisdec chain run, and
   `filesrc ! matroskademux ! vorbisdec ! audioconvert ! audioresample ! pipewiresink` streams into
-  `leandros_output` (cycles=424 in 7 s). x86_64 is not built or tested.
+  `leandros_output` (cycles=424 in 7 s).
 - **Patched port: gst-plugin-pipewire (vendored 1.6.12, rebased to match Alpine's PipeWire).** The plugin is rebuilt from vendored sources
   (`ports/gstreamer/data/gst-pipewire-1.6.12`, built by `build-in-alpine.sh`) with a deadlock patch:
   `on_param_changed` holds the PipeWire thread-loop lock while it waits for the buffer pool to activate,
