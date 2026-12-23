@@ -1119,7 +1119,7 @@ pub fn tmp_lazy_prepare(idx: usize, off: usize, len: usize) -> Option<u64> {
 /// `Failed to create memory pool.: Create(Os { code: 12, kind: OutOfMemory })`
 /// that kills the `smithay-clipboard` thread in every COSMIC session: a spawned
 /// thread's `MultiPool::new` reaches `MmapMut::map_mut` on a memfd it created
-/// itself. `install_dmabuf_vmo` and `dmabuf_obj_of` already pass a TGID
+/// itself. `dmabuf_fd_new` and `dmabuf_obj_of` already pass a TGID
 /// explicitly (the same lesson, learnt once in 36f62d0); `tgid_of` is
 /// idempotent, so they are unaffected.
 fn tmpfile_owner_of(pid: u32, fd: usize) -> Option<usize> {
@@ -1356,86 +1356,83 @@ fn exe_memfd_kind(pid: u32, tgid: u32, flags: u32, still: &dyn Fn() -> bool) -> 
     reopen_tmp_idx(pid, idx, flags)
 }
 
-/// Promote the tmpfs inode behind `fd` into a **borrowed dmabuf VMO** for the
-/// GEM object `handle`. Called by the PRIME_HANDLE_TO_FD syscall intercept
-/// right after opening an ephemeral `/tmp/dmabuf:<n>` node. Returns false on a
-/// bad/non-tmpfs fd. The gem `handle` is stored so PRIME_FD_TO_HANDLE can
-/// resolve fd -> handle. No user memory is touched.
+/// A new descriptor of `pid` on a dma-buf: a pool file without a name whose **borrowed VMO** holds the DRM object `obj`. It
+/// counts for the user as other files without a name do, so a full /tmp does not stop exports.
+/// `name` is what readlink of the descriptor shows (as deleted).
 ///
-/// TWO SHAPES, one entry point:
+/// `pages` are the exporter's frames, so that a MAP_SHARED mapping of the fd hits the very pages of the MAP_DUMB / VIRTGPU_MAP
+/// mapping. Empty: the object has NO guest pages (a pure host-side Venus blob). That export still has to succeed, because
+/// Mesa calls `vkGetMemoryFdKHR` for every swapchain image, and the fd's real job is to be a token that PRIME_FD_TO_HANDLE
+/// turns back into a GEM handle. It is safe because a borrowed VMO's page list is immutable: `vmo_acquire_frames`, the write
+/// path and `handle_ftruncate` all refuse to grow it, so no mmap gets zeroed frames that have nothing to do with the resource.
 ///
-///   * `phys != 0` — the export aliases the BO's contiguous buddy block
-///     (`phys .. phys + (1<<order)*4096`), so a MAP_SHARED mmap of this fd hits
-///     the very same physical pages as the MAP_DUMB / VIRTGPU_MAP device
-///     mapping (coherent). This is the dumb-buffer and guest-backed-blob case.
-///   * `phys == 0` — the BO has NO guest pages: a pure host-side Venus blob.
-///     The export still has to succeed, because Mesa calls `vkGetMemoryFdKHR`
-///     for every swapchain image and fails swapchain creation outright if it
-///     errors, and the fd's real job is to be a token that PRIME_FD_TO_HANDLE
-///     turns back into a GEM handle. The page list is left EMPTY, and what
-///     makes that safe rather than silently wrong is that a borrowed VMO's page
-///     list is immutable: `vmo_acquire_frames`, the write path and
-///     `handle_ftruncate` all refuse to grow it. Without those guards an mmap
-///     would have been satisfied with freshly allocated zeroed anonymous
-///     frames that have nothing to do with the host resource — a coherence bug
-///     that reads as a Vulkan bug.
+/// `len` is what fstat and lseek report (GBM/EGL and Mesa's kms_swrast check it): the resource's own size for a blob, the
+/// whole buddy block for a dumb buffer (see `prime_export_acquire`).
 ///
-/// `len` is what fstat/lseek report. It is the resource's own size for a blob
-/// and the whole buddy block for a dumb buffer (see `prime_export_acquire`);
-/// it never exceeds the frames listed, so the clamp in the read path and the
-/// bound in `vmo_acquire_frames` are both satisfiable.
-///
-/// The frames are NOT owned here (see `TmpVmo.borrowed`); the DRM layer frees
-/// the whole order-N block once the last reference goes.
-///
-/// **`obj` transfers ownership of one DRM reference into this slot.** The
-/// caller took it in `prime_export_acquire`; on success it is the slot's, and
-/// `vmo_free_slot` hands it back for release. **On failure (`false`) the caller
-/// still owns it** and must release it with `bo_release_exported`, or the
-/// buffer leaks for the rest of the boot.
-pub fn install_dmabuf_vmo(pid: u32, fd: usize, phys: usize, n_pages: usize, len: usize,
-                          obj: u32) -> bool {
-    // `n_pages` contiguous frames from `phys` (a buddy block's 2^order, or a
-    // GPU backend's exact page count); `phys == 0` is a token-only export.
-    let pages = if phys == 0 {
-        alloc::vec::Vec::new()
-    } else {
-        let mut v = alloc::vec::Vec::new();
-        if v.try_reserve_exact(n_pages).is_err() { return false; }
-        for i in 0..n_pages { v.push(phys + i * 4096); }
-        v
+/// The frames are NOT owned here (`TmpVmo::borrowed`); the DRM layer frees them once the last reference goes.
+/// **`obj` brings one DRM reference**, taken in `prime_export_acquire`: it is the file's from success on, and `vmo_free_slot`
+/// hands it back for release. **After an error it is still the caller's**, for `bo_release_exported`.
+pub fn dmabuf_fd_new(pid: u32, name: &[u8], pages: alloc::vec::Vec<usize>, len: usize, obj: u32, cloexec: bool) -> Result<usize, i32> {
+    let cred = cred_of(pid);
+    let pid = sched::tgid_of(pid); // tables are per process; exports come from render threads
+    let pages = PageIdx::from_vec(pages).ok_or(-12)?;
+    let pos = tmpofd::alloc(0).ok_or(-23)?;
+    let kind = {
+        let mut tmp = TMP_FILES.lock();
+        let Some(idx) = tmp_free_slot(&mut tmp) else {
+            let full = tmp.count() >= MAX_TMP_FILES - tmppool::LIMITS.reserve; // else the user has its share
+            drop(tmp);
+            tmpofd::put(pos);
+            if full { tmpfs_pool_full(); }
+            return Err(-28); // ENOSPC
+        };
+        tmp.claim_nameless(idx, name);
+        (tmp[idx].uid, tmp[idx].gid, tmp[idx].mode, tmp[idx].len) = (cred.euid, cred.egid, 0o600, len);
+        tmp_stamp_new(&mut tmp[idx]);
+        TMP_VMOS.lock()[idx] = Some(TmpVmo {
+            pages, len, seals: 0, is_memfd: true, mname: [0; 32], mnlen: 0,
+            borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0,
+        });
+        // The descriptor's reference, before anybody can take the slot for one to collect.
+        let kind = VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: pos };
+        tmp_fdref_inc(&kind);
+        kind
     };
-    install_dmabuf_vmo_pages(pid, fd, pages, len, obj)
+    let desc = ofd::alloc();
+    let r = {
+        let mut tbls = TblSlot::new();
+        match get_or_create(pid, &mut tbls) {
+            None => Err(-23), // ENFILE
+            Some(tbl) => match tbl.alloc_fd() {
+                None => Err(tbl.no_fd),
+                Some(fd) => {
+                    tbl.fds.set_counted(fd, FdEntry { kind, flags: O_RDWR | if cloexec { O_CLOEXEC } else { 0 }, in_use: true, ofd: desc });
+                    Ok(fd)
+                }
+            },
+        }
+    };
+    if r.is_err() {
+        if desc != 0 { ofd::put(desc); }
+        tmpofd::put(pos);
+        let VnodeKind::TmpFile { idx, .. } = kind else { return r };
+        let mut tmp = TMP_FILES.lock();
+        // The object's reference stays with the caller: the VMO goes without `vmo_free_slot`.
+        TMP_VMOS.lock()[idx] = None;
+        tmp_fdref_dec(&kind);
+        tmp.release(idx);
+    }
+    r
 }
 
-/// [`install_dmabuf_vmo`] over an explicit page list, for a buffer whose
-/// backing is not one contiguous range (a scattered virgl resource, L1.10).
-/// Same ownership rules: the pages stay the exporter's (`borrowed`).
-pub fn install_dmabuf_vmo_pages(pid: u32, fd: usize, pages: alloc::vec::Vec<usize>, len: usize,
-                                obj: u32) -> bool {
-    let idx = match tmpfile_owner_of(pid, fd) { Some(i) => i, None => return false };
-    let pages = match PageIdx::from_vec(pages) { Some(p) => p, None => return false };
-    // Lock order FD_TABLES -> TMP_FILES -> TMP_VMOS (FD_TABLES already released
-    // by tmpfile_owner_of). Set the inode length so fstat/lseek report the
-    // buffer size (GBM/EGL fstat the dmabuf to validate it; Mesa's kms_swrast
-    // PRIME importer lseeks to SEEK_END and gives up if that fails).
-    let mut tmp = TMP_FILES.lock();
-    let mut vmos = TMP_VMOS.lock();
-    // Never overwrite a live VMO. The slot belongs to an ephemeral node the
-    // caller opened one instruction ago, so this cannot fire today — but if it
-    // ever did, the displaced slot's DRM reference would be dropped on the
-    // floor and its buffer pinned for the rest of the boot. Refusing hands the
-    // caller back a failure it already knows how to unwind.
-    if vmos[idx].is_some() {
-        return false;
+/// The `n` contiguous frames from `phys` as a page list for [`dmabuf_fd_new`]; none for `phys` 0. None: no memory.
+pub fn dmabuf_frames(phys: usize, n: usize) -> Option<alloc::vec::Vec<usize>> {
+    let mut v = alloc::vec::Vec::new();
+    if phys != 0 {
+        v.try_reserve_exact(n).ok()?;
+        v.extend((0..n).map(|i| phys + i * 4096));
     }
-    tmp[idx].len = len;
-    tmp[idx].on = TmpMnt::Off;
-    vmos[idx] = Some(TmpVmo {
-        pages, len, seals: 0, is_memfd: true, mname: [0; 32], mnlen: 0,
-        borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0,
-    });
-    true
+    Some(v)
 }
 
 /// The BO **object** id a dmabuf fd holds its reference on — the lifetime
@@ -9859,9 +9856,8 @@ fn tmp_links(input: &[u8], follow_final: bool, hops: &mut u32, work: &mut usize)
 ///
 /// Lock order is the established FD_TABLES → TMP_FILES.
 ///
-/// A dmabuf export's slot dies HERE, on the last close of the exported fd: the
-/// PRIME intercept unlinks `/tmp/dmabuf:<n>` immediately, so the node is
-/// nameless and this is the only site that can collect it. The DRM reference is
+/// A dmabuf export's slot dies HERE, on the last close of the exported fd: it
+/// never had a name (`dmabuf_fd_new`), so this is the only site that can collect it. The DRM reference is
 /// therefore dropped after the `TMP_FILES` guard, at the bottom of this
 /// function — never inside it (see `DMABUF_RELEASE`).
 fn tmp_release_ephemeral(idx: usize) {

@@ -257,12 +257,15 @@ Not measured yet, so both knobs below stay off by default.
   with a name are charged by the page, as before.
 * **Built-in trees** (`tmpfs.builtin=all`, or a list of `tmp`, `shm`, `run`): at boot, before any program, each named tree gets a
   memfs instance as an alias mount over the pool's root; `/run/user` is a directory of `/run` then. The mount tables show the
-  instance only. `mount -t tmpfs` onto such a tree still only sets its flags. The kernel's own pool files (`/tmp/dmabuf:N`,
-  `/tmp/memfd:NAME`, `/proc` snapshots) name the pool directly and are not affected.
+  instance only. `mount -t tmpfs` onto such a tree still only sets its flags. The kernel's own pool files are not affected: dma-bufs
+  and `/proc` snapshots never have a name, `/tmp/memfd:NAME` names the pool directly.
 * **umount** of a tmpfs is EBUSY while a task of the same mount namespace has its cwd or root inside, whatever other mounts the
   instance has; a cwd of another namespace with the same text no longer counts. A cwd or root set before
   the mount was made lies below it and does not count either (`sched::cwd_or_root_in`). Open files and mappings, those of the
   pool too (`VmaRegion::via`), hold the mount they were opened through.
-* **Still on the pool:** dma-buf exports, `/proc` snapshots, and memfds and the built-in trees by default.
+* **Still on the pool:** memfds and the built-in trees by default, and dma-buf exports and `/proc` snapshots always. Those two use the
+  pool as a table of open files only: slots without a name, found by descriptor. With both knobs on nothing
+  a program names is in the pool, so what users keep in /tmp does not limit it. A table of their own would be the same
+  code again, so what goes away with the defaults is the name index of `tmppool.rs`, not the slots.
 * **To flip the defaults:** `runtests.py <arch> <tag> --suite memfsall`, then `/bin/memfdbench` with `memfd.memfs=0` and `=1` on
   the same build (create+mmap+fault and the wl_shm pattern must not be slower), on both architectures.

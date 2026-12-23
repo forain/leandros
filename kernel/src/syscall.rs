@@ -18368,7 +18368,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // GEM handle into a real fd. Both BO kinds resolve here: a dumb buffer or a
     // guest-backed blob exports an fd whose frames ARE its pages, while a pure
     // host-side Venus blob exports a token fd with no pages (see
-    // `prime_export_acquire` and `install_dmabuf_vmo`).
+    // `prime_export_acquire` and `dmabuf_fd_new`).
     // struct drm_prime_handle { u32 handle@0; u32 flags@4; s32 fd@8; } = 12 bytes.
     const DRM_IOCTL_PRIME_HANDLE_TO_FD: usize = 0xC00C642D;
     use syncfile_ioctl::DRM_MAJOR;
@@ -18383,12 +18383,12 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // fork+exec, and a greeter that outlived its compositor pinned them.
         const DRM_CLOEXEC: u32 = 0x2;
         let prime_flags = match sched::uaccess::read_user::<u32>(arg + 4) { Some(v) => v, None => return -14 };
-        let open_cloexec: u64 = if prime_flags & DRM_CLOEXEC != 0 { 0x8_0000 } else { 0 };
+        let open_cloexec = prime_flags & DRM_CLOEXEC != 0;
         // The handle is one of the open behind `fd`, which must be a DRM node.
         let drm = match vfs::device_ref(pid, fd, DRM_MAJOR) { Ok(d) => d, Err(e) => return e };
         let open_id = drm.open_id();
         // Takes ONE reference on the BO object, which this syscall now owns and
-        // must dispose of on every path: `install_dmabuf_vmo` accepts it on
+        // must dispose of on every path: `dmabuf_fd_new` accepts it on
         // success, `bo_release_exported` takes it back on failure. That
         // reference is what makes the exported fd keep the buffer alive across
         // GEM_CLOSE — without it, `read(fd)` after a close walked frames the
@@ -18404,85 +18404,29 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // existing slot already holds its own reference on the object, so
         // the one just acquired goes straight back.
         if drivers::i915::prime_dedup(backing.obj) {
-            if let Some(nfd) = vfs::dmabuf_share_existing(pid, backing.obj, open_cloexec != 0) {
+            if let Some(nfd) = vfs::dmabuf_share_existing(pid, backing.obj, open_cloexec) {
                 drivers::drm_device_interface::bo_release_exported(backing.obj);
                 return if sched::uaccess::write_user(arg + 8, nfd as i32) { 0 } else { -14 };
             }
         }
-        // Open an ephemeral tmpfs node (same path memfd_create uses) to get a real
-        // fd + owner slot, then promote that slot to a borrowed dmabuf VMO whose
-        // frames ARE the dumb buffer's pages.
+        // A file without a name, whose frames ARE the buffer's pages.
         static DMABUF_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        let (path, newfd) = loop {
-            let n = DMABUF_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let mut path = [0u8; 32];
-            let prefix = b"/tmp/dmabuf:";
-            path[..prefix.len()].copy_from_slice(prefix);
-            let mut plen = prefix.len();
-            // append decimal n
-            let mut digits = [0u8; 10]; let mut dn = 0usize; let mut v = n;
-            loop { digits[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; if v == 0 { break; } }
-            while dn > 0 { dn -= 1; path[plen] = digits[dn]; plen += 1; }
-            let open_msg = make_vfs_msg(vfs::VFS_OPEN, &[
-                path.as_ptr() as u64,
-                0x0c2u64 | open_cloexec, // O_RDWR|O_CREAT|O_EXCL [|O_CLOEXEC]
-                0o600u64,
-            ]);
-            // A new file always: a name somebody has taken is passed over (the pool is finite, so this ends).
-            match vfs_reply_val(&vfs::handle(&open_msg, pid)) { -17 => {} r => break (path, r) }
-        };
-        if newfd < 0 {
-            // The BO reference is ours and there is now nothing to give it to.
-            drivers::drm_device_interface::bo_release_exported(backing.obj);
-            return newfd;
-        }
-        // The tmpfs fd table is keyed by TGID: vfs::handle canonicalises caller_pid
-        // via sched::tgid_of, so the fd just opened lives in the *process* table,
-        // not this thread's. install_dmabuf_vmo/dmabuf_obj_of index the table
-        // directly (find_tbl, no remap), so they MUST be handed the same TGID — a
-        // compositor issues PRIME from a render thread whose TID != TGID (this is
-        // exactly why cosmic-comp's first few exports, on the main thread, worked
-        // and every later one on the render thread failed to install). Unlinking
-        // the name still goes through vfs::handle, so it takes the raw pid.
-        let vpid = sched::tgid_of(pid);
+        let name = alloc::format!("/tmp/dmabuf:{}", DMABUF_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed));
         let n_pages = if backing.pages != 0 { backing.pages } else { 1usize << backing.order };
         // L1.10: a scattered virgl buffer (phys 0) exports its frame list.
         let sg_pages = if backing.phys == 0 {
             drivers::drm_device_interface::sg_pages_of_obj(backing.obj)
         } else { None };
-        let installed = match sg_pages {
-            Some(pages) => vfs::install_dmabuf_vmo_pages(vpid, newfd as usize, pages,
-                                                          backing.len, backing.obj),
-            None => vfs::install_dmabuf_vmo(vpid, newfd as usize, backing.phys, n_pages,
-                                            backing.len, backing.obj),
+        let made = sg_pages.or_else(|| vfs::dmabuf_frames(backing.phys, n_pages)).ok_or(-12)
+            .and_then(|pages| vfs::dmabuf_fd_new(pid, name.as_bytes(), pages, backing.len, backing.obj, open_cloexec));
+        let newfd = match made {
+            Ok(fd) => fd,
+            Err(e) => {
+                // The BO reference is still ours and there is nothing to give it to.
+                drivers::drm_device_interface::bo_release_exported(backing.obj);
+                return e as isize;
+            }
         };
-        if !installed {
-            // Never leak the ephemeral node/fd on the failure path: close the fd
-            // (drops the pool slot) and unlink the name. Without this a failed
-            // export would pin a /tmp slot + one of the 64 process fds forever,
-            // and a per-frame compositor would exhaust both within a second.
-            let close_msg = make_vfs_msg(vfs::VFS_CLOSE, &[newfd as u64]);
-            let _ = vfs::handle(&close_msg, pid);
-            let unlink_msg = make_vfs_msg(vfs::VFS_UNLINK, &[path.as_ptr() as u64]);
-            let _ = vfs::handle(&unlink_msg, pid);
-            // The slot never took the reference (that is what `false` means),
-            // so it is still ours. Released AFTER the close/unlink, not before,
-            // so the two dispositions cannot interleave: on this path the slot
-            // holds no `dmabuf_obj`, the close releases nothing, and this is
-            // the one and only drop.
-            drivers::drm_device_interface::bo_release_exported(backing.obj);
-            return -12; // ENOMEM / install failed
-        }
-        // Unlink the /tmp/dmabuf:<n> name immediately: the open fd holds the slot
-        // alive (create-then-unlink tempfile idiom, see servers/vfs tmp_nlink), so
-        // it behaves as an anonymous memfd. Without this, every exported frame
-        // leaks a named node whose borrowed-VMO length is charged to the tmpfs
-        // quota — a buffer-churning compositor (cosmic-comp reallocates its
-        // scanout buffer per frame, unlike a fixed swapchain) exhausts /tmp after
-        // a few dozen exports (ENOSPC), so gbm_bo_get_fd_for_plane then fails and
-        // nothing is ever presented. Reclaimed when the client closes the fd.
-        let unlink_msg = make_vfs_msg(vfs::VFS_UNLINK, &[path.as_ptr() as u64]);
-        let _ = vfs::handle(&unlink_msg, pid);
         // Write the fd back into drm_prime_handle.fd (offset 8).
         return if sched::uaccess::write_user(arg + 8, newfd as i32) { 0 } else { -14 };
     }

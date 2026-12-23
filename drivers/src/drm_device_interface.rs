@@ -4574,7 +4574,7 @@ fn damage_area(rects: &[(i32, i32, i32, i32)]) -> u64 {
 /// it at all. It reaches that memory, if it ever does, through the virtio-gpu
 /// shared-memory BAR window after RESOURCE_MAP_BLOB — deliberately never
 /// through the direct map. An fd exported for such a BO is therefore a
-/// shareable token, not a mapping; see `install_dmabuf_vmo`.
+/// shareable token, not a mapping; see `dmabuf_fd_new`.
 #[derive(Clone, Copy)]
 pub struct PrimeExport {
     /// Physical base of the contiguous buddy block backing the BO, or 0 when
@@ -4594,7 +4594,7 @@ pub struct PrimeExport {
     /// The fd must remember THIS and never a gem handle: a gem handle is
     /// retired by DESTROY_DUMB/GEM_CLOSE while the fd is still open, and for a
     /// blob it is per-open, so it cannot be what keeps a buffer alive. Hand it
-    /// to `vfs::install_dmabuf_vmo`; if the export fails after this point, hand
+    /// to `vfs::dmabuf_fd_new`; if the export fails after this point, hand
     /// it to `bo_release_exported` instead. Never 0 on a successful call.
     pub obj: u32,
 }
@@ -4626,7 +4626,7 @@ pub fn kernel_buf_alloc(pages: u32, limit: usize) -> Option<(u32, usize, usize)>
 /// THE REFERENCE IS TAKEN HERE, not in the VFS, because here is the only place
 /// that holds the object map and can do it atomically with the resolution. The
 /// caller owns it from the moment this returns `Some` and **must** either hand
-/// it to `install_dmabuf_vmo` (which transfers it to the `TmpVmo` slot) or
+/// it to `dmabuf_fd_new` (which transfers it to the `TmpVmo` slot) or
 /// release it with `bo_release_exported`. That is why the name says `acquire`:
 /// the old `prime_export_backing` was a pure query and this is not.
 ///

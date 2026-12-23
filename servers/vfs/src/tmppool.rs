@@ -453,11 +453,15 @@ impl TmpPool {
 
     /// Reset slot `idx` to a fresh in-use entry with `path` (all other fields
     /// zero, no xattrs), which counts for the calling task's user. Callers have length-checked `path` against `MAX_TMP_PATH`.
-    pub(crate) fn claim(&mut self, idx: usize, path: &[u8]) { self.claim_as(idx, path, Snap::No) }
+    pub(crate) fn claim(&mut self, idx: usize, path: &[u8]) { self.claim_as(idx, path, Snap::No, false) }
     /// The same for a snapshot of the kernel: an fd-owned slot that no lookup finds. `path` is only what readlink of the fd shows.
-    pub(crate) fn claim_snap(&mut self, idx: usize, path: &[u8], snap: Snap) { self.claim_as(idx, path, snap) }
-    fn claim_as(&mut self, idx: usize, path: &[u8], snap: Snap) {
-        let ephemeral = snap != Snap::No;
+    pub(crate) fn claim_snap(&mut self, idx: usize, path: &[u8], snap: Snap) { self.claim_as(idx, path, snap, true) }
+    /// The same for a file that never has a name (a dma-buf): `path` is shown as that of a deleted file.
+    pub(crate) fn claim_nameless(&mut self, idx: usize, path: &[u8]) {
+        self.claim_as(idx, path, Snap::No, true);
+        self.e[idx].unlinked = true;
+    }
+    fn claim_as(&mut self, idx: usize, path: &[u8], snap: Snap, ephemeral: bool) {
         self.release(idx);
         let uid = sched::cred::payer().uid;
         // No memory for a new user's count: this one goes uncounted.

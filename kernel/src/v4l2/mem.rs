@@ -80,27 +80,11 @@ pub(crate) fn export_fd(pid: u32, (obj, phys, order): (u32, usize, usize), cloex
     static SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     // The fd's own reference; fails when the queue freed the buffer meanwhile.
     if !drivers::drm_device_interface::bo_acquire_obj(obj) { return Err(EINVAL); }
-    // A new file always: a name somebody has taken is passed over (the pool is finite, so this ends).
-    let (name, newfd) = loop {
-        let name = alloc::format!("/tmp/dmabuf:v{}\0", SEQ.fetch_add(1, Ordering::Relaxed));
-        let open_msg = make_vfs_msg(vfs::VFS_OPEN, &[
-            name.as_ptr() as u64,
-            0x0c2 | if cloexec { 0x8_0000 } else { 0 },
-            0o600u64,
-        ]);
-        match vfs_reply_val(&vfs::handle(&open_msg, pid)) { -17 => {} r => break (name, r) }
-    };
-    if newfd < 0 {
-        drivers::drm_device_interface::bo_release_exported(obj);
-        return Err(newfd);
+    let name = alloc::format!("/tmp/dmabuf:v{}", SEQ.fetch_add(1, Ordering::Relaxed));
+    let made = vfs::dmabuf_frames(phys, 1 << order).ok_or(-12)
+        .and_then(|pages| vfs::dmabuf_fd_new(pid, name.as_bytes(), pages, 4096 << order, obj, cloexec));
+    match made {
+        Ok(fd) => Ok(fd as i32),
+        Err(e) => { drivers::drm_device_interface::bo_release_exported(obj); Err(e as isize) }
     }
-    let vpid = sched::tgid_of(pid);
-    if !vfs::install_dmabuf_vmo(vpid, newfd as usize, phys, 1 << order, 4096 << order, obj) {
-        let _ = vfs::handle(&make_vfs_msg(vfs::VFS_CLOSE, &[newfd as u64]), pid);
-        let _ = vfs::handle(&make_vfs_msg(vfs::VFS_UNLINK, &[name.as_ptr() as u64]), pid);
-        drivers::drm_device_interface::bo_release_exported(obj);
-        return Err(ENOMEM);
-    }
-    let _ = vfs::handle(&make_vfs_msg(vfs::VFS_UNLINK, &[name.as_ptr() as u64]), pid);
-    Ok(newfd as i32)
 }
