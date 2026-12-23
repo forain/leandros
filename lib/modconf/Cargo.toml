@@ -1,0 +1,11 @@
+# modprobe.d configuration (kmod's format): alias, options, install, remove, blacklist and softdep lines. Pure logic, no I/O.
+# Host tests:
+#   cargo test -p modconf --target x86_64-unknown-linux-gnu
+[package]
+name = "modconf"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]

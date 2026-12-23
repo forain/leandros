@@ -38,6 +38,7 @@ members = [
     "lib/fat-core",
     "lib/ext4-core",
     "lib/instsetup",
+    "lib/modconf",
     "lib/kmod-abi",
     "lib/kmod-fs",
     "lib/seccomp-bpf",
