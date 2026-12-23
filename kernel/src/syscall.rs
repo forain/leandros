@@ -10265,7 +10265,10 @@ fn vfs_open_resolved(path_ptr: usize, flags: usize, mode: usize) -> isize {
                 if vfs::fifo_wait_ready(w) || interrupted() { sched::block_on_poll_cancel(); }
                 else { sched::block_on_poll_commit(); }
             }
-            return match vfs::fifo_wait_install(pid, w, flags as u32) { Ok(n) => n as isize, Err(e) => e as isize };
+            return match vfs::fifo_wait_install(pid, w, flags as u32) {
+                Ok(n) => { vfs::inotify_fifo_opened(path_ptr); n as isize }
+                Err(e) => e as isize,
+            };
         }
     }
     // open(O_TRUNC) of a mapped f2fs file empties it like ftruncate(0), so

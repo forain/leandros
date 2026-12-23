@@ -7087,11 +7087,16 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             if perm_after && v >= 0 {
                 if let Some(p) = &path {
                     let pr = fan_perm(p, FAN_OPEN_PERM, false);
-                    if pr != 0 { let _ = handle_close(pid, v as usize); return err_reply(pr); }
+                    if pr != 0 {
+                        match fifo_wait_decode(&r) { Some(w) => fifo_wait_abort(w), None => { let _ = handle_close(pid, v as usize); } }
+                        return err_reply(pr);
+                    }
                 }
             }
             if let Some(p) = path {
-                if v >= 0 {
+                // A FIFO that has to wait for its other end is not open yet and has no descriptor (the 0 in the reply is
+                // none): `inotify_fifo_opened` reports it when it is.
+                if v >= 0 && fifo_wait_decode(&r).is_none() {
                     let created = flags & O_CREAT != 0 && pre.is_none() && may_watch(&p);
                     if created {
                         if let Some((par, nm)) = inotify_split(&p) { dirent(par, nm, IN_CREATE, 0); }
@@ -18280,6 +18285,15 @@ pub fn fifo_wait_install(pid: u32, w: FifoWait, flags: u32) -> Result<usize, i32
     drop(tbls);
     if r.is_err() { pipe_drop_ref(w.0, w.1, false); }
     r
+}
+
+/// The blocking open of the FIFO `path_ptr` (the pointer VFS_OPEN had) is complete: now it is an event. Linux also
+/// reports an open when it has succeeded, so one that a signal ends is none.
+pub fn inotify_fifo_opened(path_ptr: usize) {
+    if !inotify::armed() { return; }
+    let Some((b, l)) = read_cstr_raw(path_ptr) else { return };
+    let p = tmpfs_path(&b[..l]).unwrap_or_else(|| strip_trailing_slash(&b[..l]));
+    if inotify::may_watch(p) { inotify::inode(p, inotify::IN_OPEN); }
 }
 
 /// A blocking FIFO open was interrupted: release the end it registered.
