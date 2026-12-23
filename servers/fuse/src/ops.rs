@@ -129,11 +129,12 @@ pub fn dispatch(msg: &Message, caller: u32, port: u32) -> Message {
     let cred = vfs_server::cred_of(caller);
     let c = Cr { uid: cred.euid, gid: cred.egid, pid: caller };
     if msg.tag == VFS_CLOSE {
-        return match &serve { Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller), None => close(ci, arg(msg, 0) as usize, &c) };
+        return match &serve { Some(sv) => sv.handle(&vfs_server::FSCORE_HOST, msg, caller), None => { let r = close(ci, arg(msg, 0) as usize, &c); fscore::detach::kick(); r } };
     }
     if dead { return e(ENOTCONN); }
-    // Without allow_other only the mounting user may touch the filesystem (Linux: uid AND gid; root is no exception).
-    if !allow && (cred.euid != uid || cred.egid != gid) { return e(-13); }
+    // Without allow_other only the mounting user may touch the filesystem (root is no exception), except I/O on a descriptor
+    // they opened and passed on.
+    if !allow && !fscore::proto::open_file_io(msg.tag) && !fscore::serve::owner_ok(&vfs_server::FSCORE_HOST, caller, &cred, uid, gid) { return e(-13); }
     if let Some(sv) = serve { return sv.handle(&vfs_server::FSCORE_HOST, msg, caller); }
     if rdonly && matches!(msg.tag, VFS_WRITE | VFS_PWRITE | VFS_MKDIR | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_FTRUNCATE
         | VFS_FALLOCATE | VFS_SYMLINK | VFS_LINK | VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD | VFS_CHOWN
@@ -586,16 +587,15 @@ fn _unused(_: String) {}
 
 fn fast_cr(pid: u32) -> Cr { let cred = vfs_server::cred_of(pid); Cr { uid: cred.euid, gid: cred.egid, pid } }
 
-/// The same gates `dispatch` applies before a request reaches the daemon: dead connection,
-/// allow_other, and (for writes) a read-only mount.
-fn fast_gate(ci: usize, c: &Cr, write: bool) -> Result<(), isize> {
-    let (uid, allow, dead, rdonly) = {
+/// The gates `dispatch` applies to I/O on an open file before a request reaches the daemon: dead connection and (for
+/// writes) a read-only mount.
+fn fast_gate(ci: usize, write: bool) -> Result<(), isize> {
+    let (dead, rdonly) = {
         let mut g = CONNS.lock();
         let cn = conn_mut(&mut g, ci).ok_or(-19isize)?;
-        (cn.uid, cn.allow_other, cn.dead, cn.serve.as_ref().map_or(cn.rdonly, |s| s.is_ro()))
+        (cn.dead, cn.serve.as_ref().map_or(cn.rdonly, |s| s.is_ro()))
     };
     if dead { return Err(ENOTCONN as isize); }
-    if !allow && c.uid != uid { return Err(-13); }
     if write && rdonly { return Err(-30); }
     Ok(())
 }
@@ -609,7 +609,7 @@ fn fast_cx(c: &Cr) -> fscore::Cx { fscore::Cx { pid: c.pid, fsuid: c.uid, fsgid:
 pub fn fast_pread(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64, pid: u32) -> isize {
     let Some(ci) = conn_by_port(port) else { return -19 };
     let c = fast_cr(pid);
-    if let Err(x) = fast_gate(ci, &c, false) { return x; }
+    if let Err(x) = fast_gate(ci, false) { return x; }
     if let Some(sv) = fast_serve(ci) {
         let Some((ino, dir, fh, ..)) = sv.file_info(fid) else { return -9 };
         if dir { return -21; }
@@ -638,7 +638,7 @@ pub fn fast_pread(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64, pid
 pub fn fast_pwrite(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64, append: bool, pid: u32) -> isize {
     let Some(ci) = conn_by_port(port) else { return -19 };
     let c = fast_cr(pid);
-    if let Err(x) = fast_gate(ci, &c, true) { return x; }
+    if let Err(x) = fast_gate(ci, true) { return x; }
     if let Some(sv) = fast_serve(ci) {
         let Some((ino, dir, fh, _, flags)) = sv.file_info(fid) else { return -9 };
         if dir { return -21; }

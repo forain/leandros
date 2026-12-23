@@ -94,9 +94,14 @@ pub fn is_pinned(name: &str) -> bool {
     TYPES.lock().iter().find(|s| s.def.name == name).map_or(false, |s| s.pins.load(Ordering::Acquire) != 0)
 }
 
-/// Look a type up by name (`fuse.<subtype>` is the `fuse` type) and pin it.
+/// The type of `fuse.<subtype>` and `fuseblk.<subtype>` is the part before the dot.
+fn base_name(name: &str) -> &str {
+    match name.split_once('.') { Some((b @ ("fuse" | "fuseblk"), _)) => b, _ => name }
+}
+
+/// Look a type up by name (without its subtype) and pin it.
 pub fn get(name: &str) -> Option<TypeRef> {
-    let base = if name.starts_with("fuse.") { "fuse" } else { name };
+    let base = base_name(name);
     let g = TYPES.lock();
     let s = g.iter().find(|s| s.def.name == base)?;
     s.pins.fetch_add(1, Ordering::AcqRel);
@@ -108,7 +113,7 @@ pub fn get(name: &str) -> Option<TypeRef> {
 /// ENODEV stays the caller's answer when nothing loads (unknown name, no alias, blacklisted, kmod=0).
 pub fn get_or_load(name: &str) -> Option<TypeRef> {
     if let Some(t) = get(name) { return Some(t); }
-    let base = if name.starts_with("fuse.") { "fuse" } else { name };
+    let base = base_name(name);
     // A concurrent rmmod can drop the module between our load and the pin (the type is unpinned until `get`
     // succeeds): reload a few times instead of failing with ENODEV while the module is autoloadable.
     for _ in 0..8 {
@@ -164,6 +169,10 @@ pub fn init() {
     let _ = register(tmpfs);
     #[cfg(feature = "drv-fuse-fs")]
     let _ = register(def("fuse", NODEV, Some(sc::mount_fuse), Some(sc::umount_fuse), Some(sc::remount_fuse)));
+    // FUSE on a block device, which the mount claims; umount(2) goes through `fuse`. Only the built-in server has it.
+    #[cfg(feature = "drv-fuse-fs")]
+    let _ = register(def("fuseblk", 0, Some(sc::mount_fuse), None, Some(sc::remount_fuse)));
+    #[cfg(not(feature = "drv-fuse-fs"))]
     let _ = register(def("fuseblk", HIDDEN, None, None, None));
     #[cfg(feature = "drv-xfs-fs")]
     let _ = register(def("xfs", 0, Some(sc::mount_xfs), Some(umount_serve), Some(remount_serve)));
@@ -195,6 +204,9 @@ struct ServeMnt {
 }
 
 static MOUNTS: Mutex<Vec<Arc<ServeMnt>>> = Mutex::new(Vec::new());
+/// Is the server a process (FUSE)?
+fn is_remote(sv: &fscore::serve::Serve) -> bool { sv.info.features.has(fscore::FsFeatures::REMOTE) }
+
 /// A lazily unmounted (MNT_DETACH) Serve mount in the `fscore::detach` registry: gone from the path tree and
 /// /proc/mounts, alive (port, server, device fence, type/module pin) until the last open file and mapping goes. The
 /// page-cache key range is saved at detach time.
@@ -203,11 +215,19 @@ impl fscore::detach::Detached for ServeDetached {
     fn port(&self) -> u32 { self.0.port }
     fn dev(&self) -> Option<usize> { self.0.dev }
     fn busy(&self) -> bool { self.0.serve.open_files() != 0 || crate::syscall::mmap_files_on_port(self.0.port) }
-    fn finalize(&self) { serve_finalize(&self.0, self.1); }
+    fn finalize(&self) {
+        let (m, range) = (self.0.clone(), self.1);
+        if !is_remote(&m.serve) { return serve_finalize(&m, range); }
+        // What is written may wait for the daemon: not in the task that reaps for everybody.
+        let rest = move || { serve_finalize(&m, range); drop(m); kmod_fs::adapter::reap_deferred(); };
+        if !spawn_unmount(alloc::boxed::Box::new(rest)) { serve_finalize(&self.0, range); }
+    }
 }
 
-/// True when a Serve-mounted volume sits on block-device entry `dev`. Lock order: MOUNTS -> detach registry -> finalizing.
+/// True when a Serve-mounted volume or a `fuseblk` mount sits on block-device entry `dev`. Lock order: MOUNTS -> detach registry -> finalizing.
 pub fn dev_mounted(dev: usize) -> bool {
+    #[cfg(feature = "drv-fuse-fs")]
+    if fuse_server::dev_mounted(dev) { return true; }
     MOUNTS.lock().iter().any(|m| m.dev == Some(dev)) || fscore::detach::dev_busy(dev)
 }
 
@@ -469,7 +489,8 @@ fn serve_mount_pinned(
 
 /// Write-back of REMOTE file systems (FUSE): the dirty pages of shared mappings and of writeback-cache files go to
 /// the daemon every few seconds (Linux's periodic flusher), and the open handles that unmapped files kept alive
-/// are released here (munmap cannot sleep for the daemon). Runs with interrupts masked like a syscall.
+/// are released here (munmap cannot sleep for the daemon). It never waits for a daemon: one that does not answer must not
+/// keep the others from their data. Runs with interrupts masked like a syscall.
 fn remote_flusher() -> ! {
     extern "C" {
         fn arch_interrupt_save() -> usize;
@@ -477,17 +498,23 @@ fn remote_flusher() -> ! {
     }
     let mut next_sync = sched::monotonic_ns() + 5_000_000_000;
     let mut was_dirty = false;
+    // Mounts whose daemon had no room for all of it: the rest goes out as it answers.
+    let mut more: Vec<u32> = Vec::new();
     loop {
         sched::kthread::msleep(100);
         let f = unsafe { arch_interrupt_save() };
         crate::syscall::drain_map_holds();
+        let again = |sv: &fscore::serve::Serve| sv.fs.sync_fs(false) == Err(fscore::EAGAIN);
+        more.retain(|p| fscore::serve::get(*p).map_or(false, |sv| again(&sv)));
         // Every 5 s; only dirty pages that were already dirty at the previous round (Linux writes pages older than
         // dirty_expire, not each one at once: a writeback-cache file's data waits for its close / fsync / this age).
         if sched::monotonic_ns() >= next_sync {
             next_sync = sched::monotonic_ns() + 5_000_000_000;
             let dirty = mm::pagecache::dirty_pages() != 0;
             if dirty && was_dirty {
-                for sv in fscore::serve::all().filter(|sv| sv.info.features.has(fscore::FsFeatures::REMOTE)) { let _ = sv.fs.sync_fs(false); }
+                for sv in fscore::serve::all().filter(|sv| sv.info.features.has(fscore::FsFeatures::REMOTE)) {
+                    if again(&sv) && !more.contains(&sv.port()) { more.push(sv.port()); }
+                }
             }
             was_dirty = dirty;
         }
@@ -614,6 +641,9 @@ pub fn serve_port_live(port: u32) -> bool {
     MOUNTS.lock().iter().any(|m| m.port == port) || fscore::detach::has(port)
 }
 
+/// Run the rest of an unmount, which may have to wait for a daemon, in a thread of its own. False: there is none.
+pub(crate) fn spawn_unmount(f: alloc::boxed::Box<dyn FnOnce() + Send>) -> bool { sched::kthread::spawn("fs-umount", move || masked(f)).is_some() }
+
 /// Unmount the Serve mount at `mp` served on `port`; false when another umount was faster.
 fn serve_unmount(mp: &str, port: u32) -> bool {
     let m = {
@@ -652,18 +682,15 @@ pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
 /// [`umount_serve`] of the mount served on `port`.
 pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize> {
     let detach = flags & 2 != 0;
+    // The handles unmapped files kept open count as open files. Closing them may wait for a daemon, so not for a lazy umount.
+    if !detach { crate::syscall::drain_map_holds(); }
+    let sv = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| m.serve.clone())?;
+    let used = || sv.open_files() > 0 || crate::syscall::mmap_files_on_port(port);
+    let remote = is_remote(&sv);
     // MNT_FORCE ended the calls that wait for a server (`umount_begin`); a mount in use is EBUSY with it too, as on Linux.
-    let check = !detach;
-    let mut held = false;
-    {
-        crate::syscall::drain_map_holds();
-        let found = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| (m._ty.name(), m.serve.open_files() > 0 || crate::syscall::mmap_files_on_port(m.port)));
-        if let Some((name, open)) = found {
-            held = open && name != "fuse"; // FUSE tears down at once (its daemon owns the handles)
-            if check && (open || (name != "fuse" && sched::any_cwd_under_ns(target.as_bytes(), sched::current_mntns()))) { return Some(-16); }
-        }
-    }
-    if detach && held {
+    if !detach && (used() || crate::syscall::cwd_or_root_in(target.as_bytes(), sched::current_mntns())) { return Some(-16); }
+    // Lazy: until the last file or mapping goes, or the daemon has what was written.
+    if detach && (used() || remote && sv.fs.sync_fs(false) == Err(fscore::EAGAIN)) {
         let range;
         {
             // Move MOUNTS -> DETACHED under one MOUNTS lock (dev_mounted takes MOUNTS then DETACHED): the device never looks free.
@@ -680,6 +707,10 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
         reap_detached(); // the last file may have closed in the meantime
         kmod_fs::adapter::reap_deferred();
         return Some(0);
+    }
+    if remote && !detach {
+        if sv.fs.sync_fs(true) == Err(fscore::Errno(4)) { return Some(-4); }
+        if used() { return Some(-16); } // opened while this waited
     }
     if serve_unmount(target, port) {
         vfs::set_mount_noexec(target.trim_end_matches('/'), false);

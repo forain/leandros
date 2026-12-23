@@ -25,6 +25,8 @@ static mut BIGSZ: u64 = 0;
 static mut FAILW: bool = false;
 static mut APPSZ: u64 = 0;
 static mut PUNCH: (u64, u64) = (0, 0);
+/// Shared with the daemons: 1 = the hole of a FALLOCATE on "wb" is made and the answer waits, 2 = go on.
+static mut STEP: *mut u32 = core::ptr::null_mut();
 static mut D4: [u32; 24] = [0; 24];
 const READS: usize = 0; const WRITES: usize = 1; const OPENS: usize = 2; const WCACHE: usize = 3; const WUID: usize = 4; const LSEEKS: usize = 5;
 const FAS: usize = 6; const FAMODE: usize = 7; const FAOFF: usize = 8; const FALEN: usize = 9; const RETLEN: usize = 10; const RETB0: usize = 11;
@@ -184,6 +186,11 @@ unsafe fn daemon4(fd: i32, wb: bool) -> ! {
                 let (off, len, mode) = (u64at(body, 8), u64at(body, 16), u32at(body, 24));
                 D4[FAS] += 1; D4[FAMODE] = mode; D4[FAOFF] = off as u32; D4[FALEN] = len as u32;
                 if mode & 2 != 0 { PUNCH = (off, off + len); }
+                if mode & 2 != 0 && node == WB {
+                    WBBUF[off as usize..(off + len) as usize].fill(0);
+                    // The hole is made, the caller still waits: now the test's child stores through its mapping.
+                    if !STEP.is_null() { STEP.write_volatile(1); for _ in 0..300 { if STEP.read_volatile() == 2 { break; } usleep(10_000); } }
+                }
             }
             46 => {
                 D4[LSEEKS] += 1;
@@ -419,7 +426,52 @@ unsafe fn umount_dead_daemon_race() {
     verdict(b"fuse4_umount_race_dead_daemon", ok);
 }
 
+/// A store through a mapping while the daemon punches a hole: no byte from before the hole comes back, neither in the
+/// mapping nor (written back with the page) in the daemon's file. What lies next to the hole in its first and last
+/// page stays, a store there too.
+unsafe fn punch_and_mapped_store() {
+    const N: usize = 5 * 4096;
+    const LO: usize = 2048; const HI: usize = 4 * 4096 + 1024;
+    static mut BUF: [u8; N] = [0; N];
+    let buf = &mut *(&raw mut BUF);
+    let f = open_in(MB, b"wb", O_RDWR);
+    buf.fill(b'O');
+    let mut ok = f >= 0 && !STEP.is_null() && syscall4(nr4::PWRITE64, f as usize, buf.as_ptr() as usize, N, 0) == N as isize
+        && syscall1(nr4::FSYNC, f as usize) == 0;
+    let p = mmap(core::ptr::null_mut(), N, 3, 1, f, 0);
+    ok &= p as isize != -1;
+    if ok {
+        for i in 0..5 { ok &= core::ptr::read_volatile(p.add(i * 4096)) == b'O'; }
+        STEP.write_volatile(0);
+        let pid = fork();
+        if pid == 0 {
+            for _ in 0..300 { if STEP.read_volatile() == 1 { break; } usleep(10_000); }
+            if STEP.read_volatile() != 1 { exit(1); }
+            for at in [0, 4096 + 5, 3 * 4096 + 7, N - 1] { core::ptr::write_volatile(p.add(at), b'n'); }
+            STEP.write_volatile(2);
+            exit(0);
+        }
+        let r = syscall4(nr4::FALLOCATE, f as usize, 3, LO, HI - LO);
+        let mut st = 0i32; wait4(pid, &mut st, 0, core::ptr::null_mut());
+        let good = |b: &[u8]| b.iter().enumerate().all(|(i, &c)| if i >= LO && i < HI { c == 0 } else { c == if i == 0 || i == N - 1 { b'n' } else { b'O' } });
+        let mapped = good(core::slice::from_raw_parts(p, N));
+        let y = syscall1(nr4::FSYNC, f as usize);
+        munmap(p, N);
+        close(f);
+        // no KEEP_CACHE: this open drops the cached pages, the bytes are the daemon's
+        let g = open_in(MB, b"wb", O_RDONLY);
+        let n = rd_at(g, 0, buf);
+        let stored = n == N as isize && good(buf);
+        close(g);
+        say(b"  punch="); num(r as i64); say(b" child="); num(st as i64); say(b" fsync="); num(y as i64); say(b" mapping ok="); num(mapped as i64); say(b" daemon ok="); num(stored as i64); say(b"\n");
+        ok = ok && r == 0 && st == 0 && y == 0 && mapped && stored;
+    } else if f >= 0 { close(f); }
+    verdict(b"fuse4_punch_hole_during_mapped_store", ok);
+}
+
 pub unsafe fn phase4() {
+    let step = mmap(core::ptr::null_mut(), 4096, 3, 0x21, -1, 0); // MAP_SHARED | MAP_ANONYMOUS
+    if step as isize != -1 { STEP = step as *mut u32; }
     // The binary the daemon serves for the exec tests (this very program).
     let n = slurp(b"/bin/fusetest\0", &mut *(&raw mut BINBUF));
     BINLEN = if n > 0 { n as usize } else { 0 };
@@ -557,9 +609,11 @@ pub unsafe fn phase4() {
     let _ = rd_at(f, 0, &mut buf);
     let r = syscall4(nr4::FALLOCATE, f as usize, 0, 0, 8192);
     verdict(b"fuse4_fallocate_args", r == 0 && st4(MA, b"fas=") == 1 && st4(MA, b"famode=") == 0 && st4(MA, b"faoff=") == 0 && st4(MA, b"falen=") == 8192);
-    // KEEP_SIZE passes the VFS; the hole modes stop in handle_fallocate (EOPNOTSUPP, lane fsrange's file).
     let r = syscall4(nr4::FALLOCATE, f as usize, 1, 8192, 4096);
     verdict(b"fuse4_fallocate_keep_size_mode", r == 0 && st4(MA, b"famode=") == 1 && st4(MA, b"faoff=") == 8192 && st4(MA, b"fas=") == 2);
+    // COLLAPSE_RANGE and INSERT_RANGE are EOPNOTSUPP without asking the daemon (Linux).
+    let r = [8usize, 0x20].map(|m| syscall4(nr4::FALLOCATE, f as usize, m, 0, 4096));
+    verdict(b"fuse4_fallocate_moving_modes_refused", r == [-95, -95] && st4(MA, b"fas=") == 2);
     close(f);
 
     // O_APPEND race: two writers, 100 records of 16 bytes each, no lost or overwritten record.
@@ -680,6 +734,7 @@ pub unsafe fn phase4() {
       let r2 = if f >= 0 { close(f) } else { -1 };
       say(b"  close of the duplicate="); num(r as i64); say(b" errno="); num(e as i64); say(b", of the last one="); num(r2 as i64); say(b"\n");
       verdict(b"fuse4_dup_close_reports_writeback_error", w == 100 && armed && r < 0 && e == 5 && r2 == 0); }
+    punch_and_mapped_store();
     kill_child(pb);
     umount2(b"/tmp/fusemnt4b\0".as_ptr(), 0);
     // A daemon claiming a 2 TiB executable must not take the exec down with an allocation abort.

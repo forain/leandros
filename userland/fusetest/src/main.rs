@@ -15,6 +15,8 @@ mod phase6;
 mod phase7;
 mod phase8;
 mod phase9;
+mod phase10;
+mod phase11;
 
 #[cfg(target_arch = "aarch64")] const SYS_NEWFSTATAT: usize = 79;
 #[cfg(target_arch = "x86_64")]  const SYS_NEWFSTATAT: usize = 262;
@@ -307,6 +309,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     phase5::phase5_dio_mmap();
     phase6::phase6();
     phase7::phase7();
+    phase10::phase10();
+    phase11::phase11();
     if unsafe { FAILS } != 0 { 1 } else { 0 }
 }
 

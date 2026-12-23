@@ -4139,6 +4139,11 @@ pub fn cred_snap_of(pid: Pid) -> Option<CredSnap> {
     rq.find_pid(pid).map(cred_of_task)
 }
 
+/// Real, effective and saved uids and gids of `pid`; `None` for an unknown pid.
+pub fn res_ids_of(pid: Pid) -> Option<([u32; 3], [u32; 3])> {
+    RUN_QUEUE.lock().find_pid(pid).map(|t| ([t.uid, t.euid, t.suid], [t.gid, t.egid, t.sgid]))
+}
+
 /// The [`CredSnap`] of a task (RUN_QUEUE held).
 pub(crate) fn cred_of_task(t: &task::Task) -> CredSnap {
     CredSnap {

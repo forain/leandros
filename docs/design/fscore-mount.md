@@ -8,7 +8,7 @@ configuration and mount path. Design reference: orch fscommon.md sec. 3-4.
 * `fscore::mountapi` (host-testable, `cargo test --lib --no-default-features`):
   * `TypeRegistry` of `FsType`s plus the builtin table `BUILTIN` (name, `FsTypeFlags`, parameter
     table) for tmpfs, proc, sysfs, devpts, mqueue, cgroup2, devtmpfs, overlay, f2fs, xfs, fuse,
-    fuseblk. `fuse.<sub>` is the `fuse` type. `REQUIRES_DEV` / `USERNS_MOUNT` mirror Linux's
+    fuseblk. `fuse.<sub>` is the `fuse` type, `fuseblk.<sub>` is `fuseblk`. `REQUIRES_DEV` / `USERNS_MOUNT` mirror Linux's
     `FS_REQUIRES_DEV` / `FS_USERNS_MOUNT` (userns-mountable: tmpfs, proc, sysfs, devpts, mqueue,
     cgroup2, overlay, fuse).
   * `FsContext` methods `set_flag/set_string/set_binary/set_fd_or_path/parse_monolithic`. Each
@@ -72,11 +72,11 @@ Tests: vfstest `fsctx_tmpfs`, `fsctx_params`, `fsctx_attr`, `fsctx_reconfigure`,
 
 `kernel/src/fstype.rs` holds the one global table of file-system types. `sys_mount`, `sys_umount2`, the
 remount paths (mount(2) and fsconfig reconfigure) and `fsopen`/`fspick`/`mount_data_check` call
-`fstype::get(name)` (`fuse.<sub>` is `fuse`) and use the type's `mount` / `umount` / `remount` /
+`fstype::get(name)` (`fuse.<sub>` is `fuse`, `fuseblk.<sub>` is `fuseblk`) and use the type's `mount` / `umount` / `remount` /
 `reconf` entry points and its `mountapi::TypeEntry` parameter table; no mount path names a
 file-system crate. An unknown type is ENODEV (Linux); a registered type without a `mount` entry
-(alias-served proc/sysfs/devtmpfs/devpts/mqueue/cgroup2 reach mount through the alias path, overlay
-and fuseblk are parameter-only) is EINVAL as before.
+(alias-served proc/sysfs/devtmpfs/devpts/mqueue/cgroup2 reach mount through the alias path; `fuseblk` when
+FUSE is a module) is EINVAL as before.
 
 - Pin: `get` returns a `TypeRef`; a Serve mount keeps one while mounted. `unregister` is EBUSY while a
   pin is held. Everything is built in today; a module registers at init and unregisters at exit, and

@@ -309,8 +309,7 @@ kfs_ops! {
     /// (sb, ino, pgoff) -> 0 or -errno: `AddressSpaceOps::page_mkwrite` before a clean page of a shared mapping becomes writable.
     /// May sleep; an error is the store's SIGBUS. Called only when the module set `KFSI_MKWRITE`; no kernel lock held.
     page_mkwrite: fn(usize, u64, u64) -> i32;
-    // (lane r2mount)
-    /// (sb) -> (): `SuperOps::umount_begin`, umount with MNT_FORCE: end the calls that wait for the server. Must not wait.
+    /// (sb): `SuperOps::umount_begin`, umount(2) with MNT_FORCE. Empty: nothing can hang.
     umount_begin: fn(usize);
 }
 
