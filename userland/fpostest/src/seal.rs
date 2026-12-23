@@ -10,6 +10,7 @@ extern "C" {
     fn getpid() -> i32;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn fsync(fd: i32) -> i32;
+    fn ftruncate(fd: i32, len: i64) -> i32;
     fn mremap(old: *mut u8, len: usize, new: usize, fl: i32, ...) -> *mut u8;
 }
 #[cfg(target_arch = "x86_64")]
@@ -26,9 +27,9 @@ const EPERM: i32 = 1;
 const EBADF: i32 = 9;
 const EFAULT: i32 = 14;
 const EBUSY: i32 = 16;
-const ADD_SEALS: i32 = 1033;
+pub const ADD_SEALS: i32 = 1033;
 const GET_SEALS: i32 = 1034;
-const WRITE: i32 = 8;
+pub const WRITE: i32 = 8;
 const FUTURE: i32 = 16;
 
 pub fn memfd(fill: &[u8]) -> i32 {
@@ -151,13 +152,13 @@ fn no_access(o: &mut Out, path: &str) {
     o.say((before, none, after) == (0, EFAULT, 0), "kstore utimensat from PROT_NONE", "single", format!("errno {none}, readable: {before} and {after}"));
 }
 
-const PARENT_SETTID: usize = 0x0010_0000;
-const CHILD_SETTID: usize = 0x0100_0000;
+pub const PARENT_SETTID: usize = 0x0010_0000;
+pub const CHILD_SETTID: usize = 0x0100_0000;
 const CHILD_CLEARTID: usize = 0x0020_0000;
 
 /// clone() of a child that ends at once: with a copy of the memory, or (`vm`) in the caller's own, as a thread is; the
 /// caller sleeps until it ended then. The child uses no stack. Its pid, or -errno.
-unsafe fn clone_exit(vm: bool, fl: usize, ptid: usize, ctid: usize) -> isize {
+pub unsafe fn clone_exit(vm: bool, fl: usize, ptid: usize, ctid: usize) -> isize {
     let fl = fl | 17 | if vm { 0x4100 } else { 0 };
     let r: isize;
     #[cfg(target_arch = "x86_64")]
@@ -242,6 +243,18 @@ pub fn tid_words(o: &mut Out, dir: &str) {
             assert!(unsafe { pwrite(f, init.as_ptr(), 2 * PG, 0) } == 2 * PG as isize);
             o.say(bad.is_empty(), &format!("tidwords writable, {what}"), how, if bad.is_empty() { "stored".into() } else { bad.join("; ") });
         }
+        // a page behind the end of the file takes no number; the other word gets its own all the same
+        assert!(unsafe { ftruncate(f, PG as i64) } == 0, "ftruncate: errno {}", errno());
+        for (what, first) in [("parent's", true), ("child's", false)] {
+            let p = map(f, RW, SHARED).unwrap();
+            let (good, gone) = unsafe { (p.add(16), p.add(PG + 16)) };
+            let (a, b) = if first { (gone, good) } else { (good, gone) };
+            let c = unsafe { clone_exit(vm, PARENT_SETTID | CHILD_SETTID, a as usize, b as usize) };
+            let r = reap(c);
+            o.say(r.is_ok() && word(good) == c as u32, &format!("tidwords {what} word behind the end of the file"), how, format!("child {c}, the other word {}{}", word(good), r.err().map_or(String::new(), |e| format!(", {e}"))));
+            unsafe { munmap(p, 2 * PG); }
+        }
+        assert!(unsafe { pwrite(f, init.as_ptr(), 2 * PG, 0) } == 2 * PG as isize);
     }
     // a child with a copy looks at the words itself: its number is there before it runs, and the parent's word only if the memory is shared
     for (what, fd, fl) in [("anonymous", -1, PRIVATE | 0x20), ("anonymous, shared", -1, SHARED | 0x20), ("file, shared", f, SHARED), ("file, private", fro, PRIVATE)] {

@@ -226,8 +226,12 @@ impl TidWords {
         }
     }
     /// With RUN_QUEUE held, in the hold that enqueues the child. False: let go of it, call [`Self::page_in`], start over.
-    fn store(&self) -> bool {
-        self.words.iter().all(|&(va, v)| va == 0 || crate::uaccess::write_user_u32_nofault(va, v)) || self.tries >= 8
+    /// Each word is for itself: one that cannot be stored to does not keep the other from being stored.
+    fn store(&mut self) -> bool {
+        for w in self.words.iter_mut().filter(|w| w.0 != 0) {
+            if crate::uaccess::write_user_u32_nofault(w.0, w.1) { w.0 = 0; }
+        }
+        self.tries >= 8 || self.words.iter().all(|w| w.0 == 0)
     }
     /// Make the pages present and writable, as the caller's own store would; forget a word whose memory may not be written.
     fn page_in(&mut self) {

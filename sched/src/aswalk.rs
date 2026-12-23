@@ -95,18 +95,35 @@ impl Drop for ForkMark {
     }
 }
 
+/// How long [`maywrite`] waits for forks. They take microseconds; more only on a machine that is short of CPUs.
+const FORK_WAIT_NS: u64 = 1_000_000_000;
+
 /// Has any process a shared mapping of the file `key` / `vmo` that may be written (`AddressSpace::maps_maywrite`)? The
 /// caller keeps new ones from being mapped, and is the only one that asks; same locking rules as [`for_each`].
 ///
 /// Then only a fork can make one. One that began before the epoch changed is waited for: its child is in the list of the
-/// walk. A later one sees what is asked and tells when the parent has such a mapping. If the walk meets a parent after it
+/// walk. That is short, unless the fork has to bring in a page for the child's number and the page's filesystem does not
+/// answer (`TidWords::page_in` in clone.rs). So the wait ends after [`FORK_WAIT_NS`] and for a killed caller, with "yes":
+/// there may be one. A later one sees what is asked and tells when the parent has such a mapping. If the walk meets a parent after it
 /// dropped its mapping, the fork that copied it came before that (both hold the parent's `busy`) and has told.
 pub fn maywrite(key: u64, vmo: u64) -> bool {
+    let end = crate::monotonic_ns().saturating_add(FORK_WAIT_NS);
+    let gone = |i: usize| loop {
+        if UNDER_WAY[i].load(SeqCst) == 0 { break true; }
+        if crate::monotonic_ns() >= end || crate::signal::fatal_signal_pending() { break false; }
+        crate::yield_now("fork");
+    };
+    // The forks of the epoch before this one, if the last caller gave up waiting for them: the next epoch counts in their place.
+    if !gone(EPOCH.load(SeqCst) as usize + 1 & 1) { return true; }
     COPIED.store(false, SeqCst);
     ASKED[0].store(key, SeqCst);
     ASKED[1].store(vmo, SeqCst);
     let old = EPOCH.fetch_add(1, SeqCst) as usize & 1;
-    while UNDER_WAY[old].load(SeqCst) != 0 { crate::yield_now("fork"); }
+    if !gone(old) {
+        ASKED[0].store(0, SeqCst);
+        ASKED[1].store(0, SeqCst);
+        return true;
+    }
     let found = visit_all(&mut |a| a.maps_maywrite(key, vmo) as usize) != 0;
     ASKED[0].store(0, SeqCst);
     ASKED[1].store(0, SeqCst);
