@@ -20,7 +20,7 @@ const PER_TASK: usize = 4;
 struct Cell { h: [AtomicU64; PER_TASK], tgid: AtomicU32 }
 
 /// Per task slot.
-static CELLS: mm::tasktab::TaskArray<Cell, 6, MAX_TASKS> = mm::tasktab::TaskArray::new();
+static CELLS: mm::tasktab::TaskArray<Cell, {mm::tasktab::idx::HELD}, MAX_TASKS> = mm::tasktab::TaskArray::new();
 /// Every task slot in use so far is below this.
 static TOP: AtomicUsize = AtomicUsize::new(0);
 

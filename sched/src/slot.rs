@@ -167,7 +167,7 @@ impl SchedSlot {
 const _: () = assert!(core::mem::offset_of!(SchedSlot, nvcsw) % 64 == 0);
 
 /// Per-slot scheduler state, in the task-table window (`mm::tasktab`); grows with the slots in use.
-pub static SCHED: mm::tasktab::TaskArray<SchedSlot, 0, MAX_TASKS> = mm::tasktab::TaskArray::new();
+pub static SCHED: mm::tasktab::TaskArray<SchedSlot, {mm::tasktab::idx::SCHED}, MAX_TASKS> = mm::tasktab::TaskArray::new();
 
 /// `Task::slot` of a task not (yet) in the table.
 pub const NO_SLOT: u16 = u16::MAX;
@@ -697,11 +697,11 @@ pub(crate) fn scan_check(idx: usize, t: &Task, now_ns: u64, idle_cpu: bool, filt
 
 pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    write!(f, " dispatches {} mirror_miss {} mirror_field {} state_miss {} hung_ready {} hung_pid {} rqmiss {} rqmiss_pid {} woken_late {} rq_bad {} gen_miss {} stale {} sb_fast {} sb_slow {} r4_deq {} r4_running {}",
+    write!(f, " dispatches {} mirror_miss {} mirror_field {} state_miss {} hung_ready {} hung_pid {} rqmiss {} rqmiss_pid {} woken_late {} rq_bad {} gen_miss {} link_bad {} stale {} sb_fast {} sb_slow {} r4_deq {} r4_running {}",
         l(&DISPATCHES), l(&MIRROR_MISS), MIRROR_MISS_FIELD.load(Ordering::Relaxed),
         l(&STATE_MISS), l(&HUNG_READY), HUNG_READY_PID.load(Ordering::Relaxed),
         l(&RQMISS), RQMISS_PID.load(Ordering::Relaxed), l(&WOKEN_LATE), l(&RQ_BAD), l(&GEN_MISS),
-        l(&STALE), l(&SB_FAST), l(&SB_SLOW), l(&R4_DEQ), l(&R4_RUNNING))?;
+        l(&crate::runqueue::LINK_BAD), l(&STALE), l(&SB_FAST), l(&SB_SLOW), l(&R4_DEQ), l(&R4_RUNNING))?;
     write!(f, " fsctx_miss {}", crate::fsctx::MISS.load(Ordering::Relaxed))?;
     let l4 = R4_LAST.load(Ordering::Relaxed);
     if l4 != 0 {

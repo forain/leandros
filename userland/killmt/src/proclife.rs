@@ -27,6 +27,10 @@
 //!                 spawned, the inherited fds through /proc/self/fd and
 //!                 /proc/<pid>/fd, and working fds of its own from a new
 //!                 thread.
+//!   exec_kidwait — a child forked by a thread that another thread's execve
+//!                 ends is still a child of the process: the new image waits
+//!                 for it and gets its exit status, not ECHILD, and after it
+//!                 has no child left.
 use super::*;
 
 extern "C" {
@@ -77,7 +81,7 @@ fn disposition(sig: i32) -> u64 {
 
 extern "C" fn usr2_handler(_: i32) {}
 
-pub const NAMES: [&str; 13] = ["own_table", "exit_settle", "exec_kill", "exec_clone", "exec_sibfault", "exec_sibkill", "exec_sibterm", "exec_tidkill", "exec_tidterm", "exec_exit", "exec_state", "leaderless_exit", "exec_leaderless"];
+pub const NAMES: [&str; 14] = ["own_table", "exit_settle", "exec_kill", "exec_clone", "exec_sibfault", "exec_sibkill", "exec_sibterm", "exec_tidkill", "exec_tidterm", "exec_exit", "exec_state", "leaderless_exit", "exec_leaderless", "exec_kidwait"];
 
 /// Run proclife mode `name` for `iters` iterations; prints PASS/FAIL.
 pub fn run(name: &str, iters: usize) -> bool {
@@ -95,6 +99,7 @@ pub fn run(name: &str, iters: usize) -> bool {
         "leaderless_exit" => leaderless_exit(iters.min(20)),
         "own_table" => own_table(iters.max(100)),
         "exec_leaderless" => exec_leaderless(iters.min(20)),
+        "exec_kidwait" => exec_kidwait(iters.min(20)),
         _ => Err(format!("unknown mode {}", name)),
     };
     match r {
@@ -1200,6 +1205,72 @@ fn exec_leaderless(iters: usize) -> Result<String, String> {
         };
         if text.trim() != "OK" || !wifexited(st) || wexitstatus(st) != 42 {
             return Err(format!("it {}: report {:?} status 0x{:x}", it, text.trim(), st));
+        }
+    }
+    Ok(format!("{}/{}", iters, iters))
+}
+
+/// The image `exec_kidwait` runs: wait for the child the old image's thread
+/// forked (`--exec-kidwait <pid> <gate>`): release it, then expect its status 7.
+pub fn exec_kidwait_main(args: &[String]) -> ! {
+    let num = |i: usize| args.get(i).and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
+    let (kid, gate) = (num(2), num(3));
+    unsafe { close(gate); }
+    let mut st = 0i32;
+    let r = unsafe { waitpid(kid, &mut st, 0) };
+    let ok = r == kid && wifexited(st) && wexitstatus(st) == 7;
+    if !ok { unsafe { _exit(43) } }
+    // ECHILD now. A process that has become its own child would wait for ever, so
+    // ask with WNOHANG: 0 = there is still one.
+    let left = unsafe { waitpid(-1, &mut st, 1) };
+    unsafe { _exit(if left == -1 { 42 } else { 45 }) }
+}
+
+/// exec_kidwait: a worker forks a child that waits at a gate, and parks; the
+/// leader, another worker, or a worker whose leader has already exited (by turns)
+/// execve()s, which ends the forking thread while its child runs.
+fn exec_kidwait(iters: usize) -> Result<String, String> {
+    for it in 0..iters {
+        let pid = unsafe { fork() };
+        if pid < 0 { return Err(format!("fork failed at {}", it)); }
+        if pid == 0 {
+            let mut gate = [0i32; 2];
+            unsafe { pipe(gate.as_mut_ptr()); }
+            let kid = Arc::new(AtomicUsize::new(0));
+            let k = kid.clone();
+            thread::spawn(move || {
+                let p = unsafe { fork() };
+                if p == 0 {
+                    let mut b = 0u8;
+                    unsafe { close(gate[1]); read(gate[0], &mut b, 1); _exit(7); }
+                }
+                k.store(if p > 0 { p as usize } else { usize::MAX }, Ordering::SeqCst);
+                park_forever()
+            });
+            while kid.load(Ordering::SeqCst) == 0 { thread::yield_now(); }
+            let k = kid.load(Ordering::SeqCst);
+            if k == usize::MAX { unsafe { _exit(44); } }
+            let exec = move || {
+                let path = cstr("/bin/killmt");
+                let args = [cstr("killmt"), cstr("--exec-kidwait"), cstr(&k.to_string()), cstr(&gate[1].to_string())];
+                let argv: [*const u8; 5] = [args[0].as_ptr(), args[1].as_ptr(), args[2].as_ptr(), args[3].as_ptr(), core::ptr::null()];
+                let envp: [*const u8; 1] = [core::ptr::null()];
+                unsafe { execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()); _exit(99); }
+            };
+            match it % 3 {
+                0 => exec(),
+                1 => { thread::spawn(exec); }
+                _ => {
+                    thread::spawn(move || { thread::sleep(Duration::from_millis(20)); exec() });
+                    unsafe { pthread_exit(core::ptr::null_mut()) }
+                }
+            }
+            park_forever()
+        }
+        match wait_bounded(pid, 0, Duration::from_secs(10)) {
+            Some(st) if wifexited(st) && wexitstatus(st) == 42 => {}
+            Some(st) => return Err(format!("it {}: status 0x{:x} (exit 43: the new image could not wait for the child, 45: it still has one after that)", it, st)),
+            None => { unsafe { kill(pid, SIGKILL); } return Err(format!("it {}: {} hangs", it, pid)); }
         }
     }
     Ok(format!("{}/{}", iters, iters))

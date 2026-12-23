@@ -392,7 +392,7 @@ pub fn migrate_tgid(tgid: u32, dst: CgId, scope: CgId) -> isize {
     let mut rq = crate::RUN_QUEUE.lock();
     let mut src: Option<CgId> = None;
     let mut n = 0u32;
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get(i) {
             if t.tgid == tgid { src.get_or_insert(t.cgroup); n += 1; }
         }
@@ -419,7 +419,7 @@ pub fn migrate_tgid(tgid: u32, dst: CgId, scope: CgId) -> isize {
         PIDS_PEAK[a as usize].fetch_max(v, AcqRel);
         a = parent(a);
     }
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get_mut(i) { if t.tgid == tgid { t.cgroup = dst; } }
     }
     0
