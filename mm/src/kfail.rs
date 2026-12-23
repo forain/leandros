@@ -5,7 +5,8 @@
 //! this one filters by the writer's **tgid**. Commands written to the file:
 //!
 //! * `0` disarm;  `nth N` (or a bare `N`): the N-th following heap allocation of the writer's tgid fails, once
-//! * `size S`: every heap allocation of at least S bytes from that tgid fails (simulated fragmentation)
+//! * `size S [K]`: every heap allocation of at least S bytes from that tgid fails (simulated fragmentation), after the first K of
+//!   them (memory that runs out in the middle of a call)
 //! * `order K`: every kernel-class buddy allocation of order >= K from that tgid fails
 //! * `atomic 1|0`: also fail allocations made in interrupt context while the interrupted task is that tgid
 //!
@@ -123,7 +124,7 @@ fn hit(size: usize, order: usize) -> bool {
     if m <= 2 && order == usize::MAX && crate::slab::nofail::covers_heap(size) { return false; }
     let go = match m {
         0 => order == usize::MAX && matches!(LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)), Ok(1)),
-        1 => order == usize::MAX && size >= SIZE.load(Relaxed),
+        1 => order == usize::MAX && size >= SIZE.load(Relaxed) && LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)).is_err(),
         // Exactly the probe's order (>= 1), so a slab refill made by the OOM killer on the way is served.
         3 => return order != usize::MAX && (order == ORDER.load(Relaxed) || ORDER.load(Relaxed) == usize::MAX) && LEFT.fetch_update(Relaxed, Relaxed, |l| l.checked_sub(1)).is_ok(),
         4 => return order == ORDER.load(Relaxed) && crate::buddy::below_reserve(64),
@@ -435,6 +436,7 @@ fn inject(tg: u32, cmd: &[u8]) -> Result<(), ()> {
     let mut it = cmd.split(|b| b.is_ascii_whitespace()).filter(|s| !s.is_empty());
     let a = it.next().ok_or(())?;
     let arg = it.next();
+    let skip = match it.next() { Some(v) if a == b"size" => parse_num(v).ok_or(())?, Some(_) => return Err(()), None => 0 };
     let (mode, n) = match (a, arg) {
         (b"atomic", Some(v)) => { ATOMIC.store(parse_num(v).ok_or(())? != 0, Relaxed); return Ok(()); }
         (b"nth", Some(v)) => (0, parse_num(v).ok_or(())?),
@@ -450,7 +452,7 @@ fn inject(tg: u32, cmd: &[u8]) -> Result<(), ()> {
     MODE.store(mode, Relaxed);
     TGID.store(tg, Relaxed);
     SHOWN.store(0, Relaxed);
-    match mode { 0 => LEFT.store(n, Relaxed), 1 => SIZE.store(n, Relaxed), _ => ORDER.store(n, Relaxed) }
+    match mode { 0 => LEFT.store(n, Relaxed), 1 => { SIZE.store(n, Relaxed); LEFT.store(skip, Relaxed); } _ => ORDER.store(n, Relaxed) }
     ARMED.store(true, Relaxed);
     Ok(())
 }

@@ -356,7 +356,42 @@ fn inject(dir: &str, bad: &mut Bad) {
         }
         unsafe { close(fd); }
     }
-    println!("procseq: {refused} reads got ENOMEM in the sweep");
+    // Memory that runs out in the middle of a read, at every point: what was delivered stays, the reads after it (with memory
+    // again) go on at the next line, and the whole text is the same.
+    let (mut short, mut late) = (0, 0);
+    for p in &seq {
+        let Ok(all) = whole(p, 1 << 20) else { continue };
+        let Ok(fd) = fd_of(p) else { continue };
+        for k in 0..40 {
+            unsafe { lseek(fd, 0, 0); }
+            let (mut n, mut armed) = (0, true);
+            knob(kf, &format!("size 2048 {k}\n"));
+            loop {
+                let want = 20000.min(b.len() - n);
+                let r = unsafe { read(fd, b.as_mut_ptr().add(n), want) };
+                if r < 0 {
+                    let e = err();
+                    if !armed || e != ENOMEM { bad.push(format!("{p}: memory gone after {k} allocations: errno {e}")); break; }
+                    if n > 0 { late += 1; }
+                    knob(kf, "0\n");
+                    armed = false;
+                    continue;
+                }
+                if r == 0 { break; }
+                if armed && (r as usize) < want && n + (r as usize) < all.len() { short += 1; }
+                n += r as usize;
+            }
+            knob(kf, "0\n");
+            if b[..n] != all[..] {
+                let at = b[..n].iter().zip(&all).position(|(x, y)| x != y).unwrap_or(n.min(all.len()));
+                bad.push(format!("{p}: memory gone after {k} allocations: {n} bytes of {}, different from byte {at} on", all.len()));
+                break;
+            }
+        }
+        unsafe { close(fd); }
+    }
+    println!("procseq: {refused} reads got ENOMEM in the sweep; memory gone in the middle: {short} short reads, {late} ENOMEM after text");
+    if short == 0 || late == 0 { bad.push("no read was stopped in the middle".into()); }
     if refused == 0 { bad.push("the sweep refused nothing".into()); }
     unsafe { close(spare); }
     unsafe { close(kf); }

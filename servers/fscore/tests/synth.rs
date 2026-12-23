@@ -226,9 +226,10 @@ fn seq_errors_and_changes_during_the_read() {
     let fail = Arc::new(AtomicU64::new(0));
     let (k, f) = (keys.clone(), fail.clone());
     let next: SeqNext = Arc::new(move |cur, out, _cx, _tok| {
-        if f.load(Ordering::SeqCst) != 0 { out.extend_from_slice(b"half a rec"); return Err(ENOMEM); }
+        if f.load(Ordering::SeqCst) == 1 { out.extend_from_slice(b"half a rec"); return Err(ENOMEM); }
         let want: Vec<u64> = k.lock().unwrap().range(cur.pos..).take(300).copied().collect();
-        for i in &want {
+        for (n, i) in want.iter().enumerate() {
+            if f.load(Ordering::SeqCst) == 2 && n == 7 { return Err(ENOMEM); } // whole records made, the position moved
             if out.len() + 16 > 4096 { return Ok(true); }
             out.extend_from_slice(format!("{i:015}\n").as_bytes());
             cur.pos = i + 1;
@@ -245,6 +246,8 @@ fn seq_errors_and_changes_during_the_read() {
     // In the middle: an error is an error, and the read after it goes on where the last good one ended.
     fail.store(1, Ordering::SeqCst);
     assert!(matches!(rd(&s, ino, fh, 4096, 100), Err(e) if e == ENOMEM));
+    fail.store(2, Ordering::SeqCst);
+    assert!(matches!(rd(&s, ino, fh, 4096, 100), Err(e) if e == ENOMEM));
     fail.store(0, Ordering::SeqCst);
     { let mut k = keys.lock().unwrap(); for i in (0..5000).step_by(20) { k.remove(&i); } k.insert(4999); }
     loop { let b = rd(&s, ino, fh, got.len() as u64, 100).unwrap(); if b.is_empty() { break; } got.extend(b); }
@@ -252,6 +255,11 @@ fn seq_errors_and_changes_during_the_read() {
     assert!(seen.windows(2).all(|w| w[0] < w[1]), "in order, nothing twice, no torn line");
     assert!((10..5000).step_by(20).all(|i| seen.contains(&i)), "what was there all the time is listed");
     assert!(seen.contains(&4999) && !seen.contains(&4980));
+    // An error at offset 0 after some records: the next read has them all.
+    fail.store(2, Ordering::SeqCst);
+    assert!(matches!(rd(&s, ino, fh, 0, 100), Err(e) if e == ENOMEM));
+    fail.store(0, Ordering::SeqCst);
+    assert_eq!(rd(&s, ino, fh, 0, 16).unwrap(), b"000000000000010\n");
 }
 
 #[test]
