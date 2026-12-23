@@ -7992,9 +7992,14 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             unsafe { unlock_address_space(as_ptr); }
             let mut frames = [0usize; mm::vmm::VMO_FAULT_AROUND];
             let win_off = p.off - (p.page_va - p.win_va) as u64;
-            let n = mm::vmm::vmo_pages(p.vmo, win_off, &mut frames[..p.win_n.min(mm::vmm::VMO_FAULT_AROUND)]);
-            let frames = &frames[..n];
-            match lock_leader_address_space(pid) {
+            let r = mm::vmm::vmo_pages(p.vmo, win_off, &mut frames[..p.win_n.min(mm::vmm::VMO_FAULT_AROUND)]);
+            let frames = &frames[..r & !mm::vmm::VMO_NOMEM];
+            if r & mm::vmm::VMO_NOMEM != 0 && frames.len() <= (p.page_va - p.win_va) / 4096 {
+                // No memory for the page itself: the OOM killer and another try, as for anonymous memory (Linux
+                // VM_FAULT_OOM), not SIGBUS. What was filled before it stays in the file.
+                for &f in frames { mm::pageref::unref_or_free(f, 0); }
+                mm::vmm::Fault::Oom
+            } else { match lock_leader_address_space(pid) {
                 Some(a) => {
                     let f = unsafe { (*a).install_vmo_fault(&p, frames) };
                     if matches!(f, mm::vmm::Fault::Handled) {
@@ -8010,7 +8015,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
                     for &f in frames { mm::pageref::unref_or_free(f, 0); }
                     mm::vmm::Fault::Handled
                 }
-            }
+            } }
         }
     };
     if pt0 != 0 { prof::fault(pk, unsafe { arch_monotonic_ns() }.saturating_sub(pt0)); }

@@ -461,6 +461,8 @@ fn backing_seq() -> u64 { BACKING_SHRINK_SEQ.load(Ordering::SeqCst) }
 pub type VmoPageFn = fn(vmo: u64, off: u64, out: &mut [usize]) -> usize;
 /// Pages a VMO fault maps around the faulting one (aligned window).
 pub const VMO_FAULT_AROUND: usize = 32;
+/// Bit in the answer of [`vmo_pages`]: the page after the last one exists, but there is no memory for it.
+pub const VMO_NOMEM: usize = 1 << (usize::BITS - 1);
 static VMO_PAGE_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Register the VFS's tmpfs/memfd page lookup (see [`VmoPageFn`]).
@@ -470,7 +472,8 @@ pub fn set_vmo_page_hook(f: VmoPageFn) {
 
 /// Acquire the frames of pages `off/4096 ..` into `out` through the
 /// registered hook in one call (see [`VmoPageFn`]); returns how many
-/// consecutive pages were acquired (0: none, the first is past the end).
+/// consecutive pages were acquired (0: none, the first is past the end), plus
+/// [`VMO_NOMEM`] when it ended there for want of memory.
 pub fn vmo_pages(vmo: u64, off: u64, out: &mut [usize]) -> usize {
     let f = VMO_PAGE_HOOK.load(Ordering::Acquire);
     if f == 0 { return 0; }

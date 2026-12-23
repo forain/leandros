@@ -1588,9 +1588,10 @@ pub fn vmo_acquire_frames_by_id(id: u64, off: usize, len: usize) -> Option<alloc
 /// the frames of object `id` holding bytes `off ..` into `out` (one page
 /// each, one `pageref` reference each, holes allocated zeroed), all under one
 /// lock round trip. Returns how many consecutive pages were acquired; the
-/// first one failing (past the object's current end: SIGBUS; gone; out of
-/// memory) gives 0, a later one just ends the batch (fault-around is best
-/// effort). So a file that grows back is seen again by its old mappings, as
+/// first one failing (past the object's current end or over the tmpfs size:
+/// SIGBUS; gone) gives 0, a later one just ends the batch (fault-around is
+/// best effort). `VMO_NOMEM` is added when the page after them found no
+/// memory: the fault then waits for the OOM killer. So a file that grows back is seen again by its old mappings, as
 /// on Linux. Called with the address space unlocked.
 pub fn vmo_fault_frames(id: u64, off: u64, out: &mut [usize]) -> usize {
     if id == 0 { return 0; }
@@ -1603,6 +1604,7 @@ pub fn vmo_fault_frames(id: u64, off: u64, out: &mut [usize]) -> usize {
             if off + (n as u64) * 4096 >= end { break; }
             match vmo.ensure_page(p0 + n, true) {
                 Ok(phys) => { mm::pageref::inc(phys); out[n] = phys; n += 1; }
+                Err(-12) => return n | mm::vmm::VMO_NOMEM,
                 Err(_) => break,
             }
         }
