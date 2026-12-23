@@ -19,7 +19,7 @@ When LeandrOS and Linux disagree, LeandrOS is wrong — including about error co
 - `epoll_ctl` returns `EEXIST`/`ENOENT`/`EPERM` exactly as Linux does, and epoll interest is keyed by the open file description so it survives `dup`, `fork` and `SCM_RIGHTS` ([event loop](../kernel/event-loop.md)).
 - Running out of file descriptors in a GPU submit kills the client's context, as on Linux; the defence is fd headroom (512 per process), not a non-Linux error path.
 
-The strongest form of the rule is a conformance test written against a real Linux kernel first: `nettest` is compiled unchanged for a Linux host and for LeandrOS, so every expectation in them has been checked against Linux ([testing](../development/testing.md)).
+The strongest form of the rule is a conformance test written against a real Linux kernel first: `nettest` is compiled unchanged for a Linux host and for LeandrOS, so every expectation in it has been checked against Linux ([testing](../development/testing.md)).
 
 ### Zero COSMIC patches
 
