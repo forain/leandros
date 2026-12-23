@@ -1518,7 +1518,7 @@ impl Serve {
             let lc = LazyCred::new(host, caller);
             if let Some(r) = self.walk_fast(host, self.rl(full), msg.tag == VFS_STAT, &lc, None) {
                 return match r {
-                    Ok(n) => { host.write_stat(arg(msg, 1), n.ino, &n.v.attr); reply(0) }
+                    Ok(n) => { host.write_stat(arg(msg, 1), self.shown(n.ino), &n.v.attr); reply(0) }
                     Err(r) => self.wr(host, r),
                 };
             }
@@ -1557,14 +1557,14 @@ impl Serve {
             VFS_STAT | VFS_LSTAT => {
                 let full = host.cstr(a(0));
                 match self.walk(host, self.rl(full), full, msg.tag == VFS_STAT, &c, &cx) {
-                    Ok(n) => { host.write_stat(a(1), n.ino, &n.v.attr); reply(0) }
+                    Ok(n) => { host.write_stat(a(1), self.shown(n.ino), &n.v.attr); reply(0) }
                     Err(r) => self.wr(host, r),
                 }
             }
             VFS_FSTAT => {
                 let Some((ino, _, fh, ..)) = self.file_info(a(0)) else { return er(EBADF) };
                 match self.iview_fh(host, ino, fh) {
-                    Ok(v) => { host.write_stat(a(1), ino, &v.attr); reply(0) }
+                    Ok(v) => { host.write_stat(a(1), self.shown(ino), &v.attr); reply(0) }
                     Err(e) => er(e),
                 }
             }
@@ -1700,6 +1700,10 @@ impl Serve {
         Some(np)
     }
 
+    /// `st_ino` of node `ino` (`SuperOps::stat_ino`).
+    #[inline]
+    fn shown(&self, ino: u64) -> u64 { if ino < INO_ALIAS { ino } else { self.fs.stat_ino(Ino(ino)) } }
+
     /// Inode and attributes of open file `fid` when the inode view cache has them (what `iview` would answer); memory only.
     fn fstat_hit(&self, host: &dyn Host, fid: u64) -> Option<(u64, Attr)> {
         if self.owner_gate.load(Relaxed) != 0 { return None; }
@@ -1716,7 +1720,7 @@ impl Serve {
         if !self.is_fastw() || self.owner_gate.load(Relaxed) != 0 { return None; }
         let (ino, _, fh, ..) = self.file_info(fid)?;
         Some(match self.iview_fh(host, ino, fh) {
-            Ok(v) => { host.write_stat(out, ino, &v.attr); 0 }
+            Ok(v) => { host.write_stat(out, self.shown(ino), &v.attr); 0 }
             Err(e) => e.neg(),
         })
     }
@@ -1765,7 +1769,7 @@ impl Serve {
         if self.owner_gate.load(SeqCst) != 0 { return None; }
         let lc = LazyCred::new(host, caller);
         match self.walk_fast(host, self.rl(full), follow, &lc, None)? {
-            Ok(n) => { host.write_stat(out, n.ino, &n.v.attr); Some(0) }
+            Ok(n) => { host.write_stat(out, self.shown(n.ino), &n.v.attr); Some(0) }
             Err(Wr::E(e)) => Some(e.neg()),
             Err(Wr::Redirect) => None,
         }
@@ -1779,7 +1783,7 @@ impl Serve {
         if rel.is_empty() || rel.len() > LC_NAME || (rel.len() > 1 && rel.last() == Some(&b'/')) { return None; }
         let Some(n) = self.lc_get(PC_KEY, rel) else { crate::vfast::PEEK_NOPC.fetch_add(1, Relaxed); return None; };
         if n.ino == PC_NEG { return Some(ENOENT.neg()); }
-        host.write_stat(out, n.ino, &n.v.attr);
+        host.write_stat(out, self.shown(n.ino), &n.v.attr);
         Some(0)
     }
     /// `close(2)` of open file `fid` (no credentials needed).
@@ -2218,6 +2222,7 @@ pub fn fstat_fast(port: u32, host: &dyn Host, fid: u64, out: u64) -> Option<i64>
         let sv = &g.iter().find(|e| e.0 == port)?.1;
         if !sv.is_fastw() { return None; }
         if let Some((ino, attr)) = sv.fstat_hit(host, fid) {
+            let ino = sv.shown(ino);
             drop(g);
             host.write_stat(out, ino, &attr);
             return Some(0);

@@ -83,7 +83,12 @@ generic layer adapter (section "Write side" at the end).
   the overlay key, overlay reads still use `PCREAD` (lane 2). The `=m` module redirects like `=y` (ABI v5, see fs-module-abi.md); sys_mmap also checks that the target port is still bound to the target's superblock and is a pinned layer port of that overlay mount (ENODEV otherwise).
 * `VfsFs` layers: chr/blk copy-up goes through `VFS_MKNOD` with the real rdev; the inode numbers of a `VfsFs` layer are
   synthetic (bound to the backing path, moved on rename), so hard links of one file under two names have two inos in
-  the lower layer.
+  the lower layer; both show that of the name asked for first (`stat_ino`).
+* Hard links of a lower file on a writable overlay, as Linux without the index: a copy-up breaks the link, the name in use gets
+  the copy and the other names keep the lower file. So every name of a file with `st_nlink` > 1 is a node of its own, with a
+  number the overlay gives out (`OWN`, from `fscore::INO_ALIAS` on). `stat` and readdir show the lower file's inode number for
+  all of them until one is copied up; that one then shows the copy's (`Node::shown`, asked by `Serve` through
+  `SuperOps::stat_ino`). Page cache under the overlay key and locks are per name.
 * Directory `st_nlink` is the top copy's.
 * The lookup cache of design sec. 4 is not built; every lookup asks the layers (the overlay's own dentry cache in
   `Serve` caches the result; entries have no TTL, so changing a layer under a mounted overlay is undefined, as in
@@ -105,10 +110,11 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   has let go of it (`must_finish_begin`): the kill makes its FUSE request fail (a long copy looks for it before each chunk), it
   removes its scrap, and the next thread that needs the copy starts anew. Kernel side: `overlay_server::Waits`.
 * Lookups take none of these locks. `Node::changes` is odd while a directory's names change in the layers and moves on after it;
-  what a lookup found meanwhile does not count, and after a few attempts it asks with the directory's lock held. A copy-up of
-  an object whose name is gone (`Node::gone`) goes to another known name of it (a hard link in the lower layer, from `dents`).
-  When there is none (a descriptor changes a removed file) the copy stays in the workdir (`Node::orphan`), gets a name when one
-  turns up, and is otherwise removed at the next mount.
+  what a lookup found meanwhile does not count, and after a few attempts it asks with the directory's lock held. An object
+  whose name is gone (`Node::gone`) is still copied up when a descriptor changes it, but the copy gets no name: it stays in the
+  workdir and is removed at the next mount. No other name shows the change.
+* What a new directory replaces (a whiteout, an empty directory) waits in the workdir until the change is done, and is put back
+  when it fails.
 * Wherever a layer's file system asks who is calling, it gets the mounter's
   credential as it was at mount time (Linux `ovl_override_creds`). It is registered under a pseudo-pid
   (`vfs::ovl::register`) that is the pid of the mounter's
@@ -122,7 +128,7 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
 * A copy-up that cannot give the copy its owner fails with EPERM instead of leaving the file to the mounter.
 * Tests: ovltest groups `_K_` (mounter exited, its pid reused by an unprivileged process; a mounter without CAP_CHOWN) and
   `_F_` (FUSE lower layer: ids and pid the daemon sees; a thread killed in a read, its tid reused) and `_W_` (a daemon that does
-  not answer: other files, waiters, a killed copier) and `_H_` (the other hard link of a removed name, across a remount; a
+  not answer: other files, waiters, a killed copier) and `_H_` (hard links of a lower file, across a remount; a
   directory made over a whiteout against lookups). Host tests of the locks: `servers/overlay/tests/locks.rs`. Overlay inode numbers are stable across copy-up (`Node.stack`
   is rewritten, `dents` maps (dir, name) to the node already handed out); the caller's fsuid/fsgid own new objects:
   they are created with these ids and the mounter's other rights, so the mounter needs no CAP_CHOWN for it (`VfsFs`: as a

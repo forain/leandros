@@ -1300,17 +1300,36 @@ static void group_H(const char *tag)
 #define T(what, expr) do { snprintf(c, sizeof c, "%s_H_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
     k_tree();
     P(p, sizeof p, "L1/ln"); P(q, sizeof q, "L1/ln2"); T("link_lower", link(p, q) == 0);
+    P(q, sizeof q, "L1/ln4"); link(p, q); P(q, sizeof q, "L1/ln5"); link(p, q);
     T("mount", rw_mount(0) == 0);
-    /* Both names are known; one goes, the other is changed. */
-    T("both_names", content_is("M/ln", "link-data") && content_is("M/ln2", "link-data"));
-    P(p, sizeof p, "M/ln"); T("unlink_first", unlink(p) == 0);
-    P(p, sizeof p, "M/ln2"); int fd = open(p, O_WRONLY | O_APPEND);
+    /* Without the index a copy-up breaks the link: the name in use gets the copy, the others keep the lower file. */
+    struct stat s1, s2; char b[32] = { 0 };
+    P(p, sizeof p, "M/ln"); P(q, sizeof q, "M/ln2");
+    T("one_file", stat(p, &s1) == 0 && stat(q, &s2) == 0 && s1.st_ino == s2.st_ino && s1.st_nlink == 4 && s2.st_nlink == 4);
+    int r1 = open(p, O_RDONLY), r2 = open(q, O_RDONLY), fd = open(q, O_WRONLY | O_APPEND);
     T("write_second", fd >= 0 && write(fd, "+", 1) == 1);
-    if (fd >= 0) close(fd);
-    P(q, sizeof q, "M/ln3"); T("link_second", link(p, q) == 0);
-    um(); T("mount_again", rw_mount(0) == 0);
-    T("first_stays_away", absent("M/ln"));
-    T("write_is_kept", content_is("M/ln2", "link-data+") && content_is("M/ln3", "link-data+"));
+    T("first_unchanged", content_is("M/ln", "link-data") && content_is("M/ln4", "link-data") && content_is("M/ln2", "link-data+"));
+    T("reader_of_second", read(r2, b, sizeof b - 1) == 10 && !strcmp(b, "link-data+"));
+    memset(b, 0, sizeof b);
+    T("reader_of_first", read(r1, b, sizeof b - 1) == 9 && !strcmp(b, "link-data"));
+    T("two_files", stat(p, &s1) == 0 && stat(q, &s2) == 0 && s1.st_ino != s2.st_ino && s1.st_nlink == 4 && s2.st_nlink == 1);
+    T("reader_stat", fstat(r2, &s1) == 0 && s1.st_ino == s2.st_ino && s1.st_nlink == 1);
+    close(r2); if (fd >= 0) close(fd);
+    /* The first is removed, one of the others changed, one renamed; the removed one, still open, belongs to nobody. */
+    T("unlink_first", unlink(p) == 0);
+    fchmod(r1, 0600);    /* Linux: EEXIST, the copy-up meets the whiteout; whatever it says, no other name may change */
+    close(r1);
+    P(p, sizeof p, "M/ln4"); P(q, sizeof q, "M/mvd4");
+    T("rename_other", rename(p, q) == 0 && content_is("M/mvd4", "link-data") && absent("M/ln4"));
+    P(p, sizeof p, "M/ln5"); fd = open(p, O_WRONLY | O_APPEND);
+    T("write_other", fd >= 0 && write(fd, "5", 1) == 1); if (fd >= 0) close(fd);
+    P(q, sizeof q, "M/ln3"); T("link_other", link(p, q) == 0);
+    T("link_other_stat", stat(p, &s1) == 0 && stat(q, &s2) == 0 && s1.st_ino == s2.st_ino && s1.st_nlink == 2 && (s1.st_mode & 0777) == 0644);
+    for (int i = 0; i < 2; i++) {
+        T(i ? "again_contents" : "contents", absent("M/ln") && absent("M/ln4") && content_is("M/ln2", "link-data+") && content_is("M/mvd4", "link-data")
+          && content_is("M/ln5", "link-data5") && content_is("M/ln3", "link-data5") && content_is("L1/ln", "link-data"));
+        if (!i) { um(); T("mount_again", rw_mount(0) == 0); }
+    }
     /* Lookups while a directory takes the place of a whiteout never find the removed lower directory. */
     P(p, sizeof p, "M/e/y"); r = unlink(p);
     P(q, sizeof q, "M/e"); T("rmdir_lower", r == 0 && rmdir(q) == 0);

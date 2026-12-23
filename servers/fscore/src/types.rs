@@ -6,6 +6,8 @@ use alloc::vec::Vec;
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Ino(pub u64);
+/// From here on a number may be a node's name inside the kernel only: what `stat` shows is `SuperOps::stat_ino`.
+pub const INO_ALIAS: u64 = 0xff << 56;
 /// Inode generation: a handle with a stale generation is ESTALE.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

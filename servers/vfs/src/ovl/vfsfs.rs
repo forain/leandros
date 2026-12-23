@@ -22,6 +22,8 @@ struct T {
     by_path: BTreeMap<Vec<u8>, u64>,
     by_ino: BTreeMap<u64, Vec<u8>>,
     next: u64,
+    /// (device, inode) of a file with several names -> the inode here of the first name asked for (`stat_ino`).
+    links: BTreeMap<(u64, u64), u64>,
 }
 
 pub struct VfsFs {
@@ -172,6 +174,16 @@ impl SuperOps for VfsFs {
     fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
     fn iget(&self, ino: Ino, _gen: Gen) -> R<Attr> { self.getattr(ino) }
     fn trait_mutations(&self) -> bool { true }
+    /// The names of one file have an inode each here; all show that of the first one asked for.
+    fn stat_ino(&self, ino: Ino) -> u64 {
+        let real = |i: u64| self.path(Ino(i)).and_then(|p| self.st(&p)).ok();
+        let Some(s) = real(ino.0).filter(|s| s.nlink > 1) else { return ino.0 };
+        let id = (s.dev, s.ino);
+        let first = self.t.lock().links.get(&id).copied();
+        if let Some(f) = first { if f == ino.0 || real(f).is_some_and(|s| (s.dev, s.ino) == id) { return f; } }
+        self.t.lock().links.insert(id, ino.0);
+        ino.0
+    }
 }
 
 impl InodeOps for VfsFs {

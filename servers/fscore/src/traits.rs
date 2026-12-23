@@ -54,6 +54,10 @@ pub trait SuperOps {
     /// `rename`, `setattr`, `write_file`, ...) and `fscore::serve` routes mutating requests to them
     /// (no `legacy`). Default false.
     fn trait_mutations(&self) -> bool { false }
+    /// `st_ino` of `ino`. A filesystem whose nodes share an inode number, or change it, gives them numbers from [`INO_ALIAS`]
+    /// on: only for those `Serve` asks (memory only then, must not sleep). A stacking filesystem asks its layers for any file
+    /// with several names.
+    fn stat_ino(&self, ino: Ino) -> u64 { ino.0 }
     /// `open` honours `O_TRUNC` itself (FUSE ATOMIC_O_TRUNC): the generic layer does not truncate first.
     fn atomic_trunc(&self) -> bool { false }
     fn remap(&self) -> Option<&dyn RemapOps> { None }

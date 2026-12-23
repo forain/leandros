@@ -27,16 +27,21 @@ pub use opts::{parse as parse_opts, OvlOpts};
 /// `OVERLAYFS_SUPER_MAGIC`.
 pub const OVL_MAGIC: u32 = 0x794c_7630;
 
+/// Node numbers of this form are given out by the overlay ([`OvlFs::lookup`] of a lower file with more than one name) and are not
+/// what `stat` shows.
+const OWN: u64 = INO_ALIAS | 1 << 55;
+
 pub(crate) struct Node {
     /// Layers the directory/file exists in and is merged over, top first: (layer index, real ino). Copy-up
     /// rewrites it (the overlay inode number stays).
     pub(crate) stack: Mutex<Vec<(u16, Ino)>>,
-    /// (parent overlay ino, name).
+    /// `st_ino` when it is not the node's number, else 0.
+    pub(crate) shown: AtomicU64,
+    /// (parent overlay ino, name). A file of a lower layer has just this one: its other hard links are nodes of their own.
     pub(crate) parent: Mutex<(u64, Vec<u8>)>,
-    /// The name `parent` was removed: a copy-up needs another one (`OvlFs::named`). Changed with `St` and `parent` locked.
+    /// The name `parent` was removed: a copy-up (an open descriptor changes the file) has no place to publish the copy at.
+    /// Changed with `parent` locked.
     pub(crate) gone: AtomicBool,
-    /// The copy in the upper layer has no name yet: it is this entry of the work directory. Changed with `cpl` held.
-    pub(crate) orphan: Mutex<Option<Vec<u8>>>,
     /// Of a directory: odd while its names change in the layers, and another number after it. What a lookup found counts
     /// only when this was even and did not move meanwhile.
     pub(crate) changes: AtomicU32,
@@ -46,10 +51,11 @@ pub(crate) struct Node {
     pub(crate) cpl: AtomicBool,
 }
 impl Node {
-    fn new(stack: Vec<(u16, Ino)>, parent: (u64, Vec<u8>)) -> Arc<Node> {
-        Arc::new(Node { stack: Mutex::new(stack), parent: Mutex::new(parent), gone: AtomicBool::new(false), orphan: Mutex::new(None), changes: AtomicU32::new(0),
+    fn new(stack: Vec<(u16, Ino)>, shown: u64, parent: (u64, Vec<u8>)) -> Arc<Node> {
+        Arc::new(Node { stack: Mutex::new(stack), shown: AtomicU64::new(shown), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
             dirl: AtomicBool::new(false), cpl: AtomicBool::new(false) })
     }
+    fn shows(&self, ino: u64) -> u64 { match self.shown.load(Ordering::Relaxed) { 0 => ino, s => s } }
 }
 
 struct Ent { name: Vec<u8>, ino: u64, kind: DirKind }
@@ -62,6 +68,8 @@ pub(crate) struct St {
     snaps: BTreeMap<u64, Arc<Vec<Ent>>>,
     files: BTreeMap<u64, OFile>,
     next_fh: u64,
+    /// Numbers of the form `OWN` given out so far.
+    own: u64,
     /// (dir, name) -> overlay ino of the node already handed out (keeps the inode number across copy-up).
     pub(crate) dents: BTreeMap<(u64, Vec<u8>), u64>,
 }
@@ -153,7 +161,7 @@ impl OvlFs {
         let top = fs.layers[0].root;
         let rino = fs.tag(0, top);
         let stack: Vec<(u16, Ino)> = fs.layers.iter().enumerate().map(|(i, l)| (i as u16, l.root)).collect();
-        fs.st.lock().nodes.insert(rino, Node::new(stack, (rino, Vec::new())));
+        fs.st.lock().nodes.insert(rino, Node::new(stack, 0, (rino, Vec::new())));
         Ok(fs)
     }
 
@@ -254,6 +262,7 @@ impl SuperOps for OvlFs {
         Ok(a)
     }
     fn trait_mutations(&self) -> bool { true }
+    fn stat_ino(&self, ino: Ino) -> u64 { self.node(ino.0).map_or(ino.0, |n| n.shows(ino.0)) }
 }
 
 impl InodeOps for OvlFs {
@@ -333,40 +342,40 @@ impl OvlFs {
                 if let Ok(n) = self.node(i) {
                     let (li, r) = self.top(&n);
                     if let Ok(a) = self.layers[li].reading(|fs| fs.getattr(r)) {
-                        if !self.rehome(dn, began, &n, dir.0, name) { return None; }
+                        if dn.changes.load(Ordering::SeqCst) != began { return None; }
                         return Some(Ok(Entry { ino: Ino(i), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER }));
                     }
                 }
             }
         }
         let (hit, li, mut e) = match self.lookup_layers(dn, name) { Ok(x) => x, Err(e) => return (dn.changes.load(Ordering::SeqCst) == began).then_some(Err(e)) };
-        let ino = self.tag(li, e.ino);
-        let (new, key) = (Node::new(hit, (dir.0, name.to_vec())), (dir.0, name.to_vec()));
-        let n = {
+        let mut ino = self.tag(li, e.ino);
+        let single = !self.rw || li == 0 || e.attr.is_dir();
+        // Without the index a copy-up breaks a hard link (Linux): the name in use gets the copy, the others keep the lower
+        // file. So every name of a lower file is a node of its own. They show one inode number until then.
+        let mut shown = 0;
+        if e.ino.0 >= INO_ALIAS || (!single && e.attr.nlink > 1) { shown = self.tag(li, Ino(self.layers[li as usize].fs.stat_ino(e.ino))); }
+        let new = Node::new(hit, shown, (dir.0, name.to_vec()));
+        let key = (dir.0, name.to_vec());
+        {
             let mut st = self.st.lock();
             // Under `st`, as `changed`: a change that begins after this test removes the name entered here.
             if dn.changes.load(Ordering::SeqCst) != began { return None; }
-            if self.rw { st.dents.insert(key, ino); }
-            st.nodes.entry(ino).or_insert(new).clone()
-        };
-        if !self.rehome(dn, began, &n, dir.0, name) { return None; }
+            // Another lookup of this name may have been faster.
+            let known = st.dents.get(&key).copied().filter(|i| st.nodes.get(i).is_some_and(|n| self.top(n) == (li as usize, e.ino)));
+            if let Some(i) = known { ino = i; }
+            else if ino >= INO_ALIAS || (!single && (e.attr.nlink > 1 || st.nodes.contains_key(&ino))) {
+                if shown == 0 { new.shown.store(ino, Ordering::Relaxed); }
+                st.own += 1;
+                ino = OWN | st.own;
+            }
+            if self.rw || ino >= INO_ALIAS { st.dents.insert(key, ino); }
+            st.nodes.entry(ino).or_insert(new);
+        }
         e.ino = Ino(ino);
         e.entry_ttl_ns = TTL_FOREVER;
         e.attr_ttl_ns = TTL_FOREVER;
         Some(Ok(e))
-    }
-
-    /// A lower file whose first name was removed lives on under its other link `dir/name`: that is where a copy-up goes now.
-    /// False: the directory `dn` changed since its counter was `began`.
-    fn rehome(&self, dn: &Node, began: u32, n: &Node, dir: u64, name: &[u8]) -> bool {
-        if n.gone.load(Ordering::SeqCst) {
-            let mut to = (dir, name.to_vec());
-            let _st = self.st.lock();
-            if dn.changes.load(Ordering::SeqCst) != began { return false; }
-            let mut p = n.parent.lock();
-            if n.gone.swap(false, Ordering::SeqCst) { core::mem::swap(&mut *p, &mut to); }
-        }
-        dn.changes.load(Ordering::SeqCst) == began
     }
 
     /// What the layers hold as `name` in directory `dn`: the copies to merge (top first), the layer and entry of the top one.
@@ -455,7 +464,7 @@ impl OvlFs {
                     }
                 }
                 seen.insert(name.clone());
-                let cached = if self.rw { self.st.lock().dents.get(&(dir, name.clone())).copied() } else { None };
+                let cached = if self.rw { let st = self.st.lock(); st.dents.get(&(dir, name.clone())).map(|i| st.nodes.get(i).map_or(*i, |n| n.shows(*i))) } else { None };
                 out.push(Ent { name, ino: cached.unwrap_or_else(|| self.tag(li, ino)), kind });
                 if out.len() > 1_000_000 { return Err(ENOMEM); }
             }
@@ -517,8 +526,9 @@ impl FileOps for OvlFs {
     }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> {
         match self.ofile(fh) {
-            Some((li, r, _)) => self.layers[li as usize].read_at(r, off, dst, len),
-            None => self.read_user(ino, off, dst, len),
+            // A file copied up since it was opened is read from its copy (Linux `ovl_real_file`).
+            Some((li, r, _)) if li == 0 || self.top(&*self.node(ino.0)?).0 != 0 => self.layers[li as usize].read_at(r, off, dst, len),
+            _ => self.read_user(ino, off, dst, len),
         }
     }
     fn write_file(&self, i: Ino, fh: Fh, off: u64, src: *const u8, len: usize, _cx: &Cx) -> R<usize> {
