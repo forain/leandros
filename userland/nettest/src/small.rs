@@ -1,4 +1,4 @@
-//! read(2) of nothing, and the interface a datagram came in on.
+//! read(2) of nothing, the interface a datagram came in on, and what a new network namespace starts with.
 
 use crate::sys::{errno, last, sin4, strerror, verdict, Sock};
 
@@ -106,18 +106,55 @@ fn pktinfo_in_ns() -> Result<(), String> {
     Ok(())
 }
 
-/// IP_PKTINFO names an interface made at run time by the number it has in its namespace.
-pub fn pktinfo_index() {
-    if crate::sys::euid() != 0 { return crate::sys::skip("pktinfo_index", "needs root"); }
-    // A process of its own: the namespace and the links end with it.
+/// A tap link that stays, with a datagram on it that nobody answers.
+fn leave_link() -> Result<(), String> {
+    check!(unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0, "unshare: {}", last());
+    let s = Sock::udp().map_err(strerror)?;
+    let t = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+    check!(t >= 0, "/dev/net/tun: {}", last());
+    ifreq(t, 0x4004_54ca, "ntold", &0x1002u16.to_ne_bytes())?; // TUNSETIFF, IFF_TAP | IFF_NO_PI
+    check!(unsafe { libc::ioctl(t, 0x4004_54cb as _, 1usize) } == 0, "TUNSETPERSIST: {}", last());
+    ifreq(s.fd(), 0x8916, "ntold", &[2, 0, 0, 0, 192, 0, 2, 1])?;
+    ifreq(s.fd(), 0x8914, "ntold", &(libc::IFF_UP as u16).to_ne_bytes())?;
+    check!(s.sendto(b"x", &sin4("192.0.2.9", 9)) == 1, "send: {}", last());
+    check!(links()?.iter().any(|l| l == "ntold"), "the link is not in /proc/sys/net");
+    Ok(())
+}
+/// The names under /proc/sys/net/ipv4/conf that are links of this namespace, without lo.
+fn links() -> Result<Vec<String>, String> {
+    let d = std::fs::read_dir("/proc/sys/net/ipv4/conf").map_err(|e| format!("/proc/sys/net/ipv4/conf: {e}"))?;
+    Ok(d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !matches!(n.as_str(), "all" | "default" | "lo")).collect())
+}
+fn no_links() -> Result<(), String> {
+    check!(unsafe { libc::unshare(libc::CLONE_NEWNET) } == 0, "unshare: {}", last());
+    // Links the kernel gives every namespace may be there on another system.
+    let l = links()?;
+    check!(!l.iter().any(|n| n == "ntold"), "the new namespace has {l:?}");
+    Ok(())
+}
+
+/// A new network namespace does not see the links of one that just ended.
+pub fn new_netns_empty() {
+    if crate::sys::euid() != 0 { return crate::sys::skip("new_netns_empty", "needs root"); }
+    let r = (0..3).try_for_each(|_| { apart("new_netns_empty", leave_link)?; apart("new_netns_empty", no_links) });
+    verdict("new_netns_empty", r);
+}
+
+/// Run `f` in a process of its own: namespaces and links end with it.
+fn apart(name: &str, f: fn() -> Result<(), String>) -> Result<(), String> {
     let pid = unsafe { libc::fork() };
     if pid == 0 {
-        let r = pktinfo_in_ns();
-        if let Err(e) = &r { println!("pktinfo_index: {e}"); }
+        let r = f();
+        if let Err(e) = &r { println!("{name}: {e}"); }
         let _ = std::io::Write::flush(&mut std::io::stdout());
         unsafe { libc::_exit(r.is_err() as i32) };
     }
     let mut st = -1;
-    let ok = pid > 0 && unsafe { libc::waitpid(pid, &mut st, 0) } == pid && st == 0;
-    verdict("pktinfo_index", if ok { Ok(()) } else { Err(format!("status {st:#x}")) });
+    if pid > 0 && unsafe { libc::waitpid(pid, &mut st, 0) } == pid && st == 0 { Ok(()) } else { Err(format!("status {st:#x}")) }
+}
+
+/// IP_PKTINFO names an interface made at run time by the number it has in its namespace.
+pub fn pktinfo_index() {
+    if crate::sys::euid() != 0 { return crate::sys::skip("pktinfo_index", "needs root"); }
+    verdict("pktinfo_index", apart("pktinfo_index", pktinfo_in_ns));
 }

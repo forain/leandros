@@ -258,8 +258,9 @@ fn reap(ns: u16) -> bool {
     let Some(st) = NETNS.lock().remove(&ns) else { return false };
     // Veth ends in this namespace take their peers (any namespace) with them.
     let mut peers: Vec<(u16, Sid)> = Vec::new();
+    let mut names: Vec<[u8; 16]> = Vec::new();
     {
-        let v = VIFS.lock();
+        let mut v = VIFS.lock();
         for &sid in st.sids.iter() {
             if let Some(x) = v[sid as usize].as_ref() {
                 if x.kind == VifKind::Veth && x.peer != NO_PEER {
@@ -269,6 +270,14 @@ fn reap(ns: u16) -> bool {
                 }
             }
         }
+        // The links leave the id at once: its next owner must not find them in its lists.
+        for &sid in st.sids.iter() {
+            if let Some(x) = v[sid as usize].as_mut() { names.push(x.name); x.netns = sched::ns::NETNS_DEAD; }
+        }
+    }
+    for name in names { forget_ifctl(ns, &name); }
+    if let Some(l) = st.lo {
+        if let Some(d) = crate::STACKS[l as usize].lock().as_mut().and_then(|s| s.loopback_dev.as_mut()) { d.set_ns(sched::ns::NETNS_DEAD); }
     }
     // Nothing is kept under the namespace id any more (its NETNS entry is
     // gone); its stacks and those of the veth peers it takes along live on
@@ -399,11 +408,10 @@ fn finish_dying(force: bool) {
         for &sid in x.sids.iter() { crate::bump_stack_gen(); *crate::STACKS[sid as usize].lock() = None; crate::bump_stack_gen(); }
         for &sid in x.sids.iter() { crate::mcast::forget_sid(sid, false); }
         // Release the sids only now (see free_vifs): a reused sid must not lose its new stack.
-        let mut gone: Vec<(u16, [u8; 16])> = Vec::new();
-        {
+        let gone: Vec<Option<Vif>> = {
             let mut v = VIFS.lock();
-            for &sid in x.sids.iter() { if let Some(g) = v[sid as usize].take() { gone.push((g.netns, g.name)); } }
-        }
-        for (gns, name) in gone { forget_ifctl(gns, &name); }
+            x.sids.iter().map(|&sid| v[sid as usize].take()).collect()
+        };
+        drop(gone); // with the table unlocked
     }
 }

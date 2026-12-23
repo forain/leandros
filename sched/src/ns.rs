@@ -16,6 +16,9 @@ pub type NsId = u16;
 /// ~0.55 KiB per slot (~4.5 MiB of BSS in total). Every per-id array below is
 /// indexed directly by id, so lookups stay O(1) and lock-free.
 pub const NS_MAX: usize = 8192;
+/// No network namespace ever gets this id. What a dead one leaves behind for a while (links whose connections still close)
+/// goes under it, so that the next owner of the old id does not see it. Its settings are the defaults.
+pub const NETNS_DEAD: NsId = (NS_MAX - 1) as NsId;
 /// Linux `/proc/sys/user/max_user_namespaces` nesting limit.
 pub const MAX_USERNS_LEVEL: u8 = 32;
 /// Clone/unshare flags the namespace layer accepts so far.
@@ -456,7 +459,7 @@ pub fn dying_count() -> usize { (1..NS_MAX).filter(|&i| REFS[i].load(Relaxed) ==
 /// 8 uts; see `link_class`). Errors: ENOSPC (28).
 pub fn new_flat(owner: NsId, class: u8) -> Result<NsRef, isize> {
     if !quota_owner_ok(owner, class) || !charge(class) { return Err(-28); }
-    for id in 1..NS_MAX {
+    for id in 1..NETNS_DEAD as usize {
         if REFS[id].compare_exchange(0, 1, AcqRel, Relaxed).is_ok() {
             SLOT_KIND[id].store(class, Release);
             PARENT[id].store(0, Release);
