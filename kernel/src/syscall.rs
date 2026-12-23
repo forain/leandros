@@ -4499,9 +4499,16 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
     };
 
     loop {
-        // Reaped by another thread, and its number given to a new child: not the one asked for.
-        if pidfd_start.is_some_and(|(p, s)| !sched::process_is(p, s)) { return -10; }
-        let r = if nowait { sched::wait_peek(sel, caller_tgid, what) } else { sched::wait_try(sel, caller_tgid, what) };
+        let r = {
+            // Reaped by another thread, and its number given to a new child: not the one asked for. The number stays with it while
+            // the wait looks, not while it sleeps.
+            let _hold = match pidfd_start.map(|(p, s)| sched::ProcessHold::take(p, s)) {
+                Some(Err(-3)) => return -10,
+                Some(Err(e)) => return e,
+                h => h,
+            };
+            if nowait { sched::wait_peek(sel, caller_tgid, what) } else { sched::wait_try(sel, caller_tgid, what) }
+        };
         match r {
             sched::WaitTry::Reaped(pid, status, _) => {
                 // si_code and si_status both come from ExitStatus so a waitid
