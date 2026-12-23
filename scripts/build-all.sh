@@ -477,13 +477,11 @@ create_disk_image() {
     local temp_fat="temp_fat_$arch.img"
     rm -f "$temp_fat"
     mkfs.fat -C "$temp_fat" 491520 -F 32 -n LEANDROS >/dev/null 2>&1
-    mmd -i "$temp_fat" ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine
+    mmd -i "$temp_fat" ::/EFI ::/EFI/BOOT
     
     local boot_efi
     boot_efi=$([[ "$arch" == "aarch64" ]] && echo "BOOTAA64.EFI" || echo "BOOTX64.EFI")
     mcopy -oi "$temp_fat" "$limine_dir/$boot_efi" ::/EFI/BOOT/"$boot_efi"
-    mcopy -oi "$temp_fat" "$limine_dir/limine-bios.sys" ::/boot/limine/limine-bios.sys
-    mcopy -oi "$temp_fat" "$limine_dir/limine-bios.sys" ::/limine-bios.sys
     mcopy -oi "$temp_fat" "target/final-$arch/kernel" ::/kernel.elf
     # Use uncompressed for now as our simple parser doesn't handle .gz
     mcopy -oi "$temp_fat" "initrd-$arch.cpio" ::/initrd.gz
@@ -509,15 +507,7 @@ create_disk_image() {
     python3 scripts/sparseimg.py inject "$image_name" "$temp_fat" $((2048 * 512))
     rm -f "$temp_fat"
     
-    if [[ "$arch" == "x86_64" ]]; then
-        if [[ ! -x "$limine_dir/limine" ]]; then   # the binary release has its source only; step() sees the tool appear
-            echo "  no $limine_dir/limine: $image_name boots with UEFI only"
-        elif ! "$limine_dir/limine" bios-install "$image_name" >/dev/null 2>&1; then
-            echo "⚠️  limine bios-install failed: $image_name boots with UEFI only"
-            [[ -z "${STEP_NAME:-}" ]] || : > "$ROOT_DIR/target/steps/$STEP_NAME.failed"
-        fi
-    fi
-
+    # UEFI only: `limine bios-install` refuses a GPT disk without a BIOS boot partition. write-usb.sh makes sticks for old BIOSes.
     convert_to_vdi "$arch"
 }
 
@@ -1392,7 +1382,7 @@ step() {
     LEANDROS_STEP_TRACE="$ROOT_DIR/target/steps/$STEP_NAME.trace" "$@"
     step_record
 }
-step_record() { # a failure the build goes on after (an optional port, limine bios-install) is no good run: try again next time
+step_record() { # a failure the build goes on after (an optional port) is no good run: try again next time
     if [[ -f "$ROOT_DIR/target/steps/$STEP_NAME.failed" ]]; then
         rm -f "$ROOT_DIR/target/steps/$STEP_NAME.failed"
         echo "  $STEP_NAME: not recorded, a part that may fail did"
@@ -1548,7 +1538,7 @@ for arch in "${ARCHS[@]}"; do
     python3 "$ROOT_DIR/scripts/kmod/bidcheck.py" build "$arch"
     disk_out=(--out "leandros-limine-$arch.img"); command -v VBoxManage >/dev/null 2>&1 && disk_out+=(--out "leandros-limine-$arch.vdi")
     phase create_disk_image step "disk-$arch" --in "target/final-$arch/kernel" --in "initrd-$arch.cpio" --in limine/limine.conf \
-        --in scripts/sparseimg.py --in "$LIMINE_DIR" --in "${LEANDROS_REMOTE_KEY:-$HOME/.ssh/leandros_remote}.pub" \
+        --in scripts/sparseimg.py --in "$LIMINE_DIR/BOOTX64.EFI" --in "$LIMINE_DIR/BOOTAA64.EFI" --in "${LEANDROS_REMOTE_KEY:-$HOME/.ssh/leandros_remote}.pub" \
         "${disk_out[@]}" -- create_disk_image "$arch" "$LIMINE_DIR"
     [[ "${KMOD_ONLY:-}" == "1" ]] && continue
     echo "💾 Creating populated F2FS images for $arch..."
