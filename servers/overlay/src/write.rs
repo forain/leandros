@@ -369,7 +369,7 @@ impl OvlFs {
         // The caller's file, made with the mounter's rights: no chown, so the mounter needs no CAP_CHOWN (Linux `ovl_setup_cred_for_create`).
         let e = fs.create(self.workd, &t, nn, mode, &Cx { fsuid: cx.fsuid, fsgid: gid, ..self.cx })?;
         self.forget_previous(e.ino);
-        let (mut changing, mut parked) = (None, None);
+        let (mut changing, mut parked, mut swapped) = (None, None, false);
         let r = (|| -> R<()> {
             let chowned = self.give(&e, cx.fsuid, gid)?; // nothing to do unless the file system chose other ids
             // A file system may make a directory without the setgid bit, and a chown clears the setid bits of a file.
@@ -380,7 +380,10 @@ impl OvlFs {
                 self.layers[0].changing(|fs| fs.xattr_set(e.ino, self.opaque_ns(), b"overlay.opaque", b"y", 0))?;
             }
             changing = Some(self.changing(&dn));
-            if had_wh && is_dir { parked = Some(self.park(pup, name)?); }
+            if had_wh && is_dir {
+                if self.swap(self.workd, &t, pup, name)? { swapped = true; return Ok(()); }
+                parked = Some(self.park(pup, name)?);
+            }
             fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx)
         })();
         if let Err(x) = r {
@@ -392,8 +395,19 @@ impl OvlFs {
         self.ne(self.workd, &t); self.ne(pup, name); self.nt(pup); self.nt(e.ino);
         self.changed(dir.0, name, None, None);
         drop(changing);
+        if swapped { parked = Some(t); }
         if let Some(p) = parked { self.rm_rf(self.workd, &p); }
         self.lookup_nolock(dir, name, cx)
+    }
+
+    /// Exchange directory `d/n` with the whiteout or empty directory `parent/name` in one step, so that a crash cannot leave the
+    /// name free for the lower layer. False: the file system cannot, and nothing changed (`park` then).
+    fn swap(&self, d: Ino, n: &[u8], parent: Ino, name: &[u8]) -> R<bool> {
+        match self.ufs().rename(d, n, parent, name, RenameFlags(RenameFlags::EXCHANGE), &self.cx) {
+            Ok(()) => { self.ne(d, n); self.ne(parent, name); self.nt(d); self.nt(parent); Ok(true) }
+            Err(e) if e == EINVAL || e == EOPNOTSUPP || e == ENOSYS => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Make room for a directory at `parent/name`: what is there, a whiteout or an empty directory, goes to the workdir under the
@@ -535,20 +549,28 @@ impl OvlFs {
         let dst_lower = self.lower_has(&ddstack, nn)?;
         let fs = self.ufs();
         let _changing = (self.changing(&odn), across.then(|| self.changing(&ndn)));
+        // What a directory replaces: a whiteout (`Some(true)`: a device node, good at any place) or an empty directory.
+        let over = match fs.lookup(dpup, nn, &self.cx) {
+            Ok(d) if self.is_wh(0, self.dir_xwh(0, dpup), &d) => isdir.then_some(crate::is_whiteout(&d.attr)),
+            Ok(d) if d.attr.is_dir() => Some(false),
+            _ => None,
+        };
+        if let Some(r) = &redirect { self.layers[0].changing(|fs| fs.xattr_set(up, self.opaque_ns(), b"overlay.redirect", r, 0))?; }
+        else if isdir && dst_lower { self.layers[0].changing(|fs| fs.xattr_set(up, self.opaque_ns(), b"overlay.opaque", b"y", 0))?; }
+        let swapped = over.is_some() && self.swap(spup, on, dpup, nn)?;
         let mut parked = None;
-        if let Ok(d) = fs.lookup(dpup, nn, &self.cx) {
-            if self.is_wh(0, self.dir_xwh(0, dpup), &d) {
-                if isdir { parked = Some(self.park(dpup, nn)?); }
-            } else if d.attr.is_dir() { parked = Some(self.park(dpup, nn)?); }
+        if !swapped {
+            if over.is_some() { parked = Some(self.park(dpup, nn)?); }
+            if let Err(x) = fs.rename(spup, on, dpup, nn, RenameFlags(0), &self.cx) {
+                if let Some(p) = parked { self.unpark(&p, dpup, nn); }
+                return Err(x);
+            }
         }
-        let r = (|| -> R<()> {
-            if let Some(r) = &redirect { self.layers[0].changing(|fs| fs.xattr_set(up, self.opaque_ns(), b"overlay.redirect", r, 0))?; }
-            else if isdir && dst_lower { self.layers[0].changing(|fs| fs.xattr_set(up, self.opaque_ns(), b"overlay.opaque", b"y", 0))?; }
-            fs.rename(spup, on, dpup, nn, RenameFlags(0), &self.cx)
-        })();
-        if let Err(x) = r { if let Some(p) = parked { self.unpark(&p, dpup, nn); } return Err(x); }
         self.ne(spup, on); self.ne(dpup, nn); self.nt(spup); self.nt(dpup); self.nt(up);
-        if src_lower { self.place_whiteout(spup, on)?; }
+        // After the exchange the whiteout is where one is needed.
+        let stays = swapped && src_lower && over == Some(true);
+        if swapped && !stays { parked = self.park(spup, on).ok(); }
+        if src_lower && !stays { self.place_whiteout(spup, on)?; }
         let mut to = (nd.0, nn.to_vec());
         core::mem::swap(&mut *sn.parent.lock(), &mut to);
         self.changed(od.0, on, None, None);

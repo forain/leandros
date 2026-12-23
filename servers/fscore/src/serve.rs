@@ -356,6 +356,8 @@ pub struct Serve {
     /// Only `open_direct` / `close_direct` may bypass the message (a mount whose handler wraps `Serve::handle` for the other
     /// operations, e.g. to map error codes of replies).
     direct_open: core::sync::atomic::AtomicBool,
+    /// The filesystem has nodes numbered from `INO_ALIAS` on (one was shown).
+    aliases: core::sync::atomic::AtomicBool,
     /// Per-inode error state of the generic page-cache path.
     maps: crate::filemap::Mappings,
     /// Whole-mount syncs running now; the top bit: the mount is being torn down, no new one starts (`serve/sync.rs`).
@@ -526,7 +528,7 @@ impl Serve {
             files: Files::new(), stats: Stats::default(),
             pcread: info.features.has(FsFeatures::PCREAD), nocache: Mutex::new(alloc::collections::BTreeSet::new()), nocache_any: core::sync::atomic::AtomicBool::new(false),
             port: core::sync::atomic::AtomicU32::new(0), sb: core::sync::atomic::AtomicU32::new(u32::MAX),
-            owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), fastw: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false),
+            owner_gate: core::sync::atomic::AtomicU64::new(0), direct: core::sync::atomic::AtomicBool::new(false), fastw: core::sync::atomic::AtomicBool::new(false), direct_open: core::sync::atomic::AtomicBool::new(false), aliases: core::sync::atomic::AtomicBool::new(false),
             maps: crate::filemap::Mappings::new(), syncs: core::sync::atomic::AtomicU32::new(0), local_rw: core::sync::atomic::AtomicBool::new(false), changes: core::sync::atomic::AtomicU32::new(0),
         })
     }
@@ -1702,7 +1704,17 @@ impl Serve {
 
     /// `st_ino` of node `ino` (`SuperOps::stat_ino`).
     #[inline]
-    fn shown(&self, ino: u64) -> u64 { if ino < INO_ALIAS { ino } else { self.fs.stat_ino(Ino(ino)) } }
+    pub fn shown(&self, ino: u64) -> u64 { if ino < INO_ALIAS { return ino; } self.aliases.store(true, Relaxed); self.fs.stat_ino(Ino(ino)) }
+
+    /// The node number of open file `fid`: what identifies the file as long as it is known, also where `st_ino` changes
+    /// (`SuperOps::stat_ino`). Locks go by it.
+    pub fn node_of_file(&self, fid: u64) -> Option<u64> { self.file_info(fid).map(|f| f.0) }
+    /// The node number behind host path `full` (the last link not followed), of which `stat` said `shown`. A copy-up in between
+    /// changes only that.
+    pub fn node_of_path(&self, host: &dyn Host, full: &[u8], shown: u64) -> u64 {
+        if !self.aliases.load(Relaxed) { return shown; }
+        match self.walk(host, self.rl(full), full, false, &xattr::Cred::ROOT, &Cx::root()) { Ok(n) if n.ino >= INO_ALIAS => n.ino, _ => shown }
+    }
 
     /// Inode and attributes of open file `fid` when the inode view cache has them (what `iview` would answer); memory only.
     fn fstat_hit(&self, host: &dyn Host, fid: u64) -> Option<(u64, Attr)> {
@@ -1950,6 +1962,8 @@ impl Serve {
             Some(x) => x,
             None => match self.fs.open_gen(Ino(node.ino), flags as u32, Some(node.v.attr.gen), lc.cx()) { Ok(x) => x, Err(e) => return erv(e) },
         };
+        // The copy-up of a hard link made it another file, with a link count of its own.
+        if node.ino >= INO_ALIAS && (acc != 0 || trunc) { self.drop_inode(node.ino); }
         // Truncating drops set-id bits (like any write) before the data goes. After the open: its generation check
         // (ESTALE) must come before anything touches the inode, or a reused nid's new owner would be modified.
         if trunc { if let Err(e) = self.kill_priv(host, node.ino, lc.cred(), lc.cx()) { self.fs.release(Ino(node.ino), fh); return erv(e); } }
@@ -2146,10 +2160,8 @@ impl Serve {
                 seen += 1;
                 if seen > 200_000 { return Err(ESTALE); }
                 let mut p = path.clone(); p.push(b'/'); p.extend_from_slice(&n);
-                if i == want {
-                    let _ = host;
-                    return Ok(p);
-                }
+                // A listing has the numbers `stat` shows, which may be those of several nodes.
+                if i == want || (want >= INO_ALIAS && i == self.shown(want) && self.verify_path(host, &p, want)) { return Ok(p); }
                 if k == DirKind::Dir { q.push_back((i, p)); }
             }
         }

@@ -88,7 +88,8 @@ generic layer adapter (section "Write side" at the end).
   the copy and the other names keep the lower file. So every name of a file with `st_nlink` > 1 is a node of its own, with a
   number the overlay gives out (`OWN`, from `fscore::INO_ALIAS` on). `stat` and readdir show the lower file's inode number for
   all of them until one is copied up; that one then shows the copy's (`Node::shown`, asked by `Serve` through
-  `SuperOps::stat_ino`). Page cache under the overlay key and locks are per name.
+  `SuperOps::stat_ino`). File locks, inotify, file handles and pinned bind roots go by the node's number (`Serve::node_of_file`,
+  `node_of_path`), which does not change. The page cache under the overlay key is per name.
 * Directory `st_nlink` is the top copy's.
 * The lookup cache of design sec. 4 is not built; every lookup asks the layers (the overlay's own dentry cache in
   `Serve` caches the result; entries have no TTL, so changing a layer under a mounted overlay is undefined, as in
@@ -113,8 +114,9 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   what a lookup found meanwhile does not count, and after a few attempts it asks with the directory's lock held. An object
   whose name is gone (`Node::gone`) is still copied up when a descriptor changes it, but the copy gets no name: it stays in the
   workdir and is removed at the next mount. No other name shows the change.
-* What a new directory replaces (a whiteout, an empty directory) waits in the workdir until the change is done, and is put back
-  when it fails.
+* A directory takes the place of a whiteout or an empty directory with RENAME_EXCHANGE, in one step as on Linux. Where the upper
+  file system has none (`VfsFs`) what is replaced waits in the workdir until the change is done, and is put back when it
+  fails; a crash between the two steps shows the lower directory again.
 * Wherever a layer's file system asks who is calling, it gets the mounter's
   credential as it was at mount time (Linux `ovl_override_creds`). It is registered under a pseudo-pid
   (`vfs::ovl::register`) that is the pid of the mounter's

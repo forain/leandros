@@ -383,22 +383,60 @@ fn hard_links_of_a_nested_overlay() {
     assert_ne!(shown(&rw, "f"), shown(&rw, "f2"));
 }
 
-/// The disk is full when the new directory is to take the whiteout's place: the removed lower directory stays away.
+/// The disk is full when the new directory is to take the whiteout's place: the removed lower directory stays away. With and without
+/// RENAME_EXCHANGE in the upper file system.
 #[test]
 fn a_failed_mkdir_keeps_the_whiteout() {
-    let s = setup();
-    let r = s.o.root();
-    let d = lk(&s.o, r, "d").unwrap().ino;
-    s.o.unlink(d, b"x", false, &cx()).unwrap();
-    s.o.unlink(r, b"d", true, &cx()).unwrap();
-    s.o.create(r, b"n", NewNode::Dir, 0o755, &cx()).unwrap();
-    // The whiteout is moved away, then the directory in.
-    s.up.probe.rename_full.store(2, SeqCst);
-    assert_eq!(s.o.create(r, b"d", NewNode::Dir, 0o755, &cx()).err(), Some(ENOSPC));
-    s.up.probe.rename_full.store(2, SeqCst);
-    assert_eq!(s.o.rename(r, b"n", r, b"d", RenameFlags(0), &cx()), Err(ENOSPC));
-    assert_eq!((lk(&s.o, r, "d").err(), s.scrap(), s.up.probe.rename_full.load(SeqCst)), (Some(ENOENT), 0, 0));
-    assert_eq!(lk(&s.again(), r, "d").err(), Some(ENOENT));
-    s.o.rename(r, b"n", r, b"d", RenameFlags(0), &cx()).unwrap();
-    assert_eq!((lk(&s.o, lk(&s.o, r, "d").unwrap().ino, "x").err(), s.scrap()), (Some(ENOENT), 0));
+    for (no_exchange, nth) in [(false, 1), (true, 2)] {
+        let s = setup();
+        s.up.probe.no_exchange.store(no_exchange, SeqCst);
+        let r = s.o.root();
+        let d = lk(&s.o, r, "d").unwrap().ino;
+        s.o.unlink(d, b"x", false, &cx()).unwrap();
+        s.o.unlink(r, b"d", true, &cx()).unwrap();
+        s.o.create(r, b"n", NewNode::Dir, 0o755, &cx()).unwrap();
+        // Without the exchange the whiteout is moved away, then the directory in.
+        s.up.probe.rename_full.store(nth, SeqCst);
+        assert_eq!(s.o.create(r, b"d", NewNode::Dir, 0o755, &cx()).err(), Some(ENOSPC));
+        s.up.probe.rename_full.store(nth, SeqCst);
+        assert_eq!(s.o.rename(r, b"n", r, b"d", RenameFlags(0), &cx()), Err(ENOSPC));
+        assert_eq!((lk(&s.o, r, "d").err(), s.scrap(), s.up.probe.rename_full.load(SeqCst)), (Some(ENOENT), 0, 0));
+        assert_eq!(lk(&s.again(), r, "d").err(), Some(ENOENT));
+        // Now it works: over the whiteout, and over an empty directory that hides a lower one.
+        s.o.rename(r, b"n", r, b"d", RenameFlags(0), &cx()).unwrap();
+        s.o.create(r, b"n", NewNode::Dir, 0o755, &cx()).unwrap();
+        s.o.rename(r, b"n", r, b"d", RenameFlags(0), &cx()).unwrap();
+        // The old name has a lower directory of its own: it needs a whiteout.
+        let e = lk(&s.o, r, "e").unwrap().ino;
+        s.o.unlink(e, b"x", false, &cx()).unwrap();
+        s.o.unlink(r, b"e", true, &cx()).unwrap();
+        s.o.rename(r, b"d", r, b"e", RenameFlags(0), &cx()).unwrap();
+        for o in [s.o.clone(), s.again()] {
+            assert_eq!((lk(&o, r, "d").err(), lk(&o, r, "n").err()), (Some(ENOENT), Some(ENOENT)));
+            assert_eq!((lk(&o, lk(&o, r, "e").unwrap().ino, "x").err(), s.scrap()), (Some(ENOENT), 0));
+        }
+    }
+}
+
+/// Two first lookups of one name: one has the answer of the lower layer when the other one is done and the file copied up and changed.
+/// There is one node, and it has the change. For a file with one name and with several.
+#[test]
+fn a_slow_first_lookup_does_not_undo_a_copy_up() {
+    for name in ["f", "g"] {
+        let (s, r) = linked();
+        let (held, go) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
+        let (h, g) = (held.clone(), go.clone());
+        *s.lo.probe.on_lookup.lock() = Some(Arc::new(move |_| if h.fetch_add(1, SeqCst) == 0 { while !g.load(SeqCst) { sleep(Duration::from_millis(1)); } }));
+        scope(|sc| {
+            let slow = sc.spawn(|| lk(&s.o, r, name).map(|e| (e.ino, e.attr.mtime_ns)));
+            while held.load(SeqCst) == 0 { sleep(Duration::from_millis(1)); }
+            let i = lk(&s.o, r, name).unwrap().ino;
+            s.o.setattr(i, &MTIME, &cx()).unwrap();
+            go.store(true, SeqCst);
+            assert_eq!(slow.join().unwrap(), Ok((i, 5)), "{name}");
+            assert_eq!(lk(&s.o, r, name).map(|e| (e.ino, e.attr.mtime_ns)), Ok((i, 5)));
+            s.o.setattr(lk(&s.o, r, name).unwrap().ino, &SetAttr { mask: sa::MODE, mode: 0o600, ..SetAttr::default() }, &cx()).unwrap();
+        });
+        assert_eq!(lk(&s.again(), r, name).map(|e| (e.attr.mtime_ns, e.attr.mode & 0o777)), Ok((5, 0o600)));
+    }
 }

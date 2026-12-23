@@ -22,7 +22,7 @@ struct T {
     by_path: BTreeMap<Vec<u8>, u64>,
     by_ino: BTreeMap<u64, Vec<u8>>,
     next: u64,
-    /// (device, inode) of a file with several names -> the inode here of the first name asked for (`stat_ino`).
+    /// (device, inode) of a file -> the inode here of the first of its names seen (`first`).
     links: BTreeMap<(u64, u64), u64>,
 }
 
@@ -82,6 +82,14 @@ impl VfsFs {
         t.by_path.insert(path.to_vec(), i);
         t.by_ino.insert(i, path.to_vec());
         Ino(i)
+    }
+
+    /// The inode here that stands for real file `id`: that of the first of its names seen, `ino` when there is none yet.
+    fn first(&self, id: (u64, u64), ino: Ino) -> Ino {
+        let mut t = self.t.lock();
+        if let Some(&f) = t.links.get(&id) { if t.by_ino.contains_key(&f) { return Ino(f); } }
+        t.links.insert(id, ino.0);
+        ino
     }
 
     fn path(&self, ino: Ino) -> R<Vec<u8>> { self.t.lock().by_ino.get(&ino.0).cloned().ok_or(ESTALE) }
@@ -176,13 +184,7 @@ impl SuperOps for VfsFs {
     fn trait_mutations(&self) -> bool { true }
     /// The names of one file have an inode each here; all show that of the first one asked for.
     fn stat_ino(&self, ino: Ino) -> u64 {
-        let real = |i: u64| self.path(Ino(i)).and_then(|p| self.st(&p)).ok();
-        let Some(s) = real(ino.0).filter(|s| s.nlink > 1) else { return ino.0 };
-        let id = (s.dev, s.ino);
-        let first = self.t.lock().links.get(&id).copied();
-        if let Some(f) = first { if f == ino.0 || real(f).is_some_and(|s| (s.dev, s.ino) == id) { return f; } }
-        self.t.lock().links.insert(id, ino.0);
-        ino.0
+        match self.path(ino).and_then(|p| self.st(&p)) { Ok(s) if s.nlink > 1 => self.first((s.dev, s.ino), ino).0, _ => ino.0 }
     }
 }
 
@@ -218,7 +220,8 @@ impl InodeOps for VfsFs {
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let p = self.path(dir)?;
         let fd = real::open(self.pid, &p, O_DIRECTORY, 0).map_err(en)?;
-        let mut all: Vec<(Vec<u8>, DirKind)> = Vec::new();
+        let mut all: Vec<(Vec<u8>, DirKind, u64)> = Vec::new();
+        let dev = self.st(&p)?.dev;
         let mut buf = alloc::vec![0u8; 16384];
         loop {
             let n = match real::getdents(self.pid, fd, &mut buf) { Ok(n) => n, Err(e) => { let _ = real::close(self.pid, fd); return Err(en(e)); } };
@@ -231,13 +234,15 @@ impl InodeOps for VfsFs {
                 let nm = &buf[o + 19..o + reclen];
                 let nl = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
                 let kind = match ty { 1 => DirKind::Fifo, 2 => DirKind::Chr, 4 => DirKind::Dir, 6 => DirKind::Blk, 8 => DirKind::Reg, 10 => DirKind::Lnk, 12 => DirKind::Sock, _ => DirKind::Unknown };
-                all.push((nm[..nl].to_vec(), kind));
+                all.push((nm[..nl].to_vec(), kind, u64::from_le_bytes(buf[o..o + 8].try_into().unwrap())));
                 o += reclen;
             }
         }
         let _ = real::close(self.pid, fd);
-        for (i, (name, kind)) in all.iter().enumerate().skip(cookie as usize) {
-            let ino = self.ino_of(&join(&p, name));
+        for (i, (name, kind, real)) in all.iter().enumerate().skip(cookie as usize) {
+            let mut ino = self.ino_of(&join(&p, name));
+            // As `stat_ino`.
+            if *kind != DirKind::Dir && *real != 0 { ino = self.first((dev, *real), ino); }
             if !sink.push(name, ino, *kind, i as u64 + 1, None) { break; }
         }
         Ok(())

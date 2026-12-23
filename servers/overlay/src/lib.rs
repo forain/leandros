@@ -331,20 +331,25 @@ impl InodeOps for OvlFs {
 }
 
 impl OvlFs {
+    /// The answer to a lookup that finds node `i`.
+    fn known(&self, i: u64) -> R<Entry> {
+        let (li, r) = self.top(&*self.node(i)?);
+        let a = self.layers[li].reading(|fs| fs.getattr(r))?;
+        Ok(Entry { ino: Ino(i), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER })
+    }
+
     /// One attempt of `lookup`; None: `dir` changed under it.
     fn lookup_once(&self, dn: &Arc<Node>, dir: Ino, name: &[u8]) -> Option<R<Entry>> {
         let began = dn.changes.load(Ordering::SeqCst);
         if began & 1 != 0 { return None; }
+        let mut dead = None;
         if self.rw {
             let key = (dir.0, name.to_vec());
             let cached = self.st.lock().dents.get(&key).copied();
             if let Some(i) = cached {
-                if let Ok(n) = self.node(i) {
-                    let (li, r) = self.top(&n);
-                    if let Ok(a) = self.layers[li].reading(|fs| fs.getattr(r)) {
-                        if dn.changes.load(Ordering::SeqCst) != began { return None; }
-                        return Some(Ok(Entry { ino: Ino(i), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER }));
-                    }
+                match self.known(i) {
+                    Ok(e) => return (dn.changes.load(Ordering::SeqCst) == began).then_some(Ok(e)),
+                    Err(_) => dead = Some(i),
                 }
             }
         }
@@ -357,20 +362,28 @@ impl OvlFs {
         if e.ino.0 >= INO_ALIAS || (!single && e.attr.nlink > 1) { shown = self.tag(li, Ino(self.layers[li as usize].fs.stat_ino(e.ino))); }
         let new = Node::new(hit, shown, (dir.0, name.to_vec()));
         let key = (dir.0, name.to_vec());
-        {
+        let known = {
             let mut st = self.st.lock();
             // Under `st`, as `changed`: a change that begins after this test removes the name entered here.
             if dn.changes.load(Ordering::SeqCst) != began { return None; }
-            // Another lookup of this name may have been faster.
-            let known = st.dents.get(&key).copied().filter(|i| st.nodes.get(i).is_some_and(|n| self.top(n) == (li as usize, e.ino)));
-            if let Some(i) = known { ino = i; }
+            // Another lookup of this name may have been faster, and the file copied up and written since: its node stays, and
+            // what we found in the layers may be old.
+            let known = st.dents.get(&key).copied().filter(|i| Some(*i) != dead && st.nodes.contains_key(i));
+            if known.is_some() {}
             else if ino >= INO_ALIAS || (!single && (e.attr.nlink > 1 || st.nodes.contains_key(&ino))) {
                 if shown == 0 { new.shown.store(ino, Ordering::Relaxed); }
                 st.own += 1;
                 ino = OWN | st.own;
             }
-            if self.rw || ino >= INO_ALIAS { st.dents.insert(key, ino); }
-            st.nodes.entry(ino).or_insert(new);
+            if known.is_none() {
+                if self.rw || ino >= INO_ALIAS { st.dents.insert(key, ino); }
+                st.nodes.entry(ino).or_insert(new);
+            }
+            known
+        };
+        if let Some(i) = known {
+            let r = self.known(i);
+            return (dn.changes.load(Ordering::SeqCst) == began).then_some(r);
         }
         e.ino = Ino(ino);
         e.entry_ttl_ns = TTL_FOREVER;
@@ -509,7 +522,15 @@ impl FileOps for OvlFs {
         match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.fallocate_fh(f.1, f.2, mode, off, len, &self.cx), None => Err(EBADF) }
     }
     fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, _cx: &Cx) -> R<u64> {
-        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.seek_data_hole(f.1, f.2, off, whence, size, &self.cx), None => { let _ = ino; Err(EBADF) } }
+        let Some(f) = self.ofile(fh) else { return Err(EBADF) };
+        let ask = |li: usize, r: Ino, h: Fh| self.layers[li].fs.seek_data_hole(r, h, off, whence, size, &self.cx);
+        // Copied up since it was opened: the copy is asked, as in `read_file`.
+        let (li, r) = self.top(&*self.node(ino.0)?);
+        if f.0 == 0 || li != 0 { return ask(f.0 as usize, f.1, f.2); }
+        let (h, _) = self.layers[li].fs.open(r, 0, &self.cx)?;
+        let x = ask(li, r, h);
+        self.layers[li].reading(|fs| fs.release(r, h));
+        x
     }
     fn map_target(&self, ino: Ino, fh: Fh, shared: bool) -> R<Option<fscore::stack::RealTarget>> {
         let n = self.node(ino.0)?;

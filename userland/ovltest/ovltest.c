@@ -37,6 +37,7 @@
 #include <sys/uio.h>
 #include <sys/inotify.h>
 #include <time.h>
+#include <sys/file.h>
 #include <poll.h>
 #include <sys/wait.h>
 
@@ -1293,6 +1294,17 @@ out:
 #undef T
 }
 
+static int h_modified(int in) { char b[512]; ssize_t n = read(in, b, sizeof b); return n >= (ssize_t)sizeof(struct inotify_event) && (((struct inotify_event *)b)->mask & IN_MODIFY); }
+/* The listing of M has the number that stat shows. */
+static int h_dino(const char *name)
+{
+    char p[256]; struct stat sb; struct dirent *e; int ok = 0;
+    P(p, sizeof p, "M"); DIR *d = opendir(p); if (!d) return 0;
+    snprintf(p + strlen(p), sizeof p - strlen(p), "/%s", name);
+    while ((e = readdir(d))) if (!strcmp(e->d_name, name)) ok = lstat(p, &sb) == 0 && sb.st_ino == e->d_ino;
+    closedir(d);
+    return ok;
+}
 /* Names that go and come back: two hard links of a lower file, a directory made over a whiteout. */
 static void group_H(const char *tag)
 {
@@ -1306,15 +1318,40 @@ static void group_H(const char *tag)
     struct stat s1, s2; char b[32] = { 0 };
     P(p, sizeof p, "M/ln"); P(q, sizeof q, "M/ln2");
     T("one_file", stat(p, &s1) == 0 && stat(q, &s2) == 0 && s1.st_ino == s2.st_ino && s1.st_nlink == 4 && s2.st_nlink == 4);
-    int r1 = open(p, O_RDONLY), r2 = open(q, O_RDONLY), fd = open(q, O_WRONLY | O_APPEND);
+    /* Locks, watches and handles belong to the file, whatever stat shows after the copy-up. */
+    int r1 = open(p, O_RDONLY), r2 = open(q, O_RDONLY), in = inotify_init1(IN_NONBLOCK);
+    union { struct file_handle h; char room[sizeof(struct file_handle) + MAX_HANDLE_SZ]; } fh; int mid;
+    fh.h.handle_bytes = MAX_HANDLE_SZ;
+    int have = name_to_handle_at(AT_FDCWD, q, &fh.h, &mid, 0) == 0;    /* Linux: only with nfs_export */
+    struct flock lk = { .l_type = F_RDLCK, .l_whence = SEEK_SET, .l_len = 1 };
+    T("lock_reader", flock(r2, LOCK_SH) == 0 && fcntl(r2, F_OFD_SETLK, &lk) == 0);
+    T("watch_second", in >= 0 && inotify_add_watch(in, q, IN_MODIFY) >= 0);
+    int fd = open(q, O_WRONLY | O_APPEND);
+    T("locks_conflict", flock(fd, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK
+      && (lk.l_type = F_WRLCK, lk.l_pid = 0, fcntl(fd, F_OFD_SETLK, &lk) == -1) && (errno == EAGAIN || errno == EACCES));
     T("write_second", fd >= 0 && write(fd, "+", 1) == 1);
+    T("watch_first_write", h_modified(in));
+    int f2 = open(q, O_WRONLY);
+    T("watch_next_write", pwrite(f2, "+", 1, 9) == 1 && h_modified(in));
+    close(f2);
+    T("reader_seek_data", lseek(r2, 9, SEEK_DATA) == 9 && lseek(r2, 0, SEEK_SET) == 0);
+    if (have) {
+        int m = open(MPT, O_RDONLY | O_DIRECTORY), o = open_by_handle_at(m, &fh.h, O_RDONLY);
+        T("handle", (o >= 0 && read(o, b, sizeof b - 1) == 10 && !strcmp(b, "link-data+")) || errno == EPERM);
+        if (o >= 0) close(o);
+        close(m); memset(b, 0, sizeof b);
+    }
     T("first_unchanged", content_is("M/ln", "link-data") && content_is("M/ln4", "link-data") && content_is("M/ln2", "link-data+"));
     T("reader_of_second", read(r2, b, sizeof b - 1) == 10 && !strcmp(b, "link-data+"));
     memset(b, 0, sizeof b);
     T("reader_of_first", read(r1, b, sizeof b - 1) == 9 && !strcmp(b, "link-data"));
     T("two_files", stat(p, &s1) == 0 && stat(q, &s2) == 0 && s1.st_ino != s2.st_ino && s1.st_nlink == 4 && s2.st_nlink == 1);
     T("reader_stat", fstat(r2, &s1) == 0 && s1.st_ino == s2.st_ino && s1.st_nlink == 1);
-    close(r2); if (fd >= 0) close(fd);
+    T("readdir_ino", h_dino("ln") && h_dino("ln2") && h_dino("ln4"));
+    close(r2);
+    lk.l_type = F_WRLCK; lk.l_pid = 0;
+    T("locks_released", flock(fd, LOCK_EX | LOCK_NB) == 0 && fcntl(fd, F_OFD_SETLK, &lk) == 0);
+    close(in); if (fd >= 0) close(fd);
     /* The first is removed, one of the others changed, one renamed; the removed one, still open, belongs to nobody. */
     T("unlink_first", unlink(p) == 0);
     fchmod(r1, 0600);    /* Linux: EEXIST, the copy-up meets the whiteout; whatever it says, no other name may change */
