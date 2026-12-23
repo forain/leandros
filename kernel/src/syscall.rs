@@ -9414,9 +9414,18 @@ fn sys_tkill(tid: usize, sig: usize) -> isize {
 /// check. `si_pid`/`si_uid`/`si_value` travel to the handler as given.
 fn sys_rt_sigqueueinfo(tgid_opt: Option<usize>, pid: usize, sig: usize, uinfo: usize) -> isize {
     if sig > 64 { return -22; } // EINVAL
-    if !validate_user_buf(uinfo, 32) { return -14; } // EFAULT
+    match read_siginfo(uinfo) { Ok(raw) => queue_siginfo(tgid_opt, pid, sig, &raw), Err(e) => e }
+}
+
+/// The part of a user's `siginfo_t` that `sigqueue` sends.
+fn read_siginfo(uinfo: usize) -> Result<[u8; 32], isize> {
     let mut raw = [0u8; 32];
-    if unsafe { ua::copy_from_user(raw.as_mut_ptr(), uinfo, 32) } != 0 { return -14; }
+    if !validate_user_buf(uinfo, 32) || unsafe { ua::copy_from_user(raw.as_mut_ptr(), uinfo, 32) } != 0 { return Err(-14); }
+    Ok(raw)
+}
+
+/// Second half of [`sys_rt_sigqueueinfo`]: doesn't touch user memory.
+fn queue_siginfo(tgid_opt: Option<usize>, pid: usize, sig: usize, raw: &[u8; 32]) -> isize {
     let rd32 = |o: usize| i32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
     let code = rd32(8);
     let pid_i = pid as u32 as i32;
@@ -21349,6 +21358,14 @@ fn sys_pidfd_send_signal(pidfd: usize, sig: usize, info: usize, flags: usize) ->
     if flags != 0 { return -22; }
     let (pid, start) = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
     if sig > 64 { return -22; }
+    // Before the hold, which must not wait for a page of the caller.
+    let raw = if info == 0 { None } else {
+        match read_siginfo(info) {
+            Ok(r) if i32::from_le_bytes([r[0], r[1], r[2], r[3]]) as usize != sig => return -22,
+            Ok(r) => Some(r),
+            Err(e) => return e,
+        }
+    };
     let _hold = match sched::ProcessHold::take(pid, start) { Ok(h) => h, Err(e) => return e };
     match sched::process_exit_state(pid) {
         (_, true) => return -3,    // ESRCH: reaped
@@ -21359,11 +21376,9 @@ fn sys_pidfd_send_signal(pidfd: usize, sig: usize, info: usize, flags: usize) ->
     // namespace; the pidfd holds a kernel pid. Not visible from here: ESRCH.
     let pid = sched::pidns::out(pid);
     if pid == 0 { return -3; }
-    if info == 0 { return sys_kill(pid as usize, sig); }
-    match sched::uaccess::read_user::<i32>(info) {
-        Some(signo) if signo as usize != sig => -22,
-        Some(_) => sys_rt_sigqueueinfo(None, pid as usize, sig, info),
-        None => -14,
+    match raw {
+        None => sys_kill(pid as usize, sig),
+        Some(raw) => queue_siginfo(None, pid as usize, sig, &raw),
     }
 }
 
