@@ -681,7 +681,7 @@ unsafe fn queue_pair(kind: Queue, level: usize) -> (i32, i32) {
     // An abstract name; the connection stays on the listener's backlog.
     let mut a = sockaddr_un { sun_family: AF_UNIX as u16, sun_path: [0u8; 108] };
     a.sun_path[1..9].copy_from_slice(b"scmchain");
-    a.sun_path[9..13].copy_from_slice(&(level as u32 | 0x4040_4040).to_ne_bytes());
+    a.sun_path[9..13].copy_from_slice(&(level as u32).to_ne_bytes());
     let l = raw_socket(AF_UNIX, SOCK_STREAM, 0);
     let c = raw_socket(AF_UNIX, SOCK_STREAM, 0);
     if l < 0 || c < 0 || raw_bind(l, &a, 2 + 13) != 0 || raw_listen(l, 4) != 0 || raw_connect(c, &a, 2 + 13) != 0 {
