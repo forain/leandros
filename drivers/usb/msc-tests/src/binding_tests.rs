@@ -1,6 +1,6 @@
 //! Slot ids that wait for their device to be forgotten; probe against detach.
 
-use crate::binding::{Bind, HeldSlots};
+use crate::binding::{Bind, HeldSlots, Unload};
 
 #[test]
 fn held_slots_are_independent() {
@@ -39,4 +39,22 @@ fn detach_runs_once_and_after_the_probe() {
     let mut b = Bind::Probing;
     assert!(!b.probed(true));
     assert_eq!(b, Bind::Bound);
+}
+
+/// The unload runs `detach` for a function once, and never beside another thread that does it.
+#[test]
+fn unload_detaches_once() {
+    let mut b = Bind::Probing;
+    assert_eq!(b.unload(false), Unload::Wait); // the probe has returned, its result is not noted yet
+    assert!(!b.probed(true));
+    assert_eq!(b.unload(false), Unload::Detach);
+    assert!(!b.leave(), "a departure after that must not detach again");
+    assert_eq!(b.unload(false), Unload::Wait);
+
+    // The device left just before: the scan has the detach.
+    let mut b = Bind::Bound;
+    assert!(b.leave());
+    assert_eq!(b.unload(false), Unload::Wait);
+    // The module refused it, so nobody has run it.
+    assert_eq!(b.unload(true), Unload::DetachLeft);
 }

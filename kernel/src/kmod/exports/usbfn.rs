@@ -178,7 +178,7 @@ pub(super) struct UsbCls {
     gate: Option<Arc<crate::kmod::gate::Gate>>, owner: KmodId,
 }
 
-use usb::binding::Bind;
+use usb::binding::{Bind, Unload};
 
 /// The `Match` each claimed function was probed with (a reload re-offers the function), and its state.
 static MATCHES: spin::Mutex<alloc::vec::Vec<(u64, usb::class::Match, Bind)>> = spin::Mutex::new(alloc::vec::Vec::new());
@@ -219,7 +219,7 @@ pub(super) fn usb_probe_tramp(f: UsbFunction, m: &usb::class::Match, p: usize) -
     match Arc::try_unwrap(f) {
         Ok(f) => {
             // The next driver must find no endpoint of this one.
-            usb::xhci::release_eps(&f.hc, f.slot, f.config_value);
+            usb::xhci::release_eps(&f);
             Err(f)
         }
         Err(_) => Ok(()),
@@ -434,6 +434,29 @@ pub extern "C" fn kapi_usb_bulk_close(pipe: u64) {
     drop(old);
 }
 
+/// The unload wants to detach `h`. None: another thread did it. Otherwise its match, and whether the device left.
+fn claim_unload(h: u64) -> Option<(usb::class::Match, bool)> {
+    // The module's gates are closed and drained, so another thread at work on `h` has only table entries left to change.
+    let end = sched::monotonic_ns() + 2_000_000_000;
+    loop {
+        {
+            let mut g = MATCHES.lock();
+            let e = g.iter_mut().find(|e| e.0 == h)?;
+            let mut pg = PENDING_GONE.lock();
+            match e.2.unload(pg.contains(&h)) {
+                Unload::Detach => return Some((e.1, false)),
+                Unload::DetachLeft => { pg.retain(|x| *x != h); return Some((e.1, true)); }
+                Unload::Wait => {}
+            }
+        }
+        if sched::monotonic_ns() >= end {
+            crate::kmod::log("[kmod] usb teardown: a detach does not end\n");
+            return None;
+        }
+        usb::platform::relax();
+    }
+}
+
 /// Unload, on the exit thread before the module's `exit()` (its gates are closed and drained, so the
 /// module runs only here): stop new probes, run the driver's `detach` for every function it claimed,
 /// drop the handles, and hand each function back to the unclaimed list so a reload binds it again.
@@ -441,20 +464,21 @@ pub fn usb_class_teardown(p: u64) {
     let p = p as usize;
     let b = unsafe { &*(p as *const UsbCls) };
     usb::class::unregister_owner(b.owner);
-    let hs: alloc::vec::Vec<(u64, Arc<UsbFunction>)> = FUNCS.lock().iter().filter(|e| e.1 == p).map(|e| (e.0, e.2.clone())).collect();
-    for (h, f) in hs {
+    let hs: alloc::vec::Vec<u64> = FUNCS.lock().iter().filter(|e| e.1 == p).map(|e| e.0).collect();
+    for h in hs {
+        let Some((m, left)) = claim_unload(h) else { drop_func(h); continue };
         if let Some(d) = b.detach { d(h, b.ctx); }
-        let gone = { let mut pg = PENDING_GONE.lock(); let n = pg.len(); pg.retain(|x| *x != h); pg.len() != n };
-        let m = { let mut g = MATCHES.lock(); g.iter().position(|e| e.0 == h).map(|i| g.remove(i).1) };
+        MATCHES.lock().retain(|e| e.0 != h);
+        let f = func(h);
         drop_func(h);
-        if gone { continue; } // the device left during a refused unload: nothing to hand back
-        match (m, Arc::try_unwrap(f)) {
-            (Some(m), Ok(f)) => {
-                usb::xhci::release_eps(&f.hc, f.slot, f.config_value);
+        if left { continue; } // nothing to hand back
+        match f.map(Arc::try_unwrap) {
+            Some(Ok(f)) => {
+                usb::xhci::release_eps(&f);
                 if !usb::class::requeue(m, f) { crate::kmod::log("[kmod] usb teardown: device already left, function dropped\n"); }
             }
-            (Some(_), Err(_)) => crate::kmod::log("[kmod] usb teardown: function still referenced, not requeued\n"),
-            _ => {}
+            Some(Err(_)) => crate::kmod::log("[kmod] usb teardown: function still referenced, not requeued\n"),
+            None => {}
         }
     }
 }

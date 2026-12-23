@@ -123,32 +123,32 @@ impl UsbFunction {
     pub fn control_out(&self, req_type: u8, req: u8, value: u16, index: u16, data: &[u8]) -> Result<(), UsbErr> {
         self.check_io()?;
         let d = if data.is_empty() { CtrlData::None } else { CtrlData::Out(data) };
-        control(&self.hc, self.slot, req_type & 0x7F, req, value, index, d, CLASS_CTRL_TIMEOUT_MS).map(|_| ())
+        control_on(&self.hc, self.slot, self.serial, req_type & 0x7F, req, value, index, d, CLASS_CTRL_TIMEOUT_MS).map(|_| ())
     }
 
     /// A request with an IN data stage; returns the bytes received. Task context.
     pub fn control_in(&self, req_type: u8, req: u8, value: u16, index: u16, buf: &mut [u8]) -> Result<usize, UsbErr> {
         self.check_io()?;
-        control(&self.hc, self.slot, req_type | 0x80, req, value, index, CtrlData::In(buf), CLASS_CTRL_TIMEOUT_MS)
+        control_on(&self.hc, self.slot, self.serial, req_type | 0x80, req, value, index, CtrlData::In(buf), CLASS_CTRL_TIMEOUT_MS)
     }
 
     /// [`control_out`](Self::control_out) with an explicit timeout (kapi). Task context.
     pub fn control_out_t(&self, req_type: u8, req: u8, value: u16, index: u16, data: &[u8], timeout_ms: u32) -> Result<(), UsbErr> {
         self.check_io()?;
         let d = if data.is_empty() { CtrlData::None } else { CtrlData::Out(data) };
-        control(&self.hc, self.slot, req_type & 0x7F, req, value, index, d, timeout_ms).map(|_| ())
+        control_on(&self.hc, self.slot, self.serial, req_type & 0x7F, req, value, index, d, timeout_ms).map(|_| ())
     }
 
     /// [`control_in`](Self::control_in) with an explicit timeout (kapi). Task context.
     pub fn control_in_t(&self, req_type: u8, req: u8, value: u16, index: u16, buf: &mut [u8], timeout_ms: u32) -> Result<usize, UsbErr> {
         self.check_io()?;
-        control(&self.hc, self.slot, req_type | 0x80, req, value, index, CtrlData::In(buf), timeout_ms)
+        control_on(&self.hc, self.slot, self.serial, req_type | 0x80, req, value, index, CtrlData::In(buf), timeout_ms)
     }
 
     /// SET_INTERFACE. Task context.
     pub fn set_interface(&self, iface: u8, alt: u8) -> Result<(), UsbErr> {
         self.check_io()?;
-        control(&self.hc, self.slot, 0x01, 11, alt as u16, iface as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS).map(|_| ())
+        control_on(&self.hc, self.slot, self.serial, 0x01, 11, alt as u16, iface as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS).map(|_| ())
     }
 
     pub fn connected(&self) -> bool { self.check().is_ok() }
@@ -282,9 +282,9 @@ impl IsochPipe {
         ep.esit = esit;
         ep.events = Vec::with_capacity(2 * ntds + 8);
         f.check()?;
-        configure_eps(hc, slot, vec![(dci, ep)])?;
-        if control(hc, slot, 0x01, 11, d.alt as u16, d.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS).is_err() {
-            let _ = drop_endpoint(hc, slot, dci);
+        configure_eps(hc, slot, f.serial, vec![(dci, ep)])?;
+        if control_on(hc, slot, f.serial, 0x01, 11, d.alt as u16, d.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS).is_err() {
+            let _ = drop_endpoint(hc, slot, f.serial, dci);
             return Err("SET_INTERFACE failed");
         }
         usb_log!("[USB-ISOCH] slot {} ep {:02x} ({}) iface {} alt {}: mps {} burst {} esit {} interval {} us, {} TDs of {} B\n",
@@ -532,16 +532,16 @@ impl IsochPipe {
         let (hc, slot, dci) = (self.hc.clone(), self.slot, self.dci);
         // A device that left takes its endpoints along with its slot.
         if !hc.lock().alive(slot, self.serial) { return; }
-        let _ = run_cmd(&hc, ep_cmd(TRB_STOP_EP, slot, dci));
-        let _ = control(&hc, slot, 0x01, 11, 0, self.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS);
-        let _ = drop_endpoint(&hc, slot, dci);
+        let _ = run_cmd_on(&hc, slot, self.serial, ep_cmd(TRB_STOP_EP, slot, dci));
+        let _ = control_on(&hc, slot, self.serial, 0x01, 11, 0, self.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS);
+        let _ = drop_endpoint(&hc, slot, self.serial, dci);
     }
 }
 
 /// Drop endpoint `dci` (Configure Endpoint with its drop flag) and free it.
-fn drop_endpoint(hc: &Arc<Hc>, slot: u8, dci: usize) -> Result<(), &'static str> {
+fn drop_endpoint(hc: &Arc<Hc>, slot: u8, serial: u32, dci: usize) -> Result<(), &'static str> {
     if dci < 2 { return Err("bad endpoint address"); }
-    drop_eps(hc, slot, 1 << dci)
+    drop_eps(hc, slot, serial, 1 << dci)
 }
 
 // ── registry and self-test ──────────────────────────────────────────────────
