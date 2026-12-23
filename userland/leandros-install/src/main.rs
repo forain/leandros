@@ -26,8 +26,11 @@ const USAGE: &str = "usage:
   leandros-install install --mode dualboot --target /dev/X --reinstall [--keep-home|--wipe-home]
                            --yes [--json] [--dry-run]   (rewrite the existing LeandrOS partition set in
                            place: GPT untouched, home kept by default, marker-owned ESP files only)
-  leandros-install repair-esp [--boot DEV] [--esp DEV]
-      recreate the three LeandrOS files on a dual-boot disk's shared ESP (runs espctl repair-esp)
+  leandros-install repair-esp [--boot DEV] [--esp DEV] [--ignore-windows]
+      recreate the three LeandrOS files on a dual-boot disk's shared ESP (runs espctl repair-esp, which refuses while a
+      Windows that starts from it is not shut down cleanly; --ignore-windows writes all the same)
+  leandros-install check-windows --target /dev/X [--json]
+      gate W1 alone: fails while a Windows on the disk, or one that starts from its ESP, is not shut down cleanly
   leandros-install gaps --dev FILE|/dev/X [--sector-size 512|4096]
   leandros-install shrink --part /dev/Xp2 --to SIZE [--dry-run] --yes [--json]
       session A of the dual-boot ext4 shrink (filesystem only, GPT untouched)
@@ -193,12 +196,24 @@ fn run_main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("repair-esp") => {
-            // The ESP logic lives in espctl (fatfs, owner markers); one implementation.
+            // The ESP logic lives in espctl (fatfs, owner markers); one implementation. It calls `check-windows` first.
             let st = std::process::Command::new("espctl").arg("repair-esp").args(&args[1..]).status();
             match st {
                 Ok(s) if s.success() => {}
                 Ok(s) => bye(s.code().unwrap_or(1)),
                 Err(e) => die(&format!("cannot run espctl: {e}")),
+            }
+        }
+        Some("check-windows") => {
+            let o = parse_opts(&args);
+            let out = Out { json: o.json };
+            match o.target.as_deref().ok_or("--target /dev/X is required".to_string()).and_then(|t| leandros_install::dualboot::check_windows(t, &out)) {
+                Ok(true) => {}
+                Ok(false) => bye(1),
+                Err(e) => {
+                    out.error(&e);
+                    bye(1);
+                }
             }
         }
         Some("shrink") | Some("shrink-status") => {

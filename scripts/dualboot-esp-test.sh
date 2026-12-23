@@ -164,10 +164,18 @@ mcopy -o -i "$ESP" "$WORK/esp.stale" ::/EFI/leandros/limine.conf
 printf 'title LeandrOS stale\nefi /EFI/leandros/%s\nsort-key aa\n' "$EFI" > "$WORK/entry.stale"
 mcopy -o -i "$ESP" "$WORK/entry.stale" ::/loader/entries/leandros.conf
 mdel -i "$ESP" ::/EFI/leandros/.leandros-owned
+# A Windows boot manager whose Windows is on no disk: the repair refuses until it is told to go on.
+MS=""
+if ! mdir -i "$ESP" ::/EFI/Microsoft >/dev/null 2>&1; then
+    MS=1; mmd -i "$ESP" ::/EFI/Microsoft ::/EFI/Microsoft/Boot; mcopy -i "$ESP" "$WORK/entry.stale" ::/EFI/Microsoft/Boot/bootmgfw.efi
+fi
 boot_vm boot4
-r 'leandros-install repair-esp 2>&1' | tail -1
+O=$(r 'leandros-install repair-esp 2>&1; echo rc=$?')
+echo "$O" | grep -q '^rc=1' && echo "$O" | grep -q 'nothing was written' && ok "repair-esp refuses while Windows' state is unknown" || fail "repair-esp did not refuse: $O"
+r 'leandros-install repair-esp --ignore-windows 2>&1' | tail -1
 r "espctl --dev ${DEV}${PS}1 status 2>&1; true" | grep -qi 'shared ESP' && ok "marker restored (espctl refuses the ESP again)" || fail "marker not restored"
 stop_vm
+[ -z "$MS" ] || mdeltree -i "$ESP" ::/EFI/Microsoft
 mcopy -o -i "$ESP" "$WORK/loader.conf.orig" ::/loader/loader.conf
 mtype -i "$ESP" ::/EFI/leandros/limine.conf | cmp - "$WORK/esp.conf" && ok "repair-esp: chain conf recreated" || fail "chain conf differs"
 mtype -i "$ESP" ::/loader/entries/leandros.conf | cmp - "$WORK/entry.conf" && ok "repair-esp: BLS entry recreated" || fail "BLS entry differs"

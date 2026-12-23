@@ -27,7 +27,9 @@ stage_alpine() {
   cp "$HERE/build-in-alpine.sh" "$ROOT/ports/mesa/ssp_guard.c" "$SNAP/"
   mkdir -p "$SNAP/data" && cp -R "$HERE"/data/gst-pipewire-* "$SNAP/data/"
   # the locked packages: the container installs these files, without network (ports/alpine/portworld)
-  rm -rf "$OUT/.pkgs-$ARCH".*; PKGS=$(mktemp -d "$OUT/.pkgs-$ARCH.XXXXXX")
+  # what a killed build left; a younger folder may belong to a build that runs beside this one
+  find "$OUT" -maxdepth 1 -name ".pkgs-$ARCH.*" -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+  PKGS=$(mktemp -d "$OUT/.pkgs-$ARCH.XXXXXX")
   leandros_port_pkgs "$ROOT" gstreamer "$ARCH" "$PLAT" "$PKGS" || { rm -rf "$SNAP" "$PKGS"; return 1; }
   MNT="-v $PKGS:/pkgs:ro"
   LIBC_DIR="$ART/musl-dynamic/sysroot/$ARCH/usr/lib"

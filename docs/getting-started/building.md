@@ -96,6 +96,7 @@ A second build of the same tree takes under 10 seconds: every step asks `scripts
 - A step that runs too often only costs time: cargo and the port scripts then find nothing to do. `LEANDROS_STEP_CACHE=0` runs every step.
 - A new step in `build-all.sh` that reads anything outside these inputs must name it (`--in`, `--crate`, `--env`; `scripts/stepcache.py` has the list). **The host suite `stepaudit` finds a forgotten one:** it runs `LEANDROS_STEP_AUDIT=1 ./scripts/build-all.sh` on a copy of the tree, where every step starts with empty build directories (`--own`) under `strace`, and fails when a step opened, looked at or looked for a file of the tree, its siblings, the artifacts or the caches that is no declared input and that it had not made itself before. Environment variables are not seen by it.
 - A port failure that `LEANDROS_OPTIONAL_PORTS` allows is not recorded: the next build tries again.
+- An x86_64 image needs NVIDIA's GSP firmware, which the first build downloads (358 MB, kept in `~/.cache/leandros/openrm`). Without a network and without that cache the build stops and says so; `LEANDROS_OPTIONAL_PORTS=openrm-firmware` builds an image without it.
 
 The host suite `fastbuild` builds twice and fails when the second build compiles anything, runs a step or takes a minute, and checks every kind of kernel input; `fastbuildfull` does it with every program and checks which steps one changed file makes due. `scripts/stepcache_test.py` checks each kind of change in a small tree.
 

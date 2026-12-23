@@ -9,7 +9,8 @@ leandros-install install --target /dev/X --yes [--root-gib N] [--allow-removable
                          [--no-verify] [--zero-fill] [--json] [--dry-run]
 leandros-install install --mode dualboot --target /dev/X --use-free --yes [--root-gib N]
                          [--windows] [--json] [--dry-run]
-leandros-install repair-esp [--boot DEV] [--esp DEV]
+leandros-install repair-esp [--boot DEV] [--esp DEV] [--ignore-windows]
+leandros-install check-windows --target /dev/X [--json]
 leandros-install mkhome --out FILE --size SIZE [--uuid HEX] [--time EPOCH] [--full]
 ```
 
@@ -70,9 +71,11 @@ Gate `W1` runs in every dual-boot mode, also next to a Linux that shares the dis
 Windows partition is hibernated (Fast Startup, the default "Shut down", counts), marked dirty, encrypted with
 BitLocker, part of a dynamic disk or of Storage Spaces, or cannot be read (`src/ntfs.rs` reads the volume, read only).
 It is `na` on a disk without Windows volumes. When the disk's ESP holds Windows' boot manager, that Windows may be on
-another disk: all disks are then checked the same way, and the gate also refuses when none has a Windows volume or one
-cannot be read. `shrink` and `repair-esp` have no such gate. `shrink` changes only a Linux ext4 file system and not the
-partition table; `repair-esp` writes our three files to the ESP, so shut Windows down with `shutdown /s /t 0` first.
+another disk: all disks are then checked the same way, and the gate also refuses when one cannot be read or none has a volume with an
+installed Windows (`Windows` and `Program Files` in its root directory; a clean data volume does not count).
+`repair-esp` runs the same gate (`check-windows`) for the disk of the ESP before it writes; `--ignore-windows` skips it,
+for a Windows that is gone or whose disk is not connected. Shut that Windows down with `shutdown /s /t 0` first.
+`shrink` has no such gate: it changes only a Linux ext4 file system and not the partition table.
 
 An ESP without `/loader/entries` but with Windows' boot manager is accepted only with `--windows`: there is no boot
 menu to add LeandrOS to, so no `/loader/entries/leandros.conf` is written, Windows stays the default, and the run

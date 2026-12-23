@@ -24,6 +24,8 @@ pub const BOOTMGR: &str = "EFI/Microsoft/Boot/bootmgfw.efi";
 pub struct Check {
     /// NTFS volumes that are clean and not hibernated.
     pub clean: usize,
+    /// How many of them have an installed Windows.
+    pub systems: usize,
     /// Reasons not to install, one sentence each.
     pub problems: Vec<String>,
 }
@@ -39,8 +41,8 @@ pub fn check<F: Read + Seek>(disk: &mut F, g: &Gpt) -> Check {
         } else if e.ptype == BASIC_DATA_TYPE {
             let (base, len) = (e.first * g.ss, (e.last - e.first + 1) * g.ss);
             match volume(disk, base, len) {
-                Ok(true) => c.clean += 1,
-                Ok(false) => {}
+                Ok(Some(windows)) => { c.clean += 1; c.systems += windows as usize }
+                Ok(None) => {}
                 Err(m) => c.problems.push(format!("{p}: {m}")),
             }
         }
@@ -56,7 +58,7 @@ pub enum Verdict { NotApplicable(String), Pass(String), Refuse(String) }
 /// disk, so then `others` counts too: every other disk by name, or why it could not be looked at.
 pub fn verdict(target: &Check, esp: Result<bool, String>, others: &[(String, Result<Check, String>)]) -> Verdict {
     let mut problems = target.problems.clone();
-    let mut clean = target.clean;
+    let (mut clean, mut systems) = (target.clean, target.systems);
     let boots = match esp {
         Ok(b) => b,
         Err(e) => { problems.push(format!("cannot tell whether Windows starts from this disk ({e})")); false }
@@ -66,13 +68,14 @@ pub fn verdict(target: &Check, esp: Result<bool, String>, others: &[(String, Res
             match r {
                 Ok(c) => {
                     clean += c.clean;
+                    systems += c.systems;
                     problems.extend(c.problems.iter().map(|p| format!("{name} {p}")));
                 }
                 Err(e) => problems.push(format!("{name} cannot be checked for Windows ({e})")),
             }
         }
-        if clean == 0 && problems.is_empty() {
-            problems.push("the ESP holds Windows' boot manager, but no disk has a Windows volume, so it is unknown whether that Windows is \
+        if systems == 0 && problems.is_empty() {
+            problems.push("the ESP holds Windows' boot manager, but no disk has a volume with Windows on it, so it is unknown whether that Windows is \
                            hibernated; connect its disk, or remove EFI/Microsoft from the ESP if that Windows is gone".into());
         }
     }
@@ -97,12 +100,12 @@ pub fn check_other<F: Read + Seek>(disk: &mut F, ss: u64, size: u64) -> Result<C
     }
 }
 
-/// Ok(true): NTFS, clean, Windows is shut down. Ok(false): some other file system.
-fn volume<F: Read + Seek>(disk: &mut F, base: u64, len: u64) -> Result<bool, String> {
+/// Ok(Some): NTFS, clean, Windows is shut down; true when a Windows is installed on it. Ok(None): some other file system.
+fn volume<F: Read + Seek>(disk: &mut F, base: u64, len: u64) -> Result<Option<bool>, String> {
     let mut bs = [0u8; 512];
     disk.seek(SeekFrom::Start(base)).and_then(|_| disk.read_exact(&mut bs)).map_err(|e| format!("cannot be read: {e}"))?;
     match ntfs::kind(&bs) {
-        Kind::Other => return Ok(false),
+        Kind::Other => return Ok(None),
         Kind::BitLocker => return Err("encrypted with BitLocker; note the recovery key and turn BitLocker off in Windows first".into()),
         Kind::Ntfs => {}
     }
@@ -111,7 +114,7 @@ fn volume<F: Read + Seek>(disk: &mut F, base: u64, len: u64) -> Result<bool, Str
         Hibernation::Yes => Err("Windows is hibernated (Fast Startup counts too); in Windows run \"shutdown /s /t 0\" and start again".into()),
         Hibernation::OtherVolume => Err("in use by a hibernated Windows on another volume; shut that Windows down with \"shutdown /s /t 0\"".into()),
         Hibernation::No if s.dirty => Err("this Windows volume needs a check; run \"chkdsk /f\" on it in Windows".into()),
-        Hibernation::No => Ok(true),
+        Hibernation::No => Ok(Some(s.windows)),
     }
 }
 
@@ -166,7 +169,9 @@ mod tests {
     #[test]
     fn a_shut_down_windows_passes() {
         let c = run(&[(gpt::ESP_TYPE, vec![]), (BASIC_DATA_TYPE, build(&Spec { hiber: header(b"wake"), ..Default::default() })), (BASIC_DATA_TYPE, vec![0; 512])]);
-        assert_eq!((c.clean, c.problems.len()), (1, 0), "{c:?}");
+        assert_eq!((c.clean, c.systems, c.problems.len()), (1, 1, 0), "{c:?}");
+        let c = run(&[(BASIC_DATA_TYPE, build(&Spec { data: true, ..Default::default() }))]);
+        assert_eq!((c.clean, c.systems, c.problems.len()), (1, 0, 0), "{c:?}");
     }
 
     #[test]
@@ -193,7 +198,7 @@ mod tests {
 
     #[test]
     fn windows_on_another_disk_counts() {
-        let c = |clean, p: &[&str]| Check { clean, problems: p.iter().map(|s| s.to_string()).collect() };
+        let c = |clean, p: &[&str]| Check { clean, systems: clean, problems: p.iter().map(|s| s.to_string()).collect() };
         let other = |r| [("sdb".to_string(), r)];
         let refuses = |v: Verdict, want: &str| matches!(&v, Verdict::Refuse(m) if m.contains(want)) || panic!("{v:?}");
         // Only an ESP that starts Windows makes the other disks count.
@@ -201,6 +206,11 @@ mod tests {
         assert!(refuses(verdict(&c(0, &[]), Ok(true), &other(Ok(c(0, &["p2: hibernated"])))), "sdb p2: hibernated"));
         assert!(refuses(verdict(&c(1, &[]), Ok(true), &other(Ok(c(1, &["p2: hibernated"])))), "sdb p2: hibernated"));
         assert!(matches!(verdict(&c(0, &[]), Ok(true), &other(Ok(c(1, &[])))), Verdict::Pass(_)));
+        // A volume without Windows says nothing about the Windows that starts from here.
+        let data = Check { clean: 2, ..Default::default() };
+        assert!(refuses(verdict(&data, Ok(true), &other(Ok(c(0, &[])))), "unknown whether"));
+        assert!(matches!(verdict(&data, Ok(true), &other(Ok(c(1, &[])))), Verdict::Pass(_)));
+        assert!(matches!(verdict(&data, Ok(false), &[]), Verdict::Pass(_)));
         // Undecided is a refusal.
         assert!(refuses(verdict(&c(0, &[]), Ok(true), &other(Ok(c(0, &[])))), "unknown whether"));
         assert!(refuses(verdict(&c(1, &[]), Ok(true), &other(Err("read error".into()))), "sdb cannot be checked"));

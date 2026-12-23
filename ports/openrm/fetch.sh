@@ -44,10 +44,21 @@ verify() { # file expected
     fi
 }
 
+missing() { # url reason
+    echo "fetch.sh: $1 is needed and not in the cache $OPENRM_CACHE ($2)." >&2
+    if [[ "$WHAT" == firmware ]]; then
+        echo "  Every x86_64 image carries NVIDIA's GSP firmware. Either run ports/openrm/fetch.sh firmware once with a network" >&2
+        echo "  (358 MB), or copy firmware/$OPENRM_TAG/ into that cache from a machine that has it, or build an image without it:" >&2
+        echo "  LEANDROS_OPTIONAL_PORTS=openrm-firmware (NVIDIA cards then have no driver)." >&2
+    fi
+    exit 1
+}
+
 fetch() { # url dest sha
     if [[ -f "$2" ]] && [[ "$(sha256 "$2")" == "$3" ]]; then return; fi
+    [[ "${LEANDROS_OFFLINE:-0}" != 1 ]] || missing "$1" "LEANDROS_OFFLINE=1"
     echo "=== [openrm] downloading $1"
-    net_curl -fL --retry 3 -o "$TMP/part" "$1"
+    net_curl -fL --retry 3 --connect-timeout 20 -o "$TMP/part" "$1" || missing "$1" "the download failed"
     verify "$TMP/part" "$3"
     mv -f "$TMP/part" "$2"
 }

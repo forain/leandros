@@ -50,6 +50,8 @@ pub enum Hibernation {
 pub struct State {
     pub dirty: bool,
     pub hibernation: Hibernation,
+    /// A Windows is installed on the volume: the root directory has the two directories its setup makes.
+    pub windows: bool,
 }
 
 fn u16_at(b: &[u8], o: usize) -> Result<u16, String> {
@@ -359,7 +361,8 @@ fn scan_node(b: &[u8], hdr: usize, name: &str, todo: &mut Vec<u64>) -> Result<Op
 /// State of the NTFS volume at byte `base` of `f`, `len` bytes long.
 pub fn state<F: Read + Seek>(f: &mut F, base: u64, len: u64) -> Result<State, String> {
     let mut v = Vol::open(f, base, len)?;
-    Ok(State { dirty: v.dirty()?, hibernation: v.hibernation()? })
+    let windows = v.find_in_root("Windows")?.is_some() && v.find_in_root("Program Files")?.is_some();
+    Ok(State { dirty: v.dirty()?, hibernation: v.hibernation()?, windows })
 }
 
 #[cfg(test)]
@@ -378,6 +381,8 @@ pub(crate) mod testimg {
         /// The sub-node points to itself.
         pub looped: bool,
         pub initialized: Option<u64>,
+        /// A volume without an installed Windows.
+        pub data: bool,
     }
 
     fn seal(b: &mut [u8], usa: usize) {
@@ -490,6 +495,9 @@ pub(crate) mod testimg {
         put(3, record(&[attr(0x70, "", Some(&vi), None)]));
         let hib = |c| entry(6, "hiberfil.sys", c);
         let mut top = vec![entry(4, "Windows", None)];
+        if !s.data {
+            top.insert(0, entry(7, "Program Files", None));
+        }
         if s.hiber.is_some() && !s.subnode {
             top.push(hib(None));
         }
@@ -556,7 +564,8 @@ mod tests {
     #[test]
     fn clean_and_dirty() {
         let s = st(&Spec::default()).unwrap();
-        assert!(!s.dirty && s.hibernation == Hibernation::No);
+        assert!(!s.dirty && s.hibernation == Hibernation::No && s.windows);
+        assert!(!st(&Spec { data: true, ..Default::default() }).unwrap().windows);
         assert!(st(&Spec { vol_flags: 1, ..Default::default() }).unwrap().dirty);
         assert!(st(&Spec { vol_flags: 0x4000, ..Default::default() }).unwrap().dirty);
         assert!(!st(&Spec { vol_flags: 0x8000, ..Default::default() }).unwrap().dirty);

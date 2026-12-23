@@ -985,9 +985,20 @@ fn wrwin_open(disk: &str, start: u64, len: u64) -> Option<std::fs::File> {
     ok.then_some(f)
 }
 
+/// The installer's gate W1 for the disk of the ESP: a hibernated Windows has the ESP in its saved state too.
+fn check_windows(disk: Option<&str>) -> Result<(), String> {
+    let disk = disk.ok_or("the disk of this ESP is not known, so it cannot be checked for Windows")?;
+    match std::process::Command::new("leandros-install").args(["check-windows", "--target", disk]).status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(_) => Err(format!("{} is not safe to write to because of Windows", disk)),
+        Err(e) => Err(format!("cannot check {} for Windows (leandros-install: {})", disk, e)),
+    }
+}
+
 fn cmd_repair_esp(o: &mut Opts) -> io::Result<()> {
     let boot_arg = take_opt(&mut o.args, "--boot").or_else(|| o.dev.clone());
     let esp_arg = take_opt(&mut o.args, "--esp");
+    let ignore_windows = take_flag(&mut o.args, "--ignore-windows");
     let parts = disks::scan_all();
     let boots: Vec<&disks::Part> = parts.iter().filter(|p| p.kind == disks::Kind::Boot).collect();
     let boot = match &boot_arg {
@@ -1019,6 +1030,10 @@ fn cmd_repair_esp(o: &mut Opts) -> io::Result<()> {
         bin_src
     );
     let entry = format!("title LeandrOS\nefi /{}/{}\nsort-key zz-leandros\n", ESP_APP_DIR, conf::EFI_NAME);
+    if !ignore_windows {
+        let disk = parts.iter().find(|p| p.dev == esp_dev).map(|p| p.disk.as_str());
+        check_windows(disk).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{}; nothing was written (--ignore-windows writes all the same)", e)))?;
+    }
     // An NVMe disk is read-only unless blk.rw= lists the partition, and the ESP
     // never is: open a BLKWRWIN window over just the ESP, held until we return.
     let _win = parts.iter().find(|p| p.dev == esp_dev).and_then(|p| wrwin_open(&p.disk, p.start / 512, p.size / 512));
@@ -1251,7 +1266,8 @@ const USAGE: &str = "usage: espctl [--dev /dev/<esp>] <command>
   scrub-psk              remove wifi.psk= tokens from limine.conf and factory.conf
   boot                   init's per-boot hook (one-shot disarm, key import)
   import-keys            ESP /leandros/authorized_keys -> /root/.ssh/authorized_keys
-  repair-esp [--boot DEV] [--esp DEV]  recreate the three LeandrOS files on the shared ESP
+  repair-esp [--boot DEV] [--esp DEV] [--ignore-windows]  recreate the three LeandrOS files on the shared ESP;
+                         refuses while a Windows that starts from it is not shut down cleanly
   parts                  partitions of every disk (esp, log, home, ...)
   klog [--all|--list|--boot N]  console log partition: this boot (dmesg), or all 4
   ls [dir] | cat <f> | get <f> <local> | put <local> <f> | rm <f>";
