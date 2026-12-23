@@ -925,6 +925,8 @@ fn by_link_rights(t: &mut T) {
     } else { t.check("mo_link_noexec", false, q); }
     um(&b);
     um(&a);
+}
+
 /// A link counts for the mount where it leads.
 fn links_lead(t: &mut T) {
     let (a, b, c) = (d("a"), d("b"), d("c"));
@@ -953,6 +955,12 @@ fn links_lead(t: &mut T) {
     let e = [fs::metadata(format!("{a}/none/f")), fs::metadata(format!("{a}/nodir"))].map(|r| r.err().map(errno_of));
     t.check("mo_lead_dots", ok && got == "right" && w == [true; 4] && below == 0 && name == Some(format!("{c}/rel/shared").into()), (ok, got, w, below, name));
     t.check("mo_lead_dots_round", fs::read_to_string(format!("{a}/round")).is_ok_and(|s| s == "in") && e == [Some(2), Some(20)], e);
+    // A link of /proc on the way: `..` is the parent of where it leads.
+    let old = std::env::current_dir();
+    let ok = ln("/proc/self/cwd/../shared/new", "cwd") && std::env::set_current_dir(format!("{c}/rel/5")).is_ok();
+    let got = fs::read_to_string(format!("{a}/cwd"));
+    let _ = std::env::set_current_dir(old.unwrap_or("/".into()));
+    t.check("mo_lead_dots_proc", ok && got.as_ref().is_ok_and(|s| s == "1"), (ok, got));
     // Trees that are served without a file system of their own.
     let ok = ln("../../../proc/self", "p") && ln("../../../run", "r") && ln("../../../tmp/mountopt", "t") && fs::write("/run/mountopt-lead", "run").is_ok();
     let got = (fs::read_to_string(format!("{a}/r/mountopt-lead")).unwrap_or_default(), fs::metadata(format!("{a}/p/status")).is_ok(), fs::metadata(format!("{a}/t/a")).is_ok());
@@ -972,7 +980,7 @@ fn links_lead(t: &mut T) {
     t.check("mo_lead_in_ro", w == [Some(30); 5], w);
     // A loop, a long target, and a directory that may not be searched.
     let long = format!("{}{c}/long", "/.".repeat(1500));
-    let ok = ln("turn", "round1") && ln("round1", "turn") && ln(&format!("{b}/again"), "again") && ln(&long, "long") && fs::create_dir(format!("{a}/shut")).is_ok()
+    let ok = fs::write(format!("{c}/old"), "1").is_ok() && ln("turn", "round1") && ln("round1", "turn") && ln(&format!("{b}/again"), "again") && ln(&long, "long") && fs::create_dir(format!("{a}/shut")).is_ok()
         && ln(&format!("{c}/old"), "shut/out") && fs::set_permissions(format!("{a}/shut"), fs::Permissions::from_mode(0o700)).is_ok() && fs::set_permissions(format!("{c}/old"), fs::Permissions::from_mode(0o666)).is_ok();
     let w = [no(fs::write(format!("{b}/turn"), "1")), no(fs::write(format!("{b}/again"), "1")), no(fs::write(format!("{b}/long"), "1"))];
     t.check("mo_lead_ro_loop", ok && w == [Some(40), Some(40), None] && fs::metadata(format!("{c}/long")).is_ok(), (ok, w));
@@ -990,7 +998,7 @@ fn links_lead(t: &mut T) {
     let w = [no(UnixStream::connect(format!("{c}/near")).map(|_| ())), no(UnixStream::connect(format!("{a}/far")).map(|_| ())), no(UnixStream::connect(format!("{b}/far")).map(|_| ())),
         no(UnixListener::bind(format!("{c}/near")).map(|_| ()))];
     t.check("mo_lead_socket", l.is_ok() && ok && w == [None, None, None, Some(98)], w);
-    drop(l);
+    drop((l, dir));
     for p in [&b, &c, &m, &a] { um(p); }
 }
 
