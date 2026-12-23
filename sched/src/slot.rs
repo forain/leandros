@@ -85,6 +85,10 @@ pub struct SchedSlot {
     /// EEVDF virtual runtime / deadline (NICE0 tick units, see task.rs).
     pub vr: AtomicU64,
     pub vd: AtomicU64,
+    /// The home queue's reference (`min_vr`) when the task last left Ready: its
+    /// credit on another queue at the next wake is measured against this one
+    /// (`RqGuard::wake_ref`), so sleeping earns none.
+    pub leave_ref: AtomicU64,
     // ── line 2: dispatch mirror ──
     pub m_ctx: AtomicUsize,
     pub m_kst: AtomicUsize,
@@ -251,6 +255,7 @@ pub(crate) fn note_state(idx: u16, old: TaskState, new: TaskState) {
         R4_LAST_ST.store(((old as u32) << 8) | new as u32, Ordering::Relaxed);
     } else if s.on_rq.load(Ordering::Relaxed) != 0 {
         g.remove(i);
+        g.note_leave(i);
         R4_DEQ.fetch_add(1, Ordering::Relaxed);
     }
     drop(g);
@@ -343,7 +348,7 @@ pub static GEN_MISS: AtomicU64 = AtomicU64::new(0);
 
 /// Nanoseconds per 100 Hz tick: vruntime is charged `VT_PER_TICK` per tick
 /// of real CPU time (nice 0), measured in ns.
-const NS_PER_TICK: u64 = 10_000_000;
+pub(crate) const NS_PER_TICK: u64 = 10_000_000;
 
 #[inline]
 pub(crate) fn vr(idx: usize) -> u64 { SCHED[idx].vr.load(Ordering::Relaxed) }

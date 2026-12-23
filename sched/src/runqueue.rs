@@ -478,6 +478,7 @@ impl RunQueue {
         {
             let mut g = crate::cpuq::lock(target);
             crate::slot::place(i, g.place_floor());
+            g.note_leave(i);
             if crate::slot::state_of(i) == crate::slot::state_code(TaskState::Ready) { g.insert(i); }
         }
         if target != unsafe { crate::cpu_id() } && crate::cpu_is_idle(target) {
@@ -573,13 +574,14 @@ impl RunQueue {
             Some(c) if c < crate::active_cpus() && crate::slot::mask_allows(aff, c) => c,
             _ => Self::select_cpu(home, aff),
         };
-        let src_ref = g.own_ref();
+        let src_ref = g.wake_ref(idx);
         if target != home {
             drop(g);
             g = crate::cpuq::lock(target);
             // Another queue: the (slice-clamped) lag against the home queue
-            // is KEPT, credit included (cpuq `rebase`); no lift to the
-            // destination floor, which would erase it. Same queue: a
+            // is KEPT, the credit it went to sleep with included (cpuq
+            // `rebase`, `wake_ref`); no lift to the destination floor, which
+            // would erase it. Same queue: a
             // sleeper is lifted to the queue minimum (credit erased).
             crate::cpuq::rebase_to(idx, src_ref, &g);
         } else {
@@ -681,6 +683,7 @@ impl RunQueue {
         if let Some(c) = crate::slot::on_cpu(idx) { return Err(c); }
         if let Some(t) = self.tasks[idx].as_deref_mut() { t.set_state_held(new); }
         g.remove(idx);
+        g.note_leave(idx);
         Ok(())
     }
 

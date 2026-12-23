@@ -27,7 +27,8 @@
 //!   its weight (`slice_vt`), and is re-anchored on the new queue's
 //!   reference (`place_floor`: the queue's real minimum when it has tasks,
 //!   `GVT - LAG_MAX` only when it is empty). A stale or lagging queue so
-//!   cannot hand out a large head start. `GVT` (the largest queue minimum)
+//!   cannot hand out a large head start. A sleeper's credit is the one it
+//!   had when it left its queue (`wake_ref`). `GVT` (the largest queue minimum)
 //!   bounds how far behind any placement may start.
 
 use core::cell::UnsafeCell;
@@ -124,6 +125,8 @@ const HELD_TICKS: u32 = 2;
 const _: () = assert!(MAX_CPUS <= 64); // HELD_CPUS has one bit per CPU
 /// Tasks taken off the queue of a held CPU.
 pub static HELD_PULLS: AtomicU64 = AtomicU64::new(0);
+/// Picks of a task that had waited for longer than its round (`RqGuard::overdue`).
+pub static OVERDUE: AtomicU64 = AtomicU64::new(0);
 /// RQ locks each CPU holds (lock-order assertions).
 /// (Lives in the per-CPU `ksync::IRQ_CPU` line next to the irq_save depth.)
 /// Mask IRQs and count one more RQ lock held on the calling CPU (returned; the
@@ -285,6 +288,12 @@ fn pickable(i: usize) -> bool {
         && s.q_gen.load(Ordering::Relaxed) == s.gen.load(Ordering::Relaxed)
 }
 
+/// Slot `i` has been Ready for longer than `j`.
+#[inline]
+fn waits_longer(i: usize, j: usize) -> bool {
+    SCHED[i].ready_since.load(Ordering::Relaxed) < SCHED[j].ready_since.load(Ordering::Relaxed)
+}
+
 #[inline]
 fn filtered(i: usize) -> bool {
     let s = &SCHED[i];
@@ -362,6 +371,24 @@ impl RqGuard {
     /// GVT-based: the task's vruntime is relative to this queue).
     #[inline]
     pub fn own_ref(&self) -> u64 { self.min_vr }
+
+    /// Slot `idx` leaves Ready (sleep, stop) with this queue as its home.
+    #[inline]
+    pub fn note_leave(&self, idx: usize) { SCHED[idx].leave_ref.store(self.min_vr, Ordering::Relaxed); }
+
+    /// The reference for the lag of a sleeper woken onto another queue; `self`
+    /// is its home queue. Credit is what it had when it went to sleep (Linux
+    /// saves the lag at dequeue): measured now, all that its home queue ran in
+    /// the meantime would count as credit, a slice of it at every wake, and tasks
+    /// that wake each other across CPUs would stay ahead of a task waiting
+    /// on the destination for as long as they keep doing it. A lead does
+    /// shrink while the task sleeps.
+    #[inline]
+    pub fn wake_ref(&self, idx: usize) -> u64 {
+        let v = slot::vr(idx);
+        let left = SCHED[idx].leave_ref.load(Ordering::Relaxed);
+        if left > v { left } else { self.min_vr.min(v) }
+    }
 
     /// EEVDF over this queue: the eligible candidate with the earliest
     /// virtual deadline. Drops stale entries; skips quiesce-filtered tasks
@@ -441,12 +468,47 @@ impl RqGuard {
                 let v = slot::vr(i);
                 let d = slot::vd(i);
                 let eligible = (v as u128) * (sum_w as u128) <= sum_wv;
-                if eligible && best.map_or(true, |(_, b)| d < b) { best = Some((i, d)); }
+                // Equal deadlines (tasks placed on the same floor): who waits
+                // longest, not the lowest slot, which a new thread never has.
+                if eligible && best.map_or(true, |(j, b)| d < b || (d == b && waits_longer(i, j))) { best = Some((i, d)); }
                 if fallback.map_or(true, |(_, b)| v < b) { fallback = Some((i, v)); }
             }
         }
         }
         (best.or(fallback).map(|(i, _)| i), n)
+    }
+
+    /// A queued task that has waited for more than its round: the time in which every
+    /// task here gets one slice, stretched by its weight. EEVDF alone does not
+    /// bound the wait: tasks that arrive from other queues are placed on the
+    /// queue's minimum, which does not move while one of them is always there, so
+    /// a task a little above it never becomes the earliest.
+    fn overdue(&self) -> Option<usize> {
+        if self.nr < 2 { return None; }
+        let t = now();
+        let mut sum_w = 0u64;
+        let mut worst: Option<(usize, u64)> = None;
+        for sx in 0..SUM_WORDS {
+        let mut sw = self.summary[sx];
+        while sw != 0 {
+            let w = sx * 64 + sw.trailing_zeros() as usize;
+            sw &= sw - 1;
+            let mut bits = self.queued[w];
+            while bits != 0 {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if !pickable(i) || filtered(i) || !slot::allowed(i, self.c) { continue; }
+                let wt = slot::weight(i) as u64;
+                sum_w += wt;
+                let since = SCHED[i].ready_since.load(Ordering::Relaxed);
+                if since == 0 { continue; }
+                let score = t.saturating_sub(since).saturating_mul(wt);
+                if worst.map_or(true, |(_, b)| score > b) { worst = Some((i, score)); }
+            }
+        }
+        }
+        const SLICE_NS: u64 = crate::task::BASE_SLICE_TICKS * slot::NS_PER_TICK;
+        worst.filter(|&(_, score)| score > SLICE_NS.saturating_mul(sum_w)).map(|(i, _)| i)
     }
 
     /// The pickable, unfiltered queued task with the lowest vruntime.
@@ -699,10 +761,12 @@ fn newidle_steal(g: &mut RqGuard, me: usize) -> bool {
 }
 
 /// Pick the next task for CPU `me` and take it off the queue (the caller
-/// claims it). Order: the tick balance if a tick passed, EEVDF over our
+/// claims it). Order: the tick balance if a tick passed and then a task that has
+/// waited too long (`overdue`), EEVDF over our
 /// queue, else a new-idle steal.
 pub fn pick_next(g: &mut RqGuard, me: usize) -> Option<usize> {
     let t0 = crate::lockwatch::pick_clock();
+    let mut overdue = None;
     if BALANCE_DUE[me].load(Ordering::Relaxed) {
         BALANCE_DUE[me].store(false, Ordering::Relaxed);
         // Written by this CPU only; the shared mask is touched just when our bit is set.
@@ -711,8 +775,10 @@ pub fn pick_next(g: &mut RqGuard, me: usize) -> Option<usize> {
             if HELD_CPUS.load(Ordering::Relaxed) & (1 << me) != 0 { HELD_CPUS.fetch_and(!(1 << me), Ordering::Relaxed); }
         }
         tick_balance(g, me);
+        overdue = g.overdue();
     }
     let (mut pick, n) = g.eevdf();
+    if overdue.is_some() { pick = overdue; OVERDUE.fetch_add(1, Ordering::Relaxed); }
     g.last_pick_cands = n;
     if pick.is_none() && newidle_steal(g, me) {
         pick = g.eevdf().0;
@@ -772,6 +838,8 @@ pub fn switch_back(g: &mut RqGuard, me: usize, idx: usize, requeue: bool, now_ns
             return;
         }
         g.insert(idx);
+    } else {
+        g.note_leave(idx);
     }
 }
 
@@ -795,8 +863,8 @@ pub fn stealable_work(me: usize) -> bool {
 
 pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    write!(f, " steals {} cnt_pulls {} vt_pulls {} try_fail {} strand_pulls {} strand_sets {} any_misplaced {} held_pulls {}",
-        l(&STEALS), l(&CNT_PULLS), l(&VT_PULLS), l(&TRY_FAIL), l(&STRAND_PULLS), l(&STRAND_SETS), ANY_MISPLACED.load(Ordering::Relaxed) as u8, l(&HELD_PULLS))?;
+    write!(f, " steals {} cnt_pulls {} vt_pulls {} try_fail {} strand_pulls {} strand_sets {} any_misplaced {} held_pulls {} overdue {}",
+        l(&STEALS), l(&CNT_PULLS), l(&VT_PULLS), l(&TRY_FAIL), l(&STRAND_PULLS), l(&STRAND_SETS), ANY_MISPLACED.load(Ordering::Relaxed) as u8, l(&HELD_PULLS), l(&OVERDUE))?;
     write!(f, "\n# cq gvt {} credit_max {} credit_big {} ready_wait_max_ms {}", GVT.load(Ordering::Relaxed),
         MIG_CREDIT_MAX.swap(0, Ordering::Relaxed), MIG_CREDIT_BIG.swap(0, Ordering::Relaxed),
         READY_WAIT_MAX_NS.swap(0, Ordering::Relaxed) / 1_000_000)?;
