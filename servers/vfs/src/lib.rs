@@ -63,6 +63,8 @@ pub mod devtmpfs;
 /// Open file descriptions (see the module docs): what epoll keys by.
 pub mod ofd;
 pub mod inotify;
+mod slotid;
+pub use slotid::SlotId;
 pub mod mqueue;
 
 /// Alias mounts (proc/devtmpfs/sysfs/bind) — how a chroot gets its /proc.
@@ -1790,7 +1792,7 @@ pub enum VnodeKind {
     /// eventfd: counter value; read returns counter as u64, write adds to it.
     EventFd { slot: usize },
     /// POSIX message queue descriptor (mq_open, or open of /dev/mqueue/NAME).
-    Mq { slot: usize },
+    Mq { slot: SlotId },
     /// timerfd: index into TIMERFD_POOL.
     TimerFd { slot: usize },
     /// /dev/urandom — reads return LFSR pseudo-random bytes.
@@ -2293,7 +2295,7 @@ pub fn fd_wake_tag(pid: u32, fd: usize, write: bool) -> Option<sched::PollTag> {
         }
         VnodeKind::Pty { pair, .. }   => return local(poll_tag(poll_class::PTY, pair.slot() as u32)),
         VnodeKind::EventFd { slot }   => return local(poll_tag(poll_class::EVENTFD, *slot as u32)),
-        VnodeKind::Mq { slot }        => return local(poll_tag(poll_class::MQ, *slot as u32)),
+        VnodeKind::Mq { slot }        => return local(poll_tag(poll_class::MQ, slot.index() as u32)),
         VnodeKind::TimerFd { slot }   => return local(poll_tag(poll_class::TIMERFD, *slot as u32)),
         VnodeKind::DevVt { .. }       => return local(sched::POLL_TAG_VT_SWITCH),
         VnodeKind::SignalFd { .. } if !write => return local(signalfd_wake_tag()),
@@ -2440,7 +2442,7 @@ pub fn fd_object_identity(k: &VnodeKind) -> Option<(u8, u64)> {
         VnodeKind::Pty { pair, is_master } => Some((2, (pair.slot() as u64) << 1 | is_master as u64)),
         VnodeKind::TmpFile { idx, .. } => Some((3, idx as u64)),
         VnodeKind::EventFd { slot } => Some((4, slot as u64)),
-        VnodeKind::Mq { slot } => Some((8, slot as u64)),
+        VnodeKind::Mq { slot } => Some((8, slot.index() as u64)),
         VnodeKind::TimerFd { slot } => Some((5, slot as u64)),
         VnodeKind::DynamicDevice { port, open_id, .. } => Some((6, (port as u64) << 32 | open_id as u64)),
         VnodeKind::MountedFile { port, file_id } => Some((7, (port as u64) << 32 | file_id as u64)),
@@ -16483,7 +16485,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
         VnodeKind::Mq { slot } => {
             let s = *slot;
             let (r, w, seq) = mqueue::readiness(s);
-            (if r { POLLIN } else { 0 } | if w { POLLOUT } else { 0 }, seq, sched::poll_tag(sched::poll_class::MQ, s as u32))
+            (if r { POLLIN } else { 0 } | if w { POLLOUT } else { 0 }, seq, sched::poll_tag(sched::poll_class::MQ, s.index() as u32))
         }
         VnodeKind::EventFd { slot } => {
             let s = *slot;

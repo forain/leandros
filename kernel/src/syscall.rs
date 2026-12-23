@@ -21876,13 +21876,13 @@ const MQ_NONBLOCK: u32 = 0o4000;
 /// Retry `op` until it stops answering EAGAIN: fail at once for an O_NONBLOCK
 /// mqd, else park until the queue changes, a signal arrives (EINTR) or the
 /// absolute CLOCK_REALTIME timeout `ts_ptr` (0 = none) passes (ETIMEDOUT).
-fn mq_blocking<T>(slot: usize, fdflags: u32, ts_ptr: usize, recv: bool,
-                  mut op: impl FnMut() -> Result<T, isize>) -> Result<T, isize> {
+fn mq_blocking<T>(q: &mut vfs::mqueue::MqRef, ts_ptr: usize, recv: bool,
+                  mut op: impl FnMut(vfs::SlotId) -> Result<T, isize>) -> Result<T, isize> {
     let mut deadline = u64::MAX;
     let mut parsed = false;
     loop {
-        match op() { Err(-11) => {} other => return other }
-        if fdflags & MQ_NONBLOCK != 0 { return Err(-11); }
+        match op(q.id()) { Err(-11) => {} other => return other }
+        if q.flags() & MQ_NONBLOCK != 0 { return Err(-11); }
         if !parsed {
             parsed = true;
             if ts_ptr != 0 {
@@ -21894,15 +21894,18 @@ fn mq_blocking<T>(slot: usize, fdflags: u32, ts_ptr: usize, recv: bool,
         }
         if monotonic_ns() >= deadline { return Err(-110); } // ETIMEDOUT
         if interrupted() { return Err(-4); }
-        if recv { vfs::mqueue::recv_waiter(slot, true); }
+        if recv { vfs::mqueue::recv_waiter(q.id(), true); }
+        q.pause();
         sched::block_on_poll_prepare_until(deadline);
-        let (r, w, _) = vfs::mqueue::readiness(slot);
+        let (r, w, _) = vfs::mqueue::readiness(q.id());
         if (if recv { r } else { w }) || monotonic_ns() >= deadline || interrupted() {
             sched::block_on_poll_cancel();
         } else {
             sched::block_on_poll_commit();
         }
-        if recv { vfs::mqueue::recv_waiter(slot, false); }
+        // Gone: the descriptor was closed and the queue has no name any more.
+        if !q.resume() { return Err(-9); }
+        if recv { vfs::mqueue::recv_waiter(q.id(), false); }
     }
 }
 
@@ -21926,25 +21929,27 @@ fn sys_mq_timedsend(fd: usize, msg_ptr: usize, len: usize, prio: usize, ts_ptr: 
     // Linux do_mq_timedsend order: EINVAL for the priority, EBADF for the fd
     // and for a queue not open for writing, then EMSGSIZE, then the copy.
     if prio >= 32768 { return -22; } // MQ_PRIO_MAX
-    let (slot, fl) = match vfs::mqueue::lookup_fd(current_pid(), fd) { Ok(v) => v, Err(e) => return e };
+    let mut q = match vfs::mqueue::MqRef::of_fd(current_pid(), fd) { Ok(q) => q, Err(e) => return e };
+    let fl = q.flags();
     if fl & 3 == 0 { return -9; } // O_RDONLY
     if len > (1 << 20) { return -90; }
     // EMSGSIZE against the queue's mq_msgsize before the copy buffer exists.
-    if vfs::mqueue::msgsize_of(slot).map_or(false, |m| len as i64 > m) { return -90; }
+    if vfs::mqueue::msgsize_of(q.id()).map_or(false, |m| len as i64 > m) { return -90; }
     let Some(mut data) = try_zeroed(len) else { return -12 };
     if len > 0 {
         if !validate_user_buf(msg_ptr, len) { return -14; }
         if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), msg_ptr as *const u8, len) } != 0 { return -14; }
     }
-    match mq_blocking(slot, fl, ts_ptr, false, || vfs::mqueue::try_send(slot, fl, &data, prio as u32)) {
+    match mq_blocking(&mut q, ts_ptr, false, |id| vfs::mqueue::try_send(id, fl, &mut data, prio as u32)) {
         Ok(()) => 0,
         Err(e) => e,
     }
 }
 
 fn sys_mq_timedreceive(fd: usize, buf_ptr: usize, len: usize, prio_ptr: usize, ts_ptr: usize) -> isize {
-    let (slot, fl) = match vfs::mqueue::lookup_fd(current_pid(), fd) { Ok(v) => v, Err(e) => return e };
-    match mq_blocking(slot, fl, ts_ptr, true, || vfs::mqueue::try_recv(slot, fl, len)) {
+    let mut q = match vfs::mqueue::MqRef::of_fd(current_pid(), fd) { Ok(q) => q, Err(e) => return e };
+    let fl = q.flags();
+    match mq_blocking(&mut q, ts_ptr, true, |id| vfs::mqueue::try_recv(id, fl, len)) {
         Ok((data, prio)) => {
             if !data.is_empty() {
                 if !validate_user_buf(buf_ptr, data.len()) { return -14; }
@@ -21959,25 +21964,25 @@ fn sys_mq_timedreceive(fd: usize, buf_ptr: usize, len: usize, prio_ptr: usize, t
 
 fn sys_mq_notify(fd: usize, sev_ptr: usize) -> isize {
     let pid = current_pid();
-    let (slot, _) = match vfs::mqueue::lookup_fd(pid, fd) { Ok(v) => v, Err(e) => return e };
-    if sev_ptr == 0 { return vfs::mqueue::notify(pid, slot, None); }
+    let q = match vfs::mqueue::MqRef::of_fd(pid, fd) { Ok(q) => q, Err(e) => return e };
+    if sev_ptr == 0 { return vfs::mqueue::notify(pid, q.id(), None); }
     // struct sigevent { sigev_value (8), sigev_signo (4), sigev_notify (4), ... }
     let w = match ua::read_user::<[u64; 2]>(sev_ptr) { Some(v) => v, None => return -14 };
     let (value, signo, notify) = (w[0], (w[1] & 0xffff_ffff) as u32, (w[1] >> 32) as u32);
     match notify {
-        0 => { if signo == 0 || signo > 64 { return -22; } vfs::mqueue::notify(pid, slot, Some((signo, value))) }
-        1 => vfs::mqueue::notify(pid, slot, Some((0, 0))), // SIGEV_NONE
+        0 => { if signo == 0 || signo > 64 { return -22; } vfs::mqueue::notify(pid, q.id(), Some((signo, value))) }
+        1 => vfs::mqueue::notify(pid, q.id(), Some((0, 0))), // SIGEV_NONE
         _ => -22, // SIGEV_THREAD is a libc helper thread; not served here
     }
 }
 
 fn sys_mq_getsetattr(fd: usize, new_ptr: usize, old_ptr: usize) -> isize {
     let pid = current_pid();
-    let (slot, fl) = match vfs::mqueue::lookup_fd(pid, fd) { Ok(v) => v, Err(e) => return e };
+    let q = match vfs::mqueue::MqRef::of_fd(pid, fd) { Ok(q) => q, Err(e) => return e };
     if new_ptr != 0 && !validate_user_buf(new_ptr, 64) { return -14; }
     if old_ptr != 0 {
-        let (maxmsg, msgsize, cur) = vfs::mqueue::attr(slot);
-        let a: [i64; 8] = [(fl & MQ_NONBLOCK) as i64, maxmsg, msgsize, cur, 0, 0, 0, 0];
+        let (maxmsg, msgsize, cur) = vfs::mqueue::attr(q.id());
+        let a: [i64; 8] = [(q.flags() & MQ_NONBLOCK) as i64, maxmsg, msgsize, cur, 0, 0, 0, 0];
         if !ua::write_user::<[i64; 8]>(old_ptr, a) { return -14; }
     }
     if new_ptr != 0 {

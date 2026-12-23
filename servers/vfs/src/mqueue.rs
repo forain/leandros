@@ -7,9 +7,13 @@
 //! `/dev/mqueue/<name>` (the tree an `mqueue` mount aliases to). Blocking and
 //! the syscall ABI live in the kernel (`sys_mq_*`); this module owns the data
 //! and the non-blocking primitives, and reports "would block" as EAGAIN.
+//!
+//! A syscall works on an [`MqRef`]: a reference on the queue, taken in the same hold of the descriptor table's lock as the
+//! lookup. Every function finds the queue by its name (`SlotId`), which no later queue gets.
 
 use alloc::vec::Vec;
 use spin::Mutex;
+use crate::slotid::{SlotId, MAX_SLOTS};
 use crate::{VnodeKind, FdEntry, TblSlot, find_tbl, get_or_create, ofd};
 
 pub const MQ_DIR: &[u8] = b"/dev/mqueue";
@@ -31,6 +35,7 @@ pub static MSGSIZE_DEFAULT: Mutex<i64> = Mutex::new(8192);
 struct Msg { prio: u32, data: Vec<u8> }
 
 struct Mq {
+    id: SlotId,
     ns: u32,
     name: Vec<u8>,
     maxmsg: i64,
@@ -50,7 +55,56 @@ struct Mq {
 
 static MQS: Mutex<Vec<Option<Mq>>> = Mutex::new(Vec::new());
 
-pub fn key(slot: usize) -> u64 { sched::poll_key(sched::poll_class::MQ, slot as u32) }
+pub fn key(id: SlotId) -> u64 { sched::poll_key(sched::poll_class::MQ, id.index() as u32) }
+
+fn live(mqs: &mut [Option<Mq>], id: SlotId) -> Option<&mut Mq> { mqs.get_mut(id.index())?.as_mut().filter(|q| q.id == id) }
+
+/// Drop one reference of `id`; `also` runs on the queue. It goes with the last one once it has no name.
+fn put(id: SlotId, also: impl FnOnce(&mut Mq)) {
+    let gone = {
+        let mut mqs = MQS.lock();
+        let Some(q) = live(&mut mqs, id) else { return };
+        q.refs = q.refs.saturating_sub(1);
+        also(q);
+        if q.refs != 0 || !q.unlinked { return; }
+        mqs[id.index()].take()
+    };
+    drop(gone);
+    sched::wake_poll_key(key(id)); // a call that waits for it has no reference
+}
+
+/// The queue one call works on. The task runs on until this is dropped or the call waits ([`MqRef::pause`]).
+pub struct MqRef { id: SlotId, flags: u32, held: bool }
+impl MqRef {
+    /// The queue behind the mqd `fd`.
+    pub fn of_fd(pid: u32, fd: usize) -> Result<MqRef, isize> {
+        let mut tbls = TblSlot::new();
+        let tbl = find_tbl(sched::tgid_of(pid), &mut tbls).ok_or(-9isize)?;
+        if !tbl.fds.used(fd) { return Err(-9); }
+        let VnodeKind::Mq { slot: id } = tbl.fds[fd].kind else { return Err(-9) };
+        let mut q = MqRef { id, flags: tbl.fds[fd].flags, held: false };
+        if q.resume() { Ok(q) } else { Err(-9) }
+    }
+    pub fn id(&self) -> SlotId { self.id }
+    /// The descriptor's flags at the lookup.
+    pub fn flags(&self) -> u32 { self.flags }
+    /// Give the reference back before a wait: a task that is killed there does not run the rest of its call.
+    pub fn pause(&mut self) {
+        if !core::mem::replace(&mut self.held, false) { return; }
+        put(self.id, |_| {});
+        sched::ksync::must_finish_end();
+    }
+    /// Take it again. False: the queue is gone.
+    #[must_use]
+    pub fn resume(&mut self) -> bool {
+        if self.held { return true; }
+        sched::ksync::must_finish_begin();
+        self.held = ref_inc(self.id);
+        if !self.held { sched::ksync::must_finish_end(); }
+        self.held
+    }
+}
+impl Drop for MqRef { fn drop(&mut self) { self.pause(); } }
 
 fn clean_name(name: &[u8]) -> Result<&[u8], isize> {
     let n = name.strip_prefix(b"/").unwrap_or(name);
@@ -70,12 +124,20 @@ fn find(mqs: &[Option<Mq>], ns: u32, name: &[u8]) -> Option<usize> {
 pub fn open(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>) -> isize {
     let name = match clean_name(name) { Ok(n) => n, Err(e) => return e };
     let ns = sched::ns::ipcns_of(pid) as u32;
-    let slot = {
+    // Before the lock: memory for a queue that may have to be made.
+    let mut own = Vec::new();
+    if oflag & O_CREAT != 0 {
+        if own.try_reserve_exact(name.len()).is_err() { return -12; }
+        own.extend_from_slice(name);
+    }
+    // The descriptor's reference is taken in the hold of the lock that finds the queue.
+    let id = {
         let mut mqs = MQS.lock();
-        match find(&mqs, ns, name) {
-            Some(s) => {
+        match find(&mqs, ns, name).and_then(|s| mqs[s].as_mut()) {
+            Some(q) => {
                 if oflag & O_CREAT != 0 && oflag & O_EXCL != 0 { return -17; } // EEXIST
-                s
+                q.refs += 1;
+                q.id
             }
             None => {
                 if oflag & O_CREAT == 0 { return -2; }
@@ -89,32 +151,38 @@ pub fn open(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64
                 };
                 let live = mqs.iter().filter(|q| q.is_some()).count() as i64;
                 if live >= *QUEUES_MAX.lock() { return -28; } // ENOSPC
-                let q = Mq {
-                    ns, name: name.to_vec(), maxmsg, msgsize, mode: mode & 0o777,
-                    uid: sched::current_euid(), gid: sched::current_egid(),
-                    refs: 0, unlinked: false, seq: 1, bytes: 0, msgs: Vec::new(),
-                    recv_waiters: 0, notify: None,
+                let s = match mqs.iter().position(|q| q.is_none()) {
+                    Some(s) => s,
+                    None => {
+                        if mqs.len() >= MAX_SLOTS || mqs.try_reserve(1).is_err() { return -12; }
+                        mqs.push(None);
+                        mqs.len() - 1
+                    }
                 };
-                match mqs.iter().position(|q| q.is_none()) {
-                    Some(i) => { mqs[i] = Some(q); i }
-                    None => { mqs.push(Some(q)); mqs.len() - 1 }
-                }
+                let id = SlotId::new(s);
+                mqs[s] = Some(Mq {
+                    id, ns, name: own, maxmsg, msgsize, mode: mode & 0o777,
+                    uid: sched::current_euid(), gid: sched::current_egid(),
+                    refs: 1, unlinked: false, seq: 1, bytes: 0, msgs: Vec::new(),
+                    recv_waiters: 0, notify: None,
+                });
+                id
             }
         }
     };
-    install_fd(pid, slot, oflag)
+    install_fd(pid, id, oflag)
 }
 
-fn install_fd(pid: u32, slot: usize, oflag: u32) -> isize {
-    MQS.lock()[slot].as_mut().unwrap().refs += 1;
+/// A descriptor for the queue `id`; the caller's reference goes to it.
+fn install_fd(pid: u32, id: SlotId, oflag: u32) -> isize {
     let stored = (oflag & (O_NONBLOCK | O_CLOEXEC)) | (oflag & O_ACCMODE);
     let mut tbls = TblSlot::new();
     let fd = match get_or_create(pid, &mut tbls).and_then(|t| t.alloc_fd().map(|f| (t, f))) {
         Some((tbl, fd)) => {
-            tbl.fds.set(fd, FdEntry { kind: VnodeKind::Mq { slot }, flags: stored, in_use: true, ofd: ofd::alloc() });
+            tbl.fds.set(fd, FdEntry { kind: VnodeKind::Mq { slot: id }, flags: stored, in_use: true, ofd: ofd::alloc() });
             fd
         }
-        None => { drop(tbls); ref_dec(slot, pid); return -24; } // EMFILE
+        None => { drop(tbls); put(id, |_| {}); return -24; } // EMFILE
     };
     fd as isize
 }
@@ -122,80 +190,63 @@ fn install_fd(pid: u32, slot: usize, oflag: u32) -> isize {
 /// Open `/dev/mqueue/<name>` through plain open(2) (read it for QSIZE).
 pub fn open_path(pid: u32, name: &[u8], oflag: u32) -> isize {
     let ns = sched::ns::ipcns_of(pid) as u32;
-    let slot = match find(&MQS.lock(), ns, name) { Some(s) => s, None => return -2 };
-    install_fd(pid, slot, oflag)
+    let id = {
+        let mut mqs = MQS.lock();
+        let Some(q) = find(&mqs, ns, name).and_then(|s| mqs[s].as_mut()) else { return -2 };
+        q.refs += 1;
+        q.id
+    };
+    install_fd(pid, id, oflag)
 }
 
-pub fn ref_inc(slot: usize) {
-    if let Some(Some(q)) = MQS.lock().get_mut(slot) { q.refs += 1; }
-}
+/// One more reference. False: the queue is gone.
+pub fn ref_inc(id: SlotId) -> bool { live(&mut MQS.lock(), id).map(|q| q.refs += 1).is_some() }
 
 /// An mqd closed: drop the reference, the notification it registered, and the
 /// queue itself once unlinked and unreferenced.
-pub fn ref_dec(slot: usize, pid: u32) {
+pub fn ref_dec(id: SlotId, pid: u32) {
     let tg = sched::tgid_of(pid);
-    let mut mqs = MQS.lock();
-    if let Some(e) = mqs.get_mut(slot) {
-        if let Some(q) = e {
-            q.refs = q.refs.saturating_sub(1);
-            if matches!(q.notify, Some((p, _, _)) if p == tg) { q.notify = None; }
-            if q.refs == 0 && q.unlinked { *e = None; }
-        }
-    }
+    put(id, |q| if matches!(q.notify, Some((p, _, _)) if p == tg) { q.notify = None; });
 }
 
 pub fn unlink(pid: u32, name: &[u8]) -> isize {
     let name = match clean_name(name) { Ok(n) => n, Err(e) => return e };
     let ns = sched::ns::ipcns_of(pid) as u32;
     let mut mqs = MQS.lock();
-    match find(&mqs, ns, name) {
-        None => -2,
-        Some(s) => {
-            let q = mqs[s].as_mut().unwrap();
-            q.unlinked = true;
-            if q.refs == 0 { mqs[s] = None; }
-            0
-        }
-    }
-}
-
-/// `(slot, fd flags)` of an mqd.
-pub fn lookup_fd(pid: u32, fd: usize) -> Result<(usize, u32), isize> {
-    let pid = sched::tgid_of(pid);
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return Err(-9) };
-    if !tbl.fds.used(fd) { return Err(-9); }
-    match tbl.fds[fd].kind {
-        VnodeKind::Mq { slot } => Ok((slot, tbl.fds[fd].flags)),
-        _ => Err(-9),
-    }
+    let Some(e) = find(&mqs, ns, name).and_then(|s| mqs.get_mut(s)) else { return -2 };
+    let gone = match e {
+        Some(q) => { q.unlinked = true; if q.refs == 0 { e.take() } else { None } }
+        None => None,
+    };
+    drop(mqs);
+    if let Some(q) = gone { sched::wake_poll_key(key(q.id)); }
+    0
 }
 
 /// The queue's `mq_msgsize` (None when the slot is gone): lets mq_send refuse
 /// an oversized message with EMSGSIZE before copying it into the kernel.
-pub fn msgsize_of(slot: usize) -> Option<i64> {
-    MQS.lock().get(slot).and_then(|q| q.as_ref()).map(|q| q.msgsize)
-}
+pub fn msgsize_of(id: SlotId) -> Option<i64> { live(&mut MQS.lock(), id).map(|q| q.msgsize) }
 
-/// Queue a message. EAGAIN = full (the caller blocks or fails).
-pub fn try_send(slot: usize, fdflags: u32, data: &[u8], prio: u32) -> Result<(), isize> {
+/// Queue a message, whose bytes are taken from `data`. EAGAIN = full (the caller blocks or fails).
+pub fn try_send(id: SlotId, fdflags: u32, data: &mut Vec<u8>, prio: u32) -> Result<(), isize> {
     if fdflags & O_ACCMODE == 0 { return Err(-9); }
     if prio >= 32768 { return Err(-22); }
     let sig = {
         let mut mqs = MQS.lock();
-        let q = match mqs.get_mut(slot).and_then(|q| q.as_mut()) { Some(q) => q, None => return Err(-9) };
+        let Some(q) = live(&mut mqs, id) else { return Err(-9) };
         if data.len() as i64 > q.msgsize { return Err(-90); } // EMSGSIZE
         if q.msgs.len() as i64 >= q.maxmsg { return Err(-11); }
         let at = q.msgs.iter().position(|m| m.prio < prio).unwrap_or(q.msgs.len());
         let was_empty = q.msgs.is_empty();
-        q.msgs.insert(at, Msg { prio, data: data.to_vec() });
+        if q.msgs.try_reserve(1).is_err() { return Err(-12); }
         q.bytes += data.len() as u64;
+        q.msgs.insert(at, Msg { prio, data: core::mem::take(data) });
         q.seq += 1;
         // Notify only an empty queue with nobody blocked in mq_receive;
         // the registration is one-shot.
         if was_empty && q.recv_waiters == 0 { q.notify.take() } else { None }
     };
-    sched::wake_poll_key(key(slot));
+    sched::wake_poll_key(key(id));
     if let Some((tg, signo, val)) = sig {
         if signo != 0 {
             let info = sched::SigInfo {
@@ -209,11 +260,11 @@ pub fn try_send(slot: usize, fdflags: u32, data: &[u8], prio: u32) -> Result<(),
 }
 
 /// Dequeue the best message. EAGAIN = empty, EMSGSIZE = `cap` too small.
-pub fn try_recv(slot: usize, fdflags: u32, cap: usize) -> Result<(Vec<u8>, u32), isize> {
+pub fn try_recv(id: SlotId, fdflags: u32, cap: usize) -> Result<(Vec<u8>, u32), isize> {
     if fdflags & O_ACCMODE == 1 { return Err(-9); }
     let r = {
         let mut mqs = MQS.lock();
-        let q = match mqs.get_mut(slot).and_then(|q| q.as_mut()) { Some(q) => q, None => return Err(-9) };
+        let Some(q) = live(&mut mqs, id) else { return Err(-9) };
         if (cap as i64) < q.msgsize { return Err(-90); }
         if q.msgs.is_empty() { return Err(-11); }
         let m = q.msgs.remove(0);
@@ -221,29 +272,26 @@ pub fn try_recv(slot: usize, fdflags: u32, cap: usize) -> Result<(Vec<u8>, u32),
         q.seq += 1;
         (m.data, m.prio)
     };
-    sched::wake_poll_key(key(slot));
+    sched::wake_poll_key(key(id));
     Ok(r)
 }
 
-pub fn recv_waiter(slot: usize, add: bool) {
-    if let Some(Some(q)) = MQS.lock().get_mut(slot) {
+pub fn recv_waiter(id: SlotId, add: bool) {
+    if let Some(q) = live(&mut MQS.lock(), id) {
         if add { q.recv_waiters += 1 } else { q.recv_waiters = q.recv_waiters.saturating_sub(1) }
     }
 }
 
 /// (mq_maxmsg, mq_msgsize, mq_curmsgs)
-pub fn attr(slot: usize) -> (i64, i64, i64) {
-    match MQS.lock().get(slot) {
-        Some(Some(q)) => (q.maxmsg, q.msgsize, q.msgs.len() as i64),
-        _ => (0, 0, 0),
-    }
+pub fn attr(id: SlotId) -> (i64, i64, i64) {
+    live(&mut MQS.lock(), id).map_or((0, 0, 0), |q| (q.maxmsg, q.msgsize, q.msgs.len() as i64))
 }
 
 /// mq_notify: `Some((signo, value))` registers, `None` removes.
-pub fn notify(pid: u32, slot: usize, reg: Option<(u32, u64)>) -> isize {
+pub fn notify(pid: u32, id: SlotId, reg: Option<(u32, u64)>) -> isize {
     let tg = sched::tgid_of(pid);
     let mut mqs = MQS.lock();
-    let q = match mqs.get_mut(slot).and_then(|q| q.as_mut()) { Some(q) => q, None => return -9 };
+    let Some(q) = live(&mut mqs, id) else { return -9 };
     match reg {
         Some((s, v)) => {
             if q.notify.is_some() { return -16; } // EBUSY
@@ -254,18 +302,15 @@ pub fn notify(pid: u32, slot: usize, reg: Option<(u32, u64)>) -> isize {
     0
 }
 
-/// Readiness for poll/epoll: (POLLIN?, POLLOUT?, edge seq).
-pub fn readiness(slot: usize) -> (bool, bool, u64) {
-    match MQS.lock().get(slot) {
-        Some(Some(q)) => (!q.msgs.is_empty(), (q.msgs.len() as i64) < q.maxmsg, q.seq),
-        _ => (false, false, 0),
-    }
+/// Readiness for poll/epoll: (POLLIN?, POLLOUT?, edge seq). A queue that is gone is ready: nobody waits for it.
+pub fn readiness(id: SlotId) -> (bool, bool, u64) {
+    live(&mut MQS.lock(), id).map_or((true, true, 0), |q| (!q.msgs.is_empty(), (q.msgs.len() as i64) < q.maxmsg, q.seq))
 }
 
 /// The text a read of the queue file returns.
-pub fn qsize_text(slot: usize) -> Vec<u8> {
-    let (bytes, nt, sg, np) = match MQS.lock().get(slot) {
-        Some(Some(q)) => match q.notify {
+pub fn qsize_text(id: SlotId) -> Vec<u8> {
+    let (bytes, nt, sg, np) = match live(&mut MQS.lock(), id) {
+        Some(q) => match q.notify {
             Some((p, s, _)) => (q.bytes, 1u32, s, p),
             None => (q.bytes, 0, 0, 0),
         },
@@ -309,7 +354,7 @@ pub fn set_nonblock(pid: u32, fd: usize, on: bool) {
     let pid = sched::tgid_of(pid);
     let mut tbls = TblSlot::new();
     if let Some(tbl) = find_tbl(pid, &mut tbls) {
-        if tbl.fds.used(fd) {
+        if tbl.fds.used(fd) && matches!(tbl.fds[fd].kind, VnodeKind::Mq { .. }) {
             let f = tbl.fds[fd].flags;
             tbl.fds[fd].flags = if on { f | O_NONBLOCK } else { f & !O_NONBLOCK };
         }
