@@ -49,7 +49,7 @@ pub struct Layer {
     pub real: Option<RealFn>,
     /// None: the file system does not need it (`VfsFs` runs everything as the mounter itself).
     pub run_as: Option<RunAs>,
-    /// The file system finds its files by path and reads an open one by its handle (`VfsFs`): see `read_open`.
+    /// An open file is read by its handle (`VfsFs`, which finds its files by path, and FUSE): see `read_open`.
     pub by_path: bool,
 }
 
@@ -59,7 +59,8 @@ impl Layer {
     pub fn read_at(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         self.reading(|fs| match &self.read { Some(f) => f(ino, off, dst, len), None => fs.read_user(ino, off, dst, len) })
     }
-    /// As `read_at` for a file the caller has open as `fh`: a path-based layer reads the open file, not what has its name by now.
+    /// As `read_at` for a file the caller has open as `fh`: a path-based layer reads the open file, not what has its name by now, and FUSE
+    /// needs no second OPEN.
     pub fn read_open(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, cx: &Cx) -> R<usize> {
         if self.by_path { self.reading(|fs| fs.read_file(ino, fh, off, dst, len, cx)) } else { self.read_at(ino, off, dst, len) }
     }

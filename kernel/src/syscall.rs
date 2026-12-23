@@ -12888,19 +12888,28 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
         let a = sv.fs.getattr(ino).map_err(|e| e.neg() as isize)?;
         if !a.is_dir() { return Err(-20); }
         let sv2 = sv.clone();
+        let remote = fscore::fast::remote(port);
         let read: fscore::stack::ReadFn = alloc::sync::Arc::new(move |i, off, dst, len| {
+            // A remote file system (FUSE) reads through an open file only: one of its own for this read, as the mounter.
+            if remote {
+                let cx = crate::fstype::remote_cx(current_pid());
+                let (fh, _) = sv2.fs.open(i, 0, &cx)?;
+                let r = sv2.fs.read_file(i, fh, off, dst, len, &cx);
+                sv2.fs.release(i, fh);
+                return r;
+            }
             let r = sv2.read_at(i.0, off, dst, len);
             if r < 0 { Err(fscore::Errno(-r as i32)) } else { Ok(r as usize) }
         });
         let sv3 = sv.clone();
         let notify: fscore::stack::NotifyFn = alloc::sync::Arc::new(move |i, n| match n { Some(n) => sv3.inval_entry(i, n), None => sv3.drop_inode(i) });
         // A FUSE layer (remote) keeps its own mapping handle: no redirect.
-        let real: Option<fscore::stack::RealFn> = if fscore::fast::remote(port) { None } else {
+        let real: Option<fscore::stack::RealFn> = if remote { None } else {
             let sv4 = sv.clone();
             Some(alloc::sync::Arc::new(move |i, _fh| sv4.sb_id().map(|s| fscore::stack::RealTarget::Ino { port, sb: fscore::SbId(s), ino: i.0 })))
         };
-        let run_as = Some(fscore::stack::RunAs { run: run.clone(), always: fscore::fast::remote(port) });
-        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real, run_as, by_path: false }, bp, mnt));
+        let run_as = Some(fscore::stack::RunAs { run: run.clone(), always: remote });
+        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real, run_as, by_path: remote }, bp, mnt));
     }
 }
 
