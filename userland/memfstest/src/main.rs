@@ -865,8 +865,9 @@ unsafe fn write_busy_page() {
     let pid = child(false);
     nap();
     let mut b = [0u8; 6];
-    let w = pwr(fd, b"parent", 0);
-    let r = prd(fd, &mut b, 0);
+    // Not the page the child waits for: once that is in the cache its write is done, and nobody is left to be killed.
+    let w = pwr(fd, b"parent", 4096);
+    let r = prd(fd, &mut b, 4096);
     verdict(b"busy_page_lock_free", w == 6 && r == 6 && &b == b"parent");
     verdict(b"busy_page_killed", end(pid));
     verdict(b"busy_page_alloc", syscall4(FALLOCATE, f2 as usize, 0, 0, 8192) == 0);
