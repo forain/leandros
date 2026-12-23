@@ -14,7 +14,6 @@ import sys
 
 SELF_BOOTS = True  # through runtests.py
 HERE = os.path.dirname(os.path.abspath(__file__))
-SELF_BOOTS = True  # runtests.py below does
 arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
 tag = sys.argv[2] if len(sys.argv) > 2 else f"s3guest-{arch}"
 BOOT_TIMEOUT = int(os.environ.get("S3GUEST_BOOT_TIMEOUT", "600"))
