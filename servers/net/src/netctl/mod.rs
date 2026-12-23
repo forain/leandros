@@ -998,11 +998,12 @@ fn query(nr: u8, ptr: usize) -> Result<i64, i32> {
     let ix = q.ifindex;
     // Collect under the lock, copy out without it.
     let mut elems: Vec<u8> = Vec::new();
+    let mut nomem = false;
     let (count, gen) = {
         let st = ST.lock();
         let m = &st.model;
         if nr != 0x05 && ix != 0 && m.link(ix).is_none() { return Err(errno::ENODEV); }
-        let mut push = |b: &[u8]| { elems.extend_from_slice(b); };
+        let mut push = |b: &[u8]| { if elems.try_reserve(b.len()).is_ok() { elems.extend_from_slice(b); } else { nomem = true; } };
         let mut count = 0u32;
         let gen = match nr {
             0x01 => { for l in m.links.iter().filter(|l| ix == 0 || l.iface.ifindex == ix) { push(l.iface.as_bytes()); count += 1; } 0 }
@@ -1018,9 +1019,10 @@ fn query(nr: u8, ptr: usize) -> Result<i64, i32> {
         };
         (count, gen)
     };
+    if nomem { return Err(errno::ENOMEM); }
     let n = (q.cap.min(count)) as usize;
     if n > 0 {
-        let mut buf = alloc::vec![0u8; n * stride];
+        let mut buf = crate::try_zeroed_vec(n * stride).ok_or(errno::ENOMEM)?;
         for i in 0..n {
             buf[i * stride..i * stride + own].copy_from_slice(&elems[i * own..(i + 1) * own]);
         }

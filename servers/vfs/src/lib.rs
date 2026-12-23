@@ -1204,7 +1204,8 @@ pub fn install_dmabuf_vmo(pid: u32, fd: usize, phys: usize, n_pages: usize, len:
     let pages = if phys == 0 {
         alloc::vec::Vec::new()
     } else {
-        let mut v = alloc::vec::Vec::with_capacity(n_pages);
+        let mut v = alloc::vec::Vec::new();
+        if v.try_reserve_exact(n_pages).is_err() { return false; }
         for i in 0..n_pages { v.push(phys + i * 4096); }
         v
     };
@@ -2640,9 +2641,9 @@ pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
         let mut tbls = TblSlot::new();
         let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
         if fd >= tbl.cap() { return -9; }
+        if !tbl.fds.make_room(fd) { return -12; }
         let replaced = tbl.fds.get(fd).map(|e| (e.kind, e.ofd));
-        if replaced.is_some() { tbl.fds.clear_counted(fd); }
-        tbl.fds.set(fd, handle_entry(h));
+        tbl.fds.replace(fd, handle_entry(h));
         replaced
     };
     if let Some((old, old_ofd)) = replaced { let last = fdref_release(&old); release_vnode(old, pid, last); ofd::put(old_ofd); }
@@ -4947,12 +4948,25 @@ struct FdVec {
     con_closed: u8,
 }
 
-impl Clone for FdVec {
-    fn clone(&self) -> Self {
-        // Every tmpfs entry the copy holds is one more reference to its slot.
-        for (_, e) in self.iter_used() { tmp_fdref_inc(&e.kind); }
-        Self { chunks: self.chunks.clone(), bits: self.bits.clone(), count: self.count,
-               con_closed: self.con_closed }
+/// Memory for a copy of a descriptor table, allocated before the source's lock is taken: under that spin lock the allocator
+/// could not wait for memory.
+struct FdSpare {
+    chunks: alloc::vec::Vec<FdChunk>,
+    index:  alloc::vec::Vec<Option<FdChunk>>,
+    bits:   alloc::vec::Vec<u64>,
+}
+
+impl FdSpare {
+    const fn new() -> Self {
+        Self { chunks: alloc::vec::Vec::new(), index: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new() }
+    }
+
+    /// Room for a table of `len` chunk places of which `used` are filled. The caller holds no lock and may sleep.
+    fn grow(&mut self, (len, used): (usize, usize)) {
+        self.index.reserve(len);
+        self.bits.reserve(len);
+        self.chunks.reserve(used.saturating_sub(self.chunks.len()));
+        while self.chunks.len() < used { self.chunks.push(alloc::boxed::Box::new([FdEntry::empty(); FD_CHUNK])); }
     }
 }
 
@@ -4965,6 +4979,24 @@ impl Drop for FdVec {
 impl FdVec {
     const fn new() -> Self {
         Self { chunks: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new(), count: 0, con_closed: 0 }
+    }
+
+    /// What a copy needs: (chunk places, filled chunks).
+    fn size(&self) -> (usize, usize) { (self.chunks.len(), self.chunks.iter().filter(|c| c.is_some()).count()) }
+
+    /// A copy made in `spare`, without allocating. None, with nothing changed, when `spare` is too small for it.
+    fn copy_into(&self, spare: &mut FdSpare) -> Option<Self> {
+        let (len, used) = self.size();
+        if spare.index.capacity() < len || spare.bits.capacity() < len || spare.chunks.len() < used { return None; }
+        let mut chunks = core::mem::take(&mut spare.index);
+        for c in &self.chunks {
+            chunks.push(c.as_ref().and_then(|c| { let mut n = spare.chunks.pop()?; n.copy_from_slice(&c[..]); Some(n) }));
+        }
+        let mut bits = core::mem::take(&mut spare.bits);
+        bits.extend_from_slice(&self.bits);
+        // Every tmpfs entry the copy holds is one more reference to its slot.
+        for (_, e) in self.iter_used() { tmp_fdref_inc(&e.kind); }
+        Some(Self { chunks, bits, count: self.count, con_closed: self.con_closed })
     }
 
     /// fd 0-2 with no entry that has not been closed: the raw console.
@@ -4989,6 +5021,22 @@ impl FdVec {
         if e.in_use { Some(e) } else { None }
     }
 
+    /// Make sure an entry can be installed at `fd` without memory. False when it cannot be had: the table's lock is a spin
+    /// lock, so the allocator does not wait for memory here and `set` could not fail.
+    fn make_room(&mut self, fd: usize) -> bool {
+        let ci = fd / FD_CHUNK;
+        if matches!(self.chunks.get(ci), Some(Some(_))) { return true; }
+        if ci >= self.chunks.len() {
+            let more = ci + 1 - self.chunks.len();
+            if self.chunks.try_reserve(more).is_err() || self.bits.try_reserve(more).is_err() { return false; }
+            self.chunks.resize_with(ci + 1, || None);
+            self.bits.resize(ci + 1, 0);
+        }
+        let Some(c) = fscore::synth::try_box([FdEntry::empty(); FD_CHUNK]) else { return false };
+        self.chunks[ci] = Some(c);
+        true
+    }
+
     fn chunk_mut(&mut self, fd: usize) -> &mut [FdEntry; FD_CHUNK] {
         let ci = fd / FD_CHUNK;
         if ci >= self.chunks.len() {
@@ -5011,6 +5059,17 @@ impl FdVec {
         if *w & bit == 0 { *w |= bit; self.count += 1; }
         else { tmp_fdref_dec(&old.kind); }
         old
+    }
+
+    /// [`FdVec::set`] for dup2: an entry that was at `fd` keeps its per-object reference, which the caller drops after
+    /// unlocking (`clear_counted` and `set` would give the chunk back in between and need it again).
+    fn replace(&mut self, fd: usize, e: FdEntry) {
+        tmp_fdref_inc(&e.kind);
+        if fd <= 2 { self.con_closed &= !(1u8 << fd); }
+        self.chunk_mut(fd)[fd % FD_CHUNK] = e;
+        let bit = 1u64 << (fd % FD_CHUNK);
+        let w = &mut self.bits[fd / FD_CHUNK];
+        if *w & bit == 0 { *w |= bit; self.count += 1; }
     }
 
     /// [`FdVec::set`] for an entry whose per-object reference (`tmp_fdref_inc`) the caller already took before locking
@@ -5168,7 +5227,8 @@ impl ProcFdTable {
     }
 
     /// The lowest free number `>= min` below the limit (F_DUPFD), or None:
-    /// EMFILE.
+    /// EMFILE. Also None when there is no memory to install an entry there
+    /// (the callers answer EMFILE for that too).
     ///
     /// An fd 0-2 with no entry is the implicit console (the kernel's serial
     /// fast paths), so it is free only once closed (`close_console`): after
@@ -5176,10 +5236,10 @@ impl ProcFdTable {
     /// created fresh never hands its first pipe() a number the console holds.
     fn alloc_fd_from(&mut self, min: usize) -> Option<usize> {
         for c in min..3 {
-            if self.fds.console_closed(c) && c < self.cap() { return Some(c); }
+            if self.fds.console_closed(c) && c < self.cap() { return self.fds.make_room(c).then_some(c); }
         }
         let fd = self.fds.lowest_free(min.max(3));
-        if fd < self.cap() { return Some(fd); }
+        if fd < self.cap() { return self.fds.make_room(fd).then_some(fd); }
         report_fd_table_full(self.pid, self.cap());
         None
     }
@@ -8560,6 +8620,7 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
     w.s("\noom_kills "); w.i(sched::oom::kills() as isize);
     w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
+    w.s("\noom_kalloc_kills "); w.i(sched::oom::kalloc_kills() as isize);
     w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
     w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
     for (n, v) in ["entered", "retries", "recovered", "null", "nowait"].iter().zip(mm::slab::slow_stats()) {
@@ -13646,9 +13707,9 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
         // A closed one is EBADF like any other free number.
         if !tbl.fds.implicit_console(oldfd) { return err_reply(-9); }
         if oldfd != newfd {
+            if !tbl.fds.make_room(newfd) { return err_reply(-12); }
             let replaced = tbl.fds.get(newfd).map(|e| (e.kind, e.ofd));
-            if replaced.is_some() { tbl.fds.clear_counted(newfd); }
-            tbl.fds.set(newfd, FdEntry {
+            tbl.fds.replace(newfd, FdEntry {
                 kind:   VnodeKind::DevStdio { target_fd: oldfd },
                 flags:  if cloexec { O_CLOEXEC } else { 0 },
                 in_use: true,
@@ -13664,13 +13725,13 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
     // A socket/epoll entry is duplicated by the kernel (a new handle per
     // entry); copying it here would make two entries share one handle.
     if handle_of(&tbl.fds[oldfd].kind).is_some() { return err_reply(-9); }
+    if !tbl.fds.make_room(newfd) { return err_reply(-12); }
     // dup2 silently closes newfd first if it was open; drop its pipe ref.
     let replaced = tbl.fds.get(newfd).map(|e| (e.kind, e.ofd));
     // The new copy's references come before the replaced one's go: dup2(a, b) where b already names a's description
     // must not see it die in between.
     desc_ref_inc(&tbl.fds[oldfd]);
-    if replaced.is_some() { tbl.fds.clear_counted(newfd); }
-    { let e = tbl.fds[oldfd]; tbl.fds.set(newfd, e); }
+    { let e = tbl.fds[oldfd]; tbl.fds.replace(newfd, e); }
     // The duplicate never inherits close-on-exec — only dup3's own flag sets it.
     if cloexec { tbl.fds[newfd].flags |= O_CLOEXEC; }
     else       { tbl.fds[newfd].flags &= !O_CLOEXEC; }
@@ -13834,19 +13895,29 @@ fn handle_fork_dup(parent_pid: u32, child_pid: u32) -> Message {
 /// Copy `src_pid`'s table (the calling thread's, if it is that process's)
 /// into a new table `dst_key` owned by tgid `owner`. false: no source table.
 pub fn copy_fd_table(src_pid: u32, dst_key: u32, owner: u32) -> bool {
-    // The new table is a copy of the source, built on the heap under the
-    // source's lock (chunk by chunk: no table-sized temporary anywhere) and
-    // published whole, so no second table lock is ever held.
+    // The new table is a copy of the source, built under the source's lock
+    // (chunk by chunk: no table-sized temporary anywhere) in memory allocated
+    // before, and published whole, so no second table lock is ever held.
     {
+        let mut child: FdTableRef = alloc::sync::Arc::new(FdTableLock::new_typed(ProcFdTable::new(dst_key)));
+        let mut spare = FdSpare::new();
+        // One full chunk is what nearly every process has.
+        spare.grow((1, 1));
         let mut tbls = TblSlot::new();
-        let parent = match find_tbl(src_pid, &mut tbls) { Some(t) => t, None => return false };
-        let child = ProcFdTable { pid: dst_key, owner, fds: parent.fds.clone(), limit: parent.limit, dead: false, multi: false };
+        let (fds, limit) = loop {
+            let parent = match find_tbl(src_pid, &mut tbls) { Some(t) => t, None => return false };
+            if let Some(fds) = parent.fds.copy_into(&mut spare) { break (fds, parent.limit); }
+            let need = parent.fds.size();
+            tbls.release();
+            spare.grow(need);
+        };
+        let c = alloc::sync::Arc::get_mut(&mut child).expect("not published yet").get_mut();
+        *c = ProcFdTable { pid: dst_key, owner, fds, limit, dead: false, multi: false };
         // The copy holds a second fd on every inherited pipe endpoint, so its
         // reader/writer refcount must go up: otherwise the parent closing its copy
         // would falsely signal EOF/EPIPE/POLLHUP to the still-open child (and vice
         // versa) -- the exact defect that broke poll/select/epoll across fork.
-        for (_, e) in child.fds.iter_used() { desc_ref_inc(e); }
-        let child: FdTableRef = alloc::sync::Arc::new(FdTableLock::new_typed(child));
+        for (_, e) in c.fds.iter_used() { desc_ref_inc(e); }
         let stale = FD_TABLES.lock().map.insert(dst_key, child);
         drop(tbls);
         if let Some(stale) = stale {

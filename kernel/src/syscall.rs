@@ -7240,7 +7240,8 @@ fn exec_header_fd(fd: usize, pid: u32, tmp: bool, first: Option<alloc::vec::Vec<
         return None;
     }
     if needed > hdr.len() {
-        hdr = alloc::vec![0u8; needed];
+        let Some(h) = try_zeroed(needed) else { let _ = sys_close(fd); return None; };
+        hdr = h;
         let _ = sys_lseek(fd, 0, 0);
         if read_fd_upto(fd, &mut hdr) != needed as isize {
             let _ = sys_close(fd);
@@ -7268,7 +7269,8 @@ fn exec_header_fd(fd: usize, pid: u32, tmp: bool, first: Option<alloc::vec::Vec<
             let _ = sys_close(fd);
             return None;
         }
-        hdr = alloc::vec![0u8; interp_end];
+        let Some(h) = try_zeroed(interp_end) else { let _ = sys_close(fd); return None; };
+        hdr = h;
         let _ = sys_lseek(fd, 0, 0);
         if read_fd_upto(fd, &mut hdr) < interp_end as isize {
             let _ = sys_close(fd);

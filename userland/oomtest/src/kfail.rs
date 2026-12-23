@@ -10,6 +10,8 @@
 //! `KFAIL-ARM <case> <N>` line names the attempt. Known panicking attempts (the crash list, the board "kfail
 //! sites") are skipped so the suite stays green and regresses only on new ones; the boot cmdline knobs
 //! `kfail.skip=case:N,case:sS`, `kfail.only=case[,case]`, `kfail.max=K`, `kfail.size=1` (size mode, opt-in) and `kfail.noknown=1` (discovery: no skips, no cap) apply.
+//! With `kalloc.kill=1` a site without an error path ends the attempt process instead of the boot (where that is safe): one
+//! boot then lists all of them (`KFAIL-KILLED <case> <N>`; the kernel log has the call path of each).
 
 use std::ffi::{c_char, c_void, CStr};
 use std::time::{Duration, Instant};
@@ -254,6 +256,12 @@ fn fired_total() -> Option<u64> {
     if v.len() == 9 { Some(v[4..].iter().sum()) } else { None }
 }
 
+/// Processes the kernel ended because an allocation without an error path failed (`kalloc.kill=1`).
+fn kalloc_kills() -> u64 {
+    std::fs::read_to_string("/proc/kmemstat").ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("oom_kalloc_kills ").and_then(|v| v.trim().parse().ok()))).unwrap_or(0)
+}
+
 /// Attempt body, in the forked child: arm `cmd`, run the action (or exec the leaf), disarm, report.
 fn attempt_child(act: Option<Action>, cmd: &[u8], wfd: i32, leaf: bool) -> ! {
     let kfd = unsafe { open(KNOB.as_ptr(), 2, 0) };
@@ -344,6 +352,7 @@ pub fn run(only_arg: Option<&str>) -> u32 {
     let mut skip: Vec<String> = cmdline_val("kfail.skip").map(|s| s.split(',').map(|x| x.to_string()).collect()).unwrap_or_default();
     if !noknown { skip.extend(KNOWN.iter().map(|s| s.to_string())); }
     let mut skipped = 0u32; let mut ran = 0u32;
+    let mut killed = 0u32;
     let mut bad = 0u32; let mut attempts = 0u32; let mut errs = 0u32; let mut fired = 0u32;
     let mut cases: Vec<(&str, Option<Action>)> = CASES.iter().map(|(n, a)| (*n, Some(*a))).collect();
     cases.push(("exec", None));
@@ -366,7 +375,7 @@ pub fn run(only_arg: Option<&str>) -> u32 {
             use std::io::Write;
             let _ = std::io::stdout().flush();
             attempts += 1; case_tries += 1;
-            let f0 = fired_total();
+            let (f0, k0) = (fired_total(), kalloc_kills());
             let out = run_attempt(act, &cmd, leaf);
             let hits = match (f0, fired_total()) { (Some(a), Some(b)) => b.saturating_sub(a), _ => 0 };
             match out {
@@ -380,6 +389,8 @@ pub fn run(only_arg: Option<&str>) -> u32 {
                     else if acceptable(rc, base) { println!("KFAIL {key} rc={rc} ok"); }
                     else { println!("KFAIL-MISBEHAVE {key} rc={rc} baseline={base}"); bad += 1; }
                 }
+                // With `kalloc.kill=1` such a site costs the attempt, not the boot: listed (it still wants an error path), not a failure.
+                Out::Signal(9) if kalloc_kills() > k0 => { println!("KFAIL-KILLED {key}"); killed += 1; idle = 0; if nth { fired += 1; case_fired += 1; } }
                 Out::Signal(s) => { println!("KFAIL-MISBEHAVE {key} killed by signal {s}"); bad += 1; }
                 Out::Hang => { println!("KFAIL-MISBEHAVE {key} hang (> {HANG_SECS}s)"); bad += 1; }
                 Out::Bad => { println!("KFAIL-MISBEHAVE {key} attempt gave no result"); bad += 1; }
@@ -390,7 +401,7 @@ pub fn run(only_arg: Option<&str>) -> u32 {
     if ran == 0 { println!("KFAIL-MISBEHAVE no corpus case selected"); bad += 1; }
     let _ = std::fs::write("/proc/sys/vm/kfail", "0\n"); // a killed attempt leaves the knob armed for its tgid
     let _ = (unsafe { unlink(FILE.as_ptr()) }, 0);
-    let m = format!("cases={ran} attempts={attempts} skipped_known={skipped} fired_nth={fired} errno_results={errs} misbehave={bad}");
+    let m = format!("cases={ran} attempts={attempts} skipped_known={skipped} fired_nth={fired} errno_results={errs} killed={killed} misbehave={bad}");
     if bad == 0 { println!("kfail: PASS {m}"); } else { println!("kfail: FAIL {m}"); }
     bad
 }

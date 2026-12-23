@@ -212,6 +212,43 @@ pub fn on_fault_oom() -> bool {
     true
 }
 
+/// `kalloc.kill=1`: see [`kill_current_for_kalloc`].
+static KALLOC_KILL: AtomicBool = AtomicBool::new(false);
+static KALLOC_KILLS: AtomicUsize = AtomicUsize::new(0);
+pub fn set_kalloc_kill(on: bool) { KALLOC_KILL.store(on, Ordering::Relaxed); }
+pub fn kalloc_kill_on() -> bool { KALLOC_KILL.load(Ordering::Relaxed) }
+/// Processes ended because a kernel allocation that has no error path failed (since boot).
+pub fn kalloc_kills() -> usize { KALLOC_KILLS.load(Ordering::Relaxed) }
+
+/// Last resort for a failed allocation whose caller cannot take an error (called by the panic handler, before it does
+/// anything else): end the current process instead of the machine. Returns when that is not safe, and the panic goes on.
+///
+/// The frames of the system call are abandoned, not unwound: what they own is never freed and what they were changing stays
+/// half changed. So it is done only for a user process that holds no lock of any kind (a spin lock, an address space's busy flag,
+/// a sleeping lock: `klocks_held` can only read too high), never for pid 1, a kernel thread or a task already on its way out.
+/// Off by default: a leaked reference can keep a file or a mount busy until the next boot.
+#[cold]
+pub fn kill_current_for_kalloc() {
+    if !kalloc_kill_on() { return; }
+    // First the test that takes no lock: with it passed, `RUN_QUEUE` is not held here.
+    if !crate::irqctx::can_sleep() || crate::kalloc_wait_forbidden_reason().is_some() { return; }
+    let pid = crate::current_pid();
+    if crate::ksync::klocks_held(pid) != 0 { return; }
+    let tgid = {
+        let rq = crate::RUN_QUEUE.lock();
+        match rq.find_pid(pid) {
+            Some(t) if !t.kthread && t.tgid > 1 && !t.group_killed && t.state != crate::task::TaskState::Zombie => t.tgid,
+            _ => return,
+        }
+    };
+    let mut name = [0u8; 32];
+    let nl = crate::exe_basename(tgid, &mut name).unwrap_or(0).min(name.len());
+    KALLOC_KILLS.fetch_add(1, Ordering::Relaxed);
+    put(b"kalloc: an allocation without an error path failed: killed process "); putn(tgid as u64);
+    put(b" ("); put(&name[..nl]); put(b"); what its system call held is lost\n");
+    crate::exit_group_signal(9)
+}
+
 /// Kernel heap allocation of `order` failed in a sleepable context (mm slab slow path, lane kallocpol).
 /// Returns true when waiting and retrying can still help (memory came back, a victim is dying, or one was
 /// just chosen), false when there is nothing left to kill or wait for.
