@@ -1466,7 +1466,7 @@ unsafe fn read_user_chunk(pair: PairId, buf: *mut u8, count: usize,
 /// The slave writes `count` bytes from the caller's user buffer `buf`.
 ///
 /// # Safety
-/// `buf` is a user address of the calling task (checked by the copy).
+/// `buf` is a user address of the calling task (the system call checked the range; the copy survives a fault).
 pub unsafe fn slave_write(pair: PairId, buf: *const u8, count: usize) -> isize {
     write_user_chunks(pair, buf, count, slave_write_k)
 }

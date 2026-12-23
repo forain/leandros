@@ -124,7 +124,8 @@ impl PipeRing {
     /// there, or it is no memory of the caller's.
     fn peek(&self, dst: *mut u8, n: usize) -> bool {
         let first = n.min(PIPE_RING_SIZE - self.read_pos);
-        // SAFETY: both pieces lie in `buf` (PIPE_RING_SIZE bytes while the ring has an end); `dst` is checked by the copy.
+        // SAFETY: both pieces lie in `buf` (PIPE_RING_SIZE bytes while the ring has an end). The system call
+        // checked that `dst` is user memory; the copy survives a fault in it.
         unsafe {
             sched::uaccess::copy_raw_nofault(dst, self.buf.as_ptr().add(self.read_pos), first) == 0
                 && sched::uaccess::copy_raw_nofault(dst.wrapping_add(first), self.buf.as_ptr(), n - first) == 0
@@ -465,7 +466,7 @@ fn read_bounce(i: RingId, dst: *mut u8, n: usize) -> Result<usize, i32> {
     let n = match read_try(i, b.as_mut_ptr(), n.min(PIPE_BUF)) { Ok(r) => r?, Err(_) => return Err(-14) };
     if n == 0 { return Ok(0); }
     // The buffer could be written a moment ago. If another thread takes it away now, these bytes are lost.
-    // SAFETY: `b` holds `n` bytes; `dst` is checked by the copy.
+    // SAFETY: `b` holds `n` bytes. The system call checked that `dst` is user memory; the copy survives a fault in it.
     let left = unsafe { sched::uaccess::copy_raw(dst, b.as_ptr(), n) };
     if left == n { Err(-14) } else { Ok(n - left) }
 }
@@ -487,7 +488,7 @@ fn write_slow(i: RingId, src: *const u8, count: usize, n: usize) -> Result<usize
 fn write_bounce(i: RingId, src: *const u8, count: usize) -> Result<usize, i32> {
     let mut b: Bounce = [0; PIPE_BUF];
     let want = count.min(PIPE_BUF);
-    // SAFETY: `b` has room for `want` bytes; `src` is checked by the copy.
+    // SAFETY: `b` has room for `want` bytes. The system call checked that `src` is user memory; the copy survives a fault in it.
     let n = want - unsafe { sched::uaccess::copy_raw(b.as_mut_ptr(), src, want) };
     if n == 0 { return Err(-14); }
     write_try(i, b.as_ptr(), n).unwrap_or(Err(-14))

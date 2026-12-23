@@ -1731,7 +1731,8 @@ fn gd_fd_kind(pid: u32, fd: usize) -> u32 {
     if fd >= EPOLL_FD_BASE { return 11 << 24; }
     if fd >= net_server::SOCK_FD_BASE { return 10 << 24; }
     match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::Pipe { ring, .. }) => (1 << 24) | ring.index() as u32,
+        // The low bits of the generation above the 17 of the index.
+        Some(vfs::VnodeKind::Pipe { ring, .. }) => (1 << 24) | ((ring.to_bits() >> 32) as u32 & 0x7f) << 17 | ring.index() as u32,
         Some(vfs::VnodeKind::Pty { pair, .. }) => (2 << 24) | pair.slot() as u32,
         Some(vfs::VnodeKind::EventFd { slot }) => (3 << 24) | slot as u32,
         Some(vfs::VnodeKind::TimerFd { slot }) => (4 << 24) | slot as u32,
