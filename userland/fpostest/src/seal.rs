@@ -7,6 +7,8 @@ extern "C" {
     fn memfd_create(name: *const std::ffi::c_char, fl: u32) -> i32;
     fn waitid(ty: i32, id: u32, info: *mut u8, fl: i32) -> i32;
     fn socketpair(d: i32, ty: i32, p: i32, sv: *mut i32) -> i32;
+    fn getpid() -> i32;
+    fn fsync(fd: i32) -> i32;
     fn mremap(old: *mut u8, len: usize, new: usize, fl: i32, ...) -> *mut u8;
 }
 #[cfg(target_arch = "x86_64")]
@@ -229,6 +231,7 @@ pub fn seals(o: &mut Out) {
     unsafe { close(ro); close(ro2); close(fd); }
     seal_race(o, false);
     seal_race(o, true);
+    seal_vfork(o);
 }
 
 /// One thread seals while another maps, stores and unmaps (`forks`: hands its mapping to a child and unmaps). From the
@@ -308,6 +311,170 @@ pub fn pipe_fault(o: &mut Out) {
     o.say(seen == 0 && lost == 0 && odd.load(SeqCst) == 0 && c > N / 100, "pipefault", "threads",
           format!("{c} failing calls, {} without EFAULT, {busy} times the number was reserved: {seen} times an end was seen, {lost} descriptors of another thread closed", odd.load(SeqCst)));
     unsafe { munmap(ro as *mut u8, PG); close(file); }
+}
+
+/// The same number taken by dup2 of a socket: no copy of the socket is left over, and the number stays usable.
+pub fn pipe_sock(o: &mut Out) {
+    const N: u64 = 50_000;
+    let mut sv = [0i32; 2];
+    assert!(unsafe { socketpair(1, 1, 0, sv.as_mut_ptr()) } == 0, "socketpair: errno {}", errno());
+    let num = unsafe { dup(sv[0]) };
+    unsafe { close(num); }
+    let (stop, calls) = (AtomicU32::new(0), AtomicU64::new(0));
+    let (mut busy, mut on) = (0, 0);
+    std::thread::scope(|s| {
+        s.spawn(|| while stop.load(SeqCst) == 0 {
+            let mut p = [0i32; 2];
+            unsafe { if pipe(p.as_mut_ptr()) == 0 { close(p[0]); close(p[1]); } }
+            calls.fetch_add(1, SeqCst);
+        });
+        while calls.load(SeqCst) == 0 { std::hint::spin_loop(); }
+        for i in 0..N {
+            dup::spin(i % 16 * 50);
+            if unsafe { dup2(sv[0], num) } == num { on += 1; unsafe { close(num); } } else { assert!(errno() == EBUSY, "dup2: errno {}", errno()); busy += 1; }
+        }
+        stop.store(1, SeqCst);
+    });
+    unsafe { close(num); close(num + 1); }
+    let mut bad = Vec::new();
+    if unsafe { dup2(sv[0], num) } != num { bad.push(format!("dup2 on the free number: errno {}", errno())); } else { unsafe { close(num); } }
+    let mut b = [0u8];
+    let n = unsafe { close(sv[0]); fcntl(sv[1], 4, 0o4000); read(sv[1], b.as_mut_ptr(), 1) };
+    if n != 0 { bad.push(format!("every copy of the socket is closed, but its peer reads {n}, errno {}", errno())); }
+    unsafe { close(sv[1]); }
+    o.say(bad.is_empty() && on > 0, "pipefault socket", "threads", format!("{} pipes, {on} times dup2 took the number, {busy} times it was reserved: {}", calls.load(SeqCst), if bad.is_empty() { "nothing left over".into() } else { bad.join("; ") }));
+}
+
+/// A thread is killed in pipe() by another one's exec: no number stays reserved in the new program ([`no_number_busy`]).
+pub fn pipe_exec(o: &mut Out) {
+    let me = CString::new(std::env::current_exe().unwrap().to_str().unwrap()).unwrap();
+    let arg = c"-8";
+    let av = [me.as_ptr(), arg.as_ptr(), std::ptr::null()];
+    extern "C" { fn execv(p: *const std::ffi::c_char, av: *const *const std::ffi::c_char) -> i32; }
+    let (rounds, mut busy, mut odd) = (150u64, 0, 0);
+    for i in 0..rounds {
+        let c = unsafe { fork() };
+        assert!(c >= 0, "fork: errno {}", errno());
+        if c == 0 {
+            let started = std::sync::Arc::new(AtomicU32::new(0));
+            for _ in 0..3 {
+                let started = started.clone();
+                std::thread::spawn(move || loop {
+                    let mut p = [0i32; 2];
+                    unsafe { if pipe(p.as_mut_ptr()) == 0 { close(p[0]); close(p[1]); } }
+                    started.fetch_add(1, SeqCst);
+                });
+            }
+            while started.load(SeqCst) < 30 { std::hint::spin_loop(); }
+            dup::spin(i % 50 * 100);
+            unsafe { execv(me.as_ptr(), av.as_ptr()); _exit(99); }
+        }
+        let mut st = 0;
+        assert!(unsafe { waitpid(c, &mut st, 0) } == c, "waitpid: errno {}", errno());
+        match st { 0 => {} 0x800 => busy += 1, _ => odd += 1 }
+    }
+    o.say(busy == 0 && odd == 0, "pipefault exec", "procs", format!("{rounds} execs: {busy} with a number that stays reserved, {odd} ended otherwise"));
+}
+/// `fpostest -8`: exit status 8 if a number is reserved though this program has one thread.
+pub fn no_number_busy() -> i32 {
+    let fd = memfd(b"x");
+    for n in (0..64).filter(|n| *n != fd) { if unsafe { dup2(fd, n) } != n && errno() == EBUSY { return 8; } }
+    0
+}
+
+/// F_SEAL_WRITE while the parent of a clone(CLONE_VFORK) child waits for it: that fork is no reason to refuse, neither
+/// during the wait nor after the waiting thread was killed.
+pub fn seal_vfork(o: &mut Out) {
+    extern "C" { fn usleep(us: u32) -> i32; }
+    let vfork_child = |sh: &Shared| unsafe {
+        let c = syscall(nr::CLONE, 0x4000i64 | 17, 0usize, 0usize, 0usize, 0usize) as i32;
+        if c == 0 { sh.ctl(0).store(getpid() as _, SeqCst); usleep(3_000_000); _exit(0); }
+        c
+    };
+    let back = AtomicU32::new(0); // clone() has returned
+    let try_seal = |what: &str, o: &mut Out, sleeper: i32| {
+        let fd = memfd(b"x");
+        let t = std::time::Instant::now();
+        let e = if unsafe { fcntl(fd, ADD_SEALS, WRITE) } == 0 { 0 } else { errno() };
+        let asleep = unsafe { kill(sleeper, 0) } == 0;
+        let early = back.load(SeqCst) != 0;
+        o.say(e == 0 && asleep && !early, &format!("sealwrite {what}"), "procs", format!("errno {e} after {} us{}{}", t.elapsed().as_micros(), if asleep { "" } else { " (THE CHILD IS GONE)" }, if early { " (clone() did not wait)" } else { "" }));
+        unsafe { close(fd); }
+    };
+    let sh = Shared::new(1);
+    std::thread::scope(|s| {
+        let t = s.spawn(|| { let c = vfork_child(&sh); back.store(1, SeqCst); assert!(c > 0, "clone: errno {}", errno()); c });
+        while sh.ctl(0).load(SeqCst) == 0 { std::thread::yield_now(); }
+        let c = sh.ctl(0).load(SeqCst) as i32;
+        try_seal("while a vfork child sleeps", o, c);
+        unsafe { kill(c, 9); }
+        let c = t.join().unwrap();
+        unsafe { waitpid(c, std::ptr::null_mut(), 0); }
+    });
+    sh.ctl(0).store(0, SeqCst);
+    back.store(0, SeqCst);
+    let p = unsafe { fork() };
+    assert!(p >= 0, "fork: errno {}", errno());
+    if p == 0 {
+        std::thread::scope(|s| {
+            s.spawn(|| vfork_child(&sh));
+            while sh.ctl(0).load(SeqCst) == 0 { std::thread::yield_now(); }
+            std::thread::sleep(std::time::Duration::from_millis(20)); // the parent waits by now
+            unsafe { _exit(0); } // exit_group
+        });
+    }
+    assert!(unsafe { waitpid(p, std::ptr::null_mut(), 0) } == p, "waitpid: errno {}", errno());
+    let c = sh.ctl(0).load(SeqCst) as i32;
+    try_seal("after the parent of a vfork child was killed", o, c);
+    unsafe { kill(c, 9); }
+}
+
+/// A read with O_DIRECT into a shared mapping of a memfd is under way while the mapping goes and the file is sealed: from
+/// then on the file stays as it is.
+pub fn seal_dio(o: &mut Out, dir: &str) {
+    const LEN: usize = 1 << 20;
+    let p = format!("{dir}/fpos-a");
+    let w = opn(&p, O_RDWR | O_CREAT | O_TRUNC);
+    write_all(w, &(0..LEN).map(|i| (i / 512 % 255) as u8 + 1).collect::<Vec<u8>>());
+    unsafe { fsync(w); close(w); }
+    let direct = if cfg!(target_arch = "aarch64") { 0o200000 } else { 0o40000 };
+    let c = CString::new(p.as_str()).unwrap();
+    let fd = unsafe { open(c.as_ptr(), O_RDONLY | direct, 0) };
+    let name = format!("{dir} sealdio");
+    if fd < 0 { println!("{name} threads: not looked at, no O_DIRECT here (errno {})", errno()); let _ = std::fs::remove_file(&p); return; }
+    let rounds = 200u64;
+    let (t, at) = (Turn::new(), AtomicU64::new(0));
+    let (mut whole, mut under, mut changed, mut never, mut aim) = (0u64, 0, 0, 0, 0u64);
+    std::thread::scope(|s| {
+        s.spawn(|| t.serve(rounds, || { let m = at.load(SeqCst) as *mut u8; let n = unsafe { pread(fd, m, LEN, 0) }; at.store(n as u64, SeqCst); }));
+        for i in 1..=rounds {
+            let f = memfd(&vec![0u8; LEN]);
+            let m = unsafe { mmap(std::ptr::null_mut(), LEN, RW, SHARED, f, 0) };
+            assert!(m as isize != -1, "mmap: errno {}", errno());
+            for i in (0..LEN).step_by(PG) { unsafe { m.add(i).write_volatile(0); } }
+            at.store(m as u64, SeqCst);
+            let t0 = std::time::Instant::now();
+            t.start(i);
+            if i <= 3 { t.wait(i); aim = t0.elapsed().as_nanos() as u64; } else { dup::spin(aim * (i % 20) / 20); }
+            unsafe { munmap(m, LEN); }
+            if t.running(i) { under += 1; }
+            let t0 = std::time::Instant::now();
+            loop {
+                if unsafe { fcntl(f, ADD_SEALS, WRITE) } == 0 { break; }
+                assert!(errno() == EBUSY, "F_ADD_SEALS: errno {}", errno());
+                if t0.elapsed().as_secs() >= 5 { never += 1; break; }
+            }
+            let look = || { let mut b = vec![0u8; LEN]; assert!(unsafe { pread(f, b.as_mut_ptr(), LEN, 0) } == LEN as isize); b };
+            let a = look();
+            t.wait(i);
+            if look() != a { changed += 1; }
+            if at.load(SeqCst) == LEN as u64 { whole += 1; }
+            unsafe { close(f); }
+        }
+    });
+    unsafe { close(fd); }
+    let _ = std::fs::remove_file(&p);
+    o.say(changed == 0 && never == 0 && under > 0, &name, "threads", format!("{rounds} reads, {under} under way when the mapping went, {whole} whole: {changed} files changed after the seal, {never} could not be sealed"));
 }
 
 extern "C" fn nothing(_: i32) {}

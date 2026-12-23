@@ -977,7 +977,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 33] = ["kstore", "sealwrite", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 34] = ["kstore", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1008,6 +1008,7 @@ fn main() {
         return;
     }
     if a.first().map(|s| s.as_str()) == Some("-9") { std::process::exit(9); }
+    if a.first().map(|s| s.as_str()) == Some("-8") { std::process::exit(seal::no_number_busy()); }
     if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -c case dir... | dir...]"); std::process::exit(2); }
     if mode == "-c" && !CASES.contains(&a[1].as_str()) { eprintln!("fpostest: no case {}", a[1]); std::process::exit(2); }
     for d in rest {
@@ -1039,7 +1040,8 @@ fn main() {
                             "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
                             "kstore" => if !procs { seal::stores(&mut o); },
                             "sealwrite" => if !procs { seal::seals(&mut o); },
-                            "pipefault" => if !procs { seal::pipe_fault(&mut o); },
+                            "pipefault" => if !procs { seal::pipe_fault(&mut o); seal::pipe_sock(&mut o); seal::pipe_exec(&mut o); },
+                            "sealdio" => if !procs { seal::seal_dio(&mut o, d); },
                             "pipefail" => if !procs { map::pipe_fail(&mut o); },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
                             "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { close_wait(&mut o, d, w); } },
