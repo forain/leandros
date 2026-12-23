@@ -379,6 +379,7 @@ fn wdt_feed_hook() {
             if WDT_FED.swap(false, Ordering::Relaxed) {
                 line(|b| match why {
                     wdt::Stop::Cpu(cpu, secs) => { b.s("[WDT] cpu").u(cpu as u64).s(" stuck ").u(secs as u64).s("s: letting hardware watchdog reset"); }
+                    wdt::Stop::User if sched::wdtdev::shutdown_bounded() => { b.s("[WDT] the shutdown did not finish in time: letting hardware watchdog reset"); }
                     wdt::Stop::User => { b.s("[WDT] userspace missed its /dev/watchdog timeout: letting hardware watchdog reset"); }
                     wdt::Stop::Trial => { b.s("[WDT] trial boot not confirmed past its deadline + backstop: letting hardware watchdog reset"); }
                 });

@@ -1283,6 +1283,7 @@ HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["fatmodtest.py"] = 5400
 HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge
+HOST_TIMEOUTS["wdttest.py"] = 1500  # two boots, five resets and a minute of a hanging restart
 
 
 # A failure of these is never load: they count lost and repeated bytes of races, so one bad attempt is a bug and a pass

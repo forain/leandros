@@ -17,6 +17,8 @@ static DOG: Mutex<Dog> = Mutex::new(Dog::new());
 /// Mirrors of the dog's `armed` / `deadline` for the lock-free feeder hook.
 static ARMED: AtomicBool = AtomicBool::new(false);
 static DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+/// A shutdown must be over by this time (ms); 0 = none running. Set once.
+static SHUTDOWN_MS: AtomicU64 = AtomicU64::new(0);
 /// `wdt.user=0`: no device (open fails ENODEV), the kernel always feeds.
 static DISABLED: AtomicBool = AtomicBool::new(false);
 /// A hardware watchdog backs the device (else: softdog).
@@ -95,18 +97,29 @@ pub fn release() {
     }
 }
 
-/// Shutdown / restart began (the feeder is about to be killed): give the
-/// slow sync + quiesce path 5 minutes instead of the feeder's own timeout.
-pub fn shutdown_grace() {
-    if !ARMED.load(Ordering::Acquire) { return; }
-    DEADLINE_MS.store(now_ms() + 300_000, Ordering::Release);
+fn bound_shutdown(ms: u64) {
+    let _ = SHUTDOWN_MS.compare_exchange(0, (now_ms() + ms).max(1), Ordering::AcqRel, Ordering::Acquire);
 }
 
-/// False once userspace owns the watchdog and has missed its timeout: the
-/// hardware feeder must stop. Lock-free, safe from the timer IRQ.
-pub fn kernel_may_feed() -> bool {
-    !(ARMED.load(Ordering::Acquire) && now_ms() >= DEADLINE_MS.load(Ordering::Acquire))
+/// Shutdown / restart begins: from here the machine has 5 minutes for the slow
+/// sync + quiesce path, whatever the feeder does. With a hardware watchdog this
+/// holds even if userspace never opened the device or has closed it (init stops
+/// the feeder before it calls reboot(2)); a softdog acts only if it was armed.
+pub fn shutdown_grace() {
+    if has_hw() || ARMED.load(Ordering::Acquire) { bound_shutdown(wdtcore::SHUTDOWN_GRACE_MS); }
 }
+/// The softdog asked for a restart: one minute, then it resets without a sync.
+pub fn softdog_fired() { bound_shutdown(wdtcore::FIRED_GRACE_MS); }
+
+/// False once userspace owns the watchdog and has missed its timeout, or a
+/// shutdown has used up its time: the hardware feeder must stop. Lock-free,
+/// safe from the timer IRQ.
+pub fn kernel_may_feed() -> bool {
+    wdtcore::may_feed(ARMED.load(Ordering::Acquire), DEADLINE_MS.load(Ordering::Acquire),
+                      SHUTDOWN_MS.load(Ordering::Acquire), now_ms())
+}
+/// A shutdown is running against its deadline (`kernel_may_feed` false = it is late).
+pub fn shutdown_bounded() -> bool { SHUTDOWN_MS.load(Ordering::Acquire) != 0 }
 /// Userspace owns the watchdog (opened, not magic-closed).
 pub fn user_armed() -> bool { ARMED.load(Ordering::Acquire) }
 /// Softdog expiry (no hardware backend): the kthread restarts the machine.

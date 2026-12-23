@@ -11,14 +11,18 @@ Linux tools/testing/selftests/watchdog style, in its own boot (run id `<caller>-
             the guest resets inside the same QEMU and a fresh login works (uptime small)
   unclean   /bin/wdttest unclean: closed without the magic char -> the dog keeps running and resets
   wdtd-disk-ok / wdtd-disk-fail  /bin/wdtd -f with a working / unwritable alive file: fed vs. no ping -> reset
+  hang      second boot with `stop.test_hang=sync` (the shutdown sleeps before its first sync, like a dead disk):
+            starved, the softdog asks for a restart, which hangs; a minute later it resets without a sync
   hostlogic cargo test of sched/wdtcore-tests (state machine + tryboot backstop policy)
 
 Exit 0 iff all PASS.
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -41,6 +45,7 @@ def main(argv):
     os.environ.pop("LEANDROS_NO_REBOOT", None)
     sys.path.insert(0, HERE)
     import driver  # noqa: E402
+    import hostclean  # noqa: E402
     scale = driver.wait_scale(arch, "uefi")
     results = {}
 
@@ -96,6 +101,43 @@ def main(argv):
         verdict(name + "-boot2", ok and up is not None and up < 600 * scale, f"uptime {up}")
         return ok
 
+    def hang_case():
+        import imgclone  # noqa: E402
+        tmp = tempfile.mkdtemp(prefix="wdthang-")
+        hostclean.track(tmp)
+        try:
+            for src, dst, var in ((f"leandros-limine-{arch}.img", "boot.img", "LEANDROS_DISK_IMAGE"),
+                                  (f"f2fs-data0-{arch}.img", "root.img", "LEANDROS_ROOT_IMAGE")):
+                imgclone.clone_file(os.path.join(REPO, src), os.path.join(tmp, dst))
+                env[var] = os.path.join(tmp, dst)
+            subprocess.run([os.path.join(REPO, "scripts/set-image-cmdline.sh"), os.path.join(tmp, "boot.img"),
+                            "stop.test_hang=sync"], check=True, capture_output=True)
+            rs = subprocess.run([sys.executable, DRV, "start", arch], env=env, capture_output=True, text=True,
+                                errors="replace", timeout=900)
+            if rs.returncode != 0 or not login():
+                verdict("hang", False, "boot failed")
+                return
+            pid, mark = driver._qemu_pid(), log_size()
+            try:
+                driver.serial_run("/bin/wdttest starve", timeout=15 * scale, arch=arch)
+            except Exception:  # noqa: BLE001  (the shell dies with the system)
+                pass
+            forced, end = "the shutdown did not finish in time: reset without sync", time.time() + 60 + 180 * scale
+            while time.time() < end:
+                text = log_since(mark)
+                if forced in text and "login:" in text.split(forced, 1)[1]:
+                    break
+                time.sleep(2)
+            text = log_since(mark)
+            hung, reset = "shutdown hangs here" in text, forced in text
+            again = reset and "login:" in text.split(forced, 1)[1] and driver._qemu_pid() == pid
+            verdict("hang", hung and again, f"hung={hung} forced_reset={reset} next_login={again}")
+        finally:
+            subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
+            for var in ("LEANDROS_DISK_IMAGE", "LEANDROS_ROOT_IMAGE"):
+                env.pop(var, None)
+            shutil.rmtree(tmp, ignore_errors=True)
+
     try:
         # Host logic first: no boot needed.
         # Mac farm (no Linux cargo target there): WDT_HOST_TARGET=aarch64-apple-darwin runs the same
@@ -133,6 +175,8 @@ def main(argv):
         if reset_case("starve", "starve", pid1) and reset_case("unclean", "unclean", pid1):
             # wdtd with a failing storage check withholds its pings: the softdog resets
             reset_case("wdtd-disk-fail", "wdtd-fail", pid1)
+        subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)
+        hang_case()
     finally:
         if not keep:
             subprocess.run([sys.executable, DRV, "stop"], env=env, capture_output=True, timeout=120)

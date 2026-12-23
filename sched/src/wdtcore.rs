@@ -120,6 +120,20 @@ impl Dog {
     }
 }
 
+/// How long a reboot or power-off may take before the watchdog ends it.
+pub const SHUTDOWN_GRACE_MS: u64 = 300_000;
+/// The same once the softdog itself has asked for the restart.
+pub const FIRED_GRACE_MS: u64 = 60_000;
+
+/// May the watchdog be fed? `shutdown_ms` (0 = no shutdown running) replaces
+/// userspace's own deadline: the feeder is stopped by an orderly shutdown (magic
+/// close, `armed` false) and may still ping during `reboot -f`, and neither may
+/// keep a shutdown that hangs alive.
+pub const fn may_feed(armed: bool, deadline_ms: u64, shutdown_ms: u64, now_ms: u64) -> bool {
+    if shutdown_ms != 0 { return now_ms < shutdown_ms; }
+    !(armed && now_ms >= deadline_ms)
+}
+
 /// Grace past the tryboot kthread's deadline before the backstop trips.
 pub const BACKSTOP_GRACE_S: u64 = 60;
 
