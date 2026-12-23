@@ -138,7 +138,7 @@ pub trait PageStore: Sync {
     /// let the OOM policy act. True: retry; false: give up with ENOMEM (this task is being killed,
     /// or nothing can be killed).
     fn oom_stall(&self) -> bool { false }
-    /// This task has a fatal signal pending (a stalled writer must stop writing back and exit).
+    /// The process of this task is ending (a stalled writer must stop writing back and exit, a reader stop waiting for a page).
     fn fatal(&self) -> bool { false }
     /// Monotonic nanoseconds (bounds the OOM stall); 0 = no clock, the stall then gives up at once.
     fn now_ns(&self) -> u64 { 0 }
@@ -410,7 +410,11 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
                 st.unpin(&frames[..n]);
                 if short { return if cur > pos { tail(cur) } else { neg(EFAULT) }; }
             }
-            Run::Busy => st.wait(),
+            Run::Busy => {
+                // Somebody else's fill, for as long as the filesystem likes.
+                if st.fatal() { return if cur > pos { tail(cur) } else { neg(Errno(4)) }; }
+                st.wait();
+            }
             Run::Miss => {
                 let req = ((end - pg * PAGE + PAGE - 1) / PAGE) as usize;
                 match fill(fm, ino, key, size, pg, req, Mode::Read, false, fault) {
@@ -418,6 +422,7 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
                     Err(FillErr::Retry) => {
                         retries += 1;
                         if retries > 64 { return uncached_rest(fm, ino, size, pos, cur, end, dst); }
+                        if st.fatal() { return if cur > pos { tail(cur) } else { neg(Errno(4)) }; }
                         st.wait();
                     }
                     Err(FillErr::NoRoom) => return uncached_rest(fm, ino, size, pos, cur, end, dst),
@@ -569,7 +574,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
             if attempts > 64 { break Err(EIO); }
             let mut one = [0usize; 1];
             match st.pin_run(key, pg, &mut one) {
-                Run::Busy => { st.wait(); continue; }
+                Run::Busy => { if !mem && st.fatal() { break Err(Errno(4)); } st.wait(); continue; }
                 Run::Miss => {
                     match fill_write(fm, ino, key, pg, mode, poff, unsafe { src.add((cur - pos) as usize) }, n) {
                         Ok(0) if mode == Mode::Zero && n != 0 => break Ok(0), // faulting source, nothing cached

@@ -115,7 +115,7 @@ impl PageStore for KStore {
         else { let t = sched::monotonic_ns() + 50_000; while sched::monotonic_ns() < t { core::hint::spin_loop(); } }
     }
     fn now_ns(&self) -> u64 { sched::monotonic_ns().max(1) }
-    fn fatal(&self) -> bool { sched::signal::fatal_signal_pending() }
+    fn fatal(&self) -> bool { sched::signal::ending_signal_pending() }
     fn oom_stall(&self) -> bool {
         // The OOM policy switches tasks: never under a spin lock or with interrupts off.
         if !sched::irqctx::can_sleep() || sched::signal::fatal_signal_pending() { return false; }

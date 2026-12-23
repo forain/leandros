@@ -446,7 +446,7 @@ pub struct KStoreOps {
     pub critical: extern "C" fn(u32),
     /// 1: retry a refused fill (the OOM policy acted or memory is back), 0: give up with ENOMEM.
     pub oom_stall: extern "C" fn() -> u32,
-    /// 1: the current task has a fatal signal pending (a stalled writer gives up).
+    /// 1: the process of the current task is ending (a stalled writer gives up, a reader stops waiting for a page).
     pub fatal: extern "C" fn() -> u32,
     /// `PageStore::wb_epoch`: a write-back pass begins. (This and the next: check `size`, older kernels end above.)
     pub wb_epoch: extern "C" fn() -> u64,
