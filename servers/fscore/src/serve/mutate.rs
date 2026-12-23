@@ -87,6 +87,9 @@ impl Serve {
     /// (`gate`): +i is EPERM for everything, +a for a non-append write and for resizing changes.
     pub fn kill_priv_g(&self, host: &dyn Host, ino: u64, c: &xattr::Cred, cx: &Cx, gate: ModGate) -> R<()> {
         if self.is_ro() { return Ok(()); }
+        self.retry_same(|| self.kill_priv_once(host, ino, c, cx, gate).map_err(Wr::E)).map_err(|w| match w { Wr::E(e) => e, Wr::Redirect => EIO })
+    }
+    fn kill_priv_once(&self, host: &dyn Host, ino: u64, c: &xattr::Cred, cx: &Cx, gate: ModGate) -> R<()> {
         let v = self.iview(host, ino, None, None)?;
         let at = v.attr.attributes;
         if at & (ATTR_IMMUTABLE | ATTR_APPEND) != 0 {
@@ -99,7 +102,7 @@ impl Serve {
         let k = xattr::setid_kill_bits_c(&fm(&v), c) as u32;
         if k == 0 { return Ok(()); }
         let kcx = Cx { _rsvd: cx._rsvd | crate::types::CX_KILLPRIV, ..*cx };
-        let r = self.fs.setattr(Ino(ino), &SetAttr { mask: sa::MODE, mode: (v.attr.mode & 0o7777) & !k, ..SetAttr::default() }, &kcx);
+        let r = self.fs.setattr(Ino(ino), &self.checked(SetAttr { mask: sa::MODE, mode: (v.attr.mode & 0o7777) & !k, ..SetAttr::default() }, &v), &kcx);
         self.drop_inode(ino);
         r.map(|_| ())
     }
@@ -168,6 +171,22 @@ impl Serve {
     /// The owner, or CAP_FOWNER over the inode in the caller's user namespace (Linux `inode_owner_or_capable`).
     fn owner_or_root(&self, c: &xattr::Cred, n: &Node) -> Result<(), Wr> {
         if self.noperm || c.euid == n.v.attr.uid || c.cap_inode(xattr::CAP_FOWNER, n.v.attr.uid, n.v.attr.gid) { Ok(()) } else { Err(Wr::E(EPERM)) }
+    }
+
+    /// `sa`, to be made only while the inode is as in `v`, by which the caller's rights were checked. A FUSE server cannot do
+    /// that: it gets the plain change.
+    fn checked(&self, sa: SetAttr, v: &IView) -> SetAttr {
+        if self.info.features.has(FsFeatures::REMOTE) { sa } else { sa.if_same(&v.attr) }
+    }
+    /// Look, check and change again when a [`checked`](Self::checked) change came too late.
+    fn retry_same<T>(&self, f: impl Fn() -> Result<T, Wr>) -> Result<T, Wr> {
+        let mut left = if self.info.features.has(FsFeatures::REMOTE) { 0 } else { 1000 };
+        loop {
+            match f() {
+                Err(Wr::E(EAGAIN)) if left > 0 => left -= 1,
+                r => return r,
+            }
+        }
     }
 
     /// `setattr_node` for a path (`pth`) or open-descriptor argument: the descriptor's handle goes along (FUSE FATTR_FH).
@@ -344,7 +363,7 @@ impl Serve {
                 if !rmdir && isdir { return Err(Wr::E(EISDIR)); }
                 if trailing && !isdir { return Err(Wr::E(ENOTDIR)); }
                 if xattr::sticky_denies_c(&fm(&p.v), &fm(&child.v), c) { return Err(Wr::E(EPERM)); }
-                let (seq0, ep) = (self.seed_tk(p.ino, &name), self.epoch());
+                let (was, ep) = (self.gone_tk(p.ino, &name), self.epoch());
                 let (g0, gc) = (self.ig_now(p.ino), self.ig_now(child.ino));
                 let pin = self.pin(&p)?;
                 let r = self.fs.unlink_x(Ino(p.ino), &name, rmdir, cx);
@@ -356,11 +375,11 @@ impl Serve {
                 let vic = r.as_ref().ok().and_then(|x| x.victim).filter(|(i, _)| *i == child.ino).map(|(_, a)| a);
                 self.post_inode(host, child.ino, gc, vic);
                 // The name is gone: leave a negative dentry (the next lookup of it, a create's own, needs no
-                // filesystem call), unless any other invalidation ran meanwhile (our three moved the counter by 3).
-                // The check is made under the bucket lock (dput_if), so a create of the name that seeded between
+                // filesystem call), unless any other invalidation or a create ran meanwhile (our three moved the counter by 3).
+                // The check is made under the bucket lock (dput_x), so a create of the name that seeded between
                 // our check and our insert cannot be overwritten by the negative.
                 let r = r.map(|_| ());
-                if r.is_ok() { self.dput_if(p.ino, &name, (0, 0), true, Self::exp(host, self.neg_ttl()), ep, Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg()))); }
+                if r.is_ok() { self.dput_gone(host, p.ino, &name, was, Self::exp(host, self.neg_ttl()), ep); }
                 r?;
                 self.files_deleted(full);
                 Ok(0)
@@ -439,15 +458,15 @@ impl Serve {
                 }
                 Ok(0)
             })(),
-            VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD => (|| {
+            VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD => self.retry_same(|| {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FCHMOD, msg.tag == VFS_CHMOD)?;
                 if msg.tag == VFS_LCHMOD && n.v.attr.kind() == S_IFLNK { return Err(Wr::E(EOPNOTSUPP)); }
                 self.owner_or_root(c, &n)?;
                 // S_ISGID needs membership of the file's group (or CAP_FSETID).
                 let mode = xattr::chmod_filter_mode_c(c, &fm(&n.v), a(1) as u32 & 0o7777);
-                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHMOD, &n, &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, cx)
-            })(),
-            VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN => (|| {
+                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHMOD, &n, &self.checked(SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &n.v), cx)
+            }),
+            VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN => self.retry_same(|| {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FCHOWN, msg.tag == VFS_CHOWN)?;
                 let (u, g) = (a(1) as u32, a(2) as u32);
                 let mut m = 0;
@@ -482,8 +501,8 @@ impl Serve {
                     }
                 }
                 if m == 0 { return Ok(0); }
-                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHOWN, &n, &SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, &kcx)
-            })(),
+                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHOWN, &n, &self.checked(SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, &n.v), &kcx)
+            }),
             VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS => (|| {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FUTIMENS, msg.tag == VFS_UTIMENS)?;
                 let explicit = a(5) & UTIMENS_EXPLICIT != 0;

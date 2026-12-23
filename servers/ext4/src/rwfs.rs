@@ -485,7 +485,7 @@ impl fscore::InodeOps for ExtRw {
         // a chmod may have come in between: it is not used, the bits are taken from the file as it is when the change is made.
         let mode = a.mode as u16 & 0o7777;
         let chown = a.mask & (sa::UID | sa::GID) != 0;
-        let wrote = cx._rsvd & fscore::types::CX_KILLPRIV != 0 && a.mask == sa::MODE;
+        let wrote = cx._rsvd & fscore::types::CX_KILLPRIV != 0 && a.mask & !sa::IF_SAME == sa::MODE;
         let s = Set {
             mode: (a.mask & sa::MODE != 0 && !chown && !wrote).then_some(mode),
             uid: (a.mask & sa::UID != 0).then_some(a.uid),
@@ -496,7 +496,14 @@ impl fscore::InodeOps for ExtRw {
             kill: if chown { 0o6000 } else if wrote { 0o6000 & !mode } else { 0 },
             kill_caps: chown,
         };
+        // None: the inode is not as the caller's rights were checked with.
         self.run(|st| {
+            if a.mask & sa::IF_SAME != 0 {
+                let now = attr_of(st.fs.fs(), &st.fs.stat(ino)?);
+                if !a.same(now.uid, now.gid, now.mode) {
+                    return Ok(None);
+                }
+            }
             if a.mask & !sa::SIZE != 0 {
                 let mut acl = None;
                 if let Some(m) = s.mode {
@@ -509,8 +516,9 @@ impl fscore::InodeOps for ExtRw {
                 }
                 st.fs.set_attr(ino, &Set { acl: acl.as_deref(), ..s })?;
             }
-            Ok(attr_of(st.fs.fs(), &st.fs.stat(ino)?))
-        })
+            Ok(Some(attr_of(st.fs.fs(), &st.fs.stat(ino)?)))
+        })?
+        .ok_or(EAGAIN)
     }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         // the sink may write to user memory: collect under the lock, hand over without it

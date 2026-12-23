@@ -98,7 +98,7 @@ static void uapi(void)
     CHECK(write(fd, "x", 1) == 1);
     CHECK(write(fd, "ping", 4) == 4);
     v = 0; CHECK(ioc(fd, 0x80045799u, &v) == -1 && errno == ENOTTY);
-    { char b[4]; CHECK(read(fd, b, sizeof b) == -1 && errno == EINVAL); }
+    { char b[4]; CHECK(read(fd, b, sizeof b) == -1 && errno == EBADF); }
 
     /* SETOPTIONS: disable then enable. */
     v = WDIOS_DISABLECARD; CHECK(ioc(fd, WDIOC_SETOPTIONS, &v) == 0);

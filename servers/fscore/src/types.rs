@@ -115,6 +115,8 @@ pub mod sa {
     /// atime/mtime = "now" (UTIME_NOW), filesystem takes the clock.
     pub const ATIME_NOW: u32 = 128;
     pub const MTIME_NOW: u32 = 256;
+    /// Only if owner, group and mode are still those that the caller checked ([`SetAttr::if_same`]), else EAGAIN.
+    pub const IF_SAME: u32 = 512;
 }
 
 #[repr(C)]
@@ -130,6 +132,17 @@ pub struct SetAttr {
     pub ctime_ns: i64,
 }
 const _: () = assert!(core::mem::size_of::<SetAttr>() == 48);
+impl SetAttr {
+    /// Make the change (not of the size or the ctime) only while the inode has the owner, group and mode of `a`, which the
+    /// caller's rights were checked with. The filesystem compares ([`SetAttr::same`]) in the hold that makes the change.
+    pub fn if_same(self, a: &Attr) -> SetAttr {
+        SetAttr { mask: self.mask | sa::IF_SAME, size: a.uid as u64 | (a.gid as u64) << 32, ctime_ns: a.mode as i64, ..self }
+    }
+    /// May the change be made to an inode that has this owner, group and mode now?
+    pub fn same(&self, uid: u32, gid: u32, mode: u32) -> bool {
+        self.mask & sa::IF_SAME == 0 || (self.size == uid as u64 | (gid as u64) << 32 && self.ctime_ns == mode as i64)
+    }
+}
 
 /// Result of lookup/create/link. TTL `u64::MAX` = local filesystem (never expires).
 #[repr(C)]
