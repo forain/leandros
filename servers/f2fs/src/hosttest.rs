@@ -296,6 +296,9 @@ mod stubs {
     #[unsafe(no_mangle)] extern "C" fn arch_tlb_service_pending() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_tlb_shootdown_kernel_start() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_unmap_page() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_unmap_range() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_count_user_tables() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_leaf_pte() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_wedge_putc() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn restore_user_gs() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn serial_print() -> u64 { 0 }
