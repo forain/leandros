@@ -1939,7 +1939,7 @@ impl Serve {
             S_IFREG | S_IFDIR => {}
             // O_PATH names any kind (crun opens the device nodes it just made with it); no permission check.
             _ if flags & O_PATH != 0 => {}
-            S_IFLNK => return erv(ELOOP),
+            S_IFLNK => return erv(if flags & O_DIRECTORY != 0 { ENOTDIR } else { ELOOP }),
             // An O_PATH open is a path handle for any type (never an end of the FIFO / the device).
             S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK if flags & O_PATH != 0 => {}
             // Device nodes and FIFOs: the VFS owns the object (same reply encodings as f2fs).
