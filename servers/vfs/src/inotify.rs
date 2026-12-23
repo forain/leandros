@@ -217,13 +217,18 @@ fn wake(keys: &[u64]) {
 
 /// Append `ev` to `i`'s queue (tail coalescing, overflow cap). True if the
 /// queue changed.
-fn push(i: &mut Instance, ev: Ev) -> bool {
+fn push(i: &mut Instance, mut ev: Ev) -> bool {
+    if !i.fan { ev.name.truncate(crate::NAME_MAX); } // no longer event than EV_MAX: a reader could never take it
     if i.fan && ev.mask & (FAN_EVENTS | FAN_FID_EVENTS | FAN_PERM | FAN_OPEN_EXEC | FAN_RENAME | IN_Q_OVERFLOW) == 0 { return false; }
     let unit = if i.fan { 24 } else { 16 };
     if let Some(t) = i.queue.back() {
         if t.wd == ev.wd && t.mask == ev.mask && t.cookie == ev.cookie && t.name == ev.name { EV_COALESCED.fetch_add(1, Relaxed); return false; }
     }
-    if i.queue.len() >= MAX_QUEUED.load(Relaxed) {
+    // This runs under a spin lock, where a large block may be refused at once. A queue that cannot grow is a full queue, as on Linux
+    // when an event cannot be allocated. The second slot is the one the overflow event then takes.
+    let grown = i.queue.try_reserve(2).is_ok();
+    if !grown && i.queue.len() == i.queue.capacity() { EV_OVERFLOW.fetch_add(1, Relaxed); return false; }
+    if !grown || i.queue.len() >= MAX_QUEUED.load(Relaxed) {
         if i.queue.back().map_or(false, |t| t.mask == IN_Q_OVERFLOW) { return false; }
         EV_OVERFLOW.fetch_add(1, Relaxed);
         i.bytes += unit;
@@ -488,28 +493,36 @@ pub fn nbytes(inst: u32) -> usize {
     STATE.lock().insts.get(&inst).map_or(0, |i| i.bytes)
 }
 
-/// Serialise whole events into `out` (at most `max` bytes). `Err(-11)` when
-/// the queue is empty, `Err(-22)` when the first event does not fit.
-pub fn read(inst: u32, max: usize, out: &mut Vec<u8>) -> Result<(), i32> {
+/// The longest event: a name has at most NAME_MAX (255) bytes.
+pub const EV_MAX: usize = 16 + 256;
+
+/// Move whole events from the queue to `out`, as many as fit in it and in `max` bytes; their size. `Err(-11)` when the queue is empty,
+/// `Err(-22)` when the first event does not fit. The lock is held for one `out` only and no memory is taken under it.
+pub fn read(inst: u32, max: usize, out: &mut [u8]) -> Result<usize, i32> {
     let mut st = STATE.lock();
     let i = match st.insts.get_mut(&inst) { Some(i) => i, None => return Err(-22) };
     if i.queue.is_empty() { return Err(-11); }
+    let max = max.min(out.len());
+    let mut at = 0;
     while let Some(e) = i.queue.front() {
         let n = ev_len(e);
-        if out.len() + n > max {
-            if out.is_empty() { return Err(-22); }
+        if at + n > max {
+            if at == 0 { return Err(-22); }
             break;
         }
         let e = i.queue.pop_front().unwrap();
         i.bytes -= n;
-        out.extend_from_slice(&e.wd.to_le_bytes());
-        out.extend_from_slice(&e.mask.to_le_bytes());
-        out.extend_from_slice(&e.cookie.to_le_bytes());
-        out.extend_from_slice(&((n - 16) as u32).to_le_bytes());
-        out.extend_from_slice(&e.name);
-        out.resize(out.len() + (n - 16 - e.name.len()), 0);
+        let o = &mut out[at..at + n];
+        o[..4].copy_from_slice(&e.wd.to_le_bytes());
+        o[4..8].copy_from_slice(&e.mask.to_le_bytes());
+        o[8..12].copy_from_slice(&e.cookie.to_le_bytes());
+        o[12..16].copy_from_slice(&((n - 16) as u32).to_le_bytes());
+        let (name, pad) = o[16..].split_at_mut(e.name.len());
+        name.copy_from_slice(&e.name);
+        pad.fill(0);
+        at += n;
     }
-    Ok(())
+    Ok(at)
 }
 
 // ── producers ────────────────────────────────────────────────────────────────

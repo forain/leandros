@@ -67,6 +67,14 @@ impl BlockDevice for ModDisk {
             r => Some(err(r)),
         }
     }
+    fn dma_epoch(&self) -> u64 {
+        let Some(f) = self.ops.dma_epoch else { return 0 };
+        match &self.gate {
+            None => f(self.ctx),
+            // A closed gate says nothing about the controller: 0 keeps the pages pinned.
+            Some(g) => g.call(crate::kmod::gate::Class::Upper, || f(self.ctx)).unwrap_or(0),
+        }
+    }
     fn flush(&self) -> Result<(), BlkErr> { err(self.up(|| (self.ops.flush)(self.ctx))) }
     fn sys_parent(&self) -> &str { &self.place.0 }
     fn product(&self) -> (&str, &str) { (&self.place.1, &self.place.2) }

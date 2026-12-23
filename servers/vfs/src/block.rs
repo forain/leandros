@@ -894,7 +894,7 @@ fn zc_xfer(idx: u32, write: bool, abs: u64, buf_ptr: usize, n: usize) -> Option<
         ZcRes::Failed => { sched::unpin_user_pages(&pages[..np]); Some(-5) }
         // Timed out with no completion: the controller may still be writing into them. Keep
         // the pins until a controller reset confirms it stopped (`reap_hung`).
-        ZcRes::Hung(epoch) => { HUNG.lock().push(HungPins { idx, epoch, pages: pages[..np].to_vec() }); Some(-5) }
+        ZcRes::Hung(epoch) => { park_hung_pins(idx as usize, epoch, &pages[..np]); Some(-5) }
         ZcRes::NoZc => { sched::unpin_user_pages(&pages[..np]); None }
     }
 }
@@ -933,7 +933,12 @@ fn reap_hung(o: &DiskOps) {
 /// controller has been stopped past `epoch` (used by the f2fs O_DIRECT read path).
 pub fn park_hung_pins(idx: usize, epoch: u64, pages: &[u64]) {
     if let Some(o) = ops() { reap_hung(o); }
-    HUNG.lock().push(HungPins { idx: idx as u32, epoch, pages: pages.to_vec() });
+    let mut v = Vec::new();
+    // No memory to remember them: they stay pinned for good, which is safe.
+    if v.try_reserve_exact(pages.len()).is_err() { return; }
+    v.extend_from_slice(pages);
+    let mut h = HUNG.lock();
+    if h.try_reserve(1).is_ok() { h.push(HungPins { idx: idx as u32, epoch, pages: v }); }
 }
 
 /// Pages still pinned for timed-out zero-copy requests (diagnostics).

@@ -41,10 +41,12 @@ extern "C" fn rw_pages(ctx: usize, write: u32, lba: u64, pages: *const u64, npag
     match dev(ctx).rw_pages(write != 0, lba, p) { None => kmod_abi::KBLK_NOZC, Some(r) => code(r) }
 }
 extern "C" fn flush(ctx: usize) -> i32 { code(dev(ctx).flush()) }
+extern "C" fn dma_epoch(ctx: usize) -> u64 { dev(ctx).dma_epoch() }
 
 static OPS: KBlkOps = KBlkOps {
     size: core::mem::size_of::<KBlkOps>() as u32,
     read, write, try_write: Some(try_write), flush, inflight: None, wait_ns: None, rw_pages: Some(rw_pages),
+    dma_epoch: Some(dma_epoch),
 };
 
 fn put(dst: &mut [u8], s: &str) {
