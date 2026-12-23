@@ -478,17 +478,17 @@ pub fn mnt_of(id: u32) -> Option<(u16, u32)> {
 
 /// All that `set_mnt` recorded.
 pub fn mnt_rec(id: u32) -> Option<crate::MntRec> {
-    let (i, g) = split(id)?;
-    let t = OFDS.lock();
-    t.s.get(i).filter(|e| e.gen == g && e.refs != 0 && e.mnt != 0).map(|e| (e.mns, e.mnt, e.mfl))
+    with_slot(id, |e| (e.mns, e.mnt, e.mfl)).filter(|m| m.1 != 0)
 }
 
 /// The ids of the mounts of namespaces that open files belong to, sorted. None: no memory.
 pub fn mounts_used() -> Option<alloc::vec::Vec<u32>> {
     let mut v = alloc::vec::Vec::new();
     loop {
-        let t = OFDS.lock();
-        let used = || t.s.iter().filter(|e| e.refs != 0 && e.mnt != 0 && e.mns != u16::MAX).map(|e| e.mnt);
+        // All shards at once, in order (nobody else holds two): a mount that passes from one description to another is not missed.
+        let t: [_; SHARDS] = core::array::from_fn(|i| OFDS[i].0.lock());
+        let used = || t.iter().flat_map(|t| t.b.iter().flatten()).flat_map(|b| b.iter())
+            .filter(|e| e.refs != 0 && e.mnt != 0 && e.mns != u16::MAX).map(|e| e.mnt);
         let n = used().count();
         if n <= v.capacity() { v.extend(used()); break; }
         drop(t);
