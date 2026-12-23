@@ -105,11 +105,13 @@ loads); the module's own `register_device*` replaces the placeholder, and `unreg
 later open reloads the module. `modules/fuse` declares `devnode fuse 10 229 0666`.
 
 - `fstype::get_or_load(name)` is `get` plus one retry: on a miss it asks `autoload::fs_hook`, which loads the module
-  of the matching `fs` row and the lookup is repeated once. It is called by `mount(2)` (host path) and `fsopen(2)`
-  only AFTER their `may_mount` capability check, so unprivileged input never reaches the loader. Names without an
+  of the matching `fs` row and the lookup is repeated once. It is called by `mount(2)` (in every mount namespace) and
+  `fsopen(2)` only AFTER their `may_mount` capability check, so unprivileged input never reaches the loader. Names without an
   `fs` row load nothing (the alias file is the allow-list; names outside `[a-z0-9_-]{1,31}`, paths and `;` never match),
   `modules.blacklist=` and `kmod=0` are honoured by `load_by_name`; the result is plain ENODEV. `fuse.<sub>` resolves to
-  the `fuse` row. Mounts inside a non-host mount namespace use `sys_mount_ns`'s own type table and do not autoload.
+  the `fuse` row. `modules.blacklist=` also takes the name of a type (`vfat` without `exfat`). Inside a non-host mount
+  namespace a type without `FS_USERNS_MOUNT` is EPERM for a caller in a user namespace, and a known type that only the host
+  namespace can mount (every Serve type) is EINVAL.
 - Character devices: `devnode_open` (open of a mknod node, major:minor) that nothing claims calls
   `autoload::char_hook`, which loads the module of the `char <major> <minor>` row, then retries the lookup once.
   The future fusemod declares `char 10 229`; fuse stays `=y` for now. fsabitest proves the path with hellofs on 10:230.
@@ -293,7 +295,10 @@ an fscore `repr(C)` struct that crosses the ABI changes layout (Attr, SetAttr, E
 
 `KPostAttrs { size, valid, victim_ino, dir, dir2, victim }` is a size handshake: the kernel sets `size` to its own layout and zeroes `valid`; the
 module writes `min(size, its own)` bytes and sets a `valid` bit (`KPA_DIR/DIR2/VICTIM`) only for a part that fits. The adapter ignores bits whose
-part lies beyond the declared size. `KFsInfo.flags` gains `KFSI_DIRECT = 8` and `KFSI_FLUSH_BACK = 16` (defined here, consumed by lanes fsmodadopt and fsmodreg).
+part lies beyond the declared size. `KFsInfo.flags` gains `KFSI_DIRECT = 8` and `KFSI_FLUSH_BACK = 16` . The shim sets `KFSI_DIRECT`
+from `SuperOps::direct_open` (xfs). `KFSI_FLUSH_BACK` has no reader: the flusher takes every writable mount whose
+`wpolicy` is `Back`. `kmodpost.py lib` refuses a module that carries mutable fscore state (guard `fscore-state`): a
+module links its own copy of fscore, so such a static would not be the kernel's.
 
 **Unload safety with calls in flight.** (The invariant above is unchanged and the new slots inherit it.)
 - U1: `kill_sb` runs only when the last `Arc<ModFs>` drops, so no slot call is concurrent with it. `shutdown` may be concurrent with in-flight calls: after

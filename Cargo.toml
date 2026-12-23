@@ -95,6 +95,7 @@ members = [
     "modules/uvc",
     "scripts/kmod/fixtures/badsym",
     "scripts/kmod/fixtures/baddep",
+    "scripts/kmod/fixtures/badfscore",
     "scripts/kmod/fixtures/badsimd",
     "lib/kmod-kapi",
     "arch/x86_64",

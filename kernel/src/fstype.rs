@@ -419,14 +419,16 @@ fn serve_mount_pinned(
     let fs_rdonly = fs.info().features.has(fscore::FsFeatures::RDONLY);
     // Not an overlay: it has no medium of its own to finish, and a call that sleeps for a FUSE layer must not hold its umount.
     let local_rw = !remote && !ro && !fs_rdonly && ty.name() != "overlay" && fs.info().wpolicy != fscore::WritePolicy::Memory;
+    let direct = fs.direct_open();
     let fs_for_bind = fs.clone();
     let sv = fscore::serve::Serve::new(fs, mp);
     if local_rw { sv.set_local_rw(); }
     fs_for_bind.bind_serve(Arc::downgrade(&sv) as alloc::sync::Weak<dyn core::any::Any + Send + Sync>);
-    // xfs: the port handler is plain `Serve::handle`, so the VFS may open/stat/close without a message (knob `xfs.direct=0` = old path).
+    // `direct_open` (xfs): the port handler is plain `Serve::handle`, so the VFS may open/stat/close without a message (knob
+    // `xfs.direct=0` = old path).
     // serve.fastw=0: pwrite/fstat of this mount's files take the message path again (A/B knob).
     if !remote && !crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "serve.fastw=0") { sv.set_fastw(true); }
-    if ty.name() == "xfs" && !crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "xfs.direct=0") { sv.set_direct(true); }
+    if direct && !crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t == "xfs.direct=0") { sv.set_direct(true); }
     fscore::serve::register(port, sv.clone());
     // The fence goes up before the port is reachable: from here on nobody else can write the device.
     let fenced = fence && dev.is_some();

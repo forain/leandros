@@ -83,6 +83,19 @@ fn intern(s: &str) -> &'static str {
     l
 }
 
+/// The mount-parameter table of a module type. A context of fsopen(2) keeps it beyond the module's life, so it is never freed;
+/// a module that is loaded again gets the same one (no leak per load).
+fn type_entry(name: &'static str, flags: u32, params: Vec<FsParam>) -> &'static fscore::mountapi::TypeEntry {
+    static ENTRIES: spin::Mutex<Vec<&'static fscore::mountapi::TypeEntry>> = spin::Mutex::new(Vec::new());
+    let mut g = ENTRIES.lock();
+    let same = |e: &fscore::mountapi::TypeEntry| e.name == name && e.flags == flags && e.params.len() == params.len()
+        && e.params.iter().zip(&params).all(|(a, b)| a.name == b.name && a.kind == b.kind);
+    if let Some(e) = g.iter().find(|e| same(e)) { return e; }
+    let e: &'static _ = Box::leak(Box::new(fscore::mountapi::TypeEntry { name, flags, params: Box::leak(params.into_boxed_slice()) }));
+    g.push(e);
+    e
+}
+
 fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 15 && n.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
 }
@@ -133,11 +146,11 @@ pub extern "C" fn kapi_fs_register(owner: KmodId, ops: *const KFsTypeOps, tctx: 
         }
     }
     t.params = core::ptr::null();
-    let params: &'static [FsParam] = Box::leak(params.into_boxed_slice());
     let live = Arc::new(AtomicU32::new(0));
     let flags = t.flags;
+    let entry: &'static fscore::mountapi::TypeEntry = type_entry(name, flags & 0xff, params);
+    let params = entry.params;
     let mt = Arc::new(ModType { name, flags, params, tops: t, tctx, gate, live: live.clone() });
-    let entry: &'static fscore::mountapi::TypeEntry = Box::leak(Box::new(fscore::mountapi::TypeEntry { name, flags: flags & 0xff, params }));
     let def = crate::fstype::FsTypeDef {
         name,
         flags: if flags & KFST_REQUIRES_DEV != 0 { 0 } else { crate::fstype::NODEV },

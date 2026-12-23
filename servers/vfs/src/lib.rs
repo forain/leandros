@@ -17963,32 +17963,41 @@ fn link_redirect_next(cur: &[u8]) -> Option<Vec<u8>> {
 /// path is on no mount server). Sockets on mounted filesystems (f2fs) are a
 /// real S_IFSOCK inode plus an in-memory (path, inode) -> listener table
 /// (`mounted_sock_bind`).
-pub fn unix_bind_node(pid: u32, path: &[u8], sock_id: u64) -> i32 { unix_bind_node_d(pid, path, sock_id, 0) }
-fn unix_bind_node_d(pid: u32, path: &[u8], sock_id: u64, depth: u32) -> i32 {
+pub fn unix_bind_node(pid: u32, path: &[u8], sock_id: u64) -> i32 {
+    unix_walk(path, |p| unix_bind_step(pid, p, sock_id).map(|r| r as i64)) as i32
+}
+/// Run `step` on `path`, and again on every path a mounted filesystem's absolute symlink redirects to (ELOOP past the
+/// 40 of Linux).
+fn unix_walk(path: &[u8], step: impl Fn(&[u8]) -> Result<i64, Vec<u8>>) -> i64 {
+    let mut next = match step(path) { Ok(r) => return r, Err(n) => n };
+    for _ in 0..SYMLINK_MAX_HOPS {
+        next = match step(&next) { Ok(r) => return r, Err(n) => n };
+    }
+    -40
+}
+/// Err = the path a redirect leads to.
+fn unix_bind_step(pid: u32, path: &[u8], sock_id: u64) -> Result<i32, Vec<u8>> {
     let resolved = match tmp_resolve_links(path, false) {
         Ok(v)  => v,
-        Err(e) => return e,
+        Err(e) => return Ok(e),
     };
     let rpath = &resolved[..];
     let tpath = match tmpfs_path(rpath) {
         Some(p) => p,
         None    => {
             let r = mounted_sock_bind(rpath, sock_id);
-            if r != sched::LINK_REDIRECT_ERR { return r; }
-            return match link_redirect_next(rpath) {
-                Some(n) if depth < 8 => unix_bind_node_d(pid, &n, sock_id, depth + 1),
-                _ => -2,
-            };
+            if r != sched::LINK_REDIRECT_ERR { return Ok(r); }
+            return link_redirect_next(rpath).map_or(Ok(-2), Err);
         }
     };
-    if is_tmpfs_root(tpath) { return -17; }             // EEXIST — the mount root
-    if tpath.len() > MAX_TMP_PATH - 1 { return -36; }   // ENAMETOOLONG
+    if is_tmpfs_root(tpath) { return Ok(-17); }             // EEXIST — the mount root
+    if tpath.len() > MAX_TMP_PATH - 1 { return Ok(-36); }   // ENAMETOOLONG
     let cred = cred_of(pid);
     let mut tmp = TMP_FILES.lock();
     // A socket node is an entry like any other: write + search on the parent.
-    if let Err(e) = tmp_create_gate(&tmp, tpath, &cred) { return e; }
+    if let Err(e) = tmp_create_gate(&tmp, tpath, &cred) { return Ok(e); }
     let idx = match tmp_free_slot(&mut *tmp) {
-        Some(i) => i, None => return -28, // ENOSPC
+        Some(i) => i, None => return Ok(-28), // ENOSPC
     };
     tmp.claim(idx, tpath, false);
     tmp[idx].is_sock = true;
@@ -17996,7 +18005,7 @@ fn unix_bind_node_d(pid: u32, path: &[u8], sock_id: u64, depth: u32) -> i32 {
     tmp[idx].uid  = cred.euid;
     tmp[idx].gid  = cred.egid;
     tmp_init_created(&mut tmp, idx, tpath, 0o777, sched::umask(u32::MAX) as u16, false);
-    0
+    Ok(0)
 }
 
 // ── AF_UNIX sockets on mounted filesystems ───────────────────────────────────
@@ -18149,35 +18158,33 @@ fn mounted_sock_resolve(pid: u32, rpath: &[u8]) -> i64 {
 /// there (e.g. zbus probing /run/dbus/system_bus_socket on a system with no
 /// system bus). EOPNOTSUPP stays reserved for bind, where it correctly says
 /// "this filesystem cannot host a socket node".
-pub fn unix_resolve_node(pid: u32, path: &[u8]) -> i64 { unix_resolve_node_d(pid, path, 0) }
-fn unix_resolve_node_d(pid: u32, path: &[u8], depth: u32) -> i64 {
+pub fn unix_resolve_node(pid: u32, path: &[u8]) -> i64 { unix_walk(path, |p| unix_resolve_step(pid, p)) }
+/// Err = the path a redirect leads to.
+fn unix_resolve_step(pid: u32, path: &[u8]) -> Result<i64, Vec<u8>> {
     let resolved = match tmp_resolve_links(path, true) {
         Ok(v)  => v,
-        Err(e) => return e as i64,
+        Err(e) => return Ok(e as i64),
     };
     let rpath = &resolved[..];
     let tpath = match tmpfs_path(rpath) {
         Some(p) => p,
         None    => {
             let r = mounted_sock_resolve(pid, rpath);
-            if r != sched::LINK_REDIRECT_ERR as i64 { return r; }
-            return match link_redirect_next(rpath) {
-                Some(n) if depth < 8 => unix_resolve_node_d(pid, &n, depth + 1),
-                _ => -2,
-            };
+            if r != sched::LINK_REDIRECT_ERR as i64 { return Ok(r); }
+            return link_redirect_next(rpath).map_or(Ok(-2), Err);
         }
     };
     let cred = cred_of(pid);
     let tmp = TMP_FILES.lock();
-    match tmp_find(&tmp, tpath) {
+    Ok(match tmp_find(&tmp, tpath) {
         Some(idx) if tmp[idx].is_sock => {
-            if !tmp_may(&tmp, idx, &cred, xattr::MAY_WRITE) { return -13; } // EACCES
+            if !tmp_may(&tmp, idx, &cred, xattr::MAY_WRITE) { return Ok(-13); } // EACCES
             let sid = tmp[tmp_owner(&tmp, idx)].sock_id;
             if sid == u64::MAX { -111 } else { sid as i64 } // mknod'ed node: no listener
         }
         Some(_) => -111, // exists, not a socket → ECONNREFUSED
         None    => -2,   // ENOENT
-    }
+    })
 }
 
 /// symlink(target, linkpath) — create a symlink.

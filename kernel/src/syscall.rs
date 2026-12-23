@@ -12630,6 +12630,9 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     }
     let fstype = match fstype_m.short() { Ok(v) => v, Err(e) => return e };
     if !tdir { return -20; }
+    // An unregistered type loads its module, as in the initial namespace: `mnt_may_mount` passed above.
+    let Some(ty) = core::str::from_utf8(&fstype).ok().and_then(crate::fstype::get_or_load) else { return -19 }; // ENODEV
+    if sched::ns::current_userns() != 0 && ty.def().entry.flags & fscore::FsTypeFlags::USERNS_MOUNT == 0 { return -1; } // EPERM
     if let Err(e) = mount_data_check(&fstype, data_m) { return e; }
     let mflags0 = (flags as u8 & 0x0f) | vfs::mnt::MNT_RELATIME;
     match &fstype[..] {
@@ -12659,7 +12662,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
                 Err(e) => { vfs::devpts::discard(id); e as isize }
             };
         }
-        _ => return -22, // EINVAL
+        _ => return -22, // EINVAL: only the initial mount namespace can mount this type
     }
     let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
     // Per-mount flags share their bit values with MS_RDONLY/NOSUID/NODEV/NOEXEC.

@@ -79,7 +79,7 @@ The kapi is a table of `extern "C"` functions in [kernel/src/kmod/exports/](../.
 
 - `kmod=0` disables the window and all loading (and the USB module hook). If the initrd's `modules.load` lists modules anyway, the kernel logs an error instead of silently running without drivers.
 - `modules.load=a,b,c` replaces the initrd's `modules.load` list for this boot.
-- `modules.blacklist=a,b` refuses those names for the early list and for alias autoload. An explicit `kmodctl load` (finit_module/init_module as root) is still allowed, so a blacklisted driver can be brought up late.
+- `modules.blacklist=a,b` refuses those names for the early list and for alias autoload (a file-system type's name works too). An explicit `kmodctl load` (finit_module/init_module as root) is still allowed, so a blacklisted driver can be brought up late.
 
 **`modules.alias` and autoload.** `kmod-build.sh` writes `lib/modules/<build-id>/modules.alias` from each module's id table. Line forms (parsed by `kmod_abi::alias`, `*` = any):
 

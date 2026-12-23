@@ -62,6 +62,9 @@ pub trait SuperOps {
     fn has_ioctl(&self) -> bool { false }
     /// `gate` is implemented and nodes may carry `ATTR_GATED` / `ATTR_GATE_WR` (a loadable module must opt in: `KFSI_GATE`).
     fn has_gate(&self) -> bool { false }
+    /// The mount's messages go to `Serve::handle` and nothing else, so the VFS may open, stat and close its files without one
+    /// (`Serve::set_direct`; a loadable module says so with `KFSI_DIRECT`).
+    fn direct_open(&self) -> bool { false }
     /// TRANSITIONAL: a message not yet served by the traits (migration knob
     /// `fscore.fs=<list>`; xfs/fuse only, f2fs no longer uses it); deleted when the last filesystem is migrated.
     #[cfg(feature = "kernel")]

@@ -64,7 +64,7 @@ fn import(token: u64, idx: u32, seen: &mut Vec<(usize, Arc<dyn Fs>)>) -> R<Layer
 
 impl FsType for OvlType {
     fn name(&self) -> &'static str { "overlay" }
-    fn flags(&self) -> FsTypeFlags { FsTypeFlags(0) }
+    fn flags(&self) -> FsTypeFlags { FsTypeFlags(FsTypeFlags::USERNS_MOUNT) }
     fn params(&self) -> &'static [FsParam] { &[] }
     fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
         let token: u64 = ctx.params.iter().find(|(k, _)| k == "ovl.stage").and_then(|(_, v)| v.as_deref()).and_then(|v| v.parse().ok()).ok_or(EINVAL)?;

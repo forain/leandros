@@ -38,6 +38,9 @@ python3 "$HERE/kmodpost.py" elf $arch "$T/hello.elf" "$T/hello.kmod" "$T/bid" "$
 build badsym; expect badsym undefined python3 "$HERE/kmodpost.py" lib $arch kmod-badsym "$SPEC" "$(lib badsym)" "$NM"
 # baddep: depends on mm
 build baddep; expect baddep deps python3 "$HERE/kmodpost.py" lib $arch kmod-baddep "$SPEC" "$(lib baddep)" "$NM"
+# badfscore: a private copy of fscore state
+build badfscore || { echo "FAIL badfscore build"; tail -n 5 "$T/build-badfscore.log"; fail=1; }
+expect badfscore fscore-state python3 "$HERE/kmodpost.py" lib $arch kmod-badfscore "$SPEC" "$(lib badfscore)" "$NM"
 # badsimd: FP instruction in the text
 build badsimd || { echo "FAIL badsimd build"; tail -n 5 "$T/build-badsimd.log"; fail=1; }
 link "$(lib badsimd)" "$HERE/kmod.ld" "$T/badsimd.elf" && \
