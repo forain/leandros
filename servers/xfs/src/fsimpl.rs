@@ -136,6 +136,7 @@ impl fscore::SuperOps for XfsFs {
         }
     }
     fn trait_mutations(&self) -> bool { self.m.rw.is_some() }
+    fn direct_open(&self) -> bool { true }
     fn shutdown(&self) { if let Some(rw) = &self.m.rw { rw::end(rw); } }
     fn drop_block_caches(&self) { self.drop_block_caches_counted(); }
     fn drop_block_caches_counted(&self) -> (usize, usize) {

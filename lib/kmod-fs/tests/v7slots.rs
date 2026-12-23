@@ -73,3 +73,14 @@ fn shim_forwards_both_to_the_filesystem() {
     let fs2 = ModFs::new("v7shim2", KSb { ops: &OPS, sb: sb2 }, None).unwrap();
     assert!(!fs2.wants_page_mkwrite());
 }
+
+#[test]
+fn direct_open_is_opt_in() {
+    extern "C" fn info_direct(_sb: usize, out: *mut KFsInfo) { unsafe { *out = KFsInfo { flags: KFSI_DIRECT, ..KFsInfo::default() }; } }
+    let ops = Box::leak(Box::new(table(info_direct)));
+    assert!(ModFs::new("v7dir", KSb { ops, sb: 0x7600 }, None).unwrap().direct_open());
+    // through the shim: a filesystem that does not ask for it does not get it
+    let ram: Arc<dyn Fs> = RamFs::new();
+    let sb = Box::into_raw(Box::new(ram)) as usize;
+    assert!(!ModFs::new("v7nodir", KSb { ops: &OPS, sb }, None).unwrap().direct_open());
+}

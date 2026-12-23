@@ -37,6 +37,7 @@ extern "C" fn t_info(sb: usize, out: *mut KFsInfo) {
     if f.has_ioctl() { flags |= KFSI_HAS_IOCTL; }
     if f.has_gate() { flags |= KFSI_GATE; }
     if f.wants_page_mkwrite() { flags |= KFSI_MKWRITE; }
+    if f.direct_open() { flags |= KFSI_DIRECT; }
     unsafe {
         *out = KFsInfo {
             magic: i.magic, features: i.features.0,

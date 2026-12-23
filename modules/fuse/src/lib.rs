@@ -28,7 +28,7 @@ static TYPE: FuseType = FuseType;
 impl FsType for FuseType {
     fn name(&self) -> &'static str { "fuse" }
     // No block device: the "source" is whatever the daemon calls it.
-    fn flags(&self) -> FsTypeFlags { FsTypeFlags(0) }
+    fn flags(&self) -> FsTypeFlags { FsTypeFlags(FsTypeFlags::USERNS_MOUNT) }
     fn params(&self) -> &'static [FsParam] { &[] }
     fn get_tree(&self, ctx: &FsContext) -> R<Arc<dyn Fs>> {
         // The kernel hands the data string over as words; the server parses the same string the built-in does.
