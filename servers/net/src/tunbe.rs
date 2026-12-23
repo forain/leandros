@@ -186,7 +186,9 @@ fn input(h: TunHandle, frame: &[u8]) -> Result<(), i32> {
     let f = if x.kind == VifKind::Tun {
         if frame.is_empty() { return Err(22); }
         let et: u16 = if frame[0] >> 4 == 6 { 0x86dd } else { 0x0800 };
-        let mut f = alloc::vec![0u8; 14];
+        let mut f = Vec::new();
+        f.try_reserve_exact(14 + frame.len()).map_err(|_| 12)?;
+        f.resize(14, 0);
         f[0..6].copy_from_slice(&x.mac);
         f[6..12].copy_from_slice(&peer_mac(x.mac));
         f[12..14].copy_from_slice(&et.to_be_bytes());
@@ -194,10 +196,14 @@ fn input(h: TunHandle, frame: &[u8]) -> Result<(), i32> {
         f
     } else {
         if frame.len() < 14 { return Err(22); }
-        frame.to_vec()
+        crate::try_copy(frame).ok_or(12)?
     };
     let st = &VSTATS[sid as usize];
-    if x.rxq.len() < RXQ_CAP { st.rx(frame.len()); x.rxq.push_back(f); } else { st.rx_drop.fetch_add(1, Ordering::Relaxed); }
+    if x.rxq.len() < RXQ_CAP {
+        if x.rxq.try_reserve(1).is_err() { st.rx_drop.fetch_add(1, Ordering::Relaxed); return Err(12); }
+        st.rx(frame.len());
+        x.rxq.push_back(f);
+    } else { st.rx_drop.fetch_add(1, Ordering::Relaxed); }
     x.pending = true;
     drop(v);
     drivers::netdev::kick();
@@ -261,7 +267,7 @@ fn loop_own(sid: Sid, mac: [u8; 6], tx: &mut Vec<Vec<u8>>) {
         if f.len() < 14 { return true; }
         let et = u16::from_be_bytes([f[12], f[13]]);
         if et == 0x0806 && f.len() >= 42 && f[20..22] == [0, 1] && addrs.iter().any(|a| a[..] == f[38..42]) {
-            let mut r = alloc::vec![0u8; 42];
+            let Some(mut r) = crate::try_zeroed_vec(42) else { return false }; // lost, like the request on a wire
             r[0..6].copy_from_slice(&f[6..12]);
             r[6..12].copy_from_slice(&mac);
             r[12..14].copy_from_slice(&[0x08, 0x06]);
@@ -275,7 +281,7 @@ fn loop_own(sid: Sid, mac: [u8; 6], tx: &mut Vec<Vec<u8>>) {
             return false;
         }
         if et == 0x0800 && f[0] & 1 == 0 && f[0..6] == mac {
-            back.push(f.clone());
+            if let Some(f) = crate::try_copy(f) { back.push(f); }
             return false;
         }
         true
@@ -359,7 +365,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
                     let m = x.mtu as usize;
                     for f in dev.tx {
                         let st = &VSTATS[p as usize];
-                        if x.rxq.len() < RXQ_CAP && mtu_ok(&f, m) { st.rx(f.len()); x.rxq.push_back(f); }
+                        if x.rxq.len() < RXQ_CAP && mtu_ok(&f, m) && x.rxq.try_reserve(1).is_ok() { st.rx(f.len()); x.rxq.push_back(f); }
                         else { st.rx_drop.fetch_add(1, Ordering::Relaxed); }
                     }
                     x.pending = true;
@@ -385,7 +391,7 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
             } else if et == 0x0806 && f.len() >= 42 && f[20..22] == [0, 1] {
                 // ARP request for the peer: the fd's reader never sees L2.
                 let pm = peer_mac(mac);
-                let mut r = alloc::vec![0u8; 42];
+                let Some(mut r) = crate::try_zeroed_vec(42) else { continue };
                 r[0..6].copy_from_slice(&f[22..28]);
                 r[6..12].copy_from_slice(&pm);
                 r[12..14].copy_from_slice(&[0x08, 0x06]);
@@ -402,7 +408,9 @@ pub(crate) fn poll_all(timestamp: Instant, keys: &mut sched::WakeKeys,
             } else if et == 0x0800 || et == 0x86dd {
                 if crate::packet::on(at.ns) { crate::packet::tap(&at, &f, true); }
                 VSTATS[sid as usize].tx(f.len() - 14);
-                tundev::deliver(h, f[14..].to_vec());
+                let mut f = f;
+                f.drain(..14); // the reader gets the IP packet: no second buffer
+                tundev::deliver(h, f);
             }
         }
     }

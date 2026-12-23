@@ -14,9 +14,7 @@
 use super::*;
 
 fn new_socket() -> Option<icmp::Socket<'static>> {
-    let rx = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 16], alloc::vec![0; 16384]);
-    let tx = icmp::PacketBuffer::new(alloc::vec![icmp::PacketMetadata::EMPTY; 4], alloc::vec![0; 2048]);
-    let mut s = icmp::Socket::new(rx, tx);
+    let mut s = new_icmp_socket(16, 16384)?;
     s.bind(icmp::Endpoint::Raw).ok()?;
     Some(s)
 }

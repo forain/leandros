@@ -1355,7 +1355,8 @@ pub fn install_dmabuf_vmo(pid: u32, fd: usize, phys: usize, n_pages: usize, len:
     let pages = if phys == 0 {
         alloc::vec::Vec::new()
     } else {
-        let mut v = alloc::vec::Vec::with_capacity(n_pages);
+        let mut v = alloc::vec::Vec::new();
+        if v.try_reserve_exact(n_pages).is_err() { return false; }
         for i in 0..n_pages { v.push(phys + i * 4096); }
         v
     };
@@ -9173,9 +9174,13 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
     w.s("\noom_kills "); w.i(sched::oom::kills() as isize);
     w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
+    w.s("\noom_dying_took "); w.i(mm::buddy::dying_took() as isize);
+    w.s("\noom_wb_rounds "); w.i(sched::oom::wb::rounds() as isize);
+    w.s("\noom_wb_pages "); w.i(sched::oom::wb::pages() as isize);
+    w.s("\noom_kalloc_kills "); w.i(sched::oom::kalloc_kills() as isize);
     w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
     w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
-    for (n, v) in ["entered", "retries", "recovered", "null", "nowait"].iter().zip(mm::slab::slow_stats()) {
+    for (n, v) in ["entered", "retries", "recovered", "null", "nowait", "dips"].iter().zip(mm::slab::slow_stats()) {
         w.s("\noom_kslow_"); w.s(n); w.s(" "); w.i(v as isize);
     }
     for (n, v) in ["taken", "lowest", "waits", "scopes", "fragwaits", "fragrefills", "entered"].iter().zip(mm::slab::nofail::stats()) {

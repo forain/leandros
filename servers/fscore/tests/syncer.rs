@@ -595,6 +595,18 @@ fn flusher_writes_aged_pages_at_the_period_and_forces_the_log() {
 }
 
 #[test]
+fn a_round_for_short_memory_writes_young_pages_and_leaves_the_log_alone() {
+    let e = env(256);
+    e.dirty(7, 3);
+    assert_eq!(syncer::flush_now(&e.fm(), true, 100), 0, "read-only");
+    assert_eq!(e.dirty_of(7), 3);
+    assert_eq!(syncer::flush_now(&e.fm(), false, 100), 3, "not one period old, written all the same");
+    assert_eq!(e.dirty_of(7), 0);
+    assert_eq!(e.log(), vec!["wp"], "no sync_fs: it frees no page");
+    assert_eq!(syncer::flush_now(&e.fm(), false, 100), 0, "nothing left: the caller goes on to the OOM killer");
+}
+
+#[test]
 fn flusher_amount_limit_and_per_round_cap() {
     // heavy: more than half the dirty limit is written at the first due tick, no waiting for age
     let e = env(256);

@@ -15,15 +15,20 @@ use syngate::{Frames, GateRx};
 pub(crate) struct FrameDev { pub rx: VecDeque<Vec<u8>>, pub tx: Vec<Vec<u8>>, pub mtu: usize }
 pub struct FrameTx<'a>(&'a mut Vec<Vec<u8>>);
 
+/// Let `f` write a frame of `len` bytes that will not be sent (no memory for it): smoltcp's transmit token has no way
+/// to refuse a frame once taken.
+pub(crate) fn into_scratch<R>(len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    static SCRATCH: spin::Mutex<[u8; 65535 + 14 + 64]> = spin::Mutex::new([0; 65535 + 14 + 64]);
+    let mut sc = SCRATCH.lock();
+    let n = len.min(sc.len());
+    f(&mut sc[..n])
+}
+
 impl<'a> smoltcp::phy::TxToken for FrameTx<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
         let mut buf = alloc::vec::Vec::new();
         if buf.try_reserve_exact(len).is_err() || self.0.try_reserve(1).is_err() {
-            // No memory: the frame is written into a static scratch buffer and dropped (packet loss).
-            static SCRATCH: spin::Mutex<[u8; 65600]> = spin::Mutex::new([0; 65600]);
-            let mut sc = SCRATCH.lock();
-            let n = len.min(sc.len());
-            return f(&mut sc[..n]);
+            return into_scratch(len, f); // no memory: packet loss
         }
         buf.resize(len, 0);
         let r = f(&mut buf);

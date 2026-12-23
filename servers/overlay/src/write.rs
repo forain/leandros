@@ -113,11 +113,14 @@ impl OvlFs {
             }
         }
         let (fh, _) = fs.open(dst, 1, &self.cx)?;
-        let mut buf = alloc::vec![0u8; CHUNK];
+        // One page when a larger block cannot be had: a copy-up is slower then, it does not fail.
+        let mut buf = Vec::new();
+        let chunk = if buf.try_reserve_exact(CHUNK).is_ok() { CHUNK } else { 4096 };
+        buf.resize(chunk, 0);
         let mut off = 0u64;
         let r = (|| -> R<()> {
             while off < size {
-                let want = ((size - off) as usize).min(CHUNK);
+                let want = (size - off).min(chunk as u64) as usize;
                 let n = self.layers[li].read_at(src, off, buf.as_mut_ptr(), want)?;
                 if n == 0 { break; }
                 // Holes stay holes: all-zero chunks are skipped (the size is set at the end).

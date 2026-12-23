@@ -64,7 +64,7 @@ mod frame_pool {
         let Some(c) = CLASS_CAP.iter().position(|&k| k == cap) else { return };
         v.clear();
         let mut p = POOL.lock();
-        if p.free[c].len() < KEEP[c] { p.free[c].push(v); }
+        if p.free[c].len() < KEEP[c] && p.free[c].try_reserve(1).is_ok() { p.free[c].push(v); }
     }
 }
 
@@ -90,7 +90,10 @@ pub(crate) struct LoFrame {
 impl LoopDev {
     pub(crate) fn new() -> Self { Self { queue: alloc::collections::VecDeque::new(), placed_ok: false, ns: 0, tap: false } }
     /// Queue a received frame (the local copy of a multicast datagram).
-    pub(crate) fn push(&mut self, f: alloc::vec::Vec<u8>) { self.queue.push_back(LoFrame { buf: f, placed: None }); }
+    /// Dropped when the queue cannot grow.
+    pub(crate) fn push(&mut self, f: alloc::vec::Vec<u8>) {
+        if self.queue.try_reserve(1).is_ok() { self.queue.push_back(LoFrame { buf: f, placed: None }); }
+    }
     /// Allow or forbid placed segments for frames sent from now on; frames already queued
     /// are copied in by the interface when they are received while this is false.
     pub(crate) fn set_placed_ok(&mut self, ok: bool) { self.placed_ok = ok; }
@@ -112,13 +115,11 @@ impl<'a> LoopTx<'a> {
     fn emit<R, F>(self, len: usize, placed: Option<smoltcp::phy::PlacedSpan>, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
         // smoltcp's emit writes the whole frame (a placed segment's payload room stays
         // unwritten): no zeroing.
-        let Some(mut buf) = frame_pool::take(len) else {
+        let room = self.queue.len() < self.queue.capacity() || self.queue.try_reserve(1).is_ok();
+        let Some(mut buf) = room.then(|| frame_pool::take(len)).flatten() else {
             // No memory for a frame: the segment is written into a static scratch frame and dropped,
             // which the sender sees as packet loss (it retransmits once memory is back).
-            static SCRATCH: spin::Mutex<[u8; 65535 + 14 + 64]> = spin::Mutex::new([0; 65535 + 14 + 64]);
-            let mut sc = SCRATCH.lock();
-            let n = len.min(sc.len());
-            return f(&mut sc[..n]);
+            return crate::framedev::into_scratch(len, f);
         };
         let pt = if sched::prof::on() { sched::prof::cyc() } else { 0 };
         let r = f(&mut buf);

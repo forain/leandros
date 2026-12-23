@@ -210,11 +210,20 @@ pub fn is_fuse_device(p: u32, dev_id: u32) -> bool {
     p != 0 && p == DEV_PORT.load(Ordering::Relaxed) && dev_id == 0
 }
 
-fn build(op: u32, unique: u64, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Vec<u8> { build_in(Vec::new(), op, unique, nodeid, c, parts) }
-/// [`build`] in the memory of `v`, which is empty.
-fn build_in(mut v: Vec<u8>, op: u32, unique: u64, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Vec<u8> {
+/// `n` zero bytes; `None` when memory cannot be had.
+pub(crate) fn try_zeroed(n: usize) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0);
+    Some(v)
+}
+
+/// One request message. A WRITE carries up to 1 MiB of data: built before `CONNS` is taken (its unique id is filled in
+/// there, `stamp`), because that is a spin lock, under which the allocator cannot wait. `None` when memory cannot be had.
+fn build(op: u32, unique: u64, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Option<Vec<u8>> {
     let body: usize = parts.iter().map(|p| p.len()).sum();
-    v.reserve_exact(IN_HDR + body);
+    let mut v = Vec::new();
+    v.try_reserve_exact(IN_HDR + body).ok()?;
     v.extend_from_slice(&((IN_HDR + body) as u32).to_le_bytes());
     v.extend_from_slice(&op.to_le_bytes());
     v.extend_from_slice(&unique.to_le_bytes());
@@ -224,15 +233,32 @@ fn build_in(mut v: Vec<u8>, op: u32, unique: u64, nodeid: u64, c: &Cr, parts: &[
     v.extend_from_slice(&c.pid.to_le_bytes());
     v.extend_from_slice(&0u32.to_le_bytes());
     for p in parts { v.extend_from_slice(p); }
-    v
+    Some(v)
 }
 
-/// A request for `push`, which gives it its id. Made before any lock: it can be 1 MiB. ENOMEM without memory for a big one.
+/// Give a built message its unique id.
+fn stamp(m: &mut [u8], unique: u64) { m[8..16].copy_from_slice(&unique.to_le_bytes()); }
+
+impl Conn {
+    /// Queue `m` for the daemon. `reply`: it wants an answer, and who takes it (see [`Req`]). Every answer that can
+    /// come has its place in `replies` from here on, so taking one in needs no memory. False when a queue cannot grow.
+    fn queue(&mut self, unique: u64, op: u32, reply: Option<(Who, [u64; 2], Option<u32>)>, mut m: Vec<u8>) -> bool {
+        if self.pending.try_reserve(1).is_err() { return false; }
+        if let Some((who, held, uid)) = reply {
+            let want = self.inflight.len() + 1;
+            if self.inflight.try_reserve(1).is_err() || self.replies.try_reserve(want).is_err() { return false; }
+            self.inflight.push(Req { unique, op, who, held, uid });
+        }
+        stamp(&mut m, unique);
+        self.pending.push_back(m);
+        self.seq += 1;
+        true
+    }
+}
+
+/// A request for `push`, which gives it its id. Made before any lock: it can be 1 MiB. ENOMEM without memory.
 pub(crate) fn message(op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<Vec<u8>, i32> {
-    let n = IN_HDR + parts.iter().map(|p| p.len()).sum::<usize>();
-    let mut v = Vec::new();
-    if n > 8192 && v.try_reserve_exact(n).is_err() { return Err(-12); }
-    Ok(build_in(v, op, 0, nodeid, c, parts))
+    build(op, 0, nodeid, c, parts).ok_or(-12)
 }
 
 /// Queue a request that gets no reply (FORGET).
@@ -246,13 +272,13 @@ pub(crate) fn conn_g(g: &mut Vec<Option<Conn>>, ci: usize, gen: Option<u32>) -> 
 }
 
 pub(crate) fn post_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) {
+    let Some(m) = build(op, 0, nodeid, c, parts) else { return };
     {
         let mut g = CONNS.lock();
         let Some(cn) = conn_g(&mut g, ci, gen) else { return };
         if cn.dead { return; }
         let u = cn.next_unique; cn.next_unique += 2;
-        cn.pending.push_back(build(op, u, nodeid, c, parts));
-        cn.seq += 1;
+        if !cn.queue(u, op, None, m) { return; }
     }
     kenv::wake_class(POLL_CLASS, 1);
 }
@@ -264,7 +290,7 @@ pub const POLL_CLASS: u32 = 31;
 #[cfg(feature = "kernel")]
 pub(crate) fn push(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], how: &Wait) -> Result<u64, i32> { push_g(ci, None, message(op, nodeid, c, parts)?, [0; 2], how) }
 
-pub(crate) fn push_g(ci: usize, gen: Option<u32>, mut msg: Vec<u8>, held: [u64; 2], how: &Wait) -> Result<u64, i32> {
+pub(crate) fn push_g(ci: usize, gen: Option<u32>, msg: Vec<u8>, held: [u64; 2], how: &Wait) -> Result<u64, i32> {
     let (op, user) = (u32_at(&msg, 4), u32_at(&msg, 24));
     // What must reach the daemon never waits here: written pages and the last requests of a handle.
     let must = how.nosig || how.keep || how.nowait;
@@ -277,11 +303,9 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, mut msg: Vec<u8>, held: [u64; 
                 let u = cn.next_unique; cn.next_unique += 2;
                 // Written pages may go out for somebody else than the writer.
                 let uid = if how.nosig || how.nowait { None } else { Some(user) };
-                let who = if how.nowait { cn.nleft += 1; Who::Left } else { Who::Caller };
-                cn.inflight.push(Req { unique: u, op, who, held, uid });
-                msg[8..16].copy_from_slice(&u.to_le_bytes());
-                cn.pending.push_back(msg);
-                cn.seq += 1;
+                let who = if how.nowait { Who::Left } else { Who::Caller };
+                if !cn.queue(u, op, Some((who, held, uid)), msg) { return Err(-12); }
+                if how.nowait { cn.nleft += 1; }
                 break u;
             }
         }
@@ -315,11 +339,11 @@ impl Conn {
         self.inflight.iter().filter(|e| e.who == Who::Left && e.uid == Some(uid)).count()
     }
 
-    /// Tell the daemon that the caller of `unique` got a signal.
-    fn interrupt(&mut self, unique: u64) {
-        if self.no_interrupt { return; }
-        self.pending.push_back(build(INTERRUPT, unique | 1, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[&unique.to_le_bytes()]));
-        self.seq += 1;
+    /// Tell the daemon that the caller of `unique` got a signal. False: no memory for that now.
+    fn interrupt(&mut self, unique: u64) -> bool {
+        if self.no_interrupt { return true; }
+        let Some(m) = build(INTERRUPT, 0, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[&unique.to_le_bytes()]) else { return false };
+        self.queue(unique | 1, INTERRUPT, None, m)
     }
 }
 /// How long the write-back of a process that ends still waits for one answer, as long as the daemon answers anything at all.
@@ -358,7 +382,7 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
                     Some(k) if end && !how.keep => { _unread = cn.pending.remove(k); cn.inflight.remove(i); }
                     _ => {
                         // Not before the daemon has the request itself: until then this comes by again.
-                        if at.is_none() && !how.nosig && !how.quiet && !told { cn.interrupt(unique); told = true; }
+                        if at.is_none() && !how.nosig && !how.quiet && !told { told = cn.interrupt(unique); }
                         if end { cn.inflight[i].who = Who::Left; cn.nleft += 1; left = true; }
                     }
                 }
@@ -374,12 +398,12 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
 
 /// A `NOTIFY_REPLY` request answering the server's RETRIEVE `notify_unique` (no reply expected).
 pub(crate) fn notify_reply_g(ci: usize, gen: Option<u32>, unique: u64, nodeid: u64, parts: &[&[u8]]) {
+    let Some(m) = build(proto::NOTIFY_REPLY, unique, nodeid, &Cr { uid: 0, gid: 0, pid: 0 }, parts) else { return };
     {
         let mut g = CONNS.lock();
         let Some(cn) = conn_g(&mut g, ci, gen) else { return };
         if cn.dead { return; }
-        cn.pending.push_back(build(proto::NOTIFY_REPLY, unique, nodeid, &Cr { uid: 0, gid: 0, pid: 0 }, parts));
-        cn.seq += 1;
+        if !cn.queue(unique, proto::NOTIFY_REPLY, None, m) { return; }
     }
     kenv::wake_class(POLL_CLASS, 1);
 }
@@ -520,7 +544,7 @@ fn interrupt_reply(open_id: u32, unique: u64, err: i32, body: usize) -> Result<(
         if body != 0 { return Err(-22); }
         match err {
             -38 => { cn.no_interrupt = true; return Ok(()); }
-            -11 => cn.interrupt(unique),
+            -11 => { let _ = cn.interrupt(unique); }
             _ => return Ok(()),
         }
     }
@@ -650,25 +674,21 @@ pub fn parse_opts(s: &str) -> Option<MountOpts> {
 /// Attach the daemon's device open `open_id` to a new mount (`prefix`, kernel `port`; the module
 /// build has neither): queues INIT first. Returns the connection slot.
 fn attach(open_id: u32, prefix: &'static str, port: u32, o: &MountOpts, rdonly: bool) -> Result<usize, i32> {
+    let mut init = [0u8; 64];
+    for (i, v) in [7u32, KERNEL_MINOR, 128 * 1024, WANT_FLAGS, WANT_FLAGS2].iter().enumerate() {
+        init[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let init = build(INIT, 0, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[&init]).ok_or(-12)?;
     let mut g = CONNS.lock();
     let ci = conn_by_open(&g, open_id).ok_or(-22)?;
     let cn = conn_mut(&mut g, ci).unwrap();
     if cn.mounted || cn.dead { return Err(-22); }
     if o.rootmode & S_IFMT != S_IFDIR { return Err(-22); }
+    // INIT goes first on the queue.
+    let u = cn.next_unique; cn.next_unique += 2;
+    if !cn.queue(u, INIT, Some((Who::Nobody, [0; 2], None)), init) { return Err(-12); }
     cn.mounted = true; cn.port = port; cn.prefix = prefix;
     cn.uid = o.user_id; cn.gid = o.group_id; cn.allow_other = o.allow_other; cn.rdonly = rdonly;
-    // INIT goes first on the queue.
-    let mut init = Vec::new();
-    init.extend_from_slice(&7u32.to_le_bytes());
-    init.extend_from_slice(&KERNEL_MINOR.to_le_bytes());
-    init.extend_from_slice(&(128u32 * 1024).to_le_bytes());
-    init.extend_from_slice(&WANT_FLAGS.to_le_bytes());
-    init.extend_from_slice(&WANT_FLAGS2.to_le_bytes());
-    init.extend_from_slice(&[0u8; 44]);
-    let u = cn.next_unique; cn.next_unique += 2;
-    cn.inflight.push(Req { unique: u, op: INIT, who: Who::Nobody, held: [0; 2], uid: None });
-    cn.pending.push_back(build(INIT, u, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[&init]));
-    cn.seq += 1;
     cn.default_perms = o.default_permissions;
     Ok(ci)
 }
@@ -676,18 +696,17 @@ fn attach(open_id: u32, prefix: &'static str, port: u32, o: &MountOpts, rdonly: 
 /// Queue DESTROY and give the daemon a bounded time to take it: a daemon that does not answer must not wedge umount. The
 /// daemon of a `fuseblk` mount writes its device then: umount waits for the answer, as on Linux, or for SIGKILL.
 fn send_destroy_wait(ci: usize, open_id: Option<u32>) {
-    let c = Cr { uid: 0, gid: 0, pid: 0 };
     #[cfg(feature = "kernel")]
     let blk = conn_g(&mut CONNS.lock(), ci, open_id).map_or(false, |cn| cn.dev.is_some());
     #[cfg(not(feature = "kernel"))]
     let blk = false;
+    // Without memory for the message the daemon sees only the end of the connection, as after an abort.
+    let Some(m) = build(DESTROY, 0, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[]) else { return };
     {
         let mut g = CONNS.lock();
         let Some(cn) = conn_g(&mut g, ci, open_id) else { return };
         let u = cn.next_unique; cn.next_unique += 2;
-        cn.inflight.push(Req { unique: u, op: DESTROY, who: Who::Nobody, held: [0; 2], uid: None });
-        cn.pending.push_back(build(DESTROY, u, 0, &c, &[]));
-        cn.seq += 1;
+        if !cn.queue(u, DESTROY, Some((Who::Nobody, [0; 2], None)), m) { return; }
     }
     kenv::wake_poll();
     let end = kenv::monotonic_ns() + 300_000_000;

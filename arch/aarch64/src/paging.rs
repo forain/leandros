@@ -369,6 +369,33 @@ pub unsafe extern "C" fn arch_unmap_guard_page(root: usize, va: usize) -> bool {
     false
 }
 
+/// Map `pages` pages from `virt` to the physical run from `phys`; the entries are not valid yet. One walk per leaf table
+/// (2 MiB) and one barrier for all, where `arch_map_page` pays for both on every page. Returns the pages mapped, fewer
+/// only when a table could not be allocated.
+#[no_mangle]
+pub unsafe extern "C" fn arch_map_block(page_table_root: usize, virt: usize, phys: usize, pages: usize, flags: u64) -> usize {
+    let bits = translate_flags(flags).bits() | 0b11;
+    let mut done = 0;
+    while done < pages {
+        let va = virt + (done << 12);
+        let first = (va >> 12) & 0x1FF;
+        let n = (512 - first).min(pages - done);
+        match leaf_table(page_table_root as *mut u64, va) {
+            Ensure::Table(p) => {
+                let t = mm::phys_to_virt(p as usize) as *mut u64;
+                // Volatile: one 8-byte store per entry, the hardware walker may read it.
+                for i in 0..n { t.add(first + i).write_volatile((phys + ((done + i) << 12)) as u64 | bits); }
+            }
+            Ensure::Block => {} // mapped by a larger block, as in map_4k
+            Ensure::Oom => break,
+        }
+        done += n;
+    }
+    // See map_4k: publishes the entries to this CPU's next walk.
+    core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags));
+    done
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn arch_unmap_page(page_table_root: usize, virt: usize) {
     unmap_4k(page_table_root as *mut u64, virt);

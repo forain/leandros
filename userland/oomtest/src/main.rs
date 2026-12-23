@@ -9,6 +9,7 @@
 //!                300 sleeping children) and the top allocation sites
 //!   forkbomb  -- fork sleeping children until fork fails (cap 20000)
 //!   hog       -- mmap + touch anonymous memory until killed or ENOMEM
+//!   hog_read  -- the same through read(2) from /dev/zero: one kill, a second large process survives
 //!   memfd_fault -- pages of a shared memfd mapping touched while a process holds all memory: that one is killed, no SIGBUS
 //!   threads   -- spawn parked threads until spawn fails (cap 40000)
 //!   bounds    -- user-sized lengths (console read/write/writev, readv, poll/ppoll
@@ -37,6 +38,7 @@
 //!                kernel block (socket table growth, big /proc files, poll over many fds, exec with big args, tmpfs mmap,
 //!                a process with over 4096 descriptors, /proc/self/maps with many mappings, epoll over many fds)
 //!                must answer with data or ENOMEM, never panic
+//!   memcg     -- opt-in (runtests `memcg`, boot memcg=1): memory.max, memory.current, memory.events of cgroups (memcg.rs)
 //!   part1 .. part4 -- the cases of a run without arguments in four commands (runtests `oomtest`), see `PARTS`
 //!   after     -- init alive, a command still runs, memory came back
 //!
@@ -48,6 +50,7 @@
 //! usage: oomtest [case]    (default: all cases)
 
 mod kfail;
+mod memcg;
 mod procseq;
 mod ckbuf;
 mod mntgrow;
@@ -308,6 +311,54 @@ fn case_hog() -> u32 {
         }
     });
     verdict("hog", st, cnt, er, secs, "MiB")
+}
+
+/// The hog again, but its memory is touched by the kernel, inside read(2) from /dev/zero: the victim is then the task that waits
+/// for the page. It must end at once with a page of the reserve, and nobody else with it: a second process with 128 MiB
+/// survives and exactly one kill is counted.
+fn case_hog_read() -> u32 {
+    let kills = |k: &Kmem| k.ctr.get("oom_kills").copied().unwrap_or(0);
+    let before = kills(&kmem());
+    let mut fds = [0i32; 2];
+    if unsafe { pipe(fds.as_mut_ptr()) } != 0 { return fail("hog_read", format!("pipe: errno {}", errno())); }
+    let other = unsafe { fork() };
+    if other == 0 {
+        const HELD: usize = 128 << 20;
+        let p = unsafe { mmap(std::ptr::null_mut(), HELD, 3, 0x22, -1, 0) };
+        if p as isize == -1 { unsafe { _exit(1) } }
+        for o in (0..HELD).step_by(4096) { unsafe { p.add(o).write_volatile(1); } }
+        unsafe { write(fds[1], b"h".as_ptr(), 1); }
+        loop { thread::sleep(Duration::from_secs(1)); }
+    }
+    let mut b = 0u8;
+    unsafe { close(fds[1]); read(fds[0], &mut b, 1); close(fds[0]); }
+    let (st, cnt, er, secs) = supervised(|| {
+        const CHUNK: usize = 64 << 20;
+        let zero = unsafe { open(c"/dev/zero".as_ptr(), 0, 0) };
+        let mut n = 0usize;
+        loop {
+            let p = unsafe { mmap(std::ptr::null_mut(), CHUNK, 3, 0x22, -1, 0) };
+            if p as isize == -1 { return (n, errno()); }
+            let mut o = 0;
+            while o < CHUNK {
+                let r = unsafe { read(zero, p.add(o), CHUNK - o) };
+                if r <= 0 { return (n, errno()); }
+                o += r as usize;
+            }
+            n += 64;
+            if n > 64 * 1024 { return (n, 0); }
+        }
+    });
+    let mut ost = 0;
+    let alive = unsafe { waitpid(other, &mut ost, 1) } == 0;
+    unsafe { kill(other, SIGKILL); }
+    if alive { reap(other); }
+    let k = kmem();
+    let (n, took) = (kills(&k) - before, k.ctr.get("oom_dying_took").copied().unwrap_or(0));
+    if !alive { return fail("hog_read", format!("the other process ended too (status {ost:#x}), {n} kills")); }
+    if signaled(st) == Some(SIGKILL) && n != 1 { return fail("hog_read", format!("{n} kills for one hog")); }
+    println!("hog_read: {n} kills, {took} pages of the reserve used by dying tasks since boot");
+    verdict("hog_read", st, cnt, er, secs, "MiB")
 }
 
 /// The pages of a shared memfd mapping are touched while another process holds all memory: the page fault has to get the
@@ -1102,8 +1153,8 @@ fn hog_hold(wfd: i32, reserve: i64, margin: i64) -> ! {
     loop { thread::sleep(Duration::from_secs(1)); }
 }
 
-/// Grow kernel-held memory until free memory is really gone (below a quarter of the reserve), then keep going for
-/// a while so a kill and the recovery are exercised. Per iteration: a loopback TCP connection (both socket rings
+/// Grow kernel-held memory until free memory is really gone (below a quarter of the reserve, or the OOM killer has acted:
+/// the kernel heap stops at that quarter for a caller that can wait), then keep going for a while so a kill and the recovery are exercised. Per iteration: a loopback TCP connection (both socket rings
 /// are allocated for it), a pipe with a 1 MiB ring written non-blocking, and an epoll item. A clean refusal
 /// (ENOMEM/ENOBUFS) of the kernel ends it too. Returns (iterations, errno, 0 = ran its course).
 fn grow_kernel(reserve: i64) -> (usize, i32) {
@@ -1117,6 +1168,8 @@ fn grow_kernel(reserve: i64) -> (usize, i32) {
     unsafe { bind(ls, (&raw const sa).cast(), 16); listen(ls, 4096); }
     let buf = vec![0xa5u8; 1 << 20];
     let t0 = Instant::now();
+    let kills = |k: &Kmem| k.ctr.get("oom_kills").copied().unwrap_or(0);
+    let kills0 = kills(&kmem());
     let (mut n, mut after) = (0usize, 0usize);
     loop {
         if t0.elapsed().as_secs() > 60 || n >= 200_000 || after >= 400 { return (n, 0); }
@@ -1132,7 +1185,7 @@ fn grow_kernel(reserve: i64) -> (usize, i32) {
         n += 1;
         if n % 8 == 0 {
             let k = kmem();
-            if k.ok && (k.free < reserve / 4 || after > 0) { after += 8; }
+            if k.ok && (k.free < reserve / 4 || kills(&k) > kills0 || after > 0) { after += 8; }
         }
     }
 }
@@ -1198,7 +1251,10 @@ fn case_kheap_pressure() -> u32 {
     let slack = k.total / 50 + 4096;
     if base.free - k.free > slack { bad.push(format!("leaked {} KiB (slack {} KiB)", (base.free - k.free) * 4, slack * 4)); }
     let kills = k.ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
-    let m = format!("hog_killed={hog_killed} grower_killed={g_killed} grew={gn} iterations errno={ger} oom_kills=+{kills} free_pages {} -> {} -> {} {secs:.1}s {}",
+    let grown = |c: &str| k.ctr.get(c).copied().unwrap_or(0) - base.ctr.get(c).copied().unwrap_or(0);
+    // `null`: allocations that could wait and got nothing, not even from the last part of the reserve.
+    let (dips, nulls) = (grown("oom_kslow_dips"), grown("oom_kslow_null"));
+    let m = format!("hog_killed={hog_killed} grower_killed={g_killed} grew={gn} iterations errno={ger} oom_kills=+{kills} dips=+{dips} null=+{nulls} free_pages {} -> {} -> {} {secs:.1}s {}",
         base.free, start.free, k.free, bad.join("; "));
     if bad.is_empty() { pass("kheap_pressure", m) } else { fail("kheap_pressure", m) }
 }
@@ -2717,6 +2773,15 @@ fn kmem_pcache_cap() -> Option<u64> {
     t.lines().find_map(|l| l.trim().strip_prefix("cap_pages")?.split_whitespace().next()?.parse().ok())
 }
 
+/// The cases of a run without arguments, in parts that each end within 300 s on a Raspberry Pi 5 (all of them together do not).
+/// `trunc_big` opens a file in memory the cases before it have fragmented, so it is in both parts that do that.
+const PARTS: [(&str, &[&str]); 4] = [
+    ("part1", &["meas", "meas2", "bounds", "forkbomb", "trunc_big", "after"]),
+    ("part2", &["hog", "hog_read", "threads", "sparse_tables", "trunc_big", "after"]),
+    ("part3", &["memfd_fault", "mapcount", "mapcount_w", "after"]),
+    ("part4", &["write_pressure", "tmpfs_cap", "tmpfs_fill", "pagecache_fill", "after"]),
+];
+
 /// Kernel tables of large mappings belong to the process that made them.
 fn case_sparse_tables() -> u32 {
     const SPAN: usize = 8 << 30;
@@ -2788,15 +2853,6 @@ fn case_sparse_tables() -> u32 {
     f
 }
 
-/// The cases of a run without arguments, in parts that each end within 300 s on a Raspberry Pi 5 (all of them together do not).
-/// `trunc_big` opens a file in memory the cases before it have fragmented, so it is in both parts that do that.
-const PARTS: [(&str, &[&str]); 4] = [
-    ("part1", &["meas", "meas2", "bounds", "forkbomb", "trunc_big", "after"]),
-    ("part2", &["hog", "memfd_fault", "threads", "sparse_tables", "trunc_big", "after"]),
-    ("part3", &["mapcount", "mapcount_w", "after"]),
-    ("part4", &["write_pressure", "tmpfs_cap", "tmpfs_fill", "pagecache_fill", "after"]),
-];
-
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("knofail-linger2") {
         // With a descriptor table of its own: in a shared one the write itself holds the file position lock, a sleeping lock
@@ -2826,6 +2882,11 @@ fn main() {
         println!("{}", if f == 0 { "OOMTEST: PASS" } else { "OOMTEST: FAIL" });
         std::process::exit(f as i32);
     }
+    if std::env::args().nth(1).as_deref() == Some("memcg") {
+        let f = memcg::run();
+        println!("{}", if f == 0 { "OOMTEST: PASS" } else { "OOMTEST: FAIL" });
+        std::process::exit(f as i32);
+    }
     let want = std::env::args().nth(1);
     // A part runs its cases in the order of the whole program, then `after`.
     let part = want.as_deref().and_then(|w| PARTS.iter().find(|p| p.0 == w)).map(|p| p.1);
@@ -2852,6 +2913,7 @@ fn main() {
     if on("bounds") { f += case_bounds(); }
     if on("forkbomb") { f += case_forkbomb(); }
     if on("hog") { f += case_hog(); }
+    if on("hog_read") { f += case_hog_read(); }
     if on("memfd_fault") { f += case_memfd_fault(); }
     if on("threads") { f += case_threads(); }
     if on("sparse_tables") { f += case_sparse_tables(); }

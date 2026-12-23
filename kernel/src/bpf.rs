@@ -30,6 +30,7 @@ const CAP_BPF: u32 = 39;
 
 const EPERM: isize = -1;
 const E2BIG: isize = -7;
+const ENOMEM: isize = -12;
 const EFAULT: isize = -14;
 const EINVAL: isize = -22;
 const ENOSPC: isize = -28;
@@ -93,7 +94,9 @@ fn prog_load(a: &Attr) -> isize {
     // The license string must be readable (Linux strncpy_from_user -> EFAULT).
     let mut lic = [0u8; 1];
     if license == 0 || unsafe { ua::copy_from_user(lic.as_mut_ptr(), license, 1) } != 0 { return EFAULT; }
-    let mut raw: Vec<u8> = alloc::vec![0u8; cnt as usize * 8];
+    let mut raw: Vec<u8> = Vec::new();
+    if raw.try_reserve_exact(cnt as usize * 8).is_err() { return ENOMEM; }
+    raw.resize(cnt as usize * 8, 0);
     if unsafe { ua::copy_from_user(raw.as_mut_ptr(), insns, raw.len()) } != 0 { return EFAULT; }
     let prog = match bpfcg::Program::load(&raw) {
         Ok(p) => p,

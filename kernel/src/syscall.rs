@@ -3324,7 +3324,7 @@ fn mmap_anon(virt: usize, len: usize, place: MmapCand, flags: usize,
         };
         // Record the real protection: PROT_NONE (thread-stack guards,
         // reservations) must fault, not read as zero (see the fault path).
-        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); if !is_shared { as_.merge_anon_prev(at); } true }, at))
+        Some((as_.map_lazy(at, len, page_flags, is_shared) && { as_.set_prot(at, prot as u32 & 7); if !is_shared { as_.merge_anon(at, at + len); } true }, at))
     });
     tr.map_ns = monotonic_ns().wrapping_sub(tm);
     match mapped {
@@ -4226,7 +4226,7 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) -> bool {
                 if as_.map_lazy(lo, top - lo, pf, false) {
                     as_.set_prot(lo, 0);
                     // One placeholder in the end, whatever the number of holds.
-                    if top < end { as_.merge_anon_prev(top); }
+                    if top < end { as_.merge_anon(top, top); }
                 }
             }
             sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
@@ -6968,10 +6968,11 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     let (mut at, mut width) = (e0, usize::MAX);
     let mut hole = false;
     let data_lim = if prot & 2 != 0 { sched::current_rlimit(sched::task::RLIMIT_DATA) } else { sched::task::RLIM_INFINITY };
+    let mut join = None; // where to go on joining VMAs, once the pages are done
     // One hold for the checks and the change: another thread may put a mapping with other limits there in between.
     let r = with_current_address_space_mut(|as_| {
         // The change goes up to the first hole, which makes the answer ENOMEM. What is behind the hole isn't looked at.
-        let Some(end) = as_.mapped_until(a0, e0) else { return -12 };
+        let end = as_.mapped_until(a0, e0);
         if end == a0 { return -12; }
         // PROT_EXEC on a mapping of a file from a noexec mount: EACCES (mmap itself says EPERM).
         if prot & 4 != 0 && as_.range_noexec_mount(a0, end - a0) { return -13; }
@@ -6987,13 +6988,18 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
         hole = end < e0;
         e0 = end;
         at = as_.mprotect_pages(a0, e0, &mut width);
+        if at >= e0 { join = as_.merge_anon_step(a0, e0); } // pieces an earlier mprotect cut may be equal again
         0
     }).unwrap_or(-1);
-    // A range with many resident pages takes more holds.
-    while r == 0 && at < e0 {
+    // A range with many resident pages, or many pieces, takes more holds.
+    while r == 0 && (at < e0 || join.is_some()) {
         irq_window();
         if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
-        at = with_current_address_space_mut(|as_| as_.mprotect_pages(at, e0, &mut width)).unwrap_or(e0);
+        (at, join) = with_current_address_space_mut(|as_| {
+            if at >= e0 { return (e0, join.and_then(|j| as_.merge_anon_step(j, e0))); }
+            let next = as_.mprotect_pages(at, e0, &mut width);
+            (next, if next >= e0 { as_.merge_anon_step(a0, e0) } else { None })
+        }).unwrap_or((e0, None));
     }
     if r == 0 && hole { -12 } else { r }
 }
@@ -10633,9 +10639,9 @@ fn fd_detach_sharers(tgid: u32) -> Option<u32> {
 /// Copy the calling thread's table, whatever its key is, into a new one that
 /// nobody names yet. The caller must still use its table, by its entry in
 /// `fdkey` or as the owner, so that no other user's end closes it meanwhile.
-/// Until `fd_rename_table` the copy doesn't belong to the process, whose
-/// record locks its end would release. Ok(None): the caller has no table. Err:
-/// no memory; nothing is left of the copy.
+/// Until `fd_rename_table` or `vfs::set_table_owner` the copy doesn't belong
+/// to the process, whose record locks its end would release. Ok(None): the
+/// caller has no table. Err: no memory; nothing is left of the copy.
 fn fd_copy_own(tgid: u32) -> Result<Option<u32>, isize> {
     let g = FD_RENAME.lock();
     let n = sched::fdkey::alloc_key();
@@ -10697,13 +10703,13 @@ fn fd_unshare_own() -> isize {
     };
     if users <= 1 { return 0; }
     let new = match fd_copy_own(tgid) { Ok(Some(n)) => n, Ok(None) => return 0, Err(e) => return e };
+    // Still an owner of its own: a copy thrown away must not release the record locks of the process.
     match sched::fdkey::replace(tid, new, tgid) {
         None => { close_table(new); return -12; }
         // The other users of a private table went meanwhile.
-        Some((k, true)) if k & sched::fdkey::FD_KEY_PRIVATE != 0 => close_table(k),
-        Some(_) => {}
+        Some((k, true)) if k & sched::fdkey::FD_KEY_PRIVATE != 0 => { vfs::set_table_owner(new, tgid); close_table(k) }
+        Some(_) => vfs::set_table_owner(new, tgid),
     }
-    vfs::set_table_owner(new, tgid);
     fd_limit_sync(tgid);
     0
 }

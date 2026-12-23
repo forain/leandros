@@ -11,7 +11,8 @@
 //!
 //! `fdmaxtest` runs every case and exits with the number of failures.
 //! `fdmaxtest bench` prints per-syscall costs for a few hot fd paths, with a
-//! small table and again with 5000 extra descriptors open.
+//! small table and again with 5000 extra descriptors open; `fdmaxtest tablebench`
+//! the cost of a fork, an unshare and an exec with few and with many.
 
 #![no_std]
 #![no_main]
@@ -888,6 +889,55 @@ unsafe fn closebench() {
     closefrom(3);
 }
 
+/// `fdmaxtest tablebench`: fork, unshare(CLONE_FILES) and fork+exec with 20 and 10000 descriptors, of /dev/null and of sockets.
+unsafe fn tablebench() {
+    const ROUNDS: u64 = 100;
+    if setrlimit(20000, 524288) != 0 { puts(b"[tablebench] setrlimit failed\n"); return; }
+    for sockets in [false, true] {
+        for want in [20usize, 10000] {
+            closefrom(3);
+            let (r, w) = pipe();
+            let mut open = 5usize; // 0, 1, 2 and the pipe
+            while open < want {
+                if sockets { if sockpair().0 < 0 { break; } open += 2; } else { if open_null() < 0 { break; } open += 1; }
+            }
+            let (mut fork_ns, mut unshare_ns, mut exec_ns, mut bad) = (0u64, 0u64, 0u64, 0u64);
+            for _ in 0..ROUNDS {
+                let t = now_ns();
+                let pid = fork();
+                if pid == 0 { _exit(0); }
+                bad += (status_of(pid as isize) != 0) as u64;
+                fork_ns += now_ns() - t;
+
+                let pid = clone_files();
+                if pid == 0 {
+                    let t = now_ns();
+                    let ok = sc(nr::UNSHARE, CLONE_FILES, 0, 0) == 0;
+                    let d = (now_ns() - t).to_ne_bytes();
+                    _exit(if ok && wr(w, &d) == 8 { 0 } else { 1 });
+                }
+                let ok = status_of(pid) == 0;
+                bad += !ok as u64;
+                let mut d = [0u8; 8];
+                if ok && rd(r, &mut d) == 8 { unshare_ns += u64::from_ne_bytes(d); }
+
+                let t = now_ns();
+                let pid = fork();
+                if pid == 0 { exec_self(b"n\0", 0); _exit(1); }
+                bad += (status_of(pid as isize) != 0) as u64;
+                exec_ns += now_ns() - t;
+            }
+            puts(b"[tablebench] "); puts(if sockets { b"sockets" } else { b"null" });
+            puts(b" fds="); putn(open as u64);
+            puts(b" fork_exit_ns="); putn(fork_ns / ROUNDS);
+            puts(b" unshare_ns="); putn(unshare_ns / ROUNDS);
+            puts(b" fork_exec_exit_ns="); putn(exec_ns / ROUNDS);
+            puts(b" failed="); putn(bad); puts(b"\n");
+        }
+    }
+    closefrom(3);
+}
+
 // ── No memory for a table ───────────────────────────────────────────────────
 
 /// Fail the `n`-th following allocation of a descriptor table (0: none). Needs a boot with mm.failinj=1.
@@ -1214,6 +1264,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         let a = *argv.add(1);
         if *a == b'b' { bench(); return 0; }
         if *a == b'n' { return 0; }
+        if *a == b't' { tablebench(); return 0; }
         if *a == b'c' { closebench(); return 0; }
         if (*a == b'x' || *a == b'w') && argc > 2 {
             let s = *argv.add(2);
