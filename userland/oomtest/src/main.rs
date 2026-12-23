@@ -2011,13 +2011,19 @@ fn case_sigorder() -> u32 {
     if unsafe { sigaction(10, &sa, std::ptr::null_mut()) } != 0 { return fail("sigorder", format!("sigaction errno {}", errno())); }
     let fd = unsafe { open(c"/proc/sys/vm/kfail".as_ptr(), 2, 0) };
     if fd < 0 { return fail("sigorder", "no /proc/sys/vm/kfail (boot with kmem.failinj=1)".into()); }
-    if unsafe { write(fd, b"order 1".as_ptr(), 7) } != 7 { return fail("sigorder", format!("cannot arm, errno {}", errno())); }
-    let mut bad = 0;
-    for _ in 0..N { if unsafe { raise(10) } != 0 { bad += 1; } }
+    // The failures are armed for a process number. In a child: whatever becomes of it, they are disarmed here, before
+    // another process can get its number.
+    let (st, got, bad, _) = supervised(|| {
+        if unsafe { write(fd, b"order 1".as_ptr(), 7) } != 7 { return (0, -errno()); }
+        let mut bad = 0;
+        for _ in 0..N { if unsafe { raise(10) } != 0 { bad += 1; } }
+        unsafe { write(fd, b"0".as_ptr(), 1); }
+        (HITS.load(Ordering::Relaxed), bad)
+    });
     unsafe { write(fd, b"0".as_ptr(), 1); close(fd); }
-    let got = HITS.load(Ordering::Relaxed);
-    let m = format!("{got} of {N} signals delivered, {bad} not sent");
-    if got == N && bad == 0 { pass("sigorder", m) } else { fail("sigorder", m) }
+    if bad < 0 { return fail("sigorder", format!("cannot arm, errno {}", -bad)); }
+    let m = format!("{got} of {N} signals delivered, {bad} not sent, status {st:#x}");
+    if st == 0 && got == N && bad == 0 { pass("sigorder", m) } else { fail("sigorder", m) }
 }
 
 /// Named injection sites of /proc/sys/vm/failnth (boot knob mm.failinj=1; suite "oomfail"): each fallback of a failed

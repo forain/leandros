@@ -2384,8 +2384,9 @@ def main(argv, _claimed=False):
         cmdline = "i915.fake=2 i915.kms=1 i915.fake_lat_us=2000"
     if ("vdec" in suites or "v4l2comp" in suites or "regress" in suites) and "vdec.test" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "vdec.test=1") if x)
-    if "regress" in suites and "mm.failinj" not in (cmdline or ""):
-        cmdline = " ".join(x for x in (cmdline, "mm.failinj=1 kmem.failinj=1") if x)  # the files oomtest failsites and sigorder write; idle until then
+    if "regress" in suites:
+        # The files oomtest failsites and sigorder write; idle until then. Each on its own: another suite of the run may have set one.
+        cmdline = " ".join(x for x in [cmdline] + [f"{k}=1" for k in ("mm.failinj", "kmem.failinj") if k + "=" not in (cmdline or "")] if x)
     if "uvc" in suites and "uvc.fake" not in (cmdline or ""):
         cmdline = " ".join(x for x in (cmdline, "uvc.fake=1 modules.load=uvc") if x)
     if "i915infence" in suites and cmdline is None:

@@ -122,18 +122,19 @@ pub(crate) fn adopt(sid: Sid) -> usize {
     let snap = PORTS.lock().snapshot();
     // The commit below checks, under MIRRORS, that the server still is one;
     // from then on `release`/`collapse` own the mirror like any other.
-    crate::latestack::adopt(&snap, |e| iface::ns_sids(e.2).contains(&sid),
+    let mut missed = (0usize, 0u16);
+    let n = crate::latestack::adopt(&snap, |e| iface::ns_sids(e.2).contains(&sid),
         |ofd, pf| {
             let (port, fam, _) = *pf;
             let h = {
                 let mut stack = stack_for(sid);
                 let Some(s) = stack.as_mut() else { return false };
-                let Some(mut socket) = new_mirror_socket() else { return false };
+                let Some(mut socket) = new_mirror_socket() else { missed = (missed.0 + 1, port); return false };
                 if socket.bind(port).is_err() { return false; }
                 if fam.is_some() { socket.set_family(fam); }
                 socket.set_reuseport(sock_opts(ofd).reuseport);
                 socket.set_owner(ofd);
-                if !s.socket_set.try_reserve_slot() { return false; }
+                if !s.socket_set.try_reserve_slot() { missed = (missed.0 + 1, port); return false; }
                 s.socket_set.add(socket)
             };
             // Commit only into a server that is still a wildcard one and
@@ -148,7 +149,9 @@ pub(crate) fn adopt(sid: Sid) -> usize {
             }
             kept
         },
-        |_| true, |_| {})
+        |_| true, |_| {});
+    if missed.0 != 0 { iface::missed_sockets(sid, b"udp server", missed); }
+    n
 }
 
 /// The per-stack sockets of description `ofd` (`None` = not a wildcard

@@ -346,6 +346,18 @@ pub(crate) fn serial(parts: &[&[u8]]) {
     for p in parts { for &b in *p { unsafe { arch_serial_putc(b); } } }
 }
 
+/// Stack `sid` was built but had no memory for `missed.0` of the sockets that belong on every interface (the last one's port:
+/// `missed.1`): nobody is refused later, so the log is the only place that tells why the port does not answer there.
+pub(crate) fn missed_sockets(sid: Sid, what: &[u8], missed: (usize, u16)) {
+    fn dec(b: &mut [u8; 20], mut v: usize) -> &[u8] {
+        let mut i = b.len();
+        loop { i -= 1; b[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { return &b[i..]; } }
+    }
+    let (mut a, mut b, mut c) = ([0u8; 20], [0u8; 20], [0u8; 20]);
+    serial(&[b"[NET] stack ", dec(&mut a, sid as usize), b": no memory for ", dec(&mut b, missed.0), b" ", what,
+             b"(s) set up before it, last port ", dec(&mut c, missed.1 as usize), b": not reachable there\r\n"]);
+}
+
 /// The DHCP client was restarted because the link came up.
 pub(crate) fn note_dhcp_restart(netif: u8) {
     DHCP[netif as usize].lock().restarts += 1;

@@ -1325,7 +1325,12 @@ unsafe fn copy_segs(segs: *const (*const u8, usize), nsegs: usize, mut off: usiz
 }
 
 /// One command's worth of a request.
+#[derive(Clone, Copy)]
 struct Chunk { r: usize, off: usize, len: usize, slot: usize, gen: u32, tries: u32, t0: u64, limit: u64, aborted: bool, done: bool }
+
+/// Commands whose table is on the stack: a submit of no more needs no memory, and a longer one without memory for its
+/// table goes this many at a time. 512 bytes.
+const FEW_CHUNKS: usize = 8;
 
 const NO_SLOT: usize = usize::MAX;
 
@@ -1506,28 +1511,47 @@ impl Ctrl {
     /// commands of at most `max_xfer`, each queued as soon as a slot is free, all
     /// completions collected in any order. Commands aborted by a controller reset
     /// are resubmitted, a command that times out is aborted and then the controller
-    /// reset. Each request's `err` carries its first failure.
+    /// reset. Each request's `err` carries its first failure. Needs no memory.
     fn exec_reqs(&self, nsid: u32, ss: usize, reqs: &mut [Req], nowait: bool) {
         let _serial = if SERIAL.load(Ordering::Relaxed) { Some(self.serial.lock()) } else { None };
         let q = self.pick_queue();
-        let page = self.page;
-        let mut ch: Vec<Chunk> = Vec::with_capacity(reqs.len());
-        for (i, r) in reqs.iter().enumerate() {
+        let t_all = sched::monotonic_ns();
+        // (bytes per command, commands) of a request.
+        let split = |r: &Req| {
             let mx = if r.pages.is_null() { self.max_xfer } else { self.max_zc };
-            let n = if r.op == IO_FLUSH || r.len == 0 { 1 } else { r.len.div_ceil(mx) };
-            for k in 0..n {
+            (mx, if r.op == IO_FLUSH || r.len == 0 { 1 } else { r.len.div_ceil(mx) })
+        };
+        let idle = Chunk { r: 0, off: 0, len: 0, slot: NO_SLOT, gen: 0, tries: 0, t0: 0, limit: self.io_timeout_ns, aborted: false, done: false };
+        let total: usize = reqs.iter().map(|r| split(r).1).sum();
+        let (mut few, mut many) = ([idle; FEW_CHUNKS], Vec::new());
+        let ch: &mut [Chunk] = if total <= FEW_CHUNKS || many.try_reserve_exact(total).is_err() { &mut few } else { many.resize(total, idle); &mut many };
+        let (mut i, mut k) = (0usize, 0usize);
+        loop {
+            let mut n = 0usize;
+            while n < ch.len() && i < reqs.len() {
+                let r = &reqs[i];
+                let (mx, cnt) = split(r);
                 let off = k * mx;
-                let len = if r.op == IO_FLUSH { 0 } else { (r.len - off).min(mx) };
-                ch.push(Chunk { r: i, off, len, slot: NO_SLOT, gen: 0, tries: 0, t0: 0, limit: self.io_timeout_ns, aborted: false, done: false });
+                ch[n] = Chunk { r: i, off, len: if r.op == IO_FLUSH { 0 } else { (r.len - off).min(mx) }, ..idle };
+                n += 1;
+                k += 1;
+                if k == cnt { i += 1; k = 0; }
             }
+            if n == 0 { break; }
+            self.exec_chunks(q, nsid, ss, reqs, &mut ch[..n], nowait);
         }
+        self.max_ns.fetch_max(sched::monotonic_ns().saturating_sub(t_all), Ordering::Relaxed);
+    }
+
+    /// Run the commands `ch` of `reqs` until each has completed or failed.
+    fn exec_chunks(&self, q: &IoQ, nsid: u32, ss: usize, reqs: &mut [Req], ch: &mut [Chunk], nowait: bool) {
+        let page = self.page;
         let mut left = ch.len();
         let fail = |reqs: &mut [Req], c: &mut Chunk, e: CmdErr, left: &mut usize| {
             if reqs[c.r].err.is_none() { reqs[c.r].err = Some(e); }
             c.done = true;
             *left -= 1;
         };
-        let t_all = sched::monotonic_ns();
         while left > 0 {
             if self.core.dead.load(Ordering::Acquire) {
                 for c in ch.iter_mut().filter(|c| !c.done) { fail(reqs, c, CmdErr::Dead, &mut left); }
@@ -1672,7 +1696,6 @@ impl Ctrl {
                 self.wait_idle(q);
             }
         }
-        self.max_ns.fetch_max(sched::monotonic_ns().saturating_sub(t_all), Ordering::Relaxed);
     }
 }
 
