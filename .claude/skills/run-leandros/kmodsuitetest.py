@@ -112,12 +112,22 @@ def main():
         f.truncate(4 << 20)
         f.seek(512)
         f.write(MAGIC)
+    # A second disk with an f2fs volume, for a mount that is detached and still used.
+    nv2 = os.path.join(VAR, "kmodsuite-nvme2.img")
+    subprocess.run([sys.executable, os.path.join(REPO, "scripts", "mkfs-f2fs-home.py"), "create", nv2, "--size", "64M"],
+                   check=True, stdout=subprocess.DEVNULL)
+    label = "kmodsuite".encode("utf-16-le")  # not the label the system mounts by itself
+    with open(nv2, "r+b") as f:
+        for base in (0, 4096):
+            f.seek(base + 1024 + 124)
+            f.write(label + bytes(1024 - len(label)))
     # The farm points the driver at the images of the tree under test through env: boot the variant's own instead.
     env = dict(os.environ, LEANDROS_RUN_ID=f"{rid}-var",
                LEANDROS_DISK_IMAGE=os.path.join(VAR, f"leandros-limine-{arch}.img"),
                LEANDROS_ROOT_IMAGE=os.path.join(VAR, f"f2fs-data0-{arch}.img"),
                LEANDROS_VARS_FD=os.path.join(VAR, f"{arch}_vars.fd"),
-               LEANDROS_QEMU_EXTRA=f"-drive if=none,id=kmnv,format=raw,file={nv} -device nvme,drive=kmnv,serial=kmodsuite")
+               LEANDROS_QEMU_EXTRA=f"-drive if=none,id=kmnv,format=raw,file={nv} -device nvme,drive=kmnv,serial=kmodsuite"
+                                    f" -drive if=none,id=kmnw,format=raw,file={nv2} -device nvme,drive=kmnw,serial=kmodsuite2")
     drv = [sys.executable, os.path.join(VAR, ".claude/skills/run-leandros/driver.py")]
 
     def d(*a, timeout=300):
@@ -256,6 +266,16 @@ def main():
                 "for j in $(seq 1 100); do [ -e /dev/nvme0n1 ] && break; sleep 0.1; done; "
                 "dd if=/dev/nvme0n1 bs=512 skip=1 count=1 2>/dev/null | head -c %d | grep -q %s && ok=$((ok+1)); done; echo WD_OK=$ok; echo WD_END" % (len(MAGIC), MAGIC.decode()))
         check("nvme watchdog: 10 x (io, rmmod, 50 ms, load, io)", "WD_OK=10" in o, o.strip()[-200:])
+        # A mount detached with a file open still uses the disk: its driver stays until the last user is gone.
+        o = run("mkdir -p /mnt/kmnv; mount -t f2fs -o ro LABEL=kmodsuite /mnt/kmnv; echo DM_RC=$?; "
+                "sh -c 'exec 3</mnt/kmnv; exec sleep 300' & HP=$!; sleep 1; umount -l /mnt/kmnv; echo DU_RC=$?; "
+                "grep -c ' /mnt/kmnv ' /proc/mounts; kmodctl rmmod nvme; echo DB_RC=$?; grep '^nvme ' /proc/modules; kill $HP; wait $HP 2>/dev/null; "
+                "for j in $(seq 1 20); do sleep 0.5; kmodctl rmmod nvme >/dev/null 2>&1 && { echo DG_OK; break; }; done; kmodctl load nvme; echo DL_RC=$?; "
+                "for j in $(seq 1 100); do [ -e /dev/nvme0n1 ] && break; sleep 0.1; done; echo DET_END")
+        check("nvme rmmod refused while a detached mount of its disk is in use",
+              re.search(r"DM_RC=0", o) is not None and "DU_RC=0" in o and re.search(r"DB_RC=[1-9]", o) is not None
+              and re.search(r"^nvme .*Live", o, re.M) is not None, o.strip()[-300:])
+        check("nvme rmmod works once that mount is finished", "DG_OK" in o and "DL_RC=0" in o, o.strip()[-200:])
         # ---- hardware-less modules: load-only smoke
         if arch == "x86_64" and not NVIDIA_MOD:
             print("  skipped nvidia smoke: libnvrm.a not found (build ports/openrm or set NVRM_LIB_DIR); not a failure", flush=True)

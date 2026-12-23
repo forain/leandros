@@ -27,13 +27,18 @@ pub trait Detached: Send + Sync {
 /// By port. A tree, so that it grows in small nodes under the lock.
 static LIST: Mutex<BTreeMap<u32, Arc<dyn Detached>>> = Mutex::new(BTreeMap::new());
 static N: AtomicUsize = AtomicUsize::new(0);
-/// Devices whose mount left the registry (or its mount list) but whose server still syncs and holds the fence.
+/// What the unmount of a mount is known by while it is under way: the block device, or the port when there is none (a daemon's
+/// or a network server's files).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Who { Dev(usize), Port(u32) }
+impl Who { pub fn of(dev: Option<usize>, port: u32) -> Who { dev.map_or(Who::Port(port), Who::Dev) } }
+/// The mounts that left the registry (or their mount list) but whose server still syncs and holds the device's fence.
 /// Lock order: the filesystem's own mount list -> LIST -> FINALIZING.
 /// With the number of the entry, which only grows.
-static FINALIZING: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+static FINALIZING: Mutex<Vec<(Who, u64)>> = Mutex::new(Vec::new());
 /// The next number. Under the lock of `FINALIZING`.
 static NEXT: AtomicU64 = AtomicU64::new(0);
-fn push(l: &mut Vec<(usize, u64)>, dev: usize) { l.push((dev, NEXT.fetch_add(1, Ordering::Relaxed))); }
+fn push(l: &mut Vec<(Who, u64)>, who: Who) { l.push((who, NEXT.fetch_add(1, Ordering::Relaxed))); }
 
 /// Number of detached mounts (relaxed): the gate of every hook.
 pub fn count() -> usize { N.load(Ordering::Relaxed) }
@@ -52,29 +57,55 @@ pub fn register(e: Arc<dyn Detached>) {
 
 /// True when a detached mount or a finalizing teardown still holds block device `dev`.
 pub fn dev_busy(dev: usize) -> bool {
-    LIST.lock().values().any(|e| e.dev() == Some(dev)) || FINALIZING.lock().iter().any(|e| e.0 == dev)
+    LIST.lock().values().any(|e| e.dev() == Some(dev)) || FINALIZING.lock().iter().any(|e| e.0 == Who::Dev(dev))
 }
 /// The block device of the detached mount on `port`.
 pub fn dev_of(port: u32) -> Option<usize> { LIST.lock().get(&port).and_then(|e| e.dev()) }
-/// A mount is leaving its list and will be finalized by the caller (plain umount): the device stays fenced meanwhile.
-pub fn finalizing_begin(dev: Option<usize>) { if let Some(d) = dev { push(&mut FINALIZING.lock(), d); } }
+/// A mount is leaving its list and will be finalized by the caller (plain umount): the device stays fenced and sync(2) waits
+/// meanwhile.
+pub fn finalizing_begin(who: Who) { push(&mut FINALIZING.lock(), who); }
 /// Unmounts of block-device mounts under way (plain umount or reaper).
-pub fn finalizing() -> bool { !FINALIZING.lock().is_empty() }
-/// The youngest entry of `dev` goes: one teardown may be marked twice (by the umount that was killed and by the reaper), and
+pub fn finalizing() -> bool { FINALIZING.lock().iter().any(|e| matches!(e.0, Who::Dev(_))) }
+/// The youngest entry of `who` goes: one teardown may be marked twice (by the umount that was killed and by the reaper), and
 /// [`wait_begun`] must see the old mark until both are gone.
-pub fn finalizing_end(dev: Option<usize>) {
-    if let Some(d) = dev { let mut f = FINALIZING.lock(); if let Some(i) = f.iter().rposition(|x| x.0 == d) { f.remove(i); } }
-}
+pub fn finalizing_end(who: Who) { let mut f = FINALIZING.lock(); if let Some(i) = f.iter().rposition(|x| x.0 == who) { f.remove(i); } }
 /// [`finalizing_begin`] until it is dropped.
-pub struct Finalizing(Option<usize>);
-impl Finalizing { pub fn new(dev: Option<usize>) -> Finalizing { finalizing_begin(dev); Finalizing(dev) } }
-impl Drop for Finalizing { fn drop(&mut self) { finalizing_end(self.0); } }
+pub struct Finalizing(Option<Who>);
+impl Finalizing {
+    /// Of a block device; None marks nothing.
+    pub fn new(dev: Option<usize>) -> Finalizing { let w = dev.map(Who::Dev); if let Some(w) = w { finalizing_begin(w); } Finalizing(w) }
+    pub fn of(who: Who) -> Finalizing { finalizing_begin(who); Finalizing(Some(who)) }
+}
+impl Drop for Finalizing { fn drop(&mut self) { if let Some(w) = self.0 { finalizing_end(w); } } }
+
+/// How long [`wait_begun`] waits for the servers of mounts without a device while nothing moves.
+const QUIET_NS: u64 = 1_000_000_000;
 
 /// Wait for the unmounts under way now, not for those that begin later. sync(2) needs it: a mount that is being torn down is in
 /// no list any more and takes no sync, the teardown writes its data. `pause` sleeps for a moment; false: give up (a kill).
-pub fn wait_begun(pause: &mut dyn FnMut() -> bool) {
+/// A block device is waited for until it is through. The others depend on a server, which may be any user's process: for them the
+/// wait ends after a second (`now`, in ns) in which no unmount ended and no page was written, as that of sync(2) for a mounted one.
+/// `dirty`: the pages of the mount on a port that are still to be written.
+pub fn wait_begun(pause: &mut dyn FnMut() -> bool, now: &dyn Fn() -> u64, dirty: &dyn Fn(u32) -> usize) {
     let end = { let _g = FINALIZING.lock(); NEXT.load(Ordering::Relaxed) };
-    while FINALIZING.lock().iter().any(|e| e.1 < end) { if !pause() { return; } }
+    while FINALIZING.lock().iter().any(|e| e.1 < end && matches!(e.0, Who::Dev(_))) { if !pause() { return; } }
+    // What is left to do. The lock is not held in `dirty`; the entries are in the order of their numbers.
+    let left = || {
+        let (mut from, mut n) = (0, 0);
+        loop {
+            let next = FINALIZING.lock().iter().find_map(|e| match e.0 { Who::Port(p) if (from..end).contains(&e.1) => Some((p, e.1)), _ => None });
+            let Some((port, nr)) = next else { return n };
+            n += 1 + dirty(port);
+            from = nr + 1;
+        }
+    };
+    let (mut least, mut since) = (usize::MAX, now());
+    loop {
+        let (n, t) = (left(), now());
+        if n == 0 { return; }
+        if n < least { (least, since) = (n, t); }
+        if t.saturating_sub(since) > QUIET_NS || !pause() { return; }
+    }
 }
 
 /// The caller's thread finishes what it took out of a list, also when its process is killed meanwhile
@@ -102,14 +133,14 @@ fn reap_all() {
             let mut fin = FINALIZING.lock();
             g.retain(|_, e| {
                 if done.len() == BATCH || e.busy() { return true; }
-                if let Some(d) = e.dev() { push(&mut fin, d); }
+                push(&mut fin, Who::of(e.dev(), e.port()));
                 done.push(e.clone());
                 false
             });
             N.store(g.len(), Ordering::Relaxed);
         }
         let last = done.len() < BATCH;
-        for e in done.drain(..) { let dev = e.dev(); e.finalize(); finalizing_end(dev); }
+        for e in done.drain(..) { let who = Who::of(e.dev(), e.port()); e.finalize(); finalizing_end(who); }
         if last { return; }
     }
 }

@@ -215,6 +215,23 @@ impl ErrSeq {
     }
 }
 
+/// [`late_error`](crate::FileOps::late_error) for one open file, whose sample `of` hands to its argument under the lock of the
+/// table that has it (or does not, when the file is gone). The file system is asked without that lock. Of several at once one
+/// moves the sample and has the error, the others look again from there.
+pub fn late_once(fs: &dyn crate::Fs, ino: Ino, of: impl Fn(&mut dyn FnMut(&mut u32))) -> R<()> {
+    loop {
+        let mut seen = None;
+        of(&mut |s| seen = Some(*s));
+        let Some(old) = seen else { return Ok(()) };
+        let mut new = old;
+        let r = fs.late_error(ino, &mut new);
+        if new == old { return r; }
+        let mut mine = true;
+        of(&mut |s| if *s == old { *s = new } else { mine = false });
+        if mine { return r; }
+    }
+}
+
 /// Per-inode filemap state.
 pub struct Mapping { pub err: ErrSeq }
 

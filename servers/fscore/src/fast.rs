@@ -48,7 +48,7 @@ pub trait FastFs: Sync {
     fn flush_file(&self, _port: u32, _file_id: u64) -> isize { 0 }
     /// Reads through open-file slot `file_id` leave the access time alone (a file on a noatime mount).
     fn set_noatime(&self, _port: u32, _file_id: u64) {}
-    /// A private mapping of the DIRECT_IO file `file_id` follows: drop its cached pages (`FileSystem::map_direct`).
+    /// A mapping of the DIRECT_IO file `file_id` follows: drop its cached pages (`FileSystem::map_direct`).
     fn map_direct(&self, _port: u32, _file_id: u64) {}
     /// Close an open-file slot (callable where sleeping is not allowed).
     fn close(&self, _port: u32, _file_id: u64) {}

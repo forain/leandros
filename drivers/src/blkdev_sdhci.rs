@@ -250,6 +250,9 @@ pub fn family_paths(idx: usize) -> alloc::vec::Vec<&'static str> {
     if idx < device_count() && idx < PATHS.len() { alloc::vec![dev_path(idx)] } else { alloc::vec::Vec::new() }
 }
 
+/// As `family_paths`.
+pub fn family_ids(idx: usize) -> alloc::vec::Vec<usize> { if idx < device_count() { alloc::vec![idx] } else { alloc::vec::Vec::new() } }
+
 /// No per-disk write policy on the SD facade (see `set_rw_list`).
 pub fn rw_list_active() -> bool { false }
 

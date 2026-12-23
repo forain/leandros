@@ -381,11 +381,11 @@ impl FuseFs {
         self.finish_closing();
         (res, all)
     }
-    /// [`flush_inode`](Self::flush_inode) for fsync: pages that could not be written after a few rounds are EIO, never Ok.
-    pub(super) fn fsync_pages(&self, ino: Ino, fh: Fh) -> R<()> {
+    /// [`flush_inode`](Self::flush_inode) for fsync: pages that could not be written after a few rounds are EIO, never Ok. False: a
+    /// write has failed since the handle last looked; the caller's `late_error` tells which open file hears of it.
+    pub(super) fn fsync_pages(&self, ino: Ino, fh: Fh) -> R<bool> {
         let (r, all) = self.flush_inode_all(ino, Some(fh), true);
-        r?;
-        if all { Ok(()) } else { Err(EIO) }
+        if all { Ok(r.is_ok()) } else { Err(EIO) }
     }
     /// Every file ([`SuperOps::sync_fs`]). `kill`: EINTR as soon as the process is ending, however well the daemon answers:
     /// others wait for the end of a sync(2). Not at the unmount: what is not written then is lost.

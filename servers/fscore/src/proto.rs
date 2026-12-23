@@ -173,7 +173,7 @@ pub const POLLHUP: u32 = 0x0010;
 /// Requests that only do I/O on an open file (or close it). A mount that only its owner may use answers them for whoever
 /// holds the descriptor, as Linux FUSE without `allow_other` does: the check is made at the open.
 pub fn open_file_io(tag: u64) -> bool {
-    matches!(tag, VFS_READ | VFS_WRITE | VFS_PREAD | VFS_PWRITE | VFS_LSEEK | VFS_GETDENTS64 | VFS_FSYNC | VFS_FALLOCATE | VFS_POLL | VFS_CLOSE)
+    matches!(tag, VFS_READ | VFS_WRITE | VFS_PREAD | VFS_PWRITE | VFS_LSEEK | VFS_GETDENTS64 | VFS_FSYNC | VFS_FALLOCATE | VFS_POLL | VFS_SETDIRECT | VFS_CLOSE)
 }
 
 /// fcntl(F_SETFL) changed O_DIRECT on an open file: `VFS_SETDIRECT(file_id, on)` -> 0 or -errno.
@@ -182,6 +182,12 @@ pub const VFS_SETDIRECT:       u64 = 0x7C;
 /// `VFS_COPY_RANGE(file_in, off_in, file_out, off_out, len)` -> bytes copied or -errno (EOPNOTSUPP: use the read/write loop).
 /// Sent only to filesystems that copy on their own (FUSE).
 pub const VFS_COPY_RANGE:      u64 = 0x7D;
+
+/// `VFS_TRUNCATE(path_ptr, len, limit)`: truncate(2) without opening the file, for a mount whose files come from a server (the
+/// server sees the change of the size alone). `limit`: RLIMIT_FSIZE of the caller, u64::MAX for none; past it EFBIG, and the
+/// caller sends the signal. The answer has the inode in word 1 and the port in word 2. Any other file: `NOT_BY_PATH`, open it.
+pub const VFS_TRUNCATE:        u64 = 0x7E;
+pub const NOT_BY_PATH: i32 = -4101;
 
 /// A strict-links filesystem answers this for a symlink raced during resolution.
 pub const VFS_ELINKRACE: i32 = -4100;

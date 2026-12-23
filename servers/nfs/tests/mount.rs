@@ -230,6 +230,29 @@ fn permissions_are_the_servers() {
     fs.shutdown();
 }
 
+/// truncate(2) by path asks the server whether the caller may write: that it takes a new size from the owner is not enough.
+#[test]
+fn truncate_needs_the_right_to_write() {
+    let s = Server::new();
+    let (ro, rw) = (s.put(ROOT_INO, b"ro", ft::REG, 0o444, b"read only"), s.put(ROOT_INO, b"rw", ft::REG, 0o644, b"read write"));
+    for i in [ro, rw] { s.lock().files.get_mut(&i).unwrap().uid = 1000; }
+    let m = mount(&s, "");
+    let cut = |path: &str, size: u64| {
+        let p: &[u8] = path.as_bytes();
+        let mut msg = ipc::Message::empty();
+        msg.tag = proto::VFS_TRUNCATE;
+        for (i, x) in [&p as *const &[u8] as u64, size, u64::MAX].into_iter().enumerate() { msg.data[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes()); }
+        i64::from_le_bytes(m.sv.handle(kenv::host(), &msg, 1).data[..8].try_into().unwrap())
+    };
+    as_user(1000, |_| assert_eq!((cut("/ro", 0), cut("/rw", 4)), (-13, 0)));
+    as_user(1001, |_| assert_eq!((cut("/ro", 0), cut("/rw", 0)), (-13, -13)));
+    assert_eq!((sys_cat(&m, "/ro").unwrap(), sys_cat(&m, "/rw").unwrap()), (b"read only".to_vec(), b"read".to_vec()));
+    assert_eq!(cut("/ro", 4), 0);
+    assert_eq!(sys_cat(&m, "/ro").unwrap(), b"read");
+    m.shutdown();
+    assert_eq!(s.live_opens(), 0);
+}
+
 /// Whole paths, with the generic layer's name and attribute caches filled by root before anybody else comes.
 #[test]
 fn paths_through_the_generic_layer() {
@@ -501,6 +524,37 @@ fn many_names() {
     }
     assert_eq!(seen, n + 2);
     assert!(m.lookup(m.root(), b"n000000", &root()).is_ok());
+}
+
+/// Below an overlay more nodes are kept, and drop_caches forgets none, but there is an end to it. The root of the layer always stays.
+#[test]
+fn many_names_below_an_overlay() {
+    const PORT: u32 = 0x7f00_0001;
+    let s = Server::new();
+    let n = 5 * kenv::MAX_NODES;
+    s.put(ROOT_INO, b"layer", ft::DIR, 0o755, b"");
+    for i in 0..n { s.put(ROOT_INO, format!("n{i:06}").as_bytes(), if i % 2 == 0 { ft::DIR } else { ft::REG }, 0o755, b""); }
+    let m = mount(&s, "");
+    let layer = m.lookup(m.root(), b"layer", &root()).unwrap().ino;
+    fscore::serve::register(PORT, m.sv.clone());
+    fscore::stack::pin_port(PORT, layer);
+    let (mut at, mut most) = (0, 0);
+    loop {
+        let mut l = Names { v: Vec::new(), last: at, room: 200 };
+        m.readdir(m.root(), at, true, &mut l).unwrap();
+        if l.v.is_empty() { break; }
+        at = l.last;
+        most = most.max(m.node_count());
+    }
+    assert!(most > kenv::MAX_NODES + 512 && most <= 2 * kenv::MAX_NODES + 512, "{most}");
+    m.getattr(layer).unwrap();
+    let had = m.node_count();
+    m.drop_caches(3);
+    assert_eq!(m.node_count(), had);
+    fscore::stack::unpin_port(PORT, layer);
+    m.drop_caches(3);
+    assert!(m.node_count() < had);
+    fscore::serve::unregister(PORT);
 }
 
 /// Two clients append in turn: nothing is overwritten.

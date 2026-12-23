@@ -210,6 +210,11 @@ pub fn busy_reason(id: KmodId) -> Option<&'static str> {
                 let r = vfs_server::block_family_busy(&paths);
                 super::log(&alloc::format!("[kmod] busy check blk handle {} paths {:?} -> {:?}\n", h, paths, r));
                 if let Some(why) = r { return Some(why); }
+                // A mount that left the mount table still writes: a detached one until its last file goes, any other until its
+                // unmount is through.
+                if drivers::blkdev::family_ids(h as usize).into_iter().any(|d| f2fs_server::dev_mounted(d) || crate::fstype::dev_mounted(d)) {
+                    return Some("detached mount");
+                }
             }
             RegKind::SND => { if super::exports::snd_busy() { return Some("sound open"); } }
             RegKind::DRM | RegKind::KMS => return Some("display in use"),

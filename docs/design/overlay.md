@@ -30,6 +30,9 @@ generic layer adapter (section "Write side" at the end).
 * Lookup (design sec. 4): layers top to bottom; chr 0:0 whiteout stops (ENOENT if first), a non-directory ends the
   merge, a lower non-directory under a directory is hidden, `trusted.overlay.opaque="y"` (`user.` with
   `userxattr`) cuts the stack. Symlinks, devices, FIFOs are served from the top copy.
+* A layer that answers ESTALE for a file has forgotten it (the full table of a FUSE or NFS mount): the overlay looks the file and the
+  directories above it up again by name, takes the new numbers if it is the same object (layers and generation), and asks once more
+  (`OvlFs::again`). Host tests: `servers/overlay/tests/forgotten.rs`.
 * `st_dev` is the overlay's anonymous device; `st_ino` = the top copy's real ino, tagged `ino | (layer+1) << 56`
   when the layers are not on one fs (`Arc::ptr_eq` of the layer fs objects) so (dev, ino) stays unique; the
   readdir `d_ino` is computed the same way, so `d_ino == st_ino`.

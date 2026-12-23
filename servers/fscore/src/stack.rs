@@ -80,14 +80,20 @@ impl Layer {
     }
 }
 
-static PINS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+/// (port, directory of a layer on it) -> how many stacking mounts have it.
+static PINS: Mutex<BTreeMap<(u32, u64), u32>> = Mutex::new(BTreeMap::new());
 
-/// Count one stacking mount on top of the mount served on `port`.
-pub fn pin_port(port: u32) { if port != 0 { *PINS.lock().entry(port).or_insert(0) += 1; } }
-pub fn unpin_port(port: u32) {
+/// Count one stacking mount with a layer rooted at `root` of the mount served on `port`.
+pub fn pin_port(port: u32, root: Ino) { if port != 0 { *PINS.lock().entry((port, root.0)).or_insert(0) += 1; } }
+pub fn unpin_port(port: u32, root: Ino) {
     if port == 0 { return; }
     let mut g = PINS.lock();
-    if let Some(n) = g.get_mut(&port) { *n -= 1; if *n == 0 { g.remove(&port); } }
+    if let Some(n) = g.get_mut(&(port, root.0)) { *n -= 1; if *n == 0 { g.remove(&(port, root.0)); } }
 }
 /// A stacking mount uses the mount on `port` (umount of it is EBUSY).
-pub fn pinned(port: u32) -> bool { port != 0 && PINS.lock().contains_key(&port) }
+pub fn pinned(port: u32) -> bool { layer_root(port, 0).is_some() }
+/// The first directory from number `from` on that a layer on `port` is rooted at.
+pub fn layer_root(port: u32, from: u64) -> Option<u64> {
+    if port == 0 { return None; }
+    PINS.lock().range((port, from)..=(port, u64::MAX)).next().map(|(k, _)| k.1)
+}

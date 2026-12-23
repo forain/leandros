@@ -304,6 +304,12 @@ pub fn family_paths(idx: usize) -> alloc::vec::Vec<&'static str> {
     t.live().filter(|e| e.id as usize == idx || e.parent.map(|p| p as usize) == Some(idx)).map(|e| e.path).collect()
 }
 
+/// Index of disk `idx` and of its live partitions.
+pub fn family_ids(idx: usize) -> alloc::vec::Vec<usize> {
+    let t = REG.lock();
+    t.live().filter(|e| e.id as usize == idx || e.parent.map(|p| p as usize) == Some(idx)).map(|e| e.id as usize).collect()
+}
+
 /// `/dev/<name>` for good. None: no memory. Callers hold `REGISTER`, not `REG`.
 fn intern_path(name: &[u8]) -> Option<&'static str> {
     intern("/dev/", core::str::from_utf8(name).unwrap_or("?"))

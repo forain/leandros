@@ -4032,15 +4032,15 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     let acc_rdwr = file.mounted().is_some() && acc == O_RDWR;
     // A REMOTE file system (FUSE): a DIRECT_IO file cannot be shared-mapped (Linux: ENODEV, unless the daemon negotiated
     // FUSE_DIRECT_IO_ALLOW_MMAP, which sets DIO_MMAP). A private map of one is demand-paged like any other, never read here:
-    // mmap(2) must not wait for the daemon's READ. Its pages come fresh: what the cache still held goes first.
+    // mmap(2) must not wait for the daemon's READ. The pages of either come fresh: what the cache still held is written and goes first.
     let mut remote_port = None;
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
         if fscore::fast::remote(port) {
             remote_port = Some(port);
             let of = fscore::fast::open_flags(port, file_id as u64);
             if of & fscore::OpenFlags::DIRECT_IO != 0 {
-                if flags & MAP_SHARED == 0 { fscore::fast::map_direct(port, file_id as u64); }
-                else if of & fscore::OpenFlags::DIO_MMAP == 0 { return -19; } // ENODEV
+                if flags & MAP_SHARED != 0 && of & fscore::OpenFlags::DIO_MMAP == 0 { return -19; } // ENODEV
+                fscore::fast::map_direct(port, file_id as u64);
             }
         }
     }
@@ -5816,7 +5816,7 @@ fn sys_fsync(fd: usize, kind: u64) -> isize {
         // An overlay holds no data of its own: syncfs goes to the mounts of its layers (Linux `ovl_sync_fs`).
         if kind == vfs::FSYNC_KIND_SYNCFS && r == 0 {
             if let Some((port, _)) = file.mounted() {
-                let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.port == port && !m.volatile_).map_or(Vec::new(), |m| m.layers.clone());
+                let mut ports: Vec<u32> = OVL_MOUNTS.lock().iter().find(|m| m.port == port && !m.volatile_).map_or(Vec::new(), |m| m.layers.iter().map(|l| l.0).collect());
                 ports.sort_unstable();
                 ports.dedup();
                 for p in ports { let e = vfs::sync_port(p) as isize; if e < 0 && r == 0 { r = e; } }
@@ -5841,7 +5841,8 @@ fn sys_sync() -> isize {
     sync_all();
     // What is being unmounted took no sync: its data is on the disk when the unmount is through. Not in `sync_all`: a reboot
     // waits for these itself, with a limit.
-    fscore::detach::wait_begun(&mut || !sched::signal::fatal_signal_pending() && { sched::kthread::msleep(2); true });
+    let dirty = |port| fscore::fast::key_range_of_port(port).map_or(0, |(lo, hi)| mm::pagecache::dirty_in(lo, hi));
+    fscore::detach::wait_begun(&mut || !sched::signal::fatal_signal_pending() && { sched::kthread::msleep(2); true }, &sched::monotonic_ns, &dirty);
     0
 }
 
@@ -13074,8 +13075,8 @@ struct OvlMnt {
     /// Mount point (backing path; a hidden superblock root for a mount made in a mount namespace).
     mp: &'static str,
     port: u32,
-    /// Ports of the layer mounts it pins.
-    layers: Vec<u32>,
+    /// The layers, whose mounts it pins: port and root directory.
+    layers: Vec<(u32, fscore::Ino)>,
     /// Mount id of the credential registered for the layer accesses (`vfs::ovl::register`).
     mid: u32,
     /// Hidden superblocks (a namespace's tmpfs) its layers live on, one reference each.
@@ -13091,7 +13092,7 @@ impl OvlMnt {
     /// The overlay is gone: give back what it held. Not under the `OVL_MOUNTS` lock.
     fn release(self) {
         vfs::mnt::moves::upper_drop(self.port);
-        for p in self.layers { fscore::stack::unpin_port(p); }
+        for (p, root) in self.layers { fscore::stack::unpin_port(p, root); }
         vfs::ovl::unregister(self.mid);
         for sb in self.sbs { vfs::mnt::sb_put(sb); }
     }
@@ -13112,6 +13113,23 @@ fn ovl_normalize(p: &[u8]) -> Vec<u8> {
     if o.is_empty() { o.push(b'/'); }
     o
 }
+
+/// The layer mounts of an overlay that is being made, pinned (`fscore::stack::pin_port`) until it is refused or `keep` is called.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
+struct OvlPins(Vec<(u32, fscore::Ino)>, #[allow(dead_code)] sched::ksync::MustFinish);
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
+impl OvlPins {
+    /// A killed mount(2) runs on to its end: what it pinned is given back.
+    fn new(layers: Vec<(u32, fscore::Ino)>) -> OvlPins {
+        let finish = sched::ksync::MustFinish::new();
+        for (p, root) in &layers { fscore::stack::pin_port(*p, *root); }
+        OvlPins(layers, finish)
+    }
+    /// For [`OvlMnt::layers`], which gives them back.
+    fn keep(mut self) -> Vec<(u32, fscore::Ino)> { core::mem::take(&mut self.0) }
+}
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
+impl Drop for OvlPins { fn drop(&mut self) { for (p, root) in &self.0 { fscore::stack::unpin_port(*p, *root); } } }
 
 /// How many overlays the mount served on `port` is made of: 0 when it is none. As on Linux a FUSE mount counts as 0, whatever
 /// its daemon reads from: the daemon's calls run in its own threads.
@@ -13400,7 +13418,10 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
         layers.push(ll);
     }
     let has_upper = o.upper.is_some();
-    let ports: Vec<u32> = layers.iter().map(|l| l.port).collect();
+    // From here on no layer is unmounted, nor does its file system forget the numbers of files that the overlay keeps (drop_caches).
+    let pins = OvlPins::new(layers.iter().chain(&work).map(|l| (l.port, l.root)).collect());
+    // One may have done so since its directory was looked up.
+    for l in layers.iter().chain(&work) { if let Err(e) = l.reading(|fs| fs.getattr(l.root)) { return fail(e.neg() as isize); } }
     // trusted.* belongs to CAP_SYS_ADMIN in the initial user namespace.
     let userxattr = o.userxattr || (has_upper && !cred.host_sysadmin());
     if o.metacopy && userxattr { return fail(-22); }
@@ -13465,8 +13486,7 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
                     mm::pagecache::invalidate_range(key, off / 4096, off.saturating_add(len).saturating_sub(1) / 4096);
                 }
             }));
-            for p in &ports { fscore::stack::pin_port(*p); }
-            let m = OvlMnt { mp, port, layers: ports, mid, sbs: sbs.take(), volatile_, depth, left: false };
+            let m = OvlMnt { mp, port, layers: pins.keep(), mid, sbs: sbs.take(), volatile_, depth, left: false };
             OVL_MOUNTS.lock().push(m);
             // (In a mount namespace the flags are those of the mount node.)
             if !hidden { new_mount_extras(port, flags); }
@@ -13572,7 +13592,7 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
 
 /// `rp` is a pinned layer port of the overlay mount served on `ovl_port`.
 fn ovl_layer_port_ok(ovl_port: u32, rp: u32) -> bool {
-    OVL_MOUNTS.lock().iter().any(|m| m.port == ovl_port && m.layers.contains(&rp))
+    OVL_MOUNTS.lock().iter().any(|m| m.port == ovl_port && m.layers.iter().any(|l| l.0 == rp))
 }
 
 /// Take down the overlay on the hidden superblock root `root`, which nothing leads to any more.
@@ -13665,7 +13685,7 @@ fn new_mount_extras(port: u32, flags: usize) {
 }
 
 /// mount(2) of a type a loadable module registered (`kapi_fs_register`): resolve the device when the
-/// type wants one (or `source` names `/dev/...`), build the superblock through the type's `get_tree`
+/// type wants one (for any other `source` is only a name), build the superblock through the type's `get_tree`
 /// (under the module gate) and serve it through the generic Serve mount.
 pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
@@ -13725,7 +13745,7 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
     fn any_dev(_: usize) -> bool { true }
     let fl = fst.flags();
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    let (dev, read_only, mount_point, _claim) = if fl.has(fscore::FsTypeFlags::REQUIRES_DEV) || c.source.starts_with("/dev/") {
+    let (dev, read_only, mount_point, _claim) = if fl.has(fscore::FsTypeFlags::REQUIRES_DEV) {
         match blk_mount_args(c, any_dev) { Ok((d, ro, mp, c)) => (Some(d), ro, mp, Some(c)), Err(e) => return e }
     } else {
         (None, c.flags & 1 != 0, mount_point_static(c.target_str), None)
@@ -13742,6 +13762,14 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
         match opt.split_once('=') {
             Some((k, v)) => ctx.params.push((alloc::string::String::from(k), Some(alloc::string::String::from(v)))),
             None => ctx.params.push((alloc::string::String::from(opt), None)),
+        }
+    }
+    // The owner of a FUSE mount, as in sys_mount_fuse.
+    if c.fstype.split('.').next() == Some("fuse") {
+        for (k, v) in ctx.params.iter_mut() {
+            let kind = match k.as_str() { "user_id" => 0, "group_id" => 1, _ => continue };
+            let Some(id) = v.as_deref().and_then(|v| v.parse().ok()).and_then(|id| sched::ns::to_k(kind, c.ex.userns, id)) else { return -22 };
+            *v = Some(alloc::format!("{}", id));
         }
     }
     let fl = vfs::MountFlags { rdonly: read_only, ..vfs::MountFlags::from_ms(c.flags) };
@@ -14601,7 +14629,11 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
 #[cfg(feature = "drv-fuse-fs")]
 fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, dev: Option<usize>) -> isize {
     let data = if data_m.is_null() { Vec::new() } else { match data_m.short() { Ok(v) => v, Err(e) => return e } };
-    let opts = match core::str::from_utf8(&data).ok().and_then(fuse_server::parse_opts) { Some(o) => o, None => return -22 };
+    let mut opts = match core::str::from_utf8(&data).ok().and_then(fuse_server::parse_opts) { Some(o) => o, None => return -22 };
+    // The ids are those of the user namespace that makes the mount; EINVAL for one it does not have.
+    let ids = (sched::ns::to_k(0, ex.userns, opts.user_id), sched::ns::to_k(1, ex.userns, opts.group_id));
+    let (Some(uid), Some(gid)) = ids else { return -22 };
+    (opts.user_id, opts.group_id) = (uid, gid);
     let pid = current_pid();
     let open_id = match ex.pin.or_else(|| vfs::vfs_get_node_kind(pid, opts.fd as usize)) {
         Some(vfs::VnodeKind::DynamicDevice { port, dev_id, open_id }) if fuse_server::is_fuse_device(port, dev_id) => open_id,
@@ -14742,8 +14774,8 @@ impl fscore::detach::Detached for FuseDetached {
     fn busy(&self) -> bool { self.0.used() || mmap_files_on_port(self.0.port) }
     fn finalize(self: alloc::sync::Arc<Self>) {
         // What is written may wait for the daemon: not in the task that reaps for everybody.
-        let g = self.0;
-        if !crate::fstype::spawn_unmount(alloc::boxed::Box::new(move || g.finish())) { g.finish(); }
+        let (g, mark) = (self.0, self.0.mark());
+        if !crate::fstype::spawn_unmount(alloc::boxed::Box::new(move || { g.finish(); drop(mark); })) { g.finish(); }
     }
 }
 
@@ -23999,6 +24031,23 @@ fn sys_truncate(path_ptr: usize, length: usize) -> isize {
     let pid = current_pid();
     let own = proc_own_file_fd(path.ns_bytes());
     let path = if own.is_some() { match follow_magic_final_open(path) { Ok(p) => p, Err(e) => return e } } else { path };
+    // A file of a daemon or a network server is not opened for it: the server is asked for the new size alone.
+    if own.is_none() && (length as isize) >= 0 {
+        let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
+        let limit = if lim == sched::task::RLIM_INFINITY { u64::MAX } else { lim };
+        let rep = vfs::handle(&make_vfs_msg(vfs::VFS_TRUNCATE, &[path.ptr() as u64, length as u64, limit]), pid);
+        let r = vfs_reply_val(&rep);
+        if r != vfs::NOT_BY_PATH as isize {
+            if r == -27 && length as u64 > limit { let _ = sched::fsize_check(pid, limit, u64::MAX, 0); }
+            let word = |n: usize| u64::from_le_bytes(rep.data[n * 8..n * 8 + 8].try_into().unwrap());
+            // The mappings lose the pages past the new end, as in ftruncate_on.
+            if let Some(cap) = (r == 0).then(|| fscore::fast::sb_of(word(2) as u32)).flatten().and_then(|sb| mmap_cap_get(sb, word(1))) {
+                mmap_zap(cap, (length as u64).saturating_add(4095) & !4095);
+                mmap_file_ref(cap, false);
+            }
+            return r;
+        }
+    }
     // truncate(2) of a FIFO is EINVAL (Linux); opening it O_RDWR would register both ends on it.
     {
         let mut st = [0u8; STAT_SIZE];

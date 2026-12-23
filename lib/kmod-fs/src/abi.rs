@@ -695,6 +695,9 @@ pub mod sys_fsk {
         pub fn kapi_serve_iview_peek(sb: usize, ino: u64, attr: *mut Attr) -> i32;
         /// The mount's superblock id (page cache key space): >= 0, or -19.
         pub fn kapi_serve_sbid(sb: usize) -> i64;
+        /// The first directory from number `from` on that a layer of a stacking mount (overlay) on this one is rooted at; 0: none.
+        /// Below a stacking mount drop_caches forgets no inode number, and those of the layer roots are never forgotten.
+        pub fn kapi_serve_layer_root(sb: usize, from: u64) -> u64;
         /// Only callers with exactly these effective ids reach the mount.
         pub fn kapi_serve_set_owner(sb: usize, uid: u32, gid: u32) -> i32;
         /// Drop the page-cache pages `[off, off+len)` of inode `ino` of the mount `sb` (an overlay's own cache).
