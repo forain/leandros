@@ -450,13 +450,15 @@ struct PosixTimer {
     clock_of:    u32,
     /// When `clock_of` started, if it is not the owner: its pid may be given to another.
     clock_start: u64,
+    /// Its room in the signal queue (`sched::sigq_timer_new`).
+    room:        u16,
 }
 
 impl PosixTimer {
     const fn new() -> Self {
         Self { in_use: false, signo: 0, interval: 0, deadline: 0, overrun: 0, overrun_last: 0, owner_pid: 0,
                sigev_value: 0, target_tid: 0, clock: CK_MONO, realtime: false, abs_rt: false,
-               clock_of: 0, clock_start: 0 }
+               clock_of: 0, clock_start: 0, room: 0 }
     }
 
     /// The thread group that must run for this timer's clock to advance (0 for real time).
@@ -493,10 +495,11 @@ impl PosixTimer {
         self.clock_of = 0;
     }
 
-    /// Clear slot `idx` of process `pid`, with all that is kept elsewhere about the timer.
+    /// Clear slot `idx` of process `pid`, with the room and the queued signal the timer had and all else that is kept about it.
     fn delete(&mut self, pid: u32, idx: usize) {
         self.set_deadline(0);
         if self.on_others_clock() { OTHERS.lock().retain(|o| o.owner != pid || o.idx != idx); }
+        if self.room != 0 { sched::sigq_timer_gone(pid, self.target_tid, self.signo, idx as i32 + 1, self.room); }
         *self = PosixTimer::new();
     }
 }
@@ -974,8 +977,9 @@ fn handle_timer_create(pid: u32, signo: u32, timerid_ptr: usize, sigev_value: u6
     };
     let slot = match tbl.alloc() { Some(s) => s, None => return err_reply(-11) };
     if clock_start != 0 && OTHERS.lock().try_reserve(1).is_err() { return err_reply(-11); }
+    let Some(room) = sched::sigq_timer_new() else { return err_reply(-11) }; // RLIMIT_SIGPENDING
     tbl.timers[slot] = PosixTimer { in_use: true, signo, owner_pid: pid, sigev_value, target_tid,
-                                    clock, realtime, clock_of, clock_start, ..PosixTimer::new() };
+                                    clock, realtime, clock_of, clock_start, room, ..PosixTimer::new() };
     if clock_start != 0 {
         if let Some(i) = tbls[..timer_hwm()].iter().position(|t| t.in_use && t.pid == pid) {
             OTHERS.lock().push(Other { of: clock_of, owner: pid, tbl: i, idx: slot });

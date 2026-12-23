@@ -1028,6 +1028,33 @@ pub unsafe extern "C" fn arch_free_user_page_tables(pml4_phys: usize) -> usize {
     freed
 }
 
+/// Count the page-table pages below the user root, from address `from` on, looking into about `max` directories in one call. `*next`:
+/// where to go on, `usize::MAX` after the last one.
+#[no_mangle]
+pub unsafe extern "C" fn arch_count_user_tables(pml4_phys: usize, from: usize, max: usize, next: *mut usize) -> usize {
+    const ADDR: u64 = 0x0000_FFFF_FFFF_F000;
+    let is_table = |e: u64| e & PageTableFlags::PRESENT.bits() != 0 && e & PageTableFlags::HUGE.bits() == 0;
+    let (mut n, mut seen) = (0usize, 0usize);
+    let t0 = mm::phys_to_virt(pml4_phys) as *const u64;
+    for i in (from >> 39)..256 {
+        let e0 = t0.add(i).read();
+        if !is_table(e0) { continue; }
+        let t1 = mm::phys_to_virt((e0 & ADDR) as usize) as *const u64;
+        let j0 = if i == from >> 39 { (from >> 30) & 511 } else { 0 };
+        if j0 == 0 { n += 1; }
+        for j in j0..512 {
+            let e1 = t1.add(j).read();
+            if !is_table(e1) { continue; }
+            if seen == max { *next = i << 39 | j << 30; return n - (j == 0) as usize; }
+            seen += 1;
+            let t2 = mm::phys_to_virt((e1 & ADDR) as usize) as *const u64;
+            n += 1 + (0..512).filter(|&k| is_table(t2.add(k).read())).count();
+        }
+    }
+    *next = usize::MAX;
+    n
+}
+
 // ── arch_prune_user_tables ───────────────────────────────────────────────────
 
 /// True if the 512-entry table at HHDM pointer `t` holds no entry at all.

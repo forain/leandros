@@ -18,6 +18,8 @@
 //!                it; the kernel heap hits OOM in a sleepable context (mm slab slow path, sched::oom::on_kalloc_oom):
 //!                the hog must be OOM-killed (or the growth refused cleanly), the kernel must stay alive and
 //!                free memory must come back to the baseline
+//!   sparse_tables -- the kernel's tables for large, hardly touched mappings show in VmPTE, and under memory shortage their owner
+//!                is the OOM victim, not a bystander with more resident memory
 //!   kslow     -- opt-in (runtests `oomkslow`, boot kmem.failinj=1): the kernel allocator's slow path fires: a small
 //!                allocation the buddy cannot serve waits, gets the hog OOM-killed and succeeds; a large one, one made
 //!                under a spin lock, and one with the slow path switched off return null without a kill
@@ -2451,6 +2453,77 @@ fn kmem_pcache_cap() -> Option<u64> {
     t.lines().find_map(|l| l.trim().strip_prefix("cap_pages")?.split_whitespace().next()?.parse().ok())
 }
 
+/// Kernel tables of large mappings belong to the process that made them.
+fn case_sparse_tables() -> u32 {
+    const SPAN: usize = 8 << 30;
+    fn vmpte_kib() -> i64 {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        s.lines().find_map(|l| l.strip_prefix("VmPTE:")?.split_whitespace().next()?.parse().ok()).unwrap_or(-1)
+    }
+    // One page at the end of a mapping of its own: PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS|NORESERVE.
+    fn one() -> bool {
+        unsafe {
+            let p = mmap(std::ptr::null_mut(), SPAN, 3, 0x4022, -1, 0);
+            if p as isize == -1 { return false; }
+            *p.add(SPAN - 1) = 1;
+        }
+        true
+    }
+    let mut f = 0;
+    let (st, grown, er, _) = supervised(|| {
+        let a = vmpte_kib();
+        for _ in 0..16 { if !one() { return (0, errno()); } }
+        let b = vmpte_kib();
+        if a < 0 { (0, -1) } else { ((b - a).max(0) as usize, 0) }
+    });
+    // Sixteen pages in sixteen mappings: at least a page table and a directory each.
+    let m = format!("status={st:#x} errno={er} VmPTE grew by {grown} KiB");
+    f += if st == 0 && er == 0 && grown >= 16 * 8 { pass("sparse_tables_vmpte", m) } else { fail("sparse_tables_vmpte", m) };
+
+    let mut pf = [0i32; 2];
+    unsafe { pipe(pf.as_mut_ptr()); }
+    let k = kmem();
+    let kills0 = k.ctr.get("oom_kills").copied().unwrap_or(0);
+    // Resident far more than each owner of the tables, but far less than the tables take.
+    let by = unsafe { fork() };
+    if by == 0 {
+        unsafe { close(pf[1]); }
+        let mut v = vec![0u8; 96 << 20];
+        for i in (0..v.len()).step_by(4096) { v[i] = 1; }
+        let mut b = 0u8;
+        while unsafe { read(pf[0], &mut b, 1) } > 0 {}
+        std::hint::black_box(&v);
+        unsafe { _exit(0); }
+    }
+    let owners = (k.total as usize * 4 / 1024).div_ceil(1024) + 1;
+    let kids: Vec<i32> = (0..owners).map(|_| {
+        let p = unsafe { fork() };
+        if p == 0 {
+            unsafe { close(pf[1]); }
+            while one() {}
+            // The address space is used up: keep what there is until the others made memory short, or the end.
+            let mut b = 0u8;
+            while unsafe { read(pf[0], &mut b, 1) } > 0 {}
+            unsafe { _exit(0); }
+        }
+        p
+    }).collect();
+    let t0 = Instant::now();
+    let kills = || kmem().ctr.get("oom_kills").copied().unwrap_or(0) - kills0;
+    while kills() == 0 && t0.elapsed() < Duration::from_secs(60) { thread::sleep(Duration::from_millis(50)); }
+    let n = kills();
+    let mut st = 0;
+    let alive = unsafe { waitpid(by, &mut st, 1) } == 0; // WNOHANG
+    for &p in &kids { unsafe { kill(p, SIGKILL); } }
+    for &p in &kids { let _ = reap(p); }
+    unsafe { close(pf[1]); }
+    if alive { let _ = reap(by); }
+    unsafe { close(pf[0]); }
+    let m = format!("owners={owners} oom_kills+={n} bystander_alive={alive} {:.1}s", t0.elapsed().as_secs_f32());
+    f += if alive && n >= 1 { pass("sparse_tables_victim", m) } else { fail("sparse_tables_victim", m) };
+    f
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("knofail-linger2") {
         // With a descriptor table of its own: in a shared one the write itself holds the file position lock, a sleeping lock
@@ -2493,6 +2566,7 @@ fn main() {
     if on("forkbomb") { f += case_forkbomb(); }
     if on("hog") { f += case_hog(); }
     if on("threads") { f += case_threads(); }
+    if on("sparse_tables") { f += case_sparse_tables(); }
     if on("mapcount") { f += case_mapcount(); }
     if on("mapcount_w") { f += case_mapcount_w(); }
     // opt-in only (runtests suite "oomkheap"): the kernel heap runs dry while a hog holds the rest

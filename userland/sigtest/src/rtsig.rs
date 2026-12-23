@@ -18,6 +18,10 @@ mod rnr {
     pub const TIMER_GETOVERRUN: i64 = 225;
     pub const TIMER_DELETE: i64 = 226;
     pub const GETUID: i64 = 102;
+    pub const SETUID: i64 = 105;
+    pub const PRLIMIT64: i64 = 302;
+    pub const OPENAT: i64 = 257;
+    pub const UNSHARE: i64 = 272;
 }
 #[cfg(target_arch = "aarch64")]
 mod rnr {
@@ -29,6 +33,10 @@ mod rnr {
     pub const TIMER_GETOVERRUN: i64 = 109;
     pub const TIMER_DELETE: i64 = 111;
     pub const GETUID: i64 = 174;
+    pub const SETUID: i64 = 146;
+    pub const PRLIMIT64: i64 = 261;
+    pub const OPENAT: i64 = 56;
+    pub const UNSHARE: i64 = 97;
 }
 
 const SI_QUEUE: c_int = -1;
@@ -244,4 +252,151 @@ unsafe fn print_kv_rt(label: &[u8], v: u64) {
     loop { buf[n] = b'0' + (x % 10) as u8; n += 1; x /= 10; if x == 0 { break; } }
     for i in (0..n).rev() { write(1, &buf[i], 1); }
     write(1, b"\n".as_ptr(), 1);
+}
+
+// ── RLIMIT_SIGPENDING ──────────────────────────────────────────────────────
+
+/// `SigQ:` of /proc/self/status: (count, limit).
+unsafe fn sigq() -> (u64, u64) {
+    let fd = syscall(rnr::OPENAT, -100i64, b"/proc/self/status\0".as_ptr() as c_long, 0i64, 0i64) as c_int;
+    if fd < 0 { return (u64::MAX, u64::MAX); }
+    let mut b = [0u8; 4096];
+    let mut n = 0usize;
+    loop {
+        let r = read(fd, b.as_mut_ptr().add(n), b.len() - n);
+        if r <= 0 { break; }
+        n += r as usize;
+    }
+    close(fd);
+    let Some(at) = b[..n].windows(6).position(|w| w == b"SigQ:\t") else { return (u64::MAX, u64::MAX) };
+    let mut v = [0u64; 2];
+    let mut k = 0;
+    for &c in &b[at + 6..n] {
+        match c { b'0'..=b'9' => v[k] = v[k] * 10 + (c - b'0') as u64, b'/' if k == 0 => k = 1, _ => break }
+    }
+    (v[0], v[1])
+}
+
+unsafe fn sigpending_limit(n: u64) -> bool {
+    let l = [n, 8u64];
+    syscall(rnr::PRLIMIT64, 0i64, 11i64, l.as_ptr() as c_long, 0i64) == 0
+}
+
+/// In a process of a user of its own: the step that failed, 0 for none.
+unsafe fn sigpending_steps() -> c_int {
+    if !sigpending_limit(4) { return 1; }
+    if syscall(rnr::SETUID, 54321i64) != 0 { return 2; }
+    let mut old: sigset_t = 0;
+    sigprocmask(SIG_BLOCK, &sb(SIG_Q), &mut old);
+    if sigq() != (0, 4) { return 3; }
+    for v in 1..=4u64 { if sigqueue_proc(SIG_Q, v) != 0 { return 4; } }
+    if sigqueue_proc(SIG_Q, 5) != -EAGAIN as c_long { return 5; }
+    if kill(getpid(), SIG_Q) != 0 { return 6; }
+    if sigq() != (4, 4) { return 7; }
+    let mut id = 0u64;
+    let create = |id: &mut u64| syscall(rnr::TIMER_CREATE, CLOCK_MONOTONIC as c_long, 0i64, id as *mut u64 as c_long);
+    if create(&mut id) != -EAGAIN as c_long { return 8; }
+    for v in 1..=4u64 {
+        let (r, info) = take(SIG_Q);
+        if r != SIG_Q || g64(&info, 24) != v { return 9; }
+    }
+    if take(SIG_Q).0 != -EAGAIN { return 10; }
+    if sigq().0 != 0 { return 11; }
+    // A timer is charged from its creation to its deletion.
+    if create(&mut id) != 0 { return 12; }
+    if sigq().0 != 1 { return 13; }
+    if syscall(rnr::TIMER_DELETE, id as u32 as c_long) != 0 { return 14; }
+    if sigq().0 != 0 { return 15; }
+    // No room at all: sigqueue fails, kill arrives without a sender.
+    if !sigpending_limit(0) { return 16; }
+    if sigqueue_proc(SIG_Q, 6) != -EAGAIN as c_long { return 17; }
+    if take(SIG_Q).0 != -EAGAIN { return 18; }
+    if kill(getpid(), SIG_Q) != 0 { return 19; }
+    let (r, info) = take(SIG_Q);
+    if r != SIG_Q || g32(&info, 8) != SI_USER || g32(&info, 16) != 0 { return 20; }
+    0
+}
+
+/// Queued signals and timers count for the receiving user and stop at its limit; everything is given back.
+pub unsafe fn test_sigpending_limit() -> bool {
+    let pid = fork();
+    if pid == 0 { _exit(sigpending_steps()); }
+    let mut st: c_int = -1;
+    let ok = pid > 0 && waitpid(pid, &mut st, 0) == pid && st == 0;
+    if !ok { print_kv_rt(b"  sigpending_limit_status=\0", st as u32 as u64); }
+    report(b"sigpending_limit\0", ok)
+}
+
+/// Queue `SIG_Q` to this process up to its limit, as user `uid` or (0) in a user namespace of its own; then hold it until the pipe
+/// closes. Writes the number queued.
+unsafe fn sigpending_filler(uid: i64, ready: c_int, hold: c_int) -> ! {
+    let mut old: sigset_t = 0;
+    sigprocmask(SIG_BLOCK, &sb(SIG_Q), &mut old);
+    let r = if uid != 0 { syscall(rnr::SETUID, uid) } else { syscall(rnr::UNSHARE, 0x1000_0000i64) }; // CLONE_NEWUSER
+    if r != 0 { write(ready, &u64::MAX as *const u64 as *const u8, 8); _exit(1); }
+    let mut n = 0u64;
+    while n < 100_000 && sigqueue_proc(SIG_Q, n) == 0 { n += 1; }
+    write(ready, &n as *const u64 as *const u8, 8);
+    let mut c = [0u8];
+    read(hold, c.as_mut_ptr(), 1);
+    _exit(0);
+}
+
+/// A user namespace at its limit leaves its creator's own processes their room.
+pub unsafe fn test_sigpending_namespaces() -> bool {
+    let (mut up, mut down) = ([0 as c_int; 2], [0 as c_int; 2]);
+    if pipe(up.as_mut_ptr()) != 0 || pipe(down.as_mut_ptr()) != 0 { return report(b"sigpending_namespaces\0", false); }
+    let pid = fork();
+    if pid == 0 { close(up[0]); close(down[1]); sigpending_filler(0, up[1], down[0]); }
+    close(up[1]);
+    close(down[0]);
+    let mut n = 0u64;
+    let full = read(up[0], &mut n as *mut u64 as *mut u8, 8) == 8 && n < 100_000;
+    let mut old: sigset_t = 0;
+    sigprocmask(SIG_BLOCK, &sb(SIG_Q), &mut old);
+    let queued = sigqueue_proc(SIG_Q, 7) == 0;
+    let got = take(SIG_Q).0 == SIG_Q;
+    let mut id = 0u64;
+    let timer = syscall(rnr::TIMER_CREATE, CLOCK_MONOTONIC as c_long, 0i64, &mut id as *mut u64 as c_long) == 0;
+    if timer { syscall(rnr::TIMER_DELETE, id as u32 as c_long); }
+    sigprocmask(2, &old, core::ptr::null_mut());
+    close(down[1]);
+    close(up[0]);
+    let mut st: c_int = -1;
+    waitpid(pid, &mut st, 0);
+    if !full { print_kv_rt(b"  filler_status=\0", st as u32 as u64); }
+    report(b"sigpending_namespaces\0", full && queued && got && timer && st == 0)
+}
+
+/// Four users that queue all they can get don't get the last quarter of the pool; root still queues and makes a timer.
+pub unsafe fn test_sigpending_reserve() -> bool {
+    const POOL: u64 = 16384;
+    let (mut up, mut down) = ([0 as c_int; 2], [0 as c_int; 2]);
+    if pipe(up.as_mut_ptr()) != 0 || pipe(down.as_mut_ptr()) != 0 { return report(b"sigpending_reserve\0", false); }
+    let mut pids = [0 as c_int; 4];
+    let (mut sum, mut last, mut ok) = (0u64, 0u64, true);
+    for (i, p) in pids.iter_mut().enumerate() {
+        *p = fork();
+        if *p == 0 { close(up[0]); close(down[1]); sigpending_filler(54321 + i as i64, up[1], down[0]); }
+        ok &= *p > 0 && read(up[0], &mut last as *mut u64 as *mut u8, 8) == 8 && last < 100_000;
+        if !ok { break; }
+        sum += last;
+    }
+    // The last one was stopped by the pool, not by its limit.
+    ok &= sum <= POOL / 4 * 3 && sum > POOL / 2 && last < POOL / 4;
+    let mut old: sigset_t = 0;
+    sigprocmask(SIG_BLOCK, &sb(SIG_Q), &mut old);
+    let queued = sigqueue_proc(SIG_Q, 7) == 0 && take(SIG_Q).0 == SIG_Q;
+    let mut id = 0u64;
+    let timer = syscall(rnr::TIMER_CREATE, CLOCK_MONOTONIC as c_long, 0i64, &mut id as *mut u64 as c_long) == 0;
+    if timer { syscall(rnr::TIMER_DELETE, id as u32 as c_long); }
+    sigprocmask(2, &old, core::ptr::null_mut());
+    for fd in [up[0], up[1], down[0], down[1]] { close(fd); }
+    for p in pids {
+        let mut st: c_int = -1;
+        if p > 0 { waitpid(p, &mut st, 0); }
+        ok &= st == 0;
+    }
+    if !ok { print_kv_rt(b"  others_queued=\0", sum); }
+    report(b"sigpending_reserve\0", ok && queued && timer)
 }

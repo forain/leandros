@@ -2,6 +2,8 @@
 //! migration rules and the pids/cpu counters. The cgroupfs that exposes it
 //! (lane CG2) is a thin layer over this API.
 //!
+//! The cpu controller's limits are in `cgcpu.rs`, its weights in `cgweight.rs`.
+//!
 //! Hot state is atomic arrays in the `ns.rs` style, usable under RUN_QUEUE.
 //! Cold state (names, owners) sits behind one `Mutex<CgTree>` that is only
 //! taken from VFS-side operations (create/remove/lookup/path). Lock order:
@@ -38,6 +40,7 @@ pub const CTRL_NAMES: [&str; 4] = ["cpu", "io", "memory", "pids"];
 const E_NOENT: isize = -2;
 const E_SRCH: isize = -3;
 const E_AGAIN: isize = -11;
+const E_NOMEM: isize = -12;
 const E_BUSY: isize = -16;
 const E_EXIST: isize = -17;
 const E_NODEV: isize = -19;
@@ -77,22 +80,31 @@ static PIDS_PEAK: [AtomicU32; CG_MAX] = [Z32; CG_MAX];
 static PIDS_EV_MAX: [AtomicU32; CG_MAX] = [Z32; CG_MAX];
 static MAX_DEPTH_LIM: [AtomicU32; CG_MAX] = [UNL32; CG_MAX];
 static MAX_DESC_LIM: [AtomicU32; CG_MAX] = [UNL32; CG_MAX];
-/// CPU time (ns) of exited tasks and removed children, charged to the node.
+/// Number of the last `cgroup.kill` of the node (0: never), counted by `KILLS` over all nodes. Written under RUN_QUEUE.
+static KILLED_AT: [AtomicU64; CG_MAX] = [Z64; CG_MAX];
+static KILLS: AtomicU64 = AtomicU64::new(0);
+/// CPU time (ns) of exited tasks, of tasks that moved away and of removed children, charged to the node. The time of
+/// the members is added when `cpu.stat` is read (`cpu_usage_ns`), so the scheduler's hot path has nothing to count.
 static DEAD_USER_NS: [AtomicU64; CG_MAX] = [Z64; CG_MAX];
 static DEAD_SYS_NS: [AtomicU64; CG_MAX] = [Z64; CG_MAX];
+/// The user and system time `cpu_usage_ns` reported last: neither may run backwards. Written under RUN_QUEUE.
+static STAT_USER_NS: [AtomicU64; CG_MAX] = [Z64; CG_MAX];
+static STAT_SYS_NS: [AtomicU64; CG_MAX] = [Z64; CG_MAX];
 
 struct CgTree {
     names: Vec<String>,
     owner: Vec<(u32, u32)>,
+    creator: Vec<(u32, u32)>,
 }
 
-static TREE: Mutex<CgTree> = Mutex::new(CgTree { names: Vec::new(), owner: Vec::new() });
+static TREE: Mutex<CgTree> = Mutex::new(CgTree { names: Vec::new(), owner: Vec::new(), creator: Vec::new() });
 
 /// Initialise node 0 (idempotent; also called lazily by every VFS-side entry).
 fn init_tree(t: &mut CgTree) {
     if t.names.is_empty() {
         t.names.resize(CG_MAX, String::new());
         t.owner.resize(CG_MAX, (0, 0));
+        t.creator.resize(CG_MAX, (0, 0));
         ALIVE[0].store(1, Release);
         GEN[0].store(1, Release);
     }
@@ -152,6 +164,8 @@ impl Drop for Held {
     }
 }
 
+/// Alive, or just being made or removed.
+pub(crate) fn used(cg: CgId) -> bool { cg == 0 || ALIVE[cg as usize % CG_MAX].load(Acquire) != 0 }
 pub fn generation(cg: CgId) -> u32 { if cg == 0 { 1 } else { GEN[cg as usize % CG_MAX].load(Acquire) } }
 pub fn parent(cg: CgId) -> CgId { PARENT[cg as usize % CG_MAX].load(Acquire) }
 pub fn depth(cg: CgId) -> u8 { DEPTH[cg as usize % CG_MAX].load(Acquire) }
@@ -218,6 +232,13 @@ pub fn dir_owner(cg: CgId) -> (u32, u32) {
     t.owner[cg as usize % CG_MAX]
 }
 
+/// Who made the directory: the owner of its limits, which a chown of the directory doesn't hand over.
+pub fn dir_creator(cg: CgId) -> (u32, u32) {
+    let mut t = TREE.lock();
+    init_tree(&mut t);
+    t.creator[cg as usize % CG_MAX]
+}
+
 /// chown of a cgroup directory (cgroupfs; the DAC check is the caller's).
 pub fn set_dir_owner(cg: CgId, uid: u32, gid: u32) {
     let mut t = TREE.lock();
@@ -226,9 +247,14 @@ pub fn set_dir_owner(cg: CgId, uid: u32, gid: u32) {
 }
 
 /// mkdir: a new child of `parent_cg`. Errors: ENOENT parent gone, EEXIST,
-/// EINVAL bad name, EAGAIN depth/descendant limit, ENOSPC table full.
-pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32) -> Result<CgId, isize> {
+/// EINVAL bad name, EAGAIN depth/descendant limit, ENOSPC table full, ENOMEM.
+/// `forget`: drop what others keep about the number, before the cgroup can be found.
+pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32, forget: fn(CgId)) -> Result<CgId, isize> {
     if !valid_name(name) { return Err(E_INVAL); }
+    // Copied before the spin lock: memory may be short.
+    let mut own = String::new();
+    if own.try_reserve_exact(name.len()).is_err() { return Err(E_NOMEM); }
+    own.push_str(name);
     let mut t = TREE.lock();
     init_tree(&mut t);
     if !alive(parent_cg) { return Err(E_NOENT); }
@@ -265,9 +291,14 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32) -> Result<CgId, i
             MAX_DESC_LIM[i].store(UNLIMITED, Release);
             DEAD_USER_NS[i].store(0, Release);
             DEAD_SYS_NS[i].store(0, Release);
+            STAT_USER_NS[i].store(0, Release);
+            STAT_SYS_NS[i].store(0, Release);
+            crate::cgcpu::reset(i as CgId);
             GEN[i].fetch_add(1, AcqRel);
-            t.names[i] = String::from(name);
+            t.names[i] = own;
             t.owner[i] = (uid, gid);
+            t.creator[i] = (uid, gid);
+            KILLED_AT[i].store(0, Release);
             NR_CHILDREN[parent_cg as usize].fetch_add(1, AcqRel);
             let mut a = parent_cg;
             loop {
@@ -275,6 +306,7 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32) -> Result<CgId, i
                 if a == 0 { break; }
                 a = parent(a);
             }
+            forget(i as CgId);
             ALIVE[i].store(1, Release);
             return Ok(i as CgId);
         }
@@ -284,8 +316,8 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32) -> Result<CgId, i
 
 /// rmdir. EBUSY while it has tasks (zombies included), children, or a
 /// cgroup namespace rooted at it; EINVAL for the root; ENODEV when gone.
-/// Its accumulated CPU time moves to the parent.
-pub fn remove(cg: CgId) -> isize {
+/// Its accumulated CPU time moves to the parent. `forget`: as for [`create`], before the number can be given to another.
+pub fn remove(cg: CgId, forget: fn(CgId)) -> isize {
     if cg == 0 { return E_INVAL; }
     let mut t = TREE.lock();
     init_tree(&mut t);
@@ -309,7 +341,9 @@ pub fn remove(cg: CgId) -> isize {
         if a == 0 { break; }
         a = parent(a);
     }
+    crate::cgcpu::reset(cg);
     t.names[cg as usize].clear();
+    forget(cg);
     ALIVE[cg as usize].store(0, Release);
     crate::bpfcg::cg_released(cg);
     0
@@ -338,6 +372,12 @@ pub fn set_subtree_control(cg: CgId, add: u8, del: u8) -> isize {
     }
     SUBTREE[cg as usize].store(new, Release);
     drop(rq);
+    // Without the controller a child has no limit; it gets the defaults back.
+    if del & cur & C_CPU != 0 {
+        for i in 1..CG_MAX {
+            if ALIVE[i].load(Acquire) == 1 && PARENT[i].load(Acquire) == cg { crate::cgcpu::reset(i as CgId); }
+        }
+    }
     0
 }
 
@@ -396,8 +436,8 @@ pub fn uncharge(cg: CgId, user_ns: u64, sys_ns: u64) {
 
 /// Fork admission for a new thread in `cg`: 0, or EAGAIN when some ancestor's
 /// `pids.max` would be exceeded (that ancestor's `pids.events max` is bumped).
-/// The real charge follows in `enqueue`; two forks racing between check and
-/// enqueue can overshoot by one, as RUN_QUEUE is held only for the check.
+/// Asked early, before anything is allocated, and again by `join_parent` in the
+/// hold that charges the child.
 pub fn fork_check(cg: CgId) -> isize {
     let mut a = cg;
     loop {
@@ -408,6 +448,51 @@ pub fn fork_check(cg: CgId) -> isize {
         }
         if a == 0 { return 0; }
         a = parent(a);
+    }
+}
+
+/// Put the new task `child` into the cgroup its creator `parent` is in now, under the hold that enqueues it: the creator may have
+/// been moved since the child was prepared. 0, or EAGAIN over a `pids.max` ([`fork_check`], exact here).
+pub(crate) fn join_parent(rq: &crate::runqueue::RunQueue, parent: u32, child: &mut crate::task::Task) -> isize {
+    let Some(p) = rq.find_pid(parent) else { return 0 };
+    child.cgroup = p.cgroup;
+    child.cgroup_since = if killed(p) { p.cgroup_since } else { KILLS.load(Acquire) };
+    fork_check(p.cgroup)
+}
+
+/// `cgroup_since` of a task that was moved with a `cgroup.kill` on its way to it.
+const DOOMED: u64 = u64::MAX;
+
+/// Whether a `cgroup.kill` reached the task: one of its cgroup, or of one above, after the task got there. Its SIGKILL may still be
+/// on the way; a child it makes until then has to die as well (Linux `kill_seq`).
+pub(crate) fn killed(t: &crate::task::Task) -> bool {
+    if t.cgroup_since == DOOMED { return true; }
+    let mut a = t.cgroup;
+    loop {
+        if KILLED_AT[a as usize % CG_MAX].load(Acquire) > t.cgroup_since { return true; }
+        if a == 0 { return false; }
+        a = parent(a);
+    }
+}
+
+/// `cgroup.kill`: SIGKILL for every process of the subtree of `cg`, and for the children they make before it arrives. Process 1
+/// takes no such signal. The caller keeps moves away meanwhile.
+pub fn kill_subtree(cg: CgId) {
+    {
+        let mut rq = crate::RUN_QUEUE.lock();
+        let n = KILLS.fetch_add(1, AcqRel) + 1;
+        KILLED_AT[cg as usize % CG_MAX].store(n, Release);
+        for i in rq.live_slots() {
+            if let Some(t) = rq.get_mut(i) { if t.tgid == 1 || t.kthread { t.cgroup_since = n; } }
+        }
+    }
+    let mut ids = [0u32; 128];
+    let mut after = 1;
+    loop {
+        let n = next_tgids_in(cg, true, after, &mut ids);
+        if n == 0 { break; }
+        for &t in &ids[..n] { let _ = crate::deliver_signal_process(t, 9, crate::task::SigInfo::KERNEL); }
+        after = ids[n - 1];
     }
 }
 
@@ -434,14 +519,14 @@ pub fn migrate_tgid(tgid: u32, dst: CgId, scope: CgId) -> isize {
     let mut n = 0u32;
     for i in rq.live_slots() {
         if let Some(t) = rq.get(i) {
-            if t.tgid == tgid { src.get_or_insert(t.cgroup); n += 1; }
+            if t.tgid == tgid { src.get_or_insert(t.cgroup); if t.cgroup != dst { n += 1; } }
         }
     }
     let Some(src) = src else { return E_SRCH };
     if !alive(dst) { return E_NODEV; }
     if !in_subtree(src, scope) || !in_subtree(dst, scope) { return E_NOENT; }
     if dst != 0 && SUBTREE[dst as usize].load(Acquire) != 0 { return E_BUSY; }
-    if src == dst { return 0; }
+    if n == 0 { return 0; }
     let common = common_ancestor(src, dst);
     let mut a = dst;
     while a != common {
@@ -449,24 +534,42 @@ pub fn migrate_tgid(tgid: u32, dst: CgId, scope: CgId) -> isize {
         if max != UNLIMITED && NR_TASKS[a as usize].load(Acquire).saturating_add(n) > max { return E_AGAIN; }
         a = parent(a);
     }
-    DIRECT[src as usize].fetch_sub(n, AcqRel);
-    DIRECT[dst as usize].fetch_add(n, AcqRel);
-    let mut a = src;
-    while a != common { NR_TASKS[a as usize].fetch_sub(n, AcqRel); a = parent(a); }
-    let mut a = dst;
-    while a != common {
-        let v = NR_TASKS[a as usize].fetch_add(n, AcqRel) + n;
-        PIDS_PEAK[a as usize].fetch_max(v, AcqRel);
-        a = parent(a);
-    }
+    let (kills, now) = (KILLS.load(Acquire), crate::monotonic_ns());
     for i in rq.live_slots() {
-        if let Some(t) = rq.get_mut(i) { if t.tgid == tgid { t.cgroup = dst; } }
+        let Some(t) = rq.get_mut(i) else { continue };
+        if t.tgid != tgid || t.cgroup == dst { continue; }
+        // The time used so far stays with the old cgroup (Linux: usage is not moved).
+        let (c, s) = (crate::slot::cpu_ns_live(i, now, |c| crate::cpu_steal_ns(c)), t.sys_ns());
+        let (u, s) = crate::slot::cg_time(i, c, s, true);
+        DEAD_USER_NS[t.cgroup as usize].fetch_add(u, AcqRel);
+        DEAD_SYS_NS[t.cgroup as usize].fetch_add(s, AcqRel);
+        // Each thread leaves the node it is charged to.
+        move_charge(t.cgroup, dst);
+        // One that is dying stays so for its children, wherever it goes.
+        t.cgroup_since = if killed(t) { DOOMED } else { kills };
+        t.cgroup = dst;
+        crate::slot::SCHED[i].m_cg.store(dst, Release);
+        crate::cgcpu::wake(i, t);
     }
     0
 }
 
-/// Thread-group ids that have a thread in the subtree of `cg` (cgroup.procs,
-/// cgroup.kill). One RUN_QUEUE hold; ascending, deduplicated.
+/// One thread goes from `src` to `dst`.
+fn move_charge(src: CgId, dst: CgId) {
+    let common = common_ancestor(src, dst);
+    DIRECT[src as usize].fetch_sub(1, AcqRel);
+    DIRECT[dst as usize].fetch_add(1, AcqRel);
+    let mut a = src;
+    while a != common { NR_TASKS[a as usize].fetch_sub(1, AcqRel); a = parent(a); }
+    let mut a = dst;
+    while a != common {
+        let v = NR_TASKS[a as usize].fetch_add(1, AcqRel) + 1;
+        PIDS_PEAK[a as usize].fetch_max(v, AcqRel);
+        a = parent(a);
+    }
+}
+
+/// Thread-group ids that have a thread in the subtree of `cg` (cgroup.freeze). One RUN_QUEUE hold; ascending, deduplicated.
 pub fn subtree_tgids(cg: CgId) -> Vec<u32> {
     let rq = crate::RUN_QUEUE.lock();
     let mut v: Vec<u32> = Vec::new();
@@ -480,13 +583,15 @@ pub fn subtree_tgids(cg: CgId) -> Vec<u32> {
 /// Tgids directly in `cg` (the content of its `cgroup.procs`).
 /// The lowest ids above `after`, sorted, as many as `out` takes; 0 = no more. No memory is needed under the task table lock,
 /// and a list that changes between calls still gives every process that stays in the cgroup once.
-pub fn next_tgids(cg: CgId, after: u32, out: &mut [u32]) -> usize {
+pub fn next_tgids(cg: CgId, after: u32, out: &mut [u32]) -> usize { next_tgids_in(cg, false, after, out) }
+/// The same for the whole subtree of `cg` when `sub`.
+fn next_tgids_in(cg: CgId, sub: bool, after: u32, out: &mut [u32]) -> usize {
     let (mut n, mut cut) = (0usize, u32::MAX);
     {
         let rq = crate::RUN_QUEUE.lock();
         for i in rq.live_slots() {
             let Some(t) = rq.get(i) else { continue };
-            if t.cgroup != cg || t.tgid <= after || t.tgid >= cut { continue; }
+            if t.tgid <= after || t.tgid >= cut || !(t.cgroup == cg || sub && in_subtree(t.cgroup, cg)) { continue; }
             if n > 0 && out[n - 1] == t.tgid { continue; } // threads of one process often follow each other
             if n == out.len() {
                 n = sort_dedup(out);
@@ -517,16 +622,37 @@ pub fn set_max_depth(cg: CgId, v: u32) { MAX_DEPTH_LIM[cg as usize % CG_MAX].sto
 pub fn max_descendants(cg: CgId) -> u32 { MAX_DESC_LIM[cg as usize % CG_MAX].load(Acquire) }
 pub fn set_max_descendants(cg: CgId, v: u32) { MAX_DESC_LIM[cg as usize % CG_MAX].store(v, Release) }
 
-/// (user_ns, sys_ns) of exited tasks and removed children in the subtree of
-/// `cg`. Add the live members' times for `cpu.stat`.
-pub fn dead_cpu_ns(cg: CgId) -> (u64, u64) {
-    let (mut u, mut s) = (0u64, 0u64);
+/// `(user_ns, sys_ns)` used in the subtree of `cg` (`cpu.stat`): what tasks that are gone left behind plus the time
+/// of the members, the running stretch included. For the root that is every task there is or was.
+pub fn cpu_usage_ns(cg: CgId) -> (u64, u64) {
+    let (mut total, mut sys) = (0u64, 0u64);
+    let rq = crate::RUN_QUEUE.lock();
     for i in 0..CG_MAX {
         if alive(i as CgId) && in_subtree(i as CgId, cg) {
-            u += DEAD_USER_NS[i].load(Acquire);
-            s += DEAD_SYS_NS[i].load(Acquire);
+            let s = DEAD_SYS_NS[i].load(Acquire);
+            total += DEAD_USER_NS[i].load(Acquire) + s;
+            sys += s;
         }
     }
+    let now = crate::monotonic_ns();
+    for i in rq.live_slots() {
+        let Some(t) = rq.get(i) else { continue };
+        if !in_subtree(t.cgroup, cg) { continue; }
+        let s = t.sys_ns();
+        let c = crate::slot::cpu_ns_live(i, now, |c| crate::cpu_steal_ns(c));
+        let (u, s) = crate::slot::cg_time(i, c, s, false);
+        total += u + s;
+        sys += s;
+    }
+    // The split lags behind the total (a system call in progress counts as user time until the task is switched out),
+    // so keep both parts monotonic, as Linux's cputime_adjust does.
+    let (pu, ps) = (STAT_USER_NS[cg as usize].load(Relaxed), STAT_SYS_NS[cg as usize].load(Relaxed));
+    if total <= pu + ps { return (pu, ps); }
+    let mut s = sys.max(ps).min(total);
+    let mut u = total - s;
+    if u < pu { u = pu; s = total - pu; }
+    STAT_USER_NS[cg as usize].store(u, Relaxed);
+    STAT_SYS_NS[cg as usize].store(s, Relaxed);
     (u, s)
 }
 

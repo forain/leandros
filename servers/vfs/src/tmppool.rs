@@ -72,8 +72,8 @@ pub(crate) enum Snap {
     /// Text or directory of /proc; `System`: `PSYS_ORIGIN` has its path.
     Proc,
     System,
-    /// Text of a file of this cgroup.
-    Cgroup(sched::cgroup::CgKey),
+    /// Text of a cgroup file (`None`: one of no cgroup, below /sys/kernel/cgroup).
+    Cgroup(Option<crate::cgroupfs::Ctl>),
     /// A file of /proc or of a cgroup opened for writing: what a write sets.
     Set(SnapSet),
 }
@@ -84,7 +84,7 @@ pub(crate) enum SnapSet {
     Oom(u32, u64),
     /// uid_map, gid_map, setgroups.
     NsMap(usize),
-    Cgroup(sched::cgroup::CgKey, crate::cgroupfs::F),
+    Cgroup(crate::cgroupfs::Ctl),
     Hvs, DrmHold, Timer, AsFree, CallTrace,
 }
 

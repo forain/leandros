@@ -805,6 +805,9 @@ pub struct Cr(NsId, u32, u32, u64); // user namespace, euid, egid, effective cap
 pub struct Opener { cr: Cr, fsuid: u32, _own: NsRef, tns: NsRef, tgid: u32 }
 impl Opener {
     pub fn euid(&self) -> u32 { self.cr.1 }
+    pub fn egid(&self) -> u32 { self.cr.2 }
+    /// Effective capabilities, in its own user namespace.
+    pub fn caps(&self) -> u64 { self.cr.3 }
     pub fn fsuid(&self) -> u32 { self.fsuid }
     pub fn userns(&self) -> NsId { self.cr.0 }
     /// `caps::pid_capable_in` with what the task had then.

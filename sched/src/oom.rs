@@ -36,7 +36,7 @@ fn is_victim(pid: Pid) -> bool {
     VICTIMS.iter().any(|v| v.load(Ordering::Relaxed) == pid as u32)
 }
 
-struct Pick { pid: Pid, score: i64, anon: usize, file: usize, shmem: usize, adj: i32, vm: usize }
+struct Pick { pid: Pid, score: i64, anon: usize, file: usize, shmem: usize, tables: usize, adj: i32, vm: usize }
 
 /// Process groups whose kill is held by a nofail scope that cannot end before memory comes: those with a task that waits in a
 /// scope with its pool empty, and the caller's own group when it is inside a scope. Killing one frees nothing now. A group whose
@@ -79,9 +79,11 @@ fn pick() -> Option<Pick> {
             if adj <= -1000 { continue; }
             let (c, threads) = match crate::proc_mem_of(pid) { Some(x) => x, None => continue };
             let kstack = threads as i64 * (crate::KERNEL_STACK_SIZE / mm::buddy::PAGE_SIZE) as i64;
-            let score = (c.rss_anon + c.rss_file + c.rss_shmem) as i64 + kstack + adj as i64 * total / 1000;
+            // What the kernel holds for the mappings, as Linux's oom_badness() adds mm_pgtables_bytes().
+            let tables = crate::proc_page_tables(pid);
+            let score = (c.rss_anon + c.rss_file + c.rss_shmem + c.lists + tables) as i64 + kstack + adj as i64 * total / 1000;
             if best.as_ref().map_or(true, |b| score > b.score) {
-                best = Some(Pick { pid, score, anon: c.rss_anon, file: c.rss_file, shmem: c.rss_shmem, adj, vm: c.size });
+                best = Some(Pick { pid, score, anon: c.rss_anon, file: c.rss_file, shmem: c.rss_shmem, tables, adj, vm: c.size });
             }
         }
         from = buf[n - 1] + 1;
@@ -106,6 +108,7 @@ fn kill(v: &Pick) {
     put(b"kB, anon-rss:"); putn((v.anon * 4) as u64);
     put(b"kB, file-rss:"); putn((v.file * 4) as u64);
     put(b"kB, shmem-rss:"); putn((v.shmem * 4) as u64);
+    put(b"kB, pgtables:"); putn((v.tables * 4) as u64);
     put(b"kB, oom_score_adj:");
     if v.adj < 0 { put(b"-"); }
     putn(v.adj.unsigned_abs() as u64);
@@ -113,7 +116,7 @@ fn kill(v: &Pick) {
     let slot = NEXT.fetch_add(1, Ordering::Relaxed) % RECENT;
     VICTIMS[slot].store(v.pid as u32, Ordering::Relaxed);
     KILLS.fetch_add(1, Ordering::Relaxed);
-    KILLED_PAGES.fetch_add(v.anon + v.file + v.shmem, Ordering::Relaxed);
+    KILLED_PAGES.fetch_add(v.anon + v.file + v.shmem + v.tables, Ordering::Relaxed);
     PENDING.store(v.pid as u32, Ordering::Relaxed);
     PENDING_NS.store(unsafe { crate::arch_monotonic_ns() }, Ordering::Relaxed);
     PROG_FREE.store(mm::buddy::free_pages(), Ordering::Relaxed);

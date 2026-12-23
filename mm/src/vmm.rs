@@ -30,6 +30,10 @@ pub const MAP_PRIVATE:   u32 = 1 << 1;
 pub const MAP_ANONYMOUS: u32 = 1 << 5;
 pub const MAP_FIXED:     u32 = 1 << 4;
 
+/// Pages one hold of an address space walks at most (8 MiB): a munmap, mprotect, madvise or fork of any size lets interrupts and
+/// the scheduler in between holds.
+pub const WALK_BUDGET: usize = 2048;
+
 /// Represents a contiguous virtual memory region within an address space.
 #[derive(Clone)]
 pub struct VmaRegion {
@@ -190,6 +194,9 @@ pub static PREFILL_PAGED: AtomicUsize = AtomicUsize::new(0);
 /// Release queued entries whose shootdowns completed. `wait`: bounded wait
 /// for the others (call with no address-space lock held).
 pub fn drain_deferred(wait: bool) { drain_deferred_inner(wait.then_some(None)); }
+
+/// Whether any entry is queued.
+pub fn deferred_waiting() -> bool { DEFERRED_LEN.load(Ordering::Acquire) != 0 }
 
 /// Like `drain_deferred(true)` but waits only for the entries queued by
 /// address space `owner` (the caller's own unmaps); every other entry is only
@@ -701,6 +708,8 @@ pub struct MremapSource {
     pub private_anon: bool,
     /// The range ends its VMA (growing in place is possible).
     pub ends_vma: bool,
+    /// Private and writable: counts for RLIMIT_DATA.
+    pub data: bool,
 }
 
 /// Room kept free above the brk break when the heap lies in the window.
@@ -756,6 +765,8 @@ pub struct AddressSpace {
     /// path. See [`AddressSpace::mem_counters`].
     pub hiwater_rss: usize,
     pub hiwater_vm: usize,
+    /// Kernel memory, in pages, that holds the argument strings of an execve in progress; anonymous memory of the process.
+    pub arg_pages: AtomicUsize,
     /// Page faults serviced without / with file I/O (`minflt` / `majflt` of
     /// `/proc/<pid>/stat`, `getrusage`). Counted by `sched::page_fault`
     /// while it holds `busy`; atomics only so readers need not take it.
@@ -903,6 +914,8 @@ impl AddressSpace {
                             teardown_resched();
                         }
                     }
+                    batch += region.lazy_pages.scan_cost(0, usize::MAX);
+                    if batch >= TEARDOWN_BATCH { batch = 0; teardown_resched(); }
                 } else if region.file_cap == usize::MAX {
                     device_vma_release(region.phys, region.end - region.start);
                 } else if region.phys != 0 {
@@ -983,6 +996,7 @@ impl AddressSpace {
             busy: core::sync::atomic::AtomicBool::new(false),
             closed: core::sync::atomic::AtomicBool::new(false),
             contents_released: false,
+            arg_pages: AtomicUsize::new(0),
             nocache_miss: false,
             lock_epoch: core::sync::atomic::AtomicU64::new(0),
             shape: SHAPE_NEXT.fetch_add(1 << 32, Ordering::Relaxed),
@@ -1794,7 +1808,7 @@ impl AddressSpace {
                     }
                 }
                 if !unsafe { map_page(page_table_root, page_va, lazy_phys, region.flags) } {
-                    return FaultPlan::Done(Fault::Segv);
+                    return FaultPlan::Done(Fault::Oom); // no memory for its page table
                 }
                 tlb_flush_local_page(page_va);
                 region.set_written(page_idx, true);
@@ -1822,7 +1836,14 @@ impl AddressSpace {
             // will succeed. Only an access the region forbids is a real
             // protection violation.
             if !(is_write && (region.cow || clean_write)) {
-                return FaultPlan::Done(if !is_write || (region.prot & PROT_WRITE) != 0 { Fault::Handled } else { Fault::Segv });
+                if is_write && region.prot & PROT_WRITE == 0 { return FaultPlan::Done(Fault::Segv); }
+                // Its entry may still be on the way (an mprotect of a big range between two holds) or have found no memory
+                // for its table: put it there, or the retry would come back here.
+                if !unsafe { map_page(page_table_root, page_va, lazy_phys, region.pte_flags(page_idx, lazy_phys)) } {
+                    return FaultPlan::Done(Fault::Oom);
+                }
+                tlb_flush_local_page(page_va);
+                return FaultPlan::Done(Fault::Handled);
             }
 
             // Serialize the get→copy→dec promotion against clone_as and
@@ -1838,7 +1859,7 @@ impl AddressSpace {
                 // lands here); drop this CPU's copy of the entry that faulted.
                 if !region.reserve_written(page_idx) { return FaultPlan::Done(Fault::Oom); }
                 if !unsafe { map_page(page_table_root, page_va, lazy_phys, region.flags) } {
-                    return FaultPlan::Done(Fault::Segv);
+                    return FaultPlan::Done(Fault::Oom); // no memory for its page table
                 }
                 tlb_flush_local_page(page_va);
                 region.set_written(page_idx, true);
@@ -2086,7 +2107,7 @@ impl AddressSpace {
             }
             if !unsafe { map_page(page_table_root, page_va, phys, region.flags) } {
                 crate::pageref::unref_or_free(phys, 0);
-                return FaultPlan::Done(Fault::Segv);
+                return FaultPlan::Done(Fault::Oom); // no memory for its page table
             }
             region.lazy_pages[page_idx] = phys;
             region.lazy_count += 1;
@@ -2883,101 +2904,109 @@ impl AddressSpace {
     /// calloc returned stale data: hash tables with live-looking slots holding
     /// a NULL key, double frees ("Scudo ERROR: invalid chunk state").
     ///
-    /// Every PTE is cleared and the range flushed on every CPU before any
-    /// frame is released, so no CPU can reach a frame after it is reused.
+    /// The whole range in one hold: for ranges the caller knows to be small. `madvise` uses [`Self::covers`] and
+    /// [`Self::drop_pages`] with an interrupt window between holds.
     pub fn discard_range(&mut self, virt: usize, len: usize) -> bool {
         let virt = virt & !(PAGE_SIZE - 1);
         let len  = (len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let end  = match virt.checked_add(len) { Some(e) => e, None => return false };
-        if len == 0 { return true; }
-        self.update_hiwater();
-        notify_range_invalidate(self.page_table_root, virt, end - virt);
+        let (mut at, mut width) = (virt, usize::MAX);
+        while at < end { at = self.drop_pages(at, end, &mut width, true); }
+        self.covers(virt, end)
+    }
 
+    /// Is every page of `[virt, end)` part of some VMA?
+    pub fn covers(&self, virt: usize, end: usize) -> bool {
+        let covered: usize = self.regions.iter().flatten().filter(|r| r.end > virt && r.start < end)
+            .map(|r| r.end.min(end) - r.start.max(virt)).sum();
+        covered == end.saturating_sub(virt)
+    }
+
+    /// The next part of `[at, end)` one hold may work on: from the first VMA that `select` takes and that has something to walk,
+    /// as far as [`WALK_BUDGET`] pages go. Only when that part is a single VMA may its cost be higher; the walk itself then
+    /// stops within it. `width`: the caller keeps it from hold to hold (`usize::MAX` at first), it saves most of the estimates.
+    fn walk_window(&self, at: usize, end: usize, width: &mut usize, select: fn(&VmaRegion) -> bool) -> Option<(usize, usize)> {
+        let (mut first, mut first_end) = (end, end);
+        for r in self.regions.iter().flatten() {
+            let s = r.start.max(at);
+            if s < first && r.end > at && select(r) && r.has_pages() { (first, first_end) = (s, r.end.min(end)); }
+        }
+        if first >= end { return None; }
+        let mut stop = first.saturating_add(*width).min(end).max(first_end);
+        while stop > first_end {
+            let mut cost = 0usize;
+            for r in self.regions.iter().flatten() {
+                if r.end <= first || r.start >= stop || !select(r) { continue; }
+                cost += r.walk_cost(r.start.max(first), r.end.min(stop));
+                if cost > WALK_BUDGET { break; }
+            }
+            if cost <= WALK_BUDGET { break; }
+            stop = (first + ((stop - first) / 4 & !(PAGE_SIZE - 1))).max(first_end);
+        }
+        *width = (stop - first).saturating_mul(16);
+        Some((first, stop))
+    }
+
+    /// Drop resident pages of `[at, end)` (page aligned): PTEs cleared, one TLB flush, then the frames released; every VMA
+    /// stays. One bounded hold: returns the address to go on at with the next one, `end` when nothing is left. Parts without
+    /// pages cost next to nothing, however large. `width`: see [`Self::walk_window`].
+    ///
+    /// `discard`: madvise(MADV_DONTNEED), see [`Self::discard_range`] for what it takes. Otherwise the first part of a munmap,
+    /// which takes everything that could be faulted in again; what is left goes with the VMAs in `unmap_range`.
+    ///
+    /// Every PTE is cleared and the range flushed on every CPU before any
+    /// frame is released, so no CPU can reach a frame after it is reused.
+    pub fn drop_pages(&mut self, at: usize, end: usize, width: &mut usize, discard: bool) -> usize {
+        let select = if discard { VmaRegion::discardable } else { VmaRegion::strippable };
+        let Some((lo, hi)) = self.walk_window(at, end, width, select) else { return end };
+        self.update_hiwater();
+        if discard { notify_range_invalidate(self.page_table_root, lo, hi - lo); }
         let pt = self.page_table_root;
-        let mut covered = 0usize;
+        let mut next = hi;
+        let mut left = WALK_BUDGET;
         let mut released: Vec<usize> = Vec::new();
-        for region in self.regions.iter_mut().filter_map(|r| r.as_mut()) {
-            if region.end <= virt || region.start >= end { continue; }
-            let lo = region.start.max(virt);
-            let hi = region.end.min(end);
-            covered += hi - lo;
-            let shared = region.map_flags & MAP_SHARED != 0;
-            // Shared anonymous memory is zapped like Linux does it: the PTEs
-            // and this mapping's references go, the data stays in the object
-            // and the next touch maps the very same frame again. Other shared
-            // mappings (tmpfs/memfd frames, page-cache frames) have no way to
-            // refault the frame they map, so they keep it.
-            if (shared && region.shm.is_none()) || region.file_cap == usize::MAX { continue; }
-            // An eager copy of file data has no backing to refault from: dropping
-            // it would read back as zeros where Linux reads the file again. Keep
-            // the copy (exact for unwritten pages; a private store stays visible).
-            if region.map_flags & MAP_FILE_COPY != 0 { continue; }
-            if region.lazy {
-                let first = (lo - region.start) / PAGE_SIZE;
-                let last  = ((hi - region.start) / PAGE_SIZE).min(region.lazy_pages.len());
-                for i in first..last {
-                    let phys = region.lazy_pages[i];
-                    if phys == 0 { continue; }
-                    unsafe { unmap_page(pt, region.start + i * PAGE_SIZE); }
-                    region.lazy_pages[i] = 0;
-                    region.set_written(i, false);
-                    region.lazy_count = region.lazy_count.saturating_sub(1);
-                    released.push(phys);
-                }
-            } else if region.phys != 0 && !is_file_backed(region.file_cap) {
+        // End of the highest page dropped: the VMAs come in any order.
+        let mut top = lo;
+        for region in self.regions.iter_mut().flatten() {
+            if region.end <= lo || region.start >= hi || !select(region) || !region.has_pages() { continue; }
+            let (start, from) = (region.start, region.start.max(lo));
+            let to = region.end.min(hi);
+            if !region.lazy {
                 // An eager anonymous block is never shared (fork converts it
                 // to a lazy CoW VMA first): zero it in place.
-                let off = lo - region.start;
+                let to_now = to.min(from + left * PAGE_SIZE);
                 unsafe {
-                    core::ptr::write_bytes(crate::phys_to_virt(region.phys + off) as *mut u8, 0, hi - lo);
+                    core::ptr::write_bytes(crate::phys_to_virt(region.phys + (from - start)) as *mut u8, 0, to_now - from);
                 }
+                left -= (to_now - from) / PAGE_SIZE;
+                if to_now < to { next = next.min(to_now); }
+                continue;
+            }
+            let (written, mut n) = (&mut region.written, 0usize);
+            let stopped = region.lazy_pages.take_range((from - start) / PAGE_SIZE, (to - start) / PAGE_SIZE, left, |i, phys| {
+                unsafe { unmap_page(pt, start + i * PAGE_SIZE); }
+                if let Some(w) = written.get_mut(i / 64) { *w &= !(1u64 << (i % 64)); }
+                top = top.max(start + (i + 1) * PAGE_SIZE);
+                released.push(phys);
+                n += 1;
+            });
+            left -= n;
+            region.lazy_count = region.lazy_count.saturating_sub(n);
+            match stopped {
+                Some(i) => next = next.min(start + i * PAGE_SIZE),
+                // The table of a VMA that is about to go, or a big one without a page left, goes now and not in the hold that
+                // removes the VMAs.
+                None if from == start && to == region.end && (!discard || region.lazy_pages.scan_cost(0, usize::MAX) != 0) => {
+                    region.lazy_pages = crate::pagevec::PageVec::new();
+                }
+                None => {}
             }
         }
         if !released.is_empty() {
-            let t = tlb_flush_range_start(pt, virt, len / PAGE_SIZE);
+            let t = tlb_flush_range_start(pt, lo, (top - lo) / PAGE_SIZE);
             free_after_flush(Deferred { owner: pt, tickets: alloc::vec![t], frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
         }
-        covered == len
-    }
-
-    /// Drop the resident pages of the *private lazy* VMAs overlapping
-    /// `[virt, virt+len)` (PTEs cleared, one TLB flush, then frames
-    /// released), leaving every VMA in place. The first half of a munmap
-    /// split into bounded holds; a later `unmap_range` removes the VMAs.
-    /// Shared, device and eager mappings are untouched (unmap_range frees
-    /// them whole). Returns the number of pages released.
-    pub fn strip_range(&mut self, virt: usize, len: usize) -> usize {
-        let virt = virt & !(PAGE_SIZE - 1);
-        let len  = (len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let end  = match virt.checked_add(len) { Some(e) => e, None => return 0 };
-        if len == 0 { return 0; }
-        self.update_hiwater();
-        let pt = self.page_table_root;
-        let mut released: Vec<usize> = Vec::new();
-        for region in self.regions.iter_mut().filter_map(|r| r.as_mut()) {
-            if region.end <= virt || region.start >= end { continue; }
-            if !region.lazy || region.map_flags & MAP_SHARED != 0 || region.file_cap == usize::MAX { continue; }
-            if region.lazy_count == 0 { continue; }
-            let lo = region.start.max(virt);
-            let hi = region.end.min(end);
-            let first = (lo - region.start) / PAGE_SIZE;
-            let last  = ((hi - region.start) / PAGE_SIZE).min(region.lazy_pages.len());
-            for i in first..last {
-                let phys = region.lazy_pages[i];
-                if phys == 0 { continue; }
-                unsafe { unmap_page(pt, region.start + i * PAGE_SIZE); }
-                region.lazy_pages[i] = 0;
-                region.set_written(i, false);
-                region.lazy_count = region.lazy_count.saturating_sub(1);
-                released.push(phys);
-            }
-        }
-        let n = released.len();
-        if n != 0 {
-            let t = tlb_flush_range_start(pt, virt, len / PAGE_SIZE);
-            free_after_flush(Deferred { owner: pt, tickets: alloc::vec![t], frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new() });
-        }
-        n
+        next
     }
 
     /// Unmap `size` bytes starting at `virt` and free the backing pages.
@@ -2998,10 +3027,12 @@ impl AddressSpace {
             covered += r.end.min(end) - r.start.max(addr);
             if r.lazy && r.map_flags & MAP_SHARED != 0 && is_file_backed(r.file_cap) {
                 let k = file_key(r.file_cap);
-                if k != 0 && !keys.contains(&k) { keys.push(k); }
+                if k != 0 && keys.last() != Some(&k) { keys.try_reserve(1).ok()?; keys.push(k); }
             }
         }
         if covered < end - addr { return None; }
+        keys.sort_unstable();
+        keys.dedup();
         Some(keys)
     }
 
@@ -3162,6 +3193,7 @@ impl AddressSpace {
             private_anon: r.file_cap == 0 && r.vmo == 0 && r.shm.is_none()
                 && r.map_flags & (MAP_SHARED | MAP_FILE_COPY) == 0,
             ends_vma: end == r.end,
+            data: r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE != 0 && r.file_cap != usize::MAX && !self.is_stack_vma(r),
         })
     }
 
@@ -3289,21 +3321,11 @@ impl AddressSpace {
         r.start = dest;
         r.end = dest + old_len;
         if access {
-            let mut lost: Vec<usize> = Vec::new();
             for (i, phys) in r.lazy_pages.present() {
                 // A frame still shared copy-on-write stays read-only; a
-                // clean file page too (`install_flags`).
-                let mut f = r.install_flags(i, r.flags);
-                if r.cow && crate::pageref::sharers(phys) > 1 { f = f & !PageFlags::WRITABLE; }
-                if !unsafe { map_page(pt, dest + i * PAGE_SIZE, phys, f) } { lost.push(i); }
-            }
-            // No page table for the destination (out of memory): such a
-            // page is dropped rather than left present without a PTE.
-            for i in lost {
-                let phys = core::mem::replace(&mut r.lazy_pages[i], 0);
-                r.set_written(i, false);
-                r.lazy_count -= 1;
-                crate::pageref::unref_or_free(phys, 0);
+                // clean file page too. An entry without memory for its table
+                // is put there by the first access (`plan_fault`).
+                unsafe { map_page(pt, dest + i * PAGE_SIZE, phys, r.pte_flags(i, phys)); }
             }
         }
         r.end = new_end;
@@ -3417,9 +3439,9 @@ impl AddressSpace {
                 // Never written back: its pages are the data, and stay writable.
                 None => if file_wfault_around(r.file_cap) { continue; },
             }
-            // A mapping that is read-only now (mprotect) has no writable PTE, but its pages must be forgotten as
-            // written all the same: mprotect back to writable installs a writable PTE for a written page.
-            let writable = r.flags.contains(PageFlags::WRITABLE);
+            // A mapping that is read-only now (mprotect) is treated the same: mprotect back to writable installs a writable PTE
+            // for a written page, and the PTEs of a range that is being changed may still be the old, writable ones.
+            let access = r.prot & PROT_ACCESS != 0;
             let (mut first, mut last) = (usize::MAX, 0usize);
             for idx in 0..r.file_pages().min(r.lazy_pages.len()) {
                 if !r.is_written(idx) { continue; }
@@ -3429,10 +3451,13 @@ impl AddressSpace {
                     match r.cache_pgoff(idx) { Some(pg) if pgoffs.binary_search(&pg).is_ok() => {} _ => continue }
                 }
                 r.set_written(idx, false);
-                if !writable { continue; }
                 let va = r.start + idx * PAGE_SIZE;
-                let fl = r.install_flags(idx, r.flags) & !PageFlags::WRITABLE;
-                unsafe { map_page(pt, va, phys, fl); }
+                if access {
+                    let fl = r.install_flags(idx, r.flags) & !PageFlags::WRITABLE;
+                    unsafe { map_page(pt, va, phys, fl); }
+                } else {
+                    unsafe { unmap_page(pt, va); }
+                }
                 first = first.min(va);
                 last = last.max(va);
                 n += 1;
@@ -3691,7 +3716,43 @@ impl AddressSpace {
     ///
     /// Returns `true` on success, `false` if the range is invalid or W^X
     /// would be violated.
+    ///
+    /// The whole range in one hold; `mprotect(2)` calls the two halves itself, with an interrupt window between holds.
     pub fn mprotect(&mut self, addr: usize, len: usize, prot: u32) -> bool {
+        if !self.mprotect_begin(addr, len, prot) { return false; }
+        let (mut at, end) = (addr & !(PAGE_SIZE - 1), (addr & !(PAGE_SIZE - 1)) + ((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)));
+        let mut width = usize::MAX;
+        while at < end { at = self.mprotect_pages(at, end, &mut width); }
+        true
+    }
+
+    /// End of the mapped part of `[at, end)` that starts at `at`: `at` itself when nothing is there.
+    /// None without memory.
+    pub fn mapped_until(&self, mut at: usize, end: usize) -> Option<usize> {
+        let inside = || self.regions.iter().flatten().filter(move |r| r.end > at && r.start < end);
+        let (mut n, mut covered) = (0, 0);
+        for r in inside() { n += 1; covered += r.end.min(end) - r.start.max(at); }
+        if covered >= end.saturating_sub(at) { return Some(end); }
+        // The table isn't in address order.
+        let mut v: Vec<(usize, usize)> = Vec::new();
+        v.try_reserve_exact(n).ok()?;
+        v.extend(inside().map(|r| (r.start, r.end)));
+        v.sort_unstable();
+        for (s, e) in v { if s > at { break; } at = e; }
+        Some(at.min(end))
+    }
+
+    /// Pages of `[at, end)` that [`Self::mem_counters`] would count as data once they are writable and doesn't count now.
+    pub fn not_data_pages(&self, at: usize, end: usize) -> usize {
+        self.regions.iter().flatten()
+            .filter(|r| r.end > at && r.start < end && r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE == 0
+                && r.file_cap != usize::MAX && !self.is_stack_vma(r))
+            .map(|r| (r.end.min(end) - r.start.max(at)) / PAGE_SIZE).sum()
+    }
+
+    /// First half of [`Self::mprotect`]: the VMAs of the range get their new protection, which every fault and every check from
+    /// now on goes by. The page-table entries of resident pages follow in [`Self::mprotect_pages`].
+    pub fn mprotect_begin(&mut self, addr: usize, len: usize, prot: u32) -> bool {
         if prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 { return false; }
 
         let addr = addr & !(PAGE_SIZE - 1);
@@ -3730,56 +3791,47 @@ impl AddressSpace {
             let new_flags = new_flags | (region.flags & (PageFlags::NOCACHE | PageFlags::WRITECOMBINE));
             region.prot  = prot;
             region.flags = new_flags;
-            let no_access = prot & PROT_ACCESS == 0;
-
-            // Remap every already-backed page of this now wholly-contained VMA.
-            // PROT_NONE drops the PTEs instead (the frames stay owned by the
-            // VMA, and a later mprotect reinstalls them): PageFlags have no
-            // "present but inaccessible" encoding.
-            if no_access {
-                if region.lazy {
-                    // Only faulted pages have PTEs; a large reservation that
-                    // is mostly untouched costs nothing here.
-                    for (i, _) in region.lazy_pages.present() {
-                        unsafe { unmap_page(self.page_table_root, region.start + i * PAGE_SIZE); }
-                    }
-                } else if region.phys != 0 {
-                    let n_pages = (region.end - region.start) / PAGE_SIZE;
-                    for i in 0..n_pages {
-                        unsafe { unmap_page(self.page_table_root, region.start + i * PAGE_SIZE); }
-                    }
-                }
-            } else if region.lazy {
-                let is_cow = region.cow;
-                for (i, phys) in region.lazy_pages.present() {
-                    if phys != 0 {
-                        let page_va = region.start + i * PAGE_SIZE;
-                        // A page still shared with another address space must
-                        // stay read-only at the PTE level regardless of the
-                        // requested prot — region.flags (set above) already
-                        // records the real target permission, so the CoW
-                        // promotion fault handler applies it in full once this
-                        // page is no longer shared.
-                        let install = if is_cow && crate::pageref::sharers(phys) > 1 {
-                            new_flags & !PageFlags::WRITABLE
-                        } else {
-                            region.install_flags(i, new_flags)
-                        };
-                        unsafe { map_page(self.page_table_root, page_va, phys, install); }
-                    }
-                }
-            } else if region.phys != 0 {
-                let n_pages = (region.end - region.start) / PAGE_SIZE;
-                for i in 0..n_pages {
-                    let page_va = region.start + i * PAGE_SIZE;
-                    unsafe { map_page(self.page_table_root, page_va, region.phys + i * PAGE_SIZE, new_flags); }
-                }
-            }
             changed = true;
         }
-
-        if changed { tlb_flush_range(self.page_table_root, addr, (end - addr) / PAGE_SIZE); }
         changed
+    }
+
+    /// Bring the page-table entries of `[at, end)` (page aligned) in line with the protection of their VMAs: second half of
+    /// [`Self::mprotect`]. One bounded hold; returns the address to go on at, `end` when done. Going by what the VMA says at
+    /// that moment, it may run at any time and any number of times, whatever happened between two holds.
+    pub fn mprotect_pages(&mut self, at: usize, end: usize, width: &mut usize) -> usize {
+        let Some((lo, hi)) = self.walk_window(at, end, width, |_| true) else { return end };
+        let pt = self.page_table_root;
+        let mut next = hi;
+        let mut left = WALK_BUDGET;
+        // End of the highest page changed: the VMAs come in any order.
+        let mut top = lo;
+        for region in self.regions.iter().flatten() {
+            if region.end <= lo || region.start >= hi || !region.has_pages() { continue; }
+            let (first, last) = ((region.start.max(lo) - region.start) / PAGE_SIZE, (region.end.min(hi) - region.start) / PAGE_SIZE);
+            let no_access = region.prot & PROT_ACCESS == 0;
+            // Remap every already-backed page. PROT_NONE drops the PTEs
+            // instead (the frames stay owned by the VMA, and a later mprotect
+            // reinstalls them): PageFlags have no "present but inaccessible"
+            // encoding.
+            let mut one = |i: usize, phys: usize| {
+                if left == 0 { return false; }
+                left -= 1;
+                let page_va = region.start + i * PAGE_SIZE;
+                top = top.max(page_va + PAGE_SIZE);
+                if no_access { unsafe { unmap_page(pt, page_va); } return true; }
+                unsafe { map_page(pt, page_va, phys, region.pte_flags(i, phys)); }
+                true
+            };
+            let stopped = if region.lazy {
+                region.lazy_pages.present_from(first).take_while(|&(i, _)| i < last).find(|&(i, phys)| !one(i, phys)).map(|(i, _)| i)
+            } else {
+                (first..last).find(|&i| !one(i, region.phys + i * PAGE_SIZE))
+            };
+            if let Some(i) = stopped { next = next.min(region.start + i * PAGE_SIZE); }
+        }
+        tlb_flush_range(pt, lo, (top - lo) / PAGE_SIZE);
+        next
     }
 
     /// Adjust the heap break (program break) for this address space.
@@ -4141,6 +4193,9 @@ pub struct MemCounters {
     /// Page faults: minor (no I/O) and major (file read).
     pub minflt: u64,
     pub majflt: u64,
+    /// Kernel memory that describes the mappings (the VMA table, the frame tables, the bitmaps of written pages); the page tables
+    /// themselves are counted by [`AddressSpace::page_table_pages`].
+    pub lists: usize,
 }
 
 impl MemCounters {
@@ -4357,6 +4412,48 @@ impl VmaRegion {
         } else { flags }
     }
 
+    /// May this VMA have page-table entries to walk?
+    fn has_pages(&self) -> bool { if self.lazy { self.lazy_count != 0 } else { self.phys != 0 } }
+
+    /// Upper bound of the work a walk over the resident pages of `[lo, hi)` (inside this VMA) takes, in pages.
+    fn walk_cost(&self, lo: usize, hi: usize) -> usize {
+        if !self.has_pages() { return 0; }
+        let span = (hi - lo) / PAGE_SIZE;
+        if self.lazy { self.lazy_count.min(span) + self.lazy_pages.scan_cost((lo - self.start) / PAGE_SIZE, span) } else { span }
+    }
+
+    /// Does MADV_DONTNEED drop this VMA's pages?
+    ///
+    /// Shared anonymous memory is zapped like Linux does it: the PTEs
+    /// and this mapping's references go, the data stays in the object
+    /// and the next touch maps the very same frame again. Other shared
+    /// mappings (tmpfs/memfd frames, page-cache frames) have no way to
+    /// refault the frame they map, so they keep it.
+    /// An eager copy of file data has no backing to refault from: dropping
+    /// it would read back as zeros where Linux reads the file again. Keep
+    /// the copy (exact for unwritten pages; a private store stays visible).
+    fn discardable(&self) -> bool {
+        self.map_flags & MAP_FILE_COPY == 0 && if self.lazy { self.strippable() } else { !is_file_backed(self.file_cap) && self.map_flags & MAP_SHARED == 0 && self.file_cap != usize::MAX }
+    }
+
+    /// Can the pages of this VMA be dropped ahead of the VMA itself, a touch in between finding the same contents?
+    fn strippable(&self) -> bool {
+        self.lazy && self.file_cap != usize::MAX && (self.map_flags & MAP_SHARED == 0 || self.shm.is_some())
+    }
+
+    /// Flags of the page-table entry of resident page `idx`, frame `phys`.
+    ///
+    /// A page still shared with another address space must
+    /// stay read-only at the PTE level regardless of the
+    /// requested prot — `flags` records the real target permission, so the CoW
+    /// promotion fault handler applies it in full once this
+    /// page is no longer shared.
+    fn pte_flags(&self, idx: usize, phys: usize) -> PageFlags {
+        if !self.lazy { self.flags }
+        else if self.cow && crate::pageref::sharers(phys) > 1 { self.flags & !PageFlags::WRITABLE }
+        else { self.install_flags(idx, self.flags) }
+    }
+
     /// Frames this VMA maps.
     pub fn resident_pages(&self) -> usize {
         if self.file_cap == usize::MAX { 0 }
@@ -4453,9 +4550,11 @@ impl AddressSpace {
     /// Process memory totals for `/proc/<pid>/status` and `statm`.
     pub fn mem_counters(&self) -> MemCounters {
         let mut c = MemCounters::default();
+        let mut lists = self.regions.capacity() * core::mem::size_of::<Option<VmaRegion>>();
         for r in self.regions.iter().filter_map(|r| r.as_ref()) {
             let span = r.pages();
             c.size += span;
+            lists += r.lazy_pages.bytes() + r.written.capacity() * 8;
             let stack = self.is_stack_vma(r);
             if stack { c.stk += span; }
             else if r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE != 0
@@ -4475,11 +4574,19 @@ impl AddressSpace {
                 }
             }
         }
+        c.lists = lists.div_ceil(PAGE_SIZE);
+        c.rss_anon += self.arg_pages.load(core::sync::atomic::Ordering::Relaxed);
         c.hwm = self.hiwater_rss.max(c.rss());
         c.peak = self.hiwater_vm.max(c.size);
         c.minflt = self.min_flt.load(core::sync::atomic::Ordering::Relaxed);
         c.majflt = self.maj_flt.load(core::sync::atomic::Ordering::Relaxed);
         c
+    }
+
+    /// Page-table pages from address `from` on, a bounded part in each call: `(pages, where to go on)`, `usize::MAX` at the end.
+    pub fn page_table_pages(&self, from: usize) -> (usize, usize) {
+        if self.contents_released { return (0, usize::MAX); }
+        unsafe { crate::paging::count_user_page_tables(self.page_table_root, from, 128) }
     }
 
     /// The table changed its shape (see `shape`).

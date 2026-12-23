@@ -449,8 +449,8 @@ impl RunQueue {
         // A task created inside a frozen cgroup is born frozen (Linux
         // cgroup_post_fork -> cgroup_freeze_task).
         {
-            let cg = crate::cgroup::adopt(task.cgroup);
-            if crate::cgroup::freeze_effective(cg) && task.state != TaskState::Zombie {
+            task.cgroup = crate::cgroup::adopt(task.cgroup);
+            if crate::cgroup::freeze_effective(task.cgroup) && task.state != TaskState::Zombie {
                 task.frozen = true;
                 task.stop_pending = true;
             }
@@ -459,7 +459,6 @@ impl RunQueue {
         crate::slot::on_insert(i, &mut task);
         crate::slot::SCHED[i].aff.store(task.affinity, Ordering::Relaxed);
         if task.state != TaskState::Zombie { crate::uidcount::inc(task.uid); }
-        task.cgroup = crate::cgroup::adopt(task.cgroup);
         crate::cgroup::charge(task.cgroup);
         self.tasks[i] = Some(task);
         crate::signal::clear_restart(i);
@@ -556,6 +555,7 @@ impl RunQueue {
         crate::prof::stamp(24);
         let mut g = crate::cpuq::lock_slot(idx);
         crate::prof::stamp(25);
+        crate::cgweight::on_wake(idx);
         if s.on_cpu.load(Ordering::Acquire) != 0 || s.on_rq.load(Ordering::Relaxed) != 0 {
             crate::prof::ctr(3);
             crate::slot::place(idx, g.place_floor());
@@ -663,7 +663,9 @@ impl RunQueue {
     pub fn place_home(&mut self, idx: usize) {
         let Some(w) = self.tasks[idx].as_deref().map(|t| t.weight) else { return };
         let g = crate::cpuq::lock_slot(idx);
-        crate::slot::SCHED[idx].weight.store(w.max(1), Ordering::Relaxed);
+        let s = &crate::slot::SCHED[idx];
+        s.w_base.store(w.max(1), Ordering::Relaxed);
+        s.weight.store(crate::cgweight::effective(w, s.m_cg.load(Ordering::Relaxed)), Ordering::Relaxed);
         crate::slot::place(idx, g.place_floor());
     }
 
@@ -1804,7 +1806,8 @@ impl RunQueue {
             crate::slot::clear_woken(idx);
             if task.state != TaskState::Zombie { crate::uidcount::dec(task.uid); }
             if task.exec_open != 0 { crate::EXEC_OPEN_N.fetch_sub(1, Ordering::Release); }
-            crate::cgroup::uncharge(task.cgroup, task.cpu_ns().saturating_sub(task.sys_ns()), task.sys_ns());
+            let (u, s) = crate::slot::cg_time(idx, task.cpu_ns(), task.sys_ns(), false);
+            crate::cgroup::uncharge(task.cgroup, u, s);
             crate::slot::on_remove(idx, task);
             drop(g);
         }

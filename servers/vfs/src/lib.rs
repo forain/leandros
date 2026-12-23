@@ -1856,10 +1856,10 @@ pub enum VnodeKind {
     /// keeps this variant inside the 32-byte `VnodeKind` budget below.
     SysBlock { dev: u16, level: u8, pos: u32, /** a cgroup's (`cgroupfs::dev_key`) */ gen: u32 },
     /// pidfd_open(2) / CLONE_PIDFD: names process `pid` (a thread-group id).
-    /// No pool behind it — pids are never reused, so the number alone is a
-    /// stable identity and close needs no teardown. POLLIN once the process
-    /// has exited; see `sched::process_exit_state`.
-    PidFd { pid: u32 },
+    /// No pool behind it: the number and the start time together name one
+    /// process for good (`sched::process_is`), so close needs no teardown.
+    /// POLLIN once the process has exited; see `sched::process_exit_state`.
+    PidFd { pid: u32, start: u64 },
     /// bpf(2) program fd (lane bpfsys); one `sched::bpfcg` reference per fd.
     BpfProg { id: u32 },
     /// A KVM object fd (VM, vCPU or device). `id` = kind<<28 | serial; the kernel's
@@ -2932,6 +2932,14 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: V
     }
 }
 
+fn reopen_cgroup(pid: u32, c: cgroupfs::Ctl, accmode: u32) -> Result<VnodeKind, i32> {
+    let (c, text) = cgroupfs::reopen(pid, c)?;
+    match gen_cgroup_writable(pid, c, &text) {
+        Some(VnodeKind::TmpFile { idx, pos, ofd, .. }) => Ok(VnodeKind::TmpFile { idx, pos, writable: accmode != 0, ofd }),
+        _ => Err(if text.oom() { -12 } else { -23 }),
+    }
+}
+
 /// Why an open with `flags` that ended at a tmpfs symlink itself (it was not to be followed) fails: only O_PATH opens a link.
 fn link_open_err(flags: u32) -> Option<i32> {
     if flags & O_DIRECTORY != 0 { Some(-20) } else if flags & O_PATH != 0 { None } else { Some(-40) } // ENOTDIR, ELOOP
@@ -2945,11 +2953,13 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
     let cred = cred_of(pid);
     let snap = TMP_FILES.lock()[idx].snap();
     match snap {
+        Snap::Set(SnapSet::Cgroup(c)) if want_write => return reopen_cgroup(pid, c, accmode),
         // Another descriptor to write to it is for who could have opened the file itself.
         Snap::Set(w) if want_write => {
             let Some(me) = sched::ns::opener(pid) else { return Err(-13) };
             if !snap_right(w, &me) { return Err(-13); }
         }
+        Snap::Cgroup(Some(c)) if want_write => return reopen_cgroup(pid, c, accmode),
         Snap::Proc | Snap::System | Snap::Cgroup(_) if want_write => return Err(-13),
         _ => {}
     }
@@ -10441,9 +10451,9 @@ fn gen_pcache() -> Option<VnodeKind> {
 }
 
 /// A cgroupfs control file opened for writing: handle_write hands the bytes to cgroupfs.
-fn gen_cgroup_writable(pid: u32, cg: sched::cgroup::CgKey, f: cgroupfs::F, data: &Text) -> Option<VnodeKind> {
+fn gen_cgroup_writable(pid: u32, c: cgroupfs::Ctl, data: &Text) -> Option<VnodeKind> {
     let op = sched::ns::opener(pid)?;
-    let kind = snap_of(b"/tmp/.cgw", data, Snap::Set(SnapSet::Cgroup(cg, f)))?;
+    let kind = snap_of(b"/tmp/.cgw", data, Snap::Set(SnapSet::Cgroup(c)))?;
     let VnodeKind::TmpFile { idx, pos, ofd, .. } = kind else { return None };
     SNAP_OPENERS.lock()[idx] = Some(op);
     Some(VnodeKind::TmpFile { idx, pos, writable: true, ofd })
@@ -10862,7 +10872,7 @@ fn snap_right(w: SnapSet, who: &sched::ns::Opener) -> bool {
     const SYS_ADMIN: u32 = 21;
     match w {
         SnapSet::Oom(t, _) => who.capable(0, CAP_DAC_OVERRIDE) || who.euid() == sched::euid_of(t),
-        SnapSet::Cgroup(cg, _) => who.capable(0, CAP_DAC_OVERRIDE) || cg.hold().is_some_and(|h| who.fsuid() == sched::cgroup::dir_owner(h.id()).0),
+        SnapSet::Cgroup(_) => true, // at a write only (a reopen is a new open): `cgroupfs::write` asks once it knows that the cgroup still exists
         SnapSet::NsMap(_) => true, // `sched::ns::write_map` has rules of its own for both
         SnapSet::Hvs | SnapSet::DrmHold | SnapSet::Timer | SnapSet::AsFree | SnapSet::CallTrace => who.capable(0, SYS_ADMIN),
     }
@@ -10889,28 +10899,27 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
     if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), buf, n) } != 0 { return err_reply(-14); }
     let data = &data[..n];
     let Some(writer) = sched::ns::opener(pid) else { return err_reply(-1) };
-    // The cgroup may be gone, and its number may be another one's.
-    // So may the process.
+    // The process may be gone, and its number may be another one's.
     if let SnapSet::Oom(t, start) = w { if sched::task_start_ns(t) != Some(start) { return err_reply(-3); } }
-    let held = if let SnapSet::Cgroup(k, _) = w { let Some(h) = k.hold() else { return err_reply(-19) }; Some(h) } else { None };
-    {
+    let by = {
         let g = SNAP_OPENERS.lock();
         let Some(op) = g.get(idx).and_then(|o| o.as_ref()) else { return err_reply(-1) };
         if let SnapSet::NsMap(k) = w {
             let r = if k == 2 { sched::ns::write_setgroups(op, pid, data) } else { sched::ns::write_map(op, pid, k, data) };
             return if r < 0 { err_reply(r as i32) } else { val_reply(count as u64) };
         }
-        // cgroupfs::write asks the writer itself; for oom_score_adj Linux asks it only when the value goes down.
-        let opener_only = matches!(w, SnapSet::Oom(..) | SnapSet::Cgroup(..));
+        // For oom_score_adj Linux asks the writer only when the value goes down.
+        let opener_only = matches!(w, SnapSet::Oom(..));
         if !snap_right(w, op) || (!opener_only && !snap_right(w, &writer)) {
             return err_reply(-13);
         }
-    }
+        opener_cred(op)
+    };
     let mut s = data;
     while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
     let r: isize = match w {
         SnapSet::NsMap(_) => -22, // above
-        SnapSet::Cgroup(_, f) => held.as_ref().map_or(-19, |h| cgroupfs::write(pid, h.id(), f, data)),
+        SnapSet::Cgroup(c) => cgroupfs::write(pid, &by, c, data),
         SnapSet::Oom(tid, start) => {
             let (neg, digits) = match s.split_first() { Some((b'-', d)) => (true, d), _ => (false, s) };
             match snap_num(digits) {
@@ -11647,7 +11656,7 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
             p = write_lit(buf, p, b"\n");
         }
         let kb = |pages: usize| pages as u64 * KB_PER_PAGE;
-        let rows: [(&[u8], u64); 11] = [
+        let rows: [(&[u8], u64); 12] = [
             (b"VmPeak:\t", kb(mc.peak)),
             (b"VmSize:\t", kb(mc.size)),
             (b"VmHWM:\t", kb(mc.hwm)),
@@ -11658,6 +11667,7 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
             (b"VmData:\t", kb(mc.data)),
             (b"VmStk:\t", kb(mc.stk)),
             (b"VmExe:\t", kb(mc.exe)),
+            (b"VmPTE:\t", kb(sched::proc_page_tables(pid))),
             (b"VmSwap:\t", 0),
         ];
         for (k, v) in rows.iter() {
@@ -11668,6 +11678,13 @@ fn gen_proc_self_content(pid: u32, path: &[u8], buf: &mut [u8; TMP_BUF_SIZE]) ->
         p = write_lit(buf, p, b"Threads:\t");
         p = write_u32(buf, p, threads);
         p = write_lit(buf, p, b"\n");
+        if let Some((n, limit)) = sched::sigq_of(pid) {
+            p = write_lit(buf, p, b"SigQ:\t");
+            p = write_u32(buf, p, n);
+            p = write_lit(buf, p, b"/");
+            p = write_u64(buf, p, limit);
+            p = write_lit(buf, p, b"\n");
+        }
         return Some(p);
     }
 
@@ -11969,11 +11986,11 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             match cgroupfs::open(pid, lookup_path, flags) {
                 cgroupfs::Open::Err(e) => return err_reply(e),
                 cgroupfs::Open::Dir(k) => VnodeKind::SysBlock { dev: cgroupfs::DEV_BASE | k.slot(), level: cgroupfs::LVL, pos: 0, gen: k.gen() },
-                cgroupfs::Open::Read(k, d) => match snap_of(b"/tmp/.cgr", &d, Snap::Cgroup(k)) {
+                cgroupfs::Open::Read(c, d) => match snap_of(b"/tmp/.cgr", &d, Snap::Cgroup(c)) {
                     Some(v) => v,
                     None => return err_reply(-12),
                 },
-                cgroupfs::Open::Write(cg, f, d) => match gen_cgroup_writable(pid, cg, f, &d) {
+                cgroupfs::Open::Write(c, d) => match gen_cgroup_writable(pid, c, &d) {
                     Some(v) => v,
                     None => return err_reply(if d.oom() { -12 } else { -23 }),
                 },
@@ -13007,8 +13024,8 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             let id = ent.ofd;
             drop(tbls);
             let mut tmp = TMP_FILES.lock();
-            if let Snap::Cgroup(k) | Snap::Set(SnapSet::Cgroup(k, _)) = tmp[idx].snap() {
-                if !k.alive() { return err_reply(-19); } // ENODEV: the cgroup was removed
+            if let Snap::Cgroup(Some(c)) | Snap::Set(SnapSet::Cgroup(c)) = tmp[idx].snap() {
+                if !cgroupfs::there(c) { return err_reply(-19); } // ENODEV: the cgroup or its controller is gone
             }
             // `entry.len` is the EOF for every regular file. A read is served
             // whole (up to TMP_READ_MAX per call, which bounds how long the
@@ -15932,6 +15949,9 @@ pub fn eventfd_install(pid: u32, slot: usize, flags: u32) -> isize {
     fd as isize
 }
 
+/// A pidfd's entry for process `target`. Start time 0, which no process has, when it is already gone.
+fn pidfd_kind(target: u32) -> VnodeKind { VnodeKind::PidFd { pid: target, start: sched::process_start_ns(target).unwrap_or(0) } }
+
 /// Install a pidfd naming process `target` in `pid`'s table. `flags` may carry
 /// O_NONBLOCK (PIDFD_NONBLOCK); pidfds are always close-on-exec, as on Linux.
 /// The kernel has already checked that `target` is a live process.
@@ -15941,7 +15961,7 @@ pub fn install_pidfd(pid: u32, target: u32, flags: u32) -> isize {
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
     let fd = match tbl.alloc_fd() { Some(f) => f, None => return -24 };
-    tbl.fds.set(fd, FdEntry { kind: VnodeKind::PidFd { pid: target }, flags: stored, in_use: true, ofd: ofd::alloc() });
+    tbl.fds.set(fd, FdEntry { kind: pidfd_kind(target), flags: stored, in_use: true, ofd: ofd::alloc() });
     fd as isize
 }
 
@@ -16023,26 +16043,28 @@ pub fn cgroup_of_fd(pid: u32, fd: usize) -> Result<sched::cgroup::Held, i32> {
 /// the descriptor (naming pid 0) before the child exists, so a full table
 /// fails the clone instead of orphaning a child, and names the child here.
 pub fn pidfd_retarget(pid: u32, fd: usize, target: u32) {
+    let kind = pidfd_kind(target);
     if fd >= FD_NUMBER_CEIL { return; }
     let pid = sched::tgid_of(pid);
     let mut tbls = TblSlot::new();
     if let Some(tbl) = find_tbl(pid, &mut tbls) {
         if tbl.fds.used(fd) {
             if let VnodeKind::PidFd { .. } = tbl.fds[fd].kind {
-                tbl.fds[fd].kind = VnodeKind::PidFd { pid: target };
+                tbl.fds[fd].kind = kind;
             }
         }
     }
 }
 
-/// The process a pidfd names: `Ok(pid)`, `Err(-9)` for a closed fd, `Err(-22)`
-/// for an open fd that is not a pidfd (Linux's EBADF/EINVAL split).
-pub fn pidfd_target(pid: u32, fd: usize) -> Result<u32, i32> {
+/// The process a pidfd names: `Ok((pid, start time))`, `Err(-9)` for a closed fd, `Err(-22)`
+/// for an open fd that is not a pidfd (Linux's EBADF/EINVAL split). The number alone may by now
+/// be another process's: use it under a `sched::ProcessHold`, or ask `sched::process_is`.
+pub fn pidfd_target(pid: u32, fd: usize) -> Result<(u32, u64), i32> {
     if fd >= FD_NUMBER_CEIL { return Err(-9); }
     let pid = sched::tgid_of(pid);
     let kind = with_tbl(pid, |t| t.fds.get(fd).map(|e| e.kind)).flatten().ok_or(-9)?;
     match kind {
-        VnodeKind::PidFd { pid } => Ok(pid),
+        VnodeKind::PidFd { pid, start } => Ok((pid, start)),
         _ => Err(-22),
     }
 }
@@ -17235,7 +17257,7 @@ fn poll_vnode_key(kind: &VnodeKind) -> Option<u64> {
         VnodeKind::Mq { slot } => Some(mqueue::key(*slot)),
         VnodeKind::TimerFd { slot } => Some(timerfd_key(*slot)),
         // Exit / reap wake it keyed (sched exit paths, pidfd_reaped_wake).
-        VnodeKind::PidFd { pid } => Some(sched::poll_key(sched::poll_class::PIDFD, *pid)),
+        VnodeKind::PidFd { pid, .. } => Some(sched::poll_key(sched::poll_class::PIDFD, *pid)),
         // Signal posts wake the reader's group keyed (sched::signal_wake_key).
         VnodeKind::SignalFd { .. } => Some(sched::signal_wake_key(sched::current_tgid())),
         VnodeKind::Inotify { inst } => Some(inotify::key(*inst)),
@@ -17385,13 +17407,14 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Opti
             // description (a forked child's copy).
             (if pending != 0 { POLLIN } else { 0 }, 0, signalfd_wake_tag())
         }
-        VnodeKind::PidFd { pid } => {
+        VnodeKind::PidFd { pid, start } => {
             // Readable once the whole thread group is gone (Linux pidfd_poll:
             // EPOLLIN; plus EPOLLHUP once it has been reaped). The exit is a
             // one-time edge, so the seq is simply "exited" — an EPOLLET
             // interest (tokio's reaper registers this way) fires exactly once.
             let pid = *pid;
-            let (exited, reaped) = sched::process_exit_state(pid);
+            // Another process with that number: ours was reaped before.
+            let (exited, reaped) = sched::process_exit_state_of(pid, *start);
             let ev = if reaped { POLLIN | POLLHUP } else if exited { POLLIN } else { 0 };
             (ev, exited as u64, sched::poll_tag(sched::poll_class::PIDFD, pid))
         }
@@ -19111,8 +19134,17 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
         VnodeKind::TmpFile { idx, .. } => {
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
+            if let Snap::Cgroup(Some(c)) | Snap::Set(SnapSet::Cgroup(c)) = tmp[idx].snap() {
+                drop(tmp); // the file, not the text that was made of it
+                let r = cgroupfs::fchown_file(pid, c, uid, gid);
+                return if r < 0 { err_reply(r as i32) } else { ok_reply() };
+            }
             let o = tmp_owner(&tmp, idx);
             apply_chown(&mut tmp, o, &cred, uid, gid)
+        }
+        VnodeKind::SysBlock { dev, gen, .. } if cgroupfs::is_dev(dev) => {
+            let r = cgroupfs::fchown_dir(pid, cgroupfs::dev_key(dev, gen), uid, gid);
+            if r < 0 { err_reply(r as i32) } else { ok_reply() }
         }
         VnodeKind::MountedFile { port, file_id } => {
             let mut proxy = Message::empty();
@@ -19370,16 +19402,24 @@ fn host_root_of(pid: u32) -> bool {
     sched::euid_of(pid) == 0 && sched::ns::userns_of(pid) == 0
 }
 
+fn id_view(ns: sched::ns::NsId) -> xattr::IdView {
+    if ns == 0 { return xattr::IdView::HOST; }
+    let sv = sched::ns::view_of_ns(ns);
+    xattr::IdView { ns: sv.ns, n: sv.n, ext: sv.ext }
+}
+
+/// The credentials a file was opened with, for the owner's and the capability check (without supplementary groups).
+fn opener_cred(op: &sched::ns::Opener) -> xattr::Cred {
+    xattr::Cred::new(op.fsuid(), op.egid()).with_ns(id_view(op.userns()), op.caps())
+}
+
 /// Attach the caller's user-namespace view and effective capabilities to
 /// `c` from an already-read snapshot (no run-queue access). `real` = the
 /// `access(2)` flavour: capabilities follow the REAL uid (Linux
 /// `access_override_creds`).
 fn cred_with_snap(c: xattr::Cred, s: &sched::CredSnap, real: bool) -> xattr::Cred {
     let ns = s.userns;
-    let v = if ns == 0 { xattr::IdView::HOST } else {
-        let sv = sched::ns::view_of_ns(ns);
-        xattr::IdView { ns: sv.ns, n: sv.n, ext: sv.ext }
-    };
+    let v = id_view(ns);
     let caps = if !real || s.euid == c.euid { s.caps[0] }
         else if sched::ns::root_k(ns) == Some(c.euid) { s.caps[1] } else { 0 };
     c.with_ns(v, caps)

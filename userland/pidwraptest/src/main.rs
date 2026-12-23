@@ -6,6 +6,7 @@
 //!               a dead group leader whose member survives, a dead session leader whose member
 //!               survives, and an unreaped zombie) is ever handed out
 //!   full     -- with every pid in use fork fails with EAGAIN, and works again after the children are reaped
+//!   pidfd    -- a pidfd names its process only: ESRCH and POLLHUP after the reap, also when the number is in use again
 //!   settid   -- clone3 set_tid: claims a free pid, EEXIST for a live one, EINVAL at/after pid_max
 //!
 //! Prints `<case>: PASS|FAIL ...` and `PIDWRAPTEST: PASS` or `PIDWRAPTEST: FAIL n`; the exit status is the
@@ -211,12 +212,60 @@ fn case_settid() -> u32 {
     else { fail("settid", format!("want={want}{note}")) }
 }
 
+fn case_pidfd() -> u32 {
+    const PIDFD_OPEN: i64 = 434;
+    const PIDFD_SEND_SIGNAL: i64 = 424;
+    const PIDFD_GETFD: i64 = 438;
+    let mut f = 0;
+    let mut note = String::new();
+    let mut check = |ok: bool, what: String| if !ok { f += 1; note += " "; note += &what; };
+    let spawn = |tids: Option<[i32; 1]>| -> i64 {
+        let mut a = CloneArgs { exit_signal: 17, ..Default::default() };
+        if let Some(t) = &tids { a.set_tid = t.as_ptr() as u64; a.set_tid_size = 1; }
+        let r = unsafe { syscall(SYS_CLONE3, &a as *const CloneArgs, std::mem::size_of::<CloneArgs>()) };
+        if r == 0 { loop { unsafe { pause(); } } }
+        r
+    };
+    let neg = |r: i64| if r < 0 { -(errno() as i64) } else { r };
+    let hup = |fd: i64| -> i16 {
+        #[repr(C)]
+        struct P { fd: i32, events: i16, revents: i16 }
+        extern "C" { fn poll(p: *mut P, n: u64, ms: i32) -> i32; }
+        let mut p = P { fd: fd as i32, events: 1, revents: 0 };
+        unsafe { poll(&mut p, 1, 0); }
+        p.revents
+    };
+    let first = spawn(None);
+    if first <= 0 { return fail("pidfd", format!("clone3 {}", neg(first))); }
+    let fd = unsafe { syscall(PIDFD_OPEN, first, 0u64) };
+    check(fd >= 0, format!("open={}", neg(fd)));
+    check(hup(fd) == 0, "live process reads as gone".into());
+    check(unsafe { syscall(PIDFD_SEND_SIGNAL, fd, 0u64, 0u64, 0u64) } == 0, "live signal 0".into());
+    killreap(first as i32);
+    let second = spawn(Some([first as i32]));
+    check(second == first, format!("second={}", neg(second)));
+    if second == first {
+        let sig = neg(unsafe { syscall(PIDFD_SEND_SIGNAL, fd, 9u64, 0u64, 0u64) });
+        check(sig == -3, format!("signal={sig}"));
+        let get = neg(unsafe { syscall(PIDFD_GETFD, fd, 0u64, 0u64) });
+        check(get == -3, format!("getfd={get}"));
+        let ev = hup(fd);
+        check(ev & 0x11 == 0x11, format!("poll={ev:#x}"));
+        // The process of that number is untouched, and a pidfd of its own works.
+        let own = unsafe { syscall(PIDFD_OPEN, second, 0u64) };
+        check(own >= 0 && hup(own) == 0, "own pidfd".into());
+        check(unsafe { syscall(PIDFD_SEND_SIGNAL, own, 0u64, 0u64, 0u64) } == 0, "own signal 0".into());
+        killreap(second as i32);
+    }
+    if f == 0 { pass("pidfd", "names one process".into()) } else { fail("pidfd", note) }
+}
+
 fn main() {
     // Orphaned grandchildren (case wrap) must reparent to us, not init, so killreap() collects them and no pid,
     // pgid or sid stays held until init's 250 ms poll reaps them (case full).
     let sub = unsafe { prctl(36 /* PR_SET_CHILD_SUBREAPER */, 1u64, 0u64, 0u64, 0u64) };
     let which = std::env::args().nth(1);
-    let cases: [(&str, fn() -> u32); 4] = [("sysctl", case_sysctl), ("wrap", case_wrap), ("full", case_full), ("settid", case_settid)];
+    let cases: [(&str, fn() -> u32); 5] = [("sysctl", case_sysctl), ("wrap", case_wrap), ("full", case_full), ("settid", case_settid), ("pidfd", case_pidfd)];
     let mut failures = if sub == 0 { 0 } else { fail("subreaper", format!("prctl errno {}", errno())) };
     let mut ran = 0;
     for (n, f) in cases {
