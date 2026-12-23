@@ -13814,13 +13814,14 @@ fn write_refused(ty: &str, source: Option<&str>) -> bool {
 }
 
 /// FSCONFIG_CMD_CREATE: the type-level checks mount(2) makes (a source for device-backed
-/// types; CAP_SYS_ADMIN in the initial user namespace unless the type is FS_USERNS_MOUNT; EROFS, see `write_refused`).
+/// types; CAP_SYS_ADMIN in the initial user namespace unless the type is FS_USERNS_MOUNT, over the namespace it shows if it does; EROFS, see `write_refused`).
 fn fsctx_create(id: u32, phase: vfs::fsctx::Phase) -> isize {
     use vfs::fsctx::Phase;
     if phase != Phase::Config { return -16; }
     let denied = !may_mount();
     let Some((ty, source, ro)) = vfs::fsctx::with(id, |c| (c.ty.name, c.cx.source.clone(), c.cx.ro_req == Some(true))) else { return -9 };
     let no_write = !ro && write_refused(ty, source.as_deref());
+    let denied = denied || !may_show_ns(ty);
     vfs::fsctx::with(id, |c| {
         let flags = c.ty.flags;
         let r = if flags & fscore::FsTypeFlags::REQUIRES_DEV != 0 && c.cx.source.is_none() {
@@ -13910,6 +13911,19 @@ fn sys_fsmount(fs_fd: usize, flags: usize, attr: usize) -> isize {
     if attr & !KNOWN != 0 || (attr & 0x10 != 0 && attr & 0x20 != 0) { return -22; }
     if !may_mount() && !(sched::current_mntns() != 0 && mnt_may_mount(sched::current_mntns())) { return -1; }
     let id = match vfs::fsctx_target(current_pid(), fs_fd as u32 as usize) { Ok(i) => i, Err(e) => return e as isize };
+    let mut m = 0usize;
+    if attr & 0x1 != 0 { m |= MS_RDONLY_F; }
+    if attr & 0x2 != 0 { m |= 2; }
+    if attr & 0x4 != 0 { m |= 4; }
+    if attr & 0x8 != 0 { m |= 8; }
+    if attr & 0x10 != 0 { m |= MS_NOATIME_F; }
+    if attr & 0x20 != 0 { m |= MS_STRICTATIME_F; }
+    if attr & 0x80 != 0 { m |= MS_NODIRATIME_F; }
+    if attr & 0x200000 != 0 { m |= vfs::MS_NOSYMFOLLOW; }
+    // A refusal leaves the context as it is.
+    if let Some((ty, ro)) = vfs::fsctx::with(id, |c| (c.ty.name, c.cx.ro_req == Some(true))) {
+        if !may_reveal(sched::current_mntns(), ty, vfs::ms_to_mnt(0, m | if ro { MS_RDONLY_F } else { 0 }, false)) { return -1; }
+    }
     let snap = match vfs::fsctx::with(id, |c| {
         if c.phase == Phase::Consumed { return Err(-16); } // EBUSY: already fsmounted
         if c.phase != Phase::Created { return Err(-22); }
@@ -13918,15 +13932,7 @@ fn sys_fsmount(fs_fd: usize, flags: usize, attr: usize) -> isize {
         Ok((c.cx.clone(), c.ty, c.name.clone(), c.owner, c.pins.clone()))
     }) { Some(Ok(x)) => x, Some(Err(e)) => return e, None => return -9 };
     let (cx, ty, name, owner, pins) = snap;
-    let mut m = 0usize;
-    if attr & 0x1 != 0 || cx.ro_req == Some(true) { m |= MS_RDONLY_F; }
-    if attr & 0x2 != 0 { m |= 2; }
-    if attr & 0x4 != 0 { m |= 4; }
-    if attr & 0x8 != 0 { m |= 8; }
-    if attr & 0x10 != 0 { m |= MS_NOATIME_F; }
-    if attr & 0x20 != 0 { m |= MS_STRICTATIME_F; }
-    if attr & 0x80 != 0 { m |= MS_NODIRATIME_F; }
-    if attr & 0x200000 != 0 { m |= vfs::MS_NOSYMFOLLOW; }
+    if cx.ro_req == Some(true) { m |= MS_RDONLY_F; }
     let nid = match vfs::fsctx::create(ty, &name, Phase::Mount, Vec::new(), owner) { Ok(i) => i, Err(e) => { vfs::fsctx::drop_pins(pins.into_iter().map(|p| p.1)); return e as isize } };
     vfs::fsctx::with(nid, |c| { c.cx = cx; c.mflags = m; c.pins = pins; });
     let fd = vfs::install_fsctx(current_pid(), nid, flags & FSMOUNT_CLOEXEC != 0);
@@ -14255,18 +14261,12 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         b"tmpfs" => {}
         b"proc" | b"sysfs" => {
             let fs: &'static str = if &fstype[..] == b"proc" { "proc" } else { "sysfs" };
-            // Linux mnt_already_visible: a mounter whose user namespace is not
-            // the initial one may mount proc/sysfs only if an unobstructed one
-            // is already fully visible in this mount namespace.
-            if sched::ns::current_userns() != 0 && !vfs::mnt::fully_visible(mns, fs, mflags0) { return -1; }
+            if !may_reveal(mns, fs, mflags0) { return -1; } // EPERM
             let root: &[u8] = if fs == "proc" { b"/proc" } else { b"/sys" };
             return match vfs::mnt::add_mount(mns, &tns, root, 0, fs, fs.as_bytes(), mflags0) { Ok(_) => 0, Err(e) => e as isize };
         }
         b"mqueue" | b"cgroup2" => {
-            // They show the caller's IPC or cgroup namespace: Linux asks for CAP_SYS_ADMIN over its owner.
-            let owner = if &fstype[..] == b"mqueue" { sched::ns::owner_userns(3, sched::ns::ipcns_of(current_pid())) }
-                        else { sched::ns::cgns_owner(sched::ns::current_cgns()) };
-            if !sched::caps::ns_capable_in(owner, 21) { return -1; } // EPERM
+            if !may_show_ns(ty.def().entry.name) { return -1; } // EPERM
             let (fs, root): (&'static str, &[u8]) = if &fstype[..] == b"mqueue" { ("mqueue", b"/dev/mqueue") } else { ("cgroup2", b"/sys/fs/cgroup") };
             return match vfs::mnt::add_mount(mns, &tns, root, 0, fs, fs.as_bytes(), mflags0) {
                 Ok(_) => { if fs == "cgroup2" { vfs::cgroupfs::set_mounted(); } 0 }
@@ -14293,6 +14293,22 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     // The instance lives while a mount holds a reference; a failed attach
     // leaves it with none, so putting it destroys it.
     match r { Ok(_) => 0, Err(e) => { vfs::mnt::sb_put(sb); e as isize } }
+}
+
+/// A file system that shows the caller's IPC or cgroup namespace: Linux asks for CAP_SYS_ADMIN over its owner.
+fn may_show_ns(ty: &str) -> bool {
+    let owner = match ty {
+        "mqueue" => sched::ns::owner_userns(3, sched::ns::ipcns_of(current_pid())),
+        "cgroup2" => sched::ns::cgns_owner(sched::ns::current_cgns()),
+        _ => return true,
+    };
+    sched::caps::ns_capable_in(owner, 21)
+}
+/// Linux `mount_too_revealing`: may the caller mount `ty` with the flags `fl` in its mount namespace `mns`? proc and sysfs only
+/// where one is fully visible already, unless the caller is in the initial user namespace.
+fn may_reveal(mns: sched::ns::NsId, ty: &str, fl: u8) -> bool {
+    mns == 0 || !matches!(ty, "proc" | "sysfs") || sched::ns::current_userns() == 0
+        || vfs::mnt::fully_visible(mns, if ty == "proc" { "proc" } else { "sysfs" }, fl)
 }
 
 /// umount2(2) in a namespace other than the initial one.
