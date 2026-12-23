@@ -28,6 +28,7 @@ mod orphanreuse;
 mod ostree;
 mod trunc;
 mod umountbusy;
+mod romap;
 mod umlazy;
 mod umlazy2;
 mod wberr;
@@ -119,6 +120,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 return stress::stress(dir, n(3, 60), n(4, 8));
             }
             b"umountbusy" => return umountbusy::umountbusy(dir),
+            b"romap" => return romap::romap(dir),
             b"umlazy" => return umlazy::umlazy(dir),
             b"umlazydl" => return umlazy2::umlazydl(dir),
             b"umlazysync" => return umlazy2::umlazysync(dir),

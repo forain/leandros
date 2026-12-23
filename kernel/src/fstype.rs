@@ -300,7 +300,8 @@ impl fscore::fast::FastFs for ServeFast {
     // its blocks are allocated or reserved here and an error (ENOSPC) is the store's SIGBUS. Every other one is not asked.
     fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool {
         // A mount being torn down answers like its page faults: the sleeping call below fails, SIGBUS.
-        !self.remote && fscore::serve::get(port).map_or(true, |sv| sv.fs.wants_page_mkwrite())
+        // So does a read-only one (a mapping older than the remount): the store must not dirty a page nobody will write.
+        !self.remote && fscore::serve::get(port).map_or(true, |sv| sv.fs.wants_page_mkwrite() || sv.is_ro())
     }
     fn page_mkwrite_sleep(&self, port: u32, ino: u64, pgoff: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -5 };
@@ -558,7 +559,7 @@ pub fn finalize_serve_mounts() -> Vec<(alloc::string::String, fscore::syncer::Ou
 }
 
 /// `RemountFn` of the generic Serve types: going read-only writes everything back and has the server finish (the same steps
-/// as an unmount, the mount stays); EBUSY with a file open for writing, and any error leaves the mount read-write. No type can
+/// as an unmount, the mount stays); EBUSY with a file open for writing or mapped shared and writable, and any error leaves the mount read-write. No type can
 /// go read-write yet: EROFS, so that the caller is not told of a change that did not happen.
 pub(crate) fn remount_serve(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, _data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
     let sv = fscore::serve::get(port)?;

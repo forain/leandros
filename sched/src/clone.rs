@@ -655,6 +655,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             return -11; // EAGAIN
         }
         drop(rq);
+        drop(walks); // the child can be found now; not held over the wait for a vfork child
         super::wake_up_an_idle_cpu();
         crate::prof::stamp(50);
 

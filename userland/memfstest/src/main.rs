@@ -767,7 +767,10 @@ unsafe fn remount_ro() {
     if !fresh(b"\0") { verdict(b"remount_ro_mount", false); return; }
     let fd = openp(b"/tmp/memfsmnt2/w\0", O_CREAT | O_RDWR, 0o644);
     verdict(b"remount_ro_ebusy_with_writer", remnt(M2, MS_RDONLY, b"\0") == EBUSY);
+    let m = syscall6(MMAP, 0, 4096, 3, 1, fd as usize, 0);
     closef(fd);
+    verdict(b"remount_ro_ebusy_with_mapping", m > 0 && remnt(M2, MS_RDONLY, b"\0") == EBUSY);
+    if m > 0 { syscall3(nr::MUNMAP, m as usize, 4096, 0); }
     verdict(b"remount_ro_ok", remnt(M2, MS_RDONLY, b"\0") == 0);
     verdict(b"remount_ro_creat_erofs", openp(b"/tmp/memfsmnt2/w2\0", O_CREAT | O_RDWR, 0o644) == EROFS);
     let w2 = if remnt(M2, 0, b"\0") == 0 { openp(b"/tmp/memfsmnt2/w2\0", O_CREAT | O_RDWR, 0o644) } else { -1 };

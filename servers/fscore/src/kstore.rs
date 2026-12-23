@@ -71,6 +71,7 @@ impl PageStore for KStore {
         let mut n = 0usize;
         pc::take_dirty_with(lo, hi, mapped, out.len(), &mut |d| { out[n] = to_wb(&d); n += 1; })
     }
+    fn mapped_writable(&self, lo: u64, hi: u64) -> bool { sched::shared_writable_in(lo, hi) }
     fn wb_epoch(&self) -> u64 { pc::wb_epoch_next() }
     fn take_dirty_from(&self, s: &WbScan, out: &mut [WbPage]) -> Option<usize> {
         let mut n = 0usize;

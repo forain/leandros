@@ -3678,6 +3678,13 @@ impl AddressSpace {
         true
     }
 
+    /// Is there a shared mapping of a file whose page-cache key is in `[lo, hi]` that is writable or that mprotect may make
+    /// writable?
+    pub fn maps_maywrite_in(&self, lo: u64, hi: u64) -> bool {
+        self.regions.iter().flatten().any(|r| r.map_flags & MAP_SHARED != 0 && r.map_flags & MAP_NOMAYWRITE == 0
+            && r.vmo == 0 && is_file_backed(r.file_cap) && (lo..=hi).contains(&file_key(r.file_cap)))
+    }
+
     /// Does any VMA overlapping `[addr, addr+len)` carry [`MAP_NOMAYWRITE`]?
     pub fn range_nomaywrite(&self, addr: usize, len: usize) -> bool {
         let addr = addr & !(PAGE_SIZE - 1);
