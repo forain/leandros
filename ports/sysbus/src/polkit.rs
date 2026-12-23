@@ -27,6 +27,10 @@ const PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 
 type Subject = (String, HashMap<String, OwnedValue>);
 
+/// polkit's AuthorizationResult (is_authorized, is_challenge, details). `CheckAuthorization` returns one value, this struct; without the
+/// outer tuple the reply would carry its three fields as three values, which libpolkit does not read.
+type Answer = ((bool, bool, HashMap<String, String>),);
+
 fn log(msg: std::fmt::Arguments<'_>) {
     crate::log("polkit", msg)
 }
@@ -241,7 +245,7 @@ impl Authority {
         details: HashMap<String, String>,
         _flags: u32,
         _cancellation_id: String,
-    ) -> (bool, bool, HashMap<String, String>) {
+    ) -> Answer {
         let uid = match subject_uid(&subject) {
             Some(u) => Some(u),
             None => bus_name_uid(conn, &subject).await,
@@ -262,7 +266,7 @@ impl Authority {
             subject.0,
             if authorized { "yes" } else { "no" }
         ));
-        (authorized, false, HashMap::new())
+        ((authorized, false, HashMap::new()),)
     }
 
     fn cancel_check_authorization(&self, _cancellation_id: String) {}
@@ -396,6 +400,19 @@ mod tests {
             assert!(!user_volume(&v, &format!("# comment\n\n{l} auto defaults 0 0\n")), "{l}");
         }
         assert!(user_volume(&v, "#LABEL=My\\040Stick /a\nLABEL=other /b\nproc /proc proc\n/dev/zero /c\n"));
+    }
+
+    #[test]
+    fn the_answer_is_one_struct() {
+        let wire = |m: zbus::Result<zbus::Message>| {
+            let m = m.unwrap();
+            let d = m.data();
+            d.windows(10).any(|w| w == b"(bba{ss})\0")
+        };
+        let build = || zbus::Message::signal("/a", "a.b", "C").unwrap();
+        let a: Answer = ((true, false, HashMap::new()),);
+        assert!(wire(build().build(&a)));
+        assert!(!wire(build().build(&a.0)), "control: three values");
     }
 
     #[test]
