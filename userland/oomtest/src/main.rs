@@ -2127,6 +2127,52 @@ fn case_failsites() -> u32 {
         off();
         match r { Ok(()) => println!("failsites: defer ok (fired {})", fired() - n0), Err(e) => { println!("failsites: FAIL defer: {e}"); bad.push("defer".into()); } }
     }
+    // unmaplist: munmap, madvise and a mapping over the old one have no memory for the list of the pages they take out. The
+    // pages must all come back, those of a shared object too, and none twice.
+    {
+        extern "C" { fn madvise(a: *mut u8, l: usize, adv: i32) -> i32; }
+        const N: usize = 4096;
+        let len = N * 4096;
+        let fill = |flags: i32| -> Result<*mut u8, String> {
+            let m = unsafe { mmap(std::ptr::null_mut(), len, 3, flags, -1, 0) } as *mut u8;
+            if m as isize == -1 { return Err(format!("mmap errno {}", errno())); }
+            for p in (0..len).step_by(4096) { unsafe { m.add(p).write_volatile(0x5A); } }
+            Ok(m)
+        };
+        let round = |arm: &str, flags: i32| -> Result<(), String> {
+            let m = fill(flags)?;
+            if std::fs::write(P, arm).is_err() { return Err("cannot arm".into()); }
+            let r = unsafe { madvise(m as _, len / 2, 4 /* MADV_DONTNEED */) };
+            off();
+            if r != 0 { return Err(format!("madvise errno {}", errno())); }
+            if flags & 2 != 0 && (0..len / 2).step_by(4096).any(|p| unsafe { m.add(p).read_volatile() } != 0) { return Err("madvise left old data".into()); }
+            if std::fs::write(P, arm).is_err() { return Err("cannot arm".into()); }
+            let q = unsafe { mmap(m as _, len / 4, 3, 0x32, -1, 0) }; // MAP_FIXED over the first quarter
+            let u = unsafe { munmap((m as usize + len / 4) as _, len - len / 4) };
+            off();
+            let zero = q as usize == m as usize && (0..len / 4).step_by(4096).all(|p| unsafe { m.add(p).read_volatile() } == 0);
+            unsafe { munmap(m as _, len / 4); }
+            if !zero || u != 0 { return Err(format!("mmap over it: zero={zero}, munmap {u}")); }
+            Ok(())
+        };
+        let n0 = fired();
+        let mut r = Ok(());
+        for arm in ["1+ unmaplist", "2+ unmaplist", "9+ unmaplist"] {
+            for flags in [0x22, 0x21] { if r.is_ok() { r = round(arm, flags).map_err(|e| format!("{arm} flags {flags:#x}: {e}")); } }
+        }
+        let hits = fired() - n0;
+        if r.is_ok() && hits == 0 { r = Err("the site never fired".into()); }
+        if r.is_ok() {
+            let free = || meminfo("MemFree:");
+            let before = free();
+            for _ in 0..8 { if r.is_ok() { r = round("1+ unmaplist", 0x21).and_then(|_| round("1+ unmaplist", 0x22)); } }
+            // 256 MiB went through; losing the lists would keep it all.
+            let lost = before.saturating_sub(free());
+            if r.is_ok() && lost > 64 << 10 { r = Err(format!("{lost} KiB did not come back")); }
+        }
+        off();
+        match r { Ok(()) => println!("failsites: unmaplist ok (fired {hits})"), Err(e) => { println!("failsites: FAIL unmaplist: {e}"); bad.push("unmaplist".into()); } }
+    }
     if bad.is_empty() { pass("failsites", format!("sites={:?}", st())) } else { fail("failsites", bad.join(" ")) }
 }
 
