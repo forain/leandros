@@ -500,6 +500,52 @@ fn proc_dirs(t: &mut T) {
     um(&a);
 }
 
+/// Socket files: bind makes one, so a read-only mount refuses it, and connect finds the one on the mount.
+fn sockets(t: &mut T) {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let (a, c) = (d("a"), d("c"));
+    let r = [&a, &c].map(|x| mnt(&["-t", "tmpfs", "none", x]).0);
+    let (top, m, free) = (format!("{a}/top"), format!("{a}/m"), format!("{a}/free"));
+    for x in [&top, &m, &free] { let _ = fs::create_dir(x); }
+    let live = UnixListener::bind(format!("{top}/live"));
+    let e = |r: std::io::Result<UnixListener>| r.err().map_or(0, errno_of);
+    for (to, l) in [(m.clone(), format!("{c}/abs")), ("m".into(), format!("{a}/rel")), ("../free".into(), format!("{top}/out")), (a.clone(), format!("{c}/up"))] {
+        let _ = std::os::unix::fs::symlink(to, l);
+    }
+    let b = mnt(&["-o", "bind,ro", &top, &m]);
+    t.check("mo_sock_mount", r == [0, 0] && b.0 == 0 && live.is_ok(), (r, &b));
+    let names = [("path", m.clone()), ("proc", format!("/proc/self/root{m}")), ("abs", format!("{c}/abs")), ("rel", format!("{a}/rel")), ("up", format!("{c}/up/m"))];
+    let all = |t: &mut T, pre: &str| for (name, dir) in &names {
+        let r = (e(UnixListener::bind(format!("{dir}/new"))), e(UnixListener::bind(format!("{dir}/live"))), e(UnixListener::bind(format!("{dir}/no/new"))));
+        t.check(&format!("{pre}_{name}_bind"), r == (30, 98, 2), r);
+        let r = UnixStream::connect(format!("{dir}/live")).err().map(errno_of);
+        t.check(&format!("{pre}_{name}_connect"), r.is_none(), r);
+        // A link that leaves the mount.
+        let r = e(UnixListener::bind(format!("{dir}/out/{name}")));
+        t.check(&format!("{pre}_{name}_out"), r == 0 && fs::remove_file(format!("{free}/{name}")).is_ok(), r);
+    };
+    all(t, "mo_sock");
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        if unsafe { unshare(0x20000) } != 0 { println!("mo_sock_ns: SKIP ({})", std::io::Error::last_os_error()); exit(0); }
+        let mut t = T { fails: 0 };
+        all(&mut t, "mo_sock_ns");
+        exit((t.fails != 0) as i32);
+    }
+    let mut st = -1;
+    if pid > 0 { unsafe { waitpid(pid, &mut st, 0); } }
+    t.check("mo_sock_ns", st == 0, (pid, st));
+    let r = unsafe { mount(cs("none").as_ptr(), cs(&m).as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND, std::ptr::null()) };
+    let w = e(UnixListener::bind(format!("{c}/abs/new")));
+    t.check("mo_sock_writable", r == 0 && w == 0 && fs::metadata(format!("{top}/new")).is_ok(), (r, w));
+    um(&m);
+    let left = fs::read_dir(&m).map_or(99, |d| d.count());
+    t.check("mo_sock_covered_empty", left == 0, left);
+    drop(live); // it keeps the mount busy
+    um(&c);
+    um(&a);
+}
+
 /// `proc /proc proc nosuid,nodev,noexec`, as every distribution has it: the files that /proc/self/fd/N and /proc/self/exe name
 /// are not on it.
 fn proc_flags(t: &mut T) {
@@ -684,6 +730,7 @@ fn main() {
     set_id(&mut t);
     nodev_of_which(&mut t);
     proc_dirs(&mut t);
+    sockets(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);

@@ -6560,6 +6560,8 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
         // this absolute VFS-served path. NUL-terminated; one slot per argument
         // (rename/link may need either, or both, redirected).
         let mut redir: [Option<Vec<u8>>; 2] = [None, None];
+        // The context of an argument that was redirected rests meanwhile: the call goes on elsewhere.
+        let mut resting: [Option<mnt::CallCtx>; 2] = [None, None];
         let out = loop {
             let mut b0: Vec<u8> = Vec::new();
             let mut b1: Vec<u8> = Vec::new();
@@ -6611,6 +6613,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                             if let Some((id, fl)) = on {
                                 mnt::callctx_set(me, mnt::CallCtx { ptr: n.as_ptr() as usize, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None });
                             }
+                            rest_ctx(&mut resting[k], me, arg(msg, *i) as usize);
                             redir[k] = Some(n);
                             moved = true;
                         }
@@ -6646,12 +6649,13 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                             if let Some(n) = link_redirect_next(c) { found = Some(n); break; }
                         }
                         if let Some(n) = found {
-                            let (mut n, on) = match redirect_mount(n) { Ok(r) => r, Err(e) => { sched::set_strict_links(was_strict); clear_redir(&redir); return err_reply(e); } };
+                            let (mut n, on) = match redirect_mount(n) { Ok(r) => r, Err(e) => { sched::set_strict_links(was_strict); clear_redir(&redir, resting); return err_reply(e); } };
                             n.push(0);
                             if let Some(old) = &redir[k] { mnt::callctx_clear(me, old.as_ptr() as usize); }
                             if let Some((id, fl)) = on {
                                 mnt::callctx_set(me, mnt::CallCtx { ptr: n.as_ptr() as usize, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None });
                             }
+                            rest_ctx(&mut resting[k], me, arg(msg, *i) as usize);
                             redir[k] = Some(n);
                             moved = true;
                             break;
@@ -6668,7 +6672,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             break r;
         };
         sched::set_strict_links(was_strict);
-        clear_redir(&redir);
+        clear_redir(&redir, resting);
         return out;
     }
     let r = dispatch(msg, caller_pid);
@@ -6676,9 +6680,19 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
     r
 }
 
-/// The contexts of redirected paths go with the paths.
-fn clear_redir(redir: &[Option<Vec<u8>>; 2]) {
-    for p in redir.iter().flatten() { mnt::callctx_clear(sched::current_pid(), p.as_ptr() as usize); }
+/// The contexts of redirected paths go with the paths, and those of the caller's come back.
+fn clear_redir(redir: &[Option<Vec<u8>>; 2], resting: [Option<mnt::CallCtx>; 2]) {
+    let me = sched::current_pid();
+    for p in redir.iter().flatten() { mnt::callctx_clear(me, p.as_ptr() as usize); }
+    for c in resting.into_iter().flatten() { mnt::callctx_set(me, c); }
+}
+
+/// Take the context of the path at `ptr` out for now.
+fn rest_ctx(to: &mut Option<mnt::CallCtx>, me: u32, ptr: usize) {
+    if let Some(c) = mnt::callctx_get(me, ptr) {
+        mnt::callctx_clear(me, ptr);
+        *to = Some(c);
+    }
 }
 
 /// Where a symbolic link led, `n`, as the path of the file system that is mounted there, and the alias or bind mount of
@@ -18260,20 +18274,41 @@ fn link_redirect_next(cur: &[u8]) -> Option<Vec<u8>> {
 /// path is on no mount server). Sockets on mounted filesystems (f2fs) are a
 /// real S_IFSOCK inode plus an in-memory (path, inode) -> listener table
 /// (`mounted_sock_bind`).
-pub fn unix_bind_node(pid: u32, path: &[u8], sock_id: u64) -> i32 { unix_bind_node_d(pid, path, sock_id, 0) }
-fn unix_bind_node_d(pid: u32, path: &[u8], sock_id: u64, depth: u32) -> i32 {
-    let resolved = match tmp_resolve_links(path, false) {
+///
+/// The path may lie in a mount with flags, and a link may lead into one: read-only is -30 EROFS, unless the name exists.
+pub fn unix_bind_node(pid: u32, path: &[u8], sock_id: u64) -> i32 { unix_on_mount(path, |on| unix_bind_node_d(pid, path, sock_id, 0, on)) }
+
+/// `f` with the mount that the call's path `path` lies in, `(id, flags)`. The context of the path rests meanwhile: the calls
+/// to the file system register their own.
+fn unix_on_mount<R>(path: &[u8], f: impl FnOnce(Option<(u32, u8)>) -> R) -> R {
+    let me = sched::current_pid();
+    let mut c = None;
+    rest_ctx(&mut c, me, path.as_ptr() as usize);
+    let r = f(c.as_ref().map(|c| (c.mnt_id, c.hidden_flags.unwrap_or_else(|| mnt::flags_of(c.ns.unwrap_or_else(sched::current_mntns), c.mnt_id)))));
+    if let Some(c) = c { mnt::callctx_set(me, c); }
+    r
+}
+
+/// The links of the old tmpfs in `path` resolved, and the mount where that ends: `on`, if there were none.
+fn unix_tmp_links(path: &[u8], follow: bool, on: Option<(u32, u8)>) -> Result<(Vec<u8>, Option<(u32, u8)>), i32> {
+    let r = tmp_resolve_links(path, follow)?;
+    if r == strip_trailing_slash(path) { Ok((r, on)) } else { redirect_mount(r) }
+}
+
+fn unix_bind_node_d(pid: u32, path: &[u8], sock_id: u64, depth: u32, on: Option<(u32, u8)>) -> i32 {
+    let (resolved, on) = match unix_tmp_links(path, false, on) {
         Ok(v)  => v,
         Err(e) => return e,
     };
+    let ro = on.map_or(false, |m| m.1 & mnt::MNT_RDONLY != 0);
     let rpath = &resolved[..];
     let tpath = match tmpfs_path(rpath) {
         Some(p) => p,
         None    => {
-            let r = mounted_sock_bind(rpath, sock_id);
+            let r = mounted_sock_bind(rpath, sock_id, on);
             if r != sched::LINK_REDIRECT_ERR { return r; }
             return match link_redirect_next(rpath) {
-                Some(n) if depth < 8 => unix_bind_node_d(pid, &n, sock_id, depth + 1),
+                Some(n) if depth < 8 => match redirect_mount(n) { Ok((n, on)) => unix_bind_node_d(pid, &n, sock_id, depth + 1, on), Err(e) => e },
                 _ => -2,
             };
         }
@@ -18284,6 +18319,7 @@ fn unix_bind_node_d(pid: u32, path: &[u8], sock_id: u64, depth: u32) -> i32 {
     let mut tmp = TMP_FILES.lock();
     // A socket node is an entry like any other: write + search on the parent.
     if let Err(e) = tmp_create_gate(&tmp, tpath, &cred) { return e; }
+    if ro { return -30; } // EROFS
     let idx = match tmp_free_slot(&mut *tmp) {
         Some(i) => i, None => return -28, // ENOSPC
     };
@@ -18313,7 +18349,7 @@ const MOUNTED_SOCKS_MAX: usize = 1024;
 
 /// lstat `path` on its mount server: (mode, uid, gid, ino) or -errno.
 fn mounted_lstat(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64), i32> {
-    mounted_lstat_n(port, path).map(|(m, u, g, i, _)| (m, u, g, i))
+    mounted_lstat_n(port, path, None).map(|(m, u, g, i, _)| (m, u, g, i))
 }
 
 /// st_rdev of `path` (lstat), alongside mode/uid/gid.
@@ -18343,8 +18379,20 @@ fn mounted_lstat_rdev(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64), i3
     }
 }
 
-/// [`mounted_lstat`] plus st_nlink.
-fn mounted_lstat_n(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64, u64), i32> {
+/// Send `m`, whose path at `pb` lies in the mount `on` of namespace 0: a link on the way is judged from there.
+fn call_port_on(port: u32, m: Message, pb: &[u8], on: Option<(u32, u8)>) -> i64 {
+    let me = sched::current_pid();
+    let on = on.filter(|_| sched::current_mntns() == 0);
+    if let Some((id, fl)) = on {
+        mnt::callctx_set(me, mnt::CallCtx { ptr: pb.as_ptr() as usize, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None });
+    }
+    let r = reply_val(&call_port(port, m));
+    if on.is_some() { mnt::callctx_clear(me, pb.as_ptr() as usize); }
+    r
+}
+
+/// [`mounted_lstat`] plus st_nlink, of a path in the mount `on`.
+fn mounted_lstat_n(port: u32, path: &[u8], on: Option<(u32, u8)>) -> Result<(u32, u32, u32, u64, u64), i32> {
     let mut pb: Vec<u8> = Vec::new();
     if pb.try_reserve_exact(path.len() + 1).is_err() { return Err(-12); }
     pb.extend_from_slice(path);
@@ -18354,7 +18402,7 @@ fn mounted_lstat_n(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64, u64), 
     m.tag = VFS_LSTAT;
     m.data[0..8].copy_from_slice(&(pb.as_ptr() as u64).to_le_bytes());
     m.data[8..16].copy_from_slice(&(st.as_mut_ptr() as u64).to_le_bytes());
-    let r = reply_val(&call_port(port, m));
+    let r = call_port_on(port, m, &pb, on);
     if r < 0 { return Err(r as i32); }
     let p = st.as_ptr() as *const u8;
     unsafe {
@@ -18373,7 +18421,7 @@ fn mounted_lstat_n(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64, u64), 
 
 /// The inode number of the socket node at `path` when that name is its last (nlink <= 1), else None.
 fn mounted_sock_last_link(port: u32, path: &[u8]) -> Option<u64> {
-    match mounted_lstat_n(port, path) {
+    match mounted_lstat_n(port, path, None) {
         Ok((mode, _, _, ino, nlink)) if mode & 0o170000 == 0o140000 && nlink <= 1 => Some(ino),
         _ => None,
     }
@@ -18382,13 +18430,25 @@ fn mounted_sock_last_link(port: u32, path: &[u8]) -> Option<u64> {
 /// Drop the listener binding of inode `ino` on mount `port`.
 fn mounted_sock_forget(port: u32, ino: u64) { MOUNTED_SOCKS.lock().retain(|e| !(e.0 == port && e.1 == ino)); }
 
-fn mounted_sock_bind(rpath: &[u8], sock_id: u64) -> i32 {
+fn mounted_sock_bind(rpath: &[u8], sock_id: u64, on: Option<(u32, u8)>) -> i32 {
     let port = match find_mount_port(rpath) { Some(p) => p, None => return -95 };
     if rpath.len() >= PATH_MAX { return -36; }
     let mut pb: Vec<u8> = Vec::new();
     if pb.try_reserve_exact(rpath.len() + 1).is_err() { return -12; }
     pb.extend_from_slice(rpath);
     pb.push(0);
+    if on.map_or(false, |m| m.1 & mnt::MNT_RDONLY != 0) {
+        // The answer Linux gives: that of the way there (a link may leave the mount, which is a redirect), EEXIST, EROFS.
+        return match mounted_lstat_n(port, rpath, on) {
+            Ok(_) => -17,
+            Err(-2) => {
+                let mut dir = inotify_split(rpath).map_or_else(Vec::new, |(d, _)| d.to_vec());
+                if dir.last() != Some(&b'/') { dir.push(b'/'); } // follows a link, and must be a directory
+                match mounted_lstat_n(port, &dir, on) { Ok(_) => -30, Err(e) => e }
+            }
+            Err(e) => e,
+        };
+    }
     let packed = xattr::pack_create_mode(0o777, sched::umask(u32::MAX));
     let mut m = Message::empty();
     m.tag = VFS_MKNOD;
@@ -18396,9 +18456,9 @@ fn mounted_sock_bind(rpath: &[u8], sock_id: u64) -> i32 {
     m.data[8..16].copy_from_slice(&packed.to_le_bytes());
     m.data[16..24].copy_from_slice(&((0o140000u32 >> 12) as u64).to_le_bytes());
     m.data[24..32].copy_from_slice(&0u64.to_le_bytes());
-    let r = reply_val(&call_port(port, m));
+    let r = call_port_on(port, m, &pb, on);
     if r < 0 { return r as i32; } // -17 EEXIST, -2 ENOENT, -13 EACCES, -28 ENOSPC...
-    let ino = match mounted_lstat(port, rpath) { Ok((_, _, _, i)) => i, Err(e) => return e };
+    let ino = match mounted_lstat_n(port, rpath, on) { Ok((_, _, _, i, _)) => i, Err(e) => return e };
     let mut t = MOUNTED_SOCKS.lock();
     t.retain(|e| !(e.0 == port && e.1 == ino));
     if t.len() >= MOUNTED_SOCKS_MAX {
@@ -18416,9 +18476,9 @@ fn mounted_sock_bind(rpath: &[u8], sock_id: u64) -> i32 {
     0
 }
 
-fn mounted_sock_resolve(pid: u32, rpath: &[u8]) -> i64 {
+fn mounted_sock_resolve(pid: u32, rpath: &[u8], on: Option<(u32, u8)>) -> i64 {
     let port = match find_mount_port(rpath) { Some(p) => p, None => return -2 };
-    let (mode, uid, gid, ino) = match mounted_lstat(port, rpath) { Ok(v) => v, Err(e) => return e as i64 };
+    let (mode, uid, gid, ino, _) = match mounted_lstat_n(port, rpath, on) { Ok(v) => v, Err(e) => return e as i64 };
     if mode & 0o170000 != 0o140000 { return -111; } // exists, not a socket
     let cred = cred_of(pid);
     // connect needs write on the socket inode: the shared evaluator (owner/group/other
@@ -18446,9 +18506,11 @@ fn mounted_sock_resolve(pid: u32, rpath: &[u8]) -> i64 {
 /// there (e.g. zbus probing /run/dbus/system_bus_socket on a system with no
 /// system bus). EOPNOTSUPP stays reserved for bind, where it correctly says
 /// "this filesystem cannot host a socket node".
-pub fn unix_resolve_node(pid: u32, path: &[u8]) -> i64 { unix_resolve_node_d(pid, path, 0) }
-fn unix_resolve_node_d(pid: u32, path: &[u8], depth: u32) -> i64 {
-    let resolved = match tmp_resolve_links(path, true) {
+///
+/// No flag of a mount stops a connect: read-only does not count for sockets.
+pub fn unix_resolve_node(pid: u32, path: &[u8]) -> i64 { unix_on_mount(path, |on| unix_resolve_node_d(pid, path, 0, on)) }
+fn unix_resolve_node_d(pid: u32, path: &[u8], depth: u32, on: Option<(u32, u8)>) -> i64 {
+    let (resolved, on) = match unix_tmp_links(path, true, on) {
         Ok(v)  => v,
         Err(e) => return e as i64,
     };
@@ -18456,10 +18518,10 @@ fn unix_resolve_node_d(pid: u32, path: &[u8], depth: u32) -> i64 {
     let tpath = match tmpfs_path(rpath) {
         Some(p) => p,
         None    => {
-            let r = mounted_sock_resolve(pid, rpath);
+            let r = mounted_sock_resolve(pid, rpath, on);
             if r != sched::LINK_REDIRECT_ERR as i64 { return r; }
             return match link_redirect_next(rpath) {
-                Some(n) if depth < 8 => unix_resolve_node_d(pid, &n, depth + 1),
+                Some(n) if depth < 8 => match redirect_mount(n) { Ok((n, on)) => unix_resolve_node_d(pid, &n, depth + 1, on), Err(e) => e as i64 },
                 _ => -2,
             };
         }
@@ -21258,8 +21320,9 @@ impl fscore::serve::Host for FscoreHost {
         // The name of `dir` that the caller used, when it lies in an alias mount.
         let dir = match mnt::callctx_get(me, full.as_ptr() as usize) {
             Some(c) if c.hidden_flags.is_some() && mnt::ns0::is_alias(c.mnt_id) => mnt::ns0::name_in(c.mnt_id, dir, None)?,
-            _ if mnt::callctx_in_alias(me) => return None,
-            _ => dir.to_vec(),
+            Some(_) => dir.to_vec(),
+            None if mnt::callctx_in_alias(me) => return None,
+            None => dir.to_vec(),
         };
         // `..` does not climb above the caller's root.
         let jail = self.jail_root();
