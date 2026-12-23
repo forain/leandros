@@ -2457,7 +2457,8 @@ unsafe fn t_config_rights(tty0: c_int) -> bool {
     let active = active_vt(tty0);
     let child = fork();
     if child == 0 {
-        if setuid(1000) != 0 { exit(1); }
+        // The console's own session, which the test may run in, may change VT 1.
+        if setsid() < 0 || setuid(1000) != 0 { exit(1); }
         let mut step = 2;
         for fd in [tty0, vt3] {
             let mut mode = vt_mode { mode: VT_AUTO, waitv: 0, relsig: 0, acqsig: 0, frsig: 0, _guard: 0 };
@@ -2721,6 +2722,7 @@ impl Reader {
     /// 0, or the errno its open got.
     unsafe fn try_start(&self, uid: u32) -> c_int {
         if fork() == 0 {
+            signal(1, 1); // SIGHUP, SIG_IGN: it may be in the foreground group of the terminal that is hung up
             if uid != 0 { setgid(104); setuid(uid); } // group input
             let k = kbd();
             let mut b = [if k < 0 { errno() as u8 } else { 0 }];
@@ -3156,6 +3158,7 @@ unsafe fn t_evdev_leader_places(tty0: c_int) -> bool {
             pipe(full.as_mut_ptr());
             let other = fork();
             if other == 0 {
+                close(first); // or that open stays when the compositor closes it
                 let mut n = 0u8;
                 while n < 100 && kbd() >= 0 { n += 1; }
                 write(full[1], &n as *const u8 as *const c_void, 1);
