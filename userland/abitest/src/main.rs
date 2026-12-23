@@ -34,6 +34,12 @@ mod nr {
     pub const PRIO_MAX: i64 = 146;
     pub const IOCTL: i64 = 16;
     pub const UNSHARE: i64 = 272;
+    pub const WRITE: i64 = 1;
+    pub const CLONE: i64 = 56;
+    pub const EXECVE: i64 = 59;
+    pub const EXIT: i64 = 231;
+    pub const WAIT4: i64 = 61;
+    pub const UNLINKAT: i64 = 263;
     pub const PRIO_MIN: i64 = 147;
 }
 #[cfg(target_arch = "aarch64")]
@@ -50,6 +56,12 @@ mod nr {
     pub const PRIO_MAX: i64 = 125;
     pub const IOCTL: i64 = 29;
     pub const UNSHARE: i64 = 97;
+    pub const WRITE: i64 = 64;
+    pub const CLONE: i64 = 220;
+    pub const EXECVE: i64 = 221;
+    pub const EXIT: i64 = 94;
+    pub const WAIT4: i64 = 260;
+    pub const UNLINKAT: i64 = 35;
     pub const PRIO_MIN: i64 = 126;
 }
 
@@ -203,6 +215,71 @@ unsafe fn priorities() {
     }
 }
 
+/// Programs whose program headers do not fit together are refused; the same
+/// file with good ones runs. (Linux ends the process instead of ENOEXEC when it
+/// finds out late: either way the program does not run.)
+unsafe fn program_headers() {
+    #[cfg(target_arch = "x86_64")]
+    const CODE: [u8; 12] = [0xb8, 60, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05, 0x90, 0x90, 0x90]; // exit(0)
+    #[cfg(target_arch = "aarch64")]
+    const CODE: [u8; 12] = [0, 0, 0x80, 0xd2, 0xa8, 0x0b, 0x80, 0xd2, 1, 0, 0, 0xd4];
+    #[cfg(target_arch = "x86_64")]
+    const MACHINE: u8 = 62;
+    #[cfg(target_arch = "aarch64")]
+    const MACHINE: u8 = 183;
+    const VA: u64 = 0x40_0000;
+    const LEN: usize = 8192;
+    // Byte offsets in the file: e_phentsize, then the fields of the one header.
+    const PHENTSIZE: usize = 54;
+    const OFFSET: usize = 64 + 8;
+    const VADDR: usize = 64 + 16;
+    const FILESZ: usize = 64 + 32;
+    const MEMSZ: usize = 64 + 40;
+    let cases: [(&[u8], &[(usize, u64)], i64); 7] = [
+        (b"exec_good\0", &[], 0),
+        (b"exec_phentsize\0", &[(PHENTSIZE, 64)], 1),
+        (b"exec_filesz_over_memsz\0", &[(MEMSZ, 200)], 1),
+        (b"exec_no_memory\0", &[(MEMSZ, 0)], 1),
+        (b"exec_filesz_end\0", &[(FILESZ, u64::MAX - 8), (MEMSZ, u64::MAX - 8)], 1),
+        (b"exec_offset_end\0", &[(OFFSET, u64::MAX & !0xfff)], 1),
+        (b"exec_vaddr_end\0", &[(VADDR, u64::MAX & !0xfff)], 1),
+    ];
+    for path in [b"/tmp/abitest-elf\0".as_ptr() as i64, b"/root/abitest-elf\0".as_ptr() as i64] {
+        for (name, change, want) in cases {
+            let mut f = [0u8; LEN];
+            f[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+            f[16] = 2; f[18] = MACHINE; f[20] = 1;
+            f[24..32].copy_from_slice(&(VA + 120).to_le_bytes()); // e_entry
+            f[32] = 64; f[52] = 64; f[PHENTSIZE] = 56; f[56] = 1;
+            f[64] = 1; f[68] = 5; // PT_LOAD, R|X
+            f[VADDR..VADDR + 8].copy_from_slice(&VA.to_le_bytes());
+            f[FILESZ..FILESZ + 8].copy_from_slice(&(LEN as u64).to_le_bytes());
+            f[MEMSZ..MEMSZ + 8].copy_from_slice(&(LEN as u64).to_le_bytes());
+            f[120..132].copy_from_slice(&CODE);
+            for &(at, v) in change {
+                let n = if at == PHENTSIZE { 2 } else { 8 };
+                f[at..at + n].copy_from_slice(&v.to_le_bytes()[..n]);
+            }
+            sc(nr::UNLINKAT, -100, path, 0, 0, 0);
+            let fd = sc(nr::OPENAT, -100, path, 0o101, 0o755, 0);
+            if fd < 0 || sc(nr::WRITE, fd, f.as_ptr() as i64, LEN as i64, 0, 0) != LEN as i64 { check(name, fd.min(-1), 0); continue; }
+            sc(nr::CLOSE, fd, 0, 0, 0, 0);
+            let pid = sc(nr::CLONE, 17, 0, 0, 0, 0);
+            if pid == 0 {
+                let argv = [path, 0];
+                let e = sc(nr::EXECVE, path, argv.as_ptr() as i64, argv[1..].as_ptr() as i64, 0, 0);
+                sc(nr::EXIT, -e, 0, 0, 0, 0);
+            }
+            let mut st = -1i32;
+            let w = sc(nr::WAIT4, pid, &mut st as *mut i32 as i64, 0, 0, 0);
+            // 0: it ran. 1: refused with ENOEXEC, or ended before its first instruction.
+            let got = if w != pid { w } else if st == 0 { 0 } else if st == 8 << 8 || st & 0x7f != 0 { 1 } else { st as i64 };
+            check(name, got, want);
+        }
+        sc(nr::UNLINKAT, -100, path, 0, 0, 0);
+    }
+}
+
 /// An interface ioctl works in the network namespace the socket was made in,
 /// not in the one the caller is in. Leaves the caller in a new namespace: last.
 unsafe fn socket_namespace() {
@@ -252,6 +329,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     prctl();
     fcntl();
     priorities();
+    program_headers();
     socket_namespace();
     let n = FAILED;
     printf(b"abitest: %d failed\n\0".as_ptr(), n);

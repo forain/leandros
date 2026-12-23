@@ -146,6 +146,13 @@ pub fn sys_kexec_file_load(kernel_fd: usize, initrd_fd: usize, cmdline_len: usiz
     }
 }
 
+/// The pages that `[start, start + len)` touches, None when they pass the end
+/// of the address space.
+fn page_range(start: u64, len: u64) -> Option<(u64, u64)> {
+    let end = start.checked_add(len)?.checked_add(0xfff)? & !0xfff;
+    Some((start & !0xfff, end))
+}
+
 fn do_load(kfd: usize, initrd_fd: Option<usize>, cmdline: &[u8]) -> Result<Image, isize> {
     let bi_ptr = crate::BOOT_INFO_PTR.load(Ordering::SeqCst);
     if bi_ptr == 0 { return Err(EINVAL); }
@@ -166,13 +173,13 @@ fn do_load(kfd: usize, initrd_fd: Option<usize>, cmdline: &[u8]) -> Result<Image
     let mut segs = parsed.segs.clone();
     segs.sort_by_key(|s| s.paddr);
     for w in segs.windows(2) {
-        if w[0].paddr + w[0].memsz > w[1].paddr { return Err(EINVAL); }
+        if w[0].paddr.checked_add(w[0].memsz).map_or(true, |e| e > w[1].paddr) { return Err(EINVAL); }
     }
     let mut footprint: Vec<(u64, u64)> = Vec::new();
     for s in &segs {
         #[cfg(target_arch = "x86_64")]
-        if s.paddr + s.memsz > (2u64 << 30) { return Err(EINVAL); } // direct HHDM is 0-2 GiB
-        let (st, en) = (s.paddr & !0xfff, (s.paddr + s.memsz + 0xfff) & !0xfff);
+        if s.paddr.checked_add(s.memsz).map_or(true, |e| e > 2u64 << 30) { return Err(EINVAL); } // direct HHDM is 0-2 GiB
+        let (st, en) = page_range(s.paddr, s.memsz).ok_or(EINVAL)?;
         match footprint.last_mut() {
             Some(l) if st <= l.1 => { if en > l.1 { l.1 = en; } }
             _ => footprint.push((st, en)),
@@ -190,7 +197,7 @@ fn do_load(kfd: usize, initrd_fd: Option<usize>, cmdline: &[u8]) -> Result<Image
         None => 0,
     };
     if initrd_len != 0 {
-        let (st, en) = (INITRD_PHYS, (INITRD_PHYS + initrd_len + 0xfff) & !0xfff);
+        let (st, en) = page_range(INITRD_PHYS, initrd_len).ok_or(EINVAL)?;
         if footprint.iter().any(|&(a, b)| st < b && a < en) { return Err(EINVAL); }
         footprint.push((st, en));
     }
