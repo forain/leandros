@@ -579,7 +579,7 @@ def panel_diag():
 
 def session_diag(name):
     """Save a focus/keystroke summary of the COSMIC session log to OUT/<name>.txt."""
-    c = ("L=/tmp/cosmic-session-1000.log; echo bytes=$(wc -c <$L); "
+    c = ("L=/run/user/1000/cosmic-session.log; echo bytes=$(wc -c <$L); "
          "for p in 'key keycode' 'Focusing window' 'Restoring focus' "
          "'focus fixup' 'restore focus to previous popup grab' 'grab keyboard'; do "
          "echo \"$p=$(grep -c \"$p\" $L)\"; done; "
@@ -695,7 +695,7 @@ def main():
     if not wait_for("desktop", have("cosmic-panel"), T_DESKTOP):
         # Session never started: keep what each process waits on (diagnostics only).
         open(f"{OUT}/desktopfail.txt", "w").write(sh(
-            "tail -n 40 /var/log/greetd.log; tail -n 40 /tmp/cosmic-session-*.log 2>&1; "
+            "tail -n 40 /var/log/greetd.log; tail -n 40 /run/user/*/cosmic-session.log 2>&1; "
             "echo ===PROCS; for p in /proc/[0-9]*; do echo \"## $p $(head -c 200 $p/cmdline 2>/dev/null | tr '\\0' ' ')\"; "
             "head -n 3 $p/status 2>/dev/null | tr '\\n' ' '; echo; cat $p/wchan $p/syscall 2>/dev/null; echo; "
             "ls -l $p/fd 2>/dev/null | cut -c1-160 | tail -n 24; done; "

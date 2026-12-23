@@ -47,6 +47,9 @@ pub const LINK_REDIRECT_ERR: i64 = -4101;
 const MAX_LINKS: u32 = 40;
 
 const O_ACCMODE: u64 = 3;
+/// Is a file opened with `flags` open for writing?
+#[inline]
+fn can_write(flags: u64) -> bool { matches!(flags & O_ACCMODE, 1 | 2) }
 const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
@@ -1040,6 +1043,7 @@ impl Serve {
                     if let Some(cn) = canon.as_mut() { cn.push(b'/'); cn.extend_from_slice(cp); }
                     return Some(Ok(node));
                 }
+                if next.is_none() && Self::follow_denied(&cur.v, &node.v, || lc.cred()) { return Some(Err(Wr::E(EACCES))); }
                 if hops >= 4 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
 
                 let mut t = Vec::new();
@@ -1144,6 +1148,7 @@ impl Serve {
             if dir.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(dir.ino), Access::Search, cx)?; }
             let node = self.lookup_child(host, dir.ino, &cp, cx)?;
             if node.v.attr.kind() == S_IFLNK && (!last || follow) {
+                if last && Self::follow_denied(&dir.v, &node.v, || c) { return Err(Wr::E(EACCES)); }
                 if host.strict_links() {
                     let mut t = Vec::new();
                     let same = self.strict_samedir.load(core::sync::atomic::Ordering::Relaxed) && self.fs.readlink(Ino(node.ino), &mut t).is_ok()
@@ -1190,6 +1195,27 @@ impl Serve {
         Ok(stack.pop().unwrap())
     }
 
+    fn meta(v: &IView) -> xattr::FileMeta { xattr::FileMeta { mode: v.attr.mode as u16, uid: v.attr.uid, gid: v.attr.gid } }
+    /// fs.protected_symlinks for the link `l`, last component of a path, in directory `d`.
+    fn follow_denied<'a>(d: &IView, l: &IView, cred: impl FnOnce() -> &'a xattr::Cred) -> bool {
+        xattr::follow_guarded(d.attr.mode as u16) && xattr::follow_denied(&Self::meta(d), l.attr.uid, cred())
+    }
+
+    /// The walk of an `open(2)` with `flags`. With O_CREAT and without O_EXCL it also asks fs.protected_regular and
+    /// fs.protected_fifos, for a file that exists and is not the caller's: by a second walk, which keeps the directory the
+    /// file was found in, and whose file is the one opened.
+    pub fn walk_open(&self, host: &dyn Host, full: &[u8], follow: bool, flags: u64, c: &xattr::Cred, cx: &Cx, mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
+        let n = self.walk_inner(host, self.rl(full), full, follow, c, cx, None, canon.as_deref_mut())?;
+        if flags & (O_CREAT | O_EXCL) != O_CREAT || n.v.attr.uid == c.euid || n.v.attr.is_dir() { return Ok(n); }
+        let mut chain = Vec::new();
+        let n = self.walk_inner(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon)?;
+        if chain.len() >= 2 {
+            let d = self.iview(host, chain[chain.len() - 2], None, None)?;
+            if xattr::create_open_denied(&Self::meta(&d), &Self::meta(&n.v), c) { return Err(Wr::E(EACCES)); }
+        }
+        Ok(n)
+    }
+
     fn wr(&self, host: &dyn Host, r: Wr) -> Message {
         let _ = host;
         match r { Wr::E(e) => er(e), Wr::Redirect => reply(LINK_REDIRECT_ERR) }
@@ -1217,9 +1243,11 @@ impl Serve {
     /// regular open file of this mount (the caller falls back to the path). `Some(v)`: the new open file, or `-errno`.
     pub fn reopen_fid(&self, host: &dyn Host, fid: u64, flags: u64, pid: u32) -> Option<i64> {
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
-        let flags = flags & !(O_CREAT | O_EXCL);
         let lc = LazyCred::new(host, pid);
         let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return Some(e.neg()) };
+        // The caller truncates (`truncate_fid`) once it knows the file is still the one it meant; the right is asked here.
+        if flags & (O_TRUNC | O_PATH) == O_TRUNC && !self.mayl(&lc, &v, xattr::MAY_WRITE) { return Some(EACCES.neg()); }
+        let flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
         Some(self.open_finish_v(host, Node { ino, v }, &path, flags, &lc, false, &[]))
     }
     /// `O_TRUNC` of regular open file `fid` (set-id bits dropped first), for a reopen by handle that checked its target first.
@@ -1709,7 +1737,7 @@ impl Serve {
         let Some(_ch) = self.changing() else { return Some(EROFS.neg() as isize) };
         let Some((ino, dir, fh, _, flags)) = self.file_info(fid) else { return Some(EBADF.neg() as isize) };
         if dir { return Some(EISDIR.neg() as isize); }
-        if flags & 3 == 0 { return Some(EBADF.neg() as isize); }
+        if !can_write(flags) { return Some(EBADF.neg() as isize); }
         if flags & 0o10000 != 0 { return None; }
         let len = len.min(1 << 24);
         let cx = mkcx(pid, c);
@@ -1882,8 +1910,7 @@ impl Serve {
         let want_canon = self.canon.load(core::sync::atomic::Ordering::Relaxed);
        
        
-        let walked = if want_canon { self.walk_inner(host, self.rl(full), full, follow, c, cx, None, Some(&mut canon_path)) }
-                     else { self.walk(host, self.rl(full), full, follow, c, cx) };
+        let walked = self.walk_open(host, full, follow, flags, c, cx, want_canon.then_some(&mut canon_path));
        
         let node = match walked {
             Ok(n) => n,
@@ -1893,6 +1920,8 @@ impl Serve {
                     if let Ok(l) = self.walk(host, self.rl(full), full, false, c, cx) {
                         if l.v.attr.kind() == S_IFLNK {
                             let mut t = Vec::new();
+                            // It appeared after the caller's links were resolved.
+                            if host.strict_links() { return er(Errno(4100)); }
                             if let Err(e) = self.fs.readlink(Ino(l.ino), &mut t) { return er(e); }
                             if t.first() == Some(&b'/') {
                                 host.redirect(&normalize(full), &t);
@@ -1937,8 +1966,7 @@ impl Serve {
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
         let cred = lc.cred();
         let mut fresh: Vec<u8> = Vec::new();
-        let walked = if want_canon { self.walk_inner(host, self.rl(full), full, follow, cred, lc.cx(), None, Some(&mut fresh)) }
-                     else { self.walk(host, self.rl(full), full, follow, cred, lc.cx()) };
+        let walked = self.walk_open(host, full, follow, flags, cred, lc.cx(), want_canon.then_some(&mut fresh));
         match walked {
             Ok(n) => rep(self.open_finish_v(host, n, full, flags, lc, want_canon, &fresh)),
             // The name vanished with the old inode: an O_CREAT open creates it (Linux does).
@@ -1958,14 +1986,14 @@ impl Serve {
             S_IFREG | S_IFDIR => {}
             // O_PATH names any kind (crun opens the device nodes it just made with it); no permission check.
             _ if flags & O_PATH != 0 => {}
-            S_IFLNK => return erv(ELOOP),
+            S_IFLNK => return erv(if flags & O_DIRECTORY != 0 { ENOTDIR } else { ELOOP }),
             // An O_PATH open is a path handle for any type (never an end of the FIFO / the device).
             S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK if flags & O_PATH != 0 => {}
             // Device nodes and FIFOs: the VFS owns the object (same reply encodings as f2fs).
             S_IFCHR | S_IFBLK | S_IFIFO if flags & O_PATH == 0 => {
                 let mut want = 0u8;
-                if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
-                if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
+                if acc != 1 { want |= xattr::MAY_READ; }
+                if acc != 0 || flags & O_TRUNC != 0 { want |= xattr::MAY_WRITE; }
                 if !self.mayl(lc, &node.v, want) { return erv(EACCES); }
                 if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return erv(EACCES); }
                 if kind == S_IFIFO {
@@ -1986,16 +2014,19 @@ impl Serve {
         if dir && (acc != 0 || flags & (O_TRUNC | O_CREAT) != 0) { return erv(EISDIR); }
         if !dir && flags & O_DIRECTORY != 0 { return erv(ENOTDIR); }
         let _ch = if acc != 0 || flags & O_TRUNC != 0 { match self.changing() { Some(c) => Some(c), None => return erv(EROFS) } } else { None };
+        // (Mode 3 needs both permissions, and allows neither read nor write: Linux `ACC_MODE`, `OPEN_FMODE`.)
+        // O_TRUNC changes the file whatever the mode, so it needs write permission too; asked before the filesystem's open,
+        // which may truncate or copy the file by itself.
         let mut want = 0u8;
-        if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
-        if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
+        if acc != 1 { want |= xattr::MAY_READ; }
+        if acc != 0 || flags & O_TRUNC != 0 { want |= xattr::MAY_WRITE; }
         if exec_open { want = if acc == 0 { xattr::MAY_EXEC } else { return erv(EACCES) }; }
         if flags & O_PATH != 0 && kind != S_IFREG && kind != S_IFDIR { want = 0; }
         // A gate that decides write opens itself (/proc/sys) replaces the owner/mode check of the write bit; it runs in `open` below.
         let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
         if !self.mayl(lc, &node.v, chk) { return erv(EACCES); }
         if exec_open && !self.mayl(lc, &node.v, xattr::MAY_READ) { host.exec_unreadable(); }
-        let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
+        let trunc = !dir && flags & O_TRUNC != 0 && self.fs.trait_mutations();
         self.fs.open_window();
         let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else { None };
         let (fh, ofl) = match fast {

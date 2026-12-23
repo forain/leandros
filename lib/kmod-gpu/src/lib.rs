@@ -136,6 +136,9 @@ pub mod mm {
     pub use kmod_kapi::mm::pageref;
 }
 
+/// May the caller do what Linux reserves for `cap` in the initial user namespace?
+pub fn host_capable(cap: u32) -> bool { kmod_kapi::nv::host_capable(cap) }
+
 pub mod sched {
     pub use kmod_kapi::sched::monotonic_ns;
     pub fn current_pid() -> u32 { kmod_kapi::sys_common::current_pid() }

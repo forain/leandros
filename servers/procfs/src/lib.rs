@@ -233,6 +233,7 @@ fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
 /// The file `/proc<rem>` (`rem` = `/sys/...`). The values of a writable one belong to the network or user namespace of whoever
 /// opened it (`at`: to that network namespace); the open file keeps it, for whichever task reads or writes.
 fn sysctl_spec(rem: &[u8], writable: bool, at: Option<u64>) -> Spec {
+    let root_only = rem.starts_with(b"/sys/fs/protected_");
     let rem: Arc<[u8]> = rem.into();
     let r = rem.clone();
     if !writable {
@@ -250,7 +251,9 @@ fn sysctl_spec(rem: &[u8], writable: bool, at: Option<u64>) -> Spec {
         fscore::types::Access::Open(fl) => vfs_server::proc_sys_open(&rem, cx.pid, fl & 3 != 0, at).map_err(errno),
         _ => Ok(0),
     });
-    Spec::attr_tok_rw(show, store).gated(gate).gate_decides_write()
+    // Linux lets only root read `fs/protected_*`.
+    let mode = if root_only { 0o600 } else { 0o644 };
+    Spec::attr_tok_rw(show, store).with_mode(mode).gated(gate).gate_decides_write()
 }
 
 /// `/proc/sys/net/<ipv>/conf`: beside the fixed `all`, `default` and `lo`, a directory per network link of the reader's
