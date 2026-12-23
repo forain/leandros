@@ -241,7 +241,7 @@ impl InodeOps for VfsFs {
         let p = self.path(ino)?;
         if sa.mask & sa::IF_SAME != 0 {
             // Not in one hold with the change: these calls go by path, each with a lock of its own.
-            let a = attr_of(&self.st(&p)?);
+            let a = self.getattr(ino)?;
             if !sa.same(a.uid, a.gid, a.mode) { return Err(EAGAIN); }
         }
         if sa.mask & sa::MODE != 0 { real::chmod(self.pid, &p, sa.mode & 0o7777).map_err(en)?; }
