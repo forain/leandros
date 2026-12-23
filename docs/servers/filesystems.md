@@ -232,7 +232,7 @@ The contract was set by disks-rs, which needs no udev, no `/proc` and no `readli
 - BLKPG add/delete partition (in bytes), `seek(End(0))` for device size, and `fsync` on the block fd. `BLKRRPART` and BLKPG add/delete also update the block registry, so a partition created at run time is mountable by `/dev` name, `LABEL=` and `PARTUUID=` (`EBUSY` for a mounted one, as Linux; the write policy stays per PARTUUID, so a rescan never widens write access).
 - Raw writes to a block node go to the device as one `write_blocks` request for the head, body and tail (only a partial first and last block is read first), instead of a request per 4 KiB.
 
-Block ioctls are routed by **fd kind**. A loop device takes its **own** open of the backing file, so the backing fd can be closed. Block-device opens require `root:disk 0660` (enforced at `open` and `access`); before that, uid 1000 could read `/dev/vdb` raw.
+Block ioctls are routed by **fd kind**. A loop device holds a reference to the open file `LOOP_SET_FD` names (never a path), so the fd can be closed and the file renamed or unlinked; it is read-only when that file is not open for writing, and `LOOP_CLR_FD` waits for the requests under way. `BLKPG`, `BLKRRPART` and `BLKFLSBUF` need `CAP_SYS_ADMIN` (`EACCES`), whoever holds the descriptor. Block-device opens require `root:disk 0660` (enforced at `open` and `access`); before that, uid 1000 could read `/dev/vdb` raw.
 
 `lsblk` ([`userland/lsblk`](../../userland/lsblk)) asks the kernel for registry names through `SYS_BLKDEV_NAME` (523), so it prints `/dev/vda1` rather than a name derived from the slot index.
 
@@ -272,7 +272,6 @@ The Pi 5's SD driver ([`drivers/src/sdhci.rs`](../../drivers/src/sdhci.rs)) neve
 
 - Unplug retires the entries: when a USB stick is pulled its disk and partition entries are marked gone (requests fail with `EIO`, the `/dev` nodes are removed, a mounted file system on it can be unmounted). The registry slots themselves are never reused, so a replugged stick gets a new index; 128 entries in total (`MAX_ENTRIES` in `drivers/src/blkdev.rs`).
 - XFS mounts (see [xfs](#xfs)) and FAT/exFAT mount read-only (see [FAT](#fat)); there is no writer for FAT or exFAT yet. `/proc/partitions` is generated in Linux's format from the block registry, and `BLKRRPART` and `BLKPG_DEL_PARTITION` return `EBUSY` while a partition is open.
-- BLKPG and loop ioctls are gated only by the device open (Linux additionally wants `CAP_SYS_ADMIN` for BLKPG).
 - On the Raspberry Pi the SDHCI path is compile-time and does not support runtime registration.
 
 ## Testing notes
