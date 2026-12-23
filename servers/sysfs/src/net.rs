@@ -300,7 +300,7 @@ fn nics() -> Vec<(u8, &'static str)> {
 }
 
 #[derive(Clone, Copy)]
-enum Platform {
+pub(crate) enum Platform {
     /// `devices/platform`
     Devices,
     /// `bus/platform/devices`
@@ -362,7 +362,7 @@ pub fn build(s: &Arc<Synth>) {
     };
     put("class/net", Arc::new(Names::Class));
     put("devices/virtual/net", Arc::new(Names::Virtual));
-    put(PLATFORM, Arc::new(Platform::Devices));
+    // `devtree` makes the directories in PLATFORM: the USB controllers are there too.
     put("bus/platform/devices", Arc::new(Platform::BusDevices));
     put("bus/platform/drivers", Arc::new(Platform::BusDrivers));
 }
