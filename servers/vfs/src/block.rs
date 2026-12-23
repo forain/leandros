@@ -821,7 +821,8 @@ fn backing_read(kind: VnodeKind, off: u64, buf: &mut [u8]) -> bool {
     }
 }
 
-fn backing_write(kind: VnodeKind, off: u64, buf: &[u8]) -> bool {
+/// Err(-12): a file of the built-in tmpfs found no memory, the same write can be made again. Err(-5): anything else.
+fn backing_write(kind: VnodeKind, off: u64, buf: &[u8]) -> Result<(), i64> {
     match kind {
         VnodeKind::MountedFile { port, file_id } => {
             let mut done = 0usize;
@@ -830,18 +831,18 @@ fn backing_write(kind: VnodeKind, off: u64, buf: &[u8]) -> bool {
                 // None: the mount takes this write only as a message (`serve.fastw=0`, an owner-gated mount), positional too.
                 let n = fscore::fast::pwrite(port, file_id as u64, p, left, at, false, sched::current_pid())
                     .unwrap_or_else(|| reply_val(&mount_write_msg(port, file_id, p as usize, left, false, Some(at))) as isize);
-                if n <= 0 { return false; }
+                if n <= 0 { return Err(-5); }
                 done += n as usize;
             }
-            true
+            Ok(())
         }
         VnodeKind::TmpFile { idx, .. } => {
             let mut tmp = TMP_FILES.lock();
             let idx = tmp_owner(&tmp[..], idx);
-            if !tmp[idx].in_use() || memfd_seals_of(idx) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 { return false; }
-            tmp_write_kernel(&mut tmp, idx, off as usize, buf)
+            if !tmp[idx].in_use() || memfd_seals_of(idx) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 { return Err(-5); }
+            tmp_write_kernel(&mut tmp, idx, off as usize, buf).map_err(|e| if e == -12 { e } else { -5 })
         }
-        _ => false,
+        _ => Err(-5),
     }
 }
 
@@ -1120,13 +1121,19 @@ fn write_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
     if unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), buf_ptr as *const u8, n) } != 0 { return -14; }
     let ok = match root {
         Root::Disk(i) => disk_write(i as usize, base + off, &v),
-        // The checks above and the copy ran without a hold on the binding (the
-        // copy may wait for a page): they count only if it is still the same.
-        Root::Loop(l) => match loop_backing(l, serial) {
-            Some(k) if k.ro => return -30, // EROFS
-            Some(k) => backing_write(k.kind, k.offset + base + off, &v),
-            None => return loop_gone(l),
-        },
+        Root::Loop(l) => {
+            // Without memory it waits for the OOM killer, no lock held: an I/O error would damage the filesystem on the loop
+            // device. The checks above, the copy (it may wait for a page) and this wait ran without a hold on the binding: they
+            // count only if it is still the same, so it is looked up again each time.
+            let mut w = fscore::kstore::OomWait::new();
+            loop {
+                match loop_backing(l, serial) {
+                    Some(k) if k.ro => return -30, // EROFS
+                    Some(k) => match backing_write(k.kind, k.offset + base + off, &v) { Err(-12) if w.again() => {} r => break r.is_ok() },
+                    None => return loop_gone(l),
+                }
+            }
+        }
     };
     if !ok { return -5; }
     n as isize
