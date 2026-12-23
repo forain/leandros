@@ -1716,7 +1716,7 @@ pub fn mmap_pin_frames(token: usize, len: usize, open_id: u32) -> Option<alloc::
         for &p in frames.iter() { mm::pageref::unref_or_free(p, 0); }
         alloc::vec::Vec::new()
     };
-    let dumb_ok = |b: &DumbBuf| b.handle_live && (open_id == 0 || b.owner == 0 || b.owner == open_id);
+    let dumb_ok = |b: &DumbBuf| b.handle_live && open_may_reach(open_id, b.owner);
     let pages = (len + 4095) / 4096;
     let pin = |frames: alloc::vec::Vec<usize>| -> alloc::vec::Vec<usize> {
         mm::pageref::inc_many(&frames);
@@ -1768,7 +1768,7 @@ pub fn mmap_pin_frames(token: usize, len: usize, open_id: u32) -> Option<alloc::
             let v = pin(range());
             drop(m);
             let owned = BLOB_BUFFERS.lock().values()
-                .any(|h| h.obj == obj && (open_id == 0 || h.owner == 0 || h.owner == open_id));
+                .any(|h| h.obj == obj && open_may_reach(open_id, h.owner));
             return Some(if owned { v } else { unpin(v) });
         }
     }
@@ -1941,7 +1941,7 @@ struct BlobHandle {
     /// globally.
     ///
     /// 0 means "created without an open identity" (the legacy `Driver::handle`
-    /// path, which passes open_id 0). Such a BO is unowned and reachable from
+    /// path, which passes open_id 0). Such a BO is reachable from
     /// anywhere, and an open_id-0 caller may reach anything — there is no
     /// identity to check in either direction. See `blob_lookup`.
     owner: u32,
@@ -2378,7 +2378,7 @@ pub fn drm_release_open(open_id: u32) {
             .collect()
     };
     for h in orphans {
-        DrmDeviceInterface::free_dumb(h);
+        DrmDeviceInterface::free_dumb(h, open_id);
     }
 
     // Nothing further to do for an open that never created a context — but its
@@ -2621,24 +2621,21 @@ fn gpu_fence_event() -> bool {
 // indexing BLOB_BUFFERS / DUMB_BUFFERS directly, so the ownership rule is
 // stated once and cannot drift between them.
 //
-// THE RULE (see `BlobHandle::owner`): a caller may reach a BO if it owns it, if
-// the BO is unowned (owner 0), or if the caller itself has no identity
-// (open_id 0 — the legacy `Driver::handle` path, which cannot be checked).
-// Everything else is a miss, indistinguishable from a handle that was never
-// allocated: refusing with "not yours" would leak the existence of another
-// client's buffers, and upstream's per-`drm_file` tables make the two cases
-// literally identical anyway.
+// THE RULE: a caller may reach a BO if it owns the handle. open_id 0 is the
+// kernel itself; no program's request arrives with it. Everything else is a
+// miss, indistinguishable from a handle that was never allocated, as with
+// upstream's per-`drm_file` tables.
 //
-// DUMB BUFFERS ARE NOT SCOPED, on purpose. A dumb handle is consumed by
-// ADDFB/ADDFB2 and the framebuffer/console path, which have no open identity to
-// carry, and `dumb_buffer_phys_order` resolves one globally for PRIME/dmabuf
-// export (`prime_export_acquire` scopes only the blob half, which is the half a
-// Vulkan client owns). Scoping them would break the compositor for no gain: the
-// isolation gap that mattered is the Vulkan client's blob BOs, which are
-// created and consumed on one fd by one process.
+// It covers every kind of handle: blobs, dumb and virgl buffers, sync objects,
+// and framebuffer ids where Linux scopes those. A client gets a handle on
+// another client's buffer by importing its dma-buf (`prime_import_blob`,
+// `prime_import_dumb`).
 fn open_may_reach(caller: u32, owner: u32) -> bool {
-    caller == 0 || owner == 0 || caller == owner
+    caller == 0 || caller == owner
 }
+
+/// Owner of the kernel's own buffers (`kernel_buf_alloc`): no open has this id.
+const KERNEL_OWNER: u32 = u32::MAX;
 
 /// Resolve a blob BO handle for `open_id`, or None if it does not exist or
 /// belongs to another open.
@@ -2659,9 +2656,11 @@ fn blob_lookup(handle: u32, open_id: u32) -> Option<BlobView> {
 /// has had its gem handle retired by DESTROY_DUMB/GEM_CLOSE and survives only
 /// to keep an exported dmabuf fd valid; it must resolve nowhere, so the handle
 /// number is exactly as dead as it was before the refcount existed.
-fn dumb_lookup(handle: u32) -> Option<DumbBuf> {
+///
+/// Only for the open that owns the handle (`open_may_reach`).
+fn dumb_lookup(handle: u32, open_id: u32) -> Option<DumbBuf> {
     let map = DUMB_BUFFERS.lock();
-    let b = map.get(&handle).filter(|b| b.handle_live).copied()?;
+    let b = map.get(&handle).filter(|b| b.handle_live && open_may_reach(open_id, b.owner)).copied()?;
     if b.alias_of == 0 { return Some(b); }
     // An import alias resolves to its primary's live state (host resource,
     // fence), under the alias's own identity. The primary may already have
@@ -2700,8 +2699,7 @@ fn dumb_primary_key(map: &BTreeMap<u32, DumbBuf>, handle: u32) -> u32 {
 ///
 /// The alias is one reference on the primary, released by GEM_CLOSE like any
 /// other handle and swept with the importer's open. `None` for no identity
-/// (open 0, where every handle is reachable anyway) or no such object. The
-/// caller then falls back to the exporter's handle, as before.
+/// (open 0) or no such object.
 pub fn prime_import_dumb(obj: u32, open_id: u32) -> Option<u32> {
     if open_id == 0 || obj == 0 { return None; }
     let mut map = DUMB_BUFFERS.lock();
@@ -2791,8 +2789,8 @@ static FB_SCANOUT_DISABLES: AtomicU64 = AtomicU64::new(0);
 static FB_SWEPT: AtomicU64 = AtomicU64::new(0);
 
 /// Take the framebuffer's reference on the BO `handle` names and return its
-/// object id, or None if `handle` names no BO this open may reach. Blob handles
-/// are per-open; dumb handles resolve globally, exactly as ADDFB always has.
+/// object id, or None if `handle` names no BO this open may reach. Handles are
+/// per-open.
 /// One map at a time, never nested (see `BO LIFETIME`).
 fn fb_bo_ref(handle: u32, open_id: u32) -> Option<u32> {
     let blob_obj = {
@@ -2806,7 +2804,7 @@ fn fb_bo_ref(handle: u32, open_id: u32) -> Option<u32> {
         return Some(obj);
     }
     let mut map = DUMB_BUFFERS.lock();
-    if !map.get(&handle).map(|b| b.handle_live).unwrap_or(false) { return None; }
+    if !map.get(&handle).map_or(false, |b| b.handle_live && open_may_reach(open_id, b.owner)) { return None; }
     let key = dumb_primary_key(&map, handle);
     let p = map.get_mut(&key)?;
     p.refs = p.refs.saturating_add(1);
@@ -2884,9 +2882,9 @@ fn dumb_obj_count() -> u32 {
 
 /// Object id behind a live dumb / virgl-3D gem handle (an import alias
 /// resolves to its primary), or 0. Backs `VIRTGPU_PARAM_LEANDROS_DUMB_OBJ_OF`.
-fn dumb_obj_of_handle(handle: u32) -> u32 {
+fn dumb_obj_of_handle(handle: u32, open_id: u32) -> u32 {
     let map = DUMB_BUFFERS.lock();
-    if !map.get(&handle).map(|b| b.handle_live).unwrap_or(false) { return 0; }
+    if !map.get(&handle).map_or(false, |b| b.handle_live && open_may_reach(open_id, b.owner)) { return 0; }
     let key = dumb_primary_key(&map, handle);
     map.get(&key).map(|p| p.obj).unwrap_or(0)
 }
@@ -3742,7 +3740,7 @@ fn bo_exists(handle: u32, open_id: u32) -> bool {
     if blob_lookup(handle, open_id).is_some() {
         return true;
     }
-    dumb_lookup(handle).is_some()
+    dumb_lookup(handle, open_id).is_some()
 }
 
 /// Byte size of the BO `handle` names for `open_id` (page-rounded allocation
@@ -3750,7 +3748,7 @@ fn bo_exists(handle: u32, open_id: u32) -> bool {
 /// a BO with no guest backing.
 fn bo_size(handle: u32, open_id: u32) -> Option<u64> {
     if let Some(b) = blob_lookup(handle, open_id) { return Some(b.size); }
-    let b = dumb_lookup(handle)?;
+    let b = dumb_lookup(handle, open_id)?;
     dumb_token(&b).map(|(_, sz)| sz)
 }
 
@@ -3785,7 +3783,7 @@ fn bo_fence(handle: u32, open_id: u32) -> Option<u64> {
     if let Some(b) = blob_lookup(handle, open_id) {
         return Some(b.last_fence);
     }
-    dumb_lookup(handle).map(|b| b.last_fence)
+    dumb_lookup(handle, open_id).map(|b| b.last_fence)
 }
 
 /// Attach `fence` to `handle`. False if the BO went away between validation and
@@ -3810,7 +3808,7 @@ fn bo_attach_fence(handle: u32, open_id: u32, fence: u64) -> bool {
         };
     }
     let mut map = DUMB_BUFFERS.lock();
-    if !map.get(&handle).map_or(false, |b| b.handle_live) { return false; }
+    if !map.get(&handle).map_or(false, |b| b.handle_live && open_may_reach(open_id, b.owner)) { return false; }
     // The fence belongs to the object: an alias writes its primary's.
     let key = dumb_primary_key(&map, handle);
     match map.get_mut(&key) {
@@ -3947,6 +3945,7 @@ fn dumb_unref_by_obj(obj: u32) -> bool {
     let dead = if zero { m.remove(&handle) } else { None };
     drop(m);
     if let Some(b) = dead {
+        if let Some((t, _)) = dumb_token(&b) { crate::drm_offset::release(t); }
         dumb_release_host_resource(b.res_id);
         dumb_free_backing(&b);
     }
@@ -4292,15 +4291,6 @@ fn damage_area(rects: &[(i32, i32, i32, i32)]) -> u64 {
     total
 }
 
-/// Resolve a dumb-buffer GEM handle to its physical base + buddy order, so the
-/// syscall layer can build a PRIME/dmabuf fd whose backing frames ARE this
-/// buffer's contiguous pages (`phys .. phys + (1<<order)*4096`). Returns None
-/// for an unknown handle. Copy-out to user memory happens in the syscall layer,
-/// never here (this only reads the kernel-side registry).
-pub fn dumb_buffer_phys_order(handle: u32) -> Option<(usize, usize)> {
-    dumb_lookup(handle).filter(|b| !b.sg).map(|b| (b.phys, b.order))
-}
-
 /// What backs a GEM handle for PRIME/dmabuf export.
 ///
 /// `phys == 0` is a real and expected state, not an error: a pure
@@ -4333,12 +4323,17 @@ pub struct PrimeExport {
     pub obj: u32,
 }
 
-/// Retire a dumb buffer's GEM handle from kernel code that created it with
-/// `DrmDumbBuffer::create` (the V4L2 m2m queues): the same one-shot release
-/// as GEM_CLOSE / DESTROY_DUMB, so an exported dmabuf fd or a pinned mapping
-/// keeps the pages alive until it goes too.
-pub fn dumb_free_handle(handle: u32) {
-    DrmDeviceInterface::free_dumb(handle);
+/// `pages` pages of zeroed contiguous memory for the kernel itself (the V4L2
+/// m2m queues), as a BO object so that it can be exported as a dma-buf:
+/// `(object id, physical address, buddy order)`. There is no handle on it; the
+/// caller owns its one reference and gives it back with `bo_release_exported`.
+/// An exported dma-buf fd or a pinned mapping keeps the pages alive after that.
+pub fn kernel_buf_alloc(pages: u32) -> Option<(u32, usize, usize)> {
+    let handle = DrmDumbBuffer::create(4096, pages, 8, KERNEL_OWNER).ok()?.handle;
+    let mut map = DUMB_BUFFERS.lock();
+    let b = map.get_mut(&handle)?;
+    b.handle_live = false; // its reference is the caller's now
+    Some((b.obj, b.phys, b.order))
 }
 
 /// Resolve a GEM handle for PRIME/dmabuf export, of EITHER BO kind, **and take
@@ -4396,7 +4391,7 @@ pub fn prime_export_acquire(handle: u32, open_id: u32) -> Option<PrimeExport> {
     // reported before this function existed: GBM/EGL fstat the exported fd and
     // the compositor has been running against that number since 36f62d0.
     let mut dumb = DUMB_BUFFERS.lock();
-    if !dumb.get(&handle).map_or(false, |b| b.handle_live) { return None; }
+    if !dumb.get(&handle).map_or(false, |b| b.handle_live && open_may_reach(open_id, b.owner)) { return None; }
     // The fd's reference is on the object (`bo_release_exported` drops it by
     // obj, on the primary), so an alias's export charges its primary.
     let key = dumb_primary_key(&dumb, handle);
@@ -4443,10 +4438,8 @@ pub fn prime_export_acquire(handle: u32, open_id: u32) -> Option<PrimeExport> {
 /// by GEM_CLOSE like any other, and it records the importer's context so the
 /// close detaches exactly what this attach attached.
 ///
-/// Returns `None` if `obj` names no live blob object — a dumb-buffer export,
-/// whose handles are deliberately global (see `open_may_reach`), or a buffer
-/// torn down between the fd read and here — and the caller falls back to the
-/// exporter's handle, which for a dumb buffer is the right answer.
+/// Returns `None` if `obj` names no live blob object: a dumb buffer
+/// (`prime_import_dumb` answers for those) or one that is gone.
 pub fn prime_import_blob(obj: u32, open_id: u32) -> Option<u32> {
     if let Some(b) = crate::gpu_uapi::backend() {
         if let Some(h) = (b.prime_import)(obj, open_id) {
@@ -5438,7 +5431,7 @@ static V3D_DUMB_VA: Mutex<BTreeMap<u32, (u64, u64)>> = Mutex::new(BTreeMap::new(
 /// Map a contiguous dumb buffer into the GPU address space (once per object).
 /// Returns (va, phys, bytes).
 fn v3d_dumb_va(handle: u32, open_id: u32) -> Option<(u64, usize, u64)> {
-    let b = dumb_lookup(handle)?;
+    let b = dumb_lookup(handle, open_id)?;
     if b.sg || b.phys == 0 { return None; }
     let bytes = ((1usize << b.order) * 4096) as u64;
     // One VA per object (global namespace); the object is mapped into the CALLER's page table
@@ -5639,14 +5632,17 @@ pub fn v3d_alloc_fence_id() -> u64 { V3D_FENCE_NEXT.fetch_add(1, Ordering::Relax
 pub fn v3d_kernel_va_alloc(bytes: u64) -> Option<u64> { v3d_va_alloc(bytes) }
 pub fn v3d_kernel_va_free(va: u64) { v3d_va_free(va) }
 
-/// Real V3D: one reference on a blob BO for the lifetime of a job (`kapi_v3d_bo_hold`).
-/// `> 0` held (object id), `0` a dumb BO (no reference), `-2` not reachable by this open.
+/// Real V3D: one reference on a BO for the lifetime of a job (`kapi_v3d_bo_hold`).
+/// `> 0` held (object id), `-2` not reachable by this open.
 pub fn v3d_bo_hold(handle: u32, open_id: u32) -> i64 {
     let obj = {
         let blobs = BLOB_BUFFERS.lock();
         match blobs.get(&handle) {
             Some(h) if open_may_reach(open_id, h.owner) => h.obj,
-            _ => return if dumb_lookup(handle).is_some() { 0 } else { -2 },
+            _ => {
+                drop(blobs);
+                return fb_bo_ref(handle, open_id).map_or(-2, |obj| obj as i64);
+            }
         }
     };
     let mut objs = BLOB_OBJS.lock();
@@ -5673,7 +5669,7 @@ pub fn v3d_bo_span(handle: u32, open_id: u32) -> Option<(u64, u64)> {
 }
 
 /// Drop a reference taken by `v3d_bo_hold` (`kapi_v3d_bo_unref`).
-pub fn v3d_bo_unref(obj: u32) { blob_unref(obj, 0); }
+pub fn v3d_bo_unref(obj: u32) { if !blob_unref(obj, 0) { dumb_unref_by_obj(obj); } }
 
 /// Fence a BO by handle (`kapi_v3d_bo_fence`).
 pub fn v3d_bo_fence(handle: u32, open_id: u32, fence: u64) { bo_attach_fence(handle, open_id, fence); }
@@ -5691,7 +5687,6 @@ impl V3dCpuBo {
     fn hold(handle: u32, open_id: u32) -> Result<V3dCpuBo, DriverError> {
         let obj = match v3d_bo_hold(handle, open_id) {
             o if o > 0 => o as u32,
-            0 => return Err(DriverError::InvalidParameter), // a dumb BO: no kernel view
             _ => return Err(DriverError::NotFound),
         };
         let view = {
@@ -7226,7 +7221,7 @@ impl DrmDeviceInterface {
             DRM_IOCTL_MODE_GETENCODER => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_get_encoder(&mut g, arg) },
             DRM_IOCTL_MODE_GETCRTC => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_get_crtc(&mut g, arg) },
             DRM_IOCTL_MODE_CREATE_DUMB => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_create_dumb(&mut g, arg, open_id) },
-            DRM_IOCTL_MODE_MAP_DUMB => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_map_dumb(&mut g, arg) },
+            DRM_IOCTL_MODE_MAP_DUMB => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_map_dumb(&mut g, arg, open_id) },
             // SETCRTC and PAGE_FLIP try the KMS backend first (gpu_kms,
             // "Backend framebuffers"), WITHOUT the device lock: the backend
             // makes RM calls and waits for its copy. Unregistered, each is one
@@ -7496,7 +7491,7 @@ impl DrmDeviceInterface {
         let r = offset.and_then(|o| self.std_handle_addfb2(&mut cmd2 as *mut _ as usize, open_id).map(|_| o));
         let offset = match r {
             Ok(o) => o,
-            Err(e) => { Self::free_dumb(buffer.handle); return Err(e); }
+            Err(e) => { Self::free_dumb(buffer.handle, open_id); return Err(e); }
         };
         fb_data[3] = cmd2.fb_id;
         fb_data[4] = 0; // no direct buffer pointer: the caller maps slot 5
@@ -8056,14 +8051,14 @@ impl DrmDeviceInterface {
         })
     }
 
-    fn std_handle_map_dumb(&mut self, _device: &mut DrmDevice, arg: usize) -> Result<usize, DriverError> {
+    fn std_handle_map_dumb(&mut self, _device: &mut DrmDevice, arg: usize, open_id: u32) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         with_user_struct(arg, |map: &mut drm_mode_map_dumb| {
 
         // An opaque offset naming the buffer (never its physical address);
         // `handle_ioctl_mmap` resolves it. Scattered: the token is the first
         // frame and sys_mmap maps the runs.
-        match dumb_lookup(map.handle) {
+        match dumb_lookup(map.handle, open_id) {
             Some(b) => match dumb_fake_offset(&b) {
                 Some(o) => { map.offset = o; Ok(0) }
                 None => Err(DriverError::Unsupported),
@@ -8257,8 +8252,11 @@ impl DrmDeviceInterface {
     /// handle spaces are disjoint but the call is unconditional), and a client
     /// may legitimately issue both DESTROY_DUMB and GEM_CLOSE; `handle_live`
     /// makes the handle's single reference droppable exactly once.
-    fn free_dumb(handle: u32) {
+    ///
+    /// A handle of another open is not touched.
+    fn free_dumb(handle: u32, open_id: u32) {
         let mut map = DUMB_BUFFERS.lock();
+        if !map.get(&handle).map_or(false, |b| open_may_reach(open_id, b.owner)) { return; }
         let zero = match map.get_mut(&handle) {
             // An import alias owns no pages: retiring it removes the alias and
             // drops the one reference it held on its primary. The primary's
@@ -9687,7 +9685,7 @@ impl DrmDeviceInterface {
     /// `BLOB_BUFFERS` acquisition, so two opens racing here cannot both unref.
     /// The two handle spaces are disjoint, so calling both is not a double drop.
     fn gem_handle_delete(handle: u32, open_id: u32) {
-        Self::free_dumb(handle);
+        Self::free_dumb(handle, open_id);
         Self::free_blob_owned(handle, open_id);
     }
 
@@ -9772,7 +9770,7 @@ impl DrmDeviceInterface {
                     // Metadata only (planes, pitches, offsets, modifier), for the plane commit to judge.
                     let mut fb = DrmFramebuffer::new(cmd2.width, cmd2.height, DrmFormat::Xrgb8888, cmd2.handles[0], cmd2.pitches[0]);
                     fb.bo_obj = fb_bo_ref(cmd2.handles[0], open_id).ok_or(DriverError::NotFound)?;
-                    if let Some(b) = dumb_lookup(cmd2.handles[0]) { fb.physical_addresses[0] = b.phys as u64; }
+                    if let Some(b) = dumb_lookup(cmd2.handles[0], open_id) { fb.physical_addresses[0] = b.phys as u64; }
                     fb
                 }
             }
@@ -9813,7 +9811,7 @@ impl DrmDeviceInterface {
         // RESOURCE_CREATE resource: ADDFB keeps its host resource
         // (fb_resource_id) and scanout never reads guest pages, so phys 0 ("no
         // contiguous backing") is all it needs here.
-        let phys_addr = dumb_lookup(handle).filter(|b| !b.sg || b.res_id != 0).map(|b| b.phys).ok_or(DriverError::NotFound)?;
+        let phys_addr = dumb_lookup(handle, open_id).filter(|b| !b.sg || b.res_id != 0).map(|b| b.phys).ok_or(DriverError::NotFound)?;
         let mut fb = own(DrmFramebuffer::new(width, height, DrmFormat::Xrgb8888, handle, pitch))?;
         fb.physical_addresses[0] = phys_addr as u64;
 
@@ -9855,7 +9853,7 @@ impl DrmDeviceInterface {
             let mut g = dev.lock();
             let id = DrmObjectId(fb_id);
             let may = match g.framebuffers.get(&id) {
-                Some(fb) => fb.owner == 0 || open_id == 0 || fb.owner == open_id,
+                Some(fb) => open_may_reach(open_id, fb.owner),
                 None => false,
             };
             if !may { return Err(DriverError::NotFound); }
@@ -10012,7 +10010,7 @@ impl DrmDeviceInterface {
                 .lock()
                 .values()
                 .any(|b| b.handle_live
-                    && (open_id == 0 || b.owner == 0 || b.owner == open_id)
+                    && open_may_reach(open_id, b.owner)
                     && if b.sg {
                     sg_token_of_obj(b.obj) == Some(requested_phys as usize)
                 } else {
@@ -10029,7 +10027,7 @@ impl DrmDeviceInterface {
                 }).map(|(k, _)| *k).collect();
                 if objs.is_empty() { return false; }
                 BLOB_BUFFERS.lock().values().any(|h| {
-                    objs.contains(&h.obj) && (open_id == 0 || h.owner == 0 || h.owner == open_id)
+                    objs.contains(&h.obj) && open_may_reach(open_id, h.owner)
                 })
             };
             if !known_dumb && !known_blob() {
@@ -10629,7 +10627,7 @@ impl DrmDeviceInterface {
             if req.value == 0 { return Err(DriverError::InvalidParameter); }
             let input = uread_user::<u32>(req.value as usize)?;
             let n = if req.param == VIRTGPU_PARAM_LEANDROS_DUMB_OBJ_OF {
-                dumb_obj_of_handle(input)
+                dumb_obj_of_handle(input, open_id)
             } else {
                 dumb_obj_refs(input)
             };
@@ -11060,7 +11058,7 @@ impl DrmDeviceInterface {
                 return Err(DriverError::Unsupported);
             }
             None => {
-                let b = dumb_lookup(handle).ok_or(DriverError::InvalidParameter)?;
+                let b = dumb_lookup(handle, open_id).ok_or(DriverError::InvalidParameter)?;
                 // Scattered backing: the first frame is the token (sys_mmap
                 // maps the frame runs, see `sg_mmap_runs`).
                 dumb_token(&b).ok_or(DriverError::Unsupported)?
@@ -11246,7 +11244,7 @@ impl DrmDeviceInterface {
         // `virtio_gpu_gem_object_open` does for an imported object — the host
         // refuses commands naming a resource its context was never given.
         if blob_lookup(req.bo_handle, open_id).is_none() {
-            if let Some(d) = dumb_lookup(req.bo_handle).filter(|d| {
+            if let Some(d) = dumb_lookup(req.bo_handle, open_id).filter(|d| {
                 d.res_id != 0 && crate::vgpu::is_host_rendered(d.res_id)
             }) {
                 let ctx = ctx_ensure(open_id);
@@ -12445,8 +12443,7 @@ impl DrmDeviceInterface {
         // in the blob map (`res_handle`); either may be transferred.
         let res = match blob_lookup(t.bo_handle, open_id) {
             Some(b) => b.res_handle,
-            None => dumb_lookup(t.bo_handle)
-                .filter(|b| open_may_reach(open_id, b.owner))
+            None => dumb_lookup(t.bo_handle, open_id)
                 .map(|b| b.res_id)
                 .ok_or(DriverError::NotFound)?,
         };

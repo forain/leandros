@@ -1322,7 +1322,7 @@ unsafe fn fmts_cases(fd: c_int) -> i32 {
     } else { report_skip(b"FMTS_ATOMIC_XRGB_ON_CURSOR_REFUSED"); }
     let mut dh = h;
     let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dh as *mut u32);
-    failures + fbargs_cases(fd)
+    failures + fbargs_cases(fd) + handle_scope_cases(fd)
 }
 
 /// Framebuffer creation: ADDFB, ADDFB2 and CREATE_FB (0x1002) share one set of
@@ -1424,6 +1424,71 @@ unsafe fn fbargs_cases(fd: c_int) -> i32 {
     fails
 }
 
+/// GEM handles belong to one open: another open's calls miss them, and get a
+/// handle of their own by importing the dma-buf.
+unsafe fn handle_scope_cases(fd: c_int) -> i32 {
+    let mut fails = 0;
+    let mut check = |name: &[u8], ok: bool| if !report(name, ok) { fails += 1; };
+    let b = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
+    let mut cd = DrmModeCreateDumb::default();
+    cd.width = 64; cd.height = 64; cd.bpp = 32;
+    if b < 0 || ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut cd as *mut _) != 0 {
+        check(b"HANDLE_SCOPE_SETUP", false);
+        if b >= 0 { close(b); }
+        return fails;
+    }
+    let h = cd.handle;
+    let len = 64 * 64 * 4;
+    let mapped = |f: c_int, handle: u32| -> *mut u32 {
+        let mut md = DrmModeMapDumb { handle, pad: 0, offset: 0 };
+        if ioctl(f, DRM_IOCTL_MODE_MAP_DUMB, &mut md as *mut _) != 0 { return core::ptr::null_mut(); }
+        let p = map_at(f, len, md.offset);
+        if p as isize == MAP_FAILED_P { core::ptr::null_mut() } else { p as *mut u32 }
+    };
+    let p = mapped(fd, h);
+    check(b"HANDLE_SCOPE_OWN_MAPS", !p.is_null());
+    if !p.is_null() { core::ptr::write_volatile(p, 0x1234_5678); }
+
+    check(b"HANDLE_SCOPE_MAP_REFUSED", mapped(b, h).is_null());
+    let mut f = DrmModeFbCmd2::default();
+    f.width = 64; f.height = 64; f.pixel_format = DRM_FORMAT_XRGB8888; f.handles[0] = h; f.pitches[0] = cd.pitch;
+    check(b"HANDLE_SCOPE_ADDFB2_REFUSED", ioctl(b, DRM_IOCTL_MODE_ADDFB2, &mut f as *mut _) != 0);
+    let mut ph = DrmPrimeHandle { handle: h, flags: 0, fd: -1 };
+    check(b"HANDLE_SCOPE_EXPORT_REFUSED", ioctl(b, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut ph as *mut _) != 0);
+    destroy_dumb(b, h);
+    let mut gc = [h, 0];
+    let _ = ioctl(b, 0x40086409, gc.as_mut_ptr()); // GEM_CLOSE
+    let q = mapped(fd, h);
+    check(b"HANDLE_SCOPE_CLOSE_KEEPS_OWNER", !q.is_null() && core::ptr::read_volatile(q) == 0x1234_5678);
+    if !q.is_null() { munmap(q as *mut c_void, len); }
+
+    // Import: an own handle on the same pages; closing it leaves the owner's.
+    let mut ph = DrmPrimeHandle { handle: h, flags: 0, fd: -1 };
+    let mut ok = ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut ph as *mut _) == 0 && ph.fd >= 0;
+    if ok {
+        let mut pi = DrmPrimeHandle { handle: 0, flags: 0, fd: ph.fd };
+        ok = ioctl(b, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut pi as *mut _) == 0 && pi.handle != 0 && pi.handle != h;
+        if ok {
+            let r = mapped(b, pi.handle);
+            ok = !r.is_null() && core::ptr::read_volatile(r) == 0x1234_5678;
+            if !r.is_null() { munmap(r as *mut c_void, len); }
+            f.handles[0] = pi.handle;
+            ok &= ioctl(b, DRM_IOCTL_MODE_ADDFB2, &mut f as *mut _) == 0 && rmfb(b, f.fb_id);
+            destroy_dumb(b, pi.handle);
+            ok &= mapped(b, pi.handle).is_null();
+        }
+        close(ph.fd);
+        let q = mapped(fd, h);
+        ok &= !q.is_null();
+        if !q.is_null() { munmap(q as *mut c_void, len); }
+    }
+    check(b"HANDLE_SCOPE_IMPORT_OWN_HANDLE", ok);
+    if !p.is_null() { munmap(p as *mut c_void, len); }
+    destroy_dumb(fd, h);
+    close(b);
+    fails
+}
+
 unsafe fn dumb_fb(fd: c_int, w: u32, h: u32) -> (u32, u32) {
     let mut cd = DrmModeCreateDumb::default();
     cd.width = w; cd.height = h; cd.bpp = 32;
@@ -1518,7 +1583,7 @@ unsafe fn fb_lifetime_cases(fd: c_int, kms: bool, restore_fb: u32,
     let s0 = gp(fd, VIRTGPU_PARAM_LEANDROS_FB_STATS).unwrap_or(0) >> 16;
     let fd2 = open(b"/dev/dri/card0\0".as_ptr(), O_RDWR);
     let (h2, fb2) = if fd2 >= 0 { dumb_fb(fd2, 64, 64) } else { (0, 0) };
-    let o2 = obj_of(fd, h2);
+    let o2 = if fd2 >= 0 { obj_of(fd2, h2) } else { 0 };
     let mid = obj_refs(fd, o2);
     if fd2 >= 0 { close(fd2); }
     let after = obj_refs(fd, o2);
