@@ -1283,6 +1283,8 @@ fn exec_kidwait(iters: usize) -> Result<String, String> {
         }
     }
     Ok(format!("{}/{}", iters, iters))
+}
+
 /// Time the exiting thread is held inside the kernel's exit().
 const EXIT_HOLD_US: u64 = 300_000;
 
