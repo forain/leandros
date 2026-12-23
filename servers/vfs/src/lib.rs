@@ -3607,7 +3607,7 @@ fn proc_root_on_synth(dir: &[u8]) -> bool { dir == b"/proc" && PROC_SYNTH_ON.loa
 /// The /proc/sys files the synth mount owns (`/proc/sys/<rel>`): the static net sysctls (per-netns by reader), the user
 /// namespace limits, the inotify knobs, `vm/drop_caches` and the DHCPv6 DUID. Per-interface `conf/<if>/*` stay on the intercepts.
 #[derive(Clone, Copy)]
-enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf }
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf }
 fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     match path {
         b"/proc/sys/vm/drop_caches" => return Some(SysK::DropCaches),
@@ -3623,6 +3623,9 @@ fn proc_sys_kind(path: &[u8]) -> Option<SysK> {
     }
     if let Some(c) = nslimit_sysctl(path) { return Some(SysK::NsLim(c)); }
     if let Some(k) = inotify_sysctl(path) { return Some(SysK::Inot(k)); }
+    if let Some(n) = path.strip_prefix(b"/proc/sys/fs/") {
+        if let Some(i) = xattr::PROTECTED_NAMES.iter().position(|x| x.0.as_bytes() == n) { return Some(SysK::Prot(i)); }
+    }
     path.strip_prefix(b"/proc/sys/net/").and_then(sched::ns::netctl_find).map(SysK::Net)
 }
 /// Every synth-owned /proc/sys file as a path relative to /proc (`sys/...`), for building the tree.
@@ -3639,6 +3642,7 @@ pub fn proc_sys_files() -> alloc::vec::Vec<alloc::string::String> {
     for n in ["max_queued_events", "max_user_instances", "max_user_watches", "events_queued", "events_coalesced", "events_overflow", "instances", "watches"] {
         v.push(alloc::format!("sys/fs/inotify/{}", n));
     }
+    for (n, _) in xattr::PROTECTED_NAMES { v.push(alloc::format!("sys/fs/{}", n)); }
     for c in sched::ns::NETCTL.iter() { if !c.path.is_empty() { v.push(alloc::format!("sys/net/{}", c.path)); } }
     v
 }
@@ -3661,6 +3665,7 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, out: &mut alloc::vec::Vec<u8>) {
         SysK::Net(k) => { let mut b = [0u8; 32]; let l = sched::ns::netctl_text(sched::ns::netns_of(pid), k, &mut b); out.extend_from_slice(&b[..l]); }
         SysK::NsLim(c) => { let l = oom_text(sched::ns::limit_in(sched::ns::userns_of(pid), c) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::Inot(k) => { let l = oom_text(inotify::limit_get(k) as i32, &mut d); out.extend_from_slice(&d[..l]); }
+        SysK::Prot(i) => { let l = oom_text(xattr::PROTECTED[i].load(core::sync::atomic::Ordering::Relaxed) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
         SysK::FailNth => {
@@ -3734,6 +3739,12 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, data: &[u8]) -> Result<usize, i32> {
         SysK::Inot(k) => {
             let v = num(trim_nl(&data[..count.min(15)]))? as usize;
             inotify::limit_set(k, v).map(|_| count)
+        }
+        SysK::Prot(i) => {
+            let v = num(trim_nl(&data[..count.min(15)]))?;
+            if v > xattr::PROTECTED_NAMES[i].1 as u64 { return Err(-22); }
+            xattr::PROTECTED[i].store(v as u32, core::sync::atomic::Ordering::Relaxed);
+            Ok(count)
         }
         SysK::MapCount => {
             // Linux: any non-negative int (proc_dointvec_minmax, min 0).
@@ -6294,6 +6305,10 @@ pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, floor
         // A bind root swapped for a link must fail before that link is followed.
         bindpin_verify(ns, x.mnt_id)?;
         if let Some(t) = backing_readlink(&x.backing) {
+            if last {
+                let dir = if save == 0 { &b"/"[..] } else { &cur[..save] };
+                if let Some(d) = mnt::translate(ns, dir) { link_follow_check(&d.backing, &x.backing)?; }
+            }
             hops += 1;
             if hops > SYMLINK_MAX_HOPS { return Err(-40); }
             cur.truncate(save);
@@ -6305,6 +6320,24 @@ pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, floor
     let x = match mnt::translate(ns, &cur) { Some(x) => x, None => return Ok(None) };
     bindpin_verify(ns, x.mnt_id)?;
     Ok(Some((cur, x.backing, x.mnt_id)))
+}
+
+/// fs.protected_symlinks for the link `link`, last component of a path, in directory `dir` (backing paths): EACCES (negative)
+/// when the calling task may not follow it.
+pub fn link_follow_check(dir: &[u8], link: &[u8]) -> Result<(), i32> {
+    let meta = |p: &[u8]| {
+        let mut p = p.to_vec();
+        p.push(0);
+        let mut b = [0u8; 256];
+        if reply_val(&stat_common(p.as_ptr() as usize, b.as_mut_ptr() as usize, false)) < 0 { return None; }
+        let a = b.as_ptr() as usize;
+        let (uid, gid) = read_stat_owner(a);
+        Some(xattr::FileMeta { mode: read_stat_mode(a) as u16, uid, gid })
+    };
+    let Some(d) = meta(dir).filter(|d| xattr::follow_guarded(d.mode)) else { return Ok(()) };
+    // Gone since it was read: refused as well, nobody can say whose it was.
+    let Some(l) = meta(link) else { return Err(-13) };
+    if xattr::follow_denied(&d, l.uid, &cred_of(sched::current_pid())) { Err(-13) } else { Ok(()) }
 }
 
 /// `(st_dev, st_ino)` of backing path `root`, `None` when it cannot be stat'ed.
@@ -7511,6 +7544,12 @@ fn tmp_root_meta(root: &[u8]) -> xattr::FileMeta {
     xattr::FileMeta { mode: ramfs_dir_mode(root) as u16, uid: 0, gid: 0 }
 }
 
+/// Meta of directory `dir`: a mount root or a pool directory.
+fn tmp_dir_meta(tmp: &TmpPool, dir: &[u8]) -> Option<xattr::FileMeta> {
+    if is_tmpfs_root(dir) { return Some(tmp_root_meta(dir)); }
+    tmp_find(tmp, dir).filter(|&i| tmp[i].is_dir).map(|i| tmp_meta(&tmp[i]))
+}
+
 /// `xattr::may_access` on pool entry `idx` (resolved through `tmp_owner`, so a
 /// hard-link alias is judged by the inode it names).
 fn tmp_may(tmp: &TmpPool, idx: usize, cred: &xattr::Cred, mask: u8) -> bool {
@@ -8121,6 +8160,14 @@ fn tmp_resolve_links(input: &[u8], follow_final: bool) -> Result<Vec<u8>, i32> {
                 None => path.iter().rposition(|&b| b == b'/').unwrap_or(0),
             };
             tmp_check_traversal(&tmp, path, upto, &cred)?;
+            // fs.protected_symlinks: judged with the link and its directory as they are now, under the same lock.
+            if let Some((cs, ce, _, _)) = &found {
+                if *ce == path.len() {
+                    if let (Some(d), Some(i)) = (tmp_dir_meta(&tmp, &path[..*cs]), tmp_find(&tmp, path)) {
+                        if xattr::follow_denied(&d, tmp[tmp_owner(&tmp, i)].uid, &cred) { return Err(-13); }
+                    }
+                }
+            }
             found
         };
 
@@ -11515,6 +11562,9 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     // before access permissions so an unreadable file still
                     // reports "already there" rather than leaking EACCES.
                     if excl { return err_reply(-17); } // EEXIST
+                    // fs.protected_regular, fs.protected_fifos.
+                    if create && tmp_parent(path).and_then(|p| tmp_dir_meta(&tmp, p))
+                        .map_or(false, |d| xattr::create_open_denied(&d, &tmp_meta(&tmp[idx]), &cred)) { return err_reply(-13); }
                     {
                         let (e, xa) = (&tmp[idx], tmp.xattr(idx));
                         let meta = tmp_meta(e);
@@ -14441,7 +14491,7 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
         }
         F_ADD_SEALS => {
             let kind = tbl.fds[fd].kind;
-            if tbl.fds[fd].flags & 3 == 0 { return err_reply(-1); } // EPERM: not open for writing
+            if !mode_allows(&kind, tbl.fds[fd].flags, true) { return err_reply(-1); } // EPERM: not open for writing
             let _held = FileRef::new(tbl.fds[fd], tbl.multi); // seals are for ever: never on another file
             drop(tbls);
             // F_SEAL_WRITE is refused while a shared mapping is or may become writable; none is made until it is set.

@@ -73,7 +73,9 @@ One evaluator decides every filesystem permission question: `xattr::may_access` 
 | `utimensat` / `utimes` / `futimesat` / `utime` | explicit times need ownership or root (`EPERM`); "now" needs write or ownership (`EACCES`) |
 | `execve` | the execute bit on the final ELF or interpreter, not only on `#!` scripts (a `0644` ELF used to run for anyone) |
 | `access` / `faccessat` | the **real** ids, unless `AT_EACCESS` asks for the effective ones |
-| `link` to another user's file | refused unless the caller could read and write it (`protected_hardlinks`), on tmpfs and f2fs |
+| `link` to another user's file | refused unless the caller could read and write it (`protected_hardlinks`), on every filesystem |
+| Following a symlink that ends a path, in a sticky directory everyone may write to | only for the link's owner, or when the directory's owner made it (`protected_symlinks`); `EACCES`, for root too |
+| `open(O_CREAT)` of an existing file or FIFO of another user in a sticky directory everyone (or, with 2, its group) may write to | `EACCES` unless the directory's owner owns it, for root too (`protected_regular` = 2, `protected_fifos` = 1). All four rules are switched in `/proc/sys/fs/` |
 | `chmod`/`chown` of a tmpfs mount root | `EPERM` (root: a no-op only if unchanged) |
 
 Device nodes follow udev's defaults: block devices and `/dev/loop-control` `root:disk 0660`; evdev `root:input 0660`; the DRM primary node and `/dev/fb0` `root:video 0660`; `/dev/pipewire` `root:audio 0660`; render nodes `0666`. Before this, uid 1000 could read `/dev/vdb` raw.
@@ -128,7 +130,6 @@ The project's broader list of desktop limitations lives in [../desktop/limitatio
 | Private IPC syscalls unchecked | `SYS_IPC_SEND` to any port id, `SYS_SPAWN` and the debug serial-write syscall carry no credential checks. |
 | Coarse host privilege | Capabilities and user namespaces exist ([../kernel/namespaces.md](../kernel/namespaces.md)); some host-wide checks (nvidia admin, DRM debug ioctls, connect to a mounted-socket DAC, the overlay self-test) require a host capability, so a user namespace whose map covers kuid 0 no longer passes them. Most others (module load, device nodes, raw sockets, rlimit raises) still test euid 0 in the initial namespace rather than an individual capability. |
 | rlimits stored, mostly not enforced | Only `RLIMIT_NICE` and `RLIMIT_RTPRIO` act; all others default to unlimited. |
-| `protected_regular` / `protected_fifos` | `O_CREAT` on another user's file in sticky `/tmp` is not restricted. |
 | `setsid()` by a group leader | Succeeds (Linux: `EPERM`); left because of session-start risk, with no privilege gain. |
 | BLKPG and loop ioctls | Gated only by the device open; Linux also wants `CAP_SYS_ADMIN` for BLKPG. |
 | `mknod(S_IFSOCK)` | `EPERM` for everyone; Linux allows it unprivileged. |

@@ -41,10 +41,14 @@ say "Alpine root $ROOT"
 /usr/sbin/alpine-sysroot "$ROOT" busybox bash curl ca-certificates ripgrep git
 VER="${CLAUDE_CODE_VERSION:-latest}"
 SUM="${CLAUDE_CODE_SHA512:-}"
+# Work files, as named inside the root: a directory only root can enter, not /tmp.
+WORK=/var/lib/claude-code-install
+mkdir -p "$ROOT$WORK"
+chmod 700 "$ROOT$WORK"
 if [ "$VER" = latest ] || [ -z "$SUM" ]; then
-  META="$ROOT/tmp/claude-code-meta.json"
+  META="$ROOT$WORK/meta.json"
   say "registry lookup: $REG/$VER"
-  chroot "$ROOT" /usr/bin/curl -fsSL --retry 3 -o /tmp/claude-code-meta.json "$REG/$VER"
+  chroot "$ROOT" /usr/bin/curl -fsSL --retry 3 -o "$WORK/meta.json" "$REG/$VER"
   # the metadata is one JSON object; pick "version" and dist.integrity
   # (the LeandrOS root has no sed/tr/head: busybox of the Alpine root does the parsing)
   BB="chroot $ROOT /bin/busybox"
@@ -69,16 +73,16 @@ DEST="/opt/claude-code/$VER"
 if [ -x "$ROOT$DEST/claude" ]; then
   say "$DEST/claude already installed"
 else
-  TGZ="$ROOT/tmp/claude-code-$PKG-$VER.tgz"
+  TGZ="$ROOT$WORK/claude-code-$PKG-$VER.tgz"
   say "fetch $URL"
   # Alpine's curl, inside the root: the LeandrOS image has no curl of its own.
   # It only needs DNS (alpine-sysroot copied resolv.conf) and the CA bundle.
   chroot "$ROOT" /usr/bin/curl -fL --retry 3 -o "${TGZ#"$ROOT"}" "$URL"
-  echo "$SUM  ${TGZ#"$ROOT"}" > "$ROOT/tmp/claude-code.sha512"
-  chroot "$ROOT" /bin/busybox sha512sum -c /tmp/claude-code.sha512
+  echo "$SUM  ${TGZ#"$ROOT"}" > "$ROOT$WORK/sha512"
+  chroot "$ROOT" /bin/busybox sha512sum -c "$WORK/sha512"
   mkdir -p "$ROOT$DEST"
   chroot "$ROOT" /bin/busybox tar -xzf "${TGZ#"$ROOT"}" -C "$DEST" --strip-components=1 package/claude
-  rm -f "$TGZ" "$ROOT/tmp/claude-code.sha512"
+  rm -f "$TGZ" "$ROOT$WORK/sha512"
 fi
 mkdir -p "$ROOT/usr/local/bin"
 # Relative, so it resolves the same from inside and outside the root.
