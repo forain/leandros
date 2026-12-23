@@ -10457,8 +10457,14 @@ fn fd_unshare_own() -> isize {
     if old == tgid && sched::fdkey::thread_group_single(tgid) {
         match fd_leave_to_sharers(tgid) { Ok(true) => return 0, Ok(false) => {} Err(e) => return e }
     }
-    let owner = if old & sched::fdkey::FD_KEY_PRIVATE != 0 { tgid } else { old };
-    if sched::fdkey::users(old, owner) <= 1 { return 0; }
+    // The owner may have left the table meanwhile: its key and its users belong together.
+    let users = {
+        let _g = FD_RENAME.lock();
+        let old = vfs::tbl_key(tgid);
+        let owner = if old & sched::fdkey::FD_KEY_PRIVATE != 0 { tgid } else { old };
+        sched::fdkey::users(old, owner)
+    };
+    if users <= 1 { return 0; }
     let new = match fd_copy_own(tgid) { Ok(Some(n)) => n, Ok(None) => return 0, Err(e) => return e };
     match sched::fdkey::replace(tid, new, tgid) {
         None => { close_table(new); return -12; }
