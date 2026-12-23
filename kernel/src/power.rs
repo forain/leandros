@@ -339,6 +339,7 @@ fn cpus_but(me: usize, n: usize) -> usize {
 /// ring have no lock, the screen is drawn only when its lock is free.
 fn stop_other_cpus() {
     mm::vheap::disable(); // from here on no page table changes and no flushes
+    sched::clock::CLOCK.others_stop();
     drivers::framebuffer::console_nowait();
     #[cfg(target_arch = "aarch64")]
     let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
@@ -388,6 +389,7 @@ fn stop_other_cpus() {
 /// given up on: it takes the pending SGI the moment it unmasks.
 pub fn panic_stop_other_cpus() -> usize {
     mm::vheap::disable();
+    sched::clock::CLOCK.others_stop();
     #[cfg(target_arch = "aarch64")]
     let (me, n) = (unsafe { arch_aarch64::smp::arch_cpu_id() }, arch_aarch64::smp::assigned());
     #[cfg(target_arch = "x86_64")]
@@ -898,6 +900,7 @@ fn kernel_kexec() -> isize {
     }
     serial_print_str(&kexec_quiesced_line(&ok, xhci, &bad));
     mm::vheap::disable(); // from here on no page table changes and no flushes: the other CPUs are about to stop
+    sched::clock::CLOCK.others_stop();
     crate::stoptest::go();
     crate::stoptest::report();
     // `exec_jump` logs on the UART alone; this covers a line from anything it calls.

@@ -13,7 +13,7 @@
 //!
 //! Only `core` is used here: `sched/clock-tests` runs this file on the host.
 
-use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const NS: u64 = 1_000_000_000;
 
@@ -58,7 +58,8 @@ pub fn rated(mult: u64, rate: i64) -> u64 {
 /// come after one of the new. The writer has interrupts masked, so it is neither
 /// interrupted nor preempted; if a host stops its virtual CPU, the readers wait
 /// until it runs again. One reader cannot wait: an NMI or a fault on the
-/// writer's own CPU. It takes the numbers from before the change.
+/// writer's own CPU. It takes the numbers from before the change, and so does
+/// everybody once the other CPUs are being stopped for good (`others_stop`).
 #[repr(C, align(64))]
 pub struct Clock {
     seq: AtomicU32,
@@ -73,6 +74,7 @@ pub struct Clock {
     /// The CPU of the last writer.
     writer: AtomicU32,
     here: fn() -> u32,
+    stopping: AtomicBool,
 }
 
 /// What the vDSO page needs.
@@ -88,7 +90,7 @@ impl Clock {
         Clock {
             seq: AtomicU32::new(0), shift: AtomicU32::new(0), epoch: AtomicU64::new(0), mult: AtomicU64::new(0),
             old_epoch: AtomicU64::new(0), old_mult: AtomicU64::new(0), raw_epoch: AtomicU64::new(0), raw_mult: AtomicU64::new(0),
-            writer: AtomicU32::new(0), here,
+            writer: AtomicU32::new(0), here, stopping: AtomicBool::new(false),
         }
     }
 
@@ -99,7 +101,7 @@ impl Clock {
             let q = self.seq.load(Ordering::Acquire);
             let (e, m) = if q & 1 == 0 {
                 (self.epoch.load(Ordering::Relaxed), self.mult.load(Ordering::Relaxed))
-            } else if self.writer.load(Ordering::Relaxed) != (self.here)() {
+            } else if self.writer.load(Ordering::Relaxed) != (self.here)() && !self.stopping.load(Ordering::Relaxed) {
                 core::hint::spin_loop();
                 continue;
             } else {
@@ -111,6 +113,10 @@ impl Clock {
             if self.seq.load(Ordering::Relaxed) == q { return r; }
         }
     }
+
+    /// The other CPUs are about to be stopped wherever they are (power off, a
+    /// panic), also inside `change`: from here on nobody waits for a writer.
+    pub fn others_stop(&self) { self.stopping.store(true, Ordering::SeqCst); }
 
     /// Monotonic nanoseconds now, `None` before `start`.
     #[inline(always)]

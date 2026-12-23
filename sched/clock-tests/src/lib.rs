@@ -166,5 +166,9 @@ mod tests {
         c.set_rate(|| { inner.set(c.now(|| 5_000)); 5_000 }, 100 * PPM);
         assert_eq!(inner.get(), Some(5_000));
         assert_eq!(c.now(|| 5_000), Some(5_000));
+        // The writer is stopped for good: another CPU does not wait for it.
+        let other = |c: &Clock| std::thread::scope(|s| s.spawn(|| c.now(|| 6_000)).join().unwrap());
+        c.set_rate(|| { c.others_stop(); inner.set(other(&c)); 6_000 }, 0);
+        assert_eq!(inner.get(), Some(6_000));
     }
 }

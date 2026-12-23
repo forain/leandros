@@ -2532,6 +2532,7 @@ extern "C" fn fault_test_thread(ms: usize) -> ! {
 /// rpi5 stops feeding the PM watchdog and re-arms its full timeout.
 fn fatal_begin() {
     mm::vheap::disable();
+    sched::clock::CLOCK.others_stop();
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_misc::panic_begin();
     #[cfg(target_arch = "x86_64")]
