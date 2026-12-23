@@ -751,6 +751,9 @@ pub struct Task {
     pub ep_cache: Option<alloc::boxed::Box<dyn core::any::Any + Send>>,
     /// What the thread died with (`crate::task_kept_swap`), from its scheduler slot. Dropped with the task.
     pub kept: Option<crate::TaskKept>,
+    /// The files an exec of this thread keeps from being written to while it loads them (`crate::exec_text_set`). Here
+    /// because a thread that dies in its exec does not unwind; dropped with the task.
+    pub exec_text: [Option<crate::ExeText>; 2],
 
     // ââ lane percpu ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
     /// Slot index in the run-queue table (`crate::slot::NO_SLOT` until
@@ -1034,6 +1037,7 @@ impl Task {
             listen: crate::PollListen::OFF,
             ep_cache: None,
             kept: None,
+            exec_text: [None, None],
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,
         };
@@ -1350,6 +1354,8 @@ impl Task {
             as *mut Option<alloc::boxed::Box<dyn core::any::Any + Send>>;
         core::ptr::write(ep_cache_ptr, None);
         core::ptr::write((dest as usize + core::mem::offset_of!(Task, kept)) as *mut Option<crate::TaskKept>, None);
+        let exec_text_ptr = (dest as usize + core::mem::offset_of!(Task, exec_text)) as *mut [Option<crate::ExeText>; 2];
+        core::ptr::write(exec_text_ptr, [None, None]);
 
         let msg2 = b"Task::new_kernel_inplace: completed\r\n";
         for &b in msg2 { arch_serial_putc(b); }
@@ -1491,6 +1497,7 @@ impl Task {
             listen: crate::PollListen::OFF,
             ep_cache: None,
             kept: None,
+            exec_text: [None, None],
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,
         };

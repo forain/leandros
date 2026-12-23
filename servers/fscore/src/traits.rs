@@ -181,6 +181,9 @@ pub trait FileOps {
     /// Dirty pages stay dirty when it fails. Default: nothing to flush.
     fn flush(&self, _ino: Ino, _fh: Fh) -> R<()> { Ok(()) }
     fn release(&self, _ino: Ino, _fh: Fh) {}
+    /// A stacked file system: the open file of the layer below behind `fh`, as (caller id, descriptor) of the VFS. A program run
+    /// through the stack is that file too.
+    fn backing_fd(&self, _fh: Fh) -> Option<(u32, usize)> { None }
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()>;
     fn fallocate(&self, _ino: Ino, _mode: u32, _off: u64, _len: u64) -> R<()> { Err(EOPNOTSUPP) }
     /// Filesystem-private ioctls only.

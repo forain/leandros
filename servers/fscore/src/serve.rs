@@ -346,6 +346,8 @@ impl Ctr {
 }
 
 pub struct Serve {
+    /// Different for every `Serve` since boot (a port is used again after an unmount).
+    id: u64,
     pub fs: Arc<dyn Fs>,
     /// Points at a leaked `&'static str` cell (replaced, never freed, by a pivot_root): read lock-free on every call.
     prefix: core::sync::atomic::AtomicPtr<&'static str>,
@@ -590,7 +592,9 @@ impl Serve {
     pub fn new(fs: Arc<dyn Fs>, prefix: &'static str) -> Arc<Serve> {
         let info = fs.info();
         let root = fs.root().0;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Serve {
+            id: NEXT.fetch_add(1, Relaxed),
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), mnt_flags: core::sync::atomic::AtomicU8::new(0), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
@@ -1384,6 +1388,24 @@ impl Serve {
     pub fn open_writers(&self) -> usize {
         self.files.sum(|t| t.iter().flatten().filter(|f| !f.dir && f.flags & 3 != 0).count())
     }
+    /// Is the file open as `fid` also open for writing, through any descriptor?
+    pub fn open_for_write(&self, fid: u64) -> bool {
+        let Some((ino, ..)) = self.file_info(fid) else { return false };
+        self.files.any(|f| f.ino == ino && !f.dir && f.flags & 3 != 0)
+    }
+    /// The file open as `fid` as a running program (`textbusy`).
+    pub fn text_key(&self, host: &dyn Host, fid: u64) -> R<crate::textbusy::Key> {
+        let (ino, ..) = self.file_info(fid).ok_or(EBADF)?;
+        Ok(self.text_key_of(ino, self.iview(host, ino, None, None)?.attr.gen))
+    }
+    /// The file of another file system behind the one open as `fid` (`FileOps::backing_fd`).
+    pub fn backing_fd(&self, fid: u64) -> Option<(u32, usize)> {
+        let (_, _, fh, ..) = self.file_info(fid)?;
+        self.fs.backing_fd(fh)
+    }
+    fn text_key_of(&self, ino: u64, gen: u32) -> crate::textbusy::Key {
+        crate::textbusy::Key { fs: self.id, ino, gen: gen as u64 }
+    }
     pub fn open_files(&self) -> usize { self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
     /// Forget the cached attributes of `ino` (it changed through us): no filesystem callback, and an
     /// insert racing this is dropped.
@@ -2125,6 +2147,9 @@ impl Serve {
         let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
         if !self.mayl(lc, &node.v, chk) { return erv(EACCES); }
         if exec_open && !self.mayl(lc, &node.v, xattr::MAY_READ) { host.exec_unreadable(); }
+        // A running program is not written to (Linux get_write_access), and not truncated: before the open does it.
+        if !dir && (acc != 0 || flags & O_TRUNC != 0) && flags & O_PATH == 0
+            && crate::textbusy::busy(self.text_key_of(node.ino, node.v.attr.gen)) { return erv(Errno(26)); }
         let trunc = !dir && flags & O_TRUNC != 0 && self.fs.trait_mutations();
         self.fs.open_window();
         let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else { None };

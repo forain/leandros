@@ -308,6 +308,7 @@ impl FileOps for VfsFs {
         let fd = real::open(self.pid, &p, flags & !(O_CREAT | O_EXCL), 0).map_err(en)?;
         Ok((Fh(fd as u64 + 1), OpenFlags(0)))
     }
+    fn backing_fd(&self, fh: Fh) -> Option<(u32, usize)> { (fh.0 != 0).then(|| (self.pid, fh.0 as usize - 1)) }
     fn release(&self, _ino: Ino, fh: Fh) { if fh.0 != 0 { let _ = real::close(self.pid, fh.0 as usize - 1); } }
     fn fsync(&self, _ino: Ino, fh: Fh, _ds: bool) -> R<()> {
         if fh.0 == 0 { return Ok(()); }

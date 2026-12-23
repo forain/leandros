@@ -446,6 +446,8 @@ struct TmpVmo {
     /// A VMO destroyed while this is non-zero lives on in `TMP_ZOMBIES`, so the
     /// pages a lazy mapping has not faulted in yet can still be found.
     maps: u32,
+    /// Those of `maps` that were made through a descriptor open for writing.
+    wmaps: u32,
 }
 
 /// Objects whose last descriptor/name went away while VMAs still map them
@@ -549,7 +551,7 @@ impl TmpVmo {
     /// An empty, owning VMO (no pages: the whole file is a hole).
     const fn new_owned(is_memfd: bool) -> Self {
         TmpVmo { pages: PageIdx::new(), len: 0, seals: 0, is_memfd, mname: [0; 32], mnlen: 0,
-                 borrowed: false, dmabuf_obj: 0, id: 0, maps: 0 }
+                 borrowed: false, dmabuf_obj: 0, id: 0, maps: 0, wmaps: 0 }
     }
 
     /// The frame backing page `i`, or 0 for a hole.
@@ -1008,13 +1010,14 @@ fn vmo_free_owned(vmo: TmpVmo) -> Option<u32> {
 
 /// One more VMA names VMO `id` (`mm::vmm::VmoRefFn`). Takes only the leaf
 /// VMO locks.
-pub fn vmo_retain(id: u64) {
+pub fn vmo_retain(id: u64, writer: bool) {
     if id == 0 { return; }
     let idx = vmo_id_slot(id);
     {
         let mut vmos = TMP_VMOS.lock();
         if let Some(v) = vmos.get_mut(idx).and_then(|v| v.as_mut()).filter(|v| v.id == id) {
             v.maps += 1;
+            v.wmaps += writer as u32;
             return;
         }
     }
@@ -1022,13 +1025,14 @@ pub fn vmo_retain(id: u64) {
 }
 
 /// A VMA naming VMO `id` went away; the last one frees a zombie object.
-pub fn vmo_release(id: u64) {
+pub fn vmo_release(id: u64, writer: bool) {
     if id == 0 { return; }
     let idx = vmo_id_slot(id);
     {
         let mut vmos = TMP_VMOS.lock();
         if let Some(v) = vmos.get_mut(idx).and_then(|v| v.as_mut()).filter(|v| v.id == id) {
             v.maps = v.maps.saturating_sub(1);
+            v.wmaps = v.wmaps.saturating_sub(writer as u32);
             return;
         }
     }
@@ -1385,7 +1389,7 @@ pub fn install_dmabuf_vmo_pages(pid: u32, fd: usize, pages: alloc::vec::Vec<usiz
     tmp[idx].on = TmpMnt::Off;
     vmos[idx] = Some(TmpVmo {
         pages, len, seals: 0, is_memfd: true, mname: [0; 32], mnlen: 0,
-        borrowed: true, dmabuf_obj: obj, id: 0, maps: 0,
+        borrowed: true, dmabuf_obj: obj, id: 0, maps: 0, wmaps: 0,
     });
     true
 }
@@ -3126,6 +3130,7 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
     if !xattr::access_check(&meta, &cred, acl, want_read, want_write, false) {
         return Err(-13); // EACCES
     }
+    if want_write && flags & O_PATH == 0 && fscore::textbusy::busy(tmp_text_key(&tmp[idx])) { return Err(-26); } // ETXTBSY
     // O_TRUNC of the reopened inode (as on a path open).
     if trunc && !tmp[idx].is_link {
         tmp_kill_setid(&mut tmp, idx, &cred);
@@ -6480,6 +6485,44 @@ fn via_check(msg: &Message, path: &[u8], via: Option<MntRec>) -> Result<(), i32>
     if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, path, fl) } else { Ok(()) }
 }
 
+/// The mount of namespace 0 that a path lies on after its links were followed: (mount id, flags).
+type Ns0Mnt = Option<(u32, u8)>;
+enum LinkMnt {
+    /// No link was followed, or none left the mount the path started on.
+    Same,
+    On(Ns0Mnt),
+}
+
+/// Where a path that a symlink led to is served, for a task in mount namespace 0: the backing path when an alias mount
+/// covers it (a tmpfs instance, a bind mount), and the mount it is on. The kernel translates the path of a call, but
+/// not what the links in it name. Other namespaces resolve their links in `ns_resolve_links`.
+fn ns0_cross(path: &[u8]) -> (Option<Vec<u8>>, Ns0Mnt) {
+    if sched::current_mntns() != 0 { return (None, None); }
+    let mut m = mnt::ns0::mount_at(path);
+    let mut b = mnt::ns0::translate(path);
+    // A mount detached between the two lookups must not give a path through it without its flags (`KPath::from_ns`).
+    for _ in 0..8 {
+        let again = mnt::ns0::mount_at(path);
+        if again.map(|x| x.0) == m.map(|x| x.0) { break; }
+        m = again;
+        b = mnt::ns0::translate(path);
+    }
+    (b, m)
+}
+
+/// A path that a filesystem's walk continues at: its NUL-terminated backing path and its mount.
+fn ns0_continue(n: Vec<u8>) -> (Option<Vec<u8>>, Ns0Mnt) {
+    let (b, m) = ns0_cross(&normalize_abs_floor(&n, 1));
+    let mut p = b.unwrap_or(n);
+    p.push(0);
+    (Some(p), m)
+}
+
+/// Record the mount of the path buffer at `ptr` for the call being made.
+fn ns0_note(ptr: usize, (mid, fl): (u32, u8)) {
+    mnt::callctx_set(sched::current_pid(), mnt::CallCtx { ptr, ns_path: Vec::new(), mnt_id: mid, hidden_flags: Some(fl), ns: None, via: None, out: None });
+}
+
 /// True when the raw procfs path `p` crosses a `/proc/<pid|self|thread-self>` magic link: `root`/`cwd` at all,
 /// `exe`/`fd/N/..`/`map_files/..`/`ns/<x>/..` with anything below the link, also under `task/<tid>/`.
 pub fn proc_magic_hop(p: &[u8]) -> bool {
@@ -6650,12 +6693,16 @@ fn rewrite_outside(msg: &mut Message, idx: usize, path: &[u8], follow: bool, cx:
 
 /// A path of the caller's namespace 0 that an absolute symlink outside it led to, as the kernel hands one over
 /// (`KPath::from_ns`). `via`: what is left of the mount the path began on.
-fn rewrite_ns0(msg: &mut Message, idx: usize, buf: &mut Vec<u8>, mid_out: &mut Option<u32>, follow: bool, via: Option<MntRec>, (_, mut b, mid): (Vec<u8>, Vec<u8>, u32))
+fn rewrite_ns0(msg: &mut Message, idx: usize, buf: &mut Vec<u8>, mid_out: &mut Option<u32>, follow: bool, via: Option<MntRec>, (_, mut b, mut mid): (Vec<u8>, Vec<u8>, u32))
     -> Result<(), i32>
 {
     sched::set_strict_links(false);
-    if is_tmp_path(&b) { b = tmp_resolve_links(&b, follow)?; }
-    let fl = alias::flags_by_id(mid).unwrap_or(0);
+    let mut fl = alias::flags_by_id(mid).unwrap_or(0);
+    if is_tmp_path(&b) {
+        let on;
+        (b, on) = tmp_resolve_links_on(&b, follow)?;
+        if let LinkMnt::On(m) = on { (mid, fl) = m.unwrap_or((0, 0)); }
+    }
     if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, &b, fl)?; }
     if mid != 0 { *mid_out = Some(mid); }
     rewrite_to(msg, idx, buf, b, mnt::CallCtx { ptr: 0, ns_path: Vec::new(), mnt_id: mid, hidden_flags: Some(fl), ns: None, via, out: None });
@@ -6705,17 +6752,21 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
     let via = mnt::callctx_get(pid, ptr).filter(|cx| cx.hidden_flags.is_some()).and_then(|cx| cx.via);
     if !is_tmp_path(path) { return via_check(msg, path, via); }
 
-    let resolved = tmp_resolve_links(path, follow)?;
-    // A symlink may have led out of the mount.
-    let via = via.and_then(|m| match alias::source_by_id(m.1).filter(|_| m.0 == u16::MAX) {
-        Some(s) if !alias::under(&resolved, &s) => mnt_rec_left(m),
-        _ => Some(m),
-    });
+    let (resolved, on) = tmp_resolve_links_on(path, follow)?;
+    let (on, via) = match on {
+        LinkMnt::Same => (mnt::callctx_get(pid, ptr).filter(|cx| cx.mnt_id != 0).and_then(|cx| cx.hidden_flags.map(|f| (cx.mnt_id, f))), via),
+        LinkMnt::On(m) => (m, via.and_then(mnt_rec_left)),
+    };
     via_check(msg, &resolved, via)?;
     if resolved[..] == raw[..rlen] { return Ok(()); }
 
     *buf = resolved;
     buf.push(0); // handlers scan for the NUL
+    if let Some((mid, fl)) = on {
+        // The mount the links led to: its flags apply, and the descriptor remembers it.
+        if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, &buf[..buf.len() - 1], fl)?; }
+        ns0_note(buf.as_ptr() as usize, (mid, fl));
+    }
     if let Some(v) = via { mnt::callctx_via(pid, buf.as_ptr() as usize, v); }
     msg.data[idx * 8..idx * 8 + 8]
         .copy_from_slice(&(buf.as_ptr() as u64).to_le_bytes());
@@ -6769,12 +6820,15 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
         // this absolute VFS-served path. NUL-terminated; one slot per argument
         // (rename/link may need either, or both, redirected).
         let mut redir: [Option<Vec<u8>>; 2] = [None, None];
+        // The namespace-0 mount each of them is on.
+        let mut redir_mnt: [Ns0Mnt; 2] = [None, None];
         let out = loop {
             let mut b0: Vec<u8> = Vec::new();
             let mut b1: Vec<u8> = Vec::new();
             let mut m = *msg;
             for (k, sp) in [p0, p1].iter().enumerate() {
                 if let (Some(rp), Some((i, _))) = (&redir[k], sp) {
+                    if let Some(m) = redir_mnt[k] { ns0_note(rp.as_ptr() as usize, m); }
                     m.data[i * 8..i * 8 + 8].copy_from_slice(&(rp.as_ptr() as u64).to_le_bytes());
                 }
             }
@@ -6797,6 +6851,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                     }
                 },
             };
+            for rp in redir.iter().flatten() { mnt::callctx_clear(sched::current_pid(), rp.as_ptr() as usize); }
             // Contexts registered for the rewritten buffers die with them (a stale
             // entry would be found again when the allocator reuses the address).
             let me = sched::current_pid();
@@ -6821,7 +6876,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                     if reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, true)) != sched::LINK_REDIRECT_ERR as i64 { continue; }
                     if let Some(t) = sched::link_redirect_take() {
                         sched::link_redirect_set(&t.0, &t.1);
-                        if let Some(mut n) = link_redirect_next(&cur) { n.push(0); redir[k] = Some(n); moved = true; }
+                        if let Some(n) = link_redirect_next(&cur) { (redir[k], redir_mnt[k]) = ns0_continue(n); moved = true; }
                     }
                 }
                 if moved { redirects += 1; continue; }
@@ -6858,9 +6913,8 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                             sched::link_redirect_set(&t.0, &t.1);
                             if let Some(n) = link_redirect_next(c) { found = Some(n); break; }
                         }
-                        if let Some(mut n) = found {
-                            n.push(0);
-                            redir[k] = Some(n);
+                        if let Some(n) = found {
+                            (redir[k], redir_mnt[k]) = ns0_continue(n);
                             moved = true;
                             break;
                         }
@@ -8117,6 +8171,9 @@ static TMP_INFLIGHT: Mutex<[u16; MAX_TMP_FILES]> = Mutex::new([0u16; MAX_TMP_FIL
 /// and rename used to make to learn whether a slot was still open.
 static TMP_FDREFS: [atomic::AtomicU32; MAX_TMP_FILES] =
     [const { atomic::AtomicU32::new(0) }; MAX_TMP_FILES];
+/// Those of `TMP_FDREFS` that are open for writing.
+static TMP_WRREFS: [atomic::AtomicU32; MAX_TMP_FILES] =
+    [const { atomic::AtomicU32::new(0) }; MAX_TMP_FILES];
 
 /// Open references (fd-table entries plus queued SCM_RIGHTS copies) to each
 /// block-device registry slot. Same discipline as `TMP_FDREFS`.
@@ -8180,8 +8237,11 @@ pub(crate) fn blk_open_count(dev: u16) -> u32 {
 #[inline]
 fn tmp_fdref_inc(kind: &VnodeKind) {
     match *kind {
-        VnodeKind::TmpFile { idx, .. } => {
-            if idx < MAX_TMP_FILES { TMP_FDREFS[idx].fetch_add(1, atomic::Ordering::AcqRel); }
+        VnodeKind::TmpFile { idx, writable, .. } => {
+            if idx < MAX_TMP_FILES {
+                TMP_FDREFS[idx].fetch_add(1, atomic::Ordering::AcqRel);
+                if writable { TMP_WRREFS[idx].fetch_add(1, atomic::Ordering::AcqRel); }
+            }
         }
         VnodeKind::MountedFile { port, file_id } => mount_fdref_add(port, file_id, true),
         VnodeKind::BlockDev { dev, .. } => {
@@ -8195,8 +8255,9 @@ fn tmp_fdref_inc(kind: &VnodeKind) {
 #[inline]
 fn tmp_fdref_dec(kind: &VnodeKind) {
     match *kind {
-        VnodeKind::TmpFile { idx, .. } => {
+        VnodeKind::TmpFile { idx, writable, .. } => {
             if idx < MAX_TMP_FILES {
+                if writable { let _ = TMP_WRREFS[idx].fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire, |n| Some(n.saturating_sub(1))); }
                 let _ = TMP_FDREFS[idx].fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire,
                                                      |n| Some(n.saturating_sub(1)));
             }
@@ -8387,6 +8448,12 @@ fn caller_jail_tmp() -> Vec<u8> {
 /// so a tmpfs symlink into f2fs works. Returns `Err(-ELOOP)` on a cycle and
 /// `Err(-ENAMETOOLONG)` if a splice overflows.
 fn tmp_resolve_links(input: &[u8], follow_final: bool) -> Result<Vec<u8>, i32> {
+    tmp_resolve_links_on(input, follow_final).map(|r| r.0)
+}
+
+/// [`tmp_resolve_links`], and the mount the result is on when a link led to another one.
+fn tmp_resolve_links_on(input: &[u8], follow_final: bool) -> Result<(Vec<u8>, LinkMnt), i32> {
+    let mut on = LinkMnt::Same;
     // Jail root on tmpfs (empty = not confined here). An absolute symlink target
     // must re-anchor here, not at the tmpfs root, or a link inside a jail rooted
     // on tmpfs (`chroot /tmp/jail`) can name a path above the jail. Unjailed,
@@ -8400,14 +8467,11 @@ fn tmp_resolve_links(input: &[u8], follow_final: bool) -> Result<Vec<u8>, i32> {
     let start_in_sb = mnt::is_sb_path(&cur);
     // Instance root `/.leandros-sb/tmpfs/<n>` of a walk that starts in the pool:
     // hops may not leave it for another instance (relative `..` or absolute).
-    let sb_inst: Option<Vec<u8>> = if start_in_sb {
-        let mut cnt = 0usize;
-        let mut end = cur.len();
-        for (i, &c) in cur.iter().enumerate() {
-            if c == b'/' { cnt += 1; if cnt == 4 { end = i; break; } }
-        }
-        Some(cur[..end].to_vec())
-    } else { None };
+    let inst_of = |p: &[u8]| -> Vec<u8> {
+        let end = p.iter().enumerate().filter(|x| *x.1 == b'/').nth(3).map_or(p.len(), |x| x.0);
+        p[..end].to_vec()
+    };
+    let mut sb_inst: Option<Vec<u8>> = if start_in_sb { Some(inst_of(&cur)) } else { None };
 
     // The caller's credentials, for the traversal check on each directory the
     // walk passes through. Taken before TMP_FILES (RUN_QUEUE is never taken
@@ -8514,10 +8578,19 @@ fn tmp_resolve_links(input: &[u8], follow_final: bool) -> Result<Vec<u8>, i32> {
                     if !ok { return Err(-2); }
                 }
             }
+        } else {
+            // What the link names may lie on another mount. A relative link in a tmpfs instance is not looked up: `cur`
+            // is then a pool path, and names no mount point.
+            let (b, m) = ns0_cross(&cur);
+            if b.is_some() || m.is_some() || target.first() == Some(&b'/') { on = LinkMnt::On(m); }
+            if let Some(b) = b {
+                sb_inst = if mnt::is_sb_path(&b) { Some(inst_of(&b)) } else { None };
+                cur = b;
+            }
         }
     }
 
-    Ok(cur)
+    Ok((cur, on))
 }
 
 /// Release a pool slot backing an ephemeral /proc snapshot once no fd refers
@@ -11870,6 +11943,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                         drop(tmp);
                         VnodeKind::DevNull
                     } else {
+                    // A running program is neither written to nor truncated.
+                    if want_write && flags & O_PATH == 0 && fscore::textbusy::busy(tmp_text_key(&tmp[idx])) { return err_reply(-26); } // ETXTBSY
                     // Linux `handle_truncate`: any O_TRUNC open strips set-ID bits.
                     if trunc && !tmp[idx].is_link { tmp_kill_setid(&mut tmp, idx, &cred); }
                     if trunc && tmp[idx].len != 0 && !tmp[idx].is_link {
@@ -18878,7 +18953,6 @@ pub fn exec_open_active() -> bool { sched::exec_open_query(true) }
 /// The VFS asks (before any FIFO / device open): regular files only.
 #[inline]
 pub fn exec_regular_only() -> bool { sched::exec_open_query(false) }
-
 /// The table an open by process `pid` installs its descriptor in: the private one of an exec open, else `pid`'s own.
 /// The opens a stacked filesystem makes meanwhile have their own caller id and keep their own table.
 #[inline]
@@ -18887,6 +18961,72 @@ fn open_table(pid: u32) -> u32 {
         Some(key) if pid == sched::current_tgid() => key,
         _ => pid,
     }
+}
+
+/// The file held as `fd` of the private table `key`, and the files of lower layers it stands for on a stacked file system.
+fn text_files(key: u32, fd: usize) -> impl Iterator<Item = VnodeKind> {
+    let mut next = Some((key, fd));
+    core::iter::from_fn(move || {
+        let (key, fd) = next.take()?;
+        let k = vfs_get_node_kind(key, fd)?;
+        if let VnodeKind::MountedFile { port, file_id } = k {
+            next = fscore::serve::get(port).and_then(|sv| sv.backing_fd(file_id as u64));
+        }
+        Some(k)
+    }).take(sched::EXE_TEXT_FILES)
+}
+/// Is it a memfd? As on Linux the descriptor memfd_create returned does not count as a writer; here no descriptor of a
+/// memfd does, and a running memfd can be written to.
+fn text_memfd(k: &VnodeKind) -> bool {
+    match *k {
+        VnodeKind::MountedFile { port, file_id } => fscore::fast::memfd_name(port, file_id as u64).is_some(),
+        VnodeKind::TmpFile { idx, .. } if idx < MAX_TMP_FILES => TMP_VMOS.lock()[idx].as_ref().map_or(false, |v| v.is_memfd),
+        _ => false,
+    }
+}
+
+/// The file held as `fd` of the private table `key` is about to run: from now on it cannot be opened for writing
+/// (ETXTBSY), until the last clone of the answer is dropped. Ask [`exec_text_busy`] after this, so that of an exec and
+/// a write open at the same time not both miss the other. Put the answer where the end of the thread finds it
+/// (`sched::exec_text_set`) before anything can sleep. `Ok(None)`: a memfd, or a file system without inodes to compare.
+/// Err: out of memory.
+pub fn exec_text_hold(key: u32, fd: usize) -> Result<Option<sched::ExeText>, isize> {
+    use fscore::textbusy as tb;
+    // The keys first: finding them may sleep.
+    let mut keys = [None; sched::EXE_TEXT_FILES];
+    for (k, to) in text_files(key, fd).zip(keys.iter_mut()) {
+        if text_memfd(&k) { break; }
+        *to = match k {
+            VnodeKind::MountedFile { port, file_id } =>
+                fscore::serve::get(port).and_then(|sv| sv.text_key(&FSCORE_HOST, file_id as u64).ok()),
+            VnodeKind::TmpFile { idx, .. } if idx < MAX_TMP_FILES => Some(tmp_text_key(&TMP_FILES.lock()[idx])),
+            _ => None,
+        };
+    }
+    let mut text: Option<sched::ExeText> = None;
+    for k in keys.into_iter().flatten() {
+        let slot = tb::hold(k).ok_or(-12isize)?;
+        text.get_or_insert_with(|| sched::ExeText::new(tb::clone_ref, tb::put)).add(slot);
+    }
+    Ok(text)
+}
+fn tmp_text_key(e: &TmpFileEntry) -> fscore::textbusy::Key {
+    fscore::textbusy::Key { fs: fscore::textbusy::POOL, ino: e.serial, gen: 0 }
+}
+
+/// Is the file held as `fd` of the private table `key` open for writing somewhere (Linux `exe_file_deny_write_access`:
+/// execve answers ETXTBSY)?
+pub fn exec_text_busy(key: u32, fd: usize) -> bool {
+    text_files(key, fd).any(|k| match k {
+        _ if text_memfd(&k) => false,
+        VnodeKind::MountedFile { port, file_id } => fscore::serve::get(port).map_or(false, |sv| sv.open_for_write(file_id as u64)),
+        VnodeKind::TmpFile { idx, .. } if idx < MAX_TMP_FILES => {
+            // Descriptors, also those on their way over a socket, and mappings that are left of closed ones.
+            let open = TMP_WRREFS[idx].load(atomic::Ordering::Acquire) != 0;
+            TMP_VMOS.lock()[idx].as_ref().map_or(open, |v| open || v.wmaps != 0)
+        }
+        _ => false,
+    })
 }
 
 /// The caller's credentials as every permission gate consumes them: the

@@ -6023,9 +6023,43 @@ pub static SC_FOCUS2_TGID: AtomicU32 = AtomicU32::new(0);
 const EXE_PATH_MAX: usize = 4096;
 /// `vfs::MntRec`.
 pub type ExeMnt = (u16, u32, u8);
+/// Files one [`ExeText`] can name: the program and what it is on the layers below (overlay on overlay).
+pub const EXE_TEXT_FILES: usize = 3;
+/// A share in "this file is running, nobody writes to it" (the VFS keeps the count, see its `exec_text_hold`). While an
+/// exec loads the program it is in the thread's `Task` ([`exec_text_set`]), then in the process's `EXE_PATHS` entry: cloned
+/// by fork, dropped by the next exec or the exit. `hold` and `put` are called with `EXE_PATHS` locked and where a dead task
+/// is freed, so they take no lock but their own.
+pub struct ExeText { slots: [u32; EXE_TEXT_FILES], hold: fn(u32), put: fn(u32) }
+impl ExeText {
+    const NONE: u32 = u32::MAX;
+    pub fn new(hold: fn(u32), put: fn(u32)) -> ExeText { ExeText { slots: [Self::NONE; EXE_TEXT_FILES], hold, put } }
+    /// Takes over one reference to `slot`. At most EXE_TEXT_FILES of them.
+    pub fn add(&mut self, slot: u32) {
+        match self.slots.iter_mut().find(|s| **s == Self::NONE) { Some(s) => *s = slot, None => (self.put)(slot) }
+    }
+    fn each(&self, f: fn(u32)) { for &s in &self.slots { if s != Self::NONE { f(s) } } }
+}
+impl Clone for ExeText {
+    fn clone(&self) -> ExeText { self.each(self.hold); ExeText { slots: self.slots, hold: self.hold, put: self.put } }
+}
+impl Drop for ExeText { fn drop(&mut self) { self.each(self.put) } }
+
+/// [`exec_text_set`]: the program.
+pub const EXEC_PROGRAM: usize = 0;
+/// [`exec_text_set`]: the ELF interpreter, held only while it loads.
+pub const EXEC_INTERP: usize = 1;
+/// Keep `text` in the calling thread's `Task` during its exec, in place of what was there. An exec can end at any point
+/// without running the drops of its locals (another thread ends the process, or execs first); the `Task` is always freed.
+pub fn exec_text_set(which: usize, text: Option<ExeText>) {
+    let pid = current_pid();
+    let old = RUN_QUEUE.lock().find_pid_mut(pid).map(|t| core::mem::replace(&mut t.exec_text[which], text));
+    drop(old); // after the lock
+}
+
 struct ExePaths {
-    /// The path, the mount it was run from (the VFS's `MntRec`), and the (st_dev, st_ino) of the file, when exec knew it.
-    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, Option<ExeMnt>, Option<(u64, u64)>)>,
+    /// The path, the mount it was run from (the VFS's `MntRec`), and the (st_dev, st_ino) of the file, when exec knew it,
+    /// and the hold on the file.
+    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, Option<ExeMnt>, Option<(u64, u64)>, Option<ExeText>)>,
 }
 impl ExePaths {
     #[inline]
@@ -6041,16 +6075,21 @@ static EXE_PATHS: Mutex<ExePaths> = Mutex::new(ExePaths { map: alloc::collection
 
 /// Record `tgid`'s executable path (bytes truncated to EXE_PATH_MAX). Replaces
 /// any existing entry for the tgid.
-pub fn set_exe_path(tgid: Pid, bytes: &[u8]) { set_exe_path_of(tgid, bytes, None, None) }
+pub fn set_exe_path(tgid: Pid, bytes: &[u8]) { set_exe_path_as(tgid, bytes, None, None, false) }
 
-/// [`set_exe_path`] of a program run from the mount `mnt`, which is the file `id` (st_dev, st_ino).
-pub fn set_exe_path_of(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64, u64)>) {
+/// [`set_exe_path`] for the caller's exec of a program from the mount `mnt`, which is the file `id` (st_dev, st_ino). The
+/// process takes over the hold on its file ([`exec_text_set`]).
+pub fn set_exe_path_of(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64, u64)>) { set_exe_path_as(tgid, bytes, mnt, id, true) }
+
+fn set_exe_path_as(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64, u64)>, exec: bool) {
     if tgid == 0 { return; }
     bump_exec_seq(tgid);
     clear_comm(tgid); // exec resets the thread name to the new image's basename
     let n = bytes.len().min(EXE_PATH_MAX);
     let path: alloc::boxed::Box<[u8]> = bytes[..n].into();
-    let old = EXE_PATHS.lock().map.insert(tgid, (path, mnt, id));
+    // Last, so that nothing sleeps while only this frame has it.
+    let text = if exec { RUN_QUEUE.lock().find_pid_mut(current_pid()).and_then(|t| t.exec_text[EXEC_PROGRAM].take()) } else { None };
+    let old = EXE_PATHS.lock().map.insert(tgid, (path, mnt, id, text));
     drop(old);
 }
 
@@ -6058,7 +6097,7 @@ pub fn set_exe_path_of(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<
 /// that mount. All are of the same program, whatever the process executes meanwhile.
 pub fn exe_path_of(tgid: Pid, out: &mut [u8]) -> Option<(usize, Option<ExeMnt>, Option<(u64, u64)>)> {
     let t = EXE_PATHS.lock();
-    let (p, m, id) = t.map.get(&tgid).filter(|_| tgid != 0)?;
+    let (p, m, id, _) = t.map.get(&tgid).filter(|_| tgid != 0)?;
     let n = p.len().min(out.len());
     out[..n].copy_from_slice(&p[..n]);
     Some((n, *m, *id))
