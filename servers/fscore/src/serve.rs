@@ -72,8 +72,24 @@ pub trait Host: Sync {
     fn now_ns(&self) -> u64;
     /// mntiso-strict: a symlink met in a namespace-resolved call is answered `VFS_ELINKRACE`.
     fn strict_links(&self) -> bool;
+    /// Has task `pid` the capability `cap` in the user namespace `userns`?
+    fn capable_in(&self, _pid: u32, _userns: u32, _cap: u32) -> bool { false }
     /// Park (walked path, continuation) for the VFS to re-dispatch on.
     fn redirect(&self, walked: &[u8], to: &[u8]);
+    /// [`Host::redirect`] of a walk that has followed `links` links, those of [`Host::links_used`] included.
+    fn redirect_after(&self, walked: &[u8], to: &[u8], _links: u32) { self.redirect(walked, to) }
+    /// The links that the call followed before this walk: it goes on after a redirect.
+    fn links_used(&self) -> u32 { 0 }
+    /// The walk of `full` stands in the directory `dir` (host paths, `dir` without links) and goes on to `name`, or up by `..`. Where
+    /// something else is mounted, by another way than the text of `full` says: the path there, for a redirect.
+    fn step_leads(&self, _full: &[u8], _dir: &[u8], _name: &[u8]) -> Option<Vec<u8>> { None }
+    /// Can `step_leads` have an answer for `name` in some directory? Cheap: it is asked for every name behind a link.
+    fn may_lead(&self, _name: &[u8]) -> bool { false }
+    /// Does some mount refuse to follow links (nosymfollow)? Then a call that did not come through the VFS's own look at the path
+    /// (`open_direct`, `stat_direct`) must not follow one, wherever it is: it may lead to that mount.
+    fn links_checked(&self) -> bool { false }
+    /// Is something mounted on the name `path` (a host path without links)? Then it cannot be removed or renamed.
+    fn mounted_on(&self, _path: &[u8]) -> bool { false }
     /// The caller's chroot root as a host path (empty or "/" = not chrooted).
     fn jail_root(&self) -> Vec<u8> { Vec::new() }
     /// The caller is chrooted (`jail_root` longer than "/"), without building the path.
@@ -286,7 +302,24 @@ impl Files {
     fn sum(&self, f: impl Fn(&FileTab) -> usize) -> usize { self.0[..FSHARDS].iter().map(|s| f(&s.0.lock())).sum() }
 }
 
-struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32 }
+struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32,
+    by: By }
+
+/// Who opened a file (Linux `f_cred`): fsuid, fsgid and the user namespace, whose id is not given out again while the file is open.
+struct By { uid: u32, gid: u32, ns: u32,
+    #[cfg(feature = "kstore")] held: bool }
+impl By {
+    #[cfg(not(feature = "kstore"))]
+    fn new(cx: &Cx) -> By { By { uid: cx.fsuid, gid: cx.fsgid, ns: cx.userns } }
+    #[cfg(feature = "kstore")]
+    fn new(cx: &Cx) -> By {
+        let held = cx.userns != 0 && sched::ns::hold_checked(0, cx.userns as sched::ns::NsId);
+        // (One that is gone already: only the host's capabilities count.)
+        By { uid: cx.fsuid, gid: cx.fsgid, ns: if held { cx.userns } else { 0 }, held }
+    }
+}
+#[cfg(feature = "kstore")]
+impl Drop for By { fn drop(&mut self) { if self.held { sched::ns::put_raw(self.ns as sched::ns::NsId); } } }
 
 /// Cache statistics (`/proc`-style counters for the perf notes).
 #[derive(Default)]
@@ -318,8 +351,11 @@ pub struct Serve {
     ro: core::sync::atomic::AtomicBool,
     root: u64,
     noperm: bool,
-    /// `nodev` mount: device nodes cannot be opened (EACCES).
+    /// `nodev` of the volume's first mount: device nodes cannot be opened (EACCES). The VFS, which opens the device, asks
+    /// for it: a further mount or a bind mount of the volume has its own answer.
     pub nodev: core::sync::atomic::AtomicBool,
+    /// Set up in a user namespace other than the initial one: nodev through every mount of the volume, for as long as it is there.
+    pub untrusted: core::sync::atomic::AtomicBool,
     /// FIFO inodes whose node id is >= 2^31 (a FUSE daemon picks any 64-bit id): (ino, gen) -> compact ring id >= 2^31,
     /// so the open reply's `gen24 << 32 | ino32` key stays unique. An id is recycled only once its ring is idle (see `FifoIds`).
     fifo_ids: Mutex<FifoIds>,
@@ -553,7 +589,7 @@ impl Serve {
         let info = fs.info();
         let root = fs.root().0;
         Arc::new(Serve {
-            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
+            noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), untrusted: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
@@ -677,6 +713,11 @@ impl Serve {
     }
     /// Only callers whose effective uid and gid are `uid`/`gid` reach the filesystem (EACCES otherwise; root is no exception).
     pub fn set_owner_only(&self, uid: u32, gid: u32) { self.owner_gate.store(1 << 63 | (uid as u64) << 32 | gid as u64, SeqCst); crate::vfast::bump(); }
+    /// May `c` use this mount at all ([`set_owner_only`](Self::set_owner_only))?
+    fn lets_in(&self, host: &dyn Host, caller: u32, c: &xattr::Cred) -> bool {
+        let gate = self.owner_gate.load(SeqCst);
+        gate == 0 || owner_ok(host, caller, c, ((gate >> 32) & 0x7fff_ffff) as u32, gate as u32)
+    }
     /// The superblock id of the mount (None until the fast table attached a backend).
     pub fn sb_id(&self) -> Option<u32> {
         let sb = self.sb.load(Relaxed);
@@ -1020,8 +1061,10 @@ impl Serve {
         let mut cur = match self.root_node(host, &mut clean) { Ok(n) => n, Err(e) => return Some(Err(Wr::E(e))) };
         let mut it = rel.split(|&b| b == b'/').filter(|s| !s.is_empty() && *s != b".");
         let mut next = it.next();
+        // Behind a link something may be mounted that the text of the path does not show: the general walk asks for it.
+        let (asks, mut moved) = (!self.canon.load(Relaxed), false);
         while let Some(cp) = next {
-            if cp == b".." { return None; }
+            if cp == b".." || moved && asks && host.may_lead(cp) { return None; }
             next = it.next();
             if !cur.v.attr.is_dir() { return Some(Err(Wr::E(ENOTDIR))); }
            
@@ -1053,7 +1096,10 @@ impl Serve {
             };
             // A symlink whose target is one plain name of the same directory (`/proc/self` -> `<tgid>`) is followed here;
             // anything else (a path, `..`, a gated link, strict links) takes the general walk.
-            if node.v.attr.kind() == S_IFLNK { clean = false; }
+            if node.v.attr.kind() == S_IFLNK {
+                clean = false;
+                if (next.is_some() || follow) && host.links_checked() { return None; }
+            }
             let mut hops = 0;
             let mut resolved: Option<Vec<u8>> = None;
             while node.v.attr.kind() == S_IFLNK {
@@ -1062,11 +1108,13 @@ impl Serve {
                     return Some(Ok(node));
                 }
                 if next.is_none() && Self::follow_denied(&cur.v, &node.v, || lc.cred()) { return Some(Err(Wr::E(EACCES))); }
-                if hops >= 4 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
+                if hops >= 4 || host.links_used() != 0 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
 
                 let mut t = Vec::new();
                 if self.fs.readlink(Ino(node.ino), &mut t).is_err() { return None; }
                 if t.is_empty() || t == b"." || t == b".." || t.contains(&b'/') { return None; }
+                if asks && host.may_lead(&t) { return None; }
+                moved = true;
                 node = match self.lookup_child(host, cur.ino, &t, lc.cx()) { Ok(n) => n, Err(_) => return None };
                 resolved = Some(t);
                 hops += 1;
@@ -1104,7 +1152,7 @@ impl Serve {
     }
 
     /// `walk_ch`; `canon` receives the volume-relative path of the result with every symlink resolved.
-    pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
+    pub fn walk_inner(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, chain: Option<&mut Vec<u64>>,
                       mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
         if chain.is_none() {
             let memo = canon.is_some() && self.walk_memo_ns.load(Relaxed) != 0;
@@ -1115,13 +1163,18 @@ impl Serve {
                 return r;
             }
         }
+        self.walk_links(host, rel, full, follow, c, cx, chain, canon, &mut host.links_used())
+    }
+
+    /// The general walk; `links` counts what it follows.
+    fn walk_links(&self, host: &dyn Host, rel: &[u8], full: &[u8], follow: bool, c: &xattr::Cred, cx: &Cx, mut chain: Option<&mut Vec<u64>>,
+                  mut canon: Option<&mut Vec<u8>>, links: &mut u32) -> Result<Node, Wr> {
         let mut names: Vec<Vec<u8>> = Vec::new();
         let rootn = Node { ino: self.root, v: self.iview(host, self.root, None, None)? };
         let mut stack: Vec<Node> = alloc::vec![rootn];
         let mut comps: VecDeque<Vec<u8>> = rel.split(|&b| b == b'/').map(|s| s.to_vec()).collect();
         let trailing = rel.len() > 1 && rel.last() == Some(&b'/');
         let follow = follow || trailing;
-        let mut links = 0u32;
         // Jail floor: the caller's chroot root. In this volume it is a path of `jcomps` components
         // that `..` never climbs above and absolute symlinks re-anchor at; above the volume it
         // prefixes redirected absolute targets.
@@ -1137,11 +1190,27 @@ impl Serve {
             for x in comps.iter().filter(|x| !x.is_empty() && x[..] != b"."[..]) { t.push(b'/'); t.extend_from_slice(x); }
             t
         };
+        // Where the walk stands is not what `full` says any more, once a link was followed or `..` taken.
+        let (asks, mut moved) = (!self.canon.load(Relaxed), false);
+        let crosses = |names: &[Vec<u8>], cp: &[u8], comps: &VecDeque<Vec<u8>>, links: u32| -> bool {
+            if !host.may_lead(cp) { return false; }
+            let mut dir = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+            for n in names { dir.push(b'/'); dir.extend_from_slice(n); }
+            if dir.is_empty() { dir.push(b'/'); }
+            let Some(mut to) = host.step_leads(full, &dir, cp) else { return false };
+            if to == b"/" { to.clear(); }
+            to.extend_from_slice(&tail(comps));
+            if to.is_empty() { to.push(b'/'); }
+            host.redirect_after(&normalize(full), &to, links);
+            true
+        };
         while let Some(cp) = comps.pop_front() {
             if cp.is_empty() || cp == b"." { continue; }
             if cp == b".." {
                 // Leaving a directory needs search permission on it.
                 if let Some(d) = stack.last() { if !self.mayf(c, &d.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); } }
+                if asks && crosses(&names, &cp, &comps, *links) { return Err(Wr::Redirect); }
+                moved = true;
                 if jrel.is_some() {
                     // Jailed in this volume: never above the jail root (stays there like Linux).
                     if stack.len() > 1 + jdepth { stack.pop(); names.pop(); }
@@ -1155,7 +1224,7 @@ impl Serve {
                 let t = tail(&comps);
                 to.extend_from_slice(&t);
                 if to.is_empty() { to.push(b'/'); }
-                host.redirect(&normalize(full), &to);
+                host.redirect_after(&normalize(full), &to, *links);
                 return Err(Wr::Redirect);
             }
             let last = comps.iter().all(|x| x.is_empty() || x == b".");
@@ -1164,6 +1233,7 @@ impl Serve {
             if !self.mayf(c, &dir.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
             if cp.len() > name_max { return Err(Wr::E(ENAMETOOLONG)); }
             if dir.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(dir.ino), Access::Search, cx)?; }
+            if moved && asks && crosses(&names, &cp, &comps, *links) { return Err(Wr::Redirect); }
             let node = self.lookup_child(host, dir.ino, &cp, cx)?;
             if node.v.attr.kind() == S_IFLNK && (!last || follow) {
                 if last && Self::follow_denied(&dir.v, &node.v, || c) { return Err(Wr::E(EACCES)); }
@@ -1174,11 +1244,12 @@ impl Serve {
                     if !same { return Err(Wr::E(Errno(4100))); }
                 }
                 if node.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(node.ino), Access::Follow, cx)?; }
-                links += 1;
-                if links > MAX_LINKS { return Err(Wr::E(ELOOP)); }
+                *links += 1;
+                if *links > MAX_LINKS { return Err(Wr::E(ELOOP)); }
                 let mut t = Vec::new();
                 self.fs.readlink(Ino(node.ino), &mut t)?;
                 if t.is_empty() { return Err(Wr::E(ENOENT)); }
+                moved = true;
                 if t[0] == b'/' {
                     if let Some(j) = &jrel {
                         // Re-anchor at the jail root, inside this volume: no redirect.
@@ -1192,7 +1263,7 @@ impl Serve {
                     to.extend_from_slice(&t);
                     let tl = tail(&comps);
                     to.extend_from_slice(&tl);
-                    host.redirect(&normalize(full), &to);
+                    host.redirect_after(&normalize(full), &to, *links);
                     return Err(Wr::Redirect);
                 }
                 for s in t.split(|&b| b == b'/').rev() { comps.push_front(s.to_vec()); }
@@ -1233,6 +1304,22 @@ impl Serve {
         }
         Ok(n)
     }
+    /// The path without links of the directory that the host path `full` leads to for the caller `pid`, who may leave it by `..`.
+    /// Err(None): the walk goes on elsewhere, the redirect is set. With the links followed so far (as [`Host::redirect_after`]).
+    pub fn resolve_dir(&self, host: &dyn Host, full: &[u8], pid: u32) -> Result<(Vec<u8>, u32), Option<Errno>> {
+        let lc = LazyCred::new(host, pid);
+        let mut at: Vec<u8> = Vec::new();
+        let mut links = host.links_used();
+        let r = self.walk_links(host, self.rl(full), full, true, lc.cred(), lc.cx(), None, Some(&mut at), &mut links);
+        let n = r.map_err(|e| match e { Wr::E(e) => Some(e), Wr::Redirect => None })?;
+        if !n.v.attr.is_dir() { return Err(Some(ENOTDIR)); }
+        if !self.mayf(lc.cred(), &n.v, xattr::MAY_EXEC) { return Err(Some(EACCES)); }
+        if n.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(n.ino), Access::Search, lc.cx()).map_err(Some)?; }
+        let mut p = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+        if at != b"/" { p.extend_from_slice(&at); }
+        if p.is_empty() { p.push(b'/'); }
+        Ok((p, links))
+    }
 
     fn wr(&self, host: &dyn Host, r: Wr) -> Message {
         let _ = host;
@@ -1250,23 +1337,57 @@ impl Serve {
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
         let of = (flags & 3) as u64;
         let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
-        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino) }) {
+        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: By::new(cx) }) {
             Some(slot) => Some(slot as u64),
             None => { self.fs.release(Ino(ino), fh); None }
         }
     }
-    /// Open-by-handle (`open("/proc/self/fd/N")`): a fresh open of the inode behind regular open file `fid`, even when its
-    /// last name is gone. As on Linux the permission check is the inode's, for the new access mode and the caller `pid`
-    /// (not the original descriptor's mode); EROFS, O_TRUNC and the set-id kill follow `open_finish_v`. `None`: not a
-    /// regular open file of this mount (the caller falls back to the path). `Some(v)`: the new open file, or `-errno`.
+    /// Open-by-handle (`open("/proc/self/fd/N")`): a fresh open of the inode behind open file `fid`, even when its last name
+    /// is gone. As on Linux the permission check is the inode's, for the new access mode and the caller `pid`
+    /// (not the original descriptor's mode); EROFS, O_TRUNC and the set-id kill follow `open_finish_v`. `None`: no
+    /// open file of this mount. `Some(v)`: the new open file, or `-errno`.
     pub fn reopen_fid(&self, host: &dyn Host, fid: u64, flags: u64, pid: u32) -> Option<i64> {
-        let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
+        let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; (f.ino, f.path.clone()) };
         let lc = LazyCred::new(host, pid);
+        if !self.lets_in(host, pid, lc.cred()) { return Some(erv(EACCES)); }
         let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return Some(e.neg()) };
         // The caller truncates (`truncate_fid`) once it knows the file is still the one it meant; the right is asked here.
         if flags & (O_TRUNC | O_PATH) == O_TRUNC && !self.mayl(&lc, &v, xattr::MAY_WRITE) { return Some(EACCES.neg()); }
         let flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
         Some(self.open_finish_v(host, Node { ino, v }, &path, flags, &lc, false, &[]))
+    }
+    /// access(2) of a file the walk or a descriptor led to.
+    fn access_node(&self, n: &Node, want: u32, c: &xattr::Cred, cx: &Cx) -> R<()> {
+        let k = n.v.attr.kind();
+        if want & 2 != 0 && self.is_ro() && matches!(k, S_IFREG | S_IFDIR | S_IFLNK) { return Err(EROFS); }
+        // X_OK on a non-directory needs at least one x bit whoever asks and whatever
+        // does the permission checking (Linux generic_permission / path_noexec).
+        if want & 1 != 0 && k != S_IFDIR && n.v.attr.mode & 0o111 == 0 { return Err(EACCES); }
+        if want != 0 && !self.mayf(c, &n.v, want as u8) { return Err(EACCES); }
+        // The filesystem decides alone (no default_permissions): ask it (FUSE_ACCESS).
+        if want != 0 && self.noperm { self.fs.remote_access(Ino(n.ino), want, cx)?; }
+        Ok(())
+    }
+    /// access(2) of open file `fid` for `pid`, with its real or effective (`eaccess`) ids: 0 or -errno.
+    pub fn access_fid(&self, host: &dyn Host, fid: u64, want: u32, eaccess: bool, pid: u32) -> i64 {
+        let Some((ino, ..)) = self.file_info(fid) else { return erv(EBADF) };
+        if !self.lets_in(host, pid, &host.cred(pid)) { return erv(EACCES); }
+        let c = if eaccess { host.cred(pid) } else { host.real_cred(pid) };
+        let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return e.neg() };
+        match self.access_node(&Node { ino, v }, want & 7, &c, &mkcx(pid, &c)) { Ok(()) => 0, Err(e) => erv(e) }
+    }
+    /// `O_TMPFILE` in the directory behind open file `fid`: the new open file or -errno.
+    pub fn tmpfile_fid(&self, host: &dyn Host, fid: u64, flags: u64, mode: u32, pid: u32) -> i64 {
+        let Some((ino, mut path)) = self.files.lock(fid).get(fid as usize).and_then(|f| f.as_ref()).map(|f| (f.ino, f.path.clone())) else { return erv(EBADF) };
+        self.fix_path(&mut path);
+        let c = host.cred(pid);
+        if !self.lets_in(host, pid, &c) { return erv(EACCES); }
+        let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return e.neg() };
+        match self.tmpfile_in(|| Ok(Node { ino, v }), path, flags, mode, &c, &mkcx(pid, &c)) {
+            Ok(v) => v,
+            Err(Wr::E(e)) => erv(e),
+            Err(_) => erv(ENOENT),
+        }
     }
     /// `O_TRUNC` of regular open file `fid` (set-id bits dropped first), for a reopen by handle that checked its target first.
     pub fn truncate_fid(&self, host: &dyn Host, fid: u64, pid: u32) -> i64 {
@@ -1604,8 +1725,7 @@ impl Serve {
             }
         }
         let c = host.cred(caller);
-        let gate = self.owner_gate.load(SeqCst);
-        if gate != 0 && !crate::proto::open_file_io(msg.tag) && !owner_ok(host, caller, &c, ((gate >> 32) & 0x7fff_ffff) as u32, gate as u32) { return er(EACCES); }
+        if !crate::proto::open_file_io(msg.tag) && !self.lets_in(host, caller, &c) { return er(EACCES); }
         let cx = mkcx(caller, &c);
         let a = |n| arg(msg, n);
         if self.fs.trait_mutations() {
@@ -1704,18 +1824,7 @@ impl Serve {
                 // access()/faccessat() without AT_EACCESS (arg 2 == 0) uses the REAL ids for the whole walk.
                 let (c, cx) = if a(2) != 0 { (c, cx) } else { let rc = host.real_cred(caller); let rx = mkcx(caller, &rc); (rc, rx) };
                 match self.walk(host, self.rl(full), full, true, &c, &cx) {
-                    Ok(n) => {
-                        let want = a(1) as u32 & 7;
-                        let k = n.v.attr.kind();
-                        if want & 2 != 0 && self.is_ro() && matches!(k, S_IFREG | S_IFDIR | S_IFLNK) { return er(EROFS); }
-                        // X_OK on a non-directory needs at least one x bit whoever asks and whatever
-                        // does the permission checking (Linux generic_permission / path_noexec).
-                        if want & 1 != 0 && k != S_IFDIR && n.v.attr.mode & 0o111 == 0 { return er(EACCES); }
-                        if want != 0 && !self.mayf(&c, &n.v, want as u8) { return er(EACCES); }
-                        // The filesystem decides alone (no default_permissions): ask it (FUSE_ACCESS).
-                        if want != 0 && self.noperm { if let Err(e) = self.fs.remote_access(Ino(n.ino), want, &cx) { return er(e); } }
-                        reply(0)
-                    }
+                    Ok(n) => match self.access_node(&n, a(1) as u32 & 7, &c, &cx) { Ok(()) => reply(0), Err(e) => er(e) },
                     Err(r) => self.wr(host, r),
                 }
             }
@@ -1856,6 +1965,8 @@ impl Serve {
         let lc = LazyCred::new(host, pid);
         let mut canon_path: Vec<u8> = Vec::new();
         let node = self.memo_get(host, rl, follow, lc.cred(), pid, &mut canon_path)?;
+        // Another name than the caller's: the remembered walk followed a link.
+        if host.links_checked() && canon_path.strip_prefix(b"/").unwrap_or(&canon_path) != rl.strip_prefix(b"/").unwrap_or(rl) { return None; }
         let v = self.open_finish_v(host, node, full, flags, &lc, true, &canon_path);
         if v == ESTALE.neg() { return None; }
         Some(v)
@@ -1944,7 +2055,7 @@ impl Serve {
                             if host.strict_links() { return er(Errno(4100)); }
                             if let Err(e) = self.fs.readlink(Ino(l.ino), &mut t) { return er(e); }
                             if t.first() == Some(&b'/') {
-                                host.redirect(&normalize(full), &t);
+                                host.redirect_after(&normalize(full), &t, host.links_used() + 1);
                                 return reply(LINK_REDIRECT_ERR);
                             }
                             let mut nf: Vec<u8> = match full.iter().rposition(|&x| x == b'/') { Some(i) => full[..i].to_vec(), None => Vec::new() };
@@ -1972,6 +2083,23 @@ impl Serve {
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 { return er(EEXIST); }
         let lc = LazyCred::built(host, cx.pid, c, cx);
         self.open_finish(host, msg, node, full, flags, &lc, want_canon, &canon_path, budget)
+    }
+
+    /// The device node an open of `full` finds: its reply code (`DEVNODE_BASE`), the host path it really has, all links
+    /// resolved, and the inode, from one walk. None: something else is there, or the caller may not open it.
+    pub fn device_at(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<(i64, Vec<u8>, DevNode)> {
+        let lc = LazyCred::new(host, pid);
+        let mut at: Vec<u8> = Vec::new();
+        let node = self.walk_inner(host, self.rl(full), full, flags & O_NOFOLLOW == 0, lc.cred(), lc.cx(), None, Some(&mut at)).ok()?;
+        if !matches!(node.v.attr.kind(), S_IFCHR | S_IFBLK) || flags & O_PATH != 0 { return None; }
+        let code = self.open_finish_v(host, node, full, flags, &lc, false, &[]);
+        if code > -DEVNODE_BASE { return None; }
+        let pfx = self.pfx().as_bytes();
+        let mut p = Vec::new();
+        p.try_reserve_exact(pfx.len() + at.len()).ok()?;
+        p.extend_from_slice(if pfx == b"/" { b"" } else { pfx });
+        p.extend_from_slice(&at);
+        Some((code, p, lc.node.get()))
     }
 
     /// The part of `open(2)` after the walk, shared by `open_x` and `open_direct`.
@@ -2009,13 +2137,14 @@ impl Serve {
             S_IFLNK => return erv(if flags & O_DIRECTORY != 0 { ENOTDIR } else { ELOOP }),
             // An O_PATH open is a path handle for any type (never an end of the FIFO / the device).
             S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK if flags & O_PATH != 0 => {}
-            // Device nodes and FIFOs: the VFS owns the object (same reply encodings as f2fs).
+            // Device nodes and FIFOs: the VFS owns the object (same reply encodings as f2fs). Without permission checks of ours
+            // (FUSE without default_permissions) every caller gets it and the daemon is not asked, as on Linux; `nodev` is
+            // what protects the devices (fusermount sets it on every user's mount).
             S_IFCHR | S_IFBLK | S_IFIFO if flags & O_PATH == 0 => {
                 let mut want = 0u8;
                 if acc != 1 { want |= xattr::MAY_READ; }
                 if acc != 0 || flags & O_TRUNC != 0 { want |= xattr::MAY_WRITE; }
                 if !self.mayl(lc, &node.v, want) { return erv(EACCES); }
-                if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return erv(EACCES); }
                 if kind == S_IFIFO {
                     let id = if node.ino < 0x8000_0000 { node.ino as u32 } else {
                         let port = self.port.load(Relaxed);
@@ -2073,7 +2202,7 @@ impl Serve {
             if canon_path == b"/" { if p.is_empty() { p.push(b'/'); } } else { p.extend_from_slice(canon_path); }
             p
         } else { full.to_vec() };
-        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(node.ino) };
+        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(node.ino), by: By::new(lc.cx()) };
        
        
         match self.add_file(f) {

@@ -110,6 +110,35 @@ def main():
                 want[mp] = (str((d >> 8) & 0xfff), str((d & 0xff) | ((d >> 12) & ~0xff)))
         got = {mp: (a, b) for a, b, mp in mi}
         check("mountinfo_agrees", len(got) == 2 and got == want, f"{got} vs {want}")
+        # nosuid, nodev and noexec of the first mount of a volume, one at a time: listed (alone), enforced, cleared by a
+        # remount, and not inherited by a mount inside. The script and the null device are made on a mount without options.
+        opts = ("o() { echo $(grep \" $1 \" /proc/mounts | cut -d' ' -f4); }; "
+                "t() { /mnt/sda/x 2>/dev/null; e=$?; cat /mnt/sda/n 2>/dev/null; echo $1 $(o /mnt/sda) exec=$e dev=$?; }; ")
+        rc, outf = drv("run", opts + f"mount -t f2fs /dev/{da} /mnt/sda; printf '#!/bin/sh\\nexit 0\\n' > /mnt/sda/x; chmod 755 /mnt/sda/x; "
+                       "mknod /mnt/sda/n c 1 3; mkdir -p /mnt/sda/in; t F0; umount /mnt/sda; "
+                       + "".join(f"mount -t f2fs -o {o} /dev/{da} /mnt/sda; t F_{o}; mount -o remount,rw,{o} /mnt/sda; t K_{o}; "
+                                 f"umount /mnt/sda; " for o in ("nosuid", "nodev", "noexec"))
+                       + f"mount -t f2fs -o nosuid,nodev,noexec /dev/{da} /mnt/sda; t F_all; echo MI $(grep ' /mnt/sda ' /proc/self/mountinfo | cut -d' ' -f6); "
+                       f"mount -t f2fs /dev/{db} /mnt/sda/in; cp /mnt/sda/x /mnt/sda/in/x; /mnt/sda/in/x; echo INNER $?; umount /mnt/sda/in; "
+                       f"umount /mnt/sda; mount -t f2fs /dev/{da} /mnt/sda; t F_after; mount -o remount,noexec /mnt/sda; t R_on; "
+                       "mount -o remount,exec /mnt/sda; t R_off; rm -rf /mnt/sda/x /mnt/sda/n /mnt/sda/in; umount /mnt/sda; echo DONEF", "120", timeout=200)
+        gf = lambda tag: (re.search(rf"^{tag} (.*)$", outf, re.M) or [None, ""])[1].strip()
+        def flags(tag, want, ex, dev):
+            m = re.match(r"(\S+) exec=(\d+) dev=(\d+)$", gf(tag))
+            got = {x for x in m[1].split(",") if x in ("nosuid", "nodev", "noexec")} if m else None
+            check(f"mount_flags_{tag}", bool(m) and got == want and (int(m[2]) == 126) == (not ex) and (int(m[3]) == 0) == dev, gf(tag))
+        flags("F0", set(), True, True)
+        for tag in ("F", "K"):
+            flags(f"{tag}_nosuid", {"nosuid"}, True, True)
+            flags(f"{tag}_nodev", {"nodev"}, True, False)
+            flags(f"{tag}_noexec", {"noexec"}, False, True)
+        flags("F_all", {"nosuid", "nodev", "noexec"}, False, False)
+        check("mount_flags_mountinfo", all(x in gf("MI").split(",") for x in ("nosuid", "nodev", "noexec")), gf("MI"))
+        check("mount_flags_not_inherited", gf("INNER") == "0", gf("INNER"))
+        flags("F_after", set(), True, True)
+        flags("R_on", {"noexec"}, False, True)
+        flags("R_off", set(), True, True)
+        check("mount_flags_done", "DONEF" in outf, outf.strip()[-200:] if "DONEF" not in outf else "")
         # Double mount (lanes f2fsdblmnt, f2fsdblmnt2), Linux semantics: a second mount of a mounted device with the same
         # read-only state shows the SAME instance; the opposite state is EBUSY; the instance lives until the last umount.
         rc, out2 = drv("run", f"mkdir -p /mnt/sda /mnt/dup /mnt/ro && mount -t f2fs /dev/{da} /mnt/sda && echo first > /mnt/sda/dm && sync; "
@@ -155,6 +184,52 @@ def main():
               f"{g3('FDU_RC')} {g3('FDLINK')!r} stray={g3('STRAY')}")
         check("double_mount_alias_cwd_ebusy", g3("CWDB_RC") not in ("", "0") and g3("FDU2_RC") == "0" and g3("FDU3_RC") == "0" and "DONE3" in out3,
               f"{g3('CWDB_RC')} {g3('FDU2_RC')} {g3('FDU3_RC')} {out3.strip()[-200:] if 'DONE3' not in out3 else ''}")
+        # Each mount is a mount of its own (card f2fs-double-mount-leftovers): the volume's device number in mountinfo, own
+        # flags, `ro` of the volume shown at both, files opened through one keep that one busy and not the other, and the
+        # flags of the one that stays survive the umount of the first.
+        rc, out4 = drv("run", f"mount -t f2fs /dev/{da} /mnt/sda && mount -t f2fs -o nosuid,noexec /dev/{da} /mnt/dup; "
+                       "echo MIDEV $(grep -E ' /mnt/(sda|dup) ' /proc/self/mountinfo | cut -d' ' -f3 | sort -u | wc -l); "
+                       "opt() { grep \" $1 \" /proc/mounts | cut -d' ' -f4 | cut -d, -f1; }; "
+                       "mount -o remount,ro /mnt/sda; echo RO1 $(opt /mnt/sda) $(opt /mnt/dup); "
+                       "mount -o remount,rw /mnt/sda; echo RW1 $(opt /mnt/sda) $(opt /mnt/dup); echo z > /mnt/dup/own; echo RW1_WRITE=$?; "
+                       "exec 7< /mnt/dup/own; umount /mnt/dup; echo OPEN_DUP=$?; exec 7<&-; "
+                       "exec 7< /mnt/sda/own; umount /mnt/sda; echo OPEN_SDA=$?; exec 7<&-; "
+                       "printf '#!/bin/sh\\nexit 0\\n' > /mnt/sda/t; chmod 755 /mnt/sda/t; umount /mnt/sda; echo U4_RC=$?; "
+                       "/mnt/dup/t 2>/dev/null; echo NOEXEC_RC=$?; echo KEPT $(grep ' /mnt/dup ' /proc/mounts | grep -c nosuid); "
+                       f"umount /mnt/dup; echo U5_RC=$?; mount -t f2fs /dev/{da} /mnt/dup; /mnt/dup/t; echo EXEC_RC=$?; "
+                       "rm -f /mnt/dup/t /mnt/dup/own; umount /mnt/dup; echo DONE4", "120", timeout=200)
+        g4 = lambda tag: (re.search(rf"^{tag}[= ](.*)$", out4, re.M) or [None, ""])[1].strip()
+        check("double_mount_mountinfo_dev", g4("MIDEV") == "1", g4("MIDEV"))
+        check("double_mount_ro_shown_at_both", g4("RO1") == "ro ro" and g4("RW1") == "rw rw" and g4("RW1_WRITE") == "0",
+              f"{g4('RO1')!r} {g4('RW1')!r} {g4('RW1_WRITE')}")
+        check("double_mount_open_file_ebusy", g4("OPEN_DUP") not in ("", "0") and g4("OPEN_SDA") not in ("", "0") and g4("U4_RC") == "0",
+              f"{g4('OPEN_DUP')} {g4('OPEN_SDA')} {g4('U4_RC')}")
+        check("double_mount_flags_survive_promotion", g4("NOEXEC_RC") == "126" and g4("KEPT") == "1", f"{g4('NOEXEC_RC')} {g4('KEPT')}")
+        check("double_mount_flags_end_with_mount", g4("U5_RC") == "0" and g4("EXEC_RC") == "0" and "DONE4" in out4,
+              f"{g4('U5_RC')} {g4('EXEC_RC')} {out4.strip()[-200:] if 'DONE4' not in out4 else ''}")
+        # remount,ro is EBUSY while somebody can write, through either mount (Linux sb_prepare_remount_readonly): a file open for
+        # writing, a shared writable mapping, a deleted file in use; not for a reader. `f2fs_ro=force` goes read-only anyway.
+        rc, out5 = drv("run", f"mount -t f2fs /dev/{da} /mnt/sda && mount -t f2fs /dev/{da} /mnt/dup; echo r > /mnt/sda/rd; "
+                       "opt() { grep \" $1 \" /proc/mounts | cut -d' ' -f4 | cut -d, -f1; }; R='mount -o remount,ro'; W='mount -o remount,rw'; "
+                       "exec 7>> /mnt/dup/wr; $R /mnt/sda; echo WR_A=$?; $R /mnt/dup; echo WR_B=$?; echo WR_STATE $(opt /mnt/sda); "
+                       "echo x >&7; echo WR_STILL=$?; $R,f2fs_ro=force /mnt/sda; echo FORCE=$?; echo FORCE_STATE $(opt /mnt/sda) $(opt /mnt/dup); "
+                       "echo y >&7; echo FORCE_WRITE=$?; exec 7>&-; $W /mnt/sda; "
+                       "$R,f2fs_ro=bogus /mnt/sda; echo BOGUS=$?; "
+                       "exec 7< /mnt/sda/rd; $R /mnt/sda; echo RD=$?; exec 7<&-; $W /mnt/sda; "
+                       "echo d > /mnt/sda/del; exec 7< /mnt/sda/del; rm /mnt/sda/del; $R /mnt/sda; echo DEL=$?; exec 7<&-; $R /mnt/sda; echo DEL_CLOSED=$?; $W /mnt/sda; "
+                       "/bin/pcachetest mmaphold /mnt/sda/mm MM 5 > /tmp/mm.out 2>&1 & sleep 2; $R /mnt/sda; echo MAP=$?; wait; $R /mnt/sda; echo MAP_GONE=$?; $W /mnt/sda; "
+                       "echo WRFILE $(cat /mnt/sda/wr); rm -f /mnt/sda/wr /mnt/sda/rd /mnt/sda/mm; umount /mnt/dup; umount /mnt/sda; echo DONE5", "120", timeout=200)
+        g5 = lambda tag: (re.search(rf"^{tag}[= ](.*)$", out5, re.M) or [None, ""])[1].strip()
+        bad = ("", "0")
+        check("remount_ro_open_writer_ebusy", g5("WR_A") not in bad and g5("WR_B") not in bad and g5("WR_STATE") == "rw" and g5("WR_STILL") == "0",
+              f"{g5('WR_A')} {g5('WR_B')} {g5('WR_STATE')} {g5('WR_STILL')}")
+        check("remount_ro_forced", g5("FORCE") == "0" and g5("FORCE_STATE") == "ro ro" and g5("FORCE_WRITE") not in bad and g5("WRFILE") == "x",
+              f"{g5('FORCE')} {g5('FORCE_STATE')!r} {g5('FORCE_WRITE')} {g5('WRFILE')!r}")
+        check("remount_ro_bad_option", g5("BOGUS") not in bad, g5("BOGUS"))
+        check("remount_ro_reader_ok", g5("RD") == "0", g5("RD"))
+        check("remount_ro_deleted_file_ebusy", g5("DEL") not in bad and g5("DEL_CLOSED") == "0", f"{g5('DEL')} {g5('DEL_CLOSED')}")
+        check("remount_ro_shared_mapping_ebusy", g5("MAP") not in bad and g5("MAP_GONE") == "0" and "DONE5" in out5,
+              f"{g5('MAP')} {g5('MAP_GONE')} {out5.strip()[-200:] if 'DONE5' not in out5 else ''}")
         drv("stop", timeout=60)
         fr = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "fsck-f2fs.py"), os.path.join(tmp, "d0.img"), "--strict-links"],
                             capture_output=True, text=True, errors="replace", timeout=300, cwd=REPO)

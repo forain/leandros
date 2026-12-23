@@ -256,6 +256,50 @@ pub fn is_f2fs_block0(block0: &[u8]) -> bool {
             == F2FS_MAGIC
 }
 
+/// The UUID of a file system, as `UUID=` in /etc/fstab spells it (`blkid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsUuid {
+    /// f2fs, XFS: 32 hex digits with dashes.
+    Full([u8; 16]),
+    /// FAT, exFAT: the volume serial number, `XXXX-XXXX`.
+    Serial(u32),
+}
+
+impl FsUuid {
+    /// Is `id` this UUID? The case of the digits does not matter, their number and the dashes do.
+    pub fn matches(&self, id: &str) -> bool {
+        // (value of each byte in the order they are written, positions of the dashes)
+        let serial;
+        let (bytes, dashes): (&[u8], &[usize]) = match self {
+            FsUuid::Full(b) => (b, &[8, 13, 18, 23]),
+            FsUuid::Serial(n) => { serial = n.to_be_bytes(); (&serial, &[4]) }
+        };
+        let id = id.as_bytes();
+        if id.len() != bytes.len() * 2 + dashes.len() { return false; }
+        let mut digits = bytes.iter().flat_map(|b| [b >> 4, b & 15]);
+        id.iter().enumerate().all(|(i, &c)| if dashes.contains(&i) { c == b'-' }
+            else { digits.next().map(u32::from) == (c as char).to_digit(16) })
+    }
+}
+
+/// The UUID of the file system whose first 4096 bytes are `head`; None: not f2fs, XFS, FAT or exFAT, or it has none.
+pub fn fs_uuid(head: &[u8]) -> Option<FsUuid> {
+    if head.len() < 4096 { return None; }
+    let full = |at: usize| {
+        let b: [u8; 16] = head[at..at + 16].try_into().unwrap();
+        if b == [0; 16] { None } else { Some(FsUuid::Full(b)) }
+    };
+    let serial = |at: usize| Some(FsUuid::Serial(u32::from_le_bytes(head[at..at + 4].try_into().unwrap())));
+    if &head[..4] == b"XFSB" { return full(32); }
+    if is_f2fs_block0(head) { return full(F2FS_SB_OFFSET + 108); }
+    if head[510..512] != [0x55, 0xaa] { return None; }
+    if &head[3..11] == b"EXFAT   " { return serial(100); }
+    // The extended boot signature says that the serial number is there. FAT32 first: its field is further on.
+    if &head[82..90] == b"FAT32   " && head[66] == 0x29 { return serial(67); }
+    if &head[54..57] == b"FAT" && head[38] == 0x29 { return serial(39); }
+    None
+}
+
 /// The value of the last `root=` token on a kernel command line.
 pub fn parse_root_arg(cmdline: &str) -> Option<&str> {
     cmdline.split_ascii_whitespace()
@@ -299,6 +343,35 @@ pub fn pick_unique(matches: impl Iterator<Item = usize>) -> Result<usize, RootEr
 #[cfg(test)]
 mod root_tests {
     use super::*;
+
+    #[test]
+    fn uuids() {
+        let id: [u8; 16] = core::array::from_fn(|i| 0xf0 + i as u8);
+        let text = "f0f1f2f3-f4f5-F6F7-f8f9-fafbfcfdfeff";
+        let mut h = [0u8; 4096];
+        assert_eq!(fs_uuid(&h), None);
+        h[..4].copy_from_slice(b"XFSB");
+        assert_eq!(fs_uuid(&h), None); // no UUID
+        h[32..48].copy_from_slice(&id);
+        let u = fs_uuid(&h).unwrap();
+        assert!(u.matches(text) && !u.matches("") && !u.matches(&text[1..]) && !u.matches(&text.replace('-', "0")));
+        assert!(!u.matches("f0f1f2f3-f4f5-f6f7-f8f9-fafbfcfdfefe") && !u.matches("f0f1f2f3f-4f5-f6f7-f8f9-fafbfcfdfeff"));
+        let mut h = [0u8; 4096];
+        h[F2FS_SB_OFFSET..F2FS_SB_OFFSET + 4].copy_from_slice(&F2FS_MAGIC.to_le_bytes());
+        h[F2FS_SB_OFFSET + 108..F2FS_SB_OFFSET + 124].copy_from_slice(&id);
+        assert!(fs_uuid(&h).unwrap().matches(text));
+        // FAT: the serial number is little endian on the disk.
+        for (name, at, sig, n) in [(&b"FAT32   "[..], 82, 66, 67), (b"FAT16   ", 54, 38, 39)] {
+            let mut h = [0u8; 4096];
+            h[at..at + 8].copy_from_slice(name);
+            h[n..n + 4].copy_from_slice(&[0xcd, 0xab, 0x34, 0x12]);
+            h[510..512].copy_from_slice(&[0x55, 0xaa]);
+            assert_eq!(fs_uuid(&h), None);
+            h[sig] = 0x29;
+            assert!(fs_uuid(&h).unwrap().matches("1234-abCD") && !fs_uuid(&h).unwrap().matches("1234abcd0"));
+        }
+        assert_eq!(fs_uuid(&h[..512]), None);
+    }
 
     #[test]
     fn forms() {

@@ -2215,6 +2215,13 @@ pub fn zap_backing_all(file_cap: usize, vmo: u64, from: u64, to: u64) -> usize {
     aswalk::for_each(aswalk::Kind::Zap, |a| a.zap_backing(file_cap, vmo, from, to))
 }
 
+/// Shared mappings of the files `caps` (sorted) in any process that are or can become writable
+/// ([`mm::vmm::AddressSpace::shared_may_write`]). Same locking rules as [`zap_backing_all`].
+pub fn shared_may_write_all(caps: &[usize]) -> usize {
+    if caps.is_empty() { return 0; }
+    aswalk::for_each(aswalk::Kind::Protect, |a| a.shared_may_write(caps))
+}
+
 /// Drop the resident pages of every file mapping of page-cache key `key` whose file bytes start in
 /// `[from, to)` ([`mm::vmm::AddressSpace::zap_cached_key`]): the cache invalidated them, so a mapping
 /// must not keep a detached frame. Same locking rules as [`zap_backing_all`].
@@ -3791,6 +3798,20 @@ pub fn set_cwd(path: &[u8]) -> bool {
     };
     drop(old); // free outside RUN_QUEUE
     ok
+}
+
+/// Set the working directory back to `to` if it still is `from`: another thread may have changed it meanwhile.
+pub fn restore_cwd(from: &[u8], to: &alloc::sync::Arc<[u8]>) {
+    let new = if to.len() <= 1 { None } else { Some(to.clone()) };
+    let pid = current_pid();
+    let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
+    {
+        let mut rq = RUN_QUEUE.lock();
+        if rq.find_pid(pid).map_or(false, |t| t.cwd.as_deref().unwrap_or(b"/") == from) {
+            for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); fsctx::publish(t); });
+        }
+    }
+    drop(old); // free outside RUN_QUEUE
 }
 
 /// Returns the current thread's configured alternate signal stack as
@@ -11201,24 +11222,25 @@ pub(crate) fn klog_line(args: core::fmt::Arguments) {
 /// absolute path here (keyed by the calling task); the VFS then re-dispatches
 /// the operation on that path (Linux: `/var/run -> /run`).
 pub const LINK_REDIRECT_ERR: i32 = -4101;
-static LINK_REDIRECT: spin::Mutex<alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>> =
+static LINK_REDIRECT: spin::Mutex<alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, u32)>> =
     spin::Mutex::new(alloc::vec::Vec::new());
 
 /// `walked` is the path the server was resolving (a create's parent, say),
 /// `to` where its symlink resolution led; the caller appends whatever tail of
-/// its own path `walked` did not cover.
-pub fn link_redirect_set(walked: &[u8], to: &[u8]) {
+/// its own path `walked` did not cover. `links`: how many the whole walk has
+/// followed up to there.
+pub fn link_redirect_set(walked: &[u8], to: &[u8], links: u32) {
     let me = current_pid();
     let mut t = LINK_REDIRECT.lock();
     t.retain(|e| e.0 != me);
-    t.push((me, walked.to_vec(), to.to_vec()));
+    t.push((me, walked.to_vec(), to.to_vec(), links));
 }
 
-/// (walked, to) of this task's pending redirect.
-pub fn link_redirect_take() -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)> {
+/// (walked, to, links) of this task's pending redirect.
+pub fn link_redirect_take() -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, u32)> {
     let me = current_pid();
     let mut t = LINK_REDIRECT.lock();
     let i = t.iter().position(|e| e.0 == me)?;
     let e = t.swap_remove(i);
-    Some((e.1, e.2))
+    Some((e.1, e.2, e.3))
 }

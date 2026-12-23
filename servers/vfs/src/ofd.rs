@@ -304,6 +304,13 @@ pub fn name_of(id: u32, out: &mut [u8]) -> usize {
     with_slot(id, |e| e.name.as_ref().map_or(0, |n| { let k = n.len().min(out.len()); out[..k].copy_from_slice(&n[..k]); n.len() })).unwrap_or(0)
 }
 
+/// [`alloc`] and [`set_mnt`] of `m`, for a descriptor that gets its number afterwards.
+pub fn alloc_rec(m: Option<crate::MntRec>) -> u32 {
+    let id = alloc();
+    if let Some((ns, mnt, mfl)) = m { set_mnt(id, ns, mnt, mfl); }
+    id
+}
+
 /// [`alloc`] and [`set_mnt`] of an ns-0 mount `(mnt, mfl)` in one lock round.
 pub fn alloc_mnt(mnt: u32, mfl: u8) -> u32 {
     let id = alloc_with(mnt, mfl, DevAt::NONE, None);

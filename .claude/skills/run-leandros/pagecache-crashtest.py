@@ -107,15 +107,18 @@ if failinj:
 run("(/bin/pcachetest mmaphold /root/pc_nosync N1 120 > /dev/null 2>&1 &); sleep 1; echo NOSYNC_STORED")
 # Pages that a running process keeps dirtying: going read-only would lose them, so it is refused (EBUSY) and the volume stays writable.
 r = run("(/bin/pcachetest mmaphot /root/pc_hot 15 > /tmp/hot.out 2>&1 &); sleep 3; cat /tmp/hot.out; "
-        "mount -o remount,ro / && echo RO_TAKEN || echo RO_$((1+0))_REFUSED; echo RW > /root/pc_rw && echo STILL_$((1+0))_RW; "
+        "mount -o remount,ro / && echo RO_TAKEN || echo RO_$((1+0))_REFUSED; "
+        "mount -o remount,ro,f2fs_ro=force / && echo RO_TAKEN || echo RO_$((1+1))_REFUSED; echo RW > /root/pc_rw && echo STILL_$((1+0))_RW; "
         "for i in $(seq 1 30); do grep -q MMAPHOT_DONE /tmp/hot.out && break; sleep 1; done; cat /tmp/hot.out; rm -f /root/pc_hot /root/pc_rw")
 expect(r, "RO_1_REFUSED", "remount read-only under a busy shared mapping is refused")
+expect(r, "RO_2_REFUSED", "a forced remount read-only is refused while pages keep getting dirty")
 expect(r, "STILL_1_RW", "the volume is still writable after the refused remount")
 expect(r, "MMAPHOT_DONE", "the busy writer ran to its end")
-# Dirty through a live mapping, then the volume goes read-only: written before, or the remount fails.
+# Dirty through a live mapping: a plain remount is EBUSY (Linux), a forced one writes the page before the volume goes read-only.
 r = run("(/bin/pcachetest mmaphold /root/pc_r1 R1 120 > /tmp/r1.out 2>&1 &); sleep 2; "
-        "cat /tmp/r1.out; mount -o remount,ro / && echo RO_$((1+1))")
-expect(r, "RO_2", "remount read-only with a dirty mapping")
+        "cat /tmp/r1.out; mount -o remount,ro / || echo RO_$((0+1))_BUSY; mount -o remount,ro,f2fs_ro=force / && echo RO_$((1+1))")
+expect(r, "RO_1_BUSY", "remount read-only with a writable shared mapping is EBUSY")
+expect(r, "RO_2", "forced remount read-only with a dirty mapping")
 hard_kill()
 boot()
 for tag in ("M1", "M2", "M3", "M4", "M5", "H1", "H2", "R1"):

@@ -1806,6 +1806,11 @@ def main():
     if os.path.exists(p):
         bin_files.append(("killmt", p, 0o100755))
 
+    # mountopt: mount(8) options, fstab entries and the flags in /proc/self/mountinfo.
+    p = f"userland/mountopt/target/{_musl_triple}/release/mountopt"
+    if os.path.exists(p):
+        bin_files.append(("mountopt", p, 0o100755))
+
     # mmapfixrace: MAP_FIXED over a big range must not expose a hole to a sibling mmap.
     p = f"userland/mmapfixrace/target/{_musl_triple}/release/mmapfixrace"
     if os.path.exists(p):

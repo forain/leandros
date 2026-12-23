@@ -787,9 +787,9 @@ impl fscore::FileOps for F2fsFs {
         let slot = fh.0 as usize;
         let i = match slot_fast(port, slot) { Some(s) => s.ino.load(atomic::Ordering::Acquire), None => 0 };
         if i == 0 { return Err(X_EBADF); }
-        let r = if slot_is_dio(port, slot) { dio_read(port, i, off, dst, len) } else {
+        let r = if slot_is_dio(port, slot) { dio_read(port, slot, i, off, dst, len) } else {
             let r = pc_read(port, i, off, dst, len, PcMode::Read);
-            if r > 0 { pc_atime(port, i); }
+            if r > 0 { crate::fd_atime(port, slot, i); }
             r
         };
         if r < 0 { Err(Errno((-r) as i32)) } else { Ok(r as usize) }
