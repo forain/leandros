@@ -257,6 +257,52 @@ impl OvlFs {
 
     pub(crate) fn node(&self, ino: u64) -> R<Arc<Node>> { self.st.lock().nodes.get(&ino).cloned().ok_or(ESTALE) }
 
+    /// `f`, which uses node `ino`, and once more when a layer does not know an object of it any more. A file system whose table of
+    /// files is full (FUSE, NFS) forgets those not used for long, and nothing tells it that the overlay still has their numbers.
+    /// `f` changes nothing before it has asked the lower layers.
+    pub(crate) fn again<T>(&self, ino: u64, mut f: impl FnMut() -> R<T>) -> R<T> {
+        match f() { Err(e) if e == ESTALE && self.find_way(ino) => f(), r => r }
+    }
+    /// Look the forgotten ones among node `ino` and the directories above it up again, topmost first. False: one is not there any
+    /// more, or is another object. Takes no lock for longer than a moment: the caller may hold any that sleeps.
+    fn find_way(&self, ino: u64) -> bool {
+        let mut way = Vec::new();
+        let mut at = ino;
+        loop {
+            let Ok(n) = self.node(at) else { return false };
+            let (up, root) = { let p = n.parent.lock(); (p.0, p.1.is_empty()) };
+            if root { break; } // the directories the layers are rooted at are never forgotten
+            if way.len() == 4096 || way.try_reserve(1).is_err() { return false; }
+            way.push(n);
+            at = up;
+        }
+        // (a copy-up or a rename meanwhile: look again)
+        way.iter().rev().all(|n| (0..3).any(|_| self.find_again(n)))
+    }
+    fn find_again(&self, n: &Node) -> bool {
+        let (old, data) = { let s = n.stack.lock(); (s.copies.clone(), s.data) };
+        let lost = |li: u16, i: Ino| matches!(self.layers[li as usize].reading(|fs| fs.getattr(i)), Err(e) if e == ESTALE);
+        if !old.iter().any(|c| lost(c.0, c.1)) && !data.is_some_and(|d| lost(d.li, d.ino)) { return true; }
+        let (pino, name) = { let p = n.parent.lock(); if n.gone.load(Ordering::SeqCst) { return false; } p.clone() };
+        let Ok(dn) = self.node(pino) else { return false };
+        let Ok((hit, found, li, e)) = self.lookup_layers(&dn, &name) else { return false };
+        // The same object, as far as one can tell (`same`), in the same layers; only what was forgotten may have another number now.
+        if (li != 0 || !self.has_upper) && e.attr.gen != n.gen { return false; }
+        if old.len() != hit.len() || old.iter().zip(&hit).any(|(a, b)| a.0 != b.0 || (a.1 != b.1 && !lost(a.0, a.1))) { return false; }
+        match (data, found) {
+            (None, None) => {}
+            (Some(a), Some(b)) if a.li == b.li && a.gen == b.gen && (a.ino == b.ino || lost(a.li, a.ino)) => {}
+            _ => return false,
+        }
+        let mut s = n.stack.lock();
+        if s.copies != old || s.data != data { return false; }
+        let before = core::mem::replace(&mut s.copies, hit);
+        s.data = found;
+        drop(s);
+        drop(before); // without the lock
+        true
+    }
+
     pub(crate) fn opaque_ns(&self) -> XattrNs { if self.userxattr { XattrNs::User } else { XattrNs::Trusted } }
 
     /// The `overlay.opaque` value of directory `ino` of layer `li` (`y` = opaque, `x` = not opaque, but the directory may
@@ -422,8 +468,7 @@ impl SuperOps for OvlFs {
     }
     fn sync_fs(&self, _wait: bool) -> R<()> { Ok(()) }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
-        let n = self.node(ino.0)?;
-        let a = self.attrs(&n, false).map_err(|e| if e == ENOENT { ESTALE } else { e })?;
+        let a = self.again(ino.0, || self.attrs(&*self.node(ino.0)?, false)).map_err(|e| if e == ENOENT { ESTALE } else { e })?;
         if gen.0 != 0 && a.gen != gen.0 { return Err(ESTALE); }
         Ok(a)
     }
@@ -432,18 +477,8 @@ impl SuperOps for OvlFs {
 }
 
 impl InodeOps for OvlFs {
-    fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> {
-        let dn = self.node(dir.0)?;
-        // The layers are asked without a lock. An answer from a time when the directory changed may show what is neither the old
-        // nor the new state, so it does not count. A directory that keeps changing is asked with its lock held.
-        for _ in 0..4 {
-            if dn.changes.load(Ordering::SeqCst) & 1 != 0 { break; }
-            if let Some(r) = self.lookup_once(&dn, dir, name) { return r; }
-        }
-        let _names = self.waits.lock(&dn.dirl)?;
-        self.lookup_once(&dn, dir, name).unwrap_or(Err(EIO))
-    }
-    fn getattr(&self, ino: Ino) -> R<Attr> { self.attrs(&*self.node(ino.0)?, false) }
+    fn lookup(&self, dir: Ino, name: &[u8], _cx: &Cx) -> R<Entry> { self.again(dir.0, || self.lookup_in(dir, name)) }
+    fn getattr(&self, ino: Ino) -> R<Attr> { self.again(ino.0, || self.attrs(&*self.node(ino.0)?, false)) }
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.w_setattr(ino, sa, cx) }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let snap = {
@@ -468,9 +503,10 @@ impl InodeOps for OvlFs {
         Ok(())
     }
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
-        let n = self.node(ino.0)?;
-        let (li, r) = self.top(&n);
-        self.layers[li].reading(|fs| fs.readlink(r, out))
+        self.again(ino.0, || {
+            let (li, r) = self.top(&*self.node(ino.0)?);
+            self.layers[li].reading(|fs| fs.readlink(r, out))
+        })
     }
     fn create(&self, d: Ino, n: &[u8], nn: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { self.w_create(d, n, nn, m, cx) }
     fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.w_link(i, d, n, cx) }
@@ -478,18 +514,21 @@ impl InodeOps for OvlFs {
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.w_rename(od, on, nd, nn, f, cx) }
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
         if Self::private(ns, name) { return Err(EOPNOTSUPP); }
-        let n = self.node(ino.0)?;
-        let (li, r) = self.top(&n);
-        self.layers[li].reading(|fs| fs.xattr_get(r, ns, name, out))
+        self.again(ino.0, || {
+            let (li, r) = self.top(&*self.node(ino.0)?);
+            self.layers[li].reading(|fs| fs.xattr_get(r, ns, name, out))
+        })
     }
     fn xattr_set(&self, i: Ino, ns: XattrNs, name: &[u8], v: &[u8], f: u32) -> R<()> {
         self.xattr_change(i, ns, name, Some(v), f, &SetAttr::default())
     }
     fn xattr_list(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
-        let n = self.node(ino.0)?;
-        let (li, r) = self.top(&n);
         let mut raw = Vec::new();
-        self.layers[li].reading(|fs| fs.xattr_list(r, &mut raw))?;
+        self.again(ino.0, || {
+            let (li, r) = self.top(&*self.node(ino.0)?);
+            raw.clear();
+            self.layers[li].reading(|fs| fs.xattr_list(r, &mut raw))
+        })?;
         for nm in raw.split(|&b| b == 0).filter(|n| !n.is_empty()) {
             if nm.starts_with(b"trusted.overlay.") || nm.starts_with(b"user.overlay.") { continue; }
             out.extend_from_slice(nm);
@@ -507,9 +546,21 @@ impl InodeOps for OvlFs {
 }
 
 impl OvlFs {
+    fn lookup_in(&self, dir: Ino, name: &[u8]) -> R<Entry> {
+        let dn = self.node(dir.0)?;
+        // The layers are asked without a lock. An answer from a time when the directory changed may show what is neither the old
+        // nor the new state, so it does not count. A directory that keeps changing is asked with its lock held.
+        for _ in 0..4 {
+            if dn.changes.load(Ordering::SeqCst) & 1 != 0 { break; }
+            if let Some(r) = self.lookup_once(&dn, dir, name) { return r; }
+        }
+        let _names = self.waits.lock(&dn.dirl)?;
+        self.lookup_once(&dn, dir, name).unwrap_or(Err(EIO))
+    }
+
     /// The answer to a lookup that finds node `i`.
     fn known(&self, i: u64) -> R<Entry> {
-        let a = self.attrs(&*self.node(i)?, true)?;
+        let a = self.again(i, || self.attrs(&*self.node(i)?, true))?;
         Ok(Entry { ino: Ino(i), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER })
     }
 
@@ -694,7 +745,8 @@ fn not_dots(n: &[u8]) -> R<()> { if n == b"." || n == b".." { Err(EACCES) } else
 
 impl OvlFs {
     /// The merged listing of directory `dir` (overlay ino): `.` `..`, then each layer's names top to bottom.
-    fn build_snapshot(&self, dir: u64) -> R<snap::Snap> {
+    fn build_snapshot(&self, dir: u64) -> R<snap::Snap> { self.again(dir, || self.list_layers(dir)) }
+    fn list_layers(&self, dir: u64) -> R<snap::Snap> {
         let n = self.node(dir)?;
         let parent = n.parent.lock().0;
         let dstack: Vec<(u16, Ino)> = n.stack.lock().copies.clone();
@@ -737,30 +789,7 @@ impl OvlFs {
 }
 
 impl FileOps for OvlFs {
-    fn open(&self, ino: Ino, mut flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
-        let n = self.node(ino.0)?;
-        let d = self.data_of(&n);
-        let (mut li, mut r) = (d.li as usize, d.ino);
-        let a = self.layers[li].reading(|fs| fs.getattr(r))?;
-        if a.is_dir() { return Ok((Fh(0), OpenFlags(0))); }
-        d.check(&a)?;
-        if flags & 3 != 0 || flags & 0o1000 != 0 {
-            if !self.rw { return Err(EROFS); }
-            // O_TRUNC discards the data: no need to copy it.
-            let up = self.copy_up(ino.0, if flags & 0o1000 != 0 { Need::Nothing } else { Need::Data })?;
-            li = 0; r = up;
-        }
-        if self.is_volatile() { flags &= !0o4010000; } // O_SYNC, O_DSYNC
-        let l = &self.layers[li];
-        let (fh, of) = l.fs.open(r, flags, &self.cx)?;
-        let late = l.fs.late_sample(r);
-        let mut st = self.st.lock();
-        st.next_fh += 1;
-        let id = st.next_fh;
-        if l.by_path && flags & 3 != 1 { st.readers.insert((li as u16, r.0, id)); }
-        st.files.insert(id, OFile { li: li as u16, rino: r, fh, late, lent: 0, gone: false });
-        Ok((Fh(id), of))
-    }
+    fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> { self.again(ino.0, || self.open_top(ino, flags)) }
     fn release(&self, _ino: Ino, fh: Fh) {
         let f = { // the lock is not held in the layer's `release`
             let mut st = self.st.lock();
@@ -807,9 +836,10 @@ impl FileOps for OvlFs {
         match t { Some(t) => Ok(Some(t)), None if shared => Err(ENODEV), None => Ok(None) }
     }
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
-        let n = self.node(ino.0)?;
-        let (li, r) = self.data_src(&n);
-        self.read_layer(li, r, off, dst, len)
+        self.again(ino.0, || {
+            let (li, r) = self.data_src(&*self.node(ino.0)?);
+            self.read_layer(li, r, off, dst, len)
+        })
     }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> {
         match self.ofile(fh) {
@@ -845,6 +875,31 @@ impl FileOps for OvlFs {
 }
 
 impl OvlFs {
+    fn open_top(&self, ino: Ino, mut flags: u32) -> R<(Fh, OpenFlags)> {
+        let n = self.node(ino.0)?;
+        let d = self.data_of(&n);
+        let (mut li, mut r) = (d.li as usize, d.ino);
+        let a = self.layers[li].reading(|fs| fs.getattr(r))?;
+        if a.is_dir() { return Ok((Fh(0), OpenFlags(0))); }
+        d.check(&a)?;
+        if flags & 3 != 0 || flags & 0o1000 != 0 {
+            if !self.rw { return Err(EROFS); }
+            // O_TRUNC discards the data: no need to copy it.
+            let up = self.copy_up(ino.0, if flags & 0o1000 != 0 { Need::Nothing } else { Need::Data })?;
+            li = 0; r = up;
+        }
+        if self.is_volatile() { flags &= !0o4010000; } // O_SYNC, O_DSYNC
+        let l = &self.layers[li];
+        let (fh, of) = l.fs.open(r, flags, &self.cx)?;
+        let late = l.fs.late_sample(r);
+        let mut st = self.st.lock();
+        st.next_fh += 1;
+        let id = st.next_fh;
+        if l.by_path && flags & 3 != 1 { st.readers.insert((li as u16, r.0, id)); }
+        st.files.insert(id, OFile { li: li as u16, rino: r, fh, late, lent: 0, gone: false });
+        Ok((Fh(id), of))
+    }
+
     fn end_file(&self, f: OFile) { self.layers[f.li as usize].reading(|fs| fs.release(f.rino, f.fh)); }
 
     /// Read file `r` of layer `li`. A layer that reads by handle does so by one that is open already, whoever opened it: FUSE

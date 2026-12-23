@@ -297,20 +297,37 @@ impl FuseFs {
 
     /// Over `MAX_NODES`: FORGET the least recently used half (never the root, `keep`, or a node held by an open
     /// handle or a request in flight) and drop the generic caches that may still name them. Not a full
-    /// `drop_caches` on every lookup.
+    /// `drop_caches` on every lookup. An overlay may use any of them (see `drop_caches`): below one it is twice as many, the
+    /// directories its layers are rooted at stay, and the daemon is not told. The overlay gets ESTALE for one that is gone and looks
+    /// it up again; a daemon that was told could have given the node id to another file by then. It keeps such nodes until the DESTROY.
     fn trim(&self, keep: Ino) {
+        if self.st.lock().nodes.len() <= MAX_NODES { return; }
+        let stacked = self.sv.stacked();
+        let limit = if stacked { 2 * MAX_NODES } else { MAX_NODES };
+        if self.st.lock().nodes.len() <= limit { return; }
+        // As if just used.
+        let mut from = 0;
+        while let Some(r) = self.sv.layer_root(from) {
+            let mut s = self.st.lock();
+            let tick = s.clock;
+            if let Some(n) = s.nodes.get_mut(&r) { n.tick = tick; }
+            let Some(next) = r.checked_add(1) else { break };
+            from = next;
+        }
         let v: Vec<(u64, u64)> = {
             let mut s = self.st.lock();
-            if s.nodes.len() <= MAX_NODES { return; }
+            if s.nodes.len() <= limit { return; }
             let open: alloc::collections::BTreeSet<u64> = s.handles.keys().map(|k| k.0).collect();
-            let mut c: Vec<(u64, u64)> = s.nodes.iter().filter(|(id, _)| **id != 1 && **id != keep.0 && !open.contains(id)).filter(|(_, n)| n.busy == 0).map(|(id, n)| (n.tick, *id)).collect();
+            let mut c: Vec<(u64, u64)> = Vec::new();
+            if c.try_reserve_exact(s.nodes.len()).is_err() { return; } // the next lookup tries again
+            c.extend(s.nodes.iter().filter(|(id, _)| **id != 1 && **id != keep.0 && !open.contains(id)).filter(|(_, n)| n.busy == 0).map(|(id, n)| (n.tick, *id)));
             c.sort_unstable();
-            c.truncate(s.nodes.len() - MAX_NODES / 2);
+            c.truncate(s.nodes.len() - limit / 2);
             c.into_iter().filter_map(|(_, id)| s.nodes.remove(&id).map(|n| (id, n.nlookup))).collect()
         };
         if v.is_empty() { return; }
         self.sv.bump_ns_gen();
-        self.forget(v);
+        if !stacked { self.forget(v); }
     }
 
     fn check_kind(&self, ino: Ino, a: &Attr) -> R<()> {
@@ -493,8 +510,11 @@ impl SuperOps for FuseFs {
     fn atomic_trunc(&self) -> bool { self.init().flags & F_ATOMIC_O_TRUNC != 0 }
     /// drop_caches: the generic layer forgot every dentry/inode, so every node the server was told
     /// about (except the root and nodes held by open handles or a request in flight) is FORGOTten with its exact count.
+    /// Below an overlay none is: it keeps the node ids of its files, and the next access would be ESTALE (see `trim`). Linux keeps
+    /// those the overlay has dentries of, and forgets the others.
     fn drop_caches(&self, _level: u32) {
         self.pc_drop_caches();
+        if self.sv.stacked() { return; }
         let v: Vec<(u64, u64)> = {
             let mut s = self.st.lock();
             let open: Vec<u64> = s.handles.keys().map(|k| k.0).collect();

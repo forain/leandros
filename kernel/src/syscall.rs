@@ -5718,7 +5718,7 @@ fn sys_fsync(fd: usize, kind: u64) -> isize {
         // An overlay holds no data of its own: syncfs goes to the mounts of its layers (Linux `ovl_sync_fs`).
         if kind == vfs::FSYNC_KIND_SYNCFS && r == 0 {
             if let Some((port, _)) = file.mounted() {
-                let mut ports = OVL_MOUNTS.lock().iter().find(|m| m.port == port && !m.volatile_).map_or(Vec::new(), |m| m.layers.clone());
+                let mut ports: Vec<u32> = OVL_MOUNTS.lock().iter().find(|m| m.port == port && !m.volatile_).map_or(Vec::new(), |m| m.layers.iter().map(|l| l.0).collect());
                 ports.sort_unstable();
                 ports.dedup();
                 for p in ports { let e = vfs::sync_port(p) as isize; if e < 0 && r == 0 { r = e; } }
@@ -12807,8 +12807,8 @@ struct OvlMnt {
     /// Mount point (backing path; a hidden superblock root for a mount made in a mount namespace).
     mp: &'static str,
     port: u32,
-    /// Ports of the layer mounts it pins.
-    layers: Vec<u32>,
+    /// The layers, whose mounts it pins: port and root directory.
+    layers: Vec<(u32, fscore::Ino)>,
     /// Mount id of the credential registered for the layer accesses (`vfs::ovl::register`).
     mid: u32,
     /// Hidden superblocks (a namespace's tmpfs) its layers live on, one reference each.
@@ -12823,7 +12823,7 @@ struct OvlMnt {
 impl OvlMnt {
     /// The overlay is gone: give back what it held. Not under the `OVL_MOUNTS` lock.
     fn release(self) {
-        for p in self.layers { fscore::stack::unpin_port(p); }
+        for (p, root) in self.layers { fscore::stack::unpin_port(p, root); }
         vfs::ovl::unregister(self.mid);
         for sb in self.sbs { vfs::mnt::sb_put(sb); }
     }
@@ -12844,6 +12844,23 @@ fn ovl_normalize(p: &[u8]) -> Vec<u8> {
     if o.is_empty() { o.push(b'/'); }
     o
 }
+
+/// The layer mounts of an overlay that is being made, pinned (`fscore::stack::pin_port`) until it is refused or `keep` is called.
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
+struct OvlPins(Vec<(u32, fscore::Ino)>, #[allow(dead_code)] sched::ksync::MustFinish);
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
+impl OvlPins {
+    /// A killed mount(2) runs on to its end: what it pinned is given back.
+    fn new(layers: Vec<(u32, fscore::Ino)>) -> OvlPins {
+        let finish = sched::ksync::MustFinish::new();
+        for (p, root) in &layers { fscore::stack::pin_port(*p, *root); }
+        OvlPins(layers, finish)
+    }
+    /// For [`OvlMnt::layers`], which gives them back.
+    fn keep(mut self) -> Vec<(u32, fscore::Ino)> { core::mem::take(&mut self.0) }
+}
+#[cfg(any(feature = "drv-overlay-fs", feature = "mod-overlay-fs"))]
+impl Drop for OvlPins { fn drop(&mut self) { for (p, root) in &self.0 { fscore::stack::unpin_port(*p, *root); } } }
 
 /// How many overlays the mount served on `port` is made of: 0 when it is none. As on Linux a FUSE mount counts as 0, whatever
 /// its daemon reads from: the daemon's calls run in its own threads.
@@ -13125,7 +13142,10 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
         layers.push(ll);
     }
     let has_upper = o.upper.is_some();
-    let ports: Vec<u32> = layers.iter().map(|l| l.port).collect();
+    // From here on no layer is unmounted, nor does its file system forget the numbers of files that the overlay keeps (drop_caches).
+    let pins = OvlPins::new(layers.iter().chain(&work).map(|l| (l.port, l.root)).collect());
+    // One may have done so since its directory was looked up.
+    for l in layers.iter().chain(&work) { if let Err(e) = l.reading(|fs| fs.getattr(l.root)) { return fail(e.neg() as isize); } }
     // trusted.* belongs to CAP_SYS_ADMIN in the initial user namespace.
     let userxattr = o.userxattr || (has_upper && !cred.host_sysadmin());
     if o.metacopy && userxattr { return fail(-22); }
@@ -13187,8 +13207,7 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
                     mm::pagecache::invalidate_range(key, off / 4096, off.saturating_add(len).saturating_sub(1) / 4096);
                 }
             }));
-            for p in &ports { fscore::stack::pin_port(*p); }
-            let m = OvlMnt { mp, port, layers: ports, mid, sbs: sbs.take(), volatile_, depth, left: false };
+            let m = OvlMnt { mp, port, layers: pins.keep(), mid, sbs: sbs.take(), volatile_, depth, left: false };
             OVL_MOUNTS.lock().push(m);
             // (In a mount namespace the flags are those of the mount node.)
             if !hidden { new_mount_extras(port, flags); }
@@ -13293,7 +13312,7 @@ pub(crate) fn ovl_stage_layer(t: u64, idx: u32, out: &mut kmod_fs::abi::KLayer) 
 
 /// `rp` is a pinned layer port of the overlay mount served on `ovl_port`.
 fn ovl_layer_port_ok(ovl_port: u32, rp: u32) -> bool {
-    OVL_MOUNTS.lock().iter().any(|m| m.port == ovl_port && m.layers.contains(&rp))
+    OVL_MOUNTS.lock().iter().any(|m| m.port == ovl_port && m.layers.iter().any(|l| l.0 == rp))
 }
 
 /// Take down the overlay on the hidden superblock root `root`, which nothing leads to any more.

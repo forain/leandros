@@ -296,12 +296,23 @@ impl NfsFs {
     }
 
     /// Forget nodes nobody uses: all but directories, or (over the limit) some of those that were not used for the longest time.
-    /// A directory comes back by a new walk: the working directory of a task is a path.
+    /// A directory comes back by a new walk: the working directory of a task is a path. An overlay keeps the numbers of the files
+    /// it uses and has no other claim on them: below one none is forgotten up to twice the limit, and the roots of its layers never are.
     fn trim(&self, all: bool) {
+        let n = { let s = self.st.lock(); if !all && s.nodes.len() <= s.trim_at { return; } s.nodes.len() };
+        let stacked = self.sv.stacked();
+        if stacked && (all || n <= 2 * MAX_NODES) { return; }
+        // The roots of the layers are used now, and what is used from now on stays.
+        let (now, mut from) = (self.env.now_ns(), 0);
+        while let Some(r) = self.sv.layer_root(from) {
+            let _ = self.fh(Ino(r));
+            let Some(next) = r.checked_add(1) else { break };
+            from = next;
+        }
         let gone: Vec<(u64, bool)> = {
             let mut s = self.st.lock();
             if !all && s.nodes.len() <= s.trim_at { return; }
-            let useless = |i: u64, n: &Node| i != self.root && n.idle() && !(all && n.kind == S_IFDIR);
+            let useless = |i: u64, n: &Node| i != self.root && n.idle() && !(all && n.kind == S_IFDIR) && !(stacked && n.used >= now);
             let mut v: Vec<(u64, u64)> = Vec::new();
             if v.try_reserve_exact(s.nodes.len()).is_err() {
                 drop(s);

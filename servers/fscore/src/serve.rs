@@ -971,6 +971,11 @@ impl Serve {
         g.fetch_add(1, SeqCst);
         self.cgen.fetch_add(1, SeqCst);
     }
+    /// A stacking mount (overlay) is made of this one: it names the files by their numbers without a handle or a cached name that
+    /// would show it (Linux: it holds the dentries), so a file system that can forget a number must not do so now.
+    pub fn stacked(&self) -> bool { self.layer_root(0).is_some() }
+    /// The first directory from number `from` on that a layer of such a mount is rooted at: without it the layer is gone.
+    pub fn layer_root(&self, from: u64) -> Option<u64> { crate::stack::layer_root(self.port.load(Relaxed), from) }
     /// drop_caches(2): forget all dentries and inodes.
     pub fn drop_caches(&self) { self.bump_ns_gen(); self.fs.drop_caches(2); }
     /// drop_caches(2), dentry/inode half (lane colddrop): stale every cached entry (epoch bump) and free the dcache,

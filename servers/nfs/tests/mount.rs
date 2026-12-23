@@ -526,6 +526,37 @@ fn many_names() {
     assert!(m.lookup(m.root(), b"n000000", &root()).is_ok());
 }
 
+/// Below an overlay more nodes are kept, and drop_caches forgets none, but there is an end to it. The root of the layer always stays.
+#[test]
+fn many_names_below_an_overlay() {
+    const PORT: u32 = 0x7f00_0001;
+    let s = Server::new();
+    let n = 5 * kenv::MAX_NODES;
+    s.put(ROOT_INO, b"layer", ft::DIR, 0o755, b"");
+    for i in 0..n { s.put(ROOT_INO, format!("n{i:06}").as_bytes(), if i % 2 == 0 { ft::DIR } else { ft::REG }, 0o755, b""); }
+    let m = mount(&s, "");
+    let layer = m.lookup(m.root(), b"layer", &root()).unwrap().ino;
+    fscore::serve::register(PORT, m.sv.clone());
+    fscore::stack::pin_port(PORT, layer);
+    let (mut at, mut most) = (0, 0);
+    loop {
+        let mut l = Names { v: Vec::new(), last: at, room: 200 };
+        m.readdir(m.root(), at, true, &mut l).unwrap();
+        if l.v.is_empty() { break; }
+        at = l.last;
+        most = most.max(m.node_count());
+    }
+    assert!(most > kenv::MAX_NODES + 512 && most <= 2 * kenv::MAX_NODES + 512, "{most}");
+    m.getattr(layer).unwrap();
+    let had = m.node_count();
+    m.drop_caches(3);
+    assert_eq!(m.node_count(), had);
+    fscore::stack::unpin_port(PORT, layer);
+    m.drop_caches(3);
+    assert!(m.node_count() < had);
+    fscore::serve::unregister(PORT);
+}
+
 /// Two clients append in turn: nothing is overwritten.
 #[test]
 fn two_clients_append() {

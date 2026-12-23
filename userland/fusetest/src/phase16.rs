@@ -1,4 +1,4 @@
-//! Phase 16: what the daemon is asked.
+//! Phase 16: what the daemon is asked, and what it is told to forget. A file used through an overlay is still there after drop_caches.
 //! truncate(2) asks for the new size alone, mmap(2) for nothing. sync(2) beside an unmount.
 use super::*;
 
@@ -66,6 +66,43 @@ unsafe fn daemon16(fd: i32) -> ! {
         p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
         write(fd, out.as_ptr(), 16 + blen);
     }
+}
+
+unsafe fn first(path: &[u8]) -> i32 {
+    let f = open(path.as_ptr(), O_RDONLY, 0);
+    if f < 0 { return -(get_errno() as i32); }
+    let mut b = [0u8; 1];
+    let r = if read(f, b.as_mut_ptr(), 1) == 1 { b[0] as i32 } else { -1000 };
+    close(f);
+    r
+}
+
+/// The overlay keeps the numbers of the files it has shown; the daemon's file system must not forget them.
+unsafe fn overlay_after_drop() {
+    mkdir(O16.as_ptr(), 0o755);
+    let o = mount(b"overlay\0".as_ptr(), O16.as_ptr(), b"overlay\0".as_ptr(), 0, b"lowerdir=/tmp/fusemnt16:/usr/lib\0".as_ptr());
+    if o != 0 { say(b"  overlay mount errno="); num(get_errno() as i64); say(b"\n"); }
+    let dir = open(b"/tmp/fuseovl16/d\0".as_ptr(), O_RDONLY, 0);
+    let before = first(b"/tmp/fuseovl16/d/g\0");
+    let (mut after, mut dropped) = ([0i32; 2], true);
+    for a in after.iter_mut() {
+        let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_RDWR, 0);
+        dropped &= d >= 0 && write(d, b"3".as_ptr(), 1) == 1;
+        close(d);
+        *a = first(b"/tmp/fuseovl16/d/g\0");
+    }
+    if dir >= 0 { close(dir); }
+    let u = umount2(O16.as_ptr(), 0);
+    say(b"  before="); num(before as i64); say(b" after="); num(after[0] as i64); say(b" "); num(after[1] as i64); say(b" umount="); num(u as i64); say(b"\n");
+    verdict(b"fuse16_overlay_file_after_drop_caches", o == 0 && dropped && before == b'g' as i32 && after == [b'g' as i32; 2] && u == 0);
+    // Without an overlay the daemon is told to forget as before.
+    let fg = asked(2) + asked(42);
+    first(b"/tmp/fusemnt16/d/g\0");
+    let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_RDWR, 0);
+    write(d, b"2".as_ptr(), 1); close(d);
+    let mut told = false;
+    for _ in 0..200 { if asked(2) + asked(42) > fg { told = true; break; } usleep(10_000); }
+    verdict(b"fuse16_forget_without_overlay", told && first(b"/tmp/fusemnt16/d/g\0") == b'g' as i32);
 }
 
 /// Reads of an open file of an overlay over the daemon's files: one OPEN for all of them.
@@ -258,6 +295,7 @@ pub unsafe fn phase16() {
     close(dev);
     verdict(b"fuse16_mount", m == 0);
     if m == 0 {
+        overlay_after_drop();
         overlay_reads();
         truncate_by_path();
         map_shares_the_open();

@@ -53,6 +53,10 @@ mod imp {
         pub fn inval_inode(&self, ino: u64, off: u64, len: u64) { if let Some(s) = self.sv() { s.inval_inode(ino, off, len); } }
         pub fn inval_entry(&self, parent: u64, name: &[u8]) { if let Some(s) = self.sv() { s.inval_entry(parent, name); } }
         pub fn drop_inode(&self, ino: u64) { if let Some(s) = self.sv() { s.drop_inode(ino); } }
+        /// An overlay is made of this mount (`Serve::stacked`).
+        pub fn stacked(&self) -> bool { self.layer_root(0).is_some() }
+        /// The first directory from number `from` on that a layer is rooted at.
+        pub fn layer_root(&self, from: u64) -> Option<u64> { self.sv()?.layer_root(from) }
         pub fn seed(&self, dir: u64, name: &[u8], e: &Entry) { if let Some(s) = self.sv() { s.seed(&vfs_server::FSCORE_HOST, dir, name, e); } }
         /// The guard counters to read BEFORE a request whose reply `seed_fill(_v)` will cache (a fill, not a mutation).
         pub fn fill_begin(&self) -> Option<FillTok> { self.sv().map(|s| FillTok { seq: s.fill_seq(), ep: s.fill_epoch() }) }
@@ -132,6 +136,10 @@ mod imp {
         pub fn inval_inode(&self, ino: u64, off: u64, len: u64) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_inval_inode(sb, ino, off, len); } } }
         pub fn inval_entry(&self, parent: u64, name: &[u8]) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_inval_entry(sb, parent, name.as_ptr(), name.len()); } } }
         pub fn drop_inode(&self, ino: u64) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_drop_inode(sb, ino); } } }
+        /// An overlay is made of this mount (`Serve::stacked`).
+        pub fn stacked(&self) -> bool { self.layer_root(0).is_some() }
+        /// The first directory from number `from` on that a layer is rooted at.
+        pub fn layer_root(&self, from: u64) -> Option<u64> { match unsafe { k::kapi_serve_layer_root(self.sb()?, from) } { 0 => None, i => Some(i) } }
         pub fn seed(&self, dir: u64, name: &[u8], e: &Entry) { if let Some(sb) = self.sb() { unsafe { k::kapi_serve_seed(sb, dir, name.as_ptr(), name.len(), e); } } }
         /// The opaque fill token of the kernel (`kapi_serve_fill_begin`), read before the request. None: no live mount.
         pub fn fill_begin(&self) -> Option<FillTok> {
