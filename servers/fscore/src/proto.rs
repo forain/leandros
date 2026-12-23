@@ -173,7 +173,7 @@ pub const POLLHUP: u32 = 0x0010;
 /// Requests that only do I/O on an open file (or close it). A mount that only its owner may use answers them for whoever
 /// holds the descriptor, as Linux FUSE without `allow_other` does: the check is made at the open.
 pub fn open_file_io(tag: u64) -> bool {
-    matches!(tag, VFS_READ | VFS_WRITE | VFS_PREAD | VFS_PWRITE | VFS_LSEEK | VFS_GETDENTS64 | VFS_FSYNC | VFS_FALLOCATE | VFS_POLL | VFS_CLOSE)
+    matches!(tag, VFS_READ | VFS_WRITE | VFS_PREAD | VFS_PWRITE | VFS_LSEEK | VFS_GETDENTS64 | VFS_FSYNC | VFS_FALLOCATE | VFS_POLL | VFS_SETDIRECT | VFS_CLOSE)
 }
 
 /// fcntl(F_SETFL) changed O_DIRECT on an open file: `VFS_SETDIRECT(file_id, on)` -> 0 or -errno.
