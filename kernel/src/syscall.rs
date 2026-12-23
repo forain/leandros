@@ -22892,8 +22892,10 @@ fn sys_name_to_handle_at(dirfd: usize, path_ptr: usize, fh_ptr: usize, mnt_ptr: 
     // Resolved above: a link that appears now is not followed.
     let was = sched::set_strict_links(true);
     let id = vfs::fh_ident_flags(&host, fid);
+    // A name that is not there is ENOENT on any filesystem. (The file of a descriptor may well have lost its name.)
+    let gone = if id.is_none() && !raw.is_empty() { vfs::fh_gone(&host) } else { 0 };
     sched::set_strict_links(was);
-    let id = match id { Some(i) => i, None => return -95 };
+    let id = match id { Some(i) => i, None => return if gone != 0 { gone as isize } else { -95 } };
     if cap < 12 { uw::<u32>(fh_ptr, 12); return -75; }
     vfs::fh_remember(id, &host);
     uw::<u32>(fh_ptr, 12);

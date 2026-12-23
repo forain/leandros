@@ -17649,6 +17649,17 @@ pub fn fh_ident_flags(path: &[u8], fid: bool) -> Option<(u64, u64)> {
     inotify_ident(p).map(|i| i.id)
 }
 
+/// Why `path`, which has no handle, cannot be looked at at all: the -errno of an lstat, 0 when it is there.
+pub fn fh_gone(path: &[u8]) -> i64 {
+    let mut z = path.to_vec();
+    z.push(0);
+    let mut st = [0u8; STAT_SIZE];
+    match reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, false)) as i64 {
+        e @ (-2 | -13 | -20) => e,
+        _ => 0,
+    }
+}
+
 pub fn fh_ident(path: &[u8]) -> Option<(u64, u64)> { fh_ident_flags(path, false) }
 
 /// i_generation to put in a handle for `host` (0 where the filesystem has none).
