@@ -2174,7 +2174,8 @@ impl HeldFile {
     fn of_fd(pid: u32, fd: usize) -> Result<HeldFile, isize> {
         let mut tbls = TblSlot::new();
         let e = find_tbl(pid, &mut tbls).and_then(|t| t.fds.get(fd).copied()).ok_or(-9isize)?;
-        if e.flags & 0o10000000 != 0 { return Err(-9); } // O_PATH
+        // As Linux (`file_check_backing`): open for reading, and not with O_PATH. Access mode 3 allows neither reading nor writing.
+        if e.flags & 0o10000000 != 0 || matches!(e.flags & 3, 1 | 3) { return Err(-9); }
         let writable = e.flags & 3 != 0;
         let kind = match e.kind {
             VnodeKind::MountedFile { .. } => e.kind,

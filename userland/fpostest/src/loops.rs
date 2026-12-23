@@ -15,6 +15,7 @@ const CTL_GET_FREE: u64 = 0x4C82;
 const BLKPG: u64 = 0x1269;
 pub const AUTOCLEAR: u32 = 4;
 const SZ: usize = 64 << 10;
+const O_WRONLY: i32 = 1;
 
 /// 0 or the errno.
 pub fn ctl(fd: i32, cmd: u64, arg: usize) -> i32 { if unsafe { ioctl(fd, cmd, arg) } < 0 { errno() } else { 0 } }
@@ -147,6 +148,12 @@ fn answers(o: &mut Out, dir: &str) {
     let mut is = |what: &str, got: i32, want: i32| o.say(got == want, "loop answer", what, format!("errno {got}, expected {want}"));
     is("add an existing device", ctl(c, CTL_ADD, n as usize), 17);
     is("clear an unbound device", ctl(fd, CLR_FD, 0), 6);
+    let w = opn(&pa, O_WRONLY);
+    is("a file that is not open for reading", ctl(fd, SET_FD, w as usize), 9);
+    unsafe { close(w); }
+    let neither = opn(&pa, 3);
+    is("a file open with access mode 3", ctl(fd, SET_FD, neither as usize), 9);
+    unsafe { close(neither); }
     is("bind", ctl(fd, SET_FD, fa as usize), 0);
     is("bind twice", ctl(two, SET_FD, fb as usize), 16);
     is("change the file of a writable device", ctl(fd, CHANGE_FD, fb as usize), 22);
