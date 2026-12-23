@@ -703,6 +703,8 @@ SUITES = {
     "x86exit": ["/bin/syscalltest --sysret-edge", "/bin/syscalltest --null-bench 200000 5", "/bin/sigtest", "/bin/sigtest2",
                 "/bin/forktest", "/bin/exectest", "/bin/pthreadtest", "/bin/futextest", "/bin/smpwaketest",
                 "/bin/kexectest", "/bin/suspendtest"],
+    # The clocks after a sleep of the machine: a freeze-only cycle whose hold time counts as sleep.
+    "sleepclocks": ["/bin/suspendtest --clocks", "/bin/timertest", "/bin/vdsotest"],
     "x86exitnull": ["/bin/syscalltest --null-bench 200000 5"],
     # MAP_FIXED / MREMAP_FIXED over >8 MiB vs a sibling thread's mmap (lane mmapfixrace).
     "mmapfixrace": ["/bin/mmapfixrace"],
