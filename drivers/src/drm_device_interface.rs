@@ -2994,8 +2994,9 @@ fn v3d_framebuffer(
     // is what takes that resource away again.
     let _finish = MustFinish::new();
     if !bo_acquire_obj(b.obj) { return Some(Err(DriverError::NotFound)); }
-    let existing = V3D_SCANOUT_RES.lock().get(&b.obj).copied();
     if let Some(gpu) = &mut crate::vgpu::lock_sync() {
+        // Under the GPU lock, so that two ADDFB2 of one buffer make one resource.
+        let existing = V3D_SCANOUT_RES.lock().get(&b.obj).copied();
         let res = match existing {
             Some(r) => r,
             None => {
