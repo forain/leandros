@@ -247,7 +247,7 @@ fn umount_waits_for_a_running_sync_and_nothing_reaches_the_server_afterwards() {
     assert!(!done.load(SeqCst), "the teardown waits for the running sync");
     go.send(()).unwrap();
     assert_eq!(syncer.join().unwrap(), Ok(()));
-    assert_eq!(um.join().unwrap(), Ok(()));
+    assert_eq!(um.join().unwrap(), Some(Ok(())));
     assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)", "sync(wait)"]);
     // from here on the server may be gone
     ram.probe.log.lock().clear();
@@ -306,7 +306,7 @@ fn a_page_that_cannot_be_written_fails_sync_finalize_and_remount_ro() {
     assert!(!ram.probe.log.lock().contains(&"finish"));
     // umount
     dirty_f(&ram, &st);
-    assert_eq!(sv.umount_sync_with(&st), Err(EIO));
+    assert_eq!(sv.umount_sync_with(&st), Some(Err(EIO)));
 }
 
 #[test]
@@ -474,7 +474,75 @@ fn a_change_past_the_read_only_check_ends_before_finish() {
     // from here on every change is refused, and refused ones do not leave the count raised
     let mut m = ipc::Message::empty(); m.tag = fscore::proto::VFS_MKDIR;
     assert_eq!(rv(&sv.handle(&PathHost, &m, 1)), EROFS.neg());
-    assert_eq!(sv.umount_sync_with(&*st), Ok(()));
+    assert_eq!(sv.umount_sync_with(&*st), Some(Ok(())));
+}
+
+/// Start a sync of `sv` that stays inside the server until the sender is used.
+fn held_sync(ram: &Arc<RamFs>, sv: &Arc<Serve>, st: &Arc<MemStore>) -> (std::thread::JoinHandle<R<()>>, mpsc::Sender<()>) {
+    let (entered, in_sync) = mpsc::channel::<()>();
+    let (go, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    *ram.probe.on_sync.lock() = Some(Arc::new(move || { let _ = entered.send(()); let _ = gate.lock().unwrap().recv(); }));
+    let (sv, st) = (sv.clone(), st.clone());
+    let t = std::thread::spawn(move || sv.sync_with(&*st, true));
+    in_sync.recv().unwrap();
+    *ram.probe.on_sync.lock() = None;
+    (t, go)
+}
+
+#[test]
+fn a_killed_umount_has_done_nothing_and_a_later_one_finishes() {
+    let (ram, sv, st) = serve_env();
+    let st = Arc::new(st);
+    let (syncer, go) = held_sync(&ram, &sv, &st);
+    assert_eq!(st.critical.load(SeqCst), 1, "a running sync is a critical section");
+    dirty_f(&ram, &st);
+    st.fatal.store(true, SeqCst);
+    // The other sync ends right after: whoever looks at `syncing` now would take the mount for finished.
+    let r = sv.umount_sync_with(&*st);
+    go.send(()).unwrap();
+    assert_eq!(syncer.join().unwrap(), Ok(()));
+    assert!(!sv.syncing());
+    assert_eq!(r, None, "the caller must not go on");
+    assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)"], "nothing of the teardown has happened");
+    let key = fscore::filemap::Fm { store: &*st, aops: &*ram, maps: &Mappings::new(), sb: SB, policy: WritePolicy::Back }.key(Ino(2)).unwrap();
+    assert_eq!(st.dirty_in(key, key), 1, "the page is still to be written");
+    assert_eq!(sv.sync_with(&*st, true), Ok(()), "closing: refused, and not counted");
+    assert_eq!(st.critical.load(SeqCst), 0);
+    // The one that goes on has nobody to wait for: a fatal signal does not stop it.
+    assert_eq!(sv.umount_sync_with(&*st), Some(Ok(())));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)", "wp", "sync(wait)"]);
+    assert_eq!(st.dirty_in(key, key), 0);
+}
+
+#[test]
+fn the_end_of_the_last_sync_wakes_the_reaper_of_a_detached_mount() {
+    use fscore::detach::{self, Detached};
+    static KICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct Lazy(Arc<Serve>, AtomicBool);
+    impl Detached for Lazy {
+        fn port(&self) -> u32 { 4_000_001 }
+        fn dev(&self) -> Option<usize> { Some(91) }
+        fn busy(&self) -> bool { self.0.syncing() }
+        // The first time it cannot finish and registers itself again.
+        fn finalize(self: Arc<Self>) { if !self.1.swap(true, SeqCst) { detach::register(self); } }
+    }
+    detach::set_kick_hook(|| { KICKS.fetch_add(1, SeqCst); });
+    let (ram, sv, st) = serve_env();
+    let st = Arc::new(st);
+    let (syncer, go) = held_sync(&ram, &sv, &st);
+    let m = Arc::new(Lazy(sv.clone(), AtomicBool::new(false)));
+    detach::register(m.clone()); // umount -l: nothing has closed the mount for new syncs
+    detach::reap();
+    assert!(detach::has(4_000_001), "a sync is inside");
+    let before = KICKS.load(SeqCst);
+    go.send(()).unwrap();
+    assert_eq!(syncer.join().unwrap(), Ok(()));
+    assert!(KICKS.load(SeqCst) > before, "nobody else would look at it again");
+    detach::reap();
+    assert!(m.1.load(SeqCst) && detach::has(4_000_001) && detach::dev_busy(91));
+    detach::reap();
+    assert!(!detach::has(4_000_001) && !detach::dev_busy(91));
 }
 
 #[test]
@@ -494,7 +562,7 @@ fn a_stuck_change_does_not_hold_the_reboot_the_remount_or_the_umount() {
     st.tick_ns.store(100_000_000, SeqCst);
     let _stuck = sv.changing().unwrap();
     dirty_f(&ram, &st);
-    assert_eq!(sv.umount_sync_with(&st), Err(EBUSY));
+    assert_eq!(sv.umount_sync_with(&st), Some(Err(EBUSY)));
     assert_eq!(ram.probe.log.lock().clone(), vec!["wp", "sync(wait)"]);
 }
 

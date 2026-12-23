@@ -395,7 +395,7 @@ impl SuperOps for FuseFs {
     }
     /// `wait`: until the daemon has everything; the first error, EINTR when the caller is killed. Else only send what it has
     /// room for: EAGAIN while something is left or not answered.
-    fn sync_fs(&self, wait: bool) -> R<()> { self.flush_all(wait) }
+    fn sync_fs(&self, wait: bool) -> R<()> { self.flush_all(wait, wait) }
     fn umount_begin(&self) { self.tr.abort() }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         self.known(ino)?;
@@ -425,7 +425,7 @@ impl SuperOps for FuseFs {
     }
     /// The mount goes away: FORGET what the daemon was told about, then DESTROY.
     #[cfg(feature = "module")]
-    fn shutdown(&self) { let _ = self.flush_all(true); self.drop_caches(2); self.tr.destroy(); }
+    fn shutdown(&self) { let _ = self.flush_all(true, false); self.drop_caches(2); self.tr.destroy(); }
     fn evict(&self, ino: Ino, _nlookup: u64) {
         let v = {
             let mut s = self.st.lock();

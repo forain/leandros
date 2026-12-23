@@ -8,7 +8,7 @@
 //! reaper task through the kick hook (`kernel/src/fsdetach.rs`).
 use alloc::sync::Arc;
 use alloc::{collections::BTreeMap, vec::Vec};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::room::gather;
@@ -20,8 +20,8 @@ pub trait Detached: Send + Sync {
     fn dev(&self) -> Option<usize> { None }
     /// True while an open file, a mapping or another holder keeps the mount alive.
     fn busy(&self) -> bool;
-    /// Final teardown; called exactly once, outside the registry lock.
-    fn finalize(&self);
+    /// Final teardown, outside the registry lock. Called once, unless it [`register`]s itself again because it could not finish.
+    fn finalize(self: Arc<Self>);
 }
 
 /// By port. A tree, so that it grows in small nodes under the lock.
@@ -41,6 +41,9 @@ pub fn register(e: Arc<dyn Detached>) {
     let mut g = LIST.lock();
     g.insert(port, e);
     N.store(g.len(), Ordering::Relaxed);
+    drop(g);
+    // Whoever makes the mount idle from here on sees it registered (`kick`); who did before is seen by the caller's `reap`.
+    fence(Ordering::SeqCst);
 }
 
 /// True when a detached mount or a finalizing teardown still holds block device `dev`.
@@ -55,8 +58,22 @@ pub fn finalizing_end(dev: Option<usize>) {
     if let Some(d) = dev { let mut f = FINALIZING.lock(); if let Some(i) = f.iter().position(|x| *x == d) { f.remove(i); } }
 }
 
+/// The caller's thread finishes what it took out of a list, also when its process is killed meanwhile
+/// (`ksync::must_finish_begin` / `_end`): nobody else knows the mount any more.
+#[cfg(feature = "kstore")]
+fn critical(on: bool) { use crate::filemap::PageStore; crate::kstore::KSTORE.critical(on) }
+#[cfg(not(feature = "kstore"))]
+fn critical(_on: bool) {}
+
 /// Finish the detached mounts nothing holds any more, a few at a time: the lists do not grow with their number. Sleeps.
 pub fn reap() {
+    if count() == 0 { return; }
+    critical(true);
+    reap_all();
+    critical(false);
+}
+
+fn reap_all() {
     const BATCH: usize = 64;
     let mut done: Vec<Arc<dyn Detached>> = Vec::new();
     while count() != 0 {
@@ -73,7 +90,7 @@ pub fn reap() {
             N.store(g.len(), Ordering::Relaxed);
         }
         let last = done.len() < BATCH;
-        for e in done.drain(..) { e.finalize(); finalizing_end(e.dev()); }
+        for e in done.drain(..) { let dev = e.dev(); e.finalize(); finalizing_end(dev); }
         if last { return; }
     }
 }

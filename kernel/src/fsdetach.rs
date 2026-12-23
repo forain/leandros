@@ -36,14 +36,14 @@ fn reaper() -> ! {
     }
 }
 
-/// Start the reaper task (once) and hook it to every open-file release.
-pub(crate) fn start_reaper() {
-    if REAPER_STARTED.swap(true, Ordering::AcqRel) { return; }
+/// Start the reaper task (once) and hook it to every open-file release. False: it could not be started, a later call tries again.
+pub(crate) fn start_reaper() -> bool {
+    if REAPER_STARTED.swap(true, Ordering::AcqRel) { return true; }
     fscore::serve::set_release_hook(kick_reap);
     fscore::detach::set_kick_hook(kick_reap);
-    if sched::spawn(reaper, 0).map(|p| sched::set_comm(p, b"serve-reap")).is_none() {
-        REAPER_STARTED.store(false, Ordering::Release);
-    }
+    let ok = sched::spawn(reaper, 0).map(|p| sched::set_comm(p, b"serve-reap")).is_some();
+    if !ok { REAPER_STARTED.store(false, Ordering::Release); }
+    ok
 }
 
 /// A lazily unmounted f2fs volume. It stays in F2FS_MOUNTS under a private key (so `dev_mounted` keeps fencing the
@@ -59,7 +59,7 @@ impl fscore::detach::Detached for F2fsDetached {
         // Runs under the registry spinlock: no sleeping call (umount_f2fs drained the map holds already).
         fscore::serve::get(self.port).map_or(false, |s| s.open_files() > 0) || crate::syscall::mmap_files_on_port(self.port)
     }
-    fn finalize(&self) {
+    fn finalize(self: Arc<Self>) {
         // Pages that could not be written back keep the volume: a later reap retries. Not after a forced umount.
         let clean = f2fs_server::flush_all(self.port);
         if (clean || self.force) && f2fs_server::unmount(self.key) {
@@ -69,7 +69,7 @@ impl fscore::detach::Detached for F2fsDetached {
             // Teardown refused (an alias or nested mount appeared): never drop the entry, the device fence and the
             // checkpoint still belong to it. Re-register so a later reap retries.
             crate::serial_print_str("[FSDETACH] f2fs finalize failed; keeping the detached entry: "); crate::serial_print_str(self.key); crate::serial_print_str("\n");
-            fscore::detach::register(Arc::new(F2fsDetached { port: self.port, key: self.key, range: self.range, force: self.force }));
+            fscore::detach::register(self);
         }
     }
 }
