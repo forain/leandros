@@ -84,6 +84,15 @@ h1b=$(leandros_port_srchash "$ROOT/ports/p1")
 printf 'pkg p1,p9 foo 1.1-r0 main Q1a ddd\n' > "$ROOT/ports/alpine/x86_64.portlock"
 h1c=$(leandros_port_srchash "$ROOT/ports/p1")
 [ "$h1" = "$h1b" ] && [ "$h1" != "$h1c" ] && ok "srchash: a port's own locked packages count" || bad "srchash portlock $h1 $h1b $h1c"
+# a staged tree of an Alpine port: current only while its recorded hash is that of the locked packages, never by its time
+mkdir -p "$ROOT/ports/p1/out/x86_64" "$ROOT/ports/p2/out/x86_64"
+for p in p1 p2; do echo x > "$ROOT/ports/$p/out/x86_64/lib"; touch "$ROOT/ports/$p/out/x86_64/.stamp"; done
+leandros_port_fresh "$ROOT/ports/p1" x86_64 && bad "tree without a hash taken as current" || ok "fresh: an Alpine port's tree without a hash is stale"
+leandros_port_fresh "$ROOT/ports/p2" x86_64 && ok "fresh: another port's tree goes by its time" || bad "tree of p2 rejected"
+leandros_port_record "$ROOT/ports/p1" x86_64
+leandros_port_fresh "$ROOT/ports/p1" x86_64 && ok "fresh: recorded hash" || bad "recorded tree rejected"
+printf 'pkg p1,p9 foo 1.2-r0 main Q1a eee\n' > "$ROOT/ports/alpine/x86_64.portlock"
+leandros_port_fresh "$ROOT/ports/p1" x86_64 && bad "tree of an older package taken as current" || ok "fresh: a new package version makes the tree stale"
 for f in pipewire gstreamer libflatpak; do
   ! grep -v '^ *#' "$HERE/../ports/$f/build-in-alpine.sh" | grep 'apk add\|APK add' | grep -qv -- '--no-network --repositories-file /dev/null' \
     && ok "$f installs locked packages only" || bad "$f installs from a repository"
