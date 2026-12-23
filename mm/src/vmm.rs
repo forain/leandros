@@ -4471,12 +4471,12 @@ impl AddressSpace {
                 _ => { ahead.forget(); continue; }
             };
             let mut resumed = None;
-            if cur.page > 0 {
+            if cur.counted > 0 {
                 match cur.partial.take() {
                     Some(p) if p.start == r.start.max(cur.next_start) && p.end == r.end => resumed = Some(p),
                     // Resized or replaced while its pages were counted: report what was seen of it (starting it again could go on for ever).
-                    Some(p) => { cur.page = 0; cur.next_start = p.end; ahead.forget(); if !emit(&p) { return false; } continue; }
-                    None => cur.page = 0,
+                    Some(p) => { cur.counted = 0; cur.next_start = p.end; ahead.forget(); if !emit(&p) { return false; } continue; }
+                    None => cur.counted = 0,
                 }
             }
             let kind = r.rss_kind();
@@ -4520,10 +4520,10 @@ impl AddressSpace {
                     // Linux counts mappings (mapcount), so a shared page only
                     // one process maps is Private_* there, not Shared_*.
                     let backing = if st.shared { 1 } else { 0 };
-                    for (pi, phys) in r.lazy_pages.present_from(cur.page.max(skip)) {
+                    for (pi, phys) in r.lazy_pages.present_from(skip.max(cur.counted.saturating_sub(r.start) / PAGE_SIZE)) {
                         if spent >= budget_pages {
                             cur.partial = Some(st);
-                            cur.page = pi.max(1);
+                            cur.counted = r.start + pi * PAGE_SIZE;
                             cur.next_start = from;
                             return false;
                         }
@@ -4536,7 +4536,7 @@ impl AddressSpace {
                 }
             }
             cur.next_start = r.end;
-            cur.page = 0;
+            cur.counted = 0;
             ahead.at += 1;
             if !emit(&st) { return false; }
         }
@@ -4548,7 +4548,8 @@ impl AddressSpace {
 pub struct CensusCursor {
     /// The walk goes on with the lowest VMA that ends above this address.
     pub next_start: usize,
-    pub page: usize,
+    /// Not 0: the pages of that VMA below this address are counted in `partial`. An address, because the VMA may grow down meanwhile.
+    pub counted: usize,
     pub partial: Option<VmaStat>,
 }
 

@@ -10029,8 +10029,16 @@ fn gen_pollfds() -> Option<VnodeKind> {
 }
 
 /// `/proc/<pid>/maps`, `smaps` or `smaps_rollup` as a snapshot (only without the synthetic tree, `procfs.synth=0`).
-fn gen_proc_maps(pid: u32, kind: MapsKind) -> Option<VnodeKind> {
-    proc_snapshot_text(b"/tmp/.proc_maps", &procmem::whole(|c, out| procmem::maps_next(pid, kind, c, out)))
+fn gen_proc_maps(reader: u32, pid: u32, kind: MapsKind) -> Option<VnodeKind> {
+    proc_snapshot_text(b"/tmp/.proc_maps", &proc_gated_whole(reader, pid, |c, out| procmem::maps_next(pid, kind, c, out)))
+}
+
+/// The whole text of a file behind [`proc_ptrace_gate`] (`procfs.synth=0`). Empty when the target exec'd while it was made, which
+/// takes many pieces: what `reader` may see of the old image says nothing about the new one.
+fn proc_gated_whole(reader: u32, pid: u32, next: impl Fn(&mut fscore::synth::SeqCur, &mut Vec<u8>) -> Result<bool, i32>) -> Text {
+    let Ok(tok) = proc_ptrace_gate(reader, pid) else { return Text::new() };
+    let t = procmem::whole(next);
+    if proc_tok_target(tok).is_none() { Text::new() } else { t }
 }
 
 /// Open of the directory `/proc/<pid>`: an ephemeral pool directory whose
@@ -10279,8 +10287,9 @@ fn proc_dir_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8)> {
 }
 
 /// `/proc/<pid>/cmdline` / `environ` as a snapshot.
-fn gen_proc_args(pid: u32, environ: bool) -> Option<VnodeKind> {
-    proc_snapshot_text(if environ { b"/tmp/.proc_environ" } else { b"/tmp/.proc_cmdline" }, &procmem::whole(|c, out| procmem::args_next(pid, environ, c, out)))
+fn gen_proc_args(reader: u32, pid: u32, environ: bool) -> Option<VnodeKind> {
+    if environ { return proc_snapshot_text(b"/tmp/.proc_environ", &proc_gated_whole(reader, pid, |c, out| procmem::args_next(pid, true, c, out))); }
+    proc_snapshot_text(b"/tmp/.proc_cmdline", &procmem::whole(|c, out| procmem::args_next(pid, false, c, out))) // anyone may read it
 }
 
 const PROC_COMM_W: &[u8] = b"/tmp/.proc_comm_";
@@ -10457,7 +10466,7 @@ fn gen_proc_self_file(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
     if path.ends_with(b"/smaps") || path.ends_with(b"/smaps_rollup") || path.ends_with(b"/maps") {
         let kind = if path.ends_with(b"/smaps_rollup") { MapsKind::Rollup }
             else if path.ends_with(b"/smaps") { MapsKind::Smaps } else { MapsKind::Maps };
-        return gen_proc_maps(pid, kind);
+        return gen_proc_maps(reader, pid, kind);
     }
     if path.ends_with(b"/wchan") {
         return proc_snapshot(b"/tmp/.proc_wchan", sched::proc_wchan(pid)?.as_bytes(), false);
@@ -10476,7 +10485,7 @@ fn gen_proc_self_file(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
         return proc_snapshot(b"/tmp/.proc_oom", &b[..n], false);
     }
     if path.ends_with(b"/cmdline") || path.ends_with(b"/environ") {
-        return gen_proc_args(pid, path.ends_with(b"/environ"));
+        return gen_proc_args(reader, pid, path.ends_with(b"/environ"));
     }
     // Whole, whatever its length: a truncated mountinfo hides the newest mounts (bwrap --dev/--proc looks the
     // mount it just made up in it, "Unable to find ... in mount table").
@@ -11386,7 +11395,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                        else { proc_pid_path(lookup_path).unwrap() };
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
             if !proc_environ_allowed(pid, tpid) { return err_reply(-13); }
-            match gen_proc_args(tpid, true) {
+            match gen_proc_args(pid, tpid, true) {
                 Some(v) => v,
                 None    => return err_reply(-12),
             }
