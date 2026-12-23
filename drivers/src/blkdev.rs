@@ -1309,7 +1309,8 @@ pub fn discard_info(idx: usize) -> Option<[u64; 3]> {
 /// [`raw_write_flags`]: read-only entries, the `blk.rw=` policy and every fence. Only the whole units of the device
 /// inside the range are sent ([`crate::discard::pieces`]); a range that holds none is `Ok`: a discard is a hint.
 /// Stops after a fatal signal (`Ok`). `Io(Unsupported)`: the device has no discard.
-pub fn raw_discard(idx: usize, byte_off: u64, len: u64) -> Result<(), RawWriteErr> {
+/// `allowed(byte offset, bytes)` is asked before every command, with no lock held: false is `Fenced`.
+pub fn raw_discard(idx: usize, byte_off: u64, len: u64, allowed: &dyn Fn(u64, u64) -> bool) -> Result<(), RawWriteErr> {
     if len == 0 { return Ok(()); }
     let e = get(idx).ok_or(RawWriteErr::NoDevice)?;
     let ss = e.ss as u64;
@@ -1322,6 +1323,7 @@ pub fn raw_discard(idx: usize, byte_off: u64, len: u64) -> Result<(), RawWriteEr
     let start = e.start;
     for (k, (at, n)) in crate::discard::pieces(first, cnt, limits, e.ss).enumerate() {
         if k > 0 && sched::signal::fatal_signal_pending() { break; }
+        if !allowed((at - start) * ss, n as u64 * ss) { return Err(RawWriteErr::Fenced); }
         let _io = io_enter();
         // Looked up again for every command: the disk may have gone, or the partition changed.
         let e = get(idx).ok_or(RawWriteErr::NoDevice)?;

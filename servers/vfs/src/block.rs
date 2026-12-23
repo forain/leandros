@@ -125,8 +125,9 @@ pub struct DiskOps {
     pub io_merges: fn(usize) -> u64,
     /// `[ios, sectors, ms]` of the discards of entry `idx`.
     pub io_discards: fn(usize) -> [u64; 3],
-    /// Discard `len` bytes at byte `off` of entry `idx`: 0 or a negative errno (-95: no such thing here).
-    pub discard: fn(usize, u64, u64) -> isize,
+    /// Discard `len` bytes at byte `off` of entry `idx`: 0 or a negative errno (-95: no such thing here). `allowed(off, len)`
+    /// is asked before every command to the device, which may be many seconds after the first; false ends it with -16.
+    pub discard: fn(usize, u64, u64, &dyn Fn(u64, u64) -> bool) -> isize,
     /// `[unit, first whole unit, largest request]` in bytes; `None`: the entry has no discard.
     pub discard_info: fn(usize) -> Option<[u64; 3]>,
     /// Changes whenever a backend entry appears or goes away.
@@ -151,6 +152,9 @@ pub struct DiskOps {
     /// A filesystem is mounted on partition `pno` of whole disk `idx`
     /// (`pno` 0: on any partition of it).
     pub part_mounted: fn(usize, u32) -> bool,
+    /// Is a filesystem of any kind mounted on a partition of whole disk `idx`, or on the disk itself, that has one of
+    /// the `len` bytes at absolute byte `off`? Unlike `busy_hits` also one that does not keep raw writes out.
+    pub mounted_hits: fn(usize, u64, u64) -> bool,
 }
 
 /// NVMe controller identity (model / serial strings are already trimmed).
@@ -421,12 +425,33 @@ fn place(b: &mut [BDev; MAX_BDEV], mut e: BDev) -> Option<usize> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     static SEQ: AtomicU32 = AtomicU32::new(1);
     let from = NEXT.load(Ordering::Relaxed);
-    let free = |i: usize| !b[i].in_use && crate::blk_open_count(i as u16) == 0;
-    let slot = (0..MAX_BDEV).map(|k| (from + k) % MAX_BDEV).find(|&i| free(i))?;
+    let slot = (0..MAX_BDEV).map(|k| (from + k) % MAX_BDEV).find(|&i| slot_free(b, i))?;
     NEXT.store(slot + 1, Ordering::Relaxed);
     e.seq = SEQ.fetch_add(1, Ordering::Relaxed);
     b[slot] = e;
     Some(slot)
+}
+
+fn slot_free(b: &[BDev; MAX_BDEV], i: usize) -> bool { !b[i].in_use && crate::blk_open_count(i as u16) == 0 }
+
+/// A backend entry has no node because no slot was free: tried again as soon as one is.
+static UNPLACED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `blk.rw=` can make an entry read-only after its node was made: which partitions the list names is known only once they
+/// are registered, after their disk. Never the other way round: that is BLKROSET's.
+fn refresh_ro(b: &mut [BDev; MAX_BDEV], o: &DiskOps) {
+    for k in 0..(o.disk_slots)().min(MAX_BACKEND) {
+        let Some(id) = (o.disk_at)(k) else { continue };
+        let Some(d) = (o.describe)(id).filter(|d| d.ro && !d.gone) else { continue };
+        let backing = match d.parent {
+            None => Backing::Disk(id as u32),
+            Some(p) => {
+                let Some(ps) = b.iter().position(|e| e.in_use && e.backing == Backing::Disk(p as u32)) else { continue };
+                Backing::Part { parent: ps as u16, pno: d.pno }
+            }
+        };
+        if let Some(e) = b.iter_mut().find(|e| e.in_use && e.backing == backing) { e.ro = true; }
+    }
 }
 
 /// Drop the nodes of disks the backend removed, and their partitions.
@@ -454,8 +479,10 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
     let Some(o) = ops() else { return };
     // Read before the walk: an entry added meanwhile is found by the next call at the latest.
     let gen = (o.registry_gen)();
-    if gen == SEEN_GEN.load(Ordering::Acquire) { return; }
-    retire_removed(b, o);
+    let news = gen != SEEN_GEN.load(Ordering::Acquire);
+    if !news && !(UNPLACED.load(Ordering::Relaxed) && (0..MAX_BDEV).any(|i| slot_free(b, i))) { return; }
+    if news { retire_removed(b, o); }
+    let (mut added, mut left) = (false, false);
     let n = (o.disk_slots)().min(MAX_BACKEND);
     // Whole disks first: a partition's entry may sit in a lower slot than its disk's.
     for parts in [false, true] {
@@ -463,10 +490,12 @@ fn sync_disks(b: &mut [BDev; MAX_BDEV]) {
             let Some(id) = (o.disk_at)(k) else { continue };
             if MIRRORED[k].load(Ordering::Relaxed) == id as u32 + 1 { continue; }
             let Some(d) = (o.describe)(id).filter(|d| !d.gone && d.parent.is_some() == parts) else { continue };
-            // No room: the entry stays unmarked and is tried again after the next change.
-            if mirror(b, id, &d) { MIRRORED[k].store(id as u32 + 1, Ordering::Relaxed); }
+            // No room: the entry stays unmarked and is tried again.
+            if mirror(b, id, &d) { MIRRORED[k].store(id as u32 + 1, Ordering::Relaxed); added = true; } else { left = true; }
         }
     }
+    UNPLACED.store(left, Ordering::Relaxed);
+    if news { refresh_ro(b, o); } else if !added { return; }
     SEEN_GEN.store(gen, Ordering::Release);
     crate::devtmpfs::mark_dirty();
     crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
@@ -1057,6 +1086,8 @@ pub fn sd_policy_text() -> alloc::string::String {
 /// A live BLKWRWIN window on this disk is the only way to write it when it is read-only, and confines writes to its
 /// ranges when it is not.
 fn write_refused(dev: u16, root: Root, abs: u64, n: u64) -> bool {
+    // A partition registered since the last look can have made this node read-only (`refresh_ro`).
+    if ops().map_or(false, |o| (o.registry_gen)() != SEEN_GEN.load(core::sync::atomic::Ordering::Acquire)) { drop(synced_inner()); }
     match root {
         Root::Disk(i) => match window_check(i, abs, n) {
             WinCheck::Inside => false,
@@ -1067,7 +1098,8 @@ fn write_refused(dev: u16, root: Root, abs: u64, n: u64) -> bool {
     }
 }
 
-/// BLKDISCARD: `arg` points to `u64 { start, length }` in bytes. The same bytes are off limits as for a write.
+/// BLKDISCARD: `arg` points to `u64 { start, length }` in bytes. The same bytes are off limits as for a write, and those of
+/// every mounted filesystem (EBUSY). On Linux it is blkdiscard(8) that refuses those, with O_EXCL, which means nothing here.
 fn discard(dev: u16, arg: usize) -> isize {
     let Some([off, len]) = sched::uaccess::read_user::<[u64; 2]>(arg) else { return -14 };
     let (root, base, size) = match resolve(dev) { Some(r) => r, None => return -6 };
@@ -1083,8 +1115,16 @@ fn discard(dev: u16, arg: usize) -> isize {
     if write_refused(dev, root, base + off, len) { return -1; }
     match (root, ops()) {
         (Root::Disk(i), Some(o)) => {
-            if (o.busy_hits)(i as usize, base + off, len as usize) { return -16; }
-            (o.discard)(i as usize, base + off, len)
+            let refused = |at: u64, n: u64| -> isize {
+                if !matches!(resolve(dev), Some((Root::Disk(j), b, s)) if j == i && b == base && s == size) { return -6; }
+                if write_refused(dev, root, at, n) { return -1; }
+                if (o.busy_hits)(i as usize, at, n as usize) || (o.mounted_hits)(i as usize, at, n) { return -16; }
+                0
+            };
+            match refused(base + off, len) { 0 => {} e => return e }
+            let why = core::cell::Cell::new(0);
+            let r = (o.discard)(i as usize, base + off, len, &|at, n| { why.set(refused(at, n)); why.get() == 0 });
+            if why.get() != 0 { why.get() } else { r }
         }
         // As Linux: a hole in the backing file.
         (Root::Loop(n), _) => {
@@ -2057,6 +2097,8 @@ pub(crate) fn closed() {
     if !crate::BLK_RELEASED.load(core::sync::atomic::Ordering::Acquire) { return; }
     let _run = MustFinish::new(); // a killed task must not lose what it takes here
     crate::BLK_RELEASED.store(false, core::sync::atomic::Ordering::Release);
+    // The slot it held may be the one a new disk waits for; nobody looks a disk up before its uevent.
+    if UNPLACED.load(core::sync::atomic::Ordering::Relaxed) { drop(synced_inner()); }
     let mut from = 0;
     loop {
         let found = {

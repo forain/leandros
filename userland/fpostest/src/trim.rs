@@ -1,5 +1,6 @@
 //! `fpostest -t <dir>`: discard. `fitrim` frees half of a set of files on the volume of `<dir>` and trims it, three times,
 //! while a second thread writes, syncs and reads back files of its own with O_DIRECT: nothing that is in use may change.
+//! `mounted` tries BLKDISCARD on the disk of that volume: EBUSY.
 //! `loopdiscard` discards a part of a loop device whose file is in `<dir>`: a hole in the file, the neighbours stay.
 //! Root; a volume or disk without discard answers EOPNOTSUPP and fails the case.
 
@@ -96,6 +97,31 @@ pub fn fitrim(o: &mut Out, dir: &str) {
     let _ = std::fs::remove_dir_all(&d);
     let msg = if bad.is_empty() { format!("{freed:?} bytes, {} files written meanwhile", rounds.load(SeqCst)) } else { bad.clone() };
     o.say(bad.is_empty(), &format!("{dir} fitrim"), "single", msg);
+}
+
+/// The disk (and the partition) that holds the volume of `dir` must refuse BLKDISCARD. The range is the second sector of
+/// the disk or partition: nothing uses it on an f2fs volume, and it is less than a unit, should it be let through.
+pub fn mounted(o: &mut Out, dir: &str) {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let under = |m: &str| m == "/" || dir == m || dir.starts_with(&format!("{m}/"));
+    let dev = mounts.lines().filter_map(|l| { let mut w = l.split(' '); Some((w.next()?, w.next()?)) })
+        .filter(|(d, m)| d.starts_with("/dev/") && under(m)).max_by_key(|(_, m)| m.len()).map(|(d, _)| d.to_string());
+    let Some(dev) = dev else { return o.say(false, &format!("{dir} mounted"), "single", "no device in /proc/mounts".into()) };
+    let mut bad = String::new();
+    let mut try_at = |node: &str, at: u64| {
+        let r = [at + 512, 512];
+        let fd = opn(node, O_RDWR);
+        let e = if unsafe { ioctl(fd, BLKDISCARD, r.as_ptr() as usize) } == 0 { 0 } else { errno() };
+        unsafe { close(fd); }
+        if e != 16 { bad += &format!(" [{node}: errno {e}, expected 16]"); }
+    };
+    try_at(&dev, 0);
+    // The whole disk of a partition: /sys/class/block/<part> is a directory below the disk's.
+    let sys = format!("/sys/class/block/{}", &dev[5..]);
+    if let (Ok(start), Ok(p)) = (std::fs::read_to_string(format!("{sys}/start")), std::fs::canonicalize(&sys)) {
+        if let (Ok(s), Some(disk)) = (start.trim().parse::<u64>(), p.parent().and_then(|d| d.file_name())) { try_at(&format!("/dev/{}", disk.to_string_lossy()), s * 512); }
+    }
+    o.say(bad.is_empty(), &format!("{dir} mounted"), "single", if bad.is_empty() { format!("{dev} is busy") } else { bad });
 }
 
 pub fn loop_discard(o: &mut Out, dir: &str) {

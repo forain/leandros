@@ -296,6 +296,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         part_mounted: |i, pno| drivers::blkdev::part_indices(i).into_iter().any(|x| {
             (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
+        mounted_hits: |i, off, len| core::iter::once(i).chain(drivers::blkdev::part_indices(i)).any(|x| {
+            drivers::blkdev::describe(x).map_or(false, |d| off < d.start_bytes.saturating_add(d.bytes) && d.start_bytes < off.saturating_add(len))
+                && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
+        }),
         read_blocks: |i, blk, buf| drivers::blkdev::read_blocks(i, blk, buf),
         write_block: |i, blk, buf| match <&[u8; 4096]>::try_from(buf) {
             Ok(b) => drivers::blkdev::write_block(i, blk, b),
@@ -313,9 +317,9 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         io_merges: |i| drivers::blkdev::io_write_merges(i),
         io_discards: |i| drivers::blkdev::io_discards(i),
         discard_info: |i| drivers::blkdev::discard_info(i),
-        discard: |i, off, len| {
+        discard: |i, off, len, allowed| {
             use drivers::blockdev::{BlkErr, RawWriteErr as E};
-            match drivers::blkdev::raw_discard(i, off, len) {
+            match drivers::blkdev::raw_discard(i, off, len, allowed) {
                 Ok(()) => 0,
                 Err(E::Io(BlkErr::Unsupported)) => -95,
                 Err(E::ReadOnly | E::Io(BlkErr::ReadOnly)) => -1,

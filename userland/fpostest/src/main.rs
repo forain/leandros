@@ -48,7 +48,7 @@
 //!        fpostest -d <dir>...       only getdents, on an existing directory
 //!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory, and copies of a device
 //!                                   descriptor (loop, /dev/fb0, /dev/mem) share the position (root)
-//!        fpostest -t <dir>...       discard: FITRIM on the volume of the directory under writes, BLKDISCARD on a loop device (root)
+//!        fpostest -t <dir>...       discard: FITRIM on the volume of the directory under writes, BLKDISCARD on its disk (refused) and on a loop device (root)
 //!        fpostest -L <dir>...       the file of a loop device taken away, changed or cut short while the device is in use (root)
 //!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
@@ -1054,7 +1054,7 @@ fn main() {
     for d in rest {
         if mode == "-b" { bench(d); continue; }
         if mode == "-l" { loop_dev(&mut o, d); continue; }
-        if mode == "-t" { trim::fitrim(&mut o, d); trim::loop_discard(&mut o, d); continue; }
+        if mode == "-t" { trim::fitrim(&mut o, d); trim::mounted(&mut o, d); trim::loop_discard(&mut o, d); continue; }
         if mode == "-L" { loops::all(&mut o, d); continue; }
         for (procs, how) in [(false, "threads"), (true, "procs")] {
             match mode {

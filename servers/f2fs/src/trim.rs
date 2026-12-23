@@ -107,7 +107,7 @@ pub(crate) fn fitrim(port: u32, pid: u32, user: usize) -> i64 {
         let mut lost = None;
         for &(at, blks) in runs.iter() {
             use drivers::blockdev::{BlkErr, RawWriteErr};
-            match drivers::blkdev::raw_discard(dev, at as u64 * bs, blks as u64 * bs) {
+            match drivers::blkdev::raw_discard(dev, at as u64 * bs, blks as u64 * bs, &|_, _| true) {
                 Ok(()) => done += blks as u64 * bs,
                 Err(RawWriteErr::Io(BlkErr::Unsupported)) => { rc = -95; break; }
                 Err(RawWriteErr::ReadOnly) => { rc = -30; break; }
