@@ -9074,7 +9074,15 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // the home writes short), then the SIT check, then roll-forward of
         // the fsync records written after that checkpoint; a recovered
         // volume is committed at once.
-        let rewritten = durable::replay_journal(ms, &jhomes, &jimgs);
+        let rewritten = match durable::replay_journal(ms, &jhomes, &jimgs) {
+            Ok(n) => n,
+            Err(()) => {
+                dbg_str("[F2FS] the checkpoint's journal cannot be written home; not mounting\n");
+                *shared_out = Some(MountRes::Failed(-5));
+                mount_undo(mounts, slot_idx);
+                return None;
+            }
+        };
         if rewritten > 0 {
             dbg_str("[F2FS] checkpoint journal: ");
             dbg_dec(rewritten);

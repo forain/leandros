@@ -1566,9 +1566,11 @@ pub(crate) fn read_journal(dev: usize, sb: &SbInfo, base: u64, cpb: &[u8; BLOCK_
 }
 
 /// Put the journal's images home. Read-write: write only the blocks whose
-/// home differs, then flush. Read-only: install them as dirty cache blocks
-/// (never written; reads see the committed state).
-pub(crate) fn replay_journal(ms: &mut MountState, homes: &[u32], imgs: &[u8]) -> usize {
+/// home differs, then flush (always). Read-only: install them as dirty cache blocks
+/// (never written; reads see the committed state). Err: not every block is on
+/// the medium. The journal is then still the only good copy, and the caller
+/// must not go on to a checkpoint, which would drop it.
+pub(crate) fn replay_journal(ms: &mut MountState, homes: &[u32], imgs: &[u8]) -> Result<usize, ()> {
     let mut rewritten = 0;
     for (q, &h) in homes.iter().enumerate() {
         let img: &[u8; BLOCK_SIZE] = imgs[q * BLOCK_SIZE..(q + 1) * BLOCK_SIZE].try_into().unwrap();
@@ -1578,12 +1580,17 @@ pub(crate) fn replay_journal(ms: &mut MountState, homes: &[u32], imgs: &[u8]) ->
         if ms.read_only {
             ms.cache.write(ms.dev, h as u64, img);
         } else {
-            virtio_blk::write_block(ms.dev, h as u64, img);
+            if is_test_volume(ms.dev) && mm::failinj::fail(mm::failinj::F2FS_HOME) || !virtio_blk::write_block(ms.dev, h as u64, img) { return Err(()); }
             if let Some(i) = ms.cache.find(h as u64) { ms.cache.data_mut(i).copy_from_slice(img); }
         }
     }
-    if rewritten > 0 && !ms.read_only { virtio_blk::flush(ms.dev); }
-    rewritten
+    // An inode half written home has a wrong checksum until its image is there: no error of the volume.
+    ms.cache.run_bad = false;
+    // Always, also when every home has its image already: a replay whose flush failed may have written them, and then
+    // they are still only in the disk's cache.
+    if !homes.is_empty() && !ms.read_only
+        && (is_test_volume(ms.dev) && mm::failinj::fail(mm::failinj::F2FS_HOME) || !virtio_blk::flush(ms.dev)) { return Err(()); }
+    Ok(rewritten)
 }
 
 // ── Roll-forward fsync ───────────────────────────────────────────────────────
