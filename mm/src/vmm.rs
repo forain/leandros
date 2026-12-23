@@ -3579,11 +3579,20 @@ impl AddressSpace {
         }
     }
 
-    /// Read data from user virtual memory into a kernel buffer.
+    /// The page of `va` lies in a device's window (a VMA of `map_device` that is not plain memory): the direct map has no
+    /// such page, so no copy may go through it.
+    fn is_device_window(&self, va: usize) -> bool {
+        self.find(va).map_or(false, |r| r.file_cap == usize::MAX)
+            && self.virt_to_phys(va).map_or(false, |p| !crate::buddy::is_ram(p, 1))
+    }
+
+    /// Read data from user virtual memory into a kernel buffer. False: a page of the range is not mapped, not present,
+    /// not accessible (PROT_NONE) or a device's window.
     pub fn read_user_buf(&self, user_va: usize, dest: &mut [u8]) -> bool {
         let mut offset = 0;
         while offset < dest.len() {
             let va = user_va + offset;
+            if self.find(va).map_or(true, |r| r.prot & PROT_ACCESS == 0) || self.is_device_window(va) { return false; }
             let phys = match self.virt_to_phys(va) {
                 Some(p) => p,
                 None => return false,
@@ -3617,6 +3626,16 @@ impl AddressSpace {
     pub fn write_setup_buf(&mut self, user_va: usize, src: &[u8]) -> bool { self.write_buf(user_va, src, true) }
 
     fn write_buf(&mut self, user_va: usize, src: &[u8], setup: bool) -> bool {
+        let Some(end) = user_va.checked_add(src.len()) else { return false };
+        // A range over more than one page: all of them first, so that a word across the end of the writable memory
+        // is not stored by half.
+        if !setup && user_va / PAGE_SIZE != end.saturating_sub(1) / PAGE_SIZE {
+            let mut va = user_va;
+            while va < end {
+                if !self.find(va).map_or(false, |r| r.flags.contains(PageFlags::WRITABLE)) { return false; }
+                va = (va & !(PAGE_SIZE - 1)) + PAGE_SIZE;
+            }
+        }
         let mut offset = 0;
         while offset < src.len() {
             let va = user_va + offset;
@@ -3640,6 +3659,7 @@ impl AddressSpace {
             // caller did not prefault) nothing is stored: a page changed but
             // not dirty would lose the data without a word.
             if self.is_clean_writable_file_page(va) && !self.handle_user_page_fault(va, true) { return false; }
+            if self.is_device_window(va) { return false; }
             let phys = match self.virt_to_phys(va) {
                 Some(p) => p,
                 None => return false,

@@ -25,6 +25,7 @@
 //!   setappend        a writer waits for the position while O_APPEND is turned on and a second description appends: it
 //!                    appends too (Linux reads the flag after the wait), and no byte lands on another one
 //!   killcopy         SIGKILL ends a sendfile of a huge file in a process with threads at once
+//!   forkstall        clone() waits for a FUSE server to store the child's number; a seal asked for meanwhile gets an answer
 //!   seekneg          lseek to before the start or past the largest offset: EINVAL, and the position stays
 //!                    (the close cases print in how many rounds the call was really running at the close, and fail when
 //!                    that was hardly ever so)
@@ -63,6 +64,7 @@ mod dup;
 mod map;
 mod mode;
 mod seal;
+mod stall;
 
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -1325,7 +1327,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 35] = ["openmode", "kstore", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 37] = ["openmode", "kstore", "tidwords", "forkstall", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1388,6 +1390,8 @@ fn main() {
                             "openmode" => if !procs { mode::modes(&mut o, d); },
                             "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
                             "kstore" => if !procs { seal::stores(&mut o); },
+                            "tidwords" => if !procs { seal::tid_words(&mut o, d); seal::tid_race(&mut o, d); },
+                            "forkstall" => if !procs { stall::fork_stall(&mut o); },
                             "sealwrite" => if !procs { seal::seals(&mut o); },
                             "pipefault" => if !procs { seal::pipe_fault(&mut o); seal::pipe_two_pages(&mut o); seal::pipe_sock(&mut o); seal::pipe_exec(&mut o); },
                             "sealdio" => if !procs { seal::seal_dio(&mut o, d); },
