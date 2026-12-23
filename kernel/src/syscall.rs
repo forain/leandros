@@ -11734,7 +11734,7 @@ fn do_mount(
                 return r;
             }
         }
-        let entry = match vfs::mount_at_prefix(t) {
+        let entry = match vfs::top_mount_at(t) {
             Some(e) => e,
             // An alias mount (proc/devtmpfs/sysfs/bind) has no flags to
             // change; anything else is not a mount point.
@@ -12770,7 +12770,7 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
             // Option-only reconfigure: the mounted type applies them (tmpfs/memfs knows how).
             let t = core::str::from_utf8(&target).unwrap_or("");
             let data = || Ok(mdata.clone());
-            let hit = vfs::mount_at_prefix(t);
+            let hit = vfs::top_mount_at(t);
             match hit.and_then(|e| crate::fstype::get(e.fstype).and_then(|ty| ty.def().reconf.map(|f| f(e.prefix, &data)))) {
                 Some(Some(r)) => r,
                 _ => 0,
@@ -12783,7 +12783,7 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
         }
         Some(ro) => {
             let t = core::str::from_utf8(&target).unwrap_or("");
-            if let Some(e) = vfs::mount_at_prefix(t) {
+            if let Some(e) = vfs::top_mount_at(t) {
                 let data = || Ok(mdata.clone());
                 match crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount.and_then(|f| f(e.prefix, e.port, ro, None, &data))) {
                     Some(r) => r,
@@ -12858,7 +12858,7 @@ fn sys_fspick(dfd: usize, path_ptr: usize, flags: usize) -> isize {
         vfs::mnt::mount_info_at(mns, &target).map(|i| i.0)
     } else {
         let t = core::str::from_utf8(&target).unwrap_or("");
-        vfs::mount_at_prefix(t).map(|e| e.fstype)
+        vfs::top_mount_at(t).map(|e| e.fstype)
             .or_else(|| vfs::mnt::ns0::mount_info(&target).map(|i| i.0))
     };
     let (fstype, ty) = match fstype.and_then(|f| crate::fstype::get(f).map(|t| (f, t.def().entry))) { Some(x) => x, None => return -22 };

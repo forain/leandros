@@ -4090,10 +4090,6 @@ pub fn top_mount_at(prefix: &str) -> Option<MountEntry> {
     let port = reg().by_prefix(prefix.as_bytes())?.port;
     MOUNTS.lock().iter().find(|e| e.in_use && e.port == port && e.prefix == prefix).copied()
 }
-/// The registered mount at exactly `prefix` (the newest, when several stand there).
-pub fn mount_at_prefix(prefix: &str) -> Option<MountEntry> {
-    MOUNTS.lock().iter().filter(|e| e.in_use && e.prefix == prefix).max_by_key(|e| e.mnt_id).copied()
-}
 
 /// Unregister the filesystem served on `port` and mounted at `prefix` (e.g. "/mnt"): another one may have been mounted there meanwhile.
 pub fn unregister_mount(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, port, true) }
