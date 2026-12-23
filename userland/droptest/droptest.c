@@ -155,6 +155,13 @@ int main(int argc, char **argv) {
 	statall(dir, pfx, lo, 200);
 	dropc('1');
 	s0 = rdsec(); int n1 = statall(dir, pfx, lo, 200); uint64_t d1 = rdsec() - s0;
+	/* The counter is that of the whole disk, and drop 1 also threw out the program text of every process: one of them
+	 * reading a page of it again (64 KiB) is not a lost dentry. Lost dentries cost reads in every round. */
+	for (int k = 0; k < 4 && d1 != 0; k++) {
+		printf("b: %llu sectors read after drop1, again\n", (unsigned long long)d1);
+		dropc('1');
+		s0 = rdsec(); n1 = statall(dir, pfx, lo, 200); d1 = rdsec() - s0;
+	}
 	struct sh n0 = shrink("serve_names"), m0 = shrink("fs_meta"), g0 = shrink("f2fs_cache");
 	dropc('2');
 	struct sh n2 = shrink("serve_names"), m2 = shrink("fs_meta"), g2 = shrink("f2fs_cache");
