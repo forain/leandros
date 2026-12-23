@@ -1,0 +1,817 @@
+//! sockrace: a socket that one thread closes while another thread is inside a call on it.
+//!
+//! On Linux the call keeps the socket (`fdget`) to its end: it neither reaches the socket that gets the descriptor number
+//! next nor one of another process, a blocked call stays blocked on the old socket and is woken by that one's events, and
+//! the socket goes away when the call returns, or with the thread (a signal, exit, exec).
+//!
+//! `foreign`: threads of one process call with a buffer whose pages have to be faulted in while a sibling closes both
+//! ends; other processes keep making connections and look for bytes they never sent, or miss some of theirs.
+//! The other cases need no luck: the call is blocked when the descriptor is closed.
+//!
+//!   sockrace                all cases
+//!   sockrace -c CASE [SECS] one case (`foreign` for SECS per call kind, default 4)
+//!   sockrace -c nomem [off] sockets closed while the kernel heap gives the process nothing of 1 KiB or more (boot with
+//!                           kmem.failinj=1; `off`: without that, on any system)
+//!   sockrace -b             speed: ns per send+recv
+
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[repr(C)] struct Iov { base: *mut u8, len: usize }
+#[repr(C)] struct Msg { name: *mut u8, namelen: u32, iov: *mut Iov, iovlen: usize, ctl: *mut u8, ctllen: usize, flags: i32 }
+#[repr(C)] struct SigAct { f: usize, mask: [u64; 16], flags: i32, rest: usize }
+
+extern "C" {
+    fn socket(d: i32, t: i32, p: i32) -> i32;
+    fn socketpair(d: i32, t: i32, p: i32, sv: *mut i32) -> i32;
+    fn bind(fd: i32, a: *const u8, l: u32) -> i32;
+    fn listen(fd: i32, n: i32) -> i32;
+    fn connect(fd: i32, a: *const u8, l: u32) -> i32;
+    fn accept(fd: i32, a: *mut u8, l: *mut u32) -> i32;
+    fn getsockname(fd: i32, a: *mut u8, l: *mut u32) -> i32;
+    fn shutdown(fd: i32, how: i32) -> i32;
+    fn send(fd: i32, b: *const u8, n: usize, f: i32) -> isize;
+    fn recv(fd: i32, b: *mut u8, n: usize, f: i32) -> isize;
+    fn sendto(fd: i32, b: *const u8, n: usize, f: i32, a: *const u8, l: u32) -> isize;
+    fn sendmsg(fd: i32, m: *const Msg, f: i32) -> isize;
+    fn recvmsg(fd: i32, m: *mut Msg, f: i32) -> isize;
+    fn write(fd: i32, b: *const u8, n: usize) -> isize;
+    fn read(fd: i32, b: *mut u8, n: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn dup(fd: i32) -> i32;
+    fn fcntl(fd: i32, c: i32, ...) -> i32;
+    fn fork() -> i32;
+    fn waitpid(p: i32, st: *mut i32, o: i32) -> i32;
+    fn _exit(c: i32) -> !;
+    fn kill(p: i32, s: i32) -> i32;
+    fn alarm(s: u32) -> u32;
+    fn sigaction(s: i32, a: *const SigAct, o: *mut SigAct) -> i32;
+    fn syscall(n: i64, ...) -> i64;
+    fn memfd_create(n: *const u8, f: u32) -> i32;
+    fn ftruncate(fd: i32, n: i64) -> i32;
+    fn mmap(a: *mut u8, n: usize, p: i32, f: i32, fd: i32, o: i64) -> *mut u8;
+    fn epoll_create1(f: i32) -> i32;
+    fn execv(p: *const u8, a: *const *const u8) -> i32;
+    fn madvise(a: *mut u8, n: usize, w: i32) -> i32;
+}
+
+const UNIX: i32 = 1;
+const INET: i32 = 2;
+const STREAM: i32 = 1;
+const DGRAM: i32 = 2;
+const SEQ: i32 = 5;
+const DONTWAIT: i32 = 0x40;
+const NOSIG: i32 = 0x4000;
+const EAGAIN: i32 = 11;
+const EINTR: i32 = 4;
+const EBADF: i32 = 9;
+#[cfg(target_arch = "x86_64")] const SYS_TKILL: i64 = 200;
+#[cfg(target_arch = "aarch64")] const SYS_TKILL: i64 = 130;
+#[cfg(target_arch = "x86_64")] const SYS_GETTID: i64 = 186;
+#[cfg(target_arch = "aarch64")] const SYS_GETTID: i64 = 178;
+
+fn errno() -> i32 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) }
+fn ms(n: u64) { std::thread::sleep(Duration::from_millis(n)); }
+fn pair(ty: i32) -> [i32; 2] {
+    let mut s = [0; 2];
+    assert!(unsafe { socketpair(UNIX, ty, 0, s.as_mut_ptr()) } == 0, "socketpair: errno {}", errno());
+    s
+}
+fn shut(fd: i32) { assert!(unsafe { close(fd) } == 0, "close({fd}): errno {}", errno()); }
+/// `Err(errno)` or what the call returned.
+fn res(n: isize) -> Result<usize, i32> { if n < 0 { Err(errno()) } else { Ok(n as usize) } }
+
+struct Out { bad: u32 }
+impl Out {
+    fn say(&mut self, ok: bool, what: &str, how: &str) {
+        println!("sockrace: {} {what}{}{how}", if ok { "PASS" } else { "FAIL" }, if how.is_empty() { "" } else { ": " });
+        if !ok { self.bad += 1; }
+    }
+}
+
+/// Memory shared by forked processes.
+fn shared<T>() -> &'static T {
+    let p = unsafe { mmap(std::ptr::null_mut(), 4096, 3, 0x21, -1, 0) };
+    assert!(p as isize != -1, "mmap: errno {}", errno());
+    unsafe { &*(p as *const T) }
+}
+
+// ── bytes in another process ────────────────────────────────────────────────
+
+const BIG: usize = 212992;
+#[derive(Default)]
+struct Count { stop: AtomicU32, pairs: AtomicU64, foreign: AtomicU64, lost: AtomicU64, fds: AtomicU64 }
+
+/// A buffer full of 'X' whose pages are present in the file but not in the address space after `cold`.
+struct Cold(*mut u8);
+unsafe impl Send for Cold {}
+impl Cold {
+    fn new() -> Cold {
+        let fd = unsafe { memfd_create(c"sockrace".as_ptr() as *const u8, 0) };
+        assert!(fd >= 0 && unsafe { ftruncate(fd, BIG as i64) } == 0, "memfd: errno {}", errno());
+        let p = unsafe { mmap(std::ptr::null_mut(), BIG, 3, 1, fd, 0) };
+        assert!(p as isize != -1, "mmap: errno {}", errno());
+        unsafe { std::ptr::write_bytes(p, b'X', BIG); close(fd); }
+        Cold(p)
+    }
+    fn cold(&self) { assert!(unsafe { madvise(self.0, BIG, 4) } == 0, "madvise: errno {}", errno()); }
+}
+
+fn call(op: &str, fd: i32, b: &Cold, extra: i32) -> Result<usize, i32> {
+    let mut iov = Iov { base: b.0, len: if op == "sendmsg seqpacket" { BIG / 2 } else { BIG } };
+    let mut c = [20u64, 1 | 1 << 32, extra as u64]; // SOL_SOCKET, SCM_RIGHTS
+    let mut m = Msg { name: std::ptr::null_mut(), namelen: 0, iov: &mut iov, iovlen: 1, ctl: std::ptr::null_mut(), ctllen: 0, flags: 0 };
+    res(unsafe {
+        match op {
+            "send" => send(fd, b.0, BIG, NOSIG | DONTWAIT),
+            "send seqpacket" => send(fd, b.0, BIG / 2, NOSIG | DONTWAIT),
+            "sendmsg" | "sendmsg seqpacket" => {
+                m.ctl = c.as_mut_ptr() as *mut u8;
+                m.ctllen = 20;
+                sendmsg(fd, &m, NOSIG | DONTWAIT)
+            }
+            "recv" => recv(fd, b.0, BIG, DONTWAIT),
+            "recv seqpacket" => recv(fd, b.0, BIG, DONTWAIT),
+            _ => recvmsg(fd, &mut m, DONTWAIT),
+        }
+    })
+}
+
+/// The process that must not notice anything: makes connections, looks for foreign bytes in them, and for its own.
+fn victim(ty: i32, c: &Count) -> ! {
+    let mut b = vec![0u8; BIG];
+    let mut ctl = [0u64; 8];
+    while c.stop.load(SeqCst) == 0 {
+        let s = pair(ty);
+        let mine = [b'v'; 64];
+        for fd in s { unsafe { send(fd, mine.as_ptr(), 64, NOSIG | DONTWAIT); } }
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_micros(150) { std::hint::spin_loop(); }
+        for fd in s {
+            let (mut own, mut foreign) = (0, 0);
+            loop {
+                let mut iov = Iov { base: b.as_mut_ptr(), len: b.len() };
+                let mut m = Msg { name: std::ptr::null_mut(), namelen: 0, iov: &mut iov, iovlen: 1, ctl: ctl.as_mut_ptr() as *mut u8, ctllen: 64, flags: 0 };
+                let n = unsafe { recvmsg(fd, &mut m, DONTWAIT) };
+                if n <= 0 { break; }
+                if m.ctllen >= 20 { c.fds.fetch_add(1, SeqCst); unsafe { close(ctl[2] as i32); } }
+                own += b[..n as usize].iter().filter(|&&x| x == b'v').count();
+                foreign += b[..n as usize].iter().filter(|&&x| x != b'v').count();
+            }
+            if foreign > 0 { c.foreign.fetch_add(1, SeqCst); }
+            if own != 64 { c.lost.fetch_add(1, SeqCst); }
+        }
+        shut(s[0]);
+        shut(s[1]);
+        c.pairs.fetch_add(1, SeqCst);
+    }
+    unsafe { _exit(0) }
+}
+
+fn foreign(o: &mut Out, op: &'static str, secs: u64) {
+    let ty = if op.ends_with("seqpacket") { SEQ } else { STREAM };
+    let c: &'static Count = shared();
+    let kids: Vec<i32> = (0..2).map(|_| { let p = unsafe { fork() }; if p == 0 { victim(ty, c) } p }).collect();
+    // The caller and the closer take turns: `turn` is the round both are in, `ends` its two descriptors.
+    let turn = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicU64::new(0));
+    let ends = Arc::new([AtomicI32::new(0), AtomicI32::new(0)]);
+    let took = Arc::new(AtomicU64::new(50_000));
+    let got = Arc::new(AtomicU64::new(0));
+    let (t2, d2, e2, k2, g2) = (turn.clone(), done.clone(), ends.clone(), took.clone(), got.clone());
+    let caller = std::thread::spawn(move || {
+        let b = Cold::new();
+        let extra = unsafe { dup(1) };
+        for r in 1u64.. {
+            b.cold();
+            d2.store(r, SeqCst);
+            loop {
+                let t = t2.load(SeqCst);
+                if t == u64::MAX { return; }
+                if t == r { break; }
+                std::hint::spin_loop();
+            }
+            let t = Instant::now();
+            let n = call(op, e2[0].load(SeqCst), &b, extra);
+            if op.starts_with("recv") && matches!(n, Ok(n) if n > 0) { g2.fetch_add(1, SeqCst); }
+            // A running average of how long the call takes: the closer aims into it.
+            k2.store((k2.load(SeqCst) * 7 + t.elapsed().as_nanos().min(1_000_000) as u64) / 8, SeqCst);
+        }
+    });
+    let t = Instant::now();
+    let mut rounds = 0u64;
+    let mut x = 12345u64;
+    while t.elapsed() < Duration::from_secs(secs) {
+        rounds += 1;
+        while done.load(SeqCst) != rounds { std::hint::spin_loop(); }
+        let s = pair(ty);
+        for i in 0..2 { ends[i].store(s[i], SeqCst); }
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let wait = Duration::from_nanos((x >> 33) % (took.load(SeqCst) + 2000));
+        turn.store(rounds, SeqCst);
+        let w = Instant::now();
+        while w.elapsed() < wait { std::hint::spin_loop(); }
+        shut(s[0]);
+        shut(s[1]);
+    }
+    while done.load(SeqCst) != rounds + 1 { std::hint::spin_loop(); }
+    turn.store(u64::MAX, SeqCst);
+    caller.join().unwrap();
+    c.stop.store(1, SeqCst);
+    let mut dead = 0;
+    for k in kids { let mut st = 0; unsafe { waitpid(k, &mut st, 0); } if st != 0 { dead += 1; } }
+    let (f, l, d, g) = (c.foreign.load(SeqCst), c.lost.load(SeqCst), c.fds.load(SeqCst), got.load(SeqCst));
+    o.say(f + l + d + g + dead == 0, &format!("foreign {op}"), &format!(
+        "{rounds} rounds, {} connections of others: {f} got foreign bytes, {d} a foreign descriptor, {l} lost bytes; {g} stolen reads, {dead} dead",
+        c.pairs.load(SeqCst)));
+}
+
+// ── a blocked call ──────────────────────────────────────────────────────────
+
+/// What the blocked thread waits in.
+#[derive(Clone, Copy, PartialEq)]
+enum Do { Recv, Read, RecvMsg, Send, Accept }
+
+struct Blocked { h: std::thread::JoinHandle<()>, tid: Arc<AtomicI64>, r: Arc<std::sync::Mutex<Option<(Result<usize, i32>, Vec<u8>)>>> }
+
+/// A thread that is blocked in `what` on `fd` when this returns.
+fn block(fd: i32, what: Do) -> Blocked {
+    let tid = Arc::new(AtomicI64::new(0));
+    let r = Arc::new(std::sync::Mutex::new(None));
+    let (t2, r2) = (tid.clone(), r.clone());
+    let h = std::thread::spawn(move || {
+        let mut b = vec![b'X'; if what == Do::Send { 100 } else { 256 }];
+        t2.store(unsafe { syscall(SYS_GETTID) }, SeqCst);
+        let mut iov = Iov { base: b.as_mut_ptr(), len: b.len() };
+        let mut m = Msg { name: std::ptr::null_mut(), namelen: 0, iov: &mut iov, iovlen: 1, ctl: std::ptr::null_mut(), ctllen: 0, flags: 0 };
+        let n = res(unsafe {
+            match what {
+                Do::Recv => recv(fd, b.as_mut_ptr(), b.len(), 0),
+                Do::Read => read(fd, b.as_mut_ptr(), b.len()),
+                Do::RecvMsg => recvmsg(fd, &mut m, 0),
+                Do::Send => send(fd, b.as_ptr(), b.len(), NOSIG),
+                Do::Accept => accept(fd, std::ptr::null_mut(), std::ptr::null_mut()) as isize,
+            }
+        });
+        b.truncate(match (what, n) { (Do::Send | Do::Accept, _) | (_, Err(_)) => 0, (_, Ok(n)) => n });
+        *r2.lock().unwrap() = Some((n, b));
+    });
+    while tid.load(SeqCst) == 0 { ms(1); }
+    ms(100);
+    Blocked { h, tid, r }
+}
+
+impl Blocked {
+    fn blocked(&self) -> bool { self.r.lock().unwrap().is_none() }
+    /// Its result, if it returns within 5 s.
+    fn wait(self) -> Option<(Result<usize, i32>, Vec<u8>)> {
+        let t = Instant::now();
+        while self.blocked() { if t.elapsed() > Duration::from_secs(5) { return None; } ms(2); }
+        let _ = self.h.join();
+        let r = self.r.lock().unwrap().take();
+        r
+    }
+}
+
+/// Everything `fd` has to read right now, and whether the end of file (or a reset) follows, waiting up to `max` for it.
+fn drain(fd: i32, max: u64) -> (Vec<u8>, bool) {
+    let mut v = Vec::new();
+    let mut b = [0u8; 4096];
+    let t = Instant::now();
+    loop {
+        match res(unsafe { recv(fd, b.as_mut_ptr(), b.len(), DONTWAIT) }) {
+            Ok(0) => return (v, true),
+            Ok(n) => v.extend_from_slice(&b[..n]),
+            Err(EAGAIN) => { if t.elapsed() >= Duration::from_millis(max) { return (v, false); } ms(2); }
+            Err(_) => return (v, true),
+        }
+    }
+}
+
+fn lo(port: u16) -> [u8; 16] {
+    let mut a = [0u8; 16];
+    a[0] = INET as u8;
+    a[2..4].copy_from_slice(&port.to_be_bytes());
+    a[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    a
+}
+fn port_of(fd: i32) -> u16 {
+    let (mut a, mut l) = ([0u8; 28], 28u32);
+    assert!(unsafe { getsockname(fd, a.as_mut_ptr(), &mut l) } == 0, "getsockname: errno {}", errno());
+    u16::from_be_bytes([a[2], a[3]])
+}
+
+/// The address of a socket made by `sock`.
+#[derive(Clone)]
+struct Addr(Vec<u8>);
+static NAMES: AtomicU32 = AtomicU32::new(0);
+
+/// A bound socket (listening, if a stream) and its address.
+fn sock(dom: i32, ty: i32) -> (i32, Addr) {
+    let fd = unsafe { socket(dom, ty, 0) };
+    assert!(fd >= 0, "socket: errno {}", errno());
+    let mut a = lo(0).to_vec();
+    if dom == UNIX {
+        a = vec![UNIX as u8, 0, 0];
+        a.extend_from_slice(format!("sockrace-{}-{}", std::process::id(), NAMES.fetch_add(1, SeqCst)).as_bytes());
+    }
+    assert!(unsafe { bind(fd, a.as_ptr(), a.len() as u32) } == 0, "bind: errno {}", errno());
+    if ty != DGRAM { assert!(unsafe { listen(fd, 5) } == 0, "listen: errno {}", errno()); }
+    if dom == INET { a = lo(port_of(fd)).to_vec(); }
+    (fd, Addr(a))
+}
+fn conn(dom: i32, ty: i32, a: &Addr) -> Result<i32, i32> {
+    let fd = unsafe { socket(dom, ty, 0) };
+    assert!(fd >= 0, "socket: errno {}", errno());
+    if unsafe { connect(fd, a.0.as_ptr(), a.0.len() as u32) } != 0 { let e = errno(); shut(fd); return Err(e); }
+    Ok(fd)
+}
+/// A connected pair of `dom`.
+fn link(dom: i32, ty: i32) -> [i32; 2] {
+    if dom == UNIX { return pair(ty); }
+    if ty == DGRAM {
+        // Two UDP sockets connected to each other.
+        let ((a, aa), (b, ba)) = (sock(dom, ty), sock(dom, ty));
+        for (f, x) in [(a, &ba), (b, &aa)] { assert!(unsafe { connect(f, x.0.as_ptr(), x.0.len() as u32) } == 0, "connect: errno {}", errno()); }
+        return [a, b];
+    }
+    let (l, a) = sock(dom, ty);
+    let c = conn(dom, ty, &a).unwrap_or_else(|e| panic!("connect: errno {e}"));
+    let s = unsafe { accept(l, std::ptr::null_mut(), std::ptr::null_mut()) };
+    assert!(s >= 0, "accept: errno {}", errno());
+    shut(l);
+    [c, s]
+}
+fn put(fd: i32, b: &[u8]) { assert!(unsafe { send(fd, b.as_ptr(), b.len(), NOSIG) } == b.len() as isize, "send: errno {}", errno()); }
+
+const KINDS: [(&str, i32, i32); 5] = [("unix stream", UNIX, STREAM), ("unix seqpacket", UNIX, SEQ), ("unix datagram", UNIX, DGRAM), ("tcp", INET, STREAM), ("udp", INET, DGRAM)];
+
+/// recv blocked on a socket whose descriptor is closed and becomes another socket that has data.
+fn redirect(o: &mut Out) {
+    for (name, dom, ty) in KINDS {
+        for (what, call) in [(Do::Recv, "recv"), (Do::Read, "read"), (Do::RecvMsg, "recvmsg")] {
+            let old = link(dom, ty);
+            let new = link(dom, ty);
+            let t = block(old[0], what);
+            shut(old[0]);
+            let same = unsafe { fcntl(new[0], 0, old[0]) }; // F_DUPFD: the lowest free number from the closed one on
+            put(new[1], b"new");
+            ms(100);
+            let held = t.blocked();
+            if held { put(old[1], b"old"); }
+            let r = t.wait();
+            let kept = drain(new[0], 1000).0;
+            let gone = ty == DGRAM && dom == INET || drain(old[1], 2000).1 || ty == DGRAM;
+            let ok = same == old[0] && held && gone && matches!(&r, Some((Ok(3), b)) if b == b"old") && kept == b"new";
+            o.say(ok, &format!("closed under a blocked {call}, {name}"), &format!(
+                "stayed blocked {held}, got {:?}, the socket now at the number has {:?}, peer sees the end {gone}{}",
+                r.map(|(n, b)| (n, String::from_utf8_lossy(&b).into_owned())), String::from_utf8_lossy(&kept), if same == old[0] { "" } else { " (number not reused)" }));
+            for fd in [same, new[0], new[1], old[1]] { shut(fd); }
+        }
+    }
+    // A bound datagram socket that is not connected.
+    for (name, dom) in [("unix", UNIX), ("udp", INET)] {
+        let (fd, a) = sock(dom, DGRAM);
+        let t = block(fd, Do::Recv);
+        shut(fd);
+        let (new, na) = sock(dom, DGRAM);
+        let s = unsafe { socket(dom, DGRAM, 0) };
+        let to = |a: &Addr, b: &[u8]| res(unsafe { sendto(s, b.as_ptr(), b.len(), 0, a.0.as_ptr(), a.0.len() as u32) });
+        let _ = to(&na, b"new");
+        ms(100);
+        let held = t.blocked();
+        let sent = to(&a, b"old");
+        let r = t.wait();
+        let kept = drain(new, 1000).0;
+        // The address is free once the call is over.
+        ms(20);
+        let again = unsafe { socket(dom, DGRAM, 0) };
+        let free = unsafe { bind(again, a.0.as_ptr(), a.0.len() as u32) } == 0;
+        o.say(new == fd && held && free && sent == Ok(3) && matches!(&r, Some((Ok(3), b)) if b == b"old") && kept == b"new",
+              &format!("closed under a blocked recv, bound {name} datagram"),
+              &format!("stayed blocked {held}, send to it {sent:?}, got {r:?}, new one has {kept:?}, address free after {free}"));
+        for fd in [new, s, again] { shut(fd); }
+    }
+}
+
+fn redirect_accept(o: &mut Out) {
+    for (name, dom, ty) in KINDS {
+        if ty == DGRAM { continue; }
+        let (l, a) = sock(dom, ty);
+        let t = block(l, Do::Accept);
+        shut(l);
+        let (new, na) = sock(dom, ty);
+        let c1 = conn(dom, ty, &na);
+        ms(100);
+        let held = t.blocked();
+        let c2 = conn(dom, ty, &a);
+        let r = t.wait();
+        // Which of the two connections did it take?
+        let mut right = false;
+        if let (Some((Ok(s), _)), Ok(c)) = (&r, c2) { put(c, b"old"); right = drain(*s as i32, 300).0 == b"old"; shut(*s as i32); }
+        ms(20);
+        let after = conn(dom, ty, &a);
+        o.say(new == l && held && right && c1.is_ok() && after.is_err(), &format!("closed under a blocked accept, {name}"),
+              &format!("stayed blocked {held}, accept {:?}, right connection {right}, connect afterwards {after:?}", r.map(|x| x.0)));
+        for fd in [Ok(new), c1, c2, after].into_iter().flatten() { shut(fd); }
+    }
+}
+
+fn redirect_send(o: &mut Out) {
+    for (name, dom, ty) in KINDS {
+        if ty == DGRAM { continue; }
+        let old = link(dom, ty);
+        let new = link(dom, ty);
+        let b = vec![b'o'; 1000];
+        // Full, and still full after the TCP window has settled.
+        for _ in 0..3 { while unsafe { send(old[0], b.as_ptr(), 1000, NOSIG | DONTWAIT) } > 0 {} ms(50); }
+        let t = block(old[0], Do::Send);
+        shut(old[0]);
+        let same = unsafe { fcntl(new[0], 0, old[0]) }; // F_DUPFD: the lowest free number from the closed one on
+        ms(100);
+        let held = t.blocked();
+        let (all, end) = drain(old[1], 3000);
+        let r = t.wait();
+        let x = all.iter().filter(|&&c| c == b'X').count();
+        let stray = drain(new[1], 100).0.len();
+        o.say(same == old[0] && held && end && x == 100 && stray == 0 && matches!(r, Some((Ok(100), _))), &format!("closed under a blocked send, {name}"),
+              &format!("stayed blocked {held}, returned {:?}, {x} bytes to its peer, {stray} to the socket now at the number, peer sees the end {end}", r.map(|x| x.0)));
+        for fd in [same, new[0], new[1], old[1]] { shut(fd); }
+    }
+}
+
+extern "C" fn nothing(_: i32) {}
+
+/// shutdown() is how a thread stops another one that is blocked: it wakes the call also when close() follows.
+fn stop(o: &mut Out) {
+    for (name, dom, ty) in KINDS {
+        for (what, call) in [(Do::Recv, "recv"), (Do::RecvMsg, "recvmsg")] {
+            for how in [0, 2] {
+                let s = link(dom, ty);
+                let t = block(s[0], what);
+                let rc = unsafe { shutdown(s[0], how) };
+                shut(s[0]);
+                let r = t.wait().map(|x| x.0);
+                o.say(rc == 0 && r == Some(Ok(0)), &format!("shutdown({how}) and close stop a {call}, {name}"), &format!("shutdown {rc}, returned {r:?}"));
+                shut(s[1]);
+            }
+        }
+        if ty == DGRAM { continue; }
+        for how in [0, 2] {
+            let (l, a) = sock(dom, ty);
+            let t = block(l, Do::Accept);
+            let d = unsafe { dup(l) };
+            let rc = unsafe { shutdown(l, how) };
+            shut(l);
+            let r = t.wait().map(|x| x.0);
+            let c = conn(dom, ty, &a);
+            let again = res(unsafe { accept(d, std::ptr::null_mut(), std::ptr::null_mut()) } as isize);
+            o.say(rc == 0 && r == Some(Err(22)) && c == Err(111) && again == Err(22), &format!("shutdown({how}) and close stop an accept, {name}"),
+                  &format!("shutdown {rc}, returned {r:?}, connect afterwards {c:?}, accept afterwards {again:?}"));
+            shut(d);
+        }
+    }
+    // What was queued, and what still arrives, can be read after shutdown(SHUT_RD) of a TCP socket.
+    let s = link(INET, STREAM);
+    put(s[1], b"abc");
+    ms(50);
+    let mut b = [0u8; 8];
+    let mut get = || { let n = res(unsafe { recv(s[0], b.as_mut_ptr(), 8, 0) }); (n, b[..n.unwrap_or(0)].to_vec()) };
+    unsafe { shutdown(s[0], 0); }
+    let (x, y) = (get(), get());
+    put(s[1], b"de");
+    ms(50);
+    let z = get();
+    o.say(x.1 == b"abc" && y.0 == Ok(0) && z.1 == b"de", "recv after shutdown(SHUT_RD), tcp", &format!("queued {x:?}, then {y:?}, after another send {z:?}"));
+    shut(s[0]);
+    shut(s[1]);
+}
+
+/// Each way a call can end after its descriptor went: the socket goes with it.
+fn ends(o: &mut Out) {
+    let a = SigAct { f: nothing as *const () as usize, mask: [0; 16], flags: 0, rest: 0 };
+    assert!(unsafe { sigaction(10, &a, std::ptr::null_mut()) } == 0, "sigaction: errno {}", errno());
+    for (name, dom, ty) in KINDS {
+        if ty == DGRAM { continue; }
+        let s = link(dom, ty);
+        let t = block(s[0], Do::Recv);
+        shut(s[0]);
+        let early = drain(s[1], 100).1;
+        unsafe { syscall(SYS_TKILL, t.tid.load(SeqCst), 10i64); }
+        let r = t.wait().map(|x| x.0);
+        let end = drain(s[1], 3000).1;
+        o.say(!early && r == Some(Err(EINTR)) && end, &format!("signal during a call on a closed descriptor, {name}"),
+              &format!("peer saw the end before {early}, returned {r:?}, peer sees the end {end}"));
+        shut(s[1]);
+
+        let s = link(dom, ty);
+        let d = unsafe { dup(s[0]) };
+        let t = block(s[0], Do::Recv);
+        shut(s[0]);
+        unsafe { shutdown(d, 2); }
+        let r = t.wait().map(|x| x.0);
+        o.say(r == Some(Ok(0)), &format!("shutdown wakes a call on a closed descriptor, {name}"), &format!("returned {r:?}"));
+        shut(d);
+        shut(s[1]);
+
+        // dup and close while the call waits, and a child made meanwhile that lives longer than the call.
+        let s = link(dom, ty);
+        let t = block(s[0], Do::Recv);
+        let mut fail = 0;
+        for _ in 0..3000 { let d = unsafe { dup(s[0]) }; if d < 0 || unsafe { close(d) } != 0 { fail += 1; } }
+        shut(s[0]);
+        let kid = unsafe { fork() };
+        if kid == 0 { unsafe { close(s[1]); } ms(20_000); unsafe { _exit(0) } }
+        put(s[1], b"old");
+        let r = t.wait().map(|x| x.0);
+        let end = drain(s[1], 3000).1;
+        o.say(fail == 0 && r == Some(Ok(3)) && end, &format!("dup, close and fork during a call, {name}"),
+              &format!("{fail} dups failed, returned {r:?}, peer sees the end {end}"));
+        unsafe { kill(kid, 9); waitpid(kid, std::ptr::null_mut(), 0); }
+        shut(s[1]);
+
+        for how in ["exit", "exec", "exec by a thread", "kill"] {
+            let s = link(dom, ty);
+            let kid = unsafe { fork() };
+            if kid == 0 {
+                unsafe { close(s[1]); }
+                let _t = block(s[0], Do::Recv);
+                unsafe { close(s[0]); }
+                ms(200);
+                let exec = || { use std::os::unix::process::CommandExt; let _ = std::process::Command::new("/proc/self/exe").arg("-sleep").exec(); unsafe { _exit(3) } };
+                match how {
+                    "exit" => unsafe { _exit(0) },
+                    "exec" => exec(),
+                    "kill" => { ms(20_000); unsafe { _exit(0) } }
+                    _ => { let _ = std::thread::spawn(exec).join(); }
+                }
+                unsafe { _exit(4) }
+            }
+            shut(s[0]);
+            let early = drain(s[1], 150).1;
+            if how == "kill" { ms(300); unsafe { kill(kid, 9); } }
+            let end = drain(s[1], 5000).1;
+            o.say(!early && end, &format!("{how} with a thread in a call on a closed descriptor, {name}"), &format!("peer saw the end before {early}, sees it now {end}"));
+            unsafe { kill(kid, 9); waitpid(kid, std::ptr::null_mut(), 0); }
+            shut(s[1]);
+        }
+    }
+}
+
+/// Two threads close one descriptor at once: one of them does, the other gets EBADF, and nothing else is closed.
+fn twice(o: &mut Out) {
+    for (name, dom, ty) in KINDS {
+        let n = if dom == INET { 300 } else { 4000 };
+        let s = link(dom, ty);
+        let go = Arc::new([AtomicI32::new(-1), AtomicI32::new(0), AtomicI32::new(0)]);
+        let (mut both, mut none, mut other, mut dead) = (0, 0, 0, 0);
+        let g = go.clone();
+        let h = std::thread::spawn(move || loop {
+            let fd = g[0].load(SeqCst);
+            if fd == -2 { return; }
+            if fd < 0 { std::hint::spin_loop(); continue; }
+            g[0].store(-1, SeqCst);
+            let r = res(unsafe { close(fd) } as isize);
+            g[1].store(match r { Ok(_) => 1, Err(EBADF) => 2, _ => 3 }, SeqCst);
+        });
+        for _ in 0..n {
+            let d = unsafe { dup(s[0]) };
+            assert!(d >= 0, "dup: errno {}", errno());
+            go[1].store(0, SeqCst);
+            go[0].store(d, SeqCst);
+            while go[0].load(SeqCst) == d { std::hint::spin_loop(); }
+            let me = res(unsafe { close(d) } as isize);
+            let him = loop { let v = go[1].load(SeqCst); if v != 0 { break v; } std::hint::spin_loop(); };
+            match (me, him) { (Ok(_), 1) => both += 1, (Ok(_), 2) | (Err(EBADF), 1) => {} (Err(EBADF), 2) => none += 1, _ => other += 1 }
+        }
+        go[0].store(-2, SeqCst);
+        let _ = h.join();
+        let mut b = [0u8; 8];
+        if res(unsafe { send(s[0], b"x".as_ptr(), 1, NOSIG) }) != Ok(1) || res(unsafe { recv(s[1], b.as_mut_ptr(), 8, 0) }) != Ok(1) { dead = 1; }
+        o.say(both + none + other + dead == 0, &format!("two threads close one descriptor, {name}"),
+              &format!("{n} rounds: {both} times both closed it, {none} times neither, {other} other errors, the socket itself {}", if dead == 0 { "lives" } else { "is gone" }));
+        shut(s[0]);
+        shut(s[1]);
+    }
+}
+
+// ── no memory ───────────────────────────────────────────────────────────────
+
+const KNOB: &str = "/proc/sys/vm/kfail";
+
+/// Queue copies of `fds` on socket `to`.
+fn pass(to: i32, fds: &[i32]) {
+    let mut c = vec![0u64; 2 + fds.len().div_ceil(2)];
+    c[0] = 16 + 4 * fds.len() as u64;
+    c[1] = 1 | 1 << 32; // SOL_SOCKET, SCM_RIGHTS
+    unsafe { std::ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, (c.as_mut_ptr() as *mut u8).add(16), 4 * fds.len()); }
+    let mut b = *b"x";
+    let mut iov = Iov { base: b.as_mut_ptr(), len: 1 };
+    let m = Msg { name: std::ptr::null_mut(), namelen: 0, iov: &mut iov, iovlen: 1, ctl: c.as_mut_ptr() as *mut u8, ctllen: c[0] as usize, flags: 0 };
+    let r = unsafe { sendmsg(to, &m, NOSIG | DONTWAIT) };
+    assert!(r == 1, "sendmsg with {} descriptors: errno {}", fds.len(), errno());
+}
+
+/// Sockets a process has open when it closes them or ends: every one that can hold a descriptor holds `w`. Returns them.
+fn build(shape: &str, w: i32) -> Vec<i32> {
+    let mut v = Vec::new();
+    match shape {
+        "600 tcp sockets" => for _ in 0..600 { v.push(unsafe { socket(INET, STREAM, 0) }); },
+        "300 connected tcp sockets" => for _ in 0..150 { v.extend(link(INET, STREAM)); },
+        "300 epoll descriptors" => for _ in 0..300 { v.push(unsafe { epoll_create1(0) }); },
+        "600 socket pairs" => for _ in 0..600 { v.extend(pair(STREAM)); },
+        "3000 queued descriptors" => for _ in 0..3 { // LeandrOS queues at most 1024 on a socket
+            let s = pair(STREAM);
+            for _ in 0..4 { pass(s[0], &[w; 250]); }
+            v.extend(s);
+        },
+        "sockets queued on themselves" => for _ in 0..100 { let s = pair(STREAM); pass(s[0], &[s[1], w]); v.extend(s); },
+        "a ring of sockets" => {
+            let s: Vec<_> = (0..100).map(|_| pair(STREAM)).collect();
+            for i in 0..100 { pass(s[i][0], &[s[(i + 1) % 100][1], w]); }
+            v.extend(s.iter().flatten());
+        }
+        "listeners queued on their backlog" => for _ in 0..40 {
+            let (l, a) = sock(UNIX, STREAM);
+            let c = conn(UNIX, STREAM, &a).unwrap_or_else(|e| panic!("connect: errno {e}"));
+            pass(c, &[l, w]);
+            v.extend([l, c]);
+        },
+        _ => for _ in 0..40 {
+            let (d, a) = sock(UNIX, DGRAM);
+            let c = conn(UNIX, DGRAM, &a).unwrap_or_else(|e| panic!("connect: errno {e}"));
+            pass(c, &[d, w]);
+            v.extend([d, c]);
+        },
+    }
+    assert!(v.iter().all(|&f| f >= 0), "socket: errno {}", errno());
+    v
+}
+
+fn nomem(o: &mut Out, inject: bool) {
+    extern "C" { fn setrlimit(r: i32, l: *const [u64; 2]) -> i32; fn pipe(p: *mut i32) -> i32; }
+    if inject && std::fs::metadata(KNOB).is_err() { return o.say(false, "nomem", &format!("{KNOB} missing (boot with kmem.failinj=1)")); }
+    let mut lim = [4096u64, 4096];
+    unsafe { if setrlimit(7, &lim) != 0 { lim[0] = 2048; setrlimit(7, &lim); } }
+    for shape in ["600 tcp sockets", "600 socket pairs", "3000 queued descriptors", "sockets queued on themselves",
+                  "a ring of sockets", "listeners queued on their backlog", "datagram sockets queued on themselves",
+                  "300 connected tcp sockets", "300 epoll descriptors"] {
+        for how in ["close", "exit"] {
+            println!("sockrace: next {shape}, {how}"); // a panic names its case
+            let mut p = [0i32; 2];
+            assert!(unsafe { pipe(p.as_mut_ptr()) } == 0, "pipe: errno {}", errno());
+            let kid = unsafe { fork() };
+            if kid == 0 {
+                let v = build(shape, p[1]);
+                if inject && std::fs::write(KNOB, "size 1024\n").is_err() { unsafe { _exit(5) } }
+                if how == "close" {
+                    for f in &v { unsafe { close(*f); } } // v stays: a free() may munmap, which is not the subject here
+                    unsafe { write(p[1], b"c".as_ptr(), 1); close(p[1]); }
+                    ms(30_000);
+                }
+                unsafe { _exit(0) }
+            }
+            shut(p[1]);
+            // The end of the pipe: no copy of its other end is left, open or queued.
+            let r = std::sync::Arc::new(AtomicI32::new(-1));
+            let (r2, fd) = (r.clone(), p[0]);
+            let h = std::thread::spawn(move || { let mut b = [0u8; 8]; let mut got = 0; loop { let n = unsafe { read(fd, b.as_mut_ptr(), 8) }; if n <= 0 { break; } got += n as i32; } r2.store(got, SeqCst); });
+            let t = Instant::now();
+            while r.load(SeqCst) < 0 && t.elapsed() < Duration::from_secs(20) { ms(5); }
+            let got = r.load(SeqCst);
+            let mut st = 0;
+            unsafe { if how == "close" { kill(kid, 9); } waitpid(kid, &mut st, 0); }
+            if inject { let _ = std::fs::write(KNOB, "0\n"); }
+            let want = if how == "close" { (1, 9) } else { (0, 0) };
+            o.say((got, st) == want, &format!("no memory, {shape}, {how}"), &format!("{}, child status {st:#x}", if got < 0 { "a descriptor queued in them is still there after 20 s" } else { "all released" }));
+            if got >= 0 { let _ = h.join(); shut(p[0]); }
+        }
+    }
+}
+
+// ── threads that never come back ────────────────────────────────────────────
+
+/// execve while other threads run in and out of recv: they go in the middle of the call, some while they are on a CPU. The
+/// new image closes the descriptor, and then the peer must see the end.
+fn exec(o: &mut Out) {
+    extern "C" { fn pipe(p: *mut i32) -> i32; }
+    let me = std::ffi::CString::new(std::env::current_exe().unwrap().into_os_string().into_encoded_bytes()).unwrap();
+    for (name, dom, ty) in [("unix stream", UNIX, STREAM), ("unix seqpacket", UNIX, SEQ), ("tcp", INET, STREAM)] {
+        // A round has to end a thread on its way to sleep: without the group-settled hook one in 100 to 400 got stuck.
+        const N: u32 = 1500;
+        let (mut runs, mut stuck, mut odd) = (0, 0, 0);
+        let start = Instant::now();
+        while runs < N && stuck + odd < 5 && start.elapsed() < Duration::from_secs(25) {
+            let s = link(dom, ty);
+            let mut p = [0i32; 2];
+            assert!(unsafe { pipe(p.as_mut_ptr()) } == 0, "pipe: errno {}", errno());
+            let kid = unsafe { fork() };
+            if kid == 0 {
+                shut(s[1]);
+                let fd = s[0];
+                let n = Arc::new(AtomicU32::new(0));
+                for _ in 0..3 {
+                    let n = n.clone();
+                    std::thread::spawn(move || { let mut b = [0u8; 8]; loop { unsafe { recv(fd, b.as_mut_ptr(), 1, 0) }; n.fetch_add(1, SeqCst); } });
+                }
+                while n.load(SeqCst) < 30 { std::hint::spin_loop(); }
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_micros(runs as u64 % 50) { std::hint::spin_loop(); }
+                let a = [me.to_bytes_with_nul(), b"-closed\0", format!("{fd}\0").as_bytes(), format!("{}\0", p[1]).as_bytes()].map(|x| x.to_vec());
+                let v = [a[0].as_ptr(), a[1].as_ptr(), a[2].as_ptr(), a[3].as_ptr(), std::ptr::null()];
+                unsafe { execv(v[0], v.as_ptr()); _exit(6) }
+            }
+            shut(s[0]);
+            shut(p[1]);
+            // One byte at a time, so that the threads keep going to sleep and waking up.
+            unsafe { fcntl(p[0], 4, 0o4000); } // F_SETFL, O_NONBLOCK
+            let (t, mut c, mut up) = (Instant::now(), 0u8, false);
+            while !up && t.elapsed() < Duration::from_secs(20) {
+                unsafe { send(s[1], b"x".as_ptr(), 1, NOSIG | DONTWAIT); }
+                let w = Instant::now();
+                while w.elapsed() < Duration::from_micros(4) { std::hint::spin_loop(); }
+                up = unsafe { read(p[0], &mut c, 1) } == 1;
+            }
+            if !up { odd += 1; } else if !drain(s[1], 3000).1 { stuck += 1; }
+            let mut st = 0;
+            unsafe { kill(kid, 9); waitpid(kid, &mut st, 0); }
+            shut(s[1]);
+            shut(p[0]);
+            runs += 1;
+        }
+        o.say(stuck + odd == 0, &format!("closed after an execve that ended threads in recv, {name}"),
+              &format!("{runs} rounds, {stuck} times the peer never saw the end, {odd} times the new image did not come up"));
+    }
+}
+
+// ── speed ───────────────────────────────────────────────────────────────────
+
+/// ns per send and recv of 64 bytes, best of 15 rounds: `alone` in a process with one thread, `thr` with a second one that
+/// sleeps, `pong` a 1-byte round trip between two threads that block in recv.
+fn bench() {
+    let mut line = String::from("BENCH");
+    let mut round = |name: &str| for (what, dom, ty) in [("stream", UNIX, STREAM), ("seq", UNIX, SEQ), ("tcp", INET, STREAM), ("udp", INET, DGRAM)] {
+        let s = link(dom, ty);
+        let mut b = [7u8; 64];
+        let mut best = f64::MAX;
+        for _ in 0..15 {
+            let t = Instant::now();
+            for _ in 0..4000 {
+                assert!(unsafe { send(s[0], b.as_ptr(), 64, 0) } == 64, "send: errno {}", errno());
+                assert!(unsafe { recv(s[1], b.as_mut_ptr(), 64, 0) } == 64, "recv: errno {}", errno());
+            }
+            best = best.min(t.elapsed().as_nanos() as f64 / 4000.0);
+        }
+        line += &format!(" {name}_{what}={best:.1}");
+        for fd in s { shut(fd); }
+    };
+    round("alone");
+    let stop = Arc::new(std::sync::Barrier::new(2));
+    let s2 = stop.clone();
+    let t = std::thread::spawn(move || { s2.wait(); });
+    round("thr");
+    let s = pair(STREAM);
+    let h = std::thread::spawn(move || { let mut b = [0u8; 1]; while unsafe { recv(s[1], b.as_mut_ptr(), 1, 0) } == 1 { unsafe { write(s[1], b.as_ptr(), 1); } } });
+    let mut best = f64::MAX;
+    for _ in 0..15 {
+        let mut b = [0u8; 1];
+        let t = Instant::now();
+        for _ in 0..2000 { unsafe { write(s[0], b.as_ptr(), 1); recv(s[0], b.as_mut_ptr(), 1, 0); } }
+        best = best.min(t.elapsed().as_nanos() as f64 / 2000.0);
+    }
+    line += &format!(" pong_stream={best:.1}");
+    unsafe { shutdown(s[0], 2); }
+    let _ = h.join();
+    stop.wait();
+    let _ = t.join();
+    println!("{line}");
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    unsafe { alarm(300); }
+    let only = match a.first().map(|s| s.as_str()) {
+        Some("-b") => return bench(),
+        // The new image of `exec`.
+        Some("-closed") if a.len() == 3 => { let f = |i: usize| a[i].parse().unwrap(); shut(f(1)); unsafe { write(f(2), b"c".as_ptr(), 1); } ms(60_000); return; }
+        Some("-sleep") => { ms(20_000); return; }
+        Some("-c") if a.len() >= 2 => a[1].as_str(),
+        None => "",
+        _ => { eprintln!("usage: sockrace [-c foreign|redirect|accept|send|stop|exec|ends|twice|nomem [secs] | -b]"); std::process::exit(2); }
+    };
+    let secs = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(4);
+    let mut o = Out { bad: 0 };
+    let on = |c: &str| only.is_empty() || only == c;
+    if on("foreign") { for op in ["send", "send seqpacket", "sendmsg", "sendmsg seqpacket", "recv", "recv seqpacket", "recvmsg"] { foreign(&mut o, op, secs); } }
+    if on("redirect") { redirect(&mut o); }
+    if on("accept") { redirect_accept(&mut o); }
+    if on("send") { redirect_send(&mut o); }
+    if on("stop") { stop(&mut o); }
+    if on("exec") { exec(&mut o); }
+    if on("ends") { ends(&mut o); }
+    if on("twice") { twice(&mut o); }
+    if only == "nomem" { nomem(&mut o, a.get(2).map_or(true, |s| s != "off")); }
+    println!("sockrace: {}", if o.bad == 0 { "all PASS".to_string() } else { format!("{} FAILED", o.bad) });
+    std::process::exit((o.bad != 0) as i32);
+}

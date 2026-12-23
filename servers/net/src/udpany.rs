@@ -206,13 +206,11 @@ pub(crate) fn send_via(ns: u16, hs: &[Option<SocketHandle>; MIRROR_STACKS], prim
 
 /// Every (stack, socket) of a wildcard server, primary first.
 pub(crate) fn order(hs: &[Option<SocketHandle>; MIRROR_STACKS], primary: (Sid, SocketHandle))
-    -> alloc::vec::Vec<(Sid, SocketHandle)>
+    -> impl Iterator<Item = (Sid, SocketHandle)> + '_
 {
-    let mut v = alloc::vec![primary];
-    for (sid, h) in hs.iter().enumerate() {
-        if let Some(h) = *h {
-            if sid as Sid != primary.0 { v.push((sid as Sid, h)); }
-        }
-    }
-    v
+    core::iter::once(primary).chain(hs.iter().enumerate()
+        .filter_map(move |(sid, h)| h.filter(|_| sid as Sid != primary.0).map(|h| (sid as Sid, h))))
 }
+
+/// The `hs` of a socket with no mirrors.
+pub(crate) const NO_MIRRORS: [Option<SocketHandle>; MIRROR_STACKS] = [None; MIRROR_STACKS];

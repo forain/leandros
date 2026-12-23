@@ -1853,7 +1853,10 @@ pub fn dispatch(
         let focus = if f != 0 && tg == f { 1u8 } else if f2 != 0 && tg == f2 { 2 } else { 0 };
         (pid, focus, if focus != 0 { monotonic_ns() } else { 0 })
     } else { (0, 0u8, 0) };
-    let ret = dispatch_inner(number, a0, a1, a2, a3, a4, a5, frame_ptr);
+    // Out here: every call would pay for the hold's end in each of the dispatcher's returns.
+    let (h0, h2, held) = fd_handle_args(number, a0, a2);
+    let ret = dispatch_inner(number, h0, a1, h2, a3, a4, a5, frame_ptr);
+    drop(held);
     if gd_stats() {
         gd_inc(K_SC);
         gd_scn(number);
@@ -2376,13 +2379,13 @@ fn log_enosys(number: usize) -> isize {
     -38
 }
 
+/// `a0` and `a2` have gone through [`fd_handle_args`].
 fn dispatch_inner(
     number: usize,
     a0: usize, a1: usize, a2: usize,
     a3: usize, a4: usize, a5: usize,
     frame_ptr: usize,
 ) -> isize {
-    let (a0, a2) = fd_handle_args(number, a0, a2);
     if let Some(e) = not_a_socket(number, a0) { return e; }
     // Calls that make the kernel allocate on a user's behalf without bound
     // (pipe/socket/eventfd/epoll/... objects) fail with ENOMEM once only the
@@ -11025,9 +11028,10 @@ fn resolve_scoped(dirfd: usize, raw: &[u8], resolve: u64, follow_final: bool) ->
 /// the caller's to remove). epoll_ctl on an alias registers the socket it
 /// names (see `sock_alias_args`), so those registrations are keyed by the
 /// hidden number: drop them first, before the number can be reused.
-fn close_sock_alias_target(pid: u32, sock: usize) {
+/// `maybe_held`: a running call may hold the socket (`vfs::take_handle`).
+fn close_sock_alias_target(pid: u32, sock: usize, maybe_held: bool) {
     if !fd_private() { epoll_release_fd(pid, ep_cur(), sock); }
-    let msg = make_vfs_msg(net_server::NET_CLOSE, &[sock as u64]);
+    let msg = make_vfs_msg(net_server::NET_CLOSE, &[sock as u64, !maybe_held as u64]);
     let _ = net_server::handle(&msg, pid);
 }
 
@@ -11048,9 +11052,14 @@ fn sys_close(fd: usize) -> isize {
         return 0;
     }
     if is_sock_handle(h) || is_epoll_handle(h) {
-        // A socket or epoll fd: the handle behind it first (its epoll
-        // registrations, keyed by the handle, go with it), then the entry.
-        close_handle(pid, h);
+        // A socket or epoll fd: the entry first, so that no other thread can
+        // reach the handle by this number any more (`fd_handle_held`) or
+        // close it a second time, then the handle (its epoll registrations,
+        // keyed by the handle, go with it).
+        let _end = MustFinish::new();
+        let Some((h, maybe_held)) = vfs::take_handle(pid, fd, false) else { return -9 };
+        close_handle(pid, h, maybe_held);
+        return 0;
     } else {
         // The fd's epoll registrations go BEFORE the close: once the VFS frees
         // the number, a sibling thread can be handed it for a new file and
@@ -13943,12 +13952,25 @@ fn is_sock_handle(h: usize) -> bool { (net_server::SOCK_FD_BASE..net_server::SOC
 #[inline]
 fn is_epoll_handle(h: usize) -> bool { (EPOLL_FD_BASE..EPOLL_FD_BASE + MAX_EPOLL_FDS).contains(&h) }
 
+/// The sockets a call holds (Linux `fdget`, `net_server::hold`): when several threads share the fd table, another one may
+/// close the descriptor while the call runs or sleeps. The socket and its handle stay until the call is over.
+struct SockHold([usize; 2]);
+impl Drop for SockHold {
+    #[inline]
+    fn drop(&mut self) { for h in self.0 { if h != 0 { net_server::unhold(h); } } }
+}
+
+/// [`fd_handle`], and the call's hold on that socket (0: no need to).
+#[inline]
+fn fd_handle_held(fd: usize) -> (usize, usize) { vfs::resolve_held(sched::current_tgid(), fd, false, net_server::hold) }
+
 /// Translate the fd arguments of the syscalls that take a descriptor and act
 /// on what it names (I/O, socket calls, fcntl/ioctl/fstat, epoll) into the
 /// handle they name, once, at the boundary. close, dup and dup2/dup3 are not
 /// translated here: they act on the descriptor number itself.
 /// poll/select readiness is translated per fd in the probe functions.
-fn fd_handle_args(number: usize, a0: usize, a2: usize) -> (usize, usize) {
+#[inline]
+fn fd_handle_args(number: usize, a0: usize, a2: usize) -> (usize, usize, SockHold) {
     match number {
         READ | WRITE | READV | WRITEV | PREAD64 | PWRITE64 | PREADV | PWRITEV | PREADV2
         | PWRITEV2 | FSTAT | LSEEK | IOCTL
@@ -13957,12 +13979,15 @@ fn fd_handle_args(number: usize, a0: usize, a2: usize) -> (usize, usize) {
         | BIND | LISTEN | ACCEPT | ACCEPT4 | CONNECT | SENDTO | RECVFROM | SENDMSG
         | RECVMSG | SENDMMSG | RECVMMSG | SHUTDOWN | GETSOCKNAME | GETPEERNAME | SETSOCKOPT | GETSOCKOPT
         | EPOLL_PWAIT | EPOLL_PWAIT2 | VMSPLICE
-            => (fd_handle(a0), a2),
+            => { let (h, held) = fd_handle_held(a0); (h, a2, SockHold([held, 0])) }
         // splice(fd_in, off_in, fd_out, ...): either end may be a socket.
-        EPOLL_CTL | SPLICE => (fd_handle(a0), fd_handle(a2)),
+        EPOLL_CTL | SPLICE => {
+            let ((h0, held0), (h2, held2)) = (fd_handle_held(a0), fd_handle_held(a2));
+            (h0, h2, SockHold([held0, held2]))
+        }
         #[cfg(not(target_arch = "aarch64"))]
-        EPOLL_WAIT => (fd_handle(a0), a2),
-        _ => (a0, a2),
+        EPOLL_WAIT => (fd_handle(a0), a2, SockHold([0; 2])),
+        _ => (a0, a2, SockHold([0; 2])),
     }
 }
 
@@ -13972,16 +13997,26 @@ fn fd_handle_args(number: usize, a0: usize, a2: usize) -> (usize, usize) {
 /// return the result.
 fn publish_handle(pid: u32, h: usize, min: usize) -> isize {
     let fd = vfs::install_handle(pid, h, min);
-    if fd < 0 { close_handle(pid, h); }
+    if fd < 0 { close_handle(pid, h, true); }
     fd
 }
 
-/// Close a socket or epoll handle that no descriptor names (any more).
-fn close_handle(pid: u32, h: usize) {
+/// While it lives, a sibling's exit_group or execve waits for this thread instead of removing it: a handle that is out of the
+/// fd table but not closed yet would stay open for good. Only for stretches that end by themselves.
+struct MustFinish;
+impl MustFinish {
+    fn new() -> Self { sched::ksync::must_finish_begin(); Self }
+}
+impl Drop for MustFinish {
+    fn drop(&mut self) { sched::ksync::must_finish_end(); }
+}
+
+/// Close a socket or epoll handle that no descriptor names (any more); `maybe_held` as for `close_sock_alias_target`.
+fn close_handle(pid: u32, h: usize, maybe_held: bool) {
     if is_epoll_handle(h) {
         let _ = sys_epoll_close(h);
     } else if is_sock_handle(h) {
-        close_sock_alias_target(pid, h);
+        close_sock_alias_target(pid, h, maybe_held);
     }
 }
 
@@ -14046,7 +14081,8 @@ fn sys_dup(oldfd: usize) -> isize {
     let pid = current_pid();
     // A socket or epoll fd duplicates as a new handle on the same object,
     // published at the lowest free number.
-    let h = fd_handle(oldfd);
+    let (h, held) = fd_handle_held(oldfd);
+    let _held = SockHold([held, 0]);
     if is_sock_handle(h) || is_epoll_handle(h) {
         let d = dup_handle(pid, h, false);
         if d < 0 { return d; }
@@ -14082,7 +14118,8 @@ fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
     let pid = current_pid();
     const O_CLOEXEC: usize = 0x8_0000;
     if newfd != usize::MAX {
-        let old = fd_handle(oldfd);
+        let (old, held) = fd_handle_held(oldfd);
+        let _held = SockHold([held, 0]);
         if oldfd == newfd {
             // dup2(fd, fd) is a no-op on an open fd; let the VFS answer it
             // (it also knows the untracked console fds).
@@ -14094,23 +14131,25 @@ fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
             let cloexec = flags & O_CLOEXEC != 0;
             let dup = dup_handle(pid, old, cloexec);
             if dup < 0 { return dup; }
+            let _end = MustFinish::new();
             // Whatever sat on newfd goes, as dup2 does: a socket or epoll fd
             // with its handle, an ordinary file with its epoll registrations.
-            let target = fd_handle(newfd);
-            if target != newfd { close_handle(pid, target); }
+            if let Some((target, held)) = vfs::take_handle(pid, newfd, true) { close_handle(pid, target, held); }
             else if vfs::vfs_get_node_kind(pid, newfd).is_some() {
                 if !fd_private() { epoll_release_fd(pid, ep_cur(), newfd); }
             }
             let r = vfs::install_handle_at(pid, newfd, dup as usize);
-            if r < 0 { close_handle(pid, dup as usize); }
+            if r < 0 { vfs::free_kept(pid, newfd); close_handle(pid, dup as usize, true); }
             trace_fd("dup3 handle", oldfd, newfd, flags, r);
             return r;
         } else if vfs::vfs_get_node_kind(pid, oldfd).is_some()
             || (oldfd <= 2 && !vfs::fd_redirected(pid, oldfd)) {
             // Overwriting a socket or epoll fd with an ordinary one: its
             // handle goes too.
-            let target = fd_handle(newfd);
-            if target != newfd && newfd < vfs::fd_limit(pid) { close_handle(pid, target); }
+            if newfd < vfs::fd_limit(pid) {
+                let _end = MustFinish::new();
+                if let Some((target, held)) = vfs::take_handle(pid, newfd, true) { close_handle(pid, target, held); }
+            }
         }
     }
     // If newfd == u64::MAX this is sys_dup (allocate any free fd).
@@ -14123,6 +14162,7 @@ fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
     }
     let msg = make_vfs_msg(tag, &[oldfd as u64, newfd as u64, flags as u64]);
     let r = vfs_reply_val(&vfs::handle(&msg, pid));
+    if r < 0 && newfd != usize::MAX { vfs::free_kept(pid, newfd); }
     trace_fd("dup3", oldfd, newfd, flags, r);
     r
 }
@@ -15656,6 +15696,7 @@ fn read_user_short_str(ptr: usize) -> Result<Vec<u8>, isize> {
 /// no knowledge of the VFS, which is why this goes through a function pointer.
 pub fn init_exit_teardown() {
     sched::register_exit_teardown_hook(vfs_close_all_for);
+    sched::register_group_settled_hook(net_server::drop_holds);
     sched::register_session_leader_exit_hook(tty_server::pty::session_leader_exited);
 }
 
@@ -17273,7 +17314,7 @@ fn sys_socketpair(domain: usize, sock_type: usize, protocol: usize, sv_ptr: usiz
         _ => return -14,
     };
     let fa = publish_handle(pid, ha, 0);
-    if fa < 0 { close_handle(pid, hb); return fa; }
+    if fa < 0 { close_handle(pid, hb, true); return fa; }
     let fb = publish_handle(pid, hb, 0);
     if fb < 0 { let _ = sys_close(fa as usize); return fb; }
     let sv = [fa as u32, fb as u32];
