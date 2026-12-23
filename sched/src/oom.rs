@@ -289,10 +289,56 @@ pub mod wb {
         if busy { return now.saturating_sub(ROUND_START_NS.load(Ordering::Relaxed)) < ROUND_NS; }
         // tmpfs pages count as dirty and nobody can write them: a round without a page ends it.
         if !fresh && WROTE.load(Ordering::Acquire) == 0 { return false; }
+        ask(now, want);
+        true
+    }
+
+    /// Ask for the round after `want`, the last one, which is finished.
+    fn ask(now: u64, want: u64) {
         WROTE.store(0, Ordering::Release);
         ROUND_START_NS.store(now, Ordering::Relaxed);
         WANT.store(want + 1, Ordering::Release);
         for (i, k) in KICK.iter().enumerate() { if HERE[i].load(Ordering::Acquire) { k.complete(); } }
+    }
+
+    /// A cgroup waits this long for a page of its own to be written while the disk is busy with those of others.
+    /// Below the 5 s of a write without memory, as `LIMIT_NS`.
+    const GROUP_NS: u64 = 4_000_000_000;
+    /// A page of it may just be on its way to the disk without the round's help.
+    const SETTLE_NS: u64 = 100_000_000;
+
+    /// What one cgroup at its limit waits for. The machine's own shortage (`START_NS`, `LAST_NS`) is another matter: several
+    /// cgroups may be at their limits for any length of time while memory is free.
+    struct Group {
+        /// Last call; the start of the wait, or the last time a page of the cgroup was written; the last time any page was.
+        last: AtomicU64, start: AtomicU64, disk: AtomicU64,
+        /// `memcg::written` of the cgroup and of the machine at that time, and the last round asked for at `start`.
+        own: AtomicUsize, all: AtomicUsize, round: AtomicU64,
+    }
+    static GROUP: [Group; crate::cgroup::CG_MAX] = [const { Group {
+        last: AtomicU64::new(0), start: AtomicU64::new(0), disk: AtomicU64::new(0),
+        own: AtomicUsize::new(0), all: AtomicUsize::new(0), round: AtomicU64::new(0),
+    } }; crate::cgroup::CG_MAX];
+
+    /// [`first`] for the limit of cgroup `cg`: true as long as its pages are being written. A cgroup that writes more than its
+    /// limit is slowed down to the speed of the disk, however long that takes. Called with `PICKING`, too.
+    pub(super) fn group(cg: crate::cgroup::CgId, now: u64) -> bool {
+        if mm::pagecache::dirty_pages() == 0 || !HERE.iter().any(|h| h.load(Ordering::Acquire)) { return false; }
+        let g = &GROUP[cg as usize % crate::cgroup::CG_MAX];
+        let (own, all) = (mm::memcg::written(cg), mm::memcg::written(0));
+        let want = WANT.load(Ordering::Acquire);
+        let fresh = now.saturating_sub(g.last.swap(now, Ordering::Relaxed)) > GAP_NS;
+        if g.own.swap(own, Ordering::Relaxed) != own || fresh {
+            g.start.store(now, Ordering::Relaxed);
+            g.round.store(want, Ordering::Relaxed);
+        }
+        if g.all.swap(all, Ordering::Relaxed) != all || fresh { g.disk.store(now, Ordering::Relaxed); }
+        if now.saturating_sub(g.start.load(Ordering::Relaxed)) > GROUP_NS || now.saturating_sub(g.disk.load(Ordering::Relaxed)) > LIMIT_NS { return false; }
+        if (0..FLUSHERS).any(|i| HERE[i].load(Ordering::Acquire) && DONE[i].load(Ordering::Acquire) < want) { return true; }
+        // As in `first`: pages of a tmpfs are never written, a round without a page says so.
+        if want != g.round.load(Ordering::Relaxed) && WROTE.load(Ordering::Acquire) == 0
+            && now.saturating_sub(g.start.load(Ordering::Relaxed)) > SETTLE_NS { return false; }
+        ask(now, want);
         true
     }
 }
@@ -344,6 +390,28 @@ pub fn on_fault_oom() -> bool {
 static CG_VICTIM: [AtomicU32; crate::cgroup::CG_MAX] = [const { AtomicU32::new(0) }; crate::cgroup::CG_MAX];
 static CG_VICTIM_NS: [AtomicU64; crate::cgroup::CG_MAX] = [const { AtomicU64::new(0) }; crate::cgroup::CG_MAX];
 
+/// The last look through the page cache that found nothing of the cgroup to take: when, and `memcg::written` then.
+static CG_DRY_NS: [AtomicU64; crate::cgroup::CG_MAX] = [const { AtomicU64::new(0) }; crate::cgroup::CG_MAX];
+static CG_DRY_AT: [AtomicUsize; crate::cgroup::CG_MAX] = [const { AtomicUsize::new(0) }; crate::cgroup::CG_MAX];
+
+/// Take clean cache pages of `cg` out. Its waiting tasks ask every millisecond: after a look in vain the next one comes when a page
+/// of it was written, or 50 ms later.
+fn memcg_reclaim(cg: crate::cgroup::CgId, now: u64) -> bool {
+    const AGAIN_NS: u64 = 50_000_000;
+    let i = cg as usize % crate::cgroup::CG_MAX;
+    let written = mm::memcg::written(cg);
+    if written == CG_DRY_AT[i].load(Ordering::Relaxed) && now.saturating_sub(CG_DRY_NS[i].load(Ordering::Relaxed)) < AGAIN_NS { return false; }
+    let over = mm::memcg::used(cg).saturating_sub(mm::memcg::max(cg));
+    if mm::pagecache::reclaim_cgroup(cg, over.clamp(32, 4096), usize::MAX) != 0 {
+        CG_DRY_NS[i].store(0, Ordering::Relaxed);
+        mm::memcg::cache_gives(cg);
+        return true;
+    }
+    CG_DRY_AT[i].store(written, Ordering::Relaxed);
+    CG_DRY_NS[i].store(now, Ordering::Relaxed);
+    false
+}
+
 /// The limit of cgroup `cg` refused the running task a page: end a process of that cgroup, or wait for the one chosen before.
 /// Returns true when the access should be retried, false when nothing in it can be killed.
 pub fn on_memcg_oom(cg: crate::cgroup::CgId) -> bool {
@@ -352,7 +420,16 @@ pub fn on_memcg_oom(cg: crate::cgroup::CgId) -> bool {
     r
 }
 
-/// One step towards `cg` being below its limit: true when it is, or when a victim is on its way out or was just chosen.
+/// Did the limit of a cgroup refuse the running task its last page? Then one step towards room in it (what [`memcg_step`] says),
+/// for a system call that waits and tries again.
+pub fn refused_by_limit() -> Option<bool> {
+    if !mm::memcg::on() { return None; }
+    let cg = crate::with_current_slot(|s| s.mem_refused.swap(0, Ordering::Relaxed)).unwrap_or(0);
+    (cg != 0).then(|| memcg_step(cg as crate::cgroup::CgId))
+}
+
+/// One step towards `cg` being below its limit: true when it is, or when its page cache gave pages back, is being written back,
+/// or when a victim is on its way out or was just chosen.
 pub fn memcg_step(cg: crate::cgroup::CgId) -> bool {
     let i = cg as usize % crate::cgroup::CG_MAX;
     // A task on its way out may pass the limit (`memcg::Hooks::dying`), so a victim that waits here itself does not wait long.
@@ -367,6 +444,13 @@ pub fn memcg_step(cg: crate::cgroup::CgId) -> bool {
     // First, as in `step`: a group kill between the two would leave the flag set for good.
     crate::ksync::must_finish_begin();
     if PICKING.swap(true, Ordering::Acquire) { crate::ksync::must_finish_end(); return true; }
+    // Nobody has to end for what can be read again, nor for what can be written back first.
+    let cached = mm::memcg::stat(cg)[mm::memcg::FILE] != 0;
+    if cached && (memcg_reclaim(cg, now) || wb::group(cg, now)) {
+        PICKING.store(false, Ordering::Release);
+        crate::ksync::must_finish_end();
+        return true;
+    }
     mm::memcg::count(cg, mm::memcg::EV_OOM);
     let r = match pick_in(Some(cg)) {
         Some(v) => {

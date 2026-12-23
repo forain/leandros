@@ -174,6 +174,8 @@ fn nic(w: &mut Out) {
     let _ = writeln!(w, "tcp_rxwin: autotuned {} grows {} max_window {}",
                      a[2].load(Ordering::Relaxed), a[0].load(Ordering::Relaxed),
                      a[1].load(Ordering::Relaxed));
+    let (held, max) = crate::sockmem();
+    let _ = writeln!(w, "sockmem: bytes {} max {}", held, max);
     let n = &smoltcp::iface::NEIGHBOR_STATS;
     let _ = writeln!(w, "neighbor: unresolved {} stale_sends {} refresh_requests {} refreshed_by_traffic {}",
                      n[0].load(Ordering::Relaxed), n[1].load(Ordering::Relaxed),

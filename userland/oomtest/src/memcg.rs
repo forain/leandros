@@ -1,6 +1,6 @@
 //! `oomtest memcg` (runtests suite `memcg`, booted with memcg=1): memory.max of a cgroup v2 hierarchy. Every expected value is
 //! Linux behaviour: memory.current follows what the processes touch, the limit ends a process of the cgroup and nobody else,
-//! the limit of a parent counts for its children, a moved process leaves its charge behind, memory.oom.group ends all.
+//! page cache makes room before anybody is ended, the limit of a parent counts for its children, a moved process leaves its charge behind, memory.oom.group ends all.
 
 use crate::{errno, fork, kmem, mmap, munmap, reap, signaled, _exit};
 use std::fs;
@@ -15,8 +15,14 @@ fn event(cg: &str, name: &str) -> i64 {
         .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok()).unwrap_or(-1)
 }
 
-fn touch(mib: usize) -> *mut u8 {
-    let p = unsafe { mmap(std::ptr::null_mut(), mib * MIB, 3, 0x22, -1, 0) };
+fn stat(cg: &str, name: &str) -> i64 {
+    fs::read_to_string(format!("{cg}/memory.stat")).unwrap_or_default().lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok()).unwrap_or(-1)
+}
+
+fn touch(mib: usize) -> *mut u8 { touch_as(mib, 0x22) }
+fn touch_as(mib: usize, flags: i32) -> *mut u8 {
+    let p = unsafe { mmap(std::ptr::null_mut(), mib * MIB, 3, flags, -1, 0) };
     if p as isize == -1 { unsafe { _exit(20) } }
     for o in (0..mib * MIB).step_by(4096) { unsafe { p.add(o).write_volatile(1); } }
     p
@@ -34,6 +40,10 @@ impl Cg {
     }
     fn f(&self, n: &str) -> String { format!("{}/{n}", self.0) }
     fn current(&self) -> i64 { num(&self.f("memory.current")) }
+    /// `name` of memory.stat in bytes, -1 without it.
+    fn stat(&self, name: &str) -> i64 { stat(&self.0, name) }
+    /// memory.current without the page cache: what a program read from disk (its own code too) stays charged after its end.
+    fn held(&self) -> i64 { self.current() - (self.stat("file") - self.stat("shmem")) }
     /// Run `f` in a child that is a member of this cgroup; its exit code is what `f` returns.
     fn child(&self, f: impl FnOnce() -> i32) -> i32 {
         let pid = unsafe { fork() };
@@ -44,10 +54,10 @@ impl Cg {
         }
         pid
     }
-    /// memory.current once it is at most `most` bytes, or after two seconds.
+    /// [`held`](Self::held) once it is at most `most` bytes, or after two seconds.
     fn settled(&self, most: i64) -> i64 {
-        for _ in 0..200 { if self.current() <= most { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
-        self.current()
+        for _ in 0..200 { if self.held() <= most { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        self.held()
     }
 }
 impl Drop for Cg {
@@ -142,6 +152,71 @@ fn group() -> Result<(), String> {
     want(signaled(st) == Some(9), || format!("the other process of the group: status {st:#x}"))
 }
 
+/// Shared anonymous memory counts, as `shmem`, and meets the limit.
+fn shared_counts() -> Result<(), String> {
+    let g = Cg::new(ROOT, "oomt8")?;
+    let d = g.0.clone();
+    let st = reap(g.child(|| {
+        touch_as(8, 0x21);
+        if stat(&d, "shmem") < 8 * M { return 1; }
+        if stat(&d, "file") < stat(&d, "shmem") { return 2; }
+        0
+    }));
+    want(st == 0, || format!("status {st:#x} (1: 8 MiB of shared memory are not in memory.stat, 2: `file` without the shared memory)"))?;
+    let left = g.settled(0);
+    want(left == 0, || format!("{left} bytes charged after exit"))?;
+    put(&g.f("memory.max"), "32M")?;
+    let st = reap(g.child(|| { touch_as(64, 0x21); 0 }));
+    want(signaled(st) == Some(9), || format!("64 MiB shared under a limit of 32 MiB: status {st:#x}, wanted SIGKILL"))
+}
+
+/// The page cache counts, and makes room when the limit is reached: nobody is ended for it.
+fn cache_makes_room() -> Result<(), String> {
+    const FILE: &str = "/root/oommemcg.bin";
+    let g = Cg::new(ROOT, "oomt9")?;
+    put(&g.f("memory.max"), "32M")?;
+    let d = g.0.clone();
+    let st = reap(g.child(|| {
+        use std::io::{Read, Write};
+        let mut buf = vec![7u8; MIB];
+        let Ok(mut f) = fs::File::create(FILE) else { return 1 };
+        for _ in 0..64 { if f.write_all(&buf).is_err() { return 2; } }
+        if f.sync_all().is_err() { return 3; }
+        drop(f);
+        let Ok(mut f) = fs::File::open(FILE) else { return 4 };
+        for _ in 0..64 { if f.read_exact(&mut buf).is_err() || buf.iter().any(|&b| b != 7) { return 5; } }
+        if stat(&d, "file") < M { return 6; }
+        touch(24);
+        0
+    }));
+    let _ = fs::remove_file(FILE);
+    want(st == 0, || format!("a file of 64 MiB and then 24 MiB of memory under a limit of 32 MiB: status {st:#x} (6: no page cache in memory.stat)"))?;
+    let (peak, killed) = (num(&g.f("memory.peak")), event(&g.0, "oom_kill"));
+    want(peak <= 34 * M && killed == 0, || format!("memory.peak {peak}, oom_kill {killed}"))
+}
+
+/// A program that writes files much larger than its limit for longer than any wait of the policy goes at the speed of the disk; it is
+/// not ended.
+fn writer_waits() -> Result<(), String> {
+    const FILE: &str = "/root/oommemcgw.bin";
+    let g = Cg::new(ROOT, "oomt10")?;
+    put(&g.f("memory.max"), "16M")?;
+    let st = reap(g.child(|| {
+        use std::io::{Seek, Write};
+        let buf = vec![9u8; MIB];
+        let Ok(mut f) = fs::File::create(FILE) else { return 1 };
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < 6 {
+            if f.rewind().is_err() { return 2; }
+            for _ in 0..48 { if f.write_all(&buf).is_err() { return 3; } }
+        }
+        0
+    }));
+    let _ = fs::remove_file(FILE);
+    let killed = event(&g.0, "oom_kill");
+    want(st == 0 && killed == 0, || format!("6 s of writes under a limit of 16 MiB: status {st:#x} (3: a write failed), oom_kill {killed}"))
+}
+
 /// A process of the cgroup `dir` touches `mib` MiB of private memory and ends; one it forked shares the pages, but has left for
 /// the root cgroup. That one ends when the returned pipe is closed.
 fn shared_outside(dir: &str, mib: usize) -> Result<[i32; 2], String> {
@@ -233,7 +308,7 @@ pub fn run() -> u32 {
     }
     let mut bad = 0;
     for (name, f) in [("memcg_counts", counts as fn() -> Result<(), String>), ("memcg_limit_kills", limit_kills), ("memcg_parent_limit", parent_limit),
-                      ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
+                      ("memcg_shared", shared_counts), ("memcg_cache", cache_makes_room), ("memcg_writer", writer_waits), ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
         bad += match f() { Ok(()) => crate::pass(name, String::new()), Err(e) => crate::fail(name, e) };
     }
     bad

@@ -275,7 +275,14 @@ pub fn read(pid: u32, cg: CgId, f: F) -> Text {
             usize::MAX => s.push_str("max\n"),
             p => { push_u(&mut s, p as u64 * PAGE); s.push('\n'); }
         },
-        F::MemStat => { s.push_str("anon "); push_u(&mut s, memcg::used(cg) as u64 * PAGE); s.push_str("\nfile 0\n"); }
+        F::MemStat => {
+            let k = memcg::stat(cg).map(|p| p as u64 * PAGE);
+            // As in Linux `file` includes the shared memory.
+            for (name, v) in [("anon ", k[memcg::ANON]), ("\nfile ", k[memcg::FILE] + k[memcg::SHMEM]), ("\nshmem ", k[memcg::SHMEM])] {
+                s.push_str(name); push_u(&mut s, v);
+            }
+            s.push('\n');
+        }
         F::MemEvents => { for (name, v) in [("low ", 0), ("\nhigh ", 0), ("\nmax ", memcg::event(cg, memcg::EV_MAX)),
                                           ("\noom ", memcg::event(cg, memcg::EV_OOM)), ("\noom_kill ", memcg::event(cg, memcg::EV_OOM_KILL))] {
             s.push_str(name); push_u(&mut s, v as u64);
@@ -327,7 +334,7 @@ fn parse_bytes(d: &[u8]) -> Result<u64, isize> {
 }
 
 /// `memory.max`: the new limit counts at once. A cgroup above it loses processes until it fits, or none is left to end
-/// (Linux does the same after trying reclaim; nothing that is charged here can be reclaimed).
+/// (as on Linux; `memcg_step` takes its page cache first).
 /// Called without `CHANGE`, which other cgroups need meanwhile, but with a hold on this one.
 fn wait_mem_max(cg: CgId, pages: usize) -> isize {
     for _ in 0..1000 {

@@ -2,8 +2,10 @@
 //! page was allocated for, and how much each holds. Off unless booted with `memcg=1`.
 //!
 //! Charged are the pages that page faults and populated mappings give a process (anonymous memory and copies of private
-//! pages), once, to the cgroup of the task that allocated them, until they are freed; moving the process moves no charge, as
-//! in Linux. Not charged: page cache, tmpfs and shared memory, sockets, page tables, kernel stacks.
+//! pages), shared memory (tmpfs, memfd, shared anonymous and System V) and the page cache, once, to the cgroup of the task that
+//! allocated them, until they are freed; moving the process moves no charge, as in Linux. What kind of page it is goes to
+//! `memory.stat`. At the limit clean cache pages of the cgroup go first, then changed ones are written back, then the OOM killer
+//! runs. Not charged: socket buffers (`net.maxmem_mb` limits those of the whole machine), kernel stacks and other kernel memory.
 //!
 //! Everything here is atomic: charges are made with an address space locked, releases come from any context.
 
@@ -13,17 +15,34 @@ use crate::buddy::{self, PAGE_SIZE};
 /// Number of cgroups (`sched::cgroup::CG_MAX`). Node 0, the root, is neither charged nor limited.
 pub const NODES: usize = 1024;
 
-/// One `u16` per frame: the cgroup it is charged to, 0 for none. The base is 0 while accounting is off.
+/// What a charged page is used for, in the upper bits of its tag.
+pub const ANON: usize = 0;
+pub const FILE: usize = 1;
+pub const SHMEM: usize = 2;
+pub const KINDS: usize = 3;
+const KIND_SHIFT: u32 = 10;
+const _: () = assert!(NODES == 1 << KIND_SHIFT);
+fn cg_of(tag: u16) -> usize { tag as usize % NODES }
+fn kind_of(tag: u16) -> usize { (tag as usize >> KIND_SHIFT).min(KINDS - 1) }
+
+/// One `u16` per frame: the cgroup it is charged to and the kind, 0 for none. The base is 0 while accounting is off.
 static TAGS: AtomicUsize = AtomicUsize::new(0);
 static FRAMES: AtomicUsize = AtomicUsize::new(0);
 
 /// Pages charged to the node and its descendants, the most there ever were, and the limit.
 static USED: [AtomicUsize; NODES] = [const { AtomicUsize::new(0) }; NODES];
+/// Pages of each kind charged to the node itself, without its descendants.
+static LOCAL: [[AtomicUsize; KINDS]; NODES] = [const { [const { AtomicUsize::new(0) }; KINDS] }; NODES];
 static PEAK: [AtomicUsize; NODES] = [const { AtomicUsize::new(0) }; NODES];
 static MAX: [AtomicUsize; NODES] = [const { AtomicUsize::new(usize::MAX) }; NODES];
 static PARENT: [AtomicU16; NODES] = [const { AtomicU16::new(0) }; NODES];
 /// `memory.events`: `max` (a charge met the limit), `oom`, `oom_kill`.
 static EV: [[AtomicU32; 3]; NODES] = [const { [const { AtomicU32::new(0) }; 3] }; NODES];
+/// Changed page-cache pages of the node and its descendants that were written back; node 0 counts those of the whole machine.
+static WRITTEN: [AtomicUsize; NODES] = [const { AtomicUsize::new(0) }; NODES];
+/// Pages that may still go into the cache of the node before [`make_cache_room`] looks through it again.
+static DRY: [AtomicUsize; NODES] = [const { AtomicUsize::new(0) }; NODES];
+const DRY_SKIP: usize = 1024;
 pub const EV_MAX: usize = 0;
 pub const EV_OOM: usize = 1;
 pub const EV_OOM_KILL: usize = 2;
@@ -65,7 +84,8 @@ fn tag(frame: usize) -> Option<&'static AtomicU16> {
 
 fn parent(n: usize) -> usize { PARENT[n].load(Acquire) as usize % NODES }
 
-fn sub(n: usize, pages: usize) { let _ = USED[n].fetch_update(AcqRel, Relaxed, |v| Some(v.saturating_sub(pages))); }
+fn less(c: &AtomicUsize, pages: usize) { let _ = c.fetch_update(AcqRel, Relaxed, |v| Some(v.saturating_sub(pages))); }
+fn sub(n: usize, pages: usize) { less(&USED[n], pages); }
 
 /// Charge `pages` to `cg` and its ancestors. `Err(node)`: the limit of `node` does not allow it and nothing is charged.
 fn charge(cg: usize, pages: usize, force: bool) -> Result<(), usize> {
@@ -94,29 +114,127 @@ fn uncharge(cg: usize, pages: usize) {
 /// Take a block of `2^order` user pages with `get`, charged to the running task's cgroup. None: `get` had none, or the limit
 /// refuses it. A block larger than a page is an attempt the caller falls back from: its refusal is no event.
 #[inline]
-pub fn alloc(order: usize, get: impl FnOnce() -> Option<usize>) -> Option<usize> {
+pub fn alloc(order: usize, get: impl FnOnce() -> Option<usize>) -> Option<usize> { alloc_kind(ANON, order, get) }
+
+/// [`alloc`] for a page of another kind.
+#[inline]
+pub fn alloc_kind(kind: usize, order: usize, get: impl FnOnce() -> Option<usize>) -> Option<usize> {
     if !on() { return get(); }
-    alloc_charged(order, get)
+    alloc_charged(kind, order, get)
+}
+
+fn hooks() -> Option<&'static Hooks> {
+    let h = HOOKS.load(Acquire);
+    // SAFETY: set once, to a static.
+    if h.is_null() { None } else { Some(unsafe { &*h }) }
+}
+
+/// Charge one page the limit of `full` just refused. False: it stays refused, and the task remembers by whom.
+fn last_page(h: &Hooks, cg: usize, full: usize) -> bool {
+    EV[full][EV_MAX].fetch_add(1, Relaxed);
+    if !(h.dying)() { (h.refused)(full as u16); return false; }
+    let _ = charge(cg, 1, true);
+    true
+}
+
+/// `pages` pages at `phys`, charged before, are `cg`'s.
+fn set_tags(phys: usize, pages: usize, cg: usize, kind: usize) {
+    LOCAL[cg][kind].fetch_add(pages, AcqRel);
+    let v = cg as u16 | (kind as u16) << KIND_SHIFT;
+    for i in 0..pages { if let Some(t) = tag(phys / PAGE_SIZE + i) { t.store(v, Release); } }
 }
 
 #[inline(never)]
-fn alloc_charged(order: usize, get: impl FnOnce() -> Option<usize>) -> Option<usize> {
-    let h = HOOKS.load(Acquire);
-    if h.is_null() { return get(); }
-    // SAFETY: set once, to a static.
-    let h = unsafe { &*h };
+fn alloc_charged(kind: usize, order: usize, get: impl FnOnce() -> Option<usize>) -> Option<usize> {
+    let Some(h) = hooks() else { return get() };
     let cg = (h.current)() as usize % NODES;
     if cg == 0 { return get(); }
     let n = 1usize << order;
     if let Err(full) = charge(cg, n, false) {
-        if order != 0 { return None; }
-        EV[full][EV_MAX].fetch_add(1, Relaxed);
-        if !(h.dying)() { (h.refused)(full as u16); return None; }
-        let _ = charge(cg, n, true);
+        if order != 0 || !last_page(h, cg, full) { return None; }
     }
     let Some(p) = get() else { uncharge(cg, n); return None };
-    for i in 0..n { if let Some(t) = tag(p / PAGE_SIZE + i) { t.store(cg as u16, Release); } }
+    set_tags(p, n, cg, kind);
     Some(p)
+}
+
+/// Take a run of up to `want` page-cache pages with `get` (asked for a number of pages, it answers the address and how many it
+/// got), charged to the running task's cgroup: as many as its limit has room for. (0, 0): none.
+pub fn alloc_run(want: usize, get: impl FnOnce(usize) -> (usize, usize)) -> (usize, usize) {
+    if !on() || want == 0 { return get(want); }
+    let Some(h) = hooks() else { return get(want) };
+    let cg = (h.current)() as usize % NODES;
+    if cg == 0 { return get(want); }
+    let mut n = want;
+    while let Err(full) = charge(cg, n, false) {
+        if n == 1 { if last_page(h, cg, full) { break; } return (0, 0); }
+        n /= 2;
+    }
+    let (p, got) = get(n);
+    let got = got.min(n);
+    if got < n { uncharge(cg, n - got); }
+    if got != 0 { set_tags(p, got, cg, FILE); }
+    (p, got)
+}
+
+/// Before the running task puts `n` more pages into the page cache: if they would pass a limit, take clean pages of that cgroup
+/// out. Normal context only, like `pagecache::make_room`. Looks at a bounded part of the cache, and after a look that found too
+/// little not again for the next [`DRY_SKIP`] pages: the limit still refuses what has no room, and who waits then looks everywhere.
+pub fn make_cache_room(n: usize) {
+    if !on() { return; }
+    let Some(h) = hooks() else { return };
+    let mut a = (h.current)() as usize % NODES;
+    while a != 0 {
+        let (used, max) = (USED[a].load(Acquire), MAX[a].load(Acquire));
+        if used.saturating_add(n) > max {
+            if DRY[a].load(Relaxed) != 0 { less(&DRY[a], n); }
+            else {
+                let need = (used + n - max).min(1024);
+                if stat(a as u16)[FILE] == 0 || crate::pagecache::reclaim_cgroup(a as u16, need + 32, 1 << 14) < need { DRY[a].store(DRY_SKIP, Relaxed); }
+            }
+        }
+        a = parent(a);
+    }
+}
+
+/// The cache of `cg` gave pages back: [`make_cache_room`] looks through it again.
+pub fn cache_gives(cg: u16) { DRY[cg as usize % NODES].store(0, Relaxed); }
+
+/// The changed cache page at `phys` was written back.
+pub fn page_written(phys: usize) {
+    if !on() { return; }
+    WRITTEN[0].fetch_add(1, Relaxed);
+    let mut a = tag(phys / PAGE_SIZE).map_or(0, |t| cg_of(t.load(Relaxed)));
+    while a != 0 { WRITTEN[a].fetch_add(1, Relaxed); a = parent(a); }
+}
+pub fn written(cg: u16) -> usize { WRITTEN[cg as usize % NODES].load(Relaxed) }
+
+/// Is `a` the node `top` or below it?
+fn below(mut a: usize, top: usize) -> bool {
+    // The tree is not deeper than this (`sched::cgroup`).
+    for _ in 0..64 {
+        if a == top { return true; }
+        if a == 0 { return false; }
+        a = parent(a);
+    }
+    false
+}
+
+/// Is the page at `phys` charged to `cg` or a cgroup below it?
+pub fn charged_below(phys: usize, cg: u16) -> bool {
+    let c = tag(phys / PAGE_SIZE).map_or(0, |t| cg_of(t.load(Relaxed)));
+    c != 0 && below(c, cg as usize % NODES)
+}
+
+/// Pages of each kind charged to `cg` and its descendants.
+pub fn stat(cg: u16) -> [usize; KINDS] {
+    let mut sum = [0; KINDS];
+    if cg == 0 { return sum; }
+    for (n, l) in LOCAL.iter().enumerate().skip(1) {
+        let v: [usize; KINDS] = core::array::from_fn(|k| l[k].load(Relaxed));
+        if v.iter().any(|&p| p != 0) && below(n, cg as usize % NODES) { for (s, p) in sum.iter_mut().zip(v) { *s += p; } }
+    }
+    sum
 }
 
 /// The block at `addr` goes back to the page allocator: whoever was charged for its pages is no longer.
@@ -125,22 +243,29 @@ pub(crate) fn release(addr: usize, order: usize) { if on() { release_tags(addr /
 
 #[inline(never)]
 fn release_tags(first: usize, n: usize) {
-    let (mut cg, mut run) = (0usize, 0usize);
+    let give_back = |v: u16, run: usize| if run != 0 {
+        less(&LOCAL[cg_of(v)][kind_of(v)], run);
+        uncharge(cg_of(v), run);
+    };
+    let (mut of, mut run) = (0u16, 0usize);
     for f in first..first + n {
         let Some(t) = tag(f) else { break };
-        let v = if t.load(Relaxed) == 0 { 0 } else { t.swap(0, AcqRel) as usize % NODES };
-        if v != cg && run != 0 { uncharge(cg, run); run = 0; }
-        cg = v;
+        let v = if t.load(Relaxed) == 0 { 0 } else { t.swap(0, AcqRel) };
+        if v != of { give_back(of, run); run = 0; }
+        of = v;
         if v != 0 { run += 1; }
     }
-    if run != 0 { uncharge(cg, run); }
+    give_back(of, run);
 }
 
 /// A cgroup is created below `parent`.
 pub fn node_new(cg: u16, parent: u16) {
     let c = cg as usize % NODES;
     USED[c].store(0, Release);
+    for l in &LOCAL[c] { l.store(0, Release); }
     PEAK[c].store(0, Release);
+    WRITTEN[c].store(0, Release);
+    DRY[c].store(0, Release);
     MAX[c].store(usize::MAX, Release);
     for e in &EV[c] { e.store(0, Release); }
     PARENT[c].store(parent, Release);
@@ -156,8 +281,13 @@ pub fn node_gone(cg: u16) {
         // 8 million frames in a machine with 32 GiB.
         if f % 32768 == 32767 { crate::vmm::teardown_resched(); }
         let Some(t) = tag(f) else { break };
-        // The ancestors have the page in their sums already.
-        if t.load(Relaxed) == cg && t.compare_exchange(cg, p, AcqRel, Relaxed).is_ok() { sub(c, 1); }
+        let v = t.load(Relaxed);
+        if cg_of(v) != c { continue; }
+        // The root keeps no account. The other ancestors have the page in their sums already.
+        let new = if p == 0 { 0 } else { p | v & !(NODES as u16 - 1) };
+        if new != 0 { LOCAL[cg_of(new)][kind_of(v)].fetch_add(1, AcqRel); }
+        if t.compare_exchange(v, new, AcqRel, Relaxed).is_ok() { less(&LOCAL[c][kind_of(v)], 1); sub(c, 1); }
+        else if new != 0 { less(&LOCAL[cg_of(new)][kind_of(v)], 1); }
     }
 }
 
@@ -168,9 +298,7 @@ pub fn node_idle(cg: u16) -> bool { !on() || USED[cg as usize % NODES].load(Acqu
 /// The failure of a refused page was passed on as an error: no page fault will ask which limit it was.
 pub fn forget_refusal() {
     if !on() { return; }
-    let h = HOOKS.load(Acquire);
-    // SAFETY: set once, to a static.
-    if !h.is_null() { unsafe { ((*h).refused)(0) } }
+    if let Some(h) = hooks() { (h.refused)(0) }
 }
 
 pub fn used(cg: u16) -> usize { USED[cg as usize % NODES].load(Acquire) }

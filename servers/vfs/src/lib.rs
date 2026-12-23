@@ -526,13 +526,14 @@ pub fn tmpfs_used_pages() -> usize {
 /// budget, ENOMEM when the buddy allocator itself is empty.
 fn tmp_page_alloc(check_budget: bool) -> Result<usize, i64> {
     use core::sync::atomic::Ordering;
-    if check_budget && TMP_PAGES_USED.load(Ordering::Relaxed) >= tmpfs_budget_pages() {
+    if check_budget && (TMP_PAGES_USED.load(Ordering::Relaxed) >= tmpfs_budget_pages() || mm::shmem::over_limit(1)) {
         return Err(-28); // ENOSPC
     }
     // Userspace-driven pages stop at the reserve (ENOMEM); kernel snapshots may dip into it.
-    let phys = if check_budget { mm::buddy::alloc_user(0) } else { mm::buddy::alloc(0) }.ok_or(-12i64)?; // ENOMEM
+    let phys = if check_budget { mm::memcg::alloc_kind(mm::memcg::SHMEM, 0, || mm::buddy::alloc_user(0)) } else { mm::buddy::alloc(0) }.ok_or(-12i64)?; // ENOMEM
     unsafe { (mm::phys_to_virt(phys) as *mut u8).write_bytes(0, 4096); }
     TMP_PAGES_USED.fetch_add(1, Ordering::Relaxed);
+    mm::shmem::OTHER.fetch_add(1, Ordering::Relaxed);
     Ok(phys)
 }
 
@@ -542,6 +543,7 @@ fn tmp_page_put(phys: usize) {
     if phys == 0 { return; }
     mm::pageref::unref_or_free(phys, 0);
     TMP_PAGES_USED.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    mm::shmem::OTHER.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// What a hole reads as.

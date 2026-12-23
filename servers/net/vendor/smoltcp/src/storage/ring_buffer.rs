@@ -39,9 +39,34 @@ impl<T> RingSpan<T> {
     }
 }
 
+/// LEANDROS: bytes counted as socket buffer memory for as long as the value lives. Every ring has one for its storage, so a
+/// socket's memory is given back wherever the socket is dropped.
+#[derive(Debug)]
+pub struct Held(usize);
+
+static HELD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+impl Held {
+    pub const NONE: Held = Held(0);
+    pub fn new(bytes: usize) -> Held {
+        HELD.fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
+        Held(bytes)
+    }
+    /// All bytes counted now.
+    pub fn total() -> usize { HELD.load(core::sync::atomic::Ordering::Relaxed) }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.0 != 0 { HELD.fetch_sub(self.0, core::sync::atomic::Ordering::Relaxed); }
+    }
+}
+
 #[derive(Debug)]
 pub struct RingBuffer<'a, T: 'a> {
     storage: ManagedSlice<'a, T>,
+    /// LEANDROS: see [`Held`].
+    _held: Held,
     read_at: usize,
     length: usize,
     /// LEANDROS: `retained` already-dequeued elements directly behind
@@ -60,8 +85,11 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     where
         S: Into<ManagedSlice<'a, T>>,
     {
+        let storage = storage.into();
+        let _held = Held::new(core::mem::size_of::<T>() * storage.len());
         RingBuffer {
-            storage: storage.into(),
+            storage,
+            _held,
             read_at: 0,
             length: 0,
             #[cfg(feature = "tcp-loan")]

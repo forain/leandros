@@ -40,6 +40,18 @@ use crate::pagevec::PageVec;
 static LIVE_OBJS: AtomicUsize = AtomicUsize::new(0);
 static LIVE_PAGES: AtomicUsize = AtomicUsize::new(0);
 
+/// `mm.shmmax_mb=`: the most shared memory (these objects and [`OTHER`]) there may be, in pages. 0: no limit of its own.
+static LIMIT: AtomicUsize = AtomicUsize::new(0);
+/// Pages of memfds and of the built-in tmpfs, counted here by their owner. Mounted tmpfs has a limit of its own (`size=`).
+pub static OTHER: AtomicUsize = AtomicUsize::new(0);
+pub fn set_limit(pages: usize) { LIMIT.store(pages, Ordering::Relaxed); }
+/// Would `n` more pages of shared memory pass the limit? Several CPUs may pass it by a page each.
+#[inline]
+pub fn over_limit(n: usize) -> bool {
+    let max = LIMIT.load(Ordering::Relaxed);
+    max != 0 && LIVE_PAGES.load(Ordering::Relaxed) + OTHER.load(Ordering::Relaxed) + n > max
+}
+
 /// Live shared anonymous objects.
 pub fn objects() -> usize { LIVE_OBJS.load(Ordering::Relaxed) }
 /// Frames held by live shared anonymous objects.
@@ -126,7 +138,8 @@ impl ShmObj {
         let phys = match pages.get(pgoff).copied().unwrap_or(0) {
             0 => {
                 if !pages.try_prepare(pgoff, pgoff + 1) { return None; }
-                let f = crate::buddy::alloc_user(0)?;
+                if over_limit(1) { return None; }
+                let f = crate::memcg::alloc_kind(crate::memcg::SHMEM, 0, || crate::buddy::alloc_user(0))?;
                 unsafe { (crate::phys_to_virt(f) as *mut u8).write_bytes(0, PAGE_SIZE); }
                 pages[pgoff] = f;
                 self.held.fetch_add(1, Ordering::Relaxed);

@@ -2382,6 +2382,8 @@ impl AddressSpace {
             if !obj.covers(region.shm_pgoff + page_idx) { return FaultPlan::Done(Fault::Bus); }
             let phys = match obj.get_or_alloc(region.shm_pgoff + page_idx) {
                 Some(p) => p,
+                // At the limit for all shared memory: SIGBUS, as on a full tmpfs. Nobody is ended for it.
+                None if crate::shmem::over_limit(1) => return FaultPlan::Done(Fault::Bus),
                 None    => return FaultPlan::Done(Fault::Oom),
             };
             if !region.lazy_pages.try_prepare(page_idx, page_idx + 1) {

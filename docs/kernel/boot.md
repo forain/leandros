@@ -188,6 +188,8 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, forward, `0`, `0` | fault-around window in pages, window alignment, adaptive growth, neighbours mapped as one run | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `mm.tmplazy=1` | off | private maps of tmpfs files are copy-on-write aliases faulted in on demand (SIGBUS past EOF) instead of a copy made at mmap time | [memory](memory.md#shared-tmpfs-and-memfd-mappings-vmos) |
 | `memcg=` | `0` | `1` counts the memory of each cgroup and enforces `memory.max` | [memory](memory.md) |
+| `mm.shmmax_mb=` | `0` (no limit) | the most shared anonymous memory, System V segments, memfds and built-in tmpfs together, in MiB; over it an access gets SIGBUS and a write `ENOSPC` | [memory](memory.md) |
+| `net.maxmem_mb=` | `0` (no limit) | the most memory the buffers of all sockets take, in MiB; at the limit new sockets get smaller buffers, then `ENOMEM` | [networking](../servers/networking.md) |
 | `kstack.trace=` | `0` | `1` records the deepest kernel stacks per syscall in `/proc/kstackstat` | [invariants](invariants.md) |
 | `pci.scan=` | (auto) | `flat` probes all 256 PCI buses also in a virtual machine with one root bus | [drivers](../hardware/drivers.md) |
 | `usb-storage.fua=` | `1` | `0` never sends SCSI FUA writes | [drivers](../hardware/drivers.md) |

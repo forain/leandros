@@ -1084,7 +1084,7 @@ pub fn writeback_done(d: &DirtyPage, ok: bool) {
             }
         }
     }
-    if ok { bump(&COUNTERS.written_back, 1); }
+    if ok { bump(&COUNTERS.written_back, 1); crate::memcg::page_written(d.phys); }
     crate::pageref::unref_or_free(d.phys, 0);
 }
 
@@ -1278,6 +1278,7 @@ const DRY_SKIP: usize = 1024;
 /// served uncached instead (`over_cap_ok`: a mapping's fault, which must be
 /// cached to share its frames, may exceed the cap and the hard floor).
 pub fn make_room(n: usize, over_cap_ok: bool) -> bool {
+    crate::memcg::make_cache_room(n);
     // A scan that freed nothing (every page dirty or pinned, e.g. tmpfs) lets the next DRY_SKIP pages
     // through unscanned; the reserve gate in the allocator still applies. Fault/write callers only.
     if over_cap_ok && DRY.load(Ordering::Relaxed) > 0 {
@@ -1326,14 +1327,22 @@ pub fn maybe_reclaim() {
 pub fn reclaim_pages(want: usize) -> usize { reclaim_below(want, usize::MAX) }
 
 /// As [`reclaim_pages`], but only pages below the physical address `limit`.
-pub fn reclaim_below(want: usize, limit: usize) -> usize {
+pub fn reclaim_below(want: usize, limit: usize) -> usize { reclaim_where(want, usize::MAX, |phys| phys < limit) }
+
+/// As [`reclaim_pages`], but only pages charged to the cgroup `cg` or one below it, looking at `scan` pages at most.
+pub fn reclaim_cgroup(cg: u16, want: usize, scan: usize) -> usize {
+    reclaim_where(want, scan, |phys| crate::memcg::charged_below(phys, cg))
+}
+
+/// Clock eviction of pages at an address that `may` takes; `scan`: how many entries to look at.
+fn reclaim_where(want: usize, scan: usize, may: impl Fn(usize) -> bool) -> usize {
     // Fixed-size batches on the stack (3 KiB of a 128 KiB kernel stack): this runs exactly when memory is
     // short, so it must not allocate.
     const BATCH: usize = 128;
     let mut freed = 0usize;
     // Scan budget: every entry twice (a referenced page gets one pass to
     // lose its bit, the next to go).
-    let mut budget = 2 * (CACHED.load(Ordering::Relaxed) + FILLING.load(Ordering::Relaxed)) + BATCH;
+    let mut budget = (2 * (CACHED.load(Ordering::Relaxed) + FILLING.load(Ordering::Relaxed)) + BATCH).min(scan);
     let mut victims = FixedVec::<(u64, u64), BATCH>::new();
     let mut frames = FixedVec::<usize, BATCH>::new();
     while freed < want && budget > 0 {
@@ -1365,7 +1374,7 @@ pub fn reclaim_below(want: usize, limit: usize) -> usize {
                     scanned += 1;
                     if p.state != ST_UPTODATE { continue; }
                     if p.phys == 0 { victims.push((k, pg)); continue; }
-                    if p.phys >= limit || p.flags & F_DIRTY != 0 { continue; }
+                    if p.flags & F_DIRTY != 0 || !may(p.phys) { continue; }
                     if crate::pageref::get(p.phys) > 1 {
                         if p.flags & F_MAPPED == 0 {
                             p.flags |= F_MAPPED;
