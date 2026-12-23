@@ -8,6 +8,7 @@ extern "C" {
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn mount(src: *const std::ffi::c_char, dir: *const std::ffi::c_char, fs: *const std::ffi::c_char, fl: u64, data: *const u8) -> i32;
     fn umount2(dir: *const std::ffi::c_char, fl: i32) -> i32;
+    fn unshare(flags: i32) -> i32;
     fn getrlimit(what: i32, r: *mut [u64; 2]) -> i32;
     fn setrlimit(what: i32, r: *const [u64; 2]) -> i32;
 }
@@ -142,6 +143,48 @@ fn bar(o: &mut Out, what: String, fd: i32, fl: i32, then: i32) {
     o.say(given == 0 && moved < N / 2 && seen > N / 100, &what, "threads", format!("{N} mappings, mprotect refused {seen} times, granted {given} times, {moved} at another address"));
 }
 
+/// A file on a noexec mount cannot be mapped executable, however long its path is, without a name, and in a mount namespace.
+fn noexec(o: &mut Out, dir: &str) {
+    let refused = |nx: &str| -> Result<String, i32> {
+        let c = CString::new(nx).unwrap();
+        std::fs::create_dir_all(nx).map_err(|e| e.raw_os_error().unwrap_or(-1))?;
+        if unsafe { mount(c"none".as_ptr(), c.as_ptr(), c"tmpfs".as_ptr(), 8, std::ptr::null()) } != 0 { return Err(errno()); }
+        let p = format!("{nx}/a");
+        let f = file(&p, b'A');
+        let ex = || {
+            let m = unsafe { mmap(std::ptr::null_mut(), LEN, R | X, PRIVATE, f, 0) };
+            if m as isize == -1 { errno() } else { unsafe { munmap(m, LEN); } 0 }
+        };
+        let named = ex();
+        let _ = std::fs::remove_file(&p);
+        let s = format!("{named} {}", ex());
+        unsafe { close(f); umount2(c.as_ptr(), 0); }
+        Ok(s)
+    };
+    let top = format!("{dir}/fpos-nx");
+    let long = format!("{top}/{}/{}", "a".repeat(120), "b".repeat(120));
+    let want = format!("{EPERM} {EPERM}");
+    for (name, ns) in [("a short mount point", false), ("a long mount point", false), ("a short one in a mount namespace", true), ("a long one in a mount namespace", true)] {
+        let at = if name.contains("long") { &long } else { &top };
+        let mut fds = [0i32; 2];
+        unsafe { pipe(fds.as_mut_ptr()); }
+        // In a child: it leaves its mount namespace.
+        let k = unsafe { fork() };
+        if k == 0 {
+            const CLONE_NEWNS: i32 = 0x20000;
+            let s = if ns && (unsafe { unshare(CLONE_NEWNS) } != 0 || unsafe { mount(c"none".as_ptr(), c"/".as_ptr(), std::ptr::null(), 0x4_4000, std::ptr::null()) } != 0) { format!("no {}", errno()) }
+                    else { match refused(at) { Ok(s) => s, Err(e) => format!("no {e}") } };
+            unsafe { write(fds[1], s.as_ptr(), s.len()); _exit(0); }
+        }
+        let mut b = [0u8; 64];
+        let n = unsafe { close(fds[1]); let n = read(fds[0], b.as_mut_ptr(), 64); close(fds[0]); waitpid(k, std::ptr::null_mut(), 0); n.max(0) as usize };
+        let s = String::from_utf8_lossy(&b[..n]).into_owned();
+        if s == format!("no {EPERM}") { println!("{dir} mapswap noexec, {name}: INFO not root, not run"); continue; }
+        o.say(s == want, &format!("{dir} mapswap noexec, {name}"), "threads", format!("mmap with PROT_EXEC, and without a name: {s:?}, expected {want:?}"));
+    }
+    let _ = std::fs::remove_dir_all(&top);
+}
+
 pub fn swaps(o: &mut Out, dir: &str) {
     let (pa, pb) = (format!("{dir}/fpos-a"), format!("{dir}/fpos-b"));
     let (a, b) = (file(&pa, b'A'), file(&pb, b'B'));
@@ -178,6 +221,7 @@ pub fn swaps(o: &mut Out, dir: &str) {
         if e == EPERM { println!("{dir} mapswap noexec: INFO not root, not run"); } else { o.say(false, &w("noexec"), "threads", format!("mount: errno {e}")); }
     }
     let _ = std::fs::remove_dir(&nx);
+    noexec(o, dir);
     for f in [a, b, ro_a, ro_b, ma, mb, sa, sb] { unsafe { close(f); } }
     let _ = (std::fs::remove_file(&pa), std::fs::remove_file(&pb));
 }

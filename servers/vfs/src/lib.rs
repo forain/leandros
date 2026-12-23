@@ -4111,18 +4111,26 @@ fn tmpfs_st_flags(path: &[u8]) -> u64 { tmpfs_flags_of(path) as u64 }
 /// (EPERM) when it lives on a noexec tmpfs mount. Nameless/ephemeral inodes
 /// (memfd, dmabuf, unlinked) are not on a mount and are never refused.
 pub fn fd_on_noexec_mount(pid: u32, fd: usize, file: &FileRef) -> bool {
+    // Opened in a mount namespace: that mount's flag, as it is now.
+    if file.e.and_then(|e| ofd::mnt_rec(e.ofd)).map_or(false, |m| mnt_rec_flags(m) & mnt::MNT_NOEXEC != 0) { return true; }
     let Some(VnodeKind::TmpFile { idx, .. }) = file.kind() else {
-        // A FUSE mount mounted MS_NOEXEC: match the fd's path against the recorded mount points.
-        if NOEXEC_MOUNTS.lock().is_empty() { return false; }
-        let mut b = [0u8; 128];
-        return match block::fd_path_kernel(pid, fd, &mut b, Some(file)) {
-            Some(n) if b[0] == b'/' => { let n = b[..n].iter().position(|&c| c == 0).unwrap_or(n); path_on_noexec_mount(&b[..n]) }
-            _ => false,
+        // A mount of namespace 0 made MS_NOEXEC: match the file's path against the recorded mount points, of which the
+        // longest says how much of the path is needed.
+        let Some(longest) = NOEXEC_MOUNTS.lock().iter().map(|p| p.len()).max() else { return false };
+        let (mut small, mut big) = ([0u8; 128], Vec::new());
+        let b: &mut [u8] = if longest < small.len() { &mut small } else {
+            if big.try_reserve_exact(longest + 1).is_err() { return true; } // cannot tell: refused
+            big.resize(longest + 1, 0);
+            &mut big
         };
+        let n = reply_val(&handle_fd_path(pid, fd, b.as_mut_ptr() as usize, b.len(), Some(file))).clamp(0, b.len() as i64) as usize;
+        let n = b[..n].iter().position(|&c| c == 0).unwrap_or(n);
+        return b[..n].first() == Some(&b'/') && path_on_noexec_mount(&b[..n]);
     };
     let tmp = TMP_FILES.lock();
     let e = &tmp[idx];
-    if e.ephemeral() || e.unlinked() { return false; }
+    // A memfd is on no mount that anybody made; a file that lost its name is still on its own.
+    if (e.ephemeral() || e.unlinked()) && TMP_VMOS.lock()[idx].as_ref().map_or(false, |v| v.is_memfd) { return false; }
     tmpfs_st_flags(e.path()) & TMPFS_MS_NOEXEC as u64 != 0
 }
 
