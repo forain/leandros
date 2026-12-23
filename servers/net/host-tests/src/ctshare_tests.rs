@@ -1,6 +1,6 @@
 //! The shares of containers and outside hosts in the tables of translated flows.
 
-use crate::ctshare::{assured, room, Holder, Room, Row, CT_CAP};
+use crate::ctshare::{assured, room, Holder, Room, Row, Talk, CT_CAP};
 
 const CAP: usize = 64;
 /// Let `holder` begin a flow at `now`; what was given up for it, `Err` when refused.
@@ -109,9 +109,51 @@ fn who_holds_a_flow() {
     assert_eq!(Holder::out6(&v6(1, 1)), Holder::out6(&v6(1, 2)), "one IPv6 network");
     assert_ne!(Holder::out6(&v6(1, 1)), Holder::out6(&v6(2, 1)));
     assert!(CT_CAP <= u16::MAX as usize, "what `room` counts with");
-    // Answered, and for TCP between the handshake and the end.
-    for (tcp, replied, tst, want) in [(false, false, 0, false), (false, true, 0, true), (true, true, 0, false), (true, true, 1, false),
-                                      (true, true, 2, true), (true, true, 3, true), (true, true, 4, false), (true, false, 2, false)] {
-        assert_eq!(assured(tcp, replied, tst), want);
+}
+
+/// A TCP connection stays between the handshake and the end, whenever it was answered.
+#[test]
+fn which_connections_stay() {
+    for (replied, tst, want) in [(true, 0, false), (true, 1, false), (true, 2, true), (true, 3, true), (true, 4, false), (false, 2, false)] {
+        assert_eq!(assured(6, replied, tst, Talk::new(0)), want, "{replied} {tst}");
+    }
+}
+
+/// `packets`: (milliseconds after the first one, from the opener).
+fn talk(packets: &[(u64, bool)]) -> Talk {
+    let start = 77_000_000_000;
+    let mut t = Talk::new(start);
+    t.packet(start, true);
+    for &(ms, opener) in packets { t.packet(start + ms * 1_000_000, opener); }
+    t
+}
+
+/// A UDP flow stays once both sides still send after two seconds; an echo never does.
+#[test]
+fn which_other_flows_stay() {
+    for (packets, want) in [
+        (&[][..], false),
+        (&[(1, false)], false),
+        (&[(1, false), (1000, true), (1999, false)], false),
+        (&[(1, false), (2000, true)], false),
+        (&[(1, false), (5000, false)], false),
+        (&[(2000, false), (2001, true)], true),
+        (&[(1, false), (2500, true), (90_000, false)], true),
+    ] {
+        assert_eq!(assured(17, true, 0, talk(packets)), want, "{packets:?}");
+        for echo in [1, 58] { assert!(!assured(echo, true, 0, talk(packets))); }
+    }
+}
+
+/// Answered queries, each a flow of its own, take the place of each other and refuse nobody.
+#[test]
+fn answered_queries_do_not_fill_a_share() {
+    for (holder, share) in [(A, 32), (from(1), 8)] {
+        let mut t = Vec::new();
+        for now in 0..500 {
+            enter(&mut t, holder, now).unwrap();
+            t.last_mut().unwrap().assured = assured(17, true, 0, talk(&[(1, false)]));
+        }
+        assert_eq!(count(&t, holder), share);
     }
 }

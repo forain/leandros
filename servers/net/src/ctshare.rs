@@ -3,6 +3,9 @@
 //!
 //! No kernel dependency: the host suite runs this file too (`ctshare_tests.rs`).
 
+const TCP: u8 = 6;
+const UDP: u8 = 17;
+
 /// Entries of both tables together.
 pub(crate) const CT_CAP: usize = 1024;
 
@@ -26,9 +29,28 @@ impl Holder {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Row { pub holder: Holder, pub assured: bool, pub last: u64 }
 
-/// Whether an entry stays when room is needed: its other side has answered, and a TCP connection is
-/// neither still opening nor over (Linux's IPS_ASSURED). `tst`: `tcptrack::Track::st`.
-pub(crate) fn assured(tcp: bool, replied: bool, tst: u8) -> bool { replied && (!tcp || matches!(tst, 2 | 3)) }
+/// Which sides of a flow have sent something once it was no longer new: a query and its answer are
+/// over by then.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Talk { since: u64, late: u8 }
+
+impl Talk {
+    /// Linux's `stream_ts` of UDP.
+    const NEW_NS: u64 = 2_000_000_000;
+    pub(crate) const fn new(now: u64) -> Talk { Talk { since: now, late: 0 } }
+    /// A packet at `now`; `opener`: from the side that began.
+    pub(crate) fn packet(&mut self, now: u64, opener: bool) {
+        if now.saturating_sub(self.since) >= Self::NEW_NS { self.late |= if opener { 1 } else { 2 }; }
+    }
+    fn lasts(self) -> bool { self.late == 3 }
+}
+
+/// Whether an entry stays when room is needed (Linux's IPS_ASSURED): a TCP connection that was
+/// answered and is neither still opening nor over, a UDP flow in which both sides still send after two
+/// seconds, never an echo. `tst`: `tcptrack::Track::st`.
+pub(crate) fn assured(proto: u8, replied: bool, tst: u8, talk: Talk) -> bool {
+    match proto { TCP => replied && matches!(tst, 2 | 3), UDP => talk.lasts(), _ => false }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Room { Free, /** After this row is gone. */ Evict(usize), Refuse }

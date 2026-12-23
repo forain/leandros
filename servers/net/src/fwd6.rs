@@ -11,7 +11,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::ctshare::{self, Holder};
+use crate::ctshare::{self, Holder, Talk};
 use crate::fwd::{self, FWD, PROTO_TCP, PROTO_UDP};
 use crate::nfnl;
 use crate::tcptrack::Track;
@@ -23,7 +23,7 @@ pub(crate) struct Ct6 {
     pub(crate) proto: u8, pub(crate) nat: u16,
     cip: [u8; 16], cport: u16, cmac: [u8; 6], pub(crate) br: Sid, pub(crate) port: Sid, bmac: [u8; 6],
     rip: [u8; 16], rport: u16,
-    nic: u8, nicip: [u8; 16], pub(crate) last: u64, replied: bool, tcp: Track,
+    nic: u8, nicip: [u8; 16], pub(crate) last: u64, replied: bool, tcp: Track, talk: Talk,
     /// 0 = outbound SNAT flow, 1 = inbound DNAT flow (peer -> published port), 2 = hairpin (container -> host address, DNAT + masquerade).
     kind: u8,
     /// Hairpin target: container ip/port, its bridge and port, its MAC and the bridge MAC.
@@ -34,11 +34,11 @@ pub(crate) struct Ct6 {
 impl Ct6 {
     /// The entry as the limits see it.
     pub(crate) fn row(&self) -> ctshare::Row {
-        ctshare::Row { assured: ctshare::assured(self.proto == PROTO_TCP, self.replied, self.tcp.st), last: self.last,
+        ctshare::Row { assured: ctshare::assured(self.proto, self.replied, self.tcp.st, self.talk), last: self.last,
             holder: if self.kind == 1 { Holder::out6(&self.rip) } else { Holder::Port(self.port) } }
     }
     const BLANK: Ct6 = Ct6 { proto: 0, nat: 0, cip: [0; 16], cport: 0, cmac: [0; 6], br: crate::vifsel::NO_PEER, port: crate::vifsel::NO_PEER, bmac: [0; 6],
-        rip: [0; 16], rport: 0, nic: 0, nicip: [0; 16], last: 0, replied: false, tcp: Track::NEW,
+        rip: [0; 16], rport: 0, nic: 0, nicip: [0; 16], last: 0, replied: false, tcp: Track::NEW, talk: Talk::new(0),
         kind: 0, tip: [0; 16], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark: 0 };
 }
 struct Lrn6 { br: Sid, ip: [u8; 16], mac: [u8; 6], port: Sid, t: u64 }
@@ -185,7 +185,7 @@ pub(crate) fn divert(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, again: b
         && e.rip == p.dst && e.rport == rport);
     let (nat, snat) = match found {
         Some(i) => {
-            { let e = &mut st.ct6[i]; e.last = now; e.cmac = cmac; }
+            { let e = &mut st.ct6[i]; e.last = now; e.talk.packet(now, true); e.cmac = cmac; }
             let rep = st.ct6[i].replied;
             // Established flows go past the rules too, so one added mid-flow bites.
             if tables {
@@ -215,7 +215,7 @@ pub(crate) fn divert(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, again: b
                 let mut g = FWD.lock();
                 if !fwd::make_room(&mut g, Holder::Port(port)) { return None; }
                 g.ct6.push(Ct6 { proto: p.proto, nat: p.sport, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst, rport,
-                    nic, nicip: p.src, last: now, replied: false, tcp: Track::NEW, mark, ..Ct6::BLANK });
+                    nic, nicip: p.src, last: now, replied: false, tcp: Track::NEW, talk: Talk::new(now), mark, ..Ct6::BLANK });
                 st = g;
                 fwd::stat6(fwd::S_NONAT);
                 (p.sport, p.src)
@@ -234,7 +234,7 @@ pub(crate) fn divert(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, again: b
                 }
                 let Some(c) = cand else { return None };
                 g.ct6.push(Ct6 { proto: p.proto, nat: c, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst, rport,
-                    nic, nicip, last: now, replied: false, tcp: Track::NEW, mark, ..Ct6::BLANK });
+                    nic, nicip, last: now, replied: false, tcp: Track::NEW, talk: Talk::new(now), mark, ..Ct6::BLANK });
                 drop(g);
                 if p.proto == PROTO_ICMP6 || !crate::host_port_busy(p.proto == PROTO_TCP, c) { pick = Some(c); break; }
                 let mut g = FWD.lock();
@@ -383,7 +383,7 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
     }
     let Some(e) = st.ct6.iter_mut().find(|e| key(e)) else { fwd::stat6(fwd::S6_RX_MISS); return false };
     fwd::stat6(fwd::S6_RX_HIT);
-    e.last = now; e.replied |= e.kind == 0; // the container answers an inbound flow (`reply_in6`)
+    e.last = now; e.talk.packet(now, e.kind == 1); e.replied |= e.kind == 0; // the container answers an inbound flow (`reply_in6`)
     if p.proto == PROTO_TCP { fwd::tcp_step(&mut e.tcp, &f[54..], e.kind == 1); }
     let (cip, cport, cmac, bmac, br, port) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port);
     if f[21] <= 1 { return true; }
@@ -492,7 +492,7 @@ fn new_in6(st: &mut fwd::St, nic: u8, p: &P6, now: u64, frame: &[u8], again: boo
     fwd::USED.store(true, Ordering::Relaxed);
     if !fwd::make_room(st, Holder::out6(&p.src)) { return 1; }
     st.ct6.push(Ct6 { proto: p.proto, nat: p.dport, cip, cport, cmac, br: t.br, port, bmac: t.mac, rip: p.src, rport: p.sport,
-        nic, nicip: p.dst, last: now, replied: false, tcp: Track::NEW, kind: 1, mark: m.ctmark, ..Ct6::BLANK });
+        nic, nicip: p.dst, last: now, replied: false, tcp: Track::NEW, talk: Talk::new(now), kind: 1, mark: m.ctmark, ..Ct6::BLANK });
     2
 }
 
@@ -502,7 +502,7 @@ fn reply_in6(br: Sid, port: Sid, f: &mut Vec<u8>, p: &P6) -> bool {
     let now = sched::monotonic_ns();
     let Some(e) = st.ct6.iter_mut().find(|e| e.kind == 1 && e.proto == p.proto && e.br == br && e.port == port
         && e.cip == p.src && e.cport == p.sport && e.rip == p.dst && e.rport == p.dport) else { return false };
-    e.last = now; e.replied = true;
+    e.last = now; e.talk.packet(now, false); e.replied = true;
     if p.proto == PROTO_TCP { fwd::tcp_step(&mut e.tcp, &f[54..], false); }
     let (nic, nicip, nat) = (e.nic, e.nicip, e.nat);
     if f[21] <= 1 { return true; }
@@ -594,7 +594,7 @@ fn hair6(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &P6, again: bool
         let Some(nat) = cand else { return true };
         let cmac: [u8; 6] = f[6..12].try_into().unwrap();
         st.ct6.push(Ct6 { proto: p.proto, nat, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst, rport: p.dport,
-            nic: 0, nicip: t.addr, last: now, replied: false, tcp: Track::NEW,
+            nic: 0, nicip: t.addr, last: now, replied: false, tcp: Track::NEW, talk: Talk::new(now),
             kind: 2, tip: cip, tport: cport, tbr: t.br, tps, tmac, tbmac: t.mac, mark });
         hit = Some(st.ct6.len() - 1);
     }
@@ -604,7 +604,7 @@ fn hair6(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &P6, again: bool
     if f[21] <= 1 { return true; }
     f[21] -= 1;
     let e = &mut st.ct6[i];
-    e.last = now;
+    e.last = now; e.talk.packet(now, !rev);
     if p.proto == PROTO_TCP { fwd::tcp_step(&mut e.tcp, &f[54..], !rev); }
     let (dbr, dsid);
     if !rev {

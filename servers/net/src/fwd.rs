@@ -27,7 +27,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::nfnl::{self, Ifc};
-use crate::ctshare::{self, Holder};
+use crate::ctshare::{self, Holder, Talk};
 use crate::tcptrack::{Seg, Track};
 use crate::vifsel::{Sid, VifKind};
 
@@ -53,7 +53,7 @@ struct Ct {
     cip: [u8; 4], cport: u16, cmac: [u8; 6], br: Sid, port: Sid, bmac: [u8; 6],
     rip: [u8; 4], rport: u16,
     nic: u8, nicip: [u8; 4], last: u64, replied: bool,
-    tcp: Track,
+    tcp: Track, talk: Talk,
     /// 0 = outbound SNAT flow, 1 = inbound DNAT flow (peer -> published port), 2 = hairpin (container -> local address, DNAT + masquerade), 3 = the same without masquerade (cross-network, source kept).
     kind: u8,
     /// Hairpin target: container ip/port, its bridge and port, its MAC and the bridge MAC.
@@ -458,7 +458,7 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt, again: boo
         && e.rip == p.dst && e.rport == rport);
     let (nat, snat) = match found {
         Some(i) => {
-            { let e = &mut st.ct[i]; e.last = now; e.cmac = cmac; }
+            { let e = &mut st.ct[i]; e.last = now; e.talk.packet(now, true); e.cmac = cmac; }
             let rep = st.ct[i].replied;
             // Established flows go past the rules too, so one added mid-flow bites.
             if tables {
@@ -490,7 +490,7 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt, again: boo
                 let mut g = FWD.lock();
                 if !make_room(&mut g, Holder::Port(port)) { return; }
                 g.ct.push(Ct { proto: p.proto, nat: p.sport, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst,
-                    rport, nic, nicip: p.src, last: now, replied: false, tcp: Track::NEW,
+                    rport, nic, nicip: p.src, last: now, replied: false, tcp: Track::NEW, talk: Talk::new(now),
                     kind: 0, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark });
                 st = g;
                 stat(S_NONAT);
@@ -511,7 +511,7 @@ fn ingress(br: Sid, port: Sid, bmac: [u8; 6], mut f: Vec<u8>, p: Pkt, again: boo
                 // Reserve first, then ask the host's port table: a bind racing with us
                 // sees the entry (bind_conflict) or we see its socket.
                 g.ct.push(Ct { proto: p.proto, nat: c, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst,
-                    rport, nic, nicip, last: now, replied: false, tcp: Track::NEW,
+                    rport, nic, nicip, last: now, replied: false, tcp: Track::NEW, talk: Talk::new(now),
                     kind: 0, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark });
                 drop(g);
                 if p.proto == PROTO_ICMP || !crate::host_port_busy(p.proto == PROTO_TCP, c) { pick = Some(c); break; }
@@ -574,10 +574,10 @@ fn arp_request(mac: [u8; 6], ip: [u8; 4], target: [u8; 4]) -> Vec<u8> {
     r
 }
 
-/// Make room for one more translated flow of `holder`, by giving up an unanswered one if need be
+/// Make room for one more translated flow of `holder`, by giving up one that is not assured if need be
 /// (`ctshare::room`). False: it can't be had, the packet is dropped.
 pub(crate) fn make_room(st: &mut St, holder: Holder) -> bool {
-    let v4 = st.ct.iter().map(|e| ctshare::Row { assured: ctshare::assured(e.proto == PROTO_TCP, e.replied, e.tcp.st), last: e.last,
+    let v4 = st.ct.iter().map(|e| ctshare::Row { assured: ctshare::assured(e.proto, e.replied, e.tcp.st, e.talk), last: e.last,
         holder: if e.kind == 1 { Holder::Out4(e.rip) } else { Holder::Port(e.port) } });
     let n4 = st.ct.len();
     match ctshare::room(v4.chain(st.ct6.iter().map(|e| e.row())), holder, ctshare::CT_CAP) {
@@ -635,7 +635,7 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8], again: bool) -> bool {
     }
     let Some(e) = st.ct.iter_mut().find(|e| key(e)) else { if p.proto == PROTO_UDP { stat(S_NICRX_MISS); } return false };
     if p.proto == PROTO_UDP { stat(S_NICRX_HIT); }
-    e.last = now; e.replied |= e.kind == 0; // the container answers an inbound flow (`reply_in`)
+    e.last = now; e.talk.packet(now, e.kind == 1); e.replied |= e.kind == 0; // the container answers an inbound flow (`reply_in`)
     if p.proto == PROTO_TCP { tcp_step(&mut e.tcp, &f[14 + p.ihl..], e.kind == 1); }
     let (cip, cport, cmac, bmac, br, port) = (e.cip, e.cport, e.cmac, e.bmac, e.br, e.port);
     if f[22] <= 1 { return true; }
@@ -1053,7 +1053,7 @@ fn new_in(st: &mut St, nic: u8, p: &Pkt, now: u64, frame: &[u8], again: bool) ->
     };
     if !make_room(st, Holder::Out4(p.src)) { return 1; }
     st.ct.push(Ct { proto: p.proto, nat: p.dport, cip, cport, cmac, br: t.br, port, bmac: t.mac, rip: p.src, rport: p.sport,
-        nic, nicip: p.dst, last: now, replied: false, tcp: Track::NEW,
+        nic, nicip: p.dst, last: now, replied: false, tcp: Track::NEW, talk: Talk::new(now),
         kind: 1, tip: [0; 4], tport: 0, tbr: crate::vifsel::NO_PEER, tps: crate::vifsel::NO_PEER, tmac: [0; 6], tbmac: [0; 6], mark: m.ctmark });
     2
 }
@@ -1065,7 +1065,7 @@ fn reply_in(br: Sid, port: Sid, f: &mut Vec<u8>, p: &Pkt) -> bool {
     let now = sched::monotonic_ns();
     let Some(e) = st.ct.iter_mut().find(|e| e.kind == 1 && e.proto == p.proto && e.br == br && e.port == port
         && e.cip == p.src && e.cport == p.sport && e.rip == p.dst && e.rport == p.dport) else { return false };
-    e.last = now; e.replied = true;
+    e.last = now; e.talk.packet(now, false); e.replied = true;
     if p.proto == PROTO_TCP { tcp_step(&mut e.tcp, &f[14 + p.ihl..], false); }
     let (nic, nicip, nat) = (e.nic, e.nicip, e.nat);
     if f[22] <= 1 { return true; }
@@ -1148,7 +1148,7 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt, again: bool
         let Some(nat) = cand else { return true };
         let cmac: [u8; 6] = f[6..12].try_into().unwrap();
         st.ct.push(Ct { proto: p.proto, nat, cip: p.src, cport: p.sport, cmac, br, port, bmac, rip: p.dst, rport: p.dport,
-            nic: 0, nicip: t.addr, last: now, replied: false, tcp: Track::NEW,
+            nic: 0, nicip: t.addr, last: now, replied: false, tcp: Track::NEW, talk: Talk::new(now),
             kind: if masq { 2 } else { 3 }, tip: cip, tport: cport, tbr: t.br, tps, tmac, tbmac: t.mac, mark });
         hit = Some(st.ct.len() - 1);
     }
@@ -1174,7 +1174,7 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt, again: bool
     f[22] -= 1;
     let o = 14 + p.ihl;
     let e = &mut st.ct[i];
-    e.last = now;
+    e.last = now; e.talk.packet(now, !rev);
     if p.proto == PROTO_TCP { tcp_step(&mut e.tcp, &f[14 + p.ihl..], !rev); }
     let (dbr, dport_sid);
     if !rev {
