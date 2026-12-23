@@ -102,6 +102,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             if !test_teardown_irq_latency() { f += 1; }
             if !test_fork_smaps_irq_latency() { f += 1; }
             if !test_mincore_hole_huge_munmap() { f += 1; }
+            if !test_range_calls() { f += 1; }
             return f;
         }
         // `memtest waitexact [N]`: only wait_releases_memory_exactly, N times (flake repro loop).
@@ -153,6 +154,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_slab_reclaims_empty_pages() { failures += 1; }
     if !test_stack_demand_paged() { failures += 1; }
     if !test_mincore_hole_huge_munmap() { failures += 1; }
+    if !test_range_calls() { failures += 1; }
     if !test_big_private_file_map() { failures += 1; }
     if !test_private_tmpfs_fragmented() { failures += 1; }
     if !test_private_tmpfs_ops() { failures += 1; }
@@ -4344,6 +4346,93 @@ unsafe fn test_mincore_hole_huge_munmap() -> bool {
     say_kb(b" bad=", bad);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
     report(name, bad == 0 && lost < 2 * MIB)
+}
+
+/// madvise, mprotect, fork and munmap over ranges that take the kernel several holds (`mm::vmm::WALK_BUDGET` pages each): the
+/// same result as in one go, and a time that depends on the resident pages, not on the size of the range.
+unsafe fn test_range_calls() -> bool { bounded_isolated(b"range_calls\0", range_calls, 60) }
+
+unsafe fn range_calls() -> bool {
+    let name = b"range_calls\0";
+    let mut ok = true;
+    let mut check = |c: bool, m: &[u8]| { if !c { ok = false; puts(m.as_ptr()); } };
+    const RW: i32 = PROT_READ | PROT_WRITE;
+    let val = |i: usize| (i % 251) as u8 + 1;
+
+    // 1. Many resident pages, two mappings and a hole between them.
+    const N: usize = 9000;
+    const HOLE: usize = 5000;
+    let p = mmap(core::ptr::null_mut(), N * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if p as isize == -1 { return report(name, false); }
+    for i in 0..N { *p.add(i * PAGE) = val(i); }
+    let holds = |lo: usize, hi: usize, zero: bool| (lo..hi).filter(|&i| i != HOLE)
+        .all(|i| core::ptr::read_volatile(p.add(i * PAGE)) == if zero { 0 } else { val(i) });
+    check(mprotect_raw(p, N * PAGE, 0) == 0 && mprotect_raw(p, N * PAGE, PROT_READ) == 0, b"  mprotect failed\0");
+    check(holds(0, N, false), b"  mprotect: contents changed\0");
+    let pid = fork();
+    if pid == 0 {
+        // Read-only up to the last page: the write must fail.
+        core::ptr::write_volatile(p.add((N - 1) * PAGE), 1);
+        exit(0);
+    }
+    let st = wait_status(pid);
+    check(st & 0x7f == 11, b"  mprotect: the last page is still writable\0");
+    check(mprotect_raw(p, N * PAGE, RW) == 0, b"  mprotect back failed\0");
+    for i in 0..N { *p.add(i * PAGE + 1) = 7; }
+    munmap(p.add(HOLE * PAGE) as _, PAGE);
+    check(madvise_raw(p.add(100 * PAGE), (N - 200) * PAGE, MADV_DONTNEED) == -12, b"  madvise over a hole: not ENOMEM\0");
+    check(holds(0, 100, false) && holds(N - 100, N, false), b"  madvise: a page outside the range changed\0");
+    check(holds(100, N - 100, true), b"  madvise: a page of the range was kept\0");
+    munmap(p as _, N * PAGE);
+
+    // 2. Shared anonymous memory keeps its contents, for the other process too.
+    let s = mmap(core::ptr::null_mut(), N * PAGE, RW, MAP_SHARED | MAP_ANONYMOUS, -1, 0) as *mut u8;
+    if s as isize == -1 { return report(name, false); }
+    for i in 0..N { *s.add(i * PAGE) = val(i); }
+    let pid = fork();
+    if pid == 0 {
+        if madvise_raw(s, N * PAGE, MADV_DONTNEED) != 0 { exit(2); }
+        for i in 0..N { if core::ptr::read_volatile(s.add(i * PAGE)) != val(i) { exit(3); } }
+        exit(if munmap(s as _, N * PAGE) == 0 { 0 } else { 4 });
+    }
+    check(wait_status(pid) == 0, b"  shared: wrong in the child\0");
+    check((0..N).all(|i| *s.add(i * PAGE) == val(i)), b"  shared: contents lost\0");
+    munmap(s as _, N * PAGE);
+
+    // 3. Large ranges with two resident pages each.
+    const MAPS: usize = 16;
+    const LEN: usize = 32 << 30;
+    const LIMIT_NS: u64 = 100_000_000;
+    let mut maps = [core::ptr::null_mut::<u8>(); MAPS];
+    let mut best = [u64::MAX; 4];
+    for _ in 0..3 {
+        for m in maps.iter_mut() {
+            *m = mmap(core::ptr::null_mut(), LEN, RW, MAP_PRIVATE | MAP_ANONYMOUS | 0x4000, -1, 0) as *mut u8;
+            if *m as isize == -1 { puts(b"  no address space\0".as_ptr()); return report(name, false); }
+            **m = 1;
+            *m.add(LEN - PAGE) = 2;
+        }
+        let mut t = [0u64; 5];
+        t[0] = now_ns();
+        for m in maps { check(mprotect_raw(m, LEN, PROT_READ) == 0 && mprotect_raw(m, LEN, RW) == 0, b"  large: mprotect failed\0"); }
+        t[1] = now_ns();
+        let pid = fork();
+        if pid == 0 { exit(if maps.iter().all(|m| **m == 1 && *m.add(LEN - PAGE) == 2) { 0 } else { 1 }); }
+        check(wait_status(pid) == 0, b"  large: wrong in the child\0");
+        t[2] = now_ns();
+        for m in maps { check(madvise_raw(m, LEN, MADV_DONTNEED) == 0, b"  large: madvise failed\0"); }
+        t[3] = now_ns();
+        check(maps.iter().all(|m| **m == 0 && *m.add(LEN - PAGE) == 0), b"  large: madvise kept a page\0");
+        let t3 = now_ns();
+        for m in maps { check(munmap(m as _, LEN) == 0, b"  large: munmap failed\0"); }
+        t[4] = now_ns() - t3 + t[3];
+        for i in 0..4 { best[i] = best[i].min(t[i + 1] - t[i]); }
+    }
+    let labels: [&[u8]; 4] = [b"  us: mprotect=", b" fork=", b" madvise=", b" munmap="];
+    for (l, &ns) in labels.iter().zip(best.iter()) { say_kb(l, (ns / 1000) as usize); }
+    write(STDOUT_FILENO, b"\n".as_ptr(), 1);
+    check(best.iter().all(|&ns| ns < LIMIT_NS), b"  large: too slow\0");
+    report(name, ok)
 }
 
 /// `prefill_paged` of /proc/kmemstat: private file copies made of single frames (None: the kernel does not count them).

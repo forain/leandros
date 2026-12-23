@@ -434,6 +434,8 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                     fa:         region.fa,
                 });
                 c.started = true;
+                // The tables of a large VMA cost time too, however few pages it has.
+                spent += region.lazy_pages.scan_cost(0, usize::MAX) + region.written.len() / 512;
             }
             let dst_region = dst_slot.as_mut().unwrap();
             // Read-only private file/VMO mapping: its clean pages are the backing's own and the

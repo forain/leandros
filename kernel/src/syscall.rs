@@ -4056,11 +4056,11 @@ fn sys_unmap_mem(virt: usize, size: usize) -> isize {
 }
 
 /// Pages released per address-space hold by [`unmap_chunked`] (8 MiB).
-const UNMAP_CHUNK_PAGES: usize = 2048;
+const UNMAP_CHUNK_PAGES: usize = mm::vmm::WALK_BUDGET;
 
 /// munmap without one unbounded IRQs-off hold: the resident pages of private
 /// lazy mappings in the range are dropped [`UNMAP_CHUNK_PAGES`] at a time
-/// (`strip_range`, one hold and one TLB shootdown each, an interrupt window
+/// (`drop_pages`, one hold and one TLB shootdown each, an interrupt window
 /// between holds, so siblings spinning on the busy flag get in too), then the
 /// now nearly empty VMAs go in one short final `unmap`. A sibling thread
 /// touching the range between holds sees the same thing as touching it just
@@ -4088,19 +4088,19 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) -> bool {
             return false;
         }
         let mut at = virt & !(page - 1);
+        let mut width = usize::MAX;
         while at < end {
-            let n = (end - at).min(chunk);
-            let _ = with_current_address_space_mut(|as_| {
+            let next = with_current_address_space_mut(|as_| {
                 root = as_.root();
                 let t0 = sched::monotonic_ns();
-                let r = as_.strip_range(at, n);
+                let r = as_.drop_pages(at, end, &mut width, false);
                 sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
                 r
             });
             // The shootdown wait happens here, with the AS lock dropped.
             mm::vmm::drain_deferred_own(root);
             irq_window();
-            at += n;
+            at = next.unwrap_or(end);
         }
     }
     let ok = with_current_address_space_mut(|as_| {
@@ -6518,15 +6518,25 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     if addr == 0 || len == 0 { return -22; }
     let a0 = addr & !(4096 - 1);
     let e0 = a0.saturating_add((len + 4095) & !4095);
+    let (mut at, mut width) = (e0, usize::MAX);
     // One hold for the checks and the change: another thread may put a mapping with other limits there in between.
-    with_current_address_space_mut(|as_| {
+    let r = with_current_address_space_mut(|as_| {
         // PROT_EXEC on a mapping of a file from a noexec mount: EACCES (mmap itself says EPERM).
         if prot & 4 != 0 && as_.range_noexec_mount(addr, len) { return -13; }
         if prot & 2 != 0 && as_.range_nomaywrite(addr, len) { return -13; }
         // A split that cannot get a VMA slot (table full / heap exhausted) is ENOMEM, reported before the protection changes.
         if !as_.reserve_vma_slots(a0, e0) { return -12; }
-        if as_.mprotect(addr, len, prot as u32) { 0 } else { -22 } // EINVAL
-    }).unwrap_or(-1)
+        if !as_.mprotect_begin(addr, len, prot as u32) { return -22; } // EINVAL
+        at = as_.mprotect_pages(a0, e0, &mut width);
+        0
+    }).unwrap_or(-1);
+    // A range with many resident pages takes more holds.
+    while r == 0 && at < e0 {
+        irq_window();
+        if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
+        at = with_current_address_space_mut(|as_| as_.mprotect_pages(at, e0, &mut width)).unwrap_or(e0);
+    }
+    r
 }
 
 /// `madvise(2)`. MADV_DONTNEED really drops the pages (see
@@ -6553,11 +6563,24 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         };
     }
     if advice != MADV_DONTNEED || len == 0 { return 0; }
-    match with_current_address_space_mut(|as_| as_.discard_range(addr, len)) {
-        Some(true)  => 0,
-        Some(false) => -12, // ENOMEM: part of the range is not mapped
-        None        => -22,
+    let Some(end) = len.checked_add(0xFFF).and_then(|l| addr.checked_add(l & !0xFFF)) else { return -22 };
+    // Bounded holds, as in `unmap_chunked`. A hole does not stop the call, it only makes the answer ENOMEM.
+    let (mut at, mut width, mut covered, mut root) = (addr, usize::MAX, None, 0usize);
+    while at < end {
+        let step = with_current_address_space_mut(|as_| {
+            root = as_.root();
+            if covered.is_none() { covered = Some(as_.covers(addr, end)); }
+            as_.drop_pages(at, end, &mut width, true)
+        });
+        let Some(next) = step else { return -22 };
+        at = next;
+        if at < end {
+            mm::vmm::drain_deferred_own(root);
+            if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
+            irq_window();
+        }
     }
+    if covered == Some(true) { 0 } else { -12 } // ENOMEM: part of the range is not mapped
 }
 
 /// `brk(2)` has no errno. Failure is "the returned break is not the one you
@@ -6649,7 +6672,10 @@ fn sys_mincore(addr: usize, length: usize, vec: usize) -> isize {
         }).unwrap_or(-12); // no current address space
         if r != 0 { return r; }
         done += n;
-        if done < pages { irq_window(); }
+        if done < pages {
+            irq_window();
+            if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
+        }
     }
     let _ = end;
     0

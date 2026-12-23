@@ -23,6 +23,8 @@ use alloc::vec::Vec;
 use core::ops::{Index, IndexMut};
 
 const CHUNK: usize = 512;
+/// Passing over this many untouched chunks costs about as much as unmapping one page.
+pub const EMPTY_PER_PAGE: usize = 32;
 
 static ZERO: usize = 0;
 
@@ -124,6 +126,33 @@ impl PageVec {
         self.chunks.iter().enumerate().skip(start / CHUNK)
             .flat_map(|(ci, c)| c.iter().enumerate().map(move |(j, &p)| (ci * CHUNK + j, p)))
             .filter(move |&(i, p)| p != 0 && i >= start)
+    }
+
+    /// Take the frames of slots `[from, to)` out of the table, passing each to `f`, at most `max` of them; `max` also bounds the
+    /// empty chunks passed over ([`EMPTY_PER_PAGE`] of them count as one frame). `Some(i)`: stopped early, go on at slot `i`.
+    pub fn take_range(&mut self, from: usize, to: usize, max: usize, mut f: impl FnMut(usize, usize)) -> Option<usize> {
+        let to = to.min(self.len);
+        let (mut i, mut taken, mut chunks) = (from, 0usize, 0usize);
+        while i < to {
+            if chunks >= max.saturating_mul(EMPTY_PER_PAGE) { return Some(i); }
+            chunks += 1;
+            let (base, j0) = (i - i % CHUNK, i % CHUNK);
+            let stop = CHUNK.min(to - base);
+            let c = &mut self.chunks[base / CHUNK];
+            for j in j0..stop.min(c.len()) {
+                if c[j] == 0 { continue; }
+                if taken == max { return Some(base + j); }
+                f(base + j, core::mem::replace(&mut c[j], 0));
+                taken += 1;
+            }
+            i = base + stop;
+        }
+        None
+    }
+
+    /// Cost of looking for the frames of `span` slots from slot `from`, in frames (see [`take_range`](Self::take_range)).
+    pub fn scan_cost(&self, from: usize, span: usize) -> usize {
+        self.len.saturating_sub(from).min(span) / (CHUNK * EMPTY_PER_PAGE)
     }
 
     /// The table's chunks, in order (each at most one page of frames).
