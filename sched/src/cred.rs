@@ -55,7 +55,12 @@ impl Dying {
 
 /// Whether `c` may (still) send `sig` to process `pid`, in the hold in which the signal is posted.
 fn ok_now(rq: &runqueue::RunQueue, c: &Caller, pid: Pid, sig: u32) -> isize {
-    match rq.find_pid(pid) { None => ESRCH, Some(t) if may_signal(c, t, sig) => 0, Some(_) => EPERM }
+    rq.find_pid(pid).map_or(ESRCH, |t| ok_for(c, t, sig))
+}
+fn ok_for(c: &Caller, t: &Task, sig: u32) -> isize {
+    // Not visible to the caller, or an init that ignores the signal: then it is not the process that was looked up.
+    if !crate::pidns::is_ancestor_or_eq(c.pidns, t.pidns.id()) || crate::pidns::init_drops(c.pidns, t, sig) { return ESRCH; }
+    if may_signal(c, t, sig) { 0 } else { EPERM }
 }
 
 const CAP_KILL: u32 = 5;
@@ -140,7 +145,7 @@ pub fn kill_thread(tgid: Option<Pid>, tid: Pid, sig: u32, info: task::SigInfo) -
     }
     if sig == 0 { return 0; }
     deliver_thread_when(tid, sig, crate::pidns::fix_info(info, tn, c.pidns), |rq| match rq.find_pid(tid) {
-        Some(t) if t.tgid == group => if may_signal(&c, rq.find_pid(group).unwrap_or(t), sig) { 0 } else { EPERM },
+        Some(t) if t.tgid == group => ok_for(&c, rq.find_pid(group).unwrap_or(t), sig),
         _ => ESRCH,
     })
 }

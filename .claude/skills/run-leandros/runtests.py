@@ -948,7 +948,7 @@ SUITES = {
     # lane ec2qemu: as nitrox86 with CPUID leaves 0x15/0x16 hidden (-cpu host,level=0xd): kvmclock must supply the TSC rate.
     "nitrolevel": ["/bin/timertest", "host:nitrolevel.py"],
     # kvm-plan: /dev/kvm API, memslot, MMIO/PSCI/vtimer/WFI exits, kick (aarch64 TCG, virtualization=on; GICv3 / GICv2 machine).
-    "kvm": ["/bin/kvmtest all"],
+    "kvm": ["/bin/kvmtest all", "/bin/pidwraptest kvmexec"],
     "kvmmte": ["/bin/kvmtest excmte"],  # lane kvmmte: guest MTE (KVM_CAP_ARM_MTE) on TCG `virt,virtualization=on,mte=on` + `-cpu max`
     # lane svmrun: x86_64 /dev/kvm on AMD SVM (own VMM, userspace irqchip); needs CONFIG_KVM=y and an SVM-capable outer CPU
     # (nested: `-cpu host,+svm` under KVM, or TCG `-cpu max`). SKIPs without SVM.

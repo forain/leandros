@@ -271,19 +271,26 @@ pub fn zap(n: NsId, tgid: u32) {
     let zaptest = ZAPTEST.load(core::sync::atomic::Ordering::Relaxed);
     // (tid, tgid) of every live task in the subtree: leaderless groups (main
     // thread exited, other threads running) have no live leader to find.
-    let mut victims: alloc::vec::Vec<(u32, u32)> = alloc::vec::Vec::new();
-    let collect = |v: &mut alloc::vec::Vec<(u32, u32)>| {
-        v.clear();
+    // The list never grows under RUN_QUEUE. Without memory for all of them it takes some at a time: the loop below collects again
+    // until none is left.
+    let mut few = [(0u32, 0u32); 32];
+    let mut all: alloc::vec::Vec<(u32, u32)> = alloc::vec::Vec::new();
+    if all.try_reserve_exact(crate::runqueue::MAX_TASKS).is_ok() { all.resize(crate::runqueue::MAX_TASKS, (0, 0)); }
+    let victims: &mut [(u32, u32)] = if all.is_empty() { &mut few } else { &mut all };
+    let collect = |v: &mut [(u32, u32)]| {
+        let mut k = 0;
         let rq = crate::RUN_QUEUE.lock();
         for i in rq.live_slots() {
             if let Some(t) = rq.get(i) {
                 if t.tgid != tgid && is_ancestor_or_eq(n, t.pidns.id())
                     && t.state != crate::task::TaskState::Zombie && t.address_space.is_some() {
-                    let _ = v.try_reserve(1);
-                    if v.len() < v.capacity() { v.push((t.pid, t.tgid)); }
+                    if k == v.len() { break; }
+                    v[k] = (t.pid, t.tgid);
+                    k += 1;
                 }
             }
         }
+        k
     };
     // Asked again in the hold in which the signal is posted: the numbers were collected in another one.
     let inside = |rq: &crate::runqueue::RunQueue, id: u32| if rq.find_pid(id).map_or(true, |t| is_ancestor_or_eq(n, t.pidns.id())) { 0 } else { -3 };
@@ -302,20 +309,20 @@ pub fn zap(n: NsId, tgid: u32) {
             if tid != tg { let _ = crate::deliver_thread_when(tid, 9, crate::task::SigInfo::user(tgid, 0), |rq| inside(rq, tid)); }
         }
     };
-    collect(&mut victims);
+    let mut k = collect(victims);
     // Test hook (`pidns.zaptest=1`, off by default): a pid-ns child cannot
     // survive SIGKILL, so skip the kill and use a 300 ms deadline; the
     // survivors then force the timeout path.
-    if !zaptest { kill(&victims); }
+    if !zaptest { kill(&victims[..k]); }
     let deadline = crate::monotonic_ns().saturating_add(if zaptest { 300_000_000 } else { 5_000_000_000 });
     loop {
-        collect(&mut victims);
-        if victims.is_empty() { return; }
+        k = collect(victims);
+        if k == 0 { return; }
         if crate::monotonic_ns() > deadline {
-            warn_timeout(n, tgid, &victims);
+            warn_timeout(n, tgid, &victims[..k]);
             return;
         }
-        if !zaptest { kill(&victims); }
+        if !zaptest { kill(&victims[..k]); }
         crate::irq_window();
         crate::yield_now("pidns_zap");
     }

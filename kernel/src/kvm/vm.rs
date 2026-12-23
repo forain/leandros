@@ -30,6 +30,8 @@ pub struct Vm {
     pub tgid: u32,
     /// Page-table root of the creator's address space (the invalidate hook's key).
     pub as_root: usize,
+    /// The same address space by its number, which is never used again.
+    as_id: u64,
     pub ipa_bits: u32,
     pub slots: Mutex<SlotTable>,
     /// Serializes `set_memory_region` (slot table + dirty bitmap), like Linux `slots_lock`.
@@ -99,12 +101,12 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
     let max = archm::ipa_max_bits();
     let want = match (arg & 0xff) as u32 { 0 => 40u32.min(max), b => b };
     if want < 32 || want > max { return -22; }
-    let Some(as_root) = kenv::as_root() else { return -22 };
+    let (Some(as_root), Some(as_id)) = (kenv::as_root(), kenv::as_id()) else { return -22 };
     let s2 = match Stage2::new(KFrames, want) { Ok(s) => s, Err((_, _)) => return -12 };
     let arch = archm::VmArch::new(&s2);
     let id = next_serial();
     let vm = Arc::new(Vm {
-        id, tgid: kenv::tgid_of(pid), as_root, ipa_bits: want,
+        id, tgid: kenv::tgid_of(pid), as_root, as_id, ipa_bits: want,
         slots: Mutex::new(SlotTable::new()), slots_lock: Mutex::new(()), dirty: Mutex::new([const { None }; KVM_NR_MEMSLOTS as usize]), manual_protect: AtomicBool::new(false), ring_bytes: AtomicU32::new(0), ring_bitmap: AtomicBool::new(false), dstats: dirty::Stats::default(), mte: AtomicBool::new(false), s2: Mutex::new(s2),
         arch, vcpus: Mutex::new([const { None }; KVM_MAX_VCPUS as usize]),
         ioevents: Mutex::new(Vec::new()), irqfds: super::irqfd::new_table(), routes: Mutex::new(::kvm::irqfd::Routes::new()), vgic_dev: AtomicU32::new(0), vgic: Mutex::new(None),
@@ -116,7 +118,7 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
 
 impl Vm {
     /// Is the caller the process that made the VM, still in the address space the memory slots are of (Linux: `kvm->mm`)?
-    pub fn owned(&self, pid: u32) -> bool { kenv::tgid_of(pid) == self.tgid && kenv::as_root() == Some(self.as_root) }
+    pub fn owned(&self, pid: u32) -> bool { kenv::tgid_of(pid) == self.tgid && kenv::as_id() == Some(self.as_id) }
 }
 
 pub(super) fn ioctl(vm: &Arc<Vm>, pid: u32, cmd: usize, arg: usize) -> isize {

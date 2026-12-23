@@ -37,6 +37,11 @@ pub fn as_root() -> Option<usize> {
     let mut r = 0usize;
     if unsafe { sys::kapi_kvm_as_root(&mut r) } { Some(r) } else { None }
 }
+#[inline(always)]
+pub fn as_id() -> Option<u64> {
+    let mut n = 0u64;
+    if unsafe { sys::kapi_kvm_as_id(&mut n) } { Some(n) } else { None }
+}
 
 pub const PIN_OK: u8 = 0;
 pub const PIN_BAD: u8 = 1;
