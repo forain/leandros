@@ -91,8 +91,10 @@ impl Mount {
 
 /// Immutable routing table, longest prefix first.
 pub struct Snapshot {
-    /// `PIECE` mounts each, but for the last one.
-    pieces: Vec<Vec<Arc<Mount>>>,
+    /// The first `PIECE` mounts: all of them on nearly every system, and a lookup is a scan of one array.
+    first: Vec<Arc<Mount>>,
+    /// The others, `PIECE` each but for the last one.
+    more: Vec<Vec<Arc<Mount>>>,
 }
 
 /// Mounts per piece of a [`Snapshot`]: 32 KiB, the largest block the heap waits for.
@@ -101,16 +103,27 @@ const PIECE: usize = (32 << 10) / core::mem::size_of::<Arc<Mount>>();
 impl Snapshot {
     /// Empty, with room for `n` mounts.
     fn with_room(n: usize) -> Box<Snapshot> {
-        Box::new(Snapshot { pieces: (0..n.div_ceil(PIECE)).map(|i| Vec::with_capacity((n - i * PIECE).min(PIECE))).collect() })
+        Box::new(Snapshot {
+            first: Vec::with_capacity(n.min(PIECE)),
+            more: (1..n.div_ceil(PIECE)).map(|i| Vec::with_capacity((n - i * PIECE).min(PIECE))).collect(),
+        })
     }
     /// Append `m`; there must be room.
     fn put(&mut self, m: Arc<Mount>) {
-        if let Some(p) = self.pieces.iter_mut().find(|p| p.len() < p.capacity()) { p.push(m); } else { debug_assert!(false); }
+        if let Some(p) = core::iter::once(&mut self.first).chain(&mut self.more).find(|p| p.len() < p.capacity()) { p.push(m); } else { debug_assert!(false); }
     }
-    pub fn iter(&self) -> impl Iterator<Item = &Arc<Mount>> { self.pieces.iter().flatten() }
-    pub fn len(&self) -> usize { self.pieces.iter().map(|p| p.len()).sum() }
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<Mount>> { self.first.iter().chain(self.more.iter().flatten()) }
+    /// `iter().find(f)` for the lookups.
+    #[inline]
+    fn find(&self, mut f: impl FnMut(&Mount) -> bool) -> Option<&Arc<Mount>> {
+        match self.first.iter().find(|m| f(m)) {
+            None if !self.more.is_empty() => self.more.iter().flatten().find(|m| f(m)),
+            m => m,
+        }
+    }
+    pub fn len(&self) -> usize { self.first.len() + self.more.iter().map(|p| p.len()).sum::<usize>() }
     pub fn route(&self, path: &[u8]) -> Option<Route> {
-        self.iter().find(|m| m.covers(path)).map(|m| m.route())
+        self.find(|m| m.covers(path)).map(|m| m.route())
     }
 }
 
@@ -144,7 +157,7 @@ pub struct Registry {
     retired: Mutex<Vec<usize>>,
 }
 
-static EMPTY: Snapshot = Snapshot { pieces: Vec::new() };
+static EMPTY: Snapshot = Snapshot { first: Vec::new(), more: Vec::new() };
 
 impl Registry {
     pub const fn new() -> Self {
@@ -196,13 +209,13 @@ impl Registry {
         })
     }
     pub fn by_port(&self, port: u32) -> Option<Route> {
-        self.read(|s| s.iter().find(|m| m.port == port && port != 0).map(|m| m.route()))
+        self.read(|s| s.find(|m| m.port == port && port != 0).map(|m| m.route()))
     }
     pub fn by_dev(&self, dev: u64) -> Option<Route> {
-        self.read(|s| s.iter().find(|m| m.dev == dev && m.claim.is_none()).map(|m| m.route()))
+        self.read(|s| s.find(|m| m.dev == dev && m.claim.is_none()).map(|m| m.route()))
     }
     pub fn by_prefix(&self, prefix: &[u8]) -> Option<Route> {
-        self.read(|s| s.iter().find(|m| m.prefix == prefix).map(|m| m.route()))
+        self.read(|s| s.find(|m| m.prefix == prefix).map(|m| m.route()))
     }
     pub fn len(&self) -> usize { self.read(|s| s.len()) }
 
@@ -378,7 +391,7 @@ impl Registry {
     }
     /// Longest-prefix route over the mounts served by a port (legacy filesystem servers).
     pub fn route_port(&self, path: &[u8]) -> Option<Route> {
-        self.read(|s| s.iter().find(|m| m.port != 0 && m.covers(path)).map(|m| m.route()))
+        self.read(|s| s.find(|m| m.port != 0 && m.covers(path)).map(|m| m.route()))
     }
 }
 
@@ -444,7 +457,7 @@ mod tests {
     fn long_tables_are_in_pieces() {
         let r = Registry::new();
         for i in 0..PIECE + 10 { r.add(alloc::format!("/{i:06}").as_bytes(), i as u32 + 1, "x", None, 0); }
-        r.read(|s| assert!(s.pieces.len() == 2 && s.pieces.iter().all(|p| p.capacity() <= PIECE)));
+        r.read(|s| assert!(s.more.len() == 1 && s.first.len() == PIECE && s.more[0].capacity() <= PIECE));
         assert!(r.remove(b"/000005", 6) && r.route(b"/000005/a").is_none());
         assert_eq!((r.len(), r.route(b"/000006/a").unwrap().port), (PIECE + 9, 7));
     }

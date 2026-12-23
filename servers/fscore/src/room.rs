@@ -3,6 +3,7 @@
 //! Under a spin lock the heap cannot wait: a block above 32 KiB may be refused at once when memory is fragmented, and `Vec::push`
 //! then panics the kernel. [`lock_room`] takes the memory before the lock and says ENOMEM instead.
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use spin::{Mutex, MutexGuard};
 
@@ -53,9 +54,70 @@ pub fn copy(s: &[u8]) -> Result<Vec<u8>, i32> {
 /// [`copy`], boxed (the capacity is exact, so nothing is allocated again).
 pub fn boxed(s: &[u8]) -> Result<Box<[u8]>, i32> { copy(s).map(Vec::into_boxed_slice) }
 
+/// Entries of a [`Table`] in its flat part.
+const FLAT: usize = 64;
+
+/// A map by number for tables searched on every open, stat or close. The first `FLAT` entries lie in one small array that never
+/// grows and is searched first (for a few entries a scan beats a tree, and an insert allocates nothing); the others are in a tree, so
+/// no block grows with the number of entries.
+pub struct Table<V> { flat: Vec<(u32, V)>, more: BTreeMap<u32, V> }
+impl<V> Table<V> {
+    pub const fn new() -> Self { Table { flat: Vec::new(), more: BTreeMap::new() } }
+    #[inline]
+    pub fn get(&self, k: u32) -> Option<&V> {
+        match self.flat.iter().find(|e| e.0 == k) {
+            Some(e) => Some(&e.1),
+            None if self.more.is_empty() => None,
+            None => self.more.get(&k),
+        }
+    }
+    #[inline]
+    pub fn get_mut(&mut self, k: u32) -> Option<&mut V> {
+        match self.flat.iter_mut().find(|e| e.0 == k) {
+            Some(e) => Some(&mut e.1),
+            None if self.more.is_empty() => None,
+            None => self.more.get_mut(&k),
+        }
+    }
+    /// Set the value of `k`; the old one is returned.
+    pub fn insert(&mut self, k: u32, v: V) -> Option<V> {
+        if let Some(o) = self.get_mut(k) { return Some(core::mem::replace(o, v)); }
+        if self.flat.capacity() == 0 { self.flat.reserve_exact(FLAT); }
+        if self.flat.len() < FLAT { self.flat.push((k, v)); None } else { self.more.insert(k, v) }
+    }
+    pub fn remove(&mut self, k: u32) -> Option<V> {
+        match self.flat.iter().position(|e| e.0 == k) {
+            Some(i) => Some(self.flat.swap_remove(i).1),
+            None => self.more.remove(&k),
+        }
+    }
+    pub fn values(&self) -> impl Iterator<Item = &V> { self.flat.iter().map(|e| &e.1).chain(self.more.values()) }
+    pub fn len(&self) -> usize { self.flat.len() + self.more.len() }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `Table` is a map, below and above `FLAT` entries, and its flat part never moves.
+    #[test]
+    fn table_is_a_map() {
+        let (mut t, mut want, mut x) = (Table::new(), BTreeMap::new(), 1u32);
+        t.insert(1000, 0); want.insert(1000, 0);
+        let p = t.flat.as_ptr();
+        for i in 0..20_000u32 {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            let k = x % if i % 4000 < 2000 { 300 } else { 40 };
+            if x >> 16 & 1 == 0 { assert_eq!(t.insert(k, i), want.insert(k, i)); } else { assert_eq!(t.remove(k), want.remove(&k)); }
+            assert_eq!((t.len(), t.get(k)), (want.len(), want.get(&k)));
+            assert_eq!(t.get_mut(k), want.get_mut(&k));
+        }
+        let (mut a, mut b): (Vec<_>, Vec<_>) = (t.values().collect(), want.values().collect());
+        a.sort(); b.sort();
+        assert_eq!(a, b);
+        assert!(p == t.flat.as_ptr() && t.flat.capacity() == FLAT);
+    }
 
     #[test]
     fn pushes_after_lock_room_do_not_move_the_table() {

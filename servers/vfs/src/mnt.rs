@@ -1371,9 +1371,9 @@ pub mod ns0 {
 // The table is global (there are no mount namespaces), small, and empty on
 // a normal boot: `ACTIVE` lets every path operation skip the lock then.
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use fscore::room::{copy, grown, lock_room, push};
+use fscore::room::{copy, grown, lock_room, push, Table};
 use spin::Mutex;
 
 /// Upper bound on alias mounts (one jail typically needs three or four).
@@ -1412,7 +1412,7 @@ static MNT_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::n
 /// removed/replaced, so an fd opened under it keeps them (Linux keeps the
 /// detached vfsmount alive until its last reference drops). An entry exists
 /// exactly while `refs > 0`: the last `mnt_unref` frees it.
-static MREFS: Mutex<BTreeMap<u32, (u32, Option<u8>)>> = Mutex::new(BTreeMap::new());
+static MREFS: Mutex<Table<(u32, Option<u8>)>> = Mutex::new(Table::new());
 
 fn next_id() -> u32 { (MNT_GEN.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff) | 0x8000_0000 }
 /// Is `id` an ns-0 mount generation id?
@@ -1420,7 +1420,8 @@ pub fn is_gen(id: u32) -> bool { id & 0x8000_0000 != 0 }
 /// An open file description now holds a reference on ns-0 mount `id`.
 pub fn mnt_ref(id: u32) {
     if !is_gen(id) { return; }
-    MREFS.lock().entry(id).or_insert((0, None)).0 += 1;
+    let mut d = MREFS.lock();
+    if let Some(e) = d.get_mut(id) { e.0 += 1; } else { d.insert(id, (1, None)); }
 }
 /// `mnt_ref`, for a file that resolved its path to mount `id` (flags `mfl`
 /// at resolution) and takes the reference only now. If the mount was
@@ -1435,15 +1436,15 @@ pub fn mnt_ref_at(id: u32, mfl: u8) {
     // live flags first, and `detach` (which may already have run, or may be
     // about to) overwrites this with the flags at removal. This also covers
     // `detach` running before the mount leaves ALIASES.
-    if let Some(e) = MREFS.lock().get_mut(&id) { if e.1.is_none() { e.1 = Some(mfl); } }
+    if let Some(e) = MREFS.lock().get_mut(id) { if e.1.is_none() { e.1 = Some(mfl); } }
 }
 /// The reference `mnt_ref` took is gone; the last one frees the record.
 pub fn mnt_unref(id: u32) {
     if !is_gen(id) { return; }
     let mut d = MREFS.lock();
-    if let Some(e) = d.get_mut(&id) {
+    if let Some(e) = d.get_mut(id) {
         e.0 -= 1;
-        if e.0 == 0 { d.remove(&id); }
+        if e.0 == 0 { d.remove(id); }
     }
 }
 /// Live records (for the leak check in /proc/mntselftest).
@@ -1451,7 +1452,7 @@ pub fn mrefs_len() -> usize { MREFS.lock().len() }
 fn detach(id: u32, flags: u8) {
     let flags = flags & ENFORCED;
     let mut d = MREFS.lock();
-    if let Some(e) = d.get_mut(&id) { if flags != 0 || e.1.is_some() { e.1 = Some(flags); } }
+    if let Some(e) = d.get_mut(id) { if flags != 0 || e.1.is_some() { e.1 = Some(flags); } }
 }
 /// Number of ns-0 mounts (aliases + self-binds) with nonzero flags.
 static FLAGGED: AtomicUsize = AtomicUsize::new(0);
@@ -1500,7 +1501,7 @@ pub fn mount_info(path: &[u8]) -> Option<(&'static str, u8)> {
 pub fn flags_by_id(id: u32) -> Option<u8> {
     for a in ALIASES.lock().iter() { if a.gen == id { return Some(a.flags & ENFORCED); } }
     for m in SELF_BINDS.lock().iter() { if m.2 == id { return Some(m.1 & ENFORCED); } }
-    MREFS.lock().get(&id).and_then(|d| d.1)
+    MREFS.lock().get(id).and_then(|d| d.1)
 }
 
 /// Replace the flags of the mount at exactly `mountpoint`. False when none is.
