@@ -3,7 +3,7 @@
 
 udevd runs and has looked at the devices of the boot; programs can send uevents to each other (`uevtest user`). A stick with one FAT32
 partition is plugged in: udevd knows its label, the permissions of the nodes in /dev are the kernel's, udisksctl lists it. The login user
-mounts it below /run/media and reads a file, cannot mount a built-in disk, and gio (what cosmic-files uses) shows the stick by its name.
+mounts it below /run/media and reads a file, cannot mount a built-in disk, nor mount anything from outside a local session, and gio (what cosmic-files uses) shows the stick by its name.
 It is pulled while mounted: the mount, the nodes and the udisks objects go away; a second stick, which says that its medium
 is not removable (as USB hard disks do), works. Then the guest starts again with a
 udevd that fails at once: the login comes up as before, udisksctl answers, and no process waits for udevd.
@@ -124,6 +124,12 @@ def main():
         o = user("mkdir -p /tmp/xr-udisks; XDG_RUNTIME_DIR=/tmp/xr-udisks dbus-run-session -- gio mount -l", 90)
         check("gio lists the volume by its label", "STICK1" in o, o)
 
+        # The same user, but not from a login: a service started it.
+        sh("mkdir -p /etc/service/udtest && printf '#!/bin/sh\\nexec >/tmp/udtest.out 2>&1\\n/bin/su leandro -c \"udisksctl mount "
+           f"--no-user-interaction -b /dev/{part}\"\\necho RC=$?\\nsv once .\\n' > /etc/service/udtest/run && chmod 755 /etc/service/udtest/run")
+        o = until("cat /tmp/udtest.out", lambda o: "RC=" in o and "cat:" not in o, 60)
+        sh("sv exit /etc/service/udtest; rm -rf /etc/service/udtest")
+        check("without a local session the user is refused", "Mounted" not in o and re.search(r"NotAuthorized|Not authorized", o) is not None, o)
         o = user(f"udisksctl mount -b /dev/{part}")
         m = re.search(r"Mounted /dev/\S+ at (/run/media/leandro/STICK1)\b", o)
         if check("the login user mounts it", m is not None, o):
@@ -133,6 +139,10 @@ def main():
         if check("the root disk is known", src is not None, builtin):
             o = user(f"udisksctl mount --no-user-interaction -b /dev/{src.group(1)}")
             check("a built-in disk is refused", "Mounted" not in o and re.search(r"NotAuthorized|AlreadyMounted|Not authorized|already mounted", o) is not None, o)
+
+            o = sh(f"udevadm info /dev/{src.group(1)}; echo MA''RK; udevadm info /dev/{part}; cat /run/udev/rules.d/75-system-disk.rules")
+            mine, _, stick = o.partition("MARK")
+            check("the disk the system runs from is the system's, the stick is not", "UDISKS_SYSTEM=1" in mine and "E: UDISKS_SYSTEM" not in stick, o)
 
         unplug(1)
         o = until(f"grep -c STICK1 /proc/mounts; test -e /dev/{disk} || echo NO''DE; test -L /dev/disk/by-label/STICK1 || echo NO''LINK",

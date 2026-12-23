@@ -9,4 +9,7 @@
 - `system-services/`, `services/` go to `/usr/local/share/dbus-1`, which both buses read before `/usr/share`: udisks2 and the gvfs
   volume monitors start through `udev-env`.
 
+The disk the system runs from belongs to the system, also when it is a USB stick or a card: `userland/svc/service/udevd/run` writes
+`/run/udev/rules.d/75-system-disk.rules`, which sets `UDISKS_SYSTEM` for it and its partitions, so that no user mounts its EFI partition.
+
 The service is `userland/svc/service/udevd`. Boot option `udev=0` turns it off; nothing else in the system waits for it.

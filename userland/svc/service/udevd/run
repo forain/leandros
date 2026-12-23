@@ -16,7 +16,29 @@ fi
 # /run can still have the data of an earlier boot.
 read -r boot < /proc/sys/kernel/random/boot_id
 rm -rf /run/udev
-mkdir -p /run/udev
+mkdir -p /run/udev/rules.d
+# The disks the system was started from and runs from are not removable media, even when they are a USB stick or a card: udisks2 then
+# asks for `...-system` actions, which are root's (UDISKS_SYSTEM; Linux distributions leave it to the administrator).
+# Theirs are the mounts there are now, other than those below the places for media, and the disk the kernel says it was loaded from.
+{
+    while read -r id parent dev root dir rest; do
+        case $dir in /run/media/*|/media/*|/mnt|/mnt/*) continue ;; esac
+        p=$(readlink -f "/sys/dev/block/$dev")
+        if [ ! -d "$p" ]; then
+            # a device number of the file system's own: go by the source
+            src=${rest#* - * }
+            src=$(readlink -f "${src%% *}")
+            case $src in /dev/*) p=$(readlink -f "/sys/class/block/${src#/dev/}") ;; *) continue ;; esac
+            [ -d "$p" ] || continue
+        fi
+        [ -e "$p/partition" ] && p=${p%/*}
+        p=${p#/sys}
+        echo "ACTION!=\"remove\", SUBSYSTEM==\"block\", DEVPATH==\"$p|$p/*\", ENV{UDISKS_SYSTEM}=\"1\""
+    done < /proc/self/mountinfo | sort -u
+    dmesg | sed -n 's/^.*\[BLK\] boot disk: [A-Za-z ]* \([0-9A-Fa-f-]*\)$/\1/p' | head -n 1 | while read -r id; do
+        [ -n "$id" ] && echo "ACTION!=\"remove\", SUBSYSTEM==\"block\", ENV{ID_PART_TABLE_UUID}==\"$id\", ENV{UDISKS_SYSTEM}=\"1\""
+    done
+} > /run/udev/rules.d/75-system-disk.rules
 # Coldplug: the events of the devices that were there before udevd. Then say that the data is complete (ports/udev/udev-env).
 (
     i=0

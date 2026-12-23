@@ -14,7 +14,8 @@
 //! more than its uid already has.
 //!
 //! On the system bus (lane fp-bus) the caller is usually a `system-bus-name`; its uid comes from the
-//! broker. fprintd's verify/enroll actions and mounting removable media are granted to any local uid, see `authorize`.
+//! broker. fprintd's verify/enroll actions are granted to any login user, mounting removable media to one whose process belongs
+//! to the active local session, see `authorize`. init knows the sessions (`session <pid>` on `/run/user/initctl`).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -83,13 +84,61 @@ async fn bus_name_uid(conn: &zbus::Connection, subject: &Subject) -> Option<u32>
     zbus::fdo::DBusProxy::new(conn).await.ok()?.get_connection_unix_user(name).await.ok()
 }
 
+/// The process behind a subject, when it can be named without a doubt. The bus is asked for a `system-bus-name`; for a
+/// `unix-process` the start time was compared by `subject_uid`.
+async fn subject_pid(conn: &zbus::Connection, subject: &Subject) -> Option<u32> {
+    match subject.0.as_str() {
+        "unix-process" => subject.1.get("pid").and_then(|v| {
+            u32::try_from(v.clone()).ok().or_else(|| i32::try_from(v.clone()).ok().and_then(|x| u32::try_from(x).ok()))
+        }),
+        "system-bus-name" => {
+            let name: String = subject.1.get("name").and_then(|v| String::try_from(v.clone()).ok())?;
+            let name = zbus::names::BusName::try_from(name).ok()?;
+            zbus::fdo::DBusProxy::new(conn).await.ok()?.get_connection_unix_process_id(name).await.ok()
+        }
+        _ => None,
+    }
+}
+
+/// Start time and real uid of a process.
+fn proc_id(pid: u32) -> Option<(u64, u32)> {
+    let start = stat_start_time(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let uid = status.lines().find_map(|l| l.strip_prefix("Uid:"))?.split_whitespace().next()?.parse().ok()?;
+    Some((start, uid))
+}
+
+/// Ask init whether `pid` belongs to the active local session. Blocking; init answers within its supervisor tick (~250 ms).
+fn init_says_active(pid: u32) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(crate::login1::INITCTL) else { return false };
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    if s.write_all(format!("session {pid}\n").as_bytes()).is_err() {
+        return false;
+    }
+    let mut reply = String::new();
+    let _ = s.read_to_string(&mut reply);
+    reply.trim() == "ok"
+}
+
+/// Does the subject, which runs as `uid`, belong to the active local session? No when anything about it is unclear.
+async fn in_active_session(conn: &zbus::Connection, subject: &Subject, uid: u32) -> bool {
+    let Some(pid) = subject_pid(conn, subject).await else { return false };
+    let Some(before) = proc_id(pid).filter(|p| p.1 == uid) else { return false };
+    let yes = tokio::task::spawn_blocking(move || init_says_active(pid)).await.unwrap_or(false);
+    // still the same process, and not another one that got its number
+    yes && proc_id(pid) == Some(before) && subject_pid(conn, subject).await == Some(pid)
+}
+
 /// Regular login uids: not system accounts, not nobody (65534) or the invalid uid.
 fn is_user_uid(uid: u32) -> bool {
     (1000..60000).contains(&uid)
 }
 
-/// What udisks2 asks before a user at the machine mounts, ejects or switches off a stick or a card (Linux's default rule: yes
-/// for the active local session). Disks that are built in ask `filesystem-mount-system` instead, which stays root-only, as do
+/// What udisks2 asks before a user at the machine mounts, ejects or switches off a stick or a card. Its policy file says yes
+/// for the active local session (`allow_active`) and the administrator's password for everyone else, e.g. over ssh; there is no
+/// way to ask for one here, so that is a no. Disks that are built in, and the one the system runs from (`UDISKS_SYSTEM`, see
+/// ports/udev), ask `filesystem-mount-system` instead, which stays root-only, as do
 /// formatting and mounting at a place of one's own choice; so nobody opens the EFI partition or another system this way.
 const REMOVABLE_MEDIA: [&str; 3] = [
     "org.freedesktop.udisks2.filesystem-mount",
@@ -97,15 +146,15 @@ const REMOVABLE_MEDIA: [&str; 3] = [
     "org.freedesktop.udisks2.power-off-drive",
 ];
 
-/// Static rule table. Removable media: see [`REMOVABLE_MEDIA`]. polkit always authorizes root. fprintd's actions: verifying and enrolling are granted to
+/// Static rule table; `active`: the caller belongs to the active local session. Removable media: see [`REMOVABLE_MEDIA`]. polkit always authorizes root. fprintd's actions: verifying and enrolling are granted to
 /// root and regular user uids only (not nobody, greeter-style or system uids). Enroll acts on the caller's own
 /// prints: fprintd only acts on another user after `setusername`, which stays root-only, so a non-root caller can
 /// never enroll for someone else. Everything else: root only.
-fn authorize(action_id: &str, uid: Option<u32>) -> bool {
+fn authorize(action_id: &str, uid: Option<u32>, active: bool) -> bool {
     match (action_id, uid) {
         (_, Some(0)) => true,
         ("net.reactivated.fprint.device.verify" | "net.reactivated.fprint.device.enroll", Some(u)) => is_user_uid(u),
-        (a, Some(u)) if REMOVABLE_MEDIA.contains(&a) => is_user_uid(u),
+        (a, Some(u)) if REMOVABLE_MEDIA.contains(&a) => active && is_user_uid(u),
         _ => false,
     }
 }
@@ -167,7 +216,11 @@ impl Authority {
             Some(u) => Some(u),
             None => bus_name_uid(conn, &subject).await,
         };
-        let authorized = authorize(&action_id, uid);
+        let active = match uid {
+            Some(u) if u != 0 && REMOVABLE_MEDIA.contains(&action_id.as_str()) => in_active_session(conn, &subject, u).await,
+            _ => false,
+        };
+        let authorized = authorize(&action_id, uid, active);
         log(format_args!(
             "CheckAuthorization {action_id} subject={} uid={uid:?} -> {}",
             subject.0,
@@ -220,7 +273,7 @@ pub async fn serve(builder: zbus::connection::Builder<'_>) -> zbus::Result<zbus:
 
 #[cfg(test)]
 mod tests {
-    use super::{authorize, stat_start_time, subject_uid, Subject};
+    use super::{authorize, proc_id, stat_start_time, subject_uid, Subject};
     use std::collections::HashMap;
     use zbus::zvariant::Value;
 
@@ -257,43 +310,52 @@ mod tests {
     }
 
     #[test]
+    fn a_process_is_known_by_start_time_and_uid() {
+        let me = proc_id(std::process::id()).unwrap();
+        // SAFETY: plain libc getter.
+        assert_eq!(me.1, unsafe { libc::getuid() });
+        assert_eq!(proc_id(u32::MAX), None);
+    }
+
+    #[test]
     fn users_may_mount_removable_media_only() {
         let u = Some(1000);
         for a in ["filesystem-mount", "eject-media", "power-off-drive"] {
             let a = format!("org.freedesktop.udisks2.{a}");
-            assert!(authorize(&a, u) && authorize(&a, Some(0)));
-            assert!(!authorize(&a, Some(65534)) && !authorize(&a, None));
+            assert!(authorize(&a, u, true) && authorize(&a, Some(0), false));
+            assert!(!authorize(&a, u, false), "not from a session that is remote or not on the screen");
+            assert!(!authorize(&a, Some(65534), true) && !authorize(&a, None, true));
         }
         for a in ["filesystem-mount-system", "filesystem-mount-other-seat", "filesystem-fstab", "modify-device", "modify-device-system", "open-device"] {
-            assert!(!authorize(&format!("org.freedesktop.udisks2.{a}"), u));
+            assert!(!authorize(&format!("org.freedesktop.udisks2.{a}"), u, true));
         }
     }
 
     #[test]
     fn system_and_nobody_uids_get_nothing() {
         for u in [1u32, 999, 65534, u32::MAX] {
-            assert!(!authorize("net.reactivated.fprint.device.verify", Some(u)));
-            assert!(!authorize("net.reactivated.fprint.device.enroll", Some(u)));
+            assert!(!authorize("net.reactivated.fprint.device.verify", Some(u), false));
+            assert!(!authorize("net.reactivated.fprint.device.enroll", Some(u), false));
         }
     }
 
     #[test]
     fn root_is_always_authorized() {
-        assert!(authorize("net.reactivated.fprint.device.setusername", Some(0)));
-        assert!(authorize("org.example.anything", Some(0)));
+        assert!(authorize("net.reactivated.fprint.device.setusername", Some(0), false));
+        assert!(authorize("org.example.anything", Some(0), false));
     }
 
     #[test]
     fn fprint_verify_and_enroll_open_to_local_users() {
-        assert!(authorize("net.reactivated.fprint.device.verify", Some(1000)));
-        assert!(authorize("net.reactivated.fprint.device.enroll", Some(1000)));
+        assert!(authorize("net.reactivated.fprint.device.verify", Some(1000), false));
+        assert!(authorize("net.reactivated.fprint.device.enroll", Some(1000), false));
     }
 
     #[test]
     fn everything_else_is_root_only_or_unknown_caller_denied() {
-        assert!(!authorize("net.reactivated.fprint.device.setusername", Some(1000)));
-        assert!(!authorize("org.freedesktop.login1.reboot", Some(1000)));
-        assert!(!authorize("net.reactivated.fprint.device.verify", None));
-        assert!(!authorize("org.example.anything", None));
+        assert!(!authorize("net.reactivated.fprint.device.setusername", Some(1000), false));
+        assert!(!authorize("org.freedesktop.login1.reboot", Some(1000), false));
+        assert!(!authorize("net.reactivated.fprint.device.verify", None, false));
+        assert!(!authorize("org.example.anything", None, false));
     }
 }
