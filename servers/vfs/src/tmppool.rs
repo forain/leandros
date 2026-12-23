@@ -513,6 +513,18 @@ impl TmpPool {
         self.fsck("set_path");
     }
 
+    /// New paths for named slots, all at once: one may get the path that another one has. A directory comes before what is in it,
+    /// and all of that is there too. Callers have length-checked.
+    pub(crate) fn set_paths(&mut self, moves: alloc::vec::Vec<(usize, alloc::vec::Vec<u8>)>) {
+        for (i, _) in moves.iter().rev() { self.index_remove(*i); }
+        for (i, path) in moves {
+            self.e[i].on = crate::tmp_mnt_of(&path);
+            self.e[i].path = path;
+            self.index_insert(i);
+        }
+        self.fsck("set_paths");
+    }
+
     /// Does named directory slot `dir` have any named child?
     #[inline] pub(crate) fn has_children(&self, dir: usize) -> bool { self.first[dir] != NIL }
 
@@ -687,5 +699,48 @@ impl TmpPool {
         if self.used.len() * 64 != cap { bad += 1; }
         if self.table.len() != if cap == 0 { 0 } else { cap * 2 } { bad += 1; }
         bad
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    fn pool(names: &[(&[u8], bool)]) -> TmpPool {
+        let mut t = TmpPool::new();
+        assert!(t.grow_to(FIRST_CAP));
+        for (i, (path, dir)) in names.iter().enumerate() {
+            (t.e[i].in_use, t.e[i].is_dir, t.e[i].path) = (true, *dir, path.to_vec());
+            t.used[i / 64] |= 1 << (i % 64);
+            t.count += 1;
+            t.index_insert(i);
+        }
+        assert_eq!(t.verify(), 0);
+        t
+    }
+
+    /// Two directories with the same names in them, one with a directory more, change places, and then with a file.
+    #[test]
+    fn exchange() {
+        let mut t = pool(&[(b"/tmp/a", true), (b"/tmp/a/s", true), (b"/tmp/a/s/f", false), (b"/tmp/b", true), (b"/tmp/b/s", true),
+                           (b"/tmp/b/s/f", false), (b"/tmp/b/s/d", true), (b"/tmp/q", true), (b"/tmp/q/x", false)]);
+        let mut swap = |a: usize, b: usize| {
+            let (pa, pb) = (t.e[a].path.clone(), t.e[b].path.clone());
+            let mut m: Vec<(usize, Vec<u8>)> = Vec::new();
+            for (top, from, to) in [(a, &pa, &pb), (b, &pb, &pa)] {
+                for i in core::iter::once(top).chain(t.subtree(top)) { m.push((i, [&to[..], &t.e[i].path[from.len()..]].concat())); }
+            }
+            t.set_paths(m);
+            assert_eq!(t.verify(), 0);
+        };
+        swap(0, 3);
+        swap(0, 8);
+        // 0 is /tmp/q/x now, 3 is /tmp/a, and the file 8 is /tmp/b.
+        for (p, i) in [(&b"/tmp/q/x/s/f"[..], 2), (b"/tmp/a/s/f", 5), (b"/tmp/a/s/d", 6), (b"/tmp/b", 8), (b"/tmp/q/x", 0)] {
+            assert_eq!(t.find(p), Some(i));
+        }
+        assert!(t.find(b"/tmp/b/s").is_none() && t.find(b"/tmp/q/x/s/d").is_none());
+        assert_eq!((t.dir_nlink(7), t.dir_nlink(4), t.dir_nlink(1), t.root_nlink(0)), (3, 3, 2, 4));
     }
 }

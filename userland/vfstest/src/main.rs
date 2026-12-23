@@ -1243,7 +1243,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_poll\0", 4) { failures += 1; }
     if !test_fifo_on(b"/tmp", b"fifo_tmpfs_reuse\0", 5) { failures += 1; }
     if !test_rename_unsupported_flags(b"/home/.vfstest", b"rename_flags_einval_f2fs\0", &[4, 5, 3, 6, 8]) { failures += 1; }
-    if !test_rename_unsupported_flags(b"/tmp", b"rename_flags_einval_tmpfs\0", &[2, 4]) { failures += 1; }
+    if !test_rename_unsupported_flags(b"/tmp", b"rename_flags_einval_tmpfs\0", &[4]) { failures += 1; }
+    if !test_rename_exchange(b"/tmp", b"rename_exchange_tmpfs\0") { failures += 1; }
     if !test_rename_exchange(b"/home/.vfstest", b"rename_exchange_f2fs\0") { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_priv\0", 0) { failures += 1; }
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_priv\0", 0) { failures += 1; }
@@ -1568,8 +1569,8 @@ unsafe fn test_rename_replace(dir: &[u8], name: &[u8]) -> bool {
     report(name, noreplace_ok)
 }
 
-/// renameat2 flags the filesystem does not implement (the old tmpfs: RENAME_EXCHANGE and RENAME_WHITEOUT; f2fs: only the
-/// latter), and combinations no filesystem takes, are EINVAL and overwrite nothing (lane memfs: a symlink out of memfs used
+/// renameat2 flags the filesystem does not implement (the old tmpfs and f2fs:
+/// RENAME_WHITEOUT), and combinations no filesystem takes, are EINVAL and overwrite nothing (lane memfs: a symlink out of memfs used
 /// to reach these with the flags ignored).
 unsafe fn test_rename_unsupported_flags(dir: &[u8], name: &[u8], flags: &[usize]) -> bool {
     let mut a = [0u8; 64]; let mut b = [0u8; 64];

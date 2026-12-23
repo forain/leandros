@@ -86,8 +86,8 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
 * **Per-inode io lock.** `write_at`, size changes, punch and fallocate of one inode serialise on `Node::io`; a
   write that finishes after its inode was reaped drops the cache pages it left under that key.
 * **Rename flags.** The syscall gate (`memfs_server::covers` on the path text) is only an early-out: f2fs
-  `handle_rename`, the old tmpfs `tmpfs_rename` and `devfs_rename` return EINVAL for any flag but NOREPLACE, so a
-  symlink out of memfs cannot reach them with EXCHANGE/WHITEOUT. RENAME_WHITEOUT needs no CAP_MKNOD.
+  `handle_rename`, the old tmpfs `tmpfs_rename` and `devfs_rename` return EINVAL for the flags they do not have (the old tmpfs
+  and f2fs know EXCHANGE since December 2026, neither WHITEOUT), so a symlink out of memfs reaches them with no others. RENAME_WHITEOUT needs no CAP_MKNOD.
 * **set-group-ID.** `Cx::strip_sgid` is Linux `mode_strip_sgid` (memfs create path). f2fs has no set-group-ID
   directory handling at all (not changed here).
 * **Mounts.** `umount` is EBUSY with open files, mappings (pins) or a task cwd inside; `MNT_DETACH` removes the path

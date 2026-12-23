@@ -739,8 +739,7 @@ static void t_exchange(void)
     int wd = watch(ifd, "exd", IN_MOVE_SELF | IN_DELETE_SELF | IN_CREATE), wf = watch(ifd, "y/exf", IN_MOVE_SELF | IN_DELETE_SELF | IN_MODIFY);
     char pa[128], pb[128]; path(pa, "exd"); path(pb, "y/exf");
     if (syscall(SYS_renameat2, AT_FDCWD, pa, AT_FDCWD, pb, 2) != 0) {
-        /* The tmpfs pool has no exchange. */
-        if (errno == EINVAL && strcmp(tg, "@f2fs")) printf("t_exchange%s: SKIP (no RENAME_EXCHANGE here)\n", tg);
+        if (errno == EINVAL && *tg && strcmp(tg, "@f2fs")) printf("t_exchange%s: SKIP (no RENAME_EXCHANGE here)\n", tg);
         else report("t_exchange", 0);
         close(ifd); rmdir(pa); unlink(pb);
         return;
