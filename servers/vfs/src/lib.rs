@@ -594,9 +594,11 @@ impl TmpVmo {
 /// kernel/user `dst`, page by page; holes (no VMO at all, a 0 entry, or past
 /// the page list) read as zeros.
 ///
-/// `dst` is the caller's buffer and TMP_FILES/TMP_VMOS are held, so the copy
-/// is fault-tolerant (see `sched::uaccess`): false = a fault stopped it.
-unsafe fn vmo_copy_out(vmo: Option<&TmpVmo>, off: usize, dst: *mut u8, n: usize) -> bool {
+/// `dst` may be the caller's buffer, and TMP_FILES/TMP_VMOS are held: no page
+/// of it is brought in here (that may read a file and sleep, or need these
+/// very locks). Returns the bytes copied, fewer than `n` when a page of `dst`
+/// is absent: see `tmp_read_bounce`.
+unsafe fn vmo_copy_out(vmo: Option<&TmpVmo>, off: usize, dst: *mut u8, n: usize) -> usize {
     let mut done = 0usize;
     while done < n {
         let pos  = off + done;
@@ -606,17 +608,19 @@ unsafe fn vmo_copy_out(vmo: Option<&TmpVmo>, off: usize, dst: *mut u8, n: usize)
         let phys = vmo.map_or(0, |v| v.page(page));
         let src  = if phys == 0 { TMP_ZERO_PAGE.as_ptr().add(poff) }
                    else { (mm::phys_to_virt(phys) + poff) as *const u8 };
-        if sched::uaccess::copy_raw(dst.add(done), src, cnt) != 0 { return false; }
-        done += cnt;
+        let left = sched::uaccess::copy_raw_nofault(dst.add(done), src, cnt);
+        done += cnt - left;
+        if left != 0 { break; }
     }
-    true
+    done
 }
 
 /// Copy `n` bytes from `src` into the file at logical offset `off`,
 /// allocating hole pages on the way. Returns the bytes copied — fewer than
-/// `n` only when a page could not be allocated after some progress — or a
-/// negative errno when nothing was copied (ENOSPC/ENOMEM from the allocator,
-/// EFAULT from a faulting `src`).
+/// `n` only when, after some progress, a page could not be allocated or a page
+/// of `src` is absent — or a negative errno when nothing was copied
+/// (ENOSPC/ENOMEM from the allocator, EFAULT for an absent page of `src`: the
+/// tmpfs locks are held, so none is brought in here, see `tmp_write_bounce`).
 unsafe fn vmo_copy_in(vmo: &mut TmpVmo, off: usize, src: *const u8, n: usize,
                       check_budget: bool) -> Result<usize, i64> {
     let mut done = 0usize;
@@ -630,10 +634,136 @@ unsafe fn vmo_copy_in(vmo: &mut TmpVmo, off: usize, src: *const u8, n: usize,
             Err(e) => return if done > 0 { Ok(done) } else { Err(e) },
         };
         let dst = (mm::phys_to_virt(phys) + poff) as *mut u8;
-        if sched::uaccess::copy_raw(dst, src.add(done), cnt) != 0 { return Err(-14); }
-        done += cnt;
+        let left = sched::uaccess::copy_raw_nofault(dst, src.add(done), cnt);
+        done += cnt - left;
+        if left != 0 { return if done > 0 { Ok(done) } else { Err(-14) }; }
     }
     Ok(done)
+}
+
+/// The next bytes of a read whose destination has an absent page: they go
+/// through a buffer on the stack, and the page is brought in with no lock
+/// held. Returns the bytes delivered, 0 when the page cannot be brought in.
+#[cold]
+#[inline(never)]
+fn tmp_read_bounce(idx: usize, off: usize, dst: *mut u8, n: usize) -> usize {
+    let mut b = [0u8; 4096];
+    let n = {
+        let tmp = TMP_FILES.lock();
+        let vmos = TMP_VMOS.lock();
+        let n = n.min(4096 - off % 4096).min(tmp[idx].len.saturating_sub(off));
+        // SAFETY: `b` holds a page.
+        unsafe { vmo_copy_out(vmos[idx].as_ref(), off, b.as_mut_ptr(), n) }
+    };
+    // SAFETY: the caller's buffer; the copy survives a fault.
+    n - unsafe { sched::uaccess::copy_raw(dst, b.as_ptr(), n) }
+}
+
+/// The next bytes of a write whose source has an absent page: read into a
+/// buffer on the stack with no lock held, then handed to `round`. Always
+/// progress, however often the page leaves again. EFAULT when it cannot be
+/// brought in.
+#[cold]
+#[inline(never)]
+fn tmp_write_bounce(src: *const u8, n: usize, round: &dyn Fn(*const u8, usize) -> Result<TmpWrote, i64>) -> Result<TmpWrote, i64> {
+    let mut b = [0u8; 4096];
+    let n = n.min(4096);
+    // SAFETY: the caller's buffer; the copy survives a fault.
+    let n = n - unsafe { sched::uaccess::copy_raw(b.as_mut_ptr(), src, n) };
+    if n == 0 { return Err(-14); }
+    let mut w = round(b.as_ptr(), n)?;
+    // Cut at a limit or short of pages: that ends the write. Otherwise the rest of the source is still to come.
+    w.last = w.n < n;
+    Ok(w)
+}
+
+/// What one round of a tmpfs write did.
+struct TmpWrote {
+    n: usize,
+    /// The offset after the bytes written.
+    end: usize,
+    /// All that the file may take was written (a limit cut the request, or it is complete).
+    last: bool,
+}
+
+/// One round of a write to a built-in tmpfs file, under the tmpfs locks. `share`: the shared description whose offset is
+/// used and advanced; else the bytes go to `at` (or to the end of the file with `append`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn tmp_write_round(pid: u32, idx: usize, at: usize, share: Option<usize>, append: bool, fsize: u64,
+                   kill_setid: Option<&xattr::Cred>, buf: *const u8, count: usize) -> Result<TmpWrote, i64> {
+    let mut tmp = TMP_FILES.lock();
+    if let Some(c) = kill_setid { tmp_kill_setid(&mut tmp, idx, c); }
+    let mut vmos = TMP_VMOS.lock();
+    // The starting offset is read under TMP_FILES and the shared one
+    // advanced before it is released, so writers sharing a description
+    // (or appending) never land on the same bytes.
+    let cur = if append { tmp[idx].len }
+              else if let Some(d) = share { TMP_OFDS.lock()[d].pos }
+              else { at };
+    // EFBIG at the file-size limit, and a write straddling it is cut
+    // short there (Linux generic_write_checks).
+    if cur >= MAX_TMP_FILE_SIZE { return Err(-27); } // EFBIG
+    let mut want = count.min(MAX_TMP_FILE_SIZE - cur);
+    if fsize != sched::task::RLIM_INFINITY {
+        if cur as u64 >= fsize {
+            drop(vmos); drop(tmp);
+            let _ = sched::fsize_check(pid, fsize, cur as u64, want); // SIGXFSZ
+            return Err(-27);
+        }
+        want = want.min((fsize - cur as u64) as usize);
+    }
+    let len = tmp[idx].len;
+    // size= of a tmpfs mount: cap the write at the instance's limit.
+    if let Some(n) = mnt::ns0::tmpfs_inst_of(tmp[idx].path()) {
+        let limit = tmpfs_inst_attr(n).1;
+        if limit != 0 {
+            let used = tmpfs_inst_used_pages(&*tmp, &vmos[..], n);
+            let first = cur / 4096;
+            let last = (cur + want.max(1) - 1) / 4096;
+            let have = |p: usize| vmos[idx].as_ref().map_or(false, |v| v.page(p) != 0);
+            let mut fresh = 0;
+            for p in first..=last { if !have(p) { fresh += 1; } }
+            if used + fresh > limit {
+                // Fit what the remaining room allows, else ENOSPC.
+                let room = limit.saturating_sub(used);
+                let mut fit_end = cur;
+                let mut p = first;
+                let mut r = room;
+                while p <= last {
+                    if !have(p) { if r == 0 { break; } r -= 1; }
+                    fit_end = (p + 1) * 4096;
+                    p += 1;
+                }
+                let allowed = fit_end.saturating_sub(cur).min(want);
+                if allowed == 0 { return Err(-28); }
+                want = allowed;
+            }
+        }
+    }
+    let vmo = vmos[idx].get_or_insert_with(|| { let mut v = TmpVmo::new_owned(false); v.len = len; v });
+    // Pages are allocated as the bytes land (F_SEAL_WRITE/GROW are out
+    // of scope — not enforced here). A borrowed (dmabuf) VMO never
+    // grows: a write past the frames the DRM layer lent us is ENOSPC.
+    // Writing past EOF leaves a hole; whatever stale bytes sit between
+    // the old EOF and `cur` inside an existing page are zeroed first.
+    if vmo.is_memfd {
+        // memfd seals: WRITE / FUTURE_WRITE refuse every write, GROW
+        // refuses one that would extend the file (Linux: EPERM).
+        if vmo.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 && want > 0 {
+            return Err(-1);
+        }
+        if vmo.seals & F_SEAL_GROW != 0 && cur + want > len && want > 0 {
+            return Err(-1);
+        }
+    }
+    if cur > len { vmo_zero_range(vmo, len, cur); }
+    let n = unsafe { vmo_copy_in(vmo, cur, buf, want, true) }?;
+    let new_pos = cur + n;
+    if new_pos > len { vmo.len = new_pos; tmp[idx].len = new_pos; }
+    tmp_touch_mtime(&mut tmp[idx]);
+    if let Some(d) = share { TMP_OFDS.lock()[d].pos = new_pos; }
+    Ok(TmpWrote { n, end: new_pos, last: n == want })
 }
 
 /// Zero bytes `[from, to)` of whatever frames back that range (HHDM only);
@@ -717,8 +847,7 @@ fn tmp_read_kernel(tmp: &TmpPool, owner: usize, off: usize, out: &mut [u8]) -> u
     if off >= len { return 0; }
     let n = (len - off).min(out.len());
     let vmos = TMP_VMOS.lock();
-    if !unsafe { vmo_copy_out(vmos[owner].as_ref(), off, out.as_mut_ptr(), n) } { return 0; }
-    n
+    unsafe { vmo_copy_out(vmos[owner].as_ref(), off, out.as_mut_ptr(), n) }
 }
 
 /// Kernel-buffer write into a tmpfs file at `off`, extending EOF (loop
@@ -12398,8 +12527,19 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
                 n = n.min((vmo.pages.len() * 4096).saturating_sub(cur));
                 if n == 0 { return val_reply(0); }
             }
-            if !unsafe { vmo_copy_out(vmos[idx].as_ref(), cur, buf, n) } { return err_reply(-14); }
+            let mut done = unsafe { vmo_copy_out(vmos[idx].as_ref(), cur, buf, n) };
             drop(vmos);
+            if done < n {
+                drop(tmp);
+                while done < n {
+                    let k = tmp_read_bounce(idx, cur + done, unsafe { buf.add(done) }, n - done);
+                    if k == 0 { break; }
+                    done += k;
+                }
+                tmp = TMP_FILES.lock();
+                if done == 0 { return if tmp[idx].len > cur { err_reply(-14) } else { val_reply(0) }; } // else truncated meanwhile
+                n = done;
+            }
             // relatime: a real read happened, so consider bumping atime.
             let now = sched::clock_ts();
             if relatime_needs_update(tmp[idx].atime, tmp[idx].mtime, tmp[idx].ctime, now) {
@@ -13039,83 +13179,26 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             let kcred = if setid { cred_of(pid) } else { xattr::Cred::ROOT };
             // RLIMIT_FSIZE (RUN_QUEUE: before the tmpfs locks).
             let fsize = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
-            let mut tmp = TMP_FILES.lock();
-            if setid { tmp_kill_setid(&mut tmp, idx, &kcred); }
-            let mut vmos = TMP_VMOS.lock();
-            // The starting offset is read under TMP_FILES and the shared one
-            // advanced before it is released, so writers sharing a description
-            // (or appending) never land on the same bytes.
-            let cur = if append { tmp[idx].len }
-                      else if let Some(o) = at { o }
-                      else if ofd != 0 { TMP_OFDS.lock()[ofd as usize].pos }
-                      else { tmp_pos_get(&kind) };
-            // EFBIG at the file-size limit, and a write straddling it is cut
-            // short there (Linux generic_write_checks).
-            if cur >= MAX_TMP_FILE_SIZE { return err_reply(-27); } // EFBIG
-            let mut want = count.min(MAX_TMP_FILE_SIZE - cur);
-            if fsize != sched::task::RLIM_INFINITY {
-                if cur as u64 >= fsize {
-                    drop(vmos); drop(tmp);
-                    let _ = sched::fsize_check(pid, fsize, cur as u64, want); // SIGXFSZ
-                    return err_reply(-27);
-                }
-                want = want.min((fsize - cur as u64) as usize);
-            }
-            let len = tmp[idx].len;
-            // size= of a tmpfs mount: cap the write at the instance's limit.
-            if let Some(n) = mnt::ns0::tmpfs_inst_of(tmp[idx].path()) {
-                let limit = tmpfs_inst_attr(n).1;
-                if limit != 0 {
-                    let used = tmpfs_inst_used_pages(&*tmp, &vmos[..], n);
-                    let first = cur / 4096;
-                    let last = (cur + want.max(1) - 1) / 4096;
-                    let have = |p: usize| vmos[idx].as_ref().map_or(false, |v| v.page(p) != 0);
-                    let mut fresh = 0;
-                    for p in first..=last { if !have(p) { fresh += 1; } }
-                    if used + fresh > limit {
-                        // Fit what the remaining room allows, else ENOSPC.
-                        let room = limit.saturating_sub(used);
-                        let mut fit_end = cur;
-                        let mut p = first;
-                        let mut r = room;
-                        while p <= last {
-                            if !have(p) { if r == 0 { break; } r -= 1; }
-                            fit_end = (p + 1) * 4096;
-                            p += 1;
-                        }
-                        let allowed = fit_end.saturating_sub(cur).min(want);
-                        if allowed == 0 { return err_reply(-28); }
-                        want = allowed;
-                    }
+            let share = (ofd != 0 && at.is_none()).then_some(ofd as usize);
+            let base = at.unwrap_or_else(|| if share.is_some() { 0 } else { tmp_pos_get(&kind) });
+            // One round writes everything, unless a page of the source left
+            // again after the caller brought it in.
+            let (mut done, mut new_pos) = (0usize, 0usize);
+            while done < count {
+                let from = unsafe { (buf as *const u8).add(done) };
+                let round = |src: *const u8, n: usize| tmp_write_round(pid, idx, base + done, share, append, fsize,
+                                                                      setid.then_some(&kcred), src, n);
+                let r = match round(from, count - done) {
+                    Err(-14) => tmp_write_bounce(from, count - done, &round),
+                    r => r,
+                };
+                match r {
+                    Ok(w) => { done += w.n; new_pos = w.end; if w.last { break; } }
+                    Err(e) if done == 0 => return make_reply(e),
+                    Err(_) => break,
                 }
             }
-            let vmo = vmos[idx].get_or_insert_with(|| { let mut v = TmpVmo::new_owned(false); v.len = len; v });
-            // Pages are allocated as the bytes land (F_SEAL_WRITE/GROW are out
-            // of scope — not enforced here). A borrowed (dmabuf) VMO never
-            // grows: a write past the frames the DRM layer lent us is ENOSPC.
-            // Writing past EOF leaves a hole; whatever stale bytes sit between
-            // the old EOF and `cur` inside an existing page are zeroed first.
-            if vmo.is_memfd {
-                // memfd seals: WRITE / FUTURE_WRITE refuse every write, GROW
-                // refuses one that would extend the file (Linux: EPERM).
-                if vmo.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 && want > 0 {
-                    return err_reply(-1);
-                }
-                if vmo.seals & F_SEAL_GROW != 0 && cur + want > len && want > 0 {
-                    return err_reply(-1);
-                }
-            }
-            if cur > len { vmo_zero_range(vmo, len, cur); }
-            let n = match unsafe { vmo_copy_in(vmo, cur, buf, want, true) } {
-                Ok(n) => n,
-                Err(e) => return make_reply(e),
-            };
-            let new_pos = cur + n;
-            if new_pos > len { vmo.len = new_pos; tmp[idx].len = new_pos; }
-            tmp_touch_mtime(&mut tmp[idx]);
-            if ofd != 0 && at.is_none() { TMP_OFDS.lock()[ofd as usize].pos = new_pos; }
-            drop(vmos);
-            drop(tmp);
+            let n = done;
             if at.is_some() { return val_reply(n as u64); }
             tmp_pos_store(pid, fd, id, kind, new_pos);
             val_reply(n as u64)

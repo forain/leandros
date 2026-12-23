@@ -525,7 +525,8 @@ pub unsafe fn copy_raw(dst: *mut u8, src: *const u8, len: usize) -> usize {
 #[inline]
 pub unsafe fn copy_raw_nofault(dst: *mut u8, src: *const u8, len: usize) -> usize {
     if len == 0 { return 0; }
-    if mm::failinj::fail(mm::failinj::UACCESS) { return len; }
+    // Injected only where a page can be absent: a kernel buffer always is there.
+    if (src as usize).min(dst as usize) < USER_END && mm::failinj::fail(mm::failinj::UACCESS) { return len; }
     mm::paging::tlb_ack_copy();
     __uaccess_nf_copy(dst, src, len)
 }
