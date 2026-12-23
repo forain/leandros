@@ -19042,17 +19042,19 @@ fn tmp_setxattr_local(tmp: &mut TmpPool, owner: usize, cred: &xattr::Cred,
         };
         if idx == xattr::IDX_ACL_ACCESS {
             let bits = xattr::acl_mode_bits(&summary) as u32 & 0o777;
+            // Set-gid goes unless the caller is in the file's group (Linux posix_acl_update_mode).
+            let mode = (e.mode & !0o7777) | xattr::chmod_filter_mode_c(cred, &meta, (e.mode & 0o7000) | bits);
             if xattr::acl_is_trivial(&summary) {
                 // Fully representable as mode bits: fold into the mode and store
                 // nothing (Linux drops a trivial access ACL).
-                e.mode = (e.mode & !0o777) | bits;
+                e.mode = mode;
                 let _ = xattr::remove(&mut xa[..], xattr::IDX_ACL_ACCESS, b"");
                 return ok_reply();
             }
             if let Err(er) = xattr::set(&mut xa[..], idx, suf, val, flags) {
                 return err_reply(-er);
             }
-            e.mode = (e.mode & !0o777) | bits;
+            e.mode = mode;
             return ok_reply();
         }
         // IDX_ACL_DEFAULT: the dir-only guard already ran in may_write_xattr.
