@@ -111,6 +111,8 @@ pub struct SchedSlot {
     /// `monotonic_ns()` at that syscall's entry (lane procfix `sc_saved_t0`).
     pub sc_t0: AtomicU64,
     pub sc_nr: AtomicU32,
+    /// When the hung-ready watchdog last reported the task (`scan_check`).
+    pub hung_said: AtomicU64,
     /// Dispatch-in-flight state, on its own cache line (see `RunAcct`).
     pub run: RunAcct,
     // ── line 4: per-thread rusage (lane procfs) ──
@@ -667,11 +669,12 @@ pub(crate) fn scan_check(idx: usize, t: &Task, now_ns: u64, idle_cpu: bool, filt
     crate::fsctx::check(idx, t);
     if t.state == TaskState::Ready && s.on_cpu.load(Ordering::Relaxed) == 0 && idle_cpu && !filtered {
         let since = s.ready_since.load(Ordering::Relaxed);
-        if now_ns.saturating_sub(since) > 1_000_000_000 {
+        // Reported once per second per task. `ready_since` stays as it is: the pick reads it (`RqGuard::overdue`).
+        if now_ns.saturating_sub(since.max(s.hung_said.load(Ordering::Relaxed))) > 1_000_000_000 {
             HUNG_READY.fetch_add(1, Ordering::Relaxed);
             HUNG_READY_PID.store(t.pid, Ordering::Relaxed);
             crate::cpuq::READY_WAIT_MAX_NS.fetch_max(now_ns.saturating_sub(since), Ordering::Relaxed);
-            s.ready_since.store(now_ns, Ordering::Relaxed); // once per second per task
+            s.hung_said.store(now_ns, Ordering::Relaxed);
             // At most one console line a second in all: this runs under
             // every scheduler lock and a serial line is slow (TCG).
             static LAST_PRINT: AtomicU64 = AtomicU64::new(0);
