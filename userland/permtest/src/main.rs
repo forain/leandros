@@ -947,6 +947,34 @@ unsafe fn case_default_acl_other_denied(root: &[u8]) -> bool {
     step(fails_with(open(f.as_ptr(), O_RDONLY, 0) as isize, EACCES), b"unnamed user is denied by the inherited ACL")
 }
 
+/// The owner of a set-gid file of a group they are not in sets an access ACL: set-gid goes, with and without group execute
+/// (Linux posix_acl_update_mode). The files and their modes come from `sgid_files`.
+unsafe fn case_acl_drops_setgid(root: &[u8]) -> bool {
+    let mut ok = true;
+    for f in [p!(root, b"/sgidx\0"), p!(root, b"/sgidn\0")] {
+        ok &= step(stat_mode(f.as_ptr()) & 0o2000 != 0, b"set-gid is there before");
+        ok &= step(set_acl_x_for_user(f.as_ptr()), b"the owner sets an ACL");
+        ok &= step(stat_mode(f.as_ptr()) & 0o7777 == 0o710, b"set-gid is gone, the mode is the ACL's");
+    }
+    ok
+}
+/// The same by a member of the file's group, and by root: set-gid stays.
+unsafe fn case_acl_keeps_setgid(root: &[u8]) -> bool {
+    let f = p!(root, b"/sgidx\0");
+    let mut ok = step(set_acl_x_for_user(f.as_ptr()), b"set an ACL");
+    ok &= step(stat_mode(f.as_ptr()) & 0o7777 == 0o2710, b"set-gid stays");
+    ok
+}
+/// `sgidx` 02755 and `sgidn` 02644, both owned by the user and the group 44.
+unsafe fn sgid_files(root: &[u8]) -> bool {
+    let mut ok = true;
+    for (f, m) in [(p!(root, b"/sgidx\0"), 0o2755), (p!(root, b"/sgidn\0"), 0o2644)] {
+        unlink(f.as_ptr());
+        ok &= create(f.as_ptr(), 0o600) && raw_lchown(f.as_ptr(), UID_USER, GID_VIDEO) == 0 && chmod(f.as_ptr(), m) == 0;
+    }
+    step(ok, b"set-gid files")
+}
+
 // ── driver ───────────────────────────────────────────────────────────────────
 
 unsafe fn run_matrix(root: &[u8], tag: &[u8], with_sockets: bool, with_exec: bool) -> u32 {
@@ -1043,6 +1071,20 @@ unsafe fn run_matrix(root: &[u8], tag: &[u8], with_sockets: bool, with_exec: boo
     case!(b"default_acl_inherit", UID_USER, case_default_acl_inherit);
     case!(b"default_acl_named_user", UID_OTHER, case_default_acl_named_user);
     case!(b"default_acl_other_denied", 1002, case_default_acl_other_denied);
+
+    let mut sg = sgid_files(root);
+    case!(b"acl_drops_setgid", UID_USER, case_acl_drops_setgid);
+    sg &= sgid_files(root);
+    {
+        let n = named(b"acl_keeps_setgid_member");
+        let nm = core::slice::from_raw_parts(n, 23 + tag.len());
+        if !report(nm, run_as_groups(UID_USER, UID_USER, &[GID_VIDEO], case_acl_keeps_setgid, root)) { failures += 1; }
+    }
+    sg &= sgid_files(root);
+    case!(b"acl_keeps_setgid_root", 0, case_acl_keeps_setgid);
+    if !sg { failures += 1; }
+    unlink(p!(root, b"/sgidx\0").as_ptr());
+    unlink(p!(root, b"/sgidn\0").as_ptr());
 
     teardown(root);
     failures

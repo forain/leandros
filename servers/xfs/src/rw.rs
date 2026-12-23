@@ -65,6 +65,8 @@ pub(crate) struct Rw {
     max_hold: AtomicUsize,
     /// Entries that found the pool too low and had to refill first.
     refills: AtomicUsize,
+    /// Names: directory snapshots, open and unlinked inodes (`names.rs`).
+    pub names: names::Names,
 }
 
 /// The pool of a read-write mount: 32 blocks of 32 KiB (1 MiB, 256 pages).
@@ -91,6 +93,7 @@ impl Rw {
             pool,
             max_hold: AtomicUsize::new(0),
             refills: AtomicUsize::new(0),
+            names: names::Names::new(),
         };
         rw.publish(&xl);
         *rw.tx.lock() = Some(xl);
@@ -163,8 +166,18 @@ impl Rw {
         }
     }
 
+    /// Run `f` on the log writer's state without changing it: what the readers use on a snapshot miss. It works after a
+    /// shutdown (reads go on); EIO after umount.
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
+        self.locked(true, |g| match g.as_ref() {
+            Some(xl) => f(xl).map_err(|e| -xfs_log::ops_ns::errno(&e)),
+            None => Err(EIO),
+        })?
+    }
+
     /// Run `f` as the one transaction user. EIO after a shutdown (checked before the mutex is taken) and after umount.
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut XLog<KDev>) -> core::result::Result<R, LogError>) -> core::result::Result<R, i32> {
+        self.names.note_change();
         self.with_mode(true, f)
     }
 

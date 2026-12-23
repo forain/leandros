@@ -114,6 +114,7 @@ pub fn errno(e: &LogError) -> i32 {
             "ERANGE" => 34,
             "E2BIG" => 7,
             "ENOSPC" => 28,
+            "ESTALE" => 116,
             "EOPNOTSUPP" => 95,
             _ => 22,
         },
@@ -512,6 +513,95 @@ pub fn mknod<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], mod
 /// A symbolic link (mode 0777; inline when the target fits the inode, else in blocks).
 pub fn symlink<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], target: &[u8], cr: &Creds, now: Now) -> Result<u64> {
     new_node(xl, cfg, dp, name, Spec::Symlink(target), S_IFLNK | 0o777, cr, None, now)
+}
+
+/// The target of the symbolic link `ino` as the log sees it: a target in blocks may not be home yet.
+pub fn readlink<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<u8>> {
+    let ip = xl.inode_view(ino)?;
+    if be16(&ip, 2) & S_IFMT != S_IFLNK {
+        return Err(inv("EINVAL"));
+    }
+    let size = be64(&ip, 56) as usize;
+    if size == 0 || size > SYMLINK_MAX {
+        return Err(LogError::Corrupt("symlink size"));
+    }
+    if ip[5] == FMT_LOCAL {
+        let cap = if ip[82] != 0 { ip[82] as usize * 8 } else { ip.len() - DINODE_CORE_SIZE };
+        if size > cap {
+            return Err(LogError::Corrupt("local symlink size"));
+        }
+        let t = ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE + size).ok_or(LogError::Corrupt("local symlink size"))?;
+        return try_bytes(t);
+    }
+    let bs = xl.sb.blocksize as usize;
+    let (fk, _) = load_ro(xl, ino)?;
+    let mut out = try_with_cap(size)?;
+    let mut buf = try_with_cap(bs)?;
+    buf.resize(bs, 0u8);
+    for k in 0..symlink_blocks(bs, size) as u64 {
+        let e = fk.lookup(k).ok_or(LogError::Corrupt("symlink: block not mapped"))?;
+        let daddr = xl.sb.fsb_daddr(e.fsb + (k - e.off));
+        xl.read_cached(daddr, &mut buf)?;
+        let h = xfs_core::attr::RmtHdr::parse(&xl.sb, xfs_core::attr::SYMLINK_RMT_MAGIC, daddr, ino, &buf)?;
+        let part = h.payload(&buf);
+        if h.offset as usize != out.len() || out.len() + part.len() > size {
+            return Err(LogError::Corrupt("symlink block offset"));
+        }
+        out.extend_from_slice(part);
+    }
+    if out.len() != size {
+        return Err(LogError::Corrupt("symlink length"));
+    }
+    Ok(out)
+}
+
+/// Is `ino` an allocated inode, as the log sees the inode btree? For numbers from outside (file handles).
+pub fn inode_allocated<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<bool> {
+    use xfs_core::btree::{BtKind, SBlock};
+    let sb = &xl.sb;
+    let agno = sb.ino_agno(ino);
+    if agno >= sb.agcount || sb.ino_agbno(ino) >= sb.ag_blocks(agno) {
+        return Ok(false);
+    }
+    let agino = sb.ino_agino(ino);
+    let mut agi = [0u8; 512];
+    xl.read_cached(sb.agb_daddr(agno, 0) + 2, &mut agi)?;
+    let (mut bno, mut level) = (be32(&agi, 20), be32(&agi, 24));
+    let bs = sb.blocksize as usize;
+    let mut buf = try_with_cap(bs)?;
+    buf.resize(bs, 0u8);
+    if level == 0 || level > 16 {
+        return Err(LogError::Corrupt("inobt level"));
+    }
+    loop {
+        if bno == 0 || bno >= sb.ag_blocks(agno) {
+            return Err(LogError::Corrupt("inobt block number"));
+        }
+        // the cache verified the block when it was read; a changed one has no checksum yet
+        xl.read_cached(sb.agb_daddr(agno, bno), &mut buf)?;
+        update_cksum(&mut buf, 52);
+        let b = SBlock::parse(sb, BtKind::Ino, agno, bno, &buf)?;
+        if b.hdr.level as u32 != level - 1 {
+            return Err(LogError::Corrupt("inobt block level"));
+        }
+        // the last record (or key) that starts at or before the inode
+        let key = |i: usize| if b.is_leaf() { b.inobt_rec(i).startino } else { be32(b.node_key(i), 0) };
+        let (mut lo, mut hi) = (0, b.numrecs());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if key(mid) <= agino { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 {
+            return Ok(false);
+        }
+        if b.is_leaf() {
+            let r = b.inobt_rec(lo - 1);
+            let slot = agino - r.startino;
+            return Ok(slot < 64 && r.slot_present(slot) && !r.slot_free(slot));
+        }
+        bno = b.node_ptr(lo - 1);
+        level -= 1;
+    }
 }
 
 /// O_TMPFILE: an unnamed regular file with link count 0 on the unlinked list (a crash frees it).

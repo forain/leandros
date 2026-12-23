@@ -19,13 +19,15 @@
 //! OWNS the write fence (`fence_owned`, taken before the gate reads anything): the block layer admits writes from the log
 //! writer's token only, every other writer (a second mount, a raw `/dev/vdX` write) stays refused until umount. A refusal
 //! logs its rule and gives what the volume got before: EROFS to the caller that asked for read-write. Operations: setattr
-//! (mode, owner, times); everything else answers EROFS.
+//! (mode, owner, times), names, extended attributes and ACLs (`names.rs`). File data cannot be written yet: opening a file for
+//! writing, O_TMPFILE, truncate and fallocate answer EROFS.
 #![no_std]
 
 extern crate alloc;
 
 mod fsimpl;
 mod kenv;
+mod names;
 mod rw;
 
 use alloc::boxed::Box;
@@ -276,7 +278,7 @@ pub(crate) struct XMount {
     rw: Option<rw::Rw>,
     /// Verified inodes (read-only volume: an inode never changes under us). Bounded; dropped by `drop_caches`.
     icache: Mutex<BTreeMap<u64, Arc<Inode>>>,
-    /// Inode-btree chunk records by `ino >> 6`.
+    /// Inode-btree chunk records by `ino >> 6` (a read-only mount only: a read-write one asks the log writer).
     chunks: Mutex<BTreeMap<u64, xfs_core::btree::InobtRec>>,
 }
 
@@ -287,6 +289,14 @@ const ICACHE_MAX: usize = 8192;
 impl XMount {
     fn iget(&self, ino: u64) -> core::result::Result<Arc<Inode>, i32> {
         if let Some(ip) = self.icache.lock().get(&ino) { return Ok(ip.clone()); }
+        if let Some(rw) = &self.rw {
+            // Read-write mount: the home copy of an inode (and of the inode btree) can be older than the log's, so a miss reads the
+            // inode as the log writer sees it, and inserts the snapshot BEFORE it lets the mutex go: a change drops or replaces the
+            // snapshot under the same mutex, so a stale copy can never land after it. The number came from a directory; one from
+            // outside (a file handle) is checked against the inode btree first (`SuperOps::iget`).
+            if self.fs.sb.agcount == 0 { return Err(EUCLEAN); }
+            return rw.read(|xl| names::view(self, xl, ino));
+        }
         // The inode btree is walked once per 64-inode chunk, not once per inode.
         let key = ino >> 6;
         let cached = self.chunks.lock().get(&key).copied();
@@ -305,19 +315,6 @@ impl XMount {
         };
         let slot = self.fs.sb.ino_agino(ino).wrapping_sub(rec.startino);
         if slot >= 64 || !rec.slot_present(slot) || rec.slot_free(slot) { return Err(EUCLEAN); }
-        if let Some(rw) = &self.rw {
-            // Read-write mount: the home copy of an inode can be older than the log's (a committed change not pushed
-            // home yet), so a miss reads it as the log writer sees it, and inserts the snapshot BEFORE it lets the
-            // mutex go: a setattr replaces the snapshot under the same mutex, so a stale copy can never land after it.
-            if self.fs.sb.agcount == 0 { return Err(EUCLEAN); }
-            return rw.locked(true, |g| {
-                let Some(xl) = g.as_mut() else { return Err(EIO) };
-                let raw = xl.inode_view(ino).map_err(|e| -xfs_log::ops_ns::errno(&e))?;
-                let ip = Arc::new(Inode::from_view(&self.fs.sb, ino, raw).map_err(errno_of)?);
-                self.cache_put(ino, ip.clone());
-                Ok(ip)
-            })?;
-        }
         let ip = Arc::new(self.fs.iget_unchecked(ino).map_err(errno_of)?);
         self.cache_put(ino, ip.clone());
         Ok(ip)

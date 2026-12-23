@@ -3,8 +3,8 @@
 //! `fscore::serve` now; this file only maps trait calls onto `xfs-core`.
 use super::*;
 use fscore::{
-    Attr, DirKind, DirSink, Entry, Errno, FsFeatures, FsInfo, Gen, Ino, StatFs, WritePolicy, XattrNs,
-    TTL_FOREVER, R,
+    Attr, Cx, DirKind, DirSink, Entry, Errno, Fh, FsFeatures, FsInfo, Gen, Ino, NewNode, OpenFlags, PostAttrs, RenameFlags, StatFs,
+    WritePolicy, XattrNs, TTL_FOREVER, R,
 };
 
 const SGI_ACL_FILE: &[u8] = b"SGI_ACL_FILE";
@@ -26,7 +26,10 @@ pub(crate) struct XfsFs {
 impl XfsFs {
     pub(crate) fn new(m: &Arc<XMount>) -> XfsFs { XfsFs { m: m.clone(), dents: Mutex::new(Vec::new()), runs: Mutex::new(Vec::new()) } }
     fn mount(&self) -> R<Arc<XMount>> { Ok(self.m.clone()) }
+    fn rw(&self) -> R<&rw::Rw> { self.m.rw.as_ref().ok_or(fscore::EROFS) }
     fn run_inode(&self, ino: Ino) -> R<Arc<Inode>> {
+        // a read-write mount frees inodes and gives their numbers out again: only the snapshot cache follows that
+        if self.m.rw.is_some() { return self.m.iget(ino.0).map_err(|e| Errno(-e)); }
         if let Some(e) = self.runs.lock().iter().find(|e| e.0 == ino.0) { return Ok(e.1.clone()); }
         let ip = self.m.iget(ino.0).map_err(|e| Errno(-e))?;
         let mut g = self.runs.lock();
@@ -60,7 +63,7 @@ fn attrs(m: &XMount, ip: &Inode) -> R<Vec<xfs_core::read::AttrEnt>> {
 fn ferr(e: Error) -> Errno { Errno(-errno_of(e)) }
 fn ns_of(t: xfs_core::inode::Timestamp) -> i64 { t.sec.saturating_mul(1_000_000_000).saturating_add(t.nsec as i64) }
 
-fn attr_of(m: &XMount, ip: &Inode) -> Attr {
+pub(crate) fn attr_of(m: &XMount, ip: &Inode) -> Attr {
     let d = &ip.d;
     let rdev = if matches!(d.mode & S_IFMT, 0o020000 | 0o060000) {
         let (ma, mi) = ip.rdev(&m.fs.sb);
@@ -74,12 +77,12 @@ fn attr_of(m: &XMount, ip: &Inode) -> Attr {
     }
 }
 
-fn entry_of(m: &XMount, ip: &Inode) -> Entry {
+pub(crate) fn entry_of(m: &XMount, ip: &Inode) -> Entry {
     let attr = attr_of(m, ip);
     Entry { ino: Ino(ip.ino), gen: Gen(attr.gen), attr, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER }
 }
 
-fn dirkind(ftype: u8) -> DirKind {
+pub(crate) fn dirkind(ftype: u8) -> DirKind {
     match ftype { 1 => DirKind::Reg, 2 => DirKind::Dir, 3 => DirKind::Chr, 4 => DirKind::Blk, 5 => DirKind::Fifo,
                   6 => DirKind::Sock, 7 => DirKind::Lnk, _ => DirKind::Unknown }
 }
@@ -106,7 +109,8 @@ impl fscore::SuperOps for XfsFs {
         FsInfo {
             magic: XFS_SUPER_MAGIC as u32, name: "xfs",
             features: FsFeatures(if self.m.rw.is_some() { 0 } else { FsFeatures::RDONLY } | FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::EXPORT | FsFeatures::BIGINO | FsFeatures::PCREAD),
-            wpolicy: WritePolicy::Through, blksize: BLOCK as u32, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255,
+            // `Back` on a read-write mount: the periodic flusher and umount call `sync_fs`. No page is ever dirty yet.
+            wpolicy: if self.m.rw.is_some() { WritePolicy::Back } else { WritePolicy::Through }, blksize: BLOCK as u32, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255,
         }
     }
     fn root(&self) -> Ino { self.mount().map(|m| Ino(m.fs.sb.rootino)).unwrap_or(Ino(0)) }
@@ -130,20 +134,40 @@ impl fscore::SuperOps for XfsFs {
     }
     fn sync_fs(&self, wait: bool) -> R<()> {
         match &self.m.rw {
-            // everything committed goes to the log, durably (the periodic flusher and the generic sync(2) path are lane W3)
-            Some(rw) if wait => rw.force().map_err(|e| Errno(-e)),
-            _ => Ok(()),
+            // everything committed goes to the log, durably
+            Some(rw) if wait => names::force(rw),
+            // the periodic flusher: free what is no longer held, log what nobody synced for a while
+            Some(rw) => names::tick(&self.m, rw),
+            None => Ok(()),
         }
     }
+    fn bind_serve(&self, serve: alloc::sync::Weak<dyn core::any::Any + Send + Sync>) { if let Some(rw) = &self.m.rw { rw.names.pages.bind(serve); } }
+    /// Remount read-only and reboot. An unlinked file that is still open would have to be freed later, on a mount that must not
+    /// write any more: EBUSY.
+    fn finish(&self) -> R<()> {
+        let Some(rw) = &self.m.rw else { return Ok(()) };
+        if !names::reap_all(&self.m, rw, false) { return Err(fscore::EBUSY); }
+        names::force(rw)
+    }
     fn trait_mutations(&self) -> bool { self.m.rw.is_some() }
-    fn shutdown(&self) { if let Some(rw) = &self.m.rw { rw::end(rw); } }
+    fn shutdown(&self) {
+        if let Some(rw) = &self.m.rw {
+            names::reap_all(&self.m, rw, true);
+            rw::end(rw);
+        }
+    }
     fn drop_block_caches(&self) { self.drop_block_caches_counted(); }
     fn drop_block_caches_counted(&self) -> (usize, usize) {
         let mut r = self.runs.lock(); let nr = r.len(); r.clear(); drop(r);
+        let nr = nr + self.m.rw.as_ref().map_or(0, |rw| rw.names.drop_dirs());
         { self.m.fs.forget_verified(); (self.m.fs.dev().drop_cache() + nr + self.m.drop_icache(), 0) }
     }
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         let m = self.mount()?;
+        if let Some(rw) = &m.rw {
+            // a number from outside: the home inode btree does not know what is new or freed
+            if !rw.read(|xl| xfs_log::ops_ns::inode_allocated(xl, ino.0)).map_err(|e| Errno(-e))? { return Err(fscore::ESTALE); }
+        }
         let ip = m.iget(ino.0).map_err(|e| if e == EIO { fscore::ESTALE } else { Errno(-e) })?;
         if ip.d.gen != gen.0 || ip.d.nlink == 0 { return Err(fscore::ESTALE); }
         Ok(attr_of(&m, &ip))
@@ -153,6 +177,7 @@ impl fscore::SuperOps for XfsFs {
 impl fscore::InodeOps for XfsFs {
     fn lookup(&self, dir: Ino, name: &[u8], _cx: &fscore::Cx) -> R<Entry> {
         let m = self.mount()?;
+        if let Some(rw) = &m.rw { return names::lookup(&m, rw, dir.0, name).map(|ip| entry_of(&m, &ip)); }
         let dp = m.iget(dir.0).map_err(|e| Errno(-e))?;
         let ent = m.fs.lookup(&dp, name).map_err(ferr)?.ok_or(fscore::ENOENT)?;
         let ip = m.iget(ent.ino).map_err(|e| Errno(-e))?;
@@ -163,6 +188,11 @@ impl fscore::InodeOps for XfsFs {
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         Ok(attr_of(&m, &ip))
     }
+    /// A pin is an open without a handle: an inode that loses its last name meanwhile stays until the unpin.
+    fn pin_inode(&self, ino: Ino, gen: Gen) -> R<bool> {
+        match &self.m.rw { Some(rw) => names::open(&self.m, rw, ino.0, Some(gen.0)).map(|_| true), None => Ok(false) }
+    }
+    fn unpin_inode(&self, ino: Ino) { if let Some(rw) = &self.m.rw { names::close(&self.m, rw, ino.0); } }
     fn setattr(&self, ino: Ino, sa: &fscore::SetAttr, _cx: &fscore::Cx) -> R<Attr> {
         // The caller's rights (ownership, CAP_FOWNER/CAP_CHOWN, the set-gid rule of chmod, write access for UTIME_NOW) are checked
         // by the generic serve layer before this call; the library applies the change and the set-id kill of a chown.
@@ -188,6 +218,7 @@ impl fscore::InodeOps for XfsFs {
             // The change can be several transactions (capability, ACL, inode). Whatever happened, the snapshot readers see goes
             // before the mutex does: after an error too, because an earlier step may be committed.
             let r = (|| {
+                names::live(xl, ino.0)?;
                 if chown {
                     // a changed owner removes the file capabilities (Linux does it in the same operation)
                     match xfs_log::ops_ns::xattr_get(xl, ino.0, b"security.capability") {
@@ -208,6 +239,7 @@ impl fscore::InodeOps for XfsFs {
     }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
         let m = self.mount()?;
+        if let Some(rw) = &m.rw { return names::readdir(&m, rw, dir.0, cookie, sink); }
         let cached = if cookie == 0 { None } else { self.dents.lock().iter().find(|c| c.0 == dir.0).map(|c| c.1.clone()) };
         let ents = match cached {
             Some(v) => v,
@@ -233,13 +265,36 @@ impl fscore::InodeOps for XfsFs {
         let m = self.mount()?;
         let ip = m.iget(ino.0).map_err(|e| Errno(-e))?;
         if !ip.d.is_symlink() { return Err(fscore::EINVAL); }
-        *out = m.fs.readlink(&ip).map_err(ferr)?;
+        *out = match &m.rw {
+            // a target in the inode is in the snapshot; one in a block may not be home yet
+            Some(rw) if ip.d.format != xfs_core::inode::FMT_LOCAL => names::readlink(rw, ino.0)?,
+            _ => m.fs.readlink(&ip).map_err(ferr)?,
+        };
         Ok(())
     }
-    fn create(&self, _: Ino, _: &[u8], _: fscore::NewNode<'_>, _: u32, _: &fscore::Cx) -> R<Entry> { Err(fscore::EROFS) }
-    fn link(&self, _: Ino, _: Ino, _: &[u8], _: &fscore::Cx) -> R<Entry> { Err(fscore::EROFS) }
-    fn unlink(&self, _: Ino, _: &[u8], _: bool, _: &fscore::Cx) -> R<()> { Err(fscore::EROFS) }
-    fn rename(&self, _: Ino, _: &[u8], _: Ino, _: &[u8], _: fscore::RenameFlags, _: &fscore::Cx) -> R<()> { Err(fscore::EROFS) }
+    fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> { self.create_x(dir, name, n, mode, cx).map(|r| r.0) }
+    fn create_x(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<(Entry, PostAttrs)> {
+        let rw = self.rw()?;
+        // an unnamed file is opened for writing, which this mount cannot do yet
+        if matches!(n, NewNode::Tmpfile) { return Err(fscore::EROFS); }
+        names::create(&self.m, rw, dir.0, name, n, mode, cx)
+    }
+    /// Opening the new file for writing would fail (see `open_gen`): refused before the name exists.
+    fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
+        self.create_open_x(dir, name, mode, flags, cx).map(|(e, h, _)| (e, h))
+    }
+    fn create_open_x(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>, PostAttrs)> {
+        if flags as u64 & O_ACCMODE != 0 { return Err(fscore::EROFS); }
+        self.create_x(dir, name, NewNode::Reg, mode, cx).map(|(e, pa)| (e, None, pa))
+    }
+    fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> { self.link_x(ino, dir, name, cx).map(|r| r.0) }
+    fn link_x(&self, ino: Ino, dir: Ino, name: &[u8], _: &Cx) -> R<(Entry, PostAttrs)> { names::link(&self.m, self.rw()?, ino.0, dir.0, name) }
+    fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()> { self.unlink_x(dir, name, rmdir, cx).map(|_| ()) }
+    fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, _: &Cx) -> R<PostAttrs> { names::unlink(&self.m, self.rw()?, dir.0, name, rmdir) }
+    fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.rename_x(od, on, nd, nn, f, cx).map(|_| ()) }
+    fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, _: &Cx) -> R<PostAttrs> {
+        names::rename(&self.m, self.rw()?, od.0, on, nd.0, nn, f)
+    }
 
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
         let m = self.mount()?;
@@ -268,8 +323,10 @@ impl fscore::InodeOps for XfsFs {
         }
         Ok(())
     }
-    fn xattr_set(&self, _: Ino, _: XattrNs, _: &[u8], _: &[u8], _: u32) -> R<()> { Err(fscore::EROFS) }
-    fn xattr_remove(&self, _: Ino, _: XattrNs, _: &[u8]) -> R<()> { Err(fscore::EROFS) }
+    fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], v: &[u8], flags: u32) -> R<()> {
+        names::xattr(&self.m, self.rw()?, ino.0, ns, name, Some((v, flags)))
+    }
+    fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> { names::xattr(&self.m, self.rw()?, ino.0, ns, name, None) }
     fn acl_codec(&self) -> fscore::AclCodec { fscore::AclCodec::SgiAcl }
 }
 
@@ -277,15 +334,22 @@ impl fscore::FileOps for XfsFs {
     /// A read-write mount forces the log and flushes the device: a setattr that was acknowledged before this call is durable
     /// when it returns (there is no data write path yet, so the log is all there is to force).
     fn fsync(&self, _: Ino, _: fscore::Fh, _: bool) -> R<()> {
-        match &self.m.rw { Some(rw) => rw.force().map_err(|e| Errno(-e)), None => Ok(()) }
+        match &self.m.rw { Some(rw) => names::force(rw), None => Ok(()) }
     }
-    /// A read-write mount opens regular files for reading only: writing is not wired yet (EROFS).
-    fn open(&self, ino: Ino, flags: u32, _cx: &fscore::Cx) -> R<(fscore::Fh, fscore::OpenFlags)> {
-        if self.m.rw.is_some() && flags as u64 & O_ACCMODE != 0 && !self.m.iget(ino.0).map_err(|e| Errno(-e))?.d.is_dir() {
-            return Err(fscore::EROFS);
+    fn open(&self, ino: Ino, flags: u32, cx: &Cx) -> R<(Fh, OpenFlags)> { self.open_gen(ino, flags, None, cx) }
+    /// A read-write mount opens regular files for reading only: writing is not wired yet (EROFS). It counts the opens of an
+    /// inode, so that one without links is freed at its last close.
+    fn open_gen(&self, ino: Ino, flags: u32, gen: Option<u32>, _: &Cx) -> R<(Fh, OpenFlags)> {
+        if let Some(rw) = &self.m.rw {
+            let ip = names::open(&self.m, rw, ino.0, gen)?;
+            if flags as u64 & O_ACCMODE != 0 && !ip.d.is_dir() {
+                names::close(&self.m, rw, ino.0);
+                return Err(fscore::EROFS);
+            }
         }
         Ok(Default::default())
     }
+    fn release(&self, ino: Ino, _: Fh) { if let Some(rw) = &self.m.rw { names::close(&self.m, rw, ino.0); } }
     fn fallocate(&self, _: Ino, _: u32, _: u64, _: u64) -> R<()> { Err(fscore::EROFS) }
 }
 
