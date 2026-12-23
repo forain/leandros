@@ -120,9 +120,9 @@ Ctrl-T's task dump prints a stopped task as state `T` (see [../development/debug
 
 ## Design decisions
 
-### One payload per standard signal, a fixed pool for real-time ones
+### One payload per standard signal, a pool for real-time ones
 
-**Choice.** `signal_pending` is a bitmask and each signal has one `SigInfo` slot. Further instances of a real-time signal go to one fixed pool of 1024 entries (`RTQ_MAX`, [sched/src/rtq.rs](../../sched/src/rtq.rs)), delivered in order.
+**Choice.** `signal_pending` is a bitmask and each signal has one `SigInfo` slot. Further instances of a real-time signal go to one pool ([sched/src/rtq.rs](../../sched/src/rtq.rs)), delivered in order.
 
 **Why.** POSIX guarantees only a single pending instance of a standard signal, which is exactly what the bitmask models. A queue inside `Task` would multiply the per-signal cost there — which `Task::new_kernel` materialises as a literal on the 128 KiB kernel stack (`scripts/check-stack-frames.py` guards that); a pool under the run-queue lock also needs no allocation when a timer posts from interrupt context. Coalescing is visible where it matters: a POSIX timer whose signal is still pending counts the coalesced expiry as an overrun.
 

@@ -61,7 +61,7 @@ this page is the explanation.
   work (2026-09-16, `e1ee68a`) path resolution, `AF_UNIX` connect, signals, mounts,
   credentials, scheduling, rlimits and device nodes follow Linux's rules (checked by
   `permtest` and a 124-case comparison against a Linux host). Capabilities are real, per thread,
-  but file capabilities are not honoured by `execve`, and some rlimits (`MEMLOCK`, `CORE`, `SIGPENDING`,
+  but file capabilities are not honoured by `execve`, and some rlimits (`MEMLOCK`, `CORE`,
   `MSGQUEUE`) are stored without effect. Details are in
   [../servers/security.md](../servers/security.md).
 

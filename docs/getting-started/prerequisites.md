@@ -84,11 +84,11 @@ Without a GPU-capable QEMU the system still boots and the serial login works; th
 ## Host tools
 
 ```sh
-sudo apt install clang lld llvm build-essential python3 git curl    # Debian/Ubuntu
-sudo pacman -S clang lld llvm base-devel python git curl            # Arch
+sudo apt install clang lld llvm build-essential python3 git curl zstd openssl    # Debian/Ubuntu
+sudo pacman -S clang lld llvm base-devel python git curl zstd openssl            # Arch
 ```
 
-`ld.lld` links both targets. The build also runs `mkfs.fat` (dosfstools) and `mtools`, listed above; on macOS `brew install dosfstools mtools`.
+`ld.lld` links both targets. The build also runs `mkfs.fat` (dosfstools) and `mtools`, listed above; on macOS `brew install dosfstools mtools`. `zstd` unpacks the firmware packages when Python is older than 3.14, and `openssl` checks the signatures of Alpine's package indexes.
 
 ## The clang/lld musl cross toolchain
 

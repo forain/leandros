@@ -126,7 +126,7 @@ The project's broader list of desktop limitations lives in [../desktop/limitatio
 | PAM only for sudo, su and greetd | These use real Linux-PAM. `/bin/login` and sshd still verify `/etc/shadow` themselves (`lib/shadowhash`) and run no PAM account or session stack. |
 | utmpx is plain files | `/run/utmps/utmp`, `/var/log/wtmp` and `/var/log/lastlog` are written directly by `login`, init, sshd and the PAM shim (all root) with no locking beyond `flock`; the `utmpd` socket accepts `putline` only from uid 0. See [../userland/programs.md](../userland/programs.md#utmpx). |
 | Coarse host privilege | Capabilities and user namespaces exist ([../kernel/namespaces.md](../kernel/namespaces.md)); some host-wide checks (nvidia admin, DRM debug ioctls, connect to a mounted-socket DAC, the overlay self-test) require a host capability, so a user namespace whose map covers kuid 0 no longer passes them. A few older checks still test euid 0 in the initial namespace rather than an individual capability. |
-| Some rlimits only stored | `RLIMIT_CORE`, `MEMLOCK`, `SIGPENDING`, `MSGQUEUE`, `LOCKS` and `RSS` can be set and read but have no effect (there are no core dumps). |
+| Some rlimits only stored | `RLIMIT_CORE`, `MEMLOCK`, `MSGQUEUE`, `LOCKS` and `RSS` can be set and read but have no effect (there are no core dumps). |
 | `protected_regular` / `protected_fifos` | `O_CREAT` on another user's file in sticky `/tmp` is not restricted. |
 | No `passwd(1)` | Passwords are set when the image is built or by editing `/etc/shadow`. |
 | Keyboard ioctls | VT keymap writes need `CAP_SYS_TTY_CONFIG`; Linux also lets the VT's controlling user write them. |
