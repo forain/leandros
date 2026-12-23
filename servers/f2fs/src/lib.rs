@@ -3207,6 +3207,7 @@ fn pc_atime(port: u32, ino: u32) {
     let key = page_cache_key(port, ino);
     let now = sched::monotonic_ns();
     if !mm::pagecache::atime_due(key, now, PC_ATIME_PERIOD_NS) { return; }
+    if vfs_server::port_noatime(port) { mm::pagecache::atime_checked(key, now); return; }
     let moved = with_mount(port, |ms| {
         let m = touch_atime_relatime(ms, ino);
         if !ms.cache.poisoned() { mm::pagecache::atime_checked(key, now); }
@@ -9196,6 +9197,7 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
             // The mount that stays keeps its own flags, not those of the one that left.
             vfs_server::set_mount_nosuid(n, !suid);
             vfs_server::set_mount_noexec(n, flags & vfs_server::mnt::MNT_NOEXEC != 0);
+            vfs_server::set_mount_atime_mode(n, flags);
             if let Some(sv) = fscore::serve::get(ms.port) { sv.nodev.store(flags & vfs_server::mnt::MNT_NODEV != 0, atomic::Ordering::Relaxed); }
             true
         });
@@ -9318,7 +9320,9 @@ const RO_QUIET_MS: u32 = 10;
 /// `sb_prepare_remount_readonly`. None is the forced switch (`f2fs_ro=force`): writers lose their access; a store that
 /// comes later than [`RO_QUIET_MS`] through a shared mapping cannot be written, its fsync/msync reports EIO.
 pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> isize {
-    let busy = || ro && busy.map_or(false, |b| b());
+    // A volume that is read-only already stays as it is, whoever has it open.
+    let done = || lock_mounts().iter().flatten().any(|m| m.port == port && m.read_only);
+    let busy = || ro && !done() && busy.map_or(false, |b| b());
     if busy() { return -16; }
     let mut tries = 0;
     let mut mounts = loop {

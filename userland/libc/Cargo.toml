@@ -11,4 +11,5 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 ipc = { path = "../../ipc", default-features = false }
+mntopts = { path = "../../lib/mntopts" }
 libm = "0.2.16"

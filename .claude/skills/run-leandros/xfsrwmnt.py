@@ -286,7 +286,8 @@ def main():
             "mount -t xfs -o rw $A /mnt/a 2>/dev/null; echo K_A_RW=$?; mount -t xfs -o rw $B /mnt/b 2>/dev/null; echo K_B_RW=$?; "
             "mount -t xfs -o ro,nosuid $A /mnt/a; echo K_A_RO=$?;echo K_READ=\"$(cat /mnt/a/f1)\"; chmod 600 /mnt/a/f1 2>/dev/null; echo K_CHMOD=$?; "
             "mount -o remount,rw /mnt/a 2>/dev/null; echo K_RRW=$?; echo K_ROFLAG=\"$(grep ' /mnt/a ' /proc/mounts | grep -c ' ro,nosuid[ ,]')\"; "
-            "mount -o remount,ro /mnt/a; echo K_RRO=$?; echo K_SUID=\"$(grep ' /mnt/a ' /proc/mounts | grep -c nosuid)\"; umount /mnt/a; "
+            "mount -o remount,ro /mnt/a; echo K_RRO=$?; echo K_SUID=\"$(grep ' /mnt/a ' /proc/mounts | grep -c nosuid)\"; "
+            "mount -o remount,ro,suid /mnt/a; echo K_RSUID=$?; echo K_SUID2=\"$(grep ' /mnt/a ' /proc/mounts | grep -c nosuid)\"; umount /mnt/a; "
             "echo K=\"$(dmesg | grep -E 'XFS\\] (mounted|read-write)')\"; echo END_BOOT2", timeout=240)
         print(out.strip()[-1500:])
         try:
@@ -296,7 +297,9 @@ def main():
         check("xfs.rw=0: rw mounts are refused, ro works, chmod refused", val(out, "K_A_RW") not in (None, "0") and val(out, "K_B_RW") not in (None, "0")
               and val(out, "K_A_RO") == "0" and val(out, "K_READ") == "one" and val(out, "K_CHMOD") not in (None, "0") and "READ-WRITE" not in out, out)
         check("xfs.rw=0: remount,rw of a ro mount is refused and changes nothing (still ro,nosuid)", val(out, "K_RRW") not in (None, "0") and val(out, "K_ROFLAG") == "1", out)
-        check("control: a remount that succeeds replaces nosuid", val(out, "K_RRO") == "0" and val(out, "K_SUID") == "0", out)
+        # mount(8) adds the options the mount has now to those it is given (util-linux); only `suid` takes nosuid away.
+        check("control: mount -o remount,ro keeps nosuid", val(out, "K_RRO") == "0" and val(out, "K_SUID") == "1", out)
+        check("control: a remount that succeeds replaces nosuid", val(out, "K_RSUID") == "0" and val(out, "K_SUID2") == "0", out)
         check("xfs.rw=0: the images are bit-identical afterwards", same(fresh_a + ".pre", fresh_a) and same(fresh_b + ".pre", fresh_b), "")
         ok = all(CHECKS)
     finally:

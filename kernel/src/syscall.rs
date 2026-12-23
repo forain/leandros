@@ -3181,7 +3181,7 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     let t0 = monotonic_ns();
     // A file on a noexec mount cannot be mapped executable (Linux: EPERM),
     // private or shared. The VMA remembers it so mprotect refuses too.
-    let noexec_file = !file.is_none() && vfs::fd_on_noexec_mount(current_pid(), fd, file);
+    let noexec_file = !file.is_none() && vfs::fd_on_noexec_mount(file);
     if noexec_file && prot & 4 != 0 { return -1; } // EPERM
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
@@ -6968,9 +6968,17 @@ fn held_host_path(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> {
     out.truncate(n as usize);
     Some(out)
 }
-/// MS_NOEXEC of the mount the held file is on (symlinks resolved), as Linux `path_noexec` on the final file.
-fn held_on_noexec(p: &ExecProbe) -> bool {
-    held_host_path(p).map_or(false, |h| vfs::path_on_noexec_mount(&h))
+/// MS_NOEXEC of the mount the held file is on (symlinks resolved), as Linux `path_noexec` on the final file. `kp` is the
+/// path it was opened by.
+fn held_on_noexec(p: &ExecProbe, kp: &KPath) -> bool {
+    held_host_path(p).map_or(false, |h| match kp.mnt0 {
+        Some((id, fl)) if vfs::alias::holds_landed(id, kp.bytes(), &h) => fl & vfs::mnt::MNT_NOEXEC != 0,
+        _ => vfs::path_on_noexec_mount(&h),
+    })
+}
+/// MS_NOEXEC of the mount `kp` lies in: a bind mount or a further mount of a volume has its own answer.
+fn kpath_noexec(kp: &KPath) -> bool {
+    match kp.mnt0 { Some((_, fl)) => fl & vfs::mnt::MNT_NOEXEC != 0, None => vfs::path_on_noexec_mount(kp.bytes()) }
 }
 /// The held inode is the one `kp` names now (st_dev + st_ino of a path stat as the caller).
 fn held_is_path(p: &ExecProbe, kp: &KPath, pid: u32) -> bool {
@@ -7405,12 +7413,12 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
             match fd_host_path(dirfd) { Some(h) => h, None => return -9 }
         };
         // The fd keeps its vfsmount: MS_NOEXEC of the mount it was opened on applies.
-        let nx = match vfs::fd_mnt(current_pid(), dirfd) {
-            Some((n, m)) => vfs::mnt::flags_opt(n, m).or_else(|| vfs::fd_mnt_flags(current_pid(), dirfd)),
-            None => None,
-        };
+        let rec = vfs::fd_mnt(current_pid(), dirfd);
+        let nx = rec.and_then(|(n, m)| if n == u16::MAX { vfs::alias::flags_by_id(m) } else { vfs::mnt::flags_opt(n, m) }
+            .or_else(|| vfs::fd_mnt_flags(current_pid(), dirfd)));
         if nx.map_or(false, |f| f & vfs::mnt::MNT_NOEXEC != 0) { return -13; }
-        let kp = KPath::raw(&host);
+        let mut kp = KPath::raw(&host);
+        if let (Some((u16::MAX, m)), Some(f)) = (rec, nx) { if vfs::alias::is_gen(m) { kp.mnt0 = Some((m, f)); } }
         return sys_execve_kp(kp, argv_ptr, envp_ptr, cloexec & 1 != 0);
     }
     let kp = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
@@ -7458,7 +7466,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     };
 
     // MS_NOEXEC (Linux `path_noexec`): the file named, script or binary.
-    if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
+    if kpath_noexec(&kpath) { return -13; } // EACCES
     // FAN_OPEN_EXEC_PERM listeners may veto the exec (FAN_DENY / FAN_DENY_ERRNO).
     { let fr = vfs::fan_exec_perm(kpath.bytes()); if fr != 0 { return fr as isize; } }
 
@@ -7488,7 +7496,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
             Err(e) => return e, // not a regular file
         };
         // MS_NOEXEC of the mount the held file is on (a file or directory symlink into one is not caught by the path).
-        if held_on_noexec(&p) { return -13; } // EACCES
+        if held_on_noexec(&p, &kpath) { return -13; } // EACCES
         if p.buf.len() < 2 || &p.buf[..2] != b"#!" { probe = Some(p); break; }
         // A script: its fd is not needed again, only its first line.
         let perm = held_exec_perm(&mut p, pid);
@@ -7497,7 +7505,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         if depth >= SHEBANG_MAX_DEPTH { return -40; } // ELOOP
         if perm != 0 { return perm; }
         // ...and a `#!` interpreter on a noexec mount is refused too.
-        if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
+        if kpath_noexec(&kpath) { return -13; } // EACCES
         let (interp, iarg) = match parse_shebang(head) {
             Some(x) => x,
             None => return -8, // ENOEXEC
@@ -7527,7 +7535,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // exec_permitted only rules when the file exists); the inode actually held,
     // whose set-id bits count and which is loaded, is checked here.
     {
-        if vfs::path_on_noexec_mount(kpath.bytes()) { return -13; } // EACCES
+        if kpath_noexec(&kpath) { return -13; } // EACCES
         if let Some(p) = probe.as_mut() {
             let perm = held_exec_perm(p, pid);
             if perm != 0 { return perm; }
@@ -11137,13 +11145,15 @@ fn may_mount() -> bool {
 /// O_PATH and mounts on the link). The VFS answers with the backing path, so
 /// it is mapped back through the caller's tree; a backing path with no name in
 /// the namespace (the hidden superblock space) never leaks out: EINVAL.
-/// `MS_RDONLY|MS_NODEV|MS_NOEXEC` of a mount(2) flags word as ns-0 mount flags.
+/// ro, nodev, noexec and the atime mode of a mount(2) flags word as ns-0 mount flags.
 fn ns0_mnt_flags(flags: usize) -> u8 {
-    let mut f = 0u8;
-    if flags & 1 != 0 { f |= vfs::mnt::MNT_RDONLY; }
-    if flags & 4 != 0 { f |= vfs::mnt::MNT_NODEV; }
-    if flags & 8 != 0 { f |= vfs::mnt::MNT_NOEXEC; }
-    f
+    vfs::ms_to_mnt(0, flags, false) & !vfs::mnt::MNT_NOSUID // every alias mount is nosuid by itself
+}
+
+/// The flags of an MS_REMOUNT of the ns-0 alias/bind mount at exactly `mp`: replaced, but for an atime mode the call
+/// does not name.
+fn ns0_remount_flags(mp: &[u8], flags: usize) -> u8 {
+    vfs::ms_to_mnt(vfs::alias::shown_flags(mp), flags, true) & !vfs::mnt::MNT_NOSUID
 }
 
 fn mstr_kpath(m: MStr) -> Result<KPath, isize> {
@@ -11260,7 +11270,6 @@ fn do_mount(
     // honoured: f2fs commits a clean-unmount checkpoint on the way to
     // read-only (init's last step before reboot(2)).
     const MS_RDONLY:  usize = 1;
-    const MS_NOSUID:  usize = 2;
     const MS_REMOUNT: usize = 32;
     // A task in a mount namespace of its own mounts into that namespace's
     // tree only (and needs CAP_SYS_ADMIN over the namespace's owner).
@@ -11289,6 +11298,16 @@ fn do_mount(
         // A tmpfs root (/tmp, /dev/shm, /run/user): nosuid/nodev/noexec.
         if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
+        // MS_REMOUNT|MS_BIND changes the flags of that one mount and never the file system below it, which a bind of a
+        // whole mount (`t` is then the mount point of its source) would otherwise reach.
+        let alias_mp = {
+            let n = target_path.ns_bytes();
+            if n.len() > 1 && n.ends_with(b"/") { &n[..n.len() - 1] } else { n }
+        };
+        if flags & 4096 != 0 && vfs::alias::is_mountpoint(alias_mp) {
+            vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
+            return 0;
+        }
         let data = || -> Result<alloc::string::String, isize> {
             let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
             let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
@@ -11301,7 +11320,7 @@ fn do_mount(
                 .and_then(|src| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..]));
             if let Some(e) = inst {
                 let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
-                if r == 0 { vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags)); }
+                if r == 0 { vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags)); }
                 return r;
             }
         }
@@ -11311,7 +11330,7 @@ fn do_mount(
             // change; anything else is not a mount point.
             None if vfs::alias::is_mountpoint(target_path.ns_bytes()) => {
                 // Per-mount flags of an ns-0 alias/bind mount (replaced, as a Linux remount does).
-                vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags));
+                vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
                 return 0;
             }
             None => return -22, // EINVAL: not a mount point
@@ -11320,7 +11339,13 @@ fn do_mount(
         let r = crate::fstype::get(entry.fstype).and_then(|ty| ty.def().remount)
             .and_then(|f| f(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data)).unwrap_or(0);
         // A remount's flags replace the old ones, nosuid included; a refused one changes nothing.
-        if r == 0 { set_mount_flags(entry.prefix, flags); }
+        if r == 0 {
+            // The flags are those of the mount named. A bind mount of another mount leaves its source's alone; a tmpfs
+            // instance keeps them with its hidden mount (enforced there) and with the alias (listed there).
+            let alias = vfs::alias::is_mountpoint(alias_mp);
+            if !alias || vfs::mnt::is_sb_path(entry.prefix.as_bytes()) { set_mount_flags(entry.prefix, flags); }
+            if alias { vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags)); }
+        }
         return r;
     }
     const MS_BIND: usize = 4096;
@@ -11338,6 +11363,7 @@ fn do_mount(
         match fstype_m.short() { Ok(v) => v, Err(e) => return e }
     };
     if flags & MS_BIND == 0 { if let Err(e) = mount_data_check(&fstype_raw, data_m) { return e; } }
+    let mut bind_fl = 0u8; // the flags of the mount that is bound
     let alias_src: Option<(Vec<u8>, &'static str)> = if flags & MS_BIND != 0 {
         let mut src_opt = None;
         let nsb = match nsfd_bind_source(source_m) {
@@ -11368,6 +11394,7 @@ fn do_mount(
             Ok(None) => {}
         }
         let Some(src) = src_opt else { return -2 };
+        bind_fl = src.mnt0.map_or_else(|| vfs::path_mount_flags(src.bytes()), |m| m.1);
         Some((src.bytes().to_vec(), "none"))
     } else {
         match &fstype_raw[..] {
@@ -11419,9 +11446,12 @@ fn do_mount(
         } else { src };
         // MS_BIND copies the source mount's flags (flags in the same call are
         // ignored, as on Linux); a fresh mount takes the ones asked for.
-        let new_fl = if flags & MS_BIND != 0 { vfs::alias::flags_at(&src) } else { ns0_mnt_flags(flags) };
+        let new_fl = if flags & MS_BIND != 0 { bind_fl } else { ns0_mnt_flags(flags) };
+        const MS_REC: usize = 0x4000;
+        // What is mounted below has its own flags: with MS_REC, and in /dev or /sys mounted on their own place.
+        let whole = if flags & MS_BIND != 0 { flags & MS_REC != 0 } else { mp == &src[..] };
         return match vfs::alias::add(mp, &src, fstype, &device) {
-            Ok(()) => { if new_fl != 0 { vfs::alias::set_flags(mp, new_fl); } if fstype == "cgroup2" { vfs::cgroupfs::set_mounted(); } 0 }
+            Ok(()) => { if whole { vfs::alias::set_recursive(mp); } if new_fl != 0 { vfs::alias::set_flags(mp, new_fl); } if fstype == "cgroup2" { vfs::cgroupfs::set_mounted(); } 0 }
             Err(e) => {
                 if let Some(id) = vfs::devpts::inst_of_backing(&src) { vfs::devpts::discard(id); }
                 e as isize
@@ -11473,6 +11503,7 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
     let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
     vfs::mnt::sb_get(sb); // creator's reference, dropped below
     let r = vfs::alias::add(mp, &root, "tmpfs", b"tmpfs");
+    if r.is_ok() && ns0_mnt_flags(flags) != 0 { vfs::alias::set_flags(mp, ns0_mnt_flags(flags)); }
     vfs::mnt::sb_put(sb);
     return match r { Ok(()) => 0, Err(e) => e as isize };
 
@@ -11504,8 +11535,8 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     let (source_str, target_str, flags) = (c.source, c.target_str, c.flags);
     const MS_RDONLY: usize = 1;
     // Source forms: `/dev/root` (resolved now — see blkdev::resolve_root),
-    // `/dev/<registry name>` (vdb, sda2, …), `LABEL=`/`PARTUUID=`, or a bare
-    // registry index.
+    // `/dev/<registry name>` (vdb, sda2, …), `LABEL=`/`UUID=`/`PARTUUID=`, or a
+    // bare registry index.
     let dev_idx = if source_str == "/dev/root" {
         match drivers::blkdev::resolve_root(crate::boot_cmdline(), crate::boot_disk()) {
             Ok(i) => {
@@ -11520,7 +11551,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
             Err(drivers::blkdev::RootErr::Ambiguous) => return Err(-76), // ENOTUNIQ
         }
     } else if let Some(r) = drivers::blkdev::resolve_source(source_str, crate::boot_cmdline(), crate::boot_disk()) {
-        // `LABEL=<f2fs label>` / `PARTUUID=<id>`: fstab's /home entry is
+        // `LABEL=<f2fs label>` / `UUID=<id>` / `PARTUUID=<id>`: fstab's /home entry is
         // `LABEL=leandros-home`, on QEMU's vdc or a stick's home partition.
         match r {
             Ok(i) => {
@@ -11541,6 +11572,8 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
         }
     } else if let Ok(idx) = source_str.parse::<usize>() {
         idx
+    } else if ["LABEL=", "UUID=", "PARTLABEL=", "PARTUUID=", "ID="].iter().any(|t| source_str.starts_with(t)) {
+        return Err(-2); // ENOENT: a name for a device, but none that this kernel can look up
     } else {
         return Err(-22); // EINVAL
     };
@@ -11937,11 +11970,12 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
 }
 const MS_NOSUID_BIT: usize = 2;
 
-/// Record the nosuid, nodev and noexec bits of a mount(2) flags word for the new or remounted mount at `prefix`.
+/// Record the nosuid, nodev, noexec and access-time bits of a mount(2) flags word for the new or remounted mount at `prefix`.
 fn set_mount_flags(prefix: &str, flags: usize) {
     vfs::set_mount_nosuid(prefix, flags & MS_NOSUID_BIT != 0);
     vfs::set_mount_nodev(prefix, flags & 4 != 0);
     vfs::set_mount_noexec(prefix, flags & 8 != 0);
+    vfs::set_mount_atime(prefix, flags, flags & 32 != 0);
 }
 
 /// mount(2) of a type a loadable module registered (`kapi_fs_register`): resolve the device when the
@@ -14775,6 +14809,8 @@ pub(crate) struct KPath {
     /// Thread pid under which a `vfs::mnt::CALLCTX` entry for `ptr()` is
     /// registered (0 = none: the ns-0 path takes no extra work).
     ctx_pid: u32,
+    /// The alias or bind mount of namespace 0 that the path lies in, `(id, flags)`. None: the file system has the flags.
+    mnt0: Option<(u32, u8)>,
 }
 
 impl Drop for KPath {
@@ -14789,7 +14825,7 @@ impl KPath {
         let mut buf = Vec::with_capacity(bytes.len() + 1);
         buf.extend_from_slice(bytes);
         buf.push(0);
-        KPath { buf, ns: None, mnt_id: 0, ns_prefix_len: 0, ctx_pid: 0 }
+        KPath { buf, ns: None, mnt_id: 0, ns_prefix_len: 0, ctx_pid: 0, mnt0: None }
     }
 
     /// A namespace path (host-absolute, normalised), translated through the
@@ -14828,6 +14864,12 @@ impl KPath {
                 if denied { return Err(-13); }
             }
         }
+        // A disk mounted on a directory of that mount, or the target of a /proc link, is not on it.
+        let mnt0 = mnt0.filter(|m| {
+            let t = vfs::alias::translate(&ns);
+            let t = t.as_deref().unwrap_or(&ns);
+            !vfs::mnt::proc_link(t) && vfs::alias::holds(m.0, walked.as_deref().unwrap_or(&ns))
+        });
         let (mid0, fl) = mnt0.unwrap_or((0, 0));
         let mut kp = match walked { Some(b) => {
             if b.len() >= HOST_PATH_MAX || ns.len() >= HOST_PATH_MAX { return Err(-36); }
@@ -14838,6 +14880,7 @@ impl KPath {
             if ns.len() >= HOST_PATH_MAX { return Err(-36); }
             KPath::raw(&ns)
         } };
+        kp.mnt0 = mnt0;
         if mid0 != 0 {
             let pid = current_pid();
             vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: mid0, hidden_flags: Some(fl), ns: None });
@@ -15121,8 +15164,10 @@ fn fd_ns_path(mns: sched::ns::NsId, fd: usize, below: &[u8]) -> Option<Vec<u8>> 
 /// into the namespace tree, where it could name a different file.
 fn fd_hidden_host(mns: sched::ns::NsId, fd: usize) -> Option<Vec<u8>> {
     if mns == 0 {
-        // ns 0: a dirfd opened through a flagged (ro/nodev/noexec) alias or bind
-        // mount keeps those flags; below it, walk by backing path like a hidden fd.
+        // ns 0: a dirfd opened through a flagged (ro/nodev/noexec) alias or bind mount keeps those flags. While the mount
+        // is there, the path in it says so and shows what is mounted below; afterwards walk by backing path, like a
+        // hidden fd.
+        if fd_name_in_mount(fd).is_some() { return None; }
         let fl = match vfs::fd_mnt(current_pid(), fd) {
             Some((n, m)) if n == u16::MAX => vfs::alias::flags_by_id(m).or_else(|| vfs::fd_mnt_flags(current_pid(), fd)),
             _ => None,
@@ -15202,9 +15247,10 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], fd: usize) -> Result<KPath, isize
     // namespace, chroot) can translate. Never hand them to the VFS as host paths.
     if proc_magic_hop(&host) { return Err(-40); } // ELOOP
     let mut kp = KPath::raw(&host);
+    let rec = vfs::fd_mnt(current_pid(), fd);
     // The fd keeps its vfsmount: enforce that mount's flags (live if the mount
     // still exists, else as recorded at open). Unknown mount => read-only.
-    let fl = match vfs::fd_mnt(current_pid(), fd) {
+    let fl = match rec {
         Some((n, m)) if n == u16::MAX => vfs::alias::flags_by_id(m).or_else(|| vfs::fd_mnt_flags(current_pid(), fd)).unwrap_or(vfs::mnt::MNT_RDONLY),
         Some((n, m)) => match vfs::mnt::flags_opt(n, m) {
             Some(f) => f,
@@ -15212,9 +15258,10 @@ fn hidden_below(mut host: Vec<u8>, rel: &[u8], fd: usize) -> Result<KPath, isize
         },
         None => 0, // opened outside any mount-ns tree (ns 0): no per-mount flags
     };
+    if let Some((u16::MAX, m)) = rec { if vfs::alias::is_gen(m) { kp.mnt0 = Some((m, fl)); } }
     if fl & (vfs::mnt::MNT_RDONLY | vfs::mnt::MNT_NODEV | vfs::mnt::MNT_NOEXEC) != 0 {
         let pid = current_pid();
-        vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: vfs::fd_mnt(pid, fd).map_or(0, |x| x.1), hidden_flags: Some(fl), ns: None });
+        vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: rec.map_or(0, |x| x.1), hidden_flags: Some(fl), ns: None });
         kp.ctx_pid = pid;
     }
     Ok(kp)
@@ -15400,6 +15447,13 @@ fn read_user_cstr_kpath(ptr: usize) -> Result<KPath, isize> {
 /// prefix twice (a jailed openat(dirfd, "f") would look below
 /// "<root><root>/…" and spuriously ENOENT).
 fn fd_abs_path(fd: usize) -> Option<Vec<u8>> {
+    // Through the bind or other alias mount it was opened on, not by the source of that mount: the flags differ.
+    if let Some(p) = fd_name_in_mount(fd) {
+        return Some(match sched::current_root_arc() {
+            Some(r) if r.len() > 1 => if p.len() == r.len() { b"/".to_vec() } else { p[r.len()..].to_vec() },
+            _ => p,
+        });
+    }
     let host = fd_host_path(fd)?;
     // Name the fd through the mount it was opened on: bwrap's openat_in_root
     // on /newroot after the rbind of /oldroot/ must not resolve via /oldroot.
@@ -15408,6 +15462,14 @@ fn fd_abs_path(fd: usize) -> Option<Vec<u8>> {
         _ => 0,
     };
     Some(view_of(&host, hint, true))
+}
+
+/// The namespace path of `fd` in the alias or bind mount of namespace 0 it was opened through, below the caller's root.
+/// None: there is no such mount, or none any more, or the path is another file by now.
+fn fd_name_in_mount(fd: usize) -> Option<Vec<u8>> {
+    if sched::current_mntns() != 0 { return None; }
+    let (u16::MAX, id) = vfs::fd_mnt(current_pid(), fd)? else { return None };
+    vfs::alias::name_in(id, &fd_host_path(fd)?, sched::current_root_arc().as_deref())
 }
 
 /// The host-absolute (backing) path `fd` was opened by; see [`fd_abs_path`].
