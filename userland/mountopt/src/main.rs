@@ -252,6 +252,47 @@ fn proc_dirs(t: &mut T) {
     let r = fs::File::create(format!("/proc/self/root/proc/self/fd/{}/y", free.as_raw_fd())).err().map(errno_of);
     t.check("mo_procdir_root_fd_free", r.is_none(), r);
     drop((dir, top, free));
+    // Symbolic links that lead there: from another file system, from the one that is covered, from inside the mount, and
+    // for a process with another root. What the mount covers is not seen by any of them.
+    let (c, top) = (d("c"), format!("{a}/top"));
+    let m = format!("{a}/m");
+    for x in [&top, &m] { let _ = fs::create_dir(x); }
+    let _ = (fs::copy(format!("{a}/p"), format!("{top}/p")), fs::write(format!("{top}/who"), "mount"), fs::write(format!("{m}/who"), "covered"));
+    let _ = (std::os::unix::fs::symlink("../m", format!("{top}/back")), std::os::unix::fs::symlink("m", format!("{a}/rel")), std::os::unix::fs::symlink("/m", format!("{a}/jail")));
+    if node { unsafe { mknod(cs(&format!("{top}/null")).as_ptr(), 0o020666, 0x103); } }
+    let r = (mnt(&["-t", "tmpfs", "none", &c]), mnt(&["-o", "bind,ro,nodev,noexec", &top, &m]));
+    let _ = std::os::unix::fs::symlink(&m, format!("{c}/abs"));
+    let _ = std::os::unix::fs::symlink(format!("/proc/self/root{m}"), format!("{c}/proc"));
+    t.check("mo_link_mount", r.0 .0 == 0 && r.1 .0 == 0, r);
+    for (name, dir) in [("abs", format!("{c}/abs")), ("proc", format!("{c}/proc")), ("rel", format!("{a}/rel")), ("up", format!("{m}/back")), ("up_twice", format!("{m}/back/back"))] {
+        let who = fs::read_to_string(format!("{dir}/who")).unwrap_or_default();
+        t.check(&format!("mo_link_{name}_file"), who == "mount", who);
+        strict(t, &format!("mo_link_{name}"), &dir);
+    }
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let mut t = T { fails: 0 };
+        unsafe { chroot(cs(&a).as_ptr()); }
+        let _ = std::env::set_current_dir("/");
+        for l in ["/jail", "/rel"] {
+            let who = fs::read_to_string(format!("{l}/who")).unwrap_or_default();
+            t.check(&format!("mo_link_chroot{}_file", l.replace('/', "_")), who == "mount", who);
+            let e = fs::write(format!("{l}/x"), "x").err().map(errno_of);
+            t.check(&format!("mo_link_chroot{}_write", l.replace('/', "_")), e == Some(30), e);
+        }
+        exit((t.fails != 0) as i32);
+    }
+    let mut st = -1;
+    if pid > 0 { unsafe { waitpid(pid, &mut st, 0); } }
+    t.check("mo_link_chroot", st == 0, (pid, st));
+    um(&m);
+    // A directory bound onto itself.
+    let r = mnt(&["-o", "bind,ro", &top, &top]);
+    let _ = std::os::unix::fs::symlink(&top, format!("{c}/itself"));
+    let e = [format!("{c}/itself/x"), format!("{top}/x")].map(|p| fs::write(p, "x").err().map(errno_of));
+    t.check("mo_link_self_bind", r.0 == 0 && e == [Some(30); 2], (&r, e));
+    um(&top);
+    um(&c);
     // Another process, which has it as its working directory and as its root.
     let pid = unsafe { fork() };
     if pid == 0 { unsafe { chroot(cs(&b).as_ptr()); loop { pause(); } } }

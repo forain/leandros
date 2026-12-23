@@ -1208,7 +1208,7 @@ pub fn callctx_set(pid: u32, c: CallCtx) {
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     let mut g = sh.m.lock();
     let v = g.entry(pid).or_insert_with(Vec::new);
-    if v.len() >= 2 { v.remove(0); }
+    if v.len() >= 4 { v.remove(0); } // two path arguments, each once more behind a link
     v.push(c);
     sh.n.store(g.len(), Ordering::Release);
 }
@@ -1222,6 +1222,14 @@ pub fn callctx_clear(pid: u32, ptr: usize) {
         if v.is_empty() { g.remove(&pid); }
     }
     sh.n.store(g.len(), Ordering::Release);
+}
+
+/// Does a path of `pid`'s call lie in an alias mount of namespace 0?
+pub fn callctx_in_alias(pid: u32) -> bool {
+    let sh = &CALLCTX[pid as usize % CC_SHARDS];
+    if sh.n.load(Ordering::Acquire) == 0 { return false; }
+    let ids = sh.m.lock().get(&pid).map_or([0; 4], |v| { let mut a = [0; 4]; for (o, c) in a.iter_mut().zip(v) { if c.hidden_flags.is_some() { *o = c.mnt_id; } } a });
+    ids.iter().any(|&i| ns0::is_alias(i))
 }
 
 pub fn callctx_get(pid: u32, ptr: usize) -> Option<CallCtx> {
@@ -1463,6 +1471,11 @@ pub fn mount_at(p: &[u8]) -> Option<(u32, u8)> {
     }
     best.map(|b| (b.1, b.2 & ENFORCED))
 }
+
+/// Is there a mount in namespace 0 that a symbolic link could lead to?
+pub fn any() -> bool { ACTIVE.load(Ordering::Acquire) != 0 || SELF_N.load(Ordering::Acquire) != 0 }
+/// Is `id` a mount that shows its source at another place?
+pub fn is_alias(id: u32) -> bool { is_gen(id) && ALIASES.lock().iter().any(|a| a.gen == id) }
 
 /// Is what backing path `backing` names, reached through the ns-0 mount `id`, on that mount? The flags of `id` are for
 /// that only. A file system mounted on a directory below the mount (a disk at /mnt/t/d, where /mnt/t is a tmpfs or a bind

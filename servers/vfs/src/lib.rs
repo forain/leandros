@@ -6509,7 +6509,14 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                     if reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, true)) != sched::LINK_REDIRECT_ERR as i64 { continue; }
                     if let Some(t) = sched::link_redirect_take() {
                         sched::link_redirect_set(&t.0, &t.1);
-                        if let Some(mut n) = link_redirect_next(&cur) { n.push(0); redir[k] = Some(n); moved = true; }
+                        if let Some((mut n, on)) = link_redirect_next(&cur).and_then(|n| redirect_mount(n).ok()) {
+                            n.push(0);
+                            if let Some((id, fl)) = on {
+                                mnt::callctx_set(me, mnt::CallCtx { ptr: n.as_ptr() as usize, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None });
+                            }
+                            redir[k] = Some(n);
+                            moved = true;
+                        }
                     }
                 }
                 if moved { redirects += 1; continue; }
@@ -6541,8 +6548,13 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                             sched::link_redirect_set(&t.0, &t.1);
                             if let Some(n) = link_redirect_next(c) { found = Some(n); break; }
                         }
-                        if let Some(mut n) = found {
+                        if let Some(n) = found {
+                            let (mut n, on) = match redirect_mount(n) { Ok(r) => r, Err(e) => { sched::set_strict_links(was_strict); clear_redir(&redir); return err_reply(e); } };
                             n.push(0);
+                            if let Some(old) = &redir[k] { mnt::callctx_clear(me, old.as_ptr() as usize); }
+                            if let Some((id, fl)) = on {
+                                mnt::callctx_set(me, mnt::CallCtx { ptr: n.as_ptr() as usize, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None });
+                            }
                             redir[k] = Some(n);
                             moved = true;
                             break;
@@ -6559,11 +6571,41 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             break r;
         };
         sched::set_strict_links(was_strict);
+        clear_redir(&redir);
         return out;
     }
     let r = dispatch(msg, caller_pid);
     if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 { let _ = sched::link_redirect_take(); return err_reply(-2); }
     r
+}
+
+/// The contexts of redirected paths go with the paths.
+fn clear_redir(redir: &[Option<Vec<u8>>; 2]) {
+    for p in redir.iter().flatten() { mnt::callctx_clear(sched::current_pid(), p.as_ptr() as usize); }
+}
+
+/// Where a symbolic link led, `n`, as the path of the file system that is mounted there, and the alias or bind mount of
+/// namespace 0 it lies in, `(id, flags)`: what `KPath::from_ns` finds out for a path the caller names.
+fn redirect_mount(mut n: Vec<u8>) -> Result<(Vec<u8>, Option<(u32, u8)>), i32> {
+    if sched::current_mntns() != 0 || !mnt::ns0::any() { return Ok((n, None)); }
+    let mut p = normalize_abs_floor(&n, 1);
+    // As `handle_open` does.
+    for _ in 0..40 {
+        let Some(rest) = proc_pid_root_rest(&p).map(|r| if r.is_empty() { b"/".to_vec() } else { r.to_vec() }) else { break };
+        p = rest;
+    }
+    if proc_pid_root_rest(&p).is_some() { return Err(-40); }
+    for _ in 0..9 {
+        let at = mnt::ns0::mount_at(&p);
+        let to = mnt::ns0::translate(&p);
+        if at.is_none() && to.is_none() { return Ok((n, None)); }
+        // A mount that comes or goes in between: again.
+        if mnt::ns0::mount_at(&p).map(|m| m.0) != at.map(|m| m.0) { continue; }
+        n = to.unwrap_or_else(|| p.clone());
+        let at = at.filter(|m| !mnt::proc_link(&n) && mnt::ns0::holds(m.0, &n));
+        return Ok((n, at));
+    }
+    Err(-116) // ESTALE
 }
 
 /// (parent, name) of a normalised path.
@@ -21049,6 +21091,27 @@ impl fscore::serve::Host for FscoreHost {
     }
     fn now_ns(&self) -> u64 { sched::monotonic_ns() }
     fn strict_links(&self) -> bool { sched::strict_links() }
+    // (Another namespace resolves the links before the file system sees the path.)
+    fn links_may_cross(&self) -> bool { mnt::ns0::any() && sched::current_mntns() == 0 }
+    fn link_leads(&self, full: &[u8], dir: &[u8], rest: &[u8]) -> Option<Vec<u8>> {
+        let me = sched::current_pid();
+        // The name of `dir` that the caller used, when it lies in an alias mount.
+        let dir = match mnt::callctx_get(me, full.as_ptr() as usize) {
+            Some(c) if c.hidden_flags.is_some() && mnt::ns0::is_alias(c.mnt_id) => mnt::ns0::name_in(c.mnt_id, dir, None)?,
+            _ if mnt::callctx_in_alias(me) => return None,
+            _ => dir.to_vec(),
+        };
+        // `..` does not climb above the caller's root.
+        let jail = self.jail_root();
+        let floor: &[u8] = if jail.len() > 1 { jail.strip_suffix(b"/").unwrap_or(&jail) } else { b"" };
+        let below = if rest.first() == Some(&b'/') { rest.to_vec() } else {
+            if !path_under(&dir, floor) && !floor.is_empty() { return None; }
+            [&dir[floor.len()..], b"/", rest].concat()
+        };
+        let to = [floor, &normalize_abs_floor(&below, 1)].concat();
+        let id = |p: &[u8]| mnt::ns0::mount_at(p).map(|m| m.0);
+        if id(&dir) != id(&to) { Some(to) } else { None }
+    }
     fn redirect(&self, walked: &[u8], to: &[u8]) { sched::link_redirect_set(walked, to); }
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }

@@ -6971,6 +6971,8 @@ fn held_host_path(p: &ExecProbe) -> Option<alloc::vec::Vec<u8>> {
 /// MS_NOEXEC of the mount the held file is on (symlinks resolved), as Linux `path_noexec` on the final file. `kp` is the
 /// path it was opened by.
 fn held_on_noexec(p: &ExecProbe, kp: &KPath) -> bool {
+    // A symbolic link led to another mount: the descriptor has it.
+    if vfs::fd_mnt(p.key, p.fd).is_some() && vfs::fd_on_noexec_mount(&vfs::fd_ref(p.key, p.fd)) { return true; }
     held_host_path(p).map_or(false, |h| match kp.mnt0 {
         Some((id, fl)) if vfs::alias::holds_landed(id, kp.bytes(), &h) => fl & vfs::mnt::MNT_NOEXEC != 0,
         _ => vfs::path_on_noexec_mount(&h),
