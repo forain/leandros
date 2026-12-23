@@ -178,9 +178,6 @@ unsafe fn root_audio_cases() {
     if b >= 0 { close(b); }
 }
 
-#[repr(C)]
-struct CapHdr { version: u32, pid: i32 }
-
 unsafe fn root_cases(c: &Ctx) {
     out!("-- root cases (pid {})\n", getpid());
     root_audio_cases();
