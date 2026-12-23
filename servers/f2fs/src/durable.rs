@@ -416,6 +416,9 @@ static CPFAIL_DEV: atomic::AtomicUsize = atomic::AtomicUsize::new(usize::MAX);
 static CPFAIL_N: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 static CPFAIL_MODE: atomic::AtomicU8 = atomic::AtomicU8::new(1);
 
+/// `dev` is the volume last mounted under /mnt/ (tests): the one injected failures may hit.
+pub(crate) fn is_test_volume(dev: usize) -> bool { RFDROP_DEV.load(atomic::Ordering::Relaxed) == dev }
+
 pub(crate) fn crash_arm(dev: usize, mount_point: &str) {
     if !mount_point.starts_with("/mnt/") { return; }
     RFDROP_DEV.store(dev, atomic::Ordering::SeqCst);
@@ -465,8 +468,11 @@ fn cpunk_hit(dev: usize) -> bool {
     true
 }
 
-/// False: the write must be dropped and fail (the simulated power cut).
+/// Asked before every write. False: the write must be dropped and fail: the simulated power cut, or a volume with a
+/// failed read. That read may have been one of the checkpoint that is now being written: a SIT block it could not read
+/// looks like 55 free segments, and its journal would land on live files.
 pub(crate) fn crash_pass(dev: usize, nblocks: u64) -> bool {
+    if crate::io_err(dev) { return false; }
     if CRASH_DEV.load(atomic::Ordering::Relaxed) != dev { return true; }
     let left = CRASH_LEFT.load(atomic::Ordering::SeqCst);
     if left >= nblocks {
@@ -1226,6 +1232,9 @@ pub(crate) fn cp_prepare(ms: &mut MountState, umount: bool, with_wb: bool) -> Re
     // Buffers (all allocations before any slot changes; none is left for `cp_write`).
     let pack = 1 - ms.dur.durable_pack;
     let sums = crate::lx_tail_ok(ms, &logs);
+    // One of the SIT blocks read above failed: which blocks are dead and which segments are free is not known. Nothing
+    // has changed yet.
+    if crate::io_err(ms.dev) { return Err(()); }
     let mut tail: Option<Vec<u8>> = None;
     if sums || ms.dur.tail_dirty[pack as usize] {
         let mut t: Vec<u8> = Vec::new();
@@ -2518,6 +2527,7 @@ fn cp_emergency_in(ms: &mut MountState, umount: bool, a: &mut Vec<u32>, b: &mut 
     }
     let ext_segs = &ext_arr[..ext_n];
     let logs = crate::linux_logs(ms, ext_segs);
+    if crate::io_err(ms.dev) { return false; } // as in `cp_prepare`
     let mut ext = [0u64; CPJ_EXT_MAX];
     for (q, &sg) in ext_segs.iter().enumerate() {
         ext[q] = main + sg as u64 * ms.sb.blocks_per_seg as u64;
