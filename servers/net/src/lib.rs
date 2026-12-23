@@ -1645,19 +1645,17 @@ fn tk(pid: u32) -> u32 {
     if pid & sched::fdkey::FD_KEY_PRIVATE != 0 { pid } else { vfs::tbl_key(sched::tgid_of(pid)) }
 }
 
-/// Move the socket table `from` to key `to` (the table follows its fd table).
-pub fn rekey_table(from: u32, to: u32) { rekey_table_if(from, to, || true); }
-
-/// [`rekey_table`], if `rename` says so. `rename` moves the fd table and changes the key in its users, all in one hold of
-/// SOCK_TABLES: a lookup, which reads its key under that lock, finds the sockets before and after. Returns its answer.
-pub fn rekey_table_if(from: u32, to: u32, rename: impl FnOnce() -> bool) -> bool {
+/// Move the socket table `from` to key `to` (the table follows its fd table), if `rename` says so. `rename` moves the fd table
+/// and changes the key in its users, all in one hold of SOCK_TABLES: a lookup, which reads its key under that lock, finds the
+/// sockets before and after. Returns its answer; None: not now (see `vfs::rekey_table_if`).
+pub fn rekey_table_if(from: u32, to: u32, rename: impl Fn() -> Option<bool>) -> Option<bool> {
     let mut tbls = SOCK_TABLES.lock();
-    if !rename() { return false; }
+    if !rename()? { return Some(false); }
     if let Some(t) = tbls.iter_mut().find(|t| t.in_use && t.pid == from) {
         t.pid = to;
         sched::held::rename(|v| (v as u32 == from).then_some(v >> 32 << 32 | to as u64));
     }
-    true
+    Some(true)
 }
 
 /// Move the socket at `slot` of table `src` into a free slot of table `dst`
@@ -1701,13 +1699,15 @@ fn find_tbl<'a>(pid: u32, tbls: &'a mut SockTables) -> Option<&'a mut ProcSockTa
 }
 
 fn get_or_create<'a>(pid: u32, tbls: &'a mut SockTables) -> Option<&'a mut ProcSockTable> {
-    if let Some(pos) = tbls.pos_of(pid) {
+    // Made under the key it is looked up by, which is not `pid` for a task that uses another process's table.
+    let key = tk(pid);
+    if let Some(pos) = tbls.iter().position(|t| t.in_use && t.pid == key) {
         return Some(&mut tbls[pos]);
     }
     if let Some(pos) = tbls.claim() {
         tbls[pos].reset();
         tbls[pos].in_use = true;
-        tbls[pos].pid    = pid;
+        tbls[pos].pid    = key;
         return Some(&mut tbls[pos]);
     }
     report_sock_tables_full();

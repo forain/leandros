@@ -121,7 +121,11 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     let mut failures = 0;
 
     // Re-exec target of clone_files_exec_unshares.
-    if _argc > 1 { return if *(*_argv.add(1)).add(2) == b's' { exec_share_image() } else { 0 }; }
+    if _argc > 1 { return match *(*_argv.add(1)).add(2) {
+        b's' => exec_share_image(),
+        b'k' => { let r = exec_kept_image(*_argv.add(2)); if r != 0 { r } else { exec_share_image() } }
+        _ => 0,
+    }; }
 
     if !test_fork_return_and_waitpid() { failures += 1; }
     if !test_child_malloc_after_fork() { failures += 1; }
@@ -969,6 +973,21 @@ unsafe fn test_clone_files_exec_unshares() -> bool {
 
 const OWN_FD: c_int = 57;
 
+/// The new image of `clone_files_exec_io`: the file, the socket and the epoll handle it was started with work. 0, or what doesn't.
+unsafe fn exec_kept_image(nums: *const u8) -> i32 {
+    let fd = |i: usize| (*nums.add(i) - b'0') as c_int;
+    let (file, sock, ep) = (fd(0), fd(1), fd(2));
+    let mut b = [0u8; 1];
+    if read(file, b.as_mut_ptr() as *mut _, 1) != 0 { return 31; }
+    let (mut ty, mut len) = (0i32, 4u32);
+    if sys(nr::GETSOCKOPT, [sock as i64, 1, 3 /* SO_TYPE */, &mut ty as *mut i32 as i64, &mut len as *mut u32 as i64, 0]) != 0 || ty != 1 {
+        return 32;
+    }
+    let mut ev = [1u64, 0];
+    if sys(nr::EPOLL_CTL, [ep as i64, 1, sock as i64, ev.as_mut_ptr() as i64, 0, 0]) != 0 { return 33; }
+    0
+}
+
 /// The owner of a shared table execs while the other process uses descriptors of every kind: no call fails, and what it opens
 /// meanwhile stays open.
 unsafe fn test_clone_files_exec_io() -> bool {
@@ -983,7 +1002,7 @@ unsafe fn test_clone_files_exec_io() -> bool {
             let file = open(b"/dev/null\0".as_ptr(), 0);
             let sock = sys(nr::SOCKET, [1, 1, 0, 0, 0, 0]) as c_int;
             let ep = sys(nr::EPOLL_CREATE1, [0; 6]) as c_int;
-            if file < 0 || sock < 0 || ep < 0 { _exit(94); }
+            if file < 0 || sock < 0 || ep < 0 || file.max(sock).max(ep) > 60 { _exit(94); }
             let sharer = clone_plain(CLONE_FILES_FLAG);
             if sharer < 0 { _exit(95); }
             if sharer == 0 {
@@ -1002,7 +1021,8 @@ unsafe fn test_clone_files_exec_io() -> bool {
             }
             while (*pg).load(Ordering::SeqCst) == 0 { usleep(50); }
             usleep(round * 37);
-            let argv: [*const u8; 3] = [b"forktest\0".as_ptr(), b"--share\0".as_ptr(), core::ptr::null()];
+            let nums = [b'0' + file as u8, b'0' + sock as u8, b'0' + ep as u8, 0];
+            let argv: [*const u8; 4] = [b"forktest\0".as_ptr(), b"--kept\0".as_ptr(), nums.as_ptr(), core::ptr::null()];
             let envp: [*const u8; 1] = [core::ptr::null()];
             execve(b"/bin/forktest\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
             _exit(99);
@@ -1269,8 +1289,11 @@ unsafe fn test_clone_files_socket_shared() -> bool {
     let name = b"clone_files_socket_shared\0";
     let pg = shared_page() as *mut AtomicU32;
     if pg.is_null() { return report(name, false); }
+    // The process has a socket table already, and the child's socket belongs in there.
+    let own = sys(nr::SOCKET, [2, 2, 0, 0, 0, 0]);
     let fd = files_child(pg, child_udp_socket);
-    if fd < 0 { return report(name, false); }
+    close(own as c_int);
+    if own < 0 || fd < 0 { return report(name, false); }
     let sa = sin_loopback(0);
     let b = sys(nr::BIND, [fd, sa.as_ptr() as i64, 16, 0, 0, 0]);
     let dst = sin_loopback(9u16.to_be());
