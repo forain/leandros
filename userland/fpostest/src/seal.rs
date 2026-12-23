@@ -243,6 +243,38 @@ pub fn tid_words(o: &mut Out, dir: &str) {
             o.say(bad.is_empty(), &format!("tidwords writable, {what}"), how, if bad.is_empty() { "stored".into() } else { bad.join("; ") });
         }
     }
+    // a child with a copy looks at the words itself: its number is there before it runs, and the parent's word only if the memory is shared
+    for (what, fd, fl) in [("anonymous", -1, PRIVATE | 0x20), ("anonymous, shared", -1, SHARED | 0x20), ("file, shared", f, SHARED), ("file, private", fro, PRIVATE)] {
+        for touched in [true, false] {
+            for (w, bits) in [("set", CHILD_SETTID), ("set and cleared", CHILD_SETTID | CHILD_CLEARTID), ("no ctid", 0)] {
+                let p = map(fd, RW, fl).unwrap();
+                let (a, b) = unsafe { (p.add(16) as *mut u32, p.add(PG + 16) as *mut u32) };
+                let old = if fd < 0 { 0 } else { 0xEEEE_EEEE };
+                if touched { unsafe { a.write_volatile(old); b.write_volatile(old); } }
+                let fl_ = (PARENT_SETTID | bits | 17) as i64;
+                let (rd, shared) = (|p: *mut u32| unsafe { p.read_volatile() }, fl & SHARED != 0);
+                // no memory is shared by the two, so the child may go on in this function
+                #[cfg(target_arch = "x86_64")]
+                let c = unsafe { syscall(nr::CLONE, fl_, 0usize, a, b, 0usize) };
+                #[cfg(target_arch = "aarch64")]
+                let c = unsafe { syscall(nr::CLONE, fl_, 0usize, a, 0usize, b) };
+                if c == 0 {
+                    let me = unsafe { syscall(SYS_GETTID) } as u32;
+                    let bad = (rd(b) != if bits == 0 { old } else { me }) as i32 | ((rd(a) != if shared { me } else { old }) as i32) << 1;
+                    unsafe { _exit(bad); }
+                }
+                let mut st = -1;
+                let r = if c > 0 { unsafe { waitpid(c as i32, &mut st, 0) } } else { -1 };
+                // the child was the only one with its memory, so nothing is cleared at its end
+                let want = if shared && bits != 0 { c as u32 } else { old };
+                let ok = r as i64 == c as i64 && st == 0 && rd(a) == c as u32 && rd(b) == want;
+                o.say(ok, &format!("tidwords child's own words, {what}{}, {w}", if touched { "" } else { ", untouched" }), "copy",
+                      format!("child {c}, status {st:#x} (0x100: its ctid is wrong, 0x200: its ptid), afterwards ptid {} ctid {:#x}, right is {want:#x}", rd(a), rd(b)));
+                unsafe { munmap(p, 2 * PG); }
+                assert!(unsafe { pwrite(f, init.as_ptr(), 2 * PG, 0) } == 2 * PG as isize);
+            }
+        }
+    }
     unsafe { close(f); close(fro); }
     let _ = std::fs::remove_file(&path);
 }

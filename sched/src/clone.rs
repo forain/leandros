@@ -180,11 +180,18 @@ pub struct ForkOpts {
     /// Mount namespace for the child; 0 = inherit the parent's.
     pub mntns: crate::ns::NsId,
     pub utsns: crate::ns::NsId,
+    /// CLONE_PARENT_SETTID: the word in the parent's memory that gets the child's tid (0 = none). The caller prefaults it
+    /// and `set_ctid`; an address that cannot be stored to is ignored, as on Linux.
+    pub ptid: usize,
+    /// CLONE_CHILD_SETTID: the word in the child's memory that gets its tid (0 = none).
+    pub set_ctid: usize,
+    /// CLONE_CHILD_CLEARTID: the word that is set to 0 when the child ends (0 = none).
+    pub clear_ctid: usize,
 }
 
 impl Default for ForkOpts {
     fn default() -> Self {
-        ForkOpts { vfork: false, child_stack: 0, tls: None, exit_signal: 17, set_tid: None, share_fs: false, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, mntns: 0, cgns: 0 }
+        ForkOpts { vfork: false, child_stack: 0, tls: None, exit_signal: 17, set_tid: None, share_fs: false, userns: 0, pidns: 0, netns: 0, ipcns: 0, utsns: 0, mntns: 0, cgns: 0, ptid: 0, set_ctid: 0, clear_ctid: 0 }
     }
 }
 
@@ -589,6 +596,29 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // fd table) while the child is still invisible to other CPUs.
         before_enqueue(child_pid);
         if crate::asfree::any_armed() { crate::asfree::fork_hold(parent_tgid); }
+
+        // The tid words, before the child can run. The parent's is stored after the copy, so the child does not see it
+        // in memory that is not shared.
+        let put = |va: usize, v: u32| {
+            let _ = super::with_current_address_space_mut(|a| a.write_user_buf(va, &v.to_ne_bytes()));
+        };
+        if opts.ptid != 0 { put(opts.ptid, child_pid); }
+        if opts.set_ctid != 0 {
+            // The child's own view: 1 when it is about to become a namespace init.
+            let v = if pidns_target != 0 && crate::ns::pid_init(pidns_target) == 0 { 1 } else { child_pid };
+            if let Some(a) = child.address_space.as_ref() {
+                // SAFETY: nobody else can reach the child's space: it is in no slot and never ran.
+                let a = unsafe { &mut *(alloc::sync::Arc::as_ptr(a) as *mut mm::vmm::AddressSpace) };
+                // Shared memory is stored to through the parent, whose page the caller prefaulted: a file's page may
+                // need its filesystem first, and the walks over all address spaces do not find the child yet.
+                match a.find(opts.set_ctid).map(|r| r.map_flags & mm::vmm::MAP_SHARED != 0) {
+                    Some(true) => put(opts.set_ctid, v),
+                    Some(false) => { let _ = a.write_user_buf(opts.set_ctid, &v.to_ne_bytes()); }
+                    None => {}
+                }
+            }
+        }
+        child.clear_child_tid = opts.clear_ctid;
 
         crate::prof::stamp(49);
         child.exit_signal = opts.exit_signal;

@@ -10093,7 +10093,10 @@ pub fn exit(code: i32) -> ! {
 
     let clear_addr = {
         let rq = RUN_QUEUE.lock();
-        rq.find_pid(pid).map(|t| t.clear_child_tid).unwrap_or(0)
+        // Only if somebody else still uses the memory, as Linux's mm_release: the word of a lone process in shared
+        // memory keeps its value.
+        rq.find_pid(pid).filter(|t| t.address_space.as_ref().map_or(true, |a| alloc::sync::Arc::strong_count(a) > 1))
+            .map(|t| t.clear_child_tid).unwrap_or(0)
     };
     if clear_addr != 0 {
         let zero = 0u32;

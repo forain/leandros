@@ -21864,6 +21864,9 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
             ipcns: req.ipcns,
             utsns: req.utsns,
             cgns: req.cgns,
+            ptid: if flags & CLONE_PARENT_SETTID != 0 { ptid } else { 0 },
+            set_ctid: if flags & CLONE_CHILD_SETTID != 0 { ctid } else { 0 },
+            clear_ctid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
         };
         // Duplicate the fd table before the child becomes runnable (see the
         // FORK arm of syscall_dispatch for the SMP race this prevents).
@@ -21879,13 +21882,6 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
             drop_child_pidfd(child_pid);
         });
         if ret < 0 { undo_unborn_child(child); }
-        // CLONE_PARENT_SETTID on a plain fork names a word in the PARENT's
-        // memory (the child got its own copy at fork), and only the parent
-        // returns here with a positive pid.
-        if ret > 0 && flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
-            let tid = (ret as u32).to_ne_bytes();
-            let _ = with_current_address_space_mut(|as_| as_.write_user_buf(ptid, &tid));
-        }
         ret
     }
 }
