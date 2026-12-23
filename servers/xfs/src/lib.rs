@@ -40,6 +40,8 @@ use xfs_core::read::{BlockDev, Fs, Inode};
 use xfs_core::{Error, Result};
 
 const BLOCK: usize = 4096;
+/// Blocks read at once for an inode that is not cached: 16 KiB, 32 inodes of 512 bytes.
+const CLUSTER: usize = 4;
 
 const EIO: i32 = -5;
 const EAGAIN: i32 = -11;
@@ -206,22 +208,47 @@ impl RoBlk {
             }
             c.gen
         };
+        // A read of less than a block is an inode (or an AG header): the blocks around it hold the inodes that were made with it,
+        // and whoever reads one mostly reads the others next (ls -l, find). Linux reads its inodes in clusters of this size too.
+        // One request brings all of them.
+        if out.len() < BLOCK && self.cluster(blk, in_off, out, gen) { return Ok(()); }
         let mut tmp = alloc::vec![0u8; BLOCK];
         self.raw_ov(blk * BLOCK as u64, &mut tmp)?;
         self.misses.fetch_add(1, Ordering::Relaxed);
         out.copy_from_slice(&tmp[in_off..in_off + out.len()]);
+        self.keep(blk, &tmp, gen);
+        Ok(())
+    }
+
+    /// Read the aligned [`CLUSTER`] around `blk` with one request, answer `out` from it and keep its blocks. False: not possible
+    /// (no memory, the end of the device, a bad sector next door), the caller reads the one block.
+    fn cluster(&self, blk: u64, in_off: usize, out: &mut [u8], gen: u64) -> bool {
+        let first = blk - blk % CLUSTER as u64;
+        let mut tmp: Vec<u8> = Vec::new();
+        if tmp.try_reserve_exact(CLUSTER * BLOCK).is_err() { return false; }
+        tmp.resize(CLUSTER * BLOCK, 0);
+        if self.raw_ov(first * BLOCK as u64, &mut tmp).is_err() { return false; }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let at = (blk - first) as usize * BLOCK + in_off;
+        out.copy_from_slice(&tmp[at..at + out.len()]);
+        for (i, b) in tmp.chunks_exact(BLOCK).enumerate() { self.keep(first + i as u64, b, gen); }
+        true
+    }
+
+    /// Put a block that was read while the cache was at `gen` into it.
+    fn keep(&self, blk: u64, data: &[u8], gen: u64) {
         let mut c = self.cache.lock();
         // the device was written meanwhile: these bytes may be the old ones, so they are not kept
-        if c.gen != gen { return Ok(()); }
+        if c.gen != gen { return; }
         let slot = (blk.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) as usize % c.tags.len();
-        c.data[slot * BLOCK..(slot + 1) * BLOCK].copy_from_slice(&tmp);
+        if c.tags[slot] == blk { return; }
+        c.data[slot * BLOCK..(slot + 1) * BLOCK].copy_from_slice(data);
         let old = core::mem::replace(&mut c.tags[slot], blk);
         drop(c);
-        if old != u64::MAX && old != blk {
+        if old != u64::MAX {
             // The evicted block's daddrs (8 sectors) must not stay "verified": a reused daddr could inherit the mark.
             for d in 0..(BLOCK as u64 / 512) { self.vmemo.forget(old * (BLOCK as u64 / 512) + d); }
         }
-        Ok(())
     }
 }
 
