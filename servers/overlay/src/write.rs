@@ -336,7 +336,17 @@ impl OvlFs {
         if need == Need::Nothing {
             fs.setattr(up, &SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() }, &self.cx)?;
         } else {
+            // What a write takes away belongs to the file: the copy has had it since its metadata was copied (Linux
+            // `ovl_copy_up_meta_inode_data`).
+            let mut cap = Vec::new();
+            match self.layers[0].reading(|fs| fs.xattr_get(up, XattrNs::Security, b"capability", &mut cap)) {
+                Ok(_) => {}
+                Err(e) if e == ENODATA || e == EOPNOTSUPP => cap.clear(),
+                Err(e) => return Err(e),
+            }
             self.copy_data(src, up, a.size)?;
+            if !cap.is_empty() { self.layers[0].changing(|fs| fs.xattr_set(up, XattrNs::Security, b"capability", &cap, 0))?; }
+            if a.mode & 0o6000 != 0 { fs.setattr(up, &SetAttr { mask: sa::MODE, mode: a.mode & 0o7777, ..SetAttr::default() }, &self.cx)?; }
             if !self.is_volatile() {
                 let (fh, _) = fs.open(up, 1, &self.cx)?;
                 let r = self.layers[0].reading(|fs| fs.fsync(up, fh, true));

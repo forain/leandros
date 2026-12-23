@@ -253,7 +253,8 @@ fn owners_without_cap_chown() {
         let w = mk(&up, up.root(), "w", NewNode::Dir);
         for (n, uid) in [("theirs", 7), ("own", 1000)] {
             let i = mk(&lo, lo.root(), n, NewNode::Reg);
-            lo.setattr(i, &SetAttr { mask: sa::UID | sa::GID | sa::MODE, uid, gid: uid, mode: 0o4755, ..SetAttr::default() }, &cx()).unwrap();
+            lo.setattr(i, &SetAttr { mask: sa::UID | sa::GID, uid, gid: uid, ..SetAttr::default() }, &cx()).unwrap();
+            lo.setattr(i, &SetAttr { mask: sa::MODE, mode: 0o4755, ..SetAttr::default() }, &cx()).unwrap(); // (a chown takes the set-id bits)
         }
         let me = Cx { caps, fsuid: 1000, fsgid: 1000, ..Cx::default() };
         let o = OvlFs::new_rw(vec![layer(&up), layer(&lo)], false, me, Layer::new(up.clone(), w)).unwrap_or_else(|e| panic!("new_rw {:?}", e));
@@ -620,6 +621,33 @@ fn copy_up_keeps_owner_mode_and_capabilities() {
     let u = up.lookup(up.root(), b"f", &cx()).unwrap();
     assert_eq!((u.attr.uid, u.attr.mode & 0o7777), (9, 0o755));
     assert_eq!(up.xattr_get(u.ino, XattrNs::Security, b"capability", &mut Vec::new()), Err(ENODATA));
+}
+
+/// The same by an open for writing, at once and when the metadata went first.
+#[test]
+fn a_write_open_keeps_owner_mode_and_capabilities() {
+    for meta in [false, true] {
+        let (up, lo, o) = meta_setup();
+        o.set_metacopy(meta);
+        let f = lo.lookup(lo.root(), b"f", &cx()).unwrap().ino;
+        lo.setattr(f, &SetAttr { mask: sa::UID | sa::GID, uid: 7, gid: 8, ..SetAttr::default() }, &cx()).unwrap();
+        lo.setattr(f, &SetAttr { mask: sa::MODE, mode: 0o6755, ..SetAttr::default() }, &cx()).unwrap();
+        lo.xattr_set(f, XattrNs::Security, b"capability", CAP, 0).unwrap();
+        let i = lk(&o, o.root(), "f").unwrap().ino;
+        if meta {
+            o.setattr(i, &SetAttr { mask: sa::MTIME, mtime_ns: 5, ..SetAttr::default() }, &cx()).unwrap();
+            assert!(is_meta(&up, up.root(), "f"));
+        }
+        let (fh, _) = o.open(i, 1, &cx()).unwrap();
+        o.release(i, fh);
+        assert!(!is_meta(&up, up.root(), "f"));
+        let u = up.lookup(up.root(), b"f", &cx()).unwrap();
+        assert_eq!((u.attr.uid, u.attr.gid, u.attr.mode & 0o7777, u.attr.size), (7, 8, 0o6755, 10), "metacopy {meta}");
+        let mut v = Vec::new();
+        up.xattr_get(u.ino, XattrNs::Security, b"capability", &mut v).unwrap();
+        assert_eq!(v, CAP, "metacopy {meta}");
+        assert_eq!(get(&*up, u.ino), b"lower-data");
+    }
 }
 
 #[test]

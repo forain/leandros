@@ -137,6 +137,9 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   (`sched::fsctx::borrow_cred`) and goes with the task when the slot is emptied. It must not be keyed by the tid: the next task
   with that number would inherit the rights. A group kill lets a thread give the credential back before it is reaped.
 * A copy-up that cannot give the copy its owner fails with EPERM instead of leaving the file to the mounter.
+* Order of a copy-up: data, owner, xattrs, mode, times. A chown takes file capabilities and set-id bits away, so it comes before them.
+  A metadata-only copy that gets its data later has its capabilities and set-id bits set again after it (tests: ovltest `fcap_*`,
+  `meta_fcap*`; host `*_keeps_owner_mode_and_capabilities`).
 * Tests: ovltest groups `_K_` (mounter exited, its pid reused by an unprivileged process; a mounter without CAP_CHOWN) and
   `_F_` (FUSE lower layer: ids and pid the daemon sees; a thread killed in a read, its tid reused) and `_W_` (a daemon that does
   not answer: other files, waiters, a killed copier) and `_H_` (hard links of a lower file, across a remount; a

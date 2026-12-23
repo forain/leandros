@@ -518,6 +518,22 @@ static void fastw_cases(const char *p, const char *tag)
 #undef T
 }
 
+/* File capabilities: `cap_net_bind_service=ep` as setcap writes it. */
+static const unsigned FCAP[5] = { 0x02000001, 1 << 10, 0, 0, 0 };
+static int set_fcap(const char *rel) { char p[256]; P(p, sizeof p, rel); return setxattr(p, "security.capability", FCAP, sizeof FCAP, 0) == 0; }
+/* `rel` belongs to 123:456, has mode 04755 and the capabilities above. */
+static int has_fcap(const char *rel)
+{
+    char p[256], v[64]; struct stat sb; P(p, sizeof p, rel);
+    return lstat(p, &sb) == 0 && sb.st_uid == 123 && sb.st_gid == 456 && (sb.st_mode & 07777) == 04755
+        && getxattr(p, "security.capability", v, sizeof v) == (ssize_t)sizeof FCAP && !memcmp(v, FCAP, sizeof FCAP);
+}
+static int mk_fcap(const char *rel)
+{
+    char p[256]; P(p, sizeof p, rel); mkf(rel, "prog");
+    return lchown(p, 123, 456) == 0 && chmod(p, 04755) == 0 && set_fcap(rel) && has_fcap(rel);
+}
+
 static void group_C(const char *tag)
 {
     char c[NAME_N], p[256], q[256]; struct stat sb, sl;
@@ -525,7 +541,16 @@ static void group_C(const char *tag)
     build_rw_tree();
     const char *t = UX ? "ux" : "tx";
 #define T(what, expr) do { snprintf(c, sizeof c, "%s_C%s_%s", tag, t, what); errno = 0; check(c, (expr)); } while (0)
+    T("fcap_lower", mk_fcap("L1/fc1") && mk_fcap("L1/fc2") && mk_fcap("L1/fc3"));
     T("mount", rw_mount(0) == 0);
+    /* capabilities, set-id bits and owner are copied up, by a change of the metadata and by an open for writing; a chown takes the
+     * first two, as on any file system */
+    { struct timespec ts[2] = {{5, 0}, {6, 0}}; P(p, sizeof p, "M/fc1");
+      T("fcap_metadata", utimensat(AT_FDCWD, p, ts, 0) == 0 && has_fcap("M/fc1") && has_fcap("U/fc1") && has_fcap("L1/fc1")); }
+    { P(p, sizeof p, "M/fc2"); int fd = open(p, O_WRONLY | O_APPEND);
+      T("fcap_write_open", fd >= 0 && has_fcap("M/fc2") && has_fcap("U/fc2") && content_is("U/fc2", "prog")); if (fd >= 0) close(fd); }
+    P(p, sizeof p, "M/fc3"); T("fcap_chown", chown(p, 0, 0) == 0 && lstat(p, &sb) == 0 && (sb.st_mode & 07777) == 0755
+        && getxattr(p, "security.capability", c, 0) == -1 && errno == ENODATA && has_fcap("L1/fc3"));
     T("read_lower", content_is("M/f", "lower-file"));
     { P(p, sizeof p, "M/f"); int fd = open(p, O_WRONLY | O_APPEND); T("open_wronly", fd >= 0);
       if (fd >= 0) { T("append_write", write(fd, "+x", 2) == 2); close(fd); } }
@@ -1684,7 +1709,12 @@ static void group_Z(const char *tag)
     /* metacopy */
     build_rw_tree();
     RDIR = ",metacopy=on";
+    T("meta_fcap_lower", mk_fcap("L1/fcm"));
     T("meta_mount", rw_mount(0) == 0);
+    { struct timespec ts[2] = {{5, 0}, {6, 0}}; P(p, sizeof p, "M/fcm");
+      T("meta_fcap", utimensat(AT_FDCWD, p, ts, 0) == 0 && xattr_is("U/fcm", "trusted.overlay.metacopy", "") && has_fcap("U/fcm"));
+      int fd = open(p, O_WRONLY | O_APPEND);
+      T("meta_fcap_data", fd >= 0 && !xattr_is("U/fcm", "trusted.overlay.metacopy", "") && has_fcap("U/fcm") && content_is("U/fcm", "prog")); if (fd >= 0) close(fd); }
     P(p, sizeof p, "M/f"); T("meta_chmod", chmod(p, 0600) == 0 && stat(p, &sb) == 0 && (sb.st_mode & 07777) == 0600 && sb.st_size == 10);
     T("meta_xattr", xattr_is("U/f", "trusted.overlay.metacopy", ""));
     T("meta_no_data_in_upper", !content_is("U/f", "lower-file"));
