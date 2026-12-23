@@ -16587,21 +16587,25 @@ fn handle_timerfd_gettime(pid: u32, fd: usize, out_ptr: usize) -> Message {
 const FIONREAD: usize = 0x541B;
 const FBIOGET_VSCREENINFO: usize = 0x4600;
 
-/// `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FIEMAP` and the reflink family (`FICLONE`,
+/// `FITRIM`, `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FIEMAP` and the reflink family (`FICLONE`,
 /// `FICLONERANGE`, `FIDEDUPERANGE`) on a file. `None`: not one of these commands.
 fn fs_range_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Option<Message> {
     const GETFLAGS: usize = 0x8008_6601;
     const SETFLAGS: usize = 0x4008_6602;
     const FIEMAP: usize = 0xc020_660b;
+    const FITRIM: usize = 0xc018_5879;
     const FICLONE: usize = 0x4004_9409;
     const FICLONERANGE: usize = 0x4020_940d;
     const FIDEDUPERANGE: usize = 0xc018_9436;
-    if !matches!(cmd, GETFLAGS | SETFLAGS | FIEMAP | FICLONE | FICLONERANGE | FIDEDUPERANGE) { return None; }
+    if !matches!(cmd, FITRIM | GETFLAGS | SETFLAGS | FIEMAP | FICLONE | FICLONERANGE | FIDEDUPERANGE) { return None; }
     let Some(FdEntry { kind, flags, .. }) = entry_copy(pid, fd, h) else { return Some(err_reply(-9)) };
     // An O_PATH descriptor takes no ioctl: EBADF, as Linux.
     if flags & 0o10000000 != 0 { return Some(err_reply(-9)); }
-    if matches!(cmd, GETFLAGS | SETFLAGS | FIEMAP) {
+    if matches!(cmd, FITRIM | GETFLAGS | SETFLAGS | FIEMAP) {
         return match kind {
+            // Only f2fs has it; nothing is passed to a FUSE server.
+            VnodeKind::MountedFile { port, .. } if cmd == FITRIM && fuse_port(port) => Some(err_reply(-25)),
+            VnodeKind::TmpFile { .. } if cmd == FITRIM => Some(err_reply(-25)),
             VnodeKind::MountedFile { port, .. } if fuse_port(port) && !fuse_ioctl_arg_ok(cmd, arg) => Some(err_reply(-14)),
             VnodeKind::MountedFile { port, file_id } => {
                 let mut proxy = Message::empty();
@@ -16658,9 +16662,9 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Message
         return make_reply(ns_ioctl(pid, kind, id, cmd, arg) as i64);
     }
     if let VnodeKind::BlockDev { dev, .. } = ent.kind {
-        let ofd_id = ent.ofd;
+        let (ofd_id, writable) = (ent.ofd, ent.flags & 3 != 0);
         drop(tbls);
-        return make_reply(block::ioctl(pid, ofd_id, dev, cmd, arg) as i64);
+        return make_reply(block::ioctl(pid, ofd_id, dev, cmd, arg, writable) as i64);
     }
 
     if let VnodeKind::DynamicDevice { port, dev_id, open_id } = &ent.kind {
@@ -17131,6 +17135,78 @@ fn handle_ftruncate(pid: u32, fd: usize, new_len: usize, h: Held) -> Message {
     }
 }
 
+/// Punch `[offset, end)` out of a tmpfs file: zero what the range covers in existing frames, then drop the pages it
+/// covers whole, `[first, last)` (returned: mappings must lose them too). Bounded by the page list, so punching far
+/// past the data costs nothing.
+fn vmo_punch(vmo: &mut TmpVmo, offset: usize, end: usize) -> (usize, usize) {
+    vmo_zero_range(vmo, offset, end);
+    let first = offset.div_ceil(4096);
+    let last = (end / 4096).min(vmo.pages.len()); // exclusive
+    for i in first..last.max(first) {
+        let phys = core::mem::replace(&mut vmo.pages[i], 0);
+        tmp_page_put(phys);
+    }
+    while vmo.pages.last() == Some(0) { vmo.pages.pop(); }
+    (first, last)
+}
+
+/// fallocate of `[at, end)` on a mounted file, in chunks of 8 MiB: the volume holds its lock for one chunk at a time. A
+/// failure after the first chunk keeps what was done, as Linux does.
+fn mounted_fallocate(port: u32, file_id: u32, mode: u32, mut at: usize, end: usize) -> i64 {
+    const CHUNK: usize = 8 << 20;
+    let offset = at;
+    while at < end {
+        // The caller holds the file, so a SIGKILL waits for this call: it ends between two chunks.
+        if at != offset && sched::signal::fatal_signal_pending() { return -4; }
+        // Chunk ends sit on 4 KiB boundaries so every chunk after the first starts block-aligned.
+        let n = (((at + CHUNK) & !4095).min(end)) - at;
+        let mut proxy = Message::empty();
+        proxy.tag = VFS_FALLOCATE;
+        proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+        proxy.data[8..16].copy_from_slice(&(mode as u64).to_le_bytes());
+        proxy.data[16..24].copy_from_slice(&(at as u64).to_le_bytes());
+        proxy.data[24..32].copy_from_slice(&(n as u64).to_le_bytes());
+        let r = reply_val(&call_port(port, proxy));
+        if r < 0 { return r as i64; }
+        at += n;
+    }
+    0
+}
+
+/// Punch a hole into the backing file of a loop device (a discard): 0 or a negative errno, -95 where the file cannot.
+pub(crate) fn backing_punch(kind: VnodeKind, off: u64, len: u64) -> i64 {
+    let Some(end) = off.checked_add(len).and_then(|e| usize::try_from(e).ok()) else { return -22 };
+    let off = off as usize;
+    match kind {
+        VnodeKind::MountedFile { port, file_id } => mounted_fallocate(port, file_id, 3 /* KEEP_SIZE | PUNCH_HOLE */, off, end),
+        VnodeKind::TmpFile { idx, .. } => {
+            let mut tmp = TMP_FILES.lock();
+            if !tmp[idx].in_use() || tmp[idx].is_dir { return -5; }
+            let mut vmos = TMP_VMOS.lock();
+            tmp_touch_mtime(&mut tmp[idx]);
+            // No pages at all: nothing to free.
+            let Some(vmo) = vmos[idx].as_mut() else { return 0 };
+            if vmo.borrowed { return -95; }
+            let (first, last) = vmo_punch(vmo, off, end);
+            let id = vmo.id;
+            drop(vmos);
+            drop(tmp);
+            if id != 0 && last > first { sched::zap_backing_all(0, id, (first * 4096) as u64, (last * 4096) as u64); }
+            0
+        }
+        _ => -95,
+    }
+}
+
+/// Can the backing file of a loop device be punched (what sysfs says about its discard)?
+pub(crate) fn backing_punchable(kind: VnodeKind) -> bool {
+    match kind {
+        VnodeKind::TmpFile { .. } => true,
+        VnodeKind::MountedFile { port, .. } => MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && e.fstype == "f2fs"),
+        _ => false,
+    }
+}
+
 /// fallocate(fd, mode, offset, len).
 ///
 /// Validation is `fscore::range::falloc_validate` (Linux `vfs_fallocate` order: EBADF, EPERM on an
@@ -17183,17 +17259,7 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64, h: He
             // A dmabuf export's frames belong to the DRM layer.
             if vmo.borrowed { return err_reply(-19); } // ENODEV
             if punch {
-                // Zero what the range covers in existing frames, then drop the
-                // pages it covers whole. Bounded by the page list, so punching
-                // far past the data costs nothing.
-                vmo_zero_range(vmo, offset, end);
-                let first = (offset + 4095) / 4096;
-                let last = (end / 4096).min(vmo.pages.len()); // exclusive
-                for i in first..last.max(first) {
-                    let phys = core::mem::replace(&mut vmo.pages[i], 0);
-                    tmp_page_put(phys);
-                }
-                while vmo.pages.last() == Some(0) { vmo.pages.pop(); }
+                let (first, last) = vmo_punch(vmo, offset, end);
                 // Mappings lose the punched pages too (see handle_ftruncate).
                 let id = vmo.id;
                 if id != 0 && last > first {
@@ -17217,25 +17283,8 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64, h: He
             ok_reply()
         }
         VnodeKind::MountedFile { port, file_id } => {
-            // Chunks of 8 MiB: the volume holds its lock for one chunk at a time. A failure
-            // after the first chunk keeps what was done, as Linux does.
-            const CHUNK: usize = 8 << 20;
-            let mut at = offset;
-            while at < end {
-                // The caller holds the file, so a SIGKILL waits for this call: it ends between two chunks.
-                if at != offset && sched::signal::fatal_signal_pending() { return err_reply(-4); }
-                // Chunk ends sit on 4 KiB boundaries so every chunk after the first starts block-aligned.
-                let n = (((at + CHUNK) & !4095).min(end)) - at;
-                let mut proxy = Message::empty();
-                proxy.tag = VFS_FALLOCATE;
-                proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
-                proxy.data[8..16].copy_from_slice(&(mode as u64).to_le_bytes());
-                proxy.data[16..24].copy_from_slice(&(at as u64).to_le_bytes());
-                proxy.data[24..32].copy_from_slice(&(n as u64).to_le_bytes());
-                let r = call_port(port, proxy);
-                if reply_val(&r) < 0 { return r; }
-                at += n;
-            }
+            let r = mounted_fallocate(port, file_id, mode, offset, end);
+            if r < 0 { return make_reply(r); }
             ok_reply()
         }
         VnodeKind::Pipe { .. } => err_reply(-29), // ESPIPE

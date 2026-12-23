@@ -12,6 +12,9 @@ mod kenv {
 #[path = "../../../drivers/src/blockdev.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it
 mod blockdev;
+#[path = "../../../drivers/src/discard.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+mod discard;
 #[path = "../../../drivers/src/blkmod.rs"]
 #[allow(dead_code, unused_imports)] // shared source: the kernel build checks it
 mod blkdev;

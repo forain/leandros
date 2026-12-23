@@ -102,6 +102,12 @@ pub trait BlockDevice: Send + Sync {
         if flags & WRITE_FUA != 0 && volatile && !self.supports_fua() { self.flush()?; }
         Ok(())
     }
+    /// Tell the device that `nsect` sectors from `lba` hold nothing of value (Linux `REQ_OP_DISCARD`: NVMe
+    /// Deallocate). What they read as afterwards is the device's choice. `Unsupported`: it cannot, nothing happened.
+    fn discard(&self, _lba: u64, _nsect: u32) -> Result<(), BlkErr> { Err(BlkErr::Unsupported) }
+    /// What the device announces about [`Self::discard`]; `None`: it has none, or does not say enough to use it. The
+    /// block layer calls `discard` only with whole granules and at most `max` sectors.
+    fn discard_limits(&self) -> Option<DiscardLimits> { None }
     /// True for hot-pluggable media (USB mass storage, SD readers).
     fn removable(&self) -> bool;
     /// Linux name class: `"vd"` for virtio-blk, `"sd"` for SCSI/USB mass
@@ -148,6 +154,17 @@ impl BlockDevice for NoDisk {
     fn removable(&self) -> bool { true }
     fn name_class(&self) -> &'static str { "" }
     fn read_only(&self) -> bool { true }
+}
+
+/// Discard geometry of a device, in its logical sectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscardLimits {
+    /// Smallest unit the device can discard; at least 1.
+    pub granularity: u32,
+    /// First sector of the first whole unit.
+    pub alignment: u32,
+    /// Most sectors in one command.
+    pub max: u32,
 }
 
 /// `write_sectors_flags`: this write's own data is durable on completion.

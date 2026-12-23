@@ -120,6 +120,12 @@ pub struct DiskOps {
     pub io_stats: fn(usize) -> [u64; 11],
     /// Writes merged into another request (diskstats write-merges column).
     pub io_merges: fn(usize) -> u64,
+    /// `[ios, sectors, ms]` of the discards of entry `idx`.
+    pub io_discards: fn(usize) -> [u64; 3],
+    /// Discard `len` bytes at byte `off` of entry `idx`: 0 or a negative errno (-95: no such thing here).
+    pub discard: fn(usize, u64, u64) -> isize,
+    /// `[unit, first whole unit, largest request]` in bytes; `None`: the entry has no discard.
+    pub discard_info: fn(usize) -> Option<[u64; 3]>,
     /// Changes whenever a backend entry appears or goes away.
     pub registry_gen: fn() -> usize,
     /// Enable writes on whole disk `idx` (an NVMe disk) until the next boot.
@@ -1019,6 +1025,41 @@ pub fn sd_policy_text() -> alloc::string::String {
 /// `write(2)` on a block node. Writes past the end of the device are refused
 /// with ENOSPC rather than silently truncated; a read-only disk (NVMe without
 /// `nvme.rw=1`) answers EROFS.
+/// A live BLKWRWIN window on this disk is the only way to write it when it is read-only, and confines writes to its
+/// ranges when it is not.
+fn write_refused(dev: u16, root: Root, abs: u64, n: u64) -> bool {
+    match root {
+        Root::Disk(i) => match window_check(i, abs, n) {
+            WinCheck::Inside => false,
+            WinCheck::Outside => true,
+            WinCheck::None => dev_read_only(dev),
+        },
+        _ => dev_read_only(dev),
+    }
+}
+
+/// BLKDISCARD: `arg` points to `u64 { start, length }` in bytes. The same bytes are off limits as for a write.
+fn discard(dev: u16, arg: usize) -> isize {
+    let Some([off, len]) = sched::uaccess::read_user::<[u64; 2]>(arg) else { return -14 };
+    let (root, base, size) = match resolve(dev) { Some(r) => r, None => return -6 };
+    let lbs = { let b = BDEVS.lock(); b[dev as usize].lbs as u64 };
+    if lbs == 0 || off % lbs != 0 || len % lbs != 0 || len == 0 { return -22; }
+    if off.checked_add(len).map_or(true, |end| end > size) { return -22; }
+    if write_refused(dev, root, base + off, len) { return -1; }
+    match (root, ops()) {
+        (Root::Disk(i), Some(o)) => {
+            if (o.busy_hits)(i as usize, base + off, len as usize) { return -16; }
+            (o.discard)(i as usize, base + off, len)
+        }
+        // As Linux: a hole in the backing file.
+        (Root::Loop(n), _) => match loop_backing(n) {
+            Some(k) => super::backing_punch(k, base + off, len) as isize,
+            None => -6,
+        },
+        _ => -95,
+    }
+}
+
 fn write_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
     let (root, base, size) = match resolve(dev) { Some(r) => r, None => return -6 };
     if off >= size { return if dev_read_only(dev) { WR_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed); -30 } else { -28 }; } // EROFS / ENOSPC
@@ -1031,17 +1072,7 @@ fn write_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
             return -16; // EBUSY
         }
     }
-    // A live BLKWRWIN window on this disk is the only way to write it when it
-    // is read-only, and confines writes to its ranges when it is not.
-    let refused = match root {
-        Root::Disk(i) => match window_check(i, base + off, n as u64) {
-            WinCheck::Inside => false,
-            WinCheck::Outside => true,
-            WinCheck::None => dev_read_only(dev),
-        },
-        _ => dev_read_only(dev),
-    };
-    if refused {
+    if write_refused(dev, root, base + off, n as u64) {
         WR_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return -30; // EROFS
     }
@@ -1441,6 +1472,22 @@ pub fn sysfs_attr(path: &[u8], out: &mut [u8]) -> Option<usize> {
     }
 }
 
+/// `[unit, first whole unit, largest request]` of a discard on `e`, in bytes; zeros: it has none. A partition has its
+/// disk's unit and size, and its first whole unit counted from its own start. No lock may be held.
+fn discard_geom(e: &BDev) -> [u64; 3] {
+    let whole = |b: Backing| match b {
+        Backing::Disk(i) => ops().and_then(|o| (o.discard_info)(i as usize)),
+        Backing::Loop(n) => loop_backing(n).filter(|&k| super::backing_punchable(k)).map(|_| [DISK_BLOCK as u64, 0, 1 << 30]),
+        Backing::Part { .. } => None,
+    };
+    let Backing::Part { parent, .. } = e.backing else { return whole(e.backing).unwrap_or([0; 3]) };
+    let p = { let b = BDEVS.lock(); match b.get(parent as usize) { Some(p) if p.in_use => p.backing, _ => return [0; 3] } };
+    match whole(p) {
+        Some([g, first, max]) if g != 0 => [g, (first + g - e.start % g) % g, max],
+        _ => [0; 3],
+    }
+}
+
 /// `<name>/<sub>/<leaf>` attributes (queue/device/loop).
 fn sub_attr(e: &BDev, level: u8, leaf: &[u8], out: &mut [u8]) -> Option<usize> {
     match level {
@@ -1458,6 +1505,9 @@ fn sub_attr(e: &BDev, level: u8, leaf: &[u8], out: &mut [u8]) -> Option<usize> {
                 Some(put(out, p, b"\n"))
             }
             b"rotational" => Some(put(out, 0, b"0\n")),
+            b"discard_granularity" => { let p = put_u64(out, 0, discard_geom(e)[0]); Some(put(out, p, b"\n")) }
+            b"discard_max_bytes" | b"discard_max_hw_bytes" => { let p = put_u64(out, 0, discard_geom(e)[2]); Some(put(out, p, b"\n")) }
+            b"discard_zeroes_data" => Some(put(out, 0, b"0\n")),
             _ => None,
         },
         LVL_DEVICE => match leaf {
@@ -1536,6 +1586,7 @@ fn attr_of(e: &BDev, key: &[u8], out: &mut [u8]) -> Option<usize> {
             Some(put(out, 0, if e.ro && !win { b"1\n" } else { b"0\n" }))
         }
         b"hidden" => Some(put(out, 0, b"0\n")),
+        b"discard_alignment" => { let p = put_u64(out, 0, discard_geom(e)[1]); Some(put(out, p, b"\n")) }
         b"dev" => {
             let p = put_u64(out, 0, e.major as u64);
             let p = put(out, p, b":");
@@ -1567,8 +1618,9 @@ pub fn sysfs_dirent(dev: u16, level: u8, idx: usize, out: &mut [u8; NAME_MAX])
             Some((n, true))
         }
         LVL_QUEUE => {
-            const K: [&[u8]; 5] = [b"logical_block_size", b"physical_block_size",
-                                   b"hw_sector_size", b"minimum_io_size", b"rotational"];
+            const K: [&[u8]; 9] = [b"logical_block_size", b"physical_block_size",
+                                   b"hw_sector_size", b"minimum_io_size", b"rotational",
+                                   b"discard_granularity", b"discard_max_bytes", b"discard_max_hw_bytes", b"discard_zeroes_data"];
             emit(out, K.get(idx)?, false)
         }
         LVL_DEVICE => {
@@ -1587,7 +1639,7 @@ pub fn sysfs_dirent(dev: u16, level: u8, idx: usize, out: &mut [u8; NAME_MAX])
             drop(b);
             // Fixed attributes, then the per-kind ones, then child partitions.
             let mut i = idx;
-            const BASE: [&[u8]; 4] = [b"size", b"ro", b"removable", b"dev"];
+            const BASE: [&[u8]; 5] = [b"size", b"ro", b"removable", b"dev", b"discard_alignment"];
             if i < BASE.len() { return emit(out, BASE[i], false); }
             i -= BASE.len();
             if i == 0 { return emit(out, b"queue", true); }
@@ -1641,6 +1693,7 @@ const BLKPBSZGET: usize = 0x127B;
 const BLKIOMIN: usize = 0x1278;
 const BLKIOOPT: usize = 0x1279;
 const BLKALIGNOFF: usize = 0x127A;
+const BLKDISCARD: usize = 0x1277;
 const BLKDISCARDZEROES: usize = 0x127C;
 /// `BLKGETDISKSEQ` = `_IOR(0x12, 128, __u64)`: a nonzero, per-registration
 /// disk sequence number. libblkid's ioctl topology prober needs it (without it
@@ -1679,7 +1732,9 @@ fn put_user<T: Copy>(arg: usize, v: T) -> isize {
     if sched::uaccess::write_user(arg, v) { 0 } else { -14 }
 }
 
-pub fn ioctl(pid: u32, ofd_id: u32, dev: u16, cmd: usize, arg: usize) -> isize {
+/// `writable`: the descriptor was opened for writing (only BLKDISCARD asks).
+pub fn ioctl(pid: u32, ofd_id: u32, dev: u16, cmd: usize, arg: usize, writable: bool) -> isize {
+    if cmd == BLKDISCARD && dev != LOOP_CONTROL { return if writable { discard(dev, arg) } else { -9 }; }
     let r = ioctl_inner(pid, ofd_id, dev, cmd, arg);
     // (loop ioctls: LOOP_SET_STATUS64 PARTSCAN rescans too) A partition-table change adds/retires/resizes /dev/<disk>pN nodes: the /dev instance must see it before the caller's next lookup.
     if cmd == BLKRRPART || cmd == BLKPG || (0x4C00..0x4D00).contains(&cmd) { crate::devtmpfs::changed(); }
@@ -2259,8 +2314,7 @@ pub fn proc_partitions(buf: &mut [u8]) -> usize {
 /// completed backend requests (raw nodes and the mounted filesystems alike); a
 /// whole disk also includes the I/O of its partitions, as on Linux. Read/write/flush
 /// ms, in-flight, io_ticks and time_in_queue come from the shared block layer's
-/// accounting. Merges (the layer never merges) and discards (it has no discard
-/// path) read 0. Stops at a line boundary when `buf` is full.
+/// accounting. Read merges are 0 (the layer never merges reads). Stops at a line boundary when `buf` is full.
 pub fn proc_diskstats(buf: &mut [u8]) -> usize {
     use core::fmt::Write;
     struct W<'a> { b: &'a mut [u8], n: usize }
@@ -2279,6 +2333,7 @@ pub fn proc_diskstats(buf: &mut [u8]) -> usize {
         if !e.in_use || e.special || e.size == 0 { continue; }
         let mut st = [0u64; 11];
         let mut wm = 0u64;
+        let mut ds = [0u64; 3];
         if let Some(o) = o {
             for k in (0..(o.disk_slots)()).filter_map(o.disk_at) {
                 let d = match (o.describe)(k) { Some(d) => d, None => continue };
@@ -2293,14 +2348,16 @@ pub fn proc_diskstats(buf: &mut [u8]) -> usize {
                 let q = (o.io_stats)(k);
                 for j in 0..11 { st[j] += q[j]; }
                 wm += (o.io_merges)(k);
+                let q = (o.io_discards)(k);
+                for j in 0..3 { ds[j] += q[j]; }
             }
         }
         let mark = w.n;
         // reads: ios merges sectors ms; writes: same; in flight, io ticks, time in queue;
         // discards: ios merges sectors ms; flushes: ios ms.
-        if write!(w, "{:4} {:7} {} {} 0 {} {} {} {} {} {} {} {} {} 0 0 0 0 {} {}\n", e.major, e.minor,
+        if write!(w, "{:4} {:7} {} {} 0 {} {} {} {} {} {} {} {} {} {} 0 {} {} {} {}\n", e.major, e.minor,
                   core::str::from_utf8(e.name()).unwrap_or("?"), st[0], st[1], st[4], st[2], wm, st[3], st[5],
-                  st[8], st[9], st[10], st[6], st[7]).is_err() { w.n = mark; break; }
+                  st[8], st[9], st[10], ds[0], ds[1], ds[2], st[6], st[7]).is_err() { w.n = mark; break; }
     }
     w.n
 }

@@ -15,7 +15,8 @@ one failure injected through /proc/sys/vm/failnth:
               must be whole when the retry works
   f2fsmeta    a read of a SIT block fails while the checkpoint is built (512 MiB: five SIT blocks; the clean ones are dropped
               first). What it could not read looks free, so nothing may be written: the operation fails and the volume
-              stays at the state before
+              stays at the state before. coldtrim: the read fails in the search for free blocks of an FITRIM on a disk
+              that really discards; no file may lose a block
 Then real Linux checks a copy: fsck.f2fs clean, and after a mount every file is there with the right content: the state
 after the last round if the operation said it succeeded, else that or the state before it. umount(2) does not report a
 failed last write (nor does it on Linux): there the kernel log must, and the volume may be at the state before. Site
@@ -50,6 +51,7 @@ BOOTS = [
                                     ("f2fsmeta", 1, "coldsync")]),
     ("mm.failinj=1", [("none", 0, "coldsync"), ("f2fsmeta", 1, "coldsync"), ("f2fsmeta", 2, "coldsync"), ("f2fsmeta", 4, "coldsync"),
                       ("f2fsmeta", "1+", "coldumount")]),
+    ("mm.failinj=1", [("none", 0, "coldtrim"), ("f2fsmeta", "1+", "coldtrim")]),
 ]
 
 
@@ -119,7 +121,7 @@ def main():
                 pci = f"nvme,drive=tl{c},serial=tail{c}"
             else:
                 pci = f"virtio-blk-pci,drive=tl{c}" + (",disable-legacy=on" if arch == "aarch64" else "")
-            extra += f" -drive if=none,id=tl{c},format=raw,file={img} -device {pci}"
+            extra += f" -drive if=none,id=tl{c},format=raw,discard=unmap,file={img} -device {pci}"
             imgs.append(img)
         os.environ["LEANDROS_QEMU_EXTRA"] = extra.strip()
         boot = os.path.join(out, "boot.img")
@@ -154,7 +156,7 @@ def main():
             else:
                 io_fails = site == "f2fsmeta" or site == "f2fstailio" and str(n).endswith("+")
                 lost = io_fails and op == "umount"
-                bad = linux_check(imgs[c], m.group(1) == "ok" and not lost, op.startswith("big"))
+                bad = linux_check(imgs[c], (m.group(1) == "ok" and not lost) or op == "coldtrim", op.startswith("big"))
                 if logged[c] != int(lost):
                     bad.append(f"{logged[c]} failed umount checkpoints in the kernel log, want {int(lost)}")
                 if n and m.group(2) == "0":

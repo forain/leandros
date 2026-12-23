@@ -15864,7 +15864,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     }
 
     // File-range ioctls (lane fsrange): chattr flags, FIEMAP and the reflink family on a regular file.
-    if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
+    if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0xc018_5879 | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
         let file = vfs::fd_ref(pid, fd);
         if file.regular_flags().is_some() {
             let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);

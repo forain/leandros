@@ -679,6 +679,10 @@ impl fscore::FileOps for F2fsFs {
     fn ioctl(&self, _ino: Ino, fh: Fh, cmd: u32, arg: &mut fscore::IoctlArg) -> R<i64> {
         let pid = arg.pid;
         let user = arg.user;
+        if cmd == crate::trim::FITRIM {
+            let r = crate::trim::fitrim(self.port, pid, user as usize);
+            return if r < 0 { Err(eneg(r as i32)) } else { Ok(0) };
+        }
         let m = run_mutating(self.port, |ms| {
             act_code(VFS_IOCTL);
             ms.cred = vfs_server::cred_of(pid);

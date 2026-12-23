@@ -17,6 +17,7 @@ fn code(r: Result<(), BlkErr>) -> i32 {
         Err(BlkErr::BadBuffer) => -22,
         Err(BlkErr::NoDevice) => -19,
         Err(BlkErr::Hung) => -110,
+        Err(BlkErr::Unsupported) => -95,
         Err(_) => -5,
     }
 }
@@ -40,6 +41,12 @@ extern "C" fn rw_pages(ctx: usize, write: u32, lba: u64, pages: *const u64, npag
     let p = unsafe { core::slice::from_raw_parts(pages, npages as usize) };
     match dev(ctx).rw_pages(write != 0, lba, p) { None => kmod_abi::KBLK_NOZC, Some(r) => code(r) }
 }
+extern "C" fn discard(ctx: usize, lba: u64, nblk: u32) -> i32 { code(dev(ctx).discard(lba, nblk)) }
+extern "C" fn discard_limits(ctx: usize, out: *mut kmod_abi::KBlkDiscardLimits) -> i32 {
+    let Some(l) = dev(ctx).discard_limits() else { return -95 };
+    unsafe { *out = kmod_abi::KBlkDiscardLimits { granularity: l.granularity, alignment: l.alignment, max: l.max }; }
+    0
+}
 extern "C" fn flush(ctx: usize) -> i32 { code(dev(ctx).flush()) }
 extern "C" fn dma_epoch(ctx: usize) -> u64 { dev(ctx).dma_epoch() }
 
@@ -47,6 +54,8 @@ static OPS: KBlkOps = KBlkOps {
     size: core::mem::size_of::<KBlkOps>() as u32,
     read, write, try_write: Some(try_write), flush, inflight: None, wait_ns: None, rw_pages: Some(rw_pages),
     dma_epoch: Some(dma_epoch),
+    discard: Some(discard),
+    discard_limits: Some(discard_limits),
 };
 
 fn put(dst: &mut [u8], s: &str) {
