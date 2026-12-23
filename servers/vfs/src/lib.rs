@@ -2945,6 +2945,10 @@ pub struct MountEntry {
     pub noexec: bool,
     /// The access-time mode: `MNT_NOATIME`, `MNT_NODIRATIME`, `MNT_STRICTATIME`; 0 is relatime.
     pub atime: u8,
+    /// This mount alone is read-only (`remount,bind,ro`); the file system and its other mounts are not.
+    pub mnt_ro: bool,
+    /// MS_NOSYMFOLLOW: symbolic links on this mount are not followed.
+    pub nosymfollow: bool,
     /// MS_RDONLY: mounted (or remounted) read-only; /proc/mounts lists `ro`
     /// and statfs reports ST_RDONLY. The filesystem server keeps it current
     /// (`set_mount_rdonly_by_port`).
@@ -2960,7 +2964,7 @@ pub struct MountEntry {
 
 impl MountEntry {
     const fn empty() -> Self {
-        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, atime: 0, rdonly: false, dev: 0, mnt_id: 0 }
+        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: false, dev: 0, mnt_id: 0 }
     }
 }
 
@@ -3164,7 +3168,7 @@ pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str,
         // The registry picks the dev_t: the backing device's, else an anonymous 0:N.
         let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
         fscore::fast::bind(port, r.id);
-        m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, noexec: false, atime: 0, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
+        m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, noexec: false, atime: 0, mnt_ro: false, nosymfollow: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
         fuse_pc_clear();
         recount_tmp_nested(&*m);
     }
@@ -3883,6 +3887,7 @@ fn unregister_mount_impl(prefix: &str, detach_fast: bool) -> bool {
         fuse_pc_clear();
         while m.last().map_or(false, |e| !e.in_use) { m.pop(); }
         recount_tmp_nested(&*m);
+        if own_flags() & 3 != 0 { own_flags_recount(&m); }
         true
     } else {
         false
@@ -3961,11 +3966,10 @@ fn mount_st_flags(port: u32) -> u64 {
 /// All `MNT_*` flags of a mount.
 fn mount_flags(m: &MountEntry) -> u8 {
     let nodev = fscore::serve::get(m.port).map_or(false, |s| s.nodev.load(atomic::Ordering::Relaxed));
-    m.rdonly as u8 * mnt::MNT_RDONLY | m.nosuid as u8 * mnt::MNT_NOSUID | nodev as u8 * mnt::MNT_NODEV | m.noexec as u8 * mnt::MNT_NOEXEC | m.atime
+    (m.rdonly || m.mnt_ro) as u8 * mnt::MNT_RDONLY | m.nosymfollow as u8 * mnt::MNT_NOSYMFOLLOW | m.nosuid as u8 * mnt::MNT_NOSUID | nodev as u8 * mnt::MNT_NODEV | m.noexec as u8 * mnt::MNT_NOEXEC | m.atime
 }
 
-/// The `MNT_*` bits of a mount that say how reads treat the access time.
-const MNT_ATIME: u8 = mnt::MNT_NOATIME | mnt::MNT_NODIRATIME | mnt::MNT_STRICTATIME;
+use mnt::MNT_ATIME;
 
 /// The access-time mode a mount(2) flags word asks for (Linux `path_mount`: strictatime wins over noatime). A remount
 /// that names no mode keeps the old one.
@@ -3981,7 +3985,41 @@ fn ms_atime(old: u8, ms: usize, remount: bool) -> u8 {
 
 /// The flags of a mount(2) as `MNT_*`, over the `old` ones when it is a remount.
 pub fn ms_to_mnt(old: u8, ms: usize, remount: bool) -> u8 {
-    (ms & 0xf) as u8 | ms_atime(old, ms, remount) // ro, nosuid, nodev and noexec have the same values
+    // ro, nosuid, nodev and noexec have the same values
+    (ms & 0xf) as u8 | ms_atime(old, ms, remount) | if ms & MS_NOSYMFOLLOW != 0 { mnt::MNT_NOSYMFOLLOW } else { 0 }
+}
+pub const MS_NOSYMFOLLOW: usize = 256;
+
+/// The `MNT_*` an MS_REMOUNT sets and those it clears. An access-time mode it does not name stays.
+pub fn ms_set_clear(ms: usize) -> (u8, u8) {
+    let (a, b) = (ms_to_mnt(0, ms, true), ms_to_mnt(0xff, ms, true));
+    (a, !(a | b))
+}
+
+/// Which flags that only one mount of a volume has are in use in namespace 0. Bit 0 and 1: `MountEntry::mnt_ro` and
+/// `nosymfollow` of a mounted file system; bit 2: nosymfollow of a bind or alias mount. Every path lookup asks.
+static OWN_FLAGS: atomic::AtomicU8 = atomic::AtomicU8::new(0);
+#[inline]
+pub fn own_flags() -> u8 { OWN_FLAGS.load(atomic::Ordering::Relaxed) }
+/// Set the `mask` bits of `OWN_FLAGS`.
+fn own_flags_set(mask: u8, on: u8) {
+    OWN_FLAGS.fetch_and(on | !mask, atomic::Ordering::AcqRel);
+    OWN_FLAGS.fetch_or(on & mask, atomic::Ordering::AcqRel);
+    fscore::vfast::bump();
+}
+fn own_flags_recount(m: &[MountEntry]) {
+    let on = |f: fn(&MountEntry) -> bool| m.iter().any(|e| e.in_use && f(e)) as u8;
+    own_flags_set(3, on(|e| e.mnt_ro) | on(|e| e.nosymfollow) << 1);
+}
+
+/// Record MS_NOSYMFOLLOW and, for `Some`, the read-only state of this one mount for the mount at exactly `prefix`.
+pub fn set_mount_own(prefix: &str, ro: Option<bool>, nosymfollow: bool) {
+    let mut m = MOUNTS.lock();
+    if let Some(e) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
+        e.nosymfollow = nosymfollow;
+        if let Some(ro) = ro { e.mnt_ro = ro; }
+    }
+    own_flags_recount(&m);
 }
 
 /// Some mount may be noatime.
@@ -4011,6 +4049,7 @@ pub fn set_mount_atime_mode(prefix: &str, flags: u8) {
 /// `MNT_*` as the ST_* bits statfs reports: the first four have the same values, the access-time ones do not.
 fn mnt_to_st(f: u8) -> u64 {
     (f & 0xf) as u64 | if f & mnt::MNT_NOATIME != 0 { 1024 } else { 0 } | if f & mnt::MNT_NODIRATIME != 0 { 2048 } else { 0 }
+        | if f & mnt::MNT_NOSYMFOLLOW != 0 { 0x2000 } else { 0 }
 }
 
 /// Set or clear MS_NODEV on the mount at exactly `prefix`: its device nodes cannot be opened (EACCES).
@@ -4030,6 +4069,12 @@ pub(crate) fn next_mount_id() -> u32 { reg().alloc_mnt_id() }
 pub fn path_mount_flags(path: &[u8]) -> u8 {
     (if tmpfs_path(path).is_some() { tmpfs_flags_of(path) } else { mount_of_path(path).map_or(0, |e| mount_flags(&e)) })
         & (mnt::MNT_NODEV | mnt::MNT_NOEXEC)
+}
+
+/// Is following a link at backing path `path` ELOOP? For a path that leads through no alias or bind mount.
+pub fn path_on_nosymfollow_mount(path: &[u8]) -> bool {
+    if tmpfs_path(path).is_some() { return tmpfs_flags_of(path) & mnt::MNT_NOSYMFOLLOW != 0; }
+    own_flags() & 2 != 0 && mount_of_path(path).map_or(false, |e| e.nosymfollow)
 }
 
 /// The mount `find_mount_port` routes backing path `path` to.
@@ -6256,6 +6301,7 @@ pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
         // A bind root swapped for a link must fail before that link is followed.
         bindpin_verify(ns, x.mnt_id)?;
         if let Some(t) = backing_readlink(&x.backing) {
+            if x.flags & mnt::MNT_NOSYMFOLLOW != 0 { return Err(-40); }
             hops += 1;
             if hops > SYMLINK_MAX_HOPS { return Err(-40); }
             cur.truncate(save);
@@ -6274,6 +6320,49 @@ pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
     let x = match mnt::translate(ns, &cur) { Some(x) => x, None => return Ok(None) };
     bindpin_verify(ns, x.mnt_id)?;
     Ok(Some((ns, cur, x.backing, x.mnt_id)))
+}
+
+/// ELOOP when a lookup of backing path `path` would follow a symbolic link below `root`, the root of a nosymfollow mount. The
+/// last component counts when the call follows it.
+fn no_links_below(root: &[u8], path: &[u8], follow: bool) -> Result<(), i32> {
+    let mut end = if root == b"/" { 0 } else { root.len() };
+    while end < path.len() {
+        end = path[end + 1..].iter().position(|&c| c == b'/').map_or(path.len(), |i| end + 1 + i);
+        if end == path.len() && !follow { break; }
+        if backing_readlink(&path[..end]).is_some() { return Err(-40); }
+    }
+    Ok(())
+}
+
+/// A path of namespace 0 that lies in no bind or alias mount, while some file system has a flag of its own mount
+/// (`own_flags`): the links are followed here, because the flags are those of the mount where the path ends, and a link on a
+/// nosymfollow mount is ELOOP. The caller goes on with the path it had.
+fn own_mount_check(msg: &Message, path: &[u8], follow: bool) -> Result<(), i32> {
+    let jail = sched::current_root_arc();
+    let floor: &[u8] = jail.as_deref().filter(|j| j.len() > 1).unwrap_or(b"");
+    let split = |p: &[u8], todo: &mut Vec<Vec<u8>>| for c in p.split(|&c| c == b'/').filter(|c| !c.is_empty()).rev() { todo.push(c.to_vec()); };
+    let (mut todo, mut cur, mut hops) = (Vec::new(), Vec::new(), 0);
+    split(path, &mut todo);
+    while let Some(c) = todo.pop() {
+        if c == b"." { continue; }
+        if c == b".." {
+            if cur.len() > floor.len() { if let Some(i) = cur.iter().rposition(|&b| b == b'/') { cur.truncate(i); } }
+            continue;
+        }
+        let save = cur.len();
+        cur.push(b'/');
+        cur.extend_from_slice(&c);
+        if todo.is_empty() && !follow { break; }
+        let Some(t) = backing_readlink(&cur) else { continue };
+        if tmpfs_path(&cur).is_none() && mount_of_path(&cur).map_or(false, |e| e.nosymfollow) { return Err(-40); }
+        hops += 1;
+        if hops > SYMLINK_MAX_HOPS { return Err(-40); }
+        if t.first() == Some(&b'/') { cur.clear(); cur.extend_from_slice(floor); } else { cur.truncate(save); }
+        split(&t, &mut todo);
+    }
+    if cur.is_empty() { cur.push(b'/'); }
+    if tmpfs_path(&cur).is_none() && mount_of_path(&cur).map_or(false, |e| e.mnt_ro) { mnt_flag_check(msg.tag, msg, &cur, mnt::MNT_RDONLY)?; }
+    Ok(())
 }
 
 /// `(st_dev, st_ino)` of backing path `root`, `None` when it cannot be stat'ed.
@@ -6374,9 +6463,10 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
         if let Some(hf) = cx.hidden_flags {
             // dirfd with no name in this namespace: the flags of the mount it
             // was opened on still apply (Linux: the fd keeps its vfsmount).
+            if hf & mnt::MNT_NOSYMFOLLOW != 0 { if let Some(root) = alias::source_of(cx.mnt_id) { no_links_below(&root, path, follow)?; } }
             if hf & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, path, hf)?; }
             // Unflagged ns-0 mount (carried only for identity): resolve as usual.
-            if hf != 0 { return Ok(()); }
+            if hf & alias::ENFORCED != 0 { return Ok(()); }
         } else {
         // The tree the path is in: that of another namespace below one of its directories.
         let foreign = cx.ns.filter(|&n| n != sched::current_mntns());
@@ -6405,6 +6495,11 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             }
         }
         }
+    } else if own_flags() & 3 != 0 && sched::current_mntns() == 0
+        // Read-only alone doesn't concern a call that only reads.
+        && !(own_flags() & 2 == 0 && (matches!(msg.tag, VFS_STAT | VFS_LSTAT | VFS_READLINK)
+            || msg.tag == VFS_OPEN && arg(msg, 1) as u32 & (3 | O_CREAT | O_TRUNC) == 0)) {
+        own_mount_check(msg, path, follow)?;
     }
     if !is_tmp_path(path) { return Ok(()); }
 
@@ -8152,6 +8247,8 @@ fn tmp_resolve_links(input: &[u8], follow_final: bool) -> Result<Vec<u8>, i32> {
             None    => break, // fully resolved
         };
 
+        if tmpfs_flags_of(path) & mnt::MNT_NOSYMFOLLOW != 0 { return Err(-40); }
+
         // Mount-namespace task whose path was already resolved in ns space: a
         // link met here appeared after that scan (a race) — never follow it.
         if strict { return Err(VFS_ELINKRACE); }
@@ -8369,6 +8466,7 @@ fn write_mnt_opts(w: &mut Text, fl: u8, relatime: bool) {
         if fl & bit != 0 { w.extend_from_slice(name); }
     }
     if relatime && fl & (mnt::MNT_NOATIME | mnt::MNT_STRICTATIME) == 0 { w.extend_from_slice(b",relatime"); }
+    if fl & mnt::MNT_NOSYMFOLLOW != 0 { w.extend_from_slice(b",nosymfollow"); }
 }
 
 /// ` shared:N`, ` master:N`, ` unbindable` for the ns-0 mount at `path`.
@@ -9104,15 +9202,14 @@ pub(crate) fn ns0_snapshot() -> Vec<mnt::Mnt> {
     let mut have_root = false;
     for m in mounts().filter(|m| !mnt::is_sb_path(m.prefix.as_bytes())) {
         if m.prefix == "/" { have_root = true; }
-        let mut fl = mount_flags(&m);
-        if fl & (mnt::MNT_NOATIME | mnt::MNT_STRICTATIME) == 0 { fl |= mnt::MNT_RELATIME; }
+        let fl = mount_flags(&m);
         raw.push((m.prefix.as_bytes().to_vec(), m.prefix.as_bytes().to_vec(), m.fstype, m.device.as_bytes().to_vec(), fl));
     }
-    if !have_root { raw.insert(0, (b"/".to_vec(), b"/".to_vec(), "rootfs", b"rootfs".to_vec(), mnt::MNT_RELATIME)); }
-    for r in TMPFS_ROOTS.iter() { raw.push((r.to_vec(), r.to_vec(), "tmpfs", b"tmpfs".to_vec(), mnt::MNT_RELATIME)); }
+    if !have_root { raw.insert(0, (b"/".to_vec(), b"/".to_vec(), "rootfs", b"rootfs".to_vec(), 0)); }
+    for r in TMPFS_ROOTS.iter() { raw.push((r.to_vec(), r.to_vec(), "tmpfs", b"tmpfs".to_vec(), 0)); }
     for (p, fs) in [(&b"/proc"[..], "proc"), (b"/dev", "devtmpfs"), (b"/dev/pts", "devpts")] {
         if p == b"/dev" { continue; }
-        raw.push((p.to_vec(), p.to_vec(), fs, fs.as_bytes().to_vec(), mnt::MNT_RELATIME));
+        raw.push((p.to_vec(), p.to_vec(), fs, fs.as_bytes().to_vec(), 0));
     }
     let mut nssb: Vec<(Vec<u8>, mnt::SbId)> = Vec::new();
     for (mp, src, fs, dev) in alias::entries() {
@@ -9123,13 +9220,13 @@ pub(crate) fn ns0_snapshot() -> Vec<mnt::Mnt> {
             None => 0,
         };
         if sb != 0 { nssb.push((mp.clone(), sb)); }
-        let xf = alias::flags_at(&mp);
-        raw.push((mp, src, fs, dev, mnt::MNT_NOSUID | mnt::MNT_RELATIME | xf));
+        let xf = alias::shown_flags(&mp);
+        raw.push((mp, src, fs, dev, mnt::MNT_NOSUID | xf));
     }
     // Self-binds (`mount --bind /run/netns /run/netns`) are mount points too.
     for mp in alias::self_binds() {
-        let xf = alias::flags_at(&mp);
-        raw.push((mp.clone(), mp, "none", b"none".to_vec(), mnt::MNT_NOSUID | mnt::MNT_RELATIME | xf));
+        let xf = alias::shown_flags(&mp);
+        raw.push((mp.clone(), mp, "none", b"none".to_vec(), mnt::MNT_NOSUID | xf));
     }
     // Parents: the deepest earlier-or-equal mountpoint covering ours (the
     // root first, so "/" is its own tree root and later duplicates overmount).
@@ -18664,7 +18761,13 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool) -> Message {
 fn fd_note_mnt(pid: u32, fd: usize, ns: u16, mid: u32, mfl: u8) {
     let mut tbls = TblSlot::new();
     if let Some(tbl) = find_tbl(pid, &mut tbls) {
-        if tbl.fds.used(fd) { ofd::set_mnt(tbl.fds[fd].ofd, ns, mid, mfl); }
+        if tbl.fds.used(fd) {
+            ofd::set_mnt(tbl.fds[fd].ofd, ns, mid, mfl);
+            // Reads through this mount leave the access time alone (a later remount does not reach files that are open).
+            if mfl & mnt::MNT_NOATIME != 0 {
+                if let VnodeKind::MountedFile { port, file_id } = tbl.fds[fd].kind { fscore::fast::set_noatime(port, file_id as u64); }
+            }
+        }
     }
 }
 
@@ -18725,20 +18828,26 @@ fn fd_note_ns0(pid: u32, fd: usize, mid: u32, mfl: u8, opened: usize) {
 }
 
 /// EROFS when `fd` was opened through a mount that is read-only now.
-fn fd_mnt_ro(pid: u32, fd: usize) -> bool { entry_copy(pid, fd, None).map_or(false, |e| desc_mnt_ro(e.ofd)) }
+fn fd_mnt_ro(pid: u32, fd: usize) -> bool { entry_copy(pid, fd, None).map_or(false, |e| desc_mnt_ro(&e)) }
 
-/// [`fd_mnt_ro`] of an open file description.
-fn desc_mnt_ro(ofd: u32) -> bool {
+/// [`fd_mnt_ro`] of a descriptor's entry.
+fn desc_mnt_ro(e: &FdEntry) -> bool {
+    let ofd = e.ofd;
     match ofd::mnt_of(ofd) {
         Some((u16::MAX, mid)) => alias::flags_by_id(mid).or_else(|| ofd::mnt_flags_of(ofd)).map_or(false, |f| f & mnt::MNT_RDONLY != 0),
         Some((ns, mid)) => mnt::flags_of(ns, mid) & mnt::MNT_RDONLY != 0,
+        // Opened on the mount of the file system itself.
+        None if own_flags() & 1 != 0 => match e.kind {
+            VnodeKind::MountedFile { port, .. } => MOUNTS.lock().iter().any(|m| m.in_use && m.port == port && m.mnt_ro),
+            _ => false,
+        },
         None => false,
     }
 }
 
 fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
     let Some(ent) = entry_copy(pid, fd, h) else { return err_reply(-9) };
-    if desc_mnt_ro(ent.ofd) { return err_reply(-30); }
+    if desc_mnt_ro(&ent) { return err_reply(-30); }
     match ent.kind {
         VnodeKind::TmpFile { idx, .. } => {
             let cred = cred_of(pid);
@@ -18811,7 +18920,7 @@ fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool) -> 
 
 fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
     let Some(ent) = entry_copy(pid, fd, h) else { return err_reply(-9) };
-    if desc_mnt_ro(ent.ofd) { return err_reply(-30); }
+    if desc_mnt_ro(&ent) { return err_reply(-30); }
     match ent.kind {
         VnodeKind::TmpFile { idx, .. } => {
             let cred = cred_of(pid);
@@ -18910,7 +19019,7 @@ fn handle_futimens(pid: u32, msg: &Message, h: Held) -> Message {
     let mt = (arg(msg, 3) as i64, arg(msg, 4) as i64);
     let explicit = arg(msg, 5) & UTIMENS_EXPLICIT != 0;
     let Some(ent) = entry_copy(pid, fd, h) else { return err_reply(-9) };
-    if desc_mnt_ro(ent.ofd) { return err_reply(-30); }
+    if desc_mnt_ro(&ent) { return err_reply(-30); }
     match ent.kind {
         VnodeKind::TmpFile { idx, .. } => {
             let cred = cred_of(pid);

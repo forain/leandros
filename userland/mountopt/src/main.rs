@@ -184,6 +184,101 @@ fn nested(t: &mut T) {
     }
 }
 
+fn remount_bind(dir: &str, flags: c_ulong) -> i32 {
+    unsafe { mount(std::ptr::null(), cs(dir).as_ptr(), std::ptr::null(), MS_REMOUNT_BIND | flags, std::ptr::null()) }
+}
+
+/// `remount,bind,ro` at the mount point of a file system: that mount is read-only, a bind mount of it is not.
+fn own_ro(t: &mut T) {
+    let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
+    let r = mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &a]);
+    if r.0 != 0 { println!("mo_own_ro: SKIP ({})", r.1.trim()); return; }
+    let r = mnt(&["-o", "bind", &a, &b]);
+    let _ = fs::write(format!("{a}/x"), "x");
+    let q = remount_bind(&a, 1);
+    t.check("mo_own_ro_shown", r.0 == 0 && q == 0 && has(&a, &["ro"], &["rw"]) && has(&b, &["rw"], &["ro"]), (info(&a), info(&b)));
+    let e = |p: String| fs::write(p, "y").err().map(errno_of);
+    let r = (e(format!("{a}/x")), e(format!("{a}/new")), fs::remove_file(format!("{a}/x")).err().map(errno_of));
+    t.check("mo_own_ro_enforced", r == (Some(30), Some(30), Some(30)), r);
+    t.check("mo_own_ro_reads", fs::read(format!("{a}/x")).is_ok_and(|x| x == b"x"), "read through the read-only mount");
+    t.check("mo_own_ro_bind_writes", e(format!("{b}/x")).is_none(), e(format!("{b}/x")));
+    t.check("mo_own_ro_undone", remount_bind(&a, 0) == 0 && has(&a, &["rw"], &["ro"]) && e(format!("{a}/x")).is_none(), info(&a));
+    um(&b);
+    um(&a);
+}
+
+/// nosymfollow: a link on the mount is ELOOP where it would be followed; its text can be read.
+fn nosymfollow(t: &mut T) {
+    let (a, l, u, w) = (d("a"), d("l"), d("u"), d("w"));
+    for kind in ["tmpfs", "overlay"] {
+        let r = if kind == "tmpfs" { mnt(&["-t", "tmpfs", "none", &a]) } else { mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", &a]) };
+        if r.0 != 0 { println!("mo_nosymfollow_{kind}: SKIP ({})", r.1.trim()); continue; }
+        let p = |n: &str| format!("{a}/{n}");
+        let _ = fs::create_dir(p("dir"));
+        let _ = fs::write(p("dir/f"), "x");
+        let _ = std::os::unix::fs::symlink("dir/f", p("lf"));
+        let _ = std::os::unix::fs::symlink("dir", p("ld"));
+        let at = |n: &str| fs::read(p(n)).err().map(errno_of);
+        t.check(&format!("mo_nosymfollow_{kind}_before"), at("lf").is_none() && at("ld/f").is_none(), (at("lf"), at("ld/f")));
+        let r = remount_bind(&a, 256);
+        t.check(&format!("mo_nosymfollow_{kind}_shown"), r == 0 && has(&a, &["nosymfollow"], &[]), info(&a));
+        let st = fs::metadata(p("lf")).err().map(errno_of);
+        t.check(&format!("mo_nosymfollow_{kind}_eloop"), at("lf") == Some(40) && at("ld/f") == Some(40) && st == Some(40), (at("lf"), at("ld/f"), st));
+        // A trailing slash, or `..` behind the link, goes through another walk of the kernel.
+        let w = ["ld/", "ld/.", "ld/../dir/f", "ld/../dir"].map(|n| fs::metadata(p(n)).err().map(errno_of));
+        t.check(&format!("mo_nosymfollow_{kind}_eloop_walk"), w == [Some(40); 4] && fs::metadata(p("dir/../dir/")).is_ok(), w);
+        let r = (fs::read_link(p("lf")).is_ok(), fs::symlink_metadata(p("lf")).is_ok(), at("dir/f"));
+        t.check(&format!("mo_nosymfollow_{kind}_others"), r == (true, true, None), r);
+        t.check(&format!("mo_nosymfollow_{kind}_undone"), remount_bind(&a, 0) == 0 && at("ld/f").is_none(), at("ld/f"));
+        um(&a);
+        let _ = fs::remove_dir_all(&u).and_then(|_| fs::create_dir(&u));
+    }
+}
+
+/// Does reading `file` move its access time, which is set to long before the last change first?
+fn read_moves_atime(file: &str) -> Option<bool> {
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    fs::OpenOptions::new().write(true).open(file).ok()?.set_times(fs::FileTimes::new().set_accessed(old)).ok()?;
+    fs::read(file).ok()?;
+    Some(fs::metadata(file).ok()?.accessed().ok()? != old)
+}
+
+/// noatime of one bind mount of a volume that keeps access times, here and in another mount namespace.
+fn noatime_per_mount(t: &mut T) {
+    let (dir, a) = ("/home/.mountopt-dir", d("a"));
+    if fs::create_dir_all(dir).is_err() || fs::write(format!("{dir}/f"), "x").is_err() { println!("mo_noatime: SKIP (/home is not writable)"); return; }
+    let (direct, bound) = (format!("{dir}/f"), format!("{a}/f"));
+    if read_moves_atime(&direct) != Some(true) { println!("mo_noatime: SKIP (/home keeps no access times)"); }
+    else {
+        let r = (mnt(&["-o", "bind", dir, &a]).0, remount_bind(&a, 1024));
+        t.check("mo_noatime_bind", r == (0, 0) && read_moves_atime(&bound) == Some(false), (r, info(&a)));
+        t.check("mo_noatime_source", read_moves_atime(&direct) == Some(true), "the source keeps its access times");
+        um(&a);
+        let r = Command::new("/proc/self/exe").arg("child-ns").arg(dir).arg(&a).status().ok().and_then(|s| s.code());
+        t.check("mo_flags_other_ns", r == Some(0), r);
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// In a mount namespace of its own: 0, or the number of the step that failed.
+fn child_ns(dir: &str, a: &str) -> i32 {
+    if unsafe { unshare(0x20000) } != 0 { return 1; }
+    if unsafe { mount(cs("none").as_ptr(), cs("/").as_ptr(), std::ptr::null(), 0x4000 | (1 << 18), std::ptr::null()) } != 0 { return 2; }
+    if mnt(&["-o", "bind", dir, a]).0 != 0 { return 3; }
+    if remount_bind(a, 1024 | 256) != 0 || !has(a, &["noatime", "nosymfollow"], &["relatime"]) { return 4; }
+    if read_moves_atime(&format!("{a}/f")) != Some(false) { return 5; }
+    if read_moves_atime(&format!("{dir}/f")) != Some(true) { return 6; }
+    if std::os::unix::fs::symlink("f", format!("{dir}/l")).is_err() || fs::read(format!("{dir}/l")).is_err() { return 7; }
+    if fs::read(format!("{a}/l")).err().map(errno_of) != Some(40) || fs::read_link(format!("{a}/l")).is_err() { return 8; }
+    if fs::create_dir(format!("{dir}/sd")).is_err() || std::os::unix::fs::symlink("sd", format!("{dir}/dl")).is_err() { return 10; }
+    for n in ["dl/", "dl/../f"] {
+        if fs::metadata(format!("{dir}/{n}")).is_err() { return 11; }
+        if fs::metadata(format!("{a}/{n}")).err().map(errno_of) != Some(40) { return 12; }
+    }
+    if remount_bind(a, 0) != 0 || !has(a, &["noatime"], &["nosymfollow"]) || fs::read(format!("{a}/l")).is_err() { return 9; }
+    0
+}
+
 /// noexec belongs to the mount a file is reached through, not to its file system.
 fn noexec_per_mount(t: &mut T) {
     let (a, b) = (d("a"), d("b"));
@@ -514,6 +609,8 @@ fn helper(t: &mut T) {
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("child") { exit(42); }
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 4 && args[1] == "child-ns" { exit(child_ns(&args[2], &args[3])); }
     if unsafe { geteuid() } != 0 { println!("mountopt: SKIP (not root)"); return; }
     um_all();
     let _ = fs::remove_dir_all(BASE);
@@ -522,6 +619,9 @@ fn main() {
     options(&mut t);
     binds(&mut t);
     nested(&mut t);
+    own_ro(&mut t);
+    nosymfollow(&mut t);
+    noatime_per_mount(&mut t);
     noexec_per_mount(&mut t);
     proc_dirs(&mut t);
     proc_flags(&mut t);

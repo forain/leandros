@@ -7427,7 +7427,7 @@ fn sys_execveat(dirfd: usize, path_ptr: usize, argv_ptr: usize, envp_ptr: usize,
     let kp = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW != 0 {
         // The final component must not be a symlink: Linux gives ELOOP.
-        if ns_readlink(kp.ns_bytes()).is_ok() { return -40; }
+        if ns_readlink(kp.ns_bytes(), false).is_ok() { return -40; }
         return sys_execve_kp(kp, argv_ptr, envp_ptr, false);
     }
     let kp = match follow_magic_final(kp) { Ok(p) => p, Err(e) => return e };
@@ -10413,6 +10413,9 @@ fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
     let abs = raw[0] == b'/';
     if !abs && dirfd as u32 as i32 as isize as usize != AT_FDCWD { return None; }
     if path_needs_walk(&raw[..rn]).0 { return None; }
+    // A nosymfollow mount: a link anywhere may lead to it, so the general path looks at every one. One mount's own read-only
+    // state matters to opens for writing only.
+    if vfs::own_flags() & if flags & 3 != 0 { 7 } else { 6 } != 0 { return None; }
     let mut out = [0u8; 256];
     let on = sched::with_fs_borrowed(|root, cwd, mns| {
         if mns != 0 || root.map_or(false, |r| r.len() > 1) { return None; }
@@ -10864,9 +10867,15 @@ fn ns_lstat(ns: &[u8]) -> Result<(u32, u64), isize> {
     Ok((vfs::read_stat_mode(st.as_ptr() as usize), dev))
 }
 
-/// The body of symlink `ns` (namespace path).
-fn ns_readlink(ns: &[u8]) -> Result<Vec<u8>, isize> {
+/// The body of symlink `ns` (namespace path). `follow`: to follow it, which is ELOOP when its mount is nosymfollow.
+fn ns_readlink(ns: &[u8], follow: bool) -> Result<Vec<u8>, isize> {
     let kp = KPath::from_ns(ns.to_vec())?;
+    let mns = sched::current_mntns();
+    if follow {
+        let no = if mns != 0 { vfs::mnt::flags_of(mns, kp.mnt_id) & vfs::mnt::MNT_NOSYMFOLLOW != 0 }
+            else { kp.mnt0.map_or_else(|| vfs::path_on_nosymfollow_mount(kp.bytes()), |m| m.1 & vfs::mnt::MNT_NOSYMFOLLOW != 0) };
+        if no { return Err(-40); }
+    }
     let Some(mut buf) = try_zeroed(KPATH_MAX) else { return Err(-12) };
     let m = make_vfs_msg(vfs::VFS_READLINK, &[kp.ptr() as u64, buf.as_mut_ptr() as u64, KPATH_MAX as u64]);
     let r = vfs_reply_val(&vfs::handle(&m, current_pid()));
@@ -10981,7 +10990,7 @@ fn resolve_scoped(dirfd: usize, raw: &[u8], resolve: u64, follow_final: bool) ->
             if resolve & RESOLVE_NO_SYMLINKS != 0 { return Err(-40); } // ELOOP
             hops += 1;
             if hops > MAXSYMLINKS { return Err(-40); }
-            let target = ns_readlink(&next)?;
+            let target = ns_readlink(&next, true)?;
             if target.first() == Some(&b'/') {
                 if resolve & RESOLVE_BENEATH != 0 { return Err(-18); }
                 cur = anchor.clone();
@@ -11310,6 +11319,13 @@ fn do_mount(
             vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
             return 0;
         }
+        // The same on the mount point of a file system: read-only is then a matter of this mount.
+        if flags & 4096 != 0 {
+            let Some(e) = vfs::mount_at_prefix(t) else { return -22 };
+            set_mount_flags(e.prefix, flags);
+            vfs::set_mount_own(e.prefix, Some(flags & MS_RDONLY != 0), flags & vfs::MS_NOSYMFOLLOW != 0);
+            return 0;
+        }
         let data = || -> Result<alloc::string::String, isize> {
             let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
             let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
@@ -11345,7 +11361,10 @@ fn do_mount(
             // The flags are those of the mount named. A bind mount of another mount leaves its source's alone; a tmpfs
             // instance keeps them with its hidden mount (enforced there) and with the alias (listed there).
             let alias = vfs::alias::is_mountpoint(alias_mp);
-            if !alias || vfs::mnt::is_sb_path(entry.prefix.as_bytes()) { set_mount_flags(entry.prefix, flags); }
+            if !alias || vfs::mnt::is_sb_path(entry.prefix.as_bytes()) {
+                set_mount_flags(entry.prefix, flags);
+                vfs::set_mount_own(entry.prefix, Some(false), flags & vfs::MS_NOSYMFOLLOW != 0); // the volume has the state now
+            }
             if alias { vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags)); }
         }
         return r;
@@ -11978,6 +11997,7 @@ fn set_mount_flags(prefix: &str, flags: usize) {
     vfs::set_mount_nodev(prefix, flags & 4 != 0);
     vfs::set_mount_noexec(prefix, flags & 8 != 0);
     vfs::set_mount_atime(prefix, flags, flags & 32 != 0);
+    if flags & vfs::MS_NOSYMFOLLOW != 0 { vfs::set_mount_own(prefix, None, true); } // a new mount has none; a remount sets it itself
 }
 
 /// mount(2) of a type a loadable module registered (`kapi_fs_register`): resolve the device when the
@@ -12403,6 +12423,7 @@ fn sys_fsmount(fs_fd: usize, flags: usize, attr: usize) -> isize {
     if attr & 0x10 != 0 { m |= MS_NOATIME_F; }
     if attr & 0x20 != 0 { m |= MS_STRICTATIME_F; }
     if attr & 0x80 != 0 { m |= MS_NODIRATIME_F; }
+    if attr & 0x200000 != 0 { m |= vfs::MS_NOSYMFOLLOW; }
     let nid = match vfs::fsctx::create(ty, &name, Phase::Mount, Vec::new(), owner) { Ok(i) => i, Err(e) => { vfs::fsctx::drop_pins(pins.into_iter().map(|p| p.1)); return e as isize } };
     vfs::fsctx::with(nid, |c| { c.cx = cx; c.mflags = m; c.pins = pins; });
     let fd = vfs::install_fsctx(current_pid(), nid, flags & FSMOUNT_CLOEXEC != 0);
@@ -12507,6 +12528,7 @@ fn fsctx_setattr(cid: u32, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
             | if v & vfs::mnt::MNT_NOATIME != 0 { MS_NOATIME_F } else { 0 }
             | if v & vfs::mnt::MNT_NODIRATIME != 0 { MS_NODIRATIME_F } else { 0 }
             | if v & vfs::mnt::MNT_STRICTATIME != 0 { MS_STRICTATIME_F } else { 0 }
+            | if v & vfs::mnt::MNT_NOSYMFOLLOW != 0 { vfs::MS_NOSYMFOLLOW } else { 0 }
     };
     let st = vfs::fsctx::with(cid, |c| match c.phase {
         Phase::Mount => { if prop != 0 { return Err(-22); } c.mflags = (c.mflags & !conv(clr)) | conv(set); Ok(None) }
@@ -12541,27 +12563,24 @@ fn sys_mount_setattr(dfd: usize, path_ptr: usize, flags: usize, attr_ptr: usize,
     let (set, clr, prop, userns) = (a[0], a[1], a[2], a[3]);
     if userns != 0 { return -22; } // idmapped mounts: not supported here
     if prop & !MS_PROP != 0 || prop.count_ones() > 1 { return -22; }
-    // MOUNT_ATTR_RDONLY/NOSUID/NODEV/NOEXEC/NOATIME/STRICTATIME/NODIRATIME.
-    // MOUNT_ATTR_NOSYMFOLLOW (0x200000) is not implemented: clearing it is a no-op, setting it is EINVAL.
-    let clr = clr & !0x200000;
+    // MOUNT_ATTR_RDONLY/NOSUID/NODEV/NOEXEC/NOATIME/STRICTATIME/NODIRATIME/NOSYMFOLLOW.
     // Access-time bits: 0x10 noatime, 0x20 strictatime, 0x40 (clear only) the relatime slot; relatime itself
     // is "no bit set" under a cleared MOUNT_ATTR__ATIME (0x70), which is how crun asks for it.
     let conv = |v: u64| -> Option<u8> {
-        if v & !(0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80) != 0 { return None; }
+        if v & !(0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200000) != 0 { return None; }
         let mut r = (v & 0xf) as u8;
         if v & 0x10 != 0 { r |= vfs::mnt::MNT_NOATIME; }
         if v & 0x20 != 0 { r |= vfs::mnt::MNT_STRICTATIME; }
-        if v & 0x40 != 0 { r |= vfs::mnt::MNT_RELATIME; }
+        if v & 0x200000 != 0 { r |= vfs::mnt::MNT_NOSYMFOLLOW; }
         if v & 0x80 != 0 { r |= vfs::mnt::MNT_NODIRATIME; }
         Some(r)
     };
     if set & 0x40 != 0 || (set & 0x30 == 0x30) { return -22; }
     let atime_replace = clr & 0x70 != 0;
     let (set_c, clr_c) = match (conv(set), conv(clr)) { (Some(s), Some(c)) => (s, c), _ => return -22 };
-    let atime_bits = vfs::mnt::MNT_NOATIME | vfs::mnt::MNT_STRICTATIME | vfs::mnt::MNT_RELATIME;
-    let (mut set, mut clr) = (set_c, clr_c);
+    let atime_bits = vfs::mnt::MNT_NOATIME | vfs::mnt::MNT_STRICTATIME;
+    let (set, mut clr) = (set_c, clr_c);
     if atime_replace {
-        if set & atime_bits == 0 { set |= vfs::mnt::MNT_RELATIME; }
         clr |= atime_bits;
         clr &= !(set & atime_bits);
     }
@@ -12646,12 +12665,13 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         return vfs::mnt::set_propagation(mns, &target, flags) as isize;
     }
     // MS_REMOUNT (bind or not): the mount at the target gets exactly the new
-    // ro/nosuid/nodev/noexec set (clearing a locked flag is EPERM); fds opened
-    // read-write before keep working.
+    // ro/nosuid/nodev/noexec/nosymfollow set, and the access-time mode if it
+    // names one (changing a locked flag is EPERM); fds opened read-write
+    // before keep working.
     if flags & MS_REMOUNT != 0 && flags & MS_MOVE == 0 {
         let target = match resolve_mount_target(target_m) { Ok(p) => p, Err(e) => return e };
-        let set = (flags & 0x0f) as u8;
-        return match vfs::mnt::setattr(mns, &target, set, !set & 0x0f, 0, flags & MS_REC != 0) { Ok(()) => 0, Err(e) => e as isize };
+        let (set, clr) = vfs::ms_set_clear(flags);
+        return match vfs::mnt::setattr(mns, &target, set, clr, 0, flags & MS_REC != 0) { Ok(()) => 0, Err(e) => e as isize };
     }
     if flags & (MS_REMOUNT | MS_MOVE) != 0 || (flags & MS_PROPAGATION != 0 && flags & MS_BIND == 0) { return -22; }
     let target = match mount_target_kpath(target_m) { Ok(p) => p, Err(e) => return e };
@@ -12696,7 +12716,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
     let fstype = match fstype_m.short() { Ok(v) => v, Err(e) => return e };
     if !tdir { return -20; }
     if let Err(e) = mount_data_check(&fstype, data_m) { return e; }
-    let mflags0 = (flags as u8 & 0x0f) | vfs::mnt::MNT_RELATIME;
+    let mflags0 = vfs::ms_to_mnt(0, flags, false);
     match &fstype[..] {
         b"tmpfs" => {}
         b"proc" | b"sysfs" => {
@@ -12727,9 +12747,7 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         _ => return -22, // EINVAL
     }
     let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
-    // Per-mount flags share their bit values with MS_RDONLY/NOSUID/NODEV/NOEXEC.
-    let mflags = (flags as u8 & 0x0f) | vfs::mnt::MNT_RELATIME;
-    let r = vfs::mnt::add_mount(mns, &tns, &root, sb, "tmpfs", b"tmpfs", mflags);
+    let r = vfs::mnt::add_mount(mns, &tns, &root, sb, "tmpfs", b"tmpfs", mflags0);
     // The instance lives while a mount holds a reference; a failed attach
     // leaves it with none, so putting it destroys it.
     match r { Ok(_) => 0, Err(e) => { vfs::mnt::sb_put(sb); e as isize } }
@@ -13193,6 +13211,7 @@ fn stat_fast(dirfd: usize, path_ptr: usize, statbuf: usize, follow: bool, stash:
     if !abs && dirfd as u32 as i32 as isize as usize != AT_FDCWD { return None; }
     // A trailing slash or a `..` after a name needs the component walk (resolve_at_ns_ex).
     if path_needs_walk(&raw[..rn]).0 { return None; }
+    if vfs::own_flags() & 6 != 0 { return None; } // a nosymfollow mount: the general path looks at every link
     let mut out = [0u8; 256];
     let on = sched::with_fs_borrowed(|root, cwd, mns| {
         if mns != 0 || root.map_or(false, |r| r.len() > 1) { return None; }
