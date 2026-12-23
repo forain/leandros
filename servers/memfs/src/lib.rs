@@ -600,6 +600,7 @@ impl InodeOps for MemFs {
             let mut s = self.st.lock();
             let t = now();
             let n = s.nodes.get(&ino.0).ok_or(ESTALE)?;
+            if !sa.same(n.attr.uid, n.attr.gid, n.attr.mode) { return Err(EAGAIN); }
             if sa.mask & sa::SIZE != 0 {
                 match n.attr.kind() { S_IFREG => {}, S_IFDIR => return Err(EISDIR), _ => return Err(EINVAL) }
                 if sa.size > i64::MAX as u64 { return Err(EFBIG); }
