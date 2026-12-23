@@ -368,6 +368,13 @@ fn inline_area(blk: &[u8]) -> (usize, usize) {
     (st, en.max(st))
 }
 
+/// The inline data of a file from byte `from` on becomes zeros: what is behind the end must not show when the file grows.
+fn inline_tail_zero(blk: &mut [u8], from: u64) {
+    if blk[INO_INLINE] & F2FS_INLINE_DATA == 0 { return; }
+    let (st, en) = inline_area(blk);
+    if from < (en - st) as u64 { blk[st + from as usize..en].fill(0); }
+}
+
 /// Inline dentry layout of an area of `len` bytes: (NR, bitmap bytes,
 /// dentry array offset, name array offset), offsets relative to the area.
 fn inline_dentry_layout(len: usize) -> (usize, usize, usize, usize) {
@@ -6632,10 +6639,13 @@ fn inode_logical_to_phys(ms: &mut MountState, ino: u32, idx: u64) -> u32 {
 /// F2FS `NEW_ADDR`: a block reserved (preallocated) but not yet written. It owns no device block
 /// and reads as zeros, so the data paths see it as a hole; SEEK_DATA / FIEMAP use the raw value.
 const NEW_ADDR: u32 = 0xFFFF_FFFF;
+/// F2FS `COMPRESS_ADDR`: the first slot of a compressed cluster, in a file with `FS_COMPR_FL`; the next slots have the compressed
+/// data. This server cannot read it: such a file cannot be opened (`fsimpl::open_slot`), as on a Linux without the feature.
+const COMPRESS_ADDR: u32 = 0xFFFF_FFFE;
 /// Linux EFSCORRUPTED.
 const EUCLEAN: i32 = -117;
 #[inline]
-fn data_addr(a: u32) -> u32 { if a == NEW_ADDR { 0 } else { a } }
+fn data_addr(a: u32) -> u32 { if a >= COMPRESS_ADDR { 0 } else { a } }
 
 /// What the allocator can fill: the overprovision and the lx reserve never hold user data.
 fn user_block_cap(ms: &MountState) -> u64 {
@@ -6662,6 +6672,7 @@ fn in_main(ms: &MountState, a: u32) -> bool { sane::in_main(a, ms.sb.main_blkadd
 #[inline]
 fn slot_ok(ms: &mut MountState, raw: u32, ino: u32) -> bool {
     if raw == 0 || raw == NEW_ADDR || in_main(ms, raw) { return true; }
+    if raw == COMPRESS_ADDR && iflags_of(ms, ino) & FS_COMPR_FL != 0 { return true; }
     bad_addr(ms, raw, ino);
     false
 }
@@ -6968,6 +6979,7 @@ fn truncate_to_walk(ms: &mut MountState, ino: u32, new_len: u64) {
     }
 
     let mut iblk = read_block_copy(ms, iblkaddr);
+    inline_tail_zero(&mut iblk, new_len);
     let freed = free_block_range(ms, ino, &mut iblk, keep, u64::MAX);
     inode_add_blocks(&mut iblk, -(freed as i64));
     w64(&mut iblk, INO_SIZE, new_len);
@@ -8000,6 +8012,7 @@ fn read_link_target(ms: &mut MountState, ino: u32) -> alloc::vec::Vec<u8> {
 // search is EACCES even when what follows it does not exist, so a walk never
 // leaks existence through ENOENT.
 
+const FS_COMPR_FL: u32 = 0x4;
 const FS_IMMUTABLE_FL: u32 = 0x10;
 const FS_APPEND_FL: u32 = 0x20;
 

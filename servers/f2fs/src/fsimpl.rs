@@ -81,7 +81,7 @@ impl F2fsFs {
         let r = loop {
             match self.wr(pid, |ms| f(ms, &mut seen)) { Err(X_MORE) => {} r => break r }
             if sched::signal::fatal_signal_pending() { break Err(Errno(4)); }
-            sched::kthread::cond_resched();
+            if core::mem::take(&mut seen.full) { nap(1_000_000); } else { sched::kthread::cond_resched(); }
         };
         if seen.look != 0 {
             let _ = self.rd(|ms| {
@@ -314,9 +314,10 @@ fn read_names(ms: &mut MountState, d: u32, cookie: u64, room: usize) -> R<Names>
     Ok(o)
 }
 
-/// How far a directory was found empty: its inode, the entry of `MountState::dir_looks` with its number, the next block.
+/// How far a directory was found empty: its inode, the entry of `MountState::dir_looks` with its number, the next block. `full`: no
+/// entry was free.
 #[derive(Default)]
-struct Seen { ino: u32, at: usize, look: u64, next: u64 }
+struct Seen { ino: u32, at: usize, look: u64, next: u64, full: bool }
 
 /// An entry nobody continued for so long belongs to nobody (`wr_seen` frees its own).
 const LOOK_LOST_NS: u64 = 10_000_000_000;
@@ -333,10 +334,12 @@ fn dir_empty(ms: &mut MountState, ino: u32, seen: &mut Seen) -> R<()> {
             let now = sched::monotonic_ns();
             if !goes_on {
                 // No free entry: no step forward now, but the looks that have one end some time.
-                let Some(at) = ms.dir_looks.iter().position(|l| l.ino == 0 || now.saturating_sub(l.at_ns) > LOOK_LOST_NS) else { return Err(X_MORE) };
+                let free = ms.dir_looks.iter().position(|l| l.ino == 0 || now.saturating_sub(l.at_ns) > LOOK_LOST_NS);
+                seen.full = free.is_none();
+                let Some(at) = free else { return Err(X_MORE) };
                 ms.dir_look_n += 1;
                 ms.dir_looks[at] = crate::DirLook { ino, n: ms.dir_look_n, at_ns: now };
-                *seen = Seen { ino, at, look: ms.dir_look_n, next };
+                *seen = Seen { ino, at, look: ms.dir_look_n, next, full: false };
             }
             ms.dir_looks[seen.at].at_ns = now;
             seen.next = next;
@@ -444,6 +447,7 @@ fn rename_core(ms: &mut MountState, op: u32, on: &[u8], np: u32, nn: &[u8], seen
 fn truncate_ino(ms: &mut MountState, ino: u32, length: u64) -> R<()> {
     if is_dir_ino(ms, ino) { return Err(X_EISDIR); }
     check_not_frozen(ms, ino).map_err(eneg)?;
+    if iflags_of(ms, ino) & FS_COMPR_FL != 0 { return Err(X_EOPNOTSUPP); }
     kill_setid(ms, ino);
     let iblkaddr = nat_lookup(ms, ino);
     if iblkaddr == 0 { return Err(X_ESTALE); }
@@ -456,7 +460,12 @@ fn truncate_ino(ms: &mut MountState, ino: u32, length: u64) -> R<()> {
         inode_touch_mtime(b);
         nat_update(ms, ino, iblkaddr);
     } else {
+        // Inline data has no room for more than a part of a block (Linux converts here too).
+        let over = { let b = ms.cache.read(ms.dev, iblkaddr as u64); b[INO_INLINE] & F2FS_INLINE_DATA != 0 && { let (st, en) = inline_area(b); length > (en - st) as u64 } };
+        if over && !lx_convert_inline(ms, ino) { return Err(X_ENOSPC); }
+        let iblkaddr = nat_lookup(ms, ino);
         let b = ms.cache.get_mut(ms.dev, iblkaddr as u64);
+        inline_tail_zero(b, old_size);
         w64(b, INO_SIZE, length);
         inode_touch_mtime(b);
         nat_update(ms, ino, iblkaddr);
@@ -1262,6 +1271,8 @@ fn open_slot(ms: &mut MountState, i: u32, fl: u64, gen: Option<u32>, mag: bool) 
     let fmt = inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT;
     if fmt == S_IFREG {
         let f = iflags_of(ms, i);
+        // Linux `f2fs_file_open` without the feature.
+        if f & FS_COMPR_FL != 0 { return Err(X_EOPNOTSUPP); }
         if f & FS_IMMUTABLE_FL != 0 && (writable || trunc) { return Err(X_EPERM); }
         if f & FS_APPEND_FL != 0 && (trunc || (writable && fl & O_APPEND == 0)) { return Err(X_EPERM); }
         if (writable || trunc) && !lx_convert_inline(ms, i) { return Err(X_ENOSPC); }
