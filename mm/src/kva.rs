@@ -357,6 +357,11 @@ pub fn park_frames(t: crate::paging::FlushTicket, pages: impl ExactSizeIterator<
 fn take_done(st: &mut State) -> Option<Vec<(usize, usize, FreeFn)>> {
     if HOLD_PARKED.load(core::sync::atomic::Ordering::Relaxed) { return None; }
     let i = st.parked.iter_mut().position(|p| crate::paging::flush_poll(&mut p.t))?;
+    Some(take_at(st, i))
+}
+
+/// Take the parked entry `i`, whose flush has completed, off the list; see [`take_done`].
+fn take_at(st: &mut State, i: usize) -> Vec<(usize, usize, FreeFn)> {
     let mut p = st.parked.remove(i); // keeps the order: the last one stays the newest
     PARKED_LEN.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
     if let Some((off, n)) = p.range { release_ready(&mut st.reuse, off, n); }
@@ -365,7 +370,22 @@ fn take_done(st: &mut State) -> Option<Vec<(usize, usize, FreeFn)>> {
         if plain { buddy_free(ph, o); }
         !plain
     });
-    Some(p.frames)
+    p.frames
+}
+
+/// [`take_done`] for a caller that cannot run the free functions of others (it may hold their locks): the completed entries go that
+/// have only frames for the buddy. True: the flush of every entry still there has completed, too.
+fn release_plain(st: &mut State) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    if HOLD_PARKED.load(Relaxed) || FORCE_UNACKED.load(Relaxed) { return st.parked.is_empty(); }
+    let (mut i, mut all) = (0, true);
+    while let Some(p) = st.parked.get_mut(i) {
+        let done = crate::paging::flush_poll(&mut p.t);
+        if done && p.frames.iter().all(|f| core::ptr::fn_addr_eq(f.2, buddy_free as FreeFn)) { take_at(st, i); continue; }
+        all &= done;
+        i += 1;
+    }
+    all
 }
 
 /// Release parked unmaps whose flush has completed. `wait`: bounded wait for the others, the oldest first, until one
@@ -391,11 +411,14 @@ pub fn drain(wait: bool) {
 /// For owners whose frames are released apart from the unmap (mapping and pages have separate
 /// lifetimes): free the block with `f` now, unless an unmap is still parked behind an unacked
 /// shootdown, in which case it joins the newest parked entry and is freed with it (that ticket was
-/// started after every earlier unmap). Conservative: while anything is parked, blocks wait.
+/// started after every earlier unmap). Entries whose flush has completed by now do not count, and go: an unmap that waited in vain
+/// leaves its entry to the next one, which may be long in coming, and until then every block freed here joined it.
 pub fn free_frames(phys: usize, order: usize, f: FreeFn) {
     {
         let mut st = STATE.lock();
-        if let Some(p) = st.parked.last_mut() {
+        if release_plain(&mut st) {
+            // Nothing is on its way.
+        } else if let Some(p) = st.parked.last_mut() {
             if p.frames.try_reserve(1).is_ok() { p.frames.push((phys, order, f)); return; }
             // No memory to remember it: wait for everything that is parked now (that ticket covers it all).
             let mut t = copy_ticket(&p.t);
