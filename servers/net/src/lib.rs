@@ -2707,6 +2707,7 @@ fn xfer_import(pid: u32, x: XferFd, cloexec: bool) -> isize {
                 let mut e = entry.clone();
                 e.cloexec = cloexec;
                 e.hidden = false; // the receiver holds a plain socket
+                if let Some(s) = vfs::ofd::status(e.ofd) { e.nonblock = s & 0x800 != 0; }
                 tbl.socks[slot] = e.clone();
                 // An inet socket changed by another holder while this copy
                 // was queued: take the state they published.
@@ -10150,13 +10151,22 @@ fn handle_exec_cloexec(pid: u32) -> Message {
     }
 }
 
-/// fcntl(F_SETFL): only O_NONBLOCK (0x800) is meaningful for socket rings.
+/// fcntl(F_SETFL): only O_NONBLOCK (0x800) is meaningful for socket rings. It belongs to the open socket: every
+/// descriptor of it (dup, fork) changes, and one that is in a message right now does when it is received (`xfer_import`).
 fn handle_setfl(pid: u32, sockfd: usize, flags: u32) -> Message {
     let slot = match fd_to_slot(sockfd) { Some(s) => s, None => return err_reply(-9) };
     let mut tbls = SOCK_TABLES.lock();
     let tbl = match find_tbl(pid, &mut *tbls) { Some(t) => t, None => return err_reply(-9) };
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
-    tbl.socks[slot].nonblock = flags & 0x800 != 0;
+    let on = flags & 0x800 != 0;
+    tbl.socks[slot].nonblock = on;
+    let ofd = tbl.socks[slot].ofd;
+    vfs::ofd::set_status(ofd, flags & 0x800);
+    if vfs::ofd::shared(ofd) {
+        for t in tbls.iter_mut().filter(|t| t.in_use) {
+            for e in t.socks.iter_mut().filter(|e| e.in_use && e.ofd == ofd) { e.nonblock = on; }
+        }
+    }
     ok_reply()
 }
 

@@ -21,6 +21,8 @@ FIFO (`servers/vfs`: `fifo_open`, one pipe ring per live object, shared by all o
   plain `O_RDONLY` descriptor of the same ring cannot write: EBADF) and owns a writer reference released when it
   closes. It polls `POLLOUT`.
 - `O_PATH` is a path handle: it never registers an end and never blocks (f2fs does not answer `FIFO_BASE` for it).
+- inotify and fanotify report the open when it is complete (`inotify_fifo_opened`), not while it waits; an open that a
+  signal ends is no event (inotifytest `t_fifo_open_*`).
 - `chdir`/`truncate` of a FIFO are `ENOTDIR`/`EINVAL` (stat first, never open).
 - A blocking open registers its end first (so the opposite non-blocking open succeeds) and returns the wait token
   in the open reply (`data[8..32]`, `fifo_wait_decode`); `vfs_open_resolved` (kernel) parks on the ring's poll key

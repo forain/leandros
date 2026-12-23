@@ -5366,6 +5366,20 @@ fn all_tables() -> alloc::vec::Vec<FdTableRef> {
     FD_TABLES.lock().map.values().cloned().collect()
 }
 
+/// The status flags of the description `id` changed (`ofd::set_status`): copy them to every descriptor of it. Of two
+/// changes at the same time the later one counts everywhere: the flags are read again for each table. No table lock held.
+fn status_everywhere(id: u32) {
+    if id == 0 || !ofd::shared(id) { return; }
+    for t in all_tables() {
+        let mut t = t.lock();
+        let fds: alloc::vec::Vec<usize> = t.fds.iter_used()
+            .filter(|(_, e)| e.ofd == id).map(|(n, _)| n).collect();
+        if fds.is_empty() { continue; }
+        let Some(s) = ofd::status(id) else { return };
+        for n in fds { t.fds[n].flags = (t.fds[n].flags & !SETFL_MASK) | s; }
+    }
+}
+
 /// A table lock held on behalf of a caller: what `find_tbl` / `get_or_create`
 /// lock a table into, and what dropping (or reusing for another pid) releases.
 /// Holds the table's reference so the lock outlives a concurrent exit's
@@ -7036,11 +7050,16 @@ fn inotify_hooks(msg: &Message, pid: u32, h: Held) -> Message {
             if perm_after && v >= 0 {
                 if let Some(p) = &path {
                     let pr = fan_perm(p, FAN_OPEN_PERM, false);
-                    if pr != 0 { let _ = handle_close(pid, v as usize); return err_reply(pr); }
+                    if pr != 0 {
+                        match fifo_wait_decode(&r) { Some(w) => fifo_wait_abort(w), None => { let _ = handle_close(pid, v as usize); } }
+                        return err_reply(pr);
+                    }
                 }
             }
             if let Some(p) = path {
-                if v >= 0 {
+                // A FIFO that has to wait for its other end is not open yet and has no descriptor (the 0 in the reply is
+                // none): `inotify_fifo_opened` reports it when it is.
+                if v >= 0 && fifo_wait_decode(&r).is_none() {
                     let created = flags & O_CREAT != 0 && pre.is_none() && may_watch(&p);
                     if created {
                         if let Some((par, nm)) = inotify_split(&p) { dirent(par, nm, IN_CREATE, 0); }
@@ -13762,6 +13781,9 @@ pub fn clone_transfer(tf: &TransferFd) -> TransferFd {
 /// pid to `release_vnode`, so `release_locks` dropped whatever advisory locks
 /// the receiver happened to hold on that vnode through an unrelated fd of its
 /// own — for a descriptor the receiver never even took delivery of.
+///
+/// Status flags changed through another descriptor while this one was queued count for it too. They are read under the
+/// table lock: a change from now on finds the descriptor in the table (`status_everywhere`).
 pub fn import_fd(pid: u32, tf: TransferFd, cloexec: bool) -> isize {
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => {
@@ -13770,7 +13792,7 @@ pub fn import_fd(pid: u32, tf: TransferFd, cloexec: bool) -> isize {
     let slot = match tbl.alloc_fd() { Some(s) => s, None => {
         drop(tbls); return -24; // EMFILE; `tf` is still the caller's to drop
     }};
-    let mut flags = tf.flags;
+    let mut flags = match ofd::status(tf.ofd) { Some(s) => (tf.flags & !SETFL_MASK) | s, None => tf.flags };
     if cloexec { flags |= O_CLOEXEC; } else { flags &= !O_CLOEXEC; }
     // The in-flight reference becomes the table entry's, under the lock. An
     // extra one dropped after the unlock could be the last (another thread had
@@ -14476,6 +14498,7 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
             let kind = tbl.fds[fd].kind;
             tbl.fds[fd].flags = (old_flags & !SETFL_MASK) | set;
             let id = tbl.fds[fd].ofd;
+            ofd::set_status(id, set);
             // The file system is told about O_DIRECT below: of this open file, whatever closes the number now.
             let _held = if (old_flags ^ set) & 0o40000 != 0 { FileRef::new(tbl.fds[fd], tbl.multi) } else { FileRef::none() };
             drop(tbls);
@@ -14490,14 +14513,7 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
                     let _ = call_port(port, m);
                 }
             }
-            if id != 0 && ofd::shared(id) {
-                for t in all_tables() {
-                    let mut t = t.lock();
-                    let fds: alloc::vec::Vec<usize> = t.fds.iter_used()
-                        .filter(|(_, e)| e.ofd == id).map(|(n, _)| n).collect();
-                    for n in fds { t.fds[n].flags = (t.fds[n].flags & !SETFL_MASK) | set; }
-                }
-            }
+            status_everywhere(id);
             ok_reply()
         }
         F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK..=F_OFD_SETLKW => {
@@ -17779,6 +17795,15 @@ pub fn fifo_wait_install(pid: u32, w: FifoWait, flags: u32) -> Result<usize, i32
     drop(tbls);
     if r.is_err() { fifo_wait_abort(w); }
     r
+}
+
+/// The blocking open of the FIFO `path_ptr` (the pointer VFS_OPEN had) is complete: now it is an event. Linux also
+/// reports an open when it has succeeded, so one that a signal ends is none.
+pub fn inotify_fifo_opened(path_ptr: usize) {
+    if !inotify::armed() { return; }
+    let Some((b, l)) = read_cstr_raw(path_ptr) else { return };
+    let p = tmpfs_path(&b[..l]).unwrap_or_else(|| strip_trailing_slash(&b[..l]));
+    if inotify::may_watch(p) { inotify::inode(p, inotify::IN_OPEN); }
 }
 
 /// A blocking FIFO open was interrupted: release the end it registered.

@@ -14,7 +14,8 @@
 //!   2. the child's heap allocator is usable after fork (the atfork lock
 //!      handoff must not leave it wedged);
 //!   3. `pthread_atfork()` prepare/parent/child handlers fire in the right
-//!      process at the right time.
+//!      process at the right time;
+//!   4. status flags (O_NONBLOCK) belong to the open file: `statusflags.rs`.
 //!
 //! Parent/child communication uses a `MAP_SHARED` page rather than a pipe: it
 //! needs no blocking I/O (the child writes, exits, and the parent reads only
@@ -47,6 +48,7 @@
 
 #[path = "../../muslrt/rt.rs"]
 mod rt;
+mod statusflags;
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -135,6 +137,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_cow_leak() { failures += 1; }
     if !test_forkskip_cases() { failures += 1; }
 
+    failures += statusflags::run();
     if !test_clone_files_shared() { failures += 1; }
     if !test_clone_files_vfork_setns() { failures += 1; }
     if !test_clone_files_exec_unshares() { failures += 1; }

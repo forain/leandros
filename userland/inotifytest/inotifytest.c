@@ -14,12 +14,14 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/inotify.h>
 #include <sys/fanotify.h>
 #include <sys/mount.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -2053,6 +2055,69 @@ static void t_hl_cases(void)
     t_fan_rename(); t_fan_open_exec(); t_fan_mount_scope(); t_fan_fs_scope(); t_fan_exec_open(); t_fanperm_create(); t_fan_fs_fid();
 }
 
+/* A FIFO whose open has to wait for the other end: the event comes when the open is complete, on the FIFO's name, and an
+ * open that a signal ends is none. Descriptor 0 has nothing to do with it (the kernel once took it for the new one). */
+static void on_alrm(int s) { (void)s; }
+static void fifo_writer(void) { char p[128]; path(p, "ff"); int f = open(p, O_WRONLY); if (f >= 0) close(f); }
+/* Events until 300 ms are quiet: how many have a bit of `mask`, by name ("ff", or "z", the file of descriptor 0). */
+static void fifo_count(int ifd, uint32_t mask, int *ff, int *z)
+{
+    char buf[4096] __attribute__((aligned(8)));
+    *ff = *z = 0;
+    for (long end = now_ms() + 300; now_ms() < end; usleep(10000)) {
+        ssize_t n = read(ifd, buf, sizeof buf), off = 0;
+        const struct inotify_event *e;
+        while (n > 0 && (e = next_ev(buf, n, &off))) {
+            if (!(e->mask & mask) || !e->len) continue;
+            if (!strcmp(e->name, "ff")) ++*ff;
+            if (!strcmp(e->name, "z")) ++*z;
+        }
+    }
+}
+static void t_fifo_open(void)
+{
+    char d[128], p[128], z[128];
+    int ff, zz, ok = 1;
+    path(d, "fifo"); mkdir(d, 0755);
+    char keep[64]; memcpy(keep, base, sizeof keep);
+    snprintf(base, sizeof base, "%.50s/fifo", keep);
+    path(p, "ff"); path(z, "z");
+    mkfifo(p, 0600); touch("z");
+    int old0 = dup(0), zfd = open(z, O_RDWR);
+    dup2(zfd, 0); close(zfd);
+    int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    ok &= inotify_add_watch(ifd, base, IN_OPEN | IN_MODIFY | IN_CLOSE) >= 0;
+    /* Ended by a signal: no event. */
+    struct sigaction sa = { .sa_handler = on_alrm }, osa;
+    sigaction(SIGALRM, &sa, &osa);
+    struct itimerval it = { .it_value = { .tv_usec = 200000 } };
+    setitimer(ITIMER_REAL, &it, NULL);
+    int f = open(p, O_RDONLY);
+    ok &= f < 0 && errno == EINTR;
+    sigaction(SIGALRM, &osa, NULL);
+    fifo_count(ifd, IN_OPEN, &ff, &zz);
+    report("t_fifo_open_eintr", ok && !ff && !zz);
+    /* While it waits: still none. (The child does nothing else.) */
+    pid_t r = fork();
+    if (!r) { int g = open(p, O_RDONLY); char c; if (g >= 0) (void)!read(g, &c, 1); _exit(g < 0); }
+    fifo_count(ifd, IN_OPEN, &ff, &zz);
+    report("t_fifo_open_waits", r > 0 && !ff && !zz);
+    pid_t w = later(0, fifo_writer);
+    int st = -1;
+    waitpid(r, &st, 0); waitpid(w, NULL, 0);
+    fifo_count(ifd, IN_OPEN, &ff, &zz);
+    report("t_fifo_open_done", st == 0 && ff >= 1 && !zz);
+    /* Descriptor 0 is still known under its own name. */
+    ok = write(0, "x", 1) == 1;
+    fifo_count(ifd, IN_MODIFY, &ff, &zz);
+    report("t_fifo_open_fd0", ok && !ff && zz == 1);
+    close(ifd);
+    dup2(old0, 0); close(old0);
+    unlink(p); unlink(z);
+    memcpy(base, keep, sizeof base);
+    rmdir(d);
+}
+
 static void l2_l3_cases(void)
 {
     t_create(); t_delete(); t_move_pair(); t_moved_to(); t_silent_unrelated();
@@ -2062,6 +2127,7 @@ static void l2_l3_cases(void)
     t_attrib_chmod(); t_access(); t_coalesce(); t_unlink_open(); t_unlink_self(); t_rename_over();
     t_umount(); t_cross_bind();
     t_hl_cases();
+    t_fifo_open();
 }
 
 static void run_on(const char *dir, const char *tag)
@@ -2139,6 +2205,15 @@ static int bench(const char *dir)
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "bench")) return bench(argv[2]);
+    /* `inotifytest fifo DIR`: only the FIFO cases, below DIR (no root needed). */
+    if (argc > 2 && !strcmp(argv[1], "fifo")) {
+        snprintf(base, sizeof base, "%.40s/inot-%d", argv[2], getpid());
+        mkdir(base, 0755);
+        t_fifo_open();
+        rmdir(base);
+        printf("inotifytest: %d passed, %d failed\n", npass, nfail);
+        return nfail ? 1 : 0;
+    }
     int force = argc > 1 && !strcmp(argv[1], "force");
     int on = knob_on();
     setup();

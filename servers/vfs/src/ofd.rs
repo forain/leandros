@@ -125,6 +125,8 @@ pub struct PosLock {
     refs: AtomicU32,
     /// Running calls with a reference (`FileRef`): the slot is not handed out again before they are gone.
     pins: AtomicU32,
+    /// What fcntl(F_SETFL) set last ([`set_status`]); 0: nothing since the description was made.
+    status: AtomicU32,
 }
 
 /// Locks per chunk: one page, the largest size the allocator has without needing several free pages in a row.
@@ -145,7 +147,7 @@ fn pos_ensure(r: core::ops::Range<usize>) -> bool {
         let mut v: Vec<PosLock> = Vec::new();
         if v.try_reserve_exact(POS_CHUNK).is_err() { return false; }
         for _ in 0..POS_CHUNK {
-            v.push(PosLock { m: sched::ksync::KRawMutex::new(), refs: AtomicU32::new(0), pins: AtomicU32::new(0) });
+            v.push(PosLock { m: sched::ksync::KRawMutex::new(), refs: AtomicU32::new(0), pins: AtomicU32::new(0), status: AtomicU32::new(0) });
         }
         let p = Box::into_raw(v.into_boxed_slice());
         if c.compare_exchange(core::ptr::null_mut(), p as *mut PosLock, AcqRel, Relaxed).is_err() {
@@ -157,7 +159,27 @@ fn pos_ensure(r: core::ops::Range<usize>) -> bool {
 }
 
 #[inline]
-fn pos_refs(i: usize, n: u32) { if let Some(p) = pos_of(i) { p.refs.store(n, Release); } }
+fn pos_refs(i: usize, n: u32) {
+    if let Some(p) = pos_of(i) {
+        if n == 0 { p.status.store(0, Relaxed); }
+        p.refs.store(n, Release);
+    }
+}
+
+const STATUS_SET: u32 = 1 << 31;
+
+/// fcntl(F_SETFL) on a descriptor of `id` set the status flags `flags`. Every descriptor has a copy of them, which the
+/// caller changes too; a descriptor that is in no table meanwhile (in a socket message) takes them from here ([`status`])
+/// when it is received. The caller holds the lock of a table with a descriptor of `id`, so the description is alive.
+pub fn set_status(id: u32, flags: u32) {
+    if let Some(p) = split(id).and_then(|(i, _)| pos_of(i)) { p.status.store(flags | STATUS_SET, Release); }
+}
+
+/// The flags of the last [`set_status`] of `id`, if there was one. The caller has a reference.
+pub fn status(id: u32) -> Option<u32> {
+    let v = pos_of(split(id)?.0)?.status.load(Acquire);
+    if v & STATUS_SET != 0 { Some(v & !STATUS_SET) } else { None }
+}
 
 /// Is `id` named by more than one descriptor or queued copy, or in use by a call that is still running (whose own
 /// descriptor another thread may have closed meanwhile)? The Acquire makes the pin of such a call visible to who sees

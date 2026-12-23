@@ -727,7 +727,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
             }
             handler => {
                 // A handler is going to run: now apply its blocked set (the
-                // signal itself unless SA_NODEFER, plus `sa_mask`) and the
+                // signal itself unless SA_NODEFER, and `sa_mask` always) and the
                 // one-shot SA_RESETHAND. `old_mask`, sampled before any of
                 // this, is what goes into the frame's `uc_sigmask` and what
                 // `rt_sigreturn` puts back.
@@ -739,13 +739,8 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
                     // it back. The handler itself runs under the temporary
                     // mask plus its own blocked set, as on Linux.
                     if let Some(t) = rq.find_pid_mut(pid) { t.saved_sigmask = None; }
-                    if action.get_flags() & SA_NODEFER == 0 {
-                        if let Some(idx) = rq.find_pid_idx(pid) {
-                            if let Some(t) = rq.get_mut(idx) {
-                                t.set_signal_mask(t.signal_mask | (1u64 << (sig - 1)) | action.mask);
-                            }
-                        }
-                    }
+                    let own = if action.get_flags() & SA_NODEFER == 0 { 1u64 << (sig - 1) } else { 0 };
+                    if let Some(t) = rq.find_pid_mut(pid) { t.set_signal_mask(t.signal_mask | own | action.mask); }
                     // SA_RESETHAND: revert to SIG_DFL on the shared (TGID
                     // leader) table.
                     if action.get_flags() & SA_RESETHAND != 0 && tgid != 0 {

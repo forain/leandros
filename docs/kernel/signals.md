@@ -40,7 +40,7 @@ For each pending, unmasked signal:
    - `SIG_IGN`, or `SIG_DFL` for a default-ignore signal (`SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`): discard.
    - `SIG_DFL` stop (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`): stop the group (below).
    - `SIG_DFL` terminate: `exit_group_signal(sig)` — the whole thread group, with `WIFSIGNALED` status (see [processes.md](processes.md#fatal-signals-and-faults-end-the-whole-thread-group)).
-   - A handler: build a frame, apply `sa_mask` plus the signal itself unless `SA_NODEFER`, honour `SA_RESETHAND`, and redirect the return to the handler.
+   - A handler: build a frame, block `sa_mask` (always) and the signal itself (unless `SA_NODEFER`), honour `SA_RESETHAND`, and redirect the return to the handler.
 3. **Syscall restart** bookkeeping (below) decides whether the interrupted syscall is re-executed.
 
 The blocked-set and `SA_RESETHAND` updates happen *inside the handler arm*, next to frame construction, as in Linux's `handle_signal()`. They used to happen before the disposition was examined: an ignored signal widened the mask, no frame was built, no `rt_sigreturn` ever restored it — so ignoring `SIGUSR2` once blocked it forever, and because `SIGCHLD` is default-ignore, every program's first child exit permanently blocked `SIGCHLD` before it had installed a handler (`3f4d609`).
