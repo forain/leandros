@@ -1,11 +1,11 @@
 # /etc/pam.d/leandros-fprint -- the pluggable fingerprint slot. Included at the
 # TOP of the auth stack of greetd, sudo, sudo-i, su and su-l, before base-auth.
 #
-# Shipped EMPTY: no fingerprint module is installed, so every login goes
+# Shipped EMPTY, also with fprintd and fprintd-pam in the image: every login goes
 # straight to the password (pam_unix over /etc/shadow, unchanged).
 #
-# Once fprintd and fprintd-pam are installed, `fprint-login enable` (root) turns
-# the last line on and `fprint-login disable` turns it off. It must stay
+# `fprint-login enable` (root) turns the last line on and `fprint-login disable`
+# turns it off. The line must stay
 # `sufficient` with a leading `-` (a missing module is skipped silently):
 #   - a fingerprint match authenticates the user;
 #   - anything else (no reader, no prints, timeout, wrong finger, a module that

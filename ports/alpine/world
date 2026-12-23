@@ -86,3 +86,10 @@ xdg-desktop-portal-leandros
 eudev
 udisks2
 gvfs
+
+# Fingerprint readers: fprintd and its PAM module are Alpine's, the library is our build with the driver of the laptop's reader
+# (138a:00ab). Off until root runs `fprint-login enable`; `apk add libfprint-validity-setup` brings the script that fetches the
+# reader's data, which is not ours to ship.
+libfprint-validity
+fprintd
+fprintd-pam
