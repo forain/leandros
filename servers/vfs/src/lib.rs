@@ -3200,7 +3200,7 @@ pub fn fd_access(pid: u32, fd: usize, amode: u32, eaccess: bool) -> isize {
     let Some(kind) = file.kind() else { return -2 };
     if amode & 7 == 0 { return 0; }
     let mut st = [0u8; STAT_SIZE];
-    let r = reply_val(&handle_fstat_inner(pid, kind, file.e.as_ref().map_or(0, |e| e.ofd), st.as_mut_ptr() as usize, &mut None));
+    let r = reply_val(&handle_fstat_inner(kind, file.e.as_ref().map_or(0, |e| e.ofd), st.as_mut_ptr() as usize, &mut None));
     if r < 0 { return r as isize; }
     let mode = read_stat_mode(st.as_ptr() as usize);
     if amode & 1 != 0 && mode & 0o170000 == 0o100000 && file_on_noexec_mount(&file) { return -13; }
@@ -3291,9 +3291,9 @@ fn node_refused((target, fd): (u32, usize), file: &FileRef, rec: Option<MntRec>,
 fn rec_nodev(rec: Option<MntRec>) -> bool { rec.map_or(false, |m| mnt_rec_flags(m) & mnt::MNT_NODEV != 0) }
 
 /// Is an open file of this kind a FIFO, socket or device? Those can be written to on a read-only mount.
-fn kind_is_special(pid: u32, kind: VnodeKind) -> bool {
+fn kind_is_special(kind: VnodeKind) -> bool {
     let mut st = [0u8; STAT_SIZE];
-    reply_val(&handle_fstat_inner(pid, kind, 0, st.as_mut_ptr() as usize, &mut None)) == 0
+    reply_val(&handle_fstat_inner(kind, 0, st.as_mut_ptr() as usize, &mut None)) == 0
         && matches!(read_stat_mode(st.as_ptr() as usize) & 0o170000, 0o010000 | 0o020000 | 0o060000 | 0o140000)
 }
 
@@ -3306,7 +3306,7 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: V
     // The descriptor keeps its mount: a write or truncating reopen through a read-only mount (bind, alias,
     // namespace remount) is EROFS, as for a path open through that mount.
     if matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. })
-        && (flags & 0x3 != 0 || flags & O_TRUNC != 0) && rec_ro(rec, file) && !kind_is_special(pid, kind) { return Err(-30); }
+        && (flags & 0x3 != 0 || flags & O_TRUNC != 0) && rec_ro(rec, file) && !kind_is_special(kind) { return Err(-30); }
     match kind {
         VnodeKind::TmpFile { idx, .. } => {
             // Never truncate another file.
@@ -6950,7 +6950,7 @@ pub fn is_directory(path_ptr: usize) -> bool {
     for &dir in RAMFS_DIRS {
         if path_eq(&pbuf, plen, dir) { return true; }
     }
-    if devpts::inst_of_backing(&pbuf[..plen]).is_some() { return true; }
+    if devpts::inst_of_backing(&pbuf[..plen]).is_some() || mqueue::inst_dir(&pbuf[..plen]) { return true; }
     // Check tmpfs dirs.
     let path = match tmpfs_path(&pbuf[..plen]) { Some(p) => p, None => return false };
     let tmp = TMP_FILES.lock();
@@ -8952,6 +8952,7 @@ fn should_lookup_ramfs<'a>(path: &'a [u8]) -> Option<&'a [u8]> {
        || path == b"/run" || path.starts_with(b"/run/")
        // Namespace tmpfs instances (hidden pool).
        || path == TMPFS_INST_PARENT || path == TMPFS_INST_DIR || path.starts_with(b"/.leandros-sb/tmpfs/")
+       || mqueue::inst_dir(path)
        // Bind-mounted nsfs files (`alias::NS_SRC`).
        || path.starts_with(alias::NS_SRC)
        // The cgroup2 tree: exactly /sys/fs/cgroup, and only once mounted.
@@ -9638,6 +9639,7 @@ fn tmp_fdref_inc(kind: &VnodeKind) {
             if let Some(c) = BLK_FDREFS.get(dev as usize) { c.fetch_add(1, atomic::Ordering::AcqRel); }
         }
         VnodeKind::DevWatchdog => { WDT_FDREFS.fetch_add(1, atomic::Ordering::AcqRel); }
+        VnodeKind::RamFile { data, is_dir: true, .. } => mqueue::dir_used(data, true),
         _ => {}
     }
 }
@@ -9661,6 +9663,7 @@ fn tmp_fdref_dec(kind: &VnodeKind) {
                 BLK_RELEASED.store(true, atomic::Ordering::Release);
             }
         }
+        VnodeKind::RamFile { data, is_dir: true, .. } => mqueue::dir_used(data, false),
         // The last descriptor on /dev/watchdog (close, exit, dup2 over it): release the device.
         VnodeKind::DevWatchdog => {
             if WDT_FDREFS.fetch_update(atomic::Ordering::AcqRel, atomic::Ordering::Acquire,
@@ -9719,7 +9722,7 @@ fn tmp_fd_open(idx: usize) -> bool {
 /// Take an in-flight reference if `kind` is a tmpfs fd. No-op otherwise.
 fn tmp_inflight_inc(kind: &VnodeKind) {
     // A queued copy is one more reference (same counters as fd-table entries).
-    if matches!(*kind, VnodeKind::MountedFile { .. } | VnodeKind::BlockDev { .. } | VnodeKind::DevWatchdog) { tmp_fdref_inc(kind); }
+    if matches!(*kind, VnodeKind::MountedFile { .. } | VnodeKind::BlockDev { .. } | VnodeKind::DevWatchdog | VnodeKind::RamFile { is_dir: true, .. }) { tmp_fdref_inc(kind); }
     if let VnodeKind::TmpFile { idx, .. } = *kind {
         if idx < MAX_TMP_FILES {
             let mut f = TMP_INFLIGHT.lock();
@@ -9733,7 +9736,7 @@ fn tmp_inflight_inc(kind: &VnodeKind) {
 /// Drop an in-flight reference taken by `tmp_inflight_inc` (a copy never
 /// delivered; `import_fd` hands the reference to the table entry instead).
 fn tmp_inflight_dec(kind: &VnodeKind) {
-    if matches!(*kind, VnodeKind::MountedFile { .. } | VnodeKind::BlockDev { .. } | VnodeKind::DevWatchdog) { tmp_fdref_dec(kind); }
+    if matches!(*kind, VnodeKind::MountedFile { .. } | VnodeKind::BlockDev { .. } | VnodeKind::DevWatchdog | VnodeKind::RamFile { is_dir: true, .. }) { tmp_fdref_dec(kind); }
     if let VnodeKind::TmpFile { idx, .. } = *kind {
         if idx < MAX_TMP_FILES {
             let mut f = TMP_INFLIGHT.lock();
@@ -11059,7 +11062,7 @@ fn ns0_snapshot_with(nssb: &mut Vec<(Vec<u8>, mnt::SbId)>) -> Result<Vec<mnt::Mn
         };
         let pg = mnt::ns0_prop(&r.0);
         let mut m = mnt::Mnt { id: base + i as u32, made: r.6, parent: pid, mp: boxed(rel)?, root: boxed(&r.1)?,
-            sb: mnt::ns0::tmpfs_inst_of(&r.1).or_else(|| devpts::inst_of_backing(&r.1))
+            sb: mnt::ns0::tmpfs_inst_of(&r.1).or_else(|| devpts::inst_of_backing(&r.1)).or_else(|| mqueue::inst_of(&r.1))
                 .or_else(|| if alias::ns_src(&r.1).is_some() { nssb.iter().find(|e| e.0 == r.0).map(|e| e.1) } else { None }).unwrap_or(0), flags: r.4, locked: 0, group: pg.0, master: pg.1, unbindable: pg.2, fstype: r.2,
             device: boxed(&r.3)?, opts: Default::default(), pin: None, vgen: 0 };
         if pid == 0 && i != 0 { m.parent = base; m.mp = boxed(&r.0)?; }
@@ -13318,8 +13321,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
     }
 
     // /dev/mqueue/<name>: an open of a POSIX message queue (mqueue mount).
-    if let Some(name) = mqueue::path_name(path) {
-        let r = mqueue::open_path(pid, name, flags, mode);
+    if let Some((ns, name)) = mqueue::path_name(path) {
+        let r = mqueue::open_path(pid, ns, name, flags, mode);
         return if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) };
     }
 
@@ -14019,7 +14022,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
                 }
             }
             if found.is_none() {
-                if let Some(sp) = devpts::backing_static(lookup_path) {
+                if let Some(sp) = devpts::backing_static(lookup_path).or_else(|| mqueue::dir(lookup_path).map(|d| d.1)) {
                     found = Some(VnodeKind::RamFile { data: sp, pos: 0, is_dir: true });
                 }
             }
@@ -16231,7 +16234,7 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
         if e.flags & O_NOATIME == 0 {
             let mut st = [0u64; STAT_SIZE.div_ceil(8)];
             let at = st.as_mut_ptr() as usize;
-            let r = handle_fstat_inner(pid, e.kind, e.ofd, at, &mut None);
+            let r = handle_fstat_inner(e.kind, e.ofd, at, &mut None);
             if reply_val(&r) < 0 { return r; }
             let (uid, gid) = read_stat_owner(at);
             if !noatime_ok(&cred_of(pid), &xattr::FileMeta { mode: 0, uid, gid }) { return err_reply(-1); } // EPERM
@@ -16956,9 +16959,9 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
         }
     }
 
-    // POSIX message queues of the caller's IPC namespace.
-    if dir_path == b"/dev/mqueue" {
-        for (name, ino) in mqueue::list(pid) {
+    // POSIX message queues of the IPC namespace the mount was made in.
+    if let Some((ns, _)) = mqueue::dir(dir_path) {
+        for (name, ino) in mqueue::list(ns) {
             if virtual_idx >= pos {
                 if let Some(r) = write_dirent(buf, off, count, ino, &name, 8 /* DT_REG */) {
                     off += r; pos += 1;
@@ -17828,7 +17831,7 @@ fn path_under(p: &[u8], root: &[u8]) -> bool {
 pub fn fh_fs(path: &[u8]) -> FhFs {
     let p = tmpfs_path(path).unwrap_or(path);
     if is_tmp_path(p) { return FhFs::Tmpfs; }
-    if path_under(p, b"/proc") || path_under(p, b"/dev/pts") || path_under(p, b"/dev/mqueue") { return FhFs::NoExport; }
+    if path_under(p, b"/proc") || path_under(p, b"/dev/pts") || path_under(p, b"/dev/mqueue") || mqueue::inst_of(p).is_some() { return FhFs::NoExport; }
     // cgroup2 nodes carry registered ids; the rest of /sys is the sysfs mount (fscore).
     if cgroupfs::is_path(p) { return FhFs::Kernfs; }
     if let Some(port) = find_mount_port(p) {
@@ -19437,8 +19440,8 @@ fn handle_unlink(pid: u32, path_ptr: usize) -> Message {
     if let Some(r) = bindpin_orphan_unlink(pid, strip_trailing_slash(raw)) { return r; }
 
     if cgroupfs::is_path(strip_trailing_slash(raw)) { return err_reply(-1); } // EPERM
-    if let Some(name) = mqueue::path_name(strip_trailing_slash(raw)) {
-        let r = mqueue::unlink(pid, name);
+    if let Some((ns, name)) = mqueue::path_name(strip_trailing_slash(raw)) {
+        let r = mqueue::unlink_in(ns, pid, name);
         return if r < 0 { err_reply(r as i32) } else { ok_reply() };
     }
     if let Some(path) = tmpfs_path(raw) {
@@ -20694,7 +20697,7 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool, seen: &SetAt
             None => err_reply(-2), // ENOENT
         };
     }
-    if let Some(name) = mqueue::path_name(strip_trailing_slash(raw)) { return mqueue::chmod(pid, mqueue::Which::Name(name), mode); }
+    if let Some((ns, name)) = mqueue::path_name(strip_trailing_slash(raw)) { return mqueue::chmod(pid, mqueue::Which::Name(ns, name), mode); }
     if let Some(n) = pts_number(raw) { return pts_chmod(pid, n, mode); }
     // Mounted filesystems (e.g. f2fs on / or /data) now persist mode changes
     // themselves — this used to be a blanket EROFS regardless of mount, which
@@ -20888,7 +20891,7 @@ fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool, see
             None => err_reply(-2), // ENOENT
         };
     }
-    if let Some(name) = mqueue::path_name(strip_trailing_slash(raw)) { return mqueue::chown(pid, mqueue::Which::Name(name), uid, gid); }
+    if let Some((ns, name)) = mqueue::path_name(strip_trailing_slash(raw)) { return mqueue::chown(pid, mqueue::Which::Name(ns, name), uid, gid); }
     if let Some(n) = pts_number(raw) { return pts_chown(pid, n, uid, gid); }
     // See handle_chmod: mounted filesystems now persist owner changes too.
     if let Some(port) = find_mount_port(raw) {
@@ -21774,9 +21777,10 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
         let idx = match tmp_find(&tmp, path) { Some(i) => i, None => return err_reply(-38) };
         return match tmp_access(&cred, &tmp, idx, amode) { 0 => ok_reply(), e => err_reply(e) };
     }
-    if let Some(name) = mqueue::path_name(strip_trailing_slash(raw)) {
+    if mqueue::inst_dir(strip_trailing_slash(raw)) { return err_reply(-38); } // by what stat says
+    if let Some((ns, name)) = mqueue::path_name(strip_trailing_slash(raw)) {
         let cred = if eaccess { cred_of(pid) } else { real_cred_of(pid) };
-        return mqueue::access(pid, mqueue::Which::Name(name), &cred, amode);
+        return mqueue::access(mqueue::Which::Name(ns, name), &cred, amode);
     }
     // Synthesized block device nodes live under the root mount's prefix but
     // not on it: answer from the mode stat reports (see blockdev_meta).
@@ -22254,7 +22258,7 @@ fn handle_statfs(path_ptr: usize, buf_ptr: usize) -> Message {
         return statfs_reply();
     }
     if !is_tmp_path(path)
-        && (etc_synth(path) || path.starts_with(b"/proc") || path.starts_with(b"/dev")) {
+        && (etc_synth(path) || mqueue::inst_of(path).is_some() || path.starts_with(b"/proc") || path.starts_with(b"/dev")) {
         write_statfs(buf_ptr, &procfs_statfs());
         return statfs_reply();
     }
@@ -22416,7 +22420,7 @@ fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize, h: Held) -> Message {
     if stat_ptr == 0 { return err_reply(-14); }
     let mut dev = None;
     let Some((FdEntry { kind, ofd, .. }, _file)) = entry_ref(pid, fd, h) else { return err_reply(-9) };
-    let r = handle_fstat_inner(pid, kind, ofd, stat_ptr, &mut dev);
+    let r = handle_fstat_inner(kind, ofd, stat_ptr, &mut dev);
     if reply_val(&r) == 0 {
         if dev.is_none() { dev = kind_stat_dev(kind); }
         fill_stat_dev(stat_ptr, DevSrc::Keep, &[], dev);
@@ -22448,7 +22452,7 @@ fn kind_stat_dev(kind: VnodeKind) -> Option<u64> {
     }
 }
 
-fn handle_fstat_inner(pid: u32, kind: VnodeKind, ofd_id: u32, stat_ptr: usize, dev_out: &mut Option<u64>) -> Message {
+fn handle_fstat_inner(kind: VnodeKind, ofd_id: u32, stat_ptr: usize, dev_out: &mut Option<u64>) -> Message {
     const S_IFIFO: u32 = 0o010000;
     const S_IFCHR: u32 = 0o020000;
     const S_IFDIR: u32 = 0o040000;
@@ -22491,7 +22495,7 @@ fn handle_fstat_inner(pid: u32, kind: VnodeKind, ofd_id: u32, stat_ptr: usize, d
         }
     }
     if let VnodeKind::Mq { slot } = kind {
-        let Some((mode, u, g, ino, size)) = mqueue::stat(pid, mqueue::Which::Id(slot)) else { return err_reply(-9) };
+        let Some((mode, u, g, ino, size)) = mqueue::stat(mqueue::Which::Id(slot)) else { return err_reply(-9) };
         write_stat_owned(stat_ptr, mode, size, ino, u, g);
         return ok_reply();
     }
@@ -22837,8 +22841,13 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         }
     }
 
-    if let Some(name) = mqueue::path_name(strip_trailing_slash(path)) {
-        return match mqueue::stat(sched::current_pid(), mqueue::Which::Name(name)) {
+    if let Some((ns, dir)) = mqueue::dir(strip_trailing_slash(path)) {
+        let (mode, u, g) = mqueue::dir_stat(ns);
+        write_stat_owned(stat_ptr, mode, 0, path_ino(dir, 3), u, g);
+        return ok_reply();
+    }
+    if let Some((ns, name)) = mqueue::path_name(strip_trailing_slash(path)) {
+        return match mqueue::stat(mqueue::Which::Name(ns, name)) {
             Some((mode, u, g, ino, size)) => { write_stat_owned(stat_ptr, mode, size, ino, u, g); ok_reply() }
             None => err_reply(-2),
         };

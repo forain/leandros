@@ -12634,6 +12634,11 @@ fn do_mount(
             };
             match vfs::devpts::create(&opts, &|g, v| sched::ns::to_k(g as usize, ex.userns, v)) { Ok(id) => vfs::devpts::backing(id), Err(e) => return e }
         } else { src };
+        // An mqueue mount shows the queues of its maker's IPC namespace. (Held until the mount holds it.)
+        let queues = if fstype == "mqueue" && flags & MS_BIND == 0 {
+            match vfs::mqueue::Root::of(current_pid()) { Ok(r) => Some(r), Err(e) => return e as isize }
+        } else { None };
+        let src = queues.as_ref().map_or(src, |r| r.path().to_vec());
         // MS_BIND copies the source mount's flags (flags in the same call are
         // ignored, as on Linux); a fresh mount takes the ones asked for.
         let new_fl = if flags & MS_BIND != 0 { bind_fl } else { ns0_mnt_flags(flags) };
@@ -14302,8 +14307,9 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
         }
         b"mqueue" | b"cgroup2" => {
             if !may_show_ns(ty.def().entry.name) { return -1; } // EPERM
-            let (fs, root): (&'static str, &[u8]) = if &fstype[..] == b"mqueue" { ("mqueue", b"/dev/mqueue") } else { ("cgroup2", b"/sys/fs/cgroup") };
-            return match vfs::mnt::add_mount(mns, &tns, root, 0, fs, fs.as_bytes(), mflags0) {
+            let queues = if &fstype[..] == b"mqueue" { match vfs::mqueue::Root::of(current_pid()) { Ok(r) => Some(r), Err(e) => return e as isize } } else { None };
+            let (fs, root, sb): (&'static str, &[u8], u32) = match &queues { Some(r) => ("mqueue", r.path(), r.id()), None => ("cgroup2", b"/sys/fs/cgroup", 0) };
+            return match vfs::mnt::add_mount(mns, &tns, root, sb, fs, fs.as_bytes(), mflags0) {
                 Ok(_) => { if fs == "cgroup2" { vfs::cgroupfs::set_mounted(); } 0 }
                 Err(e) => e as isize,
             };

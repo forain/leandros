@@ -1450,6 +1450,17 @@ static SB_NEXT: AtomicU32 = AtomicU32::new(1);
 /// 1 are reserved: 0 means "no superblock" (ns-0 synthesized mounts). ENOMEM when the table cannot grow.
 pub fn sb_create(kind: &'static str, destroy: Option<fn(&[u8])>) -> Result<(SbId, Vec<u8>), i32> {
     let id = SB_NEXT.fetch_add(1, Ordering::Relaxed);
+    let root = sb_path(kind, id);
+    sb_add(id, kind, &root, destroy)?;
+    Ok((id, root))
+}
+/// The same with the root `root`, which no other one has.
+pub fn sb_create_at(kind: &'static str, root: &[u8], destroy: Option<fn(&[u8])>) -> Result<SbId, i32> {
+    let id = SB_NEXT.fetch_add(1, Ordering::Relaxed);
+    sb_add(id, kind, root, destroy).map(|()| id)
+}
+/// The path number `id` in the hidden space of `kind`.
+pub fn sb_path(kind: &str, id: u32) -> Vec<u8> {
     let mut root = Vec::with_capacity(SB_ROOT.len() + kind.len() + 12);
     root.extend_from_slice(SB_ROOT);
     root.push(b'/');
@@ -1458,11 +1469,14 @@ pub fn sb_create(kind: &'static str, destroy: Option<fn(&[u8])>) -> Result<(SbId
     let mut digits = [0u8; 10]; let mut n = id; let mut d = 0;
     loop { digits[d] = b'0' + (n % 10) as u8; d += 1; n /= 10; if n == 0 { break; } }
     for i in (0..d).rev() { root.push(digits[i]); }
-    let mut e = SbEntry { id, kind, root: copied(&root)?, dev: 0, refs: 0, destroy };
+    root
+}
+fn sb_add(id: SbId, kind: &'static str, root: &[u8], destroy: Option<fn(&[u8])>) -> Result<(), i32> {
+    let mut e = SbEntry { id, kind, root: copied(root)?, dev: 0, refs: 0, destroy };
     let mut t = lock_room(&SB, 1)?;
     e.dev = crate::anon_dev_alloc();
     t.push(e);
-    Ok((id, root))
+    Ok(())
 }
 
 pub fn sb_get(id: SbId) {
@@ -2299,7 +2313,7 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
     if let Some(a) = t.iter_mut().find(|a| a.mountpoint == mountpoint) {
         // One entry for each place: this one would be lost with what is on it.
         if a.fstype == "f2fs" { return Err(-16); }
-        let old_dp = crate::devpts::inst_of_backing(&a.source);
+        let old_dp = own_inst(&a.source);
         let old = tmpfs_inst_of(&a.source);
         if let Some((_, id)) = ns_src(&a.source) { crate::sched_ns_put(id); }
         detach(a.gen, a.kept(), &a.source);
@@ -2312,10 +2326,10 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
         a.below = below;
         changed();
         if let Some(n) = tmpfs_inst_of(source) { super::sb_get(n); }
-        if let Some(n) = crate::devpts::inst_of_backing(source) { crate::devpts::get(n); }
+        if let Some(n) = own_inst(source) { super::sb_get(n); }
         drop(t);
         if let Some(n) = old { super::sb_put(n); }
-        if let Some(n) = old_dp { crate::devpts::put(n); }
+        if let Some(n) = old_dp { super::sb_put(n); }
         if let Some(on) = on { crate::note_cover_ns0(&on); }
         return Ok(());
     }
@@ -2325,11 +2339,14 @@ pub fn add(mountpoint: &[u8], source: &[u8], fstype: &'static str, device: &[u8]
     ACTIVE.store(t.len(), Ordering::Release); changed();
     // A mount holds a reference on the tmpfs instance it exposes.
     if let Some(n) = tmpfs_inst_of(source) { super::sb_get(n); }
-    if let Some(n) = crate::devpts::inst_of_backing(source) { crate::devpts::get(n); }
+    if let Some(n) = own_inst(source) { super::sb_get(n); }
     drop(t);
     if let Some(on) = on { crate::note_cover_ns0(&on); }
     Ok(())
 }
+
+/// The superblock id when `p` names a devpts instance, or names or lies below the queues of an IPC namespace.
+fn own_inst(p: &[u8]) -> Option<u32> { crate::devpts::inst_of_backing(p).or_else(|| crate::mqueue::inst_of(p)) }
 
 /// The superblock id when `p` names (or lies below) a tmpfs instance root
 /// `/.leandros-sb/tmpfs/<id>`.
@@ -2482,7 +2499,7 @@ pub fn remove(mountpoint: &[u8]) -> bool {
     let mut t = ALIASES.lock();
     let nsid = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| ns_src(&a.source));
     let before = t.len();
-    let gone = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| crate::devpts::inst_of_backing(&a.source));
+    let gone = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| own_inst(&a.source));
     let tmp_inst = t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| tmpfs_inst_of(&a.source));
     if let Some(a) = t.iter().find(|a| a.mountpoint == mountpoint) { NAMES.remove(mountpoint); detach(a.gen, a.kept(), &a.source); }
     t.retain(|a| a.mountpoint != mountpoint);
@@ -2490,8 +2507,8 @@ pub fn remove(mountpoint: &[u8]) -> bool {
     let removed = t.len() != before;
     drop(t);
     recount();
-    // A devpts instance lives as long as its last mount (copies hold refs).
-    if let Some(id) = gone { crate::devpts::put(id); }
+    // A devpts or mqueue superblock lives as long as its last mount (copies hold refs).
+    if let Some(id) = gone { super::sb_put(id); }
     // The last mount of a tmpfs instance frees it.
     if let Some(n) = tmp_inst { super::sb_put(n); }
     crate::reap_doors();

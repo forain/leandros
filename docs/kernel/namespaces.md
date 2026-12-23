@@ -143,7 +143,7 @@ Internally an ns file is a typed path `/.leandros-ns/<kind>/<id>`. It is **not o
 ## UTS, IPC and cgroup namespaces
 
 - **UTS** (`CLONE_NEWUTS`): per-namespace `hostname`/`domainname`; `sethostname` needs `CAP_SYS_ADMIN` over the namespace's owner.
-- **IPC** (`CLONE_NEWIPC`): [System V IPC](sysvipc.md) and POSIX message queues (`mq_*`, `/dev/mqueue`, `mqueue` sysctls) are per namespace; Firefox's socket and content processes unshare it.
+- **IPC** (`CLONE_NEWIPC`): [System V IPC](sysvipc.md) and POSIX message queues (`mq_*`, `/dev/mqueue`, `mqueue` sysctls) are per namespace; an `mqueue` mount shows the queues of the namespace it was made in (`mqueue::Root`), and is empty once that is gone; Firefox's socket and content processes unshare it.
 - **cgroup namespaces** (`CLONE_NEWCGROUP`): a cgroup root; paths are shown relative to it (with `/..` for outside).
 
 ### cgroup v2
