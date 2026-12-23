@@ -232,6 +232,7 @@ const EOPNOTSUPP: i32 = 95;
 
 const TCP_ULP: usize = 31;
 const SO_BINDTODEVICE: usize = 25;
+const SO_LINGER: usize = 13;
 const SO_ATTACH_FILTER: usize = 26;
 const SO_MARK: usize = 36;
 const SO_BINDTOIFINDEX: usize = 62;
@@ -1434,6 +1435,10 @@ struct SockOpts {
     /// The kernel's blocking loops read them through `sock_timeo`.
     rcvtimeo:  u64,
     sndtimeo:  u64,
+    /// SO_LINGER. On with 0 seconds: the last close resets the connection
+    /// (`release_inet_state`). A longer time is stored and read back only.
+    linger:    bool,
+    linger_s:  u32,
     /// SO_SNDBUF as Linux stores it (twice the value set, clamped); 0 =
     /// never set (`UNIX_SNDBUF_DEFAULT`). Enforced on AF_UNIX datagrams.
     sndbuf:    u32,
@@ -1510,7 +1515,7 @@ impl SockOpts {
     const DEFAULT: Self = Self { nodelay: false, keepalive: false, keepidle: 7200, keepintvl: 75, keepcnt: 9,
                                  reuseport: false, broadcast: false, gso: 0, shut: 0,
                                  mc_noloop: false, mc_ttl: 1, mc_if: 0, mc_addr: [0; 4], ttl: 0, hops0: false, tos: 0, pmtud1: 0, dontfrag: false,
-                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8] };
+                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8] };
 }
 
 /// Rows for live descriptions with a non-default `SockOpts`. Leaf lock: taken
@@ -1950,12 +1955,14 @@ fn inet_refresh(tbls: &SockTables, e: &mut SockEntry) {
 /// released: the state to tear down if it was the last holder, and whether
 /// the description's release hook must run.
 #[must_use]
-struct InetPut { ofd: u32, release: Option<(SockState, u8)>, hook: bool, last: bool }
+struct InetPut { ofd: u32, release: Option<(SockState, u8)>, hook: bool, last: bool, reset: bool }
 
 /// Drop one holder's reference to the inet socket `e` names (its table entry
 /// or in-flight copy is already gone). Called with SOCK_TABLES held, which is
 /// what makes "the last holder" see the state every other holder published.
 fn inet_put(tbls: &mut SockTables, e: &SockEntry) -> InetPut {
+    // Read while the description lives: its options go with it.
+    let o = sock_opts(e.ofd);
     let (last, hook) = vfs::ofd::put_deferred(e.ofd);
     let mut release = None;
     if last {
@@ -1963,7 +1970,7 @@ fn inet_put(tbls: &mut SockTables, e: &SockEntry) -> InetPut {
         if let Some(sh) = tbls.inet.remove(&e.ofd) { sh.apply(&mut cur); }
         if is_inet_state(&cur.state) { release = Some((cur.state, cur.sock_type)); }
     }
-    InetPut { ofd: e.ofd, release, hook, last }
+    InetPut { ofd: e.ofd, release, hook, last, reset: o.linger && o.linger_s == 0 }
 }
 
 /// The rest of `inet_put`, with no net lock held. `park`: see
@@ -1983,7 +1990,7 @@ fn inet_put_finish(p: InetPut, park: bool) {
             SockState::IcmpUnbound => icmpany::release(p.ofd, None),
             _ => {}
         }
-        release_inet_state(state, ty, park);
+        release_inet_state(state, ty, park, p.reset);
     }
     if p.hook { vfs::ofd::release(p.ofd); }
 }
@@ -2001,8 +2008,10 @@ fn inet_handle(s: &SockState) -> Option<(Sid, SocketHandle)> {
 
 /// Tear down the socket an inet state names, after its last holder let go.
 /// `park`: a TCP connection this side closes first parks its local port in
-/// TIME_WAIT (close(2); not process exit, as before). Caller holds no net lock.
-fn release_inet_state(state: SockState, sock_type: u8, park: bool) {
+/// TIME_WAIT (close(2); not process exit, as before). `reset` (SO_LINGER with
+/// 0 seconds): a connection ends with an RST, what is still queued in either
+/// direction is dropped and the port is free at once. Caller holds no net lock.
+fn release_inet_state(state: SockState, sock_type: u8, park: bool, reset: bool) {
     if let SockState::InetListening { lid, .. } = state {
         listen::destroy_all(lid);
         return;
@@ -2013,6 +2022,18 @@ fn release_inet_state(state: SockState, sock_type: u8, park: bool) {
         let mut stack = stack_for(sid);
         let Some(ref mut s) = *stack else { return };
         if !s.socket_set.contains(h) { return; }
+        if reset && sock_type == SOCK_STREAM as u8 && matches!(state, SockState::InetConnected { .. }) {
+            let sk = s.socket_set.get::<tcp::Socket>(h);
+            // The states in which Linux sends a reset (tcp_need_reset), and
+            // CLOSING and LAST-ACK, where our FIN may still be waiting for the
+            // daemon: the peer has to hear of the end. (In TIME_WAIT the
+            // connection has already ended, and its port stays parked.)
+            if matches!(sk.state(), tcp::State::Established | tcp::State::CloseWait | tcp::State::SynReceived
+                | tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::Closing | tcp::State::LastAck) {
+                s.reset_socket(h);
+                return;
+            }
+        }
         if park && sock_type == SOCK_STREAM as u8
             && matches!(state, SockState::InetConnected { .. })
         {
@@ -2072,8 +2093,8 @@ pub fn tcp_connect_pending(pid: u32, fd: usize) -> bool {
 
 /// Where a TCP connect() on `fd` stands: 0 once the handshake completed (and
 /// for any fd that is not a TCP socket with a connect outstanding), -EAGAIN
-/// while it is in flight, -ECONNREFUSED when the connection ended before it
-/// was ever seen established. A final answer clears `connecting`, so a
+/// while it is in flight, the error that ended it before it was ever seen
+/// established (-ECONNREFUSED when none is known). A final answer clears `connecting`, so a
 /// refusal is reported once, as Linux reports a pending socket error once.
 /// The kernel's connect() waits on this for a blocking socket; SO_ERROR,
 /// send and recv use it to name the error.
@@ -2088,7 +2109,7 @@ pub fn tcp_connect_status(pid: u32, fd: usize) -> isize {
         _ => { tbl.socks[slot].connecting = false; return 0; }
     };
     let opts = sock_opts(tbl.socks[slot].ofd);
-    let (st, icmp) = {
+    let (st, err) = {
         let mut stack = stack_for(sid);
         match stack.as_mut() {
             Some(s) => {
@@ -2102,16 +2123,19 @@ pub fn tcp_connect_status(pid: u32, fd: usize) -> isize {
                 if opts.keepalive && !matches!(st, tcp::State::SynSent | tcp::State::SynReceived | tcp::State::Closed) {
                     apply_tcp_opts(t, opts, true);
                 }
-                (st, t.icmp_errno())
+                // After the peer's FIN the attempt had succeeded: a later
+                // error stays with the socket (`tcp_take_error`).
+                if st == tcp::State::Closed && t.fin_received() { (tcp::State::CloseWait, 0) }
+                else { (st, if st == tcp::State::Closed { t.take_error() } else { 0 }) }
             }
             None => (tcp::State::Closed, 0),
         }
     };
     let r = match st {
         tcp::State::SynSent | tcp::State::SynReceived => return -11,
-        // An ICMP error ended the attempt (EHOSTUNREACH, ECONNREFUSED, ...:
-        // Linux tcp_v4_err in SYN-SENT); else a reset refused it.
-        tcp::State::Closed if icmp != 0 => -(icmp as isize),
+        // An ICMP error (EHOSTUNREACH, ECONNREFUSED, ...: Linux tcp_v4_err in
+        // SYN-SENT) or a reset ended it.
+        tcp::State::Closed if err != 0 => -(err as isize),
         tcp::State::Closed => -111,
         _ => 0,
     };
@@ -2119,6 +2143,20 @@ pub fn tcp_connect_status(pid: u32, fd: usize) -> isize {
     tbl.socks[slot].connecting = false;
     share_state(&mut *tbls, pid, slot);
     r
+}
+
+/// The error that ended the TCP connection of `fd` (socket `h` of stack
+/// `sid`), as a negative errno, or 0. Reported once, as Linux's `sock_error`:
+/// the next call returns 0. `rx`: for a reader, who gets the end of the stream
+/// instead once the peer's FIN has arrived; the error then stays for the
+/// others. Caller holds no net lock.
+fn tcp_take_error(pid: u32, fd: usize, sid: Sid, h: SocketHandle, rx: bool) -> i32 {
+    let e = tcp_connect_status(pid, fd);
+    if e < 0 && e != -11 { return e as i32; }
+    let mut stack = stack_for(sid);
+    let Some(t) = stack.as_mut().and_then(|s| s.socket_set.try_get_mut::<tcp::Socket>(h)) else { return 0 };
+    if rx && t.fin_received() { return 0; }
+    -(t.take_error() as i32)
 }
 
 /// Counts stack creations and removals (see `udpany::of`).
@@ -3106,10 +3144,12 @@ pub struct NetStack {
     /// at every poll instead.
     pub loopback_dev: Option<syngate::LoopDev>,
     /// TCP sockets whose fd is closed but whose connection is still shutting
-    /// down (FIN or RST not yet out, or not yet acknowledged), each with the
+    /// down (FIN not yet out, or not yet acknowledged), each with the
     /// tick after which it is dropped regardless. `reap_orphans` removes
     /// them once smoltcp reaches Closed or TimeWait.
     pub orphans: alloc::vec::Vec<(SocketHandle, u64)>,
+    /// Aborted TCP sockets without an owner whose RST has not left yet.
+    resets: resetq::ResetQ,
     /// Sockets freed by their owner while pinned by a ring reservation:
     /// aborted and kept until the pin drops (see `sockfree`).
     pub pinned_dead: alloc::vec::Vec<SocketHandle>,
@@ -3233,6 +3273,13 @@ impl NetStack {
     pub fn remove_socket(&mut self, h: SocketHandle) {
         if self.lo_tap.note_close(h) && self.loopback_dev.is_some() { lotap::obs_sub(); }
         sockfree::remove(&mut self.socket_set, &mut self.pinned_dead, h);
+    }
+
+    /// End the connection of a TCP socket that nobody owns any more with a
+    /// reset. The socket goes at once when there is none to send, else after it.
+    fn reset_socket(&mut self, h: SocketHandle) {
+        let sends = self.socket_set.try_get_mut::<tcp::Socket>(h).is_some_and(resetq::abort);
+        if !sends || !self.resets.push(h, sched::ticks()) { self.remove_socket(h); }
     }
 }
 
@@ -3443,7 +3490,7 @@ const ORPHAN_TICKS: u64 = 60 * 100;
 /// Every other socket kind is removed at once.
 fn release_inet_socket(s: &mut NetStack, handle: SocketHandle) {
     use smoltcp::socket::AnySocket;
-    let mut orphan = false;
+    let (mut orphan, mut reset) = (false, false);
     if let Some(sock) = s.socket_set.socket_mut(handle) {
         // A UDP socket closed right after a send: on Linux the datagram is
         // on its way by then; here it still waits in smoltcp for the
@@ -3463,7 +3510,7 @@ fn release_inet_socket(s: &mut NetStack, handle: SocketHandle) {
         if let Some(t) = tcp::Socket::downcast_mut(sock) {
             match t.state() {
                 tcp::State::Established | tcp::State::CloseWait | tcp::State::SynReceived => {
-                    if t.recv_queue() > 0 { t.abort(); } else { t.close(); }
+                    if t.recv_queue() > 0 { reset = true; } else { t.close(); }
                     orphan = true;
                 }
                 // shutdown(SHUT_WR) already sent the FIN; let it finish.
@@ -3473,7 +3520,9 @@ fn release_inet_socket(s: &mut NetStack, handle: SocketHandle) {
             }
         }
     }
-    if orphan {
+    if reset {
+        s.reset_socket(handle);
+    } else if orphan {
         s.orphan(handle);
     } else {
         s.icmp_peeked.remove(&handle);
@@ -3580,8 +3629,8 @@ fn icmp_readable(s: &mut NetStack, h: SocketHandle) -> bool {
 }
 
 /// Drop the orphaned TCP sockets whose shutdown has finished (or timed out),
-/// and the closed UDP sockets whose last datagrams left. Runs after each
-/// daemon poll, so an abort's RST has already been sent.
+/// those whose reset has left, and the closed UDP sockets whose last datagrams
+/// left. Runs after each daemon poll.
 fn reap_orphans(s: &mut NetStack) {
     use smoltcp::socket::AnySocket;
     sockfree::reap(&mut s.socket_set, &mut s.pinned_dead);
@@ -3589,25 +3638,32 @@ fn reap_orphans(s: &mut NetStack) {
     // its connections still end the regular way (`NetStack::orphan`).
     let n = s.socket_set.slot_count();
     if s.orphans.capacity() < n { let _ = s.orphans.try_reserve((n | 63) + 1 - s.orphans.len()); }
-    if s.orphans.is_empty() { return; }
     let now = sched::ticks();
+    // Out of the stack meanwhile, which the closure needs whole.
+    let mut resets = core::mem::replace(&mut s.resets, resetq::ResetQ::new());
+    resets.polled(now, |h, give_up| {
+        let end = give_up || resetq::sent(&s.socket_set, h);
+        if end { s.remove_socket(h); }
+        end
+    });
+    resets.reserve(s.socket_set.slot_count());
+    s.resets = resets;
+    if s.orphans.is_empty() { return; }
+    // Data that reaches a socket close() already gave up (FIN_WAIT, CLOSING)
+    // is answered with an RST, as on Linux: the writer must not stay parked on
+    // a peer that will never read.
+    let mut i = 0;
+    while i < s.orphans.len() {
+        let h = s.orphans[i].0;
+        let unread = s.socket_set.try_get::<tcp::Socket>(h).is_some_and(|t|
+            matches!(t.state(), tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::Closing) && t.recv_queue() > 0);
+        if unread { s.orphans.swap_remove(i); s.reset_socket(h); } else { i += 1; }
+    }
     let set = &mut s.socket_set;
     let dead = &mut s.pinned_dead;
     let tap = &mut s.lo_tap;
     let is_lo = s.loopback_dev.is_some();
     s.orphans.retain(|&(h, deadline)| {
-        // Data that reaches a socket close() already gave up (FIN_WAIT, CLOSING)
-        // is answered with an RST, as on Linux: the writer must not stay
-        // parked on a peer that will never read. The next pass reaps it, after
-        // the daemon sent the RST.
-        if let Some((_, sk)) = set.iter_mut().find(|(hh, _)| *hh == h) {
-            if let Some(t) = tcp::Socket::downcast_mut(sk) {
-                if matches!(t.state(), tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::Closing) && t.recv_queue() > 0 {
-                    t.abort();
-                    return true;
-                }
-            }
-        }
         let done = match set.iter().find(|(hh, _)| *hh == h).map(|(_, sk)| sk) {
             Some(sk) => match tcp::Socket::downcast(sk) {
                 Some(t) => matches!(t.state(), tcp::State::Closed | tcp::State::TimeWait),
@@ -4090,6 +4146,7 @@ fn mcast_if_sid(ns: impl FnOnce() -> u16, ofd: u32, dst: IpAddress) -> Option<Si
 pub(crate) mod listenq;
 mod listen;
 mod sockfree;
+mod resetq;
 mod unixdg;
 mod rxcheck;
 pub mod rxpolicy;
@@ -4170,6 +4227,7 @@ fn init_nic(nif: drivers::netdev::Netif) {
         dhcp_handle: Some(dhcp_handle),
         loopback_dev: None,
         orphans: alloc::vec::Vec::new(),
+        resets: resetq::ResetQ::new(),
         pinned_dead: alloc::vec::Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: alloc::vec::Vec::new(),
@@ -4237,6 +4295,7 @@ pub(crate) fn make_loopback_stack() -> NetStack {
         dhcp_handle: None,
         loopback_dev: Some(device),
         orphans: alloc::vec::Vec::new(),
+        resets: resetq::ResetQ::new(),
         pinned_dead: alloc::vec::Vec::new(),
         icmp_peeked: alloc::collections::BTreeMap::new(),
         listens: alloc::vec::Vec::new(),
@@ -5670,8 +5729,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
             let drop_conn = |sid: Sid, h: SocketHandle| {
                 let mut stack = stack_for(sid);
                 if let Some(ref mut s) = *stack {
-                    s.socket_set.get_mut::<tcp::Socket>(h).abort();
-                    s.orphan(h);
+                    s.reset_socket(h);
                 }
             };
 
@@ -6114,17 +6172,9 @@ fn inet_disconnect(pid: u32, slot: usize) -> Option<Message> {
             {
                 let mut stack = stack_for(sid);
                 if let Some(s) = stack.as_mut() {
-                    let t = s.socket_set.get_mut::<tcp::Socket>(socket_handle);
-                    local = t.local_endpoint();
-                    if matches!(t.state(), tcp::State::Closed | tcp::State::TimeWait) {
-                        s.icmp_peeked.remove(&socket_handle);
-                        s.remove_socket(socket_handle);
-                    } else {
-                        // The RST leaves on the daemon's next pass; the
-                        // orphan is reaped after it (`reap_orphans`).
-                        t.abort();
-                        s.orphan(socket_handle);
-                    }
+                    local = s.socket_set.get::<tcp::Socket>(socket_handle).local_endpoint();
+                    s.icmp_peeked.remove(&socket_handle);
+                    s.reset_socket(socket_handle);
                 }
             }
             let addr = local.map(|l| l.addr).filter(|_| lock & BIND_ADDR_LOCK != 0)
@@ -6901,8 +6951,8 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                             return err_reply(-11);
                         }
                         drop(stack);
-                        let e = tcp_connect_status(pid, fd);
-                        return err_reply(if e < 0 && e != -11 { e as i32 } else { -32 }); // EPIPE
+                        let e = tcp_take_error(pid, fd, sid, socket_handle, false);
+                        return err_reply(if e != 0 { e } else { -32 }); // EPIPE
                     }
                     // The segment leaves on the daemon's next pass: kick it
                     // now (with the stack lock released) instead of waiting.
@@ -7559,8 +7609,8 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     if !socket.can_recv() {
                         if tcp_rx_eof(socket) {
                             drop(stack);
-                            let e = tcp_connect_status(pid, fd);
-                            return if e < 0 && e != -11 { err_reply(e as i32) } else { val_reply(0) };
+                            let e = tcp_take_error(pid, fd, sid, socket_handle, true);
+                            return if e != 0 { err_reply(e) } else { val_reply(0) };
                         }
                         // shutdown(SHUT_RD): end of file.
                         return if sock_opts(ofd).shut & SHUT_RD_BIT != 0 { val_reply(0) } else { err_reply(-11) };
@@ -7785,8 +7835,8 @@ fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
                 return err_reply(-11);
             }
             drop(stack);
-            let e = tcp_connect_status(pid, fd);
-            return err_reply(if e < 0 && e != -11 { e as i32 } else { -32 });
+            let e = tcp_take_error(pid, fd, sid, h, false);
+            return err_reply(if e != 0 { e } else { -32 });
         }
         match socket.send_reserve(len) {
             Ok(r) => break r,
@@ -7811,7 +7861,8 @@ fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
     if socket.send_commit(rsv.gen, done).is_err() {
         let reset = socket.buf_gen() != rsv.gen;
         drop(stack);
-        return err_reply(if reset { -104 } else { -32 });
+        let e = tcp_take_error(pid, fd, sid, h, false);
+        return err_reply(if e != 0 { e } else if reset { -104 } else { -32 });
     }
     if done == 0 {
         drop(stack);
@@ -7833,8 +7884,8 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
         if !socket.can_recv() {
             if tcp_rx_eof(socket) {
                 drop(stack);
-                let e = tcp_connect_status(pid, fd);
-                return if e < 0 && e != -11 { err_reply(e as i32) } else { val_reply(0) };
+                let e = tcp_take_error(pid, fd, sid, h, true);
+                return if e != 0 { err_reply(e) } else { val_reply(0) };
             }
             return err_reply(-11);
         }
@@ -9285,6 +9336,18 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         set_sock_opts(e.ofd, o);
         return ok_reply();
     }
+    // SO_LINGER: struct linger { int l_onoff; int l_linger; }. Turning it off
+    // keeps the time, as Linux.
+    if level == SOL_SOCKET as usize && optname == SO_LINGER {
+        if optlen < 8 { return err_reply(-22); }
+        let Some([on, secs]) = sched::uaccess::read_user::<[u32; 2]>(optval_ptr) else { return err_reply(-14) };
+        let Some(e) = sock_entry(pid, fd) else { return err_reply(-9) };
+        let mut o = sock_opts(e.ofd);
+        o.linger = on != 0;
+        if on != 0 { o.linger_s = secs; }
+        set_sock_opts(e.ofd, o);
+        return ok_reply();
+    }
     // SO_PASSCRED: recvmsg reports the sender's SCM_CREDENTIALS. The sender
     // consults the connection's per-end flag, so a connected end updates it.
     if level == SOL_SOCKET as usize && optname == SO_PASSCRED {
@@ -9873,10 +9936,10 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         for (o, v) in b.chunks_exact_mut(4).zip([cred.pid, id(0, cred.uid), id(1, cred.gid)]) { o.copy_from_slice(&v.to_ne_bytes()); }
         return put_opt(optval_ptr, optlen_ptr, cap, &b);
     }
-    // SO_ERROR: the pending socket error, read once. The only one this
-    // server tracks is a refused TCP connect, which a non-blocking connect's
-    // caller (NSPR's PR_ConnectContinue, mio) reads here when poll reports the
-    // socket; anything else, including a connect still in flight, is 0.
+    // SO_ERROR: the pending socket error, read once: for TCP what ended the
+    // connection or the attempt (a non-blocking connect's caller, NSPR's
+    // PR_ConnectContinue or mio, reads it here when poll reports the socket).
+    // Nothing pending, including a connect still in flight, is 0.
     if level == SOL_SOCKET as usize && optname == SO_ERROR {
         // A connected UDP socket's pending ICMP error, read once.
         if let Some(err) = udp_take_error(pid, fd) {
@@ -9894,8 +9957,12 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             };
             return put(if reset { 104 } else { 0 });
         }
-        let e = tcp_connect_status(pid, fd);
-        return put(if e < 0 && e != -11 { (-e) as u32 } else { 0 });
+        let v: u32 = match sock_entry(pid, fd) {
+            Some(SockEntry { state: SockState::InetConnected { socket_handle, sid, .. }, sock_type, .. }) if sock_type == SOCK_STREAM as u8 =>
+                -tcp_take_error(pid, fd, sid, socket_handle, false) as u32,
+            _ => 0,
+        };
+        return put(v);
     }
     if level == IPPROTO_ICMPV6 {
         let Some(e) = sock_entry(pid, fd) else { return err_reply(-9) };
@@ -9990,6 +10057,14 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             // (do_ip_getsockopt).
             if level == IPPROTO_IP && (1..4).contains(&cap) && v <= 255 { return put_opt(optval_ptr, optlen_ptr, 1, &[v as u8]); }
             return put(v);
+        }
+        // SO_LINGER: a struct linger; a shorter buffer gets its prefix.
+        if level == SOL_SOCKET as usize && optname == SO_LINGER {
+            let o = sock_opts(e.ofd);
+            let mut b = [0u8; 8];
+            b[..4].copy_from_slice(&(o.linger as u32).to_ne_bytes());
+            b[4..].copy_from_slice(&o.linger_s.to_ne_bytes());
+            return put_opt(optval_ptr, optlen_ptr, cap, &b);
         }
         // SO_RCVTIMEO / SO_SNDTIMEO: a struct timeval, {0, 0} for none
         // (Linux's sock_get_timeout); a shorter buffer gets its prefix.
@@ -10861,8 +10936,9 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
                         // connect that never completed also raises POLLERR,
                         // which is what makes a non-blocking connect's caller
                         // (NSPR's PR_ConnectContinue) read SO_ERROR.
+                        // So does any error nobody has read yet.
                         ev |= POLLHUP | POLLOUT;
-                        if connecting { ev |= POLLERR; }
+                        if connecting || socket.error() != 0 { ev |= POLLERR; }
                     }
                     // Settle a connect that has completed, so a later reset
                     // is not mistaken for a refusal.

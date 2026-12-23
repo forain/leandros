@@ -55,6 +55,9 @@ mod vif { pub(crate) fn claim(_ns: u16) {} }
 pub(crate) fn console_line(_msg: &str) {}
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn flow_seed() -> u64 { 0x5eed }
+#[path = "../../src/resetq.rs"]
+#[cfg_attr(not(test), allow(dead_code))] // only the tests use it
+pub(crate) mod resetq;
 #[path = "../../src/msgvec.rs"]
 #[cfg_attr(not(test), allow(dead_code))] // only the tests use it
 pub(crate) mod msgvec;
@@ -83,6 +86,8 @@ mod latestack_tests;
 mod dhcp6time_tests;
 #[cfg(test)]
 mod sockpin_tests;
+#[cfg(test)]
+mod resetq_tests;
 #[cfg(test)]
 mod lotap_tests;
 #[cfg(test)]

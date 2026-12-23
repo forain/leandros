@@ -869,9 +869,10 @@ pub struct Socket<'a> {
     recover_seq: Option<TcpSeqNumber>,
     /// LEANDROS: highest sequence sent when the last RTO fired (RFC 6582).
     rto_recover: Option<TcpSeqNumber>,
-    /// LEANDROS: errno of the ICMP error that ended a connection attempt
-    /// (`process_icmp_error`), 0 if none.
-    icmp_errno: u8,
+    /// LEANDROS: errno of what ended the connection (Linux `sk_err`): a reset
+    /// from the peer, unanswered keep-alive probes, an ICMP error during the
+    /// attempt (`process_icmp_error`). 0 if none, or once it was taken.
+    error: u8,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -972,7 +973,7 @@ impl<'a> Socket<'a> {
             local_rx_dup_acks: 0,
             recover_seq: None,
             rto_recover: None,
-            icmp_errno: 0,
+            error: 0,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1262,10 +1263,21 @@ impl<'a> Socket<'a> {
         self.state
     }
 
-    /// LEANDROS: the errno of the ICMP error that ended this socket's
-    /// connection attempt (ECONNREFUSED, EHOSTUNREACH, ...), 0 if none.
-    pub fn icmp_errno(&self) -> u8 {
-        self.icmp_errno
+    /// LEANDROS: the errno of what ended this socket's connection or
+    /// connection attempt (ECONNRESET, ECONNREFUSED, ...), 0 if none.
+    pub fn error(&self) -> u8 {
+        self.error
+    }
+
+    /// LEANDROS: `error`, reported once: later calls return 0.
+    pub fn take_error(&mut self) -> u8 {
+        mem::replace(&mut self.error, 0)
+    }
+
+    /// LEANDROS: the peer's FIN has arrived: the stream it sent is complete,
+    /// whatever happened to the connection afterwards.
+    pub fn fin_received(&self) -> bool {
+        self.rx_fin_received
     }
 
     /// LEANDROS: an ICMP destination unreachable or time exceeded quoting a
@@ -1290,7 +1302,7 @@ impl<'a> Socket<'a> {
         }
         tcp_trace!("icmp error {} in SYN-SENT: closing", errno);
         self.reset();
-        self.icmp_errno = errno;
+        self.error = errno;
         true
     }
 
@@ -1337,7 +1349,7 @@ impl<'a> Socket<'a> {
         self.local_rx_last_ack = None;
         self.recover_seq = None;
         self.rto_recover = None;
-        self.icmp_errno = 0;
+        self.error = 0;
         if let Some(a) = self.rx_autotune.as_mut() {
             *a = RxAutotune::new(a.init);
         }
@@ -1529,6 +1541,23 @@ impl<'a> Socket<'a> {
     /// the `CLOSED` state.
     pub fn abort(&mut self) {
         self.set_state(State::Closed);
+    }
+
+    /// LEANDROS: `abort` for a socket that nobody reads or writes any more: its
+    /// buffers are freed now, not when the RST has been sent. While a reservation
+    /// points into them (`pins`), and with loans, they stay.
+    pub fn abort_and_free(&mut self) {
+        self.abort();
+        // A retransmission due now would send the RST with an old sequence number.
+        self.timer = Timer::new();
+        if self.pins != 0 || cfg!(feature = "tcp-loan") { return; }
+        // The RST acknowledges what had arrived.
+        self.remote_seq_no += self.rx_buffer.len();
+        self.assembler = Assembler::new();
+        let (rx, tx): (&'static mut [u8], &'static mut [u8]) = (&mut [], &mut []);
+        self.rx_buffer = SocketBuffer::new(rx);
+        self.tx_buffer = SocketBuffer::new(tx);
+        self.buf_gen = self.buf_gen.wrapping_add(1);
     }
 
     /// Return whether the socket is passively listening for incoming connections.
@@ -2498,6 +2527,13 @@ impl<'a> Socket<'a> {
             // RSTs in any other state close the socket.
             (_, TcpControl::Rst) => {
                 tcp_trace!("received RST");
+                // LEANDROS: the errors of Linux's tcp_reset.
+                self.error = match self.state {
+                    State::SynSent => 111,                  // ECONNREFUSED
+                    State::CloseWait => 32,                 // EPIPE
+                    State::TimeWait | State::Closed => 0,   // it had ended already
+                    _ => 104,                               // ECONNRESET
+                };
                 self.set_state(State::Closed);
                 self.tuple = None;
                 return None;
@@ -3044,6 +3080,7 @@ impl<'a> Socket<'a> {
             // If a timeout expires, we should abort the connection.
             // LEANDROS: so do `keep_alive_cnt` unanswered keep-alive probes.
             net_debug!("timeout exceeded");
+            self.error = 110; // ETIMEDOUT
             self.set_state(State::Closed);
         } else if resume_seq.is_some() {
             // The hole is sent below.
@@ -5647,6 +5684,49 @@ mod test {
             }
         );
         assert_eq!(s.state, State::Closed);
+    }
+
+    // LEANDROS: what a reset leaves for the owner to report.
+    #[test]
+    fn test_rst_error() {
+        let rst = TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            ..SEND_TEMPL
+        };
+        let mut s = socket_established();
+        assert_eq!(s.error(), 0);
+        s.rx_buffer.enqueue_slice(b"abc");
+        send!(s, TcpRepr { seq_number: REMOTE_SEQ + 4, ..rst });
+        assert_eq!((s.state, s.error(), s.fin_received()), (State::Closed, 104, false));
+        // What had arrived is still readable.
+        let mut b = [0u8; 8];
+        assert_eq!(s.recv_slice(&mut b), Ok(3));
+        assert_eq!((s.take_error(), s.take_error()), (104, 0));
+
+        let mut s = socket_syn_sent();
+        send!(s, TcpRepr { seq_number: REMOTE_SEQ, ..rst });
+        assert_eq!((s.state, s.error()), (State::Closed, 111));
+
+        let mut s = socket_established();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!((s.state, s.error()), (State::CloseWait, 0));
+        send!(s, TcpRepr { seq_number: REMOTE_SEQ + 2, ..rst });
+        assert_eq!((s.state, s.error(), s.fin_received()), (State::Closed, 32, true));
+
+        // Our own abort is no error of the connection.
+        let mut s = socket_established();
+        s.abort();
+        assert_eq!(s.error(), 0);
     }
 
     #[test]

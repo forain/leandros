@@ -263,14 +263,7 @@ fn destroy(sid: Sid, lid: u32) {
     }
     if let Some(a) = l.arm { s.remove_socket(a); }
     for crate::listenq::Pending { h, .. } in l.queue {
-        let t = s.socket_set.get_mut::<tcp::Socket>(h);
-        if matches!(t.state(), tcp::State::Closed | tcp::State::Listen) {
-            s.remove_socket(h);
-        } else {
-            // The RST goes out on the next poll; the orphan reaper frees it.
-            t.abort();
-            s.orphan(h);
-        }
+        s.reset_socket(h);
     }
 }
 

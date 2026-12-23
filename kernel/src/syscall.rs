@@ -13996,12 +13996,37 @@ fn fcntl_rest(cmd: usize) -> isize {
     }
 }
 
+/// fcntl(F_DUPFD_QUERY): 1 when descriptor `arg` names the same open file as
+/// `fd` (an already translated descriptor), 0 when not, EBADF when either is
+/// closed. EINVAL, as from a kernel without the command, when the kernel
+/// keeps no identity for one of the two files.
+fn fcntl_dupfd_query(fd: usize, arg: usize) -> isize {
+    let tgid = sched::current_tgid();
+    let other = fd_handle(arg as u32 as usize);
+    let bad = |f: usize| f >= vfs::FD_NUMBER_CEIL && !is_sock_handle(f) && !is_epoll_handle(f);
+    if bad(fd) || bad(other) { return -9; }
+    let (Some(a), Some(b)) = (fd_open_ofd(tgid, fd), fd_open_ofd(tgid, other)) else { return -9 };
+    if fd == other { return 1; }
+    if is_epoll_handle(fd) || is_epoll_handle(other) {
+        let (x, y) = (epoll_inst_for(fd, tgid), epoll_inst_for(other, tgid));
+        return (x.is_some() && x == y) as isize;
+    }
+    if is_sock_handle(fd) != is_sock_handle(other) { return 0; }
+    // The console a process starts with is one open file behind 0, 1 and 2.
+    let console = |f: usize| f <= 2 && !vfs::fd_redirected(tgid, f);
+    if console(fd) && console(other) { return 1; }
+    if a == 0 || b == 0 { return -22; }
+    (a == b) as isize
+}
+
 /// (F_DUPFD and F_DUPFD_CLOEXEC: [`sys_dupfd`].)
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     let pid = current_pid();
     let cmd = cmd as u32 as usize;
     // F_SETFD, F_SETFL, F_SETPIPE_SZ and F_ADD_SEALS take an `int`; the other commands a pointer or a pid.
     let arg = if matches!(cmd, 2 | 4 | 1031 | 1033) { arg as u32 as usize } else { arg };
+    const F_DUPFD_QUERY: usize = 1027;
+    if cmd == F_DUPFD_QUERY { return fcntl_dupfd_query(fd, arg); }
     if is_epoll_handle(fd) { return epoll_fcntl(fd, cmd, arg); }
     if is_sock_handle(fd) {
         const F_GETFD: usize = 1;

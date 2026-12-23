@@ -83,7 +83,7 @@ The net server enables `proto-igmp`, `proto-ipv4-fragmentation`,
    UDP socket whose peer the quote names gets a *fatal* one as a pending
    error (`error`/`take_error`, wakes the reader); a TCP socket in SYN-SENT
    whose SYN (ports and sequence number) it names closes with the errno
-   (`process_icmp_error`, `icmp_errno`). `Icmpv4Repr::parse` no longer
+   (`process_icmp_error`, `error`). `Icmpv4Repr::parse` no longer
    refuses a quoted packet whose total length exceeds the quote (every real
    error about a datagram longer than 8 bytes was dropped).
 5. **Fragmentation**: every non-last fragment carries a multiple of 8 payload
@@ -398,3 +398,18 @@ Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of c
 ## Listening endpoints
 
 `Interface::add_listening` / `remove_listening`: the net server tells the interface which endpoints have a listener. `process_tcp` drops a SYN for one of them that no socket took (the listener's queue is full or a new LISTEN socket could not be allocated) instead of answering RST.
+
+## tcp::Socket: why a connection ended (2026-12-23)
+
+- `error()` / `take_error()`: the errno Linux keeps in `sk_err`. A received RST
+  sets ECONNREFUSED (SYN-SENT), EPIPE (CLOSE-WAIT) or ECONNRESET, unanswered
+  keep-alive probes and the timeout set ETIMEDOUT, an ICMP error sets its own.
+  It replaces `icmp_errno`. `abort()` sets none.
+- `fin_received()`: the peer's FIN has arrived.
+- Test: `socket/tcp.rs`, `test_rst_error`.
+
+## tcp::Socket: abort without the buffers (2026-12-23)
+
+- `abort_and_free()`: like `abort()`, and frees both buffers at once, for a
+  socket without an owner that only waits for its RST to be sent.
+- Test: `servers/net/host-tests/src/resetq_tests.rs`.
