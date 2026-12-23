@@ -563,8 +563,8 @@ fn hair6(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &P6, again: bool
         let (cport, Some(t)) = (m.dport, bridge_for6(cip)) else { return false };
         if f[21] <= 1 { return true; }
         match nfnl::routed(0, &mut m, t.ifc) {
-            Some(nfnl::Nat::Masq) => {}
-            Some(nfnl::Nat::Snat6(a)) if a == t.addr => {}
+            // Also for another address of this host (podman's outbound_addr): the target answers to the bridge's.
+            Some(nfnl::Nat::Masq | nfnl::Nat::Snat6(_)) => {}
             Some(nfnl::Nat::None) => return false,
             _ => return true,
         }

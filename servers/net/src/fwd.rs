@@ -1110,8 +1110,8 @@ fn hair(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &Pkt, again: bool
         // cross-network flow is DNATed and routed with the client's own address (kind 3).
         let masq = match nfnl::routed(0, &mut m, t.ifc) {
             None => { stat(S_ING_NFT); return true }
-            Some(nfnl::Nat::Masq) => true,
-            Some(nfnl::Nat::Snat(a)) => if a == t.addr { true } else { stat(S_ING_NFT); return true },
+            // Also for another address of this host (podman's outbound_addr): the target answers to the bridge's.
+            Some(nfnl::Nat::Masq | nfnl::Nat::Snat(_)) => true,
             Some(_) => false,
         };
         let mark = m.ctmark;

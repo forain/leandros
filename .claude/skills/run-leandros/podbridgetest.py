@@ -193,6 +193,12 @@ def main():
         srv_tcp("pbxsrv", "--network=pbx2 -p 18083:80", 80)
         rc, out = run(f"podman run --rm --network=pbx1 {IMG} wget -T 10 -qO- http://{nicip}:18083/ 2>&1")
         check("podman_publish_crossnet", rc == 0 and "hello-pbxsrv" in out, f"rc={rc} " + out.strip()[-120:].replace("\n", " | "))
+        # The same from a network whose containers appear under a given address of the host outside.
+        run(f"podman network rm -f pbx3 >/dev/null 2>&1; podman network create -o outbound_addr4={nicip} pbx3 2>&1")
+        rc, out = run(f"podman run --rm --network=pbx3 {IMG} wget -T 10 -qO- http://{nicip}:18083/ 2>&1")
+        check("podman_outbound_addr_crossnet", rc == 0 and "hello-pbxsrv" in out, f"rc={rc} " + out.strip()[-120:].replace("\n", " | "))
+        rc, out = run(f"podman run --rm --network=pbx3 {IMG} wget -T 10 -qO- http://{gw}:{port}/ 2>&1; podman network rm -f pbx3 >/dev/null 2>&1")
+        check("podman_outbound_addr_out", "hello-from-host-podbridge" in out, out.strip()[-120:].replace("\n", " | "))
         # Without a published port two networks are separate (netavark 2: also with default options); inside one they are
         # not, names are resolved, and the way out stays open.
         rc, out = run("podman inspect pbxsrv -f '{{.NetworkSettings.Networks.pbx2.IPAddress}}' 2>&1")
