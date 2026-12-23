@@ -42,6 +42,7 @@ mod fstype;
 mod fsdetach;
 mod syscall;
 mod vdso;
+mod timex;
 mod bpf;
 mod mem;
 mod firmware;

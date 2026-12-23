@@ -1,6 +1,6 @@
 # Time
 
-The kernel has exactly one monotonic clock — the architecture's free-running counter (CNTVCT on AArch64, the TSC on x86-64) — and one wall clock defined as that counter plus an offset. Every timed wait (`nanosleep`, `poll`/`select`/`epoll_wait`, futex timeouts, timerfds, POSIX timers) is an absolute nanosecond deadline on the monotonic clock, released by a per-CPU one-shot timer with the 100 Hz tick as a fallback, so a wait is never early and is late by microseconds rather than up to a tick.
+The kernel has one monotonic clock — the architecture's free-running counter (CNTVCT on AArch64, the TSC on x86-64) at the rate `adjtimex` gave it — and one wall clock defined as the monotonic one plus an offset. Every timed wait (`nanosleep`, `poll`/`select`/`epoll_wait`, futex timeouts, timerfds, POSIX timers) is an absolute nanosecond deadline on the monotonic clock, released by a per-CPU one-shot timer with the 100 Hz tick as a fallback, so a wait is never early and is late by microseconds rather than up to a tick.
 
 ## Overview
 
@@ -9,6 +9,7 @@ The kernel has exactly one monotonic clock — the architecture's free-running c
 | `CLOCK_MONOTONIC`, `CLOCK_MONOTONIC_COARSE`, `CLOCK_BOOTTIME` | `sched::monotonic_ns()` = `arch_monotonic_ns()`: the counter against the epoch at the rate of the clock, sub-tick, never decreasing. Nothing suspends, so these are all the same clock. |
 | `CLOCK_MONOTONIC_RAW` | `sched::monotonic_raw_ns()`: the counter at its own rate, whatever the other clocks are steered to |
 | `CLOCK_REALTIME`, `CLOCK_REALTIME_COARSE` | `sched::realtime_ns()` = `monotonic_ns() + REALTIME_OFFSET_NS` |
+| `CLOCK_TAI` | `CLOCK_REALTIME` plus the seconds set with `ADJ_TAI` (0 at boot); `clock_gettime` only |
 | `CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID` | per-task `cpu_ns` accounting; the process clock sums the group's *live* threads (exited threads are not folded in, so it is a floor) |
 | anything else | `EINVAL`, as Linux |
 
@@ -24,6 +25,14 @@ The kernel has exactly one monotonic clock — the architecture's free-running c
 [sched/src/clock.rs](../../sched/src/clock.rs) holds how a counter reading becomes nanoseconds: `((counter - epoch) * mult) >> shift`, in one cache line under a sequence count. `sched::set_clock_rate(rate)` makes the clocks gain or lose against the counter: it takes a new `mult` and an epoch that gives the same time at that counter value, so nothing jumps. Deadlines are kept in monotonic nanoseconds and stay right; a CPU's one-shot armed for the old rate is armed again if it fires early, and the tick bounds how late it can be. The writer makes the count odd before it reads the counter, and readers wait while it is odd: a reading of the old rate can therefore not come after one of the new, even if a host stops the writer's vCPU in between, for then the readers wait. The writer has interrupts masked; an NMI or a fault on its CPU, which cannot wait for it, uses the old numbers, kept for that. `sched::monotonic_raw_ns()` is the same counter with the epoch and `mult` of the boot. The 100 Hz grid, the calibration of a KVM guest's TSC and the pvclock have the rate of the counter, not of the clock.
 
 `sched/clock-tests` runs the file on the host: `cd sched/clock-tests && cargo test --target x86_64-unknown-linux-gnu`.
+
+### Steering the clock
+
+`adjtimex` and `clock_adjtime` (the wall clock only; another clock is `EOPNOTSUPP`) take the modes of Linux: frequency (±500 ppm), tick length (9000 to 11000 us), an offset the PLL or FLL works off, `adjtime`'s single adjustment at 500 us a second, `ADJ_SETOFFSET`, TAI, status, errors, and leap seconds. Reading needs no right; the rest needs `CAP_SYS_TIME` in the initial user namespace. There is no PPS. The state is [sched/src/ntp.rs](../../sched/src/ntp.rs), without a clock of its own, so that the host tests can run days of it; [kernel/src/timex.rs](../../kernel/src/timex.rs) has the lock, the calls and the timer.
+
+As on Linux, the frequency and the slewing change `CLOCK_MONOTONIC` too, and sleeps with it. A frequency or a tick costs nothing afterwards. An offset is handed out second by second by one kernel timer, which runs only until the offset is gone; if it comes late, the next second takes back what was too much. A leap second is due at midnight UTC and steps the wall clock by one second with everything that waits for it. `clock_settime`, `settimeofday` and `ADJ_SETOFFSET` drop what was to be worked off and mark the clock as not synchronised.
+
+Differences from Linux: the seconds of slewing start with the call and not with the wall clock's second, and the clock slows down or speeds up by at most 140 ms a second beyond frequency and tick.
 
 ### The tick and one-shot deadlines
 
@@ -169,7 +178,8 @@ The counter is read in user mode (`lfence; rdtsc` on x86_64, `isb; mrs cntvct_el
 - **`timer_settime` ignores its flags**, so `TIMER_ABSTIME` is not honoured: an absolute `it_value` is armed as a relative interval — the same "absolute read as relative" class already fixed for `clock_nanosleep`, `FUTEX_WAIT_BITSET` and `timerfd_settime`. `timer_create` ignores its `clockid` (every POSIX timer runs on the monotonic clock).
 - `ITIMER_VIRTUAL` and `ITIMER_PROF` are no-ops.
 - `sysinfo` reports uptime from the tick count and load averages of 0; `times(2)` reports zero CPU times.
-- No NTP discipline (`adjtimex`/`clock_adjtime` are not implemented); the wall clock is the RTC at boot plus the counter.
+- No daemon steers the clock by default: the wall clock is the RTC at boot plus the counter until a program calls `adjtimex`.
+- `CLOCK_TAI` works in `clock_gettime` only, not in sleeps and timers.
 - Wake latency is bounded by one-shot timer granularity plus `RUN_QUEUE` contention: tens of microseconds on KVM, coarser under TCG; a `[WDOG]`-class IRQ-masked stall still shows up as multi-millisecond lateness.
 
 ## Code and tests
@@ -178,6 +188,7 @@ The counter is read in user mode (`lfence; rdtsc` on x86_64, `isb; mrs cntvct_el
 |---|---|
 | `monotonic_ns`, `realtime_ns`, offset, `NEXT_POLL_DEADLINE`, `register_poll_deadline`, `timer_deadline_irq`, `service_poll_deadlines` | [sched/src/lib.rs](../../sched/src/lib.rs) |
 | Clock state: epoch, rate, raw clock | [sched/src/clock.rs](../../sched/src/clock.rs), host tests in `sched/clock-tests` |
+| `adjtimex`: rules; calls, lock and timer | [sched/src/ntp.rs](../../sched/src/ntp.rs), host tests in `sched/clock-tests`; [kernel/src/timex.rs](../../kernel/src/timex.rs) |
 | Kernel hrtimers | [sched/src/hrtimer.rs](../../sched/src/hrtimer.rs) |
 | Arch timers, grid, one-shot state machines | [arch/aarch64/src/timer.rs](../../arch/aarch64/src/timer.rs), [arch/x86_64/src/timer.rs](../../arch/x86_64/src/timer.rs) |
 | RTCs | [arch/aarch64/src/rtc.rs](../../arch/aarch64/src/rtc.rs), [arch/x86_64/src/rtc.rs](../../arch/x86_64/src/rtc.rs) |
@@ -185,7 +196,7 @@ The counter is read in user mode (`lfence; rdtsc` on x86_64, `isb; mrs cntvct_el
 | POSIX timer table | [servers/tty/src/lib.rs](../../servers/tty/src/lib.rs) |
 | timerfd pool | [servers/vfs/src/lib.rs](../../servers/vfs/src/lib.rs) |
 
-Regression suites: `timertest` — POSIX timers, `alarm`/`setitimer`, real `SIGALRM` delivery, timerfd `TFD_TIMER_ABSTIME` on both clocks, sub-tick `clock_gettime` and timerfd intervals, and the never-early cases (`nanosleep_500us_never_early` across 40 tick phases, `futex_wait_relative_3ms`, `poll_1ms_never_early`, `epoll_wait_1ms_never_early` including `epoll_pwait2`, `select_1ms_never_early`, `gettimeofday_matches_realtime`, `realtime_is_not_uptime`, `timerfd_realtime_vs_monotonic`, `clock_nanosleep_realtime_abstime`, `itimer_subtick_arms_never_early`, `timer_create_sigev_value`, `timer_create_sigev_thread_id`, `timer_periodic_overrun`); `vdsotest` — the vDSO: image symbols, vDSO vs syscall for every clock, `gettimeofday`/`time`/`clock_getres`, CPU-time and bad-id fallback, same-CPU and cross-CPU monotonic stress, per-CPU clock offsets, REALTIME after `settimeofday`/`clock_settime`, fork/exec, data page read-only (run it also with `vdso.tsc=0`); `polltest poll_timeout_wake_latency`; `wakepolltest`; `idletest` (an idle system genuinely idles).
+Regression suites: `timertest` — POSIX timers, `alarm`/`setitimer`, real `SIGALRM` delivery, timerfd `TFD_TIMER_ABSTIME` on both clocks, sub-tick `clock_gettime` and timerfd intervals, and the never-early cases (`nanosleep_500us_never_early` across 40 tick phases, `futex_wait_relative_3ms`, `poll_1ms_never_early`, `epoll_wait_1ms_never_early` including `epoll_pwait2`, `select_1ms_never_early`, `gettimeofday_matches_realtime`, `realtime_is_not_uptime`, `timerfd_realtime_vs_monotonic`, `clock_nanosleep_realtime_abstime`, `itimer_subtick_arms_never_early`, `timer_create_sigev_value`, `timer_create_sigev_thread_id`, `timer_periodic_overrun`), and `adjtimex_*` (`timertest adjtimex` runs only these: rights and refusals, rates against the raw clock, no clock goes back while the rate changes, sleeps never short, `adjtime`, steps and TAI); `vdsotest` — the vDSO: image symbols, vDSO vs syscall for every clock, `gettimeofday`/`time`/`clock_getres`, CPU-time and bad-id fallback, same-CPU and cross-CPU monotonic stress, per-CPU clock offsets, REALTIME after `settimeofday`/`clock_settime`, fork/exec, data page read-only (run it also with `vdso.tsc=0`); `polltest poll_timeout_wake_latency`; `wakepolltest`; `idletest` (an idle system genuinely idles).
 
 ## See also
 

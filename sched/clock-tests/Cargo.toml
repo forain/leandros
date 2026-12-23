@@ -1,4 +1,5 @@
-# Host unit tests for the kernel's clock state (sched/src/clock.rs).
+# Host unit tests for the kernel's clock state (sched/src/clock.rs) and the
+# rules of adjtimex (sched/src/ntp.rs).
 #
 #   cd sched/clock-tests && cargo test
 [package]

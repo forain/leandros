@@ -1,10 +1,15 @@
-//! Host tests: `clock.rs` included verbatim.
+//! Host tests: `clock.rs` and `ntp.rs` included verbatim.
 #[path = "../../src/clock.rs"]
 pub mod clock;
 #[cfg(not(test))]
 fn clock_cpu() -> u32 { 0 }
 #[cfg(test)]
 use tests::cpu as clock_cpu;
+#[path = "../../src/ntp.rs"]
+pub mod ntp;
+
+#[cfg(test)]
+mod steer;
 
 #[cfg(test)]
 mod tests {

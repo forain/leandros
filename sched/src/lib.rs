@@ -68,6 +68,7 @@ pub mod kthread;
 pub mod workqueue;
 pub mod hrtimer;
 pub mod clock;
+pub mod ntp;
 /// Sleeping FIFO mutex with hold/wait accounting for locks held across device I/O (F2FS_MOUNTS).
 pub mod iolock;
 pub mod percpu;
@@ -2556,6 +2557,12 @@ pub fn realtime_offset_ns() -> i64 { REALTIME_OFFSET_NS.load(Ordering::Relaxed) 
 /// Step the wall clock so that CLOCK_REALTIME reads `realtime_ns` NOW.
 pub fn set_realtime_ns(realtime_ns: u64) {
     let off = (realtime_ns as i64).saturating_sub(monotonic_ns() as i64);
+    REALTIME_OFFSET_NS.store(off, Ordering::Relaxed);
+    clock_publish();
+}
+
+/// Step the wall clock to another offset from CLOCK_MONOTONIC.
+pub fn set_realtime_offset_ns(off: i64) {
     REALTIME_OFFSET_NS.store(off, Ordering::Relaxed);
     clock_publish();
 }

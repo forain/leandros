@@ -924,6 +924,8 @@ mod nr {
     pub const NANOSLEEP:      usize = 101;
     pub const GETTIMEOFDAY:   usize = 169;
     pub const SETTIMEOFDAY:   usize = 170;
+    pub const ADJTIMEX:       usize = 171;
+    pub const CLOCK_ADJTIME:  usize = 266;
     pub const CLOCK_SETTIME:  usize = 112;
     pub const SYSINFO:        usize = 179;
     pub const GETRLIMIT:      usize = 163;
@@ -1202,6 +1204,8 @@ mod nr {
     pub const NANOSLEEP:      usize = 35;
     pub const GETTIMEOFDAY:   usize = 96;
     pub const SETTIMEOFDAY:   usize = 164;
+    pub const ADJTIMEX:       usize = 159;
+    pub const CLOCK_ADJTIME:  usize = 305;
     pub const CLOCK_SETTIME:  usize = 227;
     pub const SYSINFO:        usize = 99;
     pub const TIME:           usize = 201;
@@ -2736,6 +2740,8 @@ fn dispatch_inner(
         GETTIMEOFDAY => sys_gettimeofday(a0, a1),
         SETTIMEOFDAY => sys_settimeofday(a0, a1),
         CLOCK_SETTIME => sys_clock_settime(a0, a1),
+        ADJTIMEX => crate::timex::sys_adjtimex(a0),
+        CLOCK_ADJTIME => crate::timex::sys_clock_adjtime(a0 as i32, a1),
         SYSINFO      => sys_sysinfo(a0),
         SENDFILE     => sys_sendfile(a0, a1, a2, a3),
         // copy_file_range(fd_in, off_in, fd_out, off_out, len, flags) puts the
@@ -4736,6 +4742,7 @@ const CLOCK_MONOTONIC_RAW:      usize = 4;
 const CLOCK_REALTIME_COARSE:    usize = 5;
 const CLOCK_MONOTONIC_COARSE:   usize = 6;
 const CLOCK_BOOTTIME:           usize = 7;
+const CLOCK_TAI:                usize = 11;
 
 /// Read a user `struct timespec { tv_sec: i64, tv_nsec: i64 }` as nanoseconds.
 /// `Err(-EFAULT)` for a bad pointer, `Err(-EINVAL)` for a negative field or
@@ -4772,7 +4779,8 @@ pub fn clock_ns_for_sched() -> u64 { realtime_ns() }
 /// CLOCK_REALTIME (and _COARSE) is the wall clock; the CPU-time clocks are
 /// real (see `Task::cpu_ns`); MONOTONIC, MONOTONIC_COARSE and BOOTTIME are all
 /// `monotonic_ns` (nothing here suspends); MONOTONIC_RAW is the counter at its
-/// own rate, which adjtimex does not touch. Unknown ids are EINVAL, as on Linux.
+/// own rate, which adjtimex does not touch; TAI is the wall clock plus the
+/// seconds adjtimex was told (0 until then). Unknown ids are EINVAL, as on Linux.
 fn sys_clock_gettime(clkid: usize, tp_ptr: usize) -> isize {
     if !validate_user_ptr_aligned(tp_ptr, 16, 8) { return -14; }
     let ns = match clkid {
@@ -4781,6 +4789,7 @@ fn sys_clock_gettime(clkid: usize, tp_ptr: usize) -> isize {
         CLOCK_THREAD_CPUTIME_ID  => sched::thread_cpu_ns(current_pid()),
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => monotonic_ns(),
         CLOCK_MONOTONIC_RAW => sched::monotonic_raw_ns(),
+        CLOCK_TAI => (realtime_ns() as i64).saturating_add(crate::timex::tai_offset_ns()).max(0) as u64,
         _ => return -22, // EINVAL
     };
     if !write_user_timespec(tp_ptr, ns) { return -14; }
@@ -4802,18 +4811,19 @@ fn sys_clock_settime(clkid: usize, tp_ptr: usize) -> isize {
     let ns = match read_user_timespec(tp_ptr) { Ok(n) => n, Err(e) => return e };
     // Linux settime_ns/do_sys_settimeofday64: CAP_SYS_TIME in the initial userns.
     if !sched::caps::host_capable(sched::caps::CAP_SYS_TIME) { return -1; } // EPERM
-    step_realtime_ns(ns);
+    crate::timex::set_time(ns);
     0
 }
 
-/// Step the wall clock (clock_settime / settimeofday) and tell the absolute
+/// Step the wall clock to the offset `new` from the monotonic one (clock_settime,
+/// settimeofday, ADJ_SETOFFSET, a leap second; `timex` holds its lock, so there
+/// is one step at a time) and tell the absolute
 /// CLOCK_REALTIME timerfds: they follow the wall instant, and the
 /// TFD_TIMER_CANCEL_ON_SET ones are cancelled and woken (Linux
 /// `clock_was_set` → `timerfd_clock_was_set`).
-fn step_realtime_ns(ns: u64) {
+pub fn step_realtime(new: i64) {
     let old = sched::realtime_offset_ns();
-    sched::set_realtime_ns(ns);
-    let new = sched::realtime_offset_ns();
+    sched::set_realtime_offset_ns(new);
     vfs::timerfd_clock_was_set(old, new);
     // Absolute CLOCK_REALTIME POSIX timers, and the threads parked until a
     // wall-clock instant (FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME,
@@ -4823,7 +4833,7 @@ fn step_realtime_ns(ns: u64) {
     sched::realtime_waiters_clock_was_set();
     // Raspberry Pi 5: keep the firmware RTC in step (Linux rtc-rpi via hwclock -w).
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
-    drivers::rpi_misc::rtc_set_secs(ns / 1_000_000_000);
+    drivers::rpi_misc::rtc_set_secs(sched::realtime_ns() / 1_000_000_000);
 }
 
 /// sys_settimeofday(tv_ptr, tz_ptr) — step the wall clock from a `struct
@@ -4835,7 +4845,7 @@ fn sys_settimeofday(tv_ptr: usize, _tz_ptr: usize) -> isize {
     let tv_usec = match sched::uaccess::read_user::<i64>(tv_ptr + 8) { Some(v) => v, None => return -14 };
     if tv_sec < 0 || tv_usec < 0 || tv_usec >= 1_000_000 { return -22; }
     if !sched::caps::host_capable(sched::caps::CAP_SYS_TIME) { return -1; } // EPERM
-    step_realtime_ns((tv_sec as u64).saturating_mul(1_000_000_000) + (tv_usec as u64) * 1_000);
+    crate::timex::set_time((tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(tv_usec as u64 * 1_000));
     0
 }
 
