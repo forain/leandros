@@ -30,7 +30,7 @@ Three more subcommands serve the GUI: `validate-setup` (no root needed), `inspec
 
 ## Dual boot
 
-An install can sit next to another OS. The disk needs a valid GPT, one ESP in the systemd-boot layout and 19 GiB of room.
+An install can sit next to another OS. The disk needs a valid GPT, one ESP in the systemd-boot layout and 19 GiB of room. An ESP that only Windows boots from is accepted with `--windows` (command line only), and a Windows on the disk must be shut down cleanly and not encrypted; see [Next to Windows](../../userland/leandros-install/README.md#next-to-windows).
 
 | Mode | What it does |
 |---|---|
