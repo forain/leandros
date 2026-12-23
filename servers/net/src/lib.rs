@@ -834,7 +834,7 @@ impl UnixRing {
 
 /// Credentials of a socket end, captured at socketpair/connect/listen time and
 /// reported to the peer via getsockopt(SO_PEERCRED) (D-Bus EXTERNAL auth).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Ucred { pid: u32, uid: u32, gid: u32 }
 impl Ucred {
     /// Nobody: what a socket without a peer reports (Linux: pid 0, ids -1).
@@ -6875,8 +6875,10 @@ fn handle_send(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
     }
     // A plain send()/write() with SO_PASSCRED on either end carries the sender's
     // credentials, as sendmsg does (Linux scm_send/maybe_add_creds).
-    if PASSCRED_USED.load(Ordering::Relaxed) && addr_ptr == 0 && len > 0 {
-        let end = unix_stream_end(pid, fd)
+    // An empty datagram is a message too (udevd's workers report with one, and
+    // only the credentials say whose it is); an empty stream send is nothing.
+    if PASSCRED_USED.load(Ordering::Relaxed) && addr_ptr == 0 {
+        let end = if len > 0 { unix_stream_end(pid, fd) } else { None }
             .or_else(|| if unix_dgram_connected(pid, fd) { unix_conn_end(pid, fd) } else { None });
         if let Some((ci, _)) = end {
             if send_cred(pid, ci, None).is_some() {
@@ -7487,6 +7489,8 @@ struct StreamRead {
 ///     past that and you have them, so a later recvmsg never sees them.
 ///   - A read that takes a batch stops at the batch's last byte (`end_byte`).
 ///     Bytes sent after it, with or without fds, are left for the next call.
+///   - A reader with SO_PASSCRED gets data of one sender per read: it stops
+///     before a batch whose credentials are not those of the bytes read.
 ///   - With `want_fds` false (read, recv, recvfrom), a consumed batch is
 ///     closed: it is returned in `discard`. Leaving it queued attached it to
 ///     whichever later recvmsg first ran, with the wrong bytes, and held the
@@ -7522,12 +7526,14 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
             out.discard.extend(take_first_fds(q));
         }
     }
+    // Bytes with other credentials are not read together (as above).
+    let pre = c.pre_cred(is_a, rstart);
+    let wants_cred = if is_a { c.pc_a } else { c.pc_b };
     let limit = match c.rx_fdq(is_a).first() {
+        Some(b) if wants_cred && b.seq_byte > rstart && b.cred.is_some() && b.cred != pre => (b.seq_byte - rstart) as usize,
         Some(b) => (b.end_byte - rstart) as usize,
         None => usize::MAX,
     };
-    // Bytes with other credentials are not read together (as above).
-    let pre = c.pre_cred(is_a, rstart);
     let limit = if pre.is_some() { limit.min((c.pre_ab - rstart) as usize) } else { limit };
     let ring = if is_a { &mut c.ring_ba } else { &mut c.ring_ab };
     if peek {
@@ -7579,7 +7585,14 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
             out.fds = Some(clones);
         }
     } else {
-        let fds = take_first_fds(c.rx_fdq(is_a));
+        let end = rstart + out.nread as u64;
+        let q = c.rx_fdq(is_a);
+        let fds = if q[0].cred.is_some() && end < q[0].end_byte {
+            // The rest of the message keeps its credentials; the descriptors go with this read.
+            q[0].seq_byte = end;
+            q[0].fds.unqueued();
+            ::core::mem::take(&mut q[0].fds).into_vec()
+        } else { take_first_fds(q) };
         if want_fds { out.fds = Some(fds); } else { out.discard.extend(fds); }
     }
     out

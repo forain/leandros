@@ -22,7 +22,7 @@ use fscore::synth::{uevent_action, DirProvider, Show, Spec, Store, Synth};
 use fscore::{Cx, EINVAL};
 use vfs_server::block;
 
-use crate::{legacy, net, usb};
+use crate::{legacy, net, tree::provide, usb};
 
 /// Refreshed when a disk or a USB device comes or goes.
 pub const ROOTS: [&str; 2] = ["devices/platform", "devices/virtual/block"];
@@ -227,10 +227,10 @@ impl DirProvider for StorageIf {
 }
 
 pub fn build(t: &Arc<Synth>) {
-    let _ = t.add_path("class/block", Spec::dir_with(Arc::new(Class)));
+    provide(t, "class/block", Arc::new(Class));
     for dir in ["devices/platform/disks", "devices/virtual"] {
         let _ = t.add_path(dir, Spec::dir(0o755));
-        let _ = t.add_path(&format!("{dir}/block"), Spec::dir_with(Arc::new(Disks { dir: dir.into() })));
+        provide(t, &format!("{dir}/block"), Arc::new(Disks { dir: dir.into() }));
     }
-    if let Some(ino) = t.resolve("devices/platform") { let _ = t.set_provider(ino, Arc::new(Platform)); }
+    provide(t, "devices/platform", Arc::new(Platform));
 }

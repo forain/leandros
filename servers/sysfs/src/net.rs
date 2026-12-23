@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 
 use fscore::errno::{Errno, EINVAL, ENODEV};
 use fscore::synth::{DirProvider, Kind as Node, ShowTok, Spec, Synth};
+use crate::tree::provide;
 use vfs_server::sysnet::{links, Kind, Link};
 
 const PLATFORM: &str = "devices/platform";
@@ -353,16 +354,9 @@ impl DirProvider for Platform {
 }
 
 pub fn build(s: &Arc<Synth>) {
-    let put = |path: &str, p: Arc<dyn DirProvider>| {
-        // A directory with fixed entries keeps them.
-        match s.resolve(path) {
-            Some(ino) => { let _ = s.set_provider(ino, p); }
-            None => { let _ = s.add_path(path, Spec::dir_with(p)); }
-        }
-    };
-    put("class/net", Arc::new(Names::Class));
-    put("devices/virtual/net", Arc::new(Names::Virtual));
+    provide(s, "class/net", Arc::new(Names::Class));
+    provide(s, "devices/virtual/net", Arc::new(Names::Virtual));
     // `devtree` makes the directories in PLATFORM: the USB controllers are there too.
-    put("bus/platform/devices", Arc::new(Platform::BusDevices));
-    put("bus/platform/drivers", Arc::new(Platform::BusDrivers));
+    provide(s, "bus/platform/devices", Arc::new(Platform::BusDevices));
+    provide(s, "bus/platform/drivers", Arc::new(Platform::BusDrivers));
 }

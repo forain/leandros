@@ -5,6 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use fscore::synth::{DirProvider, Show, Spec, Synth};
+use crate::tree::provide;
 
 extern "C" {
     /// `/proc/modules` text (kernel/src/kmod/sys.rs): `<name> <size> <regs> - <State> 0x<base>` per module.
@@ -144,7 +145,7 @@ impl DirProvider for Modules {
 }
 
 pub fn build(s: &Arc<Synth>) {
-    let _ = s.add_path("module", Spec::dir_with(Arc::new(Modules)));
+    provide(s, "module", Arc::new(Modules));
     let _ = s.add_path("kernel/security", Spec::dir(0o755));
     let _ = s.add_path("kernel/uevent_seqnum", attr(|o| o.extend_from_slice(format!("{}\n", vfs_server::sysfs_ev::seq()).as_bytes())));
     // Linux's `uevent_helper` (no helper is ever run here): a harmless root-writable attribute.

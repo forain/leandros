@@ -264,9 +264,16 @@ def build_fat(path, tree, ftype=32, ss=512, spc=1, size_mb=64, marker=b"FATRO", 
         return (2 if dots else 0) + sum(len(sl) for _, sl in plan(tree_))
 
     chains = {}
+    # The volume's name is an entry of the root directory; the copy in the boot sector alone is no label (libblkid).
+    volume = []
+    if label != b"NO NAME    ":
+        e = bytearray(32)
+        e[0:11] = label
+        e[11] = 0x08
+        volume = [bytes(e)]
 
     def emit(tree_, own_first, parent_first, is_root, self_node=None, prefix=""):
-        body = []
+        body = list(volume) if is_root else []
         if not is_root:
             body.append(dotent(b".          ", own_first, self_node))
             body.append(dotent(b"..         ", parent_first, self_node))
@@ -291,7 +298,7 @@ def build_fat(path, tree, ftype=32, ss=512, spc=1, size_mb=64, marker=b"FATRO", 
 
     root_first = 0
     if ftype == 32:
-        n = max(1, (nslots(tree, False) * 32 + cb - 1) // cb)
+        n = max(1, ((len(volume) + nslots(tree, False)) * 32 + cb - 1) // cb)
         rcl = al.alloc(n)
         root_first = rcl[0]
         body = emit(tree, root_first, 0, True)
