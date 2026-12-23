@@ -3,7 +3,7 @@
 # direct add) for both arches, in the isolated job build tree, then stage into
 # the relocated m3-gl-stack/out so mkfs packs it. The whole build is the long
 # command -> run this via run_in_background.
-D="$HOME/.claude-forain/jobs/afde2e74/tmp/m3-gl-stack"
+D="$HOME/.claude/jobs/afde2e74/tmp/m3-gl-stack"
 OUT="$HOME/code/leandros-artifacts/m3-gl-stack/out"
 export PATH="/opt/homebrew/bin:$PATH"
 rc_all=0

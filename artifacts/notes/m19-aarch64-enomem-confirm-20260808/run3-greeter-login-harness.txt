@@ -90,13 +90,13 @@ xkbcommon: ERROR: couldn't find a Compose file for locale "C" (mapped to "C")
 04/src/theme/mod.rs:95 \x1b[2;3mon\x1b[0m main
 [2m1970-01-01T00:01:32.403034Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:01:32.494433Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m   \x1b[31mERROR\x1b[0m  \x1b[31merror loading system dark theme, \x1b[1;31merror\x1b[0m\x1b[31m: GetKey("list_button", Os { code: 2, kind: NotFound, message: "No such file or directory" })\x1b[0m
-[2m1970-01-01T00:01:32.497507Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/src/theme/mod.rs:95 \x1b[2;3mon\x1b[0m main
+[2m1970-01-01T00:01:32.497507Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m ~/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/src/theme/mod.rs:95 \x1b[2;3mon\x1b[0m main
 [2m1970-01-01T00:01:32.499985Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:01:32.572674Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m   \x1b[31mERROR\x1b[0m  \x1b[31merror loading system dark theme, \x1b[1;31merror\x1b[0m\x1b[31m: GetKey("list_button", Os { code: 2, kind: NotFound, message: "No such file or directory" })\x1b[0m
-[2m1970-01-01T00:01:32.575013Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/src/theme/mod.rs:95 \x1b[2;3mon\x1b[0m main
+[2m1970-01-01T00:01:32.575013Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m ~/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/src/theme/mod.rs:95 \x1b[2;3mon\x1b[0m main
 [2m1970-01-01T00:01:32.577485Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:01:32.656770Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m   \x1b[31mERROR\x1b[0m  \x1b[31merror loading system dark theme, \x1b[1;31merror\x1b[0m\x1b[31m: GetKey("list_button", Os { code: 2, kind: NotFound, message: "No such file or directory" })\x1b[0m
-[2m1970-01-01T00:01:32.658898Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/src/theme/mod.rs:95 \x1b[2;3mon\x1b[0m main
+[2m1970-01-01T00:01:32.658898Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m ~/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/src/theme/mod.rs:95 \x1b[2;3mon\x1b[0m main
 [2m1970-01-01T00:01:32.661838Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:01:32.662190Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m   \x1b[32m INFO\x1b[0m  \x1b[32moutput wl_output@39: created\x1b[0m
 [2m1970-01-01T00:01:32.662631Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m src/app.rs:5258 \x1b[2;3mon\x1b[0m main
@@ -114,7 +114,7 @@ xkbcommon: ERROR: couldn't find a Compose file for locale "C" (mapped to "C")
 [2m1970-01-01T00:01:32.672127Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m src/tab.rs:1611 \x1b[2;3mon\x1b[0m tokio-rt-worker
 [2m1970-01-01T00:01:32.672619Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:01:32.672894Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m   \x1b[31mERROR\x1b[0m  \x1b[31mOverlap notify subscription cannot be created for surface. No matching layer surface found.\x1b[0m
-[2m1970-01-01T00:01:32.673450Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/iced/winit/src/platform_specific/wayland/event_loop/state.rs:1678 \x1b[2;3mon\x1b[0m 
+[2m1970-01-01T00:01:32.673450Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m ~/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/iced/winit/src/platform_specific/wayland/event_loop/state.rs:1678 \x1b[2;3mon\x1b[0m 
 [2m1970-01-01T00:01:32.674363Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:01:32.828089Z[0m [33m WARN[0m [1mcosmic-app-library[0m[2m:[0m [2mcosmic_session[0m[2m:[0m  INFO  iced_winit::platform_specific::wayland::event_loop::state > Failed to find surface for blur action
 

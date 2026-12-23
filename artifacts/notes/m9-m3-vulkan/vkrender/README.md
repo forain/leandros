@@ -250,7 +250,7 @@ image build. Also a non-Venus QEMU run to confirm the staged binary is present
 and that it fails cleanly at `dlopen`/`vkCreateInstance` when there is no Venus
 device — a useful negative control.
 
-**Only on the Linux box** (`forain@172.16.158.150`, EndeavourOS, virglrenderer
+**Only on the Linux box** (`user@192.0.2.150`, EndeavourOS, virglrenderer
 1.3.0, QEMU 11.0.1): **everything that touches Venus.** macOS has no EGL, so
 `virtio-gpu-gl-pci,venus=on` cannot initialise there. This is a host-platform
 fact, not a code defect. Concretely: every `s0`/`s1`/`s2` result, all the

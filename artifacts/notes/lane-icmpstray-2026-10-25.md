@@ -5,7 +5,7 @@ openbugs L12 #52: aarch64 `/bin/nettest` icmp_poll_timeout + icmp_recv_eintr fai
 ## Root cause: host environment, not a regression
 - Diagnostic run (unfixed test, extra decode): the packet is `type 0 code 0 from 192.0.2.1 id 35 seq 187`
   (sent: id 35 seq 7), 40 bytes, ~0.5-0.8 s after the send.
-- A host process `ping -i 1 -c 1100 172.16.255.255` (orphan, ppid 1, started 03:01:31 local; owner unknown,
+- A host process `ping -i 1 -c 1100 192.0.2.255` (orphan, ppid 1, started 03:01:31 local; owner unknown,
   not this lane) was running. Test ran at 03:04:38-39 -> host ping seq ~187. Exact match.
 - Mechanism: QEMU user-mode net (libslirp) on macOS uses unprivileged SOCK_DGRAM ICMP sockets; macOS
   delivers the host's echo replies (here, broadcast replies) to that socket, and libslirp writes the

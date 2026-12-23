@@ -4,7 +4,7 @@ D="${LINUXCMP_DIR:-${TMPDIR:-/tmp}/linuxcmp}"; mkdir -p "$D"
 cd "$(dirname "$0")/../.."; export LEANDROS_REMOTE="${LEANDROS_REMOTE:-192.0.2.2}"
 L=$D/seq.log; log(){ echo "$(date +%T) $*" >> $L; }
 R(){ timeout ${T:-90} python3 scripts/remote.py "$@" 2>&1 | sed -E 's/((wifi|iwlwifi)\.psk=)[^ ]*/\1<r>/g'; }
-[ -e /private/tmp/claude-501/-Users-forain-code-leandros/3a5d881b-73e3-4b64-8356-b3e09ebd0877/scratchpad/tkiprekey.active ] && { log "tkiprekey active, releasing lock"; exit 9; }
+[ -e $D/tkiprekey.active ] && { log "tkiprekey active, releasing lock"; exit 9; }
 log "lock acquired"; log "pre: $(R run 'uname -v' | tail -1)"
 R run 'espctl status' | grep -E '^(booted|trial=|good=|default|armed)' | tr '\n' ' ' >> $L; echo >> $L
 pkill -f "scripts/server.py $D/results" ; (/usr/bin/python3 -I $D/scripts/server.py $D/results 9470 >> $D/results/server.err 2>&1 &); sleep 1

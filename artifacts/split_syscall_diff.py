@@ -3,8 +3,8 @@
 #   flags   = fd creation-flag threading (eventfd/timerfd/signalfd + dispatch arm)
 #   block   = wait4/waitid/nanosleep block-on-poll conversions
 #   uxtrace = gated unix-socket exchange trace (helper + accept/connect/send/recv)
-import subprocess, sys
-diff = subprocess.run(["git","-C","/Users/forain/code/leandros","diff","kernel/src/syscall.rs"],
+import os, subprocess, sys
+diff = subprocess.run(["git","-C",os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")),"diff","kernel/src/syscall.rs"],
                       capture_output=True, text=True).stdout
 lines = diff.splitlines(keepends=True)
 # header = everything before the first @@

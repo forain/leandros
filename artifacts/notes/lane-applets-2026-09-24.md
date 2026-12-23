@@ -1,8 +1,8 @@
 # lane/applets: missing panel/dock buttons on x86_64/KVM Venus (2026-09-26)
 
 Branch `lane/applets` (from origin/integ-wave-0924 f0879c5), fix `a19267d`. Pushed.
-Desktop worktrees: `/run/media/forain/samsung970pro512/leandros-siblings/leandros-applets` (full build of d3b6494),
-`.../leandros-applets-k` (kernel-only variants). Scratch and all session data: `/run/media/forain/samsung970pro512/applets-tmp/`
+Desktop worktrees: `/mnt/disk/leandros-siblings/leandros-applets` (full build of d3b6494),
+`.../leandros-applets-k` (kernel-only variants). Scratch and all session data: `/mnt/disk/applets-tmp/`
 (scripts in `~/applets/` on the desktop: sess.sh, loop.sh, chk.py screenshot checker, ctrlt.py Ctrl-T dump grabber).
 
 ## Symptom and state

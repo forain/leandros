@@ -9,7 +9,7 @@ wifi_mgr.rs `note_failure` / `note_success`; knob `wifi.wrongkey_bss=N` (default
   BSSes within 10 min, never if it connected this boot or has a stored timestamp. NO_SECRET still blocks at once.
 - Host tests T1-T5 (brcmf-tests net_tests::wrongkey). With the legacy always-block policy 4 of 5 fail
   (T1 included); with the fix 5/5 pass. wifi_mgr itself is kernel-coupled, so the policy lives in the pure module.
-- Pi (good 902a07c4, trial a743f6b2): pi-deploy + trial->trial kexec x3, wifi0 DHCP 172.16.162.184 each time;
+- Pi (good 902a07c4, trial a743f6b2): pi-deploy + trial->trial kexec x3, wifi0 DHCP 192.0.2.184 each time;
   the weak-BSS failure did not recur (intermittent), so T1 is the proof. Left on good.
 - Builds: aarch64 --rpi5, aarch64, x86_64 INTEL=1: 0 errors.
 - Open: BSS 02:00:00:00:10:12 rejects with reason 2 on every boot; stamp timestamp_s on success.

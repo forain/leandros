@@ -2,7 +2,7 @@
 
 Task: genuinely shared file-backed mmap for tmpfs/memfd + real memfd seals.
 Acceptance: scmtest 4/4 both arches + new tests + baselines green. Brief binding:
-/Users/forain/.claude-forain/jobs/afde2e74/tmp/k1-vmo-brief.md
+~/.claude/jobs/afde2e74/tmp/k1-vmo-brief.md
 
 ## STATUS: discovery complete, starting edits
 
@@ -129,7 +129,7 @@ readlink — none VMO-eligible. entry.len mirrored → fstat/lseek/poll unchange
 - build-all.sh EXIT 0, both arches, only pre-existing warnings. /tmp/k1_build1.log
 - HARNESS GOTCHA: driver.py cmd breaks early on "> " — scmtest "-> " diagnostics
   trip it AND socket disconnect drops later output. USE persistent reader:
-  /Users/forain/.claude-forain/jobs/afde2e74/tmp/scmrun.py "<cmd>" <dur>
+  ~/.claude/jobs/afde2e74/tmp/scmrun.py "<cmd>" <dur>
 - aarch64 scmtest: fd_pass PASS, cmsg_flags PASS, shared_memfd_pixels PASS,
   seals PASS = 4/4. Child sees pattern A, parent sees child pattern B (true
   cross-proc VMO alias). Seals: ADD=0, GET=0x2, shrink -1/EPERM.

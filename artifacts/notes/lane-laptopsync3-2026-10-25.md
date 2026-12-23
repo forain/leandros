@@ -5,7 +5,7 @@
 ### Kernel
 - Built x86_64 release at main ab24cdfc (tag `ab24cdfc69-20261025T0456Z`), trialed with the default `--netwatch` (180),
   promoted: good = kernel id **b840210fc8c6** (sha256 bbd9c263…), default=good, armed=0. `uname -v` checked before measuring and before promoting.
-- Trial health: SSH up after 34 s on wifi0 (172.16.149.179, gw 172.16.0.2); 120 s heartbeat 120 beats, 0 gaps > 2 s (max 1.34 s), 0.0% ping loss;
+- Trial health: SSH up after 34 s on wifi0 (192.0.2.179, gw 192.0.2.2); 120 s heartbeat 120 beats, 0 gaps > 2 s (max 1.34 s), 0.0% ping loss;
   desktop login ~6 s; YouTube PLAYING after 14 s. (ytd-app was not checked on the trial: `scripts/deskplay/dp.sh` launches Firefox
   without `--marionette`; checked after the refresh via $SP/laptopsync/dpm.sh, see below.)
 
@@ -20,7 +20,7 @@
 - Not on the stick at all (newer tests; need a re-flash or a deploy-files): gpuqtest kexectest kparks listentag nettag2 pollnarrow proctest proctest-cold.bin shmtest strtest vfstag 
 
 ### Verification (after reboot into good b840210fc8c6 with the new userland)
-- `ping -c 2` gateway 172.16.0.2 and 1.1.1.1: 2/2 replies each, rc 0, stderr empty (no ld_so lines).
+- `ping -c 2` gateway 192.0.2.2 and 1.1.1.1: 2/2 replies each, rc 0, stderr empty (no ld_so lines).
 - `netctl scan wifi0` twice 3 s apart: scan generation 8 -> 9 (USER flag reaches the kernel).
 - 5-min heartbeat: 300 SSH beats, **3 gaps > 2 s (2.15, 2.02, 2.43 s, all within guest uptime 173-192 s)**, ping 297/299 (0.7% loss). SSH stayed responsive.
   iwlwifi scans take ~4.1-4.6 s each ("scan complete in 4xxx ms"); the 120 s background scan while associated is the likely cause

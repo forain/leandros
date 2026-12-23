@@ -1,8 +1,8 @@
 # lane/kvmvenus 2026-10-24 (L1.14 x86_64/KVM Venus run): PARTIAL — first real in-guest run of the hostvis/BLOBWIN guards is RED
 
 ## Box sync (no push)
-Recipe: scratchpad box/SYNC.md. Box worktrees on the real disk S=/run/media/forain/samsung970pro512/leandros-siblings
-(root fs 97% full): $S/leandros-wave (branch lane-kvmvenus, symlink /home/forain/Projects/leandros-wave) and
+Recipe: scratchpad box/SYNC.md. Box worktrees on the real disk S=/mnt/disk/leandros-siblings
+(root fs 97% full): $S/leandros-wave (branch lane-kvmvenus, symlink ~/Projects/leandros-wave) and
 $S/relibc-wave (wave-master = Mac relibc master 21c305aa); build with LEANDROS_RELIBC_DIR=$S/relibc-wave.
 
 ## FIXED: x86_64 build on a Linux host

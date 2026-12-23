@@ -14,7 +14,7 @@ installed as `/bin/privtest`). It runs in two modes:
   uid 1000 with no supplementary groups and runs the unprivileged cases against those targets. It
   also runs a mixed-pgrp kill(-pgrp) case and a kill(-1) case as uid 4242.
 
-Every expectation was checked first on the desktop host (Arch, kernel 7.2.7) as forain and under
+Every expectation was checked first on the desktop host (Arch, kernel 7.2.7) as a normal user and under
 sudo:
 - Host: user 94 PASS, 4 SKIP (need root mode); root 123 PASS, 1 SKIP (the host has no /dev/dri/card0).
 - Guest x86_64 after the fix: user 94 PASS (same set), root 124 PASS. `diff` of the sorted

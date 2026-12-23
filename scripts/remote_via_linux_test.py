@@ -4,9 +4,9 @@ remote = importlib.util.module_from_spec(spec); spec.loader.exec_module(remote)
 
 class ViaLinux(unittest.TestCase):
     def test_argv(self):
-        a = remote.via_linux_argv("forain@172.16.149.179")
+        a = remote.via_linux_argv("user@192.0.2.179")
         self.assertEqual(a[0], "ssh")
-        self.assertIn("forain@172.16.149.179", a)
+        self.assertIn("user@192.0.2.179", a)
         self.assertIn("bootctl set-oneshot leandros.conf", a[-1])
         self.assertIn("systemctl reboot", a[-1])
         self.assertIn("BatchMode=yes", a)

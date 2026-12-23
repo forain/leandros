@@ -1,6 +1,6 @@
 # aarch64 confirms the port-table fix, and reproduces the failure at the same byte
 
-2026-08-08, Mac (`/Users/forain/code/leandros`), **aarch64/HVF**, QEMU 11.x,
+2026-08-08, Mac (`~/code/leandros`), **aarch64/HVF**, QEMU 11.x,
 release builds, freshly generated f2fs images, `LEANDROS_QEMU_MEM` at its 2G
 default. The x86_64/KVM half is
 [m18-enomem-port-table-20260808](../m18-enomem-port-table-20260808/README.md),

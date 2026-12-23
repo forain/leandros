@@ -1,6 +1,6 @@
 # The x86_64 console was never dropping output. It was delivering 0.6 lines/s.
 
-2026-08-08, Linux box (`forain@172.16.158.150`), x86_64/KVM, QEMU 11.0.1.
+2026-08-08, Linux box (`user@192.0.2.150`), x86_64/KVM, QEMU 11.0.1.
 Everything below is one arch, one box; aarch64 is the Mac lane's to confirm.
 
 ## What was believed

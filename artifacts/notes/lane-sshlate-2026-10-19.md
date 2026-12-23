@@ -1,6 +1,6 @@
 # lane/sshlate — 2026-10-19
 
-Laptop (EliteBook 840 G5, Intel 8265 on 'Anvara 5G' ch 40, -79 dBm). Items L6.3 (late sshd / slow
+Laptop (EliteBook 840 G5, Intel 8265 on 'HomeAP 5G' ch 40, -79 dBm). Items L6.3 (late sshd / slow
 SSH) and L6.2 (sparse ping loss, SSH blackout during playback).
 
 ## L6.3 late sshd: not reproducible since 10-17; the old "5 min" boots were power-offs

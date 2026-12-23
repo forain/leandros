@@ -663,10 +663,10 @@ INFO[0m [2mlaunch_pad[0m[2m:[0m starting process ' WAYLAND_DISPLAY=wayland-
 [2m1970-01-01T00:00:07.831002Z[0m [33m WARN[0m [1mcosmic-idle[0m[2m:[0m [2mcosmic_session[0m[2m:[0m [1970-01-01T00:00:07Z INFO  tracing::span] read_socket;
 [2m1970-01-01T00:00:07.831095Z[0m [33m WARN[0m [1mcosmic-idle[0m[2m:[0m [2mcosmic_session[0m[2m:[0m [1970-01-01T00:00:07Z INFO  tracing::span] read_socket;
 [2m1970-01-01T00:00:07.860187Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m   \x1b[32m INFO\x1b[0m  \x1b[32mCurrent Locale: []\x1b[0m
-[2m1970-01-01T00:00:07.860211Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/requester.rs:299 \x1b[2;3mon\x1b[0m main
+[2m1970-01-01T00:00:07.860211Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/requester.rs:299 \x1b[2;3mon\x1b[0m main
 [2m1970-01-01T00:00:07.860225Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:00:07.860239Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m   \x1b[32m INFO\x1b[0m  \x1b[32mSelecting translations for domain "cosmic_files"\x1b[0m
-[2m1970-01-01T00:00:07.860252Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/lib.rs:602 \x1b[2;3mon\x1b[0m main
+[2m1970-01-01T00:00:07.860252Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/lib.rs:602 \x1b[2;3mon\x1b[0m main
 [2m1970-01-01T00:00:07.860265Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:00:07.860279Z[0m [33m WARN[0m [1mcosmic-idle[0m[2m:[0m [2mcosmic_session[0m[2m:[0m [1970-01-01T00:00:07Z INFO  tracing::span] read_socket;
 [2m1970-01-01T00:00:07.860292Z[0m [33m WARN[0m [1mcosmic-idle[0m[2m:[0m [2mcosmic_session[0m[2m:[0m [1970-01-01T00:00:07Z INFO  tracing::span] read_socket;
@@ -682,10 +682,10 @@ INFO[0m [2mlaunch_pad[0m[2m:[0m starting process ' WAYLAND_DISPLAY=wayland-
 [2m1970-01-01T00:00:08.120641Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:00:08.121042Z[0m [32m INFO[0m [1mcosmic-notifications[0m[2m:[0m [2mcosmic_session::notifications[0m[2m:[0m \x1b[2m1970-01-01T00:00:08.120947Z\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mcosmic_notifications::subscriptions::notifications\x1b[0m\x1b[2m:\x1b[0m Failed to setup panel dbus server deadline has elapsed
 [2m1970-01-01T00:00:08.121373Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m   \x1b[33m WARN\x1b[0m  \x1b[33mfailed to get system locale, falling back to en-US\x1b[0m
-[2m1970-01-01T00:00:08.121387Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cosmic-text-0.19.0/src/font/system.rs:423 \x1b[2;3mon\x1b[0m main
+[2m1970-01-01T00:00:08.121387Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cosmic-text-0.19.0/src/font/system.rs:423 \x1b[2;3mon\x1b[0m main
 [2m1970-01-01T00:00:08.121400Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:00:08.122554Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m   \x1b[33m WARN\x1b[0m  \x1b[33mFallback to loading from known font dir paths.\x1b[0m
-[2m1970-01-01T00:00:08.122574Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/fontdb-0.23.0/src/lib.rs:466 \x1b[2;3mon\x1b[0m main
+[2m1970-01-01T00:00:08.122574Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/fontdb-0.23.0/src/lib.rs:466 \x1b[2;3mon\x1b[0m main
 [2m1970-01-01T00:00:08.122592Z[0m [33m WARN[0m [1mcosmic-files-applet[0m[2m:[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:00:08.159999Z[0m [33m WARN[0m [1mcosmic-idle[0m[2m:[0m [2mcosmic_session[0m[2m:[0m [1970-01-01T00:00:08Z INFO  tracing::span] read_socket;
 [2m1970-01-01T00:00:08.190142Z[0m [33m WARN[0m [1mcosmic-idle[0m[2m:[0m [2mcosmic_session[0m[2m:[0m [1970-01-01T00:00:08Z INFO  tracing::span] read_socket;

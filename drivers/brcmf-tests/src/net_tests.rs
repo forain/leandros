@@ -868,7 +868,7 @@ fn akm6_host_handshake_echoes_the_firmware_assoc_ie_and_installs_igtk() {
 fn profile_and_inline_secret_give_the_same_pmk() {
     use netctl_abi::profiles::{self as pf, Profile};
     use netctl_abi::types::NcConnect;
-    let ssid = b"Anvara";
+    let ssid = b"HomeAP";
     for pass in [&b"correct horse battery"[..], b"12345678", b"pa$$ word with spaces ",
                  b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"] {
         // Profile path: build, store in a slot image, load it back.

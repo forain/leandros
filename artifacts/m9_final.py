@@ -24,7 +24,7 @@ import time
 
 ART = os.path.expanduser("~/code/leandros-artifacts")
 RESULTS = os.path.expanduser(
-    "/private/tmp/claude-501/-Users-forain-code-leandros/"
+    "/tmp/leandros-notes/"
     "07b19cad-edf7-479d-84b0-21f06bc8ec0a/scratchpad/m9-final-results.txt")
 
 BASELINE = {

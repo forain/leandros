@@ -1,8 +1,8 @@
 # M3 — Vulkan rendering milestone: design
 
-Source analysis only. Nothing was built, run, or modified. Repo `/Users/forain/code/leandros`
+Source analysis only. Nothing was built, run, or modified. Repo `~/code/leandros`
 at `aa2329c` (branch `aarch64-kernel-softfloat`); Mesa 25.3.6 source read at
-`/Users/forain/code/leandros-artifacts/llvmpipe-lane/src/mesa`.
+`~/code/leandros-artifacts/llvmpipe-lane/src/mesa`.
 
 Every claim below is tagged **[M]** = measured (read in source / binary / archived log) or
 **[I]** = inferred (reasoned from the measured facts; needs a run to confirm).
@@ -23,7 +23,7 @@ ICD, escalating PASS/FAIL subtests) that:
    a whole-image checksum;
 3. then blits those exact bytes into a DRM dumb buffer and `SETCRTC`s it — the
    `CREATE_DUMB → MAP_DUMB → mmap → ADDFB2 → SETCRTC` sequence `userland/drmsmoke` already
-   proves works **[M]** (`/Users/forain/code/leandros/userland/drmsmoke/src/main.rs:362-425`).
+   proves works **[M]** (`~/code/leandros/userland/drmsmoke/src/main.rs:362-425`).
 
 That is *rendered Vulkan output visible on the LeandrOS screen* with **zero WSI, zero
 Khronos loader, and (probably) zero new kernel code**.
@@ -52,7 +52,7 @@ single kernel gap:** `vkGetMemoryFdKHR` exports swapchain memory via
 ### Why the readback test is worth far more than it sounds
 
 `vktest` today stops at `vkCreateDevice` **[M]**
-(`/Users/forain/code/leandros-artifacts/venus-lane/vktest.c:1-21` documents its six steps;
+(`~/code/leandros-artifacts/venus-lane/vktest.c:1-21` documents its six steps;
 the archived pass in `.../notes/m2c-venus-linux-2026-08-06/venuswave_x86_64_serial.log` ends
 at `vkDestroyDevice`). That means **not one byte of GPU work has ever been submitted from
 LeandrOS.** Everything proven so far is *device discovery*: capset negotiation, context init,
@@ -108,7 +108,7 @@ Escalating subtests, each PASS/FAIL logged independently — the `vktest` house 
 ```
 
 Build it the way `vktest` is built **[M]**
-(`/Users/forain/code/leandros-artifacts/venus-lane/build-vktest-alpine.sh`): Alpine 3.21
+(`~/code/leandros-artifacts/venus-lane/build-vktest-alpine.sh`): Alpine 3.21
 container, native `cc`, `-fno-stack-protector -U_FORTIFY_SOURCE`, link the local
 `ssp_guard.o` (LeandrOS musl `libc.so` has no `__stack_chk_guard`), `-ldl`, then
 `patchelf --replace-needed libc.musl-$ARCH.so.1 libc.so`. Add `glslang` to the `apk add`
@@ -123,7 +123,7 @@ per-device call through it. A small `X(name)` macro table keeps this to ~40 line
 ~40 repetitive blocks.
 
 Staging is 2 lines next to the existing `vktest` entry **[M]**
-(`/Users/forain/code/leandros/scripts/mkfs-f2fs-populated.py:610-612`) — no new DT_NEEDED
+(`~/code/leandros/scripts/mkfs-f2fs-populated.py:610-612`) — no new DT_NEEDED
 closure, because `vkrender` links exactly what `vktest` links.
 
 ---
@@ -556,7 +556,7 @@ turns out to be empty, add `-vnc :0` rather than abandoning the milestone.
   (it is a cross-arch container build, not a host-EGL thing); the `run-qemu.sh` edit;
   `mkfs-f2fs-populated.py` staging; kernel compilation for step 6. Also: a non-Venus
   `run-qemu.sh` regression run to prove the flag changed nothing by default.
-- **Only on the Linux box (`forain@172.16.158.150`, EndeavourOS, virglrenderer 1.3.0,
+- **Only on the Linux box (`user@192.0.2.150`, EndeavourOS, virglrenderer 1.3.0,
   QEMU 11.0.1 **[M]**):** every single thing that touches Venus. macOS has no EGL, so
   `virtio-gpu-gl-pci,venus=on` cannot initialise there — this is a host-platform fact, not a
   code defect **[M]** (TODO.md:159-161).

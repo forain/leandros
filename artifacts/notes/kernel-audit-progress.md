@@ -1,6 +1,6 @@
 # Kernel Readiness Audit — Progress Checkpoint
 
-Host-only read-only lane. Repo /Users/forain/code/leandros is READ-ONLY.
+Host-only read-only lane. Repo ~/code/leandros is READ-ONLY.
 Deliverable: ~/code/leandros-artifacts/notes/kernel-readiness-audit.md
 
 ## Step log

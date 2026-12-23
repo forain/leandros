@@ -3,7 +3,7 @@
 ## Verdict
 
 This is not a property of the AP. **The first join after firmware init fails, whichever AP it goes to.** The first
-join always goes to 84:78 only because that AP has the strongest signal.
+join always goes to 02:00 only because that AP has the strongest signal.
 
 Most likely cause: on that first join, the firmware's association-request RSN IE differs from the RSN IE we
 echo in message 2. We cannot see the firmware's IE because our `assoc_info` read fails on every join, including
@@ -13,21 +13,21 @@ successful ones (`rsn_assoc_fw: unavailable`). As a result, `msg2ie=auto` falls 
 
 | attempt # in boot | BSS | outcome |
 |---|---|---|
-| 1 | 84:78 | **76x Handshake reason 2 after msg2**, 1x assoc status 1 |
-| 2-4 | 84:78 | **31 ok**, 1 assoc reject |
-| 2 | 74:83 | 44 ok, 21 assoc status 1 (after the 84:78 deauth) |
+| 1 | 02:00 | **76x Handshake reason 2 after msg2**, 1x assoc status 1 |
+| 2-4 | 02:00 | **31 ok**, 1 assoc reject |
+| 2 | 74:83 | 44 ok, 21 assoc status 1 (after the 02:00 deauth) |
 
-- 84:78 never shows "failure 2 in a row". In every boot, the next join to 84:78 succeeds, often within seconds.
+- 02:00 never shows "failure 2 in a row". In every boot, the next join to 02:00 succeeds, often within seconds.
   For example, at log line 4583 a manual connect succeeded in 129 ms, right after the autoconnect at line 4573
   had failed.
 - The AP verified the MIC. It deauthed straight after msg2 and did not retransmit msg1. On every failure the
-  driver logged: `eapol rx 1 tx 1, message 1 after message 2: 0`. Compare LEANDRO2026 on 10-27: there msg1 came
+  driver logged: `eapol rx 1 tx 1, message 1 after message 2: 0`. Compare HomeMix2026 on 10-27: there msg1 came
   3x, then reason 15 (a MIC failure).
 - In hostapd's PTKCALCNEGOTIATING state, MIC OK followed by a mismatch between the assoc-request IE and the
   msg2 IE leads to `wpa_sta_disconnect`. Older hostapd versions (2.6 and earlier, still common in vendor APs) send
   that disconnect with **WLAN_REASON_PREV_AUTH_NOT_VALID = 2**. Newer versions send 17. A newer AP would
   therefore show reason 17 for the same bug.
-- The AP's RSN IE (`rsn_ap`, 84:78 / Anvara):
+- The AP's RSN IE (`rsn_ap`, 02:00 / HomeAP):
   `30140100000fac040100000fac040100000fac020c00`
   - group CCMP, pairwise CCMP, **AKM 2 (PSK) only**.
   - caps 0x000c: 16 PTKSA replay counters; **MFPC=0, MFPR=0**; no PMKIDs; no group-management cipher.
@@ -37,7 +37,7 @@ successful ones (`rsn_assoc_fw: unavailable`). As a result, `msg2ie=auto` falls 
   - PMF / 802.11w: the AP has MFPC=0.
   - SAE or WPA3-transition: AKM 2 only.
   - FT-PSK (AKM 4): not offered.
-  - Wrong key-descriptor version or a missing MIC: the MIC is accepted, and 84:78 works on joins 2-4.
+  - Wrong key-descriptor version or a missing MIC: the MIC is accepted, and 02:00 works on joins 2-4.
   - Band or DFS: channel 1, 2.4 GHz.
   - `sup_wpa`: it is refused (-23, no `idsup`) on every join, the successful ones included.
 - Why only the first join: `configure_security` sets `wpaie` **before** `wpa_auth` and `wsec`.
@@ -128,19 +128,19 @@ serial-only, and the log contains no sysbus or NM line at all.
 0. Baseline, current good kernel: after kexec, run `cat /proc/net/nic | grep rsn_`. Expect
    `rsn_assoc_fw: unavailable` and the first autoconnect to fail with reason 2.
 1. H1/H2 split, no code needed. Right after boot, and before autoconnect, run
-   `netctl connect Anvara --bssid 02:00:00:00:10:13` as the first join.
+   `netctl connect HomeAP --bssid 02:00:00:00:10:13` as the first join.
    - Failure (reason 2 or 17, after msg2) means H1 is confirmed.
-   - Success, followed by a later 84:78 success, means H2 (the AP side).
+   - Success, followed by a later 02:00 success, means H2 (the AP side).
 2. Trial kernel with 1a only (`wpaie=1` knob, so not late). On the first join, expect
    `rsn_assoc_fw: 30..` instead of "unavailable", and the log line
    `join: firmware association RSN IE differs from ours (fw ... ours ...)`. That line is the proof of H1. The
-   first join to 84:78 should be ok.
+   first join to 02:00 should be ok.
 3. Default trial (1a + 1b): first join ok on 3 of 3 kexec boots and 1 cold power cycle, with `rsn_assoc_fw` equal
    to `rsn_assoc_ours`. Then run `grep -c 'reason 2'` on the serial log: it must be 0.
 4. Stamp:
-   - Run `netctl watch --stamp` (from init), then `netctl profiles`: Anvara shows a nonzero timestamp after the
+   - Run `netctl watch --stamp` (from init), then `netctl profiles`: HomeAP shows a nonzero timestamp after the
      first connect.
    - After a kexec, the autoconnect line reads `stored timestamp N`, not `not connected before`.
 5. Penalty: block the fix with the `wpaie=1 msg2ie=ours` knobs to reproduce the reject. The next autoconnect
-   should go to 74:83 with `demoted`, not back to 84:78 after 15 s.
+   should go to 74:83 with `demoted`, not back to 02:00 after 15 s.
 6. Regression: brcmf-tests all green, then box aarch64 regress including wifisimtest.

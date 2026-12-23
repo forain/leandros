@@ -180,10 +180,10 @@ M12C: ==== BEGIN cosmic.log ====
 [2m1970-01-01T00:00:08.155627Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m src/lib.rs:50 \x1b[2;3mon\x1b[0m main
 [2m1970-01-01T00:00:08.155640Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:00:08.181030Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m   \x1b[33m WARN\x1b[0m  \x1b[33mfailed to get system locale, falling back to en-US\x1b[0m
-[2m1970-01-01T00:00:08.181047Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cosmic-text-0.19.0/src/font/system.rs:423 \x1b[2;3mon\x1b[0m main
+[2m1970-01-01T00:00:08.181047Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cosmic-text-0.19.0/src/font/system.rs:423 \x1b[2;3mon\x1b[0m main
 [2m1970-01-01T00:00:08.181060Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:00:08.181926Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m   \x1b[33m WARN\x1b[0m  \x1b[33mFallback to loading from known font dir paths.\x1b[0m
-[2m1970-01-01T00:00:08.181939Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/fontdb-0.23.0/src/lib.rs:466 \x1b[2;3mon\x1b[0m main
+[2m1970-01-01T00:00:08.181939Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/fontdb-0.23.0/src/lib.rs:466 \x1b[2;3mon\x1b[0m main
 [2m1970-01-01T00:00:08.181951Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:00:08.298646Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m xkbcommon: ERROR: couldn't find a Compose file for locale "C" (mapped to "C")
 [2m1970-01-01T00:00:08.852667Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m xkbcommon: ERROR: couldn't find a Compose file for locale "C" (mapped to "C")
@@ -214,7 +214,7 @@ M12C: ==== BEGIN cosmic.log ====
 [2m1970-01-01T00:00:11.242389Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m src/tab.rs:1611 \x1b[2;3mon\x1b[0m tokio-rt-worker
 [2m1970-01-01T00:00:11.242401Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m 
 [2m1970-01-01T00:00:11.242738Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m   \x1b[31mERROR\x1b[0m  \x1b[31mOverlap notify subscription cannot be created for surface. No matching layer surface found.\x1b[0m
-[2m1970-01-01T00:00:11.242751Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m /Users/forain/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/iced/winit/src/platform_specific/wayland/event_loop/state.rs:1678 \x1b[2;3mon\x1b[0m 
+[2m1970-01-01T00:00:11.242751Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m     \x1b[2;3mat\x1b[0m ~/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/iced/winit/src/platform_specific/wayland/event_loop/state.rs:1678 \x1b[2;3mon\x1b[0m 
 [2m1970-01-01T00:00:11.242769Z[0m [33m WARN[0m [2mcosmic_session[0m[2m:[0m 
 M12C: ==== END cosmic.log ====
 M12C: DONE

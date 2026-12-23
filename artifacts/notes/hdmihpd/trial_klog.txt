@@ -1,4 +1,4 @@
-[BLK] kernel cmdline: root=PARTUUID=bb861c43-3567-4326-b1a3-62946111b050 iwlwifi.start=1 i915.uapi=1 i915.exec=1 i915.kms=1 iwlwifi.mgr=1 klog.flush=2 wifi.ssid=Anvara net.metric.wifi0=50 iwlwifi.csumcheck=1 blk.rw=PARTUUID=bb861c43-3567-43
+[BLK] kernel cmdline: root=PARTUUID=bb861c43-3567-4326-b1a3-62946111b050 iwlwifi.start=1 i915.uapi=1 i915.exec=1 i915.kms=1 iwlwifi.mgr=1 klog.flush=2 wifi.ssid=HomeAP net.metric.wifi0=50 iwlwifi.csumcheck=1 blk.rw=PARTUUID=bb861c43-3567-43
 [i915] DDI A: BUF_CTL=0x80000003 DP_TP_CTL=0x80040300 DP_TP_STATUS=0x00000000
 [i915] DDI A: buffer ENABLED (idle=0, width x2), DP_TP_CTL=0x80040300
 [i915] DDI B: BUF_CTL=0x00000000 DP_TP_CTL=0x00000000 DP_TP_STATUS=0x00000000

@@ -7,7 +7,7 @@ own `.cargo/config.toml` per crate (`gen-cargo-config.sh`) wiring `zig ld.lld` a
 sysroots exactly per the recipe that linked anvil/cosmic-comp (`-C relocation-model=pic -C
 target-feature=-crt-static -C link-self-contained=no` + explicit `--dynamic-linker
 /lib/ld-musl-<arch>.so.1 -pie` link-args ⇒ ET_DYN + PT_INTERP). Sources: unmodified checkouts
-from `/Users/forain/code/cosmic-epoch/<crate>` (already-initialized git submodules, epoch-1.3.0),
+from `~/code/cosmic-epoch/<crate>` (already-initialized git submodules, epoch-1.3.0),
 rsynced (excluding `.git`) into `m6-session-bins/src/<crate>` — **no source patches applied to
 any crate**; only Cargo feature flags used. All 16 produced binaries (8 crates × 2 arches, minus
 1 blocked) verified with `llvm-readelf` (ET_DYN, correct `PT_INTERP`, correct `e_machine`) and

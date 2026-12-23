@@ -28,7 +28,7 @@ Laptop evidence (trials on main 0fe465cd+):
   harmless (falls back) but should be removed when good is redeployed.
 
 ## USER test steps (laptop, PS/2 stays the default)
-1. `LEANDROS_REMOTE=172.16.149.179 python3 scripts/remote.py deploy-kernel --reboot --append 'touchpad=i2c touchpad.verify=0'`
+1. `LEANDROS_REMOTE=192.0.2.179 python3 scripts/remote.py deploy-kernel --reboot --append 'touchpad=i2c touchpad.verify=0'`
 2. Log in. Check `ls /dev/input` shows an extra node and the console log has `touchpad: i2c active (CPD0)`.
 3. Move one finger (pointer should move), two-finger scroll, tap-to-click, physical click. The trackstick should still move.
 4. If the pointer is dead or erratic: plug in a USB mouse / use the keyboard and reboot; the trial falls back to `good`

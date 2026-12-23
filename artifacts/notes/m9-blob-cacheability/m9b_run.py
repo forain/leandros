@@ -5,7 +5,7 @@ One process owns the whole run: no watcher, no poller, no second script.
 """
 import argparse, os, pty, re, select, signal, subprocess, sys, time
 
-ROOT = "/home/forain/Projects/leandros"
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.."))
 
 
 class Run:

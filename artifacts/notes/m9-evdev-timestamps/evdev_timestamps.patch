@@ -1,4 +1,4 @@
-From: Leandro Forain <forain@gmail.com>
+From: LeandrOS <leandros@example.org>
 Subject: [PATCH] evdev: stamp input events from the monotonic clock, not the raw tick
 
 Every event drained in one 100 Hz tick carried an identical timeval, and

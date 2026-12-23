@@ -1,6 +1,6 @@
 # The input path never starved under load. The console did, and it took the tick with it.
 
-2026-08-08, Linux box (`forain@172.16.158.150`), x86_64/KVM, QEMU 11.0.1.
+2026-08-08, Linux box (`user@192.0.2.150`), x86_64/KVM, QEMU 11.0.1.
 
 ## What was believed
 

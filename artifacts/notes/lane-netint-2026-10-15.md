@@ -63,7 +63,7 @@ backend, never the mock). Group `netdev:x:108:leandro`. Boot log
 `[netctl] profiles gen 1: 0 loaded (source 0, status 1)` (gen ≥ 1 even with
 nothing to load).
 
-Screenshots: `/Users/forain/code/leandros-artifacts/netint-2026-10-15/`
+Screenshots: `~/code/leandros-artifacts/netint-2026-10-15/`
 - `aarch64/`: 01-applet (wired row), 02-aplist (real sim list), 03-password,
   04-wrongkey ("Unable to connect to network"), 05-retry, 06-settings-network
   (cosmic-settings Network page on the real shim), 07-connected (SimHome ·

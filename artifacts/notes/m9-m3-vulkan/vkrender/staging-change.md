@@ -8,7 +8,7 @@
 `dlopen`s the ICD by absolute path), so there is **no new DT_NEEDED closure**
 and nothing else on the image has to change. The design's "2 lines" is exact.
 
-File: `/Users/forain/code/leandros/scripts/mkfs-f2fs-populated.py`
+File: `~/code/leandros/scripts/mkfs-f2fs-populated.py`
 Location: immediately after the existing `vktest` block at lines **610-612**,
 inside the `# ── M2 Venus ship set ──` section, which already has
 `venus_root` in scope.

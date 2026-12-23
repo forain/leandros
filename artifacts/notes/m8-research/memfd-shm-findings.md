@@ -51,7 +51,7 @@ Corollaries:
 
 ## SETTLED FACT 2 — the applet's Wayland protocol usage is CORRECT (orchestrator, 2026-08-02)
 
-Source: /Users/forain/code/leandros-artifacts/m7w-applet/src/main.rs
+Source: ~/code/leandros-artifacts/m7w-applet/src/main.rs
 
 Per frame `draw()` (main.rs:176-205) does, in order:
 - rewrite every pixel: `*self.pixels.add(i) = BG` for all WIDTH*HEIGHT, then

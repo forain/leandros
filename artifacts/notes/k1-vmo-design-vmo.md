@@ -1,6 +1,6 @@
 # K1 — Shared file-backed mmap via a real VMO / page-cache layer
 
-Design for LeandrOS (`/Users/forain/code/leandros`). Read-only survey; no code changed.
+Design for LeandrOS (`~/code/leandros`). Read-only survey; no code changed.
 
 ## 0. The one fact that reshapes the whole design
 

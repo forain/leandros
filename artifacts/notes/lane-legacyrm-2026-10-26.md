@@ -26,8 +26,8 @@ User decision 2026-10-26: lx (`LeandrOS lxnode2`) is the only f2fs format; the l
 - `durable::cp_is_legacy` is the pre-f2fscrc CHECKPOINT CRC format, not the node format: decide separately (keep for now).
 
 ## For the orchestrator / user: main checkout
-- `/Users/forain/code/leandros/f2fs-data0-*.img` are rewritten as lx by the next `build-all.sh`.
+- `~/code/leandros/f2fs-data0-*.img` are rewritten as lx by the next `build-all.sh`.
 - `f2fs-data1-{aarch64,x86_64}.img` (legacy) get moved to `f2fs-data1-<arch>.img.legacy` and recreated as lx on the next
   build or run-qemu (`mkfs-f2fs-home.py ensure`); delete the `.legacy` files afterwards. The `f2fs-data1-*.run-*.img` clones
-  are legacy and will not mount any more: delete them (`rm /Users/forain/code/leandros/f2fs-data1-*.run-*.img`).
+  are legacy and will not mount any more: delete them (`rm ~/code/leandros/f2fs-data1-*.run-*.img`).
 - KVM box: no persistent images; `/tmp/f2fsinterop-1185/f.img` there is legacy scratch, delete.

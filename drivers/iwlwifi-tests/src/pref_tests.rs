@@ -15,7 +15,7 @@ fn ranking() {
 
 fn five_ghz_preferred_at_boot() {
     // At boot nothing was connected: the usable 5 GHz BSS beats the legacy
-    // 2.4 GHz one with a stronger signal (the laptop's Anvara / Anvara 5G).
+    // 2.4 GHz one with a stronger signal (the laptop's HomeAP / HomeAP 5G).
     let legacy24 = auto_key(0, 0, true, 0, true, 6, -73, None);
     let five = auto_key(0, 0, true, 0, false, 40, -76, None);
     assert!(five > legacy24);
@@ -26,7 +26,7 @@ fn five_ghz_preferred_at_boot() {
 }
 
 fn relative_to_the_strongest_24() {
-    // The laptop: 'Anvara 5G' -78 dBm (SNR 14) vs 'Anvara' -73 dBm (SNR 16): 5 GHz.
+    // The laptop: 'HomeAP 5G' -78 dBm (SNR 14) vs 'HomeAP' -73 dBm (SNR 16): 5 GHz.
     assert!(five_usable(40, -78, Some(-73)));
     assert!(auto_key(0, 0, true, 0, false, 40, -78, Some(-73)) > auto_key(0, 0, true, 0, true, 6, -73, Some(-73)));
     // A 2.4 GHz BSS 7 dB of SNR ahead wins (wpa_supplicant's SNR rule): -80 vs -64.

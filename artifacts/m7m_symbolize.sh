@@ -6,7 +6,7 @@
 set -eu
 LOG="${1:?serial log path}"
 A2L=/opt/homebrew/opt/llvm/bin/llvm-addr2line
-BIN=/Users/forain/code/leandros-artifacts/m3-gl-stack/out/cosmic-comp-aarch64
+BIN=$HOME/code/leandros-artifacts/m3-gl-stack/out/cosmic-comp-aarch64
 BASE=$((0x200000))
 echo "== ELR / fp header =="
 grep -E "\[EXC\] EL0 Fault|\[BT\] base=" "$LOG" || true

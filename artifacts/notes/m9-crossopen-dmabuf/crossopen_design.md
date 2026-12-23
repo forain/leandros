@@ -91,7 +91,7 @@ cosmic-comp declines to on a software EGL device. See §6 — that finding, not 
 gap, is what decides this item.
 
 Two corrections to the pipeline as item 8 states it, both found by reading Mesa 25.3.6
-(`/Users/forain/code/leandros-artifacts/llvmpipe-lane/src/mesa`):
+(`~/code/leandros-artifacts/llvmpipe-lane/src/mesa`):
 
 * **kms_swrast never issues `GEM_CLOSE` on an imported handle — it issues
   `DRM_IOCTL_MODE_DESTROY_DUMB`** (`src/gallium/winsys/sw/kms-dri/kms_dri_sw_winsys.c:288-296`,

@@ -107,7 +107,7 @@ Tally of runs on the Mac, aarch64 HVF:
 
 ## Housekeeping and open items
 
-- **Laptop worktree:** `172.16.149.179:~/Projects/leandros-wwoverview` was created on 09-28 and could not be removed, because the laptop is unreachable. Remove it, and its local branch `lane/wwoverview`, when the laptop is back.
+- **Laptop worktree:** `192.0.2.179:~/Projects/leandros-wwoverview` was created on 09-28 and could not be removed, because the laptop is unreachable. Remove it, and its local branch `lane/wwoverview`, when the laptop is back.
 - **Desktop disk:** the desktop `samsung970pro512` disk is 100% full. I could not build on the desktop at all: relibc failed with ENOSPC. That is why the x86 image was built on the Mac.
 - **Unpatched cosmic-comp tree:** `m6-session-bins/src/cosmic-comp/target/*/release/cosmic-comp` currently holds the unpatched builds from the comparison runs. The patch is applied in the source tree. `ports/cosmic-comp/build.sh` rebuilds and re-stages correctly.
 - **Shared file touched:** `servers/net/src/lib.rs` (AF_UNIX rings).

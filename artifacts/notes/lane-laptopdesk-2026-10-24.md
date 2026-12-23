@@ -5,7 +5,7 @@
   `$GREETD_SOCK` or the newest `/run/user/990/greetd-*.sock`: cancel_session, create_session,
   post_auth_message_response, start_session with cosmic.desktop's `Exec=` (`/bin/sh /bin/start-cosmic-leandros`)
   and the XDG_SESSION_TYPE/CURRENT_DESKTOP/SESSION_DESKTOP env. Built by build-all.sh, staged into the rootfs.
-- Mac side, one command: `LEANDROS_REMOTE=172.16.149.179 scripts/desktop-login.sh <creds-file>`
+- Mac side, one command: `LEANDROS_REMOTE=192.0.2.179 scripts/desktop-login.sh <creds-file>`
   (file has `user=` / `pass=` lines). Pushes the binary if it differs, pipes the password over SSH stdin
   (never on a command line or in a log), then polls /proc until cosmic-comp and cosmic-panel run as the
   user's uid. Exits 0 at once if the session is already up. Hold the laptop lock around it.

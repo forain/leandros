@@ -3,10 +3,10 @@
 # Usage: build-rust.sh <manifest-dir> <arch> [extra cargo args...]
 # manifest-dir must already contain .cargo/config.toml (see gen-cargo-config.sh).
 set -e
-D=/Users/forain/code/leandros-artifacts/m6-session-bins
+D=$HOME/code/leandros-artifacts/m6-session-bins
 mani="$1"; shift; arch="$1"; shift
 [ -n "$mani" ] && [ -n "$arch" ] || { echo "usage: build-rust.sh <manifest-dir> <arch> [args]"; exit 2; }
-S=/Users/forain/code/leandros-artifacts/m3-gl-stack/sysroot-$arch
+S=$HOME/code/leandros-artifacts/m3-gl-stack/sysroot-$arch
 triple=$arch-unknown-linux-musl
 export PATH="/opt/homebrew/opt/bison/bin:$PATH"
 # pkg-config -> merged sysroot (m3 base+GL ∪ read via same sysroot dirs)

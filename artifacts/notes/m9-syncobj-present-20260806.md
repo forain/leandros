@@ -1,6 +1,6 @@
 # M9 — SIMULATE_SYNCOBJ subtest re-spec + `--present` (2026-08-06)
 
-Lane M. Box `forain@172.16.158.150`, `/home/forain/Projects/leandros`, branch
+Lane M. Box `user@192.0.2.150`, `~/Projects/leandros`, branch
 `main` at `eccc4e9` (= `0df1810` blob cacheability + `e083202` PRIME export +
 `eccc4e9` vkswap staging). Both stashes untouched. Nothing pushed to `origin`.
 

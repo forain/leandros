@@ -1,7 +1,7 @@
 # HP EliteBook 840 G5 — device inventory and driver gap table (2026-10-27)
 
 Source: the real laptop booted on LeandrOS trials `lapinv` / `lapinv2` (lane lapinv, built on main b28bb581),
-boot logs `artifacts/remote-logs/20261027-223715-172.16.149.179/` and `.../20261027-224342-.../klog-current.txt`
+boot logs `artifacts/remote-logs/20261027-223715-192.0.2.179/` and `.../20261027-224342-.../klog-current.txt`
 (`grep LAPINV`). The kernel now logs this inventory at every x86_64 boot (`drivers/src/lapinv.rs`, knob `lapinv=0` off):
 ACPI table list, every `_HID`/`_CID` in the DSDT + 30 SSDTs (byte-level AML walk; `_STA` is NOT evaluated, so
 "declared" ≠ "fitted"), every PCI function with BARs and subsystem id, TPM / Thunderbolt / SMBus probes.

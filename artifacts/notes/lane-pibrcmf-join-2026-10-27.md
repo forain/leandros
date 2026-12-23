@@ -4,7 +4,7 @@ Status: FIXED in code (host-tested); the real cause of -23 is narrowed to one co
 by name. The next Pi boot confirms which one.
 
 ## Bug 1: card prep derived the SSID from the .psk file name (FIXED)
-`leandro2026.psk` -> `ssid=leandro2026`, but the AP is `LEANDRO2026` (SSIDs are case-sensitive).
+`homemix2026.psk` -> `ssid=homemix2026`, but the AP is `HomeMix2026` (SSIDs are case-sensitive).
 `scripts/prepare-rpi5-sdcard.sh` now takes `--wifi-ssid NAME` (or `$RPI5_WIFI_SSID`) or an `ssid=` line in
 the file (with `psk=`); without either it stops. The file name is never used. The PSK is never printed.
 Checked the three cases (option + bare passphrase file, ssid=/psk= file with CRLF, neither -> error).
@@ -48,4 +48,4 @@ What changed (drivers/src/brcmf/cfg.rs, netdev.rs):
 ## Next Pi boot (`cat /proc/net/nic`, `dmesg brcmf`)
 `caps: ... ` (shows whether `idsup` is listed); after `join`: `join: iovar sup_wpa=1 refused: Status(-23)`,
 `no firmware supplicant ...; running the 4-way handshake on the host`, `host supplicant: 4-way handshake
-complete`, `ctl join 'LEANDRO2026': OK`; counters `eapol_rx 2 eapol_tx 2 handshake host`.
+complete`, `ctl join 'HomeMix2026': OK`; counters `eapol_rx 2 eapol_tx 2 handshake host`.

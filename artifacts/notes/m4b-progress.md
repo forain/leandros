@@ -94,7 +94,7 @@ Owner: deep-reasoner M4-completion wave. Exclusive git/QEMU/images. Resume from 
   DRM_CLOEXEC|DRM_RDWR) and return that fd. + added #include <fcntl.h> (O_CLOEXEC/O_RDWR).
 - TEMP instrumentation (remove before final commit): fprintf in bo_create (prints branch DUMB/
   DRIIMAGE + usage + has_export + count) and in bo_get_fd (image NULL, PRIME ok/fail).
-- Source edited in VOLATILE ~/.claude-forain/jobs/afde2e74/tmp/mesa-wave2/src/mesa (orig kept as
+- Source edited in VOLATILE ~/.claude/jobs/afde2e74/tmp/mesa-wave2/src/mesa (orig kept as
   gbm_dri.c.orig). Patch saved durably under ports/mesa/.
 
 ## BUILD — incremental works and is FAST (~30s)

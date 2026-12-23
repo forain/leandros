@@ -1,7 +1,7 @@
 # Gap 2 — kernel instrumentation plan (repaint-in-place memfd shows stale pixels)
 
 STATUS: ready to apply. Written 2026-08-02 from a read-only analysis pass; **no
-file in `/Users/forain/code/leandros` was modified** while producing it.
+file in `~/code/leandros` was modified** while producing it.
 
 Prerequisite reading: `memfd-shm-findings.md` (same directory). FACTS 1–4 there
 are settled and are *not* re-tested by this plan. This plan measures only what is
@@ -592,7 +592,7 @@ Read the serial log, answer three questions — (Q1) does `sum` change across
 
 Row 1 leaves "the compositor caches" as the conclusion but not *what it keys on*.
 One userspace A/B settles it, and it is a change to
-`/Users/forain/code/leandros-artifacts/m7w-applet/src/main.rs` — **outside** the
+`~/code/leandros-artifacts/m7w-applet/src/main.rs` — **outside** the
 kernel tree:
 
 - Allocate the pool at `2 * WIDTH * HEIGHT * 4` and `mmap` all of it.
