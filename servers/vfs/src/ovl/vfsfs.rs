@@ -255,6 +255,11 @@ impl InodeOps for VfsFs {
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
         let p = join(&self.path(dir)?, name);
         let perm = mode & 0o7777;
+        // The mknod(2) check lives in the system call, which a copy-up does not pass: without this a user's own overlay
+        // would copy a root-only device node of a lower layer into a node the user owns.
+        if matches!(n, NewNode::Chr(d) if d != 0) || matches!(n, NewNode::Blk(_)) {
+            if !super::may_mknod(self.pid) { return Err(EPERM); }
+        }
         // The object is the caller's from the start, so the mounter needs no CAP_CHOWN, and no owner is given afterwards to
         // whatever has the name by then.
         let own = real::ids(self.pid) == (cx.fsuid, cx.fsgid);

@@ -33,6 +33,9 @@ pub fn register(mnt_id: u32, cred: xattr::Cred) -> u32 {
     let pid = pseudo_pid(mnt_id);
     let cred = Arc::new(cred);
     CREDS.lock().insert(pid, cred);
+    // Every file open through the mount is one descriptor of the pseudo-pid: the files of all its users together must not
+    // run into one process's default limit. The users' own limits still apply to them.
+    crate::set_fd_limit(pid, usize::MAX);
     pid
 }
 
@@ -57,6 +60,11 @@ impl Creator {
     pub fn pid(&self) -> u32 { pseudo_pid(self.0) }
 }
 impl Drop for Creator { fn drop(&mut self) { unregister(self.0); } }
+
+/// May the mounter behind `pseudo` make device nodes (CAP_MKNOD in the initial user namespace)?
+pub(crate) fn may_mknod(pseudo: u32) -> bool {
+    CREDS.lock().get(&pseudo).map_or(false, |c| c.view.ns == 0 && c.caps >> 27 & 1 != 0)
+}
 
 /// Forget mount `mnt_id`: drop the credential and tear down the pseudo-pid's
 /// transient fd table (closing anything a real op left open).

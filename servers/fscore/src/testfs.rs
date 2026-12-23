@@ -15,6 +15,7 @@ struct Node {
     attr: Attr,
     parent: u64,
     link: Vec<u8>,
+    data: Vec<u8>, // may be shorter than attr.size: the rest reads as zeros
     names: BTreeMap<Vec<u8>, (u64, u64)>, // name -> (seq, ino)
     order: BTreeMap<u64, Vec<u8>>,        // seq -> name
     next_seq: u64,
@@ -33,7 +34,7 @@ pub struct RamFs { inner: Mutex<Inner>, /** test knob: unlink_x reports this ino
 /// Test knobs of [`RamFs`]: `back` makes it a `WritePolicy::Back` filesystem; `log` records the order of `writepages` ("wp"),
 /// `sync_fs` ("sync(wait)") and `finish` ("finish") calls; `sync_err` / `wp_fail` / `finish_err` make them fail with that errno.
 #[derive(Default)]
-pub struct Probe { pub back: core::sync::atomic::AtomicBool, pub log: Mutex<Vec<&'static str>>, pub sync_err: core::sync::atomic::AtomicI32, pub wp_fail: core::sync::atomic::AtomicI32, pub finish_err: core::sync::atomic::AtomicI32, pub mkwrite_on: core::sync::atomic::AtomicBool, pub mkwrite_err: core::sync::atomic::AtomicI32, pub mkwrite_calls: core::sync::atomic::AtomicUsize, /** n: the n-th rename from now on fails with ENOSPC */ pub rename_full: core::sync::atomic::AtomicU32, /** RENAME_EXCHANGE is not supported */ pub no_exchange: core::sync::atomic::AtomicBool, /** runs inside `sync_fs` */ pub on_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>, /** runs in `lookup` with the name, after the answer was found and before it is given */ pub on_lookup: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>, /** runs inside `writepages` with the inode and the first page number */ pub on_wp: Mutex<Option<Arc<dyn Fn(u64, u64) + Send + Sync>>> }
+pub struct Probe { pub back: core::sync::atomic::AtomicBool, pub log: Mutex<Vec<&'static str>>, pub sync_err: core::sync::atomic::AtomicI32, pub wp_fail: core::sync::atomic::AtomicI32, pub finish_err: core::sync::atomic::AtomicI32, pub mkwrite_on: core::sync::atomic::AtomicBool, pub mkwrite_err: core::sync::atomic::AtomicI32, pub mkwrite_calls: core::sync::atomic::AtomicUsize, /** n: the n-th rename from now on fails with ENOSPC */ pub rename_full: core::sync::atomic::AtomicU32, /** n: the n-th `create` from now on fails with ENOSPC */ pub create_full: core::sync::atomic::AtomicU32, /** not 0: `getattr` fails with this errno */ pub getattr_err: core::sync::atomic::AtomicI32, /** RENAME_EXCHANGE is not supported */ pub no_exchange: core::sync::atomic::AtomicBool, /** runs inside `sync_fs` */ pub on_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>, /** runs in `lookup` with the name, after the answer was found and before it is given */ pub on_lookup: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>, /** runs inside `writepages` with the inode and the first page number */ pub on_wp: Mutex<Option<Arc<dyn Fn(u64, u64) + Send + Sync>>> }
 
 fn ns_idx(ns: XattrNs) -> u8 { match ns { XattrNs::User => 0, XattrNs::Trusted => 1, XattrNs::Security => 2, XattrNs::System => 3 } }
 fn ns_prefix(i: u8) -> &'static [u8] {
@@ -53,7 +54,7 @@ impl Inner {
             ..Attr::default()
         };
         self.nodes.insert(ino, Node {
-            attr, parent, link: Vec::new(), names: BTreeMap::new(), order: BTreeMap::new(),
+            attr, parent, link: Vec::new(), data: Vec::new(), names: BTreeMap::new(), order: BTreeMap::new(),
             next_seq: 1, xattrs: BTreeMap::new(),
         });
         ino
@@ -160,6 +161,7 @@ impl InodeOps for RamFs {
         r
     }
     fn getattr(&self, ino: Ino) -> R<Attr> {
+        match self.probe.getattr_err.load(core::sync::atomic::Ordering::Relaxed) { 0 => {} e => return Err(Errno(e)) }
         self.inner.lock().nodes.get(&ino.0).map(|n| n.attr).ok_or(ESTALE)
     }
     fn setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
@@ -169,6 +171,7 @@ impl InodeOps for RamFs {
         if sa.mask & sa::SIZE != 0 {
             match n.attr.kind() { S_IFREG => {}, S_IFDIR => return Err(EISDIR), _ => return Err(EINVAL) }
             n.attr.size = sa.size;
+            n.data.truncate(sa.size as usize);
             n.attr.blocks = (sa.size + 511) / 512;
             n.attr.mtime_ns = t;
         }
@@ -202,6 +205,8 @@ impl InodeOps for RamFs {
     }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
         check_name(name)?;
+        let full = &self.probe.create_full;
+        if full.load(core::sync::atomic::Ordering::Relaxed) != 0 && full.fetch_sub(1, core::sync::atomic::Ordering::Relaxed) == 1 { return Err(ENOSPC); }
         let mut i = self.inner.lock();
         if i.dir(dir)?.names.contains_key(name) { return Err(EEXIST); }
         let perm = mode & 0o7777;
@@ -376,6 +381,28 @@ impl InodeOps for RamFs {
 
 impl FileOps for RamFs {
     fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { self.probe.log.lock().push("fsync"); Ok(()) }
+    fn write_file(&self, ino: Ino, _fh: Fh, off: u64, src: *const u8, len: usize, _cx: &Cx) -> R<usize> {
+        let mut g = self.inner.lock();
+        let t = g.tick();
+        let n = g.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+        let end = off as usize + len;
+        if n.data.len() < end { n.data.resize(end, 0); }
+        // SAFETY: the caller hands `len` readable bytes (host tests only).
+        unsafe { core::ptr::copy_nonoverlapping(src, n.data.as_mut_ptr().add(off as usize), len); }
+        n.attr.size = n.attr.size.max(end as u64);
+        n.attr.mtime_ns = t;
+        Ok(len)
+    }
+    fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let g = self.inner.lock();
+        let n = g.nodes.get(&ino.0).ok_or(ESTALE)?;
+        let len = (n.attr.size.saturating_sub(off) as usize).min(len);
+        for i in 0..len {
+            // SAFETY: `dst` holds `len` bytes (host tests only).
+            unsafe { *dst.add(i) = n.data.get(off as usize + i).copied().unwrap_or(0); }
+        }
+        Ok(len)
+    }
 }
 impl AddressSpaceOps for RamFs {
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {

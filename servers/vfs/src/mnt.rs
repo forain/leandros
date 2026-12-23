@@ -1142,6 +1142,15 @@ pub fn sb_devs() -> Vec<u64> { SB.lock().iter().map(|e| e.dev).collect() }
 pub fn sb_dev_of_path(p: &[u8]) -> Option<u64> {
     SB.lock().iter().find(|e| p.starts_with(&e.root) && (p.len() == e.root.len() || p[e.root.len()] == b'/')).map(|e| e.dev)
 }
+/// Take a reference on the hidden superblock whose backing tree contains `p`; the caller gives it back with [`sb_put`].
+/// None: `p` is not in the hidden space, or that superblock is already gone.
+pub fn sb_get_of_path(p: &[u8]) -> Option<SbId> {
+    if !is_sb_path(p) { return None; }
+    let mut t = SB.lock();
+    let e = t.iter_mut().find(|e| p.starts_with(&e.root) && (p.len() == e.root.len() || p[e.root.len()] == b'/'))?;
+    e.refs += 1;
+    Some(e.id)
+}
 /// Does backing path `p` lie in the hidden superblock space?
 pub fn is_sb_path(p: &[u8]) -> bool { under(p, SB_ROOT) }
 

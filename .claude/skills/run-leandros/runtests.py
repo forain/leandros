@@ -117,6 +117,7 @@ Options:
                              kparks   host:kparkstest.py alone
                              podpasta host:podpastatest.py alone (rootless podman on pasta: echo, host wget, -p port-forward, dns, churn, no leaks)
                              podsmoke host:podsmoketest.py alone (root podman run --rm alpine echo hi; skips without the alpine image)
+                             podovl   host:podovltest.py alone (podman --storage-driver overlay, root and rootless: native mount, writes, commit, no leaks)
                              podbridge host:podbridgetest.py alone (root podman default bridge: echo, host/bridge wget, dns, 20x churn, no leaks)
                              podpause host:podpausetest.py alone (podman pause/unpause freezes and resumes a container)
                              drm      /bin/drmsmoke + /bin/gpuprobe gl (needs --gpu virgl|venus)
@@ -855,6 +856,8 @@ SUITES = {
     "kparks": ["host:kparkstest.py"],
     # Root `podman run --rm alpine echo hi` (skips without the LEANDROS_IMAGE_ARCHIVE image).
     "podsmoke": ["host:podsmoketest.py"],
+    # podman on the native overlay driver, root and rootless (needs LEANDROS_IMAGE_ARCHIVE image).
+    "podovl": ["host:podovltest.py"],
     "memfd": ["/bin/memfdtest"],
     "memfdbench": ["/bin/memfdbench"],
     # Root podman on the default bridge network (needs LEANDROS_IMAGE_ARCHIVE image).
