@@ -507,6 +507,80 @@ unsafe fn scm_inherit_helper(fd: i32) -> ! {
     exit(if w == total as isize { 0 } else { 7 });
 }
 
+/// Room for SCM_MAX_FD (253) descriptors.
+#[repr(C, align(8))]
+struct FullCmsg { b: [u8; 1032] }
+
+/// Send `n` copies of `fd` with one byte.
+unsafe fn send_copies(sockfd: i32, fd: i32, n: usize) -> bool {
+    let mut cbuf = FullCmsg { b: [0u8; 1032] };
+    let hdr = cmsghdr { cmsg_len: cmsg_len(4 * n), cmsg_level: SOL_SOCKET, cmsg_type: SCM_RIGHTS };
+    core::ptr::write(cbuf.b.as_mut_ptr() as *mut cmsghdr, hdr);
+    for i in 0..n {
+        let o = cmsg_data_off() + 4 * i;
+        cbuf.b[o..o + 4].copy_from_slice(&fd.to_ne_bytes());
+    }
+    let mut db = [b'f'];
+    let mut iov = iovec { iov_base: db.as_mut_ptr(), iov_len: 1 };
+    let mut mh: msghdr = core::mem::zeroed();
+    mh.msg_iov = &mut iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = cbuf.b.as_mut_ptr();
+    mh.msg_controllen = cmsg_space(4 * n);
+    raw_sendmsg(sockfd, &mh, 0) == 1
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Queue { Stream, Dgram, Listener }
+
+/// A socket to queue on, and the end that is closed with the queue: (sender, holder). (-1, -1) on failure.
+unsafe fn queue_pair(kind: Queue, level: usize) -> (i32, i32) {
+    let mut sv = [-1i32; 2];
+    if kind != Queue::Listener {
+        let ty = if kind == Queue::Dgram { SOCK_DGRAM } else { SOCK_STREAM };
+        return if raw_socketpair(AF_UNIX, ty, 0, sv.as_mut_ptr()) == 0 { (sv[0], sv[1]) } else { (-1, -1) };
+    }
+    // An abstract name; the connection stays on the listener's backlog.
+    let mut a = sockaddr_un { sun_family: AF_UNIX as u16, sun_path: [0u8; 108] };
+    a.sun_path[1..9].copy_from_slice(b"scmchain");
+    a.sun_path[9..13].copy_from_slice(&(level as u32 | 0x4040_4040).to_ne_bytes());
+    let l = raw_socket(AF_UNIX, SOCK_STREAM, 0);
+    let c = raw_socket(AF_UNIX, SOCK_STREAM, 0);
+    if l < 0 || c < 0 || raw_bind(l, &a, 2 + 13) != 0 || raw_listen(l, 4) != 0 || raw_connect(c, &a, 2 + 13) != 0 {
+        close(l);
+        close(c);
+        return (-1, -1);
+    }
+    (c, l)
+}
+
+/// Sockets queued on sockets queued on sockets, each queue filled with other descriptors: closing the outermost releases them
+/// all. The far end of the innermost sees the end of its connection.
+unsafe fn test_queued_socket_chain(name: &[u8], kind: Queue, levels: usize) -> bool {
+    let mut sv = [0i32; 2];
+    let fill = raw_memfd_create(b"chain\0".as_ptr(), 0);
+    if fill < 0 || raw_socketpair(AF_UNIX, SOCK_STREAM, 0, sv.as_mut_ptr()) != 0 { return report(name, false); }
+    let (far, mut end) = (sv[0], sv[1]);
+    let mut ok = true;
+    for i in 0..levels {
+        let (tx, holder) = queue_pair(kind, i);
+        ok = tx >= 0;
+        // 1013 of the 1024 descriptors that one direction may hold.
+        for _ in 0..4 { ok = ok && send_copies(tx, fill, 253); }
+        ok = ok && send_copies(tx, end, 1);
+        close(end);
+        close(tx);
+        end = holder;
+        if !ok { break; }
+    }
+    close(end);
+    close(fill);
+    let mut b = [0u8; 1];
+    let gone = ok && raw_recv(far, b.as_mut_ptr(), 1, 0) == 0;
+    close(far);
+    report(name, gone)
+}
+
 /// The decider test (parent side). See the block comment above.
 unsafe fn test_fork_exec_inherit() -> bool {
     let name = b"fork_exec_inherit\0";
@@ -1473,6 +1547,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
 
     if !test_fd_pass() { failures += 1; }
     if !test_fork_child_exit_keeps_socket() { failures += 1; }
+    if !test_queued_socket_chain(b"queued_socket_chain\0", Queue::Stream, 400) { failures += 1; }
+    if !test_queued_socket_chain(b"queued_socket_chain_dgram\0", Queue::Dgram, 200) { failures += 1; }
+    if !test_queued_socket_chain(b"queued_socket_chain_listener\0", Queue::Listener, 200) { failures += 1; }
     if !test_fork_exec_inherit() { failures += 1; }
     if !test_fork_exec_inherit_after_shutdown_wr() { failures += 1; }
     if !test_fork_exec_child_clears_cloexec() { failures += 1; }
