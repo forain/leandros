@@ -2242,6 +2242,18 @@ unsafe fn ph_hostregs() -> bool {
     pass(n, b"PMU, SPE, trace, AMU, RAS, LORegion, PAuth key and SVE accesses are UNDEFINED in the guest")
 }
 
+// ---- setway: data cache maintenance by set and way ----------------------------------------------------------------
+unsafe fn ph_setway() -> bool {
+    let n = b"setway";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(c) = setup(n, kvm, &blob::SETWAY) else { return false; };
+    // An UNDEF would send the guest to its empty vector and no report would come.
+    let Some(v) = expect_mmio(n, &c, b"report after DC CSW, CISW, ISW", MMIO_GPA, true, 4) else { return false; };
+    if !want(n, b"memory after the cache operations", v, 0x5a) { return false; }
+    pass(n, b"DC CSW, CISW and ISW run in the guest and its memory keeps its content")
+}
+
 // ---- vcpulate: vCPU ids the vGIC was not sized for ----------------------------------------------------------------
 unsafe fn ph_vcpulate() -> bool {
     let n = b"vcpulate";
@@ -2534,7 +2546,7 @@ unsafe fn ph_excmte() -> bool {
 }
 
 // ---- driver -----------------------------------------------------------------------------------
-const PHASES: [(&[u8], unsafe fn() -> bool); 41] = [
+const PHASES: [(&[u8], unsafe fn() -> bool); 42] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"memslot", ph_memslot), (b"regs", ph_regs), (b"reglist", ph_reglist),
     (b"mmio", ph_mmio), (b"psci", ph_psci), (b"wfi", ph_wfi), (b"sysoff", ph_sysoff),
     (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"smp", ph_smp),
@@ -2542,7 +2554,7 @@ const PHASES: [(&[u8], unsafe fn() -> bool); 41] = [
     (b"excundef", ph_excundef), (b"excifetch", ph_excifetch),
     (b"dirtylog", ph_dirtylog), (b"dirtyupg", ph_dirtyupg), (b"dirtyring", ph_dirtyring), (b"dirtyringits", ph_dirtyringits),
     (b"vtimerimask", ph_vtimerimask), (b"vtimerrun", ph_vtimerrun), (b"vmid", ph_vmid), (b"sgi1r", ph_sgi1r), (b"s1ptwaf", ph_s1ptwaf), (b"s1ptwro", ph_s1ptwro),
-    (b"s1ptwhd", ph_s1ptwhd), (b"asidvcpu", ph_asidvcpu), (b"hostregs", ph_hostregs), (b"vcpulate", ph_vcpulate),
+    (b"s1ptwhd", ph_s1ptwhd), (b"asidvcpu", ph_asidvcpu), (b"hostregs", ph_hostregs), (b"vcpulate", ph_vcpulate), (b"setway", ph_setway),
     (b"excmte", ph_excmte), (b"mteslots", ph_mteslots),
     (b"exitbench", ph_exitbench),
 ];

@@ -56,6 +56,10 @@ The work on the command queue is limited: a pass over the queue ends after `ITS_
 
 **Save and restore (migration).** The vGIC device implements the register-attribute interface QEMU uses, including `KVM_DEV_ARM_ITS_SAVE_TABLES`/`RESTORE_TABLES` (ABI revision 0, flat and two-level tables), `SAVE_PENDING_TABLES`, and the CPU-interface state (`ICC_PMR/BPR/IGRPEN/CTLR/AP*R`, GICv2 `GICC_*`) which is read from and written to the real `ICH_VMCR`/`AP0R`/`AP1R` (`GICH_VMCR`/`APR`) registers, not a shadow. A `GITS_IIDR` write from userspace is ignored (it used to alias `GITS_CTLR` and enabled the ITS during a restore, after which every MSI failed with `ENOENT`). Guard: the `kvmqemumig` suite migrates a nested Alpine guest to a file and back with a fresh QEMU `-incoming`.
 
+### Cache maintenance by set and way
+
+`DC ISW`, `CSW` and `CISW` trap. The first one cleans and invalidates all mapped guest memory; after that, writes of the stage 1 control registers trap (`HCR_EL2.TVM`) until the guest has MMU and caches on, and each change of the cache state cleans once more, as in Linux (`kvm_set_way_flush`, `kvm_toggle_cache`). Guard: `kvmtest setway`.
+
 ### Dirty logging and the dirty ring
 
 `KVM_GET_DIRTY_LOG`, `KVM_CLEAR_DIRTY_LOG` and `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` follow the Linux order (snapshot and clear, write-protect, TLBI, copy). A page that dirty logging write-protected is made writable again **in place** on the write fault (stage-2 software bit 55, one TLBI, no unmap and re-pin); a leaf that was mapped read-only is still re-pinned, because its frame may be CoW-shared. GET/CLEAR and ring resets write-protect through one table walk that skips unmapped subtrees, with one TLBI per batch.
@@ -90,6 +94,8 @@ The x86 backend (`kernel/src/kvm/x86/`, world switch in `arch/x86_64/src/kvm/{sv
 - **`kvm.srso=ibpb_exit|off`** (kernel command line, **default `ibpb_exit`**): IBPB on every #VMEXIT, issued in `vmrun.s` right after the host state is back and before any host return can run on guest-trained predictors. Zen 3/4 are SRSO-affected and this kernel has no safe-RET return thunks, so the per-exit IBPB is what protects the host.
 
 ### Values the host loads for a guest
+
+The kvmclock record and `KVM_GET_CLOCK` carry the TSC-stable flag only when the host's TSCs are one clock (invariant, or aligned through the host's own pvclock). Otherwise the time comes from the host's monotonic clock and a vCPU gets a new record whenever it moves to another CPU.
 
 Values of the guest and the VMM that the host loads into registers are checked first: an FP image (`KVM_SET_XSAVE`, `KVM_SET_FPU`) must have an MXCSR and an XSTATE_BV this CPU can load; the `SPEC_CTRL` and `PRED_CMD` bits are those the host CPU has, whatever `KVM_SET_CPUID2` says; `TSC_AUX` keeps 32 bits. XCR0 (`XSETBV` and `KVM_SET_XCRS`) may hold only components the host itself has enabled, and `XSETBV` works at CPL 0 only.
 

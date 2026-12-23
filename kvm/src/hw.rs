@@ -161,6 +161,9 @@ pub const HCR_TSC: u64 = 1 << 19;
 pub const HCR_TIDCP: u64 = 1 << 20;
 pub const HCR_TACR: u64 = 1 << 21;
 pub const HCR_TSW: u64 = 1 << 22;
+/// HCR_EL2.TVM: EL1 writes of the stage 1 control registers trap. Set from the first set/way cache operation until the guest
+/// has its MMU and caches on (`sysreg::trap`).
+pub const HCR_TVM: u64 = 1 << 26;
 pub const HCR_RW: u64 = 1 << 31;
 pub const HCR_E2H: u64 = 1 << 34;
 /// HCR_EL2.TLOR: LORegion registers trap (they are not switched, and MMFR1.LO is hidden).

@@ -235,54 +235,11 @@ pub unsafe fn pci_read_config_32(_bus: u8, _dev: u8, _func: u8, _offset: u8) -> 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub unsafe fn pci_read_config_32_any(_bus: u8, _dev: u8, _func: u8, _offset: u8) -> u32 { 0 }
 
-#[cfg(target_arch = "x86_64")]
+/// 16-bit write to config space at `offset` < 0x100: one 16-bit access, as in Linux. Writing the whole dword back would
+/// clear status bits next to it (`PCI_STATUS`, `PCI_EXP_DEVSTA`, ...: a 1 that was read and written back clears them).
 pub unsafe fn pci_write_config_16(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
-    let address = ((bus as u32) << 16) | ((dev as u32) << 11) |
-                  ((func as u32) << 8) | ((offset as u32) & 0xFC) | 0x8000_0000;
-    
-    let mut current = pci_read_config(bus, dev, func, offset & 0xFC);
-    let shift = (offset & 3) * 8;
-    current &= !(0xFFFF << shift);
-    current |= (val as u32) << shift;
-
-    core::arch::asm!(
-        "mov dx, 0xCF8",
-        "out dx, eax",
-        "mov eax, edi",
-        "mov dx, 0xCFC",
-        "out dx, eax",
-        // eax is overwritten with the data dword: declare it clobbered, or
-        // LLVM reuses it as the address of the next config access (a BAR
-        // sizing read-back then hit bus 255 and read all-ones).
-        inout("eax") address => _,
-        in("edi") current,
-        out("dx") _,
-        options(nomem, nostack)
-    );
+    PciFunction::new(bus, dev, func).write16(offset as u16, val)
 }
-
-#[cfg(target_arch = "aarch64")]
-pub unsafe fn pci_write_config_16(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
-    if let Some(f) = cfg_backend() { f(bus, dev, func, (offset & 0xFE) as u16, 2, Some(val as u32)); return; }
-    let ecam_base = PCI_ECAM_BASE;
-    if ecam_base == 0 { return; }
-    
-    let addr = ecam_base + 
-               ((bus as usize) << 20) + 
-               ((dev as usize) << 15) + 
-               ((func as usize) << 12) + 
-               (offset as usize & 0xFC);
-               
-    let mut current = leandros_lib::mmio::read(addr as *const u32);
-    let shift = (offset & 3) * 8;
-    current &= !(0xFFFF << shift);
-    current |= (val as u32) << shift;
-    
-    leandros_lib::mmio::write(addr as *mut u32, current);
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub unsafe fn pci_write_config_16(_bus: u8, _dev: u8, _func: u8, _offset: u8, _val: u16) {}
 
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn pci_write_config_32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {

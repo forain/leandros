@@ -93,6 +93,8 @@ pub mod x86 {
     #[inline(always)] pub fn ibpb_exit_count() -> u64 { svm::ibpb_exit_count() }
     #[inline(always)] pub fn kick(cpu: usize) { svm::kick(cpu) }
     #[inline(always)] pub fn arm_deadline(ns: u64) { arch_x86_64::timer::arm_deadline(ns) }
+    /// The TSCs of all CPUs are one clock.
+    #[inline(always)] pub fn tsc_coherent() -> bool { arch_x86_64::timer::tsc_coherent() }
     #[inline(always)]
     pub unsafe fn run(hw: &mut svm::HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>) -> Result<svm::RunOut, svm::RunErr> {
         unsafe { svm::run(hw, check, abort) }

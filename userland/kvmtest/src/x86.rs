@@ -1400,6 +1400,8 @@ unsafe fn ph_specctrl() -> bool {
     let virt = e8 & (1 << 25) != 0;
     let mode = ioctl(kvm, KVM_CHECK_EXTENSION_, KVM_CAP_LEANDROS_SRSO) as u64;
     let Some(x) = setup_x(n, kvm, code!(g_spec_s, g_spec_e)) else { return false };
+    // Userspace saves and restores it whatever the guest's CPUID says (none is set yet).
+    if get_msr(x.vcpu, 0x48) != Some(0) || !set_msr(x.vcpu, 0x48, 0) { return fail(n, b"GET/SET_MSRS SPEC_CTRL without the CPUID bits", 0); }
     if ioctl(x.vcpu, KVM_SET_CPUID2, &mut C as *mut Cpuid2) != 0 { return fail(n, b"SET_CPUID2 errno", errno() as u64); }
     const LOOP: u32 = 4000;
     (x.ram.add(0x2040) as *mut u32).write_volatile(LOOP);

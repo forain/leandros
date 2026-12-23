@@ -452,7 +452,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
         xc::MSR => {
             let idx = st.gpr(1) as u32;
             if i1 & 1 == 0 {
-                match st.msr_read(vm, idx) {
+                match st.msr_read(vm, idx, false) {
                     Ok(x) => { st.set_gpr(0, x & 0xffff_ffff); st.set_gpr(2, x >> 32); advance(st); }
                     Err(()) => msr_gp(st, idx, false),
                 }

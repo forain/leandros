@@ -25,6 +25,21 @@ pub static MMIO: [u32; 6] = [
     0x14000000, // b .
 ];
 
+/// setway: store 0x5a to RAM+0x800, clean and invalidate by set and way, report the word read back by MMIO
+pub static SETWAY: [u32; 11] = [
+    0x52800b42, // movz w2, #0x5a
+    0xd2a80003, // movz x3, #0x4000, lsl #16
+    0xb9080062, // str w2, [x3, #0x800]
+    0xd2800000, // movz x0, #0
+    0xd5087a40, // dc csw, x0
+    0xd5087e40, // dc cisw, x0
+    0xd5087640, // dc isw, x0
+    0xd2a12001, // movz x1, #0x900, lsl #16
+    0xb9480064, // ldr w4, [x3, #0x800]
+    0xb9000024, // str w4, [x1]
+    0x14000000, // b .
+];
+
 /// psci: PSCI_VERSION (0x84000000) and an unknown call (0x8400ffff) over HVC, report both results by MMIO
 pub static PSCI: [u32; 10] = [
     0xd2a12001, // movz x1, #0x900, lsl #16

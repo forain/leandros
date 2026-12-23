@@ -241,6 +241,8 @@ mod imp {
     }
     #[cfg(target_arch = "x86_64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_x86_arm_deadline(ns: u64) { arch_x86_64::timer::arm_deadline(ns) }
+    #[cfg(target_arch = "x86_64")]
+    #[no_mangle] pub extern "C" fn kapi_kvm_x86_tsc_coherent() -> bool { arch_x86_64::timer::tsc_coherent() }
     /// Kick IPI to logical CPU `cpu` (a vCPU in a guest exits on it).
     #[cfg(target_arch = "x86_64")]
     #[no_mangle] pub extern "C" fn kapi_kvm_x86_kick(cpu: usize) { arch_x86_64::kvm::svm::kick(cpu) }
@@ -427,7 +429,7 @@ mod syms {
         ks!("kapi_kvm_a64_mtetag_set_tagged", kapi_kvm_a64_mtetag_set_tagged),
         ks!("kapi_kvm_a64_mtetag_prepare", kapi_kvm_a64_mtetag_prepare),
     ];
-    #[cfg(target_arch = "x86_64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_X86_64: [KSym; 7] = [
+    #[cfg(target_arch = "x86_64")] #[used] #[link_section = ".ksymtab"] static KVM_KSYMS_X86_64: [KSym; 8] = [
         ks!("kapi_kvm_x86_raw", kapi_kvm_x86_raw),
         ks!("kapi_kvm_x86_selftest_counts", kapi_kvm_x86_selftest_counts),
         ks!("kapi_kvm_x86_caps", kapi_kvm_x86_caps),
@@ -435,5 +437,6 @@ mod syms {
         ks!("kapi_kvm_x86_arm_deadline", kapi_kvm_x86_arm_deadline),
         ks!("kapi_kvm_x86_run", kapi_kvm_x86_run),
         ks!("kapi_kvm_x86_kick", kapi_kvm_x86_kick),
+        ks!("kapi_kvm_x86_tsc_coherent", kapi_kvm_x86_tsc_coherent),
     ];
 }

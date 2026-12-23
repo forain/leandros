@@ -321,3 +321,35 @@ fn switch_s_trap_constants_match() {
     assert_eq!(equ("G_MDCR"), kvm::hw::GUEST_MDCR);
     assert_eq!(equ("G_CNTHCTL"), kvm::hw::GUEST_CNTHCTL);
 }
+
+/// DC ISW/CSW/CISW: the first one asks for a flush of the guest's memory and traps the stage 1 controls until the caches are on.
+#[test]
+fn set_way_cache_operations() {
+    use kvm::hw::HCR_TVM;
+    let mut h = hw();
+    h.el1.sctlr = 0x30d0_0800;
+    h.pc = 0x1000;
+    assert_eq!(trap(&mut h, iss(1, 0, 7, 14, 2, 3, false)), TrapResult::FlushMemory);
+    assert_eq!((h.pc, h.hcr & HCR_TVM), (0x1004, HCR_TVM));
+    for crm in [6, 10, 14] { assert_eq!(trap(&mut h, iss(1, 0, 7, crm, 2, 3, false)), TrapResult::Handled, "{crm}"); }
+    assert_eq!(h.pc, 0x1010);
+    // A trapped control that leaves the caches alone.
+    h.gp[7] = 0x1234;
+    assert_eq!(trap(&mut h, iss(3, 0, 2, 0, 0, 7, false)), TrapResult::Handled);
+    assert_eq!((h.el1.ttbr0, h.hcr & HCR_TVM), (0x1234, HCR_TVM));
+    // MMU without caches: nothing yet. Both on: one flush, and the trap goes away.
+    h.gp[7] = 0x30d0_0801;
+    assert_eq!(trap(&mut h, iss(3, 0, 1, 0, 0, 7, false)), TrapResult::Handled);
+    h.gp[7] = 0x30d0_0805;
+    assert_eq!(trap(&mut h, iss(3, 0, 1, 0, 0, 7, false)), TrapResult::FlushMemory);
+    assert_eq!((h.el1.sctlr, h.hcr & HCR_TVM), (0x30d0_0805, 0));
+    // By set and way with the caches on, then the caches off (a guest that powers a CPU down).
+    assert_eq!(trap(&mut h, iss(1, 0, 7, 14, 2, 3, false)), TrapResult::FlushMemory);
+    h.gp[7] = 0x30d0_0800;
+    assert_eq!(trap(&mut h, iss(3, 0, 1, 0, 0, 7, false)), TrapResult::FlushMemory);
+    assert_eq!(h.hcr & HCR_TVM, HCR_TVM);
+    // The tag forms exist for an MTE guest only.
+    assert_eq!(trap(&mut h, iss(1, 0, 7, 14, 4, 3, false)), TrapResult::Undef);
+    h.mte.en = 1;
+    assert_eq!(trap(&mut h, iss(1, 0, 7, 14, 4, 3, false)), TrapResult::Handled);
+}

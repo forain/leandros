@@ -132,3 +132,14 @@ fn set_tsc_khz_window_is_250_ppm() {
     assert!(!tsc_khz_ok(0, host) && !tsc_khz_ok(host, 0));
     assert!(!tsc_khz_ok(2_000_000, host));
 }
+
+/// A host whose TSCs differ from CPU to CPU: each line is made from the monotonic clock and agrees with it.
+#[test]
+fn clock_without_a_common_tsc() {
+    let mut b = MonoBase { mono0: 1_000 };
+    let (cpu0, cpu1) = (b.line(5_000_000, 3_000, 2_000_000), b.line(77, 4_000, 2_000_000));
+    assert_eq!((cpu0.ns_at(5_000_000), cpu1.ns_at(77)), (2_000, 3_000));
+    assert_eq!(cpu1.ns_at(77 + 2_000), 4_000, "1000 ns at 2 GHz");
+    b.set(1_000_000, 10_000);
+    assert_eq!(b.line(9, 10_500, 2_000_000).ns_at(9), 1_000_500);
+}

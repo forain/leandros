@@ -62,7 +62,7 @@ fn msrs_io(v: Option<(&Vm, &mut XState, bool)>, arg: usize) -> isize {
         Some((vm, st, set)) => {
             for e in ents.iter_mut() {
                 if set { if st.msr_write(vm, e.index, e.data, true).is_err() { break; } }
-                else { match st.msr_read(vm, e.index) { Ok(x) => e.data = x, Err(()) => break } }
+                else { match st.msr_read(vm, e.index, true) { Ok(x) => e.data = x, Err(()) => break } }
                 done += 1;
             }
         }

@@ -125,6 +125,7 @@ pub mod x86 {
     pub fn ibpb_exit_count() -> u64 { unsafe { sys::kapi_kvm_x86_ibpb(owner(), 2, 0) } }
     pub fn kick(cpu: usize) { unsafe { sys::kapi_kvm_x86_kick(cpu) } }
     pub fn arm_deadline(ns: u64) { unsafe { sys::kapi_kvm_x86_arm_deadline(ns) } }
+    pub fn tsc_coherent() -> bool { unsafe { sys::kapi_kvm_x86_tsc_coherent() } }
     extern "C" fn abort_tramp(ctx: *mut u8) -> bool { let f = unsafe { &*(ctx as *const &dyn Fn() -> bool) }; f() }
     pub unsafe fn run(hw: &mut HwVcpu, check: bool, abort: Option<&dyn Fn() -> bool>) -> Result<RunOut, RunErr> {
         let mut o = MaybeUninit::<Result<RunOut, RunErr>>::uninit();

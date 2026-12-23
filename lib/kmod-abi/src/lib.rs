@@ -739,6 +739,8 @@ pub mod sys {
         #[cfg(target_arch = "x86_64")]
         pub fn kapi_kvm_x86_arm_deadline(ns: u64);
         #[cfg(target_arch = "x86_64")]
+        pub fn kapi_kvm_x86_tsc_coherent() -> bool;
+        #[cfg(target_arch = "x86_64")]
         pub fn kapi_kvm_x86_kick(cpu: usize);
         #[cfg(target_arch = "x86_64")]
         pub fn kapi_kvm_x86_run(owner: super::KmodId, hw: *mut u8, check: bool, abort: Option<extern "C" fn(*mut u8) -> bool>, ctx: *mut u8, o: *mut u8) -> bool;

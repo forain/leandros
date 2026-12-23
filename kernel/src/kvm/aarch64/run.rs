@@ -15,7 +15,7 @@
 use super::*;
 use ::kvm::abi::exit::*;
 use ::kvm::esr::{self, DataAbort, Exit, FaultClass, InstAbort};
-use ::kvm::hw::{self as khw, RawExit, VcpuHw, GUEST_HCR, HCR_ATA, HCR_VF, HCR_VI, HCR_VSE};
+use ::kvm::hw::{self as khw, RawExit, VcpuHw, GUEST_HCR, HCR_ATA, HCR_TVM, HCR_VF, HCR_VI, HCR_VSE};
 use ::kvm::psci::{self, CpuState, PsciOut, PsciVm};
 use ::kvm::sysreg::{self, TrapResult};
 use ::kvm::vgic::lr::{VgicHw, V2Codec, V3Codec, HCR_EN};
@@ -162,6 +162,24 @@ fn vcpu_irq_pending(vm: &Vm, v: &Vcpu) -> bool {
     match vm.vgic.lock().as_ref() { Some(g) => g.pending(v.id as usize), None => false }
 }
 
+/// Clean and invalidate every page of the guest's memory slots that stage 2 maps (Linux `stage2_flush_vm`). A page mapped
+/// later is cleaned when it is mapped.
+fn flush_guest_memory(vm: &Vm) {
+    let mut pas = [0u64; 64];
+    for i in 0..KVM_NR_MEMSLOTS as usize {
+        let Some(s) = vm.slots.lock().get(i) else { continue };
+        let (mut ipa, end) = (s.gpa, s.gpa + s.size);
+        while ipa < end {
+            let (n, next) = vm.s2.lock().leaves(ipa, end, &mut pas);
+            // Outside the lock: a page that is unmapped and freed meanwhile is still ordinary memory, cleaning it is harmless.
+            for &pa in &pas[..n] { clean_to_poc(pa as usize); }
+            ipa = next;
+            kenv::preempt_check();
+            if kenv::fatal_signal_pending() { return; }
+        }
+    }
+}
+
 fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isize {
     loop {
         kenv::preempt_check();
@@ -246,7 +264,8 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
             | if lines & vcpu::IRQ_PENDING != 0 { HCR_VI } else { 0 }
             | if lines & vcpu::FIQ_PENDING != 0 { HCR_VF } else { 0 }
             | if vse { HCR_VSE } else { 0 }
-            | if hw.mte.en != 0 { HCR_ATA } else { 0 };
+            | if hw.mte.en != 0 { HCR_ATA } else { 0 }
+            | hw.hcr & HCR_TVM; // `sysreg::trap` sets and clears it
         let forced = vt;
         // Run on a stack copy: `v.arch` is a spin lock and handle_exit can sleep
         // (stage-2 fault -> prefault_user_page) or yield, so it is not held across
@@ -465,6 +484,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
             }
             match sysreg::trap(hw, esr::iss(raw.esr)) {
                 TrapResult::Handled => {}
+                TrapResult::FlushMemory => flush_guest_memory(vm),
                 TrapResult::Undef => inject_undef(hw),
             }
             Flow::Resume

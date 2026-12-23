@@ -63,6 +63,8 @@ pub struct XState {
     pub pv_ver: u32,
     pub pv_stamp: u64,
     pub pv_gen: u32,
+    /// Host CPU the record was made on: without a common TSC it is worth nothing on another one.
+    pub pv_cpu: usize,
     pub pv_dirty: bool,
     /// KVM_KVMCLOCK_CTRL: report PVCLOCK_GUEST_STOPPED in the next record.
     pub guest_stopped: bool,
@@ -149,7 +151,7 @@ impl XState {
         let mut st = Box::new(XState {
             vmcb, iopm, msrpm, fp_guest, fp_host, hw: Hw(hw), cpuid: Vec::new(), msrs: MsrFile::new(&HostMsrs::default()),
             mf: MsrFeatures::default(), efer: 0, apic_base: 0xfee0_0900 | if id == 0 { 0 } else { 0 }, xcr0: 1, dr: [0; 4],
-            tsc_khz: 0, tsc_adjust: 0, pv_time: 0, pv_ver: 0, pv_stamp: 0, pv_gen: 0, pv_dirty: false, guest_stopped: false, wall_gpa: 0, wall_dirty: false, ev: KvmVcpuEvents::default(), nmi_pending: 0, nmi_masked: false, irq_pending: None,
+            tsc_khz: 0, tsc_adjust: 0, pv_time: 0, pv_ver: 0, pv_stamp: 0, pv_gen: 0, pv_cpu: 0, pv_dirty: false, guest_stopped: false, wall_gpa: 0, wall_dirty: false, ev: KvmVcpuEvents::default(), nmi_pending: 0, nmi_masked: false, irq_pending: None,
             pending: Pending::None, mce_cap: msr::MCG_CTL_P | msr::DEFAULT_MCE_BANKS, unknown_msr_logged: 0, invalid_logged: 0, emul_logged: 0,
             mp_state: KVM_MP_STATE_RUNNABLE, fault_once: false, nrips: true, id, halted: false, eoi_exit: None,
         });
@@ -347,13 +349,13 @@ impl XState {
             || (::kvm::x86::lapic::MSR_X2APIC_BASE..=::kvm::x86::lapic::MSR_X2APIC_LAST).contains(&idx)
     }
 
-    pub fn msr_read(&mut self, vm: &Vm, idx: u32) -> Result<u64, ()> {
+    pub fn msr_read(&mut self, vm: &Vm, idx: u32, host: bool) -> Result<u64, ()> {
         use ::kvm::x86::msr::{MsrErr, Route};
         if Self::apic_msr(idx) && apic::on(vm) {
             let n = apic::now(self.vmcb().control.tsc_offset);
             return apic::with(vm, self.id as usize, |l| l.msr_read(idx, n)).unwrap().map_err(|_| ());
         }
-        match self.msrs.read(idx, &self.mf) {
+        match if host { self.msrs.read_host(idx, &self.mf) } else { self.msrs.read(idx, &self.mf) } {
             // Under passthrough the MSR store is stale: the live value is the one read back at the last exit.
             Ok(_) if idx == msr::MSR_SPEC_CTRL && self.hw.0.spec_pass => return Ok(self.hw.0.spec_ctrl),
             Ok(v) => return Ok(v),
