@@ -1101,7 +1101,7 @@ impl BlockCache {
         self.acct_pages = pages;
     }
 
-    /// Forget every clean, unpinned block (drop_caches 2, `/proc/f2fsdropcache`). Returns `(dropped, kept)`
+    /// Forget every clean, unpinned block (drop_caches 1 and 2, `/proc/f2fsdropcache`). Returns `(dropped, kept)`
     /// where kept counts the live pinned (dirty or writeback) slots.
     fn drop_clean(&mut self) -> (usize, usize) {
         let (mut dropped, mut kept) = (0usize, 0usize);
@@ -2189,7 +2189,7 @@ fn apply_pending_fd_closes(g: &mut MountsGuard) {
     }
 }
 
-/// drop_caches 2 (lane colddrop): every mount's clean block-cache slots are forgotten now, synchronously, with the
+/// drop_caches 1 and 2 (lane colddrop): every mount's clean block-cache slots are forgotten now, synchronously, with the
 /// mount-table lock held. Returns `(dropped, kept)`.
 fn drop_all_clean() -> (usize, usize) {
     let mut mounts = lock_mounts();
@@ -2200,7 +2200,9 @@ fn drop_all_clean() -> (usize, usize) {
 struct F2fsShrinker;
 impl mm::shrink::Shrinker for F2fsShrinker {
     fn name(&self) -> &'static str { "f2fs_cache" }
-    fn levels(&self) -> u32 { mm::shrink::DROP_SLAB }
+    // The block cache holds file data and node blocks. On Linux both are page cache (the inodes' and the node inode's
+    // mappings), which drop 1 empties; drop 2 without 1 keeps taking them so that names are looked up on the disk again.
+    fn levels(&self) -> u32 { mm::shrink::DROP_PAGECACHE | mm::shrink::DROP_SLAB }
     fn order(&self) -> u8 { 2 }
     fn count(&self) -> usize { 0 }
     fn scan(&self, _c: &mm::shrink::ShrinkCtl) -> mm::shrink::ShrinkStat {
