@@ -16,8 +16,10 @@ static PARAMS: &[Param] = &[
     // Route memo of stat and open: 0 off, 1 on, 2 on and checked against the general path.
     Param { module: "vfs", name: "fast", max: 2, get: || fscore::vfast::mode() as u64, set: |v| { fscore::vfast::set_mode(v as u8); fscore::vfast::bump(); true } },
     // Blocks fetched per metadata miss, 1 = no readahead.
+    #[cfg(feature = "f2fs")]
     Param { module: "f2fs", name: "mra", max: f2fs_server::META_READAHEAD_MAX, get: f2fs_server::meta_readahead_get, set: f2fs_server::meta_readahead_set },
     // Longest wait of an fsync for others to join its checkpoint.
+    #[cfg(feature = "f2fs")]
     Param { module: "f2fs", name: "fsync_delay_ms", max: 10_000, get: f2fs_server::fsync_delay_ms_get, set: f2fs_server::fsync_delay_ms_set },
 ];
 

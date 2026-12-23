@@ -111,3 +111,40 @@ fn open_files_follow_their_name() {
     assert_eq!(t.op(VFS_UNLINK, &["/d/long-name-of-a"], &[]), 0);
     assert_eq!(t.name(b), "/d/long-name-of-a (deleted)");
 }
+
+/// An unmount that found no open file lets none in: an open waits, and goes on or finds nothing, as the unmount ends.
+#[test]
+fn no_open_during_an_unmount() {
+    let t = T::new();
+    let f = t.open("/f", CREAT);
+    assert!(f >= 0 && !t.sv.end_opens());
+    let g = t.open("/f", 0);
+    assert!(g >= 0, "a refused unmount changes nothing");
+    for f in [f, g] { assert_eq!(t.sv.close_direct(f as u64), 0); }
+    for gone in [false, true] {
+        assert!(t.sv.end_opens());
+        let waits = std::sync::atomic::AtomicBool::new(true);
+        std::thread::scope(|s| {
+            let o = s.spawn(|| { let f = t.sv.open_direct(&t.h, b"/f", 0, 1); waits.store(false, std::sync::atomic::Ordering::SeqCst); f });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(waits.load(std::sync::atomic::Ordering::SeqCst) && t.sv.open_files() == 0);
+            if gone { t.sv.shutdown(); } else { t.sv.opens_again(); }
+            let r = o.join().unwrap().unwrap();
+            if gone { assert_eq!(r, -2); } else { assert_eq!(t.sv.close_direct(r as u64), 0); }
+        });
+    }
+    // A mount that goes with a file open.
+    let t = T::new();
+    assert!(t.open("/f", CREAT) >= 0 && !t.sv.end_opens());
+    t.sv.no_more_opens();
+    t.sv.shutdown();
+    assert_eq!((t.open("/f", 0), t.sv.open_files()), (-2, 0));
+    // Opens and unmounts at once: never a file open once the unmount has begun.
+    let t = T::new();
+    let f = t.open("/f", CREAT);
+    t.sv.close_direct(f as u64);
+    std::thread::scope(|s| {
+        for _ in 0..3 { s.spawn(|| for _ in 0..5000 { let f = t.sv.open_direct(&t.h, b"/f", 0, 1).unwrap(); assert!(f >= 0); t.sv.close_direct(f as u64); }); }
+        s.spawn(|| for _ in 0..5000 { if t.sv.end_opens() { assert_eq!(t.sv.open_files(), 0); t.sv.opens_again(); } });
+    });
+}

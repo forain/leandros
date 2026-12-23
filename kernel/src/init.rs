@@ -126,7 +126,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         }
     }
     crate::fstype::init();
-    f2fs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
+    crate::f2fsfs::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     memfs_server::set_cmdline(crate::boot_cmdline().unwrap_or(""));
     // /dev is a memfs instance (docs/design/devtmpfs.md).
     vfs_server::devtmpfs::set_cmdline(crate::boot_cmdline().unwrap_or(""));
@@ -323,16 +323,16 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         part_del: |i, pno| drivers::blkdev::part_del(i, pno),
         rescan: |i| drivers::blkdev::rescan(i).is_ok(),
         part_mounted: |i, pno| drivers::blkdev::part_indices(i).into_iter().any(|x| {
-            (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
+            (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (crate::f2fsfs::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
         mounted_hits: |i, off, len| core::iter::once(i).chain(drivers::blkdev::part_indices(i)).any(|x| {
             drivers::blkdev::describe(x).map_or(false, |d| off < d.start_bytes.saturating_add(d.bytes) && d.start_bytes < off.saturating_add(len))
-                && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
+                && (crate::f2fsfs::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
         start_stop: |i, cdb| {
             let Some(op) = drivers::blockdev::start_stop_op(&cdb) else { return -25 };
             let _claim = if op & 1 == 0 { match drivers::blkdev::claim_eject(i) { Some(c) => Some(c), None => return -16 } } else { None };
-            let mounted = |x: usize| f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x);
+            let mounted = |x: usize| crate::f2fsfs::dev_mounted(x) || crate::fstype::dev_mounted(x);
             // Linux lets a disk go with its mounts (only a CD drive answers EBUSY); here nothing is lost by accident.
             if op & 1 == 0 && (drivers::blkdev::busy_range(i).is_some() || mounted(i) || drivers::blkdev::part_indices(i).into_iter().any(mounted)) { return -16; }
             drivers::blkdev::start_stop(i, op)

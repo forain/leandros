@@ -1,5 +1,5 @@
 //! `f2fstest damage MNT`: MNT is a volume that f2fsdamagetest.py made and changed. `bad` and `far` have a wrong address in their
-//! second block, `comp` is marked as compressed, `tail` has 1000 bytes of inline data, `good` is an ordinary file. The files are
+//! second block, `comp` is marked as compressed, `tail` and `inl` have 1000 bytes of inline data, `good` is an ordinary file. The files are
 //! full of their first letter. The requests that meet damage fail, and the volume goes on.
 
 use leandros_libc::*;
@@ -14,6 +14,8 @@ use crate::churn::{out, out_dec, errno, path};
 #[cfg(not(target_arch = "aarch64"))] const NR_PWRITE: usize = 18;
 #[cfg(target_arch = "aarch64")] const NR_FSYNC: usize = 82;
 #[cfg(not(target_arch = "aarch64"))] const NR_FSYNC: usize = 74;
+#[cfg(target_arch = "aarch64")] const NR_FALLOCATE: usize = 47;
+#[cfg(not(target_arch = "aarch64"))] const NR_FALLOCATE: usize = 285;
 const EIO: i64 = 5;
 const EUCLEAN: i64 = 117;
 const EOPNOTSUPP: i64 = 95;
@@ -73,6 +75,25 @@ pub unsafe fn damage(dir: &[u8]) -> i32 {
     let g = trunc(p.as_ptr(), 9000);
     let r = io(NR_PREAD, fd, 16384, 0);
     check(b"and out of the inode", g == 0 && r == 9000 && all(0, 100, b't') && all(100, 9000, 0), r);
+    close(fd);
+
+    // Ranges of a file whose data is in its inode: the data moves out of it first.
+    let p = file(b"inl");
+    let fd = open(p.as_ptr(), O_RDWR, 0);
+    let range = |mode: usize, at: usize, n: usize| syscall4(NR_FALLOCATE, fd as usize, mode, at, n) as i64;
+    let r = range(0x02 | 0x01, 100, 200);
+    let g = io(NR_PREAD, fd, 2000, 0);
+    check(b"a hole in inline data", r == 0 && g == 1000 && all(0, 100, b'i') && all(100, 300, 0) && all(300, 1000, b'i'), r.min(g));
+    let r = range(0x10, 900, 700);
+    let g = io(NR_PREAD, fd, 2000, 0);
+    check(b"zeros over its end", r == 0 && g == 1600 && all(300, 900, b'i') && all(900, 1600, 0), r.min(g));
+    let r = range(0, 1000, 11000);
+    let s = fsync(fd);
+    let g = io(NR_PREAD, fd, 16384, 0);
+    check(b"space behind it", r == 0 && s == 0 && g == 12000 && all(0, 100, b'i') && all(300, 900, b'i') && all(900, 12000, 0), r.min(s).min(g));
+    let r = range(0x02 | 0x01, 0, 12000);
+    let g = io(NR_PREAD, fd, 16384, 0);
+    check(b"and all of it a hole", r == 0 && g == 12000 && all(0, 12000, 0), r.min(g));
     close(fd);
 
     let p = file(b"good");

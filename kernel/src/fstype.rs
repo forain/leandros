@@ -192,6 +192,7 @@ pub fn init() {
         let _ = register(def("nfs", NODEV, Some(sc::mount_nfs), Some(umount_serve), Some(remount_serve)));
         let _ = register(def("nfs4", NODEV, Some(sc::mount_nfs4), Some(umount_serve), Some(remount_serve)));
     }
+    #[cfg(feature = "drv-f2fs-fs")]
     let _ = register(def("f2fs", 0, Some(sc::mount_f2fs), Some(sc::umount_f2fs), Some(sc::remount_f2fs)));
     for n in ["proc", "sysfs", "devtmpfs", "devpts", "mqueue", "cgroup2"] {
         // Alias-mounted trees: do_mount's alias path serves them; listed here for /proc/filesystems and fsopen.
@@ -678,7 +679,7 @@ pub fn finalize_serve_mounts() -> Vec<(alloc::string::String, fscore::syncer::Ou
     let loops = crate::loopdisk::newest_first();
     let on = |sv: &fscore::serve::Serve| dev_of_port(sv.port()).filter(|d| loops.contains(d));
     for &d in &loops {
-        if f2fs_server::dev_mounted(d) { f2fs_server::shutdown_on(Some(d)); }
+        if crate::f2fsfs::dev_mounted(d) { crate::f2fsfs::shutdown_on(Some(d)); }
         out.extend(finalize_now(finalizable().into_iter().filter(|sv| on(sv) == Some(d)).collect(), left()));
     }
     out.extend(finalize_now(finalizable().into_iter().filter(|sv| on(sv).is_none()).collect(), left()));

@@ -140,8 +140,8 @@ fn scan(port: u32, repair: bool, rep: &mut Report, fixes: &mut alloc::vec::Vec<(
     loop {
         if sched::signal::has_deliverable_signal() { return Err(("interrupted (nothing written)", -4)); }
         {
-            let mut mounts = lock_mounts();
-            let Some(ms) = mounts.iter_mut().flatten().find(|m| m.port == port) else { return Err(("the volume is gone", -22)) };
+            let Some(mut g) = lock_vol(port) else { return Err(("the volume is gone", -22)) };
+            let ms = &mut *g;
             if last == 0 {
                 if repair && io_err(ms.dev) { return Err(("repair refused (I/O error mount)", -5)); }
                 if repair && ms.read_only { return Err(("repair refused (read-only mount)", -30)); }
@@ -182,8 +182,8 @@ fn scan(port: u32, repair: bool, rep: &mut Report, fixes: &mut alloc::vec::Vec<(
 fn fix(port: u32, rep: &mut Report, fixes: &mut alloc::vec::Vec<(u32, u32, u32)>) -> (&'static str, i32) {
     if rep.other != 0 { return ("repair refused (other damage, nothing written)", -117); }
     if fixes.is_empty() { return ("nothing to repair", 0); }
-    let mut mounts = lock_mounts();
-    let Some(ms) = mounts.iter_mut().flatten().find(|m| m.port == port) else { return ("the volume is gone", -22) };
+    let Some(mut g) = lock_vol(port) else { return ("the volume is gone", -22) };
+    let ms = &mut *g;
     if ms.read_only { return ("repair refused (read-only mount)", -30); }
     let mut other = 0;
     fixes.retain_mut(|e| match classify(ms, e.0) {

@@ -36,6 +36,8 @@ fn kernel_like() {
 }
 
 /// A RAM disk that can record what is written, block by block.
+/// Block that cannot be read (of any disk).
+static UNREADABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
 struct Disk { data: Lock<Vec<u8>>, log: Lock<Option<Vec<(usize, Vec<u8>)>>> }
 impl Disk {
     fn image(&self) -> Vec<u8> { self.data.lock().unwrap().clone() }
@@ -45,6 +47,7 @@ impl BlockDevice for Disk {
     fn capacity_sectors(&self) -> u64 { self.data.lock().unwrap().len() as u64 / 4096 }
     fn read_sectors(&self, lba: u64, b: &mut [u8]) -> core::result::Result<(), BlkErr> {
         let o = lba as usize * 4096;
+        if (lba as usize..lba as usize + b.len() / 4096).contains(&UNREADABLE.load(core::sync::atomic::Ordering::Relaxed)) { return Err(BlkErr::Io); }
         b.copy_from_slice(&self.data.lock().unwrap()[o..o + b.len()]);
         Ok(())
     }
@@ -109,6 +112,9 @@ fn on_the_host() {
     kernel_like();
     rename_exchange();
     full_volume();
+    full_reservation();
+    torn_linux_checkpoint();
+    volumes_do_not_wait();
     overlay_replaces_a_whiteout_in_one_step();
 }
 
@@ -196,6 +202,8 @@ fn full_volume() {
     let n = write(big, hb, at, buf.len()).unwrap();
     assert!((8..=9).contains(&(n / BLOCK_SIZE)) && n % BLOCK_SIZE == 0, "{n}");
     at = fill(big, hb, at + n as u64);
+    let left = f.statfs().unwrap().bfree;
+    assert!(left < 64, "statfs promises {left} blocks on a full volume");
 
     let before = f.getattr(small).unwrap();
     let far = 8u64 << 20; // needs a node block, too
@@ -211,7 +219,7 @@ fn full_volume() {
     assert_eq!((write(small, hs, 0, 0), write(old, ho, 0, BLOCK_SIZE)), (Ok(0), Ok(BLOCK_SIZE))); // needs no block
     assert_eq!(f.getattr(big).unwrap().size, at);
 
-    // A reservation that does not fit whole, and a write into it that finds no block.
+    // A reservation that does not fit, and a write to its place.
     assert_eq!(f.fallocate_fh(rest, hr, 0, 0, far, &cx()), Err(ENOSPC));
     let held = f.getattr(rest).unwrap().size;
     assert_eq!(write(rest, hr, 0, BLOCK_SIZE), Err(ENOSPC));
@@ -223,6 +231,194 @@ fn full_volume() {
     for n in names { f.unlink(r, n.as_bytes(), false, &cx()).unwrap(); }
     assert_eq!(free(), all, "blocks are missing");
     tmp.fsck(&disk.image(), "an emptied volume");
+}
+
+/// fallocate takes what statfs shows, and every block it reserved can be written: also when the free blocks between old inodes are
+/// no use to data, and new files take all the node blocks they can get in between.
+fn full_reservation() {
+    let tmp = Tmp::new();
+    let (disk, f, _) = mount_image(tmp.mkfs());
+    let r = f.root();
+    let big = mk(&f, r, "big", false);
+    let h = f.open(big, 1, &cx()).unwrap().0;
+    let all = f.statfs().unwrap().bfree;
+    let reserve = || {
+        assert_eq!(f.fallocate_fh(big, h, 0, 0, 64 << 20, &cx()), Err(ENOSPC));
+        f.getattr(big).unwrap().size / BLOCK_SIZE as u64
+    };
+    let (end, left) = (reserve(), f.statfs().unwrap().bfree);
+    assert!(end + 64 > all && left < 64, "{end} of {all} reserved, {left} left");
+    f.setattr(big, &SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() }, &cx()).unwrap();
+
+    // Inodes in three segments, all but the first few gone again; the directory keeps the room for their names.
+    for i in 0..1200 { mk(&f, r, &format!("n{i}"), false); }
+    for i in 0..1200 { f.unlink(r, format!("n{i}").as_bytes(), false, &cx()).unwrap(); }
+    f.sync_fs(true).unwrap();
+    let end = reserve();
+    let mut n = 0;
+    while n < 1200 {
+        match f.create(r, format!("n{n}").as_bytes(), NewNode::Reg, 0o644, &cx()) { Ok(_) => n += 1, Err(e) => { assert_eq!(e, ENOSPC); break } }
+    }
+    assert!(n > 100 && n < 1200, "{n} files beside the reservation");
+    let buf = vec![0xA5u8; BLOCK_SIZE];
+    for i in 0..end {
+        assert_eq!(f.write_file(big, h, i * BLOCK_SIZE as u64, buf.as_ptr(), BLOCK_SIZE, &cx()), Ok(BLOCK_SIZE), "block {i} of {end}");
+    }
+    f.sync_fs(true).unwrap();
+    tmp.fsck(&disk.image(), "a written reservation");
+    f.release(big, h);
+}
+
+/// Linux writes the commit block of its checkpoint first and the pack's last block last. A pack whose blocks do not both
+/// have their CRC and the same version is not finished: the older one counts, and the volume can be written on it.
+fn torn_linux_checkpoint() {
+    const B: usize = BLOCK_SIZE;
+    fn put(img: &mut [u8], at: usize, b: &[u8; B]) { img[at * B..][..B].copy_from_slice(b); }
+    fn get(img: &[u8], at: usize) -> [u8; B] { img[at * B..][..B].try_into().unwrap() }
+    fn version(img: &[u8]) -> i32 {
+        after_crash_on(img, |port| lock_vol(port).unwrap().cp.ver as i32)
+    }
+    fn mounts(img: &[u8]) -> bool {
+        match unsafe { fork() } {
+            0 => {
+                let d: &'static Disk = Box::leak(Box::new(Disk { data: Lock::new(img.to_vec()), log: Lock::new(None) }));
+                let r = std::panic::catch_unwind(|| crate::mount(drivers::blkdev::register(d).unwrap(), "/m", 0).is_some() as i32);
+                unsafe { _exit(r.unwrap_or(99)) }
+            }
+            pid => { let mut st = 0; unsafe { assert_eq!(waitpid(pid, &mut st, 0), pid) }; assert_eq!(st & 0x7F, 0); assert!(st >> 8 < 2); st >> 8 == 1 }
+        }
+    }
+    let tmp = Tmp::new();
+    let new = tmp.mkfs();
+    let sb = SbInfo::parse(&get(&new, 0)).unwrap();
+    let (p0, len) = (sb.cp_blkaddr as usize, (sb.seg_cnt_ckpt / 2 * sb.blocks_per_seg) as usize);
+    // A checkpoint as Linux writes it over one of ours: the next version, everything else as it was, our copy of the version too.
+    let linux = |img: &[u8], from: usize, to: usize, ver: u64| {
+        let mut img = img.to_vec();
+        img.copy_within(from * B..(from + len) * B, to * B);
+        let mut c = get(&img, from);
+        w64(&mut c, CP_VER, ver);
+        durable::cp_seal(&mut c);
+        put(&mut img, to, &c);
+        put(&mut img, to + r32(&c, CP_PACK_TOTAL) as usize - 1, &c);
+        img
+    };
+    let p1 = p0 + len;
+    let two = linux(&new, p0, p1, 2);
+    let three = linux(&two, p1, p0, 3);
+    let last = |img: &[u8], at: usize| at + r32(&get(img, at), CP_PACK_TOTAL) as usize - 1;
+    // (the import of a checkpoint of Linux is a checkpoint itself)
+    assert_eq!((version(&new), version(&two), version(&three)), (1, 3, 4));
+
+    for (whole, before, at, old) in [(&two, &new, p1, 1), (&three, &two, p0, 3)] {
+        // The power went before the last block: it is the one of the checkpoint this pack had before, or of none.
+        let (mut torn, z) = (whole.clone(), last(whole, at));
+        put(&mut torn, z, &get(before, z));
+        assert_eq!(version(&torn), old, "old last block");
+        put(&mut torn, z, &[0; B]);
+        assert_eq!(version(&torn), old, "no last block");
+        // One of the two is damaged, or the length leads out of the pack.
+        for x in [at, z] {
+            let mut bad = whole.clone();
+            bad[x * B + 300] ^= 1;
+            assert_eq!(version(&bad), old, "wrong CRC in block {x}");
+        }
+        for total in [0, 2, sb.blocks_per_seg + 1, u32::MAX] {
+            let mut bad = whole.clone();
+            let mut c = get(&bad, at);
+            w32(&mut c, CP_PACK_TOTAL, total);
+            durable::cp_seal(&mut c);
+            put(&mut bad, at, &c);
+            assert_eq!(version(&bad), old, "a pack of {total} blocks");
+        }
+        // Written on, from the older one.
+        let (disk, f, _) = mount_image(torn);
+        mk(&f, f.root(), "after", false);
+        f.sync_fs(true).unwrap();
+        let img = disk.image();
+        tmp.fsck(&img, "after a torn checkpoint");
+        assert_eq!(after_crash(&img, |f| lk(f, f.root(), "after").is_some() as i32), 1);
+    }
+    // The last block cannot be read: with or without a finished checkpoint beside it, the volume can be looked at only.
+    let state = |img: &[u8]| after_crash_on(img, |port| {
+        let m = lock_vol(port).unwrap();
+        m.cp.ver as i32 * 2 + m.read_only as i32
+    });
+    let mut alone = two.clone();
+    alone[p0 * B..][..B].fill(0);
+    for (img, at, ver) in [(&three, p0, 2), (&alone, p1, 2)] {
+        UNREADABLE.store(last(img, at), core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(state(img), ver * 2 + 1, "unreadable last block");
+    }
+    UNREADABLE.store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
+
+    // The CRC in front of the version bitmaps: checked as well, in both blocks.
+    let mut large = two.clone();
+    let mut c = get(&large, p1);
+    let fl = r32(&c, CP_CKPT_FLAGS) | cpflags::CP_LARGE_NAT_BITMAP_FLAG;
+    w32(&mut c, CP_CKPT_FLAGS, fl);
+    w32(&mut c, durable::CP_CHKSUM_FIELD, CP_VER_BITMAP as u32);
+    let crc = durable::large_nat_crc(&c);
+    w32(&mut c, CP_VER_BITMAP, crc);
+    for at in [p1, last(&two, p1)] { put(&mut large, at, &c); }
+    assert_eq!(state(&large), 2 * 2 + 1, "large bitmap");
+    for x in [p1, last(&two, p1)] {
+        let mut bad = large.clone();
+        bad[x * B + 300] ^= 1;
+        assert_eq!(state(&bad), 1 * 2, "large bitmap, wrong CRC in block {x}");
+    }
+
+    // A checkpoint of ours whose journal is damaged, beside the pack mkfs left as version 0: not that one, and read-only.
+    let (disk, f, _) = mount_image(new.clone());
+    mk(&f, f.root(), "file", false);
+    f.sync_fs(true).unwrap();
+    let mut img = disk.image();
+    assert!(r64(&get(&img, p1), CP_VER) == 2 && r32(&get(&img, p1), durable::CPJ_BLOCKS_OFF) > 0);
+    img[p0 * B..][..B].fill(0);
+    assert_eq!(state(&img) >> 1, 2);
+    img[(p1 + 1 + sb.cp_payload as usize) * B + 100] ^= 1;
+    assert_eq!(state(&img), 2 * 2 + 1, "damaged journal");
+    // With a whole checkpoint before it: that one, read-only as well, and nothing is written.
+    let (disk, f, _) = mount_image(new.clone());
+    for n in ["one", "two"] {
+        mk(&f, f.root(), n, false);
+        f.sync_fs(true).unwrap();
+    }
+    let mut img = disk.image();
+    for (at, ver) in [(p1, 2), (p0, 3)] {
+        assert!(r64(&get(&img, at), CP_VER) == ver && r32(&get(&img, at), durable::CPJ_BLOCKS_OFF) > 0);
+    }
+    assert_eq!(state(&img) >> 1, 3);
+    img[(p0 + 1 + sb.cp_payload as usize) * B + 100] ^= 1;
+    assert_eq!(state(&img), 2 * 2 + 1, "damaged journal beside a whole checkpoint");
+    let (disk, f, _) = mount_image(img.clone());
+    assert!(f.create(f.root(), b"three", NewNode::Reg, 0o644, &cx()).is_err_and(|e| e == EROFS));
+    let _ = f.sync_fs(true);
+    assert!(disk.image() == img, "a read-only mount wrote");
+
+    // No finished checkpoint at all.
+    let mut none = two.clone();
+    for at in [p0, p1] { none[at * B + 300] ^= 1; }
+    assert!(mounts(&two) && !mounts(&none));
+}
+
+/// Work on one volume goes on while another one's lock is held (this process cannot sleep: waiting for it would hang here).
+fn volumes_do_not_wait() {
+    let tmp = Tmp::new();
+    let ((_, a, pa), (disk, b, pb)) = (mount_image(tmp.mkfs()), mount_image(tmp.mkfs()));
+    {
+        let held = lock_vol(pa).unwrap();
+        mk(&b, b.root(), "other", false);
+        b.sync_fs(true).unwrap();
+        // A third one is mounted meanwhile, and closes for the held one wait in a queue of its own.
+        let (_, c, pc) = mount_image(disk.image());
+        assert!(lk(&c, c.root(), "other").is_some() && pc != pb);
+        assert!(vol::try_lock_vol(pa).is_err() && vol::try_lock_vol(pb).is_ok_and(|g| g.is_some()));
+        assert_eq!(held.port, pa);
+    }
+    mk(&a, a.root(), "own", false);
+    assert!(lk(&b, b.root(), "own").is_none());
+    assert!(lock_vol(u32::MAX).is_none() && lock_dev(usize::MAX - 1).is_none());
 }
 
 fn rename_exchange() {

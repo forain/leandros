@@ -9,6 +9,7 @@
 #![no_std]
 extern crate alloc;
 
+#[cfg(feature = "f2fs")]
 pub mod f2fs;
 pub mod devtree;
 mod dmi;
@@ -83,6 +84,7 @@ pub fn mount(rpi5: bool) -> isize {
     fs.set_waker(|ino| sched::wake_poll_key_soon(sched::poll_key(sched::poll_class::SYSFS, ino as u32)));
     tree::build(&fs, rpi5);
     kern::build(&fs);
+    #[cfg(feature = "f2fs")]
     f2fs::build(&fs);
     dmi::build(&fs);
     usb::build(&fs);

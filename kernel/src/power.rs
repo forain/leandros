@@ -239,7 +239,7 @@ fn shutdown_prepare(state: u8) {
     for (name, o) in crate::fstype::finalize_serve_mounts() {
         plog(&alloc::format!("finalize {}: {:?}", name, o));
     }
-    let n = f2fs_server::shutdown_all();
+    let n = crate::f2fsfs::shutdown_all();
     serial_print_str("[POWER] filesystems synced; ");
     crate::print_number(n as u32);
     serial_print_str(" f2fs volume(s) committed with a clean-unmount checkpoint (the rest were already read-only)\n");

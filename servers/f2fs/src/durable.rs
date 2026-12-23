@@ -69,7 +69,7 @@ use alloc::vec::Vec;
 /// this design (the commit block then carries a CRC32 at `CP_CRC_OFF`).
 pub(crate) const CPJ_MAGIC: u32 = 0x314A_504C;
 pub(crate) const CPJ_MAGIC_OFF: usize = 3072;
-const CPJ_BLOCKS_OFF: usize = 3076;
+pub(crate) const CPJ_BLOCKS_OFF: usize = 3076;
 const CPJ_COUNT_OFF: usize = 3080;
 const CPJ_CRC_OFF: usize = 3084;
 const CPJ_NEXT_OFF: usize = 3088;
@@ -115,6 +115,12 @@ pub(crate) fn cp_tail(b: &[u8; BLOCK_SIZE]) -> u32 {
 }
 /// Linux's f2fs_crc32 over `data`.
 pub(crate) fn linux_crc(data: &[u8]) -> u32 { !crc32_upd(!F2FS_MAGIC, data) }
+/// Linux's checksum of a commit block that has it in front of the version bitmaps (`CP_LARGE_NAT_BITMAP_FLAG`): of all but
+/// the four bytes it is in (`f2fs_checkpoint_chksum`).
+pub(crate) fn large_nat_crc(b: &[u8; BLOCK_SIZE]) -> u32 {
+    let c = crc32_upd(!F2FS_MAGIC, &b[..crate::CP_VER_BITMAP]);
+    !crc32_upd(c, &b[crate::CP_VER_BITMAP + 4..])
+}
 /// Commit block written before lane f2fscrc (zlib CRC, full-size pack)?
 pub(crate) fn cp_is_legacy(b: &[u8; BLOCK_SIZE]) -> bool { r32(b, CP_CHKSUM_FIELD) != CP_CRC_OFF as u32 }
 /// Stamp `checksum_offset` and the Linux CRC into a finished commit block.
@@ -505,7 +511,7 @@ fn dw(dev: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
     if !crash_pass(dev, 1) { return false; }
     let t0 = sched::monotonic_ns();
     let r = virtio_blk::write_block(dev, blk, buf);
-    crate::io_charge(crate::IO_WRITE, t0);
+    crate::io_charge(dev, crate::IO_WRITE, t0);
     r
 }
 
@@ -517,7 +523,7 @@ fn dw_commit(dev: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
     if !crash_pass(dev, 1) { return false; }
     let t0 = sched::monotonic_ns();
     let r = virtio_blk::write_blocks_flags(dev, blk, buf, drivers::blockdev::WRITE_FUA | drivers::blockdev::WRITE_PREFLUSH);
-    crate::io_charge(crate::IO_WRITE, t0);
+    crate::io_charge(dev, crate::IO_WRITE, t0);
     r
 }
 
@@ -616,7 +622,7 @@ fn dws(dev: usize, blk: u64, data: &[u8], cmds: &mut u32) -> bool {
                 ok &= virtio_blk::write_block(dev, at + j as u64, b.try_into().unwrap());
             }
         }
-        crate::io_charge(crate::IO_WRITE, t0c);
+        crate::io_charge(dev, crate::IO_WRITE, t0c);
     }
     ok
 }
@@ -696,7 +702,7 @@ impl<'a> WB<'a> {
                 }
                 self.ok &= ok;
             }
-            crate::io_charge(crate::IO_WRITE, self.t0);
+            crate::io_charge(self.dev, crate::IO_WRITE, self.t0);
             self.pieces.clear();
         }
         self.ok
@@ -726,7 +732,7 @@ fn dflush(dev: usize) -> bool {
     if crash_dead(dev) { return false; }
     let t0 = sched::monotonic_ns();
     let r = virtio_blk::flush(dev);
-    crate::io_charge(crate::IO_FLUSH, t0);
+    crate::io_charge(dev, crate::vol::IO_FLUSH, t0);
     r
 }
 
@@ -1739,8 +1745,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
                 seal_rec: Vec<u8>, seal_at: u64, nb: Vec<(u32, u32)>, fl_bound: Vec<u32>, flushed_mode: bool,
                 tail: Option<(u32, u32, u32, Box<[u8; BLOCK_SIZE]>)>, need: u32, evicted: bool }
     let p1 = {
-        let mut mounts = lock_mounts();
-        let ms = mounts.iter_mut().flatten().find(|m| m.port == port)?;
+        let mut g = lock_vol(port)?;
+        let ms = &mut *g;
         if ms.read_only { return Some(Ok(())); }
         // R2: after a fail-stop (I/O-error state) no record is written and the fsync fails.
         if io_err(ms.dev) { return Some(Err(())); }
@@ -2025,8 +2031,8 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
     }
     s.wb_inflight.store(false, atomic::Ordering::Release);
     // Phase 3.
-    let mut mounts = lock_mounts();
-    if let Some(ms) = mounts.iter_mut().flatten().find(|m| m.port == port) {
+    if let Some(mut g) = lock_vol(port) {
+        let ms = &mut *g;
         for (start, data) in &p1.runs {
             for q in 0..(data.len() / BLOCK_SIZE) as u64 {
                 if let Some(i) = ms.cache.find(start + q) {
@@ -2070,7 +2076,6 @@ pub(crate) fn fsync_rf(port: u32, ino: u32) -> Option<Result<(), ()>> {
             if ok { ms.dur.lx_flushed = true; } else { ms.dur.lx_open = false; }
         }
     }
-    drop(mounts);
     if torn { return Some(Err(())); }
     if ok {
         RF_COUNT.fetch_add(1, atomic::Ordering::Relaxed);

@@ -31,11 +31,12 @@ fn sleep_until(deadline: u64) {
     }
 }
 
+extern "C" {
+    fn arch_interrupt_save() -> usize;
+    fn arch_interrupt_restore(flags: usize);
+}
+
 fn task() -> ! {
-    extern "C" {
-        fn arch_interrupt_save() -> usize;
-        fn arch_interrupt_restore(flags: usize);
-    }
     let mut last = sched::monotonic_ns();
     let mut pc_last = mm::pagecache::stats();
     loop {
@@ -56,7 +57,7 @@ fn task() -> ! {
             // Commit f2fs changes older than its checkpoint spacing (lane fsio:
             // checkpoints are no longer forced every 16 mutating requests).
             let f = unsafe { arch_interrupt_save() };
-            f2fs_server::writeback_tick();
+            crate::f2fsfs::writeback_tick();
             unsafe { arch_interrupt_restore(f) };
         }
         let now = sched::monotonic_ns();
@@ -65,36 +66,9 @@ fn task() -> ! {
         let f = unsafe { arch_interrupt_save() };
         drivers::usb_storage::stats_report(window);
         isoch_report(window);
-        let w = f2fs_server::mount_lock_window();
         unsafe { arch_interrupt_restore(f) };
-        let (cps, fsyncs, shared, throttled, fsync_pid) = f2fs_server::checkpoint_window();
-        let locked_io = f2fs_server::locked_io_window();
-        let (fetches, fshared, stale, gave_up, abandoned, fetch_max_ms) = f2fs_server::noio_window();
-        let (batched, miss_extra) = f2fs_server::noio_batch_window();
-        if w.waits != 0 || w.hold_max_ns >= 100_000_000 || cps != 0 || locked_io != 0 || fetches != 0 {
-            let mut s = alloc::string::String::new();
-            let _ = core::fmt::Write::write_fmt(&mut s, format_args!(
-                "[fslock] F2FS_MOUNTS {} ms: {} acquisitions, {} waited (avg {} ms, max {} ms), held total {} ms (max {} ms); {} block requests under it, {} reads for it unlocked (max {} ms, {} shared, {} stale, {} gave up, {} abandoned, {} batched into an earlier pass of {} extra misses); {} checkpoints, {} fsyncs ({} shared, last pid {}), {} throttled; last klog flush {} ms\n",
-                window / 1_000_000, w.acquires, w.waits,
-                w.wait_ns / w.waits.max(1) / 1_000_000, w.wait_max_ns / 1_000_000,
-                w.hold_ns / 1_000_000, w.hold_max_ns / 1_000_000, locked_io,
-                fetches, fetch_max_ms, fshared, stale, gave_up, abandoned, batched, miss_extra, cps, fsyncs, shared, fsync_pid, throttled,
-                crate::klog::LAST_FLUSH_NS.load(core::sync::atomic::Ordering::Relaxed) / 1_000_000));
-            crate::stat_line(s.as_bytes());
-        }
-        // Who fsyncs what, and what the checkpoints wrote (lane fsyncbatch).
-        // Like Linux, a routine fsync prints nothing on the console (the
-        // persistent log writer fsyncs every ~10 s): the summary goes to the
-        // kernel log only (dmesg, klog.persist); `fsync.console=1` on the
-        // kernel command line prints it on the console too. Counters stay in
-        // /proc/f2fsstat.
-        if let Some(s) = f2fs_server::fsync_report(window) {
-            if crate::cmdline_knob("fsync.console") == Some("1") {
-                crate::stat_line(s.as_bytes());
-            } else {
-                crate::klog::push_bytes(s.as_bytes());
-            }
-        }
+        #[cfg(feature = "drv-f2fs-fs")]
+        f2fs_report(window);
         pcache_report(window, &mut pc_last);
     }
 }
@@ -257,4 +231,40 @@ pub extern "C" fn kernel_drm_fence_hold_get() -> u32 {
 #[no_mangle]
 pub extern "C" fn kernel_drm_fence_hold_set(on: u32) {
     drivers::vgpu::fence_hold_set(on);
+}
+
+/// The f2fs mount lock, checkpoints and fsyncs of the last window.
+#[cfg(feature = "drv-f2fs-fs")]
+fn f2fs_report(window: u64) {
+    let f = unsafe { arch_interrupt_save() };
+    let w = crate::f2fsfs::mount_lock_window();
+    unsafe { arch_interrupt_restore(f) };
+    let (cps, fsyncs, shared, throttled, fsync_pid) = crate::f2fsfs::checkpoint_window();
+    let locked_io = crate::f2fsfs::locked_io_window();
+    let (fetches, fshared, stale, gave_up, abandoned, fetch_max_ms) = crate::f2fsfs::noio_window();
+    let (batched, miss_extra) = crate::f2fsfs::noio_batch_window();
+    if w.waits != 0 || w.hold_max_ns >= 100_000_000 || cps != 0 || locked_io != 0 || fetches != 0 {
+        let mut s = alloc::string::String::new();
+        let _ = core::fmt::Write::write_fmt(&mut s, format_args!(
+            "[fslock] F2FS_MOUNTS {} ms: {} acquisitions, {} waited (avg {} ms, max {} ms), held total {} ms (max {} ms); {} block requests under it, {} reads for it unlocked (max {} ms, {} shared, {} stale, {} gave up, {} abandoned, {} batched into an earlier pass of {} extra misses); {} checkpoints, {} fsyncs ({} shared, last pid {}), {} throttled; last klog flush {} ms\n",
+            window / 1_000_000, w.acquires, w.waits,
+            w.wait_ns / w.waits.max(1) / 1_000_000, w.wait_max_ns / 1_000_000,
+            w.hold_ns / 1_000_000, w.hold_max_ns / 1_000_000, locked_io,
+            fetches, fetch_max_ms, fshared, stale, gave_up, abandoned, batched, miss_extra, cps, fsyncs, shared, fsync_pid, throttled,
+            crate::klog::LAST_FLUSH_NS.load(core::sync::atomic::Ordering::Relaxed) / 1_000_000));
+        crate::stat_line(s.as_bytes());
+    }
+    // Who fsyncs what, and what the checkpoints wrote (lane fsyncbatch).
+    // Like Linux, a routine fsync prints nothing on the console (the
+    // persistent log writer fsyncs every ~10 s): the summary goes to the
+    // kernel log only (dmesg, klog.persist); `fsync.console=1` on the
+    // kernel command line prints it on the console too. Counters stay in
+    // /proc/f2fsstat.
+    if let Some(s) = crate::f2fsfs::fsync_report(window) {
+        if crate::cmdline_knob("fsync.console") == Some("1") {
+            crate::stat_line(s.as_bytes());
+        } else {
+            crate::klog::push_bytes(s.as_bytes());
+        }
+    }
 }

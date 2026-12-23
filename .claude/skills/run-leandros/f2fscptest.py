@@ -11,9 +11,9 @@ by the kernel (several checkpoints), then edited on the host between boots:
            the old data must read back; fsck-f2fs.py reports the unknown bit.
   onebad   the newest pack's CRC is corrupted: the mount must use the other
            pack (data of the earlier checkpoint present, volume writable).
-  bothbad  both packs' CRCs are corrupted: the kernel must not panic; it
-           logs "both checkpoint packs fail their checks" and mounts the
-           newer (or refuses); the machine stays alive either way.
+  bothbad  both packs' CRCs are corrupted: the mount must be refused, as on
+           Linux, with the log line "both checkpoint packs fail their
+           checks", no panic, and the image must be unchanged.
   legacy   a fresh volume whose superblock `init_version` (both copies) is
            blanked, i.e. a legacy LeandrOS-format volume: the mount must be
            refused with the "unsupported legacy LeandrOS f2fs format" log
@@ -201,13 +201,16 @@ def main(argv):
     for b, p in ((b0, p0), (b1, p1)):
         p[4092] ^= 0xFF
         patch(img, b, p)
+    h0 = hashlib.sha256(open(img, "rb").read()).hexdigest()
     boot()
     r = mount()
     lg = dmesg()
     alive = "ALIVE" in run("echo ALIVE")
     check("bothbad: no panic, machine alive", alive and "panic" not in lg.lower(), r[-80:])
-    check("bothbad: logged", "both checkpoint packs fail their checks" in lg or "MOUNT_FAIL" in r, lg[-160:])
+    check("bothbad: refused", "MOUNT_FAIL" in r and "MOUNT_OK" not in r, r[-80:])
+    check("bothbad: logged", "both checkpoint packs fail their checks" in lg, lg[-160:])
     driver.cmd_stop()
+    check("bothbad: image untouched", hashlib.sha256(open(img, "rb").read()).hexdigest() == h0)
 
     # ---- legacy LeandrOS format: refused, untouched ----
     mkfs()
