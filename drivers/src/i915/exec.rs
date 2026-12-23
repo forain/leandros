@@ -136,7 +136,8 @@ static LEDGER: spin::Mutex<ctxslots::Ledger> = spin::Mutex::new(ctxslots::Ledger
 /// its user has as many contexts there as they may have (Linux: no room in the
 /// global GTT). Asked before the request gets its seqno.
 pub(super) fn admit(eng: usize, key: Key, uid: u32) -> Result<(), i32> {
-    if LEDGER.lock().admit(eng, key, uid, NSLOTS - NENG) { Ok(()) } else { Err(28) }
+    // Not for clients: the status pages and kernel contexts of the engines, and the render state.
+    if LEDGER.lock().admit(eng, key, uid, NSLOTS - (2 * NENG + 1)) { Ok(()) } else { Err(28) }
 }
 static READY: AtomicBool = AtomicBool::new(false);
 /// Kernel VA of each engine's status-page seqno dword (0: not ready), for
