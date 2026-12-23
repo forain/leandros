@@ -125,7 +125,8 @@ unsafe fn late(ty: usize) -> bool {
     ok &= a >= 0 && say(c, 4) && want(a) && say(c, 5) && say(a, 6) && want(c);
     ok &= take(a) == (3, Some(me)) && take(a) == (4, Some(UNKNOWN)) && take(a) == (5, Some(me)) && take(c) == (6, Some(me));
     close(c as i32);
-    if ty == 1 { ok &= take(a) == (0, Some([0; 3])); }
+    // End of the stream: the machine's root, which a user namespace may not map.
+    if ty == 1 { ok &= matches!(take(a), (0, Some(e)) if e == [0; 3] || e == UNKNOWN); }
     close(a as i32); close(l as i32);
     ok
 }
