@@ -425,6 +425,10 @@ impl Registry {
     pub fn rename(&self, prefix: &[u8], port: u32, new_prefix: &[u8]) -> bool {
         self.edit(prefix, port, |o| Self::clone_with(o, new_prefix.to_vec(), o.mnt_flags))
     }
+    /// Move a mount to a new prefix, where it has the flags `mnt_flags` from the first moment.
+    pub fn rename_with(&self, prefix: &[u8], port: u32, new_prefix: &[u8], mnt_flags: u32) -> bool {
+        self.edit(prefix, port, |o| Self::clone_with(o, new_prefix.to_vec(), mnt_flags))
+    }
     /// Longest-prefix route over the mounts served by a port (legacy filesystem servers).
     pub fn route_port(&self, path: &[u8]) -> Option<Route> {
         self.read(|s| s.covering(path, true).map(|m| m.route()))

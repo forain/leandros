@@ -4145,15 +4145,18 @@ pub fn mount_prefix_by_port(port: u32) -> Option<&'static str> {
 /// Move the registered mount at `old` to `new` (a mount of the same volume stays visible under a different mount point
 /// once the one it was made at is unmounted, lane f2fsdblmnt2): routing key, mount-table entry, the volume's `Serve` prefix
 /// and its flags. False when nothing is mounted at `old`.
-pub fn rename_mount(old: &str, port: u32, new: &'static str) -> bool {
+/// There it has the nosuid, nodev and noexec of `fl`; whether it is read-only stays.
+pub fn rename_mount(old: &str, port: u32, new: &'static str, fl: MountFlags) -> bool {
     let mut m = MOUNTS.lock();
     let Some(e) = m.iter_mut().find(|e| e.in_use && e.port == port && e.prefix == old) else { return false };
     // The volume accepts paths spelled with `new` before the router hands them out, and keeps accepting `old` (ops
     // routed before the move) after; open files' recorded paths are rebased (they name the volume, not `old`).
     let sv = fscore::serve::get(e.port);
     if let Some(sv) = &sv { sv.expect_prefix(new); }
-    if !reg().rename(old.as_bytes(), e.port, new.as_bytes()) { return false; }
-    e.prefix = new;
+    // The flags are in force before the first path leads to the new place.
+    serve_flags(port, fl);
+    if !reg().rename_with(old.as_bytes(), e.port, new.as_bytes(), reg_flags(e.rdonly, fl.nosuid)) { return false; } // being unmounted
+    (e.prefix, e.nosuid, e.noexec) = (new, fl.nosuid, fl.noexec);
     if let Some(sv) = &sv { sv.move_prefix(new); }
     fuse_pc_clear();
     recount_tmp_nested(&*m);

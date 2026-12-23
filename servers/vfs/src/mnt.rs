@@ -1801,10 +1801,10 @@ pub fn any_mountpoint_below(prefix: &[u8]) -> bool {
 
 /// The instance of `device` served at prefix `old` leaves it (its primary mount is being unmounted while the f2fs alias mounted at `mp`
 /// keeps it alive): the alias at `mp` becomes the instance's place, `new` = the backing path of the directory `mp` stands on.
-/// `f(new)` moves the mount registration; it runs with the alias table locked, so no path translates between the
+/// `f(new, flags)` moves the mount registration and gives it the `MNT_*` flags of the mount at `mp`; it runs with the alias table locked, so no path translates between the
 /// move and the retargeting of every other alias that showed `old`. False (nothing changed) when no such alias is left
 /// (it was unmounted meanwhile), `new` would lie inside the volume itself, or `f` refuses.
-pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8]) -> bool) -> bool {
+pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8], u8) -> bool) -> bool {
     let mut t = ALIASES.lock();
     let Some(idx) = t.iter().position(|a| a.mountpoint == mp && is_f2fs_of(a, old, device)) else { return false };
     // The directory the alias covers: `mp` translated through every OTHER alias.
@@ -1817,7 +1817,7 @@ pub fn promote(old: &[u8], device: &[u8], mp: &[u8], f: impl FnOnce(&[u8]) -> bo
         }
     }
     // Neither place may contain the other: a path under both would be ambiguous while ops routed before the move drain.
-    if under(&cur, old) || under(old, &cur) || !f(&cur) { return false; }
+    if under(&cur, old) || under(old, &cur) || !f(&cur, t[idx].kept()) { return false; }
     let gone = t.remove(idx);
     detach(gone.gen, gone.kept());
     // Another volume under the same name stays there, and so do its other mounts.
