@@ -3500,8 +3500,8 @@ unsafe fn test_inet_loopback_tcp() -> bool {
 /// that re-arms its listener trips on.
 ///
 /// Three assertions, ordered so that a wrong fix fails a specific one:
-///   (a) listen() before bind() is *still* EINVAL, so the fix cannot be "make
-///       listen() always succeed".
+///   (a) listen() before bind() gives the socket a port of its own
+///       (`inet_csk_listen_start`).
 ///   (b) the repeat listen() returns 0.
 ///   (c) the listener still accepts afterwards. This is the assertion that
 ///       catches the careless fix: re-running the listen path on the repeat
@@ -3511,15 +3511,17 @@ unsafe fn test_inet_loopback_tcp() -> bool {
 unsafe fn test_inet_listen_twice() -> bool {
     let name = b"inet_listen_twice\0";
 
-    // (a) A socket that never bound has no port, so listen() is EINVAL.
+    // (a) A socket that never bound gets a port and listens.
     let nb = raw_socket(AF_INET, SOCK_STREAM, 0);
     if nb < 0 { return report(name, false); }
     let nb_rc = raw_listen(nb, 8);
-    let nb_errno = get_errno();
+    let mut na = sockaddr_in::new([1, 1, 1, 1], 0);
+    let mut nlen: u32 = 16;
+    let named = raw_getsockname(nb, &mut na, &mut nlen);
     close(nb);
-    dbg2(b"[l2] listen-before-bind rc=%d errno=%d (want -1 22)\n\0",
-         nb_rc as i64, nb_errno as i64);
-    if nb_rc != -1 || nb_errno != EINVAL { return report(name, false); }
+    dbg2(b"[l2] listen-before-bind rc=%d port=%d (want 0 and not 0)\n\0",
+         nb_rc as i64, u16::from_be(na.sin_port) as i64);
+    if nb_rc != 0 || named != 0 || na.sin_port == 0 || na.sin_addr != [0; 4] { return report(name, false); }
 
     let srv = raw_socket(AF_INET, SOCK_STREAM, 0);
     if srv < 0 { return report(name, false); }
