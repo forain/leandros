@@ -533,6 +533,7 @@ ALONENEW = [
                 "host:kexecfdttest.py",
                 "host:kexectrybootest.py",
                 "host:stoplocktest.py",
+                "host:cadtest.py",
                 "host:kstackguardtest.py",
                 "host:kmodflushtest.py",
                 "host:kstackracetest.py",
@@ -1291,6 +1292,7 @@ SUITES = {
     "reboot": ["host:reboottest.py"],
     # lane rebootlock: reboot / power-off / kexec / panic while a stopped CPU holds the GPU, console and heap locks; the last log lines survive a restart (own boots).
     "stoplock": ["host:stoplocktest.py"],
+    "cad": ["host:cadtest.py"],  # Ctrl-Alt-Del on a text console: restart by init, then by the kernel (own boot)
     "stoprep": ["host:stoplocktest.py", "host:stackoverflowtest.py"] * 5,  # both failed once in a while. Opt-in.
     # lane piwdt: /dev/watchdog uapi + softdog reset (own boot) + host logic (sched/wdtcore-tests).
     "wdt": ["host:wdttest.py"],
@@ -1491,6 +1493,7 @@ HOST_TIMEOUTS = {"f2fsdamagetest.py": 900, "f2fstailtest.py": 2400, "f2fsreaderr
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
                  "f2fscptest.py": 900, "f2fsorphantest.py": 1800, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 HOST_TIMEOUTS["stoplocktest.py"] = 5400
+HOST_TIMEOUTS["cadtest.py"] = 1500
 HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a hanging shutdown
 HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
 HOST_TIMEOUTS["nvmemsixtest.py"] = 600

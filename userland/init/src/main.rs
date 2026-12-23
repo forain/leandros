@@ -478,26 +478,27 @@ unsafe fn wait_all_gone(ms: u64) -> bool {
 }
 
 /// SIGUSR2 is the kernel's "power off now" request to init (critical temperature, `hw_protection_poweroff`;
-/// sysvinit/busybox use it the same way). Init has no signal handlers: the signal is blocked from the start
-/// (a blocked signal is never dropped for a namespace init) and the main loop polls `rt_sigpending`.
+/// sysvinit/busybox use it the same way), SIGINT is Ctrl-Alt-Del. Init has no signal handlers: the signals are blocked
+/// from the start (a blocked signal is never dropped for a namespace init) and the main loop polls `rt_sigpending`.
 const SIGUSR2_BIT: u64 = 1 << 11;
+const SIGINT_BIT: u64 = 1 << 1;
 
-unsafe fn sigusr2_block() {
+unsafe fn requests_block() {
     const SIG_BLOCK: usize = 0;
-    let set: u64 = SIGUSR2_BIT;
+    let set: u64 = SIGUSR2_BIT | SIGINT_BIT;
     syscall4(nr::RT_SIGPROCMASK, SIG_BLOCK, &set as *const u64 as usize, 0, 8);
 }
 
-unsafe fn sigusr2_unblock() {
+unsafe fn requests_unblock() {
     const SIG_UNBLOCK: usize = 1;
-    let set: u64 = SIGUSR2_BIT;
+    let set: u64 = SIGUSR2_BIT | SIGINT_BIT;
     syscall4(nr::RT_SIGPROCMASK, SIG_UNBLOCK, &set as *const u64 as usize, 0, 8);
 }
 
-unsafe fn sigusr2_pending() -> bool {
+unsafe fn request_pending(bit: u64) -> bool {
     let mut set: u64 = 0;
     syscall2(nr::RT_SIGPENDING, &mut set as *mut u64 as usize, 8);
-    set & SIGUSR2_BIT != 0
+    set & bit != 0
 }
 
 // ── Critical battery ─────────────────────────────────────────────────────────
@@ -790,7 +791,7 @@ const DM_EXIT_NO_GPU: i32 = 78;
 
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const *const u8) -> i32 {
-    sigusr2_block();
+    requests_block();
     sched_yield();
     write_str("LeandrOS Init (PID 1) starting...\n");
 
@@ -930,9 +931,13 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8, _envp: *const
     let usr2_ignored = cmdline_has(b"thermal.test_noinit=1");
     if usr2_ignored { write_str("[init] thermal.test_noinit=1: ignoring SIGUSR2 and the battery\n"); }
     loop {
-        if !usr2_ignored && sigusr2_pending() {
+        if !usr2_ignored && request_pending(SIGUSR2_BIT) {
             write_str("[init] SIGUSR2 from the kernel (critical temperature or battery): power-off\n");
             shutdown_system(PowerAction::PowerOff, ctl);
+        }
+        if request_pending(SIGINT_BIT) {
+            write_str("[init] Ctrl-Alt-Del: reboot\n");
+            shutdown_system(PowerAction::Reboot, ctl);
         }
         if ctl >= 0 {
             if let Some(action) = initctl_poll(ctl, dm_pid, login_pid) {
@@ -2945,7 +2950,7 @@ unsafe fn out_flush() {
 unsafe fn fork() -> i32 {
     out_flush();
     let pid = libc_fork();
-    if pid == 0 { sigusr2_unblock(); } // children must not inherit init's SIGUSR2 block
+    if pid == 0 { requests_unblock(); } // children must not inherit init's blocked signals
     pid
 }
 

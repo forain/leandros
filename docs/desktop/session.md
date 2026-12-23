@@ -389,7 +389,7 @@ the timed-futex wake race, `accept4` flags). Read that section as history.
   org.freedesktop.portal.Documents` warning per login.
 - Not implemented: `locale -a` (so "Add language" lists nothing); `SetLocale` as a normal user is
   `AccessDenied`.
-- logind "block" inhibitors for shutdown are not enforced; no key generates Ctrl-Alt-Del yet;
+- logind "block" inhibitors for shutdown are not enforced;
   sleep states are unsupported.
 - The screenshot permission is per-user state in `xdg-permission-store`, so the first
   non-interactive screenshot asks once (upstream behaviour).

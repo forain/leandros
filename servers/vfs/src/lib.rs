@@ -4272,7 +4272,7 @@ fn proc_dir_on_synth(dir: &[u8]) -> bool { dir == b"/proc" || proc_synth_owned(d
 /// The files below /proc/sys. The synth mount owns all of them (and the directories) but for `fs/ovl_selftest`: values are the
 /// reader's (network, user and UTS namespace); `Fixed` ones never change, `Gen` ones come from `gen_proc_system_content`.
 #[derive(Clone, Copy)]
-enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Ipc(usize), Uts(bool), Gen, Fixed(&'static [u8]) }
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Ipc(usize), Uts(bool), Cad, Gen, Fixed(&'static [u8]) }
 impl SysK {
     /// Has a store; the others are 0444 and refuse to be opened for writing.
     fn writable(&self) -> bool { !matches!(self, SysK::Uts(_) | SysK::Gen | SysK::Fixed(_)) }
@@ -4291,6 +4291,7 @@ fn proc_sys_kind(path: &[u8], ns: u16) -> Option<SysK> {
         // Test-only (mm/src/kfail.rs): exists only when booted with kmem.failinj=1.
         b"/proc/sys/vm/kfail" if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) => return Some(SysK::KFail),
         b"/proc/sys/kernel/pid_max" => return Some(SysK::PidMax),
+        b"/proc/sys/kernel/ctrl-alt-del" => return Some(SysK::Cad),
         b"/proc/sys/net/ipv6/dhcp6_duid" => return Some(SysK::Duid),
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
         _ => {}
@@ -4312,6 +4313,7 @@ fn proc_sys_kind(path: &[u8], ns: u16) -> Option<SysK> {
 pub fn proc_sys_files() -> alloc::vec::Vec<(alloc::string::String, bool)> {
     let mut v = alloc::vec::Vec::new();
     v.push(alloc::string::String::from("sys/vm/drop_caches"));
+    v.push(alloc::string::String::from("sys/kernel/ctrl-alt-del"));
     v.push(alloc::string::String::from("sys/vm/max_map_count"));
     if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/failnth")); }
     if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/kfail")); }
@@ -4398,6 +4400,7 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, tok: u64, out: &mut alloc::vec::Vec<u
         SysK::Prot(i) => { let l = oom_text(xattr::PROTECTED[i].load(core::sync::atomic::Ordering::Relaxed) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
+        SysK::Cad => out.extend_from_slice(if tty_server::vt::CAD_ENABLED.load(core::sync::atomic::Ordering::Relaxed) { b"1\n" } else { b"0\n" }),
         SysK::Ipc(k) => sysvipc::ctl::show(ns, k, out),
         SysK::FailNth => {
             for (i, v) in mm::failinj::status().iter().enumerate() {
@@ -4505,6 +4508,11 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, tok: u64, data: &[u8]) -> Result<usi
         SysK::Ipc(k) => sysvipc::ctl::store(ns, k, &data[..count.min(127)]).map(|_| count),
         SysK::PidMax => {
             sched::set_pid_max(num(trim_nl(&data[..count.min(15)]))?).map(|_| count).map_err(|e| e as i32)
+        }
+        SysK::Cad => {
+            let on = num(trim_nl(&data[..count.min(15)]))? != 0;
+            tty_server::vt::CAD_ENABLED.store(on, core::sync::atomic::Ordering::Relaxed);
+            Ok(count)
         }
         SysK::DropCaches => {
             let t = trim_nl(&data[..count.min(15)]);

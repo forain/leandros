@@ -55,10 +55,7 @@ const EFAULT: isize = -14;
 const EOPNOTSUPP: isize = -95;
 const EINVAL: isize = -22;
 
-/// Ctrl-Alt-Del policy (`C_A_D`): true = the kernel reboots at once, false =
-/// init gets SIGINT. Linux boots with it enabled; init normally turns it off.
-/// Nothing generates the key event yet, so this is state only.
-static CAD_ENABLED: AtomicBool = AtomicBool::new(true);
+use tty_server::vt::CAD_ENABLED;
 
 /// `system_state` for the shutdown paths: 0 running, else one of below.
 const SYSTEM_RUNNING:   u8 = 0;
@@ -75,10 +72,23 @@ pub fn shutting_down() -> bool {
     SYSTEM_STATE.load(Ordering::Acquire) != SYSTEM_RUNNING
 }
 
-/// Whether Ctrl-Alt-Del reboots directly (reboot(2) CAD_ON/CAD_OFF).
-#[allow(dead_code)]
-pub fn cad_enabled() -> bool {
-    CAD_ENABLED.load(Ordering::Relaxed)
+/// Ctrl-Alt-Del was pressed on a text console (Linux `ctrl_alt_del`): restart from a thread of its own, or a SIGINT for
+/// init. Task context: the return of some task's system call.
+#[no_mangle]
+extern "C" fn kernel_ctrl_alt_del() {
+    if shutting_down() { return; }
+    if CAD_ENABLED.load(Ordering::Relaxed) {
+        serial_print_str("[POWER] Ctrl-Alt-Del: restart\n");
+        if sched::kthread::spawn("ctrl-alt-del", || { kernel_restart(); }).is_none() {
+            serial_print_str("[POWER] Ctrl-Alt-Del: no thread for the restart\n");
+        }
+        return;
+    }
+    let init = sched::init_pid();
+    if init == 0 { return; }
+    const SIGINT: u32 = 2;
+    serial_print_str("[POWER] Ctrl-Alt-Del: SIGINT to init\n");
+    sched::deliver_signal_process(init, SIGINT, sched::task::SigInfo::KERNEL);
 }
 
 #[cfg(target_arch = "x86_64")]
