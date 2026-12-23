@@ -135,6 +135,29 @@ mod hostvis_tests {
 #[cfg(test)]
 mod syncobj_tests {
     use super::syncobj_core::*;
+
+    #[test]
+    fn fences_that_finish_out_of_order() {
+        let s: SeqFences<3> = SeqFences::new();
+        assert!(s.is_done(0) && !s.is_done(1));
+        for f in 1..=3 { assert!(s.start(f)); }
+        s.finish(3);
+        assert!(s.is_done(3) && !s.is_done(1) && !s.is_done(2) && !s.is_done(4));
+        s.finish(1);
+        assert!(s.is_done(1) && !s.is_done(2));
+        // Its place is free again.
+        assert!(s.start(4) && s.start(5) && !s.start(6));
+        let e = s.epoch();
+        s.finish(2);
+        assert!(s.is_done(2) && !s.is_done(4) && s.epoch() != e);
+    }
+
+    #[test]
+    fn fences_never_announced_retire_with_a_later_one() {
+        let s: SeqFences<2> = SeqFences::new();
+        s.finish(7);
+        assert!((0..=7).all(|f| s.is_done(f)) && !s.is_done(8));
+    }
     use std::cell::RefCell;
     use std::collections::BTreeSet;
 

@@ -718,13 +718,13 @@ mod hw {
     }
 
     /// Task context: queues a job; `alloc_fence` runs under the queue lock so fence order equals
-    /// queue order (the global watermark retirement depends on it).
-    /// A full queue hands the job back (its BO references are still the caller's).
+    /// submission order.
+    /// A full queue (or a client that holds its share of it) hands the job back (its BO references are still the caller's).
     pub fn submit(mut job: ClJob, alloc_fence: &mut dyn FnMut() -> u64) -> Result<u64, ClJob> {
         if QUEUE.lock().free_chunks() < 2 { let _ = add_chunk(); }
         let fence = {
             let mut q = QUEUE.lock();
-            if !q.has_space() { return Err(job); }
+            if !q.has_space_for(&job.ctx) { return Err(job); }
             job.fence = alloc_fence();
             let f = job.fence;
             let _ = q.push(job); // cannot fail: space checked under the same lock
@@ -795,12 +795,14 @@ mod hw {
             15 => QUEUE.lock().stats.resets,
             16 => 0,
             // Per-client MMU diagnostics (v3dmmutest): fault count, last faulting VA, switches,
-            // refused switches, live contexts, jobs failed on a dependency that never signalled.
+            // refused switches, live contexts, jobs failed on a dependency that never signalled, jobs
+            // started before an older one that still waited for a dependency.
             17 => irq::MMU_FAULTS.load(Ordering::Relaxed),
             18 => irq::LAST_FAULT_VA.load(Ordering::Relaxed),
             19 => QUEUE.lock().stats.switches,
             20 => QUEUE.lock().stats.switch_fail,
             22 => QUEUE.lock().stats.dep_timeouts,
+            23 => QUEUE.lock().stats.overtakes,
             21 => mmu::ctx_stats().map_or(0, |s| s.0 as u64),
             _ => return None,
         })

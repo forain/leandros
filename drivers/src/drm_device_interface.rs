@@ -9,7 +9,7 @@ use ::core::ptr;
 use super::drm::*;
 use super::drm_driver::*;
 use super::{Driver, DriverError};
-use crate::syncobj_core::{Fence, FenceId, Lookup, Payload, WaitState};
+use crate::syncobj_core::{Fence, FenceId, Lookup, Payload, SeqFences, WaitState};
 
 // ── Standard Linux DRM IOCTL Constants ───────────────────────────────────────
 
@@ -4530,14 +4530,14 @@ pub fn prime_import_blob(obj: u32, open_id: u32) -> Option<u32> {
 //                                  already folded in.
 //   * `fence != 0 && !signaled`  — a real pending fence, signalled iff it has
 //                                  been retired.
-// Retirement is published as a **lock-free watermark** (`SYNCOBJ_FENCE_DONE`),
-// not by walking the table, so `syncobj_retire_fence` is callable straight from
-// a GPU completion ISR: it is one `fetch_max` plus a try-wake, takes no lock at
-// all, and therefore cannot be the 82d0cc3 shape (a lock ordered against
-// RUN_QUEUE taken with IRQs off). The cost of a watermark is that it assumes
-// fence ids retire in issue order, which holds for a single in-order job queue
-// — v3d's bin and render queues each are one — and is why the retire entry
-// point is documented as per-queue-monotonic rather than arbitrary.
+// Retirement is published **lock-free** (`SYNCOBJ_FENCES`), not by walking the
+// table, so `syncobj_retire_fence` is callable straight from
+// a GPU completion ISR: a few atomic operations plus a try-wake, no lock at
+// all, and therefore it cannot be the 82d0cc3 shape (a lock ordered against
+// RUN_QUEUE taken with IRQs off). A watermark alone would assume that fence ids
+// retire in issue order. The V3D queue lets a job overtake one whose
+// dependencies are not ready, so the ids it has issued and not finished are
+// kept beside the mark (`syncobj_core::SeqFences`).
 //
 // LOCK ORDER. `SYNCOBJS` is a leaf, exactly like `BLOB_OBJS`/`BLOB_BUFFERS`:
 // nothing else is ever locked while it is held, no user memory is touched while
@@ -4574,9 +4574,9 @@ struct SyncObj {
 static SYNCOBJS: Mutex<BTreeMap<u32, SyncObj>> = Mutex::new(BTreeMap::new());
 static NEXT_SYNCOBJ_HANDLE: AtomicU32 = AtomicU32::new(1);
 
-/// Highest retired fence id. Lock-free so an ISR can publish into it. See
-/// "THE FENCE MODEL" above for the in-order assumption this encodes.
-static SYNCOBJ_FENCE_DONE: AtomicU64 = AtomicU64::new(0);
+/// The virtio/v3d fences that have retired. Lock-free so an ISR can publish into it. The size is twice the
+/// most jobs the V3D queue holds (`v3d::queue::MAX_JOBS`).
+static SYNCOBJ_FENCES: SeqFences<128> = SeqFences::new();
 
 /// Tasks currently parked inside a syncobj wait (or any other wait on a
 /// syncobj fence: `wait_fences`, VIRTGPU_WAIT).
@@ -4588,7 +4588,7 @@ static SYNCOBJ_FENCE_DONE: AtomicU64 = AtomicU64::new(0);
 /// nothing.
 static SYNCOBJ_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
-/// `SYNCOBJ_FENCE_DONE` as of the last wake `drm_tick` issued for it. The
+/// `SYNCOBJ_FENCES` (its epoch) as of the last wake `drm_tick` issued for it. The
 /// backstop for a retirement whose `try_wake_poll` lost the RUN_QUEUE race:
 /// `try_wake_poll` is allowed to defer, and unlike the flip queue there is
 /// nothing that would naturally retry, so the tick does.
@@ -4605,8 +4605,7 @@ const SYNCOBJ_GC_LINKS: usize = 32;
 
 /// THE fence oracle. A backend fence (`gpu_uapi::EXT_FENCE` set) is asked of
 /// the backend — a semaphore read, lock-free, and `true` once its producer is
-/// gone; every other id is a virtio/v3d fence, retired by the in-order
-/// watermark exactly as before the backend seam existed.
+/// gone; every other id is a virtio/v3d fence (`SYNCOBJ_FENCES`).
 pub fn fence_is_done(f: FenceId) -> bool {
     if f == 0 { return true; }
     if f & FLIP_FENCE != 0 && f & crate::gpu_uapi::EXT_FENCE == 0 { return !flip_fence_pending(f); }
@@ -4618,7 +4617,7 @@ pub fn fence_is_done(f: FenceId) -> bool {
             None => true,
         };
     }
-    if f <= SYNCOBJ_FENCE_DONE.load(Ordering::Acquire) { return true; }
+    if SYNCOBJ_FENCES.is_done(f) { return true; }
     // A virtio-gpu fence (EXECBUFFER out-syncobj, FENCE_FD_IN): retired once
     // the device's in-order floor has passed it, the same test the out-fence
     // eventfds use. The v3d stub has its own id space.
@@ -4873,19 +4872,18 @@ pub fn syncobj_attach_fence(handle: u32, open_id: u32, fence: u64) -> bool {
     }
 }
 
-/// Publish "every fence up to and including `fence` has retired".
+/// Publish "`fence` has retired", and with it every earlier one that was not announced as unfinished
+/// (`v3d_alloc_fence_id`): a producer that retires in issue order need not announce any.
 ///
-/// **Callable from a GPU completion ISR**: one `fetch_max` and one non-blocking
+/// **Callable from a GPU completion ISR**: atomics and one non-blocking
 /// wake, no lock of any kind, so it cannot take a lock ordered against
-/// RUN_QUEUE with IRQs off. `fence` must come from a single in-order queue (see
-/// "THE FENCE MODEL"); calling it with an out-of-order id would signal earlier
-/// fences that have not actually completed.
+/// RUN_QUEUE with IRQs off.
 ///
 /// The wake is targeted (`POLL_TAG_SYNCOBJ`) and non-blocking; a try-wake
 /// that loses the RUN_QUEUE race is queued for the next tick.
 pub fn syncobj_retire_fence(fence: u64) {
     if fence == 0 { return; }
-    SYNCOBJ_FENCE_DONE.fetch_max(fence, Ordering::Release);
+    SYNCOBJ_FENCES.finish(fence);
     if SYNCOBJ_WAITERS.load(Ordering::Relaxed) != 0 {
         syncobj_try_wake();
     }
@@ -4903,7 +4901,7 @@ pub fn syncobj_retire_fence(fence: u64) {
 /// parked task for as long as a GL client was rendering.
 fn syncobj_tick() {
     if SYNCOBJ_WAITERS.load(Ordering::Relaxed) == 0 { return; }
-    let done = SYNCOBJ_FENCE_DONE.load(Ordering::Relaxed)
+    let done = SYNCOBJ_FENCES.epoch()
         ^ crate::vgpu::gpu_fence_floor().load(Ordering::Relaxed).rotate_left(32)
         ^ crate::vgpu::fence_floor_epoch().load(Ordering::Relaxed).rotate_left(48)
         ^ crate::vgpu::fences_retired_ahead().rotate_left(16);
@@ -5586,10 +5584,10 @@ fn v3d_tick() {
     if highest != 0 { syncobj_retire_fence(highest); }
 }
 
-/// Has `fence` retired? Reads the same watermark `syncobj_is_signaled` does, so
+/// Has `fence` retired? Reads the same `SYNCOBJ_FENCES` as `fence_is_done`, so
 /// WAIT_BO and SYNCOBJ_WAIT can never disagree about one fence.
 fn v3d_fence_done(fence: u64) -> bool {
-    fence == 0 || fence <= SYNCOBJ_FENCE_DONE.load(Ordering::Acquire)
+    SYNCOBJ_FENCES.is_done(fence)
 }
 
 /// A v3d BO pinned for scanout by a KMS backend (`v3d_scanout`).
@@ -5656,8 +5654,14 @@ pub fn proc_v3d_headless(dump: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bool
 }
 
 /// Phase C (pv3d-cl) seams for `crate::v3d::submit`: the shared fence namespace and V3D VA space.
-pub fn v3d_fence_signalled(fence: u64) -> bool { v3d_fence_done(fence) }
-pub fn v3d_alloc_fence_id() -> u64 { V3D_FENCE_NEXT.fetch_add(1, Ordering::Relaxed) }
+/// The driver asks this about its jobs' dependencies too, which may be fences of other producers (a page flip).
+pub fn v3d_fence_signalled(fence: u64) -> bool { fence_is_done(fence) }
+/// The next job's fence. It stays unsignalled until `syncobj_retire_fence` names it, whatever later ones do.
+pub fn v3d_alloc_fence_id() -> u64 {
+    let f = V3D_FENCE_NEXT.fetch_add(1, Ordering::Relaxed);
+    if !SYNCOBJ_FENCES.start(f) { crate::pci::serial_debug("[DRM] v3d: too many unfinished fences\n"); }
+    f
+}
 pub fn v3d_kernel_va_alloc(bytes: u64) -> Option<u64> { v3d_va_alloc(bytes) }
 pub fn v3d_kernel_va_free(va: u64) { v3d_va_free(va) }
 
@@ -12697,7 +12701,7 @@ impl DrmDeviceInterface {
     /// u64 timeout_ns; }`.
     ///
     /// Waits for the last submission that named this BO. Built on the existing
-    /// per-BO `bo_fence` state and the same `SYNCOBJ_FENCE_DONE` watermark
+    /// per-BO `bo_fence` state and the same `SYNCOBJ_FENCES`
     /// SYNCOBJ_WAIT reads, so the two can never disagree about one fence.
     ///
     /// `timeout_ns` is a **RELATIVE** duration here, unlike `drm_syncobj_wait`'s
