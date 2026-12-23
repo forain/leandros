@@ -1241,7 +1241,7 @@ SUITES = {
     "i915fence": ["/bin/i915test"],
     # NONBLOCK atomic commits with a pending IN_FENCE_FD; the fake engine holds
     # every fence for i915.fake_exec_ms (lane i915infence).
-    "i915infence": ["/bin/i915test infence"],
+    "i915infence": ["/bin/i915test infence", "/bin/i915test holds"],
     "drm": ["/bin/drmsmoke", "/bin/gpuprobe gl"],
     # Per-plane formats + two-plane ADDFB2 with the test table (drm.testfmts=1: NV12/P030 LINEAR on the primary plane; lane kmsfmts).
     "drmfmts": ["/bin/drmsmoke --fmts"],
