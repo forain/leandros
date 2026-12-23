@@ -1198,6 +1198,13 @@ static void sockdiag_tests(void) {
           && got[16] == AF_INET && got[17] == 10 && !memcmp(got + 24, "\x7f\0\0\1", 4) && *(unsigned *)(got + 80) == geteuid());
     CHECK("sock_diag: and its connection", diag_ask(s, AF_INET, 6, 1 << 1, 0, got, sizeof got) >= 1);
     CHECK("sock_diag: UDP", diag_ask(s, AF_INET, 17, 1 << 7, 5093, got, sizeof got) == 1);
+    int w = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    if (w >= 0) {
+        a.sin_port = 0;
+        CHECK("sock_diag: a connected raw socket has its peer", connect(w, (void *)&a, sizeof a) == 0
+              && diag_ask(s, AF_INET, 255, 1 << 1, 1, got, sizeof got) >= 1 && got[17] == 1 && !memcmp(got + 40, "\x7f\0\0\1", 4));
+        close(w);
+    }
     CHECK("sock_diag: no such port", diag_ask(s, AF_INET, 6, ~0u, 5094, got, sizeof got) == 0);
     CHECK("sock_diag: an unknown family is ENOENT", diag_ask(s, 99, 6, ~0u, 0, got, sizeof got) == -ENOENT);
     pid_t p = fork();

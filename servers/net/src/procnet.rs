@@ -553,9 +553,9 @@ impl super::nldiag::Sockets for SocketsOf {
         let mut rows = if proto == Proto::Raw { Vec::new() } else { inet_rows(proto == Proto::Tcp, v6, self.0)? };
         if proto == Proto::Raw {
             for s in snapshot(if v6 { AF_INET6 } else { AF_INET }, self.0)? {
-                if s.sock_type != SOCK_RAW as u8 || !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { continue; }
+                let Some(r) = raw_row(&s, v6) else { continue };
                 rows.try_reserve(1).ok()?;
-                rows.push(InetRow { local: ([0; 16], if v6 { 58 } else { 1 }), remote: ([0; 16], 0), st: 7, txq: 0, rxq: 0, uid: uid_of(s.pid), inode: s.ofd });
+                rows.push(r);
             }
         }
         Some(rows)
@@ -587,19 +587,22 @@ impl super::nldiag::Sockets for SocketsOf {
     }
 }
 
-/// /proc/net/raw: the AF_INET SOCK_RAW sockets. The only raw protocol is
-/// ICMP, so each row's local "port" is IPPROTO_ICMP (1), as on Linux; st 07
-/// (TCP_CLOSE), or 01 with the peer after a connect.
+/// A SOCK_RAW socket. The only raw protocol is ICMP (ICMPv6), so its number is the local "port", as on Linux; state 7
+/// (TCP_CLOSE), or 1 with the peer after a connect.
+fn raw_row(s: &Snap, v6: bool) -> Option<InetRow> {
+    if s.sock_type != SOCK_RAW as u8 || !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { return None; }
+    let (src, remote, st) = icmpconn::of(s.ofd).map_or(([0; 16], ([0; 16], 0), 7), |p| (a16(p.src), (a16(p.ip), p.port), 1));
+    Some(InetRow { local: (src, if v6 { 58 } else { 1 }), remote, st, txq: 0, rxq: 0, uid: uid_of(s.pid), inode: s.ofd })
+}
+
+/// /proc/net/raw: the AF_INET SOCK_RAW sockets.
 fn raw(w: &mut Out, ns: u16) {
     let _ = w.write_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
     let mut sl = 0;
     for s in snapshot(AF_INET, ns).unwrap_or_else(|| { w.0.set_oom(); Vec::new() }) {
-        if s.sock_type != SOCK_RAW as u8 { continue; }
-        if !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { continue; }
-        let v4 = |a: IpAddress| match a { IpAddress::Ipv4(a) => u32::from_ne_bytes(a.0), _ => 0 };
-        let (src, dst, dport, st) = icmpconn::of(s.ofd).map_or((0, 0, 0, "07"), |p| (v4(p.src), v4(p.ip), p.port, "01"));
-        let _ = writeln!(w, "{:4}: {:08X}:{:04X} {:08X}:{:04X} {} 00000000:00000000 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
-                         sl, src, 1, dst, dport, st, uid_of(s.pid), 0, s.ofd);
+        let Some(r) = raw_row(&s, false) else { continue };
+        let _ = writeln!(w, "{:4}: {} {} {:02X} 00000000:00000000 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
+                         sl, fa(&r.local, false), fa(&r.remote, false), r.st, r.uid, 0, r.inode);
         sl += 1;
     }
 }
@@ -609,15 +612,9 @@ fn raw6(w: &mut Out, ns: u16) {
     let _ = w.write_str("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
     let mut sl = 0;
     for s in snapshot(AF_INET6, ns).unwrap_or_else(|| { w.0.set_oom(); Vec::new() }) {
-        if s.sock_type != SOCK_RAW as u8 { continue; }
-        if !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { continue; }
-        let v6 = |a: IpAddress| match a { IpAddress::Ipv6(a) => a.0, _ => [0u8; 16] };
-        let (z, d, st) = match icmpconn::of(s.ofd) {
-            Some(p) => ((v6(p.src), 58u16), (v6(p.ip), p.port), "01"),
-            None => (([0u8; 16], 58), ([0u8; 16], 0), "07"),
-        };
-        let _ = writeln!(w, "{:4}: {} {} {} 00000000:00000000 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
-                         sl, fa(&z, true), fa(&d, true), st, uid_of(s.pid), 0, s.ofd);
+        let Some(r) = raw_row(&s, true) else { continue };
+        let _ = writeln!(w, "{:4}: {} {} {:02X} 00000000:00000000 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
+                         sl, fa(&r.local, true), fa(&r.remote, true), r.st, r.uid, 0, r.inode);
         sl += 1;
     }
 }
