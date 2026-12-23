@@ -1172,6 +1172,14 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
     // inversion the `Pending` dance at the end of this function exists to
     // avoid — see its doc comment. Cheap enough to read unconditionally.
     let (cur_sid, cur_pgid) = sched::current_sid_pgid();
+    // Whether the caller may claim a terminal at all, and whether it may take
+    // one from another session: asked before the pool lock for the same reason.
+    let (may_claim, may_steal) = if cmd == TIOCSCTTY {
+        (crate::may_claim_ctty(cur_sid) && !crate::console_is_ctty_of(cur_sid), crate::may_steal_ctty(arg))
+    } else {
+        (false, false)
+    };
+    let leader = matches!(cmd, TIOCSCTTY | TIOCNOTTY) && sched::current_tgid() == cur_sid;
     let mut set_pgid = 0u32;
     if cmd == TIOCSPGRP {
         // tcsetpgrp(3), Linux `tiocspgrp()`, evaluated before the pool lock
@@ -1207,11 +1215,14 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
     }
     let pending;
     let rc;
+    let mut cont = 0u32; // group to send SIGCONT after `pending`
     // Set when a termios change moved bytes into the slave queue; the waiters
     // are woken after the pool lock is dropped, exactly as `master_write` does.
     let mut committed = false;
     {
         let mut ptys = PTYS.lock();
+        let has_ctty = cmd == TIOCSCTTY
+            && ptys.iter().any(|p| p.in_use && p.master_refs > 0 && cur_sid != 0 && p.sid == cur_sid);
         let p = &mut ptys[pair];
         if !p.in_use {
             return -25;
@@ -1226,6 +1237,8 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
                     0
                 }
             }
+            // The master's own commands, as on Linux.
+            TIOCSPTLCK | TIOCGPTLCK | TIOCSIG if !is_master => -25,
             TIOCSPTLCK => {
                 if arg == 0 {
                     -14
@@ -1301,14 +1314,34 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
                 // what makes ^C and SIGWINCH have somewhere to go. `login_tty`
                 // (and every terminal emulator open-coding it) calls setsid
                 // first, so `cur_sid == cur_pgid == the caller's pid` here.
-                p.sid = cur_sid;
-                p.pgrp = cur_pgid;
-                0
+                // Linux tiocsctty(): only a session leader without a terminal
+                // takes one, and only CAP_SYS_ADMIN one that is in use.
+                if leader && p.sid == cur_sid {
+                    0
+                } else if !may_claim || has_ctty || (p.sid != 0 && !may_steal) {
+                    -1 // EPERM
+                } else {
+                    p.sid = cur_sid;
+                    p.pgrp = cur_pgid;
+                    0
+                }
             }
             TIOCNOTTY => {
-                p.sid = 0;
-                p.pgrp = 0;
-                0
+                // Linux disassociate_ctty(): the caller's own terminal only.
+                // The leader gives it up for the session, whose foreground
+                // group is told. A terminal belongs to a session here, not to
+                // single processes, so for a member nothing changes.
+                if cur_sid == 0 || p.sid != cur_sid {
+                    -25
+                } else {
+                    if leader {
+                        sig = Some((p.pgrp, 1)); // SIGHUP
+                        cont = p.pgrp;
+                        p.sid = 0;
+                        p.pgrp = 0;
+                    }
+                    0
+                }
             }
             TIOCGSID => {
                 if arg == 0 {
@@ -1322,9 +1355,10 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
             TIOCSIG => {
                 // A master asking for a signal on the slave's foreground job.
                 // Linux passes the signal number by value, not by pointer.
+                // Linux pty_signal(): the keyboard's signals only.
                 let s = arg as i32;
-                if !(1..=64).contains(&s) {
-                    -22
+                if !matches!(s, 2 | 3 | 20) {
+                    -22 // not SIGINT, SIGQUIT or SIGTSTP
                 } else {
                     sig = Some((p.pgrp, s as u32));
                     0
@@ -1425,6 +1459,9 @@ pub unsafe fn ioctl(pair: usize, is_master: bool, cmd: usize, arg: usize) -> isi
         pending = Pending(sig);
     }
     pending.fire();
+    if cont != 0 {
+        let _ = sched::kill_pgrp(cont, 18, sched::SigInfo::KERNEL);
+    }
     if committed {
         sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::PTY, pair as u32));
     }

@@ -1725,7 +1725,7 @@ fn disallocate(n: usize) -> isize {
         let mut m = MODES.lock();
         let mut s = SCREENS.lock();
         for i in 0..VT_COUNT {
-            if i == active || m[i].owner != 0 || session_busy(i) { continue; }
+            if i == 0 || i == active || m[i].owner != 0 || m[i].gfx_owner != 0 || session_busy(i) { continue; }
             m[i] = VtState::new();
             s[i].blank();
             crate::keyboard::reset_vt(i);
@@ -1735,9 +1735,14 @@ fn disallocate(n: usize) -> isize {
     if n > VT_COUNT { return EINVAL; }
     let idx = n - 1;
     // Linux answers EBUSY for a console that is open; a VT whose session is
-    // logged in is exactly that.
-    if idx == active || session_busy(idx) { return EBUSY; }
-    MODES.lock()[idx] = VtState::new();
+    // logged in is exactly that, and so are VT 1 (the console is always open)
+    // and a VT that a display server holds.
+    if idx == 0 || idx == active || session_busy(idx) { return EBUSY; }
+    {
+        let mut m = MODES.lock();
+        if m[idx].owner != 0 || m[idx].gfx_owner != 0 { return EBUSY; }
+        m[idx] = VtState::new();
+    }
     SCREENS.lock()[idx].blank();
     crate::keyboard::reset_vt(idx);
     0
@@ -1804,6 +1809,25 @@ fn put<T: Copy>(arg: usize, v: T) -> isize {
 /// Load a `T` from user address `arg`; None for a bad pointer.
 fn get<T: Copy>(arg: usize) -> Option<T> { sched::uaccess::read_user(arg) }
 
+/// Linux's `perm` in `vt_ioctl()`: may the caller change the state of VT `idx`
+/// (0-based) or switch consoles through it? With CAP_SYS_TTY_CONFIG, or when
+/// the VT is its controlling terminal.
+///
+/// VT 1 shares its screen with the console session, so while a process of
+/// another session has taken it over (a display server: `VT_PROCESS` or
+/// `KD_GRAPHICS`) it is not the console session's to change.
+fn may_config(idx: usize) -> bool {
+    if sched::caps::host_capable(sched::caps::CAP_SYS_TTY_CONFIG) { return true; }
+    let (sid, _) = sched::current_sid_pgid();
+    if sid == 0 { return false; }
+    if idx != 0 {
+        return session_pair(idx).is_some_and(|p| crate::pty::ctty_for_sid(sid) == Some(p));
+    }
+    if !crate::console_is_ctty_of(sid) { return false; }
+    let (owner, gfx) = { let m = MODES.lock(); (m[0].owner, m[0].gfx_owner) };
+    [owner, gfx].iter().all(|&p| p == 0 || sched::cred::sid_of(p) == sid as isize)
+}
+
 /// Handle a VT/KD ioctl against VT `vt` (1-based; 0 means "the active one",
 /// which is what `/dev/tty0` names).
 ///
@@ -1825,6 +1849,11 @@ pub unsafe fn ioctl(vt: usize, cmd: usize, arg: usize) -> isize {
     } else {
         return EINVAL;
     };
+
+    if matches!(cmd, VT_SETMODE | VT_RELDISP | VT_ACTIVATE | VT_WAITACTIVE
+                     | KDSETMODE | KDSKBMODE | KDSETLED | KDSKBLED) && !may_config(idx) {
+        return EPERM;
+    }
 
     match cmd {
         VT_OPENQRY => {

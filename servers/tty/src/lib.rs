@@ -327,6 +327,18 @@ pub fn console_intercept_byte(b: u8) -> bool {
     true
 }
 
+/// Linux `tiocsctty()`: only a session leader may take a controlling terminal
+/// (and only when it has none yet, which the caller checks).
+pub(crate) fn may_claim_ctty(sid: u32) -> bool {
+    sid != 0 && sched::current_tgid() == sid
+}
+
+/// `TIOCSCTTY` with argument 1 takes a terminal from the session it controls;
+/// that needs CAP_SYS_ADMIN.
+pub(crate) fn may_steal_ctty(arg: usize) -> bool {
+    arg == 1 && sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN)
+}
+
 /// Job-control ioctls shared by the console and slot paths. Returns None
 /// for commands that belong to `termios_ioctl`.
 fn jobctl_ioctl(cmd: usize, arg_ptr: usize) -> Option<Message> {
@@ -334,6 +346,7 @@ fn jobctl_ioctl(cmd: usize, arg_ptr: usize) -> Option<Message> {
     const TIOCGPGRP: usize = 0x540F;
     const TIOCSPGRP: usize = 0x5410;
     const TIOCGSID:  usize = 0x5429;
+    const TIOCNOTTY: usize = 0x5422;
     match cmd {
         TIOCGPGRP => {
             if arg_ptr == 0 { return Some(err_reply(-14)); }
@@ -376,9 +389,33 @@ fn jobctl_ioctl(cmd: usize, arg_ptr: usize) -> Option<Message> {
             // Acquiring the controlling terminal also makes the caller's
             // process group foreground (matches how shells use it), and
             // records the caller's session as the one the console controls.
+            // The same rules as a pty's (`pty::ioctl`).
             let (sid, pgid) = sched::current_sid_pgid();
-            *CONSOLE_SID.lock() = sid;
+            let leader = may_claim_ctty(sid);
+            let may = leader && pty::ctty_for_sid(sid).is_none();
+            let steal = may_steal_ctty(arg_ptr);
+            let mut owner = CONSOLE_SID.lock();
+            if leader && *owner == sid { return Some(ok_reply()); }
+            if !may || (*owner != 0 && !steal) { return Some(err_reply(-1)); } // EPERM
+            *owner = sid;
             *CONSOLE_FG_PGID.lock() = pgid;
+            Some(ok_reply())
+        }
+        TIOCNOTTY => {
+            // Linux disassociate_ctty(); see `pty::ioctl`.
+            let (sid, _) = sched::current_sid_pgid();
+            let leader = sched::current_tgid() == sid;
+            let fg = {
+                let mut owner = CONSOLE_SID.lock();
+                if sid == 0 || *owner != sid { return Some(err_reply(-25)); } // ENOTTY
+                if !leader { return Some(ok_reply()); }
+                *owner = 0;
+                core::mem::take(&mut *CONSOLE_FG_PGID.lock())
+            };
+            if fg != 0 {
+                let _ = sched::kill_pgrp(fg, 1, sched::SigInfo::KERNEL);
+                let _ = sched::kill_pgrp(fg, 18, sched::SigInfo::KERNEL);
+            }
             Some(ok_reply())
         }
         TIOCGSID => {

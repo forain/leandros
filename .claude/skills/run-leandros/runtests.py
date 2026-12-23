@@ -669,7 +669,7 @@ SUITES = {
     # lane jobrepro: terminal job control alone (also part of regress).
     "job": ["/bin/jobtest"],
     # Console/VT writes and the syscall ABI, alone (lane kbound2 console write lock).
-    "vt": ["/bin/vttest"],
+    "vt": ["/bin/vttest", "/bin/ptytest"],
     "syscall": ["/bin/syscalltest"],
     "abi": ["/bin/abitest"],  # calls with an option number: the answer for one this kernel does not have
     "membarrier": ["/bin/membartest"],  # membarrier(2): query, registration, store-buffer test

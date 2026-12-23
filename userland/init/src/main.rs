@@ -68,7 +68,7 @@ unsafe fn spawn_vt_login(n: u8) -> i32 {
         const O_RDWR: i32 = 2;
         let fd = open(path.as_ptr(), O_RDWR, 0);
         if fd < 0 { exit(1); }
-        ioctl(fd, TIOCSCTTY, 0);
+        ioctl(fd, TIOCSCTTY, 1); // 1: also from a session that is still there
         for t in 0..3 { if fd != t { dup3(fd, t, 0); } }
         if fd > 2 { close(fd); }
         // agetty's issue line: which terminal this is.
@@ -2375,7 +2375,7 @@ unsafe fn write_pid_file(pid: u32) {
 /// broken image still boots).
 unsafe fn run_session() {
     setsid();
-    ioctl(0, TIOCSCTTY, 0);
+    ioctl(0, TIOCSCTTY, 1);
 
     let path = b"/bin/login\0";
     let argv: [*const u8; 2] = [path.as_ptr(), core::ptr::null()];

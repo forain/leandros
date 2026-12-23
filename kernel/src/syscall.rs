@@ -17490,6 +17490,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
             if arg != 0 && !validate_user_buf(arg, len) { return -14; }
             return unsafe { tty_server::vt::ioctl(vt_n, cmd, arg) };
         }
+        if cmd == TIOCSCTTY && ctty_fd_write_only(pid, fd) { return -1; } // EPERM
         // `pty::ioctl` copies through its argument with the pool lock held,
         // so it is handed a kernel bounce buffer, never the user pointer.
         return tty_ioctl_bounce(cmd, arg, |karg| unsafe {
@@ -17536,11 +17537,21 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // or an epoll instance arrives as its handle, so it is open.
     if fd > 2 && !vfs::is_handle(fd) && vfs::fd_ofd(pid, fd).is_none() { return -9; }
 
+    if cmd == TIOCSCTTY && fd <= 2 && ctty_fd_write_only(pid, fd) { return -1; } // EPERM
     // termios/winsize are copied with CONSOLE_TERMIOS held: bounce them.
     tty_ioctl_bounce(cmd, arg, |karg| {
         let msg = make_vfs_msg(tty_server::TTY_IOCTL, &[fd as u64, cmd as u64, karg as u64]);
         net_reply_val(&tty_server::handle(&msg, pid))
     })
+}
+
+const TIOCSCTTY: usize = 0x540E;
+
+/// Linux `tiocsctty()`: a descriptor that cannot read takes no controlling
+/// terminal without CAP_SYS_ADMIN.
+fn ctty_fd_write_only(pid: u32, fd: usize) -> bool {
+    vfs::fd_flags(pid, fd).is_some_and(|f| f & 3 == 1)
+        && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN)
 }
 
 /// Size of the object a terminal ioctl's `arg` points at, and whether the

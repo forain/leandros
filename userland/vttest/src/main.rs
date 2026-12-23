@@ -241,6 +241,7 @@ extern "C" {
     pub fn __errno_location() -> *mut c_int;
     pub fn readlink(path: *const u8, buf: *mut u8, len: size_t) -> ssize_t;
     pub fn fork() -> c_int;
+    pub fn setuid(uid: u32) -> c_int;
     pub fn signal(sig: c_int, handler: usize) -> usize;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
 }
@@ -2433,6 +2434,43 @@ unsafe fn t_text_cursor(tty0: c_int) -> bool {
     report(b"text_cursor", ok)
 }
 
+/// Changing a VT needs CAP_SYS_TTY_CONFIG or the VT as controlling terminal;
+/// reading its state does not.
+unsafe fn t_config_rights(tty0: c_int) -> bool {
+    const EPERM: c_int = 1;
+    let vt3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
+    if vt3 < 0 { return report(b"config_rights", false); }
+    let active = active_vt(tty0);
+    let child = fork();
+    if child == 0 {
+        if setuid(1000) != 0 { exit(1); }
+        let mut step = 2;
+        for fd in [tty0, vt3] {
+            let mut mode = vt_mode { mode: VT_AUTO, waitv: 0, relsig: 0, acqsig: 0, frsig: 0, _guard: 0 };
+            let mode_p = &mut mode as *mut vt_mode as *mut c_void;
+            for (cmd, arg) in [
+                (VT_ACTIVATE, active as usize as *mut c_void), (VT_WAITACTIVE, active as usize as *mut c_void),
+                (VT_SETMODE, mode_p), (VT_RELDISP, 1usize as *mut c_void),
+                (KDSETMODE, KD_TEXT as *mut c_void), (KDSKBMODE, K_UNICODE as *mut c_void),
+                (KDSETLED, 0xffusize as *mut c_void), (KDSKBLED, core::ptr::null_mut()),
+            ] {
+                if ioctl(fd, cmd, arg) != -1 || errno() != EPERM { exit(step); }
+                step += 1;
+            }
+            if active_vt(fd) != active || get_mode(fd) < 0 { exit(step); }
+            step += 1;
+        }
+        exit(0);
+    }
+    let mut st: c_int = -1;
+    waitpid(child, &mut st, 0);
+    // VT 1 is always in use.
+    let busy = ioctl(tty0, 0x5608, 1usize as *mut c_void) == -1 && errno() == EBUSY;
+    close(vt3);
+    out(b"  failed step="); out_int((st >> 8) & 0xff); out(b" vt1 busy="); out_int(busy as c_int); out(b"\n");
+    report(b"config_rights", st == 0 && busy)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     let argc = argc_c as isize;
@@ -2479,7 +2517,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     out(b"vttest: virtual consoles\n");
     let mut passed = 0usize;
-    let total = 56usize;
+    let total = 56usize + 1; // + config_rights
 
     if t_open_and_state(tty0) { passed += 1; }
     if t_activate(tty0) { passed += 1; }
@@ -2537,6 +2575,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if t_latin_glyphs(tty0) { passed += 1; }
     if t_fb_tab_stops(tty0) { passed += 1; }
     if t_text_cursor(tty0) { passed += 1; }
+    if t_config_rights(tty0) { passed += 1; }
 
     // Whatever happened, leave the machine usable: VT 1, text mode, the
     // default keyboard mode. A suite that fails halfway through a KD_GRAPHICS
