@@ -40,11 +40,44 @@ impl Lock {
     }
 }
 
-pub struct Table { v: Vec<Lock> }
+/// A request that waits for a POSIX lock: what it asks for, and the thread.
+#[derive(Clone, Copy, Debug)]
+struct Wait { want: Lock, tid: u32 }
+
+/// Linux `MAX_DEADLK_ITERATIONS`.
+const MAX_CHAIN: usize = 10;
+
+pub struct Table { v: Vec<Lock>, waits: Vec<Wait> }
 
 impl Table {
-    pub const fn new() -> Self { Table { v: Vec::new() } }
-    pub fn len(&self) -> usize { self.v.len() }
+    pub const fn new() -> Self { Table { v: Vec::new(), waits: Vec::new() } }
+    /// Locks and waiting requests.
+    pub fn len(&self) -> usize { self.v.len() + self.waits.len() }
+
+    /// `want` must wait for `blocker`. True: it would wait for ever, because the owner of `blocker` waits, directly or
+    /// through others, for a lock of the one who asks (EDEADLK). Else thread `tid` is noted as waiting until `wait_over`.
+    /// As on Linux only between POSIX locks, and a longer chain is not followed to its end.
+    pub fn wait(&mut self, want: Lock, blocker: Lock, tid: u32) -> bool {
+        let mut b = blocker;
+        for _ in 0..MAX_CHAIN {
+            if b.by.ofd != 0 { break; }
+            let Some(w) = self.waits.iter().find(|w| w.want.by.files == b.by.files).map(|w| w.want) else { break };
+            let Some(next) = self.conflict(&w.by, w.start, w.end, w.exclusive) else { break };
+            if next.by.ofd == 0 && next.by.files == want.by.files { return true; }
+            b = next;
+        }
+        // Without memory the wait is only not seen by others.
+        if !self.waits.iter().any(|w| w.tid == tid) && self.waits.try_reserve(1).is_ok() { self.waits.push(Wait { want, tid }); }
+        false
+    }
+    pub fn wait_over(&mut self, tid: u32) { self.waits.retain(|w| w.tid != tid); }
+    /// The threads of a process with descriptor table `files` are gone, whatever they waited for.
+    pub fn waits_gone(&mut self, files: u64) { self.waits.retain(|w| w.want.by.files != files); }
+
+    /// The first lock of `o` itself in the range.
+    pub fn own(&self, o: &Owner, start: u64, end: u64) -> Option<Lock> {
+        self.v.iter().filter(|l| l.of(o) && l.start < end && start < l.end).min_by_key(|l| l.start).copied()
+    }
 
     /// The first lock (by offset) of somebody else that `o` would have to wait for. Shared locks do not conflict.
     pub fn conflict(&self, o: &Owner, start: u64, end: u64, exclusive: bool) -> Option<Lock> {

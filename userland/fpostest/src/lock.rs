@@ -28,6 +28,7 @@ const F_UNLCK: i16 = 2;
 const EAGAIN: i32 = 11;
 const EBADF: i32 = 9;
 const EINVAL: i32 = 22;
+const EDEADLK: i32 = 35;
 const EOVERFLOW: i32 = 75;
 
 /// Lock (`wait`: until it is free) or unlock the whole file: `flock`, `posix` (F_SETLK) or `ofd` (F_OFD_SETLK). 0 or -errno.
@@ -351,6 +352,34 @@ pub fn posix_close(o: &mut Out, dir: &str) {
     let c2 = seen(&p);
     o.say(a == "w0-10 w20-30" && b == "w20-30" && c2.is_empty(), &format!("{dir} lockclose"), "", format!("a table of two processes: a lock of the other one {a:?}, its unlock {b:?}, its close {c2:?}"));
     unsafe { close(f); }
+    // two processes that wait for each other: the second one hears EDEADLK, and the first one gets its lock after that
+    let f = opn(&p, O_RDWR);
+    let mut go = [0i32; 2];
+    unsafe { pipe(go.as_mut_ptr()); }
+    set(f, F_WRLCK, 0, 0, 10);
+    let setlkw = |start: i64| { let l = Flk { ty: F_WRLCK, whence: 0, start, len: 10, pid: 0 }; if unsafe { fcntl(f, 7, &l as *const Flk) } < 0 { errno() } else { 0 } };
+    let k = unsafe { fork() };
+    if k == 0 {
+        unsafe { alarm(60); }
+        set(f, F_WRLCK, 0, 20, 10);
+        unsafe { write(go[1], b"x".as_ptr(), 1); }
+        let r = setlkw(0); // until the parent unlocks
+        unsafe { _exit(r); }
+    }
+    let mut x = [0u8; 1];
+    unsafe { read(go[0], x.as_mut_ptr(), 1); }
+    std::thread::sleep(std::time::Duration::from_millis(300)); // the child waits by now
+    let r = setlkw(20);
+    set(f, F_UNLCK, 0, 0, 10);
+    let mut st = 0;
+    unsafe { waitpid(k, &mut st, 0); }
+    o.say(r == EDEADLK && st == 0, &format!("{dir} lockclose"), "", format!("a wait for each other: errno {r} (EDEADLK is {EDEADLK}), the other one ended with {st:#x}"));
+    // F_OFD_GETLK for F_UNLCK tells the description's own locks (Linux 6.6; EINVAL before)
+    let ofd = |cmd: i32, ty: i16, start: i64, len: i64| { let mut l = Flk { ty, whence: 0, start, len, pid: 0 }; let r = unsafe { fcntl(f, cmd, &mut l as *mut Flk) }; if r < 0 { (-errno(), 0, 0, 0) } else { (l.ty as i32, l.start, l.len, l.pid) } };
+    ofd(37, F_WRLCK, 5, 10);
+    let (a, b) = (ofd(36, F_UNLCK, 0, 0), ofd(36, F_UNLCK, 15, 0));
+    o.say(a == (1, 5, 10, -1) && b.0 == F_UNLCK as i32 || a.0 == -EINVAL && b.0 == -EINVAL, &format!("{dir} lockclose"), "", format!("F_OFD_GETLK for F_UNLCK: {a:?}, behind the lock {b:?}"));
+    unsafe { close(f); close(go[0]); close(go[1]); }
     // an flock lock stays when another open of the file is closed
     let f = opn(&p, O_RDWR);
     lk(f, "flock", true, false);

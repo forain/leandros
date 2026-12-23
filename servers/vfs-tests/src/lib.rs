@@ -65,6 +65,35 @@ mod tests {
         assert!(t.drop_files(1).is_some() && t.drop_files(1).is_some() && t.drop_files(1).is_none() && t.len() == 0);
     }
 
+    #[test]
+    fn deadlock() {
+        let mut t = Table::new();
+        let on = |f: u32, k: u64| Owner { key: LockKey::Ino(7, k), ..posix(f) };
+        let want = |f: u32, k: u64| Lock { by: on(f, k), start: 0, end: 10, exclusive: true };
+        for f in 1..=14 { t.set(&on(f, f as u64), 0, 10, Some(true)).unwrap(); }
+        // 1 waits for 2, 2 for 3: 3 may not wait for 1, but for 4, and 4 may not for 1 or 2.
+        let b = |t: &Table, f: u32, k: u64| t.conflict(&on(f, k), 0, 10, true).unwrap();
+        for (f, k, dead) in [(1, 2, false), (2, 3, false), (3, 1, true), (3, 4, false), (4, 1, true), (4, 2, true)] {
+            let x = b(&t, f, k);
+            assert_eq!(t.wait(want(f, k), x, 100 + f), dead, "{f} for {k}");
+        }
+        t.wait_over(102);
+        let x = b(&t, 4, 1);
+        assert!(!t.wait(want(4, 1), x, 104));
+        for f in 1..=4 { t.waits_gone(f as u64); }
+        assert_eq!(t.len(), 14);
+        // An OFD lock is never part of it, and a chain that is too long is not followed.
+        let o = Owner { ofd: 9, ..on(20, 20) };
+        t.set(&o, 0, 10, Some(true)).unwrap();
+        let x = b(&t, 1, 20);
+        assert!(!t.wait(want(1, 20), x, 101));
+        t.waits_gone(1);
+        for f in 1..14 { let x = b(&t, f, f as u64 + 1); assert!(!t.wait(want(f, f as u64 + 1), x, 100 + f)); }
+        let x = b(&t, 14, 1);
+        assert!(!t.wait(want(14, 1), x, 114));
+        assert!(t.own(&o, 5, 6).is_some() && t.own(&o, 10, 20).is_none() && t.own(&on(1, 20), 0, 10).is_none());
+    }
+
     /// Against one byte per offset.
     #[test]
     fn model() {

@@ -14371,6 +14371,8 @@ fn handle_exec_cloexec(pid: u32) -> Message {
             for i in doomed { closed.push(t.fds.clear_counted(i)); }
         }
     }
+    // The other threads are gone, and one that waited for a lock did not come back to say so.
+    if LOCKS_LIVE.load(atomic::Ordering::Acquire) != 0 { with_locks(|t| t.waits_gone(files)); }
     for e in closed.iter() { ofd::put(e.ofd); }
     // Without this the close-on-exec sweep silently leaked a reference on every
     // pipe end it retired, so the peer's reader never reached EOF: brush's
@@ -14411,6 +14413,7 @@ fn handle_close_all(pid: u32) -> Message {
         }
         // Nothing is left but a lock on a file whose volume went away meanwhile.
         if LOCKS_LIVE.load(atomic::Ordering::Acquire) != 0 {
+            with_locks(|t| t.waits_gone(files));
             while let Some(key) = with_locks(|t| t.drop_files(files)) { locks_released(key); }
         }
         drop(t);
@@ -14436,7 +14439,7 @@ fn handle_close_all(pid: u32) -> Message {
 use plock::{LockKey, Owner as LockOwner};
 
 static LOCKS: Mutex<plock::Table> = Mutex::new(plock::Table::new());
-/// Records in `LOCKS` (stored under its lock): close skips the table (and its global lock) while no lock exists.
+/// Records and waiting requests in `LOCKS` (stored under its lock): close skips the table (and its global lock) while no lock exists.
 static LOCKS_LIVE: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
 fn with_locks<R>(f: impl FnOnce(&mut plock::Table) -> R) -> R {
@@ -14714,12 +14717,13 @@ fn handle_fcntl_lock(pid: u32, fd: usize, e: FdEntry, hold: FileRef, multi: bool
     };
     // OFD locks: l_pid must be 0, and a description-less fd cannot own one.
     if is_ofd && (l_pid != 0 || ofd == 0) { return err_reply(-22); }
-    let want = match l_type { F_RDLCK => Some(false), F_WRLCK => Some(true), F_UNLCK if cmd != F_GETLK => None, _ => return err_reply(-22) };
+    let want = match l_type { F_RDLCK => Some(false), F_WRLCK => Some(true), F_UNLCK if cmd != F_GETLK || is_ofd => None, _ => return err_reply(-22) };
     let Some(base) = lock_base(&e, l_whence) else { return err_reply(-22) };
     let (start, end) = match plock::range(base, l_start, l_len) { Ok(r) => r, Err(x) => return err_reply(x) };
 
     if cmd == F_GETLK {
-        let found = LOCKS.lock().conflict(&me, start, end, l_type == F_WRLCK);
+        // F_OFD_GETLK with F_UNLCK asks for the description's own locks (Linux 6.6).
+        let found = match want { Some(x) => LOCKS.lock().conflict(&me, start, end, x), None => LOCKS.lock().own(&me, start, end) };
         let ok = match found {
             Some(c) => {
                 let len = if c.end == u64::MAX { 0 } else { (c.end - c.start) as i64 };
@@ -14742,10 +14746,19 @@ fn handle_fcntl_lock(pid: u32, fd: usize, e: FdEntry, hold: FileRef, multi: bool
     if !lock_mode_ok(&e, exclusive) { return err_reply(-9); }
     // Its last close must come to `ofd_locks_dropped`. False: closed already.
     if is_ofd && !ofd::mark_watched(ofd) { return err_reply(-9); }
+    let (wait, tid) = (cmd != F_SETLK, sched::current_pid());
+    let mut noted = false;
     let try_grant = || -> Option<Message> {
         // Over a lock of its own this can release bytes for others (exclusive to shared).
-        let set = with_locks(|t| if t.conflict(&me, start, end, exclusive).is_some() { None } else { Some(t.set(&me, start, end, Some(exclusive))) })?;
-        let Ok(freed) = set else { return Some(err_reply(-37)) }; // ENOLCK
+        let set = with_locks(|t| match t.conflict(&me, start, end, exclusive) {
+            Some(b) if wait && !is_ofd => {
+                noted = true;
+                if t.wait(plock::Lock { by: me, start, end, exclusive }, b, tid) { Some(Err(-35)) } else { None } // EDEADLK
+            }
+            Some(_) => None,
+            None => Some(t.set(&me, start, end, Some(exclusive)).map_err(|_| -37)), // ENOLCK
+        })?;
+        let freed = match set { Ok(f) => f, Err(e) => return Some(err_reply(e)) };
         if freed { locks_released(key); }
         if is_ofd { lock_owner_check(ofd); return Some(ok_reply()); }
         // A close of the descriptor releases the process's locks. One that ran before this grant did not see it.
@@ -14756,7 +14769,9 @@ fn handle_fcntl_lock(pid: u32, fd: usize, e: FdEntry, hold: FileRef, multi: bool
         Some(err_reply(-9))
     };
     // F_SETLKW: parked on the domain's lock tag, woken by every release.
-    lock_get(key, hold, cmd != F_SETLK, try_grant)
+    let r = lock_get(key, hold, wait, try_grant);
+    if noted { with_locks(|t| t.wait_over(tid)); }
+    r
 }
 
 fn handle_flock(pid: u32, fd: usize, op: u32) -> Message {
