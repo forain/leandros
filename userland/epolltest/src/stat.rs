@@ -16,8 +16,8 @@ fn parse_u(s: &[u8]) -> Option<i64> {
     Some(x)
 }
 
-/// Our row for `epfd`: (parks, useful, useless, line has "<blip>:" entry).
-unsafe fn row(epfd: c_int, blip: c_int) -> Option<(i64, i64, i64, bool)> {
+/// The text of /proc/epollstat, until the next call. One thread at a time.
+unsafe fn text() -> Option<&'static [u8]> {
     let fd = open(b"/proc/epollstat\0".as_ptr(), 0);
     if fd < 0 { return None; }
     static mut BUF: [u8; 65536] = [0; 65536];
@@ -29,11 +29,34 @@ unsafe fn row(epfd: c_int, blip: c_int) -> Option<(i64, i64, i64, bool)> {
         len += r as usize;
     }
     close(fd);
+    Some(&buf[..len])
+}
+
+/// How many epoll instances the system has now.
+pub unsafe fn instances() -> Option<i64> {
+    text()?.split(|&c| c == b'\n').find_map(|l| l.strip_prefix(b"# instances ").and_then(parse_u))
+}
+
+/// How often waits on our `epfd` went to sleep (0: no row yet).
+pub unsafe fn parks(epfd: c_int) -> i64 {
+    let me = getpid() as i64;
+    let mut sum = 0;
+    for line in text().unwrap_or(&[]).split(|&c| c == b'\n') {
+        let mut it = line.split(|&c| c == b' ').filter(|f| !f.is_empty());
+        let f: [Option<i64>; 4] = [0; 4].map(|_| it.next().and_then(parse_u));
+        if f[0] == Some(me) && f[1] == Some(epfd as i64) { sum += f[3].unwrap_or(0); }
+    }
+    sum
+}
+
+/// Our row for `epfd`: (parks, useful, useless, line has "<blip>:" entry).
+unsafe fn row(epfd: c_int, blip: c_int) -> Option<(i64, i64, i64, bool)> {
+    let buf = text()?;
     let me = getpid() as i64;
     // A closed instance's row outlives it; the guards never close theirs,
     // so at most one row names a live epfd (keep the highest handle).
     let mut best: Option<(i64, (i64, i64, i64, bool))> = None;
-    for line in buf[..len].split(|&c| c == b'\n') {
+    for line in buf.split(|&c| c == b'\n') {
         if line.starts_with(b"#") { continue; }
         let mut it = line.split(|&c| c == b' ').filter(|f| !f.is_empty());
         let f: [Option<i64>; 7] = [0; 7].map(|_| it.next().and_then(parse_u));
@@ -55,7 +78,7 @@ unsafe fn row(epfd: c_int, blip: c_int) -> Option<(i64, i64, i64, bool)> {
 
 /// A zero-timeout wait claims the instance's /proc/epollstat row, so a
 /// `before` read names this instance, not a closed one with the same epfd.
-unsafe fn prime(ep: c_int) {
+pub unsafe fn prime(ep: c_int) {
     let mut ev = epoll_event { events: 0, data: epoll_data { fd: 0 } };
     epoll_wait(ep, &mut ev, 1, 0);
 }

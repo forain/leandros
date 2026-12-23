@@ -8927,10 +8927,12 @@ fn gen_wakestat() -> Option<VnodeKind> {
 /// which the wait found nothing (`useless`), and the registered fds those
 /// useless wakes were pinned on (`fd:count:kind`; fd 4294967294 = the wake
 /// named no registration, a full re-probe). Cumulative; diff two reads.
+/// The second line says how many instances there are now.
 fn gen_epollstat() -> Option<VnodeKind> {
     use core::fmt::Write;
     let mut s = Text::new();
     let _ = writeln!(s, "# tgid epfd handle parks useful useless overflow | fd:useless:kind ...");
+    let _ = writeln!(s, "# instances {}", sched::wakestat::EP_LIVE.load(atomic::Ordering::Relaxed));
     sched::wakestat::ep_stats_each(|r| {
         use core::sync::atomic::Ordering::Relaxed;
         let tgid = r.tgid.load(Relaxed);

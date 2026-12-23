@@ -17419,7 +17419,11 @@ fn ep_hold_undo(id: u64, _: u64) { ep_wait_over(&mut EPOLL_INSTANCES.lock(), id)
 fn ep_wait_over(ep: &mut [EpollInstance], id: u64) {
     let Some(e) = ep_at_mut(ep, id) else { return };
     e.waits = e.waits.saturating_sub(1);
-    if e.refs == 0 && e.waits == 0 { *e = EpollInstance::empty(); }
+    if e.refs == 0 && e.waits == 0 { ep_free(e); }
+}
+fn ep_free(e: &mut EpollInstance) {
+    *e = EpollInstance::empty();
+    sched::wakestat::EP_LIVE.fetch_sub(1, Ordering::Relaxed);
 }
 /// Registration slot `i` of instance `id`. None: past the last one, or the instance is gone.
 fn ep_item(id: u64, i: usize) -> Option<EpollInterest> {
@@ -17846,7 +17850,7 @@ fn epoll_fd_drop(i: usize, tgid: u32) -> isize {
         }
         Some(slot) => {
             ep[slot].refs = ep[slot].refs.saturating_sub(1);
-            if ep[slot].refs == 0 { if ep[slot].waits == 0 { ep[slot] = EpollInstance::empty(); } }
+            if ep[slot].refs == 0 { if ep[slot].waits == 0 { ep_free(&mut ep[slot]); } }
             else if ep[slot].owner_tgid == tgid { epoll_rehome(&mut ep[slot], slot, &t, tgid); }
             epoll_renest(&mut ep[..], &t, EPOLL_FD_BASE + i, slot);
             0
@@ -18042,6 +18046,7 @@ fn sys_epoll_create1(flags: usize) -> isize {
         Some(fd_idx) => {
             ep[i] = EpollInstance::empty();
             ep[i].in_use    = true;
+            sched::wakestat::EP_LIVE.fetch_add(1, Ordering::Relaxed);
             ep[i].owner_pid  = pid;
             ep[i].owner_tgid = pid;
             ep[i].refs      = 1;
