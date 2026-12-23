@@ -7667,7 +7667,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
     let (p0, p1) = path_args(&msg);
     if p0.is_some() || p1.is_some() {
         // mntiso-strict: a filesystem that meets a link in a ns-resolved call
-        // answers VFS_ELINKRACE; redo the resolution at most twice, then ELOOP.
+        // answers VFS_ELINKRACE; redo the resolution, often enough for a name that is replaced all the time, then ELOOP.
         let was_strict = sched::strict_links();
         // In namespace 0 the file systems follow links themselves, except when every path of the call was resolved here.
         let ns0 = !was_strict && sched::current_mntns() == 0;
@@ -7808,7 +7808,7 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             }
             if reply_val(&r) == VFS_ELINKRACE as i64 {
                 attempt += 1;
-                if attempt > 2 { r = err_reply(-40); } else { continue; }
+                if attempt > 100 { r = err_reply(-40); } else { continue; }
             }
             break r;
         };
@@ -9679,6 +9679,8 @@ fn tmp_links(input: &[u8], follow_final: bool, hops: &mut u32, work: &mut usize)
     // `cur` is a directory without links up to here, and the caller may search those on the way.
     let mut known = 0;
     let mut first = true;
+    // A link led to "name/.": what is found under the name is on the way, not the end of the path.
+    let mut dot_end = false;
     loop {
         if !core::mem::take(&mut first) { walks::look(*work)?; }
         let path = &cur[..];
@@ -9702,7 +9704,7 @@ fn tmp_links(input: &[u8], follow_final: bool, hops: &mut u32, work: &mut usize)
                 if *hops != 0 || known != 0 { *work += comp_end; }
                 // Everything before it is a directory without links.
                 if &path[comp_start + 1..comp_end] == b".." { up = Some((comp_start, comp_end)); break; }
-                if !(is_last && !follow_final) {
+                if !is_last || follow_final || dot_end {
                     if let Some(idx) = tmp_find(&tmp, &path[..comp_end]) {
                         if tmp[idx].is_link {
                             let target: Vec<u8> = tmp_link_text(&tmp, idx).to_vec();
@@ -9727,7 +9729,7 @@ fn tmp_links(input: &[u8], follow_final: bool, hops: &mut u32, work: &mut usize)
             tmp_check_from(&tmp, path, known, upto, &cred)?;
             // fs.protected_symlinks: judged with the link and its directory as they are now, under the same lock.
             if let Some((cs, ce, _, _)) = &found {
-                if *ce == path.len() {
+                if *ce == path.len() && !dot_end {
                     if let (Some(d), Some(i)) = (tmp_dir_meta(&tmp, &path[..*cs]), tmp_find(&tmp, path)) {
                         if xattr::follow_denied(&d, tmp[tmp_owner(&tmp, i)].uid, &cred) { return Err(-13); }
                     }
@@ -9784,6 +9786,7 @@ fn tmp_links(input: &[u8], follow_final: bool, hops: &mut u32, work: &mut usize)
         if !push(&path[comp_end..], &mut n) { return Err(-36); }
 
         drop(push);
+        dot_end |= next[..n].ends_with(b"/.");
         cur = dots_done(&next[..n], floor);
         known = 0;
         // A link may not lead into the hidden superblock space.
@@ -13288,6 +13291,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
                     // fs.protected_regular, fs.protected_fifos.
                     if create && mount_dir.or_else(|| tmp_parent(path).and_then(|p| tmp_dir_meta(&tmp, p)))
                         .map_or(false, |d| xattr::create_open_denied(&d, &tmp_meta(&tmp[idx]), &cred)) { return err_reply(-13); }
+                    // The links were followed before: this one got the name meanwhile.
+                    if tmp[idx].is_link && flags & O_NOFOLLOW == 0 { return err_reply(VFS_ELINKRACE); }
                     if let Some(r) = nondir_open_err(tmp[idx].is_link, flags) { return err_reply(r); }
                     {
                         let (e, xa) = (&tmp[idx], tmp.xattr(idx));

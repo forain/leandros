@@ -392,7 +392,7 @@ impl MemFs {
         let mode = S_IFDIR | o.mode.unwrap_or(0o1777) as u32;
         let r = st.mk(mode, 1, uid, gid, 0);
         debug_assert_eq!(r, 1);
-        Arc::new(MemFs { st: Mutex::new(st), port: AtomicU32::new(0), ro: AtomicBool::new(false), anon: AtomicBool::new(false), sb: Once::new(), maps: Mappings::new() })
+        Arc::new(MemFs { st: Mutex::new(st), port: AtomicU32::new(0), ro: AtomicBool::new(false), anon: AtomicBool::new(false), sb: Once::new(), maps: Mappings::counted() })
     }
     /// Make a node; `open`: with one open of it already counted, as `open` does.
     fn make(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx, open: bool) -> R<(Entry, PostAttrs)> {

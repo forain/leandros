@@ -801,8 +801,7 @@ static void group_S(const char *tag)
       if (ufd >= 0) { T("smap_pwrite_upper", pwrite(ufd, "UPWRIT", 6, 0) == 6 && !memcmp(m, "UPWRIT", 6)); close(ufd); } }
     memcpy(m, "SHARED", 6);
     /* 4: msync, remount: persisted, lower intact */
-    { int mr = msync(m, 8192, MS_SYNC); int me = errno; /* msync of a tmpfs-instance mapping is ENOSPC even for a direct mapping (memfs has no write-back): not an overlay property */
-      T("smap_msync", mr == 0 || (!strcmp(tag, "tmpfs") && me == ENOSPC)); }
+    T("smap_msync", msync(m, 8192, MS_SYNC) == 0);
     munmap(m, 8192); close(fd);
     um();
     T("smap_remount", rw_mount(0) == 0);
@@ -899,8 +898,7 @@ static void group_D(const char *tag)
         && (P(p, sizeof p, "U/opq"), setxattr(p, RX, "/a", 2, 0)) == 0 && setxattr(p, OPQ, "y", 1, 0) == 0);
     RDIR = "";
     T("mount_default", rw_mount(0) == 0);
-    { struct stat sb; P(p, sizeof p, "M/bad"); int r = lstat(p, &sb);
-      T("bad_redirect", r == -1 && errno == (UX ? EPERM : EACCES)); }
+    { struct stat sb; P(p, sizeof p, "M/bad"); T("bad_redirect", lstat(p, &sb) == -1 && errno == (UX ? EPERM : EACCES)); }
     { struct stat sb; P(p, sizeof p, "M/good"); T("good_redirect", UX ? lstat(p, &sb) == -1 && errno == EPERM : content_is("M/good/f", "af")); }
     T("opaque_redirect", exists("M/opq") && absent("M/opq/f"));
     um();
@@ -1789,8 +1787,7 @@ static void group_O(const char *tag)
     T("ro_busy_with_writer", mount("none", MPT, NULL, MS_REMOUNT | MS_RDONLY, NULL) == -1 && errno == EBUSY && write(fd, "+", 1) == 1);
     close(fd);
     T("ro", mount("none", MPT, NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0);
-    fd = open(MPT "/new", O_CREAT | O_WRONLY, 0644);
-    T("ro_create_erofs", fd < 0 && errno == EROFS);
+    T("ro_create_erofs", (fd = open(MPT "/new", O_CREAT | O_WRONLY, 0644)) < 0 && errno == EROFS);
     if (fd >= 0) close(fd);
     T("ro_unlink_erofs", unlink(MPT "/f") == -1 && errno == EROFS);
     struct statfs sf;
@@ -1801,8 +1798,7 @@ static void group_O(const char *tag)
     if (fd >= 0) close(fd);
     um();
     T("ro_mount", rw_mount(MS_RDONLY) == 0);
-    fd = open(MPT "/new2", O_CREAT | O_WRONLY, 0644);
-    T("ro_mount_create_erofs", fd < 0 && errno == EROFS);
+    T("ro_mount_create_erofs", (fd = open(MPT "/new2", O_CREAT | O_WRONLY, 0644)) < 0 && errno == EROFS);
     if (fd >= 0) close(fd);
     T("ro_mount_rw", mount("none", MPT, NULL, MS_REMOUNT, NULL) == 0);
     fd = open(MPT "/new2", O_CREAT | O_WRONLY, 0644);

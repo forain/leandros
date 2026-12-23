@@ -338,7 +338,7 @@ impl fscore::fast::FastFs for ServeFast {
             // A mapping's page fault (FUSE module, =m): a DIRECT_IO file still fills the page cache (read_fault).
             let Some(sv) = fscore::serve::get(port) else { return -9 };
             let Some((ino, false, fh, ..)) = sv.file_info(file_id) else { return -9 };
-            let cx = Self::remote_cx(sched::current_pid() as u32);
+            let cx = remote_cx(sched::current_pid() as u32);
             return match sv.fs.read_fault(fscore::Ino(ino), fh, pos, dst, len, &cx) { Ok(n) => n as isize, Err(e) => e.neg() as isize };
         }
         Self::read_fid(port, file_id, dst, len, pos, sched::current_pid() as u32)
@@ -348,7 +348,7 @@ impl fscore::fast::FastFs for ServeFast {
     fn remote(&self) -> bool { self.remote }
     fn hold_open(&self, port: u32, file_id: u64, flags: u32, pid: u32) -> Option<u64> {
         if !self.remote { return None; }
-        fscore::serve::get(port)?.dup_file(file_id, flags, &Self::remote_cx(pid))
+        fscore::serve::get(port)?.dup_file(file_id, flags, &remote_cx(pid))
     }
     fn open_flags(&self, port: u32, file_id: u64) -> u32 { fscore::serve::get(port).map_or(0, |sv| sv.file_oflags(file_id)) }
     fn fsync_file(&self, port: u32, file_id: u64, datasync: bool) -> isize {
@@ -397,15 +397,16 @@ impl fscore::fast::FastFs for ServeFast {
     }
 }
 
-impl ServeFast {
-    fn remote_cx(pid: u32) -> fscore::Cx { let c = vfs_server::cred_of(pid); fscore::Cx { pid, fsuid: c.euid, fsgid: c.egid, ..fscore::Cx::default() } }
+/// What a remote file system is told of the caller `pid`.
+pub(crate) fn remote_cx(pid: u32) -> fscore::Cx { let c = vfs_server::cred_of(pid); fscore::Cx { pid, fsuid: c.euid, fsgid: c.egid, ..fscore::Cx::default() } }
 
+impl ServeFast {
     /// pread(2) on a REMOTE file system: `read_file` (its own page cache and readahead) on the open handle.
     fn remote_pread(port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64, pid: u32) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
         let Some((ino, dir, fh, ..)) = sv.file_info(file_id) else { return -9 };
         if dir { return -21; }
-        match sv.fs.read_file(fscore::Ino(ino), fh, pos, dst, len, &Self::remote_cx(pid)) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
+        match sv.fs.read_file(fscore::Ino(ino), fh, pos, dst, len, &remote_cx(pid)) { Ok(n) => n as isize, Err(e) => e.neg() as isize }
     }
 
     /// pwrite(2) on a REMOTE file system: set-id bits dropped first, O_APPEND through `append_write`, then `write_file`.
@@ -415,7 +416,7 @@ impl ServeFast {
         let Some((ino, dir, fh, _, flags)) = sv.file_info(file_id) else { return -9 };
         if dir { return -21; }
         if flags & 3 == 0 { return -9; }
-        let cx = Self::remote_cx(pid);
+        let cx = remote_cx(pid);
         if len > 0 {
             if let Err(e) = sv.kill_priv_at_w(ino, &vfs_server::cred_of(pid), &cx, sched::monotonic_ns(), append || flags & 0o2000 != 0, pos) { return e.neg() as isize; }
         }
@@ -431,7 +432,7 @@ impl ServeFast {
             Some((_, true)) => -21, // EISDIR
             Some((ino, false)) => {
                 // Handle reads (synth trees) see the reader; every other filesystem ignores the context.
-                let cx = if sv.info.features.has(fscore::FsFeatures::HANDLE_READ) { Self::remote_cx(pid) } else { fscore::Cx::default() };
+                let cx = if sv.info.features.has(fscore::FsFeatures::HANDLE_READ) { remote_cx(pid) } else { fscore::Cx::default() };
                 sv.read_fid(file_id, ino, pos, dst, len, &cx)
             }
             None => -9, // EBADF

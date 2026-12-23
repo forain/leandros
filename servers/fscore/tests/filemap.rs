@@ -1037,7 +1037,7 @@ fn live_mapping_counter() {
     const N: u64 = 100_000;
     let base = live_mappings();
     let near = |want: u64| { let d = live_mappings() as i64 - base as i64 - want as i64; assert!(d.abs() < 10_000, "off by {d}"); };
-    let m = Mappings::new();
+    let m = Mappings::counted();
     for i in 0..N { m.get(Ino(i)); m.get(Ino(i)); }
     near(N);
     for i in 0..N / 4 { m.forget(Ino(i)); m.forget(Ino(i)); }

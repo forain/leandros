@@ -67,6 +67,8 @@ use leandros_libc::syscall::{syscall2, syscall3, syscall4, syscall5};
 #[cfg(target_arch = "x86_64")]  const SYS_FACCESSAT:  usize = 269;
 #[cfg(target_arch = "aarch64")] const SYS_UMASK:      usize = 166;
 #[cfg(target_arch = "x86_64")]  const SYS_UMASK:      usize = 95;
+#[cfg(target_arch = "aarch64")] const SYS_PRCTL:      usize = 167;
+#[cfg(target_arch = "x86_64")]  const SYS_PRCTL:      usize = 157;
 #[cfg(target_arch = "aarch64")] const SYS_SETXATTR:   usize = 5;
 #[cfg(target_arch = "x86_64")]  const SYS_SETXATTR:   usize = 188;
 #[cfg(target_arch = "aarch64")] const SYS_SOCKET:     usize = 198;
@@ -963,6 +965,8 @@ unsafe fn case_noatime(root: &[u8]) -> bool {
         if f >= 0 { close(f); }
         ok &= step(fails_with(open(path.as_ptr(), O_RDONLY | O_NOATIME, 0) as isize, EPERM), tag);
     }
+    // Since the change of its user id this process may not be dumped: its /proc files are root's until it says otherwise.
+    syscall2(SYS_PRCTL, 4 /* PR_SET_DUMPABLE */, 1);
     let f = open(b"/proc/self/status\0".as_ptr(), O_RDONLY | O_NOATIME, 0);
     ok &= step(f >= 0, b"O_NOATIME on the own /proc file");
     if f >= 0 { close(f); }

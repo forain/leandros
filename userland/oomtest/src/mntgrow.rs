@@ -7,7 +7,7 @@
 //! * `host`: the initial namespace: tmpfs, devpts and self binds, and a namespace copied from it
 //! * `perm`: 700 openers wait for the answer of a fanotify group; one whose event has no place is refused at once (EPERM, as on Linux)
 //! * `mid`:  memory runs out in the middle of a namespace copy, a recursive bind and an open_tree, at every place one after the other
-//! * `caches`: memory runs out at every block of the caches of a new overlay and tmpfs mount, one after the other
+//! * `caches`: memory runs out at every block above one page that a new overlay and tmpfs mount takes, one after the other
 //! * `race`: processes mount and unmount at once, some of them each other's mounts: no mount loses its place in the table to another one
 //! * `names`: two processes mount on one name while two unmount it: every mount can be unmounted in the end
 //! * `f2fs [MNT]`: the same as `caches` and the same race for the f2fs volume mounted at MNT (/home), which is mounted again afterwards
@@ -247,14 +247,15 @@ fn mid(k: Knob) -> Result<String, String> {
     Ok(format!("refused at every place: {}", said.join(", ")))
 }
 
-/// A mount of its own kind for `what`: blocks from 6000 bytes on (the caches of a mount) are refused after the first `n`, for n = 0, 1,
-/// ... until it works. Each refusal is ENOMEM and leaves nothing behind.
+/// A mount of its own kind for `what`: blocks from 6000 bytes on are refused after the first `n`, for n = 0, 1, ... until it works. Each
+/// refusal is ENOMEM and leaves nothing behind. The caches of a mount are in blocks of one page: the host test `small_blocks` of
+/// fscore refuses those one by one.
 fn caches(k: Knob) -> Result<String, String> {
     let t = c(&format!("{DIR}/caches"));
     std::fs::create_dir_all(t.to_str().unwrap()).map_err(|e| e.to_string())?;
     let mut said = Vec::new();
     for w in [What::overlay(), What { src: c("none"), fs: c("tmpfs"), opt: c("") }] {
-        said.push(refused_each(k, &w, &t, 5)?);
+        said.push(refused_each(k, &w, &t, 1)?);
     }
     Ok(format!("refused at every place: {}", said.join(", ")))
 }
@@ -355,8 +356,8 @@ fn f2fs(k: Knob, at: &str) -> Result<String, String> {
         if err() != 16 || t0.elapsed() > Duration::from_secs(20) { return Err(format!("umount {at}: errno {}", err())); }
         std::thread::sleep(Duration::from_millis(100));
     }
-    // The caches of the volume are 8 blocks more than those every mount has.
-    let r = refused_each(k, &w, &home, 12).and_then(|a| race(&w, &[4], &[4]).map(|b| format!("refused at every place: {a}; {b}")));
+    // The caches of the volume are 7 such blocks, and its port is one.
+    let r = refused_each(k, &w, &home, 8).and_then(|a| race(&w, &[4], &[4]).map(|b| format!("refused at every place: {a}; {b}")));
     let e = mnt(&w.src, &home, "f2fs", flags);
     if e != 0 { return Err(format!("mounting {dev} at {at} again: errno {e} (the race: {r:?})")); }
     let has = line().map(|l| options(&l)).unwrap_or_default();

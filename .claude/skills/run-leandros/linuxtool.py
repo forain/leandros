@@ -621,12 +621,13 @@ def run(cmd, images=(), writable=False, timeout=None, env=None, files=None):
 
 
 def mount_run(image, fstype, script="true", writable=True, options="", timeout=None):
-    """Mount IMAGE in the VM (real Linux mount, journal replay), run SCRIPT with the volume at /mnt/t, sync, umount.
+    """Mount IMAGE in the VM (real Linux mount, journal replay), run SCRIPT (in a subshell: its `cd` does not keep the volume
+    busy) with the volume at /mnt/t, sync, umount.
     stdout carries LT_MOUNT_OK / LT_UMOUNT_OK; rc 0 iff mount, script and umount all succeeded."""
     ro = "" if writable else "ro"
     opt = ",".join(x for x in (ro, options) if x)
     sc = (f"mkdir -p /mnt/t; if mount -t {fstype} {'-o ' + opt if opt else ''} /dev/lt0 /mnt/t; then echo LT_MOUNT_OK; else "
-          f"echo LT_MOUNT_FAIL; exit 97; fi; {script}\nsrc=$?; sync; if umount /mnt/t; then echo LT_UMOUNT_OK; else "
+          f"echo LT_MOUNT_FAIL; exit 97; fi; (\n{script}\n)\nsrc=$?; sync; if umount /mnt/t; then echo LT_UMOUNT_OK; else "
           f"echo LT_UMOUNT_FAIL; [ $src = 0 ] && src=98; fi; exit $src")
     with Session([image], writable, timeout) as s:
         rc, out, err = s.sh(sc, timeout)

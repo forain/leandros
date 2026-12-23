@@ -190,12 +190,14 @@ def main():
             check(f"{n}: full volume, then the same files again", not errs and hashes(b) == h1 and "RO=0" in o and "UM=0" in o, "; ".join(errs) or o[-300:])
         # An unmount that has zeros to write is killed: it ends, and whether it was done by then or not, the file is whole.
         m = f"mount -t vfat -o rw {dev['w32']} /mnt/x"
-        o = run(f"{m}; truncate -s 20M /mnt/x/gap; umount /mnt/x & p=$!; sleep 0.2; kill -9 $p; wait $p; echo KILLED; umount /mnt/x; {m}; echo MNT=$?; "
-                "stat -c 'SIZE %s' /mnt/x/gap; head -c 20971520 /dev/zero | cmp - /mnt/x/gap && echo ZEROS; rm /mnt/x/gap; umount /mnt/x; echo UM=$?", 300)
+        # (busybox sh: brush has no `wait` for one process, and no cmp is in the image)
+        sh = lambda s, t: run("/bin/busybox.static sh -c '" + s.replace("'", "'\\''") + "'", t)
+        o = sh(f"{m}; truncate -s 20M /mnt/x/gap; umount /mnt/x & p=$!; sleep 0.2; kill -9 $p; wait $p; echo KILLED; umount /mnt/x; {m}; echo MNT=$?; "
+                "stat -c 'SIZE %s' /mnt/x/gap; head -c 20971520 /dev/zero | /bin/busybox.static cmp - /mnt/x/gap && echo ZEROS; rm /mnt/x/gap; umount /mnt/x; echo UM=$?", 300)
         check("w32: a killed unmount loses nothing", all(x in o for x in ("KILLED", "MNT=0", "SIZE 20971520", "ZEROS", "UM=0")), o[-300:])
         # A file opened while MNT_DETACH writes the zeros keeps the mount: what is written to it afterwards is there.
         # STRAY: the unmount was done first, so the file was opened in the directory below.
-        o = run(f"{m}; echo first > /mnt/x/late; sync; truncate -s 20M /mnt/x/gap; umount -l /mnt/x & p=$!; sleep 0.05; "
+        o = sh(f"{m}; echo first > /mnt/x/late; sync; truncate -s 20M /mnt/x/gap; umount -l /mnt/x & p=$!; sleep 0.05; "
                 "(sleep 5; echo second) >> /mnt/x/late & q=$!; wait $p; echo UM=$?; wait $q; echo WR=$?; ls /mnt/x/late && echo STRAY; "
                 f"rm -f /mnt/x/late; for i in 1 2 3 4 5 6 7 8 9; do {m} && break; sleep 1; done; cat /mnt/x/late; "
                 "stat -c 'SIZE %s' /mnt/x/gap; rm /mnt/x/gap /mnt/x/late; umount /mnt/x; echo UM2=$?", 300)

@@ -133,7 +133,7 @@ impl NfsFs {
         let (fh, a) = match c.mount_root(&o.path) { Ok(x) => x, Err(e) => { c.stop(); return Err(eno(e)); } };
         let mut fs = NfsFs {
             c, env, o, st: Mutex::new(St { nodes: BTreeMap::new(), by_fh: BTreeMap::new(), next_priv: PRIV_BASE, next_fh: 1, removals: Vec::new(), trim_at: MAX_NODES }),
-            sv: kenv::ServeBind::new(), maps: Mappings::new(), gates: Mutex::new(Default::default()), gate_ev: Event::new(),
+            sv: kenv::ServeBind::new(), maps: Mappings::counted(), gates: Mutex::new(Default::default()), gate_ev: Event::new(),
             fl: Arc::new(Flusher { ev: Event::new(), all: AtomicBool::new(false), stop: AtomicBool::new(false), running: AtomicBool::new(false) }),
             root: 0, fsid: a.fsid, unlinked: AtomicU64::new(0), fragile: AtomicUsize::new(0), down: AtomicBool::new(false),
         };

@@ -4228,9 +4228,12 @@ fn sys_msync(addr: usize, len: usize, flags: usize) -> isize {
     };
     let mut rc = 0isize;
     for key in keys {
-        let (port, _) = fscore::fast::port_ino_of_key(key);
+        let (port, ino) = fscore::fast::port_ino_of_key(key);
         let r = if port != 0 && fscore::fast::remote(port) {
             if flags & MS_SYNC != 0 { mmap_msync_remote(key) } else { mmap_msync_remote_async(key) }
+        } else if let Some(sv) = fscore::serve::get(port).filter(|sv| sv.info.name != "f2fs") {
+            // MS_ASYNC starts nothing, as on Linux.
+            if flags & MS_SYNC != 0 { sv.msync(ino).map_or_else(|e| e.neg() as isize, |_| 0) } else { 0 }
         } else {
             f2fs_server::pcache_msync(key, flags & MS_SYNC != 0)
         };
@@ -5633,7 +5636,7 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
                 // block on locks or data that is not there yet, not one of
                 // zero I/O.
                 let at = (pos as usize).saturating_add(total0 as usize);
-                if write { pwrite_at(pid, fd, file, base, len, at, ap, true) } else { pread_at(pid, fd, file, base, len, at) }
+                if write { pwrite_at(pid, fd, file, base, len, at, ap, nowait) } else { pread_at(pid, fd, file, base, len, at) }
             } };
             let mut n = xfer(len);
             if write && (n == -14 || n == 0) {
@@ -11538,7 +11541,15 @@ fn proc_own_file_fd(ns_path: &[u8]) -> Option<usize> {
 fn proc_own_pipe_fd(ns_path: &[u8]) -> Option<usize> {
     let (fd, below) = proc_own_fd(ns_path)?;
     if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
+    own_pipe(fd)
+}
+fn own_pipe(fd: usize) -> Option<usize> {
     matches!(vfs::vfs_get_node_kind(current_pid(), fd), Some(vfs::VnodeKind::Pipe { .. })).then(|| fd_handle(fd))
+}
+
+/// `/dev/stdin`, `/dev/stdout` or `/dev/stderr`, links to `/proc/self/fd/N` on Linux, naming a pipe or FIFO: as `proc_own_pipe_fd`.
+fn dev_std_pipe_fd(path: &[u8]) -> Option<usize> {
+    own_pipe([&b"/dev/stdin"[..], b"/dev/stdout", b"/dev/stderr"].iter().position(|n| *n == path)?)
 }
 
 /// `/proc/<own>/fd/N` naming a file of a mounted filesystem (no memfd): N.
@@ -11905,7 +11916,7 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
         cur = base.clone();
     }
     push_path(&mut todo, raw);
-    let mut hops = 0u32;
+    let (mut hops, mut swapped) = (0u32, 0u32);
 
     while let Some(comp) = todo.pop() {
         if comp == b"." { continue; }
@@ -11945,7 +11956,11 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
             if resolve & RESOLVE_NO_SYMLINKS != 0 { return Err(-40); } // ELOOP
             hops += 1;
             if hops > MAXSYMLINKS { return Err(-40); }
-            let mut target = ns_readlink(&next, true)?;
+            let mut target = match ns_readlink(&next, true) {
+                // Another file has the name by now.
+                Err(-22 | -2) if swapped < 100 => { swapped += 1; todo.push(comp); continue; }
+                r => r?,
+            };
             if is_last {
                 let (d, l) = (KPath::from_ns(cur.clone())?, KPath::from_ns(next.clone())?);
                 if !vfs::link_follow_check(d.bytes(), l.bytes(), &mut target).map_err(|e| e as isize)? { todo.push(comp); continue; }
@@ -12888,19 +12903,28 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
         let a = sv.fs.getattr(ino).map_err(|e| e.neg() as isize)?;
         if !a.is_dir() { return Err(-20); }
         let sv2 = sv.clone();
+        let remote = fscore::fast::remote(port);
         let read: fscore::stack::ReadFn = alloc::sync::Arc::new(move |i, off, dst, len| {
+            // A remote file system (FUSE) reads through an open file only: one of its own for this read, as the mounter.
+            if remote {
+                let cx = crate::fstype::remote_cx(current_pid());
+                let (fh, _) = sv2.fs.open(i, 0, &cx)?;
+                let r = sv2.fs.read_file(i, fh, off, dst, len, &cx);
+                sv2.fs.release(i, fh);
+                return r;
+            }
             let r = sv2.read_at(i.0, off, dst, len);
             if r < 0 { Err(fscore::Errno(-r as i32)) } else { Ok(r as usize) }
         });
         let sv3 = sv.clone();
         let notify: fscore::stack::NotifyFn = alloc::sync::Arc::new(move |i, n| match n { Some(n) => sv3.inval_entry(i, n), None => sv3.drop_inode(i) });
         // A FUSE layer (remote) keeps its own mapping handle: no redirect.
-        let real: Option<fscore::stack::RealFn> = if fscore::fast::remote(port) { None } else {
+        let real: Option<fscore::stack::RealFn> = if remote { None } else {
             let sv4 = sv.clone();
             Some(alloc::sync::Arc::new(move |i, _fh| sv4.sb_id().map(|s| fscore::stack::RealTarget::Ino { port, sb: fscore::SbId(s), ino: i.0 })))
         };
-        let run_as = Some(fscore::stack::RunAs { run: run.clone(), always: fscore::fast::remote(port) });
-        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real, run_as, by_path: false }, bp, mnt));
+        let run_as = Some(fscore::stack::RunAs { run: run.clone(), always: remote });
+        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real, run_as, by_path: remote }, bp, mnt));
     }
 }
 
@@ -15103,7 +15127,7 @@ fn sys_fchmodat2(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> is
 fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> isize {
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
-        if let Some(h) = proc_own_file_fd(path.ns_bytes()).or_else(|| proc_own_pipe_fd(path.ns_bytes())).or_else(|| proc_own_tmpfs_dir_fd(path.ns_bytes())) {
+        if let Some(h) = proc_own_file_fd(path.ns_bytes()).or_else(|| proc_own_pipe_fd(path.ns_bytes())).or_else(|| dev_std_pipe_fd(path.bytes())).or_else(|| proc_own_tmpfs_dir_fd(path.ns_bytes())) {
             return chmod_named(h, mode);
         }
         if let Some(fd) = proc_own_anon_fd(path.ns_bytes()) {
@@ -15314,7 +15338,7 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, uid: usize, gid: usize, flags: us
     }
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
-        if let Some(h) = proc_own_file_fd(path.ns_bytes()).or_else(|| proc_own_pipe_fd(path.ns_bytes())) {
+        if let Some(h) = proc_own_file_fd(path.ns_bytes()).or_else(|| proc_own_pipe_fd(path.ns_bytes())).or_else(|| dev_std_pipe_fd(path.bytes())) {
             return fchown_kids(h, uid, gid);
         }
     }
@@ -17022,8 +17046,9 @@ fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, err: &mut isize, hop: &mut Op
         v.extend_from_slice(rest);
         let mut mnt = HopMnt::Look;
         let t = if cross {
-            // Another namespace's tree: translate through it (fail closed).
-            match vfs::mnt::translate(tm, &v) {
+            // Another namespace's tree: translate through it (fail closed). What names the hidden pool by itself is ENOENT; a
+            // file on a tmpfs of that tree has its backing path there.
+            match vfs::mnt::translate(tm, &v).filter(|_| !vfs::mnt::is_sb_path(&v)) {
                 Some(x) => { *crossed |= x.flags & vfs::mnt::MNT_NOSUID != 0; mnt = HopMnt::Other((tm, x.mnt_id, x.flags), v.len() > 1 && x.ns_prefix_len == v.len()); x.backing }
                 None => return Some(b"/.leandros-hidden".to_vec()),
             }
@@ -17038,8 +17063,6 @@ fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, err: &mut isize, hop: &mut Op
             }
         };
         *hop = Some(ProcHop { ns: v, mnt });
-        // Another namespace's tree: a path into its hidden pool is never handed out (ENOENT).
-        if cross && vfs::mnt::is_sb_path(&t) { *hop = None; return Some(b"/.leandros-hidden".to_vec()); }
         cur = Some(t);
     }
     cur
@@ -17095,9 +17118,8 @@ fn fd_ns_path(mns: sched::ns::NsId, at: &FdPlace, below: &[u8]) -> Option<Vec<u8
     Some(p)
 }
 
-/// The backing path of `fd` when the caller is in a mount namespace and the
-/// descriptor's object has no name there (opened before a pivot_root or in
-/// another namespace). Such a descriptor still refers to its object, so
+/// The backing path of `fd` when the descriptor's object has no name in the caller's mount namespace (opened before a
+/// pivot_root or in another namespace) or lies outside its chroot. Such a descriptor still refers to its object, so
 /// relative lookups go below its backing path; that path is never spelled
 /// into the namespace tree, where it could name a different file.
 fn fd_hidden_host(mns: sched::ns::NsId, at: &FdPlace) -> Option<Vec<u8>> {
@@ -17107,6 +17129,11 @@ fn fd_hidden_host(mns: sched::ns::NsId, at: &FdPlace) -> Option<Vec<u8>> {
         // hidden fd.
         if at.name_in_mount().is_some() { return None; }
         if at.mnt.map_or(false, |m| m.0 == u16::MAX && vfs::mnt_rec_flags(m) & vfs::alias::ENFORCED != 0) { return at.host.clone(); }
+        // Outside the caller's chroot: no path the caller can spell leads there.
+        let root = sched::current_root_arc().filter(|r| r.len() > 1)?;
+        let host = at.host.as_deref()?;
+        let name = vfs::alias::reverse(host, Some(&*root)).or_else(|| if vfs::mnt::is_sb_path(host) { vfs::alias::reverse(host, None) } else { None });
+        if !vfs::alias::under(name.as_deref().unwrap_or(host), &root) { return at.host.clone(); }
         return None;
     }
     let host = at.host.clone()?;
@@ -17255,7 +17282,8 @@ fn tree_below(rel: &[u8], at: &FdPlace) -> Option<Result<Next, isize>> {
 /// (A task and a descriptor of namespace 0; else [`outside_below`].)
 fn hidden_below(mut host: Vec<u8>, rel: &[u8], at: &FdPlace) -> Result<Next, isize> {
     let rel = match rel.iter().position(|&b| b == 0) { Some(n) => &rel[..n], None => rel };
-    if sched::current_mntns() != 0 || at.mnt.map_or(false, |(n, _, _)| n != 0 && n != u16::MAX) { return outside_below(&host, rel, at); }
+    if sched::current_mntns() != 0 || sched::current_root_arc().map_or(false, |r| r.len() > 1)
+        || at.mnt.map_or(false, |(n, _, _)| n != 0 && n != u16::MAX) { return outside_below(&host, rel, at); }
     let base = host.len();
     for comp in rel.split(|&b| b == b'/') {
         if comp.is_empty() || comp == b"." { continue; }
@@ -17663,11 +17691,27 @@ fn path_walk(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], mode: PathMode, dir
 fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<KPath, isize> {
     let raw = copy_user_path(path_ptr)?;
     if raw.is_empty() { return Err(-2); }
+    loop {
+        if let Some(r) = resolve_at_path_once(dirfd, &raw, mode) { return r; }
+        if sched::signal::fatal_signal_pending() { return Err(-4); }
+    }
+}
+
+/// None: the mount that `dirfd` was opened through was taken away meanwhile. The name led through it, so it says nothing now;
+/// the next look finds the directory without the mount.
+fn resolve_at_path_once(dirfd: usize, raw: &[u8], mode: PathMode) -> Option<Result<KPath, isize>> {
+    let (mut dir, mut in_mount) = (None, false);
+    let r = resolve_at_path_in(dirfd, raw, mode, &mut dir, &mut in_mount);
+    if in_mount && dir.is_some_and(|at| at.name_in_mount().is_none()) { return None; }
+    Some(r)
+}
+
+fn resolve_at_path_in(dirfd: usize, raw: &[u8], mode: PathMode, dir: &mut Option<FdPlace>, in_mount: &mut bool) -> Result<KPath, isize> {
     let d = dirfd as u32 as i32 as isize as usize;
-    let mut dir: Option<FdPlace> = None;
     if d != AT_FDCWD && raw.first() != Some(&b'/') {
         if dirfd_is_link(d) { return Err(-20); }
         let at = &*dir.insert(FdPlace::of(d));
+        *in_mount = at.name_in_mount().is_some();
         // The detached mount from fsmount(2) of a generated filesystem (crun mounts a private
         // procfs this way and reads /proc/sys/kernel/cap_last_cap below it): look below it by
         // the filesystem's backing root, as for a /proc descriptor of another namespace.
@@ -17677,13 +17721,13 @@ fn resolve_at_path_ex(dirfd: usize, path_ptr: usize, mode: PathMode) -> Result<K
                 (vfs::fsctx::Phase::Mount, b"sysfs") => Some(&b"/sys"[..]),
                 _ => None,
             }).flatten();
-            if let Some(b) = base { return KPath::from_next(hidden_below(b.to_vec(), &raw, at)?); }
+            if let Some(b) = base { return KPath::from_next(hidden_below(b.to_vec(), raw, at)?); }
         }
-        if let Some(n) = tree_below(&raw, at) { return KPath::from_next(n?); }
-        if let Some(h) = fd_hidden_host(sched::current_mntns(), at) { return KPath::from_next(hidden_below(h, &raw, at)?); }
+        if let Some(n) = tree_below(raw, at) { return KPath::from_next(n?); }
+        if let Some(h) = fd_hidden_host(sched::current_mntns(), at) { return KPath::from_next(hidden_below(h, raw, at)?); }
     }
-    let mut kp = KPath::from_ns(resolve_at_ns_in(dirfd, &raw, mode, dir.as_ref())?)?;
-    if let Some(at) = &dir {
+    let mut kp = KPath::from_ns(resolve_at_ns_in(dirfd, raw, mode, dir.as_ref())?)?;
+    if let Some(at) = &*dir {
         // The name of the directory may not lead through the mount it was opened through (namespace 0 names a bind mount's
         // files by their source; the mount may be gone or of another namespace).
         let mns = sched::current_mntns();

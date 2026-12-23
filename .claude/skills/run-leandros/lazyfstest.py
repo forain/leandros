@@ -74,7 +74,7 @@ def main():
         o = run(f"mount -t f2fs /dev/{dev} /mnt/lz; /bin/fsmodhold fd /mnt/lz/big > /tmp/h-db 2>&1 & HK=$!; sleep 2; /bin/fsmodhold umountl /mnt/lz; echo UL_RC=$?; "
                 f"mount -t f2fs /dev/{dev} /mnt/lz2; echo C_RC=$?; grep -c ' /mnt/lz2 ' /proc/mounts; echo DD_END")
         check("f2fs: a new mount of the device is EBUSY while the lazily detached volume is alive",
-              re.search(r"UL_RC=0[\s\S]*C_RC=[1-9]\s*\n0\s*\nDD_END", o) is not None, o.strip()[-200:])
+              re.search(r"UL_RC=0[\s\S]*C_RC=[1-9]\d*\s*\n0\s*\nDD_END", o) is not None, o.strip()[-200:])
         o = run(f"kill $HK; sleep 2; mount -t f2fs /dev/{dev} /mnt/lz; echo D_RC=$?; cat /mnt/lz/dbl; sync; umount /mnt/lz; echo D_UM=$?; echo DE_END")
         check("f2fs: after the holder is gone the device mounts again, data written before is intact", "D_RC=0" in o and "viaA" in o and "D_UM=0" in o, o.strip()[-200:])
         # --- race: umount -l (file kept busy) against repeated mounts of the same device, 2 rounds of ~5 s ---

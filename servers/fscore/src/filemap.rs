@@ -221,7 +221,7 @@ pub struct Mapping { pub err: ErrSeq }
 /// At most this many mappings per mount hold an unreported error (enforced by the sweeper, never by `get`).
 pub const MAP_CAP: usize = 4096;
 
-/// Live mappings of all mounts (`/proc/f2fsstat` `filemaps`): what a drop forgets shows up here.
+/// Live mappings of all mounts but those of FUSE (`/proc/f2fsstat` `filemaps`): what a drop forgets shows up here.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 pub fn live_mappings() -> usize { LIVE.load(Ordering::Relaxed) }
 
@@ -234,14 +234,20 @@ pub struct Mappings {
     /// Next base of a new mapping's sequence: above every count any dropped mapping reached, so an open file's
     /// sample of an old mapping never equals a value of its successor.
     gen: AtomicU32,
+    /// Where the live mappings are counted.
+    live: Option<&'static AtomicUsize>,
 }
 impl Mappings {
-    pub const fn new() -> Self { Mappings { m: Mutex::new(BTreeMap::new()), sb: ErrSeq::new(), gen: AtomicU32::new(1) } }
+    /// Not in [`live_mappings`]. For code that may be in a module: that has a copy of fscore, which may not have a counter of its own.
+    pub const fn new() -> Self { Self::with(None) }
+    /// Counted in [`live_mappings`]; for the kernel's own code.
+    pub const fn counted() -> Self { Self::with(Some(&LIVE)) }
+    const fn with(live: Option<&'static AtomicUsize>) -> Self { Mappings { m: Mutex::new(BTreeMap::new()), sb: ErrSeq::new(), gen: AtomicU32::new(1), live } }
     pub fn get(&self, ino: Ino) -> Arc<Mapping> {
         let mut g = self.m.lock();
         let base = self.gen.load(Ordering::Acquire);
         g.entry(ino.0).or_insert_with(|| {
-            LIVE.fetch_add(1, Ordering::Relaxed);
+            if let Some(n) = self.live { n.fetch_add(1, Ordering::Relaxed); }
             Arc::new(Mapping { err: ErrSeq::with_base(base) })
         }).clone()
     }
@@ -251,7 +257,10 @@ impl Mappings {
         let old = core::mem::take(&mut *self.m.lock());
         for m in old.values() { self.dropped(m); }
     }
-    fn dropped(&self, m: &Mapping) { LIVE.fetch_sub(1, Ordering::Relaxed); self.gen.fetch_max((m.err.count().wrapping_add(1)) & 0x7fff_ffff, Ordering::AcqRel); }
+    fn dropped(&self, m: &Mapping) {
+        if let Some(n) = self.live { n.fetch_sub(1, Ordering::Relaxed); }
+        self.gen.fetch_max((m.err.count().wrapping_add(1)) & 0x7fff_ffff, Ordering::AcqRel);
+    }
     pub fn forget(&self, ino: Ino) {
         if let Some(m) = self.m.lock().remove(&ino.0) { self.dropped(&m); }
     }

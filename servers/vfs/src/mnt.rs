@@ -340,7 +340,37 @@ pub fn root_of(ns: NsId, id: u32) -> Option<Vec<u8>> {
 /// What a mount that is gone leaves for the descriptors opened through it: its flags, its backing root, and the backing paths that its
 /// locked child mounts covered. As on Linux those stay attached to it, while the other children went with it.
 struct Gone { id: u32, flags: u8, root: Box<[u8]>, covers: Arc<[Box<[u8]>]> }
-static GONE: Mutex<Vec<Gone>> = Mutex::new(Vec::new());
+static GONE: Mutex<GoneTab> = Mutex::new(GoneTab(Vec::new()));
+/// In blocks of one page: an unmount must not need a large one, which fragmented memory does not have.
+struct GoneTab(Vec<Vec<Gone>>);
+impl GoneTab {
+    const PIECE: usize = fscore::room::BLOCK / core::mem::size_of::<Gone>();
+    fn len(&self) -> usize { self.0.iter().map(|p| p.len()).sum() }
+    fn iter(&self) -> impl Iterator<Item = &Gone> { self.0.iter().flatten() }
+    /// Room for `n` more. False: no memory.
+    fn reserve(&mut self, n: usize) -> bool {
+        let mut free: usize = self.0.iter().map(|p| p.capacity() - p.len()).sum();
+        while free < n {
+            let mut p = Vec::new();
+            if p.try_reserve_exact(Self::PIECE).is_err() || self.0.try_reserve(1).is_err() { return false; }
+            free += p.capacity();
+            self.0.push(p);
+        }
+        true
+    }
+    /// After `reserve`.
+    fn push(&mut self, x: Gone) { if let Some(p) = self.0.iter_mut().find(|p| p.len() < p.capacity()) { p.push(x); } }
+    /// Moves what `open` does not know into `old`, as far as that has room.
+    fn sweep(&mut self, old: &mut Vec<Gone>, open: impl Fn(u32) -> bool) {
+        for p in &mut self.0 {
+            let mut i = 0;
+            while i < p.len() && old.len() < old.capacity() {
+                if open(p[i].id) { i += 1; } else { old.push(p.swap_remove(i)); }
+            }
+        }
+        self.0.retain(|p| !p.is_empty());
+    }
+}
 /// Length of `GONE` at which the entries that no open file refers to are dropped.
 static GONE_SWEEP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(GONE_MIN);
 const GONE_MIN: usize = 512;
@@ -361,26 +391,21 @@ fn gone_room(n: usize) -> bool {
         if used.is_none() { GONE_SWEEP.store(len + n + GONE_MIN, Ordering::Relaxed); }
         if let Some(used) = used {
             let mut g = GONE.lock();
-            used.with(|open| {
-                let mut i = 0;
-                while i < g.len() && old.len() < old.capacity() {
-                    if !open(g[i].id) { old.push(g.swap_remove(i)); } else { i += 1; }
-                }
-            });
+            used.with(|open| g.sweep(&mut old, |id| open(id)));
             GONE_SWEEP.store((2 * (g.len() + n)).max(GONE_MIN), Ordering::Relaxed);
         }
     }
-    let r = GONE.lock().try_reserve(n);
+    let r = GONE.lock().reserve(n);
     drop(old);
-    r.is_ok()
+    r
 }
 
 /// With the lock of the tree held, before the mounts go: whoever looks for one finds it here or there ([`flags_left`]).
 /// Without room nothing is noted, and nothing opens below such a descriptor ([`bounds`]).
 fn note_gone(new: Vec<Gone>) -> bool {
     let mut g = GONE.lock();
-    let r = g.try_reserve(new.len()).is_ok();
-    if r { g.extend(new); }
+    let r = g.reserve(new.len());
+    if r { new.into_iter().for_each(|x| g.push(x)); }
     r
 }
 
