@@ -4618,6 +4618,47 @@ impl AddressSpace {
         self.pin_user_page_inner(hva, write, false)
     }
 
+    /// The 2 MiB of private anonymous memory from `va` on as one block of physical memory, every page pinned as
+    /// [`pin_user_page`](Self::pin_user_page) does for writing: for a hypervisor that maps them with one entry.
+    ///
+    /// Where nothing was touched yet, the block in `fresh` (order [`BLOCK_ORDER`], zeroed, charged) goes in and is taken out of
+    /// the option. Whatever is still in it afterwards belongs to the caller. No page is ever moved.
+    pub fn pin_user_block(&mut self, va: usize, fresh: &mut Option<usize>) -> UserBlock {
+        const N: usize = 1 << BLOCK_ORDER;
+        if va % (N * PAGE_SIZE) != 0 { return UserBlock::No; }
+        self.faulting(va, |a, slot| {
+            let root = a.page_table_root;
+            let Some(r) = a.regions[slot].as_mut() else { return UserBlock::No };
+            let own = r.lazy && !r.cow && r.file_cap == 0 && r.vmo == 0 && r.shm.is_none() && r.map_flags & MAP_SHARED == 0;
+            if !own || r.prot & (PROT_READ | PROT_WRITE) != PROT_READ | PROT_WRITE || !r.flags.contains(PageFlags::WRITABLE)
+                || r.end - va < N * PAGE_SIZE { return UserBlock::No; }
+            let idx = (va - r.start) / PAGE_SIZE;
+            let page = |r: &VmaRegion, k: usize| r.lazy_pages.get(idx + k).copied().unwrap_or(0);
+            let base = if (0..N).all(|k| page(r, k) == 0) {
+                let Some(blk) = *fresh else { return UserBlock::Untouched };
+                if !r.lazy_pages.try_prepare(idx, idx + N) { return UserBlock::No; }
+                if r.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(blk, 0, N * PAGE_SIZE); }
+                let done = unsafe { crate::paging::map_block(root, va, blk, N, r.flags) };
+                if done == 0 { return UserBlock::No; } // no memory for the page table
+                // Threads of the process use the pages from here on.
+                *fresh = None;
+                for k in done..N { buddy_free(blk + k * PAGE_SIZE, 0); }
+                r.lazy_pages.set_run(idx, blk, done);
+                r.lazy_count += done;
+                if done < N { return UserBlock::No; }
+                blk
+            } else {
+                let base = page(r, 0);
+                if base == 0 || base % (N * PAGE_SIZE) != 0 || (1..N).any(|k| page(r, k) != base + k * PAGE_SIZE) { return UserBlock::No; }
+                base
+            };
+            // See `pin_user_page_inner`. Without `cow` no other address space has the pages.
+            let _cow_guard = crate::cow::COW_LOCK.lock();
+            for k in 0..N { crate::pageref::pin(base + k * PAGE_SIZE); }
+            UserBlock::Pinned(base)
+        }).unwrap_or(UserBlock::No)
+    }
+
     /// [`pin_user_page`] for a device that only reads (`write == false`) from a frame the process
     /// may still share copy-on-write: also breaks the sharing of a private anonymous frame, so the
     /// pin never outlives the sharing (the CVE-2020-29374 class). Not for the hypervisor: breaking
@@ -5577,6 +5618,20 @@ impl VmaAhead {
     fn slot(e: u64) -> usize { (e & 0xfff_ffff) as usize }
     /// VMAs lie beyond what the last scan kept.
     pub fn more(&self) -> bool { self.more }
+}
+
+/// Order of the blocks of [`AddressSpace::pin_user_block`]: 2 MiB.
+pub const BLOCK_ORDER: usize = 9;
+
+/// Answer of [`AddressSpace::pin_user_block`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum UserBlock {
+    /// Physical address of the first page.
+    Pinned(usize),
+    /// No page is there: call again with a block.
+    Untouched,
+    /// Not such memory, or its pages are spread, or no memory for the tables.
+    No,
 }
 
 /// Drop the reference taken by [`AddressSpace::pin_user_page`]; frees the

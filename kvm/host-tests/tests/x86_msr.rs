@@ -42,7 +42,7 @@ fn hidden_reason(m: u32) -> Option<&'static str> {
         0xce | 0x140 | 0x345 | 0x1fc => "Intel-only MSR (PLATFORM_INFO / MISC_FEATURES_ENABLES / PERF_CAPABILITIES / POWER_CTL)",
         0x1db..=0x1de => "LBR stack MSRs: LBR virtualisation not offered",
         0xda0 | 0x6a0..=0x6a8 => "XSS / CET MSRs: XSAVES and CET hidden (D5)",
-        0xc000_0104 => "TSC_RATIO: TSC scaling is never used (D5), CPUID TscRateMsr hidden with SVM",
+        0xc000_0104 => "TSC_RATIO: for a nested hypervisor only, CPUID TscRateMsr hidden with SVM",
         0xc001_0117 => "VM_HSAVE_PA: SVM hidden, no nested SVM (D5)",
         0x4000_0000..=0x4000_01ff => "Hyper-V synthetic MSRs: no Hyper-V enlightenments (D5)",
         0x4b56_4d02..=0x4b56_4d07 => "KVM PV async-PF/steal/EOI/poll MSRs: all PV features except clocksource hidden (D5)",

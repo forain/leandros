@@ -57,6 +57,14 @@ impl IrqfdTable {
         self.list.iter().filter(|x| x.slot == slot).map(|x| x.gsi).collect()
     }
 
+    /// Does a resampling registration drive `gsi`?
+    pub fn resamples(&self, gsi: u32) -> bool { self.list.iter().any(|x| x.gsi == gsi && x.resample.is_some()) }
+
+    /// The first resampling registration from place `from` on whose GSI fits: its place and the eventfd to signal.
+    pub fn next_resample(&self, from: usize, fits: impl Fn(u32) -> bool) -> Option<(usize, usize)> {
+        self.list.iter().enumerate().skip(from).find_map(|(i, x)| x.resample.filter(|_| fits(x.gsi)).map(|r| (i, r)))
+    }
+
     /// Every registration (x86 EOI matching).
     pub fn all(&self) -> Vec<Irqfd> { self.list.clone() }
 

@@ -145,7 +145,18 @@ pub trait PteFormat: 'static {
     fn write_protect(d: u64) -> Option<u64>;
     /// Undo `write_protect`. None when the leaf was not tagged.
     fn relax_write(d: u64) -> Option<u64>;
+    /// A leaf that maps [`BLOCK_SIZE`] of normal memory from one entry of level 2. None: this format has no blocks here.
+    fn block_desc(_pa: u64, _perm: Perm) -> Option<u64> { None }
+    /// Is the valid level-2 entry `e` such a leaf?
+    fn is_block(_e: u64) -> bool { false }
 }
+
+/// Size of a block: a leaf one level above the pages.
+pub const BLOCK_SIZE: u64 = 2 << 20;
+/// Pages of a block.
+pub const BLOCK_PAGES: usize = (BLOCK_SIZE / PAGE_SIZE) as usize;
+/// Set in the address an unmap reports for a block: the pages from the address without it on, [`BLOCK_PAGES`] of them.
+pub const BLOCK_TAG: u64 = 1;
 
 /// AArch64 stage-2 descriptors (4 KiB granule).
 pub struct Arm64S2;
@@ -200,10 +211,12 @@ pub const NPT_A: u64 = 1 << 5;
 pub const NPT_D: u64 = 1 << 6;
 /// Software bit (9): the leaf was writable and dirty logging write-protected it.
 pub const NPT_SW_WP: u64 = 1 << 9;
+/// A level-2 entry that is a 2 MiB leaf.
+pub const NPT_PS: u64 = 1 << 7;
 pub const NPT_NX: u64 = 1 << 63;
 const NPT_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
-/// x86-64 4-level nested page table (4 KiB leaves only; no large pages, no 5-level).
+/// x86-64 4-level nested page table (4 KiB leaves and 2 MiB blocks; no 1 GiB pages, no 5-level).
 /// Table entries are fully permissive (permissions combine across levels, so the leaf decides).
 /// Normal memory is write-back (PAT index 0 at the nested level; the guest PAT then refines it
 /// through gPAT), Device is uncached (PWT|PCD). Read is always granted: NPT cannot express
@@ -244,6 +257,8 @@ impl PteFormat for Npt4 {
         if d & NPT_SW_WP == 0 { return None; }
         Some((d & !NPT_SW_WP) | NPT_RW)
     }
+    fn block_desc(pa: u64, perm: Perm) -> Option<u64> { Some(Self::leaf_desc(pa, perm, Attr::Normal) | NPT_PS) }
+    fn is_block(e: u64) -> bool { e & NPT_PS != 0 }
 }
 
 /// Fault information of a nested page fault (#NPF, exit code 0x400): EXITINFO1 and EXITINFO2
@@ -307,7 +322,7 @@ pub struct Stage2<A: FrameAlloc, F: PteFormat = Arm64S2> {
     geo: Geometry,
     root_pa: u64,
     root: *mut u64,
-    /// Number of valid leaf entries (for tests and `is_empty`).
+    /// Number of mapped pages, those of blocks included (for tests and `is_empty`).
     leaves: usize,
     _f: core::marker::PhantomData<F>,
 }
@@ -356,6 +371,7 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
         for level in self.geo.start_level..3 {
             let e = unsafe { table.add(idx).read_volatile() };
             let next = if F::is_valid(e) {
+                if level == 2 && F::is_block(e) { return Err(S2Err::Exists); }
                 self.alloc.ptr(F::addr(e))
             } else {
                 let (npa, np) = self.alloc.alloc_zeroed().ok_or(S2Err::NoMem)?;
@@ -375,26 +391,73 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
         Ok(())
     }
 
+    /// Map a block of normal memory. [`S2Err::Exists`] when anything is mapped in its range, [`S2Err::BadPerm`] for a format
+    /// without blocks.
+    pub fn map_block(&mut self, ipa: u64, pa: u64, perm: Perm) -> Result<(), S2Err> {
+        if ipa % BLOCK_SIZE != 0 || pa % BLOCK_SIZE != 0 { return Err(S2Err::Unaligned); }
+        if ipa >> self.geo.ipa_bits != 0 { return Err(S2Err::IpaRange); }
+        if pa >> F::PA_BITS != 0 { return Err(S2Err::PaRange); }
+        if !perm.read { return Err(S2Err::BadPerm); }
+        let desc = F::block_desc(pa, perm).ok_or(S2Err::BadPerm)?;
+        let mut table = self.root;
+        let mut idx = self.root_index(ipa);
+        for level in self.geo.start_level..2 {
+            let e = unsafe { table.add(idx).read_volatile() };
+            let next = if F::is_valid(e) {
+                self.alloc.ptr(F::addr(e))
+            } else {
+                let (npa, np) = self.alloc.alloc_zeroed().ok_or(S2Err::NoMem)?;
+                unsafe { table.add(idx).write_volatile(F::table_desc(npa)); }
+                np
+            };
+            table = next;
+            idx = ((ipa >> (12 + 9 * (2 - level))) as usize) & (ENTRIES - 1);
+        }
+        // A table is never empty (an unmap takes it out), so a valid entry means pages in the range.
+        if F::is_valid(unsafe { table.add(idx).read_volatile() }) { return Err(S2Err::Exists); }
+        unsafe { table.add(idx).write_volatile(desc); }
+        self.leaves += BLOCK_PAGES;
+        Ok(())
+    }
+
+    /// Is nothing mapped in the block around `ipa`? Then [`Stage2::map_block`] can take it. Reads one entry per level.
+    pub fn block_free(&self, ipa: u64) -> bool {
+        if ipa >> self.geo.ipa_bits != 0 { return false; }
+        let mut table = self.root;
+        let mut idx = self.root_index(ipa);
+        for level in self.geo.start_level..2 {
+            let e = unsafe { table.add(idx).read_volatile() };
+            if !F::is_valid(e) { return true; }
+            table = self.alloc.ptr(F::addr(e));
+            idx = ((ipa >> (12 + 9 * (2 - level))) as usize) & (ENTRIES - 1);
+        }
+        !F::is_valid(unsafe { table.add(idx).read_volatile() })
+    }
+
     /// Raw leaf descriptor for `ipa`, if mapped.
-    pub fn walk_desc(&self, ipa: u64) -> Option<u64> {
+    pub fn walk_desc(&self, ipa: u64) -> Option<u64> { self.find(ipa).map(|(d, _, _)| d) }
+
+    /// The leaf that maps `ipa`: its descriptor, its place, and whether it is a block.
+    fn find(&self, ipa: u64) -> Option<(u64, *mut u64, bool)> {
         if ipa >> self.geo.ipa_bits != 0 { return None; }
         let mut table = self.root;
         let mut idx = self.root_index(ipa);
         for level in self.geo.start_level..3 {
             let e = unsafe { table.add(idx).read_volatile() };
             if !F::is_valid(e) { return None; }
+            if level == 2 && F::is_block(e) { return Some((e, unsafe { table.add(idx) }, true)); }
             table = self.alloc.ptr(F::addr(e));
             idx = ((ipa >> (12 + 9 * (2 - level))) as usize) & (ENTRIES - 1);
         }
         let e = unsafe { table.add(idx).read_volatile() };
-        if F::is_valid(e) { Some(e) } else { None }
+        if F::is_valid(e) { Some((e, unsafe { table.add(idx) }, false)) } else { None }
     }
 
     /// Translate `ipa` (any byte): the page's PA plus the in-page offset, and
     /// its permission.
     pub fn walk(&self, ipa: u64) -> Option<(u64, Perm)> {
-        let d = self.walk_desc(ipa)?;
-        Some((F::addr(d) | (ipa & (PAGE_SIZE - 1)), F::perm(d)))
+        let (d, _, block) = self.find(ipa)?;
+        Some((F::addr(d) | (ipa & (if block { BLOCK_SIZE } else { PAGE_SIZE } - 1)), F::perm(d)))
     }
 
     /// Physical addresses of the pages mapped in `[ipa, end)`, at most `out.len()`. Returns how many, and the address to go on
@@ -411,6 +474,8 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
                 let e = unsafe { table.add(idx).read_volatile() };
                 if !F::is_valid(e) { break; }
                 if level == 3 { out[n] = F::addr(e); n += 1; break; }
+                // The pages of a block, one by one.
+                if level == 2 && F::is_block(e) { out[n] = F::addr(e) | (ipa & (BLOCK_SIZE - PAGE_SIZE)); n += 1; level = 3; break; }
                 table = self.alloc.ptr(F::addr(e));
                 idx = ((ipa >> (12 + 9 * (2 - level))) as usize) & (ENTRIES - 1);
                 level += 1;
@@ -422,20 +487,14 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
     }
 
     /// Change the permission of an existing leaf (e.g. grant X lazily).
-    /// Returns false when `ipa` is unmapped or exec is requested on Device.
+    /// Returns false when `ipa` is unmapped or exec is requested on Device, and for write on a block that has it not: dirty
+    /// logging took it away, and the log counts pages.
     /// Removing rights needs a TLB invalidation by the caller.
     pub fn protect(&mut self, ipa: u64, perm: Perm) -> bool {
-        let d = match self.walk_desc(ipa) { Some(d) => d, None => return false };
-        let nd = match F::set_perm(d, perm) { Some(n) => n, None => return false };
-        // Re-walk to the slot (walk_desc returned the value only).
-        let mut table = self.root;
-        let mut idx = self.root_index(ipa);
-        for level in self.geo.start_level..3 {
-            let e = unsafe { table.add(idx).read_volatile() };
-            table = self.alloc.ptr(F::addr(e));
-            idx = ((ipa >> (12 + 9 * (2 - level))) as usize) & (ENTRIES - 1);
-        }
-        unsafe { table.add(idx).write_volatile(nd); }
+        let Some((d, at, block)) = self.find(ipa) else { return false };
+        if block && perm.write && !F::perm(d).write { return false; }
+        let Some(nd) = F::set_perm(d, perm) else { return false };
+        unsafe { at.write_volatile(nd); }
         true
     }
 
@@ -443,7 +502,8 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
     /// (dirty logging) and tag it `DESC_SW_WP`. Returns how many leaves were
     /// downgraded; the caller must invalidate the TLB when it is non-zero.
     /// Walks table by table, so an unmapped 2 MiB / 1 GiB subtree costs one
-    /// descriptor read (there are no block mappings to split: every leaf is a page).
+    /// descriptor read. A block that the range touches is protected as a whole and counts as one leaf; the write that comes
+    /// drops it, and its pages are mapped one by one.
     pub fn write_protect_range(&mut self, ipa: u64, len: u64) -> usize {
         let limit = 1u64 << self.geo.ipa_bits;
         let start = ipa & !(PAGE_SIZE - 1);
@@ -472,7 +532,7 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
             if eb >= end { break; }
             let e = unsafe { table.add(i).read_volatile() };
             if !F::is_valid(e) { continue; }
-            if level == 3 {
+            if level == 3 || (level == 2 && F::is_block(e)) {
                 if let Some(n) = F::write_protect(e) {
                     unsafe { table.add(i).write_volatile(n); }
                     cnt += 1;
@@ -485,18 +545,12 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
     }
 
     /// Restore write on a leaf that dirty logging write-protected (`DESC_SW_WP`), in place.
-    /// False when `ipa` is unmapped or the leaf was never writable. The caller invalidates the TLB.
+    /// False when `ipa` is unmapped, the leaf was never writable, or it is a block (the caller unmaps it). The caller
+    /// invalidates the TLB.
     pub fn relax_write(&mut self, ipa: u64) -> bool {
-        let Some(d) = self.walk_desc(ipa) else { return false };
+        let Some((d, at, false)) = self.find(ipa) else { return false };
         let Some(nd) = F::relax_write(d) else { return false };
-        let mut table = self.root;
-        let mut idx = self.root_index(ipa);
-        for level in self.geo.start_level..3 {
-            let e = unsafe { table.add(idx).read_volatile() };
-            table = self.alloc.ptr(F::addr(e));
-            idx = ((ipa >> (12 + 9 * (2 - level))) as usize) & (ENTRIES - 1);
-        }
-        unsafe { table.add(idx).write_volatile(nd); }
+        unsafe { at.write_volatile(nd); }
         true
     }
 
@@ -518,7 +572,9 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
     }
 
     /// Unmap `[ipa, ipa+len)` (page aligned; clamped to the IPA space),
-    /// calling `f(pa)` for every page that was mapped, and take out the table
+    /// calling `f(pa)` for every page that was mapped (a block that the range
+    /// touches goes as a whole and is one call, see [`BLOCK_TAG`]: a split
+    /// would need memory, and the guest maps again what it uses), and take out the table
     /// frames that became empty (never the root). Returns the page count and
     /// the tables. The caller must invalidate the TLB for the range before it
     /// reuses or frees the frames reported to `f` or the tables, also when
@@ -572,6 +628,10 @@ impl<A: FrameAlloc, F: PteFormat> Stage2<A, F> {
                 unsafe { table.add(i).write_volatile(0); }
                 f(F::addr(e));
                 *count += 1;
+            } else if level == 2 && F::is_block(e) {
+                unsafe { table.add(i).write_volatile(0); }
+                f(F::addr(e) | BLOCK_TAG);
+                *count += BLOCK_PAGES;
             } else {
                 let child = F::addr(e);
                 if self.unmap_table(child, level + 1, eb, start, end, f, count) {

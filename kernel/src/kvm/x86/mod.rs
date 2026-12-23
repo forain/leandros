@@ -8,13 +8,14 @@ use ::kvm::x86::flush::{flush_all, FlushGen, VcpuFlush};
 pub(super) mod apic;
 mod ioctl;
 mod run;
+pub(super) mod smm;
 mod state;
 mod time;
 pub(super) mod uapi;
 
 pub(super) use state::XState;
 
-/// Nested page table format of this backend: x86-64 4-level, 4 KiB leaves, GPAs capped at 48 bits.
+/// Nested page table format of this backend: x86-64 4-level, 4 KiB leaves and 2 MiB blocks, GPAs capped at 48 bits.
 pub type S2Fmt = Npt4;
 
 /// Per-VM architecture state (filled in by the svm lanes).
@@ -27,13 +28,17 @@ pub struct VmArch {
     /// Masterclock and TSC write sync (`time.rs`); `time_gen` is bumped by KVM_SET_CLOCK so every vCPU republishes its kvmclock record.
     pub time: Mutex<time::VmTime>,
     pub time_gen: AtomicU32,
-    /// Split-irqchip state (`apic.rs`).
+    /// The in-kernel interrupt controllers (`apic.rs`).
     pub apic: apic::VmApic,
+    /// The address space of SMM (`smm.rs`), and the vCPUs that are in it.
+    pub smm: Option<Arc<Vm>>,
+    pub in_smm: [AtomicBool; KVM_MAX_VCPUS as usize],
 }
 impl VmArch {
     pub(super) fn new(_s2: &Stage2<vm::KFrames, S2Fmt>) -> VmArch {
         VmArch { flush_gen: FlushGen::new(), flush: [const { VcpuFlush::new() }; KVM_MAX_VCPUS as usize],
-                time: Mutex::new(time::VmTime::new()), time_gen: AtomicU32::new(0), apic: apic::VmApic::new() }
+                time: Mutex::new(time::VmTime::new()), time_gen: AtomicU32::new(0), apic: apic::VmApic::new(),
+                smm: None, in_smm: [const { AtomicBool::new(false) }; KVM_MAX_VCPUS as usize] }
     }
 }
 
@@ -123,6 +128,20 @@ pub(super) fn early() {
     }
 }
 
+/// An `on|off` option of the kernel command line, default off. `opt` ends with the `=`.
+fn opt_on(opt: &str) -> bool {
+    match kenv::boot_cmdline().and_then(|l| l.split_ascii_whitespace().filter_map(|t| t.strip_prefix(opt)).last()) {
+        None | Some("off") => false,
+        Some("on") => true,
+        Some(_) => {
+            serial_print_str("[KVM] ");
+            serial_print_str(opt);
+            serial_print_str(" unknown value, using off (valid: on, off)\n");
+            false
+        }
+    }
+}
+
 /// /dev/kvm exists on a host whose SVM probe found NPT. Without NRIP save (TCG) the run loop decodes instruction lengths itself.
 pub(super) fn host_ready() -> bool {
     kenv::x86::caps().map_or(false, |c| c.npt)
@@ -140,8 +159,22 @@ fn srso_knob() {
                          else { "[KVM] kvm.srso=off: no IBPB on VM exit (trusted guests only)\n" });
     }
 }
+/// `kvm.large_pages=on|off` (default off): guest memory in 2 MiB entries where the VMM's memory allows it.
+static LARGE: AtomicBool = AtomicBool::new(false);
+/// Such entries made since boot (`CAP_LEANDROS_BLOCKS`).
+pub(super) static BLOCKS: AtomicU32 = AtomicU32::new(0);
+pub(super) fn large_pages() -> bool { LARGE.load(Ordering::Relaxed) }
+fn large_knob() {
+    if !opt_on("kvm.large_pages=") { return; }
+    LARGE.store(true, Ordering::Relaxed);
+    serial_print_str("[KVM] kvm.large_pages=on: guest memory in 2 MiB entries where possible\n");
+}
 pub(super) fn install_backends() {
+    time::knob();
+    apic::knob();
     srso_knob();
+    large_knob();
+    smm::knob();
     set_run_fn(run::run);
     set_kick_fn(run::kick);
     kenv::set_kick_hook(run::kick_cpu);
@@ -152,6 +185,8 @@ pub(super) fn mmap_size() -> usize { 8192 }
 pub const CAP_LEANDROS_SRSO: usize = 0x7ff0_0001;
 pub const CAP_LEANDROS_IBPB_EXITS: usize = 0x7ff0_0002;
 pub const CAP_LEANDROS_VMS: usize = 0x7ff0_0003;
+/// 0: `kvm.large_pages` is off. Else 1 + the 2 MiB entries made since boot.
+pub const CAP_LEANDROS_BLOCKS: usize = 0x7ff0_0004;
 /// KVM_CHECK_EXTENSION on x86 (svm-A.md 2.1 "Caps nonzero in M1"); everything not listed answers 0.
 pub(super) fn check_extension(c: u32) -> Option<i32> {
     use uapi::*;
@@ -165,6 +200,7 @@ pub(super) fn check_extension(c: u32) -> Option<i32> {
             || x == KVM_CAP_IOEVENTFD_ANY_LENGTH as usize || x == KVM_CAP_VCPU_EVENTS as usize
             || x == KVM_CAP_IRQCHIP as usize || x == KVM_CAP_IRQFD as usize || x == KVM_CAP_SIGNAL_MSI as usize => 1,
         x if x == KVM_CAP_IRQ_ROUTING as usize => KVM_MAX_IRQ_ROUTES as i32,
+        KVM_CAP_PIT | KVM_CAP_PIT2 | KVM_CAP_PIT_STATE2 | KVM_CAP_REINJECT_CONTROL => apic::offered() as i32,
         KVM_CAP_IRQ_INJECT_STATUS | KVM_CAP_IRQFD_RESAMPLE | KVM_CAP_SPLIT_IRQCHIP | KVM_CAP_TSC_DEADLINE_TIMER => 1,
         KVM_CAP_X2APIC_API => apic::X2APIC_API_VALID as i32,
         x if x == KVM_CAP_NR_VCPUS as usize || x == KVM_CAP_MAX_VCPUS as usize || x == KVM_CAP_MAX_VCPU_ID => KVM_MAX_VCPUS as i32,
@@ -174,10 +210,13 @@ pub(super) fn check_extension(c: u32) -> Option<i32> {
         | KVM_CAP_USER_NMI | KVM_CAP_X86_ROBUST_SINGLESTEP => 1,
         KVM_CAP_MCE => ::kvm::x86::msr::MsrFile::mce_cap_supported() as i32,
         KVM_CAP_VM_TYPES => 1,
-        KVM_CAP_TSC_CONTROL => 0,
+        KVM_CAP_X86_SMM => smm::on() as i32,
+        KVM_CAP_MULTI_ADDRESS_SPACE => if smm::on() { 2 } else { 0 },
+        KVM_CAP_TSC_CONTROL => time::scaling() as i32,
         // LeandrOS private, read-only: 1 = IBPB on every exit (kvm.srso=ibpb_exit), 0 = off; and the exit-IBPB count (low 31 bits).
         CAP_LEANDROS_SRSO => kenv::x86::ibpb_exit() as i32,
         CAP_LEANDROS_IBPB_EXITS => (kenv::x86::ibpb_exit_count() & 0x7fff_ffff) as i32,
+        CAP_LEANDROS_BLOCKS => if large_pages() { 1 + (BLOCKS.load(Ordering::Relaxed) & 0x3fff_ffff) as i32 } else { 0 },
         // Private too: VMs of all users that exist now, for the leak tests; 0 for everybody but root.
         CAP_LEANDROS_VMS => if kenv::host_admin() { super::vm::NVMS.load(Ordering::Acquire) as i32 } else { 0 },
         _ => 0,
