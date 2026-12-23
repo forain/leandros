@@ -278,6 +278,9 @@ struct UsbDisk {
     warned_ro: AtomicBool,
     /// WRITE commands may carry FUA (MODE SENSE DPOFUA, not refused since).
     fua_ok: AtomicBool,
+    /// `ScsiDisk::has_volatile_cache`, readable without the disk lock: false
+    /// once the device refused SYNCHRONIZE CACHE.
+    volatile_cache: AtomicBool,
     index: usize,
     rd: DirStats,
     wr: DirStats,
@@ -832,15 +835,19 @@ impl BlockDevice for UsbDisk {
 
     fn supports_fua(&self) -> bool { self.fua_ok.load(Ordering::Relaxed) }
 
+    fn has_volatile_cache(&self) -> bool { self.volatile_cache.load(Ordering::Relaxed) }
+
     /// FUA rides on the WRITE command when the device reported DPOFUA (no
-    /// extra command); PREFLUSH is SYNCHRONIZE CACHE before the write, a
-    /// no-op once the device refused it. A device that refuses the FUA bit
-    /// drops back to write + SYNCHRONIZE CACHE. Plain writes are untouched.
+    /// extra command); PREFLUSH is SYNCHRONIZE CACHE before the write. A
+    /// device that refuses the FUA bit drops back to write + SYNCHRONIZE
+    /// CACHE. One that refuses SYNCHRONIZE CACHE is a write-through device
+    /// (`flush` says so once in the log): a completed write counts as
+    /// durable, no flush is sent. Plain writes are untouched.
     fn write_sectors_flags(&self, lba: u64, buf: &[u8], flags: u32) -> Result<(), BlkErr> {
-        if flags & WRITE_PREFLUSH != 0 { self.flush()?; }
+        if flags & WRITE_PREFLUSH != 0 && self.has_volatile_cache() { self.flush()?; }
         let fua = flags & WRITE_FUA != 0;
         self.write_inner(lba, buf, fua && self.supports_fua())?;
-        if fua && !self.supports_fua() { self.flush()?; }
+        if fua && !self.supports_fua() && self.has_volatile_cache() { self.flush()?; }
         Ok(())
     }
 
@@ -866,7 +873,6 @@ impl BlockDevice for UsbDisk {
         self.alive()?;
         let w = IoWindow::new();
         if w.open { self.nosleep.fetch_add(1, Ordering::Relaxed); }
-        let was = g.sync_cache_unsupported();
         self.begin(OP_FLUSH, 0, 0);
         let r = g.flush();
         self.end();
@@ -874,12 +880,13 @@ impl BlockDevice for UsbDisk {
             log_err("flush failed", e);
             map_err(e)
         });
-        let now_unsupported = !was && g.sync_cache_unsupported();
+        let refused = !g.has_volatile_cache() && self.volatile_cache.swap(false, Ordering::Relaxed);
         drop(w);
         drop(g);
         self.report_wait(note);
-        if now_unsupported {
-            serial_debug("[USB-MSC] SYNCHRONIZE CACHE not usable on this device; flush is a no-op\n");
+        if refused {
+            log_line(format_args!("[USB-MSC] disk {} (bus {} slot {}): SYNCHRONIZE CACHE not usable; assuming drive cache: write through. \
+                Data the device itself still caches is lost if it loses power\n", self.index, self.bus, self.slot));
         }
         r
     }
@@ -1130,6 +1137,7 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
     {
 
         let fua_ok = disk.supports_fua();
+        let volatile_cache = disk.has_volatile_cache();
         let (ss, sectors, ro, lun) = (disk.sector_size(), disk.capacity_sectors(), disk.read_only(), disk.lun());
         serial_debug("[USB-MSC] interface ");
         log_dec(iface as u64);
@@ -1149,6 +1157,7 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
             read_only: ro,
             warned_ro: AtomicBool::new(false),
             fua_ok: AtomicBool::new(fua_ok),
+            volatile_cache: AtomicBool::new(volatile_cache),
             index,
             rd: DirStats::new(),
             wr: DirStats::new(),

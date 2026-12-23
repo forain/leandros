@@ -683,6 +683,22 @@ fn flush_no_sense_and_recovered_are_success_and_cached() {
 }
 
 #[test]
+fn refused_sync_cache_means_write_through() {
+    let mut d = ready(Mock::new(512, 64));
+    assert!(d.has_volatile_cache(), "a cache is assumed until the device refuses the command");
+    d.flush().unwrap(); // the mock answers ILLEGAL REQUEST
+    assert!(!d.has_volatile_cache());
+}
+
+#[test]
+fn failed_sync_cache_keeps_the_cache_volatile() {
+    let mut d = ready(Mock::new(512, 64));
+    d.transport_mut().f.sync_key = Some(3); // MEDIUM ERROR
+    assert!(d.flush().is_err());
+    assert!(d.has_volatile_cache(), "a failed flush must not turn into a write-through device");
+}
+
+#[test]
 fn flush_real_error_still_fails() {
     let mut d = ready(Mock::new(512, 64));
     d.transport_mut().f.sync_key = Some(3); // MEDIUM ERROR
