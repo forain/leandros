@@ -60,6 +60,8 @@ through mount(2) so they are covered.
   an fsmount fd are EINVAL.
 * f2fs/xfs are mountable only where mount(2) can mount them (ns 0); mount namespaces still limit
   fresh mounts to tmpfs/proc/sysfs/mqueue/cgroup2/devpts.
+* In ns 0, a new mount over a mount point of an f2fs volume that is mounted at two places is EBUSY, and so is a second mount of a
+  volume that something covers. Linux allows both. A mount below such a mount point is fine, and mount namespaces have no such limit.
 * Reconfigure changes ro/rw only.
 * The shipped `/bin/mount` is the in-tree minimal tool (`-o ro|rw|remount` only), not util-linux,
   so it does not use the new API; util-linux from apk would pick fsopen automatically.

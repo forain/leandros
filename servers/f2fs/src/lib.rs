@@ -8561,6 +8561,10 @@ fn shared_outcome(mounts: &MountsGuard, dev_idx: usize, fl: vfs_server::MountFla
     if mp == b"/" { return Some(MountRes::Busy); }
     // Where the volume is registered NOW: `mount_prefix` is the one it was mounted at, stale after a pivot_root (the root volume).
     let src = vfs_server::mount_prefix_by_port(ms.port).unwrap_or(ms.mount_prefix);
+    // Covered by another mount: a further mount, which goes by that path, would show the other one's files (Linux: this volume's).
+    if vfs_server::top_mount_at(src).is_some_and(|e| e.port != ms.port) || vfs_server::alias::mount_info(src.as_bytes()).is_some() {
+        return Some(MountRes::Busy);
+    }
     match vfs_server::alias::add(mp, src.as_bytes(), "f2fs", virtio_blk::dev_path(dev_idx).as_bytes()) {
         Ok(()) => {
             use vfs_server::mnt::{MNT_NODEV, MNT_NOEXEC, MNT_RDONLY};

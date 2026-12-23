@@ -11642,6 +11642,10 @@ fn do_mount(
     // caller's chroot) so `mount /dev/vda mnt` and `mount /dev/vda /mnt` agree.
     let target_path = match mount_target_kpath(target_m) { Ok(p) => p, Err(e) => return e };
 
+    // A bind of a place onto itself covers nothing.
+    if covers_shared_volume(&target_path)
+        && !(flags & MS_BIND != 0 && mount_target_kpath(source_m).is_ok_and(|s| s.ns_bytes() == target_path.ns_bytes())) { return -16; } // EBUSY
+
     // Alias mounts: a bind mount, or one of the filesystems this kernel serves
     // under a fixed prefix (proc, devtmpfs, sysfs, devpts). Mounting one
     // somewhere else — typically into a chroot — makes that place show the
@@ -11761,6 +11765,15 @@ fn do_mount(
     let ty = match crate::fstype::get_or_load(fstype_str) { Some(t) => t, None => return -19 }; // ENODEV
     let mount = match ty.def().mount { Some(f) => f, None => return -22 }; // EINVAL: registered, not mountable
     mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex })
+}
+
+/// Is `target` a mount point of an f2fs volume that is mounted at another place as well? The volume's further mounts are known by the
+/// path of its first one, so what covers that would show in all of them, and one made on a further mount lands on the first. Linux
+/// allows such a mount; here it is EBUSY.
+fn covers_shared_volume(target: &KPath) -> bool {
+    let Ok(t) = core::str::from_utf8(target.bytes()) else { return false };
+    let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
+    vfs::top_mount_at(t).is_some_and(|e| e.fstype == "f2fs" && f2fs_server::has_other_mounts(e.prefix, e.port))
 }
 
 /// The decoded arguments of a mount(2) handed to a type's `mount` entry point.
