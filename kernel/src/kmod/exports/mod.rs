@@ -261,6 +261,7 @@ const _: kmod_abi::plat::sys_plat::BoardMacFn = kapi_board_mac;
 const _: kmod_abi::plat::sys_plat::SocSteppingFn = kapi_soc_stepping;
 const _: kmod_abi::plat::sys_plat::BoardSocFn = kapi_board_soc;
 const _: kmod_abi::plat::sys_plat::Pi5PinsFn = kapi_pi5_pins;
+const _: kmod_abi::plat::sys_plat::ProcSdRegisterFn = kapi_proc_sd_register;
 const _: kmod_abi::plat::sys_plat::SerrorCheckpointFn = kapi_serror_checkpoint;
 const _: kmod_abi::plat::sys_plat::VmapFn = kapi_vmap;
 const _: kmod_abi::plat::sys_plat::VunmapFn = kapi_vunmap;
@@ -644,6 +645,7 @@ ksymtab! {
     sym!("kapi_rp1_irq_request", kapi_rp1_irq_request),
     sym!("kapi_rp1_irq_free", kapi_rp1_irq_free),
     sym!("kapi_pi5_pins", kapi_pi5_pins),
+    sym!("kapi_proc_sd_register", kapi_proc_sd_register),
     sym!("kapi_msi_supported", kapi_msi_supported),
     sym!("kapi_irq_free", kapi_irq_free),
     sym!("kapi_msix_disable", kapi_msix_disable),

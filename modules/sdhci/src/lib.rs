@@ -1,6 +1,6 @@
 //! SDHCI SD card (Raspberry Pi 5 / BCM2712, QEMU raspi4b) as a loadable module: the SAME driver source as
 //! the built-in (`drivers/src/sdhci.rs`) with `kenv` pointing at the kmod-kapi shim. The card goes through
-//! `kapi_blk_register` (class "vd", so root=/dev/vdX and root=LABEL= work through the runtime registry).
+//! `kapi_blk_register` under the names of the built-in driver: vdb the root volume, vdc the boot FAT, mmcblk0 the whole card.
 //! The board is a build feature (`rpi5` / `raspi4b`, passed by kmod-build.sh). Autoload by DT compatible
 //! (the Pi 5 SD controller / the BCM2711 EMMC2) and listed in modules/BOOT for root-on-SD.
 #![no_std]
@@ -99,12 +99,25 @@ impl blockdev::BlockDevice for Card {
     fn flush(&self) -> Result<(), blockdev::BlkErr> { if sdhci::flush(self.idx) { Ok(()) } else { Err(blockdev::BlkErr::Io) } }
     fn read_only(&self) -> bool { sdhci::read_only(self.idx) }
     fn removable(&self) -> bool { false }
-    fn name_class(&self) -> &'static str { "vd" }
+    fn name_class(&self) -> &'static str { if sdhci::is_whole_card(self.idx) { "mmcblk" } else { "vd" } }
+    fn disk_name(&self) -> Option<&'static str> {
+        Some(if sdhci::is_whole_card(self.idx) { "mmcblk0" } else { ["vda", "vdb", "vdc", "vdd"].get(self.idx).copied()? })
+    }
+    fn special(&self) -> bool { sdhci::is_boot_fat(self.idx) }
+    fn logical_sector_size(&self) -> u32 { 512 }
 }
 
 /// The driver does not read C_SIZE yet (`sdhci::info` reports 0). Claim 256 GiB of 4 KiB blocks so the registry's
 /// bounds checks pass; reads past the real end fail in the driver.
 const UNKNOWN_BLOCKS: u64 = 1 << 26;
+
+/// `/proc/leandros_sd`: the text into `buf`, its length returned.
+extern "C" fn proc_text(_ctx: usize, buf: *mut u8, cap: usize) -> isize {
+    let Some(t) = sdhci::proc_text() else { return 0 };
+    let n = t.len().min(cap);
+    unsafe { core::ptr::copy_nonoverlapping(t.as_ptr(), buf, n); }
+    n as isize
+}
 
 static DONE: AtomicBool = AtomicBool::new(false);
 
@@ -118,5 +131,7 @@ fn init() -> i32 {
         let card = alloc::boxed::Box::leak(alloc::boxed::Box::new(Card { idx, blocks: if info.total_blocks != 0 { info.total_blocks } else { UNKNOWN_BLOCKS } }));
         if blkdev::register(card).is_ok() { found += 1; }
     }
-    if found == 0 { -19 } else { 0 }
+    if found == 0 { return -19; }
+    let _ = kmod_kapi::plat::proc_sd_register(proc_text, 0); // /proc/leandros_sd
+    0
 }

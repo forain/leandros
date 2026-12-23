@@ -15,6 +15,8 @@ struct ModDisk {
     read_only: bool,
     class: &'static str,
     name: Option<&'static str>,
+    /// `kmod_abi::KBLKF_*`.
+    flags: u32,
     gate: Option<alloc::sync::Arc<crate::kmod::gate::Gate>>,
     /// `BlockDevice::sys_parent`, vendor and model of a disk on USB; empty for others.
     place: (String, String, String),
@@ -102,6 +104,8 @@ impl BlockDevice for ModDisk {
     fn name_class(&self) -> &'static str { self.class }
     fn read_only(&self) -> bool { self.read_only }
     fn disk_name(&self) -> Option<&'static str> { self.name }
+    fn special(&self) -> bool { self.flags & kmod_abi::KBLKF_SPECIAL != 0 }
+    fn logical_sector_size(&self) -> u32 { if self.flags & kmod_abi::KBLKF_LBS512 != 0 { 512 } else { self.ss } }
 }
 
 /// Register a disk. Returns its registry index, or a negative errno.
@@ -135,7 +139,7 @@ pub extern "C" fn kapi_blk_register(owner: KmodId, desc: *const KBlkDesc, ops: *
     let gate = Some(gate);
     let md = alloc::sync::Arc::new(ModDisk {
         ops: o, ctx, ss: d.sector_size, nsectors: d.nsectors, removable: d.removable != 0,
-        read_only: d.read_only != 0, class, name: keep_str(&d.name), gate,
+        read_only: d.read_only != 0, class, name: keep_str(&d.name), flags: d.flags, gate,
         place: if d.usb_handle == 0 { Default::default() } else { super::usbfn::disk_place(d.usb_handle).unwrap_or_default() },
     });
     match drivers::blkdev::register_plugged(md) {

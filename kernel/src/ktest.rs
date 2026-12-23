@@ -1696,11 +1696,13 @@ fn kmodplat_checks(t: &mut T) {
     for n in ["kapi_plat_register", "kapi_plat_unregister", "kapi_dtb_blob", "kapi_board_mac", "kapi_soc_stepping", "kapi_board_soc",
               "kapi_serror_checkpoint", "kapi_vmap", "kapi_vunmap", "kapi_dma_quiesce_register",
               "kapi_dma40_claim", "kapi_dma40_release", "kapi_dma40_start_cyclic", "kapi_dma40_stop", "kapi_dma40_position",
-              "kapi_dma40_periods", "kapi_dma40_poll", "kapi_dma40_polled", "kapi_hdmi_sink_info", "kapi_pi5_pins"] {
+              "kapi_dma40_periods", "kapi_dma40_poll", "kapi_dma40_polled", "kapi_hdmi_sink_info", "kapi_pi5_pins", "kapi_proc_sd_register"] {
         t.check(exports::lookup(n).is_some(), "plat/board export in KSYMTAB");
     }
     // The Wi-Fi pins are for the module named brcmf only.
     t.check(exports::kapi_pi5_pins(KmodId(60020), 2, 0, core::ptr::null_mut()) == -1, "pi5_pins refused for a module not named brcmf");
+    extern "C" fn no_text(_: usize, _: *mut u8, _: usize) -> isize { 0 }
+    t.check(exports::kapi_proc_sd_register(KmodId(60020), no_text, 0) == -1, "/proc/leandros_sd refused for a module not named sdhci");
     // The built-in shutdown hook seam: replace-by-name, per-phase lookup, unregister.
     {
         use drivers::kenv::pm;

@@ -2,7 +2,7 @@
 //! through `kapi_blk_register`, plus the few scheduler helpers the storage drivers need.
 //! Add-only: nothing here changes an existing signature.
 
-/// Disk description. `class` is the Linux name class ("vd", "sd", "nvme", NUL padded); a non-empty
+/// Disk description. `class` is the Linux name class ("vd", "sd", "nvme", "mmcblk", NUL padded); a non-empty
 /// `name` names the disk itself ("nvme0n1") instead of `<class><letter>`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -18,15 +18,21 @@ pub struct KBlkDesc {
     /// Added after `model`: present only when `size` covers it. The `KUsbIf::handle` of the interface the disk is on, 0 for a disk
     /// that is not on USB. The kernel takes the place in /sys/devices, vendor and model from it.
     pub usb_handle: u64,
+    /// Added after `usb_handle`, same rule: `KBLKF_*`.
+    pub flags: u32,
 }
 /// `KBlkDesc::size` up to and including `model` (modules built before `usb_handle` existed).
 pub const KBLK_DESC_V0_SIZE: usize = 120;
 const _: () = assert!(core::mem::offset_of!(KBlkDesc, usb_handle) == KBLK_DESC_V0_SIZE);
+/// A boot-firmware device (the Pi's boot FAT): opened by its explicit path only, never listed, its table never scanned.
+pub const KBLKF_SPECIAL: u32 = 1;
+/// The disk reports 512-byte sectors (its partition table counts in them) although the ops take `sector_size` units.
+pub const KBLKF_LBS512: u32 = 2;
 
 impl KBlkDesc {
     pub const fn zeroed() -> KBlkDesc {
         KBlkDesc { size: core::mem::size_of::<KBlkDesc>() as u32, sector_size: 512, nsectors: 0, removable: 0,
-                   read_only: 0, class: [0; 16], name: [0; 32], model: [0; 48], usb_handle: 0 }
+                   read_only: 0, class: [0; 16], name: [0; 32], model: [0; 48], usb_handle: 0, flags: 0 }
     }
 }
 

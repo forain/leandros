@@ -370,6 +370,9 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             // (granted) card, so BLKWRWIN may open a window there (window-only).
             #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
             Some(d) if d.class == "mmcblk" && d.parent.is_none() => drivers::sdhci::window_grantable(),
+            // The SDHCI module exposes the whole card only when it is LeandrOS's own.
+            #[cfg(not(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci")))]
+            Some(d) if d.class == "mmcblk" && d.parent.is_none() => true,
             _ => false,
         },
         set_ro: |i| match drivers::blkdev::describe(i) {

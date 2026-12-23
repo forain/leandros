@@ -80,6 +80,8 @@ pub fn register_on_usb(d: &'static dyn BlockDevice, handle: u64) -> Result<usize
     desc.usb_handle = handle;
     put(&mut desc.class, d.name_class());
     if let Some(n) = d.disk_name() { put(&mut desc.name, n); }
+    if d.special() { desc.flags |= kmod_abi::KBLKF_SPECIAL; }
+    if d.logical_sector_size() == 512 && desc.sector_size != 512 { desc.flags |= kmod_abi::KBLKF_LBS512; }
     let ctx = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(d)) as usize;
     match kmod_kapi::blk::register(&desc, &OPS, ctx) {
         Ok(i) => { CTX.lock().push((i as usize, ctx)); Ok(i as usize) }
