@@ -1272,8 +1272,12 @@ impl AddressSpace {
         /// Map `size` bytes (rounded up to pages) at virtual address `virt`,
         /// backed by an existing physical address (e.g., a hardware framebuffer).
         ///
+        /// The VMA records the rights that `flags` gives. Without `may_write` it never gets write access
+        /// ([`MAP_NOMAYWRITE`]), and `flags` must not ask for it.
+        ///
         /// Returns `true` on success, `false` if the VMA table is full or mapping fails.
-        pub fn map_device(&mut self, virt: usize, phys: usize, size: usize, flags: PageFlags) -> bool {
+        pub fn map_device(&mut self, virt: usize, phys: usize, size: usize, flags: PageFlags, may_write: bool) -> bool {
+        if !may_write && flags.contains(PageFlags::WRITABLE) { return false; }
         if size == 0 { return note_fail(FAIL_ZERO_SIZE); }
 
         let slot = match self.alloc_vma_slot() {
@@ -1315,8 +1319,13 @@ impl AddressSpace {
             lazy: false,
             lazy_pages: crate::pagevec::PageVec::new(),
             lazy_count: 0,
-            prot:      PROT_READ | PROT_WRITE,
-            map_flags: MAP_SHARED, // Devices are shared
+            prot:      {
+                let mut p = PROT_READ;
+                if flags.contains(PageFlags::WRITABLE) { p |= PROT_WRITE; }
+                if flags.contains(PageFlags::EXECUTE)  { p |= PROT_EXEC; }
+                p
+            },
+            map_flags: MAP_SHARED | if may_write { 0 } else { MAP_NOMAYWRITE }, // Devices are shared
             file_cap:  usize::MAX, // Special marker for device mappings (do not free)
             file_off:  0,
             file_len:  0,

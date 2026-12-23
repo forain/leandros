@@ -505,6 +505,7 @@ extern "C" {
                 fd: c_int, offset: i64) -> *mut c_void;
     pub fn munmap(addr: *mut c_void, len: size_t) -> c_int;
     pub fn mremap(addr: *mut c_void, old: size_t, new: size_t, flags: c_int, ...) -> *mut c_void;
+    pub fn mprotect(addr: *mut c_void, len: size_t, prot: c_int) -> c_int;
     // Syncobj timeouts are ABSOLUTE CLOCK_MONOTONIC nanoseconds, so the test
     // has to read the same clock the kernel compares against.
     pub fn clock_gettime(clk_id: c_int, tp: *mut timespec) -> c_int;
@@ -2154,6 +2155,26 @@ unsafe fn dmabuf_grow(fd: c_int, size: usize) -> bool {
     refused && ok
 }
 
+/// A mapping has no more rights than the open it comes from: a node opened read-only maps read-only, shared or private.
+/// None: this open cannot make a buffer.
+unsafe fn readonly_open_maps() -> Option<bool> {
+    let f = open(b"/dev/dri/card0\0".as_ptr(), O_RDONLY);
+    if f < 0 { return None; }
+    let mut c = DrmModeCreateDumb { width: 64, height: 64, bpp: 32, ..Default::default() };
+    if ioctl(f, DRM_IOCTL_MODE_CREATE_DUMB, &mut c as *mut _) != 0 { close(f); return None; }
+    let mut m = DrmModeMapDumb { handle: c.handle, ..Default::default() };
+    let mut ok = ioctl(f, DRM_IOCTL_MODE_MAP_DUMB, &mut m as *mut _) == 0;
+    for how in [MAP_SHARED, 2 /* MAP_PRIVATE */] {
+        let w = mmap(core::ptr::null_mut(), 4096, PROT_READ | PROT_WRITE, how, f, m.offset as i64);
+        ok &= w as isize == -1 && errno() == EACCES;
+    }
+    let p = mmap(core::ptr::null_mut(), 4096, PROT_READ, MAP_SHARED, f, m.offset as i64);
+    ok &= p as isize != -1 && mprotect(p, 4096, PROT_READ | PROT_WRITE) == -1 && errno() == EACCES;
+    if p as isize != -1 { munmap(p, 4096); }
+    close(f);
+    Some(ok)
+}
+
 // ── Lane drmtoken (L1.14): mmap tokens are scoped to the drm_file ─────────────
 // A creates a dumb BO and writes a secret; a forked child opens the node AFRESH
 // (its own drm_file, no handle on the BO), receives the token over a pipe and
@@ -2224,6 +2245,7 @@ unsafe fn tokenscope_cases(fd: c_int) -> (i32, i32) {
     if !report(b"TOKENSCOPE_FOREIGN_OPEN_REFUSED", rc & (1 | 4 | 8) == 0) { fails += 1; }
     if !report(b"TOKENSCOPE_PRIME_IMPORT_MAPS", rc & (2 | 4 | 8) == 0) { fails += 1; }
     if !report(b"DMABUF_MREMAP_NOT_PAST_END", dmabuf_grow(ph.fd, c.size as usize)) { fails += 1; }
+    if let Some(ok) = readonly_open_maps() { if !report(b"READONLY_OPEN_MAPS_READONLY", ok) { fails += 1; } }
     close(ph.fd);
     let mut h = c.handle;
     ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut h as *mut u32);
