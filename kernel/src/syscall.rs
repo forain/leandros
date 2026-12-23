@@ -12240,7 +12240,7 @@ pub(crate) fn mount_builtin_tmpfs() -> usize {
         let o = memfs_server::MountOpts { mode: Some(mode), ..Default::default() };
         let Ok((sb, root)) = vfs::mnt::sb_create("tmpfs", Some(memfs_server::sb_destroy)) else { continue };
         vfs::mnt::sb_get(sb); // dropped below: a tree that is not mounted goes with it
-        if memfs_server::mount_hidden(sb, &root, &o, 0, 0, false, false, false, false) == 0
+        if memfs_server::mount_hidden(sb, &root, &o, 0, 0, vfs::MountFlags::from_ms(0)) == 0
             && memfs_server::seed_dirs(sb, dirs).is_ok() && vfs::alias::add(mp, &root, "tmpfs", b"tmpfs").is_ok()
         { done.push((mp, sb)); }
         vfs::mnt::sb_put(sb);
@@ -22979,7 +22979,7 @@ fn sys_pidfd_getfd(pidfd: usize, targetfd: usize, flags: usize) -> isize {
             let me = current_pid();
             let d = epoll_dup_into(h, pid, sched::current_tgid(), true);
             if !same() {
-                if d >= 0 { close_handle(me, d as usize); }
+                if d >= 0 { close_handle(me, d as usize, true); }
                 continue;
             }
             if d < 0 { return d; }

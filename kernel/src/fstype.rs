@@ -514,7 +514,7 @@ fn serve_mount_pinned(
     // The fence goes up before the port is reachable: from here on nobody else can write the device.
     let fenced = fence && dev.is_some();
     if fenced { drivers::blkdev::fence_ro(dev.unwrap()); }
-    let m = Arc::new(ServeMnt { port, mp, dev, fenced, serve: sv, ending: core::sync::atomic::AtomicBool::new(false), _ty: ty.clone() });
+    let m = Arc::new(ServeMnt { port, dev, fenced, serve: sv, ending: core::sync::atomic::AtomicBool::new(false), _ty: ty.clone() });
     ipc::port::register_kernel_handler(port, serve_dispatch);
     vfs_server::register_mount(slot, mp, port, devstr, ty.name(), vfs_server::MountFlags { rdonly: ro, ..fl });
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, if remote { &SERVE_FAST_REMOTE } else { &SERVE_FAST }); }
