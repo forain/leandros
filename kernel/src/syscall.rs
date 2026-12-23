@@ -194,6 +194,14 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
     // the same file. The open-file slot is released. The per-open table
     // below is only the fallback when the inode registry cannot take it.
     if !fscore::fast::can_exec(port) { return None; }
+    if fscore::fast::remote(port) {
+        // The image's page faults read through the very handle that exec opened and checked (Linux keeps the struct file in
+        // the VMA); it is released from a sleepable context (`drain_map_holds`), so there is no per-open fallback here.
+        let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
+        let cap = mmap_file_register(port, sb, ino)?;
+        if !mmap_file_adopt(cap, port, file_id as u64) { fscore::fast::close(port, file_id as u64); }
+        return Some(cap);
+    }
     if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
         .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
     {
@@ -223,6 +231,15 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
     let cap = mmap_file_register(port, sb, ino)?;
     fscore::fast::close(port, file_id as u64);
     Some(cap)
+}
+
+/// Can the open file `file_id` back a demand-paged executable image? On a REMOTE mount (FUSE) not when it is a DIRECT_IO file,
+/// whose reads bypass the page cache (as in `sys_mmap`), or when the mount has no open-file table.
+fn exec_lazy_ok(port: u32, file_id: u64) -> bool {
+    if !fscore::fast::can_exec(port) { return false; }
+    if !fscore::fast::remote(port) { return true; }
+    let of = fscore::fast::open_flags(port, file_id);
+    (of & fscore::OpenFlags::DIRECT_IO == 0 || of & fscore::OpenFlags::DIO_MMAP != 0) && fscore::fast::ino_of(port, file_id).is_some()
 }
 
 /// mm file-read hook.  Runs in page-fault context: everything below is a
@@ -399,6 +416,15 @@ fn mmap_file_hold(cap: usize, port: u32, file_id: u64, pid: u32, acc: u32, want_
     };
     if old != 0 { MAP_HOLD_DROP.lock().push((port, old - 1)); }
     true
+}
+
+/// Hand the open file `file_id` (read access) over to registry entry `cap` of a REMOTE mount as the handle its faults read
+/// through. False: the entry has one already, the caller closes this one.
+fn mmap_file_adopt(cap: usize, port: u32, file_id: u64) -> bool {
+    match MMAP_FILES.lock().v.get_mut(cap - MMAP_CAP_BASE) {
+        Some(Some(e)) if e.hold == 0 && e.port == port => { e.hold = file_id + 1; e.hold_w = false; true }
+        _ => false,
+    }
 }
 
 /// msync(MS_SYNC) of the shared mappings of cache key `key` on a REMOTE mount: fsync through the held handle.
@@ -7330,9 +7356,15 @@ fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
 fn open_interp_lazy(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)> {
     let (fd, hdr) = open_exec_header(path, pid)?;
     let cap = match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::can_exec(port) =>
+        Some(vfs::VnodeKind::MountedFile { port, file_id }) if exec_lazy_ok(port, file_id as u64) =>
             fscore::fast::ino_of(port, file_id as u64)
-                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino)),
+                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
+                // A remote file's mappings need an open handle of their own.
+                .filter(|&cap| {
+                    let ok = !fscore::fast::remote(port) || mmap_file_hold(cap, port, file_id as u64, pid, 0, false);
+                    if !ok { mmap_file_ref(cap, false); }
+                    ok
+                }),
         _ => None,
     };
     let _ = sys_close(fd);
@@ -7557,8 +7589,8 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let probe_kind = probe.as_ref().and_then(|p| vfs::vfs_get_node_kind(p.key, p.fd));
     let mounted = matches!(probe_kind, Some(vfs::VnodeKind::MountedFile { .. }));
     let tmpkind = matches!(probe_kind, Some(vfs::VnodeKind::TmpFile { .. }));
-    // A mount that cannot back a demand-paged image (FUSE) keeps its held handle for the eager read.
-    let can_lazy = match probe_kind { Some(vfs::VnodeKind::MountedFile { port, .. }) => fscore::fast::can_exec(port), _ => false };
+    // A file that cannot back a demand-paged image (FUSE with DIRECT_IO) keeps its held handle for the eager read.
+    let can_lazy = match probe_kind { Some(vfs::VnodeKind::MountedFile { port, file_id }) => exec_lazy_ok(port, file_id as u64), _ => false };
     let mut stolen_lost = false;
     let main_hdr = if mounted && can_lazy {
         probe.as_ref().and_then(|p| exec_header_held(p.key, p.fd, false, &p.buf).map(|h| (p.key, p.fd, h)))
@@ -7600,7 +7632,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         }
     }
     let lazy_hdr = exec_cap != 0 || tmp_img.is_some();
-    // Eager fallback (overlay, xfs, FUSE, devtmpfs, ...): read the image THROUGH
+    // Eager fallback (FUSE with DIRECT_IO, devtmpfs, ...): read the image THROUGH
     // the held handle, the very inode whose permissions and set-id bits were
     // checked, so a swap on the path can neither run another file nor lend it
     // set-id. Without a probe (initrd) the path is read and no set-id is given.
