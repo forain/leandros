@@ -46,6 +46,10 @@ impl KeyStore {
             let mut it = line.splitn(4, ' ');
             let (Some(a), Some(k), Some(t)) = (it.next(), it.next(), it.next()) else { continue };
             let (Some(addr), Some(key), Ok(ktype)) = (Addr::parse(a), unhex16(k), t.parse::<u8>()) else { continue };
+            // 6 is "changed combination key", stored as such by earlier versions: origin unknown.
+            let ktype = if ktype == 6 { 0 } else { ktype };
+            // Debug keys are public knowledge: such a device has to be paired again.
+            if strength(ktype) == 0 { continue; }
             ks.set(Key { addr, key, ktype, name: String::from(it.next().unwrap_or("")) });
         }
         ks

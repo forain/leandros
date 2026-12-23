@@ -454,7 +454,8 @@ fn api_frames_roundtrip_through_a_split_stream() {
     let msgs = vec![
         Msg::Connect { req: 1, addr: PAD, psm: 0x11 }, Msg::Listen { psm: 0x13 }, Msg::Send { cid: 0x40, data: vec![1, 2, 3] },
         Msg::Close { cid: 0x41 }, Msg::Scan { secs: 10 }, Msg::Devices, Msg::Pair { addr: PAD }, Msg::Remove { addr: PAD },
-        Msg::Info, Msg::Disconnect { addr: PAD }, Msg::ConnectResult { req: 1, status: 0, cid: 0x40, peer_mtu: 185 },
+        Msg::Info, Msg::Disconnect { addr: PAD }, Msg::CancelPair { addr: PAD },
+        Msg::Block { addr: PAD, on: true }, Msg::Power { on: false }, Msg::ConnectResult { req: 1, status: 0, cid: 0x40, peer_mtu: 185 },
         Msg::Recv { cid: 0x40, data: vec![9; 300] }, Msg::Closed { cid: 0x40, reason: 10 },
         Msg::Incoming { cid: 0x42, addr: PAD, psm: 0x11, peer_mtu: 672 },
         Msg::Device(DeviceInfo { addr: PAD, flags: 3, rssi: -40, class: 0x2508, name: "Pad".into() }),
@@ -1004,4 +1005,678 @@ fn pair_request_ends_after_its_window() {
     h.on_packet(&addr_ev(ev::IO_CAP_REQUEST, &[]));
     h.on_packet(&key_notify(4));
     assert!(h.keys.keys.is_empty());
+}
+
+#[test]
+fn device_list_is_bounded_and_keeps_paired_devices() {
+    let mut vc = Vc::new();
+    let mut h = ready(&mut vc, bonded());
+    for i in 0..2000u32 {
+        // LE advertising report, random address, name with control characters.
+        let b = i.to_le_bytes();
+        let ad = [6, 0x09, b'a', 0x1b, b'\n', b'b', 0];
+        let mut p = vec![0x02, 1, 0, 1, b[0], b[1], b[2], 0, 0, 0xc0, ad.len() as u8];
+        p.extend(ad);
+        p.push(0xce);
+        h.on_packet(&hci::event(ev::LE_META, &p));
+    }
+    assert_eq!(h.devices.len(), crate::host::MAX_DEVICES);
+    assert!(h.devices.iter().any(|d| d.addr == PAD));
+    assert_eq!(h.devices.last().unwrap().name, "ab");
+    // The paired pad's address in an advertisement does not turn it into an LE device.
+    let mut p = vec![0x02, 1, 0, 0];
+    p.extend(PAD.0);
+    p.extend([0, 0xce]);
+    h.on_packet(&hci::event(ev::LE_META, &p));
+    h.request(1, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    assert_eq!(ops(&mut h), vec![op::CREATE_CONN]);
+}
+
+#[test]
+fn channels_per_device_are_bounded() {
+    let mut h = secured();
+    for i in 0..200u8 {
+        feed(&mut h, &format!("02 0b 20 0c 00 08 00 01 00 02 {:02x} 04 00 13 00 {:02x} 01", i.max(1), i));
+    }
+    assert_eq!(h.channel_count(), crate::host::MAX_CHANS_PER_DEVICE);
+}
+
+/// Truncated and random packets on a secure link must not panic.
+#[test]
+fn malformed_packets_do_not_panic() {
+    let mut x = 0x2545_f491u32;
+    let mut rnd = move || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x };
+    for round in 0..200 {
+        let mut h = secured();
+        feed(&mut h, OPEN_INTR);
+        for _ in 0..100 {
+            let n = (rnd() % 40) as usize;
+            let body: Vec<u8> = (0..n).map(|_| { let r = rnd(); if r & 0x100 != 0 { r as u8 } else { (r % 6) as u8 } }).collect();
+            if rnd() % 3 == 0 {
+                h.on_packet(&hci::event((rnd() % 0x40) as u8, &body));
+            } else {
+                // A signalling PDU with a plausible header, whole or cut short.
+                let mut l2 = (n as u16 + 4).to_le_bytes().to_vec();
+                l2.extend([if rnd() % 4 == 0 { 0x40 } else { 1 }, 0, (rnd() % 12) as u8, 1]);
+                l2.extend((rnd() as u16 % (n as u16 + 3)).to_le_bytes());
+                l2.extend(&body);
+                h.on_packet(&hci::acl(0x0b, if rnd() % 5 == 0 { 1 } else { 2 }, &l2));
+            }
+            outs(&mut h);
+            evs(&mut h);
+            while h.take_log().is_some() {}
+        }
+        h.tick(round * 1000);
+    }
+}
+
+#[test]
+fn input_waits_for_the_key_size_after_a_refresh() {
+    let mut h = secured();
+    feed(&mut h, "04 30 03 00 0b 00");
+    assert_eq!(device_flags(&mut h) & 2, 0);
+    feed(&mut h, "04 0e 07 01 08 14 00 0b 00 10");
+    assert_eq!(device_flags(&mut h) & 2, 2);
+}
+
+#[test]
+fn pair_right_after_remove_uses_a_new_link() {
+    let mut vc = Vc::new();
+    let mut h = secured();
+    h.request(3, Msg::Remove { addr: PAD });
+    h.request(4, Msg::Pair { addr: PAD });
+    assert_eq!(evs(&mut h), vec![(3, Msg::Result { op: aop::REMOVE, status: 0 })]);
+    vc.run(&mut h);
+    let e = evs(&mut h);
+    assert!(e.contains(&(4, Msg::Result { op: aop::PAIR, status: 0 })), "{:?}", e);
+    assert!(vc.commands.contains(&op::CREATE_CONN));
+    // The same for a connect that meets a disconnect.
+    h.request(3, Msg::Disconnect { addr: PAD });
+    h.request(4, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    vc.run(&mut h);
+    assert!(has_connect_ok(&evs(&mut h)));
+}
+
+#[test]
+fn a_disconnect_without_an_answer_ends() {
+    let mut h = secured();
+    h.request(3, Msg::Disconnect { addr: PAD });
+    h.request(4, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    outs(&mut h);
+    h.on_packet(&Vc::cs(op::DISCONNECT));
+    assert!(h.busy());
+    h.tick(10_500);
+    assert_eq!(ops(&mut h), vec![op::CREATE_CONN]);
+}
+
+#[test]
+fn unusable_stored_keys_are_not_loaded() {
+    let line = |t: u8| format!("06:05:04:03:02:01 00112233445566778899aabbccddeeff {} Pad\n", t);
+    for t in [3, 9, 255] { assert!(KeyStore::parse(&line(t)).keys.is_empty(), "type {}", t); }
+    for t in [0, 1, 2, 4, 5, 7, 8] { assert_eq!(KeyStore::parse(&line(t)).keys[0].ktype, t); }
+    assert_eq!(KeyStore::parse(&line(6)).keys[0].ktype, 0);
+}
+
+#[test]
+fn cancelled_pairing_closes_the_window_at_once() {
+    // While paging.
+    let mut vc = Vc::new();
+    let mut h = ready(&mut vc, KeyStore::default());
+    h.request(1, Msg::Pair { addr: PAD });
+    outs(&mut h);
+    h.request(2, Msg::CancelPair { addr: PAD });
+    assert_eq!(evs(&mut h), vec![(1, Msg::Result { op: aop::PAIR, status: status::LOCAL_CLOSE }), (2, Msg::Result { op: aop::CANCEL_PAIR, status: 0 })]);
+    h.on_packet(&Vc::cs(op::CREATE_CONN));
+    // The scan mode change was queued before it.
+    assert_eq!(ops(&mut h), vec![op::WRITE_SCAN_ENABLE]);
+    h.on_packet(&Vc::cc(op::WRITE_SCAN_ENABLE, &[0]));
+    assert_eq!(outs(&mut h), vec![hx("01 08 04 06 01 02 03 04 05 06")]);
+    h.request(2, Msg::CancelPair { addr: PAD });
+    assert_eq!(evs(&mut h), vec![(2, Msg::Result { op: aop::CANCEL_PAIR, status: status::BAD_REQUEST })]);
+    // On the link.
+    let mut h = ready(&mut vc, KeyStore::default());
+    h.request(1, Msg::Pair { addr: PAD });
+    outs(&mut h);
+    h.on_packet(&Vc::cs(op::CREATE_CONN));
+    feed(&mut h, CONN_OK_PLAIN);
+    h.on_packet(&Vc::cc(op::WRITE_SCAN_ENABLE, &[0]));
+    outs(&mut h);
+    h.on_packet(&Vc::cs(op::AUTH_REQUESTED));
+    h.request(2, Msg::CancelPair { addr: PAD });
+    assert_eq!(ops(&mut h), vec![op::DISCONNECT]);
+    h.on_packet(&Vc::cs(op::DISCONNECT));
+    assert_eq!(ops(&mut h), vec![op::WRITE_SCAN_ENABLE]);
+    h.on_packet(&Vc::cc(op::WRITE_SCAN_ENABLE, &[0]));
+    h.on_packet(&addr_ev(ev::IO_CAP_REQUEST, &[]));
+    assert_eq!(ops(&mut h), vec![op::IO_CAP_NEG_REPLY]);
+    h.on_packet(&key_notify(4));
+    assert!(h.keys.keys.is_empty());
+}
+
+#[test]
+fn a_busy_controller_gets_the_security_command_again() {
+    let mut vc = Vc::new();
+    let mut h = ready(&mut vc, bonded());
+    feed(&mut h, CONN_REQ);
+    h.on_packet(&Vc::cs(op::ACCEPT_CONN));
+    feed(&mut h, CONN_OK_PLAIN);
+    outs(&mut h);
+    h.on_packet(&cs_status(op::AUTH_REQUESTED, 0x0c));
+    assert!(outs(&mut h).is_empty() && h.busy());
+    h.tick(600);
+    assert_eq!(ops(&mut h), vec![op::AUTH_REQUESTED]);
+    h.on_packet(&Vc::cs(op::AUTH_REQUESTED));
+    feed(&mut h, "04 06 03 00 0b 00");
+    assert_eq!(ops(&mut h), vec![op::SET_CONN_ENCRYPT]);
+    // Not for ever.
+    let mut n = 0;
+    for t in 2..60 {
+        h.on_packet(&cs_status(op::SET_CONN_ENCRYPT, 0x0c));
+        h.tick(t * 600);
+        let o = ops(&mut h);
+        if o.contains(&op::DISCONNECT) { break; }
+        n += 1;
+    }
+    assert!(n < 12, "{}", n);
+}
+
+#[test]
+fn a_client_queue_is_bounded_and_keeps_the_order() {
+    use crate::api::OutQueue;
+    let mut q = OutQueue::default();
+    // A socket that takes a few bytes at a time, then none.
+    let (mut wire, mut room) = (vec![], 10usize);
+    let mut sent = vec![];
+    for i in 0..5000u16 {
+        let m = Msg::Recv { cid: i, data: vec![i as u8; (i % 90) as usize] };
+        assert!(q.push(&m), "{} waiting", q.len());
+        sent.push(m);
+        room += 60;
+        q.flush(|b| { let n = b.len().min(room).min(7); room -= n; wire.extend_from_slice(&b[..n]); Ok::<_, ()>(n) }).unwrap();
+    }
+    q.flush(|b| { wire.extend_from_slice(b); Ok::<_, ()>(b.len()) }).unwrap();
+    assert!(q.is_empty());
+    let mut fb = FrameBuf::default();
+    fb.push(&wire);
+    let got: Vec<Msg> = std::iter::from_fn(|| fb.next().map(|m| m.unwrap())).collect();
+    assert_eq!(got, sent);
+    // Nobody reads: the queue refuses at its limit and stays there.
+    let m = Msg::Recv { cid: 1, data: vec![0; 600] };
+    let mut n = 0;
+    while q.push(&m) { n += 1; q.flush(|_| Ok::<_, ()>(0)).unwrap(); assert!(n < 1000); }
+    assert!(q.len() <= OutQueue::LIMIT && !q.push(&m) && q.len() <= OutQueue::LIMIT);
+    assert_eq!(q.flush(|_| Err(32)), Err(32));
+}
+
+#[test]
+fn settings_file_roundtrip() {
+    use crate::settings::Settings;
+    let s = Settings::parse("# comment\npowered off\nblocked 06:05:04:03:02:01\nblocked 06:05:04:03:02:01\nblocked nonsense\nfuture x\n");
+    assert_eq!(s, Settings { powered: false, blocked: vec![PAD] });
+    assert_eq!(Settings::parse(&s.serialize()), s);
+    assert!(Settings::parse("").powered);
+    let mut s = Settings::default();
+    for i in 0..5000u32 { let b = i.to_le_bytes(); s.block(Addr([b[0], b[1], 0, 0, 0, 1]), true); }
+    assert_eq!(s.blocked.len(), Settings::MAX_BLOCKED);
+}
+
+#[test]
+fn a_blocked_device_is_cut_off_and_stays_blocked() {
+    let mut vc = Vc::new();
+    vc.peer_has_key = true;
+    let mut h = ready(&mut vc, bonded());
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    vc.run(&mut h);
+    let e = evs(&mut h);
+    let Msg::ConnectResult { status: 0, cid, .. } = e[0].1 else { panic!("{:?}", e) };
+    vc.commands.clear();
+    h.request(4, Msg::Block { addr: PAD, on: true });
+    assert_eq!(evs(&mut h), vec![(3, Msg::Closed { cid, reason: status::BLOCKED }), (4, Msg::Result { op: aop::BLOCK, status: 0 })]);
+    vc.run(&mut h);
+    assert!(vc.commands.contains(&op::DISCONNECT));
+    assert!(!vc.commands.contains(&op::CREATE_CONN));
+    assert_eq!(device_flags(&mut h), 1 | 32, "still paired");
+    let file = h.take_settings_dirty().unwrap();
+    // The same after a restart.
+    let mut h = Host::with_settings("LeandrOS", bonded(), crate::settings::Settings::parse(&file), 0);
+    vc.run(&mut h);
+    vc.commands.clear();
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    h.request(3, Msg::Connect { req: 2, addr: PAD, psm: 0x01 });
+    h.request(3, Msg::Pair { addr: PAD });
+    assert_eq!(evs(&mut h), vec![
+        (3, Msg::ConnectResult { req: 1, status: status::BLOCKED, cid: 0, peer_mtu: 0 }),
+        (3, Msg::ConnectResult { req: 2, status: status::BLOCKED, cid: 0, peer_mtu: 0 }),
+        (3, Msg::Result { op: aop::PAIR, status: status::BLOCKED }),
+    ]);
+    feed(&mut h, CONN_REQ);
+    assert_eq!(ops(&mut h), vec![op::REJECT_CONN]);
+    h.on_packet(&Vc::cs(op::REJECT_CONN));
+    // Unblocked: connectable and usable again with its key.
+    h.request(3, Msg::Block { addr: PAD, on: false });
+    h.request(3, Msg::Connect { req: 3, addr: PAD, psm: 0x11 });
+    vc.run(&mut h);
+    assert!(has_connect_ok(&evs(&mut h)));
+    assert!(vc.commands.contains(&op::WRITE_SCAN_ENABLE));
+    assert_eq!(h.take_settings_dirty().unwrap(), "powered on\n");
+}
+
+#[test]
+fn blocking_while_a_connection_is_made() {
+    let mut vc = Vc::new();
+    let mut h = ready(&mut vc, bonded());
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    outs(&mut h);
+    h.request(3, Msg::Block { addr: PAD, on: true });
+    assert!(evs(&mut h).contains(&(3, Msg::ConnectResult { req: 1, status: status::BLOCKED, cid: 0, peer_mtu: 0 })));
+    h.on_packet(&Vc::cs(op::CREATE_CONN));
+    assert_eq!(ops(&mut h), vec![op::CREATE_CONN_CANCEL]);
+    h.on_packet(&Vc::cc(op::CREATE_CONN_CANCEL, &[0x0b]));
+    outs(&mut h);
+    h.on_packet(&Vc::cc(op::WRITE_SCAN_ENABLE, &[0]));
+    // Too late: it came up all the same.
+    feed(&mut h, CONN_OK_PLAIN);
+    assert_eq!(ops(&mut h), vec![op::DISCONNECT]);
+    // Removing the device forgets the block.
+    h.request(3, Msg::Remove { addr: PAD });
+    assert_eq!(h.take_settings_dirty().unwrap(), "powered on\n");
+}
+
+fn info_state(h: &mut Host) -> u8 {
+    h.request(98, Msg::Info);
+    evs(h).iter().find_map(|(_, m)| match m { Msg::InfoRsp { state, .. } => Some(*state), _ => None }).unwrap()
+}
+
+/// Nothing works while the radio is off; switched on, everything does.
+fn check_off_and_on(vc: &mut Vc, h: &mut Host) {
+    assert_eq!((h.state, info_state(h)), (State::Off, 3));
+    assert!(!h.busy(), "no timers while off");
+    vc.commands.clear();
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    h.request(3, Msg::Pair { addr: PAD });
+    h.request(3, Msg::Scan { secs: 1 });
+    assert_eq!(evs(h), vec![
+        (3, Msg::ConnectResult { req: 1, status: status::NOT_READY, cid: 0, peer_mtu: 0 }),
+        (3, Msg::Result { op: aop::PAIR, status: status::NOT_READY }),
+        (3, Msg::Result { op: aop::SCAN, status: status::NOT_READY }),
+    ]);
+    feed(h, CONN_REQ);
+    assert_eq!(ops(h), vec![op::REJECT_CONN]);
+    h.on_packet(&Vc::cs(op::REJECT_CONN));
+    // On again: not before the controller has settled, then the whole set-up.
+    h.request(4, Msg::Power { on: true });
+    assert!(h.busy());
+    h.tick(1000);
+    assert_eq!(info_state(h), 3, "still waking");
+    vc.run(h);
+    assert_eq!((h.state, info_state(h)), (State::Ready, 1));
+    assert_eq!(vc.commands.first(), Some(&op::RESET));
+    assert_eq!(vc.commands.last(), Some(&op::WRITE_SCAN_ENABLE));
+    h.request(3, Msg::Connect { req: 2, addr: PAD, psm: 0x11 });
+    vc.run(h);
+    assert!(has_connect_ok(&evs(h)));
+}
+
+#[test]
+fn power_off_ends_everything_and_resets_the_controller() {
+    let mut vc = Vc::new();
+    vc.peer_has_key = true;
+    let mut h = ready(&mut vc, bonded());
+    h.request(2, Msg::Listen { psm: 0x11 });
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    vc.run(&mut h);
+    h.request(5, Msg::Scan { secs: 10 });
+    vc.run(&mut h);
+    evs(&mut h);
+    vc.commands.clear();
+    h.request(4, Msg::Power { on: false });
+    assert_eq!(info_state(&mut h), 3);
+    vc.run(&mut h);
+    h.tick(100);
+    vc.run(&mut h);
+    for o in [op::INQUIRY_CANCEL, op::LE_SET_SCAN_ENABLE, op::LE_SET_ADV_ENABLE, op::WRITE_SCAN_ENABLE, op::DISCONNECT] {
+        assert!(vc.commands.contains(&o), "0x{:04x} missing", o);
+    }
+    assert_eq!(vc.commands.last(), Some(&op::RESET));
+    assert_eq!(h.channel_count(), 0);
+    let file = h.take_settings_dirty().unwrap();
+    evs(&mut h);
+    check_off_and_on(&mut vc, &mut h);
+    // The same after a restart: set up, never connectable, then off.
+    let mut vc = Vc::new();
+    vc.peer_has_key = true;
+    let mut h = Host::with_settings("LeandrOS", bonded(), crate::settings::Settings::parse(&file), 0);
+    for t in 1..4 { vc.run(&mut h); h.tick(t * 100); }
+    vc.run(&mut h);
+    check_off_and_on(&mut vc, &mut h);
+}
+
+#[test]
+fn power_off_does_not_wait_for_ever() {
+    let mut h = secured();
+    h.request(4, Msg::Power { on: false });
+    let mut seen = ops(&mut h);
+    // The controller answers nothing.
+    for t in 1..80 { h.tick(t * 100); seen.extend(ops(&mut h)); }
+    assert!(seen.contains(&op::RESET));
+    assert_eq!(h.state, State::Off);
+}
+
+const PEER: Addr = Addr([9, 9, 9, 9, 9, 9]);
+fn acl_out(h: &mut Host, handle: u16) -> Vec<Vec<u8>> {
+    outs(h).into_iter().filter(|p| p[0] == hci::H4_ACL && le16(p, 1) & 0xfff == handle).collect()
+}
+/// `secured()` plus a second device on handle 0x0c (not paired: signalling only).
+fn two_links() -> Host {
+    let mut h = secured();
+    h.request(7, Msg::Connect { req: 1, addr: PEER, psm: 0x01 });
+    h.on_packet(&Vc::cs(op::CREATE_CONN));
+    let mut p = vec![0, 0x0c, 0];
+    p.extend(PEER.0);
+    p.extend([1, 0]);
+    h.on_packet(&hci::event(ev::CONN_COMPLETE, &p));
+    outs(&mut h);
+    evs(&mut h);
+    h
+}
+fn echo_req(handle: u16, id: u8, n: usize) -> Vec<u8> {
+    let mut l2 = ((n + 4) as u16).to_le_bytes().to_vec();
+    l2.extend([1, 0, 0x08, id]);
+    l2.extend((n as u16).to_le_bytes());
+    l2.resize(8 + n, 0x55);
+    hci::acl(handle, 2, &l2)
+}
+fn completed(handle: u16, n: u16) -> Vec<u8> {
+    let (h, n) = (handle.to_le_bytes(), n.to_le_bytes());
+    hci::event(ev::NUM_COMPLETED, &[1, h[0], h[1], n[0], n[1]])
+}
+
+#[test]
+fn the_send_queue_of_a_link_is_bounded() {
+    let mut h = two_links();
+    let mut sent = 0;
+    for i in 0..2000u32 {
+        h.on_packet(&echo_req(0x0b, i as u8 | 1, 600));
+        sent += acl_out(&mut h, 0x0b).len();
+        assert!(h.test_tx_bytes() <= crate::host::MAX_TXQ);
+    }
+    assert!((1..8).contains(&sent), "{} of 8 buffers", sent);
+    // The other device is served all the same.
+    h.on_packet(&echo_req(0x0c, 1, 10));
+    assert_eq!(acl_out(&mut h, 0x0c).len(), 1);
+    // Afterwards the queue drains and everything works again.
+    for _ in 0..500 { h.on_packet(&completed(0x0b, 1)); }
+    assert_eq!(h.test_tx_bytes(), 0);
+    outs(&mut h);
+    h.on_packet(&completed(0x0b, 8));
+    feed(&mut h, "02 0b 20 0a 00 06 00 01 00 0a 07 02 00 02 00");
+    assert_eq!(acl_out(&mut h, 0x0b)[0][9], 0x0b, "information response");
+}
+
+#[test]
+fn links_take_turns() {
+    let mut h = two_links();
+    h.test_set_acl_avail(0);
+    for i in 1..5 { h.on_packet(&echo_req(0x0b, i, 4)); }
+    for i in 1..5 { h.on_packet(&echo_req(0x0c, i, 4)); }
+    h.test_set_acl_avail(4);
+    h.on_packet(&completed(0x0b, 0));
+    let order: Vec<u16> = outs(&mut h).iter().filter(|p| p[0] == hci::H4_ACL).map(|p| le16(p, 1) & 0xfff).collect();
+    assert_eq!(order.len(), 4);
+    assert!(order.windows(2).all(|w| w[0] != w[1]), "{:x?}", order);
+}
+
+#[test]
+fn reassembly_takes_exactly_what_was_announced() {
+    let pong = |h: &mut Host| { let n = acl_out(h, 0x0b).len(); h.on_packet(&completed(0x0b, 8)); n };
+    let whole = echo_req(0x0b, 5, 20);
+    let l2 = &whole[5..];
+    let mut h = secured();
+    // Cut anywhere, also inside the header.
+    for cut in 1..l2.len() {
+        h.on_packet(&hci::acl(0x0b, 2, &l2[..cut]));
+        assert_eq!(pong(&mut h), 0);
+        h.on_packet(&hci::acl(0x0b, 1, &l2[cut..]));
+        assert_eq!(pong(&mut h), 1, "cut at {}", cut);
+    }
+    // A continuation of nothing, and more than announced.
+    h.on_packet(&hci::acl(0x0b, 1, l2));
+    let mut long = l2.to_vec();
+    long.extend_from_slice(l2);
+    h.on_packet(&hci::acl(0x0b, 2, &long));
+    assert_eq!(pong(&mut h), 0);
+    // Too long: rejected once, the rest skipped.
+    let mut big = 5000u16.to_le_bytes().to_vec();
+    big.extend([1, 0, 0x08, 9]);
+    big.resize(600, 0);
+    h.on_packet(&hci::acl(0x0b, 2, &big));
+    assert_eq!(acl_out(&mut h, 0x0b), vec![hx("02 0b 20 0c 00 08 00 01 00 01 09 04 00 01 00 a0 02")]);
+    h.on_packet(&hci::acl(0x0b, 1, l2));
+    assert_eq!(pong(&mut h), 0);
+    h.on_packet(&whole);
+    assert_eq!(pong(&mut h), 1);
+}
+
+#[test]
+fn reserved_and_used_channel_ids_are_refused() {
+    let mut h = secured();
+    let answer = |h: &mut Host| { let o = acl_out(h, 0x0b); h.on_packet(&completed(0x0b, 8)); o[0][17] };
+    feed(&mut h, "02 0b 20 0c 00 08 00 01 00 02 0a 04 00 13 00 01 00");
+    assert_eq!(answer(&mut h), 6);
+    feed(&mut h, OPEN_INTR);
+    assert_eq!(answer(&mut h), 0);
+    feed(&mut h, OPEN_INTR);
+    assert_eq!(answer(&mut h), 7);
+    assert_eq!(h.channel_count(), 1);
+}
+
+#[test]
+fn client_requests_are_bounded() {
+    let mut vc = Vc::new();
+    let mut h = ready(&mut vc, KeyStore::default());
+    for i in 0..70_000u32 {
+        let b = i.to_le_bytes();
+        let addr = Addr([b[0], b[1], b[2], 0, 0, 2]);
+        let who = 1 + i % 20;
+        h.request(who, Msg::Connect { req: 1, addr, psm: 1 });
+        if i < 5000 {
+            h.request(who, Msg::Pair { addr });
+            h.request(who, Msg::Listen { psm: 0x1001 + 2 * i as u16 });
+        }
+        evs(&mut h);
+        while h.take_log().is_some() {}
+    }
+    assert_eq!(h.channel_count(), crate::host::MAX_CHANS);
+}
+
+#[test]
+fn one_client_does_not_take_everything() {
+    use crate::host::{MAX_CHANS_PER_CLIENT, MAX_LISTENS_PER_CLIENT, MAX_PAIRS_PER_CLIENT};
+    let mut vc = Vc::new();
+    let mut h = ready(&mut vc, KeyStore::default());
+    let addr = |i: usize| Addr([i as u8, 1, 0, 0, 0, 2]);
+    let refused = |h: &mut Host| evs(h).iter().filter(|(_, m)| matches!(m,
+        Msg::ConnectResult { status: status::NO_RESOURCES, .. } | Msg::Result { status: status::NO_RESOURCES, .. })).count();
+    for i in 0..=MAX_CHANS_PER_CLIENT { h.request(1, Msg::Connect { req: 1, addr: addr(i), psm: 1 }); }
+    assert_eq!((h.channel_count(), refused(&mut h)), (MAX_CHANS_PER_CLIENT, 1));
+    for i in 0..=MAX_PAIRS_PER_CLIENT { h.request(1, Msg::Pair { addr: addr(i) }); }
+    assert_eq!(refused(&mut h), 1);
+    for i in 0..=MAX_LISTENS_PER_CLIENT { h.request(1, Msg::Listen { psm: 0x1001 + 2 * i as u16 }); }
+    assert_eq!(refused(&mut h), 1);
+    // The next client gets its share.
+    h.request(2, Msg::Connect { req: 1, addr: addr(1), psm: 1 });
+    h.request(2, Msg::Pair { addr: addr(1) });
+    h.request(2, Msg::Listen { psm: 0x1101 });
+    assert_eq!(evs(&mut h), vec![(2, Msg::Result { op: aop::LISTEN, status: 0 })]);
+    assert_eq!(h.channel_count(), MAX_CHANS_PER_CLIENT + 1);
+}
+
+const KEY_LINE: &str = "06:05:04:03:02:01 00112233445566778899aabbccddeeff 4 Pad\n";
+
+#[test]
+fn changes_to_an_unread_key_file_are_reported_and_made_later() {
+    // The read ended early: the pad's key was seen or not.
+    for seen in [KEY_LINE, ""] {
+        let mut vc = Vc::new();
+        let mut h = Host::new("LeandrOS", KeyStore::parse(seen), 0);
+        h.set_keys_unread();
+        vc.run(&mut h);
+        let other = Addr([9; 6]);
+        h.request(3, Msg::Pair { addr: other });
+        h.request(3, Msg::Remove { addr: PAD });
+        assert_eq!(evs(&mut h), vec![(3, Msg::Result { op: aop::PAIR, status: status::NOT_SAVED }),
+                                     (3, Msg::Result { op: aop::REMOVE, status: status::NOT_SAVED })]);
+        assert!(h.keys.get(PAD).is_none());
+        assert_eq!(h.take_keys_dirty(), None, "the file is left alone");
+        // It can be read again: the pad goes, the others stay.
+        let line = "09:09:09:09:09:09 00112233445566778899aabbccddeeff 4 Other\n";
+        h.keys_read(KeyStore::parse(&format!("{}{}", KEY_LINE, line)));
+        let file = h.take_keys_dirty().unwrap();
+        assert_eq!(file, line);
+        // After a restart.
+        let mut h = ready(&mut vc, KeyStore::parse(&file));
+        h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+        assert_eq!(evs(&mut h), vec![(3, Msg::ConnectResult { req: 1, status: status::AUTH_FAILED, cid: 0, peer_mtu: 0 })]);
+    }
+    // Nothing changed meanwhile: nothing to write.
+    let mut h = Host::new("LeandrOS", KeyStore::default(), 0);
+    h.set_keys_unread();
+    h.keys_read(bonded());
+    assert_eq!(h.take_keys_dirty(), None);
+    assert!(h.keys.get(PAD).is_some() && h.devices.iter().any(|d| d.addr == PAD && d.name == "Pad"));
+}
+
+#[test]
+fn the_radio_is_off_while_the_settings_are_unread() {
+    use crate::settings::Settings;
+    let mut vc = Vc::new();
+    let start = |vc: &mut Vc| {
+        let mut h = Host::with_settings("LeandrOS", bonded(), Settings::default(), 0);
+        h.set_settings_unread();
+        vc.run(&mut h);
+        h.tick(1);
+        vc.run(&mut h);
+        h.tick(10);
+        vc.run(&mut h);
+        assert_eq!(h.state, State::Off);
+        h
+    };
+    let mut h = start(&mut vc);
+    h.request(3, Msg::Power { on: true });
+    h.request(3, Msg::Block { addr: PAD, on: true });
+    assert_eq!(evs(&mut h), vec![(3, Msg::Result { op: aop::POWER, status: status::NOT_SAVED }),
+                                 (3, Msg::Result { op: aop::BLOCK, status: status::NOT_SAVED })]);
+    h.tick(1000);
+    vc.run(&mut h);
+    assert_eq!((h.state, h.take_settings_dirty()), (State::Off, None));
+    let file = "powered off\nblocked 09:09:09:09:09:09\n";
+    h.settings_read(Settings::parse(file));
+    assert_eq!(h.take_settings_dirty().unwrap(), "powered on\nblocked 09:09:09:09:09:09\nblocked 06:05:04:03:02:01\n");
+    h.tick(2000);
+    vc.run(&mut h);
+    assert_eq!(h.state, State::Ready);
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    assert_eq!(evs(&mut h), vec![(3, Msg::ConnectResult { req: 1, status: status::BLOCKED, cid: 0, peer_mtu: 0 })]);
+    // Without a change the file's state applies and nothing is written.
+    let mut h = start(&mut vc);
+    h.settings_read(Settings::default());
+    assert_eq!(h.take_settings_dirty(), None);
+    h.tick(1000);
+    vc.run(&mut h);
+    assert_eq!(h.state, State::Ready);
+}
+
+/// A secure link with an open input channel (our cid 0x40, the pad's 0x42) and no room in the controller.
+fn open_and_full() -> Host {
+    let mut h = secured();
+    feed(&mut h, OPEN_INTR);
+    feed(&mut h, "02 0b 20 0e 00 0a 00 01 00 05 01 06 00 40 00 00 00 00 00");
+    feed(&mut h, "02 0b 20 0c 00 08 00 01 00 04 0b 04 00 40 00 00 00");
+    assert!(evs(&mut h).iter().any(|e| matches!(e.1, Msg::Incoming { cid: 0x40, .. })));
+    outs(&mut h);
+    assert_eq!(device_flags(&mut h), 1 | 2 | 64);
+    h.test_set_acl_avail(0);
+    for i in 0..3 { h.request(2, Msg::Send { cid: 0x40, data: vec![0xa2, i] }); }
+    assert!(h.test_tx_bytes() > 0 && outs(&mut h).is_empty());
+    h
+}
+
+#[test]
+fn what_waits_for_a_device_is_dropped_with_its_link() {
+    for m in [Msg::Block { addr: PAD, on: true }, Msg::Remove { addr: PAD }, Msg::Disconnect { addr: PAD }] {
+        let mut h = open_and_full();
+        h.request(3, m);
+        assert_eq!(h.test_tx_bytes(), 0);
+        h.test_set_acl_avail(8);
+        h.on_packet(&echo_req(0x0b, 1, 4));
+        h.tick(1);
+        assert!(outs(&mut h).iter().all(|p| p[0] != hci::H4_ACL));
+    }
+}
+
+#[test]
+fn channel_data_waits_while_the_link_is_not_secure() {
+    let mut h = open_and_full();
+    feed(&mut h, "04 08 04 00 0b 00 00");
+    h.test_set_acl_avail(8);
+    h.on_packet(&echo_req(0x0b, 1, 4));
+    h.tick(1);
+    // Signalling goes on, the data does not.
+    let sent = acl_out(&mut h, 0x0b);
+    assert_eq!(sent.len(), 1, "{:x?}", sent);
+    assert_eq!(sent[0][9], 0x09, "echo answer");
+    h.on_packet(&Vc::cs(op::AUTH_REQUESTED));
+    feed(&mut h, "04 06 03 00 0b 00");
+    h.on_packet(&Vc::cs(op::SET_CONN_ENCRYPT));
+    feed(&mut h, "04 08 04 00 0b 00 01");
+    assert!(acl_out(&mut h, 0x0b).is_empty(), "not before the key size is known");
+    feed(&mut h, "04 0e 07 01 08 14 00 0b 00 10");
+    let sent: Vec<u8> = acl_out(&mut h, 0x0b).iter().map(|p| p[p.len() - 1]).collect();
+    assert_eq!(sent, vec![0, 1, 2], "all of it, in order");
+    assert_eq!(h.test_tx_bytes(), 0);
+}
+
+#[test]
+fn a_started_pdu_ends_before_the_next_one() {
+    let mut vc = Vc::new();
+    vc.acl_mtu = 27;
+    vc.peer_has_key = true;
+    let mut h = ready(&mut vc, bonded());
+    h.request(3, Msg::Connect { req: 1, addr: PAD, psm: 0x11 });
+    vc.run(&mut h);
+    let e = evs(&mut h);
+    let Msg::ConnectResult { status: 0, cid, .. } = e[0].1 else { panic!("{:?}", e) };
+    h.test_set_acl_avail(1);
+    h.request(3, Msg::Send { cid, data: vec![7; 60] });
+    assert_eq!(acl_out(&mut h, 0x0b).len(), 1, "the first of three");
+    feed(&mut h, "04 08 04 00 0b 00 00");
+    h.test_set_acl_avail(8);
+    h.on_packet(&echo_req(0x0b, 1, 4));
+    let o = outs(&mut h);
+    assert!(o.iter().all(|p| p[0] != hci::H4_ACL), "neither the rest nor something in between");
+    for p in o { for r in vc.handle(&p) { h.on_packet(&r); } }
+    vc.run(&mut h);
+    assert_eq!(h.test_tx_bytes(), 0);
+}
+
+#[test]
+fn pairing_again_right_after_a_cancel_pages_again() {
+    let mut vc = Vc::new();
+    let mut h = ready(&mut vc, KeyStore::default());
+    h.request(1, Msg::Pair { addr: PAD });
+    outs(&mut h);
+    h.request(1, Msg::CancelPair { addr: PAD });
+    h.request(2, Msg::Pair { addr: PAD });
+    evs(&mut h);
+    h.on_packet(&Vc::cs(op::CREATE_CONN));
+    // The scan mode change was queued before it.
+    assert_eq!(ops(&mut h), vec![op::WRITE_SCAN_ENABLE]);
+    h.on_packet(&Vc::cc(op::WRITE_SCAN_ENABLE, &[0]));
+    assert_eq!(ops(&mut h), vec![op::CREATE_CONN_CANCEL]);
+    h.on_packet(&Vc::cc(op::CREATE_CONN_CANCEL, &[0]));
+    feed(&mut h, "04 03 0b 02 00 00 01 02 03 04 05 06 01 00");
+    assert!(evs(&mut h).is_empty(), "the new request does not fail with the old one");
+    vc.run(&mut h);
+    assert_eq!(evs(&mut h), vec![(2, Msg::Result { op: aop::PAIR, status: 0 })]);
+    assert!(vc.commands.contains(&op::CREATE_CONN));
 }
