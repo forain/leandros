@@ -36,7 +36,9 @@ pub struct FuseCfg {
     pub owner: Option<(u32, u32)>,
 }
 
-struct Node { nlookup: u64, kind: u32, gen: u64, tick: u64 }
+/// `busy`: requests that name the node and are not answered yet; it is not FORGOTten before the last of them. `gone`:
+/// [`FuseFs::evict`] wanted it away while it was busy, the last [`Pin`] does it.
+struct Node { nlookup: u64, kind: u32, gen: u64, tick: u64, busy: u32, gone: bool }
 #[derive(Clone, Copy)]
 struct Hd { uid: u32, gid: u32, pid: u32, dir: bool, noop: bool, oflags: u32, wr: bool, since: u32 }
 struct St {
@@ -60,10 +62,25 @@ pub struct FuseFs {
     pub(crate) sv: kenv::ServeBind,
     pub ctr: Counters,
     pc: Pc,
-    /// The daemon answered ENOSYS: POLL / IOCTL / COPY_FILE_RANGE are not asked again.
-    no_poll: AtomicBool, no_ioctl: AtomicBool, no_copy: AtomicBool,
+    /// The daemon answered ENOSYS: POLL / IOCTL / COPY_FILE_RANGE / FALLOCATE / RENAME2 are not asked again.
+    no_poll: AtomicBool, no_ioctl: AtomicBool, no_copy: AtomicBool, no_falloc: AtomicBool, no_rename2: AtomicBool,
     /// Bumped by FUSE_NOTIFY_POLL (the poll edge counter).
     poll_gen: AtomicU64,
+}
+
+/// A node a request names, held until the answer is there (see [`Node`]).
+struct Pin<'a> { fs: &'a FuseFs, id: u64 }
+impl Drop for Pin<'_> {
+    fn drop(&mut self) {
+        let v = {
+            let mut s = self.fs.st.lock();
+            let Some(n) = s.nodes.get_mut(&self.id) else { return };
+            n.busy -= 1;
+            if n.busy != 0 || !n.gone || s.handles.range((self.id, 0)..=(self.id, u64::MAX)).next().is_some() { return; }
+            s.nodes.remove(&self.id).map(|n| (self.id, n.nlookup))
+        };
+        if let Some(x) = v { self.fs.pc_forget(Ino(self.id)); self.fs.forget(alloc::vec![x]); }
+    }
 }
 
 fn eno(e: i32) -> Errno { Errno(if e < 0 { -e } else { e }) }
@@ -95,10 +112,10 @@ fn attr_of(b: &[u8], gen: u64) -> R<Attr> {
 impl FuseFs {
     pub fn new(tr: Arc<dyn FuseTransport>, cfg: FuseCfg) -> FuseFs {
         let mut nodes = BTreeMap::new();
-        nodes.insert(1, Node { nlookup: 1, kind: S_IFDIR, gen: 0, tick: 0 });
+        nodes.insert(1, Node { nlookup: 1, kind: S_IFDIR, gen: 0, tick: 0, busy: 0, gone: false });
         FuseFs {
             tr, cfg, sv: kenv::ServeBind::new(), ctr: Counters::default(), pc: Pc::new(),
-            no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), poll_gen: AtomicU64::new(0),
+            no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), no_falloc: AtomicBool::new(false), no_rename2: AtomicBool::new(false), poll_gen: AtomicU64::new(0),
             st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
         }
     }
@@ -114,7 +131,20 @@ impl FuseFs {
     }
     fn cr(cx: &Cx) -> Cr { Cr { uid: cx.fsuid, gid: cx.fsgid, pid: cx.pid } }
 
+    /// Hold node `id` for a request that names it; ESTALE when the daemon was already told to forget it.
+    fn pin(&self, id: u64) -> R<Pin<'_>> {
+        let mut s = self.st.lock();
+        let tick = s.clock;
+        let n = s.nodes.get_mut(&id).ok_or(ESTALE)?;
+        n.busy += 1;
+        n.tick = tick;
+        Ok(Pin { fs: self, id })
+    }
+
+    /// One request and its answer. The node stays known to the daemon until then; the caller pins a second node that the
+    /// request's body names. (A handle's last requests name a node that the handle holds.)
     fn call(&self, op: u32, nodeid: u64, cr: &Cr, parts: &[&[u8]]) -> R<Vec<u8>> {
+        let _pin = if matches!(op, FLUSH | RELEASE | RELEASEDIR) { None } else { Some(self.pin(nodeid)?) };
         let u = self.tr.push(op, nodeid, cr, parts).map_err(eno)?;
         self.tr.wait(u, cr).map_err(eno)
     }
@@ -139,25 +169,26 @@ impl FuseFs {
                 Some(n) => {
                     n.tick = tick;
                     n.nlookup += 1;
+                    n.gone = false;
                     if n.kind != kind { n.kind = kind; n.gen = gen; changed = true; bad = true; }
                     else if n.gen != gen { n.gen = gen; changed = true; }
                 }
-                None => { s.nodes.insert(nodeid, Node { nlookup: 1, kind, gen, tick }); }
+                None => { s.nodes.insert(nodeid, Node { nlookup: 1, kind, gen, tick, busy: 0, gone: false }); }
             }
         }
         if changed { self.sv.bump_ns_gen(); }
         if bad { Err(EIO) } else { Ok(()) }
     }
 
-    /// Over `MAX_NODES`: FORGET the least recently answered half (never the root, `keep`, or a node
-    /// held by an open handle) and drop the generic caches that may still name them. Not a full
+    /// Over `MAX_NODES`: FORGET the least recently used half (never the root, `keep`, or a node held by an open
+    /// handle or a request in flight) and drop the generic caches that may still name them. Not a full
     /// `drop_caches` on every lookup.
     fn trim(&self, keep: Ino) {
         let v: Vec<(u64, u64)> = {
             let mut s = self.st.lock();
             if s.nodes.len() <= MAX_NODES { return; }
             let open: alloc::collections::BTreeSet<u64> = s.handles.keys().map(|k| k.0).collect();
-            let mut c: Vec<(u64, u64)> = s.nodes.iter().filter(|(id, _)| **id != 1 && **id != keep.0 && !open.contains(id)).map(|(id, n)| (n.tick, *id)).collect();
+            let mut c: Vec<(u64, u64)> = s.nodes.iter().filter(|(id, _)| **id != 1 && **id != keep.0 && !open.contains(id)).filter(|(_, n)| n.busy == 0).map(|(id, n)| (n.tick, *id)).collect();
             c.sort_unstable();
             c.truncate(s.nodes.len() - MAX_NODES / 2);
             c.into_iter().filter_map(|(_, id)| s.nodes.remove(&id).map(|n| (id, n.nlookup))).collect()
@@ -191,6 +222,8 @@ impl FuseFs {
             // The server counted this lookup: give it back at once (the node is not entered in the table).
             Err(e) => { self.ctr.lookups.fetch_add(1, Relaxed); self.forget(alloc::vec![(id, 1)]); return Err(e); }
         };
+        // The root is nobody's entry (Linux `invalid_nodeid`); it is never FORGOTten either.
+        if id == 1 { return Err(EIO); }
         self.account(id, attr.kind(), gen)?;
         let mut attr = attr;
         self.overlay(id, &mut attr);
@@ -320,14 +353,13 @@ impl SuperOps for FuseFs {
     fn has_ioctl(&self) -> bool { true }
     fn atomic_trunc(&self) -> bool { self.init().flags & F_ATOMIC_O_TRUNC != 0 }
     /// drop_caches: the generic layer forgot every dentry/inode, so every node the server was told
-    /// about (except the root and nodes held by open handles) is FORGOTten with its exact count.
+    /// about (except the root and nodes held by open handles or a request in flight) is FORGOTten with its exact count.
     fn drop_caches(&self, _level: u32) {
         self.pc_drop_caches();
         let v: Vec<(u64, u64)> = {
             let mut s = self.st.lock();
             let open: Vec<u64> = s.handles.keys().map(|k| k.0).collect();
-            let keep = |id: &u64| *id == 1 || open.contains(id);
-            let ids: Vec<u64> = s.nodes.keys().copied().filter(|id| !keep(id)).collect();
+            let ids: Vec<u64> = s.nodes.iter().filter(|(id, n)| **id != 1 && n.busy == 0 && !open.contains(id)).map(|(id, _)| *id).collect();
             ids.into_iter().filter_map(|id| s.nodes.remove(&id).map(|n| (id, n.nlookup))).collect()
         };
         self.forget(v);
@@ -343,7 +375,8 @@ impl SuperOps for FuseFs {
     fn evict(&self, ino: Ino, _nlookup: u64) {
         let v = {
             let mut s = self.st.lock();
-            if ino.0 == 1 || s.handles.keys().any(|k| k.0 == ino.0) { return; }
+            if ino.0 == 1 || s.handles.range((ino.0, 0)..=(ino.0, u64::MAX)).next().is_some() { return; }
+            if let Some(n) = s.nodes.get_mut(&ino.0) { if n.busy != 0 { n.gone = true; return; } }
             s.nodes.remove(&ino.0).map(|n| (ino.0, n.nlookup))
         };
         if let Some(x) = v { self.pc_forget(ino); self.forget(alloc::vec![x]); }
@@ -362,7 +395,11 @@ impl InodeOps for FuseFs {
             // An ENOENT error carries no timeout: not cached (Linux revalidates it every time).
             Err(e) if e == ENOENT => Ok(Lookup::Neg(Some(0))),
             Err(e) => Err(e),
-            Ok(r) => self.entry(&r, true),
+            Ok(r) => match self.entry(&r, true)? {
+                // A directory that is its own child (Linux: `d_splice_alias` answers ELOOP).
+                Lookup::Pos(e) if e.ino == dir => Err(Errno(40)),
+                l => Ok(l),
+            },
         }
     }
     fn getattr(&self, ino: Ino) -> R<Attr> { self.getattr_ttl(ino).map(|x| x.0) }
@@ -406,6 +443,8 @@ impl InodeOps for FuseFs {
         let cr = Self::cr(cx);
         let (perm, umask) = (mode & 0o7777, (mode >> 16) & 0o777);
         let pm = perm & !umask;
+        let want = match n { NewNode::Dir => S_IFDIR, NewNode::Symlink(_) => S_IFLNK, NewNode::Reg => S_IFREG, NewNode::Chr(_) => S_IFCHR, NewNode::Blk(_) => S_IFBLK,
+                             NewNode::Fifo => S_IFIFO, NewNode::Sock => S_IFSOCK, NewNode::Whiteout | NewNode::Tmpfile => return Err(EOPNOTSUPP) };
         let ent = match n {
             NewNode::Dir => {
                 let mut h = [0u8; 8];
@@ -431,6 +470,8 @@ impl InodeOps for FuseFs {
             NewNode::Sock => self.mknod(dir, name, S_IFSOCK | pm, 0, umask, &cr)?,
             NewNode::Whiteout | NewNode::Tmpfile => return Err(EOPNOTSUPP),
         };
+        // Something else than what was asked for (Linux `create_new_entry`).
+        if ent.attr.kind() != want { return Err(EIO); }
         Ok(ent)
     }
     fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
@@ -447,7 +488,7 @@ impl InodeOps for FuseFs {
             Ok(r) => {
                 if r.len() < ENTRY_SZ + 16 { return Err(EIO); }
                 let (fh, fl) = (u64_at(&r, ENTRY_SZ), u32_at(&r, ENTRY_SZ + 8));
-                let e = match self.entry_pos(&r) {
+                let e = match self.entry_pos(&r).and_then(|e| if e.attr.kind() == S_IFREG { Ok(e) } else { Err(EIO) }) {
                     Ok(e) => e,
                     Err(er) => {
                         // The server opened a handle for an entry we refuse: give it back.
@@ -483,6 +524,7 @@ impl InodeOps for FuseFs {
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
         self.known(ino)?; self.known(dir)?;
         if !valid_name(name) { return Err(EINVAL); }
+        let _other = self.pin(ino.0)?;
         let r = self.call(LINK, dir.0, &Self::cr(cx), &[&ino.0.to_le_bytes(), &nul(name)])?;
         self.entry_pos(&r)
     }
@@ -495,12 +537,17 @@ impl InodeOps for FuseFs {
         self.known(od)?; self.known(nd)?;
         if !valid_name(on) || !valid_name(nn) { return Err(EINVAL); }
         let cr = Self::cr(cx);
+        let _other = self.pin(nd.0)?;
         if f.0 == 0 {
             self.call(RENAME, od.0, &cr, &[&nd.0.to_le_bytes(), &nul(on), &nul(nn)]).map(|_| ())
         } else {
+            if self.no_rename2.load(Relaxed) { return Err(EINVAL); }
             let mut h = [0u8; 16];
             p64(&mut h, 0, nd.0); p32(&mut h, 8, f.0);
-            self.call(RENAME2, od.0, &cr, &[&h, &nul(on), &nul(nn)]).map(|_| ())
+            match self.call(RENAME2, od.0, &cr, &[&h, &nul(on), &nul(nn)]) {
+                Err(e) if e == ENOSYS => { self.no_rename2.store(true, Relaxed); Err(EINVAL) }
+                r => r.map(|_| ()),
+            }
         }
     }
     fn xattr_get(&self, ino: Ino, ns: XattrNs, name: &[u8], out: &mut Vec<u8>) -> R<usize> {
@@ -529,7 +576,8 @@ impl InodeOps for FuseFs {
             Err(e) if e == ENOSYS => return Ok(()),
             x => x?,
         };
-        if r.len() > 1 << 16 || (!r.is_empty() && r.last() != Some(&0)) { return Err(EIO); }
+        // Names, each ended by a NUL, none empty (Linux `fuse_verify_xattr_list`).
+        if r.len() > 1 << 16 || (!r.is_empty() && (r[0] == 0 || r.last() != Some(&0) || r.windows(2).any(|w| w == [0, 0]))) { return Err(EIO); }
         out.extend_from_slice(&r);
         Ok(())
     }
@@ -632,7 +680,7 @@ impl FuseFs {
             let mut ent = None;
             if plus {
                 let id = u64_at(&r, o);
-                if id != 0 && !dot {
+                if id > 1 && !dot { // (the root as an entry: listed, nothing cached)
                     match self.entry(&r[o..o + ENTRY_SZ], false) { Ok(Lookup::Pos(e)) => ent = Some(e), _ => { err = Some(EIO); break; } }
                 }
             }
@@ -690,11 +738,15 @@ impl FileOps for FuseFs {
         const ZERO_RANGE: u32 = 0x10;
         self.known(ino)?;
         // Linux fuse_file_fallocate: the modes that move data (COLLAPSE_RANGE, INSERT_RANGE) never reach the daemon.
-        if mode & !(KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE) != 0 { return Err(EOPNOTSUPP); }
+        if mode & !(KEEP_SIZE | PUNCH_HOLE | ZERO_RANGE) != 0 || self.no_falloc.load(Relaxed) { return Err(EOPNOTSUPP); }
         let mut b = [0u8; 32];
         p64(&mut b, 0, fh.0); p64(&mut b, 8, off); p64(&mut b, 16, len); p32(&mut b, 24, mode);
         let _ = self.flush_inode(ino, None);
-        self.call(FALLOCATE, ino.0, &Self::cr(cx), &[&b])?;
+        if let Err(e) = self.call(FALLOCATE, ino.0, &Self::cr(cx), &[&b]) {
+            if e != ENOSYS { return Err(e); }
+            self.no_falloc.store(true, Relaxed);
+            return Err(EOPNOTSUPP);
+        }
         // Hole punch and zero range change data under the cache; a size extension changes attributes.
         if mode & (PUNCH_HOLE | ZERO_RANGE) != 0 { self.pc_hole(ino, off, len); }
         self.sv.drop_inode(ino.0);
@@ -732,6 +784,9 @@ impl FileOps for FuseFs {
         match self.call(IOCTL, ino.0, &cr, &[&b]) {
             Ok(r) => {
                 if r.len() < 16 { return Err(EIO); }
+                // FUSE_IOCTL_RETRY (the daemon wants other memory of the caller) is for unrestricted ioctls, which only a
+                // character device in user space (CUSE) has; on a file it is an error (Linux `fuse_do_ioctl`).
+                if u32_at(&r, 4) & 4 != 0 { return Err(EIO); }
                 let res = u32_at(&r, 0) as i32;
                 let out = &r[16..];
                 let n = out.len().min(out_sz);
@@ -746,6 +801,7 @@ impl FileOps for FuseFs {
         if self.no_copy.load(Relaxed) { return Err(EOPNOTSUPP); }
         self.known(s)?; self.known(d)?;
         if self.cfg.rdonly { return Err(EROFS); }
+        let _other = self.pin(d.0)?;
         let _ = self.flush_inode(s, None);
         let _ = self.flush_inode(d, None);
         let len = len.min(u32::MAX as u64 & !0xfff);

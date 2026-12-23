@@ -2295,7 +2295,7 @@ pub fn fd_wake_tag(pid: u32, fd: usize, write: bool) -> Option<sched::PollTag> {
     if dynamic_device_number(port, dev_id) == Some((NETCTL_MAJOR, NETCTL_MINOR)) {
         return Some(fd_poll_tag(&kind, netctl_wake_tag(open_id), None));
     }
-    let (revents, _, tag, dev_key) = poll_vnode_k(&kind, caller);
+    let (revents, _, tag, dev_key) = poll_vnode_k(&kind, caller, 0);
     dev_block_tag(revents, tag, write).map(|t| fd_poll_tag(&kind, t, dev_key))
 }
 
@@ -3074,7 +3074,7 @@ static FUSE_PC_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 fn fuse_pc_clear() { FUSE_PC_GEN.fetch_add(1, atomic::Ordering::Release); fuse_pc_clear_slots(); }
 fn fuse_pc_clear_slots() { for s in FUSE_PC.iter() { s.store(0, atomic::Ordering::Relaxed); } }
 fn fuse_port_slow(port: u32) -> bool {
-    MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && (e.fstype == "fuse" || e.fstype.starts_with("fuse.") || e.fstype == "fuseblk"))
+    MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && (e.fstype == "fuse" || e.fstype.starts_with("fuse.") || e.fstype == "fuseblk" || e.fstype.starts_with("fuseblk.")))
 }
 
 /// `copy_file_range(2)` between two files of one FUSE mount: the daemon copies (FUSE_COPY_FILE_RANGE). `None`: not applicable
@@ -6890,7 +6890,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_FUTIMENS         => handle_futimens(caller_pid, msg, h),
         VFS_FCHOWN           => handle_fchown(caller_pid, arg(msg,0) as usize,
                                                arg(msg,1) as u32, arg(msg,2) as u32, h),
-        VFS_POLL             => handle_poll(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
+        VFS_POLL             => handle_poll(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32),
         VFS_PIVOT_ROOT       => handle_pivot_root(arg(msg,0) as usize, arg(msg,1) as usize),
         VFS_SYMLINK          => handle_symlink(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
         VFS_READLINK         => handle_readlink(arg(msg,0) as usize, arg(msg,1) as usize,
@@ -16755,7 +16755,7 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Message
 /// `want_ofd` != 0: the caller (an epoll registration) only wants `fd` if it
 /// still names that open file description; anything else answers ESTALE so
 /// it can look for the description elsewhere (see `ofd_holder`).
-fn handle_poll(pid: u32, fd: usize, want_ofd: u32) -> Message {
+fn handle_poll(pid: u32, fd: usize, want_ofd: u32, events: u32) -> Message {
     let mut tbls = TblSlot::new();
     let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
     if !tbl.fds.used(fd) { return err_reply(-9); }
@@ -16768,7 +16768,7 @@ fn handle_poll(pid: u32, fd: usize, want_ofd: u32) -> Message {
     // readiness — correct edge behaviour for an always-ready fd.
     let kind = tbl.fds[fd].kind;
     drop(tbls);
-    let (revents, seq, tag, dev_key) = poll_vnode_k(&kind, pid);
+    let (revents, seq, tag, dev_key) = poll_vnode_k(&kind, pid, events);
     let mut m = poll_reply(revents, seq, tag);
     // Pipes and eventfds also carry their exact key (see sched::PollSet): their
     // producers wake with `sched::wake_poll_key` of the same key. So do device
@@ -16792,8 +16792,8 @@ fn handle_poll(pid: u32, fd: usize, want_ofd: u32) -> Message {
 /// console (an untracked fd 0-2, a `DevStdio` or `DevVt` proxy), a socket or
 /// epoll alias, a description other than `want_ofd` (when non-zero).
 /// Otherwise (masked-by-nothing revents, edge seq, tag) exactly as
-/// `handle_poll`'s reply reads.
-pub fn poll_fd_direct(pid: u32, fd: usize, want_ofd: u32) -> Option<(u32, u64, sched::PollTag)> {
+/// `handle_poll`'s reply reads. `events`: what the caller waits for (0: not known), see `poll_vnode_k`.
+pub fn poll_fd_direct(pid: u32, fd: usize, want_ofd: u32, events: u32) -> Option<(u32, u64, sched::PollTag)> {
     if fd >= FD_NUMBER_CEIL { return None; }
     let pid = sched::tgid_of(pid);
     let mut tbls = TblSlot::new();
@@ -16805,7 +16805,7 @@ pub fn poll_fd_direct(pid: u32, fd: usize, want_ofd: u32) -> Option<(u32, u64, s
     if handle_of(&kind).is_some() || matches!(kind, VnodeKind::DevStdio { .. } | VnodeKind::DevVt { .. }) {
         return None;
     }
-    let (revents, seq, tag, dev_key) = poll_vnode_k(&kind, pid);
+    let (revents, seq, tag, dev_key) = poll_vnode_k(&kind, pid, events);
     Some((revents, seq, fd_poll_tag(&kind, tag, dev_key)))
 }
 
@@ -16865,14 +16865,15 @@ fn timerfd_key(slot: usize) -> u64 { sched::poll_key(sched::poll_class::TIMERFD,
 /// The readiness of one vnode: (revents, edge seq, wake tag) — the probe of a
 /// description that no fd names (`poll_transfer`), which reports bit-only.
 fn poll_vnode(kind: &VnodeKind, pid: u32) -> (u32, u64, u64) {
-    let (ev, seq, tag, _) = poll_vnode_k(kind, pid);
+    let (ev, seq, tag, _) = poll_vnode_k(kind, pid, 0);
     (ev, seq, tag)
 }
 
 /// `poll_vnode` plus the exact key a device server (`DynamicDevice`) answered
 /// with (data[33] == `POLL_REPLY_KEYS`, one key): `handle_poll`, once the fd
-/// is resolved. Called with no VFS lock held.
-fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
+/// is resolved. Called with no VFS lock held. `events` (0: not known) only reaches a FUSE daemon, which is told what the
+/// caller waits for; the answer is never masked with it here.
+fn poll_vnode_k(kind: &VnodeKind, pid: u32, events: u32) -> (u32, u64, u64, Option<u64>) {
     let mut dev_key: Option<u64> = None;
     let r: (u32, u64, u64) = match kind {
         VnodeKind::Pipe { ring, is_write: false, rdwr, wsnap } => {
@@ -16916,6 +16917,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
             proxy.tag = VFS_POLL;
             proxy.data[0..8].copy_from_slice(&(*file_id as u64).to_le_bytes());
             proxy.data[8..16].copy_from_slice(&(pid as u64).to_le_bytes());
+            proxy.data[16..24].copy_from_slice(&(events as u64).to_le_bytes());
             let reply = call_port(*port, proxy);
             let raw = i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]));
             if raw < 0 { (POLLERR, 0, sched::POLL_TAG_ALL) } else {
@@ -20889,6 +20891,7 @@ impl fscore::serve::Host for FscoreHost {
         PIPE_RINGS.lock().iter().any(|r| r.fifo == key && r.fifo_port == port && (r.readers > 0 || r.writers > 0 || r.count > 0 || r.reserved > 0))
     }
     fn cred(&self, pid: u32) -> xattr::Cred { cred_of(pid) }
+    fn res_ids(&self, pid: u32) -> Option<([u32; 3], [u32; 3])> { if ovl::cred_override(pid).is_some() { None } else { sched::res_ids_of(pid) } }
     fn real_cred(&self, pid: u32) -> xattr::Cred { real_cred_of(pid) }
     fn cstr<'a>(&self, p: u64) -> &'a [u8] {
         unsafe {
