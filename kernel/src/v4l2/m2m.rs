@@ -163,6 +163,8 @@ pub(crate) trait M2mDriver: Sync {
     fn hooked(&self) -> bool { false }
     /// Decode one request into the CAPTURE buffer; false = the frame failed.
     fn decode(&self, _j: &mut DecodeJob) -> bool { false }
+    /// CAPTURE buffers are allocated below this physical address (what the hardware reaches).
+    fn cap_limit(&self) -> usize { usize::MAX }
 }
 
 /// One request of a `hooked` stateless decoder.
@@ -175,6 +177,11 @@ pub(crate) struct DecodeJob<'a> {
     pub cap_idx: usize,
     /// Timestamp (ns) of the frame each CAPTURE buffer last held, by index.
     pub cap_ts: &'a [u64],
+    /// (physical address, bytes) of every CAPTURE buffer by index; (0, 0) = in two planes, or an imported
+    /// dma-buf (which is handed back at DQBUF, while later pictures may still refer to its frame).
+    pub caps: &'a [(usize, usize)],
+    /// Set by the driver: the hardware may still write to the CAPTURE buffers, never free them.
+    pub keep: bool,
     pub dst: &'a mut [u8],
     pub fourcc: u32,
     pub bpl: u32,
@@ -719,11 +726,19 @@ fn schedule(c: &mut Ctx) {
             let cap_ts: Vec<u64> = c.cap.bufs.iter().map(|b| b.ts_sec.wrapping_mul(1_000_000_000).wrapping_add(b.ts_usec.wrapping_mul(1000))).collect();
             let drv = c.drv;
             let (fourcc, bpl, size, w, h, open) = (c.cap.fourcc, c.cap.bpl, c.cap.size, c.vis_w, c.vis_h, c.open);
+            let caps: Vec<(usize, usize)> = c.cap.bufs.iter().map(|b| if b.mem.handle == 0 || !b.mem2.is_empty() { (0, 0) } else { (b.mem.phys, b.mem.capacity()) }).collect();
+            let mut keep = false;
             let ok = c.cap.fits(ci as usize) && {
                 let b = &c.out.bufs[oi as usize];
                 let src = b.mem.bytes(b.used as usize);
-                c.cap.with_image(ci as usize, |dst| drv.decode(&mut DecodeJob { open, src, ctrls: &ctrls, cap_idx: ci as usize, cap_ts: &cap_ts, dst, fourcc, bpl, w, h }))
+                c.cap.with_image(ci as usize, |dst| {
+                    let mut j = DecodeJob { open, src, ctrls: &ctrls, cap_idx: ci as usize, cap_ts: &cap_ts, caps: &caps, keep: false, dst, fourcc, bpl, w, h };
+                    let ok = drv.decode(&mut j);
+                    keep = j.keep;
+                    ok
+                })
             };
+            if keep { for b in &c.cap.bufs { b.mem.pin_forever(); } }
             finish_cap(c, ci, if ok { size } else { 0 }, if ok { 0 } else { BUF_FLAG_ERROR }, ts);
             finish_out(c, oi, if ok { 0 } else { BUF_FLAG_ERROR });
             note_wake(open_key(c.open));
@@ -1056,9 +1071,10 @@ fn locked(c: &mut Ctx, pid: u32, dev: u32, cmd: usize, arg: usize) -> isize {
             let mut got = 0;
             for _ in 0..n {
                 let mems = if memory == MEMORY_DMABUF { Ok((Mem::empty(), Mem::empty())) } else {
-                    Mem::alloc(size).and_then(|m1| {
+                    let limit = if out { usize::MAX } else { c.drv.cap_limit() };
+                    Mem::alloc_below(size, limit).and_then(|m1| {
                         if size2 == 0 { return Ok((m1, Mem::empty())); }
-                        match Mem::alloc(size2) { Ok(m2) => Ok((m1, m2)), Err(e) => { m1.release(); Err(e) } }
+                        match Mem::alloc_below(size2, limit) { Ok(m2) => Ok((m1, m2)), Err(e) => { m1.release(); Err(e) } }
                     })
                 };
                 match mems {

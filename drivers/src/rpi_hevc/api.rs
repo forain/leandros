@@ -19,6 +19,10 @@ pub enum Out<'a> {
     Nv12 { dst: &'a mut [u8], bpl: usize, uv_off: usize },
 }
 
+/// Memory behind one CAPTURE buffer (`phys` 0 = none or not contiguous).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CapBuf { pub phys: usize, pub cap: usize }
+
 /// One request's worth of input.
 pub struct FrameIn<'a> {
     /// OUTPUT buffer payload: slice NALs, each behind its Annex-B start code.
@@ -32,6 +36,11 @@ pub struct FrameIn<'a> {
     /// CAPTURE buffer to decode into, and the timestamp (ns) of every CAPTURE buffer's frame by index.
     pub cap_idx: usize,
     pub cap_ts: &'a [u64],
+    /// Memory of the CAPTURE buffers by index, when the decoder may write `NV12_COL128` frames straight into
+    /// them and read references from them. Empty: it decodes into frames of its own and copies.
+    pub cap_bufs: &'a [CapBuf],
+    /// Set when the hardware may still write to CAPTURE memory after a failure: it must never be freed.
+    pub keep: &'a core::sync::atomic::AtomicBool,
 }
 
 pub type SerrorCheck = fn() -> Option<u64>;

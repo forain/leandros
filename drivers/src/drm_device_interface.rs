@@ -12802,6 +12802,11 @@ pub struct DrmDumbBuffer {
 impl DrmDumbBuffer {
     /// Create a dumb buffer for simple framebuffer access
     pub fn create(width: u32, height: u32, bpp: u32, owner: u32) -> Result<Self, DriverError> {
+        Self::create_below(width, height, bpp, owner, usize::MAX)
+    }
+
+    /// `create` with memory below the physical address `limit` (`usize::MAX` = anywhere).
+    pub fn create_below(width: u32, height: u32, bpp: u32, owner: u32, limit: usize) -> Result<Self, DriverError> {
         let pitch = width * ((bpp + 7) / 8);
         let size = pitch * height;
 
@@ -12819,7 +12824,8 @@ impl DrmDumbBuffer {
 
         // Allocate physical memory for the framebuffer
         // We use buddy_alloc to get contiguous physical memory
-        let phys_addr = mm::buddy::alloc(order).ok_or(DriverError::Io)? as u64;
+        let block = if limit == usize::MAX { mm::buddy::alloc(order) } else { mm::buddy::alloc_below(order, limit) };
+        let phys_addr = block.ok_or(DriverError::Io)? as u64;
 
         crate::pci::rdebug("[DRM-IF] Allocated at ");
         crate::pci::rdebug_hex_64(phys_addr);

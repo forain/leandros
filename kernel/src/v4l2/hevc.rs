@@ -12,6 +12,7 @@
 use super::m2m::{self, CtrlDef, DecodeJob, Frame, M2mDriver, FOURCC_NV12};
 use super::*;
 use super::hevc_core as stateless;
+use core::sync::atomic::AtomicBool;
 use drivers::rpi_hevc::sand;
 
 const CID_SPS: u32 = 0x00A4_0A90;
@@ -44,6 +45,9 @@ static CTRLS: [CtrlDef; 8] = [
 static FORMATS: [(u32, &str); 2] = [(FOURCC_NC12, "Y/UV 4:2:0 (128b cols)"), (FOURCC_NV12, "Y/UV 4:2:0")];
 
 static SESSIONS: sched::ksync::KMutex<Vec<(u32, stateless::Session)>> = sched::ksync::KMutex::new(Vec::new());
+
+/// `hevc.zerocopy=1`: NC12 frames are decoded straight into the CAPTURE buffers (as Linux). Off by default.
+static ZEROCOPY: AtomicBool = AtomicBool::new(false);
 
 struct RpiHevc;
 static DRIVER: RpiHevc = RpiHevc;
@@ -90,7 +94,11 @@ impl M2mDriver for RpiHevc {
             drivers::pci::serial_debug("[hevc] v4l2: request lacks SPS/PPS/SLICE_PARAMS/DECODE_PARAMS\n");
             return false;
         };
-        let fin = stateless::FrameIn { src: j.src, sps, pps, slices, scaling: get(CID_SCALING_MATRIX), dec, cap_idx: j.cap_idx, cap_ts: j.cap_ts };
+        let keep = AtomicBool::new(false);
+        let bufs: Vec<stateless::CapBuf> = if ZEROCOPY.load(Ordering::Relaxed) {
+            j.caps.iter().map(|&(phys, cap)| stateless::CapBuf { phys, cap }).collect()
+        } else { Vec::new() };
+        let fin = stateless::FrameIn { cap_bufs: &bufs, keep: &keep, src: j.src, sps, pps, slices, scaling: get(CID_SCALING_MATRIX), dec, cap_idx: j.cap_idx, cap_ts: j.cap_ts };
         let (w, h, bpl, fourcc) = (j.w, j.h, j.bpl as usize, j.fourcc);
         let out = if fourcc == FOURCC_NC12 { stateless::Out::Col128(&mut *j.dst) }
                   else { stateless::Out::Nv12 { dst: &mut *j.dst, bpl, uv_off: bpl * h as usize } };
@@ -100,16 +108,23 @@ impl M2mDriver for RpiHevc {
             Some(i) => i,
             None => { l.push((j.open, stateless::Session::new())); l.len() - 1 }
         };
-        match stateless::decode(&mut l[i].1, &fin, out) {
+        let r = stateless::decode(&mut l[i].1, &fin, out);
+        j.keep = keep.load(Ordering::Acquire);
+        match r {
             Ok(()) => true,
             Err(e) => { drivers::pci::serial_debug(&alloc::format!("[hevc] v4l2: decode failed: {}\n", e)); false }
         }
     }
+    fn cap_limit(&self) -> usize { if ZEROCOPY.load(Ordering::Relaxed) { 1 << 32 } else { usize::MAX } }
 }
 
 pub(super) fn init(_port: u32) {
     let cmd = crate::boot_cmdline().unwrap_or("");
     if cmd.split_ascii_whitespace().any(|t| t == "hevc.v4l2=0") { return; }
+    if cmd.split_ascii_whitespace().any(|t| t == "hevc.zerocopy=1") {
+        ZEROCOPY.store(true, Ordering::Relaxed);
+        drivers::pci::serial_debug("[hevc] v4l2: zero-copy NC12 capture on\n");
+    }
     m2m::register(DEV_HEVC, &DRIVER);
     // Raspberry Pi OS: /dev/video19 (rpi-hevc-dec) behind a media device.
     register_node("/dev/video19", DEV_HEVC, VIDEO_MAJOR, HEVC_VIDEO_MINOR);
