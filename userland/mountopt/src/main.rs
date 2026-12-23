@@ -243,6 +243,13 @@ fn own_ro(t: &mut T) {
     let r = std::os::unix::net::UnixListener::bind(format!("{a}/sock")).err().map(errno_of);
     t.check("mo_own_ro_bind_socket", r == Some(30), r);
     t.check("mo_own_ro_reads", fs::read(format!("{a}/x")).is_ok_and(|x| x == b"x"), "read through the read-only mount");
+    // Opened again by its descriptor, a file is still on that mount.
+    let r = fs::File::open(format!("{a}/x")).map(|f| {
+        let p = format!("/proc/self/fd/{}", f.as_raw_fd());
+        let again = |w: bool| fs::OpenOptions::new().read(true).write(w).open(&p).err().map(errno_of);
+        (again(true), again(false))
+    }).map_err(errno_of);
+    t.check("mo_own_ro_reopened", r == Ok((Some(30), None)), r);
     t.check("mo_own_ro_bind_writes", e(format!("{b}/x")).is_none(), e(format!("{b}/x")));
     t.check("mo_own_ro_undone", remount_bind(&a, 0) == 0 && has(&a, &["rw"], &["ro"]) && e(format!("{a}/x")).is_none(), info(&a));
     // EBUSY while a file is open for writing on that mount, and nothing changes; a writer on the other mount does not matter.
