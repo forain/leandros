@@ -23,6 +23,11 @@ impl Host for ClockHost {
     fn redirect(&self, _walked: &[u8], _to: &[u8]) {}
 }
 
+/// A fatal signal waits for the calling task.
+#[cfg(feature = "kstore")]
+fn dying() -> bool { sched::signal::fatal_signal_pending() }
+#[cfg(not(feature = "kstore"))]
+fn dying() -> bool { false }
 fn fm(v: &IView) -> xattr::FileMeta { xattr::FileMeta { mode: v.attr.mode as u16, uid: v.attr.uid, gid: v.attr.gid } }
 
 /// An inode the filesystem keeps for the change that runs (see [`Serve::pin`]).
@@ -87,7 +92,7 @@ impl Serve {
     /// (`gate`): +i is EPERM for everything, +a for a non-append write and for resizing changes.
     pub fn kill_priv_g(&self, host: &dyn Host, ino: u64, c: &xattr::Cred, cx: &Cx, gate: ModGate) -> R<()> {
         if self.is_ro() { return Ok(()); }
-        self.retry_same(|| self.kill_priv_once(host, ino, c, cx, gate).map_err(Wr::E)).map_err(|w| match w { Wr::E(e) => e, Wr::Redirect => EIO })
+        self.retry_same(&SetAttr::default(), || self.kill_priv_once(host, ino, c, cx, gate).map_err(Wr::E)).map_err(|w| match w { Wr::E(e) => e, Wr::Redirect => EIO })
     }
     fn kill_priv_once(&self, host: &dyn Host, ino: u64, c: &xattr::Cred, cx: &Cx, gate: ModGate) -> R<()> {
         let v = self.iview(host, ino, None, None)?;
@@ -158,11 +163,17 @@ impl Serve {
     fn checked(&self, sa: SetAttr, v: &IView) -> SetAttr {
         if self.info.features.has(FsFeatures::REMOTE) { sa } else { sa.if_same(&v.attr) }
     }
+    /// Is `n` still what the sender of `msg` checked the rights for ([`put_seen`])?
+    fn as_seen(msg: &Message, n: &Node) -> Result<(), Wr> {
+        if seen(msg).same(n.v.attr.uid, n.v.attr.gid, n.v.attr.mode) { Ok(()) } else { Err(Wr::E(EAGAIN)) }
+    }
     /// Look, check and change again when a [`checked`](Self::checked) change came too late.
-    fn retry_same<T>(&self, f: impl Fn() -> Result<T, Wr>) -> Result<T, Wr> {
-        let mut left = if self.info.features.has(FsFeatures::REMOTE) { 0 } else { 1000 };
+    /// A caller that checked the rights itself (`seen`) is told instead.
+    fn retry_same<T>(&self, seen: &SetAttr, f: impl Fn() -> Result<T, Wr>) -> Result<T, Wr> {
+        let mut left = if seen.mask != 0 || self.info.features.has(FsFeatures::REMOTE) { 0 } else { 1000 };
         loop {
             match f() {
+                Err(Wr::E(EAGAIN)) if dying() => return Err(Wr::E(Errno(4))), // EINTR: nobody sees it
                 Err(Wr::E(EAGAIN)) if left > 0 => left -= 1,
                 r => return r,
             }
@@ -433,16 +444,18 @@ impl Serve {
                 self.files_renamed(of, nf, ex);
                 Ok(0)
             })(),
-            VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD => self.retry_same(|| {
+            VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD => self.retry_same(&seen(msg), || {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FCHMOD, msg.tag == VFS_CHMOD)?;
+                if msg.tag != VFS_FCHMOD { Self::as_seen(msg, &n)?; }
                 if msg.tag == VFS_LCHMOD && n.v.attr.kind() == S_IFLNK { return Err(Wr::E(EOPNOTSUPP)); }
                 self.owner_or_root(c, &n)?;
                 // S_ISGID needs membership of the file's group (or CAP_FSETID).
                 let mode = xattr::chmod_filter_mode_c(c, &fm(&n.v), a(1) as u32 & 0o7777);
                 self.setattr_node_arg(host, msg, msg.tag != VFS_FCHMOD, &n, &self.checked(SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &n.v), cx)
             }),
-            VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN => self.retry_same(|| {
+            VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN => self.retry_same(&seen(msg), || {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FCHOWN, msg.tag == VFS_CHOWN)?;
+                if msg.tag != VFS_FCHOWN { Self::as_seen(msg, &n)?; }
                 let (u, g) = (a(1) as u32, a(2) as u32);
                 let mut m = 0;
                 if u != u32::MAX { m |= sa::UID; }
@@ -470,8 +483,9 @@ impl Serve {
                 }
                 self.setattr_node_arg(host, msg, msg.tag != VFS_FCHOWN, &n, &self.checked(SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, &n.v), cx)
             }),
-            VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS => (|| {
+            VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS => self.retry_same(&seen(msg), || {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FUTIMENS, msg.tag == VFS_UTIMENS)?;
+                if msg.tag != VFS_FUTIMENS { Self::as_seen(msg, &n)?; }
                 let explicit = a(5) & UTIMENS_EXPLICIT != 0;
                 let (as_, an, ms, mn) = (a(1) as i64, a(2) as i64, a(3) as i64, a(4) as i64);
                 if explicit {
@@ -487,13 +501,15 @@ impl Serve {
                 if s.mask == 0 { return Ok(0); }
                 if set_explicit { self.owner_or_root(c, &n)?; }
                 else if !self.noperm && c.euid != n.v.attr.uid && !c.cap_inode(xattr::CAP_FOWNER, n.v.attr.uid, n.v.attr.gid) && !Self::may(c, &n.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); }
-                self.setattr_node_arg(host, msg, msg.tag != VFS_FUTIMENS, &n, &s, cx)
-            })(),
-            VFS_SETXATTR | VFS_LSETXATTR | VFS_FSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_FREMOVEXATTR => (|| {
+                self.setattr_node_arg(host, msg, msg.tag != VFS_FUTIMENS, &n, &self.checked(s, &n.v), cx)
+            }),
+            VFS_SETXATTR | VFS_LSETXATTR | VFS_FSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_FREMOVEXATTR => self.retry_same(&seen(msg), || {
                 let set = matches!(msg.tag, VFS_SETXATTR | VFS_LSETXATTR | VFS_FSETXATTR);
                 let fform = matches!(msg.tag, VFS_FSETXATTR | VFS_FREMOVEXATTR);
                 let follow = matches!(msg.tag, VFS_SETXATTR | VFS_REMOVEXATTR);
                 let n = self.target(host, msg, c, cx, !fform, follow)?;
+                if !fform { Self::as_seen(msg, &n)?; }
+                let now = self.checked(SetAttr::default(), &n.v);
                 let want = host.cstr(a(1));
                 if want.len() > xattr::XATTR_NAME_MAX { return Err(Wr::E(ERANGE)); }
                 let (idx, suf) = xattr::split_name(want).ok_or(Wr::E(EOPNOTSUPP))?;
@@ -514,7 +530,7 @@ impl Serve {
                     if acl {
                         if val.is_empty() { // an empty ACL value removes it
                             let pin = self.pin(&n)?;
-                            let r = self.fs.xattr_remove(Ino(n.ino), ns, name);
+                            let r = self.fs.xattr_change(Ino(n.ino), ns, name, None, 0, &now);
                             drop(pin);
                             self.drop_inode(n.ino);
                             return match r { Err(e) if e == ENODATA || e == EOPNOTSUPP => Ok(0), r => r.map(|_| 0).map_err(Wr::from) };
@@ -525,16 +541,16 @@ impl Serve {
                         val = kb[..k].to_vec();
                     }
                     let _pin = self.pin(&n)?;
-                    let r = self.fs.xattr_set(Ino(n.ino), ns, name, &val, a(4) as u32);
+                    let r = self.fs.xattr_change(Ino(n.ino), ns, name, Some(&val), a(4) as u32, &now);
                     if r.is_ok() && idx == xattr::IDX_ACL_ACCESS { self.acl_drop_sgid(&n, c, cx) } else { r }
                 } else {
                     let _pin = self.pin(&n)?;
-                    self.fs.xattr_remove(Ino(n.ino), ns, name)
+                    self.fs.xattr_change(Ino(n.ino), ns, name, None, 0, &now)
                 };
                 self.drop_inode(n.ino);
                 r?;
                 Ok(0)
-            })(),
+            }),
             _ => return None,
         };
         let by_path = matches!(msg.tag, VFS_MKDIR | VFS_MKNOD | VFS_SYMLINK | VFS_LINK | VFS_UNLINK | VFS_RMDIR | VFS_RENAME | VFS_CHMOD | VFS_LCHMOD

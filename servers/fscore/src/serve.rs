@@ -501,6 +501,20 @@ fn dirname(p: &str) -> &[u8] {
 }
 
 fn arg(m: &Message, n: usize) -> u64 { u64::from_le_bytes(m.data[n * 8..n * 8 + 8].try_into().unwrap()) }
+/// The argument words with which a caller inside the kernel (an overlay over a path) says for what owner, group and mode it
+/// checked the rights: a change by path (chmod, chown, utimens, xattr) is made only while they are the same, else EAGAIN.
+const SEEN: usize = 6;
+pub fn put_seen(m: &mut Message, s: &SetAttr) {
+    if s.mask & sa::IF_SAME == 0 { return; }
+    m.data[SEEN * 8..SEEN * 8 + 8].copy_from_slice(&s.size.to_le_bytes());
+    m.data[SEEN * 8 + 8..SEEN * 8 + 16].copy_from_slice(&s.ctime_ns.to_le_bytes());
+}
+/// What [`put_seen`] left in `m`. The mode holds the file type, so it is 0 only when nothing is to be compared.
+pub fn seen(m: &Message) -> SetAttr {
+    let mode = arg(m, SEEN + 1);
+    if mode == 0 { return SetAttr::default(); }
+    SetAttr { mask: sa::IF_SAME, size: arg(m, SEEN), ctime_ns: mode as i64, ..SetAttr::default() }
+}
 #[inline(always)]
 fn reply(v: i64) -> Message {
     let mut m = Message::empty();

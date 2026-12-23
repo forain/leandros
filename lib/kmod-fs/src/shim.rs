@@ -127,6 +127,10 @@ extern "C" fn t_rename(sb: usize, od: u64, on: *const u8, onl: usize, nd: u64, n
 extern "C" fn t_xattr_set(sb: usize, ino: u64, ns: u32, name: *const u8, nlen: usize, v: *const u8, vlen: usize, flags: u32) -> i32 {
     rv(fs(sb).xattr_set(Ino(ino), ns_of(ns), bytes(name, nlen), bytes(v, vlen), flags), |_| ())
 }
+extern "C" fn t_xattr_change(sb: usize, ino: u64, ns: u32, name: *const u8, nlen: usize, v: *const u8, vlen: usize, flags: u32, seen: *const SetAttr) -> i32 {
+    let v = if flags & KXA_REMOVE != 0 { None } else { Some(bytes(v, vlen)) };
+    rv(fs(sb).xattr_change(Ino(ino), ns_of(ns), bytes(name, nlen), v, flags & !KXA_REMOVE, unsafe { &*seen }), |_| ())
+}
 extern "C" fn t_xattr_remove(sb: usize, ino: u64, ns: u32, name: *const u8, nlen: usize) -> i32 {
     rv(fs(sb).xattr_remove(Ino(ino), ns_of(ns), bytes(name, nlen)), |_| ())
 }
@@ -299,6 +303,7 @@ pub static OPS: KFsOps = KFsOps {
     rename_x: Some(t_rename_x), fallocate_fh: Some(t_fallocate_fh), invalidate: Some(t_invalidate), getattr_acl: Some(t_getattr_acl),
     gate: Some(t_gate), drop_block_caches_counted: Some(t_drop_block_caches_counted), writeback: Some(t_writeback),
     flush_pages: Some(t_flush_pages), finish: Some(t_finish), page_mkwrite: Some(t_page_mkwrite), umount_begin: Some(t_umount_begin),
+    xattr_change: Some(t_xattr_change),
     ..KFsOps::EMPTY
 };
 

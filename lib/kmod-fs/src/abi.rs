@@ -311,7 +311,13 @@ kfs_ops! {
     page_mkwrite: fn(usize, u64, u64) -> i32;
     /// (sb): `SuperOps::umount_begin`, umount(2) with MNT_FORCE. Empty: nothing can hang.
     umount_begin: fn(usize);
+    /// (sb, ino, ns, name, nlen, value, vlen, flags, seen) -> 0 or -errno: `InodeOps::xattr_change`, an `xattr_set` or (`KXA_REMOVE`
+    /// in the flags, no value) an `xattr_remove` made only while the inode is as in `seen`. Empty: the kernel compares just before.
+    xattr_change: fn(usize, u64, u32, *const u8, usize, *const u8, usize, u32, *const SetAttr) -> i32;
 }
+
+/// `xattr_change` flag beside XATTR_CREATE and XATTR_REPLACE: remove the attribute.
+pub const KXA_REMOVE: u32 = 1 << 31;
 
 /// `gate` access kinds.
 pub const KACC_OPEN: u32 = 0;

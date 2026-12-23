@@ -99,6 +99,9 @@ fn arg(msg: &Message, n: usize) -> u64 {
     u64::from_le_bytes(msg.data[off..off + 8].try_into().unwrap_or([0u8; 8]))
 }
 
+use fscore::serve::{put_seen, seen};
+use fscore::SetAttr;
+
 #[inline(always)]
 fn make_reply(v: i64) -> Message {
     let mut m = Message::empty();
@@ -7325,13 +7328,13 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
                                               arg(msg,1) as usize, arg(msg,2) as usize, h),
         VFS_RMDIR            => handle_rmdir(caller_pid, arg(msg,0) as usize),
         VFS_FLOCK            => handle_flock(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
-        VFS_CHMOD            => handle_chmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, true),
-        VFS_LCHMOD           => handle_chmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, false),
+        VFS_CHMOD            => handle_chmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, true, &seen(msg)),
+        VFS_LCHMOD           => handle_chmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, false, &seen(msg)),
         VFS_FCHMOD           => handle_fchmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, h),
         VFS_CHOWN            => handle_chown(caller_pid, arg(msg,0) as usize,
-                                              arg(msg,1) as u32, arg(msg,2) as u32, true),
+                                              arg(msg,1) as u32, arg(msg,2) as u32, true, &seen(msg)),
         VFS_LCHOWN           => handle_chown(caller_pid, arg(msg,0) as usize,
-                                              arg(msg,1) as u32, arg(msg,2) as u32, false),
+                                              arg(msg,1) as u32, arg(msg,2) as u32, false, &seen(msg)),
         VFS_UTIMENS          => handle_utimens(caller_pid, msg, true),
         VFS_LUTIMENS         => handle_utimens(caller_pid, msg, false),
         VFS_FUTIMENS         => handle_futimens(caller_pid, msg, h),
@@ -7347,7 +7350,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_SETXATTR | VFS_LSETXATTR
                              => handle_setxattr(caller_pid, msg.tag, arg(msg,0) as usize,
                                                 arg(msg,1) as usize, arg(msg,2) as usize,
-                                                arg(msg,3) as usize, arg(msg,4) as u32),
+                                                arg(msg,3) as usize, arg(msg,4) as u32, &seen(msg)),
         VFS_FSETXATTR        => handle_fsetxattr(caller_pid, arg(msg,0) as usize,
                                                  arg(msg,1) as usize, arg(msg,2) as usize,
                                                  arg(msg,3) as usize, arg(msg,4) as u32, h),
@@ -7365,7 +7368,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
                                                   arg(msg,1) as usize, arg(msg,2) as usize),
         VFS_REMOVEXATTR | VFS_LREMOVEXATTR
                              => handle_removexattr(caller_pid, msg.tag, arg(msg,0) as usize,
-                                                   arg(msg,1) as usize),
+                                                   arg(msg,1) as usize, &seen(msg)),
         VFS_FREMOVEXATTR     => handle_fremovexattr(caller_pid, arg(msg,0) as usize,
                                                     arg(msg,1) as usize, h),
         VFS_ACCESS           => handle_access(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) != 0),
@@ -18958,7 +18961,7 @@ fn handle_rmdir(pid: u32, path_ptr: usize) -> Message {
 /// no special handling — `path_args` has already resolved (or deliberately not
 /// resolved) the path by the time we get here — but the mounted branch must
 /// forward the distinction, since the server does its own lookup.
-fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool) -> Message {
+fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool, seen: &SetAttr) -> Message {
     let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
     let raw = &pbuf[..plen];
     // tmpfs first: after pivot_root the F2FS mount's prefix is "/", so a
@@ -18978,6 +18981,7 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool) -> Message {
             Some(idx) => {
                 let owner = tmp_owner(&tmp, idx);
                 let om = tmp_meta(&tmp[owner]);
+                if !as_seen(seen, &om) { return err_reply(-11); }
                 if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
                 let mode = xattr::chmod_filter_mode_c(&cred, &om, mode);
                 tmp[owner].mode = mode & 0o7777;
@@ -18998,6 +19002,7 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool) -> Message {
         proxy.tag = if follow { VFS_CHMOD } else { VFS_LCHMOD };
         proxy.data[0..8].copy_from_slice(&(path_ptr as u64).to_le_bytes());
         proxy.data[8..16].copy_from_slice(&(mode as u64).to_le_bytes());
+        put_seen(&mut proxy, seen);
         return call_port(port, proxy);
     }
     err_reply(-30) // EROFS
@@ -19083,7 +19088,7 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
         // A named-FIFO descriptor changes the FIFO inode's mode, not the anonymous ring's.
         VnodeKind::Pipe { ring, .. } => {
             match fifo_ring_path(ring) {
-                Some(p) => handle_chmod(pid, p.as_ptr() as usize, mode, true),
+                Some(p) => handle_chmod(pid, p.as_ptr() as usize, mode, true, &SetAttr::default()),
                 None => err_reply(-1),
             }
         }
@@ -19094,7 +19099,7 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
 /// `u32::MAX` for `uid`/`gid` means "leave unchanged" (mirrors chown(2)'s `-1`).
 /// See `handle_chmod` for what `follow` does — `lchown(2)` is the common
 /// caller of the false case.
-fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool) -> Message {
+fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool, seen: &SetAttr) -> Message {
     let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
     let raw = &pbuf[..plen];
     if cgroupfs::is_path(strip_trailing_slash(raw)) {
@@ -19110,7 +19115,7 @@ fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool) -> 
         }
         let mut tmp = TMP_FILES.lock();
         return match tmp_find(&tmp, path) {
-            Some(idx) => { let o = tmp_owner(&tmp, idx); apply_chown(&mut tmp, o, &cred, uid, gid) }
+            Some(idx) => { let o = tmp_owner(&tmp, idx); if !as_seen(seen, &tmp_meta(&tmp[o])) { return err_reply(-11); } apply_chown(&mut tmp, o, &cred, uid, gid) }
             None => err_reply(-2), // ENOENT
         };
     }
@@ -19122,6 +19127,7 @@ fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool) -> 
         proxy.data[0..8].copy_from_slice(&(path_ptr as u64).to_le_bytes());
         proxy.data[8..16].copy_from_slice(&(uid as u64).to_le_bytes());
         proxy.data[16..24].copy_from_slice(&(gid as u64).to_le_bytes());
+        put_seen(&mut proxy, seen);
         return call_port(port, proxy);
     }
     err_reply(-30) // EROFS
@@ -19215,6 +19221,7 @@ fn handle_utimens(pid: u32, msg: &Message, follow: bool) -> Message {
         let idx = match tmp_find(&tmp, path) { Some(i) => i, None => return err_reply(-2) };
         let owner = tmp_owner(&tmp, idx);
         let meta = tmp_meta(&tmp[owner]);
+        if !as_seen(&seen(msg), &meta) { return err_reply(-11); }
         let acl = xattr::find(&tmp.xattr(owner)[..], xattr::IDX_ACL_ACCESS, b"");
         let err = utimens_permission(&meta, acl, &cred, explicit);
         if err != 0 { return err_reply(err); }
@@ -19283,6 +19290,8 @@ fn tmp_ifmt(e: &TmpFileEntry) -> u16 {
 
 /// Build the `xattr::FileMeta` the permission gates and ACL evaluator expect:
 /// `mode` carries the S_IFMT type bits together with the stored permission bits.
+/// Is `m` what the sender of a change by path checked the rights for (`fscore::serve::put_seen`)?
+fn as_seen(seen: &SetAttr, m: &xattr::FileMeta) -> bool { seen.same(m.uid, m.gid, m.mode as u32) }
 fn tmp_meta(e: &TmpFileEntry) -> xattr::FileMeta {
     xattr::FileMeta {
         mode: tmp_ifmt(e) | (e.mode as u16 & 0o7777),
@@ -19505,6 +19514,9 @@ fn tmp_acl_chmod_sync(tmp: &mut TmpPool, owner: usize, new_mode: u32) {
 /// Build a proxy message forwarding an xattr op to a mount server verbatim.
 /// Unused trailing args are zero — harmless for the shorter ops.
 fn xattr_proxy(port: u32, tag: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Message {
+    xattr_proxy_seen(port, tag, a0, a1, a2, a3, a4, &SetAttr::default())
+}
+fn xattr_proxy_seen(port: u32, tag: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, seen: &SetAttr) -> Message {
     let mut proxy = Message::empty();
     proxy.tag = tag;
     proxy.data[0..8].copy_from_slice(&a0.to_le_bytes());
@@ -19512,6 +19524,7 @@ fn xattr_proxy(port: u32, tag: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64)
     proxy.data[16..24].copy_from_slice(&a2.to_le_bytes());
     proxy.data[24..32].copy_from_slice(&a3.to_le_bytes());
     proxy.data[32..40].copy_from_slice(&a4.to_le_bytes());
+    put_seen(&mut proxy, seen);
     call_port(port, proxy)
 }
 
@@ -19642,7 +19655,7 @@ fn tmp_removexattr_local(tmp: &mut TmpPool, owner: usize, cred: &xattr::Cred, na
 // ── path forms (arg0 is a path; l-forms already resolved by path_args) ────────
 
 fn handle_setxattr(pid: u32, tag: u64, path_ptr: usize, name_ptr: usize,
-                   val_ptr: usize, size: usize, flags: u32) -> Message {
+                   val_ptr: usize, size: usize, flags: u32, seen: &SetAttr) -> Message {
     let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
     let raw = &pbuf[..plen];
     if let Some(path) = tmpfs_path(raw) {
@@ -19650,11 +19663,12 @@ fn handle_setxattr(pid: u32, tag: u64, path_ptr: usize, name_ptr: usize,
         let mut tmp = TMP_FILES.lock();
         let idx = match tmp_find(&tmp, path) { Some(i) => i, None => return err_reply(-2) };
         let owner = tmp_owner(&tmp, idx);
+        if !as_seen(seen, &tmp_meta(&tmp[owner])) { return err_reply(-11); }
         return tmp_setxattr_local(&mut tmp, owner, &cred, name_ptr, val_ptr, size, flags);
     }
     if let Some(port) = find_mount_port(raw) {
-        return xattr_proxy(port, tag, path_ptr as u64, name_ptr as u64,
-                           val_ptr as u64, size as u64, flags as u64);
+        return xattr_proxy_seen(port, tag, path_ptr as u64, name_ptr as u64,
+                           val_ptr as u64, size as u64, flags as u64, seen);
     }
     err_reply(-95) // EOPNOTSUPP
 }
@@ -19695,7 +19709,7 @@ fn handle_listxattr(pid: u32, tag: u64, path_ptr: usize, list_ptr: usize, size: 
     err_reply(-95)
 }
 
-fn handle_removexattr(pid: u32, tag: u64, path_ptr: usize, name_ptr: usize) -> Message {
+fn handle_removexattr(pid: u32, tag: u64, path_ptr: usize, name_ptr: usize, seen: &SetAttr) -> Message {
     let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
     let raw = &pbuf[..plen];
     if let Some(path) = tmpfs_path(raw) {
@@ -19703,10 +19717,11 @@ fn handle_removexattr(pid: u32, tag: u64, path_ptr: usize, name_ptr: usize) -> M
         let mut tmp = TMP_FILES.lock();
         let idx = match tmp_find(&tmp, path) { Some(i) => i, None => return err_reply(-2) };
         let owner = tmp_owner(&tmp, idx);
+        if !as_seen(seen, &tmp_meta(&tmp[owner])) { return err_reply(-11); }
         return tmp_removexattr_local(&mut tmp, owner, &cred, name_ptr);
     }
     if let Some(port) = find_mount_port(raw) {
-        return xattr_proxy(port, tag, path_ptr as u64, name_ptr as u64, 0, 0, 0);
+        return xattr_proxy_seen(port, tag, path_ptr as u64, name_ptr as u64, 0, 0, 0, seen);
     }
     err_reply(-95)
 }

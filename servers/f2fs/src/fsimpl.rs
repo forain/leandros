@@ -646,11 +646,26 @@ impl fscore::InodeOps for F2fsFs {
         Ok(v.len())
     }
     fn xattr_set(&self, ino: Ino, ns: XattrNs, name: &[u8], val: &[u8], flags: u32) -> R<()> {
+        self.xattr_change(ino, ns, name, Some(val), flags, &SetAttr::default())
+    }
+    fn xattr_change(&self, ino: Ino, ns: XattrNs, name: &[u8], val: Option<&[u8]>, flags: u32, seen: &SetAttr) -> R<()> {
         let i = i32_of(ino)?;
         let (idx, suf) = xname(ns, name)?;
         self.wr(sched::current_pid(), |ms| {
+            if seen.mask & sa::IF_SAME != 0 {
+                let a = attr_of(ms, i)?;
+                if !seen.same(a.uid, a.gid, a.mode) { return Err(fscore::EAGAIN); }
+            }
             check_not_frozen(ms, i).map_err(eneg)?;
             let (_meta, xnid) = load_meta_xnid(ms, i);
+            let Some(val) = val else {
+                if xnid == 0 { return Err(X_ENODATA); }
+                let mut blk = read_xattr_arena(ms, i, xnid);
+                xattr::remove(&mut blk[..XBUF_LEN], idx, suf).map_err(Errno)?;
+                persist_xattr_block(ms, i, xnid, &blk);
+                maybe_flush(ms);
+                return Ok(());
+            };
             let mut blk = if xnid != 0 { read_xattr_arena(ms, i, xnid) } else { [0u8; XBUF_LEN] };
             if idx == xattr::IDX_ACL_ACCESS || idx == xattr::IDX_ACL_DEFAULT {
                 let summary = xattr::acl_validate(val).map_err(|_| X_EINVAL)?;
@@ -695,18 +710,7 @@ impl fscore::InodeOps for F2fsFs {
         Ok(())
     }
     fn xattr_remove(&self, ino: Ino, ns: XattrNs, name: &[u8]) -> R<()> {
-        let i = i32_of(ino)?;
-        let (idx, suf) = xname(ns, name)?;
-        self.wr(sched::current_pid(), |ms| {
-            check_not_frozen(ms, i).map_err(eneg)?;
-            let (_meta, xnid) = load_meta_xnid(ms, i);
-            if xnid == 0 { return Err(X_ENODATA); }
-            let mut blk = read_xattr_arena(ms, i, xnid);
-            xattr::remove(&mut blk[..XBUF_LEN], idx, suf).map_err(Errno)?;
-            persist_xattr_block(ms, i, xnid, &blk);
-            maybe_flush(ms);
-            Ok(())
-        })
+        self.xattr_change(ino, ns, name, None, 0, &SetAttr::default())
     }
 }
 
