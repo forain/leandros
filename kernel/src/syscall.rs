@@ -10420,9 +10420,9 @@ fn open_fast(dirfd: usize, path_ptr: usize, flags: usize) -> Option<isize> {
     let abs = raw[0] == b'/';
     if !abs && dirfd as u32 as i32 as isize as usize != AT_FDCWD { return None; }
     if path_needs_walk(&raw[..rn]).0 { return None; }
-    // A nosymfollow mount: a link anywhere may lead to it, so the general path looks at every one. One mount's own read-only
-    // state matters to opens for writing only.
-    if vfs::own_flags() & if flags & 3 != 0 { 7 } else { 6 } != 0 { return None; }
+    // One mount's own read-only state, which matters to opens for writing only. (With a nosymfollow mount somewhere the walk below
+    // ends at the first link: that one may lead there.)
+    if flags & 3 != 0 && vfs::own_flags() & 1 != 0 { return None; }
     let mut out = [0u8; 256];
     let on = sched::with_fs_borrowed(|root, cwd, mns| {
         if mns != 0 || root.map_or(false, |r| r.len() > 1) { return None; }
@@ -13227,7 +13227,6 @@ fn stat_fast(dirfd: usize, path_ptr: usize, statbuf: usize, follow: bool, stash:
     if !abs && dirfd as u32 as i32 as isize as usize != AT_FDCWD { return None; }
     // A trailing slash or a `..` after a name needs the component walk (resolve_at_ns_ex).
     if path_needs_walk(&raw[..rn]).0 { return None; }
-    if vfs::own_flags() & 6 != 0 { return None; } // a nosymfollow mount: the general path looks at every link
     let mut out = [0u8; 256];
     let on = sched::with_fs_borrowed(|root, cwd, mns| {
         if mns != 0 || root.map_or(false, |r| r.len() > 1) { return None; }

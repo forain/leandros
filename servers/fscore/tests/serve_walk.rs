@@ -449,3 +449,50 @@ fn link_over_a_mount_point_redirects() {
     assert_eq!(h.base.redirects.lock().unwrap()[..], [(b"/mnt/d/over/f".to_vec(), b"/mnt/d/m/f".to_vec())]);
     assert_eq!(h.asked.lock().unwrap()[..], [("/mnt/d".into(), "plain/f".into()), ("/mnt/d".into(), "m/f".into())]);
 }
+
+/// With a nosymfollow mount somewhere the typed calls answer paths without a link and leave every link to the general path.
+#[test]
+fn typed_calls_leave_links_to_the_vfs_while_some_mount_refuses_them() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    struct H { base: FakeHost, on: AtomicBool }
+    impl Host for H {
+        fn cred(&self, p: u32) -> xattr::Cred { self.base.cred(p) }
+        fn cstr<'a>(&self, p: u64) -> &'a [u8] { self.base.cstr(p) }
+        fn put(&self, d: u64, s: &[u8]) -> bool { self.base.put(d, s) }
+        fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+        fn write_statfs(&self, p: u64, s: &StatFs) { self.base.write_statfs(p, s) }
+        fn now_ns(&self) -> u64 { 0 }
+        fn strict_links(&self) -> bool { false }
+        fn redirect(&self, w: &[u8], to: &[u8]) { self.base.redirect(w, to) }
+        fn links_checked(&self) -> bool { self.on.load(Relaxed) }
+    }
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let mk = |d: Ino, n: &[u8], k: NewNode| fs.create(d, n, k, 0o755, &cx).unwrap().ino;
+    let d = mk(fs.root(), b"d", NewNode::Dir);
+    let x = mk(d, b"x", NewNode::Dir);
+    mk(x, b"f", NewNode::Reg);
+    mk(d, b"l", NewNode::Symlink(b"x"));
+    mk(x, b"lf", NewNode::Symlink(b"f"));
+    for canon in [false, true] {
+        let sv = Serve::new(fs.clone(), "/mnt");
+        if canon { sv.canon.store(true, Relaxed); sv.walk_memo_ns.store(1 << 40, Relaxed); sv.set_direct_open(true); }
+        let h = H { base: FakeHost::new(""), on: AtomicBool::new(false) };
+        let full = |n: &str| format!("/mnt/d/{n}").into_bytes();
+        // The general path's walks: a canonical-path mount remembers them, and opens only those directly.
+        // (A walk that fills a cache is not remembered yet, and forgets the others: hence the rounds.)
+        let warm = || if canon { for _ in 0..3 { for n in ["x/f", "l/f", "x/lf"] {
+            let p = full(n);
+            sv.walk_inner(&h, &p[4..], &p, true, &xattr::Cred::ROOT, &Cx { pid: 1, ..Cx::root() }, None, Some(&mut Vec::new())).ok().unwrap();
+        } } };
+        let open = |n: &str, fl: u64| sv.open_direct(&h, &full(n), fl, 1).map(|v| { assert!(v >= 0, "{n}: {v}"); sv.close_direct(v as u64) });
+        let stat = |n: &str, follow: bool| sv.stat_direct(&h, &full(n), follow, 1, 0);
+        for on in [false, true, false] {
+            h.on.store(on, Relaxed);
+            warm();
+            let link = if on { None } else { Some(0) };
+            assert_eq!((open("x/f", 0), open("l/f", 0), open("x/lf", 0)), (Some(0), link, link), "canon {canon} on {on}");
+            assert_eq!((stat("x/f", true), stat("l/f", true), stat("x/lf", true), stat("x/lf", false)), (Some(0), link, link, Some(0)), "canon {canon} on {on}");
+        }
+    }
+}

@@ -74,6 +74,9 @@ pub trait Host: Sync {
     fn link_leads(&self, _full: &[u8], _dir: &[u8], _rest: &[u8]) -> Option<Vec<u8>> { None }
     /// Can `link_leads` have an answer for the calling task at all?
     fn links_may_cross(&self) -> bool { false }
+    /// Does some mount refuse to follow links (nosymfollow)? Then a call that did not come through the VFS's own look at the path
+    /// (`open_direct`, `stat_direct`) must not follow one, wherever it is: it may lead to that mount.
+    fn links_checked(&self) -> bool { false }
     /// Is something mounted on the name `path` (a host path without links)? Then it cannot be removed or renamed.
     fn mounted_on(&self, _path: &[u8]) -> bool { false }
     /// The caller's chroot root as a host path (empty or "/" = not chrooted).
@@ -1010,7 +1013,7 @@ impl Serve {
             // anything else (a path, `..`, a gated link, strict links) takes the general walk.
             if node.v.attr.kind() == S_IFLNK {
                 clean = false;
-                if (next.is_some() || follow) && !self.canon.load(Relaxed) && host.links_may_cross() { return None; }
+                if (next.is_some() || follow) && (!self.canon.load(Relaxed) && host.links_may_cross() || host.links_checked()) { return None; }
             }
             let mut hops = 0;
             let mut resolved: Option<Vec<u8>> = None;
@@ -1777,6 +1780,8 @@ impl Serve {
         let lc = LazyCred::new(host, pid);
         let mut canon_path: Vec<u8> = Vec::new();
         let node = self.memo_get(host, rl, follow, lc.cred(), pid, &mut canon_path)?;
+        // Another name than the caller's: the remembered walk followed a link.
+        if host.links_checked() && canon_path.strip_prefix(b"/").unwrap_or(&canon_path) != rl.strip_prefix(b"/").unwrap_or(rl) { return None; }
         let v = self.open_finish_v(host, node, full, flags, &lc, true, &canon_path);
         if v == ESTALE.neg() { return None; }
         Some(v)
