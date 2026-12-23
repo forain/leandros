@@ -3431,6 +3431,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     let pid = current_pid();
 
     const PROT_WRITE: usize = 0x2;
+    const O_WRONLY: u32 = 1;
     const O_ACCMODE: u32 = 3;
     const O_RDWR: u32 = 2;
     const O_PATH: u32 = 0o10000000;
@@ -22471,7 +22472,7 @@ fn sys_pidfd_getfd(pidfd: usize, targetfd: usize, flags: usize) -> isize {
             let me = current_pid();
             let d = epoll_dup_into(h, || ep_key(pid), ep_cur, true);
             if !same() {
-                if d >= 0 { close_handle(me, d as usize); }
+                if d >= 0 { close_handle(me, d as usize, false); }
                 continue;
             }
             if d < 0 { return d; }
