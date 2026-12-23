@@ -13871,9 +13871,11 @@ fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> isize {
         r = vfs::pipe_new(current_pid(), open_flags_from_user(flags) as u32, |f| {
             fds = f;
             let b = (f[0] as u64 | (f[1] as u64) << 32).to_ne_bytes();
-            // All or nothing, also across a page boundary: the second page first.
+            // All or nothing, also across a page boundary: nothing is stored unless both pages may be written, and the
+            // second page, which may be missing, comes first.
             let head = (4096 - pipefd_ptr % 4096).min(8);
-            with_current_address_space_mut(|as_| (head == 8 || as_.write_user_buf(pipefd_ptr + head, &b[head..]))
+            with_current_address_space_mut(|as_| as_.range_writable(pipefd_ptr, 8)
+                && (head == 8 || as_.write_user_buf(pipefd_ptr + head, &b[head..]))
                 && as_.write_user_buf(pipefd_ptr, &b[..head])).unwrap_or(false)
         }) as isize;
         if r != -14 || with_current_address_space_mut(|as_| as_.range_writable(pipefd_ptr, 8)) != Some(true) { break; }
