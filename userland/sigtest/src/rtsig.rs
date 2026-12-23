@@ -327,15 +327,17 @@ pub unsafe fn test_sigpending_limit() -> bool {
     report(b"sigpending_limit\0", ok)
 }
 
-/// Queue `SIG_Q` to this process up to its limit, in a user namespace of its own; then hold it until the pipe closes.
-unsafe fn sigpending_filler(ready: c_int, hold: c_int) -> ! {
+/// Queue `SIG_Q` to this process up to its limit, as user `uid` or (0) in a user namespace of its own; then hold it until the pipe
+/// closes. Writes the number queued.
+unsafe fn sigpending_filler(uid: i64, ready: c_int, hold: c_int) -> ! {
     let mut old: sigset_t = 0;
     sigprocmask(SIG_BLOCK, &sb(SIG_Q), &mut old);
-    if syscall(rnr::UNSHARE, 0x1000_0000i64) != 0 { _exit(1); } // CLONE_NEWUSER
+    let r = if uid != 0 { syscall(rnr::SETUID, uid) } else { syscall(rnr::UNSHARE, 0x1000_0000i64) }; // CLONE_NEWUSER
+    if r != 0 { write(ready, &u64::MAX as *const u64 as *const u8, 8); _exit(1); }
     let mut n = 0u64;
     while n < 100_000 && sigqueue_proc(SIG_Q, n) == 0 { n += 1; }
-    let mut c = [(n < 100_000) as u8];
-    write(ready, c.as_ptr(), 1);
+    write(ready, &n as *const u64 as *const u8, 8);
+    let mut c = [0u8];
     read(hold, c.as_mut_ptr(), 1);
     _exit(0);
 }
@@ -345,11 +347,11 @@ pub unsafe fn test_sigpending_namespaces() -> bool {
     let (mut up, mut down) = ([0 as c_int; 2], [0 as c_int; 2]);
     if pipe(up.as_mut_ptr()) != 0 || pipe(down.as_mut_ptr()) != 0 { return report(b"sigpending_namespaces\0", false); }
     let pid = fork();
-    if pid == 0 { close(up[0]); close(down[1]); sigpending_filler(up[1], down[0]); }
+    if pid == 0 { close(up[0]); close(down[1]); sigpending_filler(0, up[1], down[0]); }
     close(up[1]);
     close(down[0]);
-    let mut c = [0u8];
-    let full = read(up[0], c.as_mut_ptr(), 1) == 1 && c[0] == 1;
+    let mut n = 0u64;
+    let full = read(up[0], &mut n as *mut u64 as *mut u8, 8) == 8 && n < 100_000;
     let mut old: sigset_t = 0;
     sigprocmask(SIG_BLOCK, &sb(SIG_Q), &mut old);
     let queued = sigqueue_proc(SIG_Q, 7) == 0;
@@ -364,4 +366,37 @@ pub unsafe fn test_sigpending_namespaces() -> bool {
     waitpid(pid, &mut st, 0);
     if !full { print_kv_rt(b"  filler_status=\0", st as u32 as u64); }
     report(b"sigpending_namespaces\0", full && queued && got && timer && st == 0)
+}
+
+/// Four users that queue all they can get don't get the last quarter of the pool; root still queues and makes a timer.
+pub unsafe fn test_sigpending_reserve() -> bool {
+    const POOL: u64 = 16384;
+    let (mut up, mut down) = ([0 as c_int; 2], [0 as c_int; 2]);
+    if pipe(up.as_mut_ptr()) != 0 || pipe(down.as_mut_ptr()) != 0 { return report(b"sigpending_reserve\0", false); }
+    let mut pids = [0 as c_int; 4];
+    let (mut sum, mut last, mut ok) = (0u64, 0u64, true);
+    for (i, p) in pids.iter_mut().enumerate() {
+        *p = fork();
+        if *p == 0 { close(up[0]); close(down[1]); sigpending_filler(54321 + i as i64, up[1], down[0]); }
+        ok &= *p > 0 && read(up[0], &mut last as *mut u64 as *mut u8, 8) == 8 && last < 100_000;
+        if !ok { break; }
+        sum += last;
+    }
+    // The last one was stopped by the pool, not by its limit.
+    ok &= sum <= POOL / 4 * 3 && sum > POOL / 2 && last < POOL / 4;
+    let mut old: sigset_t = 0;
+    sigprocmask(SIG_BLOCK, &sb(SIG_Q), &mut old);
+    let queued = sigqueue_proc(SIG_Q, 7) == 0 && take(SIG_Q).0 == SIG_Q;
+    let mut id = 0u64;
+    let timer = syscall(rnr::TIMER_CREATE, CLOCK_MONOTONIC as c_long, 0i64, &mut id as *mut u64 as c_long) == 0;
+    if timer { syscall(rnr::TIMER_DELETE, id as u32 as c_long); }
+    sigprocmask(2, &old, core::ptr::null_mut());
+    for fd in [up[0], up[1], down[0], down[1]] { close(fd); }
+    for p in pids {
+        let mut st: c_int = -1;
+        if p > 0 { waitpid(p, &mut st, 0); }
+        ok &= st == 0;
+    }
+    if !ok { print_kv_rt(b"  others_queued=\0", sum); }
+    report(b"sigpending_reserve\0", ok && queued && timer)
 }

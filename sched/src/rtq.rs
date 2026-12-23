@@ -39,6 +39,7 @@
 //!
 //! What the namespaces of a creator hold is counted apart from what the creator's own processes hold, and the last part of the pool
 //! ([`RESERVE`]) is for root of the initial namespace: the system's daemons get their timers and signals whatever others queue.
+//! All namespaces made by one user share one allowance of [`PER_USER`], as on Linux; that goes for containers started by root, too.
 
 use crate::ns::{self, NsId};
 use crate::task::{Pid, SigInfo};

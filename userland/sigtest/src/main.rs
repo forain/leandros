@@ -272,6 +272,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
                 if !rtsig::test_sigrtmax_is_usable() { failures += 1; }
                 if !rtsig::test_sigpending_limit() { failures += 1; }
                 if !rtsig::test_sigpending_namespaces() { failures += 1; }
+                if !rtsig::test_sigpending_reserve() { failures += 1; }
                 puts(b"--- sigtest rtq done ---\n\0".as_ptr());
                 return failures;
             }
@@ -351,6 +352,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !rtsig::test_sigrtmax_is_usable() { failures += 1; }
     if !rtsig::test_sigpending_limit() { failures += 1; }
     if !rtsig::test_sigpending_namespaces() { failures += 1; }
+    if !rtsig::test_sigpending_reserve() { failures += 1; }
 
     puts(b"--- sigtest done ---\n\0".as_ptr());
     failures
