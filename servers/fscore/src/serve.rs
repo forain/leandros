@@ -391,6 +391,8 @@ pub struct Serve {
     /// entries instead of every per-CPU entry (`cgen`, which still validates the whole-path entries).
     ngen: Box<[AtomicU64]>,
     igen: Box<[AtomicU64]>,
+    /// Per shard of `ngen`: how many names a create, link or mknod brought to the dentry cache. They leave `ngen` alone.
+    made: Box<[AtomicU64]>,
     nocap: NoCap,
     dc: Split<Mutex<Bucket<DEnt>>, 2, { DBUCKETS / 2 }>,
     ic: Split<Mutex<Bucket<IEnt>>, 1, IBUCKETS>,
@@ -594,6 +596,7 @@ impl Serve {
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
+            made: (0..GSH).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice(),
             nocap: NoCap::new(),
             lc: Split::new(|| LcCpu { busy: core::sync::atomic::AtomicBool::new(false), e: core::cell::UnsafeCell::new([None; LC_N]) }),
             dc: Split::new(|| Mutex::new(Bucket::new())), ic: Split::new(|| Mutex::new(Bucket::new())),
@@ -802,6 +805,16 @@ impl Serve {
         let b = self.dc[fnv(parent, name) % DBUCKETS].lock();
         b.v.iter().any(|e| e.parent == parent && &*e.name == name && e.expires == TTL_FOREVER)
     }
+    /// The guard an unlink reads BEFORE its filesystem call, for `dput_gone`.
+    fn gone_tk(&self, parent: u64, name: &[u8]) -> (u64, u64) {
+        (self.seed_tk(parent, name), self.made[fnv(parent, name) % GSH].load(SeqCst))
+    }
+    /// After an unlink or rmdir of `(parent, name)` and its three invalidations: a negative dentry, unless the name was
+    /// invalidated or created again since `tk`. A create whose filesystem call and seed came between the filesystem's unlink
+    /// and our `inval_entry` moved no generation and has lost its dentry: only `made` tells.
+    fn dput_gone(&self, host: &dyn Host, parent: u64, name: &[u8], (tk, made): (u64, u64), expires: u64, epoch: u64) {
+        self.dput_x(parent, name, (0, 0), true, expires, epoch, Some((self.seed_exp(tk, 3, 2), host.now_ns(), true, fillg())), Some(made));
+    }
     /// Insert a dentry, optionally conditional on `inval_seq` still being `seq`, checked UNDER the bucket lock.
     /// Invariant: `inval_entry` bumps `inval_seq` before it takes the bucket lock to drop the dentry, so a
     /// fill whose check passes under the lock is either before the bump (and the invalidation then removes
@@ -810,11 +823,19 @@ impl Serve {
     /// A conditional (fill) insert also never overwrites a live entry for the key: whatever is there was put
     /// by a mutator (create, unlink, invalidation + seed) or a newer fill, and is at least as fresh as ours.
     fn dput_if(&self, parent: u64, name: &[u8], (ino, gen): (u64, u32), neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>) {
+        self.dput_x(parent, name, (ino, gen), neg, expires, epoch, seq, None)
+    }
+    /// `made`: nothing is inserted when that count of the name's shard has moved, checked under the bucket lock too.
+    fn dput_x(&self, parent: u64, name: &[u8], (ino, gen): (u64, u32), neg: bool, expires: u64, epoch: u64, seq: Option<(u64, u64, bool, bool)>, made: Option<u64>) {
         self.cgen.fetch_add(1, SeqCst);
         let e = DEnt { parent, name: name.into(), ino, gen, neg, expires, epoch };
         {
             let mut b = self.dc[fnv(parent, name) % DBUCKETS].lock();
+            let count = &self.made[fnv(parent, name) % GSH];
+            if made.is_some_and(|m| count.load(SeqCst) != m) { return; }
             if let Some((q, now, keep, sh)) = seq {
+                // Also when the seed is refused below: the file is there, and no invalidation follows.
+                if !keep && !neg { count.fetch_add(1, SeqCst); }
                 if (if sh { self.ngen[fnv(parent, name) % GSH].load(SeqCst) } else { self.inval_seq.load(SeqCst) }) != q {
                     // A mutator's seed that lost the race must still retire whatever the name held (a negative
                     // dentry from before the create): dropping the seed alone would leave it stale forever.
@@ -929,7 +950,7 @@ impl Serve {
 
     /// Test hook: unlink's trailing negative dentry insert (`seq0 + 3`, checked under the bucket lock).
     #[doc(hidden)] pub fn __test_unlink_neg(&self, host: &dyn Host, dir: u64, name: &[u8], seq0: u64) {
-        self.dput_if(dir, name, (0, 0), true, TTL_FOREVER, self.epoch(), Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg())));
+        self.dput_gone(host, dir, name, (seq0, self.made[fnv(dir, name) % GSH].load(SeqCst)), TTL_FOREVER, self.epoch());
     }
 
     fn lookup_child(&self, host: &dyn Host, dir: u64, name: &[u8], cx: &Cx) -> R<Node> {
