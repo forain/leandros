@@ -28,6 +28,11 @@ extern "C" {
     fn fanotify_init(flags: u32, evflags: u32) -> i32;
     fn fanotify_mark(fd: i32, flags: u32, mask: u64, dirfd: i32, path: *const c_char) -> i32;
     fn pause() -> i32;
+    fn fork() -> i32;
+    fn _exit(code: i32) -> !;
+    fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
+    fn mremap(addr: *mut u8, old: usize, new: usize, flags: i32, ...) -> *mut u8;
+    fn syscall(nr: i64, ...) -> i64;
     fn __errno_location() -> *mut i32;
 }
 
@@ -65,7 +70,7 @@ struct Mapped { child: std::process::Child, base: usize }
 fn mapped_child(n: usize) -> Option<Mapped> { spawn_child(&n.to_string()) }
 fn spawn_child(what: &str) -> Option<Mapped> {
     let mut child = std::process::Command::new("/proc/self/exe").args(["procseq-child", what])
-        .stdout(std::process::Stdio::piped()).spawn().ok()?;
+        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().ok()?;
     let mut l = String::new();
     BufReader::new(child.stdout.as_mut()?).read_line(&mut l).ok()?;
     Some(Mapped { child, base: usize::from_str_radix(l.trim(), 16).ok()? })
@@ -76,6 +81,7 @@ impl Drop for Mapped { fn drop(&mut self) { let _ = self.child.kill(); let _ = s
 pub fn child(args: &[String]) -> ! {
     if args.first().is_some_and(|a| a == "churn") { churn(); }
     if args.first().is_some_and(|a| a == "deep") { deep(); }
+    if args.first().is_some_and(|a| a == "steps") { steps(); }
     let n: usize = args.first().and_then(|a| a.parse().ok()).unwrap_or(0);
     let p = unsafe { mmap(std::ptr::null_mut(), (n + 2) * PG, 0, 0x22, -1, 0) };
     for i in 0..n {
@@ -155,6 +161,7 @@ pub fn run() -> u32 {
 
     // 3. the list changes during the read
     if let Err(e) = changing() { bad.push(e); }
+    if let Err(e) = stepped() { bad.push(e); }
 
     // 4. nothing is cut: 200 KiB of arguments and environment, a long mount table
     {
@@ -233,6 +240,87 @@ fn deep() -> ! {
     };
     match run() { Ok(p) => println!("{p:x}"), Err(e) => { println!("deep: {e}"); std::process::exit(1); } }
     loop { unsafe { pause(); } }
+}
+
+const LOW: usize = 400;
+const STEPS: usize = 500;
+/// `oomtest procseq-child steps`: 400 one-page mappings side by side below the program, so that the heap is not in the first pieces
+/// of the text, and 500 with holes between them far above it; then one change of the address space per byte on standard input, answered with `+` or `-`. No allocation in the loop.
+fn steps() -> ! {
+    // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
+    let p = unsafe { mmap(0x2_0000 as *mut u8, LOW * PG, 1, 0x10_0022, -1, 0) } as usize;
+    if p != 0x2_0000 { println!("steps: no room below the program: {p:x}, errno {}", err()); std::process::exit(1); }
+    for i in (1..LOW).step_by(2) { unsafe { mprotect((p + i * PG) as *mut u8, PG, 3); } }
+    let base = unsafe { mmap(std::ptr::null_mut(), 2 * STEPS * PG, 1, 0x22, -1, 0) } as usize;
+    if base as isize == -1 { println!("steps: mmap: errno {}", err()); std::process::exit(1); }
+    for i in 0..STEPS { unsafe { munmap((base + (2 * i + 1) * PG) as *mut u8, PG); } }
+    println!("{base:x}");
+    let (mut low, mut high) = (0, STEPS);
+    loop {
+        let mut c = 0u8;
+        if unsafe { read(0, &mut c, 1) } != 1 { unsafe { _exit(0) } }
+        let ok = match c {
+            // Free slots at the front of the kernel's table: a fork closes them, so the others move.
+            b'h' => { low += 10; (low - 10..low).all(|i| unsafe { munmap((base + 2 * i * PG) as *mut u8, PG) } == 0) }
+            b'f' => unsafe { let p = fork(); if p == 0 { _exit(0) } p > 0 && waitpid(p, std::ptr::null_mut(), 0) == p },
+            // Grow into the hole behind it: stays where it is. / Longer than the hole: MREMAP_MAYMOVE has to move it.
+            b'g' | b'm' => {
+                high -= 1;
+                let a = base + 2 * high * PG;
+                let q = unsafe { mremap(a as *mut u8, PG, if c == b'g' { 2 } else { 3 } * PG, (c == b'm') as i32) } as usize;
+                q as isize != -1 && (q == a) == (c == b'g')
+            }
+            b'b' => unsafe {
+                let nr = if cfg!(target_arch = "x86_64") { 12 } else { 214 };
+                let old = syscall(nr, 0usize);
+                old > (p + LOW * PG) as i64 && syscall(nr, old as usize + 5 * PG) == old + 5 * PG as i64
+            },
+            _ => false,
+        };
+        unsafe { write(1, if ok { b"+" } else { b"-" }.as_ptr(), 1); }
+    }
+}
+
+/// A process that forks, moves or grows a mapping, or grows its heap between two reads of one open maps file: what the file
+/// says after that is what a new reader sees, from the first line that was not made yet.
+fn stepped() -> Result<(), String> {
+    let mut m = spawn_child("steps").ok_or("no child for single steps")?;
+    let path = format!("/proc/{}/maps", m.child.id());
+    let mut step = |c: u8| -> Result<(), String> {
+        let mut r = [0u8];
+        m.child.stdin.as_mut().unwrap().write_all(&[c]).map_err(|e| e.to_string())?;
+        std::io::Read::read_exact(m.child.stdout.as_mut().unwrap(), &mut r).map_err(|e| e.to_string())?;
+        if r[0] == b'+' { Ok(()) } else { Err(format!("step {}: the child could not do it", c as char)) }
+    };
+    let get = |p: &str| whole(p, 65536).map_err(|e| format!("maps between steps: errno {e}"));
+    step(b'b')?; // the heap exists from here on: later steps grow it
+    let mut b = vec![0u8; 1 << 20];
+    for c in *b"fgmbfgmb" {
+        // The first read makes one, two or three pieces of at most a page: the lines behind them must be of the present.
+        for (first, made) in [(100usize, 1usize), (5000, 2), (10000, 3)] {
+            let what = format!("step {} after {first} bytes", c as char);
+            step(b'h')?;
+            let before = get(&path)?;
+            let fd = fd_of(&path).map_err(|e| format!("open: errno {e}"))?;
+            let r = unsafe { read(fd, b.as_mut_ptr(), first) };
+            if r != first as isize { return Err(format!("{what}: first read {r}, errno {}", err())); }
+            step(c)?;
+            let n = drain_into(fd, 4096, &mut b[first..]).map_err(|e| format!("{what}: errno {e}"))?;
+            unsafe { close(fd); }
+            let now = get(&path)?;
+            let got = &b[..first + n];
+            let old = made * 4096;
+            let from = old + got.get(old..).and_then(|t| t.iter().position(|&x| x == b'\n')).ok_or(format!("{what}: only {} bytes", got.len()))? + 1;
+            let tail = &got[from..];
+            if ranges(got)?.windows(2).any(|w| w[0].1 > w[1].0) { return Err(format!("{what}: out of order")); }
+            let start = &tail[..tail.iter().position(|&x| x == b'-').ok_or(format!("{what}: no lines left"))? + 1];
+            let cut = |t: &[u8]| t.split_inclusive(|&x| x == b'\n').skip_while(|l| !l.starts_with(start)).collect::<Vec<_>>().concat();
+            if tail != cut(&now) { return Err(format!("{what}: the rest of the open file is not what a new reader sees")); }
+            if (c == b'f') != (cut(&before) == cut(&now)) { return Err(format!("{what}: the change is not where the test needs it")); }
+        }
+    }
+    println!("procseq: fork, mremap and brk between two reads");
+    Ok(())
 }
 
 /// The list of a process that maps and unmaps all the time, read in pieces of several sizes.
