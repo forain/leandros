@@ -125,6 +125,9 @@ impl PageStore for KStore {
     fn copy_from_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
         unsafe { sched::uaccess::copy_raw_nofault(dst, src, len) }
     }
+    fn copy_to_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
+        unsafe { sched::uaccess::copy_raw_nofault(dst, src, len) }
+    }
     fn flush(&self, ptr: *mut u8, len: usize) { pc::clean_dcache(ptr as usize, len) }
     fn critical(&self, enter: bool) {
         if enter { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() }

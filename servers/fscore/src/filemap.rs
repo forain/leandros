@@ -163,10 +163,14 @@ pub trait PageStore: Sync {
     /// Bracket a fill's I/O (the kernel keeps the thread from being cancelled midway).
     fn critical(&self, _enter: bool) {}
     /// Dirty the `n` cached pages from `pg` on, whatever their frames (they were just filled). Returns how many, up to the
-    /// first that is not cached. (Last in the trait: modules are built against its order.)
+    /// first that is not cached. (New ones go to the end of the trait: modules are built against its order.)
     fn dirty_run(&self, key: u64, pg: u64, n: usize) -> usize {
         (0..n).take_while(|&i| self.dirty_at(key, pg + i as u64) == Some(true)).count()
     }
+    /// [`copy_to`](Self::copy_to) that never brings a page in, for a caller that holds pins: a thread that sleeps in the fault
+    /// can be removed there with its process, and the pins stay for good. It ends short instead and may report some bytes
+    /// more as not copied than there are.
+    fn copy_to_nofault(&self, dst: *mut u8, src: *const u8, len: usize) -> usize { self.copy_to(dst, src, len) }
 }
 
 // ── errseq ────────────────────────────────────────────────────────────────────────────────────
@@ -396,12 +400,16 @@ fn fill(fm: &Fm, ino: Ino, key: u64, size: u64, pg: u64, req: usize, mode: Mode,
 
 /// Bytes copied per cache-lock hold on the cached read path.
 const BOUNCE: usize = 8192;
-/// Frames pinned per cache-lock hold on the `fscore.readpin=1` path (256 KiB).
+/// Frames pinned per cache-lock hold when a cached read pins (256 KiB).
 const PIN_RUN: usize = 64;
-/// `fscore.readpin=1`: cached reads pin a 64-frame run and copy straight to the user, instead of
+/// Cached reads of more than one bounce pin a 64-frame run and copy straight to the user, instead of
 /// `read_copy` through an 8 KiB kernel bounce. Needs `store.pins_cheap()` (the dense refcount array).
-static READPIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub fn set_readpin(on: bool) { READPIN.store(on, core::sync::atomic::Ordering::Relaxed); }
+/// `fscore.readpin=0` (default until it is measured): no file, `1`: all, `2`: files in memory only (tmpfs).
+static READPIN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+pub fn set_readpin(mode: u8) { READPIN.store(mode, core::sync::atomic::Ordering::Relaxed); }
+fn readpin(p: WritePolicy) -> bool {
+    match READPIN.load(core::sync::atomic::Ordering::Relaxed) { 0 => false, 2 => p == WritePolicy::Memory, _ => true }
+}
 
 /// Teach the cache the file's size, and return it. A size sampled without a lock that keeps the file from shrinking may
 /// be older than a truncate, and the cache must not grow back past that truncate: the size is read from the filesystem
@@ -433,7 +441,7 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
     let mut end = pos.saturating_add(len as u64).min(size);
     let mut cur = pos;
     let mut frames = [0usize; PIN_RUN];
-    let pinrun = READPIN.load(core::sync::atomic::Ordering::Relaxed) && st.pins_cheap();
+    let mut pinrun = readpin(fm.policy) && st.pins_cheap();
     let lim = if pinrun { PIN_RUN } else { 16 };
     let mut retries = 0u32;
     let tail = |cur: u64| (cur - pos) as isize;
@@ -459,19 +467,40 @@ pub fn read_ex(fm: &Fm, ino: Ino, size: u64, pos: u64, dst: *mut u8, len: usize,
         match st.pin_run(key, pg, &mut frames[..need]) {
             Run::Hit(n) => {
                 retries = 0;
+                // The size again, now that no truncate can take the pages: one that came before the pins has zeroed what is
+                // past the new end, and that is no data. (Files in memory: elsewhere the cache may hear late of a file that grew,
+                // and its size would end the read too early.)
+                if let Some(s) = if fm.policy == WritePolicy::Memory { st.file_size(key) } else { None } {
+                    if s < size {
+                        size = s;
+                        end = end.min(size);
+                        cur = cur.min(end.max(pos));
+                    }
+                }
                 let mut short = false;
-                for (i, &phys) in frames[..n].iter().enumerate() {
+                let mut i = 0;
+                while i < n {
+                    let phys = frames[i];
                     let pstart = (pg + i as u64) * PAGE;
-                    if pstart >= end { break; }
+                    if pstart >= end || cur >= end { break; }
+                    // Frames that lie one after the other (a file written or read in runs) are one copy.
+                    let k = 1 + frames[i + 1..n].iter().enumerate().take_while(|(j, &f)| f == phys + (j + 1) * PG).count();
+                    i += k;
                     let lo = cur.max(pstart);
-                    let hi = end.min(pstart + PAGE);
+                    let hi = end.min(pstart + k as u64 * PAGE);
                     let src = unsafe { st.page_ptr(phys).add((lo - pstart) as usize) } as *const u8;
-                    let left = st.copy_to(unsafe { dst.add((lo - pos) as usize) }, src, (hi - lo) as usize);
-                    if left != 0 { cur = hi - left as u64; short = true; break; }
-                    cur = hi;
+                    let len = (hi - lo) as usize;
+                    let left = st.copy_to_nofault(unsafe { dst.add((lo - pos) as usize) }, src, len).min(len);
+                    cur = hi - left as u64;
+                    if left != 0 { short = true; break; }
                 }
                 st.unpin(&frames[..n]);
-                if short { return if cur > pos { tail(cur) } else { neg(EFAULT) }; }
+                if short {
+                    // A page of the reader is absent: the rest goes through the bounce buffer, where no pin is held.
+                    // (A store without one has tried all it can.)
+                    if st.read_copy(key, cur, &mut []).is_none() { return if cur > pos { tail(cur) } else { neg(EFAULT) }; }
+                    pinrun = false;
+                }
             }
             Run::Busy => {
                 // Somebody else's fill, for as long as the filesystem likes.
@@ -689,6 +718,19 @@ fn spin_a_moment() { for _ in 0..64 { core::hint::spin_loop(); } }
 fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const u8, len: usize) -> isize {
     let st = fm.store;
     let mem = fm.policy == WritePolicy::Memory;
+    // A write inside one page that is cached, of a file that does not grow: one lock hold. (A page is only up to date when the
+    // cache knows the size, so that needs no look of its own.)
+    let at = (pos % PAGE) as usize;
+    let mut tried = len <= PG - at && pos + len as u64 <= old_size;
+    if tried {
+        let mut bounce = core::mem::MaybeUninit::<[u8; PG]>::uninit();
+        let bp = bounce.as_mut_ptr() as *mut u8;
+        if user_in(fm, bp, src, len) == 0 {
+            // SAFETY: `len` bytes were written just now.
+            let b = unsafe { core::slice::from_raw_parts(bp as *const u8, len) };
+            if st.write_copy(key, pos / PAGE, at, b) == Some(true) { return len as isize; }
+        }
+    }
     if st.file_size(key).is_none() { st.set_size(key, old_size); }
     if pos > old_size { st.extend(key, old_size, pos); }
     let end = pos + len as u64;
@@ -712,7 +754,7 @@ fn write_pages(fm: &Fm, ino: Ino, key: u64, old_size: u64, pos: u64, src: *const
         let mode = if mem || (poff == 0 && n == PG) || pg * PAGE >= old_size { Mode::Zero } else { Mode::Read };
         // A cached page: bounce the user bytes, then copy + dirty under one lock hold (no pin).
         // Pages wholly past the old end are new: they go straight to the fill.
-        if !(poff == 0 && pg * PAGE >= old_size) {
+        if !core::mem::take(&mut tried) && !(poff == 0 && pg * PAGE >= old_size) {
             let mut bounce = core::mem::MaybeUninit::<[u8; PG]>::uninit();
             let bp = bounce.as_mut_ptr() as *mut u8;
             if user_in(fm, bp, unsafe { src.add((cur - pos) as usize) }, n) == 0 {

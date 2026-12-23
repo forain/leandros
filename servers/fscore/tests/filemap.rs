@@ -236,6 +236,100 @@ fn memory_writes_make_new_pages_in_runs() {
     assert_eq!(e.st.frames_in_use(), 0, "no frame leaked");
 }
 
+/// Long cached reads of files in memory pin their pages (`fscore.readpin=2`).
+fn pinned_reads(e: &Env) {
+    set_readpin(2);
+    e.st.cheap_pins.store(true, Relaxed);
+}
+
+/// A truncate between the caller's look at the size and the copy: the read ends at the new end and gives no zeros from behind it.
+#[test]
+fn a_pinned_read_beside_a_truncate_ends_at_the_new_size() {
+    for (from, to) in [(0, 5 * P + 10), (100, 5 * P), (3, 7), (10 * P, 11 * P + 1), (10 * P, P), (10 * P + 5, 10 * P + 5), (5, 0)] {
+        for absent in [false, true] {
+            let e = env(4096);
+            let fm = e.fm(WritePolicy::Memory);
+            pinned_reads(&e);
+            let d = pattern(40 * P);
+            assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+            e.st.absent_dst.store(absent, Relaxed);
+            e.st.truncate_at_pin.store(to as u64, Relaxed);
+            assert_eq!(rd(&fm, d.len() as u64, from as u64, d.len()), &d[from.min(to)..to], "from {from}, cut to {to}");
+            assert_eq!(e.st.truncate_at_pin.load(Relaxed), u64::MAX, "the read has pinned");
+            truncate(&fm, INO, 0);
+            assert_eq!(e.st.frames_in_use(), 0, "no pin is left");
+        }
+    }
+}
+
+#[test]
+fn a_pinned_read_to_a_bad_address_is_efault() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Memory);
+    pinned_reads(&e);
+    let d = pattern(20 * P);
+    assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+    e.st.fail_copy_to.store(true, Relaxed);
+    let mut b = vec![0u8; d.len()];
+    assert_eq!(read(&fm, INO, d.len() as u64, 0, b.as_mut_ptr(), b.len()), -(EFAULT.0 as isize));
+    truncate(&fm, INO, 0);
+    assert_eq!(e.st.frames_in_use(), 0);
+}
+
+/// A reader that is killed while a page of its buffer is brought in runs no further: it must hold no pin there.
+#[test]
+fn a_reader_killed_in_the_copy_leaves_no_pin() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Memory);
+    pinned_reads(&e);
+    let d = pattern(100 * P);
+    assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+    e.st.absent_dst.store(true, Relaxed);
+    e.st.kill_in_copy_to.store(true, Relaxed);
+    let mut b = vec![0u8; d.len()];
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&fm, INO, d.len() as u64, 0, b.as_mut_ptr(), b.len())));
+    assert!(r.is_err(), "the reader got as far as the copy that sleeps");
+    truncate(&fm, INO, 0);
+    assert_eq!(e.st.frames_in_use(), 0, "pages pinned by a thread that is gone");
+}
+
+/// Reads of pages that lie one after the other in memory and of some that do not, from and to every place in a page.
+#[test]
+fn reads_over_runs_and_single_pages() {
+    for cheap in [false, true] { runs_and_single_pages(cheap); }
+}
+fn runs_and_single_pages(cheap: bool) {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Memory);
+    if cheap { pinned_reads(&e); }
+    let mut d = Vec::new();
+    // Alternating runs and pages made one at a time, with another file's pages in between.
+    for i in 0..12usize {
+        let more = pattern(if i % 3 == 0 { 9 * P } else { P / 2 });
+        assert_eq!(wr(&fm, d.len() as u64, d.len() as u64, &more), more.len() as isize);
+        d.extend_from_slice(&more);
+        assert_eq!(filemap::write(&fm, Ino(INO.0 + 1), &Cx::root(), i as u64 * P as u64, i as u64 * P as u64, d.as_ptr(), P), P as isize);
+    }
+    let size = d.len();
+    for from in [0, 1, P - 1, P, 9 * P - 3, 9 * P + 5, 10 * P, size - 1] {
+        for len in [1, P - 1, P + 1, 3 * 8192, 20 * P + 7, size] {
+            let want = &d[from..(from + len).min(size)];
+            for absent in [false, cheap] {
+                e.st.absent_dst.store(absent, Relaxed);
+                assert_eq!(rd(&fm, size as u64, from as u64, len), want, "{from}+{len} absent={absent}");
+            }
+            e.st.absent_dst.store(false, Relaxed);
+        }
+    }
+    // Overwrites inside one page, across two, and up to the end.
+    for (at, n) in [(0, P), (5, 10), (P - 3, 6), (size - 7, 7), (3 * P + 100, P)] {
+        let new = vec![at as u8 ^ 0x5a; n];
+        assert_eq!(wr(&fm, size as u64, at as u64, &new), n as isize);
+        d[at..at + n].copy_from_slice(&new);
+    }
+    assert_eq!(rd(&fm, size as u64, 0, size), d);
+}
+
 #[test]
 fn a_run_with_a_faulting_source_leaves_nothing() {
     let e = env(4096);

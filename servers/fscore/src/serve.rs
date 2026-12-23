@@ -2258,7 +2258,12 @@ impl Serve {
             if self.file(arg(msg, 0)).is_none() { return er(EBADF); }
             return match self.close_flush(arg(msg, 0)) { Ok(()) => reply(0), Err(e) => er(e) };
         }
-       
+        // fsync of a file in memory: there is nothing to write, so no question of rights and no credentials either.
+        if msg.tag == VFS_FSYNC && matches!(arg(msg, 1), FSYNC_KIND_FILE | FSYNC_KIND_DATA)
+            && self.info.wpolicy == WritePolicy::Memory && !self.info.features.has(FsFeatures::REMOTE) && self.fs.trait_mutations()
+        {
+            return match self.fsync_msg(arg(msg, 0), arg(msg, 1) == FSYNC_KIND_DATA) { Ok(()) => reply(0), Err(e) => er(e) };
+        }
         // A mount whose reads look at the reader's pid only (/proc) skips building the credentials.
         if msg.tag == VFS_READ && self.lean_read.load(Relaxed) && self.owner_gate.load(Relaxed) == 0 {
             return self.read_arm(msg, &Cx { pid: caller, ..Cx::default() });
