@@ -98,6 +98,7 @@ def kernel_inputs(arch):
             ("direct_linker_script", f"linkers/{arch}-direct.ld", "\n/* x */\n", True),
             ("target_spec", f"targets/{arch}-unknown-kernel.json", "\n", True),
             ("linker_wrapper", "scripts/kernel-link.sh", "\n# x\n", True),
+            ("function_order", "linkers/hot-order.txt", "\n# x\n", True),
             ("dependency_manifest", "mm/Cargo.toml", "\n[features]\nzz = []\n", True),
             ("aged_source", "kernel/src/kmod/buildid.rs", "\n// x\n", True),
             ("aged_dependency_source", "mm/src/lib.rs", "\n// x\n", True),

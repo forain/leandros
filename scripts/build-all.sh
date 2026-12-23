@@ -289,7 +289,7 @@ KTAG_TIME="$(date -u +%Y%m%dT%H%MZ)"
 export CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true
 
 # kernel_ld_sum <linker script> [second linker script]: checksum over what the kernel's links read beside the objects
-kernel_ld_sum() { cat "$@" "$ROOT_DIR/scripts/kernel-link.sh" | cksum; }
+kernel_ld_sum() { cat "$@" "$ROOT_DIR/scripts/kernel-link.sh" "$ROOT_DIR/scripts/kernel-order.py" "$ROOT_DIR/linkers/hot-order.txt" | cksum; }
 
 # kernel_cargo <target dir> <features argument> <linker script> [second linker script]: one kernel compile and link in
 # <target dir>. A second script gives a second kernel from the same objects (scripts/kernel-link.sh). Cargo decides what
@@ -300,6 +300,7 @@ kernel_cargo() {
     [[ "$2" != *nvidia* ]] || nvrm="$("$ROOT_DIR/ports/openrm/libnvrm-paths.sh" "$arch" --sum)"
     sum="$(kernel_ld_sum "$3" ${4:+"$4"})"
     LEANDROS_KERNEL_LD="$3" LEANDROS_KERNEL_LD2="${4:-}" LEANDROS_KERNEL_LD_SUM="$sum" \
+    LEANDROS_KERNEL_ORDER="$ROOT_DIR/linkers/hot-order.txt" \
     LEANDROS_NVRM_SUM="$nvrm" \
     RUSTFLAGS="-C linker=$ROOT_DIR/scripts/kernel-link.sh -C link-arg=-T$3 -C link-arg=-z -C link-arg=max-page-size=0x1000 -C link-arg=-z -C link-arg=norelro -C link-arg=--build-id=sha1 $STACK_SIZES_FLAG" \
     cargo build -p kernel $2 --target "$target_spec" --target-dir "$1" --release -Z build-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec

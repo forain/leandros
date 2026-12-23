@@ -1,0 +1,145 @@
+# The kernel's hot functions, in the order in which they lie at the start of the kernel's code (scripts/kernel-order.py).
+# One pattern per line: crate::module::function with * and ?. What the speed gate's cases run through belongs here
+# (syscall entry, switch and wakeup, futex, pipes, unix sockets, epoll, faults, fork, open/stat/read/write), start-up,
+# reports and set-up do not. Functions that call each other stand together. A changed size of one moves those behind it:
+# the stable, small ones come first.
+
+# spin and sleeping locks, interrupts, time
+sched::ksync::*
+sched::irqctx::in_interrupt
+sched::cpuq::*
+sched::monotonic_ns
+arch_*::timer::monotonic_ns
+arch_*::timer::program_oneshot
+arch_*::timer::next_event_tsc
+arch_*::timer::arm_deadline
+arch_*::timer::deadline_irq
+sched::hrtimer::recompute
+sched::hrtimer::service
+
+# memory
+mm::slab::alloc
+mm::slab::free
+mm::slab::mag_alloc
+mm::slab::slow_path
+mm::buddy::alloc*
+mm::buddy::free*
+mm::buddy::push_front
+mm::buddy::unlink
+mm::pageref::*
+mm::pagecache::lookup*
+mm::pagecache::mark_dirty
+mm::pagecache::note_size
+sched::uaccess::*
+
+# switch and wakeup
+sched::scheduler_run_loop
+sched::runqueue::*
+sched::preempt_check
+sched::block_on_*
+sched::poll_listen_*
+sched::PollSet::*
+sched::PollTag::*
+sched::WakeKeys::*
+sched::WakeRing::*
+sched::wake_poll_key
+sched::try_wake_poll_tagged
+sched::request_poll_wake_key
+sched::kwait_prepare
+sched::kwake
+sched::futex::*
+arch_*::apic::send_ipi
+arch_*::paging::flush_remote_*
+
+# system call entry and what most calls use
+kernel::syscall::dispatch_inner
+sched::signal::has_deliverable_signal*
+sched::signal::sys_sigaction
+sched::signal::sys_sigprocmask
+vfs_server::dispatch
+vfs_server::dispatch_inner
+vfs_server::FdVec::*
+vfs_server::entry_copy
+vfs_server::desc_*
+vfs_server::ofd::*
+vfs_server::fd_ref
+vfs_server::fdref_release
+vfs_server::fd_flags
+vfs_server::fd_nonblock
+vfs_server::fd_ofd
+vfs_server::fd_pos_lock*
+kernel::syscall::sys_futex
+kernel::syscall::futex_wait_timed
+
+# read, write, pipes
+kernel::syscall::sys_read_impl
+kernel::syscall::sys_write_impl
+kernel::syscall::sys_write_inner
+kernel::syscall::sys_pread64
+kernel::syscall::sys_pwrite64
+vfs_server::handle_read
+vfs_server::handle_write
+vfs_server::handle_lseek
+vfs_server::handle_eventfd
+vfs_server::eventfd_slot_signal
+
+# sockets
+kernel::syscall::sys_send*
+kernel::syscall::sys_recv*
+net_server::handle
+net_server::UnixRing::*
+net_server::UnixConn::*
+net_server::unix_stream_*
+net_server::unix_dgram_send_fds
+net_server::handle_send*
+net_server::handle_recv*
+net_server::poll_stack*
+
+# epoll and poll
+kernel::syscall::sys_epoll_*
+kernel::syscall::epoll_wait_*
+kernel::syscall::epoll_slot_*
+kernel::syscall::epoll_any_ready_nested
+kernel::syscall::sys_poll
+kernel::syscall::sys_ppoll
+kernel::syscall::poll_*
+vfs_server::handle_poll
+vfs_server::poll_vnode_k
+vfs_server::fd_poll_tag
+
+# faults, mmap, fork, exec, exit
+sched::page_fault
+sched::handle_page_fault*
+mm::vmm::*
+mm::cow::*
+sched::with_current_address_space*
+kernel::syscall::sys_mmap
+kernel::syscall::sys_mprotect
+kernel::syscall::sys_brk
+kernel::syscall::exec_file_*
+kernel::syscall::sys_clone*
+kernel::syscall::do_clone
+kernel::syscall::clone_or_fork_inner
+kernel::syscall::fork_dup_tables
+sched::clone::*
+sched::aswalk::*
+sched::asfree::*
+mm::kstack::alloc
+mm::kstack::free
+sched::exit
+sched::wait_scan_inner
+kernel::syscall::sys_wait4
+kernel::syscall::sys_execve*
+
+# open, stat, close
+kernel::syscall::sys_openat
+kernel::syscall::vfs_open_resolved
+kernel::syscall::sys_close
+kernel::syscall::*stat*
+vfs_server::handle_open_m
+vfs_server::handle_close
+vfs_server::handle_fstat
+vfs_server::stat_common
+vfs_server::mounted_*
+vfs_server::mnt::*
+memfs_server::MemFs::*
