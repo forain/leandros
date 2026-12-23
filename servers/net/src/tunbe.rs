@@ -165,12 +165,14 @@ fn find_sid(h: TunHandle) -> Option<(Sid, u16)> {
 pub(crate) use framedev::FrameDev as TapDev;
 
 fn make_stack(sid: Sid, mac: [u8; 6]) {
+    let ns = VIFS.lock()[sid as usize].as_ref().map_or(0, |x| x.netns);
     let mut dev = TapDev { rx: VecDeque::new(), tx: Vec::new(), mtu: 1500 };
     let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
-    config.random_seed = sched::ticks() ^ sched::monotonic_ns();
+    config.random_seed = crate::random_seed();
     let mut interface = Interface::new(config, &mut dev, stack_now());
     interface.set_igmp_v3(true);
     interface.set_pmtu_scope(sid as u16);
+    interface.set_net_ns(ns);
     smoltcp::pmtu::clear_scope(sid as u16);
     *stack_for(sid) = Some(NetStack {
         rdy: Default::default(),
@@ -1044,6 +1046,7 @@ fn move_link(ns: u16, sid: Sid, tns: u16) -> i32 {
         x.netns = tns; x.ifindex = ifindex; x.name = fin;
         x.admin_up = false; x.addrs.clear(); x.rxq.clear(); x.rxsrc.clear(); x.own.clear();
     }
+    if let Some(s) = stack_for(sid).as_mut() { s.interface.set_net_ns(tns); }
     sync_addrs(sid, &[]);
     0
 }

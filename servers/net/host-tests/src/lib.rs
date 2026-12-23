@@ -41,6 +41,8 @@ mod msgvec_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod seqno_tests;
+#[cfg(test)]
 mod rxcheck_tests;
 #[cfg(test)]
 mod input_tests;

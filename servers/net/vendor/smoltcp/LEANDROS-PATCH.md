@@ -360,6 +360,10 @@ The loan code is behind the `tcp-loan` cargo feature (off by default, not enable
 
 `SocketSet::try_reserve_slot(&mut self) -> bool` (`src/iface/socket_set.rs`, `alloc` feature) makes room for one more socket without aborting when memory is short: it reserves the `added` list and every per-kind list, and the owned socket vector when no slot is free. A true answer means the next `add` cannot allocate; false means no memory (a borrowed slice that is full also answers false). The daemon calls it before building and adding a socket and answers ENOMEM on false; `add` itself still grows infallibly and is only called after a successful reservation.
 
+## Initial sequence numbers (RFC 6528)
+
+`src/seqno.rs`: the initial sequence number of a connection, active or passive, is SipHash-2-4 of both endpoints and the network namespace (`Interface::set_net_ns`) under a 128-bit key plus a 64 ns clock, not the interface's generator. The net server calls `seqno::set_key` once at boot, before the first interface, with bytes of the kernel's random generator, and seeds `Config::random_seed` of every interface from there too. `seqno::keyed` gives other identifiers under the same key.
+
 ## Received packets are checked as on Linux
 
 - Hop-by-hop options (`process_hopbyhop`): every option is looked at, also behind the first `IPV6_HBH_MAX_OPTIONS`; for a multicast destination an option of type `11` drops the packet without an answer; the Parameter Problem pointer is the place of the option. An unknown next header in a multicast packet gets no error.
@@ -373,9 +377,18 @@ The loan code is behind the `tcp-loan` cargo feature (off by default, not enable
 - An ICMP socket bound to a UDP port looks only at the quoted port, an error may quote no more than 8 bytes.
 
 Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of changed packets. Upstream's `hop_by_hop_discard_*` (pointer), `unknown_proto_with_multicast_dst_address` (no answer) and `ndsic_neighbor_advertisement_*` (asked for first) were adapted; `test_established_rst_bad_seq` uses numbers inside the window. A scratch copy needs `Cargo.toml.orig` without its `[[example]]` sections.
+
 ## Interface addresses are checked, not asserted
 
 - `Interface::set_hardware_addr` returns `Err(AddressError)` for an address that is not unicast or not of the device's medium, `Interface::update_ip_addrs` returns false when the closure leaves an address that is neither unicast nor unspecified. Both leave the interface as it was.
 - Route and neighbor lookup answer "no route" / "rate limited" for a destination that is not unicast, a route whose router is not unicast is skipped, and a packet to the unspecified address is `NoRoute`.
 - `udp::Socket::send*` returns `Unaddressable` when the socket is bound to an address of the other family; `dispatch` drops such a datagram.
 - IGMP reports ignore a dispatch error.
+
+## icmp::Socket: queued messages are checked (2026-12-23)
+
+- `dispatch` opens a queued message with `new_checked` and drops one that is
+  shorter than its header, as `raw::Socket` does.
+- `endpoint()` returns what the socket is bound to; the net server writes a
+  ping socket's identifier into its requests.
+- Tests: `socket/icmp.rs`, `test_queued_messages`.

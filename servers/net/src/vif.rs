@@ -153,6 +153,7 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
     };
     let mut st = crate::make_loopback_stack();
     st.interface.set_pmtu_scope(sid as u16);
+    st.interface.set_net_ns(ns);
     smoltcp::pmtu::clear_scope(sid as u16);
     crate::bump_stack_gen();
     *crate::STACKS[sid as usize].lock() = Some(st);

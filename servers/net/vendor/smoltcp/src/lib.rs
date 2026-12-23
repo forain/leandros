@@ -164,6 +164,8 @@ pub mod iface;
 pub mod pmtu;
 
 pub mod phy;
+#[cfg(feature = "socket-tcp")]
+pub mod seqno;
 #[cfg(feature = "socket")]
 pub mod socket;
 pub mod storage;

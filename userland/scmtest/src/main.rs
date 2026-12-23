@@ -51,6 +51,7 @@ extern crate leandros_libc;
 
 mod bench;
 mod msgshape;
+mod ping;
 mod udpmax;
 use leandros_libc::*;
 use leandros_libc::syscall::{nr, syscall0, syscall1, syscall2, syscall3, syscall4, syscall6};
@@ -1438,6 +1439,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
                 if v > 0 { iters = v; }
             }
             return bench::pairs(iters);
+        }
+        if !a1.is_null() && *a1 == b'p' && *a1.add(1) == b'i' {
+            return ping::run();
         }
         if !a1.is_null() && *a1 == b'u' && *a1.add(1) == b'd' {
             return udpmax::run();
