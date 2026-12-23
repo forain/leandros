@@ -14,6 +14,9 @@
 //!   tasktab  -- the growing task-table window: 1500 parked threads cross grow
 //!               boundaries (/proc/lockstat `tasktab cap N grows G`), then a
 //!               4-thread fork storm recycles the same slots (cap must not grow)
+//!   forkscale -- by name only: fork, exit and wait with 1000, 4000 and as many
+//!               as possible (~16000) other processes sleeping. The median of
+//!               each step at the largest count may be at most 1.5x the one at 1000.
 //!
 //! Prints `<case>: PASS|FAIL ...` and `TASKMAXTEST: PASS` or `TASKMAXTEST: FAIL n`;
 //! the exit status is the failure count. Needs root and ~16 GiB of guest RAM (a forked process costs ~2.5 MiB).
@@ -26,6 +29,7 @@ use std::time::Instant;
 
 extern "C" {
     fn fork() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn pipe(fds: *mut i32) -> i32;
     fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
@@ -358,12 +362,82 @@ fn case_tasktab() -> u32 {
     } else { fail("tasktab", m) }
 }
 
+/// Medians (ns) of `rounds` times fork(), and of the wait for a child that
+/// exits at once: `(fork, wait)`.
+fn forkscale_sample(rounds: usize) -> Result<(u64, u64), String> {
+    let (mut f, mut w) = (Vec::with_capacity(rounds), Vec::with_capacity(rounds));
+    for _ in 0..rounds {
+        let t0 = Instant::now();
+        let p = unsafe { fork() };
+        if p == 0 { unsafe { _exit(0) } }
+        if p < 0 { return Err(format!("fork errno {}", errno())); }
+        let t1 = Instant::now();
+        let mut st = 0;
+        if unsafe { waitpid(p, &mut st, 0) } != p || st != 0 { return Err(format!("wait of {p}: status {st:#x} errno {}", errno())); }
+        f.push((t1 - t0).as_nanos() as u64);
+        w.push(t1.elapsed().as_nanos() as u64);
+    }
+    f.sort_unstable();
+    w.sort_unstable();
+    Ok((f[rounds / 2], w[rounds / 2]))
+}
+
+fn case_forkscale() -> u32 {
+    if std::env::args().nth(1).as_deref() != Some("forkscale") {
+        println!("forkscale: SKIP (runs by name: suite forkscale)");
+        return 0;
+    }
+    const LEVELS: [usize; 3] = [1000, 4000, 16000];
+    let mut fds = [0i32; 2];
+    if unsafe { pipe(fds.as_mut_ptr()) } != 0 { return fail("forkscale", format!("pipe errno {}", errno())); }
+    let mut pids: Vec<i32> = Vec::with_capacity(LEVELS[2]);
+    let mut rows: Vec<(usize, u64, u64)> = vec![];
+    let mut err = String::new();
+    for want in LEVELS {
+        while pids.len() < want {
+            let p = unsafe { fork() };
+            if p == 0 {
+                unsafe {
+                    close(fds[1]);
+                    let mut b = 0u8;
+                    while read(fds[0], &mut b, 1) > 0 {}
+                    _exit(0);
+                }
+            }
+            if p < 0 { break; }
+            pids.push(p);
+        }
+        // The table is full at the last level: leave room for the samples.
+        if pids.len() < want {
+            for _ in 0..8 {
+                if let Some(p) = pids.pop() { unsafe { kill(p, 9); waitpid(p, core::ptr::null_mut(), 0); } }
+            }
+        }
+        match forkscale_sample(500) {
+            Ok((f, w)) => { println!("forkscale: {} sleepers: fork {f} ns, exit+wait {w} ns (medians)", pids.len()); rows.push((pids.len(), f, w)); }
+            Err(e) => { err = e; break; }
+        }
+    }
+    // Everything exits at once: the time per process, collected with wait(-1).
+    let t0 = Instant::now();
+    unsafe { close(fds[1]); close(fds[0]); }
+    let mut reaped = 0usize;
+    while unsafe { waitpid(-1, core::ptr::null_mut(), 0) } > 0 { reaped += 1; }
+    let end = t0.elapsed();
+    println!("forkscale: teardown {reaped} in {:.2} s, {} ns each", end.as_secs_f32(), end.as_nanos() as u64 / reaped.max(1) as u64);
+    if !err.is_empty() { return fail("forkscale", err); }
+    let (a, b) = (rows[0], rows[rows.len() - 1]);
+    let m = format!("{} -> {} sleepers: fork {} -> {} ns, exit+wait {} -> {} ns, reaped {reaped}/{}", a.0, b.0, a.1, b.1, a.2, b.2, pids.len());
+    if b.0 >= 10000 && reaped == pids.len() && b.1 * 2 <= a.1 * 3 && b.2 * 2 <= a.2 * 3 { pass("forkscale", m) } else { fail("forkscale", m) }
+}
+
 fn main() {
     let want = std::env::args().nth(1);
-    let cases: [(&str, fn() -> u32); 9] = [
+    let cases: [(&str, fn() -> u32); 10] = [
         ("limits", case_limits), ("loops", case_loops), ("mounts", case_mounts), ("ptys", case_ptys),
         ("devpts", case_devpts), ("threads", case_threads), ("procs", case_procs),
         ("tasktab", case_tasktab), ("tasktabinj", case_tasktab_inject),
+        ("forkscale", case_forkscale),
     ];
     let mut fails = 0;
     let mut ran = 0;

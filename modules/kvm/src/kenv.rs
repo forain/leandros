@@ -13,6 +13,8 @@ use kmod_abi::sys;
 // ---- sched ----
 #[inline(always)] pub fn tgid_of(pid: u32) -> u32 { unsafe { sys::kapi_kvm_tgid_of(pid) } }
 #[inline(always)] pub fn monotonic_ns() -> u64 { unsafe { sys::kapi_monotonic_ns() } }
+#[cfg(target_arch = "x86_64")]
+#[inline(always)] pub fn monotonic_raw_ns() -> u64 { unsafe { sys::kapi_kvm_monotonic_raw_ns() } }
 #[inline(always)] pub fn realtime_ns() -> u64 { unsafe { sys::kapi_realtime_ns() } }
 #[inline(always)] pub fn preempt_check() { unsafe { sys::kapi_kvm_preempt_check() } }
 #[inline(always)] pub fn has_deliverable_signal() -> bool { unsafe { sys::kapi_kvm_has_signal() } }

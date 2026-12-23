@@ -175,12 +175,18 @@ pub fn for_each_park(mut f: impl FnMut(u32, u32, u32, u32, u32, u32)) {
 // bit). A driver thread then delivers a wake for K2, a DIFFERENT key with
 // the same bloom bit and the same 16-bit fingerprint: the victim must stay
 // parked (false wake = the 16-bit-fingerprint bug). Then a wake for K must
-// wake it (lost wake = a broken fix). One serial line reports the result.
+// wake it (lost wake = a broken fix). One log line reports the result.
+//
+// Both wakes and the look at the victim happen in one RUN_QUEUE hold. The
+// victim shares its bloom bit with other objects, and a wake that names only
+// bits (drivers starting up at boot send many) wakes it rightly: with the lock
+// dropped in between, such a wake counted as a false one. The victim parks again
+// after those.
 use core::sync::atomic::Ordering as KOrd;
 
-static KST_PARKED: AtomicBool = AtomicBool::new(false);
-static KST_WOKE: AtomicU32 = AtomicU32::new(0);
-static KST_VICTIM: AtomicU32 = AtomicU32::new(0);
+/// The driver has seen what it wanted: the victim may leave.
+static KST_DONE: AtomicBool = AtomicBool::new(false);
+static KST_GONE: AtomicBool = AtomicBool::new(false);
 
 fn kst_keys() -> (u64, u64) {
     let k = crate::poll_key(77, 1234);
@@ -191,52 +197,52 @@ fn kst_keys() -> (u64, u64) {
 extern "C" fn kst_victim(_: usize) -> ! {
     let (k, _) = kst_keys();
     let tag = crate::PollTag { bits: crate::poll_key_bit(k), n: 1, keys: [k, 0, 0], nested: 0, foreign: false };
-    crate::block_on_poll_prepare_tag(u64::MAX, &tag);
-    KST_PARKED.store(true, KOrd::SeqCst);
-    crate::block_on_poll_commit();
-    KST_WOKE.fetch_add(1, KOrd::SeqCst);
-    loop { crate::yield_now("keyselftest"); }
-}
-
-fn kst_victim_blocked() -> bool {
-    let pid = KST_VICTIM.load(KOrd::SeqCst);
-    let mut rq = crate::RUN_QUEUE.lock();
-    rq.find_pid_mut(pid).map_or(false, |t| t.state == crate::task::TaskState::Blocked)
-}
-
-fn kst_wait(mut f: impl FnMut() -> bool) -> bool {
-    for _ in 0..200_000 {
-        if f() { return true; }
-        crate::yield_now("keyselftest");
+    loop {
+        crate::block_on_poll_prepare_tag(u64::MAX, &tag);
+        if KST_DONE.load(KOrd::SeqCst) { crate::block_on_poll_cancel(); break; }
+        crate::block_on_poll_commit();
     }
-    false
+    KST_GONE.store(true, KOrd::SeqCst);
+    crate::kthread_exit()
+}
+
+/// Poll `f` for up to 30 s (a busy boot may keep the victim off the CPU).
+fn kst_wait<T>(mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    for _ in 0..3000 {
+        if let Some(r) = f() { return Some(r); }
+        crate::kthread::msleep(10);
+    }
+    None
+}
+
+/// `(false_wake, lost_wake)`, or None while the victim is not parked.
+fn kst_try(victim: crate::task::Pid) -> Option<(bool, bool)> {
+    let (k, k2) = kst_keys();
+    let mut rq = crate::RUN_QUEUE.lock();
+    let parked = |rq: &mut crate::runqueue::RunQueue| rq.find_pid_mut(victim)
+        .map_or(false, |t| t.state == crate::task::TaskState::Blocked && t.blocked_on == Some(crate::POLL_WAIT_CHANNEL));
+    if !parked(&mut rq) { return None; }
+    rq.unblock_port_keyed(crate::POLL_WAIT_CHANNEL, k2);
+    if !parked(&mut rq) { return Some((true, false)); }
+    KST_DONE.store(true, KOrd::SeqCst);
+    rq.unblock_port_keyed(crate::POLL_WAIT_CHANNEL, k);
+    Some((false, parked(&mut rq)))
 }
 
 extern "C" fn kst_driver(_: usize) -> ! {
-    let (k, k2) = kst_keys();
-    let ok_setup = match crate::spawn_with_arg(kst_victim, 0) {
-        Some(p) => { KST_VICTIM.store(p as u32, KOrd::SeqCst); true }
-        None => false,
+    let res = crate::spawn_with_arg(kst_victim, 0).and_then(|v| kst_wait(|| kst_try(v)));
+    let line = match res {
+        None => "FAIL setup (victim never parked)",
+        Some((true, _)) => "FAIL false_wake=1 (colliding key woke the waiter)",
+        Some((_, true)) => "FAIL lost_wake=1 (real key did not wake the waiter)",
+        // Made Ready; it must also run.
+        Some(_) if kst_wait(|| KST_GONE.load(KOrd::SeqCst).then_some(())).is_none() => "FAIL lost_wake=1 (the woken waiter never ran)",
+        Some(_) => "PASS false_wake=0 lost_wake=0",
     };
-    let parked = ok_setup && kst_wait(|| KST_PARKED.load(KOrd::SeqCst)) && kst_wait(kst_victim_blocked);
-    let mut false_wake = 0u32;
-    let mut lost_wake = 1u32;
-    if parked {
-        crate::wake_poll_key(k2);
-        for _ in 0..2000 { crate::yield_now("keyselftest"); }
-        false_wake = KST_WOKE.load(KOrd::SeqCst);
-        if false_wake == 0 {
-            crate::wake_poll_key(k);
-            if kst_wait(|| KST_WOKE.load(KOrd::SeqCst) != 0) { lost_wake = 0; }
-        }
-    }
-    let line = if !parked { "[KEYSELFTEST] result=FAIL setup (victim never parked)\n" }
-        else if false_wake != 0 { "[KEYSELFTEST] result=FAIL false_wake=1 (colliding key woke the waiter)\n" }
-        else if lost_wake != 0 { "[KEYSELFTEST] result=FAIL lost_wake=1 (real key did not wake the waiter)\n" }
-        else { "[KEYSELFTEST] result=PASS false_wake=0 lost_wake=0\n" };
-    extern "C" { fn arch_serial_putc(c: u8); }
-    for &b in line.as_bytes() { unsafe { arch_serial_putc(b) } }
-    loop { crate::yield_now("keyselftest"); }
+    // The log exists only from `kernel::init` on.
+    kst_wait(|| (crate::LOG_HOOK.load(KOrd::Acquire) != 0).then_some(()));
+    crate::klog_line(format_args!("[KEYSELFTEST] result={}\n", line));
+    crate::kthread_exit()
 }
 
 /// `sched.keyselftest=1`: spawn the selftest threads (see above).

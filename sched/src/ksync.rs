@@ -339,31 +339,52 @@ impl<'a, T> Drop for KSpinGuard<'a, T> {
 
 // ── held-lock accounting (lane loginhang) ─────────────────────────────────
 
-/// Sleeping locks held (or waited for) per task, indexed `pid % KLOCK_SLOTS`.
-/// Two live pids that share a slot add up: the count can only read too high
-/// for a pid (a reap deferred while the other one holds a lock), never too low.
-const KLOCK_SLOTS: usize = 4096;
-static KLOCKS: [AtomicU32; KLOCK_SLOTS] = [const { AtomicU32::new(0) }; KLOCK_SLOTS];
+/// The task a sleeping lock is counted for (`slot::SchedSlot::klocks`): its slot + 1 in the low half, the slot's generation above.
+/// 0 = no task (boot, idle). Not the pid: a non-leader exec changes it, and an index made of it is shared by unrelated tasks,
+/// so that one that sleeps for long inside a lock kept another from being reaped, stopped or taken over.
+type Holder = u32;
 
+/// The running task as a [`Holder`]. IRQs masked, or the task could be on another CPU by the second load.
 #[inline]
-fn klock_inc(pid: Pid) { KLOCKS[pid as usize % KLOCK_SLOTS].fetch_add(1, Ordering::Relaxed); }
-
-#[inline]
-fn klock_dec(pid: Pid) {
-    let c = &KLOCKS[pid as usize % KLOCK_SLOTS];
-    let _ = c.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
+fn holder_irqoff() -> Holder {
+    match crate::current_slot_idx_irqoff() {
+        Some(i) => (crate::slot::SCHED[i].gen.load(Ordering::Relaxed) << 16) | (i as u32 + 1),
+        None => 0,
+    }
 }
 
-/// Sleeping locks `pid` holds or is queued for (see the module comment). Non
+#[inline]
+fn klock_inc(h: Holder) {
+    if h != 0 { crate::slot::SCHED[(h & 0xffff) as usize - 1].klocks.fetch_add(1, Ordering::Relaxed); }
+}
+
+/// The holder may be gone (it ended with the lock held): the slot's next task keeps its own count.
+#[inline]
+fn klock_dec(h: Holder) {
+    if h == 0 { return; }
+    let s = &crate::slot::SCHED[(h & 0xffff) as usize - 1];
+    if s.gen.load(Ordering::Relaxed) as u16 != (h >> 16) as u16 { return; }
+    let _ = s.klocks.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
+}
+
+/// Sleeping locks `t` holds or is queued for (see the module comment). Non
 /// zero means the task is inside kernel code that must run to completion
 /// before the task can be reaped.
 #[inline]
-pub fn klocks_held(pid: Pid) -> u32 { KLOCKS[pid as usize % KLOCK_SLOTS].load(Ordering::Relaxed) }
+pub(crate) fn klocks_held(t: &crate::task::Task) -> u32 {
+    if t.slot == crate::slot::NO_SLOT { return 0; }
+    crate::slot::SCHED[t.slot as usize].klocks.load(Ordering::Relaxed)
+}
+
+/// [`klocks_held`] of the running task.
+pub fn current_klocks() -> u32 {
+    crate::with_current_slot(|s| s.klocks.load(Ordering::Relaxed)).unwrap_or(0)
+}
 
 /// Must `t` leave the kernel by itself before it is reaped, stopped or frozen?
 #[inline]
 pub(crate) fn pinned(t: &crate::task::Task) -> bool {
-    klocks_held(t.pid) != 0 || wait_node_linked(t)
+    klocks_held(t) != 0 || wait_node_linked(t)
 }
 
 /// May a semaphore or a wait queue name a node on `t`'s kernel stack?
@@ -373,7 +394,7 @@ pub(crate) fn wait_node_linked(t: &crate::task::Task) -> bool {
 }
 
 /// While this lives, the current task may have a node in the list of a semaphore or a wait queue ([`pinned`]). Not counted
-/// in `KLOCKS`: kernel threads sleep like this for ever, and a pid that shares their count could never be killed.
+/// in `klocks`: that counts what others wait for, and the hung-task report shows it.
 /// Made and dropped with IRQs masked.
 struct NodeOnStack(Option<usize>);
 
@@ -395,10 +416,18 @@ impl Drop for NodeOnStack {
 /// run to completion (an f2fs miss read other requests share, lane nostall):
 /// counted like a held sleeping lock, so a group kill defers the reap.
 /// Pair with `must_finish_end`.
-pub fn must_finish_begin() { klock_inc(crate::current_pid()) }
+pub fn must_finish_begin() {
+    let f = irq_save();
+    klock_inc(holder_irqoff());
+    irq_restore(f);
+}
 
 /// End of a `must_finish_begin` section.
-pub fn must_finish_end() { klock_dec(crate::current_pid()) }
+pub fn must_finish_end() {
+    let f = irq_save();
+    klock_dec(holder_irqoff());
+    irq_restore(f);
+}
 
 /// A `must_finish_begin` section that ends when this is dropped.
 pub struct MustFinish(());
@@ -440,6 +469,8 @@ const NODE_MAGIC: u32 = 0x4e4f_4445;
 struct WaitNode {
     magic: u32,
     pid: Pid,
+    /// The waiter's count, which the lock's owner takes over when it is granted.
+    holder: Holder,
     kind: u8,
     /// Queue class (`CLS_*`, [`KRawMutex::lock_class`]); `CLS_FIFO` elsewhere.
     cls: u8,
@@ -463,8 +494,9 @@ struct WaitNode {
 }
 
 impl WaitNode {
+    /// IRQs masked (under the list's lock).
     fn new(kind: u8) -> Self {
-        Self { magic: NODE_MAGIC, pid: crate::current_pid(), kind, cls: CLS_FIFO, bypassed: 0, reclaims: 0, spin: false,
+        Self { magic: NODE_MAGIC, pid: crate::current_pid(), holder: holder_irqoff(), kind, cls: CLS_FIFO, bypassed: 0, reclaims: 0, spin: false,
                t0: crate::monotonic_ns(), granted: false, linked: false,
                next: core::ptr::null_mut(), prev: core::ptr::null_mut() }
     }
@@ -714,6 +746,8 @@ pub struct KRawMutex {
     lock: RawSpinLock,
     /// Owner pid + 1 (boot context owns as pid 0 -> 1); 0 = unlocked.
     owner: UnsafeCell<u32>,
+    /// The owner's count, valid while `owner` is set.
+    holder: UnsafeCell<Holder>,
     waiters: UnsafeCell<WaitList>,
     /// The sleeper the last `unlock` handed ownership to and that has not run
     /// yet (null once it did). A spinning arrival may take the lock back from
@@ -727,20 +761,28 @@ static RELOCK_WARNED: AtomicBool = AtomicBool::new(false);
 
 impl KRawMutex {
     pub const fn new() -> Self {
-        Self { lock: RawSpinLock::new(), owner: UnsafeCell::new(0), waiters: UnsafeCell::new(WaitList::new()),
+        Self { lock: RawSpinLock::new(), owner: UnsafeCell::new(0), holder: UnsafeCell::new(0), waiters: UnsafeCell::new(WaitList::new()),
                handoff: UnsafeCell::new(core::ptr::null_mut()) }
     }
 
     #[inline]
     fn me() -> u32 { crate::current_pid() + 1 }
 
+    /// The caller owns the mutex from here on. Under `lock`.
+    #[inline]
+    unsafe fn set_owner_me(&self) {
+        let h = holder_irqoff();
+        *self.owner.get() = Self::me();
+        *self.holder.get() = h;
+        klock_inc(h);
+    }
+
     /// Like [`Self::try_lock`] but never waits for the internal spinlock either
     /// (panic path: another CPU may be dead inside it).
     pub fn try_lock_nowait(&self) -> bool {
         let Some(f) = self.lock.try_lock_irqsave() else { return false };
-        let o = unsafe { &mut *self.owner.get() };
-        let ok = *o == 0;
-        if ok { *o = Self::me(); klock_inc(Self::me() - 1); }
+        let ok = unsafe { *self.owner.get() } == 0;
+        if ok { unsafe { self.set_owner_me(); } }
         self.lock.unlock_irqrestore(f);
         ok
     }
@@ -748,9 +790,8 @@ impl KRawMutex {
     #[track_caller]
     pub fn try_lock(&self) -> bool {
         let f = self.lock.lock_irqsave();
-        let o = unsafe { &mut *self.owner.get() };
-        let ok = *o == 0;
-        if ok { *o = Self::me(); klock_inc(Self::me() - 1); }
+        let ok = unsafe { *self.owner.get() } == 0;
+        if ok { unsafe { self.set_owner_me(); } }
         self.lock.unlock_irqrestore(f);
         ok
     }
@@ -800,10 +841,8 @@ impl KRawMutex {
             }
         }
         let f = self.lock.lock_irqsave();
-        let o = unsafe { &mut *self.owner.get() };
-        if *o == 0 {
-            *o = Self::me();
-            klock_inc(Self::me() - 1);
+        if unsafe { *self.owner.get() } == 0 {
+            unsafe { self.set_owner_me(); }
             self.lock.unlock_irqrestore(f);
             return true;
         }
@@ -811,11 +850,11 @@ impl KRawMutex {
         let np: *mut WaitNode = &mut node;
         // Counted from the moment the node is linked: a granted waiter keeps
         // the count as the owner; a timed-out one gives it back below.
-        klock_inc(node.pid);
+        klock_inc(node.holder);
         unsafe { (*self.waiters.get()).push_back(np); }
         let pf = self.lock.unlock_for_park(f);
         let ok = park_until_granted_or(&self.lock, self.waiters.get(), np, deadline, self.handoff.get(), killable);
-        if !ok { klock_dec(node.pid); }
+        if !ok { klock_dec(node.holder); }
         irq_reattach(pf);
         ok
     }
@@ -829,11 +868,12 @@ impl KRawMutex {
         // The count belongs to the recorded owner (it may differ from the
         // caller after a non-leader exec exchanged pids).
         let prev = unsafe { *self.owner.get() };
-        if prev != 0 { klock_dec(prev - 1); }
+        if prev != 0 { klock_dec(unsafe { *self.holder.get() }); }
         let w = unsafe { (*self.waiters.get()).pop_front() };
         let pid = match w {
             Some(n) => unsafe {
                 *self.owner.get() = (*n).pid + 1;
+                *self.holder.get() = (*n).holder;
                 // Read before granting: a spinning waiter may return (and its
                 // node vanish) as soon as the lock is dropped.
                 let spin = (*n).spin;
@@ -863,7 +903,7 @@ impl KRawMutex {
         let allow_steal = spinners.load(Ordering::Acquire) != 0 && !forced;
         if allow_steal && unsafe { !(*self.waiters.get()).is_empty() } { steals.fetch_add(1, Ordering::Relaxed); } else { steals.store(0, Ordering::Relaxed); }
         let prev = unsafe { *self.owner.get() };
-        if prev != 0 { klock_dec(prev - 1); }
+        if prev != 0 { klock_dec(unsafe { *self.holder.get() }); }
         if allow_steal && unsafe { !(*self.waiters.get()).is_empty() } {
             unsafe { *self.owner.get() = 0; *self.handoff.get() = core::ptr::null_mut(); }
             self.lock.unlock_irqrestore(f);
@@ -873,6 +913,7 @@ impl KRawMutex {
         let pid = match w {
             Some(n) => unsafe {
                 *self.owner.get() = (*n).pid + 1;
+                *self.holder.get() = (*n).holder;
                 let spin = (*n).spin;
                 (*n).granted = true;
                 // The anti-starvation hand-off (steal budget spent) must stick.
@@ -901,10 +942,8 @@ impl KRawMutex {
                 (*h).granted = false;
                 (*self.waiters.get()).push_front(h);
                 *self.handoff.get() = core::ptr::null_mut();
-                let o = &mut *self.owner.get();
-                *o = Self::me();
+                self.set_owner_me();
             }
-            klock_inc(Self::me() - 1);
         }
         self.lock.unlock_irqrestore(f);
         ok
@@ -920,10 +959,8 @@ impl KRawMutex {
         if self.try_lock() { return true; }
         let sleep = irqctx::might_sleep_lenient();
         let f = self.lock.lock_irqsave();
-        let o = unsafe { &mut *self.owner.get() };
-        if *o == 0 {
-            *o = Self::me();
-            klock_inc(Self::me() - 1);
+        if unsafe { *self.owner.get() } == 0 {
+            unsafe { self.set_owner_me(); }
             self.lock.unlock_irqrestore(f);
             return true;
         }
@@ -938,9 +975,8 @@ impl KRawMutex {
                     (*h).granted = false;
                     (*self.waiters.get()).push_front(h);
                     *self.handoff.get() = core::ptr::null_mut();
+                    self.set_owner_me();
                 }
-                *o = Self::me();
-                klock_inc(Self::me() - 1);
                 self.lock.unlock_irqrestore(f);
                 return true;
             }
@@ -954,12 +990,12 @@ impl KRawMutex {
         node.cls = cls;
         node.spin = !sleep;
         let np: *mut WaitNode = &mut node;
-        klock_inc(unsafe { (*np).pid });
+        klock_inc(unsafe { (*np).holder });
         unsafe { (*self.waiters.get()).insert_classed(np, max_bypass); }
         if sleep {
             let pf = self.lock.unlock_for_park(f);
             let ok = park_until_granted(&self.lock, self.waiters.get(), np, deadline, self.handoff.get());
-            if !ok { klock_dec(unsafe { (*np).pid }); }
+            if !ok { klock_dec(unsafe { (*np).holder }); }
             irq_reattach(pf);
             return ok;
         }
@@ -973,7 +1009,7 @@ impl KRawMutex {
             if crate::monotonic_ns() >= deadline {
                 unsafe { (*self.waiters.get()).remove(np); }
                 self.lock.unlock_irqrestore(f2);
-                klock_dec(unsafe { (*np).pid });
+                klock_dec(unsafe { (*np).holder });
                 return false;
             }
             self.lock.unlock_irqrestore(f2);
@@ -1058,7 +1094,7 @@ impl KRawRwLock {
     pub fn try_read(&self) -> bool {
         let f = self.lock.lock_irqsave();
         let ok = unsafe { !*self.writer.get() && (*self.waiters.get()).is_empty() };
-        if ok { unsafe { *self.readers.get() += 1; } klock_inc(crate::current_pid()); }
+        if ok { unsafe { *self.readers.get() += 1; } klock_inc(holder_irqoff()); }
         self.lock.unlock_irqrestore(f);
         ok
     }
@@ -1066,7 +1102,7 @@ impl KRawRwLock {
     pub fn try_write(&self) -> bool {
         let f = self.lock.lock_irqsave();
         let ok = unsafe { !*self.writer.get() && *self.readers.get() == 0 };
-        if ok { unsafe { *self.writer.get() = true; } klock_inc(crate::current_pid()); }
+        if ok { unsafe { *self.writer.get() = true; } klock_inc(holder_irqoff()); }
         self.lock.unlock_irqrestore(f);
         ok
     }
@@ -1091,13 +1127,13 @@ impl KRawRwLock {
         };
         if free {
             unsafe { if kind == KIND_READER { *self.readers.get() += 1 } else { *self.writer.get() = true } }
-            klock_inc(crate::current_pid());
+            klock_inc(holder_irqoff());
             self.lock.unlock_irqrestore(f);
             return;
         }
         let mut node = WaitNode::new(kind);
         let np: *mut WaitNode = &mut node;
-        klock_inc(node.pid);
+        klock_inc(node.holder);
         unsafe { (*self.waiters.get()).push_back(np); }
         let pf = self.lock.unlock_for_park(f);
         let _ = park_until_granted(&self.lock, self.waiters.get(), np, u64::MAX, core::ptr::null_mut());
@@ -1105,8 +1141,8 @@ impl KRawRwLock {
     }
 
     pub fn read_unlock(&self) {
-        klock_dec(crate::current_pid());
         let f = self.lock.lock_irqsave();
+        klock_dec(holder_irqoff());
         unsafe {
             let r = &mut *self.readers.get();
             if *r > 0 { *r -= 1; }
@@ -1115,8 +1151,8 @@ impl KRawRwLock {
     }
 
     pub fn write_unlock(&self) {
-        klock_dec(crate::current_pid());
         let f = self.lock.lock_irqsave();
+        klock_dec(holder_irqoff());
         unsafe { *self.writer.get() = false; }
         self.grant_and_unlock(f);
     }

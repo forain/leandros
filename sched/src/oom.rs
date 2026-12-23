@@ -371,7 +371,7 @@ pub fn kalloc_kills() -> usize { KALLOC_KILLS.load(Ordering::Relaxed) }
 ///
 /// The frames of the system call are abandoned, not unwound: what they own is never freed and what they were changing stays
 /// half changed. So it is done only for a user process that holds no lock of any kind (a spin lock, an address space's busy flag,
-/// a sleeping lock: `klocks_held` can only read too high), never for pid 1, a kernel thread or a task already on its way out.
+/// a sleeping lock: `current_klocks`), never for pid 1, a kernel thread or a task already on its way out.
 /// Off by default: a leaked reference can keep a file or a mount busy until the next boot.
 #[cold]
 pub fn kill_current_for_kalloc() {
@@ -379,7 +379,7 @@ pub fn kill_current_for_kalloc() {
     // First the test that takes no lock: with it passed, `RUN_QUEUE` is not held here.
     if !crate::irqctx::can_sleep() || crate::kalloc_wait_forbidden_reason().is_some() { return; }
     let pid = crate::current_pid();
-    if crate::ksync::klocks_held(pid) != 0 { return; }
+    if crate::ksync::current_klocks() != 0 { return; }
     let tgid = {
         let rq = crate::RUN_QUEUE.lock();
         match rq.find_pid(pid) {

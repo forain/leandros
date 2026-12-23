@@ -1149,16 +1149,15 @@ fn write_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
         Root::Disk(i) => disk_write(i as usize, base + off, &v),
         Root::Loop(l) => {
             // Without memory it waits for the OOM killer, no lock held: an I/O error would damage the filesystem on the loop
-            // device. The checks above and the copy ran without a hold on the binding (the copy may wait for a page), and so
-            // does the wait: they count only if it is still the same.
+            // device. The checks above, the copy (it may wait for a page) and this wait ran without a hold on the binding: they
+            // count only if it is still the same, so it is looked up again each time.
             let mut w = fscore::kstore::OomWait::new();
             loop {
-                let r = match loop_backing(l, serial) {
+                match loop_backing(l, serial) {
                     Some(k) if k.ro => return -30, // EROFS
-                    Some(k) => backing_write(k.kind, k.offset + base + off, &v),
+                    Some(k) => match backing_write(k.kind, k.offset + base + off, &v) { Err(-12) if w.again() => {} r => break r.is_ok() },
                     None => return loop_gone(l),
-                };
-                match r { Err(-12) if w.again() => {} r => break r.is_ok() }
+                }
             }
         }
     };

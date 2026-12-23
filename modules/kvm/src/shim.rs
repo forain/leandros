@@ -24,7 +24,12 @@ pub mod ua {
 pub mod vfs {
     use super::*;
 
-    pub enum VnodeKind { KvmObj { id: u32 }, DynamicDevice { port: u32 }, EventFd { slot: usize }, Other }
+    /// Which eventfd: opaque here, the kernel made it with `SlotId::to_bits`.
+    #[derive(Clone, Copy)]
+    pub struct EventFdSlot(usize);
+    impl EventFdSlot { pub fn to_bits(self) -> u64 { self.0 as u64 } }
+
+    pub enum VnodeKind { KvmObj { id: u32 }, DynamicDevice { port: u32 }, EventFd { slot: EventFdSlot }, Other }
 
     fn owner() -> kmod_abi::KmodId { kmod_kapi::owner() }
 
@@ -34,7 +39,7 @@ pub mod vfs {
         Some(match o.kind {
             KKVM_FD_KVM_OBJ => VnodeKind::KvmObj { id: o.a },
             KKVM_FD_DEVICE => VnodeKind::DynamicDevice { port: o.a },
-            KKVM_FD_EVENTFD => VnodeKind::EventFd { slot: o.slot },
+            KKVM_FD_EVENTFD => VnodeKind::EventFd { slot: EventFdSlot(o.slot) },
             _ => VnodeKind::Other,
         })
     }

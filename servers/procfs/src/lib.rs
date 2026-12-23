@@ -364,7 +364,7 @@ fn caller_pid_cx() -> fscore::types::Cx { fscore::types::Cx { pid: sched::curren
 fn build(fs: &Synth) {
     let _ = fs.add_ino(fscore::synth::ROOT, b"sys", Spec::dir(0o555), vfs_server::proc_ramfs_ino(b"/proc/sys"));
     build_sys(fs);
-    let _ = fs.add_ino(fscore::synth::ROOT, b"sysvipc", Spec::dir(0o555), vfs_server::proc_path_ino(b"/proc/sysvipc"));
+    let _ = fs.add_ino(fscore::synth::ROOT, b"sysvipc", Spec::dir(0o555), vfs_server::proc_ramfs_ino(b"/proc/sysvipc"));
     for &name in vfs_server::sysvipc::PROC_FILES {
         let spec = Spec::pages(Arc::new(move |o: &mut Text, cx: &fscore::types::Cx, tok: u64| vfs_server::sysvipc::proc_show(name, cx.pid, tok, o).map_err(|e| errno(e as i32))))
             .gated(Arc::new(|a, cx: &fscore::types::Cx| Ok(match a { fscore::types::Access::Open(_) => vfs_server::sysvipc::proc_open(cx.pid), _ => 0 })));

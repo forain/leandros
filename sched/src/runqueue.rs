@@ -118,6 +118,60 @@ impl Iterator for LiveSlots {
     }
 }
 
+/// The rings a task is in (see `crate::ring`): the slots with a given key are
+/// reached without a walk over the table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RingKind {
+    /// Every task, keyed by tgid.
+    Thread = 0,
+    /// Thread-group leaders, keyed by the tgid of the parent process (`ppid`
+    /// resolved through the pid index).
+    Child = 1,
+    /// Thread-group leaders, keyed by their process group. A plain thread's own
+    /// `pgid` is not authoritative (see `current_sid_pgid`).
+    Pgrp = 2,
+    /// Thread-group leaders whose `ppid` is a thread other than its group's leader,
+    /// keyed by that `ppid` (Linux keeps `children` per thread): what an exiting
+    /// thread hands over, without a look at the other children of the process.
+    Forked = 3,
+}
+const RINGS: usize = 4;
+/// Hash buckets per ring kind.
+const RING_HEADS: usize = MAX_TASKS / 2;
+const _: () = assert!(MAX_TASKS <= crate::ring::MAX_SLOTS);
+
+/// Links of every slot, in the task-table window; grows with the slots in use.
+/// Written only under RUN_QUEUE.
+pub(crate) static LINKS: mm::tasktab::TaskArray<[crate::ring::Node; RINGS], {mm::tasktab::idx::LINKS}, MAX_TASKS> = mm::tasktab::TaskArray::new();
+
+struct RingNodes(RingKind);
+impl crate::ring::Nodes for RingNodes {
+    #[inline(always)]
+    fn node(&self, i: usize) -> &crate::ring::Node { &LINKS[i][self.0 as usize] }
+}
+
+/// Members of one ring in the order they joined it. Like [`LiveSlots`] it does not
+/// borrow the queue: the loop body may change tasks, and move or remove the
+/// member it was handed. It must not remove another one, nor outlive the
+/// RUN_QUEUE hold.
+pub struct RingWalk { kind: RingKind, at: Option<usize> }
+
+impl Iterator for RingWalk {
+    type Item = usize;
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        let i = self.at?;
+        self.at = crate::ring::Ring::<RING_HEADS>::next(&RingNodes(self.kind), i);
+        Some(i)
+    }
+}
+
+/// Ring keys the checker found wrong and repaired (`link_bad`, must stay 0).
+pub static LINK_BAD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Slots one hold of [`RunQueue::check_all`] looks at, at most.
+const CHECK_SLICE: usize = 1024;
+
 pub struct RunQueue {
     /// Private on purpose: every `&mut Task` must come from a method that
     /// maintains `maybe_ready` (`get_mut`, `find_pid_mut`, or a loop in this
@@ -164,12 +218,6 @@ pub struct RunQueue {
     pk_port: [u32; MAX_TASKS],
     pk_mask: [u64; MAX_TASKS],
     pk_deadline: [u64; MAX_TASKS],
-    /// Per slot: the tgid of the task's parent (`ppid` resolved through the
-    /// pid index), kept at every `ppid` write (`insert`, reparenting,
-    /// `de_thread`, leader take-over) via `note_ppid`; `Pid::MAX` for a
-    /// non-leader thread. `wait4` filters its run-queue scan on
-    /// it instead of dereferencing every task (lane playcost3).
-    pt_tgid: [Pid; MAX_TASKS],
     /// Deadline index (lane playcost3): a binary min-heap of
     /// `(pk_deadline, slot)` pushed by every finite `pk_deadline` write, so
     /// the poll-deadline service pops only what is due instead of walking
@@ -260,6 +308,8 @@ pub struct RunQueue {
     /// verified against `tasks[idx].pid`; a mismatch (a broken invariant)
     /// falls back to the scan rather than answer wrong.
     pid_index: [u64; PID_INDEX_SLOTS],
+    /// Heads of the rings, by `RingKind` (nodes: `LINKS`).
+    rings: [crate::ring::Ring<RING_HEADS>; RINGS],
     /// Queued real-time signal instances beyond each task's one pending
     /// slot (see `crate::rtq`). Guarded by RUN_QUEUE with the bits it
     /// complements.
@@ -283,7 +333,6 @@ impl RunQueue {
             pk_port: [u32::MAX; MAX_TASKS],
             pk_mask: [0; MAX_TASKS],
             pk_deadline: [u64::MAX; MAX_TASKS],
-            pt_tgid: [0; MAX_TASKS],
             dl_hd: [0; DL_CAP],
             dl_hi: [0; DL_CAP],
             dl_n: 0,
@@ -302,6 +351,7 @@ impl RunQueue {
             kx_row: [[0; OCC_WORDS]; 256],
             kx_bl: [[0; 4]; MAX_TASKS],
             pid_index: [0; PID_INDEX_SLOTS],
+            rings: [const { crate::ring::Ring::new() }; RINGS],
             rtq: crate::rtq::RtQueue::new(),
         }
     }
@@ -311,6 +361,72 @@ impl RunQueue {
     #[inline]
     pub fn live_slots(&self) -> LiveSlots {
         LiveSlots { bits: self.occupied, w: 0, cur: self.occupied[0] }
+    }
+
+    #[inline]
+    fn walk(&self, kind: RingKind, key: Pid) -> RingWalk {
+        RingWalk { kind, at: self.rings[kind as usize].find(&RingNodes(kind), key) }
+    }
+
+    /// Slots of the threads of group `tgid` (zombies still in the table included).
+    #[inline]
+    pub fn thread_slots(&self, tgid: Pid) -> RingWalk { self.walk(RingKind::Thread, tgid) }
+
+    /// Slots of the child processes of `tgid`, oldest first, whichever of its
+    /// threads forked them.
+    #[inline]
+    pub fn child_slots(&self, tgid: Pid) -> RingWalk { self.walk(RingKind::Child, tgid) }
+
+    /// Slots of the child processes that thread `pid`, not a group leader, forked.
+    #[inline]
+    pub fn forked_slots(&self, pid: Pid) -> RingWalk { self.walk(RingKind::Forked, pid) }
+
+    /// Slots of the processes (leaders) in process group `pgid`.
+    #[inline]
+    pub fn pgrp_slots(&self, pgid: Pid) -> RingWalk { self.walk(RingKind::Pgrp, Self::pgrp_key(pgid)) }
+
+    /// Key 0 means "in no ring", but init and what it starts before anybody calls
+    /// setpgid share group 0, which kill(0) must still reach.
+    #[inline]
+    fn pgrp_key(pgid: Pid) -> Pid { if pgid == 0 { Pid::MAX } else { pgid } }
+
+    /// The ring keys slot `i` must have, by `RingKind`: a function of its task.
+    fn ring_keys(&self, i: usize) -> [Pid; RINGS] {
+        let Some(t) = self.tasks[i].as_deref() else { return [0; RINGS] };
+        if t.pid != t.tgid { return [t.tgid, 0, 0, 0]; }
+        // No parent (init, kernel threads): do not look pid 0 up, it is not
+        // indexed and costs a walk over the table.
+        let parent = if t.ppid == 0 { 0 } else { self.find_pid(t.ppid).map_or(t.ppid, |p| p.tgid) };
+        [t.tgid, parent, Self::pgrp_key(t.pgid), if parent == t.ppid { 0 } else { t.ppid }]
+    }
+
+    /// Bring slot `i` into the rings its task belongs to. REQUIRED after every
+    /// write of `pid`, `tgid`, `ppid` or `pgid` of a task in the table.
+    pub fn relink(&mut self, i: usize) {
+        let keys = self.ring_keys(i);
+        self.set_rings(i, keys);
+    }
+
+    #[inline]
+    fn set_rings(&mut self, i: usize, keys: [Pid; RINGS]) {
+        for (r, kind) in [RingKind::Thread, RingKind::Child, RingKind::Pgrp, RingKind::Forked].into_iter().enumerate() {
+            self.rings[r].set(&RingNodes(kind), i, keys[r]);
+        }
+    }
+
+    /// Move process `i` (a leader's slot) into process group `pgid`.
+    pub fn set_pgid(&mut self, i: usize, pgid: Pid) {
+        if let Some(t) = self.tasks[i].as_deref_mut() { t.pgid = pgid; }
+        self.relink(i);
+    }
+
+    /// Thread `pid` of `tgid` is leaving the table: the children it forked name
+    /// it as `ppid`; from here on they name the process.
+    fn adopt_children_of(&mut self, pid: Pid, tgid: Pid) {
+        for i in self.forked_slots(pid) {
+            if let Some(t) = self.tasks[i].as_deref_mut() { t.ppid = tgid; }
+            self.note_ppid(i);
+        }
     }
 
     /// Snapshot iterator over the `parked` candidate set (see the field).
@@ -477,6 +593,7 @@ impl RunQueue {
         {
             let mut g = crate::cpuq::lock(target);
             crate::slot::place(i, g.place_floor());
+            g.note_leave(i);
             if crate::slot::state_of(i) == crate::slot::state_code(TaskState::Ready) { g.insert(i); }
         }
         if target != unsafe { crate::cpu_id() } && crate::cpu_is_idle(target) {
@@ -510,7 +627,8 @@ impl RunQueue {
 
     /// CPU to queue a woken task on: its home CPU if that is idle with an
     /// empty queue; else an idle CPU with an empty queue, preferring one
-    /// whose whole core is idle (SMT, as `wake_up_an_idle_cpu`); else home.
+    /// whose whole core is idle (SMT, as `wake_up_an_idle_cpu`); else home,
+    /// or the least loaded CPU while home cannot switch (`cpuq::is_held`).
     /// Lock-free peeks.
     fn select_cpu(home: usize, aff: u64) -> usize {
         let n = crate::active_cpus();
@@ -525,18 +643,21 @@ impl RunQueue {
             if crate::core_idle_except(c) { return c; }
             if fallback.is_none() { fallback = Some(c); }
         }
-        fallback.unwrap_or(home)
+        fallback.unwrap_or_else(|| if crate::cpuq::is_held(home) { Self::least_loaded(aff) } else { home })
     }
 
     /// Least-loaded CPU (queued + running) for a new task; ties → lowest.
+    /// A CPU that cannot switch (`cpuq::is_held`) is taken only when no other
+    /// is allowed: the others empty its queue, so it looks the least loaded.
     fn least_loaded(aff: u64) -> usize {
         let n = crate::active_cpus();
-        let mut best = (u32::MAX, 0usize);
+        let mut best = ((true, u32::MAX), 0usize);
         for c in 0..n {
             if !crate::slot::mask_allows(aff, c) { continue; }
             let load = crate::cpuq::NR_QUEUED[c].load(Ordering::Relaxed)
                 + (crate::cpuq::CURR[c].load(Ordering::Relaxed) != 0) as u32;
-            if load < best.0 { best = (load, c); }
+            let key = (crate::cpuq::is_held(c), load);
+            if key < best.0 { best = (key, c); }
         }
         best.1
     }
@@ -569,13 +690,14 @@ impl RunQueue {
             Some(c) if c < crate::active_cpus() && crate::slot::mask_allows(aff, c) => c,
             _ => Self::select_cpu(home, aff),
         };
-        let src_ref = g.own_ref();
+        let src_ref = g.wake_ref(idx);
         if target != home {
             drop(g);
             g = crate::cpuq::lock(target);
             // Another queue: the (slice-clamped) lag against the home queue
-            // is KEPT, credit included (cpuq `rebase`); no lift to the
-            // destination floor, which would erase it. Same queue: a
+            // is KEPT, the credit it went to sleep with included (cpuq
+            // `rebase`, `wake_ref`); no lift to the destination floor, which
+            // would erase it. Same queue: a
             // sleeper is lifted to the queue minimum (credit erased).
             crate::cpuq::rebase_to(idx, src_ref, &g);
         } else {
@@ -679,6 +801,7 @@ impl RunQueue {
         if let Some(c) = crate::slot::on_cpu(idx) { return Err(c); }
         if let Some(t) = self.tasks[idx].as_deref_mut() { t.set_state_held(new); }
         g.remove(idx);
+        g.note_leave(idx);
         Ok(())
     }
 
@@ -686,16 +809,30 @@ impl RunQueue {
     /// TASKS and every queue lock (`guards`), plus the old full-scan duties:
     /// park-hint repair and the slot checks (state and dispatch mirrors,
     /// hung-ready watchdog).
-    pub fn check_all(&mut self, guards: &[Option<crate::cpuq::RqGuard>; crate::MAX_CPUS]) {
+    ///
+    /// Looks at up to `CHECK_SLICE` tasks from bitmap word `from` on and returns
+    /// the word to go on with, `None` at the end: the caller lets go of
+    /// the locks between two slices. The queue lengths are compared only when one
+    /// slice covered the whole table, as they change between two holds.
+    pub fn check_all(&mut self, guards: &[Option<crate::cpuq::RqGuard>; crate::MAX_CPUS], from: usize) -> Option<usize> {
+        let mut seen = 0usize;
+        let mut next = None;
         let scan_ns = crate::monotonic_ns();
         let idle_cpu = crate::some_other_cpu_idle();
         let mut queued_total = [0u32; crate::MAX_CPUS];
-        for w in 0..OCC_WORDS {
+        for w in from..OCC_WORDS {
             let mut bits = self.occupied[w];
+            if seen + bits.count_ones() as usize > CHECK_SLICE { next = Some(w); break; }
+            seen += bits.count_ones() as usize;
             while bits != 0 {
                 let i = w * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let bit = 1u64 << (i % 64);
+                let keys = self.ring_keys(i);
+                if (0..RINGS).any(|r| LINKS[i][r].key() != keys[r]) {
+                    LINK_BAD.fetch_add(1, Ordering::Relaxed);
+                    self.set_rings(i, keys);
+                }
                 let t = match &self.tasks[i] { Some(t) => t, None => continue };
                 crate::slot::scan_check(i, t, scan_ns, idle_cpu, super::quiesce_filtered(t.tgid, t.pid));
                 if self.parked[w] & bit == 0 && wake_scannable(t) {
@@ -727,11 +864,13 @@ impl RunQueue {
                 }
             }
         }
+        if from != 0 || next.is_some() { return next; }
         for c in 0..crate::MAX_CPUS {
             if let Some(g) = guards[c].as_ref() {
                 if queued_total[c] != g.nr { crate::slot::RQ_BAD.fetch_add(1, Ordering::Relaxed); }
             }
         }
+        None
     }
 
     pub fn get_mut(&mut self, idx: usize) -> Option<&mut Task> {
@@ -747,10 +886,8 @@ impl RunQueue {
     /// process-level pending set, `group_exit_owner`). `&self`: the hint is
     /// atomic and no scheduling state changes.
     pub fn sig_kick_group(&self, tgid: Pid) {
-        for i in self.live_slots() {
-            if let Some(t) = self.tasks[i].as_deref() {
-                if t.tgid == tgid { t.sig_kick(); }
-            }
+        for i in self.thread_slots(tgid) {
+            if let Some(t) = self.tasks[i].as_deref() { t.sig_kick(); }
         }
     }
 
@@ -1664,19 +1801,14 @@ impl RunQueue {
         }
     }
 
-    /// Refresh slot `i`'s parent-tgid mirror from its task's `ppid`.
+    /// Refresh slot `i`'s parent-tgid mirror (`SLOT_PPID`, 0 for a thread)
+    /// and its rings from its task.
     pub fn note_ppid(&mut self, i: usize) {
-        let Some((pp, leader)) = self.tasks[i].as_deref().map(|t| (t.ppid, t.pid == t.tgid)) else { return };
-        // Threads are never waitable children: `Pid::MAX` matches no caller.
-        self.pt_tgid[i] = if !leader { Pid::MAX }
-            else { self.find_pid(pp).map(|p| p.tgid).unwrap_or(pp) };
-        crate::SLOT_PPID[i].store(if leader && self.pt_tgid[i] != Pid::MAX { self.pt_tgid[i] } else { 0 },
-                                  core::sync::atomic::Ordering::Relaxed);
+        if self.tasks[i].is_none() { return; }
+        let keys = self.ring_keys(i);
+        self.set_rings(i, keys);
+        crate::SLOT_PPID[i].store(keys[RingKind::Child as usize], core::sync::atomic::Ordering::Relaxed);
     }
-
-    /// Slot `i`'s parent tgid, as last recorded by `note_ppid`.
-    #[inline]
-    pub fn parent_tgid_hint(&self, i: usize) -> Pid { self.pt_tgid[i] }
 
     /// Push `(d, slot)` onto the deadline index (no-op for `u64::MAX` or
     /// while the index is off). A full heap is compacted; still full turns
@@ -1820,6 +1952,8 @@ impl RunQueue {
             self.listening[idx / 64] &= !(1u64 << (idx % 64));
             self.pk_port[idx] = u32::MAX;
             self.wx_sync(idx);
+            self.set_rings(idx, [0; RINGS]);
+            if task.pid != task.tgid { self.adopt_children_of(task.pid, task.tgid); }
             self.index_remove(task.pid);
             // Its queued RT signals die with it: nothing can dequeue them,
             // and the pid may be handed out again.

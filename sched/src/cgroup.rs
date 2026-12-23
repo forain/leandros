@@ -552,7 +552,7 @@ pub fn migrate_tgid(tgid: u32, dst: CgId, scope: CgId) -> isize {
     let mut rq = crate::RUN_QUEUE.lock();
     let mut src: Option<CgId> = None;
     let mut n = 0u32;
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get(i) {
             if t.tgid == tgid { src.get_or_insert(t.cgroup); if t.cgroup != dst { n += 1; } }
         }
@@ -570,7 +570,7 @@ pub fn migrate_tgid(tgid: u32, dst: CgId, scope: CgId) -> isize {
         a = parent(a);
     }
     let (kills, now) = (KILLS.load(Acquire), crate::monotonic_ns());
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         let Some(t) = rq.get_mut(i) else { continue };
         if t.tgid != tgid || t.cgroup == dst { continue; }
         // The time used so far stays with the old cgroup (Linux: usage is not moved).

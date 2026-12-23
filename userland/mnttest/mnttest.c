@@ -3628,8 +3628,11 @@ static int bpin_case(int m) {
     return 0;
 }
 /* bindpin2: gc credentials, NOREPLACE hidden names, real nlink. */
+/* The file is for the administrator only: a caller that kept a saved uid of 0 takes root back for the read. */
 static long bp2_stat(const char *key) {
-    static char b[16384]; if (slurp("/proc/mntselftest", b, sizeof b) <= 0) return -1;
+    static char b[16384]; uid_t e = geteuid(); if (e && seteuid(0)) return -1;
+    int n = slurp("/proc/mntselftest", b, sizeof b);
+    if ((e && seteuid(e)) || n <= 0) return -1;
     char *q = strstr(b, key); return q ? atol(q + strlen(key)) : -1;
 }
 /* m=0: a file owned by uid 1000 in sticky /tmp is bound then unlinked by root;
@@ -3652,7 +3655,7 @@ static int bp2_gc_case(int m) {
      * itself run the gc and hide the bug. */
     pid_t c = fork();
     if (c == 0) {
-        if (setgid(1001) || setuid(1001)) _exit(99);
+        if (setgid(1001) || setresuid(1001, 1001, 0)) _exit(99);
         stat(dst, &st); stat(dst, &st);
         int left = bpin_find_orphan("/tmp") - base;
         if (left != 0) { printf("  bp2gc: hidden name left after non-owner gc (%d)\n", left); _exit(10); }

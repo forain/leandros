@@ -5135,7 +5135,7 @@ impl Drop for MustFinish { fn drop(&mut self) { sched::ksync::must_finish_end();
 /// The caller holds something it must give back itself (`ksync::must_finish_begin`)
 /// and its process is ending or being stopped, which waits for it.
 fn must_leave() -> bool {
-    sched::ksync::klocks_held(sched::current_pid()) != 0 && sched::signal::stop_or_exit_pending()
+    sched::ksync::current_klocks() != 0 && sched::signal::stop_or_exit_pending()
 }
 
 /// Default busy-spin budget of a GPU fence wait, us (Linux i915 busywaits

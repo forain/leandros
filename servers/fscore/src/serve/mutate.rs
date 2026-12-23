@@ -89,6 +89,9 @@ impl Serve {
     /// (`gate`): +i is EPERM for everything, +a for a non-append write and for resizing changes.
     pub fn kill_priv_g(&self, host: &dyn Host, ino: u64, c: &xattr::Cred, cx: &Cx, gate: ModGate) -> R<()> {
         if self.is_ro() { return Ok(()); }
+        self.retry_same(|| self.kill_priv_once(host, ino, c, cx, gate).map_err(Wr::E)).map_err(|w| match w { Wr::E(e) => e, Wr::Redirect => EIO })
+    }
+    fn kill_priv_once(&self, host: &dyn Host, ino: u64, c: &xattr::Cred, cx: &Cx, gate: ModGate) -> R<()> {
         let v = self.iview(host, ino, None, None)?;
         let at = v.attr.attributes;
         if at & (ATTR_IMMUTABLE | ATTR_APPEND) != 0 {
@@ -101,7 +104,7 @@ impl Serve {
         let k = xattr::setid_kill_bits_c(&fm(&v), c) as u32;
         if k == 0 { return Ok(()); }
         let kcx = Cx { _rsvd: cx._rsvd | crate::types::CX_KILLPRIV, ..*cx };
-        let r = self.fs.setattr(Ino(ino), &SetAttr { mask: sa::MODE, mode: (v.attr.mode & 0o7777) & !k, ..SetAttr::default() }, &kcx);
+        let r = self.fs.setattr(Ino(ino), &self.checked(SetAttr { mask: sa::MODE, mode: (v.attr.mode & 0o7777) & !k, ..SetAttr::default() }, &v), &kcx);
         self.drop_inode(ino);
         r.map(|_| ())
     }
@@ -172,6 +175,22 @@ impl Serve {
         if self.noperm || c.euid == n.v.attr.uid || c.cap_inode(xattr::CAP_FOWNER, n.v.attr.uid, n.v.attr.gid) { Ok(()) } else { Err(Wr::E(EPERM)) }
     }
 
+    /// `sa`, to be made only while the inode is as in `v`, by which the caller's rights were checked. A FUSE server cannot do
+    /// that: it gets the plain change.
+    fn checked(&self, sa: SetAttr, v: &IView) -> SetAttr {
+        if self.info.features.has(FsFeatures::REMOTE) { sa } else { sa.if_same(&v.attr) }
+    }
+    /// Look, check and change again when a [`checked`](Self::checked) change came too late.
+    fn retry_same<T>(&self, f: impl Fn() -> Result<T, Wr>) -> Result<T, Wr> {
+        let mut left = if self.info.features.has(FsFeatures::REMOTE) { 0 } else { 1000 };
+        loop {
+            match f() {
+                Err(Wr::E(EAGAIN)) if left > 0 => left -= 1,
+                r => return r,
+            }
+        }
+    }
+
     /// `setattr_node` for a path (`pth`) or open-descriptor argument: the descriptor's handle goes along (FUSE FATTR_FH).
     fn setattr_node_arg(&self, host: &dyn Host, msg: &Message, pth: bool, n: &Node, sa: &SetAttr, cx: &Cx) -> Result<i64, Wr> {
         let fh = if pth { None } else { self.file_info(arg(msg, 0)).map(|t| t.2) };
@@ -193,12 +212,16 @@ impl Serve {
     /// A remote filesystem's server decides that itself.
     fn acl_drop_sgid(&self, n: &Node, c: &xattr::Cred, cx: &Cx) -> R<()> {
         if self.info.features.has(FsFeatures::REMOTE) || self.noperm { return Ok(()); }
-        let at = self.fs.getattr(Ino(n.ino))?;
+        self.retry_same(|| self.acl_drop_sgid_once(n.ino, c, cx).map_err(Wr::E)).map_err(|w| match w { Wr::E(e) => e, Wr::Redirect => EIO })
+    }
+    fn acl_drop_sgid_once(&self, ino: u64, c: &xattr::Cred, cx: &Cx) -> R<()> {
+        let at = self.fs.getattr(Ino(ino))?;
         let cur = at.mode & 0o7777;
         let mode = xattr::chmod_filter_mode_c(c, &xattr::FileMeta { mode: at.mode as u16, uid: at.uid, gid: at.gid }, cur);
         if mode == cur { return Ok(()); }
-        // (as the caller: who may set the ACL may change the mode, and `CX_KILLPRIV` keeps set-gid without group execute)
-        self.fs.setattr(Ino(n.ino), &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, cx).map(|_| ())
+        if c.euid != at.uid && !c.cap_inode(xattr::CAP_FOWNER, at.uid, at.gid) { return Err(EPERM); }
+        // (as the caller: `CX_KILLPRIV` keeps set-gid without group execute)
+        self.fs.setattr(Ino(ino), &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }.if_same(&at), cx).map(|_| ())
     }
 
     pub(super) fn mutate(&self, host: &dyn Host, msg: &Message, c: &xattr::Cred, cx: &Cx) -> Option<Message> {
@@ -444,15 +467,15 @@ impl Serve {
                 }
                 Ok(0)
             })(),
-            VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD => (|| {
+            VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD => self.retry_same(|| {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FCHMOD, msg.tag == VFS_CHMOD)?;
                 if msg.tag == VFS_LCHMOD && n.v.attr.kind() == S_IFLNK { return Err(Wr::E(EOPNOTSUPP)); }
                 self.owner_or_root(c, &n)?;
                 // S_ISGID needs membership of the file's group (or CAP_FSETID).
                 let mode = xattr::chmod_filter_mode_c(c, &fm(&n.v), a(1) as u32 & 0o7777);
-                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHMOD, &n, &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, cx)
-            })(),
-            VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN => (|| {
+                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHMOD, &n, &self.checked(SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &n.v), cx)
+            }),
+            VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN => self.retry_same(|| {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FCHOWN, msg.tag == VFS_CHOWN)?;
                 let (u, g) = (a(1) as u32, a(2) as u32);
                 let mut m = 0;
@@ -487,8 +510,8 @@ impl Serve {
                     }
                 }
                 if m == 0 { return Ok(0); }
-                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHOWN, &n, &SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, &kcx)
-            })(),
+                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHOWN, &n, &self.checked(SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, &n.v), &kcx)
+            }),
             VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS => (|| {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FUTIMENS, msg.tag == VFS_UTIMENS)?;
                 let explicit = a(5) & UTIMENS_EXPLICIT != 0;

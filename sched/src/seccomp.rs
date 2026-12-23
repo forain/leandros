@@ -239,7 +239,7 @@ pub fn set_mode_filter(flags: u32, fprog: usize) -> isize {
     // sibling reads its own slot (the per-CPU mirror points at the slot, not
     // the head), so a swap here is seen at its next syscall entry.
     let mut targets: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
-    for i in rq.live_slots() {
+    for i in rq.thread_slots(tgid) {
         let Some(o) = rq.get(i) else { continue };
         if o.tgid != tgid || o.pid == me { continue; }
         match o.seccomp.mode() {

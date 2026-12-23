@@ -178,7 +178,7 @@ fn visit(tgid: Pid, f: &mut impl FnMut(&mut mm::vmm::AddressSpace) -> usize) -> 
     // The leader went away since it was listed: a thread of the group may still run in the space.
     let member = {
         let rq = RUN_QUEUE.lock();
-        rq.live_slots().filter_map(|i| rq.get(i)).find(|t| t.tgid == tgid && t.address_space.is_some()).map(|t| t.pid)
+        rq.thread_slots(tgid).filter_map(|i| rq.get(i)).find(|t| t.tgid == tgid && t.address_space.is_some()).map(|t| t.pid)
     };
     member.and_then(|p| crate::with_address_space_mut(p, |a| f(a))).unwrap_or(0)
 }

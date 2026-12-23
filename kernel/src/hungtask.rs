@@ -62,7 +62,7 @@ fn describe_pid(s: &mut String, pid: u32) {
             let _ = write!(s, " state {}", b.state as char);
             if let Some(c) = b.on_cpu { let _ = write!(s, " on cpu{}", c); }
             if let Some(ch) = b.blocked_on { let _ = write!(s, " wchan {:#x}", ch); }
-            let _ = write!(s, " klocks {}", sched::ksync::klocks_held(pid));
+            let _ = write!(s, " klocks {}", b.klocks);
         }
         None => { let _ = write!(s, " GONE (no such task: the lock is LEAKED)"); }
     }
