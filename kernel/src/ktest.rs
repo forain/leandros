@@ -2419,6 +2419,7 @@ fn t_kmodload() -> T {
     let bid = kmod::buildid::build_id();
     let slot_a = (kmodwin::BASE + kmodwin::TEST_SLOT_OFF) as u64;
     let slot_b = slot_a + kmodwin::SLOT_ALIGN as u64;
+    let base_pages = kmodwin::present_pages();
     let ping = exports::lookup("kapi_ktest_ping");
     t.check(ping.is_some(), "kapi_ktest_ping found by KSYMTAB walk");
     let ping = ping.unwrap_or(0) as u64;
@@ -2432,6 +2433,9 @@ fn t_kmodload() -> T {
     let id = kmod::load_image(&ok_img, Source::Ktest);
     t.check(id.is_ok(), "load_image Ok");
     let id = id.unwrap_or(kmod_abi::KmodId(0));
+    // The image has three segments (header and rodata, text, data and bss) of less than a page each.
+    let mapped = kmodwin::present_pages();
+    t.check(mapped == base_pages + 3, &format!("the module maps its 3 pages and no more ({} -> {})", base_pages, mapped));
     let (c1, own, csz, abi, _cl) = exports::ping_state();
     t.check(c1 == c0 + 1, "init ran once (ping +1)");
     t.check(own == id.0 && csz == 48 && abi == 1, "init got the right ctx (owner, size 48, abi 1)");
@@ -2558,6 +2562,9 @@ fn t_kmodload() -> T {
     let mut left = false;
     kmod::for_each(&mut |m| { if kmod::name_str(&m.name) == "kt_fail" { left = true; } });
     t.check(!left, "failed module dropped from the registry");
+    // The one live module stays; everything else this test loaded is gone again.
+    let end_pages = kmodwin::present_pages();
+    t.check(end_pages == base_pages + 3, &format!("no window page leaked ({} at the start, 3 of kt_ok, {} now)", base_pages, end_pages));
     t
 }
 
