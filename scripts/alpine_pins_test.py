@@ -540,6 +540,49 @@ class Generated(Base):
             self.assertIn("rm -f apkpkgs-gen-x86_64-%d" % os.getpid(), f.read())
 
 
+class Records(unittest.TestCase):
+    """Records of /lib/apk/db/installed against what apk 3.0.11 wrote for the same members (shadow-subids, tzdata)."""
+
+    def stanza(self, members, **kw):
+        def gz(entries):
+            b = io.BytesIO()
+            with tarfile.open(fileobj=b, mode="w", format=tarfile.PAX_FORMAT) as t:
+                for name, data, more in entries:
+                    ti = tarfile.TarInfo(name)
+                    ti.size = len(data)
+                    for k, v in more.items():
+                        setattr(ti, k, v)
+                    t.addfile(ti, io.BytesIO(data))
+            return gzip.compress(b.getvalue())
+        with tempfile.NamedTemporaryFile(suffix=".apk") as f:
+            f.write(gz([("sig", b"", {})]) + gz([(".PKGINFO", b"pkgname = t\npkgver = 1-r0\narch = x86_64\n", {})]) + gz(members))
+            f.flush()
+            return lk.apkdb.apk_stanza(f.name, **kw).decode().split("\n")
+
+    def test_hard_link_has_the_hash_of_its_target(self):
+        got = self.stanza([("z/Abidjan", b"zone", {}), ("z/Accra", b"", {"type": tarfile.LNKTYPE, "linkname": "z/Abidjan"}),
+                           ("z/Link", b"", {"type": tarfile.SYMTYPE, "linkname": "Accra", "mode": 0o777})])
+        sums = {got[i][2:]: next(x for x in got[i:] if x.startswith("Z:")) for i in range(len(got)) if got[i].startswith("R:")}
+        self.assertEqual(sums["Accra"], sums["Abidjan"])
+        self.assertEqual(sums["Abidjan"], "Z:" + lk.apkdb._b64sha1(b"zone"))
+        self.assertEqual(sums["Link"], "Z:" + lk.apkdb._b64sha1(b"Accra"))
+        self.assertNotIn("f:x", got)
+
+    def test_mode_of_the_image(self):
+        got = self.stanza([("sbin/unix_chkpwd", b"elf", {"mode": 0o2755, "gid": 42}), ("sbin/x", b"elf", {"mode": 0o2755, "gid": 42})],
+                          modes={"/sbin/unix_chkpwd": 0o4755})
+        self.assertEqual(got[got.index("R:unix_chkpwd") + 1], "a:0:0:4755")
+        self.assertEqual(got[got.index("R:x") + 1], "a:0:42:2755")
+
+    def test_capabilities(self):
+        cap = bytes.fromhex("0100000240000000000000000000000000000000").decode("utf-8", "surrogateescape")
+        got = self.stanza([("bin/newgidmap", b"elf", {"mode": 0o755, "pax_headers": {"SCHILY.xattr.security.capability": cap}}),
+                           ("bin/plain", b"elf", {"mode": 0o755})])
+        self.assertIn("a:0:0:755:Q1LAjYo6BkscfVNwuBGd4r6T2QIgM=", got)
+        self.assertIn("a:0:0:755", got)
+        self.assertLess(got.index("f:x"), got.index("F:bin"))      # the image has no attributes: apk audit must know
+
+
 class Versions(unittest.TestCase):
     def test_order(self):
         """Results of `apk version -t`."""
