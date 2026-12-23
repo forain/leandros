@@ -63,6 +63,11 @@
  *                        last thread's raw exit (real-time signal, counted)
  *   pdeathsig_exec / _exec_thread
  *                        execve ends the thread that forked the child: once
+ *   core_dump            a crash with RLIMIT_CORE set leaves an ELF core file
+ *                        with every thread's registers and the memory; none
+ *                        with limit 0, for a process that is not dumpable and
+ *                        for SIGTERM; WCOREDUMP and CLD_DUMPED say which
+ *   core_pattern         %p, %s, %e and %% in the name            [root]
  *   stop_leaderless      SIGSTOP/SIGCONT of a child whose leader pthread_exited:
  *                        WUNTRACED/WCONTINUED + SIGCHLD CLD_STOPPED/CONTINUED
  *   stop_thread_sigchld  a worker thread takes SIGTSTP: the parent (not the
@@ -76,6 +81,7 @@
  */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -1553,6 +1559,148 @@ static void pdeathsig_exec(int from_thread) {
     if (a[5].got != 0) { fail(n, "the exec'ing thread's child got %d (want 0)", a[5].got); return; }
     if (a[5].ppid != p || b[5].ppid != p) { fail(n, "parents %d and %d, not %d", a[5].ppid, b[5].ppid, (int)p); return; }
     pass(n);
+}
+
+/* ---- core files */
+#define CORE_MAGIC 0x636f7265c0de5a5aull
+static volatile uint64_t core_word = 0;
+static void *core_idle(void *a) { (void)a; for (;;) pause(); }
+static void *core_spin(void *a) { volatile unsigned long *n = a; for (;;) ++*n; }
+
+/* A child in `dir` that ends by `sig` (0: a bad store) with RLIMIT_CORE `lim`; its wait status, or -1. `secret`: where it
+ * put a page with MADV_DONTDUMP. */
+static int core_child(const char *dir, int sig, rlim_t lim, int dumpable, uintptr_t *secret, siginfo_t *si, pid_t *who) {
+    int fd[2];
+    if (pipe2(fd, O_CLOEXEC)) return -1;
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        struct rlimit r;
+        if (chdir(dir) || getrlimit(RLIMIT_CORE, &r)) _exit(90);
+        r.rlim_cur = lim;
+        if (setrlimit(RLIMIT_CORE, &r)) _exit(91);
+        prctl(PR_SET_DUMPABLE, dumpable);
+        core_word = CORE_MAGIC;
+        uint64_t *s = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (s == MAP_FAILED || madvise(s, 4096, MADV_DONTDUMP)) _exit(92);
+        s[0] = ~CORE_MAGIC;
+        /* Much address space that nobody touches: it costs nothing in the file. */
+        if (mmap(NULL, 1ul << 32, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) == MAP_FAILED) _exit(93);
+        uintptr_t at = (uintptr_t)s;
+        if (write(fd[1], &at, sizeof at) != sizeof at) _exit(94);
+        static unsigned long spun;
+        pthread_t t;
+        pthread_create(&t, NULL, core_idle, NULL);
+        pthread_create(&t, NULL, core_spin, &spun);
+        while (!*(volatile unsigned long *)&spun) usleep(1000);
+        signal(sig ? sig : SIGSEGV, SIG_DFL);
+        if (sig) raise(sig); else *(volatile int *)8 = 1;
+        _exit(95);
+    }
+    close(fd[1]);
+    uintptr_t at = 0;
+    if (read(fd[0], &at, sizeof at) != sizeof at) at = 0;
+    close(fd[0]);
+    if (secret) *secret = at;
+    if (who) *who = p;
+    int ms = 0, st;
+    memset(si, 0, sizeof *si);
+    while (ms < 60000 && waitid(P_PID, p, si, WEXITED | WNOWAIT | WNOHANG) == 0 && si->si_pid == 0) { usleep(10000); ms += 10; }
+    if (si->si_pid == 0) kill(p, SIGKILL);
+    return waitpid(p, &st, 0) == p && si->si_pid ? st : -1;
+}
+
+/* The word at `va` in the core file, or 0: not in it. */
+static uint64_t core_at(int fd, const Elf64_Ehdr *e, uintptr_t va) {
+    for (int i = 0; i < e->e_phnum; i++) {
+        Elf64_Phdr h;
+        uint64_t w = 0;
+        if (pread(fd, &h, sizeof h, e->e_phoff + (off_t)i * sizeof h) != sizeof h) return 0;
+        if (h.p_type != PT_LOAD || va < h.p_vaddr || va + 8 > h.p_vaddr + h.p_filesz) continue;
+        return pread(fd, &w, 8, h.p_offset + (va - h.p_vaddr)) == 8 ? w : 0;
+    }
+    return 0;
+}
+
+static void core_dump(void) {
+    const char *n = "core_dump";
+    char dir[] = "/tmp/coreXXXXXX", path[64];
+    char pat[8] = "";
+    int f = open("/proc/sys/kernel/core_pattern", O_RDONLY);
+    if (f < 0 || read(f, pat, 7) < 4) { if (f >= 0) close(f); skip(n, "no core_pattern"); return; }
+    close(f);
+    if (strcmp(pat, "core\n")) { skip(n, "core_pattern is not \"core\""); return; }
+    if (!mkdtemp(dir)) { fail(n, "mkdtemp: %s", strerror(errno)); return; }
+    snprintf(path, sizeof path, "%s/core", dir);
+    siginfo_t si;
+    char why[160] = "";
+    static const struct { int sig; rlim_t lim; int dumpable; } none[] = {
+        { SIGABRT, 0, 1 }, { SIGABRT, RLIM_INFINITY, 0 }, { SIGTERM, RLIM_INFINITY, 1 } };
+    for (int i = 0; i < 3 && !*why; i++) {
+        int st = core_child(dir, none[i].sig, none[i].lim, none[i].dumpable, NULL, &si, NULL);
+        if (st != none[i].sig || si.si_code != CLD_KILLED) snprintf(why, sizeof why, "case %d: status %#x code %d", i, st, si.si_code);
+        else if (access(path, F_OK) == 0) snprintf(why, sizeof why, "case %d left a file", i);
+    }
+    static char notes[1 << 20];
+    static const int sigs[] = { 0, SIGABRT };
+    for (int i = 0; i < 2 && !*why; i++) {
+        int want = sigs[i] ? sigs[i] : SIGSEGV, fd = -1;
+        uintptr_t secret = 0;
+        int st = core_child(dir, sigs[i], RLIM_INFINITY, 1, &secret, &si, NULL);
+        struct stat s;
+        Elf64_Ehdr e;
+        Elf64_Phdr h;
+        if (!WIFSIGNALED(st) || WTERMSIG(st) != want || !WCOREDUMP(st) || si.si_code != CLD_DUMPED || si.si_status != want)
+            snprintf(why, sizeof why, "signal %d: status %#x code %d status %d", want, st, si.si_code, si.si_status);
+        else if ((fd = open(path, O_RDONLY)) < 0 || fstat(fd, &s)) snprintf(why, sizeof why, "no file: %s", strerror(errno));
+        else if ((s.st_mode & 07777) != 0600 || s.st_uid != geteuid()) snprintf(why, sizeof why, "mode %o uid %d", s.st_mode, (int)s.st_uid);
+        else if (pread(fd, &e, sizeof e, 0) != sizeof e || memcmp(e.e_ident, ELFMAG, 4) || e.e_type != ET_CORE || e.e_phnum < 3
+                 || pread(fd, &h, sizeof h, e.e_phoff) != sizeof h || h.p_type != PT_NOTE || h.p_filesz > sizeof notes
+                 || pread(fd, notes, h.p_filesz, h.p_offset) != (ssize_t)h.p_filesz) snprintf(why, sizeof why, "not a core file");
+        else {
+            int regs = 0, fp = 0, info = 0, aux = 0, files = 0, sig0 = 0;
+            for (size_t o = 0; o + 12 <= h.p_filesz;) {
+                Elf64_Nhdr *x = (void *)(notes + o);
+                char *d = notes + o + 12 + ((x->n_namesz + 3) & ~3u);
+                if (x->n_type == NT_PRSTATUS) { if (!regs++) memcpy(&sig0, d, 4); }
+                else if (x->n_type == NT_PRFPREG) fp++;
+                else if (x->n_type == NT_AUXV) aux++;
+                else if (x->n_type == 0x53494749) memcpy(&info, d, 4);
+                else if (x->n_type == 0x46494c45) files++;
+                o += 12 + ((x->n_namesz + 3) & ~3u) + ((x->n_descsz + 3) & ~3u);
+            }
+            if (regs != 3 || fp != 3 || sig0 != want || info != want || aux != 1 || files != 1)
+                snprintf(why, sizeof why, "notes: regs %d fp %d signals %d %d auxv %d files %d", regs, fp, sig0, info, aux, files);
+            else if (core_at(fd, &e, (uintptr_t)&core_word) != CORE_MAGIC) snprintf(why, sizeof why, "the memory is not in it");
+            else if (!secret || core_at(fd, &e, secret)) snprintf(why, sizeof why, "MADV_DONTDUMP memory is in it");
+            else if (s.st_blocks > (64 << 20) / 512) snprintf(why, sizeof why, "%lld blocks", (long long)s.st_blocks);
+        }
+        if (fd >= 0) close(fd);
+        /* The second file takes the place of the first. */
+    }
+    unlink(path);
+    if (rmdir(dir) && !*why) snprintf(why, sizeof why, "rmdir: %s", strerror(errno));
+    if (*why) fail(n, "%s", why); else pass(n);
+}
+
+static void core_pattern(void) {
+    const char *n = "core_pattern", *f = "/proc/sys/kernel/core_pattern";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    char old[160] = "", dir[] = "/tmp/corepXXXXXX", name[200], want[200];
+    int fd = open(f, O_RDWR);
+    ssize_t l = fd < 0 ? -1 : read(fd, old, sizeof old - 1);
+    if (l <= 0) { if (fd >= 0) close(fd); skip(n, "no core_pattern"); return; }
+    if (!mkdtemp(dir)) { close(fd); fail(n, "mkdtemp: %s", strerror(errno)); return; }
+    int w = snprintf(name, sizeof name, "%s/%%e.%%s.%%p%%%%", dir);
+    siginfo_t si;
+    pid_t p = 0;
+    int ok = pwrite(fd, name, w, 0) == w, st = ok ? core_child("/", SIGQUIT, RLIM_INFINITY, 1, NULL, &si, &p) : -1;
+    if (pwrite(fd, old, l, 0) != l) fail(n, "the old pattern could not be set again");
+    close(fd);
+    snprintf(want, sizeof want, "%s/proctest.%d.%d%%", dir, SIGQUIT, (int)p);
+    int there = unlink(want) == 0;
+    if (rmdir(dir) || !ok || !there || !WCOREDUMP(st)) fail(n, "set %d, status %#x, file %s: %s", ok, st, want, there ? "there" : "missing");
+    else pass(n);
 }
 
 /* ---- stop/continue reports of a child whose leader pthread_exited (L5.12a) */
@@ -3272,6 +3420,8 @@ int main(int argc, char **argv) {
     pdeathsig_once();
     pdeathsig_exec(0);
     pdeathsig_exec(1);
+    core_dump();
+    core_pattern();
     stop_leaderless();
     stop_thread_sigchld();
     clone_fs_threads(dirs[0]);

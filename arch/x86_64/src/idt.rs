@@ -831,7 +831,7 @@ fn smap_violation(frame: &mut sched::context::UserFrame, cr2: u64, smep: bool) {
     serial_str(b" addr 0x"); serial_hex64(cr2);
     serial_str(b" PID=0x"); serial_hex64(sched::current_pid() as u64);
     serial_str(b"\r\n");
-    if probe { sched::exit_group_signal(SIGSEGV); }
+    if probe { sched::exit_group_signal_in_kernel(SIGSEGV); }
     panic!("{} violation at {:#x} addr {:#x}", if smep { "SMEP" } else { "SMAP" }, frame.rip, cr2);
 }
 
@@ -927,7 +927,7 @@ extern "C" fn fault_common(frame: *mut sched::context::UserFrame, vector: u64, e
                 serial_str(b"[EXC] released locks held at the fault: mask=0x"); serial_hex64(held as u64);
                 serial_str(b"\r\n");
             }
-            sched::exit_group_signal(SIGSEGV);
+            sched::exit_group_signal_in_kernel(SIGSEGV);
         }
     }
 

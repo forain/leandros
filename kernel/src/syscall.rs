@@ -37,6 +37,8 @@ use mm::paging::PageFlags;
 use elf;
 use vfs_server as vfs;
 /// Sync-file / dma-buf fence ioctls (fd-minting, so answered here like PRIME).
+#[path = "coredump.rs"]
+mod coredump;
 #[path = "syncfile_ioctl.rs"]
 mod syncfile_ioctl;
 #[path = "sysvipc.rs"]
@@ -745,6 +747,7 @@ fn mmap_caps_get(port: u32, file_id: u64) -> [Option<usize>; 2] {
 /// Called once from kernel init, before userspace starts.
 pub fn init_exec_file_backing() {
     sysvipc::init();
+    sched::coredump::set_hook(coredump::write);
     mm::vmm::set_file_backing_hooks(exec_file_read, exec_file_retain, exec_file_release);
     mm::vmm::set_device_vma_hooks(drivers::drm_device_interface::hostvis_vma_retain,
                                   drivers::drm_device_interface::hostvis_vma_release);
@@ -7291,8 +7294,10 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     const MADV_DONTNEED: usize = 4;
     const MADV_DONTFORK: usize = 10;
     const MADV_DOFORK: usize = 11;
+    const MADV_DONTDUMP: usize = 16;
+    const MADV_DODUMP: usize = 17;
     // Linux looks at the advice before the range.
-    if !matches!(advice, 0..=2 | MADV_DONTNEED | MADV_DONTFORK | MADV_DOFORK) {
+    if !matches!(advice, 0..=2 | MADV_DONTNEED | MADV_DONTFORK | MADV_DOFORK | MADV_DONTDUMP | MADV_DODUMP) {
         let r = abi_noop::madvise(advice);
         return if r != 0 { r as isize } else if addr & 0xFFF != 0 { -22 } else { 0 };
     }
@@ -7303,6 +7308,10 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
             Some(e) => e,
             None    => -22,
         };
+    }
+    // What stays out of a core file.
+    if (advice == MADV_DONTDUMP || advice == MADV_DODUMP) && len != 0 {
+        return with_current_address_space_mut(|as_| as_.set_mark(addr, len, mm::vmm::MAP_DONTDUMP, advice == MADV_DONTDUMP)).unwrap_or(-22);
     }
     // Fault-around hints: MADV_NORMAL 0, RANDOM 1, SEQUENTIAL 2.
     if advice <= 2 && len != 0 {
@@ -8950,6 +8959,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         (33, vdso_base as u64),
         (0,  0),                                    // AT_NULL
     ];
+    new_as.auxv = user_sp + w * W; // for a core file
     for &(k, v) in auxv {
         write64(w * W, k); w += 1;
         write64(w * W, v); w += 1;

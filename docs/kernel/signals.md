@@ -109,6 +109,10 @@ The dispatcher records `(nr, a0)` per CPU (`note_syscall_restart`, with a "no-ha
 
 `rt_sigsuspend` installs a temporary mask and parks the caller's own mask in `Task::saved_sigmask`; the signal that ends the wait is delivered under the temporary mask and the handler frame's `uc_sigmask` puts the old one back. `ppoll`, `pselect6`, `epoll_pwait` and `epoll_pwait2` with a sigmask use the same mechanism (`masked_timed_wait`, Linux `set_user_sigmask` + `poll_select_finish`); any other result restores the caller's mask at once, so a signal only the temporary mask unblocked stays pending. Only a handler frame clears `saved_sigmask` — it used to be cleared whenever any signal was picked, so an ignored signal or a stop during a masked `ppoll`/`sigsuspend` left the temporary mask installed for good. `pause()` keeps the current mask (it used to install an empty one); `rt_sigsuspend(NULL)` is `EFAULT`; `rt_sigtimedwait` returns `EINTR` when some *other* handled signal arrives.
 
+### Core files
+
+A signal whose default action is "core" writes an ELF core file when the soft `RLIMIT_CORE` is at least a page (it starts at 0, so nothing is written unless asked for) and the process is dumpable. [`sched/src/coredump.rs`](../../sched/src/coredump.rs) decides and holds the process still: the thread that takes the signal has claimed the end of the process, the others park on their way to user mode, and once none is on a CPU their registers are at the top of their kernel stacks. [`kernel/src/coredump.rs`](../../kernel/src/coredump.rs) writes the file with the rights of that thread: named by `/proc/sys/kernel/core_pattern`, mode 0600, created anew and never through a link. In it are the notes gdb reads (registers of every thread, `siginfo`, auxiliary vector, mapped files), anonymous memory, written private file mappings and the first page of mapped ELF files, but nothing under `MADV_DONTDUMP`. Untouched pages are holes. Only a SIGKILL cuts it short. A fault inside the kernel on a bad user pointer writes none, since locks may be held there. Test: `proctest core_dump`, `core_pattern`.
+
 ### Job-control stops
 
 A real `Stopped` task state, not a terminate (`61f8bcd`):
@@ -150,7 +154,7 @@ Ctrl-T's task dump prints a stopped task as state `T` (see [../development/debug
 
 ## Limitations and open work
 
-- No core dumps; `WCOREDUMP` is never set.
+- Core files: `core_pattern` takes no pipe to a program (`|...` is EINVAL), there is no `/proc/<pid>/coredump_filter`, and a process without a free descriptor or on a file system without owners and modes leaves none.
 - `SIGEV_THREAD` has no kernel meaning (libc builds it on `SIGEV_THREAD_ID`); it is accepted and never signals.
 - `TIOCSIG` on a pty takes the signal number by value, as Linux does (it was read through a pointer until lane tiocsig, 2026-10-24).
 - A default-kill signal that arrives while a non-leader `execve` is de-threading is forwarded to the exec rather than dropped; see [processes.md](processes.md#exec-fatal-signals-and-clone-racing-a-group-exit).

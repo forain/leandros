@@ -308,8 +308,10 @@ pub const NOFILE_DEFAULT_MAX: u64 = 524_288;
 /// RLIMIT_SIGPENDING is a quarter of the real-time signal queue (see `rtq`).
 /// RLIMIT_MSGQUEUE is Linux's default, for the message queues a user has made.
 /// RLIMIT_NOFILE starts at soft 1024 / hard 524288 and is enforced by the fd tables.
+/// RLIMIT_CORE is soft 0, as on Linux: a core file only for who asks for it.
 pub const RLIMIT_DEFAULTS: [[u64; 2]; RLIM_NLIMITS] = {
     let mut l = [[RLIM_INFINITY, RLIM_INFINITY]; RLIM_NLIMITS];
+    l[RLIMIT_CORE] = [0, RLIM_INFINITY];
     l[RLIMIT_NPROC] = [crate::runqueue::MAX_PROCESSES as u64, crate::runqueue::MAX_PROCESSES as u64];
     l[RLIMIT_SIGPENDING] = [crate::rtq::PER_USER, crate::rtq::PER_USER];
     l[RLIMIT_MSGQUEUE] = [819_200, 819_200];
@@ -474,7 +476,10 @@ pub struct Task {
     /// group kill runs; read back by `wait_scan` and the reap paths so
     /// `wait4` can report `WIFSIGNALED`/`WTERMSIG` instead of a normal exit
     /// with the shell's `128 + signo` code. Valid only when `state == Zombie`.
+    /// With bit 7 set it left a core file (`coredump::DUMPED`).
     pub term_signal:  u8,
+    /// On the leader: the thread that writes the process's core file now, or 0 (`coredump`).
+    pub core_by:      Pid,
     /// Dedicated reply port for sys_call.  Allocated at spawn; freed on exit.
     /// `u32::MAX` = not yet allocated.
     pub reply_port:   u32,
@@ -978,6 +983,7 @@ impl Task {
             address_space: None,
             exit_code: 0,
             term_signal: 0,
+            core_by: 0,
             reply_port: u32::MAX,
             ppid: 0,
             tgid: pid,
@@ -1252,6 +1258,7 @@ impl Task {
 
         let term_signal_ptr = (dest as usize + core::mem::offset_of!(Task, term_signal)) as *mut u8;
         core::ptr::write_volatile(term_signal_ptr, 0);
+        core::ptr::write_volatile((dest as usize + core::mem::offset_of!(Task, core_by)) as *mut Pid, 0);
 
         let reply_port_ptr = (dest as usize + core::mem::offset_of!(Task, reply_port)) as *mut u32;
         core::ptr::write_volatile(reply_port_ptr, u32::MAX);
@@ -1450,6 +1457,7 @@ impl Task {
             address_space: None,
             exit_code: 0,
             term_signal: 0,
+            core_by: 0,
             reply_port: u32::MAX,
             ppid: 0,
             tgid: pid,

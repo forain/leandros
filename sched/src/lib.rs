@@ -37,6 +37,7 @@ pub mod caps;
 pub mod fsctx;
 pub mod held;
 pub mod killunwind;
+pub mod coredump;
 pub mod ns;
 pub mod cgcpu;
 pub mod cgweight;
@@ -199,33 +200,29 @@ impl ExitStatus {
     /// `WIFEXITED(s)` is `(s & 0x7f) == 0` and `WIFSIGNALED(s)` is
     /// `((s & 0x7f) + 1) >> 1 > 0`.
     ///
-    /// `WCOREDUMP`'s 0x80 bit is deliberately **never** set: it means "a core
-    /// file was produced", and this kernel has no core-dump path at all. A
-    /// process that reports a dump it did not write sends every consumer
-    /// (shells printing "(core dumped)", CI harnesses collecting artifacts)
-    /// looking for a file that does not exist. Revisit only if core dumping
-    /// is ever implemented.
+    /// `WCOREDUMP`'s 0x80 bit means "a core file was produced"; it is bit 7
+    /// of `term_signal` too (`coredump::DUMPED`), set once the file is there.
     pub fn wait_status(&self) -> i32 {
         if self.term_signal != 0 {
-            (self.term_signal & 0x7f) as i32
+            self.term_signal as i32
         } else {
             (self.code & 0xff) << 8
         }
     }
 
-    /// `siginfo_t.si_code` for the SIGCHLD report: `CLD_EXITED` (1) or
-    /// `CLD_KILLED` (2). A `waitid` caller that switches on `si_code` instead
+    /// `siginfo_t.si_code` for the SIGCHLD report: `CLD_EXITED` (1),
+    /// `CLD_KILLED` (2) or `CLD_DUMPED` (3). A `waitid` caller that switches on `si_code` instead
     /// of decoding the packed status must reach the same verdict as
     /// `wait_status()` — the two used to disagree, `si_code` being hardcoded
     /// to CLD_EXITED.
     pub fn si_code(&self) -> i32 {
-        if self.term_signal != 0 { 2 } else { 1 }
+        if self.term_signal & coredump::DUMPED != 0 { 3 } else if self.term_signal != 0 { 2 } else { 1 }
     }
 
     /// `siginfo_t.si_status`: the exit code for a normal exit (matching
     /// `WEXITSTATUS`), the signal number for a kill (matching `WTERMSIG`).
     pub fn si_status(&self) -> i32 {
-        if self.term_signal != 0 { self.term_signal as i32 } else { self.code & 0xff }
+        if self.term_signal != 0 { (self.term_signal & !coredump::DUMPED) as i32 } else { self.code & 0xff }
     }
 }
 
@@ -10475,7 +10472,7 @@ fn exit_group_as(code: i32, signo: u32) -> ! {
         let mut rq = RUN_QUEUE.lock();
         for i in rq.thread_slots(tgid) {
             if let Some(t) = rq.get_mut(i) {
-                if t.tgid == tgid { t.term_signal = signo as u8; }
+                if t.tgid == tgid { t.term_signal = signo as u8 | t.term_signal & coredump::DUMPED; }
             }
         }
     }
@@ -10842,8 +10839,12 @@ fn exit_dying_thread(code: i32) -> ! {
 /// is immutable, so a signal recorded afterwards would be lost for exactly
 /// the members that died first.
 pub fn exit_group_signal(signo: u32) -> ! {
+    coredump::before_exit(signo);
     exit_group_as(128 + signo as i32, signo)
 }
+
+/// [`exit_group_signal`] in the middle of kernel code that cannot go on: it may hold sleeping locks, so no core file is written.
+pub fn exit_group_signal_in_kernel(signo: u32) -> ! { exit_group_as(128 + signo as i32, signo) }
 
 /// POSIX `execve` thread-group teardown ("de-thread"): terminate **every other
 /// thread** in the calling thread's group, then make the caller the sole

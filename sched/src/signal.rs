@@ -283,7 +283,11 @@ pub(crate) fn has_deliverable_signal_locked(
 ) -> bool {
     let t = match rq.find_pid(pid) { Some(t) => t, None => return false };
     if super::killunwind::past_signals(t) { return false; }
-    if super::killunwind::on() && rq.group_dying(t.tgid) { super::killunwind::note_looked(t); return true; }
+    if super::killunwind::on() && rq.group_dying(t.tgid) {
+        if rq.find_pid(t.tgid).is_some_and(|l| super::coredump::is_dumper(l, t.pid)) { return super::coredump::interrupted(&rq, t.tgid); }
+        super::killunwind::note_looked(t);
+        return true;
+    }
     // Another thread is ending the process (or runs execve) and waits for this one to leave the kernel: Linux's
     // zap_other_threads sends each thread a SIGKILL. Without it a FUSE read that holds the position lock of a shared
     // file waited on for a daemon that never answers, and the process could not die.
@@ -460,7 +464,10 @@ pub(crate) fn park_for_group_exit() -> ! {
     if super::killunwind::on() { super::wake_poll_key(super::poll_key(super::poll_class::GROUP_EXIT, super::current_tgid())); }
     loop {
         // The process was killed while this thread waited for an `execve` to take it.
-        if super::killunwind::on() && super::RUN_QUEUE.lock().group_dying(super::current_tgid()) { super::exit(0); }
+        if super::killunwind::on() && super::RUN_QUEUE.lock().group_dying(super::current_tgid()) {
+            super::coredump::wait_if_dumping(super::current_tgid());
+            super::exit(0);
+        }
         let deadline = super::monotonic_ns().saturating_add(1_000_000_000);
         super::block_on_poll_prepare_masked(deadline, super::POLL_MASK_TIMED_ONLY);
         super::block_on_poll_commit();
@@ -503,6 +510,7 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
         if rq.group_dying(tgid) {
             // Every thread ends by itself (`killunwind`), with the code and the signal of the group.
             drop(rq);
+            super::coredump::wait_if_dumping(tgid);
             super::exit(0);
         }
         if owner != 0 && owner != pid {
@@ -1159,6 +1167,7 @@ pub(crate) fn fatal_pending(told: bool) -> bool {
     let tgid = match rq.find_pid(pid) {
         Some(t) => {
             if super::killunwind::past_signals(t) { return false; }
+            if rq.find_pid(t.tgid).is_some_and(|l| super::coredump::is_dumper(l, pid)) { return super::coredump::interrupted(&rq, t.tgid); }
             if super::killunwind::on() && rq.group_dying(t.tgid) {
                 if told { super::killunwind::note_looked(t); }
                 return true;
@@ -1188,9 +1197,10 @@ pub fn ending_signal_pending() -> bool {
     if fatal_signal_pending() { return true; }
     let pid = super::current_pid();
     let rq = super::RUN_QUEUE.lock();
-    if super::group_exiting_locked(&rq, pid) { return true; }
     let Some(t) = rq.find_pid(pid) else { return true };
     let Some(l) = rq.find_pid(t.tgid) else { return true };
+    if super::coredump::is_dumper(l, pid) { return false; }
+    if super::group_exiting_locked(&rq, pid) { return true; }
     if super::pidns::is_ns_init(t) { return false; } // a default action doesn't end it
     let set = (t.signal_pending | l.shared_signal_pending) & !t.signal_mask;
     (1..=64u32).any(|s| set & (1u64 << (s - 1)) != 0 && l.signal_actions[s as usize - 1].handler == 0 && default_terminates(s))
@@ -1273,6 +1283,8 @@ pub fn fault_signal(sig: u32, si_code: i32, addr: usize) -> bool {
         // `exit_group_signal` re-claims as owner, or forwards again (a no-op)
         // and parks.
         super::claim_fatal_signal_locked(&mut *rq, pid, sig);
+        // For the core file.
+        if let Some(t) = rq.find_pid_mut(pid) { t.signal_info[(sig - 1) as usize] = crate::task::SigInfo::fault(si_code, addr); }
         return false;
     }
     if let Some(t) = rq.find_pid_mut(pid) {
