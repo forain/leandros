@@ -1960,6 +1960,12 @@ impl FileRef {
     pub fn is_none(&self) -> bool { self.e.is_none() }
     /// Whether fsync may have anything to do for it (`handle_fsync`).
     pub fn has_storage(&self) -> bool { self.e.map_or(true, |e| matches!(e.kind, VnodeKind::MountedFile { .. } | VnodeKind::BlockDev { .. })) }
+    /// [`PosGuard::append_key`] of a write that carries its own offset; `ap` as for `handle_write`. None: it appends nothing.
+    #[inline]
+    pub fn append_key(&self, ap: u64) -> Option<u32> {
+        let e = self.e.as_ref()?;
+        match ap { 1 => None, 2 => append_kind_key(&e.kind), _ => append_key_of(e) }
+    }
     /// `(mount port, open-file slot)` of a file on a mounted volume.
     #[inline]
     pub fn mounted(&self) -> Option<(u32, u32)> {
@@ -2048,6 +2054,10 @@ impl PosGuard {
     /// its iovecs so the vector lands as one contiguous append, as POSIX requires.
     #[inline]
     pub fn append_key(&self) -> Option<u32> { self.append }
+    /// pwritev2's RWF_NOAPPEND (`ap` 1) or RWF_APPEND (2) of a write to `r`; 0 leaves it to O_APPEND.
+    pub fn override_append(&mut self, r: &FileRef, ap: u64) {
+        if ap != 0 { self.append = self.on(r).append_key(ap); }
+    }
     /// The append argument (`ap`) of a VFS_WRITE under this guard: the write appends exactly when the append lock was
     /// taken, whatever another thread or process does to O_APPEND after that.
     #[inline]
@@ -2057,8 +2067,11 @@ impl core::ops::Deref for PosGuard { type Target = FileRef; #[inline] fn deref(&
 
 #[inline(always)]
 fn append_key_of(e: &FdEntry) -> Option<u32> {
-    if e.flags & O_APPEND == 0 { return None; }
-    match e.kind {
+    if e.flags & O_APPEND == 0 { None } else { append_kind_key(&e.kind) }
+}
+#[inline(always)]
+fn append_kind_key(k: &VnodeKind) -> Option<u32> {
+    match *k {
         VnodeKind::TmpFile { idx, .. } => Some(idx as u32),
         VnodeKind::MountedFile { port, .. } => Some(port ^ 0x8000_0000),
         _ => None,

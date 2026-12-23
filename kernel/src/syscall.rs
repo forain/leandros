@@ -5088,6 +5088,8 @@ fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize
     if let Some(fl) = flags {
         if fl & O_PATH != 0 || fl & 3 == 0 { return -9; }
     }
+    // Not every file system finds the end and writes there in one step (overlay, FUSE).
+    let append = append_lock_of(r.append_key(ap)).map(|m| m.lock());
     if let (Some((port, file_id)), Some(flags)) = (r.mounted(), flags) {
         if let Some(n) = fscore::fast::pwrite(port, file_id as u64, buf_ptr as *const u8, count, offset as u64,
                                               match ap { 1 => false, 2 => true, _ => flags & O_APPEND != 0 }, pid) {
@@ -5102,9 +5104,11 @@ fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize
         let n = vfs_reply_val(&vfs::handle_held(&m, pid, r));
         if n as i64 != vfs::ERR_NOT_POSITIONAL { return n; }
     }
+    drop(append);
     // Get current position; nobody else may use it until it is back.
     let pos = match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e };
     let r = pos.on(r);
+    let _append = append_lock_of(r.append_key(ap)).map(|m| m.lock());
     let cur_msg = make_vfs_msg(vfs::VFS_LSEEK, &[fd as u64, 0u64, 1 /* SEEK_CUR */]);
     let cur = vfs_reply_val(&vfs::handle_held(&cur_msg, pid, r));
     if cur < 0 { return if fd <= 2 && !vfs::fd_redirected(pid, fd) { count as isize } else { cur }; }
@@ -5176,15 +5180,15 @@ fn rw_clamp(buf_ptr: usize, count: usize) -> usize {
 
 /// One read or write of `len` bytes at `base` on `fd` that never blocks: a
 /// socket gets MSG_DONTWAIT, a VFS object one VFS_READ/VFS_WRITE whose EAGAIN
-/// is returned instead of waited on (RWF_NOWAIT at the file position).
-fn rw_nowait(fd: usize, file: &vfs::FileRef, base: usize, len: usize, write: bool) -> isize {
+/// is returned instead of waited on (RWF_NOWAIT at the file position). `ap`: `PosGuard::append_arg`.
+fn rw_nowait(fd: usize, file: &vfs::FileRef, base: usize, len: usize, write: bool, ap: u64) -> isize {
     const MSG_DONTWAIT: usize = 0x40;
     if is_sock_handle(fd) {
         return if write { sys_sendto(fd, base, len, MSG_DONTWAIT, 0, 0) }
                else { sys_recvfrom(fd, base, len, MSG_DONTWAIT, 0, 0) };
     }
     let op = if write { vfs::VFS_WRITE } else { vfs::VFS_READ };
-    let msg = make_vfs_msg(op, &[fd as u64, base as u64, len as u64]);
+    let msg = make_vfs_msg(op, &[fd as u64, base as u64, len as u64, ap]);
     vfs_reply_val(&vfs::handle_held(&msg, current_pid(), file))
 }
 
@@ -5240,10 +5244,16 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
     if pos == -1 && !nowait {
         // The descriptor's own position, blocking as the descriptor says.
         if write && file.is_none() && fd > 2 && !is_sock_handle(fd) { return -9; } // what is opened there from now on is another file
-        total = if write { writev_on(fd, file, iov_ptr, iovcnt) } else { sys_readv(fd, iov_ptr, iovcnt) };
+        total = if write { writev_on(fd, file, iov_ptr, iovcnt, ap) } else { sys_readv(fd, iov_ptr, iovcnt) };
         if total < 0 { return total; }
     } else {
-        let _pos = if pos == -1 && !is_sock_handle(fd) { match vfs::fd_pos_lock_on(pid, fd, file) { Ok(g) => Some(g), Err(e) => return e } } else { None };
+        let mut at_pos = if pos == -1 && !is_sock_handle(fd) { match vfs::fd_pos_lock_on(pid, fd, file) { Ok(g) => g, Err(e) => return e } } else { vfs::PosGuard::none() };
+        at_pos.override_append(file, if pos == -1 { ap } else { 0 });
+        // Somebody else is appending: EAGAIN, as Linux says when the inode is locked.
+        let _append = match append_lock_for(&at_pos) {
+            Some(m) if write => match m.try_lock() { Some(g) => Some(g), None => return -11 },
+            _ => None,
+        };
         for i in 0..iovcnt {
             let (base, len) = iov_at(iov_ptr, i);
             let len = iov_budget(len, total as usize);
@@ -5259,7 +5269,7 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
             if write { prefault_user_ro(base, len); } else { prefault_user(base, len); }
             let total0 = total;
             let xfer = |len: usize| -> isize { if pos == -1 {
-                rw_nowait(fd, file, base, len, write)
+                rw_nowait(fd, file, base, len, write, at_pos.append_arg())
             } else {
                 // A positional transfer never waits on readiness, only on the
                 // disk, which RWF_NOWAIT tolerates: it is a promise not to
@@ -8513,15 +8523,17 @@ fn read_input_byte() -> Option<u8> {
 ///
 /// fd 1/2 write directly to serial.  All other fds route through VFS.
 /// O_APPEND serialisation (see `vfs::PosGuard::append_key`). Every write to an
-/// O_APPEND regular file takes one of these sleeping locks, and `sys_writev`
-/// holds it across the whole vector, so no other append can land between two
-/// of its iovecs. Hashed: unrelated files may share a lock, which only costs
+/// O_APPEND regular file takes one of these sleeping locks (after the position
+/// lock, before every file system lock), and `sys_writev` holds it across the
+/// whole vector, so no other append can land between two of its iovecs. Hashed: unrelated files may share a lock, which only costs
 /// a short wait.
 static APPEND_LOCKS: [sched::ksync::KMutex<()>; 16] =
     [const { sched::ksync::KMutex::new(()) }; 16];
 
-fn append_lock_for(g: &vfs::PosGuard) -> Option<&'static sched::ksync::KMutex<()>> {
-    g.append_key().map(|k| {
+fn append_lock_for(g: &vfs::PosGuard) -> Option<&'static sched::ksync::KMutex<()>> { append_lock_of(g.append_key()) }
+
+fn append_lock_of(key: Option<u32>) -> Option<&'static sched::ksync::KMutex<()>> {
+    key.map(|k| {
         let h = k.wrapping_mul(0x9E37_79B9) >> 28;
         &APPEND_LOCKS[h as usize & 15]
     })
@@ -9109,11 +9121,11 @@ fn sys_read(fd: usize, buf_ptr: usize, count: usize) -> isize {
 
 /// sys_writev(fd, iov, iovcnt) — scatter-gather write.
 fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
-    loop { let r = writev_on(fd, &vfs::FileRef::none(), iov_ptr, iovcnt); if r != FD_MOVED { return r; } }
+    loop { let r = writev_on(fd, &vfs::FileRef::none(), iov_ptr, iovcnt, 0); if r != FD_MOVED { return r; } }
 }
 
-/// [`sys_writev`] on the open file `r` when the call has it already.
-fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isize {
+/// [`sys_writev`] on the open file `r` when the call has it already; `ap`: `PosGuard::override_append`.
+fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize, ap: u64) -> isize {
     if iovcnt == 0 { return 0; }
     // Each `struct iovec` is { base: *const u8 (8 bytes), len: usize (8 bytes) }.
     let e = check_iov(iov_ptr, iovcnt);
@@ -9217,7 +9229,8 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // one contiguous append (it used to be one independent append per
     // iovec, and a concurrent appender could land between them). The same
     // holds for the position of a shared description.
-    let pos = if is_sock_handle(fd) { vfs::PosGuard::none() } else { match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e } };
+    let mut pos = if is_sock_handle(fd) { vfs::PosGuard::none() } else { match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e } };
+    pos.override_append(r, ap);
     let file = pos.on(r);
     let _append = append_lock_for(&pos).map(|m| m.lock());
     let mut total: isize = sock_skip as isize;
@@ -20917,6 +20930,10 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
         return -22; // EINVAL
     }
 
+    // Linux copies to no file that is open for appending: EINVAL, and the caller
+    // goes on with read and write.
+    if fout.open_flags() & 0o2000 != 0 && fout.open_flags() & 3 != 0 { return -22; }
+
     // ── Console endpoints ─────────────────────────────────────────────────────
     // VFS's alloc_fd deliberately never hands out fds 0-2, so *any* VFS_READ /
     // VFS_WRITE naming one answers EBADF. sys_read/sys_write dodge that with a
@@ -20995,9 +21012,14 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
                 Err(e) => e,
             }
         } else {
-            let wmsg = make_vfs_msg(vfs::VFS_WRITE,
-                &[out_fd as u64, buf_ptr as u64, n as u64]);
-            match vfs::fd_pos_lock_on(pid, out_fd, fout) { Ok(_pos) => vfs_reply_val(&vfs::handle_held(&wmsg, pid, fout)), Err(e) => e }
+            match vfs::fd_pos_lock_on(pid, out_fd, fout) {
+                Ok(pos) => {
+                    let _append = append_lock_for(&pos).map(|m| m.lock()); // O_APPEND was set after the check above
+                    let wmsg = make_vfs_msg(vfs::VFS_WRITE, &[out_fd as u64, buf_ptr as u64, n as u64, pos.append_arg()]);
+                    vfs_reply_val(&vfs::handle_held(&wmsg, pid, fout))
+                }
+                Err(e) => e,
+            }
         };
         // What was read but not written goes back: a retry (EAGAIN, or the
         // restart after ERESTARTSYS) must not skip it. (Positional reads
@@ -21053,8 +21075,9 @@ fn splice_write_once(pid: u32, fd: usize, buf: &[u8]) -> isize {
         || net_reply_val(&net_server::handle(&msg, pid)));
     }
     if fd >= EPOLL_FD_BASE { return -22; }
-    let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, ptr, buf.len() as u64]);
     let (file, nonblock) = match vfs::fd_pos_lock(pid, fd, false) { Ok(g) => g, Err(e) => return e };
+    let _append = append_lock_for(&file).map(|m| m.lock()); // O_APPEND was set after the check in sys_splice
+    let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, ptr, buf.len() as u64, file.append_arg()]);
     let r = block_until_ready(nonblock,
         || vfs_reply_val(&vfs::handle_held(&msg, pid, &file)),
         || vfs_block_hint(pid, fd, &file, true));
@@ -21125,6 +21148,8 @@ fn sys_splice(fd_in: usize, off_in: usize, fd_out: usize, off_out: usize, len: u
         return -29;
     }
     if len == 0 { return 0; }
+    // As on Linux nothing but a pipe takes a splice when it is open for appending.
+    if pout.is_none() && fd_out < net_server::SOCK_FD_BASE && vfs::fd_flags(pid, fd_out).map_or(false, |f| f & 0o2000 != 0 && f & 3 != 0) { return -22; }
     let len = len.min(SPLICE_CHUNK);
     let pipe_nonblock = |fd: usize| flags & SPLICE_F_NONBLOCK != 0 || vfs::fd_nonblock(pid, fd);
     // Read end waits for data (PIPE), write end for space (PIPE_WR).
