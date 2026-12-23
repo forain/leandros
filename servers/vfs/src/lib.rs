@@ -12313,7 +12313,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         } else if flags & 0o3 != 0 && proc_loginuid_target(lookup_path, pid).is_some() {
             let tpid = proc_loginuid_target(lookup_path, pid).unwrap();
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
-            if !sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE) && sched::euid_of(pid) != sched::euid_of(tpid) { return err_reply(-13); }
+            if !sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE)
+                && !sched::cred::proc_owner_or_self(pid, sched::fsuid_of(pid), tpid) { return err_reply(-13); }
             match audit_text(pid, tpid, false).and_then(|t| snap_writable(pid, b"/tmp/.proc_audit", SnapSet::LoginUid(tpid), &t)) {
                 Some(v) => v,
                 None    => return err_reply(-23),
@@ -15096,7 +15097,7 @@ pub fn pty_get_peer(pid: u32, master_fd: usize, open_flags: u32) -> isize {
         let slot = get_or_create(pid, &mut tbls).ok_or(-23).and_then(|tbl| {
             tbl.alloc_fd().map(|f| {
                 tbl.fds.set(f, FdEntry {
-                    kind: VnodeKind::Pty { pair: pair, is_master: false, gen },
+                    kind: VnodeKind::Pty { pair, is_master: false, gen },
                     // Only the two flags the caller can meaningfully ask for
                     // here; a pty end made this way is always read-write, and
                     // the rest are creation flags.

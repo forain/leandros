@@ -247,7 +247,7 @@ impl Pty {
             pgrp: 0,
             sid: 0,
             seq: 0,
-            gen: 1,
+            gen: 1, // the never-in-use sentinel's for good; a pair in use has another one (`reset`), so descriptors of a pair that is gone are hung up
             vt: 0,
             id: PairId(0),
         }
