@@ -117,10 +117,13 @@ impl Snapshot {
     #[inline]
     fn find(&self, mut f: impl FnMut(&Mount) -> bool) -> Option<&Arc<Mount>> {
         match self.first.iter().find(|m| f(m)) {
-            None if !self.more.is_empty() => self.more.iter().flatten().find(|m| f(m)),
+            None if !self.more.is_empty() => self.find_more(&mut f),
             m => m,
         }
     }
+    #[cold]
+    #[inline(never)]
+    fn find_more(&self, f: &mut dyn FnMut(&Mount) -> bool) -> Option<&Arc<Mount>> { self.more.iter().flatten().find(|m| f(m)) }
     pub fn len(&self) -> usize { self.first.len() + self.more.iter().map(|p| p.len()).sum::<usize>() }
     pub fn route(&self, path: &[u8]) -> Option<Route> {
         self.find(|m| m.covers(path)).map(|m| m.route())

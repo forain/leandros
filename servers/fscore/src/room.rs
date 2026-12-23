@@ -59,36 +59,48 @@ const FLAT: usize = 64;
 
 /// A map by number for tables searched on every open, stat or close. The first `FLAT` entries lie in one small array that never
 /// grows and is searched first (for a few entries a scan beats a tree, and an insert allocates nothing); the others are in a tree, so
-/// no block grows with the number of entries.
+/// no block grows with the number of entries. The tree's code stays out of line: inlined it made its callers three times as long.
 pub struct Table<V> { flat: Vec<(u32, V)>, more: BTreeMap<u32, V> }
 impl<V> Table<V> {
     pub const fn new() -> Self { Table { flat: Vec::new(), more: BTreeMap::new() } }
+    #[cold]
+    #[inline(never)]
+    fn tree_get(&self, k: u32) -> Option<&V> { self.more.get(&k) }
+    #[cold]
+    #[inline(never)]
+    fn tree_get_mut(&mut self, k: u32) -> Option<&mut V> { self.more.get_mut(&k) }
+    #[cold]
+    #[inline(never)]
+    fn tree_insert(&mut self, k: u32, v: V) -> Option<V> { self.more.insert(k, v) }
+    #[cold]
+    #[inline(never)]
+    fn tree_remove(&mut self, k: u32) -> Option<V> { self.more.remove(&k) }
     #[inline]
     pub fn get(&self, k: u32) -> Option<&V> {
         match self.flat.iter().find(|e| e.0 == k) {
             Some(e) => Some(&e.1),
             None if self.more.is_empty() => None,
-            None => self.more.get(&k),
+            None => self.tree_get(k),
         }
     }
     #[inline]
     pub fn get_mut(&mut self, k: u32) -> Option<&mut V> {
-        match self.flat.iter_mut().find(|e| e.0 == k) {
-            Some(e) => Some(&mut e.1),
+        match self.flat.iter().position(|e| e.0 == k) {
+            Some(i) => Some(&mut self.flat[i].1),
             None if self.more.is_empty() => None,
-            None => self.more.get_mut(&k),
+            None => self.tree_get_mut(k),
         }
     }
     /// Set the value of `k`; the old one is returned.
     pub fn insert(&mut self, k: u32, v: V) -> Option<V> {
         if let Some(o) = self.get_mut(k) { return Some(core::mem::replace(o, v)); }
         if self.flat.capacity() == 0 { self.flat.reserve_exact(FLAT); }
-        if self.flat.len() < FLAT { self.flat.push((k, v)); None } else { self.more.insert(k, v) }
+        if self.flat.len() < FLAT { self.flat.push((k, v)); None } else { self.tree_insert(k, v) }
     }
     pub fn remove(&mut self, k: u32) -> Option<V> {
         match self.flat.iter().position(|e| e.0 == k) {
             Some(i) => Some(self.flat.swap_remove(i).1),
-            None => self.more.remove(&k),
+            None => self.tree_remove(k),
         }
     }
     pub fn values(&self) -> impl Iterator<Item = &V> { self.flat.iter().map(|e| &e.1).chain(self.more.values()) }
