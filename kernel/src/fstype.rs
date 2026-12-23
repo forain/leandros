@@ -454,9 +454,17 @@ fn remote_flusher() -> ! {
     let mut next_sync = sched::monotonic_ns() + 5_000_000_000;
     let mut was_dirty = false;
     loop {
-        sched::kthread::msleep(100);
+        let short = sched::oom::wb::sleep(1, 100_000_000);
         let f = unsafe { arch_interrupt_save() };
         crate::syscall::drain_map_holds();
+        if let Some(round) = short {
+            // Memory is short: everything dirty goes to the daemons now, before a process is ended for it.
+            let before = mm::pagecache::dirty_pages();
+            for sv in fscore::serve::all() {
+                if sv.info.features.has(fscore::FsFeatures::REMOTE) { let _ = sv.fs.sync_fs(false); }
+            }
+            sched::oom::wb::served(1, round, before.saturating_sub(mm::pagecache::dirty_pages()));
+        }
         // Every 5 s; only dirty pages that were already dirty at the previous round (Linux writes pages older than
         // dirty_expire, not each one at once: a writeback-cache file's data waits for its close / fsync / this age).
         if sched::monotonic_ns() >= next_sync {
@@ -489,8 +497,14 @@ fn masked<R>(f: impl FnOnce() -> R) -> R {
 fn local_flusher() -> ! {
     let mut st: Vec<(u32, fscore::syncer::FlushState)> = Vec::new();
     loop {
-        sched::kthread::msleep(500);
-        masked(|| flush_local_back(&mut st, sched::monotonic_ns()));
+        match sched::oom::wb::sleep(0, 500_000_000) {
+            // Memory is short: write what is dirty now, before a process is ended for it.
+            Some(round) => {
+                let n = masked(|| local_back().iter().map(|sv| sv.flush_now(fscore::syncer::FLUSH_MAX_PAGES)).sum::<usize>());
+                sched::oom::wb::served(0, round, n);
+            }
+            None => masked(|| flush_local_back(&mut st, sched::monotonic_ns())),
+        }
     }
 }
 
@@ -511,12 +525,16 @@ fn live_serves() -> Vec<Arc<fscore::serve::Serve>> {
     v
 }
 
+fn local_back() -> Vec<Arc<fscore::serve::Serve>> {
+    live_serves().into_iter()
+        .filter(|sv| sv.info.wpolicy == fscore::WritePolicy::Back && !sv.info.features.has(fscore::FsFeatures::REMOTE)).collect()
+}
+
 /// One round of the periodic flusher for the writable local `Back` mounts: each mount writes the pages that stayed dirty a
 /// whole period (or too many of them), then its server forces its log (`sync_fs(false)`). Read-only, REMOTE (FUSE, above)
 /// and non-`Back` mounts are skipped; nothing here takes a lock across a server call.
 fn flush_local_back(st: &mut Vec<(u32, fscore::syncer::FlushState)>, now: u64) {
-    let mounts: Vec<Arc<fscore::serve::Serve>> = live_serves().into_iter()
-        .filter(|sv| sv.info.wpolicy == fscore::WritePolicy::Back && !sv.info.features.has(fscore::FsFeatures::REMOTE)).collect();
+    let mounts = local_back();
     st.retain(|(p, _)| mounts.iter().any(|sv| sv.port() == *p));
     for sv in mounts {
         let p = sv.port();

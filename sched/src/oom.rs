@@ -178,6 +178,71 @@ fn victim_pending(me: Pid) -> bool {
     false
 }
 
+/// Changed file data is written back before a process is ended for memory: written pages are clean, and the next reclaim takes
+/// them. The kernel threads that write back (`kernel::fstype`) register here; `step` asks them for a round and lets its
+/// caller try again until a round found nothing more to write, one took too long, or the whole took [`LIMIT_NS`].
+pub mod wb {
+    use super::*;
+    use crate::ksync::KCompletion;
+
+    pub const FLUSHERS: usize = 2;
+    /// A round not finished after this is not waited for: the disk or a FUSE daemon is stuck, or itself waits for memory.
+    const ROUND_NS: u64 = 1_000_000_000;
+    /// Well below the 5 s after which a write without memory gives up (`OomWait`): a victim must still be chosen in that time.
+    const LIMIT_NS: u64 = 2_000_000_000;
+    /// Shortages this far apart have nothing to do with each other.
+    const GAP_NS: u64 = 1_000_000_000;
+
+    static KICK: [KCompletion; FLUSHERS] = [const { KCompletion::new() }; FLUSHERS];
+    static HERE: [AtomicBool; FLUSHERS] = [const { AtomicBool::new(false) }; FLUSHERS];
+    /// Number of the last round asked for, and of the last one each thread has finished.
+    static WANT: AtomicU64 = AtomicU64::new(0);
+    static DONE: [AtomicU64; FLUSHERS] = [const { AtomicU64::new(0) }; FLUSHERS];
+    /// Pages written in the current round; of all rounds since boot.
+    static WROTE: AtomicUsize = AtomicUsize::new(0);
+    static TOTAL: AtomicUsize = AtomicUsize::new(0);
+    static START_NS: AtomicU64 = AtomicU64::new(0);
+    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    static ROUND_START_NS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn rounds() -> u64 { WANT.load(Ordering::Relaxed) }
+    pub fn pages() -> usize { TOTAL.load(Ordering::Relaxed) }
+
+    /// Flusher thread `i`: sleep up to `ns`. True: write back now, everything that is dirty, then call [`served`] with the number.
+    pub fn sleep(i: usize, ns: u64) -> Option<u64> {
+        HERE[i].store(true, Ordering::Release);
+        let want = || Some(WANT.load(Ordering::Acquire)).filter(|&w| w != DONE[i].load(Ordering::Relaxed));
+        if let Some(w) = want() { return Some(w); }
+        KICK[i].wait_timeout(ns);
+        want()
+    }
+
+    pub fn served(i: usize, round: u64, pages: usize) {
+        WROTE.fetch_add(pages, Ordering::AcqRel);
+        TOTAL.fetch_add(pages, Ordering::Relaxed);
+        DONE[i].store(round, Ordering::Release);
+    }
+
+    /// Called by one judge at a time (`PICKING`). True: a round runs or was just asked for, do not end anything yet.
+    pub(super) fn first() -> bool {
+        if mm::pagecache::dirty_pages() == 0 || !HERE.iter().any(|h| h.load(Ordering::Acquire)) { return false; }
+        let now = unsafe { crate::arch_monotonic_ns() };
+        let fresh = now.saturating_sub(LAST_NS.swap(now, Ordering::Relaxed)) > GAP_NS;
+        if fresh { START_NS.store(now, Ordering::Relaxed); }
+        if now.saturating_sub(START_NS.load(Ordering::Relaxed)) > LIMIT_NS { return false; }
+        let want = WANT.load(Ordering::Acquire);
+        let busy = (0..FLUSHERS).any(|i| HERE[i].load(Ordering::Acquire) && DONE[i].load(Ordering::Acquire) < want);
+        if busy { return now.saturating_sub(ROUND_START_NS.load(Ordering::Relaxed)) < ROUND_NS; }
+        // tmpfs pages count as dirty and nobody can write them: a round without a page ends it.
+        if !fresh && WROTE.load(Ordering::Acquire) == 0 { return false; }
+        WROTE.store(0, Ordering::Release);
+        ROUND_START_NS.store(now, Ordering::Relaxed);
+        WANT.store(want + 1, Ordering::Release);
+        for (i, k) in KICK.iter().enumerate() { if HERE[i].load(Ordering::Acquire) { k.complete(); } }
+        true
+    }
+}
+
 /// One step of the OOM policy: false only when nothing can be killed. `order`: the failed kernel allocation. `frag`: judge although
 /// frames are not short (they are too fragmented for that order). The limit of that wait starts again at every kill, whoever caused
 /// it: the memory just freed gets the same time to give a block before one more process dies.
@@ -190,7 +255,7 @@ fn step(order: Option<usize>, frag: bool) -> bool {
     // The judge may park on a foreign address space: a group kill must not reap it with the flag set.
     crate::ksync::must_finish_begin();
     let r = if PICKING.swap(true, Ordering::Acquire) { true } else {
-        let r = if back() || victim_pending(me) { true } else {
+        let r = if back() || victim_pending(me) || (!frag && wb::first()) { true } else {
             match pick() {
                 Some(v) => {
                     if let Some(o) = order {

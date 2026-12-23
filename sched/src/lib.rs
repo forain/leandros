@@ -6672,6 +6672,7 @@ static KALLOC_SLOW_HOOKS: mm::slab::SlowHooks = mm::slab::SlowHooks {
     hold: |on| if on { ksync::must_finish_begin() } else { ksync::must_finish_end() },
     now_ns: || unsafe { arch_monotonic_ns() },
     may_dip: kalloc_may_dip,
+    dying: signal::fatal_signal_pending,
 };
 
 static MEMCG_HOOKS: mm::memcg::Hooks = mm::memcg::Hooks {
@@ -6683,9 +6684,9 @@ static MEMCG_HOOKS: mm::memcg::Hooks = mm::memcg::Hooks {
 pub fn memcg_init() -> bool { mm::memcg::init(&MEMCG_HOOKS) }
 
 /// May the running task take the last part of the memory reserve without waiting? Kernel threads: writing back and freeing
-/// what others wait for is their work.
+/// what others wait for is their work. Tasks being killed: they give their memory back when they reach their end.
 fn kalloc_may_dip() -> bool {
-    RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.kthread)
+    RUN_QUEUE.lock().find_pid(current_pid()).map_or(false, |t| t.kthread) || signal::fatal_signal_pending()
 }
 
 pub fn yield_now(reason: &str) {
