@@ -1691,6 +1691,21 @@ pub fn unshare_fs() {
     if let Some(t) = RUN_QUEUE.lock().find_pid_mut(pid) { t.fs_id = 0; }
 }
 
+/// Does a live task other than `pid` share its filesystem context (Linux
+/// `fs->users`)? With `outside`, only tasks of other thread groups count: the
+/// threads of one process always share it.
+pub(crate) fn fs_shared_locked(rq: &runqueue::RunQueue, pid: Pid, outside: bool) -> bool {
+    let (fid, tgid) = match rq.find_pid(pid) { Some(t) => (t.fs_id, t.tgid), None => return false };
+    fid != 0 && rq.live_slots().filter_map(|i| rq.get(i))
+        .any(|o| o.fs_id == fid && o.pid != pid && o.state != TaskState::Zombie && !(outside && o.tgid == tgid))
+}
+
+/// Does a process other than the caller's share its cwd, root and umask
+/// (CLONE_FS)? Exec grants no set-ID ids then (Linux LSM_UNSAFE_SHARE).
+pub fn fs_shared_outside_group() -> bool {
+    fs_shared_locked(&RUN_QUEUE.lock(), current_pid(), true)
+}
+
 /// The tasks that see a cwd/root/umask change made by `pid`: itself and,
 /// with a filesystem-context group, every live member (CLONE_FS).
 fn for_fs_group(rq: &mut runqueue::RunQueue, pid: Pid, mut f: impl FnMut(&mut task::Task)) -> bool {

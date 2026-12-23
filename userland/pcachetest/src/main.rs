@@ -1109,11 +1109,11 @@ unsafe fn wb_start() -> isize {
     let r: isize;
     #[cfg(target_arch = "x86_64")]
     core::arch::asm!("syscall", "test rax, rax", "jnz 2f", "xor ebp, ebp", "call r12", "ud2", "2:",
-        in("r12") wb_storer as usize, inout("rax") 56isize => r, in("rdi") 0x111, in("rsi") top, in("rdx") 0, in("r10") 0, in("r8") 0,
+        in("r12") wb_storer as *const () as usize, inout("rax") 56isize => r, in("rdi") 0x111, in("rsi") top, in("rdx") 0, in("r10") 0, in("r8") 0,
         out("rcx") _, out("r11") _, options(nostack));
     #[cfg(target_arch = "aarch64")]
     core::arch::asm!("svc #0", "cbnz x0, 2f", "blr x9", "brk #1", "2:",
-        in("x9") wb_storer as usize, in("x8") 220, inout("x0") 0x111isize => r, in("x1") top, in("x2") 0, in("x3") 0, in("x4") 0, options(nostack));
+        in("x9") wb_storer as *const () as usize, in("x8") 220, inout("x0") 0x111isize => r, in("x1") top, in("x2") 0, in("x3") 0, in("x4") 0, options(nostack));
     r
 }
 

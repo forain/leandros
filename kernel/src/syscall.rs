@@ -7154,7 +7154,15 @@ fn exec_setid(kp: &KPath, pid: u32, fst: Option<&[u8; STAT_SIZE]>) -> (Option<u3
     let (uid, gid) = vfs::read_stat_owner(stat_buf.as_ptr() as usize);
     let su = if mode & S_ISUID != 0 { Some(uid) } else { None };
     let sg = if mode & S_ISGID != 0 && mode & S_IXGRP != 0 { Some(gid) } else { None };
+    if setid_unsafe_share(su, sg) { return (None, None); }
     (su, sg)
+}
+
+/// Linux LSM_UNSAFE_SHARE: a set-ID grant is dropped while a process outside
+/// the caller's thread group shares its cwd, root and umask (CLONE_FS), unless
+/// the caller has CAP_SETUID anyway.
+fn setid_unsafe_share(su: Option<u32>, sg: Option<u32>) -> bool {
+    (su.is_some() || sg.is_some()) && sched::fs_shared_outside_group() && !sched::caps::ns_capable(7)
 }
 
 /// sys_execve(path_ptr, argv_ptr, envp_ptr) — Phase 3 ABI (VFS path lookup).
@@ -8192,6 +8200,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // The new image's credentials: the set-ID bits of the file, and the
     // saved ids following the effective ones (see exec_setid).
     sched::prof::stamp(55);
+    // Asked again now that this is the only thread: until the dethread a
+    // sibling could still have made a CLONE_FS child.
+    let (setid_uid, setid_gid) = if setid_unsafe_share(setid_uid, setid_gid) { (None, None) } else { (setid_uid, setid_gid) };
     sched::exec_commit_ids(setid_uid, setid_gid, at_secure || nodump);
     // Linux clears the parent-death signal when exec changes credentials.
     if setid_uid.is_some() || setid_gid.is_some() { sched::set_pdeath_signal(0); }
@@ -10151,9 +10162,8 @@ fn sys_unshare(flags: usize) -> isize {
         if sched::current_root_arc().is_some() { return -1; }
         // Linux: a multithreaded caller cannot change user namespace.
         if !alone { return -22; }
-        let r = sched::ns::unshare_user();
+        let r = sched::ns::unshare_user(); // implies CLONE_FS
         if r < 0 { return r; }
-        sched::unshare_fs(); // CLONE_NEWUSER implies CLONE_FS
     }
     // Run after the NEWUSER block: NEWUSER|NEWPID gets its caps from the new userns.
     if flags & CLONE_NEWPID != 0 {
@@ -10180,7 +10190,6 @@ fn sys_unshare(flags: usize) -> isize {
         let owner = sched::ns::current_userns();
         let n = match mntns_copy_for(owner) { Ok(n) => n, Err(e) => return e };
         let old = match sched::ns::swap_mntns(n) { Ok(o) => o, Err(e) => return e };
-        sched::unshare_fs();
         drop(old);
     }
     // After NEWUSER, so the namespace is owned by the new user namespace.
