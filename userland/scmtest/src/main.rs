@@ -51,6 +51,7 @@ extern crate leandros_libc;
 
 mod bench;
 mod msgshape;
+mod peerpidfd;
 mod ping;
 mod udpmax;
 use leandros_libc::*;
@@ -1443,6 +1444,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         if !a1.is_null() && *a1 == b'p' && *a1.add(1) == b'i' {
             return ping::run();
         }
+        if !a1.is_null() && *a1 == b'p' && *a1.add(1) == b'e' {
+            return peerpidfd::run();
+        }
         if !a1.is_null() && *a1 == b'u' && *a1.add(1) == b'd' {
             return udpmax::run();
         }
@@ -1559,6 +1563,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_inet_msg_peek() { failures += 1; }
     if !test_unix_dgram_sizes() { failures += 1; }
     failures += msgshape::run();
+    failures += peerpidfd::run();
     if !test_fd_pass_mounted_closed() { failures += 1; }
     if !report(b"unix_concurrent_stress\0", bench::stress()) { failures += 1; }
 

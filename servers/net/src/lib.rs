@@ -177,6 +177,7 @@ const SCM_RIGHTS:       i32   = 1;
 const SO_ERROR:         usize = 4;
 const SO_SNDBUF:        usize = 7;
 const SO_PEERCRED:      usize = 17;
+const SO_PEERPIDFD:     usize = 77;
 const SO_PASSCRED:      usize = 16;
 const SCM_CREDENTIALS:  i32   = 2;
 const ENOPROTOOPT:      i32   = 92;
@@ -814,12 +815,26 @@ impl UnixRing {
 
 // ── Unix connection pair ──────────────────────────────────────────────────────
 
-/// Credentials of a socket end, captured at socketpair/connect/accept time and
+/// Credentials of a socket end, captured at socketpair/connect/listen time and
 /// reported to the peer via getsockopt(SO_PEERCRED) (D-Bus EXTERNAL auth).
 #[derive(Clone, Copy)]
 struct Ucred { pid: u32, uid: u32, gid: u32 }
 impl Ucred {
     const fn zero() -> Self { Self { pid: 0, uid: 0, gid: 0 } }
+}
+
+/// The process behind a socket end, as it was at socketpair(), connect() or
+/// listen(): its credentials, and when it started. Number and start time name
+/// one process for good, whoever has the number later.
+#[derive(Clone, Copy)]
+struct PeerId { cred: Ucred, start: u64 }
+impl PeerId {
+    const fn zero() -> Self { Self { cred: Ucred::zero(), start: 0 } }
+    /// The process of task `pid`. Takes scheduler locks.
+    fn of(pid: u32) -> Self {
+        let tgid = sched::tgid_of(pid);
+        Self { cred: Ucred { pid: tgid, uid: sched::euid_of(pid), gid: sched::egid_of(pid) }, start: sched::process_start_ns(tgid).unwrap_or(0) }
+    }
 }
 
 /// One descriptor in flight over SCM_RIGHTS.
@@ -939,9 +954,10 @@ struct UnixConn {
     /// a end, delivered to the b end), `fdq_ba` the reverse.
     fdq_ab: alloc::vec::Vec<PendingFdBatch>,
     fdq_ba: alloc::vec::Vec<PendingFdBatch>,
-    /// Credentials of each end for the peer's SO_PEERCRED.
-    cred_a: Ucred,
-    cred_b: Ucred,
+    /// Who made each end, for the peer's SO_PEERCRED and SO_PEERPIDFD. End B
+    /// of a connect() is the process that called listen(), as on Linux.
+    cred_a: PeerId,
+    cred_b: PeerId,
     /// SO_PASSCRED of each end: a sender attaches SCM_CREDENTIALS for it.
     pc_a: bool,
     pc_b: bool,
@@ -995,8 +1011,8 @@ impl UnixConn {
             refs_b: 1,
             fdq_ab: alloc::vec::Vec::new(),
             fdq_ba: alloc::vec::Vec::new(),
-            cred_a: Ucred::zero(),
-            cred_b: Ucred::zero(),
+            cred_a: PeerId::zero(),
+            cred_b: PeerId::zero(),
             pc_a: false,
             pc_b: false,
             reset_a: false,
@@ -1139,6 +1155,8 @@ struct BoundPath {
     /// behind every `X-HostWaylandDisplay=true` applet) failed to marshal and
     /// poisoned the panel's whole Wayland connection. See `handle_dup`.
     refs:       u32,
+    /// Who called listen() last.
+    listener:   PeerId,
     _owner_pid:  u32,
     _owner_sock: usize,
 }
@@ -1146,7 +1164,7 @@ struct BoundPath {
 impl BoundPath {
     const fn new() -> Self {
         Self { in_use: false, path: [0u8; PATH_MAX], path_len: 0,
-               sock_id: 0, is_abstract: false, sock_type: 0, netns: 0, shut: 0, refs: 0,
+               sock_id: 0, is_abstract: false, sock_type: 0, netns: 0, shut: 0, refs: 0, listener: PeerId::zero(),
                _owner_pid: 0, _owner_sock: 0 }
     }
 }
@@ -4972,6 +4990,7 @@ pub fn force_bind_unix(path_str: &str, _port: u32) {
             // No fd names this one — it is bound on behalf of the system, and
             // the single reference is what keeps it alive for good.
             refs: 1,
+            listener: PeerId::zero(),
             _owner_pid: 0,
             _owner_sock: 0
         };
@@ -5395,6 +5414,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
             let bind_e = sock_entry(pid, fd);
             let bind_ty = bind_e.as_ref().map_or(0, |e| e.sock_type & 0xf);
             let bind_ofd = bind_e.as_ref().map_or(0, |e| e.ofd);
+            let me = PeerId::of(pid);
             let mut bound = BOUND_PATHS.lock();
             let idx = match bound.iter().position(|b| !b.in_use) {
                 Some(i) => i,
@@ -5403,7 +5423,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
                 None => return err_reply(-12),
             };
             bound[idx] = BoundPath { in_use: true, path: pbytes, path_len,
-                                     sock_id, is_abstract, sock_type: bind_ty, shut: 0, netns: if is_abstract { nsid_b } else { 0 }, refs: 1,
+                                     sock_id, is_abstract, sock_type: bind_ty, shut: 0, netns: if is_abstract { nsid_b } else { 0 }, refs: 1, listener: me,
                                      _owner_pid: pid, _owner_sock: slot };
             drop(bound);
             // A datagram socket receives into an inbox keyed by its sock_id,
@@ -5434,6 +5454,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
 fn handle_listen(pid: u32, fd: usize, _backlog: usize) -> Message {
     if packet::of(pid, fd).is_some() { return err_reply(-95); }
     let slot = match fd_to_slot(fd) { Some(s) => s, None => return err_reply(-9) };
+    let me = PeerId::of(pid);
     let mut tbls = SOCK_TABLES.lock();
     let tbl = match find_tbl(pid, &mut *tbls) {
         Some(t) => t, None => return err_reply(-9),
@@ -5512,7 +5533,12 @@ fn handle_listen(pid: u32, fd: usize, _backlog: usize) -> Message {
             // stays idempotent. Nothing is re-armed: bind() already published
             // the address, and re-running any of it would be the same
             // orphaned-listener bug `07d461c` avoided on the AF_INET side.
-            SockState::UnixListening { .. } => ok_reply(),
+            SockState::UnixListening { bound_idx } => {
+                // The table is held: the address cannot go and its slot get another owner.
+                let mut bound = BOUND_PATHS.lock();
+                if bound_idx < MAX_BOUND && bound[bound_idx].in_use { bound[bound_idx].listener = me; }
+                ok_reply()
+            }
             // Everything else is EINVAL:
             //   Unbound            — never bound, Linux's `!u->addr` gate.
             //   UnixConnected      — a socketpair end, an accepted socket, or
@@ -5676,9 +5702,6 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
             let found = unix_backlog_head(&UNIX_CONNS.lock(), listen_sock_id);
             match found {
                 Some(conn_idx) => {
-                    // The accepting socket is end B; record its creds for the
-                    // connector's SO_PEERCRED.
-                    let cred_b = Ucred { pid, uid: sched::euid_of(pid), gid: sched::egid_of(pid) };
                     {
                         let mut c = UNIX_CONNS.lock();
                         // "A pending entry exists" no longer implies "the
@@ -5697,7 +5720,6 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                         if conn_idx >= c.len() || !c[conn_idx].in_use {
                             return err_reply(-11);
                         }
-                        c[conn_idx].cred_b = cred_b;
                         // Linux unix_sock_inherit_flags: the accepted end inherits SO_PASSCRED.
                         c[conn_idx].pc_b = l_pc;
                         c[conn_idx].pending_sid = 0;
@@ -6356,8 +6378,10 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         // name) is EPROTOTYPE, before any embryo exists.
         if tgt_ty != 0 && sock_entry(pid, fd).map_or(false, |e| e.sock_type & 0xf != tgt_ty) { return err_reply(-91); }
 
-        // The connecting socket becomes end A at accept time; capture its creds.
-        let cred = Ucred { pid, uid: sched::euid_of(pid), gid: sched::egid_of(pid) };
+        // The connecting socket becomes end A at accept time; capture its creds,
+        // and those of the listener for end B.
+        let cred = PeerId::of(pid);
+        let listener = BOUND_PATHS.lock().iter().find(|b| b.in_use && b.sock_id == sock_id).map_or(PeerId::zero(), |b| b.listener);
         let my_pc = sock_entry(pid, fd).map_or(false, |e| sock_opts(e.ofd).passcred);
         let (conn_idx, orphans) = {
             let mut conns = UNIX_CONNS.lock();
@@ -6368,6 +6392,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
             conns[idx] = UnixConn::new();
             conns[idx].in_use = true;
             conns[idx].cred_a = cred;
+            conns[idx].cred_b = listener;
             conns[idx].pc_a = my_pc;
             (idx, orphans)
         };
@@ -6417,7 +6442,7 @@ fn handle_socketpair(pid: u32, domain: usize, sock_type: usize) -> Message {
     if domain != AF_UNIX { return err_reply(-97); }
 
     // Both ends belong to the creating process — SO_PEERCRED on either reports it.
-    let cred = Ucred { pid, uid: sched::euid_of(pid), gid: sched::egid_of(pid) };
+    let cred = PeerId::of(pid);
     let (conn_idx, orphans) = {
         let mut conns = UNIX_CONNS.lock();
         let idx = match unix_conn_slot(&mut conns) {
@@ -9725,7 +9750,7 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
     // D-Bus EXTERNAL auth reads the uid from here.
     if level == SOL_SOCKET as usize && optname == SO_PEERCRED {
         if optval_ptr == 0 { return err_reply(-14); }
-        let mut cred = unix_peer_cred(pid, fd);
+        let mut cred = unix_peer(pid, fd).cred;
         // The peer's pid as the caller's pid namespace sees it (0 when invisible).
         let vn = sched::pidns::pidns_of(pid);
         if vn != 0 && cred.pid != 0 { cred.pid = sched::pidns::to_v(vn, cred.pid); }
@@ -9733,6 +9758,7 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         if optlen_ptr != 0 && !wr_user(optlen_ptr, 12u32) { return err_reply(-14); }
         return ok_reply();
     }
+    if level == SOL_SOCKET as usize && optname == SO_PEERPIDFD { return peer_pidfd(pid, fd, optval_ptr, optlen_ptr); }
     // SO_ERROR: the pending socket error, read once. The only one this
     // server tracks is a refused TCP connect, which a non-blocking connect's
     // caller (NSPR's PR_ConnectContinue, mio) reads here when poll reports the
@@ -9974,16 +10000,11 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
     }
     // Any other option is unsupported. Linux returns ENOPROTOOPT; returning a
     // bogus success (with optval left unwritten) makes callers read garbage —
-    // e.g. zbus's SO_PEERPIDFD probe (connection/socket/unix.rs) treats ret==0
-    // as "kernel supports pidfd" and wraps the zero-initialised buffer as
-    // OwnedFd::from_raw_fd(0), taking ownership of fd 0 and closing it out from
-    // under the process when the credentials drop. Match Linux and fail it so
-    // zbus takes its graceful ENOPROTOOPT fallback.
+    // e.g. zbus's probe of an option that yields a descriptor would take the
+    // zero-initialised buffer as fd 0 and close it later.
     err_reply(-ENOPROTOOPT)
 }
 
-/// The credentials of the peer of `fd` (the other end of the connection), for
-/// SO_PEERCRED. Falls back to zeroes for a non-connected/unknown fd.
 /// The credentials recvmsg on `fd` reports: those of the batch it took, when
 /// the receiving description has SO_PASSCRED.
 fn rcv_cred(pid: u32, fd: usize, c: Option<Ucred>) -> Option<Ucred> {
@@ -9993,14 +10014,44 @@ fn rcv_cred(pid: u32, fd: usize, c: Option<Ucred>) -> Option<Ucred> {
     // or a send that did not record them) reports the peer end's own, as
     // Linux's always-attached sender credentials did.
     if c.is_some() { return c; }
-    let p = unix_peer_cred(pid, fd);
+    let p = unix_peer(pid, fd).cred;
     if p.pid == 0 { None } else { Some(p) }
 }
 
-fn unix_peer_cred(pid: u32, fd: usize) -> Ucred {
+/// SO_PEERPIDFD: a new close-on-exec pidfd of the process that SO_PEERCRED
+/// names. ENODATA without such a peer (another family, not connected), ESRCH
+/// once that process has been reaped: never a pidfd of whoever has its number
+/// now. As on Linux, the caller's pid namespace need not see the process.
+fn peer_pidfd(pid: u32, fd: usize, optval_ptr: usize, optlen_ptr: usize) -> Message {
+    if optlen_ptr == 0 || optval_ptr == 0 { return err_reply(-14); }
+    let Some(len) = sched::uaccess::read_user::<i32>(optlen_ptr) else { return err_reply(-14) };
+    if len < 0 { return err_reply(-22); }
+    let p = unix_peer(pid, fd);
+    if p.cred.pid == 0 { return err_reply(-61); }
+    let new = {
+        let _hold = match sched::ProcessHold::take(p.cred.pid, p.start) { Ok(h) => h, Err(e) => return err_reply(e as i32) };
+        if let Err(e) = sched::pidfd_target_check(p.cred.pid) { return err_reply(e as i32); }
+        vfs::install_pidfd(pid, p.cred.pid, 0)
+    };
+    if new < 0 { return err_reply(new as i32); }
+    let n = (len as usize).min(4);
+    let v = (new as i32).to_ne_bytes();
+    if !v[..n].iter().enumerate().all(|(i, &b)| wr_user(optval_ptr + i, b)) || !wr_user(optlen_ptr, n as u32) {
+        let mut m = Message::empty();
+        m.tag = vfs::VFS_CLOSE;
+        m.data[..8].copy_from_slice(&(new as u64).to_le_bytes());
+        let _ = vfs::handle(&m, pid);
+        return err_reply(-14);
+    }
+    ok_reply()
+}
+
+/// The peer of `fd` (the other end of the connection), for SO_PEERCRED and
+/// SO_PEERPIDFD. Falls back to zeroes for a non-connected/unknown fd.
+fn unix_peer(pid: u32, fd: usize) -> PeerId {
     let (conn_idx, is_a) = match unix_stream_end(pid, fd).or_else(|| unix_conn_end(pid, fd)) {
         Some(e) => e,
-        None => return Ucred::zero(),
+        None => return PeerId::zero(),
     };
     let conns = UNIX_CONNS.lock();
     // Peer of end A is end B and vice-versa.
@@ -10935,10 +10986,10 @@ pub fn dump_sockets() {
         for (i, c) in conns.iter().enumerate() {
             if !c.in_use { continue; }
             ps("[CONN] "); pn(i as u64);
-            ps(" a{pid="); pn(c.cred_a.pid as u64); ps(" uid="); pn(c.cred_a.uid as u64);
+            ps(" a{pid="); pn(c.cred_a.cred.pid as u64); ps(" uid="); pn(c.cred_a.cred.uid as u64);
             ps(" refs="); pn(c.refs_a as u64); ps(" closed="); pb(c.closed_a);
             ps(" shut="); pb(c.shut_rd_a); pb(c.shut_wr_a); ps("}");
-            ps(" b{pid="); pn(c.cred_b.pid as u64); ps(" uid="); pn(c.cred_b.uid as u64);
+            ps(" b{pid="); pn(c.cred_b.cred.pid as u64); ps(" uid="); pn(c.cred_b.cred.uid as u64);
             ps(" refs="); pn(c.refs_b as u64); ps(" closed="); pb(c.closed_b);
             ps(" shut="); pb(c.shut_rd_b); pb(c.shut_wr_b); ps("}");
             ps(" ab="); pn(c.ring_ab.count as u64); ps("/"); pn(c.ring_ab.wtotal);
