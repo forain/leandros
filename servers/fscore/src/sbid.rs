@@ -29,7 +29,9 @@ impl Used {
         let i = id.wrapping_sub(self.base);
         if i < WIN { self.bits[i as usize / 64] |= 1 << (i % 64); }
     }
+    #[cfg(any(test, feature = "kstore"))]
     pub fn first(&self) -> u32 { self.base }
+    #[cfg(any(test, feature = "kstore"))]
     pub fn last(&self) -> u32 { self.base + WIN - 1 }
 }
 
