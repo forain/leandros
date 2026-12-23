@@ -4020,6 +4020,7 @@ fn mcast_if_sid(ofd: u32, dst: IpAddress) -> Option<Sid> {
     ((sid != LO || matches!(dst, IpAddress::Ipv6(_))) && (sid as usize) < MAX_STACKS && stack_for(sid).is_some()).then_some(sid)
 }
 
+pub(crate) mod listenq;
 mod listen;
 mod sockfree;
 mod unixdg;
@@ -5441,7 +5442,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
     }
 }
 
-fn handle_listen(pid: u32, fd: usize, _backlog: usize) -> Message {
+fn handle_listen(pid: u32, fd: usize, backlog: usize) -> Message {
     if packet::of(pid, fd).is_some() { return err_reply(-95); }
     let slot = match fd_to_slot(fd) { Some(s) => s, None => return err_reply(-9) };
     let mut tbls = SOCK_TABLES.lock();
@@ -5459,11 +5460,14 @@ fn handle_listen(pid: u32, fd: usize, _backlog: usize) -> Message {
             // A second listen() on an already-listening socket is legal on
             // Linux — `inet_listen` only updates sk_max_ack_backlog and
             // returns 0 — and matching `InetBound` alone answered EINVAL.
-            // Answer success and change nothing: falling through to the
+            // Set the backlog and nothing else: falling through to the
             // listener creation below would be actively wrong, a second
-            // listener on the same port. The backlog is `listen::BACKLOG`
-            // per stack whatever the caller asks for.
-            SockState::InetListening { .. } => return ok_reply(),
+            // listener on the same port.
+            SockState::InetListening { lid, .. } => {
+                let ns = tbl.socks[slot].netns();
+                listen::set_backlog(ns, lid, backlog as i32);
+                return ok_reply();
+            }
             _ => return err_reply(-22),
         };
         if local.port == 0 { return err_reply(-22); }
@@ -5478,6 +5482,7 @@ fn handle_listen(pid: u32, fd: usize, _backlog: usize) -> Message {
         let lns = tbl.socks[slot].netns();
         let v6only = tbl.socks[slot].domain == AF_INET6 as u8 && sock_opts(tbl.socks[slot].ofd).v6only;
         let lid = listen::new_lid();
+        listen::set_backlog(lns, lid, backlog as i32);
         if lns != 0 {
             // A non-initial netns: the listener lives on its own lo stack, if
             // that exists. With lo never brought up it is a table entry only
