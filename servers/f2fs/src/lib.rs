@@ -2844,6 +2844,9 @@ fn with_mount<R>(port: u32, f: impl FnMut(&mut MountState) -> R) -> Option<R> { 
 /// `with_mount_st`; None (EIO) also when the request could not read a block it needed. Nothing was changed then.
 fn with_mount_ok<R>(port: u32, f: impl FnMut(&mut MountState) -> R) -> Option<R> { with_mount_e(port, f).ok() }
 
+/// Why the current run of a read got nothing: EUCLEAN when a block or an address it needed is there but wrong, else EIO.
+fn read_errno(ms: &MountState) -> isize { if ms.cache.corrupt { EUCLEAN as isize } else { -5 } }
+
 /// `with_mount_ok` with the errno: EIO, or EUCLEAN when what it needed is there but wrong.
 fn with_mount_e<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Result<R, i32> {
     match with_mount_st(port, |ms| { let r = f(ms); (r, ms.cache.corrupt) }) {
@@ -7289,7 +7292,7 @@ fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
                 // A metadata block (the inode, a node) could not be read: what
                 // was parsed from the zero scratch block is not the file.
                 ms.cache.read_failed = false;
-                if n == 0 { return Plan::Done(-5); } // EIO
+                if n == 0 { return Plan::Done(read_errno(ms)); }
             }
             if runs.is_empty() {
                 if let Some(f) = finish { f(ms, ino, pos, n); }
@@ -7359,7 +7362,7 @@ fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
         let n = read_file_data(ms, ino, pos, dst, len);
         if ms.cache.read_failed && n == 0 {
             ms.cache.read_failed = false;
-            return -5; // EIO
+            return read_errno(ms);
         }
         ms.cache.read_failed = false;
         if let Some(f) = finish { f(ms, ino, pos, n); }
