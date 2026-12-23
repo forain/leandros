@@ -296,7 +296,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     let reopen = || {
         let mut p = *b"/proc/self/fd/000\0";
         for (i, d) in [100, 10, 1].iter().enumerate() { p[14 + i] = b'0' + (h / d % 10) as u8; }
-        open(p.as_ptr(), O_RDONLY, 0) >= 0
+        let f = open(p.as_ptr(), O_RDONLY, 0);
+        if f >= 0 { close(f); } // it would keep the mount busy
+        f >= 0
     };
     verdict(b"allow_other_off_reopen", h >= 0 && reopen() && as_user(1000, || !reopen()));
     if h >= 0 { close(h); }
