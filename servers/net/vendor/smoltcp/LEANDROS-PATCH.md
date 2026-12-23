@@ -360,6 +360,10 @@ The loan code is behind the `tcp-loan` cargo feature (off by default, not enable
 
 `SocketSet::try_reserve_slot(&mut self) -> bool` (`src/iface/socket_set.rs`, `alloc` feature) makes room for one more socket without aborting when memory is short: it reserves the `added` list and every per-kind list, and the owned socket vector when no slot is free. A true answer means the next `add` cannot allocate; false means no memory (a borrowed slice that is full also answers false). The daemon calls it before building and adding a socket and answers ENOMEM on false; `add` itself still grows infallibly and is only called after a successful reservation.
 
+## Initial sequence numbers (RFC 6528)
+
+`src/seqno.rs`: the initial sequence number of a connection, active or passive, is SipHash-2-4 of both endpoints and the network namespace (`Interface::set_net_ns`) under a 128-bit key plus a 64 ns clock, not the interface's generator. The net server calls `seqno::set_key` once at boot, before the first interface, with bytes of the kernel's random generator, and seeds `Config::random_seed` of every interface from there too. `seqno::keyed` gives other identifiers under the same key.
+
 ## Received packets are checked as on Linux
 
 - Hop-by-hop options (`process_hopbyhop`): every option is looked at, also behind the first `IPV6_HBH_MAX_OPTIONS`; for a multicast destination an option of type `11` drops the packet without an answer; the Parameter Problem pointer is the place of the option. An unknown next header in a multicast packet gets no error.

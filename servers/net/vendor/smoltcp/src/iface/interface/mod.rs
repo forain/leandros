@@ -152,6 +152,8 @@ pub struct InterfaceInner {
     any_ip: bool,
     /// LEANDROS: the path-MTU cache scope (the stack / network namespace).
     pmtu_scope: u16,
+    /// LEANDROS: the network namespace, for `seqno::initial`.
+    net_ns: u16,
     routes: Routes,
     #[cfg(feature = "proto-igmp")]
     ipv4_multicast_groups: LinearMap<Ipv4Address, (), IFACE_MAX_MULTICAST_GROUP_COUNT>,
@@ -312,9 +314,15 @@ impl Interface {
                 #[cfg(feature = "proto-sixlowpan")]
                 sixlowpan_address_context: Vec::new(),
                 rand,
+                net_ns: 0,
                 rx_tos: 0,
             },
         }
+    }
+
+    /// LEANDROS: the network namespace the interface is in (0 = the first).
+    pub fn set_net_ns(&mut self, ns: u16) {
+        self.inner.net_ns = ns;
     }
 
     /// Get the socket context.
@@ -1115,6 +1123,11 @@ impl InterfaceInner {
     }
 
     #[allow(unused)] // unused depending on which sockets are enabled, and in tests
+    pub(crate) fn net_ns(&self) -> u16 {
+        self.net_ns
+    }
+
+    #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn rand(&mut self) -> &mut Rand {
         &mut self.rand
     }
