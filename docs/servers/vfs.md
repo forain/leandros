@@ -124,7 +124,7 @@ PRIME-exported dmabufs use the same mechanism (`/tmp/dmabuf:<n>`, unlinked immed
 ### Other in-VFS filesystems
 
 - **FUSE** ([`servers/fuse`](../../servers/fuse)): `/dev/fuse` (char 10:229), `mount -t fuse[.sub]` with `fd=N,rootmode=,user_id=,group_id=[,allow_other]`, protocol 7.31. The VFS is path based, so each operation walks with `LOOKUP` and sends `FORGET` afterwards; open files hold one lookup until `RELEASE`. Callers park until the daemon replies, the last close of the device fd aborts the connection (`ENOTCONN`), and without `allow_other` only the mounting uid may access it. A mount whose mount point lies under a tmpfs root (`/tmp/x`) is honoured by `open` and `getdents`.
-- **POSIX message queues**: `mq_*` and `/dev/mqueue`, per IPC namespace ([`mqueue.rs`](../../servers/vfs/src/mqueue.rs)).
+- **POSIX message queues**: `mq_*` and `/dev/mqueue`, per IPC namespace, with owner, mode and umask like files; `/dev/mqueue` is 1777 ([`mqueue.rs`](../../servers/vfs/src/mqueue.rs)).
 - **cgroup2**: [`cgroupfs.rs`](../../servers/vfs/src/cgroupfs.rs) serves `/sys/fs/cgroup` and any `mount -t cgroup2`; see [../kernel/namespaces.md](../kernel/namespaces.md#cgroup-v2).
 - **overlayfs** is only partly built: the real-layer helper functions and a pseudo-pid credential override exist ([`ovl/`](../../servers/vfs/src/ovl)) but `mount -t overlay` is not wired.
 

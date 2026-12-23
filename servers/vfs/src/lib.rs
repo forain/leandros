@@ -6533,7 +6533,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_FLOCK            => handle_flock(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
         VFS_CHMOD            => handle_chmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, true),
         VFS_LCHMOD           => handle_chmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, false),
-        VFS_FCHMOD           => handle_fchmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, h),
+        VFS_FCHMOD           => handle_fchmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) != 0, h),
         VFS_CHOWN            => handle_chown(caller_pid, arg(msg,0) as usize,
                                               arg(msg,1) as u32, arg(msg,2) as u32, true),
         VFS_LCHOWN           => handle_chown(caller_pid, arg(msg,0) as usize,
@@ -6542,7 +6542,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_LUTIMENS         => handle_utimens(caller_pid, msg, false),
         VFS_FUTIMENS         => handle_futimens(caller_pid, msg, h),
         VFS_FCHOWN           => handle_fchown(caller_pid, arg(msg,0) as usize,
-                                               arg(msg,1) as u32, arg(msg,2) as u32, h),
+                                               arg(msg,1) as u32, arg(msg,2) as u32, arg(msg,3) != 0, h),
         VFS_POLL             => handle_poll(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
         VFS_PIVOT_ROOT       => handle_pivot_root(arg(msg,0) as usize, arg(msg,1) as usize),
         VFS_SYMLINK          => handle_symlink(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
@@ -7058,7 +7058,7 @@ fn recount_tmp_nested(m: &[MountEntry]) {
 /// the historical 0755.
 fn ramfs_dir_mode(dir: &[u8]) -> u32 {
     match dir {
-        b"/tmp" | b"/dev/shm" => 0o041777,
+        b"/tmp" | b"/dev/shm" | b"/dev/mqueue" => 0o041777,
         VOID_ROOT             => 0o040555,
         _                     => 0o040755,
     }
@@ -10863,7 +10863,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
 
     // /dev/mqueue/<name>: an open of a POSIX message queue (mqueue mount).
     if let Some(name) = mqueue::path_name(path) {
-        let r = mqueue::open_path(pid, name, flags);
+        let r = mqueue::open_path(pid, name, flags, mode);
         return if r < 0 { err_reply(r as i32) } else { val_reply(r as u64) };
     }
 
@@ -12058,6 +12058,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
         VnodeKind::Mq { slot } => {
             let slot = *slot;
             let o = ent.ofd;
+            if ent.flags & 3 == 1 { return err_reply(-9); }
             drop(tbls);
             let txt = mqueue::qsize_text(slot);
             let pos = ofd::pos(o).unwrap_or(0) as usize;
@@ -13550,6 +13551,7 @@ fn handle_close_all(pid: u32) -> Message {
         }
         drop(t);
     }
+    mqueue::reap();
     ok_reply()
 }
 
@@ -18035,6 +18037,7 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool) -> Message {
             None => err_reply(-2), // ENOENT
         };
     }
+    if let Some(name) = mqueue::path_name(strip_trailing_slash(raw)) { return mqueue::chmod(pid, mqueue::Which::Name(name), mode); }
     if let Some(n) = pts_number(raw) { return pts_chmod(pid, n, mode); }
     // Mounted filesystems (e.g. f2fs on / or /data) now persist mode changes
     // themselves — this used to be a blanket EROFS regardless of mount, which
@@ -18101,7 +18104,7 @@ fn desc_mnt_ro(ofd: u32) -> bool {
     }
 }
 
-fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
+fn handle_fchmod(pid: u32, fd: usize, mode: u32, at: bool, h: Held) -> Message {
     let Some(ent) = entry_copy(pid, fd, h) else { return err_reply(-9) };
     if desc_mnt_ro(ent.ofd) { return err_reply(-30); }
     match ent.kind {
@@ -18124,6 +18127,7 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
             proxy.data[8..16].copy_from_slice(&(mode as u64).to_le_bytes());
             call_port(port, proxy)
         }
+        VnodeKind::Mq { slot } => if ent.flags & O_PATH != 0 && !at { err_reply(-9) } else { mqueue::chmod(pid, mqueue::Which::Id(slot), mode) },
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair) == 0 => {
             pts_chmod(pid, pair, mode)
         }
@@ -18161,6 +18165,7 @@ fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool) -> 
             None => err_reply(-2), // ENOENT
         };
     }
+    if let Some(name) = mqueue::path_name(strip_trailing_slash(raw)) { return mqueue::chown(pid, mqueue::Which::Name(name), uid, gid); }
     if let Some(n) = pts_number(raw) { return pts_chown(pid, n, uid, gid); }
     // See handle_chmod: mounted filesystems now persist owner changes too.
     if let Some(port) = find_mount_port(raw) {
@@ -18174,7 +18179,8 @@ fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool) -> 
     err_reply(-30) // EROFS
 }
 
-fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
+/// `at`: fchownat with an empty path, which takes an O_PATH descriptor (so fchmodat2 for [`handle_fchmod`]).
+fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, at: bool, h: Held) -> Message {
     let Some(ent) = entry_copy(pid, fd, h) else { return err_reply(-9) };
     if desc_mnt_ro(ent.ofd) { return err_reply(-30); }
     match ent.kind {
@@ -18192,6 +18198,7 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
             proxy.data[16..24].copy_from_slice(&(gid as u64).to_le_bytes());
             call_port(port, proxy)
         }
+        VnodeKind::Mq { slot } => if ent.flags & O_PATH != 0 && !at { err_reply(-9) } else { mqueue::chown(pid, mqueue::Which::Id(slot), uid, gid) },
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair) == 0 => {
             pts_chown(pid, pair, uid, gid)
         }
@@ -18906,6 +18913,10 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
                                      amode & 4 != 0, amode & 2 != 0, amode & 1 != 0);
         return if ok { ok_reply() } else { err_reply(-13) }; // EACCES
     }
+    if let Some(name) = mqueue::path_name(strip_trailing_slash(raw)) {
+        let cred = if eaccess { cred_of(pid) } else { real_cred_of(pid) };
+        return mqueue::access(pid, mqueue::Which::Name(name), &cred, amode);
+    }
     // Synthesized block device nodes live under the root mount's prefix but
     // not on it: answer from the mode stat reports (see blockdev_meta).
     // The same goes for the registered character devices and /dev/fb0.
@@ -19619,6 +19630,12 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
         return r;
     }
 
+    if let VnodeKind::Mq { slot } = kind {
+        let Some((mode, u, g, ino, size)) = mqueue::stat(pid, mqueue::Which::Id(slot)) else { return err_reply(-9) };
+        write_stat_owned(stat_ptr, mode, size, ino, u, g);
+        return ok_reply();
+    }
+
     // A block device node. `S_IFBLK` is load-bearing: `fs::metadata().is_file()`
     // is false for one, tools branch on the type, and st_size must be the
     // device capacity so a caller that sizes by stat agrees with lseek(END).
@@ -19947,7 +19964,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
     }
 
     if let Some(name) = mqueue::path_name(strip_trailing_slash(path)) {
-        return match mqueue::stat_path(sched::current_pid(), name) {
+        return match mqueue::stat(sched::current_pid(), mqueue::Which::Name(name)) {
             Some((mode, u, g, ino, size)) => { write_stat_owned(stat_ptr, mode, size, ino, u, g); ok_reply() }
             None => err_reply(-2),
         };

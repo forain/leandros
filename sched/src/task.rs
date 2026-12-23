@@ -282,6 +282,7 @@ pub const RLIMIT_CORE: usize = 4;
 pub const RLIMIT_AS: usize = 9;
 pub const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
+pub const RLIMIT_MSGQUEUE: usize = 12;
 pub const RLIMIT_NICE: usize = 13;
 pub const RLIMIT_RTPRIO: usize = 14;
 /// `/proc/sys/fs/nr_open`: the ceiling RLIMIT_NOFILE's hard limit may be
@@ -299,10 +300,12 @@ pub const NOFILE_DEFAULT_MAX: u64 = 524_288;
 /// RLIMIT_NPROC reports the real ceiling, `MAX_PROCESSES` (half the task
 /// table, as Linux defaults it to half of `threads-max`), and is enforced for
 /// non-root callers by `fork_admission`.
+/// RLIMIT_MSGQUEUE is Linux's default, for the message queues a user has made.
 /// RLIMIT_NOFILE starts at soft 1024 / hard 524288 and is enforced by the fd tables.
 pub const RLIMIT_DEFAULTS: [[u64; 2]; RLIM_NLIMITS] = {
     let mut l = [[RLIM_INFINITY, RLIM_INFINITY]; RLIM_NLIMITS];
     l[RLIMIT_NPROC] = [crate::runqueue::MAX_PROCESSES as u64, crate::runqueue::MAX_PROCESSES as u64];
+    l[RLIMIT_MSGQUEUE] = [819_200, 819_200];
     l[RLIMIT_NICE] = [0, 0];
     l[RLIMIT_RTPRIO] = [0, 0];
     l[RLIMIT_NOFILE] = [NOFILE_DEFAULT_CUR, NOFILE_DEFAULT_MAX];

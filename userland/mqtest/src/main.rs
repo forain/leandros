@@ -30,6 +30,9 @@ mod nr {
     pub const SIGPROCMASK: i64 = 14; pub const SIGTIMEDWAIT: i64 = 128;
     pub const MQ_OPEN: i64 = 240; pub const MQ_UNLINK: i64 = 241; pub const MQ_TIMEDSEND: i64 = 242;
     pub const MQ_TIMEDRECEIVE: i64 = 243; pub const MQ_NOTIFY: i64 = 244; pub const MQ_GETSETATTR: i64 = 245;
+    pub const SETGROUPS: i64 = 116; pub const SETRESUID: i64 = 117; pub const SETRESGID: i64 = 119; pub const UMASK: i64 = 95;
+    pub const FCHOWNAT: i64 = 260; pub const FCHMODAT: i64 = 268; pub const FACCESSAT: i64 = 269; pub const FCHMOD: i64 = 91; pub const PRLIMIT64: i64 = 302;
+    pub const FCNTL: i64 = 72; pub const EXECVE: i64 = 59; pub const SOCKETPAIR: i64 = 53; pub const SENDMSG: i64 = 46; pub const RECVMSG: i64 = 47; pub const FCHOWN: i64 = 93;
 }
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -40,6 +43,9 @@ mod nr {
     pub const SIGPROCMASK: i64 = 135; pub const SIGTIMEDWAIT: i64 = 137;
     pub const MQ_OPEN: i64 = 180; pub const MQ_UNLINK: i64 = 181; pub const MQ_TIMEDSEND: i64 = 182;
     pub const MQ_TIMEDRECEIVE: i64 = 183; pub const MQ_NOTIFY: i64 = 184; pub const MQ_GETSETATTR: i64 = 185;
+    pub const SETGROUPS: i64 = 159; pub const SETRESUID: i64 = 147; pub const SETRESGID: i64 = 149; pub const UMASK: i64 = 166;
+    pub const FCHOWNAT: i64 = 54; pub const FCHMODAT: i64 = 53; pub const FACCESSAT: i64 = 48; pub const FCHMOD: i64 = 52; pub const PRLIMIT64: i64 = 261;
+    pub const FCNTL: i64 = 25; pub const EXECVE: i64 = 221; pub const SOCKETPAIR: i64 = 199; pub const SENDMSG: i64 = 211; pub const RECVMSG: i64 = 212; pub const FCHOWN: i64 = 55;
 }
 
 const O_RDONLY: i64 = 0; const O_RDWR: i64 = 2; const O_CREAT: i64 = 0o100; const O_EXCL: i64 = 0o200;
@@ -287,6 +293,212 @@ unsafe fn t_proc() {
 
 unsafe fn in_ms(ms: i64) -> [i64; 2] { let t = now_ns() + ms * 1_000_000; [t / 1_000_000_000, t % 1_000_000_000] }
 
+const EACCES: i64 = -13; const EPERM: i64 = -1; const EINVAL: i64 = -22; const EBADF: i64 = -9; const O_WRONLY: i64 = 1; const O_PATH: i64 = 0x20_0000;
+
+/// mq_open with a mode.
+unsafe fn mq_mode(name: &[u8], oflag: i64, mode: i64) -> i64 {
+    let mut nb = [0u8; 96];
+    sc(nr::MQ_OPEN, [cs(name, &mut nb), oflag, mode, 0, 0, 0])
+}
+/// Open, and close again: 0 or the error.
+unsafe fn may(name: &[u8], oflag: i64) -> i64 { let q = mq_mode(name, oflag, 0o666); if q >= 0 { close(q); 0 } else { q } }
+unsafe fn at(n: i64, path: &[u8], a: i64, b: i64) -> i64 { let mut pb = [0u8; 96]; sc(n, [AT_FDCWD, cs(path, &mut pb), a, b, 0, 0]) }
+
+/// Run `f` as a user (gid the same, no other groups); its failed checks are added.
+unsafe fn as_user(id: i64, f: unsafe fn()) {
+    let k = fork();
+    if k == 0 {
+        FAILS = 0;
+        if sc(nr::SETGROUPS, [0; 6]) != 0 || sc(nr::SETRESGID, [id, id, id, 0, 0, 0]) != 0 || sc(nr::SETRESUID, [id, id, id, 0, 0, 0]) != 0 { _exit(99); }
+        f();
+        _exit(FAILS);
+    }
+    let mut st = 0;
+    waitpid(k, &mut st, 0);
+    check(b"checks as another user", st as i64, 0);
+}
+
+unsafe fn owner_1000() {
+    sc(nr::UMASK, [0o022, 0, 0, 0, 0, 0]);
+    let q = mq_mode(b"/mqt_p_user", O_CREAT | O_EXCL | O_RDWR, 0o666);
+    truth(b"a user makes a queue", q >= 0);
+    close(q);
+    check(b"queue 0600 of root: read", may(b"/mqt_p_600", O_RDONLY), EACCES);
+    check(b"queue 0600 of root: write", may(b"/mqt_p_600", O_WRONLY), EACCES);
+    check(b"queue 0600 of root: open or create", may(b"/mqt_p_600", O_CREAT | O_RDWR), EACCES);
+    check(b"queue 0600 of root: EEXIST comes first", may(b"/mqt_p_600", O_CREAT | O_EXCL | O_RDWR), EEXIST);
+    check(b"queue 0644 of root: read", may(b"/mqt_p_644", O_RDONLY), 0);
+    check(b"queue 0644 of root: read and write", may(b"/mqt_p_644", O_RDWR), EACCES);
+    check(b"queue 0644 of root: by its path", at(nr::OPENAT, b"/dev/mqueue/mqt_p_644", O_RDWR, 0), EACCES);
+    check(b"unlink a queue of root", mq_unlink(b"/mqt_p_644"), EPERM);
+    check(b"unlink a queue of root by its path", at(nr::UNLINKAT, b"/dev/mqueue/mqt_p_644", 0, 0), EPERM);
+    check(b"chmod a queue of root", at(nr::FCHMODAT, b"/dev/mqueue/mqt_p_644", 0o666, 0), EPERM);
+    check(b"access a queue of root", at(nr::FACCESSAT, b"/dev/mqueue/mqt_p_644", 2, 0), EACCES);
+    let q = at(nr::OPENAT, b"/dev/mqueue/mqt_p_600", O_PATH, 0);
+    let (mut buf, mut pr) = ([0u8; 8192], 0u32);
+    truth(b"a queue opens with O_PATH without permission", q >= 0);
+    check(b"O_PATH descriptor: receive", recv(q, &mut buf, &mut pr, 0), EBADF);
+    check(b"O_PATH descriptor: read", sc(nr::READ, [q, buf.as_mut_ptr() as i64, 80, 0, 0, 0]), EBADF);
+    check(b"O_PATH descriptor: F_GETFL shows no access mode", sc(nr::FCNTL, [q, 3, 0, 0, 0, 0]) & 3, 0);
+    check(b"O_PATH descriptor: fchown", sc(nr::FCHOWN, [q, 1000, -1, 0, 0, 0]), EBADF);
+    check(b"O_PATH descriptor: fchownat of a queue of root", chown_at(q, 1000), EPERM);
+    close(q);
+    let q = at(nr::OPENAT, b"/dev/mqueue/mqt_p_user", O_PATH, 0);
+    check(b"O_PATH descriptor: fchownat of the own queue", chown_at(q, 1000), 0);
+    close(q);
+    check(b"chown a queue of root", at(nr::FCHOWNAT, b"/dev/mqueue/mqt_p_644", 1000, -1), EPERM);
+    check(b"give the own queue away", at(nr::FCHOWNAT, b"/dev/mqueue/mqt_p_user", 1001, -1), EPERM);
+    check(b"group permission: read", may(b"/mqt_p_grp", O_RDONLY), 0);
+    check(b"group permission: write", may(b"/mqt_p_grp", O_WRONLY), EACCES);
+    check(b"open with access mode 3 needs both", at(nr::OPENAT, b"/dev/mqueue/mqt_p_grp", 3, 0), EACCES);
+    check(b"mq_open with access mode 3", may(b"/mqt_p_grp", 3), EINVAL);
+}
+unsafe fn chown_at(fd: i64, uid: i64) -> i64 { let e = [0u8; 1]; sc(nr::FCHOWNAT, [fd, e.as_ptr() as i64, uid, -1, 0x1000, 0]) }
+
+/// A user namespace without a map: its root is nobody over the queues of the initial IPC namespace.
+unsafe fn userns_1003() {
+    if sc(nr::UNSHARE, [0x1000_0000, 0, 0, 0, 0, 0]) != 0 { check(b"unshare a user namespace", -1, 0); return; }
+    check(b"make a queue without an id map", may(b"/mqt_p_uns", O_CREAT | O_EXCL | O_RDWR), 0);
+    check(b"open the own queue", may(b"/mqt_p_uns", O_RDWR), 0);
+    check(b"namespace root and a queue of root: open", may(b"/mqt_p_600", O_RDONLY), EACCES);
+    check(b"namespace root and a queue of root: unlink", mq_unlink(b"/mqt_p_600"), EPERM);
+    check(b"remove the own queue", mq_unlink(b"/mqt_p_uns"), 0);
+}
+
+/// A descriptor that was handed over works with the access it was opened for.
+static mut SOCK: [i32; 2] = [-1; 2];
+unsafe fn handed_1004() {
+    let (mut byte, mut ctl) = ([0u8; 1], [0u64; 3]);
+    let iov = [byte.as_mut_ptr() as u64, 1];
+    let mut mh = [0u64, 0, iov.as_ptr() as u64, 1, ctl.as_mut_ptr() as u64, 24, 0];
+    check(b"receive a descriptor", sc(nr::RECVMSG, [SOCK[1] as i64, mh.as_mut_ptr() as i64, 0, 0, 0, 0]), 1);
+    let q = ctl[2] as u32 as i64;
+    check(b"the queue cannot be opened", may(b"/mqt_p_600", O_RDWR), EACCES);
+    check(b"send on the descriptor", send(q, b"hand", 0, 0), 0);
+    let (mut buf, mut pr) = ([0u8; 8192], 0u32);
+    check(b"receive on the descriptor", recv(q, &mut buf, &mut pr, 0), 4);
+}
+
+/// mq_open sets close-on-exec, an open of the path only on request. `mqtest fds A B` looks at them after an exec.
+unsafe fn t_exec() {
+    let a = mq_mode(b"/mqt_p_644", O_RDWR | O_NONBLOCK, 0);
+    let b = at(nr::OPENAT, b"/dev/mqueue/mqt_p_644", O_RDWR | O_NONBLOCK, 0);
+    truth(b"open for the exec check", a >= 0 && b >= 0 && a < 100 && b < 100);
+    check(b"mq_open: FD_CLOEXEC", sc(nr::FCNTL, [a, 1, 0, 0, 0, 0]), 1);
+    check(b"open: no FD_CLOEXEC", sc(nr::FCNTL, [b, 1, 0, 0, 0, 0]), 0);
+    let k = fork();
+    if k == 0 {
+        let n = |v: i64| [b'0' + (v / 10) as u8, b'0' + (v % 10) as u8, 0];
+        let (na, nb) = (n(a), n(b));
+        let path = b"/bin/mqtest\0";
+        let argv = [path.as_ptr(), b"fds\0".as_ptr(), na.as_ptr(), nb.as_ptr(), core::ptr::null()];
+        let env = [core::ptr::null::<u8>()];
+        sc(nr::EXECVE, [path.as_ptr() as i64, argv.as_ptr() as i64, env.as_ptr() as i64, 0, 0, 0]);
+        _exit(98);
+    }
+    let mut st = 0;
+    waitpid(k, &mut st, 0);
+    check(b"descriptors after an exec", st as i64, 0);
+    close(a); close(b);
+}
+unsafe fn after_exec(argv: *const *const u8) -> ! {
+    let n = |i: usize| { let p = *argv.add(i); (*p - b'0') as i64 * 10 + (*p.add(1) - b'0') as i64 };
+    let mut a = [0i64; 8];
+    let mut attr = |fd| sc(nr::MQ_GETSETATTR, [fd, 0, a.as_mut_ptr() as i64, 0, 0, 0]);
+    _exit((attr(n(2)) != EBADF) as i32 + 2 * (attr(n(3)) != 0) as i32);
+}
+
+unsafe fn other_1001() {
+    check(b"umask of the maker: no write for others", may(b"/mqt_p_user", O_RDWR), EACCES);
+    check(b"umask of the maker: read for others", may(b"/mqt_p_user", O_RDONLY), 0);
+    check(b"unlink a queue of another user", mq_unlink(b"/mqt_p_user"), EPERM);
+}
+
+/// After root gave it the queue.
+unsafe fn owner_1001() {
+    check(b"new owner opens it", may(b"/mqt_p_600", O_RDWR), 0);
+    check(b"new owner sets the mode", at(nr::FCHMODAT, b"/dev/mqueue/mqt_p_600", 0o400, 0), 0);
+    check(b"new owner without write permission", may(b"/mqt_p_600", O_RDWR), EACCES);
+    check(b"new owner removes it", mq_unlink(b"/mqt_p_600"), 0);
+}
+
+unsafe fn t_permissions() {
+    for n in [&b"/mqt_p_600"[..], b"/mqt_p_644", b"/mqt_p_user", b"/mqt_p_grp", b"/mqt_p_uns"] { mq_unlink(n); }
+    let old = sc(nr::UMASK, [0; 6]);
+    let a = mq_mode(b"/mqt_p_600", O_CREAT | O_EXCL | O_RDWR | O_NONBLOCK, 0o600);
+    let b = mq_mode(b"/mqt_p_644", O_CREAT | O_EXCL | O_RDWR | O_NONBLOCK, 0o644);
+    let g = mq_mode(b"/mqt_p_grp", O_CREAT | O_EXCL | O_RDWR, 0o640);
+    check(b"chown the group of a queue", at(nr::FCHOWNAT, b"/dev/mqueue/mqt_p_grp", -1, 1000), 0);
+    close(g);
+    sc(nr::UMASK, [old, 0, 0, 0, 0, 0]);
+    truth(b"queues for the permission checks", a >= 0 && b >= 0);
+    let r = mq_mode(b"/mqt_p_644", O_RDONLY | O_NONBLOCK, 0);
+    check(b"send on a read-only descriptor", send(r, b"x", 0, 0), EBADF);
+    let w = mq_mode(b"/mqt_p_644", O_WRONLY | O_NONBLOCK, 0);
+    let (mut buf, mut pr) = ([0u8; 8192], 0u32);
+    check(b"receive on a write-only descriptor", recv(w, &mut buf, &mut pr, 0), EBADF);
+    check(b"read on a write-only descriptor", sc(nr::READ, [w, buf.as_mut_ptr() as i64, 80, 0, 0, 0]), EBADF);
+    as_user(1000, owner_1000);
+    as_user(1003, userns_1003);
+    check(b"socketpair", sc(nr::SOCKETPAIR, [1, 1, 0, core::ptr::addr_of_mut!(SOCK) as i64, 0, 0]), 0);
+    let ctl = [20u64, 1 | 1 << 32, a as u64]; // cmsg_len, SOL_SOCKET + SCM_RIGHTS, the descriptor
+    let byte = [1u8];
+    let iov = [byte.as_ptr() as u64, 1];
+    let mh = [0u64, 0, iov.as_ptr() as u64, 1, ctl.as_ptr() as u64, 24, 0];
+    check(b"hand a descriptor over", sc(nr::SENDMSG, [SOCK[0] as i64, mh.as_ptr() as i64, 0, 0, 0, 0]), 1);
+    as_user(1004, handed_1004);
+    close(SOCK[0] as i64); close(SOCK[1] as i64);
+    t_exec();
+    check(b"root removes the queue of the group", mq_unlink(b"/mqt_p_grp"), 0);
+    as_user(1001, other_1001);
+    check(b"root opens the queue of a user", may(b"/mqt_p_user", O_RDWR), 0);
+    check(b"chown a queue", at(nr::FCHOWNAT, b"/dev/mqueue/mqt_p_600", 1001, 1001), 0);
+    as_user(1001, owner_1001);
+    check(b"fchmod a queue", sc(nr::FCHMOD, [b, 0o666, 0, 0, 0, 0]), 0);
+    for q in [a, b, r, w] { close(q); }
+    check(b"root removes the queue of a user", mq_unlink(b"/mqt_p_user"), 0);
+    check(b"root removes its queue", mq_unlink(b"/mqt_p_644"), 0);
+}
+
+/// RLIMIT_MSGQUEUE: a queue of 4 messages of 16 bytes counts 4 * (16 + 112).
+unsafe fn limit_1002() {
+    let lim = [1024u64, 1024];
+    check(b"prlimit RLIMIT_MSGQUEUE", sc(nr::PRLIMIT64, [0, 12, lim.as_ptr() as i64, 0, 0, 0]), 0);
+    let make = |n: &[u8]| mq_open(n, O_CREAT | O_EXCL | O_RDWR, Some((4, 16)));
+    let (a, b) = (make(b"/mqt_l_a"), make(b"/mqt_l_b"));
+    truth(b"two queues within the limit", a >= 0 && b >= 0);
+    check(b"the third is over it", make(b"/mqt_l_c"), -24);
+    mq_unlink(b"/mqt_l_a");
+    check(b"a removed queue counts while it is open", make(b"/mqt_l_c"), -24);
+    close(a);
+    let c = make(b"/mqt_l_c");
+    truth(b"room again after its last close", c >= 0);
+    for q in [b, c] { close(q); }
+    mq_unlink(b"/mqt_l_b"); mq_unlink(b"/mqt_l_c");
+}
+
+/// The queues of an IPC namespace go with it: neither a limit nor a later namespace sees them.
+unsafe fn t_dead_namespaces() {
+    let mut bad = 0;
+    for _ in 0..100 {
+        let k = fork();
+        if k == 0 {
+            if sc(nr::UNSHARE, [0x0800_0000, 0, 0, 0, 0, 0]) != 0 { _exit(1); }
+            // The last namespace goes a moment after its last process.
+            let end = now_ns() + 3_000_000_000;
+            loop {
+                let q = mq_mode(b"/mqt_left", O_CREAT | O_EXCL | O_RDWR, 0o600);
+                if q >= 0 { _exit(0); }
+                if q != -24 || now_ns() > end { _exit(2); }
+            }
+        }
+        let mut st = 0;
+        waitpid(k, &mut st, 0);
+        bad += (st != 0) as i64;
+    }
+    check(b"a queue in each of 100 namespaces, one after the other", bad, 0);
+}
+
 /// Another process that makes one queue after the other, all with names of its own, and must get back what it sent.
 unsafe fn own_queues() -> ! {
     loop {
@@ -358,7 +570,8 @@ unsafe fn t_open_unlink() {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
+pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
+    if argc == 4 { after_exec(argv as *const *const u8); }
     t_priority_order();
     t_nonblock_and_timeout();
     t_blocking_wakeup();
@@ -367,6 +580,9 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     t_ipcns();
     t_fs();
     t_proc();
+    t_permissions();
+    as_user(1002, limit_1002);
+    t_dead_namespaces();
     t_two_processes();
     t_open_unlink();
     puts(b"--- mqtest done: "); putn(FAILS as i64); puts(b" failed ---\n");
