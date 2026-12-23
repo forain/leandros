@@ -26,12 +26,14 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <grp.h>
 #include <unistd.h>
 
 #ifndef CLONE_NEWCGROUP
@@ -1005,6 +1007,15 @@ static int t_cpu_max_files(void)
     CHECK(wr(bp("cgt_l/cgroup.subtree_control"), "-cpu") == 0);
     CHECK(wr(bp("cgt_l/cgroup.subtree_control"), "+cpu") == 0);
     CHECK(file_is(bp("cgt_l/c/cpu.max"), "max 100000\n"));
+    /* a file opened before the controller went away sets nothing */
+    int fd = open(bp("cgt_l/c/cpu.max"), O_WRONLY), fw = open(bp("cgt_l/c/cpu.weight"), O_WRONLY);
+    CHECK(fd >= 0 && fw >= 0 && wr(bp("cgt_l/cgroup.subtree_control"), "-cpu") == 0);
+    CHECK(write(fd, "10000", 5) == -1 && errno == ENODEV);
+    CHECK(write(fw, "300", 3) == -1 && errno == ENODEV);
+    close(fd);
+    close(fw);
+    CHECK(wr(bp("cgt_l/cgroup.subtree_control"), "+cpu") == 0);
+    CHECK(file_is(bp("cgt_l/c/cpu.max"), "max 100000\n") && file_is(bp("cgt_l/c/cpu.weight"), "100\n"));
     CHECK(rmdir_retry(bp("cgt_l/c")) == 0 && rmdir_retry(bp("cgt_l")) == 0);
     /* nor a cgroup of the same name */
     CHECK(mkdir(bp("cgt_l"), 0755) == 0 && file_is(bp(m), "max 100000\n") && rmdir(bp("cgt_l")) == 0);
@@ -1020,6 +1031,7 @@ static int loops_in(const char *procs, pid_t *p, int n)
         p[i] = fork();
         if (p[i] == 0) {
             char z;
+            prctl(PR_SET_PDEATHSIG, SIGKILL);       /* a failed test leaves no loop behind */
             close(go[1]);
             (void)!read(go[0], &z, 1);
             for (volatile unsigned long x = 0;; x = x + 1) { }
@@ -1106,12 +1118,16 @@ static int t_cpu_max_stopped(void)
     CHECK(wr(bp("cgt_w/cpu.max"), "1000 1000000") == 0);
     CHECK(mkdir(bp("cgt_free"), 0755) == 0);
     pid_t p;
-    for (int i = 0; i < 3; i++) {           /* SIGKILL ends it, on Linux in the next period */
+    /* a signal that ends it: on Linux in the next period, on LeandrOS (it has /proc/lockstat) at once */
+    int bound = access("/proc/lockstat", F_OK) == 0 ? 300000 : 2500000;
+    static const int sigs[] = { SIGKILL, SIGTERM, SIGKILL, SIGTERM };
+    for (int i = 0; i < 4; i++) {
+        int st;
         CHECK(loops_in(bp("cgt_w/cgroup.procs"), &p, 1) == 0);
         usleep(100000);
         long long t0 = now_us();
-        end_all(&p, 1);
-        CHECK(now_us() - t0 < 2500000);
+        CHECK(kill(p, sigs[i]) == 0 && waitpid(p, &st, 0) == p);
+        CHECK(WIFSIGNALED(st) && WTERMSIG(st) == sigs[i] && now_us() - t0 < bound);
     }
     /* a process that is stopped while it works in a directory does not keep others out of it */
     char d[] = "/tmp/cgtXXXXXX", f[64];
@@ -1159,6 +1175,59 @@ static int t_cpu_max_stopped(void)
     CHECK(share_of(bp("cgt_free/cpu.stat"), 400) > 500);
     end_all(&p, 1);
     CHECK(rmdir_retry(bp("cgt_w")) == 0 && rmdir_retry(bp("cgt_free")) == 0);
+    return 0;
+}
+
+/* who got a cgroup cannot change the limits it was given: neither the user a directory was chowned to (as root only)
+ * nor a cgroup namespace that starts there */
+static int t_cpu_max_owner(void)
+{
+    static const char *const f[][2] = {
+        { "cpu.max", "max" }, { "cpu.max.burst", "0" }, { "cpu.weight", "10000" }, { "cpu.weight.nice", "-20" },
+    };
+    CHECK(mkdir(bp("cgt_o"), 0755) == 0);
+    CHECK(wr(bp("cgt_o/cpu.max"), "50000 100000") == 0 && wr(bp("cgt_o/cpu.weight"), "50") == 0);
+    if (geteuid() == 0) {
+        CHECK(chown(bp("cgt_o"), 1000, 1000) == 0 && chown(bp("cgt_o/cgroup.procs"), 1000, 1000) == 0);
+        CHECK(chown(bp("cgt_o/cgroup.subtree_control"), 1000, 1000) == 0);
+        pid_t c = fork();
+        if (c == 0) {
+            if (setgroups(0, NULL) || setgid(1000) || setuid(1000)) _exit(1);
+            for (int i = 0; i < 4; i++) {
+                char q[64];
+                snprintf(q, sizeof q, "cgt_o/%s", f[i][0]);
+                if (wr(bp(q), f[i][1]) != -EACCES) _exit(10 + i);
+            }
+            /* what it makes itself is its own */
+            if (wr(bp("cgt_o/cgroup.subtree_control"), "+cpu") || mkdir(bp("cgt_o/own"), 0755)) _exit(2);
+            if (wr(bp("cgt_o/own/cpu.max"), "20000") || wr(bp("cgt_o/own/cpu.weight"), "200")) _exit(3);
+            if (rmdir(bp("cgt_o/own")) || wr(bp("cgt_o/cgroup.subtree_control"), "-cpu")) _exit(4);
+            _exit(0);
+        }
+        int st;
+        CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st));
+        if (WEXITSTATUS(st)) { printf("  user: step %d\n", WEXITSTATUS(st)); return 1; }
+    }
+    pid_t c = fork();
+    if (c == 0) {
+        if (wrpid(bp("cgt_o/cgroup.procs"), getpid()) != 0) _exit(1);
+        if (unshare(CLONE_NEWCGROUP | (geteuid() ? CLONE_NEWUSER : 0)) != 0) _exit(errno == EPERM ? 77 : 2);
+        for (int i = 0; i < 4; i++) {
+            char q[64];
+            snprintf(q, sizeof q, "cgt_o/%s", f[i][0]);
+            int r = wr(bp(q), f[i][1]);
+            /* LeandrOS shows the namespace's own tree at once, Linux after a new mount */
+            if (r == -ENOENT) { snprintf(q, sizeof q, CGR "/%s", f[i][0]); r = wr(q, f[i][1]); }
+            if (r != -EPERM) { printf("  namespace: %s: %d\n", f[i][0], r); fflush(stdout); _exit(10 + i); }
+        }
+        _exit(0);
+    }
+    int st;
+    CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st));
+    if (WEXITSTATUS(st) == 77) printf("  no namespaces here, skipped\n");
+    else CHECK(WEXITSTATUS(st) == 0);
+    CHECK(file_is(bp("cgt_o/cpu.max"), "50000 100000\n") && file_is(bp("cgt_o/cpu.weight"), "50\n"));
+    CHECK(rmdir_retry(bp("cgt_o")) == 0);
     return 0;
 }
 
@@ -1288,7 +1357,7 @@ static int t_cpu_weight_nested(void)
 struct tcase { const char *n; int (*f)(void); };
 static const struct tcase cpu_cases[] = {
     { "cpu_stat", t_cpu_stat }, { "cpu_max_files", t_cpu_max_files }, { "cpu_max_quota", t_cpu_max_quota },
-    { "cpu_max_nested", t_cpu_max_nested }, { "cpu_max_stopped", t_cpu_max_stopped }, { "cpu_max_churn", t_cpu_max_churn },
+    { "cpu_max_nested", t_cpu_max_nested }, { "cpu_max_stopped", t_cpu_max_stopped }, { "cpu_max_churn", t_cpu_max_churn }, { "cpu_max_owner", t_cpu_max_owner },
     { "cpu_weight_files", t_cpu_weight_files }, { "cpu_weight_one", t_cpu_weight_one }, { "cpu_weight_two", t_cpu_weight_two },
     { "cpu_weight_nested", t_cpu_weight_nested },
 };
@@ -1347,7 +1416,7 @@ int main(int argc, char **argv)
         { "cg_boot_controllers", t_cg_boot_controllers }, { "cg_child_ctrl_files", t_cg_child_ctrl_files },
         { "cg_child_pids_enforced", t_cg_child_pids_enforced }, { "cg_dirfd_open", t_cg_dirfd_open },
         { "cg_kill_tree", t_cg_kill_tree }, { "cg_freeze_delegate", t_cg_freeze_delegate }, { "cg_freeze_real", t_cg_freeze_real }, { "cg_freeze_join", t_cg_freeze_join },
-        { "cpu_stat", t_cpu_stat }, { "cpu_max_files", t_cpu_max_files }, { "cpu_max_churn", t_cpu_max_churn },
+        { "cpu_stat", t_cpu_stat }, { "cpu_max_files", t_cpu_max_files }, { "cpu_max_churn", t_cpu_max_churn }, { "cpu_max_owner", t_cpu_max_owner },
         { "cpu_weight_files", t_cpu_weight_files },
     };
     return run_cases(cs, sizeof cs / sizeof *cs);

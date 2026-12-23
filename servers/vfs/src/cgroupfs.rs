@@ -315,6 +315,10 @@ pub fn write(pid: u32, cg: CgId, f: F, data: &[u8]) -> isize {
     if read_only(f) { return -13; }
     let fsuid = sched::fsuid_of(pid);
     if !may_write(pid, file_owner(cg, f).0) { return -13; }
+    // The limits of the cgroup a namespace starts at come from outside (Linux: nsdelegate).
+    if cg != 0 && !delegatable(f) && cg == view_root(pid) { return -1; } // EPERM
+    // Opened before the controller was taken away: the file is gone.
+    if ctrl_of(f) & !cgroup::controllers(cg) != 0 { return -19; } // ENODEV
     let _one = if matches!(f, F::Procs | F::Threads | F::Freeze | F::Kill) { Some(CHANGE.lock()) } else { None };
     match f {
         F::Procs | F::Threads => {

@@ -222,7 +222,7 @@ pub fn set_nice(cg: CgId, v: i64) -> isize {
 
 fn set_shares(cg: CgId, v: u32) -> isize {
     let _cfg = crate::cgcpu::CFG.lock();
-    if cg == 0 || !cgroup::alive(cg) { return E_NODEV; }
+    if cg == 0 || !crate::cgcpu::has_cpu(cg) { return E_NODEV; }
     SHARES[cg as usize].store(v, Relaxed);
     switch();
     0

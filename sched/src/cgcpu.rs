@@ -249,7 +249,7 @@ fn stopped_until(slot: usize) -> u64 {
 }
 
 /// The calling task is about to go back to user space (or into its guest), with no lock held: wait while a cgroup on
-/// its way to the root has used up its quota. A task that is to die goes on, to do so.
+/// its way to the root has used up its quota. A task that is to die goes on, to do so; one with a handler to run waits.
 #[cold]
 fn throttle(slot: usize) {
     let s = &SCHED[slot];
@@ -259,7 +259,7 @@ fn throttle(slot: usize) {
         s.thr.store(1, Relaxed);
         crate::block_on_poll_prepare_masked(until, crate::POLL_MASK_TIMED_ONLY);
         // Look again now that a wake can be seen: a changed limit, a move to another cgroup (`wake`), a kill.
-        let die = crate::signal::fatal_signal_pending();
+        let die = crate::signal::ending_signal_pending();
         if die || stopped_until(slot) == 0 { crate::block_on_poll_cancel(); } else { crate::block_on_poll_commit(); }
         s.thr.store(0, Relaxed);
         if die { return; }
@@ -301,12 +301,16 @@ pub fn limit(cg: CgId) -> (u64, u64, u64) {
     (if p.quota == NO_QUOTA { NO_QUOTA } else { p.quota / 1000 }, p.period / 1000, p.burst / 1000)
 }
 
+/// `cg` is there and has the cpu controller. Under `CFG`.
+pub(crate) fn has_cpu(cg: CgId) -> bool { cgroup::alive(cg) && cgroup::controllers(cg) & cgroup::C_CPU != 0 }
+
 /// Set the limit of `cg` (us; `None` keeps the value). The new quota is there at once.
 pub fn set_limit(cg: CgId, quota: Option<u64>, period: Option<u64>, burst: Option<u64>) -> isize {
     if cg == 0 { return E_INVAL; }
     let fresh = if bw(cg).is_none() { match Bw::new() { Some(b) => Some(b), None => return E_NOMEM } } else { None };
     let cfg = CFG.lock();
-    if !cgroup::alive(cg) { return E_NODEV; }
+    // Whoever takes the controller away does that first and then resets the limit under `CFG`: nothing set here outlives it.
+    if !has_cpu(cg) { return E_NODEV; }
     let old = limit(cg);
     let (q, per, bu) = (quota.unwrap_or(old.0), period.unwrap_or(old.1), burst.unwrap_or(old.2));
     if per < MIN_US || per > MAX_PERIOD_US || bu > MAX_QUOTA_US { return E_INVAL; }
