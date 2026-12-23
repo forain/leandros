@@ -583,27 +583,28 @@ pub(super) fn handle_sendmsg(pid: u32, msg: &Message) -> Option<Message> {
     Some(sendmsg(pid, fd, e, mh, false, None, iov, cnt, cp, cl, host_arg(msg)))
 }
 
-/// GC view of the inboxes: for each bound datagram socket (by `BoundPath`
-/// index) the graph nodes of the sockets queued as SCM_RIGHTS in its inbox.
-/// Caller holds BOUND_PATHS (passed in); UNIX_INBOX is the innermost lock.
-pub(super) fn gc_edges(bp: &[BoundPath]) -> Vec<(usize, Vec<usize>)> {
-    let m = UNIX_INBOX.lock();
-    let mut out = Vec::new();
-    for (bi, b) in bp.iter().enumerate() {
-        if !b.in_use { continue; }
-        let Some(ib) = m.get(&b.sock_id) else { continue };
-        let t: Vec<usize> = ib.q.iter().flat_map(|d| d.fds.iter()).filter_map(gc_target).collect();
-        if !t.is_empty() { out.push((bi, t)); }
-    }
-    out
-}
+/// The inboxes as the collector sees them, locked. Caller holds BOUND_PATHS;
+/// UNIX_INBOX is the innermost lock.
+pub(super) struct GcInboxes(spin::MutexGuard<'static, BTreeMap<u64, Inbox>>);
 
-/// Lift every queued fd out of the inbox of `sid` (the GC found it
-/// unreachable). The datagrams stay, without their descriptors.
-pub(super) fn gc_take(sid: u64) -> Vec<XferFd> {
-    let mut out = Vec::new();
-    if let Some(ib) = UNIX_INBOX.lock().get_mut(&sid) {
-        for d in ib.q.iter_mut() { out.append(&mut d.fds); }
+impl GcInboxes {
+    pub(super) fn lock() -> Self { Self(UNIX_INBOX.lock()) }
+
+    /// The graph nodes of the sockets queued as SCM_RIGHTS in the inbox of `sid`.
+    pub(super) fn each(&self, sid: u64, f: impl FnMut(usize)) {
+        if let Some(ib) = self.0.get(&sid) { ib.q.iter().flat_map(|d| d.fds.iter()).filter_map(gc_target).for_each(f); }
     }
-    out
+
+    /// Lift the queued fds out of the inbox of `sid` (the GC found it
+    /// unreachable) into `out` from `k` on; false when it is full. The
+    /// datagrams stay, without their descriptors.
+    pub(super) fn take(&mut self, sid: u64, out: &mut [Vec<XferFd>], k: &mut usize) -> bool {
+        let Some(ib) = self.0.get_mut(&sid) else { return true };
+        for d in ib.q.iter_mut().filter(|d| !d.fds.is_empty()) {
+            if *k == out.len() { return false; }
+            out[*k] = core::mem::take(&mut d.fds);
+            *k += 1;
+        }
+        true
+    }
 }

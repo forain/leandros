@@ -848,6 +848,21 @@ struct PendingFdBatch {
     cred:     Option<Ucred>,
 }
 
+/// The fd queues of a connection, lifted out of it under UNIX_CONNS: to
+/// `drop_all` once no net lock is held. Lifting allocates nothing, because
+/// sockets are closed and processes end also when there is no memory.
+#[must_use = "the lifted descriptors must be dropped with drop_all"]
+struct Lifted([alloc::vec::Vec<PendingFdBatch>; 2]);
+
+impl Lifted {
+    const fn none() -> Self { Self([alloc::vec::Vec::new(), alloc::vec::Vec::new()]) }
+    fn drop_all(self) {
+        for b in self.0.into_iter().flatten() {
+            for x in b.fds { xfer_drop(x); }
+        }
+    }
+}
+
 /// In-flight copies of AF_UNIX sockets that can take part in a reference
 /// cycle: connected ends and listeners (`XferFd::Sock` in either state).
 /// They are counted from `xfer_export` or a MSG_PEEK clone to the matching
@@ -1009,12 +1024,7 @@ impl UnixConn {
     /// one takes UNIX_CONNS — which every caller of this already holds. Handing
     /// the orphans back keeps that release outside the lock.
     #[must_use = "the lifted descriptors must be passed to xfer_drop"]
-    fn take_fds(&mut self) -> alloc::vec::Vec<XferFd> {
-        let mut out = alloc::vec::Vec::new();
-        for b in self.fdq_ab.drain(..) { out.extend(b.fds); }
-        for b in self.fdq_ba.drain(..) { out.extend(b.fds); }
-        out
-    }
+    fn take_fds(&mut self) -> Lifted { Lifted([self.take_rx_fds(true), self.take_rx_fds(false)]) }
 
     /// The fd batches waiting to be received by end `is_a` (what the peer
     /// sent it). Linux calls this the socket's receive queue.
@@ -1026,10 +1036,10 @@ impl UnixConn {
     /// `take_fds`: the caller passes the result to `xfer_drop` after it drops
     /// UNIX_CONNS.
     #[must_use = "the lifted descriptors must be passed to xfer_drop"]
-    fn take_rx_fds(&mut self, is_a: bool) -> alloc::vec::Vec<XferFd> {
-        let mut out = alloc::vec::Vec::new();
-        for b in self.rx_fdq(is_a).drain(..) { out.extend(b.fds); }
-        out
+    fn take_rx_fds(&mut self, is_a: bool) -> alloc::vec::Vec<PendingFdBatch> {
+        let q = self.rx_fdq(is_a);
+        // The queue moves as it is: this must work without memory.
+        if q.is_empty() { alloc::vec::Vec::new() } else { core::mem::take(q) }
     }
 
     /// Drop one reference to end `is_a`. On the last one the end is closed.
@@ -1039,18 +1049,17 @@ impl UnixConn {
     /// reading stayed alive as long as the sender's end did. When both ends
     /// are closed the connection is freed. Returns (end closed, lifted fds).
     /// The fds go to `xfer_drop` once UNIX_CONNS is released.
-    fn end_put(&mut self, is_a: bool) -> (bool, alloc::vec::Vec<XferFd>) {
+    fn end_put(&mut self, is_a: bool) -> (bool, Lifted) {
         let refs = if is_a { &mut self.refs_a } else { &mut self.refs_b };
         *refs = refs.saturating_sub(1);
-        if *refs != 0 { return (false, alloc::vec::Vec::new()); }
+        if *refs != 0 { return (false, Lifted::none()); }
         if is_a { self.closed_a = true; } else { self.closed_b = true; }
         self.seq = self.seq.wrapping_add(1);
-        let mut orphans = self.take_rx_fds(is_a);
         if self.closed_a && self.closed_b {
-            orphans.append(&mut self.take_fds());
             self.in_use = false;
+            return (true, self.take_fds());
         }
-        (true, orphans)
+        (true, Lifted([self.take_rx_fds(is_a), alloc::vec::Vec::new()]))
     }
 }
 
@@ -1723,7 +1732,7 @@ fn close_held(key: u32, slot: usize) {
     let Some(e) = e.filter(|e| e.in_use && e.closing) else { return };
     // As NET_CLOSE does (`handle`).
     let keys = sock_wake_set(&e);
-    close_key(key, slot + SOCK_FD_BASE, true);
+    close_key(key, slot + SOCK_FD_BASE, Close::Held);
     sock_state_moved(&keys);
     if is_inet(e.domain) { drivers::netdev::kick(); }
 }
@@ -2521,54 +2530,51 @@ fn free_bound_idx(bound_idx: usize) {
 /// Caller holds no net lock (SOCK_TABLES > UNIX_CONNS > BOUND_PATHS order).
 fn unix_listener_gone(sock_id: u64) {
     if sock_id == 0 { return; }
-    let mut hit: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
-    let mut orphans: alloc::vec::Vec<XferFd> = alloc::vec::Vec::new();
+    // The connecting sockets become ordinary ends. Their connections are marked
+    // as this listener's (they are already, unless something went wrong), and
+    // so are found below, one by one: nothing is collected on the way, a
+    // listener must close without memory.
     {
         let mut tbls = SOCK_TABLES.lock();
+        let mut conns = UNIX_CONNS.lock();
         for t in tbls.iter_mut() {
             if !t.in_use { continue; }
             for e in t.socks.iter_mut() {
-                if let SockState::UnixPendingAccept { conn_idx, sock_id: sid } = e.state {
-                    if sid == sock_id {
-                        e.state = SockState::UnixConnected { conn_idx, is_a: true };
-                        if !hit.contains(&conn_idx) { hit.push(conn_idx); }
-                    }
-                }
+                let SockState::UnixPendingAccept { conn_idx, sock_id: sid } = e.state else { continue };
+                if sid != sock_id { continue; }
+                e.state = SockState::UnixConnected { conn_idx, is_a: true };
+                if let Some(c) = conns.get_mut(conn_idx).filter(|c| c.in_use) { c.pending_sid = sock_id; }
             }
-        }
-        let mut conns = UNIX_CONNS.lock();
-        // Connections on the backlog whose connector already closed have no
-        // table entry: nobody can see them any more, so they just go.
-        for c in conns.iter_mut() {
-            if c.in_use && c.pending_sid == sock_id && c.closed_a {
-                orphans.append(&mut c.take_fds());
-                c.pending_sid = 0;
-                c.in_use = false;
-                c.seq = c.seq.wrapping_add(1);
-            }
-        }
-        // A connector end passed by SCM_RIGHTS is a plain `UnixConnected` entry
-        // (`xfer_export`), invisible to the table scan above: its connection is
-        // still marked pending on this listener with end A open. Reset those
-        // too, or the holder of the copy waits forever.
-        for (ci, c) in conns.iter().enumerate() {
-            if c.in_use && c.pending_sid == sock_id && !c.closed_a && !hit.contains(&ci) { hit.push(ci); }
-        }
-        for &ci in hit.iter() {
-            if ci >= conns.len() || !conns[ci].in_use { continue; }
-            let c = &mut conns[ci];
-            c.pending_sid = 0;
-            c.closed_b = true;
-            c.refs_b = 0;
-            c.reset_a = true;
-            // Never under a copier working with UNIX_CONNS released.
-            if !c.ring_ab.wbusy && !c.ring_ab.rbusy { c.ring_ab = UnixRing::new(); }
-            for b in c.fdq_ab.drain(..) { orphans.extend(b.fds); }
-            c.seq = c.seq.wrapping_add(1);
         }
     }
-    for x in orphans { xfer_drop(x); }
-    for ci in hit {
+    let mut from = 0;
+    loop {
+        let (ci, reset, orphans) = {
+            let mut conns = UNIX_CONNS.lock();
+            let Some(ci) = (from..conns.len()).find(|&i| conns[i].in_use && conns[i].pending_sid == sock_id) else { return };
+            let c = &mut conns[ci];
+            c.pending_sid = 0;
+            c.seq = c.seq.wrapping_add(1);
+            if c.closed_a {
+                // The connector already closed: nobody can see the connection
+                // any more, so it just goes.
+                c.in_use = false;
+                (ci, false, c.take_fds())
+            } else {
+                // Also a connector end passed by SCM_RIGHTS, which is a plain
+                // `UnixConnected` entry (`xfer_export`): the holder of the
+                // copy would wait forever.
+                c.closed_b = true;
+                c.refs_b = 0;
+                c.reset_a = true;
+                // Never under a copier working with UNIX_CONNS released.
+                if !c.ring_ab.wbusy && !c.ring_ab.rbusy { c.ring_ab = UnixRing::new(); }
+                (ci, true, Lifted([c.take_rx_fds(false), alloc::vec::Vec::new()]))
+            }
+        };
+        from = ci + 1;
+        orphans.drop_all();
+        if !reset { continue; }
         dbg("[NET] listener gone sid="); dbg_u(sock_id);
         dbg(" reset conn="); dbg_u(ci as u64); dbg("\r\n");
         sched::wake_poll_tagged(sched::poll_tag(sched::poll_class::UNIX, ci as u32));
@@ -2801,8 +2807,9 @@ fn xfer_clone_locked(conns: &mut [UnixConn], x: &XferFd) -> Option<XferFd> {
 // The scan and the lift happen in one UNIX_CONNS critical section, and every
 // queue and refcount it reads is guarded by that lock, so the view is
 // consistent. While a listener is in flight, SOCK_TABLES (where pending
-// connects are recorded) and BOUND_PATHS (listener refcounts) are held as
-// well, in the usual SOCK_TABLES > UNIX_CONNS > BOUND_PATHS order. A
+// connects are recorded), BOUND_PATHS (listener refcounts) and the datagram
+// inboxes are held as well, in the usual SOCK_TABLES > UNIX_CONNS >
+// BOUND_PATHS > UNIX_INBOX order. A
 // reference in transit is safe too. One example is a batch that recvmsg
 // dequeued but has not imported yet; another is an export waiting to be
 // queued. That reference is counted in `refs` but in no queue, so its node is
@@ -2818,6 +2825,31 @@ static GC_AGAIN:  core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 fn gc_node(conn_idx: usize, is_a: bool) -> usize { conn_idx * 2 + (!is_a) as usize }
 const GC_LISTENER_BASE: usize = MAX_CONNS * 2;
 const GC_NODES: usize = GC_LISTENER_BASE + MAX_BOUND;
+const _: () = assert!(GC_NODES <= u16::MAX as usize);
+
+/// The collector's working memory, one entry per node. It exists from the
+/// start: a socket is closed and a process ends also without memory, and
+/// 100 KiB in one piece is the first thing that fragmented memory lacks. Used by
+/// the one active run (GC_ACTIVE).
+struct GcScratch {
+    /// In-flight copies.
+    inflight: [u32; GC_NODES],
+    /// 0 = root or not a node, 1 = candidate not reached yet, 2 = reached.
+    st: [u8; GC_NODES],
+    /// Reached nodes whose edges are still to be followed; each once at most.
+    stack: [u16; GC_NODES],
+}
+static GC_SCRATCH: Mutex<GcScratch> =
+    Mutex::new(GcScratch { inflight: [0; GC_NODES], st: [0; GC_NODES], stack: [0; GC_NODES] });
+
+/// Queues one pass takes off garbage sockets. The next pass finds the rest.
+const GC_LIFT: usize = 16;
+struct GcOut {
+    batches: [alloc::vec::Vec<PendingFdBatch>; GC_LIFT],
+    fds:     [alloc::vec::Vec<XferFd>; GC_LIFT],
+    /// Garbage was left behind.
+    more:    bool,
+}
 
 /// The graph node an in-flight descriptor names, if it is one.
 fn gc_target(x: &XferFd) -> Option<usize> {
@@ -2841,143 +2873,138 @@ fn unix_gc() {
         if GC_ACTIVE.swap(true, AcqRel) { GC_AGAIN.store(true, Release); return; }
         GC_AGAIN.store(false, Release);
         let dead = unix_gc_collect();
-        for x in dead { xfer_drop(x); }
+        for b in dead.batches.into_iter().flatten() {
+            for x in b.fds { xfer_drop(x); }
+        }
+        for x in dead.fds.into_iter().flatten() { xfer_drop(x); }
         GC_ACTIVE.store(false, Release);
-        if !GC_AGAIN.swap(false, AcqRel) { return; }
+        if !GC_AGAIN.swap(false, AcqRel) && !dead.more { return; }
     }
 }
 
-/// Steps 1 to 3 above. Returns the fds lifted off the garbage ends' queues.
-fn unix_gc_collect() -> alloc::vec::Vec<XferFd> {
-    let mut out = alloc::vec::Vec::new();
+/// Steps 1 to 3 above. Returns the fds lifted off the garbage sockets' queues.
+/// Allocates nothing.
+fn unix_gc_collect() -> GcOut {
+    let mut out = GcOut { batches: [const { alloc::vec::Vec::new() }; GC_LIFT], fds: [const { alloc::vec::Vec::new() }; GC_LIFT], more: false };
+    let mut scratch = GC_SCRATCH.lock();
+    let GcScratch { inflight, st, stack } = &mut *scratch;
     let listeners = INFLIGHT_LISTENERS.load(core::sync::atomic::Ordering::Acquire) != 0;
-    // Pending connects as (connection, listener sock_id). They are read under
-    // SOCK_TABLES, which stays held to the end so that no accept() can turn
-    // an embryo into an ordinary end (and no connection slot can be freed
-    // and reused) while the collector works.
-    let tbls = if listeners { Some(SOCK_TABLES.lock()) } else { None };
+    // SOCK_TABLES stays held to the end so that no accept() can turn an embryo
+    // (`pending_sid`) into an ordinary end, and no connection slot can be freed
+    // and reused, while the collector works.
+    let _tbls = if listeners { Some(SOCK_TABLES.lock()) } else { None };
     let mut conns = UNIX_CONNS.lock();
-    let mut pending: alloc::vec::Vec<(usize, u64)> = alloc::vec::Vec::new();
-    if listeners {
-        for (ci, c) in conns.iter().enumerate() {
-            if c.in_use && c.pending_sid != 0 { pending.push((ci, c.pending_sid)); }
-        }
-    }
     let bound = if listeners { Some(BOUND_PATHS.lock()) } else { None };
-    // Sockets queued in bound datagram inboxes (the inbox owner is a node
-    // with outgoing edges). Only visible when BOUND_PATHS is held; without a
-    // listener in flight no inbox can be part of a cycle.
-    let inbox_edges: alloc::vec::Vec<(usize, alloc::vec::Vec<usize>)> = match bound.as_ref() {
-        Some(bp) => unixdg::gc_edges(&bp[..]),
-        None => alloc::vec::Vec::new(),
-    };
+    let bp: &[BoundPath] = bound.as_ref().map_or(&[], |b| &b[..]);
+    // Sockets queued in bound datagram inboxes (the inbox owner is a node with
+    // outgoing edges). Only visible when BOUND_PATHS is held; without a
+    // listener in flight no inbox can be part of a cycle. Locked to the end:
+    // a descriptor received meanwhile would look unreachable.
+    let mut inboxes = if listeners { Some(unixdg::GcInboxes::lock()) } else { None };
+    let nconn = conns.len().min(MAX_CONNS);
 
     // 1. In-flight copies per node.
-    let mut inflight = alloc::vec![0u32; GC_NODES];
+    inflight[..nconn * 2].fill(0);
+    inflight[GC_LISTENER_BASE..].fill(0);
+    st[..nconn * 2].fill(0);
+    st[GC_LISTENER_BASE..].fill(0);
     let mut any = false;
-    for (_, ts) in inbox_edges.iter() {
-        for &t in ts { inflight[t] += 1; any = true; }
+    if let Some(ib) = inboxes.as_ref() {
+        for b in bp.iter().filter(|b| b.in_use) { ib.each(b.sock_id, |t| { inflight[t] += 1; any = true; }); }
     }
     for c in conns.iter().filter(|c| c.in_use) {
-        for b in c.fdq_ab.iter().chain(c.fdq_ba.iter()) {
-            for x in b.fds.iter() {
-                if let Some(n) = gc_target(x) { inflight[n] += 1; any = true; }
-            }
+        for x in c.fdq_ab.iter().chain(c.fdq_ba.iter()).flat_map(|b| b.fds.iter()) {
+            if let Some(n) = gc_target(x) { inflight[n] += 1; any = true; }
         }
     }
     if !any { return out; }
 
-    // Node state: 0 = root or not a node, 1 = candidate not reached yet,
-    // 2 = candidate reached.
-    let mut st = alloc::vec![0u8; GC_NODES];
+    // Candidates: every reference is in flight. refs < k would mean an
+    // in-flight copy that holds no reference. That is never true, but if it
+    // were, collecting would free a socket still in use, so such a node stays
+    // a root.
     let mut ncand = 0usize;
-    for (n, &k) in inflight.iter().enumerate() {
-        if k == 0 { continue; }
-        // refs < k would mean an in-flight copy that holds no reference.
-        // That is never true, but if it were, collecting would free a socket
-        // still in use, so such a node stays a root.
-        let refs = if n < GC_LISTENER_BASE {
-            let c = &conns[n / 2];
-            if !c.in_use { continue; }
-            if n % 2 == 0 { c.refs_a } else { c.refs_b }
-        } else {
-            match bound.as_ref() {
-                Some(bp) if bp[n - GC_LISTENER_BASE].in_use => bp[n - GC_LISTENER_BASE].refs,
-                _ => continue,
-            }
-        };
-        if refs != 0 && refs == k { st[n] = 1; ncand += 1; }
+    for (ci, c) in conns.iter().enumerate().take(nconn).filter(|(_, c)| c.in_use) {
+        for (is_a, refs) in [(true, c.refs_a), (false, c.refs_b)] {
+            let n = gc_node(ci, is_a);
+            if refs != 0 && refs == inflight[n] { st[n] = 1; ncand += 1; }
+        }
+    }
+    for (bi, b) in bp.iter().enumerate().filter(|(_, b)| b.in_use) {
+        let n = GC_LISTENER_BASE + bi;
+        if b.refs != 0 && b.refs == inflight[n] { st[n] = 1; ncand += 1; }
     }
     if ncand == 0 { return out; }
 
-    // Embryos of candidate listeners: (listener node, end B node). The end
-    // B of a pending connect has no fd and no in-flight copy; its only
-    // holder is the backlog. With a root listener it stays a root.
-    let mut embryos: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
-    if let Some(bp) = bound.as_ref() {
-        for &(ci, sock_id) in pending.iter() {
-            if !conns[ci].in_use { continue; }
-            let Some(bi) = bp.iter().position(|b| b.in_use && b.sock_id == sock_id) else { continue };
-            let ln = GC_LISTENER_BASE + bi;
-            let en = gc_node(ci, false);
-            if st[ln] == 1 && st[en] == 0 { st[en] = 1; embryos.push((ln, en)); }
+    // Embryos of candidate listeners. The end B of a pending connect has no fd
+    // and no in-flight copy; its only holder is the backlog. With a root
+    // listener it stays a root.
+    if listeners {
+        for ci in 0..nconn {
+            let c = &conns[ci];
+            if !c.in_use || c.pending_sid == 0 { continue; }
+            let Some(bi) = bp.iter().position(|b| b.in_use && b.sock_id == c.pending_sid) else { continue };
+            if st[GC_LISTENER_BASE + bi] == 1 { st[gc_node(ci, false)] = 1; }
         }
     }
 
     // 2. Mark everything reachable from a root.
-    fn reach(n: usize, conns: &[UnixConn], embryos: &[(usize, usize)],
-             inbox: &[(usize, alloc::vec::Vec<usize>)],
-             st: &mut [u8], stack: &mut alloc::vec::Vec<usize>) {
-        let mut visit = |m: usize, st: &mut [u8]| { if st[m] == 1 { st[m] = 2; stack.push(m); } };
-        if n >= GC_LISTENER_BASE {
-            for &(ln, en) in embryos.iter() { if ln == n { visit(en, st); } }
-            for (bi, ts) in inbox.iter() {
-                if GC_LISTENER_BASE + *bi == n { for &m in ts { visit(m, st); } }
+    let mut top = 0usize;
+    // The edges of `n`: what is queued for it, and a listener's embryos.
+    let reach = |n: usize, st: &mut [u8; GC_NODES], stack: &mut [u16; GC_NODES], top: &mut usize| {
+        let mut visit = |m: usize| if st[m] == 1 { st[m] = 2; stack[*top] = m as u16; *top += 1; };
+        if n < GC_LISTENER_BASE {
+            let c = &conns[n / 2];
+            let q = if n % 2 == 0 { &c.fdq_ba } else { &c.fdq_ab };
+            for x in q.iter().flat_map(|b| b.fds.iter()) {
+                if let Some(m) = gc_target(x) { visit(m); }
             }
             return;
         }
-        let c = &conns[n / 2];
-        let q = if n % 2 == 0 { &c.fdq_ba } else { &c.fdq_ab };
-        for b in q.iter() {
-            for x in b.fds.iter() {
-                if let Some(m) = gc_target(x) { visit(m, st); }
-            }
+        let sid = bp[n - GC_LISTENER_BASE].sock_id;
+        for ci in 0..nconn {
+            if conns[ci].in_use && conns[ci].pending_sid == sid { visit(gc_node(ci, false)); }
         }
-    }
-    let mut stack = alloc::vec::Vec::new();
-    for ci in (0..conns.len()).filter(|&ci| conns[ci].in_use) {
+        if let Some(ib) = inboxes.as_ref() { ib.each(sid, &mut visit); }
+    };
+    for ci in 0..nconn {
+        if !conns[ci].in_use { continue; }
         for is_a in [true, false] {
             let n = gc_node(ci, is_a);
-            if st[n] == 0 { reach(n, &*conns, &embryos, &inbox_edges, &mut st, &mut stack); }
+            if st[n] == 0 { reach(n, st, stack, &mut top); }
         }
     }
     // A bound datagram socket that is itself a root (or not a node at all)
-    // keeps whatever sits in its inbox alive.
-    for (bi, ts) in inbox_edges.iter() {
-        if st[GC_LISTENER_BASE + *bi] != 1 {
-            for &m in ts { if st[m] == 1 { st[m] = 2; stack.push(m); } }
-        }
+    // keeps whatever sits in its inbox alive. A root listener's embryos are
+    // roots already (see above).
+    for bi in 0..bp.len() {
+        let n = GC_LISTENER_BASE + bi;
+        if bp[bi].in_use && st[n] == 0 { reach(n, st, stack, &mut top); }
     }
-    // A root listener's embryos are roots already (see above), so listeners
-    // need no seeding of their own.
-    while let Some(n) = stack.pop() {
-        reach(n, &*conns, &embryos, &inbox_edges, &mut st, &mut stack);
+    while top > 0 {
+        top -= 1;
+        let n = stack[top] as usize;
+        reach(n, st, stack, &mut top);
     }
 
     // 3. Purge the receive queues of the ends nothing reached. An unreached
     // listener has no queue of its own; its embryos are ends and are purged
     // here, which drops the copies that kept it alive.
-    for n in 0..GC_LISTENER_BASE {
-        if st[n] == 1 { out.append(&mut conns[n / 2].take_rx_fds(n % 2 == 0)); }
+    let mut k = 0;
+    for n in 0..nconn * 2 {
+        if st[n] != 1 { continue; }
+        let q = conns[n / 2].rx_fdq(n % 2 == 0);
+        if q.is_empty() { continue; }
+        if k == GC_LIFT { out.more = true; break; }
+        out.batches[k] = core::mem::take(q);
+        k += 1;
     }
-    if let Some(bp) = bound.as_ref() {
-        for (bi, _) in inbox_edges.iter() {
-            if st[GC_LISTENER_BASE + *bi] == 1 { out.append(&mut unixdg::gc_take(bp[*bi].sock_id)); }
+    if let Some(ib) = inboxes.as_mut() {
+        let mut k = 0;
+        for (bi, b) in bp.iter().enumerate() {
+            if st[GC_LISTENER_BASE + bi] == 1 && !ib.take(b.sock_id, &mut out.fds, &mut k) { out.more = true; break; }
         }
     }
-    drop(bound);
-    drop(conns);
-    drop(tbls);
     out
 }
 
@@ -6225,7 +6252,7 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
             conns[idx].pc_a = my_pc;
             (idx, orphans)
         };
-        for x in orphans { xfer_drop(x); }
+        orphans.drop_all();
 
         let mut tbls = SOCK_TABLES.lock();
         let tbl = match find_tbl(pid, &mut *tbls) {
@@ -6272,7 +6299,7 @@ fn handle_socketpair(pid: u32, domain: usize, sock_type: usize,
         conns[idx].cred_b = cred;
         (idx, orphans)
     };
-    for x in orphans { xfer_drop(x); }
+    orphans.drop_all();
 
     let mut tbls = SOCK_TABLES.lock();
     let tbl = match get_or_create(pid, &mut *tbls) {
@@ -10145,34 +10172,52 @@ pub fn sock_is_open(pid: u32, fd: usize) -> bool {
 /// connection object itself lives until both ends are gone.
 /// Caller must hold neither SOCK_TABLES nor UNIX_CONNS.
 fn unix_end_release(conn_idx: usize, is_a: bool) {
+    unix_end_drop(conn_idx, is_a);
+    // A reference just went away, so a cycle of in-flight ends may now be
+    // unreachable.
+    unix_gc();
+}
+
+/// [`unix_end_release`] for a caller that runs the collector itself, later.
+fn unix_end_drop(conn_idx: usize, is_a: bool) {
     let mut conns = UNIX_CONNS.lock();
     if conn_idx >= conns.len() { return; }
     let c = &mut conns[conn_idx];
     if !c.in_use { return; }
     let (end_closed, orphans) = c.end_put(is_a);
     drop(conns);
-    for x in orphans { xfer_drop(x); }
+    orphans.drop_all();
     // Peer sees POLLHUP/POLLIN (EOF) once this end really closed.
     // Keyed: every connected end's probe names this key (`unix_end_keys`),
     // so a bit-only wake here only added pollers that collide on the bit.
     if end_closed { sched::wake_poll_key(sched::poll_key(sched::poll_class::UNIX, conn_idx as u32)); }
-    // A reference just went away, so a cycle of in-flight ends may now be
-    // unreachable.
-    unix_gc();
 }
 
 /// close(2) on a socket fd: the object's own teardown (`close_entry`), then
 /// the fd's reference on its open file description — the last one releases
 /// the description's epoll registrations (`vfs::ofd`), and for an inet socket
 /// its smoltcp handles (see "Shared inet sockets").
-fn handle_close(pid: u32, sockfd: usize) -> Message { close_key(tk(pid), sockfd, false) }
+fn handle_close(pid: u32, sockfd: usize) -> Message { close_key(tk(pid), sockfd, Close::Fd) }
 
-/// [`handle_close`] in table `key`. `last`: the descriptor was closed before
-/// and the last call that held the socket is over (`close_held`).
-fn close_key(key: u32, sockfd: usize, last: bool) -> Message {
-    let (r, removed) = close_entry(key, sockfd, last);
+/// Why a table entry goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Close {
+    /// Its descriptor is closed.
+    Fd,
+    /// The descriptor was closed before, and the last call that held the
+    /// socket is over (`close_held`).
+    Held,
+    /// The process ends, and with it every call.
+    Exit,
+}
+
+/// [`handle_close`] in table `key`.
+fn close_key(key: u32, sockfd: usize, why: Close) -> Message {
+    let (r, removed) = close_entry(key, sockfd, why);
     match removed {
-        Some(Closed::Plain(ofd)) => vfs::ofd::put(ofd),
+        // A reference just went away, so a cycle of in-flight sockets may now
+        // be unreachable.
+        Some(Closed::Plain(ofd)) => { vfs::ofd::put(ofd); unix_gc(); }
         Some(Closed::Inet(p)) => inet_put_finish(p, true),
         None => {}
     }
@@ -10186,7 +10231,8 @@ enum Closed { Plain(u32), Inet(InetPut) }
 
 /// Remove `sockfd` from table `key` and drop this holder's reference on
 /// the object (None: EBADF, or a running call still holds it and will do it).
-fn close_entry(key: u32, sockfd: usize, last: bool) -> (Message, Option<Closed>) {
+/// The caller finishes it, and runs `unix_gc`. Allocates nothing.
+fn close_entry(key: u32, sockfd: usize, why: Close) -> (Message, Option<Closed>) {
     if sockfd < SOCK_FD_BASE { return (err_reply(-9), None); }
     let slot = sockfd - SOCK_FD_BASE;
     let mut tbls = SOCK_TABLES.lock();
@@ -10194,8 +10240,9 @@ fn close_entry(key: u32, sockfd: usize, last: bool) -> (Message, Option<Closed>)
         Some(t) => t,
         None    => return (err_reply(-9), None),
     };
-    if slot >= tbl.socks.len() || !tbl.socks[slot].in_use || tbl.socks[slot].closing != last { return (err_reply(-9), None); }
-    if !last && tbl.is_held(slot) {
+    if slot >= tbl.socks.len() || !tbl.socks[slot].in_use 
+        || (why != Close::Exit && tbl.socks[slot].closing != (why == Close::Held)) { return (err_reply(-9), None); }
+    if why == Close::Fd && tbl.is_held(slot) {
         tbl.socks[slot].closing = true;
         return (ok_reply(), None);
     }
@@ -10212,7 +10259,7 @@ fn close_entry(key: u32, sockfd: usize, last: bool) -> (Message, Option<Closed>)
             // has its reference and the connection slot is its own.
             tbl.socks[slot] = SockEntry::empty();
             drop(tbls);
-            unix_end_release(conn_idx, is_a);
+            unix_end_drop(conn_idx, is_a);
         }
         // Inet sockets: this holder's copy goes; the handles go with the
         // description's last reference (finished in `handle_close`).
@@ -10226,10 +10273,9 @@ fn close_entry(key: u32, sockfd: usize, last: bool) -> (Message, Option<Closed>)
             tbl.socks[slot] = SockEntry::empty();
             drop(tbls);
             // Reclaim the address (its VFS node, if any, lingers per Linux).
+            // (A listener whose other references are all in flight may now
+            // be part of a cycle through its own backlog.)
             free_bound_idx(bound_idx);
-            // A listener whose other references are all in flight may now
-            // be part of a cycle through its own backlog.
-            unix_gc();
         }
         SockState::UnixPendingAccept { conn_idx, .. } => {
             tbl.socks[slot] = SockEntry::empty();
@@ -10244,7 +10290,7 @@ fn close_entry(key: u32, sockfd: usize, last: bool) -> (Message, Option<Closed>)
             // removes itself as soon as the paired close_fd pipe reports
             // POLLERR, which it does immediately because the panel drops the
             // read end), so there is no second chance.
-            let mut orphans = alloc::vec::Vec::new();
+            let mut orphans = Lifted::none();
             let mut died = false;
             let mut refs = 0;
             {
@@ -10259,7 +10305,7 @@ fn close_entry(key: u32, sockfd: usize, last: bool) -> (Message, Option<Closed>)
                         // acceptor reads what was sent, then EOF. Only end A
                         // goes; the connection lives on as a closed peer.
                         c.closed_a = true;
-                        orphans = c.take_rx_fds(true);
+                        orphans = Lifted([c.take_rx_fds(true), alloc::vec::Vec::new()]);
                         c.seq = c.seq.wrapping_add(1);
                     } else if c.refs_a == 0 {
                         orphans = c.take_fds();
@@ -10271,7 +10317,7 @@ fn close_entry(key: u32, sockfd: usize, last: bool) -> (Message, Option<Closed>)
             }
             // UNIX_CONNS released first: an orphan may itself be a socket, and
             // releasing one takes BOUND_PATHS (see `take_fds`).
-            for x in orphans { xfer_drop(x); }
+            orphans.drop_all();
             dbg("[NET] close-pending table="); dbg_u(key as u64);
             dbg(" fd="); dbg_u(sockfd as u64);
             dbg(" conn="); dbg_u(conn_idx as u64);
@@ -10578,109 +10624,33 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
 /// True when the process held an inet socket (its teardown gives a stack
 /// something to do: FIN/RST, a freed port), i.e. the daemon wants a pass.
 fn handle_close_all(pid: u32) -> bool {
-    let mut tbls = SOCK_TABLES.lock();
-    if let Some(tbl) = tbls.iter_mut().find(|t| t.in_use && t.pid == pid) {
-        // Heap-collected, not MAX_SOCKS-sized stack arrays — at 512 those would
-        // be ~12 KB of stack in a process-teardown path.
-        // Connected ends carry a per-end refcount (refs_a/refs_b) because a dup
-        // or a fork copies the fd without a second connection object. Track the
-        // end (is_a) so teardown can decrement that refcount instead of force-
-        // freeing a still-referenced connection.
-        let mut unix_conn_close: alloc::vec::Vec<(usize, bool)> = alloc::vec::Vec::new();
-        // Pending-accept half-open connections are end A of a real connection
-        // and carry the same `refs_a` count a connected end does — fork copies
-        // one (see handle_fork_dup) — so they are released, not force-freed,
-        // matching handle_close's PendingAccept arm.
-        let mut unix_pending_close: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
-        // Inet sockets: this process's reference on each, counted under
-        // SOCK_TABLES (`inet_put`), and the handles of those it held last.
-        let mut inet_puts: alloc::vec::Vec<InetPut> = alloc::vec::Vec::new();
-        let mut inet_held: alloc::vec::Vec<SockEntry> = alloc::vec::Vec::new();
-        let mut bound_to_free: alloc::vec::Vec<usize> = alloc::vec::Vec::new();
-
-        let mut ofds: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
-        for s in tbl.socks.iter() {
-            if !s.in_use { continue; }
-            if inet_family(s) { inet_held.push(s.clone()); continue; }
-            if s.ofd != 0 { ofds.push(s.ofd); }
-            match s.state {
-                SockState::UnixConnected { conn_idx, is_a } => {
-                    unix_conn_close.push((conn_idx, is_a));
-                }
-                SockState::UnixPendingAccept { conn_idx, .. } => {
-                    unix_pending_close.push(conn_idx);
-                }
-                SockState::UnixListening { bound_idx } => {
-                    bound_to_free.push(bound_idx);
-                }
-                _ => {}
+    // One socket at a time, the way close() does it, and without collecting
+    // anything: a process also ends when there is no memory. (A list of 512
+    // inet sockets asked for 24 KiB in one piece; the kernel panicked.)
+    let (mut slot, mut had_inet, mut any) = (0, false, false);
+    loop {
+        {
+            let tbls = SOCK_TABLES.read();
+            let Some(t) = tbls.iter().find(|t| t.in_use && t.pid == pid) else { break };
+            match (slot..t.socks.len()).find(|&i| t.socks[i].in_use) {
+                Some(i) => slot = i,
+                None => break,
             }
         }
-        // Each inet entry leaves the table and puts its reference in one
-        // SOCK_TABLES hold, so a last put sees what the other holders
-        // published (see "Shared inet sockets").
-        for e in tbl.socks.iter_mut() {
-            if e.in_use && inet_family(e) { *e = SockEntry::empty(); }
+        any = true;
+        match close_entry(pid, slot + SOCK_FD_BASE, Close::Exit).1 {
+            Some(Closed::Plain(ofd)) => vfs::ofd::put(ofd),
+            // Process exit parks no TIME_WAIT port.
+            Some(Closed::Inet(p)) => { had_inet = true; inet_put_finish(p, false); }
+            None => {}
         }
-        for e in inet_held.iter() { inet_puts.push(inet_put(&mut *tbls, e)); }
-        let had_inet = !inet_held.is_empty();
-        // The entries go before their references do, as in `close_entry`.
-        if let Some(tbl) = tbls.iter_mut().find(|t| t.in_use && t.pid == pid) { tbl.reset(); }
-        drop(tbls);
-        for d in ofds { vfs::ofd::put(d); }
-        // Process exit parks no TIME_WAIT port (as before).
-        for p in inet_puts { inet_put_finish(p, false); }
-
-        let mut conns = UNIX_CONNS.lock();
-        let mut peer_hup = false;
-        // Every in-flight fd orphaned below, released after UNIX_CONNS is
-        // dropped — an orphan may itself be a socket (see `take_fds`).
-        let mut orphans: alloc::vec::Vec<XferFd> = alloc::vec::Vec::new();
-        // Connected ends: decrement the per-end refcount and only mark the end
-        // closed (peer observes EOF/EPIPE) once the LAST alias of this end is
-        // gone — identical to handle_close. Force-freeing the whole connection
-        // here (the old behaviour) tore down a still-referenced connection when
-        // a forked child that inherited the fd exited: cosmic-comp's failed
-        // kiosk-child fork copied comp's live session-bus socket, and the
-        // child's exec-error _exit force-freed the connection, so comp's next
-        // recvmsg saw a spurious EOF and its zbus socket-reader errored out.
-        for (ci, is_a) in unix_conn_close {
-            if ci < conns.len() && conns[ci].in_use {
-                let (closed, mut lifted) = conns[ci].end_put(is_a);
-                peer_hup |= closed;
-                orphans.append(&mut lifted);
-            }
-        }
-        // Pending-accept half-open connections: release this holder's
-        // reference, and only tear the connection down once the last one is
-        // gone. Force-freeing here undid the fork-inheritance fix above — a
-        // forked child that exits (an exec failure, say) would have destroyed
-        // the connector its parent still holds, and vice versa.
-        for ci in unix_pending_close {
-            if ci < conns.len() && conns[ci].in_use {
-                let c = &mut conns[ci];
-                c.refs_a = c.refs_a.saturating_sub(1);
-                if c.refs_a == 0 {
-                    orphans.append(&mut c.take_fds());
-                    c.in_use = false;
-                    c.seq = c.seq.wrapping_add(1);
-                    peer_hup = true;
-                }
-            }
-        }
-        drop(conns);
-        for x in orphans { xfer_drop(x); }
-
-        for bi in bound_to_free { free_bound_idx(bi); }
-
-        // Peers of the torn-down connections see POLLHUP/EOF (K2).
-        if peer_hup { sched::wake_poll(); }
-        // The exiting process held roots; what only they kept reachable is
-        // garbage now.
-        unix_gc();
-        return had_inet;
+        slot += 1;
     }
-    false
+    if let Some(t) = SOCK_TABLES.lock().iter_mut().find(|t| t.in_use && t.pid == pid) { t.reset(); }
+    // The exiting process held roots; what only they kept reachable is garbage
+    // now.
+    if any { unix_gc(); }
+    had_inet
 }
 
 fn net_val(m: &Message) -> isize {
