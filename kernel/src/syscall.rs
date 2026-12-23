@@ -5180,10 +5180,11 @@ fn rw_vectored(fd: usize, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usiz
         // One open file for all pieces (and the sync), whatever becomes of the descriptor meanwhile.
         let file = if is_sock_handle(fd) { vfs::FileRef::none() } else { vfs::fd_ref(pid, fd) };
         let r = rw_vectored_on(fd, &file, iov_ptr, iovcnt, pos, flags, v2, write);
-        if r != -9 || !vfs::fd_moved(pid, fd, &file) { return r; }
+        if r != FD_MOVED { return r; }
     }
 }
 
+/// One attempt; FD_MOVED (nothing was moved): look the descriptor up again.
 fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize, pos: usize, flags: usize,
                   v2: bool, write: bool) -> isize {
     let pos = pos as isize;
@@ -5205,10 +5206,11 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
     let mut total: isize = 0;
     if pos == -1 && !nowait {
         // The descriptor's own position, blocking as the descriptor says.
-        total = if write { if file.is_held() { writev_on(fd, file, iov_ptr, iovcnt) } else { sys_writev(fd, iov_ptr, iovcnt) } } else { sys_readv(fd, iov_ptr, iovcnt) };
+        if write && file.is_none() && fd > 2 && !is_sock_handle(fd) { return -9; } // what is opened there from now on is another file
+        total = if write { writev_on(fd, file, iov_ptr, iovcnt) } else { sys_readv(fd, iov_ptr, iovcnt) };
         if total < 0 { return total; }
     } else {
-        let _pos = if pos == -1 { match vfs::fd_pos_lock_on(pid, fd, file) { Ok(g) => Some(g), Err(e) => return e } } else { None };
+        let _pos = if pos == -1 && !is_sock_handle(fd) { match vfs::fd_pos_lock_on(pid, fd, file) { Ok(g) => Some(g), Err(e) => return e } } else { None };
         for i in 0..iovcnt {
             let (base, len) = iov_at(iov_ptr, i);
             let len = iov_budget(len, total as usize);
@@ -5238,17 +5240,18 @@ fn rw_vectored_on(fd: usize, file: &vfs::FileRef, iov_ptr: usize, iovcnt: usize,
                 // Unreadable tail: retry with the readable prefix (slow path only).
                 n = write_retry_prefix(n, base, len, &mut |l| xfer(l)).0;
             }
+            if n == -9 && total == 0 && vfs::fd_moved(pid, fd, file) { return FD_MOVED; }
             if n < 0 { return if total > 0 { total } else { n }; }
             total = total.saturating_add(n);
             if (n as usize) < full { break; } // a short transfer ends the vector
         }
     }
-    if write && total > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 {
+    // Of the file written, never of what the number names by now. A pipe, socket or device has nothing to make durable.
+    if write && total > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 && !is_sock_handle(fd) && file.has_storage() {
         let kind = if flags & RWF_SYNC != 0 { vfs::FSYNC_KIND_FILE } else { vfs::FSYNC_KIND_DATA };
-        let r = if is_sock_handle(fd) { -22 } else { vfs_reply_val(&vfs::handle_held(&make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]), pid, file)) };
-        // A pipe or socket has nothing to make durable: fsync answers EINVAL
-        // there, and the write itself already completed.
-        if r < 0 && r != -22 { return r; }
+        let r = vfs_reply_val(&vfs::handle_held(&make_vfs_msg(vfs::VFS_FSYNC, &[fd as u64, kind]), pid, file));
+        // EINVAL: nothing to make durable there, and the write itself already completed. EBADF without an entry: the console.
+        if r < 0 && r != -22 && !(r == -9 && file.is_none()) { return r; }
     }
     total
 }
@@ -9092,8 +9095,9 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // check a writev to a dup2'd fd 1 bypassed the pipe and went straight to
     // the UART; and the old `_ => -9` meant a writev to any other fd (a file, a
     // pipe, a socket) failed with EBADF instead of being written at all.
-    let console = (matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
-        || (fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd));
+    // With a reference to a file the number says nothing any more.
+    let console = !r.is_held() && ((matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
+        || (fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)));
     if console {
         // Same TOSTOP job-control gate as sys_write's console arm.
         let jc = tty_server::console_write_check();
@@ -9114,7 +9118,7 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // gathered iovecs as a single record (a tap frame, a datagram, a message):
     // pasta writes each tap frame as three iovecs (eth, IP, TCP header), and
     // one write per iovec delivered three runt frames.
-    if let Some(tp) = net_server::tundev::device_port() {
+    if let (false, Some(tp)) = (r.is_held(), net_server::tundev::device_port()) {
         if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, .. }) = vfs::vfs_get_node_kind(pid, fd) {
             if port == tp {
                 return vfs_reply_val(&net_server::tundev::writev(open_id, iov_ptr, iovcnt));
@@ -9141,7 +9145,7 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     }
     // A pipe write of at most PIPE_BUF bytes is atomic: gather it and hand the
     // ring one write, so another writer's bytes cannot land between iovecs.
-    if matches!(vfs::pipe_end_of(pid, fd), Some((_, true))) {
+    if !r.is_held() && matches!(vfs::pipe_end_of(pid, fd), Some((_, true))) {
         let mut total = 0usize;
         let mut ok = iovcnt <= 1024;
         if ok {
@@ -9167,13 +9171,14 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
                 off += len;
             }
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, kbuf.as_ptr() as u64, total as u64]);
-            let file = vfs::fd_ref(pid, fd);
+            let now;
+            let file = if r.is_none() { now = vfs::fd_ref(pid, fd); &now } else { r };
             if file.is_held() { return FD_MOVED; } // a file by now
             let nonblock = vfs::fd_nonblock(pid, fd);
             let r = block_until_ready(nonblock,
-                || vfs_reply_val(&vfs::handle_held(&msg, pid, &file)),
-                || vfs_block_hint(pid, fd, &file, true));
-            if r == -9 && vfs::fd_moved(pid, fd, &file) { return FD_MOVED; }
+                || vfs_reply_val(&vfs::handle_held(&msg, pid, file)),
+                || vfs_block_hint(pid, fd, file, true));
+            if r == -9 && vfs::fd_moved(pid, fd, file) { return FD_MOVED; }
             return sigpipe_if(fd, r, 0);
         }
     }
@@ -9183,7 +9188,7 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // one contiguous append (it used to be one independent append per
     // iovec, and a concurrent appender could land between them). The same
     // holds for the position of a shared description.
-    let pos = match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e };
+    let pos = if is_sock_handle(fd) { vfs::PosGuard::none() } else { match vfs::fd_pos_lock_on(pid, fd, r) { Ok(g) => g, Err(e) => return e } };
     let file = pos.on(r);
     let _append = append_lock_for(&pos).map(|m| m.lock());
     let mut total: isize = sock_skip as isize;
@@ -20864,7 +20869,9 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
     // likewise reported success having moved nothing. std's io::copy reads that
     // 0 as EOF, which is how `printf '1\n2\n3\n' | tac` copied zero bytes into
     // its temp file and never noticed.
-    for f in [in_fd, out_fd] {
+    // (With a reference to a file the number says nothing any more, here and for the console below.)
+    for (f, r) in [(in_fd, fin), (out_fd, fout)] {
+        if r.is_held() { continue; }
         if let Some(vfs::VnodeKind::Pipe { .. }) = vfs::vfs_get_node_kind(pid, f) {
             return -22; // EINVAL
         }
@@ -20899,11 +20906,11 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
     // `out_fd` on the console is the common case above and must actually work,
     // so it takes the same route sys_write does. sys_write cannot simply be
     // called here: its validate_user_buf rejects the kernel-side bounce buffer.
-    if (in_fd == 0 && !vfs::fd_redirected(pid, 0)) || vfs::fd_is_console_stdio(pid, in_fd) {
+    if !fin.is_held() && ((in_fd == 0 && !vfs::fd_redirected(pid, 0)) || vfs::fd_is_console_stdio(pid, in_fd)) {
         return -22; // EINVAL
     }
-    let out_console = (matches!(out_fd, 1 | 2) && !vfs::fd_redirected(pid, out_fd))
-        || vfs::fd_is_console_stdio(pid, out_fd);
+    let out_console = !fout.is_held() && ((matches!(out_fd, 1 | 2) && !vfs::fd_redirected(pid, out_fd))
+        || vfs::fd_is_console_stdio(pid, out_fd));
 
     // With an offset pointer the source is read positionally and in_fd's own
     // position (and any thread sharing the descriptor) is left alone; the new
@@ -20926,10 +20933,15 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
     let buf_ptr = buf.as_mut_ptr() as usize;
     let mut transferred: usize = 0;
     let mut err: isize = 0;
+    const KILL_CHECK: usize = 256 * 1024; // the check takes the run queue lock and looks at every task
+    let mut check = KILL_CHECK;
 
     while transferred < count {
         // A SIGKILL ends a long copy between chunks: the process cannot end before the two files are let go.
-        if sched::signal::fatal_signal_pending() { if transferred == 0 { err = -4; } break; }
+        if transferred >= check {
+            if sched::signal::fatal_signal_pending() { break; }
+            check = transferred + KILL_CHECK;
+        }
         let want = (count - transferred).min(CHUNK);
         let n = if offset_ptr != 0 {
             pread_at(pid, in_fd, fin, buf_ptr, want, (pos + transferred as u64) as usize)

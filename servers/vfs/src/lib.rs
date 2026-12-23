@@ -1942,6 +1942,11 @@ impl FileRef {
     pub fn is_held(&self) -> bool { self.held }
     /// The descriptor's flags, when there is a reference.
     pub fn flags(&self) -> Option<u32> { if self.held { self.e.map(|e| e.flags) } else { None } }
+    /// The number was not open (or is no number of this table) at the lookup.
+    #[inline]
+    pub fn is_none(&self) -> bool { self.e.is_none() }
+    /// Whether fsync may have anything to do for it (`handle_fsync`).
+    pub fn has_storage(&self) -> bool { self.e.map_or(true, |e| matches!(e.kind, VnodeKind::MountedFile { .. } | VnodeKind::BlockDev { .. })) }
     /// `(mount port, open-file slot)` of a file on a mounted volume.
     #[inline]
     pub fn mounted(&self) -> Option<(u32, u32)> {
@@ -2047,7 +2052,8 @@ fn append_key_of(e: &FdEntry) -> Option<u32> {
 ///   - it is not taken while no other task can reach the description (one descriptor, in a table one task uses): only
 ///     that task itself could change this, and it is busy here. pidfd_getfd(2) is the exception; for a directory
 ///     (`dir`) the lock is therefore always taken.
-/// The lock comes before every file system lock and before the append lock. Err(-4): killed while waiting.
+/// The lock comes before every file system lock and before the append lock. Err(-4): killed while waiting. Err(-9): `fd` is
+/// not open (or is no number of this table, a socket's): what is opened there after this lookup is not the call's file.
 pub fn fd_pos_lock(pid: u32, fd: usize, dir: bool) -> Result<(PosGuard, bool), isize> {
     const O_NONBLOCK: u32 = 0o4000;
     let mut tbls = TblSlot::new();
@@ -2060,7 +2066,7 @@ pub fn fd_pos_lock(pid: u32, fd: usize, dir: bool) -> Result<(PosGuard, bool), i
             return Ok((PosGuard::none(), nb));
         }
     }
-    Ok((PosGuard::none(), false))
+    Err(-9)
 }
 
 /// [`fd_pos_lock`] of the open descriptor `fd` of the table locked in `tbls`, which it unlocks before it waits.
