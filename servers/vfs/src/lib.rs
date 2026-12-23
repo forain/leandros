@@ -7620,6 +7620,13 @@ fn tmp_owner(tmp: &[TmpFileEntry], idx: usize) -> usize {
 
 /// Number of aliases pointing at data-owning slot `owner`.
 /// O(1): the pool counts aliases as `link_to` is set and slots are freed.
+/// The target of the symlink in slot `idx`, which a hard link shares with it: never more than the text that is stored,
+/// whatever the length field says.
+fn tmp_link_text(tmp: &TmpPool, idx: usize) -> &[u8] {
+    let e = &tmp[tmp_owner(tmp, idx)];
+    &e.link[..e.len.min(e.link.len())]
+}
+
 fn tmp_alias_count(tmp: &TmpPool, owner: usize) -> usize {
     tmp.alias_count(owner)
 }
@@ -8028,8 +8035,8 @@ fn tmp_resolve_links(input: &[u8], follow_final: bool) -> Result<Vec<u8>, i32> {
                 if !(is_last && !follow_final) {
                     if let Some(idx) = tmp_find(&tmp, &path[..comp_end]) {
                         if tmp[idx].is_link {
-                            let tlen = tmp[idx].len.min(TMP_LINK_MAX);
-                            let target: Vec<u8> = tmp[idx].link[..tlen].to_vec();
+                            let target: Vec<u8> = tmp_link_text(&tmp, idx).to_vec();
+                            let tlen = target.len();
                             found = Some((comp_start, comp_end, target, tlen));
                             break;
                         }
@@ -17123,6 +17130,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
 fn handle_ftruncate(pid: u32, fd: usize, new_len: usize, h: Held) -> Message {
     let (mut tbls, mut own) = (TblSlot::new(), None);
     let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
+    if ent.flags & O_PATH != 0 { return err_reply(-9); }
     match ent.kind {
         VnodeKind::TmpFile { idx, .. } => {
             drop(tbls);
@@ -18345,8 +18353,9 @@ fn handle_readlink(path_ptr: usize, buf_ptr: usize, buf_len: usize) -> Message {
         let tmp = TMP_FILES.lock();
         return match tmp_find(&tmp, path) {
             Some(idx) if tmp[idx].is_link => {
-                let n = tmp[idx].len.min(buf_len);
-                unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, tmp[idx].link.as_ptr(), n); }
+                let t = tmp_link_text(&tmp, idx);
+                let n = t.len().min(buf_len);
+                unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, t.as_ptr(), n); }
                 val_reply(n as u64)
             }
             Some(_) => err_reply(-22), // EINVAL — exists, not a link
