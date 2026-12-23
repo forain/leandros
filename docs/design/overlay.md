@@ -81,6 +81,10 @@ generic layer adapter (section "Write side" at the end).
   `ovl_map_fallback` in `/proc/pcache`. Known limit (Linux documents the same): a read-only mapping made before a
   copy-up keeps the LOWER frames and does not see later upper writes. Still open (tracked on the project board): exec/interp images keep
   the overlay key, overlay reads still use `PCREAD` (lane 2). The `=m` module redirects like `=y` (ABI v5, see fs-module-abi.md); sys_mmap also checks that the target port is still bound to the target's superblock and is a pinned layer port of that overlay mount (ENODEV otherwise).
+* Access ACLs decide on overlay objects as on any file system (`FsFeatures::ACL`); they are read from the topmost copy. A `VfsFs`
+  layer reads and writes them with the mounter's credential, so it translates the ids of the mounter's user namespace back to
+  kernel ids (`xattr::acl_reread`, `acl_for_caller`). An ACL with an id outside the namespace cannot be copied up (EINVAL).
+  Tests: `ovltest` (`acl_*`), `servers/fscore/tests/acl_ids.rs`.
 * `VfsFs` layers: chr/blk copy-up goes through `VFS_MKNOD` with the real rdev; the inode numbers of a `VfsFs` layer are
   synthetic (bound to the backing path, moved on rename), so hard links of one file under two names have two inos in
   the lower layer.

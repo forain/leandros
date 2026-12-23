@@ -16,6 +16,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -646,6 +647,31 @@ static void group_N(const char *tag)
         if (pid == 0) { if (setgid(1000) || setuid(1000)) _exit(10); int fd = open(p, O_WRONLY); _exit(fd < 0 && errno == EACCES ? 0 : 1); }
         int st = 0; waitpid(pid, &st, 0);
         T("user_eacces", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    {   /* access ACLs decide, not the mode bits: with an ACL the group bits of the mode are its mask */
+        struct { unsigned v; struct { unsigned short tag, perm; unsigned id; } e[5]; } acl =
+            { 2, { {1, 6, ~0u}, {2, 6, 1000}, {4, 0, ~0u}, {0x10, 6, ~0u}, {0x20, 0, ~0u} } };
+        P(p, sizeof p, "M/aclf"); int fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0600); if (fd >= 0) close(fd);
+        P(q, sizeof q, "M/f"); /* and one that is copied up with the call or was before */
+        const char *f[2] = { p, q };
+        for (int i = 0; i < 2; i++) {
+            T("acl_set", chown(f[i], 0, 1001) == 0 && setxattr(f[i], "system.posix_acl_access", &acl, sizeof acl, 0) == 0);
+            T("acl_mode_is_mask", stat(f[i], &sb) == 0 && (sb.st_mode & 07777) == 0660);
+            /* the named user may; the owning group (its entry is empty) and others may not */
+            static const struct { int uid, gid, ok; } who[3] = { {1000, 1000, 1}, {1002, 1001, 0}, {1003, 1003, 0} };
+            for (int k = 0; k < 3; k++) {
+                pid_t pid = fork();
+                if (pid == 0) {
+                    if (setgroups(0, NULL) || setgid(who[k].gid) || setuid(who[k].uid)) _exit(10);
+                    int fd = open(f[i], O_RDWR);
+                    _exit(who[k].ok ? (fd >= 0 ? 0 : 1) : (fd < 0 && errno == EACCES ? 0 : 2));
+                }
+                int st = 0; waitpid(pid, &st, 0);
+                T(k == 0 ? "acl_named_user" : k == 1 ? "acl_owning_group" : "acl_other", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+            }
+            T("acl_remove", removexattr(f[i], "system.posix_acl_access") == 0 && chmod(f[i], 0644) == 0 && chown(f[i], 0, 0) == 0);
+        }
+        P(p, sizeof p, "M/aclf"); T("acl_unlink", unlink(p) == 0);
     }
     um();
     T("remount_persisted", rw_mount(0) == 0 && absent("M/gone") == 0 && content_is("M/gone", "new") && absent("M/mv") && content_is("M/mv2", "mv-data"));

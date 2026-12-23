@@ -208,7 +208,7 @@ impl SuperOps for OvlFs {
         if let Some(f) = f { self.set_inval(Arc::new(move |ino, off, len| f(sb, ino, off, len))); }
     }
     fn info(&self) -> FsInfo {
-        FsInfo { magic: OVL_MAGIC, name: "overlay", features: FsFeatures(if self.rw { FsFeatures::XATTR | FsFeatures::PCREAD } else { FsFeatures::RDONLY | FsFeatures::XATTR | FsFeatures::PCREAD }),
+        FsInfo { magic: OVL_MAGIC, name: "overlay", features: FsFeatures(FsFeatures::XATTR | FsFeatures::ACL | FsFeatures::PCREAD | if self.rw { 0 } else { FsFeatures::RDONLY }),
             wpolicy: WritePolicy::Through, blksize: 4096, max_file: i64::MAX as u64, time_gran_ns: 1, name_max: 255 }
     }
     fn root(&self) -> Ino { Ino(self.tag(0, self.layers[0].root)) }

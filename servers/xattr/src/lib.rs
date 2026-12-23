@@ -893,6 +893,18 @@ pub fn acl_from_kernel(view: &IdView, v: &[u8], out: &mut [u8; ACL_INHERIT_MAX])
     acl_map_ids(v, out, &|k, id| Some(view.from_k(k, id).unwrap_or(65534)))
 }
 
+/// Kernel code that calls getxattr with the credential of `view` (an overlay's mounter): the ACL it got back to kernel ids.
+/// 65534 is also what an id outside the namespace reads as, so it stays 65534 and names nobody of the namespace.
+pub fn acl_reread(view: &IdView, v: &[u8], out: &mut [u8; ACL_INHERIT_MAX]) -> Result<usize, i32> {
+    acl_map_ids(v, out, &|k, id| Some(if id == 65534 { id } else { view.to_k(k, id).unwrap_or(65534) }))
+}
+
+/// The same for setxattr: an ACL with kernel ids as `view` must pass it. EINVAL when an id is not in the namespace: the ACL
+/// cannot be stored as it is.
+pub fn acl_for_caller(view: &IdView, v: &[u8], out: &mut [u8; ACL_INHERIT_MAX]) -> Result<usize, i32> {
+    acl_map_ids(v, out, &|k, id| view.from_k(k, id))
+}
+
 /// What a new inode gets at creation.
 pub struct Created {
     /// The 12 permission/setid bits to store in the inode mode.
