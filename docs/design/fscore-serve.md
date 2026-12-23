@@ -54,6 +54,9 @@ mount option `fscore=0|1` per mount.
   them with `FuseFs::answered` at the late answer or the end of the connection. After 2048 such requests of one user the
   user's new requests wait before they are sent, except written pages, FLUSH and RELEASE. Other users do not notice. Request ids are even; the
   INTERRUPT of a request has its id plus one, and the daemon may answer it (ENOSYS: send no more; EAGAIN: send it again).
+  From before `push` until all this is settled the thread has a `kenv::MustFinish`: when another thread ends the process or
+  runs execve it is not reaped where it waits, it leaves by itself (`fatal`). A request the daemon cannot take over because its
+  read(2) buffer faults ends with EIO; a failed INIT ends the connection and everything held for its requests.
 * **Writes to `/dev/fuse`** are one whole message each, else EINVAL (header length = byte count, a reply at most 1 MiB of
   data, a notification 4 MiB); nothing is kept between writes. An answer nobody waits for is ENOENT; without
   memory for an answer its caller gets ENOMEM. `writev` is gathered into one message. `/dev/fuse` is `DevTransport`; a virtqueue transport (virtiofs) is the next

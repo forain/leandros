@@ -153,8 +153,9 @@ impl FuseFs {
         self.request(op, nodeid, Some(other.0), cr, parts, &Wait::default())
     }
 
-    /// Both nodes stay held until the daemon has answered, also when the caller stops waiting before that (`answered`).
+    /// Both nodes stay held until the daemon has answered, whatever becomes of the caller (`MustFinish`), also when the caller stops waiting before that (`answered`).
     fn request(&self, op: u32, nodeid: u64, other: Option<u64>, cr: &Cr, parts: &[&[u8]], how: &Wait) -> R<Vec<u8>> {
+        let _stay = kenv::MustFinish::new();
         // Requests on an open handle go out in any case: the handle holds the node, or did until now.
         let a = match self.pin(nodeid) { Ok(p) => Some(p), Err(_) if matches!(op, FLUSH | RELEASE | RELEASEDIR | WRITE) => None, Err(e) => return Err(e) };
         let b = match other { Some(o) => Some(self.pin(o)?), None => None };
@@ -457,6 +458,7 @@ impl InodeOps for FuseFs {
         match self.lookup2(dir, name, cx)? { Lookup::Pos(e) => Ok(e), Lookup::Neg(_) => Err(ENOENT) }
     }
     fn lookup2(&self, dir: Ino, name: &[u8], cx: &Cx) -> R<Lookup> {
+        let _stay = kenv::MustFinish::new();
         self.known(dir)?;
         if !valid_name(name) { return Err(if name.len() > NAME_MAX { ENAMETOOLONG } else { EINVAL }); }
         self.trim(dir);
@@ -489,6 +491,7 @@ impl InodeOps for FuseFs {
     fn setattr_fh(&self, ino: Ino, fh: Fh, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.setattr_x(ino, Some(fh), sa, cx) }
 
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
+        let _stay = kenv::MustFinish::new();
         self.known(dir)?;
         let cx = Self::cx_now();
         let cr = Self::cr(&cx);
@@ -507,6 +510,7 @@ impl InodeOps for FuseFs {
         Ok(())
     }
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
+        let _stay = kenv::MustFinish::new();
         self.known(dir)?;
         if !valid_name(name) { return Err(if name.len() > NAME_MAX { ENAMETOOLONG } else { EINVAL }); }
         let cr = Self::cr(cx);
@@ -544,6 +548,7 @@ impl InodeOps for FuseFs {
         Ok(ent)
     }
     fn create_open(&self, dir: Ino, name: &[u8], mode: u32, flags: u32, cx: &Cx) -> R<(Entry, Option<(Fh, OpenFlags)>)> {
+        let _stay = kenv::MustFinish::new();
         self.known(dir)?;
         if !valid_name(name) { return Err(if name.len() > NAME_MAX { ENAMETOOLONG } else { EINVAL }); }
         let cr = Self::cr(cx);
@@ -591,6 +596,7 @@ impl InodeOps for FuseFs {
         }
     }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry> {
+        let _stay = kenv::MustFinish::new();
         self.known(ino)?; self.known(dir)?;
         if !valid_name(name) { return Err(EINVAL); }
         let r = self.call2(LINK, dir.0, ino, &Self::cr(cx), &[&ino.0.to_le_bytes(), &nul(name)])?;
@@ -674,6 +680,7 @@ impl FuseFs {
 
     /// OPEN / OPENDIR; `dir` forces OPENDIR (internal readdir handle).
     fn do_open(&self, ino: Ino, flags: u32, cx: &Cx, dir: bool) -> R<(Fh, OpenFlags)> {
+        let _stay = kenv::MustFinish::new();
         self.known(ino)?;
         // Until the handle is in the table, which holds the node from then on: `drop_caches` may come between the answer and that.
         let _pin = self.pin(ino.0)?;
@@ -706,6 +713,7 @@ impl FuseFs {
     }
 
     fn do_release(&self, ino: Ino, fh: Fh, _cx: &Cx) {
+        let _stay = kenv::MustFinish::new();
         // Written pages go to the daemon with a writable handle and its credentials. close(2) waited for them; what is left
         // (the process was killed, or this was a mapping's handle) keeps the handle until the daemon has it.
         if let Some(h) = self.hd_of(ino, fh) {
@@ -738,6 +746,7 @@ impl FuseFs {
     }
 
     fn readdir_at(&self, dir: Ino, fh: u64, cookie: u64, cr: &Cr, sink: &mut dyn DirSink) -> R<()> {
+        let _stay = kenv::MustFinish::new();
         let plus = self.cfg.readdirplus && self.init().flags & F_DO_READDIRPLUS != 0;
         let mut ri = [0u8; 40];
         p64(&mut ri, 0, fh); p64(&mut ri, 8, cookie); p32(&mut ri, 16, 65536);
@@ -957,6 +966,7 @@ impl FuseFs {
         Ok(done)
     }
     fn setattr_x(&self, ino: Ino, fh: Option<Fh>, sa: &SetAttr, cx: &Cx) -> R<Attr> {
+        let _stay = kenv::MustFinish::new();
         self.known(ino)?;
         self.flush_first(ino)?;
         let mut b = [0u8; 88];

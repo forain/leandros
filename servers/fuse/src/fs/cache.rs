@@ -124,7 +124,7 @@ impl AddressSpaceOps for FuseAs<'_> {
 }
 
 /// Held while an `O_APPEND` write of one inode is in flight.
-pub(super) struct AppendGate<'a> { fs: &'a FuseFs, ino: u64 }
+pub(super) struct AppendGate<'a> { fs: &'a FuseFs, ino: u64, _stay: kenv::MustFinish }
 impl Drop for AppendGate<'_> { fn drop(&mut self) { self.fs.pc.busy.lock().remove(&self.ino); kenv::wake_poll(); } }
 
 /// A read, write or notification still running at the unmount can cache pages after `pc_shutdown`; each holds the
@@ -139,6 +139,8 @@ impl FuseFs {
     /// One writeback WRITE. True: the daemon has written it all. False: it is on its way, `late_done` gets the answer
     /// (`wait`: the caller is ending). EAGAIN: not sent; ENOMEM: neither, `data` is too much for now (never for one page).
     fn wr_cached(&self, ino: Ino, fh: Fh, off: u64, data: &[u8], cr: &Cr, wait: bool) -> R<bool> {
+        // `late` would keep the entry of a thread that was reaped here, and every later WRITE of these bytes waits for it.
+        let _stay = kenv::MustFinish::new();
         let end = off + data.len() as u64;
         let mut wi = [0u8; 40];
         p64(&mut wi, 0, fh.0); p64(&mut wi, 8, off); p32(&mut wi, 16, data.len() as u32); p32(&mut wi, 20, WRITE_CACHE);
@@ -221,6 +223,7 @@ impl FuseFs {
     }
     /// Close the handles in `closing` that no page needs any more. Never waits (it also runs in the daemon's own write).
     pub(super) fn finish_closing(&self) {
+        let _stay = kenv::MustFinish::new();
         loop {
             let c = self.pc.closing.lock().clone();
             let Some(&(ino, fh)) = c.iter().find(|c| !self.handle_needed(c.0, c.1)) else { return };
@@ -235,6 +238,7 @@ impl FuseFs {
     }
     /// The daemon has every page of `ino`: tell it the kernel's mtime/ctime and drop the overlay.
     fn push_times(&self, ino: Ino, wait: bool) {
+        let _stay = kenv::MustFinish::new();
         let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) else { return };
         if KSTORE.dirty_in(key, key) != 0 || self.late_busy(ino, 0, u64::MAX) { return; }
         let Some(l) = self.pc.local.lock().remove(&ino.0) else { return };
@@ -531,8 +535,9 @@ impl FuseFs {
     }
 
     pub(super) fn gate(&self, ino: Ino) -> R<AppendGate<'_>> {
+        let mut stay = Some(kenv::MustFinish::new());
         loop {
-            if self.pc.busy.lock().insert(ino.0) { return Ok(AppendGate { fs: self, ino: ino.0 }); }
+            if self.pc.busy.lock().insert(ino.0) { return Ok(AppendGate { fs: self, ino: ino.0, _stay: stay.take().unwrap() }); }
             if self.tr.dead() { return Err(ENOTCONN); }
             if kenv::fatal() { return Err(Errno(4)); }
             kenv::poll_prepare_until(kenv::monotonic_ns() + 1_000_000);

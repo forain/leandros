@@ -160,3 +160,12 @@ mod imp {
 }
 
 pub use imp::*;
+
+/// While it lives the calling thread is not reaped where it waits: when another thread ends the process or runs execve, it leaves
+/// the kernel by itself first. A thread that has a request on its way, or holds what others wait for, needs one: nobody else
+/// cleans up after it. Every wait under it must look at [`fatal`].
+pub struct MustFinish(());
+impl MustFinish {
+    pub fn new() -> MustFinish { store().critical(true); MustFinish(()) }
+}
+impl Drop for MustFinish { fn drop(&mut self) { store().critical(false); } }

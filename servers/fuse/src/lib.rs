@@ -299,6 +299,14 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, mut msg: Vec<u8>, held: [u64; 
 const MAX_LEFT: usize = 2048;
 
 impl Conn {
+    /// The connection is over. Nothing is answered any more; callers that still wait see `dead`. The rest is for `give_back`.
+    fn end(&mut self) -> Vec<Req> {
+        self.dead = true;
+        self.pending.clear();
+        self.nleft = 0;
+        core::mem::take(&mut self.inflight)
+    }
+
     /// How many requests user `uid` left behind; 0 while all users together are below the limit.
     fn left_of(&self, uid: u32) -> usize {
         if self.nleft < MAX_LEFT { return 0; }
@@ -318,6 +326,7 @@ const EXIT_GRACE_NS: u64 = 1_000_000_000;
 /// Wait for the answer to `unique` as `how` says. A signal does not end the wait, as on Linux: the daemon gets an
 /// INTERRUPT once it has read the request, and its answer counts. Only the end of the process ends the wait: a request that
 /// was not read yet is taken back then, one that was stays noted as `Left` until its answer comes.
+/// The caller has a `kenv::MustFinish` from before the push on.
 pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Result<Vec<u8>, Fail> {
     // The daemon was told about a signal (once is enough).
     let mut told = false;
@@ -378,6 +387,7 @@ pub(crate) fn notify_reply_g(ci: usize, gen: Option<u32>, unique: u64, nodeid: u
 pub(crate) fn call(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<Vec<u8>, i32> {
     // The last requests of a handle reach the daemon also when the caller is being killed.
     let how = Wait { keep: matches!(op, FLUSH | RELEASE | RELEASEDIR), ..Wait::default() };
+    let _stay = kenv::MustFinish::new();
     let u = push(ci, op, nodeid, c, parts, &how)?;
     wait_g(ci, None, u, &how).map_err(|f| f.err)
 }
@@ -435,7 +445,11 @@ pub fn dev_read(open_id: u32, buf: *mut u8, count: usize) -> i64 {
         }
     };
     let left = unsafe { kenv::copy_raw(buf, req.as_ptr(), req.len()) };
-    if left != 0 { return -14; }
+    if left != 0 {
+        // The daemon will not see it again: its caller gets EIO, as on Linux. (The id of a NOTIFY_REPLY is the daemon's own.)
+        if u32_at(&req, 4) != proto::NOTIFY_REPLY { let _ = deliver(open_id, u64_at(&req, 8), -5, Vec::new()); }
+        return -14;
+    }
     req.len() as i64
 }
 
@@ -462,25 +476,36 @@ pub fn dev_write(open_id: u32, buf: *const u8, count: usize) -> i64 {
     let (code, n) = if nomem { (-12, 0) } else { (code, n) };
     body.resize(n, 0);
     if n != 0 && unsafe { kenv::copy_raw(body.as_mut_ptr(), buf.wrapping_add(OUT_HDR), n) } != 0 { return -14; }
-    let mut g = CONNS.lock();
-    let Some(ci) = conn_by_open(&g, open_id) else { return -19 };
-    let cn = conn_mut(&mut g, ci).unwrap();
-    if cn.dead { return -19; }
-    let fsx = cn.fsx.clone();
     if unique == 0 {
-        drop(g);
+        let fsx = {
+            let mut g = CONNS.lock();
+            let Some(cn) = conn_by_open(&g, open_id).and_then(|ci| conn_mut(&mut g, ci)).filter(|c| !c.dead) else { return -19 };
+            cn.fsx.clone()
+        };
         if let Some(f) = fsx { f.notify(code, &body); }
         return count as i64;
     }
-    let got = process_reply(cn, unique, code, body);
-    drop(g);
+    match deliver(open_id, unique, code, body) {
+        Err(e) => e,
+        Ok(()) => if nomem { -12 } else { count as i64 },
+    }
+}
+
+/// The answer to request `unique` goes to whoever it is for. ENODEV: the connection is over; ENOENT: no such request.
+fn deliver(open_id: u32, unique: u64, code: i32, body: Vec<u8>) -> Result<(), i64> {
+    let (got, fsx) = {
+        let mut g = CONNS.lock();
+        let cn = conn_by_open(&g, open_id).and_then(|ci| conn_mut(&mut g, ci)).filter(|c| !c.dead).ok_or(-19)?;
+        (process_reply(cn, unique, code, body), cn.fsx.clone())
+    };
     match got {
         Got::Wake => kenv::wake_class(POLL_CLASS, 1),
         Got::Left(nodes, res) => if let Some(f) = fsx { f.answered(nodes, unique, res) },
+        Got::Dead(reqs) => { give_back(fsx, reqs); kenv::wake_poll(); }
         Got::Nothing => {}
-        Got::Unknown => return -2,
+        Got::Unknown => return Err(-2),
     }
-    if nomem { -12 } else { count as i64 }
+    Ok(())
 }
 
 /// The daemon answers the INTERRUPT of `unique`: ENOSYS, it does not know them; EAGAIN, not yet, ask again. Anything else
@@ -540,6 +565,8 @@ enum Got {
     /// the answer (a WRITE: how much was written).
     Left([u64; 2], Result<u32, i32>),
     Nothing,
+    /// INIT failed, the connection is over: the requests it had, for `give_back`.
+    Dead(Vec<Req>),
     /// There is no such request, or not any more.
     Unknown,
 }
@@ -549,7 +576,7 @@ fn process_reply(cn: &mut Conn, unique: u64, err: i32, body: Vec<u8>) -> Got {
     let Some(i) = cn.inflight.iter().position(|e| e.unique == unique) else { return Got::Unknown };
     if cn.inflight[i].op == INIT {
         cn.inflight.remove(i);
-        if err != 0 || u32_at(&body, 0) != 7 { cn.dead = true; return Got::Wake; }
+        if err != 0 || u32_at(&body, 0) != 7 { return Got::Dead(cn.end()); }
         let minor = u32_at(&body, 4);
         let flags = if body.len() >= 16 { u32_at(&body, 12) & WANT_FLAGS } else { 0 };
         let flags2 = if flags & F_INIT_EXT != 0 && body.len() >= 36 { u32_at(&body, 32) & WANT_FLAGS2 } else { 0 };
@@ -584,15 +611,17 @@ fn abort(open_id: u32) {
     let mut g = CONNS.lock();
     let Some(ci) = conn_by_open(&g, open_id) else { return };
     let cn = conn_mut(&mut g, ci).unwrap();
-    cn.dead = true;
-    cn.pending.clear();
-    // Nothing is answered any more; callers that still wait see `dead`.
-    let reqs = core::mem::take(&mut cn.inflight);
+    let reqs = cn.end();
     let fsx = cn.fsx.clone();
     if !cn.mounted { g[ci] = None; }
     drop(g);
-    if let Some(f) = fsx { for r in reqs.iter().filter(|r| r.who == Who::Left) { f.answered(r.held, r.unique, Err(ENOTCONN)); } }
+    give_back(fsx, reqs);
     kenv::wake_poll();
+}
+
+/// `reqs` of a connection that is over: what was held for the requests nobody waits for goes back.
+fn give_back(fsx: Option<Arc<fs::FuseFs>>, reqs: Vec<Req>) {
+    if let Some(f) = fsx { for r in reqs.iter().filter(|r| r.who == Who::Left) { f.answered(r.held, r.unique, Err(ENOTCONN)); } }
 }
 
 // ── Mount ────────────────────────────────────────────────────────────────────
@@ -674,6 +703,7 @@ fn send_destroy_wait(ci: usize, open_id: Option<u32>) {
 /// forgot the nodes): DESTROY, then the connection is free for the daemon's close to reap.
 #[cfg(feature = "module")]
 pub(crate) fn conn_destroy(ci: usize, open_id: u32) {
+    let _stay = kenv::MustFinish::new();
     let alive = { let mut g = CONNS.lock(); conn_g(&mut g, ci, Some(open_id)).map_or(false, |c| !c.dead) };
     if alive { send_destroy_wait(ci, Some(open_id)); }
     let mut g = CONNS.lock();
@@ -770,6 +800,7 @@ pub fn unmount(prefix: &str, force: bool, detach: bool, spawn: &dyn Fn(alloc::bo
             match look() { Some((_, o, b, ..)) if o == open_id => if b { return -16; }, _ => return -22 }
         }
     }
+    let _stay = kenv::MustFinish::new();
     let ci = {
         let mut g = CONNS.lock();
         let Some(ci) = find(&mut g) else { return -22 };

@@ -1,5 +1,5 @@
 //! Phase 11: written pages of a daemon that takes its time. Nothing is lost however long a WRITE is not answered; sync(2), a
-//! killed process, umount -l and umount -f do not wait for it; an error answer reaches every descriptor once.
+//! killed process, a thread whose process ends or runs execve, umount -l and umount -f do not wait for it; an error answer reaches every descriptor once.
 use super::*;
 use leandros_libc::syscall::{syscall0, syscall1, syscall3, syscall5};
 
@@ -119,6 +119,27 @@ unsafe fn storer(at: usize, c: u8, end: impl FnOnce(i32, *mut u8) -> i32) -> i32
     *m.add(at) = c;
     exit(end(f, m))
 }
+// A thread that runs `f` on the stack below `top` (16 bytes aligned). `f` must not return.
+#[cfg(target_arch = "x86_64")] core::arch::global_asm!(".globl fuse11_thread", "fuse11_thread:",
+    "sub rdi, 16", "mov [rdi], rsi", "mov rsi, rdi", "mov edi, 0x50f00", "xor edx, edx", "xor r10d, r10d", "xor r8d, r8d", "mov eax, 56", "syscall",
+    "test rax, rax", "jnz 2f", "mov rax, [rsp]", "call rax", "ud2", "2:", "ret");
+#[cfg(target_arch = "aarch64")] core::arch::global_asm!(".globl fuse11_thread", "fuse11_thread:",
+    "str x1, [x0, #-16]!", "mov x1, x0", "mov x0, #0x0f00", "movk x0, #5, lsl #16", "mov x2, xzr", "mov x3, xzr", "mov x4, xzr", "mov x8, #220", "svc #0",
+    "cbnz x0, 2f", "ldr x1, [sp]", "blr x1", "brk #1", "2:", "ret");
+// CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM
+extern "C" { fn fuse11_thread(top: *mut u8, f: extern "C" fn() -> !) -> isize; }
+static mut MAP: *mut u8 = core::ptr::null_mut();
+extern "C" fn msync_thread() -> ! { unsafe { msync11(MAP); loop { usleep(1_000_000); } } }
+/// Runs `end` while another thread of this process waits in msync.
+unsafe fn with_waiter(m: *mut u8, end: impl FnOnce()) -> i32 {
+    let st = mmap(core::ptr::null_mut(), 65536, 3, 0x22, -1, 0);
+    if st as isize == -1 { return 98; }
+    MAP = m;
+    if fuse11_thread(st.add(65536), msync_thread) <= 0 { return 97; }
+    if !until(5000, || sh(2) == 1) { return 96; }
+    end();
+    95
+}
 unsafe fn msync11(m: *mut u8) -> i32 { -syscall3(nr::MSYNC, m as usize, FSZ, 4) as i32 }
 
 pub unsafe fn phase11() {
@@ -158,6 +179,28 @@ pub unsafe fn phase11() {
     let released = until(20_000, || sh(3) != rel);
     say(b"  died="); num(died as i64); say(b" early="); num(early as i64); say(b" came="); num(came as i64); say(b" released="); num(released as i64); say(b"\n");
     verdict(b"fuse11_killed_writer_loses_nothing", sent && died && !early && came && released);
+
+    // one thread waits like that, another ends the process or runs execve: no wait either, and later WRITEs of the page go out
+    for (what, at, c, exec) in [(&b"fuse11_exit_beside_a_waiting_thread"[..], 60usize, b'F', false), (b"fuse11_execve_beside_a_waiting_thread", 70, b'G', true)] {
+        set(0, 1);
+        let w = storer(at, c, |_, m| unsafe {
+            with_waiter(m, || {
+                if !exec { exit(0); }
+                let av: [*const u8; 3] = [b"fusetest\0".as_ptr(), b"nothing\0".as_ptr(), core::ptr::null()];
+                execve(b"/bin/fusetest\0".as_ptr(), av.as_ptr(), [core::ptr::null()].as_ptr());
+            })
+        });
+        let r = phase8::wait_ms(w, 15_000);
+        if r == -1 { kill_child(w); }
+        let held = byte(at) == 0;
+        set(0, 0);
+        let came = until(20_000, || byte(at) == c);
+        let w = storer(at + 1, c, |_, m| unsafe { msync11(m) });
+        let again = phase8::wait_ms(w, 10_000);
+        if again == -1 { kill_child(w); }
+        say(b"  status="); num(r as i64); say(b" held="); num(held as i64); say(b" came="); num(came as i64); say(b" next msync="); num(again as i64); say(b"\n");
+        verdict(what, r == 0 && held && came && again == 0 && byte(at + 1) == c);
+    }
 
     // a late error: fsync of each descriptor that was open says so once
     let (a, b) = (open(F11.as_ptr(), O_RDWR, 0), open(F11.as_ptr(), O_RDWR, 0));
