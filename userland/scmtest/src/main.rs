@@ -1566,6 +1566,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_inet_listen_backlog() { failures += 1; }
     if !test_tcp_time_wait() { failures += 1; }
     if !test_udp_unconnected() { failures += 1; }
+    if !test_udp_dest_family() { failures += 1; }
     if !test_udp_msghdr() { failures += 1; }
     if !test_tcp_peer_close_eof() { failures += 1; }
     if !test_tcp_connect_refused() { failures += 1; }
@@ -3350,6 +3351,37 @@ unsafe fn test_inet_listen_twice() -> bool {
     let ok = second == 0 && conn == 0 && acc >= 0;
     close(srv); close(cli);
     if acc >= 0 { close(acc); }
+    report(name, ok)
+}
+
+/// sendto() on an AF_INET datagram socket, fresh and used: an AF_INET6 address
+/// is EAFNOSUPPORT, also a mapped one, and AF_UNSPEC counts as AF_INET.
+unsafe fn test_udp_dest_family() -> bool {
+    let name = b"udp_dest_family\0";
+    let srv = raw_socket(AF_INET, SOCK_DGRAM, 0);
+    let ba = sockaddr_in::new([127, 0, 0, 1], 0);
+    let mut sa = sockaddr_in::new([0, 0, 0, 0], 0);
+    let mut slen: u32 = 16;
+    let fd = raw_socket(AF_INET, SOCK_DGRAM, 0);
+    let mut ok = srv >= 0 && fd >= 0 && raw_bind_in(srv, &ba) == 0 && raw_getsockname(srv, &mut sa, &mut slen) == 0;
+    let port = sa.sin_port.to_ne_bytes();
+    let mut v4 = [0u8; 28];
+    v4[2..4].copy_from_slice(&port);
+    v4[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    let mut v6 = v4;
+    v6[..2].copy_from_slice(&10u16.to_ne_bytes());
+    v6[4..8].fill(0);
+    let mut mapped = v6;
+    v6[23] = 1;
+    mapped[18..24].copy_from_slice(&[0xff, 0xff, 127, 0, 0, 1]);
+    let to = |a: &[u8; 28], len: usize| syscall6(nr::SENDTO, fd as usize, b"x".as_ptr() as usize, 1, 0, a.as_ptr() as usize, len);
+    for _ in 0..2 {
+        let (a, b, c) = (to(&v6, 28), to(&mapped, 28), to(&v4, 16));
+        dbg2(b"[udp family] AF_INET6=%d mapped=%d (want -97 -97)\n\0", a as i64, b as i64);
+        dbg2(b"[udp family] AF_UNSPEC=%d (want %d)\n\0", c as i64, 1);
+        ok &= a == -97 && b == -97 && c == 1;
+    }
+    close(srv); close(fd);
     report(name, ok)
 }
 

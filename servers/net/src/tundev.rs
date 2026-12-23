@@ -33,9 +33,21 @@ pub struct TunBackend {
     pub detach: fn(h: TunHandle, keep: Option<Owner>),
 }
 
-/// The caller of TUNSETIFF: `capable` is CAP_NET_ADMIN over the namespace.
+/// The caller of TUNSETIFF: `capable` is CAP_NET_ADMIN over the namespace,
+/// `groups[..ngroups]` the effective group and the supplementary ones.
 #[derive(Clone, Copy)]
-pub struct Caller { pub capable: bool, pub euid: u32 }
+pub struct Caller { pub capable: bool, pub euid: u32, pub groups: [u32; sched::task::NGROUPS_MAX + 1], pub ngroups: usize }
+
+impl Caller {
+    fn current(capable: bool) -> Caller {
+        let mut sup = [0u32; sched::task::NGROUPS_MAX];
+        let n = sched::groups_of(sched::current_pid(), &mut sup);
+        let mut groups = [0u32; sched::task::NGROUPS_MAX + 1];
+        groups[0] = sched::current_egid();
+        groups[1..=n].copy_from_slice(&sup[..n]);
+        Caller { capable, euid: sched::current_euid(), groups, ngroups: n + 1 }
+    }
+}
 
 static BACKEND: AtomicUsize = AtomicUsize::new(0);
 pub fn set_backend(b: &'static TunBackend) { BACKEND.store(b as *const TunBackend as usize, Ordering::Release); }
@@ -311,7 +323,7 @@ fn do_ioctl(cmd: u32, ptr: usize, open_id: u32) -> Result<i64, i32> {
             if name[..n].iter().any(|&c| c == b'/' || c == b' ') { return Err(22); }
             // CAP_NET_ADMIN over the netns owner's user namespace.
             let capable = sched::caps::ns_capable_in(sched::ns::owner_userns(1, ons), CAP_NET_ADMIN);
-            let by = Caller { capable, euid: sched::current_euid() };
+            let by = Caller::current(capable);
             let (fin, old) = (b.attach)(ons, &name, tap, open_id, by)?;
             crate::nlsock::poll_notify(); // NEWLINK before TUNSETIFF returns
             let o = old.unwrap_or(Owner { uid: u32::MAX, gid: u32::MAX });

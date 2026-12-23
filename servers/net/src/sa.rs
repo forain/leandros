@@ -77,6 +77,19 @@ pub fn wrong_family(domain: u8, len: usize) -> i32 {
     if len < need { -22 } else { -97 }
 }
 
+/// The destination of a datagram sent by a socket of `domain`. An AF_INET
+/// socket sends to AF_INET addresses only (Linux udp_sendmsg, raw_sendmsg:
+/// EAFNOSUPPORT); AF_UNSPEC counts as AF_INET there if `unspec`.
+pub fn parse_dest(domain: usize, ptr: usize, len: usize, unspec: bool) -> Result<SockAddr, i32> {
+    if domain != AF_INET { return parse(ptr, len); }
+    if len < 8 { return Err(-22); }
+    let mut b = [0u8; 8];
+    if !crate::ucopy_in(&mut b, ptr) { return Err(-14); }
+    let fam = u16::from_ne_bytes([b[0], b[1]]) as usize;
+    if fam != AF_INET && !(unspec && fam == 0) { return Err(-97); }
+    Ok(SockAddr { ip: IpAddress::Ipv4(Ipv4Address([b[4], b[5], b[6], b[7]])), port: u16::from_be_bytes([b[2], b[3]]), scope: 0 })
+}
+
 /// Build the sockaddr for `ep` as seen by a socket of `domain`.
 pub fn encode(domain: usize, ip: IpAddress, port: u16, scope: u32) -> ([u8; SIN6_LEN], usize) {
     let mut sa = [0u8; SIN6_LEN];

@@ -96,7 +96,7 @@ fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle, by: tundev::Caller)
         }));
         if let Some(x) = sid.and_then(|s| v[s as usize].as_mut()) {
             if x.kind != kind { return Err(22); } // not a tun, or the other sort
-            if !by.capable && x.persist.map_or(true, |o| o.uid != by.euid) { return Err(1); }
+            if !by.capable && !x.persist.is_some_and(|o| o.admits(by.euid, &by.groups[..by.ngroups])) { return Err(1); }
             if x.tun != NO_TUN { return Err(16); } // EBUSY
             x.tun = h;
             let r = (x.name, x.persist.take());

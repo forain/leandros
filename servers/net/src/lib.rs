@@ -3463,14 +3463,14 @@ fn release_inet_socket(s: &mut NetStack, handle: SocketHandle) {
 }
 
 /// The destination of a ping socket's sendto: a sockaddr_in, or for an
-/// AF_INET6 ping socket a sockaddr_in6 (a v4-mapped address is EINVAL).
-fn icmp_dest(domain: usize, addr_ptr: usize, addrlen: usize) -> Result<IpAddress, i32> {
+/// AF_INET6 ping socket a sockaddr_in6 (a v4-mapped address is EINVAL). Raw
+/// IPv4 sockets also take AF_UNSPEC, ping sockets don't (ping_v4_sendmsg).
+fn icmp_dest(domain: usize, raw: bool, addr_ptr: usize, addrlen: usize) -> Result<IpAddress, i32> {
     if domain == AF_INET6 {
         let a = sa::parse_for(AF_INET6, addr_ptr, addrlen)?;
         return match a.ip { IpAddress::Ipv6(_) => Ok(a.ip), _ => Err(-22) };
     }
-    let sin_addr = sched::uaccess::read_user::<u32>(addr_ptr + 4).ok_or(-14)?;
-    Ok(IpAddress::from(smoltcp::wire::Ipv4Address::from_bytes(&sin_addr.to_ne_bytes())))
+    sa::parse_dest(AF_INET, addr_ptr, addrlen, raw).map(|a| a.ip)
 }
 
 /// `icmp_recv_locked` for a socket that may carry an ICMP6_FILTER: datagrams
@@ -6795,7 +6795,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             let dest = if sock_type == SOCK_STREAM as u8 {
                 None
             } else if addr_ptr != 0 && addrlen >= 8 {
-                let sa = match sa::parse(addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
+                let sa = match sa::parse_dest(sock_domain, addr_ptr, addrlen, true) { Ok(a) => a, Err(e) => return err_reply(e) };
                 let ep = IpEndpoint::new(sa.ip, sa.port);
                 Some(if sock_type == SOCK_DGRAM as u8 { nft_output_dnat(pid, fd, slot, sa.ip, ep).1 } else { ep })
             } else {
@@ -6954,7 +6954,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
         {
             drop(tbls);
             if addr_ptr == 0 || addrlen < 8 { return err_reply(-89); } // EDESTADDRREQ
-            let (dest, dscope) = match sa::parse(addr_ptr, addrlen) {
+            let (dest, dscope) = match sa::parse_dest(sock_domain, addr_ptr, addrlen, true) {
                 Ok(a) => (nft_output_dnat(pid, fd, slot, a.ip, IpEndpoint::new(a.ip, a.port)).0, a.scope),
                 Err(e) => return err_reply(e) };
             if let Err(e) = udp_materialize(pid, slot, Some(dest), dscope, false) { return err_reply(e); }
@@ -6962,7 +6962,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
         }
         SockState::IcmpUnbound => {
             if addr_ptr == 0 || addrlen < 8 { return err_reply(-89); }
-            let dest_ip = match icmp_dest(sock_domain, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
+            let dest_ip = match icmp_dest(sock_domain, sock_is_raw, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
             // Bind smoltcp's filter to whatever ident the caller already put in its
             // own ICMP header (bytes 4..6), rather than picking one ourselves and
             // having no way to tell the caller — see plan for why.
@@ -7039,7 +7039,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
         }
         SockState::IcmpBound { socket_handle, sid } => {
             if addr_ptr == 0 || addrlen < 8 { return err_reply(-89); }
-            let dest_ip = match icmp_dest(sock_domain, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
+            let dest_ip = match icmp_dest(sock_domain, sock_is_raw, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
             let mut data = match kdata {
                 Some(d) => d,
                 None => {

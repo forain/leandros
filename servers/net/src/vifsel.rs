@@ -118,10 +118,21 @@ impl Vif {
 }
 
 /// Who may re-attach a persistent interface without CAP_NET_ADMIN; `u32::MAX`
-/// is nobody. Kept with the interface while it has no fd ([`Vif::persist`]), so
+/// is not set. Kept with the interface while it has no fd ([`Vif::persist`]), so
 /// it goes where the interface goes: a new name, another namespace, away.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Owner { pub uid: u32, pub gid: u32 }
+
+impl Owner {
+    /// Linux tun_not_capable: what is set must fit, the owner and the group.
+    /// With neither set Linux lets everybody in; here that needs CAP_NET_ADMIN.
+    pub(crate) fn admits(&self, euid: u32, groups: &[u32]) -> bool {
+        const UNSET: u32 = u32::MAX;
+        (self.uid != UNSET || self.gid != UNSET)
+            && (self.uid == UNSET || self.uid == euid)
+            && (self.gid == UNSET || groups.contains(&self.gid))
+    }
+}
 
 pub(crate) const NO_PEER: Sid = 255;
 pub(crate) const NO_TUN: u32 = u32::MAX;
@@ -192,6 +203,17 @@ mod tests {
     fn vif(up: bool, addrs: &[([u8; 4], u8)]) -> Vif {
         Vif { netns: 1, ifindex: 2, name: [0; 16], kind: VifKind::Lo, admin_up: up, mtu: 1500, mac: [0; 6],
               addrs: addrs.to_vec(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER, persist: None, report: Report::LO }
+    }
+
+    #[test]
+    fn owner_and_group_of_a_tun() {
+        let o = |uid, gid| Owner { uid, gid };
+        const NO: u32 = u32::MAX;
+        assert!(!o(NO, NO).admits(5, &[7]) && !o(NO, NO).admits(NO, &[NO]));
+        assert!(o(5, NO).admits(5, &[]) && !o(5, NO).admits(6, &[5]));
+        assert!(o(NO, 7).admits(6, &[8, 7]) && !o(NO, 7).admits(7, &[8]));
+        assert!(o(5, 7).admits(5, &[7]));
+        assert!(!o(5, 7).admits(5, &[8]) && !o(5, 7).admits(6, &[7]));
     }
 
     #[test]

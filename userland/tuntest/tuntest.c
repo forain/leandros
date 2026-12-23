@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -37,6 +38,7 @@
 #define TUNGETIFF 0x800454d2
 #define TUNSETPERSIST 0x400454cb
 #define TUNSETOWNER 0x400454cc
+#define TUNSETGROUP 0x400454ce
 #endif
 #define F_TUN 1
 #define F_TAP 2
@@ -989,6 +991,48 @@ static void persist_follow(void)
     close(s); close(here); close(there);
 }
 
+/* A child without capabilities attaches `name`: 0, or its errno. */
+static int attach_as(const char *name, uid_t uid, gid_t gid, int ngroups, gid_t sup)
+{
+    pid_t c = fork();
+    if (c == 0) {
+        int fd = open("/dev/net/tun", O_RDWR);
+        if (fd < 0 || setgroups(ngroups, &sup) != 0 || setresgid(gid, gid, gid) != 0 || setresuid(uid, uid, uid) != 0) _exit(250);
+        struct ifreq r;
+        memset(&r, 0, sizeof r);
+        strcpy(r.ifr_name, name);
+        r.ifr_flags = F_TAP | F_NO_PI;
+        _exit(ioctl(fd, TUNSETIFF, &r) == 0 ? 0 : errno);
+    }
+    int st = 0;
+    waitpid(c, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+/* The owner and the group of a persistent interface: what is set must fit.
+ * In the initial user namespace: the children change to other ids. */
+static int persist_group(void)
+{
+    if (unshare(CLONE_NEWNET) != 0) { printf("persist_group: FAIL (unshare errno %d)\n", errno); return 1; }
+    int fd = tun_open("pg0", F_TAP | F_NO_PI, NULL);
+    CHECK("persist_group_create", fd >= 0 && ioctl(fd, TUNSETPERSIST, 1L) == 0 && ioctl(fd, TUNSETGROUP, 77L) == 0);
+    if (fd >= 0) close(fd);
+    CHECK("persist_group_effective", attach_as("pg0", 1000, 77, 0, 0) == 0);
+    CHECK("persist_group_supplementary", attach_as("pg0", 1000, 1000, 1, 77) == 0);
+    CHECK("persist_group_other", attach_as("pg0", 1000, 1000, 0, 0) == EPERM);
+    fd = tun_open("pg0", F_TAP | F_NO_PI, NULL);
+    CHECK("persist_group_and_owner", fd >= 0 && ioctl(fd, TUNSETOWNER, 1000L) == 0);
+    if (fd >= 0) close(fd);
+    CHECK("persist_both_fit", attach_as("pg0", 1000, 77, 0, 0) == 0);
+    CHECK("persist_owner_only", attach_as("pg0", 1000, 1000, 0, 0) == EPERM);
+    CHECK("persist_group_only", attach_as("pg0", 1001, 77, 0, 0) == EPERM);
+    fd = tun_open("pg0", F_TAP | F_NO_PI, NULL);
+    CHECK("persist_group_off", fd >= 0 && ioctl(fd, TUNSETPERSIST, 0L) == 0);
+    if (fd >= 0) close(fd);
+    printf("persist_group: %d passed, %d failed\n", npass, nfail);
+    return nfail != 0;
+}
+
 static int persist_cases(void)
 {
     static const char *names[2] = { "pa0", "pb0" };
@@ -1098,6 +1142,11 @@ int main(void)
     if (c == 0) { npass = nfail = 0; _exit(persist_ns_cases()); }
     waitpid(c, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("persist_ns_cases: FAIL (status %d)\n", st); }
+
+    c = fork();
+    if (c == 0) { npass = nfail = 0; _exit(persist_group()); }
+    waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("persist_group: FAIL (status %d)\n", st); }
 
     /* unprivileged, initial namespaces */
     c = fork();
