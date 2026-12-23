@@ -61,6 +61,9 @@
     the whole request, page faults included.
   * A command that timed out keeps its count, like its page pins, until the controller was stopped (`dma_epoch`).
     Truncate and punch then give up after 10 s with EIO and free nothing.
+    Every NVMe timeout ends in a reset, so this lasts only as long as the reset does. A controller whose reset fails is
+    given up and loses PCI bus mastering, which counts as a stop too: pages and blocks are free again, and only a function
+    that keeps its bus-master bit holds them for good. An nvme module reports its count through `KBlkOps::dma_epoch`.
 * Kernel-buffer callers (sendfile / copy_file_range / splice, kernel-half addresses) skip the user alignment rule and
   use the buffered path.
 * Tests: `f2fstest odirect` adds F_SETFL set/clear + F_GETFL on direct and buffered fds, O_DSYNC/O_SYNC writes, and a

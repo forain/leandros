@@ -35,6 +35,9 @@ pub type KBlkWaitNs = extern "C" fn(ctx: usize, pid: u32) -> u64;
 /// the caller bounces).
 pub type KBlkPages = extern "C" fn(ctx: usize, write: u32, lba: u64, pages: *const u64, npages: u32) -> i32;
 pub const KBLK_NOZC: i32 = -95;
+/// Count of confirmed stops of the controller's DMA: the pages of a zero-copy transfer that ended with
+/// -110 (no completion) are given back once it has grown.
+pub type KBlkDmaEpoch = extern "C" fn(ctx: usize) -> u64;
 /// `KBlkOps::size` up to and including `wait_ns` (modules built before `rw_pages` existed).
 pub const KBLK_OPS_V0_SIZE: usize = core::mem::offset_of!(KBlkOps, rw_pages);
 
@@ -51,6 +54,8 @@ pub struct KBlkOps {
     pub wait_ns: Option<KBlkWaitNs>,
     /// Added after `wait_ns`: present only when `size` covers it.
     pub rw_pages: Option<KBlkPages>,
+    /// Added after `rw_pages`. None: such pages stay pinned.
+    pub dma_epoch: Option<KBlkDmaEpoch>,
 }
 
 pub mod sys_blk {

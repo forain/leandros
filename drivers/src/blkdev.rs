@@ -727,7 +727,6 @@ pub fn rw_pages(dev_idx: usize, write: bool, blk: u64, pages: &[u64]) -> ZcRes {
     if write && (entry_ro(dev_idx, &e) || fence_hits(dev_idx, blk.saturating_mul(BLOCK as u64), len)) { return ZcRes::Failed; }
     let Some(lba) = locate(&e, blk, len) else { return ZcRes::Failed };
     if !write { sched::note_block_read(); }
-    let epoch = e.dev.dma_epoch();
     let k = if write { crate::iostats::Kind::Write } else { crate::iostats::Kind::Read };
     let t0 = IO_STATS.begin(dev_idx);
     let r = e.dev.rw_pages(write, lba, pages);
@@ -736,7 +735,8 @@ pub fn rw_pages(dev_idx: usize, write: bool, blk: u64, pages: &[u64]) -> ZcRes {
     match r {
         None => ZcRes::NoZc,
         Some(Ok(())) => ZcRes::Done,
-        Some(Err(BlkErr::Hung)) => ZcRes::Hung(epoch),
+        // Read now, not before the request: the driver may have reset the controller and sent the command again.
+        Some(Err(BlkErr::Hung)) => ZcRes::Hung(e.dev.dma_epoch()),
         Some(Err(_)) => ZcRes::Failed,
     }
 }
