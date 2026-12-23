@@ -1136,7 +1136,6 @@ fn open_slot(ms: &mut MountState, i: u32, fl: u64, gen: Option<u32>, mag: bool) 
         ms.mag_want = true; // topped up after the run is kept, when the magazine is short
         if let Some(s) = crate::mag_peek(ms) {
             if slot_fast_ensure(ms.port, s) {
-                if s < ms.open_paths.len() { ms.open_paths[s] = None; }
                 ms.mag_claim = crate::MagClaim { slot: s as u32 + 1, ino: i, dio: false, convert: false };
                 return Ok(s);
             }
@@ -1161,19 +1160,13 @@ fn open_slot(ms: &mut MountState, i: u32, fl: u64, gen: Option<u32>, mag: bool) 
                     report_open_files_full();
                     return Err(fscore::Errno(23));
                 }
-                if ms.open_paths.try_reserve_exact(OF_CHUNK).is_err() {
-                    report_open_files_full();
-                    return Err(fscore::Errno(23));
-                }
                 ms.open_files.resize(n + OF_CHUNK, OpenFile::empty());
-                ms.open_paths.resize_with(n + OF_CHUNK, || None);
                 n
             }
         }
     };
     if !of_log(ms, slot) { return Err(X_EIO); }
     ms.open_files[slot] = OpenFile { inode: i, writable, in_use: true, parked: false };
-    if slot < ms.open_paths.len() { ms.open_paths[slot] = None; }
     if convert {
         ms.mag_claim = crate::MagClaim { slot: slot as u32 + 1, ino: i, dio: fl & O_DIRECT != 0, convert: true };
     } else if !ms.cache.poisoned() {

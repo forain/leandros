@@ -177,7 +177,7 @@ deleted by lane f2fsold1 (2026-12-17): `Serve` is the only path.
   mutation) are the existing code, keyed by slot. `write_append` returns the offset written at. FIFOs and device nodes are
   answered by `Serve` (FIFO_BASE / DEVNODE_BASE replies, nodev); jail floor and absolute symlinks are `Serve`/`Host` (jail_root).
 * **Legacy shim** (`SuperOps::legacy`): VFS_IOCTL (FS_IOC_GETFLAGS/SETFLAGS/FIEMAP, descriptor id translated to the
-  slot), VFS_INO_PATH and anything `Serve` does not route go to `dispatch_locked`. `sync(2)`/`syncfs(2)` (FSYNC kind 0/3,
+  slot) and anything `Serve` does not route go to `dispatch_locked`. `sync(2)`/`syncfs(2)` (FSYNC kind 0/3,
   no descriptor) are never offered to `Serve`: the volume-wide commit stays as it was.
 * **Descriptor ids** seen by the kernel are `Serve`'s: `pread_fd`, `pwrite_fd`, `pread_by_port`, `inode_by_port` and
   `close_by_port` translate them to slots (`fsimpl::xl`), so the fscore::fast path, exec and firmware loading work unchanged.
@@ -203,7 +203,7 @@ deleted by lane f2fsold1 (2026-12-17): `Serve` is the only path.
   getters, `set_cmdline`, `dev_mounted`.
 * **Routed through traits**: `VFS_IOCTL` is a `Serve` message now (`SuperOps::has_ioctl`, `FileOps::ioctl(ino, fh, cmd,
   &mut IoctlArg{ user, pid })`: FS_IOC_GETFLAGS/SETFLAGS/FIEMAP read and write the caller's user pointer as before);
-  `VFS_INO_PATH` is not sent to an f2fs mount with a `Serve` (the VFS uses `Serve::ino_path` for every fscore mount);
+  the VFS uses `Serve::ino_path` for every fscore mount (the old message `VFS_INO_PATH` is gone);
   `VFS_SETDIRECT` is `Serve`'s latch plus the slot's; fallocate is `fallocate_fh`. `F2fsFs::legacy()` is gone (f2fs removed it
   with the old path); an unrouted tag gets EINVAL from `Serve::legacy`.
   There is no FICLONE/copy_file_range on f2fs (never was; ENOTTY/handled by the kernel as read+write).

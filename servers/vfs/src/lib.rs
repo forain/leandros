@@ -16031,8 +16031,6 @@ fn handle_fanotify_mark(pid: u32, fd: usize, path_ptr: usize, flags: u32, mask: 
 /// How a filesystem encodes and decodes file handles (Linux exportfs).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FhFs {
-    /// f2fs: ino + i_generation; decoded by inode number (survives rename/remount).
-    F2fs,
     /// tmpfs: ino; decoded by the pool slot owning the inode.
     Tmpfs,
     /// sysfs / cgroup2 (Linux kernfs): cgroup2 and the synthesized block sysfs
@@ -16043,7 +16041,7 @@ pub enum FhFs {
     /// FUSE_EXPORT_SUPPORT): name_to_handle_at is EOPNOTSUPP; AT_HANDLE_FID
     /// still yields an identity-only handle that open_by_handle_at refuses.
     NoExport,
-    /// A mount served by `fscore::serve` (xfs): handle = (ino, di_gen), decoded by the volume
+    /// A mount served by `fscore::serve` (f2fs, xfs, ...): handle = (ino, generation), decoded by the volume
     /// itself (`Serve::ino_path`), independent of renames and remounts.
     Fscore,
     /// Anything else: table-backed like Kernfs.
@@ -16065,7 +16063,6 @@ pub fn fh_fs(path: &[u8]) -> FhFs {
         if fscore::serve::get(port).is_some() { return FhFs::Fscore; }
         let m = MOUNTS.lock();
         if let Some(e) = m.iter().find(|e| e.in_use && e.port == port) {
-            if e.fstype == "f2fs" { return FhFs::F2fs; }
             if e.fstype.starts_with("fuse") { return FhFs::NoExport; }
         }
     }
@@ -16102,34 +16099,6 @@ pub fn fh_ident_flags(path: &[u8], fid: bool) -> Option<(u64, u64)> {
 
 pub fn fh_ident(path: &[u8]) -> Option<(u64, u64)> { fh_ident_flags(path, false) }
 
-/// f2fs-only VFS tag: inode number -> mount-relative path + i_generation.
-const VFS_INO_PATH_F2FS: u64 = VFS_INO_PATH;
-
-/// Ask the f2fs mount holding `host` for inode `ino`: (mount prefix, relative
-/// path, i_generation), `Err(true)` = the inode is gone (ESTALE), `Err(false)`
-/// = no answer (other filesystem, or no live name is reachable).
-fn f2fs_ino_path(host: &[u8], ino: u64) -> Result<(&'static str, Vec<u8>, u32), bool> {
-    let port = find_mount_port(host).ok_or(false)?;
-    let prefix = {
-        let m = MOUNTS.lock();
-        match m.iter().find(|e| e.in_use && e.port == port && e.fstype == "f2fs") { Some(e) => e.prefix, None => return Err(false) }
-    };
-    let mut buf = alloc::vec![0u8; 4096];
-    let mut msg = Message::empty();
-    msg.tag = VFS_INO_PATH_F2FS;
-    msg.data[0..8].copy_from_slice(&ino.to_le_bytes());
-    msg.data[8..16].copy_from_slice(&(buf.as_mut_ptr() as u64).to_le_bytes());
-    msg.data[16..24].copy_from_slice(&(buf.len() as u64).to_le_bytes());
-    let r = call_port(port, msg);
-    let v = i64::from_le_bytes(r.data[0..8].try_into().unwrap_or([0xff; 8]));
-    if v == -116 { return Err(true); }
-    if v < 0 { return Err(false); }
-    let n = (v as u64 & 0xffff_ffff) as usize;
-    let g = ((v as u64) >> 32) as u32;
-    buf.truncate(n.min(4096));
-    Ok((prefix, buf, g))
-}
-
 /// i_generation to put in a handle for `host` (0 where the filesystem has none).
 pub fn fh_gen(host: &[u8], id: (u64, u64)) -> u32 {
     if cgroupfs::is_path(host) { return cgroupfs::ino_gen(id.1).unwrap_or(0); }
@@ -16139,13 +16108,12 @@ pub fn fh_gen(host: &[u8], id: (u64, u64)) -> u32 {
             None => 0,
         };
     }
-    if fh_fs(host) != FhFs::F2fs { return 0; }
-    f2fs_ino_path(host, id.1).map(|r| r.2).unwrap_or(0)
+    0
 }
 
 /// Path of the file a handle (`ino`, `gen`) names on the filesystem `mp` lies
-/// on: asked of the owning filesystem by inode number (f2fs: rebuilt from
-/// i_pino/i_name; tmpfs: the pool slot owning the inode), so renames follow
+/// on: asked of the owning filesystem by inode number (f2fs, xfs: `Serve::ino_path`;
+/// tmpfs: the pool slot owning the inode), so renames follow
 /// and handles survive remounts and reboots. Anything else (and an f2fs hard
 /// link whose recorded name is gone) falls back to the issued-handle table.
 /// `None` = ESTALE.
@@ -16164,20 +16132,6 @@ pub fn fh_lookup(mp: &[u8], dev: Option<u64>, ino: u64, gen: u32) -> Option<allo
             if let Some(p) = found {
                 if fh_ident(&p).map_or(false, |i| i.1 == ino && dev.map_or(true, |d| d == i.0)) { return Some(p); }
             }
-        }
-        FhFs::F2fs => {
-            return match f2fs_ino_path(mp, ino) {
-                Ok((prefix, rel, g)) => {
-                    if gen != 0 && g != gen { return None; }
-                    let mut p = prefix.as_bytes().to_vec();
-                    while p.len() > 1 && p.last() == Some(&b'/') { p.pop(); }
-                    if p == b"/" { p.clear(); }
-                    p.extend_from_slice(&rel);
-                    if p.is_empty() { p.push(b'/'); }
-                    Some(p)
-                }
-                Err(_) => None,
-            };
         }
         FhFs::Fscore => {
             let port = find_mount_port(mp)?;

@@ -1735,15 +1735,6 @@ struct MountState {
     /// Open-file slots; `file_id` indexes it. Grows (never shrinks) in
     /// `OF_CHUNK` steps, each backed by a `SLOT_FAST` chunk.
     open_files:   alloc::vec::Vec<OpenFile>,
-    /// The absolute path each open-file slot was opened by, parallel to
-    /// `open_files` (heap: up to HOST_PATH_MAX bytes). The kernel resolves
-    /// every path syscall against the caller's cwd before the VFS ever sees
-    /// it, so what arrives is already absolute and normalised — exactly what
-    /// `/proc/self/fd/N` reports. Nothing else can reconstruct it: the slot
-    /// holds only an inode number, and F2FS has no inode→dentry reverse map.
-    /// Only meaningful while the slot is `in_use` (a slot an undone open
-    /// left behind is overwritten by the next open).
-    open_paths:   alloc::vec::Vec<Option<Box<[u8]>>>,
     cache:        BlockCache,
     /// Credentials of the process whose request is being served. Set by
     /// `dispatch_msg` on entry (the server is single-threaded and IPC is
@@ -3058,7 +3049,6 @@ fn mag_refill(ms: &mut MountState) {
         let Some(sf) = slot_fast(ms.port, s) else { continue };
         if !slotmag::park(&sf.state, &sf.ino) { mag_bad(); continue; }
         ms.open_files[s] = OpenFile { inode: 0, writable: false, in_use: true, parked: true };
-        if s < ms.open_paths.len() { ms.open_paths[s] = None; }
         if !MAG[m].lock().park(ms.port, s as u16) {
             mag_bad();
             ms.open_files[s].in_use = false;
@@ -5580,10 +5570,10 @@ static FS_WIN: Mutex<FsWin> = Mutex::new(FsWin {
 });
 
 /// One finished fsync for the attribution table.
-struct FsSample<'a> {
+struct FsSample {
+    port: u32,
     pid: u32,
     ino: u32,
-    path: &'a [u8],
     full: bool,
     clean: bool,
     lazy: bool,
@@ -5592,6 +5582,11 @@ struct FsSample<'a> {
     lat: u64,
     wait: u64,
     delay: u64,
+}
+
+/// The end of the path open inode `ino` was opened by (fscore keeps the paths of open files). No f2fs lock held.
+fn open_path_tail(port: u32, ino: u32, out: &mut [u8]) -> usize {
+    fscore::serve::get(port).map_or(0, |sv| sv.open_path_tail(ino as u64, out))
 }
 
 fn fsync_record(x: &FsSample) {
@@ -5605,6 +5600,13 @@ fn fsync_record(x: &FsSample) {
         clen = base.len().min(15);
         comm[..clen].copy_from_slice(&base[..clen]);
     }
+    let known = |w: &FsWin| w.recs[..w.n].iter().position(|r| r.tgid == tgid && r.ino == x.ino);
+    // The path, once per caller and file (not under this lock).
+    let mut path = [0u8; FS_PATH];
+    let mut plen = 0;
+    if x.ino != 0 && { let w = FS_WIN.lock(); w.n < FS_RECS && known(&w).is_none() } {
+        plen = open_path_tail(x.port, x.ino, &mut path);
+    }
     let mut w = FS_WIN.lock();
     w.total += 1;
     if x.full { w.full += 1; }
@@ -5614,7 +5616,7 @@ fn fsync_record(x: &FsSample) {
     if x.rf { w.rf += 1; }
     w.lat_max = w.lat_max.max(x.lat);
     let n = w.n;
-    let k = match w.recs[..n].iter().position(|r| r.tgid == tgid && r.ino == x.ino) {
+    let k = match known(&w) {
         Some(k) => k,
         None if n < FS_RECS => {
             let mut r = FsRec::empty();
@@ -5622,9 +5624,8 @@ fn fsync_record(x: &FsSample) {
             r.ino = x.ino;
             r.comm = comm;
             r.clen = clen as u8;
-            let pl = x.path.len().min(FS_PATH);
-            r.path[..pl].copy_from_slice(&x.path[x.path.len() - pl..]);
-            r.plen = pl as u8;
+            r.path = path;
+            r.plen = plen as u8;
             w.recs[n] = r;
             w.n = n + 1;
             n
@@ -5729,8 +5730,6 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
     FSYNC_LAST_PID.store(caller_pid, atomic::Ordering::Relaxed);
     let per_file = kind == FSYNC_KIND_FILE || kind == FSYNC_KIND_DATA;
     let mut ino = 0u32;
-    let mut path = [0u8; FS_PATH];
-    let mut plen = 0usize;
     let mut dead = false;
     // The checkpoint this call must see completed. No device I/O here.
     let need = {
@@ -5743,12 +5742,6 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
             let fid = file_id as usize;
             if let Some((fi, _)) = of_ino(ms, fid).filter(|_| per_file) {
                 ino = fi;
-                if let Some(Some(fp)) = ms.open_paths.get(fid) {
-                    let pl = fp.len();
-                    let st = pl.saturating_sub(FS_PATH);
-                    plen = pl - st;
-                    path[..plen].copy_from_slice(&fp[st..pl]);
-                }
                 if FSYNCBATCH_ON.load(atomic::Ordering::Relaxed) {
                     need = ms.ino_mod[ino_mod_idx(ino)].max(ms.mod_global).min(next);
                 }
@@ -5758,7 +5751,7 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
     };
     if dead { return err_reply(-5); }
     let s = cp_seq(port);
-    let mut x = FsSample { pid: caller_pid, ino, path: &path[..plen], full: !per_file, clean: false,
+    let mut x = FsSample { port, pid: caller_pid, ino, full: !per_file, clean: false,
                            lazy: false, ran: false, rf: false, lat: 0, wait: 0, delay: 0 };
     if s.map_or(true, |s| s.done.load(atomic::Ordering::SeqCst) >= need) {
         // Nothing this file (or anything unattributed) changed since the
@@ -5787,9 +5780,12 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
     // The shrink state directory (state, sb.orig, sbk.orig, hashes, and the
     // directory entries that name them) is exempt too: --recover decides from it
     // after a power cut, so every fsync of it is a real commit.
-    let undo_file = path[..plen].ends_with(b".e2undo")
-        || path[..plen].windows(15).any(|w| w == b"dualboot-backup");
-    if per_file && lazy_ns != 0 && !undo_file {
+    let undo_file = || {
+        let mut path = [0u8; 256];
+        let n = open_path_tail(port, ino, &mut path);
+        path[..n].ends_with(b".e2undo") || path[..n].windows(15).any(|w| w == b"dualboot-backup")
+    };
+    if per_file && lazy_ns != 0 && !undo_file() {
         // `f2fs.fsync=lazy`: commit within the promised time, return now.
         // (The write-back task checks the promise every second.)
         lazy_owe(port, lazy_ns.saturating_sub(1_000_000_000));
@@ -6113,7 +6109,7 @@ fn create_inode(ms: &mut MountState, mode: u16, uid: u32, gid: u32,
     w32(&mut buf, 84, parent_ino); // i_pino
     // i_generation (@68): a per-mount counter, so a reused inode number never repeats a generation a stale
     // reference (lookup before the free) still holds: values are distinct for 2^24-1 creations. Nonzero. 24 bits: the
-    // FIFO open reply and the VFS_INO_PATH reply carry it whole above bit 32 (a longer one would be truncated and could
+    // FIFO open reply carries it whole above bit 32 (a longer one would be truncated and could
     // alias a reused inode's FIFO ring). Persisted in the inode block; the counter is re-seeded from the checkpoint
     // version at mount, which only grows over a crash or remount, and no reference survives a mount.
     ms.igen = ms.igen.wrapping_add(1) & 0x00FF_FFFF;
@@ -8853,7 +8849,6 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).space_short).write(false);
         core::ptr::addr_of_mut!((*p).dur).write(durable::Durable::new(cp.ver, cp.active_pack));
         core::ptr::addr_of_mut!((*p).open_files).write(alloc::vec::Vec::new());
-        core::ptr::addr_of_mut!((*p).open_paths).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*p).cache).write(BlockCache::new(cache_cap()));
         (*p).cache.spare = Some(spare);
         (*p).cache.dev_blocks = sb.block_count;
