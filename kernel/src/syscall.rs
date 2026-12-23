@@ -11594,12 +11594,40 @@ fn ovl_normalize(p: &[u8]) -> Vec<u8> {
     o
 }
 
+/// The mount a layer directory `kp` lies on.
+struct OvlLayerMnt {
+    /// Its id, to compare two layers by.
+    id: u32,
+    rdonly: bool,
+}
+
+/// Linux `clone_private_mount` of a layer directory: EINVAL when the mount it lies on is unbindable, is not one of the
+/// caller's namespace, or has locked children below the directory. Its nosuid, nodev and noexec are, as on Linux, not
+/// those of the overlay: that has the flags of its own mount, and `nodev` always when a user namespace mounted it.
+fn ovl_layer_mnt(kp: &KPath) -> Result<OvlLayerMnt, isize> {
+    let fs_ro = vfs::path_on_rdonly_mount(kp.bytes());
+    let mns = sched::current_mntns();
+    let (id, flags) = if mns == 0 {
+        vfs::alias::mount_at(kp.ns_bytes()).unwrap_or((0, 0))
+    } else {
+        let mut m = vfs::mnt::private_clone(mns, kp.ns_bytes()).map_err(|e| e as isize)?;
+        if m.2 != kp.bytes() {
+            // Reached through a link of /proc: the mount is the one the directory has a name on in this namespace.
+            let p = vfs::mnt::reverse(mns, kp.bytes(), 0).ok_or(-22isize)?;
+            m = vfs::mnt::private_clone(mns, &p).map_err(|e| e as isize)?;
+            if m.2 != kp.bytes() { return Err(-22); }
+        }
+        (m.0, m.1)
+    };
+    Ok(OvlLayerMnt { id, rdonly: fs_ro || flags & vfs::mnt::MNT_RDONLY != 0 })
+}
+
 /// One overlay layer directory (`path`, relative to the caller's cwd or absolute, symlinks followed) as a stacking
 /// `Layer`. A mount served by fscore is used directly; any other mount (the legacy f2fs, the built-in tmpfs roots)
 /// goes through the generic `VfsFs` adapter over the VFS path operations, and so does every layer unless `direct`:
 /// the trait calls of a layer check no permissions, so only a mounter that passes every check anyway may use them.
 /// Err = errno.
-fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs::VfsFs>, run: &fscore::stack::RunAsFn, direct: bool) -> Result<(fscore::stack::Layer, Vec<u8>), isize> {
+fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs::VfsFs>, run: &fscore::stack::RunAsFn, direct: bool) -> Result<(fscore::stack::Layer, Vec<u8>, OvlLayerMnt), isize> {
     let in_ns = sched::current_mntns() != 0;
     let mut abs: Vec<u8> = Vec::new();
     if !path.starts_with('/') {
@@ -11612,6 +11640,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
         // In a mount namespace links are followed in its own path space first (what the link says there is not a backing
         // path); the walk below then meets none.
         let kp = ns_follow_links(KPath::from_ns(ovl_normalize(&abs))?)?;
+        let mut mnt = ovl_layer_mnt(&kp)?;
         let bp = kp.bytes().to_vec();
         let (port, plen) = vfs::route_port_of(&bp).unwrap_or((0, 0));
         let Some(sv) = fscore::serve::get(port).filter(|_| direct) else {
@@ -11634,7 +11663,9 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                         d
                     };
                     n = ovl_normalize(&n);
-                    cur = KPath::from_ns(n)?.bytes().to_vec();
+                    let kp = KPath::from_ns(n)?;
+                    mnt = ovl_layer_mnt(&kp)?;
+                    cur = kp.bytes().to_vec();
                     continue;
                 }
                 if !a.is_dir() { return Err(-20); }
@@ -11653,7 +11684,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                     }
                 });
                 let layer = fscore::stack::Layer { fs: ad.clone() as alloc::sync::Arc<dyn fscore::Fs>, root: ino, read: None, port, notify: None, real: Some(real), run_as: None };
-                return Ok((layer, cur));
+                return Ok((layer, cur, mnt));
             }
         };
         // Walk the components below the mount, following symlinks inside it (an absolute target restarts the resolution).
@@ -11698,7 +11729,7 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
             Some(alloc::sync::Arc::new(move |i, _fh| sv4.sb_id().map(|s| fscore::stack::RealTarget::Ino { port, sb: fscore::SbId(s), ino: i.0 })))
         };
         let run_as = Some(fscore::stack::RunAs { run: run.clone(), always: fscore::fast::remote(port) });
-        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real, run_as }, bp));
+        return Ok((fscore::stack::Layer { fs: sv.fs.clone(), root: ino, read: Some(read), port, notify: Some(notify), real, run_as }, bp, mnt));
     }
 }
 
@@ -11782,9 +11813,11 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
     let mut work: Option<fscore::stack::Layer> = None;
     if let Some(u) = &o.upper {
         let w = o.work.as_deref().unwrap_or("");
-        let (ul, ub) = match ovl_layer(u, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
-        let (wl, wb) = match ovl_layer(w, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
+        let (ul, ub, um) = match ovl_layer(u, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
+        let (wl, wb, wm) = match ovl_layer(w, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
         let under = |a: &[u8], b: &[u8]| a == b || (a.starts_with(b) && (b == b"/" || a.get(b.len()) == Some(&b'/')));
+        // Linux `ovl_mount_dir_check`, `ovl_get_workdir`: EINVAL for a read-only mount and for two different ones.
+        if um.rdonly || wm.rdonly || um.id != wm.id { return fail(-22); }
         if ul.port != wl.port || under(&ub, &wb) || under(&wb, &ub) { return fail(-22); }
         hold(&ub);
         ad.set_statfs_path(&ub);
@@ -11792,7 +11825,7 @@ fn ovl_mount_at(data_m: MStr, flags: usize, target: &str, hidden: bool) -> Resul
         work = Some(wl);
     }
     for l in &o.lower {
-        let (ll, lb) = match ovl_layer(l, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
+        let (ll, lb, _) = match ovl_layer(l, &cx, &ad, &run, direct) { Ok(x) => x, Err(e) => { return fail(e) } };
         hold(&lb);
         // No overlay on overlay (design sec. 3.2 step 2).
         if fscore::serve::get(ll.port).map_or(false, |s| s.info.name == "overlay") { return fail(-22); }

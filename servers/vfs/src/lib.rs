@@ -3987,6 +3987,15 @@ pub fn path_on_nosuid_mount(path: &[u8]) -> bool {
     best.map_or(false, |(_, n)| n)
 }
 
+/// Is the file system backing path `path` lives on mounted read-only? (The flags of the mount of a namespace the path was
+/// reached through are the caller's to ask for.)
+pub fn path_on_rdonly_mount(path: &[u8]) -> bool {
+    if tmpfs_path(path).is_some() { return false; }
+    let m = MOUNTS.lock();
+    m.iter().filter(|e| e.in_use && (e.prefix == "/" || path.strip_prefix(e.prefix.as_bytes()).map_or(false, |r| r.is_empty() || r[0] == b'/')))
+        .max_by_key(|e| e.prefix.len()).map_or(false, |e| e.rdonly)
+}
+
 // Mount flags of the built-in tmpfs roots (TMPFS_ROOTS order), as the
 // mount(2) MS_* bits. The roots exist from boot, so `mount -t tmpfs -o ...`
 // onto one, or a remount of it, only sets these (the contents stay).

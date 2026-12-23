@@ -155,7 +155,10 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
 
 * A mount in a non-initial mount namespace gets a hidden superblock root (`mnt::sb_create`) and is attached to the namespace's
   mount table; the last reference destroys it. Layers are resolved in the caller's namespace and hold a reference on the mounts
-  they stand on. The option string may be 4095 bytes long, as on Linux.
+  they stand on. As on Linux (`clone_private_mount`, `ovl_mount_dir_check`, `ovl_get_workdir`) these are EINVAL, in the initial
+  namespace too where they apply: `upperdir` or `workdir` on a read-only mount or file system, the two on different mounts, a layer
+  on an unbindable mount, and a layer directory with locked mounts below it (`mnt::private_clone`). `nosuid`, `nodev` and `noexec`
+  of a layer's mount do not pass to the overlay, which has the flags of its own mount. The option string may be 4095 bytes long, as on Linux.
 * Every layer operation runs as the mounter's credential **registered at mount time**, never as the mounter's pid (which may be
   gone or reused). When the mounter is not root of the initial user namespace every layer goes through `VfsFs`, whose path
   operations check that credential: a mount in a user namespace gives no access the mounter did not have. Such a mount is

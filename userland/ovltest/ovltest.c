@@ -1437,6 +1437,47 @@ static int ns_child(uid_t uid)
     if (mount("overlay", MPT, "overlay", 0, o) || !content_is("M/f", "lower-file+")) return 19;
     return 0;
 }
+/* The mounts the layers lie on, in a namespace of its own; with `uid` as that user in a user namespace, whose copies of the
+ * mounts made here first are locked. */
+static int layer_mount(const char *lo, const char *up, const char *wk, int ux)
+{
+    char o[1200];
+    snprintf(o, sizeof o, "lowerdir=%s/%s,upperdir=%s/%s,workdir=%s/%s%s", B, lo, B, up, B, wk, ux ? ",userxattr" : "");
+    errno = 0;
+    return mount("overlay", MPT, "overlay", 0, o);
+}
+static int layer_child(uid_t uid)
+{
+    char p[256], q[256]; int ux = uid != 0;
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    P(p, sizeof p, "L1/d"); if (mount("tmpfs", p, "tmpfs", 0, "mode=755")) return 2;
+    mkf("L1/d/cover", "c");
+    P(p, sizeof p, "R"); if (mount(p, p, NULL, MS_BIND, NULL) || mount(NULL, p, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL)) return 3;
+    P(q, sizeof q, "W"); P(p, sizeof p, "W2"); if (mount(q, p, NULL, MS_BIND, NULL)) return 4;
+    if (uid) {
+        if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid) || prctl(PR_SET_DUMPABLE, 1)) return 5;
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 6;
+        snprintf(p, sizeof p, "0 %u 1\n", uid);
+        if (wr_str("/proc/self/uid_map", p) || wr_str("/proc/self/setgroups", "deny") || wr_str("/proc/self/gid_map", p)) return 7;
+    }
+    /* a mount below the lower directory: no layer when it is locked */
+    int r = layer_mount("L1", "U", "W", ux), e = errno;
+    if (uid ? r != -1 || e != EINVAL : r != 0) { printf("# locked child: %d errno=%d\n", r, e); return 8; }
+    if (!r && umount(MPT)) return 9;
+    /* that mount itself, and a directory beside it */
+    if (layer_mount("L1/d", "U", "W", ux) || !content_is("M/cover", "c") || umount(MPT)) return 10;
+    if (layer_mount("L1/e", "U", "W", ux) || umount(MPT)) return 11;
+    /* read-only: a lower layer, but no upper layer and no workdir */
+    if (layer_mount("R/l", "U", "W", ux) || !content_is("M/x", "rx") || umount(MPT)) return 12;
+    if (layer_mount("L1/e", "R/u", "R/w", ux) != -1 || errno != EINVAL) return 13;
+    P(p, sizeof p, "R/w/work"); if (access(p, F_OK) == 0) return 14;
+    /* upper layer and workdir on two mounts of one file system */
+    if (layer_mount("L1/e", "U", "W2", ux) != -1 || errno != EINVAL) return 15;
+    P(p, sizeof p, "R"); r = mount(NULL, p, NULL, MS_REMOUNT | MS_BIND, NULL); e = errno;
+    if (uid) return r == -1 && e == EPERM ? 0 : 16;
+    if (r || layer_mount("L1/e", "R/u", "R/w", ux) || umount(MPT)) return 17;
+    return 0;
+}
 /* A user's own overlay gives no access the user does not have: a layer below a directory they cannot search, somebody
  * else's directory as upper or work, a root-only device node of the lower layer copied up by a rename. */
 static int esc_child(uid_t uid)
@@ -1520,6 +1561,16 @@ static void group_Z(const char *tag)
     P(p, sizeof p, "L1/dev"); mknod(p, S_IFCHR | 0600, makedev(1, 3));
     P(p, sizeof p, "U"); lchown(p, 1000, 1000); P(p, sizeof p, "W"); lchown(p, 1000, 1000);
     { int r; pid_t pid = fork(); if (pid == 0) _exit(esc_child(1000)); r = k_status(pid); if (r) printf("# ns_escape: step %d\n", r); T("ns_user_no_escape", r == 0); }
+    for (int i = 0; i < 2; i++) {
+        uid_t uid = i ? 1000 : 0;
+        build_rw_tree();
+        mkd("L1/e"); mkd("W2"); mkd("R"); mkd("R/l"); mkd("R/u"); mkd("R/w"); mkf("R/l/x", "rx");
+        const char *own[] = { "U", "W", "R/u", "R/w" };
+        for (int k = 0; k < 4; k++) { P(p, sizeof p, own[k]); lchown(p, uid, uid); }
+        int r; pid_t pid = fork(); if (pid == 0) _exit(layer_child(uid)); r = k_status(pid);
+        if (r) printf("# layer mounts, uid %u: step %d\n", uid, r);
+        T(i ? "ns_user_layer_mounts" : "ns_root_layer_mounts", r == 0);
+    }
 #undef T
 }
 
