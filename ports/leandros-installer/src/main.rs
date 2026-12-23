@@ -1705,6 +1705,14 @@ fn self_test_setup() -> i32 {
     let l = argv();
     check!(l.iter().any(|x| x.contains("--user|bob|--password-hash-file|") && x.contains("--lock-root") && !x.contains("newpass1")), "new password for the kept account: {l:?}");
     setup::remove_hash_file();
+    // The password hash is written only into a directory that is private to this user.
+    let rt = tmp.join("leandros-installer");
+    let mode = |m: u32| { let _ = std::fs::set_permissions(&rt, std::os::unix::fs::PermissionsExt::from_mode(m)); };
+    mode(0o755);
+    check!(setup::write_hash_file("x").is_err() && !hash_path.exists(), "no hash in a directory open to others");
+    mode(0o700);
+    check!(setup::write_hash_file("x").is_ok(), "hash written to the private directory");
+    setup::remove_hash_file();
 
     println!("self-test-setup: {pass}/{total} passed");
     let _ = std::fs::remove_dir_all(&tmp);

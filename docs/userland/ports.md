@@ -425,6 +425,9 @@ alpine-run tmux                 # any other command of the Alpine root, as the c
     curl, ca-certificates, ripgrep (its search tool) and git.
   - It downloads the musl package from `registry.npmjs.org` and checks it against the
     sha512 that npm publishes for the version (the latest unless `CLAUDE_CODE_VERSION` pins one).
+  - Downloads go to a new private directory (`mktemp -d`, 0700) under
+    `/opt/alpine/var/lib/claude-code`, removed at the end. The sha512 of the installed
+    executable is recorded there too: a later run keeps the executable only if it still matches.
   - It unpacks the executable to `/opt/alpine/opt/claude-code/<version>/claude`. A
     *relative* link `usr/local/bin/claude` points at it, so the link resolves the same way
     inside and outside the root.

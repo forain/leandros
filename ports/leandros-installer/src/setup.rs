@@ -2,7 +2,7 @@
 //! (design: instsetup-design.md section 2.2), the in-process password hash and the live-session
 //! keyboard apply. Pure logic where possible so `--self-test-setup` can drive it.
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 #[allow(dead_code)]
@@ -76,16 +76,26 @@ pub fn hash_password(pw: &str) -> Result<String, String> {
     String::from_utf8(out[..n].to_vec()).map_err(|e| e.to_string())
 }
 
+/// Make the runtime directory (0700), or accept one that is already there only when it is a
+/// real directory of ours that nobody else may enter.
+fn private_dir(dir: &std::path::Path) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{}: {e}", dir.display());
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(err(e)),
+    }
+    let md = std::fs::symlink_metadata(dir).map_err(err)?;
+    if !md.is_dir() || md.uid() != unsafe { libc::geteuid() } || md.mode() & 0o077 != 0 {
+        return Err(format!("{}: not a private directory of this user", dir.display()));
+    }
+    Ok(())
+}
+
 /// Write the hash to the 0600 file the backend reads (replacing any older one).
 pub fn write_hash_file(hash: &str) -> Result<PathBuf, String> {
     let dir = runtime_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    // It may have been there: a real directory of ours that nobody else can enter, or nothing is written.
-    let m = std::fs::symlink_metadata(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
-        return Err(format!("{}: not a private directory", dir.display()));
-    }
+    private_dir(&dir)?;
     let p = hash_file_path();
     let _ = std::fs::remove_file(&p);
     let mut f = std::fs::OpenOptions::new()

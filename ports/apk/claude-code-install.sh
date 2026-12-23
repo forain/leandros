@@ -15,6 +15,9 @@
 #      checks it against the sha512 npm publishes for that version (latest by default);
 #   3. unpacks the executable to ROOT/opt/claude-code/<version>/claude and links
 #      ROOT/usr/local/bin/claude to it.
+# Everything downloaded goes to a new private directory (mktemp -d, mode 0700) under
+# ROOT/var/lib/claude-code, which is removed at the end. An executable that is already
+# there is kept only when it has the checksum recorded when it was installed.
 # Any user then runs it with /bin/claude (userland/claude-run, set-user-ID root),
 # which mounts /proc, /dev, /tmp and /home into the root, enters it and drops
 # back to the caller's ids before starting the CLI.
@@ -23,6 +26,7 @@
 # root only), CLAUDE_CODE_VERSION to pin a release instead of the latest (its
 # sha512 comes from the registry, or CLAUDE_CODE_SHA512 (hex) when given).
 set -eu
+umask 022
 ROOT="${CLAUDE_CODE_ROOT:-/opt/alpine}"
 ARCH=$(uname -m)
 case "$ARCH" in
@@ -41,48 +45,79 @@ say "Alpine root $ROOT"
 /usr/sbin/alpine-sysroot "$ROOT" busybox bash curl ca-certificates ripgrep git
 VER="${CLAUDE_CODE_VERSION:-latest}"
 SUM="${CLAUDE_CODE_SHA512:-}"
-# Work files, as named inside the root: a directory only root can enter, not /tmp.
-WORK=/var/lib/claude-code-install
-mkdir -p "$ROOT$WORK"
-chmod 700 "$ROOT$WORK"
+fail() { echo "claude-code-install: $*" >&2; exit 1; }
+# the LeandrOS root has no sed/tr/head: busybox of the Alpine root does the parsing
+bb() { chroot "$ROOT" /bin/busybox "$@"; }
+
+# The work directory as seen from inside the root; its parents are root's alone.
+STATE=/var/lib/claude-code
+mkdir -p "$ROOT$STATE"
+chown 0:0 "$ROOT$STATE"
+chmod 0700 "$ROOT$STATE"
+WORK=$(bb mktemp -d "$STATE/work.XXXXXX")
+case "$WORK" in
+  "$STATE"/work.?*) ;;
+  *) fail "no work directory" ;;
+esac
+trap 'rm -rf "$ROOT$WORK"' EXIT
+trap 'exit 1' HUP INT TERM
+
 if [ "$VER" = latest ] || [ -z "$SUM" ]; then
-  META="$ROOT$WORK/meta.json"
+  META="$WORK/meta.json"
   say "registry lookup: $REG/$VER"
-  chroot "$ROOT" /usr/bin/curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$WORK/meta.json" "$REG/$VER"
+  chroot "$ROOT" /usr/bin/curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors -o "$META" "$REG/$VER"
   # the metadata is one JSON object; pick "version" and dist.integrity
-  # (the LeandrOS root has no sed/tr/head: busybox of the Alpine root does the parsing)
-  BB="chroot $ROOT /bin/busybox"
-  RVER=$($BB tr ',' '\n' < "$META" | $BB sed -n 's/^.*"version":"\([0-9][^"]*\)".*$/\1/p' | $BB head -n 1)
-  INTEG=$($BB tr ',' '\n' < "$META" | $BB sed -n 's/^.*"integrity":"sha512-\([^"]*\)".*$/\1/p' | $BB head -n 1)
-  [ -n "$RVER" ] && [ -n "$INTEG" ] || { echo "claude-code-install: no version/sha512 integrity in the registry answer" >&2; exit 1; }
-  [ "$VER" = latest ] || [ "$VER" = "$RVER" ] || { echo "claude-code-install: asked $VER, registry says $RVER" >&2; exit 1; }
-  rm -f "$META"
+  RVER=$(bb tr ',' '\n' < "$ROOT$META" | bb sed -n 's/^.*"version":"\([0-9][^"]*\)".*$/\1/p' | bb head -n 1)
+  INTEG=$(bb tr ',' '\n' < "$ROOT$META" | bb sed -n 's/^.*"integrity":"sha512-\([^"]*\)".*$/\1/p' | bb head -n 1)
+  [ -n "$RVER" ] && [ -n "$INTEG" ] || fail "no version/sha512 integrity in the registry answer"
+  [ "$VER" = latest ] || [ "$VER" = "$RVER" ] || fail "asked $VER, registry says $RVER"
   VER="$RVER"
   if [ -z "$SUM" ]; then
-    SUM=$(echo "$INTEG" | $BB base64 -d | $BB od -An -tx1 -v | $BB tr -d ' \n')
+    SUM=$(echo "$INTEG" | bb base64 -d | bb od -An -tx1 -v | bb tr -d ' \n')
   fi
 fi
-case "$SUM" in
-  *[!0-9a-f]*|"") echo "claude-code-install: bad sha512" >&2; exit 1 ;;
+# The version becomes part of a path.
+case "$VER" in
+  [0-9]*) ;;
+  *) fail "bad version" ;;
 esac
-[ ${#SUM} -eq 128 ] || { echo "claude-code-install: sha512 must be 128 hex digits" >&2; exit 1; }
+case "$VER" in
+  *[!0-9A-Za-z.+-]*) fail "bad version" ;;
+esac
+case "$SUM" in
+  *[!0-9a-f]*|"") fail "bad sha512" ;;
+esac
+[ ${#SUM} -eq 128 ] || fail "sha512 must be 128 hex digits"
 URL="$REG/-/claude-code-$PKG-$VER.tgz"
 
+# sha512 of a file inside the root, hex only
+sum_of() { bb sha512sum "$1" | bb head -c 128; }
 
 DEST="/opt/claude-code/$VER"
-if [ -x "$ROOT$DEST/claude" ]; then
+# The record of an installed executable: "<sha512 of the package> <sha512 of the executable>".
+REC="$STATE/$VER.sum"
+if [ -f "$ROOT$DEST/claude" ] && [ ! -L "$ROOT$DEST/claude" ] && [ -f "$ROOT$REC" ] &&
+   [ "$(bb head -n 1 "$REC")" = "$SUM $(sum_of "$DEST/claude")" ]; then
   say "$DEST/claude already installed"
 else
-  TGZ="$ROOT$WORK/claude-code-$PKG-$VER.tgz"
+  TGZ="$WORK/package.tgz"
   say "fetch $URL"
   # Alpine's curl, inside the root: the LeandrOS image has no curl of its own.
   # It only needs DNS (alpine-sysroot copied resolv.conf) and the CA bundle.
-  chroot "$ROOT" /usr/bin/curl -fL --retry 5 --retry-delay 2 --retry-all-errors -o "${TGZ#"$ROOT"}" "$URL"
-  echo "$SUM  ${TGZ#"$ROOT"}" > "$ROOT$WORK/sha512"
-  chroot "$ROOT" /bin/busybox sha512sum -c "$WORK/sha512"
+  chroot "$ROOT" /usr/bin/curl -fL --retry 5 --retry-delay 2 --retry-all-errors -o "$TGZ" "$URL"
+  [ "$(sum_of "$TGZ")" = "$SUM" ] || fail "the package does not match its sha512"
+  mkdir "$ROOT$WORK/unpack"
+  bb tar -xzf "$TGZ" -C "$WORK/unpack" --strip-components=1 package/claude
+  [ -f "$ROOT$WORK/unpack/claude" ] && [ ! -L "$ROOT$WORK/unpack/claude" ] || fail "no executable in the package"
+  chown 0:0 "$ROOT$WORK/unpack/claude"
+  chmod 0755 "$ROOT$WORK/unpack/claude"
+  XSUM=$(sum_of "$WORK/unpack/claude")
+  [ ${#XSUM} -eq 128 ] || fail "cannot read the unpacked executable"
   mkdir -p "$ROOT$DEST"
-  chroot "$ROOT" /bin/busybox tar -xzf "${TGZ#"$ROOT"}" -C "$DEST" --strip-components=1 package/claude
-  rm -f "$TGZ" "$ROOT$WORK/sha512"
+  rm -f "$ROOT$REC"
+  mv -f "$ROOT$WORK/unpack/claude" "$ROOT$DEST/claude"
+  echo "$SUM $XSUM" > "$ROOT$WORK/rec"
+  mv -f "$ROOT$WORK/rec" "$ROOT$REC"
 fi
 mkdir -p "$ROOT/usr/local/bin"
 # Relative, so it resolves the same from inside and outside the root.
