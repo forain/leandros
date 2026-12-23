@@ -156,6 +156,8 @@ Output: $FFSESSION_OUT (default /tmp/ffsession)/tests-<tag>/
 Exit status 0 iff every command returned 0 with a known status.
 LEANDROS_RUN_ID defaults to "runtests" (scopes driver.py's sockets/logs).
 """
+import ast
+import functools
 import json
 import platform
 import os
@@ -1596,8 +1598,15 @@ def host_run(c, timeout, arch=None, scale=1.0):
     env = dict(os.environ)
     if arch:
         env["LEANDROS_TEST_ARCH"] = arch
-    priv = private_images(env, arch) if self_boots(c) else None
     own = self_boots(c)
+    priv = private_images(env, arch) if own else None
+    # The test gets this file's name while the shared VM is up. driver.py start writes to it instead of starting a second VM.
+    env.pop(driver.SHARED_VM_NOTE, None)
+    note = None
+    if not own and driver._qemu_pid() is not None:
+        note = env[driver.SHARED_VM_NOTE] = f"/tmp/leandros-{driver.RUN_ID or 'x'}-secondvm-{os.getpid()}.txt"
+        if os.path.exists(note):
+            os.unlink(note)
     held = [env.get(v) for v in ("LEANDROS_DISK_IMAGE", "LEANDROS_ROOT_IMAGE", "LEANDROS_VARS_FD")]
     if own:
         reap_leaked_qemu(held, _LAST_HOST["name"] or "an earlier test")
@@ -1621,6 +1630,9 @@ def host_run(c, timeout, arch=None, scale=1.0):
             if own:
                 reap_leaked_qemu(held, c)
         r = subprocess.CompletedProcess(argv, pr.returncode, out, "")
+        if note and os.path.exists(note):
+            return {"rc": r.returncode or 1, "status": "ok", "secs": round(time.time() - t0, 1), "output": out +
+                    f"\nFAIL {script}: it starts its own VM, but runtests did not know and has its shared VM up. Put SELF_BOOTS = True into the script.\n"}
         st = "skip" if SKIP_ALLOWED and script in HOST_NEEDS_GL and r.returncode == 0 and re.search(r"^\S+: SKIP \(", out, re.M) else "ok"
         # A podman suite with no OCI image in the build (no LEANDROS_IMAGE_ARCHIVE) is a
         # visible skip on every arch, never a silent 4 s "ok" that proves nothing.
@@ -1632,6 +1644,8 @@ def host_run(c, timeout, arch=None, scale=1.0):
         out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
         return {"rc": None, "status": "timeout", "output": out, "secs": round(time.time() - t0, 1)}
     finally:
+        if note and os.path.exists(note):
+            os.unlink(note)
         if priv:
             shutil.rmtree(priv, ignore_errors=True)
 
@@ -1728,15 +1742,39 @@ def boot_and_login(arch, mode, gpu, scale, run):
 def self_boots(c):
     """True for a `host:` script that starts (and stops) its own VM under its own
     LEANDROS_RUN_ID. Such a script must not run while runtests' VM is up: both
-    would open the same disk image and QEMU's write lock fails the second boot."""
-    if not c.startswith("host:"):
-        return False
-    try:
-        with open(os.path.join(HERE, c.split()[0][len("host:"):])) as f:
-            t = f.read()
-            return '"start"' in t or "cmd_start(" in t or "ffsession.py" in t or "SELF_BOOTS" in t  # ffsession.py boots its own VM
-    except OSError:
-        return False
+    would open the same disk image and QEMU's write lock fails the second boot.
+    A script states it with a top-level `SELF_BOOTS = True` (or False). Without that, the script and every module of this
+    directory it imports are searched for a VM start. A wrong answer fails the test: see SHARED_VM_NOTE."""
+    return c.startswith("host:") and script_boots(c.split()[0][len("host:"):])
+
+
+def _starts_vm(text):
+    return '"start"' in text or "cmd_start(" in text or "ffsession.py" in text   # ffsession.py boots its own VM
+
+
+@functools.lru_cache(maxsize=None)
+def script_boots(script):
+    todo, seen = [script], {"driver.py", "runtests.py"}   # these start VMs for others: importing them says nothing
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        try:
+            with open(os.path.join(HERE, name), encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            tree = ast.parse(text)
+        except (OSError, SyntaxError, ValueError):
+            continue
+        for n in tree.body:   # the answer of the test itself counts, not that of a module it imports
+            if name == script and isinstance(n, ast.Assign) and [getattr(x, "id", "") for x in n.targets] == ["SELF_BOOTS"]:
+                return bool(ast.literal_eval(n.value))
+        if _starts_vm(text):
+            return True
+        for n in ast.walk(tree):
+            mods = [a.name for a in n.names] if isinstance(n, ast.Import) else [n.module or ""] if isinstance(n, ast.ImportFrom) else []
+            todo += [m + ".py" for m in mods]
+    return False
 
 
 DUR_DEFAULT = 20.0   # seconds assumed for a command with no recorded duration

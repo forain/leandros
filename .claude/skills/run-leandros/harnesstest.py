@@ -8,7 +8,7 @@
    box/regress.sh -> ssh quoting (printf %q round trip)
 Usage: harnesstest.py [arch]   (arch ignored)
 """
-import contextlib, io, os, shutil, signal, socket, subprocess, sys, tempfile, threading
+import contextlib, io, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 # A run id of its own, before driver is imported: this also runs beside a live VM of the caller (suite hostunit), and
@@ -156,6 +156,30 @@ for name, code, want in (("that_powered_off", "", "exit code 0"), ("that_crashed
     check(f"hard_kill_reports_a_qemu_{name}", f"ended by itself, {want}" in str(r) and "assertion failed" in str(r))
 check("hard_kill_reports_that_none_was_started", "no QEMU to kill" in str(driver.hard_kill()))
 shutil.rmtree(tmp)
+
+# Which host tests start their own VM: declared, or found through imports. A test that starts one while the shared VM is
+# up fails, and a second try to start shows why the first one failed.
+check("own_vm_found_through_an_import", runtests.self_boots("host:kvalowtest.py aarch64"))
+check("own_vm_declared", all(runtests.self_boots("host:" + s) for s in ("deadtimertest.py", "instsetuptest.py", "xfsnofailtest.py", "uartgaptest.py")))
+check("importing_the_driver_alone_is_no_own_vm", not runtests.self_boots("host:evclocktest.py") and not runtests.self_boots("/bin/sh"))
+_tests = {c.split()[0][len("host:"):] for v in runtests.SUITES.values() for c in v if c.startswith("host:")}
+check("no_marker_left_in_a_comment", not [s for s in _tests - {"harnesstest.py"} if re.search(r"^ *#.*SELF_BOOTS|SELF_BOOTS:", open(os.path.join(HERE, s), encoding="utf-8").read(), re.M)])
+_d = tempfile.mkdtemp()
+_note = os.path.join(_d, "note")
+_run = lambda env: subprocess.run([sys.executable, os.path.join(HERE, "driver.py"), "start", "x86_64"], capture_output=True, text=True, errors="replace",
+                                  env={**{k: v for k, v in os.environ.items() if k != driver.SHARED_VM_NOTE}, "LEANDROS_RUN_ID": f"harness-2nd-{os.getpid()}", **env})
+_r = _run({driver.SHARED_VM_NOTE: _note})
+check("a_start_beside_the_shared_vm_is_refused", _r.returncode == 1 and "SELF_BOOTS = True" in _r.stderr and os.path.exists(_note))
+_tag = f"/tmp/leandros-harness-2nd-{os.getpid()}"
+with open(_tag + "-start-error.log", "w") as f:
+    f.write("the first reason")
+with open(PIDF := _tag + "-qemu.pid", "w") as f:
+    f.write(str(os.getpid()))
+_r = _run({})
+check("a_second_start_tells_why_the_first_failed", _r.returncode == 1 and "already running" in _r.stdout and "the first reason" in _r.stdout)
+for f in (_tag + "-start-error.log", PIDF):
+    os.unlink(f)
+shutil.rmtree(_d)
 
 # None of this may touch the files of a VM the caller has running.
 if caller:
