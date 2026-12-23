@@ -16021,7 +16021,9 @@ fn handle_fanotify_mark(pid: u32, fd: usize, path_ptr: usize, flags: u32, mask: 
     let remove = op == inotify::FAN_MARK_REMOVE;
     // A MOUNT / FILESYSTEM mark is on the mount (superblock) the path is on, not on the path.
     let (mpath, mdev) = if mount { fan_mount_of(&path) } else { (path.clone(), 0) };
-    match inotify::fan_mark(inst, remove, &mpath, mask as u32, id, nlink, isdir, mount, fs, mdev, ignore, surv) {
+    // Asked now: the last event of a deleted inode still carries its handle.
+    let gen = if gfid != 0 && !mount && !remove { fh_gen(&path, id) } else { 0 };
+    match inotify::fan_mark(inst, remove, &mpath, mask as u32, id, gen, nlink, isdir, mount, fs, mdev, ignore, surv) {
         Ok(()) => ok_reply(),
         Err(e) => err_reply(e),
     }
@@ -16031,22 +16033,20 @@ fn handle_fanotify_mark(pid: u32, fd: usize, path_ptr: usize, flags: u32, mask: 
 /// How a filesystem encodes and decodes file handles (Linux exportfs).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FhFs {
-    /// f2fs: ino + i_generation; decoded by inode number (survives rename/remount).
+    /// f2fs not served by fscore: ino + i_generation; decoded by inode number (survives rename/remount).
     F2fs,
     /// tmpfs: ino; decoded by the pool slot owning the inode.
     Tmpfs,
-    /// sysfs / cgroup2 (Linux kernfs): cgroup2 and the synthesized block sysfs
-    /// nodes decode by registered id + generation; the remaining sysfs nodes
-    /// (static, staged: their inodes are path hashes) go through FH_TABLE.
+    /// cgroup2 (Linux kernfs): decodes by registered id + generation.
     Kernfs,
-    /// No export operations (Linux: procfs, devpts, mqueue, fuse without
-    /// FUSE_EXPORT_SUPPORT): name_to_handle_at is EOPNOTSUPP; AT_HANDLE_FID
+    /// No export operations (Linux: procfs, devpts, mqueue, overlayfs without
+    /// `nfs_export`): name_to_handle_at is EOPNOTSUPP; AT_HANDLE_FID
     /// still yields an identity-only handle that open_by_handle_at refuses.
     NoExport,
-    /// A mount served by `fscore::serve` (xfs): handle = (ino, di_gen), decoded by the volume
+    /// A mount served by `fscore::serve` (f2fs, xfs, tmpfs, sysfs, FAT, fuse): handle = (ino, generation), decoded by the volume
     /// itself (`Serve::ino_path`), independent of renames and remounts.
     Fscore,
-    /// Anything else: table-backed like Kernfs.
+    /// Anything else: decoded through the path in FH_TABLE.
     Other,
 }
 
@@ -16062,7 +16062,11 @@ pub fn fh_fs(path: &[u8]) -> FhFs {
     // cgroup2 nodes carry registered ids; the rest of /sys is the sysfs mount (fscore).
     if cgroupfs::is_path(p) { return FhFs::Kernfs; }
     if let Some(port) = find_mount_port(p) {
-        if fscore::serve::get(port).is_some() { return FhFs::Fscore; }
+        if let Some(sv) = fscore::serve::get(port) {
+            // Linux overlayfs exports only with `nfs_export=on`, which is not offered here: its inode numbers can
+            // change with a copy-up or a remount, so a handle would not be one.
+            return if sv.info.name == "overlay" { FhFs::NoExport } else { FhFs::Fscore };
+        }
         let m = MOUNTS.lock();
         if let Some(e) = m.iter().find(|e| e.in_use && e.port == port) {
             if e.fstype == "f2fs" { return FhFs::F2fs; }
@@ -16072,7 +16076,7 @@ pub fn fh_fs(path: &[u8]) -> FhFs {
     FhFs::Other
 }
 
-/// Handles issued so far for the table-backed classes (Kernfs, Other):
+/// Handles issued so far for the table-backed class (Other):
 /// (dev, ino) -> the path it was issued for. open_by_handle_at reopens through
 /// it and answers ESTALE when the path no longer names the same inode.
 static FH_TABLE: Mutex<alloc::vec::Vec<((u64, u64), alloc::vec::Vec<u8>)>> = Mutex::new(alloc::vec::Vec::new());
@@ -16207,8 +16211,8 @@ pub fn fh_known(id: (u64, u64)) -> bool { FH_TABLE.lock().iter().any(|e| e.0 == 
 /// file_handle`. The handle is the LeandrOS object identity that
 /// name_to_handle_at also returns (reopened through open_by_handle_at): handle_type
 /// FILEID_LEANDROS (0x4c), 12 bytes = st_ino (u64) + generation (u32, 0);
-/// fsid = the st_dev halves. Pushes nothing when `id` is unknown.
-fn fan_fid_record(out: &mut Vec<u8>, ty: u8, id: (u64, u64), name: Option<&[u8]>) {
+/// fsid = the st_dev halves. `path` names the object, or did: its filesystem gives the generation unless `gen` has it.
+fn fan_fid_record(out: &mut Vec<u8>, ty: u8, id: (u64, u64), gen: u32, path: &[u8], name: Option<&[u8]>) {
     let nlen = name.map_or(0, |n| n.len() + 1);
     let len = (4 + 8 + 8 + 12 + nlen + 3) & !3;
     out.push(ty);
@@ -16219,8 +16223,7 @@ fn fan_fid_record(out: &mut Vec<u8>, ty: u8, id: (u64, u64), name: Option<&[u8]>
     out.extend_from_slice(&12u32.to_le_bytes());
     out.extend_from_slice(&0x4ci32.to_le_bytes());
     out.extend_from_slice(&id.1.to_le_bytes());
-    let hp = FH_TABLE.lock().iter().find(|e| e.0 == id).map(|e| e.1.clone());
-    let g = { match hp { Some(p) => fh_gen(&p, id), None => cgroupfs::ino_gen(id.1).filter(|_| cgroupfs::mounted() && cgroupfs::handle_path(id.1, 0).is_ok()).unwrap_or(0) } };
+    let g = if gen != 0 { gen } else { fh_gen(path, id) };
     out.extend_from_slice(&g.to_le_bytes());
     if let Some(n) = name { out.extend_from_slice(n); out.push(0); }
     while (out.len()) % 4 != 0 { out.push(0); }
@@ -16229,7 +16232,8 @@ fn fan_fid_record(out: &mut Vec<u8>, ty: u8, id: (u64, u64), name: Option<&[u8]>
 /// Info records of a FID group event on `path`: DFID_NAME (2) / DFID (3) of the
 /// directory, then FID (1) of the object. `eino` is the watched inode of a
 /// self event (or the watched directory of a named one).
-fn fan_fid_records(out: &mut Vec<u8>, gfid: u32, path: &[u8], eino: (u64, u64), named: bool, isdir: bool) {
+/// `gen` is the generation of `eino`, 0 = not recorded.
+fn fan_fid_records(out: &mut Vec<u8>, gfid: u32, path: &[u8], eino: (u64, u64), gen: u32, named: bool, isdir: bool) {
     let (dir, base) = match path.iter().rposition(|&b| b == b'/') {
         Some(0) => (&path[..1], &path[1..]),
         Some(i) => (&path[..i], &path[i + 1..]),
@@ -16244,11 +16248,13 @@ fn fan_fid_records(out: &mut Vec<u8>, gfid: u32, path: &[u8], eino: (u64, u64), 
         let (did, nm): (Option<(u64, u64)>, &[u8]) = if named { (if eino == (0, 0) { None } else { Some(eino) }, base) }
             else if isdir { (Some(eino), b".") } else { (inotify_ident(dir).map(|i| i.id), base) };
         if let Some(d) = did {
-            fh_remember(d, if named || !isdir { dir } else { path });
-            if gfid & inotify::FAN_REPORT_NAME != 0 { fan_fid_record(out, 2, d, Some(nm)); } else { fan_fid_record(out, 3, d, None); }
+            let dp = if named || !isdir { dir } else { path };
+            let dgen = if d == eino { gen } else { 0 };
+            fh_remember(d, dp);
+            if gfid & inotify::FAN_REPORT_NAME != 0 { fan_fid_record(out, 2, d, dgen, dp, Some(nm)); } else { fan_fid_record(out, 3, d, dgen, dp, None); }
         }
     }
-    if gfid & inotify::FAN_REPORT_FID != 0 { if let Some(o) = obj { fan_fid_record(out, 1, o, None); } }
+    if gfid & inotify::FAN_REPORT_FID != 0 { if let Some(o) = obj { fan_fid_record(out, 1, o, if o == eino { gen } else { 0 }, path, None); } }
 }
 
 /// FAN_RENAME records: OLD_DFID_NAME (10), NEW_DFID_NAME (12) and, with
@@ -16262,10 +16268,10 @@ fn fan_rename_records(out: &mut Vec<u8>, gfid: u32, blob: &[u8]) {
             Some(i) => (&p[..i], &p[i + 1..]),
             None => (&p[..0], p),
         };
-        if let Some(d) = inotify_ident(dir).map(|i| i.id) { fh_remember(d, dir); fan_fid_record(out, ty, d, Some(base)); }
+        if let Some(d) = inotify_ident(dir).map(|i| i.id) { fh_remember(d, dir); fan_fid_record(out, ty, d, 0, dir, Some(base)); }
     }
     if gfid & inotify::FAN_REPORT_TARGET_FID != 0 {
-        if let Some(o) = inotify_ident(new).map(|i| i.id) { fh_remember(o, new); fan_fid_record(out, 1, o, None); }
+        if let Some(o) = inotify_ident(new).map(|i| i.id) { fh_remember(o, new); fan_fid_record(out, 1, o, 0, new, None); }
     }
 }
 
@@ -16291,7 +16297,7 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
         if gfid != 0 && ev.mask & inotify::FAN_RENAME != 0 {
             fan_rename_records(&mut info, gfid, &ev.path);
         } else if gfid != 0 {
-            fan_fid_records(&mut info, gfid, &ev.path, ev.ino, ev.named, ev.mask & inotify::IN_ISDIR != 0);
+            fan_fid_records(&mut info, gfid, &ev.path, ev.ino, ev.gen, ev.named, ev.mask & inotify::IN_ISDIR != 0);
         }
         let len = MD + info.len();
         if len > count - done {

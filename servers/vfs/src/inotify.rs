@@ -125,12 +125,13 @@ static COOKIE: AtomicU32 = AtomicU32::new(1);
 /// Counting bloom over the hash of each watch's directory path.
 static DIR_BLOOM: [AtomicU16; BLOOM] = [const { AtomicU16::new(0) }; BLOOM];
 
-struct Watch { wd: i32, mask: u32, ignore: u32, surv: bool, ino: Id, isdir: bool, multi: bool, mount: bool, fs: bool, dev: u64, path: Vec<u8>, hash: u64 }
+struct Watch { gen: u32, wd: i32, mask: u32, ignore: u32, surv: bool, ino: Id, isdir: bool, multi: bool, mount: bool, fs: bool, dev: u64, path: Vec<u8>, hash: u64 }
 /// What the indexes (and the MULTI/FANM counters) need to forget a watch.
 #[derive(Clone, Copy)]
 struct Wk { hash: u64, ino: Id, multi: bool, mount: bool }
 impl Watch { fn k(&self) -> Wk { Wk { hash: self.hash, ino: self.ino, multi: self.multi, mount: self.mount } } }
-struct Ev { ino: Id, named: bool, wd: i32, mask: u32, cookie: u32, name: Vec<u8> }
+/// `gen` (of `ino`) is what the mark recorded, 0 where it did not: the inode may be gone when the event is read.
+struct Ev { gen: u32, ino: Id, named: bool, wd: i32, mask: u32, cookie: u32, name: Vec<u8> }
 struct Pend { id: u32, fd: i32, verdict: u32, errno: i32 }
 struct Instance { fid: u32, fan: bool, perm: bool, owner: u32, pend: Vec<Pend>, evflags: u32, next_wd: i32, queue: VecDeque<Ev>, bytes: usize, seq: u64, watches: Vec<Watch>, charge: Vec<UKey> }
 struct State {
@@ -227,7 +228,7 @@ fn push(i: &mut Instance, ev: Ev) -> bool {
         if i.queue.back().map_or(false, |t| t.mask == IN_Q_OVERFLOW) { return false; }
         EV_OVERFLOW.fetch_add(1, Relaxed);
         i.bytes += unit;
-        i.queue.push_back(Ev { wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+        i.queue.push_back(Ev { gen: 0, wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
         i.seq += 1;
         return true;
     }
@@ -292,7 +293,7 @@ pub fn add(inst: u32, path: &[u8], mask: u32, id: Id, nlink: u64, isdir: bool) -
     while i.watches.iter().any(|w| w.wd == wd) { wd = if wd == i32::MAX { 1 } else { wd + 1 }; }
     i.next_wd = if wd == i32::MAX { 1 } else { wd + 1 };
     let h = fnv(path);
-    let w = Watch { wd, mask: ev_mask, ignore: 0, surv: false, ino: id, isdir, multi: nlink > 1 && !isdir, mount: false, fs: false, dev: 0, path: path.to_vec(), hash: h };
+    let w = Watch { gen: 0, wd, mask: ev_mask, ignore: 0, surv: false, ino: id, isdir, multi: nlink > 1 && !isdir, mount: false, fs: false, dev: 0, path: path.to_vec(), hash: h };
     let k = w.k();
     i.watches.push(w);
     st.nwatches += 1;
@@ -331,8 +332,9 @@ fn wdrop(st: &mut State, inst: u32, p: usize) {
 }
 
 /// fanotify_mark ADD/REMOVE on an inode (`mount == false`) or on the mount
-/// rooted at `path`. `mask` is the fanotify mask (events | ONDIR | ON_CHILD).
-pub fn fan_mark(inst: u32, remove: bool, path: &[u8], mask: u32, id: Id, nlink: u64, isdir: bool, mount: bool, fs: bool, dev: u64, ignore: bool, surv: bool) -> Result<(), i32> {
+/// rooted at `path`. `mask` is the fanotify mask (events | ONDIR | ON_CHILD);
+/// `gen` the generation of an inode mark's inode, for the handles in its events.
+pub fn fan_mark(inst: u32, remove: bool, path: &[u8], mask: u32, id: Id, gen: u32, nlink: u64, isdir: bool, mount: bool, fs: bool, dev: u64, ignore: bool, surv: bool) -> Result<(), i32> {
     let mut st = STATE.lock();
     let st = &mut *st;
     let i = match st.insts.get_mut(&inst) { Some(i) if i.fan => i, _ => return Err(-22) };
@@ -363,7 +365,7 @@ pub fn fan_mark(inst: u32, remove: bool, path: &[u8], mask: u32, id: Id, nlink: 
     let mut wd = i.next_wd;
     while i.watches.iter().any(|w| w.wd == wd) { wd = if wd == i32::MAX { 1 } else { wd + 1 }; }
     i.next_wd = if wd == i32::MAX { 1 } else { wd + 1 };
-    let w = Watch { wd, mask: if ignore { mask & (FAN_ONDIR | FAN_ON_CHILD) } else { mask }, ignore: if ignore { mask & (FAN_EVENTS | FAN_PERM) } else { 0 }, surv: ignore && surv, ino: if mount { (0, 0) } else { id }, isdir, multi: !mount && nlink > 1 && !isdir, mount, fs: mount && fs, dev, path: path.to_vec(), hash: fnv(path) };
+    let w = Watch { gen, wd, mask: if ignore { mask & (FAN_ONDIR | FAN_ON_CHILD) } else { mask }, ignore: if ignore { mask & (FAN_EVENTS | FAN_PERM) } else { 0 }, surv: ignore && surv, ino: if mount { (0, 0) } else { id }, isdir, multi: !mount && nlink > 1 && !isdir, mount, fs: mount && fs, dev, path: path.to_vec(), hash: fnv(path) };
     let k = w.k();
     i.watches.push(w);
     st.nwatches += 1;
@@ -384,7 +386,7 @@ pub fn fan_flush(inst: u32, mount: bool) {
 }
 
 /// A fanotify event taken off the queue by its reader.
-pub struct FanEv { pub mask: u32, pub path: Vec<u8>, pub epid: u32, pub ino: Id, pub named: bool, wd: i32 }
+pub struct FanEv { pub gen: u32, pub mask: u32, pub path: Vec<u8>, pub epid: u32, pub ino: Id, pub named: bool, wd: i32 }
 impl FanEv {
     /// Id of the pending decision of a permission event, else 0.
     pub fn permid(&self) -> u32 { if self.mask & FAN_PERM != 0 { (-self.wd) as u32 } else { 0 } }
@@ -396,7 +398,7 @@ pub fn fan_read(inst: u32) -> Result<FanEv, i32> {
     let i = st.insts.get_mut(&inst).ok_or(-22)?;
     let e = i.queue.pop_front().ok_or(-11)?;
     i.bytes = i.bytes.saturating_sub(24);
-    Ok(FanEv { mask: e.mask, path: e.name, epid: e.cookie, ino: e.ino, named: e.named, wd: e.wd })
+    Ok(FanEv { gen: e.gen, mask: e.mask, path: e.name, epid: e.cookie, ino: e.ino, named: e.named, wd: e.wd })
 }
 
 /// Put an event back at the head of the queue (it did not fit the reader's buffer).
@@ -404,7 +406,7 @@ pub fn fan_unread(inst: u32, e: FanEv) {
     let mut st = STATE.lock();
     let Some(i) = st.insts.get_mut(&inst) else { return };
     i.bytes += 24;
-    i.queue.push_front(Ev { wd: e.wd, mask: e.mask, cookie: e.epid, name: e.path, ino: e.ino, named: e.named });
+    i.queue.push_front(Ev { gen: e.gen, wd: e.wd, mask: e.mask, cookie: e.epid, name: e.path, ino: e.ino, named: e.named });
 }
 
 /// Does mount mark `w` cover an object whose mount is rooted at `root` on
@@ -429,7 +431,7 @@ fn fan_mount(path: &[u8], mask: u32, named: bool) {
                 if w.mount && w.ignore & mask != 0 && mnt_match(w, &root, dev) { break; }
                 if !w.mount || w.mask & mask & (FAN_EVENTS | FAN_FID_EVENTS) == 0 { continue; }
                 if mask & IN_ISDIR != 0 && w.mask & FAN_ONDIR == 0 { continue; }
-                if mnt_match(w, &root, dev) { evs.push(Ev { wd: w.wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS) | (mask & IN_ISDIR), cookie: pid as u32, name: path.to_vec(), ino: (0, 0), named }); break; }
+                if mnt_match(w, &root, dev) { evs.push(Ev { gen: 0, wd: w.wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS) | (mask & IN_ISDIR), cookie: pid as u32, name: path.to_vec(), ino: (0, 0), named }); break; }
             }
             for e in evs { hit |= push(i, e); }
             if hit { keys.push(key(inst)); }
@@ -464,7 +466,7 @@ pub fn rm(inst: u32, wd: i32) -> Result<(), i32> {
         let p = match i.watches.iter().position(|w| w.wd == wd) { Some(p) => p, None => return Err(-22) };
         let w = i.watches.remove(p);
         track(w.mask, 0);
-        push(i, Ev { wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+        push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
         let ch = i.charge.clone();
         index_del(st, inst, wd, w.k());
         st.nwatches -= 1;
@@ -573,20 +575,20 @@ pub fn dirent_id(parent: &[u8], name: &[u8], mask: u32, cookie: u32, id: Option<
             }
             let oneshot = w.mask & IN_ONESHOT != 0;
             let wmask = w.mask;
-            let w_ino = w.ino;
+            let (w_ino, w_gen) = (w.ino, w.gen);
             let wk = w.k();
             let ev = if i.fan {
                 let mut full = parent.to_vec();
                 if !is_self { if full != b"/" { full.push(b'/'); } full.extend_from_slice(name); }
-                Ev { wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: full, ino: w_ino, named: !is_self }
+                Ev { gen: w_gen, wd, mask: mask & (FAN_EVENTS | FAN_FID_EVENTS | IN_ISDIR), cookie: pid, name: full, ino: w_ino, named: !is_self }
             } else {
-                Ev { wd, mask, cookie, name: name.to_vec(), ino: (0, 0), named: false }
+                Ev { gen: 0, wd, mask, cookie, name: name.to_vec(), ino: (0, 0), named: false }
             };
             let changed = push(i, ev);
             if oneshot {
                 track(wmask, 0);
                 i.watches.retain(|w| w.wd != wd);
-                push(i, Ev { wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+                push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
                 gone.push((inst, wd, wk, i.charge.clone()));
             }
             if changed || oneshot {
@@ -622,8 +624,8 @@ pub fn removed_id(path: &[u8], isdir: bool, id: Option<Id>) {
             let w = i.watches.remove(p);
             track(w.mask, 0);
             let ifan = i.fan;
-            if w.mask & IN_DELETE_SELF != 0 { push(i, Ev { wd, mask: IN_DELETE_SELF | if isdir { IN_ISDIR } else { 0 }, cookie: if ifan { sched::tgid_of(sched::current_pid()) as u32 } else { 0 }, name: if ifan { path.to_vec() } else { Vec::new() }, ino: w.ino, named: false }); }
-            push(i, Ev { wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+            if w.mask & IN_DELETE_SELF != 0 { push(i, Ev { gen: w.gen, wd, mask: IN_DELETE_SELF | if isdir { IN_ISDIR } else { 0 }, cookie: if ifan { sched::tgid_of(sched::current_pid()) as u32 } else { 0 }, name: if ifan { path.to_vec() } else { Vec::new() }, ino: w.ino, named: false }); }
+            push(i, Ev { gen: 0, wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
             keys.push(key(inst));
             let ch = i.charge.clone();
             index_del(st, inst, wd, w.k());
@@ -713,8 +715,8 @@ pub fn unmounted(prefix: &[u8]) {
                 if !hit { k += 1; continue; }
                 let w = i.watches.remove(k);
                 track(w.mask, 0);
-                push(i, Ev { wd: w.wd, mask: IN_UNMOUNT, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
-                push(i, Ev { wd: w.wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+                push(i, Ev { gen: 0, wd: w.wd, mask: IN_UNMOUNT, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
+                push(i, Ev { gen: 0, wd: w.wd, mask: IN_IGNORED, cookie: 0, name: Vec::new(), ino: (0, 0), named: false });
                 dead.push((inst, w.wd, w.k()));
                 let ch = i.charge.clone();
                 uc_adj(&mut st.uc, &ch, 0, -1);
@@ -823,7 +825,7 @@ pub fn fan_perm(path: &[u8], mask: u32, isdir: bool) -> i32 {
             if !hit { continue; }
             let id = loop { let c = PERM_ID.fetch_add(1, Relaxed) & 0x7fff_ffff; if c != 0 { break c; } };
             i.pend.push(Pend { id, fd: -1, verdict: 0, errno: 0 });
-            i.queue.push_back(Ev { wd: -(id as i32), mask: (mask & FAN_PERM) | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: path.to_vec(), ino: (0, 0), named: false });
+            i.queue.push_back(Ev { gen: 0, wd: -(id as i32), mask: (mask & FAN_PERM) | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: path.to_vec(), ino: (0, 0), named: false });
             i.bytes += 24;
             i.seq += 1;
             waits.push((inst, id));
@@ -924,7 +926,7 @@ pub fn fan_rename(old: &[u8], new: &[u8], isdir: bool) {
             });
             if !hit { continue; }
             let wd = i.watches.iter().find(|w| w.mask & FAN_RENAME != 0).map_or(0, |w| w.wd);
-            if push(i, Ev { wd, mask: FAN_RENAME | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: name.clone(), ino: (0, 0), named: true }) { keys.push(key(inst)); }
+            if push(i, Ev { gen: 0, wd, mask: FAN_RENAME | if isdir { IN_ISDIR } else { 0 }, cookie: pid, name: name.clone(), ino: (0, 0), named: true }) { keys.push(key(inst)); }
         }
     }
     wake(&keys);
@@ -948,7 +950,7 @@ pub fn fan_open_exec(path: &[u8]) {
                 w.path == path || (w.isdir && w.mask & FAN_ON_CHILD != 0 && parent == Some(&w.path[..]))
             }).map(|w| w.wd);
             let Some(wd) = wd else { continue };
-            if push(i, Ev { wd, mask: FAN_OPEN_EXEC, cookie: pid, name: path.to_vec(), ino: (0, 0), named: false }) { keys.push(key(inst)); }
+            if push(i, Ev { gen: 0, wd, mask: FAN_OPEN_EXEC, cookie: pid, name: path.to_vec(), ino: (0, 0), named: false }) { keys.push(key(inst)); }
         }
     }
     wake(&keys);

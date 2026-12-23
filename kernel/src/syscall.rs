@@ -20318,7 +20318,7 @@ fn sys_fanotify_mark(fd: usize, flags: usize, mask: usize, dirfd: usize, path_pt
 
 /// name_to_handle_at(dirfd, path, handle, mount_id, flags): the same
 /// FILEID_LEANDROS handle fanotify FID records carry (type 0x4c, 12 bytes:
-/// st_ino u64 + generation 0). Filesystems that cannot be watched: EOPNOTSUPP.
+/// st_ino u64 + generation u32). Filesystems that cannot be watched: EOPNOTSUPP.
 fn sys_name_to_handle_at(dirfd: usize, path_ptr: usize, fh_ptr: usize, mnt_ptr: usize, flags: usize) -> isize {
     const AT_SYMLINK_FOLLOW: usize = 0x400;
     const AT_HANDLE_FID: usize = 0x200;
@@ -20338,7 +20338,7 @@ fn sys_name_to_handle_at(dirfd: usize, path_ptr: usize, fh_ptr: usize, mnt_ptr: 
         kp.buf[..kp.buf.len() - 1].to_vec()
     };
     let fid = flags & AT_HANDLE_FID != 0;
-    // procfs, devpts, mqueue, fuse: no export operations -> EOPNOTSUPP unless
+    // procfs, devpts, mqueue, overlayfs: no export operations -> EOPNOTSUPP unless
     // AT_HANDLE_FID (identity-only handle).
     let id = match vfs::fh_ident_flags(&host, fid) { Some(i) => i, None => return -95 };
     if cap < 12 { uw::<u32>(fh_ptr, 12); return -75; }
@@ -20352,10 +20352,9 @@ fn sys_name_to_handle_at(dirfd: usize, path_ptr: usize, fh_ptr: usize, mnt_ptr: 
 }
 
 /// open_by_handle_at(mount_fd, handle, flags): CAP_DAC_READ_SEARCH; the
-/// owning filesystem finds the inode by number (f2fs, tmpfs; sysfs/cgroup2
-/// through the issued-handle table); ESTALE when the inode is gone or reused,
-/// EOPNOTSUPP on filesystems without export operations (procfs, devpts, mqueue,
-/// fuse). `mount_fd` names the filesystem (its st_dev).
+/// owning filesystem finds the inode by number; ESTALE when the inode is gone
+/// or reused, EOPNOTSUPP on filesystems without export operations (procfs,
+/// devpts, mqueue, overlayfs). `mount_fd` names the filesystem (its st_dev).
 fn sys_open_by_handle_at(mount_fd: usize, fh_ptr: usize, flags: usize) -> isize {
     if !sched::caps::host_capable_of(current_pid(), 2 /*CAP_DAC_READ_SEARCH*/) { return -1; }
     if !validate_user_buf(fh_ptr, 20) { return -14; }
