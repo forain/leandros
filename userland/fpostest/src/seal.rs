@@ -313,36 +313,39 @@ pub fn pipe_fault(o: &mut Out) {
     unsafe { munmap(ro as *mut u8, PG); close(file); }
 }
 
-/// The same number taken by dup2 of a socket: no copy of the socket is left over, and the number stays usable.
+/// A socket is put on the number that a pipe() of another thread is about to take: no copy of the socket is left over. Nobody
+/// closes a number while the two calls are under way.
 pub fn pipe_sock(o: &mut Out) {
-    const N: u64 = 50_000;
+    const N: u64 = 20_000;
     let mut sv = [0i32; 2];
     assert!(unsafe { socketpair(1, 1, 0, sv.as_mut_ptr()) } == 0, "socketpair: errno {}", errno());
     let num = unsafe { dup(sv[0]) };
     unsafe { close(num); }
-    let (stop, calls) = (AtomicU32::new(0), AtomicU64::new(0));
-    let (mut busy, mut on) = (0, 0);
+    let (t, ends) = (Turn::new(), AtomicU64::new(0));
+    let (mut busy, mut on, mut odd) = (0, 0, 0);
     std::thread::scope(|s| {
-        s.spawn(|| while stop.load(SeqCst) == 0 {
-            let mut p = [0i32; 2];
-            unsafe { if pipe(p.as_mut_ptr()) == 0 { close(p[0]); close(p[1]); } }
-            calls.fetch_add(1, SeqCst);
-        });
-        while calls.load(SeqCst) == 0 { std::hint::spin_loop(); }
-        for i in 0..N {
-            dup::spin(i % 16 * 50);
-            if unsafe { dup2(sv[0], num) } == num { on += 1; unsafe { close(num); } } else { assert!(errno() == EBUSY, "dup2: errno {}", errno()); busy += 1; }
+        s.spawn(|| t.serve(N, || {
+            let mut p = [-1i32; 2];
+            unsafe { pipe(p.as_mut_ptr()); }
+            ends.store((p[0] as u32 as u64) << 32 | p[1] as u32 as u64, SeqCst);
+        }));
+        for i in 1..=N {
+            t.start(i);
+            dup::spin(i % 64 * 40);
+            if unsafe { dup2(sv[0], num) } == num { on += 1; } else if errno() == EBUSY { busy += 1; } else { odd += 1; }
+            t.wait(i);
+            let e = ends.load(SeqCst);
+            unsafe { close((e >> 32) as i32); close(e as i32); close(num); }
         }
-        stop.store(1, SeqCst);
     });
-    unsafe { close(num); close(num + 1); }
     let mut bad = Vec::new();
+    if odd != 0 { bad.push(format!("{odd} dup2 failed otherwise")); }
     if unsafe { dup2(sv[0], num) } != num { bad.push(format!("dup2 on the free number: errno {}", errno())); } else { unsafe { close(num); } }
     let mut b = [0u8];
     let n = unsafe { close(sv[0]); fcntl(sv[1], 4, 0o4000); read(sv[1], b.as_mut_ptr(), 1) };
     if n != 0 { bad.push(format!("every copy of the socket is closed, but its peer reads {n}, errno {}", errno())); }
     unsafe { close(sv[1]); }
-    o.say(bad.is_empty() && on > 0, "pipefault socket", "threads", format!("{} pipes, {on} times dup2 took the number, {busy} times it was reserved: {}", calls.load(SeqCst), if bad.is_empty() { "nothing left over".into() } else { bad.join("; ") }));
+    o.say(bad.is_empty() && on > 0, "pipefault socket", "threads", format!("{N} pipes, {on} times dup2 took the number, {busy} times it was reserved: {}", if bad.is_empty() { "nothing left over".into() } else { bad.join("; ") }));
 }
 
 /// A thread is killed in pipe() by another one's exec: no number stays reserved in the new program ([`no_number_busy`]).
@@ -456,7 +459,8 @@ pub fn seal_dio(o: &mut Out, dir: &str) {
             let t0 = std::time::Instant::now();
             t.start(i);
             if i <= 3 { t.wait(i); aim = t0.elapsed().as_nanos() as u64; } else { dup::spin(aim * (i % 20) / 20); }
-            unsafe { munmap(m, LEN); }
+            // The mapping goes, but nothing else may get the address: the read may still store to it.
+            assert!(unsafe { mmap(m, LEN, 0, PRIVATE | 0x20 | 0x10, -1, 0) } == m, "mmap: errno {}", errno());
             if t.running(i) { under += 1; }
             let t0 = std::time::Instant::now();
             loop {
@@ -468,6 +472,7 @@ pub fn seal_dio(o: &mut Out, dir: &str) {
             let a = look();
             t.wait(i);
             if look() != a { changed += 1; }
+            unsafe { munmap(m, LEN); }
             if at.load(SeqCst) == LEN as u64 { whole += 1; }
             unsafe { close(f); }
         }
