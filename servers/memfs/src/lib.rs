@@ -1039,7 +1039,7 @@ pub fn mount(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bo
 
 /// Prefix of the anonymous-file instance (memfd): internal, never exposed in any namespace listing; its files are
 /// unnamed (`O_TMPFILE` on its root) and addressed by the descriptor alone.
-pub const ANON_PREFIX: &str = "/.leandros-sb/memfd";
+pub const ANON_PREFIX: &str = vfs_server::MEMFD_MOUNT;
 static ANON_UP: spin::Mutex<bool> = spin::Mutex::new(false);
 
 /// The anonymous-file instance, created on first use. `None`: memfs is off or the instance cannot be made.

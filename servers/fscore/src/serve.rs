@@ -1373,6 +1373,11 @@ impl Serve {
     pub fn open_writers(&self) -> usize {
         self.files.sum(|t| t.iter().flatten().filter(|f| !f.dir && f.flags & 3 != 0).count())
     }
+    /// Is the file open as `fid` also open for writing, through any descriptor?
+    pub fn open_for_write(&self, fid: u64) -> bool {
+        let Some((ino, ..)) = self.file_info(fid) else { return false };
+        self.files.any(|f| f.ino == ino && !f.dir && f.flags & 3 != 0)
+    }
     pub fn open_files(&self) -> usize { self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
     /// Forget the cached attributes of `ino` (it changed through us): no filesystem callback, and an
     /// insert racing this is dropped.

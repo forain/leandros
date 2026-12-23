@@ -492,6 +492,9 @@ pub const MAP_NOEXEC_MOUNT: u32 = 1 << 28;
 /// `map_flags` bit (kernel-private): MAP_SHARED mapping of a file opened without write access
 /// (Linux clears VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES.
 pub const MAP_NOMAYWRITE: u32 = 1 << 27;
+/// `map_flags` bit (kernel-private): a mapping of a tmpfs/memfd object made through a descriptor that was open for writing.
+/// It counts as a writer of the file until it goes (Linux: the VMA holds the open file).
+pub const MAP_WRITER: u32 = 1 << 25;
 
 /// What [`AddressSpace::futex_backing`] found at an address.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -599,7 +602,8 @@ pub struct MkwriteFault {
 
 /// VFS reference counting of the tmpfs/memfd object a VMA names, so the object
 /// outlives its last descriptor while a lazily-mapped VMA may still fault.
-pub type VmoRefFn = fn(vmo: u64);
+/// `writer`: the VMA was made through a descriptor open for writing ([`MAP_WRITER`]).
+pub type VmoRefFn = fn(vmo: u64, writer: bool);
 static VMO_RETAIN_HOOK:  AtomicUsize = AtomicUsize::new(0);
 static VMO_RELEASE_HOOK: AtomicUsize = AtomicUsize::new(0);
 
@@ -608,20 +612,20 @@ pub fn set_vmo_ref_hooks(retain: VmoRefFn, release: VmoRefFn) {
     VMO_RELEASE_HOOK.store(release as usize, Ordering::Release);
 }
 
-pub fn vmo_retain(vmo: u64) {
+pub fn vmo_retain(vmo: u64, map_flags: u32) {
     if vmo == 0 { return; }
     let f = VMO_RETAIN_HOOK.load(Ordering::Acquire);
     if f == 0 { return; }
     let f: VmoRefFn = unsafe { core::mem::transmute(f) };
-    f(vmo)
+    f(vmo, map_flags & MAP_WRITER != 0)
 }
 
-pub fn vmo_release(vmo: u64) {
+pub fn vmo_release(vmo: u64, map_flags: u32) {
     if vmo == 0 { return; }
     let f = VMO_RELEASE_HOOK.load(Ordering::Acquire);
     if f == 0 { return; }
     let f: VmoRefFn = unsafe { core::mem::transmute(f) };
-    f(vmo)
+    f(vmo, map_flags & MAP_WRITER != 0)
 }
 
 pub fn file_retain(file_cap: usize) {
@@ -926,7 +930,7 @@ impl AddressSpace {
                 if is_file_backed(region.file_cap) {
                     file_release(region.file_cap);
                 }
-                vmo_release(region.vmo);
+                vmo_release(region.vmo, region.map_flags);
             }
         }
         // Free the page-table tree: every intermediate node `map_page`
@@ -2654,7 +2658,7 @@ impl AddressSpace {
 
         // Each surviving VMA holds its own reference on the backing file.
         if is_file_backed(file_cap) { file_retain(file_cap); }
-        vmo_retain(tail_vmo);
+        vmo_retain(tail_vmo, map_flags);
 
         let right_count = tail_pages.count_present();
         let new_region = VmaRegion {
@@ -2761,7 +2765,7 @@ impl AddressSpace {
             if is_file_backed(region.file_cap) {
                 file_release(region.file_cap);
             }
-            vmo_release(region.vmo);
+            vmo_release(region.vmo, region.map_flags);
             *slot = None;
             self.shape += 1;
         }
@@ -3127,8 +3131,19 @@ impl AddressSpace {
             let old = r.vmo;
             r.vmo = vmo;
             r.file_off = off;
-            vmo_retain(vmo);
-            vmo_release(old);
+            vmo_retain(vmo, r.map_flags);
+            vmo_release(old, r.map_flags);
+        }
+    }
+
+    /// The VMA starting at `virt`, just made for a tmpfs/memfd object, came through a descriptor open for writing.
+    pub fn mark_writer(&mut self, virt: usize) {
+        let virt = virt & !(PAGE_SIZE - 1);
+        if let Some(r) = self.regions.iter_mut().filter_map(|r| r.as_mut()).find(|r| r.start == virt && r.map_flags & MAP_WRITER == 0) {
+            let was = r.map_flags;
+            r.map_flags |= MAP_WRITER;
+            vmo_retain(r.vmo, r.map_flags);
+            vmo_release(r.vmo, was);
         }
     }
 
@@ -3152,7 +3167,7 @@ impl AddressSpace {
         };
         r.vmo = vmo;
         r.file_off = off;
-        vmo_retain(vmo);
+        vmo_retain(vmo, r.map_flags);
         true
     }
 
@@ -3176,7 +3191,7 @@ impl AddressSpace {
         };
         r.vmo = vmo;
         r.file_off = off;
-        vmo_retain(vmo);
+        vmo_retain(vmo, r.map_flags);
         true
     }
 
