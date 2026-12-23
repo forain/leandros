@@ -10953,6 +10953,10 @@ fn resolve_scoped(dirfd: usize, raw: &[u8], resolve: u64, follow_final: bool) ->
             if resolve & RESOLVE_NO_SYMLINKS != 0 { return Err(-40); } // ELOOP
             hops += 1;
             if hops > MAXSYMLINKS { return Err(-40); }
+            if is_last {
+                let (d, l) = (KPath::from_ns(cur.clone())?, KPath::from_ns(next.clone())?);
+                vfs::link_follow_check(d.bytes(), l.bytes()).map_err(|e| e as isize)?;
+            }
             let target = ns_readlink(&next)?;
             if target.first() == Some(&b'/') {
                 if resolve & RESOLVE_BENEATH != 0 { return Err(-18); }
@@ -11600,6 +11604,8 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                 if a.kind() == fscore::S_IFLNK {
                     hops += 1;
                     if hops > 40 { return Err(-40); }
+                    let cut = cur.iter().rposition(|&c| c == b'/').unwrap_or(0).max(1);
+                    vfs::link_follow_check(&cur[..cut], &cur).map_err(|e| e as isize)?;
                     let mut t = Vec::new();
                     fscore::InodeOps::readlink(&**ad, ino, &mut t).map_err(|e| e.neg() as isize)?;
                     let mut n = if t.first() == Some(&b'/') { t } else {
@@ -11643,6 +11649,11 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
             if e.attr.kind() == fscore::S_IFLNK {
                 hops += 1;
                 if hops > 40 { return Err(-40); }
+                if pending.is_empty() {
+                    let d = sv.fs.getattr(cur).map_err(|e| e.neg() as isize)?;
+                    let d = xattr::FileMeta { mode: d.mode as u16, uid: d.uid, gid: d.gid };
+                    if xattr::follow_denied(&d, e.attr.uid, &vfs::cred_of(current_pid())) { return Err(-13); }
+                }
                 let mut t = Vec::new();
                 sv.fs.readlink(e.ino, &mut t).map_err(|e| e.neg() as isize)?;
                 if t.first() == Some(&b'/') {
@@ -15991,21 +16002,24 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // fd + owner slot, then promote that slot to a borrowed dmabuf VMO whose
         // frames ARE the dumb buffer's pages.
         static DMABUF_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        let n = DMABUF_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let mut path = [0u8; 32];
-        let prefix = b"/tmp/dmabuf:";
-        path[..prefix.len()].copy_from_slice(prefix);
-        let mut plen = prefix.len();
-        // append decimal n
-        let mut digits = [0u8; 10]; let mut dn = 0usize; let mut v = n;
-        loop { digits[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; if v == 0 { break; } }
-        while dn > 0 { dn -= 1; path[plen] = digits[dn]; plen += 1; }
-        let open_msg = make_vfs_msg(vfs::VFS_OPEN, &[
-            path.as_ptr() as u64,
-            (0x042 | 0x200) as u64 | open_cloexec, // O_RDWR|O_CREAT|O_TRUNC [|O_CLOEXEC]
-            0o600u64,
-        ]);
-        let newfd = vfs_reply_val(&vfs::handle(&open_msg, pid));
+        let (path, newfd) = loop {
+            let n = DMABUF_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let mut path = [0u8; 32];
+            let prefix = b"/tmp/dmabuf:";
+            path[..prefix.len()].copy_from_slice(prefix);
+            let mut plen = prefix.len();
+            // append decimal n
+            let mut digits = [0u8; 10]; let mut dn = 0usize; let mut v = n;
+            loop { digits[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; if v == 0 { break; } }
+            while dn > 0 { dn -= 1; path[plen] = digits[dn]; plen += 1; }
+            let open_msg = make_vfs_msg(vfs::VFS_OPEN, &[
+                path.as_ptr() as u64,
+                0x0c2u64 | open_cloexec, // O_RDWR|O_CREAT|O_EXCL [|O_CLOEXEC]
+                0o600u64,
+            ]);
+            // A new file always: a name somebody has taken is passed over (the pool is finite, so this ends).
+            match vfs_reply_val(&vfs::handle(&open_msg, pid)) { -17 => {} r => break (path, r) }
+        };
         if newfd < 0 {
             // The BO reference is ours and there is now nothing to give it to.
             drivers::drm_device_interface::bo_release_exported(backing.obj);

@@ -74,14 +74,16 @@ impl Mem {
 pub(crate) fn export_fd(pid: u32, handle: u32, cloexec: bool) -> Result<i32, isize> {
     static SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     let Some(backing) = drivers::drm_device_interface::prime_export_acquire(handle, 0) else { return Err(EINVAL) };
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = alloc::format!("/tmp/dmabuf:v{}\0", n);
-    let open_msg = make_vfs_msg(vfs::VFS_OPEN, &[
-        name.as_ptr() as u64,
-        0x042 | 0x200 | if cloexec { 0x8_0000 } else { 0 },
-        0o600u64,
-    ]);
-    let newfd = vfs_reply_val(&vfs::handle(&open_msg, pid));
+    // A new file always: a name somebody has taken is passed over (the pool is finite, so this ends).
+    let (name, newfd) = loop {
+        let name = alloc::format!("/tmp/dmabuf:v{}\0", SEQ.fetch_add(1, Ordering::Relaxed));
+        let open_msg = make_vfs_msg(vfs::VFS_OPEN, &[
+            name.as_ptr() as u64,
+            0x0c2 | if cloexec { 0x8_0000 } else { 0 },
+            0o600u64,
+        ]);
+        match vfs_reply_val(&vfs::handle(&open_msg, pid)) { -17 => {} r => break (name, r) }
+    };
     if newfd < 0 {
         drivers::drm_device_interface::bo_release_exported(backing.obj);
         return Err(newfd);

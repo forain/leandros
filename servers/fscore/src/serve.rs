@@ -1006,6 +1006,7 @@ impl Serve {
                     if let Some(cn) = canon.as_mut() { cn.push(b'/'); cn.extend_from_slice(cp); }
                     return Some(Ok(node));
                 }
+                if next.is_none() && Self::follow_denied(&cur.v, &node.v, || lc.cred()) { return Some(Err(Wr::E(EACCES))); }
                 if hops >= 4 || host.strict_links() || node.v.attr.attributes & ATTR_GATED != 0 { return None; }
 
                 let mut t = Vec::new();
@@ -1110,6 +1111,7 @@ impl Serve {
             if dir.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(dir.ino), Access::Search, cx)?; }
             let node = self.lookup_child(host, dir.ino, &cp, cx)?;
             if node.v.attr.kind() == S_IFLNK && (!last || follow) {
+                if last && Self::follow_denied(&dir.v, &node.v, || c) { return Err(Wr::E(EACCES)); }
                 if host.strict_links() {
                     let mut t = Vec::new();
                     let same = self.strict_samedir.load(core::sync::atomic::Ordering::Relaxed) && self.fs.readlink(Ino(node.ino), &mut t).is_ok()
@@ -1154,6 +1156,27 @@ impl Serve {
         if let Some(cn) = canon.as_mut() { cn.clear(); for n in names.iter() { cn.push(b'/'); cn.extend_from_slice(n); } if cn.is_empty() { cn.push(b'/'); } }
         if let Some(ch) = chain.as_mut() { ch.clear(); ch.extend(stack.iter().map(|n| n.ino)); }
         Ok(stack.pop().unwrap())
+    }
+
+    fn meta(v: &IView) -> xattr::FileMeta { xattr::FileMeta { mode: v.attr.mode as u16, uid: v.attr.uid, gid: v.attr.gid } }
+    /// fs.protected_symlinks for the link `l`, last component of a path, in directory `d`.
+    fn follow_denied<'a>(d: &IView, l: &IView, cred: impl FnOnce() -> &'a xattr::Cred) -> bool {
+        xattr::follow_guarded(d.attr.mode as u16) && xattr::follow_denied(&Self::meta(d), l.attr.uid, cred())
+    }
+
+    /// The walk of an `open(2)` with `flags`. With O_CREAT and without O_EXCL it also asks fs.protected_regular and
+    /// fs.protected_fifos, for a file that exists and is not the caller's: by a second walk, which keeps the directory the
+    /// file was found in, and whose file is the one opened.
+    pub fn walk_open(&self, host: &dyn Host, full: &[u8], follow: bool, flags: u64, c: &xattr::Cred, cx: &Cx, mut canon: Option<&mut Vec<u8>>) -> Result<Node, Wr> {
+        let n = self.walk_inner(host, self.rl(full), full, follow, c, cx, None, canon.as_deref_mut())?;
+        if flags & (O_CREAT | O_EXCL) != O_CREAT || n.v.attr.uid == c.euid || n.v.attr.is_dir() { return Ok(n); }
+        let mut chain = Vec::new();
+        let n = self.walk_inner(host, self.rl(full), full, follow, c, cx, Some(&mut chain), canon)?;
+        if chain.len() >= 2 {
+            let d = self.iview(host, chain[chain.len() - 2], None, None)?;
+            if xattr::create_open_denied(&Self::meta(&d), &Self::meta(&n.v), c) { return Err(Wr::E(EACCES)); }
+        }
+        Ok(n)
     }
 
     fn wr(&self, host: &dyn Host, r: Wr) -> Message {
@@ -1828,8 +1851,7 @@ impl Serve {
         let want_canon = self.canon.load(core::sync::atomic::Ordering::Relaxed);
        
        
-        let walked = if want_canon { self.walk_inner(host, self.rl(full), full, follow, c, cx, None, Some(&mut canon_path)) }
-                     else { self.walk(host, self.rl(full), full, follow, c, cx) };
+        let walked = self.walk_open(host, full, follow, flags, c, cx, want_canon.then_some(&mut canon_path));
        
         let node = match walked {
             Ok(n) => n,
@@ -1882,8 +1904,7 @@ impl Serve {
         let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
         let cred = lc.cred();
         let mut fresh: Vec<u8> = Vec::new();
-        let walked = if want_canon { self.walk_inner(host, self.rl(full), full, follow, cred, lc.cx(), None, Some(&mut fresh)) }
-                     else { self.walk(host, self.rl(full), full, follow, cred, lc.cx()) };
+        let walked = self.walk_open(host, full, follow, flags, cred, lc.cx(), want_canon.then_some(&mut fresh));
         match walked {
             Ok(n) => reply(self.open_finish_v(host, n, full, flags, lc, want_canon, &fresh)),
             // The name vanished with the old inode: an O_CREAT open creates it (Linux does).
