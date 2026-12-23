@@ -1512,8 +1512,6 @@ const RB_SELECT:    u64 = 4; // [nfds, rfds, wfds, efds, deadline (u64::MAX = no
 
 /// ppoll/pselect6 with a NULL sigmask (a real one never has SIGKILL set).
 const NO_SIGMASK: u64 = u64::MAX;
-/// SIGKILL and SIGSTOP: dropped from any mask user space installs.
-const SIG_UNBLOCKABLE: u64 = (1 << 8) | (1 << 18);
 /// Timeout write-back word: the user pointer, with this bit set when it is a
 /// `struct timeval` (select) rather than a `struct timespec`; 0 = none.
 const WB_TIMEVAL: u64 = 1 << 63;
@@ -4621,6 +4619,7 @@ fn sys_rt_sigtimedwait(set_ptr: usize, info_ptr: usize, timeout_ptr: usize, _sz:
     let wait_mask: u64 = if set_ptr != 0 && validate_user_buf(set_ptr, 8) {
         ur::<u64>(set_ptr)
     } else { !0u64 };
+    let wait_mask = sched::acceptable_signals(wait_mask);
 
     // Absolute monotonic deadline from the relative timespec ({0,0} = poll
     // once: the deadline is "now" and the check below fires at once).
@@ -5521,7 +5520,7 @@ fn poll_masked(fds_ptr: usize, nfds: usize, deadline: u64, mask: u64, wb: u64) -
 fn read_user_sigmask(ptr: usize, sigsetsize: usize) -> Result<u64, isize> {
     if sigsetsize != 8 { return Err(-22); }
     if !validate_user_buf(ptr, 8) { return Err(-14); }
-    match ua::read_user::<u64>(ptr) { Some(m) => Ok(m & !SIG_UNBLOCKABLE), None => Err(-14) }
+    match ua::read_user::<u64>(ptr) { Some(m) => Ok(sched::acceptable_signals(m)), None => Err(-14) }
 }
 
 /// The shared ppoll/pselect6/select frame (Linux `set_user_sigmask` +
