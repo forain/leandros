@@ -1097,6 +1097,14 @@ build_oomtest() {
     "$ROOT_DIR/userland/oomtest/build.sh" "$arch"
 }
 
+# Function to build fpostest -- the file position shared by threads and processes
+# (userland/fpostest). Same shape as oomtest.
+build_fpostest() {
+    local arch="$1"
+    echo "Building $arch fpostest..."
+    "$ROOT_DIR/userland/fpostest/build.sh" "$arch"
+}
+
 # Function to build greetd-login -- start a desktop session from a root
 # shell over greetd IPC (userland/greetdlogin). Same shape as procmax.
 build_greetdlogin() {
@@ -1519,6 +1527,7 @@ for arch in "${ARCHS[@]}"; do
     phase build_taskmaxtest crate_step userland/taskmaxtest build_taskmaxtest "$arch"
     phase build_pidwraptest crate_step userland/pidwraptest build_pidwraptest "$arch"
     phase build_oomtest crate_step userland/oomtest build_oomtest "$arch"
+    phase build_fpostest crate_step userland/fpostest build_fpostest "$arch"
     phase build_blanktest crate_step userland/blanktest build_blanktest "$arch"
     phase build_mintest crate_step userland/mintest build_mintest "$arch"
     phase build_greetdlogin crate_step userland/greetdlogin build_greetdlogin "$arch"

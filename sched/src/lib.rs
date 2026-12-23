@@ -9634,7 +9634,7 @@ impl DeferWait {
 
     fn wait(&mut self, target: Pid) {
         let now = monotonic_ns();
-        if self.since == 0 { self.since = now; self.last_report = now; }
+        if self.since == 0 { self.since = now; self.last_report = now; wake_deferred_siblings(); }
         if now.saturating_sub(self.last_report) >= 5_000_000_000 {
             self.last_report = now;
             irqctx::raw_log("[EXIT] pid "); irqctx::raw_dec(current_pid() as u64);
@@ -9652,6 +9652,28 @@ impl DeferWait {
             while monotonic_ns() < deadline { irq_window(); core::hint::spin_loop(); }
         }
     }
+}
+
+/// Wake the threads of the caller's group that sleep while they hold (or queue for) a sleeping lock, once, after
+/// `group_exit_owner` is set: a wait that a kill ends (`KRawMutex::lock_killable`, a FUSE request) checks again and
+/// gives up; every other wait finds its condition false and sleeps again. One that goes to sleep later checks after its
+/// prepare, so it is not missed.
+fn wake_deferred_siblings() {
+    let me = current_pid();
+    let mut woke = false;
+    {
+        let mut rq = RUN_QUEUE.lock();
+        let Some(tgid) = rq.find_pid(me).map(|t| t.tgid) else { return };
+        for i in rq.live_slots() {
+            if let Some(t) = rq.get_mut(i) {
+                if t.tgid == tgid && t.pid != me && t.state == TaskState::Blocked && ksync::klocks_held(t.pid) != 0 {
+                    t.set_state(TaskState::Ready);
+                    woke = true;
+                }
+            }
+        }
+    }
+    if woke { wake_up_an_idle_cpu(); }
 }
 
 /// Terminate the calling thread because its group is already being torn

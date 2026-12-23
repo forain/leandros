@@ -1702,6 +1702,19 @@ fn tmp_ofd_put(ofd: u16) {
     }
 }
 
+/// Store the offset a read or write of `fd` ended at. Another thread may have closed `fd` meanwhile and even opened
+/// something else under the number: the descriptor is only touched while it still names the same description `id`; the
+/// description of `kind` gets the offset in any case (the caller's [`PosGuard`] keeps it alive).
+fn tmp_pos_store(pid: u32, fd: usize, id: u32, mut kind: VnodeKind, new_pos: usize) {
+    let mut tbls = TblSlot::new();
+    if let Some(t) = find_tbl(pid, &mut tbls) {
+        if t.fds.used(fd) && t.fds[fd].ofd == id && matches!(t.fds[fd].kind, VnodeKind::TmpFile { .. }) {
+            return tmp_pos_set(&mut t.fds[fd].kind, new_pos);
+        }
+    }
+    if id != 0 { tmp_pos_set(&mut kind, new_pos); }
+}
+
 fn tmp_idx_of(kind: &VnodeKind) -> usize {
     match *kind { VnodeKind::TmpFile { idx, .. } => idx, _ => 0 }
 }
@@ -1891,6 +1904,131 @@ pub fn fd_nonblock(pid: u32, fd: usize) -> bool {
     false
 }
 
+/// Another task is about to use the calling thread's descriptor table (a new thread, or CLONE_FILES). Called by the
+/// clone before the new task can run.
+pub fn fd_table_shared(pid: u32) {
+    let mut tbls = TblSlot::new();
+    if let Some(t) = get_or_create(sched::tgid_of(pid), &mut tbls) { t.multi = true; }
+}
+
+/// What [`fd_pos_lock`] returns: the position lock, and the open file itself when another thread could close the
+/// descriptor during the call. Then the close does not free the open file (as on Linux, where the call has a reference):
+/// its slot would go to the next open, and the call would read, write or store its position there. The last user frees it.
+pub struct PosGuard { file: Option<VnodeKind>, _lock: ofd::PosGuard, append: Option<u32> }
+impl PosGuard {
+    // Not a constant: that would be copied as a block from read-only memory, for every read and write of a pipe.
+    #[inline(always)]
+    pub const fn none() -> PosGuard { PosGuard { file: None, _lock: ofd::PosGuard::NONE, append: None } }
+    /// For an O_APPEND regular file, what its appends must be serialised against: the tmpfs inode, or the whole mount (a
+    /// mount's open-file slot is per open, not per inode). The kernel's writev holds the matching append lock across all
+    /// its iovecs so the vector lands as one contiguous append, as POSIX requires.
+    #[inline]
+    pub fn append_key(&self) -> Option<u32> { self.append }
+    /// Take the reference (fd table lock held). The task must run on until it is dropped: `must_finish_begin`.
+    fn hold(kind: VnodeKind) -> PosGuard {
+        sched::ksync::must_finish_begin();
+        tmp_fdref_inc(&kind);
+        if let VnodeKind::TmpFile { ofd, .. } = kind { tmp_ofd_get(ofd); }
+        PosGuard { file: Some(kind), _lock: ofd::PosGuard::NONE, append: None }
+    }
+}
+impl Drop for PosGuard {
+    // Before the lock is released (a field, dropped after this): nobody can wait for the lock of a file this frees.
+    fn drop(&mut self) {
+        let Some(kind) = self.file.take() else { return };
+        // As `release_vnode`, without the POSIX locks: those went with the close.
+        match kind {
+            VnodeKind::MountedFile { port, file_id } => if !mount_fdref_dec(port, file_id) {
+                let mut m = Message::empty();
+                m.tag = VFS_CLOSE;
+                m.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
+                let _ = call_port(port, m);
+            },
+            VnodeKind::TmpFile { idx, ofd, .. } => { tmp_fdref_dec(&kind); tmp_ofd_put(ofd); tmp_release_ephemeral(idx); }
+            _ => {}
+        }
+        sched::ksync::must_finish_end();
+    }
+}
+
+#[inline(always)]
+fn append_key_of(e: &FdEntry) -> Option<u32> {
+    if e.flags & O_APPEND == 0 { return None; }
+    match e.kind {
+        VnodeKind::TmpFile { idx, .. } => Some(idx as u32),
+        VnodeKind::MountedFile { port, .. } => Some(port ^ 0x8000_0000),
+        _ => None,
+    }
+}
+
+/// Enter a call that uses the file position of `fd` (Linux `fdget_pos`): the lock of its open file description, to be
+/// held until the new position is stored, and whether `fd` is O_NONBLOCK. As on Linux
+///   - only regular files and directories have one: a pipe, socket, terminal, device or FUSE stream may block for ever;
+///   - it is not taken while no other task can reach the description (one descriptor, in a table one task uses): only
+///     that task itself could change this, and it is busy here. pidfd_getfd(2) is the exception; for a directory
+///     (`dir`) the lock is therefore always taken.
+/// The lock comes before every file system lock and before the append lock. Err(-4): killed while waiting.
+pub fn fd_pos_lock(pid: u32, fd: usize, dir: bool) -> Result<(PosGuard, bool), isize> {
+    let mut tbls = TblSlot::new();
+    match find_tbl(sched::tgid_of(pid), &mut tbls) {
+        Some(t) if t.fds.used(fd) => pos_enter(&mut tbls, fd, dir),
+        _ => Ok((PosGuard::none(), false)),
+    }
+}
+
+/// [`fd_pos_lock`] of the open descriptor `fd` of the table locked in `tbls`. It unlocks the table before it waits; when
+/// there is nothing to lock the table stays locked. `tbls` is not taken by value, nor the entry copied, before it is
+/// known that there is a position: a pipe would pay for both.
+#[inline(always)]
+fn pos_enter(tbls: &mut TblSlot, fd: usize, dir: bool) -> Result<(PosGuard, bool), isize> {
+    const O_NONBLOCK: u32 = 0o4000;
+    let tbl = tbls.get();
+    let multi = tbl.multi;
+    let e = &tbl.fds[fd];
+    let nb = e.flags & O_NONBLOCK != 0;
+    if !matches!(e.kind, VnodeKind::MountedFile { .. } | VnodeKind::TmpFile { .. } | VnodeKind::RamFile { .. } | VnodeKind::SysBlock { .. }) { return Ok((PosGuard::none(), nb)); }
+    let append = append_key_of(e);
+    let unlocked = |nb| { let mut g = PosGuard::none(); g.append = append; Ok((g, nb)) };
+    if !(dir || multi || ofd::pos_shared(e.ofd)) { return unlocked(nb); }
+    let kind = e.kind;
+    let Some(l) = ofd::pos_pin(e.ofd) else { return unlocked(nb) };
+    let mut g = if multi { PosGuard::hold(kind) } else { PosGuard::none() };
+    g.append = append;
+    tbls.release();
+    if let VnodeKind::MountedFile { port, file_id } = kind {
+        if fscore::fast::remote(port) && fscore::fast::open_flags(port, file_id as u64) & fscore::OpenFlags::STREAM != 0 {
+            ofd::pos_unpin(l);
+            return unlocked(nb);
+        }
+    }
+    g._lock = ofd::pos_lock(l).ok_or(-4isize)?;
+    Ok((g, nb))
+}
+
+/// lseek(2). A file on a mount: the table is looked up once for the position lock and the slot, and SEEK_SET/SEEK_CUR
+/// are one step under the slot's lock, without a message.
+pub fn lseek(pid: u32, fd: usize, off: u64, whence: usize) -> isize {
+    let mut tbls = TblSlot::new();
+    let tgid = sched::tgid_of(pid);
+    let (kind, alone) = match find_tbl(tgid, &mut tbls) {
+        Some(t) if t.fds.used(fd) => (t.fds[fd].kind, !t.multi && !ofd::pos_shared(t.fds[fd].ofd)),
+        _ => return -9,
+    };
+    // Nobody else at it, and the VFS's own object: it needs no lock and answers under this table lock.
+    if alone && !matches!(kind, VnodeKind::MountedFile { .. }) {
+        return reply_val(&lseek_in(&mut tbls, tgid, fd, off as i64, whence as u32)) as isize;
+    }
+    let _pos = match pos_enter(&mut tbls, fd, false) { Ok(g) => g, Err(e) => return e };
+    tbls.release(); // nothing to lock: still locked
+    if let (VnodeKind::MountedFile { port, file_id }, true) = (kind, whence <= 1) {
+        if let Some(Some(p)) = fscore::serve::with_direct_hit(port, |sv| sv.seek_fid(file_id as u64, off, whence == 1).map(Some), |_| None) { return p as isize; }
+    }
+    let mut m = Message::empty();
+    m.tag = VFS_LSEEK;
+    for (i, a) in [fd as u64, off, whence as u64].iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&a.to_le_bytes()); }
+    reply_val(&handle(&m, pid)) as isize
+}
+
 /// Whether `fd` can honour preadv2/pwritev2's RWF_NOWAIT (Linux: the file has
 /// FMODE_NOWAIT), `None` if it is not open. Files, pipes and the fd-backed
 /// event objects can: their reads and writes either complete now or answer
@@ -1933,27 +2071,12 @@ pub fn fd_flags(pid: u32, fd: usize) -> Option<u32> {
     if tbl.fds.used(fd) { Some(tbl.fds[fd].flags) } else { None }
 }
 
-/// If `fd` is an O_APPEND regular file (tmpfs or a mounted volume), a key
-/// naming what its appends must be serialised against: the tmpfs inode, or
-/// the whole mount (a mount's open-file slot is per open, not per inode).
-/// The kernel's writev holds the matching append lock across all its iovecs
-/// so the vector lands as one contiguous append, as POSIX requires.
-pub fn fd_append_lock_key(pid: u32, fd: usize) -> Option<u32> {
-    let pid = sched::tgid_of(pid);
-    let mut tbls = TblSlot::new();
-    let tbl = find_tbl(pid, &mut tbls)?;
-    if !tbl.fds.used(fd) || tbl.fds[fd].flags & O_APPEND == 0 { return None; }
-    match tbl.fds[fd].kind {
-        VnodeKind::TmpFile { idx, .. } => Some(idx as u32),
-        VnodeKind::MountedFile { port, .. } => Some(port ^ 0x8000_0000),
-        _ => None,
-    }
-}
-
 /// `(mount port, open-file slot, open flags)` of `fd` if it is a file on a
 /// mounted volume (pread/pwrite go to the mount directly, positionally).
-pub fn mounted_file_of(pid: u32, fd: usize) -> Option<(u32, u32, u32)> {
-    let pid = sched::tgid_of(pid);
+pub fn mounted_file_of(pid: u32, fd: usize) -> Option<(u32, u32, u32)> { mounted_file_raw(sched::tgid_of(pid), fd) }
+
+/// [`mounted_file_of`] for a table id (a tgid, or the pseudo-pid of a stacked file system).
+pub(crate) fn mounted_file_raw(pid: u32, fd: usize) -> Option<(u32, u32, u32)> {
     let mut tbls = TblSlot::new();
     let tbl = find_tbl(pid, &mut tbls)?;
     if !tbl.fds.used(fd) { return None; }
@@ -4863,11 +4986,14 @@ struct ProcFdTable {
     /// out of the map. A caller that looked it up before that and locked it
     /// after must not install anything here (`TblSlot::holds`).
     dead:  bool,
+    /// More than one task uses this table, or did (threads, CLONE_FILES). Set before the second one can run and never
+    /// cleared: any descriptor may be in use by another task (`fd_pos_lock`).
+    multi: bool,
 }
 
 impl ProcFdTable {
     fn new(pid: u32) -> Self {
-        Self { pid, owner: pid, fds: FdVec::new(), limit: DEFAULT_NOFILE_CUR, dead: false }
+        Self { pid, owner: pid, fds: FdVec::new(), limit: DEFAULT_NOFILE_CUR, dead: false, multi: false }
     }
 
     /// The exclusive upper bound for new descriptor numbers.
@@ -6523,7 +6649,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32) -> Message {
             r
         }
         VFS_READ         => handle_read(caller_pid, arg(msg,0) as usize,
-                                         arg(msg,1) as usize, arg(msg,2) as usize),
+                                         arg(msg,1) as usize, arg(msg,2) as usize, None),
         VFS_WRITE        => handle_write_wait(caller_pid, arg(msg,0) as usize,
                                           arg(msg,1) as usize, arg(msg,2) as usize, arg(msg,3), None),
         VFS_PREAD        => handle_pio(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize,
@@ -11837,7 +11963,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
     }
 }
 
-fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Message {
+/// `at` (tmpfs files only): read there and leave the description's offset alone (pread).
+fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usize>) -> Message {
     if count == 0 { return val_reply(0); }
     let mut tbls = TblSlot::new();
     let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
@@ -11952,7 +12079,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Message {
                 VnodeKind::DevStdio { .. } | VnodeKind::DevVt { .. });
             drop(tbls);
             if !target_ok { return err_reply(-9); }
-            handle_read(pid, 0, buf_ptr, count)
+            handle_read(pid, 0, buf_ptr, count, None)
         }
         VnodeKind::DevFb { pos } => {
             let base = FB_BASE.load(atomic::Ordering::SeqCst);
@@ -12071,7 +12198,8 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Message {
         VnodeKind::TmpFile { .. } => {
             let kind = tbl.fds[fd].kind;
             let idx = tmp_idx_of(&kind);
-            let cur = tmp_pos_get(&kind);
+            let cur = at.unwrap_or_else(|| tmp_pos_get(&kind));
+            let id = tbl.fds[fd].ofd;
             drop(tbls);
             let mut tmp = TMP_FILES.lock();
             // `entry.len` is the EOF for every regular file. A read is served
@@ -12100,12 +12228,8 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Message {
                 tmp[idx].atime = now;
             }
             drop(tmp);
-            let mut tbls2 = TblSlot::new();
-            if let Some(tbl2) = find_tbl(pid, &mut tbls2) {
-                if tbl2.fds.used(fd) {
-                    tmp_pos_set(&mut tbl2.fds[fd].kind, cur + n);
-                }
-            }
+            if at.is_some() { return val_reply(n as u64); }
+            tmp_pos_store(pid, fd, id, kind, cur + n);
             val_reply(n as u64)
         }
         VnodeKind::EventFd { slot } => {
@@ -12265,7 +12389,8 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize) -> Message {
     }
 }
 
-/// Positional read/write on a block-device descriptor, and positional write on a built-in tmpfs file (`ap` as for
+/// Positional read/write on a block-device descriptor or a built-in tmpfs file, and positional write on a file of a
+/// mount that did not take the direct call (`fscore::fast::pwrite`: O_SYNC, `serve.fastw=0`) (`ap` as for
 /// `handle_write`): explicit offset, the
 /// description's `pos` never read or written, so threads sharing one fd cannot
 /// interleave a seek between another's seek and I/O. The access checks are
@@ -12279,9 +12404,14 @@ fn handle_pio(pid: u32, fd: usize, buf_ptr: usize, count: usize, off: u64, write
     let d = match tbl.fds[fd].kind {
         VnodeKind::BlockDev { dev, .. } => dev,
         // The write may sleep for memory: a seek, write, seek back would let another thread move the offset meanwhile.
-        VnodeKind::TmpFile { .. } if write => {
+        VnodeKind::TmpFile { .. } => {
             drop(tbls);
+            if !write { return handle_read(pid, fd, buf_ptr, count, Some(off as usize)); }
             return handle_write_wait(pid, fd, buf_ptr, count, ap, Some(off as usize));
+        }
+        VnodeKind::MountedFile { .. } if write => {
+            drop(tbls);
+            return handle_write(pid, fd, buf_ptr, count, ap, Some(off as usize));
         }
         _ => return make_reply(ERR_NOT_POSITIONAL),
     };
@@ -12307,8 +12437,8 @@ fn handle_write_wait(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64,
 }
 
 /// `ap` is the per-call append override of pwritev2 (arg 3): 1 = RWF_NOAPPEND,
-/// 2 = RWF_APPEND, 0 = follow the descriptor's O_APPEND. `at` (tmpfs files only): write there and leave the
-/// description's offset alone (pwrite).
+/// 2 = RWF_APPEND, 0 = follow the descriptor's O_APPEND. `at` (files of tmpfs and of mounts): write there and leave
+/// the description's offset alone (pwrite).
 fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: Option<usize>) -> Message {
     if count == 0 { return val_reply(0); }
     let mut tbls = TblSlot::new();
@@ -12465,6 +12595,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             let kind = tbl.fds[fd].kind;
             let idx = tmp_idx_of(&kind);
             let append = match ap { 1 => false, 2 => true, _ => tbl.fds[fd].flags & O_APPEND != 0 };
+            let id = tbl.fds[fd].ofd;
             drop(tbls);
             let ofd = match kind { VnodeKind::TmpFile { ofd, .. } => ofd, _ => 0 };
             // A writable /proc/<tid>/comm snapshot: the bytes are the new name.
@@ -12809,12 +12940,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             drop(vmos);
             drop(tmp);
             if at.is_some() { return val_reply(n as u64); }
-            let mut tbls2 = TblSlot::new();
-            if let Some(tbl2) = find_tbl(pid, &mut tbls2) {
-                if tbl2.fds.used(fd) {
-                    tmp_pos_set(&mut tbl2.fds[fd].kind, new_pos);
-                }
-            }
+            tmp_pos_store(pid, fd, id, kind, new_pos);
             val_reply(n as u64)
         }
         VnodeKind::EventFd { slot } => {
@@ -12938,13 +13064,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             let sync_kind = if fl & 0o4010000 == 0o4010000 { FSYNC_KIND_FILE }
                 else if fl & 0o10000 != 0 { FSYNC_KIND_DATA } else { 0 };
             drop(tbls);
-            let mut proxy = Message::empty();
-            proxy.tag = VFS_WRITE;
-            proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
-            proxy.data[8..16].copy_from_slice(&(buf_ptr as u64).to_le_bytes());
-            proxy.data[16..24].copy_from_slice(&(count as u64).to_le_bytes());
-            proxy.data[24..32].copy_from_slice(&(append as u64).to_le_bytes());
-            let r = call_port(port, proxy);
+            let r = mount_write_msg(port, file_id, buf_ptr, count, append, at.map(|o| o as u64));
             if sync_kind != 0 && reply_val(&r) > 0 {
                 let mut fs = Message::empty();
                 fs.tag = VFS_FSYNC;
@@ -12957,6 +13077,16 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
         }
         _ => err_reply(-9),
     }
+}
+
+/// A write to open file `file_id` of the mount at `port` as a message: at its own position, or at `at`, which leaves
+/// that alone.
+fn mount_write_msg(port: u32, file_id: u32, buf: usize, count: usize, append: bool, at: Option<u64>) -> Message {
+    let mut m = Message::empty();
+    m.tag = if at.is_some() { VFS_PWRITE } else { VFS_WRITE };
+    let args = [file_id as u64, buf as u64, count as u64, at.unwrap_or(append as u64), append as u64];
+    for (i, a) in args[..if at.is_some() { 5 } else { 4 }].iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&a.to_le_bytes()); }
+    call_port(port, m)
 }
 
 /// Lane playcost: close/dup counts by descriptor kind (`# fdclose`/`# fddup`
@@ -13052,13 +13182,17 @@ fn handle_close(pid: u32, fd: usize) -> Message {
 }
 
 fn handle_lseek(pid: u32, fd: usize, offset: i64, whence: u32) -> Message {
+    lseek_in(&mut TblSlot::new(), pid, fd, offset, whence)
+}
+
+/// [`handle_lseek`] with the caller's table slot, which may already hold the table.
+fn lseek_in(tbls: &mut TblSlot, pid: u32, fd: usize, offset: i64, whence: u32) -> Message {
     const SEEK_SET: u32 = 0;
     const SEEK_CUR: u32 = 1;
     const SEEK_END: u32 = 2;
     const SEEK_DATA: u32 = 3;
     const SEEK_HOLE: u32 = 4;
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
+    let tbl = match find_tbl(pid, tbls) { Some(t) => t, None => return err_reply(-9) };
     if !tbl.fds.used(fd) { return err_reply(-9); }
     // A directory's cursor and a static file's offset are the description's
     // (`desc_pos`), so the seek moves every dup/fork copy along with it.
@@ -13178,7 +13312,7 @@ fn handle_lseek(pid: u32, fd: usize, offset: i64, whence: u32) -> Message {
         }
         VnodeKind::MountedFile { port, file_id } => {
             let port = *port; let file_id = *file_id;
-            drop(tbls);
+            tbls.release();
             let mut proxy = Message::empty();
             proxy.tag = VFS_LSEEK;
             proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
@@ -13509,7 +13643,7 @@ pub fn copy_fd_table(src_pid: u32, dst_key: u32, owner: u32) -> bool {
     let copied = {
         let mut tbls = TblSlot::new();
         let parent = match find_tbl(src_pid, &mut tbls) { Some(t) => t, None => return false };
-        let child = ProcFdTable { pid: dst_key, owner, fds: parent.fds.clone(), limit: parent.limit, dead: false };
+        let child = ProcFdTable { pid: dst_key, owner, fds: parent.fds.clone(), limit: parent.limit, dead: false, multi: false };
         let entries: alloc::vec::Vec<FdEntry> = child.fds.iter_used().map(|(_, e)| *e).collect();
         let child: FdTableRef = alloc::sync::Arc::new(FdTableLock::new_typed(child));
         let stale = FD_TABLES.lock().map.insert(dst_key, child);

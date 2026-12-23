@@ -768,24 +768,15 @@ fn disk_write(idx: usize, off: u64, buf: &[u8]) -> bool {
 fn backing_read(kind: VnodeKind, off: u64, buf: &mut [u8]) -> bool {
     match kind {
         VnodeKind::MountedFile { port, file_id } => {
-            let mut seek = Message::empty();
-            seek.tag = VFS_LSEEK;
-            seek.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
-            seek.data[8..16].copy_from_slice(&off.to_le_bytes());
-            seek.data[16..24].copy_from_slice(&0u64.to_le_bytes()); // SEEK_SET
-            if reply_val(&call_port(port, seek)) < 0 { return false; }
+            // Positional: requests on one loop device run at the same time, all on this one open file.
             let mut done = 0usize;
             while done < buf.len() {
-                let mut rd = Message::empty();
-                rd.tag = VFS_READ;
-                rd.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
-                rd.data[8..16]
-                    .copy_from_slice(&(buf.as_mut_ptr() as u64 + done as u64).to_le_bytes());
-                rd.data[16..24].copy_from_slice(&((buf.len() - done) as u64).to_le_bytes());
-                let n = reply_val(&call_port(port, rd));
-                if n < 0 { return false; }
-                if n == 0 { break; } // hole / EOF: the zeros already in `buf`
-                done += n as usize;
+                match fscore::fast::pread(port, file_id as u64, unsafe { buf.as_mut_ptr().add(done) }, buf.len() - done,
+                                          off + done as u64, sched::current_pid()) {
+                    Some(0) => break, // hole / EOF: the zeros already in `buf`
+                    Some(n) if n > 0 => done += n as usize,
+                    _ => return false,
+                }
             }
             true
         }
@@ -803,21 +794,12 @@ fn backing_read(kind: VnodeKind, off: u64, buf: &mut [u8]) -> bool {
 fn backing_write(kind: VnodeKind, off: u64, buf: &[u8]) -> bool {
     match kind {
         VnodeKind::MountedFile { port, file_id } => {
-            let mut seek = Message::empty();
-            seek.tag = VFS_LSEEK;
-            seek.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
-            seek.data[8..16].copy_from_slice(&off.to_le_bytes());
-            seek.data[16..24].copy_from_slice(&0u64.to_le_bytes());
-            if reply_val(&call_port(port, seek)) < 0 { return false; }
             let mut done = 0usize;
             while done < buf.len() {
-                let mut wr = Message::empty();
-                wr.tag = VFS_WRITE;
-                wr.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
-                wr.data[8..16]
-                    .copy_from_slice(&(buf.as_ptr() as u64 + done as u64).to_le_bytes());
-                wr.data[16..24].copy_from_slice(&((buf.len() - done) as u64).to_le_bytes());
-                let n = reply_val(&call_port(port, wr));
+                let (p, left, at) = (unsafe { buf.as_ptr().add(done) }, buf.len() - done, off + done as u64);
+                // None: the mount takes this write only as a message (`serve.fastw=0`, an owner-gated mount), positional too.
+                let n = fscore::fast::pwrite(port, file_id as u64, p, left, at, false, sched::current_pid())
+                    .unwrap_or_else(|| reply_val(&mount_write_msg(port, file_id, p as usize, left, false, Some(at))) as isize);
                 if n <= 0 { return false; }
                 done += n as usize;
             }
