@@ -174,7 +174,9 @@ pub(super) fn rd<const N: usize>(arg: usize) -> Result<[u8; N], isize> {
     if unsafe { ua::copy_from_user(b.as_mut_ptr(), arg, N) } != 0 { Err(EFAULT) } else { Ok(b) }
 }
 pub(super) fn rd_vec(arg: usize, n: usize) -> Result<Vec<u8>, isize> {
-    let mut b = alloc::vec![0u8; n];
+    let mut b = Vec::new();
+    if b.try_reserve_exact(n).is_err() { return Err(ENOMEM); }
+    b.resize(n, 0);
     if n != 0 && unsafe { ua::copy_from_user(b.as_mut_ptr(), arg, n) } != 0 { Err(EFAULT) } else { Ok(b) }
 }
 pub(super) fn wr(arg: usize, b: &[u8]) -> isize {
