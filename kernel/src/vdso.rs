@@ -488,6 +488,8 @@ pub fn publish() {
         _ => st & 2 != 0,
     };
     let enabled = st & 1 != 0 && trusted;
+    // The timer interrupt publishes too (pvclock::watch): it must not land on a writer of its own CPU.
+    let irq = sched::ksync::irq_save();
     while WRITER.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { core::hint::spin_loop(); }
     unsafe {
         let seq = &*(v as *const core::sync::atomic::AtomicU32);
@@ -504,6 +506,7 @@ pub fn publish() {
         seq.store(s.wrapping_add(2), Ordering::Release);
     }
     WRITER.store(false, Ordering::Release);
+    sched::ksync::irq_restore(irq);
 }
 
 /// Map the data page and the image into a fresh address space; returns the

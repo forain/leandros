@@ -40,6 +40,7 @@ pub mod syscall;
 #[cfg(target_arch = "x86_64")]
 pub mod timer;
 pub mod pvclock;
+mod pvwatch;
 pub mod steal;
 
 /// A CPU leaving this kernel for good (kexec, reboot, panic halt): stop the

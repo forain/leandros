@@ -286,6 +286,7 @@ Kernel command-line knobs (`[iwlwifi] QoS/HT: …` in the boot log shows which a
 | `iwlwifi.htrate=0` | on | HT association, legacy TX rates |
 | `iwlwifi.txsgi=0\|1` | unset | short guard interval, tri-state and honoured by the rate-control column search: unset lets it try SGI when the AP receives it (HT only; VHT 80 stays long GI), `1` starts on SGI, `0` never uses it |
 | `iwlwifi.txmimo=0` | on | two-stream TX is on at both bands since lanes iwl5g and iwlmimo24 (2026-11-21; 2.4 GHz HT20 TX went from 35 to 59 Mbit/s on the laptop); `0` turns it off everywhere. It was opt-in (`txmimo=1`, MCS 12–15) because Bluetooth coexistence shares an antenna |
+| `iwlwifi.rscol=0` | on | rate control stays in its column instead of also trying short GI and two streams |
 | `iwlwifi.vht=0` / `iwlwifi.vhttx=0` | on / on | VHT at 80 MHz on 5 GHz where the AP and NVM allow it / VHT TX rates on a VHT link (5 GHz VHT80 2x2 verified on the laptop; TX had been stuck at HT40 single stream) |
 | `iwlwifi.tx40=0` | on | on a 40 MHz link, transmit HT at 20 MHz (receive stays 40 MHz) |
 | `iwlwifi.txstbc=0`, `iwlwifi.txldpc=0` | on | no STBC / no LDPC on transmit |
