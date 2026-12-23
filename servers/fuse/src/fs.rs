@@ -156,6 +156,11 @@ impl FuseFs {
         self.request(op, nodeid, Some(other.0), cr, parts, &Wait::default())
     }
 
+    /// [`call2`](Self::call2) of a rename: the caller learns what the server did, also when it is being killed.
+    fn call_sent(&self, op: u32, nodeid: u64, other: Ino, cr: &Cr, parts: &[&[u8]]) -> R<Vec<u8>> {
+        self.request(op, nodeid, Some(other.0), cr, parts, &Wait { sent: true, ..Wait::default() })
+    }
+
     /// Both nodes stay held until the daemon has answered, whatever becomes of the caller (`MustFinish`), also when the caller stops waiting before that (`answered`).
     fn request(&self, op: u32, nodeid: u64, other: Option<u64>, cr: &Cr, parts: &[&[u8]], how: &Wait) -> R<Vec<u8>> {
         let _stay = kenv::MustFinish::new();
@@ -675,12 +680,12 @@ impl InodeOps for FuseFs {
         if !valid_name(on) || !valid_name(nn) { return Err(EINVAL); }
         let cr = Self::cr(cx);
         if f.0 == 0 {
-            self.call2(RENAME, od.0, nd, &cr, &[&nd.0.to_le_bytes(), &nul(on), &nul(nn)]).map(|_| ())
+            self.call_sent(RENAME, od.0, nd, &cr, &[&nd.0.to_le_bytes(), &nul(on), &nul(nn)]).map(|_| ())
         } else {
             if self.no_rename2.load(Relaxed) { return Err(EINVAL); }
             let mut h = [0u8; 16];
             p64(&mut h, 0, nd.0); p32(&mut h, 8, f.0);
-            match self.call2(RENAME2, od.0, nd, &cr, &[&h, &nul(on), &nul(nn)]) {
+            match self.call_sent(RENAME2, od.0, nd, &cr, &[&h, &nul(on), &nul(nn)]) {
                 Err(e) if e == ENOSYS => { self.no_rename2.store(true, Relaxed); Err(EINVAL) }
                 r => r.map(|_| ()),
             }

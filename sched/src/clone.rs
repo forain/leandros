@@ -546,6 +546,9 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             }
         };
 
+        // A new mount namespace has copies of the mounts: what the parent holds is not on them.
+        let (cwd, root) = if opts.mntns != 0 { (super::own_fs_path(cwd), super::own_fs_path(root)) } else { (cwd, root) };
+
         // fork() duplicates the whole process, TLS included — unlike
         // clone_thread's fresh `child_tls`, the child must keep running with
         // the exact same TLS base the parent had at the moment of the fork

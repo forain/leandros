@@ -313,6 +313,8 @@ impl Conn {
         self.queue(unique | 1, INTERRUPT, None, m)
     }
 }
+/// How long the end of a process waits for the answer to a request that is `Wait::sent`.
+const SENT_NS: u64 = 10_000_000_000;
 /// How long the write-back of a process that ends still waits for one answer, as long as the daemon answers anything at all.
 const EXIT_GRACE_NS: u64 = 1_000_000_000;
 
@@ -324,6 +326,8 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
     // The daemon was told about a signal (once is enough).
     let mut told = false;
     let start = kenv::monotonic_ns();
+    // When the process was first seen to end (`how.sent`).
+    let mut ending = 0;
     loop {
         if let Some(r) = take_reply(ci, gen, unique) { return r.map_err(Fail::from); }
         // Written pages: no signal, only the end of the process, and that after a moment. The answer is awaited by others.
@@ -334,6 +338,7 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
                 cn.stalled == cn.nreplies
             })
         });
+        if end && ending == 0 { ending = kenv::monotonic_ns(); }
         if end || !how.nosig && !how.quiet && !told && kenv::has_signal() {
             // The request leaves the queue here and is freed after the lock.
             let mut _unread = None;
@@ -345,6 +350,7 @@ pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Re
                 if cn.dead || cn.replies.iter().any(|r| r.0 == unique) { continue; }
                 let Some(i) = cn.inflight.iter().position(|e| e.unique == unique) else { return Err(Fail::from(-4)) };
                 let at = cn.pending.iter().position(|r| u64_at(r, 8) == unique);
+                let end = end && !(how.sent && at.is_none() && kenv::monotonic_ns() - ending < SENT_NS);
                 match at {
                     Some(k) if end && !how.keep => { _unread = cn.pending.remove(k); cn.inflight.remove(i); }
                     _ => {

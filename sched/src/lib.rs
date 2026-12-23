@@ -4078,7 +4078,7 @@ pub fn current_rooted() -> bool {
 static ANY_ROOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Rewrite the root and cwd of every task in mount namespace `mntns` through
-/// `map` (an absolute-path to absolute-path function), as pivot_root requires.
+/// `map` (an absolute-path to absolute-path function), as pivot_root and a renamed directory require.
 /// The run-queue lock is held only to snapshot and to swap pointers: every
 /// allocation (the snapshot vector, the mapped paths) happens outside it, and
 /// a task whose paths changed in between is left alone.
@@ -4107,10 +4107,12 @@ pub fn rebase_fs_paths(mntns: ns::NsId, map: &dyn Fn(&[u8]) -> alloc::vec::Vec<u
     }
     let root_of = |p: &P| -> P {
         let np = match p { Some(a) => map(a), None => return None };
+        if p.as_deref() == Some(&np[..]) { return p.clone(); }
         if np.len() <= 1 { None } else { Some(alloc::sync::Arc::from(&np[..])) }
     };
     let cwd_of = |p: &P| -> P {
         let np = match p { Some(a) => map(a), None => map(b"/") };
+        if p.as_deref() == Some(&np[..]) { return p.clone(); }
         if np.len() <= 1 { None } else { Some(alloc::sync::Arc::from(&np[..])) }
     };
     let mut news: alloc::vec::Vec<(P, P)> = alloc::vec::Vec::new();
@@ -4123,26 +4125,78 @@ pub fn rebase_fs_paths(mntns: ns::NsId, map: &dyn Fn(&[u8]) -> alloc::vec::Vec<u
         for ((pid, r0, c0), (rn, cn)) in snap.iter().zip(news.iter()) {
             if let Some(t) = rq.find_pid_mut(*pid) {
                 let same = |a: &P, b: &P| match (a, b) { (None, None) => true, (Some(x), Some(y)) => alloc::sync::Arc::ptr_eq(x, y), _ => false };
+                for (p, was) in [(rn, r0), (cn, c0)] { if let Some(p) = p.as_ref().filter(|_| !same(p, was)) { fs_name_note(p); } }
                 if same(&t.root, r0) { old.push(core::mem::replace(&mut t.root, rn.clone())); }
                 if same(&t.cwd, c0) { old.push(core::mem::replace(&mut t.cwd, cn.clone())); }
                 fsctx::publish(t);
             }
         }
     }
+    if let Some(hook) = FS_MOVED.get() {
+        for ((_, r0, c0), (rn, cn)) in snap.iter().zip(news.iter()) {
+            for (o, n) in [(r0, rn), (c0, cn)] {
+                if let (Some(o), Some(n)) = (o, n) { if !alloc::sync::Arc::ptr_eq(o, n) { hook(o, n); } }
+            }
+        }
+    }
     drop(old);
+}
+
+/// Told by [`rebase_fs_paths`] which stored path took the place of which, while both are still referenced.
+static FS_MOVED: spin::Once<fn(&alloc::sync::Arc<[u8]>, &alloc::sync::Arc<[u8]>)> = spin::Once::new();
+/// Set where the paths have a directory each that is held open (`vfs.cwdref=1`); only then the functions below have anything to do.
+pub fn set_fs_moved_hook(f: fn(&alloc::sync::Arc<[u8]>, &alloc::sync::Arc<[u8]>)) { let _ = void_root(); FS_MOVED.call_once(|| f); }
+/// The root of a task that is over: an empty directory.
+fn void_root() -> alloc::sync::Arc<[u8]> {
+    static VOID: spin::Once<alloc::sync::Arc<[u8]>> = spin::Once::new();
+    VOID.call_once(|| alloc::sync::Arc::from(&b"/.leandros-void"[..])).clone()
+}
+/// Path objects of its own for a task that moves into another mount namespace: what is held for the old ones is on a mount there.
+pub(crate) fn own_fs_path(p: Option<alloc::sync::Arc<[u8]>>) -> Option<alloc::sync::Arc<[u8]>> {
+    if FS_MOVED.get().is_none() { return p; }
+    p.map(|p| alloc::sync::Arc::from(&p[..]))
+}
+type FsPaths = (Option<alloc::sync::Arc<[u8]>>, Option<alloc::sync::Arc<[u8]>>);
+fn take_fs_paths(t: &mut task::Task, void: &alloc::sync::Arc<[u8]>) -> FsPaths {
+    // It stays below a root, should anything still look one up for it.
+    let root = if t.root.is_some() { t.root.replace(void.clone()) } else { None };
+    let old = (t.cwd.take(), root);
+    fsctx::publish(t);
+    old
+}
+/// Task `pid` is over: it is in no directory any more.
+pub fn fs_paths_leave(pid: Pid) {
+    let void = void_root();
+    let old = RUN_QUEUE.lock().find_pid_mut(pid).map(|t| take_fs_paths(t, &void));
+    drop(old); // free outside RUN_QUEUE
+}
+/// The same for every task that has exited and was not waited for yet.
+pub fn fs_paths_drop_zombies() {
+    let void = void_root();
+    loop {
+        let old = {
+            let mut rq = RUN_QUEUE.lock();
+            let at = rq.live_slots().into_iter().find(|&i| rq.get(i).is_some_and(|t| t.state == TaskState::Zombie
+                && (t.cwd.is_some() || t.root.as_ref().is_some_and(|r| !alloc::sync::Arc::ptr_eq(r, &void)))));
+            at.and_then(|i| rq.get_mut(i)).map(|t| take_fs_paths(t, &void))
+        };
+        if old.is_none() { return; }
+    }
 }
 
 /// Establish `path` (host-absolute) as the calling task's chroot root. A root
 /// of "/" (or empty) is the same as not being chrooted.
-pub fn set_root(path: &[u8]) -> bool {
-    let new: Option<alloc::sync::Arc<[u8]>> =
-        if path.len() <= 1 { None } else { Some(alloc::sync::Arc::from(path)) };
+pub fn set_root(path: &[u8]) -> bool { set_root_arc(alloc::sync::Arc::from(path)) }
+/// [`set_root`] with the very path object that is to be stored.
+pub fn set_root_arc(path: alloc::sync::Arc<[u8]>) -> bool {
+    let new = if path.len() <= 1 { None } else { Some(path) };
     let pid = current_pid();
     let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
     if new.is_some() { ANY_ROOT.store(true, Ordering::Release); }
     let ok = {
         let mut rq = RUN_QUEUE.lock();
         let at = mount_ids_next();
+        if let Some(p) = &new { fs_name_note(p); }
         for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.root, new.clone())); t.fs_at.1 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
@@ -4216,9 +4270,10 @@ pub fn set_nice_for(target: NiceTarget, nice: i8) -> bool {
 }
 
 /// Make `path` (host-absolute, normalised) the calling task's cwd.
-pub fn set_cwd(path: &[u8]) -> bool {
-    let new: Option<alloc::sync::Arc<[u8]>> =
-        if path == b"/" || path.is_empty() { None } else { Some(alloc::sync::Arc::from(path)) };
+pub fn set_cwd(path: &[u8]) -> bool { set_cwd_arc(alloc::sync::Arc::from(path)) }
+/// [`set_cwd`] with the very path object that is to be stored.
+pub fn set_cwd_arc(path: alloc::sync::Arc<[u8]>) -> bool {
+    let new = if path.len() <= 1 { None } else { Some(path) };
     let pid = current_pid();
     let mut old: alloc::vec::Vec<Option<alloc::sync::Arc<[u8]>>> = alloc::vec::Vec::new();
     let ok = {
@@ -4226,10 +4281,80 @@ pub fn set_cwd(path: &[u8]) -> bool {
         // CLONE_FS: the threads of a process (and any CLONE_FS child) share
         // one working directory.
         let at = mount_ids_next();
+        if let Some(p) = &new { fs_name_note(p); }
         for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); t.fs_at.0 = at; fsctx::publish(t); })
     };
     drop(old); // free outside RUN_QUEUE
     ok
+}
+
+/// The names in the working and root directories of the tasks by their hashes, one bit each. In use is the one of the two filters that the
+/// lowest bit of `FS_NAMES_SEQ` says; the other one is filled when the names of tasks that are gone have made it useless.
+static FS_NAMES: [[AtomicU64; 64]; 2] = [const { [const { AtomicU64::new(0) }; 64] }; 2];
+static FS_NAMES_SEQ: AtomicUsize = AtomicUsize::new(0);
+fn fs_name_bit(name: &[u8]) -> (usize, u64) {
+    let h = name.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    let h = h ^ h >> 13;
+    ((h >> 6) as usize % 64, 1 << (h % 64))
+}
+fn fs_name_set(to: &[AtomicU64; 64], path: &[u8]) {
+    for n in path.split(|&c| c == b'/').filter(|n| !n.is_empty()) {
+        let (i, b) = fs_name_bit(n);
+        if to[i].load(Ordering::Relaxed) & b == 0 { to[i].fetch_or(b, Ordering::SeqCst); }
+    }
+}
+/// Before the path is stored, so that a rename that misses it here comes before it. With `RUN_QUEUE` locked until it is stored.
+pub(crate) fn fs_name_note(path: &[u8]) { fs_name_set(&FS_NAMES[FS_NAMES_SEQ.load(Ordering::SeqCst) & 1], path) }
+/// Can a directory called `name` be, or lie above, the working or root directory of a task? False: certainly not.
+#[inline]
+pub fn fs_name_may(name: &[u8]) -> bool {
+    let (i, b) = fs_name_bit(name);
+    loop {
+        let s = FS_NAMES_SEQ.load(Ordering::SeqCst);
+        let r = FS_NAMES[s & 1][i].load(Ordering::SeqCst) & b != 0;
+        if FS_NAMES_SEQ.load(Ordering::SeqCst) == s { return r; }
+    }
+}
+/// Fill the filter anew from the directories that the tasks have.
+fn fs_names_anew() {
+    let rq = RUN_QUEUE.lock();
+    let s = FS_NAMES_SEQ.load(Ordering::SeqCst) + 1;
+    let to = &FS_NAMES[s & 1];
+    for w in to { w.store(0, Ordering::SeqCst); }
+    for t in rq.iter_tasks().filter(|t| t.state != TaskState::Zombie) {
+        for p in [&t.cwd, &t.root].into_iter().flatten() { fs_name_set(to, p); }
+    }
+    FS_NAMES_SEQ.store(s, Ordering::SeqCst);
+    drop(rq);
+}
+
+/// The working and root directories (paths of the task's mount namespace) that have `name` in them, each once. None: no memory.
+pub fn fs_paths_with(name: &[u8]) -> Option<alloc::vec::Vec<(ns::NsId, alloc::sync::Arc<[u8]>)>> {
+    let has = |p: &[u8]| p.split(|&c| c == b'/').any(|n| n == name);
+    let mut v: alloc::vec::Vec<(ns::NsId, alloc::sync::Arc<[u8]>)> = alloc::vec::Vec::new();
+    loop {
+        let mut want = 0;
+        {
+            let rq = RUN_QUEUE.lock();
+            for t in rq.iter_tasks().filter(|t| t.state != TaskState::Zombie) {
+                for p in [&t.cwd, &t.root].into_iter().flatten().filter(|p| has(p)) {
+                    want += 1;
+                    if v.len() < v.capacity() { v.push((t.mntns.id(), p.clone())); }
+                }
+            }
+        }
+        if want <= v.len() { break; }
+        v = alloc::vec::Vec::new();
+        v.try_reserve(want + want / 8 + 8).ok()?;
+    }
+    // Threads and children have most of them in common.
+    v.sort_unstable_by(|a, b| (a.0, &a.1[..]).cmp(&(b.0, &b.1[..])));
+    v.dedup_by(|a, b| a.0 == b.0 && a.1[..] == b.1[..]);
+    if v.is_empty() {
+        static IN_VAIN: AtomicUsize = AtomicUsize::new(0);
+        if IN_VAIN.fetch_add(1, Ordering::Relaxed) % 16 == 15 { fs_names_anew(); }
+    }
+    Some(v)
 }
 
 /// Set the working directory back to `to` if it still is `from`: another thread may have changed it meanwhile.
@@ -4240,6 +4365,7 @@ pub fn restore_cwd(from: &[u8], to: &alloc::sync::Arc<[u8]>) {
     {
         let mut rq = RUN_QUEUE.lock();
         if rq.find_pid(pid).map_or(false, |t| t.cwd.as_deref().unwrap_or(b"/") == from) {
+            fs_name_note(to);
             for_fs_group(&mut rq, pid, |t| { old.push(core::mem::replace(&mut t.cwd, new.clone())); fsctx::publish(t); });
         }
     }

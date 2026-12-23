@@ -25,7 +25,7 @@ extern "C" {
 mod nr {
     pub const READ: i64 = 0; pub const WRITE: i64 = 1; pub const CLOSE: i64 = 3;
     pub const PPOLL: i64 = 271; pub const OPENAT: i64 = 257; pub const GETDENTS64: i64 = 217;
-    pub const MKDIRAT: i64 = 258; pub const UNLINKAT: i64 = 263; pub const MOUNT: i64 = 165;
+    pub const MKDIRAT: i64 = 258; pub const UNLINKAT: i64 = 263; pub const MOUNT: i64 = 165; pub const UMOUNT2: i64 = 166;
     pub const UNSHARE: i64 = 272; pub const CLOCK_GETTIME: i64 = 228;
     pub const SIGPROCMASK: i64 = 14; pub const SIGTIMEDWAIT: i64 = 128;
     pub const MQ_OPEN: i64 = 240; pub const MQ_UNLINK: i64 = 241; pub const MQ_TIMEDSEND: i64 = 242;
@@ -38,7 +38,7 @@ mod nr {
 mod nr {
     pub const READ: i64 = 63; pub const WRITE: i64 = 64; pub const CLOSE: i64 = 57;
     pub const PPOLL: i64 = 73; pub const OPENAT: i64 = 56; pub const GETDENTS64: i64 = 61;
-    pub const MKDIRAT: i64 = 34; pub const UNLINKAT: i64 = 35; pub const MOUNT: i64 = 40;
+    pub const MKDIRAT: i64 = 34; pub const UNLINKAT: i64 = 35; pub const MOUNT: i64 = 40; pub const UMOUNT2: i64 = 39;
     pub const UNSHARE: i64 = 97; pub const CLOCK_GETTIME: i64 = 113;
     pub const SIGPROCMASK: i64 = 135; pub const SIGTIMEDWAIT: i64 = 137;
     pub const MQ_OPEN: i64 = 180; pub const MQ_UNLINK: i64 = 181; pub const MQ_TIMEDSEND: i64 = 182;
@@ -488,6 +488,67 @@ unsafe fn no_descriptor_1005() {
     check(b"it made no queue", may(b"/mqt_nofd", O_RDWR), ENOENT);
 }
 
+/// A mount shows the queues of the namespace it was made in, to everybody, and is empty once that is gone.
+unsafe fn t_mount_ns() {
+    let (mut a, mut b, mut p) = ([0u8; 96], [0u8; 96], [0u8; 96]);
+    let dir = cs(b"/tmp/mqmnt_ns", &mut a);
+    let mq = cs(b"mqueue", &mut b);
+    let inner = cs(b"/tmp/mqmnt_ns/mqt_inner", &mut p);
+    sc(nr::MKDIRAT, [AT_FDCWD, dir, 0o755, 0, 0, 0]);
+    mq_unlink(b"/mqt_outer");
+    let outer = mq_open(b"/mqt_outer", O_CREAT | O_RDWR, Some((2, 8)));
+    let k = fork();
+    if k == 0 {
+        if sc(nr::UNSHARE, [0x0800_0000, 0, 0, 0, 0, 0]) != 0 { _exit(1); }
+        if mq_open(b"/mqt_inner", O_CREAT | O_EXCL | O_RDWR, Some((1, 4))) < 0 { _exit(2); }
+        if sc(nr::MOUNT, [mq, dir, mq, 0, 0, 0]) != 0 { _exit(3); }
+        if !list_dir(b"/tmp/mqmnt_ns", b"mqt_inner") || list_dir(b"/tmp/mqmnt_ns", b"mqt_outer") { _exit(4); }
+        if !list_dir(b"/dev/mqueue", b"mqt_outer") || list_dir(b"/dev/mqueue", b"mqt_inner") { _exit(5); }
+        // The parent removes the queue by its path.
+        let end = now_ns() + 5_000_000_000;
+        loop {
+            let q = mq_open(b"/mqt_inner", O_RDONLY, None);
+            if q == ENOENT { break; }
+            if q >= 0 { close(q); }
+            if now_ns() > end { _exit(6); }
+        }
+        _exit(0);
+    }
+    let end = now_ns() + 5_000_000_000;
+    let mut seen = false;
+    while !seen && now_ns() < end { seen = list_dir(b"/tmp/mqmnt_ns", b"mqt_inner"); }
+    truth(b"a mount shows its own namespace to others", seen && !list_dir(b"/tmp/mqmnt_ns", b"mqt_outer"));
+    check(b"unlink there through the mount", sc(nr::UNLINKAT, [AT_FDCWD, inner, 0, 0, 0, 0]), 0);
+    let mut st = 0; waitpid(k, &mut st, 0);
+    check(b"child: its mount and /dev/mqueue", ((st >> 8) & 0xff) as i64, 0);
+    // The last namespace goes a moment after its last process.
+    let end = now_ns() + 3_000_000_000;
+    let mut r;
+    loop {
+        r = sc(nr::OPENAT, [AT_FDCWD, inner, O_CREAT | O_RDWR, 0o600, 0, 0]);
+        if r >= 0 { close(r); sc(nr::UNLINKAT, [AT_FDCWD, inner, 0, 0, 0, 0]); }
+        if r < 0 || now_ns() > end { break; }
+    }
+    check(b"no new queue once the namespace is gone", r, EACCES);
+    check(b"umount it", sc(nr::UMOUNT2, [dir, 0, 0, 0, 0, 0]), 0);
+    close(outer); mq_unlink(b"/mqt_outer");
+    // Many namespaces, one after the other: each mount has the queues of its own only.
+    let k = fork();
+    if k == 0 {
+        for i in 0..200 {
+            if sc(nr::UNSHARE, [0x0800_0000, 0, 0, 0, 0, 0]) != 0 { _exit(1); }
+            let made = i % 2 == 0;
+            if made { let q = mq_open(b"/mqt_inner", O_CREAT | O_EXCL | O_RDWR, Some((1, 4))); if q < 0 { _exit(2); } close(q); }
+            if sc(nr::MOUNT, [mq, dir, mq, 0, 0, 0]) != 0 { _exit(3); }
+            if list_dir(b"/tmp/mqmnt_ns", b"mqt_inner") != made { _exit(4); }
+            if sc(nr::UMOUNT2, [dir, 0, 0, 0, 0, 0]) != 0 { _exit(5); }
+        }
+        _exit(0);
+    }
+    let mut st = 0; waitpid(k, &mut st, 0);
+    check(b"200 namespaces in a row", ((st >> 8) & 0xff) as i64, 0);
+}
+
 /// The queues of an IPC namespace go with it: neither a limit nor a later namespace sees them.
 unsafe fn t_dead_namespaces() {
     let mut bad = 0;
@@ -635,6 +696,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
     t_poll();
     t_notify();
     t_ipcns();
+    t_mount_ns();
     t_fs();
     t_proc();
     t_permissions();
