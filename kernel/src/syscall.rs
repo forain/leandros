@@ -17034,8 +17034,9 @@ fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, err: &mut isize, hop: &mut Op
         v.extend_from_slice(rest);
         let mut mnt = HopMnt::Look;
         let t = if cross {
-            // Another namespace's tree: translate through it (fail closed).
-            match vfs::mnt::translate(tm, &v) {
+            // Another namespace's tree: translate through it (fail closed). What names the hidden pool by itself is ENOENT; a
+            // file on a tmpfs of that tree has its backing path there.
+            match vfs::mnt::translate(tm, &v).filter(|_| !vfs::mnt::is_sb_path(&v)) {
                 Some(x) => { *crossed |= x.flags & vfs::mnt::MNT_NOSUID != 0; mnt = HopMnt::Other((tm, x.mnt_id, x.flags), v.len() > 1 && x.ns_prefix_len == v.len()); x.backing }
                 None => return Some(b"/.leandros-hidden".to_vec()),
             }
@@ -17050,8 +17051,6 @@ fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, err: &mut isize, hop: &mut Op
             }
         };
         *hop = Some(ProcHop { ns: v, mnt });
-        // Another namespace's tree: a path into its hidden pool is never handed out (ENOENT).
-        if cross && vfs::mnt::is_sb_path(&t) { *hop = None; return Some(b"/.leandros-hidden".to_vec()); }
         cur = Some(t);
     }
     cur
