@@ -1550,7 +1550,7 @@ fn main() {
                             "mapaccess" => if !procs { map::access(&mut o, d); },
                             "openmode" => if !procs { mode::modes(&mut o, d); },
                             "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
-                            "lockwait" => if !procs { lock::waits(&mut o, d); },
+                            "lockwaits" => if !procs { lockwait::waits(&mut o, d); },
                             "kstore" => if !procs { seal::stores(&mut o); },
                             "tidwords" => if !procs { seal::tid_words(&mut o, d); seal::tid_race(&mut o, d); },
                             "forkstall" => if !procs { stall::fork_stall(&mut o); },
