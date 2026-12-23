@@ -335,7 +335,8 @@ pub(crate) fn id_offs(b: &[u8], meta_uuid: bool) -> Option<(Option<usize>, usize
 /// The LSN of the block read from `daddr`, when it really is metadata of this filesystem at this place. A freed
 /// block can hold old file data (an image of another XFS volume, or a copy of this one's metadata) that
 /// has a known magic: its LSN field says nothing about the change to replay, and trusting it would drop the change.
-/// The address is checked as well as the uuid: a block that names another place was not written here by the log.
+/// The address is checked as well as the uuid: a block that names another place was not written here by the log. (Stricter than
+/// Linux's recovery, which asks for less; a change that is applied although it was home already does no harm.)
 fn own_lsn(sb: &Superblock, daddr: u64, b: &[u8]) -> Option<u64> {
     let meta_uuid = sb.features_incompat & xfs_core::feature::INCOMPAT_META_UUID != 0;
     let (bo, uo) = id_offs(b, meta_uuid)?;

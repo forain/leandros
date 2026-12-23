@@ -53,7 +53,8 @@ pub fn data_convert_op<D: LogDev>(xl: &mut XLog<D>, ino: u64, off: u64, len: u64
 }
 /// The same with several ranges in one transaction (scattered dirty pages).
 pub fn data_convert_ranges<D: LogDev>(xl: &mut XLog<D>, ino: u64, rs: &[(u64, u64)]) -> Result<()> {
-    let res = fork_res(xl, ino, 65536, 4)?;
+    // (as `DataIo::convert_step`: a piece can become two more extents)
+    let res = fork_res(xl, ino, 65536, 2 * rs.len())?;
     let mut tp = xl.trans_alloc_blocks(res, resv::data_convert(xl, ino, rs.len() as u64)?, Resv::Pool)?;
     let mut d = Dfops::new();
     let mut fk = load(xl, &mut tp, ino)?;

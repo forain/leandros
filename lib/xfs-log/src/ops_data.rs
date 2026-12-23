@@ -449,7 +449,8 @@ impl DataIo {
             // write-back is what frees memory, so it must get on when none is left
             buf.clear();
             while buf.try_reserve_exact((j - i) * self.bs).is_err() {
-                if (j - i) * self.bs <= WRITE_MIN {
+                // (a single block cannot be cut, however large it is)
+                if j - i == 1 || (j - i) * self.bs <= WRITE_MIN {
                     return Err(LogError::NoMemory);
                 }
                 j = i + (j - i).div_ceil(2);
