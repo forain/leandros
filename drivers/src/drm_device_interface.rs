@@ -1480,7 +1480,7 @@ struct drm_virtgpu_context_init {
     ctx_set_params: u64,
 }
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use alloc::vec;
 use alloc::collections::VecDeque;
@@ -2453,7 +2453,7 @@ pub fn drm_release_open(open_id: u32) {
     // Its property blobs.
     {
         let mut own = BLOB_OWNERS.lock();
-        let ids: Vec<u32> = own.iter().filter(|(_, o)| o.0 == open_id).map(|(&id, _)| id).collect();
+        let ids: Vec<u32> = own.map.iter().filter(|(_, o)| o.0 == open_id).map(|(&id, _)| id).collect();
         for id in ids { prop_blob_drop(&mut own, id); }
     }
 
@@ -2914,8 +2914,10 @@ fn fb_set_resource_id(handle: u32, res_id: u32) {
 // to go. The console reclaim that follows a close (or the compositor's next
 // present) re-points it.
 
-/// Framebuffers one open may have.
-const FBS_PER_OPEN: usize = 4096;
+/// Framebuffers one user may have.
+const FBS_PER_USER: usize = 16384;
+/// How many each user has. Leaf lock.
+static FB_USERS: Mutex<crate::drm_quota::Users> = Mutex::new(crate::drm_quota::Users::new());
 
 /// Framebuffers removed while they were the live scanout (scanout disabled).
 static FB_SCANOUT_DISABLES: AtomicU64 = AtomicU64::new(0);
@@ -3022,7 +3024,7 @@ fn fb_release_open(open_id: u32) {
         gone
     };
     FB_SWEPT.fetch_add(gone.len() as u64, Ordering::Relaxed);
-    for fb in &gone { fb_unref_all(fb); }
+    for fb in &gone { FB_USERS.lock().sub(fb.uid, 1); fb_unref_all(fb); }
     ext_fb_destroy(&ext);
 }
 
@@ -4249,25 +4251,38 @@ pub fn blob_map_cache_type(phys: u64) -> u32 {
 // from later commits, so they must outlive the ioctl that created them.
 static BLOBS: Mutex<BTreeMap<u32, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
-/// Property blobs clients created: id -> (open, bytes). They end with their
-/// open and only it destroys them; the kernel's own blobs are not in here.
-/// Lock order: before `BLOBS`.
-static BLOB_OWNERS: Mutex<BTreeMap<u32, (u32, usize)>> = Mutex::new(BTreeMap::new());
+/// Property blobs clients created. They end with their open and only it
+/// destroys them; the kernel's own blobs are not in here. Lock order: before `BLOBS`.
+static BLOB_OWNERS: Mutex<PropOwners> = Mutex::new(PropOwners { map: BTreeMap::new(), kept: Vec::new(), users: crate::drm_quota::Users::new() });
+
+struct PropOwners {
+    /// id -> (open, bytes, user)
+    map: BTreeMap<u32, (u32, usize, u32)>,
+    /// Those without an open that are still some CRTC's mode.
+    kept: Vec<u32>,
+    /// Bytes per user.
+    users: crate::drm_quota::Users,
+}
+
 /// Take blob `id` from its creator. One that is a CRTC's current mode stays
 /// readable (owner 0) until the CRTC has another, as the mode state's own
 /// reference does in Linux.
-fn prop_blob_drop(own: &mut BTreeMap<u32, (u32, usize)>, id: u32) {
-    if let Some(o) = own.get_mut(&id) { o.0 = 0; }
+fn prop_blob_drop(own: &mut PropOwners, id: u32) {
+    let PropOwners { map, kept, users } = own;
+    if let Some(o) = map.get_mut(&id) {
+        if o.0 != 0 { o.0 = 0; kept.push(id); }
+    }
     let mut blobs = BLOBS.lock();
-    own.retain(|k, o| {
-        let keep = o.0 != 0 || CRTC_MODE_BLOB.iter().any(|b| b.load(Ordering::Relaxed) == *k);
-        if !keep { blobs.remove(k); }
-        keep
+    kept.retain(|k| {
+        if CRTC_MODE_BLOB.iter().any(|b| b.load(Ordering::Relaxed) == *k) { return true; }
+        if let Some((_, bytes, uid)) = map.remove(k) { users.sub(uid, bytes); }
+        blobs.remove(k);
+        false
     });
 }
 
-/// Bytes of property blobs one open may hold (each counts as 256 at least).
-const PROP_BLOB_BYTES_PER_OPEN: usize = 16 << 20;
+/// Bytes of property blobs one user may hold (each counts as 256 at least).
+const PROP_BLOB_BYTES_PER_USER: usize = 16 << 20;
 static NEXT_BLOB_ID: AtomicU32 = AtomicU32::new(0x1000);
 
 /// True once a client has taken DRM_CLIENT_CAP_ATOMIC. The legacy handlers stay
@@ -4716,6 +4731,8 @@ struct SyncObj {
     /// `open_may_reach` so there is one ownership rule in this file and not
     /// two that can drift.
     owner: u32,
+    /// The user it counts for (`SyncObjs::users`).
+    uid: u32,
     /// Binary: NULL / a signalled stub / one fence. Timeline: the point chain.
     payload: Payload,
     /// Live references. One per handle. The second reference a
@@ -4730,7 +4747,21 @@ struct SyncObj {
 /// Syncobj handles. A namespace of its own, disjoint from GEM handles by
 /// definition (upstream keeps a separate idr per `drm_file`), so this starts at
 /// 1 and does not have to dodge `NEXT_BLOB_HANDLE`.
-static SYNCOBJS: Mutex<BTreeMap<u32, SyncObj>> = Mutex::new(BTreeMap::new());
+static SYNCOBJS: Mutex<SyncObjs> = Mutex::new(SyncObjs { map: BTreeMap::new(), opens: BTreeSet::new(), users: crate::drm_quota::Users::new() });
+
+/// The sync objects by handle, those of each open, and how many each user has:
+/// neither a create nor a close looks at the objects of others.
+struct SyncObjs {
+    map: BTreeMap<u32, SyncObj>,
+    /// (open, handle)
+    opens: BTreeSet<(u32, u32)>,
+    users: crate::drm_quota::Users,
+}
+
+/// Objects come and go only through `syncobj_create` and `syncobj_put`.
+impl ::core::ops::Deref for SyncObjs { type Target = BTreeMap<u32, SyncObj>; fn deref(&self) -> &Self::Target { &self.map } }
+impl ::core::ops::DerefMut for SyncObjs { fn deref_mut(&mut self) -> &mut Self::Target { &mut self.map } }
+
 static NEXT_SYNCOBJ_HANDLE: AtomicU32 = AtomicU32::new(1);
 
 /// Highest retired fence id. Lock-free so an ISR can publish into it. See
@@ -4843,11 +4874,14 @@ fn syncobj_herd() -> bool {
 /// Drop one reference on `handle`, removing it at zero. Takes the map the
 /// caller already holds: this is called from teardown loops and from DESTROY,
 /// and re-locking inside would be a nested acquisition of a leaf lock.
-fn syncobj_put(map: &mut BTreeMap<u32, SyncObj>, handle: u32) {
-    if let Some(s) = map.get_mut(&handle) {
-        s.refs = s.refs.saturating_sub(1);
-        if s.refs == 0 { map.remove(&handle); }
-    }
+fn syncobj_put(t: &mut SyncObjs, handle: u32) {
+    let Some(s) = t.map.get_mut(&handle) else { return };
+    s.refs = s.refs.saturating_sub(1);
+    if s.refs != 0 { return; }
+    let (owner, uid) = (s.owner, s.uid);
+    t.map.remove(&handle);
+    t.opens.remove(&(owner, handle));
+    t.users.sub(uid, 1);
 }
 
 /// Copy a user array of `count` `u32` syncobj handles into kernel memory.
@@ -4984,13 +5018,15 @@ fn wait_poll_deadline(dl: u64, ext: bool) -> u64 {
 /// sits next to — collect the keys, then drop the references, all under one
 /// acquisition of the leaf map and with no device round trip inside it.
 fn syncobj_release_open(open_id: u32) {
-    let mut map = SYNCOBJS.lock();
-    let dead: Vec<u32> = map
-        .iter()
-        .filter(|(_, s)| s.owner == open_id)
-        .map(|(h, _)| *h)
-        .collect();
-    for h in dead { syncobj_put(&mut map, h); }
+    // A few at a time, so that a large number does not keep the lock.
+    loop {
+        let mut t = SYNCOBJS.lock();
+        let mut dead = [0u32; 64];
+        let mut n = 0;
+        for &(_, h) in t.opens.range((open_id, 0)..=(open_id, u32::MAX)).take(dead.len()) { dead[n] = h; n += 1; }
+        if n == 0 { return; }
+        for &h in &dead[..n] { syncobj_put(&mut t, h); }
+    }
 }
 
 // ── The V3D submit seam ──────────────────────────────────────────────────────
@@ -5128,27 +5164,28 @@ pub fn syncobj_install(handle: u32, open_id: u32, point: u64, fence: u64) -> Res
     Ok(())
 }
 
-/// Sync objects one open may hold.
-const SYNCOBJS_PER_OPEN: usize = 1 << 16;
-
-/// May `open_id` have one more? Counted only once the table is that large.
-fn syncobj_room(map: &BTreeMap<u32, SyncObj>, open_id: u32) -> bool {
-    map.len() < SYNCOBJS_PER_OPEN || map.values().filter(|s| s.owner == open_id).count() < SYNCOBJS_PER_OPEN
-}
+/// Sync objects one user may hold.
+const SYNCOBJS_PER_USER: usize = 1 << 17;
 
 /// Mint a syncobj owned by `open_id` (`drm_syncobj_create` + `drm_syncobj_get_handle`), holding
-/// the signalled fence when `signaled`, else the NULL fence. Handles are never reused in a boot.
+/// the signalled fence when `signaled`, else the NULL fence. `None`: the user has too many.
+/// Handles count up, so a stale one names nothing; after 2^32 of them the numbers still in use are skipped.
 pub fn syncobj_create(open_id: u32, signaled: bool) -> Option<u32> {
-    let handle = NEXT_SYNCOBJ_HANDLE.fetch_add(1, Ordering::Relaxed);
-    if handle == 0 { return None; }
-    let mut map = SYNCOBJS.lock();
-    if !syncobj_room(&map, open_id) { return None; }
-    map.insert(handle, SyncObj {
-        owner: open_id,
-        payload: if signaled { Payload::signaled() } else { Payload::null() },
-        refs: 1,
-    });
-    Some(handle)
+    let uid = sched::ruid_of(sched::current_pid());
+    loop {
+        let handle = NEXT_SYNCOBJ_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let mut t = SYNCOBJS.lock();
+        if handle == 0 || t.map.contains_key(&handle) { continue; }
+        if !t.users.add(uid, 1, SYNCOBJS_PER_USER) { return None; }
+        t.opens.insert((open_id, handle));
+        t.map.insert(handle, SyncObj {
+            owner: open_id,
+            uid,
+            payload: if signaled { Payload::signaled() } else { Payload::null() },
+            refs: 1,
+        });
+        return Some(handle);
+    }
 }
 
 /// Block on a whole `syncobj_core::Fence` (an EXECBUFFER FENCE_FD_IN
@@ -8917,12 +8954,12 @@ impl DrmDeviceInterface {
         ucp_in(buf.as_mut_ptr(), data as u64, length);
 
         let id = NEXT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
+        let uid = sched::ruid_of(sched::current_pid());
         {
             let mut own = BLOB_OWNERS.lock();
-            let held: usize = own.values().filter(|o| o.0 == open_id).map(|o| o.1).sum();
             let cost = length.max(256);
-            if held + cost > PROP_BLOB_BYTES_PER_OPEN { return Err(DriverError::Errno(12)); }
-            own.insert(id, (open_id, cost));
+            if !own.users.add(uid, cost, PROP_BLOB_BYTES_PER_USER) { return Err(DriverError::Errno(12)); }
+            own.map.insert(id, (open_id, cost, uid));
             BLOBS.lock().insert(id, buf);
         }
         if DRM_STATS { BLOBS_CREATED.fetch_add(1, Ordering::Relaxed); }
@@ -8935,7 +8972,7 @@ impl DrmDeviceInterface {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         let id = uread::<u32>(arg)?;
         let mut own = BLOB_OWNERS.lock();
-        if !own.get(&id).map_or(false, |o| open_may_reach(open_id, o.0)) {
+        if !own.map.get(&id).map_or(false, |o| open_may_reach(open_id, o.0)) {
             return Err(DriverError::Errno(if BLOBS.lock().contains_key(&id) { 1 } else { 2 })); // EPERM, ENOENT
         }
         prop_blob_drop(&mut own, id);
@@ -9986,11 +10023,11 @@ impl DrmDeviceInterface {
         fb.fourcc = cmd2.pixel_format;
         fb.modifier = modifier;
         fb.owner = open_id;
+        fb.uid = sched::ruid_of(sched::current_pid());
         let fb_id = fb.id().0;
         {
             let mut d = get_drm_device().lock();
-            // Counted only once the list is that long.
-            if d.framebuffers.len() >= FBS_PER_OPEN && d.framebuffers.values().filter(|f| f.owner == open_id).count() >= FBS_PER_OPEN {
+            if !FB_USERS.lock().add(fb.uid, 1, FBS_PER_USER) {
                 drop(d);
                 fb_unref_all(&fb);
                 if fb.ext_fb != 0 { ext_fb_destroy(&[fb.ext_fb]); }
@@ -10079,6 +10116,7 @@ impl DrmDeviceInterface {
             fb_detach_scanout(&mut g, &fb, "RMFB");
             fb
         };
+        FB_USERS.lock().sub(fb.uid, 1);
         fb_unref_all(&fb);
         ext_fb_destroy(&[fb.ext_fb]);
         Ok(0)
@@ -11613,24 +11651,7 @@ impl DrmDeviceInterface {
         if c.flags & !DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
             return Err(DriverError::InvalidParameter);
         }
-        let handle = NEXT_SYNCOBJ_HANDLE.fetch_add(1, Ordering::Relaxed);
-        // Never reused within a boot, so a stale handle resolves to nothing
-        // rather than to somebody else's syncobj — the same property
-        // `NEXT_BO_OBJ` buys for BOs. 2^32 creates is not reachable.
-        if handle == 0 { return Err(DriverError::Io); }
-        {
-            let mut map = SYNCOBJS.lock();
-            if !syncobj_room(&map, open_id) { return Err(DriverError::Errno(12)); }
-            map.insert(handle, SyncObj {
-                owner: open_id,
-                payload: if c.flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
-                    Payload::signaled()
-                } else {
-                    Payload::null()
-                },
-                refs: 1,
-            });
-        }
+        let handle = syncobj_create(open_id, c.flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0).ok_or(DriverError::Errno(12))?;
         // Write-back with the map dropped: user memory, never under a lock.
         c.handle = handle;
         uwrite(arg, &c)?;

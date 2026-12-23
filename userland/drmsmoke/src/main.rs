@@ -488,6 +488,7 @@ extern "C" {
     // Used only by the fork-with-a-device-mapping check; same musl-linked
     // idiom as forktest.
     pub fn fork() -> i32;
+    pub fn setuid(uid: u32) -> i32;
     pub fn waitpid(pid: i32, stat_loc: *mut c_int, options: c_int) -> i32;
     pub fn _exit(status: c_int) -> !;
     pub fn usleep(usec: c_uint) -> c_int;
@@ -1537,6 +1538,34 @@ unsafe fn handle_scope_cases(fd: c_int) -> i32 {
     while c2 >= 0 && n < 70_000 && mk(c2) != 0 { n += 1; }
     if c2 >= 0 { close(c2); }
     check(b"PROP_BLOB_LIMIT_PER_OPEN", n >= 1024 && n < 70_000);
+
+    // Sync objects are counted per user over all of their opens, and come back with the open.
+    // A user of its own, so that the limit is not that of a running desktop.
+    let two = [open(b"/dev/dri/card0\0".as_ptr(), O_RDWR), open(b"/dev/dri/card0\0".as_ptr(), O_RDWR)];
+    let child = if two[0] >= 0 && two[1] >= 0 { fork() } else { -1 };
+    if child == 0 {
+        const LIMIT: u32 = 1 << 17;
+        let mk = |f: c_int| {
+            let mut c = DrmSyncobjCreate { handle: 0, flags: 0 };
+            if ioctl(f, DRM_IOCTL_SYNCOBJ_CREATE, &mut c as *mut _) != 0 { 0 } else { c.handle }
+        };
+        if setuid(54321) != 0 { _exit(2); }
+        let (mut n, mut last) = (0u32, 0u32);
+        while n <= LIMIT {
+            let s = mk(two[(n & 1) as usize]);
+            if s == 0 { break; }
+            last = s;
+            n += 1;
+        }
+        if n != LIMIT || errno() != 12 { _exit(3); }
+        let mut d = [last, 0u32]; // made through the second open
+        if ioctl(two[1], DRM_IOCTL_SYNCOBJ_DESTROY, d.as_mut_ptr()) != 0 { _exit(4); }
+        _exit(if mk(two[0]) != 0 && mk(two[0]) == 0 { 0 } else { 5 });
+    }
+    let mut st: c_int = 0;
+    let rc = if child > 0 && waitpid(child, &mut st, 0) == child && st & 0x7f == 0 { (st >> 8) & 0xff } else { 9 };
+    check(b"SYNCOBJ_LIMIT_PER_USER", rc == 0);
+    for x in two { if x >= 0 { close(x); } }
 
     // PRIME calls on something that is no DRM node: ENOTTY.
     let prime = |f: c_int| {
