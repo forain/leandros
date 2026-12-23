@@ -803,7 +803,7 @@ pub const SYS_PCIDEV_COUNT: usize = 517;
 pub const SYS_PCIDEV_INFO:  usize = 518;
 pub const SYS_USBDEV_COUNT: usize = 519;
 pub const SYS_USBDEV_INFO:  usize = 520;
-/// Live mount table (servers/vfs::list_mounts), backing `mount`/`lsblk`.
+/// Live mount table (servers/vfs::mounts), backing `mount`/`lsblk`.
 /// Deliberately a syscall rather than a `/proc/mounts` read: the VFS's
 /// RAMFS-served files are fixed &'static byte slices baked in at compile
 /// time (see servers/vfs/src/lib.rs RAMFS), not a place designed for
@@ -2412,7 +2412,7 @@ fn dispatch_inner(
         SYS_USBDEV_INFO  => sys_usbdev_info(a0, a1),
         SYS_DBG_SERIAL_WRITE => sys_dbg_serial_write(a0, a1),
         SYS_SECPROBE => sys_secprobe(a0, a1),
-        SYS_MOUNTS_COUNT => vfs::list_mounts().iter().filter(|e| e.in_use).count() as isize,
+        SYS_MOUNTS_COUNT => vfs::mounts().count() as isize,
         SYS_MOUNTS_INFO  => sys_mounts_info(a0, a1),
 
         // ── Memory ────────────────────────────────────────────────────────────
@@ -11271,24 +11271,23 @@ fn do_mount(
         // A tmpfs root (/tmp, /dev/shm, /run/user): nosuid/nodev/noexec.
         if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
-        let mounts = vfs::list_mounts();
         let data = || -> Result<alloc::string::String, isize> {
             let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
             let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
             core::str::from_utf8(&data[..end]).map(alloc::string::String::from).map_err(|_| -22isize)
         };
         // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance.
-        if !mounts.iter().any(|e| e.in_use && e.prefix == t) {
+        if vfs::mount_at_prefix(t).is_none() {
             let inst = vfs::alias::f2fs_source_at(target_path.ns_bytes())
-                .and_then(|src| mounts.iter().find(|e| e.in_use && e.prefix.as_bytes() == &src[..]).copied());
+                .and_then(|src| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..]));
             if let Some(e) = inst {
                 let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
                 if r == 0 { vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags)); }
                 return r;
             }
         }
-        let entry = match mounts.iter().find(|e| e.in_use && e.prefix == t) {
-            Some(e) => *e,
+        let entry = match vfs::mount_at_prefix(t) {
+            Some(e) => e,
             // An alias mount (proc/devtmpfs/sysfs/bind) has no flags to
             // change; anything else is not a mount point.
             None if vfs::alias::is_mountpoint(target_path.ns_bytes()) => {
@@ -11302,7 +11301,7 @@ fn do_mount(
         let r = crate::fstype::get(entry.fstype).and_then(|ty| ty.def().remount)
             .and_then(|f| f(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data)).unwrap_or(0);
         // A remount's flags replace the old ones, nosuid included; a refused one changes nothing.
-        if r == 0 { vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0); }
+        if r == 0 { set_mount_flags(entry.prefix, flags); }
         return r;
     }
     const MS_BIND: usize = 4096;
@@ -11756,7 +11755,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
             }));
             for p in &ports { fscore::stack::pin_port(*p); }
             OVL_MOUNTS.lock().push((mp, port, ports, mid));
-            vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0);
+            set_mount_flags(mp, c.flags);
             0
         }
         Err(e) => { vfs::ovl::unregister(mid); e as isize }
@@ -11913,11 +11912,18 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
             fs: m.fs, ro: Some(m.ro), fence: Some(!m.owns_fence),
         })
     }) {
-        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); 0 }
+        Ok(_) => { set_mount_flags(mount_point, c.flags); 0 }
         Err(e) => e as isize,
     }
 }
 const MS_NOSUID_BIT: usize = 2;
+
+/// Record the nosuid, nodev and noexec bits of a mount(2) flags word for the new or remounted mount at `prefix`.
+fn set_mount_flags(prefix: &str, flags: usize) {
+    vfs::set_mount_nosuid(prefix, flags & MS_NOSUID_BIT != 0);
+    vfs::set_mount_nodev(prefix, flags & 4 != 0);
+    vfs::set_mount_noexec(prefix, flags & 8 != 0);
+}
 
 /// mount(2) of a type a loadable module registered (`kapi_fs_register`): resolve the device when the
 /// type wants one (or `source` names `/dev/...`), build the superblock through the type's `get_tree`
@@ -11976,7 +11982,7 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
         None => crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only, |_port| fst.get_tree(&ctx).map_err(|e| -e.0)),
     };
     match r {
-        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); vfs::set_mount_noexec(mount_point, c.flags & 8 != 0); 0 }
+        Ok(_) => { set_mount_flags(mount_point, c.flags); 0 }
         Err(e) => e as isize,
     }
 }
@@ -11994,7 +12000,7 @@ pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     }
     match f2fs_server::mount_shared(dev_idx, mount_point, c.target.ns_bytes(), read_only, c.flags & MS_NOSUID_BIT != 0, data) {
         f2fs_server::MountRes::New(_) => {
-            vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
+            set_mount_flags(mount_point, c.flags);
             0
         }
         f2fs_server::MountRes::Attached => 0,
@@ -12286,7 +12292,7 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
             // Option-only reconfigure: the mounted type applies them (tmpfs/memfs knows how).
             let t = core::str::from_utf8(&target).unwrap_or("");
             let data = || Ok(mdata.clone());
-            let hit = vfs::list_mounts().iter().find(|e| e.in_use && e.prefix == t).copied();
+            let hit = vfs::mount_at_prefix(t);
             match hit.and_then(|e| crate::fstype::get(e.fstype).and_then(|ty| ty.def().reconf.map(|f| f(e.prefix, &data)))) {
                 Some(Some(r)) => r,
                 _ => 0,
@@ -12299,8 +12305,7 @@ fn fsctx_reconfigure(id: u32, phase: vfs::fsctx::Phase) -> isize {
         }
         Some(ro) => {
             let t = core::str::from_utf8(&target).unwrap_or("");
-            let mounts = vfs::list_mounts();
-            if let Some(e) = mounts.iter().find(|e| e.in_use && e.prefix == t) {
+            if let Some(e) = vfs::mount_at_prefix(t) {
                 let data = || Ok(mdata.clone());
                 match crate::fstype::get(e.fstype).and_then(|ty| ty.def().remount.and_then(|f| f(e.prefix, e.port, ro, None, &data))) {
                     Some(r) => r,
@@ -12375,7 +12380,7 @@ fn sys_fspick(dfd: usize, path_ptr: usize, flags: usize) -> isize {
         vfs::mnt::mount_info_at(mns, &target).map(|i| i.0)
     } else {
         let t = core::str::from_utf8(&target).unwrap_or("");
-        vfs::list_mounts().iter().find(|e| e.in_use && e.prefix == t).map(|e| e.fstype)
+        vfs::mount_at_prefix(t).map(|e| e.fstype)
             .or_else(|| vfs::mnt::ns0::mount_info(&target).map(|i| i.0))
     };
     let (fstype, ty) = match fstype.and_then(|f| crate::fstype::get(f).map(|t| (f, t.def().entry))) { Some(x) => x, None => return -22 };
@@ -12733,7 +12738,7 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
     let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0);
     if r == 0 { crate::fstype::start_remote_flusher(); }
-    if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
+    if r == 0 { set_mount_flags(prefix, flags); }
     r
 }
 
@@ -12795,7 +12800,7 @@ pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isiz
 
 #[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize> {
-    if !vfs::list_mounts().iter().any(|e| e.in_use && e.prefix == target_str && e.fstype.starts_with("fuse")) { return None; }
+    if !vfs::mount_at_prefix(target_str).is_some_and(|e| e.fstype.starts_with("fuse")) { return None; }
     // The handles unmapped files kept open count as open files: release them first.
     if umount_flags & 3 == 0 { drain_map_holds(); }
     // MNT_FORCE (1) | MNT_DETACH (2)
@@ -13020,8 +13025,7 @@ const MOUNTS_INFO_SIZE: usize = 56;
 
 fn sys_mounts_info(index: usize, out_ptr: usize) -> isize {
     if !validate_user_buf(out_ptr, MOUNTS_INFO_SIZE) { return -14; } // EFAULT
-    let mounts = vfs::list_mounts();
-    let entry = match mounts.iter().filter(|e| e.in_use).nth(index) {
+    let entry = match vfs::mounts().nth(index) {
         Some(e) => e,
         None => return -19, // ENODEV
     };
