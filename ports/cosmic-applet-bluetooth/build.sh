@@ -32,8 +32,8 @@ if [[ ! -x "$M6/build-rust.sh" || ! -d "$SRC/cosmic-applet-bluetooth" ]]; then
 fi
 
 for arch in "${ARCHES[@]}"; do
-  # libdbus-1 (Alpine dbus-dev + dbus-libs) must be in the sysroot first (libdbus-sys finds it via pkg-config).
-  python3 "$(dirname "$0")/../../scripts/alpine-dev.py" merge "$arch" "${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/m3-gl-stack/sysroot-$arch" > /dev/null
+  # libdbus-1 (Alpine dbus-dev + dbus-libs) must be in the sysroot (libdbus-sys finds it via pkg-config).
+  [[ -f "$DYN_S3/sysroot-$arch/usr/lib/pkgconfig/dbus-1.pc" ]] || { echo "cosmic-applet-bluetooth: no libdbus-1 in $DYN_S3/sysroot-$arch" >&2; exit 1; }
   cosmic_cache_build cosmic-applet-bluetooth "$arch" "$SRC" "-p cosmic-applet-bluetooth" "" \
     "$SRC/target/$arch-unknown-linux-musl/release/cosmic-applet-bluetooth|cosmic-applet-bluetooth-$arch" -- \
     sh -c '"$0" "$@" > /dev/null' "$M6/build-rust.sh" "$SRC" "$arch" -p cosmic-applet-bluetooth || {

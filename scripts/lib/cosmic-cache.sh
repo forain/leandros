@@ -21,6 +21,10 @@
 # the store is temp dir + `mv -T` (store-if-absent). Prune keeps the newest COSMIC_CACHE_KEEP (6)
 # keys per binary name.
 
+# The builds of COSMIC from source (LEANDROS_COSMIC_FROM_SOURCE=1) go through $M6/build-rust.sh, which names the hand-filled
+# folder; compiler, linker and key have to use the same one. A build with a sysroot of its own sets DYN_S3 after sourcing this.
+export DYN_S3="${DYN_S3:-${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/m3-gl-stack}"
+
 _cc_tree_hash() { # <dir> -> content hash of the source tree
   local d="$1"
   ( cd "$d" || exit 1
