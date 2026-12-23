@@ -261,3 +261,25 @@ fn test_port_index_follows_bind_close_and_reuse() {
     assert!(set.get_mut::<udp::Socket>(c).can_recv());
     assert_eq!(set.get_mut::<udp::Socket>(c).recv().unwrap().0, b"4");
 }
+
+#[test]
+fn test_work_lists_keep_room_for_every_socket() {
+    let (mut iface, mut dev) = iface_sink(Instant::from_millis(0));
+    let mut set = SocketSet::new(vec![]);
+    let hs: Vec<_> = (0..300)
+        .map(|_| {
+            assert!(set.try_reserve_slot());
+            set.add(udp_sock())
+        })
+        .collect();
+    assert!(set.work_room() >= 300);
+    // Handing a list over takes the caller's buffer in exchange, which may be new.
+    iface.poll(Instant::from_millis(1), &mut dev, &mut set);
+    assert_eq!(touched(&mut set).len(), 300);
+    assert!(set.work_room() >= 300);
+    for h in hs {
+        set.get_mut::<udp::Socket>(h).close();
+        assert!(set.work_room() >= 300);
+    }
+    assert_eq!(set.dirty_slots().len(), 300);
+}

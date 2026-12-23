@@ -248,6 +248,8 @@ sockets that changed (loopback round trips used to grow ~90 ns per idle socket).
   retransmit / keepalive / TIME_WAIT / delayed-ACK, DHCP and neighbor-silence
   timers still fire) and a **touched list** (sockets a poll processed or a
   packet reached: the only ones whose state can have changed).
+  `try_reserve_slot` gives each list room for every slot and a hand-over keeps
+  it, so closing a socket (which marks it) never allocates.
 - `socket_egress` pops the due timers into the dirty list, then dispatches
   only the dirty sockets (slot order). After each one it re-files the socket
   from its `poll_at`: dirty again (`Now`), a timer (`Time`), or neither
