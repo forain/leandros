@@ -358,6 +358,12 @@ impl FuseFs {
         }
     }
 
+    /// GETATTR for a page fault: a signal goes unmentioned (see [`Wait::quiet`]).
+    fn getattr_quiet(&self, ino: Ino) -> R<Attr> {
+        let r = self.request(GETATTR, ino.0, None, &Self::cr(&Self::cx_now()), &[&[0u8; 16]], &Wait { quiet: true, ..Wait::default() })?;
+        self.attr_out(ino, &r).map(|x| x.0)
+    }
+
     /// `fill`: for the page cache.
     pub(crate) fn rd(&self, ino: Ino, fh: Fh, off: u64, n: usize, cr: &Cr, fill: bool) -> R<Vec<u8>> {
         // Pages that were dropped from the cache while the daemon still has their WRITE.
