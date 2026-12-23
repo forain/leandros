@@ -30,6 +30,7 @@ mod nr {
     pub const GETSOCKOPT: i64 = 55;
     pub const PRCTL: i64 = 157;
     pub const FCNTL: i64 = 72;
+    pub const EPOLL_CREATE1: i64 = 291;
     pub const OPENAT: i64 = 257;
     pub const PRIO_MAX: i64 = 146;
     pub const PRIO_MIN: i64 = 147;
@@ -44,6 +45,7 @@ mod nr {
     pub const GETSOCKOPT: i64 = 209;
     pub const PRCTL: i64 = 167;
     pub const FCNTL: i64 = 25;
+    pub const EPOLL_CREATE1: i64 = 20;
     pub const OPENAT: i64 = 56;
     pub const PRIO_MAX: i64 = 125;
     pub const PRIO_MIN: i64 = 126;
@@ -186,6 +188,33 @@ unsafe fn fcntl() {
     check(b"fcntl_get_rw_hint\0", sc(nr::FCNTL, fd, 1035, 8, 0, 0), EINVAL);
     check(b"fcntl_badfd\0", sc(nr::FCNTL, 999, 1024, 0, 0, 0), EBADF);
     sc(nr::CLOSE, fd, 0, 0, 0, 0);
+    same_file();
+}
+
+/// F_DUPFD_QUERY (1027): do two descriptors name one open file?
+unsafe fn same_file() {
+    let null = || sc(nr::OPENAT, -100, b"/dev/null\0".as_ptr() as i64, 2, 0, 0);
+    let tcp = || sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+    let ep = || sc(nr::EPOLL_CREATE1, 0, 0, 0, 0, 0);
+    let q = |a: i64, b: i64| sc(nr::FCNTL, a, 1027, b, 0, 0);
+    let dup = |a: i64| sc(nr::FCNTL, a, 1030, 0, 0, 0);
+    for (name, a, other) in [(&b"same_file\0"[..], null(), null()), (&b"same_socket\0"[..], tcp(), tcp()), (&b"same_epoll\0"[..], ep(), ep())] {
+        let d = dup(a);
+        check(name, (a < 0 || other < 0 || d < 0) as i64, 0);
+        check(name, q(a, a), 1);
+        check(name, q(a, d), 1);
+        check(name, q(d, a), 1);
+        check(name, q(a, other), 0);
+        sc(nr::CLOSE, d, 0, 0, 0, 0);
+        check(name, q(a, d), EBADF);
+        check(name, q(d, a), EBADF);
+        check(name, q(a, -1), EBADF);
+        sc(nr::CLOSE, a, 0, 0, 0, 0);
+        sc(nr::CLOSE, other, 0, 0, 0, 0);
+    }
+    let (f, s, e) = (null(), tcp(), ep());
+    check(b"same_kinds\0", q(f, s) | q(s, f) | q(f, e) | q(e, s), 0);
+    for x in [f, s, e] { sc(nr::CLOSE, x, 0, 0, 0, 0); }
 }
 
 /// sched_get_priority_max/min by policy, as on Linux.

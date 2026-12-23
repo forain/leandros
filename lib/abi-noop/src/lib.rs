@@ -461,7 +461,7 @@ const FCNTL: &[Opt] = &[
     o(0, 1024, "F_SETLEASE", Errno(EINVAL)),
     o(0, 1025, "F_GETLEASE", Real),
     o(0, 1026, "F_NOTIFY", Errno(EINVAL)),
-    o(0, 1027, "F_DUPFD_QUERY", Errno(EINVAL)),
+    o(0, 1027, "F_DUPFD_QUERY", Real),
     o(0, 1028, "F_CREATED_QUERY", Errno(EINVAL)),
     o(0, 1029, "F_CANCELLK", Errno(EINVAL)),
     o(0, 1030, "F_DUPFD_CLOEXEC", Real),
