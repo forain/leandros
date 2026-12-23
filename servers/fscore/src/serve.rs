@@ -369,7 +369,12 @@ impl FileTab {
 const FSHARDS: usize = 8;
 #[repr(align(64))]
 struct FShard(Mutex<FileTab>);
-struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ Box<[AtomicU32; NPATHS]>);
+struct Files([FShard; FSHARDS + 1], /** How many open files have a path of this class (`npath`): an unlink of a file nobody has open looks at none. */ Box<[AtomicU32; NPATHS]>,
+    /** `TAKES`, or `ENDING` or `GONE`: read with a shard locked before a file goes in. */ AtomicU32);
+const TAKES: u32 = 0;
+/// The mount is being unmounted (`Serve::end_opens`): a new open waits for how that ends.
+const ENDING: u32 = 1;
+const GONE: u32 = 2;
 const NPATHS: usize = 256;
 /// The class of an open file's path: its length and its last eight bytes.
 fn npath(p: &[u8]) -> usize {
@@ -379,11 +384,12 @@ fn npath(p: &[u8]) -> usize {
     ((u64::from_le_bytes(w) ^ p.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
 }
 impl FShard {
-    /// Memory for more slots is taken without the lock, under which the heap could not wait for it.
-    fn insert(&self, f: &mut Option<OFile>) -> Result<usize, Errno> {
+    /// Memory for more slots is taken without the lock, under which the heap could not wait for it. EAGAIN: `state` is not `TAKES`.
+    fn insert(&self, f: &mut Option<OFile>, state: &AtomicU32) -> Result<usize, Errno> {
         let (mut chunk, mut spare) = (None, Vec::new());
         loop {
             let mut g = self.0.lock();
+            if state.load(SeqCst) != TAKES { return Err(EAGAIN); }
             if let Some(i) = g.insert(f) { return Ok(i); }
             if g.len() >= FMAX { return Err(Errno(24)); }
             let n = g.v.len() + 1;
@@ -399,23 +405,34 @@ impl FShard {
     }
 }
 impl Files {
-    fn new(paths: Box<[AtomicU32; NPATHS]>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths) }
+    fn new(paths: Box<[AtomicU32; NPATHS]>) -> Self { Files(core::array::from_fn(|_| FShard(Mutex::new(FileTab::default()))), paths, AtomicU32::new(TAKES)) }
     #[inline]
     fn lock(&self, fid: u64) -> spin::MutexGuard<'_, FileTab> {
         // A fid naming no shard hits the extra shard, which never holds a file: EBADF, not an alias of a real shard.
         let s = (fid >> 16) as usize;
         self.0[if s < FSHARDS { s } else { FSHARDS }].0.lock()
     }
-    /// The id of `f` in the table. ENOMEM: no memory for more slots; EMFILE: every shard is full.
+    /// The id of `f` in the table. ENOMEM: no memory for more slots; EMFILE: every shard is full; ENOENT: the mount is gone (it
+    /// was there when the name was looked up; now the name leads nowhere); EINTR: killed while it waited for an unmount to end.
     fn insert(&self, f: OFile) -> Result<usize, Errno> {
         let s0 = crate::registry::rd_cpu() % FSHARDS;
         // Counted before it can be found, and until it no longer can.
         let class = &self.1[npath(&f.path)];
         class.fetch_add(1, SeqCst);
         let (mut f, mut err) = (Some(f), Errno(24));
-        for k in 0..FSHARDS {
+        let mut k = 0;
+        while k < FSHARDS {
             let s = (s0 + k) % FSHARDS;
-            match self.0[s].insert(&mut f) { Ok(i) => return Ok(s << 16 | i), Err(e) => if err != ENOMEM { err = e } }
+            match self.0[s].insert(&mut f, &self.2) {
+                Ok(i) => return Ok(s << 16 | i),
+                Err(e) if e == EAGAIN => {
+                    if self.2.load(SeqCst) == GONE { err = ENOENT; break; }
+                    if !moment() { err = Errno(4); break; }
+                    continue;
+                }
+                Err(e) => if err != ENOMEM { err = e }
+            }
+            k += 1;
         }
         class.fetch_sub(1, SeqCst);
         Err(err)
@@ -439,7 +456,17 @@ impl Files {
         }
     }
     fn any(&self, f: impl Fn(&OFile) -> bool) -> bool { self.0[..FSHARDS].iter().any(|s| s.0.lock().iter().flatten().any(|o| f(o))) }
+    /// No file goes in any more, if none is in.
+    fn end(&self) -> bool {
+        if self.2.compare_exchange(TAKES, ENDING, SeqCst, SeqCst).is_err() { return false; }
+        // An insert that saw `TAKES` had its shard locked: its file is seen here.
+        let none = !self.any(|_| true);
+        if !none { self.take_again(); }
+        none
+    }
+    fn take_again(&self) { let _ = self.2.compare_exchange(ENDING, TAKES, SeqCst, SeqCst); }
     fn clear(&self) {
+        let _ = self.2.compare_exchange(ENDING, GONE, SeqCst, SeqCst);
         for s in &self.0[..FSHARDS] {
             let mut g = s.0.lock();
             for f in g.iter().flatten() { self.1[npath(&f.path)].fetch_sub(1, SeqCst); }
@@ -1003,6 +1030,12 @@ impl Serve {
         self.sb.store(s.0, Relaxed);
         Some(s.0)
     }
+    /// For the unmount: true when no file is open; from then on every open waits, until `opens_again` (the unmount did not
+    /// happen) or `shutdown` (ENOENT). Between a look at `open_files` and the unmount a file could be opened that nothing served.
+    pub fn end_opens(&self) -> bool { self.files.end() }
+    pub fn opens_again(&self) { self.files.take_again() }
+    /// Before the `shutdown` of a mount that goes with files open: every open is ENOENT from now on.
+    pub fn no_more_opens(&self) { self.files.2.store(GONE, SeqCst); }
     pub fn shutdown(&self) { self.bump_ns_gen(); self.files.clear(); self.fs.shutdown(); }
 
     /// How long the generic layer may remember a name it removed. A file system that ignores case never lets it: another spelling

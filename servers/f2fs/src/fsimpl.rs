@@ -1289,6 +1289,7 @@ pub(crate) fn unregister_early(port: u32) -> Option<Arc<fscore::serve::Serve>> {
 /// Second half, under F2FS_MOUNTS: `sv` is what `unregister_early` returned.
 pub(crate) fn detach(port: u32, sv: Option<Arc<fscore::serve::Serve>>) {
     if let Some(sv) = sv {
+        sv.no_more_opens();
         sv.shutdown();
     }
     // The open files of the mount are gone: drop their syncfs samples (a reused (port, fh) must not inherit one).

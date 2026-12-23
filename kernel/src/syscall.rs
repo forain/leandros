@@ -14524,12 +14524,20 @@ fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
 
 /// umount of an f2fs volume. Without MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
 /// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
-/// back BEFORE the mount lock is taken (writepages takes it); the TOCTOU between check and teardown is accepted.
+/// back BEFORE the volume's lock is taken (writepages takes it). Between the last look for users and the teardown no file can be
+/// opened (`Serve::end_opens`): an open meanwhile waits for how the umount ends.
 /// MNT_FORCE does not skip the check (a deleted file that is still open would lose its blocks); it only lets a volume go whose
 /// dirty pages cannot be written any more.
 pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize> {
+    for _ in 0..8 { if let Some(r) = umount_f2fs_once(target_str, umount_flags, false) { return r; } }
+    umount_f2fs_once(target_str, umount_flags, true).flatten()
+}
+
+/// None: MNT_DETACH found no user, but one came before the teardown: look again (not with `last`).
+fn umount_f2fs_once(target_str: &str, umount_flags: usize, last: bool) -> Option<Option<isize>> {
     // The mount on top of the name, for every step below: other mounts may stand under it.
-    let port = vfs::top_mount_at(target_str).filter(|e| e.fstype == "f2fs")?.port;
+    let port = vfs::top_mount_at(target_str).filter(|e| e.fstype == "f2fs");
+    let Some(port) = port.map(|e| e.port) else { return Some(None) };
     let (force, detach) = (umount_flags & 1 != 0, umount_flags & 2 != 0);
     let plain = !detach;
     // Another mount of the volume (a second mount of the device, lane f2fsdblmnt2) keeps it: this mount point only
@@ -14541,23 +14549,23 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
         if plain {
             let t = target_str.trim_end_matches('/');
             let mns = sched::current_mntns();
-            if sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port)) { return Some(-16); }
+            if sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port)) { return Some(Some(-16)); }
             // Open files record the further mount they were opened through; the rest came through this one. Program
             // images record none: not counted. The further mounts first: a close in between then only hides a file.
             let further = vfs::mounts().find(|e| e.port == port).map_or(Vec::new(), |e| vfs::alias::f2fs_ids_of(e.prefix.as_bytes(), e.device.as_bytes()));
             let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
-            if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further) { return Some(-16); }
+            if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further) { return Some(Some(-16)); }
         }
         if let Some(r) = f2fs_server::leave_shared(target_str, port) {
             if r == 0 { left(); }
-            return Some(r);
+            return Some(Some(r));
         }
     }
     let busy = || match f2fs_holder(port, target_str) {
         Some(why) => { report_busy_umount(port, target_str, &why); true }
         None => false,
     };
-    if plain && busy() { return Some(-16); }
+    if plain && busy() { return Some(Some(-16)); }
     // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
     // the last holder goes (fscore::detach); only then flush, checkpoint, unfence. "/" is torn down at once as before.
     if detach && target_str != "/" {
@@ -14566,25 +14574,46 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             && crate::fsdetach::detach_f2fs(target_str, port, force) {
             vfs::inotify_unmounted(target_str.as_bytes());
             crate::fstype::reap_detached(); // the last holder may have gone in the meantime
-            return Some(0);
+            return Some(Some(0));
         }
         // detach_rekey refuses when an alias joined meanwhile: leave the shared instance, never tear it down.
         if f2fs_server::has_other_mounts(target_str, port) {
             let r = f2fs_server::leave_shared(target_str, port).unwrap_or(-16);
             if r == 0 { left(); }
-            return Some(r);
+            return Some(Some(r));
         }
     }
     let range = fscore::fast::key_range_of_port(port);
     // Pages that could not be written back would be dropped with the volume: keep it mounted and say so.
     // Again while a holder that is gone by now dirtied pages during the write-back: nobody is left to do so.
+    let dirty = || range.map_or(false, |(lo, hi)| mm::pagecache::dirty_in(lo, hi) != 0);
+    let sv = fscore::serve::get(port);
+    let again = || if let Some(s) = &sv { s.opens_again(); };
+    let (mut ended, mut _run) = (false, None);
     for _ in 0..4 {
-        if !f2fs_server::flush_all(port) && !force { return Some(-5); }
+        if !f2fs_server::flush_all(port) && !force { return Some(Some(-5)); }
         // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
-        if plain && busy() { return Some(-16); }
-        if !range.map_or(false, |(lo, hi)| mm::pagecache::dirty_in(lo, hi) != 0) { break; }
+        if plain && busy() { return Some(Some(-16)); }
+        if dirty() { continue; }
+        // Not killed while opens wait for it.
+        _run = Some(sched::ksync::MustFinish::new());
+        ended = sv.as_ref().map_or(true, |s| s.end_opens());
+        // Opened, mapped or written, and closed, since that look: all of it is seen now.
+        if ended && !(plain && mmap_files_on_port(port)) && !dirty() { break; }
+        if ended { again(); ended = false; }
+        _run = None;
     }
-    match f2fs_server::unmount_ex(target_str, port) {
+    // Pages that cannot be written (MNT_FORCE), or somebody who comes and goes all the time.
+    if !ended {
+        _run = Some(sched::ksync::MustFinish::new());
+        ended = sv.as_ref().map_or(true, |s| s.end_opens());
+        if !ended && plain { return Some(Some(-16)); }
+        if !ended && target_str != "/" && !last { return None; }
+        if ended && plain && (mmap_files_on_port(port) || dirty() && !force) { again(); return Some(Some(-16)); }
+    }
+    let r = f2fs_server::unmount_ex(target_str, port);
+    if r != Some(0) { again(); }
+    Some(match r {
         Some(0) => {
             // The old superblock's cached pages are dead; drop_file detaches frames a mapping still holds.
             if let Some((lo, hi)) = range { mm::pagecache::drop_range(lo, hi); }
@@ -14592,7 +14621,7 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             Some(0)
         }
         r => r,
-    }
+    })
 }
 
 pub(crate) fn remount_tmpfs(prefix: &str, _port: u32, ro: bool, flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
