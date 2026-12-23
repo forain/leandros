@@ -8,7 +8,7 @@
    box/regress.sh -> ssh quoting (printf %q round trip)
 Usage: harnesstest.py [arch]   (arch ignored)
 """
-import contextlib, io, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading
+import contextlib, io, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 # A run id of its own, before driver is imported: this also runs beside a live VM of the caller (suite hostunit), and
@@ -180,6 +180,41 @@ check("a_second_start_tells_why_the_first_failed", _r.returncode == 1 and "alrea
 for f in (_tag + "-start-error.log", PIDF):
     os.unlink(f)
 shutil.rmtree(_d)
+
+# The wait for the login prompt: goes on past its time while the boot prints something new, and only then.
+def _boot(lines, step, **kw):
+    """The wait's answer for a guest that prints `lines` one by one, and the seconds it took."""
+    a, b = socket.socketpair()
+    stop = threading.Event()
+
+    def guest():
+        for l in lines:
+            if stop.wait(step):
+                return
+            b.sendall(l.encode())
+        stop.wait(20)
+    th = threading.Thread(target=guest)
+    old = driver._connect_with_retry, driver.SERIAL_LOG, driver._qemu_pid
+    driver._connect_with_retry, driver.SERIAL_LOG, driver._qemu_pid = lambda p: a, os.devnull, lambda: 1
+    t0 = time.time()
+    try:
+        th.start()
+        return driver._read_serial_until(["login: "], at_prompt=True, **kw), time.time() - t0
+    finally:
+        stop.set()
+        th.join()
+        b.close()
+        driver._connect_with_retry, driver.SERIAL_LOG, driver._qemu_pid = old
+
+
+_words = ["mounting root\n", "starting udev\n", "network up\n", "starting greetd\n", "getty\n", "login: "]
+_kw = {"timeout": 0.6, "limit": 6, "quiet": 1.5}
+check("slow_boot_that_gets_on_is_waited_for", (_boot(_words, 0.4, **_kw)[0] or "").endswith("login: "))
+check("without_a_limit_it_is_not", _boot(_words, 0.4, timeout=0.6)[0] is None)
+_r, _t = _boot([f"[{i}.000001] [WDOG] cpu{i % 4} stuck for {i} s at 0x{i * 77:x}\n" for i in range(99)], 0.2, **_kw)
+check("counters_of_a_hung_boot_are_no_progress", _r is None and _t < 4)
+_r, _t = _boot([f"line {'x' * i}\n" for i in range(99)], 0.2, **{**_kw, "limit": 3})
+check("the_limit_holds", _r is None and 2.5 < _t < 5)
 
 # None of this may touch the files of a VM the caller has running.
 if caller:
