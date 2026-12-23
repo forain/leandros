@@ -670,8 +670,9 @@ impl fscore::InodeOps for F2fsFs {
             if s.mask & (sa::ATIME | sa::MTIME) != 0 {
                 let omit = (0i64, vfs_server::UTIME_OMIT);
                 let split = |ns: i64| (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
-                let at = if s.mask & sa::ATIME_NOW != 0 { sched::clock_ts() } else if s.mask & sa::ATIME != 0 { split(s.atime_ns) } else { omit };
-                let mt = if s.mask & sa::MTIME_NOW != 0 { sched::clock_ts() } else if s.mask & sa::MTIME != 0 { split(s.mtime_ns) } else { omit };
+                let now = sched::clock_ts(); // one time for both
+                let at = if s.mask & sa::ATIME_NOW != 0 { now } else if s.mask & sa::ATIME != 0 { split(s.atime_ns) } else { omit };
+                let mt = if s.mask & sa::MTIME_NOW != 0 { now } else if s.mask & sa::MTIME != 0 { split(s.mtime_ns) } else { omit };
                 mret(&utimens_inode(ms, i, at, mt, false, &cred))?;
             }
             attr_of(ms, i)
