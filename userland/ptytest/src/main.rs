@@ -157,6 +157,8 @@ extern "C" {
     pub fn read(fd: c_int, buf: *mut c_void, count: size_t) -> ssize_t;
     pub fn write(fd: c_int, buf: *const c_void, count: size_t) -> ssize_t;
     pub fn close(fd: c_int) -> c_int;
+    pub fn pipe(fds: *mut c_int) -> c_int;
+    pub fn splice(fd_in: c_int, off_in: *mut i64, fd_out: c_int, off_out: *mut i64, len: size_t, flags: u32) -> ssize_t;
     pub fn ioctl(fd: c_int, request: c_ulong, out: *mut c_void) -> c_int;
     pub fn exit(status: i32) -> !;
     pub fn __errno_location() -> *mut c_int;
@@ -331,6 +333,29 @@ unsafe fn test_raw_roundtrip(m: c_int, s: c_int) -> bool {
     }
     let n = try_read(m, &mut buf);
     report(b"raw_roundtrip", n == 3 && &buf[..3] == b"a\r\n")
+}
+
+/// splice(2) moves bytes from a pipe into either end and out of either end into a pipe, with the line discipline's changes.
+unsafe fn test_splice(m: c_int, s: c_int) -> bool {
+    let mut t = termios::blank();
+    t.c_oflag = OPOST | ONLCR;
+    let mut p = [-1 as c_int; 2];
+    if !set_termios(m, &t) || pipe(p.as_mut_ptr()) != 0 { return report(b"splice", false); }
+    flush_both(m);
+    let none = core::ptr::null_mut::<i64>();
+    let mut buf = [0u8; 16];
+    let mut failed = 0;
+    for (i, (from, to, sent, comes)) in [(p[0], s, &b"x\n"[..], &b"x\r\n"[..]), (p[0], m, b"hi", b"hi"),
+                                         (m, p[1], b"out", b"out"), (s, p[1], b"in", b"in")].into_iter().enumerate() {
+        let (first, last) = if i < 2 { (p[1], if to == s { m } else { s }) } else { (if from == m { s } else { m }, p[0]) };
+        let ok = write_all(first, sent) && splice(from, none, to, none, if i < 2 { sent.len() } else { 16 }, 0) == sent.len() as ssize_t
+            && try_read(last, &mut buf) == comes.len() as ssize_t && buf[..comes.len()] == *comes;
+        if !ok { failed = i + 1; break; }
+    }
+    close(p[0]);
+    close(p[1]);
+    if failed != 0 { out(b"  failed step="); out_num(failed); out(b"\n"); }
+    report(b"splice", failed == 0)
 }
 
 // ── 3. canonical mode: a line is invisible until its terminator ──────────────
@@ -1326,7 +1351,7 @@ unsafe fn with_pair(name: &[u8], f: unsafe fn(c_int, usize) -> bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
-    const TOTAL: usize = 22;
+    const TOTAL: usize = 23;
     let mut passed = 0usize;
 
     let (m, s) = match open_pair() {
@@ -1350,6 +1375,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     // Ordering is deliberate: everything that needs a live master runs before
     // test 6, which closes it.
     if test_raw_roundtrip(m, s) { passed += 1; }
+    if test_splice(m, s) { passed += 1; }
     if test_canonical_line(m, s) { passed += 1; }
     if test_echo(m, s) { passed += 1; }
     if test_winsize(m, s) { passed += 1; }
