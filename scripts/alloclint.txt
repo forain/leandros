@@ -1,4 +1,4 @@
-kernel 74
+kernel 72
 sched 2
 ipc 0
 servers/vfs 138
