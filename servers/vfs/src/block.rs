@@ -40,8 +40,11 @@
 //! from under the lock, drops it, and only then performs I/O.
 //! `LOOP_FILES[n]` is taken before them: a loop request holds it shared while it uses the backing
 //! file, a change of the binding exclusively. It sleeps; user memory is never touched with it held.
+//! `LOOP_BIND[n]` is taken before that one and before every other lock: calls that bind, unbind or
+//! resize one device or change its partitions take turns. Requests don't take it.
 
 use super::*;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use sched::ksync::KRwLock;
 
 /// Registry capacity: up to 32 virtio disks + 8 loop devices + partitions
@@ -311,9 +314,11 @@ struct LoopState {
     plen: u8,
     /// LO_FLAGS_*.
     flags: u32,
-    /// Bind generation: a fresh nonzero value per binding, the
+    /// Bind generation: a fresh nonzero value per binding, never used twice. Its low part is the
     /// generation of the `loop/` sysfs node (and its attributes) while bound.
-    gen: u32,
+    gen: u64,
+    /// lo_device and lo_inode: `st_dev` and `st_ino` of the file.
+    id: [u64; 2],
     /// lo_offset and lo_sizelimit in bytes.
     offset: u64,
     limit: u64,
@@ -321,21 +326,25 @@ struct LoopState {
     punch: bool,
 }
 
-static LOOP_BINDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static LOOP_BINDS: AtomicU64 = AtomicU64::new(0);
 
 impl LoopState {
     const fn empty() -> Self {
-        Self { bound: false, path: [0; 128], plen: 0, flags: 0, gen: 0, offset: 0, limit: 0, punch: false }
+        Self { bound: false, path: [0; 128], plen: 0, flags: 0, gen: 0, id: [0; 2], offset: 0, limit: 0, punch: false }
     }
 }
 
 /// The backing file of a bound loop device: the open file of the descriptor it was bound with, held by a reference of
 /// its own (`HeldFile`), so it outlives that descriptor and its number goes to nobody else.
-struct LoopFile { kind: VnodeKind, gen: u32, offset: u64, limit: u64, /** of the device */ size: u64 }
+struct LoopFile { kind: VnodeKind, gen: u64, offset: u64, limit: u64, /** of the device */ size: u64 }
 
 /// Every request holds its device's entry shared while it uses the file. Holding it exclusively is Linux's frozen
 /// queue: no request runs, later ones wait and then see the new binding.
 static LOOP_FILES: [KRwLock<Option<LoopFile>>; MAX_LOOPS] = [const { KRwLock::new(None) }; MAX_LOOPS];
+
+/// Held while a device is bound, unbound, resized or gets other partitions, so that these change together. A sleeping lock;
+/// a file that doesn't answer holds up only its own device.
+static LOOP_BIND: [sched::ksync::KMutex<()>; MAX_LOOPS] = [const { sched::ksync::KMutex::new(()) }; MAX_LOOPS];
 
 static LOOPS: Mutex<[LoopState; MAX_LOOPS]> =
     Mutex::new([const { LoopState::empty() }; MAX_LOOPS]);
@@ -852,6 +861,7 @@ fn backing_read(kind: VnodeKind, off: u64, buf: &mut [u8]) -> bool {
         }
         VnodeKind::TmpFile { idx, .. } => {
             let tmp = TMP_FILES.lock();
+            let idx = tmp_owner(&tmp[..], idx);
             if !tmp[idx].in_use() { return false; }
             // Holes and the tail past EOF stay as the zeros already in `buf`.
             let _ = tmp_read_kernel(&tmp, idx, off as usize, buf);
@@ -877,7 +887,8 @@ fn backing_write(kind: VnodeKind, off: u64, buf: &[u8]) -> bool {
         }
         VnodeKind::TmpFile { idx, writable: true, .. } => {
             let mut tmp = TMP_FILES.lock();
-            if !tmp[idx].in_use() { return false; }
+            let idx = tmp_owner(&tmp[..], idx);
+            if !tmp[idx].in_use() || memfd_seals_of(idx) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 { return false; }
             tmp_write_kernel(&mut tmp, idx, off as usize, buf)
         }
         _ => false,
@@ -886,21 +897,126 @@ fn backing_write(kind: VnodeKind, off: u64, buf: &[u8]) -> bool {
 
 /// Run `io(file, offset in the file)` for `len` bytes at `off` of the part of loop device `n` that starts at byte `base`
 /// (`dev`: the node the request came through), the binding held meanwhile. `bind` names the binding the call began with
-/// (0: this is its first request): the rest of a long read or write never goes to a file bound since. 0 or a negative errno.
-fn loop_rq(n: u8, dev: u16, base: u64, off: u64, len: usize, bind: &mut u32, io: impl FnOnce(VnodeKind, u64) -> bool) -> isize {
+/// (0: this is its first request): the rest of a long read or write never goes to a file bound since. 0, a negative errno, or
+/// `CHANGED` when the device shows another part of its file by now and the range is not in it.
+fn loop_rq(n: u8, dev: u16, base: u64, off: u64, len: usize, bind: &mut u64, io: impl FnOnce(VnodeKind, u64) -> bool) -> isize {
     let g = LOOP_FILES[n as usize].read();
     let Some(f) = g.as_ref() else { return -6 }; // ENXIO: unbound
     if *bind == 0 { *bind = f.gen; }
     if *bind != f.gen { return -6; }
     // The node and the size were looked up before the lock.
-    if !matches!(resolve(dev), Some((Root::Loop(l), b, _)) if l == n && b == base) { return -6; }
+    if !matches!(resolve(dev), Some((Root::Loop(l), b, _)) if l == n && b == base) { return CHANGED; }
     let end = base.checked_add(off).and_then(|p| p.checked_add(len as u64));
-    if end.map_or(true, |e| e > f.size) { return -5; }
+    if end.map_or(true, |e| e > f.size) { return CHANGED; }
     if io(f.kind, f.offset + base + off) { 0 } else { -5 }
 }
 
 /// The binding loop `n` has now (0: none), for `loop_rq`.
-fn loop_gen(n: u8) -> u32 { LOOPS.lock()[n as usize].gen }
+fn loop_gen(n: u8) -> u64 { LOOPS.lock()[n as usize].gen }
+
+// ── Mounted loop devices (kernel/src/loopdisk.rs) ───────────────────────────
+
+/// A bound loop device, or a partition of one, that a mount uses. It counts like an open descriptor of the node: LOOP_CLR_FD
+/// then waits for the last close, LOOP_CTL_REMOVE and a new partition table are EBUSY.
+#[derive(Clone, Copy)]
+pub struct LoopRef { dev: u16, seq: u32, n: u8, bind: u64, start: u64, pub size: u64, pub lbs: u32, pub ro: bool }
+
+impl LoopRef {
+    /// The same node with the same file: size and block size may have changed in between (LOOP_SET_CAPACITY).
+    pub fn same_device(&self, o: &LoopRef) -> bool { (self.dev, self.seq, self.bind, self.start) == (o.dev, o.seq, o.bind, o.start) }
+}
+
+/// Take the loop device node `name` for a mount. None: no loop device; EINVAL: no file is bound to it, or an empty one.
+pub fn loop_take(name: &[u8]) -> Option<Result<LoopRef, isize>> {
+    let b = synced();
+    let dev = find_name(&b, name)?;
+    let e = &b[dev as usize];
+    let n = match e.backing {
+        Backing::Loop(n) => n,
+        Backing::Part { parent, .. } => match b[parent as usize].backing { Backing::Loop(n) => n, _ => return None },
+        Backing::Disk(_) => return None,
+    };
+    let mut r = LoopRef { dev, seq: e.seq, n, bind: 0, start: e.start, size: e.size, lbs: e.lbs, ro: e.ro };
+    // Counted under BDEVS, like an open: from here on the node stays. Should the file go in this moment all the same, `bind`
+    // makes every request fail.
+    crate::tmp_fdref_inc(&VnodeKind::BlockDev { dev, seq: e.seq, pos: 0 });
+    drop(b);
+    MOUNTED[n as usize].fetch_add(1, Ordering::SeqCst);
+    let l = LOOPS.lock()[n as usize];
+    if !l.bound || r.size < r.lbs as u64 { loop_put(r); return Some(Err(-22)); }
+    r.bind = l.gen;
+    Some(Ok(r))
+}
+/// How many [`LoopRef`]s there are of each loop device.
+static MOUNTED: [AtomicU32; MAX_LOOPS] = [const { AtomicU32::new(0) }; MAX_LOOPS];
+/// The binding under which an f2fs volume was mounted from the device (`loop_f2fs_ok`).
+static F2FS_ON: [AtomicU64; MAX_LOOPS] = [const { AtomicU64::new(0) }; MAX_LOOPS];
+/// A new file for a mounted device against a new f2fs mount: one of them sees the other.
+static CHAIN: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
+/// The mount is done with it. Sleeps: a device marked for that is released here.
+pub fn loop_put(r: LoopRef) {
+    MOUNTED[r.n as usize].fetch_sub(1, Ordering::SeqCst);
+    crate::tmp_fdref_dec(&VnodeKind::BlockDev { dev: r.dev, seq: r.seq, pos: 0 });
+    closed();
+}
+
+/// Read into a kernel buffer; what the file does not have is zeros.
+pub fn loop_read(r: &LoopRef, off: u64, buf: &mut [u8]) -> bool {
+    buf.fill(0);
+    loop_rq(r.n, r.dev, r.start, off, buf.len(), &mut { r.bind }, |k, at| backing_read(k, at, buf)) == 0
+}
+pub fn loop_write(r: &LoopRef, off: u64, buf: &[u8]) -> bool {
+    loop_rq(r.n, r.dev, r.start, off, buf.len(), &mut { r.bind }, |k, at| backing_write(k, at, buf)) == 0
+}
+pub fn loop_flush(r: &LoopRef) -> bool { flush_dev(r.dev, r.bind) == 0 }
+
+/// Go down from the open file `kind`: `f(file system, loop device it is on)` for each file system, until it says true. False:
+/// it never did, and the last one is on a disk or in memory. None: where one of them is cannot be told (a mount that has been
+/// taken out of the tree).
+fn below(mut kind: VnodeKind, f: &mut dyn FnMut(&fscore::serve::Serve, Option<u8>) -> bool) -> Option<bool> {
+    for _ in 0..=MAX_LOOPS {
+        let VnodeKind::MountedFile { port, .. } = kind else { return Some(false) }; // the built-in tmpfs
+        let sv = fscore::serve::get(port)?;
+        let dev = crate::mounts().find(|e| e.port == port).map(|e| e.device);
+        let on = dev.and_then(|d| d.strip_prefix("/dev/")).and_then(|name| {
+            let b = BDEVS.lock();
+            let mut e = b[find_name(&b, name.as_bytes())? as usize];
+            if let Backing::Part { parent, .. } = e.backing { e = b[parent as usize]; }
+            if let Backing::Loop(n) = e.backing { Some(n) } else { None }
+        });
+        if f(&sv, on) { return Some(true); }
+        let Some(n) = on else {
+            return if dev.is_some() || sv.info.wpolicy == fscore::WritePolicy::Memory { Some(false) } else { None };
+        };
+        kind = match LOOP_FILES[n as usize].read().as_ref() { Some(l) => l.kind, None => return Some(false) };
+    }
+    None
+}
+
+/// File systems whose files are somewhere else than on a device of their own.
+fn elsewhere(sv: &fscore::serve::Serve) -> bool { sv.info.name == "overlay" || sv.info.features.has(fscore::FsFeatures::REMOTE) }
+fn f2fs_free(kind: VnodeKind) -> bool { below(kind, &mut |sv, _| sv.info.name == "f2fs" || elsewhere(sv)) == Some(false) }
+
+/// May the mounted loop device `n` have the file `kind` from now on? Under `CHAIN`. 0 or a negative errno.
+fn new_file_ok(n: u8, kind: VnodeKind) -> isize {
+    // A file on a volume that is mounted from this very device would be read through itself.
+    if below(kind, &mut |sv, on| on == Some(n) || elsewhere(sv)) != Some(false) { return -22; }
+    let l = LOOPS.lock();
+    let f2fs = F2FS_ON.iter().zip(l.iter()).any(|(g, l)| l.bound && g.load(Ordering::SeqCst) == l.gen);
+    drop(l);
+    if f2fs && !f2fs_free(kind) { -95 } else { 0 }
+}
+
+/// Can the f2fs server mount the volume on `r`? It has one lock for all volumes and holds it while it mounts, unmounts and shuts
+/// down, so no request of the device may end in f2fs again: not directly, and not through a file system that has its files elsewhere.
+pub fn loop_f2fs_ok(r: &LoopRef) -> bool {
+    let _g = CHAIN.lock();
+    let Some(kind) = LOOP_FILES[r.n as usize].read().as_ref().map(|l| l.kind) else { return false };
+    let ok = f2fs_free(kind);
+    if ok { F2FS_ON[r.n as usize].store(r.bind, Ordering::SeqCst); }
+    ok
+}
 
 // ── Public byte I/O ──────────────────────────────────────────────────────────
 
@@ -911,12 +1027,24 @@ fn loop_gen(n: u8) -> u32 { LOOPS.lock()[n as usize].gen }
 /// loop over — the same thing a real block device does.
 const MAX_XFER: usize = 256 * 1024;
 
+/// `loop_rq`: the loop device got another geometry after the request was checked; nothing was transferred.
+const CHANGED: isize = isize::MIN;
+
+/// Do a chunk again, all checks included, as often as the device changes under it. A killed task stops.
+fn settled(mut chunk: impl FnMut() -> isize) -> isize {
+    loop {
+        let r = chunk();
+        if r != CHANGED { return r; }
+        if sched::signal::fatal_signal_pending() { return -4; } // EINTR
+    }
+}
+
 /// `read(2)` on a block node: loops `MAX_XFER` chunks until `len` is satisfied,
 /// the device ends, or an error (bytes so far win over the error).
 pub fn read_at(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
-    let (mut done, mut bind) = (0usize, 0u32);
+    let (mut done, mut bind) = (0usize, 0u64);
     while done < len {
-        let r = read_chunk(dev, off + done as u64, buf_ptr + done, len - done, &mut bind);
+        let r = settled(|| read_chunk(dev, off + done as u64, buf_ptr + done, len - done, &mut bind));
         if r < 0 { return if done > 0 { done as isize } else { r }; }
         if r == 0 { break; }
         done += r as usize;
@@ -927,9 +1055,9 @@ pub fn read_at(dev: u16, off: u64, buf_ptr: usize, len: usize) -> isize {
 /// `write(2)` on a block node, chunked like `read_at`.
 /// The bytes written or a negative errno, and with `dsync` the result of making them durable (0 or a negative errno).
 pub fn write_at(dev: u16, off: u64, buf_ptr: usize, len: usize, dsync: bool) -> (isize, isize) {
-    let (mut done, mut bind) = (0usize, 0u32);
+    let (mut done, mut bind) = (0usize, 0u64);
     while done < len {
-        let r = write_chunk(dev, off + done as u64, buf_ptr + done, len - done, &mut bind);
+        let r = settled(|| write_chunk(dev, off + done as u64, buf_ptr + done, len - done, &mut bind));
         if r < 0 { if done == 0 { return (r, 0); } break; }
         if r == 0 { break; }
         done += r as usize;
@@ -1020,7 +1148,7 @@ pub fn hung_pages() -> usize { HUNG.lock().iter().map(|e| e.pages.len()).sum() }
 /// One chunk of `read_at`: copy `len` bytes at `off` into the caller's
 /// buffer. `buf_ptr` is a user pointer and is touched with **no lock held**,
 /// so a demand-paging fault there resolves normally.
-fn read_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize, bind: &mut u32) -> isize {
+fn read_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize, bind: &mut u64) -> isize {
     let (root, base, size) = match resolve(dev) { Some(r) => r, None => return -6 }; // ENXIO
     if off >= size { return 0; }
     let zc = zc_candidate(root, base + off, buf_ptr, len);
@@ -1131,6 +1259,7 @@ fn discard(dev: u16, arg: usize) -> isize {
             let mut r = 0;
             match loop_rq(n, dev, base, off, len as usize, &mut bind, |k, at| { r = super::backing_punch(k, at, len) as isize; true }) {
                 0 => r,
+                CHANGED => -5,
                 e => e,
             }
         }
@@ -1138,7 +1267,7 @@ fn discard(dev: u16, arg: usize) -> isize {
     }
 }
 
-fn write_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize, bind: &mut u32) -> isize {
+fn write_chunk(dev: u16, off: u64, buf_ptr: usize, len: usize, bind: &mut u64) -> isize {
     let (root, base, size) = match resolve(dev) { Some(r) => r, None => return -6 };
     // Before the read-only check and the copy, which may take long: both are for the file bound now.
     if let (0, Root::Loop(l)) = (*bind, root) {
@@ -1283,7 +1412,7 @@ fn blkwrwin(pid: u32, ofd_id: u32, backing: Backing, size: u64, ro: bool, arg: u
 
 /// `fsync(2)` on a block node.
 /// `bind`: only while a loop device still has the binding the data was written to (0: any), else ENXIO.
-pub fn flush_dev(dev: u16, bind: u32) -> isize {
+pub fn flush_dev(dev: u16, bind: u64) -> isize {
     let (root, _, _) = match resolve(dev) { Some(r) => r, None => return -6 };
     match root {
         Root::Disk(i) => match ops() {
@@ -1473,7 +1602,7 @@ fn dir_gen(dev: u16, level: u8) -> Option<u32> {
     let e = b.get(dev as usize)?;
     if !e.in_use { return None; }
     match (level, e.backing) {
-        (LVL_LOOP, Backing::Loop(n)) => { let l = LOOPS.lock()[n as usize]; if l.bound { Some(l.gen) } else { None } }
+        (LVL_LOOP, Backing::Loop(n)) => { let l = LOOPS.lock()[n as usize]; l.bound.then(|| (l.gen as u32).max(1)) }
         (LVL_LOOP, _) => None,
         _ => Some(e.seq),
     }
@@ -1856,6 +1985,11 @@ fn ioctl_inner(pid: u32, ofd_id: u32, wr: bool, dev: u16, cmd: usize, arg: usize
         return put_user(arg, sp as i32);
     }
 
+    // These change or flush the device: for the administrator only, whoever
+    // was handed the open descriptor (Linux block/ioctl.c, EACCES too).
+    if matches!(cmd, BLKRRPART | BLKFLSBUF | BLKPG)
+        && !sched::caps::host_capable_of(pid, sched::caps::CAP_SYS_ADMIN) { return -13; }
+
     match cmd {
         BLKGETSIZE64 => {
             put_user(arg, size as u64)
@@ -1952,13 +2086,19 @@ fn ioctl_inner(pid: u32, ofd_id: u32, wr: bool, dev: u16, cmd: usize, arg: usize
         BLKWRWIN => blkwrwin(pid, ofd_id, backing, size, ro, arg),
         BLKRRPART => match backing {
             Backing::Disk(_) => rrpart(dev),
-            Backing::Loop(n) if LOOPS.lock()[n as usize].flags & LO_FLAGS_PARTSCAN != 0 => rrpart(dev),
+            Backing::Loop(n) => {
+                let _turn = LOOP_BIND[n as usize].lock();
+                if LOOPS.lock()[n as usize].flags & LO_FLAGS_PARTSCAN != 0 { rrpart(dev) } else { 0 }
+            }
             // A loop without LO_FLAGS_PARTSCAN keeps its BLKPG-made table
             // (disks-rs), and a partition has nothing to re-read.
             _ => 0,
         },
         BLKFLSBUF => flush_dev(dev, 0),
-        BLKPG => blkpg(dev, arg),
+        BLKPG => {
+            let _turn = if let Backing::Loop(n) = backing { Some(LOOP_BIND[n as usize].lock()) } else { None };
+            blkpg(dev, arg)
+        }
         LOOP_SET_FD | LOOP_CLR_FD | LOOP_SET_STATUS64 | LOOP_GET_STATUS64
         | LOOP_SET_CAPACITY | LOOP_CHANGE_FD | LOOP_CONFIGURE => match backing {
             Backing::Loop(n) => loop_ioctl(pid, ofd_id, wr, n, dev, cmd, arg),
@@ -2017,10 +2157,10 @@ fn read_loop_info(arg: usize) -> Result<LoopCfg, isize> {
     Ok(c)
 }
 
-/// Size of the device on a file of `len` bytes (Linux `get_size`).
+/// Size of the device on a file of `len` bytes (Linux `get_size`): whole sectors.
 fn loop_size(len: u64, offset: u64, limit: u64) -> u64 {
     let left = len.saturating_sub(offset);
-    if limit != 0 { left.min(limit) } else { left }
+    (if limit != 0 { left.min(limit) } else { left }) & !(SECTOR - 1)
 }
 
 /// Change the binding of loop `n` with the length of its file: `f(file, length)` runs with the binding held exclusively.
@@ -2048,6 +2188,7 @@ fn loop_bind(pid: u32, wr: bool, n: u8, dev: u16, fd: usize, c: LoopCfg) -> isiz
     // Only shown (sysfs, LOOP_GET_STATUS64): cut short if need be.
     let mut path = [0u8; 128];
     let plen = fd_path_kernel(pid, fd, &mut path, None).unwrap_or(0).min(path.len() - 1);
+    let id = file_id(pid, fd);
     let punch = super::backing_punchable(file.kind);
     let len = file.len(); // may take long: not with the binding held
     {
@@ -2060,7 +2201,7 @@ fn loop_bind(pid: u32, wr: bool, n: u8, dev: u16, fd: usize, c: LoopCfg) -> isiz
                 let gen = LOOP_BINDS.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
                 let flags = c.flags | if wr && file.writable { 0 } else { LO_FLAGS_READ_ONLY };
                 *f = Some(LoopFile { kind: file.keep(), gen, offset: c.offset, limit: c.limit, size });
-                LOOPS.lock()[n as usize] = LoopState { bound: true, path, plen: plen as u8, flags, gen, offset: c.offset, limit: c.limit, punch };
+                LOOPS.lock()[n as usize] = LoopState { bound: true, path, plen: plen as u8, flags, gen, id, offset: c.offset, limit: c.limit, punch };
                 set_disk(dev, size, flags & LO_FLAGS_READ_ONLY != 0, if c.lbs != 0 { c.lbs } else { SECTOR as u32 });
             }
         }
@@ -2075,6 +2216,7 @@ fn loop_bind(pid: u32, wr: bool, n: u8, dev: u16, fd: usize, c: LoopCfg) -> isiz
 /// `marked`: do it only if that mark is there.
 fn loop_clear(n: u8, dev: u16, own: u32, marked: bool) -> isize {
     let file = {
+        let _turn = LOOP_BIND[n as usize].lock();
         let mut f = LOOP_FILES[n as usize].write();
         if f.is_none() { return -6; } // ENXIO
         if marked && LOOPS.lock()[n as usize].flags & LO_FLAGS_AUTOCLEAR == 0 { return 0; }
@@ -2120,6 +2262,10 @@ pub(crate) fn closed() {
 }
 
 fn loop_ioctl(pid: u32, ofd_id: u32, wr: bool, n: u8, dev: u16, cmd: usize, arg: usize) -> isize {
+    // As Linux (`lo_ioctl`): with a read-only descriptor only the administrator changes a bound device.
+    if matches!(cmd, LOOP_SET_STATUS64 | LOOP_SET_CAPACITY) && !wr && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return -1; }
+    // LOOP_CLR_FD takes it itself, and LOOP_GET_STATUS64 changes nothing.
+    let _turn = if matches!(cmd, LOOP_CLR_FD | LOOP_GET_STATUS64) { None } else { Some(LOOP_BIND[n as usize].lock()) };
     match cmd {
         LOOP_SET_FD => loop_bind(pid, wr, n, dev, arg, LoopCfg::default()),
         // struct loop_config { u32 fd; u32 block_size; struct loop_info64 info; u64 reserved[8]; }
@@ -2142,9 +2288,12 @@ fn loop_ioctl(pid: u32, ofd_id: u32, wr: bool, n: u8, dev: u16, cmd: usize, arg:
             let file = match HeldFile::of_fd(pid, arg) { Ok(v) => v, Err(e) => return e };
             let mut path = [0u8; 128];
             let plen = fd_path_kernel(pid, arg, &mut path, None).unwrap_or(0).min(path.len() - 1);
+            let id = file_id(pid, arg);
             let punch = super::backing_punchable(file.kind);
             let len = match file.len() { Ok(v) => v, Err(e) => return e };
             let (old, scan) = {
+                let _g = if MOUNTED[n as usize].load(Ordering::SeqCst) != 0 { Some(CHAIN.lock()) } else { None };
+                if _g.is_some() { let r = new_file_ok(n, file.kind); if r != 0 { return r; } }
                 let mut f = LOOP_FILES[n as usize].write();
                 let flags = LOOPS.lock()[n as usize].flags;
                 match f.as_mut() {
@@ -2155,6 +2304,7 @@ fn loop_ioctl(pid: u32, ofd_id: u32, wr: bool, n: u8, dev: u16, cmd: usize, arg:
                         l[n as usize].path = path;
                         l[n as usize].plen = plen as u8;
                         l[n as usize].punch = punch;
+                        l[n as usize].id = id;
                         drop(l);
                         (HeldFile::taken(core::mem::replace(&mut f.kind, file.keep())), flags & LO_FLAGS_PARTSCAN != 0)
                     }
@@ -2191,6 +2341,8 @@ fn loop_ioctl(pid: u32, ofd_id: u32, wr: bool, n: u8, dev: u16, cmd: usize, arg:
             let s = { let _f = LOOP_FILES[n as usize].read(); LOOPS.lock()[n as usize] };
             if !s.bound { return -6; }
             let mut info = alloc::vec![0u8; 232];
+            info[0..8].copy_from_slice(&s.id[0].to_le_bytes()); // lo_device
+            info[8..16].copy_from_slice(&s.id[1].to_le_bytes()); // lo_inode
             info[24..32].copy_from_slice(&s.offset.to_le_bytes());
             info[32..40].copy_from_slice(&s.limit.to_le_bytes());
             info[40..44].copy_from_slice(&(n as u32).to_le_bytes()); // lo_number
@@ -2207,6 +2359,12 @@ fn loop_ioctl(pid: u32, ofd_id: u32, wr: bool, n: u8, dev: u16, cmd: usize, arg:
         }),
         _ => ENOTTY,
     }
+}
+
+/// `st_dev` and `st_ino` of the open file `fd`, zeros when it can't be asked. Only shown.
+fn file_id(pid: u32, fd: usize) -> [u64; 2] {
+    let mut st = [0u64; 20];
+    if reply_val(&super::handle_fstat(pid, fd, st.as_mut_ptr() as usize)) == 0 { [st[0], st[1]] } else { [0; 2] }
 }
 
 fn set_size(dev: u16, size: u64) {

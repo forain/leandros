@@ -2060,7 +2060,11 @@ impl HeldFile {
     fn len(&self) -> Result<u64, isize> {
         const MODE_AT: usize = if cfg!(target_arch = "x86_64") { 24 } else { 16 };
         match self.kind {
-            VnodeKind::TmpFile { idx, .. } => { let t = TMP_FILES.lock(); if t[idx].is_dir { Err(-22) } else { Ok(t[idx].len as u64) } }
+            VnodeKind::TmpFile { idx, .. } => {
+                let t = TMP_FILES.lock();
+                let e = &t[tmp_owner(&t[..], idx)];
+                if e.is_dir || e.is_link || e.is_fifo || e.is_sock || e.devtype != 0 { Err(-22) } else { Ok(e.len as u64) }
+            }
             VnodeKind::MountedFile { port, file_id } => {
                 let mut st = [0u8; 160];
                 let mut m = Message::empty();
@@ -17327,6 +17331,7 @@ pub(crate) fn backing_punch(kind: VnodeKind, off: u64, len: u64) -> i64 {
         VnodeKind::TmpFile { writable: false, .. } => -9,
         VnodeKind::TmpFile { idx, .. } => {
             let mut tmp = TMP_FILES.lock();
+            let idx = tmp_owner(&tmp[..], idx);
             if !tmp[idx].in_use() || tmp[idx].is_dir { return -5; }
             let mut vmos = TMP_VMOS.lock();
             tmp_touch_mtime(&mut tmp[idx]);

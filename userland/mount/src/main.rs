@@ -8,6 +8,7 @@ use leandros_libc::{
 };
 use leandros_libc::devinfo;
 use leandros_libc::fstab;
+use leandros_libc::loopdev::{self, LoopOpts};
 
 unsafe fn out(s: &[u8]) {
     write(STDOUT_FILENO, s.as_ptr(), s.len());
@@ -133,7 +134,8 @@ unsafe fn err_errno(prefix: &[u8]) {
         1 => b"operation not permitted",
         6 => b"no such device",
         19 => b"no such device (not yet registered)",
-        22 => b"invalid argument (no f2fs volume there?)",
+        22 => b"invalid argument (no such file system there?)",
+        95 => b"not supported (f2fs in a file on f2fs, overlay or FUSE)",
         30 => b"read-only device (use -r or -o ro)",
         76 => b"ambiguous /dev/root",
         _ => b"error",
@@ -174,6 +176,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     let mut flags = 0usize;
     // An explicit -o rw means no read-only fallback, as in util-linux.
     let mut rw_explicit = false;
+    let mut lo = LoopOpts::default();
     // Other -o words (`fd=3`, a module's own options) go to mount(2) as the data string, comma separated.
     let mut data = [0u8; 256];
     let mut dlen = 0usize;
@@ -205,6 +208,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 else if w == b"dev" { flags &= !MS_NODEV; }
                 else if w == b"noexec" { flags |= MS_NOEXEC; }
                 else if w == b"exec" { flags &= !MS_NOEXEC; }
+                else if lo.take(w) {}
                 else if n == 0 {
                     // an empty word ("ro," or "a,,b") is skipped, as mount(8) does
                 } else {
@@ -240,6 +244,23 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         err(b"usage: mount [-a] | mount [-r] [-o ro|rw] [-t fstype] <device> <target> [-t fstype] | mount -o remount,ro|rw <target> | mount --bind <dir> <target>\n");
         return 2;
     }
+
+    if lo.bad { err(b"mount: bad number in offset= or sizelimit=\n"); return 2; }
+    // The device stays open until mount(2) is done; it goes away with the last use.
+    let file = if lo.wanted {
+        match loopdev::attach(pos[0], &lo, flags & MS_RDONLY != 0) {
+            Ok(a) => {
+                if a.ro && flags & MS_RDONLY == 0 {
+                    if rw_explicit { err(b"mount: the file can only be read\n"); return 1; }
+                    err(b"mount: the file can only be read, mounting read-only\n");
+                    flags |= MS_RDONLY;
+                }
+                Some(a)
+            }
+            Err(_) => { err_errno(b"mount: no loop device for the file"); return 1; }
+        }
+    } else { None };
+    if let Some(a) = &file { pos[0] = a.dev.as_ptr(); }
 
     let mut r = mount(pos[0], pos[1], fstype, flags, if dlen == 0 { core::ptr::null() } else { data.as_ptr() });
     // As mount(8) does: a read-write request on a device or file system that can only be read answers EROFS; say so

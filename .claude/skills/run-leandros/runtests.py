@@ -668,7 +668,7 @@ SUITES = {
                 "mkdir -p /home/fposo/l /home/fposo/u /home/fposo/w /home/fposo/m && mount -t overlay overlay -o lowerdir=/home/fposo/l,upperdir=/home/fposo/u,workdir=/home/fposo/w /home/fposo/m && { /bin/fpostest /home/fposo/m && /bin/fpostest -l /home/fposo/m; r=$?; umount /home/fposo/m; test $r = 0; }",
                 "mkdir -p /home/fpos /tmp/fpos && /bin/fpostest -l /home/fpos /tmp/fpos",
                 # A loop device's file taken away or changed in use, and opens of a loop device being removed.
-                "mkdir -p /home/fposL /tmp/fposL && /bin/fpostest -L /home/fposL /tmp/fposL",
+                "mkdir -p /home/fposL /tmp/fposL && /bin/fpostest -L /home/fposL /tmp/fposL", "mkdir -p /home/fposM /tmp/fposM && /bin/fpostest -M /home/fposM /tmp/fposM",
                 # 5000 spawn/join + 2500 detached threads: VMAs/VmSize/RSS stay flat (lane threadleak).
                 "/bin/pthreadtest churn 5000",
                 # kmscube on the v3d UAPI stub (lane kmscube2, openbugs L11.8):
@@ -1055,7 +1055,7 @@ SUITES = {
     "fpos": ["mkdir -p /home/fpos && /bin/fpostest /home/fpos", "mkdir -p /tmp/fpos && /bin/fpostest /tmp/fpos",
              "mkdir -p /home/fposo/l /home/fposo/u /home/fposo/w /home/fposo/m && mount -t overlay overlay -o lowerdir=/home/fposo/l,upperdir=/home/fposo/u,workdir=/home/fposo/w /home/fposo/m && { /bin/fpostest /home/fposo/m && /bin/fpostest -l /home/fposo/m; r=$?; umount /home/fposo/m; test $r = 0; }",
              "mkdir -p /home/fpos /tmp/fpos && /bin/fpostest -l /home/fpos /tmp/fpos",
-             "mkdir -p /home/fposL /tmp/fposL && /bin/fpostest -L /home/fposL /tmp/fposL"],
+             "mkdir -p /home/fposL /tmp/fposL && /bin/fpostest -L /home/fposL /tmp/fposL", "mkdir -p /home/fposM /tmp/fposM && /bin/fpostest -M /home/fposM /tmp/fposM"],
     "killmt": ["/bin/killmt 40 proclife", "/bin/pthreadtest churn 5000", "/bin/futextest", "/bin/sigtest", "/bin/sigtest2"],  # threads killed or exec'd while siblings are inside the kernel
     "fposbench": ["/bin/fpostest -b /home"],  # speed test: ns per read/write/lseek/dup/close/fork/mmap/pipe on f2fs, alone, with a dup, with a second thread
     "oomsig": ["/bin/oomtest sigorder"],  # signals while no two pages in a row can be allocated (kmem.failinj=1, set below); also in regress

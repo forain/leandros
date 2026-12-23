@@ -108,6 +108,9 @@ pub trait BlockDevice: Send + Sync {
     /// What the device announces about [`Self::discard`]; `None`: it has none, or does not say enough to use it. The
     /// block layer calls `discard` only with whole granules and at most `max` sectors.
     fn discard_limits(&self) -> Option<DiscardLimits> { None }
+    /// Its requests end as requests of other entries (a loop device). Those pass the suspend gate and are flushed themselves; a
+    /// request that waited there while it is counted here would never let the count fall.
+    fn stacked(&self) -> bool { false }
     /// True for hot-pluggable media (USB mass storage, SD readers).
     fn removable(&self) -> bool;
     /// Linux name class: `"vd"` for virtio-blk, `"sd"` for SCSI/USB mass

@@ -4044,9 +4044,10 @@ fn dio_sync_cache(port: u32, ino: u32) -> bool {
     fsimpl::fm_writeback_key(port, key)
 }
 
-/// True for a kernel-half address (both architectures use the upper canonical half for the kernel).
+/// True for an address that is no user address. The kernel's half starts lower on aarch64 than on x86_64 (its direct map
+/// can be at 0xffff_0000_0000_0000).
 #[inline]
-fn is_kernel_addr(a: usize) -> bool { a >= 0xffff_8000_0000_0000 }
+fn is_kernel_addr(a: usize) -> bool { a >= sched::uaccess::USER_END }
 
 /// O_DIRECT read of `len` bytes at `pos` into `dst`.
 fn dio_read(port: u32, ino: u32, pos: u64, dst: *mut u8, len: usize) -> isize {
@@ -10392,12 +10393,15 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
 /// nothing that still runs can dirty it again before the machine stops. A
 /// volume already read-only (init remounted it) is left as it is. Returns how
 /// many volumes this call checkpointed.
-pub fn shutdown_all() -> usize {
+pub fn shutdown_all() -> usize { shutdown_on(None) }
+/// [`shutdown_all`] for the volume on block device `dev` only.
+pub fn shutdown_on(dev: Option<usize>) -> usize {
+    let on = |m: &MountState| !m.read_only && dev.map_or(true, |d| m.dev == d);
     // Pages stored through shared mappings reach the volume first.
     if sched::irqctx::can_sleep() && sched::current_pid() != 0 {
         let mut ports = [0u32; MAX_MOUNTS];
         let mut n = 0usize;
-        for m in lock_mounts().iter().flatten() { if !m.read_only { ports[n] = m.port; n += 1; } }
+        for m in lock_mounts().iter().flatten() { if on(m) { ports[n] = m.port; n += 1; } }
         for &p in &ports[..n] {
             if !fsimpl::flush_all(p) { dbg_str("[F2FS] shutdown: dirty pages could not be written back\n"); }
         }
@@ -10406,7 +10410,7 @@ pub fn shutdown_all() -> usize {
     let mut n = 0;
     for slot in mounts.iter_mut() {
         if let Some(ref mut ms) = slot {
-            if !ms.read_only {
+            if on(ms) {
                 reclaim_orphans_last(ms);
                 orphan_rebuild(ms);
                 // A failed commit writes no clean-unmount mark: say so, and do not count the volume as committed.

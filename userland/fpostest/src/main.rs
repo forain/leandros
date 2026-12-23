@@ -49,10 +49,12 @@
 //! usage: fpostest <dir>...          all cases in each directory (writable)
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
-//!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory, and copies of a device
-//!                                   descriptor (loop, /dev/fb0, /dev/mem) share the position (root)
+//!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory, copies of a device
+//!                                   descriptor (loop, /dev/fb0, /dev/mem) share the position; which file the device uses,
+//!                                   what it allows, and binding it from two threads or under writes (root)
 //!        fpostest -t <dir>...       discard: FITRIM on the volume of the directory under writes, BLKDISCARD on its disk (refused) and on a loop device (root)
 //!        fpostest -L <dir>...       the file of a loop device taken away, changed or cut short while the device is in use (root)
+//!        fpostest -M <dir>...       file systems mounted from loop devices, one in a file on the other (root)
 //!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe, signals with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
@@ -62,6 +64,7 @@
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
 
 mod dup;
+mod loopmnt;
 mod loops;
 mod map;
 mod mode;
@@ -100,6 +103,7 @@ extern "C" {
     fn socketpair(domain: i32, ty: i32, proto: i32, fds: *mut i32) -> i32;
     fn ioctl(fd: i32, req: u64, ...) -> i32;
     fn alarm(s: u32) -> u32;
+    fn setuid(uid: u32) -> i32;
 }
 
 #[repr(C)]
@@ -1003,6 +1007,307 @@ fn dev_copies(o: &mut Out, dev: &str, io: bool) {
     if bad.is_empty() { println!("{dev} copies: PASS"); } else { o.bad += 1; println!("{dev} copies: FAIL {}", bad.join("; ")); }
 }
 
+/// A loop device uses the open file it was given, not its name; it is read-only when that file was opened read-only;
+/// and the calls that change the device are for the administrator.
+fn loop_file(o: &mut Out, dir: &str) {
+    const LOOP_SET_FD: u64 = 0x4C00;
+    const LOOP_CLR_FD: u64 = 0x4C01;
+    const LOOP_GET_STATUS64: u64 = 0x4C05;
+    const LOOP_CTL_GET_FREE: u64 = 0x4C82;
+    const BLKROGET: u64 = 0x125E;
+    const BLKRRPART: u64 = 0x125F;
+    const BLKFLSBUF: u64 = 0x1261;
+    const BLKPG: u64 = 0x1269;
+    const LEN: usize = 64 * 1024;
+    let img = format!("{dir}/fpos-loopfile");
+    let make = |b: u8| { let fd = opn(&img, O_RDWR | O_CREAT | O_TRUNC); write_all(fd, &vec![b; LEN]); fd };
+    let ctl = opn("/dev/loop-control", O_RDWR);
+    let n = unsafe { ioctl(ctl, LOOP_CTL_GET_FREE, 0usize) };
+    assert!(n >= 0, "LOOP_CTL_GET_FREE: errno {}", errno());
+    let lfd = opn(&format!("/dev/loop{n}"), O_RDWR);
+    let at = |fd: i32, off: i64| { let mut b = [0u8; 512]; let r = unsafe { pread(fd, b.as_mut_ptr(), 512, off) }; (r, b[0], b[511]) };
+    let put = |b: u8, off: i64| { let v = [b; 512]; let r = unsafe { pwrite(lfd, v.as_ptr(), 512, off) }; if r < 0 { -errno() as isize } else { r } };
+    let ro = || { let mut v = -1i32; unsafe { ioctl(lfd, BLKROGET, &mut v as *mut i32); } v };
+    let flags = || { let mut i = [0u8; 232]; if unsafe { ioctl(lfd, LOOP_GET_STATUS64, i.as_mut_ptr()) } != 0 { return u32::MAX; } u32::from_le_bytes(i[52..56].try_into().unwrap()) };
+
+    // The name goes to another file; the device keeps the first one, also after its descriptor is closed.
+    let a = make(b'a');
+    let old = opn(&img, O_RDONLY);
+    unsafe { lseek(a, 100, 0); }
+    std::fs::remove_file(&img).unwrap();
+    let b = make(b'b');
+    let set = unsafe { ioctl(lfd, LOOP_SET_FD, a as usize) };
+    let e = errno();
+    let pos = unsafe { lseek(a, 0, 1) };
+    unsafe { close(a); }
+    let first = at(lfd, 0);
+    let wr = put(b'c', 512);
+    let (seen, other) = (at(old, 512), at(b, 512));
+    o.say(set == 0 && pos == 100 && first == (512, b'a', b'a') && wr == 512 && seen == (512, b'c', b'c') && other == (512, b'b', b'b'),
+          &format!("{dir} loopfile the open file"), "single",
+          format!("set {set} (errno {e}), position {pos}, read {first:?}, write {wr}, in the file {seen:?}, in the one of that name {other:?}"));
+    let busy = (unsafe { ioctl(lfd, LOOP_SET_FD, b as usize) }, errno());
+    let rw = (ro(), flags() & 1);
+    unsafe { ioctl(lfd, LOOP_CLR_FD, 0usize); close(old); }
+
+    // Opened read-only: the device is, and the next binding is not any more.
+    let r = opn(&img, O_RDONLY);
+    let set = unsafe { ioctl(lfd, LOOP_SET_FD, r as usize) };
+    let is_ro = (ro(), flags() & 1);
+    let (wr, rd) = (put(b'd', 0), at(lfd, 0));
+    let kept = at(b, 0);
+    unsafe { ioctl(lfd, LOOP_CLR_FD, 0usize); close(r); }
+    let set2 = unsafe { ioctl(lfd, LOOP_SET_FD, b as usize) };
+    let rw2 = (ro(), put(b'e', 0), at(b, 0));
+    o.say(busy == (-1, 16) && rw == (0, 0) && set == 0 && is_ro == (1, 1) && wr == -30 && rd == (512, b'b', b'b') && kept == rd && set2 == 0 && rw2 == (0, 512, (512, b'e', b'e')),
+          &format!("{dir} loopfile read-only"), "single",
+          format!("second bind {busy:?}, flags {rw:?}, then {set} {is_ro:?}, write {wr}, read {rd:?}, file {kept:?}, then {set2} {rw2:?}"));
+
+    // Only regular files.
+    let nul = opn("/dev/null", O_RDWR);
+    let lfd2 = { let n = unsafe { ioctl(ctl, LOOP_CTL_GET_FREE, 0usize) }; opn(&format!("/dev/loop{n}"), O_RDWR) };
+    let bad = (unsafe { ioctl(lfd2, LOOP_SET_FD, nul as usize) }, errno());
+    let gone = (unsafe { ioctl(lfd2, LOOP_SET_FD, 1000usize) }, errno());
+    o.say(bad == (-1, 22) && gone == (-1, 9), &format!("{dir} loopfile other files"), "single", format!("/dev/null {bad:?}, not open {gone:?}"));
+    unsafe { close(lfd2); close(nul); }
+
+    // A process without the capability that was given the descriptor.
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let arg = [0u64; 8];
+        unsafe {
+            if setuid(65534) != 0 { _exit(100); }
+            for (i, (c, p)) in [(BLKPG, arg.as_ptr() as usize), (BLKRRPART, 0), (BLKFLSBUF, 0)].into_iter().enumerate() {
+                if ioctl(lfd, c, p) != -1 || errno() != 13 { _exit(1 + i as i32); }
+            }
+            _exit(if ro() == 0 { 0 } else { 9 });
+        }
+    }
+    let mut st = -1;
+    unsafe { waitpid(pid, &mut st, 0); }
+    let root = unsafe { ioctl(lfd, BLKFLSBUF, 0usize) };
+    o.say(st == 0 && root == 0, &format!("{dir} loopfile administrator calls"), "single", format!("child status {st:#x}, as root {root}"));
+
+    unsafe { ioctl(lfd, LOOP_CLR_FD, 0usize); close(lfd); close(ctl); close(b); }
+    let _ = std::fs::remove_file(&img);
+}
+
+/// Binding and unbinding one loop device from two threads, and unbinding it while others write to it.
+fn loop_race(o: &mut Out, dir: &str) {
+    const LOOP_SET_FD: u64 = 0x4C00;
+    const LOOP_CLR_FD: u64 = 0x4C01;
+    const LOOP_CTL_GET_FREE: u64 = 0x4C82;
+    const BLKGETSIZE64: u64 = 0x8008_1272;
+    const ROUNDS: usize = 300;
+    let names = [format!("{dir}/fpos-race0"), format!("{dir}/fpos-race1")];
+    let lens = [64 * 1024usize, 128 * 1024];
+    let f = [0, 1].map(|i| { let fd = opn(&names[i], O_RDWR | O_CREAT | O_TRUNC); write_all(fd, &vec![b'0' + i as u8; lens[i]]); fd });
+    let ctl = opn("/dev/loop-control", O_RDWR);
+    let n = unsafe { ioctl(ctl, LOOP_CTL_GET_FREE, 0usize) };
+    assert!(n >= 0, "LOOP_CTL_GET_FREE: errno {}", errno());
+    let lfd = opn(&format!("/dev/loop{n}"), O_RDWR);
+    let set = move |fd: i32| if unsafe { ioctl(lfd, LOOP_SET_FD, fd as usize) } == 0 { 0 } else { errno() };
+    let clr = move || if unsafe { ioctl(lfd, LOOP_CLR_FD, 0usize) } == 0 { 0 } else { errno() };
+    let size = || { let mut v = u64::MAX; unsafe { ioctl(lfd, BLKGETSIZE64, &mut v as *mut u64); } v as usize };
+
+    // Two binds at once: one wins, the other gets EBUSY, and the device is the winner's file.
+    let start = std::sync::Barrier::new(2);
+    let (mut wins, mut bad) = ([0usize; 2], String::new());
+    for _ in 0..ROUNDS {
+        let r: Vec<i32> = std::thread::scope(|s| {
+            let t = [0, 1].map(|i| { let (start, fd) = (&start, f[i]); s.spawn(move || { start.wait(); set(fd) }) });
+            t.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let w = if r == [0, 16] { 0 } else if r == [16, 0] { 1 } else { bad = format!("results {r:?}"); clr(); break };
+        wins[w] += 1;
+        let mut b = [0u8; 1];
+        let got = unsafe { pread(lfd, b.as_mut_ptr(), 1, 0) };
+        let (sz, c, after) = (size(), clr(), size());
+        if got != 1 || b[0] != b'0' + w as u8 || sz != lens[w] || c != 0 || after != 0 {
+            bad = format!("file {w} bound: read {got} {:#x}, size {sz}, unbind {c}, then size {after}", b[0]);
+            break;
+        }
+    }
+    o.say(bad.is_empty(), &format!("{dir} looprace bind and bind"), "threads", format!("{ROUNDS} rounds, won {wins:?} {bad}"));
+
+    // One thread binds, one unbinds: in the end the size belongs to the binding.
+    let (sets, clrs) = std::thread::scope(|s| {
+        let a = s.spawn(|| { start.wait(); (0..ROUNDS * 4).filter(|_| set(f[0]) == 0).count() });
+        let b = s.spawn(|| { start.wait(); (0..ROUNDS * 4).filter(|_| clr() == 0).count() });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let (bound, sz) = (sets - clrs.min(sets), size());
+    let last = clr();
+    let after = size();
+    o.say(sets > 0 && clrs <= sets && bound <= 1 && sz == bound * lens[0] && last == if bound == 1 { 0 } else { 6 } && after == 0,
+          &format!("{dir} looprace bind and unbind"), "threads", format!("{sets} binds, {clrs} unbinds, size {sz}, last unbind {last}, then size {after}"));
+
+    // Writers all the time: once LOOP_CLR_FD has returned, no write of theirs reaches the file.
+    let (stop, done) = (AtomicU32::new(0), AtomicU64::new(0));
+    let (mut late, mut other, mut busy) = (0usize, 0i32, 0usize);
+    std::thread::scope(|s| {
+        for _ in 0..WORKERS { s.spawn(|| {
+            let v = vec![b'w'; lens[0]];
+            while stop.load(SeqCst) == 0 { if unsafe { pwrite(lfd, v.as_ptr(), v.len(), 0) } > 0 { done.fetch_add(1, SeqCst); } }
+        }); }
+        for _ in 0..ROUNDS {
+            let e = set(f[0]);
+            if e != 0 { other = e; break; }
+            let (d0, t) = (done.load(SeqCst), std::time::Instant::now());
+            while done.load(SeqCst) < d0 + 2 && t.elapsed().as_secs() < 5 { std::hint::spin_loop(); }
+            if done.load(SeqCst) >= d0 + 2 { busy += 1; }
+            let e = clr();
+            if e != 0 { other = e; break; }
+            let mut b = vec![b'k'; lens[0]];
+            if unsafe { pwrite(f[0], b.as_ptr(), b.len(), 0) } != b.len() as isize { other = errno(); break; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if unsafe { pread(f[0], b.as_mut_ptr(), b.len(), 0) } != b.len() as isize || b.iter().any(|&c| c != b'k') { late += 1; }
+        }
+        stop.store(1, SeqCst);
+    });
+    clr();
+    let first = (late, other, busy);
+
+    // Writers all the time, and in turn a file open for writing and one open for reading: the second stays as it is.
+    let rfd = opn(&names[1], O_RDONLY);
+    stop.store(0, SeqCst);
+    let (mut errs, writes) = (0i32, done.load(SeqCst));
+    std::thread::scope(|s| {
+        for _ in 0..WORKERS { s.spawn(|| {
+            let v = vec![b'w'; lens[0]];
+            while stop.load(SeqCst) == 0 { if unsafe { pwrite(lfd, v.as_ptr(), v.len(), 0) } > 0 { done.fetch_add(1, SeqCst); } }
+        }); }
+        for i in 0..ROUNDS * 4 {
+            let e = set(if i % 2 == 0 { f[0] } else { rfd });
+            if e != 0 { errs = e; break; }
+            if i % 2 == 0 { std::thread::sleep(std::time::Duration::from_micros(300)); }
+            let e = clr();
+            if e != 0 { errs = e; break; }
+        }
+        stop.store(1, SeqCst);
+    });
+    clr();
+    let mut b = vec![0u8; lens[1]];
+    let got = unsafe { pread(rfd, b.as_mut_ptr(), b.len(), 0) };
+    let changed = b.iter().filter(|&&c| c != b'1').count();
+    unsafe { close(rfd); }
+    o.say(got == lens[1] as isize && changed == 0 && errs == 0 && done.load(SeqCst) > writes, &format!("{dir} looprace read-only file"), "threads",
+          format!("{} binds, {} writes, read {got}, {changed} bytes changed, errno {errs}", ROUNDS * 4, done.load(SeqCst) - writes));
+    let (late, other, busy) = first;
+    o.say(late == 0 && other == 0 && busy > ROUNDS / 2, &format!("{dir} looprace write and unbind"), "threads",
+          format!("{ROUNDS} rounds, {busy} of them under writes, {} writes, {late} rounds with a late one, errno {other}", done.load(SeqCst)));
+
+    unsafe { close(lfd); close(ctl); close(f[0]); close(f[1]); }
+    for p in &names { let _ = std::fs::remove_file(p); }
+}
+
+/// A loop device that shows a part of its file: offset, size limit, block size and partitions.
+fn loop_part(o: &mut Out, dir: &str) {
+    const LOOP_SET_FD: u64 = 0x4C00;
+    const LOOP_CLR_FD: u64 = 0x4C01;
+    const LOOP_SET_STATUS64: u64 = 0x4C04;
+    const LOOP_GET_STATUS64: u64 = 0x4C05;
+    const LOOP_SET_CAPACITY: u64 = 0x4C07;
+    const LOOP_CONFIGURE: u64 = 0x4C0A;
+    const LOOP_CTL_GET_FREE: u64 = 0x4C82;
+    const BLKGETSIZE64: u64 = 0x8008_1272;
+    const BLKSSZGET: u64 = 0x1268;
+    const SECTORS: usize = 2048;
+    let img = format!("{dir}/fpos-looppart");
+    let fd = opn(&img, O_RDWR | O_CREAT | O_TRUNC);
+    let mut want: Vec<u8> = (0..SECTORS).flat_map(|n| [(n % 251) as u8; 512]).collect();
+    write_all(fd, &want);
+    let ctl = opn("/dev/loop-control", O_RDWR);
+    let n = unsafe { ioctl(ctl, LOOP_CTL_GET_FREE, 0usize) };
+    assert!(n >= 0, "LOOP_CTL_GET_FREE: errno {}", errno());
+    let lfd = opn(&format!("/dev/loop{n}"), O_RDWR);
+    let call = |c: u64, p: usize| if unsafe { ioctl(lfd, c, p) } == 0 { 0 } else { errno() };
+    let info = |off: u64, lim: u64, fl: u32| { let mut i = [0u8; 232]; i[24..32].copy_from_slice(&off.to_le_bytes()); i[32..40].copy_from_slice(&lim.to_le_bytes()); i[52..56].copy_from_slice(&fl.to_le_bytes()); i };
+    let status = |off: u64, lim: u64| call(LOOP_SET_STATUS64, info(off, lim, 0).as_ptr() as usize);
+    let config = |bs: u32, off: u64, lim: u64, fl: u32| {
+        let mut c = [0u8; 304];
+        c[..4].copy_from_slice(&fd.to_le_bytes()); c[4..8].copy_from_slice(&bs.to_le_bytes()); c[8..240].copy_from_slice(&info(off, lim, fl));
+        call(LOOP_CONFIGURE, c.as_ptr() as usize)
+    };
+    let back = || { let mut i = [0u8; 232]; let e = call(LOOP_GET_STATUS64, i.as_mut_ptr() as usize); let v = |a: usize| u64::from_le_bytes(i[a..a + 8].try_into().unwrap()); (e, v(24), v(32), i[52]) };
+    let size = || { let mut v = u64::MAX; call(BLKGETSIZE64, &mut v as *mut u64 as usize); v };
+    let at = |off: i64| { let mut b = [0u8; 512]; let r = unsafe { pread(lfd, b.as_mut_ptr(), 512, off) }; if r == 512 && b.iter().all(|&c| c == b[0]) { b[0] as isize } else if r < 0 { -errno() as isize } else { 1000 + r } };
+    let put = |b: u8, off: i64| { let v = [b; 512]; let r = unsafe { pwrite(lfd, v.as_ptr(), 512, off) }; if r < 0 { -errno() as isize } else { r } };
+    let file = || { let mut b = vec![0u8; SECTORS * 512]; let r = unsafe { pread(fd, b.as_mut_ptr(), b.len(), 0) }; assert!(r == b.len() as isize, "read of the file: {r}"); b };
+
+    // 8 sectors from sector 100 on: size, content, both ends, and what the calls report.
+    let set = (call(LOOP_SET_FD, fd as usize), status(100 * 512, 8 * 512));
+    let got = (size(), at(0), at(7 * 512), at(8 * 512), back());
+    let wr = (put(0xfe, 0), put(0xfd, 7 * 512), put(0xfc, 8 * 512));
+    want[100 * 512..101 * 512].fill(0xfe);
+    want[107 * 512..108 * 512].fill(0xfd);
+    let sys = ["offset", "sizelimit"].map(|a| std::fs::read_to_string(format!("/sys/class/block/loop{n}/loop/{a}")).unwrap_or_default().trim().to_string());
+    let same = file() == want;
+    o.say(set == (0, 0) && got == (4096, 100, 107, 1000, (0, 51200, 4096, 0)) && wr == (512, 512, -28) && sys == ["51200", "4096"] && same,
+          &format!("{dir} looppart offset and limit"), "single", format!("set {set:?}, size and reads {got:?}, writes {wr:?}, sysfs {sys:?}, file as expected {same}"));
+
+    // Without a limit, a limit past the end, an offset past the end or inside a sector, and values that do not fit.
+    let a = (status(2000 * 512, 0), size(), status(2000 * 512, 1 << 40), size(), status(4096 * 512, 0), size(), at(0));
+    let b = (status(512 * 10 + 256, 0), size(), call(LOOP_SET_CAPACITY, 0), size(), status(1 << 63, 0), status(0, 1 << 63), back());
+    o.say(a == (0, 48 * 512, 0, 48 * 512, 0, 0, 1000) && b == (0, 2037 * 512, 0, 2037 * 512, 75, 75, (0, 5376, 0, 0)),
+          &format!("{dir} looppart limits"), "single", format!("{a:?}, {b:?}"));
+    call(LOOP_CLR_FD, 0);
+    let c = (call(LOOP_SET_FD, fd as usize), size(), back(), call(LOOP_CLR_FD, 0));
+    o.say(c == (0, SECTORS as u64 * 512, (0, 0, 0, 0), 0), &format!("{dir} looppart bound again"), "single", format!("{c:?}"));
+
+    // All in one call, with a partition table inside the part.
+    let mut mbr = [0u8; 512];
+    mbr[446 + 4] = 0x83;
+    mbr[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&32u32.to_le_bytes());
+    mbr[510..].copy_from_slice(&[0x55, 0xaa]);
+    assert!(unsafe { pwrite(fd, mbr.as_ptr(), 512, 512 * 512) } == 512, "write of the table: errno {}", errno());
+    want[512 * 512..513 * 512].copy_from_slice(&mbr);
+    let bad = (config(1000, 0, 0, 0), config(0, 0, 0, 0x100), config(0, 1 << 63, 0, 0));
+    let set = config(0, 512 * 512, 512 * 512, 8);
+    let p1 = std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/loop{n}p1"));
+    let part = match &p1 {
+        Ok(f) => {
+            use std::os::unix::fs::FileExt;
+            let mut b = [0u8; 512];
+            let r = f.read_at(&mut b, 0).unwrap_or(0);
+            let w = f.write_at(&[0xfb; 512], 31 * 512).unwrap_or(0);
+            want[(512 + 64 + 31) * 512..(512 + 64 + 32) * 512].fill(0xfb);
+            (r, b[0], w)
+        }
+        Err(_) => (0, 0, 0),
+    };
+    drop(p1);
+    let (sz, flags, same) = (size(), back().3, file() == want);
+    let busy = config(0, 0, 0, 0);
+    call(LOOP_CLR_FD, 0);
+    let ro = (config(4096, 4096, 0, 1), { let mut v = 0i32; call(BLKSSZGET, &mut v as *mut i32 as usize); v }, put(1, 0), at(0), back(), call(LOOP_CLR_FD, 0));
+    o.say(bad == (22, 22, 75) && set == 0 && part == (512, (576 % 251) as u8, 512) && sz == 512 * 512 && flags == 8 && same && busy == 16
+              && ro == (0, 4096, -30, 8, (0, 4096, 0, 1), 0),
+          &format!("{dir} looppart in one call"), "single", format!("refused {bad:?}, set {set}, partition {part:?}, size {sz}, flags {flags}, file as expected {same}, again {busy}, read-only {ro:?}"));
+
+    // Writers while the part changes: only the two parts are written.
+    let e0 = (call(LOOP_SET_FD, fd as usize), status(256 * 512, 64 * 512));
+    let (stop, done) = (AtomicU32::new(0), AtomicU64::new(0));
+    let mut errs = 0;
+    std::thread::scope(|s| {
+        for _ in 0..WORKERS { s.spawn(|| {
+            let v = vec![0xeeu8; 64 * 512];
+            while stop.load(SeqCst) == 0 { if unsafe { pwrite(lfd, v.as_ptr(), v.len(), 0) } == v.len() as isize { done.fetch_add(1, SeqCst); } }
+        }); }
+        for i in 0..1000u64 { let e = if i % 2 == 0 { status(1024 * 512, 32 * 512) } else { status(256 * 512, 64 * 512) }; if e != 0 { errs = e; break; } }
+        stop.store(1, SeqCst);
+    });
+    call(LOOP_CLR_FD, 0);
+    let b = file();
+    let stray = (0..b.len()).filter(|&i| b[i] != want[i] && !(256 * 512..320 * 512).contains(&i) && !(1024 * 512..1056 * 512).contains(&i)).count();
+    o.say(e0 == (0, 0) && errs == 0 && stray == 0 && done.load(SeqCst) > 0, &format!("{dir} looppart change under writes"), "threads",
+          format!("start {e0:?}, errno {errs}, {} whole writes, {stray} bytes outside", done.load(SeqCst)));
+
+    unsafe { close(lfd); close(ctl); close(fd); }
+    let _ = std::fs::remove_file(&img);
+}
+
 /// Cost of one call in ns (the fastest of 15 rounds), one user at a time: `alone` one descriptor in a process without
 /// threads, `dup` a second descriptor of the same description, `thr` a second thread in the process.
 fn bench(dir: &str) {
@@ -1074,7 +1379,7 @@ fn main() {
     let mut o = Out { bad: 0 };
     unsafe { alarm(600); }
     let (mode, rest) = match a.first().map(|s| s.as_str()) {
-        Some(m @ ("-r" | "-d" | "-l" | "-t" | "-L" | "-b")) => (m, &a[1..]),
+        Some(m @ ("-r" | "-d" | "-l" | "-t" | "-L" | "-M" | "-b")) => (m, &a[1..]),
         Some("-c") if a.len() >= 3 => ("-c", &a[2..]),
         _ => ("", &a[..]),
     };
@@ -1099,13 +1404,14 @@ fn main() {
     }
     if a.first().map(|s| s.as_str()) == Some("-9") { std::process::exit(9); }
     if a.first().map(|s| s.as_str()) == Some("-8") { std::process::exit(seal::no_number_busy()); }
-    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -t dir... | -L dir... | -c case dir... | dir...]"); std::process::exit(2); }
+    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -t dir... | -L dir... | -M dir... | -c case dir... | dir...]"); std::process::exit(2); }
     if mode == "-c" && !CASES.contains(&a[1].as_str()) { eprintln!("fpostest: no case {}", a[1]); std::process::exit(2); }
     for d in rest {
         if mode == "-b" { bench(d); continue; }
-        if mode == "-l" { loop_dev(&mut o, d); continue; }
+        if mode == "-l" { loop_dev(&mut o, d); loop_file(&mut o, d); loop_part(&mut o, d); loop_race(&mut o, d); continue; }
         if mode == "-t" { trim::fitrim(&mut o, d); trim::mounted(&mut o, d); trim::loop_discard(&mut o, d); continue; }
         if mode == "-L" { loops::all(&mut o, d); continue; }
+        if mode == "-M" { loopmnt::all(&mut o, d); continue; }
         for (procs, how) in [(false, "threads"), (true, "procs")] {
             match mode {
                 "-r" => any_file(&mut o, d, procs, how),

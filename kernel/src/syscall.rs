@@ -11771,6 +11771,7 @@ fn do_mount(
     // Resolve the type in the registry; each type mounts itself.
     let ty = match crate::fstype::get_or_load(fstype_str) { Some(t) => t, None => return -19 }; // ENODEV
     let mount = match ty.def().mount { Some(f) => f, None => return -22 }; // EINVAL: registered, not mountable
+    let _loops = crate::loopdisk::Mounting;
     mount(&MountCall { source: source_str, target: &target_path, target_str, fstype: fstype_str, flags, data: data_m, ex })
 }
 
@@ -11867,9 +11868,9 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
             Err(drivers::blkdev::RootErr::Ambiguous) => return Err(-76), // ENOTUNIQ
         }
     } else if let Some(name) = source_str.strip_prefix("/dev/") {
-        match drivers::blkdev::lookup_name(name) {
-            Some(i) => i,
-            None => return Err(-6), // ENXIO, as an out-of-range /dev/vdX always was
+        match crate::loopdisk::find(name).unwrap_or_else(|| drivers::blkdev::lookup_name(name).ok_or(-6)) {
+            Ok(i) => i,
+            Err(e) => return Err(e), // ENXIO, as an out-of-range /dev/vdX always was
         }
     } else if let Ok(slot) = source_str.parse::<usize>() {
         match drivers::blkdev::id_at(slot) { Some(i) => i, None => return Err(-6) } // ENXIO
@@ -12355,6 +12356,10 @@ pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     // A mount is made whole or not at all, also when the process is killed meanwhile.
     let _finish = sched::ksync::MustFinish::new();
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
+    if !crate::loopdisk::f2fs_ok(dev_idx) {
+        crate::serial_print_str("[F2FS] mount: the file of this loop device is on f2fs, overlay or FUSE itself, or its place is not known; not supported\n");
+        return -95; // EOPNOTSUPP
+    }
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     // a lazily unmounted volume still holds the device, or another type has it (fuseblk takes any)
     if f2fs_server::dev_detached(dev_idx) || crate::fstype::dev_mounted(dev_idx) { return -16; }
@@ -13152,6 +13157,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     crate::fstype::for_each(&mut |d| {
         if r.is_none() { if let Some(u) = d.umount { r = u(target_str, umount_flags); } }
     });
+    crate::loopdisk::reap();
     // EINVAL: nothing mounted there -- unless the name does not exist at all (ENOENT, a dangling link).
     // Only asked on this failure path: a stat of a live mount point could call into its own server.
     r.unwrap_or_else(|| if umount_flags & 8 == 0 { follow_exists(&target_path).err().unwrap_or(-22) } else { -22 })

@@ -22,6 +22,7 @@ extern "C" {
 fn task_exit_cleanup(pid: u32) {
     ipc::port::release_by_owner(pid);
     evdev_server::release_pid(pid);
+    crate::loopdisk::task_gone(pid);
 }
 
 /// The main entry point for the kernel's init task.
@@ -266,7 +267,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         // Names, parents and sizes straight from the registry (no I/O): the
         // VFS mirrors every disk and kernel-scanned partition, including ones
         // a USB disk registers long after boot.
-        describe: |i| drivers::blkdev::describe(i).map(|d| vfs_server::block::DiskInfo {
+        // (Not a mounted loop device: that has its node.)
+        describe: |i| drivers::blkdev::describe(i).filter(|d| d.class != "loop").map(|d| vfs_server::block::DiskInfo {
             name: d.name,
             nlen: d.nlen,
             parent: d.parent,

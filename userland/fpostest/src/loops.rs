@@ -5,20 +5,21 @@ use super::*;
 use std::sync::atomic::AtomicBool;
 
 const SET_FD: u64 = 0x4C00;
-const CLR_FD: u64 = 0x4C01;
+pub const CLR_FD: u64 = 0x4C01;
 const GET_STATUS64: u64 = 0x4C05;
 const CHANGE_FD: u64 = 0x4C06;
-const CONFIGURE: u64 = 0x4C0A;
+pub const CONFIGURE: u64 = 0x4C0A;
 const CTL_ADD: u64 = 0x4C80;
-const CTL_REMOVE: u64 = 0x4C81;
+pub const CTL_REMOVE: u64 = 0x4C81;
 const CTL_GET_FREE: u64 = 0x4C82;
 const BLKPG: u64 = 0x1269;
+pub const AUTOCLEAR: u32 = 4;
 const SZ: usize = 64 << 10;
 
 /// 0 or the errno.
-fn ctl(fd: i32, cmd: u64, arg: usize) -> i32 { if unsafe { ioctl(fd, cmd, arg) } < 0 { errno() } else { 0 } }
+pub fn ctl(fd: i32, cmd: u64, arg: usize) -> i32 { if unsafe { ioctl(fd, cmd, arg) } < 0 { errno() } else { 0 } }
 
-fn free_loop() -> i32 {
+pub fn free_loop() -> i32 {
     let c = opn("/dev/loop-control", O_RDWR);
     let n = unsafe { ioctl(c, CTL_GET_FREE, 0usize) };
     assert!(n >= 0, "LOOP_CTL_GET_FREE: errno {}", errno());
@@ -40,7 +41,7 @@ fn image(p: &str, fill: u8, len: usize) -> i32 {
 }
 
 /// `struct loop_info64` of the device, or the errno.
-fn status(fd: i32) -> Result<[u8; 232], i32> {
+pub fn status(fd: i32) -> Result<[u8; 232], i32> {
     let mut b = [0u8; 232];
     match ctl(fd, GET_STATUS64, b.as_mut_ptr() as usize) { 0 => Ok(b), e => Err(e) }
 }
