@@ -18,7 +18,8 @@
 //! every epoll interest on it.
 //!
 //! Ids carry a generation in the high 12 bits so a reused slot does not match
-//! a stale id. Id 0 means "no description" (the table was full): such an fd
+//! a stale id. What is kept by an id elsewhere goes when the description does: with the release hook, or for sockets in the
+//! net server's `ofd_gone`. Id 0 means "no description" (the table was full): such an fd
 //! behaves as before this module, keyed by number.
 //!
 //! Leaf lock: taken under FD_TABLES / SOCK_TABLES, never held while taking
@@ -449,6 +450,7 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
 pub fn release(id: u32) {
     crate::ofd_locks_dropped(id);
     crate::inotify::released(id);
+    crate::block::window_closed(id);
     let f = RELEASE_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if f != 0 {
         let f: fn(u32) = unsafe { core::mem::transmute(f) };
