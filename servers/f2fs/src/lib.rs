@@ -3792,7 +3792,9 @@ fn write_at(port: u32, slot: usize, buf: u64, total: usize, at: WritePos, caller
         let n = (total - done).min(WRITE_CHUNK);
         let want = match at { WritePos::At(p) => Some(p + done as u64), WritePos::Append => None };
         let src = (buf + done as u64) as *const u8;
+        let mut over = false; // past RLIMIT_FSIZE, not past what a file can hold
         let r = run_mutating(port, |ms| -> Result<(u64, usize), i32> {
+            over = false;
             act_code(VFS_WRITE);
             ms.cred = vfs_server::cred_of(caller_pid);
             if ms.read_only { return Err(-30); } // EROFS
@@ -3813,11 +3815,14 @@ fn write_at(port: u32, slot: usize, buf: u64, total: usize, at: WritePos, caller
             };
             // RLIMIT_FSIZE: EFBIG at the limit, a straddling write cut there.
             let n = if fsize == sched::task::RLIM_INFINITY { n }
-                    else if p >= fsize { return Err(-27); }
+                    else if p >= fsize { over = true; return Err(-27); }
                     else { n.min((fsize - p).min(usize::MAX as u64) as usize) };
-            Ok((p, write_file_data(ms, ino, p, src, n)))
+            match write_file_data(ms, ino, p, src, n) {
+                (0, e) if e != 0 => Err(e),
+                (w, _) => Ok((p, w)),
+            }
         });
-        if let Some(Err(-27)) = r {
+        if let (true, Some(Err(-27))) = (over, &r) {
             if done == 0 { let _ = sched::fsize_check(caller_pid, fsize, u64::MAX, 0); } // SIGXFSZ
         }
         match r {
@@ -7485,8 +7490,15 @@ fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
 /// Lock-free reads that had to be redone under the lock (diagnostic).
 static UNLOCKED_REDOS: atomic::AtomicU64 = atomic::AtomicU64::new(0);
 
-/// Write `count` bytes from `src` into file `ino` at `pos`.
-fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, count: usize) -> usize {
+/// Blocks the node tree of file `iblk` can address.
+fn max_file_blocks(iblk: &[u8; BLOCK_SIZE]) -> u64 {
+    let n = ADDRS_PER_BLOCK as u64;
+    inode_max_direct(iblk) as u64 + 2 * n + 2 * n * n + n * n * n
+}
+
+/// Write `count` bytes from `src` into file `ino` at `pos`. The bytes written, and when there are fewer the errno of the
+/// first one that was not; with none at all the file keeps its size and times.
+fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, count: usize) -> (usize, i32) {
     // Lock-free reads of this file in flight must be redone.
     data_changed(ms, ino);
     let iblkaddr = nat_lookup(ms, ino);
@@ -7497,6 +7509,7 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
     let old_size = inode_size(&iblk_copy);
 
     let mut done = 0usize;
+    let mut err = 0;
     while done < count {
         let file_off = pos + done as u64;
         let blk_idx  = file_off / BLOCK_SIZE as u64;
@@ -7504,7 +7517,7 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
         let chunk    = (BLOCK_SIZE - blk_off).min(count - done);
 
         let phys = inode_logical_to_phys_for_write(ms, &mut iblk_copy, ino, iblkaddr, blk_idx);
-        if phys == 0 { break; }
+        if phys == 0 { err = if blk_idx >= max_file_blocks(&iblk_copy) { -27 } else { -28 }; break; } // EFBIG, ENOSPC
 
         // File data, tagged with its inode (lane f2fsync): written in place
         // by a checkpoint (not journaled), and by this file's fsync.
@@ -7515,6 +7528,7 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
             let mut dbuf = [0u8; BLOCK_SIZE];
             if unsafe { sched::uaccess::copy_raw(dbuf.as_mut_ptr(), src.add(done), BLOCK_SIZE) } != 0 {
                 ms.cache.wctx = 0;
+                err = -14; // EFAULT
                 break;
             }
             ms.cache.write(ms.dev, phys as u64, &dbuf);
@@ -7526,6 +7540,7 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
             ms.cache.rd_kind = RD_META;
             if bad {
                 ms.cache.wctx = 0;
+                err = -14;
                 break;
             }
         }
@@ -7535,9 +7550,11 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
 
     // Update file size and the modification time (the inode block is being
     // rewritten anyway, so the stamp is free).
-    let new_size = (pos + done as u64).max(inode_size(&iblk_copy));
-    w64(&mut iblk_copy, INO_SIZE, new_size);
-    inode_touch_mtime(&mut iblk_copy);
+    let new_size = if done == 0 { old_size } else { old_size.max(pos + done as u64) };
+    if done > 0 {
+        w64(&mut iblk_copy, INO_SIZE, new_size);
+        inode_touch_mtime(&mut iblk_copy);
+    }
     ms.cache.write(ms.dev, iblkaddr as u64, &iblk_copy);
     nat_update(ms, ino, iblkaddr);
 
@@ -7547,7 +7564,7 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
     if !ms.cache.poisoned() {
         pc_write_through(ms.port, ino, pos, src, done, old_size, new_size);
     }
-    done
+    (done, err)
 }
 
 /// Like inode_logical_to_phys but allocates a new block if missing.

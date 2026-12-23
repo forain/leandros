@@ -108,6 +108,7 @@ fn links(f: &F2fsFs, i: Ino) -> u32 { f.getattr(i).unwrap().nlink }
 fn on_the_host() {
     kernel_like();
     rename_exchange();
+    full_volume();
     overlay_replaces_a_whiteout_in_one_step();
 }
 
@@ -159,6 +160,69 @@ fn overlay_replaces_a_whiteout_in_one_step() {
         st
     })).collect();
     assert!(seen.first() == Some(&0) && seen.last() == Some(&3) && seen.windows(2).all(|w| w[0] & !w[1] == 0), "{seen:?}");
+}
+
+/// A write that finds no block answers ENOSPC, not 0, and leaves size and times alone; what fits is a short count first. Without
+/// the files as many blocks are free as before: a failed write loses none.
+fn full_volume() {
+    const O_WRONLY: u32 = 1;
+    let tmp = Tmp::new();
+    let (disk, f, _) = mount_image(tmp.mkfs());
+    let r = f.root();
+    let names = ["big", "small", "old", "rest"];
+    let free = || { f.sync_fs(true).unwrap(); f.statfs().unwrap().bfree };
+    let all = free();
+    let [big, small, old, rest] = names.map(|n| mk(&f, r, n, false));
+    let open = |i, fl| f.open(i, O_WRONLY | fl, &cx()).unwrap().0;
+    let (hb, hs, ho, hr) = (open(big, 0), open(small, 0), open(old, 0), open(rest, 0));
+    let hd = open(small, crate::O_DIRECT as u32);
+    let mem = vec![0x5Au8; 65 * BLOCK_SIZE];
+    let buf = &mem[mem.as_ptr().align_offset(BLOCK_SIZE)..][..64 * BLOCK_SIZE];
+    let write = |i, h, off, n: usize| f.write_file(i, h, off, buf.as_ptr(), n, &cx());
+    assert_eq!(write(old, ho, 0, 10 * BLOCK_SIZE), Ok(10 * BLOCK_SIZE));
+    // Until nothing fits; the end of the last write, which was short or whole.
+    let fill = |i, h, mut at: u64| loop {
+        match write(i, h, at, buf.len()) {
+            Ok(0) => std::panic!("a write of nothing at {at}"),
+            Ok(n) => at += n as u64,
+            Err(e) => { assert_eq!((e, f.getattr(i).unwrap().size), (ENOSPC, at)); break at }
+        }
+        assert!(at < 64 << 20);
+    };
+    let mut at = fill(big, hb, 0);
+    // Nine blocks free: a short count, then the error.
+    f.setattr(old, &SetAttr { mask: sa::SIZE, size: BLOCK_SIZE as u64, ..SetAttr::default() }, &cx()).unwrap();
+    f.sync_fs(true).unwrap(); // (a program's write does this itself)
+    let n = write(big, hb, at, buf.len()).unwrap();
+    assert!((8..=9).contains(&(n / BLOCK_SIZE)) && n % BLOCK_SIZE == 0, "{n}");
+    at = fill(big, hb, at + n as u64);
+
+    let before = f.getattr(small).unwrap();
+    let far = 8u64 << 20; // needs a node block, too
+    for off in [0, 1 << 20, far] {
+        assert_eq!(write(small, hs, off, 100), Err(ENOSPC));
+        assert_eq!(write(small, hd, off, BLOCK_SIZE), Err(ENOSPC));
+        assert_eq!(f.write_through(small, off, buf), Err(ENOSPC));
+    }
+    assert_eq!(f.write_append(small, hs, buf.as_ptr(), 100, &cx()), Err(ENOSPC));
+    assert_eq!(f.write_through(small, 1 << 50, buf), Err(EFBIG));
+    let after = f.getattr(small).unwrap();
+    assert_eq!((after.size, before.size), (0, 0));
+    assert_eq!((write(small, hs, 0, 0), write(old, ho, 0, BLOCK_SIZE)), (Ok(0), Ok(BLOCK_SIZE))); // needs no block
+    assert_eq!(f.getattr(big).unwrap().size, at);
+
+    // A reservation that does not fit whole, and a write into it that finds no block.
+    assert_eq!(f.fallocate_fh(rest, hr, 0, 0, far, &cx()), Err(ENOSPC));
+    let held = f.getattr(rest).unwrap().size;
+    assert_eq!(write(rest, hr, 0, BLOCK_SIZE), Err(ENOSPC));
+    assert_eq!(f.getattr(rest).unwrap().size, held);
+
+    f.sync_fs(true).unwrap();
+    tmp.fsck(&disk.image(), "a full volume");
+    for (i, h) in [(big, hb), (small, hs), (small, hd), (old, ho), (rest, hr)] { f.release(i, h); }
+    for n in names { f.unlink(r, n.as_bytes(), false, &cx()).unwrap(); }
+    assert_eq!(free(), all, "blocks are missing");
+    tmp.fsck(&disk.image(), "an emptied volume");
 }
 
 fn rename_exchange() {

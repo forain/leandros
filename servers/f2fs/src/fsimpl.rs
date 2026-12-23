@@ -232,7 +232,7 @@ fn mk_node(ms: &mut MountState, parent: u32, name: &[u8], node: &NewNode<'_>, mo
         _ => {}
     }
     if let Some(t) = &target {
-        if write_file_data(ms, new_ino, 0, t.as_ptr(), t.len()) != t.len() {
+        if write_file_data(ms, new_ino, 0, t.as_ptr(), t.len()).0 != t.len() {
             discard_new_inode(ms, new_ino);
             return Err(X_ENOSPC);
         }
@@ -1132,7 +1132,10 @@ impl fscore::AddressSpaceOps for F2fsAs {
             if ms.read_only { return Err(X_EROFS); }
             if crate::io_err(ms.dev) { return Err(X_EIO); } // fail-stop
             ms.req_ino = i;
-            Ok(write_file_data(ms, i, off, src.as_ptr(), src.len()))
+            match write_file_data(ms, i, off, src.as_ptr(), src.len()) {
+                (0, e) if e != 0 => Err(Errno(-e)),
+                (n, _) => Ok(n),
+            }
         }).unwrap_or(Err(X_EIO))
     }
     /// Dirty pages of mappings: each page is one locked write of its (size-clipped) bytes. A file freed
@@ -1158,7 +1161,7 @@ impl fscore::AddressSpaceOps for F2fsAs {
                 // the error is recorded (the next fsync reports it) instead of calling the page written.
                 if ms.read_only || crate::io_err(ms.dev) { return usize::MAX; }
                 ms.req_ino = i;
-                write_file_data(ms, i, start, p.frame_va as *const u8, len)
+                write_file_data(ms, i, start, p.frame_va as *const u8, len).0
             });
             // The write-back changed size/blocks/mtime behind `Serve`'s cached attributes.
             inode_changed(self.port, i);
