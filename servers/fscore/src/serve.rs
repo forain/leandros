@@ -302,7 +302,8 @@ pub struct Serve {
     ro: core::sync::atomic::AtomicBool,
     root: u64,
     noperm: bool,
-    /// `nodev` mount: device nodes cannot be opened (EACCES).
+    /// `nodev` of the volume's first mount: device nodes cannot be opened (EACCES). The VFS, which opens the device, asks
+    /// for it: a further mount or a bind mount of the volume has its own answer.
     pub nodev: core::sync::atomic::AtomicBool,
     /// FIFO inodes whose node id is >= 2^31 (a FUSE daemon picks any 64-bit id): (ino, gen) -> compact ring id >= 2^31,
     /// so the open reply's `gen24 << 32 | ino32` key stays unique. An id is recycled only once its ring is idle (see `FifoIds`).
@@ -1912,7 +1913,6 @@ impl Serve {
                 if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
                 if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
                 if !self.mayl(lc, &node.v, want) { return erv(EACCES); }
-                if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return erv(EACCES); }
                 if kind == S_IFIFO {
                     let id = if node.ino < 0x8000_0000 { node.ino as u32 } else {
                         let port = self.port.load(Relaxed);

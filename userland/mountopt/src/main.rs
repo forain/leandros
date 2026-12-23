@@ -205,6 +205,40 @@ fn noexec_per_mount(t: &mut T) {
     um(&a);
 }
 
+/// nodev belongs to the mount too; and noexec is found by a link from elsewhere, and on a file that was open before.
+fn per_mount_more(t: &mut T) {
+    let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
+    for kind in ["tmpfs", "overlay"] {
+        let r = if kind == "tmpfs" { mnt(&["-t", "tmpfs", "-o", "nodev", "none", &a]) }
+                else { mnt(&["-t", "overlay", "-o", &format!("nodev,lowerdir={l},upperdir={u},workdir={w}"), "overlay", &a]) };
+        if r.0 != 0 { println!("mo_more_{kind}: SKIP ({})", r.1.trim()); continue; }
+        let n = |s: &str| format!("mo_more_{kind}_{s}");
+        let r = mnt(&["-o", "bind", &a, &b]);
+        t.check(&n("nodev_copied"), r.0 == 0 && dev_in(&b) == 13, (&r, dev_in(&b)));
+        let set = |dir: &str, fl: c_ulong| unsafe { mount(cs("none").as_ptr(), cs(dir).as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND | fl, std::ptr::null()) };
+        let r = set(&b, 0);
+        t.check(&n("nodev_lifted"), r == 0 && dev_in(&b) == 0, (r, dev_in(&b)));
+        t.check(&n("nodev_source_keeps"), dev_in(&a) == 13, dev_in(&a));
+        um(&b);
+        // A file that was open when its mount became noexec; then a link to it from a mount without flags.
+        let p = format!("{a}/p");
+        put_prog(&p);
+        let f = fs::File::open(&p).unwrap();
+        t.check(&n("exec_before"), map_exec(&f) == 0, map_exec(&f));
+        let r = set(&a, 8);
+        t.check(&n("exec_after"), r == 0 && map_exec(&f) == 1, (r, map_exec(&f)));
+        drop(f);
+        mnt(&["-t", "tmpfs", "none", &b]);
+        let link = format!("{b}/link");
+        let _ = std::os::unix::fs::symlink(&p, &link);
+        t.check(&n("link_in"), map_in(&link) == 1 && run(&link) == -13, (map_in(&link), run(&link)));
+        um(&b);
+        set(&a, 0);
+        let _ = fs::remove_file(&p);
+        um(&a);
+    }
+}
+
 /// `proc /proc proc nosuid,nodev,noexec`, as every distribution has it: the files that /proc/self/fd/N and /proc/self/exe name
 /// are not on it.
 fn proc_flags(t: &mut T) {
@@ -275,9 +309,11 @@ fn f2fs_again(t: &mut T) {
         t.check("mo_f2fs_second_mmap", map_in(&pa) == 1, map_in(&pa));
         if !has("/home", &["noexec"], &[]) {
             t.check("mo_f2fs_first_free", map_in(ph) == 0 && run(ph) == 42, (map_in(ph), run(ph)));
+            t.check("mo_f2fs_second_nodev", dev_in(&a) == 13 && dev_in("/home") == 0, (dev_in(&a), dev_in("/home")));
             // And the other way round.
             um(&a);
-            let r = (mnt(&["-t", "f2fs", &dev, &a]).0, unsafe { mount(cs("none").as_ptr(), cs("/home").as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND | 8, std::ptr::null()) });
+            let r = (mnt(&["-t", "f2fs", &dev, &a]).0, unsafe { mount(cs("none").as_ptr(), cs("/home").as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND | 4 | 8, std::ptr::null()) });
+            t.check("mo_f2fs_first_nodev", dev_in("/home") == 13 && dev_in(&a) == 0, (dev_in("/home"), dev_in(&a)));
             t.check("mo_f2fs_first_noexec", r == (0, 0) && map_in(ph) == 1 && run(ph) == -13, (r, map_in(ph), run(ph)));
             t.check("mo_f2fs_second_free", map_in(&pa) == 0 && run(&pa) == 42, (map_in(&pa), run(&pa)));
             let r = unsafe { mount(cs("none").as_ptr(), cs("/home").as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND, std::ptr::null()) };
@@ -379,6 +415,7 @@ fn main() {
     binds(&mut t);
     nested(&mut t);
     noexec_per_mount(&mut t);
+    per_mount_more(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);

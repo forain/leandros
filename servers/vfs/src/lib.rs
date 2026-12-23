@@ -2941,7 +2941,7 @@ pub struct MountEntry {
     /// MS_NOSUID: execve ignores set-user-ID / set-group-ID bits of files
     /// on this mount; /proc/mounts lists `nosuid`.
     pub nosuid: bool,
-    /// MS_NOEXEC: no execve and no PROT_EXEC mapping of files on this mount. (MS_NODEV is the mount's `Serve::nodev`.)
+    /// MS_NOEXEC: no execve and no PROT_EXEC mapping of files on this mount. (MS_NODEV is `Serve::nodev`, asked in `dev_refused`.)
     pub noexec: bool,
     /// The access-time mode: `MNT_NOATIME`, `MNT_NODIRATIME`, `MNT_STRICTATIME`; 0 is relatime.
     pub atime: u8,
@@ -4069,6 +4069,7 @@ pub fn set_tmpfs_root_flags(path: &[u8], ms_flags: usize) -> bool {
     let Some(i) = tmpfs_root_index(path) else { return false };
     // A tmpfs root is never read-only.
     let f = ms_to_mnt(TMPFS_ROOT_FLAGS[i].load(atomic::Ordering::Relaxed), ms_flags, ms_flags & 32 != 0) & !mnt::MNT_RDONLY;
+    mnt::note_noexec(f, path);
     TMPFS_ROOT_FLAGS[i].store(f, atomic::Ordering::Relaxed);
     true
 }
@@ -4106,6 +4107,8 @@ fn tmpfs_st_flags(path: &[u8]) -> u64 { mnt_to_st(tmpfs_flags_of(path)) }
 /// Nameless/ephemeral inodes (memfd, dmabuf, unlinked) are not on a mount
 /// and are never refused.
 pub fn fd_on_noexec_mount(file: &FileRef) -> bool {
+    // The usual system has no such mount: no lock for its mmaps.
+    if !ANY_NOEXEC.load(atomic::Ordering::Acquire) && !mnt::noexec_seen() { return false; }
     let Some(ofd) = file.e.as_ref().map(|e| e.ofd) else { return false };
     match desc_mnt_flags(ofd) {
         Some((_, fl)) if fl & mnt::MNT_NOEXEC != 0 => return true,
@@ -4113,6 +4116,11 @@ pub fn fd_on_noexec_mount(file: &FileRef) -> bool {
         Some((u16::MAX, _)) => return false,
         _ => {}
     }
+    file_system_noexec(file)
+}
+
+/// Is the file system `file` is on noexec, whatever mount the file was opened through?
+fn file_system_noexec(file: &FileRef) -> bool {
     let Some(VnodeKind::TmpFile { idx, .. }) = file.kind() else {
         // A mounted file system: the mount its server belongs to.
         if !ANY_NOEXEC.load(atomic::Ordering::Acquire) { return false; }
@@ -6870,7 +6878,11 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
             if let Some(cx) = cx {
                 let fd = reply_val(&r);
                 if fd >= 0 {
-                    let link = read_cstr_raw(arg(msg,0) as usize).map_or(false, |(p, n)| mnt::proc_link(&p[..n]));
+                    let link = read_cstr_raw(arg(msg,0) as usize).map_or(false, |(p, n)| {
+                        let fl = cx.hidden_flags.unwrap_or_else(|| mnt::flags_of(cx.ns.unwrap_or_else(sched::current_mntns), cx.mnt_id));
+                        mnt::note_noexec(fl, &p[..n]);
+                        mnt::proc_link(&p[..n])
+                    });
                     match cx.hidden_flags {
                         // The file of a /proc link is not on the proc mount.
                         _ if link => {}
@@ -8930,6 +8942,7 @@ fn tmpfs_inst_attr(n: u32) -> (u8, usize) {
 /// Record the mount flags (MS_* bits) and size limit of instance `n`.
 pub fn tmpfs_instance_set_attr(n: u32, ms_flags: usize, size_pages: usize) {
     let f = (ms_flags & (TMPFS_MS_NOSUID | TMPFS_MS_NODEV | TMPFS_MS_NOEXEC) as usize) as u8;
+    mnt::note_noexec(f, TMPFS_INST_DIR);
     let mut t = TMPFS_INST_ATTR.lock();
     t.retain(|e| e.0 != n);
     if f != 0 || size_pages != 0 { t.push((n, f, size_pages)); }
@@ -11213,6 +11226,18 @@ fn mount_open(port: u32, raw: &[u8], raw_ok: bool, fwd_ptr: usize, pid: u32, fla
     i64::from_le_bytes(reply.data[0..8].try_into().unwrap_or([0u8; 8]))
 }
 
+/// Does the path at `path_ptr` lie in an alias or bind mount of the initial namespace? The flags of that mount were checked
+/// for it (`mnt_flag_check`), and those of the file system's first mount are not for it. A link that leads to another file
+/// system goes on by a path of its own, which is not registered.
+fn own_mount(path_ptr: usize) -> bool {
+    mnt::callctx_get(sched::current_pid(), path_ptr).map_or(false, |c| c.hidden_flags.is_some() && mnt::ns0::is_gen(c.mnt_id))
+}
+
+/// Is the device node that the file system behind `port` found at `path_ptr` on a nodev mount?
+fn dev_refused(port: u32, path_ptr: usize) -> bool {
+    fscore::serve::get(port).map_or(false, |s| s.nodev.load(atomic::Ordering::Relaxed)) && !own_mount(path_ptr)
+}
+
 fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
     handle_open_m(pid, path_ptr, flags, mode, &mut None)
 }
@@ -11468,7 +11493,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                         let (blk, rdev) = (tmp[idx].devtype == 2, tmp[idx].rdev);
                         drop(tmp);
                         // A device node on a nodev tmpfs mount is not openable (Linux: EACCES).
-                        if tmpfs_flags_of(path) & TMPFS_MS_NODEV != 0 { return err_reply(-13); }
+                        if tmpfs_flags_of(path) & TMPFS_MS_NODEV != 0 && !own_mount(path_ptr) { return err_reply(-13); }
                         return devnode_open(pid, blk, rdev, flags, mode);
                     }
                     // A named FIFO: a pipe ring keyed by the entry's 64-bit object serial (never reused, never wraps), like a mounted filesystem's FIFO. Opened after the locks drop.
@@ -12041,6 +12066,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     } else {
                     if file_id_raw <= -DEVNODE_BASE {
                         let v = (-file_id_raw - DEVNODE_BASE) as u64;
+                        if dev_refused(port, path_ptr) { return err_reply(-13); }
                         return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, mode);
                     }
                     if file_id_raw < 0 {
@@ -12067,6 +12093,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             } else {
             if file_id_raw <= -DEVNODE_BASE {
                 let v = (-file_id_raw - DEVNODE_BASE) as u64;
+                if dev_refused(port, path_ptr) { return err_reply(-13); }
                 return devnode_open(pid, v >> 32 & 1 != 0, v as u32, flags, mode);
             }
             if file_id_raw < 0 {
@@ -18652,8 +18679,10 @@ fn desc_mnt_flags(ofd: u32) -> Option<(u16, u8)> {
 /// Tag `pid`'s fd, opened by backing path `opened`, with the ns-0 mount `mid` (flags `mfl`) that path leads through, unless
 /// the file is not on that mount.
 fn fd_note_ns0(pid: u32, fd: usize, mid: u32, mfl: u8, opened: usize) {
-    // Only a link can lead elsewhere, and only flags make it matter.
-    if mnt::ns0::is_gen(mid) && (mnt::ns0::any_flags() || ANY_NOEXEC.load(atomic::Ordering::Acquire)) {
+    // Only a link can lead elsewhere. It matters when this mount has flags, which would then not be for the file, or when it
+    // has none and the file system the file is on is noexec, which would be forgotten.
+    let matters = || mfl != 0 || (ANY_NOEXEC.load(atomic::Ordering::Acquire) || mnt::noexec_seen()) && file_system_noexec(&fd_ref(pid, fd));
+    if mnt::ns0::is_gen(mid) && matters() {
         let mut landed = alloc::vec::Vec::new();
         if let (Some((o, n)), Ok(())) = (read_cstr_raw(opened), landed.try_reserve_exact(HOST_PATH_MAX)) {
             landed.resize(HOST_PATH_MAX, 0);

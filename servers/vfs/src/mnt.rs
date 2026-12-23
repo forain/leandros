@@ -644,7 +644,7 @@ pub fn setattr(ns: NsId, path: &[u8], set: u8, clr: u8, prop: usize, rec: bool) 
         let mut idx: Vec<usize> = alloc::vec![i];
         if rec { idx.extend(descendants(t, t[i].id)); }
         if idx.iter().any(|&k| clr & t[k].locked & 0x7f != 0) { return Err(-1); }
-        for &k in idx.iter() { t[k].flags = (t[k].flags & !clr) | set; }
+        for &k in idx.iter() { note_noexec(set, &t[k].root); t[k].flags = (t[k].flags & !clr) | set; }
     }
     if prop != 0 {
         let r = set_propagation(ns, path, prop | if rec { MS_REC } else { 0 });
@@ -672,7 +672,7 @@ pub fn setattr_id(ns: NsId, id: u32, set: u8, clr: u8, prop: usize, rec: bool) -
         let mut idx: Vec<usize> = alloc::vec![i];
         if rec { idx.extend(descendants(t, id)); }
         if idx.iter().any(|&k| clr & t[k].locked & 0x7f != 0) { return Err(-1); }
-        for &k in idx.iter() { t[k].flags = (t[k].flags & !clr) | set; }
+        for &k in idx.iter() { note_noexec(set, &t[k].root); t[k].flags = (t[k].flags & !clr) | set; }
         ns_mountpoint(t, i)
     };
     if prop != 0 {
@@ -746,6 +746,7 @@ pub fn add_mount(ns: NsId, dst: &[u8], root: &[u8], sb: SbId, fstype: &'static s
     if t.len() >= MNT_MAX { return Err(-28); }
     let (pid, mp) = attach_point(t, dst)?;
     let mut m = mk(alloc_mnt_id(), pid, &mp, root, sb);
+    note_noexec(flags, &m.root);
     m.flags = flags;
     m.fstype = fstype;
     m.device = device.to_vec().into_boxed_slice();
@@ -1198,6 +1199,19 @@ pub fn proc_link(p: &[u8]) -> bool {
     }
 }
 
+/// Some mount that can hold programs is or was noexec, or a descriptor was opened through one. While it is false no mmap
+/// has to look for the mount of its file.
+static NOEXEC_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn noexec_seen() -> bool { NOEXEC_SEEN.load(Ordering::Acquire) }
+/// A mount showing backing path `root` has these flags now. To be called before they are in force. The kernel's own trees
+/// do not count, they hold nothing to map: every system has a noexec /proc.
+pub fn note_noexec(flags: u8, root: &[u8]) {
+    if flags & MNT_NOEXEC != 0 && !NOEXEC_SEEN.load(Ordering::Relaxed)
+        && ![&b"/proc"[..], b"/sys", b"/dev/pts", b"/dev/mqueue"].iter().any(|r| under(root, r)) {
+        NOEXEC_SEEN.store(true, Ordering::Release);
+    }
+}
+
 /// Sharded by pid (a global lock + count was written by every path call of every thread in a mount namespace).
 #[repr(align(128))]
 struct CcShard { n: core::sync::atomic::AtomicUsize, m: Mutex<BTreeMap<u32, Vec<CallCtx>>> }
@@ -1419,9 +1433,6 @@ fn detach(id: u32, flags: u8) {
 /// Number of ns-0 mounts (aliases + self-binds) with nonzero flags.
 static FLAGGED: AtomicUsize = AtomicUsize::new(0);
 
-/// Does any ns-0 mount have flags?
-pub fn any_flags() -> bool { FLAGGED.load(Ordering::Acquire) != 0 }
-
 fn recount() {
     let n = ALIASES.lock().iter().filter(|a| a.flags != 0).count()
         + SELF_BINDS.lock().iter().filter(|m| m.1 != 0).count();
@@ -1526,8 +1537,8 @@ pub fn flags_by_id(id: u32) -> Option<u8> {
 pub fn set_flags(mountpoint: &[u8], flags: u8) -> bool {
     let flags = flags & (ENFORCED | super::MNT_NOATIME | super::MNT_NODIRATIME | super::MNT_STRICTATIME);
     let mut hit = false;
-    if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.mountpoint == mountpoint) { a.flags = flags; hit = true; }
-    else if let Some(m) = SELF_BINDS.lock().iter_mut().find(|m| m.0.as_slice() == mountpoint) { m.1 = flags; hit = true; }
+    if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.mountpoint == mountpoint) { super::note_noexec(flags, &a.source); a.flags = flags; hit = true; }
+    else if let Some(m) = SELF_BINDS.lock().iter_mut().find(|m| m.0.as_slice() == mountpoint) { super::note_noexec(flags, &m.0); m.1 = flags; hit = true; }
     fscore::vfast::bump();
     recount();
     hit
