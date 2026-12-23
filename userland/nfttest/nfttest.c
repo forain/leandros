@@ -6,12 +6,18 @@
  * position ordering. Needs Alpine's nft (/usr/sbin/nft).
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "nfttest-data.h"
@@ -102,6 +108,52 @@ static void scenario(const char *label, const char *json)
     CHECK(name, rc == 0);
     if (rc) { printf("  nft: %.300s\n", got); return; }
     same(json, label);
+}
+
+/* What a connection to 127.0.0.1:port over lo gets within 1.5 s: 0, or an errno (ETIMEDOUT: nothing). */
+static int lo_connect(int port, int listening)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), one = 1, e = 0;
+    socklen_t n = sizeof e;
+    struct pollfd p = { .fd = c, .events = POLLOUT };
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (listening && (bind(l, (void *)&a, sizeof a) != 0 || listen(l, 4) != 0)) { e = -errno; goto out; }
+    if (connect(c, (void *)&a, sizeof a) == 0) goto out;
+    if (errno != EINPROGRESS) { e = errno; goto out; }
+    if (poll(&p, 1, 1500) <= 0) e = ETIMEDOUT;
+    else getsockopt(c, SOL_SOCKET, SO_ERROR, &e, &n);
+out:
+    close(l);
+    close(c);
+    return e;
+}
+
+/* Input and output rules decide over what this namespace receives and sends. */
+static void filter(const char *ns)
+{
+    static char out[4096];
+    char name[96];
+#define NAMED(what, cond) do { snprintf(name, sizeof name, "%s (%s)", what, ns); CHECK(name, cond); } while (0)
+    run("nft flush ruleset 2>&1", out, sizeof out);
+    NAMED("lo connects without rules", lo_connect(7780, 1) == 0);
+    NAMED("input drop rules load", run("nft add table inet fw && nft add chain inet fw in '{ type filter hook input priority 0; }' && "
+                                       "nft add rule inet fw in iif lo tcp dport 7781 counter drop && nft add rule inet fw in iif lo tcp dport 7782 accept 2>&1", out, sizeof out) == 0);
+    NAMED("input drops one port", lo_connect(7781, 1) == ETIMEDOUT);
+    NAMED("input lets the others in", lo_connect(7782, 1) == 0 && lo_connect(7783, 1) == 0);
+    NAMED("no listener is still refused", lo_connect(7784, 0) == ECONNREFUSED);
+    NAMED("the counter counted", run("nft list chain inet fw in 2>&1", out, sizeof out) == 0 && strstr(out, "counter packets ") && !strstr(out, "packets 0 "));
+    NAMED("output drop rules load", run("nft flush ruleset && nft add table inet fw && nft add chain inet fw o '{ type filter hook output priority 0; }' && "
+                                        "nft add rule inet fw o oif lo tcp dport 7785 drop 2>&1", out, sizeof out) == 0);
+    NAMED("output drops one port", lo_connect(7785, 1) == ETIMEDOUT && lo_connect(7786, 1) == 0);
+    /* Only what answers comes in on lo; the rest of the machine is left alone. */
+    NAMED("state rules load", run("nft flush ruleset && nft add table inet fw && nft add chain inet fw in '{ type filter hook input priority 0; }' && "
+                                  "nft add rule inet fw in iif != lo accept && nft add rule inet fw in ct state established,related accept && "
+                                  "nft add rule inet fw in tcp dport 7787 ct state new accept && nft add rule inet fw in drop 2>&1", out, sizeof out) == 0);
+    NAMED("a new flow passes by its rule and its answers by state", lo_connect(7787, 1) == 0);
+    NAMED("a new flow without a rule does not", lo_connect(7788, 1) == ETIMEDOUT);
+    run("nft flush ruleset 2>&1", out, sizeof out);
+    NAMED("without the rules it connects again", lo_connect(7788, 1) == 0);
 }
 
 int main(void)
@@ -245,17 +297,27 @@ int main(void)
         CHECK(n == 15 ? "16 levels accepted" : "17 levels refused", (rc == 0) == (n == 15));
     }
 
-    /* a chain whose drops would have no effect is refused, not loaded in vain; forward chains filter, others may accept. */
+    /* every hook filters, in the initial namespace and in another one. */
+    filter("initial namespace");
+    fflush(stdout);
+    {
+        pid_t p = fork();
+        int st = 0;
+        if (p == 0) {
+            struct ifreq r = { .ifr_name = "lo", .ifr_flags = IFF_UP | IFF_RUNNING };
+            npass = nfail = 0;
+            if (unshare(CLONE_NEWNET) != 0 || ioctl(socket(AF_INET, SOCK_DGRAM, 0), SIOCSIFFLAGS, &r) != 0) _exit(99);
+            filter("another namespace");
+            _exit(nfail);
+        }
+        CHECK("filtering in another namespace", p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
     run("nft flush ruleset 2>&1", out, sizeof out);
-    CHECK("input chain with policy drop refused",
-          run("printf 'table inet fw { chain in { type filter hook input priority 0; policy drop; tcp dport 22 accept; } }' | nft -f - 2>&1", out, sizeof out) != 0);
-    CHECK("output chain with a drop rule refused",
-          run("printf 'table inet fw { chain o { type filter hook output priority 0; tcp dport 25 drop; } }' | nft -f - 2>&1", out, sizeof out) != 0);
-    CHECK("nothing of them is listed", run("nft list ruleset 2>&1", got, sizeof got) == 0 && strstr(got, "table") == NULL);
+    CHECK("arp chain with policy drop refused",
+          run("printf 'table arp fw { chain in { type filter hook input priority 0; policy drop; } }' | nft -f - 2>&1", out, sizeof out) != 0);
+    CHECK("nothing of it is listed", run("nft list ruleset 2>&1", got, sizeof got) == 0 && strstr(got, "table") == NULL);
     CHECK("forward chain with policy drop accepted",
           run("printf 'table inet fw { chain f { type filter hook forward priority 0; policy drop; tcp dport { 80-90, 443 } accept; } }' | nft -f - 2>&1", out, sizeof out) == 0);
-    CHECK("input chain that accepts accepted",
-          run("nft add chain inet fw in '{ type filter hook input priority 0; policy accept; }' && nft add rule inet fw in tcp dport 22 accept", out, sizeof out) == 0);
 
     /* an expression outside the supported subset is refused loudly. */
     run("nft flush ruleset 2>&1", out, sizeof out);

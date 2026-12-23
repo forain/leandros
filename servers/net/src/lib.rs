@@ -20,6 +20,7 @@ mod nfpkt;
 mod ctshare;
 mod tcptrack;
 mod nftrack;
+mod nfhook;
 mod nfnl;
 mod iface;
 mod ip6;
@@ -3647,11 +3648,13 @@ pub struct NicDevice {
     /// This host's addresses, refused as the source of a received frame (`set_own`).
     own4: alloc::vec::Vec<[u8; 4]>,
     own6: alloc::vec::Vec<[u8; 16]>,
+    /// The frame received last came from this host, not off the wire.
+    local: bool,
 }
 
 impl NicDevice {
     pub fn new(netif: drivers::netdev::Netif) -> Self {
-        Self { netif, batch: 0, pass_rx: 0, own4: alloc::vec::Vec::new(), own6: alloc::vec::Vec::new() }
+        Self { netif, batch: 0, pass_rx: 0, own4: alloc::vec::Vec::new(), own6: alloc::vec::Vec::new(), local: false }
     }
     /// Note the addresses for this pass: every IPv4 one of the host, the IPv6 ones of this NIC's
     /// stack `i`. `vifs`: those of the virtual interfaces.
@@ -3685,12 +3688,13 @@ const TX_HELD_FALLBACK_NS: u64 = 10_000_000;
 
 /// Take one frame from `netif` and decide who gets it: this netif's stack (`Rx::Frame`), or the
 /// forwarder or another interface's stack, which have queued their own copy (`Rx::Elsewhere`).
-fn rx_one(netif: drivers::netdev::Netif, own: (&[[u8; 4]], &[[u8; 16]]), buf: &mut [u8; 2048], pass_rx: &mut u64) -> rxpolicy::Rx<alloc::vec::Vec<u8>> {
+/// With a frame: whether this host sent it.
+fn rx_one(netif: drivers::netdev::Netif, own: (&[[u8; 4]], &[[u8; 16]]), buf: &mut [u8; 2048], pass_rx: &mut u64) -> rxpolicy::Rx<(alloc::vec::Vec<u8>, bool)> {
     use rxpolicy::Rx;
     // This host's own multicast and broadcast first (see "Local copies").
-    if let Some(f) = take_injected(netif.id) {
+    if let Some((f, local)) = take_injected(netif.id) {
         if f.len() >= 78 && f[12] == 0x86 && f[13] == 0xdd { ip6::dad_snoop(netif.id, &f[14..]); }
-        return Rx::Frame(f);
+        return Rx::Frame((f, local));
     }
     let Some(len) = netif.recv(buf) else { return Rx::Empty };
     *pass_rx += 1;
@@ -3744,12 +3748,12 @@ fn rx_one(netif: drivers::netdev::Netif, own: (&[[u8; 4]], &[[u8; 16]]), buf: &m
             if let Some(mac) = drivers::netdev::get((sid - 1) as usize).and_then(|n| n.mac()) {
                 data[..6].copy_from_slice(&mac);
                 stats.rx_weak_host.fetch_add(1, Ordering::Relaxed);
-                inject_frame(sid, data);
+                inject_frame(sid, data, false);
                 return Rx::Elsewhere;
             }
         }
     }
-    Rx::Frame(data)
+    Rx::Frame((data, false))
 }
 
 impl<'a> smoltcp::phy::Device for NicDevice {
@@ -3769,7 +3773,9 @@ impl<'a> smoltcp::phy::Device for NicDevice {
             r
         });
         fwd::note_rx_run(elsewhere);
-        Some((RxToken { buf: data? }, TxToken { netif }))
+        let (buf, local) = data?;
+        self.local = local;
+        Some((RxToken { buf }, TxToken { netif }))
     }
 
     fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>> {
@@ -3893,7 +3899,7 @@ fn local_delivery(from: u8, buf: &[u8]) -> bool {
         r[28..32].copy_from_slice(&tip.0);
         r[32..38].copy_from_slice(&buf[22..28]);
         r[38..42].copy_from_slice(&buf[28..32]);
-        inject_frame(from as Sid + 1, r);
+        inject_frame(from as Sid + 1, r, true);
         return true;
     }
     // IPv6: a neighbour solicitation for an address a local interface holds
@@ -3923,13 +3929,13 @@ fn local_delivery(from: u8, buf: &[u8]) -> bool {
         r[80..86].copy_from_slice(&hmac);
         let mut ic = smoltcp::wire::Icmpv6Packet::new_unchecked(&mut r[54..]);
         ic.fill_checksum(&IpAddress::Ipv6(smoltcp::wire::Ipv6Address(tgt)), &IpAddress::Ipv6(smoltcp::wire::Ipv6Address(src)));
-        inject_frame(from as Sid + 1, r);
+        inject_frame(from as Sid + 1, r, true);
         return true;
     }
     if (proto == 0x0800 || proto == 0x86dd) && buf[0] & 1 == 0 {
         for i in 0..drivers::netdev::count() {
             if drivers::netdev::get(i).and_then(|n| n.mac()).map_or(false, |m| m[..] == buf[0..6]) {
-                inject_frame(i as Sid + 1, buf.to_vec());
+                inject_frame(i as Sid + 1, buf.to_vec(), true);
                 return true;
             }
         }
@@ -3949,7 +3955,7 @@ fn local_delivery(from: u8, buf: &[u8]) -> bool {
 // decides who gets it, as for a datagram from the network.
 
 /// Frames waiting to be received by netif `.0`'s stack.
-static INJECT: Mutex<alloc::collections::VecDeque<(u8, alloc::vec::Vec<u8>)>> =
+static INJECT: Mutex<alloc::collections::VecDeque<(u8, alloc::vec::Vec<u8>, bool)>> =
     Mutex::new(alloc::collections::VecDeque::new());
 /// How many frames `INJECT` holds: the receive path skips the lock while 0.
 static INJECT_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -4019,7 +4025,6 @@ fn loop_frame(s: &NetStack, src: IpAddress, sport: u16, dst: IpEndpoint, ttl: u8
     Some(buf)
 }
 
-/// Queue `frame` for stack `sid`'s receive side and wake the daemon.
 /// Test knob (root-only SIOCDEVPRIVATE ioctl): hand `frame` to NIC `nic`'s receive side as if it
 /// came off the wire. The guest has no other way to play a peer on the NIC's link (a router
 /// advertisement, a DHCPv6 server, a duplicate address). False for a NIC that does not exist.
@@ -4033,11 +4038,12 @@ pub fn inject_test_frame(nic: u8, frame: alloc::vec::Vec<u8>) -> bool {
         iface::STATS[nic as usize].rx_drop.fetch_add(1, Ordering::Relaxed);
         return true;
     }
-    inject_frame(nic as Sid + 1, frame);
+    inject_frame(nic as Sid + 1, frame, false);
     true
 }
 
-fn inject_frame(sid: Sid, frame: alloc::vec::Vec<u8>) {
+/// Queue `frame` for stack `sid`'s receive side and wake the daemon. `local`: this host sent it.
+fn inject_frame(sid: Sid, frame: alloc::vec::Vec<u8>, local: bool) {
     if sid == LO {
         // The loopback stack's own device: the frame is received on its next poll.
         // A frame for lo reaches every shard as well: the flow it names (a path-MTU error, say)
@@ -4057,19 +4063,19 @@ fn inject_frame(sid: Sid, frame: alloc::vec::Vec<u8>) {
     {
         let mut q = INJECT.lock();
         if q.len() >= INJECT_MAX { q.pop_front(); } else { INJECT_N.fetch_add(1, Ordering::Relaxed); }
-        q.push_back((sid - 1, frame));
+        q.push_back((sid - 1, frame, local));
     }
     drivers::netdev::kick();
 }
 
-/// The next frame looped back to netif `id`, if any.
-fn take_injected(id: u8) -> Option<alloc::vec::Vec<u8>> {
+/// The next frame queued for netif `id`, if any, and whether this host sent it.
+fn take_injected(id: u8) -> Option<(alloc::vec::Vec<u8>, bool)> {
     if INJECT_N.load(Ordering::Relaxed) == 0 { return None; }
     let mut q = INJECT.lock();
-    let pos = q.iter().position(|(i, _)| *i == id)?;
-    let f = q.remove(pos)?.1;
+    let pos = q.iter().position(|(i, ..)| *i == id)?;
+    let (_, f, local) = q.remove(pos)?;
     INJECT_N.fetch_sub(1, Ordering::Relaxed);
-    Some(f)
+    Some((f, local))
 }
 
 /// IP_MULTICAST_IF's stack for a datagram to `dst` (multicast or the
@@ -4504,6 +4510,25 @@ fn track_carrier(nif: drivers::netdev::Netif, t: &mut NicTrack, now: u64) {
     }
 }
 
+/// The packet filter for a poll of stack `sid`, if its namespace has rules for it.
+fn nf_gate(s: &NetStack, sid: Sid) -> Option<nfhook::Gate> {
+    let (ns, ifc) = vif::rule_if(sid)?;
+    nfhook::Gate::new(ns, ifc, || {
+        let mut own: alloc::vec::Vec<(bool, [u8; 16])> = s.interface.ip_addrs().iter().map(|c| match c.address() {
+            IpAddress::Ipv4(a) => { let mut w = [0u8; 16]; w[..4].copy_from_slice(&a.0); (false, w) }
+            IpAddress::Ipv6(a) => (true, a.0),
+        }).collect();
+        // A packet for another NIC's address stays in this host as well.
+        if ns == 0 {
+            own.extend(ip6::addrs6().iter().map(|x| (true, x.addr))); 
+            let mut own4 = alloc::vec::Vec::new();
+            iface::nic_addrs(&mut own4);
+            own.extend(own4.iter().map(|a| { let mut w = [0u8; 16]; w[..4].copy_from_slice(a); (false, w) }));
+        }
+        own
+    }, sched::monotonic_ns())
+}
+
 /// One stack's share of a daemon pass: poll, readiness edges, listener
 /// upkeep. The device goes through a `SynGate`, so a listener's second SYN in
 /// one poll is held until `listen::maintain` has re-armed it, and the stack
@@ -4522,7 +4547,7 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
     igmp3::set_poll_sid(sid);
     igmp3::tick(s, dev, sid, timestamp);
     mld2::tick(s, dev, sid, timestamp);
-    let mut gate = syngate::SynGate::new(dev);
+    let mut gate = syngate::SynGate::new(dev, if nfnl::any_tables() { nf_gate(s, sid) } else { None });
     let (mut changed, mut mask) = (false, 0u64);
     let mut repolls = 0;
     loop {
@@ -6213,8 +6238,9 @@ fn nft_output_dnat(pid: u32, fd: usize, slot: usize, ip: IpAddress, ep: IpEndpoi
             (nfnl::Pkt { l4, dport: ep.port, oif: nfnl::Ifc::LO, local: true, v6: Some((d, d)), ..nfnl::Pkt::BLANK }, true)
         }
     };
-    let (acc, nat) = nfnl::eval(0, nfnl::H_OUT, &mut m);
-    let _ = acc;
+    // Only asked for a translation here: `nfhook` takes the packets themselves through output.
+    m.again = true;
+    let nat = nfnl::eval(0, nfnl::H_OUT, &mut m).1;
     let real = match (nat, v6) {
         (nfnl::Nat::Dnat(c, cp), false) => IpEndpoint::new(IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(c[0], c[1], c[2], c[3])), if cp == 0 { ep.port } else { cp }),
         (nfnl::Nat::Dnat6(c, cp), true) => IpEndpoint::new(IpAddress::Ipv6(smoltcp::wire::Ipv6Address(c)), if cp == 0 { ep.port } else { cp }),
@@ -6974,7 +7000,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     let r = if mcast && (opts.mc_ttl == 0 || v6lo) { Ok(()) } else { s.socket_set.get_mut::<udp::Socket>(socket_handle).send_slice(&data, meta) };
                     let inl = if iface::is_lo0(sid) && LO_INLINE.load(Ordering::Relaxed) && r.is_ok() && looped.is_none() { lo_inline_poll(s, sid) } else { None };
                     drop(stack);
-                    if let (Ok(()), Some(f)) = (&r, looped) { inject_frame(sid, f); }
+                    if let (Ok(()), Some(f)) = (&r, looped) { inject_frame(sid, f, true); }
                     match r {
                         Ok(()) => { lo_inline_finish_or_kick(inl); val_reply(len as u64) }
                         // A full send queue is EAGAIN (a blocking sender

@@ -476,8 +476,8 @@ fn new_in6(st: &mut fwd::St, nic: u8, p: &P6, now: u64, frame: &[u8], again: boo
     if !is_new_flow(p) || p.dst[0] == 0xff || !crate::ip6::is_host6(&p.dst) { return 0; }
     let Some(mut m) = fwd::rule_pkt(frame, fwd::nic_if(nic), again) else { return 1 };
     m.local = true;
-    let (acc, nat) = nfnl::eval(0, nfnl::H_PRE, &mut m);
-    let nfnl::Nat::Dnat6(cip, _) = nat else { return if acc { 0 } else { 1 } };
+    let Some(asked) = nfnl::publish(0, &mut m) else { return 0 };
+    let (true, nfnl::Nat::Dnat6(cip, _)) = asked else { return 1 };
     let cport = m.dport;
     let Some(t) = bridge_for6(cip) else { return 1 };
     if frame[21] <= 1 { return 1; }
@@ -563,8 +563,8 @@ fn hair6(br: Sid, port: Sid, bmac: [u8; 6], f: &mut Vec<u8>, p: &P6, again: bool
         if !is_new_flow(p) || !crate::ip6::is_host6(&p.dst) { return false; }
         let Some(mut m) = fwd::rule_pkt(f, fwd::br_if(br), again) else { return true };
         m.local = true;
-        let (acc, nat) = nfnl::eval(0, nfnl::H_PRE, &mut m);
-        let nfnl::Nat::Dnat6(cip, _) = nat else { return !acc };
+        let Some(asked) = nfnl::publish(0, &mut m) else { return false };
+        let (true, nfnl::Nat::Dnat6(cip, _)) = asked else { return true };
         let (cport, Some(t)) = (m.dport, bridge_for6(cip)) else { return true };
         if f[21] <= 1 { return true; }
         match nfnl::routed(0, &mut m, t.ifc) {
@@ -662,7 +662,7 @@ fn icmp6_err(br: Sid, port: Sid, bmac: [u8; 6], ba: [u8; 16], f: &[u8], ty: u8, 
     if nfnl::has_tables(0) {
         let Some(mut m) = fwd::rule_pkt(&r, nfnl::Ifc::NONE, false) else { return };
         (m.ct, m.reply, m.tracked, m.oif) = (nfnl::CT_REL, true, true, fwd::br_if(br));
-        if !nfnl::eval(0, nfnl::H_OUT, &mut m).0 { return; }
+        if !(nfnl::eval(0, nfnl::H_OUT, &mut m).0 && nfnl::eval(0, nfnl::H_POST, &mut m).0) { return; }
     }
     let mut st = FWD.lock();
     if st.inq.len() < 256 { st.inq.push_back((br, port, r)); fwd::INQ_N.fetch_add(1, Ordering::Relaxed); }

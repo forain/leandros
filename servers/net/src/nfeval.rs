@@ -17,6 +17,7 @@ const EINVAL: i32 = 22;
 const EOPNOTSUPP: i32 = 95;
 
 pub const H_PRE: u32 = 0;
+pub const H_IN: u32 = 1;
 pub const H_FWD: u32 = 2;
 pub const H_OUT: u32 = 3;
 pub const H_POST: u32 = 4;
@@ -24,6 +25,8 @@ pub const H_POST: u32 = 4;
 /// What one packet may cost at one hook, a unit for each rule and each operation
 /// (`LOOKUP_COST` for a set or a jump). The packet is dropped when it is used up.
 pub const EVAL_BUDGET: u32 = 1 << 18;
+/// The same outside the initial namespace, whose rules any user can load.
+pub const EVAL_BUDGET_NS: u32 = 1 << 15;
 const LOOKUP_COST: u32 = 8;
 
 const PROTO_TCP: u8 = 6;
@@ -324,6 +327,9 @@ pub(crate) fn ops_bytes(ops: &[Op]) -> usize {
         _ => 0,
     }).sum::<usize>()
 }
+
+/// Whether evaluating the operations leaves a trace besides the verdict and the packet's own mark.
+pub(crate) fn has_effect(ops: &[Op]) -> bool { ops.iter().any(|o| matches!(o, Op::Count(_) | Op::SetCtMark(_))) }
 
 /// `left`: what this packet may still cost.
 pub(crate) struct Cx<'a, 'p> { pub t: &'a Table, pub m: &'a mut Pkt<'p>, pub nat: Nat, pub depth: u32, pub left: u32 }

@@ -54,6 +54,15 @@ pub(crate) fn all_dyn_sids() -> Vec<Sid> {
     (FIRST_DYN as usize..crate::iface::SHARD_BASE).filter(|&i| v[i].as_ref().map_or(false, |x| x.master == NO_PEER)).map(|i| i as Sid).collect()
 }
 
+/// The namespace of stack `sid` and its interface as packet filter rules see it.
+pub(crate) fn rule_if(sid: Sid) -> Option<(u16, crate::nfnl::Ifc)> {
+    if crate::iface::is_lo0(sid) { return Some((0, crate::nfnl::Ifc::LO)); }
+    if sid < FIRST_DYN { return Some((0, crate::fwd::nic_if(sid - 1))); }
+    let v = VIFS.lock();
+    let x = v[sid as usize].as_ref()?;
+    Some((x.netns, if x.kind == VifKind::Lo { crate::nfnl::Ifc::LO } else { crate::nfnl::Ifc::new(&x.name, x.ifindex) }))
+}
+
 /// The user namespace that owns `ns`, for the CAP_NET_ADMIN check
 /// (`ns_capable(CAP_NET_ADMIN, owner_userns(netns))`). 0 for the initial one.
 pub(crate) fn owner_userns(ns: u16) -> u16 { sched::ns::owner_userns(1, ns) }
