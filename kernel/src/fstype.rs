@@ -311,9 +311,12 @@ impl fscore::fast::FastFs for ServeFast {
     // its blocks are allocated or reserved here and an error (ENOSPC) is the store's SIGBUS. Every other one is not asked.
     fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool {
         // A mount being torn down answers like its page faults: the sleeping call below fails, SIGBUS.
-        !self.remote && fscore::serve::get(port).map_or(true, |sv| sv.fs.wants_page_mkwrite())
+        // A remote one (FUSE) makes the store wait while the mount has its share of dirty pages.
+        if self.remote { return fscore::kstore::remote_store_waits(port); }
+        fscore::serve::get(port).map_or(true, |sv| sv.fs.wants_page_mkwrite())
     }
     fn page_mkwrite_sleep(&self, port: u32, ino: u64, pgoff: u64) -> isize {
+        if self.remote { return fscore::kstore::remote_store_wait(port); }
         let Some(sv) = fscore::serve::get(port) else { return -5 };
         let Some(_ch) = sv.changing() else { return -30 }; // a mapping that outlived the remount or the reboot's finalise
         match sv.fs.page_mkwrite(fscore::Ino(ino), pgoff, &fscore::Cx::root()) { Ok(()) => 0, Err(e) => e.neg() as isize }

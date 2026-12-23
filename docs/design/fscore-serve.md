@@ -46,10 +46,12 @@ mount option `fscore=0|1` per mount.
 * **FuseTransport** (`transport.rs`): `push(op, nodeid, cr, parts, held, how) -> unique`, `wait(unique, how)`, `post` (no
   reply), `init()`, `dead()`. The nodes a request names (`FuseFs::call`, `call2` for two) are not FORGOTten before the
   answer is there, whatever `drop_caches`, `evict` or the table limit want meanwhile. That also holds when the caller
-  goes away on a signal or a deadline: a request the daemon has not read is taken back, for one it has read the transport
-  keeps the nodes and returns them with `FuseFs::answered` at the late answer or the end of the connection. After 1024
-  such requests of one user only SIGKILL and deadlines end that user's waits; after 2048 the user's new requests wait
-  before they are sent, except written pages, FLUSH and RELEASE. Other users do not notice. Request ids are even; the
+  is killed. A signal does not end the wait, as on Linux: the daemon gets an INTERRUPT once it has read the request
+  (not for READs of the page cache), and its answer counts. Only a signal that ends the process
+  (`kenv::fatal`: SIGKILL, or a default action like that of Ctrl-C) ends the wait: a request that was not read is taken
+  back, for one that was the transport keeps the nodes and returns
+  them with `FuseFs::answered` at the late answer or the end of the connection. After 2048 such requests of one user the
+  user's new requests wait before they are sent, except written pages, FLUSH and RELEASE. Other users do not notice. Request ids are even; the
   INTERRUPT of a request has its id plus one, and the daemon may answer it (ENOSYS: send no more; EAGAIN: send it again).
 * **Writes to `/dev/fuse`** are one whole message each, else EINVAL (header length = byte count, a reply at most 1 MiB of
   data, a notification 4 MiB); nothing is kept between writes. An answer nobody waits for is ENOENT; without
@@ -136,14 +138,15 @@ mount option `fscore=0|1` per mount.
   write, fallocate, unmount, and the dirty throttle; then the kernel's mtime/ctime is pushed with SETATTR and the
   overlay dropped. A writeback `WRITE` waits for its answer without a limit; only an error answer or the end of the
   connection fails it. The page is clean then and the error is recorded in the inode's errseq (seen once per handle by
-  fsync/flush). Who waits: fsync, close, a throttled writer, plain umount. SIGKILL ends that wait after at most a second
+  fsync/flush). Who waits: fsync, close, plain umount. The end of the process ends that wait after at most a second
   without an answer: the WRITE stays in `Pc::late` until it is answered, pages that were not sent stay dirty, and the
   closed handle stays in `Pc::closing` until the daemon has them all. Who does not wait: the kernel thread `fuse-flush`
   (writes what stayed dirty for a 5 s round, at most `MAX_BACKGROUND` batches per connection at a time), sync(2) (so
   also suspend and shutdown; it waits for room to send, at most a second without progress), msync(MS_ASYNC),
   `drop_caches`, RELEASE. Memory reclaim never writes FUSE pages. `umount -f` aborts the connection and loses what was not
   written, `umount -l` leaves the rest to a thread that waits for the daemon or its end. READs and WRITEs of a range wait
-  for a `late` WRITE of it. Writers are throttled by `balance_dirty`.
+  for a `late` WRITE of it. A mount may have 1 % of the dirty limit, at least 4 MiB, in dirty pages
+  (`filemap::remote_dirty_max`): write(2) and the first store to a page of a mapping send pages and wait above that.
   Kill-priv (set-id bits) is done by `Serve::kill_priv` at write time, before the data is cached, so no
   `HANDLE_KILLPRIV` negotiation is needed.
 * **Notify**: `INVAL_INODE` with `off < 0` = attributes only, `len 0` = to EOF; pages are dropped only when none are

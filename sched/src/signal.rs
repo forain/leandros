@@ -1140,6 +1140,21 @@ pub fn fatal_signal_pending() -> bool {
     false
 }
 
+/// The calling process ends as soon as this thread is back in user space: [`fatal_signal_pending`], or a signal it can take now
+/// whose action is the default one and ends the process (Linux's `complete_signal` makes a SIGKILL of that at once, so its
+/// `fatal_signal_pending` is true for a Ctrl-C too), or another thread runs execve.
+pub fn ending_signal_pending() -> bool {
+    if !has_deliverable_signal() { return fatal_signal_pending(); }
+    if fatal_signal_pending() { return true; }
+    let pid = super::current_pid();
+    let rq = super::RUN_QUEUE.lock();
+    if super::group_exiting_locked(&rq, pid) { return true; }
+    let Some(t) = rq.find_pid(pid) else { return true };
+    let Some(l) = rq.find_pid(t.tgid) else { return true };
+    let set = (t.signal_pending | l.shared_signal_pending) & !t.signal_mask;
+    (1..=64u32).any(|s| set & (1u64 << (s - 1)) != 0 && l.signal_actions[s as usize - 1].handler == 0 && default_terminates(s))
+}
+
 /// SIGCHLD to the parent of process `tgid` for a stop/continue, honouring
 /// the parent's SA_NOCLDSTOP. Runs with no locks held.
 pub(crate) fn notify_parent_state_change(tgid: super::task::Pid, ppid: super::task::Pid,
