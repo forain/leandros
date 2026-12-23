@@ -199,7 +199,10 @@ pub fn refuse_for_memory(extra: usize) -> bool {
 fn drain_kernel_parked() { crate::kva::drain(true); crate::kstack::drain(true); crate::kmodwin::try_drain(); crate::vheap::purge(false); }
 
 /// Memory that is free but for a late TLB flush, the kernel's and that of user unmaps: collect it, with a bounded wait.
-pub fn drain_parked() { drain_kernel_parked(); crate::vmm::drain_deferred_pages(true); }
+pub fn drain_parked() { drain_kernel_parked(); drain_late(); }
+
+/// The second step: what the first one only started or looked at, the freed heap blocks of scattered pages and late user unmaps.
+fn drain_late() { crate::vheap::purge(true); crate::vmm::drain_deferred_pages(true); }
 
 /// Fewer than `need` pages are free: give back what waits for a TLB flush and unmapped page cache. True when `need` are free
 /// then. Other CPUs are waited for only if the rest was not enough.
@@ -208,7 +211,7 @@ fn give_back(need: usize) -> bool {
     crate::vmm::drain_deferred_pages(false);
     crate::pagecache::emergency_reclaim(need.min(4096));
     if free_pages() >= need { return true; }
-    crate::vmm::drain_deferred_pages(true);
+    drain_late();
     free_pages() >= need
 }
 
