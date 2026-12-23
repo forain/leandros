@@ -8,7 +8,7 @@
    box/regress.sh -> ssh quoting (printf %q round trip)
 Usage: harnesstest.py [arch]   (arch ignored)
 """
-import ast, contextlib, io, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import ast, contextlib, importlib.util, io, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 # A run id of its own, before driver is imported: this also runs beside a live VM of the caller (suite hostunit), and
@@ -469,6 +469,26 @@ _kexecs = {c.split()[0][5:] for l in runtests.SUITES.values() for c in l if c.st
            and re.search(r"--kexec-exec|pi-serial-kexec", open(os.path.join(HERE, c.split()[0][5:]), encoding="utf-8").read())}
 check("tests_that_kexec_in_the_shared_vm_are_known", _kexecs == runtests.KEXECS_SHARED_VM)
 check("a_program_that_asks_for_a_login_is_no_hangup", not driver._at_login(b"\r\nout\r\nlogin: ") and not driver._at_login(b"\nLeandrOS\n\nlogin: root\n"))
+
+# scripts/pi-serial-push.py --cmd: the shell's escape sequences do not stick to the output, wherever the line feed is.
+_spec = importlib.util.spec_from_file_location("pi_serial_push", os.path.join(HERE, "../../../scripts/pi-serial-push.py"))
+_push = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_push)
+
+
+class _Port:
+    mark = staticmethod(lambda: 0)
+    write = staticmethod(lambda d: None)
+
+    def __init__(self, buf):
+        self.buf = bytearray(buf)
+
+    def wait(self, pat, start, timeout):
+        return re.compile(pat, re.S).search(self.buf, start)
+
+
+_echo = b"\x1b[?2004h\x1b[0m\x1b[29;1H\x1b[J\x1b[39mbrush-0.5# grep -c x f; echo \"@DO\"\"NE$?.\""
+check("serial_push_output_has_no_escapes", [_push.shell(_Port(_echo + x + b"4\r\n@DONE0."), "") for x in (b"\r\n\x1b[?2004l", b"\x1b[?2004l\r\n")] == [(0, "4\r\n")] * 2)
 
 # A long test in parts (SPLIT_PARTS): together the parts are the whole test, each case once, and no list has only some of them
 # (but for a suite that is one part and nothing else).
