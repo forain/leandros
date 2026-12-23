@@ -488,9 +488,7 @@ Alpine repackage, same recipe as `ports/pipewire` (`build-in-alpine.sh` in a con
 architecture, closure walk; ELFs unmodified, the runtime libc is Alpine musl). It stages `usr/lib/gstreamer-1.0` (53 plugins: no alsa/pulse/v4l2/soup/gtk/gl),
 `gst-plugin-scanner`, and `clip-mpeg4-vorbis.mkv` (30 s, MPEG-4 + Vorbis, generated in the container).
 GLib and FFmpeg are byte-identical to the copies the Firefox and PipeWire ports already stage, so the
-image grows by about 46 MiB (aarch64; the staged tree is 119 MiB before overlap). The same script
-installs `gstreamer-dev`, `gst-plugins-base-dev`, `glib-dev`, `util-linux-dev` and `pcre2-dev` and puts
-headers, `.pc` files and ELF-fixed linkable libraries into `out/<arch>.sysroot`, which nothing uses at the moment. `cosmic-player` builds against it with upstream default features.
+image grows by about 46 MiB (aarch64; the staged tree is 119 MiB before overlap).
 
 - `autoaudiosink` finds no sink (pipewiresink has rank NONE, there is no pulse/alsa plugin): the
   `.desktop` file launches `env GST_PLUGIN_FEATURE_RANK=pipewiresink:PRIMARY cosmic-player`.

@@ -1,13 +1,11 @@
 #!/bin/sh
 # build-in-alpine.sh <x86_64|aarch64> -- stage Alpine 3.24's libflatpak.so.0 and
 # its DT_NEEDED closure (ostree, json-glib, libxmlb, libcurl, libarchive, gpgme,
-# polkit client libs ...) for LeandrOS, plus the -dev files (headers, .pc,
-# linkable .so) for the cross sysroot, so cosmic-store's `flatpak` feature
-# (the libflatpak crate, pkg-config `flatpak`) links and runs. Same Alpine
+# polkit client libs ...) for LeandrOS (cosmic-store links it). Same Alpine
 # release and method as ports/gstreamer (same musl and GLib): mkfs overlays
 # the closure; the image's own copy of a soname wins.
-# Output: /out/<arch>.alpine/ (the image tree), /out/<arch>.sysroot/ (-dev).
-# Mounts: /src (this dir), /pkgs (the locked packages), /out, /leandros-libc, /imglib/N as in ports/gstreamer.
+# Output: /out/<arch>.alpine/ (the image tree).
+# Mounts: /src (this dir), /pkgs (the locked packages), /out, /leandros-libc.
 ARCH="$1"
 case "$ARCH" in
   aarch64|x86_64) ;;
@@ -79,24 +77,8 @@ esac
   readelf --dyn-syms -W "$R/lib/ld-musl-$ARCH.so.1" | grep -qw __stack_chk_guard || { echo "libc does not export __stack_chk_guard"; exit 5; }
   find "$S" -type f | while read -r f; do if file -b "$f" | grep -q '^ELF'; then echo "$f"; fi; done > $W/all-elves
   # -- unresolved-symbol audit (same method as ports/gstreamer) ----------------------
-  img_lib() {
-    grep -qx "$1" /src/image-sonames.txt 2>/dev/null || return 1
-    for d in /imglib/*; do
-      [ -e "$d/$1" ] && { readlink -f "$d/$1"; return 0; }
-    done
-    return 1
-  }
   if [ -f /leandros-libc/libc.so ]; then
-    : > "$S/COLLISIONS.txt"
-    echo /leandros-libc/libc.so > $W/deflibs
-    for f in $(cat $W/all-elves); do
-      b=$(basename "$f")
-      if [ "$f" = "$S/usr/lib/$b" ] && [ "$b" != libflatpak.so.0 ] && il=$(img_lib "$b"); then
-        echo "$b  image=$il" >> "$S/COLLISIONS.txt"; echo "$il" >> $W/deflibs
-      else
-        echo "$f" >> $W/deflibs
-      fi
-    done
+    { echo /leandros-libc/libc.so; cat $W/all-elves; } > $W/deflibs
     for f in $(cat $W/deflibs); do
       readelf --dyn-syms -W "$f" | awk '$7!="UND" && $8!="" {sub(/@.*/,"",$8); print $8}'
     done | sort -u > $W/defined
@@ -104,30 +86,13 @@ esac
       readelf --dyn-syms -W "$f" | awk '$7=="UND" && $5!="WEAK" && $8!="" {sub(/@.*/,"",$8); print $8}' | sort -u \
         | comm -23 - $W/defined | sed "s|^|${f#$S}: |"
     done > "$S/SYMCHECK.txt"
-    echo "sonames where the image's copy wins: $(wc -l < "$S/COLLISIONS.txt")"; cat "$S/COLLISIONS.txt"
     echo "unresolved strong symbols: $(wc -l < "$S/SYMCHECK.txt")"; head -60 "$S/SYMCHECK.txt"
   else
     echo "no /leandros-libc/libc.so mounted; symbol audit skipped" > "$S/SYMCHECK.txt"
   fi
-  # -- dev tree for the cross sysroot: headers, .pc, linkable libs --------------------
-  D=$W/sysroot; mkdir -p "$D/usr/lib/pkgconfig" "$D/usr/include" "$D/usr/share/pkgconfig"
-  for d in flatpak ostree-1 json-glib-1.0 libxmlb-2 xmlb gio-unix-2.0 glib-2.0; do [ -d "$R/usr/include/$d" ] && cp -a "$R/usr/include/$d" "$D/usr/include/"; done
-  cp -a "$R/usr/lib/glib-2.0" "$D/usr/lib/" 2>/dev/null || true
-  cp -L "$R/usr/lib/pkgconfig/"*.pc "$D/usr/lib/pkgconfig/" 2>/dev/null || true
-  cp -L "$R/usr/share/pkgconfig/"*.pc "$D/usr/share/pkgconfig/" 2>/dev/null || true
-  for so in $(cat $W/seen); do
-    s=$(find_lib "$so" 2>/dev/null) || continue
-    case "$so" in libc.*) continue ;; esac
-    cp -L "$s" "$D/usr/lib/$so"
-  done
-  for so in $(cd "$R/usr/lib" && ls | grep -E '^lib(flatpak|ostree-1|json-glib-1\.0|xmlb|gio-2\.0|glib-2\.0|gobject-2\.0|gmodule-2\.0)\.so$'); do
-    cp -L "$R/usr/lib/$so" "$D/usr/lib/$so"
-  done
-  [ -e "$D/usr/lib/libintl.so" ] || { [ -e "$D/usr/lib/libintl.so.8" ] && ln -s libintl.so.8 "$D/usr/lib/libintl.so"; } || true
-  echo "sysroot dev tree: $(du -sh "$D" | cut -f1)"
   echo "$FPV alpine-$ALPINE_REL" > "$S/LIBFLATPAK-VERSION"
   echo "== staged size =="; du -sh "$S"
-  rm -rf "/out/$ARCH.alpine" "/out/$ARCH.sysroot"; mkdir -p "/out/$ARCH.alpine" "/out/$ARCH.sysroot"
-  cp -a "$S/." "/out/$ARCH.alpine/"; cp -a "$D/." "/out/$ARCH.sysroot/"
+  rm -rf "/out/$ARCH.alpine"; mkdir -p "/out/$ARCH.alpine"
+  cp -a "$S/." "/out/$ARCH.alpine/"
 )
 echo "=== rc=$? arch=$ARCH ==="

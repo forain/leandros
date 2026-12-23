@@ -1,9 +1,7 @@
 #!/bin/sh
 # build.sh <x86_64|aarch64|all> -- libflatpak (Alpine 3.24 flatpak) + closure for
 # cosmic-store's `flatpak` feature. build-in-alpine.sh (Alpine 3.24 container)
-# stages out/<arch>.alpine/ (the image tree, overlaid by scripts/mkfs-f2fs-populated.py)
-# and out/<arch>.sysroot/ (-dev files; no program of this tree is built
-# against them now that cosmic-store is a package).
+# stages out/<arch>.alpine/ (the image tree, overlaid by scripts/mkfs-f2fs-populated.py).
 set -eu
 WHAT="${1:?usage: $0 <x86_64|aarch64|all>}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -23,21 +21,12 @@ stage_alpine() {
   PLAT="${LEANDROS_PW_PLATFORM:-$ARCH}"
   SNAP=$(mktemp -d "${TMPDIR:-/tmp}/libflatpak-port-src.XXXXXX")
   cp "$HERE/build-in-alpine.sh" "$SNAP/"
-  : > "$SNAP/image-sonames.txt"
   # the locked packages: the container installs these files, without network (ports/alpine/portworld)
   rm -rf "$OUT/.pkgs-$ARCH".*; PKGS=$(mktemp -d "$OUT/.pkgs-$ARCH.XXXXXX")
   leandros_port_pkgs "$ROOT" libflatpak "$ARCH" "$PLAT" "$PKGS" || { rm -rf "$SNAP" "$PKGS"; return 1; }
   MNT="-v $PKGS:/pkgs:ro"
   LIBC_DIR="$ART/musl-dynamic/sysroot/$ARCH/usr/lib"
   [ -f "$LIBC_DIR/libc.so" ] && MNT="$MNT -v $LIBC_DIR:/leandros-libc:ro"
-  n=0
-  for d in "$ART/m3-gl-stack/gpu-stage-$ARCH/usr/lib" \
-           "$ROOT/target/input-stack-sysroot/$ARCH/usr/lib" \
-           "$ART/m4-input-ship/$ARCH/usr/lib" \
-           "$ART/m3-gl-stack/sysroot-$ARCH/usr/lib"; do
-    [ -d "$d" ] || continue
-    MNT="$MNT -v $d:/imglib/$n:ro"; n=$((n + 1))
-  done
   # leandros_alpine_stage retries container-start losses (shared podman storage,
   # mirrors) and keeps every failed attempt's log as $OUT/$ARCH.alpine.log.tryN.
   _rc=0
@@ -52,15 +41,17 @@ stage_alpine() {
 rc=0
 for ARCH in $ARCHS; do
   LOG="$OUT/$ARCH.log"
+  set +e      # not `( ) || true`: the shell ignores `set -e` in there
   (
     set -e
     stage_alpine "$ARCH" || { echo "Alpine staging failed (see $OUT/$ARCH.alpine.log)"; exit 1; }
-    grep -E '^(package|unresolved strong|sonames where|sysroot dev)' "$OUT/$ARCH.alpine.log" || true
-    T="$OUT/$ARCH"; rm -rf "$T.new"; cp -a "$OUT/$ARCH.alpine" "$T.new"
+    grep -E '^(package|unresolved strong)' "$OUT/$ARCH.alpine.log" || true
+    T="$OUT/$ARCH"; rm -rf "$T.new" "$T.sysroot"; cp -a "$OUT/$ARCH.alpine" "$T.new"
     chmod -R a+rX "$T.new/usr"
     rm -rf "$T"; mv "$T.new" "$T"; touch "$T/.stamp"
     echo "staged $T ($(du -sh "$T" | cut -f1))"
-  ) > "$LOG" 2>&1 || true
+  ) > "$LOG" 2>&1
+  set -e
   tail -4 "$LOG"
   if tail -1 "$LOG" | grep -q '^staged '; then echo "=== rc=0 arch=$ARCH ===" | tee -a "$LOG"; else echo "=== rc=1 arch=$ARCH ===" | tee -a "$LOG"; rc=1; fi
 done

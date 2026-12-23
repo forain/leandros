@@ -83,6 +83,7 @@ EOF
 rc=0
 for ARCH in $ARCHS; do
   LOG="$OUT/$ARCH.log"
+  set +e      # not `( ) || true`: the shell ignores `set -e` in there
   (
     set -e
     echo "== $ARCH: Alpine pipewire + wireplumber + leandros-snd-sink =="
@@ -119,7 +120,8 @@ for ARCH in $ARCHS; do
     rm -rf "$T"; mv "$T.new" "$T"
     touch "$T/.stamp"
     echo "staged $T ($(du -sh "$T" | cut -f1))"
-  ) > "$LOG" 2>&1 || true
+  ) > "$LOG" 2>&1
+  set -e
   tail -4 "$LOG"
   if tail -1 "$LOG" | grep -q '^staged '; then
     echo "=== rc=0 arch=$ARCH ===" | tee -a "$LOG"

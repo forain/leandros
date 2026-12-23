@@ -816,18 +816,9 @@ def main():
         root_files.append(("plugin.so", plugin, 0o100755))
 
     # ── K4 GL ship set (kmscube, M3) ──────────────────────────────────────────
-    # Runtime libraries for the kms_swrast GBM + GLES2 path, packed under their
-    # SONAMEs into /usr/lib (the loader resolves DT_NEEDED by soname, so no
-    # symlink support is needed — same trick as ld-musl above). The soname paths
-    # in the merged sysroot are symlinks that Python follows to the real
-    # versioned .so, so the content is stored once under the soname name.
-    gl_root = os.path.expanduser("~/code/leandros-artifacts/m3-gl-stack")
-    gl_lib_dir = f"{gl_root}/sysroot-{arch}/usr/lib"
     # Mesa (megadriver libgallium, EGL/GLES/gbm, ICDs, drirc.d) is NOT staged here any more: it arrives as the
     # mesa-leandros-* APKs of the Alpine lock (ports/alpine/world*, forain/leandros-apk) and is checked after the
     # lock is staged (search "GPU ship-set"). The GPU test tools are cross-built in-tree (ports/gputests).
-    def gl_lib(name):
-        return f"{gl_lib_dir}/{name}"
     for _smoke in ("gpuprobe", "es31test", "vkprobe", "vkquery"):
         _sp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ports", "gputests", "out", arch, _smoke)
         if os.path.exists(_sp):
@@ -835,25 +826,13 @@ def main():
         else:
             print(f"  (no /bin/{_smoke}: ports/gputests/build.sh {arch})")
     gbm_files = []
-    # libEGL/libGLESv2/libgbm/libgallium, libzstd, libstdc++, libgcc_s, libvulkan: from the locked packages.
-    for so in ("libdrm.so.2", "libexpat.so.1", "libz.so.1",
-               "libwayland-client.so.0", "libwayland-server.so.0",
-               # libwayland-egl.so.1 is dlopen()ed at runtime by wayland-sys
-               # (wayland-egl.rs egl.rs:25 tries "libwayland-egl.so.1" then
-               # ".so") the moment a client creates a WlEglSurface. cosmic-panel
-               # is the first client to use client-side Wayland-EGL; without it
-               # the panel panics ("Library libwayland-egl.so could not be
-               # loaded.") right after "Waiting for configure event".
-               "libwayland-egl.so.1", "libffi.so.8"):
-        p = gl_lib(so)
-        if os.path.exists(p):
-            usr_lib_files.append((so, p, 0o100755))
+    # The libraries (Mesa, libdrm, wayland, expat, zlib, libffi, libstdc++, ...) come from the locked packages.
     # kmscube is Alpine's package (ports/alpine/world; /bin/kmscube -> /usr/bin/kmscube below).
 
     # ── M4 input/XKB ship set (anvil compositor) ──────────────────────────────
     # anvil (ET_DYN, PT_INTERP=/lib/ld-musl-<arch>.so.1) + the wl_shm/xdg_shell
     # test client, plus anvil's input stack. Input libraries are packed under
-    # their SONAME into /usr/lib (same soname trick as the GL set: the loader
+    # their SONAME into /usr/lib (the loader
     # resolves DT_NEEDED by soname and open() follows the staged soname symlink
     # to the real versioned file). The XKB keymap data + libinput quirks form a
     # deep file tree under /usr/share, enumerated here for size accounting and
@@ -924,7 +903,7 @@ def main():
     # does not own and lose the file whenever that sysroot is rebuilt.
     #
     # libvulkan_virtio.so's DT_NEEDED closure is libz.so.1, libdrm.so.2,
-    # libwayland-client.so.0, libexpat.so.1 (all in the GL loop above),
+    # libwayland-client.so.0, libexpat.so.1 (all from the locked packages),
     # libdisplay-info.so.3 (the M4 input loop) and libc.so — i.e. nothing new to
     # stage. There is deliberately NO Khronos loader on LeandrOS, so the ICD is
     # never resolved through DT_NEEDED; vktest dlopen()s it by absolute path and
@@ -945,7 +924,7 @@ def main():
         bin_files.append(("vkswap", _vkswap, 0o100755))
     # vkwl — M4: the same swapchain, but on a real Wayland surface handed to
     # cosmic-comp instead of a headless one. Its DT_NEEDED closure is libc.so
-    # plus libwayland-client.so.0, both already packed by the GL loop above,
+    # plus libwayland-client.so.0, both in the image already,
     # because it is built with the m3-gl-stack musl toolchain that produced
     # wlclient rather than in the Alpine container the rest of venus-lane uses.
     _vkwl = f"{venus_root}/usr/bin/vkwl"

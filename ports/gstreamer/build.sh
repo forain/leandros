@@ -1,8 +1,7 @@
 #!/bin/sh
 # build.sh <x86_64|aarch64|all> -- GStreamer (Alpine release of the image lock; + FFmpeg plugin, PipeWire plugin) for LeandrOS.
 # build-in-alpine.sh (Alpine 3.24 container) stages out/<arch>.alpine/ (the image
-# tree, which scripts/mkfs-f2fs-populated.py overlays) and out/<arch>.sysroot/
-# (-dev files; no program of this tree is built against them now that cosmic-player is a package).
+# tree, which scripts/mkfs-f2fs-populated.py overlays).
 set -eu
 WHAT="${1:?usage: $0 <x86_64|aarch64|all>}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -27,23 +26,12 @@ stage_alpine() {
   SNAP=$(mktemp -d "${TMPDIR:-/tmp}/gstreamer-port-src.XXXXXX")
   cp "$HERE/build-in-alpine.sh" "$ROOT/ports/mesa/ssp_guard.c" "$SNAP/"
   mkdir -p "$SNAP/data" && cp -R "$HERE"/data/gst-pipewire-* "$SNAP/data/"
-  # ports/firefox/build.sh is gone (vanilla Alpine firefox); without it, pack everything
-  { sed -n '/^cat > "\$SNAP\/image-sonames.txt"/,/^EOF/p' "$ROOT/ports/firefox/build.sh" 2>/dev/null || true; } \
-    | sed '1d;$d' > "$SNAP/image-sonames.txt"
   # the locked packages: the container installs these files, without network (ports/alpine/portworld)
   rm -rf "$OUT/.pkgs-$ARCH".*; PKGS=$(mktemp -d "$OUT/.pkgs-$ARCH.XXXXXX")
   leandros_port_pkgs "$ROOT" gstreamer "$ARCH" "$PLAT" "$PKGS" || { rm -rf "$SNAP" "$PKGS"; return 1; }
   MNT="-v $PKGS:/pkgs:ro"
   LIBC_DIR="$ART/musl-dynamic/sysroot/$ARCH/usr/lib"
   [ -f "$LIBC_DIR/libc.so" ] && MNT="$MNT -v $LIBC_DIR:/leandros-libc:ro"
-  n=0
-  for d in "$ART/m3-gl-stack/gpu-stage-$ARCH/usr/lib" \
-           "$ROOT/target/input-stack-sysroot/$ARCH/usr/lib" \
-           "$ART/m4-input-ship/$ARCH/usr/lib" \
-           "$ART/m3-gl-stack/sysroot-$ARCH/usr/lib"; do
-    [ -d "$d" ] || continue
-    MNT="$MNT -v $d:/imglib/$n:ro"; n=$((n + 1))
-  done
   # shellcheck disable=SC2086
   _rc=0
   LEANDROS_CT_ARGS="--network=none ${LEANDROS_CT_ARGS:-}" \
@@ -57,11 +45,12 @@ stage_alpine() {
 rc=0
 for ARCH in $ARCHS; do
   LOG="$OUT/$ARCH.log"
+  set +e      # not `( ) || true`: the shell ignores `set -e` in there
   (
     set -e
     stage_alpine "$ARCH" || { echo "Alpine staging failed (see $OUT/$ARCH.alpine.log)"; exit 1; }
-    grep -E '^(package|unresolved strong|sonames where|plugin not|sysroot dev)' "$OUT/$ARCH.alpine.log" || true
-    T="$OUT/$ARCH"; rm -rf "$T.new"; cp -a "$OUT/$ARCH.alpine" "$T.new"
+    grep -E '^(package|unresolved strong|plugin not)' "$OUT/$ARCH.alpine.log" || true
+    T="$OUT/$ARCH"; rm -rf "$T.new" "$T.sysroot"; cp -a "$OUT/$ARCH.alpine" "$T.new"
     # the clip is arch-independent: keep one copy under data/ so a foreign-arch build has it.
     # The tracked copy wins (re-encoding is not byte-stable, so writing it back dirties the tree).
     if [ -f "$HERE/data/clip-mpeg4-vorbis.mkv" ]; then
@@ -72,7 +61,8 @@ for ARCH in $ARCHS; do
     chmod -R a+rX "$T.new/usr"
     rm -rf "$T"; mv "$T.new" "$T"; touch "$T/.stamp"
     echo "staged $T ($(du -sh "$T" | cut -f1))"
-  ) > "$LOG" 2>&1 || true
+  ) > "$LOG" 2>&1
+  set -e
   tail -4 "$LOG"
   if tail -1 "$LOG" | grep -q '^staged '; then echo "=== rc=0 arch=$ARCH ===" | tee -a "$LOG"; else echo "=== rc=1 arch=$ARCH ===" | tee -a "$LOG"; rc=1; fi
 done
