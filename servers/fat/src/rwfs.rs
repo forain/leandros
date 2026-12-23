@@ -353,8 +353,8 @@ impl FatRw {
             r => r.map_err(wb_errno),
         }
     }
-    /// Fill the whole gap, so that the file's size can be stored. `killable`: a fatal signal of the caller ends it (EINTR).
-    fn settle(&self, ino: u64, killable: bool) -> R<()> {
+    /// Fill the whole gap, so that the file's size can be stored. EINTR as soon as `killed` says so.
+    fn settle(&self, ino: u64, killed: &dyn Fn() -> bool) -> R<()> {
         loop {
             {
                 let _wb = self.wb.lock();
@@ -362,7 +362,7 @@ impl FatRw {
                     return Ok(());
                 }
             }
-            if killable && kenv::killed() {
+            if killed() {
                 return Err(Errno(4)); // EINTR
             }
         }
@@ -431,8 +431,9 @@ impl FatRw {
         }
     }
 
-    /// The changes of the whole volume.
-    fn sync(&self, wait: bool) -> R<()> {
+    /// The changes of the whole volume. Ended by `killed` while a gap is filled, it has committed nothing: the volume on the device
+    /// is as the last commit left it, and the gap goes on being filled by the flusher or the next sync.
+    fn sync(&self, wait: bool, killed: &dyn Fn() -> bool) -> R<()> {
         {
             let _wb = self.wb.lock();
             self.with(false, |st| {
@@ -444,8 +445,7 @@ impl FatRw {
         if !self.exfat {
             let mut at = 0;
             while let Some(i) = self.with(false, |st| Ok(st.fs.next_gap(at, wait)))?.map_err(errno)? {
-                // not for a kill to end: the mount's last sync may run in a process that is being killed
-                self.settle(i, false)?;
+                self.settle(i, killed)?;
                 at = i;
             }
         }
@@ -552,10 +552,14 @@ impl fscore::SuperOps for FatRw {
         Ok(StatFs { magic, bsize: bs, blocks: self.ncl, bfree: free, bavail: free, files: 0, ffree: 0, namelen: 1530, frsize: bs, flags: 0 })
     }
     fn sync_fs(&self, wait: bool) -> R<()> {
-        self.sync(wait)
+        // not for a kill to end: the mount's last sync may run in a process that is being killed
+        self.sync(wait, &|| false)
+    }
+    fn sync_fs_killable(&self, killed: &dyn Fn() -> bool) -> R<()> {
+        self.sync(true, killed)
     }
     fn finish(&self) -> R<()> {
-        self.sync(true)?;
+        self.sync(true, &|| false)?;
         self.with(false, |st| st.fs.mark_clean(false))?.map_err(wb_errno)
     }
     fn shutdown(&self) {
@@ -726,7 +730,7 @@ impl fscore::FileOps for FatRw {
     }
     fn fsync(&self, ino: Ino, _: Fh, _: bool) -> R<()> {
         if !self.exfat {
-            self.settle(ino.0, true)?;
+            self.settle(ino.0, &kenv::killed)?;
         }
         self.with(false, |st| st.fs.commit(true))?.map_err(wb_errno)
     }

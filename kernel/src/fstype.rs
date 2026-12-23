@@ -695,6 +695,16 @@ pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
             if sv.fs.sync_fs(true) == Err(fscore::Errno(4)) { return Some(-4); }
             if sv.open_files() > 0 { return Some(-16); } // opened while this waited
         }
+    } else {
+        // What takes long is written while the mount is still there: a caller who is killed meanwhile leaves it as it was.
+        let sv = MOUNTS.lock().iter().find(|m| m.mp == target).map(|m| m.serve.clone());
+        if let Some(sv) = sv {
+            if sv.sync_before_umount().is_err() { return Some(-4); }
+            if check && sv.info.name != "overlay" {
+                crate::syscall::drain_map_holds();
+                if sv.open_files() > 0 || crate::syscall::mmap_files_on_port(sv.port()) || sched::any_cwd_under_ns(target.as_bytes(), sched::current_mntns()) { return Some(-16); }
+            }
+        }
     }
     if serve_unmount(target) {
         vfs::set_mount_noexec(target.trim_end_matches('/'), false);
