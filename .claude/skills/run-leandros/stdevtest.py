@@ -209,6 +209,7 @@ def main():
                        f"mount -t f2fs /dev/{da} /mnt/sda; printf '#!/bin/sh\\nexit 0\\n' > /mnt/sda/x; chmod 755 /mnt/sda/x; mknod /mnt/sda/n c 1 3; "
                        f"mount -t f2fs -o nosuid,nodev,noexec /dev/{da} /mnt/dup; t N sda; t N dup; "
                        "mount -o remount,rw,suid,dev,exec /mnt/dup; t C sda; t C dup; mount -o remount,noexec /mnt/dup; t X sda; t X dup; "
+                       "mount -o remount,bind,nosuid,exec /mnt/dup; t S sda; t S dup; mount -o remount,bind,suid /mnt/dup; t E sda; t E dup; "
                        "umount /mnt/dup; rm -f /mnt/sda/x /mnt/sda/n; umount /mnt/sda; echo DONE5", "120", timeout=200)
         g5 = lambda tag: (re.search(rf"^{tag}=(.*)$", out5, re.M) or [None, ""])[1].strip()
         def flags2(tag, want, ex, dev):
@@ -219,6 +220,9 @@ def main():
         flags2("N_dup", {"nosuid", "nodev", "noexec"}, False, False)
         for tag in ("C_sda", "C_dup", "X_sda"): flags2(tag, set(), True, True)
         flags2("X_dup", {"noexec"}, False, True)
+        # With `bind` as well: the flags of that one mount, nosuid too.
+        for tag in ("S_sda", "E_sda", "E_dup"): flags2(tag, set(), True, True)
+        flags2("S_dup", {"nosuid"}, True, True)
         check("second_mount_flags_done", "DONE5" in out5, out5.strip()[-200:] if "DONE5" not in out5 else "")
         # Each mount is a mount of its own (card f2fs-double-mount-leftovers): the volume's device number in mountinfo, own
         # flags, `ro` of the volume shown at both, files opened through one keep that one busy and not the other, and the

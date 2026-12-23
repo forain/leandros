@@ -12437,6 +12437,8 @@ fn do_mount(
             let inst = vfs::alias::f2fs_source_at(alias_mp)
                 .and_then(|(src, dev)| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..] && e.device.as_bytes() == &dev[..]));
             if let Some(e) = inst {
+                // The volume and the mount say the same afterwards, also when the process is killed.
+                let _stay = sched::ksync::must_finish();
                 let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
                 if r == 0 {
                     vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
