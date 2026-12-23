@@ -22,6 +22,7 @@ use drivers::blkdev as virtio_blk;
 mod cpflags;
 mod lxchain;
 mod slotmag;
+mod errdevs;
 mod durable;
 mod ownerfix;
 pub use ownerfix::scan_by_port as owner_scan_by_port;
@@ -2015,20 +2016,16 @@ fn io_read_blocks(kind: usize, dev: usize, blk: u64, buf: &mut [u8]) -> bool {
 
 /// Devices with a failed read: their writes are refused (per-mount I/O-error
 /// state, read-only until remount).
-static IO_ERR_DEVS: atomic::AtomicU32 = atomic::AtomicU32::new(0);
-fn io_err_mark(dev: usize) {
-    if dev < 32 && IO_ERR_DEVS.fetch_or(1 << dev, atomic::Ordering::Relaxed) & (1 << dev) == 0 {
-        dbg_str("[F2FS] device read failed: mount is now read-only (I/O error)\n");
-    }
-}
+static IO_ERR_DEVS: errdevs::ErrDevs = errdevs::ErrDevs::new();
+fn io_err_mark(dev: usize) { io_err_mark_why(dev, "device read failed: mount is now read-only (I/O error)"); }
 fn io_err_mark_why(dev: usize, why: &str) {
-    if dev < 32 && IO_ERR_DEVS.fetch_or(1 << dev, atomic::Ordering::Relaxed) & (1 << dev) == 0 {
+    if IO_ERR_DEVS.mark(dev) {
         dbg_str("[F2FS] ");
         dbg_str(why);
         dbg_str("\n");
     }
 }
-fn io_err(dev: usize) -> bool { dev < 32 && IO_ERR_DEVS.load(atomic::Ordering::Relaxed) & (1 << dev) != 0 }
+fn io_err(dev: usize) -> bool { IO_ERR_DEVS.has(dev) }
 
 fn io_write_block(dev: usize, blk: u64, buf: &[u8; BLOCK_SIZE]) -> bool {
     if io_err(dev) { return false; }
