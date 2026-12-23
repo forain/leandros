@@ -616,6 +616,9 @@ struct BlockCache {
     /// The current run got zeros instead of a block (failed read, or an inode with a wrong checksum): what it
     /// computed is worthless, and `with_mount` reports it as EIO (see `fail_run`).
     run_bad: bool,
+    /// What the next read is for: `RD_META`, `RD_DATA` (a file's data, only read) or `RD_RMW` (a data block about to
+    /// be changed in part).
+    rd_kind: u8,
     /// The last block an unlocked fetch refused for its inode checksum (`NULL_BLK`: none).
     bad_sum: u64,
     /// Linux INODE_CHKSUM volume: (checksum seed, NAT start block). Inode blocks get
@@ -673,6 +676,9 @@ const PROBE_OFF: u8 = 0;
 const PROBE_ON: u8 = 1;
 const PROBE_MISSED: u8 = 2;
 const PROBE_LAST: u8 = 3;
+const RD_META: u8 = 0;
+const RD_DATA: u8 = 1;
+const RD_RMW: u8 = 2;
 const UNDO_NEW: usize = usize::MAX;
 const GEN_BLK_SLOTS: usize = 4096;
 /// Largest run of blocks one unlocked miss fetch reads (data-run misses).
@@ -743,6 +749,7 @@ impl BlockCache {
             backstop_force: drivers::nvidia_probe::cmdline_opt("f2fs.backstop_force").unwrap_or(0) as u64,
             probe: PROBE_OFF,
             run_bad: false,
+            rd_kind: RD_META,
             bad_sum: NULL_BLK,
             icsum: None,
             misses: [(0, 0); MISS_BATCH],
@@ -777,14 +784,16 @@ impl BlockCache {
     /// and goes on with zeros. Nothing it does from here on may count, and what it did is taken back: a last run
     /// becomes a doomed one. Outside such a run nothing can be taken back: after a device error the volume stops
     /// writing, and for a wrong checksum the caller looks at `run_bad`.
+    /// File data (`rd_kind`) says nothing about the volume: a reader gets the bytes before the bad block, or EIO.
     fn fail_run(&mut self, dev: usize, io: bool) {
         self.read_failed = true;
+        if self.rd_kind == RD_DATA { return; }
         self.run_bad = true;
         if self.probe == PROBE_LAST {
             self.probe = PROBE_MISSED;
             self.nmiss = 0;
         }
-        if io { io_err_mark(dev); }
+        if io && self.rd_kind == RD_META { io_err_mark(dev); }
     }
 
     #[inline]
@@ -800,6 +809,7 @@ impl BlockCache {
         self.probe = PROBE_ON;
         self.run_bad = false;
         self.read_failed = false;
+        self.rd_kind = RD_META;
         self.collect_all = false;
         self.extra.clear();
         self.ep += 1;
@@ -1356,10 +1366,11 @@ impl BlockCache {
             self.scratch_r.fill(0);
             return None;
         }
-        if meta_read_fails(dev) || !io_read_block(IO_READ_MISS, dev, blk, self.data_mut(i)) {
+        let inject = if self.rd_kind == RD_META { meta_read_fails(dev) } else { data_read_fails(dev) };
+        if inject || !io_read_block(IO_READ_MISS, dev, blk, self.data_mut(i)) {
             // Never cache a failed read as valid zeros: the request reports
-            // EIO, and the device refuses writes from now on (the mount is
-            // read-only) so nothing derived from zeroed metadata reaches disk.
+            // EIO, and after a failed metadata read the device refuses writes
+            // from now on, so nothing derived from zeros reaches the disk.
             self.data_mut(i).fill(0);
             self.fail_run(dev, true);
             self.scratch_r.fill(0);
@@ -2052,8 +2063,13 @@ fn io_read_blocks(kind: usize, dev: usize, blk: u64, buf: &mut [u8]) -> bool {
 /// Test only: this metadata read fails (`f2fsmeta` of /proc/sys/vm/failnth, on the volume mounted last under /mnt/).
 fn meta_read_fails(dev: usize) -> bool { durable::is_test_volume(dev) && mm::failinj::fail(mm::failinj::F2FS_META) }
 
-/// Devices with a failed read: their writes are refused (per-mount I/O-error
-/// state, read-only until remount).
+/// Test only: this read of a file's data fails (`f2fsdata`).
+fn data_read_fails(dev: usize) -> bool { durable::is_test_volume(dev) && mm::failinj::fail(mm::failinj::F2FS_DATA) }
+
+/// Devices with a failed metadata read or write-back: their writes are refused
+/// until the volume is unmounted and mounted again (`mount_with_pinned` clears
+/// the mark: the new instance has nothing of what the old one had in memory).
+/// A failed read of file data is EIO for that request only.
 static IO_ERR_DEVS: errdevs::ErrDevs = errdevs::ErrDevs::new();
 fn io_err_mark(dev: usize) { io_err_mark_why(dev, "device read failed: mount is now read-only (I/O error)"); }
 fn io_err_mark_why(dev: usize, why: &str) {
@@ -6619,8 +6635,10 @@ fn truncate_to_walk(ms: &mut MountState, ino: u32, new_len: u64) {
         let phys = inode_logical_to_phys(ms, ino, new_len / BLOCK_SIZE as u64);
         if phys != 0 {
             ms.cache.wctx = ino;
+            ms.cache.rd_kind = RD_RMW;
             let dblk = ms.cache.get_mut(ms.dev, phys as u64);
             for b in &mut dblk[tail_off..] { *b = 0; }
+            ms.cache.rd_kind = RD_META;
             ms.cache.wctx = 0;
         }
     }
@@ -6815,7 +6833,7 @@ fn read_file_data_planned(ms: &mut MountState, ino: u32, pos: u64, buf: *mut u8,
                 done += run * BLOCK_SIZE;
                 continue;
             }
-            if io_read_blocks(IO_READ_DIRECT, ms.dev, phys as u64, dst) {
+            if !data_read_fails(ms.dev) && io_read_blocks(IO_READ_DIRECT, ms.dev, phys as u64, dst) {
                 done += run * BLOCK_SIZE;
                 continue;
             }
@@ -6826,8 +6844,10 @@ fn read_file_data_planned(ms: &mut MountState, ino: u32, pos: u64, buf: *mut u8,
             // Sparse block — return zeros
             { let z = [0u8; 512]; let mut o = 0; while o < chunk { let c = (chunk - o).min(512); unsafe { sched::uaccess::copy_raw(buf.add(done + o), z.as_ptr(), c); } o += c; } }
         } else {
+            ms.cache.rd_kind = RD_DATA;
             let dblk = ms.cache.read(ms.dev, phys as u64);
             unsafe { sched::uaccess::copy_raw(buf.add(done), dblk[blk_off..].as_ptr(), chunk); } // PAN: buf may be a user address
+            ms.cache.rd_kind = RD_META;
             if ms.cache.read_failed { break; }
         }
         done += chunk;
@@ -6895,7 +6915,7 @@ fn read_unlocked_ex(port: u32, dst: *mut u8, len: usize,
                     DioRes::Err => false,
                     DioRes::Hung => { hung = true; false }
                 }
-            } else { virtio_blk::read_blocks(dev, r.phys as u64,
+            } else { !data_read_fails(dev) && virtio_blk::read_blocks(dev, r.phys as u64,
                 unsafe { core::slice::from_raw_parts_mut(dst.add(r.off), r.nblk * BLOCK_SIZE) }) });
         if zc { dio_inflight_slot(port, ino).fetch_sub(1, atomic::Ordering::AcqRel); }
         // A timed-out DMA: the device may still write the user buffer. No retry, no cached fallback.
@@ -6976,8 +6996,11 @@ fn write_file_data(ms: &mut MountState, ino: u32, pos: u64, src: *const u8, coun
             ms.cache.write(ms.dev, phys as u64, &dbuf);
         } else {
             // Partial block: read-modify-write
+            ms.cache.rd_kind = RD_RMW;
             let dblk = ms.cache.get_mut(ms.dev, phys as u64);
-            if unsafe { sched::uaccess::copy_raw(dblk[blk_off..].as_mut_ptr(), src.add(done), chunk) } != 0 {
+            let bad = unsafe { sched::uaccess::copy_raw(dblk[blk_off..].as_mut_ptr(), src.add(done), chunk) } != 0;
+            ms.cache.rd_kind = RD_META;
+            if bad {
                 ms.cache.wctx = 0;
                 break;
             }
@@ -8090,8 +8113,10 @@ fn handle_fallocate(ms: &mut MountState, file_id: u64, mode: u64, offset: u64, l
         let phys = inode_logical_to_phys(ms, ino, a / bs);
         if phys == 0 { continue; }
         ms.cache.wctx = ino;
+        ms.cache.rd_kind = RD_RMW;
         let dblk = ms.cache.get_mut(ms.dev, phys as u64);
         for x in &mut dblk[(a % bs) as usize..(a % bs + (b - a)) as usize] { *x = 0; }
+        ms.cache.rd_kind = RD_META;
         ms.cache.wctx = 0;
     }
     let iblkaddr = nat_lookup(ms, ino);
@@ -8924,6 +8949,9 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // Atomic decision: another mount may have installed this device since the early check. Never two instances on one device.
     if let Some(r) = shared_outcome(&mounts, dev_idx, read_only, share) { *shared_out = Some(r); return None; }
     let slot_idx = mounts.iter().position(|s| s.is_none())?;
+    // No instance of this volume is left (checked just above, under the lock), so nothing derived from the zeros of an
+    // earlier failed read is either: the mark goes, and only what fails from here on counts.
+    IO_ERR_DEVS.clear(dev_idx, mounts.iter().flatten().map(|m| m.dev));
 
     let port = port::create(owner_pid)?;
     port::register_kernel_handler(port, f2fs_dispatch);

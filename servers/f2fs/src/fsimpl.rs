@@ -506,7 +506,10 @@ impl fscore::InodeOps for F2fsFs {
             let a = nat_lookup(ms, i);
             if a == 0 { return Err(X_ESTALE); }
             if inode_mode(ms.cache.read(ms.dev, a as u64)) & S_IFMT != S_IFLNK { return Err(X_EINVAL); }
-            Ok(read_link_target(ms, i))
+            let t = read_link_target(ms, i);
+            // The target is file data: a failed read stops nothing, but it is not an empty target either.
+            if ms.cache.read_failed { return Err(X_EIO); }
+            Ok(t)
         })?;
         out.extend_from_slice(&t);
         Ok(())
