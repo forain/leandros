@@ -1287,11 +1287,12 @@ fn request(what: usize) {
 
 /// Service a deferred switch and the handshake watchdog. Task context.
 ///
-/// Cheap enough for the syscall-return path: two relaxed atomic loads when
+/// Cheap enough for the syscall-return path: four relaxed atomic loads when
 /// there is nothing to do.
 pub fn poll_deferred() {
     if KBD_PENDING.load(Ordering::Relaxed) != 0 { pump_all(); }
-    if RESCUE.swap(false, Ordering::AcqRel) { rescue(); }
+    // Looked at first: a swap takes the cache line away from every other CPU, and this runs at the end of each system call.
+    if RESCUE.load(Ordering::Relaxed) && RESCUE.swap(false, Ordering::AcqRel) { rescue(); }
     if PHASE.load(Ordering::Relaxed) != PHASE_IDLE { watchdog(); }
     let n = PENDING.load(Ordering::Relaxed);
     if n == 0 { return; }
