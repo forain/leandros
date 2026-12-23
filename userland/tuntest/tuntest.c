@@ -21,6 +21,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
@@ -35,6 +36,7 @@
 #define TUNSETIFF 0x400454ca
 #define TUNGETIFF 0x800454d2
 #define TUNSETPERSIST 0x400454cb
+#define TUNSETOWNER 0x400454cc
 #endif
 #define F_TUN 1
 #define F_TAP 2
@@ -904,6 +906,113 @@ static int tun6_l3_cases(void)
     return nfail != 0;
 }
 
+/* ---- persistent interfaces attached from several threads ---------------- */
+#define PERSIST_ROUNDS 400
+struct pt { const char *name; int fd, ok, busy, other; };
+
+static void *persist_round(void *v)
+{
+    struct pt *p = v;
+    for (int i = 0; i < PERSIST_ROUNDS; i++) {
+        int fd = tun_open(p->name, F_TAP | F_NO_PI, NULL);
+        if (fd >= 0) { p->ok++; close(fd); }
+        else if (errno == EBUSY) p->busy++;
+        else p->other++;
+    }
+    return NULL;
+}
+
+static void *attach_same(void *v)
+{
+    struct pt *p = v;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    strcpy(ifr.ifr_name, p->name);
+    ifr.ifr_flags = F_TAP | F_NO_PI;
+    if (ioctl(p->fd, TUNSETIFF, &ifr) == 0) p->ok++;
+    else if (errno == EBUSY) p->busy++;
+    else p->other++;
+    return NULL;
+}
+
+static int if_there(const char *name)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    strcpy(ifr.ifr_name, name);
+    int r = ioctl(s, SIOCGIFINDEX, &ifr) == 0;
+    close(s);
+    return r;
+}
+
+static int persist_cases(void)
+{
+    static const char *names[2] = { "pa0", "pb0" };
+    if (enter_ns() != 0) { printf("persist: FAIL (unshare errno %d)\n", errno); return 1; }
+    for (int i = 0; i < 2; i++) {
+        int fd = tun_open(names[i], F_TAP | F_NO_PI, NULL);
+        CHECK("persist_create", fd >= 0 && ioctl(fd, TUNSETPERSIST, 1L) == 0 && ioctl(fd, TUNSETOWNER, (long)i + 1) == 0);
+        if (fd >= 0) close(fd);
+    }
+    /* One thread per interface: nobody else uses it, so every attach succeeds. */
+    struct pt p[4] = { { names[0] }, { names[1] }, { names[0] }, { names[1] } };
+    pthread_t t[4];
+    for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, persist_round, &p[i]);
+    for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+    CHECK("persist_two_threads", p[0].ok == PERSIST_ROUNDS && p[1].ok == PERSIST_ROUNDS);
+    /* Two threads per interface: attached or busy, nothing else. */
+    for (int i = 0; i < 4; i++) { p[i].ok = p[i].busy = p[i].other = 0; pthread_create(&t[i], NULL, persist_round, &p[i]); }
+    for (int i = 0; i < 4; i++) pthread_join(t[i], NULL);
+    CHECK("persist_four_threads", p[0].other + p[1].other + p[2].other + p[3].other == 0);
+    CHECK("persist_both_there", if_there(names[0]) && if_there(names[1]));
+    /* A persistent tap is not a tun, and stays listed after the refusal. */
+    CHECK("persist_wrong_kind", tun_open(names[0], F_TUN | F_NO_PI, NULL) < 0 && errno == EINVAL);
+    /* Without persistence the next close removes each. */
+    for (int i = 0; i < 2; i++) {
+        int fd = tun_open(names[i], F_TAP | F_NO_PI, NULL);
+        CHECK("persist_off", fd >= 0 && ioctl(fd, TUNSETPERSIST, 0L) == 0);
+        if (fd >= 0) close(fd);
+        CHECK("persist_off_gone", !if_there(names[i]));
+    }
+    /* Two threads attach one open file: one interface, and none after close. */
+    int good = 1;
+    for (int r = 0; r < 100; r++) {
+        int fd = open("/dev/net/tun", O_RDWR);
+        struct pt q[2] = { { "qa0", fd }, { "qb0", fd } };
+        for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, attach_same, &q[i]);
+        for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+        good &= fd >= 0 && q[0].ok + q[1].ok == 1 && q[0].busy + q[1].busy == 1;
+        close(fd);
+        good &= !if_there("qa0") && !if_there("qb0");
+    }
+    CHECK("attach_one_open_once", good);
+    printf("persist_cases: %d passed, %d failed\n", npass, nfail);
+    return nfail != 0;
+}
+
+/* Namespaces with a persistent interface come and go: its number is given back. */
+static int persist_ns_cases(void)
+{
+    int good = 1;
+    for (int r = 0; r < 40 && good; r++) {
+        pid_t c = fork();
+        if (c == 0) {
+            if (enter_ns() != 0) _exit(2);
+            int fresh = !if_there("pn0");
+            int fd = tun_open("pn0", F_TAP | F_NO_PI, NULL);
+            _exit(fresh && fd >= 0 && ioctl(fd, TUNSETPERSIST, 1L) == 0 ? 0 : 1);
+        }
+        int st = 0;
+        waitpid(c, &st, 0);
+        good = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        /* The network daemon frees a dead namespace's interfaces shortly after. */
+        usleep(100000);
+    }
+    CHECK("persist_goes_with_namespace", good);
+    return nfail != 0;
+}
+
 int main(void)
 {
     pid_t c = fork();
@@ -935,6 +1044,16 @@ int main(void)
     if (c == 0) { npass = nfail = 0; _exit(tun6_l3_cases()); }
     waitpid(c, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("tun6_l3_cases: FAIL (status %d)\n", st); }
+
+    c = fork();
+    if (c == 0) { npass = nfail = 0; _exit(persist_cases()); }
+    waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("persist_cases: FAIL (status %d)\n", st); }
+
+    c = fork();
+    if (c == 0) { npass = nfail = 0; _exit(persist_ns_cases()); }
+    waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { nfail++; printf("persist_ns_cases: FAIL (status %d)\n", st); }
 
     /* unprivileged, initial namespaces */
     c = fork();

@@ -194,6 +194,14 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
     // the same file. The open-file slot is released. The per-open table
     // below is only the fallback when the inode registry cannot take it.
     if !fscore::fast::can_exec(port) { return None; }
+    if fscore::fast::remote(port) {
+        // The image's page faults read through the very handle that exec opened and checked (Linux keeps the struct file in
+        // the VMA); it is released from a sleepable context (`drain_map_holds`), so there is no per-open fallback here.
+        let (sb, ino) = fscore::fast::ino_of(port, file_id as u64)?;
+        let cap = mmap_file_register(port, sb, ino)?;
+        if !mmap_file_adopt(cap, port, file_id as u64) { fscore::fast::close(port, file_id as u64); }
+        return Some(cap);
+    }
     if let Some(cap) = fscore::fast::ino_of(port, file_id as u64)
         .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
     {
@@ -223,6 +231,15 @@ fn exec_file_register(port: u32, file_id: u32) -> Option<usize> {
     let cap = mmap_file_register(port, sb, ino)?;
     fscore::fast::close(port, file_id as u64);
     Some(cap)
+}
+
+/// Can the open file `file_id` back a demand-paged executable image? On a REMOTE mount (FUSE) not when it is a DIRECT_IO file,
+/// whose reads bypass the page cache (as in `sys_mmap`), or when the mount has no open-file table.
+fn exec_lazy_ok(port: u32, file_id: u64) -> bool {
+    if !fscore::fast::can_exec(port) { return false; }
+    if !fscore::fast::remote(port) { return true; }
+    let of = fscore::fast::open_flags(port, file_id);
+    (of & fscore::OpenFlags::DIRECT_IO == 0 || of & fscore::OpenFlags::DIO_MMAP != 0) && fscore::fast::ino_of(port, file_id).is_some()
 }
 
 /// mm file-read hook.  Runs in page-fault context: everything below is a
@@ -399,6 +416,15 @@ fn mmap_file_hold(cap: usize, port: u32, file_id: u64, pid: u32, acc: u32, want_
     };
     if old != 0 { MAP_HOLD_DROP.lock().push((port, old - 1)); }
     true
+}
+
+/// Hand the open file `file_id` (read access) over to registry entry `cap` of a REMOTE mount as the handle its faults read
+/// through. False: the entry has one already, the caller closes this one.
+fn mmap_file_adopt(cap: usize, port: u32, file_id: u64) -> bool {
+    match MMAP_FILES.lock().v.get_mut(cap - MMAP_CAP_BASE) {
+        Some(Some(e)) if e.hold == 0 && e.port == port => { e.hold = file_id + 1; e.hold_w = false; true }
+        _ => false,
+    }
 }
 
 /// msync(MS_SYNC) of the shared mappings of cache key `key` on a REMOTE mount: fsync through the held handle.
@@ -702,8 +728,8 @@ fn net_reply_val(reply: &Message) -> isize {
     i64::from_le_bytes(bytes) as isize
 }
 
-/// Upper bound of user-space virtual addresses (canonical hole on 48-bit VA).
-const USER_SPACE_END: usize = 0x0000_8000_0000_0000;
+/// Upper bound of user-space virtual addresses.
+const USER_SPACE_END: usize = mm::vmm::USER_VA_END;
 
 /// Default user stack top for a freshly exec'd process.
 const USER_STACK_TOP: usize = 0x0000_7fff_ffff_f000;
@@ -971,6 +997,7 @@ mod nr {
     pub const FACCESSAT:      usize = 48;
     pub const FACCESSAT2:     usize = 439;
     pub const FCHMODAT2:      usize = 452;
+    pub const FUTEX_WAITV:    usize = 449;
     pub const STATFS:         usize = 43;
     pub const FSTATFS:        usize = 44;
     pub const FSYNC:          usize = 82;
@@ -980,7 +1007,7 @@ mod nr {
     pub const MKNOD:          usize = 33;
     pub const MKNODAT:        usize = 33;  // same on AArch64
     // poll / select / epoll (AArch64)
-    pub const SELECT:         usize = 270;
+    // No select here: only pselect6.
     pub const PSELECT6:       usize = 72;
     pub const EPOLL_CREATE1:  usize = 20;
     pub const EPOLL_CTL:      usize = 21;
@@ -1265,6 +1292,7 @@ mod nr {
     pub const FACCESSAT:      usize = 269;
     pub const FACCESSAT2:     usize = 439;
     pub const FCHMODAT2:      usize = 452;
+    pub const FUTEX_WAITV:    usize = 449;
     pub const STATFS:         usize = 137;
     pub const FSTATFS:        usize = 138;
     pub const FSYNC:          usize = 74;
@@ -1505,15 +1533,13 @@ const ERESTARTNOHAND: isize = -514;
 const ERESTART_RESTARTBLOCK: isize = -516;
 
 /// `restart_block[0]` kinds (0 = nothing to resume).
-const RB_FUTEX:     u64 = 1; // [uaddr, val, private, deadline, realtime?, realtime deadline]
+const RB_FUTEX:     u64 = 1; // [uaddr, val, private, deadline, realtime?, realtime deadline, mask]
 const RB_NANOSLEEP: u64 = 2; // [deadline, rmtp]
 const RB_POLL:      u64 = 3; // [fds_ptr, nfds, deadline (u64::MAX = none), sigmask, wb]
 const RB_SELECT:    u64 = 4; // [nfds, rfds, wfds, efds, deadline (u64::MAX = none), sigmask, wb]
 
 /// ppoll/pselect6 with a NULL sigmask (a real one never has SIGKILL set).
 const NO_SIGMASK: u64 = u64::MAX;
-/// SIGKILL and SIGSTOP: dropped from any mask user space installs.
-const SIG_UNBLOCKABLE: u64 = (1 << 8) | (1 << 18);
 /// Timeout write-back word: the user pointer, with this bit set when it is a
 /// `struct timeval` (select) rather than a `struct timespec`; 0 = none.
 const WB_TIMEVAL: u64 = 1 << 63;
@@ -1540,7 +1566,7 @@ fn sys_restart_syscall() -> isize {
                 let cur = ur::<u32>(uaddr);
                 return if cur != val { -11 } else { -110 }; // EAGAIN / ETIMEDOUT
             }
-            futex_wait_timed(uaddr, val, b[3] != 0, deadline, rt)
+            futex_wait_timed(uaddr, val, b[3] != 0, deadline, rt, b[7] as u32)
         }
         RB_NANOSLEEP => {
             if monotonic_ns() >= b[1] { return 0; }
@@ -2497,6 +2523,7 @@ fn dispatch_inner(
         // ── Threads ────────────────────────────────────────────────────────────
         SET_TID_ADDR => sys_set_tid_address(a0),
         FUTEX        => sys_futex(a0, a1, a2, a3, a4, a5),
+        FUTEX_WAITV  => sys_futex_waitv(a0, a1, a2, a3, a4),
         RESTART_SYSCALL => sys_restart_syscall(),
         SET_ROBUST_LIST => sched::robust::set(a0, a1),
         GET_ROBUST_LIST => sys_get_robust_list(a0, a1, a2),
@@ -2748,6 +2775,7 @@ fn dispatch_inner(
         TIME         => sys_time(a0),
 
         // ── poll / select / epoll (Phase 9) ───────────────────────────────────
+        #[cfg(not(target_arch = "aarch64"))]
         SELECT   => sys_select(a0, a1, a2, a3, a4, false, 0),
         PSELECT6 => sys_select(a0, a1, a2, a3, a4, true, a5),
         EPOLL_CREATE1  => sys_epoll_create1(a0),
@@ -2770,7 +2798,12 @@ fn dispatch_inner(
         SCHED_GETPARAM     => sys_sched_getparam(a0, a1),
         SCHED_SETAFFINITY  => sys_sched_setaffinity(a0, a1, a2),
         SCHED_GETAFFINITY  => sys_sched_getaffinity(a0, a1, a2),
-        SCHED_GET_PRIORITY_MAX | SCHED_GET_PRIORITY_MIN => 0,
+        // FIFO and RR have 1 to 99, the other classes only 0.
+        SCHED_GET_PRIORITY_MAX | SCHED_GET_PRIORITY_MIN => match a0 as i32 {
+            1 | 2 => if number == SCHED_GET_PRIORITY_MAX { 99 } else { 1 },
+            0 | 3 | 5 | 6 => 0,
+            _ => -22,
+        },
         SETPRIORITY        => sys_setpriority(a0, a1, a2),
         GETPRIORITY        => sys_getpriority(a0, a1),
         GETCPU             => sys_getcpu(a0, a1, a2),
@@ -3067,16 +3100,23 @@ const FILE_LAZY_MAP_MAX_BYTES: usize = 64 * 1024 * 1024 * 1024;
 /// `bars` is recorded there too: once the hold ends another thread may mprotect the mapping.
 fn mmap_fixup(as_: &mut mm::vmm::AddressSpace, at: usize, len: usize, prot: usize, bars: MmapBars, ok: bool) -> bool {
     if !ok { return false; }
-    if (prot & 7 != 0 || as_.mprotect(at, len, 0)) && bars.set(as_, at, len) { return true; }
-    // Cannot happen (the range is one whole mapping: no split, no W^X); never leave the fresh mapping accessible.
+    if !bars.sealed_since() && (prot & 7 != 0 || as_.mprotect(at, len, 0)) && bars.set(as_, at, len) { return true; }
+    // A file was sealed meanwhile (sys_mmap starts again), or what cannot happen (the range is one whole mapping: no split,
+    // no W^X); never leave the fresh mapping accessible.
     as_.unmap_range(at, len);
     false
 }
 
 /// What mprotect may never give a new mapping, because of the file and how it was opened.
 #[derive(Clone, Copy)]
-struct MmapBars { exec: bool, write: bool }
+struct MmapBars {
+    exec: bool,
+    write: bool,
+    /// A shared mapping of a file that may be written: the state of the seals it was checked against (`vfs::seal_seq`).
+    seal: Option<u32>,
+}
 impl MmapBars {
+    fn sealed_since(self) -> bool { self.seal.map_or(false, |s| !vfs::seal_seq_is(s)) }
     fn set(self, as_: &mut mm::vmm::AddressSpace, at: usize, len: usize) -> bool {
         (!self.exec || as_.mark_noexec_mount(at, len)) && (!self.write || as_.mark_nomaywrite(at, len))
     }
@@ -3152,9 +3192,13 @@ fn sys_mmap(addr: usize, len: usize, prot: usize,
     loop {
         let file = vfs::fd_ref(pid, fd);
         let r = sys_mmap_of(addr, len, prot, flags, fd, off, &file);
-        if r != -9 || !vfs::fd_moved(pid, fd, &file) { return r; }
+        if r == MMAP_AGAIN && sched::signal::fatal_signal_pending() { return -4; } // no caller sees it
+        if r != MMAP_AGAIN && (r != -9 || !vfs::fd_moved(pid, fd, &file)) { return r; }
     }
 }
+
+/// What [`sys_mmap_of`] says when a file was sealed while it mapped one: check the seals and map again.
+const MMAP_AGAIN: isize = -4096;
 
 /// [`sys_mmap`] of `file`, which `fd` named (nothing for MAP_ANONYMOUS).
 fn sys_mmap_of(addr: usize, len: usize, prot: usize,
@@ -3167,12 +3211,12 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     if noexec_file && prot & 4 != 0 { return -1; } // EPERM
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
-    let bars = MmapBars {
-        exec: noexec_file,
-        write: flags & 0x01 != 0 && !file.is_none()
-            && (file.open_flags() & 3 == 0 || (prot & 2 == 0 && shared_write_sealed(file.kind()))),
-    };
+    let shared = flags & 0x01 != 0 && !file.is_none();
+    let seal = if shared && file.is_file() && file.open_flags() & 3 != 0 { Some(vfs::seal_seq()) } else { None };
+    let write = shared && (file.open_flags() & 3 == 0 || (prot & 2 == 0 && shared_write_sealed(file.kind())));
+    let bars = MmapBars { exec: noexec_file, write, seal: if write { None } else { seal } };
     let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, file, bars, &mut tr);
+    if r == -12 && bars.sealed_since() { return MMAP_AGAIN; }
     // These two are mapped as anonymous memory or by the KVM module, which know no bars.
     if r > 0 && matches!(file.kind(), Some(vfs::VnodeKind::DevZero | vfs::VnodeKind::KvmObj { .. }))
         && with_current_address_space_mut(|as_| bars.set(as_, r as usize, len)) != Some(true) { r = -12; }
@@ -3371,7 +3415,6 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
 
     const PROT_WRITE: usize = 0x2;
     const O_ACCMODE: u32 = 3;
-    const O_WRONLY: u32 = 1;
     const O_RDWR: u32 = 2;
     const O_PATH: u32 = 0o10000000;
     let kind = file.kind();
@@ -3380,7 +3423,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // may be written too.
     if file.is_file() {
         if file.open_flags() & O_PATH != 0 { return -9; } // EBADF
-        if acc == O_WRONLY || flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && acc != O_RDWR { return -13; } // EACCES
+        if !file.allows(false) || flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && acc != O_RDWR { return -13; } // EACCES
     }
 
     // Step 1: Check if the fd is a device supporting direct mmap via ioctl 0x1007
@@ -3491,6 +3534,15 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         // This is a device mapping — map the physical address directly.
         if eager_too_big { return -22; }
         //
+        // Offset 0 of a DRM node is the firmware framebuffer: no page past its end.
+        if off == 0 {
+            if let Some(vfs::VnodeKind::DynamicDevice { port, dev_id, .. }) = kind {
+                if vfs::dynamic_device_major(port, dev_id) == Some(226) {
+                    let size = drivers::framebuffer::get_hardware_fb_info().map_or(0, |(_, _, h, p)| p as usize * h as usize);
+                    if len > (size + 4095) & !4095 { return -22; }
+                }
+            }
+        }
         // WRITECOMBINE rather than NOCACHE: on AArch64 NOCACHE means Device
         // memory (MAIR index 3), which forbids unaligned access and is wrong for
         // a buffer userspace memcpys through. WRITECOMBINE is Normal
@@ -4344,8 +4396,8 @@ fn sys_wait4_inner(pid_raw: usize, status_ptr: usize, options: usize, rusage: us
     // 0xffff (`WIFCONTINUED`). musl `<sys/wait.h>` encoding.
     let stopped_status = |sig: u32| -> i32 { ((sig as i32) << 8) | 0x7f };
     const CONTINUED_STATUS: i32 = 0xffff;
-    let write_status = |status: i32| {
-        if status_ptr != 0 {
+    let write_status = |status: i32| -> bool {
+        status_ptr == 0 || {
             // Fault the destination in first: a demand-paged .bss
             // status variable would otherwise make write_user_buf
             // fail silently.
@@ -4360,7 +4412,7 @@ fn sys_wait4_inner(pid_raw: usize, status_ptr: usize, options: usize, rusage: us
             // attempt to recover from.
             with_current_address_space_mut(|as_| {
                 as_.write_user_buf(status_ptr, &status.to_ne_bytes())
-            });
+            }).unwrap_or(false)
         }
     };
     // pid_t travels as a sign-extended long; truncating through u32 maps
@@ -4384,16 +4436,17 @@ fn sys_wait4_inner(pid_raw: usize, status_ptr: usize, options: usize, rusage: us
         match sched::wait_try(sel, caller_tgid, what) {
             sched::WaitTry::Reaped(pid, status, acct) => {
                 pidfd_reaped_wake(pid);
-                write_status(encode_wait_status(status));
+                // The child is reaped all the same, as on Linux.
+                if !write_status(encode_wait_status(status)) { return -14; }
                 if rusage != 0 && write_rusage(rusage, &RusageVals::of_child(&acct)) != 0 { return -14; }
                 return pid as isize;
             }
             sched::WaitTry::Stopped(pid, sig) => {
-                write_status(stopped_status(sig));
+                if !write_status(stopped_status(sig)) { return -14; }
                 return pid as isize;
             }
             sched::WaitTry::Continued(pid) => {
-                write_status(CONTINUED_STATUS);
+                if !write_status(CONTINUED_STATUS) { return -14; }
                 return pid as isize;
             }
             sched::WaitTry::NoChildren => return -10, // ECHILD
@@ -4482,8 +4535,9 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
     // this syscall runs in kernel context, and the target page may be a
     // CoW-shared, PTE-read-only page the current process's own fault handler
     // never gets a chance to promote in that context.
-    let write_info = |pid: u32, si_code: i32, si_status: i32| {
-        if infop != 0 && validate_user_buf(infop, 128) {
+    let write_info = |pid: u32, si_code: i32, si_status: i32| -> isize {
+        if infop == 0 { return 0; }
+        if validate_user_buf(infop, 128) {
             let mut buf = [0u8; 128];
             if pid != 0 {
                 buf[0..4].copy_from_slice(&17i32.to_ne_bytes());   // si_signo = SIGCHLD
@@ -4491,8 +4545,9 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
                 buf[16..20].copy_from_slice(&pid.to_ne_bytes());   // si_pid
                 buf[24..28].copy_from_slice(&si_status.to_ne_bytes());
             }
-            copy_to_user_bytes(infop, &buf);
+            if copy_to_user_bytes(infop, &buf) { return 0; }
         }
+        -14
     };
 
     loop {
@@ -4505,23 +4560,19 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
                 // hardcoded to CLD_EXITED here, which is the half of that
                 // disagreement this file owned.
                 if !nowait { pidfd_reaped_wake(pid); }
-                write_info(pid, status.si_code(), status.si_status());
-                return 0;
+                return write_info(pid, status.si_code(), status.si_status());
             }
             sched::WaitTry::Stopped(pid, sig) => {
-                write_info(pid, sched::CLD_STOPPED, sig as i32);
-                return 0;
+                return write_info(pid, sched::CLD_STOPPED, sig as i32);
             }
             sched::WaitTry::Continued(pid) => {
-                write_info(pid, sched::CLD_CONTINUED, 18); // si_status = SIGCONT
-                return 0;
+                return write_info(pid, sched::CLD_CONTINUED, 18); // si_status = SIGCONT
             }
             sched::WaitTry::NoChildren => return -10, // ECHILD
             sched::WaitTry::StillRunning => {
                 if options & WNOHANG != 0 {
                     // "no state change" — zeroed si_pid
-                    write_info(0, 0, 0);
-                    return 0;
+                    return write_info(0, 0, 0);
                 }
                 if pidfd_nonblock { return -11; }
                 if interrupted() { return ERESTARTSYS; }
@@ -4602,6 +4653,7 @@ fn sys_rt_sigtimedwait(set_ptr: usize, info_ptr: usize, timeout_ptr: usize, _sz:
     let wait_mask: u64 = if set_ptr != 0 && validate_user_buf(set_ptr, 8) {
         ur::<u64>(set_ptr)
     } else { !0u64 };
+    let wait_mask = sched::acceptable_signals(wait_mask);
 
     // Absolute monotonic deadline from the relative timespec ({0,0} = poll
     // once: the deadline is "now" and the check below fires at once).
@@ -4823,7 +4875,7 @@ fn sys_getrandom(buf_ptr: usize, count: usize, flags: usize) -> isize {
 /// sys_prctl(option, arg2..5) — process control.
 ///
 /// PR_SET_NAME (15) / PR_GET_NAME (16): per-thread name (sched::set_comm/comm_of).
-/// All others: return 0 (silently ignore).
+/// An option without an arm gets its answer from the table in `abi_noop`.
 fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isize {
     const PR_GET_SECCOMP: usize = 21;
     const PR_SET_SECCOMP: usize = 22;
@@ -4846,6 +4898,11 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
     const PR_SET_CHILD_SUBREAPER: usize = 36;
     const PR_GET_CHILD_SUBREAPER: usize = 37;
     const PR_CAP_AMBIENT: usize = 47;
+    const PR_GET_TIMING: usize = 13;
+    const PR_SET_TIMING: usize = 14;
+    const PR_GET_TIMERSLACK: usize = 30;
+    const PR_MCE_KILL_GET: usize = 34;
+    const PR_GET_THP_DISABLE: usize = 42;
     match option {
         PR_GET_KEEPCAPS => sched::caps::keepcaps(),
         PR_SET_KEEPCAPS => sched::caps::set_keepcaps(arg2),
@@ -4915,6 +4972,13 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
         // real one, so its page_size() was 0 and bottom showed every
         // process's memory as 0 B. On EINVAL it reads /proc/self/auxv.
         PR_GET_AUXV => -22,
+        // Statistical timing (0) is the only kind, here as on Linux.
+        PR_GET_TIMING => 0,
+        PR_SET_TIMING => if arg2 == 0 { 0 } else { -22 },
+        // The default of Linux in nanoseconds; setting it has no effect.
+        PR_GET_TIMERSLACK => 50_000,
+        PR_MCE_KILL_GET => 2, // PR_MCE_KILL_DEFAULT
+        PR_GET_THP_DISABLE => 0,
         // Accepted silently before set-ID exec existed; now that execve can
         // grant privileges it has to be honoured (exec_setid). Linux: only
         // the value 1 with the remaining arguments zero, and never unset.
@@ -4938,7 +5002,7 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
             2 => sched::seccomp::set_mode_filter(0, a3),
             _ => -22,
         },
-        _ => 0, // silently accept anything else
+        _ => abi_noop::prctl(option) as isize,
     }
 }
 
@@ -5011,12 +5075,8 @@ fn pread_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize,
     // A file on a mounted volume: a real positional read (through the page
     // cache), the descriptor's offset untouched — threads sharing a
     // descriptor (SQLite) no longer race on a seek/read/seek-back.
-    // Opened without read access (O_WRONLY), or O_PATH: EBADF on every filesystem.
-    const O_WRONLY: u32 = 1;
-    const O_PATH: u32 = 0o10000000;
-    if let Some(fl) = r.regular_flags() {
-        if fl & O_PATH != 0 || fl & 3 == O_WRONLY { return -9; }
-    }
+    // Asked here too: a mounted volume's direct path does not pass the handlers.
+    if !r.allows(false) { return -9; }
     if let Some((port, file_id)) = r.mounted() {
         if let Some(n) = fscore::fast::pread(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64, pid) { return n; }
         // The filesystem has no direct path: seek/read/seek-back below.
@@ -5082,13 +5142,8 @@ fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize
     // A file on a mounted volume: positional (see sys_pread64). An O_APPEND
     // descriptor appends, as on Linux.
     const O_APPEND: u32 = 0o2000;
-    const O_PATH: u32 = 0o10000000;
-    // Opened read-only (or O_PATH): EBADF on every filesystem.
-    let flags = r.regular_flags();
-    if let Some(fl) = flags {
-        if fl & O_PATH != 0 || fl & 3 == 0 { return -9; }
-    }
-    if let (Some((port, file_id)), Some(flags)) = (r.mounted(), flags) {
+    if !r.allows(true) { return -9; }
+    if let (Some((port, file_id)), Some(flags)) = (r.mounted(), r.regular_flags()) {
         if let Some(n) = fscore::fast::pwrite(port, file_id as u64, buf_ptr as *const u8, count, offset as u64,
                                               match ap { 1 => false, 2 => true, _ => flags & O_APPEND != 0 }, pid) {
             if n > 0 && vfs::inotify::files_watched() { vfs::inotify_fd_event(pid, fd, vfs::inotify::IN_MODIFY, Some(r)); }
@@ -5352,7 +5407,7 @@ fn sys_ftruncate(fd: usize, length: usize) -> isize {
 fn ftruncate_on(pid: u32, fd: usize, file: &vfs::FileRef, length: usize) -> isize {
     // RLIMIT_FSIZE: growing a file past it is SIGXFSZ + EFBIG (Linux
     // inode_newsize_ok). Only regular files have a size to limit.
-    if (length as isize) >= 0 && file.regular_flags().is_some() {
+    if (length as isize) >= 0 && file.regular_flags().is_some() && file.allows(true) {
         let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
         if lim != sched::task::RLIM_INFINITY && length as u64 > lim {
             let _ = sched::fsize_check(pid, lim, u64::MAX, 0);
@@ -5390,7 +5445,7 @@ fn sys_fallocate(fd: usize, mode: usize, offset: usize, len: usize) -> isize {
 fn fallocate_on(pid: u32, fd: usize, file: &vfs::FileRef, mode: usize, offset: usize, len: usize) -> isize {
     // RLIMIT_FSIZE, as for ftruncate (Linux checks offset + len whatever
     // the mode).
-    if (offset as isize) >= 0 && (len as isize) > 0 && file.regular_flags().is_some() {
+    if (offset as isize) >= 0 && (len as isize) > 0 && file.regular_flags().is_some() && file.allows(true) {
         let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
         if lim != sched::task::RLIM_INFINITY && (offset as u64).saturating_add(len as u64) > lim {
             let _ = sched::fsize_check(pid, lim, u64::MAX, 0);
@@ -5502,7 +5557,7 @@ fn poll_masked(fds_ptr: usize, nfds: usize, deadline: u64, mask: u64, wb: u64) -
 fn read_user_sigmask(ptr: usize, sigsetsize: usize) -> Result<u64, isize> {
     if sigsetsize != 8 { return Err(-22); }
     if !validate_user_buf(ptr, 8) { return Err(-14); }
-    match ua::read_user::<u64>(ptr) { Some(m) => Ok(m & !SIG_UNBLOCKABLE), None => Err(-14) }
+    match ua::read_user::<u64>(ptr) { Some(m) => Ok(sched::acceptable_signals(m)), None => Err(-14) }
 }
 
 /// The shared ppoll/pselect6/select frame (Linux `set_user_sigmask` +
@@ -6190,18 +6245,29 @@ fn sys_set_tid_address(tidptr: usize) -> isize {
 ///
 /// `realtime` is the original absolute CLOCK_REALTIME deadline of a
 /// FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME wait: the restart re-translates
-/// it onto the monotonic clock instead of reusing `deadline`.
-fn futex_wait_timed(uaddr: usize, val: u32, private: bool, deadline: u64, realtime: Option<u64>) -> isize {
+/// it onto the monotonic clock instead of reusing `deadline`. `mask` is the
+/// waiter's bit set (all ones for FUTEX_WAIT).
+fn futex_wait_timed(uaddr: usize, val: u32, private: bool, deadline: u64, realtime: Option<u64>, mask: u32) -> isize {
     // A wall-clock deadline follows clock steps while parked.
-    let r = match realtime {
-        Some(rt) => sched::futex_wait_intr_realtime(uaddr, val, rt, private),
-        None => sched::futex_wait_intr(uaddr, val, Some(deadline), private),
-    };
+    let r = sched::futex_wait_bitset(uaddr, val, Some(deadline), realtime, private, mask);
     if r != sched::FUTEX_INTERRUPTED { return r; }
     sched::set_restart_block([RB_FUTEX, uaddr as u64, val as u64, private as u64, deadline,
-                              realtime.is_some() as u64, realtime.unwrap_or(0), 0]);
+                              realtime.is_some() as u64, realtime.unwrap_or(0), mask as u64]);
     ERESTART_RESTARTBLOCK
 }
+
+/// Is `uaddr` an address for a futex word? It has to be in user space even for a
+/// wake, which doesn't read it: the kernel's own futexes have keys as well. NULL is
+/// left to the access, since a private wake on it is no error.
+fn futex_word_ok(uaddr: usize) -> Result<(), isize> {
+    if uaddr & 3 != 0 { return Err(-22); }
+    if !ua::user_range_ok(uaddr, 4) { return Err(-14); }
+    Ok(())
+}
+
+/// How many waiters FUTEX_WAKE and its relatives release for the count `n`:
+/// Linux compares after each wake, so 0 and negative counts stand for one.
+fn futex_wake_count(n: u32) -> u32 { (n as i32).max(1) as u32 }
 
 fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: usize, val3: usize) -> isize {
     // Strip FUTEX_PRIVATE_FLAG (128) and FUTEX_CLOCK_REALTIME (256). The
@@ -6220,11 +6286,11 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
     // reuses freed ranges per address space two processes running the same
     // code lay their heaps out at the same addresses (lane vmreuse2).
     let private = op & FUTEX_PRIVATE_FLAG != 0;
+    if let Err(e) = futex_word_ok(uaddr) { return e; }
     match cmd {
-        // FUTEX_WAIT and FUTEX_WAIT_BITSET: the bitset form is only ever
-        // called with FUTEX_BITSET_MATCH_ANY by the libcs in this tree (musl,
-        // musl, Rust std), so the mask itself is not filtered on — the extra
-        // uaddr2/val3 args aren't even consulted for it.
+        // FUTEX_WAIT and FUTEX_WAIT_BITSET. The bitset form has a mask in
+        // val3 that FUTEX_WAKE_BITSET compares with its own; the libcs pass
+        // FUTEX_BITSET_MATCH_ANY, which waits exactly like FUTEX_WAIT.
         //
         // The two differ in what the timeout MEANS, and that difference is
         // load-bearing: FUTEX_WAIT takes a RELATIVE interval, FUTEX_WAIT_BITSET
@@ -6254,7 +6320,8 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
             // deliberately does NOT happen under the FUTEX_TABLE lock: the
             // read can take a demand-paging fault, and `handle_page_fault`
             // re-enters the scheduler.  See the sched::futex module docs.
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
+            let mask = if cmd == FUTEX_WAIT_BITSET { val3 as u32 } else { u32::MAX };
+            if mask == 0 { return -22; }
             // timeout_ptr is a `struct timespec`; NULL means no timeout (block
             // indefinitely). Converted to an absolute `monotonic_ns` deadline.
             let mut realtime = None;
@@ -6289,8 +6356,8 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
             // Timed, either form: EINTR if a handler runs, else a restart on
             // the same absolute deadline (a CLOCK_REALTIME BITSET one is
             // re-translated from the wall clock on the restart).
-            if let Some(d) = deadline { return futex_wait_timed(uaddr, val as u32, private, d, realtime); }
-            let r = sched::futex_wait_intr(uaddr, val as u32, deadline, private);
+            if let Some(d) = deadline { return futex_wait_timed(uaddr, val as u32, private, d, realtime, mask); }
+            let r = sched::futex_wait_bitset(uaddr, val as u32, None, None, private, mask);
             if r != sched::FUTEX_INTERRUPTED { return r; }
             // Released by a deliverable signal with no wake claimed
             // (futex_wait_intr decides that under the same FUTEX_TABLE hold
@@ -6313,12 +6380,56 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
         }
         1 => {
             // FUTEX_WAKE: wake up to `val` tasks sleeping on `uaddr`.
-            sched::futex_wake_keyed(uaddr, val as u32, private) as isize
+            sched::futex_wake_keyed(uaddr, futex_wake_count(val as u32), private)
+        }
+        10 => {
+            // FUTEX_WAKE_BITSET: only waiters whose mask meets val3.
+            if val3 as u32 == 0 { return -22; }
+            sched::futex_wake_bitset(uaddr, futex_wake_count(val as u32), private, val3 as u32)
+        }
+        5 => {
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            futex_wake_op(uaddr, uaddr2, val as u32, timeout_ptr as u32, val3 as u32, private)
+        }
+        11 => {
+            // FUTEX_WAIT_REQUEUE_PI: the timeout is absolute, as for
+            // FUTEX_WAIT_BITSET.
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            if uaddr == uaddr2 { return -22; }
+            let mut realtime = None;
+            let mut deadline = None;
+            if timeout_ptr != 0 {
+                let ns = match read_user_timespec(timeout_ptr) { Ok(n) => n, Err(e) => return e };
+                if op & FUTEX_CLOCK_REALTIME != 0 { realtime = Some(ns); }
+                let d = if realtime.is_some() { sched::realtime_to_monotonic_ns(ns) } else { ns };
+                if d <= monotonic_ns() {
+                    return match ua::load_user_u32(uaddr) { None => -14, Some(v) if v != val as u32 => -11, _ => -110 };
+                }
+                deadline = Some(d);
+            }
+            match sched::futex_wait_requeue_pi(uaddr, val as u32, deadline, realtime, private, uaddr2) {
+                sched::FUTEX_HANDOFF => 0,
+                sched::FUTEX_REQUEUED => match futex_lock_pi(uaddr2, private, deadline, false) {
+                    // Not restartable any more: the caller has to look at its condition again.
+                    ERESTARTSYS => -11,
+                    r => r,
+                },
+                // A plain wake, without the lock.
+                0 => -11,
+                sched::FUTEX_INTERRUPTED => ERESTARTSYS,
+                r => r,
+            }
+        }
+        12 => {
+            // FUTEX_CMP_REQUEUE_PI: wakes exactly one, moves up to val2 more.
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            if val as u32 != 1 || (timeout_ptr as i32) < 0 || uaddr == uaddr2 { return -22; }
+            futex_cmp_requeue_pi(uaddr, uaddr2, timeout_ptr as u32, val3 as u32, private)
         }
         3 | 4 => {
             // FUTEX_REQUEUE = 3, FUTEX_CMP_REQUEUE = 4
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
-            if !validate_user_ptr_aligned(uaddr2, 4, 4) { return -14; }
+            if let Err(e) = futex_word_ok(uaddr2) { return e; }
+            if (val as i32) < 0 || (timeout_ptr as i32) < 0 { return -22; }
             if cmd == 4 {
                 let current = match sched::uaccess::read_user::<u32>(uaddr) { Some(v) => v, None => return -14 };
                 if current != val3 as u32 {
@@ -6330,7 +6441,6 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
         // FUTEX_LOCK_PI = 6, FUTEX_UNLOCK_PI = 7, FUTEX_TRYLOCK_PI = 8,
         // FUTEX_LOCK_PI2 = 13: see futex_lock_pi.
         6 | 13 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
             // LOCK_PI's timeout is an absolute CLOCK_REALTIME instant (the
             // flag is implied); LOCK_PI2's is CLOCK_MONOTONIC unless
             // FUTEX_CLOCK_REALTIME is passed.
@@ -6347,14 +6457,110 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
             futex_lock_pi(uaddr, private, deadline, false)
         }
         8 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
             futex_lock_pi(uaddr, private, None, true)
         }
         7 => {
-            if !validate_user_ptr_aligned(uaddr, 4, 4) { return -14; }
             futex_unlock_pi(uaddr, private)
         }
         _ => -38, // ENOSYS
+    }
+}
+
+/// FUTEX_WAKE_OP: change the word at `uaddr2` as `enc` says, wake up to `n`
+/// waiters of `uaddr`, and up to `n2` of `uaddr2` if the old value compares.
+///
+/// Linux holds both hash buckets over all of it. Here the change comes first
+/// and with no lock held; whoever waited before it is queued by then, so the
+/// same waiters are found.
+fn futex_wake_op(uaddr: usize, uaddr2: usize, n: u32, n2: u32, enc: u32, private: bool) -> isize {
+    // op:4 (bit 3: shift the operand), cmp:4, oparg:12 and cmparg:12, both signed.
+    let sext12 = |v: u32| ((v << 20) as i32) >> 20;
+    let mut arg = sext12(enc >> 12);
+    if enc >> 31 != 0 { arg = 1i32 << (arg & 31); }
+    // Bad addresses are reported before anything is changed.
+    if let Err(e) = sched::futex_key(uaddr, private) { return e; }
+    if let Err(e) = sched::futex_key(uaddr2, private) { return e; }
+    // Killed after the change and before the wakes, the caller would leave the
+    // waiters of another process asleep. The exchange has a bound, since the
+    // word can be changed all the time; outside of the section it goes on.
+    let mut tries = 0u32;
+    sched::ksync::must_finish_begin();
+    let r = loop {
+        if tries == 1 << 17 { break -11; }
+        tries += 1;
+        if tries % 128 == 0 {
+            sched::ksync::must_finish_end();
+            sched::kthread::cond_resched();
+            if sched::signal::stop_or_exit_pending() { return -11; }
+            sched::ksync::must_finish_begin();
+        }
+        let Some(old) = ua::load_user_u32(uaddr2) else { break -14 };
+        let new = match (enc >> 28) & 7 {
+            0 => arg as u32,
+            1 => old.wrapping_add(arg as u32),
+            2 => old | arg as u32,
+            3 => old & !(arg as u32),
+            4 => old ^ arg as u32,
+            _ => break -38,
+        };
+        match ua::cmpxchg_user_u32(uaddr2, old, new) {
+            None => break -14,
+            Some(seen) if seen == old => {}
+            Some(_) => continue,
+        }
+        break futex_wake_op_wakes(uaddr, uaddr2, n, n2, old as i32, enc, private);
+    };
+    sched::ksync::must_finish_end();
+    r
+}
+
+/// The second half of [`futex_wake_op`], with the word's `old` value.
+fn futex_wake_op_wakes(uaddr: usize, uaddr2: usize, n: u32, n2: u32, old: i32, enc: u32, private: bool) -> isize {
+    let cmparg = ((enc << 20) as i32) >> 20;
+    let hit = match (enc >> 24) & 15 {
+        0 => old == cmparg,
+        1 => old != cmparg,
+        2 => old < cmparg,
+        3 => old <= cmparg,
+        4 => old > cmparg,
+        5 => old >= cmparg,
+        _ => return -38,
+    };
+    let a = sched::futex_wake_keyed(uaddr, futex_wake_count(n), private);
+    if a < 0 || !hit { return a; }
+    let b = sched::futex_wake_keyed(uaddr2, futex_wake_count(n2), private);
+    if b < 0 { a } else { a + b }
+}
+
+/// futex_waitv(2): wait on up to 128 futexes at once. Returns the index of one
+/// that was woken; EAGAIN if a word doesn't have its expected value. The
+/// timeout is absolute on `clockid`.
+fn sys_futex_waitv(waiters: usize, nr: usize, flags: usize, timeout_ptr: usize, clockid: usize) -> isize {
+    const WAITV_MAX: usize = 128;
+    const FUTEX2_SIZE_U32: u32 = 2;
+    const FUTEX2_PRIVATE: u32 = 128;
+    let nr = nr as u32 as usize;
+    if flags as u32 != 0 || nr == 0 || nr > WAITV_MAX || waiters == 0 { return -22; }
+    let (mut deadline, mut realtime) = (None, None);
+    if timeout_ptr != 0 {
+        let clockid = clockid as i32;
+        if clockid != 0 && clockid != 1 { return -22; } // CLOCK_REALTIME, CLOCK_MONOTONIC
+        let ns = match read_user_timespec(timeout_ptr) { Ok(n) => n, Err(e) => return e };
+        if clockid == 0 { realtime = Some(ns); } else { deadline = Some(ns); }
+    }
+    let mut ents = [sched::WaitvEntry::EMPTY; WAITV_MAX];
+    for (i, e) in ents[..nr].iter_mut().enumerate() {
+        // struct futex_waitv { u64 val; u64 uaddr; u32 flags; u32 __reserved; }
+        let Some([val, uaddr, fl]) = ua::read_user::<[u64; 3]>(waiters + i * 24) else { return -14 };
+        // __reserved is the upper half. Only 32-bit words, no NUMA variant.
+        if fl >> 32 != 0 || fl as u32 & !FUTEX2_PRIVATE != FUTEX2_SIZE_U32 || val > u32::MAX as u64 { return -22; }
+        if uaddr & 3 != 0 { return -22; }
+        if !validate_user_buf(uaddr as usize, 4) { return -14; }
+        *e = sched::WaitvEntry::new(uaddr as usize, val as u32, fl as u32 & FUTEX2_PRIVATE != 0);
+    }
+    match sched::futex_wait_multiple(&mut ents[..nr], deadline, realtime) {
+        sched::FUTEX_INTERRUPTED => ERESTARTSYS,
+        r => r,
     }
 }
 
@@ -6401,7 +6607,14 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
     let cas = |old: u32, new: u32| -> Result<bool, isize> {
         match ua::cmpxchg_user_u32(uaddr, old, new) { Some(s) => Ok(s == old), None => Err(-14) }
     };
+    let mut rounds = 0u32;
     loop {
+        // The word can be changed all the time: stay interruptible.
+        rounds = rounds.wrapping_add(1);
+        if rounds % 128 == 0 {
+            sched::kthread::cond_resched();
+            if sched::has_deliverable_signal() || sched::signal::stop_or_exit_pending() { return ERESTARTSYS; }
+        }
         let w = match ua::load_user_u32(uaddr) { Some(v) => v, None => return -14 };
         let owner = w & FUTEX_TID_MASK;
         if owner == 0 {
@@ -6450,6 +6663,59 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
             r => return r,
         }
     }
+}
+
+/// Make the owner of the PI lock word at `uaddr` unlock through the kernel.
+/// `Ok(false)`: nobody owns it. ESRCH if the owner's TID names no task, EAGAIN if
+/// the word kept changing.
+fn futex_pi_mark(uaddr: usize) -> Result<bool, isize> {
+    for _ in 0..128 {
+        let w = ua::load_user_u32(uaddr).ok_or(-14isize)?;
+        let owner = w & FUTEX_TID_MASK;
+        if owner == 0 { return Ok(false); }
+        if !sched::futex_task_exists(sched::pidns::from_cur(owner)?) {
+            // As in futex_lock_pi: only if the word still names it.
+            if ua::load_user_u32(uaddr).ok_or(-14isize)? == w { return Err(-3); }
+            continue;
+        }
+        if w & FUTEX_WAITERS != 0 { return Ok(true); }
+        if ua::cmpxchg_user_u32(uaddr, w, w | FUTEX_WAITERS).ok_or(-14isize)? == w { return Ok(true); }
+    }
+    Err(-11)
+}
+
+/// FUTEX_CMP_REQUEUE_PI: the waiters of FUTEX_WAIT_REQUEUE_PI on `uaddr` become
+/// lockers of the PI lock at `uaddr2`, so that each returns owning it, one after
+/// the other. Returns how many were moved.
+///
+/// The lock word can't be read under the futex table's lock, so it is looked at
+/// after the move: a held lock gets FUTEX_WAITERS, and its owner's unlock hands
+/// it to the first locker; for a free one the first locker is woken and takes
+/// it. An unlock that ran in between either found the moved waiters or wakes one
+/// of them after it has released the word (`sched::futex_unlock_pi`).
+fn futex_cmp_requeue_pi(uaddr: usize, uaddr2: usize, nr_requeue: u32, cmp: u32, private: bool) -> isize {
+    match ua::load_user_u32(uaddr) {
+        None => return -14,
+        Some(v) if v != cmp => return -11,
+        _ => {}
+    }
+    if !sched::futex_has_waiters(uaddr, private, 0) { return 0; }
+    // Errors of the lock word are reported before anybody is moved.
+    if let Err(e) = futex_pi_mark(uaddr2) { return e; }
+    // A kill between the move and the wake would leave the others asleep.
+    sched::ksync::must_finish_begin();
+    let (moved, err) = sched::futex_requeue_pi(uaddr, uaddr2, nr_requeue.saturating_add(1), private);
+    if moved > 0 {
+        let wake = match futex_pi_mark(uaddr2) {
+            Ok(true)  => 0,
+            Ok(false) => 1,
+            // Each of them gets the error from its own attempt to lock.
+            Err(_)    => u32::MAX,
+        };
+        if wake > 0 { sched::futex_wake_keyed(uaddr2, wake, private); }
+    }
+    sched::ksync::must_finish_end();
+    if err != 0 { err } else { moved as isize }
 }
 
 /// FUTEX_UNLOCK_PI: EPERM unless the caller owns the word; otherwise hand it
@@ -6525,12 +6791,18 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
 }
 
 /// `madvise(2)`. MADV_DONTNEED really drops the pages (see
-/// `AddressSpace::discard_range`); every other advice is a hint this kernel
-/// may ignore, MADV_FREE included (its contract allows the old data to stay).
+/// `AddressSpace::discard_range`). Advice without an implementation gets its
+/// answer from `abi_noop`: hints are accepted (MADV_FREE included, its contract
+/// allows the old data to stay), advice with a promised effect is EINVAL.
 fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     const MADV_DONTNEED: usize = 4;
     const MADV_DONTFORK: usize = 10;
     const MADV_DOFORK: usize = 11;
+    // Linux looks at the advice before the range.
+    if !matches!(advice, 0..=2 | MADV_DONTNEED | MADV_DONTFORK | MADV_DOFORK) {
+        let r = abi_noop::madvise(advice);
+        return if r != 0 { r as isize } else if addr & 0xFFF != 0 { -22 } else { 0 };
+    }
     if addr & 0xFFF != 0 { return -22; } // EINVAL
     // Linux: a DONTFORK range is not inherited by the child, DOFORK restores it.
     if (advice == MADV_DONTFORK || advice == MADV_DOFORK) && len != 0 {
@@ -6547,7 +6819,7 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
             None    => -22,
         };
     }
-    if advice != MADV_DONTNEED || len == 0 { return 0; }
+    if len == 0 { return 0; }
     match with_current_address_space_mut(|as_| as_.discard_range(addr, len)) {
         Some(true)  => 0,
         Some(false) => -12, // ENOMEM: part of the range is not mapped
@@ -7088,7 +7360,15 @@ fn exec_setid(kp: &KPath, pid: u32, fst: Option<&[u8; STAT_SIZE]>) -> (Option<u3
     let (uid, gid) = vfs::read_stat_owner(stat_buf.as_ptr() as usize);
     let su = if mode & S_ISUID != 0 { Some(uid) } else { None };
     let sg = if mode & S_ISGID != 0 && mode & S_IXGRP != 0 { Some(gid) } else { None };
+    if setid_unsafe_share(su, sg) { return (None, None); }
     (su, sg)
+}
+
+/// Linux LSM_UNSAFE_SHARE: a set-ID grant is dropped while a process outside
+/// the caller's thread group shares its cwd, root and umask (CLONE_FS), unless
+/// the caller has CAP_SETUID anyway.
+fn setid_unsafe_share(su: Option<u32>, sg: Option<u32>) -> bool {
+    (su.is_some() || sg.is_some()) && sched::fs_shared_outside_group() && !sched::caps::ns_capable(7)
 }
 
 static EXEC_ENVP: sched::ksync::KMutex<ExecStrBuf> = sched::ksync::KMutex::new(ExecStrBuf::new());
@@ -7330,9 +7610,15 @@ fn read_fd_whole(fd_usize: usize) -> Option<alloc::vec::Vec<u8>> {
 fn open_interp_lazy(path: &str, pid: u32) -> Option<(usize, alloc::vec::Vec<u8>)> {
     let (fd, hdr) = open_exec_header(path, pid)?;
     let cap = match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::MountedFile { port, file_id }) if fscore::fast::can_exec(port) =>
+        Some(vfs::VnodeKind::MountedFile { port, file_id }) if exec_lazy_ok(port, file_id as u64) =>
             fscore::fast::ino_of(port, file_id as u64)
-                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino)),
+                .and_then(|(sb, ino)| mmap_file_register(port, sb, ino))
+                // A remote file's mappings need an open handle of their own.
+                .filter(|&cap| {
+                    let ok = !fscore::fast::remote(port) || mmap_file_hold(cap, port, file_id as u64, pid, 0, false);
+                    if !ok { mmap_file_ref(cap, false); }
+                    ok
+                }),
         _ => None,
     };
     let _ = sys_close(fd);
@@ -7557,8 +7843,8 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let probe_kind = probe.as_ref().and_then(|p| vfs::vfs_get_node_kind(p.key, p.fd));
     let mounted = matches!(probe_kind, Some(vfs::VnodeKind::MountedFile { .. }));
     let tmpkind = matches!(probe_kind, Some(vfs::VnodeKind::TmpFile { .. }));
-    // A mount that cannot back a demand-paged image (FUSE) keeps its held handle for the eager read.
-    let can_lazy = match probe_kind { Some(vfs::VnodeKind::MountedFile { port, .. }) => fscore::fast::can_exec(port), _ => false };
+    // A file that cannot back a demand-paged image (FUSE with DIRECT_IO) keeps its held handle for the eager read.
+    let can_lazy = match probe_kind { Some(vfs::VnodeKind::MountedFile { port, file_id }) => exec_lazy_ok(port, file_id as u64), _ => false };
     let mut stolen_lost = false;
     let main_hdr = if mounted && can_lazy {
         probe.as_ref().and_then(|p| exec_header_held(p.key, p.fd, false, &p.buf).map(|h| (p.key, p.fd, h)))
@@ -7600,7 +7886,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
         }
     }
     let lazy_hdr = exec_cap != 0 || tmp_img.is_some();
-    // Eager fallback (overlay, xfs, FUSE, devtmpfs, ...): read the image THROUGH
+    // Eager fallback (FUSE with DIRECT_IO, devtmpfs, ...): read the image THROUGH
     // the held handle, the very inode whose permissions and set-id bits were
     // checked, so a swap on the path can neither run another file nor lend it
     // set-id. Without a probe (initrd) the path is read and no set-id is given.
@@ -7893,7 +8179,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
                 b[4..8].copy_from_slice(&0xD400_0001u32.to_le_bytes());
                 b
             };
-            new_as.write_user_buf(sched::signal::SIGRET_TRAMPOLINE_VA, &stub);
+            new_as.write_setup_buf(sched::signal::SIGRET_TRAMPOLINE_VA, &stub);
         }
     }
     let heap_start = new_as.heap_start;
@@ -8097,27 +8383,24 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // private copy (they keep the original); a task on someone else's table
     // (or a private one shared with other processes) leaves it with a copy.
     let exec_tgid = sched::current_tgid();
-    let mut exec_copied = false;
-    let mut exec_src = exec_tgid;
     if sched::fdkey::any() {
         match sched::fdkey::override_of(pre_tid) {
             None => {
                 if let Some(n) = fd_detach_sharers(exec_tgid) {
-                    exec_copied = vfs::copy_fd_table(n, exec_tgid, exec_tgid);
-                    if exec_copied { exec_src = n; }
+                    if vfs::copy_fd_table(n, exec_tgid, exec_tgid) { fd_redup_handles(exec_tgid, n, exec_tgid); }
                 }
             }
             Some(k) => {
+                let _g = FD_RENAME.lock();
+                let k = sched::fdkey::override_of(pre_tid).unwrap_or(k); // its owner may have left it meanwhile
                 let shared = if k & sched::fdkey::FD_KEY_PRIVATE != 0 { sched::fdkey::users(k, exec_tgid) > 1 }
                              else { k != exec_tgid };
                 if shared && vfs::copy_fd_table(k, exec_tgid, exec_tgid) {
-                    exec_src = k;
                     let _ = sched::fdkey::drop(pre_tid);
-                    exec_copied = true;
+                    fd_redup_handles(exec_tgid, k, exec_tgid);
                 }
             }
         }
-        if exec_copied { fd_redup_handles(exec_tgid, exec_src, exec_tgid); }
     }
     if let Some((key, tgid, _)) = sched::fdkey::drop(pre_tid) {
         let nm = make_vfs_msg(net_server::NET_CLOSE_ALL, &[tgid as u64]);
@@ -8135,6 +8418,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // The new image's credentials: the set-ID bits of the file, and the
     // saved ids following the effective ones (see exec_setid).
     sched::prof::stamp(55);
+    // Asked again now that this is the only thread: until the dethread a
+    // sibling could still have made a CLONE_FS child.
+    let (setid_uid, setid_gid) = if setid_unsafe_share(setid_uid, setid_gid) { (None, None) } else { (setid_uid, setid_gid) };
     sched::exec_commit_ids(setid_uid, setid_gid, at_secure || nodump);
     // Linux clears the parent-death signal when exec changes credentials.
     if setid_uid.is_some() || setid_gid.is_some() { sched::set_pdeath_signal(0); }
@@ -8783,7 +9069,7 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::
         // proxy whose target is the raw console (a dup'd stdio fd, possibly
         // dup2'd back onto 1/2) is console output too.
         f if !is_file && ((matches!(f, 1 | 2) && !vfs::fd_redirected(pid, f))
-            || (f < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, f))) => {
+            || (f < net_server::SOCK_FD_BASE && vfs::fd_console_may(pid, f, true))) => {
             // Job control (TOSTOP): a background writer of its controlling
             // console takes SIGTTOU; see console_read_check for the shape.
             let jc = tty_server::console_write_check();
@@ -8925,7 +9211,7 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
         // lookup only runs for fds fd_is_console_stdio already accepted.
         f if (f == 0 && !vfs::fd_redirected(current_pid(), 0))
             || (f < net_server::SOCK_FD_BASE
-                && vfs::fd_is_console_stdio(current_pid(), f)
+                && vfs::fd_console_may(current_pid(), f, false)
                 && vfs::fd_vt_number(current_pid(), f) != Some(0)) => {
             if count == 0 { return 0; }
             if !is_kernel && !validate_user_buf(buf_ptr, count) { return -14; }
@@ -9112,6 +9398,48 @@ fn sys_writev(fd: usize, iov_ptr: usize, iovcnt: usize) -> isize {
     loop { let r = writev_on(fd, &vfs::FileRef::none(), iov_ptr, iovcnt); if r != FD_MOVED { return r; } }
 }
 
+/// `(major, minor)` of /dev/fuse, and the largest message a daemon can write to it.
+const FUSE_DEV: (u32, u32) = (10, 229);
+const FUSE_MSG_MAX: usize = 4 << 20;
+
+/// There is no memory for the FUSE reply of `total` bytes in this iovec array. The daemon will not send it again, so the one
+/// who asked gets ENOMEM instead of waiting for ever: the reply's header alone, with that error.
+#[cold]
+fn fuse_reply_nomem(pid: u32, fd: usize, r: &vfs::FileRef, iov_ptr: usize, total: usize) {
+    let Some([base, len]) = ua::read_user::<[usize; 2]>(iov_ptr) else { return };
+    // fuse_out_header { u32 len; i32 error; u64 unique }. Daemons send it as one piece.
+    if len < 16 || !validate_user_buf(base, 16) { return; }
+    let Some([lens, unique]) = ua::read_user::<[u64; 2]>(base) else { return };
+    if lens as u32 as usize != total || unique == 0 { return; }
+    let m = [16 | ((-12i32) as u32 as u64) << 32, unique];
+    let _ = vfs_write(pid, fd, r, 0, true, m.as_ptr() as usize, 16);
+}
+
+/// Sum of the lengths of an iovec array; None: EFAULT.
+fn iov_total(iov_ptr: usize, iovcnt: usize) -> Option<usize> {
+    let mut total = 0usize;
+    for i in 0..iovcnt { total = total.saturating_add(ua::read_user::<[usize; 2]>(iov_ptr + i * 16)?[1]); }
+    Some(total)
+}
+
+/// The `total` bytes an iovec array names (`iov_total`), in one kernel buffer.
+fn gather_iov(iov_ptr: usize, iovcnt: usize, total: usize) -> Result<Vec<u8>, isize> {
+    let mut kbuf = try_zeroed(total).ok_or(-12isize)?;
+    let mut off = 0usize;
+    for i in 0..iovcnt {
+        let [base, len] = ua::read_user::<[usize; 2]>(iov_ptr + i * 16).ok_or(-14isize)?;
+        if len == 0 { continue; }
+        // The array changed since it was added up.
+        if len > total - off { return Err(-14); }
+        if !validate_user_buf(base, len) { return Err(-14); }
+        prefault_user(base, len);
+        let to = &mut kbuf[off..off + len];
+        if !with_current_address_space(|as_| as_.read_user_buf(base, to)).unwrap_or(false) { return Err(-14); }
+        off += len;
+    }
+    Ok(kbuf)
+}
+
 /// [`sys_writev`] on the open file `r` when the call has it already.
 fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isize {
     if iovcnt == 0 { return 0; }
@@ -9126,7 +9454,7 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // pipe, a socket) failed with EBADF instead of being written at all.
     // With a reference to a file the number says nothing any more.
     let console = !r.is_held() && ((matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
-        || (fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)));
+        || (fd < net_server::SOCK_FD_BASE && vfs::fd_console_may(pid, fd, true)));
     if console {
         // Same TOSTOP job-control gate as sys_write's console arm.
         let jc = tty_server::console_write_check();
@@ -9147,10 +9475,23 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // gathered iovecs as a single record (a tap frame, a datagram, a message):
     // pasta writes each tap frame as three iovecs (eth, IP, TCP header), and
     // one write per iovec delivered three runt frames.
-    if let (false, Some(tp)) = (r.is_held(), net_server::tundev::device_port()) {
-        if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, .. }) = vfs::vfs_get_node_kind(pid, fd) {
-            if port == tp {
+    if !r.is_held() {
+        if let Some(vfs::VnodeKind::DynamicDevice { port, open_id, dev_id }) = vfs::vfs_get_node_kind(pid, fd) {
+            if net_server::tundev::device_port() == Some(port) {
                 return vfs_reply_val(&net_server::tundev::writev(open_id, iov_ptr, iovcnt));
+            }
+            // A reply of a FUSE daemon: header and data in one message.
+            if vfs::dynamic_device_number(port, dev_id) == Some(FUSE_DEV) {
+                let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
+                if total > FUSE_MSG_MAX { return -22; }
+                let kbuf = match gather_iov(iov_ptr, iovcnt, total) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if e == -12 { fuse_reply_nomem(pid, fd, r, iov_ptr, total); }
+                        return e;
+                    }
+                };
+                return vfs_write(pid, fd, r, 0, true, kbuf.as_ptr() as usize, total);
             }
         }
     }
@@ -9175,30 +9516,9 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // A pipe write of at most PIPE_BUF bytes is atomic: gather it and hand the
     // ring one write, so another writer's bytes cannot land between iovecs.
     if !r.is_held() && matches!(vfs::pipe_end_of(pid, fd), Some((_, true))) {
-        let mut total = 0usize;
-        let mut ok = iovcnt <= 1024;
-        if ok {
-            for i in 0..iovcnt {
-                match ua::read_user::<[usize; 2]>(iov_ptr + i * 16) {
-                    Some([_, len]) => total = total.saturating_add(len),
-                    None => return -14,
-                }
-            }
-            ok = total > 0 && total <= vfs::PIPE_BUF;
-        }
-        if ok {
-            let Some(mut kbuf) = try_zeroed(total) else { return -12 };
-            let mut off = 0usize;
-            for i in 0..iovcnt {
-                let [base, len] = match ua::read_user::<[usize; 2]>(iov_ptr + i * 16) { Some(v) => v, None => return -14 };
-                if len == 0 { continue; }
-                if !validate_user_buf(base, len) { return -14; }
-                prefault_user(base, len);
-                let o = off;
-                let good = with_current_address_space(|as_| as_.read_user_buf(base, &mut kbuf[o..o + len])).unwrap_or(false);
-                if !good { return -14; }
-                off += len;
-            }
+        let total = match iov_total(iov_ptr, iovcnt) { Some(n) => n, None => return -14 };
+        if total > 0 && total <= vfs::PIPE_BUF {
+            let kbuf = match gather_iov(iov_ptr, iovcnt, total) { Ok(b) => b, Err(e) => return e };
             let msg = make_vfs_msg(vfs::VFS_WRITE, &[fd as u64, kbuf.as_ptr() as u64, total as u64]);
             let now;
             let file = if r.is_none() { now = vfs::fd_ref(pid, fd); &now } else { r };
@@ -10015,11 +10335,16 @@ fn fd_redup_handles(tid: u32, src: u32, dst: u32) {
     }
 }
 
+/// Held while a table that others name changes its key, and while a sharer copies the table to leave it: the key read for
+/// the copy stays that table's until the end of it.
+static FD_RENAME: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
 /// The owner of the plain process table `tgid` stops owning it while CLONE_FILES
 /// children still share it: the table moves to a private key those children
 /// now name (and the last of them frees). Returns that key.
 fn fd_detach_sharers(tgid: u32) -> Option<u32> {
     if !sched::fdkey::any() || !sched::fdkey::has_sharers(tgid) { return None; }
+    let _g = FD_RENAME.lock();
     let n = sched::fdkey::alloc_key();
     vfs::rekey_table(tgid, n);
     net_server::rekey_table(tgid, n);
@@ -10030,8 +10355,7 @@ fn fd_detach_sharers(tgid: u32) -> Option<u32> {
 
 /// CLONE_FILES for a non-thread child: it names the creator's fd table.
 fn fd_share_with(parent_pid: u32, child_pid: u32) -> bool {
-    let key = vfs::tbl_key(parent_pid);
-    sched::fdkey::share(child_pid, key)
+    sched::fdkey::share_from(current_pid(), parent_pid, child_pid)
 }
 
 fn fd_unshare_current() -> isize {
@@ -10046,6 +10370,8 @@ fn fd_unshare_current() -> isize {
             return 0;
         }
     }
+    let _g = FD_RENAME.lock();
+    let old = vfs::tbl_key(tgid); // the owner may have left the table meanwhile
     let owner = if old & sched::fdkey::FD_KEY_PRIVATE != 0 { tgid } else { old };
     if sched::fdkey::users(old, owner) <= 1 { return 0; }
     let new = sched::fdkey::alloc_key();
@@ -10085,9 +10411,8 @@ fn sys_unshare(flags: usize) -> isize {
         if sched::current_root_arc().is_some() { return -1; }
         // Linux: a multithreaded caller cannot change user namespace.
         if !alone { return -22; }
-        let r = sched::ns::unshare_user();
+        let r = sched::ns::unshare_user(); // implies CLONE_FS
         if r < 0 { return r; }
-        sched::unshare_fs(); // CLONE_NEWUSER implies CLONE_FS
     }
     // Run after the NEWUSER block: NEWUSER|NEWPID gets its caps from the new userns.
     if flags & CLONE_NEWPID != 0 {
@@ -10114,7 +10439,6 @@ fn sys_unshare(flags: usize) -> isize {
         let owner = sched::ns::current_userns();
         let n = match mntns_copy_for(owner) { Ok(n) => n, Err(e) => return e };
         let old = match sched::ns::swap_mntns(n) { Ok(o) => o, Err(e) => return e };
-        sched::unshare_fs();
         drop(old);
     }
     // After NEWUSER, so the namespace is owned by the new user namespace.
@@ -10442,7 +10766,10 @@ fn open_verify(fd1: isize, dirfd: usize, path_ptr: usize, flags: usize, mode: us
 }
 
 fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize {
-    let uflags = open_flags_from_user(flags);
+    let mut uflags = open_flags_from_user(flags);
+    // With O_PATH every flag but these is ignored (Linux build_open_flags): nothing is created or truncated.
+    const O_PATH: usize = 0o10000000;
+    if uflags & O_PATH != 0 { uflags &= O_PATH | 0o200000 /* O_DIRECTORY */ | 0o400000 /* O_NOFOLLOW */ | 0o2000000 /* O_CLOEXEC */; }
     if vfs::op::open_flags_ok(uflags as u32) {
         if let Some(r) = open_fast(dirfd, path_ptr, uflags) {
             if fscore::vfast::mode() == 2 { open_verify(r, dirfd, path_ptr, uflags, mode); }
@@ -10953,6 +11280,10 @@ fn resolve_scoped(dirfd: usize, raw: &[u8], resolve: u64, follow_final: bool) ->
             if resolve & RESOLVE_NO_SYMLINKS != 0 { return Err(-40); } // ELOOP
             hops += 1;
             if hops > MAXSYMLINKS { return Err(-40); }
+            if is_last {
+                let (d, l) = (KPath::from_ns(cur.clone())?, KPath::from_ns(next.clone())?);
+                vfs::link_follow_check(d.bytes(), l.bytes()).map_err(|e| e as isize)?;
+            }
             let target = ns_readlink(&next)?;
             if target.first() == Some(&b'/') {
                 if resolve & RESOLVE_BENEATH != 0 { return Err(-18); }
@@ -11461,7 +11792,14 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
 
 #[cfg(feature = "drv-fuse-fs")]
 pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
-    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex)
+    fn any_dev(_: usize) -> bool { true }
+    // `fuseblk`: the source is a block device, and the mount claims it (Linux `get_tree_bdev`).
+    let dev = if c.fstype == "fuseblk" || c.fstype.starts_with("fuseblk.") {
+        let d = match blk_mount_args(c, any_dev) { Ok((d, ..)) => d, Err(e) => return e };
+        if f2fs_server::dev_mounted(d) || f2fs_server::dev_detached(d) || crate::fstype::dev_mounted(d) { return -16; } // EBUSY
+        Some(d)
+    } else { None };
+    sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex, dev)
 }
 
 /// Resolve the block device of a block-backed mount (`probe` = the type's superblock test), apply
@@ -11600,6 +11938,8 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
                 if a.kind() == fscore::S_IFLNK {
                     hops += 1;
                     if hops > 40 { return Err(-40); }
+                    let cut = cur.iter().rposition(|&c| c == b'/').unwrap_or(0).max(1);
+                    vfs::link_follow_check(&cur[..cut], &cur).map_err(|e| e as isize)?;
                     let mut t = Vec::new();
                     fscore::InodeOps::readlink(&**ad, ino, &mut t).map_err(|e| e.neg() as isize)?;
                     let mut n = if t.first() == Some(&b'/') { t } else {
@@ -11643,6 +11983,11 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
             if e.attr.kind() == fscore::S_IFLNK {
                 hops += 1;
                 if hops > 40 { return Err(-40); }
+                if pending.is_empty() {
+                    let d = sv.fs.getattr(cur).map_err(|e| e.neg() as isize)?;
+                    let d = xattr::FileMeta { mode: d.mode as u16, uid: d.uid, gid: d.gid };
+                    if xattr::follow_denied(&d, e.attr.uid, &vfs::cred_of(current_pid())) { return Err(-13); }
+                }
                 let mut t = Vec::new();
                 sv.fs.readlink(e.ino, &mut t).map_err(|e| e.neg() as isize)?;
                 if t.first() == Some(&b'/') {
@@ -11972,7 +12317,8 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     let (dev_idx, read_only, mount_point) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
-    if f2fs_server::dev_detached(dev_idx) { return -16; } // a lazily unmounted volume still holds the device
+    // a lazily unmounted volume still holds the device, or another type has it (fuseblk takes any)
+    if f2fs_server::dev_detached(dev_idx) || crate::fstype::dev_mounted(dev_idx) { return -16; }
     // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
     // same read-only state shows the same instance at the new mount point; the opposite state is EBUSY. The decision
     // and the attachment are made under the f2fs mount-table lock.
@@ -12695,7 +13041,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
 
 /// mount(2) of a FUSE filesystem: `data` names the daemon's /dev/fuse fd.
 #[cfg(feature = "drv-fuse-fs")]
-fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra) -> isize {
+fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, dev: Option<usize>) -> isize {
     const MS_RDONLY: usize = 1;
     const MS_NOSUID: usize = 2;
     let data = if data_m.is_null() { Vec::new() } else { match data_m.short() { Ok(v) => v, Err(e) => return e } };
@@ -12718,7 +13064,7 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     };
     let source: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(source).into_boxed_str());
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
-    let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0);
+    let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0, dev);
     if r == 0 { crate::fstype::start_remote_flusher(); }
     if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
     r
@@ -12786,7 +13132,7 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
     // The handles unmapped files kept open count as open files: release them first.
     if umount_flags & 3 == 0 { drain_map_holds(); }
     // MNT_FORCE (1) | MNT_DETACH (2)
-    let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
+    let r = fuse_server::unmount(target_str, umount_flags & 1 != 0, umount_flags & 2 != 0, &crate::fstype::spawn_unmount);
     if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
     if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
     Some(r)
@@ -13357,6 +13703,16 @@ fn net_fd_nonblock(pid: u32, fd: usize) -> bool {
     v >= 0 && v & 0x800 != 0
 }
 
+/// fcntl commands that a socket, an epoll or the console descriptor has no arm for.
+fn fcntl_rest(cmd: usize) -> isize {
+    match cmd {
+        1025 => 2,             // F_GETLEASE: F_UNLCK, there are no leases
+        1031 | 1032 => -9,     // F_SETPIPE_SZ / F_GETPIPE_SZ: not a pipe
+        1033 | 1034 => -22,    // F_ADD_SEALS / F_GET_SEALS: not a memfd
+        _ => abi_noop::fcntl(cmd) as isize,
+    }
+}
+
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     let pid = current_pid();
     if is_epoll_handle(fd) {
@@ -13409,7 +13765,7 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
                 let msg = make_vfs_msg(net_server::NET_GETFD, &[fd as u64]);
                 net_reply_val(&net_server::handle(&msg, pid))
             }
-            _ => 0,
+            _ => fcntl_rest(cmd),
         };
     }
     // Only the implicit console has the per-process stdio flags; an fd 0-2
@@ -13436,7 +13792,7 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
                 stdio_flags(sched::tgid_of(pid)) as isize
             }
             F_SETFL => { set_stdio_flags(pid, arg as u32); 0 }
-            _ => 0, // F_GETFD/F_SETFD/etc: no real close-on-exec semantics needed for stdio
+            _ => fcntl_rest(cmd), // F_GETFD/F_SETFD among them: no real close-on-exec semantics needed for stdio
         };
     }
     // F_GETFL/F_SETFL carry open(2) status flags: translate them between the
@@ -13848,22 +14204,29 @@ fn sys_flock(fd: usize, op: usize) -> isize {
 /// `io::pipe()` — which brush uses for both pipelines and `$(...)` — always
 /// passes O_CLOEXEC.
 fn sys_pipe2(pipefd_ptr: usize, flags: usize) -> isize {
-    // int pipefd[2] — two ints (4 bytes each) packed at pipefd_ptr. The VFS
-    // stores both fds with FD_TABLES held, so it is handed a kernel buffer;
-    // the pair is copied out here, with nothing held. A bad pointer is EFAULT
-    // and both new ends are closed again, as on Linux.
+    // int pipefd[2] — two ints (4 bytes each) packed at pipefd_ptr, copied out
+    // before the descriptors exist. A bad pointer is EFAULT and no pipe.
     if pipefd_ptr == 0 || !validate_user_buf(pipefd_ptr, 8) { return -14; }
     let mut fds = [0u32; 2];
-    let rfd_ptr = fds.as_mut_ptr() as usize;
-    let wfd_ptr = rfd_ptr + 4;
-    let pid = current_pid();
     // pipe2's O_DIRECT is one of the bits whose value differs on aarch64.
-    let msg = make_vfs_msg(vfs::VFS_PIPE, &[rfd_ptr as u64, wfd_ptr as u64, open_flags_from_user(flags) as u64]);
-    let r = vfs_reply_val(&vfs::handle(&msg, pid));
-    if r >= 0 && !sched::uaccess::write_user(pipefd_ptr, fds) {
-        sys_close(fds[0] as usize);
-        sys_close(fds[1] as usize);
-        return -14;
+    // The store must not wait (see `pipe_new`), so it reads no page in: if one is missing, that is done before the next try.
+    // Memory that may not be written stays EFAULT.
+    let head = (4096 - pipefd_ptr % 4096).min(8);
+    let mut r = -14;
+    for i in 0..8 {
+        if i > 0 { prefault_user(pipefd_ptr, 8); }
+        r = vfs::pipe_new(current_pid(), open_flags_from_user(flags) as u32, |f| {
+            fds = f;
+            let b = (f[0] as u64 | (f[1] as u64) << 32).to_ne_bytes();
+            // Nearly always the page is there and may be written.
+            if head == 8 && unsafe { sched::uaccess::copy_raw_nofault(pipefd_ptr as *mut u8, b.as_ptr(), 8) } == 0 { return true; }
+            // All or nothing, also across a page boundary: nothing is stored unless both pages may be written, and the
+            // second page, which may be missing, comes first.
+            with_current_address_space_mut(|as_| as_.range_writable(pipefd_ptr, 8)
+                && (head == 8 || as_.write_user_buf(pipefd_ptr + head, &b[head..]))
+                && as_.write_user_buf(pipefd_ptr, &b[..head])).unwrap_or(false)
+        }) as isize;
+        if r != -14 || with_current_address_space_mut(|as_| as_.range_writable(pipefd_ptr, 8)) != Some(true) { break; }
     }
     if SYSCALL_TRACE_FDS && r >= 0 {
         trace_fd("pipe2 r/w", fds[0] as usize, fds[1] as usize, flags, r);
@@ -13936,7 +14299,7 @@ fn close_handle(pid: u32, h: usize) {
 /// Is handle `h` still open in thread group `tgid` (after an exec sweep or a
 /// fork that did not copy it)?
 fn handle_alive(tgid: u32, h: usize) -> bool {
-    if is_epoll_handle(h) { epoll_slot_for(h, ep_key(tgid)).is_some() }
+    if is_epoll_handle(h) { epoll_inst_for(h, ep_key(tgid)).is_some() }
     else if is_sock_handle(h) { net_server::sock_is_open(tgid, h) }
     else { true }
 }
@@ -13958,7 +14321,7 @@ const ANON_INODE_INO: u64 = 0x5000_0000;
 fn handle_stat(pid: u32, h: usize) -> Option<(u32, u64, u64)> {
     const S_IFSOCK: u32 = 0o140000;
     if is_epoll_handle(h) {
-        return epoll_slot_for(h, ep_key(pid)).map(|_| (0o600, ANON_INODE_INO, ANON_INODE_DEV));
+        return epoll_inst_for(h, ep_key(pid)).map(|_| (0o600, ANON_INODE_INO, ANON_INODE_DEV));
     }
     if is_sock_handle(h) {
         return net_server::fd_ofd(pid, h).map(|ofd| (S_IFSOCK | 0o777, ofd as u64, SOCKFS_DEV));
@@ -13984,7 +14347,7 @@ fn not_a_socket(number: usize, fd: usize) -> Option<isize> {
     // Epoll fds live above the socket range, in their own table: an open one
     // is a non-socket too, a closed (or never-held) number is EBADF.
     if is_epoll_handle(fd) {
-        return Some(if epoll_slot_for(fd, ep_cur()).is_some() { -88 } else { -9 });
+        return Some(if epoll_inst_for(fd, ep_cur()).is_some() { -88 } else { -9 });
     }
     if is_sock_handle(fd) { return None; }
     Some(if vfs::fd_ofd(current_pid(), fd).is_some() { -88 } else { -9 }) // ENOTSOCK / EBADF
@@ -15943,6 +16306,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // `prime_export_acquire` and `install_dmabuf_vmo`).
     // struct drm_prime_handle { u32 handle@0; u32 flags@4; s32 fd@8; } = 12 bytes.
     const DRM_IOCTL_PRIME_HANDLE_TO_FD: usize = 0xC00C642D;
+    use syncfile_ioctl::DRM_MAJOR;
     const DRM_IOCTL_PRIME_FD_TO_HANDLE: usize = 0xC00C642E;
     if cmd == DRM_IOCTL_PRIME_HANDLE_TO_FD {
         if arg == 0 || !validate_user_buf(arg, 12) { return -14; } // EFAULT
@@ -15955,16 +16319,9 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         const DRM_CLOEXEC: u32 = 0x2;
         let prime_flags = match sched::uaccess::read_user::<u32>(arg + 4) { Some(v) => v, None => return -14 };
         let open_cloexec: u64 = if prime_flags & DRM_CLOEXEC != 0 { 0x8_0000 } else { 0 };
-        // Scope the lookup to the calling open, exactly as every other
-        // handle-consuming virtgpu ioctl does (b80ab5a). A card/render fd
-        // carries a per-open identity; anything else resolves to 0, which
-        // `blob_lookup` treats as "no identity to check in either direction" —
-        // the same rule the legacy Driver::handle path already relies on. Dumb
-        // buffers are unscoped either way, by the note on `open_may_reach`.
-        let open_id = match vfs::vfs_get_node_kind(pid, fd) {
-            Some(vfs::VnodeKind::DynamicDevice { open_id, .. }) => open_id,
-            _ => 0,
-        };
+        // The handle is one of the open behind `fd`, which must be a DRM node.
+        let drm = match vfs::device_ref(pid, fd, DRM_MAJOR) { Ok(d) => d, Err(e) => return e };
+        let open_id = drm.open_id();
         // Takes ONE reference on the BO object, which this syscall now owns and
         // must dispose of on every path: `install_dmabuf_vmo` accepts it on
         // success, `bo_release_exported` takes it back on failure. That
@@ -15991,21 +16348,24 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         // fd + owner slot, then promote that slot to a borrowed dmabuf VMO whose
         // frames ARE the dumb buffer's pages.
         static DMABUF_SEQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-        let n = DMABUF_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let mut path = [0u8; 32];
-        let prefix = b"/tmp/dmabuf:";
-        path[..prefix.len()].copy_from_slice(prefix);
-        let mut plen = prefix.len();
-        // append decimal n
-        let mut digits = [0u8; 10]; let mut dn = 0usize; let mut v = n;
-        loop { digits[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; if v == 0 { break; } }
-        while dn > 0 { dn -= 1; path[plen] = digits[dn]; plen += 1; }
-        let open_msg = make_vfs_msg(vfs::VFS_OPEN, &[
-            path.as_ptr() as u64,
-            (0x042 | 0x200) as u64 | open_cloexec, // O_RDWR|O_CREAT|O_TRUNC [|O_CLOEXEC]
-            0o600u64,
-        ]);
-        let newfd = vfs_reply_val(&vfs::handle(&open_msg, pid));
+        let (path, newfd) = loop {
+            let n = DMABUF_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let mut path = [0u8; 32];
+            let prefix = b"/tmp/dmabuf:";
+            path[..prefix.len()].copy_from_slice(prefix);
+            let mut plen = prefix.len();
+            // append decimal n
+            let mut digits = [0u8; 10]; let mut dn = 0usize; let mut v = n;
+            loop { digits[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; if v == 0 { break; } }
+            while dn > 0 { dn -= 1; path[plen] = digits[dn]; plen += 1; }
+            let open_msg = make_vfs_msg(vfs::VFS_OPEN, &[
+                path.as_ptr() as u64,
+                0x0c2u64 | open_cloexec, // O_RDWR|O_CREAT|O_EXCL [|O_CLOEXEC]
+                0o600u64,
+            ]);
+            // A new file always: a name somebody has taken is passed over (the pool is finite, so this ends).
+            match vfs_reply_val(&vfs::handle(&open_msg, pid)) { -17 => {} r => break (path, r) }
+        };
         if newfd < 0 {
             // The BO reference is ours and there is now nothing to give it to.
             drivers::drm_device_interface::bo_release_exported(backing.obj);
@@ -16013,7 +16373,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         }
         // The tmpfs fd table is keyed by TGID: vfs::handle canonicalises caller_pid
         // via sched::tgid_of, so the fd just opened lives in the *process* table,
-        // not this thread's. install_dmabuf_vmo/dmabuf_handle_of index the table
+        // not this thread's. install_dmabuf_vmo/dmabuf_obj_of index the table
         // directly (find_tbl, no remap), so they MUST be handed the same TGID — a
         // compositor issues PRIME from a render thread whose TID != TGID (this is
         // exactly why cosmic-comp's first few exports, on the main thread, worked
@@ -16027,9 +16387,9 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         } else { None };
         let installed = match sg_pages {
             Some(pages) => vfs::install_dmabuf_vmo_pages(vpid, newfd as usize, pages,
-                                                          backing.len, backing.obj, handle),
+                                                          backing.len, backing.obj),
             None => vfs::install_dmabuf_vmo(vpid, newfd as usize, backing.phys, n_pages,
-                                            backing.len, backing.obj, handle),
+                                            backing.len, backing.obj),
         };
         if !installed {
             // Never leak the ephemeral node/fd on the failure path: close the fd
@@ -16065,31 +16425,17 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         if arg == 0 || !validate_user_buf(arg, 12) { return -14; } // EFAULT
         let dfd = match sched::uaccess::read_user::<i32>(arg + 8) { Some(v) => v, None => return -14 };
         // Same TGID canonicalisation as HANDLE_TO_FD: the dmabuf fd lives in the
-        // process (TGID) table, but dmabuf_handle_of indexes it directly.
+        // process (TGID) table, but dmabuf_obj_of indexes it directly.
         let tgid = sched::tgid_of(pid);
-        let exporter_handle = match vfs::dmabuf_handle_of(tgid, dfd as usize) {
-            Some(h) => h,
-            None => return -22, // EINVAL
-        };
-        // A blob is reachable only by the open that owns a handle on it, so the
-        // importer needs a handle of its own (`prime_import_blob`); echoing the
-        // exporter's handle is right only for a dumb buffer, whose handles are
-        // global. The import is scoped to the calling open exactly as the
-        // export above is.
-        let open_id = match vfs::vfs_get_node_kind(pid, fd) {
-            Some(vfs::VnodeKind::DynamicDevice { open_id, .. }) => open_id,
-            _ => 0,
-        };
-        // A dumb / virgl 3D object gets a per-open alias the same way
-        // (`prime_import_dumb`): echoing the exporter's number let the
-        // importer's GEM_CLOSE retire the exporter's handle.
-        let obj = vfs::dmabuf_obj_of(tgid, dfd as usize);
-        let handle = obj
-            .and_then(|obj| drivers::drm_device_interface::prime_import_blob(obj, open_id))
-            .or_else(|| obj.and_then(|obj| drivers::drm_device_interface::prime_import_dumb(obj, open_id)))
-            .unwrap_or(exporter_handle);
+        let drm = match vfs::device_ref(pid, fd, DRM_MAJOR) { Ok(d) => d, Err(e) => return e };
+        let open_id = drm.open_id();
+        let Some(obj) = vfs::dmabuf_obj_of(tgid, dfd as usize) else { return -22 }; // EINVAL
+        // Handles belong to one open: the importer gets its own on the object,
+        // or the one it already has (`prime_import_blob`, `prime_import_dumb`).
+        let Some(handle) = drivers::drm_device_interface::prime_import_blob(obj, open_id)
+            .or_else(|| drivers::drm_device_interface::prime_import_dumb(obj, open_id)) else { return -22 };
         if FD_PROVENANCE_BT { prime_import_note(open_id, handle, user_backtrace(frame_ptr)); }
-        drivers::i915::ptecheck_fd_to_handle(dfd, open_id, obj, handle);
+        drivers::i915::ptecheck_fd_to_handle(dfd, open_id, Some(obj), handle);
         return if sched::uaccess::write_user(arg, handle) { 0 } else { -14 };
     }
 
@@ -16725,15 +17071,31 @@ fn sys_socket(domain: usize, sock_type: usize, protocol: usize) -> isize {
     publish_handle(pid, h as usize, 0)
 }
 
-/// The backing path a pathname `sockaddr_un` names, resolved like every other
+/// An AF_UNIX address read from the caller (once), with a pathname resolved.
+struct KUnixAddr { name: [u8; 108], len: usize, host: Option<KPath> }
+
+impl KUnixAddr {
+    fn for_server(&self) -> net_server::UnixAddr<'_> {
+        net_server::UnixAddr { name: self.name, len: self.len, host: self.host.as_ref().map(|k| k.bytes()) }
+    }
+}
+
+/// The message argument naming `ua`, which the caller keeps until the net
+/// server has answered.
+fn unix_addr_word(ua: &Option<net_server::UnixAddr<'_>>) -> u64 {
+    ua.as_ref().map_or(0, |u| u as *const net_server::UnixAddr as u64)
+}
+
+/// A `sockaddr_un` of the caller: its name and the backing path a pathname has, resolved like every other
 /// path the task passes: relative to its cwd, under its chroot, through alias
-/// mounts. `Ok(None)` for anything else (another family, an abstract or empty
-/// name, a short address), which the net server handles as before.
+/// mounts. An abstract name has no path; `Ok(None)` for anything else (another
+/// family, a short address). This is the only read of the name: the net server
+/// uses what is returned here.
 ///
 /// The net server used sun_path verbatim, as a host-absolute path, so a
 /// chrooted tmux (or ssh-agent, or dbus) bound `/tmp/tmux-0/default` in the
 /// host's /tmp, not its own, and a relative name never resolved at all.
-fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Result<Option<KPath>, isize> {
+fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Result<Option<KUnixAddr>, isize> {
     const AF_UNIX: u16 = 1;
     const SUN_PATH_MAX: usize = 108;
     if addrlen < 3 { return Ok(None); }
@@ -16741,13 +17103,17 @@ fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Resul
     // domain (netlink, inet), and only an AF_UNIX name is ours to resolve. An
     // unreadable address is left for the net server to report as EFAULT.
     let mut fam = [0u8; 2];
-    let fam_ok = with_current_address_space(|as_| as_.read_user_buf(addr_ptr, &mut fam)).unwrap_or(false);
-    if !fam_ok || u16::from_ne_bytes(fam) != AF_UNIX { return Ok(None); }
+    // Fault-tolerant copies: an address in a page not touched yet is as good
+    // as any other, and the net server would read it.
+    let read = |d: &mut [u8]| unsafe { sched::uaccess::copy_from_user(d.as_mut_ptr(), addr_ptr, d.len()) } == 0;
+    if !read(&mut fam) || u16::from_ne_bytes(fam) != AF_UNIX { return Ok(None); }
     let mut raw = [0u8; 2 + SUN_PATH_MAX];
     let n = addrlen.min(raw.len());
-    let ok = with_current_address_space(|as_| as_.read_user_buf(addr_ptr, &mut raw[..n])).unwrap_or(false);
-    if !ok { return Err(-14); }
-    if u16::from_ne_bytes([raw[0], raw[1]]) != AF_UNIX || raw[2] == 0 { return Ok(None); }
+    if !read(&mut raw[..n]) { return Err(-14); }
+    if u16::from_ne_bytes([raw[0], raw[1]]) != AF_UNIX { return Ok(None); }
+    let mut ua = KUnixAddr { name: [0; SUN_PATH_MAX], len: addrlen - 2, host: None };
+    ua.name[..n - 2].copy_from_slice(&raw[2..n]);
+    if raw[2] == 0 { return Ok(Some(ua)); }
     let name = &raw[2..n];
     let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
     // connect("/proc/self/fd/N") where N is an O_PATH descriptor of the socket
@@ -16757,24 +17123,23 @@ fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Resul
     if let Some((fd, below)) = proc_own_fd(name) {
         if below.is_empty() && fd < net_server::SOCK_FD_BASE {
             if let Some(host) = fd_host_path(fd) {
-                if !host.ends_with(b" (deleted)") { return Ok(Some(KPath::raw(&host))); }
+                if !host.ends_with(b" (deleted)") { ua.host = Some(KPath::raw(&host)); return Ok(Some(ua)); }
             }
         }
     }
     // Mount-namespace tasks: links resolve in namespace space (bind names the
     // node itself, so its final component is not followed).
-    Ok(Some(ns_follow_links_ex(KPath::from_ns(resolve_ns(name)?)?, follow)?))
+    ua.host = Some(ns_follow_links_ex(KPath::from_ns(resolve_ns(name)?)?, follow)?);
+    Ok(Some(ua))
 }
 
 /// NET_BIND / NET_CONNECT for `sockfd`, carrying the resolved pathname (see
-/// `unix_sockaddr_backing`) in args 3-4.
+/// `unix_sockaddr_backing`) in arg 3.
 fn net_addr_call(tag: u64, sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
     let host = match unix_sockaddr_backing(addr_ptr, addrlen, tag != net_server::NET_BIND) { Ok(h) => h, Err(e) => return e };
-    let (hp, hl) = match &host { Some(k) => (k.ptr() as u64, k.bytes().len() as u64), None => (0, 0) };
-    let msg = make_vfs_msg(tag, &[sockfd as u64, addr_ptr as u64, addrlen as u64, hp, hl]);
-    let r = net_reply_val(&net_server::handle(&msg, current_pid()));
-    drop(host);
-    r
+    let ua = host.as_ref().map(|k| k.for_server());
+    let msg = make_vfs_msg(tag, &[sockfd as u64, addr_ptr as u64, addrlen as u64, unix_addr_word(&ua)]);
+    net_reply_val(&net_server::handle(&msg, current_pid()))
 }
 
 fn sys_bind(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
@@ -17071,15 +17436,13 @@ fn sys_sendto(sockfd: usize, buf_ptr: usize, len: usize,
     let mut msg = make_vfs_msg(net_server::NET_SEND,
         &[sockfd as u64, buf_ptr as u64, len as u64,
           flags as u64, addr_ptr as u64, addrlen as u64]);
-    // A pathname AF_UNIX destination travels as its resolved host path
-    // (args 6-7), as for connect(): a chrooted sender reaches /dev/log.
+    // An AF_UNIX destination travels as read and resolved here (arg 6), as
+    // for connect(): a chrooted sender reaches /dev/log.
     let host = if addr_ptr != 0 && addrlen >= 3 && addrlen <= 128 {
         match unix_sockaddr_backing(addr_ptr, addrlen, true) { Ok(h) => h, Err(e) => return e }
     } else { None };
-    if let Some(k) = &host {
-        msg.data[48..56].copy_from_slice(&(k.ptr() as u64).to_le_bytes());
-        msg.data[56..64].copy_from_slice(&(k.bytes().len() as u64).to_le_bytes());
-    }
+    let ua = host.as_ref().map(|k| k.for_server());
+    msg.data[48..56].copy_from_slice(&unix_addr_word(&ua).to_le_bytes());
     let r = net_blocking_op(pid, sockfd, flags, true, &msg);
     sigpipe_if(sockfd, r, flags)
 }
@@ -17100,20 +17463,18 @@ fn sys_sendmsg(sockfd: usize, msghdr_ptr: usize, flags: usize) -> isize {
     let pid = current_pid();
     let mut msg = make_vfs_msg(net_server::NET_SENDMSG,
         &[sockfd as u64, msghdr_ptr as u64, flags as u64]);
-    // msg_name of a pathname AF_UNIX destination, as its resolved host path.
+    // msg_name of an AF_UNIX destination, as read and resolved here.
     let host = {
         let mut h = [0u8; 12];
-        let ok = with_current_address_space(|as_| as_.read_user_buf(msghdr_ptr, &mut h)).unwrap_or(false);
+        let ok = unsafe { sched::uaccess::copy_from_user(h.as_mut_ptr(), msghdr_ptr, h.len()) } == 0;
         let np = usize::from_ne_bytes(h[0..8].try_into().unwrap_or([0; 8]));
         let nl = u32::from_ne_bytes(h[8..12].try_into().unwrap_or([0; 4])) as usize;
         if ok && np != 0 && nl >= 3 && nl <= 128 {
             match unix_sockaddr_backing(np, nl, true) { Ok(h) => h, Err(e) => return e }
         } else { None }
     };
-    if let Some(k) = &host {
-        msg.data[48..56].copy_from_slice(&(k.ptr() as u64).to_le_bytes());
-        msg.data[56..64].copy_from_slice(&(k.bytes().len() as u64).to_le_bytes());
-    }
+    let ua = host.as_ref().map(|k| k.for_server());
+    msg.data[48..56].copy_from_slice(&unix_addr_word(&ua).to_le_bytes());
     let r = net_blocking_op(pid, sockfd, flags, true, &msg);
     if r > 0 { uxtrace("SND", pid, sockfd, r); }
     sigpipe_if(sockfd, r, flags)
@@ -17211,25 +17572,17 @@ fn sys_getpeername(sockfd: usize, addr_ptr: usize, addrlen_ptr: usize) -> isize 
 fn sys_socketpair(domain: usize, sock_type: usize, protocol: usize, sv_ptr: usize) -> isize {
     if !validate_user_buf(sv_ptr, 8) { return -14; } // int sv[2]
     let pid = current_pid();
-    let msg = make_vfs_msg(net_server::NET_SOCKETPAIR,
-        &[domain as u64, sock_type as u64, protocol as u64, sv_ptr as u64]);
+    let msg = make_vfs_msg(net_server::NET_SOCKETPAIR, &[domain as u64, sock_type as u64, protocol as u64]);
     let r = net_reply_val(&net_server::handle(&msg, pid));
     if r < 0 { return r; }
-    // The net server wrote the two socket handles; replace them with
-    // descriptors. Either failing closes both.
-    let (ha, hb) = match (sched::uaccess::read_user::<u32>(sv_ptr), sched::uaccess::read_user::<u32>(sv_ptr + 4)) {
-        (Some(a), Some(b)) => (a as usize, b as usize),
-        _ => return -14,
-    };
+    // The two socket handles, replaced with descriptors. Either failing
+    // closes both.
+    let (ha, hb) = (r as usize & 0xffff_ffff, r as usize >> 32);
     let fa = publish_handle(pid, ha, 0);
     if fa < 0 { close_handle(pid, hb); return fa; }
     let fb = publish_handle(pid, hb, 0);
     if fb < 0 { let _ = sys_close(fa as usize); return fb; }
-    let sv = [fa as u32, fb as u32];
-    let ok = with_current_address_space_mut(|as_| {
-        as_.write_user_buf(sv_ptr, unsafe { core::slice::from_raw_parts(sv.as_ptr() as *const u8, 8) })
-    }).unwrap_or(false);
-    if !ok { let _ = sys_close(fa as usize); let _ = sys_close(fb as usize); return -14; }
+    if !sched::uaccess::write_user(sv_ptr, [fa as u32, fb as u32]) { let _ = sys_close(fa as usize); let _ = sys_close(fb as usize); return -14; }
     0
 }
 
@@ -17370,8 +17723,8 @@ struct EpollInstance {
     /// COSMIC session that put `sys_epoll_wait` + `epoll_any_ready_nested` at
     /// 22.3% of all running guest CPU.
     hi:        u32,
-    /// `EPOLL_SEQ` value at creation: tells an `EpCache` that its slot now
-    /// holds another instance.
+    /// Its name, never used again (`ep_id`). What keeps an instance beyond one hold of `EPOLL_INSTANCES` keeps this and
+    /// finds the instance with `ep_at`.
     id:        u64,
 }
 
@@ -17383,7 +17736,31 @@ impl EpollInstance {
     }
 }
 
-/// Source of `EpollInstance::id` and `EpollInterest::mseq` (lane epollready).
+const EP_INDEX_BITS: u32 = MAX_EPOLL_INSTANCES.trailing_zeros();
+/// A new `EpollInstance::id` for slot `i`: the slot, and a count above it. Never 0.
+fn ep_id(i: usize) -> u64 {
+    static COUNT: AtomicU64 = AtomicU64::new(1);
+    COUNT.fetch_add(1, Ordering::Relaxed) << EP_INDEX_BITS | i as u64
+}
+/// The slot of instance `id`.
+fn ep_index(id: u64) -> usize { id as usize & (MAX_EPOLL_INSTANCES - 1) }
+/// Instance `id`, unless it is gone.
+fn ep_at(ep: &[EpollInstance], id: u64) -> Option<&EpollInstance> { ep.get(ep_index(id)).filter(|e| e.in_use && e.id == id) }
+fn ep_at_mut(ep: &mut [EpollInstance], id: u64) -> Option<&mut EpollInstance> { ep.get_mut(ep_index(id)).filter(|e| e.in_use && e.id == id) }
+/// Registration slot `i` of instance `id`. None: past the last one, or the instance is gone.
+fn ep_item(id: u64, i: usize) -> Option<EpollInterest> {
+    let ep = EPOLL_INSTANCES.lock();
+    ep_at(&ep, id).and_then(|e| e.interests[..(e.hi as usize).min(e.interests.len())].get(i).copied())
+}
+/// An event of `it` was reported at sequence `seq`: note it, and disarm a one-shot registration.
+fn ep_fired(id: u64, it: &EpollInterest, seq: Option<u64>) {
+    let mut ep = EPOLL_INSTANCES.lock();
+    let Some(x) = ep_at_mut(&mut ep, id).and_then(|e| e.interests.iter_mut().find(|x| x.is(it.fd, it.ofd))) else { return };
+    if let Some(s) = seq { x.last_seq = s; }
+    if it.events & EPOLLONESHOT != 0 { x.armed = false; }
+}
+
+/// Source of `EpollInterest::mseq` (lane epollready).
 static EPOLL_SEQ: AtomicU64 = AtomicU64::new(1);
 fn epoll_next_seq() -> u64 { EPOLL_SEQ.fetch_add(1, Ordering::Relaxed) }
 
@@ -17409,7 +17786,8 @@ const _: () = assert!(EPOLL_FD_BASE + MAX_EPOLL_FDS <= HANDLE_SPACE_END);
 #[derive(Clone, Copy)]
 struct EpollFdEntry {
     in_use: bool,
-    slot: u32,
+    /// `EpollInstance::id`.
+    inst: u64,
     /// Primary holder's FD_CLOEXEC (EPOLL_CLOEXEC, F_DUPFD_CLOEXEC, F_SETFD,
     /// close_range's CLOSE_RANGE_CLOEXEC): closed by execve (`epoll_exec_cloexec`).
     cloexec: bool,
@@ -17420,7 +17798,7 @@ struct EpollFdEntry {
 }
 
 impl EpollFdEntry {
-    const EMPTY: Self = Self { in_use: false, slot: 0, cloexec: false, tgid: 0, extra: 0 };
+    const EMPTY: Self = Self { in_use: false, inst: 0, cloexec: false, tgid: 0, extra: 0 };
 }
 
 /// A further holder of an epoll fd number (a fork child's copy).
@@ -17444,9 +17822,9 @@ impl EpollFdTable {
         self.extra.iter().find(|h| h.idx as usize == i && h.tgid == tgid).map(|h| h.cloexec)
     }
 
-    /// The instance slot behind number index `i`, if `tgid` holds it.
-    fn slot_for(&self, i: usize, tgid: u32) -> Option<usize> {
-        self.held(i, tgid).map(|_| self.t[i].slot as usize)
+    /// The instance behind number index `i`, if `tgid` holds it.
+    fn inst_for(&self, i: usize, tgid: u32) -> Option<u64> {
+        self.held(i, tgid).map(|_| self.t[i].inst)
     }
 
     fn set_cloexec(&mut self, i: usize, tgid: u32, v: bool) {
@@ -17455,9 +17833,9 @@ impl EpollFdTable {
         if let Some(h) = self.extra.iter_mut().find(|h| h.idx as usize == i && h.tgid == tgid) { h.cloexec = v; }
     }
 
-    /// A fresh entry for `slot`, held by `tgid` (the caller takes the
+    /// A fresh entry for instance `inst`, held by `tgid` (the caller takes the
     /// instance reference). None: the table is full.
-    fn alloc(&mut self, slot: usize, tgid: u32, cloexec: bool) -> Option<usize> {
+    fn alloc(&mut self, inst: u64, tgid: u32, cloexec: bool) -> Option<usize> {
         let i = match self.t.iter().position(|e| !e.in_use) {
             Some(i) => i,
             None => {
@@ -17466,7 +17844,7 @@ impl EpollFdTable {
                 self.t.len() - 1
             }
         };
-        self.t[i] = EpollFdEntry { in_use: true, slot: slot as u32, cloexec, tgid, extra: 0 };
+        self.t[i] = EpollFdEntry { in_use: true, inst, cloexec, tgid, extra: 0 };
         Some(i)
     }
 
@@ -17484,7 +17862,7 @@ impl EpollFdTable {
         if i >= self.t.len() || !self.t[i].in_use { return None; }
         if self.t[i].tgid == tgid {
             if self.t[i].extra == 0 {
-                let slot = self.t[i].slot as usize;
+                let slot = ep_index(self.t[i].inst);
                 self.t[i] = EpollFdEntry::EMPTY;
                 return Some(slot);
             }
@@ -17515,7 +17893,7 @@ impl EpollFdTable {
     /// whose creator is gone).
     fn any_holder_of(&self, slot: usize) -> Option<u32> {
         for (i, e) in self.t.iter().enumerate() {
-            if e.in_use && e.slot as usize == slot {
+            if e.in_use && ep_index(e.inst) == slot {
                 if e.tgid != 0 { return Some(e.tgid); }
                 if let Some(h) = self.extra.iter().find(|h| h.idx as usize == i) { return Some(h.tgid); }
             }
@@ -17531,22 +17909,22 @@ fn epoll_fd_index(epfd: usize) -> Option<usize> {
     if (EPOLL_FD_BASE..EPOLL_FD_BASE + MAX_EPOLL_FDS).contains(&epfd) { Some(epfd - EPOLL_FD_BASE) } else { None }
 }
 
-/// Resolve an epoll fd to its instance slot, or None if out of range/closed
+/// Resolve an epoll fd to its instance, or None if out of range/closed
 /// (by anyone). Readiness/tag helpers that do not act for a caller use this;
-/// everything a caller does through the number goes via `epoll_slot_for`.
-fn epoll_slot_of(epfd: usize) -> Option<usize> {
+/// everything a caller does through the number goes via `epoll_inst_for`.
+fn epoll_inst_of(epfd: usize) -> Option<u64> {
     let i = epoll_fd_index(epfd)?;
     let t = EPOLL_FDS.lock();
     let e = *t.t.get(i)?;
-    if e.in_use { Some(e.slot as usize) } else { None }
+    if e.in_use { Some(e.inst) } else { None }
 }
 
-/// Resolve an epoll fd to its instance slot for thread group `tgid`: None
+/// Resolve an epoll fd to its instance for thread group `tgid`: None
 /// (EBADF) unless `tgid` holds the number — it created it, dup'd it, or
 /// inherited it across fork.
-fn epoll_slot_for(epfd: usize, tgid: u32) -> Option<usize> {
+fn epoll_inst_for(epfd: usize, tgid: u32) -> Option<u64> {
     let i = epoll_fd_index(epfd)?;
-    EPOLL_FDS.lock().slot_for(i, tgid)
+    EPOLL_FDS.lock().inst_for(i, tgid)
 }
 
 /// fork/vfork: the child (`child`, its own thread group) gets a copy of
@@ -17644,14 +18022,14 @@ fn epoll_fcntl(epfd: usize, cmd: usize, arg: usize) -> isize {
             if arg >= vfs::fd_limit(sched::current_pid()) { return -22; } // EINVAL
             let mut ep = EPOLL_INSTANCES.lock();
             let mut t = EPOLL_FDS.lock();
-            let slot = match t.slot_for(i, tgid) { Some(s) => s, None => return -9 };
-            if !ep[slot].in_use { return -9; }
-            match t.alloc(slot, tgid, cmd == F_DUPFD_CLOEXEC) {
-                Some(n) => { ep[slot].refs += 1; (EPOLL_FD_BASE + n) as isize }
+            let inst = match t.inst_for(i, tgid) { Some(s) => s, None => return -9 };
+            let Some(e) = ep_at_mut(&mut ep, inst) else { return -9 };
+            match t.alloc(inst, tgid, cmd == F_DUPFD_CLOEXEC) {
+                Some(n) => { e.refs += 1; (EPOLL_FD_BASE + n) as isize }
                 None => -24, // EMFILE
             }
         }
-        _ => if EPOLL_FDS.lock().held(i, tgid).is_some() { 0 } else { -9 }, // F_GETFL/F_SETFL
+        _ => if EPOLL_FDS.lock().held(i, tgid).is_some() { fcntl_rest(cmd) } else { -9 }, // F_GETFL/F_SETFL among them
     }
 }
 
@@ -17662,10 +18040,10 @@ fn epoll_dup_into(h: usize, src: u32, dst: u32, cloexec: bool) -> isize {
     let i = match epoll_fd_index(h) { Some(i) => i, None => return -9 };
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
-    let slot = match t.slot_for(i, src) { Some(s) => s, None => return -9 };
-    if !ep[slot].in_use { return -9; }
-    match t.alloc(slot, dst, cloexec) {
-        Some(n) => { ep[slot].refs += 1; (EPOLL_FD_BASE + n) as isize }
+    let inst = match t.inst_for(i, src) { Some(s) => s, None => return -9 };
+    let Some(e) = ep_at_mut(&mut ep, inst) else { return -9 };
+    match t.alloc(inst, dst, cloexec) {
+        Some(n) => { e.refs += 1; (EPOLL_FD_BASE + n) as isize }
         None => -24, // EMFILE
     }
 }
@@ -17708,7 +18086,7 @@ fn epoll_children(ep: &[EpollInstance], s: usize, out: &mut alloc::vec::Vec<usiz
     if !inst.in_use { return; }
     for it in inst.interests[..(inst.hi as usize).min(inst.interests.len())].iter() {
         if it.in_use && is_epoll_handle(it.fd as usize) {
-            if let Some(c) = epoll_slot_of(it.fd as usize) { out.push(c); }
+            if let Some(c) = epoll_inst_of(it.fd as usize) { out.push(ep_index(c)); }
         }
     }
 }
@@ -17788,7 +18166,7 @@ fn epoll_fd_drop(i: usize, tgid: u32) -> isize {
     match t.drop_holder(i, tgid) {
         None => -9, // EBADF
         Some(usize::MAX) => {
-            let slot = t.t[i].slot as usize;
+            let slot = ep_index(t.t[i].inst);
             if ep[slot].owner_tgid == tgid { epoll_rehome(&mut ep[slot], slot, &t, tgid); }
             0
         }
@@ -17811,7 +18189,7 @@ fn epoll_fd_drop(i: usize, tgid: u32) -> isize {
 /// applet compositor, nested in calloop's, x86_64 virgl).
 fn epoll_renest(ep: &mut [EpollInstance], t: &EpollFdTable, h: usize, slot: usize) {
     let alias = if ep.get(slot).map_or(false, |s| s.in_use) {
-        t.t.iter().position(|e| e.in_use && e.slot as usize == slot).map(|j| EPOLL_FD_BASE + j)
+        t.t.iter().position(|e| e.in_use && ep_index(e.inst) == slot).map(|j| EPOLL_FD_BASE + j)
     } else { None };
     let mut changed = false;
     for inst in ep.iter_mut() {
@@ -17835,7 +18213,7 @@ fn epoll_renest(ep: &mut [EpollInstance], t: &EpollFdTable, h: usize, slot: usiz
 /// number on it: name a surviving holder as the owner, whose fd table the
 /// number-keyed (ofd 0) registrations and the holder search start from.
 fn epoll_rehome(inst: &mut EpollInstance, slot: usize, t: &EpollFdTable, gone: u32) {
-    let still = t.t.iter().enumerate().any(|(i, e)| e.in_use && e.slot as usize == slot && t.held(i, gone).is_some());
+    let still = t.t.iter().enumerate().any(|(i, e)| e.in_use && ep_index(e.inst) == slot && t.held(i, gone).is_some());
     if still { return; }
     if let Some(h) = t.any_holder_of(slot) { inst.owner_tgid = h; inst.owner_pid = h; }
 }
@@ -17908,7 +18286,7 @@ fn dump_epoll_census() {
             for (i, inst) in ep.iter().enumerate() {
                 if !inst.in_use { continue; }
                 ps("[EPI] s="); pn(i); ps(" tgid="); pn(inst.owner_tgid as usize); ps(" epfd=");
-                for (j, e) in t.t.iter().enumerate() { if e.in_use && e.slot as usize == i { pn(EPOLL_FD_BASE + j); ps(","); } }
+                for (j, e) in t.t.iter().enumerate() { if e.in_use && ep_index(e.inst) == i { pn(EPOLL_FD_BASE + j); ps(","); } }
                 ps(" :");
                 for it in inst.interests[..inst.hi as usize].iter() {
                     if !it.in_use { continue; }
@@ -17985,14 +18363,15 @@ fn sys_epoll_create1(flags: usize) -> isize {
         }
         None => { drop(t); drop(ep); report_epoll_full("instance", MAX_EPOLL_INSTANCES); return -23; } // ENFILE: global table
     };
-    match t.alloc(i, pid, flags & EPOLL_CLOEXEC != 0) {
+    let id = ep_id(i);
+    match t.alloc(id, pid, flags & EPOLL_CLOEXEC != 0) {
         Some(fd_idx) => {
             ep[i] = EpollInstance::empty();
             ep[i].in_use    = true;
             ep[i].owner_pid  = pid;
             ep[i].owner_tgid = pid;
             ep[i].refs      = 1;
-            ep[i].id        = epoll_next_seq();
+            ep[i].id        = id;
             drop(t); drop(ep);
             publish_handle(current_pid(), fd_idx + EPOLL_FD_BASE, 0)
         }
@@ -18028,7 +18407,7 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     // Linux's `do_epoll_ctl` order: EBADF for either fd, EPERM for a target
     // that cannot be polled, EINVAL for an epfd that is not an epoll fd or a
     // target that is the instance itself, then the op's own EEXIST/ENOENT.
-    let ep_slot = epoll_slot_for(epfd, tgid);
+    let ep_slot = epoll_inst_for(epfd, tgid);
     if ep_slot.is_none() && (epoll_fd_index(epfd).is_some() || fd_open_ofd(tgid, epfd).is_none()) {
         return -9; // EBADF
     }
@@ -18044,8 +18423,8 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     if op == CTL_ADD && fd < net_server::SOCK_FD_BASE && vfs::fd_epoll_eperm(tgid, fd) {
         return epoll_ctl_err(tgid, op, fd, -1);
     }
-    let slot = match ep_slot { Some(s) => s, None => return -22 }; // EINVAL: not an epoll fd
-    if epoll_slot_for(fd, tgid) == Some(slot) { return -22; } // EINVAL: the instance itself
+    let inst_id = match ep_slot { Some(s) => s, None => return -22 }; // EINVAL: not an epoll fd
+    if epoll_inst_for(fd, tgid) == Some(inst_id) { return -22; } // EINVAL: the instance itself
     // EPOLLEXCLUSIVE (Linux `do_epoll_ctl`): not on MOD, not on an epoll
     // target, and only with EPOLLIN/OUT/ERR/HUP/WAKEUP/ET beside it.
     let target_ep = is_epoll_handle(fd);
@@ -18054,17 +18433,17 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
         if op == CTL_ADD && (target_ep || ev.0 & !EPOLLEXCLUSIVE_OK != 0) { return -22; }
     }
     let mut ep = EPOLL_INSTANCES.lock();
-    if !ep[slot].in_use { return -9; }
+    if ep_at(&ep, inst_id).is_none() { return -9; }
     // ELOOP: an ADD of an epoll fd that would close a cycle of instances or
     // make a chain longer than EP_MAX_NESTS links (checked before EEXIST, as
     // Linux does).
     if op == CTL_ADD && target_ep {
-        if let Some(to) = epoll_slot_of(fd) {
-            if epoll_loop_check(&ep[..], slot, to) { drop(ep); return -40; }
+        if let Some(to) = epoll_inst_of(fd) {
+            if epoll_loop_check(&ep[..], ep_index(inst_id), ep_index(to)) { drop(ep); return -40; }
         }
     }
 
-    let inst = &mut ep[slot];
+    let inst = &mut ep[ep_index(inst_id)];
     let cur = inst.interests[..inst.hi as usize].iter().position(|i| i.is(fd as i32, ofd));
     let r = match (op, cur) {
         (CTL_ADD, Some(_)) => -17, // EEXIST
@@ -18139,7 +18518,7 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
         // bit-only versions widened unrelated parkers' masks and let the new
         // fd's wakes through to them (desktop: ~60 % of useless epoll wakes,
         // a ring naming bits no registration has).
-        let self_key = epoll_self_key(slot);
+        let self_key = epoll_self_key(inst_id);
         if cur != 0 {
             sched::wake_poll_key(self_key);
         } else {
@@ -18261,7 +18640,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
     if !validate_user_buf(events_ptr, maxevents * EPOLL_EVENT_SIZE) { return -14; }
 
     // Held by the caller's thread group: its creator, a dup, or a fork copy.
-    let slot = match epoll_slot_for(epfd, ep_cur()) {
+    let inst = match epoll_inst_for(epfd, ep_cur()) {
         Some(s) => s,
         None => return -9, // EBADF
     };
@@ -18282,7 +18661,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         // crossterm's `read_position_raw`'s `Err(_) => {}` loop arm), an
         // effectively permanent hang from the caller's perspective.
         let ep = EPOLL_INSTANCES.lock();
-        if !ep[slot].in_use { return -9; }
+        if ep_at(&ep, inst).is_none() { return -9; }
     }
 
     // EPOLLET (edge-triggered) fires only when the object's per-event seq
@@ -18300,7 +18679,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         else if !infinite && deadline - now <= 2_000_000 { gd_inc(K_EP_SHORT); }
     }
     if EPOLL_READY.load(Ordering::Relaxed) {
-        return epoll_wait_ready(pid, epfd, slot, events_ptr, maxevents, infinite, deadline);
+        return epoll_wait_ready(pid, epfd, inst, events_ptr, maxevents, infinite, deadline);
     }
     let mut gd_woke = 0u64;
     loop {
@@ -18318,16 +18697,16 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         // event has fired (n > 0), in which case we return before using `mask`,
         // so whenever we reach the park `mask` has seen every armed interest.
         let mut set = sched::PollSet::new();
-        set.add_key(epoll_self_key(slot)); // epoll_ctl wakes it by this key
-        // Re-read the high-water mark on every pass: a CLONE_THREAD sibling
+        set.add_key(epoll_self_key(inst)); // epoll_ctl wakes it by this key
+        // The end of the list is read anew each time: a CLONE_THREAD sibling
         // sharing this epoll fd may epoll_ctl(ADD) while we are blocked below,
         // and the new interest must be visible to the next probe.
-        let hi = { EPOLL_INSTANCES.lock()[slot].hi as usize };
-        for i in 0..hi {
+        let mut i = 0;
+        while let Some(interest) = ep_item(inst, i) {
             if n >= maxevents { break; }
-            let interest = { EPOLL_INSTANCES.lock()[slot].interests[i] };
+            i += 1;
             if !interest.in_use || !interest.armed { continue; }
-            let (cur, seq, tag) = probe_interest(pid, slot, &interest, 0);
+            let (cur, seq, tag) = probe_interest(pid, inst, &interest, 0);
             if CHURN_STATS && tag.bits == sched::POLL_TAG_ALL { churn_all_tag_note(pid, interest.fd as usize); }
             poll_set_add(&mut set, pid, &tag, 0);
             let et = interest.events & EPOLLET != 0;
@@ -18352,12 +18731,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
                     return -14;
                 }
                 if gd_stats() { gd_fd(interest.fd as usize, 0); }
-                let mut ep = EPOLL_INSTANCES.lock();
-                if let Some(j) = ep[slot].interests.iter()
-                    .position(|x| x.is(interest.fd, interest.ofd)) {
-                    if let Some(s) = seq { ep[slot].interests[j].last_seq = s; }
-                    if interest.events & EPOLLONESHOT != 0 { ep[slot].interests[j].armed = false; }
-                }
+                ep_fired(inst, &interest, seq);
                 n += 1;
             }
         }
@@ -18382,7 +18756,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         if gd_stats() && (set.mask() == 0 || set.mask() == sched::POLL_TAG_ALL) { gd_inc(K_PARKALL); }
         sched::block_on_poll_prepare_set(if infinite { u64::MAX } else { deadline }, &set);
         if poll_gen() != gen0
-            || epoll_any_ready(pid, slot) || interrupted()
+            || epoll_any_ready(pid, inst) || interrupted()
             || (!infinite && monotonic_ns() >= deadline) {
             sched::block_on_poll_cancel();
             continue;
@@ -18495,13 +18869,13 @@ impl EpEnt {
 /// or an ADD (both seen by the diff) — the invariant the ready list rests on.
 #[derive(Clone)]
 struct EpKids {
-    slot: usize,
+    /// `EpollInstance::id`.
     inst: u64,
     ents: alloc::vec::Vec<EpEnt>,
 }
 
 /// A thread's epoll snapshot of one instance, valid while its listener id is
-/// `lid` and the instance in `slot` is `inst`.
+/// `lid`.
 struct EpCache {
     /// `EP_MAGIC` while the box is live, and the owner's
     /// `sched::current_slot_tag()` at creation (lane piepollsrc): a torn
@@ -18511,7 +18885,6 @@ struct EpCache {
     /// The per-call `cand`/`recheck`/`changed` vectors while the thread sleeps
     /// (a thread killed asleep is reaped without unwinding; see `ep_cache_put`).
     scratch: (alloc::vec::Vec<bool>, alloc::vec::Vec<u32>, alloc::vec::Vec<u32>),
-    slot:  usize,
     inst:  u64,
     lid:   u32,
     ents:  alloc::vec::Vec<EpEnt>,
@@ -18541,7 +18914,6 @@ struct EpCache {
 
 /// A kept snapshot of another instance (`EpCache::others`).
 struct EpSnap {
-    slot:  usize,
     inst:  u64,
     ents:  alloc::vec::Vec<EpEnt>,
     carry: sched::WakeRing,
@@ -18657,12 +19029,11 @@ fn ep_diff(ents: &mut alloc::vec::Vec<EpEnt>, interests: &[EpollInterest], hi: u
 }
 
 /// Diff a nested registration's kids against its inner instance (`ep` held).
-/// A slot that holds another instance now starts the kids over.
 /// None: no memory for the kids (one that is ready may be missing from them).
 fn ep_diff_kids(k: &mut EpKids, ep: &[EpollInstance]) -> Option<bool> {
-    let Some(inner) = ep.get(k.slot) else { k.ents.clear(); return Some(true); };
-    if inner.id != k.inst { k.ents.clear(); k.inst = inner.id; }
-    let hi = if inner.in_use { (inner.hi as usize).min(inner.interests.len()) } else { 0 };
+    // Gone: the registration is probed whole, which finds what its fd names now.
+    let Some(inner) = ep_at(ep, k.inst) else { k.ents.clear(); return Some(true); };
+    let hi = (inner.hi as usize).min(inner.interests.len());
     ep_diff(&mut k.ents, &inner.interests, hi, None)
 }
 
@@ -18671,7 +19042,7 @@ fn ep_diff_kids(k: &mut EpKids, ep: &[EpollInstance]) -> Option<bool> {
 /// instance wakes its own tag bit-only, so that bit counts as a hit too.
 fn ep_kids_need(k: &EpKids, ring: Option<&sched::WakeRing>) -> bool {
     if let Some(r) = ring {
-        if r.tags & epoll_self_tag(k.slot) != 0 || r.keys().contains(&epoll_self_key(k.slot)) { return true; }
+        if r.tags & epoll_self_tag(k.inst) != 0 || r.keys().contains(&epoll_self_key(k.inst)) { return true; }
     }
     k.ents.iter().any(|e| e.used && e.armed
         && (!e.known || e.ready || ep_always(&e.tag) || ring.map_or(false, |r| ep_hit(&e.tag, r))))
@@ -18683,7 +19054,7 @@ fn ep_kids_need(k: &EpKids, ring: Option<&sched::WakeRing>) -> bool {
 fn ep_filter_add(set: &mut sched::PollSet, pid: u32, e: &EpEnt) {
     match &e.kids {
         Some(k) => {
-            set.add_key(epoll_self_key(k.slot)); // epoll_ctl wakes it by this key
+            set.add_key(epoll_self_key(k.inst)); // epoll_ctl wakes it by this key
             for x in k.ents.iter() {
                 if x.used && x.armed && x.known { poll_set_add(set, pid, &x.tag, 1); }
             }
@@ -18708,15 +19079,11 @@ fn ep_eval_kids(pid: u32, k: &mut EpKids, full: bool, ring: Option<&sched::WakeR
         if !(full || !x.known || x.ready || ep_always(&x.tag) || ring.map_or(false, |r| ep_hit(&x.tag, r))) {
             continue;
         }
-        let it = {
-            let ep = EPOLL_INSTANCES.lock();
-            if ep[k.slot].id != k.inst || j >= ep[k.slot].interests.len() { break; } // the next diff
-            ep[k.slot].interests[j]
-        };
+        let Some(it) = ep_item(k.inst, j) else { break }; // the next diff
         let x = &mut k.ents[j];
         if !it.in_use || !it.armed || it.fd != x.fd || it.ofd != x.ofd { continue; } // the next diff
         sched::wakestat::EP_INNER.fetch_add(1, Relaxed);
-        let (cur, seq, tag) = probe_interest(pid, k.slot, &it, 1);
+        let (cur, seq, tag) = probe_interest(pid, k.inst, &it, 1);
         // A twice-nested kid's answer is keyless: a ctl below it may add a
         // key whose bit it already has (see `EpCache::cgen`).
         let ch = !x.known || x.tag != tag || (nested_stale && tag.nested != 0);
@@ -18733,7 +19100,7 @@ fn ep_eval_kids(pid: u32, k: &mut EpKids, full: bool, ring: Option<&sched::WakeR
 /// mark the kids it would have probed `ready`, so the next call probes them
 /// although the wakes that named them are gone with this pass's ring.
 fn ep_kids_defer(k: &mut EpKids, full: bool, ring: Option<&sched::WakeRing>) {
-    let self_hit = ring.map_or(false, |r| r.tags & epoll_self_tag(k.slot) != 0);
+    let self_hit = ring.map_or(false, |r| r.tags & epoll_self_tag(k.inst) != 0);
     for x in k.ents.iter_mut() {
         if x.used && x.armed && (full || self_hit || ring.map_or(false, |r| ep_hit(&x.tag, r))) {
             x.ready = true;
@@ -18741,12 +19108,12 @@ fn ep_kids_defer(k: &mut EpKids, full: bool, ring: Option<&sched::WakeRing>) {
     }
 }
 
-/// The instance slot a nested registration's fd names now (as its probe
+/// The instance a nested registration's fd names now (as its probe
 /// resolves it), or None when it is no epoll fd (any more).
-fn ep_nested_slot(pid: u32, it: &EpollInterest) -> Option<usize> {
+fn ep_nested_inst(pid: u32, it: &EpollInterest) -> Option<u64> {
     if it.ofd != 0 || it.ptgid != 0 { return None; }
     let h = vfs::resolve_fd(pid, it.fd as usize);
-    if is_epoll_handle(h) { epoll_slot_of(h) } else { None }
+    if is_epoll_handle(h) { epoll_inst_of(h) } else { None }
 }
 
 /// epoll_wait on the ready-list path (see above). Same contract as the loop
@@ -18760,8 +19127,8 @@ fn ep_vec_sane<T>(v: &alloc::vec::Vec<T>) -> bool {
 
 const EP_MAGIC: u64 = 0x4570_4361_6368_6531;
 
-fn ep_cache_new(slot: usize, lid: u32) -> alloc::boxed::Box<EpCache> {
-    alloc::boxed::Box::new(EpCache { magic: EP_MAGIC, owner: sched::current_slot_tag(), slot, inst: 0, lid,
+fn ep_cache_new(inst: u64, lid: u32) -> alloc::boxed::Box<EpCache> {
+    alloc::boxed::Box::new(EpCache { magic: EP_MAGIC, owner: sched::current_slot_tag(), inst, lid,
                                      ents: alloc::vec::Vec::new(), carry: sched::WakeRing::EMPTY, cgen: 0,
                                      others: alloc::vec::Vec::new(), scratch: Default::default() })
 }
@@ -18770,14 +19137,13 @@ fn ep_cache_sane(c: &EpCache) -> bool {
     ep_vec_sane(&c.ents) && ep_vec_sane(&c.others) && c.others.iter().all(|o| ep_vec_sane(&o.ents))
 }
 
-fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxevents: usize,
+fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxevents: usize,
                     infinite: bool, deadline: u64) -> isize {
     use core::sync::atomic::Ordering::Relaxed;
     use sched::wakestat as ws;
     ws::EP_CALLS.fetch_add(1, Relaxed);
-    let self_tag = epoll_self_tag(slot);
+    let self_tag = epoll_self_tag(inst);
     let (cbox, lst) = sched::poll_listen_enter();
-    let inst_id = { EPOLL_INSTANCES.lock()[slot].id };
     let fresh = cbox.is_none();
     let mut c: alloc::boxed::Box<EpCache> = match cbox.and_then(|b| b.downcast::<EpCache>().ok()) {
         Some(c) if c.magic == EP_MAGIC && c.owner == sched::current_slot_tag() && ep_cache_sane(&c) => c,
@@ -18796,21 +19162,21 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
             mmap_print_dec(pid as usize);
             serial_print_str("\n");
             core::mem::forget(c);
-            ep_cache_new(slot, 0)
+            ep_cache_new(0, 0)
         }
-        None => ep_cache_new(slot, 0),
+        None => ep_cache_new(0, 0),
     };
     // Another instance than the snapshot's, under the same listener: swap in
     // a kept snapshot of it if there is one (the current one is kept).
     if let Some((id, _)) = &lst {
-        if c.lid == *id && !(c.slot == slot && c.inst == inst_id) {
-            if let Some(k) = c.others.iter().position(|o| o.slot == slot && o.inst == inst_id) {
+        if c.lid == *id && c.inst != inst {
+            if let Some(k) = c.others.iter().position(|o| o.inst == inst) {
                 let o = c.others.remove(k);
-                let prev = EpSnap { slot: c.slot, inst: c.inst,
+                let prev = EpSnap { inst: c.inst,
                                     ents: core::mem::replace(&mut c.ents, o.ents),
                                     carry: core::mem::replace(&mut c.carry, o.carry),
                                     cgen: c.cgen };
-                c.slot = o.slot; c.inst = o.inst; c.cgen = o.cgen;
+                c.inst = o.inst; c.cgen = o.cgen;
                 if prev.inst != 0 { c.others.push(prev); }
             }
         }
@@ -18820,7 +19186,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
     let mut lid;
     let mut listen_all; // the listener's filter is still ALL (no set yet)
     match lst {
-        Some((id, ring)) if c.slot == slot && c.inst == inst_id && c.lid == id => {
+        Some((id, ring)) if c.inst == inst && c.lid == id => {
             ep_share(&mut c.others, &ring);
             let mut r = core::mem::replace(&mut c.carry, sched::WakeRing::EMPTY);
             ep_merge(&mut r, &ring);
@@ -18831,7 +19197,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
             // Per-thread-group miss census by cause (/proc/sysstat pseudo
             // rows, `sched::sysacct::NR_EPOLL_MISS_*`).
             let cause = if fresh { sched::sysacct::NR_EPOLL_MISS_FIRST }
-                else if c.slot != slot || c.inst != inst_id { sched::sysacct::NR_EPOLL_MISS_INST }
+                else if c.inst != inst { sched::sysacct::NR_EPOLL_MISS_INST }
                 else { sched::sysacct::NR_EPOLL_MISS_OFF };
             sched::sysacct::note(sched::current_tgid(), cause);
             // Still listening under the snapshot's id: keep the snapshot (of
@@ -18841,7 +19207,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
             let keep = match &lst {
                 Some((id, ring)) if c.lid == *id && c.inst != 0 && c.ents.iter().any(|e| e.used) => {
                     ep_share(&mut c.others, ring);
-                    let mut prev = EpSnap { slot: c.slot, inst: c.inst,
+                    let mut prev = EpSnap { inst: c.inst,
                                             ents: core::mem::take(&mut c.ents),
                                             carry: core::mem::replace(&mut c.carry, sched::WakeRing::EMPTY),
                                             cgen: c.cgen };
@@ -18857,7 +19223,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                 }
                 _ => None,
             };
-            c.slot = slot; c.inst = inst_id; c.ents.clear(); c.carry = sched::WakeRing::EMPTY;
+            c.inst = inst; c.ents.clear(); c.carry = sched::WakeRing::EMPTY;
             lid = match keep {
                 Some(id) => id,
                 None => { c.others.clear(); sched::poll_listen_begin(None) }
@@ -18884,14 +19250,9 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
         // and MODified registrations are (re-)probed; removed ones dropped.
         {
             let ep = EPOLL_INSTANCES.lock();
-            let inst = &ep[slot];
-            if inst.id != c.inst {
-                // The slot holds another instance now (the fd was closed
-                // under us): start over.
-                c.ents.clear(); c.inst = inst.id; why = EpWhy::All;
-            }
-            let hi = if inst.in_use { (inst.hi as usize).min(inst.interests.len()) } else { 0 };
-            if ep_diff(&mut c.ents, &inst.interests, hi, Some(&mut cand)).is_none() { oom = true; }
+            // Gone (its last fd was closed under us): nothing is registered.
+            let items: &[EpollInterest] = ep_at(&ep, inst).map_or(&[], |e| &e.interests[..(e.hi as usize).min(e.interests.len())]);
+            if ep_diff(&mut c.ents, items, items.len(), Some(&mut cand)).is_none() { oom = true; }
             // Nested registrations: diff their kids too (no probe, no IPC);
             // a new or MODified kid makes the registration a candidate.
             let kids_on = EPOLL_KIDS.load(Relaxed);
@@ -18899,9 +19260,9 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                 if oom { break; }
                 let e = &mut c.ents[i];
                 if !kids_on || !e.used || !e.known || e.tag.nested == 0 { continue; }
-                let ks = e.tag.nested as usize - 1;
+                let ks = e.tag.nested;
                 let k = e.kids.get_or_insert_with(|| alloc::boxed::Box::new(
-                    EpKids { slot: ks, inst: 0, ents: alloc::vec::Vec::new() }));
+                    EpKids { inst: ks, ents: alloc::vec::Vec::new() }));
                 match ep_diff_kids(k, &ep[..]) { Some(ch) => if ch { cand[i] = true; }, None => oom = true }
             }
         }
@@ -18953,19 +19314,15 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                 c.ents[i].ready = true;
                 continue;
             }
-            let it = {
-                let ep = EPOLL_INSTANCES.lock();
-                if ep[slot].id != c.inst || i >= ep[slot].interests.len() { continue; }
-                ep[slot].interests[i]
-            };
+            let Some(it) = ep_item(inst, i) else { continue };
             let (efd, eofd) = (c.ents[i].fd, c.ents[i].ofd);
             if !it.in_use || !it.armed || it.fd != efd || it.ofd != eofd { continue; } // the next diff sees it
             ws::EP_PROBES.fetch_add(1, Relaxed);
             // A nested registration with kids: probe only the kids a wake or
             // their own state names (see `EpKids`), while its fd still names
             // that instance; else forget the kids and probe it whole.
-            if let Some(ks) = c.ents[i].kids.as_ref().map(|k| k.slot) {
-                if ep_nested_slot(pid, &it) != Some(ks) { c.ents[i].kids = None; }
+            if let Some(ks) = c.ents[i].kids.as_ref().map(|k| k.inst) {
+                if ep_nested_inst(pid, &it) != Some(ks) { c.ents[i].kids = None; }
             }
             if let Some(k) = c.ents[i].kids.as_mut() {
                 let ring = match &why_now { EpWhy::Ring(r) => Some(r), _ => None };
@@ -18988,18 +19345,14 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                     }
                     if gd_stats() { gd_fd(it.fd as usize, 0); }
                     if it.events & EPOLLONESHOT != 0 {
-                        let mut ep = EPOLL_INSTANCES.lock();
-                        if let Some(j) = ep[slot].interests.iter().position(|x| x.is(it.fd, it.ofd)) {
-                            ep[slot].interests[j].armed = false;
-                        }
-                        drop(ep);
+                        ep_fired(inst, &it, None);
                         c.ents[i].armed = false;
                     }
                     n += 1;
                 }
                 continue;
             }
-            let (cur, seq, tag) = probe_interest(pid, slot, &it, 0);
+            let (cur, seq, tag) = probe_interest(pid, inst, &it, 0);
             if CHURN_STATS && tag.bits == sched::POLL_TAG_ALL { churn_all_tag_note(pid, it.fd as usize); }
             let e = &mut c.ents[i];
             if !e.known || e.tag != tag || (nested_stale && tag.nested != 0) {
@@ -19020,12 +19373,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                     efault = true; c.ents[i].ready = true; break;
                 }
                 if gd_stats() { gd_fd(it.fd as usize, 0); }
-                let mut ep = EPOLL_INSTANCES.lock();
-                if let Some(j) = ep[slot].interests.iter().position(|x| x.is(it.fd, it.ofd)) {
-                    if let Some(s) = seq { ep[slot].interests[j].last_seq = s; }
-                    if it.events & EPOLLONESHOT != 0 { ep[slot].interests[j].armed = false; }
-                }
-                drop(ep);
+                ep_fired(inst, &it, seq);
                 if it.events & EPOLLONESHOT != 0 { c.ents[i].armed = false; }
                 n += 1;
             }
@@ -19039,7 +19387,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
         ws::EP_PROBE_NS.fetch_add(t_filt.saturating_sub(t_probe), Relaxed);
         if dirty || listen_all {
             let mut set = sched::PollSet::new();
-            set.add_key(epoll_self_key(slot)); // epoll_ctl wakes it by this key
+            set.add_key(epoll_self_key(inst)); // epoll_ctl wakes it by this key
             for e in c.ents.iter_mut() {
                 e.filt = e.used && e.armed && e.known;
                 if let Some(k) = e.kids.as_mut() {
@@ -19049,7 +19397,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
             }
             // The kept snapshots' registrations stay covered (see `others`).
             for o in c.others.iter() {
-                set.add_key(epoll_self_key(o.slot));
+                set.add_key(epoll_self_key(o.inst));
                 for e in o.ents.iter() {
                     if e.filt { ep_filter_add(&mut set, pid, e); }
                 }
@@ -19158,9 +19506,9 @@ fn epoll_wait_ready(pid: u32, epfd: usize, slot: usize, events_ptr: usize, maxev
                         mmap_print_dec(pid as usize);
                         serial_print_str(if c.magic != EP_MAGIC { " torn\n" } else { " foreign\n" });
                         core::mem::forget(c);
-                        ep_cache_new(slot, lid)
+                        ep_cache_new(inst, lid)
                     }
-                    None => ep_cache_new(slot, lid),
+                    None => ep_cache_new(inst, lid),
                 };
                 (cand, recheck, changed) = core::mem::take(&mut c.scratch);
                 woke = true;
@@ -19258,7 +19606,7 @@ fn fd_open_ofd(tgid: u32, fd: usize) -> Option<u32> {
     else if fd <= 2 { vfs::fd_ofd(tgid, fd) }
     else if fd < net_server::SOCK_FD_BASE { vfs::fd_ofd(tgid, fd) }
     else if fd < EPOLL_FD_BASE { net_server::fd_ofd(tgid, fd) }
-    else if epoll_fd_index(fd).is_some() { epoll_slot_for(fd, tgid).map(|_| 0) }
+    else if epoll_fd_index(fd).is_some() { epoll_inst_for(fd, tgid).map(|_| 0) }
     else { Some(0) }
 }
 
@@ -19280,7 +19628,7 @@ fn epoll_ofd_released(id: u32) {
     if changed { EPOLL_CTL_GEN.fetch_add(1, Ordering::AcqRel); }
 }
 
-/// Probe one registration of instance `slot` for waiter `pid`.
+/// Probe one registration of instance `inst` for waiter `pid`.
 ///
 /// A registration without a description (`ofd == 0`) is probed by number, as
 /// it always was. Otherwise it is probed through an fd that names its
@@ -19298,21 +19646,23 @@ fn epoll_ofd_released(id: u32) {
 /// queued *socket* cannot be probed that way: it reports nothing and
 /// contributes the broadcast tag, so its first fd's events are not lost once
 /// it is received.
-fn probe_interest(pid: u32, slot: usize, it: &EpollInterest, depth: u32) -> (u32, Option<u64>, sched::PollTag) {
+fn probe_interest(pid: u32, inst: u64, it: &EpollInterest, depth: u32) -> (u32, Option<u64>, sched::PollTag) {
     if it.ofd == 0 {
         return probe_fd_events_seq_nested(pid, it.fd as usize, it.events, depth);
     }
     let (ppid, pfd) = if it.ptgid != 0 { (it.ptgid, it.pfd as usize) } else { (pid, it.fd as usize) };
     if let Some(r) = probe_fd_ofd(ppid, pfd, it.events, depth, it.ofd) { return r; }
-    let owner = { EPOLL_INSTANCES.lock()[slot].owner_tgid };
+    let owner = match ep_at(&EPOLL_INSTANCES.lock(), inst) {
+        Some(e) => e.owner_tgid,
+        None => return (0, None, sched::PollTag::NONE), // gone: it reports nothing
+    };
     let holder = if (it.fd as usize) < net_server::SOCK_FD_BASE { vfs::ofd_holder(owner, it.ofd) }
                  else { net_server::ofd_holder(owner, it.ofd) };
     match holder {
         Some((t, f)) if f <= u32::MAX as usize => {
             {
                 let mut ep = EPOLL_INSTANCES.lock();
-                let n = ep[slot].hi as usize;
-                if let Some(x) = ep[slot].interests[..n].iter_mut().find(|x| x.is(it.fd, it.ofd)) {
+                if let Some(x) = ep_at_mut(&mut ep, inst).and_then(|e| e.interests.iter_mut().find(|x| x.is(it.fd, it.ofd))) {
                     if t == owner && f == it.fd as usize { x.ptgid = 0; x.pfd = 0; }
                     else { x.ptgid = t; x.pfd = f as u32; }
                 }
@@ -19381,18 +19731,18 @@ fn epoll_watches_fd(tgid: u32, fd: usize) -> bool {
 /// Read-only readiness check for the block-loop re-probe: like the epoll_wait
 /// probe but mutates no `last_seq` and writes no user memory, so cancelling the
 /// block and looping re-delivers the edge instead of consuming it silently.
-fn epoll_any_ready(pid: u32, slot: usize) -> bool { epoll_any_ready_nested(pid, slot, 0) }
+fn epoll_any_ready(pid: u32, inst: u64) -> bool { epoll_any_ready_nested(pid, inst, 0) }
 
 /// `epoll_any_ready` with the nested-epoll recursion depth threaded through.
 /// Also the readiness definition for an epoll fd watched by an OUTER epoll or
 /// poll/select (see `poll_fd_state_nested`).
-fn epoll_any_ready_nested(pid: u32, slot: usize, depth: u32) -> bool {
-    let hi = { EPOLL_INSTANCES.lock()[slot].hi as usize };
-    for i in 0..hi {
-        let interest = { EPOLL_INSTANCES.lock()[slot].interests[i] };
+fn epoll_any_ready_nested(pid: u32, inst: u64, depth: u32) -> bool {
+    let mut i = 0;
+    while let Some(interest) = ep_item(inst, i) {
+        i += 1;
         if !interest.in_use || !interest.armed { continue; }
         if depth > 0 { sched::wakestat::EP_INNER.fetch_add(1, Ordering::Relaxed); }
-        let (cur, seq, _tag) = probe_interest(pid, slot, &interest, depth);
+        let (cur, seq, _tag) = probe_interest(pid, inst, &interest, depth);
         if cur & POLLNVAL_EP != 0 { continue; } // closed fd: never ready (see epoll_wait_until)
         let et = interest.events & EPOLLET != 0;
         let fire = cur != 0 && (!et || match seq {
@@ -19786,22 +20136,22 @@ fn poll_fd_tag(pid: u32, fd: usize) -> sched::PollTag {
 /// refined (see `sched::PollSet`).
 fn poll_set_add(set: &mut sched::PollSet, pid: u32, tag: &sched::PollTag, depth: u32) {
     if tag.nested != 0 {
-        epoll_collect(pid, tag.nested as usize - 1, depth + 1, set);
+        epoll_collect(pid, tag.nested, depth + 1, set);
     } else {
         set.add(tag);
     }
 }
 
 /// `epoll_tag_mask` into a `PollSet`, keeping the inner interests' keys.
-fn epoll_collect(pid: u32, slot: usize, depth: u32, set: &mut sched::PollSet) {
+fn epoll_collect(pid: u32, inst: u64, depth: u32, set: &mut sched::PollSet) {
     if depth >= EPOLL_MAX_NEST { set.add_bits(sched::POLL_TAG_ALL); return; }
-    set.add_key(epoll_self_key(slot)); // epoll_ctl wakes it by this key
-    let hi = { EPOLL_INSTANCES.lock()[slot].hi as usize };
-    for i in 0..hi {
-        let interest = { EPOLL_INSTANCES.lock()[slot].interests[i] };
+    set.add_key(epoll_self_key(inst)); // epoll_ctl wakes it by this key
+    let mut i = 0;
+    while let Some(interest) = ep_item(inst, i) {
+        i += 1;
         if !interest.in_use || !interest.armed { continue; }
         sched::wakestat::EP_INNER.fetch_add(1, Ordering::Relaxed);
-        let (_cur, _seq, tag) = probe_interest(pid, slot, &interest, depth + 1);
+        let (_cur, _seq, tag) = probe_interest(pid, inst, &interest, depth + 1);
         poll_set_add(set, pid, &tag, depth);
     }
 }
@@ -19879,14 +20229,15 @@ fn select_any_ready(pid: u32, nfds: usize, rfds: usize, wfds: usize, efds: usize
 /// (VFS for fd < `net_server::SOCK_FD_BASE`, net otherwise) or, for fd 0-2,
 /// the same evdev/serial/always-writable checks the console already used.
 /// Returns the fd's true POLLIN/POLLOUT/POLLERR/POLLHUP/POLLNVAL state.
-fn poll_fd_state(pid: u32, fd: usize) -> u32 { poll_fd_state_nested(pid, fd, 0) }
+fn poll_fd_state(pid: u32, fd: usize) -> u32 { poll_fd_state_nested(pid, fd, 0, 0) }
 
 /// `poll_fd_state` with the nested-epoll recursion depth threaded through.
 /// `depth` is 0 for a poll/select/epoll_wait interest named directly by
-/// userspace, and one higher for each epoll fd traversed to reach it.
-fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32) -> u32 {
+/// userspace, and one higher for each epoll fd traversed to reach it. `events`: what the caller waits for (0: not known),
+/// for a file system that passes it on; the answer is the whole state.
+fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     // An ordinary descriptor: one fd-table pass (`vfs::poll_fd_direct`).
-    if let Some((ev, _, _)) = vfs::poll_fd_direct(pid, fd, 0) { return ev; }
+    if let Some((ev, _, _)) = vfs::poll_fd_direct(pid, fd, 0, events) { return ev; }
     let fd = vfs::resolve_fd(pid, fd);
     const POLLIN:   u32 = 0x0001;
     const POLLOUT:  u32 = 0x0004;
@@ -19942,19 +20293,19 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32) -> u32 {
     // `poll_fd()` IS an epoll fd) returned from `dispatch(100ms)` ~4600×/s in
     // the COSMIC panel.
     if is_epoll_handle(fd) {
-        let slot = match epoll_slot_for(fd, ep_key(pid)) { Some(s) => s, None => return POLLNVAL };
+        let inst = match epoll_inst_for(fd, ep_key(pid)) { Some(s) => s, None => return POLLNVAL };
         {
             // Scoped: the lock must be dropped before the recursive probe —
             // epoll_any_ready_nested re-takes it per interest (invariant
             // 82d0cc3: never hold a spinlock across a server call).
             let ep = EPOLL_INSTANCES.lock();
-            if !ep[slot].in_use { return POLLNVAL; }
+            if ep_at(&ep, inst).is_none() { return POLLNVAL; }
         }
         // Depth-bounded like Linux's EP_MAX_NESTS: an epoll instance that
         // (transitively) watches itself would otherwise recurse forever.
         // Reporting not-ready at the limit can only delay an event, never spin.
         if depth >= EPOLL_MAX_NEST { return 0; }
-        return if epoll_any_ready_nested(pid, slot, depth + 1) { POLLIN } else { 0 };
+        return if epoll_any_ready_nested(pid, inst, depth + 1) { POLLIN } else { 0 };
     }
     if fd >= net_server::SOCK_FD_BASE {
         let msg = make_vfs_msg(net_server::NET_POLL, &[fd as u64]);
@@ -19979,7 +20330,7 @@ fn probe_fd_events_nested(pid: u32, fd: usize, requested: u32, depth: u32) -> u3
     const POLLERR:  u32 = 0x0008;
     const POLLHUP:  u32 = 0x0010;
     const POLLNVAL: u32 = 0x0020;
-    let state = poll_fd_state_nested(pid, fd, depth);
+    let state = poll_fd_state_nested(pid, fd, depth, requested);
     (state & requested) | (state & (POLLERR | POLLHUP | POLLNVAL))
 }
 
@@ -20018,7 +20369,7 @@ fn probe_fd_events_seq_inner(pid: u32, fd: usize, requested: u32, depth: u32, wa
     const POLLNVAL_D: u32 = 0x0020;
     // An ordinary descriptor: one fd-table pass (`vfs::poll_fd_direct`),
     // answered as the VFS_POLL arm at the bottom would.
-    if let Some((state, seq, tag)) = vfs::poll_fd_direct(pid, fd, want_ofd) {
+    if let Some((state, seq, tag)) = vfs::poll_fd_direct(pid, fd, want_ofd, requested) {
         let masked = (state & requested) | (state & (POLLERR_D | POLLHUP_D | POLLNVAL_D));
         return Some((masked, Some(seq), tag));
     }
@@ -20035,9 +20386,9 @@ fn probe_fd_events_seq_inner(pid: u32, fd: usize, requested: u32, depth: u32, wa
     // set contributes just its own tag, which a later add wakes.
     if is_epoll_handle(fd) {
         let state = probe_fd_events_nested(pid, fd, requested, depth);
-        let tag = match epoll_slot_of(fd) {
-            Some(slot) => sched::PollTag { nested: slot as u32 + 1,
-                                           ..sched::PollTag::bits(epoll_tag_mask(pid, slot, depth)) },
+        let tag = match epoll_inst_of(fd) {
+            Some(inst) => sched::PollTag { nested: inst,
+                                           ..sched::PollTag::bits(epoll_tag_mask(pid, inst, depth)) },
             None       => sched::PollTag::ALL,
         };
         return Some((state, None, tag));
@@ -20148,31 +20499,31 @@ const POLL_REPLY_KEYS: u8 = sched::POLL_REPLY_KEYS;
 /// nothing — a later epoll_ctl ADD broadcasts). Per-interest EPOLL_INSTANCES
 /// lock, dropped before each probe (invariant 82d0cc3), mirroring
 /// `epoll_any_ready_nested`.
-fn epoll_tag_mask(pid: u32, slot: usize, depth: u32) -> u64 {
+fn epoll_tag_mask(pid: u32, inst: u64, depth: u32) -> u64 {
     if depth >= EPOLL_MAX_NEST { return sched::POLL_TAG_ALL; }
-    let hi = { EPOLL_INSTANCES.lock()[slot].hi as usize };
     // The instance's own tag first: an epoll_ctl on it must reach whoever
     // watches it (see sys_epoll_ctl).
-    let mut mask = epoll_self_tag(slot);
-    for i in 0..hi {
-        let interest = { EPOLL_INSTANCES.lock()[slot].interests[i] };
+    let mut mask = epoll_self_tag(inst);
+    let mut i = 0;
+    while let Some(interest) = ep_item(inst, i) {
+        i += 1;
         if !interest.in_use || !interest.armed { continue; }
         sched::wakestat::EP_INNER.fetch_add(1, Ordering::Relaxed);
-        let (_cur, _seq, tag) = probe_interest(pid, slot, &interest, depth + 1);
+        let (_cur, _seq, tag) = probe_interest(pid, inst, &interest, depth + 1);
         if CHURN_STATS && tag.bits == sched::POLL_TAG_ALL { churn_all_tag_note(pid, interest.fd as usize); }
         mask |= tag.bits;
     }
     mask
 }
 
-/// The tag `epoll_ctl` on instance `slot` wakes (see sys_epoll_ctl).
-fn epoll_self_tag(slot: usize) -> u64 {
-    sched::poll_tag(sched::poll_class::EPOLL, slot as u32)
+/// The tag `epoll_ctl` on instance `inst` wakes (see sys_epoll_ctl).
+fn epoll_self_tag(inst: u64) -> u64 {
+    sched::poll_tag(sched::poll_class::EPOLL, ep_index(inst) as u32)
 }
 
 /// The key of `epoll_self_tag` (epoll_ctl's wake and widening).
-fn epoll_self_key(slot: usize) -> u64 {
-    sched::poll_key(sched::poll_class::EPOLL, slot as u32)
+fn epoll_self_key(inst: u64) -> u64 {
+    sched::poll_key(sched::poll_class::EPOLL, ep_index(inst) as u32)
 }
 
 /// `[CHURN] alltag` census: which interest kinds make an epoll wait mask a
@@ -20938,7 +21289,7 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
         return -22; // EINVAL
     }
     let out_console = !fout.is_held() && ((matches!(out_fd, 1 | 2) && !vfs::fd_redirected(pid, out_fd))
-        || vfs::fd_is_console_stdio(pid, out_fd));
+        || vfs::fd_console_may(pid, out_fd, true));
 
     // With an offset pointer the source is read positionally and in_fd's own
     // position (and any thread sharing the descriptor) is left alone; the new
@@ -21036,7 +21387,7 @@ fn splice_write_out(pid: u32, fd: usize, buf: &[u8]) -> isize {
 
 fn splice_write_once(pid: u32, fd: usize, buf: &[u8]) -> isize {
     if (matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
-        || (fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)) {
+        || (fd < net_server::SOCK_FD_BASE && vfs::fd_console_may(pid, fd, true)) {
         let jc = tty_server::console_write_check();
         if jc != 0 { return jc; }
         let _wl = match console_write_lock(pid, fd) { Ok(g) => g, Err(e) => return e };

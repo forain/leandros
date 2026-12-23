@@ -309,6 +309,8 @@ kfs_ops! {
     /// (sb, ino, pgoff) -> 0 or -errno: `AddressSpaceOps::page_mkwrite` before a clean page of a shared mapping becomes writable.
     /// May sleep; an error is the store's SIGBUS. Called only when the module set `KFSI_MKWRITE`; no kernel lock held.
     page_mkwrite: fn(usize, u64, u64) -> i32;
+    /// (sb): `SuperOps::umount_begin`, umount(2) with MNT_FORCE. Empty: nothing can hang.
+    umount_begin: fn(usize);
 }
 
 /// `gate` access kinds.
@@ -444,7 +446,7 @@ pub struct KStoreOps {
     pub critical: extern "C" fn(u32),
     /// 1: retry a refused fill (the OOM policy acted or memory is back), 0: give up with ENOMEM.
     pub oom_stall: extern "C" fn() -> u32,
-    /// 1: the current task has a fatal signal pending (a stalled writer gives up).
+    /// 1: the process of the current task is ending (a stalled writer gives up, a reader stops waiting for a page).
     pub fatal: extern "C" fn() -> u32,
     /// `PageStore::wb_epoch`: a write-back pass begins. (This and the next: check `size`, older kernels end above.)
     pub wb_epoch: extern "C" fn() -> u64,
@@ -551,7 +553,7 @@ pub mod sys_fsk {
         pub fn kapi_poll_prepare_until(deadline_ns: u64);
         pub fn kapi_poll_commit();
         pub fn kapi_poll_cancel();
-        /// 1 when the current task has a deliverable signal.
+        /// Bit 0: the current task has a deliverable signal; bit 1: one that ends its process.
         pub fn kapi_has_signal() -> u32;
         /// Credentials of `pid` (`vfs_server::cred_of`). `size` = `size_of::<xattr::Cred>()` of the
         /// caller's build; -22 on a mismatch.

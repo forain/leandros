@@ -27,7 +27,7 @@ unsafe fn fail(what: &[u8]) -> i32 {
 }
 
 /// The delay (us) on the command line, 0 if absent.
-unsafe fn knob() -> u64 {
+unsafe fn knob(key: &[u8]) -> u64 {
     let fd = open(b"/proc/cmdline\0".as_ptr(), 0, 0);
     if fd < 0 { return 0; }
     let mut b = [0u8; 4096];
@@ -35,7 +35,6 @@ unsafe fn knob() -> u64 {
     close(fd);
     if n <= 0 { return 0; }
     let b = &b[..n as usize];
-    let key = b"f2fs.opendelay_us=";
     let Some(p) = b.windows(key.len()).position(|w| w == key) else { return 0 };
     b[p + key.len()..].iter().take_while(|c| c.is_ascii_digit()).fold(0u64, |a, &c| a * 10 + (c - b'0') as u64)
 }
@@ -82,7 +81,7 @@ unsafe fn ogen_round(dir: &[u8], trunc: bool) -> i32 { ogen_round_mode(dir, trun
 unsafe fn ogen_round_mode(dir: &[u8], mode: u8) -> i32 {
     let trunc = mode == 1;
     let creat = mode == 2;
-    let us = knob();
+    let us = knob(b"f2fs.opendelay_us=");
     if us == 0 { out(b"ogen: SKIP (needs f2fs.opendelay_us=N on the kernel command line)\n"); return 0; }
     let (mut pd, mut pv, mut pf) = ([0u8; 256], [0u8; 256], [0u8; 256]);
     let d = path(&mut pd, dir, b"ogen", None);
@@ -165,3 +164,85 @@ unsafe fn ogen_round_mode(dir: &[u8], mode: u8) -> i32 {
 
 unsafe fn chmod_dir(d: *const u8) { syscall4(nr::FCHMODAT, (-100isize) as usize, d as usize, 0o755, 0); }
 unsafe fn sync_() { syscall0(SYNC); }
+
+/// `f2fstest pingen DIR`: a change by path (chmod, chown, setxattr, link) reaches the file its name led to, or fails.
+/// With `f2fs.pindelay_us=N` the change waits N us after the path walk; meanwhile the file is unlinked and new files are made
+/// until one has its inode number. That file must stay as it was made. Prints `pingen: PASS`, `SKIP ...` or `FAIL <what>`.
+pub unsafe fn pingen(dir: &[u8]) -> i32 {
+    let us = knob(b"f2fs.pindelay_us=");
+    if us == 0 { out(b"pingen: SKIP (needs f2fs.pindelay_us=N on the kernel command line)\n"); return 0; }
+    let (mut pd, mut pv, mut pf, mut pl) = ([0u8; 256], [0u8; 256], [0u8; 256], [0u8; 256]);
+    let d = path(&mut pd, dir, b"pingen", None);
+    mkdir(d, 0o755);
+    let mut sub = [0u8; 200]; let mut k = 0;
+    for &c in dir.iter().chain(b"/pingen".iter()) { sub[k] = c; k += 1; }
+    let sub = &sub[..k];
+    let v = path(&mut pv, sub, b"v", None);
+    let l = path(&mut pl, sub, b"l", None);
+    let cwd = (-100isize) as usize;
+    let mut bad = 0;
+    for (op, name) in [b"chmod".as_slice(), b"chown", b"setxattr", b"link"].iter().enumerate() {
+        unlink(v); unlink(l);
+        if !mkfile(v, 0o644, b"PUBLIC-DATA\n") { out(b"pingen: FAIL create v\n"); return 1; }
+        sync_();
+        let target = ino_of(v);
+        let pid = fork();
+        if pid < 0 { out(b"pingen: FAIL fork\n"); return 1; }
+        if pid == 0 {
+            let r = match op {
+                0 => syscall4(nr::FCHMODAT, cwd, v as usize, 0o777, 0),
+                1 => syscall5(nr::FCHOWNAT, cwd, v as usize, 1001, 1001, 0),
+                2 => syscall5(SETXATTR, v as usize, b"user.pingen\0".as_ptr() as usize, b"1".as_ptr() as usize, 1, 0),
+                _ => syscall5(LINKAT, cwd, v as usize, cwd, l as usize, 0),
+            };
+            // Done before the unlink, no such file, or stale: all fine. What counts is the other file.
+            exit(match -(r as i64) { 0 | 2 | 116 => 0, e => e as i32 & 0x7f });
+        }
+        usleep((us / 5).min(500_000) as u32);
+        unlink(v);
+        sync_();
+        let (mut got, mut made) = (false, 0u64);
+        while made < 400 && !got {
+            let f = path(&mut pf, sub, b"x", Some(made));
+            if !mkfile(f, 0o600, b"SECRET-DATA\n") { out(b"pingen: FAIL create x\n"); return 1; }
+            got = ino_of(f) == target;
+            made += 1;
+            if !got && made % 8 == 0 { sync_(); }
+        }
+        let mut st = 0i32;
+        wait4(pid, &mut st, 0, core::ptr::null_mut());
+        if got {
+            let f = path(&mut pf, sub, b"x", Some(made - 1));
+            let mut s = [0u8; 256];
+            syscall4(nr::NEWFSTATAT, cwd, f as usize, s.as_mut_ptr() as usize, 0);
+            #[cfg(target_arch = "x86_64")] let (nl, mo, ui) = (u64::from_le_bytes(s[16..24].try_into().unwrap()), 24, 28);
+            #[cfg(target_arch = "aarch64")] let (nl, mo, ui) = (u32::from_le_bytes(s[20..24].try_into().unwrap()) as u64, 16, 24);
+            let r4 = |o: usize| u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]);
+            let mut b = [0u8; 8];
+            let x = syscall4(GETXATTR, f as usize, b"user.pingen\0".as_ptr() as usize, b.as_mut_ptr() as usize, 8) as isize;
+            if nl != 1 || r4(mo) & 0o7777 != 0o600 || r4(ui) != 0 || r4(ui + 4) != 0 || x >= 0 {
+                out(b"pingen: FAIL "); out(name); out(b" changed another file\n"); bad = 1;
+            }
+        } else {
+            out(b"pingen: FAIL "); out(name); out(b": inode number never reused (inconclusive)\n"); bad = 1;
+        }
+        if st != 0 { out(b"pingen: FAIL "); out(name); out(b" status "); out_dec((st >> 8 & 0xff) as u64); out(b"\n"); bad = 1; }
+        for i in 0..made { unlink(path(&mut pf, sub, b"x", Some(i))); }
+    }
+    unlink(v); unlink(l); rmdir(d);
+    if bad == 0 { out(b"pingen: PASS\n"); }
+    bad
+}
+
+#[cfg(target_arch = "aarch64")]
+const SETXATTR: usize = 5;
+#[cfg(target_arch = "x86_64")]
+const SETXATTR: usize = 188;
+#[cfg(target_arch = "aarch64")]
+const GETXATTR: usize = 8;
+#[cfg(target_arch = "x86_64")]
+const GETXATTR: usize = 191;
+#[cfg(target_arch = "aarch64")]
+const LINKAT: usize = 37;
+#[cfg(target_arch = "x86_64")]
+const LINKAT: usize = 265;

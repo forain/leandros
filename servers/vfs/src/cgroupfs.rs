@@ -25,9 +25,6 @@ pub const ROOT: &[u8] = b"/sys/fs/cgroup";
 /// Directory descriptors are `SysBlock { dev: DEV_BASE | cg, level: LVL }`.
 pub const DEV_BASE: u16 = 0xE000;
 pub const LVL: u8 = 0xE2;
-/// Fake tmpfs paths of the ephemeral snapshot files (read / write).
-pub const SNAP_R: &[u8] = b"/tmp/.cgr";
-pub const SNAP_W: &[u8] = b"/tmp/.cgw/";
 pub const MAGIC: u64 = 0x6367_7270;
 
 static MOUNTED: AtomicBool = AtomicBool::new(false);
@@ -410,21 +407,6 @@ pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
             Open::Write(cg, f, read(cg, f))
         }
     }
-}
-
-/// Fake tmpfs path of a writable snapshot: `SNAP_W` + `<cg>/<file index>`.
-pub fn snap_w_path(cg: CgId, f: F) -> String {
-    let mut s = String::from("/tmp/.cgw/");
-    push_u(&mut s, cg as u64); s.push('/'); push_u(&mut s, f as u64);
-    s
-}
-/// Parse a `SNAP_W` path back into (cg, file).
-pub fn parse_snap_w(p: &[u8]) -> Option<(CgId, F)> {
-    let r = core::str::from_utf8(p.strip_prefix(SNAP_W)?).ok()?;
-    let (a, b) = r.split_once('/')?;
-    let cg: CgId = a.parse().ok()?;
-    let i: usize = b.parse().ok()?;
-    Some((cg, *ALL.get(i)?))
 }
 
 fn split_parent(path: &[u8]) -> Option<(&[u8], &[u8])> {

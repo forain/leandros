@@ -53,6 +53,8 @@ pub mod dev_flags {
     pub const CONNECTED: u8 = 2;
     pub const LE: u8 = 4;
     pub const LE_RANDOM: u8 = 8;
+    /// The device did not accept the stored key; it must be removed and paired again.
+    pub const KEY_REJECTED: u8 = 16;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

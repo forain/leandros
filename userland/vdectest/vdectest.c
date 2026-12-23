@@ -378,6 +378,17 @@ static void test_stateful(void) {
     struct v4l2_ext_controls ecs = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &ec };
     CHECK(ioc(fd, VIDIOC_G_EXT_CTRLS, &ecs) == 0 && ec.value >= 1, "G_EXT_CTRLS");
 
+    // The queue of control events has a limit: the oldest one goes.
+    {
+        struct v4l2_event_subscription cs = { .type = V4L2_EVENT_CTRL, .id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, .flags = V4L2_EVENT_SUB_FL_SEND_INITIAL };
+        int subs = 0, got = 0;
+        for (int k = 0; k < 1000; k++) subs += ioc(fd, VIDIOC_SUBSCRIBE_EVENT, &cs) == 0;
+        struct v4l2_event ce;
+        while (got < 2000 && dqevent(fd, &ce) == 0) got++;
+        CHECK(subs == 1000 && got > 0 && got <= 64, "1000 initial control events leave %d queued", got);
+        CHECK(ioc(fd, VIDIOC_UNSUBSCRIBE_EVENT, &cs) == 0, "UNSUBSCRIBE control events");
+    }
+
     CHECK(reqbufs(fd, CAPMP, 3, &caps) == 3, "REQBUFS CAPTURE 3");
     CHECK(map_bufs(fd, CAPMP, 3, cm) == 0, "mmap CAPTURE buffers");
     CHECK(qbuf(fd, CAPMP, 0, 0, -1, NULL) == 0 && qbuf(fd, CAPMP, 1, 0, -1, NULL) == 0 && qbuf(fd, CAPMP, 2, 0, -1, NULL) == 0, "QBUF CAPTURE x3");

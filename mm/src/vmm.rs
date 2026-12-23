@@ -660,8 +660,27 @@ pub const MMAP_BASE: usize = 0x4000_0000;
 /// Exclusive top of that window, well below the main stack at the top of the
 /// user half (hints and MAP_FIXED may still go anywhere).
 pub const MMAP_TOP: usize = 0x7F00_0000_0000;
-/// Exclusive end of the user half (48-bit VA).
-const USER_VA_END: usize = 0x0000_8000_0000_0000;
+/// Exclusive end of the addresses a mapping may cover. No mapping reaches
+/// above it, whichever way it is made: the functions that make a VMA ask
+/// [`user_range`], `brk` and the two `mremap_*` functions compare their new
+/// end. Second line: `plan_fault` and `paging::map_page` refuse such a page.
+///
+/// x86-64 leaves the last page of the lower canonical half out, as Linux does
+/// (`TASK_SIZE_MAX`): the address after an instruction at the end of that page
+/// is not canonical, and CPUs fault in ring 0 on a return to one.
+#[cfg(target_arch = "x86_64")]
+pub const USER_VA_END: usize = 0x0000_8000_0000_0000 - PAGE_SIZE;
+#[cfg(not(target_arch = "x86_64"))]
+pub const USER_VA_END: usize = 0x0000_8000_0000_0000;
+
+/// `[virt, virt + size)` as (first page, exclusive end, pages); `virt` is
+/// rounded down and `size` up. None if it does not fit below [`USER_VA_END`].
+fn user_range(virt: usize, size: usize) -> Option<(usize, usize, usize)> {
+    let virt = virt & !(PAGE_SIZE - 1);
+    let pages = size.div_ceil(PAGE_SIZE);
+    let end = pages.checked_mul(PAGE_SIZE)?.checked_add(virt)?;
+    (end <= USER_VA_END).then_some((virt, end, pages))
+}
 
 /// What `mremap` learns about its source range ([`AddressSpace::mremap_source`]).
 #[derive(Clone, Copy, Debug)]
@@ -1101,9 +1120,8 @@ impl AddressSpace {
             Some(i) => i,
             None    => { note_fail(FAIL_NO_VMA_SLOT); return Err(crate::paging::FlushTicket::EMPTY); }
         };
-        let virt = virt & !(PAGE_SIZE - 1);
-        let end = match virt.checked_add(n * PAGE_SIZE) {
-            Some(e) => e,
+        let (virt, end, _) = match user_range(virt, size) {
+            Some(r) => r,
             None    => { note_fail(FAIL_VA_OVERFLOW); return Err(crate::paging::FlushTicket::EMPTY); }
         };
         for r in self.regions.iter().filter_map(|r| r.as_ref()) {
@@ -1170,10 +1188,8 @@ impl AddressSpace {
         };
 
         // Align virt down and size up to page granularity.
-        let virt  = virt & !(PAGE_SIZE - 1);
-        let pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-        let end   = match virt.checked_add(pages * PAGE_SIZE) {
-            Some(e) => e,
+        let (virt, end, pages) = match user_range(virt, size) {
+            Some(r) => r,
             None    => { note_fail(FAIL_VA_OVERFLOW); return Err(crate::paging::FlushTicket::EMPTY); }
         };
 
@@ -1241,11 +1257,9 @@ impl AddressSpace {
         };
 
         // Align virt/phys down and size up to page granularity.
-        let virt  = virt & !(PAGE_SIZE - 1);
         let phys  = phys & !(PAGE_SIZE - 1);
-        let pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-        let end   = match virt.checked_add(pages * PAGE_SIZE) {
-            Some(e) => e,
+        let (virt, end, pages) = match user_range(virt, size) {
+            Some(r) => r,
             None    => return note_fail(FAIL_VA_OVERFLOW), // overflow → reject
         };
 
@@ -1312,10 +1326,8 @@ impl AddressSpace {
             None    => return note_fail(FAIL_NO_VMA_SLOT),
         };
 
-        let virt  = virt & !(PAGE_SIZE - 1);
-        let pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-        let end   = match virt.checked_add(pages * PAGE_SIZE) {
-            Some(e) => e,
+        let (virt, end, _) = match user_range(virt, size) {
+            Some(r) => r,
             None    => return note_fail(FAIL_VA_OVERFLOW),
         };
 
@@ -1399,10 +1411,8 @@ impl AddressSpace {
             None    => return note_fail(FAIL_NO_VMA_SLOT),
         };
 
-        let virt = virt & !(PAGE_SIZE - 1);
-        let pages = frames.len();
-        let end = match virt.checked_add(pages * PAGE_SIZE) {
-            Some(e) => e,
+        let (virt, end, pages) = match user_range(virt, frames.len() * PAGE_SIZE) {
+            Some(r) => r,
             None    => { release_all(); return note_fail(FAIL_VA_OVERFLOW); }
         };
 
@@ -1539,10 +1549,8 @@ impl AddressSpace {
             None    => return note_fail(FAIL_NO_VMA_SLOT),
         };
 
-        let virt  = virt & !(PAGE_SIZE - 1);
-        let pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-        let end   = match virt.checked_add(pages * PAGE_SIZE) {
-            Some(e) => e,
+        let (virt, end, _) = match user_range(virt, size) {
+            Some(r) => r,
             None    => return note_fail(FAIL_VA_OVERFLOW),
         };
 
@@ -1718,6 +1726,7 @@ impl AddressSpace {
     }
 
     fn plan_fault(&mut self, fault_va: usize, is_write: bool, grant: Option<&MkwriteFault>) -> FaultPlan {
+        if fault_va >= USER_VA_END { return FaultPlan::Done(Fault::Segv); }
         let page_va = fault_va & !(PAGE_SIZE - 1);
         let page_table_root = self.page_table_root;
         {
@@ -1792,6 +1801,11 @@ impl AddressSpace {
             // owner, upgraded in place once it is this mapping's alone.
             let clean_write = is_write && region.flags.contains(PageFlags::WRITABLE)
                 && region.clean_file_page(page_idx);
+            // A write the mapping does not allow, also to a page shared with a fork sibling: the promotion below would map it
+            // read-only again, and the access would fault for ever (in the kernel's own copies beyond the reach of SIGKILL).
+            if is_write && region.prot & PROT_WRITE == 0 && !region.flags.contains(PageFlags::WRITABLE) {
+                return FaultPlan::Done(Fault::Segv);
+            }
             // Page already present. A write to a CoW-shared page needs a
             // promotion (below). Any other fault on a present page is most
             // likely a *concurrent* fault: a sibling thread touched the same
@@ -3503,10 +3517,14 @@ impl AddressSpace {
     /// * a shared file mapping through the page cache: (file key, byte
     ///   offset in the file), the same in every process that maps the file,
     ///   at whatever address;
-    /// * anything else shared (tmpfs/memfd frames aliased by
-    ///   `map_shared_frames`, a file whose pages are not cached): the
-    ///   physical address of the byte, which those mappings share by
-    ///   construction and pin while mapped.
+    /// * a shared tmpfs/memfd mapping: (the object's identity, byte offset in it);
+    /// * anything else shared (device memory, a file whose pages are not
+    ///   cached): the physical address of the byte, which those mappings share
+    ///   by construction and pin while mapped.
+    ///
+    /// A waiter holds no reference on what its key names. So the identities of
+    /// anonymous and tmpfs objects are serial numbers that are never used twice:
+    /// a waiter whose mapping has gone can't meet the users of a later object.
     ///
     /// `NotPresent`: the page of a physical-keyed mapping is not faulted in;
     /// the caller touches it (no lock held) and asks again.
@@ -3516,8 +3534,9 @@ impl AddressSpace {
         let off = virt - vma.start;
         if let Some(obj) = vma.shm.as_ref() {
             let pos = vma.shm_pgoff * PAGE_SIZE + off;
-            return FutexBacking::Shared(1, alloc::sync::Arc::as_ptr(obj) as u64, pos as u64);
+            return FutexBacking::Shared(1, obj.id, pos as u64);
         }
+        if vma.vmo != 0 { return FutexBacking::Shared(5, vma.vmo, vma.file_off + off as u64); }
         if is_file_backed(vma.file_cap) {
             let key = file_key(vma.file_cap);
             if key != 0 { return FutexBacking::Shared(2, key, vma.file_off + off as u64); }
@@ -3557,10 +3576,19 @@ impl AddressSpace {
     /// The store goes through the HHDM, not the user mapping, so it ignores
     /// the PTE's write protection: a page still shared copy-on-write with a
     /// fork sibling is unshared first, or the sibling would see the write.
-    pub fn write_user_buf(&mut self, user_va: usize, src: &[u8]) -> bool {
+    /// False, as the user's own store would fault: a page of the range is not
+    /// mapped or may not be written.
+    pub fn write_user_buf(&mut self, user_va: usize, src: &[u8]) -> bool { self.write_buf(user_va, src, false) }
+
+    /// [`write_user_buf`](Self::write_user_buf) that also fills memory the user may not write: for setting up an address
+    /// space nobody runs in yet (the sigreturn trampoline).
+    pub fn write_setup_buf(&mut self, user_va: usize, src: &[u8]) -> bool { self.write_buf(user_va, src, true) }
+
+    fn write_buf(&mut self, user_va: usize, src: &[u8], setup: bool) -> bool {
         let mut offset = 0;
         while offset < src.len() {
             let va = user_va + offset;
+            if !setup && !self.find(va).map_or(false, |r| r.flags.contains(PageFlags::WRITABLE)) { return false; }
             // A never-touched anonymous page (demand-zero .bss, heap, stack)
             // is a valid destination: populate it as the user's own store
             // would. Safe under this lock (`prefault_range` does the same).
@@ -3573,7 +3601,7 @@ impl AddressSpace {
             if !self.unshare_cow_page(va, false) { return false; }
             // Never store into a page-cache frame through a mapping that may
             // not write it: the frame is every other mapper's file data too.
-            if self.is_shared_readonly_file_page(va) { return false; }
+            if setup && self.is_shared_readonly_file_page(va) { return false; }
             // A store through the HHDM bypasses the read-only PTE of a clean
             // file page: account it as written, as the user's store would.
             // If it cannot become writable (ENOSPC, a sleeping page_mkwrite the
@@ -3623,6 +3651,13 @@ impl AddressSpace {
             if r.start >= addr && r.end <= end && r.start < r.end { r.map_flags |= MAP_NOMAYWRITE; }
         }
         true
+    }
+
+    /// Is there a shared mapping of the object (page-cache key `key` or shared-memory object `vmo`, 0: none) that is
+    /// writable or that mprotect may make writable?
+    pub fn maps_maywrite(&self, key: u64, vmo: u64) -> bool {
+        self.regions.iter().flatten().any(|r| r.map_flags & MAP_SHARED != 0 && r.map_flags & MAP_NOMAYWRITE == 0
+            && ((vmo != 0 && r.vmo == vmo) || (key != 0 && r.vmo == 0 && is_file_backed(r.file_cap) && file_key(r.file_cap) == key)))
     }
 
     /// Does any VMA overlapping `[addr, addr+len)` carry [`MAP_NOMAYWRITE`]?
@@ -3892,7 +3927,7 @@ impl AddressSpace {
             return current_break as isize; // kernel task, no heap
         }
         // Linux: a break below `start_brk` is refused (the old break is answered).
-        if new_end < self.heap_start { return current_break as isize; }
+        if new_end < self.heap_start || new_end > USER_VA_END { return current_break as isize; }
         let new_end = (new_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let old_brk = current_break; // page aligned: every stored break went through the rounding above
         if new_end == old_brk { return new_end as isize; }
