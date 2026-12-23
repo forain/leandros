@@ -3780,7 +3780,7 @@ pub fn sigq_of(pid: Pid) -> Option<(u32, u64)> {
 pub fn sigq_timer_new() -> Option<u16> {
     let mut rq = RUN_QUEUE.lock();
     let payer = sigq_payer(&rq, current_pid())?;
-    rq.rtq.reserve(payer)
+    rq.rtq.reserve(payer) // bounded: a slot, not a list
 }
 
 /// Timer `timerid` of process `tgid` is gone: give its room back and drop the signal it may still have in the queue. `target`: the
@@ -12208,9 +12208,10 @@ static LINK_REDIRECT: spin::Mutex<alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, all
 /// followed up to there.
 pub fn link_redirect_set(walked: &[u8], to: &[u8], links: u32) {
     let me = current_pid();
+    let entry = (me, walked.to_vec(), to.to_vec(), links); // bounded: PATH_MAX each; copied before the spin lock
     let mut t = LINK_REDIRECT.lock();
     t.retain(|e| e.0 != me);
-    t.push((me, walked.to_vec(), to.to_vec(), links));
+    t.push(entry);
 }
 
 /// (walked, to, links) of this task's pending redirect.

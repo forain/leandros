@@ -7644,8 +7644,8 @@ fn unix_stream_read_locked(conns: &mut sched::lockwatch::TrackedGuard<'static, a
     out.cred = c.rx_fdq(is_a)[0].cred.or(pre);
     if peek {
         if want_fds {
-            let batch = c.rx_fdq(is_a)[0].fds.to_vec();
-            let mut clones = alloc::vec::Vec::with_capacity(batch.len());
+            let batch = c.rx_fdq(is_a)[0].fds.to_vec(); // bounded: SCM_MAX_FD
+            let mut clones = alloc::vec::Vec::with_capacity(batch.len()); // bounded: SCM_MAX_FD
             for x in batch.iter() {
                 if let Some(y) = xfer_clone_locked(&mut conns[..], x) { clones.push(y); }
             }
@@ -7737,8 +7737,8 @@ fn unix_dgram_read_locked(conns: &mut [UnixConn], conn_idx: usize, is_a: bool,
     out.cred = c.rx_fdq(is_a)[0].cred.or(out.cred);
     if peek {
         if want_fds {
-            let batch = c.rx_fdq(is_a)[0].fds.to_vec();
-            let mut clones = alloc::vec::Vec::with_capacity(batch.len());
+            let batch = c.rx_fdq(is_a)[0].fds.to_vec(); // bounded: SCM_MAX_FD
+            let mut clones = alloc::vec::Vec::with_capacity(batch.len()); // bounded: SCM_MAX_FD
             for x in batch.iter() {
                 if let Some(y) = xfer_clone_locked(&mut conns[..], x) { clones.push(y); }
             }

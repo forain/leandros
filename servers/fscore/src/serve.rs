@@ -3024,7 +3024,7 @@ impl Serve {
         struct Sink { ents: Vec<(Vec<u8>, u64, DirKind)>, next: u64 }
         impl DirSink for Sink {
             fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
-                if !name.contains(&b'/') { self.ents.push((name.to_vec(), ino.0, kind)); }
+                if !name.contains(&b'/') { self.ents.push((name.to_vec(), ino.0, kind)); } // bounded: a name in a directory
                 self.next = next; true
             }
         }

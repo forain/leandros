@@ -86,7 +86,7 @@ impl Serve {
         let mut dir = Vec::new();
         let p = self.walk_inner(host, self.rl(pf), pf, true, c, cx, want_chain.then_some(&mut chain), if creating { None } else { Some(&mut dir) })?;
         if !p.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
-        Ok(Pw { p, name: name.to_vec(), chain, trailing, dir })
+        Ok(Pw { p, name: name.to_vec(), chain, trailing, dir }) // bounded: name_max above
     }
 
     /// EBUSY when something is mounted on the name (Linux `is_local_mountpoint`).
