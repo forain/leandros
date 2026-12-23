@@ -14835,33 +14835,38 @@ impl KPath {
             kp.ns = Some(ns);
             return Ok(kp);
         }
-        // Per-mount flags of the ns-0 mount the path lies in (ro/nodev/noexec).
-        // Looked up BEFORE the backing walk and re-checked after it: the walk
-        // translates through the alias table, so a mount lazily detached between
-        // the walk and a later lookup would leave a path that resolved through
-        // the mount with no mount (and no flags) recorded on the fd. Mount ids
-        // are never reused, so the same id on both sides means the mount was
-        // live across the whole walk.
-        let mut denied = false;
-        let mut mnt0 = vfs::alias::mount_at(&ns);
-        let mut walked = backing_walk_d(&ns, &mut false, &mut denied);
-        if denied { return Err(-13); }
-        if mnt0.is_some() {
-            for _ in 0..8 {
-                let again = vfs::alias::mount_at(&ns);
-                if again.map(|m| m.0) == mnt0.map(|m| m.0) { break; }
-                mnt0 = again;
-                walked = backing_walk_d(&ns, &mut false, &mut denied);
-                if denied { return Err(-13); }
-            }
-        }
+        // Per-mount flags of the ns-0 mount the path lies in (ro/nodev/noexec):
+        // the path as written, or what the last /proc/<pid>/{root,cwd} link on
+        // the way makes of it. Looked up BEFORE the backing walk and re-checked
+        // after it: the walk translates through the alias table, so a mount
+        // lazily detached between the walk and a later lookup would leave a path
+        // that resolved through the mount with no mount (and no flags) recorded
+        // on the fd. Mount ids are never reused, so the same id on both sides
+        // means the mount was live across the whole walk.
+        let mut at: Option<Vec<u8>> = None; // where the path lies, when a link led there
+        let mut tries = 0;
+        let (walked, mnt0, other) = loop {
+            let before = vfs::alias::mount_at(at.as_deref().unwrap_or(&ns));
+            let (mut denied, mut hop) = (false, None);
+            let walked = backing_walk_ns0(&ns, &mut false, &mut denied, &mut hop);
+            if denied { return Err(-13); }
+            let (to, other) = match hop { Some(h) => (Some(h.ns), h.other), None => (None, None) };
+            // Another namespace's mount: the walk took it and the path from one lookup.
+            if other.is_some() { at = to; break (walked, None, other); }
+            let after = vfs::alias::mount_at(to.as_deref().unwrap_or(&ns));
+            tries += 1;
+            let same = to == at && after.map(|m| m.0) == before.map(|m| m.0);
+            at = to;
+            if same || tries > 8 { break (walked, after, None); }
+        };
         // A disk mounted on a directory of that mount, or the target of a /proc link, is not on it.
         let mnt0 = mnt0.filter(|m| {
-            let t = vfs::alias::translate(&ns);
-            let t = t.as_deref().unwrap_or(&ns);
-            !vfs::mnt::proc_link(t) && vfs::alias::holds(m.0, walked.as_deref().unwrap_or(&ns))
+            let p = at.as_deref().unwrap_or(&ns);
+            let t = vfs::alias::translate(p);
+            !vfs::mnt::proc_link(t.as_deref().unwrap_or(p)) && vfs::alias::holds(m.0, walked.as_deref().unwrap_or(&ns))
         });
-        let (mid0, fl) = mnt0.unwrap_or((0, 0));
+        // The flags of another namespace's mount are applied as they are now (`mnt0` is for the mounts of this one).
+        let (mid0, fl) = mnt0.or(other.filter(|o| o.1 != 0)).unwrap_or((0, 0));
         let mut kp = match walked { Some(b) => {
             if b.len() >= HOST_PATH_MAX || ns.len() >= HOST_PATH_MAX { return Err(-36); }
             let mut kp = KPath::raw(&b);
@@ -15001,7 +15006,15 @@ fn backing_walk(ns: &[u8], crossed: &mut bool) -> Option<Vec<u8>> {
 fn backing_walk_d(ns: &[u8], crossed: &mut bool, denied: &mut bool) -> Option<Vec<u8>> {
     let mns = sched::current_mntns();
     if mns != 0 { return backing_walk_m(ns, crossed, denied, mns, &mut 0, &mut 0); }
-    backing_walk_ns0(ns, crossed, denied)
+    backing_walk_ns0(ns, crossed, denied, &mut None)
+}
+
+/// Where the last `/proc/<pid>/{root,cwd}` link of a walk in namespace 0 led.
+struct ProcHop {
+    /// The namespace path that link and the rest after it stand for.
+    ns: Vec<u8>,
+    /// `(id, flags)` of the mount it lies in when that is another mount namespace's path; None: one of namespace 0.
+    other: Option<(u32, u8)>,
 }
 
 /// Translate one path through mount namespace `mns`'s tree; the first call
@@ -15051,8 +15064,9 @@ fn backing_walk_m(ns: &[u8], crossed: &mut bool, denied: &mut bool, mns: sched::
     cur
 }
 
-/// The ns-0 body of [`backing_walk_d`]: identity plus the alias table.
-fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, denied: &mut bool) -> Option<Vec<u8>> {
+/// The ns-0 body of [`backing_walk_d`]: identity plus the alias table. `hop`: set when the path leads through a
+/// `/proc/<pid>/{root,cwd}` link, whose target is on a mount of its own.
+fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, denied: &mut bool, hop: &mut Option<ProcHop>) -> Option<Vec<u8>> {
     *crossed |= vfs::alias::crosses(ns);
     let mut cur: Option<Vec<u8>> = vfs::alias::translate(ns);
     for _ in 0..4 {
@@ -15077,10 +15091,11 @@ fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, denied: &mut bool) -> Option<
         let mut v = Vec::with_capacity(base.len() + rest.len());
         if &*base != b"/" { v.extend_from_slice(&base); }
         v.extend_from_slice(rest);
+        let mut other = None;
         let t = if cross {
             // Another namespace's tree: translate through it (fail closed).
             match vfs::mnt::translate(tm, &v) {
-                Some(x) => { *crossed |= x.flags & vfs::mnt::MNT_NOSUID != 0; x.backing }
+                Some(x) => { *crossed |= x.flags & vfs::mnt::MNT_NOSUID != 0; other = Some((x.mnt_id, x.flags & vfs::alias::ENFORCED)); x.backing }
                 None => return Some(b"/.leandros-hidden".to_vec()),
             }
         } else {
@@ -15090,9 +15105,10 @@ fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, denied: &mut bool) -> Option<
             match vfs::alias::translate(&v) {
                 Some(x) => x,
                 None if vfs::mnt::is_sb_path(&v) => return Some(b"/.leandros-hidden".to_vec()),
-                None => v,
+                None => v.clone(),
             }
         };
+        *hop = Some(ProcHop { ns: v, other });
         // Another namespace's tree: a path into its hidden pool is never handed out (ENOENT).
         if cross && vfs::mnt::is_sb_path(&t) { return Some(b"/.leandros-hidden".to_vec()); }
         cur = Some(t);

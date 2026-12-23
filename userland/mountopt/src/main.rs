@@ -14,6 +14,11 @@ extern "C" {
     fn umount2(dst: *const c_char, flags: c_int) -> c_int;
     fn mknod(p: *const c_char, mode: c_uint, dev: u64) -> c_int;
     fn geteuid() -> c_uint;
+    fn fork() -> c_int;
+    fn chroot(p: *const c_char) -> c_int;
+    fn pause() -> c_int;
+    fn kill(pid: c_int, sig: c_int) -> c_int;
+    fn waitpid(pid: c_int, st: *mut c_int, flags: c_int) -> c_int;
     fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     fn munmap(a: *mut c_void, len: usize) -> c_int;
     fn openat(dir: c_int, p: *const c_char, flags: c_int, mode: c_uint) -> c_int;
@@ -205,6 +210,54 @@ fn noexec_per_mount(t: &mut T) {
     um(&a);
 }
 
+/// The flags of a bind mount are in force whatever name leads to it, also /proc/<pid>/cwd and root.
+fn proc_dirs(t: &mut T) {
+    let (a, b) = (d("a"), d("b"));
+    mnt(&["-t", "tmpfs", "none", &a]);
+    put_prog(&format!("{a}/p"));
+    let node = unsafe { mknod(cs(&format!("{a}/null")).as_ptr(), 0o020666, 0x103) } == 0;
+    let r = mnt(&["-o", "bind,ro,nodev,noexec", &a, &b]);
+    t.check("mo_procdir_mount", r.0 == 0 && has(&b, &["ro", "nodev", "noexec"], &[]), (&r, info(&b)));
+    let strict = |t: &mut T, name: &str, dir: &str| {
+        let e = |r: std::io::Result<fs::File>| r.err().map_or(0, errno_of);
+        let w = e(fs::File::create(format!("{dir}/x")));
+        t.check(&format!("{name}_create"), w == 30, w);
+        let w = e(fs::OpenOptions::new().write(true).open(format!("{dir}/p")));
+        t.check(&format!("{name}_write"), w == 30, w);
+        let w = fs::remove_file(format!("{dir}/p")).err().map_or(0, errno_of);
+        t.check(&format!("{name}_unlink"), w == 30, w);
+        let w = fs::set_permissions(format!("{dir}/p"), fs::Permissions::from_mode(0o755)).err().map_or(0, errno_of);
+        t.check(&format!("{name}_chmod"), w == 30, w);
+        let p = format!("{dir}/p");
+        t.check(&format!("{name}_exec"), run(&p) == -13, run(&p));
+        t.check(&format!("{name}_mmap"), map_in(&p) == 1, map_in(&p));
+        if node { let w = e(fs::File::open(format!("{dir}/null"))); t.check(&format!("{name}_dev"), w == 13, w); }
+    };
+    let old = std::env::current_dir();
+    let _ = std::env::set_current_dir(&b);
+    strict(t, "mo_procdir_self_cwd", "/proc/self/cwd");
+    strict(t, "mo_procdir_twice", &format!("/proc/self/root{b}"));
+    // Another process, which has it as its working directory and as its root.
+    let pid = unsafe { fork() };
+    if pid == 0 { unsafe { chroot(cs(&b).as_ptr()); loop { pause(); } } }
+    if pid > 0 {
+        for _ in 0..500 {
+            if fs::metadata(format!("/proc/{pid}/root/p")).is_ok() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        strict(t, "mo_procdir_pid_cwd", &format!("/proc/{pid}/cwd"));
+        strict(t, "mo_procdir_pid_root", &format!("/proc/{pid}/root"));
+        unsafe { kill(pid, 9); waitpid(pid, std::ptr::null_mut(), 0); }
+    } else { t.check("mo_procdir_fork", false, pid); }
+    // The source has none of the flags, by such a name either.
+    let _ = std::env::set_current_dir(&a);
+    let r = (fs::write("/proc/self/cwd/x", "x").err().map(errno_of), run("/proc/self/cwd/p"), map_in("/proc/self/cwd/p"));
+    t.check("mo_procdir_source_free", r == (None, 42, 0), r);
+    let _ = std::env::set_current_dir(old.unwrap_or_else(|_| "/".into()));
+    um(&b);
+    um(&a);
+}
+
 /// `proc /proc proc nosuid,nodev,noexec`, as every distribution has it: the files that /proc/self/fd/N and /proc/self/exe name
 /// are not on it.
 fn proc_flags(t: &mut T) {
@@ -379,6 +432,7 @@ fn main() {
     binds(&mut t);
     nested(&mut t);
     noexec_per_mount(&mut t);
+    proc_dirs(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);
