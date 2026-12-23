@@ -11,8 +11,8 @@
 //! A change must not stop half way because its caller goes: this process is apk's parent, in a
 //! session of its own, ignores the signals of a closing session, reads all of apk's output into
 //! /var/log/leandros-packages.log and passes it on only as long as somebody takes it. One change
-//! runs at a time (exit 75 otherwise): this process holds `LOCK`, and the file names the apk it
-//! started, which may outlive it. `PENDING` exists while apk works; when it is found at the
+//! runs at a time (exit 75 otherwise): this process and the `keeper` of its apk hold
+//! `LOCK`, and the file names that apk, which may outlive both. `PENDING` exists while apk works; when it is found at the
 //! next start, apk was interrupted, and `apk fix` runs first. It stays until an `apk fix` succeeds.
 //!
 //! With a socket as standard output it speaks the protocol of src/pkop.rs.
@@ -130,40 +130,97 @@ fn open_log() -> Option<File> {
 
 /// Process `pid` as a line for the lock file, `pid start-time`, in `buf`: its length. None when it is
 /// gone or only waits to be reaped. Without allocation: it also runs between fork and exec.
-fn process_line(pid: i32, buf: &mut [u8; 48]) -> Option<usize> {
+fn process_line(pid: i32, buf: &mut [u8; 48]) -> std::io::Result<Option<usize>> {
     let mut path = [0u8; 32];
-    write!(&mut path[..], "/proc/{pid}/stat\0").ok()?;
+    write!(&mut path[..], "/proc/{pid}/stat\0")?;
     let mut stat = [0u8; 1024];
     // SAFETY: a terminated path, and a valid buffer with its length.
     let n = unsafe {
         let fd = libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
-        if fd < 0 {
-            return None;
+        let mut n = -1;
+        let mut e = std::io::Error::last_os_error();
+        if fd >= 0 {
+            n = libc::read(fd, stat.as_mut_ptr().cast(), stat.len());
+            e = std::io::Error::last_os_error();
+            libc::close(fd);
         }
-        let n = libc::read(fd, stat.as_mut_ptr().cast(), stat.len());
-        libc::close(fd);
-        usize::try_from(n).ok()?
+        match usize::try_from(n) {
+            Ok(n) => n,
+            Err(_) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => return Ok(None),
+            Err(_) => return Err(e),
+        }
     };
-    // The program's name is in parentheses and may hold anything: count from its end.
-    let end = stat[..n].iter().rposition(|&b| b == b')')?;
-    let mut fields = stat[end + 1..n].split(|&b| b == b' ').filter(|f| !f.is_empty());
-    if matches!(fields.next()?, b"Z" | b"X") {
-        return None;
+    let (dead, start) = state_and_start(&stat[..n]).ok_or(std::io::ErrorKind::InvalidData)?;
+    if dead {
+        return Ok(None);
     }
-    let start = std::str::from_utf8(fields.nth(18)?).ok()?;
     let mut rest = &mut buf[..];
-    writeln!(rest, "{pid} {start}").ok()?;
+    writeln!(rest, "{pid} {start}")?;
     let left = rest.len();
-    Some(buf.len() - left)
+    Ok(Some(buf.len() - left))
 }
 
-/// The apk named in the lock file still runs: the helper that started it was killed.
+/// From /proc/<pid>/stat: whether the process is dead, and when it started.
+fn state_and_start(stat: &[u8]) -> Option<(bool, &str)> {
+    // The program's name is in parentheses and may hold anything: count from its end.
+    let end = stat.iter().rposition(|&b| b == b')')?;
+    let mut fields = stat[end + 1..].split(|&b| b == b' ').filter(|f| !f.is_empty());
+    let dead = matches!(fields.next()?, b"Z" | b"X");
+    Some((dead, std::str::from_utf8(fields.nth(18)?).ok()?))
+}
+
+/// Whether anybody is left in process group `pgid`.
+fn group_lives(pgid: i32) -> bool {
+    // SAFETY: a plain call that sends nothing.
+    unsafe { libc::kill(-pgid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
+}
+
+/// The apk named in the lock file, or a script of its, still runs: helper and keeper were killed. Yes
+/// when there is no telling.
 fn apk_runs(lock: &File) -> bool {
     let mut line = [0u8; 48];
-    let n = lock.read_at(&mut line, 0).unwrap_or(0);
-    let Some(pid) = std::str::from_utf8(&line[..n]).ok().and_then(|l| l.split(' ').next()?.parse().ok()) else { return false };
+    let Ok(n) = lock.read_at(&mut line, 0) else { return true };
+    let pid = std::str::from_utf8(&line[..n]).ok().and_then(|l| l.split(' ').next()?.parse().ok());
+    let Some(pid) = pid.filter(|&p: &i32| p > 1) else { return false };
     let mut now = [0u8; 48];
-    process_line(pid, &mut now).is_some_and(|m| line[..n].starts_with(&now[..m]))
+    match process_line(pid, &mut now) {
+        // Somebody else has the number: it was free, and so was the group's.
+        Ok(Some(m)) => line[..n].starts_with(&now[..m]),
+        Ok(None) => group_lives(pid),
+        Err(_) => true,
+    }
+}
+
+/// The process between this one and apk. It holds the lock for as long as apk works, also when the
+/// helper is killed, and clears the file at the end. What a script leaves running when apk ends by
+/// itself does not count; when apk was killed, its script may still be at work, so its group does.
+///
+/// # Safety
+/// In a child of one thread, before exec: only async-signal-safe calls.
+unsafe fn keeper(apk: i32, lock: i32) -> ! {
+    // Not the pipes: their readers wait for the end.
+    for fd in (0..1024).filter(|&fd| fd != lock) {
+        libc::close(fd);
+    }
+    let mut st = 0;
+    while libc::waitpid(apk, &mut st, 0) < 0 {
+        if *libc::__errno_location() != libc::EINTR {
+            libc::_exit(1);
+        }
+    }
+    if !libc::WIFSIGNALED(st) {
+        libc::ftruncate(lock, 0);
+        libc::_exit(libc::WEXITSTATUS(st));
+    }
+    while group_lives(apk) {
+        libc::usleep(100_000);
+    }
+    libc::ftruncate(lock, 0);
+    // The helper sees the same end.
+    libc::prctl(libc::PR_SET_DUMPABLE, 0);
+    libc::signal(libc::WTERMSIG(st), libc::SIG_DFL);
+    libc::kill(libc::getpid(), libc::WTERMSIG(st));
+    libc::_exit(1)
 }
 
 /// Run apk to its end: the exit status, or `None` when a signal ended it. `lock` gets its name before
@@ -182,11 +239,20 @@ fn apk(args: &[&str], lock: &File, caller: &mut Caller, out: &mut Option<File>) 
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         cmd.pre_exec(move || {
+            match libc::fork() {
+                0 => {}
+                -1 => return Err(std::io::Error::last_os_error()),
+                pid => keeper(pid, lock),
+            }
+            // A group of its own, with its scripts.
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             for s in IGNORED {
                 libc::signal(s, libc::SIG_DFL);
             }
             let mut line = [0u8; 48];
-            let n = process_line(libc::getpid(), &mut line).ok_or_else(|| std::io::Error::from_raw_os_error(libc::ESRCH))?;
+            let n = process_line(libc::getpid(), &mut line)?.unwrap_or(0);
             if libc::ftruncate(lock, 0) != 0 || libc::pwrite(lock, line.as_ptr().cast(), n, 0) != n as isize {
                 return Err(std::io::Error::last_os_error());
             }
@@ -372,7 +438,7 @@ mod tests {
         let mut child = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = child.id() as i32;
         let mut line = [0u8; 48];
-        let n = process_line(pid, &mut line).unwrap();
+        let n = process_line(pid, &mut line).unwrap().unwrap();
         let path = std::env::temp_dir().join(format!("pk-helper-lock.{}", std::process::id()));
         let lock = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&path).unwrap();
         assert!(!apk_runs(&lock)); // empty
@@ -387,6 +453,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(!apk_runs(&lock)); // not reaped yet
         child.wait().unwrap();
+        assert!(!apk_runs(&lock));
+        // No telling.
+        assert!(apk_runs(&OpenOptions::new().write(true).open(&path).unwrap()));
+
+        // Its group goes on without it.
+        let mut child = Command::new("sh").args(["-c", "sleep 60 & wait"]).process_group(0).spawn().unwrap();
+        let pid = child.id() as i32;
+        let n = process_line(pid, &mut line).unwrap().unwrap();
+        lock.set_len(0).unwrap();
+        lock.write_all_at(&line[..n], 0).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(apk_runs(&lock));
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        std::thread::sleep(Duration::from_millis(500));
         assert!(!apk_runs(&lock));
         let _ = std::fs::remove_file(path);
     }

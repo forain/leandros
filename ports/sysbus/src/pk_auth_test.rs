@@ -57,6 +57,11 @@ fn apk_log() -> String {
     std::fs::read_to_string(APK_LOG).unwrap_or_default()
 }
 
+/// The stand-in that runs, from the helper's lock file.
+fn apk_pid() -> Option<i32> {
+    std::fs::read_to_string("/run/leandros-packages.lock").ok()?.split(' ').next()?.parse().ok().filter(|&p| p > 1)
+}
+
 /// Wait until the stand-in has written this line.
 fn logged(line: &str, secs: u64) -> bool {
     let end = Instant::now() + Duration::from_secs(secs);
@@ -479,8 +484,8 @@ fn root_stage(t: &mut Count) {
         while apk_log().lines().filter(|l| *l == "begin add pkauth-slow").count() <= done && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(100));
         }
-        // SAFETY: plain call; the helper leads a session and group of its own, with apk in it.
-        let r = unsafe { libc::kill(-(c.id() as i32), libc::SIGKILL) } == 0;
+        // SAFETY: plain calls; the helper leads a session and group of its own, apk another group.
+        let r = unsafe { apk_pid().is_some_and(|p| libc::kill(-p, libc::SIGKILL) == 0) && libc::kill(-(c.id() as i32), libc::SIGKILL) == 0 };
         let _ = c.wait();
         r
     });
@@ -523,6 +528,33 @@ fn root_stage(t: &mut Count) {
     std::thread::sleep(Duration::from_millis(500));
     let next = run("pkauth-next");
     t.check("and free after apk, whatever still runs", ended && next.0 == 0 && next.3.starts_with("begin fix\n"), (ended, &next));
+
+    // The helper and apk are killed, but not what apk had started, once without and once with the
+    // process between them: the next change waits for it.
+    for all in [false, true] {
+        let done = apk_log().lines().filter(|l| *l == "begin add pkauth-slow").count();
+        let killed = helper("pkauth-slow").is_ok_and(|mut c| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while apk_log().lines().filter(|l| *l == "begin add pkauth-slow").count() <= done && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            std::thread::sleep(Duration::from_millis(500)); // its program has started
+            let id = c.id() as i32;
+            // SAFETY: plain calls, see above.
+            let r = unsafe { apk_pid().is_some_and(|p| libc::kill(if all { -id } else { id }, libc::SIGKILL) == 0 && libc::kill(p, libc::SIGKILL) == 0) };
+            let _ = c.wait();
+            r
+        });
+        let during = run("pkauth-next");
+        t.check("helper and apk are killed: busy while a script runs", killed && during.0 == pkop::EXIT_BUSY && during.3.is_empty(), (all, killed, &during));
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut next = run("pkauth-next");
+        while next.0 == pkop::EXIT_BUSY && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(500));
+            next = run("pkauth-next");
+        }
+        t.check("and repaired after it", next.0 == 0 && next.3.starts_with("begin fix\n"), (all, &next));
+    }
 
     // The repair fails, dies, and at last succeeds.
     let (how, mark) = (format!("{DIR}/fix"), Path::new("/var/lib/leandros/packages.pending"));
