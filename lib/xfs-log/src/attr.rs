@@ -202,7 +202,7 @@ pub fn attr_load<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<AttrState> {
         }
         FMT_EXTENTS => {
             let n = anext(&ip);
-            if n * 16 > fork.len() {
+            if n > fork.len() / 16 {
                 return Err(LogError::Corrupt("attr: extent count exceeds the fork"));
             }
             let exts: Vec<Ext> = (0..n)
@@ -216,6 +216,7 @@ pub fn attr_load<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<AttrState> {
             }
             let sb = &xl.sb;
             let bs = sb.blocksize as usize;
+            check_exts(sb, &exts)?;
             let fk = Fork { exts: exts.clone(), ..Default::default() };
             let fsb0 = fk.lookup(0).ok_or(LogError::Corrupt("attr: no block 0"))?.fsb;
             let mut b = vec![0u8; bs];
@@ -233,6 +234,8 @@ pub fn attr_load<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<AttrState> {
             }
             let mut ents = Vec::new();
             ents.try_reserve_exact(lf.count as usize).map_err(|_| LogError::NoMemory)?;
+            // every value outside the leaf has blocks of its own, and the leaf has one
+            let mut left = exts.iter().map(|e| e.len as usize).sum::<usize>() - 1;
             for i in 0..lf.count as usize {
                 let (_, a) = lf.entry(i).map_err(LogError::from)?;
                 if a.flags & !(NSMASK | ATTR_LOCAL) != 0 {
@@ -242,6 +245,7 @@ pub fn attr_load<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<AttrState> {
                 match a.remote {
                     None => ents.push(XAttr { flags: ns, name: tvec(a.name)?, value: tvec(a.value)?, rem: None }),
                     Some((vb, vl)) => {
+                        left = left.checked_sub(rmt_blocks(bs, vl as usize)).ok_or(LogError::Corrupt("attr: values share blocks"))?;
                         let v = read_remote(xl, ino, &fk, vb, vl as usize)?;
                         ents.push(XAttr { flags: ns, name: tvec(a.name)?, value: v, rem: Some(vb) });
                     }

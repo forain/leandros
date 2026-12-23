@@ -168,6 +168,11 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         agfl_size(&self.xl.sb)
     }
 
+    /// Blocks at the start of an AG that hold its four header sectors.
+    fn ag_hdr_blocks(&self) -> u32 {
+        (4 * 512u32).div_ceil(self.xl.sb.blocksize)
+    }
+
     /// Take the oldest block off the AGFL.
     fn agfl_pop(&mut self, agno: u32) -> Result<u32> {
         let cnt = self.agf_get(agno, AGF_FLCOUNT)?;
@@ -176,6 +181,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         }
         let first = self.agf_get(agno, AGF_FLFIRST)? as usize;
         let blk = self.agfl_get(agno, first)?;
+        if blk < self.ag_hdr_blocks() || blk >= self.xl.sb.ag_blocks(agno) {
+            return Err(LogError::Corrupt("AGFL block outside the AG"));
+        }
         self.agf_set(agno, AGF_FLFIRST, ((first + 1) % self.agfl_n()) as u32)?;
         self.agf_set(agno, AGF_FLCOUNT, cnt - 1)?;
         Ok(blk)
@@ -204,6 +212,9 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     }
 
     fn load(&mut self, agno: u32, t: Tree, agbno: u32) -> Result<Vec<u8>> {
+        if agbno < self.ag_hdr_blocks() || agbno >= self.xl.sb.ag_blocks(agno) {
+            return Err(LogError::Corrupt("btree block outside the AG"));
+        }
         let d = self.xl.sb.agb_daddr(agno, agbno);
         let bb = self.bb();
         let b = try_bytes(self.xl.buf_get(self.tp, d, bb, BLFT_BTREE)?)?;
@@ -525,8 +536,23 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     // ---- lookups ----
 
+    /// A free-space record read from a tree: not empty and inside the AG, off its headers.
+    fn free_ok(&self, agno: u32, t: Tree, r: Option<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+        if let (Tree::Bno | Tree::Cnt, Some(x)) = (t, &r) {
+            if rec_len(x) == 0 || rec_start(x) < self.ag_hdr_blocks() || rec_start(x) as u64 + rec_len(x) as u64 > self.xl.sb.ag_blocks(agno) as u64 {
+                return Err(LogError::Corrupt("btree: free record outside the AG"));
+            }
+        }
+        Ok(r)
+    }
+
     /// Last record with low key <= `probe` (probe in `lowkey` form).
     pub fn rec_le(&mut self, agno: u32, t: Tree, probe: &[u8]) -> Result<Option<Vec<u8>>> {
+        let r = self.rec_le_raw(agno, t, probe)?;
+        self.free_ok(agno, t, r)
+    }
+
+    fn rec_le_raw(&mut self, agno: u32, t: Tree, probe: &[u8]) -> Result<Option<Vec<u8>>> {
         let steps = self.path_to(agno, t, probe)?;
         let leaf = steps.last().ok_or(LogError::Corrupt("btree: empty path"))?;
         let n = numrecs(&leaf.b);
@@ -549,6 +575,11 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// First record with low key >= `probe`.
     pub fn rec_ge(&mut self, agno: u32, t: Tree, probe: &[u8]) -> Result<Option<Vec<u8>>> {
+        let r = self.rec_ge_raw(agno, t, probe)?;
+        self.free_ok(agno, t, r)
+    }
+
+    fn rec_ge_raw(&mut self, agno: u32, t: Tree, probe: &[u8]) -> Result<Option<Vec<u8>>> {
         let steps = self.path_to(agno, t, probe)?;
         let leaf = steps.last().ok_or(LogError::Corrupt("btree: empty path"))?;
         if leaf.idx < numrecs(&leaf.b) {
@@ -567,6 +598,11 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// The record after (`fwd`) or before `rec`.
     pub fn rec_step(&mut self, agno: u32, t: Tree, rec: &[u8], fwd: bool) -> Result<Option<Vec<u8>>> {
+        let r = self.rec_step_raw(agno, t, rec, fwd)?;
+        self.free_ok(agno, t, r)
+    }
+
+    fn rec_step_raw(&mut self, agno: u32, t: Tree, rec: &[u8], fwd: bool) -> Result<Option<Vec<u8>>> {
         let steps = self.path_to(agno, t, &t.lowkey_arr(rec))?;
         let leaf = steps.last().ok_or(LogError::Corrupt("btree: empty path"))?;
         let n = numrecs(&leaf.b);
@@ -604,6 +640,11 @@ impl<'a, D: LogDev> Alloc<'a, D> {
 
     /// Rightmost record of a tree.
     pub fn last_rec(&mut self, agno: u32, t: Tree) -> Result<Option<Vec<u8>>> {
+        let r = self.last_rec_raw(agno, t)?;
+        self.free_ok(agno, t, r)
+    }
+
+    fn last_rec_raw(&mut self, agno: u32, t: Tree) -> Result<Option<Vec<u8>>> {
         let (mut cur, levels) = self.root_info(agno, t)?;
         if levels > 12 {
             return Err(LogError::Corrupt("btree root"));
@@ -683,7 +724,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         self.fs_ins(agno, s, l)?;
         self.agf_add(agno, AGF_FREEBLKS, len as i64)?;
         // free in core now, durable only after a log force: not for data until then
-        self.xl.busy_add(self.tp, agno, start, len);
+        self.xl.busy_add(self.tp, agno, start, len)?;
         self.update_longest(agno)
     }
 
@@ -922,7 +963,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         for pass in 0..3 {
             for i in 0..if only_pref { 1 } else { n } {
                 let agno = (pref + i) % n;
-                let had = self.tp.locked_ags().contains(&agno);
+                let had = self.tp.has_ag(agno);
                 if pass == 0 {
                     if !self.xl.try_lock_ag(self.tp, agno) {
                         continue;
@@ -947,7 +988,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                             if off & RMAP_BMBT_BLOCK != 0 {
                                 self.rmap_map(agno, e.agbno, e.len, owner, off)?;
                             } else {
-                                d.rmap(RmapOp::Map, e, owner, off);
+                                d.rmap(RmapOp::Map, e, owner, off)?;
                             }
                         }
                         return Ok(Some(e));
@@ -964,7 +1005,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// Free an extent through the deferred-operation queue: an EFI for the free-space change and
     /// an RUI for the rmap record, finished by `finish` in rolled transactions.
     pub fn free_extent(&mut self, d: &mut Dfops, e: Extent, owner: Owner) -> Result<()> {
-        d.free(e);
+        d.free(e)?;
         if let Some((o, off)) = owner.parts() {
             if off & RMAP_BMBT_BLOCK != 0 {
                 // a bmbt-block mapping cannot be carried by an RUI (Linux's recovery drops the flag),
@@ -973,7 +1014,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                 self.agfl_fix_soft(e.agno)?;
                 self.rmap_unmap(e.agno, e.agbno, e.len, o, off)?;
             } else {
-                d.rmap(RmapOp::Unmap, e, o, off);
+                d.rmap(RmapOp::Unmap, e, o, off)?;
             }
         }
         Ok(())

@@ -41,6 +41,12 @@ static NS_BREAK: AtomicU32 = AtomicU32::new(0);
 pub const NS_BREAK_SKIP_UNLINKED: u32 = 1;
 /// The link-count limit of mkdir is checked after the directory exists.
 pub const NS_BREAK_LATE_REFUSAL: u32 = 2;
+/// Not a broken variant but a fault: an unlinked inode cannot be freed.
+pub const NS_BREAK_NO_FREE: u32 = 3;
+/// The same, and the ACLs of a new inode find no space.
+pub const NS_BREAK_NO_ACL: u32 = 4;
+/// An unlinked inode cannot be freed at the first attempt.
+pub const NS_BREAK_NO_FREE_ONCE: u32 = 5;
 pub fn ns_break() -> u32 {
     NS_BREAK.load(Ordering::Relaxed)
 }
@@ -114,6 +120,7 @@ pub fn errno(e: &LogError) -> i32 {
             "ERANGE" => 34,
             "E2BIG" => 7,
             "ENOSPC" => 28,
+            "ESTALE" => 116,
             "EOPNOTSUPP" => 95,
             _ => 22,
         },
@@ -316,10 +323,10 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
     }
     let ft = ftype_of_mode(mode);
     if !tmp {
-        if dir.lookup(name).is_some() {
+        if dir.lookup(xl, name)?.is_some() {
             return Err(LogError::Exists);
         }
-        dir.try_clone()?.add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ft }).map_err(add_err)?;
+        dir.try_clone()?.add(xl, DEnt { name: name.to_vec(), ino: WIDE, ftype: ft }).map_err(add_err)?;
     }
     if is_dir && be32(&dip, 16) >= MAXLINK && ns_break() != NS_BREAK_LATE_REFUSAL {
         return Err(inv("EMLINK"));
@@ -445,7 +452,7 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
             nlink_add(&mut a, dp, 1)?;
         }
         let mut nd = dir.try_clone()?;
-        nd.add(DEnt { name: name.to_vec(), ino, ftype: ft })?;
+        nd.add(&*a.xl, DEnt { name: name.to_vec(), ino, ftype: ft })?;
         dir_store(&mut a, &mut d, &dir, &nd)?;
         crate::ns::stamp(&mut a, dp, now, &[40, 48])?;
     }
@@ -457,6 +464,9 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
     }
     // the ACLs, as Linux does it, in transactions of their own after the inode exists
     let r = (|| -> Result<()> {
+        if ns_break() == NS_BREAK_NO_ACL {
+            return Err(LogError::NoSpace);
+        }
         if let Some(acl) = &acls.1 {
             attr_set(xl, ino, NS_ROOT, ACL_ACCESS_ATTR, &acl_to_disk(acl), SetMode::Any, now)?;
         }
@@ -466,22 +476,22 @@ fn new_node<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], spec
         Ok(())
     })();
     if let Err(e) = r {
-        // undo: the name goes, the inode is freed
-        if tmp {
-            let _ = inactivate_tmp(xl, ino);
-        } else if is_dir {
-            if rmdir(xl, cfg, dp, name, now).is_ok() {
-                let _ = inactivate(xl, ino);
-            }
-        } else if unlink(xl, cfg, dp, name, now).is_ok() {
-            let _ = inactivate(xl, ino);
+        // undo: the name goes, the inode is freed (when that fails too, it is the caller's to free)
+        let gone = tmp || if is_dir { rmdir(xl, cfg, dp, name, now).is_ok() } else { unlink(xl, cfg, dp, name, now).is_ok() };
+        if gone && free(xl, ino).is_err() {
+            xl.unfreed = Some(ino);
         }
         return Err(e);
     }
     Ok(ino)
 }
 
-fn inactivate_tmp<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
+/// Free an unlinked inode.
+fn free<D: LogDev>(xl: &mut XLog<D>, ino: u64) -> Result<()> {
+    let once = NS_BREAK.compare_exchange(NS_BREAK_NO_FREE_ONCE, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if once || matches!(ns_break(), NS_BREAK_NO_FREE | NS_BREAK_NO_ACL) {
+        return Err(LogError::NoMemory);
+    }
     inactivate(xl, ino)
 }
 
@@ -512,6 +522,95 @@ pub fn mknod<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], mod
 /// A symbolic link (mode 0777; inline when the target fits the inode, else in blocks).
 pub fn symlink<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], target: &[u8], cr: &Creds, now: Now) -> Result<u64> {
     new_node(xl, cfg, dp, name, Spec::Symlink(target), S_IFLNK | 0o777, cr, None, now)
+}
+
+/// The target of the symbolic link `ino` as the log sees it: a target in blocks may not be home yet.
+pub fn readlink<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<Vec<u8>> {
+    let ip = xl.inode_view(ino)?;
+    if be16(&ip, 2) & S_IFMT != S_IFLNK {
+        return Err(inv("EINVAL"));
+    }
+    let size = be64(&ip, 56) as usize;
+    if size == 0 || size > SYMLINK_MAX {
+        return Err(LogError::Corrupt("symlink size"));
+    }
+    if ip[5] == FMT_LOCAL {
+        let cap = if ip[82] != 0 { ip[82] as usize * 8 } else { ip.len() - DINODE_CORE_SIZE };
+        if size > cap {
+            return Err(LogError::Corrupt("local symlink size"));
+        }
+        let t = ip.get(DINODE_CORE_SIZE..DINODE_CORE_SIZE + size).ok_or(LogError::Corrupt("local symlink size"))?;
+        return try_bytes(t);
+    }
+    let bs = xl.sb.blocksize as usize;
+    let (fk, _) = load_ro(xl, ino)?;
+    let mut out = try_with_cap(size)?;
+    let mut buf = try_with_cap(bs)?;
+    buf.resize(bs, 0u8);
+    for k in 0..symlink_blocks(bs, size) as u64 {
+        let e = fk.lookup(k).ok_or(LogError::Corrupt("symlink: block not mapped"))?;
+        let daddr = xl.sb.fsb_daddr(e.fsb + (k - e.off));
+        xl.read_cached(daddr, &mut buf)?;
+        let h = xfs_core::attr::RmtHdr::parse(&xl.sb, xfs_core::attr::SYMLINK_RMT_MAGIC, daddr, ino, &buf)?;
+        let part = h.payload(&buf);
+        if h.offset as usize != out.len() || out.len() + part.len() > size {
+            return Err(LogError::Corrupt("symlink block offset"));
+        }
+        out.extend_from_slice(part);
+    }
+    if out.len() != size {
+        return Err(LogError::Corrupt("symlink length"));
+    }
+    Ok(out)
+}
+
+/// Is `ino` an allocated inode, as the log sees the inode btree? For numbers from outside (file handles).
+pub fn inode_allocated<D: LogDev>(xl: &XLog<D>, ino: u64) -> Result<bool> {
+    use xfs_core::btree::{BtKind, SBlock};
+    let sb = &xl.sb;
+    let agno = sb.ino_agno(ino);
+    if agno >= sb.agcount || sb.ino_agbno(ino) >= sb.ag_blocks(agno) {
+        return Ok(false);
+    }
+    let agino = sb.ino_agino(ino);
+    let mut agi = [0u8; 512];
+    xl.read_cached(sb.agb_daddr(agno, 0) + 2, &mut agi)?;
+    let (mut bno, mut level) = (be32(&agi, 20), be32(&agi, 24));
+    let bs = sb.blocksize as usize;
+    let mut buf = try_with_cap(bs)?;
+    buf.resize(bs, 0u8);
+    if level == 0 || level > 16 {
+        return Err(LogError::Corrupt("inobt level"));
+    }
+    loop {
+        if bno == 0 || bno >= sb.ag_blocks(agno) {
+            return Err(LogError::Corrupt("inobt block number"));
+        }
+        // the cache verified the block when it was read; a changed one has no checksum yet
+        xl.read_cached(sb.agb_daddr(agno, bno), &mut buf)?;
+        update_cksum(&mut buf, 52);
+        let b = SBlock::parse(sb, BtKind::Ino, agno, bno, &buf)?;
+        if b.hdr.level as u32 != level - 1 {
+            return Err(LogError::Corrupt("inobt block level"));
+        }
+        // the last record (or key) that starts at or before the inode
+        let key = |i: usize| if b.is_leaf() { b.inobt_rec(i).startino } else { be32(b.node_key(i), 0) };
+        let (mut lo, mut hi) = (0, b.numrecs());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if key(mid) <= agino { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == 0 {
+            return Ok(false);
+        }
+        if b.is_leaf() {
+            let r = b.inobt_rec(lo - 1);
+            let slot = agino - r.startino;
+            return Ok(slot < 64 && r.slot_present(slot) && !r.slot_free(slot));
+        }
+        bno = b.node_ptr(lo - 1);
+        level -= 1;
+    }
 }
 
 /// O_TMPFILE: an unnamed regular file with link count 0 on the unlinked list (a crash frees it).
@@ -557,16 +656,16 @@ fn link_impl<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], ino
     if !same_project(&dip, &ip) {
         return Err(inv("EXDEV"));
     }
-    if dir.lookup(name).is_some() {
+    if dir.lookup(xl, name)?.is_some() {
         return Err(LogError::Exists);
     }
     if !tmp {
         let mut nd = dir.try_clone()?;
-        nd.add(DEnt { name: name.to_vec(), ino: WIDE, ftype: ftype_of_mode(mode) }).map_err(add_err)?;
+        nd.add(xl, DEnt { name: name.to_vec(), ino: WIDE, ftype: ftype_of_mode(mode) }).map_err(add_err)?;
         return crate::ns::link(xl, dp, name, ino, now);
     }
     let mut nd = dir.try_clone()?;
-    nd.add(DEnt { name: name.to_vec(), ino, ftype: ftype_of_mode(mode) }).map_err(add_err)?;
+    nd.add(xl, DEnt { name: name.to_vec(), ino, ftype: ftype_of_mode(mode) }).map_err(add_err)?;
     let mut tp = xl.trans_alloc_blocks(res_for(xl, dp, 6)?, crate::resv::link(xl, dp)?, Resv::Normal)?;
     let mut d = Dfops::new();
     let mut ags = ags_of(xl, dp)?;
@@ -601,7 +700,7 @@ pub fn unlink<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], no
         return Err(LogError::IsDir);
     }
     nm(name)?;
-    let e = dir.lookup(name).ok_or(LogError::NotFound)?;
+    let e = dir.lookup(xl, name)?.ok_or(LogError::NotFound)?;
     if e.ftype == FT_DIR {
         return Err(LogError::IsDir);
     }
@@ -624,7 +723,7 @@ pub fn rmdir<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, dp: u64, name: &[u8], now
         return Err(LogError::NotEmpty);
     }
     nm(name)?;
-    let e = dir.lookup(name).ok_or(LogError::NotFound)?;
+    let e = dir.lookup(xl, name)?.ok_or(LogError::NotFound)?;
     if e.ftype != FT_DIR {
         return Err(LogError::NotDir);
     }
@@ -646,9 +745,9 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, odp: u64, oname: &[u8], 
     }
     nm(oname)?;
     nm(nname)?;
-    let src = od.lookup(oname).ok_or(LogError::NotFound)?;
+    let src = od.lookup(xl, oname)?.ok_or(LogError::NotFound)?;
     let sip = child(xl, &src)?;
-    let dst = nd.lookup(nname);
+    let dst = nd.lookup(xl, nname)?;
     if let Some(t) = &dst {
         if flags & RENAME_NOREPLACE != 0 {
             return Err(LogError::Exists);
@@ -674,12 +773,12 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, odp: u64, oname: &[u8], 
         return Err(inv("EMLINK"));
     }
     if dst.is_none() {
-        // a directory that would outgrow the leaf form is a full disk (design 2.2)
+        // a directory that cannot take the name is a full disk (design 2.2)
         let mut plan = nd;
         if odp == ndp {
-            plan.remove(oname)?;
+            plan.remove(xl, oname)?;
         }
-        plan.add(DEnt { name: nname.to_vec(), ino: src.ino, ftype: src.ftype }).map_err(add_err)?;
+        plan.add(xl, DEnt { name: nname.to_vec(), ino: src.ino, ftype: src.ftype }).map_err(add_err)?;
     }
     // Linux answers EEXIST, not ENOTEMPTY, for a target directory that has entries
     crate::ns::rename(xl, odp, oname, ndp, nname, flags & RENAME_NOREPLACE != 0, now).map_err(|e| if e == LogError::NotEmpty { LogError::Exists } else { e })
@@ -688,7 +787,7 @@ pub fn rename<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, odp: u64, oname: &[u8], 
 /// The last close of an unlinked inode: free its blocks and the inode.
 pub fn release<D: LogDev>(xl: &mut XLog<D>, cfg: &NsCfg, ino: u64) -> Result<()> {
     ro(cfg)?;
-    inactivate(xl, ino)
+    free(xl, ino)
 }
 
 /// Free every inode on the unlinked lists of the AGIs (what Linux does at mount): the files that

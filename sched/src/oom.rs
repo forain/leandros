@@ -137,6 +137,47 @@ static SELF_HELD_LOGGED: AtomicBool = AtomicBool::new(false);
 /// One task at a time judges victims; the others wait for its verdict instead of each killing one more.
 static PICKING: AtomicBool = AtomicBool::new(false);
 
+/// What the last victim's state says, `age` ns after its kill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Judge {
+    /// It is the task that asks, inside a nofail scope: it cannot die before it gets memory. Judge another one.
+    SelfHeld,
+    /// It still has its address space and its time is not up: wait for it.
+    Wait,
+    /// Its address space is closed and the frames are on the way, or it is another process that needs longer than its time to get
+    /// there: wait while free memory grows.
+    Settle,
+    /// Nothing more to expect from it.
+    Over,
+}
+
+/// `gone`: the victim's address space is closed. `own`: the victim is the caller's group. `scoped`: the caller is in a nofail scope.
+fn judge(gone: bool, own: bool, scoped: bool, age: u64) -> Judge {
+    if gone { return if age < 2 * GRACE_NS { Judge::Settle } else { Judge::Over }; }
+    if own && scoped && age >= SELF_GRACE_NS { return Judge::SelfHeld; }
+    if age < if own { SELF_GRACE_NS } else { GRACE_NS } { return Judge::Wait; }
+    if !own && age < 2 * GRACE_NS { Judge::Settle } else { Judge::Over }
+}
+
+/// Self test (kernel tests): a condemned task that waits for memory inside a nofail scope is given up after `SELF_GRACE_NS`, and
+/// only then and only there. Such a kill needs another task that judges while the scope is only passing by, so it cannot be
+/// provoked on demand; the decision and what follows it (`held_groups`: `pick` skips the group) are tested apart. The names of
+/// the wrong cases.
+pub fn self_held_failures() -> alloc::vec::Vec<&'static str> {
+    let (s, g) = (SELF_GRACE_NS, GRACE_NS);
+    [
+        ("own victim in a scope, grace not over", judge(false, true, true, s - 1) == Judge::Wait),
+        ("own victim in a scope, grace over", judge(false, true, true, s) == Judge::SelfHeld),
+        ("own victim in a scope, long after", judge(false, true, true, 100 * g) == Judge::SelfHeld),
+        ("own victim outside a scope", judge(false, true, false, s) == Judge::Over),
+        ("foreign victim, asked from a scope", judge(false, false, true, s) == Judge::Wait),
+        ("foreign victim, grace over", judge(false, false, true, g) == Judge::Settle),
+        ("foreign victim, twice the grace over", judge(false, false, true, 2 * g) == Judge::Over),
+        ("teardown under way", judge(true, true, true, s) == Judge::Settle),
+        ("teardown over", judge(true, false, false, 2 * g) == Judge::Over),
+    ].iter().filter(|c| !c.1).map(|c| c.0).collect()
+}
+
 /// Is the last victim still expected to give memory back?
 fn victim_pending(me: Pid) -> bool {
     let p = PENDING.load(Ordering::Relaxed);
@@ -144,7 +185,9 @@ fn victim_pending(me: Pid) -> bool {
     let now = unsafe { crate::arch_monotonic_ns() };
     let age = now.saturating_sub(PENDING_NS.load(Ordering::Relaxed));
     let gone = crate::proc_mem_of(p as Pid).is_none();
-    if !gone && p as Pid == me && age >= SELF_GRACE_NS && mm::slab::nofail::in_scope() {
+    let own = p as Pid == me;
+    let v = judge(gone, own, own && mm::slab::nofail::in_scope(), age);
+    if v == Judge::SelfHeld {
         // The victim is the task that waits for memory inside a nofail scope: its kill is held until the scope ends, which needs
         // memory. Give the victim up (it stays condemned) and judge again: pick() skips groups stuck in a scope (`held_groups`), so
         // another process is chosen, or nothing is left and the allocator panics ("nofail pool empty") instead of waiting forever.
@@ -154,8 +197,8 @@ fn victim_pending(me: Pid) -> bool {
         let _ = PENDING.compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed);
         return false;
     }
-    if !gone && age < if p as Pid == me { SELF_GRACE_NS } else { GRACE_NS } { return true; }
-    if (gone || p as Pid != me) && age < 2 * GRACE_NS {
+    if v == Judge::Wait { return true; }
+    if v == Judge::Settle {
         // "No address space" is the start of the teardown, not its end: judging the next process here killed
         // a login shell 4 ms after the 800 MiB hog (kheap_pressure, aarch64). A victim with many threads may
         // need longer than the grace to get there: as long as memory comes back nobody else is judged.

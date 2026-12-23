@@ -58,6 +58,8 @@ const RES: u32 = 65536;
 const UNMAP_BATCH: usize = 32;
 /// Cached pages one step of a page loop looks at (drop, zero): the lists are this long whatever the cache holds.
 const PAGE_BATCH: usize = 1024;
+/// A data write is not made in smaller pieces than this (the kernel's reserve serves requests up to 32 KiB).
+const WRITE_MIN: usize = 32768;
 /// Extents one transaction maps, converts or marks unwritten at most: a larger range takes several, so
 /// that no file is fragmented enough to overrun the log reservation or the reserve pool.
 pub const STEP_EXTS: usize = 32;
@@ -435,6 +437,7 @@ impl DataIo {
         let isz = self.size(xl, ino)?;
         let (fk, _) = load_ro(xl, ino)?;
         let mut i = 0;
+        let mut buf = Vec::new();
         while i < fbs.len() {
             let e = fk.lookup(fbs[i]).ok_or(LogError::Corrupt("writeback: block without a mapping"))?;
             let fsb = e.fsb + (fbs[i] - e.off);
@@ -442,8 +445,16 @@ impl DataIo {
             while j < fbs.len() && fbs[j] == fbs[j - 1] + 1 && fbs[j] < e.end() {
                 j += 1;
             }
-            let mut buf = Vec::new();
-            buf.try_reserve_exact((j - i) * self.bs).map_err(|_| LogError::NoMemory)?;
+            // one write for the whole run when there is memory for it (up to 4 MiB in one piece), else in smaller pieces:
+            // write-back is what frees memory, so it must get on when none is left
+            buf.clear();
+            while buf.try_reserve_exact((j - i) * self.bs).is_err() {
+                // (a single block cannot be cut, however large it is)
+                if j - i == 1 || (j - i) * self.bs <= WRITE_MIN {
+                    return Err(LogError::NoMemory);
+                }
+                j = i + (j - i).div_ceil(2);
+            }
             for fb in &fbs[i..j] {
                 let p = self.pages.get(&(ino, *fb)).ok_or(LogError::Corrupt("writeback: page vanished"))?;
                 let live = if self.brk.no_tailzero { self.bs } else { isz.saturating_sub(fb * self.bsz()).min(self.bsz()) as usize };

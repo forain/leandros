@@ -56,11 +56,10 @@ check() { # NAME shell-snippet run on the live mount ($1 = mount)
   m="$(mktemp -d "$W/mnt.XXXXXX")"
   if ! mount_img "$img" "$m" 2>"$W/mnterr.txt"; then echo "FAIL $1: linux refused to mount: $(tail -1 "$W/mnterr.txt")"; rmdir "$m"; fail=1; return; fi
   out="$(sudo bash -c "$2" _ "$m" 2>&1)"; rc=$?
-  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
-  mountpoint -q "$m" && xfs_die "could not unmount $m"; rmdir "$m"
+  xfs_umount "$m"; rmdir "$m"
   [ $rc = 0 ] || { echo "FAIL $1: $out"; fail=1; return; }
   [ -z "${NOREPAIR:-}" ] || { echo "PASS $1 (mount only) ${out:0:60}"; return; }
-  rep="$(xfs_repair -n "$img" 2>&1)"; rrc=$?
+  rep="$(xfs_repair_n "$img" 2>&1)"; rrc=$?
   [ $rrc = 0 ] || { echo "FAIL $1: xfs_repair -n: $(echo "$rep" | grep -iE 'error|bad|would|corrupt|disconnected' | head -3 | tr '\n' ' ')"; fail=1; return; }
   echo "PASS $1 ${out:0:60}"
 }

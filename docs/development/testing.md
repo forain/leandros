@@ -81,7 +81,7 @@ python3 .claude/skills/run-leandros/runtests.py aarch64 drm --suite drm --virgl
 python3 .claude/skills/run-leandros/runtests.py x86_64 one /bin/ptytest       # any commands
 ```
 
-It boots, logs in as root on the serial console and runs each command through the driver's sentinel-framed `run`, so interleaved kernel lines cannot turn a finished run into an unknown status. The named lists (`--suite`, repeatable) are:
+It boots, logs in as root on the serial console and runs each command through the driver's sentinel-framed `run`, so interleaved kernel lines cannot turn a finished run into an unknown status. `runtests.py --not-in-full-run` prints the commands that neither `regress` nor the nightly list contains: a new suite that shows up there is run only by somebody who names it. The named lists (`--suite`, repeatable) are:
 
 | Suite | Commands |
 |---|---|

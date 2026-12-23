@@ -80,6 +80,9 @@ impl Timestamp {
     }
 }
 
+/// Most extents of a data fork (the 48-bit counter of NREXT64).
+pub const MAX_EXTENTS: u64 = (1 << 48) - 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dinode {
     pub mode: u16,
@@ -199,6 +202,12 @@ impl Dinode {
     fn verify_forks(&self, sb: &Superblock) -> Result<()> {
         let dsz = self.data_fork_size(sb);
         let asz = self.attr_fork_size(sb);
+        if self.size > i64::MAX as u64 {
+            return Err(Error::BadField("di_size"));
+        }
+        if self.nextents > MAX_EXTENTS {
+            return Err(Error::BadField("di_nextents"));
+        }
         match self.format {
             FMT_DEV => {
                 if !matches!(self.mode & S_IFMT, S_IFCHR | S_IFBLK | S_IFSOCK | S_IFIFO) {
@@ -211,7 +220,7 @@ impl Dinode {
                 }
             }
             FMT_EXTENTS => {
-                if self.nextents as usize * 16 > dsz {
+                if self.nextents > dsz as u64 / 16 {
                     return Err(Error::BadField("di_nextents"));
                 }
             }
@@ -226,7 +235,7 @@ impl Dinode {
             match self.aformat {
                 FMT_LOCAL => {}
                 FMT_EXTENTS => {
-                    if self.anextents as usize * 16 > asz {
+                    if self.anextents as usize > asz / 16 {
                         return Err(Error::BadField("di_anextents"));
                     }
                 }

@@ -161,8 +161,10 @@ pub struct ParentPtr {
 
 const NS_MASK: u8 = ATTR_ROOT | ATTR_SECURE | ATTR_PARENT;
 const MAX_SYMLINK: u64 = 1024;
-/// Upper bound on da-btree / sibling chain steps, so a corrupt cycle cannot loop forever.
-const MAX_CHAIN: u32 = 1 << 24;
+/// Longest value of an extended attribute.
+const MAX_ATTR_VALUE: u32 = 65536;
+/// Most levels an inode btree can have (with any block size less than this).
+const MAX_INOBT_LEVEL: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirForm {
@@ -186,10 +188,61 @@ fn corrupt(what: &'static str) -> Error {
     Error::BadField(what)
 }
 
+fn zeroed(n: usize) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| Error::NoMemory)?;
+    v.resize(n, 0);
+    Ok(v)
+}
+
+fn bytes(b: &[u8]) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(b.len()).map_err(|_| Error::NoMemory)?;
+    v.extend_from_slice(b);
+    Ok(v)
+}
+
+fn push<T>(v: &mut Vec<T>, x: T) -> Result<()> {
+    v.try_reserve(1).map_err(|_| Error::NoMemory)?;
+    v.push(x);
+    Ok(())
+}
+
+/// A walk from leaf to leaf along the forward links of a hash tree. Every block has to name the one before it, so no block can
+/// come twice except the first one, and that one is refused: the walk ends, whatever the links say.
+struct Chain {
+    start: u64,
+    at: u64,
+    prev: Option<u64>,
+}
+
+impl Chain {
+    fn new(at: u64) -> Chain {
+        Chain { start: at, at, prev: None }
+    }
+    /// The block at `at` was read.
+    fn check(&self, info: &Da3Info) -> Result<()> {
+        if self.prev.is_some_and(|p| p != info.back as u64) {
+            return Err(corrupt("leaf sibling link"));
+        }
+        Ok(())
+    }
+    /// Go on to the block after it (not 0, the end).
+    fn step(&mut self, info: &Da3Info) -> Result<()> {
+        let next = info.forw as u64;
+        if next == self.start || next == self.at {
+            return Err(corrupt("leaf chain is a loop"));
+        }
+        self.prev = Some(self.at);
+        self.at = next;
+        Ok(())
+    }
+}
+
 impl<D: BlockDev> Fs<D> {
     /// Read and gate the superblock. Any filesystem the feature gate refuses is refused here.
     pub fn open(dev: D) -> Result<Fs<D>> {
-        let mut b = vec![0u8; 4096];
+        let mut b = zeroed(4096)?;
         dev.read(0, &mut b)?;
         let (sb, feat) = Superblock::open(&b)?;
         Ok(Fs { dev, sb, feat, vmemo: VMemo::new() })
@@ -224,7 +277,7 @@ impl<D: BlockDev> Fs<D> {
         if start == byte && end - start == out.len() as u64 {
             return self.dev.read(start >> 9, out);
         }
-        let mut tmp = vec![0u8; (end - start) as usize];
+        let mut tmp = zeroed((end - start) as usize)?;
         self.dev.read(start >> 9, &mut tmp)?;
         let o = (byte - start) as usize;
         out.copy_from_slice(&tmp[o..o + out.len()]);
@@ -232,9 +285,10 @@ impl<D: BlockDev> Fs<D> {
     }
 
     fn check_fsb(&self, fsb: u64, nblk: u64) -> Result<()> {
+        // (all bits of the AG number: `fsb_agno` keeps 32)
         let ag = self.sb.fsb_agno(fsb);
         let bno = self.sb.fsb_agbno(fsb) as u64;
-        if ag >= self.sb.agcount || bno + nblk > self.sb.ag_blocks(ag) as u64 {
+        if fsb >> self.sb.agblklog >= self.sb.agcount as u64 || bno + nblk > self.sb.ag_blocks(ag) as u64 {
             return Err(corrupt("block number out of range"));
         }
         Ok(())
@@ -244,7 +298,7 @@ impl<D: BlockDev> Fs<D> {
     pub fn read_fsb(&self, fsb: u64, nblk: u32) -> Result<(u64, Vec<u8>)> {
         self.check_fsb(fsb, nblk as u64)?;
         let daddr = self.sb.fsb_daddr(fsb);
-        let mut buf = vec![0u8; nblk as usize * self.sb.blocksize as usize];
+        let mut buf = zeroed(nblk as usize * self.sb.blocksize as usize)?;
         self.dev.read(daddr, &mut buf)?;
         Ok((daddr, buf))
     }
@@ -254,7 +308,7 @@ impl<D: BlockDev> Fs<D> {
             return Err(corrupt("ag block out of range"));
         }
         let daddr = self.sb.agb_daddr(agno, agbno);
-        let mut buf = vec![0u8; self.sb.blocksize as usize];
+        let mut buf = zeroed(self.sb.blocksize as usize)?;
         self.dev.read(daddr, &mut buf)?;
         Ok((daddr, buf))
     }
@@ -263,7 +317,7 @@ impl<D: BlockDev> Fs<D> {
         if agno >= self.sb.agcount {
             return Err(corrupt("agno"));
         }
-        let mut b = vec![0u8; self.sb.sectsize as usize];
+        let mut b = zeroed(self.sb.sectsize as usize)?;
         self.dev.read(self.sb.ag_sector_byte(agno, 2) >> 9, &mut b)?;
         Agi::parse(&self.sb, agno, &b)
     }
@@ -278,6 +332,9 @@ impl<D: BlockDev> Fs<D> {
         let agi = self.read_agi(agno)?;
         if agi.level == 0 || agi.root == 0 {
             return Ok(None);
+        }
+        if agi.level > MAX_INOBT_LEVEL {
+            return Err(corrupt("agi_level"));
         }
         let mut bno = agi.root;
         let mut level = agi.level;
@@ -364,7 +421,7 @@ impl<D: BlockDev> Fs<D> {
         if ag >= self.sb.agcount || bno >= self.sb.ag_blocks(ag) {
             return Err(corrupt("inode number out of range"));
         }
-        let mut raw = vec![0u8; self.sb.inodesize as usize];
+        let mut raw = zeroed(self.sb.inodesize as usize)?;
         self.read_bytes(self.sb.agb_byte(ag, bno) + off as u64, &mut raw)?;
         let d = Dinode::parse(&self.sb, ino, &raw)?;
         Ok(Inode { ino, d, raw })
@@ -376,6 +433,9 @@ impl<D: BlockDev> Fs<D> {
         let mut out = vec![];
         if agi.level == 0 || agi.root == 0 {
             return Ok(out);
+        }
+        if agi.level > MAX_INOBT_LEVEL {
+            return Err(corrupt("agi_level"));
         }
         self.inobt_collect(agno, agi.root, agi.level, &mut out)?;
         Ok(out)
@@ -392,7 +452,11 @@ impl<D: BlockDev> Fs<D> {
                 let r = b.inobt_rec(i);
                 for s in 0..64 {
                     if r.slot_present(s) && !r.slot_free(s) {
-                        out.push(self.sb.make_ino(agno, r.startino + s));
+                        let ino = self.sb.make_ino(agno, r.startino.wrapping_add(s));
+                        if out.last().is_some_and(|&l| l >= ino) {
+                            return Err(corrupt("inobt order"));
+                        }
+                        push(out, ino)?;
                     }
                 }
             }
@@ -418,15 +482,20 @@ impl<D: BlockDev> Fs<D> {
         match fmt {
             FMT_LOCAL => return Ok(m),
             FMT_EXTENTS => {
-                if n as usize * BMBT_REC_SIZE > fork.len() {
+                if n > (fork.len() / BMBT_REC_SIZE) as u64 {
                     return Err(corrupt("extent count exceeds fork"));
                 }
-                m.recs = extent_list(fork, n as usize).collect();
+                for r in extent_list(fork, n as usize) {
+                    self.add_extent(&mut m, r)?;
+                }
             }
             FMT_BTREE => {
                 let root = BmdrRoot::parse(fork)?;
+                if root.level > bmbt_max_level(self.sb.blocksize) {
+                    return Err(corrupt("bmbt depth"));
+                }
                 for i in 0..root.numrecs as usize {
-                    self.walk_bmbt(ip.ino, root.ptr(i), root.level - 1, &mut m)?;
+                    self.walk_bmbt(ip.ino, root.ptr(i), root.level - 1, n, &mut m)?;
                 }
                 if m.recs.len() as u64 != n {
                     return Err(corrupt("bmbt extent count"));
@@ -434,31 +503,44 @@ impl<D: BlockDev> Fs<D> {
             }
             _ => return Err(corrupt("fork format")),
         }
-        let mut next = 0u64;
-        for r in &m.recs {
-            if r.blockcount == 0 || r.startoff < next {
-                return Err(corrupt("extent order"));
-            }
-            self.check_fsb(r.startblock, r.blockcount as u64)?;
-            next = r.startoff + r.blockcount as u64;
-        }
         Ok(m)
     }
 
-    fn walk_bmbt(&self, owner: u64, fsb: u64, level: u16, m: &mut ExtentMap) -> Result<()> {
+    /// Append the next extent: not empty, behind the one before, inside the file offset space and inside one AG.
+    fn add_extent(&self, m: &mut ExtentMap, r: BmbtRec) -> Result<()> {
+        let next = m.recs.last().map_or(0, |l| l.startoff + l.blockcount as u64);
+        if r.blockcount == 0 || r.startoff < next {
+            return Err(corrupt("extent order"));
+        }
+        if r.startoff + r.blockcount as u64 > MAX_FILE_BLOCKS {
+            return Err(corrupt("extent beyond the largest file"));
+        }
+        self.check_fsb(r.startblock, r.blockcount as u64)?;
+        push(&mut m.recs, r)
+    }
+
+    /// The extents below block `fsb`, `n` in the whole tree at most. The depth is limited by the root's check and every block
+    /// has to add extents in rising order, so a block that is reached twice ends the walk.
+    fn walk_bmbt(&self, owner: u64, fsb: u64, level: u16, n: u64, m: &mut ExtentMap) -> Result<()> {
         let (daddr, buf) = self.read_fsb(fsb, 1)?;
         let b = BmbtBlock::parse(&self.sb, daddr, owner, &buf)?;
         if b.hdr.level != level {
             return Err(corrupt("bmbt level"));
         }
+        if b.numrecs() == 0 {
+            return Err(corrupt("empty bmbt block"));
+        }
         m.bmbt_blocks += 1;
         if b.is_leaf() {
+            if m.recs.len() as u64 + b.numrecs() as u64 > n {
+                return Err(corrupt("bmbt extent count"));
+            }
             for i in 0..b.numrecs() {
-                m.recs.push(b.rec(i));
+                self.add_extent(m, b.rec(i))?;
             }
         } else {
             for i in 0..b.numrecs() {
-                self.walk_bmbt(owner, b.node_ptr(i), level - 1, m)?;
+                self.walk_bmbt(owner, b.node_ptr(i), level - 1, n, m)?;
             }
         }
         Ok(())
@@ -514,15 +596,16 @@ impl<D: BlockDev> Fs<D> {
             match m.find(lblk) {
                 None => {
                     // hole: zeros up to the next extent (or the end)
+                    // (counted from here: a file block times the block size can be more than 64 bits hold)
                     let i = m.recs.partition_point(|r| r.startoff <= lblk);
-                    let end = m.recs.get(i).map_or(u64::MAX, |r| r.startoff * bs);
-                    let n = core::cmp::min((buf.len() - done) as u64, end - pos) as usize;
+                    let left = m.recs.get(i).map_or(u64::MAX, |r| (r.startoff - lblk).saturating_mul(bs) - in_blk);
+                    let n = core::cmp::min((buf.len() - done) as u64, left) as usize;
                     buf[done..done + n].fill(0);
                     done += n;
                 }
                 Some(e) => {
-                    let ext_end = (e.startoff + e.blockcount as u64) * bs;
-                    let n = core::cmp::min((buf.len() - done) as u64, ext_end - pos) as usize;
+                    let left = (e.startoff + e.blockcount as u64 - lblk) * bs - in_blk;
+                    let n = core::cmp::min((buf.len() - done) as u64, left) as usize;
                     if e.unwritten {
                         buf[done..done + n].fill(0);
                     } else {
@@ -560,10 +643,12 @@ impl<D: BlockDev> Fs<D> {
             for l in e.startoff..e.startoff + e.blockcount as u64 {
                 let (daddr, buf) = self.read_fsb(e.startblock + (l - e.startoff), 1)?;
                 let h = RmtHdr::parse(&self.sb, SYMLINK_RMT_MAGIC, daddr, ip.ino, &buf)?;
-                if h.offset as usize != out.len() {
+                let part = h.payload(&buf);
+                if h.offset as usize != out.len() || part.is_empty() || out.len() + part.len() > size as usize {
                     return Err(corrupt("symlink block offset"));
                 }
-                out.extend_from_slice(h.payload(&buf));
+                out.try_reserve(part.len()).map_err(|_| Error::NoMemory)?;
+                out.extend_from_slice(part);
             }
         }
         if out.len() as u64 != size {
@@ -619,36 +704,79 @@ impl<D: BlockDev> Fs<D> {
 
     /// All entries of a directory, "." and ".." included, in directory (offset) order.
     pub fn readdir(&self, dp: &Inode) -> Result<Vec<DirEnt>> {
+        let m = self.dir_map(dp)?;
+        let mut out = vec![];
+        let mut full = Ok(());
+        self.readdir_from(dp, &m, 0, |e, _| {
+            full = bytes(e.name).and_then(|name| push(&mut out, DirEnt { name, ino: e.ino, ftype: e.ftype }));
+            full.is_ok()
+        })?;
+        full?;
+        Ok(out)
+    }
+
+    /// The extent map `readdir_from` wants (empty for the shortform). No two of its extents may share a block: a directory
+    /// never does, and one block named many times would make a listing as long as the volume's author likes.
+    pub fn dir_map(&self, dp: &Inode) -> Result<ExtentMap> {
         if !dp.d.is_dir() {
             return Err(Error::Unsupported("not a directory"));
         }
-        let mut out = vec![];
         if dp.d.format == FMT_LOCAL {
-            let sf = SfDir::parse(dp.data_fork(&self.sb), dp.d.size, self.feat.ftype)?;
-            out.push(DirEnt { name: b".".to_vec(), ino: dp.ino, ftype: FT_DIR });
-            out.push(DirEnt { name: b"..".to_vec(), ino: sf.parent, ftype: FT_DIR });
-            for e in sf.iter() {
-                out.push(Self::own(&e?));
-            }
-            return Ok(out);
+            return Ok(ExtentMap::default());
         }
-        let (leaf_start, _) = self.dir_geometry()?;
+        self.dir_geometry()?;
         let m = self.fork_map(dp, false)?;
-        for e in &m.recs {
-            if e.startoff >= leaf_start {
-                break;
+        let mut used: Vec<(u64, u32)> = Vec::new();
+        used.try_reserve_exact(m.recs.len()).map_err(|_| Error::NoMemory)?;
+        used.extend(m.recs.iter().map(|r| (r.startblock, r.blockcount)));
+        used.sort_unstable();
+        if used.windows(2).any(|w| w[0].0 + w[0].1 as u64 > w[1].0) {
+            return Err(corrupt("directory block mapped twice"));
+        }
+        Ok(m)
+    }
+
+    /// Call `f` for the entries of a directory from the place `from` on (0: from the start), "." and ".." included, in directory
+    /// order, with the place behind each; it returns false to stop. A place is never 0 and stays right as long as the
+    /// directory does not change. `m` is the directory's `dir_map`. Only one block is held at a time.
+    pub fn readdir_from(&self, dp: &Inode, m: &ExtentMap, from: u64, mut f: impl FnMut(&DirEntry, u64) -> bool) -> Result<()> {
+        if !dp.d.is_dir() {
+            return Err(Error::Unsupported("not a directory"));
+        }
+        if dp.d.format == FMT_LOCAL {
+            // the place is the number of entries before it
+            let sf = SfDir::parse(dp.data_fork(&self.sb), dp.d.size, self.feat.ftype)?;
+            let dot = |name, ino| Ok(DirEntry { ino, name, ftype: FT_DIR, offset: 0 });
+            let dots = [dot(&b"."[..], dp.ino), dot(&b".."[..], sf.parent)];
+            for (i, e) in dots.into_iter().chain(sf.iter()).enumerate() {
+                let e = e?;
+                if i as u64 >= from && !f(&e, i as u64 + 1) {
+                    break;
+                }
             }
-            for l in e.startoff..e.startoff + e.blockcount as u64 {
+            return Ok(());
+        }
+        // the place is the offset in the directory / 8
+        let (leaf_start, _) = self.dir_geometry()?;
+        let per = self.sb.blocksize as u64 / 8;
+        let first = from / per;
+        let i = m.recs.partition_point(|r| r.startoff + r.blockcount as u64 <= first);
+        for e in m.recs.iter().skip(i).take_while(|e| e.startoff < leaf_start) {
+            for l in e.startoff.max(first)..(e.startoff + e.blockcount as u64).min(leaf_start) {
                 let (daddr, buf) = self.read_fsb(e.startblock + (l - e.startoff), 1)?;
-                let db = DataBlock::parse(&self.sb, self.feat.ftype, daddr, dp.ino, &buf)?;
+                let t = self.vtrust(daddr);
+                let db = DataBlock::parse_t(&self.sb, self.feat.ftype, daddr, dp.ino, &buf, t)?;
+                self.vmark(daddr);
                 for it in db.items() {
-                    if let DataItem::Entry(en) = it? {
-                        out.push(Self::own(&en));
+                    let DataItem::Entry(en) = it? else { continue };
+                    let at = l * per + en.offset as u64 / 8;
+                    if at >= from && !f(&en, at + data_entsize(en.name.len(), self.feat.ftype) as u64 / 8) {
+                        return Ok(());
                     }
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Entry at directory byte address `addr` (the leaf's 8-byte-unit address times 8).
@@ -763,10 +891,11 @@ impl<D: BlockDev> Fs<D> {
             }
             break;
         }
-        let mut chain = 0u32;
+        let mut chain = Chain::new(lblk);
         loop {
-            let (daddr, buf) = self.fork_block(dp.ino, &m, lblk)?.ok_or(corrupt("dir leaf hole"))?;
+            let (daddr, buf) = self.fork_block(dp.ino, &m, chain.at)?.ok_or(corrupt("dir leaf hole"))?;
             let lf = DirLeaf::parse(&self.sb, daddr, dp.ino, &buf)?;
+            chain.check(&lf.info)?;
             let n = lf.count as usize;
             let (mut lo, mut hi) = (0usize, n);
             while lo < hi {
@@ -792,49 +921,30 @@ impl<D: BlockDev> Fs<D> {
             if i < n || lf.info.forw == 0 || lf.info.magic == DIR3_LEAF1_MAGIC {
                 return Ok(None);
             }
-            chain += 1;
-            if chain > MAX_CHAIN {
-                return Err(corrupt("dir leaf chain"));
-            }
-            lblk = lf.info.forw as u64;
+            chain.step(&lf.info)?;
         }
     }
 
     // ---------------- extended attributes ----------------
 
     fn attr_value(&self, ip: &Inode, m: &ExtentMap, valueblk: u32, len: u32) -> Result<Vec<u8>> {
-        let mut val: Vec<u8> = Vec::with_capacity(len as usize);
+        if len > MAX_ATTR_VALUE {
+            return Err(corrupt("remote attr length"));
+        }
+        let mut val: Vec<u8> = Vec::new();
+        val.try_reserve_exact(len as usize).map_err(|_| Error::NoMemory)?;
         let mut l = valueblk as u64;
-        let mut guard = 0u32;
         while (val.len() as u64) < len as u64 {
             let (daddr, buf) = self.fork_block(ip.ino, m, l)?.ok_or(corrupt("remote attr hole"))?;
             let h = RmtHdr::parse(&self.sb, ATTR_RMT_MAGIC, daddr, ip.ino, &buf)?;
-            if h.offset as usize != val.len() || h.bytes == 0 {
+            // (every block adds something, so the length also limits the blocks)
+            if h.offset as usize != val.len() || h.bytes == 0 || val.len() as u64 + h.bytes as u64 > len as u64 {
                 return Err(corrupt("remote attr block"));
             }
             val.extend_from_slice(h.payload(&buf));
             l += 1;
-            guard += 1;
-            if guard > MAX_CHAIN {
-                return Err(corrupt("remote attr chain"));
-            }
-        }
-        if val.len() as u64 != len as u64 {
-            return Err(corrupt("remote attr length"));
         }
         Ok(val)
-    }
-
-    fn attr_sf(&self, ip: &Inode) -> Result<Vec<AttrEnt>> {
-        let sf = SfAttrs::parse(ip.attr_fork(&self.sb))?;
-        let mut out = vec![];
-        for a in sf.iter() {
-            let a = a?;
-            if !a.is_incomplete() {
-                out.push(AttrEnt { name: a.name.to_vec(), value: a.value.to_vec(), flags: a.flags });
-            }
-        }
-        Ok(out)
     }
 
     /// Leftmost (`hash` None) or hash-directed descent of the attribute da-btree down to the
@@ -878,46 +988,61 @@ impl<D: BlockDev> Fs<D> {
     }
 
     /// All extended attributes in on-disk order (shortform: stored order, leaf forms: hash
-    /// order), parent pointers included; entries flagged incomplete are skipped.
+    /// order) with their values, parent pointers included; entries flagged incomplete are skipped.
     pub fn attr_list(&self, ip: &Inode) -> Result<Vec<AttrEnt>> {
+        let mut out = vec![];
+        self.attr_walk(ip, |m, a| {
+            let value = match a.remote {
+                Some((vb, vl)) => self.attr_value(ip, m, vb, vl)?,
+                None => bytes(a.value)?,
+            };
+            push(&mut out, AttrEnt { name: bytes(a.name)?, value, flags: a.flags })
+        })?;
+        Ok(out)
+    }
+
+    /// Call `f` with the name and flags of every extended attribute, in the order of `attr_list`. No value outside the attribute
+    /// blocks is read. An error of `f` ends the walk.
+    pub fn attr_names(&self, ip: &Inode, mut f: impl FnMut(&[u8], u8) -> Result<()>) -> Result<()> {
+        self.attr_walk(ip, |_, a| f(a.name, a.flags))
+    }
+
+    fn attr_walk(&self, ip: &Inode, mut f: impl FnMut(&ExtentMap, &Attr) -> Result<()>) -> Result<()> {
         if !ip.d.has_attr_fork() {
-            return Ok(vec![]);
+            return Ok(());
         }
         if ip.d.aformat == FMT_LOCAL {
-            return self.attr_sf(ip);
+            let none = ExtentMap::default();
+            for a in SfAttrs::parse(ip.attr_fork(&self.sb))?.iter() {
+                let a = a?;
+                if !a.is_incomplete() {
+                    f(&none, &a)?;
+                }
+            }
+            return Ok(());
         }
         let m = self.fork_map(ip, true)?;
         if m.recs.is_empty() {
             // an attribute fork Linux left behind with no extents (its last attribute was removed)
-            return Ok(vec![]);
+            return Ok(());
         }
-        let mut lblk = self.attr_find_leaf(ip, &m, None)?;
-        let mut out = vec![];
-        let mut chain = 0u32;
+        let mut chain = Chain::new(self.attr_find_leaf(ip, &m, None)?);
         loop {
-            let (daddr, buf) = self.fork_block(ip.ino, &m, lblk)?.ok_or(corrupt("attr leaf hole"))?;
+            let (daddr, buf) = self.fork_block(ip.ino, &m, chain.at)?.ok_or(corrupt("attr leaf hole"))?;
             let lf = AttrLeaf::parse(&self.sb, daddr, ip.ino, &buf)?;
+            chain.check(&lf.info)?;
             for i in 0..lf.count as usize {
                 let (_, a) = lf.entry(i)?;
                 if a.is_incomplete() {
                     continue;
                 }
-                let value = match a.remote {
-                    Some((vb, vl)) => self.attr_value(ip, &m, vb, vl)?,
-                    None => a.value.to_vec(),
-                };
-                out.push(AttrEnt { name: a.name.to_vec(), value, flags: a.flags });
+                f(&m, &a)?;
             }
             if lf.info.forw == 0 {
-                break;
+                return Ok(());
             }
-            chain += 1;
-            if chain > MAX_CHAIN {
-                return Err(corrupt("attr leaf chain"));
-            }
-            lblk = lf.info.forw as u64;
+            chain.step(&lf.info)?;
         }
-        Ok(out)
     }
 
     /// Look up one attribute by name and namespace flags (`ATTR_ROOT`, `ATTR_SECURE`, 0 for
@@ -929,9 +1054,10 @@ impl<D: BlockDev> Fs<D> {
             return Ok(None);
         }
         if ip.d.aformat == FMT_LOCAL {
-            for a in self.attr_sf(ip)? {
-                if a.name == name && a.flags & NS_MASK == ns {
-                    return Ok(Some(a.value));
+            for a in SfAttrs::parse(ip.attr_fork(&self.sb))?.iter() {
+                let a = a?;
+                if a.name == name && a.flags & NS_MASK == ns && !a.is_incomplete() {
+                    return Ok(Some(bytes(a.value)?));
                 }
             }
             return Ok(None);
@@ -941,14 +1067,15 @@ impl<D: BlockDev> Fs<D> {
             return Ok(None);
         }
         let h = hashname(name);
-        let mut lblk = self.attr_find_leaf(ip, &m, Some(h))?;
+        let lblk = self.attr_find_leaf(ip, &m, Some(h))?;
         if lblk == u64::MAX {
             return Ok(None);
         }
-        let mut chain = 0u32;
+        let mut chain = Chain::new(lblk);
         loop {
-            let (daddr, buf) = self.fork_block(ip.ino, &m, lblk)?.ok_or(corrupt("attr leaf hole"))?;
+            let (daddr, buf) = self.fork_block(ip.ino, &m, chain.at)?.ok_or(corrupt("attr leaf hole"))?;
             let lf = AttrLeaf::parse(&self.sb, daddr, ip.ino, &buf)?;
+            chain.check(&lf.info)?;
             let n = lf.count as usize;
             let (mut lo, mut hi) = (0usize, n);
             while lo < hi {
@@ -968,7 +1095,7 @@ impl<D: BlockDev> Fs<D> {
                 if a.name == name && a.flags & NS_MASK == ns && !a.is_incomplete() {
                     return Ok(Some(match a.remote {
                         Some((vb, vl)) => self.attr_value(ip, &m, vb, vl)?,
-                        None => a.value.to_vec(),
+                        None => bytes(a.value)?,
                     }));
                 }
                 i += 1;
@@ -976,11 +1103,7 @@ impl<D: BlockDev> Fs<D> {
             if i < n || lf.info.forw == 0 {
                 return Ok(None);
             }
-            chain += 1;
-            if chain > MAX_CHAIN {
-                return Err(corrupt("attr leaf chain"));
-            }
-            lblk = lf.info.forw as u64;
+            chain.step(&lf.info)?;
         }
     }
 

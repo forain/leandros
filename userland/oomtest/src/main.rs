@@ -1640,7 +1640,7 @@ fn case_knofail() -> u32 {
         println!("knofail frag wait: {} errno={e} fragwaits=+{d}", if ok { "ok" } else { "BAD" });
         if !ok { extra += 1; knofail_bad("frag wait", format!("errno={e},fragwaits={d}")); }
     }
-    // The same wait past its limit (30 s, 300 ms here): memory is free, so only the limit can start a kill. The hog must die, once;
+    // The same wait past its limit (10 s, 300 ms here): memory is free, so only the limit can start a kill. The hog must die, once;
     // the buddy stops failing when it has (or after 5 s).
     {
         cmd("nofail fraglimit 300");

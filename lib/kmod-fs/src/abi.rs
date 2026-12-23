@@ -313,6 +313,11 @@ kfs_ops! {
     umount_begin: fn(usize);
     /// (sb, ino) -> st_ino: `SuperOps::stat_ino`, for numbers from `INO_ALIAS` on (memory only). Empty: the number itself.
     stat_ino: fn(usize, u64) -> u64;
+    // (lane r2fs)
+    /// (sb, ino, generation) -> 1 (pinned, `unpin_inode` is due), 0 (this filesystem does not pin) or -errno: `InodeOps::pin_inode`.
+    pin_inode: fn(usize, u64, u32) -> i32;
+    /// (sb, ino)
+    unpin_inode: fn(usize, u64);
 }
 
 /// `gate` access kinds.

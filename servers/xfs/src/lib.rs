@@ -19,13 +19,19 @@
 //! OWNS the write fence (`fence_owned`, taken before the gate reads anything): the block layer admits writes from the log
 //! writer's token only, every other writer (a second mount, a raw `/dev/vdX` write) stays refused until umount. A refusal
 //! logs its rule and gives what the volume got before: EROFS to the caller that asked for read-write. Operations: setattr
-//! (mode, owner, times); everything else answers EROFS.
+//! (mode, owner, times), names, extended attributes and ACLs (`names.rs`). File data cannot be written yet: opening a file for
+//! writing, O_TMPFILE, truncate and fallocate answer EROFS.
 #![no_std]
 
 extern crate alloc;
+#[cfg(feature = "host")]
+extern crate std;
 
 mod fsimpl;
 mod kenv;
+#[cfg(feature = "host")]
+pub use kenv::host;
+mod names;
 mod rw;
 
 use alloc::boxed::Box;
@@ -36,10 +42,12 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 use xfs_log::{LogError, XLog};
 use xfs_core::attr::{ATTR_INCOMPLETE, ATTR_PARENT, ATTR_ROOT, ATTR_SECURE};
-use xfs_core::read::{BlockDev, Fs, Inode};
+use xfs_core::read::{BlockDev, ExtentMap, Fs, Inode};
 use xfs_core::{Error, Result};
 
 const BLOCK: usize = 4096;
+/// Blocks read at once for an inode that is not cached: 16 KiB, 32 inodes of 512 bytes.
+const CLUSTER: usize = 4;
 
 const EIO: i32 = -5;
 const EAGAIN: i32 = -11;
@@ -206,22 +214,47 @@ impl RoBlk {
             }
             c.gen
         };
+        // A read of less than a block is an inode (or an AG header): the blocks around it hold the inodes that were made with it,
+        // and whoever reads one mostly reads the others next (ls -l, find). Linux reads its inodes in clusters of this size too.
+        // One request brings all of them.
+        if out.len() < BLOCK && self.cluster(blk, in_off, out, gen) { return Ok(()); }
         let mut tmp = alloc::vec![0u8; BLOCK];
         self.raw_ov(blk * BLOCK as u64, &mut tmp)?;
         self.misses.fetch_add(1, Ordering::Relaxed);
         out.copy_from_slice(&tmp[in_off..in_off + out.len()]);
+        self.keep(blk, &tmp, gen);
+        Ok(())
+    }
+
+    /// Read the aligned [`CLUSTER`] around `blk` with one request, answer `out` from it and keep its blocks. False: not possible
+    /// (no memory, the end of the device, a bad sector next door), the caller reads the one block.
+    fn cluster(&self, blk: u64, in_off: usize, out: &mut [u8], gen: u64) -> bool {
+        let first = blk - blk % CLUSTER as u64;
+        let mut tmp: Vec<u8> = Vec::new();
+        if tmp.try_reserve_exact(CLUSTER * BLOCK).is_err() { return false; }
+        tmp.resize(CLUSTER * BLOCK, 0);
+        if self.raw_ov(first * BLOCK as u64, &mut tmp).is_err() { return false; }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let at = (blk - first) as usize * BLOCK + in_off;
+        out.copy_from_slice(&tmp[at..at + out.len()]);
+        for (i, b) in tmp.chunks_exact(BLOCK).enumerate() { self.keep(first + i as u64, b, gen); }
+        true
+    }
+
+    /// Put a block that was read while the cache was at `gen` into it.
+    fn keep(&self, blk: u64, data: &[u8], gen: u64) {
         let mut c = self.cache.lock();
         // the device was written meanwhile: these bytes may be the old ones, so they are not kept
-        if c.gen != gen { return Ok(()); }
+        if c.gen != gen { return; }
         let slot = (blk.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 20) as usize % c.tags.len();
-        c.data[slot * BLOCK..(slot + 1) * BLOCK].copy_from_slice(&tmp);
+        if c.tags[slot] == blk { return; }
+        c.data[slot * BLOCK..(slot + 1) * BLOCK].copy_from_slice(data);
         let old = core::mem::replace(&mut c.tags[slot], blk);
         drop(c);
-        if old != u64::MAX && old != blk {
+        if old != u64::MAX {
             // The evicted block's daddrs (8 sectors) must not stay "verified": a reused daddr could inherit the mark.
             for d in 0..(BLOCK as u64 / 512) { self.vmemo.forget(old * (BLOCK as u64 / 512) + d); }
         }
-        Ok(())
     }
 }
 
@@ -276,7 +309,7 @@ pub(crate) struct XMount {
     rw: Option<rw::Rw>,
     /// Verified inodes (read-only volume: an inode never changes under us). Bounded; dropped by `drop_caches`.
     icache: Mutex<BTreeMap<u64, Arc<Inode>>>,
-    /// Inode-btree chunk records by `ino >> 6`.
+    /// Inode-btree chunk records by `ino >> 6` (a read-only mount only: a read-write one asks the log writer).
     chunks: Mutex<BTreeMap<u64, xfs_core::btree::InobtRec>>,
 }
 
@@ -287,6 +320,14 @@ const ICACHE_MAX: usize = 8192;
 impl XMount {
     fn iget(&self, ino: u64) -> core::result::Result<Arc<Inode>, i32> {
         if let Some(ip) = self.icache.lock().get(&ino) { return Ok(ip.clone()); }
+        if let Some(rw) = &self.rw {
+            // Read-write mount: the home copy of an inode (and of the inode btree) can be older than the log's, so a miss reads the
+            // inode as the log writer sees it, and inserts the snapshot BEFORE it lets the mutex go: a change drops or replaces the
+            // snapshot under the same mutex, so a stale copy can never land after it. The number came from a directory; one from
+            // outside (a file handle) is checked against the inode btree first (`SuperOps::iget`).
+            if self.fs.sb.agcount == 0 { return Err(EUCLEAN); }
+            return rw.read(|xl| names::view(self, xl, ino));
+        }
         // The inode btree is walked once per 64-inode chunk, not once per inode.
         let key = ino >> 6;
         let cached = self.chunks.lock().get(&key).copied();
@@ -305,19 +346,6 @@ impl XMount {
         };
         let slot = self.fs.sb.ino_agino(ino).wrapping_sub(rec.startino);
         if slot >= 64 || !rec.slot_present(slot) || rec.slot_free(slot) { return Err(EUCLEAN); }
-        if let Some(rw) = &self.rw {
-            // Read-write mount: the home copy of an inode can be older than the log's (a committed change not pushed
-            // home yet), so a miss reads it as the log writer sees it, and inserts the snapshot BEFORE it lets the
-            // mutex go: a setattr replaces the snapshot under the same mutex, so a stale copy can never land after it.
-            if self.fs.sb.agcount == 0 { return Err(EUCLEAN); }
-            return rw.locked(true, |g| {
-                let Some(xl) = g.as_mut() else { return Err(EIO) };
-                let raw = xl.inode_view(ino).map_err(|e| -xfs_log::ops_ns::errno(&e))?;
-                let ip = Arc::new(Inode::from_view(&self.fs.sb, ino, raw).map_err(errno_of)?);
-                self.cache_put(ino, ip.clone());
-                Ok(ip)
-            })?;
-        }
         let ip = Arc::new(self.fs.iget_unchecked(ino).map_err(errno_of)?);
         self.cache_put(ino, ip.clone());
         Ok(ip)
@@ -359,6 +387,7 @@ impl Drop for XMount {
 fn errno_of(e: Error) -> i32 {
     match e {
         Error::Io => EIO,
+        Error::NoMemory => ENOMEM,
         Error::Short | Error::BadMagic | Error::BadCrc | Error::BadUuid | Error::BadLocation
         | Error::BadOwner | Error::BadField(_) => EUCLEAN,
         Error::UnknownIncompat(_) | Error::UnknownLogIncompat(_) | Error::Unsupported(_) => EINVAL,
@@ -413,6 +442,10 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
         kenv::log("[XFS] read-write mount refused: no memory for the transaction reserve\n");
         return Err(ENOMEM);
     };
+    let Some(names) = names::Names::new() else {
+        kenv::log("[XFS] read-write mount refused: no memory for the directory cache\n");
+        return Err(ENOMEM);
+    };
     let owner = kenv::fence_owned(dev_idx);
     let blk = SharedBlk::new(dev_idx, knobs.cache_mb, BTreeMap::new());
     let sb = match xfs_log::rwgate::rw_gate(&blk) {
@@ -438,7 +471,7 @@ fn get_tree_rw(dev_idx: usize, knobs: Knobs) -> core::result::Result<Mounted, i3
         kenv::log("[XFS] read-write mount refused: the unlinked lists cannot be processed\n");
         return Err(EROFS);
     }
-    let m = Arc::new(XMount { fs, rw: Some(rw::Rw::new(xl, pool)), icache: Mutex::new(BTreeMap::new()), chunks: Mutex::new(BTreeMap::new()) });
+    let m = Arc::new(XMount { fs, rw: Some(rw::Rw::new(xl, pool, names)), icache: Mutex::new(BTreeMap::new()), chunks: Mutex::new(BTreeMap::new()) });
     kenv::log("[XFS] mounted READ-WRITE (xfs.rw=1), ");
     kenv::log_dec(m.fs.sb.agcount as u64);
     kenv::log(" AGs, owned write fence up\n");

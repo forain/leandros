@@ -39,8 +39,7 @@ linux_replay() { # IMG: mount (replays), umount; refuses anything that is not a 
   m="$(mktemp -d "$W/mnt.XXXXXX")"
   sudo mount -o loop,nouuid,noatime,nodiratime "$img" "$m" 2>"$W/mnterr.$(basename "$img").txt" || { rmdir "$m"; return 1; }
   xfs_note_mount "$m" "$(basename "$img")"
-  for i in 1 2 3 4 5 6; do sudo umount "$m" 2>/dev/null && break; sleep 1; done
-  mountpoint -q "$m" && xfs_die "could not unmount $m"
+  xfs_umount "$m"
   rmdir "$m"; rm -f "$W/mnterr.$(basename "$img").txt"
 }
 # freesp_eq IMG: our per-AG free-space view (also structurally checked) equals xfs_db. xfs_db's
@@ -66,7 +65,7 @@ runcase() { # seed base vt k mode tag
   ours="$("$T/xfsalloc" state "$img" "$man" replay 2>&1 | tail -1)"
   rm -f "$lx"; cp --sparse=always "$img" "$lx"
   if ! linux_replay "$lx"; then echo "FAIL seed=$s $tag $vt k=$k mode=$mode linux-refused ours: $ours" >> "$OUT"; return; fi
-  rep="$(xfs_repair -n "$lx" 2>&1)"; rrc=$?
+  rep="$(xfs_repair_n "$lx" 2>&1)"; rrc=$?
   lin="$("$T/xfsalloc" state "$lx" "$man" 2>&1 | tail -1)"
   st=PASS
   # scenario flags leaves mappings without an inode behind them (attr fork, bmbt block) until the
@@ -99,7 +98,7 @@ cleanone() {
   "$T/xlog" dump "$f" | head -1 | grep -q 'state CLEAN unmounted true' || st=FAIL-notclean
   linux_replay "$f" || st=FAIL-mount
   xfs_was_clean_mount "$(basename "$f")" || st=FAIL-notclean-mount
-  xfs_repair -n "$f" >/dev/null 2>&1 || st=FAIL-repair
+  xfs_repair_n "$f" >/dev/null 2>&1 || st=FAIL-repair
   lin="$("$T/xfsalloc" state "$f" "$f.manifest" 2>&1 | tail -1)"
   case "$lin" in STATE*OK) ;; *) st=FAIL-state;; esac
   fe="$(freesp_eq "$f")" || st=FAIL-freesp

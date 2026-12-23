@@ -10,6 +10,7 @@
 #   xs  1 GiB,   agcount 4,  default log      (fast unit tests)
 #   xm  32 GiB,  agcount 32, log 177410 blks  (full-fidelity geometry)
 #   xl  1.4 TiB, /data geometry (agsize 11354248, 363335936 blks), sparse
+# XFS_PROTO=FILE: populate the image from a protofile (mkfs.xfs -p).
 . "$(dirname "$0")/lib.sh"
 kind="${1:?usage: mkimg.sh xs|xm|xl|xa|xf|xg|xi|xh|xq [OUT]}"
 out="${2:-$XFS_IMG_DIR/$kind.img}"
@@ -32,6 +33,6 @@ case "$kind" in
       geo=(-d agsize=11354248b -l size=177410b);;
   *) xfs_die "unknown kind $kind";;
 esac
-mkfs.xfs -q -f "${feat[@]}" "${geo[@]}" "$out" || xfs_die "mkfs failed"
+mkfs.xfs -q -f ${XFS_PROTO:+-p "$XFS_PROTO"} "${feat[@]}" "${geo[@]}" "$out" || xfs_die "mkfs failed"
 [ "$kind" = xf ] || [ "$kind" = xg ] || [ "$kind" = xh ] || [ "$kind" = xi ] || [ "$kind" = xq ] || xfs_check_version "$out" || { rm -f "$out"; xfs_die "image rejected: version string differs from /data"; }
 echo "$out"
