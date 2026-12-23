@@ -1145,14 +1145,10 @@ pub fn exe_pin_gc(keep: u32) {
 }
 
 /// A fresh open of `tgid`'s pinned exe memfd (`flags` as for open).
-fn exe_memfd_kind(pid: u32, tgid: u32, flags: u32) -> Result<VnodeKind, i32> {
-    let (idx, served) = {
-        let t = EXE_PINS.lock();
-        match t.iter().find_map(|e| match e { Some((g, r)) if *g == tgid => Some((r.idx, r.served)), _ => None }) {
-            Some(i) => i,
-            None => return Err(-2),
-        }
-    };
+fn exe_memfd_kind(pid: u32, tgid: u32, flags: u32, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
+    let pin = EXE_PINS.lock().iter().find_map(|e| match e { Some((g, r)) if *g == tgid => Some((r.idx, r.served)), _ => None });
+    if !still() { return Err(PROC_STALE); }
+    let Some((idx, served)) = pin else { return Err(-2) };
     if let Some((port, fid)) = served {
         return match fscore::fast::dup_open(port, fid, flags, pid) {
             Some(n) => Ok(VnodeKind::MountedFile { port, file_id: n as _ }),
@@ -2818,7 +2814,7 @@ fn proc_pid_fd_number(path: &[u8]) -> Option<(u32, usize)> {
 /// filesystem, a pipe, a device) stay ENOENT as before; a socket alias is
 /// ENXIO, as on Linux.
 fn reopen_fd_kind(pid: u32, fd: usize, flags: u32, rm: &mut ReopenMnt) -> Result<VnodeKind, i32> {
-    reopen_fd_kind_of(pid, pid, fd, flags, rm)
+    reopen_fd_kind_of(pid, pid, fd, flags, rm, &|| true)
 }
 
 /// As `reopen_fd_kind`, but fd `fd` is looked up in `target`'s table (the
@@ -2851,12 +2847,15 @@ pub fn mnt_rec_own(m: MntRec) -> bool {
 /// That one's flags count then; a path that began outside the caller's mount namespace stays nosuid.
 pub fn mnt_rec_left(m: MntRec) -> Option<MntRec> { if mnt_rec_own(m) { None } else { Some(MNT_GONE) } }
 
-fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut ReopenMnt) -> Result<VnodeKind, i32> {
+/// `still`: see [`proc_gated`]; Err(PROC_STALE) when it said no.
+fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut ReopenMnt, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
     *rm = None;
     // One lookup for the file and its mount: the number may name another file by the time the open is done.
     let (file, rec) = fd_ref_mnt(target, fd);
     let Some(kind) = file.kind() else { return Err(-2) };
-    let r = reopen_fd_kind_of_inner(pid, target, fd, flags, kind, rec.map_or(false, |m| mnt_rec_flags(m) & mnt::MNT_RDONLY != 0));
+    // What is read from the table after this is compared with `kind`, or asks again.
+    if !still() { return Err(PROC_STALE); }
+    let r = reopen_fd_kind_of_inner(pid, target, fd, flags, kind, rec.map_or(false, |m| mnt_rec_flags(m) & mnt::MNT_RDONLY != 0), still);
     // The reopened description keeps the mount of the descriptor it came from: ro/noexec/nosuid still apply to it.
     if matches!(r, Ok(VnodeKind::TmpFile { .. }) | Ok(VnodeKind::MountedFile { .. })) {
         *rm = rec;
@@ -2864,7 +2863,7 @@ fn reopen_fd_kind_of(pid: u32, target: u32, fd: usize, flags: u32, rm: &mut Reop
     r
 }
 
-fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: VnodeKind, ro: bool) -> Result<VnodeKind, i32> {
+fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: VnodeKind, ro: bool, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
     // Linux: open(O_CREAT|O_EXCL) of an existing name (a magic link is one) is EEXIST.
     if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) && matches!(kind, VnodeKind::TmpFile { .. } | VnodeKind::MountedFile { .. }) { return Err(-17); }
     // The descriptor keeps its mount: a write or truncating reopen through a read-only mount (bind, alias,
@@ -2887,6 +2886,7 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: V
             let Some(FdEntry { kind: VnodeKind::Pipe { ring, is_write, wsnap, .. }, .. }) = t.fds.get(fd).copied() else { return Err(-2) };
             let w = match flags & 0x3 { O_WRONLY => true, O_RDWR => is_write, _ => false };
             let k = VnodeKind::Pipe { ring, is_write: w, rdwr: false, wsnap };
+            if !still() { return Err(PROC_STALE); }
             pipe_ref_inc(&k);
             Ok(k)
         }).unwrap_or(Err(-2)),
@@ -2915,6 +2915,7 @@ fn reopen_fd_kind_of_inner(pid: u32, target: u32, fd: usize, flags: u32, kind: V
             }
             let mut buf = [0u8; 512];
             let r = reply_val(&handle_fd_path(target, fd, buf.as_mut_ptr() as usize, buf.len() - 1, None));
+            if !still() { return Err(PROC_STALE); }
             if r <= 0 { return Err(-2); }
             let n = (r as usize).min(buf.len() - 1);
             buf[n] = 0;
@@ -3638,12 +3639,15 @@ pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, reader: u3
         b"cgroup" => { out.extend_from_slice(&cgroupfs::proc_cgroup(tpid, reader)); return; }
         // Linux proc_pid_wchan: "0" unless ptrace_may_access(READ_FSCREDS), checked at show.
         b"wchan" => {
-            let t = if sched::cred::ptrace_read_check(reader, tpid) == 0 { sched::proc_wchan(tpid).unwrap_or("0") } else { "0" };
+            let t = sched::of_one_image(tpid, || sched::cred::ptrace_read_check(reader, tpid), || sched::proc_wchan(tpid)).ok().flatten().unwrap_or("0");
             out.extend_from_slice(t.as_bytes()); return;
         }
         // Linux proc_pid_syscall (lock_trace): the access check is at show.
         b"syscall" => {
-            if sched::cred::ptrace_attach_fscreds_check(reader, tpid) == 0 { if let Some(t) = sched::proc_syscall(tpid) { out.extend_from_slice(t.as_bytes()); } }
+            // The registers must be those of the image the answer was given for.
+            if let Ok(Some(t)) = sched::of_one_image(tpid, || sched::cred::ptrace_attach_fscreds_check(reader, tpid), || sched::proc_syscall(tpid)) {
+                out.extend_from_slice(t.as_bytes());
+            }
             return;
         }
         _ => {}
@@ -10882,7 +10886,7 @@ fn snap_right(w: SnapSet, who: &sched::ns::Opener) -> bool {
     use sched::caps::CAP_DAC_OVERRIDE;
     const SYS_ADMIN: u32 = 21;
     match w {
-        SnapSet::Oom(t, _) => who.capable(0, CAP_DAC_OVERRIDE) || who.euid() == sched::euid_of(t),
+        SnapSet::Oom(t, _) => who.capable(0, CAP_DAC_OVERRIDE) || sched::cred::proc_owner_or_self(who.target(), who.fsuid(), t),
         SnapSet::Cgroup(_) => true, // at a write only (a reopen is a new open): `cgroupfs::write` asks once it knows that the cgroup still exists
         SnapSet::NsMap(_) => true, // `sched::ns::write_map` has rules of its own for both
         SnapSet::Hvs | SnapSet::DrmHold | SnapSet::Timer | SnapSet::AsFree | SnapSet::CallTrace => who.capable(0, SYS_ADMIN),
@@ -11190,15 +11194,53 @@ fn proc_environ_allowed(caller: u32, target: u32) -> bool { proc_ptrace_gate(cal
 
 /// The one `/proc/<pid>/...` permission decision (Linux `proc_mem_open` / `proc_fd_access_allowed`:
 /// `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)`): the caller's own thread group, or matching ids, or CAP_SYS_PTRACE in the
-/// target's user namespace; a non-dumpable target also needs it in the mm's. `Ok(token)` names the target's address space
+/// target's user namespace; a non-dumpable target or one with more capabilities needs it too (`sched::cred::may_access`). `Ok(token)` names the target's address space
 /// (`tgid << 32 | exec generation`): a handle keeps it and a read after the target exec'd sees an empty file. Errno (negative):
 /// ENOENT for a target that is gone, EACCES otherwise. Replaces the host-capability shortcut (ptrace_read_check already asks
 /// the capability in the right namespace) and the kernel's euid-only exe/cwd/root test.
 pub fn proc_ptrace_gate(caller: u32, target: u32) -> Result<u64, i32> {
     if sched::proc_stat_of(target).is_none() { return Err(-2); }
-    match sched::cred::ptrace_read_check(caller, target) { 0 => {} _ => return Err(-13) }
+    // The generation first, and none of the middle of an execve: ids, program and memory are then those of one image. After an
+    // execve since here the token is an old one, and nothing is read with it. EINTR for a caller that is being killed.
     let tg = sched::tgid_of(target);
-    Ok(((tg as u64) << 32) | sched::exec_seq(tg) as u64)
+    let seq = sched::exec_seq_settled(tg).ok_or(-4)?;
+    match sched::cred::ptrace_read_check(caller, target) { 0 => {} -3 => return Err(-2), _ => return Err(-13) }
+    Ok(((tg as u64) << 32) | seq as u64)
+}
+
+/// What a function called by [`proc_gated`] answers when the target executed a new image. No errno.
+const PROC_STALE: i32 = i32::MIN;
+
+/// Take something out of `target` for `caller` after [`proc_ptrace_gate`]. `f` gets `still`: is the target still the image that
+/// the gate answered for? It asks after it has read from the target and before it hands anything out, and returns PROC_STALE
+/// for a no; then the gate is asked again.
+fn proc_gated<T>(caller: u32, target: u32, mut f: impl FnMut(&dyn Fn() -> bool) -> Result<T, i32>) -> Result<T, i32> {
+    if sched::tgid_of(caller) == sched::tgid_of(target) { return f(&|| true); }
+    loop {
+        let tok = proc_ptrace_gate(caller, target)?;
+        let r = f(&|| proc_token_live(tok));
+        if !matches!(r, Err(PROC_STALE)) { return r; }
+        if sched::signal::fatal_signal_pending() { return Err(-4); }
+    }
+}
+
+/// The namespace of link `k` of /proc/<target>/ns with a reference, for a `caller` with the rights to look into the target.
+fn proc_ns_grab(caller: u32, target: u32, k: usize) -> Result<sched::ns::NsId, i32> {
+    proc_gated(caller, target, |still| {
+        let id = sched::ns::grab(target, k).ok_or(-2)?;
+        if !still() { sched::ns::put_raw(id); return Err(PROC_STALE); }
+        Ok(id)
+    })
+}
+
+/// Is the target of a [`proc_ptrace_gate`] token still there, with the same image?
+pub fn proc_token_live(tok: u64) -> bool { proc_tok_target(tok).is_some() }
+
+/// May `caller` list /proc/<target>/fd? Mode 0500: the own process, the owner that stat shows, or the capabilities for it.
+fn proc_fd_list_allowed(caller: u32, target: u32) -> bool {
+    const CAP_DAC_READ_SEARCH: u32 = 2;
+    sched::cred::proc_owner_or_self(caller, sched::fsuid_of(caller), target)
+        || sched::caps::host_capable_of(caller, sched::caps::CAP_DAC_OVERRIDE) || sched::caps::host_capable_of(caller, CAP_DAC_READ_SEARCH)
 }
 
 /// The file's gate for `/proc/<tgid>/<file>` shows: the target the token names, or None when it is gone or exec'd since open.
@@ -11490,9 +11532,11 @@ fn proc_fdinfo_file(path: &[u8], me: u32) -> Option<(u32, usize)> {
 }
 
 /// The text of `/proc/<pid>/fdinfo/N`: `pos`, `flags` (octal), `mnt_id`.
-fn gen_proc_fdinfo(path: &[u8], target: u32, fd: usize) -> Result<VnodeKind, i32> {
-    let kind = vfs_get_node_kind(target, fd).ok_or(-2)?;
+fn gen_proc_fdinfo(path: &[u8], target: u32, fd: usize, still: &dyn Fn() -> bool) -> Result<VnodeKind, i32> {
+    let kind = vfs_get_node_kind(target, fd);
     let flags = fd_flags(target, fd).unwrap_or(0);
+    if !still() { return Err(PROC_STALE); }
+    let kind = kind.ok_or(-2)?;
     let pos: u64 = match kind {
         VnodeKind::TmpFile { pos, .. } => pos as u64,
         VnodeKind::RamFile { pos, .. } => pos as u64,
@@ -12177,10 +12221,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             // /proc/<pid>/fdinfo/N: pos, flags, mnt_id of one descriptor.
             if sched::proc_stat_of(tpid).is_none() || sched::leaderless(tpid) { return err_reply(-2); }
             if flags & 0o3 != 0 { return err_reply(-13); }
-            if sched::tgid_of(tpid) != sched::tgid_of(pid) && !proc_environ_allowed(pid, tpid) {
-                return err_reply(-13);
-            }
-            match gen_proc_fdinfo(lookup_path, tpid, n) {
+            match proc_gated(pid, tpid, |still| gen_proc_fdinfo(lookup_path, tpid, n, still)) {
                 Ok(k) => k,
                 Err(e) => return err_reply(e),
             }
@@ -12190,9 +12231,10 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         } else if let Some(t) = lookup_path.strip_prefix(b"/proc/.memfd-exe/").and_then(proc_parse_num) {
             // open("/proc/self/exe") of a task running a memfd image. The kernel's own name for it, but the rights are
             // asked here, where every open of it arrives: the rule of the `exe` link, and no writing to a running image.
-            if let Err(e) = proc_ptrace_gate(pid, t) { return err_reply(e); }
-            if flags & O_PATH == 0 && flags & (0o3 | O_TRUNC) != 0 { return err_reply(-26); } // ETXTBSY
-            match exe_memfd_kind(pid, t, flags) {
+            match proc_gated(pid, t, |still| {
+                if flags & O_PATH == 0 && flags & (0o3 | O_TRUNC) != 0 { return Err(-26); } // ETXTBSY
+                exe_memfd_kind(pid, t, flags, still)
+            }) {
                 Ok(k) => k,
                 Err(e) => return err_reply(e),
             }
@@ -12208,12 +12250,9 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
         } else if let Some((tpid, n)) = proc_pid_fd_number(lookup_path) {
             // open("/proc/<pid>/fd/N") of another process: reopen against the
-            // target's table (ptrace-read-like: same euid or root).
+            // target's table.
             if sched::proc_stat_of(tpid).is_none() || sched::leaderless(tpid) { return err_reply(-2); }
-            if sched::tgid_of(tpid) != sched::tgid_of(pid) && !proc_environ_allowed(pid, tpid) {
-                return err_reply(-13);
-            }
-            match reopen_fd_kind_of(pid, tpid, n, flags, rm) {
+            match proc_gated(pid, tpid, |still| reopen_fd_kind_of(pid, tpid, n, flags, rm, still)) {
                 Ok(k) => k,
                 Err(e) => return err_reply(e),
             }
@@ -12243,12 +12282,10 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
             if flags & 0o3 != 0 { return err_reply(-13); }
             // PTRACE_MODE_READ_FSCREDS on the target (Linux proc_ns_get_link).
-            let pr = sched::cred::ptrace_read_check(pid, tpid);
-            if pr != 0 { return err_reply(pr as i32); }
             // The fd holds the namespace alive (taken atomically with the read).
-            match sched::ns::grab(tpid, k) {
-                Some(id) => VnodeKind::NsFd { kind: k as u8, id },
-                None     => return err_reply(-2),
+            match proc_ns_grab(pid, tpid, k) {
+                Ok(id) => VnodeKind::NsFd { kind: k as u8, id },
+                Err(e) => return err_reply(e),
             }
         } else if let Some(tpid) = proc_ns_dir(lookup_path, pid) {
             // /proc/<pid>/ns: the directory of namespace links.
@@ -12262,8 +12299,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             let tpid = proc_oom_target(lookup_path, pid).unwrap();
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
             if flags & 0o3 == 0o0 { return err_reply(-13); }
-            let me = sched::euid_of(pid);
-            if !sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE) && me != sched::euid_of(tpid) { return err_reply(-13); }
+            if !sched::caps::host_capable_of(pid, sched::caps::CAP_DAC_OVERRIDE)
+                && !sched::cred::proc_owner_or_self(pid, sched::fsuid_of(pid), tpid) { return err_reply(-13); }
             match gen_proc_oom_writable(pid, tpid) {
                 Some(v) => v,
                 None    => return err_reply(-23),
@@ -12289,12 +12326,13 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             }
         } else if let Some(tpid) = if lookup_path == b"/proc/thread-self/fd" || lookup_path == b"/proc/thread-self/fdinfo" { Some(sched::current_pid()) }
                                    else { proc_pid_fd_dir(lookup_path) } {
-            // /proc/<pid>/fd of any live process the caller may inspect
-            // (own uid or root, like /proc/<pid>/environ).
+            // The list /proc/<pid>/fd has mode 0500 and no other rule, as on Linux (`proc_fd_permission`); its entries
+            // and all of fdinfo ask the access rule.
             if sched::proc_stat_of(tpid).is_none() { return err_reply(-2); }
             if flags & 0o3 != 0 { return err_reply(-21); }
-            if !proc_environ_allowed(pid, tpid) { return err_reply(-13); }
-            match gen_proc_fd_dir(tpid, lookup_path.ends_with(b"/fdinfo")) {
+            let info = lookup_path.ends_with(b"/fdinfo");
+            if !(!info && proc_fd_list_allowed(pid, tpid)) && !proc_environ_allowed(pid, tpid) { return err_reply(-13); }
+            match gen_proc_fd_dir(tpid, info) {
                 Some(v) => v,
                 None    => return err_reply(-23),
             }
@@ -16088,9 +16126,7 @@ pub(crate) fn sched_ns_put(id: u16) { sched::ns::put_raw(id); }
 pub fn nsfs_bind_source(path: &[u8], caller: u32) -> Result<Option<Vec<u8>>, isize> {
     let Some(r) = proc_ns_file(path, caller) else { return Ok(None) };
     let Some((tpid, k)) = r else { return Err(-2) };
-    let pr = sched::cred::ptrace_read_check(caller, tpid);
-    if pr != 0 { return Err(pr as isize); }
-    let Some(id) = sched::ns::grab(tpid, k) else { return Err(-2) };
+    let id = proc_ns_grab(caller, tpid, k).map_err(|e| e as isize)?;
     let mut v = alias::NS_SRC.to_vec();
     push_dec(&mut v, k as u32); v.push(b'/'); push_dec(&mut v, id as u32);
     Ok(Some(v))

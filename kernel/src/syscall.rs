@@ -6317,14 +6317,13 @@ fn sys_getppid() -> isize {
 // ── Thread primitives (futex, TID address, TLS base) ──────────────────────────
 
 /// get_robust_list(2): the robust-list head of thread `tid` (0 = self).
-/// Another thread's only within the caller's group, or for root (Linux
-/// asks ptrace_may_access).
+/// Another process's: as Linux, `ptrace_may_access`.
 fn sys_get_robust_list(tid: usize, head_ptr: usize, len_ptr: usize) -> isize {
     let Ok(tid) = sched::pidns::from_cur(tid as u32) else { return -3 };
-    if tid != 0 && sched::tgid_of(tid) != sched::current_tgid() && !sched::caps::host_capable(sched::caps::CAP_SYS_PTRACE) {
-        return -1; // EPERM
-    }
-    let Some(head) = sched::robust::get(tid) else { return -3 }; // ESRCH
+    let head = if tid == 0 { sched::robust::get(0) } else {
+        match sched::of_one_image(tid, || sched::cred::ptrace_read_real_check(tid), || sched::robust::get(tid)) { Ok(h) => h, Err(e) => return e }
+    };
+    let Some(head) = head else { return -3 }; // ESRCH
     if !sched::uaccess::write_user::<usize>(head_ptr, head)
         || !sched::uaccess::write_user::<usize>(len_ptr, sched::robust::HEAD_LEN) {
         return -14;
@@ -8539,16 +8538,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     sched::prof::stamp(42);
     sched::robust::release_orphans(sched::current_tgid());
     let pid = current_pid();
-    // The new image's credentials: the set-ID bits of the file, and the
-    // saved ids following the effective ones (see exec_setid).
-    sched::prof::stamp(55);
-    // Asked again now that this is the only thread: until the dethread a
-    // sibling could still have made a CLONE_FS child.
-    let (setid_uid, setid_gid) = if setid_unsafe_share(setid_uid, setid_gid) { (None, None) } else { (setid_uid, setid_gid) };
-    sched::exec_commit_ids(setid_uid, setid_gid, at_secure || nodump);
-    // Linux clears the parent-death signal when exec changes credentials.
-    if setid_uid.is_some() || setid_gid.is_some() { sched::set_pdeath_signal(0); }
-
+    // The descriptors of the old image go while the process still has its old ids and dumpable flag, as on Linux: nobody gets the
+    // rights of the new image and finds them. Closing may wait (a FUSE daemon that is told), so it is not in the part below.
     // VFS_EXEC_CLOEXEC takes the owning pid explicitly and so bypasses the
     // tgid canonicalization vfs::handle applies to ordinary calls. fd tables
     // are keyed by tgid, so an execve issued from a non-leader thread (a tokio
@@ -8556,7 +8547,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // leaking every close-on-exec fd, including the pipe ends whose closure is
     // what signals EOF to the reader. sys_clone_or_fork already gets this right.
     let fd_owner = sched::tgid_of(pid);
-    // The old address space is gone from here: /proc/<pid>/{environ,maps} handles opened before see an empty file. Before the
+    // /proc/<pid>/{environ,maps} handles opened before see an empty file from here. Before the
     // close-on-exec sweep, so a process that waits for a cloexec fd to close and then reads one sees the new generation.
     sched::bump_exec_seq(fd_owner);
     trace_fd("execve cloexec-sweep", pid as usize, fd_owner as usize, 0, 0);
@@ -8571,6 +8562,18 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // which the sweeps above just closed if it was set; drop the descriptors
     // left naming nothing.
     vfs::prune_handles(fd_owner, |h| handle_alive(fd_owner, h));
+
+    // The new image's credentials: the set-ID bits of the file, and the
+    // saved ids following the effective ones (see exec_setid).
+    sched::prof::stamp(55);
+    // Asked again now that this is the only thread: until the dethread a
+    // sibling could still have made a CLONE_FS child.
+    let (setid_uid, setid_gid) = if setid_unsafe_share(setid_uid, setid_gid) { (None, None) } else { (setid_uid, setid_gid) };
+    // Until `replace_address_space` has switched the memory, the question who may look into this process waits.
+    sched::exec_change_begin(fd_owner);
+    sched::exec_commit_ids(setid_uid, setid_gid, at_secure || nodump);
+    // Linux clears the parent-death signal when exec changes credentials.
+    if setid_uid.is_some() || setid_gid.is_some() { sched::set_pdeath_signal(0); }
 
     // A CLONE_VFORK child stops borrowing the parent's address space here —
     // release the parent from its vfork suspension (POSIX: parent resumes on
@@ -10963,15 +10966,14 @@ fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize
 fn lstat_magic_link(ns: &[u8], statbuf_ptr: usize) -> Option<isize> {
     if let Some((pid, k)) = proc_ns_link(ns) {
         if sched::exists_probe(pid) != 0 { return Some(-2); }
-        if !proc_ns_link_allowed(pid) { return Some(-13); }
         let (u, g) = sched::cred::ids_of(pid).map(|(u, g)| (u[1], g[1])).unwrap_or((0, 0));
         vfs::write_stat_full(statbuf_ptr, 0o120777, 1, 0, 0x7200_0000_0000u64 | ((pid as u64) << 8) | k as u64, u, g);
         return Some(0);
     }
     if !is_magic_link(ns) { return None; }
-    let mut denied = false;
+    let mut denied = 0;
     let walked = backing_walk_d(ns, &mut false, &mut denied);
-    if denied { return Some(-13); }
+    if denied != 0 { return Some(denied); }
     let b = walked.unwrap_or_else(|| ns.to_vec());
     let mut found = None;
     for (k, what) in [&b"exe"[..], b"cwd", b"root", b"fd"].iter().enumerate() {
@@ -10979,7 +10981,7 @@ fn lstat_magic_link(ns: &[u8], statbuf_ptr: usize) -> Option<isize> {
     }
     let (k, pid, rest) = found?;
     if sched::exists_probe(pid) != 0 { return Some(-2); }
-    if k != 3 && !proc_link_allowed(pid) { return Some(-13); }
+    if k != 3 { if let Err(e) = proc_link_token(pid) { return Some(e); } }
     let mut mode = 0o120777;
     let mut ino = 0x7000_0000_0000u64 | ((pid as u64) << 8) | k as u64;
     if k == 3 {
@@ -11105,48 +11107,44 @@ fn follow_magic_final_open(kp: KPath) -> Result<KPath, isize> { follow_magic_fin
 
 fn follow_magic_final_x(kp: KPath, by_handle_ok: bool) -> Result<KPath, isize> {
     let b = kp.bytes();
+    // The name below is for the VFS only (it numbers processes as the caller sees them); no caller has it.
+    if b.starts_with(b"/proc/.memfd-exe") { return Err(-2); }
     if let Some((pid, rest)) = proc_magic(b, b"exe") {
         if rest.is_empty() {
             if sched::exists_probe(pid) != 0 { return Err(-2); }
-            if !proc_link_allowed(pid) { return Err(-13); }
-            let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
-            let (n, m, id) = sched::exe_path_of(sched::tgid_of(pid), &mut kb).unwrap_or((0, None, None));
-            let mut kp = match &kb[..n] {
-                b"" => KPath::raw(b"/bin/init"),
-                p if p.starts_with(b"/memfd:") => KPath::raw(alloc::format!("/proc/.memfd-exe/{}", sched::tgid_of(pid)).as_bytes()),
-                p if sched::current_mntns() != 0 => KPath::resolved(&vfs::outside_object(p, id).map_err(|e| e as isize)?),
-                p => KPath::raw(p),
-            };
-            // A program without a record was run in namespace 0.
-            kp.set_via(m.or(if sched::current_mntns() != 0 { Some(MNT_GONE) } else { None }));
-            return Ok(kp);
+            return proc_linked(pid, || {
+                let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return Err(-12) };
+                let (n, m, id) = sched::exe_path_of(sched::tgid_of(pid), &mut kb).unwrap_or((0, None, None));
+                let mut kp = match &kb[..n] {
+                    b"" => KPath::raw(b"/bin/init"),
+                    p if p.starts_with(b"/memfd:") => KPath::raw(alloc::format!("/proc/.memfd-exe/{}", sched::pidns::out(sched::tgid_of(pid))).as_bytes()),
+                    p if sched::current_mntns() != 0 => KPath::resolved(&vfs::outside_object(p, id).map_err(|e| e as isize)?),
+                    p => KPath::raw(p),
+                };
+                // A program without a record was run in namespace 0.
+                kp.set_via(m.or(if sched::current_mntns() != 0 { Some(MNT_GONE) } else { None }));
+                Ok(kp)
+            });
         }
     }
     if let Some((pid, rest)) = proc_magic(b, b"cwd") {
         if rest.is_empty() {
-            if sched::exists_probe(pid) == 0 && !proc_root_allowed(pid) { return Err(-13); }
-            let c = sched::cwd_arc_of(pid).ok_or(-2isize)?;
-            return KPath::from_ns(c.to_vec());
+            let Some(c) = proc_hop(pid, false) else { return Err(-2) };
+            return KPath::from_ns(c?.0.to_vec());
         }
     }
     if let Some((pid, rest)) = proc_magic(b, b"root") {
         if rest.is_empty() {
             if sched::exists_probe(pid) != 0 { return Err(-2); }
-            if !proc_link_allowed(pid) { return Err(-13); }
             // Another process in a different mount namespace (a Flatpak
             // sandbox, its xdg-dbus-proxy): the open lands on the root of
             // THAT namespace's tree, as on Linux, so xdg-desktop-portal can
             // read `<root>/.flatpak-info` for every caller. The link text
             // (readlink) stays refused: it cannot be written in our view.
-            let tm = sched::ns::mntns_of(pid);
-            if tm != sched::current_mntns() {
-                if tm == 0 { return Err(-13); }
-                // A chrooted target lands on its fs root inside its namespace.
-                let r = sched::root_arc_of(pid).map(|r| r.to_vec()).unwrap_or_else(|| b"/".to_vec());
-                return KPath::from_ns_mnt(r, tm);
-            }
-            let r = sched::root_arc_of(pid).map(|r| r.to_vec()).unwrap_or_else(|| b"/".to_vec());
-            return KPath::from_ns(r);
+            // A chrooted target lands on its fs root inside its namespace.
+            let Some(h) = proc_hop(pid, true) else { return Err(-2) };
+            let (r, tm) = h?;
+            return if tm != sched::current_mntns() { KPath::from_ns_mnt(r.to_vec(), tm) } else { KPath::from_ns(r.to_vec()) };
         }
     }
     // /proc/<own pid>/fd/N naming a file on a mounted filesystem: reopen it
@@ -15198,7 +15196,18 @@ fn sys_faccessat_general(dirfd: usize, path_ptr: usize, mode: usize, flags: usiz
     0
 }
 
+/// A link of another process was read while it executed a new image: the caller asks for the rights again. No errno.
+const LINK_STALE: isize = isize::MIN;
+
 fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -> isize {
+    loop {
+        let r = readlinkat_once(dirfd, path_ptr, buf_ptr, size);
+        if r != LINK_STALE { return r; }
+        if sched::signal::fatal_signal_pending() { return -4; }
+    }
+}
+
+fn readlinkat_once(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) -> isize {
     if size == 0 || !validate_user_buf(buf_ptr, size) { return -14; }
     prefault_user(buf_ptr, size);
 
@@ -15220,7 +15229,11 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     // The magic links. Each answers with a path as the CALLER sees it (its
     // chroot stripped, alias mounts mapped back), as Linux's d_path does
     // relative to the reader's root.
+    // The answer goes out only for the image that `allowed` was asked about.
+    let tok = core::cell::Cell::new(None::<u64>);
+    let allowed = |pid: u32| proc_link_token(pid).map(|t| tok.set(t));
     let reply = |bytes: &[u8]| -> isize {
+        if tok.get().is_some_and(|t| !vfs_server::proc_token_live(t)) { return LINK_STALE; }
         let n = bytes.len().min(size);
         if unsafe { sched::uaccess::copy_to_user(buf_ptr, bytes.as_ptr(), n) } != 0 { return -14; }
         n as isize
@@ -15235,7 +15248,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     if let Some((pid, rest)) = proc_magic(path, b"exe") {
         if rest.is_empty() {
             if sched::exists_probe(pid) != 0 { return -2; }
-            if !proc_link_allowed(pid) { return -13; }
+            if let Err(e) = allowed(pid) { return e; }
             // A leaderless group (leader pthread_exited) has no exe, as on Linux.
             if sched::leaderless(sched::tgid_of(pid)) { return -2; }
             let Some(mut kb) = try_zeroed(HOST_PATH_MAX) else { return -12 };
@@ -15248,7 +15261,10 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     // /proc/<pid>/cwd and /proc/<pid>/root.
     if let Some((pid, rest)) = proc_magic(path, b"cwd") {
         if rest.is_empty() {
-            if sched::exists_probe(pid) == 0 && !proc_root_allowed(pid) { return -13; }
+            if sched::exists_probe(pid) == 0 {
+                if let Err(e) = allowed(pid) { return e; }
+                if !proc_same_mntns(pid) { return -13; }
+            }
             return match sched::cwd_arc_of(pid) {
                 Some(c) => reply(&jail_relative(&c)),
                 None => -2,
@@ -15257,7 +15273,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     }
     if let Some((pid, k)) = proc_ns_link(path) {
         if sched::exists_probe(pid) != 0 { return -2; }
-        if !proc_ns_link_allowed(pid) { return -13; }
+        if let Err(e) = allowed(pid) { return e; }
         let mut b = [0u8; 48];
         let name = sched::ns::NS_NAMES[k];
         let mut n = name.len();
@@ -15273,7 +15289,8 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     if let Some((pid, rest)) = proc_magic(path, b"root") {
         if rest.is_empty() {
             if sched::exists_probe(pid) != 0 { return -2; }
-            if !proc_root_allowed(pid) { return -13; }
+            if let Err(e) = allowed(pid) { return e; }
+            if !proc_same_mntns(pid) { return -13; }
             return match sched::root_arc_of(pid) {
                 Some(r) => reply(&jail_relative(&r)),
                 None => reply(&jail_relative(b"/")),
@@ -15282,7 +15299,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
     }
 
     // /proc/<pid>/fd/N → resolve fd N in that process's table via VFS. Another
-    // process needs the ptrace-style check (same euid, or root); a leaderless
+    // process needs the check of every such link; a leaderless
     // group has no table (ENOENT), as on Linux.
     if let Some((pid, rest)) = proc_magic(path, b"fd") {
         let num_str = rest.strip_prefix(b"/").unwrap_or(b"");
@@ -15291,10 +15308,7 @@ fn sys_readlinkat(dirfd: usize, path_ptr: usize, buf_ptr: usize, size: usize) ->
         if valid && sched::exists_probe(pid) == 0 {
             if sched::leaderless(pid) { return -2; }
             let tgt = sched::tgid_of(pid);
-            if tgt != sched::current_tgid() {
-                let c = sched::euid_of(current_pid());
-                if !sched::caps::host_capable(sched::caps::CAP_SYS_PTRACE) && c != sched::euid_of(tgt) { return -13; }
-            }
+            if let Err(e) = allowed(pid) { return e; }
             let mut fd = 0usize;
             for &d in num_str { fd = fd * 10 + (d - b'0') as usize; }
             let me = if tgt == sched::current_tgid() { current_pid() } else { tgt };
@@ -15540,17 +15554,17 @@ impl KPath {
         // the mount with no mount (and no flags) recorded on the fd. Mount ids
         // are never reused, so the same id on both sides means the mount was
         // live across the whole walk.
-        let (mut denied, mut via) = (false, None);
+        let (mut denied, mut via) = (0, None);
         let mut mnt0 = vfs::alias::mount_at(&ns);
         let mut walked = backing_walk_ns0(&ns, &mut false, &mut denied, &mut via);
-        if denied { return Err(-13); }
+        if denied != 0 { return Err(denied); }
         if mnt0.is_some() {
             for _ in 0..8 {
                 let again = vfs::alias::mount_at(&ns);
                 if again.map(|m| m.0) == mnt0.map(|m| m.0) { break; }
                 mnt0 = again;
                 walked = backing_walk_ns0(&ns, &mut false, &mut denied, &mut via);
-                if denied { return Err(-13); }
+                if denied != 0 { return Err(denied); }
             }
         }
         let (mid0, fl) = mnt0.unwrap_or((0, 0));
@@ -15580,10 +15594,10 @@ impl KPath {
 
     /// The last step of [`KPath::from_ns_mnt`].
     fn from_tree(ns: Vec<u8>, mns: sched::ns::NsId) -> Result<KPath, isize> {
-        let (mut denied, mut crossed) = (false, false);
+        let (mut denied, mut crossed) = (0, false);
         let (mut mid, mut plen, mut via) = (0u32, 0usize, None);
         let backing = backing_walk_m(&ns, &mut crossed, &mut denied, mns, &mut mid, &mut plen, &mut via);
-        if denied { return Err(-13); }
+        if denied != 0 { return Err(denied); }
         // Fail closed: a task whose mount tree is missing never sees the host view.
         let backing = match backing { Some(b) => b, None => return Err(-2) };
         if backing.len() >= HOST_PATH_MAX || ns.len() >= HOST_PATH_MAX { return Err(-36); }
@@ -15650,34 +15664,40 @@ fn proc_ns_link(p: &[u8]) -> Option<(u32, usize)> {
 
 /// `/proc/<pid|self|thread-self>/<what>` → (pid, rest after `<what>`).
 /// ptrace-read check for exe/cwd/root of another process (`vfs_server::proc_ptrace_gate`).
-fn proc_link_allowed(pid: u32) -> bool {
+/// The token of the target's image (`vfs_server::proc_token_live`), None for the own process, or the errno: EACCES, ENOENT for a
+/// target that is gone, EINTR for a caller that is being killed.
+fn proc_link_token(pid: u32) -> Result<Option<u64>, isize> {
     // Linux proc_fd_access_allowed: ptrace_may_access(READ_FSCREDS), the one helper every /proc/<pid> gate shares.
-    sched::tgid_of(pid) == sched::current_tgid() || vfs_server::proc_ptrace_gate(current_pid() as u32, pid).is_ok()
+    if sched::tgid_of(pid) == sched::current_tgid() { return Ok(None); }
+    vfs_server::proc_ptrace_gate(current_pid() as u32, pid).map(Some).map_err(|e| e as isize)
 }
 
-/// lstat/readlink of `/proc/<pid>/ns/*`: still the old same-euid-or-CAP_SYS_PTRACE rule (nstest's setns cases read the
-/// namespace links of a child that dropped ids from root and is therefore not dumpable). procsyn9 moves it to the gate.
-fn proc_ns_link_allowed(pid: u32) -> bool {
-    let tgt = sched::tgid_of(pid);
-    if tgt == sched::current_tgid() { return true; }
-    sched::caps::host_capable(sched::caps::CAP_SYS_PTRACE) || sched::euid_of(current_pid()) == sched::euid_of(tgt)
+/// What `f` reads of process `pid` for one of its links. Err: the errno of the check. An execve in between: both again, so
+/// that the answer is of the image the rights were asked for.
+fn proc_linked<T>(pid: u32, mut f: impl FnMut() -> Result<T, isize>) -> Result<T, isize> {
+    loop {
+        let tok = proc_link_token(pid)?;
+        let r = f();
+        if tok.map_or(true, vfs_server::proc_token_live) { return r; }
+        if sched::signal::fatal_signal_pending() { return Err(-4); }
+    }
 }
 
-/// `proc_link_allowed` for the /proc/<pid>/{root,cwd} links, which are path
-/// strings of the target's mount namespace: until they can be translated
-/// through that namespace's tree, a link into a different mount namespace is
-/// refused (EACCES) instead of being resolved in the caller's view.
-fn proc_root_allowed(pid: u32) -> bool {
-    proc_link_allowed(pid) && sched::ns::mntns_of(pid) == sched::current_mntns()
+/// Where /proc/<pid>/root (`is_root`) or /proc/<pid>/cwd leads, with the mount namespace that path is one of. None: no such
+/// process or no directory. The cwd is a path string of the target's mount namespace: until it can be translated through that
+/// namespace's tree, a link into a different one is refused (EACCES) instead of being resolved in the caller's view. The root
+/// may also be in another namespace than 0, whose tree translates what follows.
+fn proc_hop(pid: u32, is_root: bool) -> Option<Result<(alloc::sync::Arc<[u8]>, sched::ns::NsId), isize>> {
+    if sched::exists_probe(pid) != 0 { return None; }
+    proc_linked(pid, || {
+        let tm = sched::ns::mntns_of(pid);
+        if tm != sched::current_mntns() && !(is_root && tm != 0) { return Err(-13); }
+        let p = if is_root { Some(sched::root_arc_of(pid).unwrap_or_else(|| alloc::sync::Arc::from(&b"/"[..]))) } else { sched::cwd_arc_of(pid) };
+        Ok(p.map(|p| (p, tm)))
+    }).transpose()
 }
 
-/// The `/proc/<pid>/root/<rest>` hop (not cwd): allowed into the caller's own
-/// mount namespace or into another non-zero one, whose tree translates the rest.
-fn proc_root_hop_allowed(pid: u32) -> bool {
-    if !proc_link_allowed(pid) { return false; }
-    let tm = sched::ns::mntns_of(pid);
-    tm == sched::current_mntns() || tm != 0
-}
+fn proc_same_mntns(pid: u32) -> bool { sched::ns::mntns_of(pid) == sched::current_mntns() }
 
 fn proc_magic<'a>(p: &'a [u8], what: &[u8]) -> Option<(u32, &'a [u8])> {
     let rest = p.strip_prefix(b"/proc/")?;
@@ -15710,12 +15730,12 @@ fn backing_of(ns: &[u8]) -> Option<Vec<u8>> {
 /// [`backing_of`], also reporting in `crossed` whether any step of the walk
 /// went through an alias mount (all of which are nosuid).
 fn backing_walk(ns: &[u8], crossed: &mut bool) -> Option<Vec<u8>> {
-    backing_walk_d(ns, crossed, &mut false)
+    backing_walk_d(ns, crossed, &mut 0)
 }
 
 /// [`backing_walk`], also reporting in `denied` that a `/proc/<pid>/{root,cwd}`
-/// hop named another user's process (the readlink gate, `proc_link_allowed`).
-fn backing_walk_d(ns: &[u8], crossed: &mut bool, denied: &mut bool) -> Option<Vec<u8>> {
+/// hop named another user's process (the readlink gate, `proc_link_token`): its errno, 0 before.
+fn backing_walk_d(ns: &[u8], crossed: &mut bool, denied: &mut isize) -> Option<Vec<u8>> {
     let mns = sched::current_mntns();
     if mns != 0 { return backing_walk_m(ns, crossed, denied, mns, &mut 0, &mut 0, &mut None); }
     backing_walk_ns0(ns, crossed, denied, &mut None)
@@ -15724,7 +15744,7 @@ fn backing_walk_d(ns: &[u8], crossed: &mut bool, denied: &mut bool) -> Option<Ve
 /// [`backing_walk_d`] for a task in mount namespace `mns` != 0.
 /// `via`: the mount the path ends on when its last hop was the root of a process in another mount namespace. A descriptor
 /// opened by the path belongs to it, so what is opened below that is resolved in the other tree too ([`tree_below`]).
-fn backing_walk_m(ns: &[u8], crossed: &mut bool, denied: &mut bool, mns: sched::ns::NsId,
+fn backing_walk_m(ns: &[u8], crossed: &mut bool, denied: &mut isize, mns: sched::ns::NsId,
                   mid: &mut u32, plen: &mut usize, via: &mut Option<vfs::MntRec>) -> Option<Vec<u8>> {
     *via = None;
     let x = vfs::mnt::translate(mns, ns);
@@ -15743,19 +15763,12 @@ fn backing_walk_m(ns: &[u8], crossed: &mut bool, denied: &mut bool, mns: sched::
         let hit = proc_magic(p, b"root").map(|(pid, rest)| (pid, rest, true))
             .or_else(|| proc_magic(p, b"cwd").map(|(pid, rest)| (pid, rest, false)));
         let (pid, rest, is_root) = match hit { Some(h) if !h.1.is_empty() => h, _ => break };
-        let allowed = if is_root { proc_root_hop_allowed(pid) } else { proc_root_allowed(pid) };
-        if sched::exists_probe(pid) == 0 && !allowed { *denied = true; break; }
-        let tm = if is_root && sched::exists_probe(pid) == 0 { sched::ns::mntns_of(pid) } else { sched::current_mntns() };
-        let cross = tm != sched::current_mntns();
-        let base: alloc::sync::Arc<[u8]> = if is_root {
-            match sched::root_arc_of(pid) {
-                Some(r) => r,
-                None if sched::exists_probe(pid) == 0 => alloc::sync::Arc::from(&b"/"[..]),
-                None => break,
-            }
-        } else {
-            match sched::cwd_arc_of(pid) { Some(c) => c, None => break }
+        let (base, tm) = match proc_hop(pid, is_root) {
+            Some(Ok(h)) => h,
+            Some(Err(e)) => { *denied = e; break; }
+            None => break,
         };
+        let cross = tm != sched::current_mntns();
         let mut v = Vec::with_capacity(base.len() + rest.len());
         if &*base != b"/" { v.extend_from_slice(&base); }
         v.extend_from_slice(rest);
@@ -15771,7 +15784,7 @@ fn backing_walk_m(ns: &[u8], crossed: &mut bool, denied: &mut bool, mns: sched::
 }
 
 /// The ns-0 body of [`backing_walk_d`]: identity plus the alias table. `via`: see [`backing_walk_m`].
-fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, denied: &mut bool, via: &mut Option<vfs::MntRec>) -> Option<Vec<u8>> {
+fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, denied: &mut isize, via: &mut Option<vfs::MntRec>) -> Option<Vec<u8>> {
     *via = None;
     *crossed |= vfs::alias::crosses(ns);
     let mut cur: Option<Vec<u8>> = vfs::alias::translate(ns);
@@ -15785,19 +15798,12 @@ fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, denied: &mut bool, via: &mut 
         let hit = proc_magic(p, b"root").map(|(pid, rest)| (pid, rest, true))
             .or_else(|| proc_magic(p, b"cwd").map(|(pid, rest)| (pid, rest, false)));
         let (pid, rest, is_root) = match hit { Some(h) if !h.1.is_empty() => h, _ => break };
-        let allowed = if is_root { proc_root_hop_allowed(pid) } else { proc_root_allowed(pid) };
-        if sched::exists_probe(pid) == 0 && !allowed { *denied = true; break; }
-        let tm = if is_root && sched::exists_probe(pid) == 0 { sched::ns::mntns_of(pid) } else { sched::current_mntns() };
-        let cross = tm != sched::current_mntns();
-        let base: alloc::sync::Arc<[u8]> = if is_root {
-            match sched::root_arc_of(pid) {
-                Some(r) => r,
-                None if sched::exists_probe(pid) == 0 => alloc::sync::Arc::from(&b"/"[..]),
-                None => break,
-            }
-        } else {
-            match sched::cwd_arc_of(pid) { Some(c) => c, None => break }
+        let (base, tm) = match proc_hop(pid, is_root) {
+            Some(Ok(h)) => h,
+            Some(Err(e)) => { *denied = e; break; }
+            None => break,
         };
+        let cross = tm != sched::current_mntns();
         let mut v = Vec::with_capacity(base.len() + rest.len());
         if &*base != b"/" { v.extend_from_slice(&base); }
         v.extend_from_slice(rest);
@@ -22336,20 +22342,30 @@ fn sys_pidfd_getfd(pidfd: usize, targetfd: usize, flags: usize) -> isize {
     let (pid, start) = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
     let _hold = match sched::ProcessHold::take(pid, start) { Ok(h) => h, Err(e) => return e };
     if sched::process_exit_state(pid).1 { return -3; }
-    let r = sched::cred::ptrace_attach_check(pid);
-    if r != 0 { return r; }
-    // `targetfd` is a descriptor of the target's table. An epoll fd there is
-    // a handle entry naming an instance: give the caller its own handle on
-    // that instance, then a descriptor for it. Sockets and every VFS kind go
-    // as an SCM_RIGHTS transfer (which resolves a socket descriptor itself).
-    let h = vfs::resolve_user_fd(pid, targetfd);
-    if is_epoll_handle(h) {
-        let me = current_pid();
-        let d = epoll_dup_into(h, pid, sched::current_tgid(), true);
-        if d < 0 { return d; }
-        return publish_handle(me, d as usize, 0);
+    // The check and the descriptor must belong to the same image of the target. An execve moves the generation before the new
+    // image runs: both again then (Linux holds exec_update_lock).
+    loop {
+        let Some(seq) = sched::exec_seq_settled(pid) else { return -4 };
+        let r = sched::cred::ptrace_attach_check(pid);
+        if r != 0 { return r; }
+        let same = || sched::exec_seq(pid) == seq;
+        // `targetfd` is a descriptor of the target's table. An epoll fd there is
+        // a handle entry naming an instance: give the caller its own handle on
+        // that instance, then a descriptor for it. Sockets and every VFS kind go
+        // as an SCM_RIGHTS transfer (which resolves a socket descriptor itself).
+        let h = vfs::resolve_user_fd(pid, targetfd);
+        if is_epoll_handle(h) {
+            let me = current_pid();
+            let d = epoll_dup_into(h, pid, sched::current_tgid(), true);
+            if !same() {
+                if d >= 0 { close_handle(me, d as usize); }
+                continue;
+            }
+            if d < 0 { return d; }
+            return publish_handle(me, d as usize, 0);
+        }
+        if let Some(r) = net_server::dup_fd_across(pid, targetfd, sched::current_tgid(), same) { return r; }
     }
-    net_server::dup_fd_across(pid, targetfd, sched::current_tgid())
 }
 
 /// sys_setitimer(which, new_ptr, old_ptr) — set an interval timer:
