@@ -27,6 +27,9 @@ pub trait SuperOps {
     fn root(&self) -> Ino;
     fn statfs(&self) -> R<StatFs>;
     fn sync_fs(&self, wait: bool) -> R<()>;
+    /// `sync_fs(true)` for a caller who may be killed while it runs (sync, syncfs, the sync before an unmount): one that can take
+    /// long asks `killed` between two steps and ends with EINTR. What is left stays for the next sync.
+    fn sync_fs_killable(&self, _killed: &dyn Fn() -> bool) -> R<()> { self.sync_fs(true) }
     fn reconfigure(&self, _ctx: &FsContext) -> R<()> { Err(EINVAL) }
     /// Handles: ESTALE on generation mismatch.
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr>;

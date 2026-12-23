@@ -258,6 +258,31 @@ fn umount_waits_for_a_running_sync_and_nothing_reaches_the_server_afterwards() {
     assert!(ram.probe.log.lock().is_empty());
 }
 
+/// A server whose sync takes long (a FAT that fills a gap): the caller can be killed out of sync, syncfs, a remount and an unmount,
+/// and the mount is as it was; the sync of the teardown itself runs to the end.
+#[test]
+fn a_fatal_signal_ends_a_long_sync_in_the_server_and_leaves_the_mount() {
+    let (ram, sv, st) = serve_env();
+    ram.probe.sync_steps.store(3, SeqCst);
+    st.fatal.store(true, SeqCst);
+    assert_eq!(sv.sync_with(&st, true), Err(Errno(4)));
+    assert_eq!(sv.sync_before_umount_with(&st), Err(Errno(4)));
+    assert_eq!(sv.prepare_ro_with(&st), Err(Errno(4)));
+    assert!(!sv.is_ro() && ram.probe.log.lock().is_empty(), "nothing was finished");
+    st.fatal.store(false, SeqCst);
+    assert_eq!(sv.sync_with(&st, true), Ok(()));
+    assert_eq!(sv.sync_before_umount_with(&st), Ok(()));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)", "sync(wait)"]);
+    // an error is the teardown's to report, it does not stop the unmount
+    ram.probe.sync_err.store(EIO.0, SeqCst);
+    assert_eq!(sv.sync_before_umount_with(&st), Ok(()));
+    ram.probe.sync_err.store(0, SeqCst);
+    st.fatal.store(true, SeqCst);
+    ram.probe.log.lock().clear();
+    assert_eq!(sv.umount_sync_with(&st), Ok(()));
+    assert_eq!(ram.probe.log.lock().clone(), vec!["sync(wait)"]);
+}
+
 #[test]
 fn a_fatal_signal_stops_sync_but_not_the_teardown() {
     let e = env(256);

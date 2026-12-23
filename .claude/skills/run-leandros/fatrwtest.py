@@ -161,6 +161,11 @@ def main():
             check(f"{n}: same files after a new mount ({len(h1)})", len(h1) > 270 and hashes(a) == h1)
             errs = re.findall(r"^ERR .*$", o, re.M)
             check(f"{n}: full volume, then the same files again", not errs and hashes(b) == h1 and "RO=0" in o and "UM=0" in o, "; ".join(errs) or o[-300:])
+        # An unmount that has zeros to write is killed: it ends, and whether it was done by then or not, the file is whole.
+        m = f"mount -t vfat -o rw {dev['w32']} /mnt/x"
+        o = run(f"{m}; truncate -s 20M /mnt/x/gap; umount /mnt/x & p=$!; sleep 0.2; kill -9 $p; wait $p; echo KILLED; umount /mnt/x; {m}; echo MNT=$?; "
+                "stat -c 'SIZE %s' /mnt/x/gap; head -c 20971520 /dev/zero | cmp - /mnt/x/gap && echo ZEROS; rm /mnt/x/gap; umount /mnt/x; echo UM=$?", 300)
+        check("w32: a killed unmount loses nothing", all(x in o for x in ("KILLED", "MNT=0", "SIZE 20971520", "ZEROS", "UM=0")), o[-300:])
         if os.environ.get("FATRW_MODULE"):  # fatmodtest.py: the writer was fat.ko, and it can go after the last mount
             o = run("grep '^fat ' /proc/modules | cut -d' ' -f1,5; kmodctl rmmod fat; echo RM=$?")
             check("fat.ko served the mounts and unloads", "fat Live" in o and "RM=0" in o, o[-200:])
