@@ -178,14 +178,16 @@ fn lo_connect_accept(l: &Sock, c: &Sock) -> Option<Sock> {
     l.accept().ok()
 }
 
-/// setsockopt AND getsockopt of `lvl/opt` on `s` fail with `want`.
-fn both_fail(s: &Sock, opt: c_int, want: c_int, what: &str) -> Result<(), String> {
+/// setsockopt of the TCP level's `opt` on `s` fails with `want_set` and getsockopt with EOPNOTSUPP (an AF_INET or
+/// AF_UNIX socket, as Linux 7.3).
+fn both_fail(s: &Sock, opt: c_int, want_set: c_int, what: &str) -> Result<(), String> {
     clear_errno();
     let (rs, es) = (s.seti(IPPROTO_TCP, opt, 1), errno());
     clear_errno();
     let (rg, eg) = (s.geti(IPPROTO_TCP, opt).0, errno());
-    if rs < 0 && es == want && rg < 0 && eg == want { return Ok(()); }
-    Err(format!("{what}: set {rs} ({}), get {rg} ({}); want -1 ({})", strerror(es), strerror(eg), strerror(want)))
+    if rs < 0 && es == want_set && rg < 0 && eg == libc::EOPNOTSUPP { return Ok(()); }
+    Err(format!("{what}: set {rs} ({}), get {rg} ({}); want -1 ({}), -1 ({})", strerror(es), strerror(eg), strerror(want_set),
+                strerror(libc::EOPNOTSUPP)))
 }
 
 /// Fail the case with the message unless the condition holds.
@@ -223,7 +225,7 @@ pub fn nodelay() {
 
         both_fail(&Sock::udp().map_err(strerror)?, TCP_NODELAY, libc::ENOPROTOOPT, "UDP")?;
         both_fail(&unix_sock()?, TCP_NODELAY, libc::EOPNOTSUPP, "AF_UNIX")?;
-        println!("{N}: set/get before and after connect, inherited on accept, ENOPROTOOPT/EOPNOTSUPP off TCP");
+        println!("{N}: set/get before and after connect, inherited on accept, the errors of Linux off TCP");
         Ok(())
     }
     verdict(N, run());
