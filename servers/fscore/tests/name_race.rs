@@ -1,4 +1,4 @@
-//! A file created right after another thread removed the name: it is there for everyone, whatever step the removal is at.
+//! A file created while another thread makes and removes the same name: it is there for everyone, whatever step the removal is at.
 use fscore::proto::*;
 use fscore::serve::{Host, Serve};
 use fscore::testfs::RamFs;
@@ -24,9 +24,10 @@ fn call(sv: &Serve, tag: u64, args: &[u64]) -> i64 {
     i64::from_le_bytes(sv.handle(&H, &m, 1).data[..8].try_into().unwrap())
 }
 
-type Then = Box<dyn FnOnce() + Send>;
-/// A RamFs that does something else between its own removal of a name and the answer to who asked for it.
-struct Late { ram: Arc<RamFs>, then: Mutex<Option<Then>> }
+type Step = Box<dyn FnOnce() + Send>;
+/// A RamFs that waits in the middle of two calls: before it makes a name, and after it removed one. Each once.
+struct Late { ram: Arc<RamFs>, making: Mutex<Option<Step>>, removed: Mutex<Option<Step>> }
+fn step(s: &Mutex<Option<Step>>) { let f = s.lock().unwrap().take(); if let Some(f) = f { f(); } }
 impl SuperOps for Late {
     fn info(&self) -> FsInfo { self.ram.info() }
     fn root(&self) -> Ino { self.ram.root() }
@@ -41,12 +42,11 @@ impl InodeOps for Late {
     fn setattr(&self, i: Ino, s: &SetAttr, cx: &Cx) -> R<Attr> { self.ram.setattr(i, s, cx) }
     fn readdir(&self, d: Ino, c: u64, p: bool, s: &mut dyn DirSink) -> R<()> { self.ram.readdir(d, c, p, s) }
     fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { self.ram.readlink(i, o) }
-    fn create(&self, d: Ino, n: &[u8], k: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { self.ram.create(d, n, k, m, cx) }
-    fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.ram.link(i, d, n, cx) }
+    fn create(&self, d: Ino, n: &[u8], k: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { step(&self.making); self.ram.create(d, n, k, m, cx) }
+    fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { step(&self.making); self.ram.link(i, d, n, cx) }
     fn unlink(&self, d: Ino, n: &[u8], r: bool, cx: &Cx) -> R<()> {
         self.ram.unlink(d, n, r, cx)?;
-        let then = self.then.lock().unwrap().take();
-        if let Some(f) = then { f(); }
+        step(&self.removed);
         Ok(())
     }
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.ram.rename(od, on, nd, nn, f, cx) }
@@ -56,29 +56,34 @@ impl AddressSpaceOps for Late {}
 
 #[test]
 fn a_name_made_again_during_its_removal_is_found() {
+    use std::sync::mpsc::channel;
     let (x, y) = (std::ffi::CString::new("/mnt/x").unwrap(), std::ffi::CString::new("/mnt/y").unwrap());
     let (xp, yp) = (x.as_ptr() as u64, y.as_ptr() as u64);
+    let make = |sv: &Serve, how: u64, p: u64| match how {
+        VFS_OPEN => { let fd = call(sv, VFS_OPEN, &[p, 0o302, 0o644]); if fd < 0 { fd } else { call(sv, VFS_CLOSE, &[fd as u64]) } }
+        VFS_LINK => call(sv, VFS_LINK, &[yp, p, 0]),
+        _ => call(sv, VFS_MKDIR, &[p, 0o755]),
+    };
     for (rmdir, how) in [(false, VFS_OPEN), (false, VFS_LINK), (false, VFS_MKDIR), (true, VFS_MKDIR), (true, VFS_OPEN)] {
-        let fs = Arc::new(Late { ram: RamFs::new(), then: Mutex::new(None) });
+        let what = format!("rmdir {rmdir}, made again by {how:#x}");
+        let fs = Arc::new(Late { ram: RamFs::new(), making: Mutex::new(None), removed: Mutex::new(None) });
         let sv = Serve::new(fs.clone(), "/mnt");
-        let make = move |sv: &Serve, how: u64| match how {
-            VFS_OPEN => { let fd = call(sv, VFS_OPEN, &[xp, 0o302, 0o644]); assert!(fd >= 0); call(sv, VFS_CLOSE, &[fd as u64]) }
-            VFS_LINK => call(sv, VFS_LINK, &[yp, xp, 0]),
-            _ => call(sv, VFS_MKDIR, &[xp, 0o755]),
-        };
-        let fd = call(&sv, VFS_OPEN, &[yp, 0o302, 0o644]);
-        assert!(fd >= 0, "{fd}");
-        assert_eq!(call(&sv, VFS_CLOSE, &[fd as u64]), 0);
-        assert_eq!(make(&sv, if rmdir { VFS_MKDIR } else { VFS_OPEN }), 0);
-        let other = sv.clone();
-        *fs.then.lock().unwrap() = Some(Box::new(move || assert_eq!(make(&other, how), 0)));
-        let gone = if rmdir { VFS_RMDIR } else { VFS_UNLINK };
-        assert_eq!(call(&sv, gone, &[xp]), 0);
-        assert!(fs.then.lock().unwrap().is_none(), "the name was not made again");
+        assert_eq!(make(&sv, VFS_OPEN, yp), 0);
+        let ((at_make, wait_make), (at_removal, wait_removal), (made, wait_made)) = (channel(), channel(), channel());
+        // The one thread has found no such name and is about to make it. The other makes and removes one meanwhile, and has
+        // still to tell the caches when the first is through.
+        *fs.making.lock().unwrap() = Some(Box::new(move || { at_make.send(()).unwrap(); wait_removal.recv().unwrap(); }));
+        *fs.removed.lock().unwrap() = Some(Box::new(move || { at_removal.send(()).unwrap(); wait_made.recv().unwrap(); }));
+        std::thread::scope(|s| {
+            s.spawn(|| { let r = make(&sv, how, xp); made.send(()).unwrap(); assert_eq!(r, 0, "{what}"); });
+            wait_make.recv().unwrap();
+            assert_eq!(make(&sv, if rmdir { VFS_MKDIR } else { VFS_OPEN }, xp), 0, "{what}");
+            assert_eq!(call(&sv, if rmdir { VFS_RMDIR } else { VFS_UNLINK }, &[xp]), 0, "{what}");
+        });
         let mut st = [0u8; 256];
-        assert_eq!(call(&sv, VFS_LSTAT, &[xp, st.as_mut_ptr() as u64]), 0, "rmdir {rmdir}, then {how:#x}");
+        assert_eq!(call(&sv, VFS_LSTAT, &[xp, st.as_mut_ptr() as u64]), 0, "{what}");
         // Removed for good, it stays away.
-        assert_eq!(call(&sv, if how == VFS_MKDIR { VFS_RMDIR } else { VFS_UNLINK }, &[xp]), 0);
-        assert_eq!(call(&sv, VFS_LSTAT, &[xp, st.as_mut_ptr() as u64]), -2);
+        assert_eq!(call(&sv, if how == VFS_MKDIR { VFS_RMDIR } else { VFS_UNLINK }, &[xp]), 0, "{what}");
+        assert_eq!(call(&sv, VFS_LSTAT, &[xp, st.as_mut_ptr() as u64]), -2, "{what}");
     }
 }
