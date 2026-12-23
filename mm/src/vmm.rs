@@ -2406,7 +2406,9 @@ impl AddressSpace {
                 // copy-on-write would fault (the PTE is read-only for the
                 // kernel too) — possibly under a lock the fault path cannot
                 // take. Prefaulting promises no fault afterwards, so give
-                // this side its private copy now.
+                // this side its private copy now. Without memory for it the
+                // page stays shared and read-only: the store faults, and a
+                // write pin refuses the page (`pin_user_page_inner`).
                 let _ = self.unshare_cow_page(va, true);
                 // Same promise for a clean private file page, whose PTE is
                 // read-only until its first write (see `VmaRegion::written`).
@@ -3758,9 +3760,9 @@ impl AddressSpace {
     /// [`unpin_user_page`] runs. `write` requires a private, writable frame
     /// (CoW is broken first). Call with this address space locked (it is the
     /// same work the fault path does). Returns None for an unmapped address,
-    /// a PROT-incompatible VMA, a device mapping, or an absent file page
-    /// (the caller faults it in unlocked, via `sched::prefault_user_page`, and
-    /// retries).
+    /// a PROT-incompatible VMA, a device mapping, no memory for the private
+    /// copy, or an absent file page (the caller faults it in unlocked, via
+    /// `sched::prefault_user_page`, and retries).
     pub fn pin_user_page(&mut self, hva: usize, write: bool) -> Option<usize> {
         self.pin_user_page_inner(hva, write, false)
     }
@@ -3799,10 +3801,13 @@ impl AddressSpace {
         // An eager (contiguous buddy block) VMA frees its frames whole at
         // munmap/exit, never looking at pins: convert it to per-page frames,
         // whose release goes through the reference counts.
-        if let Some(r) = self.regions.iter_mut().flatten().find(|r| hva >= r.start && hva < r.end) {
-            if !r.try_make_lazy() { return None; }
-        }
+        let cow = match self.regions.iter_mut().flatten().find(|r| hva >= r.start && hva < r.end) {
+            Some(r) => { if !r.try_make_lazy() { return None; } r.cow }
+            None => return None,
+        };
         let phys = self.virt_to_phys(hva)? & !(PAGE_SIZE - 1);
+        // The prefault found no memory for the private copy.
+        if write && cow && crate::pageref::sharers(phys) > 1 { return None; }
         crate::pageref::pin(phys);
         Some(phys)
     }

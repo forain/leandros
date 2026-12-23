@@ -3547,6 +3547,37 @@ fn t_kvmmem() -> T {
     mm::vmm::unpin_user_page(pe);
     t.check(pe != 0 && !mm::pageref::is_pinned(pe) && mm::pageref::pinned_total() == 0, "unpin releases it");
 
+    // A write pin of a copy-on-write page without memory for the copy: refused. `pinmem` boots with kmem.failinj=1.
+    let ro = 0x7000_0000usize;
+    match mm::buddy::alloc(0) {
+        Some(f) if mm::kfail::ENABLED.load(Ordering::Relaxed) => {
+            let tg = sched::current_tgid() as u32;
+            mm::pageref::inc(f); // ours, as the file's; the first one goes to the mapping
+            t.check(as_.map_private_vmo_frames(ro, &[f], flags), "map a shared frame privately");
+            // Nothing but the pins until page allocations work again: a report may allocate.
+            let armed = mm::kfail::command(tg, b"pages").is_ok();
+            let w = as_.pin_user_page(ro, true);
+            let d = as_.pin_user_page_dma(ro, true);
+            let _ = mm::kfail::command(tg, b"0");
+            let r = as_.pin_user_page(ro, false);
+            t.check(armed, "page allocations failed meanwhile");
+            t.check(w.is_none() && d.is_none(), "write pin without memory for the copy is refused");
+            t.check(r == Some(f), "read pin takes the shared frame");
+            for p in [w, d, r].into_iter().flatten() { mm::vmm::unpin_user_page(p); }
+            let w = as_.pin_user_page(ro, true);
+            t.check(w.map_or(false, |p| p != f), "with memory the write pin gets a private copy");
+            t.check(mm::pageref::get(f) == 1, "the shared frame has only its owner left");
+            if let Some(p) = w {
+                t.check(as_.pin_user_page(ro, true) == Some(p), "a second write pin takes the same copy");
+                mm::vmm::unpin_user_page(p); mm::vmm::unpin_user_page(p);
+            }
+            as_.unmap_range(ro, 4096);
+            mm::pageref::unref_or_free(f, 0);
+        }
+        Some(f) => { mm::buddy::free(f, 0); say!("kvmmem: kmem.failinj=1 not set, the failed copy is not tested"); }
+        None => t.check(false, "a frame for the failed copy"),
+    }
+
     // MADV_DONTFORK marks the VMA; DOFORK clears it
     t.check(as_.map_lazy(base, 4 * 4096, flags, false), "remap 4 lazy pages");
     t.check(as_.set_dontfork(base + 4096, 2 * 4096, true) == 0, "set_dontfork on the middle pages");
