@@ -142,31 +142,43 @@ fn group() -> Result<(), String> {
     want(signaled(st) == Some(9), || format!("the other process of the group: status {st:#x}"))
 }
 
+/// A process of the cgroup `dir` touches `mib` MiB of private memory and ends; one it forked shares the pages, but has left for
+/// the root cgroup. That one ends when the returned pipe is closed.
+fn shared_outside(dir: &str, mib: usize) -> Result<[i32; 2], String> {
+    let mut fds = [0i32; 2];
+    if unsafe { crate::pipe(fds.as_mut_ptr()) } != 0 { return Err(format!("pipe: errno {}", errno())); }
+    let path = dir.strip_prefix(ROOT).unwrap_or(dir);
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        if put(&format!("{dir}/cgroup.procs"), "0").is_err() { unsafe { _exit(21) } }
+        touch(mib);
+        let k = unsafe { fork() };
+        if k < 0 { unsafe { _exit(22) } }
+        if k == 0 {
+            let left = put(&format!("{ROOT}/cgroup.procs"), "0").is_ok();
+            let mut b = 0u8;
+            unsafe { crate::close(fds[1]); if left { crate::read(fds[0], &mut b, 1); } _exit(0) }
+        }
+        // End only when the other one has left the cgroup.
+        while fs::read_to_string(format!("/proc/{k}/cgroup")).map_or(false, |t| t.contains(path)) { std::thread::yield_now(); }
+        unsafe { _exit(0) }
+    }
+    let st = reap(pid);
+    if st != 0 { let_go(fds); return Err(format!("status {st:#x} of the process that shares its memory")); }
+    Ok(fds)
+}
+fn let_go(fds: [i32; 2]) { unsafe { crate::close(fds[0]); crate::close(fds[1]); } }
+
 /// rmdir while a process outside still shares pages that were charged to the cgroup.
 fn removed() -> Result<(), String> {
     let p = Cg::new(ROOT, "oomt6")?;
     let c = Cg::new(&p.0, "sub")?;
-    let mut fds = [0i32; 2];
-    if unsafe { crate::pipe(fds.as_mut_ptr()) } != 0 { return Err(format!("pipe: errno {}", errno())); }
-    let root = format!("{ROOT}/cgroup.procs");
-    let st = reap(c.child(|| {
-        touch(8);
-        let k = unsafe { fork() };
-        if k == 0 {
-            if put(&root, "0").is_err() { unsafe { _exit(1) } }
-            let mut b = 0u8;
-            unsafe { crate::close(fds[1]); crate::read(fds[0], &mut b, 1); _exit(0) }
-        }
-        // Leave only when the child has left the cgroup.
-        while fs::read_to_string(format!("/proc/{k}/cgroup")).map_or(false, |t| t.contains("oomt6")) { std::thread::yield_now(); }
-        0
-    }));
-    want(st == 0, || format!("status {st:#x}"))?;
+    let fds = shared_outside(&c.0, 8)?;
     let shared = c.current();
     want(shared >= 7 * M, || format!("{shared} bytes charged while a process shares 8 MiB"))?;
     drop(c);
     let up = p.current();
-    unsafe { crate::close(fds[0]); crate::close(fds[1]); } // the process outside ends now
+    let_go(fds);
     want(up >= 7 * M, || format!("the parent holds {up} bytes after rmdir of the child"))?;
     let left = p.settled(0);
     want(left == 0, || format!("{left} bytes charged after the last user ended"))
@@ -181,18 +193,9 @@ fn removal_cut() -> Result<(), String> {
     let mut cut = 0;
     for i in 0..150u64 {
         fs::create_dir(&d).map_err(|e| format!("round {i}: mkdir {d}: {e}"))?;
-        // The pages stay charged: they belong to this process too.
-        let mem = unsafe { mmap(std::ptr::null_mut(), MIB, 3, 0x21, -1, 0) };
-        if mem as isize == -1 { return Err(format!("mmap: errno {}", errno())); }
-        let pid = unsafe { fork() };
-        if pid == 0 {
-            if put(&format!("{d}/cgroup.procs"), "0").is_err() { unsafe { _exit(1) } }
-            for o in (0..MIB).step_by(4096) { unsafe { mem.add(o).write_volatile(1); } }
-            unsafe { _exit(0) }
-        }
-        let st = reap(pid);
-        want(st == 0, || format!("round {i}: status {st:#x}"))?;
-        want(num(&format!("{d}/memory.current")) > 0, || format!("round {i}: nothing is charged after the process ended"))?;
+        let fds = shared_outside(&d, 1).map_err(|e| format!("round {i}: {e}"))?;
+        let held = num(&format!("{d}/memory.current"));
+        want(held >= M, || format!("round {i}: {held} bytes charged while a process outside shares 1 MiB"))?;
         let by_kill = i % 2 == 1;
         let pid = unsafe { fork() };
         if pid == 0 {
@@ -211,7 +214,12 @@ fn removal_cut() -> Result<(), String> {
         let st = reap(pid);
         want(if by_kill { signaled(st) == Some(9) } else { st == 0 }, || format!("round {i}: status {st:#x} of the process that ends"))?;
         if fs::metadata(&d).is_ok() { cut += 1; fs::remove_dir(&d).map_err(|e| format!("round {i}: rmdir {d}: {e}"))?; }
-        unsafe { munmap(mem, MIB); }
+        // Removed by the one or the other: the pages are the parent's now, and it gets rid of them.
+        let up = p.current();
+        want(up >= M, || format!("round {i}: the parent holds {up} bytes after the removal"))?;
+        let_go(fds);
+        let left = p.settled(0);
+        want(left == 0, || format!("round {i}: {left} bytes charged after the last user ended"))?;
     }
     println!("memcg_removal_cut: the end came before the removal in {cut} of 150 rounds");
     // A child that is neither there nor gone would keep its parent.

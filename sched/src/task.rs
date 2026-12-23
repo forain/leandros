@@ -227,7 +227,7 @@ impl SigInfo {
     /// kept for callers with no `PosixTimer` in hand; `check_timers` and
     /// `service_timers_irq` build the real per-timer payload via `timer`.
     pub const TIMER: SigInfo =
-        SigInfo { si_code: SI_TIMER, si_pid: 0, si_uid: 0, si_status: 0, si_addr: 0, si_value: 0 };
+        SigInfo { si_code: SI_TIMER, si_pid: 0, si_uid: 0, si_status: 0, si_addr: 1, si_value: 0 };
 
     /// `kill(2)` / `killpg(2)` from process `pid` running as `uid`.
     pub const fn user(pid: Pid, uid: u32) -> SigInfo {
@@ -267,8 +267,11 @@ impl SigInfo {
     /// (`si_tid`/`si_overrun`/`si_value` in the SI_TIMER case).
     pub const fn timer(timerid: i32, overrun: i32, value: u64) -> SigInfo {
         SigInfo { si_code: SI_TIMER, si_pid: timerid, si_uid: overrun as u32, si_status: 0,
-                  si_addr: 0, si_value: value }
+                  si_addr: 1, si_value: value }
     }
+
+    /// Really from a timer: `rt_sigqueueinfo` may carry the same `si_code`, but never `si_addr`, which is not shown to user space here.
+    pub const fn is_timer(&self) -> bool { self.si_code == SI_TIMER && self.si_addr == 1 }
 }
 
 /// Number of `RLIMIT_*` resources (Linux `RLIM_NLIMITS`).
@@ -282,6 +285,7 @@ pub const RLIMIT_CORE: usize = 4;
 pub const RLIMIT_AS: usize = 9;
 pub const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
+pub const RLIMIT_SIGPENDING: usize = 11;
 pub const RLIMIT_NICE: usize = 13;
 pub const RLIMIT_RTPRIO: usize = 14;
 /// `/proc/sys/fs/nr_open`: the ceiling RLIMIT_NOFILE's hard limit may be
@@ -299,10 +303,12 @@ pub const NOFILE_DEFAULT_MAX: u64 = 524_288;
 /// RLIMIT_NPROC reports the real ceiling, `MAX_PROCESSES` (half the task
 /// table, as Linux defaults it to half of `threads-max`), and is enforced for
 /// non-root callers by `fork_admission`.
+/// RLIMIT_SIGPENDING is a quarter of the real-time signal queue (see `rtq`).
 /// RLIMIT_NOFILE starts at soft 1024 / hard 524288 and is enforced by the fd tables.
 pub const RLIMIT_DEFAULTS: [[u64; 2]; RLIM_NLIMITS] = {
     let mut l = [[RLIM_INFINITY, RLIM_INFINITY]; RLIM_NLIMITS];
     l[RLIMIT_NPROC] = [crate::runqueue::MAX_PROCESSES as u64, crate::runqueue::MAX_PROCESSES as u64];
+    l[RLIMIT_SIGPENDING] = [crate::rtq::PER_USER, crate::rtq::PER_USER];
     l[RLIMIT_NICE] = [0, 0];
     l[RLIMIT_RTPRIO] = [0, 0];
     l[RLIMIT_NOFILE] = [NOFILE_DEFAULT_CUR, NOFILE_DEFAULT_MAX];

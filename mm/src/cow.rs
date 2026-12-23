@@ -25,7 +25,7 @@
 extern crate alloc;
 use alloc::vec::Vec;
 use crate::vmm::{AddressSpace, VmaRegion, MAP_SHARED};
-use crate::paging::{map_page, tlb_flush_as, PageFlags};
+use crate::paging::{map_page, tlb_flush_as, unmap_page, PageFlags};
 use crate::buddy::PAGE_SIZE;
 use crate::pageref;
 
@@ -281,8 +281,10 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
         }
 
         let downgraded = region.flags & !PageFlags::WRITABLE;
-        // PROT_NONE regions keep their frames but never have PTEs (see
-        // `AddressSpace::mprotect`); the frames are still shared CoW.
+        // PROT_NONE regions keep their frames without PTEs (see
+        // `AddressSpace::mprotect`); the frames are still shared CoW. While
+        // the range is being changed the parent may still have its old ones:
+        // they go here, before the frame is shared.
         let no_access = region.prot & crate::vmm::PROT_ACCESS == 0;
         let private_rw = !is_shared && region.flags.contains(PageFlags::WRITABLE);
 
@@ -358,7 +360,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                 if !no_access { unsafe {
                     map_page(new_page_table_root, region.start + i * PAGE_SIZE, phys, install_flags);
                     map_page(src_root, region.start + i * PAGE_SIZE, phys, install_flags);
-                } }
+                } } else if !is_shared { unsafe { unmap_page(src_root, region.start + i * PAGE_SIZE); } }
             }
             c.shared_pages += n_pages;
             if private_rw { c.private_rw_pages += n_pages; }
@@ -429,6 +431,8 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                     fa:         region.fa,
                 });
                 c.started = true;
+                // The tables of a large VMA cost time too, however few pages it has.
+                spent += region.lazy_pages.scan_cost(0, usize::MAX) + region.written.len() / 512;
             }
             let dst_region = dst_slot.as_mut().unwrap();
             // Read-only private file/VMO mapping: its clean pages are the backing's own and the
@@ -477,7 +481,7 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
                     if !is_shared {
                         map_page(src_root, region.start + i * PAGE_SIZE, phys, install_flags);
                     }
-                } }
+                } } else if !is_shared { unsafe { unmap_page(src_root, region.start + i * PAGE_SIZE); } }
             }
         }
         c.region += 1; c.page = 0; c.started = false;

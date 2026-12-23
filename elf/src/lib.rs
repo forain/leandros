@@ -244,7 +244,7 @@ pub fn load(bytes: &[u8], as_: &mut AddressSpace, bias: usize) -> Result<ElfInfo
         // Align the virtual base address down to a page boundary.
         let page_vaddr   = vaddr & !(page_size - 1);
         let page_offset  = vaddr - page_vaddr;          // byte offset into the first page
-        let map_size     = memsz + page_offset;         // total bytes to map
+        let map_size     = memsz.checked_add(page_offset).ok_or(ElfError::SegmentOverflow)?; // total bytes to map
 
         // Map lazily — avoids requiring one huge contiguous physical allocation
         // (order 15/16 for large MAME-sized segments) that may not be available
@@ -392,7 +392,7 @@ pub fn load_lazy(
 
         let page_vaddr  = vaddr & !(page_size - 1);
         let page_offset = vaddr - page_vaddr;
-        let map_size    = memsz + page_offset;
+        let map_size    = memsz.checked_add(page_offset).ok_or(ElfError::SegmentOverflow)?;
         // File offset of the first mapped page.  p_offset ≡ p_vaddr modulo
         // the page size for a loadable segment, so this cannot underflow on
         // a well-formed binary; reject it if it would.
@@ -473,7 +473,7 @@ pub fn load_lazy_vmo(
         if ph.p_flags & PF_X != 0 { flags |= PageFlags::EXECUTE; }
         let page_vaddr = vaddr & !(page_size - 1);
         let page_offset = vaddr - page_vaddr;
-        let map_size = memsz + page_offset;
+        let map_size = memsz.checked_add(page_offset).ok_or(ElfError::SegmentOverflow)?;
         if ph.p_flags & PF_W == 0 {
             let file_off = (foffset as u64).checked_sub(page_offset as u64).ok_or(ElfError::BadProgramHeader)?;
             if !as_.map_private_vmo_lazy(page_vaddr, map_size, flags, vmo, file_off) { return Err(ElfError::MappingFailed); }

@@ -702,8 +702,8 @@ fn net_reply_val(reply: &Message) -> isize {
     i64::from_le_bytes(bytes) as isize
 }
 
-/// Upper bound of user-space virtual addresses (canonical hole on 48-bit VA).
-const USER_SPACE_END: usize = 0x0000_8000_0000_0000;
+/// Upper bound of user-space virtual addresses.
+const USER_SPACE_END: usize = mm::vmm::USER_VA_END;
 
 /// Default user stack top for a freshly exec'd process.
 const USER_STACK_TOP: usize = 0x0000_7fff_ffff_f000;
@@ -3044,7 +3044,8 @@ const MAP_MAX_BYTES: usize = 256 * 1024 * 1024; // 256 MiB
 /// cost nothing until touched: the VMA is one record, page tables and frames
 /// appear per faulted page, and the per-VMA frame table (`mm::pagevec`) is
 /// chunked, so an untouched span allocates nothing and a touched one pays
-/// 8 bytes per 2 MiB of span for the chunk directory. The limits only bound
+/// 24 bytes per 2 MiB of span up to the highest touched page for the chunk
+/// directory, which counts for the process (`VmPTE`, the OOM score). The limits only bound
 /// virtual-address consumption: SpiderMonkey reserves ~2 GiB of JIT code
 /// space and up to ~8 GiB per wasm memory with MAP_NORESERVE, and musl's
 /// ld.so maps a library's whole span from its file before overlaying the
@@ -4052,11 +4053,11 @@ fn sys_unmap_mem(virt: usize, size: usize) -> isize {
 }
 
 /// Pages released per address-space hold by [`unmap_chunked`] (8 MiB).
-const UNMAP_CHUNK_PAGES: usize = 2048;
+const UNMAP_CHUNK_PAGES: usize = mm::vmm::WALK_BUDGET;
 
 /// munmap without one unbounded IRQs-off hold: the resident pages of private
 /// lazy mappings in the range are dropped [`UNMAP_CHUNK_PAGES`] at a time
-/// (`strip_range`, one hold and one TLB shootdown each, an interrupt window
+/// (`drop_pages`, one hold and one TLB shootdown each, an interrupt window
 /// between holds, so siblings spinning on the busy flag get in too), then the
 /// now nearly empty VMAs go in one short final `unmap`. A sibling thread
 /// touching the range between holds sees the same thing as touching it just
@@ -4084,19 +4085,19 @@ fn unmap_chunked_inner(virt: usize, size: usize, reserve: bool) -> bool {
             return false;
         }
         let mut at = virt & !(page - 1);
+        let mut width = usize::MAX;
         while at < end {
-            let n = (end - at).min(chunk);
-            let _ = with_current_address_space_mut(|as_| {
+            let next = with_current_address_space_mut(|as_| {
                 root = as_.root();
                 let t0 = sched::monotonic_ns();
-                let r = as_.strip_range(at, n);
+                let r = as_.drop_pages(at, end, &mut width, false);
                 sched::note_as_hold_ns(sched::monotonic_ns().wrapping_sub(t0));
                 r
             });
             // The shootdown wait happens here, with the AS lock dropped.
             mm::vmm::drain_deferred_own(root);
             irq_window();
-            at += n;
+            at = next.unwrap_or(end);
         }
     }
     let ok = with_current_address_space_mut(|as_| {
@@ -4448,6 +4449,7 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
     if options & (WEXITED | WSTOPPED | WCONTINUED) == 0 { return -22; } // EINVAL
     // idtype: 0=P_ALL, 1=P_PID, 2=P_PGID, 3=P_PIDFD
     let mut pidfd_nonblock = false;
+    let mut pidfd_start = None;
     let sel = match idtype {
         0 => sched::WaitSel::Any,
         1 => match sched::pidns::from_cur(id as u32) { Ok(k) => sched::WaitSel::Pid(k), Err(_) => return -10 },
@@ -4455,7 +4457,8 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
         3 => {
             // The process the pidfd names; an O_NONBLOCK pidfd makes a wait
             // for a still-running child EAGAIN instead of blocking (Linux).
-            let pid = match vfs::pidfd_target(current_pid(), id) { Ok(p) => p, Err(e) => return e as isize };
+            let (pid, start) = match vfs::pidfd_target(current_pid(), id) { Ok(p) => p, Err(e) => return e as isize };
+            pidfd_start = Some((pid, start));
             pidfd_nonblock = vfs::fd_nonblock(current_pid(), id);
             sched::WaitSel::Pid(pid)
         }
@@ -4493,6 +4496,8 @@ fn sys_waitid_inner(idtype: usize, id: usize, infop: usize, options: usize) -> i
     };
 
     loop {
+        // Reaped by another thread, and its number given to a new child: not the one asked for.
+        if pidfd_start.is_some_and(|(p, s)| !sched::process_is(p, s)) { return -10; }
         let r = if nowait { sched::wait_peek(sel, caller_tgid, what) } else { sched::wait_try(sel, caller_tgid, what) };
         match r {
             sched::WaitTry::Reaped(pid, status, _) => {
@@ -6510,17 +6515,30 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     if addr == 0 || len == 0 { return -22; }
     let a0 = addr & !(4096 - 1);
     let e0 = a0.saturating_add((len + 4095) & !4095);
+    let (mut at, mut width) = (e0, usize::MAX);
     // One hold for the checks and the change: another thread may put a mapping with other limits there in between.
-    with_current_address_space_mut(|as_| {
+    let r = with_current_address_space_mut(|as_| {
         // PROT_EXEC on a mapping of a file from a noexec mount: EACCES (mmap itself says EPERM).
         if prot & 4 != 0 && as_.range_noexec_mount(addr, len) { return -13; }
         if prot & 2 != 0 && as_.range_nomaywrite(addr, len) { return -13; }
         // A split that cannot get a VMA slot (table full / heap exhausted) is ENOMEM, reported before the protection changes.
         if !as_.reserve_vma_slots(a0, e0) { return -12; }
-        if !as_.mprotect(addr, len, prot as u32) { return -22; } // EINVAL
-        as_.merge_anon(a0, e0); // pieces an earlier mprotect cut may be equal again
+        if !as_.mprotect_begin(addr, len, prot as u32) { return -22; } // EINVAL
+        at = as_.mprotect_pages(a0, e0, &mut width);
+        if at >= e0 { as_.merge_anon(a0, e0); } // pieces an earlier mprotect cut may be equal again
         0
-    }).unwrap_or(-1)
+    }).unwrap_or(-1);
+    // A range with many resident pages takes more holds.
+    while r == 0 && at < e0 {
+        irq_window();
+        if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
+        at = with_current_address_space_mut(|as_| {
+            let next = as_.mprotect_pages(at, e0, &mut width);
+            if next >= e0 { as_.merge_anon(a0, e0); }
+            next
+        }).unwrap_or(e0);
+    }
+    r
 }
 
 /// `madvise(2)`. MADV_DONTNEED really drops the pages (see
@@ -6547,11 +6565,24 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
         };
     }
     if advice != MADV_DONTNEED || len == 0 { return 0; }
-    match with_current_address_space_mut(|as_| as_.discard_range(addr, len)) {
-        Some(true)  => 0,
-        Some(false) => -12, // ENOMEM: part of the range is not mapped
-        None        => -22,
+    let Some(end) = len.checked_add(0xFFF).and_then(|l| addr.checked_add(l & !0xFFF)) else { return -22 };
+    // Bounded holds, as in `unmap_chunked`. A hole does not stop the call, it only makes the answer ENOMEM.
+    let (mut at, mut width, mut covered, mut root) = (addr, usize::MAX, None, 0usize);
+    while at < end {
+        let step = with_current_address_space_mut(|as_| {
+            root = as_.root();
+            if covered.is_none() { covered = Some(as_.covers(addr, end)); }
+            as_.drop_pages(at, end, &mut width, true)
+        });
+        let Some(next) = step else { return -22 };
+        at = next;
+        if at < end {
+            mm::vmm::drain_deferred_own(root);
+            if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
+            irq_window();
+        }
     }
+    if covered == Some(true) { 0 } else { -12 } // ENOMEM: part of the range is not mapped
 }
 
 /// `brk(2)` has no errno. Failure is "the returned break is not the one you
@@ -6643,7 +6674,10 @@ fn sys_mincore(addr: usize, length: usize, vec: usize) -> isize {
         }).unwrap_or(-12); // no current address space
         if r != 0 { return r; }
         done += n;
-        if done < pages { irq_window(); }
+        if done < pages {
+            irq_window();
+            if sched::signal::fatal_signal_pending() { return -4; } // EINTR, never seen by user space
+        }
     }
     let _ = end;
     0
@@ -6665,9 +6699,8 @@ const EXEC_ARG_MAX:   usize = USER_STACK_SIZE / 4;
 const MAX_ARG_STRLEN: usize = 32 * 4096;
 
 /// argv or envp as collected during execve, before the address space is
-/// replaced. Lives in a static (EXEC_ARGV/EXEC_ENVP) because
-/// replace_address_space never returns, so a local's heap would never be
-/// freed; `release` trims what a huge exec grew it to.
+/// replaced. One for each execve ([`ExecArgs`]): reading the strings faults
+/// user pages in, which can take as long as the file behind them.
 struct ExecStrBuf {
     data:    Vec<u8>,    // the strings, each NUL-terminated
     end:     usize,      // == data.len()
@@ -6684,6 +6717,17 @@ impl ExecStrBuf {
     /// Bytes this buffer will take on the new stack: strings plus pointers.
     fn footprint(&self) -> usize { self.end + self.count * core::mem::size_of::<usize>() }
 
+    /// Memory it takes, in bytes.
+    fn bytes(&self) -> usize {
+        self.data.capacity() + (self.offsets.capacity() + self.lengths.capacity()) * core::mem::size_of::<usize>()
+    }
+
+    /// Room for `n` more bytes and one more string.
+    fn room(&mut self, n: usize) -> bool {
+        self.data.try_reserve(n).is_ok() && self.offsets.try_reserve(1).is_ok() && self.lengths.try_reserve(1).is_ok()
+    }
+
+    /// The string from `start` on is complete ([`room`](Self::room) was made for it).
     fn commit(&mut self, start: usize) {
         self.offsets.push(start);
         self.lengths.push(self.data.len() - start - 1);
@@ -6693,7 +6737,7 @@ impl ExecStrBuf {
 
     /// Read one null-terminated C string from user-space `ptr` into the buffer.
     /// `budget` is what argv + envp may still take (see EXEC_ARG_MAX).
-    /// Err(-7) E2BIG when it does not fit, Err(-14) EFAULT on a bad pointer.
+    /// Err(-7) E2BIG when it does not fit, Err(-14) EFAULT on a bad pointer, Err(-12) ENOMEM.
     ///
     /// The user pointer is NEVER raw-dereferenced: each page-bounded chunk is
     /// first faulted in (`prefault_user`, backing a demand-paged .rodata/.data
@@ -6721,6 +6765,7 @@ impl ExecStrBuf {
                 as_.read_user_buf(read_from, &mut buf[..chunk])
             }).unwrap_or(false);
             if !ok { self.data.truncate(start); return Err(-14); }
+            if !self.room(chunk) { self.data.truncate(start); return Err(-12); }
             if let Some(z) = buf[..chunk].iter().position(|&b| b == 0) {
                 self.data.extend_from_slice(&buf[..=z]);
                 if self.data.len() - start + ptr_cost > budget {
@@ -6736,35 +6781,52 @@ impl ExecStrBuf {
 
     /// Append one string that already lives in kernel memory — the
     /// interpreter, its optional argument and the script path a `#!` line
-    /// puts in front of the caller's argv. Returns false when it does not fit.
-    fn push_bytes(&mut self, s: &[u8]) -> bool {
-        if s.len() >= MAX_ARG_STRLEN || self.footprint() + s.len() + 1 + 8 > EXEC_ARG_MAX { return false; }
+    /// puts in front of the caller's argv. E2BIG when it does not fit, ENOMEM.
+    fn push_bytes(&mut self, s: &[u8]) -> Result<(), isize> {
+        if s.len() >= MAX_ARG_STRLEN || self.footprint() + s.len() + 1 + 8 > EXEC_ARG_MAX { return Err(-7); }
+        if !self.room(s.len() + 1) { return Err(-12); }
         let start = self.data.len();
         self.data.extend_from_slice(s);
         self.data.push(0);
         self.commit(start);
-        true
-    }
-
-    fn reset(&mut self) {
-        self.data.clear(); self.offsets.clear(); self.lengths.clear();
-        self.end = 0; self.count = 0;
-    }
-
-    /// Empty the buffer and give back what an unusually large exec grew it
-    /// to; the common few-KiB case keeps its allocation.
-    fn release(&mut self) {
-        self.reset();
-        if self.data.capacity() > 64 * 1024 { self.data = Vec::new(); }
-        if self.offsets.capacity() > 1024 { self.offsets = Vec::new(); self.lengths = Vec::new(); }
+        Ok(())
     }
 }
 
-/// A sleeping lock (lane fsio): argv/envp collection prefaults user pages,
-/// and a fault on an absent demand-paged page reads the file through the
-/// sleeping `F2FS_MOUNTS`; a spinlock held across that park would leave
-/// every other execve spinning with IRQs masked.
-static EXEC_ARGV: sched::ksync::KMutex<ExecStrBuf> = sched::ksync::KMutex::new(ExecStrBuf::new());
+/// The argument and environment strings of one execve. No lock: another
+/// execve never waits for the faults of this one. The memory counts as
+/// anonymous pages of the caller until the new image has them (Linux
+/// `acct_arg_size`). A kill of the thread group is taken after the drop,
+/// because a task ended while it waits for a page would free none of it;
+/// the wait itself ends with the kill. Drop it before the address space is
+/// replaced, which never returns.
+struct ExecArgs { argv: ExecStrBuf, envp: ExecStrBuf, pages: usize }
+
+impl ExecArgs {
+    fn new() -> Self {
+        sched::ksync::must_finish_begin();
+        Self { argv: ExecStrBuf::new(), envp: ExecStrBuf::new(), pages: 0 }
+    }
+
+    /// Bring the caller's count up to date.
+    fn account(&mut self) {
+        let now = (self.argv.bytes() + self.envp.bytes()).div_ceil(mm::buddy::PAGE_SIZE);
+        if now > self.pages {
+            let more = now - self.pages;
+            if with_current_address_space(|a| { a.arg_pages.fetch_add(more, Ordering::Relaxed); }).is_some() { self.pages = now; }
+        }
+    }
+}
+
+impl Drop for ExecArgs {
+    fn drop(&mut self) {
+        let n = self.pages;
+        if n != 0 { with_current_address_space(|a| { a.arg_pages.fetch_sub(n, Ordering::Relaxed); }); }
+        self.argv = ExecStrBuf::new();
+        self.envp = ExecStrBuf::new();
+        sched::ksync::must_finish_end();
+    }
+}
 
 // ── `#!` scripts (Linux binfmt_script) ───────────────────────────────────────
 
@@ -7087,10 +7149,16 @@ fn exec_setid(kp: &KPath, pid: u32, fst: Option<&[u8; STAT_SIZE]>) -> (Option<u3
     let (uid, gid) = vfs::read_stat_owner(stat_buf.as_ptr() as usize);
     let su = if mode & S_ISUID != 0 { Some(uid) } else { None };
     let sg = if mode & S_ISGID != 0 && mode & S_IXGRP != 0 { Some(gid) } else { None };
+    if setid_unsafe_share(su, sg) { return (None, None); }
     (su, sg)
 }
 
-static EXEC_ENVP: sched::ksync::KMutex<ExecStrBuf> = sched::ksync::KMutex::new(ExecStrBuf::new());
+/// Linux LSM_UNSAFE_SHARE: a set-ID grant is dropped while a process outside
+/// the caller's thread group shares its cwd, root and umask (CLONE_FS), unless
+/// the caller has CAP_SETUID anyway.
+fn setid_unsafe_share(su: Option<u32>, sg: Option<u32>) -> bool {
+    (su.is_some() || sg.is_some()) && sched::fs_shared_outside_group() && !sched::caps::ns_capable(7)
+}
 
 /// sys_execve(path_ptr, argv_ptr, envp_ptr) — Phase 3 ABI (VFS path lookup).
 ///
@@ -7654,10 +7722,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     if !lazy_hdr && elf_len == 0 { return -22; }
 
     // The image and its interpreter are loaded into the new address space
-    // BEFORE argv/envp are collected. The collection holds the global
-    // EXEC_ARGV/EXEC_ENVP buffers, and the loaders' file I/O (headers; the
-    // eager fallback's whole-file reads) used to run under them, making
-    // every other execve in the system wait on it. The new address space is
+    // BEFORE argv/envp are collected. The new address space is
     // private to this call until replace_address_space, so no lock is needed.
     // ── Load ELF into fresh address space ─────────────────────────────────────
     let pt_root = unsafe { arch_alloc_page_table_root() };
@@ -7808,15 +7873,12 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     drop(header_data);
 
     // ── Collect argv / envp strings ───────────────────────────────────────────
-    let mut argv = EXEC_ARGV.lock();
-    let mut envp = EXEC_ENVP.lock();
-    argv.reset();
-    envp.reset();
+    let mut args = ExecArgs::new();
 
     let t_pre = mm::paging::tlbstat::now_ns();
     // A script's rewritten head goes first (see the `#!` loop above).
     for a in &head_args {
-        if !argv.push_bytes(a) { return -7; } // E2BIG
+        if let Err(e) = args.argv.push_bytes(a) { return e; }
     }
     drop(head_args);
     // Read argv[] then envp[] from user space (NULL-terminated pointer
@@ -7847,12 +7909,14 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
             };
             if str_ptr == 0 { break; }
             if !is_env && script && i == 0 { i += 1; continue; }
-            let budget = EXEC_ARG_MAX.saturating_sub(argv.footprint() + envp.footprint());
-            let buf = if is_env { &mut *envp } else { &mut *argv };
+            let budget = EXEC_ARG_MAX.saturating_sub(args.argv.footprint() + args.envp.footprint());
+            let buf = if is_env { &mut args.envp } else { &mut args.argv };
             if let Err(e) = buf.push_cstr(str_ptr, budget) { return e; }
+            args.account();
             i += 1;
         }
     }
+    let (argv, envp) = (&args.argv, &args.envp);
     let argc = argv.count;
     let envc = envp.count;
     {
@@ -8057,11 +8121,8 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     }
     drop(frame);
 
-    // Release argv/envp buffers before the AS swap.
-    argv.release();
-    envp.release();
-    drop(argv);
-    drop(envp);
+    // Free the argv/envp buffers before the AS swap.
+    drop(args);
 
     sched::prof::stamp(38);
     // ── VFS lifecycle and address space replacement ────────────────────────────
@@ -8141,6 +8202,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // The new image's credentials: the set-ID bits of the file, and the
     // saved ids following the effective ones (see exec_setid).
     sched::prof::stamp(55);
+    // Asked again now that this is the only thread: until the dethread a
+    // sibling could still have made a CLONE_FS child.
+    let (setid_uid, setid_gid) = if setid_unsafe_share(setid_uid, setid_gid) { (None, None) } else { (setid_uid, setid_gid) };
     sched::exec_commit_ids(setid_uid, setid_gid, at_secure || nodump);
     // Linux clears the parent-death signal when exec changes credentials.
     if setid_uid.is_some() || setid_gid.is_some() { sched::set_pdeath_signal(0); }
@@ -10144,9 +10208,8 @@ fn sys_unshare(flags: usize) -> isize {
         if sched::current_root_arc().is_some() { return -1; }
         // Linux: a multithreaded caller cannot change user namespace.
         if !alone { return -22; }
-        let r = sched::ns::unshare_user();
+        let r = sched::ns::unshare_user(); // implies CLONE_FS
         if r < 0 { return r; }
-        sched::unshare_fs(); // CLONE_NEWUSER implies CLONE_FS
     }
     // Run after the NEWUSER block: NEWUSER|NEWPID gets its caps from the new userns.
     if flags & CLONE_NEWPID != 0 {
@@ -10173,7 +10236,6 @@ fn sys_unshare(flags: usize) -> isize {
         let owner = sched::ns::current_userns();
         let n = match mntns_copy_for(owner) { Ok(n) => n, Err(e) => return e };
         let old = match sched::ns::swap_mntns(n) { Ok(o) => o, Err(e) => return e };
-        sched::unshare_fs();
         drop(old);
     }
     // After NEWUSER, so the namespace is owned by the new user namespace.
@@ -21416,7 +21478,10 @@ fn sys_setns(fd: usize, nstype: usize) -> isize {
         Err(_) => {}
     }
     match vfs::pidfd_target(me, fd) {
-        Ok(tgid) => sched::ns::setns_pid(tgid, nstype, alone, chrooted),
+        Ok((tgid, start)) => match sched::ProcessHold::take(tgid, start) {
+            Ok(h) => sched::ns::setns_pid(h.pid(), nstype, alone, chrooted),
+            Err(e) => e,
+        },
         Err(e) => e as isize,
     }
 }
@@ -21427,8 +21492,9 @@ fn sys_setns(fd: usize, nstype: usize) -> isize {
 /// signal; ESRCH once it has been reaped.
 fn sys_pidfd_send_signal(pidfd: usize, sig: usize, info: usize, flags: usize) -> isize {
     if flags != 0 { return -22; }
-    let pid = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
+    let (pid, start) = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
     if sig > 64 { return -22; }
+    let _hold = match sched::ProcessHold::take(pid, start) { Ok(h) => h, Err(e) => return e };
     match sched::process_exit_state(pid) {
         (_, true) => return -3,    // ESRCH: reaped
         (true, false) => return 0, // zombie: nothing left to signal
@@ -21452,7 +21518,8 @@ fn sys_pidfd_send_signal(pidfd: usize, sig: usize, info: usize, flags: usize) ->
 /// (`sched::cred::ptrace_attach_check`).
 fn sys_pidfd_getfd(pidfd: usize, targetfd: usize, flags: usize) -> isize {
     if flags != 0 { return -22; }
-    let pid = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
+    let (pid, start) = match vfs::pidfd_target(current_pid(), pidfd) { Ok(p) => p, Err(e) => return e as isize };
+    let _hold = match sched::ProcessHold::take(pid, start) { Ok(h) => h, Err(e) => return e };
     if sched::process_exit_state(pid).1 { return -3; }
     let r = sched::cred::ptrace_attach_check(pid);
     if r != 0 { return r; }
