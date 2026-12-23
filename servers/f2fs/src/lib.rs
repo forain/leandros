@@ -1437,7 +1437,8 @@ impl BlockCache {
     fn icsum_verify(&mut self, dev: usize, i: usize) -> bool {
         if let Some(seed) = self.icsum_is_inode(dev, i) {
             let b = self.data(i);
-            if icsum_calc(seed, b) == r32(b, ICSUM_OFF) {
+            let inject = durable::is_test_volume(dev) && mm::failinj::fail(mm::failinj::F2FS_ICSUM);
+            if !inject && icsum_calc(seed, b) == r32(b, ICSUM_OFF) {
                 let n = ICSUM_OK.fetch_add(1, atomic::Ordering::Relaxed) + 1;
                 if n.is_power_of_two() { dbg_str("[F2FS] inode checksum: verified ok "); dbg_dec(n as usize); dbg_str("\n"); }
             } else {
@@ -2637,7 +2638,8 @@ fn fetch_read(dev: usize, r: FetchRange) -> Option<(alloc::vec::Vec<u8>, bool)> 
     if buf.try_reserve_exact(r.n * BLOCK_SIZE).is_err() { return None; }
     buf.resize(r.n * BLOCK_SIZE, 0);
     let t0 = sched::monotonic_ns();
-    let ok = if meta_read_fails(dev) {
+    // What the blocks are for is not known here: an injected failure of either kind sends the request to its last run.
+    let ok = if meta_read_fails(dev) || data_read_fails(dev) {
         false
     } else if r.n == 1 {
         virtio_blk::read_block(dev, r.blk, (&mut buf[..BLOCK_SIZE]).try_into().unwrap())
@@ -9164,7 +9166,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // Not a word of what the reap or the recount could not read may be committed.
         if io_err(dev_idx) { *shared_out = eio("an orphan or a node"); mount_undo(mounts, slot_idx); return None; }
         ms.cache.run_bad = false;
-        if (recovered > 0 || reaped > 0 || foreign || lx_mount_cp) && !ms.read_only { write_checkpoint(ms, false); }
+        if (recovered > 0 || reaped > 0 || foreign || lx_mount_cp) && !ms.read_only {
+            let ok = write_checkpoint(ms, false);
+            // The commit could not read or write what it needs. The volume is as it was; the next mount recovers again.
+            if !ok && io_err(dev_idx) { *shared_out = eio("or write a block of the first checkpoint"); mount_undo(mounts, slot_idx); return None; }
+        }
         ms.dur.ext_free = durable::count_ext_free(ms);
     }
 

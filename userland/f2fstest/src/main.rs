@@ -23,6 +23,7 @@ mod ogen;
 mod mag;
 mod stress;
 mod tailinj;
+mod rerr;
 mod orphan;
 mod orphanreuse;
 mod ostree;
@@ -100,6 +101,12 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             }
             b"trunc_cold" => return trunc::trunc_cold(dir),
             b"tailinj" if argc >= 6 => return tailinj::tailinj(dir, arg(argv, 3), arg(argv, 4), arg(argv, 5)),
+            b"rerrfill" => return rerr::fill(dir),
+            b"rerrops" if argc >= 5 => return rerr::ops(dir, arg(argv, 3), arg(argv, 4)),
+            b"rerrdata" => return rerr::data(dir),
+            b"rerrrecs" => return rerr::recs(dir),
+            b"rerrmount" if argc >= 5 => return rerr::mounts(dir, arg(argv, 3), arg(argv, 4)),
+            b"rerrcheck" => return rerr::check(dir),
             b"odirect" => return odirect::odirect(dir),
             b"ogen" => return ogen::ogen(dir),
             b"mag" | b"magspin" => {
