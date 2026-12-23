@@ -2548,7 +2548,7 @@ fn kmodkapi_l7a(t: &mut T) {
         t.check(ualt(0xdead, 1, 1) == -19, "usb_set_alt bad handle -> -19");
         t.check(ucfg(0xdead, b4.as_mut_ptr(), 4) == -19, "usb_cfg bad handle -> -19");
         t.check(uopen(0xdead, 1, 1, 0x81, 4096, 64, true) == -19, "usb_isoch_open bad handle -> -19");
-        t.check(usub(0xdead) == 1, "usb_isoch_submit bad pipe -> busy");
+        t.check(usub(0xdead) == 2, "usb_isoch_submit bad pipe -> gone");
         t.check(urap(0xdead, b4.as_mut_ptr(), 4) == -11, "usb_isoch_reap bad pipe -> -11");
         ucls(0xdead);
         t.check(exports::usb_claimed() == 0 && exports::usb_pipes() == 0, "no handles leaked");
