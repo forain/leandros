@@ -449,15 +449,29 @@ pub mod wdt {
     /// ... within this window; also the BREAK -> 'b' window.
     pub const MAGIC_WINDOW_MS: u64 = 2000;
 
-    /// The feed decision. `cpus` yields (cpu, seconds since it last took a
-    /// timer tick, idle) for every online CPU other than the feeder. Returns
-    /// the first CPU stuck for `stuck_secs` or more (feeding must stop), or
-    /// None (every busy CPU ticked recently: feed). Idle CPUs are skipped: a
-    /// parked CPU's timer may legitimately sleep.
-    pub fn stuck_cpu(cpus: impl Iterator<Item = (usize, u32, bool)>, stuck_secs: u32) -> Option<(usize, u32)> {
+    /// What the feeder knows about a CPU.
+    #[derive(Clone, Copy)]
+    pub struct Cpu {
+        pub cpu: usize,
+        /// Seconds since it last took a timer tick.
+        pub tick_age: u32,
+        /// It is in the idle loop, or in an interrupt it took there.
+        pub idle: bool,
+        /// Seconds for which it took no interrupt at all although the watchdog kicked it.
+        pub irq_age: u32,
+    }
+
+    /// The feed decision. `cpus` yields every online CPU other than the
+    /// feeder. Returns the CPU stuck for the longest time of `stuck_secs` or
+    /// more (feeding must stop), or None (feed). A busy CPU must take its
+    /// timer ticks. The timer of an idle one may legitimately sleep, but it
+    /// must answer the watchdog's kicks: if it does not, it hangs with
+    /// interrupts masked, in an interrupt handler or in the idle loop.
+    pub fn stuck_cpu(cpus: impl Iterator<Item = Cpu>, stuck_secs: u32) -> Option<(usize, u32)> {
         let mut worst: Option<(usize, u32)> = None;
-        for (cpu, age, idle) in cpus {
-            if idle || age < stuck_secs { continue; }
+        for Cpu { cpu, tick_age, idle, irq_age } in cpus {
+            let age = if idle { irq_age } else { tick_age };
+            if age < stuck_secs { continue; }
             if worst.map_or(true, |(_, a)| age > a) { worst = Some((cpu, age)); }
         }
         worst

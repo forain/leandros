@@ -175,11 +175,16 @@ mod tests {
     #[test]
     fn wdt_feeds_only_while_every_busy_cpu_ticks() {
         use super::logic::wdt::*;
-        assert_eq!(stuck_cpu([(1, 0, false), (2, 3, false), (3, 44, false)].into_iter(), STUCK_SECS), None);
+        let busy = |cpu, tick_age| Cpu { cpu, tick_age, idle: false, irq_age: 0 };
+        let idle = |cpu, tick_age, irq_age| Cpu { cpu, tick_age, idle: true, irq_age };
+        assert_eq!(stuck_cpu([busy(1, 0), busy(2, 3), busy(3, 44)].into_iter(), STUCK_SECS), None);
         // an idle CPU whose timer sleeps never stops the feeding
-        assert_eq!(stuck_cpu([(1, 0, false), (2, 300, true)].into_iter(), STUCK_SECS), None);
+        assert_eq!(stuck_cpu([busy(1, 0), idle(2, 300, 0)].into_iter(), STUCK_SECS), None);
+        // unless it answers no kick either: it hangs in an interrupt it took in the idle loop
+        assert_eq!(stuck_cpu([busy(1, 0), idle(2, 60, 44)].into_iter(), STUCK_SECS), None);
+        assert_eq!(stuck_cpu([busy(1, 0), idle(2, 60, 45)].into_iter(), STUCK_SECS), Some((2, 45)));
         // the worst stuck CPU is named
-        assert_eq!(stuck_cpu([(1, 45, false), (2, 50, false), (3, 0, false)].into_iter(), STUCK_SECS), Some((2, 50)));
+        assert_eq!(stuck_cpu([busy(1, 45), busy(2, 50), busy(3, 0)].into_iter(), STUCK_SECS), Some((2, 50)));
         assert_eq!(stuck_cpu(core::iter::empty(), STUCK_SECS), None);
     }
 

@@ -785,7 +785,7 @@ hypervisor on the real board. The kernel is not built that way by default (the K
 ## Board support: watchdog, panic, fan, identity
 
 - **Watchdog** (`piwdt`). The BCM2712 PM watchdog (`brcm,bcm2712-pm`, `0x10_7d200000`) is armed at boot (since lane pisdmisc at the very top of `init_task_main`, before the PCIe, SD, Wi-Fi and V3D bring-ups, and only once) with
-  its 15 s maximum and fed by cpu0's tick scan only while every busy CPU is still ticking; a CPU stuck with
+  its 15 s maximum and fed by cpu0's tick scan only while every busy CPU is still ticking and every idle one answers cpu0's kicks; a CPU stuck with
   interrupts masked therefore lets the board reset itself roughly a minute into the stall. `wdt.off=1`
   disables it. A serial reset (5x Ctrl-] or a BREAK) is also provided. After a kexec the FDT has no PM
   node, so arming now keys off the BCM2712 chip id plus a PM register sanity read (`piwdtdt`).

@@ -6902,6 +6902,9 @@ static WD_SEEN: [[AtomicU32; MAX_CPUS]; MAX_CPUS] =
     [const { [const { AtomicU32::new(0) }; MAX_CPUS] }; MAX_CPUS];
 static WD_AGE: [[AtomicU32; MAX_CPUS]; MAX_CPUS] =
     [const { [const { AtomicU32::new(0) }; MAX_CPUS] }; MAX_CPUS];
+/// cpu0 only: the target's `irqctx::irq_count` at the last scan, and the scans it has been unchanged while cpu0 kicked it.
+static WD_IRQ_SEEN: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static WD_IRQ_AGE: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 const WD_SCAN_TICKS: u32 = 50;   // scan every 0.5 s of the observer's ticks
 const WD_STALL_SCANS: u32 = 4;   // report after 2 s without a tick
 const WD_REPEAT_SCANS: u32 = 20; // then every 10 s while it lasts
@@ -7195,9 +7198,7 @@ fn wdog_selftest_stall() {
         for &b in b"\n[WDOG] selftest: cpu1 stalls with IRQs masked FOREVER (wdog.selftest=2); expect a hardware-watchdog reset\n" {
             unsafe { arch_serial_putc(b) }
         }
-        // Count as busy, not idle: the tick may have interrupted the idle
-        // loop, and an idle-flagged CPU is excluded from the stuck test.
-        IDLE_SINCE[1].store(0, Ordering::Relaxed);
+        // The tick may have interrupted the idle loop: the CPU stays flagged idle then, and `wdog_irq_age_secs` must tell.
         loop { core::hint::spin_loop(); }
     }
     for &b in b"\n[WDOG] selftest: cpu1 stalls with IRQs masked until reported (wdog.selftest=1)\n" {
@@ -7222,7 +7223,14 @@ pub fn wdog_tick_age_secs(cpu: usize) -> u32 {
     if cpu == 0 || cpu >= MAX_CPUS { return 0; }
     WD_AGE[0][cpu].load(Ordering::Relaxed).saturating_mul(WD_SCAN_TICKS) / 100
 }
-/// True while `cpu` is parked in its idle loop.
+/// Seconds for which `cpu` took no interrupt at all although cpu0 kicked it twice a second (`watchdog_scan` does that to a CPU
+/// without ticks for 2 s). An idle CPU whose timer sleeps answers the kick; one that hangs with interrupts masked, in an
+/// interrupt handler above the idle loop for example, does not.
+pub fn wdog_irq_age_secs(cpu: usize) -> u32 {
+    if cpu == 0 || cpu >= MAX_CPUS { return 0; }
+    WD_IRQ_AGE[cpu].load(Ordering::Relaxed).saturating_mul(WD_SCAN_TICKS) / 100
+}
+/// True while `cpu` is in its idle loop, or in an interrupt it took there.
 pub fn cpu_idle(cpu: usize) -> bool {
     cpu < MAX_CPUS && IDLE_SINCE[cpu].load(Ordering::Relaxed) != 0
 }
@@ -7273,6 +7281,13 @@ fn watchdog_scan(me: usize) {
         } else {
             let age = WD_AGE[me][j].load(Ordering::Relaxed).wrapping_add(1);
             WD_AGE[me][j].store(age, Ordering::Relaxed);
+        }
+        if me == 0 {
+            let irqs = irqctx::irq_count(j);
+            let kicked = WD_AGE[0][j].load(Ordering::Relaxed) > WD_STALL_SCANS;
+            let same = irqs == WD_IRQ_SEEN[j].load(Ordering::Relaxed);
+            WD_IRQ_SEEN[j].store(irqs, Ordering::Relaxed);
+            WD_IRQ_AGE[j].store(if same && kicked { WD_IRQ_AGE[j].load(Ordering::Relaxed).saturating_add(1) } else { 0 }, Ordering::Relaxed);
         }
     }
     // Pass 2: report. Only the lowest-numbered CPU that saw everything below

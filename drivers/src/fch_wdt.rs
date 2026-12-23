@@ -12,8 +12,8 @@
 //! and is inert on anything else: QEMU and Intel boards print one line.
 //! Fed from `sched::set_hw_watchdog_hook` (every 0.5 s on cpu0, IRQ context),
 //! the same place the Pi 5 PM watchdog is fed. Another CPU that is busy and
-//! took no timer tick for 45 s stops the feeding, as on the Pi (an idle CPU is
-//! left alone: its timer may sleep). A panic stops feeding, and so
+//! took no timer tick for 45 s stops the feeding, as on the Pi (the timer
+//! of an idle CPU may sleep, but it must answer cpu0's kicks). A panic stops feeding, and so
 //! does userspace that opened /dev/watchdog and missed its timeout, or a
 //! shutdown that hangs (`sched::wdtdev::kernel_may_feed`). A restart, power-off,
 //! halt or kexec that gets through stops the timer, as Linux's
@@ -112,7 +112,9 @@ fn feed_hook() {
                          CONFIRMED.load(Ordering::Acquire), sched::monotonic_ns(), HOLD_UNTIL.load(Ordering::Acquire));
     let user_ok = sched::wdtdev::kernel_may_feed();
     // This hook proves that cpu0 takes its ticks; the ages say it for the others.
-    let stuck = wdt::stuck_cpu((1..sched::active_cpu_count()).map(|c| (c, sched::wdog_tick_age_secs(c), sched::cpu_idle(c))), wdt::STUCK_SECS);
+    let stuck = wdt::stuck_cpu((1..sched::active_cpu_count()).map(|c| wdt::Cpu {
+        cpu: c, tick_age: sched::wdog_tick_age_secs(c), idle: sched::cpu_idle(c), irq_age: sched::wdog_irq_age_secs(c),
+    }), wdt::STUCK_SECS);
     if ok && user_ok && stuck.is_none() {
         l::ping(&mut Win(va));
         FED.store(true, Ordering::Relaxed);
