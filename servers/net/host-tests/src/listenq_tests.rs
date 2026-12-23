@@ -203,6 +203,22 @@ fn listen_holds_the_backlog_and_drops_the_rest() {
 }
 
 #[test]
+fn a_connection_goes_back_to_its_place() {
+    let mut s = Srv::new(2);
+    for p in 0..3 { s.ms += 10; assert!(s.connect(2, 4000 + p)); }
+    let order: Vec<u64> = s.l.queue.iter().map(|p| p.since).collect();
+    let first = s.l.queue.remove(0);
+    let (h, seq) = (first.h, s.l.seq);
+    s.maintain(); // room: it listens again
+    put_back(&mut s.l, first).unwrap();
+    assert!(!s.maintain() && s.l.seq == seq, "it was told before");
+    assert_eq!(s.l.queue.iter().map(|p| p.since).collect::<Vec<_>>(), order);
+    assert_eq!(s.count(), (0, 3));
+    assert!(s.set.get::<tcp::Socket>(h).may_send());
+    assert_eq!(s.seg(3, 5000, SYN, 100, 0).len(), 0, "full again");
+}
+
+#[test]
 fn each_connection_is_told_once() {
     let mut s = Srv::new(4);
     for p in 0..3 { assert!(s.connect(2, 4000 + p)); }

@@ -44,6 +44,7 @@
 //!                           carries data both ways: the deadline does not kill a peer that answers its probes
 //!   tcp_keepalive_probes    an idle connection to the DNS server sends >= 3 more packets in 4 s with a 1 s keepalive
 //!                           than without one
+//!   accept_no_descriptor    accept() without a free descriptor is EMFILE and the connection waits for the next one
 //!   tcp_cork                a corked partial segment waits for the uncork, or about 200 ms
 //!   tcp_user_timeout        an idle connection stays, one with a closed window ends with ETIMEDOUT
 //!   so_rcvbuf               doubled and bounded when read back, inherited on accept, bounds what waits unread
@@ -118,6 +119,7 @@ fn main() {
     if want("tcp_nodelay") { tcp::nodelay(); }
     if want("tcp_nodelay_latency") { tcp::nodelay_latency(dns, ifn); }
     if want("tcp_keepalive") { tcp::keepalive(); }
+    if want("accept_no_descriptor") { opts::accept_no_descriptor(); }
     if want("tcp_cork") { opts::cork(); }
     if want("tcp_user_timeout") { opts::user_timeout(); }
     if want("so_rcvbuf") { opts::rcvbuf(); }

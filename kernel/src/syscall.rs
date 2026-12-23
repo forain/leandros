@@ -19256,10 +19256,21 @@ fn sys_accept(sockfd: usize, addr_ptr: usize, addrlen_ptr: usize, flags: usize) 
         &[sockfd as u64, addr_ptr as u64, addrlen_ptr as u64, flags as u64]);
     // A blocking listener waits for a connection (bounded by SO_RCVTIMEO);
     // it used to answer EAGAIN at once, like a non-blocking one.
-    let r = net_block_lazy(pid, sockfd, false, false,
-        || net_reply_val(&net_server::handle(&msg, pid)));
-    if r < 0 { return r; }
-    let r = publish_handle(pid, r as usize, 0);
+    // The descriptor first, as on Linux: without one nothing is taken off the queue. Not kept while the call waits.
+    let r = net_block_lazy(pid, sockfd, false, false, || {
+        let _end = MustFinish::new();
+        // No socket there (any more): EBADF, also with a full table.
+        if net_server::fd_ofd(pid, sockfd).is_none() { return -9; }
+        let fd = vfs::reserve_handle(pid);
+        if fd < 0 { return fd; }
+        let r = net_reply_val(&net_server::handle(&msg, pid));
+        let h = (r >= 0).then_some(r as usize);
+        if !vfs::settle_handle(pid, fd as usize, h) {
+            if let Some(h) = h { close_handle(pid, h, true); }
+            return if r < 0 { r } else { -23 };
+        }
+        if r < 0 { r } else { fd }
+    });
     if r >= 0 { uxtrace("ACC", pid, sockfd, r); }
     r
 }

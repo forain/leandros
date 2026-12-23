@@ -95,6 +95,14 @@ pub(crate) fn victim(half: &[(u128, u64)]) -> Option<usize> {
     (0..half.len()).min_by_key(|&i| (core::cmp::Reverse(count(half[i].0)), half[i].1))
 }
 
+/// A connection taken off the queue goes back to its place by age. Err: no memory.
+pub(crate) fn put_back(l: &mut Listen, p: Pending) -> Result<(), SocketHandle> {
+    if l.queue.try_reserve(1).is_err() { return Err(p.h); }
+    let at = l.queue.iter().position(|q| q.since > p.since).unwrap_or(l.queue.len());
+    l.queue.insert(at, p);
+    Ok(())
+}
+
 /// Bring one listener up to date after a poll (see `listen.rs`). True when its
 /// edge-seq moved, i.e. a queued connection became ready for accept(): the
 /// caller must then wake the listener's pollers. This is the only way the

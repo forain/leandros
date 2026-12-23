@@ -151,3 +151,56 @@ pub fn info() {
         Ok(())
     })());
 }
+
+pub fn accept_no_descriptor() {
+    fn one(l: Sock, connect: impl Fn() -> Result<Sock, String>) -> Result<(), String> {
+        let flags = unsafe { libc::fcntl(l.fd(), libc::F_GETFL) };
+        unsafe { libc::fcntl(l.fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        let c = connect()?;
+        check!(l.poll(libc::POLLIN, 3000).0 == 1, "no connection to accept");
+        let mut held = Vec::new();
+        loop {
+            let d = unsafe { libc::fcntl(l.fd(), libc::F_DUPFD, 0) };
+            if d < 0 { break; }
+            held.push(d);
+        }
+        let got = (0..2).map(|_| l.accept().err().unwrap_or(0)).collect::<Vec<_>>();
+        // Numbers that name nothing are looked at before a free one is wanted.
+        let bad = [-1, 1000, 1 << 16, 1 << 20].map(|n| e(unsafe { libc::accept(n, std::ptr::null_mut(), std::ptr::null_mut()) }));
+        let last = held.pop();
+        if let Some(d) = last { unsafe { libc::close(d) }; }
+        let s = l.accept();
+        for d in held { unsafe { libc::close(d) }; }
+        check!(last.is_some() && got == [libc::EMFILE; 2], "accept with a full table: errors {got:?}, not EMFILE");
+        check!(bad == [libc::EBADF; 4], "accept on numbers that are not open, with a full table: errors {bad:?}, not EBADF");
+        let s = s.map_err(|e| format!("accept with one free: {}", strerror(e)))?;
+        let mut b = [0u8; 2];
+        check!(c.send(b"ok", 0) == 2 && s.read_some(&mut b, 3000) == 2 && &b == b"ok", "the connection carries no data: {}", crate::sys::last());
+        check!(l.accept().err() == Some(libc::EAGAIN), "the connection came twice");
+        Ok(())
+    }
+    fn unix() -> Result<(), String> {
+        let new = || Sock::new(libc::AF_UNIX, libc::SOCK_STREAM, 0).map_err(strerror);
+        let mut a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        a.sun_family = libc::AF_UNIX as _;
+        let name = format!("nettest-emfile-{}", pid());
+        for (d, s) in a.sun_path[1..].iter_mut().zip(name.bytes()) { *d = s as _; }
+        let (p, n) = ((&a as *const libc::sockaddr_un).cast(), (2 + 1 + name.len()) as libc::socklen_t);
+        let l = new()?;
+        check!(unsafe { libc::bind(l.fd(), p, n) } == 0 && l.listen(4) == 0, "AF_UNIX listener: {}", last());
+        one(l, || { let c = new()?; check!(unsafe { libc::connect(c.fd(), p, n) } == 0, "connect: {}", last()); Ok(c) })
+    }
+    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) };
+    let small = libc::rlimit { rlim_cur: lim.rlim_max.min(64), ..lim };
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &small) };
+    let r = listen_on("127.0.0.1").and_then(|l| {
+        let port = l.local_port();
+        one(l, || tcp_connect("127.0.0.1", port, 3000))
+    }).map_err(|e| format!("TCP: {e}")).and_then(|()| unix().map_err(|e| format!("AF_UNIX: {e}")));
+    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
+    verdict("accept_no_descriptor", r);
+}
+
+/// The errno of a call (0: it succeeded).
+fn e(r: libc::c_int) -> i32 { if r < 0 { errno() } else { 0 } }

@@ -293,7 +293,7 @@ pub(crate) fn maintain(s: &mut NetStack, now: u64, keys: &mut sched::WakeKeys) -
 /// The oldest completed connection of listener `lid` on stack `sid`, taken
 /// out of its queue (the caller owns the handle from now on). Takes that
 /// stack's lock.
-pub(crate) fn accept(sid: Sid, lid: u32) -> Option<SocketHandle> {
+pub(crate) fn accept(sid: Sid, lid: u32) -> Option<crate::listenq::Pending> {
     let mut moved = false;
     let r = (|| {
         let mut stack = stack_for(sid);
@@ -302,7 +302,7 @@ pub(crate) fn accept(sid: Sid, lid: u32) -> Option<SocketHandle> {
         let l = listens.iter_mut().find(|l| l.lid == lid)?;
         moved |= maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns(), &mut Srv);
         let i = l.queue.iter().position(|p| ready_state(socket_set.get::<tcp::Socket>(p.h).state()))?;
-        let h = l.queue.remove(i).h;
+        let h = l.queue.remove(i);
         // A slot freed in the queue: re-arm if it was full.
         moved |= maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns(), &mut Srv);
         Some(h)
@@ -312,6 +312,21 @@ pub(crate) fn accept(sid: Sid, lid: u32) -> Option<SocketHandle> {
     // always woken) should a state ever change elsewhere.
     if moved { sched::wake_poll_key(wake_key(lid)); }
     r
+}
+
+/// `p`, that [`accept`] took on stack `sid`, waits again for the next accept, at its old place. Err: the listener is gone or
+/// there is no memory; the connection is the caller's to end.
+pub(crate) fn give_back(sid: Sid, lid: u32, p: crate::listenq::Pending) -> Result<(), SocketHandle> {
+    let mut stack = stack_for(sid);
+    let Some(s) = stack.as_mut() else { return Err(p.h) };
+    let NetStack { socket_set, listens, pinned_dead, .. } = s;
+    let Some(l) = listens.iter_mut().find(|l| l.lid == lid) else { return Err(p.h) };
+    crate::listenq::put_back(l, p)?;
+    maintain_one(socket_set, pinned_dead, l, sched::monotonic_ns(), &mut Srv);
+    drop(stack);
+    // Another acceptor may have found the queue empty meanwhile.
+    sched::wake_poll_key(wake_key(lid));
+    Ok(())
 }
 
 /// Whether a completed connection is waiting on stack `sid`, and the

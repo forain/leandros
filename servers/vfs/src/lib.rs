@@ -3016,6 +3016,25 @@ pub fn install_handle(pid: u32, h: usize, min: usize) -> isize {
     fd as isize
 }
 
+/// Take the lowest free descriptor number of `pid`'s process for a handle that the caller is about to make (Linux
+/// `get_unused_fd_flags`); -EMFILE or -ENOMEM without one. It ends with [`settle_handle`], also when the thread is killed: the
+/// caller holds a `MustFinish` in between.
+pub fn reserve_handle(pid: u32) -> isize {
+    let mut tbls = TblSlot::new();
+    let tbl = match get_or_create(sched::tgid_of(pid), &mut tbls) { Some(t) => t, None => return -23 };
+    let fd = match tbl.alloc_fd_from(0) { Some(f) => f, None => return tbl.no_fd as isize };
+    tbl.fds.reserve(fd);
+    fd as isize
+}
+
+/// End a [`reserve_handle`]: `fd` names handle `h` now, or is free again. False: there is no table, the caller still owns `h`.
+pub fn settle_handle(pid: u32, fd: usize, h: Option<usize>) -> bool {
+    let mut tbls = TblSlot::new();
+    let Some(tbl) = get_or_create(sched::tgid_of(pid), &mut tbls) else { return false };
+    match h { Some(h) => tbl.fds.fill(fd, handle_entry(h)), None => tbl.fds.unreserve(fd) }
+    true
+}
+
 /// Make descriptor `fd` name handle `h` (dup2/dup3 of a socket or an epoll fd
 /// onto `fd`). Whatever `fd` named at that moment is closed, as dup2 does.
 /// Returns `fd`, -EBADF when `fd` is at or past the limit, -EBUSY when

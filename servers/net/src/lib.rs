@@ -5981,14 +5981,15 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
             let picked = if shard::any_built() {
                 let mut c: alloc::vec::Vec<(u64, Sid)> = order.filter_map(|sid| listen::oldest_ready(sid, lid).map(|t| (t, sid))).collect();
                 c.sort_by_key(|&(t, _)| t);
-                c.into_iter().find_map(|(_, sid)| listen::accept(sid, lid).map(|h| (sid, h)))
+                c.into_iter().find_map(|(_, sid)| listen::accept(sid, lid).map(|p| (sid, p)))
             } else {
-                order.filter_map(|sid| listen::accept(sid, lid).map(|h| (sid, h))).next()
+                order.filter_map(|sid| listen::accept(sid, lid).map(|p| (sid, p))).next()
             };
-            let Some((from, established)) = picked
+            let Some((from, pending)) = picked
             else {
                 return err_reply(-11); // EAGAIN: no completed handshake yet
             };
+            let established = pending.h;
             // Undo the take-over when the connection cannot be installed.
             let drop_conn = |sid: Sid, h: SocketHandle| {
                 let mut stack = stack_for(sid);
@@ -6015,7 +6016,12 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                 };
                 let new_slot = match tbl.alloc() {
                     Ok(sn) => sn,
-                    Err(e) => { drop(tbls); drop_conn(from, established); return err_reply(e); }
+                    // No room for a socket: the connection waits for the next accept.
+                    Err(e) => {
+                        drop(tbls);
+                        if let Err(h) = listen::give_back(from, lid, pending) { drop_conn(from, h); }
+                        return err_reply(e);
+                    }
                 };
                 // Linux sk_clone: the child lives in the listener's netns.
                 let lns = tbl.socks[slot].ns.clone();
