@@ -846,6 +846,8 @@ struct Ucred { pid: u32, uid: u32, gid: u32 }
 impl Ucred {
     /// Nobody: what a socket without a peer reports (Linux: pid 0, ids -1).
     const NONE: Self = Self { pid: 0, uid: u32::MAX, gid: u32::MAX };
+    /// Who sent data for which neither side asked for credentials: pid 0 and the overflow ids.
+    const NOBODY: Self = Self { pid: 0, uid: 65534, gid: 65534 };
 }
 
 /// The process behind a socket end, as it was at socketpair(), connect() or
@@ -5862,6 +5864,8 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
                 }
             };
             if r != 0 { free_bound_idx(idx); undo_node(); return err_reply(r); }
+            // After the state: a setsockopt meanwhile saw the socket either unbound (read here) or bound (set there).
+            if bind_ty == SOCK_DGRAM as u8 && sock_opts(me.ofd).passcred { unixdg::set_passcred(sock_id, true); }
             ok_reply()
         }
     }
@@ -9829,6 +9833,10 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             SockState::UnixPendingAccept { conn_idx, .. } => Some((conn_idx, true)),
             _ => None,
         };
+        // Asked again after the option is set: see the end of bind.
+        if e.sock_type & 0xf == SOCK_DGRAM as u8 {
+            if let Some(SockState::UnixListening { bound_idx }) = sock_entry(pid, fd).map(|e| e.state) { unixdg::set_passcred(unixdg::sid_of(bound_idx), v != 0); }
+        }
         if let Some((ci, ia)) = end {
             let mut c = UNIX_CONNS.lock();
             if ci < c.len() && c[ci].in_use { if ia { c[ci].pc_a = v != 0; } else { c[ci].pc_b = v != 0; } }
@@ -10721,7 +10729,7 @@ fn tcp_info(e: &SockEntry) -> [u8; TCP_INFO_LEN] {
 fn rcv_cred(pid: u32, fd: usize, c: Option<Ucred>) -> Option<Ucred> {
     let e = sock_entry(pid, fd)?;
     if !sock_opts(e.ofd).passcred { return None; }
-    Some(c.unwrap_or(Ucred { pid: 0, uid: 65534, gid: 65534 }))
+    Some(c.unwrap_or(Ucred::NOBODY))
 }
 
 /// SO_PEERPIDFD: a new close-on-exec pidfd of the process that SO_PEERCRED
