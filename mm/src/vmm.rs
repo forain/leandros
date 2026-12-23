@@ -2926,11 +2926,11 @@ impl AddressSpace {
         let pt = self.page_table_root;
         // Where the next GiB with tables after the first one begins: absent ones cost nothing.
         let next = unsafe { crate::paging::count_user_page_tables(pt, at, 1) }.1.min(end);
-        let mut tables: Vec<usize> = Vec::new();
+        let mut tables = crate::paging::TableList::default();
         unsafe { crate::paging::prune_user_page_tables(pt, at, next, &mut tables); }
         if !tables.is_empty() {
             let t = tlb_flush_range_start(pt, at, (next - at) / PAGE_SIZE);
-            free_after_flush(Deferred { owner: pt, tickets: alloc::vec![t], frames: Vec::new(), blocks: Vec::new(), dev: Vec::new(), tables });
+            free_after_flush(Deferred { tables, ..Deferred::new(pt, t) });
         }
         next
     }
