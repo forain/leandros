@@ -354,3 +354,11 @@ The loan code is behind the `tcp-loan` cargo feature (off by default, not enable
 ## SocketSet::try_reserve_slot (fallible growth)
 
 `SocketSet::try_reserve_slot(&mut self) -> bool` (`src/iface/socket_set.rs`, `alloc` feature) makes room for one more socket without aborting when memory is short: it reserves the `added` list and every per-kind list, and the owned socket vector when no slot is free. A true answer means the next `add` cannot allocate; false means no memory (a borrowed slice that is full also answers false). The daemon calls it before building and adding a socket and answers ENOMEM on false; `add` itself still grows infallibly and is only called after a successful reservation.
+
+## icmp::Socket: queued messages are checked (2026-12-23)
+
+- `dispatch` opens a queued message with `new_checked` and drops one that is
+  shorter than its header, as `raw::Socket` does.
+- `endpoint()` returns what the socket is bound to; the net server writes a
+  ping socket's identifier into its requests.
+- Tests: `socket/icmp.rs`, `test_queued_messages`.
