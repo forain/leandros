@@ -356,3 +356,48 @@ pub fn bench(p: &str, name: &str, line: &mut String) {
     unsafe { close(fd); close(m); }
     for (w, b) in ["mapfile", "mapfiletouch", "mapmemfd", "mapmemfdtouch", "newpipe"].iter().zip(best) { *line += &format!(" {name}_{w}={b:.1}"); }
 }
+
+/// One thread reads a file into (or writes it from) a shared mapping of a memfd while another takes the mapping away. The
+/// call ends with what it moved or EFAULT, and the file can be used on.
+pub fn buffer_goes(o: &mut Out, dir: &str, wr: bool) {
+    const SIZE: usize = 1 << 20;
+    const N: u64 = 400;
+    let p = format!("{dir}/fpos-a");
+    let fd = opn(&p, O_RDWR | O_CREAT | O_TRUNC);
+    write_all(fd, &vec![b'A'; SIZE]);
+    let (t, at, ret) = (Turn::new(), AtomicU64::new(0), AtomicU64::new(0));
+    let (mut n, mut part, mut odd, mut aim) = (0u64, 0, 0, 0u64);
+    std::thread::scope(|s| {
+        s.spawn(|| t.serve(N, || {
+            let m = at.load(SeqCst) as *mut u8;
+            let r = unsafe { if wr { pwrite(fd, m, SIZE, 0) } else { pread(fd, m, SIZE, 0) } };
+            ret.store(if r < 0 { -(errno() as i64) } else { r as i64 } as u64, SeqCst);
+        }));
+        let since = std::time::Instant::now();
+        for i in 1..=N {
+            if since.elapsed().as_secs() < 4 {
+                let f = memfd(b'A', false);
+                assert!(unsafe { ftruncate(f, SIZE as i64) } == 0, "ftruncate: errno {}", errno());
+                let m = unsafe { mmap(std::ptr::null_mut(), SIZE, R | W, SHARED, f, 0) };
+                assert!(m as isize != -1, "mmap: errno {}", errno());
+                unsafe { m.write_bytes(b'A', SIZE); }
+                at.store(m as u64, SeqCst);
+                let t0 = std::time::Instant::now();
+                t.start(i);
+                if i <= 3 { t.wait(i); aim = t0.elapsed().as_nanos() as u64; } else { dup::spin(aim * (i % 20) / 20); }
+                // Nothing else may get the address while the call still uses it.
+                assert!(unsafe { mmap(m, SIZE, 0, PRIVATE | 0x20 | 0x10, -1, 0) } == m, "mmap: errno {}", errno());
+                t.wait(i);
+                let r = ret.load(SeqCst) as i64;
+                if r != SIZE as i64 { part += 1; if r != -(EFAULT as i64) && !(0..SIZE as i64).contains(&r) { odd += 1; } }
+                unsafe { munmap(m, SIZE); close(f); }
+                n = i;
+            } else { at.store(0, SeqCst); t.start(i); t.wait(i); } // too slow: the remaining calls fail at once
+        }
+    });
+    let whole = slurp(&p) == vec![b'A'; SIZE];
+    unsafe { close(fd); }
+    let _ = std::fs::remove_file(&p);
+    o.say(odd == 0 && whole && part > 0, &format!("{dir} bufgone {}", if wr { "write" } else { "read" }), "threads",
+          format!("{n} calls, {part} ended early, {odd} with an odd result, the file is {}", if whole { "right" } else { "WRONG" }));
+}

@@ -974,7 +974,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 30] = ["punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 31] = ["bufgone", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1031,6 +1031,7 @@ fn main() {
                                 for listening in [false, true] { dup::sock_race(&mut o, listening); }
                             },
                             "closechange" => if !procs { for w in ["ftruncate", "fallocate", "fchmod", "fchown", "futimens", "fsetxattr", "fremovexattr"] { dup::change_race(&mut o, d, w); } },
+                            "bufgone" => if !procs { for wr in [false, true] { map::buffer_goes(&mut o, d, wr); } },
                             "mapswap" => if !procs { map::swaps(&mut o, d); },
                             "mapaccess" => if !procs { map::access(&mut o, d); },
                             "punchmap" => if !procs { map::punch(&mut o, d); map::punch_kill(&mut o, d); },
