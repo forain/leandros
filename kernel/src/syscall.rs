@@ -3512,6 +3512,15 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         // This is a device mapping — map the physical address directly.
         if eager_too_big { return -22; }
         //
+        // Offset 0 of a DRM node is the firmware framebuffer: no page past its end.
+        if off == 0 {
+            if let Some(vfs::VnodeKind::DynamicDevice { port, dev_id, .. }) = kind {
+                if vfs::dynamic_device_major(port, dev_id) == Some(226) {
+                    let size = drivers::framebuffer::get_hardware_fb_info().map_or(0, |(_, _, h, p)| p as usize * h as usize);
+                    if len > (size + 4095) & !4095 { return -22; }
+                }
+            }
+        }
         // WRITECOMBINE rather than NOCACHE: on AArch64 NOCACHE means Device
         // memory (MAIR index 3), which forbids unaligned access and is wrong for
         // a buffer userspace memcpys through. WRITECOMBINE is Normal
@@ -8118,27 +8127,24 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // private copy (they keep the original); a task on someone else's table
     // (or a private one shared with other processes) leaves it with a copy.
     let exec_tgid = sched::current_tgid();
-    let mut exec_copied = false;
-    let mut exec_src = exec_tgid;
     if sched::fdkey::any() {
         match sched::fdkey::override_of(pre_tid) {
             None => {
                 if let Some(n) = fd_detach_sharers(exec_tgid) {
-                    exec_copied = vfs::copy_fd_table(n, exec_tgid, exec_tgid);
-                    if exec_copied { exec_src = n; }
+                    if vfs::copy_fd_table(n, exec_tgid, exec_tgid) { fd_redup_handles(exec_tgid, n, exec_tgid); }
                 }
             }
             Some(k) => {
+                let _g = FD_RENAME.lock();
+                let k = sched::fdkey::override_of(pre_tid).unwrap_or(k); // its owner may have left it meanwhile
                 let shared = if k & sched::fdkey::FD_KEY_PRIVATE != 0 { sched::fdkey::users(k, exec_tgid) > 1 }
                              else { k != exec_tgid };
                 if shared && vfs::copy_fd_table(k, exec_tgid, exec_tgid) {
-                    exec_src = k;
                     let _ = sched::fdkey::drop(pre_tid);
-                    exec_copied = true;
+                    fd_redup_handles(exec_tgid, k, exec_tgid);
                 }
             }
         }
-        if exec_copied { fd_redup_handles(exec_tgid, exec_src, exec_tgid); }
     }
     if let Some((key, tgid, _)) = sched::fdkey::drop(pre_tid) {
         let nm = make_vfs_msg(net_server::NET_CLOSE_ALL, &[tgid as u64]);
@@ -10036,11 +10042,16 @@ fn fd_redup_handles(tid: u32, src: u32, dst: u32) {
     }
 }
 
+/// Held while a table that others name changes its key, and while a sharer copies the table to leave it: the key read for
+/// the copy stays that table's until the end of it.
+static FD_RENAME: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
 /// The owner of the plain process table `tgid` stops owning it while CLONE_FILES
 /// children still share it: the table moves to a private key those children
 /// now name (and the last of them frees). Returns that key.
 fn fd_detach_sharers(tgid: u32) -> Option<u32> {
     if !sched::fdkey::any() || !sched::fdkey::has_sharers(tgid) { return None; }
+    let _g = FD_RENAME.lock();
     let n = sched::fdkey::alloc_key();
     vfs::rekey_table(tgid, n);
     net_server::rekey_table(tgid, n);
@@ -10051,8 +10062,7 @@ fn fd_detach_sharers(tgid: u32) -> Option<u32> {
 
 /// CLONE_FILES for a non-thread child: it names the creator's fd table.
 fn fd_share_with(parent_pid: u32, child_pid: u32) -> bool {
-    let key = vfs::tbl_key(parent_pid);
-    sched::fdkey::share(child_pid, key)
+    sched::fdkey::share_from(current_pid(), parent_pid, child_pid)
 }
 
 fn fd_unshare_current() -> isize {
@@ -10067,6 +10077,8 @@ fn fd_unshare_current() -> isize {
             return 0;
         }
     }
+    let _g = FD_RENAME.lock();
+    let old = vfs::tbl_key(tgid); // the owner may have left the table meanwhile
     let owner = if old & sched::fdkey::FD_KEY_PRIVATE != 0 { tgid } else { old };
     if sched::fdkey::users(old, owner) <= 1 { return 0; }
     let new = sched::fdkey::alloc_key();
@@ -15972,6 +15984,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // `prime_export_acquire` and `install_dmabuf_vmo`).
     // struct drm_prime_handle { u32 handle@0; u32 flags@4; s32 fd@8; } = 12 bytes.
     const DRM_IOCTL_PRIME_HANDLE_TO_FD: usize = 0xC00C642D;
+    use syncfile_ioctl::DRM_MAJOR;
     const DRM_IOCTL_PRIME_FD_TO_HANDLE: usize = 0xC00C642E;
     if cmd == DRM_IOCTL_PRIME_HANDLE_TO_FD {
         if arg == 0 || !validate_user_buf(arg, 12) { return -14; } // EFAULT
@@ -15984,16 +15997,9 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         const DRM_CLOEXEC: u32 = 0x2;
         let prime_flags = match sched::uaccess::read_user::<u32>(arg + 4) { Some(v) => v, None => return -14 };
         let open_cloexec: u64 = if prime_flags & DRM_CLOEXEC != 0 { 0x8_0000 } else { 0 };
-        // Scope the lookup to the calling open, exactly as every other
-        // handle-consuming virtgpu ioctl does (b80ab5a). A card/render fd
-        // carries a per-open identity; anything else resolves to 0, which
-        // `blob_lookup` treats as "no identity to check in either direction" —
-        // the same rule the legacy Driver::handle path already relies on. Dumb
-        // buffers are unscoped either way, by the note on `open_may_reach`.
-        let open_id = match vfs::vfs_get_node_kind(pid, fd) {
-            Some(vfs::VnodeKind::DynamicDevice { open_id, .. }) => open_id,
-            _ => 0,
-        };
+        // The handle is one of the open behind `fd`, which must be a DRM node.
+        let drm = match vfs::device_ref(pid, fd, DRM_MAJOR) { Ok(d) => d, Err(e) => return e };
+        let open_id = drm.open_id();
         // Takes ONE reference on the BO object, which this syscall now owns and
         // must dispose of on every path: `install_dmabuf_vmo` accepts it on
         // success, `bo_release_exported` takes it back on failure. That
@@ -16042,7 +16048,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         }
         // The tmpfs fd table is keyed by TGID: vfs::handle canonicalises caller_pid
         // via sched::tgid_of, so the fd just opened lives in the *process* table,
-        // not this thread's. install_dmabuf_vmo/dmabuf_handle_of index the table
+        // not this thread's. install_dmabuf_vmo/dmabuf_obj_of index the table
         // directly (find_tbl, no remap), so they MUST be handed the same TGID — a
         // compositor issues PRIME from a render thread whose TID != TGID (this is
         // exactly why cosmic-comp's first few exports, on the main thread, worked
@@ -16056,9 +16062,9 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         } else { None };
         let installed = match sg_pages {
             Some(pages) => vfs::install_dmabuf_vmo_pages(vpid, newfd as usize, pages,
-                                                          backing.len, backing.obj, handle),
+                                                          backing.len, backing.obj),
             None => vfs::install_dmabuf_vmo(vpid, newfd as usize, backing.phys, n_pages,
-                                            backing.len, backing.obj, handle),
+                                            backing.len, backing.obj),
         };
         if !installed {
             // Never leak the ephemeral node/fd on the failure path: close the fd
@@ -16094,31 +16100,17 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
         if arg == 0 || !validate_user_buf(arg, 12) { return -14; } // EFAULT
         let dfd = match sched::uaccess::read_user::<i32>(arg + 8) { Some(v) => v, None => return -14 };
         // Same TGID canonicalisation as HANDLE_TO_FD: the dmabuf fd lives in the
-        // process (TGID) table, but dmabuf_handle_of indexes it directly.
+        // process (TGID) table, but dmabuf_obj_of indexes it directly.
         let tgid = sched::tgid_of(pid);
-        let exporter_handle = match vfs::dmabuf_handle_of(tgid, dfd as usize) {
-            Some(h) => h,
-            None => return -22, // EINVAL
-        };
-        // A blob is reachable only by the open that owns a handle on it, so the
-        // importer needs a handle of its own (`prime_import_blob`); echoing the
-        // exporter's handle is right only for a dumb buffer, whose handles are
-        // global. The import is scoped to the calling open exactly as the
-        // export above is.
-        let open_id = match vfs::vfs_get_node_kind(pid, fd) {
-            Some(vfs::VnodeKind::DynamicDevice { open_id, .. }) => open_id,
-            _ => 0,
-        };
-        // A dumb / virgl 3D object gets a per-open alias the same way
-        // (`prime_import_dumb`): echoing the exporter's number let the
-        // importer's GEM_CLOSE retire the exporter's handle.
-        let obj = vfs::dmabuf_obj_of(tgid, dfd as usize);
-        let handle = obj
-            .and_then(|obj| drivers::drm_device_interface::prime_import_blob(obj, open_id))
-            .or_else(|| obj.and_then(|obj| drivers::drm_device_interface::prime_import_dumb(obj, open_id)))
-            .unwrap_or(exporter_handle);
+        let drm = match vfs::device_ref(pid, fd, DRM_MAJOR) { Ok(d) => d, Err(e) => return e };
+        let open_id = drm.open_id();
+        let Some(obj) = vfs::dmabuf_obj_of(tgid, dfd as usize) else { return -22 }; // EINVAL
+        // Handles belong to one open: the importer gets its own on the object,
+        // or the one it already has (`prime_import_blob`, `prime_import_dumb`).
+        let Some(handle) = drivers::drm_device_interface::prime_import_blob(obj, open_id)
+            .or_else(|| drivers::drm_device_interface::prime_import_dumb(obj, open_id)) else { return -22 };
         if FD_PROVENANCE_BT { prime_import_note(open_id, handle, user_backtrace(frame_ptr)); }
-        drivers::i915::ptecheck_fd_to_handle(dfd, open_id, obj, handle);
+        drivers::i915::ptecheck_fd_to_handle(dfd, open_id, Some(obj), handle);
         return if sched::uaccess::write_user(arg, handle) { 0 } else { -14 };
     }
 
@@ -16770,12 +16762,13 @@ fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Resul
     // domain (netlink, inet), and only an AF_UNIX name is ours to resolve. An
     // unreadable address is left for the net server to report as EFAULT.
     let mut fam = [0u8; 2];
-    let fam_ok = with_current_address_space(|as_| as_.read_user_buf(addr_ptr, &mut fam)).unwrap_or(false);
-    if !fam_ok || u16::from_ne_bytes(fam) != AF_UNIX { return Ok(None); }
+    // Fault-tolerant copies: an address in a page not touched yet is as good
+    // as any other, and the net server would read it.
+    let read = |d: &mut [u8]| unsafe { sched::uaccess::copy_from_user(d.as_mut_ptr(), addr_ptr, d.len()) } == 0;
+    if !read(&mut fam) || u16::from_ne_bytes(fam) != AF_UNIX { return Ok(None); }
     let mut raw = [0u8; 2 + SUN_PATH_MAX];
     let n = addrlen.min(raw.len());
-    let ok = with_current_address_space(|as_| as_.read_user_buf(addr_ptr, &mut raw[..n])).unwrap_or(false);
-    if !ok { return Err(-14); }
+    if !read(&mut raw[..n]) { return Err(-14); }
     if u16::from_ne_bytes([raw[0], raw[1]]) != AF_UNIX || raw[2] == 0 { return Ok(None); }
     let name = &raw[2..n];
     let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
@@ -17132,7 +17125,7 @@ fn sys_sendmsg(sockfd: usize, msghdr_ptr: usize, flags: usize) -> isize {
     // msg_name of a pathname AF_UNIX destination, as its resolved host path.
     let host = {
         let mut h = [0u8; 12];
-        let ok = with_current_address_space(|as_| as_.read_user_buf(msghdr_ptr, &mut h)).unwrap_or(false);
+        let ok = unsafe { sched::uaccess::copy_from_user(h.as_mut_ptr(), msghdr_ptr, h.len()) } == 0;
         let np = usize::from_ne_bytes(h[0..8].try_into().unwrap_or([0; 8]));
         let nl = u32::from_ne_bytes(h[8..12].try_into().unwrap_or([0; 4])) as usize;
         if ok && np != 0 && nl >= 3 && nl <= 128 {

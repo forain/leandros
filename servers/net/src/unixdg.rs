@@ -241,7 +241,10 @@ pub(super) fn resolve(pid: u32, slot: usize, pbytes: &[u8; PATH_MAX], path_len: 
     let name_end = pbytes[..path_len].iter().position(|&b| b == 0).unwrap_or(path_len);
     let name = &pbytes[..name_end];
     if name.is_empty() { return Err(-22); }
-    let r = vfs::unix_resolve_node(pid, host.unwrap_or(name)); // sock_id (>=0) or -errno
+    // The system call resolves every pathname in the caller's root and mount
+    // namespace; one without that is not looked up.
+    let Some(host) = host else { return Err(-14) };
+    let r = vfs::unix_resolve_node(pid, host); // sock_id (>=0) or -errno
     if r < 0 { return Err(r as i32); }
     let sock_id = r as u64;
     // The node resolved, but its socket may have since closed (Linux leaves
@@ -426,7 +429,7 @@ pub(super) fn send_k(pid: u32, fd: usize, e: SockEntry, buf_ptr: usize, len: usi
             let mut d: Vec<u8> = Vec::new();
             if d.try_reserve_exact(len).is_err() { return err_reply(-105); }
             d.resize(len, 0);
-            if len > 0 && !ucopy_in(&mut d, buf_ptr) { return err_reply(-14); }
+            if len > 0 && !dcopy_in(&mut d, buf_ptr) { return err_reply(-14); }
             d
         }
     };
@@ -437,43 +440,24 @@ pub(super) fn send_k(pid: u32, fd: usize, e: SockEntry, buf_ptr: usize, len: usi
 /// explicit SCM_CREDENTIALS.
 pub(super) fn sendmsg(pid: u32, fd: usize, e: SockEntry, msghdr_ptr: usize, syn: bool,
                       one: Option<(usize, usize)>, iov_ptr: usize, iovcnt: usize,
-                      ctrl_ptr: usize, ctrl_len: usize, host: Option<&[u8]>) -> Message {
+                      ctrl: &[u8], host: Option<&[u8]>) -> Message {
     let (name_ptr, name_len) = if syn { (0, 0) } else {
         let Some(p) = sched::uaccess::read_user::<usize>(msghdr_ptr) else { return err_reply(-14) };
         let Some(l) = sched::uaccess::read_user::<u32>(msghdr_ptr + 8) else { return err_reply(-14) };
         (p, l as usize)
     };
     let mut fd_nums = [0i32; SCM_MAX_FD];
-    let mut nfd = 0usize;
-    let mut explicit = None;
-    if ctrl_ptr != 0 && ctrl_len >= CMSG_HDR_LEN {
-        match unsafe { parse_scm_rights(ctrl_ptr, ctrl_len.min(MAX_CONTROL), &mut fd_nums) } {
-            Ok(n) => nfd = n,
-            Err(er) => return err_reply(er),
-        }
-        match parse_scm_creds(pid, ctrl_ptr, ctrl_len.min(MAX_CONTROL)) {
-            Ok(c) => explicit = c,
-            Err(er) => return err_reply(er),
-        }
+    let nfd;
+    let explicit;
+    match parse_scm_rights(ctrl, &mut fd_nums) {
+        Ok(n) => nfd = n,
+        Err(er) => return err_reply(er),
     }
-    let mut data: Vec<u8> = Vec::new();
-    for i in 0..iovcnt.min(UIO_MAXIOV) {
-        let iov = iov_ptr + i * 16;
-        let (base, len) = match one {
-            Some(o) => o,
-            None => {
-                let (Some(b), Some(l)) = (sched::uaccess::read_user::<usize>(iov),
-                                          sched::uaccess::read_user::<usize>(iov + 8)) else { return err_reply(-14) };
-                (b, l)
-            }
-        };
-        if len > 0 && !sched::uaccess::user_range_ok(base, len) { return err_reply(-14); }
-        if data.len() + len > UNIX_DGRAM_MAX { return err_reply(-90); }
-        let at = data.len();
-        if data.try_reserve(len).is_err() { return err_reply(-105); }
-        data.resize(at + len, 0);
-        if len > 0 && !ucopy_in(&mut data[at..], base) { return err_reply(-14); }
+    match parse_scm_creds(pid, ctrl) {
+        Ok(c) => explicit = c,
+        Err(er) => return err_reply(er),
     }
+    let data = match gather_iovs(iov_ptr, iovcnt, one, |t| t <= UNIX_DGRAM_MAX) { Ok(d) => d, Err(er) => return err_reply(er) };
     let mut batch: Vec<XferFd> = Vec::new();
     for i in 0..nfd {
         match xfer_export(pid, fd_nums[i] as usize) {
@@ -491,7 +475,7 @@ pub(super) fn recv(sid: u64, buf_ptr: usize, len: usize, addr_ptr: usize, addrle
     match pop(sid, peek) {
         Pop::Msg(m) => {
             let n = m.data.len().min(len);
-            if n > 0 && !ucopy_out(buf_ptr, &m.data[..n]) { drop_fds(m.fds); return err_reply(-14); }
+            if n > 0 && !dcopy_out(buf_ptr, &m.data[..n]) { drop_fds(m.fds); return err_reply(-14); }
             if addr_ptr != 0 && addrlen_ptr != 0 {
                 if m.from.is_empty() { wr_user(addrlen_ptr, 0u32); }
                 else { put_sockaddr_un(addr_ptr, addrlen_ptr, &m.from); }
@@ -512,14 +496,7 @@ pub(super) fn recvmsg(pid: u32, e: &SockEntry, sid: u64, msghdr_ptr: usize, syn:
                       iov_ptr: usize, iovcnt: usize, ctrl_ptr: usize, ctrl_cap: usize,
                       flags: usize) -> Message {
     let peek = flags & MSG_PEEK != 0;
-    let mut iovs: Vec<(usize, usize)> = Vec::new();
-    for i in 0..iovcnt.min(UIO_MAXIOV) {
-        let iov = iov_ptr + i * 16;
-        let (Some(b), Some(l)) = (sched::uaccess::read_user::<usize>(iov),
-                                  sched::uaccess::read_user::<usize>(iov + 8)) else { return err_reply(-14) };
-        if l > 0 && !sched::uaccess::user_range_ok(b, l) { return err_reply(-14); }
-        iovs.push((b, l));
-    }
+    let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(er) => return err_reply(er) };
     let m = match pop(sid, peek) {
         Pop::Msg(m) => m,
         Pop::Empty { shut: true } => {
@@ -580,7 +557,8 @@ pub(super) fn handle_sendmsg(pid: u32, msg: &Message) -> Option<Message> {
         return Some(err_reply(-14));
     };
     if cp != 0 && cl > 0 && !sched::uaccess::user_range_ok(cp, cl) { return Some(err_reply(-14)); }
-    Some(sendmsg(pid, fd, e, mh, false, None, iov, cnt, cp, cl, host_arg(msg)))
+    let ctrl = match read_control(cp, cl) { Ok(c) => c, Err(er) => return Some(err_reply(er)) };
+    Some(sendmsg(pid, fd, e, mh, false, None, iov, cnt, &ctrl, host_arg(msg)))
 }
 
 /// GC view of the inboxes: for each bound datagram socket (by `BoundPath`
