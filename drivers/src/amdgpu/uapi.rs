@@ -16,7 +16,8 @@
 //!   (`softcp.rs`) walks IBs through it.
 //! * CS validates its chunks like Linux, checks every IB lies in a mapping, bumps the per
 //!   (ctx, ip, ring) sequence number, then runs each IB on the soft CP (PM4 for GFX/compute,
-//!   SDMA 5.2 for DMA; VCN/JPEG complete without effect) before it returns, so the fence is
+//!   SDMA 5.2 for DMA; a VCN decode has its buffers checked but writes no picture; VCN encode and JPEG
+//!   complete without effect) before it returns, so the fence is
 //!   signalled when it exists: syncobj outputs are installed after the walk. A walk that faults,
 //!   hangs or hits an unsizable packet leaves an errno on the fence that WAIT_CS/WAIT_FENCES
 //!   return. FENCE_TO_HANDLE mints a signalled syncobj.
@@ -649,6 +650,7 @@ impl softcp::GpuMem for VmMem {
         let src = data.as_ptr();
         self.walk(va, data.len(), AMDGPU_VM_PAGE_WRITEABLE, |p, at, n| unsafe { core::ptr::copy_nonoverlapping(src.add(at), p, n) })
     }
+    fn writable(&self, va: u64, len: usize) -> bool { self.walk(va, len, AMDGPU_VM_PAGE_WRITEABLE, |_, _, _| {}) }
     fn timestamp(&self) -> u64 {
         (crate::kenv::now_ns() as u128 * table::DEV_INFO.gpu_counter_freq as u128 / 1_000_000) as u64
     }
@@ -770,7 +772,8 @@ fn cs(a: u64, open_id: u32) -> Result<usize, i32> {
             let r = match ib.ip {
                 AMDGPU_HW_IP_GFX | AMDGPU_HW_IP_COMPUTE => softcp::run_pm4(&mut mem, ib.va, ib.bytes, limit),
                 AMDGPU_HW_IP_DMA => softcp::run_sdma(&mut mem, ib.va, ib.bytes, limit),
-                _ => softcp::Outcome::Done(softcp::Stats::default()), // VCN/JPEG: complete, no pixels
+                AMDGPU_HW_IP_VCN_DEC => softcp::run_vcn_dec(&mut mem, ib.va, ib.bytes, limit), // buffers checked, no picture
+                _ => softcp::Outcome::Done(softcp::Stats::default()), // VCN encode, JPEG: complete, no pixels
             };
             // The sequence number appears with the end of the job: whoever finds it waits for a finished one.
             let key = (c.ctx_id, ib.ip, ib.inst, ib.ring);
