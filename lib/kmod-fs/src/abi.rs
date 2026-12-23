@@ -553,7 +553,7 @@ pub mod sys_fsk {
         pub fn kapi_poll_prepare_until(deadline_ns: u64);
         pub fn kapi_poll_commit();
         pub fn kapi_poll_cancel();
-        /// 1 when the current task has a deliverable signal.
+        /// Bit 0: the current task has a deliverable signal; bit 1: one that ends its process.
         pub fn kapi_has_signal() -> u32;
         /// Credentials of `pid` (`vfs_server::cred_of`). `size` = `size_of::<xattr::Cred>()` of the
         /// caller's build; -22 on a mismatch.

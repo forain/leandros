@@ -159,8 +159,8 @@ impl FuseFs {
         let a = match self.pin(nodeid) { Ok(p) => Some(p), Err(_) if matches!(op, FLUSH | RELEASE | RELEASEDIR | WRITE) => None, Err(e) => return Err(e) };
         let b = match other { Some(o) => Some(self.pin(o)?), None => None };
         let id = |p: &Option<Pin<'_>>| p.as_ref().map_or(0, |p| p.id);
-        let u = self.tr.push(op, nodeid, cr, parts, [id(&a), id(&b)], how).map_err(eno)?;
-        self.tr.wait(u, cr, how).map_err(|f| {
+        let u = crate::message(op, nodeid, cr, parts).and_then(|m| self.tr.push(m, [id(&a), id(&b)], how)).map_err(eno)?;
+        self.tr.wait(u, how).map_err(|f| {
             // The transport has them now.
             if f.left { core::mem::forget((a, b)); }
             eno(f.err)
@@ -194,7 +194,8 @@ impl FuseFs {
     /// [`call`](Self::call) that nobody waits for.
     pub(super) fn send(&self, op: u32, nodeid: u64, cr: &Cr, parts: &[&[u8]]) -> R<()> {
         let p = self.pin(nodeid).ok();
-        self.tr.push(op, nodeid, cr, parts, [p.as_ref().map_or(0, |p| p.id), 0], &Wait { nowait: true, ..Wait::default() }).map_err(eno)?;
+        let m = crate::message(op, nodeid, cr, parts).map_err(eno)?;
+        self.tr.push(m, [p.as_ref().map_or(0, |p| p.id), 0], &Wait { nowait: true, ..Wait::default() }).map_err(eno)?;
         core::mem::forget(p); // until `answered`
         Ok(())
     }
@@ -784,7 +785,7 @@ impl FileOps for FuseFs {
         let mut b = [0u8; 24];
         p64(&mut b, 0, fh.0);
         // Nobody reads the result of a close at the end of a process, and the daemon may be that process.
-        if kenv::store().fatal() { return self.send(FLUSH, ino.0, &cr, &[&b]); }
+        if kenv::fatal() { return self.send(FLUSH, ino.0, &cr, &[&b]); }
         match self.call(FLUSH, ino.0, &cr, &[&b]) {
             Err(e) if e == ENOSYS => { self.no_flush.store(true, Relaxed); Ok(()) }
             r => r.map(|_| ()),

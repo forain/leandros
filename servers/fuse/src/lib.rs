@@ -177,6 +177,9 @@ impl fscore::fast::FastFs for FuseFast {
             _ => -9,
         }
     }
+    // A store through a mapping waits like a write(2) while the mount has its share of dirty pages.
+    fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool { fscore::kstore::remote_store_waits(port) }
+    fn page_mkwrite_sleep(&self, port: u32, _ino: u64, _pgoff: u64) -> isize { fscore::kstore::remote_store_wait(port) }
     /// A fault reads through the open handle the mapping holds (`hold_open`), with the faulting process's credentials.
     fn exec_read(&self, port: u32, file_id: u64, dst: *mut u8, len: usize, pos: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
@@ -220,6 +223,13 @@ fn build(op: u32, unique: u64, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Vec<u8> 
     v
 }
 
+/// A request for `push`, which gives it its id. Made before any lock: it can be 1 MiB. ENOMEM without memory for a big one.
+pub(crate) fn message(op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> Result<Vec<u8>, i32> {
+    let n = IN_HDR + parts.iter().map(|p| p.len()).sum::<usize>();
+    if n > 8192 && Vec::<u8>::new().try_reserve_exact(n).is_err() { return Err(-12); }
+    Ok(build(op, 0, nodeid, c, parts))
+}
+
 /// Queue a request that gets no reply (FORGET).
 #[cfg(feature = "kernel")]
 pub(crate) fn post(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) { post_g(ci, None, op, nodeid, c, parts) }
@@ -247,9 +257,10 @@ pub(crate) fn post_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
 pub const POLL_CLASS: u32 = 31;
 
 #[cfg(feature = "kernel")]
-pub(crate) fn push(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], how: &Wait) -> Result<u64, i32> { push_g(ci, None, op, nodeid, c, parts, [0; 2], how) }
+pub(crate) fn push(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], how: &Wait) -> Result<u64, i32> { push_g(ci, None, message(op, nodeid, c, parts)?, [0; 2], how) }
 
-pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], held: [u64; 2], how: &Wait) -> Result<u64, i32> {
+pub(crate) fn push_g(ci: usize, gen: Option<u32>, mut msg: Vec<u8>, held: [u64; 2], how: &Wait) -> Result<u64, i32> {
+    let (op, user) = (u32_at(&msg, 4), u32_at(&msg, 24));
     // What must reach the daemon never waits here: written pages and the last requests of a handle.
     let must = how.nosig || how.keep || how.nowait;
     let unique = loop {
@@ -257,13 +268,14 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
             let mut g = CONNS.lock();
             let cn = conn_g(&mut g, ci, gen).ok_or(ENOTCONN)?;
             if cn.dead { return Err(ENOTCONN); }
-            if must || cn.left_of(c.uid) < 2 * MAX_LEFT {
+            if must || cn.left_of(user) < MAX_LEFT {
                 let u = cn.next_unique; cn.next_unique += 2;
                 // Written pages may go out for somebody else than the writer.
-                let uid = if how.nosig || how.nowait { None } else { Some(c.uid) };
+                let uid = if how.nosig || how.nowait { None } else { Some(user) };
                 let who = if how.nowait { cn.nleft += 1; Who::Left } else { Who::Caller };
                 cn.inflight.push(Req { unique: u, op, who, held, uid });
-                cn.pending.push_back(build(op, u, nodeid, c, parts));
+                msg[8..16].copy_from_slice(&u.to_le_bytes());
+                cn.pending.push_back(msg);
                 cn.seq += 1;
                 break u;
             }
@@ -278,11 +290,10 @@ pub(crate) fn push_g(ci: usize, gen: Option<u32>, op: u32, nodeid: u64, c: &Cr, 
     Ok(unique)
 }
 
-/// Requests the daemon has taken whose caller went away, for one user of a connection. With this many only SIGKILL
-/// still ends a wait of that user (on Linux nothing at all does once the daemon has the request, so a task never has
-/// more than one). With twice as many their new requests wait, until a signal, for the daemon to answer some: it cannot make
-/// the kernel keep more and more of them, and nobody else notices.
-const MAX_LEFT: usize = 1024;
+/// Requests the daemon has taken whose caller was killed, for one user of a connection. With this many new requests of that
+/// user wait, until a signal, for the daemon to answer some: it cannot make the kernel keep more and more of them, and
+/// nobody else notices.
+const MAX_LEFT: usize = 2048;
 
 impl Conn {
     /// How many requests user `uid` left behind; 0 while all users together are below the limit.
@@ -291,7 +302,7 @@ impl Conn {
         self.inflight.iter().filter(|e| e.who == Who::Left && e.uid == Some(uid)).count()
     }
 
-    /// Tell the daemon that nobody waits for the answer to `unique` any more.
+    /// Tell the daemon that the caller of `unique` got a signal.
     fn interrupt(&mut self, unique: u64) {
         if self.no_interrupt { return; }
         self.pending.push_back(build(INTERRUPT, unique | 1, 0, &Cr { uid: 0, gid: 0, pid: 0 }, &[&unique.to_le_bytes()]));
@@ -302,46 +313,44 @@ impl Conn {
 const EXIT_GRACE_NS: u64 = 1_000_000_000;
 
 /// Wait for the answer to `unique` as `how` says. After a signal a request the daemon has not read yet is
-/// taken back; one it has read stays noted as `Left` until its answer comes.
-pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, c: &Cr, how: &Wait) -> Result<Vec<u8>, Fail> {
-    // Too many were given up already: only SIGKILL counts.
-    let mut full = false;
+/// taken back; for one it has read the daemon gets an INTERRUPT and the wait goes on. Only the end of the process ends that:
+/// the request stays noted as `Left` until its answer comes.
+pub(crate) fn wait_g(ci: usize, gen: Option<u32>, unique: u64, how: &Wait) -> Result<Vec<u8>, Fail> {
+    // The daemon was told about a signal (once is enough).
+    let mut told = false;
     let start = kenv::monotonic_ns();
     loop {
         if let Some(r) = take_reply(ci, gen, unique) { return r.map_err(Fail::from); }
         // Written pages: no signal, only the end of the process, and that after a moment. The answer is awaited by others.
-        let end = if how.nosig {
-            kenv::store().fatal() && {
-                let mut g = CONNS.lock();
-                conn_g(&mut g, ci, gen).map_or(true, |cn| {
-                    if kenv::monotonic_ns() - start >= EXIT_GRACE_NS { cn.stalled = cn.nreplies; }
-                    cn.stalled == cn.nreplies
-                })
-            }
-        } else if full { kenv::store().fatal() } else { kenv::has_signal() };
-        if end {
-            let err = -4;
+        let end = kenv::fatal() && (!how.nosig || {
+            let mut g = CONNS.lock();
+            conn_g(&mut g, ci, gen).map_or(true, |cn| {
+                if kenv::monotonic_ns() - start >= EXIT_GRACE_NS { cn.stalled = cn.nreplies; }
+                cn.stalled == cn.nreplies
+            })
+        });
+        if end || !how.nosig && !told && kenv::has_signal() {
             // The request leaves the queue here and is freed after the lock.
             let mut _unread = None;
-            let (left, read) = {
+            let mut left = false;
+            {
                 let mut g = CONNS.lock();
                 let Some(cn) = conn_g(&mut g, ci, gen) else { return Err(Fail::from(ENOTCONN)) };
                 // Answered, or the connection died, since the look above.
                 if cn.dead || cn.replies.iter().any(|r| r.0 == unique) { continue; }
-                let Some(i) = cn.inflight.iter().position(|e| e.unique == unique) else { return Err(Fail::from(err)) };
+                let Some(i) = cn.inflight.iter().position(|e| e.unique == unique) else { return Err(Fail::from(-4)) };
                 let at = cn.pending.iter().position(|r| u64_at(r, 8) == unique);
                 match at {
-                    Some(k) if !how.keep => { _unread = cn.pending.remove(k); cn.inflight.remove(i); (false, false) }
-                    _ if !how.nosig && !full && cn.left_of(c.uid) >= MAX_LEFT => { full = true; continue; }
+                    Some(k) if !how.keep => { _unread = cn.pending.remove(k); cn.inflight.remove(i); }
                     _ => {
-                        cn.inflight[i].who = Who::Left; cn.nleft += 1;
-                        if at.is_none() && !how.nosig { cn.interrupt(unique); }
-                        (true, at.is_none())
+                        // Not before the daemon has the request itself.
+                        if at.is_none() && !how.nosig && !told { cn.interrupt(unique); told = true; }
+                        if end { cn.inflight[i].who = Who::Left; cn.nleft += 1; left = true; }
                     }
                 }
-            };
-            if read { kenv::wake_class(POLL_CLASS, 1); }
-            return Err(Fail { err, left });
+            }
+            if told { kenv::wake_class(POLL_CLASS, 1); }
+            if left || _unread.is_some() { return Err(Fail { err: -4, left }); }
         }
         kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
         if let Some(r) = take_reply(ci, gen, unique) { kenv::poll_cancel(); return r.map_err(Fail::from); }
@@ -367,7 +376,7 @@ pub(crate) fn call(ci: usize, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) -> 
     // The last requests of a handle reach the daemon also when the caller is being killed.
     let how = Wait { keep: matches!(op, FLUSH | RELEASE | RELEASEDIR), ..Wait::default() };
     let u = push(ci, op, nodeid, c, parts, &how)?;
-    wait_g(ci, None, u, c, &how).map_err(|f| f.err)
+    wait_g(ci, None, u, &how).map_err(|f| f.err)
 }
 
 fn take_reply(ci: usize, gen: Option<u32>, unique: u64) -> Option<Result<Vec<u8>, i32>> {
@@ -652,7 +661,7 @@ fn send_destroy_wait(ci: usize, open_id: Option<u32>) {
     let end = kenv::monotonic_ns() + 300_000_000;
     loop {
         let done = { let mut g = CONNS.lock(); match conn_g(&mut g, ci, open_id) { Some(cn) => cn.dead || if blk { !cn.inflight.iter().any(|e| e.op == DESTROY) } else { cn.pending.is_empty() && cn.inflight.is_empty() }, None => true } };
-        if done || if blk { kenv::store().fatal() } else { kenv::monotonic_ns() > end } { break; }
+        if done || if blk { kenv::fatal() } else { kenv::monotonic_ns() > end } { break; }
         kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
         kenv::poll_commit();
     }

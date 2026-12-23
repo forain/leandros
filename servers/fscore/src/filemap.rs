@@ -258,7 +258,7 @@ pub struct Fm<'a> {
 
 impl<'a> Fm<'a> {
     pub fn key(&self, ino: Ino) -> Option<u64> { crate::fast::key_of(self.sb, ino.0) }
-    fn key_range(&self) -> Option<(u64, u64)> {
+    pub fn key_range(&self) -> Option<(u64, u64)> {
         Some((crate::fast::key_of(self.sb, 0)?, crate::fast::key_of(self.sb, INO_MASK)?))
     }
 }
@@ -839,6 +839,11 @@ pub fn worker_step(fm: &Fm) -> usize {
 pub fn worker_loop(fm: &Fm, nap: &dyn Fn(), stop: &dyn Fn() -> bool) {
     while !stop() { if worker_step(fm) == 0 { nap(); } }
 }
+
+/// How many dirty pages a mount may have whose server is a process (FUSE): 1 % of the limit, as Linux gives such a mount
+/// (`max_ratio` 1 with `strictlimit`), so one that hangs keeps little memory. At least 4 MiB: less would only make every
+/// write wait.
+pub fn remote_dirty_max(st: &dyn PageStore) -> usize { (st.dirty_limit() / 100).max(1024).min(st.dirty_limit()) }
 
 /// Dirty throttle (`balance_dirty_pages`): above the limit the writer writes back this mount's other files
 /// itself (never `skip`, the inode being written: the caller holds its `io_lock`, so a filesystem's

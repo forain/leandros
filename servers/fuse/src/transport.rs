@@ -37,9 +37,10 @@ impl From<i32> for Fail { fn from(err: i32) -> Fail { Fail { err, left: false } 
 pub trait FuseTransport: Send + Sync {
     /// Queue a request that wants a reply; returns its unique id. `held`: nodes the caller holds for it (0: none), see [`Fail`].
     /// `how`: as in the `wait` that follows. It may wait already here, when its user has left too many requests behind.
-    fn push(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], held: [u64; 2], how: &Wait) -> Result<u64, i32>;
+    /// `msg`: from `crate::message`.
+    fn push(&self, msg: Vec<u8>, held: [u64; 2], how: &Wait) -> Result<u64, i32>;
     /// Park until the reply to `unique` arrived: the body, or why there is none.
-    fn wait(&self, unique: u64, c: &Cr, how: &Wait) -> Result<Vec<u8>, Fail>;
+    fn wait(&self, unique: u64, how: &Wait) -> Result<Vec<u8>, Fail>;
     /// Queue a request that gets no reply (FORGET, BATCH_FORGET).
     fn post(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]);
     /// Answer a notify RETRIEVE: a `NOTIFY_REPLY` request carrying the server's `notify_unique`.
@@ -57,8 +58,8 @@ pub trait FuseTransport: Send + Sync {
 pub struct DevTransport { pub ci: usize, pub open_id: u32 }
 
 impl FuseTransport for DevTransport {
-    fn push(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]], held: [u64; 2], how: &Wait) -> Result<u64, i32> { crate::push_g(self.ci, Some(self.open_id), op, nodeid, c, parts, held, how) }
-    fn wait(&self, unique: u64, c: &Cr, how: &Wait) -> Result<Vec<u8>, Fail> { crate::wait_g(self.ci, Some(self.open_id), unique, c, how) }
+    fn push(&self, msg: Vec<u8>, held: [u64; 2], how: &Wait) -> Result<u64, i32> { crate::push_g(self.ci, Some(self.open_id), msg, held, how) }
+    fn wait(&self, unique: u64, how: &Wait) -> Result<Vec<u8>, Fail> { crate::wait_g(self.ci, Some(self.open_id), unique, how) }
     fn post(&self, op: u32, nodeid: u64, c: &Cr, parts: &[&[u8]]) { crate::post_g(self.ci, Some(self.open_id), op, nodeid, c, parts) }
     fn reply_notify(&self, unique: u64, nodeid: u64, parts: &[&[u8]]) { crate::notify_reply_g(self.ci, Some(self.open_id), unique, nodeid, parts) }
     fn init(&self) -> InitInfo {
