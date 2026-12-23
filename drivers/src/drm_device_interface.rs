@@ -6850,10 +6850,29 @@ fn requires_master(cmd: u32) -> bool {
             | DRM_IOCTL_MODE_PAGE_FLIP
             | DRM_IOCTL_MODE_ATOMIC
             | DRM_IOCTL_MODE_DIRTYFB
+            | DRM_IOCTL_MODE_OBJ_SETPROPERTY
+            | DRM_IOCTL_AUTH_MAGIC
             | 0x1001 // set mode
             | 0x1004 // flip page
             | 0x1005 // set plane
     )
+}
+
+/// May this ioctl be issued on the render node? Linux's DRM_RENDER_ALLOW flags
+/// (`drm_ioctls[]` and the drivers' tables): the driver-private block except
+/// i915's display calls, and of the core ioctls the identity, capabilities,
+/// GEM close, PRIME and sync objects. `cmd` 0x1007 is `sys_mmap`'s own.
+pub fn render_allowed(cmd: u32) -> bool {
+    if cmd == 0x1007 { return true; }
+    if (cmd >> 8) & 0xFF != 0x64 { return false; }
+    match cmd & 0xFF {
+        0x00 | 0x09 | 0x0C | 0x2D | 0x2E | 0xBF..=0xC5 | 0xCA..=0xCD | 0xCF | 0xD1 => true,
+        // SETPARAM, GET_PIPE_FROM_CRTC_ID, OVERLAY_*, *_SPRITE_COLORKEY
+        0x47 | 0x65 | 0x67 | 0x68 | 0x6A | 0x6B =>
+            v3d_active() || crate::gpu_uapi::backend().map_or(true, |b| b.name != "i915"),
+        0x40..=0x9F => true,
+        _ => false,
+    }
 }
 
 /// True when `open_id` holds master **and** the VT it holds it on is the one on
@@ -7176,7 +7195,7 @@ impl DrmDeviceInterface {
             // ── Mode setting ioctls (Custom LeandrOS / DOOM path) ──
             0x1001 => self.handle_set_mode(arg),
             0x1003 => self.handle_get_mode_safe(arg),
-            0x1002 => { let d = get_drm_device(); let mut g = d.lock(); self.handle_create_framebuffer(&mut g, arg) },
+            0x1002 => self.handle_create_framebuffer(arg, open_id),
             0x4600 => { let d = get_drm_device(); let mut g = d.lock(); self.handle_fbioget_vscreeninfo(&mut g, arg) },
             0x1004 => {
                 let fb = unsafe { (arg as *const u32).read_volatile() };
@@ -7208,14 +7227,11 @@ impl DrmDeviceInterface {
             DRM_IOCTL_MODE_GETCRTC => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_get_crtc(&mut g, arg) },
             DRM_IOCTL_MODE_CREATE_DUMB => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_create_dumb(&mut g, arg, open_id) },
             DRM_IOCTL_MODE_MAP_DUMB => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_map_dumb(&mut g, arg) },
-            // ADDFB, SETCRTC and PAGE_FLIP try the KMS backend first (gpu_kms,
+            // SETCRTC and PAGE_FLIP try the KMS backend first (gpu_kms,
             // "Backend framebuffers"), WITHOUT the device lock: the backend
             // makes RM calls and waits for its copy. Unregistered, each is one
             // relaxed load and the locked arm runs exactly as before.
-            DRM_IOCTL_MODE_ADDFB => match Self::ext_addfb(arg, open_id) {
-                Some(r) => r,
-                None => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_addfb(&mut g, arg, open_id) }
-            },
+            DRM_IOCTL_MODE_ADDFB => self.std_handle_addfb(arg, open_id),
             DRM_IOCTL_MODE_SETCRTC => match Self::ext_set_crtc(arg, open_id) {
                 Some(r) => r,
                 None => { let d = get_drm_device(); let mut g = d.lock(); self.std_handle_set_crtc(&mut g, arg) }
@@ -7463,80 +7479,29 @@ impl DrmDeviceInterface {
         }
     }
 
-    /// Handle DRM_IOCTL_CREATE_FB
-    fn handle_create_framebuffer(&mut self, device: &mut DrmDevice, arg: usize) -> Result<usize, DriverError> {
+    /// Handle DRM_IOCTL_CREATE_FB: a dumb buffer and a framebuffer on it in one
+    /// call, both owned by the calling open and made by the same code as
+    /// CREATE_DUMB and ADDFB2.
+    fn handle_create_framebuffer(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
         // arg points to [width, height, format, fb_id_out, buffer_ptr_out, mmap_offset_out]
-        let fb_data = unsafe {
-            slice::from_raw_parts_mut(arg as *mut u32, 6)
-        };
-
-        let width = fb_data[0];
-        let height = fb_data[1];
-        let _format = fb_data[2];
-
-        // Allocate dumb buffer
-        // Legacy custom ioctl: no open identity is threaded down here, so the
-        // buffer stays unowned (reachable from anywhere, swept by nobody),
-        // exactly as before.
-        let buffer = DrmDumbBuffer::create(width, height, 32, 0)?;
-        let mmap_offset = buffer.mmap_offset;
-        // No 4 GiB limit here: slot [5] is an opaque FAKE32 token
-        // (`drm_offset::offset_for32`), not the physical address. The old
-        // `mmap_offset > u32::MAX` refusal outlived that change and failed every
-        // frame the allocator placed above 4 GiB: MAME's display-sized FB on
-        // QEMU, and DOOM's too on the 16 GiB laptop, which then fell back to
-        // /dev/fb0 — not what i915 scans out — so a text VT stayed black.
-
-        // Create framebuffer object
-        let mut fb = DrmFramebuffer::new(
-            width,
-            height,
-            DrmFormat::Xrgb8888,
-            buffer.handle,
-            width * 4 // pitch
-        );
-        fb.physical_addresses[0] = mmap_offset as u64;
-
-        let fb_id = fb.id().0;
-        device.framebuffers.insert(fb.id(), fb);
-
-        // If Virtio-GPU is present, bind a resource for this framebuffer.
-        // Looked up BEFORE taking the device lock so the two are never nested.
-        let existing_res = fb_resource_id(buffer.handle);
-        let mut bound_res: Option<u32> = None;
-        if let Some(gpu) = &mut crate::vgpu::lock_sync() {
-            let res_id = match existing_res {
-                // Already has a host resource (a VIRTGPU_RESOURCE_CREATE 3D BO,
-                // or a second ADDFB on the same buffer) — reuse it.
-                Some(r) => r,
-                None => {
-                    let r = gpu.alloc_resource_id();
-                    gpu.create_resource_2d(r, width, height);
-                    gpu.attach_backing(r, mmap_offset as u64, width * height * 4);
-                    r
-                }
-            };
-
-            // Also store the resource ID in the FB's handles for flip_page
-            if let Some(fb_obj) = device.framebuffers.get_mut(&DrmObjectId(fb_id)) {
-                fb_obj.handles[0] = res_id;
-            }
-            bound_res = Some(res_id);
-        }
-        if let Some(r) = bound_res { fb_set_resource_id(buffer.handle, r); }
-
-        // Return results to userspace.
-        // Slot [4] = 0 forces DOOM through its mmap() branch, which calls sys_mmap →
-        // ioctl 0x1007 → map_device(virt, phys_addr, len) — giving DOOM a proper virtual
-        // address that maps to the same physical page VirtIO reads via attach_backing.
-        // Slot [5] carries the physical address used as the mmap offset (< 4 GiB, checked above).
-        fb_data[3] = fb_id;
-        fb_data[4] = 0;                        // no direct buffer pointer — force mmap
+        let mut fb_data = uread::<[u32; 6]>(arg)?;
+        let (width, height) = (fb_data[0], fb_data[1]);
+        let buffer = DrmDumbBuffer::create(width, height, 32, open_id)?;
+        let mut cmd2 = drm_mode_fb_cmd2 { width, height, pixel_format: crate::drm_fmt::XR24, ..Default::default() };
+        cmd2.handles[0] = buffer.handle;
+        cmd2.pitches[0] = buffer.pitch;
         // Opaque 32-bit offset naming the buffer (`drm_offset::FAKE32_BASE`).
-        fb_data[5] = crate::drm_offset::offset_for32(mmap_offset as u64, (width as u64) * (height as u64) * 4)
-            .ok_or(DriverError::Unsupported)?;
-
-
+        let offset = crate::drm_offset::offset_for32(buffer.mmap_offset as u64, buffer.size as u64)
+            .ok_or(DriverError::Unsupported);
+        let r = offset.and_then(|o| self.std_handle_addfb2(&mut cmd2 as *mut _ as usize, open_id).map(|_| o));
+        let offset = match r {
+            Ok(o) => o,
+            Err(e) => { Self::free_dumb(buffer.handle); return Err(e); }
+        };
+        fb_data[3] = cmd2.fb_id;
+        fb_data[4] = 0; // no direct buffer pointer: the caller maps slot 5
+        fb_data[5] = offset;
+        uwrite(arg, &fb_data)?;
         Ok(0)
     }
 
@@ -8107,77 +8072,20 @@ impl DrmDeviceInterface {
         }
         })
     }
-    fn std_handle_addfb(&mut self, device: &mut DrmDevice, arg: usize, open_id: u32) -> Result<usize, DriverError> {
+
+    /// DRM_IOCTL_MODE_ADDFB, as Linux `drm_mode_addfb`: bpp and depth name the
+    /// format, everything else is ADDFB2.
+    fn std_handle_addfb(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
-        with_user_struct(arg, |add: &mut drm_mode_fb_cmd| {
-
-        // Blob BO: see "Blob framebuffers". Legacy ADDFB carries no fourcc;
-        // 32 bpp is XRGB8888, which is the only depth this path ever accepted.
-        if let Some(mut fb) = blob_framebuffer(add.handle, open_id, add.width, add.height,
-                                               add.pitch, 0, 0x34325258, 0) {
-            // The framebuffer's own reference on the BO: see "Framebuffer lifetime".
-            fb.bo_obj = fb_bo_ref(add.handle, open_id).ok_or(DriverError::NotFound)?;
-            fb.owner = open_id;
-            let fb_id = fb.id().0;
-            device.framebuffers.insert(fb.id(), fb);
-            add.fb_id = fb_id;
-            return Ok(0);
-        }
-
-        let mut fb = DrmFramebuffer::new(
-            add.width,
-            add.height,
-            DrmFormat::Xrgb8888,
-            add.handle,
-            add.pitch
-        );
-
-        // Use the physical address associated with the dumb buffer handle. An
-        // unknown handle is refused (see std_handle_addfb2), not given a
-        // framebuffer over guest address 0.
-        let phys_addr = dumb_lookup(add.handle)
-            // A scattered buffer is a virgl RESOURCE_CREATE resource: ADDFB keeps
-            // its host resource (fb_resource_id) and scanout never reads guest
-            // pages, so phys 0 ("no contiguous backing") is all it needs here.
-            .filter(|b| !b.sg || b.res_id != 0).map(|b| b.phys).ok_or(DriverError::NotFound)?;
-        fb.physical_addresses[0] = phys_addr as u64;
-        // Taken before any host resource is created, so a BO that vanished in
-        // between leaves nothing behind. See "Framebuffer lifetime".
-        fb.bo_obj = fb_bo_ref(add.handle, open_id).ok_or(DriverError::NotFound)?;
-        fb.owner = open_id;
-
-        // If Virtio-GPU is present, bind a resource for this framebuffer.
-        // See fb_resource_id: `handle + 10` overlapped the id space
-        // alloc_resource_id() hands 3D/blob resources out of, from 16 up.
-        // Resolved before the device lock so DUMB_BUFFERS is never nested
-        // inside VIRTIO_GPU.
-        let existing_res = fb_resource_id(add.handle);
-        let mut bound_res: Option<u32> = None;
-        if let Some(gpu) = &mut crate::vgpu::lock_sync() {
-            let res_id = match existing_res {
-                // A BO that already owns a host resource — a
-                // VIRTGPU_RESOURCE_CREATE 3D buffer, or a re-ADDFB — keeps it.
-                // Creating a 2D resource over the top would either collide with
-                // the 3D one or double-attach its backing.
-                Some(r) => r,
-                None => {
-                    let r = gpu.alloc_resource_id();
-                    gpu.create_resource_2d(r, add.width, add.height);
-                    gpu.attach_backing(r, phys_addr as u64, add.width * add.height * 4);
-                    r
-                }
-            };
-            fb.handles[0] = res_id;
-            bound_res = Some(res_id);
-        }
-        if let Some(r) = bound_res { fb_set_resource_id(add.handle, r); }
-
-        let fb_id = fb.id().0;
-        device.framebuffers.insert(fb.id(), fb);
-        add.fb_id = fb_id;
-
+        let mut add = uread::<drm_mode_fb_cmd>(arg)?;
+        let pixel_format = crate::drm_fmt::legacy_format(add.bpp, add.depth).ok_or(DriverError::InvalidParameter)?;
+        let mut cmd2 = drm_mode_fb_cmd2 { width: add.width, height: add.height, pixel_format, ..Default::default() };
+        cmd2.handles[0] = add.handle;
+        cmd2.pitches[0] = add.pitch;
+        self.std_handle_addfb2(&mut cmd2 as *mut _ as usize, open_id)?;
+        add.fb_id = cmd2.fb_id;
+        uwrite(arg, &add)?;
         Ok(0)
-        })
     }
     fn std_handle_set_crtc(&mut self, device: &mut DrmDevice, arg: usize) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
@@ -8212,31 +8120,6 @@ impl DrmDeviceInterface {
         }
         Ok(0)
         })
-    }
-
-    /// Legacy ADDFB of a KMS backend's GEM handle (32 bpp only). `None`: not
-    /// the backend's, or no backend.
-    fn ext_addfb(arg: usize, open_id: u32) -> Option<Result<usize, DriverError>> {
-        if !crate::gpu_kms::active() || arg == 0 { return None; }
-        let mut add = uread::<drm_mode_fb_cmd>(arg).ok()?;
-        let req = crate::gpu_kms::KmsFbReq {
-            handle: add.handle, width: add.width, height: add.height, pitch: add.pitch, offset: 0,
-            fourcc: if add.depth == 32 { 0x3432_5241 } else { 0x3432_5258 }, modifier: None,
-            handle1: 0, pitch1: 0, offset1: 0,
-        };
-        if add.bpp != 32 { return None; }
-        let fb = match ext_framebuffer(&req, open_id)? {
-            Ok(fb) => fb,
-            Err(e) => return Some(Err(e)),
-        };
-        add.fb_id = fb.id().0;
-        {
-            let d = get_drm_device();
-            let mut g = d.lock();
-            g.framebuffers.insert(fb.id(), fb);
-        }
-        uwrite(arg, &add).ok()?;
-        Some(Ok(0))
     }
 
     /// SETCRTC while a KMS backend is registered: refuse any mode but the
@@ -9833,186 +9716,111 @@ impl DrmDeviceInterface {
         Ok(0)
     }
 
-    /// ADDFB2 of a multi-plane format (NV12, P030, ...): Linux
-    /// `drm_internal_framebuffer_create`. `framebuffer_check` first (-EINVAL /
-    /// -ERANGE as Linux), then some plane must list (format, modifier) (the
-    /// `drm_any_plane_has_format` check), then every handle must be a BO this
-    /// open reaches. The backend sees plane 0 and plane 1 through `KmsFbReq`;
-    /// without one that claims the handle, a metadata-only framebuffer is
-    /// recorded (planes, pitches, offsets, modifier) for the plane commit to
-    /// judge. Only two-plane formats go further than the check.
-    fn addfb2_multiplane(arg: usize, cmd2: &mut drm_mode_fb_cmd2, open_id: u32) -> Result<usize, DriverError> {
+    /// DRM_IOCTL_MODE_ADDFB2, and through it ADDFB and CREATE_FB: Linux
+    /// `drm_internal_framebuffer_create`. `framebuffer_check` first, then every
+    /// plane must fit the buffer its handle names (`drm_gem_fb_size_check`),
+    /// whatever made the buffer. The framebuffer records its format, modifier,
+    /// pitches and offsets; a plane commit checks the first two against the
+    /// plane's table.
+    fn std_handle_addfb2(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
         use crate::drm_fmt as f;
+        if arg == 0 { return Err(DriverError::InvalidParameter); }
+        let mut cmd2 = uread::<drm_mode_fb_cmd2>(arg)?;
         let r = f::Fb2 {
             width: cmd2.width, height: cmd2.height, pixel_format: cmd2.pixel_format, flags: cmd2.flags,
             handles: cmd2.handles, pitches: cmd2.pitches, offsets: cmd2.offsets, modifier: cmd2.modifier,
         };
         let info = f::framebuffer_check(&r, 16384, 16384).map_err(|_| DriverError::InvalidParameter)?;
-        let modifier = if cmd2.flags & f::FB_MODIFIERS != 0 { cmd2.modifier[0] } else { f::MOD_LINEAR };
-        if info.num_planes > 2 || !any_plane_has_format(cmd2.pixel_format, modifier) {
-            return Err(DriverError::InvalidParameter);
-        }
-        // Linux drm_gem_fb_size_check: no plane may reach past its BO, whichever driver owns
-        // it. A handle with no reportable size (unknown, or a backend without `bo_size`) is
-        // refused, not skipped.
-        let mut sizes = [0u64; 4];
-        for i in 0..info.num_planes as usize {
-            sizes[i] = any_bo_size(cmd2.handles[i], open_id).ok_or(DriverError::NotFound)?;
-        }
-        f::fb_size_check(info, &r, &sizes).map_err(|_| DriverError::InvalidParameter)?;
+        let planes = info.num_planes as usize;
         let mods = cmd2.flags & f::FB_MODIFIERS != 0;
+        let modifier = if mods { cmd2.modifier[0] } else { f::MOD_LINEAR };
+        // DRM_FORMAT_MOD_INVALID means "implicit modifier": linear here.
+        let listed = any_plane_has_format(cmd2.pixel_format, if modifier == f::MOD_INVALID { f::MOD_LINEAR } else { modifier });
+        if planes > 2 || planes > 1 && !listed { return Err(DriverError::InvalidParameter); }
+
+        // A buffer whose size only its KMS backend knows is the backend's to
+        // check (`fb_create`); it must then also claim the handle. Several
+        // planes need a known size here.
+        let mut sizes = [0u64; 4];
+        let mut sized = true;
+        for i in 0..planes {
+            match any_bo_size(cmd2.handles[i], open_id) {
+                Some(sz) => sizes[i] = sz,
+                None if planes == 1 => sized = false,
+                None => return Err(DriverError::NotFound),
+            }
+        }
+        if sized { f::fb_size_check(info, &r, &sizes).map_err(|_| DriverError::InvalidParameter)?; }
+
+        // A KMS backend's own GEM handle (gpu_kms): see "Backend framebuffers".
+        let p1 = if planes > 1 { (cmd2.handles[1], cmd2.pitches[1], cmd2.offsets[1]) }
+                 else { crate::i915::hw::fb2_plane1(mods, cmd2.handles[1], cmd2.pitches[1], cmd2.offsets[1]) };
         let req = crate::gpu_kms::KmsFbReq {
             handle: cmd2.handles[0], width: cmd2.width, height: cmd2.height, pitch: cmd2.pitches[0],
-            offset: cmd2.offsets[0], fourcc: cmd2.pixel_format,
-            modifier: if mods { Some(cmd2.modifier[0]) } else { None },
-            handle1: cmd2.handles[1], pitch1: cmd2.pitches[1], offset1: cmd2.offsets[1],
+            offset: cmd2.offsets[0], fourcc: cmd2.pixel_format, modifier: if mods { Some(modifier) } else { None },
+            handle1: p1.0, pitch1: p1.1, offset1: p1.2,
         };
         let mut fb = match ext_framebuffer(&req, open_id) {
-            Some(r) => r?,
+            Some(fb) => fb?,
             None => {
-                let mut fb = DrmFramebuffer::new(cmd2.width, cmd2.height, DrmFormat::Xrgb8888, cmd2.handles[0], cmd2.pitches[0]);
-                fb.modifier = modifier;
-                fb.bo_obj = fb_bo_ref(cmd2.handles[0], open_id).ok_or(DriverError::NotFound)?;
-                fb.owner = open_id;
-                if let Some(b) = dumb_lookup(cmd2.handles[0]) { fb.physical_addresses[0] = b.phys as u64; }
-                fb
+                if !sized { return Err(DriverError::NotFound); }
+                // The copying presents and the host's 2D resources take whole 32-bit pixels.
+                if planes == 1 && (!listed || cmd2.pitches[0] % 4 != 0 || cmd2.offsets[0] % 4 != 0) {
+                    return Err(DriverError::InvalidParameter);
+                }
+                if planes == 1 { Self::core_framebuffer(&cmd2, modifier, open_id)? } else {
+                    // Metadata only (planes, pitches, offsets, modifier), for the plane commit to judge.
+                    let mut fb = DrmFramebuffer::new(cmd2.width, cmd2.height, DrmFormat::Xrgb8888, cmd2.handles[0], cmd2.pitches[0]);
+                    fb.bo_obj = fb_bo_ref(cmd2.handles[0], open_id).ok_or(DriverError::NotFound)?;
+                    if let Some(b) = dumb_lookup(cmd2.handles[0]) { fb.physical_addresses[0] = b.phys as u64; }
+                    fb
+                }
             }
         };
-        for i in 0..info.num_planes as usize {
-            fb.handles[i] = cmd2.handles[i];
-            fb.pitches[i] = cmd2.pitches[i];
-            fb.offsets[i] = cmd2.offsets[i];
-        }
+        if planes > 1 { fb.handles[..planes].copy_from_slice(&cmd2.handles[..planes]); }
+        fb.pitches[..planes].copy_from_slice(&cmd2.pitches[..planes]);
+        fb.offsets[..planes].copy_from_slice(&cmd2.offsets[..planes]);
         fb.fourcc = cmd2.pixel_format;
         fb.modifier = modifier;
+        fb.owner = open_id;
         let fb_id = fb.id().0;
-        {
-            let dev = get_drm_device();
-            let mut g = dev.lock();
-            g.framebuffers.insert(fb.id(), fb);
-        }
+        get_drm_device().lock().framebuffers.insert(fb.id(), fb);
         cmd2.fb_id = fb_id;
-        uwrite(arg, cmd2)?;
+        uwrite(arg, &cmd2)?;
         Ok(0)
     }
 
-    /// DRM_IOCTL_MODE_ADDFB2. Every framebuffer records its fourcc and modifier (Linux
-    /// `drm_framebuffer.format`/`modifier`), which the plane commit checks against the plane's
-    /// table.
-    fn std_handle_addfb2(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
-        let r = self.std_handle_addfb2_inner(arg, open_id)?;
-        let cmd2 = uread::<drm_mode_fb_cmd2>(arg)?;
-        let modifier = if cmd2.flags & crate::drm_fmt::FB_MODIFIERS != 0 { cmd2.modifier[0] } else { 0 };
-        if let Some(fb) = get_drm_device().lock().framebuffers.get_mut(&DrmObjectId(cmd2.fb_id)) {
-            fb.fourcc = cmd2.pixel_format;
-            fb.modifier = modifier;
-        }
-        Ok(r)
-    }
-
-    /// ADDFB2 — LINEAR only, plane 0. Same internal path as ADDFB.
-    fn std_handle_addfb2_inner(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
-        if arg == 0 { return Err(DriverError::InvalidParameter); }
-        let mut cmd2 = uread::<drm_mode_fb_cmd2>(arg)?;
-
-        // Multi-plane (YUV) formats: validated the way Linux does, then handed
-        // to the backend with plane 1. Single-plane formats keep the path below.
-        if crate::drm_fmt::format_info(cmd2.pixel_format).map_or(false, |i| i.num_planes > 1) {
-            return Self::addfb2_multiplane(arg, &mut cmd2, open_id);
-        }
-
-        let handle = cmd2.handles[0];
-        let width = cmd2.width;
-        let height = cmd2.height;
-        let pitch = if cmd2.pitches[0] != 0 { cmd2.pitches[0] } else { width * 4 };
-
-        // Linux drm_gem_fb_size_check for a single-plane framebuffer: the plane must fit its BO
-        // (the linear size is a lower bound for every tiling). Skipped only for a handle whose
-        // size is unknown here; the paths below then resolve or refuse it.
-        if let (Some(info), Some(sz)) = (crate::drm_fmt::format_info(cmd2.pixel_format), any_bo_size(handle, open_id)) {
-            let r = crate::drm_fmt::Fb2 {
-                width, height, pixel_format: cmd2.pixel_format, flags: cmd2.flags & crate::drm_fmt::FB_MODIFIERS,
-                handles: cmd2.handles, pitches: [pitch, 0, 0, 0], offsets: cmd2.offsets, modifier: cmd2.modifier,
-            };
-            if width != 0 && height != 0 && crate::drm_fmt::plane_min_bo_size(info, &r, 0) > sz {
-                return Err(DriverError::InvalidParameter);
-            }
-        }
-
-        // A blob BO keeps the host resource it already has; see "Blob
-        // framebuffers". Resolved before VIRTIO_GPU is taken, like the dumb
-        // lookup below, so the BO maps never nest inside it.
-        const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
-        let modifier = if cmd2.flags & DRM_MODE_FB_MODIFIERS != 0 { cmd2.modifier[0] } else { 0 };
-        let p1 = crate::i915::hw::fb2_plane1(cmd2.flags & DRM_MODE_FB_MODIFIERS != 0, cmd2.handles[1], cmd2.pitches[1], cmd2.offsets[1]);
-        // A KMS backend's own GEM handle (gpu_kms): see "Backend framebuffers".
-        let ext_req = crate::gpu_kms::KmsFbReq {
-            handle, width, height, pitch, offset: cmd2.offsets[0], fourcc: cmd2.pixel_format,
-            modifier: if cmd2.flags & DRM_MODE_FB_MODIFIERS != 0 { Some(cmd2.modifier[0]) } else { None },
-            // Plane 1 only means something with DRM_MODE_FB_MODIFIERS; older callers leave it unset.
-            handle1: p1.0, pitch1: p1.1, offset1: p1.2,
+    /// The DRM layer's own single-plane framebuffer: on a v3d BO, a virtio-gpu
+    /// blob or a dumb / virgl buffer. Arguments and size are already checked.
+    /// The framebuffer holds its own reference on the BO ("Framebuffer
+    /// lifetime"), taken before any host resource is made for a dumb buffer.
+    fn core_framebuffer(cmd2: &drm_mode_fb_cmd2, modifier: u64, open_id: u32) -> Result<DrmFramebuffer, DriverError> {
+        let (handle, width, height, pitch) = (cmd2.handles[0], cmd2.width, cmd2.height, cmd2.pitches[0]);
+        let own = |mut fb: DrmFramebuffer| {
+            fb.bo_obj = fb_bo_ref(handle, open_id).ok_or(DriverError::NotFound)?;
+            Ok(fb)
         };
-        if let Some(r) = ext_framebuffer(&ext_req, open_id) {
-            let fb = r?;
-            let fb_id = fb.id().0;
-            {
-                let dev = get_drm_device();
-                let mut g = dev.lock();
-                g.framebuffers.insert(fb.id(), fb);
-            }
-            cmd2.fb_id = fb_id;
-            uwrite(arg, &cmd2)?;
-            return Ok(0);
+        if let Some(r) = v3d_framebuffer(handle, open_id, width, height, pitch, cmd2.offsets[0], modifier) {
+            return own(r?);
         }
-        if let Some(r) = v3d_framebuffer(handle, open_id, width, height, pitch,
-                                         cmd2.offsets[0], modifier) {
-            let mut fb = r?;
-            fb.bo_obj = fb_bo_ref(handle, open_id).ok_or(DriverError::NotFound)?;
-            fb.owner = open_id;
-            let fb_id = fb.id().0;
-            {
-                let dev = get_drm_device();
-                let mut g = dev.lock();
-                g.framebuffers.insert(fb.id(), fb);
-            }
-            cmd2.fb_id = fb_id;
-            uwrite(arg, &cmd2)?;
-            return Ok(0);
+        // A blob BO keeps the host resource it already has; see "Blob framebuffers".
+        if let Some(fb) = blob_framebuffer(handle, open_id, width, height, pitch,
+                                           cmd2.offsets[0], cmd2.pixel_format, modifier) {
+            return own(fb);
         }
-        if let Some(mut fb) = blob_framebuffer(handle, open_id, width, height, pitch,
-                                               cmd2.offsets[0], cmd2.pixel_format, modifier) {
-            // The framebuffer's own reference on the BO: see "Framebuffer lifetime".
-            fb.bo_obj = fb_bo_ref(handle, open_id).ok_or(DriverError::NotFound)?;
-            fb.owner = open_id;
-            let fb_id = fb.id().0;
-            {
-                let dev = get_drm_device();
-                let mut g = dev.lock();
-                g.framebuffers.insert(fb.id(), fb);
-            }
-            cmd2.fb_id = fb_id;
-            uwrite(arg, &cmd2)?;
-            return Ok(0);
-        }
-
-        // A handle naming no BO this open may reach is upstream's
-        // `drm_gem_object_lookup` miss, -ENOENT. It used to fall through to
-        // `phys_addr = 0`, which built a 2D resource over guest address 0 and
-        // asked the host to attach it — the `ctrl 0x106, error 0x1200`
-        // refusals every Zink session used to log four of.
-        let phys_addr = dumb_lookup(handle).filter(|b| !b.sg || b.res_id != 0).map(|b| b.phys).ok_or(DriverError::NotFound)?; // see ADDFB
-
-        let mut fb = DrmFramebuffer::new(width, height, DrmFormat::Xrgb8888, handle, pitch);
+        // A handle naming no BO this open may reach is refused, never given a
+        // framebuffer over guest address 0. A scattered buffer is a virgl
+        // RESOURCE_CREATE resource: ADDFB keeps its host resource
+        // (fb_resource_id) and scanout never reads guest pages, so phys 0 ("no
+        // contiguous backing") is all it needs here.
+        let phys_addr = dumb_lookup(handle).filter(|b| !b.sg || b.res_id != 0).map(|b| b.phys).ok_or(DriverError::NotFound)?;
+        let mut fb = own(DrmFramebuffer::new(width, height, DrmFormat::Xrgb8888, handle, pitch))?;
         fb.physical_addresses[0] = phys_addr as u64;
-        // Taken before any host resource is created, so a BO that vanished in
-        // between leaves nothing behind. See "Framebuffer lifetime".
-        fb.bo_obj = fb_bo_ref(handle, open_id).ok_or(DriverError::NotFound)?;
-        fb.owner = open_id;
 
         // Bind a virtio-gpu resource so SETCRTC/PAGE_FLIP/DIRTYFB can transfer the
-        // CPU-rendered pixels to the host. (This locks VIRTIO_GPU, not the DRM
-        // device — no user memory is touched here.)
-        // See fb_resource_id for why this is no longer `handle + 10`.
+        // CPU-rendered pixels to the host. A BO that already owns a host resource
+        // (a VIRTGPU_RESOURCE_CREATE 3D buffer, or a re-ADDFB) keeps it. Looked
+        // up before VIRTIO_GPU is taken, so the BO maps never nest inside it.
         let existing_res = fb_resource_id(handle);
         let mut bound_res: Option<u32> = None;
         if let Some(gpu) = &mut crate::vgpu::lock_sync() {
@@ -10021,6 +9829,7 @@ impl DrmDeviceInterface {
                 None => {
                     let r = gpu.alloc_resource_id();
                     gpu.create_resource_2d(r, width, height);
+                    // At most the buffer: pitch >= width * 4 and the size check.
                     gpu.attach_backing(r, phys_addr as u64, width * height * 4);
                     r
                 }
@@ -10029,17 +9838,7 @@ impl DrmDeviceInterface {
             bound_res = Some(res_id);
         }
         if let Some(r) = bound_res { fb_set_resource_id(handle, r); }
-
-        let fb_id = fb.id().0;
-        {
-            let dev = get_drm_device();
-            let mut g = dev.lock();
-            g.framebuffers.insert(fb.id(), fb);
-        }
-
-        cmd2.fb_id = fb_id;
-        uwrite(arg, &cmd2)?;
-        Ok(0)
+        Ok(fb)
     }
 
     /// DRM_IOCTL_MODE_RMFB — remove a framebuffer (arg is a bare u32 fb_id).
@@ -10238,88 +10037,6 @@ impl DrmDeviceInterface {
             }
             Ok(requested_phys as usize)
         }
-    }
-
-    /// Handle read operations (for events)
-    pub fn handle_read(&mut self, _buffer: &mut [u8]) -> Result<usize, DriverError> {
-        // For now, return no events
-        // In a full implementation, this would return DRM events like vsync
-        Ok(0)
-    }
-
-    /// Most bytes `handle_write` will copy: the target framebuffer's size
-    /// (0 when there is none), so the caller can bound its bounce buffer.
-    pub fn write_cap(&self) -> usize {
-        let device = get_drm_device();
-        let device_lock = device.lock();
-        let fb_id = device_lock.planes.first().and_then(|p| p.fb_id)
-            .or_else(|| device_lock.framebuffers.keys().next().copied());
-        match fb_id.and_then(|id| device_lock.get_framebuffer(id).map(|fb| fb.size() as usize)) {
-            Some(n) => n,
-            None => 0,
-        }
-    }
-
-    /// Handle write operations (for framebuffer data)
-    pub fn handle_write(&mut self, buffer: &[u8]) -> Result<usize, DriverError> {
-        let device = get_drm_device();
-        let mut device_lock = device.lock();
-
-        // Prefer the plane's current fb, but fall back to the first available framebuffer.
-        // The plane's fb_id is None until the first atomic commit (flip), so we need the
-        // fallback so that write()-based rendering works before the first flip call.
-        let fb_id = device_lock.planes.first().and_then(|p| p.fb_id)
-            .or_else(|| device_lock.framebuffers.keys().next().copied());
-
-        if let Some(fb_id) = fb_id {
-            let (src_phys, fb_w, fb_h, fb_size) = {
-                let fb = device_lock.get_framebuffer(fb_id).ok_or(DriverError::NotFound)?;
-                (fb.physical_addresses[0], fb.width, fb.height, fb.size())
-            };
-            if src_phys != 0 {
-                let src_virt = mm::phys_to_virt(src_phys as usize) as *mut u8;
-                let count = buffer.len().min(fb_size as usize);
-                unsafe {
-                    ptr::copy_nonoverlapping(buffer.as_ptr(), src_virt, count);
-                }
-                let flip_data = [fb_id.raw(), 0, fb_w, fb_h];
-                self.handle_flip_page(&mut device_lock, &flip_data as *const _ as usize)?;
-                return Ok(count);
-            }
-        }
-
-        Err(DriverError::Unsupported)
-    }
-
-    /// Handle mmap operations for framebuffer access
-    pub fn handle_mmap(&mut self, offset: usize, size: usize) -> Result<*mut u8, DriverError> {
-        if offset != 0 {
-            // Map the requested physical address (likely a dumb buffer)
-            // Note: in a production driver we'd check if this physical address 
-            // belongs to a buffer we allocated.
-            let buffer_ptr = mm::phys_to_virt(offset) as *mut u8;
-            return Ok(buffer_ptr);
-        }
-
-        // Get the real hardware framebuffer base address from VFS
-        extern "C" {
-            fn vfs_get_framebuffer_base() -> u64;
-        }
-
-        let fb_phys = unsafe { vfs_get_framebuffer_base() };
-        if fb_phys == 0 {
-            return Err(DriverError::NotFound);
-        }
-
-        // Convert physical address to virtual address for userspace access
-        let buffer_ptr = mm::phys_to_virt(fb_phys as usize) as *mut u8;
-
-        // Validate the requested mapping size
-        if size > 0x10000000 { // Limit to 256MB max for safety
-            return Err(DriverError::Unsupported);
-        }
-
-        Ok(buffer_ptr)
     }
 
     // ── Virtio-GPU IOCTL Handlers ───────────────────────────────────────────
@@ -12802,8 +12519,10 @@ pub struct DrmDumbBuffer {
 impl DrmDumbBuffer {
     /// Create a dumb buffer for simple framebuffer access
     pub fn create(width: u32, height: u32, bpp: u32, owner: u32) -> Result<Self, DriverError> {
-        let pitch = width * ((bpp + 7) / 8);
-        let size = pitch * height;
+        // Linux `drm_mode_create_dumb`: nothing zero, nothing past 32 bits.
+        if width == 0 || height == 0 || bpp == 0 { return Err(DriverError::InvalidParameter); }
+        let pitch = width.checked_mul(bpp.div_ceil(8)).ok_or(DriverError::InvalidParameter)?;
+        let size = pitch.checked_mul(height).filter(|&s| s <= u32::MAX - 4095).ok_or(DriverError::InvalidParameter)?;
 
         // Calculate pages and buddy order
         let pages = (size as usize + 4095) / 4096;
@@ -12825,10 +12544,10 @@ impl DrmDumbBuffer {
         crate::pci::rdebug_hex_64(phys_addr);
         crate::pci::rdebug("\n");
 
-        // Zero the newly allocated buffer
+        // Zero the whole block: all of it can be mapped, not only `size` bytes.
         let virt_addr = mm::phys_to_virt(phys_addr as usize) as *mut u8;
         unsafe {
-            ptr::write_bytes(virt_addr, 0, size as usize);
+            ptr::write_bytes(virt_addr, 0, 4096usize << order);
         }
 
         let handle = Self::next_handle();

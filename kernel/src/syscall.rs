@@ -3491,6 +3491,15 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         // This is a device mapping — map the physical address directly.
         if eager_too_big { return -22; }
         //
+        // Offset 0 of a DRM node is the firmware framebuffer: no page past its end.
+        if off == 0 {
+            if let Some(vfs::VnodeKind::DynamicDevice { port, dev_id, .. }) = kind {
+                if vfs::dynamic_device_major(port, dev_id) == Some(226) {
+                    let size = drivers::framebuffer::get_hardware_fb_info().map_or(0, |(_, _, h, p)| p as usize * h as usize);
+                    if len > (size + 4095) & !4095 { return -22; }
+                }
+            }
+        }
         // WRITECOMBINE rather than NOCACHE: on AArch64 NOCACHE means Device
         // memory (MAIR index 3), which forbids unaligned access and is wrong for
         // a buffer userspace memcpys through. WRITECOMBINE is Normal

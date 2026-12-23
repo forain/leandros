@@ -1322,7 +1322,106 @@ unsafe fn fmts_cases(fd: c_int) -> i32 {
     } else { report_skip(b"FMTS_ATOMIC_XRGB_ON_CURSOR_REFUSED"); }
     let mut dh = h;
     let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut dh as *mut u32);
-    failures
+    failures + fbargs_cases(fd)
+}
+
+/// Framebuffer creation: ADDFB, ADDFB2 and CREATE_FB (0x1002) share one set of
+/// checks (Linux framebuffer_check + drm_gem_fb_size_check), and the render
+/// node takes the DRM_RENDER_ALLOW ioctls only.
+unsafe fn fbargs_cases(fd: c_int) -> i32 {
+    const ADDFB: c_ulong = 0xC01C64AE;
+    const CREATE_FB: c_ulong = 0x1002;
+    const EACCES: c_int = 13;
+    let mut fails = 0;
+    let mut check = |name: &[u8], ok: bool| if !report(name, ok) { fails += 1; };
+    let mut cd = DrmModeCreateDumb::default();
+    cd.width = 128; cd.height = 128; cd.bpp = 32;
+    if ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut cd as *mut _) != 0 { report(b"FBARGS_CREATE_DUMB", false); return 1; }
+    let (h, p) = (cd.handle, cd.pitch);
+
+    // drm_mode_fb_cmd: fb_id, width, height, pitch, bpp, depth, handle
+    let addfb = |f: c_int, w: u32, ht: u32, pitch: u32, bpp: u32, depth: u32, handle: u32| -> c_int {
+        let mut c = [0u32, w, ht, pitch, bpp, depth, handle];
+        if ioctl(f, ADDFB, c.as_mut_ptr()) != 0 { return errno(); }
+        if c[0] == 0 || !rmfb(f, c[0]) { return -1; }
+        0
+    };
+    check(b"ADDFB_VALID", addfb(fd, 128, 128, p, 32, 24, h) == 0 && addfb(fd, 128, 128, p, 32, 32, h) == 0
+        && addfb(fd, 64, 32, p, 32, 24, h) == 0);
+    check(b"ADDFB_LARGER_THAN_BUFFER_REFUSED", addfb(fd, 128, 256, p, 32, 24, h) == EINVAL
+        && addfb(fd, 256, 128, p * 2, 32, 24, h) == EINVAL && addfb(fd, 16384, 16384, 65536, 32, 24, h) == EINVAL);
+    check(b"ADDFB_SIZE_LIMITS_REFUSED", addfb(fd, 0, 128, p, 32, 24, h) == EINVAL && addfb(fd, 128, 0, p, 32, 24, h) == EINVAL
+        && addfb(fd, 128, u32::MAX, p, 32, 24, h) == EINVAL && addfb(fd, 1 << 30, 128, p, 32, 24, h) == EINVAL);
+    check(b"ADDFB_PITCH_REFUSED", addfb(fd, 128, 64, p - 4, 32, 24, h) == EINVAL && addfb(fd, 128, 64, 0, 32, 24, h) == EINVAL
+        && addfb(fd, 128, 64, u32::MAX, 32, 24, h) == EINVAL);
+    check(b"ADDFB_FORMAT_REFUSED", addfb(fd, 128, 64, p, 24, 24, h) == EINVAL && addfb(fd, 128, 64, p, 0, 0, h) == EINVAL);
+    check(b"ADDFB_UNKNOWN_HANDLE_REFUSED", addfb(fd, 64, 64, 256, 32, 24, 0) != 0 && addfb(fd, 64, 64, 256, 32, 24, h + 1000) != 0);
+
+    let addfb2 = |w: u32, ht: u32, fourcc: u32, pitch: u32, offset: u32| -> c_int {
+        let mut f = DrmModeFbCmd2::default();
+        f.width = w; f.height = ht; f.pixel_format = fourcc;
+        f.handles[0] = h; f.pitches[0] = pitch; f.offsets[0] = offset;
+        if ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut f as *mut _) != 0 { return errno(); }
+        if f.fb_id == 0 || !rmfb(fd, f.fb_id) { return -1; }
+        0
+    };
+    check(b"ADDFB2_OFFSET_INSIDE_FITS", addfb2(128, 64, DRM_FORMAT_XRGB8888, p, p * 64) == 0);
+    check(b"ADDFB2_OFFSET_REFUSED", addfb2(128, 64, DRM_FORMAT_XRGB8888, p, p * 65) == EINVAL
+        && addfb2(128, 64, DRM_FORMAT_XRGB8888, p, u32::MAX - 3) == EINVAL);
+    check(b"ADDFB2_UNKNOWN_FORMAT_REFUSED", addfb2(64, 64, 0x5A5A_5A5A, p, 0) == EINVAL && addfb2(64, 64, 0, p, 0) == EINVAL);
+    check(b"ADDFB2_PITCH_REFUSED", addfb2(128, 64, DRM_FORMAT_XRGB8888, 0, 0) == EINVAL
+        && addfb2(128, 64, DRM_FORMAT_XRGB8888, 256, 0) == EINVAL);
+    destroy_dumb(fd, h);
+
+    let dumb = |w: u32, ht: u32, bpp: u32| {
+        let mut c = DrmModeCreateDumb::default();
+        c.width = w; c.height = ht; c.bpp = bpp;
+        if ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut c as *mut _) != 0 { return errno(); }
+        destroy_dumb(fd, c.handle);
+        0
+    };
+    check(b"CREATE_DUMB_SIZE_REFUSED", dumb(65536, 65536, 32) == EINVAL && dumb(1 << 30, 4, 32) == EINVAL
+        && dumb(0, 64, 32) == EINVAL && dumb(64, 0, 32) == EINVAL && dumb(64, 64, 0) == EINVAL);
+
+    let mut c = [64u32, 64, DRM_FORMAT_XRGB8888, 0, 0, 0];
+    let made = ioctl(fd, CREATE_FB, c.as_mut_ptr()) == 0 && c[3] != 0 && c[5] != 0;
+    let mut ok = made;
+    if made {
+        let m = map_at(fd, 64 * 64 * 4, c[5] as u64);
+        ok = m as isize != MAP_FAILED_P;
+        if ok { *(m as *mut u32).add(64 * 64 - 1) = 0x55; munmap(m, 64 * 64 * 4); }
+        ok &= rmfb(fd, c[3]);
+    }
+    check(b"CREATE_FB_VALID_MAPS", ok);
+    let mut c = [65536u32, 65536, DRM_FORMAT_XRGB8888, 0, 0, 0];
+    let mut z = [0u32, 64, DRM_FORMAT_XRGB8888, 0, 0, 0];
+    check(b"CREATE_FB_SIZE_REFUSED", ioctl(fd, CREATE_FB, c.as_mut_ptr()) != 0 && ioctl(fd, CREATE_FB, z.as_mut_ptr()) != 0);
+
+    let r = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
+    if r < 0 { report_skip(b"RENDER_NODE_KMS_REFUSED"); report_skip(b"RENDER_NODE_ALLOWED"); return fails; }
+    let eacces = |rc: c_int| rc != 0 && errno() == EACCES;
+    let mut cd = DrmModeCreateDumb::default();
+    cd.width = 64; cd.height = 64; cd.bpp = 32;
+    let mut res = [0u64; 8];
+    let mut fb2 = DrmModeFbCmd2::default();
+    let mut id = 0u32;
+    let mut c = [64u32, 64, DRM_FORMAT_XRGB8888, 0, 0, 0];
+    let ok = eacces(ioctl(r, DRM_IOCTL_MODE_CREATE_DUMB, &mut cd as *mut _))
+        && eacces(ioctl(r, 0xC04064A0, res.as_mut_ptr())) // GETRESOURCES
+        && addfb(r, 64, 64, 256, 32, 24, 1) == EACCES
+        && eacces(ioctl(r, DRM_IOCTL_MODE_ADDFB2, &mut fb2 as *mut _))
+        && eacces(ioctl(r, DRM_IOCTL_MODE_RMFB, &mut id as *mut u32))
+        && eacces(ioctl(r, DRM_IOCTL_SET_MASTER_T, 0usize))
+        && eacces(ioctl(r, CREATE_FB, c.as_mut_ptr()));
+    check(b"RENDER_NODE_KMS_REFUSED", ok);
+    let mut cap = [0x5u64, 0]; // DRM_CAP_PRIME
+    let mut ver = [0u64; 8];
+    let mut so = [0u32; 2];
+    let ok = ioctl(r, 0xC010640C, cap.as_mut_ptr()) == 0 && ioctl(r, 0xC0406400, ver.as_mut_ptr()) == 0
+        && ioctl(r, 0xC00864BF, so.as_mut_ptr()) == 0 && so[0] != 0 && ioctl(r, 0xC00864C0, so.as_mut_ptr()) == 0;
+    check(b"RENDER_NODE_ALLOWED", ok);
+    close(r);
+    fails
 }
 
 unsafe fn dumb_fb(fd: c_int, w: u32, h: u32) -> (u32, u32) {
@@ -1964,6 +2063,11 @@ unsafe fn fbtoken_cases(fd: c_int) -> i32 {
     } else {
         munmap(q, 4096);
         report(b"FBTOKEN_MASTER_MAPS", true);
+        // No page past the end of the framebuffer (none is 1 GiB large).
+        let q = map_at(fd, 1 << 30, 0);
+        let refused = q as isize == MAP_FAILED_P;
+        if !refused { munmap(q, 1 << 30); }
+        if !report(b"FBTOKEN_LENGTH_BOUNDED", refused) { fails += 1; }
     }
     ioctl(fd, DRM_IOCTL_DROP_MASTER_T, 0usize);
     fails
@@ -1976,28 +2080,16 @@ unsafe fn fbtoken_cases(fd: c_int) -> i32 {
 /// with a short struct still fills bo_handle (offset 8) and zero-fills the
 /// missing tail; a GETPARAM short of its value pointer fails like a null
 /// pointer, not as an unknown ioctl.
-/// write(2) to the card node with the largest legal count: the kernel bounces
-/// at most the framebuffer, so it must not fail with ENOMEM (it used to try to
-/// reserve the whole count) and returns the bytes it copied (<= fb size).
-unsafe fn hugewrite_case(fd: c_int) -> i32 {
-    const HUGE: usize = 0x7fff_f000;
-    const MAP_PRIVATE: c_int = 0x2;
-    const MAP_NORESERVE: c_int = 0x4000;
-    let (h, fb) = dumb_fb(fd, 256, 128);
-    if fb == 0 { report_skip(b"DRM_WRITE_HUGE"); if h != 0 { destroy_dumb(fd, h); } return 0; }
-    let p = mmap(core::ptr::null_mut(), HUGE, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if p as isize <= 0 { report_skip(b"DRM_WRITE_HUGE"); rmfb(fd, fb); destroy_dumb(fd, h); return 0; }
-    let n = write(fd, p, HUGE);
-    let e = errno();
+/// A DRM node has no write(2): EINVAL whatever the count, on both nodes.
+unsafe fn write_case(fd: c_int) -> i32 {
+    let buf = [0u8; 64];
     let mut fails = 0;
-    // EIO: the scanout framebuffer has no CPU-addressable backing (a scattered
-    // or host-only buffer), so there is nothing to copy into.
-    if n < 0 && e == 5 { report_skip(b"DRM_WRITE_HUGE"); }
-    else if !report_errno(b"DRM_WRITE_HUGE", n > 0 && (n as usize) <= 64 << 20, e) { fails += 1; }
-    munmap(p, HUGE);
-    rmfb(fd, fb);
-    destroy_dumb(fd, h);
+    let refused = |f: c_int, n: usize| { let r = write(f, buf.as_ptr() as *const c_void, n); r == -1 && errno() == EINVAL };
+    if !report(b"DRM_WRITE_REFUSED", refused(fd, 64) && refused(fd, 1)) { fails += 1; }
+    let r = open(b"/dev/dri/renderD128\0".as_ptr(), O_RDWR);
+    if r < 0 { report_skip(b"DRM_WRITE_RENDER_REFUSED"); return fails; }
+    if !report(b"DRM_WRITE_RENDER_REFUSED", refused(r, 64)) { fails += 1; }
+    close(r);
     fails
 }
 
@@ -5275,7 +5367,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     }
     // Lane kbound2: write(2) of a 2 GiB buffer copies at most the framebuffer.
     {
-        failures += hugewrite_case(fd);
+        failures += write_case(fd);
     }
     if force_scatter {
         gp_in(fd, VIRTGPU_PARAM_LEANDROS_SCATTER, 4);
