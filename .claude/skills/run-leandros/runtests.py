@@ -840,6 +840,8 @@ SUITES = {
     # Wakeup latency of every blocking path (lane wakeup): fork+wait, pipe/socket/poll/epoll RTT,
     # futex, signal, nanosleep, affinity. Fails on tick-quantised (>= ~2 ms) wakes.
     "wakelat": ["/bin/wakelat"],
+    # Boot self test of keyed poll wakes: a colliding key wakes nobody, the real one does (own boot: sched.keyselftest=1).
+    "keysel": ["/bin/sh -c 'i=0; while [ $i -lt 90 ]; do dmesg | grep -q \"KEYSELFTEST. result=\" && break; sleep 1; i=$((i+1)); done; dmesg | grep KEYSELFTEST; dmesg | grep -q \"KEYSELFTEST. result=PASS\"'"],
     # Scheduler fairness / latency across CPUs (lane starvefix): relative-lag migration must keep CPU hogs fair
     # (schedstress fair), wakes prompt, and no spinner starved.
     "starve": ["/bin/schedstress short fair", "/bin/schedstress short pinstarve", "/bin/schedstress short nicemig", "/bin/schedstress short pullchurn", "/bin/schedstress short pullchurn2", "/bin/schedstress short twowake", "/bin/schedstress short heavylone", "/bin/schedstress short cputime", "/bin/schedstress short pingpong", "/bin/wakelat", "/bin/polltest", "/bin/smpwaketest"],
@@ -2268,6 +2270,8 @@ def main(argv, _claimed=False):
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
+    if "keysel" in suites and cmdline is None:
+        cmdline = "sched.keyselftest=1"
     if "pidnszap" in suites and cmdline is None:
         cmdline = "pidns.zaptest=1"
     if "vrr" in suites and cmdline is None:
