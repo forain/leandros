@@ -27,19 +27,7 @@ pub struct PciDevice {
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn pci_read_config(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    let address = ((bus as u32) << 16) | ((dev as u32) << 11) |
-                  ((func as u32) << 8) | ((offset as u32) & 0xFC) | 0x8000_0000;
-    let mut val: u32;
-    core::arch::asm!(
-        "mov dx, 0xCF8",
-        "out dx, eax",
-        "mov dx, 0xCFC",
-        "in eax, dx",
-        inout("eax") address => val,
-        out("dx") _,
-        options(nomem, nostack)
-    );
-    val
+    PciFunction::new(bus, dev, func).legacy((offset & 0xFC) as u16, 4, None)
 }
 
 static mut PCI_ECAM_BASE: usize = 0;
@@ -243,22 +231,7 @@ pub unsafe fn pci_write_config_16(bus: u8, dev: u8, func: u8, offset: u8, val: u
 
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn pci_write_config_32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
-    let address = ((bus as u32) << 16) | ((dev as u32) << 11) |
-                  ((func as u32) << 8) | ((offset as u32) & 0xFC) | 0x8000_0000;
-    core::arch::asm!(
-        "mov dx, 0xCF8",
-        "out dx, eax",
-        "mov eax, edi",
-        "mov dx, 0xCFC",
-        "out dx, eax",
-        // eax is overwritten with the data dword: declare it clobbered, or
-        // LLVM reuses it as the address of the next config access (a BAR
-        // sizing read-back then hit bus 255 and read all-ones).
-        inout("eax") address => _,
-        in("edi") val,
-        out("dx") _,
-        options(nomem, nostack)
-    );
+    PciFunction::new(bus, dev, func).legacy((offset & 0xFC) as u16, 4, Some(val));
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -564,9 +537,11 @@ pub fn find_by_class(class: u8, subclass: u8, prog_if: u8) -> Vec<PciDevice> {
 // ECAM with a legacy fallback, capability walkers, BAR sizing, command bits.
 // ════════════════════════════════════════════════════════════════════════════
 
-/// Serialises legacy 0xCF8/0xCFC accesses made through [`PciFunction`]: the
-/// address/data pair is two port writes and must not interleave across CPUs.
-/// IRQ-safe (an interrupt handler may read config space).
+/// Serialises legacy 0xCF8/0xCFC accesses: the address/data pair is two port
+/// accesses and must not interleave across CPUs, or with an interrupt handler
+/// that reads config space (the lock masks interrupts). Every user of the
+/// ports goes through [`PciFunction::legacy`], except the last step of a
+/// kexec, which runs alone (kexec/devreset.rs).
 #[cfg(target_arch = "x86_64")]
 static LEGACY_CFG: sched::ksync::KSpinLock<()> = sched::ksync::KSpinLock::new(());
 
@@ -711,15 +686,16 @@ impl PciFunction {
             | ((self.func as u32) << 8) | (off as u32 & 0xFC);
         let port = 0xCFCu16 + (off & 3);
         let _g = LEGACY_CFG.lock();
+        // No `nomem`: the compiler must keep the port accesses between lock and unlock.
         unsafe {
-            core::arch::asm!("out dx, eax", in("dx") 0xCF8u16, in("eax") addr, options(nomem, nostack));
+            core::arch::asm!("out dx, eax", in("dx") 0xCF8u16, in("eax") addr, options(nostack));
             match (size, write) {
-                (1, None) => { let v: u8; core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack)); v as u32 }
-                (2, None) => { let v: u16; core::arch::asm!("in ax, dx", out("ax") v, in("dx") port, options(nomem, nostack)); v as u32 }
-                (_, None) => { let v: u32; core::arch::asm!("in eax, dx", out("eax") v, in("dx") 0xCFCu16, options(nomem, nostack)); v }
-                (1, Some(w)) => { core::arch::asm!("out dx, al", in("dx") port, in("al") w as u8, options(nomem, nostack)); 0 }
-                (2, Some(w)) => { core::arch::asm!("out dx, ax", in("dx") port, in("ax") w as u16, options(nomem, nostack)); 0 }
-                (_, Some(w)) => { core::arch::asm!("out dx, eax", in("dx") 0xCFCu16, in("eax") w, options(nomem, nostack)); 0 }
+                (1, None) => { let v: u8; core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nostack)); v as u32 }
+                (2, None) => { let v: u16; core::arch::asm!("in ax, dx", out("ax") v, in("dx") port, options(nostack)); v as u32 }
+                (_, None) => { let v: u32; core::arch::asm!("in eax, dx", out("eax") v, in("dx") 0xCFCu16, options(nostack)); v }
+                (1, Some(w)) => { core::arch::asm!("out dx, al", in("dx") port, in("al") w as u8, options(nostack)); 0 }
+                (2, Some(w)) => { core::arch::asm!("out dx, ax", in("dx") port, in("ax") w as u16, options(nostack)); 0 }
+                (_, Some(w)) => { core::arch::asm!("out dx, eax", in("dx") 0xCFCu16, in("eax") w, options(nostack)); 0 }
             }
         }
     }
@@ -727,8 +703,9 @@ impl PciFunction {
     fn access(&self, off: u16, size: u8, write: Option<u32>) -> u32 {
         let ones = match size { 1 => 0xFF, 2 => 0xFFFF, _ => 0xFFFF_FFFF };
         if off >= 0x1000 || (off as u32) % size as u32 != 0 { return ones; }
-        // x86_64: legacy for the first 256 bytes (always present; the path
-        // every existing driver uses), ECAM above. aarch64: ECAM always.
+        // x86_64: legacy for the first 256 bytes, ECAM above, as Linux
+        // (`raw_pci_read`). Not ECAM for both: sizing a BAR moves it for a
+        // moment, and it can then cover the ECAM window. aarch64: ECAM always.
         #[cfg(target_arch = "x86_64")]
         if off < 0x100 && self.segment == 0 { return self.legacy(off, size, write); }
         #[cfg(target_arch = "aarch64")]
