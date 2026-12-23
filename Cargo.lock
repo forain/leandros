@@ -203,6 +203,7 @@ dependencies = [
  "kmod-fs",
  "kmod-rt",
  "mm",
+ "sched",
  "spin",
 ]
 
