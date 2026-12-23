@@ -109,6 +109,8 @@ struct Fake {
     ptk: Option<[u8; 16]>,
     gtks: Vec<(u8, usize)>,
     ptk_refused: bool,
+    gtk_refused: bool,
+    eapol_sent: u32,
     ap_counter: u64,
     igtk: Option<(u16, [u8; 16], u64)>,
     port: bool,
@@ -124,7 +126,7 @@ impl Fake {
         Fake {
             air: Air { cfg, sae: None, pmk, sta_rsne: vec![], ptk: None, an, msg4_seen: false, mic_failures: 0 },
             q_mgmt: VecDeque::new(), q_hs: VecDeque::new(), clock: 1000, abort_after_join: false, joined: false,
-            trace: vec![], sent_mgmt: vec![], ptk: None, gtks: vec![], ptk_refused: false, ap_counter: 0, igtk: None, port: false, assoc: None,
+            trace: vec![], sent_mgmt: vec![], ptk: None, gtks: vec![], ptk_refused: false, gtk_refused: false, eapol_sent: 0, ap_counter: 0, igtk: None, port: false, assoc: None,
             rnd: Box::new(rng(0x5eed)),
         }
     }
@@ -181,7 +183,8 @@ impl Fake {
         self.q_hs.push_back(HsRx::Eapol(e));
     }
     /// A group-key handshake message 1 (GTK id 2) from the AP, after the connection.
-    fn group_msg1(&self, key: [u8; 16]) -> Vec<u8> {
+    fn group_msg1(&self, key: [u8; 16]) -> Vec<u8> { self.group_msg1_at(key, 3) }
+    fn group_msg1_at(&self, key: [u8; 16], counter: u64) -> Vec<u8> {
         let ptk = self.air.ptk.as_ref().unwrap();
         let mut kd = vec![0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x02, 0x00];
         kd.extend_from_slice(&key);
@@ -189,7 +192,7 @@ impl Fake {
         while kd.len() % 8 != 0 || kd.len() < 16 { kd.push(0); }
         let wrapped = wc::aes_key_wrap(&ptk.kek, &kd);
         let flags = key_info::ACK | key_info::MIC | key_info::SECURE | key_info::ENCRYPTED_KEY_DATA;
-        let mut m = wc::build_eapol_key(2, self.akm_version() | flags, 16, &3u64.to_be_bytes(), &[0; 32], &wrapped);
+        let mut m = wc::build_eapol_key(2, self.akm_version() | flags, 16, &counter.to_be_bytes(), &[0; 32], &wrapped);
         wc::eapol_set_mic(&ptk.kck, &mut m);
         self.eth(m)
     }
@@ -252,6 +255,7 @@ impl StaHw for Fake {
     fn tx_eapol(&mut self, eth: &[u8]) -> Result<bool, StaFail> {
         assert_eq!(&eth[0..6], &AP, "to the AP");
         assert_eq!(&eth[6..12], &STA);
+        self.eapol_sent += 1;
         self.on_msg2_or_4(&eth[14..]);
         Ok(true)
     }
@@ -269,7 +273,12 @@ impl StaHw for Fake {
     fn install_ptk(&mut self, tk: [u8; 16]) -> Result<(), StaFail> {
         if self.ptk_refused { return Err(StaFail::new(FailKind::Other, "refused")); }
         self.ptk = Some(tk); self.t("ptk"); Ok(()) }
-    fn install_gtk(&mut self, id: u8, key: &[u8], _rsc: [u8; 8]) -> Result<(), StaFail> { self.gtks.push((id, key.len())); self.t("gtk"); Ok(()) }
+    fn install_gtk(&mut self, id: u8, key: &[u8], _rsc: [u8; 8]) -> Result<(), StaFail> {
+        if self.gtk_refused { return Err(StaFail::new(FailKind::FwError, "group key")); }
+        self.gtks.push((id, key.len()));
+        self.t("gtk");
+        Ok(())
+    }
     fn install_igtk(&mut self, id: u16, key: [u8; 16], ipn: u64) -> Result<(), StaFail> { self.igtk = Some((id, key, ipn)); self.t("igtk"); Ok(()) }
     fn set_port(&mut self, a: bool) { self.port = a; self.t(if a { "port_open" } else { "port_close" }); }
 }
@@ -641,6 +650,25 @@ fn group_rekey_after_completion_installs_the_new_gtk() {
     assert!(on_eapol(&mut hw, &mut sess, &m).is_none());
     assert_eq!(hw.gtks, [(2u8, 16usize)]);
     assert!(sess.sup.is_some(), "the supplicant is kept for the next rekey");
+}
+
+#[test]
+fn a_refused_group_key_leaves_the_link_and_is_installed_when_repeated() {
+    let (mut hw, mut sess) = connected(Sec::Psk);
+    hw.gtks.clear();
+    hw.eapol_sent = 0;
+    hw.gtk_refused = true;
+    let m = hw.group_msg1([0x55; 16]);
+    assert!(on_eapol(&mut hw, &mut sess, &m).is_none());
+    assert!(hw.gtks.is_empty());
+    assert_eq!(hw.eapol_sent, 0, "no answer, so that the AP repeats the message");
+    hw.gtk_refused = false;
+    for counter in 4..6 {
+        let m = hw.group_msg1_at([0x55; 16], counter);
+        assert!(on_eapol(&mut hw, &mut sess, &m).is_none());
+    }
+    assert_eq!(hw.gtks, [(2u8, 16usize)], "once");
+    assert_eq!(hw.eapol_sent, 2);
 }
 
 #[test]

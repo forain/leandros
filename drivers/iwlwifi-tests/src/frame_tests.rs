@@ -706,10 +706,17 @@ fn amsdu_subframes_are_checked() {
     assert_eq!(count(&good), 2);
     let second = 26 + 28; // 14 + 8 + 6 bytes, already a multiple of 4
     assert_eq!(good[second..second + 6], OWN);
-    // A subframe for a group is fine, one for another station spoils all of them.
+    // A subframe for a group is fine, one for another station is left out, wherever it is.
     let mut f = good.clone();
     f[second..second + 6].copy_from_slice(&BC);
     assert_eq!(count(&f), 2);
+    f[second..second + 6].copy_from_slice(&PEER);
+    let mut got = Vec::new();
+    assert_eq!(amsdu_to_ethernet(&f, 0, 0, &mut |e| got.push(e[..6].to_vec())), 1);
+    assert_eq!(got, [OWN]);
+    let mut f = good.clone();
+    f[26..32].copy_from_slice(&PEER);
+    assert_eq!(count(&f), 1);
     f[second..second + 6].copy_from_slice(&PEER);
     assert_eq!(count(&f), 0);
     // A plain MSDU with the A-MSDU bit; a group addressed A-MSDU.
