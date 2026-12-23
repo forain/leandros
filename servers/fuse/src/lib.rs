@@ -603,7 +603,7 @@ pub fn unmount(prefix: &str, force: bool) -> isize {
         if let Some(sv) = sv { sv.drop_caches(); }
         send_destroy_wait(ci, None);
     }
-    vfs_server::unregister_mount(prefix);
+    vfs_server::unregister_mount(prefix, p);
     port::close(p);
     let mut g = CONNS.lock();
     let cn = conn_mut(&mut g, ci).unwrap();

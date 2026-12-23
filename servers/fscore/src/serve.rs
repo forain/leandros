@@ -2178,18 +2178,15 @@ pub fn register(port: u32, s: Arc<Serve>) {
 }
 /// Global drop_caches bit 2: every mounted filesystem forgets its private metadata caches.
 pub fn drop_block_caches() {
-    let v: Vec<Arc<Serve>> = SERVES.read().values().cloned().collect();
-    for s in v { s.fs.drop_block_caches(); }
+    for s in all() { s.fs.drop_block_caches(); }
 }
 /// drop_caches bit 2, dentry/inode half over every mount: entries freed.
 pub fn shrink_names_all() -> usize {
-    let v: Vec<Arc<Serve>> = SERVES.read().values().cloned().collect();
-    v.iter().map(|s| s.shrink_names()).sum()
+    all().map(|s| s.shrink_names()).sum()
 }
 /// drop_caches bit 2, filesystem metadata half over every mount: (dropped, kept) slots.
 pub fn shrink_fs_all() -> (usize, usize) {
-    let v: Vec<Arc<Serve>> = SERVES.read().values().cloned().collect();
-    v.iter().fold((0, 0), |a, s| { let r = s.shrink_fs(); (a.0 + r.0, a.1 + r.1) })
+    all().fold((0, 0), |a, s| { let r = s.shrink_fs(); (a.0 + r.0, a.1 + r.1) })
 }
 pub fn unregister(port: u32) {
     // Out of the registry first (no new note can reach it), then the generation, then the memo purge waits out the
@@ -2200,7 +2197,9 @@ pub fn unregister(port: u32) {
     drop(old);
 }
 /// Every registered mount's `Serve` (periodic write-back walks them).
-pub fn all() -> Vec<Arc<Serve>> { SERVES.read().values().cloned().collect() }
+pub fn all() -> impl Iterator<Item = Arc<Serve>> {
+    crate::room::gather(|| SERVES.read(), |g| g.len(), |g, l| for s in g.values() { l.push(s.clone()); }).into_iter()
+}
 /// True when `port` has a registered `Serve` (no Arc clone: read hot path).
 pub fn has(port: u32) -> bool { SERVES.read().get(port).is_some() }
 /// Run `f` on the direct-capable `Serve` of `port` (an `Arc` clone; the registry lock is not held during `f`).

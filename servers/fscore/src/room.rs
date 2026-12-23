@@ -37,6 +37,45 @@ pub fn lock_room<T>(m: &Mutex<Vec<T>>, n: usize) -> Result<MutexGuard<'_, Vec<T>
     }
 }
 
+/// A list of any length in blocks of at most 32 KiB, which the heap waits for and always gives.
+pub struct Long<T>(Vec<Vec<T>>);
+impl<T> Long<T> {
+    const PIECE: usize = { let n = (32 << 10) / core::mem::size_of::<T>(); if n == 0 { 1 } else { n } };
+    /// Empty, with room for `n` entries.
+    pub fn with_room(n: usize) -> Self {
+        Long((0..n.div_ceil(Self::PIECE)).map(|i| Vec::with_capacity((n - i * Self::PIECE).min(Self::PIECE))).collect())
+    }
+    pub fn room(&self) -> usize { self.0.iter().map(|p| p.capacity()).sum() }
+    /// Allocates nothing while there is room.
+    pub fn push(&mut self, x: T) {
+        match self.0.iter_mut().find(|p| p.len() < p.capacity()) {
+            Some(p) => p.push(x),
+            None => { let mut p = Vec::with_capacity(Self::PIECE); p.push(x); self.0.push(p); }
+        }
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &T> { self.0.iter().flatten() }
+}
+impl<T> FromIterator<T> for Long<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(i: I) -> Self { let mut l = Long(Vec::new()); for x in i { l.push(x); } l }
+}
+impl<T> IntoIterator for Long<T> {
+    type Item = T;
+    type IntoIter = core::iter::Flatten<alloc::vec::IntoIter<Vec<T>>>;
+    fn into_iter(self) -> Self::IntoIter { self.0.into_iter().flatten() }
+}
+
+/// What `fill` puts into a list under the lock that `lock` takes: `count` entries at most. The list's memory is taken without the lock.
+pub fn gather<T, G>(lock: impl Fn() -> G, count: impl Fn(&G) -> usize, fill: impl FnOnce(&mut G, &mut Long<T>)) -> Long<T> {
+    let mut l = Long::with_room(0);
+    loop {
+        let mut g = lock();
+        let n = count(&g);
+        if n <= l.room() { fill(&mut g, &mut l); return l; }
+        drop(g);
+        l = Long::with_room(n + n / 8);
+    }
+}
+
 /// `v.push(x)`, or ENOMEM.
 pub fn push<T>(v: &mut Vec<T>, x: T) -> Result<(), i32> {
     v.try_reserve(1).map_err(|_| ENOMEM)?;
@@ -141,6 +180,46 @@ mod tests {
             assert_eq!(p, g.as_ptr());
         }
         assert!(m.lock().iter().copied().eq(0..3000));
+    }
+
+    /// The flat part takes 64 entries, the 65th goes to the tree, and a place that becomes free is used again.
+    #[test]
+    fn table_at_its_flat_size() {
+        let mut t = Table::new();
+        for k in 0..64u32 { assert_eq!(t.insert(k, k), None); }
+        assert_eq!((t.flat.len(), t.more.len(), t.len()), (64, 0, 64));
+        assert!(t.get(64).is_none() && t.get_mut(64).is_none() && t.remove(64).is_none());
+        assert_eq!(t.insert(64, 64), None);
+        assert_eq!((t.flat.len(), t.more.len(), t.len()), (64, 1, 65));
+        assert_eq!((t.get(63), t.get(64)), (Some(&63), Some(&64)));
+        assert_eq!((t.insert(64, 1), t.insert(63, 2)), (Some(64), Some(63)));
+        *t.get_mut(64).unwrap() = 7;
+        assert_eq!(t.remove(0), Some(0));
+        assert_eq!((t.insert(65, 65), t.get(64), t.flat.len(), t.more.len()), (None, Some(&7), 64, 1));
+        assert_eq!((t.remove(64), t.remove(64), t.len()), (Some(7), None, 64));
+        assert_eq!(t.values().count(), 64);
+    }
+
+    #[test]
+    fn long_lists_are_in_blocks() {
+        const P: usize = (32 << 10) / 8;
+        for (n, blocks) in [(0, 0), (1, 1), (P, 1), (P + 1, 2), (2 * P, 2), (2 * P + 1, 3)] {
+            let mut l = Long::<u64>::with_room(n);
+            assert_eq!((l.0.len(), l.room()), (blocks, n));
+            for i in 0..n { l.push(i as u64); }
+            assert_eq!((l.0.len(), l.room()), (blocks, n));
+            l.push(n as u64); // beyond the room
+            assert!(l.0.iter().all(|p| p.capacity() <= P) && l.iter().copied().eq(0..=n as u64));
+            assert!(l.into_iter().eq(0..=n as u64));
+        }
+    }
+
+    /// The table may grow between the count and the lock: `gather` starts again.
+    #[test]
+    fn gather_takes_all() {
+        let (m, first) = (Mutex::new((0..10u32).collect::<Vec<_>>()), core::cell::Cell::new(true));
+        let l = gather(|| { let mut g = m.lock(); if !first.replace(false) && g.len() < 30 { g.extend(10..30); } g }, |g| g.len(), |g, l| for x in g.iter() { l.push(*x); });
+        assert!(l.into_iter().eq(0..30));
     }
 
     #[test]

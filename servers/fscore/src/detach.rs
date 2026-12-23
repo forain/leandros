@@ -11,6 +11,8 @@ use alloc::{collections::BTreeMap, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
 
+use crate::room::gather;
+
 pub trait Detached: Send + Sync {
     /// IPC port of the detached mount.
     fn port(&self) -> u32;
@@ -53,20 +55,27 @@ pub fn finalizing_end(dev: Option<usize>) {
     if let Some(d) = dev { let mut f = FINALIZING.lock(); if let Some(i) = f.iter().position(|x| *x == d) { f.remove(i); } }
 }
 
-/// Finish the detached mounts nothing holds any more. Sleeps.
+/// Finish the detached mounts nothing holds any more, a few at a time: the lists do not grow with their number. Sleeps.
 pub fn reap() {
-    if count() == 0 { return; }
-    let done: Vec<Arc<dyn Detached>> = {
-        let mut g = LIST.lock();
-        let mut out = Vec::new();
-        let mut fin = FINALIZING.lock();
-        g.retain(|_, e| if !e.busy() {
-            if let Some(d) = e.dev() { fin.push(d); }
-            out.push(e.clone()); false } else { true });
-        N.store(g.len(), Ordering::Relaxed);
-        out
-    };
-    for e in done { e.finalize(); finalizing_end(e.dev()); }
+    const BATCH: usize = 64;
+    let mut done: Vec<Arc<dyn Detached>> = Vec::new();
+    while count() != 0 {
+        done.reserve_exact(BATCH);
+        {
+            let mut g = LIST.lock();
+            let mut fin = FINALIZING.lock();
+            g.retain(|_, e| {
+                if done.len() == BATCH || e.busy() { return true; }
+                if let Some(d) = e.dev() { fin.push(d); }
+                done.push(e.clone());
+                false
+            });
+            N.store(g.len(), Ordering::Relaxed);
+        }
+        let last = done.len() < BATCH;
+        for e in done.drain(..) { e.finalize(); finalizing_end(e.dev()); }
+        if last { return; }
+    }
 }
 
 static KICK: AtomicUsize = AtomicUsize::new(0);
@@ -81,6 +90,12 @@ pub fn kick() {
 }
 
 /// Ports of every detached mount (sync(2) walks them too: their dirty data is still live).
-pub fn ports() -> Vec<u32> { if count() == 0 { return Vec::new(); } LIST.lock().keys().copied().collect() }
+pub fn ports() -> impl Iterator<Item = u32> {
+    gather(|| LIST.lock(), |g| g.len(), |g, l| for p in g.keys() { l.push(*p); }).into_iter()
+}
+/// Is the mount on `port` a detached one?
+pub fn has(port: u32) -> bool { count() != 0 && LIST.lock().contains_key(&port) }
 /// One line per detached mount, for the leak dump.
-pub fn dump() -> Vec<(u32, bool)> { LIST.lock().iter().map(|(p, e)| (*p, e.busy())).collect() }
+pub fn dump() -> impl Iterator<Item = (u32, bool)> {
+    gather(|| LIST.lock(), |g| g.len(), |g, l| for (p, e) in g.iter() { l.push((*p, e.busy())); }).into_iter()
+}

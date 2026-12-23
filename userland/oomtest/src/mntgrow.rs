@@ -1,4 +1,4 @@
-//! `oomtest mntgrow user|ns|host|perm` (lane mountgrow): the tables behind mounts and fanotify permission events grow while the kernel
+//! `oomtest mntgrow user|ns|host|perm|mid|race` (lane mountgrow): the tables behind mounts and fanotify permission events grow while the kernel
 //! refuses every heap block above 32 KiB (boot knob `kmem.failinj=1`, `size 32769`), as it does when memory is fragmented. A mount
 //! then succeeds or is ENOMEM and leaves nothing behind; an umount always succeeds.
 //!
@@ -6,6 +6,8 @@
 //! * `ns`:   a mount namespace: binds, a recursive bind, tmpfs, open_tree, a copy of the namespace; what was refused works with memory
 //! * `host`: the initial namespace: tmpfs, devpts and self binds, and a namespace copied from it
 //! * `perm`: 700 openers wait for the answer of a fanotify group; one whose event has no place is refused at once (EPERM, as on Linux)
+//! * `mid`:  memory runs out in the middle of a namespace copy, a recursive bind and an open_tree, at every place one after the other
+//! * `race`: processes mount and unmount at once, some of them each other's mounts: no mount loses its place in the table to another one
 
 use std::ffi::{c_char, c_long, c_void, CString};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -195,6 +197,102 @@ fn host(k: Knob, t: &[CString]) -> Result<String, String> {
     r
 }
 
+/// Superblocks alive in the kernel.
+fn superblocks() -> usize {
+    std::fs::read_to_string("/proc/mntselftest").unwrap_or_default().split_whitespace().find_map(|w| w.strip_prefix("sb_count=")?.parse().ok()).unwrap_or(0)
+}
+
+/// Six tmpfs whose mount points have names of 2600 bytes: blocks from 2200 bytes on are refused after the first `n`, for n = 0, 1, ...
+/// until the call works. Each refusal leaves nothing behind.
+fn mid(k: Knob) -> Result<String, String> {
+    if unsafe { unshare(NEWNS) } != 0 { return Err(format!("unshare(NEWNS): errno {}", err())); }
+    mnt(&c("none"), &c("/"), "", REC | PRIVATE);
+    let (base, sbs) = (listed(), superblocks());
+    let long: Vec<CString> = (0..6).map(|i| c(&format!("{DIR}/{i}{}", format!("/{}", "n".repeat(199)).repeat(13)))).collect();
+    for p in &long {
+        std::fs::create_dir_all(p.to_str().unwrap()).map_err(|e| format!("mkdir: {e}"))?;
+        let e = mnt(&c("none"), p, "tmpfs", 0);
+        if e != 0 { return Err(format!("tmpfs: errno {e}")); }
+    }
+    let copy = c("/tmp/mntgrow.r");
+    let mut said = Vec::new();
+    for what in ["namespace copy", "rbind", "open_tree"] {
+        let (mounts, before) = (listed(), superblocks());
+        let mut n = 0;
+        loop {
+            k.cmd(&format!("size 2200 {n}\n"));
+            let e = match what {
+                "rbind" => mnt(&c(DIR), &copy, "", BIND | REC),
+                "open_tree" => { let fd = unsafe { syscall(428, -100i64, c(DIR).as_ptr(), 0x8001u64) } as i32; if fd < 0 { err() } else { unsafe { close(fd); } 0 } }
+                _ => sys(unsafe { unshare(NEWNS) }),
+            };
+            k.off();
+            if e == 0 { break; }
+            if e != ENOMEM || n == 200 { return Err(format!("{what} with {n} blocks: errno {e}")); }
+            if (listed(), superblocks()) != (mounts, before) { return Err(format!("{what} refused after {n} blocks leaves {} mounts, {} superblocks, not {mounts}, {before}", listed(), superblocks())); }
+            n += 1;
+        }
+        if n < 6 { return Err(format!("{what} was refused at {n} places only")); }
+        if what == "rbind" {
+            if listed() != 2 * mounts - base + 1 { return Err(format!("{} mounts after the rbind of {mounts}", listed())); }
+            if unsafe { umount2(copy.as_ptr(), 2) } != 0 { return Err(format!("umount of the rbind: errno {}", err())); }
+        }
+        said.push(format!("{what} {n}"));
+    }
+    for p in &long { if unsafe { umount2(p.as_ptr(), 0) } != 0 { return Err(format!("umount: errno {}", err())); } }
+    if (listed(), superblocks()) != (base, sbs) { return Err(format!("{} mounts, {} superblocks are left, not {base}, {sbs}", listed(), superblocks())); }
+    Ok(format!("refused at every place: {}", said.join(", ")))
+}
+
+/// One process: mount, look for the mount in the kernel's table, unmount, again for 6 s. The rounds.
+fn racer(i: usize) -> Result<usize, String> {
+    let dir = format!("{DIR}/race{i}");
+    let (t, mark, t0, mut n) = (c(&dir), format!("{dir}/mark"), Instant::now(), 0);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let there = || std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default().lines().any(|l| l.split(' ').nth(4) == Some(&dir));
+    while t0.elapsed() < Duration::from_secs(6) {
+        let e = mnt(&c("none"), &t, "tmpfs", 0);
+        if e != 0 { return Err(format!("round {n}: mount: errno {e}")); }
+        std::fs::write(&mark, b"x").map_err(|e| format!("round {n}: write: {e}"))?;
+        if !there() { return Err(format!("round {n}: the mount is not in the table")); }
+        if unsafe { umount2(t.as_ptr(), 0) } != 0 { return Err(format!("round {n}: umount: errno {}", err())); }
+        match std::fs::metadata(&mark) { Err(e) if e.raw_os_error() == Some(2) => {} r => return Err(format!("round {n}: the file after the umount: {:?}", r.map(|_| ()))) }
+        n += 1;
+    }
+    if there() { return Err("the mount is still in the table".into()); }
+    Ok(n)
+}
+
+/// Two of these per directory, one mounts and the other unmounts: a mount may be gone before the call that made it returns. Overlays,
+/// because a tmpfs gets its name only when the call is nearly done.
+fn churn(i: usize) -> ! {
+    let (t, t0) = (c(&format!("{DIR}/race{}", 4 + i / 2)), Instant::now());
+    let (ovl, opt) = (c("overlay"), c(&format!("lowerdir={DIR}/src:{DIR}/low")));
+    while t0.elapsed() < Duration::from_secs(6) {
+        unsafe { if i % 2 == 0 { mount(ovl.as_ptr(), t.as_ptr(), ovl.as_ptr(), 0, opt.as_ptr() as *const c_void); } else { umount2(t.as_ptr(), 0); } }
+    }
+    unsafe { _exit(0) }
+}
+
+fn race() -> Result<String, String> {
+    for d in ["race4", "race5", "low"] { let _ = std::fs::create_dir_all(format!("{DIR}/{d}")); }
+    let (t, ovl, opt) = (c(&format!("{DIR}/race4")), c("overlay"), c(&format!("lowerdir={DIR}/src:{DIR}/low")));
+    if unsafe { mount(ovl.as_ptr(), t.as_ptr(), ovl.as_ptr(), 0, opt.as_ptr() as *const c_void) } != 0 { return Err(format!("overlay: errno {}", err())); }
+    let pids: Vec<i32> = (0..8).map(|i| {
+        let pid = unsafe { fork() };
+        if pid == 0 && i >= 4 { churn(i - 4); }
+        if pid == 0 { let code = match racer(i) { Ok(n) => { println!("  {n} rounds"); 0 } Err(e) => { println!("  racer {i}: {e}"); 1 } }; unsafe { _exit(code) } }
+        pid
+    }).collect();
+    let mut bad = 0;
+    for p in pids { let mut st = 0; unsafe { waitpid(p, &mut st, 0); } if st != 0 { bad += 1; } }
+    // What the mounters left, one over the other.
+    for i in 4..6 { let t = c(&format!("{DIR}/race{i}")); while unsafe { umount2(t.as_ptr(), 0) } == 0 {} }
+    if bad != 0 { return Err(format!("{bad} of 4 processes failed")); }
+    if listed() != 0 { return Err(format!("{} mounts are left", listed())); }
+    Ok("4 processes beside 4 that mount and unmount each other's".into())
+}
+
 const OPENERS: usize = 700;
 
 /// The openers: (refused before any answer, opened in the end). They wait for the group of the parent process.
@@ -272,16 +370,21 @@ pub fn run(what: &str) -> i32 {
     for p in &targets[..need] { let _ = std::fs::create_dir(p.to_str().unwrap()); }
     let r = match what {
         // In a child: the identity and the namespaces go with it.
-        "user" | "ns" => {
+        "user" | "ns" | "mid" => {
             let pid = unsafe { fork() };
-            if pid == 0 { let code = match if what == "ns" { ns(k, &targets) } else { user(k, &targets[..700]) } { Ok(m) => { println!("  {m}"); 0 } Err(m) => { println!("  {m}"); 1 } }; unsafe { _exit(code) } }
+            if pid == 0 {
+                let r = match what { "ns" => ns(k, &targets), "mid" => mid(k), _ => user(k, &targets[..700]) };
+                let code = match r { Ok(m) => { println!("  {m}"); 0 } Err(m) => { println!("  {m}"); 1 } };
+                unsafe { _exit(code) }
+            }
             let mut st = 0;
             unsafe { waitpid(pid, &mut st, 0); }
             if st == 0 { Ok("mounts in a namespace".to_string()) } else { Err(format!("status {st:#x}")) }
         }
         "host" => host(k, &targets),
         "perm" => perm(k),
-        _ => Err("user, ns, host or perm".into()),
+        "race" => race(),
+        _ => Err("user, ns, host, perm, mid or race".into()),
     };
     k.off();
     let _ = std::fs::remove_dir_all(DIR);

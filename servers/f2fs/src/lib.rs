@@ -9129,7 +9129,7 @@ pub fn port_of_prefix(prefix: &str) -> Option<u32> {
 }
 
 /// Is the volume mounted at `prefix` also shown at another mount point (`mount_shared`)?
-pub fn has_other_mounts(prefix: &str) -> bool { !vfs_server::alias::f2fs_mounts_of(prefix.as_bytes()).is_empty() }
+pub fn has_other_mounts(prefix: &str) -> bool { vfs_server::alias::any_f2fs_mount_of(prefix.as_bytes()) }
 
 /// True when a lazily unmounted (detached) volume still holds block device `dev_idx`: a second mount of it would run two
 /// independent instances over one device, so the mount is refused (EBUSY).
@@ -9144,7 +9144,7 @@ pub fn detach_rekey(prefix: &str) -> Option<&'static str> {
     let ms = g.iter_mut().flatten().find(|m| m.mount_prefix == prefix)?;
     // Under the lock: an alias that joined since the caller's unlocked `has_other_mounts` check keeps the volume
     // attached to its mount point (the caller leaves the shared instance instead).
-    if ms.unmounting || !vfs_server::alias::f2fs_mounts_of(prefix.as_bytes()).is_empty() { return None; }
+    if ms.unmounting || vfs_server::alias::any_f2fs_mount_of(prefix.as_bytes()) { return None; }
     // Keep the "/mnt/" family (it selects the test nid cap) when re-keying.
     let key = alloc::format!("{}/.leandros-detached/p{}", if prefix.starts_with("/mnt/") { "/mnt" } else { "" }, ms.port);
     let key: &'static str = alloc::boxed::Box::leak(key.into_boxed_str());
@@ -9168,8 +9168,8 @@ pub fn unmount(mount_point: &str) -> bool { unmount_ex(mount_point) == Some(0) }
 pub fn leave_shared(mount_point: &str) -> Option<isize> {
     let mut mounts = lock_mounts();
     let slot_idx = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point))?;
-    let others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes());
-    if others.is_empty() { return None; }
+    let mut others = vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).into_iter().peekable();
+    if others.peek().is_none() { return None; }
     // The volume's root and a volume with mounts nested inside it cannot change place.
     if mount_point == "/"
         || vfs_server::mounts().any(|e| e.prefix != mount_point && vfs_server::alias::under(e.prefix.as_bytes(), mount_point.as_bytes()))
@@ -9188,7 +9188,7 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
         if moved { return Some(0); }
     }
     // The other mounts are all gone or refused to take over: if one still stands, the volume stays.
-    if vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { None } else { Some(-16) }
+    if vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) { Some(-16) } else { None }
 }
 
 /// [`unmount`] with the errno: None = no volume is mounted at `mount_point`; Some(0) = unmounted; Some(-16) = another
@@ -9205,7 +9205,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
             let mut g = lock_mounts();
             match g.iter_mut().flatten().find(|m| m.mount_prefix == mount_point) {
                 Some(m) => {
-                    if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { return Some(-16); }
+                    if vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) { return Some(-16); }
                     m.unmounting = true;
                     Some(m.port)
                 }
@@ -9221,7 +9221,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
     };
     if let Some(slot_idx) = mounts.iter().position(|s| s.as_ref().map_or(false, |m| m.mount_prefix == mount_point)) {
         // Unreachable while `unmounting` holds new mounts off; kept as a guard. The Serve goes back OUTSIDE the lock.
-        if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() {
+        if vfs_server::alias::any_f2fs_mount_of(mount_point.as_bytes()) {
             let port = mounts[slot_idx].as_deref_mut().map(|ms| { ms.unmounting = false; ms.port });
             drop(mounts);
             if let (Some(sv), Some(port)) = (early_sv, port) { fscore::serve::register(port, sv); }
@@ -9280,7 +9280,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
             // Close IPC port (implicitly unregisters handler)
             port::close(ms.port);
             // Unregister from VFS
-            vfs_server::unregister_mount(mount_point);
+            vfs_server::unregister_mount(mount_point, ms.port);
             return Some(0);
         }
     }

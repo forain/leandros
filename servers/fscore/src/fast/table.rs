@@ -23,7 +23,7 @@ struct Slot {
 type Chunk = [core::cell::UnsafeCell<core::mem::MaybeUninit<Slot>>; CH];
 
 struct Table {
-    /// Chunks of slots, allocated under WLOCK; a slot is written only under WLOCK, before `len` publishes it.
+    /// Chunks of slots, put in place under WLOCK (`lock_slot`); a slot is written only under WLOCK, before `len` publishes it.
     chunks: [AtomicPtr<Chunk>; NCH],
     /// Newest slot (index + 1) of each port bucket.
     head:  [AtomicU32; HB],
@@ -40,6 +40,19 @@ static TABLE: Table = Table {
 
 /// Serialises bind/attach/detach only; lookups never take it.
 static WLOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+/// Take `WLOCK` with a chunk for the next slot in place. Its memory is taken without the lock.
+fn lock_slot() -> spin::MutexGuard<'static, ()> {
+    let mut spare: Option<alloc::boxed::Box<Chunk>> = None;
+    loop {
+        let g = WLOCK.lock();
+        let n = TABLE.len.load(Ordering::Relaxed);
+        if n >= CH * NCH || !TABLE.chunks[n / CH].load(Ordering::Relaxed).is_null() { return g; }
+        if let Some(c) = spare { TABLE.chunks[n / CH].store(alloc::boxed::Box::into_raw(c), Ordering::Release); return g; }
+        drop(g);
+        spare = Some(alloc::boxed::Box::new([const { core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()) }; CH]));
+    }
+}
 
 #[inline]
 fn slot_at(i: usize) -> &'static Slot {
@@ -65,7 +78,7 @@ fn latest(port: u32) -> Option<&'static Slot> {
 /// mount is gone, so a page-cache key can still be named while its pages are torn down).
 pub fn bind(port: u32, sb: SbId) {
     if port == 0 { return; }
-    let _g = WLOCK.lock();
+    let _g = lock_slot();
     if let Some(s) = latest(port) {
         if s.sb == sb.0 && s.alive.load(Ordering::Relaxed) { return; }
         s.alive.store(false, Ordering::Release);
@@ -73,13 +86,10 @@ pub fn bind(port: u32, sb: SbId) {
     push_locked(port, sb, None);
 }
 
+/// The caller holds `lock_slot`, so the chunk is there.
 fn push_locked(port: u32, sb: SbId, ops: Option<&'static dyn FastFs>) -> bool {
     let n = TABLE.len.load(Ordering::Relaxed);
     if n >= CH * NCH { return false; }
-    if TABLE.chunks[n / CH].load(Ordering::Relaxed).is_null() {
-        let c: alloc::boxed::Box<Chunk> = alloc::boxed::Box::new([const { core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()) }; CH]);
-        TABLE.chunks[n / CH].store(alloc::boxed::Box::into_raw(c), Ordering::Release);
-    }
     let hb = port as usize % HB;
     let prev = TABLE.head[hb].load(Ordering::Relaxed);
     let slot = Slot { port, sb: sb.0, prev, ops: spin::Once::new(), alive: AtomicBool::new(true) };
@@ -94,7 +104,7 @@ fn push_locked(port: u32, sb: SbId, ops: Option<&'static dyn FastFs>) -> bool {
 /// Make `ops` the direct-call backend of the mount served on `port` (superblock `sb`).
 pub fn attach(port: u32, sb: SbId, ops: &'static dyn FastFs) {
     if port == 0 { return; }
-    let _g = WLOCK.lock();
+    let _g = lock_slot();
     if let Some(s) = latest(port) {
         if s.sb == sb.0 && s.alive.load(Ordering::Relaxed) && s.ops.get().is_none() {
             s.ops.call_once(|| ops);

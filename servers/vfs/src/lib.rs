@@ -3177,6 +3177,9 @@ pub fn register_mount_dev(slot: MountSlot, prefix: &'static str, port: u32, devi
     let mut m = MOUNTS.lock();
     if let Some(e) = m.get_mut(slot.0) {
         *e = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
+        // The place is the mount's now. Were it dropped after the lock, an umount and the next reservation could come first, and it
+        // would clear that one's place.
+        core::mem::forget(slot);
     }
     fuse_pc_clear();
     recount_tmp_nested(&*m);
@@ -3879,20 +3882,19 @@ pub fn mounts() -> impl Iterator<Item = MountEntry> {
 /// The registered mount at exactly `prefix`.
 pub fn mount_at_prefix(prefix: &str) -> Option<MountEntry> { MOUNTS.lock().iter().find(|e| e.in_use && e.prefix == prefix).copied() }
 
-/// Unregister a mounted filesystem at `prefix` (e.g. "/mnt").
-pub fn unregister_mount(prefix: &str) -> bool { unregister_mount_impl(prefix, true) }
+/// Unregister the filesystem served on `port` and mounted at `prefix` (e.g. "/mnt"): another one may have been mounted there meanwhile.
+pub fn unregister_mount(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, port, true) }
 
 /// Like `unregister_mount`, but leaves the fast-path table alone: the lazily unmounted (MNT_DETACH) mount's open files
 /// and mappings keep their fast path (no window where a close is dropped) until its final teardown detaches it.
-pub fn unregister_mount_keep_fast(prefix: &str) -> bool { unregister_mount_impl(prefix, false) }
+pub fn unregister_mount_keep_fast(prefix: &str, port: u32) -> bool { unregister_mount_impl(prefix, port, false) }
 
-fn unregister_mount_impl(prefix: &str, detach_fast: bool) -> bool {
-    let Some(old) = mount_at_prefix(prefix) else { return false };
-    if detach_fast { fscore::fast::detach(old.port); }
+fn unregister_mount_impl(prefix: &str, port: u32, detach_fast: bool) -> bool {
+    if detach_fast { fscore::fast::detach(port); }
     // First out of the routing table, and by one caller only.
-    if !reg().remove(prefix.as_bytes(), old.port) { return false; }
+    if !reg().remove(prefix.as_bytes(), port) { return false; }
     let mut m = MOUNTS.lock();
-    if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.port == old.port && e.prefix == prefix) { *slot = MountEntry::empty(); }
+    if let Some(slot) = m.iter_mut().find(|e| e.in_use && e.port == port && e.prefix == prefix) { *slot = MountEntry::empty(); }
     fuse_pc_clear();
     while m.last().map_or(false, |e| !e.in_use && e.port != SLOT_RESERVED) { m.pop(); }
     recount_tmp_nested(&*m);
@@ -17318,22 +17320,12 @@ fn handle_fsync(pid: u32, fd: usize, kind: u64, h: Held) -> Message {
 /// error is logged by omission rather than propagated: there is no way to
 /// report it, and giving up on the remaining mounts would be worse.
 fn handle_sync() -> Message {
-    let ports = {
-        let m = MOUNTS.lock();
-        let mut ports = alloc::vec::Vec::new();
-        for e in m.iter() {
-            if e.in_use { ports.push(e.port); }
-        }
-        let n = ports.len();
-        (ports, n)
-    };
-    // Collect the ports first, then release MOUNTS: call_port re-enters the
+    // `mounts` holds no lock between two items: call_port re-enters the
     // server, and holding the mount table across that invites a deadlock.
-    let (ports, n) = ports;
-    for &port in &ports[..n] {
+    for e in mounts() {
         let mut proxy = Message::empty();
         proxy.tag = VFS_FSYNC;
-        let _ = call_port(port, proxy);
+        let _ = call_port(e.port, proxy);
     }
     // Lazily detached volumes are gone from MOUNTS but still hold dirty data.
     for port in fscore::detach::ports() {

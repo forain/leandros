@@ -404,13 +404,30 @@ pub fn serve_mount_ex(
     r
 }
 
+/// Room for one entry in `MOUNTS`, kept for a mount that is being made.
+struct Place;
+/// How many there are. It grows only under the lock of `MOUNTS`, whose table always has room for that many more.
+static PLACES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+impl Place {
+    fn take() -> Result<Place, i32> {
+        loop {
+            let n = PLACES.load(Ordering::Relaxed) + 1;
+            let _g = fscore::room::lock_room(&MOUNTS, n)?;
+            if PLACES.load(Ordering::Relaxed) >= n { continue; } // others came first
+            PLACES.fetch_add(1, Ordering::Relaxed);
+            return Ok(Place);
+        }
+    }
+}
+impl Drop for Place { fn drop(&mut self) { PLACES.fetch_sub(1, Ordering::Relaxed); } }
+
 fn serve_mount_pinned(
     ty: &TypeRef, dev: Option<usize>, devstr: &'static str, mp: &'static str, ro: bool, fence: bool,
     build: impl FnOnce(u32) -> Result<ServeBuilt, i32>,
 ) -> Result<u32, i32> {
     // Places in both tables first: once the volume is open, nothing here is refused.
     let slot = vfs_server::mount_slot()?;
-    drop(fscore::room::lock_room(&MOUNTS, 8)?);
+    let place = Place::take()?;
     let port = ipc::port::create(0).ok_or(-12)?; // ENOMEM
     let built = match build(port) {
         Ok(f) => f,
@@ -434,11 +451,13 @@ fn serve_mount_pinned(
     // The fence goes up before the port is reachable: from here on nobody else can write the device.
     let fenced = fence && dev.is_some();
     if fenced { drivers::blkdev::fence_ro(dev.unwrap()); }
-    MOUNTS.lock().push(Arc::new(ServeMnt { port, mp, dev, fenced, serve: sv, _ty: ty.clone() }));
+    let m = Arc::new(ServeMnt { port, mp, dev, fenced, serve: sv, _ty: ty.clone() });
     ipc::port::register_kernel_handler(port, serve_dispatch);
     vfs_server::register_mount(slot, mp, port, devstr, ty.name());
     if ro { vfs_server::set_mount_rdonly_by_port(port, true); }
     if let Some(sb) = vfs_server::mount_sb_by_port(port) { fscore::fast::attach(port, sb, if remote { &SERVE_FAST_REMOTE } else { &SERVE_FAST }); }
+    // Last, because from here on an umount finds it: one that came before `register_mount` would leave a dead mount registered for good.
+    { let mut t = MOUNTS.lock(); t.push(m); drop(place); } // in the room `place` stands for; given back under the same lock
     if remote { start_remote_flusher(); }
     // Writable local Back mounts (a server whose `writepages` writes the device) have their own flusher thread: a FUSE daemon
     // that does not answer must not stop them, nor a stuck disk the FUSE mounts.
@@ -466,9 +485,7 @@ fn remote_flusher() -> ! {
             next_sync = sched::monotonic_ns() + 5_000_000_000;
             let dirty = mm::pagecache::dirty_pages() != 0;
             if dirty && was_dirty {
-                let mounts: Vec<Arc<fscore::serve::Serve>> = fscore::serve::all().into_iter()
-                    .filter(|sv| sv.info.features.has(fscore::FsFeatures::REMOTE)).collect();
-                for sv in mounts { let _ = sv.fs.sync_fs(false); }
+                for sv in fscore::serve::all().filter(|sv| sv.info.features.has(fscore::FsFeatures::REMOTE)) { let _ = sv.fs.sync_fs(false); }
             }
             was_dirty = dirty;
         }
@@ -508,17 +525,16 @@ pub(crate) fn start_local_flusher() {
 
 /// The `Serve`s of this registry, lazily unmounted ones included (they are still written to). f2fs and tmpfs mounts are
 /// registered elsewhere; a detached f2fs is left out here.
-fn live_serves() -> Vec<Arc<fscore::serve::Serve>> {
-    let mut v: Vec<Arc<fscore::serve::Serve>> = MOUNTS.lock().iter().map(|m| m.serve.clone()).collect();
-    v.extend(fscore::detach::ports().into_iter().filter_map(fscore::serve::get).filter(|sv| sv.info.name != "f2fs"));
-    v
+fn live_serves() -> impl Iterator<Item = Arc<fscore::serve::Serve>> {
+    fscore::room::gather(|| MOUNTS.lock(), |t| t.len(), |t, l| for m in t.iter() { l.push(m.serve.clone()); }).into_iter()
+        .chain(fscore::detach::ports().filter_map(fscore::serve::get).filter(|sv| sv.info.name != "f2fs"))
 }
 
 /// One round of the periodic flusher for the writable local `Back` mounts: each mount writes the pages that stayed dirty a
 /// whole period (or too many of them), then its server forces its log (`sync_fs(false)`). Read-only, REMOTE (FUSE, above)
 /// and non-`Back` mounts are skipped; nothing here takes a lock across a server call.
 fn flush_local_back(st: &mut Vec<(u32, fscore::syncer::FlushState)>, now: u64) {
-    let mounts: Vec<Arc<fscore::serve::Serve>> = live_serves().into_iter()
+    let mounts: fscore::room::Long<Arc<fscore::serve::Serve>> = live_serves()
         .filter(|sv| sv.info.wpolicy == fscore::WritePolicy::Back && !sv.info.features.has(fscore::FsFeatures::REMOTE)).collect();
     st.retain(|(p, _)| mounts.iter().any(|sv| sv.port() == *p));
     for sv in mounts {
@@ -531,7 +547,7 @@ fn flush_local_back(st: &mut Vec<(u32, fscore::syncer::FlushState)>, now: u64) {
 /// Mounts the reboot path finishes: generic `Serve` mounts that are writable now, lazily unmounted ones too. FUSE (its daemon),
 /// overlay (its upper layer is a mount of its own), memory-backed mounts and f2fs (own `shutdown_all`) are not here.
 fn finalizable() -> Vec<Arc<fscore::serve::Serve>> {
-    live_serves().into_iter()
+    live_serves()
         .filter(|sv| !sv.is_ro() && sv.info.wpolicy != fscore::WritePolicy::Memory && !sv.info.features.has(fscore::FsFeatures::REMOTE) && !sv.info.features.has(fscore::FsFeatures::RDONLY) && sv.info.name != "overlay")
         .collect()
 }
@@ -581,7 +597,7 @@ pub fn start_remote_flusher() {
 
 /// True while a Serve mount (live or lazily detached) is served on `port`.
 pub fn serve_port_live(port: u32) -> bool {
-    MOUNTS.lock().iter().any(|m| m.port == port) || fscore::detach::ports().contains(&port)
+    MOUNTS.lock().iter().any(|m| m.port == port) || fscore::detach::has(port)
 }
 
 /// Unmount the Serve mount at `mp`; false when none is mounted there.
@@ -597,7 +613,7 @@ pub fn serve_unmount(mp: &str) -> bool {
     sync_before_shutdown(&m.serve);
     m.serve.shutdown();
     if let Some((lo, hi)) = fscore::fast::key_range_of_port(m.port) { mm::pagecache::drop_range(lo, hi); }
-    vfs_server::unregister_mount(mp);
+    vfs_server::unregister_mount(mp, m.port);
     ipc::port::close(m.port);
     if m.fenced { if let Some(d) = m.dev { drivers::blkdev::unfence(d); } }
     fscore::detach::finalizing_end(m.dev);
@@ -620,16 +636,17 @@ pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
         }
     }
     if detach && !force && held {
-        let range;
+        let (range, port);
         {
             // Move MOUNTS -> DETACHED under one MOUNTS lock (dev_mounted takes MOUNTS then DETACHED): the device never looks free.
             let mut g = MOUNTS.lock();
             let m = match g.iter().position(|m| m.mp == target) { Some(i) => g.remove(i), None => return None };
-            range = fscore::fast::key_range_of_port(m.port);
+            port = m.port;
+            range = fscore::fast::key_range_of_port(port);
             fscore::detach::register(Arc::new(ServeDetached(m, range)));
         }
         // Path and /proc/mounts gone, but the fast-path table keeps serving open files and mappings until the final teardown.
-        vfs_server::unregister_mount_keep_fast(target);
+        vfs_server::unregister_mount_keep_fast(target, port);
         crate::fsdetach::start_reaper();
         vfs::set_mount_noexec(target.trim_end_matches('/'), false);
         if target != "/" { vfs::inotify_unmounted(target.as_bytes()); }

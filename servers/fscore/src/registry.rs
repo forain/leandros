@@ -258,15 +258,16 @@ impl Registry {
         }
     }
 
-    /// `m` in front of the mounts with an equal prefix length: the newest entry wins among equal prefixes.
-    fn publish_added(&self, cur: &Snapshot, mut new: Box<Snapshot>, m: Arc<Mount>) {
+    /// `cur` and `m` in front of the mounts with an equal prefix length: the newest entry wins among equal prefixes. (`publish` frees
+    /// `cur`, so it is the caller that calls it, once nothing refers to `cur`.)
+    fn added(cur: &Snapshot, mut new: Box<Snapshot>, m: Arc<Mount>) -> Box<Snapshot> {
         let mut m = Some(m);
         for x in cur.iter() {
             if let Some(m) = m.take_if(|m| x.prefix.len() <= m.prefix.len()) { new.put(m); }
             new.put(x.clone());
         }
         if let Some(m) = m { new.put(m); }
-        self.publish(new);
+        new
     }
 
     fn blank(prefix: &[u8], port: u32, fstype: &'static str, mnt_flags: u32, claim: Option<fn(&[u8]) -> bool>) -> Arc<Mount> {
@@ -318,7 +319,8 @@ impl Registry {
         let mut m = Self::blank(prefix, port, fstype, mnt_flags, None);
         let (mut w, cur, new) = self.begin(1);
         let r = Self::number(&mut w, &mut m, dev.filter(|&d| d != 0 && !cur.iter().any(|m| m.dev == d)));
-        self.publish_added(cur, new, m);
+        let new = Self::added(cur, new, m);
+        self.publish(new);
         r
     }
 
@@ -329,7 +331,8 @@ impl Registry {
         let mut m = Self::blank(prefix, port, fstype, mnt_flags, Some(claim));
         let (mut w, cur, new) = self.begin(1);
         let r = Self::number(&mut w, &mut m, cur.iter().find(|m| m.prefix == prefix && m.claim.is_none()).map(|m| m.dev));
-        self.publish_added(cur, new, m);
+        let new = Self::added(cur, new, m);
+        self.publish(new);
         r
     }
 
@@ -453,6 +456,27 @@ mod tests {
             }
             assert_eq!(list(&r), want);
         }
+    }
+
+    /// The first piece takes `PIECE` mounts, the next one starts the second; every lookup finds both ends.
+    #[test]
+    fn at_the_size_of_a_piece() {
+        let (r, name) = (Registry::new(), |i: usize| alloc::format!("/{i:06}").into_bytes());
+        let shape = |r: &Registry| r.read(|s| (s.first.len(), s.more.iter().map(|p| p.len()).sum::<usize>(), s.more.len()));
+        let ends = |r: &Registry, n: usize| for i in [0, 1, n - 1] {
+            let port = i as u32 + 1;
+            assert_eq!([r.route(&name(i)), r.route_port(&name(i)), r.by_port(port), r.by_prefix(&name(i))].map(|x| x.unwrap().port), [port; 4]);
+        };
+        for i in 0..PIECE { r.add(&name(i), i as u32 + 1, "x", None, 0); }
+        assert_eq!((shape(&r), r.len()), ((PIECE, 0, 0), PIECE));
+        ends(&r, PIECE);
+        assert!(r.by_port(PIECE as u32 + 1).is_none());
+        r.add(&name(PIECE), PIECE as u32 + 1, "x", None, 0);
+        assert_eq!((shape(&r), r.len()), ((PIECE, 1, 1), PIECE + 1));
+        ends(&r, PIECE + 1);
+        assert!(r.set_flags(&name(0), 1, 5) && r.remove(&name(PIECE), PIECE as u32 + 1));
+        let (first, more, _) = shape(&r); // the second piece may stay, empty
+        assert_eq!((first, more, r.by_port(1).unwrap().port), (PIECE, 0, 1));
     }
 
     /// No piece is above 32 KiB, and the pieces are one list.

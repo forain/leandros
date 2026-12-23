@@ -76,7 +76,7 @@ impl fscore::detach::Detached for F2fsDetached {
 pub(crate) fn detach_f2fs(target: &str, port: u32) -> bool {
     let range = fscore::fast::key_range_of_port(port);
     let Some(key) = f2fs_server::detach_rekey(target) else { return false };
-    vfs_server::unregister_mount_keep_fast(target);
+    vfs_server::unregister_mount_keep_fast(target, port);
     fscore::detach::register(Arc::new(F2fsDetached { port, key, range }));
     start_reaper();
     true

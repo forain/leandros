@@ -1155,7 +1155,7 @@ pub fn unmount(prefix: &str, force: bool, detach: bool) -> isize {
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return -22 };
         g.remove(i);
     }
-    vfs_server::unregister_mount(prefix);
+    vfs_server::unregister_mount(prefix, m.port);
     if detach && !force && held {
         let mut g = DETACHED.lock();
         g.insert(m.port, m.clone());

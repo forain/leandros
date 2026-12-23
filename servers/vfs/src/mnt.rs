@@ -107,6 +107,18 @@ fn lock_tree(ns: NsId, n: usize) -> Result<MutexGuard<'static, BTreeMap<NsId, Mn
     }
 }
 
+/// Lock the trees; an empty list with room for one number per mount of `ns`, whose memory is taken without the lock.
+fn lock_order(ns: NsId) -> Option<(MutexGuard<'static, BTreeMap<NsId, MntNs>>, Vec<u32>)> {
+    let mut v = Vec::new();
+    loop {
+        let g = NS.lock();
+        let n = g.get(&ns)?.mnts.len();
+        if v.capacity() >= n { return Some((g, v)); }
+        drop(g);
+        v = grown(n).ok()?;
+    }
+}
+
 /// `n` consecutive new mount ids: the first.
 pub fn alloc_mnt_ids(n: usize) -> u32 { NEXT_ID.fetch_add(n as u32, Ordering::Relaxed) }
 pub fn alloc_mnt_id() -> u32 { NEXT_ID.fetch_add(1, Ordering::Relaxed) }
@@ -332,8 +344,9 @@ fn same_dev_name(a: &[u8], b: &[u8]) -> bool {
 /// The inverse of [`translate`]: the namespace path at which backing path
 /// `backing` is visible. Prefers the mount `hint` (the open file's mount id),
 /// else the longest covering mount root whose path round-trips.
+/// None too when a tree of more than 8192 mounts (copied from the initial namespace) cannot be sorted for want of memory.
 pub fn reverse(ns: NsId, backing: &[u8], hint: u32) -> Option<Vec<u8>> {
-    let g = NS.lock();
+    let (g, mut order) = lock_order(ns)?;
     let t = &g.get(&ns)?.mnts;
     // The mount the file was opened through names it when its own mountpoint
     // resolves to the same object: a device file bound over another keeps the
@@ -358,9 +371,10 @@ pub fn reverse(ns: NsId, backing: &[u8], hint: u32) -> Option<Vec<u8>> {
             }
         }
     }
-    let mut order: Vec<usize> = (0..t.len()).collect();
-    order.sort_by_key(|&i| (t[i].id != hint, core::cmp::Reverse(t[i].root.len())));
+    order.extend(0..t.len() as u32);
+    order.sort_unstable_by_key(|&i| (t[i as usize].id != hint, core::cmp::Reverse(t[i as usize].root.len()), i));
     for i in order {
+        let i = i as usize;
         let m = &t[i];
         if !under(backing, &m.root) { continue; }
         let mp = ns_mountpoint(t, i);
@@ -395,12 +409,12 @@ pub fn reverse_via(ns: NsId, backing: &[u8], hint: u32) -> Option<Vec<u8>> {
 /// whose path round-trips, the newest wins (a container's rootfs mounts are
 /// newer than the copies of the host's, which cover the same backing paths).
 pub fn reverse_newest(ns: NsId, backing: &[u8]) -> Option<Vec<u8>> {
-    let g = NS.lock();
+    let (g, mut order) = lock_order(ns)?;
     let t = &g.get(&ns)?.mnts;
-    let mut order: Vec<usize> = (0..t.len()).collect();
-    order.sort_by_key(|&i| core::cmp::Reverse(t[i].id));
-    let order2 = order.clone();
-    for i in order {
+    order.extend(0..t.len() as u32);
+    order.sort_unstable_by_key(|&i| (core::cmp::Reverse(t[i as usize].id), i));
+    for &i in order.iter() {
+        let i = i as usize;
         let m = &t[i];
         if !under(backing, &m.root) { continue; }
         let mp = ns_mountpoint(t, i);
@@ -414,7 +428,8 @@ pub fn reverse_newest(ns: NsId, backing: &[u8]) -> Option<Vec<u8>> {
     // names a covered object, so no mount round-trips to it. Linux follows the
     // mount at the end of the magic link; do the same - the name of the
     // mountpoint now resolves to the covering mount.
-    for &i in order2.iter() {
+    for &i in order.iter() {
+        let i = i as usize;
         let m = &t[i];
         if !under(backing, &m.root) { continue; }
         let mp = ns_mountpoint(t, i);
@@ -1373,7 +1388,7 @@ pub mod ns0 {
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use fscore::room::{copy, grown, lock_room, push, Table};
+use fscore::room::{copy, gather, grown, lock_room, push, Long, Table};
 use spin::Mutex;
 
 /// Upper bound on alias mounts (one jail typically needs three or four).
@@ -1630,9 +1645,13 @@ pub fn tmpfs_sb_at(mountpoint: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Mount points of the aliases that are further mounts of the f2fs instance served at `source` (lane f2fsdblmnt2).
-pub fn f2fs_mounts_of(source: &[u8]) -> Vec<Vec<u8>> {
-    ALIASES.lock().iter().filter(|a| a.fstype == "f2fs" && a.source == source).map(|a| a.mountpoint.clone()).collect()
+pub fn f2fs_mounts_of(source: &[u8]) -> Long<Vec<u8>> {
+    gather(|| ALIASES.lock(), |t| t.iter().filter(|a| is_f2fs_of(a, source)).count(),
+        |t, l| for a in t.iter().filter(|a| is_f2fs_of(a, source)) { l.push(a.mountpoint.clone()); })
 }
+fn is_f2fs_of(a: &Alias, source: &[u8]) -> bool { a.fstype == "f2fs" && a.source == source }
+/// Is there one at all?
+pub fn any_f2fs_mount_of(source: &[u8]) -> bool { ALIASES.lock().iter().any(|a| is_f2fs_of(a, source)) }
 
 /// The prefix of the f2fs instance an alias mounted exactly at `mountpoint` shows.
 pub fn f2fs_source_at(mountpoint: &[u8]) -> Option<Vec<u8>> {
