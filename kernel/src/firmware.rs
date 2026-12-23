@@ -24,8 +24,8 @@ fn reply_val(m: &Message) -> i64 { i64::from_le_bytes(m.data[0..8].try_into().un
 
 /// The f2fs port mounted at "/" (after init's pivot_root), if any.
 fn root_port() -> Option<u32> {
-    vfs::list_mounts().iter()
-        .find(|m| m.in_use && m.prefix == "/" && m.fstype == "f2fs")
+    vfs::mounts()
+        .find(|m| m.prefix == "/" && m.fstype == "f2fs")
         .map(|m| m.port)
 }
 

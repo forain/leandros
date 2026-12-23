@@ -4504,7 +4504,7 @@ impl AddressSpace {
         let first = VmaAhead::entry(from, 0);
         a.at = a.buf[..a.n].partition_point(|&e| e < first);
         // The one below may reach over `from`.
-        if a.at > 0 && self.regions[VmaAhead::slot(a.buf[a.at - 1])].as_ref().is_some_and(|r| r.end > from) { a.at -= 1; }
+        if a.at > 0 && self.regions.get(VmaAhead::slot(a.buf[a.at - 1])).and_then(|r| r.as_ref()).is_some_and(|r| r.end > from) { a.at -= 1; }
     }
 
     /// Resumable census, in address order from `cur.next_start` on. `emit` answers whether to go on after this VMA. Visits at most about `budget_pages` resident frames
@@ -4524,7 +4524,7 @@ impl AddressSpace {
                 if ahead.n == 0 { return true; }
             }
             // The table cannot change in here (`busy` is held), so the slot has what the scan saw.
-            let Some(r) = self.regions[VmaAhead::slot(ahead.buf[ahead.at])].as_ref() else { ahead.at += 1; continue };
+            let Some(r) = self.regions.get(VmaAhead::slot(ahead.buf[ahead.at])).and_then(|r| r.as_ref()) else { ahead.at += 1; continue };
             let mut resumed = None;
             if cur.counted > 0 {
                 match cur.partial.take() {
