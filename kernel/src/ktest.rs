@@ -3765,6 +3765,12 @@ fn t_kvmmem() -> T {
 
     // MADV_DONTFORK marks the VMA; DOFORK clears it
     t.check(as_.map_lazy(base, 4 * 4096, flags, false), "remap 4 lazy pages");
+    // a hole punched into the file behind a mapping: its pages are told, no others (an object id nobody has)
+    as_.set_vmo(base, u64::MAX, 0);
+    let (c3, b3) = (KVMMEM_CALLS.load(Ordering::Relaxed), KVMMEM_BYTES.load(Ordering::Relaxed));
+    as_.zap_backing(0, u64::MAX, 4096, 2 * 4096);
+    t.check(KVMMEM_CALLS.load(Ordering::Relaxed) == c3 + 1 && KVMMEM_BYTES.load(Ordering::Relaxed) - b3 == 4096, "a hole in the file calls the hook for its page");
+    as_.set_vmo(base, 0, 0);
     t.check(as_.set_dontfork(base + 4096, 2 * 4096, true) == 0, "set_dontfork on the middle pages");
     let df = |a: &AddressSpace, va| a.find(va).map_or(false, |r| r.map_flags & mm::vmm::MAP_DONTFORK != 0);
     t.check(!df(&as_, base) && df(&as_, base + 4096) && df(&as_, base + 2 * 4096) && !df(&as_, base + 3 * 4096), "only the middle range is DONTFORK");
