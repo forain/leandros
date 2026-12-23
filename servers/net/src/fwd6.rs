@@ -313,7 +313,11 @@ fn ns_frame(mac: [u8; 6], src: [u8; 16], target: [u8; 16]) -> Vec<u8> {
     f
 }
 
-fn learn(st: &mut fwd::St, nic: u8, ip: [u8; 16], mac: [u8; 6], now: u64) {
+/// `new`: an address not asked for gets an entry too (else only an entry there is or a waiting
+/// packet is served).
+fn learn(st: &mut fwd::St, nic: u8, ip: [u8; 16], mac: [u8; 6], now: u64, new: bool) {
+    if mac[0] & 1 != 0 || ip[0] == 0xff || ip == [0; 16] { return; }
+    if !new && !st.nd.iter().any(|a| a.nic == nic && a.ip == ip) && !st.pend6.iter().any(|q| q.nic == nic && q.ip == ip) { return; }
     fwd::stat6(fwd::S6_ND_LEARN);
     if let Some(a) = st.nd.iter_mut().find(|a| a.nic == nic && a.ip == ip) { a.mac = mac; a.t = now; }
     else if st.nd.len() < 64 { st.nd.push(Nd { nic, ip, mac, t: now }); }
@@ -331,14 +335,17 @@ pub(crate) fn nic_rx(nic: u8, buf: &[u8]) -> bool {
     if buf[20] == PROTO_ICMP6 && plen >= 24 && buf.len() >= 54 + 24 {
         let ty = buf[54];
         if ty == 136 || ty == 135 {
+            if crate::rxcheck::nd_message(&buf[14..]).is_none() { return false; }
+            let tgt: [u8; 16] = buf[62..78].try_into().unwrap();
+            // Linux takes a sender's address from a request for an address of its own only.
+            let for_us = ty == 135 && crate::ip6::is_host6(&tgt);
             let now = sched::monotonic_ns();
             let mut st = FWD.lock();
             if ty == 136 {
-                let tgt: [u8; 16] = buf[62..78].try_into().unwrap();
                 let mac = if plen >= 32 && buf.len() >= 86 && buf[78] == 2 && buf[79] == 1 { buf[80..86].try_into().unwrap() } else { buf[6..12].try_into().unwrap() };
-                learn(&mut st, nic, tgt, mac, now);
+                learn(&mut st, nic, tgt, mac, now, false);
             } else if plen >= 32 && buf.len() >= 86 && buf[78] == 1 && buf[79] == 1 && buf[22..38] != [0; 16] {
-                learn(&mut st, nic, buf[22..38].try_into().unwrap(), buf[80..86].try_into().unwrap(), now);
+                learn(&mut st, nic, buf[22..38].try_into().unwrap(), buf[80..86].try_into().unwrap(), now, for_us);
             }
             drop(st);
             drivers::netdev::kick();
