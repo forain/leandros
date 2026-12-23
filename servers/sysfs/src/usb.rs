@@ -2,7 +2,8 @@
 //! `lsusb` and libusb's sysfs backend read first (`busnum`, `devnum`, `idVendor`, `idProduct`, `speed`, ...).
 //!
 //! The kernel registers the device list ([`set_source`]) and emits `sysfs_ev::USB` when it changes, so the
-//! provider directory is rebuilt on the next request. The entries are links into `/sys/devices` (`devtree.rs`); the `descriptors` file is not served yet.
+//! provider directory is rebuilt on the next request. `usb<bus>` is the root hub of a controller. The entries are links into
+//! `/sys/devices` (`devtree.rs`); only the root hubs have a `descriptors` file yet.
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -12,7 +13,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use fscore::synth::{DirProvider, Kind, Spec, Store, Synth};
 use crate::tree::provide;
 
-/// One enumerated device.
+/// One enumerated device, or a controller's root hub ([`Dev::root`]).
+#[derive(Clone)]
 pub struct Dev {
     pub bus: u8,
     pub port: u8,
@@ -27,6 +29,29 @@ pub struct Dev {
     pub product_name: String,
     /// Number of its bulk-only mass-storage interface.
     pub storage: Option<u8>,
+    /// Ports of a root hub; 0 for the others.
+    pub ports: u8,
+}
+impl Dev {
+    /// The root hub of controller `bus`: device 1 of the bus. A controller is one bus here, with its USB 2 and USB 3 ports.
+    pub fn root(bus: u8, ports: u8, usb3: bool) -> Dev {
+        Dev { bus, port: 0, route: 0, address: 1, vendor: 0x1d6b, product: if usb3 { 3 } else { 2 }, speed_mbps: if usb3 { "5000" } else { "480" },
+              class: 9, manufacturer: "Leandros xhci-hcd".into(), product_name: "xHCI Host Controller".into(), storage: None, ports }
+    }
+    pub fn is_root(&self) -> bool { self.port == 0 }
+}
+
+/// The descriptors of root hub `d`: device, configuration, interface, the endpoint of the status changes and, for USB 3, its companion.
+pub fn hub_descriptors(d: &Dev) -> Vec<u8> {
+    let usb3 = d.product == 3;
+    let (total, packet) = if usb3 { (31, 4) } else { (25, 4) };
+    let mut v = alloc::vec![18, 1, 0, if usb3 { 3 } else { 2 }, 9, 0, if usb3 { 3 } else { 1 }, if usb3 { 9 } else { 64 },
+        0x6b, 0x1d, d.product as u8, 0, 0, 6, 3, 2, 0, 1,
+        9, 2, total, 0, 1, 1, 0, 0xe0, 0,
+        9, 4, 0, 0, 1, 9, 0, 0, 0,
+        7, 5, 0x81, 3, packet, 0, 12];
+    if usb3 { v.extend_from_slice(&[6, 0x30, 0, 0, 2, 0]); }
+    v
 }
 
 pub type SourceFn = fn() -> Vec<Dev>;
@@ -67,15 +92,16 @@ pub fn devices() -> Vec<Dev> {
     if p == 0 { Vec::new() } else { (unsafe { core::mem::transmute::<usize, SourceFn>(p) })() }
 }
 
-/// Linux's name: `<bus>-<root port>` then `.<port>` per hub tier.
+/// Linux's name: `<bus>-<root port>` then `.<port>` per hub tier; `usb<bus>` for a root hub.
 pub fn name(d: &Dev) -> String {
+    if d.is_root() { return format!("usb{}", d.bus); }
     let mut s = format!("{}-{}", d.bus, d.port);
     let mut r = d.route;
     while r & 0xF != 0 { s.push_str(&format!(".{}", r & 0xF)); r >>= 4; }
     s
 }
 
-fn devpath(d: &Dev) -> String { name(d).split_once('-').map(|x| x.1.into()).unwrap_or_default() }
+fn devpath(d: &Dev) -> String { name(d).split_once('-').map_or("0".into(), |x| x.1.into()) }
 
 pub fn attrs(d: &Dev) -> Vec<(&'static str, String)> {
     let mut v = alloc::vec![
@@ -88,6 +114,12 @@ pub fn attrs(d: &Dev) -> Vec<(&'static str, String)> {
         ("speed", format!("{}\n", d.speed_mbps)),
         ("dev", format!("189:{}\n", minor(d))),
     ];
+    if d.is_root() {
+        v.push(("maxchild", format!("{}\n", d.ports)));
+        v.push(("version", if d.product == 3 { " 3.00\n" } else { " 2.00\n" }.into()));
+        v.push(("bNumConfigurations", "1\n".into()));
+        v.push(("bConfigurationValue", "1\n".into()));
+    }
     if !d.manufacturer.is_empty() { v.push(("manufacturer", format!("{}\n", d.manufacturer))); }
     if !d.product_name.is_empty() { v.push(("product", format!("{}\n", d.product_name))); }
     v

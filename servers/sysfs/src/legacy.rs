@@ -76,7 +76,7 @@ pub fn raw_entry(path: &[u8], idx: usize) -> Option<Vec<u8>> {
     }
     if block::is_sysfs_path(path) {
         let (dev, level) = block::sysfs_dir(path)?;
-        let mut n16 = [0u8; block::NAME_MAX];
+        let mut n16 = [0u8; block::DIRENT_MAX];
         let (n, _) = block::sysfs_dirent(dev, level, idx, &mut n16)?;
         return Some(n16[..n].to_vec());
     }
@@ -94,18 +94,18 @@ impl DirProvider for Legacy {
         node(&p)
     }
     fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> {
-        let mut want = idx;
-        let mut raw = 0usize;
+        let mut at = 0;
+        for _ in 0..idx { at = self.entry_from(at)?.0; }
+        self.entry_from(at).map(|(_, n, s)| (n, s))
+    }
+    /// The cursor is the position in the raw listing: a name that is skipped (gone by the time we look) moves no other.
+    fn entry_from(&self, cursor: u64) -> Option<(u64, Vec<u8>, Spec)> {
+        let mut raw = cursor as usize;
         loop {
             let name = raw_entry(self.path.as_bytes(), raw)?;
             raw += 1;
             if self.skip.iter().any(|s| s.as_bytes() == &name[..]) { continue; }
-            if want == 0 {
-                if let Some(spec) = self.lookup(&name) { return Some((name, spec)); }
-                // listed but gone by the time we look: skip it
-                continue;
-            }
-            want -= 1;
+            if let Some(spec) = self.lookup(&name) { return Some((raw as u64, name, spec)); }
         }
     }
     fn token(&self, name: &[u8]) -> u64 {

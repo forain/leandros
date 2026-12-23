@@ -66,7 +66,7 @@ pub struct UsbDeviceInfo {
     /// Route string below the root port (0 = on it; one nibble per hub tier).
     pub route: u32,
     pub slot: u8,
-    /// USB device address assigned by the controller.
+    /// Device number on the bus: the address the controller assigned, plus 1 (the root hub is device 1).
     pub address: u8,
     pub vendor: u16,
     pub product: u16,
@@ -117,6 +117,7 @@ pub unsafe fn probe_xhci(base: usize, len: usize) -> Result<usize, &'static str>
         if let Some(b) = adopt(bus, e, false) { bulks.push(b); }
     }
     CONTROLLERS.lock().push(hc.clone());
+    devices_changed(); // its root hub
     // Devices behind hubs found at boot (nested hubs come up in the same pass).
     let mut ev = Vec::new();
     n += scan_hubs(bus, &hc, &mut ev);

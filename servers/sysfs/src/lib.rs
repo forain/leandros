@@ -14,6 +14,7 @@ pub mod devtree;
 mod dmi;
 pub mod kern;
 pub mod legacy;
+pub mod mmc;
 pub mod net;
 pub mod params;
 pub mod powercap;
@@ -86,6 +87,7 @@ pub fn mount(rpi5: bool) -> isize {
     f2fs::build(&fs);
     dmi::build(&fs);
     usb::build(&fs);
+    mmc::build(&fs);
     net::build(&fs);
     vt::build(&fs);
     let Some(p) = port::create(0) else { vfs_server::mnt::sb_put(sb); return -12 };

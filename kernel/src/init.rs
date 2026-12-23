@@ -403,11 +403,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     #[cfg(feature = "drv-usb-devio")]
     crate::usbfs_builtin::init(); // before enumeration: the class registry decides which devices get configured
     usb::set_change_hook(|| vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::USB));
-    sysfs_server::usb::set_source(|| usb::devices().into_iter().map(|d| sysfs_server::usb::Dev {
+    sysfs_server::usb::set_source(|| (0..usb::controller_count())
+        .filter_map(|i| usb::controller_ports(i).map(|(ports, usb3)| sysfs_server::usb::Dev::root(i as u8 + 1, ports, usb3))).chain(usb::devices().into_iter().map(|d| sysfs_server::usb::Dev {
         bus: d.bus, port: d.port, route: d.route, address: d.address, vendor: d.vendor, product: d.product,
         speed_mbps: match d.speed { 2 => "1.5", 1 => "12", 3 => "480", 4 => "5000", 5 => "10000", _ => "unknown" },
-        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name, storage: d.mass_storage.then_some(d.interface),
-    }).collect());
+        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name, storage: d.mass_storage.then_some(d.interface), ports: 0,
+    })).collect());
     sysfs_server::usb::set_remover(usb_remove);
     drivers::usb_hcd::init();
     // USB Bluetooth (btusb + Intel firmware): a kthread that registers
@@ -447,7 +448,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     });
     vfs_server::set_char_autoload(Some(crate::kmod::autoload::char_hook)); // open of an unclaimed char node (lane fsautoload)
     #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
-    vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd
+    {
+        vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd
+        sysfs_server::mmc::set_source(|| drivers::sdhci::card_regs().map(|(cid, csd, rca)| sysfs_server::mmc::Card { place: drivers::sdhci::sys_parent(), cid, csd, rca }));
+    }
     vfs_server::set_proc_klog_ram(crate::klog::ram_only); // /proc/klog_ram (klogpersist gate)
     vfs_server::set_proc_klog(|f| crate::klog::tail_chunks(256 << 10, f)); // /proc/klog (dmesg; boards with no ESP)
     vfs_server::klog_cmdline(crate::boot_cmdline().unwrap_or("")); // kernel.dmesg_restrict

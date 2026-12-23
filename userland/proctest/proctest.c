@@ -35,6 +35,7 @@
  *                        under task/<tid>/)
  *   syscall_blocked      its /proc/<pid>/syscall is "nr 0xfd 0x.. x6 0xsp 0xpc"
  *   wchan_syscall_running  a busy child: wchan 0, syscall "running"
+ *   sys_listings         /sys: queue folders of disks, numbers of USB devices, SD card
  *   sysctl_files         settings without an effect take only their value; kernel.panic, tcp_keepalive_* work
  *   proc_write_errno     a write to a file of /proc that takes none: EINVAL below a process, EIO above
  *   proc_write_files     the files of /proc that take a write: value, right, fstatfs
@@ -2481,6 +2482,65 @@ static void sysctl_files(void) {
     if (bad) fail(n, "%d wrong", bad); else pass(n);
 }
 
+/* /sys: every file a disk's queue folder lists is there, once; USB devices have numbers of their own, the root hub is 1; the
+ * registers of an SD card. */
+static int sl_text(const char *dir, const char *f, char *b, size_t cap) {
+    char p[300];
+    snprintf(p, sizeof p, "%s/%s", dir, f);
+    ssize_t r = proc_get(p, b, cap);
+    if (r > 0 && b[r - 1] == '\n') b[r - 1] = 0;
+    return r > 0 ? 0 : -1;
+}
+static void sys_listings(void) {
+    const char *n = "sys_listings";
+    int bad = 0, disks = 0;
+    char p[300], b[128];
+    DIR *d = opendir("/sys/class/block");
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, "/sys/class/block/%s/queue", e->d_name);
+        DIR *q = opendir(p);
+        if (!q) continue;
+        char seen[32][40]; int k = 0, sizes = 0;
+        for (struct dirent *f; (f = readdir(q));) {
+            if (f->d_name[0] == '.') continue;
+            for (int i = 0; i < k; i++) if (!strcmp(seen[i], f->d_name)) { printf("  %s lists %s twice\n", p, f->d_name); bad++; }
+            if (k < 32) snprintf(seen[k++], sizeof seen[0], "%s", f->d_name);
+            if (sl_text(p, f->d_name, b, sizeof b)) { printf("  %s/%s: %s\n", p, f->d_name, strerror(errno)); bad++; }
+            sizes += !strcmp(f->d_name, "logical_block_size") || !strcmp(f->d_name, "physical_block_size");
+        }
+        closedir(q);
+        if (sizes != 2) { printf("  %s: a block size is not listed\n", p); bad++; }
+        disks++;
+    }
+    if (d) closedir(d);
+    unsigned char nums[128][16] = { { 0 } };
+    d = opendir("/sys/bus/usb/devices");
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.' || strchr(e->d_name, ':')) continue;
+        snprintf(p, sizeof p, "/sys/bus/usb/devices/%s", e->d_name);
+        int bus = sl_text(p, "busnum", b, sizeof b) ? 0 : atoi(b), num = sl_text(p, "devnum", b, sizeof b) ? 0 : atoi(b);
+        int hub = !strncmp(e->d_name, "usb", 3);
+        if (bus < 1 || num < 1 || num > 127 || (hub != (num == 1))) { printf("  %s: bus %d device %d\n", p, bus, num); bad++; continue; }
+        if (nums[num][bus / 8 % 16] >> bus % 8 & 1) { printf("  %s: a second device %d\n", p, num); bad++; }
+        nums[num][bus / 8 % 16] |= 1 << bus % 8;
+        if (hub && (sl_text(p, "idVendor", b, sizeof b) || strcmp(b, "1d6b") || sl_text(p, "bDeviceClass", b, sizeof b) || strcmp(b, "09") || sl_text(p, "maxchild", b, sizeof b) || atoi(b) < 1)) {
+            printf("  %s: root hub: '%s'\n", p, b); bad++;
+        }
+    }
+    if (d) closedir(d);
+    d = opendir("/sys/bus/mmc/devices");
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, "/sys/bus/mmc/devices/%s", e->d_name);
+        if (sl_text(p, "cid", b, sizeof b) || strspn(b, "0123456789abcdef") != 32 || sl_text(p, "type", b, sizeof b) || strcmp(b, "SD")) { printf("  %s: '%s'\n", p, b); bad++; }
+        snprintf(p, sizeof p, "/sys/bus/mmc/devices/%s/block", e->d_name);
+        if (access(p, F_OK)) { printf("  %s: %s\n", p, strerror(errno)); bad++; }
+    }
+    if (d) closedir(d); else { printf("  /sys/bus/mmc/devices: %s\n", strerror(errno)); bad++; }
+    if (bad) fail(n, "%d wrong", bad); else if (!disks) skip(n, "no disk"); else pass(n);
+}
+
 /* A file without a write function: root may open it for writing, and a write is EINVAL below a process, EIO above. */
 static void proc_write_errno(void) {
     const char *n = "proc_write_errno";
@@ -3569,6 +3629,7 @@ int main(int argc, char **argv) {
     proc_write_files();
     proc_write_errno();
     sysctl_files();
+    sys_listings();
     maps_other_uid();
     stat_split();
     maps_vdso();

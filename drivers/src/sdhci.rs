@@ -198,6 +198,20 @@ fn tick_window() {
 /// the last transfer gave up, latched before they are cleared.
 /// The probed card's RCA, for CMD13 in `flush`.
 static CARD_RCA: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// CID, CSD and RCA of the probed card.
+static CARD_REGS: Mutex<Option<(u128, u128, u16)>> = Mutex::new(None);
+/// An R2 response as the card's 128-bit register; the lowest byte (checksum) is not kept by the controller.
+fn r2_bits(r: &[u32; 4]) -> u128 { ((r[3] as u128) << 96 | (r[2] as u128) << 64 | (r[1] as u128) << 32 | r[0] as u128) << 8 }
+#[allow(dead_code)] // not in the module
+pub fn card_regs() -> Option<(u128, u128, u16)> { *CARD_REGS.lock() }
+/// The card's place below /sys/devices, `platform/mmc0/mmc0:<rca>`; empty without a card. It stays that of the first card.
+#[allow(dead_code)]
+pub fn sys_parent() -> &'static str {
+    static PLACE: spin::Once<alloc::string::String> = spin::Once::new();
+    if let Some(p) = PLACE.get() { return p; }
+    let Some((.., rca)) = card_regs() else { return "" };
+    PLACE.call_once(|| alloc::format!("platform/mmc0/mmc0:{:04x}", rca))
+}
 static FLUSHES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static LAST_FAIL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -2650,7 +2664,7 @@ unsafe fn probe_card_inner(base: usize, uhs: bool, cycle: bool) -> Option<SdhciD
         }
     }
 
-    dev.send_command(CMD_ALL_SEND_CID, 0, RESP_136, false, true, false)?;
+    let cid = dev.send_command(CMD_ALL_SEND_CID, 0, RESP_136, false, true, false)?;
 
     let r = dev.send_command(CMD_SEND_RELATIVE_ADDR, 0, RESP_48, false, true, true)?;
     let rca = (r[0] >> 16) as u32;
@@ -2671,6 +2685,7 @@ unsafe fn probe_card_inner(base: usize, uhs: bool, cycle: bool) -> Option<SdhciD
     // back to the 25 MHz every SDHC card is required to support.
     let tran_speed_khz = match dev.send_command(CMD_SEND_CSD, rca << 16, RESP_136, false, true, false) {
         Some(csd) => {
+            *CARD_REGS.lock() = Some((r2_bits(&cid), r2_bits(&csd), rca as u16));
             card_capacity_from_csd(&csd);
             tran_speed_to_khz(((csd[2] >> 24) & 0xFF) as u8)
         }
