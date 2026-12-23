@@ -489,15 +489,17 @@ fn inet_fam(w: &mut Out, tcp_wanted: bool, v6: bool) {
 
 /// /proc/net/raw: the AF_INET SOCK_RAW sockets. The only raw protocol is
 /// ICMP, so each row's local "port" is IPPROTO_ICMP (1), as on Linux; st 07
-/// (TCP_CLOSE) because a raw socket is never connected here.
+/// (TCP_CLOSE), or 01 with the peer after a connect.
 fn raw(w: &mut Out) {
     let _ = w.write_str("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n");
     let mut sl = 0;
     for s in snapshot(AF_INET).unwrap_or_else(|| { w.0.set_oom(); Vec::new() }) {
         if s.sock_type != SOCK_RAW as u8 { continue; }
         if !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { continue; }
-        let _ = writeln!(w, "{:4}: {:08X}:{:04X} {:08X}:{:04X} 07 00000000:00000000 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
-                         sl, 0, 1, 0, 0, sched::euid_of(s.pid), 0, s.ofd);
+        let v4 = |a: IpAddress| match a { IpAddress::Ipv4(a) => u32::from_ne_bytes(a.0), _ => 0 };
+        let (src, dst, dport, st) = icmpconn::of(s.ofd).map_or((0, 0, 0, "07"), |p| (v4(p.src), v4(p.ip), p.port, "01"));
+        let _ = writeln!(w, "{:4}: {:08X}:{:04X} {:08X}:{:04X} {} 00000000:00000000 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
+                         sl, src, 1, dst, dport, st, sched::euid_of(s.pid), 0, s.ofd);
         sl += 1;
     }
 }
@@ -509,9 +511,13 @@ fn raw6(w: &mut Out) {
     for s in snapshot(AF_INET6).unwrap_or_else(|| { w.0.set_oom(); Vec::new() }) {
         if s.sock_type != SOCK_RAW as u8 { continue; }
         if !matches!(s.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { continue; }
-        let z = ([0u8; 16], 58u16);
-        let _ = writeln!(w, "{:4}: {} {} 07 00000000:00000000 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
-                         sl, fa(&z, true), fa(&([0u8; 16], 0), true), sched::euid_of(s.pid), 0, s.ofd);
+        let v6 = |a: IpAddress| match a { IpAddress::Ipv6(a) => a.0, _ => [0u8; 16] };
+        let (z, d, st) = match icmpconn::of(s.ofd) {
+            Some(p) => ((v6(p.src), 58u16), (v6(p.ip), p.port), "01"),
+            None => (([0u8; 16], 58), ([0u8; 16], 0), "07"),
+        };
+        let _ = writeln!(w, "{:4}: {} {} {} 00000000:00000000 00:00000000 00000000 {:5} {:8} {} 2 0000000000000000 0",
+                         sl, fa(&z, true), fa(&d, true), st, sched::euid_of(s.pid), 0, s.ofd);
         sl += 1;
     }
 }

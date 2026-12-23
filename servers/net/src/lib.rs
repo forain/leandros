@@ -101,7 +101,7 @@ fn bcast_net() -> bool {
     v == 2
 }
 
-/// What the shutdown of a UDP or TCP socket adds to poll (Linux `datagram_poll`, `tcp_poll`): SHUT_RD
+/// What the shutdown of a UDP, ICMP or TCP socket adds to poll (Linux `datagram_poll`, `tcp_poll`): SHUT_RD
 /// is readable-at-EOF, both directions a hangup.
 fn shut_events(shut: u8) -> u64 {
     let mut ev = 0;
@@ -2095,6 +2095,7 @@ fn inet_put_finish(p: InetPut, park: bool) {
             SockState::IcmpUnbound => icmpany::release(p.ofd, None),
             _ => {}
         }
+        if matches!(state, SockState::IcmpBound { .. } | SockState::IcmpUnbound) { icmpconn::forget(p.ofd); }
         release_inet_state(state, ty, park, p.reset);
     }
     if p.hook { vfs::ofd::release(p.ofd); }
@@ -2491,6 +2492,7 @@ fn inet_local_endpoint(pid: u32, fd: usize) -> Option<IpEndpoint> {
         // AF_UNSPEC address).
         SockState::Unbound { domain, .. } if is_inet(domain) => Some(IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), 0)),
         SockState::InetBound { local_endpoint, .. }  => Some(local_endpoint),
+        SockState::IcmpUnbound | SockState::IcmpBound { .. } => Some(icmpconn::local(&sock_entry(pid, fd)?)),
         SockState::InetListening { local, .. }       => Some(local),
         // Only a TCP socket may be fetched as a tcp::Socket — `SocketSet::get_mut`
         // panics on a type mismatch, so a connected UDP socket answers from the
@@ -2561,6 +2563,8 @@ fn inet_remote_endpoint(pid: u32, fd: usize) -> Option<IpEndpoint> {
         // A connected UDP socket has no smoltcp-side peer: report the endpoint
         // connect() recorded.
         SockState::InetConnected { remote_endpoint, .. } => remote_endpoint,
+        SockState::IcmpUnbound | SockState::IcmpBound { .. } =>
+            icmpconn::of(fd_ofd(pid, fd)?).filter(|p| p.port != 0).map(|p| IpEndpoint::new(p.ip, p.port)),
         _ => None,
     }
 }
@@ -3723,6 +3727,15 @@ fn icmp_dest(domain: usize, raw: bool, addr_ptr: usize, addrlen: usize) -> Resul
     sa::parse_dest(AF_INET, addr_ptr, addrlen, raw).map(|a| a.ip)
 }
 
+/// Where a send on an ICMP socket goes: the address given, else the peer of a connect. With its scope id.
+fn icmp_target(ofd: u32, domain: usize, raw: bool, addr_ptr: usize, addrlen: usize) -> Result<(IpAddress, u32), i32> {
+    if !raw && sock_opts(ofd).shut & SHUT_WR_BIT != 0 { return Err(-32); } // EPIPE; raw_sendmsg doesn't ask
+    if addr_ptr == 0 { return icmpconn::of(ofd).map(|p| (p.ip, p.scope)).ok_or(-89); } // EDESTADDRREQ
+    let ip = icmp_dest(domain, raw, addr_ptr, addrlen)?;
+    let scope = if domain == AF_INET6 { sa::parse(addr_ptr, addrlen).map_or(0, |a| a.scope) } else { 0 };
+    Ok((icmpconn::dest(ip), scope))
+}
+
 /// `icmp_recv_locked` for a socket that may carry an ICMP6_FILTER: datagrams
 /// whose type the filter blocks are dropped (also under `peek`, which would
 /// otherwise see the same one forever). `v6` sockets read the bare ICMPv6
@@ -4375,6 +4388,7 @@ mod mld2;
 mod rxturn;
 mod udpany;
 mod icmpany;
+mod icmpconn;
 mod syngate;
 mod sysnet;
 mod lotap;
@@ -6384,8 +6398,8 @@ fn inet_disconnect(pid: u32, slot: usize) -> Option<Message> {
     if !is_inet(e.domain) { return None; }
     let lock = sock_opts(e.ofd).bind_lock;
     match e.state {
-        SockState::Unbound { .. } | SockState::InetBound { .. }
-        | SockState::IcmpUnbound | SockState::IcmpBound { .. } => Some(ok_reply()),
+        SockState::Unbound { .. } | SockState::InetBound { .. } => Some(ok_reply()),
+        SockState::IcmpUnbound | SockState::IcmpBound { .. } => { icmpconn::disconnect(&e); Some(ok_reply()) }
         SockState::InetConnected { socket_handle, sid, .. } if e.sock_type == SOCK_DGRAM as u8 => {
             let keep_port = lock & BIND_PORT_LOCK != 0 || udpany::is_server(e.ofd);
             {
@@ -6537,9 +6551,9 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
         let Some(me) = sock_entry(pid, fd) else { return err_reply(-9) };
         let sdom = me.domain as usize;
         if !is_inet(me.domain) { return err_reply(-22); } // unix_validate_addr
-        // A ping or raw socket keeps no destination here, so it cannot be
-        // connected (Linux can); it stays what it is.
-        if matches!(me.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) { return err_reply(-EOPNOTSUPP); }
+        if matches!(me.state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) {
+            return icmpconn::connect(pid, fd, &me, addr_ptr, addrlen);
+        }
         let parsed = match sa::parse_for(sdom, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
         let port = parsed.port;
         let remote_ip = parsed.ip;
@@ -7324,8 +7338,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             handle_send_k(pid, fd, buf_ptr, len, addr_ptr, addrlen, kdata)
         }
         SockState::IcmpUnbound => {
-            if addr_ptr == 0 || addrlen < 8 { return err_reply(-89); }
-            let dest_ip = match icmp_dest(sock_domain, sock_is_raw, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
+            let (dest_ip, dscope) = match icmp_target(ofd, sock_domain, sock_is_raw, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
             // Bind smoltcp's filter to whatever ident the caller already put in its
             // own ICMP header (bytes 4..6), rather than picking one ourselves and
             // having no way to tell the caller — see plan for why.
@@ -7345,7 +7358,6 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
 
             // The ping socket lives on the stack its first destination routes
             // through, and stays there.
-            let dscope = if sock_domain == AF_INET6 { sa::parse(addr_ptr, addrlen).map_or(0, |a| a.scope) } else { 0 };
             if ip6::needs_scope(dest_ip) {
                 if let Err(e) = ip6::scope_sid(sock_netns(pid, slot), dscope) { return err_reply(e); }
             }
@@ -7360,6 +7372,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             if ttl != 0 { socket.set_hop_limit(Some(ttl)); }
             let raw6 = sock_is_raw;
             if socket.bind(if raw6 { icmp::Endpoint::Raw } else { icmp::Endpoint::Ident(ident) }).is_err() { return err_reply(-22); }
+            if raw6 { icmpconn::apply(ofd, &mut socket); }
             if !s.socket_set.try_reserve_slot() { return err_reply(-12); }
             let socket_handle = s.socket_set.add(socket);
             let result = s.socket_set.get_mut::<icmp::Socket>(socket_handle).send_slice(&data, dest_ip);
@@ -7399,8 +7412,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             }
         }
         SockState::IcmpBound { socket_handle, sid } => {
-            if addr_ptr == 0 || addrlen < 8 { return err_reply(-89); }
-            let dest_ip = match icmp_dest(sock_domain, sock_is_raw, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
+            let (dest_ip, _) = match icmp_target(ofd, sock_domain, sock_is_raw, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
             let mut data = match kdata {
                 Some(d) => d,
                 None => {
@@ -7439,6 +7451,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                         let mut made = None;
                         if let Some(s2) = st2.as_mut() {
                             if let Some(mut ns2) = new_icmp_socket(16, 16384) {
+                                icmpconn::apply(ofd, &mut ns2);
                                 if ns2.bind(icmp::Endpoint::Raw).is_ok() { made = s2.try_add_raw(ns2); }
                             }
                         }
@@ -7949,12 +7962,13 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     }
                     val_reply(n as u64)
                 }
+                Err(-11) if sock_opts(ofd).shut & SHUT_RD_BIT != 0 => val_reply(0),
                 Err(e) => err_reply(e),
             }
         }
         // A ping socket that has sent nothing has nothing to receive (it used
         // to answer EBADF).
-        SockState::IcmpUnbound => err_reply(-11),
+        SockState::IcmpUnbound => if sock_opts(ofd).shut & SHUT_RD_BIT != 0 { val_reply(0) } else { err_reply(-11) },
         // An AF_INET datagram socket nothing has been sent from or bound yet
         // has nothing to receive.
         SockState::Unbound { domain, sock_type: ty }
@@ -9493,7 +9507,13 @@ fn handle_shutdown(pid: u32, fd: usize, how: usize) -> Message {
         return ok_reply();
     }
 
-    // Everything else — unbound, listening, ICMP — is not connected, and Linux
+    // ICMP: noted as for UDP above (Linux inet_shutdown notes it also for a socket that is not connected).
+    if matches!(state, SockState::IcmpUnbound | SockState::IcmpBound { .. }) {
+        set_shut(ofd, |b| b | bits);
+        return if icmpconn::of(ofd).is_some() { ok_reply() } else { err_reply(-107) };
+    }
+
+    // Everything else — unbound, listening — is not connected, and Linux
     // answers ENOTCONN. What it must never do, and what this did, is silently
     // retire the caller's fd out from under it.
     err_reply(-107) // ENOTCONN
@@ -11399,6 +11419,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
                 } else { icmp_readable(s, h) };
                 if readable { ev |= POLLIN; }
             }
+            ev |= shut_events(sock_opts(ent.ofd).shut);
             // The daemon wakes it like any UDP socket (`readiness_moved`
             // covers ICMP, each mirror under its own key); a MSG_PEEK recv changes no readiness.
             (ev, if any { Some(seq) } else { None }, sock_tag(&ent))
@@ -11414,7 +11435,7 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
             drop(tbls);
             (POLLOUT, Some(0), sock_tag(&ent))
         }
-        SockState::IcmpUnbound => { drop(tbls); (POLLOUT, Some(0), sock_tag(&ent)) }
+        SockState::IcmpUnbound => { drop(tbls); (POLLOUT | shut_events(sock_opts(ent.ofd).shut), Some(0), sock_tag(&ent)) }
         SockState::Unbound { domain, .. } if domain == AF_NETLINK as u8 => {
             drop(tbls);
             let (readable, gen) = nlsock::poll_state(ofd);

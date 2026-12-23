@@ -413,3 +413,7 @@ Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of c
 - `abort_and_free()`: like `abort()`, and frees both buffers at once, for a
   socket without an owner that only waits for its RST to be sent.
 - Test: `servers/net/host-tests/src/resetq_tests.rs`.
+
+## icmp::Socket::set_peer (2026-12-23)
+
+A socket with a peer accepts messages from that address only (a connected raw socket).

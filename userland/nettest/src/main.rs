@@ -31,6 +31,8 @@
 //!                           listener it ends the listening
 //!   udp_any_two_links       a server on every interface gets a loopback burst whole and the network's datagram in turn
 //!   icmp_sockopt            SO_TYPE/SO_PROTOCOL of a ping socket are SOCK_DGRAM/IPPROTO_ICMP
+//!   icmp_connect_dgram/raw  connect() on ping and raw sockets: send without an address, both names, AF_UNSPEC,
+//!                           a raw socket hears its peer only
 //!   tcp_nodelay             TCP_NODELAY reads back what was set (int, optlen 4) before and after connect, an accepted
 //!                           socket inherits it and SO_KEEPALIVE from the listener, and the TCP level is on
 //!                           UDP ENOPROTOOPT to set and EOPNOTSUPP to get, EOPNOTSUPP both on AF_UNIX, as on Linux
@@ -106,6 +108,7 @@ fn main() {
     if want("udp_any_two_links") { udp::any_two_links(dns, name); }
     if want("raw_close_delivers") { icmp::raw_close_delivers(); }
     if want("icmp_sockopt") { icmp::sockopt(); }
+    if want("icmp_connect") { icmp::connected(); }
     if want("tcp_nodelay") { tcp::nodelay(); }
     if want("tcp_nodelay_latency") { tcp::nodelay_latency(dns, ifn); }
     if want("tcp_keepalive") { tcp::keepalive(); }
