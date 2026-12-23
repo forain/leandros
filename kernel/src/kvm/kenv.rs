@@ -20,7 +20,7 @@ use super::*;
 #[inline(always)] pub fn block_on_poll_cancel() { sched::block_on_poll_cancel() }
 #[inline(always)] pub fn wake_poll_tagged(tag: u64) { sched::wake_poll_tagged(tag) }
 #[inline(always)] pub fn yield_now(reason: &str) { sched::yield_now(reason) }
-#[inline(always)] pub fn prefault_user_page(hva: usize) { sched::prefault_user_page(hva); }
+#[inline(always)] pub fn prefault_user_page(hva: usize, write: bool) -> bool { sched::prefault_user_page_for(hva, write) }
 #[inline(always)] pub fn set_kick_hook(f: fn(usize)) { sched::set_kvm_kick_hook(f) }
 #[inline(always)] pub fn irq_save() -> usize { sched::ksync::irq_save() }
 #[inline(always)] pub fn irq_restore(flags: usize) { sched::ksync::irq_restore(flags) }

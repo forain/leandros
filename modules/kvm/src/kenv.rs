@@ -23,7 +23,7 @@ use kmod_abi::sys;
 #[inline(always)] pub fn block_on_poll_cancel() { unsafe { sys::kapi_kvm_block_cancel() } }
 #[inline(always)] pub fn wake_poll_tagged(tag: u64) { unsafe { sys::kapi_kvm_wake_tagged(tag) } }
 #[inline(always)] pub fn yield_now(reason: &str) { unsafe { sys::kapi_kvm_yield_now(reason.as_ptr(), reason.len()) } }
-#[inline(always)] pub fn prefault_user_page(hva: usize) { unsafe { sys::kapi_kvm_prefault(hva) } }
+#[inline(always)] pub fn prefault_user_page(hva: usize, write: bool) -> bool { unsafe { sys::kapi_kvm_prefault(hva, write) } }
 /// The kernel installs the kick hook (and, on aarch64, the GIC SGI/PPI handlers) itself: `f` is what it runs.
 #[inline(always)] pub fn set_kick_hook(_f: fn(usize)) { unsafe { sys::kapi_kvm_hook(owner(), 4, true) }; }
 #[inline(always)] pub fn irq_save() -> usize { unsafe { sys::kapi_kvm_irq_save() } }

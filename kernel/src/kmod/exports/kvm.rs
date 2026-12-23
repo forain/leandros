@@ -98,7 +98,7 @@ mod imp {
         let r = if reason.is_null() { "" } else { unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(reason, len)) } };
         sched::yield_now(r)
     }
-    #[no_mangle] pub extern "C" fn kapi_kvm_prefault(hva: usize) { sched::prefault_user_page(hva); }
+    #[no_mangle] pub extern "C" fn kapi_kvm_prefault(hva: usize, write: bool) -> bool { sched::prefault_user_page_for(hva, write) }
     #[no_mangle] pub extern "C" fn kapi_kvm_irq_save() -> usize { sched::ksync::irq_save() }
     #[no_mangle] pub extern "C" fn kapi_kvm_irq_restore(flags: usize) { sched::ksync::irq_restore(flags) }
 

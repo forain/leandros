@@ -1560,25 +1560,26 @@ pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
 /// the frames of object `id` holding bytes `off ..` into `out` (one page
 /// each, one `pageref` reference each, holes allocated zeroed), all under one
 /// lock round trip. Returns how many consecutive pages were acquired; the
-/// first one failing (past the object's current end: SIGBUS; gone; out of
-/// memory) gives 0, a later one just ends the batch (fault-around is best
-/// effort). So a file that grows back is seen again by its old mappings, as
+/// first one failing (past the object's current end: SIGBUS; gone; tmpfs
+/// full; out of memory) gives 0, a later one just ends the batch
+/// (fault-around is best effort). The flag tells a shortage of memory from
+/// the other reasons. So a file that grows back is seen again by its old mappings, as
 /// on Linux. Called with the address space unlocked.
-pub fn vmo_fault_frames(id: u64, off: u64, out: &mut [usize]) -> usize {
-    if id == 0 { return 0; }
+pub fn vmo_fault_frames(id: u64, off: u64, out: &mut [usize]) -> (usize, bool) {
+    if id == 0 { return (0, false); }
     let idx = vmo_id_slot(id);
     let p0 = (off / 4096) as usize;
-    fn fill(vmo: &mut TmpVmo, p0: usize, off: u64, out: &mut [usize]) -> usize {
+    fn fill(vmo: &mut TmpVmo, p0: usize, off: u64, out: &mut [usize]) -> (usize, bool) {
         let end = ((vmo.len as u64) + 4095) & !4095;
         let mut n = 0;
         while n < out.len() {
             if off + (n as u64) * 4096 >= end { break; }
             match vmo.ensure_page(p0 + n, true) {
                 Ok(phys) => { mm::pageref::inc(phys); out[n] = phys; n += 1; }
-                Err(_) => break,
+                Err(e) => return (n, e == -12),
             }
         }
-        n
+        (n, false)
     }
     {
         let mut vmos = TMP_VMOS.lock();
@@ -1589,8 +1590,16 @@ pub fn vmo_fault_frames(id: u64, off: u64, out: &mut [usize]) -> usize {
     let mut z = TMP_ZOMBIES.lock();
     match z.iter_mut().find(|v| v.id == id) {
         Some(vmo) => fill(vmo, p0, off, out),
-        None => 0,
+        None => (0, false),
     }
+}
+
+/// May a mapping of object `id` be grown to end at byte `end` of it (`mremap`)? Not past the last frame of a dma-buf:
+/// that never gets more. Every other object may grow later, its pages are found on first touch.
+pub fn vmo_may_map_to(id: u64, end: usize) -> bool {
+    let ok = |v: &TmpVmo| !v.borrowed || end.div_ceil(4096) <= v.pages.len();
+    if let Some(v) = TMP_VMOS.lock().get(vmo_id_slot(id)).and_then(|v| v.as_ref()).filter(|v| v.id == id) { return ok(v); }
+    TMP_ZOMBIES.lock().iter().find(|v| v.id == id).map_or(true, ok)
 }
 
 /// `/proc/<pid>/maps` name of the VMO `id` into `out` (its tmpfs path; a

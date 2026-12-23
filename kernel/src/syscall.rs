@@ -4188,6 +4188,7 @@ fn sys_mremap(
     if new_len == old_len && !fixed && !dontunmap { return old_addr as isize; }
 
     let grow = new_len - cur_len;
+    if grow > 0 && src.vmo != 0 && !vfs::vmo_may_map_to(src.vmo, (src.vmo_off as usize).saturating_add(new_len)) { return -12; }
 
     // L1.13: the checks above are done, so empty a MREMAP_FIXED destination in
     // bounded holds before the single move hold.

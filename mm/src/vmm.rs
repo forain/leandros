@@ -449,8 +449,9 @@ fn backing_seq() -> u64 { BACKING_SHRINK_SEQ.load(Ordering::SeqCst) }
 /// One referenced frame of tmpfs/memfd object `vmo` holding byte `off`
 /// (allocated zeroed if it is a hole), or None if `off` lies past the
 /// object's end (or it is gone). Takes the VFS's tmpfs locks, so it is only
-/// ever called with the address space unlocked.
-pub type VmoPageFn = fn(vmo: u64, off: u64, out: &mut [usize]) -> usize;
+/// ever called with the address space unlocked. The flag: the batch ended
+/// for want of memory.
+pub type VmoPageFn = fn(vmo: u64, off: u64, out: &mut [usize]) -> (usize, bool);
 /// Pages a VMO fault maps around the faulting one (aligned window).
 pub const VMO_FAULT_AROUND: usize = 32;
 static VMO_PAGE_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -462,10 +463,11 @@ pub fn set_vmo_page_hook(f: VmoPageFn) {
 
 /// Acquire the frames of pages `off/4096 ..` into `out` through the
 /// registered hook in one call (see [`VmoPageFn`]); returns how many
-/// consecutive pages were acquired (0: none, the first is past the end).
-pub fn vmo_pages(vmo: u64, off: u64, out: &mut [usize]) -> usize {
+/// consecutive pages were acquired (0: none, the first is past the end),
+/// and whether the next one failed for want of memory.
+pub fn vmo_pages(vmo: u64, off: u64, out: &mut [usize]) -> (usize, bool) {
     let f = VMO_PAGE_HOOK.load(Ordering::Acquire);
-    if f == 0 { return 0; }
+    if f == 0 { return (0, false); }
     let f: VmoPageFn = unsafe { core::mem::transmute(f) };
     f(vmo, off, out)
 }
@@ -2470,6 +2472,19 @@ impl AddressSpace {
         };
         // false only when a needed private copy could not be made (OOM).
         !shared || self.handle_user_page_fault(va, true)
+    }
+
+    /// Is the page of `va` present and, for `write`, no longer shared copy-on-write nor a clean page of a file: does an
+    /// access that may touch it find it as a completed fault leaves it?
+    pub fn page_ready(&self, va: usize, write: bool) -> bool {
+        if self.virt_to_phys(va).is_none() || (write && self.is_clean_writable_file_page(va)) { return false; }
+        match self.find(va) {
+            Some(r) if write && r.lazy && r.cow && r.prot & PROT_WRITE != 0 => {
+                let phys = r.lazy_pages.get((va - r.start) / PAGE_SIZE).copied().unwrap_or(0);
+                phys == 0 || crate::pageref::sharers(phys) <= 1
+            }
+            _ => true,
+        }
     }
 
     /// Pick a free VMA slot, growing the table fallibly. Fails (no panic) when
