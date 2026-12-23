@@ -3185,7 +3185,7 @@ fn proc_synth_owned(path: &[u8]) -> bool {
 }
 
 /// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, the global names, `self` and
-/// `thread-self` (links the Serve walk follows), `<pid>[/task/<tid>]/<moved file>` of a live process and
+/// `thread-self` (links the Serve walk follows), `<pid>[/task/<tid>]/<moved file>` and
 /// `self/<moved file>`, `thread-self/<moved file>` (the walk follows the link; the reader is live, so no liveness test).
 pub fn proc_claim(rem: &[u8]) -> bool {
     if rem.is_empty() || rem == b"/" { return true; }
@@ -3360,16 +3360,16 @@ fn pidc_put(gen: u64, caller: u32, v: u32, t: u32, r: Option<u32>) {
 pub fn proc_pid_file_claim(rem: &[u8]) -> bool {
     let Some(r) = rem.strip_prefix(b"/") else { return false };
     let r = r.strip_suffix(b"/").unwrap_or(r);
-    // The directory claims (`/proc/<pid>`, `task`, `task/<tid>`) are syntactic: whether the process is alive is the mount's to
-    // answer when it builds the node (ENOENT for a dead one, as the legacy path), so the route test costs no pid resolution.
+    // Only the shape of the names is looked at: whether the process is alive is the mount's to answer when it builds or opens
+    // the node (ENOENT for a dead one), so the route test, which runs several times per call, resolves no pid.
     let Some(sl) = r.iter().position(|&b| b == b'/') else { return proc_name_syntax(r) }; // /proc/<pid> itself
     let (v, f) = (&r[..sl], &r[sl + 1..]);
     if let Some(t) = f.strip_prefix(b"task/") {
         let Some(sl2) = t.iter().position(|&b| b == b'/') else { return proc_name_syntax(v) && proc_name_syntax(t) };
-        return proc_moved_file(&t[sl2 + 1..]) && proc_task_tid(v, &t[..sl2]).is_some();
+        return proc_moved_file(&t[sl2 + 1..]) && proc_name_syntax(v) && proc_name_syntax(&t[..sl2]);
     }
     if f == b"task" { return proc_name_syntax(v); }
-    proc_moved_file(f) && proc_vname_pid(v).is_some()
+    proc_moved_file(f) && proc_name_syntax(v)
 }
 /// 1-9 decimal digits: the shape of a pid or tid name (what `proc_vname_pid` accepts before it resolves one).
 #[inline] fn proc_name_syntax(n: &[u8]) -> bool { !n.is_empty() && n.len() <= 9 && n.iter().all(|b| b.is_ascii_digit()) }
@@ -10505,7 +10505,7 @@ fn gen_proc_self(reader: u32, pid: u32, path: &[u8]) -> Result<VnodeKind, i32> {
     gen_proc_self_file(reader, pid, path).ok_or(if path.ends_with(b"/cmdline") { -12 } else { -2 })
 }
 fn gen_proc_self_file(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
-    // A file of the synth tree gets here only when its process ended while the path was looked up.
+    // The synth tree answers these.
     if path.rsplit(|&b| b == b'/').next().is_some_and(proc_moved_file) { return None; }
     if path.ends_with(b"/uid_map") || path.ends_with(b"/gid_map") || path.ends_with(b"/setgroups") {
         let ns = sched::ns::userns_of(pid);
