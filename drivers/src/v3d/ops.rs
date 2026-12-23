@@ -85,6 +85,10 @@ fn hold_all(handles: &[u32], open_id: u32) -> Result<(Vec<u32>, Vec<u64>), Drive
 fn reap() { submit::reap(&mut |obj| kenv::bo_unref(obj)); }
 
 /// Queue the job (waiting up to 2 s for room), then attach the fence everywhere.
+/// How long a submit waits for room. A job in the queue may wait `DEP_TIMEOUT_NS` for a fence before
+/// it is given up and leaves; only a queue that does not move after that is EBUSY.
+const SUBMIT_WAIT_NS: u64 = queue::DEP_TIMEOUT_NS + 2_000_000_000;
+
 fn enqueue(mut job: queue::ClJob, out: &[u32], handles: &[u32], open_id: u32) -> Result<usize, DriverError> {
     // The job runs under its client's page table; ENOMEM (no table for a new client) fails the
     // submit, it never falls back to a shared table.
@@ -103,7 +107,7 @@ fn enqueue(mut job: queue::ClJob, out: &[u32], handles: &[u32], open_id: u32) ->
         }
         reap();
         let now = kenv::sched::monotonic_ns();
-        let late = now - t0 > 2_000_000_000;
+        let late = now - t0 > SUBMIT_WAIT_NS;
         if late || kenv::queue_wait(now + 1_000_000) {
             for &o in job.bos.iter() { kenv::bo_unref(o); }
             mmu::ctx_release(job.ctx);
