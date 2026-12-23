@@ -3,8 +3,8 @@ use std::io::{Read, Seek, SeekFrom};
 
 use crate::gpt::Gpt;
 
-/// The first bytes that [`kind`] looks at: the Btrfs superblock is the last thing in them.
-const HEAD: usize = 0x11000;
+/// The first bytes that [`kind`] looks at: the first ZFS label is the last thing in them.
+const HEAD: usize = 0x40000;
 /// Partitions named in the line.
 const MOST: usize = 12;
 
@@ -32,7 +32,10 @@ pub fn kind(h: &[u8]) -> Option<&'static str> {
         _ if at(1024, &[0x10, 0x20, 0xf5, 0xf2]) => "F2FS",
         _ if at(0x10040, b"_BHRfS_M") => "Btrfs",
         _ if at(4086, b"SWAPSPACE2") => "swap",
+        _ if at(0x8001, b"CD001") => "ISO9660",
         _ if at(510, &[0x55, 0xaa]) && (at(82, b"FAT32   ") || at(54, b"FAT1")) => "FAT",
+        // An uberblock of the label, in one of the 1 KiB steps of its ring; either byte order.
+        _ if (0x20000..HEAD).step_by(1024).any(|o| at(o, &[0x0c, 0xb1, 0xba, 0, 0, 0, 0, 0]) || at(o, &[0, 0, 0, 0, 0, 0xba, 0xb1, 0x0c])) => "ZFS",
         _ => return None,
     })
 }
@@ -59,8 +62,9 @@ pub fn describe<F: Read + Seek>(f: &mut F, ss: u64, size: u64) -> String {
     let h = match head(f, 0, size) { Ok(h) => h, Err(e) => return format!("it cannot be read ({e})") };
     let mbr = if h[510..512] == [0x55, 0xaa] { mbr_entries(&h) } else { Vec::new() };
     let (table, all, l) = if !mbr.is_empty() && mbr.iter().all(|e| e.1 != 0xee) {
-        // A FAT or NTFS boot sector ends like an MBR, with code where the entries would be.
-        if let Some(k) = kind(&h) { return format!("no partition table, {k} on the whole disk ({})", size_text(size)); }
+        // The boot sector of these ends like an MBR, with code where the entries would be. Any other signature is older than
+        // the MBR: the partitions are what counts.
+        if let Some(k) = kind(&h[..512]).filter(|k| ["FAT", "exFAT", "NTFS", "BitLocker (encrypted)"].contains(k)) { return format!("no partition table, {k} on the whole disk ({})", size_text(size)); }
         let l = mbr.iter().map(|&(no, t, first, n)| match t {
             5 | 0xf | 0x85 => format!("p{no} extended, {}", size_text(n as u64 * ss)),
             _ => part(f, size, no, "", first as u64 * ss, n as u64 * ss),
@@ -94,7 +98,9 @@ mod tests {
     #[test]
     fn whole_disks_without_a_table() {
         for (o, m, want) in [(0, &b"LUKS\xba\xbe"[..], "LUKS"), (512, b"LABELONE", "LVM"), (0, b"XFSB", "XFS"), (3, b"NTFS    ", "NTFS"),
-                             (1080, &[0x53, 0xef], "ext"), (0x10040, b"_BHRfS_M", "Btrfs"), (3, b"-FVE-FS-", "BitLocker")] {
+                             (1080, &[0x53, 0xef], "ext"), (0x10040, b"_BHRfS_M", "Btrfs"), (3, b"-FVE-FS-", "BitLocker"),
+                             (0x8001, b"CD001", "ISO9660"), (0x20000 + 5 * 1024, &[0x0c, 0xb1, 0xba, 0, 0, 0, 0, 0], "ZFS"),
+                             (0x3fc00, &[0, 0, 0, 0, 0, 0xba, 0xb1, 0x0c], "ZFS")] {
             let mut d = vec![0u8; 1 << 20];
             put(&mut d, o, m);
             let t = describe(&mut Cursor::new(&d), 512, 1 << 20);
@@ -119,5 +125,18 @@ mod tests {
         let t = describe(&mut Cursor::new(&d), 512, 4 << 20);
         assert_eq!(t, "MBR, 2 partition(s): p1 NTFS, 1 MiB; p3 extended, 2 MiB");
         assert_eq!(mbr_entries(&d).len(), 2);
+        // What filled the disk before it was partitioned does not hide the partitions.
+        for (o, m) in [(1080, &[0x53, 0xef][..]), (512, b"LABELONE"), (0x10040, b"_BHRfS_M"), (0x8001, b"CD001"), (0, b"XFSB")] {
+            let mut old = d.clone();
+            put(&mut old, o, m);
+            assert_eq!(describe(&mut Cursor::new(&old), 512, 4 << 20), t);
+        }
+        // A volume without a table, whose boot code looks like entries.
+        for (o, m, want) in [(3, &b"NTFS    "[..], "NTFS"), (3, b"EXFAT   ", "exFAT"), (3, b"-FVE-FS-", "BitLocker"), (82, b"FAT32   ", "FAT")] {
+            let mut vol = d.clone();
+            put(&mut vol, o, m);
+            let t = describe(&mut Cursor::new(&vol), 512, 4 << 20);
+            assert!(t.starts_with(&format!("no partition table, {want}")), "{t}");
+        }
     }
 }
