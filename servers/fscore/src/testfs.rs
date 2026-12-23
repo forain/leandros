@@ -28,7 +28,7 @@ struct Inner {
     clock: i64,
 }
 
-pub struct RamFs { inner: Mutex<Inner>, /** test knob: unlink_x reports this inode (nonzero) as its victim, as if a rename raced the unlink */ pub fake_victim: core::sync::atomic::AtomicU64, /** test knob: run with the new inode number inside create_x/link_x, after the mutation and before it returns */ pub after_create: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>, /** test knobs of the sync / write-back path */ pub probe: Probe }
+pub struct RamFs { inner: Mutex<Inner>, /** test knob: unlink_x reports this inode (nonzero) as its victim, as if a rename raced the unlink */ pub fake_victim: core::sync::atomic::AtomicU64, /** test knob: run with the new inode number inside create_x/link_x, after the mutation and before it returns */ pub after_create: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>, /** the same inside unlink_x, with the directory's number */ pub after_unlink: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>, /** test knobs of the sync / write-back path */ pub probe: Probe }
 
 /// Test knobs of [`RamFs`]: `back` makes it a `WritePolicy::Back` filesystem; `log` records the order of `writepages` ("wp"),
 /// `sync_fs` ("sync(wait)") and `finish` ("finish") calls; `sync_err` / `wp_fail` / `finish_err` make them fail with that errno.
@@ -114,7 +114,7 @@ impl RamFs {
         let mut i = Inner { nodes: BTreeMap::new(), next_ino: 1, next_gen: 0, clock: 1_000_000 };
         let r = i.mk(S_IFDIR | 0o755, 1, &Cx::root(), 0);
         debug_assert_eq!(r, 1);
-        Arc::new(RamFs { inner: Mutex::new(i), fake_victim: core::sync::atomic::AtomicU64::new(0), after_create: Mutex::new(None), probe: Probe::default() })
+        Arc::new(RamFs { inner: Mutex::new(i), fake_victim: core::sync::atomic::AtomicU64::new(0), after_create: Mutex::new(None), after_unlink: Mutex::new(None), probe: Probe::default() })
     }
 }
 
@@ -242,6 +242,7 @@ impl InodeOps for RamFs {
     fn unlink_x(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<PostAttrs> {
         let v = self.lookup(dir, name, cx).map(|e| e.ino).ok();
         self.unlink(dir, name, rmdir, cx)?;
+        let h = self.after_unlink.lock().clone(); if let Some(h) = h { h(dir.0); }
         Ok(PostAttrs { dir: self.getattr(dir).ok(), dir2: None, victim: v.and_then(|v| { let v = match self.fake_victim.load(core::sync::atomic::Ordering::Relaxed) { 0 => v.0, f => f }; self.getattr(Ino(v)).ok().map(|a| (v, a)) }) })
     }
     fn rename_x(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<PostAttrs> {

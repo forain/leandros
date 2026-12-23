@@ -225,6 +225,27 @@ fn unlink_negative_never_overwrites_a_create() {
     for _ in 0..3 { assert!(matches!(walk("/u"), Ok(i) if i == b.ino.0), "unlink's negative dentry overwrote a create"); }
 }
 
+/// The same when the create's seed is refused at its last check, because unlink invalidated the name after the first one:
+/// the refused seed must still keep unlink from noting the name as missing.
+#[test]
+fn unlink_negative_is_refused_after_a_refused_seed() {
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let sv = Serve::new(fs.clone(), "/");
+    let h = FakeHost::new("");
+    let walk = |p: &str| sv.walk(&h, p.as_bytes(), p.as_bytes(), true, &xattr::Cred::ROOT, &cx).map(|n| n.ino);
+    let a = fs.create(root, b"w", NewNode::Reg, 0o644, &cx).unwrap();
+    let (seq0, made) = (sv.__test_tk(root.0, b"w"), sv.__test_made(root.0, b"w"));
+    fs.unlink(root, b"w", false, &cx).unwrap();
+    let sq = sv.__test_tk(root.0, b"w");
+    let b = fs.create(root, b"w", NewNode::Reg, 0o644, &cx).unwrap();
+    sv.inval_entry(root.0, b"w"); sv.drop_inode(root.0); sv.drop_inode(a.ino.0);
+    sv.__test_seed_last(root.0, b"w", b.ino.0, sv.__test_exp(sq, 1, 0));
+    sv.__test_unlink_neg_at(&h, root.0, b"w", seq0, made);
+    for _ in 0..3 { assert!(matches!(walk("/w"), Ok(i) if i == b.ino.0), "the new file is noted as missing"); }
+}
+
 /// create vs unlink of the new name: the create's seed (carrying the seq it expected) must not cache a positive
 /// dentry for an inode a complete unlink retired in between.
 #[test]
