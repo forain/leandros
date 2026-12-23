@@ -460,6 +460,23 @@ fn abort(open_id: u32) {
     kenv::wake_poll();
 }
 
+/// [`abort`] of the connection `ci` (generation `open_id`), whose daemon may be alive: it reads ENODEV from now on.
+pub(crate) fn abort_g(ci: usize, open_id: u32) {
+    let mut g = CONNS.lock();
+    let Some(cn) = conn_g(&mut g, ci, Some(open_id)) else { return };
+    cn.dead = true;
+    cn.pending.clear();
+    drop(g);
+    kenv::wake_poll();
+}
+
+/// umount(2) with MNT_FORCE of the FUSE mount on `port`, before it is known whether it is busy (Linux `fuse_umount_begin`).
+#[cfg(feature = "kernel")]
+pub fn umount_begin(port: u32) {
+    let c = CONNS.lock().iter().enumerate().find_map(|(i, c)| c.as_ref().filter(|c| c.live && c.port == port).map(|c| (i, c.open_id)));
+    if let Some((ci, id)) = c { abort_g(ci, id); }
+}
+
 // ── Mount ────────────────────────────────────────────────────────────────────
 
 /// Parsed `mount(2)` data string.
@@ -613,16 +630,16 @@ pub fn remount(port: u32, ro: bool) -> isize {
     0
 }
 
-/// umount(2) of the FUSE mount at `prefix`. `force`: MNT_FORCE/MNT_DETACH.
+/// umount(2) of the FUSE mount at `prefix`. `lazy`: MNT_DETACH, the only thing that takes a mount in use away.
 #[cfg(feature = "kernel")]
-pub fn unmount(prefix: &str, force: bool) -> isize {
+pub fn unmount(prefix: &str, lazy: bool) -> isize {
     // Of several umounts at once one takes the mount (`live`); for the others there is none any more. The connection's place can be
     // free or another one's after each time the lock is let go, so it is looked up with its open.
     let (ci, id, alive, p) = {
         let mut g = CONNS.lock();
         let Some((ci, cn)) = g.iter_mut().enumerate().find_map(|(i, c)| c.as_mut().filter(|c| c.live && c.prefix == prefix).map(|c| (i, c))) else { return -22 };
         let busy = cn.files.iter().any(|f| f.is_some()) || cn.serve.as_ref().map_or(false, |s| s.open_files() > 0);
-        if busy && !force { return -16; }
+        if busy && !lazy { return -16; }
         cn.live = false;
         (ci, cn.open_id, !cn.dead, cn.port)
     };

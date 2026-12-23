@@ -359,6 +359,38 @@ unsafe fn remount_ro() {
     verdict(b"fuse4_remount_rw_after_ro_mount", g < 0 && ge == 30 && rw == 0 && f >= 0);
 }
 
+/// umount -f ends the connection first (the daemon reads ENODEV, calls get ENOTCONN) and then follows the rule of every umount:
+/// EBUSY while a file is open. Also by way of a bind mount of the file system.
+unsafe fn umount_force_busy() {
+    const MZ: &[u8] = b"/tmp/fusemnt4b\0"; const BZ: &[u8] = b"/tmp/fusebind4\0"; const B: &[u8] = b"/tmp/fusebind4";
+    mkdir(BZ.as_ptr(), 0o755);
+    for bind in [false, true] {
+        let Some(p) = mount4(MB, false, 2) else { verdict(b"fuse4_umount_force_busy", false); return };
+        let b = if bind { mount(MZ.as_ptr(), BZ.as_ptr(), core::ptr::null(), 4096, core::ptr::null()) } else { 0 };
+        let (at, dir) = if bind { (BZ, B) } else { (MZ, MB) };
+        let f = open_in(dir, b"nokeep", O_RDONLY);
+        let mut x = [0u8; 16];
+        let ok = f >= 0 && rd_at(f, 0, &mut x) == 16;
+        let plain = if umount2(at.as_ptr(), 0) == 0 { 0 } else { get_errno() };
+        let alive = rd_at(f, 16, &mut x) == 16; // a plain one leaves the daemon alone
+        let force = if umount2(at.as_ptr(), 1) == 0 { 0 } else { get_errno() };
+        let rd = if rd_at(f, 32768, &mut x) >= 0 { 0 } else { get_errno() };
+        // The daemon ends by itself: its read of /dev/fuse failed.
+        let mut st = -1;
+        let mut gone = false;
+        for _ in 0..50 { if wait4(p, &mut st, 1, core::ptr::null_mut()) == p { gone = true; break; } usleep(100_000); }
+        if !gone { kill_child(p); }
+        close(f);
+        let last = umount2(at.as_ptr(), 0);
+        if bind { umount2(MZ.as_ptr(), 2); }
+        say(b"  plain="); num(plain as i64); say(b" force="); num(force as i64); say(b" read="); num(rd as i64);
+        say(b" daemon ended="); num(gone as i64); say(b" last="); num(last as i64); say(b"\n");
+        verdict(if bind { b"fuse4_umount_force_busy_bind" } else { b"fuse4_umount_force_busy" },
+                b == 0 && ok && plain == 16 && alive && force == 16 && rd != 0 && gone && last == 0);
+        if last != 0 { umount2(at.as_ptr(), 2); umount2(MZ.as_ptr(), 2); }
+    }
+}
+
 /// Four umounts at once of a mount whose daemon is dead: one does it, for the others there is no mount (EINVAL). The kernel once
 /// stopped when the slower one found the connection gone.
 unsafe fn umount_dead_daemon_race() {
@@ -663,6 +695,7 @@ pub unsafe fn phase4() {
     umount_frees_cache();
     umount_dead_daemon_race();
     remount_ro();
+    umount_force_busy();
     perf4();
     let _ = syscall3;
 }

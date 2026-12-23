@@ -634,8 +634,15 @@ fn serve_unmount(mp: &str, port: u32) -> bool {
     true
 }
 
+/// umount(2) with MNT_FORCE of a mount of the file system on `port`, first of all (Linux `umount_begin`).
+pub fn umount_begin(port: u32) {
+    #[cfg(feature = "drv-fuse-fs")]
+    fuse_server::umount_begin(port);
+    if let Some(sv) = fscore::serve::get(port) { sv.fs.umount_begin(); }
+}
+
 /// `UmountFn` of every Serve-based type. A mount with an open file, a mapping or a task's cwd inside is EBUSY (FUSE and
-/// overlay included) unless MNT_DETACH, or MNT_FORCE of a REMOTE one; MNT_DETACH removes the mount from the path tree now and
+/// overlay included) unless MNT_DETACH, which removes the mount from the path tree now and
 /// keeps the server, device fence and type pin until the last reference drops (`reap_detached`).
 pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
     // Two mounts may stand on one name: the last one covers the others. One is chosen here, for every step below.
@@ -645,12 +652,10 @@ pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
 /// [`umount_serve`] of the mount served on `port`.
 pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize> {
     let detach = flags & 2 != 0;
-    // MNT_FORCE is for a file system that waits for a server. A local one in use is EBUSY with it too, as on Linux.
-    let force = flags & 1 != 0
-        && fscore::serve::get(port).map_or(false, |s| s.info.features.has(fscore::FsFeatures::REMOTE));
-    let check = !force && !detach;
+    // MNT_FORCE ended the calls that wait for a server (`umount_begin`); a mount in use is EBUSY with it too, as on Linux.
+    let check = !detach;
     let mut held = false;
-    if check || detach {
+    {
         crate::syscall::drain_map_holds();
         let found = MOUNTS.lock().iter().find(|m| m.port == port).map(|m| (m._ty.name(), m.serve.open_files() > 0 || crate::syscall::mmap_files_on_port(m.port)));
         if let Some((name, open)) = found {
@@ -658,7 +663,7 @@ pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize>
             if check && (open || (name != "fuse" && sched::any_cwd_under_ns(target.as_bytes(), sched::current_mntns()))) { return Some(-16); }
         }
     }
-    if detach && !force && held {
+    if detach && held {
         let range;
         {
             // Move MOUNTS -> DETACHED under one MOUNTS lock (dev_mounted takes MOUNTS then DETACHED): the device never looks free.

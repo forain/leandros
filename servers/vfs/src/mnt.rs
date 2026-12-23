@@ -875,6 +875,14 @@ pub fn tmpfs_mounted_at(ns: NsId, target: &[u8]) -> bool {
     walk_idx(&n.mnts, target).map_or(false, |(i, off)| off == target.len() && n.mnts[i].fstype == "tmpfs" && n.mnts[i].sb != 0)
 }
 
+/// Is there a mount at exactly `target` that [`umount`] would take away, were it not busy?
+pub fn may_umount(ns: NsId, target: &[u8]) -> bool {
+    let g = NS.lock();
+    let Some(t) = g.get(&ns).map(|n| &n.mnts) else { return false };
+    let Some((i, off)) = walk_idx(t, target) else { return false };
+    (off == target.len() || (target == b"/" && off == 0)) && t[i].parent != 0 && t[i].locked & LOCK_MNT == 0
+}
+
 /// umount2 of the mount at namespace path `target`. The mount must be the
 /// final component's mountpoint (EINVAL otherwise), not the namespace root,
 /// not locked (EINVAL), and without submounts unless `detach` (EBUSY). A

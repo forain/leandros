@@ -12808,6 +12808,9 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     let target = match resolve_user_path(target_ptr).and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)) { Ok(p) => p, Err(e) => return e };
     // Any mount is busy while a file opened through it is open. A tmpfs mount is also busy while a task of this namespace has
     // its cwd or root inside, and the last mount of an instance while a file of it is mapped.
+    if flags & MNT_FORCE != 0 && sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) && vfs::mnt::may_umount(mns, target.ns_bytes()) {
+        umount_force_begin(&target, true);
+    }
     if flags & MNT_DETACH == 0 {
         let t = target.ns_bytes();
         if vfs::mnt::opened_at(mns, t) { return -16; }
@@ -12854,6 +12857,16 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     r
 }
 
+/// MNT_FORCE, before any check whether the mount is busy: the file system of the mount at `target` ends the calls that wait for
+/// its server, whichever of its mounts that is (Linux `umount_begin` of the superblock). `other`: `target` is a bind mount or a
+/// namespace's copy, so its backing path may lie anywhere in the file system; else it must be the mount point of one.
+fn umount_force_begin(target: &KPath, other: bool) {
+    let b = target.bytes();
+    if let Some((port, plen)) = vfs::route_port_of(b) {
+        if other || plen == b.len() { crate::fstype::umount_begin(port); }
+    }
+}
+
 fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     let mns = sched::current_mntns();
     if mns != 0 { return sys_umount_ns(mns, target_ptr, umount_flags); }
@@ -12862,6 +12875,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     // Only MNT_DETACH skips the checks. MNT_FORCE is for file systems that wait for a server (`umount_serve_port`, FUSE): there it
     // ends the waiting calls; a local file system in use stays EBUSY, as on Linux.
     let lazy = umount_flags & 2 != 0;
+    if umount_flags & 1 != 0 { umount_force_begin(&target_path, vfs::alias::is_mountpoint(target_path.ns_bytes())); }
     // An alias mount (bind, tmpfs, devpts, a further f2fs mount) is busy while a file opened through it is open. Mappings of
     // files that are closed by now carry no mount: only the last mount of a tmpfs instance sees those (`sb_busy`).
     if !lazy && vfs::alias::opened_at(target_path.ns_bytes()) != 0 { return -16; }
@@ -12927,9 +12941,9 @@ pub(crate) fn remount_fuse(_prefix: &str, port: u32, ro: bool, flags: Option<usi
 pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize> {
     if !vfs::mount_at_prefix(target_str).is_some_and(|e| e.fstype.starts_with("fuse")) { return None; }
     // The handles unmapped files kept open count as open files: release them first.
-    if umount_flags & 3 == 0 { drain_map_holds(); }
-    // MNT_FORCE (1) | MNT_DETACH (2)
-    let r = fuse_server::unmount(target_str, umount_flags & 3 != 0);
+    if umount_flags & 2 == 0 { drain_map_holds(); }
+    // MNT_FORCE ended the connection already (`fuse_server::umount_begin`); it does not take away a mount in use.
+    let r = fuse_server::unmount(target_str, umount_flags & 2 != 0);
     if r == 0 { vfs::set_mount_noexec(target_str.trim_end_matches('/'), false); }
     if r == 0 && target_str != "/" { vfs::inotify_unmounted(target_str.as_bytes()); }
     Some(r)

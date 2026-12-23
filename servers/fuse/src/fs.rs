@@ -336,6 +336,7 @@ impl SuperOps for FuseFs {
         self.sv.bind_sb(sb);
         if let Some((u, g)) = self.cfg.owner { self.sv.owner_only(u, g); }
     }
+    fn umount_begin(&self) { self.tr.abort(); }
     /// The mount goes away: FORGET what the daemon was told about, then DESTROY.
     #[cfg(feature = "module")]
     fn shutdown(&self) { self.drop_caches(2); self.tr.destroy(); }
