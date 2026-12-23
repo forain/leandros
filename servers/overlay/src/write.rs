@@ -347,6 +347,7 @@ impl OvlFs {
                 Err(e) if e == ENODATA || e == EOPNOTSUPP => cap.clear(),
                 Err(e) => return Err(e),
             }
+            let mut late = fs.late_sample(up);
             self.copy_data(src, up, a.size)?;
             if !cap.is_empty() { self.layers[0].changing(|fs| fs.xattr_set(up, XattrNs::Security, b"capability", &cap, 0))?; }
             if a.mode & 0o6000 != 0 { fs.setattr(up, &SetAttr { mask: sa::MODE, mode: a.mode & 0o7777, ..SetAttr::default() }, &self.cx)?; }
@@ -354,7 +355,7 @@ impl OvlFs {
                 let (fh, _) = fs.open(up, 1, &self.cx)?;
                 let r = self.layers[0].reading(|fs| fs.fsync(up, fh, true));
                 self.layers[0].reading(|fs| fs.release(up, fh));
-                r?;
+                r.and(fs.late_error(up, &mut late))?;
             }
             // A link or a rename is not a change of the data.
             let _ = fs.setattr(up, &SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: a.atime_ns, mtime_ns: a.mtime_ns, ..SetAttr::default() }, &self.cx);

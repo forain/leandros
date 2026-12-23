@@ -85,7 +85,7 @@ impl Node {
     fn shows(&self, ino: u64) -> u64 { match self.shown.load(Ordering::Relaxed) { 0 => ino, s => s } }
 }
 
-struct OFile { li: u16, rino: Ino, fh: Fh }
+struct OFile { li: u16, rino: Ino, fh: Fh, /** `late_sample` of the layer */ late: u32 }
 
 #[derive(Default)]
 pub(crate) struct St {
@@ -735,10 +735,11 @@ impl FileOps for OvlFs {
         if self.is_volatile() { flags &= !0o4010000; } // O_SYNC, O_DSYNC
         let l = &self.layers[li];
         let (fh, of) = l.fs.open(r, flags, &self.cx)?;
+        let late = l.fs.late_sample(r);
         let mut st = self.st.lock();
         st.next_fh += 1;
         let id = st.next_fh;
-        st.files.insert(id, OFile { li: li as u16, rino: r, fh });
+        st.files.insert(id, OFile { li: li as u16, rino: r, fh, late });
         Ok((Fh(id), of))
     }
     fn release(&self, _ino: Ino, fh: Fh) {
@@ -754,7 +755,10 @@ impl FileOps for OvlFs {
     }
     fn fsync(&self, _ino: Ino, fh: Fh, datasync: bool) -> R<()> {
         if self.is_volatile() { return Ok(()); }
-        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].reading(|fs| fs.fsync(f.1, f.2, datasync)), None => Ok(()) }
+        let Some((li, r, h)) = self.ofile(fh) else { return Ok(()) };
+        let l = &self.layers[li as usize];
+        let done = l.reading(|fs| fs.fsync(r, h, datasync));
+        done.and(fscore::filemap::late_once(&*l.fs, r, |f| if let Some(x) = self.st.lock().files.get_mut(&fh.0) { f(&mut x.late) }))
     }
     fn fallocate_fh(&self, _ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, _cx: &Cx) -> R<()> {
         match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.fallocate_fh(f.1, f.2, mode, off, len, &self.cx), None => Err(EBADF) }

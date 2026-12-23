@@ -915,7 +915,8 @@ impl FileOps for FuseFs {
         let mut b = [0u8; 16];
         p64(&mut b, 0, fh.0); p32(&mut b, 8, datasync as u32);
         let dir = self.is_dir(ino);
-        if !dir { self.fsync_pages(ino, fh)?; }
+        // (As on Linux the daemon gets no FSYNC then.)
+        if !dir && !self.fsync_pages(ino, fh)? { return Ok(()); }
         match self.call(if dir { FSYNCDIR } else { FSYNC }, ino.0, &Self::cr(&Self::cx_now()), &[&b]) {
             Err(e) if e == ENOSYS => Ok(()),
             x => x.map(|_| ()),
