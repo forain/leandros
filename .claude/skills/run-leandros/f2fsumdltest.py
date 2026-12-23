@@ -4,7 +4,9 @@
 Unmount while opens are in flight (lane f2fsumdl). Unmount used to leave the fscore registry (SERVES.write) under
 F2FS_MOUNTS while an open in flight held SERVES.read and waited for F2FS_MOUNTS: an ABBA deadlock. Boots with a scratch
 64 MiB f2fs volume on /mnt/ud, then N times: mount, three `f2fstest umspin` processes loop open/close, umount retried until it wins a gap between two opens (a plain umount is EBUSY while an open is live since lane f2fsbusy; must
-return rc 0 within the timeout), the spinners end, remount + a file round trip. No knob needed.
+return rc 0 within the timeout), the spinners end. Then N times the same with three `f2fstest umdirty` processes that store
+through shared mappings: after a remount the last round each of them closed must be on the volume (the unmount flushes again
+what was dirtied during its first flush). Last a remount + a file round trip. No knob needed.
 Exit 0 iff all pass.
 """
 import os, re, shutil, subprocess, sys
@@ -65,6 +67,21 @@ def main(argv):
             if not ok: break
             check(f"spinners-ended{n}", len(re.findall(r"umspin: done", o)) == 3)
         else:
+            # Pages dirtied through a mapping behind the unmount's first flush: whatever was closed when the unmount
+            # succeeded must be on the volume.
+            for n in range(1, loops + 1):
+                if not mount():
+                    check(f"dirty-mount{n}", False); break
+                o = run("for i in 1 2 3; do /bin/f2fstest umdirty /mnt/ud $i %d > /tmp/dirt$i.log 2>&1 & done; sleep 2; "
+                        "UM=1; for t in $(seq 1 3000); do umount /mnt/ud 2>/dev/null && { UM=0; break; }; done; echo UMOUNT_RC=$UM; wait; cat /tmp/dirt1.log /tmp/dirt2.log /tmp/dirt3.log" % secs, 300)
+                last = dict(re.findall(r"umdirty: file (\d) last (\d+)", o))
+                ok = "UMOUNT_RC=0" in o and len(last) == 3 and all(int(v) > 0 for v in last.values())
+                check(f"umount-while-dirtied{n}", ok, str(last))
+                if not ok: break
+                if not mount():
+                    check(f"dirty-remount{n}", False); break
+                o = run("; ".join(f"/bin/f2fstest umcheck /mnt/ud {k} {v}" for k, v in sorted(last.items())) + "; umount /mnt/ud", 120)
+                check(f"dirty-pages-on-disk{n}", len(re.findall(r"umcheck: PASS", o)) == 3, " ".join(re.findall(r"umcheck: page .*", o)))
             check("remount", mount())
             check("roundtrip", "RT_OK" in run("echo hi > /mnt/ud/rt && cat /mnt/ud/rt && echo RT_OK && umount /mnt/ud", 120))
     finally:
