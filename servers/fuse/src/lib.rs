@@ -753,6 +753,8 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
         let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
         let sv = fscore::serve::Serve::in_room(room, fsx.clone(), prefix);
         if rdonly { sv.set_ro(true); } // a state of the mount, not of the file system: a remount can end it
+        // Also for the calls that do not come through `ops::dispatch`.
+        if !o.allow_other { sv.set_owner_only(o.user_id, o.group_id); }
         fsx.bind(Arc::downgrade(&sv));
         fsx.set_port(p);
         fscore::serve::register(p, sv.clone());
