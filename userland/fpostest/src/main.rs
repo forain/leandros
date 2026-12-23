@@ -939,8 +939,23 @@ fn loop_dev(o: &mut Out, dir: &str) {
         at_case(o, "loop", "pread", Some(&dev), procs, how);
         at_case(o, "loop", "pwrite", Some(&dev), procs, how);
     }
-    unsafe { ioctl(lfd, LOOP_CLR_FD, 0usize); close(lfd); close(ctl); close(ifd); }
-    let _ = std::fs::remove_file(&img);
+    // The device holds its file: without a name and without another descriptor it stays that file, whatever is made next.
+    unsafe { close(ifd); }
+    std::fs::remove_file(&img).unwrap();
+    let new: Vec<String> = (0..16).map(|i| format!("{dir}/fpos-new{i}")).collect();
+    for p in &new { std::fs::write(p, vec![b'n'; 4096]).unwrap(); }
+    let (w, mut r) = (vec![b'l'; 4096], vec![0u8; 4096]);
+    let ok = unsafe { pwrite(lfd, w.as_ptr(), 4096, 0) == 4096 && pread(lfd, r.as_mut_ptr(), 4096, 0) == 4096 } && r == w;
+    let kept = new.iter().all(|p| std::fs::read(p).unwrap() == vec![b'n'; 4096]);
+    for p in &new { let _ = std::fs::remove_file(p); }
+    o.say(ok && kept, "loop unlinked", dir, format!("its file {}, the new files {}", if ok { "kept" } else { "lost" }, if kept { "untouched" } else { "changed" }));
+    // Only a regular file can be behind one.
+    unsafe { ioctl(lfd, LOOP_CLR_FD, 0usize); }
+    let d = opn(dir, 0);
+    let refused = unsafe { ioctl(lfd, LOOP_SET_FD, d as usize) } != 0;
+    if !refused { unsafe { ioctl(lfd, LOOP_CLR_FD, 0usize); } }
+    o.say(refused, "loop directory", dir, String::from("LOOP_SET_FD of a directory"));
+    unsafe { close(d); close(lfd); close(ctl); }
 }
 
 /// Cost of one call in ns (the fastest of 15 rounds), one user at a time: `alone` one descriptor in a process without
