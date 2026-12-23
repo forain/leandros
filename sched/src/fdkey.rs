@@ -64,6 +64,16 @@ pub fn set(tid: u32, key: u32, tgid: u32) -> bool {
     put(tid, key, tgid)
 }
 
+/// [`set`] for a thread that may have a table here already: that one's key (0: none) and whether nobody names it any more.
+/// None: the registry is full.
+pub fn replace(tid: u32, key: u32, tgid: u32) -> Option<(u32, bool)> {
+    let _g = WRITE.lock();
+    let named = |k: u32| TID_KEY.iter().any(|s| { let w = s.load(Ordering::Relaxed); w != 0 && w as u32 == k });
+    let old = override_of(tid).unwrap_or(0);
+    if !put(tid, key, tgid) { return None; }
+    Some((old, old != 0 && !named(old)))
+}
+
 /// Forget `tid`'s private table. `Some((key, tgid, last))`: `last` = no other
 /// thread still uses `key`.
 pub fn drop(tid: u32) -> Option<(u32, u32, bool)> {
@@ -80,6 +90,19 @@ pub fn drop(tid: u32) -> Option<(u32, u32, bool)> {
         }
     }
     None
+}
+
+/// Threads `a` and `b` of one group exchange their pids (an execve by a thread that is not the leader): each task keeps
+/// its table.
+pub fn exchange(a: u32, b: u32) {
+    if !any() { return; }
+    let _g = WRITE.lock();
+    for s in TID_KEY.iter() {
+        let v = s.load(Ordering::Relaxed);
+        if v == 0 { continue; }
+        let to = match (v >> 32) as u32 { t if t == a => b, t if t == b => a, _ => continue };
+        s.store((to as u64) << 32 | v as u32 as u64, Ordering::Release);
+    }
 }
 
 /// A child thread (CLONE_THREAD|CLONE_FILES) joins its creator's private

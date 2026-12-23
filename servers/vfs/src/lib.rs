@@ -5468,13 +5468,15 @@ fn table_ref_uncached(pid: u32) -> Option<FdTableRef> {
     Some(t)
 }
 
-/// `pid`'s table, created empty if it has none.
-fn table_ref_or_create(pid: u32) -> FdTableRef {
+/// The table `pid`, created empty if there is none. None: it isn't `who`'s any more. That is looked at under the map lock
+/// (`rekey_table_if`), so no table is made under a key that `who` has left.
+fn table_ref_or_create(who: u32, pid: u32) -> Option<FdTableRef> {
     let mut m = FD_TABLES.lock();
-    if let Some(t) = m.map.get(&pid) { return t.clone(); }
+    if let Some(t) = m.map.get(&pid) { return Some(t.clone()); }
+    if tbl_key(who) != pid { return None; }
     let t: FdTableRef = alloc::sync::Arc::new(FdTableLock::new_typed(ProcFdTable::new(pid)));
     m.map.insert(pid, t.clone());
-    t
+    Some(t)
 }
 
 /// Every table, for a scan: references taken under the map lock, each table
@@ -5516,6 +5518,17 @@ impl TblSlot {
         let g: FdTableGuard = unsafe { core::mem::transmute(g) };
         self.table = Some(t);
         self.guard = Some(g);
+    }
+
+    /// [`Self::lock`] unless somebody has it: false.
+    fn try_lock(&mut self, t: FdTableRef) -> bool {
+        self.release();
+        let Some(g) = t.try_lock() else { return false };
+        // SAFETY: as in `lock`.
+        let g: FdTableGuard = unsafe { core::mem::transmute(g) };
+        self.table = Some(t);
+        self.guard = Some(g);
+        true
     }
 
     fn get(&mut self) -> &mut ProcFdTable {
@@ -5560,7 +5573,7 @@ fn get_or_create<'a>(who: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTa
         let mut found = lock_tbl(pid, slot);
         for _ in 0..4 {
             if found { break; }
-            let t = table_ref_or_create(pid);
+            let Some(t) = table_ref_or_create(who, pid) else { break };
             slot.lock(t);
             found = slot.holds(pid);
             if !found { slot.release(); }
@@ -5573,11 +5586,7 @@ fn get_or_create<'a>(who: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTa
 /// [`with_tbl`] for an exact table id, with no thread translation.
 fn with_tbl_raw<R>(id: u32, f: impl FnOnce(&mut ProcFdTable) -> R) -> Option<R> {
     let mut slot = TblSlot::new();
-    if !slot.holds(id) {
-        let t = table_ref(id)?;
-        slot.lock(t);
-        if !slot.holds(id) { return None; }
-    }
+    if !lock_tbl(id, &mut slot) { return None; }
     Some(f(slot.get()))
 }
 
@@ -14018,19 +14027,42 @@ fn copy_fd_table_whole(src_pid: u32, dst_key: u32, owner: u32) -> Result<bool, i
     Ok(true)
 }
 
-/// Table `key` belongs to process `owner` from now on. A copy that may still be thrown away has an owner of its own until
-/// then: closing it must not release the record locks of the process.
+/// Move the table `from` to id `to`, if `rename` says so. `rename` changes the key in the tasks that use the table. It runs
+/// under the table's lock and the map's, so a lookup finds the table by the old key or by the new one, and never none. It must
+/// only take leaf locks. Returns its answer.
+///
+/// None: someone has the table locked, and nothing was done. A holder may take long (a fork copies up to 64k descriptors), and
+/// the caller has locks that everybody needs: it lets go of them, waits with [`table_settle`] and tries again. With `wait` it
+/// waits here.
+pub fn rekey_table_if(from: u32, to: u32, wait: bool, rename: impl Fn() -> bool) -> Option<bool> {
+    let mut slot = TblSlot::new();
+    if let Some(t) = table_ref_uncached(from) {
+        if wait { slot.lock(t); } else if !slot.try_lock(t) { return None; }
+        if !slot.holds(from) { return None; }
+    }
+    let mut m = FD_TABLES.lock();
+    // Made since the lookup. The map lock comes after the table's.
+    if slot.guard.is_none() && m.map.contains_key(&from) { return None; }
+    if !rename() { return Some(false); }
+    let Some(t) = m.map.remove(&from) else { return Some(true) };
+    let g = slot.get();
+    g.pid = to;
+    // The process it belongs to, or no process: a table left to its sharers is not the old owner's, whose record locks and
+    // limit have nothing to do with it any more.
+    g.owner = to;
+    let stale = m.map.insert(to, t);
+    drop(m);
+    slot.release();
+    if let Some(stale) = stale { stale.lock().dead = true; }
+    Some(true)
+}
+
+/// The table `key` (a private one) belongs to process `owner` from now on. A copy that may still be thrown away has an owner
+/// of its own until then: closing it must not release the record locks of the process.
 pub fn set_table_owner(key: u32, owner: u32) { with_tbl_raw(key, |t| t.owner = owner); }
 
-/// Move the table `from` to id `to` (exec: a private table becomes the
-/// process table). The map lock is never held with a table lock.
-pub fn rekey_table(from: u32, to: u32) {
-    let t = FD_TABLES.lock().map.remove(&from);
-    let Some(t) = t else { return };
-    t.lock().pid = to;
-    let stale = FD_TABLES.lock().map.insert(to, t);
-    if let Some(stale) = stale { stale.lock().dead = true; }
-}
+/// Wait until whoever has the table `key` locked is done.
+pub fn table_settle(key: u32) { lock_tbl(key, &mut TblSlot::new()); }
 
 /// dup2/dup3 implicitly closes the replaced newfd (its table entry left with `clear_counted`): drop the per-object
 /// reference, release the process's POSIX locks on it, send the mount's VFS_CLOSE when it was the last reference to
