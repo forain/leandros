@@ -25,8 +25,24 @@ pub(crate) const INFO_REQUEST: u8 = 11;
 #[allow(dead_code)] // shared source: only the kernel build uses it
 pub(crate) const REFUSED_WAIT: u64 = 60 * SEC;
 
+/// Does message `msg` name the server it is for? A Request and a Renew are for one server. An Information-Request is for any:
+/// with the name of the server that answered last, every other one must ignore it (RFC 8415 16.12), and a server that was
+/// replaced would never be missed.
+pub(crate) fn names_server(msg: u8) -> bool { matches!(msg, REQUEST | RENEW) }
+
+/// Value of the Elapsed Time option (RFC 8415 21.9): hundredths of a second since the first transmission of the exchange. A
+/// backup server answers only when it sees that the first one does not.
+pub(crate) fn elapsed(began: u64, now: u64) -> u16 { (now.saturating_sub(began) / 10_000_000).min(0xffff) as u16 }
+
+/// `t` with the random factor of RFC 8415 15: 90 to 110 % for `r` from 0 to 255, for the first Solicit never less than `t`. So
+/// hosts that start together do not repeat together.
+pub(crate) fn spread(t: u64, r: u8, msg: u8, sent: u8) -> u64 {
+    let r = if msg == SOLICIT && sent <= 1 { 128 + r as u64 / 2 } else { r as u64 };
+    t - t / 10 + t / 5 / 255 * r
+}
+
 /// Time to wait for an answer to transmission number `sent` (1 = the first) of message `msg`: the
-/// initial time, doubled each time up to the maximum (RFC 8415 7.6 and 15, without the random factor).
+/// initial time, doubled each time up to the maximum (RFC 8415 7.6 and 15; the random factor is [`spread`]).
 pub(crate) fn rexmit_after(msg: u8, sent: u8) -> u64 {
     let (irt, mrt) = match msg {
         REQUEST => (1, 30),

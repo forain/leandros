@@ -1,6 +1,6 @@
 //! DHCPv6 information refresh time: default, 600 s floor, infinity (RFC 8415 21.23);
 //! retransmission times and counts (RFC 8415 7.6).
-use crate::dhcp6time::{exhausted, refresh_time, rexmit_after, INFO_REQUEST, REBIND, RENEW, REQUEST, SOLICIT};
+use crate::dhcp6time::{elapsed, exhausted, names_server, refresh_time, rexmit_after, spread, INFO_REQUEST, REBIND, RENEW, REQUEST, SOLICIT};
 
 const SEC: u64 = 1_000_000_000;
 const NOW: u64 = 1_000;
@@ -53,4 +53,33 @@ fn only_a_request_is_given_up() {
     for m in [SOLICIT, INFO_REQUEST, RENEW, REBIND] { assert!(!exhausted(m, u8::MAX)); }
     assert!(!exhausted(REQUEST, 9));
     assert!(exhausted(REQUEST, 10));
+}
+
+/// The random factor: 90 to 110 %, and the first Solicit is never repeated early.
+#[test]
+fn spread_of_the_repeat_times() {
+    for t in [SEC, 30 * SEC, 3600 * SEC] {
+        let (lo, hi) = (spread(t, 0, REQUEST, 1), spread(t, 255, REQUEST, 1));
+        assert_eq!(lo, t - t / 10);
+        assert!(hi > t + t / 11 && hi <= t + t / 10, "{hi}");
+        assert!(spread(t, 0, SOLICIT, 1) >= t);
+        assert!(spread(t, 255, SOLICIT, 1) <= t + t / 10);
+        assert_eq!(spread(t, 0, SOLICIT, 2), lo);
+    }
+}
+
+/// Elapsed Time counts from the first transmission and stops at its largest value.
+#[test]
+fn elapsed_time() {
+    assert_eq!(elapsed(5 * SEC, 5 * SEC), 0);
+    assert_eq!(elapsed(5 * SEC, 8 * SEC), 300);
+    assert_eq!(elapsed(5 * SEC, 5000 * SEC), 0xffff);
+    assert_eq!(elapsed(5 * SEC, 0), 0);
+}
+
+/// Only messages for one server name it.
+#[test]
+fn server_identifier() {
+    let named: Vec<u8> = (0..=11).filter(|m| names_server(*m)).collect();
+    assert_eq!(named, [REQUEST, RENEW]);
 }

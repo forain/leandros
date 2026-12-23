@@ -43,8 +43,9 @@ struct D6 {
     st: u8,
     xid: [u8; 3],
     tries: u8,
-    /// Next (re)transmission.
+    /// Next (re)transmission, and when the first one of the exchange was.
     next: u64,
+    began: u64,
     /// Server identifier option body picked from the Advertise.
     server: Vec<u8>,
     /// Address offered / bound and its valid-lifetime end (`ONE_SHOT` = infinite).
@@ -62,7 +63,7 @@ struct D6 {
 }
 impl D6 {
     const fn new() -> D6 {
-        D6 { mode: MODE_NONE, st: IDLE, xid: [0; 3], tries: 0, next: 0, server: Vec::new(), offer: Vec::new(), bound: Vec::new(),
+        D6 { mode: MODE_NONE, st: IDLE, xid: [0; 3], tries: 0, next: 0, began: 0, server: Vec::new(), offer: Vec::new(), bound: Vec::new(),
              dns: Vec::new(), dom: Vec::new(), replies: 0,
              t1_at: u64::MAX, t2_at: u64::MAX, refresh_at: u64::MAX, sent: [0; 4] }
     }
@@ -207,10 +208,10 @@ pub(crate) fn client_duid() -> Vec<u8> {
     b[..n].to_vec()
 }
 
-fn build(msg: u8, d: &D6, duid: &[u8], iaid: u32) -> Vec<u8> {
+fn build(msg: u8, d: &D6, duid: &[u8], iaid: u32, now: u64) -> Vec<u8> {
     let mut p = alloc::vec![msg, d.xid[0], d.xid[1], d.xid[2]];
     opt(&mut p, 1, duid);
-    if !d.server.is_empty() && msg != 1 && msg != 6 { opt(&mut p, 2, &d.server); }
+    if !d.server.is_empty() && dhcp6time::names_server(msg) { opt(&mut p, 2, &d.server); }
     if msg != 11 {
         let mut ia = Vec::new();
         ia.extend_from_slice(&iaid.to_be_bytes());
@@ -226,7 +227,7 @@ fn build(msg: u8, d: &D6, duid: &[u8], iaid: u32) -> Vec<u8> {
         opt(&mut p, 3, &ia);
     }
     opt(&mut p, 6, &[0, 23, 0, 24]);
-    opt(&mut p, 8, &[0, 0]);
+    opt(&mut p, 8, &dhcp6time::elapsed(d.began, now).to_be_bytes());
     // Rapid Commit (RFC 8415 option 14): ask for a two-message exchange.
     if msg == 1 { opt(&mut p, 14, &[]); }
     p
@@ -392,9 +393,10 @@ pub(crate) fn pass(nif: netdev::Netif, s: &mut crate::NetStack, now: u64) -> Opt
             REBIND => dhcp6time::REBIND, _ => dhcp6time::INFO_REQUEST,
         };
         d.sent[match msg { 1 | 3 => 0, 5 => 1, 6 => 2, _ => 3 }] += (msg != 3) as u32;
-        let p = build(msg, d, &duid, iaid);
+        if d.tries == 0 { d.began = now; }
+        let p = build(msg, d, &duid, iaid, now);
         d.tries = d.tries.saturating_add(1);
-        d.next = now + dhcp6time::rexmit_after(msg, d.tries);
+        d.next = now + dhcp6time::spread(dhcp6time::rexmit_after(msg, d.tries), fresh_xid(id, now ^ 4)[0], msg, d.tries);
         Some(p)
     });
     if let Some(p) = go {
