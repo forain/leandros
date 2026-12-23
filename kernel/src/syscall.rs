@@ -13472,8 +13472,9 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
     };
     match r {
         Ok(port) => {
-            // /proc/mounts names the server's directory (as umount.nfs and findmnt expect); kept for good, like the mount point.
-            if fst.flags().has(fscore::FsTypeFlags::NET) { vfs::set_mount_source_by_port(port, alloc::boxed::Box::leak(c.source.into())); }
+            // /proc/mounts names the source as it was given: a server's directory (as umount.nfs and findmnt expect), or what a
+            // FUSE daemon calls itself. Kept for good, like the mount point. A block device has its own name there.
+            if dev.is_none() && !c.source.is_empty() { vfs::set_mount_source_by_port(port, alloc::boxed::Box::leak(c.source.into())); }
             if c.ex.userns != 0 { vfs::set_mount_untrusted(port); } // as in sys_mount_fuse, which a FUSE module does not use
             new_mount_extras(port, c.flags);
             0
