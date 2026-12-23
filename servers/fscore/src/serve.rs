@@ -47,6 +47,9 @@ pub const LINK_REDIRECT_ERR: i64 = -4101;
 const MAX_LINKS: u32 = 40;
 
 const O_ACCMODE: u64 = 3;
+/// Is a file opened with `flags` open for writing?
+#[inline]
+fn can_write(flags: u64) -> bool { matches!(flags & O_ACCMODE, 1 | 2) }
 const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
@@ -1183,9 +1186,11 @@ impl Serve {
     /// regular open file of this mount (the caller falls back to the path). `Some(v)`: the new open file, or `-errno`.
     pub fn reopen_fid(&self, host: &dyn Host, fid: u64, flags: u64, pid: u32) -> Option<i64> {
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
-        let flags = flags & !(O_CREAT | O_EXCL);
         let lc = LazyCred::new(host, pid);
         let v = match self.iview(host, ino, None, None) { Ok(v) => v, Err(e) => return Some(e.neg()) };
+        // The caller truncates (`truncate_fid`) once it knows the file is still the one it meant; the right is asked here.
+        if flags & (O_TRUNC | O_PATH) == O_TRUNC && !self.mayl(&lc, &v, xattr::MAY_WRITE) { return Some(EACCES.neg()); }
+        let flags = flags & !(O_CREAT | O_EXCL | O_TRUNC);
         Some(self.open_finish_v(host, Node { ino, v }, &path, flags, &lc, false, &[]))
     }
     /// `O_TRUNC` of regular open file `fid` (set-id bits dropped first), for a reopen by handle that checked its target first.
@@ -1675,7 +1680,7 @@ impl Serve {
         let Some(_ch) = self.changing() else { return Some(EROFS.neg() as isize) };
         let Some((ino, dir, fh, _, flags)) = self.file_info(fid) else { return Some(EBADF.neg() as isize) };
         if dir { return Some(EISDIR.neg() as isize); }
-        if flags & 3 == 0 { return Some(EBADF.neg() as isize); }
+        if !can_write(flags) { return Some(EBADF.neg() as isize); }
         if flags & 0o10000 != 0 { return None; }
         let len = len.min(1 << 24);
         let cx = mkcx(pid, c);
@@ -1909,8 +1914,8 @@ impl Serve {
             // Device nodes and FIFOs: the VFS owns the object (same reply encodings as f2fs).
             S_IFCHR | S_IFBLK | S_IFIFO if flags & O_PATH == 0 => {
                 let mut want = 0u8;
-                if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
-                if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
+                if acc != 1 { want |= xattr::MAY_READ; }
+                if acc != 0 || flags & O_TRUNC != 0 { want |= xattr::MAY_WRITE; }
                 if !self.mayl(lc, &node.v, want) { return erv(EACCES); }
                 if kind != S_IFIFO && self.nodev.load(core::sync::atomic::Ordering::Relaxed) { return erv(EACCES); }
                 if kind == S_IFIFO {
@@ -1930,16 +1935,19 @@ impl Serve {
         if dir && (acc != 0 || flags & (O_TRUNC | O_CREAT) != 0) { return erv(EISDIR); }
         if !dir && flags & O_DIRECTORY != 0 { return erv(ENOTDIR); }
         let _ch = if acc != 0 || flags & O_TRUNC != 0 { match self.changing() { Some(c) => Some(c), None => return erv(EROFS) } } else { None };
+        // (Mode 3 needs both permissions, and allows neither read nor write: Linux `ACC_MODE`, `OPEN_FMODE`.)
+        // O_TRUNC changes the file whatever the mode, so it needs write permission too; asked before the filesystem's open,
+        // which may truncate or copy the file by itself.
         let mut want = 0u8;
-        if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }
-        if acc == 1 || acc == 2 { want |= xattr::MAY_WRITE; }
+        if acc != 1 { want |= xattr::MAY_READ; }
+        if acc != 0 || flags & O_TRUNC != 0 { want |= xattr::MAY_WRITE; }
         if exec_open { want = if acc == 0 { xattr::MAY_EXEC } else { return erv(EACCES) }; }
         if flags & O_PATH != 0 && kind != S_IFREG && kind != S_IFDIR { want = 0; }
         // A gate that decides write opens itself (/proc/sys) replaces the owner/mode check of the write bit; it runs in `open` below.
         let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
         if !self.mayl(lc, &node.v, chk) { return erv(EACCES); }
         if exec_open && !self.mayl(lc, &node.v, xattr::MAY_READ) { host.exec_unreadable(); }
-        let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
+        let trunc = !dir && flags & O_TRUNC != 0 && self.fs.trait_mutations();
         self.fs.open_window();
         let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else { None };
         let (fh, ofl) = match fast {

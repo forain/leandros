@@ -3382,7 +3382,6 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
 
     const PROT_WRITE: usize = 0x2;
     const O_ACCMODE: u32 = 3;
-    const O_WRONLY: u32 = 1;
     const O_RDWR: u32 = 2;
     const O_PATH: u32 = 0o10000000;
     let kind = file.kind();
@@ -3391,7 +3390,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // may be written too.
     if file.is_file() {
         if file.open_flags() & O_PATH != 0 { return -9; } // EBADF
-        if acc == O_WRONLY || flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && acc != O_RDWR { return -13; } // EACCES
+        if !file.allows(false) || flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && acc != O_RDWR { return -13; } // EACCES
     }
 
     // Step 1: Check if the fd is a device supporting direct mmap via ioctl 0x1007
@@ -5030,12 +5029,8 @@ fn pread_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize,
     // A file on a mounted volume: a real positional read (through the page
     // cache), the descriptor's offset untouched — threads sharing a
     // descriptor (SQLite) no longer race on a seek/read/seek-back.
-    // Opened without read access (O_WRONLY), or O_PATH: EBADF on every filesystem.
-    const O_WRONLY: u32 = 1;
-    const O_PATH: u32 = 0o10000000;
-    if let Some(fl) = r.regular_flags() {
-        if fl & O_PATH != 0 || fl & 3 == O_WRONLY { return -9; }
-    }
+    // Asked here too: a mounted volume's direct path does not pass the handlers.
+    if !r.allows(false) { return -9; }
     if let Some((port, file_id)) = r.mounted() {
         if let Some(n) = fscore::fast::pread(port, file_id as u64, buf_ptr as *mut u8, count, offset as u64, pid) { return n; }
         // The filesystem has no direct path: seek/read/seek-back below.
@@ -5101,13 +5096,8 @@ fn pwrite_at(pid: u32, fd: usize, r: &vfs::FileRef, buf_ptr: usize, count: usize
     // A file on a mounted volume: positional (see sys_pread64). An O_APPEND
     // descriptor appends, as on Linux.
     const O_APPEND: u32 = 0o2000;
-    const O_PATH: u32 = 0o10000000;
-    // Opened read-only (or O_PATH): EBADF on every filesystem.
-    let flags = r.regular_flags();
-    if let Some(fl) = flags {
-        if fl & O_PATH != 0 || fl & 3 == 0 { return -9; }
-    }
-    if let (Some((port, file_id)), Some(flags)) = (r.mounted(), flags) {
+    if !r.allows(true) { return -9; }
+    if let (Some((port, file_id)), Some(flags)) = (r.mounted(), r.regular_flags()) {
         if let Some(n) = fscore::fast::pwrite(port, file_id as u64, buf_ptr as *const u8, count, offset as u64,
                                               match ap { 1 => false, 2 => true, _ => flags & O_APPEND != 0 }, pid) {
             if n > 0 && vfs::inotify::files_watched() { vfs::inotify_fd_event(pid, fd, vfs::inotify::IN_MODIFY, Some(r)); }
@@ -5371,7 +5361,7 @@ fn sys_ftruncate(fd: usize, length: usize) -> isize {
 fn ftruncate_on(pid: u32, fd: usize, file: &vfs::FileRef, length: usize) -> isize {
     // RLIMIT_FSIZE: growing a file past it is SIGXFSZ + EFBIG (Linux
     // inode_newsize_ok). Only regular files have a size to limit.
-    if (length as isize) >= 0 && file.regular_flags().is_some() {
+    if (length as isize) >= 0 && file.regular_flags().is_some() && file.allows(true) {
         let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
         if lim != sched::task::RLIM_INFINITY && length as u64 > lim {
             let _ = sched::fsize_check(pid, lim, u64::MAX, 0);
@@ -5409,7 +5399,7 @@ fn sys_fallocate(fd: usize, mode: usize, offset: usize, len: usize) -> isize {
 fn fallocate_on(pid: u32, fd: usize, file: &vfs::FileRef, mode: usize, offset: usize, len: usize) -> isize {
     // RLIMIT_FSIZE, as for ftruncate (Linux checks offset + len whatever
     // the mode).
-    if (offset as isize) >= 0 && (len as isize) > 0 && file.regular_flags().is_some() {
+    if (offset as isize) >= 0 && (len as isize) > 0 && file.regular_flags().is_some() && file.allows(true) {
         let lim = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
         if lim != sched::task::RLIM_INFINITY && (offset as u64).saturating_add(len as u64) > lim {
             let _ = sched::fsize_check(pid, lim, u64::MAX, 0);
@@ -8802,7 +8792,7 @@ fn sys_write_inner(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::
         // proxy whose target is the raw console (a dup'd stdio fd, possibly
         // dup2'd back onto 1/2) is console output too.
         f if !is_file && ((matches!(f, 1 | 2) && !vfs::fd_redirected(pid, f))
-            || (f < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, f))) => {
+            || (f < net_server::SOCK_FD_BASE && vfs::fd_console_may(pid, f, true))) => {
             // Job control (TOSTOP): a background writer of its controlling
             // console takes SIGTTOU; see console_read_check for the shape.
             let jc = tty_server::console_write_check();
@@ -8944,7 +8934,7 @@ fn read_once(fd: usize, buf_ptr: usize, count: usize, is_kernel: bool) -> isize 
         // lookup only runs for fds fd_is_console_stdio already accepted.
         f if (f == 0 && !vfs::fd_redirected(current_pid(), 0))
             || (f < net_server::SOCK_FD_BASE
-                && vfs::fd_is_console_stdio(current_pid(), f)
+                && vfs::fd_console_may(current_pid(), f, false)
                 && vfs::fd_vt_number(current_pid(), f) != Some(0)) => {
             if count == 0 { return 0; }
             if !is_kernel && !validate_user_buf(buf_ptr, count) { return -14; }
@@ -9145,7 +9135,7 @@ fn writev_on(fd: usize, r: &vfs::FileRef, iov_ptr: usize, iovcnt: usize) -> isiz
     // pipe, a socket) failed with EBADF instead of being written at all.
     // With a reference to a file the number says nothing any more.
     let console = !r.is_held() && ((matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
-        || (fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)));
+        || (fd < net_server::SOCK_FD_BASE && vfs::fd_console_may(pid, fd, true)));
     if console {
         // Same TOSTOP job-control gate as sys_write's console arm.
         let jc = tty_server::console_write_check();
@@ -10461,7 +10451,10 @@ fn open_verify(fd1: isize, dirfd: usize, path_ptr: usize, flags: usize, mode: us
 }
 
 fn sys_openat(dirfd: usize, path_ptr: usize, flags: usize, mode: usize) -> isize {
-    let uflags = open_flags_from_user(flags);
+    let mut uflags = open_flags_from_user(flags);
+    // With O_PATH every flag but these is ignored (Linux build_open_flags): nothing is created or truncated.
+    const O_PATH: usize = 0o10000000;
+    if uflags & O_PATH != 0 { uflags &= O_PATH | 0o200000 /* O_DIRECTORY */ | 0o400000 /* O_NOFOLLOW */ | 0o2000000 /* O_CLOEXEC */; }
     if vfs::op::open_flags_ok(uflags as u32) {
         if let Some(r) = open_fast(dirfd, path_ptr, uflags) {
             if fscore::vfast::mode() == 2 { open_verify(r, dirfd, path_ptr, uflags, mode); }
@@ -20944,7 +20937,7 @@ fn sendfile_on(out_fd: usize, fout: &vfs::FileRef, in_fd: usize, fin: &vfs::File
         return -22; // EINVAL
     }
     let out_console = !fout.is_held() && ((matches!(out_fd, 1 | 2) && !vfs::fd_redirected(pid, out_fd))
-        || vfs::fd_is_console_stdio(pid, out_fd));
+        || vfs::fd_console_may(pid, out_fd, true));
 
     // With an offset pointer the source is read positionally and in_fd's own
     // position (and any thread sharing the descriptor) is left alone; the new
@@ -21042,7 +21035,7 @@ fn splice_write_out(pid: u32, fd: usize, buf: &[u8]) -> isize {
 
 fn splice_write_once(pid: u32, fd: usize, buf: &[u8]) -> isize {
     if (matches!(fd, 1 | 2) && !vfs::fd_redirected(pid, fd))
-        || (fd < net_server::SOCK_FD_BASE && vfs::fd_is_console_stdio(pid, fd)) {
+        || (fd < net_server::SOCK_FD_BASE && vfs::fd_console_may(pid, fd, true)) {
         let jc = tty_server::console_write_check();
         if jc != 0 { return jc; }
         let _wl = match console_write_lock(pid, fd) { Ok(g) => g, Err(e) => return e };
