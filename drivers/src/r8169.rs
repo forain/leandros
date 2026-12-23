@@ -1908,6 +1908,7 @@ fn driver_thread(mut hw: Hw) {
             // away), or the speed was not resolved yet when the link came up.
             LINK.store(1 | if full { 2 } else { 0 } | (speed << 8), Ordering::SeqCst);
             rlog!("eth0: link is now {} Mbps {}-duplex", speed, if full { "full" } else { "half" });
+            if matches!(hw.ver, 34 | 35 | 36 | 38) { link_chg_patch(&hw, speed); }
             last_mode = (speed, full);
         }
         if up != last_up {
@@ -1924,7 +1925,7 @@ fn driver_thread(mut hw: Hw) {
                       speed, if full { "full" } else { "half" },
                       fc(hw::PHYS_RXFLOW), fc(hw::PHYS_TXFLOW),
                       now_ms() - t_up, lpa, s1000);
-                if hw.ver == 34 || hw.ver == 38 || hw.ver == 35 || hw.ver == 36 { link_chg_patch(&hw, speed); }
+                if matches!(hw.ver, 34 | 35 | 36 | 38) { link_chg_patch(&hw, speed); }
             } else {
                 LINK.store(0, Ordering::SeqCst);
                 rlog!("eth0: link down (PHYstatus {:02x})", ps);
