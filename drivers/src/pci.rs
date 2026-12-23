@@ -340,10 +340,11 @@ pub fn single_root() -> bool { SINGLE_ROOT.load(core::sync::atomic::Ordering::Re
 #[cfg(target_arch = "x86_64")]
 pub fn init_root_buses(rsdp_phys: u64, hhdm: u64, flat: bool) {
     if flat || core::arch::x86_64::__cpuid(1).ecx & (1 << 31) == 0 { return; }
-    let (mut tables, mut bbn) = (0, false);
+    let mut bbn = false;
     // SAFETY: the ACPI tables are readable through the HHDM.
-    unsafe { boot::acpi::for_each_aml_table(rsdp_phys, hhdm, &mut |aml| { tables += 1; bbn |= boot::acpi::aml_names(aml, b"_BBN"); }) };
-    SINGLE_ROOT.store(tables != 0 && !bbn, core::sync::atomic::Ordering::Relaxed);
+    let all = unsafe { boot::acpi::for_each_aml_table(rsdp_phys, hhdm, &mut |aml| bbn |= boot::acpi::aml_names(aml, b"_BBN")) };
+    // A table that was left out may have one: not known.
+    SINGLE_ROOT.store(all && !bbn, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// The bus behind the PCI-to-PCI bridge `bus:dev.func`, as the firmware numbered it. None: not a bridge, or not numbered.
