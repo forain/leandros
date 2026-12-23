@@ -3265,7 +3265,8 @@ impl AddressSpace {
         true
     }
 
-    /// `MAP_PRIVATE` twin of [`map_shared_vmo_lazy`](Self::map_shared_vmo_lazy), for exec images on tmpfs:
+    /// `MAP_PRIVATE` twin of [`map_shared_vmo_lazy`](Self::map_shared_vmo_lazy), for exec images on tmpfs and private
+    /// maps too big to copy:
     /// the VMA names the object and its pages are found by the fault path, mapped read-only; the first
     /// store (after an `mprotect`) takes the ordinary CoW promotion and never reaches the file.
     pub fn map_private_vmo_lazy(&mut self, virt: usize, size: usize, flags: PageFlags, vmo: u64, off: u64) -> bool {

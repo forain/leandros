@@ -1039,7 +1039,7 @@ pub fn vmo_release(id: u64) {
     if let Some(v) = dead { for phys in v.pages.iter() { tmp_page_put(phys); } }
 }
 
-/// Prepare a lazy `MAP_SHARED` mapping of `[off, off+len)` of the tmpfs/memfd
+/// Prepare a lazy mapping (`MAP_SHARED`, or a private alias) of `[off, off+len)` of the tmpfs/memfd
 /// behind `fd`: promote the file to a VMO if it has none and return the
 /// object id, WITHOUT allocating, zeroing or pinning any frame. The pages
 /// are found at fault time (`vmo_fault_frames`), against the size the file has
