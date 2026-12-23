@@ -357,7 +357,7 @@ The loan code is behind the `tcp-loan` cargo feature (off by default, not enable
 
 ## Initial sequence numbers (RFC 6528)
 
-`src/seqno.rs`: the initial sequence number of a connection, active or passive, is SipHash-2-4 of both endpoints under a 128-bit key plus a 64 ns clock, not the interface's generator. The net server calls `seqno::set_key` once at boot, before the first interface, with bytes of the kernel's random generator, and seeds `Config::random_seed` of every interface from there too. `seqno::keyed` gives other identifiers under the same key.
+`src/seqno.rs`: the initial sequence number of a connection, active or passive, is SipHash-2-4 of both endpoints and the network namespace (`Interface::set_net_ns`) under a 128-bit key plus a 64 ns clock, not the interface's generator. The net server calls `seqno::set_key` once at boot, before the first interface, with bytes of the kernel's random generator, and seeds `Config::random_seed` of every interface from there too. `seqno::keyed` gives other identifiers under the same key.
 
 ## Received packets are checked as on Linux
 

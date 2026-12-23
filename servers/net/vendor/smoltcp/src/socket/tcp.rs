@@ -1489,7 +1489,7 @@ impl<'a> Socket<'a> {
     #[cfg(not(test))]
     fn initial_seq_no(cx: &mut Context, local: IpEndpoint, remote: IpEndpoint) -> TcpSeqNumber {
         // LEANDROS: keyed (RFC 6528), not the interface's generator.
-        crate::seqno::initial(local, remote, cx.now())
+        crate::seqno::initial(cx.net_ns(), local, remote, cx.now())
     }
 
     /// Close the transmit half of the full-duplex connection.

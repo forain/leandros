@@ -17,20 +17,22 @@ fn numbers_depend_on_key_endpoints_and_clock() {
     let diff = |a: smoltcp::wire::TcpSeqNumber, b: smoltcp::wire::TcpSeqNumber| a.0.wrapping_sub(b.0);
     smoltcp::seqno::set_key([1, 2]);
     for (l, r, r2) in [(ep(1, 80), ep(2, 4000), ep(3, 4000)), (ep6(1, 80), ep6(2, 4000), ep6(3, 4000))] {
-        let a = initial(l, r, at(5_000_000));
+        let a = initial(0, l, r, at(5_000_000));
         // The same endpoints: the clock alone, 15.625 steps in a microsecond.
-        assert_eq!(diff(initial(l, r, at(5_000_064)), a), 1000);
-        assert_eq!(diff(initial(l, r, at(6_000_000)), a), 15_625_000);
+        assert_eq!(diff(initial(0, l, r, at(5_000_064)), a), 1000);
+        assert_eq!(diff(initial(0, l, r, at(6_000_000)), a), 15_625_000);
         // Another port, another address, the ends exchanged: no fixed distance.
-        let others = [initial(l, IpEndpoint::new(r.addr, 4001), at(5_000_000)), initial(l, r2, at(5_000_000)), initial(r, l, at(5_000_000))];
+        let others = [initial(0, l, IpEndpoint::new(r.addr, 4001), at(5_000_000)), initial(0, l, r2, at(5_000_000)), initial(0, r, l, at(5_000_000))];
         for o in others { assert!(diff(o, a).unsigned_abs() > 1 << 12, "{o:?} {a:?}"); }
+        // The same endpoints in another network namespace.
+        assert!(diff(initial(7, l, r, at(5_000_000)), a).unsigned_abs() > 1 << 12);
         let d1 = diff(others[0], a);
         smoltcp::seqno::set_key([1, 3]);
-        let b = initial(l, r, at(5_000_000));
+        let b = initial(0, l, r, at(5_000_000));
         assert_ne!(a, b);
-        assert_ne!(diff(initial(l, IpEndpoint::new(r.addr, 4001), at(5_000_000)), b), d1);
+        assert_ne!(diff(initial(0, l, IpEndpoint::new(r.addr, 4001), at(5_000_000)), b), d1);
         smoltcp::seqno::set_key([1, 2]);
-        assert_eq!(initial(l, r, at(5_000_000)), a);
+        assert_eq!(initial(0, l, r, at(5_000_000)), a);
     }
 
     // Both ends of real connections use it: the numbers in the SYN and the
@@ -49,7 +51,7 @@ fn numbers_depend_on_key_endpoints_and_clock() {
     set.get_mut::<tcp::Socket>(cli).connect(i.context(), ep(1, 80), 5000).unwrap();
     for _ in 0..12 { i.poll(now, &mut dev, &mut set); }
     assert!(set.get_mut::<tcp::Socket>(cli).may_send() && set.get_mut::<tcp::Socket>(srv).may_send());
-    assert_eq!(dev.syns, [(5000, initial(ep(1, 5000), ep(1, 80), now).0 as u32), (80, initial(ep(1, 80), ep(1, 5000), now).0 as u32)]);
+    assert_eq!(dev.syns, [(5000, initial(0, ep(1, 5000), ep(1, 80), now).0 as u32), (80, initial(0, ep(1, 80), ep(1, 5000), now).0 as u32)]);
 }
 
 /// A loopback wire that notes (source port, sequence number) of each SYN.

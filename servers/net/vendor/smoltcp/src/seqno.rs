@@ -73,11 +73,13 @@ fn addr_words(a: IpAddress) -> [u64; 2] {
     }
 }
 
-/// The initial sequence number of the connection `local` - `remote` at `now`.
+/// The initial sequence number of the connection `local` - `remote` at `now`
+/// in network namespace `ns`: the same addresses in another namespace, where
+/// somebody else may choose them, tell nothing about this one's numbers.
 /// The clock steps once in 64 ns, as Linux's.
-pub fn initial(local: IpEndpoint, remote: IpEndpoint, now: Instant) -> TcpSeqNumber {
+pub fn initial(ns: u16, local: IpEndpoint, remote: IpEndpoint, now: Instant) -> TcpSeqNumber {
     let (l, r) = (addr_words(local.addr), addr_words(remote.addr));
-    let ports = (local.port as u64) << 16 | remote.port as u64;
+    let ports = (ns as u64) << 32 | (local.port as u64) << 16 | remote.port as u64;
     let clock = (now.total_micros() as u64).wrapping_mul(1000) >> 6;
     TcpSeqNumber((keyed(&[l[0], l[1], r[0], r[1], ports]) as u32).wrapping_add(clock as u32) as i32)
 }
