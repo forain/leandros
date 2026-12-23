@@ -14303,6 +14303,7 @@ fn sys_linkat(
 fn sys_unlinkat(dirfd: usize, path_ptr: usize, flags: usize) -> isize {
     const AT_REMOVEDIR: usize = 0x200;
     let path = match resolve_at_path_ex(dirfd, path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
+    if path.other_root { return -16; } // EBUSY
     let pid = current_pid();
     let tag = if flags & AT_REMOVEDIR != 0 { vfs::VFS_RMDIR } else { vfs::VFS_UNLINK };
     let msg = make_vfs_msg(tag, &[path.ptr() as u64]);
@@ -14820,6 +14821,9 @@ pub(crate) struct KPath {
     ctx_pid: u32,
     /// The alias or bind mount of namespace 0 that the path lies in, `(id, flags)`. None: the file system has the flags.
     mnt0: Option<(u32, u8)>,
+    /// A place where something is mounted in another namespace, which the way there leads into: what is mounted there must not
+    /// be removed by it.
+    other_root: bool,
 }
 
 impl Drop for KPath {
@@ -14834,7 +14838,7 @@ impl KPath {
         let mut buf = Vec::with_capacity(bytes.len() + 1);
         buf.extend_from_slice(bytes);
         buf.push(0);
-        KPath { buf, ns: None, mnt_id: 0, ns_prefix_len: 0, ctx_pid: 0, mnt0: None }
+        KPath { buf, ns: None, mnt_id: 0, ns_prefix_len: 0, ctx_pid: 0, mnt0: None, other_root: false }
     }
 
     /// A namespace path (host-absolute, normalised), translated through the
@@ -14864,6 +14868,7 @@ impl KPath {
         // means the mount was live across the whole walk.
         let mut at: Option<Vec<u8>> = None; // where the path lies, when a link led there
         let mut tries = 0;
+        let mut other_root = false;
         let (walked, mnt0, other) = loop {
             let before = vfs::alias::mount_at(at.as_deref().unwrap_or(&ns));
             let (mut err, mut hop) = (0, None);
@@ -14871,7 +14876,7 @@ impl KPath {
             if err != 0 { return Err(err); }
             let to = match hop {
                 // The walk took the mount and the path from one lookup.
-                Some(ProcHop { ns: p, mnt: HopMnt::Other(m, fl) }) => { at = Some(p); break (walked, None, Some((m, fl))); }
+                Some(ProcHop { ns: p, mnt: HopMnt::Other(m, fl, top) }) => { at = Some(p); other_root = top; break (walked, None, Some((m, fl))); }
                 Some(ProcHop { ns: p, mnt: HopMnt::At(m) }) => { at = Some(p); break (walked, m, None); }
                 Some(h) => Some(h.ns),
                 None => None,
@@ -14900,6 +14905,7 @@ impl KPath {
             KPath::raw(&ns)
         } };
         kp.mnt0 = mnt0;
+        kp.other_root = other_root;
         if mid0 != 0 {
             let pid = current_pid();
             vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: Vec::new(), mnt_id: mid0, hidden_flags: Some(fl), ns: None });
@@ -15124,8 +15130,8 @@ enum HopMnt {
     Look,
     /// One of namespace 0, `(id, flags)`: that of a descriptor. None: the file system has the flags.
     At(Option<(u32, u8)>),
-    /// `(id, flags)` of one that has no record in namespace 0: another mount namespace's.
-    Other(u32, u8),
+    /// `(id, flags)` of one that has no record in namespace 0: another mount namespace's. And: the path is where it is mounted.
+    Other(u32, u8, bool),
 }
 
 impl HopMnt {
@@ -15135,7 +15141,7 @@ impl HopMnt {
         let Some((n, m)) = vfs::fd_mnt(pid, fd) else { return HopMnt::At(None) };
         let live = if n == u16::MAX { vfs::alias::flags_by_id(m) } else { vfs::mnt::flags_opt(n, m) };
         let fl = live.or_else(|| vfs::fd_mnt_flags(pid, fd)).unwrap_or(0);
-        if n == u16::MAX && vfs::alias::is_gen(m) { HopMnt::At(Some((m, fl))) } else { HopMnt::Other(m, fl) }
+        if n == u16::MAX && vfs::alias::is_gen(m) { HopMnt::At(Some((m, fl))) } else { HopMnt::Other(m, fl, false) }
     }
 }
 
@@ -15229,7 +15235,7 @@ fn backing_walk_ns0(ns: &[u8], crossed: &mut bool, err: &mut isize, hop: &mut Op
         let t = if cross {
             // Another namespace's tree: translate through it (fail closed).
             match vfs::mnt::translate(tm, &v) {
-                Some(x) => { *crossed |= x.flags & vfs::mnt::MNT_NOSUID != 0; mnt = HopMnt::Other(x.mnt_id, x.flags & vfs::alias::ENFORCED); x.backing }
+                Some(x) => { *crossed |= x.flags & vfs::mnt::MNT_NOSUID != 0; mnt = HopMnt::Other(x.mnt_id, x.flags & vfs::alias::ENFORCED, v.len() > 1 && x.ns_prefix_len == v.len()); x.backing }
                 None => return Some(b"/.leandros-hidden".to_vec()),
             }
         } else {
@@ -21009,6 +21015,7 @@ fn sys_renameat(olddirfd: usize, old_path_ptr: usize,
     const RENAME_NOREPLACE: usize = 1;
     let old = match resolve_at_path_ex(olddirfd, old_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
     let new = match resolve_at_path_ex(newdirfd, new_path_ptr, PathMode::Last) { Ok(p) => p, Err(e) => return e };
+    if old.other_root || new.other_root { return -16; } // EBUSY
     // A destination spelled with a trailing slash names a directory: a source that is not one (a symlink included,
     // it is not followed) is ENOTDIR, before anything is renamed (the slash is gone from the resolved path).
     if let Ok(nraw) = copy_user_path(new_path_ptr) {

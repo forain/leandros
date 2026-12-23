@@ -6453,6 +6453,15 @@ fn mnt_flag_check(tag: u64, msg: &Message, backing: &[u8], flags: u8) -> Result<
     Ok(())
 }
 
+/// Why a name with a mount on it (`backing` is what is mounted) cannot be removed or renamed, in the order Linux checks.
+fn mount_root_errno(tag: u64, backing: &[u8]) -> i32 {
+    let mut p = backing.to_vec();
+    p.push(0);
+    let mut st = [0u8; 256];
+    let dir = reply_val(&handle_stat(p.as_ptr() as usize, st.as_mut_ptr() as usize)) < 0 || read_stat_mode(st.as_ptr() as usize) & 0o170000 == 0o040000;
+    match tag { VFS_UNLINK if dir => -21, VFS_RMDIR if !dir => -20, _ => -16 }
+}
+
 fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>, mid_out: &mut Option<u32>)
     -> Result<(), i32>
 {
@@ -6465,6 +6474,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
     let pid = sched::current_pid();
     if let Some(cx) = mnt::callctx_get(pid, ptr) {
         if let Some(hf) = cx.hidden_flags {
+            if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && mnt::ns0::is_root(cx.mnt_id, path) { return Err(mount_root_errno(msg.tag, path)); }
             // dirfd with no name in this namespace: the flags of the mount it
             // was opened on still apply (Linux: the fd keeps its vfsmount).
             if hf & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 {
@@ -6488,7 +6498,7 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             // A mount root is busy for unlink/rmdir/rename (Linux: EBUSY); the
             // backing source must never be modified through the mount point.
             if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && mnt::is_mount_root(end, &nsp) {
-                return Err(-16);
+                return Err(mount_root_errno(msg.tag, &backing));
             }
             let fl = mnt::flags_of(end, mid);
             if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, &backing, fl)?; }
@@ -6502,6 +6512,10 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             }
         }
         }
+    }
+    // A file system on a directory of the first namespace.
+    if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && path.len() > 1 && sched::current_mntns() == 0 && reg().by_prefix(path).is_some() {
+        return Err(mount_root_errno(msg.tag, path));
     }
     if !is_tmp_path(path) { return Ok(()); }
 
@@ -21335,6 +21349,8 @@ impl fscore::serve::Host for FscoreHost {
         let id = |p: &[u8]| mnt::ns0::mount_at(p).map(|m| m.0);
         if id(&dir) != id(&to) { Some(to) } else { None }
     }
+    // (The mounts of another namespace are found by `rewrite_one`; for its tasks those of this one do not count.)
+    fn mounted_on(&self, path: &[u8]) -> bool { sched::current_mntns() == 0 && (mnt::ns0::is_mountpoint(path) || reg().by_prefix(path).is_some()) }
     fn redirect(&self, walked: &[u8], to: &[u8]) { sched::link_redirect_set(walked, to); }
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }

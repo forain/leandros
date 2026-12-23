@@ -8,7 +8,7 @@ const NOW: i64 = (1 << 30) - 1;
 const OMIT: i64 = (1 << 30) - 2;
 
 /// A parent directory resolved for a name operation.
-struct Pw { p: Node, name: Vec<u8>, chain: Vec<u64>, trailing: bool }
+struct Pw { p: Node, name: Vec<u8>, chain: Vec<u64>, trailing: bool, dir: Vec<u8> }
 
 /// A [`Host`] that only knows the clock: for attribute-cache lookups outside a VFS request.
 struct ClockHost(u64);
@@ -32,7 +32,7 @@ impl Serve {
 
     /// Parent directory of `full` and its final name. `creating`: a bad final name is EEXIST, else
     /// EINVAL. `chain` is the inode chain root..parent; `trailing`: `full` ended in `/` (the final name
-    /// must then be a directory).
+    /// must then be a directory). `dir`, unless `creating`, is the parent's path in the volume without links.
     fn parent_walk(&self, host: &dyn Host, full: &[u8], c: &xattr::Cred, cx: &Cx, creating: bool) -> Result<Pw, Wr> {
         let mut t = full;
         while t.len() > 1 && t.last() == Some(&b'/') { t = &t[..t.len() - 1]; }
@@ -46,9 +46,19 @@ impl Serve {
         if name.len() > name_max { return Err(Wr::E(ENAMETOOLONG)); }
         let pf: &[u8] = if cut == 0 { b"/" } else { &t[..cut] };
         let mut chain = Vec::new();
-        let p = self.walk_ch(host, rel(self.pfx(), pf), pf, true, c, cx, Some(&mut chain))?;
+        let mut dir = Vec::new();
+        let p = self.walk_inner(host, rel(self.pfx(), pf), pf, true, c, cx, Some(&mut chain), if creating { None } else { Some(&mut dir) })?;
         if !p.v.attr.is_dir() { return Err(Wr::E(ENOTDIR)); }
-        Ok(Pw { p, name: name.to_vec(), chain, trailing })
+        Ok(Pw { p, name: name.to_vec(), chain, trailing, dir })
+    }
+
+    /// EBUSY when something is mounted on the name (Linux `is_local_mountpoint`).
+    fn not_mounted_on(&self, host: &dyn Host, w: &Pw) -> Result<(), Wr> {
+        let mut at = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+        if w.dir != b"/" { at.extend_from_slice(&w.dir); }
+        at.push(b'/');
+        at.extend_from_slice(&w.name);
+        if host.mounted_on(&at) { Err(Wr::E(EBUSY)) } else { Ok(()) }
     }
 
     /// Strip the set-id bits a write/truncate/fallocate by `c` must drop (Linux `file_remove_privs`),
@@ -259,21 +269,23 @@ impl Serve {
             VFS_UNLINK | VFS_RMDIR => (|| {
                 let rmdir = msg.tag == VFS_RMDIR;
                 let full = host.cstr(a(0));
-                let Pw { p, name, trailing, .. } = self.parent_walk(host, full, c, cx, false)?;
+                let w = self.parent_walk(host, full, c, cx, false)?;
+                let Pw { p, name, trailing, .. } = &w;
                 // Look the name up (needs search permission on the parent) before the write check:
                 // a missing name is ENOENT even in a directory the caller cannot modify.
                 if !self.mayf(c, &p.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
-                let child = self.lookup_child(host, p.ino, &name, cx)?;
-                self.dir_wx(c, &p)?;
+                let child = self.lookup_child(host, p.ino, name, cx)?;
+                self.dir_wx(c, p)?;
                 let isdir = child.v.attr.is_dir();
                 if rmdir && !isdir { return Err(Wr::E(ENOTDIR)); }
                 if !rmdir && isdir { return Err(Wr::E(EISDIR)); }
-                if trailing && !isdir { return Err(Wr::E(ENOTDIR)); }
+                if *trailing && !isdir { return Err(Wr::E(ENOTDIR)); }
                 if xattr::sticky_denies_c(&fm(&p.v), &fm(&child.v), c) { return Err(Wr::E(EPERM)); }
-                let (seq0, ep) = (self.seed_tk(p.ino, &name), self.epoch());
+                self.not_mounted_on(host, &w)?;
+                let (seq0, ep) = (self.seed_tk(p.ino, name), self.epoch());
                 let (g0, gc) = (self.ig_now(p.ino), self.ig_now(child.ino));
-                let r = self.fs.unlink_x(Ino(p.ino), &name, rmdir, cx);
-                self.inval_entry(p.ino, &name);
+                let r = self.fs.unlink_x(Ino(p.ino), name, rmdir, cx);
+                self.inval_entry(p.ino, name);
                 self.post_inode(host, p.ino, g0, r.as_ref().ok().and_then(|x| x.dir));
                 // The filesystem unlinked by name, without our lookup's lock: a concurrent rename may have put another inode
                 // there. Its attributes belong to that inode, never to `child`: publish only a matching number.
@@ -284,7 +296,7 @@ impl Serve {
                 // The check is made under the bucket lock (dput_if), so a create of the name that seeded between
                 // our check and our insert cannot be overwritten by the negative.
                 let r = r.map(|_| ());
-                if r.is_ok() { self.dput_if(p.ino, &name, 0, true, Self::exp(host, self.neg_ttl()), ep, Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg()))); }
+                if r.is_ok() { self.dput_if(p.ino, name, 0, true, Self::exp(host, self.neg_ttl()), ep, Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg()))); }
                 r?;
                 self.files_deleted(full);
                 Ok(0)
@@ -340,6 +352,8 @@ impl Serve {
                     if sdir && !self.mayf(c, &src.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); }
                     if ex { if let Some(d) = &dst { if d.v.attr.is_dir() && !self.mayf(c, &d.v, xattr::MAY_WRITE) { return Err(Wr::E(EACCES)); } } }
                 }
+                self.not_mounted_on(host, &ow)?;
+                self.not_mounted_on(host, &nw)?;
                 let (go, gn) = (self.ig_now(op.ino), self.ig_now(np.ino));
                 let r = self.fs.rename_x(Ino(op.ino), on, Ino(np.ino), nn, RenameFlags(flags), cx);
                 self.inval_entry(op.ino, on);

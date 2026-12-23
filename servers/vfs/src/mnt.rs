@@ -1502,6 +1502,11 @@ pub fn holds(id: u32, backing: &[u8]) -> bool {
     SELF_BINDS.lock().iter().find(|m| m.2 == id).map_or(true, |m| on(&m.0, m.3))
 }
 
+/// Is backing path `backing`, reached through the ns-0 mount `id`, the place where that is mounted?
+pub fn is_root(id: u32, backing: &[u8]) -> bool {
+    is_gen(id) && (ALIASES.lock().iter().any(|a| a.gen == id && a.source == backing) || SELF_BINDS.lock().iter().any(|m| m.2 == id && m.0 == backing))
+}
+
 /// [`holds`] for a file that is open: `opened` is the backing path that was asked for, `landed` where the open got to. A
 /// symbolic link may have led out of the mount.
 pub fn holds_landed(id: u32, opened: &[u8], landed: &[u8]) -> bool {

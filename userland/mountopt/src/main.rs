@@ -546,6 +546,48 @@ fn sockets(t: &mut T) {
     um(&a);
 }
 
+/// A name with a mount on it cannot be removed or renamed, whatever leads to its directory, and nothing happens to what is mounted.
+fn busy_names(t: &mut T) {
+    let (a, c) = (d("a"), d("c"));
+    let r = [&a, &c].map(|x| mnt(&["-t", "tmpfs", "none", x]).0);
+    for x in ["src", "bind", "self", "tmp", "other", "sub"] { let _ = fs::create_dir(format!("{a}/{x}")); }
+    for x in ["fsrc", "fbind", "file"] { let _ = fs::write(format!("{a}/{x}"), "x"); }
+    for (to, l) in [(a.clone(), format!("{c}/up")), ("..".into(), format!("{a}/sub/up"))] { let _ = std::os::unix::fs::symlink(to, l); }
+    let r = (r, ["bind", "self", "fbind"].map(|x| mnt(&["-o", "bind", &format!("{a}/{}", match x { "bind" => "src", "self" => "self", _ => "fsrc" }), &format!("{a}/{x}")]).0),
+        mnt(&["-t", "tmpfs", "none", &format!("{a}/tmp")]).0);
+    t.check("mo_busy_mount", r == ([0; 2], [0; 3], 0), r);
+    let e = |r: std::io::Result<()>| r.err().map_or(0, errno_of);
+    let all = |t: &mut T, pre: &str| for (name, dir) in [("path", a.clone()), ("link", format!("{c}/up")), ("rel", format!("{a}/sub/up")), ("proc", format!("/proc/self/root{a}"))] {
+        for x in ["bind", "self", "tmp"] {
+            let p = format!("{dir}/{x}");
+            let r = [e(fs::remove_dir(&p)), e(fs::remove_file(&p)), e(fs::rename(&p, format!("{dir}/new"))), e(fs::rename(format!("{dir}/other"), &p))];
+            t.check(&format!("{pre}_{name}_{x}"), r == [16, 21, 16, 16], r);
+        }
+        let p = format!("{dir}/fbind");
+        let r = [e(fs::remove_file(&p)), e(fs::remove_dir(&p)), e(fs::rename(&p, format!("{dir}/new"))), e(fs::rename(format!("{dir}/file"), &p))];
+        t.check(&format!("{pre}_{name}_file"), r == [16, 20, 16, 16], r);
+        let there = ["src", "bind", "self", "tmp", "other", "fsrc", "fbind", "file"].iter().filter(|x| fs::symlink_metadata(format!("{a}/{x}")).is_err()).count();
+        t.check(&format!("{pre}_{name}_all_there"), there == 0, there);
+    };
+    all(t, "mo_busy");
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        if unsafe { unshare(0x20000) } != 0 { println!("mo_busy_ns: SKIP ({})", std::io::Error::last_os_error()); exit(0); }
+        let mut t = T { fails: 0 };
+        all(&mut t, "mo_busy_ns");
+        exit((t.fails != 0) as i32);
+    }
+    let mut st = -1;
+    if pid > 0 { unsafe { waitpid(pid, &mut st, 0); } }
+    t.check("mo_busy_ns", st == 0, (pid, st));
+    // What is bound elsewhere may go; and afterwards the names are free.
+    for x in ["bind", "self", "fbind", "tmp"] { um(&format!("{a}/{x}")); }
+    let r = [e(fs::remove_dir(format!("{c}/up/bind"))), e(fs::remove_dir(format!("{a}/self"))), e(fs::remove_file(format!("{a}/fbind"))), e(fs::rename(format!("{a}/tmp"), format!("{a}/new")))];
+    t.check("mo_busy_after", r == [0; 4], r);
+    um(&c);
+    um(&a);
+}
+
 /// `proc /proc proc nosuid,nodev,noexec`, as every distribution has it: the files that /proc/self/fd/N and /proc/self/exe name
 /// are not on it.
 fn proc_flags(t: &mut T) {
@@ -731,6 +773,7 @@ fn main() {
     nodev_of_which(&mut t);
     proc_dirs(&mut t);
     sockets(&mut t);
+    busy_names(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);
