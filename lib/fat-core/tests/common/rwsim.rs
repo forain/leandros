@@ -5,10 +5,10 @@ use super::*;
 use fat_core::exfat::ExfatVolume;
 use fat_core::fat::FatVolume;
 use fat_core::name::str_to_utf16;
-use fat_core::rw::{Config, RwFs, Seg};
+use fat_core::rw::{Config, Event, RwFs, Seg};
 use fat_core::{BlockDevMut, Volume};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 pub enum Ev {
@@ -189,12 +189,15 @@ pub struct Vfs {
     pub now: i64,
     /// Write the gap of a file only when it is synced (the page cache), not at once.
     pub lazy: bool,
+    /// The page cache: pages written but not on the device, by inode and page number. `None`: written through.
+    pub cache: Option<BTreeMap<(u64, u64), Vec<u8>>>,
 }
+const PAGE: u64 = 4096;
 impl Vfs {
     pub fn open(img: Vec<u8>, sector: usize, exfat: bool) -> Vfs {
         let dev = SimDev::new(img, sector);
         let fs = RwFs::open(dev.clone(), 512, exfat, Config::default()).expect("open for writing");
-        Vfs { fs, dev, now: 1_766_000_000_000_000_000, lazy: true }
+        Vfs { fs, dev, now: 1_766_000_000_000_000_000, lazy: true, cache: None }
     }
     pub fn walk(&mut self, path: &str) -> Result<u64> {
         let mut i = fat_core::rw::ROOT;
@@ -224,23 +227,89 @@ impl Vfs {
     pub fn unlink(&mut self, path: &str) -> Result<()> {
         let (d, n) = self.split(path)?;
         let t = self.tick();
-        self.fs.unlink(d, &n, false, t)
+        self.fs.unlink(d, &n, false, t)?;
+        self.forget();
+        Ok(())
     }
     pub fn rmdir(&mut self, path: &str) -> Result<()> {
         let (d, n) = self.split(path)?;
         let t = self.tick();
-        self.fs.unlink(d, &n, true, t)
+        self.fs.unlink(d, &n, true, t)?;
+        self.forget();
+        Ok(())
     }
     pub fn rename(&mut self, a: &str, b: &str) -> Result<()> {
         let (od, on) = self.split(a)?;
         let (nd, nn) = self.split(b)?;
         let t = self.tick();
-        self.fs.rename(od, &on, nd, &nn, false, t)
+        self.fs.rename(od, &on, nd, &nn, false, t)?;
+        self.forget();
+        Ok(())
+    }
+    pub fn put(&mut self, ino: u64) {
+        self.fs.put(ino);
+        self.forget();
+    }
+    /// Pages of files that are gone, before their numbers are given away again.
+    fn forget(&mut self) {
+        let Some(c) = &mut self.cache else { return };
+        for e in self.fs.take_events() {
+            if let Event::Gone(i) = e {
+                c.retain(|k, _| k.0 != i);
+            }
+        }
+    }
+    pub fn truncate(&mut self, ino: u64, size: u64) -> Result<()> {
+        let t = self.tick();
+        self.fs.truncate(ino, size, t)?;
+        if let Some(c) = &mut self.cache {
+            c.retain(|k, _| k.0 != ino || k.1 * PAGE < size);
+            if let Some(p) = c.get_mut(&(ino, size / PAGE)) {
+                p[(size % PAGE) as usize..].fill(0);
+            }
+        }
+        Ok(())
+    }
+    /// One step of the write-back of file `ino`: a part of the gap below its first page (`max` bytes), or that page.
+    /// False: nothing was left to do.
+    pub fn write_back(&mut self, ino: u64, max: u64) -> Result<bool> {
+        let first = self.cache.as_ref().and_then(|c| c.range((ino, 0)..=(ino, u64::MAX)).next().map(|(k, _)| k.1));
+        let size = self.fs.size(ino)?;
+        let Some(pg) = first else { return self.fs.fill_gap(ino, size, max) };
+        if self.fs.fill_gap(ino, pg * PAGE, max)? {
+            return Ok(true);
+        }
+        let p = self.cache.as_mut().unwrap().remove(&(ino, pg)).unwrap();
+        let n = (size - pg * PAGE).min(PAGE) as usize;
+        self.put_data(ino, pg * PAGE, &p[..n])?;
+        Ok(true)
+    }
+    /// Files with pages that are not on the device.
+    pub fn unwritten(&self) -> BTreeSet<u64> {
+        self.cache.iter().flat_map(|c| c.keys().map(|k| k.0)).collect()
     }
     /// Write through to the device, sector by sector as the page cache would.
     pub fn write(&mut self, ino: u64, off: u64, data: &[u8]) -> Result<usize> {
         let t = self.tick();
         let (_, n) = self.fs.begin_write(ino, off, data.len() as u64)?;
+        if self.cache.is_some() {
+            let old = self.read(ino)?;
+            let mut at = off;
+            while at < off + n {
+                let (pg, o) = (at / PAGE, (at % PAGE) as usize);
+                let k = ((PAGE as usize) - o).min((off + n - at) as usize);
+                let p = self.cache.as_mut().unwrap().entry((ino, pg)).or_insert_with(|| {
+                    let mut p: Vec<u8> = old.iter().skip((pg * PAGE) as usize).take(PAGE as usize).copied().collect();
+                    p.resize(PAGE as usize, 0);
+                    p
+                });
+                let from = (at - off) as usize;
+                p[o..o + k].copy_from_slice(&data[from..from + k]);
+                at += k as u64;
+            }
+            self.fs.end_write(ino, Some(off + n), t);
+            return Ok(n as usize);
+        }
         let r = self.put_data(ino, off, &data[..n as usize]);
         self.fs.end_write(ino, r.is_ok().then_some(off + n), t);
         r.map(|_| n as usize)
@@ -288,9 +357,19 @@ impl Vfs {
                 at += s.len;
             }
         }
+        for ((_, pg), p) in self.cache.iter().flat_map(|c| c.range((ino, 0)..=(ino, u64::MAX))) {
+            let o = (pg * PAGE) as usize;
+            let k = p.len().min(out.len().saturating_sub(o));
+            if k > 0 {
+                out[o..o + k].copy_from_slice(&p[..k]);
+            }
+        }
         Ok(out)
     }
     pub fn sync(&mut self) -> Result<()> {
+        for i in self.unwritten() {
+            while self.write_back(i, 1 << 20)? {}
+        }
         let mut at = 0;
         while let Some(i) = self.fs.next_gap(at, true) {
             while self.fs.fill_gap(i, self.fs.size(i)?, 1 << 20)? {}
@@ -340,6 +419,11 @@ pub struct Report {
     /// Pairs of names for the same clusters.
     pub twice: Vec<(String, String)>,
     pub dirty: bool,
+}
+
+/// The tests make no directories this deep.
+fn no_loop(path: &str) -> std::result::Result<(), String> {
+    if path.matches('/').count() > 24 { Err(format!("a directory loop: {}", path)) } else { Ok(()) }
 }
 
 /// Check that no cluster belongs to two files (other than two names for the very same chain) and that every one in use is marked.
@@ -405,6 +489,7 @@ pub fn check_image(img: &[u8], exfat: bool) -> std::result::Result<Report, Strin
                     return Err(format!("{}: chain too long on a clean volume", path));
                 }
                 if x.is_dir {
+                    no_loop(&path)?;
                     todo.push((v.dir_stream(&x).map_err(e)?, path));
                 }
             }
@@ -445,6 +530,7 @@ pub fn check_image(img: &[u8], exfat: bool) -> std::result::Result<Report, Strin
                     return Err(format!("{}: {} clusters for {} bytes", path, n, x.size));
                 }
                 if x.is_dir {
+                    no_loop(&path)?;
                     todo.push((v.dir_stream(&x).map_err(e)?, path));
                 }
             }

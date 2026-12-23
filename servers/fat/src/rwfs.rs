@@ -353,12 +353,17 @@ impl FatRw {
             r => r.map_err(wb_errno),
         }
     }
-    /// Fill the whole gap, so that the file's size can be stored.
-    fn settle(&self, ino: u64) -> R<()> {
+    /// Fill the whole gap, so that the file's size can be stored. `killable`: a fatal signal of the caller ends it (EINTR).
+    fn settle(&self, ino: u64, killable: bool) -> R<()> {
         loop {
-            let _wb = self.wb.lock();
-            if !self.fill_step(ino, None)? {
-                return Ok(());
+            {
+                let _wb = self.wb.lock();
+                if !self.fill_step(ino, None)? {
+                    return Ok(());
+                }
+            }
+            if killable && kenv::killed() {
+                return Err(Errno(4)); // EINTR
             }
         }
     }
@@ -439,7 +444,8 @@ impl FatRw {
         if !self.exfat {
             let mut at = 0;
             while let Some(i) = self.with(false, |st| Ok(st.fs.next_gap(at, wait)))?.map_err(errno)? {
-                self.settle(i)?;
+                // not for a kill to end: the mount's last sync may run in a process that is being killed
+                self.settle(i, false)?;
                 at = i;
             }
         }
@@ -720,7 +726,7 @@ impl fscore::FileOps for FatRw {
     }
     fn fsync(&self, ino: Ino, _: Fh, _: bool) -> R<()> {
         if !self.exfat {
-            self.settle(ino.0)?;
+            self.settle(ino.0, true)?;
         }
         self.with(false, |st| st.fs.commit(true))?.map_err(wb_errno)
     }
@@ -742,14 +748,15 @@ impl fscore::FileOps for FatRw {
 impl fscore::AddressSpaceOps for FatRw {
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> {
         for round in 0..4 {
-            // clusters keep changing hands: hold them still (none is given back without `wb`, so `moved` stays false)
+            // Clusters keep changing hands: hold those of this file still. They are given back under `wb` only, so what `map` says stays
+            // true; `free_gen` still moves, with commits and with other files, and says nothing here.
             let _wb = (round == 3).then(|| self.wb.lock());
             let (mut done, mut gen, mut moved) = (0usize, None, false);
             while done < buf.len() {
                 let mut seg = [Seg::default(); 16];
                 let (n, g) = self.with(false, |st| Ok((st.fs.map(ino.0, off + done as u64, (buf.len() - done) as u64, false, &mut seg)?, st.fs.free_gen())))?
                     .map_err(|e| if e == Error::NotFound { ESTALE } else { errno(e) })?;
-                if gen.replace(g).is_some_and(|old| old != g) {
+                if gen.replace(g).is_some_and(|old| old != g) && round < 3 {
                     moved = true;
                     break;
                 }
@@ -772,6 +779,9 @@ impl fscore::AddressSpaceOps for FatRw {
         Err(EIO)
     }
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+        self.writepages_killable(ino, pages, &|| false)
+    }
+    fn writepages_killable(&self, ino: Ino, pages: &[DirtyPage], killed: &dyn Fn() -> bool) -> R<()> {
         let Some(key) = self.key(ino.0) else { return Err(EIO) };
         let mut b = self.wb.lock();
         let max = b.len() / 4096;
@@ -786,6 +796,9 @@ impl fscore::AddressSpaceOps for FatRw {
             if self.fill_step(ino.0, Some(first.pgoff * 4096))? {
                 // others get their turn between two steps; the pages are looked at again then
                 drop(b);
+                if killed() {
+                    return Err(EAGAIN);
+                }
                 b = self.wb.lock();
                 continue;
             }

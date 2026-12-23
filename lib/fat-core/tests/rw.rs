@@ -514,7 +514,7 @@ fn damaged_volumes_do_not_panic() {
             }
             let Ok(sec) = std::panic::catch_unwind(|| ss) else { continue };
             dev.0.borrow_mut().sector = sec.min(512);
-            let mut v = Vfs { fs, dev, now: 0, lazy: true };
+            let mut v = Vfs { fs, dev, now: 0, lazy: true, cache: None };
             for _ in 0..40 {
                 let all: Vec<String> = m.keys().cloned().collect();
                 let p = &all[r.below(all.len() as u64) as usize];

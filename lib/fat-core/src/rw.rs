@@ -219,8 +219,11 @@ pub struct RwFs<D: BlockDevMut> {
     /// Slots (device offset) and names (folded, with their directory) whose removal is not on the device.
     del_slots: BTreeSet<u64>,
     del_names: BTreeSet<(u64, Vec<u16>)>,
-    /// Slots to give to the directory maps after the commit.
+    /// Slots to give to the directory maps after the commit. Like `del_names` by inode number, so without those of removed
+    /// directories: the number may be another directory's before the commit.
     give: Vec<(u64, u32, u32)>,
+    /// The batch moves a directory to another parent.
+    dir_moved: bool,
     /// Something was written since the last flush.
     unflushed: bool,
 
@@ -323,6 +326,7 @@ impl<D: BlockDevMut> RwFs<D> {
             del_slots: BTreeSet::new(),
             del_names: BTreeSet::new(),
             give: Vec::new(),
+            dir_moved: false,
             unflushed: false,
             op_alloc: Vec::new(),
             op_grow: Vec::new(),
@@ -1276,6 +1280,8 @@ impl<D: BlockDevMut> RwFs<D> {
         self.dirty.remove(&ino);
         self.gaps.remove(&ino);
         self.dirs.remove(&ino);
+        self.give.retain(|g| g.0 != ino);
+        self.del_names.retain(|d| d.0 != ino);
         if users == 0 {
             self.drop_node(ino);
         } else {
@@ -1445,6 +1451,11 @@ impl<D: BlockDevMut> RwFs<D> {
                 }
                 p = self.node(p)?.parent;
             }
+            if od != nd && self.dir_moved {
+                // Between the new names and the removal of the old ones the device has both. With one move that is a directory under
+                // two names, with two it can be a loop: b moved out of a, then a into b.
+                return Err(Error::NeedCommit);
+            }
         }
         let dst = self.find_slot(nd, nn);
         match dst {
@@ -1490,6 +1501,7 @@ impl<D: BlockDevMut> RwFs<D> {
                 self.moved_to(ino, nd, p);
             }
         }
+        self.dir_moved |= is_dir && od != nd;
         self.touch(od, now);
         self.touch(nd, now);
         Ok(())
@@ -2070,6 +2082,7 @@ impl<D: BlockDevMut> RwFs<D> {
         self.fresh.clear();
         self.del_slots.clear();
         self.del_names.clear();
+        self.dir_moved = false;
         for (d, s, n) in core::mem::take(&mut self.give) {
             if let Some(f) = self.dirs.get_mut(&d).and_then(|m| m.free.as_mut()) {
                 f.give(s, n);

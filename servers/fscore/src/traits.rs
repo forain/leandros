@@ -251,6 +251,9 @@ pub trait AddressSpaceOps {
     fn write_through(&self, _ino: Ino, _off: u64, _src: &[u8]) -> R<usize> { Err(EOPNOTSUPP) }
     /// `WritePolicy::Back`.
     fn writepages(&self, _ino: Ino, _pages: &[DirtyPage]) -> R<()> { Err(EOPNOTSUPP) }
+    /// `writepages` for a caller that a fatal signal may end (fsync): a filesystem that can be busy for long before it gets to the
+    /// pages asks `killed` meanwhile and answers EAGAIN, which leaves the pages dirty.
+    fn writepages_killable(&self, ino: Ino, pages: &[DirtyPage], _killed: &dyn Fn() -> bool) -> R<()> { self.writepages(ino, pages) }
     fn invalidate(&self, _ino: Ino, _off: u64, _len: u64) {}
     /// This filesystem wants [`page_mkwrite`](Self::page_mkwrite) before a clean page of a shared mapping becomes
     /// writable (default no: the page is dirtied at once, as before).
