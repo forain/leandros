@@ -995,7 +995,7 @@ fn push_flag_opts(v: &mut Text, flags: u8) {
 }
 
 /// Linux escapes space, tab, newline and backslash as octal in path fields.
-fn push_esc(v: &mut Text, s: &[u8]) {
+pub(crate) fn push_esc(v: &mut Text, s: &[u8]) {
     for &c in s {
         if matches!(c, b' ' | b'\t' | b'\n' | b'\\') {
             v.extend_from_slice(&[b'\\', b'0' + (c >> 6), b'0' + ((c >> 3) & 7), b'0' + (c & 7)]);
@@ -1416,6 +1416,13 @@ pub fn flags_at(p: &[u8]) -> u8 {
     best.map_or(0, |b| b.1 & ENFORCED)
 }
 
+/// Every flag recorded for the ns-0 mount at exactly `mountpoint`, for /proc/mounts: [`ENFORCED`] and the atime mode.
+pub fn shown_flags(mountpoint: &[u8]) -> u8 {
+    if FLAGGED.load(Ordering::Acquire) == 0 { return 0; }
+    if let Some(a) = ALIASES.lock().iter().find(|a| a.mountpoint == mountpoint) { return a.flags; }
+    SELF_BINDS.lock().iter().find(|m| m.0.as_slice() == mountpoint).map_or(0, |m| m.1)
+}
+
 /// `(identity, flags)` of the ns-0 mount whose mount point is the longest
 /// prefix of namespace path `p`; None when `p` lies in no alias/bind mount.
 pub fn mount_at(p: &[u8]) -> Option<(u32, u8)> {
@@ -1445,7 +1452,7 @@ pub fn flags_by_id(id: u32) -> Option<u8> {
 
 /// Replace the flags of the mount at exactly `mountpoint`. False when none is.
 pub fn set_flags(mountpoint: &[u8], flags: u8) -> bool {
-    let flags = flags & ENFORCED;
+    let flags = flags & (ENFORCED | super::MNT_NOATIME | super::MNT_NODIRATIME | super::MNT_STRICTATIME);
     let mut hit = false;
     if let Some(a) = ALIASES.lock().iter_mut().find(|a| a.mountpoint == mountpoint) { a.flags = flags; hit = true; }
     else if let Some(m) = SELF_BINDS.lock().iter_mut().find(|m| m.0.as_slice() == mountpoint) { m.1 = flags; hit = true; }

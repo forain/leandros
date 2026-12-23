@@ -101,7 +101,8 @@ and behaves the same.
   `legacy` hook. `--no-default-features` is the module-facing subset: `types`, `errno`, `traits`, `proto`, `open`,
   `acl`, `dio`, `range`, `mountapi`, `testfs`, and the pure parts of `fast` (the `FastFs` trait and the page-cache
   key arithmetic). It builds and its host tests run (`cargo test -p fscore --no-default-features --target
-  x86_64-unknown-linux-gnu`); the filemap and serve tests need the default feature (`required-features`).
+  x86_64-unknown-linux-gnu`), but it leaves out the tests of the stateful parts (filemap, serve, syncer, ...), which need the default
+  feature (`required-features`): `cargo test -p fscore --target x86_64-unknown-linux-gnu` runs everything.
 - **Plain data across the boundary.** `Cx` is `repr(C)` with the groups inline (`groups[32]` + `ngroups`,
   `set_groups`/`groups()`), 160 bytes, no allocation per request. `Attr`, `SetAttr`, `Entry`, `StatFs`,
   `DirtyPage`, `QIds`, `DQuot` are `repr(C)`; the id newtypes are `repr(transparent)`. Const assertions pin the

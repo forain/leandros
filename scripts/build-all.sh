@@ -1181,6 +1181,14 @@ build_sudo_rs() {
     ARCHES="$arch" "$ROOT_DIR/ports/pam-rundir/build.sh"
 }
 
+# Function to build mountopt -- mount(8) options, fstab and the flags in mountinfo (userland/mountopt).
+# Same shape as killmt.
+build_mountopt() {
+    local arch="$1"
+    echo "🧱 Building $arch mountopt..."
+    "$ROOT_DIR/userland/mountopt/build.sh" "$arch"
+}
+
 # Function to build sudotest -- the su/sudo regression test (userland/sudotest).
 # Same shape as killmt.
 build_sudotest() {
@@ -1518,6 +1526,7 @@ for arch in "${ARCHS[@]}"; do
     phase build_coreutils build_coreutils "$arch"
     phase build_spawnwedge crate_step userland/spawnwedge build_spawnwedge "$arch"
     phase build_killmt crate_step userland/killmt build_killmt "$arch"
+    phase build_mountopt crate_step userland/mountopt build_mountopt "$arch"
     phase build_futextest crate_step userland/futextest build_futextest "$arch"
     phase build_mmapfixrace crate_step userland/mmapfixrace build_mmapfixrace "$arch"
     phase build_tlbreuse crate_step userland/tlbreuse build_tlbreuse "$arch"

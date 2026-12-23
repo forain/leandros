@@ -3181,7 +3181,7 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     let t0 = monotonic_ns();
     // A file on a noexec mount cannot be mapped executable (Linux: EPERM),
     // private or shared. The VMA remembers it so mprotect refuses too.
-    let noexec_file = !file.is_none() && vfs::fd_on_noexec_mount(current_pid(), fd, file);
+    let noexec_file = !file.is_none() && vfs::fd_on_noexec_mount(file);
     if noexec_file && prot & 4 != 0 { return -1; } // EPERM
     // A MAP_SHARED mapping of a file that was not opened for writing can never become writable (Linux clears
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
@@ -11137,13 +11137,15 @@ fn may_mount() -> bool {
 /// O_PATH and mounts on the link). The VFS answers with the backing path, so
 /// it is mapped back through the caller's tree; a backing path with no name in
 /// the namespace (the hidden superblock space) never leaks out: EINVAL.
-/// `MS_RDONLY|MS_NODEV|MS_NOEXEC` of a mount(2) flags word as ns-0 mount flags.
+/// ro, nodev, noexec and the atime mode of a mount(2) flags word as ns-0 mount flags.
 fn ns0_mnt_flags(flags: usize) -> u8 {
-    let mut f = 0u8;
-    if flags & 1 != 0 { f |= vfs::mnt::MNT_RDONLY; }
-    if flags & 4 != 0 { f |= vfs::mnt::MNT_NODEV; }
-    if flags & 8 != 0 { f |= vfs::mnt::MNT_NOEXEC; }
-    f
+    vfs::ms_to_mnt(0, flags, false) & !vfs::mnt::MNT_NOSUID // every alias mount is nosuid by itself
+}
+
+/// The flags of an MS_REMOUNT of the ns-0 alias/bind mount at exactly `mp`: replaced, but for an atime mode the call
+/// does not name.
+fn ns0_remount_flags(mp: &[u8], flags: usize) -> u8 {
+    vfs::ms_to_mnt(vfs::alias::shown_flags(mp), flags, true) & !vfs::mnt::MNT_NOSUID
 }
 
 fn mstr_kpath(m: MStr) -> Result<KPath, isize> {
@@ -11260,7 +11262,6 @@ fn do_mount(
     // honoured: f2fs commits a clean-unmount checkpoint on the way to
     // read-only (init's last step before reboot(2)).
     const MS_RDONLY:  usize = 1;
-    const MS_NOSUID:  usize = 2;
     const MS_REMOUNT: usize = 32;
     // A task in a mount namespace of its own mounts into that namespace's
     // tree only (and needs CAP_SYS_ADMIN over the namespace's owner).
@@ -11289,6 +11290,16 @@ fn do_mount(
         // A tmpfs root (/tmp, /dev/shm, /run/user): nosuid/nodev/noexec.
         if vfs::set_tmpfs_root_flags(target_path.bytes(), flags) { return 0; }
         let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
+        // MS_REMOUNT|MS_BIND changes the flags of that one mount and never the file system below it, which a bind of a
+        // whole mount (`t` is then the mount point of its source) would otherwise reach.
+        let alias_mp = {
+            let n = target_path.ns_bytes();
+            if n.len() > 1 && n.ends_with(b"/") { &n[..n.len() - 1] } else { n }
+        };
+        if flags & 4096 != 0 && vfs::alias::is_mountpoint(alias_mp) {
+            vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
+            return 0;
+        }
         let data = || -> Result<alloc::string::String, isize> {
             let data = if data_m.is_null() { Vec::new() } else { data_m.copy(1024)? };
             let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
@@ -11301,7 +11312,7 @@ fn do_mount(
                 .and_then(|src| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..]));
             if let Some(e) = inst {
                 let r = remount_f2fs(e.prefix, e.port, flags & MS_RDONLY != 0, Some(flags), &data).unwrap_or(0);
-                if r == 0 { vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags)); }
+                if r == 0 { vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags)); }
                 return r;
             }
         }
@@ -11311,7 +11322,7 @@ fn do_mount(
             // change; anything else is not a mount point.
             None if vfs::alias::is_mountpoint(target_path.ns_bytes()) => {
                 // Per-mount flags of an ns-0 alias/bind mount (replaced, as a Linux remount does).
-                vfs::alias::set_flags(target_path.ns_bytes(), ns0_mnt_flags(flags));
+                vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags));
                 return 0;
             }
             None => return -22, // EINVAL: not a mount point
@@ -11320,7 +11331,13 @@ fn do_mount(
         let r = crate::fstype::get(entry.fstype).and_then(|ty| ty.def().remount)
             .and_then(|f| f(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data)).unwrap_or(0);
         // A remount's flags replace the old ones, nosuid included; a refused one changes nothing.
-        if r == 0 { set_mount_flags(entry.prefix, flags); }
+        if r == 0 {
+            // The flags are those of the mount named. A bind mount of another mount leaves its source's alone; a tmpfs
+            // instance keeps them with its hidden mount (enforced there) and with the alias (listed there).
+            let alias = vfs::alias::is_mountpoint(alias_mp);
+            if !alias || vfs::mnt::is_sb_path(entry.prefix.as_bytes()) { set_mount_flags(entry.prefix, flags); }
+            if alias { vfs::alias::set_flags(alias_mp, ns0_remount_flags(alias_mp, flags)); }
+        }
         return r;
     }
     const MS_BIND: usize = 4096;
@@ -11473,6 +11490,7 @@ pub(crate) fn mount_tmpfs(c: &MountCall<'_>) -> isize {
     let (sb, root) = match tmpfs_new_instance(flags, data_m, ex) { Ok(x) => x, Err(e) => return e };
     vfs::mnt::sb_get(sb); // creator's reference, dropped below
     let r = vfs::alias::add(mp, &root, "tmpfs", b"tmpfs");
+    if r.is_ok() && ns0_mnt_flags(flags) != 0 { vfs::alias::set_flags(mp, ns0_mnt_flags(flags)); }
     vfs::mnt::sb_put(sb);
     return match r { Ok(()) => 0, Err(e) => e as isize };
 
@@ -11937,11 +11955,12 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
 }
 const MS_NOSUID_BIT: usize = 2;
 
-/// Record the nosuid, nodev and noexec bits of a mount(2) flags word for the new or remounted mount at `prefix`.
+/// Record the nosuid, nodev, noexec and access-time bits of a mount(2) flags word for the new or remounted mount at `prefix`.
 fn set_mount_flags(prefix: &str, flags: usize) {
     vfs::set_mount_nosuid(prefix, flags & MS_NOSUID_BIT != 0);
     vfs::set_mount_nodev(prefix, flags & 4 != 0);
     vfs::set_mount_noexec(prefix, flags & 8 != 0);
+    vfs::set_mount_atime(prefix, flags, flags & 32 != 0);
 }
 
 /// mount(2) of a type a loadable module registered (`kapi_fs_register`): resolve the device when the

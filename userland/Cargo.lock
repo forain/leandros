@@ -187,6 +187,7 @@ version = "0.1.0"
 dependencies = [
  "ipc",
  "libm",
+ "mntopts",
 ]
 
 [[package]]
@@ -276,6 +277,10 @@ dependencies = [
 
 [[package]]
 name = "mmapbench"
+version = "0.1.0"
+
+[[package]]
+name = "mntopts"
 version = "0.1.0"
 
 [[package]]

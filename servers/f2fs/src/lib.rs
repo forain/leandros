@@ -3207,6 +3207,7 @@ fn pc_atime(port: u32, ino: u32) {
     let key = page_cache_key(port, ino);
     let now = sched::monotonic_ns();
     if !mm::pagecache::atime_due(key, now, PC_ATIME_PERIOD_NS) { return; }
+    if vfs_server::port_noatime(port) { mm::pagecache::atime_checked(key, now); return; }
     let moved = with_mount(port, |ms| {
         let m = touch_atime_relatime(ms, ino);
         if !ms.cache.poisoned() { mm::pagecache::atime_checked(key, now); }
@@ -9196,6 +9197,7 @@ pub fn leave_shared(mount_point: &str) -> Option<isize> {
             // The mount that stays keeps its own flags, not those of the one that left.
             vfs_server::set_mount_nosuid(n, !suid);
             vfs_server::set_mount_noexec(n, flags & vfs_server::mnt::MNT_NOEXEC != 0);
+            vfs_server::set_mount_atime_mode(n, flags);
             if let Some(sv) = fscore::serve::get(ms.port) { sv.nodev.store(flags & vfs_server::mnt::MNT_NODEV != 0, atomic::Ordering::Relaxed); }
             true
         });
