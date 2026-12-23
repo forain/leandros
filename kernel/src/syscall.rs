@@ -8103,21 +8103,27 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     if sched::fdkey::any() {
         match sched::fdkey::override_of(pre_tid) {
             None => { fd_leave_to_sharers(exec_tgid); }
-            Some(k) => {
-                let _g = FD_RENAME.lock();
-                let k = sched::fdkey::override_of(pre_tid).unwrap_or(k); // its owner may have left it meanwhile
-                let shared = if k & sched::fdkey::FD_KEY_PRIVATE != 0 { sched::fdkey::users(k, exec_tgid) > 1 }
-                             else { k != exec_tgid };
-                if shared && vfs::copy_fd_table(k, exec_tgid, exec_tgid) {
-                    let _ = sched::fdkey::drop(pre_tid);
-                    fd_redup_handles(exec_tgid, k, exec_tgid);
+            // The caller's table is not the one named by the tgid. With the
+            // other threads gone that one is used by CLONE_FILES children only,
+            // who take it over, or by nobody.
+            Some(_) => {
+                let me = current_pid();
+                if me != pre_tid && sched::fdkey::inherit(pre_tid, me) { let _ = sched::fdkey::drop(pre_tid); }
+                if fd_detach_sharers(exec_tgid).is_none() { close_table(exec_tgid); }
+                let k = vfs::tbl_key(exec_tgid);
+                // A private table that only the caller names moves as it is: nobody else can join it.
+                let sole = k & sched::fdkey::FD_KEY_PRIVATE != 0 && sched::fdkey::users(k, exec_tgid) == 1;
+                let new = if sole { Some(k) } else { fd_copy_own(exec_tgid) };
+                // Named until here, so the table outlived its copy; its other users may have gone meanwhile.
+                if let Some((k, _, last)) = sched::fdkey::drop(me) {
+                    if !sole && last && k & sched::fdkey::FD_KEY_PRIVATE != 0 { close_table(k); }
+                }
+                if let Some(n) = new {
+                    fd_rename_table(n, exec_tgid, || true);
+                    fd_limit_sync(exec_tgid);
                 }
             }
         }
-    }
-    if let Some((key, tgid, _)) = sched::fdkey::drop(pre_tid) {
-        close_table(tgid);
-        fd_rename_table(key, tgid, || true);
     }
     sched::prof::stamp(42);
     sched::robust::release_orphans(sched::current_tgid());
@@ -10005,17 +10011,34 @@ fn fd_redup_handles(tid: u32, src: u32, dst: u32) {
     }
 }
 
-/// Held while a table that others name changes its key, and while a sharer copies the table to leave it: the key read for
-/// the copy stays that table's until the end of it.
+/// Held while a table that others name changes its key, and while a table is copied: the key read for the copy stays that
+/// table's until the end of it.
 static FD_RENAME: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
 
 /// The table `from` becomes `to`, if `rename` says so, which changes the key in its users: fd table, sockets and epoll holds in
 /// one step. Every lock is held until the end, and each lookup reads its key under the lock of what it looks in.
 fn fd_rename_table(from: u32, to: u32, rename: impl Fn() -> bool) -> bool {
+    // A table that is locked again at every try is waited for with the other locks held in the end.
+    const TRIES: u32 = 16;
+    let mut n = 0;
     loop {
-        let r = epoll_rekey_if(from, to, || net_server::rekey_table_if(from, to, || vfs::rekey_table_if(from, to, &rename)));
+        let r = epoll_rekey_if(from, to, || net_server::rekey_table_if(from, to,
+            || vfs::rekey_table_if(from, to, n >= TRIES, &rename)));
         if let Some(r) = r { return r; }
+        n += 1;
         vfs::table_settle(from);
+    }
+}
+
+/// The table of process `tgid` was a copy that belonged to nobody: a limit set meanwhile (prlimit) missed it.
+fn fd_limit_sync(tgid: u32) {
+    let limit = || sched::rlimit_of(tgid, sched::task::RLIMIT_NOFILE).min(sched::task::NR_OPEN as u64) as usize;
+    let mut l = limit();
+    loop {
+        vfs::set_fd_limit(tgid, l);
+        let now = limit();
+        if now == l { return; }
+        l = now; // set between the two: that call may have come before this one
     }
 }
 
@@ -10051,7 +10074,10 @@ fn fd_leave_to_sharers(tgid: u32) -> bool {
     let new = fd_copy_own(tgid);
     let left = fd_detach_sharers(tgid).is_some();
     match new {
-        Some(n) if left => { fd_rename_table(n, tgid, || true); }
+        Some(n) if left => {
+            fd_rename_table(n, tgid, || true);
+            fd_limit_sync(tgid);
+        }
         // The children went meanwhile: the table is the caller's alone.
         Some(n) => close_table(n),
         None => {}
@@ -10080,18 +10106,17 @@ fn fd_unshare_current() -> isize {
     // The owner of a table CLONE_FILES children share: they keep the original,
     // the caller continues on a copy.
     if old == tgid && sched::fdkey::thread_group_single(tgid) && fd_leave_to_sharers(tgid) { return 0; }
-    let _g = FD_RENAME.lock();
-    let old = vfs::tbl_key(tgid); // the owner may have left the table meanwhile
     let owner = if old & sched::fdkey::FD_KEY_PRIVATE != 0 { tgid } else { old };
     if sched::fdkey::users(old, owner) <= 1 { return 0; }
-    let new = sched::fdkey::alloc_key();
-    if !vfs::copy_fd_table(tgid, new, tgid) { return 0; }
-    if !sched::fdkey::set(tid, new, tgid) {
-        let m = make_vfs_msg(vfs::VFS_CLOSE_ALL, &[new as u64]);
-        let _ = vfs::handle(&m, tid);
-        return -12;
+    let Some(new) = fd_copy_own(tgid) else { return 0 };
+    match sched::fdkey::replace(tid, new, tgid) {
+        None => { close_table(new); return -12; }
+        // The other users of a private table went meanwhile.
+        Some((k, true)) if k & sched::fdkey::FD_KEY_PRIVATE != 0 => close_table(k),
+        Some(_) => {}
     }
-    fd_redup_handles(tid, old, new);
+    vfs::set_table_owner(new, tgid);
+    fd_limit_sync(tgid);
     0
 }
 

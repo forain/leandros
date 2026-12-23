@@ -13924,11 +13924,13 @@ pub fn copy_fd_table(src_pid: u32, dst_key: u32, owner: u32) -> bool {
 /// only take leaf locks. Returns its answer.
 ///
 /// None: someone has the table locked, and nothing was done. A holder may take long (a fork copies up to 64k descriptors), and
-/// the caller has locks that everybody needs: it lets go of them, waits with [`table_settle`] and tries again.
-pub fn rekey_table_if(from: u32, to: u32, rename: impl Fn() -> bool) -> Option<bool> {
+/// the caller has locks that everybody needs: it lets go of them, waits with [`table_settle`] and tries again. With `wait` it
+/// waits here.
+pub fn rekey_table_if(from: u32, to: u32, wait: bool, rename: impl Fn() -> bool) -> Option<bool> {
     let mut slot = TblSlot::new();
     if let Some(t) = table_ref_uncached(from) {
-        if !slot.try_lock(t) || !slot.holds(from) { return None; }
+        if wait { slot.lock(t); } else if !slot.try_lock(t) { return None; }
+        if !slot.holds(from) { return None; }
     }
     let mut m = FD_TABLES.lock();
     // Made since the lookup. The map lock comes after the table's.
@@ -13937,14 +13939,18 @@ pub fn rekey_table_if(from: u32, to: u32, rename: impl Fn() -> bool) -> Option<b
     let Some(t) = m.map.remove(&from) else { return Some(true) };
     let g = slot.get();
     g.pid = to;
-    // A table that was its own owner so far (a spare copy) goes to the process.
-    if g.owner == from && from & sched::fdkey::FD_KEY_PRIVATE != 0 { g.owner = to; }
+    // The process it belongs to, or no process: a table left to its sharers is not the old owner's, whose record locks and
+    // limit have nothing to do with it any more.
+    g.owner = to;
     let stale = m.map.insert(to, t);
     drop(m);
     slot.release();
     if let Some(stale) = stale { stale.lock().dead = true; }
     Some(true)
 }
+
+/// The table `key` (a private one) belongs to process `owner`.
+pub fn set_table_owner(key: u32, owner: u32) { with_tbl_raw(key, |t| t.owner = owner); }
 
 /// Wait until whoever has the table `key` locked is done.
 pub fn table_settle(key: u32) { lock_tbl(key, &mut TblSlot::new()); }
