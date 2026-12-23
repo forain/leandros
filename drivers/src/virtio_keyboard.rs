@@ -666,10 +666,10 @@ pub fn free_all() -> usize {
     let mut n = 0;
     let devs: alloc::vec::Vec<VirtioKeyboardDevice> = VIRTIO_INPUTS.lock().drain(..).collect();
     for d in devs {
-        unsafe { core::ptr::addr_of_mut!((*d.common_cfg).device_status).write_volatile(0); }
+        unsafe { core::ptr::addr_of_mut!((*d.common_cfg).device_status).mmio_write(0); }
         // Reset is complete only when the status reads back 0 (virtio 1.x 2.1.2); bounded wait.
         let mut spins = 0u32;
-        while unsafe { core::ptr::addr_of!((*d.common_cfg).device_status).read_volatile() } != 0 {
+        while unsafe { core::ptr::addr_of!((*d.common_cfg).device_status).mmio_read() } != 0 {
             spins += 1;
             if spins > 1_000_000 {
                 crate::kenv::pci::serial_debug("[virtio-kbd] reset: status did not read back 0\n");
