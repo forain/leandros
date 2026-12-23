@@ -112,6 +112,15 @@ fn read(cpu: usize) -> u64 {
     LAST[cpu].load(Ordering::Relaxed)
 }
 
+/// Resume from S3, on the CPU itself: the vCPU reset cleared the MSR. The host adds to the value in the record, so the total
+/// goes on where it was.
+pub fn resume_self(cpu: usize) {
+    if cpu >= MAX || !REGISTERED[cpu].load(Ordering::Relaxed) { return; }
+    if let Some(phys) = base() {
+        unsafe { super::apic::wrmsr(MSR_KVM_STEAL_TIME, (phys + cpu * STRIDE) as u64 | 1); }
+    }
+}
+
 /// Stop the host writing this CPU's record (call on the CPU itself, on every
 /// path that leaves this kernel for good: kexec, reboot, panic halt). The
 /// record is ordinary RAM the next kernel may reuse.

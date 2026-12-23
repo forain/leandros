@@ -193,6 +193,7 @@ fn suspend_inner(core_only: bool) -> i32 {
     if state_lost {
         unsafe {
             if let Some(io) = io.as_ref() { s3::resume_irq_hw(io); } else { arch_x86_64::apic::init(); }
+            s3::resume_pv();
             delta = s3::rebase_clock(mono);
             s3::restart_timer();
         }

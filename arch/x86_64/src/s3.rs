@@ -358,5 +358,11 @@ pub unsafe fn resume_irq_hw(io: &ioapic::PmState) {
 /// CLOCK_MONOTONIC continues from `mono_ns`; returns the TSC delta applied.
 pub unsafe fn rebase_clock(mono_ns: u64) -> u64 { timer::pm_rebase(mono_ns) }
 
+/// Register the boot CPU's KVM clock and steal time records with the host again (the only CPU that is up).
+pub fn resume_pv() {
+    super::pvclock::resume_self(0);
+    super::steal::resume_self(0);
+}
+
 /// Then restart this CPU's local timer (after the rebase, IRQs still off).
 pub unsafe fn restart_timer() { timer::init_local_timer(); apic::eoi(); }

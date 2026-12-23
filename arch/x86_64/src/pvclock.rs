@@ -212,6 +212,23 @@ pub fn watch(khz: u64) {
     }
 }
 
+/// Resume from S3, IRQs off, on the CPU itself: the sleep reset the vCPU and with it the MSR, so the host stopped writing the
+/// record and `watch` would judge the values from before the sleep. Only the boot CPU sleeps (S3 needs `nosmp`); a CPU
+/// started later registers in `sync_ap`. The rate of start-up stays: the clock keeps it too.
+pub fn resume_self(cpu: usize) {
+    if !active() || cpu >= MAX { return; }
+    let before = snap_tries(cpu, 4).map(|s| s.ver);
+    register(cpu);
+    // The host writes the record before it runs this vCPU again; a record that did not change is the old one.
+    let now = snap_tries(cpu, 1000);
+    super::cpus::log(match &now {
+        Some(s) if Some(s.ver) == before => "[TSCSYNC] resume: the host does not write the clock record\n",
+        Some(s) if s.flags & FLAG_STABLE != 0 => "[TSCSYNC] resume: clock record registered again\n",
+        Some(_) => "[TSCSYNC] resume: clock record registered again, not stable\n",
+        None => "[TSCSYNC] resume: the clock record is not readable\n",
+    });
+}
+
 /// Stop the host updating this CPU's kvmclock record (call on the CPU itself
 /// on every path that leaves this kernel for good: kexec, reboot, panic
 /// halt). The record is ordinary RAM the next kernel may reuse.
