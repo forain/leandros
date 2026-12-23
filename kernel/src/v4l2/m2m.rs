@@ -1487,16 +1487,17 @@ fn expbuf(pid: u32, open: u32, arg: usize) -> isize {
     let Some((out, _)) = which(g32(&b, 0)) else { return EINVAL };
     let idx = g32(&b, 4) as usize;
     let plane = g32(&b, 8) as usize;
-    let handle = {
+    let buf = {
         let mut l = CTXS.lock();
         let Some(c) = find(&mut l, open) else { return ENODEV };
         let q = c.q(out);
         // Only buffers of the driver's own memory can be exported; an imported dma-buf already is one.
         if q.memory != MEMORY_MMAP || plane >= q.nplanes as usize { return EINVAL; }
         let Some(bf) = q.bufs.get(idx) else { return EINVAL };
-        if plane == 0 { bf.mem.handle } else { bf.mem2.handle }
+        let m = if plane == 0 { &bf.mem } else { &bf.mem2 };
+        (m.obj, m.phys, m.order)
     };
-    match mem::export_fd(pid, handle, g32(&b, 12) & 0x8_0000 != 0) {
+    match mem::export_fd(pid, buf, g32(&b, 12) & 0x8_0000 != 0) {
         Ok(fd) => { p32(&mut b, 16, fd as u32); wr(arg, &b) }
         Err(e) => e,
     }

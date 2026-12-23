@@ -272,3 +272,57 @@ fn size_sand_p030() {
     assert_eq!(plane_min_bo_size(info, &r, 0), 32 * 128 + 16 * 128);
     assert_eq!(plane_min_bo_size(info, &r, 1), 32 * 128 + 8 * 128);
 }
+
+fn xr24(w: u32, h: u32, pitch: u32) -> Fb2 {
+    Fb2 { width: w, height: h, pixel_format: XR24, handles: [1, 0, 0, 0], pitches: [pitch, 0, 0, 0], ..Default::default() }
+}
+
+#[test]
+fn single_plane_checks() {
+    let chk = |r: &Fb2| framebuffer_check(r, 16384, 16384).map(|_| ());
+    assert_eq!(chk(&xr24(1920, 1080, 7680)), Ok(()));
+    assert_eq!(chk(&xr24(1920, 1080, 7676)), Err(FbErr::Inval));
+    assert_eq!(chk(&xr24(1920, 1080, 0)), Err(FbErr::Inval));
+    assert_eq!(chk(&xr24(1 << 30, 1, 0)), Err(FbErr::Inval));
+    assert_eq!(chk(&xr24(16384, 16384, 1 << 18)), Err(FbErr::Range));
+    assert_eq!(chk(&xr24(16384, 16384, 65536)), Ok(()));
+}
+
+#[test]
+fn single_plane_size() {
+    let i = format_info(XR24).unwrap();
+    let fits = |r: &Fb2, sz: u64| fb_size_check(i, r, &[sz, 0, 0, 0]).is_ok();
+    assert!(fits(&xr24(128, 128, 512), 65536));
+    assert!(!fits(&xr24(128, 128, 512), 65535));
+    assert!(!fits(&xr24(16384, 16384, 65536), 65536)); // 1 GiB, no wrap
+    let mut r = xr24(128, 64, 512);
+    r.offsets[0] = 512 * 64;
+    assert!(fits(&r, 65536));
+    r.offsets[0] += 4;
+    assert!(!fits(&r, 65536));
+}
+
+#[test]
+fn ccs_has_an_aux_plane() {
+    let mut r = xr24(1920, 1080, 7680);
+    r.flags = FB_MODIFIERS;
+    r.modifier = [MOD_Y_TILED_CCS, MOD_Y_TILED_CCS, 0, 0];
+    r.handles[1] = 1; r.pitches[1] = 256; r.offsets[1] = 7680 * 1088;
+    assert!(framebuffer_check(&r, 16384, 16384).is_ok());
+    let mut b = r; b.handles[1] = 0;
+    assert_eq!(framebuffer_check(&b, 16384, 16384), Err(FbErr::Inval));
+    let mut b = r; b.modifier[1] = 0;
+    assert_eq!(framebuffer_check(&b, 16384, 16384), Err(FbErr::Inval));
+    // A second plane without the modifier is refused.
+    let mut b = r; b.modifier = [0; 4];
+    assert_eq!(framebuffer_check(&b, 16384, 16384), Err(FbErr::Inval));
+}
+
+#[test]
+fn legacy_formats() {
+    assert_eq!(legacy_format(32, 24), Some(XR24));
+    assert_eq!(legacy_format(32, 32), Some(AR24));
+    assert_eq!(legacy_format(16, 16), Some(RG16));
+    assert_eq!(legacy_format(32, 0), None);
+    assert_eq!(legacy_format(24, 24), None);
+}
