@@ -2941,6 +2941,8 @@ pub struct MountEntry {
     /// MS_NOSUID: execve ignores set-user-ID / set-group-ID bits of files
     /// on this mount; /proc/mounts lists `nosuid`.
     pub nosuid: bool,
+    /// MS_NOEXEC: no execve and no PROT_EXEC mapping of files on this mount. (MS_NODEV is the mount's `Serve::nodev`.)
+    pub noexec: bool,
     /// MS_RDONLY: mounted (or remounted) read-only; /proc/mounts lists `ro`
     /// and statfs reports ST_RDONLY. The filesystem server keeps it current
     /// (`set_mount_rdonly_by_port`).
@@ -2956,7 +2958,7 @@ pub struct MountEntry {
 
 impl MountEntry {
     const fn empty() -> Self {
-        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, rdonly: false, dev: 0, mnt_id: 0 }
+        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, rdonly: false, dev: 0, mnt_id: 0 }
     }
 }
 
@@ -3160,7 +3162,7 @@ pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str,
         // The registry picks the dev_t: the backing device's, else an anonymous 0:N.
         let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
         fscore::fast::bind(port, r.id);
-        m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
+        m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, noexec: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
         fuse_pc_clear();
         recount_tmp_nested(&*m);
     }
@@ -3892,7 +3894,7 @@ pub fn mount_prefix_by_port(port: u32) -> Option<&'static str> {
 
 /// Move the registered mount at `old` to `new` (a mount of the same volume stays visible under a different mount point
 /// once the one it was made at is unmounted, lane f2fsdblmnt2): routing key, mount-table entry, the volume's `Serve` prefix
-/// and the per-prefix noexec record. False when nothing is mounted at `old`.
+/// and its flags. False when nothing is mounted at `old`.
 pub fn rename_mount(old: &str, new: &'static str) -> bool {
     let mut m = MOUNTS.lock();
     let Some(e) = m.iter_mut().find(|e| e.in_use && e.prefix == old) else { return false };
@@ -3903,7 +3905,6 @@ pub fn rename_mount(old: &str, new: &'static str) -> bool {
     if !reg().rename(old.as_bytes(), e.port, new.as_bytes()) { return false; }
     e.prefix = new;
     if let Some(sv) = &sv { sv.move_prefix(new); }
-    for p in NOEXEC_MOUNTS.lock().iter_mut() { if p.as_str() == old { *p = alloc::string::String::from(new); } }
     fuse_pc_clear();
     recount_tmp_nested(&*m);
     fscore::vfast::bump();
@@ -3951,23 +3952,30 @@ pub fn set_mount_rdonly_by_port(port: u32, rdonly: bool) -> bool {
 
 /// The ST_* flags statfs reports for the mount served by `port`.
 fn mount_st_flags(port: u32) -> u64 {
-    const ST_RDONLY: u64 = 1;
-    const ST_NOSUID: u64 = 2;
-    let m = MOUNTS.lock();
-    m.iter().find(|e| e.in_use && e.port == port).map_or(0, |e| {
-        (if e.rdonly { ST_RDONLY } else { 0 }) | (if e.nosuid { ST_NOSUID } else { 0 })
-    })
+    // ST_RDONLY, ST_NOSUID, ST_NODEV and ST_NOEXEC have the values of the MNT_* bits.
+    let e = MOUNTS.lock().iter().find(|e| e.in_use && e.port == port).copied();
+    e.map_or(0, |e| mount_flags(&e) as u64)
 }
 
-/// The comma-separated option list /proc/mounts and mountinfo print first:
-/// `rw`/`ro`, then `nosuid`.
-fn mount_opts(m: &MountEntry) -> &'static [u8] {
-    match (m.rdonly, m.nosuid) {
-        (false, false) => b"rw",
-        (false, true)  => b"rw,nosuid",
-        (true, false)  => b"ro",
-        (true, true)   => b"ro,nosuid",
-    }
+/// `MNT_RDONLY | MNT_NOSUID | MNT_NODEV | MNT_NOEXEC` of a mount.
+fn mount_flags(m: &MountEntry) -> u8 {
+    let nodev = fscore::serve::get(m.port).map_or(false, |s| s.nodev.load(atomic::Ordering::Relaxed));
+    m.rdonly as u8 * mnt::MNT_RDONLY | m.nosuid as u8 * mnt::MNT_NOSUID | nodev as u8 * mnt::MNT_NODEV | m.noexec as u8 * mnt::MNT_NOEXEC
+}
+
+/// Set or clear MS_NODEV on the mount at exactly `prefix`: its device nodes cannot be opened (EACCES).
+pub fn set_mount_nodev(prefix: &str, on: bool) {
+    let port = MOUNTS.lock().iter().find(|e| e.in_use && e.prefix == prefix).map(|e| e.port);
+    if let Some(sv) = port.and_then(fscore::serve::get) { sv.nodev.store(on, atomic::Ordering::Relaxed); }
+}
+
+/// The mount `find_mount_port` routes backing path `path` to.
+fn mount_of_path(path: &[u8]) -> Option<MountEntry> {
+    let m = MOUNTS.lock();
+    m.iter().filter(|e| e.in_use && {
+        let pb = e.prefix.as_bytes();
+        path.starts_with(pb) && (pb == b"/" || path.len() == pb.len() || path.get(pb.len()) == Some(&b'/'))
+    }).max_by_key(|e| e.prefix.len()).copied()
 }
 
 /// Does backing path `path` live on a mount with MS_NOSUID? The mount is the
@@ -3975,16 +3983,7 @@ fn mount_opts(m: &MountEntry) -> &'static [u8] {
 /// flags (`set_tmpfs_root_flags`).
 pub fn path_on_nosuid_mount(path: &[u8]) -> bool {
     if tmpfs_path(path).is_some() { return tmpfs_flags_of(path) & TMPFS_MS_NOSUID != 0; }
-    let m = MOUNTS.lock();
-    let mut best: Option<(usize, bool)> = None;
-    for e in m.iter() {
-        if !e.in_use { continue; }
-        let pb = e.prefix.as_bytes();
-        if path.starts_with(pb) && (pb == b"/" || path.len() == pb.len() || path.get(pb.len()) == Some(&b'/')) {
-            if best.map_or(true, |(l, _)| pb.len() >= l) { best = Some((pb.len(), e.nosuid)); }
-        }
-    }
-    best.map_or(false, |(_, n)| n)
+    mount_of_path(path).map_or(false, |e| e.nosuid)
 }
 
 // Mount flags of the built-in tmpfs roots (TMPFS_ROOTS order), as the
@@ -4015,22 +4014,22 @@ fn tmpfs_flags_of(path: &[u8]) -> u8 {
     tmpfs_root_index(path).map_or(0, |i| TMPFS_ROOT_FLAGS[i].load(atomic::Ordering::Relaxed))
 }
 
-/// MS_NOEXEC: execve of a file on this mount fails with EACCES. Only the
-/// tmpfs roots take the flag. (tmpfs holds no device nodes, so nodev is
-/// recorded and reported but has nothing more to refuse.)
+/// MS_NOEXEC: execve of a file on this mount fails with EACCES. The mount is
+/// the one that holds the file, not one further up (a mount inside a noexec
+/// mount has its own flags); a tmpfs root carries its own.
 pub fn path_on_noexec_mount(path: &[u8]) -> bool {
-    if tmpfs_path(path).is_some() && tmpfs_flags_of(path) & TMPFS_MS_NOEXEC != 0 { return true; }
-    let n = NOEXEC_MOUNTS.lock();
-    n.iter().any(|p| path.starts_with(p.as_bytes()) && (path.len() == p.len() || path[p.len()] == b'/'))
+    if tmpfs_path(path).is_some() { return tmpfs_flags_of(path) & TMPFS_MS_NOEXEC != 0; }
+    ANY_NOEXEC.load(atomic::Ordering::Acquire) && mount_of_path(path).map_or(false, |e| e.noexec)
 }
 
-/// Mount points (FUSE) mounted MS_NOEXEC in the host namespace.
-static NOEXEC_MOUNTS: spin::Mutex<Vec<alloc::string::String>> = spin::Mutex::new(Vec::new());
-/// Record / clear MS_NOEXEC for the mount at exactly `prefix` (the mount(2) / umount(2) of a FUSE mount).
+/// Some mount may be MS_NOEXEC (every mmap of a file asks).
+static ANY_NOEXEC: atomic::AtomicBool = atomic::AtomicBool::new(false);
+/// Record / clear MS_NOEXEC for the mount at exactly `prefix`. (An umount drops the flag with the entry.)
 pub fn set_mount_noexec(prefix: &str, on: bool) {
-    let mut n = NOEXEC_MOUNTS.lock();
-    n.retain(|p| p != prefix);
-    if on { n.push(alloc::string::String::from(prefix)); }
+    let mut m = MOUNTS.lock();
+    if let Some(e) = m.iter_mut().find(|e| e.in_use && e.prefix == prefix) { e.noexec = on; }
+    let any = m.iter().any(|e| e.in_use && e.noexec);
+    ANY_NOEXEC.store(any, atomic::Ordering::Release);
 }
 
 /// ST_* flags statfs reports for a tmpfs path (ST_NOSUID=2, ST_NODEV=4,
@@ -4042,8 +4041,8 @@ fn tmpfs_st_flags(path: &[u8]) -> u64 { tmpfs_flags_of(path) as u64 }
 /// (memfd, dmabuf, unlinked) are not on a mount and are never refused.
 pub fn fd_on_noexec_mount(pid: u32, fd: usize, file: &FileRef) -> bool {
     let Some(VnodeKind::TmpFile { idx, .. }) = file.kind() else {
-        // A FUSE mount mounted MS_NOEXEC: match the fd's path against the recorded mount points.
-        if NOEXEC_MOUNTS.lock().is_empty() { return false; }
+        // A mounted file system: the mount the fd's path lies on.
+        if !ANY_NOEXEC.load(atomic::Ordering::Acquire) { return false; }
         let mut b = [0u8; 128];
         return match block::fd_path_kernel(pid, fd, &mut b, Some(file)) {
             Some(n) if b[0] == b'/' => { let n = b[..n].iter().position(|&c| c == 0).unwrap_or(n); path_on_noexec_mount(&b[..n]) }
@@ -8165,7 +8164,7 @@ fn write_mtab_lines(w: &mut Text) {
         w.extend_from_slice(b" ");
         w.extend_from_slice(m.fstype.as_bytes());
         w.extend_from_slice(b" ");
-        w.extend_from_slice(mount_opts(&m));
+        write_alias_opts(w, mount_flags(&m));
         w.extend_from_slice(b" 0 0\n");
     }
     // The in-memory tmpfs roots are served by this server rather than a
@@ -8288,7 +8287,7 @@ fn write_mountinfo_lines(w: &mut Text) {
         w.extend_from_slice(b" / ");
         w.extend_from_slice(m.prefix.as_bytes());
         w.extend_from_slice(b" ");
-        w.extend_from_slice(mount_opts(&m));
+        write_alias_opts(w, mount_flags(&m));
         w.extend_from_slice(b",relatime");
         write_prop_fields(w, m.prefix.as_bytes());
         w.extend_from_slice(b" - ");
@@ -8968,8 +8967,7 @@ pub(crate) fn ns0_snapshot() -> Vec<mnt::Mnt> {
     for m in mounts().filter(|m| !mnt::is_sb_path(m.prefix.as_bytes())) {
         if m.prefix == "/" { have_root = true; }
         let mut fl = mnt::MNT_RELATIME;
-        if m.nosuid { fl |= mnt::MNT_NOSUID; }
-        if m.rdonly { fl |= mnt::MNT_RDONLY; }
+        fl |= mount_flags(&m);
         raw.push((m.prefix.as_bytes().to_vec(), m.prefix.as_bytes().to_vec(), m.fstype, m.device.as_bytes().to_vec(), fl));
     }
     if !have_root { raw.insert(0, (b"/".to_vec(), b"/".to_vec(), "rootfs", b"rootfs".to_vec(), mnt::MNT_RELATIME)); }
