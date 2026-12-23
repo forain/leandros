@@ -59,7 +59,7 @@ impl Device for Wire {
 }
 
 #[derive(Default)]
-struct H { seq: u64, no_memory: bool }
+struct H { seq: u64, no_memory: bool, cookies: u32 }
 impl Host for H {
     fn arm(&mut self, set: &mut SocketSet<'static>, l: &Listen) -> Option<SocketHandle> {
         if self.no_memory { return None; }
@@ -68,6 +68,7 @@ impl Host for H {
         Some(set.add(s))
     }
     fn next_seq(&mut self) -> u64 { self.seq += 1; self.seq }
+    fn syncookies(&mut self) -> u32 { self.cookies }
     fn gone(&mut self, _: &Listen, _: SocketHandle, _: &SocketSet<'static>) {}
 }
 
@@ -80,7 +81,7 @@ impl Srv {
         i.update_ip_addrs(|a| { a.push(IpCidr::new(IpAddress::v4(10, 0, 0, 1), 24)).unwrap(); });
         let ep = IpListenEndpoint { addr: None, port: PORT };
         assert!(i.add_listening(ep, None));
-        let l = Listen { lid: 1, ep, fam: None, cap: 0, backlog, arm: None, queue: Vec::new(), seq: 0 };
+        let l = Listen { lid: 1, ep, fam: None, cap: 0, backlog, arm: None, queue: Vec::new(), seq: 0, cookies: true, cookies_until: 0 };
         let mut s = Srv { i, w, set: SocketSet::new(vec![]), l, h: H::default(), dead: Vec::new(), ms: 1000 };
         s.maintain();
         s
@@ -184,6 +185,71 @@ fn a_handshake_among_many_is_completed() {
     let out = s.seg(2, 4000, ACK, 101, seq.wrapping_add(1));
     assert!(out.iter().all(|x| x.flags & RST == 0));
     assert_eq!(s.accept(), Some(IpAddress::v4(10, 0, 0, 2)));
+}
+
+#[test]
+fn cookies_when_the_handshakes_are_full() {
+    let _key = crate::seqno_tests::key_lock();
+    let mut s = Srv::new(16);
+    s.h.cookies = 1;
+    s.maintain();
+    let first = s.syn(2, 4000).unwrap();
+    for p in 1..HALF_OPEN as u16 { assert!(s.syn(66, 1000 + p).is_some()); }
+    assert_eq!(s.count(), (HALF_OPEN, 0));
+    // The hardware addresses are known then: a cookie is sent once. One is asked for each second.
+    for from in [3, 4] { s.ms += 1100; s.syn(from, 1); }
+    // Answered, and nothing kept.
+    let c = s.syn(3, 5000).unwrap();
+    for p in 0..200 { assert!(s.syn(66, 2000 + p).is_some(), "SYN {p}"); }
+    assert_eq!(s.count(), (HALF_OPEN, 0));
+    // Not what was sent, or not to this one: a reset.
+    for (from, port, seq, ack) in [(3, 5000, 101, c.wrapping_add(2)), (3, 5000, 102, c.wrapping_add(1)), (3, 5001, 101, c.wrapping_add(1)), (4, 5000, 101, c.wrapping_add(1))] {
+        assert!(s.seg(from, port, ACK, seq, ack).iter().any(|x| x.flags & RST != 0), "{from}:{port} {seq} {ack}");
+    }
+    let out = s.seg(3, 5000, ACK, 101, c.wrapping_add(1));
+    assert!(out.iter().all(|x| x.flags & RST == 0), "{out:?}");
+    assert_eq!(s.count(), (HALF_OPEN, 1));
+    // The first handshake was not pushed out.
+    assert!(s.seg(2, 4000, ACK, 101, first.wrapping_add(1)).iter().all(|x| x.flags & RST == 0));
+    assert_eq!(s.accept(), Some(IpAddress::v4(10, 0, 0, 2)));
+    let h = s.l.queue.iter().find(|p| ready_state(s.set.get::<tcp::Socket>(p.h).state())).unwrap().h;
+    let t = s.set.get_mut::<tcp::Socket>(h);
+    assert_eq!(t.remote_endpoint().unwrap().port, 5000);
+    // Data goes out right behind the cookie.
+    t.send_slice(b"hello").unwrap();
+    s.w.tcp.clear();
+    s.pass();
+    assert!(s.w.tcp.iter().any(|x| x.to == 3 && x.seq == c.wrapping_add(1)), "{:?}", s.w.tcp);
+    assert_eq!(s.accept(), Some(IpAddress::v4(10, 0, 0, 3)));
+}
+
+#[test]
+fn cookies_always_and_a_full_listener() {
+    let _key = crate::seqno_tests::key_lock();
+    let mut s = Srv::new(1);
+    s.h.cookies = 2;
+    s.maintain();
+    for from in [2, 5] { s.syn(from, 1); }
+    let c: Vec<u32> = (0..3).map(|p| s.syn(2, 4000 + p).unwrap()).collect();
+    assert_eq!(s.count(), (0, 0));
+    for p in 0..2 { s.seg(2, 4000 + p, ACK, 101, c[p as usize].wrapping_add(1)); }
+    assert_eq!(s.count(), (0, 2));
+    // Full: the ACK is dropped, and when it comes again there is room.
+    assert_eq!(s.seg(2, 4002, ACK, 101, c[2].wrapping_add(1)).len(), 0);
+    assert!(s.accept().is_some());
+    s.seg(2, 4002, ACK, 101, c[2].wrapping_add(1));
+    assert_eq!(s.count(), (0, 2));
+    // Too late, and with cookies switched off none is sent.
+    let old = s.l.queue.len();
+    assert!(s.accept().is_some());
+    let late = s.syn(5, 4000).unwrap();
+    s.h.cookies = 0;
+    s.ms += 121_000;
+    s.maintain();
+    assert!(s.seg(5, 4000, ACK, 101, late.wrapping_add(1)).iter().any(|x| x.flags & RST != 0));
+    assert_eq!(s.l.queue.len(), old - 1);
+    assert!(s.syn(5, 4001).is_some());
+    assert_eq!(s.count().0, 1);
 }
 
 #[test]

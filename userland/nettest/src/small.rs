@@ -39,7 +39,7 @@ pub fn empty_read() {
 }
 
 /// ioctl with an ifreq for `name`; `put` goes behind the name.
-fn ifreq(fd: i32, cmd: u32, name: &str, put: &[u8]) -> Result<(), String> {
+pub fn ifreq(fd: i32, cmd: u32, name: &str, put: &[u8]) -> Result<(), String> {
     let mut r = [0u8; 40];
     r[..name.len()].copy_from_slice(name.as_bytes());
     r[16..16 + put.len()].copy_from_slice(put);
@@ -141,7 +141,7 @@ pub fn new_netns_empty() {
 }
 
 /// Run `f` in a process of its own: namespaces and links end with it.
-fn apart(name: &str, f: fn() -> Result<(), String>) -> Result<(), String> {
+pub fn apart(name: &str, f: fn() -> Result<(), String>) -> Result<(), String> {
     let pid = unsafe { libc::fork() };
     if pid == 0 {
         let r = f();

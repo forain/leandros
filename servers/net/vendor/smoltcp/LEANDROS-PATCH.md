@@ -428,3 +428,13 @@ A socket with a peer accepts messages from that address only (a connected raw so
 - `set_rx_limit` (SO_RCVBUF): the largest window to offer, in place of the autotuning. The right edge never moves back.
 - `SenderSnapshot` has what TCP_INFO shows; the round trip time there is in microseconds and starts at the first sample.
 - Tests: `test_user_timeout_*`, `test_cork_*`, `test_rx_limit`.
+
+## SYN cookies (2026-12-23)
+
+- `seqno::cookie` / `check_cookie`: the sequence number of a SYN-ACK as Linux makes it: a keyed hash of the two ends and the
+  network namespace, the minute, and one of eight segment sizes. Good for one to two minutes.
+- `tcp::Socket::set_cookies(send, take)` on a socket in LISTEN: a SYN gets such a SYN-ACK and leaves no state, without window
+  scaling and SACK; an ACK that brings a cookie back makes the socket that connection. The caller decides when
+  (`servers/net/src/listenq.rs`).
+- `Interface::process_tcp`: an ACK with a cookie for a listener that takes no more is dropped, not reset.
+- Tests: `test_cookie`, `cookies_*` in `servers/net/host-tests/src/listenq_tests.rs`.

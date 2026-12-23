@@ -10,9 +10,16 @@ use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpo
 fn ep(last: u8, port: u16) -> IpEndpoint { IpEndpoint::new(IpAddress::v4(10, 0, 0, last), port) }
 fn ep6(last: u16, port: u16) -> IpEndpoint { IpEndpoint::new(IpAddress::v6(0xfd00, 0, 0, 0, 0, 0, 0, last), port) }
 
-/// The key is global, so everything that depends on it is one test.
+/// The key is global: held by whoever changes it and by whoever needs it to stay (a SYN cookie that comes back).
+pub(crate) fn key_lock() -> std::sync::MutexGuard<'static, ()> {
+    static KEY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    KEY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Everything that depends on the key's value is one test.
 #[test]
 fn numbers_depend_on_key_endpoints_and_clock() {
+    let _key = key_lock();
     let at = |us| Instant::from_micros(us);
     let diff = |a: smoltcp::wire::TcpSeqNumber, b: smoltcp::wire::TcpSeqNumber| a.0.wrapping_sub(b.0);
     smoltcp::seqno::set_key([1, 2]);

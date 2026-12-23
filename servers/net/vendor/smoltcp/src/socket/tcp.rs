@@ -859,6 +859,8 @@ pub struct Socket<'a> {
     /// LEANDROS: restrict a wildcard LISTEN to one IP family (an AF_INET
     /// socket must not accept a v6 SYN and vice versa). `None` = both.
     family: Option<IpVersion>,
+    /// LEANDROS: `set_cookies`.
+    cookies: (bool, bool),
     /// Current 4-tuple (local and remote endpoints).
     tuple: Option<Tuple>,
     /// The sequence number corresponding to the beginning of the transmit buffer.
@@ -997,6 +999,7 @@ impl<'a> Socket<'a> {
             hop_limit: None,
             listen_endpoint: IpListenEndpoint::default(),
             family: None,
+            cookies: (false, false),
             tuple: None,
             local_seq_no: TcpSeqNumber::default(),
             remote_seq_no: TcpSeqNumber::default(),
@@ -2258,6 +2261,57 @@ impl<'a> Socket<'a> {
         Some(self.ack_reply(ip_repr, repr))
     }
 
+    /// LEANDROS: in LISTEN, `send`: answer a SYN with a cookie and stay in LISTEN; `take`: an ACK that brings a valid cookie
+    /// back opens the connection.
+    pub fn set_cookies(&mut self, send: bool, take: bool) {
+        self.cookies = (send, take);
+    }
+
+    /// LEANDROS: the connection `repr` belongs to, as its two ends, and the segment size when it brings a cookie back.
+    pub(crate) fn cookie_of(cx: &Context, ip_repr: &IpRepr, repr: &TcpRepr) -> Option<u16> {
+        let ack = repr.ack_number?;
+        if matches!(repr.control, TcpControl::Syn | TcpControl::Rst) || !crate::seqno::cookies_out(cx.now()) {
+            return None;
+        }
+        let local = IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port);
+        let remote = IpEndpoint::new(ip_repr.src_addr(), repr.src_port);
+        crate::seqno::check_cookie(cx.net_ns(), local, remote, repr.seq_number - 1, ack - 1, cx.now())
+    }
+
+    /// LEANDROS: the SYN-ACK for the SYN `repr` that leaves nothing behind here. Without the options a cookie has no room for.
+    fn cookie_reply(&self, cx: &Context, ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
+        let local = IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port);
+        let remote = IpEndpoint::new(ip_repr.src_addr(), repr.src_port);
+        let (mut ip_reply, mut reply) = Self::reply(ip_repr, repr);
+        reply.control = TcpControl::Syn;
+        reply.seq_number = crate::seqno::cookie(cx.net_ns(), local, remote, repr.seq_number, repr.max_seg_size.unwrap_or(536), cx.now());
+        reply.ack_number = Some(repr.seq_number + 1);
+        reply.window_len = self.rx_window().min((1 << 16) - 1) as u16;
+        reply.max_seg_size = Some((cx.ip_mtu() - ip_reply.header_len() - TCP_HEADER_LEN) as u16);
+        ip_reply.set_payload_len(reply.buffer_len());
+        (ip_reply, reply)
+    }
+
+    /// LEANDROS: `repr` brings a cookie for `mss` back: the state the handshake would have left, just before this ACK.
+    fn open_from_cookie(&mut self, cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr, mss: u16) {
+        let Some(ack) = repr.ack_number else { return };
+        self.tuple = Some(Tuple {
+            local: IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
+            remote: IpEndpoint::new(ip_repr.src_addr(), repr.src_port),
+        });
+        self.remote_mss = (mss as usize).max(MIN_REMOTE_MSS);
+        self.local_seq_no = ack - 1;
+        self.remote_last_seq = ack;
+        self.remote_seq_no = repr.seq_number;
+        self.remote_last_ack = Some(repr.seq_number);
+        self.remote_last_win = self.rx_window().min((1 << 16) - 1) as u16;
+        self.remote_has_sack = false;
+        self.remote_win_scale = None;
+        self.remote_win_shift = 0;
+        self.set_state(State::SynReceived);
+        self.timer.set_for_idle(cx.now(), self.keep_alive);
+    }
+
     /// LEANDROS: restrict a wildcard-bound socket to one IP family.
     pub fn set_family(&mut self, family: Option<IpVersion>) {
         self.family = family;
@@ -2279,7 +2333,10 @@ impl<'a> Socket<'a> {
         // If we're still listening for SYNs and the packet has an ACK, it cannot
         // be destined to this socket, but another one may well listen on the same
         // local endpoint.
-        if self.state == State::Listen && repr.ack_number.is_some() {
+        // LEANDROS: unless it brings a cookie of ours back.
+        if self.state == State::Listen && repr.ack_number.is_some()
+            && !(self.cookies.1 && Self::cookie_of(_cx, ip_repr, repr).is_some())
+        {
             return false;
         }
 
@@ -2309,6 +2366,18 @@ impl<'a> Socket<'a> {
         repr: &TcpRepr,
     ) -> Option<(IpRepr, TcpRepr<'static>)> {
         debug_assert!(self.accepts(cx, ip_repr, repr));
+        // LEANDROS: SYN cookies.
+        if self.state == State::Listen {
+            if repr.ack_number.is_some() {
+                let mss = Self::cookie_of(cx, ip_repr, repr)?;
+                self.open_from_cookie(cx, ip_repr, repr, mss);
+            } else if self.cookies.0 && repr.control == TcpControl::Syn {
+                if repr.max_seg_size == Some(0) {
+                    return None;
+                }
+                return Some(self.cookie_reply(cx, ip_repr, repr));
+            }
+        }
         if SYN_SYNC_ON.load(AtomicOrdering::Relaxed) {
             let diag_now = cx.now().total_millis();
             if self.diag_born_ms == 0 { self.diag_born_ms = diag_now.max(1); }

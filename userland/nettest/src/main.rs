@@ -49,6 +49,8 @@
 //!   empty_read              read() of 0 bytes takes no datagram and does not wait, recv() of 0 bytes takes one
 //!   pktinfo_index           IP_PKTINFO names lo and tun links of a new network namespace by their numbers there
 //!   new_netns_empty         a new network namespace has no link of one that just ended with something still to send
+//!   tcp_syn_cookies         a wrong cookie opens nothing, a right one a working connection, also behind 70 unfinished
+//!                           handshakes
 //!   tcp_cork                a corked partial segment waits for the uncork, or about 200 ms
 //!   tcp_user_timeout        an idle connection stays, one with a closed window ends with ETIMEDOUT
 //!   so_rcvbuf               doubled and bounded when read back, inherited on accept, bounds what waits unread
@@ -73,6 +75,7 @@ mod small;
 mod sys;
 mod tcp;
 mod udp;
+mod wire;
 
 use sys::*;
 
@@ -129,6 +132,7 @@ fn main() {
     if want("empty_read") { small::empty_read(); }
     if want("pktinfo_index") { small::pktinfo_index(); }
     if want("new_netns_empty") { small::new_netns_empty(); }
+    if want("tcp_syn_cookies") { wire::syn_cookies(); }
     if want("tcp_cork") { opts::cork(); }
     if want("tcp_user_timeout") { opts::user_timeout(); }
     if want("so_rcvbuf") { opts::rcvbuf(); }

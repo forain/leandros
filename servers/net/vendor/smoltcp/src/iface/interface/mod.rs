@@ -328,6 +328,11 @@ impl Interface {
         self.inner.net_ns = ns;
     }
 
+    /// LEANDROS: what `set_net_ns` set.
+    pub fn net_ns(&self) -> u16 {
+        self.inner.net_ns
+    }
+
     /// LEANDROS: `ep` (of family `fam` only, if given) has a listener. A SYN
     /// for it that no socket takes, because the listener's queue is full, is
     /// dropped and not answered with a reset. False without memory.
@@ -1704,15 +1709,15 @@ impl InterfaceInner {
             // Never reply to a TCP RST packet with another TCP RST packet. We also never want to
             // send a TCP RST packet with unspecified addresses.
             None
-        } else if tcp_repr.control == TcpControl::Syn
-            && tcp_repr.ack_number.is_none()
+        } else if (tcp_repr.control == TcpControl::Syn && tcp_repr.ack_number.is_none()
+            || tcp::Socket::cookie_of(self, &ip_repr, &tcp_repr).is_some())
             && self.listening.iter().any(|(ep, fam)| {
                 ep.port == tcp_repr.dst_port
                     && ep.addr.map_or(true, |a| a == dst_addr)
                     && fam.map_or(true, |f| f == dst_addr.version())
             })
         {
-            // LEANDROS: the listener takes no more for now; the peer retries.
+            // LEANDROS: the listener takes no more for now; the peer retries (with a cookie of ours: when it sends data).
             None
         } else {
             // The packet wasn't handled by a socket, send a TCP RST packet.
