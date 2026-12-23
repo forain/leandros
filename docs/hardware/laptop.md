@@ -108,6 +108,8 @@ The radio, its rate control and its Block Ack handling are described in [drivers
   The firmware's `MGMT_MCAST_KEY` (IGTK) command must be the 68-byte Linux v1 layout with a key id; the 64-byte form made the 8265 firmware assert. WPA2-PSK is used as the fallback **only
   when the AP never answers SAE**; once SAE has worked for a profile and BSS, or a Transition Disable KDE was seen, WPA2-PSK is refused for that network and the fact is stored in the profile's slot file
   (it survives a reboot; `netctl forget-sae SSID|UUID` clears it, or set the profile's `akm` to `psk`). `iwlwifi.sae=0` forces WPA2.
+- **Key renewal.** The access point can renew the group key and, with a new 4-way handshake, the pairwise key while the link runs. The driver takes the old pairwise
+  key out of the receiver, delivers what arrived under it and only then starts the packet numbers of the new one; if the renewal fails, the link ends and is made again.
 - `iwlwifi.ht40=0`, `iwlwifi.txmimo=0`, `iwlwifi.vht=0` and the rest of the knob table are in [drivers.md](drivers.md#wi-fi-qos-ht-and-block-ack).
 
 ## Smaller things proven on this machine

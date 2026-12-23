@@ -170,6 +170,7 @@ pub fn parse_time_event_notif(p: &[u8]) -> Option<(u32, u32, u32)> { Some((le32(
 pub const STA_KEY_FLG_CCM: u16 = 2;
 pub const STA_KEY_FLG_TKIP: u16 = 3;
 pub const STA_KEY_FLG_WEP_KEY_MAP: u16 = 1 << 3;
+pub const STA_KEY_NOT_VALID: u16 = 1 << 11;
 pub const STA_KEY_MULTICAST: u16 = 1 << 14;
 
 /// ADD_STA_KEY (v1, 64 bytes): a CCMP key for `sta_id` at firmware key slot
@@ -182,6 +183,14 @@ pub fn add_sta_key_ccmp(sta_id: u8, offset: u8, key_idx: u8, key: &[u8; 16], mca
     k[..16].copy_from_slice(key);
     b.bytes(&k).zeros(16); // key, rx_secur_seq_cnt
     b.u8(0).u8(0).zeros(10); // TKIP fields
+    b.done()
+}
+
+/// ADD_STA_KEY that empties the pairwise key slot `offset`: the firmware no
+/// longer decrypts with it.
+pub fn remove_sta_key(sta_id: u8, offset: u8) -> Vec<u8> {
+    let mut b = Buf::new();
+    b.u8(sta_id).u8(offset).u16(STA_KEY_FLG_WEP_KEY_MAP | STA_KEY_NOT_VALID).zeros(60);
     b.done()
 }
 

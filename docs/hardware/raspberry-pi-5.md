@@ -654,7 +654,7 @@ How the bring-up works and why it looks the way it does:
   supplicant only when `cap` lists `idsup`; this 7.45.265 build does not (the early symptom was
   `BCME_UNSUPPORTED -23` on `sup_wpa`/`WLC_SET_WSEC_PMK`). `wifi_crypto::Supplicant` (shared with
   iwlwifi) takes the EAPOL frames, answers message 2/4 through the firmware data path, and installs PTK and
-  GTK with `wsec_key`.
+  GTK with `wsec_key`; the same again when the access point starts a new handshake on a running link.
 - **AKM 6 / MFP.** The AP's RSN element is decoded at join. The auto choice is AKM 6 (SHA-256 KDF, AES-CMAC
   MIC, key descriptor v3, `wpa_auth` `0x8000`) if offered, else AKM 2 with MFPC if the AP and firmware
   both support it. IGTK is installed at key index 4/5. Knobs (all on `join`): `akm=auto|2|6`,
