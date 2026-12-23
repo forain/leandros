@@ -147,9 +147,9 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   the merged view they take its group, directories the bit too; `work` itself is stripped of setid bits and ACLs at mount.
 * Copy-up (`write.rs`): parent chain first, object built in `<workdir>/work/#<seq>` (regular: data via the reflink
   `RemapOps::remap_range` when the layers share the upper fs, else 128 KiB read/write chunks with all-zero chunks
-  skipped so holes stay holes; dir 0700; symlink; fifo/sock/chr/blk), xattrs copied minus `*.overlay.*`, then
-  chmod, chown (chmod again for setid bits), utimes, and one `rename` into the upper dir. A crash leaves only `#<seq>` scrap in the workdir; it is
-  removed (recursively) at the next mount. The lower file is open during the copy, and its generation must be that of the lookup: a lower layer
+  skipped so holes stay holes; dir 0700; symlink; fifo/sock/chr/blk), then the owner (a chown takes setid bits
+  and file capabilities), xattrs copied minus `*.overlay.*`, chmod, utimes, and one `rename` into the upper dir. A crash leaves only `#<seq>` scrap in the workdir; it is
+  removed at the next mount (a tree deeper than a copy-up makes stays). The lower file is open during the copy, and its generation must be that of the lookup: a lower layer
   changed directly (unsupported, as on Linux) gives ESTALE, never the data of another file. This goes for both files of a metadata-only copy (`metacopy=on`, below). FAT has no generations and cannot tell, nor can a
   path-based layer (`VfsFs`), which knows its files by name; its copy reads the file it opened, whatever has the name by then. Triggers: write open (not O_TRUNC data), truncate, chmod/chown/utimes,
   set/removexattr, link source, rename source, parents of every create/unlink.
