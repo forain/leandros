@@ -3101,9 +3101,23 @@ unsafe fn ll_print_kv(k: &[u8], v: usize) {
 
 /// One late-leader case; `race`: (threads, mode) of `exitrace`, `delay_us`:
 /// `dropdelay` (0 = none), `ign`: SIGCHLD ignored (auto-reap) instead of blocked.
+///
+/// The members leave the kernel's barrier together, but a CPU that a busy host takes away for some milliseconds right after it
+/// ends its thread alone, and the group is reported on the ordinary path (`rc=0`). Such a round must be right in everything a
+/// parent sees and is then repeated: the case passes only when a round had the race.
 unsafe fn ll_case(name: &[u8], nw: usize, lead_waits: bool, race: Option<(usize, &[u8])>, delay_us: usize, ign: bool, sig_first: bool) -> bool {
+    let (mut ok, mut raced) = (true, false);
+    for _ in 0..8 {
+        (ok, raced) = ll_round(name, nw, lead_waits, race, delay_us, ign, sig_first);
+        if !ok || raced { break; }
+    }
+    report(name, ok && raced)
+}
+
+/// Was the round right, and did the post-drop recheck report the group (always "yes" where that is not asked)?
+unsafe fn ll_round(name: &[u8], nw: usize, lead_waits: bool, race: Option<(usize, &[u8])>, delay_us: usize, ign: bool, sig_first: bool) -> (bool, bool) {
     let (mut ready, mut go) = ([0i32; 2], [0i32; 2]);
-    if pipe2(ready.as_mut_ptr(), 0o4000) != 0 || pipe(go.as_mut_ptr()) != 0 { return report(name, false); }
+    if pipe2(ready.as_mut_ptr(), 0o4000) != 0 || pipe(go.as_mut_ptr()) != 0 { return (false, false); }
     ll_sigchld_mask(0);
     while ll_take_sigchld(0) {}
     if ign { ll_sigchld_ignore(true); }
@@ -3191,11 +3205,13 @@ unsafe fn ll_case(name: &[u8], nw: usize, lead_waits: bool, race: Option<(usize,
         ok &= pollin;
     }
     ok &= cnt == before + 1 && last.pages >= LL_TOUCHED_PAGES;
-    // The post-drop recheck is the only reaper/notifier of these groups.
+    // When the race is met, the post-drop recheck is the only reaper/notifier of these groups.
     let c_after = { let mut x = asfree_new(); asfree_read(&mut x); (x.ll_recheck, x.ll_full, x.ll_tmo, x.ll_exit, x.ll_settle, x.ll_enter, x.ll_skip) };
     let rc_after = c_after.0;
-    if race.is_some() && (sig_first || ign) { ok &= rc_after == rc_before + 1; }
     let ll_rc_delta = rc_after.wrapping_sub(rc_before);
+    let asked = race.is_some() && (sig_first || ign);
+    ok &= !asked || ll_rc_delta <= 1;
+    let raced = !asked || ll_rc_delta == 1;
     let (d_full, d_tmo, d_exit) = (c_after.1.wrapping_sub(c_before.1), c_after.2.wrapping_sub(c_before.2), c_after.3.wrapping_sub(c_before.3));
     // The race must have been real: every thread of the group met at the barrier
     // (a group kill that reaps a member mid-barrier makes the case vacuous).
@@ -3218,7 +3234,7 @@ unsafe fn ll_case(name: &[u8], nw: usize, lead_waits: bool, race: Option<(usize,
     ll_print_kv(b"race_full", d_full); ll_print_kv(b"race_tmo", d_tmo); ll_print_kv(b"exit_reaps", d_exit);
     ll_print_kv(b"gone", gone as usize); ll_print_kv(b"armed", armed as usize);
     write(STDOUT_FILENO, b"\n".as_ptr(), 1);
-    report(name, ok)
+    (ok, raced)
 }
 
 /// Run one case in a forked copy of this process: a red case that leaves a
