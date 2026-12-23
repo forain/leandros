@@ -130,7 +130,7 @@ impl fscore::SuperOps for XfsFs {
     }
     fn sync_fs(&self, wait: bool) -> R<()> {
         match &self.m.rw {
-            // everything committed goes to the log, durably (the periodic flusher and the generic sync(2) path are lane W3)
+            // everything committed goes to the log, durably (sync(2), syncfs, reboot, remount read-only; the periodic flusher skips xfs)
             Some(rw) if wait => rw.force().map_err(|e| Errno(-e)),
             _ => Ok(()),
         }

@@ -1,4 +1,4 @@
-//! Read-only XFS filesystem server (lane xfsrosrv, design: orch/designs/xfs.md lane 4).
+//! XFS filesystem server, read-only by default (lane xfsrosrv, design: orch/designs/xfs.md lane 4).
 //!
 //! One IPC port per mounted volume (made by the kernel's generic serve-mount, `kernel/src/fstype.rs`): the VFS sends path requests
 //! (`VFS_OPEN`, `VFS_STAT`, `VFS_READ`, ...) to the port's kernel handler. The on-disk parsing is
@@ -19,7 +19,7 @@
 //! OWNS the write fence (`fence_owned`, taken before the gate reads anything): the block layer admits writes from the log
 //! writer's token only, every other writer (a second mount, a raw `/dev/vdX` write) stays refused until umount. A refusal
 //! logs its rule and gives what the volume got before: EROFS to the caller that asked for read-write. Operations: setattr
-//! (mode, owner, times); everything else answers EROFS.
+//! (mode, owner, times); `fsync`, `syncfs` and `sync(2)` force the log; everything else answers EROFS.
 #![no_std]
 
 extern crate alloc;
