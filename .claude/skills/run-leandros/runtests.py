@@ -172,6 +172,9 @@ import tempfile
 import time
 
 os.environ.setdefault("LEANDROS_RUN_ID", "runtests")
+# The disks are copies that end with the run. A guest's fsync waited for the host's disk before: on test machines with an
+# SD card one flush took up to 60 s and more while other jobs wrote there, and logins, boots and timing checks failed.
+os.environ.setdefault("LEANDROS_DISK_CACHE", "unsafe")
 def pick_hostfwd_port(salt=""):
     """A host port for an auto-picked hostfwd rule. Below the ephemeral range
     (32768+, where outgoing connections and other QEMU forwards land), starting
