@@ -406,7 +406,7 @@ impl Registry {
     /// belongs to it elsewhere can be made in between.
     pub fn prepare(&self, prefix: &[u8], port: u32, fstype: &'static str, dev: Option<u64>, mnt_flags: u32) -> Prepared {
         let mut m = Self::blank(prefix, port, fstype, mnt_flags, None);
-        let (mut w, cur, _) = self.begin(0);
+        let (mut w, cur, _) = self.begin(1); // 1: there is a superblock id to give then
         Self::number(&mut w, &mut m, dev.filter(|&d| d != 0 && !cur.iter().any(|m| m.dev == d)));
         Prepared(m)
     }
