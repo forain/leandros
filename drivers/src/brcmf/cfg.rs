@@ -1657,6 +1657,12 @@ impl<F: Fwil> Brcmf<F> {
                 if ki & 0x0108 == 0x0008 && self.rsn.eapol_sent > 0 { self.rsn.msg1_after_msg2 += 1; }
                 self.rsn.last = line;
             }
+            if let Some(s) = h.sup.as_mut().filter(|s| s.needs_snonce()) {
+                // A new handshake on the running link has a nonce of its own.
+                let mut n = [0u8; 32];
+                (self.env.random)(&mut n);
+                s.set_snonce(n);
+            }
             let evs = h.sup.as_mut().map(|s| s.on_eapol(&f[14..])).unwrap_or_default();
             for e in evs {
                 use crate::wifi_crypto::HsEvent;
@@ -1673,11 +1679,15 @@ impl<F: Fwil> Brcmf<F> {
                         }
                     }
                     HsEvent::InstallPtk(tk) => {
-                        // Message 4 must leave unencrypted before the key is in.
+                        // Message 4 must leave (unencrypted, or under the old key) before the key
+                        // is in. The firmware keeps the packet numbers and restarts them with it.
                         let _ = self.fw.poll(&mut self.rx, 2_000);
                         (self.env.sleep_ms)(20);
                         let r = self.fw.iovar_set("wsec_key", &wsec_key(0, &tk, Some(h.ap)));
-                        let _ = self.step("iovar wsec_key (pairwise)", r);
+                        if self.step("iovar wsec_key (pairwise)", r).is_err() && self.connected && self.rx.down.is_none() {
+                            // The two sides have different keys now.
+                            self.rx.down = Some(Down::SupFailed { status: 0, reason: 0 });
+                        }
                     }
                     HsEvent::InstallGtk { key_id, key, .. } => {
                         let r = self.fw.iovar_set("wsec_key", &wsec_key(key_id as u32, &key, None));
@@ -1699,6 +1709,9 @@ impl<F: Fwil> Brcmf<F> {
                         self.rx.sup_done = true;
                     }
                     HsEvent::Error(m) | HsEvent::Downgrade(m) => {
+                        if matches!(e, HsEvent::Downgrade(_)) && self.connected && self.rx.down.is_none() {
+                            self.rx.down = Some(Down::SupFailed { status: 0, reason: 0 });
+                        }
                         self.rsn.last = alloc::format!("{} -> {}", self.rsn.last, m);
                         self.log(&alloc::format!("host supplicant: {}", m))
                     }

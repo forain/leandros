@@ -133,6 +133,9 @@ pub trait StaHw {
     fn sta_assoc(&mut self, bss: &wf::Bss, a: &AssocInfo) -> Result<(), Self::Err>;
     /// Remove the AP station (the firmware refuses it while still associated).
     fn sta_remove(&mut self);
+    /// The pairwise key. On a running link it replaces the old one: take that from the
+    /// receiver, deliver what arrived under it, restart the receive packet numbers, then let
+    /// key and transmit packet number change together.
     fn install_ptk(&mut self, tk: [u8; 16]) -> Result<(), Self::Err>;
     /// CCMP-128 (16 bytes) or TKIP (`wc::TKIP_GTK_LEN` bytes, KDE layout) group key.
     fn install_gtk(&mut self, key_id: u8, key: &[u8], rsc: [u8; 8]) -> Result<(), Self::Err>;
@@ -277,7 +280,7 @@ pub struct Session {
     pub saq: wc::SaQuery,
     /// Transition Disable bitmap of message 3.
     pub td_bits: u8,
-    /// The completed supplicant, kept for group rekeys.
+    /// The completed supplicant, kept for rekeys.
     pub sup: Option<wc::Supplicant>,
     /// Unprotected / forged deauthentications ignored so far.
     pub pmf_dropped: u32,
@@ -502,6 +505,11 @@ pub fn handshake_fail(msg2_sent: bool, deauth_reason: Option<u16>) -> StaFail {
 fn handle_eapol<H: StaHw>(hw: &mut H, sess: &mut Session, sup: &mut wc::Supplicant, eth: &[u8], sent: &mut u32) -> Result<(), StaFail> {
     if eth.len() < 14 { return Ok(()); }
     let src = &eth[0..6];
+    if sup.needs_snonce() {
+        let mut n = [0u8; 32];
+        hw.random(&mut n);
+        sup.set_snonce(n);
+    }
     for ev in sup.on_eapol(&eth[14..]) {
         use wc::HsEvent;
         match ev {
@@ -513,7 +521,7 @@ fn handle_eapol<H: StaHw>(hw: &mut H, sess: &mut Session, sup: &mut wc::Supplica
                 f.extend_from_slice(&pdu);
                 if hw.tx_eapol(&f).map_err(Into::into)? { *sent += 1; } else { hw.log("EAPOL transmit failed"); }
             }
-            HsEvent::InstallPtk(tk) => { hw.install_ptk(tk).map_err(Into::into)?; hw.log("pairwise key (CCMP) installed"); }
+            HsEvent::InstallPtk(tk) => { hw.install_ptk(tk).map_err(Into::into)?; sess.rx_mgmt_pn = 0; hw.log("pairwise key (CCMP) installed"); }
             HsEvent::InstallGtk { key_id, key, rsc } => {
                 if key.len() != 16 && key.len() != wc::TKIP_GTK_LEN { return Err(StaFail::new(FailKind::Other, "group key is neither CCMP-128 nor TKIP")); }
                 hw.install_gtk(key_id, &key, rsc).map_err(Into::into)?;
@@ -540,15 +548,19 @@ fn handle_eapol<H: StaHw>(hw: &mut H, sess: &mut Session, sup: &mut wc::Supplica
     Ok(())
 }
 
-// ── connected: group rekey, PMF receive policy, SA Query ────────────────────
+// ── connected: rekeys, PMF receive policy, SA Query ────────────────────
 
-/// An EAPOL frame after completion: group rekey (a failure is logged, the link stays).
-pub fn on_eapol<H: StaHw>(hw: &mut H, sess: &mut Session, eth: &[u8]) {
-    if let Some(mut sup) = sess.sup.take() {
-        let mut n = 0;
-        if let Err(e) = handle_eapol(hw, sess, &mut sup, eth, &mut n) { hw.log(&format!("group rekey failed: {}", e.msg)); }
-        sess.sup = Some(sup);
-    }
+/// An EAPOL frame after completion: a rekey. A failed group rekey is logged and the link
+/// stays; after a failed pairwise rekey the two sides have different keys: the link is over.
+pub fn on_eapol<H: StaHw>(hw: &mut H, sess: &mut Session, eth: &[u8]) -> Option<StaFail> {
+    let mut sup = sess.sup.take()?;
+    let mut n = 0;
+    let r = handle_eapol(hw, sess, &mut sup, eth, &mut n);
+    sess.sup = Some(sup);
+    let e = r.err()?;
+    let pairwise = eth.get(14..).and_then(wc::parse_eapol_key).is_some_and(|k| k.key_info & wc::key_info::TYPE_PAIRWISE != 0);
+    hw.log(&format!("{} rekey failed: {}", if pairwise { "pairwise" } else { "group" }, e.msg));
+    pairwise.then_some(e)
 }
 
 /// A group-addressed management frame under PMF: its BIP MMIE must verify against an IGTK.

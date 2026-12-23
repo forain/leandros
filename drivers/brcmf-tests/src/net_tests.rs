@@ -1391,3 +1391,48 @@ fn join_while_associated_disassociates_first() {
     let ji = d.fw.calls.iter().position(|c| matches!(c, Call::IovarSet(n, _) if n == "join")).unwrap();
     assert!(di < ji);
 }
+
+#[test]
+fn host_supplicant_takes_a_new_pairwise_key_on_a_running_link() {
+    use crate::wifi_crypto as wc;
+    use wc::key_info as ki;
+    let mut d = up();
+    d.fw.refuse = vec!["sup_wpa".into()];
+    let gtk = [0x33u8; 16];
+    let first = ap_handshake(&mut d, b"correct horse battery", gtk);
+    assert_eq!(d.join(psk_req(), &mut Steps::default(), 5_000), Ok(()));
+    let first = first.borrow().unwrap();
+    d.fw.calls.clear();
+    let (pmk, anonce) = (wc::wpa_psk(b"correct horse battery", SSID), [0x6cu8; 32]);
+    let tk = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let tk2 = tk.clone();
+    d.fw.on_tx = Some(Box::new(move |f: &[u8]| {
+        let k = wc::parse_eapol_key(&f[14..]).unwrap();
+        if k.nonce == [0; 32] { return vec![]; } // M4
+        assert!(k.key_info & ki::SECURE != 0, "keys are in place");
+        let ptk = wc::derive_ptk(&pmk, &AP, &STA, &anonce, &k.nonce);
+        assert!(wc::eapol_mic_ok(&ptk.kck, &f[14..]), "M2 MIC");
+        *tk2.borrow_mut() = Some(ptk.tk);
+        let mut kd = wc::rsn_ie_psk_ccmp().to_vec();
+        kd.extend_from_slice(&[0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x01, 0x00]);
+        kd.extend_from_slice(&gtk);
+        kd.push(0xdd);
+        while kd.len() % 8 != 0 { kd.push(0); }
+        let wrapped = wc::aes_key_wrap(&ptk.kek, &kd);
+        // Sent twice: message 4 got lost.
+        [4u64, 5].iter().map(|c| {
+            let mut m3 = wc::build_eapol_key(2, 2 | ki::TYPE_PAIRWISE | ki::INSTALL | ki::ACK | ki::MIC | ki::SECURE | ki::ENCRYPTED_KEY_DATA,
+                                             16, &c.to_be_bytes(), &anonce, &wrapped);
+            wc::eapol_set_mic(&ptk.kck, &mut m3);
+            Frame::Data(eth(STA, AP, &m3))
+        }).collect()
+    }));
+    let m1 = wc::build_eapol_key(2, 2 | ki::TYPE_PAIRWISE | ki::ACK, 16, &3u64.to_be_bytes(), &anonce, &[]);
+    d.fw.pending.push_back(Frame::Data(eth(STA, AP, &m1)));
+    for _ in 0..4 { assert_eq!(d.poll_link(1000).unwrap(), None); }
+    let tk = tk.borrow().expect("message 2");
+    assert_ne!(tk, first);
+    assert_eq!(wsec_keys(&d.fw), vec![wsec_key(0, &tk, Some(AP)).to_vec()], "once, and the group key stays");
+    let tx = d.fw.calls.iter().filter(|c| matches!(c, Call::Tx(_))).count();
+    assert_eq!(tx, 3, "M2 and two M4");
+}
