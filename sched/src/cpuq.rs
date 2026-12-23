@@ -114,6 +114,16 @@ pub static VT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 pub static GVT: AtomicU64 = AtomicU64::new(0);
 /// Set by each CPU's tick: its next pick runs the balance.
 pub static BALANCE_DUE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Ticks in a row that found no pick since the tick before, and the CPUs (one bit each) where that has
+/// lasted `HELD_TICKS` with tasks queued: something there runs with preemption off, for example the
+/// holder of a disk lock whose device does not answer. Only sections that still take the timer tick are
+/// seen: a CPU that keeps interrupts masked throughout counts nothing here and is not marked.
+static NO_PICK_TICKS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static HELD_CPUS: AtomicU64 = AtomicU64::new(0);
+const HELD_TICKS: u32 = 2;
+const _: () = assert!(MAX_CPUS <= 64); // HELD_CPUS has one bit per CPU
+/// Tasks taken off the queue of a held CPU.
+pub static HELD_PULLS: AtomicU64 = AtomicU64::new(0);
 /// RQ locks each CPU holds (lock-order assertions).
 /// (Lives in the per-CPU `ksync::IRQ_CPU` line next to the irq_save depth.)
 /// Mask IRQs and count one more RQ lock held on the calling CPU (returned; the
@@ -543,6 +553,41 @@ fn strand_pull(g: &mut RqGuard, me: usize) -> bool {
     moved
 }
 
+/// CPU `c` cannot switch at the moment (`HELD_CPUS`): a task queued there would wait. A hint, no lock.
+#[inline]
+pub fn is_held(c: usize) -> bool { HELD_CPUS.load(Ordering::Relaxed) & (1 << c) != 0 }
+
+/// Timer tick of CPU `me` with no pick since the tick before (atomics only: interrupt context).
+#[cold]
+pub fn tick_without_pick(me: usize) {
+    let n = NO_PICK_TICKS[me].load(Ordering::Relaxed).saturating_add(1);
+    NO_PICK_TICKS[me].store(n, Ordering::Relaxed);
+    if n >= HELD_TICKS && NR_QUEUED[me].load(Ordering::Relaxed) != 0 && HELD_CPUS.load(Ordering::Relaxed) & (1 << me) == 0 {
+        HELD_CPUS.fetch_or(1 << me, Ordering::Relaxed);
+    }
+}
+
+/// Take one task off the queue of a CPU that cannot switch (`HELD_CPUS`). Its queued tasks would wait
+/// until the section there ends, seconds with a stuck disk, and the tick balance does not see it: a
+/// queue as long as ours is no reason to pull. One task per tick, so the CPUs share them.
+#[cold]
+#[inline(never)]
+fn held_pull(g: &mut RqGuard, me: usize) {
+    let mut held = HELD_CPUS.load(Ordering::Relaxed) & !(1 << me);
+    while held != 0 {
+        let c = held.trailing_zeros() as usize;
+        held &= held - 1;
+        if NR_QUEUED[c].load(Ordering::Relaxed) == 0 { continue; }
+        let Some(mut v) = try_lock(c) else { TRY_FAIL.fetch_add(1, Ordering::Relaxed); continue; };
+        if let Some(i) = v.most_lagging(me) {
+            migrate(&mut v, g, i);
+            LAST_PULL[i].store(crate::ticks(), Ordering::Relaxed);
+            HELD_PULLS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
 /// 1 if CPU `c` is running a task that is not yield-light, else 0.
 #[inline]
 fn curr_heavy(c: usize) -> u32 {
@@ -558,11 +603,14 @@ fn curr_heavy(c: usize) -> u32 {
 ///   of equally loaded queues are per-queue references and never converge):
 ///   some queue's current minimum vruntime trails ours by
 ///   more than `VT_PULL_THRESH` → its tasks are getting less CPU than ours:
-///   take its most lagging task, which then catches up here.
+///   take its most lagging task, which then catches up here;
+/// - held: a CPU that cannot switch for two ticks and more (`HELD_CPUS`) gives
+///   its queued tasks away, whatever the queue lengths.
 fn tick_balance(g: &mut RqGuard, me: usize) {
     let n = crate::active_cpus();
     if n <= 1 { return; }
     if ANY_MISPLACED.load(Ordering::Relaxed) { strand_pull(g, me); }
+    if HELD_CPUS.load(Ordering::Relaxed) & !(1 << me) != 0 { held_pull(g, me); }
     // Load counts tasks that use CPU: yield-light ones (a `sched_yield` spinner
     // runs for microseconds) are left out, else a queue of one compute task plus
     // a few yielders looks as loaded as one of three compute tasks and the
@@ -657,6 +705,11 @@ pub fn pick_next(g: &mut RqGuard, me: usize) -> Option<usize> {
     let t0 = crate::lockwatch::pick_clock();
     if BALANCE_DUE[me].load(Ordering::Relaxed) {
         BALANCE_DUE[me].store(false, Ordering::Relaxed);
+        // Written by this CPU only; the shared mask is touched just when our bit is set.
+        if NO_PICK_TICKS[me].load(Ordering::Relaxed) != 0 {
+            NO_PICK_TICKS[me].store(0, Ordering::Relaxed);
+            if HELD_CPUS.load(Ordering::Relaxed) & (1 << me) != 0 { HELD_CPUS.fetch_and(!(1 << me), Ordering::Relaxed); }
+        }
         tick_balance(g, me);
     }
     let (mut pick, n) = g.eevdf();
@@ -742,8 +795,8 @@ pub fn stealable_work(me: usize) -> bool {
 
 pub fn fmt_stats(f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
     let l = |c: &AtomicU64| c.load(Ordering::Relaxed);
-    write!(f, " steals {} cnt_pulls {} vt_pulls {} try_fail {} strand_pulls {} strand_sets {} any_misplaced {}",
-        l(&STEALS), l(&CNT_PULLS), l(&VT_PULLS), l(&TRY_FAIL), l(&STRAND_PULLS), l(&STRAND_SETS), ANY_MISPLACED.load(Ordering::Relaxed) as u8)?;
+    write!(f, " steals {} cnt_pulls {} vt_pulls {} try_fail {} strand_pulls {} strand_sets {} any_misplaced {} held_pulls {}",
+        l(&STEALS), l(&CNT_PULLS), l(&VT_PULLS), l(&TRY_FAIL), l(&STRAND_PULLS), l(&STRAND_SETS), ANY_MISPLACED.load(Ordering::Relaxed) as u8, l(&HELD_PULLS))?;
     write!(f, "\n# cq gvt {} credit_max {} credit_big {} ready_wait_max_ms {}", GVT.load(Ordering::Relaxed),
         MIG_CREDIT_MAX.swap(0, Ordering::Relaxed), MIG_CREDIT_BIG.swap(0, Ordering::Relaxed),
         READY_WAIT_MAX_NS.swap(0, Ordering::Relaxed) / 1_000_000)?;
