@@ -47,7 +47,8 @@ def main():
     dm = wait_for("cat /run/greetd-init.pid 2>/dev/null", r"^\d+$", 120)
     if not step("greetd_running", dm.isdigit(), f"pid={dm!r}"):
         return 1
-    kills = "grep -a 'MEMORY PRESSURE' /var/log/greetd.log"
+    # -o: serial() leaves out lines that begin with "[", and these begin with "[init]".
+    kills = "grep -ao 'MEMORY PRESSURE.*' /var/log/greetd.log"
     before = len(serial(kills)[1].splitlines())
     held = {}
     other = threading.Thread(target=lambda: held.update(r=ssh.run(user, "sleep 45; echo still-here", password=pw, timeout=300)))

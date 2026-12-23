@@ -23,6 +23,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # QEMU-only test: the stick needs no Intel iris/ANV ship-set (write-usb.sh refuses otherwise)
 export LEANDROS_USB_ALLOW_GENERIC_GPU="${LEANDROS_USB_ALLOW_GENERIC_GPU:-1}"
+# the images may come from the farm's store, with new file times
+export LEANDROS_USB_ALLOW_OLD_IMAGE="${LEANDROS_USB_ALLOW_OLD_IMAGE:-1}"
 cd "$ROOT"
 ARCH="${1:-aarch64}"
 BUS="${2:-virtio}"

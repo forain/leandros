@@ -229,8 +229,11 @@ for f in "$KERNEL" "$INITRD" "$F2FS_IMG" "$LIMINE_CONF" \
 done
 
 # Refuse stale pieces: the root image must not predate the kernel it boots
-# with, or the stick ships a userland built against an older ABI.
-if [[ "$F2FS_IMG" -ot "$KERNEL" ]]; then
+# with, or the stick ships a userland built against an older ABI. File times
+# mean nothing for images that were unpacked from the farm's store, so the QEMU
+# tests set LEANDROS_USB_ALLOW_OLD_IMAGE=1 (the farm has checked that the files
+# belong to one build).
+if [[ "$F2FS_IMG" -ot "$KERNEL" && "${LEANDROS_USB_ALLOW_OLD_IMAGE:-0}" != 1 ]]; then
     die "$F2FS_IMG is older than $KERNEL — rerun ./scripts/build-all.sh"
 fi
 

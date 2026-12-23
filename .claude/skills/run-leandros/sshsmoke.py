@@ -656,7 +656,7 @@ def forwarding(ssh, user, pw, tmp):
     stop(p2)
     if b"ping-P" not in got:
         _, sl, _ = sudo_sh(ssh, user, pw, "tail -40 /var/log/sshd.log")
-        print(f"DIAG permitlisten -R_rc={p.returncode} -L_rc={p2.returncode} sshd.log: {sl[-3000:]!r}", flush=True)
+        print(f"DIAG permitlisten -R_rc={p.returncode} -L_rc={p2.returncode} -R_err={errtxt(p)[-600:]!r} sshd.log: {sl[-3000:]!r}", flush=True)
     step("fwd_permitlisten_allowed", b"ping-P" in got, f"got={got[:20]!r}")
     srv.close()
     set_keys(ssh, user, pw, pub)

@@ -57,6 +57,7 @@ class Install(unittest.TestCase):
         self.put("chroot", CHROOT)
         self.put("alpine-sysroot", '#!/bin/sh\nmkdir -p "$1/tmp" "$1/var/lib" "$1/usr/local"\nchmod 1777 "$1/tmp"\n')
         self.put("chown", "#!/bin/sh\nexit 0\n")
+        self.put("uname", "#!/bin/sh\necho aarch64\n")  # the host may be a Mac ("arm64")
         self.script = t + "/install.sh"
         text = SRC.replace("/usr/sbin/alpine-sysroot", self.bin + "/alpine-sysroot")
         # the last lines remove a launcher of old versions from the running system
