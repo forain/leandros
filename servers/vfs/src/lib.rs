@@ -6712,9 +6712,8 @@ pub fn init(owner_pid: u32) -> Option<u32> {
         let first = tmp_free_named(&mut *tmp);
         debug_assert_eq!(first, Some(0));
         tmp.claim(0, b"/run/user/0");
-        let e = &mut tmp[0];
-        e.is_dir = true;
-        e.mode   = 0o700;
+        tmp.set_dir(0);
+        tmp[0].mode = 0o700;
         // The hidden superblock space for namespace tmpfs instances: created
         // here, at boot, root-owned and 0711, before any user can run.
         let _ = tmpfs_inst_parents(&mut tmp);
@@ -8778,7 +8777,7 @@ fn should_lookup_ramfs<'a>(path: &'a [u8]) -> Option<&'a [u8]> {
 // own root nested inside it -- it must precede `/run` here, because
 // `tmpfs_root_of` takes the first match and the per-root index is the
 // anonymous st_dev (appending keeps the older roots' device numbers).
-static TMPFS_ROOTS: &[&[u8]] = &[b"/tmp", b"/dev/shm", b"/run/user", b"/run"];
+const TMPFS_ROOTS: &[&[u8]] = &[b"/tmp", b"/dev/shm", b"/run/user", b"/run"];
 
 /// Owner, group and permission bits of each `/dev/pts/N`, as devpts keeps
 /// them: a new pair's slave belongs to whoever opened `/dev/ptmx`, group tty,
@@ -9265,9 +9264,16 @@ fn tmp_alias_count(tmp: &TmpPool, owner: usize) -> usize {
 /// contributes nothing — which is how `ln a b; rm a; stat b` correctly reports
 /// 1 rather than 2.
 fn tmp_nlink(tmp: &TmpPool, idx: usize) -> u64 {
+    if tmp[idx].is_dir { return tmp.dir_nlink(idx); } // directories have no hard links
     let owner = tmp_owner(tmp, idx);
     let named = if tmp[owner].ephemeral() { 0 } else { 1 };
     named + tmp_alias_count(tmp, owner) as u64
+}
+
+/// `st_nlink` of a RAMFS_DIRS pseudo-directory: counted for the tmpfs roots, 1 ("not counted") for the others, whose entries come
+/// from several places.
+fn ramfs_dir_nlink(dir: &[u8]) -> u64 {
+    match TMPFS_ROOTS.iter().position(|&r| r == dir) { Some(r) => TMP_FILES.lock().root_nlink(r), None => 1 }
 }
 
 /// Drop one *name*. The inode (the data-owning slot) survives while any other
@@ -10625,7 +10631,7 @@ fn tmpfs_inst_mkdir(tmp: &mut TmpPool, path: &[u8], uid: u32, gid: u32, mode: u1
     if tmp_find(tmp, path).is_some() { return Err(-17); }
     let idx = tmp_free_named(tmp).ok_or(-28)?;
     tmp.claim(idx, path);
-    tmp[idx].is_dir = true;
+    tmp.set_dir(idx);
     tmp[idx].uid = uid;
     tmp[idx].gid = gid;
     tmp_init_created(tmp, idx, path, mode, 0, true, &xattr::Cred::ROOT);
@@ -11890,8 +11896,7 @@ fn proc_snapshot(fake: &[u8], data: &[u8], is_dir: bool) -> Option<VnodeKind> {
     let mut tmp = TMP_FILES.lock();
     let idx = tmp_free_slot(&mut *tmp)?;
     tmp.claim_snap(idx, fake, Snap::Proc);
-    tmp[idx].is_dir    = is_dir;
-    if is_dir { tmp[idx].mode = 0o555; }
+    if is_dir { tmp.set_dir(idx); tmp[idx].mode = 0o555; }
     if !tmp_fill_kernel(&mut tmp, idx, data) { tmp.release(idx); return None; }
     Some(VnodeKind::TmpFile { idx, pos: 0, writable: false, ofd: 0 })
 }
@@ -19181,7 +19186,7 @@ fn handle_mkdir(pid: u32, path_ptr: usize, mode: u32) -> Message {
             None    => return err_reply(-28), // ENOSPC
         };
         tmp.claim(idx, path);
-        tmp[idx].is_dir = true;
+        tmp.set_dir(idx);
         tmp[idx].uid  = cred.euid;
         tmp[idx].gid  = cred.egid;
         let (m, um) = xattr::unpack_create_mode(mode as u64);
@@ -22309,6 +22314,7 @@ fn handle_fstat_inner(pid: u32, kind: VnodeKind, ofd_id: u32, stat_ptr: usize, d
     // or `ln f g && stat f` and `ln f g && stat <fd>` disagree.
     let nlink = match kind {
         VnodeKind::TmpFile { idx, .. } => { let t = TMP_FILES.lock(); tmp_nlink(&t, idx) }
+        VnodeKind::RamFile { data, is_dir: true, .. } => ramfs_dir_nlink(data),
         _ => 1,
     };
     write_stat_full_rdev(stat_ptr, mode, nlink, size, ino, pipe_owner.0, pipe_owner.1, char_dev_rdev(&kind));
@@ -22567,14 +22573,15 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         // Known static directories.
         for &dir in RAMFS_DIRS {
             if lookup_path == dir && !proc_dir_on_synth(dir) {
-                write_stat(stat_ptr, ramfs_dir_mode(dir), 0, path_ino(dir, 3));
+                write_stat_full(stat_ptr, ramfs_dir_mode(dir), ramfs_dir_nlink(dir), 0, path_ino(dir, 3), 0, 0);
                 return ok_reply();
             }
         }
         // tmpfs directories.
         if let Some(tpath) = tmpfs_path(path) {
             let tmp = TMP_FILES.lock();
-            if let Some(e) = tmp_find(&tmp, tpath).map(|i| &tmp[i]).filter(|e| e.is_dir) {
+            if let Some((i, e)) = tmp_find(&tmp, tpath).map(|i| (i, &tmp[i])).filter(|(_, e)| e.is_dir) {
+                let nlink = tmp.dir_nlink(i);
                 // The slot's inode, the number fstat on an open directory
                 // reports. It used to be a hash of the path, so stat and
                 // fstat of one directory disagreed, and a program checking
@@ -22586,7 +22593,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
                 let (uid, gid) = (e.uid, e.gid);
                 let (at, mt, ct) = (e.atime, e.mtime, e.ctime);
                 drop(tmp);
-                write_stat_owned(stat_ptr, mode, 0, ino, uid, gid);
+                write_stat_full(stat_ptr, mode, nlink, 0, ino, uid, gid);
                 write_stat_times(stat_ptr, at, mt, ct);
                 return ok_reply();
             }
