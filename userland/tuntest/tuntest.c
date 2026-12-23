@@ -221,6 +221,17 @@ static int ns_cases(void)
         ud[0] = 9999 >> 8; ud[1] = 9999 & 0xff; ud[2] = 4242 >> 8; ud[3] = 4242 & 0xff;
         ud[5] = 8 + 4;
         memcpy(ud + 8, "pong", 4);   /* UDP checksum 0 = none (IPv4) */
+        /* Sources the wire cannot have (this end's own address, loopback): "self" never arrives,
+         * the reads below find only "pong". */
+        for (int i = 0; i < 2; i++) {
+            unsigned char g[sizeof f];
+            memcpy(g, f, sizeof f);
+            memcpy(g + 26, i ? "\x7f\x00\x00\x01" : "\x0a\x09\x00\x01", 4);
+            memcpy(g + 42, "self", 4);
+            g[24] = g[25] = 0;
+            c = csum16(g + 14, 20); g[24] = c >> 8; g[25] = c & 0xff;
+            CHECK("tap_write_self", write(fd, g, sizeof g) == (ssize_t)sizeof g);
+        }
         CHECK("tap_write_udp", write(fd, f, sizeof f) == (ssize_t)sizeof f);
     }
     {
@@ -230,6 +241,7 @@ static int ns_cases(void)
         int pr = poll(&p, 1, 3000);
         n = pr > 0 ? recvfrom(u, rb, sizeof rb, 0, (struct sockaddr *)&from, &fl) : -1;
         CHECK("udp_recv_reply", n == 4 && memcmp(rb, "pong", 4) == 0 && ntohs(from.sin_port) == 9999);
+        CHECK("udp_own_source_refused", n == 4 && poll(&p, 1, 300) == 0);
     }
     /* poll: nothing pending -> no POLLIN; a send -> POLLIN */
     {

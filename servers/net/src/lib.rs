@@ -3389,10 +3389,22 @@ pub struct NicDevice {
     pub batch: u32,
     /// Frames taken from the NIC during this daemon pass.
     pub pass_rx: u64,
+    /// This host's addresses, refused as the source of a received frame (`set_own`).
+    own4: alloc::vec::Vec<[u8; 4]>,
+    own6: alloc::vec::Vec<[u8; 16]>,
 }
 
 impl NicDevice {
-    pub fn new(netif: drivers::netdev::Netif) -> Self { Self { netif, batch: 0, pass_rx: 0 } }
+    pub fn new(netif: drivers::netdev::Netif) -> Self {
+        Self { netif, batch: 0, pass_rx: 0, own4: alloc::vec::Vec::new(), own6: alloc::vec::Vec::new() }
+    }
+    /// Note the addresses for this pass: every IPv4 one of the host, the IPv6 ones of this NIC's
+    /// stack `i`. `vifs`: those of the virtual interfaces.
+    fn set_own(&mut self, i: &Interface, vifs: &[[u8; 4]]) {
+        self.own4.extend_from_slice(vifs);
+        iface::nic_addrs(&mut self.own4);
+        self.own6.extend(i.ip_addrs().iter().filter_map(|c| match c.address() { IpAddress::Ipv6(a) => Some(a.0), _ => None }));
+    }
 }
 
 /// smoltcp's ingress loop takes frames until the device says `None`, and only
@@ -3418,22 +3430,28 @@ impl<'a> smoltcp::phy::Device for NicDevice {
     type TxToken<'b> = TxToken where Self: 'b;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if self.batch >= RX_BATCH {
-            self.batch = 0;
-            return None;
-        }
-        // This host's own multicast and broadcast first (see "Local copies").
-        if let Some(f) = take_injected(self.netif.id) {
-            self.batch += 1;
-            if f.len() >= 78 && f[12] == 0x86 && f[13] == 0xdd { ip6::dad_snoop(self.netif.id, &f[14..]); }
-            return Some((RxToken { buf: f }, TxToken { netif: self.netif }));
-        }
         let mut buf = [0u8; 2048];
-        if let Some(len) = self.netif.recv(&mut buf) {
+        loop {
+            if self.batch >= RX_BATCH {
+                self.batch = 0;
+                return None;
+            }
+            // This host's own multicast and broadcast first (see "Local copies").
+            if let Some(f) = take_injected(self.netif.id) {
+                self.batch += 1;
+                if f.len() >= 78 && f[12] == 0x86 && f[13] == 0xdd { ip6::dad_snoop(self.netif.id, &f[14..]); }
+                return Some((RxToken { buf: f }, TxToken { netif: self.netif }));
+            }
+            let len = self.netif.recv(&mut buf)?;
             self.batch += 1;
             self.pass_rx += 1;
             let stats = &iface::STATS[self.netif.id as usize];
             stats.rx(len);
+            // A source address of this host, or a loopback one, is not from the wire.
+            if rxcheck::from_itself(&buf[..len], &self.own4, &self.own6) {
+                stats.rx_drop.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             if len >= 14 {
                 let eth_proto = u16::from_be_bytes([buf[12], buf[13]]);
                 // A tentative address is not in the stack yet, so smoltcp drops the DAD probe another
@@ -3459,13 +3477,13 @@ impl<'a> smoltcp::phy::Device for NicDevice {
 
                         if verdict == nftables::Verdict::Drop {
                             stats.rx_drop.fetch_add(1, Ordering::Relaxed);
-                            return None;
+                            continue;
                         }
                     }
                 }
             }
 
-            if fwd::nic_rx(self.netif.id, &buf[..len]) { return self.receive(_timestamp); }
+            if fwd::nic_rx(self.netif.id, &buf[..len]) { continue; }
             let mut data = alloc::vec![0u8; len];
             data.copy_from_slice(&buf[..len]);
             // Weak host: a unicast packet for another interface's address
@@ -3477,13 +3495,11 @@ impl<'a> smoltcp::phy::Device for NicDevice {
                         data[..6].copy_from_slice(&mac);
                         stats.rx_weak_host.fetch_add(1, Ordering::Relaxed);
                         inject_frame(sid, data);
-                        return self.receive(_timestamp);
+                        continue;
                     }
                 }
             }
-            Some((RxToken { buf: data }, TxToken { netif: self.netif }))
-        } else {
-            None
+            return Some((RxToken { buf: data }, TxToken { netif: self.netif }));
         }
     }
 
@@ -3739,6 +3755,14 @@ fn loop_frame(s: &NetStack, src: IpAddress, sport: u16, dst: IpEndpoint, ttl: u8
 /// advertisement, a DHCPv6 server, a duplicate address). False for a NIC that does not exist.
 pub fn inject_test_frame(nic: u8, frame: alloc::vec::Vec<u8>) -> bool {
     if frame.len() < 14 || drivers::netdev::get(nic as usize).is_none() { return false; }
+    let (mut own4, mut own6) = (alloc::vec::Vec::new(), alloc::vec::Vec::new());
+    iface::nic_addrs(&mut own4);
+    tunbe::host_vif_addrs(&mut own4);
+    own6.extend(ip6::addrs6().iter().map(|a| a.addr));
+    if rxcheck::from_itself(&frame, &own4, &own6) {
+        iface::STATS[nic as usize].rx_drop.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
     inject_frame(nic as Sid + 1, frame);
     true
 }
@@ -4282,6 +4306,8 @@ pub fn net_daemon() -> ! {
         let mut wake_keys = sched::WakeKeys::spilling();
         let mut next_poll: Option<smoltcp::time::Duration> = None;
         let mut pass_rx = 0u64;
+        let mut vif_addrs = alloc::vec::Vec::new();
+        tunbe::host_vif_addrs(&mut vif_addrs);
         for nif in drivers::netdev::iter() {
             let sid = iface::sid_of(nif.id);
             let tr = &mut track[nif.id as usize];
@@ -4314,6 +4340,7 @@ pub fn net_daemon() -> ! {
             let ev = {
                 let mut stack = stack_for(sid);
                 let Some(ref mut s) = *stack else { continue };
+                device.set_own(&s.interface, &vif_addrs);
                 let (changed, mask) = poll_stack(s, &mut device, timestamp, sid, &mut wake_keys);
                 readiness_changed |= changed;
                 wake_mask |= mask;
