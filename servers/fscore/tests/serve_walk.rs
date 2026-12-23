@@ -412,3 +412,40 @@ fn device_at_tells_where_the_node_is() {
         for (n, fl) in [("file", 0), ("none", 0), ("abs", 0), ("up", 0o400000), ("in", 0o10000000)] { assert_eq!(at(n, fl), None, "{n}"); }
     }
 }
+
+/// A link over a mount point of the VFS ends the walk with a redirect to the path the host names; any other link is followed.
+#[test]
+fn link_over_a_mount_point_redirects() {
+    struct H { base: FakeHost, asked: Mutex<Vec<(String, String)>> }
+    impl Host for H {
+        fn cred(&self, p: u32) -> xattr::Cred { self.base.cred(p) }
+        fn cstr<'a>(&self, p: u64) -> &'a [u8] { self.base.cstr(p) }
+        fn put(&self, d: u64, s: &[u8]) -> bool { self.base.put(d, s) }
+        fn write_stat(&self, p: u64, i: u64, a: &Attr) { self.base.write_stat(p, i, a) }
+        fn write_statfs(&self, p: u64, s: &StatFs) { self.base.write_statfs(p, s) }
+        fn now_ns(&self) -> u64 { 0 }
+        fn strict_links(&self) -> bool { false }
+        fn redirect(&self, w: &[u8], to: &[u8]) { self.base.redirect(w, to) }
+        fn links_may_cross(&self) -> bool { true }
+        fn link_leads(&self, _: &[u8], dir: &[u8], rest: &[u8]) -> Option<Vec<u8>> {
+            let s = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+            self.asked.lock().unwrap().push((s(dir), s(rest)));
+            if rest.starts_with(b"m") { Some([dir, b"/", rest].concat()) } else { None }
+        }
+    }
+    let fs = RamFs::new();
+    let cx = Cx::root();
+    let root = fs.root();
+    let mk = |d: Ino, n: &[u8], k: NewNode| fs.create(d, n, k, 0o755, &cx).unwrap().ino;
+    let d = mk(root, b"d", NewNode::Dir);
+    for n in [&b"m"[..], b"plain"] { let x = mk(d, n, NewNode::Dir); mk(x, b"f", NewNode::Reg); }
+    mk(d, b"over", NewNode::Symlink(b"m"));
+    mk(d, b"beside", NewNode::Symlink(b"plain"));
+    let sv = Serve::new(fs, "/mnt");
+    let h = H { base: FakeHost::new(""), asked: Mutex::new(vec![]) };
+    let go = |r: &str| sv.walk(&h, r.as_bytes(), format!("/mnt{r}").as_bytes(), true, &xattr::Cred::ROOT, &Cx::root()).map(|n| n.ino);
+    assert!(go("/d/beside/f").is_ok());
+    assert!(matches!(go("/d/over/f"), Err(Wr::Redirect)));
+    assert_eq!(h.base.redirects.lock().unwrap()[..], [(b"/mnt/d/over/f".to_vec(), b"/mnt/d/m/f".to_vec())]);
+    assert_eq!(h.asked.lock().unwrap()[..], [("/mnt/d".into(), "plain/f".into()), ("/mnt/d".into(), "m/f".into())]);
+}

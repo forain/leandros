@@ -69,6 +69,11 @@ pub trait Host: Sync {
     fn strict_links(&self) -> bool;
     /// Park (walked path, continuation) for the VFS to re-dispatch on.
     fn redirect(&self, walked: &[u8], to: &[u8]);
+    /// A symbolic link in directory `dir` of the path `full` (host paths) has the target `rest`, with the rest of the path
+    /// after it. Does it lead over a mount point of the VFS? Then the path where the walk has to go on, by a redirect.
+    fn link_leads(&self, _full: &[u8], _dir: &[u8], _rest: &[u8]) -> Option<Vec<u8>> { None }
+    /// Can `link_leads` have an answer for the calling task at all?
+    fn links_may_cross(&self) -> bool { false }
     /// The caller's chroot root as a host path (empty or "/" = not chrooted).
     fn jail_root(&self) -> Vec<u8> { Vec::new() }
     /// The caller is chrooted (`jail_root` longer than "/"), without building the path.
@@ -999,7 +1004,10 @@ impl Serve {
             };
             // A symlink whose target is one plain name of the same directory (`/proc/self` -> `<tgid>`) is followed here;
             // anything else (a path, `..`, a gated link, strict links) takes the general walk.
-            if node.v.attr.kind() == S_IFLNK { clean = false; }
+            if node.v.attr.kind() == S_IFLNK {
+                clean = false;
+                if (next.is_some() || follow) && !self.canon.load(Relaxed) && host.links_may_cross() { return None; }
+            }
             let mut hops = 0;
             let mut resolved: Option<Vec<u8>> = None;
             while node.v.attr.kind() == S_IFLNK {
@@ -1123,6 +1131,16 @@ impl Serve {
                 let mut t = Vec::new();
                 self.fs.readlink(Ino(node.ino), &mut t)?;
                 if t.is_empty() { return Err(Wr::E(ENOENT)); }
+                if !self.canon.load(Relaxed) && host.links_may_cross() {
+                    let mut dir = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() };
+                    for n in &names { dir.push(b'/'); dir.extend_from_slice(n); }
+                    let mut rest = t.clone();
+                    rest.extend_from_slice(&tail(&comps));
+                    if let Some(to) = host.link_leads(full, &dir, &rest) {
+                        host.redirect(&normalize(full), &to);
+                        return Err(Wr::Redirect);
+                    }
+                }
                 if t[0] == b'/' {
                     if let Some(j) = &jrel {
                         // Re-anchor at the jail root, inside this volume: no redirect.

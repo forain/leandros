@@ -6239,13 +6239,20 @@ fn backing_readlink(backing: &[u8]) -> Option<Vec<u8>> {
 /// anchored at the namespace root). Returns the resolved namespace path, its
 /// backing path and the final mount id; `None` when the namespace has no
 /// tree. Namespace-0 tasks never come here.
-pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, floor: &[u8])
-    -> Result<Option<(Vec<u8>, Vec<u8>, u32)>, i32>
+///
+/// `ns` may be another namespace than the caller's (a path below one of its directories). As on Linux an absolute link
+/// leads to the caller's own root from there, so the namespace the path ends in is returned too, first; `None` also when
+/// that is namespace 0.
+pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
+    -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
 {
-    // `floor` is the caller's chroot prefix in namespace space ("/" or "" when
-    // not chrooted): an absolute link body re-anchors there and `..` never
+    let own = sched::current_mntns();
+    let jail = sched::current_root_arc();
+    // `floor` is the caller's chroot prefix in namespace space (empty when
+    // not chrooted, and in a foreign tree): an absolute link body re-anchors there and `..` never
     // climbs above it (Linux path_walk root semantics).
-    let floor: &[u8] = if floor.len() <= 1 { &[] } else { floor.strip_suffix(b"/").unwrap_or(floor) };
+    let root: &[u8] = match jail.as_deref() { Some(r) if r.len() > 1 => r.strip_suffix(b"/").unwrap_or(r), _ => &[] };
+    let mut floor: &[u8] = if ns == own { root } else { &[] };
     let mut todo: Vec<Vec<u8>> = ns_path.split(|&c| c == b'/').filter(|c| !c.is_empty())
         .map(|c| c.to_vec()).collect();
     todo.reverse();
@@ -6271,14 +6278,21 @@ pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, floor
             hops += 1;
             if hops > SYMLINK_MAX_HOPS { return Err(-40); }
             cur.truncate(save);
-            if t.first() == Some(&b'/') { cur.clear(); cur.extend_from_slice(floor); }
+            if t.first() == Some(&b'/') {
+                if ns != own {
+                    if own == 0 { return Ok(None); }
+                    (ns, floor) = (own, root);
+                }
+                cur.clear();
+                cur.extend_from_slice(floor);
+            }
             for comp in t.split(|&b| b == b'/').filter(|c| !c.is_empty()).rev() { todo.push(comp.to_vec()); }
         }
     }
     if cur.is_empty() { cur.push(b'/'); }
     let x = match mnt::translate(ns, &cur) { Some(x) => x, None => return Ok(None) };
     bindpin_verify(ns, x.mnt_id)?;
-    Ok(Some((cur, x.backing, x.mnt_id)))
+    Ok(Some((ns, cur, x.backing, x.mnt_id)))
 }
 
 /// `(st_dev, st_ino)` of backing path `root`, `None` when it cannot be stat'ed.
@@ -6387,25 +6401,28 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             // Unflagged ns-0 mount (carried only for identity): resolve as usual.
             if hf != 0 { return Ok(()); }
         } else {
-        let ns = sched::current_mntns();
-        if ns != 0 { sched::set_strict_links(true); }
-        let jail = sched::current_root_arc();
-        let floor: &[u8] = jail.as_deref().unwrap_or(b"/");
-        let rr = ns_resolve_links(ns, &cx.ns_path, follow, floor);
-        if let Some((nsp, backing, mid)) = rr? {
+        // The tree the path is in: that of another namespace below one of its directories.
+        let foreign = cx.ns.filter(|&n| n != sched::current_mntns());
+        let ns = foreign.unwrap_or_else(sched::current_mntns);
+        if sched::current_mntns() != 0 { sched::set_strict_links(true); }
+        let rr = ns_resolve_links(ns, &cx.ns_path, follow)?;
+        // That namespace is gone, and with it the flags of the mount.
+        if rr.is_none() && foreign.is_some() && mnt::translate(ns, &cx.ns_path).is_none() { return Err(-2); }
+        if let Some((end, nsp, backing, mid)) = rr {
+            sched::set_strict_links(true);
             *mid_out = Some(mid);
             // A mount root is busy for unlink/rmdir/rename (Linux: EBUSY); the
             // backing source must never be modified through the mount point.
-            if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && mnt::is_mount_root(ns, &nsp) {
+            if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && mnt::is_mount_root(end, &nsp) {
                 return Err(-16);
             }
-            let fl = mnt::flags_of(ns, mid);
+            let fl = mnt::flags_of(end, mid);
             if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, &backing, fl)?; }
-            if nsp != cx.ns_path {
+            if nsp != cx.ns_path || end != ns {
                 *buf = backing;
                 buf.push(0);
                 let nptr = buf.as_ptr() as usize;
-                mnt::callctx_set(pid, mnt::CallCtx { ptr: nptr, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: None });
+                mnt::callctx_set(pid, mnt::CallCtx { ptr: nptr, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: foreign.filter(|_| end == ns) });
                 msg.data[idx * 8..idx * 8 + 8].copy_from_slice(&(nptr as u64).to_le_bytes());
                 return Ok(());
             }
@@ -6515,7 +6532,14 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                     if reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, true)) != sched::LINK_REDIRECT_ERR as i64 { continue; }
                     if let Some(t) = sched::link_redirect_take() {
                         sched::link_redirect_set(&t.0, &t.1);
-                        if let Some(mut n) = link_redirect_next(&cur) { n.push(0); redir[k] = Some(n); moved = true; }
+                        if let Some((mut n, on)) = link_redirect_next(&cur).and_then(|n| redirect_mount(n).ok()) {
+                            n.push(0);
+                            if let Some((id, fl)) = on {
+                                mnt::callctx_set(me, mnt::CallCtx { ptr: n.as_ptr() as usize, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None });
+                            }
+                            redir[k] = Some(n);
+                            moved = true;
+                        }
                     }
                 }
                 if moved { redirects += 1; continue; }
@@ -6547,8 +6571,13 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
                             sched::link_redirect_set(&t.0, &t.1);
                             if let Some(n) = link_redirect_next(c) { found = Some(n); break; }
                         }
-                        if let Some(mut n) = found {
+                        if let Some(n) = found {
+                            let (mut n, on) = match redirect_mount(n) { Ok(r) => r, Err(e) => { sched::set_strict_links(was_strict); clear_redir(&redir); return err_reply(e); } };
                             n.push(0);
+                            if let Some(old) = &redir[k] { mnt::callctx_clear(me, old.as_ptr() as usize); }
+                            if let Some((id, fl)) = on {
+                                mnt::callctx_set(me, mnt::CallCtx { ptr: n.as_ptr() as usize, ns_path: Vec::new(), mnt_id: id, hidden_flags: Some(fl), ns: None });
+                            }
                             redir[k] = Some(n);
                             moved = true;
                             break;
@@ -6565,11 +6594,41 @@ pub(crate) fn handle_as(msg: &Message, caller_pid: u32) -> Message {
             break r;
         };
         sched::set_strict_links(was_strict);
+        clear_redir(&redir);
         return out;
     }
     let r = dispatch(msg, caller_pid);
     if reply_val(&r) == sched::LINK_REDIRECT_ERR as i64 { let _ = sched::link_redirect_take(); return err_reply(-2); }
     r
+}
+
+/// The contexts of redirected paths go with the paths.
+fn clear_redir(redir: &[Option<Vec<u8>>; 2]) {
+    for p in redir.iter().flatten() { mnt::callctx_clear(sched::current_pid(), p.as_ptr() as usize); }
+}
+
+/// Where a symbolic link led, `n`, as the path of the file system that is mounted there, and the alias or bind mount of
+/// namespace 0 it lies in, `(id, flags)`: what `KPath::from_ns` finds out for a path the caller names.
+fn redirect_mount(mut n: Vec<u8>) -> Result<(Vec<u8>, Option<(u32, u8)>), i32> {
+    if sched::current_mntns() != 0 || !mnt::ns0::any() { return Ok((n, None)); }
+    let mut p = normalize_abs_floor(&n, 1);
+    // As `handle_open` does.
+    for _ in 0..40 {
+        let Some(rest) = proc_pid_root_rest(&p).map(|r| if r.is_empty() { b"/".to_vec() } else { r.to_vec() }) else { break };
+        p = rest;
+    }
+    if proc_pid_root_rest(&p).is_some() { return Err(-40); }
+    for _ in 0..9 {
+        let at = mnt::ns0::mount_at(&p);
+        let to = mnt::ns0::translate(&p);
+        if at.is_none() && to.is_none() { return Ok((n, None)); }
+        // A mount that comes or goes in between: again.
+        if mnt::ns0::mount_at(&p).map(|m| m.0) != at.map(|m| m.0) { continue; }
+        n = to.unwrap_or_else(|| p.clone());
+        let at = at.filter(|m| !mnt::proc_link(&n) && mnt::ns0::holds(m.0, &n));
+        return Ok((n, at));
+    }
+    Err(-116) // ESTALE
 }
 
 /// (parent, name) of a normalised path.
@@ -11285,9 +11344,13 @@ fn mount_open_dev(first: Option<i64>, path_ptr: usize, port: u32, raw: &[u8], ra
 /// Does the open of `path` with `flags` end on a device node outside the alias or bind mount `id`, by a link?
 fn dev_left_mount(id: u32, path: &[u8], flags: u32) -> bool {
     if !mnt::ns0::is_gen(id) || tmpfs_path(path).is_some() { return false; }
-    find_mount_port(path).and_then(fscore::serve::get)
-        .and_then(|sv| sv.device_at(&FSCORE_HOST, path, flags as u64, sched::current_pid()))
-        .map_or(false, |(_, landed)| !mnt::ns0::holds_landed(id, path, &landed))
+    let Some(sv) = find_mount_port(path).and_then(fscore::serve::get) else { return false };
+    let _ = sched::link_redirect_take();
+    match sv.device_at(&FSCORE_HOST, path, flags as u64, sched::current_pid()) {
+        Some((_, landed)) => !mnt::ns0::holds_landed(id, path, &landed),
+        // Or the link leads over a mount point: the open is redirected there.
+        None => sched::link_redirect_take().is_some(),
+    }
 }
 
 fn handle_open(pid: u32, path_ptr: usize, flags: u32, mode: u32) -> Message {
@@ -21111,6 +21174,27 @@ impl fscore::serve::Host for FscoreHost {
     }
     fn now_ns(&self) -> u64 { sched::monotonic_ns() }
     fn strict_links(&self) -> bool { sched::strict_links() }
+    // (Another namespace resolves the links before the file system sees the path.)
+    fn links_may_cross(&self) -> bool { mnt::ns0::any() && sched::current_mntns() == 0 }
+    fn link_leads(&self, full: &[u8], dir: &[u8], rest: &[u8]) -> Option<Vec<u8>> {
+        let me = sched::current_pid();
+        // The name of `dir` that the caller used, when it lies in an alias mount.
+        let dir = match mnt::callctx_get(me, full.as_ptr() as usize) {
+            Some(c) if c.hidden_flags.is_some() && mnt::ns0::is_alias(c.mnt_id) => mnt::ns0::name_in(c.mnt_id, dir, None)?,
+            _ if mnt::callctx_in_alias(me) => return None,
+            _ => dir.to_vec(),
+        };
+        // `..` does not climb above the caller's root.
+        let jail = self.jail_root();
+        let floor: &[u8] = if jail.len() > 1 { jail.strip_suffix(b"/").unwrap_or(&jail) } else { b"" };
+        let below = if rest.first() == Some(&b'/') { rest.to_vec() } else {
+            if !path_under(&dir, floor) && !floor.is_empty() { return None; }
+            [&dir[floor.len()..], b"/", rest].concat()
+        };
+        let to = [floor, &normalize_abs_floor(&below, 1)].concat();
+        let id = |p: &[u8]| mnt::ns0::mount_at(p).map(|m| m.0);
+        if id(&dir) != id(&to) { Some(to) } else { None }
+    }
     fn redirect(&self, walked: &[u8], to: &[u8]) { sched::link_redirect_set(walked, to); }
     /// Runs in the caller's context (synchronous IPC), like f2fs `caller_jail_rel`.
     fn jail_root(&self) -> Vec<u8> { sched::current_root_arc().map(|r| r.to_vec()).unwrap_or_default() }
