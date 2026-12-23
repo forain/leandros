@@ -727,3 +727,35 @@ fn power_cuts_while_clusters_change_hands() {
     }
     eprintln!("{} power cuts, {} volumes repaired", cuts, repaired);
 }
+
+/// An entry comes and goes with its long name, whatever sectors of a commit arrive.
+#[test]
+fn a_cut_never_shows_the_short_name_of_a_long_one() {
+    for (tag, x, ss, img) in volumes().into_iter().filter(|v| !v.1 && v.0 != "fat32") {
+        let mut r = Rng::new(5);
+        let mut v = Vfs::open(img, ss, x);
+        v.mkdir("/d").unwrap();
+        v.sync().unwrap();
+        let base = v.dev.image();
+        v.dev.0.borrow_mut().record = true;
+        let name = |i: u64| format!("{}/file {} with a long name.text", if i % 2 == 0 { "/d" } else { "" }, i);
+        for i in 0..40 {
+            v.create(&name(i)).unwrap();
+            v.fs.commit(false).unwrap();
+        }
+        for i in 0..40 {
+            v.unlink(&name(i * 7 % 40)).unwrap();
+            v.fs.commit(false).unwrap();
+        }
+        v.sync().unwrap();
+        let log = &v.dev.0.borrow().log;
+        for at in 0..=log.len() {
+            for mode in 0..4 {
+                let c = cut(&base, log, at, ss, &mut r, mode, &(0..0));
+                for p in parse(&c, x).unwrap().keys() {
+                    assert!(*p == BIG || p == "/d" || (0..40).any(|i| *p == name(i)), "{} cut {} mode {}: {}", tag, at, mode, p);
+                }
+            }
+        }
+    }
+}

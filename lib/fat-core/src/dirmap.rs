@@ -90,10 +90,10 @@ impl FreeSlots {
         }
         self.runs.insert(a, l);
     }
-    /// Take `n` adjacent slots out of the removed ones. `ok(first)`: may an entry begin there? Else the next slot must do.
-    pub fn take(&mut self, n: u32, ok: impl Fn(u32) -> bool) -> Option<u32> {
+    /// Take `n` adjacent slots out of the removed ones. `start(s)`: the first slot from `s` on where the entry may begin.
+    pub fn take(&mut self, n: u32, start: impl Fn(u32) -> u32) -> Option<u32> {
         let (s, l, at) = self.runs.iter().find_map(|(s, l)| {
-            let at = if ok(*s) { *s } else { *s + 1 };
+            let at = start(*s);
             (at + n <= *s + *l).then_some((*s, *l, at))
         })?;
         self.runs.remove(&s);
@@ -117,8 +117,8 @@ mod tests {
         f.give(8, 2);
         f.give(6, 2);
         assert_eq!(f.runs.iter().map(|(a, b)| (*a, *b)).collect::<Vec<_>>(), [(4, 6)]);
-        assert_eq!(f.take(7, |_| true), None);
-        assert_eq!(f.take(3, |s| s != 4), Some(5));
+        assert_eq!(f.take(7, |s| s), None);
+        assert_eq!(f.take(3, |s| if s == 4 { 5 } else { s }), Some(5));
         assert_eq!(f.runs.iter().map(|(a, b)| (*a, *b)).collect::<Vec<_>>(), [(4, 1), (8, 2)]);
     }
 }
