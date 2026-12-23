@@ -35,6 +35,9 @@ pub(crate) struct Node {
     /// Layers the directory/file exists in and is merged over, top first: (layer index, real ino). Copy-up
     /// rewrites it (the overlay inode number stays).
     pub(crate) stack: Mutex<Vec<(u16, Ino)>>,
+    /// Generation of the object of a lower layer that this node was made for. Its inode number may belong to another object by now, if the
+    /// layer was changed directly (`same`).
+    pub(crate) gen: u32,
     /// `st_ino` when it is not the node's number, else 0.
     pub(crate) shown: AtomicU64,
     /// (parent overlay ino, name). A file of a lower layer has just this one: its other hard links are nodes of their own.
@@ -51,10 +54,11 @@ pub(crate) struct Node {
     pub(crate) cpl: AtomicBool,
 }
 impl Node {
-    fn new(stack: Vec<(u16, Ino)>, shown: u64, parent: (u64, Vec<u8>)) -> Arc<Node> {
-        Arc::new(Node { stack: Mutex::new(stack), shown: AtomicU64::new(shown), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
+    fn new(stack: Vec<(u16, Ino)>, gen: u32, shown: u64, parent: (u64, Vec<u8>)) -> Arc<Node> {
+        Arc::new(Node { stack: Mutex::new(stack), gen, shown: AtomicU64::new(shown), parent: Mutex::new(parent), gone: AtomicBool::new(false), changes: AtomicU32::new(0),
             dirl: AtomicBool::new(false), cpl: AtomicBool::new(false) })
     }
+    fn is_root(&self) -> bool { self.parent.lock().1.is_empty() }
     fn shows(&self, ino: u64) -> u64 { match self.shown.load(Ordering::Relaxed) { 0 => ino, s => s } }
 }
 
@@ -161,7 +165,7 @@ impl OvlFs {
         let top = fs.layers[0].root;
         let rino = fs.tag(0, top);
         let stack: Vec<(u16, Ino)> = fs.layers.iter().enumerate().map(|(i, l)| (i as u16, l.root)).collect();
-        fs.st.lock().nodes.insert(rino, Node::new(stack, 0, (rino, Vec::new())));
+        fs.st.lock().nodes.insert(rino, Node::new(stack, 0, 0, (rino, Vec::new())));
         Ok(fs)
     }
 
@@ -230,6 +234,11 @@ impl OvlFs {
     pub(crate) fn dir_xwh(&self, li: u16, ino: Ino) -> bool { self.opaque_val(li, ino) == Some(b'x') }
 
     pub(crate) fn top(&self, n: &Node) -> (usize, Ino) { let s = n.stack.lock(); (s[0].0 as usize, s[0].1) }
+
+    /// `a` was just read from node `n`'s top object, in layer `li`. ESTALE when that is another object of the lower layer than the one looked up:
+    /// the layer was changed directly, which nobody supports, but it must not show or copy foreign data. A file system without generations
+    /// (always 0) cannot tell.
+    pub(crate) fn same(n: &Node, li: usize, a: &Attr) -> R<()> { if li == 0 || a.gen == n.gen || n.is_root() { Ok(()) } else { Err(ESTALE) } }
 
     pub(crate) fn private(ns: XattrNs, name: &[u8]) -> bool { matches!(ns, XattrNs::User | XattrNs::Trusted) && name.starts_with(b"overlay.") }
 }
@@ -333,8 +342,10 @@ impl InodeOps for OvlFs {
 impl OvlFs {
     /// The answer to a lookup that finds node `i`.
     fn known(&self, i: u64) -> R<Entry> {
-        let (li, r) = self.top(&*self.node(i)?);
+        let n = self.node(i)?;
+        let (li, r) = self.top(&n);
         let a = self.layers[li].reading(|fs| fs.getattr(r))?;
+        Self::same(&n, li, &a)?;
         Ok(Entry { ino: Ino(i), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER })
     }
 
@@ -360,7 +371,7 @@ impl OvlFs {
         // file. So every name of a lower file is a node of its own. They show one inode number until then.
         let mut shown = 0;
         if e.ino.0 >= INO_ALIAS || (!single && e.attr.nlink > 1) { shown = self.tag(li, Ino(self.layers[li as usize].fs.stat_ino(e.ino))); }
-        let new = Node::new(hit, shown, (dir.0, name.to_vec()));
+        let new = Node::new(hit, e.attr.gen, shown, (dir.0, name.to_vec()));
         let key = (dir.0, name.to_vec());
         let known = {
             let mut st = self.st.lock();
@@ -376,8 +387,17 @@ impl OvlFs {
                 ino = OWN | st.own;
             }
             if known.is_none() {
+                // The number of an object removed directly from the lower layer came back: nothing known about the old one counts.
+                let reused = st.nodes.get(&ino).is_some_and(|o| o.gen != new.gen && self.top(o).0 != 0);
+                let old = if reused {
+                    st.dents.retain(|k, v| k.0 != ino && *v != ino);
+                    (st.nodes.remove(&ino), st.snaps.remove(&ino))
+                } else { (None, None) };
                 if self.rw || ino >= INO_ALIAS { st.dents.insert(key, ino); }
                 st.nodes.entry(ino).or_insert(new);
+                drop(st);
+                drop(old);
+                if reused { self.do_inval(ino, 0, 1 << 50); } // pages of the old file
             }
             known
         };
@@ -492,6 +512,7 @@ impl FileOps for OvlFs {
         let (mut li, mut r) = self.top(&n);
         let a = self.layers[li].reading(|fs| fs.getattr(r))?;
         if a.is_dir() { return Ok((Fh(0), OpenFlags(0))); }
+        Self::same(&n, li, &a)?;
         if flags & 3 != 0 || flags & 0o1000 != 0 {
             if !self.rw { return Err(EROFS); }
             // O_TRUNC discards the data: no need to copy it.

@@ -140,7 +140,8 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   `RemapOps::remap_range` when the layers share the upper fs, else 128 KiB read/write chunks with all-zero chunks
   skipped so holes stay holes; dir 0700; symlink; fifo/sock/chr/blk), xattrs copied minus `*.overlay.*`, then
   chmod, chown (chmod again for setid bits), utimes, and one `rename` into the upper dir. A crash leaves only `#<seq>` scrap in the workdir; it is
-  removed (recursively) at the next mount. Triggers: write open (not O_TRUNC data), truncate, chmod/chown/utimes,
+  removed (recursively) at the next mount. The lower file is open during the copy, and its generation must be that of the lookup: a lower layer
+  changed directly (unsupported, as on Linux) gives ESTALE, never the data of another file. FAT has no generations and cannot tell. Triggers: write open (not O_TRUNC data), truncate, chmod/chown/utimes,
   set/removexattr, link source, rename source, parents of every create/unlink.
 * Whiteouts are chr 0:0 nodes built in the workdir and renamed over the upper entry (atomic). `mkdir` over a whiteout
   or over a name present in a lower layer, and a directory renamed over a lower name, get `overlay.opaque=y`

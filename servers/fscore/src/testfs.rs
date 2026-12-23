@@ -23,6 +23,8 @@ struct Node {
 
 struct Inner {
     nodes: BTreeMap<u64, Node>,
+    /// Open files; a removed one stays until its last close.
+    open: BTreeMap<u64, u32>,
     next_ino: u64,
     next_gen: u32,
     clock: i64,
@@ -96,7 +98,7 @@ impl Inner {
     fn drop_link(&mut self, ino: u64, was_dir: bool) {
         let n = self.nodes.get_mut(&ino).unwrap();
         if was_dir { n.attr.nlink = 0; } else { n.attr.nlink -= 1; }
-        if n.attr.nlink == 0 { self.nodes.remove(&ino); }
+        if n.attr.nlink == 0 && !self.open.contains_key(&ino) { self.nodes.remove(&ino); }
     }
 }
 
@@ -111,7 +113,7 @@ impl RamFs {
     /// Test knob: the next object gets inode number `ino` (a recycled one; the caller made sure it is free). Returns the old value.
     pub fn set_next_ino(&self, ino: u64) -> u64 { core::mem::replace(&mut self.inner.lock().next_ino, ino) }
     pub fn new() -> Arc<RamFs> {
-        let mut i = Inner { nodes: BTreeMap::new(), next_ino: 1, next_gen: 0, clock: 1_000_000 };
+        let mut i = Inner { nodes: BTreeMap::new(), open: BTreeMap::new(), next_ino: 1, next_gen: 0, clock: 1_000_000 };
         let r = i.mk(S_IFDIR | 0o755, 1, &Cx::root(), 0);
         debug_assert_eq!(r, 1);
         Arc::new(RamFs { inner: Mutex::new(i), fake_victim: core::sync::atomic::AtomicU64::new(0), after_create: Mutex::new(None), probe: Probe::default() })
@@ -375,6 +377,21 @@ impl InodeOps for RamFs {
 }
 
 impl FileOps for RamFs {
+    fn open(&self, ino: Ino, _flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
+        let mut i = self.inner.lock();
+        if !i.nodes.contains_key(&ino.0) { return Err(ESTALE); }
+        *i.open.entry(ino.0).or_insert(0) += 1;
+        Ok((Fh(0), OpenFlags(0)))
+    }
+    fn release(&self, ino: Ino, _fh: Fh) {
+        let mut i = self.inner.lock();
+        let Some(n) = i.open.get_mut(&ino.0) else { return };
+        *n -= 1;
+        if *n == 0 {
+            i.open.remove(&ino.0);
+            if i.nodes.get(&ino.0).is_some_and(|n| n.attr.nlink == 0) { i.nodes.remove(&ino.0); }
+        }
+    }
     fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { self.probe.log.lock().push("fsync"); Ok(()) }
 }
 impl AddressSpaceOps for RamFs {

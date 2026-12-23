@@ -34,6 +34,13 @@ fn ns_split(full: &[u8]) -> Option<(XattrNs, &[u8])> {
     None
 }
 
+/// Does the copy of `a` read file data?
+fn reads_data(a: &Attr, data: bool) -> bool { a.kind() == S_IFREG && data && a.size > 0 }
+
+/// A file of a layer that is open for a copy.
+struct Opened<'a> { l: &'a fscore::stack::Layer, ino: Ino, fh: Fh }
+impl Drop for Opened<'_> { fn drop(&mut self) { self.l.reading(|fs| fs.release(self.ino, self.fh)); } }
+
 /// See `OvlFs::changing`.
 struct Changing<'a>(&'a Node);
 impl Drop for Changing<'_> { fn drop(&mut self) { self.0.changes.fetch_add(1, Ordering::SeqCst); } }
@@ -227,7 +234,7 @@ impl OvlFs {
 
     /// Build a copy of lower object (`li`, `rino`) in the workdir and publish it at `to` = (upper directory, name); returns its
     /// upper ino. Without `to` (the object has no name any more) it stays in the workdir until the next mount.
-    fn copy_object(&self, li: usize, rino: Ino, a: &Attr, t: &[u8], to: Option<(Ino, &[u8])>, data: bool) -> R<Ino> {
+    fn copy_object(&self, n: &Node, li: usize, rino: Ino, a: &Attr, t: &[u8], to: Option<(Ino, &[u8])>, data: bool) -> R<Ino> {
         let fs = self.ufs();
         let mut link = Vec::new();
         let kind = a.kind();
@@ -246,7 +253,7 @@ impl OvlFs {
         };
         self.forget_previous(e.ino);
         let r = (|| -> R<()> {
-            if kind == S_IFREG && data && a.size > 0 { self.copy_data(li, rino, e.ino, a.size)?; }
+            if reads_data(a, data) { self.copy_data(li, rino, e.ino, a.size)?; }
             self.copy_xattrs(li, rino, e.ino)?;
             // The mode while the copy is still the mounter's (afterwards it takes CAP_FOWNER), then the owner, as Linux
             // `ovl_set_attr`. Our chown clears the setid bits, so a file that has them gets its mode once more.
@@ -254,6 +261,8 @@ impl OvlFs {
             if kind != S_IFLNK { fs.setattr(e.ino, &mode, &self.cx)?; }
             if self.give(&e, a.uid, a.gid)? && kind != S_IFLNK && a.mode & 0o6000 != 0 { fs.setattr(e.ino, &mode, &self.cx)?; }
             let _ = fs.setattr(e.ino, &SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: a.atime_ns, mtime_ns: a.mtime_ns, ..SetAttr::default() }, &self.cx);
+            // Nothing held an object that was not open: what was read may be another one's.
+            if !reads_data(a, data) { Self::same(n, li, &self.layers[li].reading(|fs| fs.getattr(rino))?)?; }
             match to { Some((pup, name)) => fs.rename(self.workd, t, pup, name, RenameFlags(0), &self.cx), None => Ok(()) }
         })();
         if let Err(x) = r { self.rm_rf(self.workd, t); self.ne(self.workd, t); return Err(x); }
@@ -293,9 +302,16 @@ impl OvlFs {
         let ((pino, name), named) = { let p = n.parent.lock(); (p.clone(), !n.gone.load(Ordering::SeqCst)) };
         let (pli, pup) = self.top(&*self.node(pino)?);
         if named && pli != 0 { return Ok(()); } // moved to another directory meanwhile: look again
-        let a = self.layers[li].reading(|fs| fs.getattr(rino))?;
+        let l = &self.layers[li];
+        let a = l.reading(|fs| fs.getattr(rino))?;
+        Self::same(n, li, &a)?;
+        // Open while it is copied: a file removed directly from the lower layer keeps its data and its number until then.
+        let open = if reads_data(&a, data) { Some(Opened { l, ino: rino, fh: l.fs.open(rino, 0, &self.cx)?.0 }) } else { None };
+        let a = match &open { Some(_) => l.reading(|fs| fs.getattr(rino))?, None => a };
+        Self::same(n, li, &a)?;
         let t = self.tmpname();
-        let new = self.copy_object(li, rino, &a, &t, named.then_some((pup, &name[..])), data)?;
+        let new = self.copy_object(n, li, rino, &a, &t, named.then_some((pup, &name[..])), data)?;
+        drop(open);
         let mut st = n.stack.lock();
         if a.is_dir() { st.insert(0, (0, new)); } else { *st = alloc::vec![(0u16, new)]; }
         // The other names keep the lower file: this one is another file now, and shows so.

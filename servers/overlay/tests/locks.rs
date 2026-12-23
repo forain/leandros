@@ -440,3 +440,50 @@ fn a_slow_first_lookup_does_not_undo_a_copy_up() {
         assert_eq!(lk(&s.again(), r, name).map(|e| (e.attr.mtime_ns, e.attr.mode & 0o777)), Ok((5, 0o600)));
     }
 }
+
+/// The lower layer is changed directly, which is unsupported: whatever comes out, it is not the data of another file.
+#[test]
+fn a_lower_file_removed_during_its_copy_up_is_held() {
+    let s = setup();
+    let slow = lk(&s.o, s.o.root(), "slow").unwrap().ino;
+    let real = s.lo.lookup(s.lo.root(), b"slow", &cx()).unwrap().ino;
+    let o = s.o.clone();
+    let t = spawn(move || o.setattr(slow, &MTIME, &cx()).map(|a| a.size));
+    s.copying();
+    s.lo.unlink(s.lo.root(), b"slow", false, &cx()).unwrap();
+    assert!(s.lo.getattr(real).is_ok(), "the copy does not hold the file");
+    s.open.store(true, SeqCst);
+    assert_eq!(t.join().unwrap(), Ok(4096));
+    assert!(s.up_has("slow") && s.lo.getattr(real).is_err());
+}
+
+#[test]
+fn a_reused_lower_number_is_another_file() {
+    let s = setup();
+    let (r, lr) = (s.o.root(), s.lo.root());
+    s.open.store(true, SeqCst);
+    let g = lk(&s.o, r, "g").unwrap().ino;
+    let real = s.lo.lookup(lr, b"g", &cx()).unwrap().ino;
+    s.lo.unlink(lr, b"g", false, &cx()).unwrap();
+    let next = s.lo.set_next_ino(real.0);
+    assert_eq!(mk(&s.lo, lr, "other", NewNode::Reg), real);
+    s.lo.set_next_ino(next);
+    assert_eq!(s.o.setattr(g, &MTIME, &cx()).map(|_| ()), Err(ESTALE));
+    assert_eq!(s.o.open(g, 0, &cx()).map(|_| ()), Err(ESTALE));
+    assert!(!s.up_has("g") && s.scrap() == 0);
+    assert_eq!(lk(&s.o, r, "g").map(|_| ()), Err(ENOENT));
+    s.o.setattr(lk(&s.o, r, "other").unwrap().ino, &MTIME, &cx()).unwrap();
+    assert!(s.up_has("other") && !s.up_has("g"));
+    // A directory with the number of a removed one.
+    lk(&s.o, lk(&s.o, r, "d").unwrap().ino, "x").unwrap();
+    let real = s.lo.lookup(lr, b"d", &cx()).unwrap().ino;
+    s.lo.unlink(real, b"x", false, &cx()).unwrap();
+    s.lo.unlink(lr, b"d", true, &cx()).unwrap();
+    let next = s.lo.set_next_ino(real.0);
+    assert_eq!(mk(&s.lo, lr, "new", NewNode::Dir), real);
+    s.lo.set_next_ino(next);
+    let new = lk(&s.o, r, "new").unwrap().ino;
+    assert_eq!(lk(&s.o, new, "x").map(|_| ()), Err(ENOENT));
+    s.o.create(new, b"y", NewNode::Reg, 0o644, &cx()).unwrap();
+    assert!(lk(&s.o, r, "d").is_err() && s.up.lookup(s.up.root(), b"new", &cx()).is_ok());
+}
