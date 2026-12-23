@@ -111,10 +111,10 @@ impl Interface {
                         .transmit(timestamp)
                         .ok_or(MulticastError::Exhausted)?;
 
-                    // NOTE(unwrap): packet destination is multicast, which is always routable and doesn't require neighbor discovery.
+                    // NOTE: packet destination is multicast, which is always routable and doesn't require neighbor discovery.
                     self.inner
                         .dispatch_ip(tx_token, PacketMeta::default(), pkt, &mut self.fragmenter)
-                        .unwrap();
+                        .ok();
 
                     Ok(true)
                 } else {
@@ -164,10 +164,10 @@ impl Interface {
                         .transmit(timestamp)
                         .ok_or(MulticastError::Exhausted)?;
 
-                    // NOTE(unwrap): packet destination is multicast, which is always routable and doesn't require neighbor discovery.
+                    // NOTE: packet destination is multicast, which is always routable and doesn't require neighbor discovery.
                     self.inner
                         .dispatch_ip(tx_token, PacketMeta::default(), pkt, &mut self.fragmenter)
-                        .unwrap();
+                        .ok();
 
                     Ok(true)
                 } else {
@@ -205,10 +205,10 @@ impl Interface {
                 if let Some(pkt) = self.inner.igmp_report_packet(version, group) {
                     // Send initial membership report
                     if let Some(tx_token) = device.transmit(self.inner.now) {
-                        // NOTE(unwrap): packet destination is multicast, which is always routable and doesn't require neighbor discovery.
+                        // NOTE: packet destination is multicast, which is always routable and doesn't require neighbor discovery.
                         self.inner
                             .dispatch_ip(tx_token, PacketMeta::default(), pkt, &mut self.fragmenter)
-                            .unwrap();
+                            .ok();
                     } else {
                         return false;
                     }
@@ -235,7 +235,7 @@ impl Interface {
                         if let Some(pkt) = self.inner.igmp_report_packet(version, addr) {
                             // Send initial membership report
                             if let Some(tx_token) = device.transmit(self.inner.now) {
-                                // NOTE(unwrap): packet destination is multicast, which is always routable and doesn't require neighbor discovery.
+                                // NOTE: packet destination is multicast, which is always routable and doesn't require neighbor discovery.
                                 self.inner
                                     .dispatch_ip(
                                         tx_token,
@@ -243,7 +243,7 @@ impl Interface {
                                         pkt,
                                         &mut self.fragmenter,
                                     )
-                                    .unwrap();
+                                    .ok();
                             } else {
                                 return false;
                             }

@@ -312,7 +312,7 @@ pub fn recv_msg(ofd: u32, msghdr_ptr: usize, flags: usize) -> Message {
     let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(e) => return err_reply(e) };
     let d = match next(ofd, flags & MSG_PEEK != 0) { Ok(d) => d, Err(e) => return err_reply(e) };
     let mut off = 0usize;
-    for (b, l) in iovs {
+    for &(b, l) in iovs.iter() {
         if off >= d.len() { break; }
         let k = l.min(d.len() - off);
         if k > 0 && !ucopy_out(b, &d[off..off + k]) { return err_reply(-14); }
