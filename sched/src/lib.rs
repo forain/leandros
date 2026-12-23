@@ -290,7 +290,11 @@ struct ExitRecord {
     start_ns: u64,
     /// The process's own `(cpu_ns, sys_ns)`, without the children it waited for (`process_clock`).
     own_cpu: (u64, u64),
+    /// See `Task::end_comm`.
+    comm: Option<Comm>,
 }
+/// A thread name and its length.
+pub type Comm = ([u8; 15], u8);
 
 /// A process's lifetime totals as its parent's `wait` collects them: CPU time
 /// of the whole group (reaped threads and its own waited-for children
@@ -625,7 +629,8 @@ fn log_exit_q(rq: &mut runqueue::RunQueue, pid: Pid, status: ExitStatus, parent_
     // Linux do_notify_parent: only a SIGCHLD child is auto-reaped.
     let consumed = consumed || (is_process && exit_signal_for(rq, parent_tgid, exit_signal, parent_exec_id) == 17 && parent_autoreaps(rq, parent_tgid));
     let own_cpu = rq.find_pid(pid).map_or((0, 0), |t| (acct.cpu_ns.saturating_sub(t.c_cpu_ns), acct.sys_ns.saturating_sub(t.c_sys_ns)));
-    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, parent_exec_id, hold: false, start_ns, own_cpu });
+    let comm = rq.find_pid(pid).and_then(|t| t.end_comm);
+    EXIT_LOG.lock().insert(ExitRecord { pid, status, parent_tgid, pgid, sid, is_process, consumed, acct, exit_signal, parent_exec_id, hold: false, start_ns, own_cpu, comm });
     // /proc visibility of an exited process (a zombie until waited for) follows this record: the name-resolution memo must see it.
     runqueue::TASK_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
     // A parent parked in wait4 on this child: every exit passes through here
@@ -6544,6 +6549,9 @@ pub fn comm_of(tid: Pid, out: &mut [u8; 15]) -> usize {
     let mut exe = [0u8; 256];
     let tgid = tgid_of(tid);
     let n = exe_basename(tgid, &mut exe).unwrap_or(0);
+    if n == 0 {
+        if let Some((b, n)) = ended_comm(tid) { *out = b; return n as usize; }
+    }
     let path: &[u8] = if n > 0 {
         &exe[..n]
     } else if tgid == 1 || !is_kernel_task(tid) {
@@ -6559,6 +6567,27 @@ pub fn comm_of(tid: Pid, out: &mut [u8; 15]) -> usize {
     let m = base.len().min(15);
     out[..m].copy_from_slice(&base[..m]);
     m
+}
+
+/// The name a process that has ended had, until its parent has waited for it.
+fn ended_comm(tid: Pid) -> Option<Comm> {
+    let rq = RUN_QUEUE.lock();
+    match rq.find_pid(tid) {
+        Some(t) => t.end_comm,
+        None => EXIT_LOG.lock().pending_of(tid).and_then(|e| e.comm),
+    }
+}
+
+/// A leader that never ran `exit` itself is gone: drop its names ([`clear_exe_path`]) but keep the last one for `/proc` in its
+/// exit record. No locks held.
+fn end_names(tgid: Pid) {
+    if EXE_PATHS.lock().map.contains_key(&tgid) {
+        let mut b = [0u8; 15];
+        let n = comm_of(tgid, &mut b) as u8;
+        let _rq = RUN_QUEUE.lock(); // before EXIT_LOG
+        if let Some(e) = EXIT_LOG.lock().pending_of_mut(tgid) { e.comm = Some((b, n)); }
+    }
+    clear_exe_path(tgid);
 }
 
 // ── argv / envp areas (/proc/<pid>/cmdline, /proc/<pid>/environ) ────────────
@@ -10172,7 +10201,7 @@ fn scheduler_run_loop() -> ! {
                 // A leader reaped here never ran `exit` itself when a sibling's
                 // group kill took it off-CPU: release its /proc/self/exe slot,
                 // or its path leaks (and a reused tgid would inherit a stale name).
-                if t.pid == t.tgid { clear_exe_path(t.pid); sysacct::free_tgid(t.pid); }
+                if t.pid == t.tgid { end_names(t.pid); sysacct::free_tgid(t.pid); }
         clear_comm(t.pid);
                 free_kstack(t.kernel_stack);
                 reap_close_space(&t, zombie_sole);
@@ -11077,8 +11106,12 @@ pub fn exit(code: i32) -> ! {
     release_exiting_address_space(pid);
     if asfree::any_armed() { asfree::exit_race(pid, tgid); }
 
+    // The process keeps its name while it is a zombie; the tables of the names are cleaned below.
+    let end_comm = last.then(|| { let mut b = [0u8; 15]; let n = comm_of(tgid, &mut b) as u8; (b, n) });
+
     let reaped_leader = {
         let mut rq = RUN_QUEUE.lock();
+        if end_comm.is_some() { if let Some(l) = rq.find_pid_mut(tgid) { l.end_comm = end_comm; } }
         let (uid, had_vfork) = match rq.find_pid_mut(pid) {
             Some(t) => {
                 t.set_state(TaskState::Zombie);
@@ -11137,7 +11170,8 @@ pub fn exit(code: i32) -> ! {
     }
     // Release the /proc/self/exe side-table slot when the process leader dies.
     if last { clear_exe_path(tgid); sysacct::free_tgid(tgid); }
-    clear_comm(pid);
+    // A leader that leaves before its threads still names the process.
+    if last || pid != tgid { clear_comm(pid); }
     // Hand this process's children to init. `exit_group` already did this
     // with the whole group live; a second pass finds nothing and is harmless.
     if last { reparent_children(tgid); }
@@ -11584,7 +11618,7 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
         // A leader reaped here never ran `exit` itself when a sibling's
         // group kill took it off-CPU: release its /proc/self/exe slot,
         // or its path leaks (and a reused tgid would inherit a stale name).
-        if t.pid == t.tgid { clear_exe_path(t.pid); sysacct::free_tgid(t.pid); }
+        if t.pid == t.tgid { end_names(t.pid); sysacct::free_tgid(t.pid); }
         clear_comm(t.pid);
         free_kstack(t.kernel_stack);
     }

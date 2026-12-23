@@ -38,6 +38,7 @@
  *   proc_write_files     the files of /proc that take a write: value, right, fstatfs
  *   kernel_log           /dev/kmsg records, /proc/kmsg, syslog(2)       [root]
  *   dmesg_restrict       who may read the log at 0 and at 1             [root]
+ *   zombie_name          an ended process keeps its name until it is waited for
  *   login_session        /proc/<pid>/loginuid and sessionid: set once per login,
  *                        a new id each time, kept by orphans, changed with
  *                        CAP_AUDIT_CONTROL only, and by the task itself only
@@ -128,6 +129,7 @@
 #endif
 
 static int npass, nfail, nskip;
+static ssize_t proc_get(const char *path, char *b, size_t cap);
 
 static void pass(const char *n) { printf("%s: PASS\n", n); npass++; fflush(stdout); }
 static void skip(const char *n, const char *why) { printf("%s: SKIP %s\n", n, why); nskip++; fflush(stdout); }
@@ -2161,6 +2163,32 @@ out:
     pthread_join(th, NULL);
 }
 
+/* A zombie keeps its name: the program's, one that prctl set, and the leader's when another thread ended last or a signal did. */
+static void *zn_last(void *a) { usleep(50000); _exit(0); return a; }
+static void zombie_name(void) {
+    const char *n = "zombie_name";
+    char self[32], p[64], b[2048], want[48];
+    if (proc_get("/proc/self/comm", self, sizeof self) < 0) { fail(n, "own comm"); return; }
+    self[strcspn(self, "\n")] = 0;
+    for (int k = 0; k < 4; k++) {
+        pid_t c = fork();
+        if (c == 0) {
+            if (k) prctl(PR_SET_NAME, "zombie-name");
+            if (k == 2) { pthread_t t; pthread_create(&t, NULL, zn_last, NULL); pthread_exit(NULL); }
+            if (k == 3) kill(getpid(), SIGKILL);
+            _exit(0);
+        }
+        siginfo_t si;
+        if (c < 0 || waitid(P_PID, (id_t)c, &si, WEXITED | WNOWAIT)) { fail(n, "%s", strerror(errno)); return; }
+        snprintf(p, sizeof p, "/proc/%d/status", (int)c);
+        snprintf(want, sizeof want, "Name:\t%s\n", k ? "zombie-name" : self);
+        ssize_t r = proc_get(p, b, sizeof b);
+        waitpid(c, NULL, 0);
+        if (r < 0 || strncmp(b, want, strlen(want))) { b[r < 0 ? 0 : strcspn(b, "\n")] = 0; fail(n, "case %d: '%s'", k, b); return; }
+    }
+    pass(n);
+}
+
 /* A zombie is visible as state Z (stat/status), has no cmdline/exe; reaped it is ENOENT. */
 static void zombie(void) {
     const char *n = "zombie";
@@ -3369,6 +3397,7 @@ int main(int argc, char **argv) {
     dead_pid();
     pid_miss_then_live();
     zombie();
+    zombie_name();
     fd_link_dirs();
     for (int i = 0; i < ndirs; i++) deleted_fd(dirs[i]);
     for (int i = 0; i < ndirs; i++) fd_reopen_romount(dirs[i]);
