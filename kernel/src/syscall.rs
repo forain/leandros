@@ -4770,16 +4770,17 @@ pub fn clock_ns_for_sched() -> u64 { realtime_ns() }
 /// sys_clock_gettime(clkid, tp_ptr).
 ///
 /// CLOCK_REALTIME (and _COARSE) is the wall clock; the CPU-time clocks are
-/// real (see `Task::cpu_ns`); MONOTONIC, MONOTONIC_RAW, MONOTONIC_COARSE and
-/// BOOTTIME are all `monotonic_ns` (nothing here suspends, and the raw clock
-/// is not slewed). Unknown ids are EINVAL, as on Linux.
+/// real (see `Task::cpu_ns`); MONOTONIC, MONOTONIC_COARSE and BOOTTIME are all
+/// `monotonic_ns` (nothing here suspends); MONOTONIC_RAW is the counter at its
+/// own rate, which adjtimex does not touch. Unknown ids are EINVAL, as on Linux.
 fn sys_clock_gettime(clkid: usize, tp_ptr: usize) -> isize {
     if !validate_user_ptr_aligned(tp_ptr, 16, 8) { return -14; }
     let ns = match clkid {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE => realtime_ns(),
         CLOCK_PROCESS_CPUTIME_ID => sched::process_cpu_ns(sched::current_tgid()),
         CLOCK_THREAD_CPUTIME_ID  => sched::thread_cpu_ns(current_pid()),
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => monotonic_ns(),
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => monotonic_ns(),
+        CLOCK_MONOTONIC_RAW => sched::monotonic_raw_ns(),
         _ => return -22, // EINVAL
     };
     if !write_user_timespec(tp_ptr, ns) { return -14; }

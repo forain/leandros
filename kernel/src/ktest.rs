@@ -1237,6 +1237,14 @@ extern "C" fn hr_worker(ctx: usize) {
 
 fn t_hrtimer() -> T {
     let mut t = T::new("hrtimer");
+    // What a clock reading costs in the kernel, best of five runs (info).
+    let cost = |get: fn() -> u64| (0..5).map(|_| {
+        let t0 = sched::monotonic_raw_ns();
+        for _ in 0..50_000 { core::hint::black_box(get()); }
+        (sched::monotonic_raw_ns() - t0) * 10 / 50_000
+    }).min().unwrap_or(0);
+    let (m, r) = (cost(sched::monotonic_ns), cost(sched::monotonic_raw_ns));
+    say!("CLOCKCOST ns: monotonic_ns={}.{} monotonic_raw_ns={}.{}", m / 10, m % 10, r / 10, r % 10);
     let s = Arc::new(HrState { fired_at: AtomicU64::new(0), count: AtomicU32::new(0), task_ctx: AtomicU32::new(0) });
     let ctx = Arc::as_ptr(&s) as usize;
     let mut late = Vec::new();
