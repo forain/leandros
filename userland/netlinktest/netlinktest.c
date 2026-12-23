@@ -396,8 +396,9 @@ static int nl_opener_body(void) {
     i.ifi_index = 1; i.ifi_flags = IFF_UP; i.ifi_change = IFF_UP;
     struct ifaddrmsg a; memset(&a, 0, sizeof a);
     a.ifa_family = AF_INET; a.ifa_prefixlen = 8; a.ifa_index = 1;
-    a.ifa_scope = RT_SCOPE_HOST; // as the 127.0.0.1 that lo gets when it goes up
-    struct in_addr in; inet_pton(AF_INET, "127.0.0.2", &in);
+    a.ifa_scope = RT_SCOPE_HOST;
+    // The address that lo gets when it goes up: who may add one hears that it is there.
+    struct in_addr in; inet_pton(AF_INET, "127.0.0.1", &in);
     for (int k = 0; k < 2; k++) {
         int s = k ? root : low, want = k ? 0 : EPERM;
         nl_begin(&m, RTM_NEWLINK, NLM_F_ACK, &i, sizeof i);
@@ -405,7 +406,7 @@ static int nl_opener_body(void) {
         nl_begin(&m, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK, &a, sizeof a);
         nl_attr(&m, IFA_LOCAL, &in, 4);
         nl_attr(&m, IFA_ADDRESS, &in, 4);
-        if (nl_do_pid(s, &m, &pid) != want) return 5 + k;
+        if (nl_do_pid(s, &m, &pid) != (k ? EEXIST : EPERM)) return 5 + k;
     }
     // With a destination only the sender counts: lo down, then up again.
     for (int f = NL_SENDTO; f <= NL_SENDMSG; f++) {
