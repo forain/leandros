@@ -149,7 +149,7 @@ pub(crate) fn set_lo(ns: u16, up: bool) {
         name[..2].copy_from_slice(b"lo");
         v[sid] = Some(Vif {
             netns: ns, ifindex: 1, name, kind: VifKind::Lo, admin_up: true, mtu: 65536, mac: [0; 6],
-            addrs: alloc::vec![([127, 0, 0, 1], 8)], addrs6: Vec::new(), routes6: Vec::new(), rxq: Default::default(), rxsrc: Default::default(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER, report: crate::vifsel::Report::LO,
+            addrs: alloc::vec![([127, 0, 0, 1], 8)], addrs6: Vec::new(), routes6: Vec::new(), rxq: Default::default(), rxsrc: Default::default(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER, persist: None, report: crate::vifsel::Report::LO,
         });
         st.lo = Some(sid as Sid);
         st.sids.insert(0, sid as Sid);
@@ -227,7 +227,6 @@ fn reap(ns: u16) -> bool {
     let _r = REAP.lock();
     if GONE[ns as usize / 64].fetch_and(!bit, Ordering::AcqRel) & bit == 0 { return false; }
     crate::nfnl::forget(ns);
-    crate::tundev::ns_gone(ns);
     let Some(st) = NETNS.lock().remove(&ns) else { return false };
     // Veth ends in this namespace take their peers (any namespace) with them.
     let mut peers: Vec<(u16, Sid)> = Vec::new();

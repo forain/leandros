@@ -81,33 +81,32 @@ fn is_tun_kind(k: VifKind) -> bool { matches!(k, VifKind::Tap | VifKind::Tun | V
 
 // ── hooks ────────────────────────────────────────────────────────────────────
 
-fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle) -> Result<(u32, [u8; 16]), i32> {
+fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle, by: tundev::Caller) -> Result<([u8; 16], Option<tundev::Owner>), i32> {
     let n = name_len(name);
     let kind = if tap { VifKind::Tap } else { VifKind::Tun };
     crate::vif::claim(ns);
     let base: Vec<u8> = if n == 0 { (if tap { b"tap%d" } else { b"tun%d" }).to_vec() } else { name[..n].to_vec() };
-    // Re-attach of a persistent interface by exact name.
-    let has_pct = base.windows(2).any(|w| w == b"%d");
-    if !has_pct {
-        let sid = {
-            let nss = NETNS.lock();
-            let v = VIFS.lock();
-            nss.get(&ns).and_then(|st| st.sids.iter().copied().find(|&s| {
-                v[s as usize].as_ref().map_or(false, |x| x.name[..name_len(&x.name)] == base[..])
-            }))
-        };
-        if let Some(sid) = sid {
-            let mut v = VIFS.lock();
-            let x = v[sid as usize].as_mut().ok_or(19)?;
-            if !is_tun_kind(x.kind) || x.kind != kind || x.tun != NO_TUN { return Err(16); } // EBUSY
+    // Re-attach of a persistent interface by exact name: found, checked and
+    // taken in one hold.
+    if !base.windows(2).any(|w| w == b"%d") {
+        let nss = NETNS.lock();
+        let mut v = VIFS.lock();
+        let sid = nss.get(&ns).and_then(|st| st.sids.iter().copied().find(|&s| {
+            v[s as usize].as_ref().map_or(false, |x| x.name[..name_len(&x.name)] == base[..])
+        }));
+        if let Some(x) = sid.and_then(|s| v[s as usize].as_mut()) {
+            if x.kind != kind { return Err(22); } // not a tun, or the other sort
+            if !by.capable && x.persist.map_or(true, |o| o.uid != by.euid) { return Err(1); }
+            if x.tun != NO_TUN { return Err(16); } // EBUSY
             x.tun = h;
-            let r = (x.ifindex, x.name);
+            let r = (x.name, x.persist.take());
             sync_carriers(&mut v);
             return Ok(r);
         }
     }
+    if !by.capable { return Err(1); }
     // A new interface: a free name, a free sid, an ifindex.
-    let (sid, fin, ifindex, mac) = {
+    let (sid, fin, mac) = {
         let mut nss = NETNS.lock();
         let mut v = VIFS.lock();
         let st = nss.entry(ns).or_insert_with(|| NetNsState::new(ns));
@@ -138,17 +137,17 @@ fn attach(ns: u16, name: &[u8; 16], tap: bool, h: TunHandle) -> Result<(u32, [u8
         let mac = [0x02, 0x00, 0x5e, 0x10, (sid as u8), 0x01];
         VSTATS[sid].reset();
         v[sid] = Some(Vif { netns: ns, ifindex, name: fin, kind, admin_up: false, mtu: 1500, mac,
-                            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: h, pending: false, peer: NO_PEER, master: NO_PEER,
+                            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: h, pending: false, peer: NO_PEER, master: NO_PEER, persist: None,
                             report: Report { name_type: 0, ..Report::new(kind, true, false) } });
         sync_carriers(&mut v);
         st.sids.push(sid as Sid);
-        (sid as Sid, fin, ifindex, mac)
+        (sid as Sid, fin, mac)
     };
     make_stack(sid, mac);
-    Ok((ifindex, fin))
+    Ok((fin, None))
 }
 
-fn detach(h: TunHandle, keep: bool) {
+fn detach(h: TunHandle, keep: Option<tundev::Owner>) {
     let found = {
         let nss = NETNS.lock();
         let v = VIFS.lock();
@@ -157,9 +156,9 @@ fn detach(h: TunHandle, keep: bool) {
             .map(|s| (ns, s)))
     };
     let Some((ns, sid)) = found else { return };
-    if keep {
+    if keep.is_some() {
         let mut v = VIFS.lock();
-        if let Some(x) = v[sid as usize].as_mut() { x.tun = NO_TUN; x.rxq.clear(); x.rxsrc.clear(); }
+        if let Some(x) = v[sid as usize].as_mut() { x.tun = NO_TUN; x.persist = keep; x.rxq.clear(); x.rxsrc.clear(); }
         sync_carriers(&mut v);
         drop(v);
         crate::nlsock::poll_notify();
@@ -1111,7 +1110,7 @@ fn veth_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>, m
         let ib = { let st = nss.get_mut(&pns).unwrap(); let i = st.next_ifindex; st.next_ifindex += 1; i };
         let mk = |ns, ifindex, name, up, mtu: Option<u32>, mac, peer, report| Vif {
             netns: ns, ifindex, name, kind: VifKind::Veth, admin_up: up, mtu: mtu.unwrap_or(1500), mac,
-            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer, master: NO_PEER, report,
+            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer, master: NO_PEER, persist: None, report,
         };
         VSTATS[sa].reset();
         VSTATS[sb].reset();
@@ -1202,7 +1201,7 @@ fn bridge_create(ns: u16, name: Option<alloc::string::String>, mtu: Option<u32>,
         VSTATS[sid].reset();
         v[sid] = Some(Vif {
             netns: ns, ifindex, name: nm, kind: VifKind::Bridge, admin_up: up, mtu: mtu.unwrap_or(1500), mac: m,
-            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER,
+            addrs: Vec::new(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER, persist: None,
             report: Report::new(VifKind::Bridge, name.is_some(), mac.is_some()),
         });
         sync_carriers(&mut v);

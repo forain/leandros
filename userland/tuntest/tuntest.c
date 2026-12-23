@@ -946,6 +946,49 @@ static int if_there(const char *name)
     return r;
 }
 
+static int link_set(int s, const char *ifn, const char *to, int nsfd)
+{
+    struct ifinfomsg i;
+    struct nlb m;
+    memset(&i, 0, sizeof i);
+    i.ifi_index = if_nametoindex(ifn);
+    nl_begin(&m, RTM_NEWLINK, 0, &i, sizeof i);
+    if (to) nl_attr(&m, IFLA_IFNAME, to, strlen(to) + 1);
+    if (nsfd >= 0) nl_attr(&m, IFLA_NET_NS_FD, &nsfd, 4);
+    return nl_do(s, &m);
+}
+
+/* Persistence belongs to the interface, not to its name or namespace. */
+static void persist_follow(void)
+{
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    int fd = tun_open("pr0", F_TAP | F_NO_PI, NULL);
+    CHECK("persist_follow_create", fd >= 0 && ioctl(fd, TUNSETPERSIST, 1L) == 0);
+    if (fd >= 0) close(fd);
+    CHECK("persist_rename", link_set(s, "pr0", "pr1", -1) == 0 && if_there("pr1") && !if_there("pr0"));
+    fd = tun_open("pr1", F_TAP | F_NO_PI, NULL);
+    if (fd >= 0) close(fd);
+    CHECK("persist_after_rename", fd >= 0 && if_there("pr1"));
+    /* The old name is nobody's: a new interface, gone at close. */
+    fd = tun_open("pr0", F_TAP | F_NO_PI, NULL);
+    if (fd >= 0) close(fd);
+    CHECK("persist_old_name_is_free", fd >= 0 && !if_there("pr0"));
+    /* Into another namespace: there it is persistent, here the name is free. */
+    int here = open("/proc/self/ns/net", O_RDONLY);
+    int up = here >= 0 && unshare(CLONE_NEWNET) == 0;
+    int there = open("/proc/self/ns/net", O_RDONLY);
+    up = up && there >= 0 && setns(here, CLONE_NEWNET) == 0;
+    CHECK("persist_move", up && link_set(s, "pr1", NULL, there) == 0 && !if_there("pr1"));
+    fd = tun_open("pr1", F_TAP | F_NO_PI, NULL);
+    if (fd >= 0) close(fd);
+    CHECK("persist_moved_name_is_free", fd >= 0 && !if_there("pr1"));
+    up = up && setns(there, CLONE_NEWNET) == 0;
+    fd = tun_open("pr1", F_TAP | F_NO_PI, NULL);
+    if (fd >= 0) close(fd);
+    CHECK("persist_after_move", up && fd >= 0 && if_there("pr1"));
+    close(s); close(here); close(there);
+}
+
 static int persist_cases(void)
 {
     static const char *names[2] = { "pa0", "pb0" };
@@ -987,6 +1030,7 @@ static int persist_cases(void)
         good &= !if_there("qa0") && !if_there("qb0");
     }
     CHECK("attach_one_open_once", good);
+    persist_follow();
     printf("persist_cases: %d passed, %d failed\n", npass, nfail);
     return nfail != 0;
 }
