@@ -71,7 +71,8 @@ for arch in ${ARCHES:-aarch64 x86_64}; do
   source "$HERE/../../scripts/lib/realpam.sh"
   realpam_stub "$arch" "$WORK/linkstub-$arch"
   DYN_TC="$HERE/../../scripts/toolchain/dyn" sh "$HERE/../../scripts/toolchain/dyn/gen-cargo-config.sh" "$SRC" "$arch" >/dev/null
-  sed -i "s|^rustflags = \[|rustflags = [\n  \"-L\", \"native=$WORK/linkstub-$arch\",|" "$SRC/.cargo/config.toml"
+  # libpam_misc by hand: the pam-sys crate asks for it only when the build host is Linux
+  sed -i "s|^rustflags = \[|rustflags = [\n  \"-L\", \"native=$WORK/linkstub-$arch\", \"-C\", \"link-arg=-lpam_misc\",|" "$SRC/.cargo/config.toml"
   (
     cd "$SRC"
     cargo +nightly build --release -p greetd -p fakegreet --target "$target"
