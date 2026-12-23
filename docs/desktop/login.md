@@ -164,7 +164,14 @@ stacks. Two LeandrOS-side pieces keep it working:
 
 - **Nine-field shadow records.** `unix_chkpwd` reports "no such user" for a short record, so
   the image writer emits full records and `shadowfix` (run by init once per boot) pads older
-  roots; it never adds or unlocks an account.
+  roots. A `/etc/passwd` account without a record gets one with the hash `*` (no password
+  login, not locked); an account is never unlocked.
+- **Only crypt(3) hashes.** Images older than the `$6$` hashes stored `$sha256$salt$hex`, which
+  PAM cannot verify. `shadowfix` replaces such a hash when it is the image's default password;
+  any other one is replaced at the first password login on a console (`/bin/login`) or over ssh,
+  so an account that only ever used the graphical login needs one of those once.
+- **`pam_limits` is `required`** in Alpine's session stack: `/etc/security/limits.conf` and
+  `limits.d/*.conf` apply to `su`, `sudo` and the graphical session.
 - **`pam_rundir.so`** ([ports/pam-rundir](../../ports/pam-rundir/)) fills the
   `-session optional pam_rundir.so` slot in Alpine's `base-session`, exporting
   `XDG_RUNTIME_DIR=/run/user/<uid>` when that directory exists. The `greetd` stack leaves it

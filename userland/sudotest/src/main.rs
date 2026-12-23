@@ -421,6 +421,7 @@ fn main() {
     shadow_migration_checks(&mut t);
     shadow_repair_checks(&mut t);
     chkpwd_checks(&mut t);
+    limits_checks(&mut t);
     login_checks(&mut t);
     devtty_checks(&mut t);
     su_background(&mut t);
@@ -951,6 +952,69 @@ fn shadow_repair_checks(t: &mut T) {
         t.check("missing user: second shadowfix run is a no-op", o4.code == 0 && cur() == again, &o4);
     }
     let _ = put(&orig);
+}
+
+/// (soft, hard) of a `/proc/<pid>/limits` row, as printed.
+fn limit_row(text: &str, name: &str) -> Option<(String, String)> {
+    let mut f = text.lines().find_map(|l| l.strip_prefix(name))?.split_whitespace();
+    Some((f.next()?.to_string(), f.next()?.to_string()))
+}
+
+/// pam_limits is `required` in Alpine's session stack, so an error of its
+/// getrlimit/setrlimit calls would refuse every su and sudo session. A limits.d
+/// file sets limits for leandro only; the session must open with exactly those,
+/// raise a hard limit the (unprivileged) caller had lowered, and leave root
+/// alone. The file is removed at the end.
+fn limits_checks(t: &mut T) {
+    const F: &str = "/etc/security/limits.d/zz-sudotest.conf";
+    const SHOW: &str = "cat /proc/self/limits";
+    let nofile = |o: &Out| limit_row(&o.stdout, "Max open files");
+    let pair = |s: &str, h: &str| Some((s.to_string(), h.to_string()));
+    let none = Out { code: 0, stdout: String::new(), stderr: String::new() };
+
+    // The modules of three sources (linux-pam, pam_rundir, a later fprintd) share
+    // one directory; each name must be there exactly once.
+    let mut mods: Vec<String> = std::fs::read_dir("/usr/lib/security")
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    mods.sort();
+    let n = mods.len();
+    mods.dedup();
+    let has = |m: &str| mods.iter().any(|x| x == m);
+    t.check(
+        "limits: /usr/lib/security has pam_unix, pam_limits and pam_rundir, no name twice",
+        n == mods.len() && has("pam_unix.so") && has("pam_limits.so") && has("pam_rundir.so"),
+        &none,
+    );
+
+    let before = nofile(&run(As::Root, &[SU, "leandro", "-c", SHOW], &[], ""));
+    let conf = "leandro soft nofile 1234\nleandro hard nofile 4321\nleandro - core 0\n";
+    let _ = std::fs::create_dir_all("/etc/security/limits.d");
+    let wrote = std::fs::write(F, conf).is_ok();
+    t.check("limits: limits.d is writable", wrote, &none);
+    if !wrote {
+        return;
+    }
+    let ok = |o: &Out| {
+        o.code == 0 && nofile(o) == pair("1234", "4321") && limit_row(&o.stdout, "Max core file size") == pair("0", "0")
+    };
+    let o = run(As::Root, &[SU, "leandro", "-c", SHOW], &[], "");
+    t.check("limits: su applies limits.d to the target user", ok(&o), &o);
+    let o = run(As::Root, &[SUDO, "-n", "-u", "leandro", "cat", "/proc/self/limits"], &[], "");
+    t.check("limits: sudo -u applies limits.d to the target user", ok(&o), &o);
+    let o = run(As::Root, &[SU, "root", "-c", SHOW], &[], "");
+    t.check("limits: another account's limits stay", o.code == 0 && nofile(&o).is_some() && nofile(&o) != pair("1234", "4321"), &o);
+    // The caller has a lower hard limit and no right to raise it; su has.
+    let o = run(GREETER, &["/bin/sh", "-c", "ulimit -n 256 && exec /bin/su leandro -c 'cat /proc/self/limits'"], &[], "leandro\n");
+    t.check("limits: setuid su raises the hard limit its caller had lowered", ok(&o), &o);
+    // Past nr_open: pam_limits asks for nr_open instead, the session still opens.
+    let nr = std::fs::read_to_string("/proc/sys/fs/nr_open").unwrap_or_default().trim().to_string();
+    let _ = std::fs::write(F, "leandro - nofile unlimited\n");
+    let o = run(As::Root, &[SU, "leandro", "-c", SHOW], &[], "");
+    t.check("limits: `nofile unlimited` becomes nr_open", o.code == 0 && nofile(&o) == pair(&nr, &nr), &o);
+    let gone = std::fs::remove_file(F).is_ok();
+    let o = run(As::Root, &[SU, "leandro", "-c", SHOW], &[], "");
+    t.check("limits: without the file the old limits are back", gone && before.is_some() && nofile(&o) == before, &o);
 }
 
 /// /bin/login (console/VT sessions; no PAM): a failed attempt stalls ~1 s like
