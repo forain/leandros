@@ -148,21 +148,22 @@ fn the_set_gid_step_of_an_acl_keeps_a_change_that_came_first() {
         acl.extend_from_slice(&perm.to_le_bytes());
         acl.extend_from_slice(&u32::MAX.to_le_bytes());
     }
-    let run = |first: SetAttr| {
+    let run = |start: u32, first: SetAttr| {
         let ram = RamFs::new();
         let f = ram.create(ram.root(), b"f", NewNode::Reg, 0o644, &Cx::root()).unwrap().ino;
         ram.setattr(f, &SetAttr { mask: sa::UID | sa::GID, uid: 1, gid: 9, ..SetAttr::default() }, &Cx::root()).unwrap();
-        ram.setattr(f, &mode(0o2755), &Cx::root()).unwrap();
+        ram.setattr(f, &mode(start), &Cx::root()).unwrap();
         let sv = Serve::new(Arc::new(Between { inner: ram.clone(), first: Mutex::new(Some(first)), late: true }), "/mnt");
         let (path, name) = (c"/mnt/f".as_ptr() as u64, c"system.posix_acl_access".as_ptr() as u64);
         let r = call(&sv, 1, VFS_SETXATTR, &[path, name, acl.as_ptr() as u64, acl.len() as u64, 1]);
         let a = ram.getattr(f).unwrap();
         (r, a.uid, a.gid, a.mode & 0o7777)
     };
-    assert_eq!(run(mode(0o2755)), (0, 1, 9, 0o755), "nothing came between");
-    assert_eq!(run(mode(0o600)), (0, 1, 9, 0o600));
-    assert_eq!(run(mode(0o2700)), (0, 1, 9, 0o700));
-    assert_eq!(run(SetAttr { mask: sa::UID, uid: 2, ..SetAttr::default() }), (0, 2, 9, 0o2755), "the new owner's file");
+    assert_eq!(run(0o2755, mode(0o2755)), (0, 1, 9, 0o755), "nothing came between");
+    assert_eq!(run(0o2755, mode(0o600)), (0, 1, 9, 0o600));
+    assert_eq!(run(0o2755, mode(0o2700)), (0, 1, 9, 0o700));
+    // The chown itself takes the bit only from a file that the group may execute.
+    assert_eq!(run(0o2744, SetAttr { mask: sa::UID, uid: 2, ..SetAttr::default() }), (0, 2, 9, 0o2744), "the new owner's file");
 }
 
 /// A sender that checked the rights itself is told that the file changed, and nothing is done.
@@ -200,5 +201,5 @@ fn an_acl_drops_set_gid_from_the_mode_of_that_moment() {
     assert_eq!(race_in(1, 5, 0o2755, first, set), (0, 1, 5, 0o755)); // nothing in between
     assert_eq!(race_in(1, 5, 0o2755, mode(0o600), set), (0, 1, 5, 0o600));
     assert_eq!(race_in(1, 5, 0o2755, mode(0o2700), set), (0, 1, 5, 0o700));
-    assert_eq!(race_in(1, 5, 0o2755, owner(2), set), (-1, 2, 2, 0o2755)); // given away
+    assert_eq!(race_in(1, 5, 0o2744, owner(2), set), (-1, 2, 2, 0o2744)); // given away; the chown leaves the bit without group execute
 }
