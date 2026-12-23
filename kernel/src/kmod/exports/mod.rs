@@ -441,6 +441,7 @@ ksymtab! {
     sym!("kapi_sleep_forbidden_reason", kapi_sleep_forbidden_reason),
     sym!("kapi_phys_end", kapi_phys_end),
     sym!("kapi_max_order", kapi_max_order),
+    sym!("kapi_page_reclaim_below", kapi_page_reclaim_below),
     sym!("kapi_kva_in_window", kapi_kva_in_window),
     sym!("kapi_kva_stats", kapi_kva_stats),
     sym!("kapi_atomic_alloc", kapi_atomic_alloc),

@@ -818,6 +818,7 @@ pub mod sys {
         pub fn kapi_sleep_forbidden_reason(buf: *mut u8, cap: usize) -> isize;
         pub fn kapi_phys_end() -> u64;
         pub fn kapi_max_order() -> u32;
+        pub fn kapi_page_reclaim_below(want: usize, limit: u64) -> usize;
         pub fn kapi_kva_in_window(va: usize) -> bool;
         pub fn kapi_kva_stats(out: *mut u64);
         pub fn kapi_atomic_alloc(size: usize, align: usize) -> *mut u8;

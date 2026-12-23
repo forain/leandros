@@ -165,14 +165,23 @@ pub(super) fn admit(eng: usize, key: Key, uid: u32, ring_size: u32) -> Result<()
     let ring = clamp_ring(ring_size);
     let kib = [hw::context_size(DESCS[eng].class) as u64, ring as u64].iter().map(|&s| 4usize << gt::order_for(s)).sum();
     let total = ctxslots::total(crate::kenv::mm::buddy::total_pages() * 4);
-    let mut g = CORE.lock();
-    if !LEDGER.lock().admit(eng, key, uid, kib, total) { return Err(12); }
-    let Some(c) = g.as_mut() else { return Ok(()) };
-    // In use again after its engine map was set anew: it stays.
-    c.eng[eng].dead.remove(&key);
-    if c.lrc(eng, key, ring, 0).is_ok() { return Ok(()); }
-    if !c.busy(eng, key) { LEDGER.lock().put(eng, key); }
-    Err(12)
+    // The image is one block of 128 KiB below 4 GiB. Page-cache pages there
+    // are given back in growing numbers until it is found: 1, 8 and 64 MiB.
+    let mut reclaim = [256usize, 2048, 16384].into_iter();
+    loop {
+        {
+            let mut g = CORE.lock();
+            if !LEDGER.lock().admit(eng, key, uid, kib, total) { return Err(12); }
+            let Some(c) = g.as_mut() else { return Ok(()) };
+            // In use again after its engine map was set anew: it stays.
+            c.eng[eng].dead.remove(&key);
+            if c.lrc(eng, key, ring, 0).is_ok() { return Ok(()); }
+            if !c.busy(eng, key) { LEDGER.lock().put(eng, key); }
+        }
+        // Not under CORE: this takes a while, and the other clients go on.
+        let Some(want) = reclaim.next() else { return Err(12) };
+        if crate::kenv::mm::pagecache::reclaim_below(want, gt::LOW4G) == 0 { return Err(12); }
+    }
 }
 static READY: AtomicBool = AtomicBool::new(false);
 /// Kernel VA of each engine's status-page seqno dword (0: not ready), for
