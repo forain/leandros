@@ -418,6 +418,7 @@ fn main() {
 
     pam_checks(&mut t);
     fprint_slot_checks(&mut t);
+    fprint_login_checks(&mut t);
     shadow_migration_checks(&mut t);
     shadow_repair_checks(&mut t);
     chkpwd_checks(&mut t);
@@ -966,6 +967,57 @@ fn login_checks(t: &mut T) {
     let ms = t1.elapsed().as_millis();
     t.check("login: wrong then right password logs in", ok.all().contains("Login incorrect") && ok.stdout.lines().any(|l| l.trim() == "leandro"), &ok);
     t.check(&format!("login: delay applied before the retry, took {ms} ms"), ms >= 900, &ok);
+}
+
+/// /usr/sbin/fprint-login switches the slot's line. Without the packages it must
+/// refuse and change nothing. With them (the real pam_fprintd, when it is
+/// installed, else pam_deny under its name) the right password still works in
+/// bounded time with no reader or no enrolled finger, a wrong one is refused,
+/// and `disable` gives the shipped file back. Everything is restored at the end.
+fn fprint_login_checks(t: &mut T) {
+    const TOOL: &str = "/usr/sbin/fprint-login";
+    const SLOT: &str = "/etc/pam.d/leandros-fprint";
+    const MODULE: &str = "/usr/lib/security/pam_fprintd.so";
+    const SERVICE: &str = "/usr/share/dbus-1/system-services/net.reactivated.Fprint.service";
+    let none = Out { code: 0, stdout: String::new(), stderr: String::new() };
+    let slot = || std::fs::read_to_string(SLOT).unwrap_or_default();
+    let orig = slot();
+    let there = |p: &str| std::fs::symlink_metadata(p).is_ok();
+    let (had_module, had_service) = (there(MODULE), there(SERVICE));
+    if !had_module {
+        let o = run(As::Root, &[TOOL, "enable"], &[], "");
+        t.check("fprint-login: enable refused without the module", o.code == 1 && slot() == orig, &o);
+        t.check("fprint-login: stand-in module", std::os::unix::fs::symlink("pam_deny.so", MODULE).is_ok(), &none);
+    }
+    if !had_service {
+        let o = run(As::Root, &[TOOL, "enable"], &[], "");
+        t.check("fprint-login: enable refused without the service", o.code == 1 && slot() == orig, &o);
+        let _ = std::fs::write(SERVICE, "");
+    }
+    let o = run(LEANDRO, &[TOOL, "enable"], &[], "");
+    t.check("fprint-login: only root may enable", o.code == 1 && slot() == orig, &o);
+    let o = run(As::Root, &[TOOL, "enable"], &[], "");
+    let on = slot().lines().filter(|l| l.starts_with("-auth") && l.contains("sufficient") && l.contains("pam_fprintd.so")).count();
+    t.check("fprint-login: enable turns on one `sufficient` line", o.code == 0 && on == 1, &o);
+    let o = run(LEANDRO, &[TOOL, "status"], &[], "");
+    t.check("fprint-login: status says on", o.code == 0 && o.stdout.contains(": on") && !o.stdout.contains("missing"), &o);
+    let t0 = Instant::now();
+    let o = run(LEANDRO, &[SUDO, "-k", "-S", "id"], &[], "leandro\n");
+    let s = t0.elapsed().as_secs();
+    t.check(&format!("fprint-login: right password still works ({s} s)"), o.code == 0 && o.stdout.contains("uid=0(root)") && s < 45, &o);
+    let o = run(LEANDRO, &[SUDO, "-k", "-S", "id"], &[], "wrong\n");
+    t.check("fprint-login: wrong password still refused", o.code != 0 && !o.stdout.contains("uid=0"), &o);
+    let (rc, _) = pam_try("greetd", "leandro", "leandro");
+    t.check("fprint-login: greetd still takes the password", rc == 0, &none);
+    let o = run(As::Root, &[TOOL, "disable"], &[], "");
+    t.check("fprint-login: disable gives the shipped file back", o.code == 0 && slot() == orig, &o);
+    let _ = std::fs::write(SLOT, &orig);
+    if !had_module {
+        let _ = std::fs::remove_file(MODULE);
+    }
+    if !had_service {
+        let _ = std::fs::remove_file(SERVICE);
+    }
 }
 
 /// The pluggable fingerprint slot, `/etc/pam.d/leandros-fprint`, included at the
