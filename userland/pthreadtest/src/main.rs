@@ -224,6 +224,8 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_wrfsbase_fork() { failures += 1; }
     #[cfg(target_arch = "x86_64")]
     if !test_exec_fs_base_zero() { failures += 1; }
+    #[cfg(target_arch = "x86_64")]
+    if !test_bad_return_address() { failures += 1; }
 
     puts(b"--- pthreadtest done ---\n\0".as_ptr());
     failures
@@ -494,6 +496,48 @@ unsafe fn test_exec_fs_base_zero() -> bool {
     let (a, b) = (core::ptr::addr_of!(tiny_get_fs), core::ptr::addr_of!(tiny_get_fs_end));
     let code = core::slice::from_raw_parts(a, b as usize - a as usize);
     report(b"exec_fs_base_zero\0", exec_tiny(0x40_0000, code) == Some(0))
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn print_bits(what: &[u8], bits: &[bool]) {
+    write(1, what.as_ptr(), what.len());
+    for &v in bits { write(1, if v { b"1".as_ptr() } else { b"0".as_ptr() }, 1); }
+    write(1, b"\n".as_ptr(), 1);
+}
+
+// ── A program that is sent to an address it cannot run at ───────────────────
+//
+// By a jump and by a signal handler. Each time the program gets SIGSEGV, and nobody else notices.
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn test_bad_return_address() -> bool {
+    const BAD: u64 = 0x0000_8000_0000_0000;
+    const SYS_SIGACTION: i64 = 13;
+    const SYS_KILL: i64 = 62;
+    const SIGUSR1: u64 = 10;
+    const SIGSEGV: i32 = 11;
+    let killed = |pid: i32| {
+        let mut st: i32 = -1;
+        pid > 0 && waitpid(pid, &mut st, 0) == pid && st & 0x7f == SIGSEGV
+    };
+    // handler, flags (SA_RESTORER), restorer, mask
+    let act: [u64; 4] = [BAD, 0x0400_0000, BAD, 0];
+
+    let pid = fork();
+    if pid == 0 { core::arch::asm!("jmp {}", in(reg) BAD, options(noreturn)); }
+    let jump = killed(pid);
+
+    let pid = fork();
+    if pid == 0 {
+        syscall(SYS_SIGACTION, SIGUSR1, act.as_ptr(), 0u64, 8u64);
+        syscall(SYS_KILL, raw2(ids::GETPID, 0, 0), SIGUSR1);
+        syscall(231, 0u64);
+    }
+    let handler = killed(pid);
+
+    let ok = jump && handler;
+    if !ok { print_bits(b"[bad_return_address] jump/handler: ", &[jump, handler]); }
+    report(b"bad_return_address\0", ok)
 }
 
 /// A system call that touches no thread-local (libc's wrapper writes errno).

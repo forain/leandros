@@ -547,6 +547,8 @@ kthread_trampoline:
     mov   rdx, rax
     shr   rdx, 32
     mov   ecx, 0xC0000100
+.global \name\()_fs_load
+\name\()_fs_load:
     wrmsr
 .endif
 
@@ -636,6 +638,6 @@ iret_to_user:
     mov ax, 0x1B
     mov ds, ax
     mov es, ax
-    iretq
+    jmp iretq_to_user
 .size iret_to_user, .-iret_to_user
 "#);

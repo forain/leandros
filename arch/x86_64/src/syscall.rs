@@ -82,7 +82,9 @@ const MAX_CPUS:   usize = sched::MAX_CPUS;
 /// `mov gs:[16]`. In ring 3 `GS_BASE` is the user's and `KERNEL_GS_BASE` is
 /// this block; `swapgs` on entry puts it back. The only ring-0 windows with
 /// user GS are `syscall_entry` before its `swapgs` and `restore_user_gs` ..
-/// `iretq`; NMI/#MC/#DF can land there and use `arch_cpu_id_paranoid`.
+/// `iretq`; NMI/#MC/#DF can land there and use `arch_cpu_id_paranoid`. A fault
+/// of the `iretq` itself is told by its address (`fault_common_asm`): every
+/// return to ring 3 but `sysretq` and the NMI handler's own ends at `iretq_to_user`.
 #[repr(C, align(32))]
 struct PerCpuSyscall {
     kernel_stack_top: u64,
@@ -193,36 +195,52 @@ pub fn init() {
     init_per_cpu(0);
 }
 
-/// Re-establish the user-mode GS invariant for the **current** CPU:
-/// `KERNEL_GS_BASE = &PER_CPU[cpu]` (consumed by the next entry `swapgs`)
-/// and `GS_BASE = 0` (user GS).
-///
-/// Every kernel→user transition must run this instead of a bare exit
-/// `swapgs`.  A bare `swapgs` pair is only correct if entry and exit execute
-/// on the same CPU — but on SMP a task that blocks mid-syscall or mid-IRQ
-/// can resume on a *different* CPU, and its exit `swapgs` would then corrupt
-/// that CPU's GS/KERNEL_GS pair (leaving KERNEL_GS_BASE=0 in user mode; the
-/// next syscall faults on `mov gs:[8], rsp`).  Writing both MSRs from the
-/// live CPU index makes the exit path migration-proof.
-///
-/// Interrupts are disabled first so a preemption can't migrate this task
-/// between reading the CPU index and the `iretq`/`sysret` that follows.
-#[no_mangle]
-pub unsafe extern "C" fn restore_user_gs() {
-    core::arch::asm!("cli", options(nomem, nostack));
-    // Ring-0 GS_BASE is always this CPU's block (see PerCpuSyscall), so a
-    // `swapgs` leaves GS_BASE = the stale KERNEL_GS_BASE and puts this CPU's
-    // block into KERNEL_GS_BASE, whatever the entry CPU or path was. One
-    // `wrgsbase` (CR4.FSGSBASE, lib.rs) then installs the user GS: no
-    // `wrmsr` (each one serializing and slow) on any exit.
-    let cpu = crate::smp::arch_cpu_id().min(MAX_CPUS - 1);
-    let ug = USER_GS[cpu].load(core::sync::atomic::Ordering::Relaxed);
-    core::arch::asm!(
-        "swapgs",
-        "wrgsbase {ug}",
-        ug = in(reg) ug,
-        options(nomem, nostack)
-    );
+// Re-establish the user-mode GS invariant for the **current** CPU:
+// `KERNEL_GS_BASE = &PER_CPU[cpu]` (consumed by the next entry `swapgs`)
+// and `GS_BASE = 0` (user GS).
+//
+// Every kernel→user transition must run this instead of a bare exit
+// `swapgs`.  A bare `swapgs` pair is only correct if entry and exit execute
+// on the same CPU — but on SMP a task that blocks mid-syscall or mid-IRQ
+// can resume on a *different* CPU, and its exit `swapgs` would then corrupt
+// that CPU's GS/KERNEL_GS pair (leaving KERNEL_GS_BASE=0 in user mode; the
+// next syscall faults on `mov gs:[8], rsp`).  Writing both MSRs from the
+// live CPU index makes the exit path migration-proof.
+//
+// Interrupts are disabled first so a preemption can't migrate this task
+// between reading the CPU index and the `iretq`/`sysret` that follows.
+//
+// In assembly so that the one instruction that loads the user's value has a
+// name (`user_gs_load`): `fault_common_asm` recognises a fault on it. Clobbers
+// rax and rcx only.
+//
+// Ring-0 GS_BASE is always this CPU's block (see PerCpuSyscall), so a `swapgs`
+// leaves GS_BASE = the stale KERNEL_GS_BASE and puts this CPU's block into
+// KERNEL_GS_BASE, whatever the entry CPU or path was. One `wrgsbase`
+// (CR4.FSGSBASE, lib.rs) then installs the user GS: no `wrmsr` (each one
+// serializing and slow) on any exit. gs:[16] is below MAX_CPUS (`set_cpu_gs`).
+core::arch::global_asm!(r#"
+.section .text, "ax", @progbits
+.global restore_user_gs
+.type   restore_user_gs, @function
+restore_user_gs:
+    cli
+    mov   rax, gs:[16]
+    lea   rcx, [rip + LEANDROS_USER_GS]
+    mov   rax, [rcx + rax * 8]
+    swapgs
+.global user_gs_load
+user_gs_load:
+    wrgsbase rax
+    ret
+.size restore_user_gs, .-restore_user_gs
+"#);
+
+/// The entry stack top of this CPU's current task (`gs:[0]`).
+pub fn syscall_stack_top() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mov {}, gs:[0]", out(reg) v, options(nostack, readonly, preserves_flags)); }
+    v
 }
 
 /// `x86.sysret=0` clears this: every syscall exit then takes the `iretq`
@@ -241,6 +259,7 @@ pub extern "C" fn arch_set_sysret(on: bool) {
 /// user mode; the scheduler sets it at dispatch. wasm2c's "segue" sandboxes
 /// (Firefox's RLBox libraries on x86-64) keep their linear-memory base in GS
 /// and abort when ARCH_SET_GS fails.
+#[export_name = "LEANDROS_USER_GS"]
 static USER_GS: [core::sync::atomic::AtomicU64; MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_CPUS];
 
@@ -443,7 +462,7 @@ syscall_entry:
     mov   rsp, [rsp + 24]         // user RSP
     sysretq
 9:
-    iretq
+    jmp   iretq_to_user
 
 // ── fork_ret_to_user — first entry into a child process after fork ───────
 //
@@ -483,7 +502,7 @@ fork_ret_to_user:
     pop   rcx             // restore user RIP
     pop   r11             // restore user RFLAGS
     // GS already restored by restore_user_gs at function entry.
-    iretq
+    jmp   iretq_to_user
 
 // ── arch_execve_return — drop into user space at a new entry / stack ──────
 //
@@ -533,7 +552,7 @@ arch_execve_return:
     xor   r14, r14
     xor   r15, r15
     // GS already restored by restore_user_gs at function entry.
-    iretq
+    jmp   iretq_to_user
 "#);
 
 extern "C" {
