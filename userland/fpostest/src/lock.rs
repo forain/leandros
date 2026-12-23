@@ -374,6 +374,30 @@ pub fn posix_close(o: &mut Out, dir: &str) {
     let mut st = 0;
     unsafe { waitpid(k, &mut st, 0); }
     o.say(r == EDEADLK && st == 0, &format!("{dir} lockclose"), "", format!("a wait for each other: errno {r} (EDEADLK is {EDEADLK}), the other one ended with {st:#x}"));
+    // a process with this descriptor table is killed while it waits for a lock of the child: then nobody here waits for that
+    let k = unsafe { fork() };
+    if k == 0 {
+        unsafe { alarm(60); }
+        set(f, F_WRLCK, 0, 20, 10);
+        unsafe { write(go[1], b"x".as_ptr(), 1); }
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let r = setlkw(0); // until the parent unlocks
+        unsafe { _exit(r); }
+    }
+    set(f, F_WRLCK, 0, 0, 10);
+    unsafe {
+        read(go[0], x.as_mut_ptr(), 1);
+        let s = syscall(SYS_CLONE, CLONE_FILES | SIGCHLD, 0usize, 0usize, 0usize, 0usize) as i32;
+        if s == 0 { alarm(60); setlkw(20); _exit(0); }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        kill(s, 9);
+        waitpid(s, &mut st, 0);
+    }
+    let killed = st;
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    set(f, F_UNLCK, 0, 0, 10);
+    unsafe { waitpid(k, &mut st, 0); }
+    o.say(killed == 9 && st == 0, &format!("{dir} lockclose"), "", format!("a waiter that was killed ({killed:#x}) is no reason for EDEADLK: {st:#x}"));
     // F_OFD_GETLK for F_UNLCK tells the description's own locks (Linux 6.6; EINVAL before)
     let ofd = |cmd: i32, ty: i16, start: i64, len: i64| { let mut l = Flk { ty, whence: 0, start, len, pid: 0 }; let r = unsafe { fcntl(f, cmd, &mut l as *mut Flk) }; if r < 0 { (-errno(), 0, 0, 0) } else { (l.ty as i32, l.start, l.len, l.pid) } };
     ofd(37, F_WRLCK, 5, 10);
@@ -420,6 +444,25 @@ pub fn any(o: &mut Out, dir: &str) {
     say(if unsafe { flock(-1, 0) } < 0 { -errno() } else { 0 }, -EINVAL, "no operation, no descriptor");
     say(set(r, F_WRLCK, 0, 0, 0), -EBADF, "exclusive fcntl lock on the read end of a pipe");
     say(set(w, F_WRLCK, 0, 0, 0), 0, "and on the write end");
+    // two holders of a shared lock both want an exclusive one: the shared lock goes before the wait, and when it is refused
+    let up = std::time::Instant::now();
+    let kid = unsafe { fork() };
+    let f = opn(dir, O_RDONLY);
+    unsafe { flock(d, 8); flock(e, 8); flock(f, 1); }
+    std::thread::sleep(std::time::Duration::from_millis(300)); // both have the shared one
+    if kid == 0 { unsafe { alarm(20); let r = lk(f, "flock", true, true); std::thread::sleep(std::time::Duration::from_millis(100)); _exit(-r) } }
+    let r = lk(f, "flock", true, true);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    unsafe { flock(f, 8); }
+    let mut st = 0;
+    unsafe { waitpid(kid, &mut st, 0); }
+    say((r != 0 || st != 0 || up.elapsed().as_secs() > 10) as i32, 0, "two shared locks that become exclusive ones");
+    unsafe { flock(f, 1); flock(d, 1); }
+    let r = ex(f);
+    unsafe { flock(d, 8); }
+    say((r == -EAGAIN && ex(d) == 0) as i32, 1, "a refused exclusive lock takes the shared one with it");
+    unsafe { flock(d, 8); close(f); }
+    ex(e);
     // a wait ends when the last descriptor of the holder goes
     let kid = unsafe { fork() };
     if kid == 0 {

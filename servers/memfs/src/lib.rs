@@ -1250,8 +1250,9 @@ impl fscore::fast::FastFs for MemFast {
         let Some(n) = s.nodes.get_mut(&ino) else { return -9 };
         if n.seals & SEAL_SEAL != 0 { return -1; }
         // Linux: sealing an executable file's execute bits seals its contents too (W^X).
-        let implied = if bits & SEAL_EXEC != 0 && n.attr.mode & 0o111 != 0 { SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_FUTURE_WRITE } else { 0 };
-        n.seals |= bits | implied;
+        let all = fscore::fast::SEAL_CONTENTS;
+        if bits & SEAL_EXEC != 0 && n.attr.mode & 0o111 != 0 && bits & all != all { return fscore::fast::SEALS_MORE; }
+        n.seals |= bits;
         0
     }
     fn deny_map(&self, port: u32, file_id: u64, shared_write: bool) -> bool {

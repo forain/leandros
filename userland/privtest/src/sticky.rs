@@ -64,22 +64,34 @@ unsafe fn guarded(d: &Dir, who: &str, own: &str, others: &str) {
         t(bf!(48, "fifo_creat_{}_ok", w).s(), try_open(n(o, "p").p(), O_RDWR | O_NONBLOCK | O_CREAT), 0);
     }
 }
-/// The user's own link gives way to another one of the user's again and again: nothing is refused.
-unsafe fn swapped(d: &Dir) {
+/// openat2(2) with RESOLVE_NO_MAGICLINKS, which walks the path by itself: 0, or -1 with errno.
+unsafe fn try_open2(p: *const u8) -> i64 {
+    let how = [O_RDONLY as u64, 0, 2];
+    let fd = sc(437, [-100, p as i64, how.as_ptr() as i64, 24, 0, 0]) as i32;
+    if fd >= 0 { close(fd); 0 } else { -1 }
+}
+/// The user's own link gives way to another one of the user's, or to a file, again and again: nothing is refused.
+unsafe fn swapped(d: &Dir, tag: &str) {
     let (l, t) = (d.f("ux"), d.f("uy"));
     symlink(b"../target\0".as_ptr(), l.p());
     let p = fork();
     if p == 0 {
         for i in 0..2000 {
-            symlink(if i % 2 == 0 { b"../inside/file\0".as_ptr() } else { b"../target\0".as_ptr() }, t.p());
+            if i % 3 == 2 { let fd = open(t.p(), O_CREAT | O_WRONLY | O_EXCL, 0o600u32); if fd >= 0 { close(fd); } }
+            else { symlink(if i % 3 == 0 { b"../inside/file\0".as_ptr() } else { b"../target\0".as_ptr() }, t.p()); }
             rename(t.p(), l.p());
         }
         _exit(0);
     }
-    let (mut st, mut bad) = (0, 0);
-    while waitpid(p, &mut st, 1) == 0 { if try_open(l.p(), O_RDONLY) != 0 { bad = errno(); } }
-    set_errno(bad);
-    want(d, "swapped_own_link_ok", if bad == 0 { 0 } else { -1 }, 0);
+    let (mut st, mut bad, mut bad2) = (0, 0, 0);
+    while waitpid(p, &mut st, 1) == 0 {
+        if try_open(l.p(), O_RDONLY) != 0 { bad = errno(); }
+        if try_open2(l.p()) != 0 { bad2 = errno(); }
+    }
+    for (what, e) in [("open", bad), ("openat2", bad2)] {
+        set_errno(e);
+        want(d, bf!(64, "swapped_{}{}_ok", tag, what).s(), if e == 0 { 0 } else { -1 }, 0);
+    }
     unlink(l.p());
     unlink(t.p());
 }
@@ -131,10 +143,18 @@ unsafe fn guarded_user(a: *mut c_void) {
     symlink(b"od/.\0".as_ptr(), z.p());
     want(s, "through_other_in_own_link_ok", try_open(z.p(), O_RDONLY), 0);
     unlink(z.p());
-    swapped(s);
+    swapped(s, "");
     sysctls(s);
     let k = bf!(64, "/proc/sys/fs/protected_{}", NAMES[0].0);
     want(&ds[0], "sysctl_read_user_eacces", try_open(k.p(), O_RDONLY), EACCES);
+}
+
+/// The same as the user in a mount namespace.
+unsafe fn swapped_ns(a: *mut c_void) {
+    let d = &*(a as *const Dir);
+    if unshare(0x20000) != 0 { skip(bf!(96, "sticky_{}_swapped_ns", d.tag.s()).s(), "no mount namespace"); return; }
+    if drop_to(u(), g()) < 0 { out!("sticky: FAIL (drop)\n"); add_fail(1); return; }
+    swapped(d, "ns_");
 }
 
 /// A file mounted alone: the directory of its mount point counts, not the one it is in.
@@ -198,6 +218,7 @@ unsafe fn cases_in(base: &str, fs: &str) {
     add_fail(in_child(guarded_user, &ds as *const _ as *mut c_void));
     // Root is no exception.
     let s = &ds[0];
+    add_fail(in_child(swapped_ns, s as *const _ as *mut c_void));
     want(s, "root_follow_other_eacces", try_open(s.f("ol").p(), O_RDONLY), EACCES);
     want(s, "root_creat_other_eacces", try_open(s.f("of").p(), O_RDWR | O_CREAT), EACCES);
     want(s, "root_create_through_other_eacces", try_open(s.f("on").p(), O_CREAT | O_WRONLY), EACCES);

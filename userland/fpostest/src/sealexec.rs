@@ -15,6 +15,7 @@ const SHRINK_GROW_WRITE: i32 = 2 | 4 | 8;
 const FUTURE_WRITE: i32 = 0x10;
 const EXEC: i32 = 0x20;
 const EPERM: i32 = 1;
+const EBUSY: i32 = 16;
 const EINVAL: i32 = 22;
 
 extern "C" { fn memfd_create(name: *const std::ffi::c_char, fl: u32) -> i32; }
@@ -43,6 +44,17 @@ pub fn run(o: &mut Out) {
     if let Ok(f) = new(MFD_ALLOW_SEALING) {
         let got = vec![err(f.write_all_at(b"x", 0)), chmod(&f, 0o755), add(&f, EXEC), chmod(&f, 0o644), chmod(&f, 0o555), mode(&f) as i32, err(f.write_all_at(b"y", 0)), err(f.set_len(9)), seals(&f)];
         say("executable file", got, vec![0, 0, 0, EPERM, 0, 0o555, EPERM, EPERM, EXEC | SHRINK_GROW_WRITE | FUTURE_WRITE]);
+    }
+    // Those seals are for a file without a writable shared mapping, like F_SEAL_WRITE alone.
+    if let Ok(f) = new(MFD_ALLOW_SEALING) {
+        let mut got = vec![chmod(&f, 0o755), err(f.set_len(4096))];
+        unsafe {
+            let m = mmap(std::ptr::null_mut(), 4096, 3, 1, f.as_raw_fd(), 0);
+            got.extend([(m as isize == -1) as i32, add(&f, EXEC), seals(&f), chmod(&f, 0o755)]);
+            munmap(m, 4096);
+        }
+        got.extend([add(&f, EXEC), seals(&f)]);
+        say("executable file with a writable mapping", got, vec![0, 0, 0, EBUSY, 0, 0, 0, EXEC | SHRINK_GROW_WRITE | FUTURE_WRITE]);
     }
     // Without the seal nothing of this applies.
     if let Ok(f) = new(MFD_ALLOW_SEALING) {

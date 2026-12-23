@@ -6405,13 +6405,15 @@ pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
         // A bind root swapped for a link must fail before that link is followed.
         bindpin_verify(ns, x.mnt_id)?;
         if let Some(mut t) = backing_readlink(&x.backing) {
+            let mut link = true;
             if last {
                 let dir = if save == 0 { &b"/"[..] } else { &cur[..save] };
-                if let Some(d) = mnt::translate(ns, dir) { link_follow_check(&d.backing, &x.backing, &mut t)?; }
+                if let Some(d) = mnt::translate(ns, dir) { link = link_follow_check(&d.backing, &x.backing, &mut t)?; }
             }
             hops += 1;
             if hops > SYMLINK_MAX_HOPS { return Err(-40); }
             cur.truncate(save);
+            if !link { todo.push(c); continue; }
             if t.first() == Some(&b'/') {
                 if ns != own {
                     if own == 0 {
@@ -6458,16 +6460,17 @@ fn meta_at(p: &[u8]) -> Option<(xattr::FileMeta, (u64, u64))> {
 
 /// fs.protected_symlinks for the link `link`, last component of a path, in directory `dir` (backing paths): EACCES (negative)
 /// when the calling task may not follow it. `target` becomes that of the link whose owner was judged: another link may have
-/// taken the place of the one it was read from.
-pub fn link_follow_check(dir: &[u8], link: &[u8], target: &mut Vec<u8>) -> Result<(), i32> {
-    let Some((d, _)) = meta_at(dir).filter(|d| xattr::follow_guarded(d.0.mode)) else { return Ok(()) };
+/// taken the place of the one it was read from. False: something else has, look at the name again.
+pub fn link_follow_check(dir: &[u8], link: &[u8], target: &mut Vec<u8>) -> Result<bool, i32> {
+    let Some((d, _)) = meta_at(dir).filter(|d| xattr::follow_guarded(d.0.mode)) else { return Ok(true) };
     let c = cred_of(sched::current_pid());
     for _ in 0..40 {
         let Some((l, id)) = meta_at(link) else { return Err(-2) };
+        if l.mode & 0o170000 != 0o120000 { return Ok(false); }
         if xattr::follow_denied(&d, l.uid, &c) { return Err(-13); }
         let now = readlink_at(link, 4096);
         if !meta_at(link).map_or(false, |(m, i)| i == id && m.uid == l.uid) { continue; }
-        if let Some(t) = now { *target = t; return Ok(()); }
+        if let Some(t) = now { *target = t; return Ok(true); }
     }
     Err(-13)
 }
@@ -14624,19 +14627,20 @@ fn posix_locks_closed(kind: &VnodeKind, files: u64) {
 /// Get a lock: `try_grant` is the attempt, `Some` its reply. With `wait` the
 /// task parks between attempts, without the file (`hold`). `try_grant` runs once
 /// before parking and once after the park is published, so a release between the
-/// two cannot be missed (the release wakes the published park). A signal ends the
-/// wait (Linux: -ERESTARTSYS).
+/// two cannot be missed (the release wakes the published park). A signal, or the
+/// stop or end of the process, ends the wait (Linux: -ERESTARTSYS).
 fn lock_get(key: LockKey, hold: FileRef, wait: bool, mut try_grant: impl FnMut() -> Option<Message>) -> Message {
     const ERESTARTSYS: i32 = -512;
     if let Some(m) = try_grant() { return m; }
     drop(hold);
     if !wait { return err_reply(-11); } // EAGAIN
+    let ends = || sched::has_deliverable_signal() || sched::signal::stop_or_exit_pending();
     loop {
-        if sched::has_deliverable_signal() { return err_reply(ERESTARTSYS); }
+        if ends() { return err_reply(ERESTARTSYS); }
         sched::block_on_poll_prepare_tag(sched::monotonic_ns() + LOCK_WAIT_BACKSTOP_NS,
                                          &sched::PollTag::keyed(&[lock_wake_key(key)], 0));
         if let Some(m) = try_grant() { sched::block_on_poll_cancel(); return m; }
-        if sched::has_deliverable_signal() { sched::block_on_poll_cancel(); return err_reply(ERESTARTSYS); }
+        if ends() { sched::block_on_poll_cancel(); return err_reply(ERESTARTSYS); }
         sched::block_on_poll_commit();
         if let Some(m) = try_grant() { return m; }
     }
@@ -14802,6 +14806,11 @@ fn handle_flock(pid: u32, fd: usize, op: u32) -> Message {
     flock_on(pid, e, hold, op)
 }
 
+/// Thread `tid` has ended. When it was killed while it waited for a lock it did not come back to say so.
+pub fn lock_waiter_gone(tid: u32) {
+    if LOCKS_LIVE.load(atomic::Ordering::Acquire) != 0 { with_locks(|t| t.wait_over(tid)); }
+}
+
 /// flock(2) on a socket, whose description `ofd` the net server keeps (None: not open).
 pub fn flock_sock(pid: u32, ofd: Option<u32>, op: u32) -> isize {
     let e = ofd.map(|ofd| FdEntry { kind: VnodeKind::SockAlias { sock: 0 }, flags: 2, in_use: true, ofd });
@@ -14829,8 +14838,10 @@ fn flock_on(pid: u32, e: Option<FdEntry>, hold: FileRef, op: u32) -> Message {
     if !ofd::mark_watched(ofd) { return err_reply(-9); }
 
     let try_grant = || -> Option<Message> {
-        // A conversion replaces the holder's own lock (EX -> SH releases).
-        let set = with_locks(|t| if t.conflict(&me, 0, u64::MAX, exclusive).is_some() { None } else { Some(t.set(&me, 0, u64::MAX, Some(exclusive))) })?;
+        // A conversion replaces the holder's own lock (EX -> SH releases). As on Linux that one goes first, also when the new
+        // one has to wait or is refused: two holders of a shared lock that both want an exclusive one would wait for ever.
+        let set = with_locks(|t| if t.conflict(&me, 0, u64::MAX, exclusive).is_some() { Err(t.drop_owner(&me)) } else { Ok(t.set(&me, 0, u64::MAX, Some(exclusive))) });
+        let set = match set { Ok(s) => s, Err(dropped) => { if dropped { locks_released(key); } return None; } };
         let Ok(freed) = set else { return Some(err_reply(-37)) }; // ENOLCK
         if freed { locks_released(key); }
         lock_owner_check(ofd);
@@ -14946,29 +14957,19 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
             if !mode_allows(&kind, tbl.fds[fd].flags, true) { return err_reply(-1); } // EPERM: not open for writing
             let _held = FileRef::new(tbl.fds[fd], tbl.multi); // seals are for ever: never on another file
             drop(tbls);
-            // F_SEAL_WRITE is refused while a shared mapping is or may become writable; none is made until it is set.
-            let _gate = match seal_gate(&kind, arg as u32) { Ok(g) => g, Err(e) => return err_reply(e) };
-            if let VnodeKind::TmpFile { idx, .. } = kind {
-                let tmp = TMP_FILES.lock(); // no chmod meanwhile
-                let mut vmos = TMP_VMOS.lock();
-                match vmos[idx].as_mut() {
-                    Some(vmo) if vmo.is_memfd => {
-                        // Linux memfd_add_seals: no new seals once F_SEAL_SEAL is
-                        // set; unknown bits are EINVAL.
-                        if arg as u32 & !F_SEAL_KNOWN != 0 { return err_reply(-22); }
-                        if vmo.seals & F_SEAL_SEAL != 0 { return err_reply(-1); } // EPERM
-                        // Linux: sealing an executable file's execute bits seals its contents too (W^X).
-                        let implied = if arg as u32 & F_SEAL_EXEC != 0 && tmp[idx].mode as u32 & 0o111 != 0 {
-                            F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE
-                        } else { 0 };
-                        vmo.seals |= arg as u32 | implied; ok_reply()
-                    }
-                    _ => err_reply(-22), // EINVAL — not a memfd
-                }
-            } else if let VnodeKind::MountedFile { port, file_id } = kind {
-                let r = fscore::fast::add_seals(port, file_id as u64, arg as u32);
-                if r == 0 { ok_reply() } else { err_reply(r as i32) }
-            } else { err_reply(-22) }
+            let mut bits = arg as u32;
+            loop {
+                // F_SEAL_WRITE is refused while a shared mapping is or may become writable; none is made until it is set.
+                let _gate = match seal_gate(&kind, bits) { Ok(g) => g, Err(e) => return err_reply(e) };
+                let r = match kind {
+                    VnodeKind::TmpFile { idx, .. } => tmp_add_seals(idx, bits),
+                    VnodeKind::MountedFile { port, file_id } => fscore::fast::add_seals(port, file_id as u64, bits) as i32,
+                    _ => -22,
+                };
+                // F_SEAL_EXEC of an executable file: with the seals of its contents, and those through the gate.
+                if r == fscore::fast::SEALS_MORE as i32 && bits & fscore::fast::SEAL_CONTENTS != fscore::fast::SEAL_CONTENTS { bits |= fscore::fast::SEAL_CONTENTS; continue; }
+                return if r == 0 { ok_reply() } else { err_reply(r) };
+            }
         }
         F_GET_SEALS => {
             let kind = tbl.fds[fd].kind;
@@ -14986,6 +14987,22 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
         }
         _ => ok_reply(), // silently ignore unknown fcntl
     }
+}
+
+/// Add seals to the memfd in tmpfs slot `idx`: 0, a negative errno, or `SEALS_MORE` (see there).
+fn tmp_add_seals(idx: usize, bits: u32) -> i32 {
+    let tmp = TMP_FILES.lock(); // no chmod meanwhile
+    let mut vmos = TMP_VMOS.lock();
+    let Some(vmo) = vmos[idx].as_mut().filter(|v| v.is_memfd) else { return -22 }; // EINVAL: not a memfd
+    // Linux memfd_add_seals: unknown bits are EINVAL, and nothing is added after F_SEAL_SEAL.
+    if bits & !F_SEAL_KNOWN != 0 { return -22; }
+    if vmo.seals & F_SEAL_SEAL != 0 { return -1; }
+    // Linux: sealing an executable file's execute bits seals its contents too (W^X).
+    if bits & F_SEAL_EXEC != 0 && tmp[idx].mode as u32 & 0o111 != 0 && bits & fscore::fast::SEAL_CONTENTS != fscore::fast::SEAL_CONTENTS {
+        return fscore::fast::SEALS_MORE as i32;
+    }
+    vmo.seals |= bits;
+    0
 }
 
 /// Counted up when [`SEAL_LOCK`] is taken to look for writable mappings and again when the seal is set: odd meanwhile.
