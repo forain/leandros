@@ -32,6 +32,8 @@ pub trait PowerEnv {
     fn fw_domain(&mut self, _domain: u32, _on: bool) -> Option<u32> { None }
     /// `v3d.pwr=nogate`: skip the GRAFX island-bits requirement in `pm_confirm`.
     fn relaxed_gate(&mut self) -> bool { false }
+    /// `v3d.pwr=rst`: when `SMS_*_CS.INTERRUPT` survives the SMS reset, pulse V3DRSTN (see `rst_pulse`).
+    fn rst_pulse_allowed(&mut self) -> bool { false }
     fn delay_us(&mut self, us: u32);
     fn now_us(&mut self) -> u64;
 }
@@ -141,6 +143,8 @@ pub struct ProbeReport {
     pub sms_post: [u32; 2],
     /// REE/TEE after trying to clear INTERRUPT (zero when it was not set).
     pub sms_clr: [u32; 2],
+    /// REE/TEE after the V3DRSTN pulse (`None`: not pulsed).
+    pub sms_rst: Option<[u32; 2]>,
     /// Firmware V3D domain reply (`NO_FW_DOMAIN` = step skipped or no reply), and PM_GRAFX
     /// right before / after it.
     pub fw_dom: u32,
@@ -365,6 +369,25 @@ pub fn gmp_quiesce<R: V3dRegs, E: PowerEnv>(regs: &R, env: &mut E) {
     }
 }
 
+/// Resets the whole block, SMS included, the way Linux does it (`v3d_reset_v3d` -> reset controller
+/// `BCM2835_RESET_V3D` -> bcm2835-power `asb_power_off` + `asb_power_on` of GRAFX_V3D: V3DRSTN low,
+/// then high; the 2712 has no ASB bridge to stop first). An SMS reset is done *by* the SMS and keeps
+/// its own `INTERRUPT` state, which is what holds SPI 281; V3DRSTN is outside it. The GMP must be
+/// quiet (`gmp_quiesce`) and nothing may touch the V3D while the reset is low. Leaves the SMS reset
+/// and idle, like the first pass.
+fn rst_pulse<R: V3dRegs, E: PowerEnv>(regs: &R, env: &mut E, rep: &mut ProbeReport) -> Result<u32, PowerError> {
+    let v = env.pm_r(PM_GRAFX_2712) & 0x00ff_ffff;
+    env.pm_w(PM_GRAFX_2712, PM_PASSWORD | (v & !PM_V3DRSTN));
+    env.delay_us(10);
+    env.pm_w(PM_GRAFX_2712, PM_PASSWORD | (v | PM_V3DRSTN));
+    env.delay_us(10);
+    pm_confirm(env, rep)?;
+    sms_power_on(regs, env)?;
+    let ree = sms_reset(regs, env)?;
+    rep.sms_rst = Some([ree, regs.sms_r(SMS_TEE_CS)]);
+    Ok(ree)
+}
+
 /// The whole phase-A bring-up. On success the block is powered, clocked,
 /// reset and identified; on failure nothing past the failing step ran.
 pub fn power_on<R: V3dRegs, E: PowerEnv>(regs: R, env: &mut E) -> Result<(V3d<R>, ProbeReport), (PowerError, ProbeReport)> {
@@ -387,6 +410,12 @@ pub fn power_on<R: V3dRegs, E: PowerEnv>(regs: R, env: &mut E) -> Result<(V3d<R>
                 regs.sms_w(SMS_REE_CS, SMS_INTERRUPT);
                 regs.sms_w(SMS_TEE_CS, SMS_INTERRUPT);
                 rep.sms_clr = [regs.sms_r(SMS_REE_CS), regs.sms_r(SMS_TEE_CS)];
+                if (rep.sms_clr[0] | rep.sms_clr[1]) & SMS_INTERRUPT != 0 && env.rst_pulse_allowed() {
+                    match rst_pulse(&regs, env, &mut rep) {
+                        Ok(v) => rep.sms_state = sms_state(v),
+                        Err(e) => return Err((e, rep)),
+                    }
+                }
             }
         }
         Err(e) => return Err((e, rep)),

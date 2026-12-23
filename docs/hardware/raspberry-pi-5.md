@@ -735,6 +735,7 @@ a real `SUBMIT_CL` queue (out-of-memory binner overflow, hang reset, multi-sync)
   `0x706d` (`POWUP|ISPOW|ISFUNC`, `POWOK` and `MRDONE` clear) with V3D answering behind it. The gate now
   requires the three bits that are set. The firmware's `SET_DOMAIN_STATE` is rejected on this board
   (`BadCode`); `v3d.pwr=fw` (off by default) tries it and `v3d.pwr=nogate` skips the island check.
+  `v3d.pwr=rst` (off by default, not yet tried on the board) resets the whole block through PM `V3DRSTN`, as Linux's reset controller does, when the SMS keeps its interrupt (SPI 281) asserted after its own reset; the boot log then has `[v3d] sms rst`.
 - **Mesa `v3d` renders GLES on the Pi** (`pigpu2`). It had fallen back to softpipe because the Pi root still
   carried the virtio-pci sysfs identity for card0/renderD128 and `pi-sync` skips `/sys/dev/char/226:*`.
   `scripts/pi-v3d-sysfs.sh` rewrites the identity to a platform device once per root. `es31test --fbo`
