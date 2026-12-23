@@ -3328,9 +3328,13 @@ impl AddressSpace {
     /// frame is released, so no CPU can reach a frame after it is reused.
     pub fn drop_pages(&mut self, at: usize, end: usize, width: &mut usize, discard: bool) -> usize {
         let select = if discard { VmaRegion::discardable } else { VmaRegion::strippable };
-        let Some((lo, hi)) = self.walk_window(at, end, width, select) else { return end };
+        let window = self.walk_window(at, end, width, select);
+        // The parts passed over too: a hypervisor may still map there what left the VMA another way (a hole punched into the
+        // file), or a page of a VMA that keeps its own. Before the first frame goes, also for a munmap.
+        let told = window.map_or(end, |(_, hi)| hi);
+        notify_range_invalidate(self.page_table_root, at, told.saturating_sub(at));
+        let Some((lo, hi)) = window else { return end };
         self.update_hiwater();
-        notify_range_invalidate(self.page_table_root, lo, hi - lo);
         let pt = self.page_table_root;
         let mut next = hi;
         let mut left = WALK_BUDGET;
@@ -3767,12 +3771,18 @@ impl AddressSpace {
         let mut total = 0usize;
         let mut small = [0usize; 64];
         for i in 0..self.regions.len() {
-            let Some(cow_from) = self.regions[i].as_ref().filter(|r| r.lazy && r.lazy_count != 0).and_then(&sel) else { continue };
+            let Some(cow_from) = self.regions[i].as_ref().filter(|r| r.lazy).and_then(&sel) else { continue };
             if !peak_noted { self.update_hiwater(); peak_noted = true; }
             let r = self.regions[i].as_mut().unwrap();
             let base = r.file_off;
             // An ELF segment's pages past its file extent are BSS, not file.
             let extent = if r.vmo != 0 { u64::MAX } else { r.file_len };
+            // A hypervisor lets go of these pages as well, or its guest would go on with the bytes the file lost. Also when
+            // none is resident: a write fault may have dropped a stale one already.
+            let size = (r.end - r.start) as u64;
+            let (first, last) = (from.saturating_sub(base).min(size) as usize & !(PAGE_SIZE - 1), to.saturating_sub(base).min(size) as usize);
+            notify_range_invalidate(pt, r.start + first, last.next_multiple_of(PAGE_SIZE).saturating_sub(first));
+            if r.lazy_count == 0 { continue; }
             let mut next = (from.saturating_sub(base) / PAGE_SIZE as u64) as usize;
             let mut more = true;
             while more {

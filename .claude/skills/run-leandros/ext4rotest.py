@@ -48,11 +48,12 @@ ln sub/one hard
 mknod fifo p; mknod chr c 300 70000; chown 1000:100 empty tiny60; touch -d '2001-02-03 04:05:06' tiny61
 echo SRC_OK
 '''
-# One line per object; lost+found exists only in the volume, and the root directory's size depends on the block size.
+# One line per object; lost+found exists only in the volume, and the root directory's size depends on the block size. The link count of a
+# directory is checked by itself (DIRS): the source is on /tmp, whose directories all have the count 1.
 LIST = r'''B=/bin/busybox.static; cd "$1" || exit 9
 $B find . -type f ! -path './lost+found*' -exec $B sha256sum {} + | $B sort -k2 > "$2"
 $B find . -mindepth 1 ! -path './lost+found*' ! -type d -exec $B stat -c '%n %f %u %g %h %s %Y %t %T' {} + | $B sort >> "$2"
-$B find . -mindepth 1 ! -path './lost+found*' -type d -exec $B stat -c '%n %f %u %g %h %Y' {} + | $B sort >> "$2"
+$B find . -mindepth 1 ! -path './lost+found*' -type d -exec $B stat -c '%n %f %u %g %Y' {} + | $B sort >> "$2"
 $B find . -type l -exec $B readlink {} \; | $B sort >> "$2"
 cd /; echo LINES=$($B wc -l < "$2")
 '''
@@ -145,15 +146,16 @@ def main():
                     o = run(f"e2fsck -fyD {x} > /tmp/fsck.log 2>&1; echo CK_RC=$?", 300)
                     check(f"{n}: e2fsck -D", re.search(r"CK_RC=[01]$", o, re.M) is not None, o.strip()[-200:])
                 o = run(CMP + f"sync; H0=$(sha256sum < {x}); mount -t {ty} -o ro {x} /mnt/x; echo MNT_RC=$?; brush /tmp/list.sh /mnt/x /tmp/have; cmp /tmp/want /tmp/have && echo SAME; "
-                        f"diff /tmp/want /tmp/have | head -n 4; cat '/mnt/x/many/none' 2>&1 | head -n 1; ls -a /mnt/x/many | wc -l; umount /mnt/x; echo UM_RC=$?; H1=$(sha256sum < {x}); [ \"$H0\" = \"$H1\" ] && echo DISK_SAME", 900)
+                        f"diff /tmp/want /tmp/have | head -n 4; echo DIRS=$(stat -c %h /mnt/x/many /mnt/x/sub /mnt/x/sub/deep); cat '/mnt/x/many/none' 2>&1 | head -n 1; ls -a /mnt/x/many | wc -l; umount /mnt/x; echo UM_RC=$?; H1=$(sha256sum < {x}); [ \"$H0\" = \"$H1\" ] && echo DISK_SAME", 900)
                 check(f"{n} ({ty}, {how}): mounted, every file, attribute and link equals the source", "MNT_RC=0" in o and "UM_RC=0" in o and re.search(r"^SAME$", o, re.M) is not None, o.strip()[-300:])
+                check(f"{n} ({how}): link counts of directories", re.search(r"^DIRS=2 3 2$", o, re.M) is not None, o.strip()[-300:])
                 check(f"{n} ({how}): 1500 names listed, a missing one is ENOENT", re.search(r"^1502$", o, re.M) is not None and "No such file" in o, o.strip()[-200:])
                 check(f"{n} ({how}): the disk did not change", "DISK_SAME" in o, "")
             o = run(f"mount -t {ty} -o ro {x} /mnt/x; stat -f -c 'SF %b %f %S %c %d %t' /mnt/x; umount /mnt/x; mount -t {ty} -o ro,minixdf {x} /mnt/x; stat -f -c 'MF %b' /mnt/x; umount /mnt/x; "
                     f"dumpe2fs -h {x} 2>/dev/null | grep -E '^(Block count|Free blocks|Block size|Inode count|Free inodes|Overhead clusters):'", 120)
             g = {k: int(v) for k, v in re.findall(r"^(Block count|Free blocks|Block size|Inode count|Free inodes|Overhead clusters):\s+(\d+)", o, re.M)}
             s = re.search(r"SF (\d+) (\d+) (\d+) (\d+) (\d+) (\w+)", o)
-            ratio = 4 if n == "e4c" else 1
+            ratio = 16384 // g.get("Block size", 1024) if n == "e4c" else 1  # blocks in a cluster (-C 16384); mke2fs picks the block size
             ok = s and len(g) >= 5 and (int(s[2]), int(s[3]), int(s[4]), int(s[5]), s[6]) == (g["Free blocks"], g["Block size"], g["Inode count"], g["Free inodes"], "ef53")
             check(f"{n}: statfs equals dumpe2fs", bool(ok), o.strip()[-300:])
             if ok and "Overhead clusters" in g:
