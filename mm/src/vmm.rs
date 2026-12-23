@@ -3319,16 +3319,18 @@ impl AddressSpace {
     }
 
     fn zap_backing_if(&mut self, from: u64, to: u64, sel: impl Fn(&VmaRegion) -> bool, keep_cow: bool) -> usize {
+        self.zap_backing_by(from, to, |r| sel(r).then_some(if keep_cow { u64::MAX } else { 0 }))
+    }
+
+    /// Drop the pages with file bytes in `[from, to)` of every lazy mapping for which `sel` gives a value; private pages the
+    /// mapper has written go only from that file offset on.
+    fn zap_backing_by(&mut self, from: u64, to: u64, sel: impl Fn(&VmaRegion) -> Option<u64>) -> usize {
         let pt = self.page_table_root;
         let mut released: Vec<usize> = Vec::new();
         let mut flush: Vec<(usize, usize)> = Vec::new();
         let mut peak_noted = false;
         for i in 0..self.regions.len() {
-            let hit = match self.regions[i].as_ref() {
-                Some(r) => r.lazy && sel(r),
-                None => false,
-            };
-            if !hit { continue; }
+            let Some(cow_from) = self.regions[i].as_ref().filter(|r| r.lazy).and_then(&sel) else { continue };
             if !peak_noted { self.update_hiwater(); peak_noted = true; }
             let r = self.regions[i].as_mut().unwrap();
             let base = r.file_off;
@@ -3341,7 +3343,7 @@ impl AddressSpace {
                 if off < from || off >= to || (idx * PAGE_SIZE) as u64 >= extent { continue; }
                 // Linux keeps a private page the mapper already CoW'd.
                 if r.tracks_cow_vmo() && r.is_written(idx) { continue; }
-                if keep_cow && r.map_flags & MAP_SHARED == 0 && r.is_written(idx) { continue; }
+                if off < cow_from && r.map_flags & MAP_SHARED == 0 && r.is_written(idx) { continue; }
                 let phys = core::mem::replace(&mut r.lazy_pages[idx], 0);
                 unsafe { unmap_page(pt, r.start + idx * PAGE_SIZE); }
                 r.set_written(idx, false);
@@ -3364,19 +3366,14 @@ impl AddressSpace {
     /// cache before it walks, so the size read here is the one the missed walk was for, or a newer one. Not known here,
     /// and so left alone: the size of a tmpfs object (`vmo`), and that a file shrank and grew again since.
     pub fn zap_all_refaultable(&mut self) -> usize {
-        let mut n = self.zap_backing_if(0, u64::MAX, |r| r.vmo != 0 || (is_file_backed(r.file_cap) && file_key(r.file_cap) != 0), true);
-        for i in 0..self.regions.len() {
-            // What is still present in a private file mapping are its own copies (and pages of no cached file).
-            let key = match self.regions[i].as_ref() {
-                Some(r) if r.lazy && r.lazy_count != 0 && r.vmo == 0 && r.map_flags & MAP_SHARED == 0 && is_file_backed(r.file_cap) => file_key(r.file_cap),
-                _ => 0,
-            };
-            if key == 0 { continue; }
-            let Some(size) = crate::pagecache::file_size(key) else { continue };
-            let end = size.div_ceil(PAGE_SIZE as u64).saturating_mul(PAGE_SIZE as u64);
-            n += self.zap_backing_if(end, u64::MAX, |r| r.vmo == 0 && r.map_flags & MAP_SHARED == 0 && is_file_backed(r.file_cap) && file_key(r.file_cap) == key, false);
-        }
-        n
+        self.zap_backing_by(0, u64::MAX, |r| {
+            if r.vmo != 0 { return Some(u64::MAX); }
+            if !is_file_backed(r.file_cap) { return None; }
+            let key = file_key(r.file_cap);
+            if key == 0 { return None; }
+            if r.map_flags & MAP_SHARED != 0 { return Some(u64::MAX); }
+            Some(crate::pagecache::file_size(key).map_or(u64::MAX, |size| size.div_ceil(PAGE_SIZE as u64).saturating_mul(PAGE_SIZE as u64)))
+        })
     }
 
     /// Write-back of the page-cache pages `pgoffs` (sorted) of file `key` is
