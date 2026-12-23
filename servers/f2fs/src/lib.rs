@@ -3240,7 +3240,7 @@ fn pc_write_through(port: u32, ino: u32, pos: u64, src: *const u8, done: usize,
         // fault now leaves the page as it was (the caller gets its count).
         let _ = unsafe { sched::uaccess::copy_raw(d, s, (hi - lo) as usize) };
     }
-    mm::pagecache::wt_done(pos, done, &pins);
+    mm::pagecache::wt_done(key, pos, done, &pins);
     if new_size != old_size { mm::pagecache::note_size(key, new_size); }
 }
 
