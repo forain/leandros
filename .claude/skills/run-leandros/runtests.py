@@ -50,6 +50,7 @@ Options:
                              fastbuild host:fastbuildtest.py (host only: a second build compiles nothing and takes seconds; every kind of kernel input compiles the kernel again, nothing else does)
                              fastbuildfull host:fastbuildtest.py --full (the same with every program and the root image; build machines only)
                              stepaudit host:stepaudittest.py (Linux build machines: every build step under strace reads only what it declared as input)
+                             regress2  second run beside regress: host:suitetest.py <suite> for the suites with a cmdline, RAM or devices of their own, timing suites
                              harness   host:harnesstest.py (line-buffering, auto -D on host tracing, quoted-command survival)
                              nvmeebs  host:nvmeebstest.py alone (Amazon EBS NVMe quirks via nvme.quirks=amzn: by-id links, writable root, 300 s stall cap)
                              stdev    host:stdevtest.py alone (two cloned f2fs mounts: distinct st_dev, cp -a works)
@@ -551,6 +552,35 @@ ALONEFLAKY = [
                 "host:rootstricttest.py",
 ]
 
+# The second run beside regress: suites that need a kernel command line, RAM or devices of their own (regress has one VM
+# with one command line), timing suites, and programs that were in no suite. Not here: taskmax, whose guest has 16 GB.
+REGRESS2 = [
+                "/bin/ptytest",
+                "/bin/permtest",
+                "/bin/uptrtest",
+                "/bin/idletest",
+                "/bin/racetest",
+                "/bin/memfdbench",
+                "host:rawwritetest.py",
+                "host:suitetest.py oomtest",
+                "host:suitetest.py nitrox86",
+                "host:suitetest.py nitrolevel",
+                "host:suitetest.py cdev",
+                "host:suitetest.py vrr",
+                "host:suitetest.py drmfmts",
+                "host:suitetest.py amdfake",
+                "host:suitetest.py i915fake",
+                "host:suitetest.py i915fence",
+                "host:suitetest.py i915infence",
+                "host:suitetest.py i915crtc2",
+                "host:suitetest.py i915multi",
+                "host:suitetest.py i915hotplug",
+                "host:suitetest.py x86exit",
+                "host:suitetest.py x86exit --cmdline x86.sysret=0",
+                "host:suitetest.py wakelat",
+                "host:suitetest.py starve",
+]
+
 # An overlay workdir whose directory got a recycled inode number (lane ovlwork): the `work` directory the mount makes
 # must be visible (a negative dentry of the number's previous owner hid it) and counted in st_nlink. `sync` commits a
 # checkpoint, after which f2fs hands the freed numbers out again.
@@ -564,6 +594,11 @@ OVLLOOP = ("( while [ ! -e /tmp/.ovlstop ]; do sync; sleep 0.2; done ) & bad=0; 
            "touch /tmp/.ovlstop; wait; rm -f /tmp/.ovlstop /tmp/.ovlout; echo \"ovlloop: $bad of $i passes failed\"; [ $bad = 0 ]")
 
 SUITES = {
+    "regress2": REGRESS2,
+    # Need a host GPU: gpuq with --virgl or --venus, venustest with --venus. The programs v3dmmutest and hevcstatelesstest
+    # need a Raspberry Pi 5 (docs/graphics), so no suite here has them.
+    "gpuq": ["/bin/gpuqtest"],
+    "venustest": ["/bin/venustest"],
     "alonefast": ALONENEW,  # = the alonesuites commands inside regress
     "alonenew": ALONENEW + ALONENIGHT + ALONEFLAKY,
     "alonenight": ALONENIGHT,
@@ -1282,6 +1317,7 @@ HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["fatmodtest.py"] = 5400
+HOST_TIMEOUTS["suitetest.py"] = 1800
 HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge
 
 
