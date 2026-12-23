@@ -104,9 +104,10 @@ struct FutexWaiter {
     /// The user address waited on (diagnostics; the key is what matches).
     uaddr: usize,
     key:   FutexKey,
-    /// Waiting in FUTEX_LOCK_PI: FUTEX_UNLOCK_PI hands the lock to the first
-    /// such waiter instead of releasing it.
-    pi:    bool,
+    /// `PI_*`: a waiter with bit 0 set is a candidate for the hand-off of
+    /// FUTEX_UNLOCK_PI, which passes the lock to the first of them instead of
+    /// releasing it.
+    pi:    u8,
     /// PI hand-off state of a claimed waiter: 0 none, 1 the unlocker is
     /// writing this waiter's TID into the lock word (the waiter must stay
     /// parked), 2 done — the waiter owns the lock. See [`futex_unlock_pi`].
@@ -124,13 +125,43 @@ struct FutexWaiter {
     tidy: bool,
 }
 
-// A task waits on at most one futex at a time, so one slot per task means the
+/// `FutexWaiter::pi`: not a PI waiter.
+const PI_NO: u8 = 0;
+/// Queued on a PI lock word by FUTEX_LOCK_PI.
+const PI_LOCKER: u8 = 1;
+/// In FUTEX_WAIT_REQUEUE_PI, still on the first futex.
+const PI_WAIT_RQ: u8 = 2;
+/// In FUTEX_WAIT_REQUEUE_PI, moved to the lock word by FUTEX_CMP_REQUEUE_PI.
+const PI_REQUEUED: u8 = 3;
+
+// A task takes at most one of these slots, so one slot per task means the
 // table can never be full (it answered EAGAIN when full, which user space
 // reads as "value changed" and retries: a silent spin). 256 -> MAX_TASKS
 // (512) with the task-limit raise; lane procpool 2026-09-27.
 const MAX_FUTEX_WAITERS: usize = crate::runqueue::MAX_TASKS;
 const NIL: u16 = u16::MAX;
-const _: () = assert!(MAX_FUTEX_WAITERS < NIL as usize && MAX_FUTEX_WAITERS % 64 == 0);
+/// Further slots, behind the ones of the plain waiters, for the waits that need
+/// more than [`FutexWaiter`] holds (a bit mask, a requeue target) or more than
+/// one slot per task (futex_waitv). They are first come, first served: with none
+/// left such a call answers ENOMEM, and a plain wait is not affected.
+const EXT_WAITERS: usize = 4096;
+const ALL_WAITERS: usize = MAX_FUTEX_WAITERS + EXT_WAITERS;
+const _: () = assert!(ALL_WAITERS < NIL as usize && MAX_FUTEX_WAITERS % 64 == 0 && EXT_WAITERS % 64 == 0);
+/// FUTEX_BITSET_MATCH_ANY: the mask of every waiter in a plain slot.
+pub const MATCH_ANY: u32 = u32::MAX;
+
+/// What a waiter in an `EXT_WAITERS` slot has in addition.
+#[derive(Clone, Copy)]
+struct WaitAux {
+    /// FUTEX_WAIT_BITSET's mask: FUTEX_WAKE_BITSET skips the waiter if it has
+    /// no bit in common with its own.
+    mask:   u32,
+    /// FUTEX_WAIT_REQUEUE_PI: the lock word it may be requeued to.
+    target: FutexKey,
+}
+
+const AUX_NONE: WaitAux = WaitAux { mask: MATCH_ANY, target: FutexKey { kind: KEY_KERNEL, a: 0, b: 0 } };
+
 /// Hash buckets, keyed by the futex key.
 const FUTEX_BUCKETS: usize = 256;
 
@@ -145,13 +176,15 @@ const FUTEX_BUCKETS: usize = 256;
 /// keeps the index across the park); the chains are doubly linked so freeing
 /// and re-keying a slot are O(1).
 struct FutexTable {
-    slot: [Option<FutexWaiter>; MAX_FUTEX_WAITERS],
-    next: [u16; MAX_FUTEX_WAITERS],
-    prev: [u16; MAX_FUTEX_WAITERS],
+    slot: [Option<FutexWaiter>; ALL_WAITERS],
+    next: [u16; ALL_WAITERS],
+    prev: [u16; ALL_WAITERS],
     head: [u16; FUTEX_BUCKETS],
     tail: [u16; FUTEX_BUCKETS],
     /// Bit `i` set ⇔ `slot[i].is_some()`.
-    used: [u64; MAX_FUTEX_WAITERS / 64],
+    used: [u64; ALL_WAITERS / 64],
+    /// Of slot `MAX_FUTEX_WAITERS + i`.
+    aux: [WaitAux; EXT_WAITERS],
 }
 
 #[inline]
@@ -163,12 +196,13 @@ fn bucket(k: &FutexKey) -> usize {
 impl FutexTable {
     const fn new() -> Self {
         Self {
-            slot: [const { None }; MAX_FUTEX_WAITERS],
-            next: [NIL; MAX_FUTEX_WAITERS],
-            prev: [NIL; MAX_FUTEX_WAITERS],
+            slot: [const { None }; ALL_WAITERS],
+            next: [NIL; ALL_WAITERS],
+            prev: [NIL; ALL_WAITERS],
             head: [NIL; FUTEX_BUCKETS],
             tail: [NIL; FUTEX_BUCKETS],
-            used: [0; MAX_FUTEX_WAITERS / 64],
+            used: [0; ALL_WAITERS / 64],
+            aux: [AUX_NONE; EXT_WAITERS],
         }
     }
 
@@ -193,7 +227,7 @@ impl FutexTable {
     /// Register `w` at the tail of its bucket; `None` if every slot is taken.
     fn insert(&mut self, w: FutexWaiter) -> Option<usize> {
         let mut found = None;
-        for (k, word) in self.used.iter().enumerate() {
+        for (k, word) in self.used[..MAX_FUTEX_WAITERS / 64].iter().enumerate() {
             if *word != u64::MAX { found = Some(k * 64 + (!*word).trailing_zeros() as usize); break; }
         }
         let i = found?;
@@ -201,6 +235,21 @@ impl FutexTable {
         self.slot[i] = Some(w);
         self.link_tail(i);
         Some(i)
+    }
+
+    /// [`insert`](Self::insert) into the slots with a [`WaitAux`].
+    fn insert_ext(&mut self, w: FutexWaiter, aux: WaitAux) -> Option<usize> {
+        let k = (MAX_FUTEX_WAITERS / 64..ALL_WAITERS / 64).find(|&k| self.used[k] != u64::MAX)?;
+        let i = k * 64 + (!self.used[k]).trailing_zeros() as usize;
+        self.aux[i - MAX_FUTEX_WAITERS] = aux;
+        self.used[i / 64] |= 1u64 << (i % 64);
+        self.slot[i] = Some(w);
+        self.link_tail(i);
+        Some(i)
+    }
+
+    fn aux_of(&self, i: usize) -> WaitAux {
+        if i < MAX_FUTEX_WAITERS { AUX_NONE } else { self.aux[i - MAX_FUTEX_WAITERS] }
     }
 
     /// Free slot `i` (no-op if already free).
@@ -279,22 +328,44 @@ pub const FUTEX_INTERRUPTED: isize = -512;
 /// any more: "woken" and "interrupted" can never both be true.
 pub fn futex_wait_intr(uaddr: usize, expected: u32, deadline: Option<u64>, private: bool) -> isize {
     match futex_key(uaddr, private) {
-        Ok(key) => wait_key(key, uaddr, expected, deadline, None, false),
+        Ok(key) => wait_key(key, uaddr, expected, deadline, None, PI_NO, None),
         Err(e)  => e,
     }
 }
 
-/// [`futex_wait_intr`] with an absolute CLOCK_REALTIME deadline `rt_ns`
-/// (FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME): the deadline is translated
-/// onto the monotonic clock on every pass, and the parked waiter is
-/// registered as a wall-clock waiter (`Task::rt_wait`), so a clock step
-/// moves it (`crate::realtime_waiters_clock_was_set`) instead of leaving it
-/// to expire at the pre-step reading.
-pub fn futex_wait_intr_realtime(uaddr: usize, expected: u32, rt_ns: u64, private: bool) -> isize {
-    match futex_key(uaddr, private) {
-        Ok(key) => wait_key(key, uaddr, expected, None, Some(rt_ns), false),
-        Err(e)  => e,
-    }
+/// [`futex_wait_intr`] of FUTEX_WAIT_BITSET: only a wake whose mask has a bit
+/// in common with `mask` (not 0) releases the waiter.
+///
+/// `rt` is an absolute CLOCK_REALTIME deadline (FUTEX_CLOCK_REALTIME) and
+/// replaces `deadline`: it is translated onto the monotonic clock on every
+/// pass, and the parked waiter is registered as a wall-clock waiter
+/// (`Task::rt_wait`), so a clock step moves it
+/// (`crate::realtime_waiters_clock_was_set`) instead of leaving it to expire
+/// at the pre-step reading.
+pub fn futex_wait_bitset(uaddr: usize, expected: u32, deadline: Option<u64>, rt: Option<u64>, private: bool,
+                         mask: u32) -> isize {
+    let key = match futex_key(uaddr, private) { Ok(k) => k, Err(e) => return e };
+    if mask == MATCH_ANY { return wait_key(key, uaddr, expected, deadline, rt, PI_NO, None); }
+    wait_key(key, uaddr, expected, deadline, rt, PI_NO, Some(&WaitAux { mask, ..AUX_NONE }))
+}
+
+/// [`futex_wait_requeue_pi`]'s "you were moved to the lock word, and nobody
+/// handed the lock over: compete for it with FUTEX_LOCK_PI".
+pub const FUTEX_REQUEUED: isize = 2;
+
+/// FUTEX_WAIT_REQUEUE_PI: wait on `uaddr` for a [`futex_requeue_pi`] to the PI
+/// lock word `uaddr2`, then as a locker of that word.
+///
+/// [`FUTEX_HANDOFF`]: the caller owns the lock. [`FUTEX_REQUEUED`]: see there.
+/// 0: woken by something else than a requeue. A signal gives
+/// [`FUTEX_INTERRUPTED`] before the requeue and -EAGAIN after it (the call
+/// can't be repeated then). The rest is as for [`futex_wait_bitset`].
+pub fn futex_wait_requeue_pi(uaddr: usize, expected: u32, deadline: Option<u64>, rt: Option<u64>, private: bool,
+                             uaddr2: usize) -> isize {
+    let key = match futex_key(uaddr, private) { Ok(k) => k, Err(e) => return e };
+    let target = match futex_key(uaddr2, private) { Ok(k) => k, Err(e) => return e };
+    if key == target { return -22; }
+    wait_key(key, uaddr, expected, deadline, rt, PI_WAIT_RQ, Some(&WaitAux { mask: MATCH_ANY, target }))
 }
 
 /// [`futex_wait_intr`]'s result for a FUTEX_LOCK_PI waiter that
@@ -306,13 +377,36 @@ pub const FUTEX_HANDOFF: isize = 1;
 /// the lock that way.
 pub fn futex_wait_pi(uaddr: usize, expected: u32, deadline: Option<u64>, private: bool) -> isize {
     match futex_key(uaddr, private) {
-        Ok(key) => wait_key(key, uaddr, expected, deadline, None, true),
+        Ok(key) => wait_key(key, uaddr, expected, deadline, None, PI_LOCKER, None),
         Err(e)  => e,
     }
 }
 
+/// What a claimed waiter returns: `ho` its hand-off state, `pi` its `PI_*`.
+#[inline]
+fn claimed_result(ho: u8, pi: u8) -> isize {
+    if ho == 2 { FUTEX_HANDOFF } else if pi == PI_REQUEUED { FUTEX_REQUEUED } else { 0 }
+}
+
+/// Switch to the scheduler; returns when this task is dispatched again.
+///
+/// # Safety
+/// The caller has set its state under `RUN_QUEUE` and holds no spin lock.
+#[inline(always)]
+unsafe fn switch_away() { unsafe {
+    let id  = cpu_id();
+    let ctx = CURRENT_CTX[id];
+    if !ctx.is_null() {
+        // Switch back to kernel page table and then to scheduler
+        arch_set_page_table(0);
+        let kg = crate::kmodgen::switch_out();
+        context::cpu_switch_to_sched(ctx, core::ptr::addr_of!(SCHEDULER_CTX[id]));
+        crate::kmodgen::switch_in(kg);
+    }
+} }
+
 fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u64>, rt: Option<u64>,
-            pi: bool) -> isize {
+            pi: u8, aux: Option<&WaitAux>) -> isize {
     // Each pass is one register / re-check / park round. A release that is
     // neither a claimed wake, nor the deadline, nor a deliverable signal (an
     // ignored signal's Blocked -> Ready, a job-control continue) goes round
@@ -335,9 +429,16 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
         // empty table while we are on our way to sleep.
         let idx = {
             let mut tbl = FUTEX_TABLE.lock();
-            match tbl.insert(FutexWaiter { pid, uaddr, key, pi, handoff: 0, woken: false, tidy: false }) {
-                Some(i) => i,
-                None    => return -11, // table full — let the caller retry
+            let w = FutexWaiter { pid, uaddr, key, pi, handoff: 0, woken: false, tidy: false };
+            match aux {
+                None => match tbl.insert(w) {
+                    Some(i) => i,
+                    None    => return -11, // table full — let the caller retry
+                },
+                Some(a) => match tbl.insert_ext(w, *a) {
+                    Some(i) => i,
+                    None    => return -12,
+                },
             }
         };
 
@@ -355,9 +456,9 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
             // NOT be reported as EAGAIN either: the caller asked to be woken,
             // it was woken, so this is a plain 0.  (A slot that vanished
             // entirely means `remove_waiter` ran — we are being torn down.)
-            let (claimed, ho) = match tbl.slot[idx] {
-                Some(w) if w.pid == pid => (w.woken, w.handoff),
-                _                       => (true, 0),
+            let (claimed, ho, pi_now) = match tbl.slot[idx] {
+                Some(w) if w.pid == pid => (w.woken, w.handoff, w.pi),
+                _                       => (true, 0, PI_NO),
             };
             // A PI hand-off in progress (`handoff == 1`): the unlocker is
             // writing our TID into the lock word and will release us when
@@ -366,7 +467,7 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
             let handing = claimed && ho == 1;
             if claimed && !handing {
                 clear_slot(&mut tbl, idx, pid);
-                return if ho == 2 { FUTEX_HANDOFF } else { 0 };
+                return claimed_result(ho, pi_now);
             }
 
             if !handing && current != Some(expected) {
@@ -451,22 +552,14 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
             if !handing { super::register_poll_deadline(dl); }
         }
 
-        let (was_woken, ho, signalled) = loop {
+        let (was_woken, ho, signalled, pi_now) = loop {
 
         // Yield to scheduler.  A wake racing with this switch only makes the
         // task Ready again; the scheduler's on_cpu claim keeps other CPUs from
         // dispatching it until our registers are fully saved.  (`cpu_id()` is
         // stable across this: syscalls run with IRQs masked, so nothing can
         // preempt or migrate us between here and the switch.)
-        let id  = cpu_id();
-        let ctx = CURRENT_CTX[id];
-        if !ctx.is_null() {
-            // Switch back to kernel page table and then to scheduler
-            arch_set_page_table(0);
-            let kg = crate::kmodgen::switch_out();
-            context::cpu_switch_to_sched(ctx, core::ptr::addr_of!(SCHEDULER_CTX[id]));
-            crate::kmodgen::switch_in(kg);
-        }
+        switch_away();
 
         // ── Woken: by futex_wake, by the deadline tick, or by signal delivery.
         // Our own slot says which: only a wake sets `woken`. Free it and take
@@ -477,16 +570,16 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
         // one that no wake claimed is out of the table before it restarts.
         {
             let mut tbl = FUTEX_TABLE.lock();
-            let (claimed, ho, tidy) = match tbl.slot[idx] {
-                Some(w) if w.pid == pid => (w.woken, w.handoff, w.woken && w.tidy),
-                _                       => (true, 0, false), // reclaimed by remove_waiter
+            let (claimed, ho, tidy, pi_now) = match tbl.slot[idx] {
+                Some(w) if w.pid == pid => (w.woken, w.handoff, w.woken && w.tidy, w.pi),
+                _                       => (true, 0, false, PI_NO), // reclaimed by remove_waiter
             };
             // Woken by a FUTEX_WAKE/REQUEUE that already reset this task's
             // wait fields under RUN_QUEUE: nothing left to do there.
             if tidy && ho == 0 {
                 clear_slot(&mut tbl, idx, pid);
                 crate::playstat::FWAIT_TIDY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                break (true, 0, false);
+                break (true, 0, false, pi_now);
             }
             let mut rq = RUN_QUEUE.lock();
             if claimed && ho == 1 {
@@ -510,15 +603,13 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
                 t.rt_wait = 0;
             }
             let signalled = !claimed && super::signal::has_deliverable_signal_locked(&rq, pid);
-            break (claimed, ho, signalled);
+            break (claimed, ho, signalled, pi_now);
         }
         };
 
         // A wake was delivered to us — never report it as a timeout or an
         // interruption, however late this task was rescheduled.
-        if was_woken {
-            return if ho == 2 { FUTEX_HANDOFF } else { 0 };
-        }
+        if was_woken { return claimed_result(ho, pi_now); }
 
         // No wake claimed this waiter: a timed one whose deadline has passed
         // reports ETIMEDOUT, one released with a deliverable signal is
@@ -532,9 +623,134 @@ fn wait_key(key: FutexKey, uaddr: usize, expected: u32, mono_deadline: Option<u6
         if let Some(dl) = deadline {
             if super::monotonic_ns() >= dl { return -110; } // ETIMEDOUT
         }
+        // Moved to the lock word: the first futex is no longer ours to wait on.
+        if pi_now == PI_REQUEUED { return if signalled { -11 } else { FUTEX_REQUEUED }; }
         if signalled { return FUTEX_INTERRUPTED; }
     } }
 }
+
+/// One futex of a futex_waitv(2) call.
+#[derive(Clone, Copy)]
+pub struct WaitvEntry {
+    pub uaddr:   usize,
+    pub val:     u32,
+    pub private: bool,
+    /// Its slot while it is registered.
+    idx: u16,
+}
+
+impl WaitvEntry {
+    pub const EMPTY: Self = Self { uaddr: 0, val: 0, private: false, idx: NIL };
+    pub fn new(uaddr: usize, val: u32, private: bool) -> Self { Self { uaddr, val, private, idx: NIL } }
+}
+
+/// The last entry of `ents` that a wake claimed, as its index. Linux's
+/// `futex_unqueue_multiple` reports the last one too.
+fn waitv_woken(tbl: &FutexTable, ents: &[WaitvEntry], pid: u32) -> Option<isize> {
+    ents.iter().rposition(|e| e.idx != NIL
+        && matches!(tbl.slot[e.idx as usize], Some(w) if w.pid == pid && w.woken)).map(|i| i as isize)
+}
+
+/// Take every entry out of the table.
+fn waitv_clear(tbl: &mut FutexTable, ents: &mut [WaitvEntry], pid: u32) {
+    for e in ents {
+        if e.idx != NIL { clear_slot(tbl, e.idx as usize, pid); }
+        e.idx = NIL;
+    }
+}
+
+/// futex_waitv(2): wait until one of `ents` is woken; its index.
+///
+/// The protocol is [`wait_key`]'s, with one slot per entry: register all, then
+/// look at the values with no lock held, then park. -EAGAIN if a value differs,
+/// -ENOMEM without free slots, -ETIMEDOUT, or [`FUTEX_INTERRUPTED`]; a wake that
+/// claimed an entry goes before each of them. The state is in the table and in
+/// `ents` on the caller's stack only, so [`remove_waiter`] is all the cleanup
+/// that a task killed in here needs.
+pub fn futex_wait_multiple(ents: &mut [WaitvEntry], mono_deadline: Option<u64>, rt: Option<u64>) -> isize {
+    let pid = current_pid();
+    let mut err = 0;
+    for e in ents.iter_mut() {
+        let key = match futex_key(e.uaddr, e.private) { Ok(k) => k, Err(n) => { err = n; break; } };
+        let w = FutexWaiter { pid, uaddr: e.uaddr, key, pi: PI_NO, handoff: 0, woken: false, tidy: false };
+        match FUTEX_TABLE.lock().insert_ext(w, AUX_NONE) {
+            Some(i) => e.idx = i as u16,
+            None    => { err = -12; break; }
+        }
+    }
+    if err != 0 {
+        waitv_clear(&mut FUTEX_TABLE.lock(), ents, pid);
+        return err;
+    }
+    let deadline_now = || match rt {
+        Some(r) => Some(super::realtime_to_monotonic_ns(r).max(1)),
+        None    => mono_deadline,
+    };
+    loop {
+        let mut verdict = 0;
+        for e in ents.iter() {
+            match crate::uaccess::load_user_u32(e.uaddr) {
+                Some(v) if v == e.val => {}
+                Some(_) => { verdict = -11; break; }
+                None    => { verdict = -14; break; }
+            }
+        }
+        let deadline = deadline_now();
+        if verdict == 0 && deadline.is_some_and(|d| super::monotonic_ns() >= d) { verdict = -110; }
+        {
+            let mut tbl = FUTEX_TABLE.lock();
+            if let Some(i) = waitv_woken(&tbl, ents, pid) { verdict = i; }
+            else if verdict == 0 {
+                let mut rq = RUN_QUEUE.lock();
+                // Under the hold that parks, as in wait_key.
+                if super::signal::has_deliverable_signal_locked(&rq, pid) {
+                    verdict = FUTEX_INTERRUPTED;
+                } else {
+                    let ti = rq.find_pid_idx(pid);
+                    if let Some(t) = ti.and_then(|i| rq.task_at_mut(i, pid)) {
+                        t.set_state(TaskState::Blocked);
+                        t.blocked_futex = ents[0].uaddr;
+                        t.blocked_on    = None;
+                        t.poll_deadline = deadline.unwrap_or(u64::MAX);
+                        t.rt_wait       = rt.map_or(0, |r| r.max(1));
+                    }
+                    if deadline.is_some() { if let Some(i) = ti { rq.note_timed_wait_idx(i); } }
+                    verdict = PARKED;
+                }
+            }
+            if verdict != PARKED {
+                waitv_clear(&mut tbl, ents, pid);
+                return verdict;
+            }
+        }
+        if let Some(d) = deadline { super::register_poll_deadline(d); }
+        unsafe { switch_away(); }
+
+        let expired = deadline_now().is_some_and(|d| super::monotonic_ns() >= d);
+        let mut tbl = FUTEX_TABLE.lock();
+        let signalled = {
+            let mut rq = RUN_QUEUE.lock();
+            if let Some(t) = rq.find_pid_mut(pid) {
+                t.blocked_futex = 0;
+                t.poll_deadline = u64::MAX;
+                t.rt_wait = 0;
+            }
+            super::signal::has_deliverable_signal_locked(&rq, pid)
+        };
+        let verdict = match waitv_woken(&tbl, ents, pid) {
+            Some(i) => i,
+            None if expired   => -110,
+            None if signalled => FUTEX_INTERRUPTED,
+            // Released for none of these reasons: look again, still registered.
+            None => continue,
+        };
+        waitv_clear(&mut tbl, ents, pid);
+        return verdict;
+    }
+}
+
+/// [`futex_wait_multiple`]: the task is marked `Blocked`; never returned.
+const PARKED: isize = isize::MIN;
 
 /// Release slot `idx` if it is still this task's registration.
 ///
@@ -567,7 +783,17 @@ pub fn futex_wake(uaddr: usize, n: u32) -> u32 {
 /// -EFAULT when no mapping covers `uaddr`.
 pub fn futex_wake_keyed(uaddr: usize, n: u32, private: bool) -> isize {
     match futex_key(uaddr, private) {
-        Ok(key) => wake_key(key, n) as isize,
+        Ok(key) => wake_key::<false>(key, n, MATCH_ANY) as isize,
+        Err(e)  => e,
+    }
+}
+
+/// FUTEX_WAKE_BITSET: [`futex_wake_keyed`] of the waiters whose mask has a bit
+/// in common with `mask`.
+pub fn futex_wake_bitset(uaddr: usize, n: u32, private: bool, mask: u32) -> isize {
+    if mask == MATCH_ANY { return futex_wake_keyed(uaddr, n, private); }
+    match futex_key(uaddr, private) {
+        Ok(key) => wake_key::<true>(key, n, mask) as isize,
         Err(e)  => e,
     }
 }
@@ -583,7 +809,8 @@ fn bucket_has_waiter(tbl: &FutexTable, key: &FutexKey) -> bool {
     false
 }
 
-fn wake_key(key: FutexKey, n: u32) -> u32 {
+/// `MASKED`: look at the masks. A plain wake is compiled without that test.
+fn wake_key<const MASKED: bool>(key: FutexKey, n: u32, mask: u32) -> u32 {
     let mut woken   = 0u32;
     let mut resched = false;
 
@@ -615,6 +842,7 @@ fn wake_key(key: FutexKey, n: u32) -> u32 {
                 let cur = i as usize;
                 i = tbl.next[cur];
                 if let Some(w) = tbl.slot[cur] {
+                    if MASKED && tbl.aux_of(cur).mask & mask == 0 { continue; }
                     if !w.woken && w.key == key { cand[nc] = cur as u16; nc += 1; }
                 }
             }
@@ -721,7 +949,7 @@ pub fn futex_unlock_pi(uaddr: usize, private: bool, tid: u32) -> isize {
                 let cur = i as usize;
                 i = tbl.next[cur];
                 if let Some(w) = tbl.slot[cur].as_mut() {
-                    if w.pi && !w.woken && w.key == key {
+                    if w.pi & PI_LOCKER != 0 && !w.woken && w.key == key {
                         w.woken = true;
                         w.handoff = 1;
                         found = Some((cur, w.pid));
@@ -746,7 +974,7 @@ pub fn futex_unlock_pi(uaddr: usize, private: bool, tid: u32) -> isize {
         }
         let _ = faulted; // the hand-off below still releases the picked waiter
         let Some((idx, pid)) = pick else {
-            wake_key(key, 1);
+            wake_key::<false>(key, 1, MATCH_ANY);
             return 0;
         };
         // Step 3: commit and release the new owner.
@@ -784,7 +1012,8 @@ pub fn task_exists(pid: u32) -> bool {
     RUN_QUEUE.lock().find_pid(pid).is_some()
 }
 
-/// Drop any pending wait registration for `pid` without waking it.
+/// Drop any pending wait registration for `pid` (futex_waitv has several)
+/// without waking it.
 ///
 /// Used when a thread is force-killed while `Blocked` in `futex_wait` (e.g.
 /// a sibling reaped by `exit_group`'s group-kill loop, see
@@ -817,6 +1046,7 @@ pub fn futex_requeue_keyed(uaddr: usize, uaddr2: usize, val: u32, requeue_limit:
     let mut woken    = 0u32;
     let mut requeued = 0u32;
     let mut resched  = false;
+    let mut mixed    = false;
 
     {
         let mut tbl = FUTEX_TABLE.lock();
@@ -834,6 +1064,9 @@ pub fn futex_requeue_keyed(uaddr: usize, uaddr2: usize, val: u32, requeue_limit:
             // An already-claimed slot belongs to a waiter that is on its way
             // out; it is neither wakeable nor requeueable a second time.
             if w.woken || w.key != key { continue; }
+            // Only FUTEX_CMP_REQUEUE_PI may move a waiter of
+            // FUTEX_WAIT_REQUEUE_PI (Linux: EINVAL).
+            if w.pi == PI_WAIT_RQ { mixed = true; break; }
 
             if woken < val {
                 let Some(t) = rq.find_pid_mut(w.pid) else {
@@ -872,5 +1105,50 @@ pub fn futex_requeue_keyed(uaddr: usize, uaddr2: usize, val: u32, requeue_limit:
         super::wake_up_an_idle_cpu();
     }
 
-    (woken + requeued) as isize
+    if mixed { -22 } else { (woken + requeued) as isize }
+}
+
+/// The table side of FUTEX_CMP_REQUEUE_PI: up to `max` waiters of
+/// FUTEX_WAIT_REQUEUE_PI on `uaddr` become lockers of the PI lock word
+/// `uaddr2`. Returns how many, and -EINVAL in the second place when it stopped
+/// at a waiter of another kind or one that waits for another lock word.
+///
+/// Nobody is made runnable here, and the lock word isn't looked at: the caller
+/// does that afterwards, with no lock held (see `futex_cmp_requeue_pi` in the
+/// system call layer).
+pub fn futex_requeue_pi(uaddr: usize, uaddr2: usize, max: u32, private: bool) -> (u32, isize) {
+    let key  = match futex_key(uaddr, private)  { Ok(k) => k, Err(e) => return (0, e) };
+    let key2 = match futex_key(uaddr2, private) { Ok(k) => k, Err(e) => return (0, e) };
+    if key == key2 { return (0, -22); }
+    let mut moved = 0u32;
+    let mut tbl = FUTEX_TABLE.lock();
+    let mut rq  = RUN_QUEUE.lock();
+    // As in futex_requeue_keyed: both keys may share a bucket.
+    let b = bucket(&key);
+    let end = tbl.tail[b];
+    let mut i = tbl.head[b];
+    while i != NIL && moved < max {
+        let cur = i as usize;
+        i = if i == end { NIL } else { tbl.next[cur] };
+        let Some(w) = tbl.slot[cur] else { continue };
+        if w.woken || w.key != key { continue; }
+        if w.pi != PI_WAIT_RQ || tbl.aux_of(cur).target != key2 { return (moved, -22); }
+        let Some(t) = rq.find_pid_mut(w.pid) else {
+            tbl.free(cur);
+            continue;
+        };
+        let parked = t.state == TaskState::Blocked && t.blocked_futex != 0;
+        if parked {
+            t.blocked_futex = uaddr2;
+            tbl.rekey(cur, key2, uaddr2);
+        }
+        if let Some(slot) = tbl.slot[cur].as_mut() {
+            slot.pi = PI_REQUEUED;
+            // One that doesn't sleep (about to park, or just released) takes
+            // the news on its way and competes for the lock itself.
+            if !parked { slot.woken = true; }
+        }
+        moved += 1;
+    }
+    (moved, 0)
 }
