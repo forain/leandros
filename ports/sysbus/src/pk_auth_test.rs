@@ -378,7 +378,7 @@ fn prepare() -> Result<(), String> {
         bind(&copy, &real)?;
     }
     let apk = format!("{DIR}/apk");
-    let script = format!("#!/bin/sh\necho \"begin $*\" >> {APK_LOG}\ncase \"$*\" in *slow*) echo '(1/1) Installing pkauth-slow (1-r0)'; sleep 8;; *silent*) sleep 40 & ;; *chatty*) (i=0; while [ $i -lt 800 ]; do i=$((i+1)); echo chat; sleep 0.05; done) & ;; esac\n\
+    let script = format!("#!/bin/sh\necho \"begin $*\" >> {APK_LOG}\ncase \"$*\" in *slowstay*) sleep 8; sleep 40 & ;; *slow*) echo '(1/1) Installing pkauth-slow (1-r0)'; sleep 8;; *silent*) sleep 40 & ;; *chatty*) (i=0; while [ $i -lt 800 ]; do i=$((i+1)); echo chat; sleep 0.05; done) & ;; esac\n\
          if [ \"$1\" = fix ] && [ -e {DIR}/fix ]; then read how < {DIR}/fix; [ \"$how\" = die ] && kill -KILL $$; exit 1; fi\necho \"end $*\" >> {APK_LOG}\necho OK\n");
     std::fs::write(&apk, script).and_then(|()| std::fs::set_permissions(&apk, PermissionsExt::from_mode(0o755))).map_err(io(&apk))?;
     std::fs::write(APK_LOG, "").map_err(io(APK_LOG))?;
@@ -495,7 +495,7 @@ fn root_stage(t: &mut Count) {
     let now = apk_log().get(before..).unwrap_or("").to_string();
     t.check("and only once", now == "begin add pkauth-last\nend add pkauth-last\n", &now);
 
-    // Programs that a package script leaves running have the pipe and the lock.
+    // Programs that a package script leaves running keep the pipe open.
     let run = |name: &str| {
         let (t0, before) = (Instant::now(), apk_log().len());
         let (rc, out) = output(Command::new(HELPER).args(["add", name]).stdin(Stdio::null()));
@@ -508,6 +508,21 @@ fn root_stage(t: &mut Count) {
         t.check(&format!("a {kind} program stays: the change ends"), rc == 0 && secs < 6, (rc, secs));
         t.check(&format!("a {kind} program stays: the next change runs"), next.0 == 0, &next);
     }
+
+    // Only the helper is killed: apk goes on, and a program that it leaves does not hold the lock.
+    let killed = helper("pkauth-slowstay").is_ok_and(|mut c| {
+        let began = logged("begin add pkauth-slowstay", 20);
+        // SAFETY: plain call; our own child, not reaped yet.
+        let r = unsafe { libc::kill(c.id() as i32, libc::SIGKILL) } == 0;
+        let _ = c.wait();
+        began && r
+    });
+    let during = run("pkauth-next");
+    t.check("the helper is killed: busy while its apk runs", killed && during.0 == pkop::EXIT_BUSY, (killed, &during));
+    let ended = logged("end add pkauth-slowstay", 20);
+    std::thread::sleep(Duration::from_millis(500));
+    let next = run("pkauth-next");
+    t.check("and free after apk, whatever still runs", ended && next.0 == 0 && next.3.starts_with("begin fix\n"), (ended, &next));
 
     // The repair fails, dies, and at last succeeds.
     let (how, mark) = (format!("{DIR}/fix"), Path::new("/var/lib/leandros/packages.pending"));
