@@ -27,7 +27,7 @@ pub struct VmArch {
     /// Masterclock and TSC write sync (`time.rs`); `time_gen` is bumped by KVM_SET_CLOCK so every vCPU republishes its kvmclock record.
     pub time: Mutex<time::VmTime>,
     pub time_gen: AtomicU32,
-    /// Split-irqchip state (`apic.rs`).
+    /// The in-kernel interrupt controllers (`apic.rs`).
     pub apic: apic::VmApic,
 }
 impl VmArch {
@@ -123,6 +123,20 @@ pub(super) fn early() {
     }
 }
 
+/// An `on|off` option of the kernel command line, default off. `opt` ends with the `=`.
+fn opt_on(opt: &str) -> bool {
+    match kenv::boot_cmdline().and_then(|l| l.split_ascii_whitespace().filter_map(|t| t.strip_prefix(opt)).last()) {
+        None | Some("off") => false,
+        Some("on") => true,
+        Some(_) => {
+            serial_print_str("[KVM] ");
+            serial_print_str(opt);
+            serial_print_str(" unknown value, using off (valid: on, off)\n");
+            false
+        }
+    }
+}
+
 /// /dev/kvm exists on a host whose SVM probe found NPT. Without NRIP save (TCG) the run loop decodes instruction lengths itself.
 pub(super) fn host_ready() -> bool {
     kenv::x86::caps().map_or(false, |c| c.npt)
@@ -141,6 +155,7 @@ fn srso_knob() {
     }
 }
 pub(super) fn install_backends() {
+    apic::knob();
     srso_knob();
     set_run_fn(run::run);
     set_kick_fn(run::kick);
@@ -165,6 +180,7 @@ pub(super) fn check_extension(c: u32) -> Option<i32> {
             || x == KVM_CAP_IOEVENTFD_ANY_LENGTH as usize || x == KVM_CAP_VCPU_EVENTS as usize
             || x == KVM_CAP_IRQCHIP as usize || x == KVM_CAP_IRQFD as usize || x == KVM_CAP_SIGNAL_MSI as usize => 1,
         x if x == KVM_CAP_IRQ_ROUTING as usize => KVM_MAX_IRQ_ROUTES as i32,
+        KVM_CAP_PIT | KVM_CAP_PIT2 | KVM_CAP_PIT_STATE2 | KVM_CAP_REINJECT_CONTROL => apic::offered() as i32,
         KVM_CAP_IRQ_INJECT_STATUS | KVM_CAP_IRQFD_RESAMPLE | KVM_CAP_SPLIT_IRQCHIP | KVM_CAP_TSC_DEADLINE_TIMER => 1,
         KVM_CAP_X2APIC_API => apic::X2APIC_API_VALID as i32,
         x if x == KVM_CAP_NR_VCPUS as usize || x == KVM_CAP_MAX_VCPUS as usize || x == KVM_CAP_MAX_VCPU_ID => KVM_MAX_VCPUS as i32,

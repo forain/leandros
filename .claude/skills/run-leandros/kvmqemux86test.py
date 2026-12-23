@@ -9,8 +9,11 @@ userspace APIC)
 
   split1  : -machine q35 -accel kvm,kernel-irqchip=split -cpu host -smp 1, init prints a marker and powers off
   split4  : same with -smp 4, the guest must see 4 CPUs (INIT/SIPI through the in-kernel LAPIC)
+  on2     : (kernel option kvm.irqchip=on) kernel-irqchip=on (QEMU's default) with -smp 2: IOAPIC, PIC and PIT in the kernel, the guest's timer check must
+            pass, and the serial port and the disk controller work through IOAPIC pins
   virtio  : -smp 2, virtio-blk + virtio-net (slirp): read and write a sector, DHCP/ping the gateway
 
+The outer guest boots with LEANDROS_KVMQEMU_CMDLINE (default "kvm.irqchip=on"); without that option in it on2 is left out.
 PASS = the nested guest reaches its initramfs marker and QEMU exits 0. Opt-in (not in the default regress).
 Usage: LEANDROS_RUN_ID=<lane> python3 kvmqemux86test.py
 """
@@ -99,13 +102,15 @@ GREP = ("grep -a 'NESTED-' {log}; grep -a 'Linux version\\|rror\\|SMP:\\|CPU1\\|
 TMO = os.environ.get("LEANDROS_KVMQEMU_TMO", "900")
 
 
-def run_case(smp, log, extra="", initrd="initrd.gz"):
-    return (f"cd /root/n; timeout {TMO} qemu-system-x86_64 {ACC}-smp {smp} -initrd {initrd} {extra}{APP}> {log} 2>&1; "
+def run_case(smp, log, extra="", initrd="initrd.gz", chip="split"):
+    acc = ACC.replace("kernel-irqchip=split", "kernel-irqchip=" + chip)
+    return (f"cd /root/n; timeout {TMO} qemu-system-x86_64 {acc}-smp {smp} -initrd {initrd} {extra}{APP}> {log} 2>&1; "
             f"echo QEMU_RC=$?; grep -a -c . {log}; " + GREP.format(log=log))
 
 
 RUN1 = run_case(1, "q1.log")
 RUN4 = run_case(4, "q4.log")
+RUNO = run_case(2, "qo.log", chip="on") + "; grep -a -i 'timer.*not connected\\|MP-BIOS bug' qo.log | sed 's/^/TIMER-CHECK: /'"
 RUNV = run_case(2, "qv.log", extra="-drive file=disk.img,if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 "
                 "-netdev user,id=n0 -device virtio-net-pci,netdev=n0 ", initrd="initrd2.gz") + \
     "; echo DISK_AFTER=$(dd if=disk.img bs=512 skip=9 count=1 2>/dev/null | head -c 14)"
@@ -126,6 +131,9 @@ def main():
                      (os.path.join(REPO, "f2fs-data0-x86_64.img"), root)):
         if subprocess.run([*imgclone.CPC, src, dst], capture_output=True).returncode != 0:
             imgclone.clone_file(src, dst)
+    cmdline = os.environ.get("LEANDROS_KVMQEMU_CMDLINE", "kvm.irqchip=on")
+    if cmdline:
+        subprocess.run([os.path.join(REPO, "scripts", "set-image-cmdline.sh"), img, cmdline], check=True, stdout=subprocess.DEVNULL)
     env.update(LEANDROS_DISK_IMAGE=img, LEANDROS_ROOT_IMAGE=root)
     fails = []
 
@@ -148,7 +156,7 @@ def main():
             print(out[-1200:])
             check("qemu + Alpine kernel + initramfs staged in the guest", "SETUP_DONE" in out, out[-500:])
             if "SETUP_DONE" in out:
-                only = os.environ.get("LEANDROS_KVMQEMU_CASES", "split1,split4,virtio").split(",")
+                only = os.environ.get("LEANDROS_KVMQEMU_CASES", "split1,split4,on2,virtio").split(",")
                 if "split1" in only:
                     rc, out = drv("run", RUN1, "1000", "x86_64", timeout=1100, env=env)
                     print(out[-2200:])
@@ -163,6 +171,16 @@ def main():
                     check("split4: nested guest reaches the initramfs", "NESTED-GUEST: init started on x86_64" in out, "marker")
                     check("split4: guest sees 4 CPUs (INIT/SIPI)", "NESTED-CPUS: 4" in out, "smp")
                     check("split4: QEMU exits 0", "QEMU_RC=0" in out, "rc")
+                if "on2" in only and "kvm.irqchip=on" not in cmdline.split():
+                    print("[SKIP] on2: the kernel command line has no kvm.irqchip=on")
+                elif "on2" in only:
+                    rc, out = drv("run", RUNO, "1000", "x86_64", timeout=1100, env=env)
+                    print(out[-2200:])
+                    check("on2: QEMU with kernel-irqchip=on starts", qok(out), out[-400:])
+                    check("on2: nested guest reaches the initramfs", "NESTED-GUEST: init started on x86_64" in out, "marker")
+                    check("on2: guest sees 2 CPUs", "NESTED-CPUS: 2" in out, "smp")
+                    check("on2: the guest's timer check passes", "TIMER-CHECK:" not in out, "timer")
+                    check("on2: QEMU exits 0", "QEMU_RC=0" in out, "rc")
                 if "virtio" in only:
                     rc, out = drv("run", RUNV, "1200", "x86_64", timeout=1300, env=env)
                     print(out[-3200:])

@@ -36,7 +36,8 @@ pub struct Vm {
     pub slots: Mutex<SlotTable>,
     /// Serializes changes of the slot table and what belongs to it (dirty bitmap, MTE), like Linux `slots_lock`. It sleeps:
     /// its holders look at the address space, fault in memory and copy from and to the user. Order: slots_lock, then the
-    /// address space, then `s2`, then `slots`; `vcpus` is taken for a moment and nothing but `arch` or `vgic` under it.
+    /// address space, then `s2`, then `slots`; `vcpus` is taken for a moment and nothing but `arch`, `vgic` or the x86
+    /// `routes` under it.
     pub slots_lock: sleeplock::SleepLock,
     /// Dirty bitmap per memslot id (`Some` while the slot has LOG_DIRTY_PAGES; `dirty.rs`).
     pub dirty: Mutex<[Option<Vec<u64>>; KVM_NR_MEMSLOTS as usize]>,

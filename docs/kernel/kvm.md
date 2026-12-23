@@ -80,7 +80,21 @@ A host frame must not carry stale tags into a guest, so each frame is stripped o
 
 ## x86-64 backend (AMD SVM)
 
-`kernel/src/kvm` is split into an architecture-neutral core and `aarch64`/`x86` backends (`KVM` depends on `ARCH_ARM64 || ARCH_X86_64`; `CONFIG_KVM=y` in the x86-64 default config). Both share one stage-2 walker over a `PteFormat` (AArch64 stage 2, or 4-level NPT with a 48-bit guest-physical cap) and one flush protocol (a generation plus a kick and wait before unpinning). The x86 side has the VMCB set-up and run loop with the exit set, a CPUID filter (supported-CPUID hide/expose table) and MSR routes (EFER and PAT validation, MTRR/MCE/HWCR/DE_CFG/OSVW/SPEC_CTRL), FP state swap, and two interrupt-controller modes: userspace irqchip, and the **split irqchip** (an in-kernel LAPIC with MSI routing, `KVM_SIGNAL_MSI`, `irqfd` with resample, IOAPIC EOI exits, `GET/SET_LAPIC`) with which an **unmodified QEMU** boots a guest (`kvmqemux86`). Guest TSCs are aligned from the pvclock records so the guest's vDSO fast path is on when the host clock is stable. A CPU without next-RIP save (TCG) decodes intercept lengths; only NPT is required. The speculation mitigations are in the next section; `kvm.srso=ibpb_exit|off` (default `ibpb_exit`) is the knob.
+`kernel/src/kvm` is split into an architecture-neutral core and `aarch64`/`x86` backends (`KVM` depends on `ARCH_ARM64 || ARCH_X86_64`; `CONFIG_KVM=y` in the x86-64 default config). Both share one stage-2 walker over a `PteFormat` (AArch64 stage 2, or 4-level NPT with a 48-bit guest-physical cap) and one flush protocol (a generation plus a kick and wait before unpinning). The x86 side has the VMCB set-up and run loop with the exit set, a CPUID filter (supported-CPUID hide/expose table) and MSR routes (EFER and PAT validation, MTRR/MCE/HWCR/DE_CFG/OSVW/SPEC_CTRL), FP state swap, and three interrupt-controller modes: userspace irqchip, the full **in-kernel irqchip** (next section), and the **split irqchip** (an in-kernel LAPIC with MSI routing, `KVM_SIGNAL_MSI`, `irqfd` with resample, IOAPIC EOI exits, `GET/SET_LAPIC`) with which an **unmodified QEMU** boots a guest (`kvmqemux86`). Guest TSCs are aligned from the pvclock records so the guest's vDSO fast path is on when the host clock is stable. A CPU without next-RIP save (TCG) decodes intercept lengths; only NPT is required. The speculation mitigations are in the next section; `kvm.srso=ibpb_exit|off` (default `ibpb_exit`) is the knob.
+
+### In-kernel irqchip (`KVM_CREATE_IRQCHIP`, `KVM_CREATE_PIT2`)
+
+**Kernel option `kvm.irqchip=on`, default off.** Without it these ioctls are `ENOTTY`, `KVM_CAP_PIT2` and the caps next to it are 0, and QEMU needs `kernel-irqchip=split`, which works without the option.
+
+This is what QEMU uses by default (`kernel-irqchip=on`). The PIC pair with ELCR, the IOAPIC (24 pins, version 0x11, no EOI register, so the LAPIC does not offer directed EOI) and the PIT are pure models in `kvm/src/x86/{pic,ioapic,pit}.rs`; the glue is `kernel/src/kvm/x86/apic.rs`.
+
+- One spin lock per VM guards the three models. They only compute: messages are delivered and vCPUs kicked after the unlock.
+- A GSI may go to one pin of each controller, or to one MSI. After `KVM_CREATE_IRQCHIP` GSI n is pin n of the PIC and of the IOAPIC. The level of a pin is the OR of its sources (userspace, PIT, irqfd with resample).
+- An EOI goes from the LAPIC to the IOAPIC without an exit. It first lowers the line of a resampling irqfd and signals its resamplefd; a level pin that is still up is then sent once more.
+- The PIT has no host timer. The vCPU with the lowest number polls it and its next tick bounds the guest entry and the sleep. The shortest period is 200 us. Lost ticks are made up for, one after each EOI, unless `KVM_REINJECT_CONTROL` turns that off.
+- `KVM_INTERRUPT` is refused (`ENXIO`): the PIC is the only source of external interrupts.
+- `KVM_SET_IRQCHIP` and `KVM_SET_PIT2` take any bytes and make a valid state of them.
+- Not there: the NMI watchdog through LINT0, the RTC's coalesced-interrupt report, `KVM_CAP_SET_BOOT_CPU_ID`.
 
 ## x86 (AMD SVM): speculation mitigations and the trust model
 

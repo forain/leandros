@@ -48,6 +48,8 @@ const KVM_CAP_TSC_DEADLINE_TIMER: usize = 0x48;
 const KVM_CAP_XSAVE2: usize = 0xd0;
 const KVM_CAP_SREGS2: usize = 0xc8;
 const KVM_CAP_PIT2: usize = 0x21;
+const KVM_CAP_PIT_STATE2: usize = 35;
+const KVM_CAP_REINJECT_CONTROL: usize = 24;
 const KVM_CAP_EXCEPTION_PAYLOAD: usize = 0xa4;
 const KVM_CAP_X86_USER_SPACE_MSR: usize = 0xbc;
 const KVM_CAP_USER_MEMORY: usize = 3;
@@ -162,6 +164,87 @@ g_skip3_s:
   iretw
 .globl g_skip3_e
 g_skip3_e:
+// irqchip: the PIC at vectors 0x20/0x28. Port 0x80 = set up, 0x82 = IRQ 4 and 10 taken (counts at 0x2004 and 0x200a),
+// 0x84 = 50 ticks of the PIT at 1 kHz (0x2000).
+.globl g_pic_s
+g_pic_s:
+  mov $0x11, %al
+  out %al, $0x20
+  out %al, $0xa0
+  mov $0x20, %al
+  out %al, $0x21
+  mov $0x28, %al
+  out %al, $0xa1
+  mov $4, %al
+  out %al, $0x21
+  mov $2, %al
+  out %al, $0xa1
+  mov $1, %al
+  out %al, $0x21
+  out %al, $0xa1
+  mov $0xeb, %al
+  out %al, $0x21
+  mov $0xfb, %al
+  out %al, $0xa1
+  movw $(g_pic_4 - g_pic_s + 0x1000), 0x90
+  movw $0, 0x92
+  movw $(g_pic_10 - g_pic_s + 0x1000), 0xa8
+  movw $0, 0xaa
+  movw $(g_pic_0 - g_pic_s + 0x1000), 0x80
+  movw $0, 0x82
+  mov $0x80, %dx
+  out %al, %dx
+1:
+  sti
+  hlt
+  cli
+  cmpw $0, 0x2004
+  je 1b
+  cmpw $0, 0x200a
+  je 1b
+  mov $0x82, %dx
+  out %al, %dx
+  mov $0x34, %al
+  out %al, $0x43
+  mov $0xa9, %al
+  out %al, $0x40
+  mov $0x04, %al
+  out %al, $0x40
+  mov $0xea, %al
+  out %al, $0x21
+2:
+  sti
+  hlt
+  cli
+  cmpw $50, 0x2000
+  jb 2b
+  mov $0x84, %dx
+  out %al, %dx
+  hlt
+g_pic_4:
+  incw 0x2004
+  push %ax
+  mov $0x20, %al
+  out %al, $0x20
+  pop %ax
+  iret
+g_pic_10:
+  incw 0x200a
+  push %ax
+  mov $0x20, %al
+  out %al, $0xa0
+  out %al, $0x20
+  pop %ax
+  iret
+g_pic_0:
+  incw 0x2000
+  push %ax
+  mov $0x20, %al
+  out %al, $0x20
+  pop %ax
+  iret
+.globl g_pic_e
+g_pic_e:
 // manyvms: report the word at 0x2000 again and again
 .globl g_peek_s
 g_peek_s:
@@ -659,6 +742,7 @@ g_la_e:
 
 extern "C" {
     static g_dr_s: u8; static g_dr_e: u8; static g_hostregs_s: u8; static g_hostregs_e: u8; static g_skip2_s: u8; static g_skip2_e: u8; static g_skip3_s: u8; static g_skip3_e: u8;
+    static g_pic_s: u8; static g_pic_e: u8;
     static g_peek_s: u8; static g_peek_e: u8;
     static g_basic_s: u8; static g_basic_e: u8; static g_cpuid_s: u8; static g_cpuid_e: u8; static g_pio_s: u8; static g_pio_e: u8;
     static g_touch_s: u8; static g_touch_e: u8; static g_hlt_s: u8; static g_hlt_e: u8; static g_irq_s: u8; static g_irq_e: u8; static g_h20_s: u8; static g_h20_e: u8;
@@ -779,6 +863,36 @@ unsafe fn ph_open() -> bool {
     pass(n, b"/dev/kvm opens, API 12, VM + vCPU + 2-page mmap")
 }
 
+/// Is `word` one of the words of the kernel's command line?
+unsafe fn cmdline_has(word: &[u8]) -> bool {
+    extern "C" { fn read(fd: c_int, buf: *mut u8, n: usize) -> isize; }
+    let fd = open(b"/proc/cmdline\0".as_ptr(), 0);
+    if fd < 0 { return false; }
+    let (mut b, mut len) = ([0u8; 4096], 0);
+    while len < b.len() {
+        let r = read(fd, b.as_mut_ptr().add(len), b.len() - len);
+        if r <= 0 { break; }
+        len += r as usize;
+    }
+    close(fd);
+    b[..len].split(|c| c.is_ascii_whitespace()).any(|w| w == word)
+}
+
+/// The kernel has no in-kernel PIC, IOAPIC and PIT (`kvm.irqchip=on` is not given): the ioctls must be unknown, then the phase is skipped.
+unsafe fn no_irqchip(n: &[u8]) -> bool {
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let vm = ioctl(kvm, KVM_CREATE_VM_, 0usize);
+    if vm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
+    let pit = [0u32; 16];
+    if ioctl(vm, KVM_CREATE_IRQCHIP_, 0usize) != -1 || errno() != ENOTTY_ { return fail(n, b"CREATE_IRQCHIP with the option off (want ENOTTY)", errno() as u64); }
+    if ioctl(vm, KVM_CREATE_PIT2_, pit.as_ptr()) != -1 || errno() != ENOTTY_ { return fail(n, b"CREATE_PIT2 with the option off (want ENOTTY)", errno() as u64); }
+    close(vm);
+    close(kvm);
+    skip(n, b"needs kvm.irqchip=on on the kernel command line; without it the ioctls are ENOTTY")
+}
+const ENOTTY_: c_int = 25;
+
 unsafe fn ph_caps() -> bool {
     let n = b"caps";
     let kvm = open_kvm();
@@ -790,8 +904,14 @@ unsafe fn ph_caps() -> bool {
         (KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2, b"MANUAL_DIRTY_LOG_PROTECT2"), (KVM_CAP_SET_TSS_ADDR, b"SET_TSS_ADDR"), (KVM_CAP_ADJUST_CLOCK, b"ADJUST_CLOCK")] {
         if ext(c) <= 0 { return fail(n, name, ext(c) as u64); }
     }
+    // All of the in-kernel irqchip or nothing of it, as the kernel's command line says.
+    let chip = cmdline_has(b"kvm.irqchip=on") as c_int;
+    for (c, name) in [(KVM_CAP_PIT2, &b"PIT2 against kvm.irqchip="[..]), (KVM_CAP_PIT_STATE2, b"PIT_STATE2 against kvm.irqchip="),
+        (KVM_CAP_REINJECT_CONTROL, b"REINJECT_CONTROL against kvm.irqchip=")] {
+        if ext(c) != chip { return fail(n, name, ext(c) as u64); }
+    }
     // Not offered in M1 (svm.md D1/D3/D5): QEMU then takes the userspace paths.
-    for (c, name) in [(KVM_CAP_PIT2, &b"PIT2"[..]), (KVM_CAP_XSAVE2, b"XSAVE2"), (KVM_CAP_SREGS2, b"SREGS2"),
+    for (c, name) in [(KVM_CAP_XSAVE2, &b"XSAVE2"[..]), (KVM_CAP_SREGS2, b"SREGS2"),
         (KVM_CAP_EXCEPTION_PAYLOAD, b"EXCEPTION_PAYLOAD"), (KVM_CAP_X86_USER_SPACE_MSR, b"X86_USER_SPACE_MSR"),
         (192, b"DIRTY_LOG_RING")] {
         if ext(c) != 0 { return fail(n, name, ext(c) as u64); }
@@ -801,7 +921,7 @@ unsafe fn ph_caps() -> bool {
     let sz = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0usize);
     if !want(n, b"GET_VCPU_MMAP_SIZE", sz as u64, 8192) { return false; }
     close(kvm);
-    pass(n, b"M1 capability set: userspace-irqchip caps on, IRQCHIP/XSAVE2/SREGS2/dirty ring off, mmap size 8192")
+    pass(n, b"capability set: PIT2 as kvm.irqchip= says, XSAVE2/SREGS2/dirty ring off, mmap size 8192")
 }
 
 unsafe fn ph_cpuid() -> bool {
@@ -1723,11 +1843,14 @@ unsafe fn set_routes(vm: c_int, f: fn(u32) -> u32) -> c_int {
 fn route_vec(g: u32) -> u32 { match g { 3 => 0x63, 4 => 0x64, 5 => 0x65, 6 => 0x66 | 0x8000, 7 => 0x67 | 0x8000, _ => 0x80 + g } }
 
 /// Split-irqchip VM: SPLIT_IRQCHIP(24), RAM, the handler blob + IVT, `code` (and optionally `code1`), `nv` vCPUs in real mode.
-unsafe fn split_vm(n: &[u8], kvm: c_int, code: &[u8], nv: usize) -> Option<(c_int, *mut u8, [Option<X>; 2])> {
+unsafe fn split_vm(n: &[u8], kvm: c_int, code: &[u8], nv: usize) -> Option<(c_int, *mut u8, [Option<X>; 2])> { lapic_vm(n, kvm, code, nv, false) }
+/// `full`: KVM_CREATE_IRQCHIP instead.
+unsafe fn lapic_vm(n: &[u8], kvm: c_int, code: &[u8], nv: usize, full: bool) -> Option<(c_int, *mut u8, [Option<X>; 2])> {
     let vm = ioctl(kvm, KVM_CREATE_VM_, 0usize);
     if vm < 0 { fail(n, b"CREATE_VM errno", errno() as u64); return None; }
-    if en_cap(vm, KVM_CAP_SPLIT_IRQCHIP, 24) != 0 { fail(n, b"ENABLE_CAP SPLIT_IRQCHIP errno", errno() as u64); return None; }
-    if en_cap(vm, KVM_CAP_SPLIT_IRQCHIP, 24) == 0 { fail(n, b"second SPLIT_IRQCHIP must fail", 0); return None; }
+    if full && ioctl(vm, KVM_CREATE_IRQCHIP_, 0usize) != 0 { fail(n, b"CREATE_IRQCHIP errno", errno() as u64); return None; }
+    if !full && en_cap(vm, KVM_CAP_SPLIT_IRQCHIP, 24) != 0 { fail(n, b"ENABLE_CAP SPLIT_IRQCHIP errno", errno() as u64); return None; }
+    if en_cap(vm, KVM_CAP_SPLIT_IRQCHIP, 24) == 0 { fail(n, b"SPLIT_IRQCHIP with an irqchip must fail", 0); return None; }
     let ram = guest_ram(n, RAM)?;
     core::ptr::copy_nonoverlapping(code.as_ptr(), ram.add(CODE as usize), code.len());
     let hv = code!(g_hv_s, g_hv_e);
@@ -1881,6 +2004,115 @@ unsafe fn ph_ipi() -> bool {
     pass(n, b"INIT+SIPI over x2APIC ICR starts a sleeping AP at the SIPI vector; a fixed IPI wakes its HLT and runs the handler")
 }
 
+const KVM_CREATE_IRQCHIP_: usize = 0xAE60;
+const KVM_GET_IRQCHIP_: usize = 0xC208_AE62;
+const KVM_SET_IRQCHIP_: usize = 0x8208_AE63;
+const KVM_CREATE_PIT2_: usize = 0x4040_AE77;
+const KVM_GET_PIT2_: usize = 0x8070_AE9F;
+const KVM_SET_PIT2_: usize = 0x4070_AEA0;
+const EEXIST_: c_int = 17;
+const ENXIO_: c_int = 6;
+#[repr(C)] #[derive(Clone, Copy, PartialEq)] struct Irqchip { id: u32, pad: u32, b: [u8; 512] }
+
+/// The PIC masked; IOAPIC pin 5 = edge, vector 0x65, pin 6 = level, vector 0x66, both to APIC 0.
+unsafe fn set_pins(n: &[u8], vm: c_int) -> bool {
+    for id in 0..2 {
+        let mut c = Irqchip { id, pad: 0, b: [0; 512] };
+        if ioctl(vm, KVM_GET_IRQCHIP_, &mut c as *mut Irqchip) != 0 { return fail(n, b"GET_IRQCHIP pic errno", errno() as u64); }
+        c.b[2] = 0xff;
+        if ioctl(vm, KVM_SET_IRQCHIP_, &c as *const Irqchip) != 0 { return fail(n, b"SET_IRQCHIP pic errno", errno() as u64); }
+    }
+    let mut c = Irqchip { id: 2, pad: 0, b: [0; 512] };
+    if ioctl(vm, KVM_GET_IRQCHIP_, &mut c as *mut Irqchip) != 0 { return fail(n, b"GET_IRQCHIP ioapic errno", errno() as u64); }
+    if c.b[..8] != 0xFEC0_0000u64.to_le_bytes() || c.b[24 + 2] != 1 { return fail(n, b"IOAPIC at reset: base, pin 0 masked", c.b[26] as u64); }
+    c.b[24 + 5 * 8..24 + 6 * 8].copy_from_slice(&0x65u64.to_le_bytes());
+    c.b[24 + 6 * 8..24 + 7 * 8].copy_from_slice(&0x8066u64.to_le_bytes());
+    if ioctl(vm, KVM_SET_IRQCHIP_, &c as *const Irqchip) != 0 { return fail(n, b"SET_IRQCHIP ioapic errno", errno() as u64); }
+    let mut d = Irqchip { id: 2, pad: 0, b: [0; 512] };
+    ioctl(vm, KVM_GET_IRQCHIP_, &mut d as *mut Irqchip);
+    if d != c { return fail(n, b"GET_IRQCHIP after SET_IRQCHIP differs", 0); }
+    c.id = 3;
+    if ioctl(vm, KVM_SET_IRQCHIP_, &c as *const Irqchip) == 0 || errno() != EINVAL_ { return fail(n, b"SET_IRQCHIP chip 3 (want EINVAL)", errno() as u64); }
+    true
+}
+
+unsafe fn ph_ioapic() -> bool {
+    let n = b"ioapic";
+    if !cmdline_has(b"kvm.irqchip=on") { return no_irqchip(n); }
+    let Some((x, _e, ne, fds)) = inject_case(n, code!(g_wf_s, g_wf_e), 3) else { return false };
+    if mem16(&x, 0x2300 + 2 * 0x65) != 0x65 { return fail(n, b"edge irqfd -> IOAPIC pin 5 -> vector 0x65 handler", 0); }
+    if mem16(&x, 0x2300 + 2 * 0x66) != 0x66 { return fail(n, b"level irqfd -> IOAPIC pin 6 -> vector 0x66 handler", 0); }
+    let mut c: u64 = 0;
+    if read(fds[2], &mut c as *mut u64 as *mut u8, 8) != 8 || c == 0 { return fail(n, b"resamplefd not signalled by the guest EOI", c); }
+    if ne != 0 { return fail(n, b"IOAPIC_EOI exits with the IOAPIC in the kernel", ne as u64); }
+    let mut s = Irqchip { id: 2, pad: 0, b: [0; 512] };
+    ioctl(x.vm, KVM_GET_IRQCHIP_, &mut s as *mut Irqchip);
+    if s.b[16..20] != [0; 4] || s.b[24 + 6 * 8 + 1] & 0x40 != 0 { return fail(n, b"pin 6 after the EOI: line or remote IRR still set", s.b[24 + 6 * 8 + 1] as u64); }
+    pass(n, b"KVM_CREATE_IRQCHIP: irqfds reach the guest through IOAPIC pins, the EOI lowers the level pin and signals the resamplefd without an exit")
+}
+
+struct PicT { vm: c_int }
+extern "C" fn pic_thread(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let vm = (*(a as *const PicT)).vm;
+        for irq in [4, 10] {
+            usleep(20_000);
+            for level in [1, 0] { let l = IrqLvl { irq, level }; ioctl(vm, KVM_IRQ_LINE_, &l as *const IrqLvl); }
+        }
+    }
+    null_mut()
+}
+unsafe fn ph_pic() -> bool {
+    let n = b"pic";
+    if !cmdline_has(b"kvm.irqchip=on") { return no_irqchip(n); }
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let vm = ioctl(kvm, KVM_CREATE_VM_, 0usize);
+    if vm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
+    let pit = [0u32; 16];
+    if ioctl(vm, KVM_CREATE_PIT2_, pit.as_ptr()) == 0 { return fail(n, b"CREATE_PIT2 without an irqchip must fail", 0); }
+    if ioctl(vm, KVM_CREATE_IRQCHIP_, 0usize) != 0 { return fail(n, b"CREATE_IRQCHIP errno", errno() as u64); }
+    if ioctl(vm, KVM_CREATE_IRQCHIP_, 0usize) == 0 || errno() != EEXIST_ { return fail(n, b"second CREATE_IRQCHIP (want EEXIST)", errno() as u64); }
+    if ioctl(vm, KVM_CREATE_PIT2_, pit.as_ptr()) != 0 { return fail(n, b"CREATE_PIT2 errno", errno() as u64); }
+    if ioctl(vm, KVM_CREATE_PIT2_, pit.as_ptr()) == 0 || errno() != EEXIST_ { return fail(n, b"second CREATE_PIT2 (want EEXIST)", errno() as u64); }
+    // Two pins of one controller for a GSI.
+    let mut two: Routing = core::mem::zeroed();
+    two.nr = 2;
+    for i in 0..2 { two.e[i] = [9, 1, 0, 0, 2, 9 + i as u32, 0, 0, 0, 0, 0, 0]; }
+    if ioctl(vm, KVM_SET_GSI_ROUTING_, &two as *const Routing) == 0 { return fail(n, b"a GSI on two pins of the IOAPIC must fail", 0); }
+    let Some(ram) = guest_ram(n, RAM) else { return false };
+    let code = code!(g_pic_s, g_pic_e);
+    core::ptr::copy_nonoverlapping(code.as_ptr(), ram.add(CODE as usize), code.len());
+    if set_slot(vm, 0, 0, 0, RAM as u64, ram) != 0 { return fail(n, b"SET_USER_MEMORY_REGION errno", errno() as u64); }
+    let Some((vcpu, run)) = new_vcpu(n, vm, kvm, 0) else { return false };
+    let x = X { kvm, vm, vcpu, run, ram };
+    if !real_regs(&x, CODE) { return fail(n, b"set real-mode regs errno", errno() as u64); }
+    let irq = 0x20u32;
+    if ioctl(vcpu, KVM_INTERRUPT, &irq as *const u32) == 0 || errno() != ENXIO_ { return fail(n, b"KVM_INTERRUPT with a PIC in the kernel (want ENXIO)", errno() as u64); }
+    if !expect_io(n, &x, b"PIC set up", 0x80, true, 1) { return false; }
+    let mut a = PicT { vm };
+    let mut t = 0usize;
+    pthread_create(&mut t, null(), pic_thread, &mut a as *mut PicT as *mut c_void);
+    let ok = expect_io(n, &x, b"IRQ 4 and 10", 0x82, true, 1);
+    pthread_join(t, null_mut());
+    if !ok { return false; }
+    if mem16(&x, 0x2004) != 1 || mem16(&x, 0x200a) != 1 { return fail(n, b"IRQ 4/10 handler runs", (mem16(&x, 0x2004) as u64) << 16 | mem16(&x, 0x200a) as u64); }
+    let t0 = now_ns();
+    if !expect_io(n, &x, b"50 ticks", 0x84, true, 1) { return false; }
+    let ms = (now_ns() - t0) / 1_000_000;
+    if ms < 40 { return fail(n, b"50 ticks at 1 kHz came too fast, ms", ms); }
+    // Bytes no VMM would send: refused or cleaned, never a crash.
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    for i in 0..60u32 {
+        let mut c = Irqchip { id: i % 3, pad: 0, b: [0; 512] };
+        for b in c.b.iter_mut() { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; *b = seed as u8; }
+        if ioctl(vm, KVM_SET_IRQCHIP_, &c as *const Irqchip) != 0 { return fail(n, b"SET_IRQCHIP with odd bytes errno", errno() as u64); }
+        if ioctl(vm, KVM_SET_PIT2_, c.b.as_ptr()) != 0 { return fail(n, b"SET_PIT2 with odd bytes errno", errno() as u64); }
+        if ioctl(vm, KVM_GET_PIT2_, c.b.as_mut_ptr()) != 0 { return fail(n, b"GET_PIT2 errno", errno() as u64); }
+    }
+    pass(n, b"in-kernel PIC and PIT: cascade, EOI, 50 ticks at 1 kHz, EEXIST/ENXIO rules, any chip state is taken")
+}
+
 struct Inj { vm: c_int, mode: u32, fds: [c_int; 4] }
 extern "C" fn inj_thread(a: *mut c_void) -> *mut c_void {
     unsafe {
@@ -1899,7 +2131,7 @@ extern "C" fn inj_thread(a: *mut c_void) -> *mut c_void {
                 ioctl(j.vm, KVM_IRQ_LINE_STATUS_, &mut d as *mut IrqLvl);
                 if d.irq as i32 != -1 { FAIL += 1; Line::new().s(b"KVMTEST msi FAIL deassert status ").d(d.irq as u64).flush(); }
             }
-            1 => {
+            1 | 3 => {
                 let one: u64 = 1;
                 write(j.fds[0], &one as *const u64 as *const u8, 8);
                 usleep(20_000);
@@ -1921,11 +2153,12 @@ extern "C" fn inj_thread(a: *mut c_void) -> *mut c_void {
 unsafe fn inject_case(n: &[u8], code: &[u8], mode: u32) -> Option<(X, [u8; 8], usize, [c_int; 4])> {
     let kvm = open_kvm();
     if kvm < 0 { fail(n, b"open errno", errno() as u64); return None; }
-    let (vm, _ram, mut xs) = split_vm(n, kvm, code, 1)?;
+    let (vm, _ram, mut xs) = lapic_vm(n, kvm, code, 1, mode == 3)?;
     if ioctl(vm, KVM_SET_GSI_ROUTING_, &Routing { nr: 1, flags: 1, e: [[0; 12]; 24] } as *const Routing) == 0 { fail(n, b"routing with flags must fail", 0); return None; }
-    if set_routes(vm, route_vec) != 0 { fail(n, b"SET_GSI_ROUTING (24 MSI) errno", errno() as u64); return None; }
+    if mode != 3 && set_routes(vm, route_vec) != 0 { fail(n, b"SET_GSI_ROUTING (24 MSI) errno", errno() as u64); return None; }
+    if mode == 3 && !set_pins(n, vm) { return None; }
     let mut fds = [-1; 4];
-    if mode == 1 {
+    if mode == 1 || mode == 3 {
         fds = [eventfd(0, EFD_NONBLOCK), eventfd(0, EFD_NONBLOCK), eventfd(0, EFD_NONBLOCK), -1];
         let a = IrqfdArg { fd: fds[0] as u32, gsi: 5, flags: 0, resample: 0, pad: [0; 16] };
         if ioctl(vm, KVM_IRQFD_, &a as *const IrqfdArg) != 0 { fail(n, b"KVM_IRQFD edge errno", errno() as u64); return None; }
@@ -2466,13 +2699,13 @@ unsafe fn ph_vmstop() -> bool {
     pass(n, b"SIGSTOP and SIGCONT reach a VMM with a spinning guest, a halted one, and a thread that waits for the vCPU")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 44] = [
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 46] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"pinslot", ph_pinslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
     (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
     (b"specctrl", ph_specctrl), (b"hostinsn", ph_hostinsn), (b"drswitch", ph_drswitch), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev), (b"vcpushare", ph_vcpushare),
-    (b"flushshare", ph_flushshare), (b"vmkill", ph_vmkill), (b"vmstop", ph_vmstop), (b"manyvms", ph_manyvms),
+    (b"flushshare", ph_flushshare), (b"vmkill", ph_vmkill), (b"vmstop", ph_vmstop), (b"manyvms", ph_manyvms), (b"pic", ph_pic), (b"ioapic", ph_ioapic),
 ];
 

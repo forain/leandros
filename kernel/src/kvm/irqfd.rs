@@ -45,7 +45,12 @@ impl Vm {
         if pure::deassign(a) {
             let removed = self.irqfds.lock().deassign(slot, a.gsi);
             return match removed {
-                Some(e) => { release(e); 0 }
+                Some(e) => {
+                    #[cfg(target_arch = "x86_64")]
+                    self.irqfd_gone(&e);
+                    release(e);
+                    0
+                }
                 None => -2,
             };
         }

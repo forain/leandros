@@ -88,6 +88,12 @@ fn post_save(st: &mut XState, run: *mut KvmRun) {
     }
 }
 
+/// IN: the data goes to AL, AX or EAX.
+fn set_in_data(st: &mut XState, size: u8, d: u64) {
+    let old = st.gpr(0);
+    st.set_gpr(0, match size { 1 => (old & !0xff) | (d & 0xff), 2 => (old & !0xffff) | (d & 0xffff), _ => d & 0xffff_ffff });
+}
+
 /// Finish the userspace exit of the previous KVM_RUN. Some(r) = return to userspace again.
 fn complete_pending(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -> Option<isize> {
     let p = core::mem::replace(&mut st.pending, Pending::None);
@@ -95,10 +101,7 @@ fn complete_pending(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmR
         Pending::PioIn { size } => {
             let mut b = [0u8; 4];
             unsafe { core::ptr::copy_nonoverlapping(pio_page(v), b.as_mut_ptr(), size as usize); }
-            let d = u32::from_le_bytes(b) as u64;
-            let old = st.gpr(0);
-            let nv = match size { 1 => (old & !0xff) | (d & 0xff), 2 => (old & !0xffff) | (d & 0xffff), _ => d & 0xffff_ffff };
-            st.set_gpr(0, nv);
+            set_in_data(st, size, u32::from_le_bytes(b) as u64);
             None
         }
         Pending::Emul { mut emul, read, pio, size } => {
@@ -122,6 +125,7 @@ fn complete_pending(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmR
 fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, mut emul: Emul, mut regs: emul::Regs, mut o: Outcome) -> Flow {
     // Over the budget the guest goes on from the registers reached so far: the run loop sees signals and reschedules.
     let mut budget = KernelBudget::default();
+    let mut served = 0;
     loop {
         if matches!(&o, Outcome::Io(req) if budget.stop_before(req)) { o = Outcome::Restart; }
         match o {
@@ -149,6 +153,14 @@ fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, m
                 o = emul.resume(&mut regs, &mut env, data);
                 budget.served(&req);
             }
+            Outcome::Io(req) if chip_access(vm, st, &req).map(|d| served = d).is_some() => {
+                let cfg = st.walk_cfg(st.maxphys());
+                let mut mem = VmMem { vm, v };
+                let isio = |gpa: u64| is_mmio(vm, gpa);
+                let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
+                o = emul.resume(&mut regs, &mut env, served);
+                budget.served(&req);
+            }
             Outcome::Io(req) => {
                 st.apply_emul_regs(&regs);
                 unsafe {
@@ -171,6 +183,11 @@ fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, m
             }
         }
     }
+}
+
+/// A port or register access that the in-kernel PIC, PIT or IOAPIC answers: the data of a read.
+fn chip_access(vm: &Vm, st: &XState, req: &emul::IoReq) -> Option<u64> {
+    if req.pio { apic::pio(vm, st.id as usize, req.addr as u16, req.size, req.write, req.data) } else { apic::ioapic_mmio(vm, req.addr, req.size, req.write, req.data) }
 }
 
 /// An access to the in-kernel xAPIC register page.
@@ -200,6 +217,13 @@ fn advance(st: &mut XState) {
     // The emulated instruction retired: the STI / MOV SS shadow that covered it ends (a HLT right after STI would
     // otherwise keep the interrupt window closed forever).
     st.vmcb().control.int_state &= !1;
+}
+
+/// The interrupt the in-kernel controllers have for vCPU `id`, and whether it is the PIC's: that one goes first, and its vector
+/// is known only at the acknowledge.
+fn next_irq(vm: &Vm, id: usize) -> Option<(u8, bool)> {
+    if apic::pic_pending(vm, id) { return Some((0, true)); }
+    apic::with(vm, id, |l| l.pending_vector()).flatten().map(|v| (v, false))
 }
 
 /// Event injection and interrupt windows (userspace irqchip): see svm-A.md 2.2 "Event delivery".
@@ -238,9 +262,9 @@ fn prepare_entry(vm: &Vm, st: &mut XState, run: *mut KvmRun) {
             c.int_vector = vec as u32;
             c.intercepts[vmcb::W3] |= w3::VINTR;
         }
-    } else if let Some(pv) = if split { apic::with(vm, id, |l| l.pending_vector()).flatten() } else { None } {
+    } else if let Some((pv, pic)) = if split { next_irq(vm, id) } else { None } {
         if none_inj && if_set && !shadow {
-            if let Some(vec) = apic::with(vm, id, |l| l.ack()).flatten() {
+            if let Some(vec) = if pic { apic::pic_ack(vm) } else { apic::with(vm, id, |l| l.ack()).flatten() } {
                 st.ev.interrupt.injected = 1;
                 st.ev.interrupt.nr = vec;
                 st.ev.interrupt.soft = 0;
@@ -352,6 +376,7 @@ enum Prep { Go(Option<u64>), Block(u64) }
 fn apic_prepare(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState) -> Prep {
     let id = v.id as usize;
     let n = apic::now(st.vmcb().control.tsc_offset);
+    let tick = apic::pit_poll(vm, id, n.ns);
     let (init, sipi, nmis, dl) = apic::with(vm, id, |l| {
         l.poll_timer(n);
         let init = l.take_init();
@@ -377,12 +402,12 @@ fn apic_prepare(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState) -> Prep {
         st.hw.0.flush = true;
     }
     st.nmi_pending = (st.nmi_pending + nmis).min(2);
-    if matches!(st.mp_state, KVM_MP_STATE_UNINITIALIZED | KVM_MP_STATE_INIT_RECEIVED) { return Prep::Block(u64::MAX); }
-    let dl_ns = dl.map(|d| apic::deadline_ns(d, n));
+    if matches!(st.mp_state, KVM_MP_STATE_UNINITIALIZED | KVM_MP_STATE_INIT_RECEIVED) { return Prep::Block(tick.unwrap_or(u64::MAX)); }
+    let dl_ns = dl.map(|d| apic::deadline_ns(d, n)).into_iter().chain(tick).min();
     if st.halted {
         let (rflags, shadow) = { let s = &st.vmcb().save; (s.rflags, st.vmcb().control.int_state & 1 != 0) };
         let can_irq = rflags & (1 << 9) != 0 && !shadow;
-        let pend = apic::with(vm, id, |l| l.pending_vector().is_some()).unwrap() || st.irq_pending.is_some();
+        let pend = next_irq(vm, id).is_some() || st.irq_pending.is_some();
         if st.nmi_pending > 0 || (pend && can_irq) { st.halted = false; } else { return Prep::Block(dl_ns.unwrap_or(u64::MAX)); }
     }
     Prep::Go(dl_ns)
@@ -551,6 +576,12 @@ fn handle_io(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, i1:
     let size: u8 = if i1 & 0x10 != 0 { 1 } else if i1 & 0x20 != 0 { 2 } else { 4 };
     if string { return emulate(vm, v, st, run); }
     if !is_in && vm.try_ioeventfd_bus(true, port as u64, size as u32, st.gpr(0) & (u64::MAX >> (64 - 8 * size as u32))) { st.vmcb().save.rip = i2; return Flow::Resume; }
+    if let Some(d) = apic::pio(vm, v.id as usize, port, size, !is_in, st.gpr(0)) {
+        if is_in { set_in_data(st, size, d); }
+        st.vmcb().save.rip = i2;
+        st.vmcb().control.int_state &= !1; // the instruction is done
+        return Flow::Resume;
+    }
     st.vmcb().save.rip = i2;
     unsafe {
         if !is_in {

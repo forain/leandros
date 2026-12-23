@@ -4,7 +4,7 @@ use super::uapi::*;
 use super::*;
 use ::kvm::x86::abi::*;
 use ::kvm::x86::cpuid::{self, Entry};
-use ::kvm::x86::msr;
+use ::kvm::x86::{msr, pit};
 use ::kvm::abi::ioctl::{KVM_SET_GSI_ROUTING, KVM_SIGNAL_MSI, KVM_ENABLE_CAP, KVM_GET_MP_STATE, KVM_GET_STATS_FD, KVM_SET_MP_STATE, KVM_SET_SIGNAL_MASK};
 
 fn host_msrs() -> msr::HostMsrs { msr::HostMsrs::default() }
@@ -75,12 +75,11 @@ fn msrs_io(v: Option<(&Vm, &mut XState, bool)>, arg: usize) -> isize {
 pub fn vm_ioctl(vm: &Arc<Vm>, cmd: usize, arg: usize) -> Option<isize> {
     Some(match cmd {
         KVM_SET_TSS_ADDR | KVM_SET_IDENTITY_MAP_ADDR => 0,
+        // ENOTTY without `kvm.irqchip=on`.
+        KVM_CREATE_IRQCHIP | KVM_GET_IRQCHIP | KVM_SET_IRQCHIP | KVM_CREATE_PIT | KVM_CREATE_PIT2 | KVM_GET_PIT | KVM_GET_PIT2
+        | KVM_SET_PIT | KVM_SET_PIT2 | KVM_REINJECT_CONTROL if !apic::offered() => return None,
         KVM_ENABLE_CAP => match rd::<KvmEnableCap>(arg) {
-            Ok(c) if c.cap as usize == KVM_CAP_SPLIT_IRQCHIP => {
-                // Linux: once, before any vCPU, at most 24 reserved IOAPIC pins.
-                if c.flags != 0 || c.args[0] > apic::MAX_IOAPIC_PINS || apic::on(vm) || (0..KVM_MAX_VCPUS as usize).any(|i| vm.vcpu(i).is_some()) { -EINVAL }
-                else { vm.arch.apic.pins.store(c.args[0] as u32, Ordering::Relaxed); vm.arch.apic.split.store(true, Ordering::Release); 0 }
-            }
+            Ok(c) if c.cap as usize == KVM_CAP_SPLIT_IRQCHIP => if c.flags != 0 { -EINVAL } else { apic::enable_split(vm, c.args[0]) },
             Ok(c) if c.cap as usize == KVM_CAP_X2APIC_API => {
                 if c.flags != 0 || c.args[0] & !(apic::X2APIC_API_VALID as u64) != 0 { -EINVAL }
                 else { vm.arch.apic.x2api.store(c.args[0] as u32, Ordering::Relaxed); 0 }
@@ -88,6 +87,27 @@ pub fn vm_ioctl(vm: &Arc<Vm>, cmd: usize, arg: usize) -> Option<isize> {
             Ok(_) => return None,
             Err(e) => e,
         },
+        KVM_CREATE_IRQCHIP => apic::create_irqchip(vm),
+        KVM_GET_IRQCHIP => apic::get_irqchip(vm, arg),
+        KVM_SET_IRQCHIP => apic::set_irqchip(vm, arg),
+        KVM_CREATE_PIT => apic::create_pit(vm, false),
+        // struct kvm_pit_config { u32 flags; u32 pad[15] }, flag 1 = KVM_PIT_SPEAKER_DUMMY.
+        KVM_CREATE_PIT2 => match rd::<[u32; 16]>(arg) { Ok(c) => apic::create_pit(vm, c[0] & 1 != 0), Err(e) => e },
+        KVM_GET_PIT | KVM_GET_PIT2 => match apic::pit_state(vm) {
+            Some(b) if cmd == KVM_GET_PIT2 => wr(arg, &b),
+            Some(b) => { let mut old = [0u8; pit::STATE_SIZE]; old.copy_from_slice(&b[..pit::STATE_SIZE]); wr(arg, &old) }
+            None => -6,
+        },
+        KVM_SET_PIT => match rd::<[u8; pit::STATE_SIZE]>(arg) { Ok(b) => apic::set_pit_state(vm, &b, None), Err(e) => e },
+        KVM_SET_PIT2 => match rd::<[u8; pit::STATE2_SIZE]>(arg) {
+            Ok(b) => {
+                let mut ch = [0u8; pit::STATE_SIZE];
+                ch.copy_from_slice(&b[..pit::STATE_SIZE]);
+                apic::set_pit_state(vm, &ch, Some(u32::from_le_bytes([b[72], b[73], b[74], b[75]])))
+            }
+            Err(e) => e,
+        },
+        KVM_REINJECT_CONTROL => match rd::<[u8; 32]>(arg) { Ok(c) => apic::set_reinject(vm, c[0] != 0), Err(e) => e },
         KVM_SET_GSI_ROUTING => apic::set_routing(vm, arg),
         KVM_SIGNAL_MSI => match rd::<KvmMsi>(arg) {
             Ok(m) if m.flags & !KVM_MSI_VALID_DEVID != 0 => -EINVAL,
@@ -98,7 +118,7 @@ pub fn vm_ioctl(vm: &Arc<Vm>, cmd: usize, arg: usize) -> Option<isize> {
         KVM_IRQ_LINE | KVM_IRQ_LINE_STATUS => match rd::<KvmIrqLevel>(arg) {
             Ok(_) if !apic::on(vm) => -6,
             Ok(l) => {
-                let status = apic::route_gsi(vm, l.irq, l.level != 0);
+                let status = apic::route_gsi(vm, l.irq, l.level != 0, apic::SRC_USER);
                 if cmd == KVM_IRQ_LINE_STATUS { wr(arg, &KvmIrqLevel { irq: status as u32, level: l.level }) } else { 0 }
             }
             Err(e) => e,
@@ -281,6 +301,8 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
             Err(e) => e,
         },
         KVM_INTERRUPT => match rd::<u32>(arg) {
+            // The in-kernel PIC is the only source of external interrupts.
+            Ok(_) if apic::full(&v.vm) => -6,
             Ok(irq) if irq < 256 => { if st.irq_pending.is_some() { -11 } else { st.irq_pending = Some(irq as u8); 0 } }
             Ok(_) => -EINVAL,
             Err(e) => e,

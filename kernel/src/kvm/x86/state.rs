@@ -461,6 +461,7 @@ impl XState {
             Effect::None => {}
             Effect::Ipi(i) => { apic::send_ipi(vm, Some(self.id as usize), &i); }
             Effect::IoapicEoi(v) => { if apic::eoi(vm, v) { self.eoi_exit = Some(v); } }
+            Effect::EdgeEoi(v) => apic::ioapic_eoi(vm, v, false),
         }
     }
 

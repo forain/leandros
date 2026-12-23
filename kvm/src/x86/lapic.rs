@@ -48,6 +48,7 @@ pub const BASE_DEFAULT_ADDR: u64 = 0xFEE0_0000;
 /// Version 0x14 (integrated APIC), max LVT entry 5 (six LVTs). No directed-EOI bit.
 /// Version 0x14, 6 LVT entries, bit 24 = EOI-broadcast suppression supported (SVR bit 12; what Linux KVM reports).
 pub const VER_VALUE: u32 = 0x0105_0014;
+pub const VER_DIRECTED_EOI: u32 = 1 << 24;
 pub const SVR_EOI_SUPPRESS: u32 = 1 << 12;
 pub const SVR_ENABLE: u32 = 1 << 8;
 pub const LVT_MASKED: u32 = 1 << 16;
@@ -137,6 +138,8 @@ pub enum Effect {
     Ipi(Ipi),
     /// EOI of a level-triggered vector: broadcast to the IOAPIC(s).
     IoapicEoi(u8),
+    /// EOI of an edge-triggered vector, only reported to an IOAPIC in the kernel.
+    EdgeEoi(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +164,8 @@ pub struct Lapic {
     sipi: Option<u8>,
     extint: bool,
     mp: MpState,
+    /// The IOAPIC is in the kernel too. It has no EOI register, so directed EOI is not offered.
+    ioapic: bool,
 }
 
 fn ri(off: u32) -> usize { (off >> 2) as usize }
@@ -191,14 +196,19 @@ impl Lapic {
             sipi: None,
             extint: false,
             mp: if bsp { MpState::Runnable } else { MpState::Uninitialized },
+            ioapic: false,
         };
         l.reset_regs();
         l
     }
 
+    /// An IOAPIC in the kernel gets the EOIs (see the field).
+    pub fn set_kernel_ioapic(&mut self) { self.ioapic = true; self.regs[ri(VERSION)] = self.version(); }
+    fn version(&self) -> u32 { if self.ioapic { VER_VALUE & !VER_DIRECTED_EOI } else { VER_VALUE } }
+
     fn reset_regs(&mut self) {
         self.regs = [0; 256];
-        self.regs[ri(VERSION)] = VER_VALUE;
+        self.regs[ri(VERSION)] = self.version();
         self.regs[ri(DFR)] = 0xFFFF_FFFF;
         self.regs[ri(SVR)] = 0xFF;
         for l in [LVT_TIMER, LVT_THERMAL, LVT_PERF, LVT_LINT0, LVT_LINT1, LVT_ERROR] {
@@ -214,8 +224,9 @@ impl Lapic {
 
     /// Power-on / RESET: everything including the APIC base.
     pub fn reset(&mut self, bsp: bool) {
-        let id = self.id;
+        let (id, ioapic) = (self.id, self.ioapic);
         *self = Lapic::new(id, bsp);
+        if ioapic { self.set_kernel_ioapic(); }
     }
 
     /// INIT reset (SDM 10.4.7 table): all registers back to reset values except the ID and the
@@ -417,7 +428,7 @@ impl Lapic {
     pub fn extint_pending(&self) -> bool { self.extint }
     /// Whether the PIC may deliver through this LAPIC: APIC off, or LINT0 unmasked in ExtINT mode.
     pub fn accepts_extint(&self) -> bool {
-        if !self.enabled() { return true; }
+        if !self.hw_enabled() { return true; }
         let l = self.regs[ri(LVT_LINT0)];
         l & (0x700 | LVT_MASKED) == (DM_EXTINT as u32) << 8
     }
@@ -614,10 +625,11 @@ impl Lapic {
             TPR => self.regs[ri(TPR)] = val & 0xff,
             EOI => {
                 if x2 && val != 0 { return Err(Fault); }
-                return Ok(match self.eoi() { Some(v) => Effect::IoapicEoi(v), None => Effect::None });
+                let edge = self.highest_isr().filter(|&v| self.ioapic && !self.tmr(v));
+                return Ok(match (self.eoi(), edge) { (Some(v), _) => Effect::IoapicEoi(v), (None, Some(v)) => Effect::EdgeEoi(v), _ => Effect::None });
             }
             SVR => {
-                self.regs[ri(SVR)] = val & 0x13FF;
+                self.regs[ri(SVR)] = val & if self.ioapic { 0x3FF } else { 0x13FF };
                 if val & SVR_ENABLE == 0 {
                     // software disable forces every LVT mask bit
                     for l in [LVT_TIMER, LVT_THERMAL, LVT_PERF, LVT_LINT0, LVT_LINT1, LVT_ERROR] {
@@ -742,7 +754,8 @@ impl Lapic {
             self.regs[ri(off)] = rd(off);
         }
         self.id = if self.x2() { rd(ID) } else { rd(ID) >> 24 };
-        self.regs[ri(VERSION)] = VER_VALUE;
+        self.regs[ri(VERSION)] = self.version();
+        if self.ioapic { self.regs[ri(SVR)] &= !SVR_EOI_SUPPRESS; }
         self.regs[ri(PPR)] = 0;
         self.regs[ri(APR)] = 0;
         if self.x2() { self.regs[ri(LDR)] = x2apic_ldr(self.id); }
