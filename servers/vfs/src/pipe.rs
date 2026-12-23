@@ -100,7 +100,7 @@ pub(super) struct PipeRing {
     /// Absolute path the named FIFO was first opened through (NUL-terminated); empty for an anonymous pipe.
     pub(super) fifo_path:   alloc::vec::Vec<u8>,
     /// The user the ring counts for in [`Rings::users`], from [`Rings::take`] until [`give_back`].
-    payer:       Option<u32>,
+    payer:       u32,
     /// Owner, group and permission bits. A pipe's own (its creator, 0600, changed by fchown and fchmod); for a FIFO those of
     /// its inode at the last open, asked only once the inode is gone.
     pub(super) meta: xattr::FileMeta,
@@ -125,7 +125,7 @@ impl PipeRing {
             seq: 0,
             reserved: 0, taking: 0, live: false, gen: 0,
             fifo: 0, fifo_port: 0, r_opens: 0, w_opens: 0, fifo_path: alloc::vec::Vec::new(),
-            payer: None,
+            payer: 0,
             meta: OWNERLESS,
         }
     }
@@ -192,16 +192,16 @@ impl PipeRing {
     /// A ring from `RINGS` begins its life as a pipe.
     fn begin(&mut self, buf: RingBuf, payer: u32, meta: xattr::FileMeta) {
         self.buf = buf;
-        self.payer = Some(payer);
+        self.payer = payer;
         self.meta = meta;
         self.live = true;
         LIVE.fetch_add(1, Relaxed);
     }
-    /// With no end left, unread bytes and the buffer go (into `trash`, for the caller to free after the lock). True: the
-    /// ring itself is unused too, so the caller must [`give_back`] it, and is not killed before it has. A splice's
-    /// reservation keeps it a little longer.
-    fn settle(&mut self, trash: &mut (RingBuf, alloc::vec::Vec<u8>)) -> bool {
-        if !self.live || self.readers != 0 || self.writers != 0 { return false; }
+    /// With no end left, unread bytes and the buffer go (into `trash`, for the caller to free after the lock). Some:
+    /// the ring itself is unused too, so the caller must [`give_back`] it with this, and is not killed before it has. A
+    /// splice's reservation keeps it a little longer.
+    fn settle(&mut self, trash: &mut (RingBuf, alloc::vec::Vec<u8>)) -> Option<Ended> {
+        if !self.live || self.readers != 0 || self.writers != 0 { return None; }
         self.read_pos = 0;
         self.write_pos = 0;
         self.count = 0;
@@ -212,14 +212,18 @@ impl PipeRing {
         let (b, p) = (core::mem::take(&mut self.buf), core::mem::take(&mut self.fifo_path));
         if b.capacity() != 0 { trash.0 = b; }
         if p.capacity() != 0 { trash.1 = p; }
-        if self.reserved != 0 { return false; }
+        if self.reserved != 0 { return None; }
         self.live = false;
         sched::ksync::must_finish_begin();
         self.gen = self.gen.wrapping_add(1);
         LIVE.fetch_sub(1, Relaxed);
-        true
+        Some(Ended { payer: self.payer })
     }
 }
+
+/// What [`give_back`] must know of a ring that [`PipeRing::settle`] ended: who it counted for.
+#[must_use]
+struct Ended { payer: u32 }
 
 // ── The table of rings ────────────────────────────────────────────────────────
 
@@ -334,10 +338,9 @@ pub(super) fn new_pipe(buf: RingBuf, payer: sched::share::Payer, meta: xattr::Fi
 }
 
 /// The ring of `id`, which [`PipeRing::settle`] ended, can be used again. Not with its lock held.
-fn give_back(id: RingId) {
+fn give_back(id: RingId, end: Ended) {
     let mut t = RINGS.lock();
-    let payer = ring(id.index()).lock().payer.take();
-    if let Some(uid) = payer { t.users.sub(uid); }
+    t.users.sub(end.payer);
     if let Some(p) = t.fifos.iter().position(|f| f.2 == id.idx) { t.fifos.swap_remove(p); }
     if id.gen != u32::MAX { t.unused.push(id.idx); } // else the generations are used up
     drop(t);
@@ -491,7 +494,7 @@ fn drop_end(i: RingId, is_write: bool, rdwr: bool, wake: fn(u64)) {
     // POLLERR. The ring's lock is released first (lock order: never take RUN_QUEUE
     // under a server lock). The last writer leaving is the READ end's edge
     // (EOF), the last reader leaving the WRITE end's (EPIPE/POLLERR).
-    if gone { give_back(i); }
+    if let Some(e) = gone { give_back(i, e); }
     if w_edge { wake(pipe_end_key(i, false)); }
     if r_edge { wake(pipe_end_key(i, true)); }
 }
@@ -803,7 +806,7 @@ fn kept_drop(id: u64, v: u64) {
         r.seq = r.seq.wrapping_add(1);
         r.settle(&mut trash)
     };
-    if gone { give_back(id); }
+    if let Some(e) = gone { give_back(id, e); }
     sched::request_poll_wake_key(pipe_wkey(id));
 }
 
@@ -828,7 +831,7 @@ pub fn pipe_commit(ring: RingId, src: *const u8, n: usize, reserved: usize) -> R
         let writable = r.free() >= PIPE_BUF;
         (was_empty, was_full, writable, reserved - done, res, r.settle(&mut trash))
     };
-    if gone { give_back(ring); }
+    if let Some(e) = gone { give_back(ring, e); }
     if let Ok(done) = res { pipe_filled(ring, was_empty, done); }
     // Space handed back is space a parked writer may be waiting for.
     pipe_drained(ring, was_full, now_writable, released);
