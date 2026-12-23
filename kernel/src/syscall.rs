@@ -8093,8 +8093,9 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // still mapped (Linux: exec_mm_release).
     sched::robust::release_current();
     sched::prof::stamp(56);
-    let pre_tid = current_pid();
     sched::dethread_current_group();
+    // A table of the caller's own is named by its tid, which may be a new one now.
+    let my_tid = current_pid();
     sched::prof::stamp(41);
     // exec unshares: an owner whose table CLONE_FILES children share keeps a
     // private copy (they keep the original); a task on someone else's table
@@ -8103,7 +8104,7 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     let mut exec_copied = false;
     let mut exec_src = exec_tgid;
     if sched::fdkey::any() {
-        match sched::fdkey::override_of(pre_tid) {
+        match sched::fdkey::override_of(my_tid) {
             None => {
                 if let Some(n) = fd_detach_sharers(exec_tgid) {
                     exec_copied = vfs::copy_fd_table(n, exec_tgid, exec_tgid);
@@ -8115,14 +8116,14 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
                              else { k != exec_tgid };
                 if shared && vfs::copy_fd_table(k, exec_tgid, exec_tgid) {
                     exec_src = k;
-                    let _ = sched::fdkey::drop(pre_tid);
+                    let _ = sched::fdkey::drop(my_tid);
                     exec_copied = true;
                 }
             }
         }
         if exec_copied { fd_redup_handles(exec_tgid, exec_src, exec_tgid); }
     }
-    if let Some((key, tgid, _)) = sched::fdkey::drop(pre_tid) {
+    if let Some((key, tgid, _)) = sched::fdkey::drop(my_tid) {
         let nm = make_vfs_msg(net_server::NET_CLOSE_ALL, &[tgid as u64]);
         let _ = net_server::handle(&nm, tgid);
         epoll_close_all(tgid);

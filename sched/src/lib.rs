@@ -9621,6 +9621,20 @@ fn run_group_kill(code: i32) {
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }
     }
+    drop_tables_left(current_tgid());
+}
+
+/// The caller ended all other threads of group `tgid`. One that was running
+/// was removed by its CPU's dispatch loop, which can close nothing: if it had
+/// a descriptor table of its own (`unshare(CLONE_FILES)`), that table and its
+/// files are still there. The caller, in task context, gives them back.
+fn drop_tables_left(tgid: Pid) {
+    // A pass takes the thread's entry out, so this ends; the bound is only
+    // for a kernel without the hook.
+    for _ in 0..=fdkey::SLOTS {
+        let Some(tid) = fdkey::left_by(tgid, current_pid()) else { break };
+        run_exit_teardown(tid);
+    }
 }
 
 /// Pacing for a group kill (or exec) that is waiting for a sibling to leave
@@ -9800,6 +9814,7 @@ pub fn dethread_current_group() {
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }
     }
+    drop_tables_left(tgid);
     exit_if_forced();
 }
 
@@ -10005,6 +10020,9 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
             if t.ppid == old_pid && t.pid != old_pid { t.ppid = tgid; }
         }
     }
+    // A descriptor table of its own follows its task: the caller keeps its
+    // table for the new image, the leader's is closed with the leader.
+    fdkey::exchange(old_pid, tgid);
     CURRENT_PID[cpu].store(tgid, Ordering::Relaxed);
     // `me.reply_port` was just overwritten with the leader's (above): the
     // per-CPU cache `current_reply_port()`/IPC reply path reads is keyed by

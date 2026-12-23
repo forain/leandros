@@ -8,7 +8,7 @@
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub const FD_KEY_PRIVATE: u32 = 0x8000_0000;
-const SLOTS: usize = 64;
+pub(crate) const SLOTS: usize = 64;
 
 /// `(tid << 32) | key`, 0 = free.
 static TID_KEY: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
@@ -80,6 +80,31 @@ pub fn drop(tid: u32) -> Option<(u32, u32, bool)> {
         }
     }
     None
+}
+
+/// A thread of group `tgid` other than `except` that is still named here. After a group kill: one that ended without its
+/// exit teardown, because a CPU removed it while it ran (`kill_next_group_member`, `Kicking`).
+pub fn left_by(tgid: u32, except: u32) -> Option<u32> {
+    if !any() { return None; }
+    let _g = WRITE.lock();
+    (0..SLOTS).find_map(|i| {
+        let v = TID_KEY[i].load(Ordering::Relaxed);
+        let tid = (v >> 32) as u32;
+        (v != 0 && tid != except && TGID[i].load(Ordering::Relaxed) == tgid).then_some(tid)
+    })
+}
+
+/// Threads `a` and `b` of one group exchange their pids (an execve by a thread that is not the leader): each task keeps
+/// its table.
+pub fn exchange(a: u32, b: u32) {
+    if !any() { return; }
+    let _g = WRITE.lock();
+    for s in TID_KEY.iter() {
+        let v = s.load(Ordering::Relaxed);
+        if v == 0 { continue; }
+        let to = match (v >> 32) as u32 { t if t == a => b, t if t == b => a, _ => continue };
+        s.store((to as u64) << 32 | v as u32 as u64, Ordering::Release);
+    }
 }
 
 /// A child thread (CLONE_THREAD|CLONE_FILES) joins its creator's private

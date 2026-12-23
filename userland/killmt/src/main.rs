@@ -769,6 +769,7 @@ fn main() {
     if args.get(1).map(|s| s.as_str()) == Some("--exec-child") { exec_child_main(&args); }
     if args.get(1).map(|s| s.as_str()) == Some("--exec-spin") { proclife::exec_spin_main(&args); }
     if args.get(1).map(|s| s.as_str()) == Some("--exec-state") { proclife::exec_state_main(&args); }
+    if args.get(1).map(|s| s.as_str()) == Some("--own-table") { proclife::own_table_main(&args); }
     if args.get(1).map(|s| s.as_str()) == Some("--exec-plain") {
         let fd: i32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(-1);
         unsafe { write(fd, b"OK\n".as_ptr(), 3); close(fd); _exit(42); }
