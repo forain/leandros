@@ -63,6 +63,7 @@ pub mod irqctx;
 pub mod spinheld;
 pub mod lockdep;
 pub mod kmodgen;
+mod killcheck;
 pub mod ksync;
 pub mod kthread;
 pub mod workqueue;
@@ -9195,6 +9196,7 @@ fn scheduler_run_loop() -> ! {
                             t.set_state(TaskState::Ready);
                             percpu::pexit_bump();
                         }
+                        if t.state == TaskState::Zombie && t.group_killed { killcheck::note_reap(t); }
                         if !t.stop_pending && !t.group_killed {
                             s.sb_slow.store(0, Ordering::Relaxed);
                         }
@@ -9907,6 +9909,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
             trigger_preempt(lcpu);
             return GroupKillStep::Kicking;
         }
+        killcheck::note_reap(leader);
         leader.exit_code = 0;
         core::mem::replace(&mut leader.vfork_pending, false)
     };
@@ -10545,10 +10548,12 @@ fn kill_next_group_member_except(exit_code: i32, skip: Pid) -> GroupKillStep {
         (None, None) => return GroupKillStep::Done,
     };
 
+    if asfree::any_armed() { killcheck::kill_gap(tgid); }
     let (tpid, on_cpu, tppid, tpgid, t_is_proc, t_reported, t_term_signal, had_vfork, unmasked_pending) = {
         let t = rq.get_mut(idx).unwrap();
         let unmasked_pending = t.signal_pending & (!t.signal_mask | signal::UNBLOCKABLE);
         t.set_state(TaskState::Zombie);
+        if t.on_cpu().is_none() { killcheck::note_reap(t); }
         t.group_killed = true;
         t.exit_code = exit_code;
         // It never runs its own exit: the survivor walks its robust list.
