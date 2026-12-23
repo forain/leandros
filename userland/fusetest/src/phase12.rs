@@ -111,7 +111,7 @@ unsafe fn mount12() -> i32 {
     if r != 0 { kill_child(pid); return -1; }
     pid
 }
-unsafe fn until(ms: u32, f: impl Fn() -> bool) -> bool {
+unsafe fn until(ms: u32, mut f: impl FnMut() -> bool) -> bool {
     for _ in 0..ms / 10 { if f() { return true; } usleep(10_000); }
     f()
 }
