@@ -15,6 +15,7 @@ mod phase6;
 mod phase7;
 mod phase8;
 mod phase9;
+mod phase10;
 
 #[cfg(target_arch = "aarch64")] const SYS_NEWFSTATAT: usize = 79;
 #[cfg(target_arch = "x86_64")]  const SYS_NEWFSTATAT: usize = 262;
@@ -267,6 +268,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
 
     phase8::phase8();
     phase9::phase9();
+    phase10::phase10();
 
     // An open file's /proc/self/fd/N link follows rename and unlink.
     let c = open(b"/tmp/fusemnt/mv.txt\0".as_ptr(), O_WRONLY | O_CREAT, 0o644);

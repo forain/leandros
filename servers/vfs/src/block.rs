@@ -299,7 +299,7 @@ impl LoopState {
 }
 
 /// The backing file of a bound loop device: the open file of the descriptor it was bound with, held by a reference of
-/// its own (`hold_file`), so it outlives that descriptor and its number goes to nobody else.
+/// its own (`HeldFile`), so it outlives that descriptor and its number goes to nobody else.
 struct LoopFile { kind: VnodeKind, gen: u32, offset: u64, limit: u64, /** of the device */ size: u64 }
 
 /// Every request holds its device's entry shared while it uses the file. Holding it exclusively is Linux's frozen
@@ -1652,6 +1652,7 @@ const LOOP_CTL_GET_FREE: usize = 0x4C82;
 const LO_FLAGS_READ_ONLY: u32 = 1;
 const LO_FLAGS_AUTOCLEAR: u32 = 4;
 const LO_FLAGS_PARTSCAN: u32 = 8;
+const LO_FLAGS_DIRECT_IO: u32 = 16;
 
 const ENOTTY: isize = -25;
 
@@ -1846,34 +1847,53 @@ fn read_loop_info(arg: usize) -> Result<LoopCfg, isize> {
     Ok(c)
 }
 
-/// Size of the device on `kind` (Linux `get_size`); None: not a regular file.
-fn loop_size(kind: &VnodeKind, offset: u64, limit: u64) -> Option<u64> {
-    let left = crate::held_file_size(kind)?.saturating_sub(offset);
-    Some(if limit != 0 { left.min(limit) } else { left })
+/// Size of the device on a file of `len` bytes (Linux `get_size`).
+fn loop_size(len: u64, offset: u64, limit: u64) -> u64 {
+    let left = len.saturating_sub(offset);
+    if limit != 0 { left.min(limit) } else { left }
+}
+
+/// Change the binding of loop `n` with the length of its file: `f(file, length)` runs with the binding held exclusively.
+/// The length comes from the file system, which may take long or for ever (FUSE), so it is asked for before that, with a
+/// reference of its own; when the device has another file by then, once more. ENXIO: unbound.
+fn loop_with_len(n: u8, mut f: impl FnMut(&mut LoopFile, u64) -> isize) -> isize {
+    loop {
+        let file = match LOOP_FILES[n as usize].read().as_ref() {
+            None => return -6,
+            Some(l) => HeldFile::again(l.kind), // the binding's own reference keeps it for this step
+        };
+        let len = match file.len() { Ok(v) => v, Err(e) => return e };
+        let mut g = LOOP_FILES[n as usize].write();
+        match g.as_mut() {
+            None => return -6,
+            Some(l) if file.is(&l.kind) => return f(l, len),
+            Some(_) => {}
+        }
+    }
 }
 
 /// Bind the unbound device to the open file `fd` (LOOP_SET_FD, LOOP_CONFIGURE).
 fn loop_bind(pid: u32, wr: bool, n: u8, dev: u16, fd: usize, c: LoopCfg) -> isize {
-    let (kind, fwr) = match crate::hold_file(pid, fd) { Ok(v) => v, Err(e) => return e };
+    let file = match HeldFile::of_fd(pid, fd) { Ok(v) => v, Err(e) => return e };
     // Only shown (sysfs, LOOP_GET_STATUS64): cut short if need be.
     let mut path = [0u8; 128];
     let plen = fd_path_kernel(pid, fd, &mut path, None).unwrap_or(0).min(path.len() - 1);
-    let r = {
+    let len = file.len(); // may take long: not with the binding held
+    {
         let mut f = LOOP_FILES[n as usize].write();
-        match loop_size(&kind, c.offset, c.limit) {
-            _ if f.is_some() => -16, // EBUSY
-            None => -22,
-            Some(size) => {
+        match len {
+            _ if f.is_some() => return -16, // EBUSY
+            Err(e) => return e,
+            Ok(len) => {
+                let size = loop_size(len, c.offset, c.limit);
                 let gen = LOOP_BINDS.fetch_add(1, core::sync::atomic::Ordering::AcqRel) + 1;
-                let flags = c.flags | if wr && fwr { 0 } else { LO_FLAGS_READ_ONLY };
-                *f = Some(LoopFile { kind, gen, offset: c.offset, limit: c.limit, size });
+                let flags = c.flags | if wr && file.writable { 0 } else { LO_FLAGS_READ_ONLY };
+                *f = Some(LoopFile { kind: file.keep(), gen, offset: c.offset, limit: c.limit, size });
                 LOOPS.lock()[n as usize] = LoopState { bound: true, path, plen: plen as u8, flags, gen, offset: c.offset, limit: c.limit };
                 set_disk(dev, size, flags & LO_FLAGS_READ_ONLY != 0, if c.lbs != 0 { c.lbs } else { SECTOR as u32 });
-                0
             }
         }
-    };
-    if r != 0 { crate::put_file(&kind); return r; }
+    }
     crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
     if c.flags & LO_FLAGS_PARTSCAN != 0 { let _ = rrpart(dev); }
     0
@@ -1893,9 +1913,9 @@ fn loop_clear(n: u8, dev: u16, own: u32, marked: bool) -> isize {
         let Some(file) = f.take() else { return -6 };
         LOOPS.lock()[n as usize] = LoopState::empty();
         set_disk(dev, 0, false, SECTOR as u32);
-        file
+        HeldFile::taken(file.kind)
     };
-    crate::put_file(&file.kind);
+    drop(file); // after the lock: the last reference closes the file
     crate::sysfs_ev::emit(crate::sysfs_ev::BLOCK);
     0
 }
@@ -1903,6 +1923,9 @@ fn loop_clear(n: u8, dev: u16, own: u32, marked: bool) -> isize {
 /// A descriptor of a block device is gone: release the loop devices marked for it that nobody has open any more. Not
 /// only the one closed: its partition node may be gone already. Called without locks.
 pub(crate) fn closed() {
+    if !crate::BLK_RELEASED.load(core::sync::atomic::Ordering::Acquire) { return; }
+    let _run = MustFinish::new(); // a killed task must not lose what it takes here
+    crate::BLK_RELEASED.store(false, core::sync::atomic::Ordering::Release);
     let mut from = 0;
     loop {
         let found = {
@@ -1932,7 +1955,9 @@ fn loop_ioctl(pid: u32, ofd_id: u32, wr: bool, n: u8, dev: u16, cmd: usize, arg:
             if arg == 0 { return -14; }
             let (Some(fd), Some(lbs)) = (read_user::<u32>(arg), read_user::<u32>(arg + 4)) else { return -14 };
             let mut c = match read_loop_info(arg + 8) { Ok(c) => c, Err(e) => return e };
-            if c.flags & !(LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN) != 0 { return -22; }
+            if c.flags & !(LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN | LO_FLAGS_DIRECT_IO) != 0 { return -22; }
+            // As on Linux when the file can't do it: buffered, and the flag isn't shown.
+            c.flags &= !LO_FLAGS_DIRECT_IO;
             if lbs != 0 && (!(512..=4096).contains(&lbs) || !lbs.is_power_of_two()) { return -22; }
             c.lbs = lbs;
             loop_bind(pid, wr, n, dev, fd as usize, c)
@@ -1941,48 +1966,49 @@ fn loop_ioctl(pid: u32, ofd_id: u32, wr: bool, n: u8, dev: u16, cmd: usize, arg:
         LOOP_CLR_FD => loop_clear(n, dev, super::ofd::refs(ofd_id).max(1), false),
         // Another file of the same size below a read-only device.
         LOOP_CHANGE_FD => {
-            let (kind, _) = match crate::hold_file(pid, arg) { Ok(v) => v, Err(e) => return e };
+            let file = match HeldFile::of_fd(pid, arg) { Ok(v) => v, Err(e) => return e };
             let mut path = [0u8; 128];
             let plen = fd_path_kernel(pid, arg, &mut path, None).unwrap_or(0).min(path.len() - 1);
-            let (r, back, scan) = {
+            let len = match file.len() { Ok(v) => v, Err(e) => return e };
+            let (old, scan) = {
                 let mut f = LOOP_FILES[n as usize].write();
                 let flags = LOOPS.lock()[n as usize].flags;
                 match f.as_mut() {
-                    None => (-6, kind, false),
-                    Some(f) if flags & LO_FLAGS_READ_ONLY == 0 || loop_size(&kind, f.offset, f.limit) != Some(f.size) => (-22, kind, false),
+                    None => return -6,
+                    Some(f) if flags & LO_FLAGS_READ_ONLY == 0 || loop_size(len, f.offset, f.limit) != f.size => return -22,
                     Some(f) => {
                         let mut l = LOOPS.lock();
                         l[n as usize].path = path;
                         l[n as usize].plen = plen as u8;
-                        (0, core::mem::replace(&mut f.kind, kind), flags & LO_FLAGS_PARTSCAN != 0)
+                        drop(l);
+                        (HeldFile::taken(core::mem::replace(&mut f.kind, file.keep())), flags & LO_FLAGS_PARTSCAN != 0)
                     }
                 }
             };
-            crate::put_file(&back);
+            drop(old);
             if scan { let _ = rrpart(dev); }
-            r
+            0
         }
         // AUTOCLEAR can be switched on and off, PARTSCAN only on (Linux LOOP_SET_STATUS_{SETT,CLEAR}ABLE_FLAGS).
         LOOP_SET_STATUS64 => {
             let c = match read_loop_info(arg) { Ok(c) => c, Err(e) => return e };
-            let scan = {
-                let mut f = LOOP_FILES[n as usize].write();
-                let Some(f) = f.as_mut() else { return -6 };
+            let mut scan = false;
+            let r = loop_with_len(n, |f, len| {
                 if (c.offset, c.limit) != (f.offset, f.limit) {
-                    let Some(size) = loop_size(&f.kind, c.offset, c.limit) else { return -22 };
-                    (f.offset, f.limit, f.size) = (c.offset, c.limit, size);
-                    set_size(dev, size);
+                    (f.offset, f.limit, f.size) = (c.offset, c.limit, loop_size(len, c.offset, c.limit));
+                    set_size(dev, f.size);
                 }
                 let mut l = LOOPS.lock();
                 let s = &mut l[n as usize];
                 let was = s.flags;
                 s.flags = was & !LO_FLAGS_AUTOCLEAR | c.flags & (LO_FLAGS_AUTOCLEAR | LO_FLAGS_PARTSCAN);
                 (s.offset, s.limit) = (c.offset, c.limit);
-                (s.flags & !was) & LO_FLAGS_PARTSCAN != 0
-            };
+                scan = (s.flags & !was) & LO_FLAGS_PARTSCAN != 0;
+                0
+            });
             // Linux scans the table when PARTSCAN is switched on.
             if scan { let _ = rrpart(dev); }
-            0
+            r
         }
         LOOP_GET_STATUS64 => {
             if arg == 0 { return -14; }
@@ -1999,14 +2025,11 @@ fn loop_ioctl(pid: u32, ofd_id: u32, wr: bool, n: u8, dev: u16, cmd: usize, arg:
             if unsafe { sched::uaccess::copy_to_user(arg, info.as_ptr(), 232) } != 0 { return -14; }
             0
         }
-        LOOP_SET_CAPACITY => {
-            let mut f = LOOP_FILES[n as usize].write();
-            let Some(f) = f.as_mut() else { return -6 };
-            let Some(size) = loop_size(&f.kind, f.offset, f.limit) else { return -22 };
-            f.size = size;
-            set_size(dev, size);
+        LOOP_SET_CAPACITY => loop_with_len(n, |f, len| {
+            f.size = loop_size(len, f.offset, f.limit);
+            set_size(dev, f.size);
             0
-        }
+        }),
         _ => ENOTTY,
     }
 }

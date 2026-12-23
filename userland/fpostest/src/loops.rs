@@ -170,7 +170,7 @@ fn answers(o: &mut Out, dir: &str) {
     let data = slurp(&pa);
     is("a write lands behind the offset only", (w != 4096 || past > 0 || data.iter().enumerate().any(|(i, &c)| (c == b'x') != (8192..12288).contains(&i))) as i32, 0);
     is("clear", ctl(fd, CLR_FD, 0), 0);
-    is("configure read-only", config(fa, 0, 0, 1), 0);
+    is("configure read-only, direct I/O asked for", config(fa, 0, 0, 1 | 16), 0);
     is("change to a file of another size", ctl(fd, CHANGE_FD, fc as usize), 22);
     is("change to a file of the same size", ctl(fd, CHANGE_FD, fb as usize), 0);
     is("read the new file", (at(fd, 0) != b'b') as i32, 0);
@@ -235,9 +235,54 @@ fn open_while_removed(o: &mut Out, dir: &str) {
     let _ = std::fs::remove_file(&p);
 }
 
+/// Processes that bind and release a loop device with a file of a mount of their own are killed at any moment. No
+/// reference to the file is left: the device can be bound again and the mount goes away.
+fn killed(o: &mut Out, dir: &str) {
+    extern "C" {
+        fn mount(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, ty: *const std::ffi::c_char, fl: u64, data: *const u8) -> i32;
+        fn umount(dst: *const std::ffi::c_char) -> i32;
+    }
+    const ROUNDS: u64 = 300;
+    let m = format!("{dir}/fpos-lm");
+    let _ = std::fs::create_dir(&m);
+    let (cm, ty) = (CString::new(m.as_str()).unwrap(), CString::new("tmpfs").unwrap());
+    let mounted = unsafe { mount(ty.as_ptr(), cm.as_ptr(), ty.as_ptr(), 0, std::ptr::null()) } == 0;
+    assert!(mounted, "mount tmpfs: errno {}", errno());
+    let p = format!("{m}/img");
+    unsafe { close(image(&p, b'k', SZ)); }
+    let dev = format!("/dev/loop{}", free_loop());
+    for r in 0..ROUNDS {
+        let pid = unsafe { fork() };
+        assert!(pid >= 0, "fork: errno {}", errno());
+        if pid == 0 {
+            unsafe { alarm(60); }
+            loop {
+                // Autoclear: a kill while it is bound releases it, too.
+                let (f, l) = (opn(&p, O_RDWR), opn(&dev, O_RDWR));
+                let mut c = [0u8; 304];
+                c[0..4].copy_from_slice(&f.to_le_bytes());
+                c[8 + 52] = 4;
+                ctl(l, CONFIGURE, c.as_ptr() as usize);
+                if r % 2 == 0 { ctl(l, CLR_FD, 0); }
+                unsafe { close(l); close(f); }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_micros(500 + r * 37 % 5000));
+        let mut st = 0;
+        unsafe { kill(pid, 9); waitpid(pid, &mut st, 0); }
+    }
+    let l = opn(&dev, O_RDWR);
+    let left = status(l).err().unwrap_or(0);
+    unsafe { close(l); }
+    let u = if unsafe { umount(cm.as_ptr()) } == 0 { 0 } else { errno() };
+    o.say(left == 6 && u == 0, "loop bind", "killed", format!("{ROUNDS} kills: status errno {left} (expected 6), umount errno {u}"));
+    let _ = std::fs::remove_dir(&m);
+}
+
 pub fn all(o: &mut Out, dir: &str) {
     answers(o, dir);
     swap_while_open(o, dir);
     swap_in_write(o, dir);
     open_while_removed(o, dir);
+    killed(o, dir);
 }
