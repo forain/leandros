@@ -263,12 +263,12 @@ impl Serve {
     }
     /// fchmod (`Ok`) or fchown (`Err`) by `pid` of the FIFO whose open was answered with `payload`. None: the inode is gone.
     pub fn fifo_change(&self, host: &dyn Host, payload: u64, pid: u32, to: Result<u32, (u32, u32)>) -> Option<i64> {
-        self.fifo_node(host, payload)?;
+        match self.fifo_node(host, payload) { Ok(Some(_)) => {} Ok(None) => return None, Err(e) => return Some(e.neg()) }
         let Some(_ch) = self.changing() else { return Some(EROFS.neg()) };
         let c = host.cred(pid);
         let cx = super::mkcx(pid, &c);
         Some(match self.retry_same(&SetAttr::default(), || {
-            let n = self.fifo_node(host, payload).ok_or(Wr::E(ESTALE))?;
+            let n = self.fifo_node(host, payload)?.ok_or(Wr::E(ESTALE))?;
             match to { Ok(mode) => self.chmod_node(host, &n, None, mode, &c, &cx), Err(own) => self.chown_node(host, &n, None, own, &c, &cx) }
         }) {
             Ok(v) => v,

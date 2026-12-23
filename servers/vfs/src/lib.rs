@@ -23082,6 +23082,7 @@ pub static FSCORE_HOST: FscoreHost = FscoreHost;
 impl fscore::serve::Host for FscoreHost {
     fn cur_tid(&self) -> u32 { sched::current_pid() as u32 }
     fn task_alive(&self, tid: u32) -> bool { sched::futex_owner_alive(tid) }
+    fn task_start(&self, tid: u32) -> Option<u64> { if sched::futex_owner_alive(tid) { sched::task_start_ns(tid) } else { None } }
     fn fifo_busy(&self, port: u32, payload: u64) -> bool {
         let key = payload | (1u64 << 63);
         PIPE_RINGS.lock().iter().any(|r| r.fifo == key && r.fifo_port == port && (r.readers > 0 || r.writers > 0 || r.count > 0 || r.reserved > 0))

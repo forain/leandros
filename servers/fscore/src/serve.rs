@@ -115,6 +115,8 @@ pub trait Host: Sync {
     /// FIFO id or a hold on the names of a sticky directory.
     fn cur_tid(&self) -> u32 { 0 }
     fn task_alive(&self, _tid: u32) -> bool { true }
+    /// When the task `tid` started; None: none runs. Tells a task from a later one with the same number.
+    fn task_start(&self, tid: u32) -> Option<u64> { self.task_alive(tid).then_some(0) }
     /// Copy `n` bytes of user memory at `src`.
     fn get(&self, _src: u64, _n: usize) -> Option<Vec<u8>> { None }
     /// `get` telling a refused allocation (ENOMEM) from a faulting source (EFAULT).
@@ -469,9 +471,9 @@ impl NameLock {
     fn lock(&self) -> bool { while self.l.swap(true, SeqCst) { core::hint::spin_loop(); } true }
     fn unlock(&self) { self.l.store(false, SeqCst) }
 }
-/// On a REMOTE mount: (directory, thread) pairs. A thread that waits for its server can be killed at any time and gives nothing
-/// back then, so an entry counts only while its thread exists.
-type FarNames = Mutex<Vec<(u64, u32)>>;
+/// On a REMOTE mount: (directory, thread, start of that thread). A thread that waits for its server can be killed at any time and
+/// gives nothing back then, so an entry counts only while its thread runs; the number alone may be another thread's by now.
+type FarNames = Mutex<Vec<(u64, u32, u64)>>;
 /// Wait a moment for another thread; false: the caller was killed.
 #[cfg(feature = "kstore")]
 fn moment() -> bool {
@@ -1202,13 +1204,16 @@ impl Serve {
             let (x, y) = (sticky(a), sticky(b).filter(|i| sticky(a) != Some(*i)));
             if x.is_none() && y.is_none() { return Ok(h); }
             let me = host.cur_tid();
+            let born = host.task_start(me).unwrap_or(0);
             loop {
                 let other = {
                     let mut t = self.far_names.lock();
-                    let other = t.iter().find(|e| Some(e.0) == x || Some(e.0) == y).map(|e| e.1);
+                    // (nobody takes two holds: one under our number is what a killed thread left)
+                    t.retain(|e| e.1 != me);
+                    let other = t.iter().find(|e| Some(e.0) == x || Some(e.0) == y).map(|e| (e.1, e.2));
                     if other.is_none() {
                         t.try_reserve(2).map_err(|_| Wr::E(ENOMEM))?;
-                        t.extend(x.into_iter().chain(y).map(|i| (i, me)));
+                        t.extend(x.into_iter().chain(y).map(|i| (i, me, born)));
                         h.far = Some((&self.far_names, me));
                         return Ok(h);
                     }
@@ -1216,7 +1221,7 @@ impl Serve {
                 };
                 // Asked without the lock: it takes the scheduler's.
                 match other {
-                    Some(o) if !host.task_alive(o) => self.far_names.lock().retain(|e| e.1 != o),
+                    Some(o) if host.task_start(o.0) != Some(o.1) => self.far_names.lock().retain(|e| (e.1, e.2) != o),
                     _ => if !moment() { return Err(Wr::E(Errno(4))); }, // EINTR
                 }
             }
@@ -1867,17 +1872,18 @@ impl Serve {
         if id >= FIFO_ID_BASE { self.fifo_ids.lock().ack(host, id); }
     }
     /// The FIFO inode that an open answered with `payload` belongs to, while it has a name.
-    fn fifo_node(&self, host: &dyn Host, payload: u64) -> Option<Node> {
+    /// Ok(None): it is gone. Any other error of the file system says nothing about that.
+    fn fifo_node(&self, host: &dyn Host, payload: u64) -> R<Option<Node>> {
         let id = payload as u32;
-        let ino = if id >= FIFO_ID_BASE { self.fifo_ids.lock().by_id.get(&id)?.0 } else { id as u64 };
-        let v = self.iview(host, ino, None, None).ok()?;
-        (v.attr.kind() == S_IFIFO && v.attr.nlink != 0 && v.attr.gen as u64 & 0xff_ffff == payload >> 32 & 0xff_ffff).then_some(Node { ino, v })
+        let ino = if id >= FIFO_ID_BASE { match self.fifo_ids.lock().by_id.get(&id) { Some(e) => e.0, None => return Ok(None) } } else { id as u64 };
+        let v = match self.iview(host, ino, None, None) { Err(e) if e == ENOENT || e == ESTALE => return Ok(None), v => v? };
+        Ok((v.attr.kind() == S_IFIFO && v.attr.nlink != 0 && v.attr.gen as u64 & 0xff_ffff == payload >> 32 & 0xff_ffff).then_some(Node { ino, v }))
     }
     /// Mode, owner and group of that FIFO.
-    pub fn fifo_meta(&self, host: &dyn Host, payload: u64) -> Option<xattr::FileMeta> { self.fifo_node(host, payload).map(|n| mutate::fm(&n.v)) }
-    /// May `pid` open that FIFO with the rights `want`? None: the inode is gone.
+    pub fn fifo_meta(&self, host: &dyn Host, payload: u64) -> Option<xattr::FileMeta> { self.fifo_node(host, payload).ok()?.map(|n| mutate::fm(&n.v)) }
+    /// May `pid` open that FIFO with the rights `want`? None: the inode is gone. Not when it cannot be read.
     pub fn fifo_may(&self, host: &dyn Host, payload: u64, want: u8, pid: u32) -> Option<bool> {
-        let n = self.fifo_node(host, payload)?;
+        let n = match self.fifo_node(host, payload) { Ok(n) => n?, Err(_) => return Some(false) };
         Some(self.mayf(&host.cred(pid), &n.v, want))
     }
     pub fn drop_inode(&self, ino: u64) {
