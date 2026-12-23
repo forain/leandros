@@ -883,7 +883,11 @@ impl FileOps for FuseFs {
     }
     /// msync(MS_ASYNC): it only starts.
     fn flush_pages(&self, ino: Ino) { let _ = self.flush_inode_all(ino, None, false); }
+    fn map_direct(&self, ino: Ino) { self.pc_drop_all(ino); }
     fn release(&self, ino: Ino, fh: Fh) { self.do_release(ino, fh, &Self::cx_now()) }
+    // The daemon may answer every OPEN with the same handle.
+    fn late_sample(&self, ino: Ino) -> u32 { self.pc.maps.peek(ino).map_or(0, |m| m.err.sample()) }
+    fn late_error(&self, ino: Ino, since: &mut u32) -> R<()> { self.pc.maps.peek(ino).map_or(Ok(()), |m| m.err.check(since)) }
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()> {
         self.known(ino)?;
         let mut b = [0u8; 16];

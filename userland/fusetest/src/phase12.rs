@@ -7,8 +7,8 @@
 use super::*;
 use leandros_libc::syscall::{syscall4, syscall5};
 
-#[cfg(target_arch = "x86_64")] mod nr { pub const SIGACTION: usize = 13; pub const PPOLL: usize = 271; pub const MKNODAT: usize = 259; pub const SYMLINKAT: usize = 266; pub const LINKAT: usize = 265; pub const GETDENTS: usize = 217; }
-#[cfg(target_arch = "aarch64")] mod nr { pub const SIGACTION: usize = 134; pub const PPOLL: usize = 73; pub const MKNODAT: usize = 33; pub const SYMLINKAT: usize = 36; pub const LINKAT: usize = 37; pub const GETDENTS: usize = 61; }
+#[cfg(target_arch = "x86_64")] mod nr { pub const SIGACTION: usize = 13; pub const PREAD64: usize = 17; pub const PPOLL: usize = 271; pub const MKNODAT: usize = 259; pub const SYMLINKAT: usize = 266; pub const LINKAT: usize = 265; pub const GETDENTS: usize = 217; }
+#[cfg(target_arch = "aarch64")] mod nr { pub const SIGACTION: usize = 134; pub const PREAD64: usize = 67; pub const PPOLL: usize = 73; pub const MKNODAT: usize = 33; pub const SYMLINKAT: usize = 36; pub const LINKAT: usize = 37; pub const GETDENTS: usize = 61; }
 #[cfg(target_arch = "x86_64")] core::arch::global_asm!(".globl fuse12_restorer", "fuse12_restorer:", "mov eax, 15", "syscall");
 #[cfg(target_arch = "aarch64")] core::arch::global_asm!(".globl fuse12_restorer", "fuse12_restorer:", "mov x8, #139", "svc #0");
 extern "C" { fn fuse12_restorer(); }
@@ -264,13 +264,14 @@ pub unsafe fn phase12() {
     }
 
     // one reader's READ is not answered, another one waits for the same page: a signal that ends that one ends its wait
+    // (pread: they share the open file, and a read(2) would wait for its position instead of the page)
     for (what, sig) in [(&b"fuse12_shared_page_wait_killed"[..], 9usize), (b"fuse12_shared_page_wait_terminated", 15)] {
         let f = open(R12.as_ptr(), O_RDONLY, 0);
         let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_RDWR, 0);
         write(d, b"1".as_ptr(), 1); close(d);
         set(0, 1);
         let n = sh(8);
-        let reader = || { let p = fork(); if p == 0 { let mut c = [0u8; 1]; exit(if read(f, c.as_mut_ptr(), 1) == 1 && c[0] == b'R' { 0 } else { 4 }); } p };
+        let reader = || { let p = fork(); if p == 0 { let mut c = [0u8; 1]; exit(if syscall4(nr::PREAD64, f as usize, c.as_mut_ptr() as usize, 1, 0) == 1 && c[0] == b'R' { 0 } else { 4 }); } p };
         let a = reader();
         let read1 = until(5000, || sh(8) > n);
         let b = reader();

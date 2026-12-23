@@ -24,12 +24,12 @@ unsafe fn ovl_syncfs(opts: &[u8]) -> isize {
 pub(super) const RELEASED: &[u8] = b"/tmp/fuse-released\0";
 
 /// A daemon whose root holds the files "hang" (node 2: its OPEN is never answered), "rhang" (3: its READs are never
-/// answered) and "stream" (4: the same, opened with FOPEN_STREAM; WRITEs are answered). A RELEASE of 3 or 4 leaves the
-/// file `RELEASED`.
+/// answered), "stream" (4: the same, opened with FOPEN_STREAM; WRITEs are answered) and "page" (5: like 3, but a page
+/// long, so that a mapping of it has something to wait for). A RELEASE of 3, 4 or 5 leaves the file `RELEASED`.
 pub(super) unsafe fn daemon8(fd: i32) -> ! {
     static mut REQ: [u8; 70000] = [0; 70000];
     static mut OUT: [u8; 256] = [0; 256];
-    let at = |b: &mut [u8], n: u64| { p64(b, 0, n); p32(b, 60, if n == 1 { 0o040755 } else { 0o100644 }); p32(b, 64, 1); p32(b, 80, 4096); };
+    let at = |b: &mut [u8], n: u64| { p64(b, 0, n); p64(b, 8, if n == 5 { 4096 } else { 0 }); p32(b, 60, if n == 1 { 0o040755 } else { 0o100644 }); p32(b, 64, 1); p32(b, 80, 4096); };
     loop {
         let n = read(fd, (&raw mut REQ).cast::<u8>(), 70000);
         if n < 40 { exit(0); }
@@ -41,7 +41,7 @@ pub(super) unsafe fn daemon8(fd: i32) -> ! {
         match op {
             26 => { p32(&mut out[16..], 0, 7); p32(&mut out[16..], 4, 31); p32(&mut out[16..], 8, 65536); p32(&mut out[16..], 20, 65536); blen = 64; }
             2 | 36 | 42 => continue,
-            1 => if let (1, Some(i)) = (node, [&b"hang\0"[..], b"rhang\0", b"stream\0"].iter().position(|x| *x == &rq[40..])) { p64(&mut out[16..], 0, 2 + i as u64); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); at(&mut out[56..], 2 + i as u64); blen = 128; } else { err = -2; },
+            1 => if let (1, Some(i)) = (node, [&b"hang\0"[..], b"rhang\0", b"stream\0", b"page\0"].iter().position(|x| *x == &rq[40..])) { p64(&mut out[16..], 0, 2 + i as u64); p64(&mut out[16..], 16, 1000); p64(&mut out[16..], 24, 1000); at(&mut out[56..], 2 + i as u64); blen = 128; } else { err = -2; },
             3 => { p64(&mut out[16..], 0, 1000); at(&mut out[32..], node); blen = 104; }
             14 if node == 2 => continue,
             15 => continue,

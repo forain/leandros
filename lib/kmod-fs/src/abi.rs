@@ -324,6 +324,12 @@ kfs_ops! {
     /// (sb, ino, ns, name, nlen, value, vlen, flags, seen) -> 0 or -errno: `InodeOps::xattr_change`, an `xattr_set` or (`KXA_REMOVE`
     /// in the flags, no value) an `xattr_remove` made only while the inode is as in `seen`. Empty: the kernel compares just before.
     xattr_change: fn(usize, u64, u32, *const u8, usize, *const u8, usize, u32, *const SetAttr) -> i32;
+    /// (sb, ino): `FileOps::map_direct`, before a private mapping of a DIRECT_IO file. Empty: nothing is cached.
+    map_direct: fn(usize, u64);
+    /// (sb, ino) -> sample, and (sb, ino, sample in/out) -> 0 or -errno: `FileOps::late_sample` and `late_error`, the write-back
+    /// errors of a REMOTE file system by open file. Empty: `fsync` reports them all.
+    late_sample: fn(usize, u64) -> u32;
+    late_error: fn(usize, u64, *mut u32) -> i32;
 }
 
 /// `xattr_change` flag beside XATTR_CREATE and XATTR_REPLACE: remove the attribute.

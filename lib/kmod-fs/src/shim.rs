@@ -141,6 +141,9 @@ extern "C" fn t_read_file(sb: usize, ino: u64, fh: u64, off: u64, dst: *mut u8, 
     match fs(sb).read_file(Ino(ino), Fh(fh), off, dst, len, unsafe { &*cx }) { Ok(n) => n as i64, Err(e) => -(e.0 as i64) }
 }
 extern "C" fn t_flush_pages(sb: usize, ino: u64) { fs(sb).flush_pages(Ino(ino)) }
+extern "C" fn t_late_sample(sb: usize, ino: u64) -> u32 { fs(sb).late_sample(Ino(ino)) }
+extern "C" fn t_late_error(sb: usize, ino: u64, since: *mut u32) -> i32 { rv(fs(sb).late_error(Ino(ino), unsafe { &mut *since }), |_| ()) }
+extern "C" fn t_map_direct(sb: usize, ino: u64) { fs(sb).map_direct(Ino(ino)) }
 extern "C" fn t_umount_begin(sb: usize) { fs(sb).umount_begin() }
 extern "C" fn t_stat_ino(sb: usize, ino: u64) -> u64 { fs(sb).stat_ino(Ino(ino)) }
 extern "C" fn t_finish(sb: usize) -> i32 { rv(fs(sb).finish(), |_| ()) }
@@ -308,7 +311,7 @@ pub static OPS: KFsOps = KFsOps {
     gate: Some(t_gate), drop_block_caches_counted: Some(t_drop_block_caches_counted), writeback: Some(t_writeback),
     flush_pages: Some(t_flush_pages), finish: Some(t_finish), page_mkwrite: Some(t_page_mkwrite), umount_begin: Some(t_umount_begin), stat_ino: Some(t_stat_ino),
     pin_inode: Some(t_pin_inode), unpin_inode: Some(t_unpin_inode),
-    xattr_change: Some(t_xattr_change),
+    xattr_change: Some(t_xattr_change), map_direct: Some(t_map_direct), late_sample: Some(t_late_sample), late_error: Some(t_late_error),
     ..KFsOps::EMPTY
 };
 

@@ -66,8 +66,22 @@ impl Serve {
 
     /// The write-back error sample of a new open file of `ino` (0: none recorded, or one nobody has seen yet).
     pub(super) fn wb_sample(&self, ino: u64) -> u32 {
+        if self.info.features.has(FsFeatures::REMOTE) { return self.fs.late_sample(Ino(ino)); }
         if !self.local_rw.load(Relaxed) { return 0; }
         self.maps.peek(Ino(ino)).map_or(0, |m| m.err.sample())
+    }
+
+    /// What `fsync` of a REMOTE file system could not say to open file `fid` itself ([`FileOps::late_error`]).
+    fn late_error(&self, fid: u64, ino: u64) -> R<()> {
+        if !self.info.features.has(FsFeatures::REMOTE) { return Ok(()); }
+        let of = |f: &mut dyn FnMut(&mut u32)| if let Some(Some(x)) = self.files.lock(fid).get_mut(fid as usize) { if x.ino == ino && !x.dir { f(&mut x.wbseq); } };
+        let mut seen = None;
+        of(&mut |s| seen = Some(*s));
+        // The file system is asked without the table's lock.
+        let Some(mut since) = seen else { return Ok(()) };
+        let r = self.fs.late_error(Ino(ino), &mut since);
+        of(&mut |s| *s = since);
+        r
     }
 
     /// fsync(2) / fdatasync(2) of open file `fid`. On a local `Back` mount its dirty pages (mapped ones too) are written first,
@@ -76,7 +90,10 @@ impl Serve {
     pub fn fsync_with(&self, store: &dyn PageStore, fid: u64, datasync: bool) -> R<()> {
         let (ino, dir, fh, ..) = self.file_info(fid).ok_or(EBADF)?;
         let fm = if dir || self.info.wpolicy != WritePolicy::Back || !self.local_rw.load(Relaxed) { None } else { self.fm_with(store) };
-        let Some((fm, key)) = fm.and_then(|fm| fm.key(Ino(ino)).map(|k| (fm, k))) else { return self.fs.fsync(Ino(ino), fh, datasync) };
+        let Some((fm, key)) = fm.and_then(|fm| fm.key(Ino(ino)).map(|k| (fm, k))) else {
+            let r = self.fs.fsync(Ino(ino), fh, datasync);
+            return r.and(self.late_error(fid, ino));
+        };
         let data = syncer::write_back(&fm, key, key, true);
         let meta = self.fs.fsync(Ino(ino), fh, datasync);
         let seen = match self.maps.peek(Ino(ino)) {

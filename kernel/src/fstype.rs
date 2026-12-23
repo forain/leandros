@@ -373,6 +373,10 @@ impl fscore::fast::FastFs for ServeFast {
         let Some(_ch) = sv.changing() else { return -30 }; // a mapping that outlived the remount or the reboot's finalise
         match sv.fs.page_mkwrite(fscore::Ino(ino), pgoff, &fscore::Cx::root()) { Ok(()) => 0, Err(e) => e.neg() as isize }
     }
+    fn map_direct(&self, port: u32, file_id: u64) {
+        let Some(sv) = fscore::serve::get(port) else { return };
+        if let Some((ino, false, ..)) = sv.file_info(file_id) { sv.fs.map_direct(fscore::Ino(ino)); }
+    }
     fn flush_file(&self, port: u32, file_id: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
         match sv.file_info(file_id) {

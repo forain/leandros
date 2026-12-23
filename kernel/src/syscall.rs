@@ -3941,22 +3941,24 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // `pcache=0` a writable MAP_SHARED is the old eager private copy.
     let acc_rdwr = file.mounted().is_some() && acc == O_RDWR;
     // A REMOTE file system (FUSE): a DIRECT_IO file cannot be shared-mapped (Linux: ENODEV, unless the daemon negotiated
-    // FUSE_DIRECT_IO_ALLOW_MMAP, which sets DIO_MMAP) and a private map of one stays an eager copy (its reads bypass the cache).
+    // FUSE_DIRECT_IO_ALLOW_MMAP, which sets DIO_MMAP). A private map of one is demand-paged like any other, never read here:
+    // mmap(2) must not wait for the daemon's READ. Its pages come fresh: what the cache still held goes first.
     let mut remote_port = None;
-    let mut remote_dio = false;
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
         if fscore::fast::remote(port) {
             remote_port = Some(port);
             let of = fscore::fast::open_flags(port, file_id as u64);
-            remote_dio = of & fscore::OpenFlags::DIRECT_IO != 0 && of & fscore::OpenFlags::DIO_MMAP == 0;
-            if remote_dio && flags & MAP_SHARED != 0 { return -19; } // ENODEV
+            if of & fscore::OpenFlags::DIRECT_IO != 0 {
+                if flags & MAP_SHARED == 0 { fscore::fast::map_direct(port, file_id as u64); }
+                else if of & fscore::OpenFlags::DIO_MMAP == 0 { return -19; } // ENODEV
+            }
         }
     }
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
         if fscore::fast::no_map(port, file_id as u64) { return -19; } // ENODEV: generated procfs file
     }
     let shared_cached = flags & MAP_SHARED != 0 && acc_rdwr && mm::pagecache::read_cache_enabled();
-    if (flags & MAP_SHARED == 0 || prot & PROT_WRITE == 0 || shared_cached) && off % page == 0 && !remote_dio {
+    if (flags & MAP_SHARED == 0 || prot & PROT_WRITE == 0 || shared_cached) && off % page == 0 {
         if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = kind {
             // A stacking fs (overlay): map the REAL layer file (Linux `ovl_mmap`), so mapped stores reach the real fs's
             // write-back and every reader of that file. `shared` is MAP_SHARED on an O_RDWR fd, not `prot & PROT_WRITE`

@@ -138,9 +138,13 @@ impl fscore::fast::FastFs for FuseFast {
     fn fsync_file(&self, port: u32, file_id: u64, datasync: bool) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
         match sv.file_info(file_id) {
-            Some((ino, false, fh, ..)) => match sv.fs.fsync(fscore::Ino(ino), fh, datasync) { Ok(()) => 0, Err(e) => e.neg() as isize },
+            Some((_, false, ..)) => match sv.fsync_fid(file_id, datasync) { Ok(()) => 0, Err(e) => e.neg() as isize },
             _ => -9,
         }
+    }
+    fn map_direct(&self, port: u32, file_id: u64) {
+        let Some(sv) = fscore::serve::get(port) else { return };
+        if let Some((ino, false, ..)) = sv.file_info(file_id) { sv.fs.map_direct(fscore::Ino(ino)); }
     }
     fn flush_file(&self, port: u32, file_id: u64) -> isize {
         let Some(sv) = fscore::serve::get(port) else { return -9 };
