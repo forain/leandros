@@ -1,5 +1,5 @@
 //! Phase 16: what the daemon is asked.
-//! truncate(2) asks for the new size alone.
+//! truncate(2) asks for the new size alone, mmap(2) for nothing.
 use super::*;
 
 #[cfg(target_arch = "x86_64")] const TRUNCATE: usize = 76;
@@ -9,6 +9,8 @@ const M16: &[u8] = b"/tmp/fusemnt16\0";
 /// Shared with the daemon: 0 to 63 = requests read, by opcode; the sizes from word 64 on; from byte 4096 on a page of content for each of the nodes 0 to 7.
 static mut SH: *mut u32 = core::ptr::null_mut();
 unsafe fn asked(op: usize) -> u32 { SH.add(op).read_volatile() }
+/// Word 73: a child may go on.
+const GO: usize = 73;
 unsafe fn content(node: u64) -> *mut u8 { SH.cast::<u8>().add(4096 * (1 + node as usize)) }
 
 /// The size of file `n` is word 64 + n.
@@ -82,6 +84,92 @@ unsafe fn truncate_by_path() {
     truncate(F, 4096);
 }
 
+/// A mapping goes on with the handle of its descriptor: no other OPEN, and one RELEASE, after both are gone.
+unsafe fn map_shares_the_open() {
+    let f = open(b"/tmp/fusemnt16/d/g\0".as_ptr(), O_RDWR, 0);
+    let (o, r) = (asked(14), asked(18));
+    let p = mmap(core::ptr::null_mut(), 4096, 3, 1, f, 0); // shared, read and write
+    let ok = p as isize != -1;
+    let opens = asked(14) - o;
+    close(f);
+    usleep(300_000);
+    let early = asked(18) - r;
+    let read = ok && p.read_volatile() == b'g';
+    if ok { p.write_volatile(b'g'); munmap(p, 4096); }
+    let mut late = 0;
+    for _ in 0..300 { late = asked(18) - r; if late != 0 { break; } usleep(10_000); }
+    usleep(200_000);
+    let all = asked(18) - r;
+    say(b"  opens="); num(opens as i64); say(b" released: mapped="); num(early as i64); say(b" unmapped="); num(late as i64); say(b" in the end="); num(all as i64); say(b"\n");
+    verdict(b"fuse16_mmap_sends_no_open", ok && opens == 0);
+    verdict(b"fuse16_mmap_keeps_the_handle", read && early == 0 && late == 1 && all == 1);
+}
+
+/// The RELEASEs since `r`, once there is one or after 3 s, and no more come.
+unsafe fn released(r: u32) -> u32 {
+    for _ in 0..300 { if asked(18) != r { break; } usleep(10_000); }
+    usleep(200_000);
+    asked(18) - r
+}
+
+/// Two mappings of one descriptor share its handle, whichever of the three goes last.
+unsafe fn two_maps_share_the_open() {
+    const G: &[u8] = b"/tmp/fusemnt16/d/g\0";
+    let mut good = true;
+    for order in 0..3 {
+        let f = open(G.as_ptr(), O_RDWR, 0);
+        let (o, r) = (asked(14), asked(18));
+        let p = [mmap(core::ptr::null_mut(), 4096, 1, 1, f, 0), mmap(core::ptr::null_mut(), 4096, 1, 2, f, 0)]; // shared, private
+        if f < 0 || p.iter().any(|p| *p as isize == -1) { good = false; break; }
+        match order {
+            0 => { close(f); munmap(p[0], 4096); }
+            1 => { close(f); munmap(p[1], 4096); }
+            _ => { munmap(p[1], 4096); munmap(p[0], 4096); }
+        }
+        usleep(300_000);
+        let early = asked(18) - r;
+        let reads = match order {
+            0 => { let x = p[1].read_volatile(); munmap(p[1], 4096); x == b'g' }
+            1 => { let x = p[0].read_volatile(); munmap(p[0], 4096); x == b'g' }
+            _ => { let mut b = [0u8; 1]; let n = read(f, b.as_mut_ptr(), 1); close(f); n == 1 && b[0] == b'g' }
+        };
+        let (all, opens) = (released(r), asked(14) - o);
+        say(b"  order "); num(order as i64); say(b": opens="); num(opens as i64); say(b" released: early="); num(early as i64); say(b" in the end="); num(all as i64); say(b"\n");
+        good &= reads && opens == 0 && early == 0 && all == 1;
+    }
+    verdict(b"fuse16_two_maps_share_the_handle", good);
+}
+
+/// A child has the mapping of its parent, and the handle with it: whichever of the two unmaps last ends it.
+unsafe fn fork_shares_the_open() {
+    let mut good = true;
+    for child_last in [true, false] {
+        let f = open(b"/tmp/fusemnt16/d/g\0".as_ptr(), O_RDWR, 0);
+        let (o, r) = (asked(14), asked(18));
+        let p = mmap(core::ptr::null_mut(), 4096, 1, 1, f, 0);
+        close(f);
+        if f < 0 || p as isize == -1 { good = false; break; }
+        SH.add(GO).write_volatile(0);
+        let c = fork();
+        if c == 0 {
+            if child_last { while asked(GO) == 0 { usleep(1000); } }
+            exit(if p.read_volatile() == b'g' { 0 } else { 1 });
+        }
+        if c < 0 { munmap(p, 4096); good = false; break; }
+        let mut st = -1;
+        if child_last { munmap(p, 4096); } else { wait4(c, &mut st, 0, core::ptr::null_mut()); }
+        usleep(300_000);
+        let early = asked(18) - r;
+        let mut reads = true;
+        if child_last { SH.add(GO).write_volatile(1); wait4(c, &mut st, 0, core::ptr::null_mut()); }
+        else { reads = p.read_volatile() == b'g'; munmap(p, 4096); }
+        let (all, opens) = (released(r), asked(14) - o);
+        say(b"  child last="); num(child_last as i64); say(b": opens="); num(opens as i64); say(b" released: early="); num(early as i64); say(b" in the end="); num(all as i64); say(b"\n");
+        good &= reads && st == 0 && opens == 0 && early == 0 && all == 1;
+    }
+    verdict(b"fuse16_fork_shares_the_handle", good);
+}
+
 pub unsafe fn phase16() {
     let p = mmap(core::ptr::null_mut(), 9 * 4096, 3, 0x21, -1, 0); // MAP_SHARED | MAP_ANONYMOUS
     if p as isize == -1 { verdict(b"fuse16_shared_pages", false); return; }
@@ -98,6 +186,9 @@ pub unsafe fn phase16() {
     verdict(b"fuse16_mount", m == 0);
     if m == 0 {
         truncate_by_path();
+        map_shares_the_open();
+        two_maps_share_the_open();
+        fork_shares_the_open();
         verdict(b"fuse16_umount", umount2(M16.as_ptr(), 0) == 0);
     }
     kill_child(dp);
