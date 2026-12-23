@@ -89,6 +89,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
             if !test_shared_grow_reaches_file() { f += 1; }
             if !test_grow_past_eof() { f += 1; }
             if !test_shared_map_past_eof() { f += 1; }
+            if !test_big_private_past_eof() { f += 1; }
             return f;
         }
         // `memtest mremap`: only the truncate / mremap / maps checks.
@@ -212,6 +213,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_shared_grow_reaches_file() { failures += 1; }
     if !test_grow_past_eof() { failures += 1; }
     if !test_shared_map_past_eof() { failures += 1; }
+    if !test_big_private_past_eof() { failures += 1; }
     if !test_prot_none_moves_nothing_behind() { failures += 1; }
     if !test_proc_maps_names() { failures += 1; }
     if !test_evdev_copy_unfaulted() { failures += 1; }
@@ -3791,6 +3793,34 @@ unsafe fn test_shared_map_past_eof() -> bool {
         close(fd);
         if !memfd { unlink(b"/tmp/memtest-past\0".as_ptr()); }
     }
+    report(name, ok)
+}
+
+/// A private mapping too big to be copied at mmap time, of a two-page memfd: SIGBUS past the end, a store stays private, and
+/// neither the map nor its accesses give the file memory for pages it does not have.
+unsafe fn test_big_private_past_eof() -> bool {
+    let name = b"big_private_past_eof\0";
+    let len: usize = 300 << 20;
+    let say = |m: &[u8]| { puts(m.as_ptr()); };
+    let fd = syscall2(SYS_MEMFD_CREATE_NR, b"memtest-bigpast\0".as_ptr() as usize, 0) as i32;
+    if fd < 0 || !fd_fill_page(fd, 0, 0x21) || !fd_fill_page(fd, 1, 0x22) { say(b"  setup failed\0"); return report(name, false); }
+    let free0 = meminfo_kb(b"MemFree:");
+    let p = mmap(core::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    if p as isize == -1 { say(b"  map failed\0"); close(fd); return report(name, false); }
+    let mut ok = true;
+    // Eager, the map took 300 MiB; 100 MiB leaves room for what else runs.
+    if meminfo_kb(b"MemFree:") + (100 << 10) < free0 { say(b"  the map took memory for pages past the end\0"); ok = false; }
+    if *p != 0x21 || *p.add(PAGE) != 0x22 { say(b"  wrong data\0"); ok = false; }
+    if child_signal(|| { core::ptr::read_volatile(p.add(2 * PAGE)); }) != 7 { say(b"  a read past the end is not SIGBUS\0"); ok = false; }
+    if child_signal(|| core::ptr::write_volatile(p.add(len - PAGE), 1)) != 7 { say(b"  a store past the end is not SIGBUS\0"); ok = false; }
+    core::ptr::write_volatile(p.add(PAGE), 0x99);
+    let mut b = [0u8; 1];
+    if !pread_all(fd, PAGE, b.as_mut_ptr(), 1) || b[0] != 0x22 { say(b"  a private store reached the file\0"); ok = false; }
+    if !fd_fill_page(fd, 2, 0x23) || *p.add(2 * PAGE) != 0x23 { say(b"  the grown file is not in the mapping\0"); ok = false; }
+    if *p.add(PAGE) != 0x99 { say(b"  the private store is gone\0"); ok = false; }
+    if file_size(fd) != 3 * PAGE { say(b"  the size changed\0"); ok = false; }
+    munmap(p, len);
+    close(fd);
     report(name, ok)
 }
 

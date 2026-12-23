@@ -3609,7 +3609,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     // path too (git maps a whole packfile that way; it was EINVAL above
     // 256 MiB). Aliasing the VMO frames is Linux's own behaviour for unmodified
     // private pages, and it needs no contiguous copy block. The VMA is a CoW
-    // region (map_private_vmo_frames): a store, also after mprotect(PROT_WRITE)
+    // region (map_private_vmo_lazy): a store, also after mprotect(PROT_WRITE)
     // or from a PROT_WRITE map, copies the page and never reaches the file.
     let tmp_private_big_ro = flags & MAP_SHARED == 0 && eager_too_big
         && off % mm::buddy::PAGE_SIZE == 0 && len <= ANON_MAP_MAX_BYTES;
@@ -3619,30 +3619,30 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
             // ceiling does not apply (only the address-space cap does).
             if len > ANON_MAP_MAX_BYTES { return -22; }
             tr.kind = 3;
-            // Lazy MAP_SHARED (lane mmapB): the VMA only names the object;
+            // Lazy (lane mmapB): the VMA only names the object;
             // pages are found on first touch outside the tmpfs locks, so a
             // 4 MiB map is O(1) here instead of 1024 allocs + zeroing + PTEs.
             // A page past EOF is SIGBUS at the access and costs the file nothing. Dmabuf/borrowed objects keep the eager path.
-            if flags & MAP_SHARED != 0 {
-                if let Some(vmo_id) = vfs::tmp_lazy_prepare(idx, off, len) {
-                    if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
-                    let placed = with_current_address_space_mut(|as_| {
-                        let at = if flags & MAP_FIXED != 0 {
-                            as_.unmap_range(virt, len);
-                            virt
-                        } else {
-                            match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
-                        };
-                        let ok = as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64);
-                        Some((mmap_fixup(as_, at, len, prot, bars, ok), at))
-                    });
-                    return match placed {
-                        Some(Some((true, at))) => at as isize,
-                        Some(Some((false, _))) => enomem_map_site("mmap/shared-vmo-lazy"),
-                        _ => enomem_site("mmap/shared-vmo-lazy/no-room"),
+            if let Some(vmo_id) = vfs::tmp_lazy_prepare(idx, off, len) {
+                if flags & MAP_FIXED != 0 && len > UNMAP_CHUNK_PAGES * mm::buddy::PAGE_SIZE { unmap_chunked_reserve(virt, len); }
+                let placed = with_current_address_space_mut(|as_| {
+                    let at = if flags & MAP_FIXED != 0 {
+                        as_.unmap_range(virt, len);
+                        virt
+                    } else {
+                        match mmap_place(as_, virt, len, place) { Some(a) => a, None => return None }
                     };
-                }
+                    let ok = if flags & MAP_SHARED != 0 { as_.map_shared_vmo_lazy(at, len, page_flags, vmo_id, off as u64) }
+                             else { as_.map_private_vmo_lazy(at, len, page_flags, vmo_id, off as u64) };
+                    Some((mmap_fixup(as_, at, len, prot, bars, ok), at))
+                });
+                return match placed {
+                    Some(Some((true, at))) => at as isize,
+                    Some(Some((false, _))) => enomem_map_site("mmap/shared-vmo-lazy"),
+                    _ => enomem_site("mmap/shared-vmo-lazy/no-room"),
+                };
             }
+            // Left here: borrowed dma-buf objects.
             let ta = monotonic_ns();
             let acquired = vfs::vmo_acquire_frames(idx, off, len);
             tr.io_ns += monotonic_ns().wrapping_sub(ta);
