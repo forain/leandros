@@ -1116,10 +1116,25 @@ pub fn kb_mode_active_relaxed() -> u32 {
 /// double as input to the serial getty underneath it, so the keyboard follows
 /// the display. Serial bytes are exempt at the caller (they can only have come
 /// from someone at the serial console).
-pub fn console_keyboard_active() -> bool {
-    let word = ACTIVE.load(Ordering::Relaxed);
-    word & ACTIVE_GFX == 0 && kb_mode_is_text(kb_mode_in(word))
-        && !unsafe { fb_vt_scanout_owned() }
+pub fn console_keyboard_active() -> bool { front().keyboard_is_console() }
+
+/// The console on screen with its modes at one moment, for a caller that takes
+/// several decisions about the same key.
+#[derive(Clone, Copy)]
+pub struct Front(u32);
+
+pub fn front() -> Front { Front(ACTIVE.load(Ordering::Relaxed)) }
+
+impl Front {
+    fn idx(self) -> usize { (self.0 & 0xff) as usize }
+    fn unicode(self) -> bool { kb_mode_in(self.0) == K_UNICODE }
+    /// Its number, 1-based.
+    pub fn vt(self) -> usize { self.idx() + 1 }
+    /// See [`console_keyboard_active`].
+    pub fn keyboard_is_console(self) -> bool {
+        self.0 & ACTIVE_GFX == 0 && kb_mode_is_text(kb_mode_in(self.0))
+            && !unsafe { fb_vt_scanout_owned() }
+    }
 }
 
 /// Console bytes lost from the mirror to lock contention. Diagnostic.
@@ -2283,7 +2298,7 @@ static KBD_PENDING: AtomicU32 = AtomicU32::new(0);
 ///
 /// Returns true when the key belongs to a text VT other than 1 and must NOT be
 /// queued for the console tap. `console_ok` is the caller's "the keyboard is
-/// the line discipline's" verdict (`console_keyboard_active`); when it is false
+/// the line discipline's" verdict about `front`; when it is false
 /// a graphical or raw-mode owner has the keys and they go to evdev clients only.
 ///
 /// Every edge goes through the keymap ([`crate::keyboard`]), whatever is on
@@ -2294,12 +2309,12 @@ static KBD_PENDING: AtomicU32 = AtomicU32::new(0);
 /// IRQ context: atomics plus IRQ-masked spinlocks that task context takes with
 /// interrupts masked too, and no wake: a true return makes evdev's end-of-drain
 /// flush wake the session readers parked on their ptys ([`kbd_wake_tags`]).
-pub fn kbd_event(code: u16, value: i32, console_ok: bool, now_ns: u64) -> bool {
-    let idx = active_idx();
+pub fn kbd_event(front: Front, code: u16, value: i32, console_ok: bool, now_ns: u64) -> bool {
+    let idx = front.idx();
     let routed = idx != 0 && console_ok;
     if routed { crate::keyboard::repeat_edge(code, value, now_ns); }
     else if value == 0 { crate::keyboard::repeat_edge(code, 0, now_ns); }
-    let unicode = kb_mode_active_relaxed() == K_UNICODE;
+    let unicode = front.unicode();
     let mut out = crate::keyboard::Out::new();
     let to = if routed && session_pair(idx).is_some() { Some(idx) } else { None };
     crate::keyboard::irq_key(to, code, value, unicode, &mut out);
@@ -2321,9 +2336,10 @@ pub fn kbd_event(code: u16, value: i32, console_ok: bool, now_ns: u64) -> bool {
 /// session's reader — a repeat has no input event of its own to do it.
 pub fn kbd_tick(now_ns: u64) -> bool {
     let code = match crate::keyboard::repeat_due(now_ns) { Some(c) => c, None => return false };
-    let idx = active_idx();
-    if idx == 0 || !console_keyboard_active() || session_pair(idx).is_none() { return false; }
-    let unicode = kb_mode_active_relaxed() == K_UNICODE;
+    let front = front();
+    let idx = front.idx();
+    if idx == 0 || !front.keyboard_is_console() || session_pair(idx).is_none() { return false; }
+    let unicode = front.unicode();
     let mut out = crate::keyboard::Out::new();
     crate::keyboard::irq_key(Some(idx), code, 2, unicode, &mut out);
     apply_key_switch(&out);

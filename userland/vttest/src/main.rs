@@ -255,6 +255,7 @@ extern "C" {
     pub fn rename(from: *const u8, to: *const u8) -> c_int;
     pub fn splice(fd_in: c_int, off_in: *mut i64, fd_out: c_int, off_out: *mut i64,
                   len: size_t, flags: u32) -> ssize_t;
+    pub fn setgid(gid: u32) -> c_int;
     pub fn signal(sig: c_int, handler: usize) -> usize;
     pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
 }
@@ -2704,53 +2705,84 @@ unsafe fn revoked(fd: c_int) -> c_int {
     }
 }
 
+/// A process with an input device of its own: opened as `uid` and not used
+/// until asked for the verdict.
+struct Reader { ask: [c_int; 2], ans: [c_int; 2] }
+
+impl Reader {
+    unsafe fn new() -> Reader {
+        let mut r = Reader { ask: [-1; 2], ans: [-1; 2] };
+        pipe(r.ask.as_mut_ptr());
+        pipe(r.ans.as_mut_ptr());
+        r
+    }
+    /// Start it as a child of the caller; true once it has the device open.
+    unsafe fn start(&self, uid: u32) -> bool {
+        if fork() == 0 {
+            if uid != 0 { setgid(104); setuid(uid); } // group input
+            let k = kbd();
+            let mut b = [if k < 0 { 9u8 } else { 0 }];
+            write(self.ans[1], b.as_ptr() as *const c_void, 1);
+            if k < 0 { exit(1); }
+            read(self.ask[0], b.as_mut_ptr() as *mut c_void, 1);
+            b[0] = revoked(k) as u8;
+            write(self.ans[1], b.as_ptr() as *const c_void, 1);
+            exit(0);
+        }
+        self.answer() == 0
+    }
+    /// One byte from the reader, or -1 when none comes.
+    unsafe fn answer(&self) -> c_int {
+        let mut b = [0u8; 1];
+        if !poll_in(self.ans[0], 5000) { return -1; }
+        if read(self.ans[0], b.as_mut_ptr() as *mut c_void, 1) == 1 { b[0] as c_int } else { -1 }
+    }
+    /// [`revoked`] of its device. Ends the reader.
+    unsafe fn verdict(&self) -> c_int {
+        write(self.ask[1], b"v".as_ptr() as *const c_void, 1);
+        let v = self.answer();
+        for fd in [self.ask[0], self.ask[1], self.ans[0], self.ans[1]] { close(fd); }
+        v
+    }
+}
+
 /// The end of a graphical session revokes the input devices opened on its VT,
-/// those of its processes and those of other users' ones, and leaves a tool of
-/// the administrator alone. `end` 0: the session's process dies, 1: it sets
-/// KD_TEXT, and its own device stays.
+/// used or not, those of its processes and those of other users' ones, and
+/// leaves a tool of the administrator alone. `end` 0: the session's process
+/// dies, 1: it sets KD_TEXT, and its own device stays.
 unsafe fn t_evdev_session_end(tty0: c_int) -> bool {
     let mut got = [[-1 as c_int; 3]; 2];
     let mut own = -1;
     for end in 0..2 {
-        // Opened here, first used (and so registered) where the comment says.
-        let (of_session, of_user, of_root) = (kbd(), kbd(), kbd());
+        let (of_session, of_user, of_root) = (Reader::new(), Reader::new(), Reader::new());
         let mut go = [-1 as c_int; 2];
         let mut done = [-1 as c_int; 2];
-        if of_session < 0 || of_user < 0 || of_root < 0 || pipe(go.as_mut_ptr()) != 0 || pipe(done.as_mut_ptr()) != 0 { break; }
+        if pipe(go.as_mut_ptr()) != 0 || pipe(done.as_mut_ptr()) != 0 { break; }
         let mut b = 0u8;
         let bp = &mut b as *mut u8 as *mut c_void;
         let worker = fork();
         if worker == 0 {
-            close(go[1]);
             let t4 = open(b"/dev/tty4\0".as_ptr(), O_RDWR | O_NOCTTY);
             let mine = kbd();
-            if t4 < 0 || set_mode(t4, KD_GRAPHICS) != 0 { exit(8); }
-            let c = fork();
-            if c == 0 { poll_in(of_session, 0); exit(0); } // a process of the session
-            waitpid(c, core::ptr::null_mut(), 0);
-            poll_in(mine, 0);
+            if t4 < 0 || mine < 0 || set_mode(t4, KD_GRAPHICS) != 0 || !of_session.start(1000) { exit(8); }
             write(done[1], b"r".as_ptr() as *const c_void, 1);
             read(go[0], bp, 1);
             if end == 0 { exit(0); }
             set_mode(t4, KD_TEXT);
             exit(revoked(mine));
         }
-        close(done[1]);
-        let up = read(done[0], bp, 1) == 1 && switch_to(tty0, 4);
-        let c = fork();
-        if c == 0 { setuid(1000); poll_in(of_user, 0); exit(0); }
-        waitpid(c, core::ptr::null_mut(), 0);
-        poll_in(of_root, 0);
-        let before = revoked(of_session) | revoked(of_user) | revoked(of_root);
-        close(go[0]);
-        close(go[1]);
+        let up = poll_in(done[0], 5000) && read(done[0], bp, 1) == 1 && switch_to(tty0, 4);
+        let ready = of_user.start(1000) & of_root.start(0);
+        write(go[1], b"g".as_ptr() as *const c_void, 1);
         let mut st: c_int = -1;
         waitpid(worker, &mut st, 0);
         if end == 1 { own = st; }
-        if up && before == 0 { got[end] = [revoked(of_session), revoked(of_user), revoked(of_root)]; }
+        let v = [of_session.verdict(), of_user.verdict(), of_root.verdict()];
+        if up && ready { got[end] = v; }
         switch_to(tty0, 1);
-        for fd in [of_session, of_user, of_root, done[0]] { close(fd); }
+        for fd in [go[0], go[1], done[0], done[1]] { close(fd); }
     }
+    while waitpid(-1, core::ptr::null_mut(), 1) > 0 {} // WNOHANG
     out(b"  revoked (session, user, root): death=");
     for v in got[0] { out_int(v); out(b" "); }
     out(b"text=");
@@ -2762,17 +2794,14 @@ unsafe fn t_evdev_session_end(tty0: c_int) -> bool {
 /// The end of a text login on a VT does the same.
 unsafe fn t_evdev_text_logout(tty0: c_int) -> bool {
     const TIOCSCTTY: c_ulong = 0x540E;
-    let (of_user, of_root) = (kbd(), kbd());
+    let (of_user, of_root) = (Reader::new(), Reader::new());
     let mut go = [-1 as c_int; 2];
     let mut up = [-1 as c_int; 2];
-    if of_user < 0 || of_root < 0 || pipe(go.as_mut_ptr()) != 0 || pipe(up.as_mut_ptr()) != 0 {
-        return report(b"evdev_text_logout", false);
-    }
+    if pipe(go.as_mut_ptr()) != 0 || pipe(up.as_mut_ptr()) != 0 { return report(b"evdev_text_logout", false); }
     let mut b = 0u8;
     let bp = &mut b as *mut u8 as *mut c_void;
     let leader = fork();
     if leader == 0 {
-        close(go[1]);
         setsid();
         let t3 = open(b"/dev/tty3\0".as_ptr(), O_RDWR | O_NOCTTY);
         if t3 < 0 || ioctl(t3, TIOCSCTTY, core::ptr::null_mut()) != 0 { exit(8); }
@@ -2780,23 +2809,44 @@ unsafe fn t_evdev_text_logout(tty0: c_int) -> bool {
         read(go[0], bp, 1);
         exit(0);
     }
-    close(up[1]);
-    let ready = read(up[0], bp, 1) == 1 && switch_to(tty0, 3);
-    let c = fork();
-    if c == 0 { setuid(1000); poll_in(of_user, 0); exit(0); }
-    waitpid(c, core::ptr::null_mut(), 0);
-    poll_in(of_root, 0);
-    let before = revoked(of_user) | revoked(of_root);
-    close(go[0]);
-    close(go[1]);
+    let ready = poll_in(up[0], 5000) && read(up[0], bp, 1) == 1 && switch_to(tty0, 3)
+        && of_user.start(1000) && of_root.start(0);
+    write(go[1], b"g".as_ptr() as *const c_void, 1);
     waitpid(leader, core::ptr::null_mut(), 0);
     sleep_ms(200); // the hangup may finish after the wait
-    let (user, root) = (revoked(of_user), revoked(of_root));
+    let (user, root) = (of_user.verdict(), of_root.verdict());
     switch_to(tty0, 1);
-    for fd in [of_user, of_root, up[0]] { close(fd); }
-    out(b"  ready="); out_int(ready as c_int); out(b" before="); out_int(before);
+    for fd in [go[0], go[1], up[0], up[1]] { close(fd); }
+    while waitpid(-1, core::ptr::null_mut(), 1) > 0 {} // WNOHANG
+    out(b"  ready="); out_int(ready as c_int);
     out(b" user="); out_int(user); out(b" root="); out_int(root); out(b"\n");
-    report(b"evdev_text_logout", ready && before == 0 && user == 1 && root == 0)
+    report(b"evdev_text_logout", ready && user == 1 && root == 0)
+}
+
+/// An open is one client: the grab that one of the processes sharing it took
+/// goes when another one revokes it, and any of them may release it.
+unsafe fn t_shared_open_grab() -> bool {
+    let (a, b) = (kbd(), kbd());
+    if a < 0 || b < 0 { return report(b"shared_open_grab", false); }
+    let by_child = || {
+        let c = fork();
+        if c == 0 { exit((grab(a) != 0) as c_int); }
+        let mut st: c_int = -1;
+        waitpid(c, &mut st, 0);
+        st == 0
+    };
+    let took = by_child() && grab(b) < 0 && errno() == EBUSY;
+    let released = ungrab(a) == 0;
+    let again = by_child();
+    let revoke = ioctl(a, EVIOCREVOKE, core::ptr::null_mut()) == 0;
+    let free = grab(b) == 0;
+    ungrab(b);
+    close(a);
+    close(b);
+    out(b"  took="); out_int(took as c_int); out(b" released="); out_int(released as c_int);
+    out(b" again="); out_int(again as c_int); out(b" revoke="); out_int(revoke as c_int);
+    out(b" free="); out_int(free as c_int); out(b"\n");
+    report(b"shared_open_grab", took && released && again && revoke && free)
 }
 
 /// A grab taken on a VT that is not on screen does not keep the one on screen
@@ -2806,13 +2856,13 @@ unsafe fn t_background_grab() -> bool {
     let front = kbd();
     let mut p = [-1 as c_int; 2];
     if t4 < 0 || front < 0 || pipe(p.as_mut_ptr()) != 0 { return report(b"background_grab", false); }
-    poll_in(front, 0); // VT 1's
     let mut b = [0u8; 1];
     let child = fork();
     if child == 0 {
         close(p[0]);
-        let k = kbd();
-        let ok = set_mode(t4, KD_GRAPHICS) == 0 && ioctl(k, EVIOCGRAB, 1usize as *mut c_void) == 0;
+        let set = set_mode(t4, KD_GRAPHICS) == 0;
+        let k = kbd(); // the session's: after it began
+        let ok = set && ioctl(k, EVIOCGRAB, 1usize as *mut c_void) == 0;
         write(p[1], if ok { b"y".as_ptr() } else { b"n".as_ptr() } as *const c_void, 1);
         loop { sleep_ms(1000); }
     }
@@ -2876,7 +2926,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
 
     out(b"vttest: virtual consoles\n");
     let mut passed = 0usize;
-    let total = 63usize;
+    let total = 64usize;
 
     if t_open_and_state(tty0) { passed += 1; }
     if t_activate(tty0) { passed += 1; }
@@ -2941,6 +2991,7 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if t_evdev_session_end(tty0) { passed += 1; }
     if t_evdev_text_logout(tty0) { passed += 1; }
     if t_background_grab() { passed += 1; }
+    if t_shared_open_grab() { passed += 1; }
 
     // Whatever happened, leave the machine usable: VT 1, text mode, the
     // default keyboard mode. A suite that fails halfway through a KD_GRAPHICS

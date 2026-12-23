@@ -376,6 +376,11 @@ impl EvdevDevice {
                product: 0, name: [0; NAME_MAX], name_len: 0 }
     }
     fn grabbed(&self) -> bool { self.grab_open != 0 || self.grab_pid != 0 }
+    /// Does the open `(open_id, pid)` hold the grab? An open is one client
+    /// whichever process that shares it asks, so `pid` counts only without id.
+    fn held_by(&self, open_id: u32, pid: u32) -> bool {
+        self.grabbed() && self.grab_open == open_id && (open_id != 0 || self.grab_pid == pid)
+    }
     fn ungrab(&mut self) { self.grab_open = 0; self.grab_pid = 0; self.grab_vt = 0; }
 }
 
@@ -543,12 +548,12 @@ impl EvdevState {
         }
         let d = &self.devs[dev as usize];
         let (g_open, g_pid) = (d.grab_open, d.grab_pid);
-        let held_by_caller = g_open == open_id && g_pid == pid;
+        let held_by_caller = d.held_by(open_id, pid);
 
         if !want {
             // Only the holder releases, as on Linux (`evdev_ungrab` answers
             // EINVAL to anyone else, including a caller that never grabbed).
-            if !d.grabbed() || !held_by_caller { return -22; } // EINVAL
+            if !held_by_caller { return -22; } // EINVAL
             self.devs[dev as usize].ungrab();
             return 0;
         }
@@ -602,7 +607,7 @@ impl EvdevState {
         c.count = 0;
         c.seq = c.seq.wrapping_add(1);
         let d = &mut self.devs[dev as usize];
-        if d.grabbed() && d.grab_open == open_id && d.grab_pid == pid { d.ungrab(); }
+        if d.held_by(open_id, pid) { d.ungrab(); }
         0
     }
 
@@ -1532,10 +1537,11 @@ static SESSION_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 
 /// The graphical session of VT `vt` begins (`starts`) or ends, or a text login
 /// on it ends (`owner` 0): revoke, as
-/// logind does with `EVIOCREVOKE`, the devices opened on that VT, so that no
-/// process of an earlier session reads what the next user types. Those of the
-/// session's process `owner` (0: it is dead) stay, those of its descendants too
-/// when it begins, and a [`EvClient::system`] one always.
+/// logind does with `EVIOCREVOKE`, the devices opened on that VT until now.
+/// This ends those descriptors only: who may open a device is decided by the
+/// node's permissions, which it does not change. Those of the session's
+/// process `owner` (0: it is dead) stay, those of its descendants too when it
+/// begins, and a [`EvClient::system`] one always.
 ///
 /// Called by `tty_server::vt` in task context with no lock held.
 #[no_mangle]
@@ -1590,9 +1596,10 @@ fn handle_request(msg: &Message, _caller_pid: u32, _target_port: u32) -> Message
 
     match tag {
         vfs_server::VFS_OPEN => {
-            // Hot-plugged nodes see every open (register_device_notify_open),
-            // so the queue exists from open(2) on: a slot is then reused only
-            // after every fd of the old device is closed.
+            // Every node sees every open (register_device_notify_open), so the
+            // queue exists from open(2) on: it ends with the session it was
+            // opened in, and a hot-plugged node's slot is reused only after
+            // every fd of the old device is closed.
             let (open_id, pid) = client_key(msg);
             let f = unsafe { arch_interrupt_save() };
             let ok = STATE.lock().find_or_register(dev_id as u32, open_id, pid).is_some();
@@ -2172,7 +2179,10 @@ fn push_event_ex(dev_id: u32, type_: u16, code: u16, value: i32, users: bool) {
     // clause the first compositor to take the display would cut off the only
     // way to drive a headless boot.
     let serial_byte = dev_id == DEV_KEYBOARD as u32 && type_ == EV_KEY && value == 2;
-    let console_ok = serial_byte || tty_server::vt::console_keyboard_active();
+    // The console on screen, read once: every reader below decides on the same
+    // one, so a key that arrives during a switch has one destination.
+    let front = tty_server::vt::front();
+    let console_ok = serial_byte || front.keyboard_is_console();
 
     // Widen the serial exemption from the key to its whole FRAME — see
     // `LAST_KB_SERIAL`. Deliberately NOT folded into `console_ok`: the console
@@ -2193,9 +2203,6 @@ fn push_event_ex(dev_id: u32, type_: u16, code: u16, value: i32, users: bool) {
     };
 
     // Which VT the event belongs to, for the per-client gate in `broadcast`.
-    // One relaxed atomic load; safe from this IRQ context for the same reason
-    // `chord_key` is.
-    //
     // SERIAL IS EXEMPT HERE TOO (`serial_frame`, computed above), for the reason
     // above and one more. The console
     // tap already survives the gate by carrying `vt == 0`, so the exemption is
@@ -2213,7 +2220,7 @@ fn push_event_ex(dev_id: u32, type_: u16, code: u16, value: i32, users: bool) {
     // predicate) and the cost of it is one extra repeat event, not a stuck key:
     // the key-down that started the repeat was gated, and xkb ignores a repeat
     // for a key it never saw pressed.
-    let active_vt = tty_server::vt::active() as u32;
+    let active_vt = front.vt() as u32;
 
     // Text sessions on VT 2..6 (`vt::kbd_event`): a keyboard key typed while
     // one of them is on screen is translated into that session's input queue
@@ -2221,7 +2228,7 @@ fn push_event_ex(dev_id: u32, type_: u16, code: u16, value: i32, users: bool) {
     // modifiers are tracked from every edge whatever VT is up. Serial bytes are
     // never routed — they belong to the serial console wherever the display is.
     let console_ok = if dev_id == DEV_KEYBOARD as u32 && type_ == EV_KEY && !serial_byte {
-        if tty_server::vt::kbd_event(code, value, console_ok, now_us * 1_000) {
+        if tty_server::vt::kbd_event(front, code, value, console_ok, now_us * 1_000) {
             // A text VT's key: its session reader parks on its pty, which
             // only `wake_vt_sessions` (at the flush) names.
             VT_WAKE_PENDING.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -2386,8 +2393,10 @@ pub fn init(owner_pid: u32) -> Option<u32> {
         // would just accumulate motion nobody pops.
         st.find_or_register(DEV_KEYBOARD as u32, CONSOLE_OPEN_ID, 0);
     }
-    vfs_server::register_device("/dev/input/event0", port_id, 0, 13, 64);
-    vfs_server::register_device("/dev/input/event1", port_id, 1, 13, 65);
+    // With the open: a queue belongs to the session that opened the device,
+    // however late its first read comes.
+    vfs_server::register_device_notify_open("/dev/input/event0", port_id, 0, 13, 64);
+    vfs_server::register_device_notify_open("/dev/input/event1", port_id, 1, 13, 65);
     vfs_server::register_device_notify_open("/dev/input/hotplug", port_id, HOTPLUG_DEV_ID, 10, 240);
     vfs_server::register_device_notify_open("/dev/uinput", port_id, uinput::UINPUT_DEV_ID, 10, 223);
     // Kernel-only: VFS_READ / VFS_IOCTL copy to and from the task named in
