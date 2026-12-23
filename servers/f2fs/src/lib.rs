@@ -8092,37 +8092,82 @@ fn slot_span(ms: &mut MountState, ino: u32, idx: u64) -> (u32, u64) {
     (0, u64::MAX / 2)
 }
 
-/// Number of `NEW_ADDR` slots of regular file `ino`.
-fn count_new_addr(ms: &mut MountState, ino: u32) -> u64 {
-    if inode_is_inline_data(ms, ino) { return 0; }
-    let mut n = 0u64;
-    let mut idx = 0u64;
-    loop {
-        let (raw, span) = slot_span(ms, ino, idx);
-        if span >= u64::MAX / 2 { break; }
-        if raw == NEW_ADDR { n += 1; }
-        idx += if raw != 0 { 1 } else { span };
+/// `NEW_ADDR` slots of node block `b`, which the NAT maps to `nid`. None: the footer names another node.
+fn node_new_addrs(b: &[u8], nid: u32) -> Option<u64> {
+    if r32(b, 4072) != nid { return None; }
+    let ofs = r32(b, 4080) >> 3;
+    if r32(b, 4076) == nid {
+        let base = inode_addr_base(b);
+        return Some(resv::new_slots(b, base, base + inode_max_direct(b) * 4));
     }
-    n
+    // Indirect nodes hold nids, the xattr node names and values.
+    if ofs == NODE_OFS_XATTR || lxchain::lx_ofs_indirect(ofs) { return Some(0); }
+    Some(resv::new_slots(b, 0, NODE_FOOTER))
 }
 
-/// Mount-time recount of every reservation of the volume (walks the NAT for regular files).
-fn count_reserved_blocks(ms: &mut MountState) -> u64 {
-    let last = ms.cp.next_free_nid.min(ms.sb.seg_cnt_nat / 2 * ms.sb.blocks_per_seg * NAT_ENTRY_PER_BLK as u32);
-    let mut total = 0u64;
-    let mut nid = ms.sb.root_ino;
-    while nid < last {
-        let ia = nat_lookup(ms, nid);
-        if ia != 0 {
-            let is_ino = r32(ms.cache.read(ms.dev, (ms.sb.nat_addr(nid / NAT_ENTRY_PER_BLK as u32)) as u64),
-                (nid % NAT_ENTRY_PER_BLK as u32) as usize * NAT_ENTRY_SIZE + 1) == nid;
-            if is_ino && inode_mode(ms.cache.read(ms.dev, ia as u64)) & S_IFMT == S_IFREG {
-                total += count_new_addr(ms, nid);
-            }
+/// `f(block, tag)` for every (device address, tag) of `list`, sorted here, several blocks per device command. False: a
+/// block could not be read or `f` refused one (`cache.read_failed`).
+fn each_block(ms: &mut MountState, list: &mut [(u64, u32)], f: &mut dyn FnMut(&[u8], u32) -> bool) -> bool {
+    list.sort_unstable();
+    let mut i = 0;
+    while i < list.len() {
+        let k = resv::run_len(&list[i..], FETCH_GAP, FETCH_MAX as u64);
+        let run = &list[i..i + k];
+        i += k;
+        let first = run[0].0;
+        let mut buf = None;
+        // The cache holds what is newer than the device; what it does not hold is current there.
+        if run.iter().any(|n| ms.cache.find(n.0).is_none()) {
+            buf = fetch_read(ms.dev, FetchRange { blk: first, n: (run[k - 1].0 - first) as usize + 1 }).filter(|r| r.1);
         }
-        nid += 1;
+        for &(a, tag) in run {
+            let ok = match &buf {
+                Some((d, _)) if ms.cache.find(a).is_none() => {
+                    let o = (a - first) as usize * BLOCK_SIZE;
+                    f(&d[o..o + BLOCK_SIZE], tag)
+                }
+                // In the cache; or no memory for the run, or its read failed: one block at a time.
+                _ => f(ms.cache.read(ms.dev, a), tag),
+            };
+            if !ok { ms.cache.read_failed = true; }
+            if ms.cache.read_failed { return false; }
+        }
     }
-    total
+    true
+}
+
+/// Recount every reservation of the volume: the NAT and each live node block are read once, in device order (a file costs
+/// its inode and one block per 4 MiB, not one lookup per block of it). None: out of memory. An unreadable node is
+/// `cache.read_failed`.
+fn count_reserved_blocks(ms: &mut MountState) -> Option<u64> {
+    let per = NAT_ENTRY_PER_BLK as u32;
+    let nat_blks = ms.sb.seg_cnt_nat / 2 * ms.sb.blocks_per_seg;
+    let main = ms.sb.main_blkaddr;
+    let mut nodes: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
+    if ![65536usize, 4096, NAT_ENTRY_PER_BLK].iter().any(|&n| nodes.try_reserve_exact(n).is_ok()) { return None; }
+    // NAT blocks per round: their entries must fit.
+    let step = (nodes.capacity() / NAT_ENTRY_PER_BLK).clamp(1, FETCH_MAX) as u32;
+    let mut total = 0u64;
+    let mut nb = 0;
+    while nb < nat_blks {
+        let n = step.min(nat_blks - nb);
+        let mut nat = [(0u64, 0u32); FETCH_MAX];
+        for i in 0..n { nat[i as usize] = (ms.sb.nat_addr(nb + i) as u64, nb + i); }
+        nb += n;
+        each_block(ms, &mut nat[..n as usize], &mut |b, nb| {
+            for i in 0..per {
+                let a = r32(b, i as usize * NAT_ENTRY_SIZE + 5);
+                if a >= main && a != NEW_ADDR { nodes.push((a as u64, nb * per + i)); }
+            }
+            true
+        });
+        if nodes.capacity() - nodes.len() < step as usize * NAT_ENTRY_PER_BLK || nb == nat_blks {
+            each_block(ms, &mut nodes, &mut |b, nid| match node_new_addrs(b, nid) { Some(n) => { total += n; true } None => false });
+            nodes.clear();
+        }
+        if ms.cache.read_failed { break; }
+    }
+    Some(total)
 }
 
 /// Replace a reservation count that cannot be trusted by a walk. A walk that could not read
@@ -8131,12 +8176,14 @@ fn resv_recount(ms: &mut MountState) {
     let failed_before = core::mem::replace(&mut ms.cache.read_failed, false);
     let n = count_reserved_blocks(ms);
     let failed = core::mem::replace(&mut ms.cache.read_failed, failed_before);
-    ms.resv_bad = failed;
+    ms.resv_bad = failed || n.is_none();
     ms.resv_unwalkable = failed;
     if failed {
         dbg_str("[F2FS] reservations could not be recounted: unreadable node\n");
         return;
     }
+    // Out of memory: the next checkpoint tries again.
+    let Some(n) = n else { return };
     dbg_str("[F2FS] reservations recounted from the NAT\n");
     ms.reserved_blocks = n;
 }
@@ -8817,6 +8864,9 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     }
 
     let resv_mark = resv::mark(pbuf);
+    // Linux and fsck.f2fs keep the count themselves. (With a private area moved to the pack footer, a Linux pack has none to
+    // judge; after a roll-forward of Linux's fsync chain the count is worth a check: both walk.)
+    let resv_linux = foreign && !sb.big_cp() && lx_chain.is_empty() && resv::linux_keeps_it(pbuf);
 
     // Allocate a slot in the global mount table
     let mut mounts = lock_mounts();
@@ -8925,7 +8975,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // per inode (`durable::recover*`, `free_block`), as Linux does, instead of a NAT walk.
         // Only a checkpoint whose writer vouches for that count is taken at its word (`resv.rs`).
         let surplus = resv::surplus(ms.cp.valid_blocks, sit_sum, ms.sb.seg_cnt_main as u64 * ms.sb.blocks_per_seg as u64);
-        let cp_reserved_ok = resv::seed_ok(surplus, resv_mark);
+        let cp_reserved_ok = resv::seed_ok(surplus, resv_mark) || (resv_linux && surplus.is_some());
         ms.resv_replay = true;
         ms.reserved_blocks = surplus.unwrap_or(0);
         let mut recovered = durable::recover(ms, rf_start, cp_tail);
@@ -8954,8 +9004,8 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // Fallocate reservations (`NEW_ADDR` slots) are in no SIT; `reserved_blocks` was seeded
         // from the checkpoint's surplus over the SIT and kept exact through roll-forward and the
         // orphan reap. Only a volume that cannot be trusted that way is walked: a checkpoint
-        // without the mark (Linux or fsck.f2fs wrote it, or a kernel from before the mark, some of
-        // which left the reservations out), one whose block count does not fit it, a SIT that
+        // without the mark (a kernel from before it wrote it, some of which left the reservations
+        // out, and Linux may have carried that on), one whose block count does not fit it, a SIT that
         // needed repair, or a count that went below zero.
         ms.resv_replay = false;
         if sit_fixed || !cp_reserved_ok || ms.resv_bad {
@@ -8963,7 +9013,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             resv_recount(ms);
         } else if drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
             // Debug cross-check (f2fs.reservecheck=1): the incremental count must equal the NAT walk.
-            let walked = count_reserved_blocks(ms);
+            let walked = count_reserved_blocks(ms).unwrap_or(u64::MAX);
             dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
             dbg_dec(ms.reserved_blocks as usize);
             dbg_str(" ");
@@ -9389,7 +9439,7 @@ pub fn remount_by_port(port: u32, ro: bool) -> isize {
                     if ms.resv_bad {
                         resv_recount(ms);
                     } else if reaped > 0 && drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
-                        let walked = count_reserved_blocks(ms);
+                        let walked = count_reserved_blocks(ms).unwrap_or(u64::MAX);
                         dbg_str(if walked == ms.reserved_blocks { "[F2FS] reserved recount check: ok " } else { "[F2FS] reserved recount check: MISMATCH " });
                         dbg_dec(ms.reserved_blocks as usize);
                         dbg_str(" ");

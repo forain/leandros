@@ -353,7 +353,8 @@ def main(argv):
     # (the rc-* files) and a clean checkpoint; the commit block is edited as another writer would leave it.
     def cp_edit(how):
         """how: `old` (a kernel that did not count reservations: block count without them, no mark),
-        `range` (block count beyond the volume), `low` (count too low, but vouched for). Returns the
+        `range` (block count beyond the volume), `low` (count too low, but vouched for), `linux` (Linux wrote it
+        after a kernel that vouched for the count), `linuxold` (after one that did not). Returns the
         reservations the untouched checkpoint vouched for."""
         with open(img, "r+b") as f:
             f.seek(1024)
@@ -369,8 +370,11 @@ def main(argv):
             for blk in (at, at + total - 1):
                 b = rd(blk)
                 valid = struct.unpack_from("<Q", b, 16)[0]
-                struct.pack_into("<Q", b, 16, 1 << 40 if how == "range" else valid - (n or 0))
-                if how == "old":
+                if how.startswith("linux"):
+                    struct.pack_into("<Q", b, 0, struct.unpack_from("<Q", b, 0)[0] + 1)  # a new version, the rest carried on
+                else:
+                    struct.pack_into("<Q", b, 16, 1 << 40 if how == "range" else valid - (n or 0))
+                if how in ("old", "linuxold"):
                     b[2064:2076] = bytes(12)
                 elif how == "low":
                     f2fslx.mark_resv(b, 0)
@@ -379,7 +383,7 @@ def main(argv):
                 f.write(b)
         return n
 
-    for how in ("old", "range", "low"):
+    for how in ("linux", "linuxold", "old", "range", "low"):
         n = cp_edit(how)
         check(f"resvcount {how}: the checkpoint held reservations", bool(n), str(n))
         boot()
@@ -394,7 +398,12 @@ def main(argv):
             r = run("echo x > /mnt/op/after-count && sync && echo W_OK", 120)
             check(f"resvcount {how}: write", "W_OK" in r, r.strip()[-160:])
         log = dmesg().splitlines()[base:]
-        check(f"resvcount {how}: recounted once", sum("reservations recounted from the NAT" in l for l in log) == 1, "\n".join(log)[-300:])
+        walks = sum("reservations recounted from the NAT" in l for l in log)
+        if how == "linux":
+            check("resvcount linux: taken as Linux wrote it", walks == 0 and any("foreign checkpoint" in l for l in log), "\n".join(log)[-300:])
+            rsv_lines(how, "mount", base)
+        else:
+            check(f"resvcount {how}: recounted once", walks == 1, "\n".join(log)[-300:])
         check(f"resvcount {how}: umount", "UMOUNT_OK" in run("umount /mnt/op && echo UMOUNT_OK", 120))
         base = len(dmesg().splitlines())
         check(f"resvcount {how}: mount again", "MOUNT_OK" in mount())

@@ -27,6 +27,38 @@ mod resv_tests {
         }
     }
 
+    /// Linux writes the commit block back with a new version and what it loaded in the private area.
+    #[test]
+    fn linux_carries_the_count_on() {
+        let mut b = cp(9);
+        assert!(linux_keeps_it(&b), "LeandrOS never wrote this volume");
+        b[2048..2056].copy_from_slice(&9u64.to_le_bytes());
+        b[2056] = 7; // own signature
+        let mut old = b;
+        set_mark(&mut b, 5);
+        for b in [&mut b, &mut old] { b[..8].copy_from_slice(&12u64.to_le_bytes()); }
+        assert!(mark(&b).is_none() && linux_keeps_it(&b), "the last kernel vouched for it");
+        assert!(!linux_keeps_it(&old), "a kernel from before the mark");
+        b[CP_RESV_CNT] ^= 1;
+        assert!(!linux_keeps_it(&b));
+    }
+
+    #[test]
+    fn slots_and_runs() {
+        let mut b = [0u8; 4096];
+        b[360..364].fill(0xff);
+        b[368..372].fill(0xff);
+        b[4072..4096].fill(0xff);
+        assert_eq!(new_slots(&b, 360, 4072), 2);
+        assert_eq!(new_slots(&b, 364, 368), 0);
+        assert_eq!(new_slots(&b, 360, 360), 0);
+        let n = |a: &[u64]| a.iter().map(|&a| (a, 1)).collect::<Vec<_>>();
+        assert_eq!(run_len(&n(&[10]), 4, 32), 1);
+        assert_eq!(run_len(&n(&[10, 11, 16, 22]), 4, 32), 3);
+        assert_eq!(run_len(&n(&(0..100).collect::<Vec<_>>()), 4, 32), 32);
+        assert_eq!(run_len(&n(&[0, 5, 10, 15, 20, 25, 30, 32]), 4, 32), 7);
+    }
+
     #[test]
     fn same_mark_as_the_image_tools() {
         // scripts/f2fslx.py `mark_resv` for version 9 and 5 reservations.

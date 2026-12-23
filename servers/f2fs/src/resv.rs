@@ -7,7 +7,7 @@
 //! which looks like a volume that has none. So a kernel that keeps the count says so in the commit
 //! block, with the count and tied to the checkpoint version; without that mark the mount walks once.
 
-use crate::lxchain::linux_crc;
+use crate::lxchain::{linux_crc, CP_OWN_VER};
 
 /// u64: reservations in this checkpoint. In the private area, after `CP_OWN_SIG`.
 pub const CP_RESV_CNT: usize = 2064;
@@ -34,6 +34,28 @@ pub fn set_mark(b: &mut [u8; 4096], count: u64) {
 pub fn mark(b: &[u8; 4096]) -> Option<u64> {
     if b[CP_RESV_SIG..CP_RESV_SIG + 4] != sig(b).to_le_bytes() { return None; }
     Some(u64::from_le_bytes(b[CP_RESV_CNT..CP_RESV_CNT + 8].try_into().unwrap()))
+}
+
+/// A checkpoint Linux or `fsck.f2fs` wrote: did nobody before them get the count wrong? Linux carries the count it loaded
+/// on. It also carries the private area on, so that names the last LeandrOS kernel: none, or one that vouched for its count.
+/// (A kernel from before the mark leaves zeros in its place.)
+pub fn linux_keeps_it(b: &[u8; 4096]) -> bool {
+    if b[CP_OWN_VER..CP_RESV_SIG + 4].iter().all(|&x| x == 0) { return true; }
+    let mut last = *b;
+    last.copy_within(CP_OWN_VER..CP_OWN_VER + 8, 0);
+    mark(&last).is_some()
+}
+
+/// `NEW_ADDR` slots (block addresses, 4 bytes each) in `b[from..to]`.
+pub fn new_slots(b: &[u8], from: usize, to: usize) -> u64 {
+    b[from..to].chunks_exact(4).filter(|s| *s == [0xff; 4]).count() as u64
+}
+
+/// How many of the first `nodes` (sorted by address) one device command reads: gaps of at most `gap` blocks, `max` blocks in all.
+pub fn run_len(nodes: &[(u64, u32)], gap: u64, max: u64) -> usize {
+    let mut k = 1;
+    while k < nodes.len() && nodes[k].0 <= nodes[k - 1].0 + 1 + gap && nodes[k].0 - nodes[0].0 < max { k += 1; }
+    k
 }
 
 /// The checkpoint's reservations: its block count over the SIT's sum. `None` when that cannot be one
