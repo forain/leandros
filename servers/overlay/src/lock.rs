@@ -37,6 +37,9 @@ impl Waiting {
 
     pub(crate) fn killed(&self) -> bool { self.hook.get().map_or(false, |h| h.killed()) }
 
+    /// `Waits::critical`: what the thread has begun is finished also when it is killed.
+    pub(crate) fn critical(&self, on: bool) { if let Some(h) = self.hook.get() { h.critical(on); } }
+
     /// Take `flag`. EINTR: the thread was killed while it waited.
     pub(crate) fn lock<'a>(&'a self, flag: &'a AtomicBool) -> R<Held<'a>> {
         let mut take = || flag.compare_exchange(false, true, SeqCst, SeqCst).is_ok();

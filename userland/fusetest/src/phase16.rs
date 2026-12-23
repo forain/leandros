@@ -6,6 +6,7 @@ use super::*;
 #[cfg(target_arch = "aarch64")] const TRUNCATE: usize = 45;
 
 const M16: &[u8] = b"/tmp/fusemnt16\0";
+const O16: &[u8] = b"/tmp/fuseovl16\0";
 /// Shared with the daemon: 0 to 63 = requests read, by opcode; the sizes from word 64 on; from byte 4096 on a page of content for each of the nodes 0 to 7.
 static mut SH: *mut u32 = core::ptr::null_mut();
 unsafe fn asked(op: usize) -> u32 { SH.add(op).read_volatile() }
@@ -60,6 +61,26 @@ unsafe fn daemon16(fd: i32) -> ! {
         p32(out, 0, (16 + blen) as u32); p32(out, 4, err as u32); p64(out, 8, uniq);
         write(fd, out.as_ptr(), 16 + blen);
     }
+}
+
+/// Reads of an open file of an overlay over the daemon's files: one OPEN for all of them.
+unsafe fn overlay_reads() {
+    mkdir(O16.as_ptr(), 0o755);
+    let o = mount(b"overlay\0".as_ptr(), O16.as_ptr(), b"overlay\0".as_ptr(), 0, b"lowerdir=/tmp/fusemnt16:/usr/lib\0".as_ptr());
+    if o != 0 { say(b"  overlay mount errno="); num(get_errno() as i64); say(b"\n"); }
+    let (o1, r1) = (asked(14), asked(15));
+    let f = open(b"/tmp/fuseovl16/d/g\0".as_ptr(), O_RDONLY, 0);
+    let mut good = f >= 0;
+    for _ in 0..5 {
+        let d = open(b"/proc/sys/vm/drop_caches\0".as_ptr(), O_RDWR, 0);
+        write(d, b"1".as_ptr(), 1); close(d);
+        let mut b = [0u8; 1];
+        good &= lseek(f, 0, 0) == 0 && read(f, b.as_mut_ptr(), 1) == 1 && b[0] == b'g';
+    }
+    close(f);
+    say(b"  opens="); num((asked(14) - o1) as i64); say(b" reads="); num((asked(15) - r1) as i64); say(b"\n");
+    verdict(b"fuse16_overlay_reads_by_one_open", good && asked(14) - o1 == 1 && asked(15) > r1);
+    if o == 0 { umount2(O16.as_ptr(), 0); }
 }
 
 unsafe fn truncate(path: &[u8], len: usize) -> isize { syscall2(TRUNCATE, path.as_ptr() as usize, len) }
@@ -196,6 +217,7 @@ pub unsafe fn phase16() {
     close(dev);
     verdict(b"fuse16_mount", m == 0);
     if m == 0 {
+        overlay_reads();
         truncate_by_path();
         map_shares_the_open();
         two_maps_share_the_open();

@@ -13,7 +13,7 @@ pub mod opts;
 mod snap;
 mod write;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use alloc::vec::Vec;
@@ -85,13 +85,31 @@ impl Node {
     fn shows(&self, ino: u64) -> u64 { match self.shown.load(Ordering::Relaxed) { 0 => ino, s => s } }
 }
 
-struct OFile { li: u16, rino: Ino, fh: Fh, /** `late_sample` of the layer */ late: u32 }
+struct OFile { li: u16, rino: Ino, fh: Fh, /** `late_sample` of the layer */ late: u32,
+    /// Reads of others that go through this handle now ([`Lent`]). `gone`: closed meanwhile, the last of them ends it.
+    lent: u32, gone: bool }
+
+/// The handle of an open file, for a read that knows only the file. Until it is dropped the handle is not released.
+struct Lent<'a> { o: &'a OvlFs, id: u64, fh: Fh }
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        let last = {
+            let mut st = self.o.st.lock();
+            let end = match st.files.get_mut(&self.id) { Some(f) => { f.lent -= 1; f.gone && f.lent == 0 } None => false };
+            if end { st.files.remove(&self.id) } else { None }
+        };
+        if let Some(f) = last { self.o.end_file(f); }
+        self.o.waits.critical(false);
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct St {
     pub(crate) nodes: BTreeMap<u64, Arc<Node>>,
     snaps: snap::Snaps,
     files: BTreeMap<u64, OFile>,
+    /// (layer, inode of it, number in `files`) of those a read of another open file may go through.
+    readers: BTreeSet<(u16, u64, u64)>,
     next_fh: u64,
     /// Numbers of the form `OWN` given out so far.
     own: u64,
@@ -739,12 +757,18 @@ impl FileOps for OvlFs {
         let mut st = self.st.lock();
         st.next_fh += 1;
         let id = st.next_fh;
-        st.files.insert(id, OFile { li: li as u16, rino: r, fh, late });
+        if l.by_path && flags & 3 != 1 { st.readers.insert((li as u16, r.0, id)); }
+        st.files.insert(id, OFile { li: li as u16, rino: r, fh, late, lent: 0, gone: false });
         Ok((Fh(id), of))
     }
     fn release(&self, _ino: Ino, fh: Fh) {
-        let f = self.st.lock().files.remove(&fh.0); // the lock is not held in the layer's `release`
-        if let Some(f) = f { self.layers[f.li as usize].reading(|fs| fs.release(f.rino, f.fh)); }
+        let f = { // the lock is not held in the layer's `release`
+            let mut st = self.st.lock();
+            let st = &mut *st;
+            if let Some(f) = st.files.get(&fh.0) { st.readers.remove(&(f.li, f.rino.0, fh.0)); }
+            match st.files.get_mut(&fh.0) { Some(f) if f.lent != 0 => { f.gone = true; None } _ => st.files.remove(&fh.0) }
+        };
+        if let Some(f) = f { self.end_file(f); }
     }
     fn backing_fd(&self, fh: Fh) -> Option<(u32, usize)> {
         let f = self.ofile(fh)?;
@@ -785,12 +809,12 @@ impl FileOps for OvlFs {
     fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         let n = self.node(ino.0)?;
         let (li, r) = self.data_src(&n);
-        self.layers[li].read_at(r, off, dst, len)
+        self.read_layer(li, r, off, dst, len)
     }
     fn read_file(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize, _cx: &Cx) -> R<usize> {
         match self.ofile(fh) {
             // A file copied up since it was opened is read from its copy (Linux `ovl_real_file`).
-            Some((li, r, _)) if li == 0 || self.top(&*self.node(ino.0)?).0 != 0 => self.layers[li as usize].read_at(r, off, dst, len),
+            Some((li, r, _)) if li == 0 || self.top(&*self.node(ino.0)?).0 != 0 => self.read_layer(li as usize, r, off, dst, len),
             _ => self.read_user(ino, off, dst, len),
         }
     }
@@ -821,6 +845,27 @@ impl FileOps for OvlFs {
 }
 
 impl OvlFs {
+    fn end_file(&self, f: OFile) { self.layers[f.li as usize].reading(|fs| fs.release(f.rino, f.fh)); }
+
+    /// Read file `r` of layer `li`. A layer that reads by handle does so by one that is open already, whoever opened it: FUSE
+    /// would otherwise send an OPEN and a RELEASE around each READ.
+    fn read_layer(&self, li: usize, r: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let l = &self.layers[li];
+        match l.by_path.then(|| self.lend(li, r)).flatten() {
+            Some(h) => l.read_open(r, h.fh, off, dst, len, &self.cx),
+            None => l.read_at(r, off, dst, len),
+        }
+    }
+    fn lend(&self, li: usize, r: Ino) -> Option<Lent<'_>> {
+        self.waits.critical(true);
+        let got = {
+            let mut st = self.st.lock();
+            let id = st.readers.range((li as u16, r.0, 0)..=(li as u16, r.0, u64::MAX)).next().map(|x| x.2);
+            id.and_then(|id| st.files.get_mut(&id).map(|f| { f.lent += 1; (id, f.fh) }))
+        };
+        match got { Some((id, fh)) => Some(Lent { o: self, id, fh }), None => { self.waits.critical(false); None } }
+    }
+
     /// (layer, real ino, layer fh) of open file `fh`.
     fn ofile(&self, fh: Fh) -> Option<(u16, Ino, Fh)> { self.st.lock().files.get(&fh.0).map(|f| (f.li, f.rino, f.fh)) }
 }
