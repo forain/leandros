@@ -73,6 +73,9 @@ pub mod cmdline_redact;
 /// Overlay plumbing: real-layer helpers, per-mount pseudo-pid creds.
 pub mod ovl;
 mod tmppool;
+mod pipe;
+pub use pipe::{pipe_end_of, pipe_ready, pipe_peek, pipe_consume, pipe_reserve, pipe_commit, pipe_to_pipe, PIPE_BUF, PIPE_READ_MAX, PIPE_RING_SIZE};
+use pipe::pipe_drop_ref;
 mod procmem;
 pub use fscore::text::Text;
 use procmem::MapsKind;
@@ -4081,162 +4084,17 @@ fn find_mount_port(path: &[u8]) -> Option<u32> {
 
 // ── Pipe ring buffers ─────────────────────────────────────────────────────────
 
-/// Capacity of one pipe's ring. Linux's default is 65536; 16K is the
-/// compromise that keeps the static pool affordable (MAX_PIPES * this) while
-/// being large enough for the buffers real programs assume. It matters more
-/// now that a full ring blocks the writer instead of failing the write: brush
-/// stages here-documents by writing the whole body into a pipe *before*
-/// anything reads it, so a body larger than one ring would deadlock rather
-/// than merely error. See the F_SETPIPE_SZ arm in handle_fcntl, which refuses
-/// requests above this so that case fails cleanly instead of wedging.
-pub const PIPE_RING_SIZE: usize = 16384;
-/// Most bytes one pipe read() delivers; callers (kernel prefault) clamp to it.
-pub const PIPE_READ_MAX: usize = 4096;
-/// POSIX PIPE_BUF: a write of at most this many bytes is atomic — it is
-/// either written whole or (blocking fd) waits / (O_NONBLOCK) fails EAGAIN,
-/// never interleaved with another writer's bytes. Also the POLLOUT threshold:
-/// the write end is writable when at least PIPE_BUF bytes are free (Linux).
-pub const PIPE_BUF: usize = 4096;
-// The full COSMIC desktop session spawns ~14 long-lived components via
-// cosmic-session/launch_pad, each holding 3 stdio pipes (stdin/stdout/stderr)
-// for its whole lifetime so launch_pad can stream on_stdout/on_stderr — plus
-// dbus-run-session/busd and transient restart overlap. At MAX_PIPES=16 the pool
-// exhausted after ~5 spawns and every later component (cosmic-bg, -osd,
-// -workspaces, -launcher, and the panel's own children) failed with ENFILE
-// (-23), triggering a restart storm that corrupted already-connected clients.
-// 128 pipes (2 MiB static, trivial on the 2 GiB guest) covers the whole session
-// simultaneously with generous headroom. PIPE_RING_SIZE stays 16 KiB — here-doc
-// staging and the F_SETPIPE_SZ cap depend on it (see the note above).
-//
-// 128 -> grown on demand (lane fdmax): a build (make -j, cargo) or a process
-// holding hundreds of pipes ran the static 128 dry with ENFILE. The table now
-// grows one ring at a time, and a ring's 16 KiB buffer exists only while the
-// pipe has an end open, so the cost is the pipes in use. The cap bounds
-// what a runaway pipe() loop can pin: 16384 live pipes is 256 MiB of buffers.
-const MAX_PIPES:      usize = 1 << 17; // lane taskmax (was 16384)
-
-struct PipeRing {
-    /// PIPE_RING_SIZE bytes while the pipe has an end open; empty otherwise.
-    buf:         alloc::vec::Vec<u8>,
-    read_pos:    usize,
-    write_pos:   usize,
-    count:       usize,
-    // Reference counts of open read / write endpoints, not booleans: a pipe end
-    // can be held by more than one fd (via dup/dup2 or inherited across fork), so
-    // EOF/EPIPE/POLLHUP must only fire once the LAST fd on that end is closed.
-    readers:     u32,
-    writers:     u32,
-    /// Monotonic event counter, bumped on every state change that can newly
-    /// assert readiness (data written, data read → write-end space freed,
-    /// last writer closed → EOF/HUP, last reader closed → EPIPE/ERR). The
-    /// epoll layer emulates edge-triggered (EPOLLET) delivery by remembering
-    /// the seq it last reported for an interest and re-firing only when the
-    /// seq advances — so a pipe stuck permanently readable at EOF (POLLIN|
-    /// POLLHUP) can't pin tokio's reactor in a level-triggered epoll spin, and
-    /// a self-pipe byte written between two epoll_waits is never lost.
-    seq:         u64,
-    /// Bytes promised to splice(2)s that are reading their source right now
-    /// ([`pipe_reserve`]): free space no other writer may take, so every
-    /// byte such a splice consumed from a socket or console has room here.
-    reserved:    usize,
-    /// Non-zero while this ring is a named FIFO (key: mount port, inode); 0 for an anonymous pipe.
-    /// Cleared with the last end, so a ring slot reused by pipe(2) never answers a FIFO open.
-    fifo:        u64,
-    /// Mount port of the FIFO (with `fifo`: the ring's identity).
-    fifo_port:   u32,
-    /// Opens of this named FIFO so far, per end (Linux `r_counter` / `w_counter`): a blocking open
-    /// waits until the counter of the opposite end moves or that end is held.
-    r_opens:     u32,
-    w_opens:     u32,
-    /// Absolute path the named FIFO was first opened through (NUL-terminated); empty for an anonymous pipe.
-    fifo_path:   alloc::vec::Vec<u8>,
-}
-
-impl PipeRing {
-    const fn new() -> Self {
-        Self {
-            buf: alloc::vec::Vec::new(),
-            read_pos: 0, write_pos: 0, count: 0,
-            readers: 0, writers: 0,
-            seq: 0,
-            reserved: 0,
-            fifo: 0, fifo_port: 0, r_opens: 0, w_opens: 0, fifo_path: alloc::vec::Vec::new(),
-        }
-    }
-
-    /// True when a read on an empty ring returns EOF: no writer (Linux `pipe_read`; a non-blocking reader
-    /// of a never-written FIFO reads 0 too).
-    fn no_writer(&self) -> bool { self.writers == 0 }
-
-    /// POLLHUP for a read end opened when the ring's writer-open counter was `wsnap` (Linux `f_version`
-    /// vs `w_counter`): a writerless FIFO is hung up only once a writer has come since THIS open.
-    fn hup(&self, wsnap: u32) -> bool { self.writers == 0 && (self.fifo == 0 || self.w_opens != wsnap) }
-
-    /// Space a writer may fill now: the ring minus its bytes and minus the
-    /// space splices have reserved.
-    fn free(&self) -> usize {
-        PIPE_RING_SIZE.saturating_sub(self.count + self.reserved)
-    }
-
-    /// Move up to `max` bytes out to the caller's buffer (user or kernel
-    /// memory). PIPE_RINGS is held, so the copy is the fault-tolerant one: a
-    /// fault it cannot resolve (a read-only or PROT_NONE buffer) stops it
-    /// instead of killing the caller with the lock held — which left every
-    /// later pipe user spinning on PIPE_RINGS. Only delivered bytes are
-    /// consumed; `Err(EFAULT)` means none were.
-    fn copy_out(&mut self, dst: *mut u8, max: usize) -> Result<usize, i32> {
-        let n = max.min(self.count);
-        if n != 0 && self.buf.len() != PIPE_RING_SIZE { return Ok(0); }
-        let mut done = 0usize;
-        while done < n {
-            let chunk = (n - done).min(PIPE_RING_SIZE - self.read_pos);
-            let left = unsafe {
-                sched::uaccess::copy_raw(dst.add(done), self.buf.as_ptr().add(self.read_pos), chunk)
-            };
-            let copied = chunk - left;
-            self.read_pos = (self.read_pos + copied) % PIPE_RING_SIZE;
-            self.count -= copied;
-            done += copied;
-            if left != 0 { return if done == 0 { Err(-14) } else { Ok(done) }; }
-        }
-        Ok(done)
-    }
-
-    /// Append up to `max` bytes from the caller's buffer; same fault rules
-    /// as [`copy_out`](Self::copy_out).
-    fn copy_in(&mut self, src: *const u8, max: usize) -> Result<usize, i32> {
-        let n = max.min(self.free());
-        if n != 0 && self.buf.len() != PIPE_RING_SIZE { return Ok(0); }
-        let mut done = 0usize;
-        while done < n {
-            let chunk = (n - done).min(PIPE_RING_SIZE - self.write_pos);
-            let left = unsafe {
-                sched::uaccess::copy_raw(self.buf.as_mut_ptr().add(self.write_pos), src.add(done), chunk)
-            };
-            let copied = chunk - left;
-            self.write_pos = (self.write_pos + copied) % PIPE_RING_SIZE;
-            self.count += copied;
-            done += copied;
-            if left != 0 { return if done == 0 { Err(-14) } else { Ok(done) }; }
-        }
-        Ok(done)
-    }
-}
-
-static PIPE_RINGS: sched::lockwatch::TrackedMutex<alloc::vec::Vec<PipeRing>> =
-    sched::lockwatch::TrackedMutex::new(sched::lockwatch::L_PIPE_RINGS, alloc::vec::Vec::new());
-
 /// Bump the reader/writer refcount for a pipe endpoint when an fd referring to
 /// it is duplicated (dup, dup2, fork inheritance). No-op for non-pipe fds.
 /// Called with the source's fd table locked, before the copy is visible to
-/// anyone (`desc_ref_inc`): it takes only leaf locks (PIPE_RINGS and the like).
+/// anyone (`desc_ref_inc`): it takes only leaf locks (a pipe ring's and the like).
 fn pipe_ref_inc(kind: &VnodeKind) {
     match kind {
         VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
-            let mut rings = PIPE_RINGS.lock();
-            if *is_write { rings[*ring].writers += 1; } else { rings[*ring].readers += 1; }
+            let mut r = pipe::ring(*ring).lock();
+            if *is_write { r.writers += 1; } else { r.readers += 1; }
             // An O_RDWR FIFO description holds both ends: each duplicate of it does too.
-            if *rdwr { rings[*ring].writers += 1; }
+            if *rdwr { r.writers += 1; }
         }
         // A pty end is refcounted for exactly the reason a pipe end is: the
         // last master fd closing is the hangup that SIGHUPs the slave's job,
@@ -4274,45 +4132,6 @@ fn pipe_ref_inc(kind: &VnodeKind) {
 fn desc_ref_inc(e: &FdEntry) {
     ofd::get(e.ofd);
     pipe_ref_inc(&e.kind);
-}
-
-/// Drop one reference to a pipe endpoint (a close, or a dup2 that overwrites an
-/// already-open fd). Saturating so a stray double-close can never underflow.
-/// When the last endpoint on BOTH sides is gone, reset the ring: the allocator
-/// in handle_pipe only reuses slots with `count == 0`, so a pipe abandoned with
-/// unread data would otherwise leak its slot for the lifetime of the system.
-fn pipe_drop_ref(ring: usize, is_write: bool, rdwr: bool) {
-    let (w_edge, r_edge) = {
-        let mut rings = PIPE_RINGS.lock();
-        if is_write { rings[ring].writers = rings[ring].writers.saturating_sub(1); }
-        else        { rings[ring].readers = rings[ring].readers.saturating_sub(1); }
-        // An O_RDWR FIFO description also holds a writer reference: it goes with the descriptor's own close.
-        if rdwr { rings[ring].writers = rings[ring].writers.saturating_sub(1); }
-        // The last writer or reader going away is a new pollable edge (EOF/HUP on
-        // the read end, EPIPE/ERR on the write end) -- advance the seq so epoll
-        // re-fires it once, edge-triggered.
-        let w_edge = (is_write || rdwr) && rings[ring].writers == 0;
-        let r_edge = !is_write && rings[ring].readers == 0;
-        if w_edge || r_edge { rings[ring].seq = rings[ring].seq.wrapping_add(1); }
-        if rings[ring].readers == 0 && rings[ring].writers == 0 {
-            rings[ring].read_pos  = 0;
-            rings[ring].write_pos = 0;
-            rings[ring].count     = 0;
-            rings[ring].fifo      = 0;
-            rings[ring].fifo_path = alloc::vec::Vec::new();
-            rings[ring].r_opens   = 0;
-            rings[ring].w_opens   = 0;
-            // The buffer goes with the last end; a new pipe allocates its own.
-            rings[ring].buf       = alloc::vec::Vec::new();
-        }
-        (w_edge, r_edge)
-    };
-    // A level change too: the read end becomes readable-at-EOF, the write end
-    // POLLERR. PIPE_RINGS is released first (lock order: never take RUN_QUEUE
-    // under a server lock). The last writer leaving is the READ end's edge
-    // (EOF), the last reader leaving the WRITE end's (EPIPE/POLLERR).
-    if w_edge { sched::wake_poll_key(pipe_end_key(ring, false)); }
-    if r_edge { sched::wake_poll_key(pipe_end_key(ring, true)); }
 }
 
 fn pipe_ref_dec(kind: &VnodeKind) {
@@ -4354,179 +4173,6 @@ fn pipe_ref_dec(kind: &VnodeKind) {
         VnodeKind::TmpFile { ofd, .. } => tmp_ofd_put(*ofd),
         _ => {}
     }
-}
-
-// ── splice(2) ring access ─────────────────────────────────────────────────────
-//
-// splice moves bytes between a pipe and another descriptor without a user
-// buffer. The kernel drives it (kernel/src/syscall.rs `sys_splice`) through
-// these, which are the read and write arms of `handle_read`/`handle_write`
-// cut at the point where the other end's I/O has to happen: the pipe side
-// can be peeked and consumed separately, so bytes a file or socket did not
-// accept stay in the pipe instead of being lost, and the writer side is
-// sized to the space the ring has, so nothing ever waits on a full ring
-// with the bytes held hostage in a kernel buffer. Every function takes
-// PIPE_RINGS itself, never with another VFS lock held, and wakes pollers
-// exactly as the read/write arms do (after the lock is released).
-
-/// The pipe end `fd` names: `(ring, is_write)`.
-pub fn pipe_end_of(pid: u32, fd: usize) -> Option<(usize, bool)> {
-    match vfs_get_node_kind(pid, fd)? {
-        VnodeKind::Pipe { ring, is_write, .. } => Some((ring, is_write)),
-        _ => None,
-    }
-}
-
-/// What a splice parked on this pipe end waits for: data or end of input on
-/// the read end, space or a vanished reader on the write end.
-pub fn pipe_ready(ring: usize, is_write: bool) -> bool {
-    let rings = PIPE_RINGS.lock();
-    let r = &rings[ring];
-    if is_write { r.readers == 0 || r.free() > 0 } else { r.count > 0 || r.no_writer() }
-}
-
-/// The wake a drain of `n` bytes owes the write end (see handle_read).
-fn pipe_drained(ring: usize, was_full: bool, now_writable: bool, n: usize) {
-    if n == 0 { return; }
-    if was_full && now_writable { sched::wake_poll_key(pipe_wkey(ring)); }
-    else                        { sched::request_poll_wake_key(pipe_wkey(ring)); }
-}
-
-/// The wake an append of `n` bytes owes the read end (see handle_write).
-fn pipe_filled(ring: usize, was_empty: bool, n: usize) {
-    if n == 0 { return; }
-    if was_empty { sched::wake_poll_key(pipe_rkey(ring)); }
-    else         { sched::request_poll_wake_key(pipe_rkey(ring)); }
-}
-
-/// Copy up to `max` bytes from the front of `ring` into kernel memory at
-/// `dst` WITHOUT consuming them. `Ok(0)` is end of input (empty, no writer
-/// left), `Err(-11)` empty with a writer still open.
-pub fn pipe_peek(ring: usize, dst: *mut u8, max: usize) -> Result<usize, i32> {
-    let rings = PIPE_RINGS.lock();
-    let r = &rings[ring];
-    if r.count == 0 { return if !r.no_writer() { Err(-11) } else { Ok(0) }; }
-    if r.buf.len() != PIPE_RING_SIZE { return Ok(0); } // no end open: nothing buffered
-    let n = max.min(r.count);
-    let first = n.min(PIPE_RING_SIZE - r.read_pos);
-    unsafe {
-        core::ptr::copy_nonoverlapping(r.buf.as_ptr().add(r.read_pos), dst, first);
-        core::ptr::copy_nonoverlapping(r.buf.as_ptr(), dst.add(first), n - first);
-    }
-    Ok(n)
-}
-
-/// Drop `n` bytes a [`pipe_peek`] returned, now that they were delivered.
-pub fn pipe_consume(ring: usize, n: usize) {
-    if n == 0 { return; }
-    let (was_full, now_writable, n) = {
-        let mut rings = PIPE_RINGS.lock();
-        let r = &mut rings[ring];
-        let n = n.min(r.count);
-        let was_full = r.free() < PIPE_BUF;
-        r.read_pos = (r.read_pos + n) % PIPE_RING_SIZE;
-        r.count -= n;
-        if n > 0 { r.seq = r.seq.wrapping_add(1); }
-        (was_full, r.free() >= PIPE_BUF, n)
-    };
-    pipe_drained(ring, was_full, now_writable, n);
-}
-
-/// Reserve up to `max` bytes of free space in `ring` for a splice that is
-/// about to read its source; returns how many were reserved (0 when full)
-/// or `Err(-32)` (EPIPE) once no reader is left. Every reservation is ended
-/// by exactly one [`pipe_commit`]. Until then no other writer can take that
-/// space, so a writer racing into the same pipe can no longer leave the
-/// splice holding bytes it consumed from a socket or console and has
-/// nowhere to put.
-pub fn pipe_reserve(ring: usize, max: usize) -> Result<usize, i32> {
-    let mut rings = PIPE_RINGS.lock();
-    let r = &mut rings[ring];
-    if r.readers == 0 { return Err(-32); }
-    if r.buf.len() != PIPE_RING_SIZE { return Ok(0); }
-    let n = max.min(r.free());
-    r.reserved += n;
-    Ok(n)
-}
-
-/// End a [`pipe_reserve`] of `reserved` bytes: append the `n <= reserved`
-/// bytes of kernel memory at `src` the splice read, and give the rest of the
-/// reservation back. Returns `n`, or `Err(-32)` (EPIPE) when the last reader
-/// left meanwhile (the bytes are dropped, as Linux drops a pipe's contents
-/// with its last reader).
-pub fn pipe_commit(ring: usize, src: *const u8, n: usize, reserved: usize) -> Result<usize, i32> {
-    let n = n.min(reserved);
-    let (was_empty, was_full, now_writable, released, res) = {
-        let mut rings = PIPE_RINGS.lock();
-        let r = &mut rings[ring];
-        let was_full = r.free() < PIPE_BUF;
-        r.reserved = r.reserved.saturating_sub(reserved);
-        let was_empty = r.count == 0;
-        let res = if r.readers == 0 {
-            Err(-32)
-        } else if n > 0 && r.buf.len() == PIPE_RING_SIZE {
-            // The reservation kept this space free: it all fits.
-            let done = n.min(PIPE_RING_SIZE - r.count);
-            let first = done.min(PIPE_RING_SIZE - r.write_pos);
-            unsafe {
-                core::ptr::copy_nonoverlapping(src, r.buf.as_mut_ptr().add(r.write_pos), first);
-                core::ptr::copy_nonoverlapping(src.add(first), r.buf.as_mut_ptr(), done - first);
-            }
-            r.write_pos = (r.write_pos + done) % PIPE_RING_SIZE;
-            r.count += done;
-            r.seq = r.seq.wrapping_add(1);
-            Ok(done)
-        } else {
-            Ok(0)
-        };
-        let done = *res.as_ref().unwrap_or(&0);
-        if done < reserved { r.seq = r.seq.wrapping_add(1); }
-        (was_empty, was_full, r.free() >= PIPE_BUF, reserved - done, res)
-    };
-    if let Ok(done) = res { pipe_filled(ring, was_empty, done); }
-    // Space handed back is space a parked writer may be waiting for.
-    pipe_drained(ring, was_full, now_writable, released);
-    res
-}
-
-/// Move up to `max` bytes from ring `src` to ring `dst` in one PIPE_RINGS
-/// hold (both rings live in the same table). `Ok(0)` = `src` is at end of
-/// input; `Err(-11)` = nothing can move now (src empty with a writer, or dst
-/// full); `Err(-32)` = `dst` has no reader. With `peek` (tee(2)) the bytes
-/// are copied but stay in `src`.
-pub fn pipe_to_pipe(src: usize, dst: usize, max: usize, peek: bool) -> Result<usize, i32> {
-    if src == dst { return Err(-22); }
-    let (n, src_full, src_writable, dst_empty) = {
-        let mut rings = PIPE_RINGS.lock();
-        if rings[dst].readers == 0 { return Err(-32); }
-        if rings[src].count == 0 { return if !rings[src].no_writer() { Err(-11) } else { Ok(0) }; }
-        let n = max.min(rings[src].count).min(rings[dst].free());
-        if n == 0 { return Err(-11); }
-        let dst_empty = rings[dst].count == 0;
-        let src_full = rings[src].free() < PIPE_BUF;
-        // Both rings have an end open (src a reader, dst a reader), so both
-        // buffers exist (see `PipeRing::buf`).
-        if rings[src].buf.len() != PIPE_RING_SIZE || rings[dst].buf.len() != PIPE_RING_SIZE { return Err(-11); }
-        let (sp, mut wp) = (rings[src].read_pos, rings[dst].write_pos);
-        for i in 0..n {
-            let b = rings[src].buf[(sp + i) % PIPE_RING_SIZE];
-            rings[dst].buf[wp] = b;
-            wp = (wp + 1) % PIPE_RING_SIZE;
-        }
-        rings[dst].write_pos = wp;
-        rings[dst].count += n;
-        rings[dst].seq = rings[dst].seq.wrapping_add(1);
-        if !peek {
-            let s = &mut rings[src];
-            s.read_pos = (s.read_pos + n) % PIPE_RING_SIZE;
-            s.count -= n;
-            s.seq = s.seq.wrapping_add(1);
-        }
-        (n, src_full, rings[src].free() >= PIPE_BUF, dst_empty)
-    };
-    if !peek { pipe_drained(src, src_full, src_writable, n); }
-    pipe_filled(dst, dst_empty, n);
-    Ok(n)
 }
 
 // ── eventfd counters ──────────────────────────────────────────────────────────
@@ -5194,7 +4840,7 @@ impl ProcFdTable {
 //
 // Lock order:
 // - A table lock → `FD_TABLES` (the map) → the leaf locks
-//   (PIPE_RINGS, TMP_*, ofd, ...) exactly as they nested under the old global
+//   (a pipe ring's, TMP_*, ofd, ...) exactly as they nested under the old global
 //   lock. The map is a leaf with respect to tables: no table lock is ever
 //   taken while it is held (the IRQ-context census only try-locks).
 // - At most one table lock at a time. Fork does not need two: the child's
@@ -5892,13 +5538,7 @@ pub fn dump_vfs_census() {
         }
         None => ps(" vmos=busy"),
     }
-    match PIPE_RINGS.try_lock() {
-        Some(r) => {
-            let live = r.iter().filter(|p| p.readers > 0 || p.writers > 0).count();
-            ps(" pipes="); pn(live);
-        }
-        None => ps(" pipes=busy"),
-    }
+    ps(" pipes="); pn(pipe::live());
     match FD_TABLES.try_lock() {
         Some(t) => {
             let (mut tables, mut fds) = (0usize, 0usize);
@@ -8503,7 +8143,7 @@ fn try_zeroed(n: usize) -> Option<alloc::vec::Vec<u8>> {
 /// from the owning tables (no hot-path counters), so a kind-specific release arm that forgets
 /// its `put` shows up as a count that does not return to baseline.
 fn gen_kobjcount() -> Option<VnodeKind> {
-    let pipes = PIPE_RINGS.lock().iter().filter(|r| r.readers > 0 || r.writers > 0).count();
+    let pipes = pipe::live();
     let evfd = EVENTFD_REFS.lock().iter().filter(|&&r| r > 0).count();
     let tmfd = TIMERFD_REFS.lock().iter().filter(|&&r| r > 0).count();
     let kvm = {
@@ -10173,9 +9813,8 @@ fn gen_pollfds() -> Option<VnodeKind> {
                     if let Some(m) = m { let _ = write!(s, " origin={} fence={}", m.origin, m.fence); }
                 }
                 VnodeKind::Pipe { ring, is_write, rdwr, wsnap } => {
-                    match PIPE_RINGS.try_lock() {
+                    match pipe::ring(ring).try_lock() {
                         Some(r) => {
-                            let r = &r[ring];
                             let ev = if is_write { if r.readers == 0 { POLLERR } else if r.free() >= PIPE_BUF { POLLOUT } else { 0 } }
                                      else { (if r.count > 0 { POLLIN } else { 0 }) | if r.hup(wsnap) { POLLIN | POLLHUP } else { 0 }
                                             | if rdwr && r.free() >= PIPE_BUF { POLLOUT } else { 0 } };
@@ -12318,44 +11957,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
         VnodeKind::Pipe { ring, is_write: false, .. } => {
             let ring_idx = *ring;
             drop(tbls); // release FD table lock before acquiring pipe lock
-            let mut rings = PIPE_RINGS.lock();
-            let r = &mut rings[ring_idx];
-            if r.count == 0 {
-                // No data yet.  Signal the kernel whether to retry:
-                //   -11 (EAGAIN) = write end still open → caller should yield and retry
-                //    0 (EOF)     = write end closed → caller returns 0
-                return if !r.no_writer() { err_reply(-11) } else { val_reply(0) };
-            }
-            // The write end withholds POLLOUT while fewer than PIPE_BUF bytes
-            // are free (see handle_poll's write-end arm and the atomic-write
-            // rule in the write arm), so only a drain that crosses that line
-            // is a level change.
-            let was_full = r.free() < PIPE_BUF;
-            let n = match r.copy_out(buf, count.min(PIPE_READ_MAX)) { Ok(n) => n, Err(e) => return err_reply(e) };
-            let now_writable = r.free() >= PIPE_BUF;
-            // Draining bytes frees ring space → a new POLLOUT edge for the
-            // write end. Advance the seq so an epoll writer blocked on a full
-            // pipe is re-woken edge-triggered.
-            if n > 0 { r.seq = r.seq.wrapping_add(1); }
-            drop(rings); // release PIPE_RINGS before waking pollers (K2 lock order)
-            // Mirror of the write arm below, and for the same reason: an
-            // unconditional `wake_poll` here is a system-wide herd, and a
-            // reader draining a pipe in 4 KiB bites pays it on every single
-            // read. Only the full → not-full transition actually flips the
-            // write end's POLLOUT level, so only that transition can release a
-            // poller that parked *because* POLLOUT was false. Every other
-            // drain merely advanced `seq`, which matters solely to an EPOLLET
-            // interest that is parked with `last_seq == seq`; that is real but
-            // rare, so it is deferred and coalesced by the tick rather than
-            // charged to every read.
-            if n > 0 {
-                // Write end only: a drain never makes the read end ready, and
-                // the reader, re-parked by the time the deferred wake is paid,
-                // would take it as a useless wake (lane panelpipe).
-                if was_full && now_writable { sched::wake_poll_key(pipe_wkey(ring_idx)); }
-                else { sched::request_poll_wake_key(pipe_wkey(ring_idx)); }
-            }
-            val_reply(n as u64)
+            match pipe::read(ring_idx, buf, count) { Ok(n) => val_reply(n as u64), Err(e) => err_reply(e) }
         }
         VnodeKind::Pty { pair, is_master } => {
             let (p, m) = (*pair as usize, *is_master);
@@ -12700,75 +12302,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
         VnodeKind::Pipe { ring, is_write, rdwr, .. } if *is_write || *rdwr => {
             let ring_idx = *ring;
             drop(tbls);
-            let mut rings = PIPE_RINGS.lock();
-            let r = &mut rings[ring_idx];
-            if r.readers == 0 { return err_reply(-32); } // EPIPE
-            // Captured before the put loop: an EMPTY ring is the only state in
-            // which the read end withholds POLLIN, so empty → non-empty is the
-            // only write that changes the read end's readiness *level*. See the
-            // wake block below.
-            let was_empty = r.count == 0;
-            // PIPE_BUF atomicity: a write of at most PIPE_BUF bytes goes in
-            // whole or not at all (EAGAIN; the kernel's blocking retry parks
-            // the writer until the reader has freed enough). Larger writes
-            // fill whatever is free and return the partial count; the kernel's sys_write
-            // loops on blocking fds until all bytes are in (POSIX).
-            let free = r.free();
-            let mut n = 0usize;
-            if count > PIPE_BUF || free >= count {
-                n = match r.copy_in(buf, count) { Ok(n) => n, Err(e) => return err_reply(e) };
-            }
-            if n > 0 { r.seq = r.seq.wrapping_add(1); } // new readable edge for the read end
-            let no_space = n == 0 && count > 0;
-            drop(rings); // release PIPE_RINGS before waking pollers (K2 lock order)
-            // A full ring must report EAGAIN, never a zero-length write: Rust's
-            // `write_all` maps Ok(0) to ErrorKind::WriteZero and gives up, so a
-            // pipeline moving more than PIPE_RING_SIZE bytes failed outright
-            // instead of applying backpressure. The kernel's sys_write blocks
-            // and retries on EAGAIN for blocking fds (mirroring sys_read).
-            if no_space { return err_reply(-11); } // EAGAIN
-            // A reader parked in poll/epoll_wait on the read end has a new
-            // POLLIN edge (K2 real blocking — the seq bump above alone no
-            // longer suffices once the reader actually sleeps).
-            //
-            // THE HERD. `sched::wake_poll` is not a targeted wake: there is one
-            // global POLL_WAIT_CHANNEL, so it wakes EVERY parked poller in the
-            // system, each of which then re-probes its entire interest set
-            // through the global FD_TABLES / PIPE_RINGS locks. Calling it
-            // unconditionally charges that to every write(2), however small.
-            // Rust's `std::io::Stderr` is unbuffered, so tracing's fmt layer
-            // emits one write per format fragment: cosmic-comp's ~4.4 KB of
-            // startup logging is thousands of writes down a launch-pad pipe,
-            // thousands of herds, and a cosmic-session handshake that took
-            // ~40 s on 4 vCPUs against ~2.4 s with the same output redirected
-            // to a file (the file path calls wake_poll never).
-            //
-            // WHY THE EDGE IS ENOUGH. A poller only ever parks after its
-            // re-probe said "not ready": epoll_wait's three-phase block
-            // (kernel/src/syscall.rs ~:7156) publishes Blocked, RE-probes, and
-            // cancels if anything is ready, so a reader cannot be asleep on a
-            // ring it has been told holds data. A blocking read()er likewise
-            // only returns to its retry loop on EAGAIN, which the arm above
-            // answers only when `count == 0`. So a parked POLLIN waiter implies
-            // an empty ring, and `was_empty` is exactly the transition that can
-            // release one.
-            //
-            // WHY THE OTHER CASE IS DEFERRED, NOT DROPPED. One poller CAN park
-            // with data queued: an EPOLLET interest that was already delivered
-            // for the current `seq` does not re-fire until `seq` moves again
-            // (`fire = cur != 0 && seq != last_seq`), so it can re-enter
-            // epoll_wait while the ring is non-empty. A write that leaves the
-            // ring non-empty still moves `seq` and so still owes that interest
-            // a wake. `request_poll_wake` hands it to the 100 Hz tick, which
-            // collapses any number of such writes into one herd and bounds the
-            // extra latency at ~10 ms. Dropping it instead would be a real lost
-            // wake: POLL_SAFETY_WAKE is off and an epoll_wait(-1) waiter has no
-            // deadline, so nothing else would ever wake it.
-            if n > 0 {
-                if was_empty { sched::wake_poll_key(pipe_rkey(ring_idx)); }
-                else         { sched::request_poll_wake_key(pipe_rkey(ring_idx)); }
-            }
-            val_reply(n as u64)
+            match pipe::write(ring_idx, buf, count) { Ok(n) => val_reply(n as u64), Err(e) => err_reply(e) }
         }
         VnodeKind::TmpFile { writable, .. } => {
             if !*writable { return err_reply(-9); } // not open for writing
@@ -13539,25 +13073,11 @@ fn handle_pipe(pid: u32, rfd_ptr: usize, wfd_ptr: usize, flags: u32) -> Message 
     // caller passed is not ours to record.
     let inherited = flags & (O_CLOEXEC | O_NONBLOCK);
     let ring_idx = {
-        // The buffer is allocated before the lock: a 16 KiB allocation is
-        // not something to do with every pipe user spinning behind us.
-        let mut buf = alloc::vec::Vec::new();
-        if buf.try_reserve_exact(PIPE_RING_SIZE).is_err() { return err_reply(-23); }
-        buf.resize(PIPE_RING_SIZE, 0u8);
-        let mut rings = PIPE_RINGS.lock();
-        let found = rings.iter().position(|r| r.readers == 0 && r.writers == 0 && r.count == 0 && r.reserved == 0);
-        let i = match found {
+        let Some(buf) = pipe::new_buf() else { return err_reply(-23) };
+        match pipe::new_pipe(buf) {
             Some(i) => i,
-            None if rings.len() < MAX_PIPES && rings.try_reserve(1).is_ok() => {
-                rings.push(PipeRing::new());
-                rings.len() - 1
-            }
-            None => { drop(rings); report_pool_full("pipe", MAX_PIPES); return err_reply(-23) }
-        };
-        rings[i].buf = buf;
-        rings[i].readers = 1;
-        rings[i].writers = 1;
-        i
+            None => { report_pool_full("pipe", pipe::MAX_PIPES); return err_reply(-23) }
+        }
     };
     // Both ends go back when there is no table or number for them; nobody else has seen the pipe.
     let give_back = |tbls: TblSlot, e: i32| {
@@ -13950,7 +13470,7 @@ fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
 
 fn handle_exec_cloexec(pid: u32) -> Message {
     // Collect first, release after dropping the table lock: release_vnode takes
-    // PIPE_RINGS and may call out to a device port.
+    // a pipe ring and may call out to a device port.
     let mut closed: alloc::vec::Vec<FdEntry> = alloc::vec::Vec::new();
     {
         let mut tbls = TblSlot::new();
@@ -16722,7 +16242,7 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Message
     let bytes_avail: i32 = match &ent.kind {
         // Either end, as on Linux: the write end's count is how far ahead a
         // producer is of its reader (DOOM paces its PCM pipe to pw-cat by it).
-        VnodeKind::Pipe { ring, .. } => { let r = *ring; drop(tbls); PIPE_RINGS.lock()[r].count as i32 }
+        VnodeKind::Pipe { ring, .. } => { let r = *ring; drop(tbls); pipe::ring(r).lock().count as i32 }
         VnodeKind::Pty { pair, is_master } => {
             let (p, m) = (*pair as usize, *is_master); drop(tbls);
             tty_server::pty::readable_bytes(p, m) as i32
@@ -16879,7 +16399,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
     let r: (u32, u64, u64) = match kind {
         VnodeKind::Pipe { ring, is_write: false, rdwr, wsnap } => {
             let r = *ring;
-            let ring = &PIPE_RINGS.lock()[r];
+            let ring = pipe::ring(r).lock();
             let mut ev = 0;
             if ring.count > 0 { ev |= POLLIN; }
             if ring.hup(*wsnap) { ev |= POLLIN | POLLHUP; } // EOF after a writer: read() returns 0 without blocking
@@ -16893,7 +16413,7 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
         }
         VnodeKind::Pipe { ring, is_write: true, .. } => {
             let r = *ring;
-            let ring = &PIPE_RINGS.lock()[r];
+            let ring = pipe::ring(r).lock();
             let ev = if ring.readers == 0 {
                 POLLERR // reader gone: next write() gets EPIPE
             } else if ring.free() >= PIPE_BUF {
@@ -17771,65 +17291,32 @@ fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKin
     let nonblock = flags & O_NONBLOCK_FLAG != 0;
     let is_write = acc == 1;
     let key = id | (1u64 << 63);
-    let mut buf: Option<alloc::vec::Vec<u8>> = None;
-    let mut rings = PIPE_RINGS.lock();
-    let ring = loop {
-        if let Some(i) = rings.iter().position(|r| r.fifo == key && r.fifo_port == sb) { break i; }
-        // No reader anywhere: a non-blocking write-only open is ENXIO (it never creates the ring).
-        if is_write && nonblock { return Err(-6); }
-        // The 64 KiB buffer is only needed when this open creates the ring (allocated with the lock dropped).
-        let Some(b) = buf.take() else {
-            drop(rings);
-            let mut b = alloc::vec::Vec::new();
-            if b.try_reserve_exact(PIPE_RING_SIZE).is_err() { return Err(-23); }
-            b.resize(PIPE_RING_SIZE, 0u8);
-            buf = Some(b);
-            rings = PIPE_RINGS.lock();
-            continue;
-        };
-        let found = rings.iter().position(|r| r.readers == 0 && r.writers == 0 && r.count == 0 && r.reserved == 0);
-        let i = match found {
-            Some(i) => i,
-            None if rings.len() < MAX_PIPES && rings.try_reserve(1).is_ok() => {
-                rings.push(PipeRing::new());
-                rings.len() - 1
-            }
-            None => { drop(rings); report_pool_full("pipe", MAX_PIPES); return Err(-23); }
-        };
-        rings[i].buf = b;
-        rings[i].fifo = key;
-        rings[i].fifo_port = sb;
-        let mut fp = alloc::vec::Vec::new();
-        if fp.try_reserve_exact(path.len() + 1).is_ok() { fp.extend_from_slice(path); fp.push(0); }
-        rings[i].fifo_path = fp;
-        rings[i].r_opens = 0;
-        rings[i].w_opens = 0;
-        break i;
-    };
+    // No reader anywhere: a non-blocking write-only open is ENXIO (it never creates the ring).
+    let (ring, mut r) = pipe::fifo_ring(sb, key, path, !(is_write && nonblock))?;
     let mut wait: Option<FifoWait> = None;
     let mut wsnap = 0u32;
     if is_write {
-        if rings[ring].readers == 0 {
+        if r.readers == 0 {
             if nonblock { return Err(-6); }
-            wait = Some((ring, true, rings[ring].r_opens));
+            wait = Some((ring, true, r.r_opens));
         }
-        rings[ring].writers += 1;
-        rings[ring].w_opens = rings[ring].w_opens.wrapping_add(1);
+        r.writers += 1;
+        r.w_opens = r.w_opens.wrapping_add(1);
     } else {
-        if rings[ring].writers == 0 {
-            if acc == 0 && !nonblock { wait = Some((ring, false, rings[ring].w_opens)); }
+        if r.writers == 0 {
+            if acc == 0 && !nonblock { wait = Some((ring, false, r.w_opens)); }
             // Linux f_version: a non-blocking reader that finds no writer sees no POLLHUP until one has come.
-            if nonblock { wsnap = rings[ring].w_opens; }
+            if nonblock { wsnap = r.w_opens; }
         }
-        rings[ring].readers += 1;
-        rings[ring].r_opens = rings[ring].r_opens.wrapping_add(1);
+        r.readers += 1;
+        r.r_opens = r.r_opens.wrapping_add(1);
         if acc == 2 {
             // O_RDWR: never blocks, holds both ends; the descriptor owns its writer reference (dropped with it).
-            rings[ring].writers += 1;
-            rings[ring].w_opens = rings[ring].w_opens.wrapping_add(1);
+            r.writers += 1;
+            r.w_opens = r.w_opens.wrapping_add(1);
         }
     }
-    drop(rings);
+    drop(r);
     // The opposite end's arrival is a pollable edge for whoever waits on this ring.
     sched::request_poll_wake_key(pipe_rkey(ring));
     Ok((VnodeKind::Pipe { ring, is_write, rdwr: acc == 2, wsnap }, wait))
@@ -17837,8 +17324,7 @@ fn fifo_open_ring(sb: u32, id: u64, flags: u32, path: &[u8]) -> Result<(VnodeKin
 
 /// The path a named-FIFO ring was opened through (NUL-terminated copy), if `ring` is a named FIFO.
 fn fifo_ring_path(ring: usize) -> Option<alloc::vec::Vec<u8>> {
-    let rings = PIPE_RINGS.lock();
-    let r = rings.get(ring)?;
+    let r = pipe::ring(ring).lock();
     if r.fifo == 0 || r.fifo_path.is_empty() { None } else { Some(r.fifo_path.clone()) }
 }
 
@@ -17880,8 +17366,7 @@ pub fn fifo_wait_decode(m: &Message) -> Option<FifoWait> {
 
 /// A blocking FIFO open may complete: the opposite end is held, or was opened since this open began.
 pub fn fifo_wait_ready(w: FifoWait) -> bool {
-    let rings = PIPE_RINGS.lock();
-    let r = match rings.get(w.0) { Some(r) => r, None => return true };
+    let r = pipe::ring(w.0).lock();
     if w.1 { r.readers > 0 || r.r_opens != w.2 } else { r.writers > 0 || r.w_opens != w.2 }
 }
 
@@ -20888,7 +20373,7 @@ impl fscore::serve::Host for FscoreHost {
     fn task_alive(&self, tid: u32) -> bool { sched::futex_task_exists(tid) }
     fn fifo_busy(&self, port: u32, payload: u64) -> bool {
         let key = payload | (1u64 << 63);
-        PIPE_RINGS.lock().iter().any(|r| r.fifo == key && r.fifo_port == port && (r.readers > 0 || r.writers > 0 || r.count > 0 || r.reserved > 0))
+        pipe::fifo_in_use(port, key)
     }
     fn cred(&self, pid: u32) -> xattr::Cred { cred_of(pid) }
     fn real_cred(&self, pid: u32) -> xattr::Cred { real_cred_of(pid) }

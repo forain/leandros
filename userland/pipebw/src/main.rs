@@ -6,6 +6,7 @@
 //! scans: 1 MiB reads crawled at a few MB/s in a process with many VMAs.
 //! This pushes 64 MiB through a pipe with 4 KiB and with 1 MiB reads in a
 //! reader that owns ~500 separate VMAs, and asserts rate(1 MiB) >= rate(4 KiB)/2.
+//! Before that: buffers with absent and unusable pages, whole writes of up to PIPE_BUF bytes from several writers.
 //! Prints `pipebw: 4k=<MB/s> 1m=<MB/s>`; exits with the number of failures.
 
 #![no_std]
@@ -28,6 +29,8 @@ mod nr {
     pub const WRITE: usize = 1;
     pub const CLOSE: usize = 3;
     pub const MMAP: usize = 9;
+    pub const MUNMAP: usize = 11;
+    pub const OPENAT: usize = 257;
     pub const PIPE2: usize = 293;
     pub const CLOCK_GETTIME: usize = 228;
     pub const NANOSLEEP: usize = 35;
@@ -38,6 +41,8 @@ mod nr {
     pub const WRITE: usize = 64;
     pub const CLOSE: usize = 57;
     pub const MMAP: usize = 222;
+    pub const MUNMAP: usize = 215;
+    pub const OPENAT: usize = 56;
     pub const PIPE2: usize = 59;
     pub const CLOCK_GETTIME: usize = 113;
     pub const NANOSLEEP: usize = 101;
@@ -142,8 +147,171 @@ unsafe fn full_write(buf: usize) -> bool {
     got == (1 << 20) && st == 0
 }
 
+const EFAULT: isize = -14;
+const PAGE: usize = 4096;
+unsafe fn rd(fd: i32, b: usize, n: usize) -> isize { sc6(nr::READ, fd as usize, b, n, 0, 0, 0) }
+unsafe fn wr(fd: i32, b: usize, n: usize) -> isize { sc6(nr::WRITE, fd as usize, b, n, 0, 0, 0) }
+fn pat(i: usize) -> u8 { (i ^ (i >> 8)) as u8 }
+/// `n` bytes from `fd` in as many reads as it takes, each to a page never touched before: are they pat(from..)?
+unsafe fn drain(fd: i32, from: usize, n: usize) -> bool {
+    let mut got = 0;
+    while got < n {
+        let b = map(PAGE, PROT_RW);
+        let r = rd(fd, b, (n - got).min(PAGE));
+        if r <= 0 { return false; }
+        for k in 0..r as usize { if *((b + k) as *const u8) != pat(from + got + k) { return false; } }
+        sc6(nr::MUNMAP, b, PAGE, 0, 0, 0, 0);
+        got += r as usize;
+    }
+    true
+}
+
+/// Buffers that are not all there. A page that only has to be brought in costs time and nothing else; one that cannot be
+/// used ends the transfer, and a read leaves the bytes it could not deliver in the pipe.
+/// (Linux answers EFAULT where the good part of the buffer is moved here, so the two cases with a hole fail there; vfstest
+/// partial_fault_pipe has the same rule.)
+unsafe fn absent_buffers() -> bool {
+    let mut p = [0i32; 2];
+    if sc6(nr::PIPE2, p.as_mut_ptr() as usize, 0o4000, 0, 0, 0, 0) < 0 { return false; } // O_NONBLOCK
+    let mut all = true;
+    let mut check = |name: &[u8], ok: bool| {
+        puts(b"pipebw: "); puts(name); puts(if ok { b" PASS\n" } else { b" FAIL\n" });
+        all &= ok;
+    };
+    // Two pages with a pattern, then a hole.
+    let src = map(3 * PAGE, PROT_RW);
+    for i in 0..2 * PAGE { *((src + i) as *mut u8) = pat(i); }
+    sc6(nr::MUNMAP, src + 2 * PAGE, PAGE, 0, 0, 0, 0);
+    check(b"write_short_at_hole", wr(p[1], src + 2 * PAGE - 100, 200) == 100 && drain(p[0], 2 * PAGE - 100, 100));
+    check(b"write_efault", wr(p[1], src + 2 * PAGE, 10) == EFAULT && rd(p[0], src, 1) == -11);
+    let zero = map(4 * PAGE, PROT_RW);
+    let b = map(4 * PAGE, PROT_RW);
+    let mut n = 0usize;
+    let w = wr(p[1], zero, 4 * PAGE);
+    while n < 4 * PAGE { let r = rd(p[0], b + n, PAGE); if r <= 0 { break; } n += r as usize; }
+    check(b"write_untouched", w == 4 * PAGE as isize && n == 4 * PAGE && (0..n).all(|k| *((b + k) as *const u8) == 0));
+    // A read-only page and a hole behind the buffer.
+    let ro = map(PAGE, PROT_R);
+    let hole = map(2 * PAGE, PROT_RW);
+    sc6(nr::MUNMAP, hole + PAGE, PAGE, 0, 0, 0, 0);
+    let w = wr(p[1], src, 300);
+    let e = rd(p[0], ro, 300);
+    let s = rd(p[0], hole + PAGE - 100, 300);
+    let data = s == 100 && (0..100).all(|k| *((hole + PAGE - 100 + k) as *const u8) == pat(k));
+    check(b"read_bad_buffer_keeps_bytes", w == 300 && e == EFAULT && data && drain(p[0], 100, 200));
+    // `mm.failinj=1`: every copy with the ring locked meets a missing page.
+    let inj = sc6(nr::OPENAT, -100isize as usize, b"/proc/sys/vm/failnth\0".as_ptr() as usize, 1, 0, 0, 0);
+    if inj >= 0 {
+        let inj = inj as i32;
+        let arm = b"1+ uaccess";
+        wr(inj, arm.as_ptr() as usize, arm.len());
+        let w1 = wr(p[1], src, PAGE);
+        let w2 = wr(p[1], src + PAGE, PAGE);
+        let d = drain(p[0], 0, 2 * PAGE);
+        let e = wr(p[1], src + 2 * PAGE, 10);
+        // More than PIPE_BUF: some of it, and what is counted has arrived.
+        let w3 = wr(p[1], src, 2 * PAGE);
+        let d3 = w3 > 0 && drain(p[0], 0, w3 as usize) && rd(p[0], b, 1) == -11;
+        // No room for all of a small write: none of it goes in.
+        let mut fill = 0;
+        while wr(p[1], src, PAGE) == PAGE as isize { fill += 1; }
+        let one = rd(p[0], b, 100) == 100;
+        let full = wr(p[1], src, PAGE);
+        let mut left = 0;
+        loop { let r = rd(p[0], b, PAGE); if r <= 0 { break; } left += r as usize; }
+        wr(inj, b"0".as_ptr() as usize, 1);
+        sc6(nr::CLOSE, inj as usize, 0, 0, 0, 0, 0);
+        check(b"injected_write_read", w1 == PAGE as isize && w2 == PAGE as isize && d && e == EFAULT);
+        check(b"injected_large_write", d3);
+        check(b"injected_write_atomic", one && full == -11 && left == fill * PAGE - 100);
+    } else { puts(b"pipebw: injected SKIPPED (no mm.failinj=1)\n"); }
+    sc6(nr::CLOSE, p[0] as usize, 0, 0, 0, 0, 0);
+    sc6(nr::CLOSE, p[1] as usize, 0, 0, 0, 0, 0);
+    all
+}
+
+/// Four writers send whole pages of their own letter, from memory that is absent each time; every page read by the one
+/// reader (reads deliver up to 4096 bytes, and nobody writes less) must be of one letter.
+unsafe fn atomic_writers() -> bool {
+    const EACH: usize = 500;
+    let mut p = [0i32; 2];
+    if sc6(nr::PIPE2, p.as_mut_ptr() as usize, 0, 0, 0, 0, 0) < 0 { return false; }
+    let mut kids = [0i32; 4];
+    for (k, kid) in kids.iter_mut().enumerate() {
+        *kid = fork();
+        if *kid == 0 {
+            let b = map(2 * PAGE, PROT_RW);
+            core::ptr::write_bytes((b + 100) as *mut u8, b'a' + k as u8, PAGE);
+            for _ in 0..EACH {
+                // Copy on write again, so that the source changes its pages under way.
+                let c = fork();
+                if c == 0 { _exit(if wr(p[1], b + 100, PAGE) == PAGE as isize { 0 } else { 1 }); }
+                let mut st = 0i32;
+                waitpid(c, &mut st, 0);
+                if st != 0 { _exit(1); }
+            }
+            _exit(0);
+        }
+    }
+    sc6(nr::CLOSE, p[1] as usize, 0, 0, 0, 0, 0);
+    let (mut seen, mut whole) = ([0usize; 4], true);
+    loop {
+        let b = map(PAGE, PROT_RW);
+        let n = rd(p[0], b, PAGE);
+        if n <= 0 { break; }
+        let c = *(b as *const u8);
+        whole &= n == PAGE as isize && (0..PAGE).all(|k| *((b + k) as *const u8) == c);
+        if (b'a'..b'e').contains(&c) { seen[(c - b'a') as usize] += 1; }
+        sc6(nr::MUNMAP, b, PAGE, 0, 0, 0, 0);
+    }
+    sc6(nr::CLOSE, p[0] as usize, 0, 0, 0, 0, 0);
+    let mut ok = whole && seen == [EACH; 4];
+    for k in kids { let mut st = 0i32; waitpid(k, &mut st, 0); ok &= st == 0; }
+    puts(if ok { b"pipebw: atomic_writers PASS\n" } else { b"pipebw: atomic_writers FAIL\n" });
+    ok
+}
+
+/// `pairs` pipes at the same time, each with its writer and reader; MB/s of all together. One lock for all pipes
+/// showed as no gain from more pairs.
+unsafe fn parallel(pairs: usize) -> u64 {
+    const EACH: usize = 256 << 20;
+    let t0 = now_ns();
+    let mut kids = [0i32; 16];
+    let pairs = pairs.min(8);
+    for k in 0..pairs {
+        let mut p = [0i32; 2];
+        if sc6(nr::PIPE2, p.as_mut_ptr() as usize, 0, 0, 0, 0, 0) < 0 { return 0; }
+        for w in 0..2 {
+            kids[2 * k + w] = fork();
+            if kids[2 * k + w] == 0 {
+                sc6(nr::CLOSE, p[1 - w] as usize, 0, 0, 0, 0, 0);
+                let b = map(PAGE, PROT_RW);
+                let mut n = 0;
+                while n < EACH {
+                    let r = if w == 1 { wr(p[1], b, PAGE) } else { rd(p[0], b, PAGE) };
+                    if r <= 0 { break; }
+                    n += r as usize;
+                }
+                _exit((n != EACH) as i32);
+            }
+        }
+        sc6(nr::CLOSE, p[0] as usize, 0, 0, 0, 0, 0);
+        sc6(nr::CLOSE, p[1] as usize, 0, 0, 0, 0, 0);
+    }
+    let mut ok = true;
+    for k in 0..2 * pairs { let mut st = 0i32; waitpid(kids[k], &mut st, 0); ok &= st == 0; }
+    if ok { (pairs * EACH) as u64 * 1000 / (now_ns() - t0) } else { 0 }
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
+pub unsafe extern "C" fn main(argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
+    // `pipebw par`: the rates of 1, 2, 4 and 8 pipes at once, nothing else (a measurement, no verdict).
+    if argc > 1 {
+        for n in [1usize, 2, 4, 8] { puts(b"pipebw: pairs="); putn(n as u64); puts(b" MB/s="); putn(parallel(n)); puts(b"\n"); }
+        return 0;
+    }
+    let absent = absent_buffers();
+    let atomic = atomic_writers();
     // ~500 separate VMAs (alternating protections defeat merging), touched.
     for i in 0..500 {
         let a = map(8192, if i & 1 == 0 { PROT_RW } else { PROT_R });
@@ -163,7 +331,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     }
     let fw = full_write(buf);
     puts(if fw { b"pipebw: full_write PASS\n" } else { b"pipebw: full_write FAIL\n" });
-    let ok = fw && r4k != 0 && r1m != 0 && r1m * 2 >= r4k;
+    let ok = absent && atomic && fw && r4k != 0 && r1m != 0 && r1m * 2 >= r4k;
     puts(if ok { b"pipebw: PASS\n" } else { b"pipebw: FAIL\n" });
     if ok { 0 } else { 1 }
 }
