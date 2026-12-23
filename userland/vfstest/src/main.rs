@@ -1218,6 +1218,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_chdir\0", 1) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_opath\0", 2) { failures += 1; }
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_opath\0", 2) { failures += 1; }
+    if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_deleted\0", 7) { failures += 1; }
+    if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_deleted\0", 7) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_cpu\0", 3) { failures += 1; }
     if !test_fifo_extra(b"/tmp", b"fifo_tmpfs_x_cpu\0", 3) { failures += 1; }
     if !test_fifo_extra(b"/home/.vfstest", b"fifo_f2fs_x_hup\0", 4) { failures += 1; }
@@ -3016,7 +3018,7 @@ const EINVAL_X: i32 = 22;
 /// Reviewer-found FIFO gaps (lane fsspecial2), on the filesystem rooted at `root`.
 /// `which`: 0 per-descriptor write right, 1 chdir/truncate never open a FIFO, 2 O_PATH is a path handle,
 /// 3 a blocked open burns no CPU, 4 POLLHUP is per open, 5 O_RDWR releases its writer on close and polls
-/// POLLOUT, 6 non-blocking read before any writer is EOF.
+/// POLLOUT, 6 non-blocking read before any writer is EOF, 7 a deleted FIFO or device opens through its O_PATH descriptor.
 unsafe fn test_fifo_extra(root: &[u8], name: &[u8], which: u32) -> bool {
     let mut ab = [0u8; 96]; let a = mkpath(&mut ab, root, b"/fx_a");
     unlink(a);
@@ -3108,6 +3110,33 @@ unsafe fn test_fifo_extra(root: &[u8], name: &[u8], which: u32) -> bool {
             close(rw); // the writer reference leaves with the descriptor, not with the last reader
             chk!(poll1_(r, 1) & 0x10 != 0);
             close(r);
+        }
+        7 => {
+            // An O_PATH descriptor still opens the FIFO or device it names when the name is gone.
+            let mut fb = [0u8; 40];
+            let p = open(a, O_PATH_X, 0);
+            chk!(p >= 0 && unlink(a) == 0);
+            fmt_fd_path(&mut fb, p);
+            chk!(open(fb.as_ptr(), O_WRONLY | O_NONBLOCK, 0) == -1 && get_errno() == ENXIO_);
+            let r = open(fb.as_ptr(), O_RDONLY | O_NONBLOCK, 0);
+            let w = open(fb.as_ptr(), O_WRONLY | O_NONBLOCK, 0);
+            chk!(r > p && w > p);
+            chk!(write(w, b"z".as_ptr(), 1) == 1 && read(r, buf.as_mut_ptr(), 8) == 1 && buf[0] == b'z');
+            close(w); close(r); close(p);
+            // The numbers of /dev/null; a nodev mount refuses it by either name.
+            chk!(syscall4(SYS_MKNODAT_, AT_FDCWD as usize, a as usize, 0o020666, (1 << 8) | 3) == 0);
+            let d = open(a, O_RDWR, 0);
+            let refused = d == -1 && get_errno() == EACCES;
+            chk!(d >= 0 || refused);
+            if d >= 0 { close(d); }
+            let p = open(a, O_PATH_X, 0);
+            chk!(p >= 0 && unlink(a) == 0);
+            fmt_fd_path(&mut fb, p);
+            let d = open(fb.as_ptr(), O_RDWR, 0);
+            if refused { chk!(d == -1 && get_errno() == EACCES); }
+            else { chk!(d > p && write(d, b"z".as_ptr(), 1) == 1 && read(d, buf.as_mut_ptr(), 8) == 0); }
+            if d >= 0 { close(d); }
+            close(p);
         }
         _ => {
             chk!(read(open(a, O_RDONLY | O_NONBLOCK, 0), buf.as_mut_ptr(), 8) == 0);
