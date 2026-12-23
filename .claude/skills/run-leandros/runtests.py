@@ -575,6 +575,7 @@ SUITES = {
     "cosmicapk": [COSMICAPK_CHECK],
     "priv": ["/bin/privtest"],
     "memtest5": ["/bin/memtest"] * 5,
+    "userlimit": ["/bin/memtest userlimit"],  # no mapping call reaches the end of the user address range (also in plain memtest)
     "memtest25": ["/bin/memtest"] * 25,
     "bigmap": ["host:bigmaptest.py"],  # memtest bigmap in its own 768M guest: private tmpfs maps on fully fragmented memory, per-page copy path required (also in regress)
     "timertest5": ["/bin/timertest"] * 5,
@@ -591,6 +592,7 @@ SUITES = {
     # Console/VT writes and the syscall ABI, alone (lane kbound2 console write lock).
     "vt": ["/bin/vttest"],
     "syscall": ["/bin/syscalltest"],
+    "abi": ["/bin/abitest"],  # calls with an option number: the answer for one this kernel does not have
     "membarrier": ["/bin/membartest"],  # membarrier(2): query, registration, store-buffer test
     "waitreap": ["/bin/sigchldtest", "/bin/waittest", "/bin/jobtest", "/bin/pthreadtest churn 500"],
     # lane futexpoll: futex + poll lost-wake guard alone.
@@ -657,9 +659,9 @@ SUITES = {
                 # aarch64 only: the x86_64 megadriver has no v3d.
                 "if [ \"$(uname -m)\" = aarch64 ]; then drmsmoke --arm-v3d && MESA_LOADER_DRIVER_OVERRIDE=v3d kmscube -c 30; __k=$?; drmsmoke --disarm-v3d; test $__k = 0; fi",
                 "/bin/timertest", "/bin/vdsotest", "/bin/jobtest", "/bin/waittest",
-                "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/tcpresv", "/bin/pcachetest",
+                "/bin/sigchldtest", "/bin/vfstest", "/bin/nettest", "/bin/ip6test", "/bin/netlinktest", "/bin/nfttest", "/bin/udpselftest", "/bin/udptest", "/bin/scmtest ping", "/bin/tcpresv", "/bin/pcachetest",
                 "/bin/oomtest failsites", "/bin/oomtest sigorder", "/bin/oomtest procseq", "/bin/oomtest ckbuf read", "/bin/oomtest ckbuf queue", "/bin/oomtest ckbuf mounts",
-                "/bin/procmax", "/bin/syscalltest", "/bin/membartest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
+                "/bin/procmax", "/bin/syscalltest", "/bin/abitest", "/bin/membartest", "/bin/uaccesstest", "/bin/proctest", "/bin/elfbsstest /tmp /root", "/bin/chroottest", "/bin/sh -c 'mkdir -p /mnt/ctmp && mount -t tmpfs none /mnt/ctmp; /bin/chroottest -d /mnt/ctmp; r=$?; umount /mnt/ctmp; exit $r'", "/bin/vfstest chrootsb", "/bin/mnttest", "/usr/sbin/mbrtool selftest", "/bin/nstest", "/bin/tuntest", "/bin/brtest", "/bin/cgtest", "/bin/ovltest", OVLREUSE, "/bin/ovlmknodtest", "/bin/idmaptest", "/bin/inotifytest", "/bin/captest", "/bin/devmemtest", "/bin/seccomptest", "/bin/bpftest", "/bin/preadtest", "/bin/netctltest", "/bin/kmodctltest", "/bin/bttest", "/bin/pstest", "/bin/utmptest", "/bin/camtest --probe",
                 # A real GLib GFileMonitor (musl, ports/pipewire/gfilemon.c) over inotify on tmpfs + f2fs (lane filemon).
                 "/usr/bin/gfilemon /run /root",
                 # kexec tool: load + unload only (non-destructive).
@@ -831,7 +833,7 @@ SUITES = {
     # poll() cost bench (`pollbench`: ns per call, probes per woken call).
     "epollabi": ["/bin/epolltest abi", "/bin/polltest", "/bin/epolltest pollbench"],
     # UDP semantics and the EPOLLET edges of UDP/ICMP/TCP listeners (loopback).
-    "udp": ["/bin/udptest", "/bin/scmtest udpmax"],
+    "udp": ["/bin/udptest", "/bin/scmtest udpmax", "/bin/scmtest ping"],
     # Large TCP send/recv reserve/commit: byte-exact streams, close/RST stress, MSG_PEEK (lanes txresv/rxresv).
     "tcpresv": ["/bin/tcpresv"],
     "tcpstream": ["/bin/tcpstream 4"],

@@ -702,8 +702,8 @@ fn net_reply_val(reply: &Message) -> isize {
     i64::from_le_bytes(bytes) as isize
 }
 
-/// Upper bound of user-space virtual addresses (canonical hole on 48-bit VA).
-const USER_SPACE_END: usize = 0x0000_8000_0000_0000;
+/// Upper bound of user-space virtual addresses.
+const USER_SPACE_END: usize = mm::vmm::USER_VA_END;
 
 /// Default user stack top for a freshly exec'd process.
 const USER_STACK_TOP: usize = 0x0000_7fff_ffff_f000;
@@ -2770,7 +2770,12 @@ fn dispatch_inner(
         SCHED_GETPARAM     => sys_sched_getparam(a0, a1),
         SCHED_SETAFFINITY  => sys_sched_setaffinity(a0, a1, a2),
         SCHED_GETAFFINITY  => sys_sched_getaffinity(a0, a1, a2),
-        SCHED_GET_PRIORITY_MAX | SCHED_GET_PRIORITY_MIN => 0,
+        // FIFO and RR have 1 to 99, the other classes only 0.
+        SCHED_GET_PRIORITY_MAX | SCHED_GET_PRIORITY_MIN => match a0 as i32 {
+            1 | 2 => if number == SCHED_GET_PRIORITY_MAX { 99 } else { 1 },
+            0 | 3 | 5 | 6 => 0,
+            _ => -22,
+        },
         SETPRIORITY        => sys_setpriority(a0, a1, a2),
         GETPRIORITY        => sys_getpriority(a0, a1),
         GETCPU             => sys_getcpu(a0, a1, a2),
@@ -4823,7 +4828,7 @@ fn sys_getrandom(buf_ptr: usize, count: usize, flags: usize) -> isize {
 /// sys_prctl(option, arg2..5) — process control.
 ///
 /// PR_SET_NAME (15) / PR_GET_NAME (16): per-thread name (sched::set_comm/comm_of).
-/// All others: return 0 (silently ignore).
+/// An option without an arm gets its answer from the table in `abi_noop`.
 fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isize {
     const PR_GET_SECCOMP: usize = 21;
     const PR_SET_SECCOMP: usize = 22;
@@ -4846,6 +4851,11 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
     const PR_SET_CHILD_SUBREAPER: usize = 36;
     const PR_GET_CHILD_SUBREAPER: usize = 37;
     const PR_CAP_AMBIENT: usize = 47;
+    const PR_GET_TIMING: usize = 13;
+    const PR_SET_TIMING: usize = 14;
+    const PR_GET_TIMERSLACK: usize = 30;
+    const PR_MCE_KILL_GET: usize = 34;
+    const PR_GET_THP_DISABLE: usize = 42;
     match option {
         PR_GET_KEEPCAPS => sched::caps::keepcaps(),
         PR_SET_KEEPCAPS => sched::caps::set_keepcaps(arg2),
@@ -4915,6 +4925,13 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
         // real one, so its page_size() was 0 and bottom showed every
         // process's memory as 0 B. On EINVAL it reads /proc/self/auxv.
         PR_GET_AUXV => -22,
+        // Statistical timing (0) is the only kind, here as on Linux.
+        PR_GET_TIMING => 0,
+        PR_SET_TIMING => if arg2 == 0 { 0 } else { -22 },
+        // The default of Linux in nanoseconds; setting it has no effect.
+        PR_GET_TIMERSLACK => 50_000,
+        PR_MCE_KILL_GET => 2, // PR_MCE_KILL_DEFAULT
+        PR_GET_THP_DISABLE => 0,
         // Accepted silently before set-ID exec existed; now that execve can
         // grant privileges it has to be honoured (exec_setid). Linux: only
         // the value 1 with the remaining arguments zero, and never unset.
@@ -4938,7 +4955,7 @@ fn sys_prctl(option: usize, arg2: usize, a3: usize, a4: usize, a5: usize) -> isi
             2 => sched::seccomp::set_mode_filter(0, a3),
             _ => -22,
         },
-        _ => 0, // silently accept anything else
+        _ => abi_noop::prctl(option) as isize,
     }
 }
 
@@ -6525,12 +6542,18 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
 }
 
 /// `madvise(2)`. MADV_DONTNEED really drops the pages (see
-/// `AddressSpace::discard_range`); every other advice is a hint this kernel
-/// may ignore, MADV_FREE included (its contract allows the old data to stay).
+/// `AddressSpace::discard_range`). Advice without an implementation gets its
+/// answer from `abi_noop`: hints are accepted (MADV_FREE included, its contract
+/// allows the old data to stay), advice with a promised effect is EINVAL.
 fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
     const MADV_DONTNEED: usize = 4;
     const MADV_DONTFORK: usize = 10;
     const MADV_DOFORK: usize = 11;
+    // Linux looks at the advice before the range.
+    if !matches!(advice, 0..=2 | MADV_DONTNEED | MADV_DONTFORK | MADV_DOFORK) {
+        let r = abi_noop::madvise(advice);
+        return if r != 0 { r as isize } else if addr & 0xFFF != 0 { -22 } else { 0 };
+    }
     if addr & 0xFFF != 0 { return -22; } // EINVAL
     // Linux: a DONTFORK range is not inherited by the child, DOFORK restores it.
     if (advice == MADV_DONTFORK || advice == MADV_DOFORK) && len != 0 {
@@ -6547,7 +6570,7 @@ fn sys_madvise(addr: usize, len: usize, advice: usize) -> isize {
             None    => -22,
         };
     }
-    if advice != MADV_DONTNEED || len == 0 { return 0; }
+    if len == 0 { return 0; }
     match with_current_address_space_mut(|as_| as_.discard_range(addr, len)) {
         Some(true)  => 0,
         Some(false) => -12, // ENOMEM: part of the range is not mapped
@@ -13357,6 +13380,16 @@ fn net_fd_nonblock(pid: u32, fd: usize) -> bool {
     v >= 0 && v & 0x800 != 0
 }
 
+/// fcntl commands that a socket, an epoll or the console descriptor has no arm for.
+fn fcntl_rest(cmd: usize) -> isize {
+    match cmd {
+        1025 => 2,             // F_GETLEASE: F_UNLCK, there are no leases
+        1031 | 1032 => -9,     // F_SETPIPE_SZ / F_GETPIPE_SZ: not a pipe
+        1033 | 1034 => -22,    // F_ADD_SEALS / F_GET_SEALS: not a memfd
+        _ => abi_noop::fcntl(cmd) as isize,
+    }
+}
+
 fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
     let pid = current_pid();
     if is_epoll_handle(fd) {
@@ -13409,7 +13442,7 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
                 let msg = make_vfs_msg(net_server::NET_GETFD, &[fd as u64]);
                 net_reply_val(&net_server::handle(&msg, pid))
             }
-            _ => 0,
+            _ => fcntl_rest(cmd),
         };
     }
     // Only the implicit console has the per-process stdio flags; an fd 0-2
@@ -13436,7 +13469,7 @@ fn sys_fcntl(fd: usize, cmd: usize, arg: usize) -> isize {
                 stdio_flags(sched::tgid_of(pid)) as isize
             }
             F_SETFL => { set_stdio_flags(pid, arg as u32); 0 }
-            _ => 0, // F_GETFD/F_SETFD/etc: no real close-on-exec semantics needed for stdio
+            _ => fcntl_rest(cmd), // F_GETFD/F_SETFD among them: no real close-on-exec semantics needed for stdio
         };
     }
     // F_GETFL/F_SETFL carry open(2) status flags: translate them between the
@@ -16725,15 +16758,31 @@ fn sys_socket(domain: usize, sock_type: usize, protocol: usize) -> isize {
     publish_handle(pid, h as usize, 0)
 }
 
-/// The backing path a pathname `sockaddr_un` names, resolved like every other
+/// An AF_UNIX address read from the caller (once), with a pathname resolved.
+struct KUnixAddr { name: [u8; 108], len: usize, host: Option<KPath> }
+
+impl KUnixAddr {
+    fn for_server(&self) -> net_server::UnixAddr<'_> {
+        net_server::UnixAddr { name: self.name, len: self.len, host: self.host.as_ref().map(|k| k.bytes()) }
+    }
+}
+
+/// The message argument naming `ua`, which the caller keeps until the net
+/// server has answered.
+fn unix_addr_word(ua: &Option<net_server::UnixAddr<'_>>) -> u64 {
+    ua.as_ref().map_or(0, |u| u as *const net_server::UnixAddr as u64)
+}
+
+/// A `sockaddr_un` of the caller: its name and the backing path a pathname has, resolved like every other
 /// path the task passes: relative to its cwd, under its chroot, through alias
-/// mounts. `Ok(None)` for anything else (another family, an abstract or empty
-/// name, a short address), which the net server handles as before.
+/// mounts. An abstract name has no path; `Ok(None)` for anything else (another
+/// family, a short address). This is the only read of the name: the net server
+/// uses what is returned here.
 ///
 /// The net server used sun_path verbatim, as a host-absolute path, so a
 /// chrooted tmux (or ssh-agent, or dbus) bound `/tmp/tmux-0/default` in the
 /// host's /tmp, not its own, and a relative name never resolved at all.
-fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Result<Option<KPath>, isize> {
+fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Result<Option<KUnixAddr>, isize> {
     const AF_UNIX: u16 = 1;
     const SUN_PATH_MAX: usize = 108;
     if addrlen < 3 { return Ok(None); }
@@ -16741,13 +16790,17 @@ fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Resul
     // domain (netlink, inet), and only an AF_UNIX name is ours to resolve. An
     // unreadable address is left for the net server to report as EFAULT.
     let mut fam = [0u8; 2];
-    let fam_ok = with_current_address_space(|as_| as_.read_user_buf(addr_ptr, &mut fam)).unwrap_or(false);
-    if !fam_ok || u16::from_ne_bytes(fam) != AF_UNIX { return Ok(None); }
+    // Fault-tolerant copies: an address in a page not touched yet is as good
+    // as any other, and the net server would read it.
+    let read = |d: &mut [u8]| unsafe { sched::uaccess::copy_from_user(d.as_mut_ptr(), addr_ptr, d.len()) } == 0;
+    if !read(&mut fam) || u16::from_ne_bytes(fam) != AF_UNIX { return Ok(None); }
     let mut raw = [0u8; 2 + SUN_PATH_MAX];
     let n = addrlen.min(raw.len());
-    let ok = with_current_address_space(|as_| as_.read_user_buf(addr_ptr, &mut raw[..n])).unwrap_or(false);
-    if !ok { return Err(-14); }
-    if u16::from_ne_bytes([raw[0], raw[1]]) != AF_UNIX || raw[2] == 0 { return Ok(None); }
+    if !read(&mut raw[..n]) { return Err(-14); }
+    if u16::from_ne_bytes([raw[0], raw[1]]) != AF_UNIX { return Ok(None); }
+    let mut ua = KUnixAddr { name: [0; SUN_PATH_MAX], len: addrlen - 2, host: None };
+    ua.name[..n - 2].copy_from_slice(&raw[2..n]);
+    if raw[2] == 0 { return Ok(Some(ua)); }
     let name = &raw[2..n];
     let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
     // connect("/proc/self/fd/N") where N is an O_PATH descriptor of the socket
@@ -16757,24 +16810,23 @@ fn unix_sockaddr_backing(addr_ptr: usize, addrlen: usize, follow: bool) -> Resul
     if let Some((fd, below)) = proc_own_fd(name) {
         if below.is_empty() && fd < net_server::SOCK_FD_BASE {
             if let Some(host) = fd_host_path(fd) {
-                if !host.ends_with(b" (deleted)") { return Ok(Some(KPath::raw(&host))); }
+                if !host.ends_with(b" (deleted)") { ua.host = Some(KPath::raw(&host)); return Ok(Some(ua)); }
             }
         }
     }
     // Mount-namespace tasks: links resolve in namespace space (bind names the
     // node itself, so its final component is not followed).
-    Ok(Some(ns_follow_links_ex(KPath::from_ns(resolve_ns(name)?)?, follow)?))
+    ua.host = Some(ns_follow_links_ex(KPath::from_ns(resolve_ns(name)?)?, follow)?);
+    Ok(Some(ua))
 }
 
 /// NET_BIND / NET_CONNECT for `sockfd`, carrying the resolved pathname (see
-/// `unix_sockaddr_backing`) in args 3-4.
+/// `unix_sockaddr_backing`) in arg 3.
 fn net_addr_call(tag: u64, sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
     let host = match unix_sockaddr_backing(addr_ptr, addrlen, tag != net_server::NET_BIND) { Ok(h) => h, Err(e) => return e };
-    let (hp, hl) = match &host { Some(k) => (k.ptr() as u64, k.bytes().len() as u64), None => (0, 0) };
-    let msg = make_vfs_msg(tag, &[sockfd as u64, addr_ptr as u64, addrlen as u64, hp, hl]);
-    let r = net_reply_val(&net_server::handle(&msg, current_pid()));
-    drop(host);
-    r
+    let ua = host.as_ref().map(|k| k.for_server());
+    let msg = make_vfs_msg(tag, &[sockfd as u64, addr_ptr as u64, addrlen as u64, unix_addr_word(&ua)]);
+    net_reply_val(&net_server::handle(&msg, current_pid()))
 }
 
 fn sys_bind(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
@@ -17071,15 +17123,13 @@ fn sys_sendto(sockfd: usize, buf_ptr: usize, len: usize,
     let mut msg = make_vfs_msg(net_server::NET_SEND,
         &[sockfd as u64, buf_ptr as u64, len as u64,
           flags as u64, addr_ptr as u64, addrlen as u64]);
-    // A pathname AF_UNIX destination travels as its resolved host path
-    // (args 6-7), as for connect(): a chrooted sender reaches /dev/log.
+    // An AF_UNIX destination travels as read and resolved here (arg 6), as
+    // for connect(): a chrooted sender reaches /dev/log.
     let host = if addr_ptr != 0 && addrlen >= 3 && addrlen <= 128 {
         match unix_sockaddr_backing(addr_ptr, addrlen, true) { Ok(h) => h, Err(e) => return e }
     } else { None };
-    if let Some(k) = &host {
-        msg.data[48..56].copy_from_slice(&(k.ptr() as u64).to_le_bytes());
-        msg.data[56..64].copy_from_slice(&(k.bytes().len() as u64).to_le_bytes());
-    }
+    let ua = host.as_ref().map(|k| k.for_server());
+    msg.data[48..56].copy_from_slice(&unix_addr_word(&ua).to_le_bytes());
     let r = net_blocking_op(pid, sockfd, flags, true, &msg);
     sigpipe_if(sockfd, r, flags)
 }
@@ -17100,20 +17150,18 @@ fn sys_sendmsg(sockfd: usize, msghdr_ptr: usize, flags: usize) -> isize {
     let pid = current_pid();
     let mut msg = make_vfs_msg(net_server::NET_SENDMSG,
         &[sockfd as u64, msghdr_ptr as u64, flags as u64]);
-    // msg_name of a pathname AF_UNIX destination, as its resolved host path.
+    // msg_name of an AF_UNIX destination, as read and resolved here.
     let host = {
         let mut h = [0u8; 12];
-        let ok = with_current_address_space(|as_| as_.read_user_buf(msghdr_ptr, &mut h)).unwrap_or(false);
+        let ok = unsafe { sched::uaccess::copy_from_user(h.as_mut_ptr(), msghdr_ptr, h.len()) } == 0;
         let np = usize::from_ne_bytes(h[0..8].try_into().unwrap_or([0; 8]));
         let nl = u32::from_ne_bytes(h[8..12].try_into().unwrap_or([0; 4])) as usize;
         if ok && np != 0 && nl >= 3 && nl <= 128 {
             match unix_sockaddr_backing(np, nl, true) { Ok(h) => h, Err(e) => return e }
         } else { None }
     };
-    if let Some(k) = &host {
-        msg.data[48..56].copy_from_slice(&(k.ptr() as u64).to_le_bytes());
-        msg.data[56..64].copy_from_slice(&(k.bytes().len() as u64).to_le_bytes());
-    }
+    let ua = host.as_ref().map(|k| k.for_server());
+    msg.data[48..56].copy_from_slice(&unix_addr_word(&ua).to_le_bytes());
     let r = net_blocking_op(pid, sockfd, flags, true, &msg);
     if r > 0 { uxtrace("SND", pid, sockfd, r); }
     sigpipe_if(sockfd, r, flags)
@@ -17211,25 +17259,17 @@ fn sys_getpeername(sockfd: usize, addr_ptr: usize, addrlen_ptr: usize) -> isize 
 fn sys_socketpair(domain: usize, sock_type: usize, protocol: usize, sv_ptr: usize) -> isize {
     if !validate_user_buf(sv_ptr, 8) { return -14; } // int sv[2]
     let pid = current_pid();
-    let msg = make_vfs_msg(net_server::NET_SOCKETPAIR,
-        &[domain as u64, sock_type as u64, protocol as u64, sv_ptr as u64]);
+    let msg = make_vfs_msg(net_server::NET_SOCKETPAIR, &[domain as u64, sock_type as u64, protocol as u64]);
     let r = net_reply_val(&net_server::handle(&msg, pid));
     if r < 0 { return r; }
-    // The net server wrote the two socket handles; replace them with
-    // descriptors. Either failing closes both.
-    let (ha, hb) = match (sched::uaccess::read_user::<u32>(sv_ptr), sched::uaccess::read_user::<u32>(sv_ptr + 4)) {
-        (Some(a), Some(b)) => (a as usize, b as usize),
-        _ => return -14,
-    };
+    // The two socket handles, replaced with descriptors. Either failing
+    // closes both.
+    let (ha, hb) = (r as usize & 0xffff_ffff, r as usize >> 32);
     let fa = publish_handle(pid, ha, 0);
     if fa < 0 { close_handle(pid, hb); return fa; }
     let fb = publish_handle(pid, hb, 0);
     if fb < 0 { let _ = sys_close(fa as usize); return fb; }
-    let sv = [fa as u32, fb as u32];
-    let ok = with_current_address_space_mut(|as_| {
-        as_.write_user_buf(sv_ptr, unsafe { core::slice::from_raw_parts(sv.as_ptr() as *const u8, 8) })
-    }).unwrap_or(false);
-    if !ok { let _ = sys_close(fa as usize); let _ = sys_close(fb as usize); return -14; }
+    if !sched::uaccess::write_user(sv_ptr, [fa as u32, fb as u32]) { let _ = sys_close(fa as usize); let _ = sys_close(fb as usize); return -14; }
     0
 }
 
@@ -17651,7 +17691,7 @@ fn epoll_fcntl(epfd: usize, cmd: usize, arg: usize) -> isize {
                 None => -24, // EMFILE
             }
         }
-        _ => if EPOLL_FDS.lock().held(i, tgid).is_some() { 0 } else { -9 }, // F_GETFL/F_SETFL
+        _ => if EPOLL_FDS.lock().held(i, tgid).is_some() { fcntl_rest(cmd) } else { -9 }, // F_GETFL/F_SETFL among them
     }
 }
 

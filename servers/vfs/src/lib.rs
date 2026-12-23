@@ -8618,6 +8618,13 @@ fn gen_kmemstat() -> Option<VnodeKind> {
         w.t.truncate(n);
         w.s(CUT);
     }
+    // Options accepted without effect or refused because they are not implemented (`abi_noop`).
+    // An unknown number has the name "-".
+    w.s("fields abi call name level number count\n");
+    abi_noop::counts(&mut |call, name, level, num, n| {
+        w.s("abi "); w.s(call); w.s(" "); w.s(if name.is_empty() { "-" } else { name });
+        w.s(" "); w.i(level as isize); w.s(" "); w.i(num as isize); w.s(" "); w.i(n as isize); w.s("\n");
+    });
     proc_snapshot_text(b"/tmp/.kmemstat", &w.t)
 }
 
@@ -14441,6 +14448,7 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
     const F_DUPFD_CLOEXEC: usize = 1030;
     const F_SETPIPE_SZ:    usize = 1031;
     const F_GETPIPE_SZ:    usize = 1032;
+    const F_GETLEASE:      usize = 1025;
     // fcntl's FD_CLOEXEC is bit 0 of the *descriptor* flags, a different
     // namespace from the O_CLOEXEC bit we store in `flags`.
     const FD_CLOEXEC: u32 = 1;
@@ -14554,7 +14562,8 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
                 match fscore::fast::seals(port, file_id as u64) { Some(v) => val_reply(v as u64), None => err_reply(-22) }
             } else { err_reply(-22) }
         }
-        _ => ok_reply(), // silently ignore unknown fcntl
+        F_GETLEASE => val_reply(F_UNLCK as u64), // there are no leases
+        _ => match abi_noop::fcntl(cmd) { 0 => ok_reply(), e => err_reply(e) },
     }
 }
 

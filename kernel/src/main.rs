@@ -742,6 +742,8 @@ fn push_stamp(st: &mut Stage, direct: bool) {
 
 /// Turn line staging on (BSP, right before it enters the scheduler).
 pub fn console_staging_enable() {
+    // `abi.lax=0`: an option number no table knows gets Linux's errno instead of 0 (`abi_noop`).
+    abi_noop::set_strict(cmdline_knob("abi.lax") == Some("0"));
     // `printk.time=0` turns the "[   12.345678] " line prefix off (default on).
     if cmdline_knob("printk.time").map_or(false, |v| v == "0") {
         PRINTK_TIME.store(false, core::sync::atomic::Ordering::Relaxed);

@@ -490,6 +490,7 @@ def main():
     bin_files = []
     bins = [
         "shell", "login", "utmpd", "greeter-launch", "hello", "aplay", "memtest", "vfstest", "permtest", "f2fstest", "tput",
+        "pthreadtest", "timertest", "vdsotest", "sigtest", "polltest", "abitest", "fdmaxtest", "mqtest", "pipebw", "conloss", "ptytest", "forktest", "shmtest", "racetest", "mmapbench",
         "pthreadtest", "timertest", "vdsotest", "sigtest", "polltest", "membartest", "fdmaxtest", "mqtest", "pipebw", "conloss", "ptytest", "forktest", "shmtest", "racetest", "mmapbench",
         "waittest", "sigchldtest", "sigtest2", "jobtest", "exectest", "scmtest", "epolltest", "wakepolltest", "kvmtest", "hevcstatelesstest", "smpwaketest", "idletest", "drmsmoke", "v3dmmutest", "v3dbocnt", "gpuqtest", "evtest2", "uinputtest", "evsplit", "vttest", "venustest", "i915test", "amdfaketest",
         "mount", "umount", "fstab", "lsblk", "lspci", "lsusb", "ping", "xattr",
