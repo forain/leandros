@@ -3515,10 +3515,14 @@ impl AddressSpace {
     /// * a shared file mapping through the page cache: (file key, byte
     ///   offset in the file), the same in every process that maps the file,
     ///   at whatever address;
-    /// * anything else shared (tmpfs/memfd frames aliased by
-    ///   `map_shared_frames`, a file whose pages are not cached): the
-    ///   physical address of the byte, which those mappings share by
-    ///   construction and pin while mapped.
+    /// * a shared tmpfs/memfd mapping: (the object's identity, byte offset in it);
+    /// * anything else shared (device memory, a file whose pages are not
+    ///   cached): the physical address of the byte, which those mappings share
+    ///   by construction and pin while mapped.
+    ///
+    /// A waiter holds no reference on what its key names. So the identities of
+    /// anonymous and tmpfs objects are serial numbers that are never used twice:
+    /// a waiter whose mapping has gone can't meet the users of a later object.
     ///
     /// `NotPresent`: the page of a physical-keyed mapping is not faulted in;
     /// the caller touches it (no lock held) and asks again.
@@ -3528,8 +3532,9 @@ impl AddressSpace {
         let off = virt - vma.start;
         if let Some(obj) = vma.shm.as_ref() {
             let pos = vma.shm_pgoff * PAGE_SIZE + off;
-            return FutexBacking::Shared(1, alloc::sync::Arc::as_ptr(obj) as u64, pos as u64);
+            return FutexBacking::Shared(1, obj.id, pos as u64);
         }
+        if vma.vmo != 0 { return FutexBacking::Shared(5, vma.vmo, vma.file_off + off as u64); }
         if is_file_backed(vma.file_cap) {
             let key = file_key(vma.file_cap);
             if key != 0 { return FutexBacking::Shared(2, key, vma.file_off + off as u64); }

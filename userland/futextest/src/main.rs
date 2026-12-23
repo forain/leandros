@@ -19,6 +19,14 @@
 //!                           locker: the word names it before it even runs
 //!   pi_handoff_stress     — (by name only) `[rounds] [settle_ms] [bitonly]
 //!                           [hogs]`: pi_handoff rounds under CPU hogs
+//!   wake_bitset           — FUTEX_WAKE_BITSET wakes only waiters whose mask
+//!                           has a common bit; FUTEX_WAKE wakes any
+//!   wake_op               — FUTEX_WAKE_OP: operations, comparisons, both wakes
+//!   requeue_pi            — FUTEX_CMP_REQUEUE_PI moves waiters of
+//!                           FUTEX_WAIT_REQUEUE_PI to a PI lock, held or free;
+//!                           each returns owning it
+//!   waitv                 — futex_waitv: index, EAGAIN, timeouts, bad arguments
+//!   waitv_killed          — processes killed in futex_waitv leave no waiter
 //!   realtime_restart      — a FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME waiter
 //!                           is stopped, the wall clock is stepped past its
 //!                           deadline, and after SIGCONT it times out at once
@@ -33,9 +41,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(target_arch = "aarch64")]
-mod nr { pub const FUTEX: i64 = 98; pub const GETTID: i64 = 178; pub const MEMFD_CREATE: i64 = 279; }
+mod nr { pub const FUTEX_WAITV: i64 = 449; pub const FUTEX: i64 = 98; pub const GETTID: i64 = 178; pub const MEMFD_CREATE: i64 = 279; }
 #[cfg(target_arch = "x86_64")]
-mod nr { pub const FUTEX: i64 = 202; pub const GETTID: i64 = 186; pub const MEMFD_CREATE: i64 = 319; }
+mod nr { pub const FUTEX_WAITV: i64 = 449; pub const FUTEX: i64 = 202; pub const GETTID: i64 = 186; pub const MEMFD_CREATE: i64 = 319; }
 
 const FUTEX_WAIT: i64 = 0;
 const FUTEX_WAKE: i64 = 1;
@@ -1419,6 +1427,377 @@ fn shm_lock_contend(name: &str, kill_holder: bool) -> bool {
            format!("counter={} want={} bad={:?}", total, want, bad))
 }
 
+// ── Bit masks, WAKE_OP, requeue-PI, futex_waitv ──────────────────────────────
+
+const FUTEX_WAKE_OP: i64 = 5;
+const FUTEX_WAKE_BITSET: i64 = 10;
+const FUTEX_WAIT_REQUEUE_PI: i64 = 11;
+const FUTEX_CMP_REQUEUE_PI: i64 = 12;
+const EAGAIN: i64 = 11;
+const EFAULT: i64 = 14;
+const EINVAL: i64 = 22;
+const ENOSYS: i64 = 38;
+
+/// The absolute CLOCK_MONOTONIC time `ms` from now.
+fn mono_plus(ms: u64) -> Timespec {
+    let mut t = Timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { clock_gettime(1, &mut t); }
+    t.tv_nsec += ((ms % 1000) * 1_000_000) as i64;
+    t.tv_sec += (ms / 1000) as i64 + t.tv_nsec / 1_000_000_000;
+    t.tv_nsec %= 1_000_000_000;
+    t
+}
+
+/// A thread that publishes its TID, runs `f` (a futex wait) and returns the result.
+struct Waiter { tid: u32, h: thread::JoinHandle<i64> }
+
+impl Waiter {
+    /// Returns once the thread sleeps.
+    fn start(f: impl FnOnce() -> i64 + Send + 'static) -> Self {
+        let tid = std::sync::Arc::new(AtomicU32::new(0));
+        let t2 = tid.clone();
+        let h = thread::spawn(move || { t2.store(gettid(), SeqCst); f() });
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) {
+            let t = tid.load(SeqCst);
+            // Twice in a row: the first sleep may be a page fault.
+            if t != 0 && thread_state(t) == 'S' {
+                thread::sleep(Duration::from_millis(20));
+                if thread_state(t) == 'S' { break; }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Waiter { tid: tid.load(SeqCst), h }
+    }
+    fn done(&self, ms: u64) -> bool {
+        let t0 = Instant::now();
+        while !self.h.is_finished() && t0.elapsed() < Duration::from_millis(ms) { thread::sleep(Duration::from_millis(1)); }
+        self.h.is_finished()
+    }
+    fn result(self) -> i64 { self.h.join().unwrap_or(-9999) }
+}
+
+/// Collects failed expectations.
+struct Check(Vec<String>);
+impl Check {
+    fn eq(&mut self, what: &str, got: i64, want: i64) {
+        if got != want { self.0.push(format!("{} = {} not {}", what, got, want)); }
+    }
+    fn ok(&mut self, what: &str, v: bool) { if !v { self.0.push(what.into()); } }
+    fn report(self, name: &str) -> bool { report(name, self.0.is_empty(), self.0.join("; ")) }
+}
+
+fn wake_bitset() -> bool {
+    static W: AtomicU32 = AtomicU32::new(0);
+    let mut c = Check(Vec::new());
+    let wait = |mask: u32| Waiter::start(move ||
+        futex(&W, FUTEX_WAIT_BITSET | FUTEX_PRIVATE, 0, &mono_plus(20000), mask));
+    let wake = |mask: u32| futex(&W, FUTEX_WAKE_BITSET | FUTEX_PRIVATE, 100, core::ptr::null(), mask);
+    let (a, b, any) = (wait(1), wait(6), wait(u32::MAX));
+    c.eq("wake mask 8", wake(8), 1); // only the one that matches anything
+    c.ok("match-any waiter not woken", any.done(5000));
+    c.ok("mask 1 or 6 woken by 8", !a.h.is_finished() && !b.h.is_finished());
+    c.eq("wake mask 2", wake(2), 1);
+    c.ok("mask 6 not woken by 2", b.done(5000));
+    c.ok("mask 1 woken by 2", !a.h.is_finished());
+    c.eq("plain wake", futex(&W, FUTEX_WAKE | FUTEX_PRIVATE, 100, core::ptr::null(), 0), 1);
+    c.ok("mask 1 not woken by a plain wake", a.done(5000));
+    for (n, w) in [("a", a), ("b", b), ("any", any)] { c.eq(n, w.result(), 0); }
+    c.eq("wake mask 0", wake(0), -EINVAL);
+    c.eq("wait mask 0", futex(&W, FUTEX_WAIT_BITSET | FUTEX_PRIVATE, 0, &mono_plus(100), 0), -EINVAL);
+    c.eq("timeout", futex(&W, FUTEX_WAIT_BITSET | FUTEX_PRIVATE, 0, &mono_plus(30), 4), -(ETIMEDOUT as i64));
+    c.eq("value", futex(&W, FUTEX_WAIT_BITSET | FUTEX_PRIVATE, 7, &mono_plus(5000), 4), -EAGAIN);
+    c.eq("nobody left", wake(u32::MAX), 0);
+    // A count of 0 or less releases one waiter.
+    let w: Vec<Waiter> = (0..4).map(|_| wait(2)).collect();
+    for (op, n) in [(FUTEX_WAKE, 0), (FUTEX_WAKE_BITSET, 0), (FUTEX_WAKE, u32::MAX), (FUTEX_WAKE_BITSET, i32::MIN as u32)] {
+        c.eq(&format!("op {} count {}", op, n as i32), futex(&W, op | FUTEX_PRIVATE, n, core::ptr::null(), 2), 1);
+    }
+    for x in w { c.eq("waiter", x.result(), 0); }
+    // The address is looked at although a wake doesn't read it.
+    for op in [FUTEX_WAKE, FUTEX_WAKE_BITSET] {
+        for private in [0, FUTEX_PRIVATE] {
+            let at = |a: usize| futex(a as *const AtomicU32, op | private, 1, core::ptr::null(), 1);
+            c.eq(&format!("op {} unaligned", op), at(&W as *const _ as usize + 2), -EINVAL);
+            c.eq(&format!("op {} outside user space", op), at(0xffff_8000_0000_0000), -EFAULT);
+        }
+    }
+    c.eq("negative requeue", futex6(&W, FUTEX_CMP_REQUEUE | FUTEX_PRIVATE, 0, u32::MAX as usize, &W, 0), -EINVAL);
+    c.report("wake_bitset")
+}
+
+fn wake_op() -> bool {
+    static A: AtomicU32 = AtomicU32::new(0);
+    static B: AtomicU32 = AtomicU32::new(0);
+    let mut c = Check(Vec::new());
+    let enc = |op: u32, arg: i32, cmp: u32, cmparg: i32|
+        op << 28 | cmp << 24 | (arg as u32 & 0xfff) << 12 | (cmparg as u32 & 0xfff);
+    let call = |n: u32, n2: u32, e: u32| futex6(&A, FUTEX_WAKE_OP | FUTEX_PRIVATE, n, n2 as usize, &B, e);
+    // op, operand, old value, new value; bit 3 of op shifts the operand.
+    for (op, arg, old, new) in [(0, 5, 9, 5), (1, 5, 9, 14), (1, -1, 9, 8), (2, 6, 9, 15), (3, 1, 9, 8), (4, 3, 9, 10),
+                                (8, 4, 9, 16), (10, 2, 9, 13), (0, -2, 9, u32::MAX - 1)] {
+        B.store(old, SeqCst);
+        c.eq(&format!("op {}", op), call(1, 1, enc(op, arg, 0, 0)), 0);
+        c.eq(&format!("op {} arg {} value", op, arg), B.load(SeqCst) as i64, new as i64);
+    }
+    B.store(3, SeqCst);
+    c.eq("unknown op", call(1, 1, enc(5, 1, 0, 0)), -ENOSYS);
+    c.eq("unknown op value", B.load(SeqCst) as i64, 3);
+    c.eq("unknown comparison", call(1, 1, enc(0, 3, 6, 0)), -ENOSYS);
+    c.eq("bad word", futex6(&A, FUTEX_WAKE_OP | FUTEX_PRIVATE, 1, 1, 8 as *const AtomicU32, 0), -EFAULT);
+    // Old value -1; each comparison (EQ NE LT LE GT GE) with -1 and 0.
+    for (cmp, with_m1, with_0) in [(0u32, true, false), (1, false, true), (2, false, true), (3, true, true),
+                                   (4, false, false), (5, true, false)] {
+        for (cmparg, hit) in [(-1, with_m1), (0, with_0)] {
+            B.store(u32::MAX, SeqCst);
+            let b = Waiter::start(|| futex(&B, FUTEX_WAIT | FUTEX_PRIVATE, u32::MAX, &rel(20000), 0));
+            c.eq(&format!("cmp {} {}", cmp, cmparg), call(1, 1, enc(0, 1, cmp, cmparg)), hit as i64);
+            if !hit { futex(&B, FUTEX_WAKE | FUTEX_PRIVATE, 1, core::ptr::null(), 0); }
+            c.eq("cmp waiter", b.result(), 0);
+        }
+    }
+    // Counts of both words.
+    B.store(0, SeqCst);
+    let mut w: Vec<Waiter> = (0..3).map(|_| Waiter::start(|| futex(&A, FUTEX_WAIT | FUTEX_PRIVATE, 0, &rel(20000), 0))).collect();
+    w.extend((0..3).map(|_| Waiter::start(|| futex(&B, FUTEX_WAIT | FUTEX_PRIVATE, 0, &rel(20000), 0))));
+    c.eq("2 + 1", call(2, 1, enc(1, 1, 0, 0)), 3);
+    c.eq("rest", call(100, 100, enc(1, 1, 0, 1)), 3);
+    for x in w { c.eq("waiter", x.result(), 0); }
+    c.report("wake_op")
+}
+
+fn requeue_pi() -> bool {
+    static COND: AtomicU32 = AtomicU32::new(0);
+    static LOCK: AtomicU32 = AtomicU32::new(0);
+    static OTHER: AtomicU32 = AtomicU32::new(0);
+    static INSIDE: AtomicU32 = AtomicU32::new(0);
+    static BAD: AtomicU32 = AtomicU32::new(0);
+    let mut c = Check(Vec::new());
+    let requeue = |n: u32, cmp: u32, to: *const AtomicU32|
+        futex6(&COND, FUTEX_CMP_REQUEUE_PI | FUTEX_PRIVATE, 1, n as usize, to, cmp);
+    let wait = |ts: Timespec| futex6(&COND, FUTEX_WAIT_REQUEUE_PI | FUTEX_PRIVATE, 0, &ts as *const Timespec as usize, &LOCK, 0);
+    let unlock = || if LOCK.compare_exchange(gettid(), 0, SeqCst, SeqCst).is_err() {
+        futex(&LOCK, FUTEX_UNLOCK_PI | FUTEX_PRIVATE, 0, core::ptr::null(), 0);
+    };
+    // The waiter returns with the lock; nobody else may be inside.
+    let waiter = move || {
+        let r = wait(mono_plus(30000));
+        if r == 0 {
+            if LOCK.load(SeqCst) & TID_MASK != gettid() || INSIDE.fetch_add(1, SeqCst) != 0 { BAD.fetch_add(1, SeqCst); }
+            thread::sleep(Duration::from_millis(5));
+            INSIDE.fetch_sub(1, SeqCst);
+            unlock();
+        }
+        r
+    };
+    c.eq("same word", futex6(&COND, FUTEX_CMP_REQUEUE_PI | FUTEX_PRIVATE, 1, 1, &COND, 0), -EINVAL);
+    c.eq("nobody waits", requeue(10, 0, &LOCK), 0);
+    c.eq("wait value", futex6(&COND, FUTEX_WAIT_REQUEUE_PI | FUTEX_PRIVATE, 1, 0, &LOCK, 0), -EAGAIN);
+    c.eq("wait timeout", wait(mono_plus(30)), -(ETIMEDOUT as i64));
+    for held in [true, false] {
+        let tag = if held { "held" } else { "free" };
+        LOCK.store(if held { gettid() } else { 0 }, SeqCst);
+        let w: Vec<Waiter> = (0..5).map(|_| Waiter::start(waiter)).collect();
+        c.eq("cmp", requeue(1, 1, &LOCK), -EAGAIN);
+        c.eq("other lock", requeue(1, 0, &OTHER), -EINVAL);
+        c.eq("plain requeue", futex6(&COND, FUTEX_CMP_REQUEUE | FUTEX_PRIVATE, 0, 1, &OTHER, 0), -EINVAL);
+        c.eq(&format!("{} requeue 1 + 1", tag), requeue(1, 0, &LOCK), 2);
+        c.eq(&format!("{} requeue rest", tag), requeue(i32::MAX as u32, 0, &LOCK), 3);
+        if held {
+            thread::sleep(Duration::from_millis(50));
+            c.ok("a waiter passed the held lock", w.iter().all(|x| !x.h.is_finished()));
+            c.ok("no FUTEX_WAITERS", LOCK.load(SeqCst) & FUTEX_WAITERS != 0);
+            unlock();
+        }
+        for x in w { let tid = x.tid; c.eq(&format!("{} waiter {}", tag, tid), x.result(), 0); }
+        c.eq("lock word at the end", (LOCK.load(SeqCst) & TID_MASK) as i64, 0);
+    }
+    c.eq("exclusion violated", BAD.load(SeqCst) as i64, 0);
+    // Requeued, and the lock is not released in time.
+    LOCK.store(gettid(), SeqCst);
+    let late = Waiter::start(move || wait(mono_plus(1500)));
+    c.eq("requeue late", requeue(0, 0, &LOCK), 1);
+    c.eq("late waiter", late.result(), -(ETIMEDOUT as i64));
+    unlock();
+    // A plain waiter must not be moved.
+    let plain = Waiter::start(|| futex(&COND, FUTEX_WAIT | FUTEX_PRIVATE, 0, &rel(20000), 0));
+    c.eq("plain waiter", requeue(1, 0, &LOCK), -EINVAL);
+    futex(&COND, FUTEX_WAKE | FUTEX_PRIVATE, 1, core::ptr::null(), 0);
+    c.eq("plain waiter result", plain.result(), 0);
+    c.report("requeue_pi")
+}
+
+/// FUTEX_UNLOCK_PI and FUTEX_WAKE_OP come to an end while another thread keeps
+/// changing the word.
+fn busy_word() -> bool {
+    static L: AtomicU32 = AtomicU32::new(0);
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    let mut c = Check(Vec::new());
+    let h: Vec<_> = (0..2).map(|_| thread::spawn(|| while STOP.load(SeqCst) == 0 { L.fetch_xor(FUTEX_WAITERS, SeqCst); })).collect();
+    let t0 = Instant::now();
+    let mut n = 0;
+    while n < 2000 && t0.elapsed() < Duration::from_secs(5) {
+        n += 1;
+        L.store(gettid(), SeqCst);
+        let r = futex(&L, FUTEX_UNLOCK_PI | FUTEX_PRIVATE, 0, core::ptr::null(), 0);
+        c.ok("unlock", r == 0 || r == -EAGAIN);
+        c.ok("still owned", r != 0 || L.load(SeqCst) & TID_MASK == 0);
+        // Add 1 to the word, no wake for its value.
+        let r = futex6(&STOP, FUTEX_WAKE_OP | FUTEX_PRIVATE, 1, 1, &L, 1 << 28 | 1 << 12);
+        c.ok("wake op", r == 0 || r == -EAGAIN);
+        if c.0.len() > 3 { break; }
+    }
+    c.ok("too slow", t0.elapsed() < Duration::from_secs(30));
+    STOP.store(1, SeqCst);
+    for x in h { let _ = x.join(); }
+    c.report("busy_word")
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Waitv { val: u64, uaddr: u64, flags: u32, reserved: u32 }
+const U32_PRIVATE: u32 = 2 | 128;
+const U32_SHARED: u32 = 2;
+
+fn waitv_call(v: &[Waitv], flags: u32, ts: Option<Timespec>, clock: i32) -> i64 {
+    let p = ts.as_ref().map_or(core::ptr::null(), |t| t as *const Timespec);
+    let r = unsafe { syscall(nr::FUTEX_WAITV, v.as_ptr(), v.len(), flags as usize, p, clock as i64) };
+    if r < 0 { -(errno() as i64) } else { r }
+}
+
+fn waitv() -> bool {
+    static W: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
+    let mut c = Check(Vec::new());
+    let all = |flags: u32| -> Vec<Waitv> {
+        W.iter().map(|w| Waitv { val: 0, uaddr: w as *const AtomicU32 as u64, flags, reserved: 0 }).collect()
+    };
+    let v = all(U32_PRIVATE);
+    c.eq("no entries", waitv_call(&[], 0, None, 1), -EINVAL);
+    let mut many = v.clone(); many.push(v[0]);
+    c.eq("129 entries", waitv_call(&many, 0, None, 1), -EINVAL);
+    c.eq("flags", waitv_call(&v, 1, None, 1), -EINVAL);
+    c.eq("clock", waitv_call(&v, 0, Some(mono_plus(10)), 7), -EINVAL);
+    let bad = |f: &dyn Fn(&mut Waitv)| { let mut b = v[..3].to_vec(); f(&mut b[2]); waitv_call(&b, 0, Some(mono_plus(50)), 1) };
+    c.eq("reserved", bad(&|e| e.reserved = 1), -EINVAL);
+    c.eq("size", bad(&|e| e.flags = 3 | 128), -EINVAL);
+    c.eq("64-bit value", bad(&|e| e.val = 1 << 32), -EINVAL);
+    c.eq("unaligned", bad(&|e| e.uaddr += 2), -EINVAL);
+    c.eq("bad address", bad(&|e| e.uaddr = 8), -EFAULT);
+    c.eq("value", bad(&|e| e.val = 5), -EAGAIN);
+    let t0 = Instant::now();
+    c.eq("monotonic timeout", waitv_call(&v, 0, Some(mono_plus(60)), 1), -(ETIMEDOUT as i64));
+    c.eq("realtime timeout", waitv_call(&v, 0, Some(realtime_plus(60)), 0), -(ETIMEDOUT as i64));
+    c.ok("timeouts too short", t0.elapsed() >= Duration::from_millis(115));
+    c.eq("past timeout", waitv_call(&v, 0, Some(Timespec { tv_sec: 0, tv_nsec: 1 }), 1), -(ETIMEDOUT as i64));
+    for flags in [U32_PRIVATE, U32_SHARED] {
+        for i in [0usize, 77, 127] {
+            let v = all(flags);
+            let w = Waiter::start(move || waitv_call(&v, 0, Some(mono_plus(20000)), 1));
+            let op = FUTEX_WAKE | if flags == U32_PRIVATE { FUTEX_PRIVATE } else { 0 };
+            c.eq("wake", futex(&W[i], op, 10, core::ptr::null(), 0), 1);
+            c.eq("index", w.result(), i as i64);
+        }
+    }
+    // The same word twice; then nothing may be left queued on any word.
+    let two = [v[5], v[5]];
+    let w = Waiter::start(move || waitv_call(&two, 0, None, 1));
+    let n = futex(&W[5], FUTEX_WAKE | FUTEX_PRIVATE, 10, core::ptr::null(), 0);
+    c.ok("wake of a word listed twice", n == 1 || n == 2);
+    let r = w.result();
+    c.ok("index of a word listed twice", r == 0 || r == 1);
+    for w in &W { c.eq("left over", futex(w, FUTEX_WAKE | FUTEX_PRIVATE, 100, core::ptr::null(), 0), 0); }
+    c.report("waitv")
+}
+
+/// A futex_waitv that fails at its last entry, while the word of the first one is
+/// being woken: each wake that found a waiter is a result of the call.
+fn waitv_error() -> bool {
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    let mut c = Check(Vec::new());
+    let base = map(8192, MAP_SHARED | MAP_ANON, -1);
+    unsafe { munmap(base.add(4096), 4096); }
+    let mut v: Vec<Waitv> = (0..127).map(|i| Waitv { val: 0, uaddr: base as u64 + i * 4, flags: U32_SHARED, reserved: 0 }).collect();
+    v.push(Waitv { val: 0, uaddr: base as u64 + 4096, flags: U32_SHARED, reserved: 0 });
+    let first = base as usize;
+    let waker = thread::spawn(move || {
+        let mut n = 0;
+        while STOP.load(SeqCst) == 0 { n += futex(word(first as *mut u8), FUTEX_WAKE, 1, core::ptr::null(), 0); }
+        n
+    });
+    let (mut woken, mut calls) = (0, 0);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(1000) {
+        match waitv_call(&v, 0, Some(mono_plus(1000)), 1) {
+            0 => woken += 1,
+            r => c.eq("result", r, -EFAULT),
+        }
+        calls += 1;
+        if c.0.len() > 3 { break; }
+    }
+    STOP.store(1, SeqCst);
+    c.eq("wakes that found a waiter", waker.join().unwrap_or(-1), woken);
+    c.ok("no calls", calls > 0);
+    unsafe { munmap(base, 4096); }
+    c.report("waitv_error")
+}
+
+/// 40 processes with two threads in futex_waitv on 128 shared words each are
+/// killed, then 200 with eight threads that are just on their way into the call.
+/// No waiter may be left on the words, and the kernel must still have room for a
+/// wait on 128.
+fn waitv_killed() -> bool {
+    let mut c = Check(Vec::new());
+    let base = map(4096, MAP_SHARED | MAP_ANON, -1);
+    let v: Vec<Waitv> = (0..128).map(|i| Waitv { val: 0, uaddr: base as u64 + i * 4, flags: U32_SHARED, reserved: 0 }).collect();
+    let ready = word(unsafe { base.add(2048) });
+    for round in 0..40 {
+        ready.store(0, SeqCst);
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            let w = v.clone();
+            let h = thread::spawn(move || waitv_call(&w, 0, None, 1));
+            thread::sleep(Duration::from_millis(5));
+            ready.store(1, SeqCst);
+            waitv_call(&v, 0, None, 1);
+            let _ = h.join();
+            unsafe { _exit(1); }
+        }
+        c.ok("child not ready", spin_until(ready, 10000));
+        thread::sleep(Duration::from_millis(10));
+        unsafe { kill(pid, SIGKILL); }
+        c.eq(&format!("round {} status", round), wait_child(pid) as i64, 128 + SIGKILL as i64);
+    }
+    for round in 0..200u64 {
+        ready.store(0, SeqCst);
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            for _ in 0..8 {
+                let w = v.clone();
+                // Short timeouts: in and out of the call all the time.
+                thread::spawn(move || -> () {
+                    loop {
+                        waitv_call(&w, 0, Some(Timespec { tv_sec: 0, tv_nsec: 1 }), 1);
+                        waitv_call(&w, 0, Some(mono_plus(1)), 1);
+                    }
+                });
+            }
+            ready.store(1, SeqCst);
+            waitv_call(&v, 0, None, 1);
+            unsafe { _exit(1); }
+        }
+        c.ok("child not ready", spin_until(ready, 10000));
+        thread::sleep(Duration::from_micros(round * 37 % 3000));
+        unsafe { kill(pid, SIGKILL); }
+        c.eq(&format!("entering, round {} status", round), wait_child(pid) as i64, 128 + SIGKILL as i64);
+        if c.0.len() > 3 { break; }
+    }
+    let left: i64 = (0..128).map(|i| futex(word(unsafe { base.add(i * 4) }), FUTEX_WAKE, 1000, core::ptr::null(), 0)).sum();
+    c.eq("waiters left", left, 0);
+    c.eq("wait after the kills", waitv_call(&v, 0, Some(mono_plus(20)), 1), -(ETIMEDOUT as i64));
+    unsafe { munmap(base, 4096); }
+    c.report("waitv_killed")
+}
+
 fn map_at(hint: usize, fd: i32) -> *mut u8 {
     let p = unsafe { mmap(hint as *mut u8, 4096, PROT_RW, MAP_SHARED, fd, 0) };
     if p as isize == -1 { panic!("mmap failed: errno {}", errno()); }
@@ -1451,6 +1830,13 @@ fn main() {
         ("robust_pi_exit", || robust_process("robust_pi_exit", Death::ExitWhileWaited, true)),
         ("pi_handoff", pi_handoff),
         ("pi_dead_owner", pi_dead_owner),
+        ("wake_bitset", wake_bitset),
+        ("wake_op", wake_op),
+        ("busy_word", busy_word),
+        ("requeue_pi", requeue_pi),
+        ("waitv", waitv),
+        ("waitv_error", waitv_error),
+        ("waitv_killed", waitv_killed),
         ("realtime_restart", realtime_restart),
         ("shm_lock_contend", || shm_lock_contend("shm_lock_contend", false)),
         ("shm_lock_contend_killed", || shm_lock_contend("shm_lock_contend_killed", true)),

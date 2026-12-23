@@ -26,7 +26,7 @@
 extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 use crate::buddy::PAGE_SIZE;
@@ -43,13 +43,16 @@ pub fn pages() -> usize { LIVE_PAGES.load(Ordering::Relaxed) }
 /// One shared anonymous memory object: page offset → frame. Sparse, so a
 /// large reservation that is mostly untouched costs nothing.
 pub struct ShmObj {
+    /// Never used again for another object, unlike the address of this one.
+    pub id: u64,
     pages: Mutex<BTreeMap<usize, usize>>,
 }
 
 impl ShmObj {
     pub fn new() -> Arc<ShmObj> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         LIVE_OBJS.fetch_add(1, Ordering::Relaxed);
-        Arc::new(ShmObj { pages: Mutex::new(BTreeMap::new()) })
+        Arc::new(ShmObj { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), pages: Mutex::new(BTreeMap::new()) })
     }
 
     /// The frame of page `pgoff`, allocated (zeroed) on first use, with one
