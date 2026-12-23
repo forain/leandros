@@ -2,7 +2,7 @@
 
 LeandrOS drivers can be built into the kernel (`=y`), left out (`=n`) or, for a growing list, built as a **loadable module** (`=m`) that lives in the initrd and is linked into the running kernel at boot or on demand. The configuration language is Kconfig, as in Linux; the module machinery is entirely LeandrOS's own: a small ELF loader, a fixed window of kernel address space, and an exported function table (the **kapi**) that is the only way a module reaches the kernel.
 
-> **Status.** Everything here is proven in QEMU on both architectures (and by host-side tests); **nothing has been run as a module on real hardware yet** (laptop and Pi trials are queued). The shipped defconfigs keep every driver `=y` and have `CONFIG_MODULES` unset, so a stock image contains no modules. `=m` is opt-in.
+> **Status.** Everything here is tested in QEMU (and by host-side tests); of the modules, V3D has also run on the real Pi 5. The shipped defconfigs keep every driver `=y` and have `CONFIG_MODULES` unset, so a stock image contains no modules. `=m` is opt-in.
 
 Source map: Kconfig in [Kconfig](../../Kconfig) and [drivers/Kconfig](../../drivers/Kconfig); tooling in [scripts/kconfig/](../../scripts/kconfig) and [scripts/kmod/](../../scripts/kmod); the ABI in [lib/kmod-abi](../../lib/kmod-abi); the module runtime in [lib/kmod-rt](../../lib/kmod-rt) and [lib/kmod-kapi](../../lib/kmod-kapi); the kernel side in [kernel/src/kmod/](../../kernel/src/kmod); the modules in [modules/](../../modules).
 
@@ -50,7 +50,7 @@ kmod_rt::module! { name: "virtio_rng", init: init,
 
 ## 3. The kapi export table
 
-The kapi is a table of `extern "C"` functions in [kernel/src/kmod/exports/](../../kernel/src/kmod/exports) (one file per group, assembled by `mod.rs`). **It is the only kernel surface a module can reach**; there is no general symbol export as in Linux. The table is built by the `ksymtab!` macro in `exports/mod.rs`, which counts its own entries at compile time (`NEXPORTS`, 222 today; there is no hand-kept count to bump). Groups:
+The kapi is a table of `extern "C"` functions in [kernel/src/kmod/exports/](../../kernel/src/kmod/exports) (one file per group, assembled by `mod.rs`). **It is the only kernel surface a module can reach**; there is no general symbol export as in Linux. The table is built by the `ksymtab!` macro in `exports/mod.rs`, which counts its own entries at compile time (`NEXPORTS`, over 300; there is no hand-kept count to bump). Groups:
 
 | Group | File | Contents |
 |---|---|---|
@@ -65,9 +65,14 @@ The kapi is a table of `extern "C"` functions in [kernel/src/kmod/exports/](../.
 | HCI / Bluetooth | `hci.rs` | HCI transport registration plus `usb_bt_open/poll/send/close` |
 | V4L2 / UVC | `v4l2.rs` | camera ops table, frame delivery |
 | DRM | `drm.rs` | `KDrmOps`, offset, fence and syncobj exports, `kapi_kms_register`/`kapi_drm_register`, `kapi_kms_register_fake_hpd` (the class API; used by `i915` and `nvidia`) |
+| Display helpers | `gfx.rs`, `vgpu.rs`, `v3d.rs` | GPU driver support shared by `i915`/`amdgpu`, the virtio-gpu and V3D operation tables |
+| File systems | `fs.rs`, `fsk.rs` | file-system type, block and character device registration, page-cache and name-cache services ([fs-module-abi.md](../design/fs-module-abi.md)) |
+| Sensors, power | `thermal.rs`, `powercap.rs`, `msr.rs`, `smn.rs`, `acpi.rs` | thermal zones and hwmon chips, RAPL zones, cross-CPU MSR and AMD SMN reads, ACPI notifications |
+| I2C, KVM | `i2c.rs`, `kvm.rs` | adapters and clients; the services `/dev/kvm` needs from the kernel |
+| Platform (Pi) | `plat.rs`, `rp1.rs`, `pi5pins.rs`, `dma40.rs` | device-tree claims, RP1, pin mux, DMA channels |
 | NVIDIA | `nvrm.rs` | owner-checked work queues, scanout hold, GPU hooks, `kapi_nv_bringup`, `nvrm_state` (gated to the module named `nvidia`) |
 
-**Registration kinds.** Anything a module hands to the kernel is recorded against its owner id with a `RegKind` ([lib/kmod-abi](../../lib/kmod-abi/src/lib.rs)): `KTHREAD`, `NETDEV`, `HWRNG`, `USB_CLASS`, `V4L2`, `IRQ`, `PCI`, `TICK`, `PM`, `SND`, `BLK`, `INPUT`, `DRM`. `RegKind` is a newtype over `u16`, not an `enum`, so an out-of-range value from a buggy module is an error, not undefined behaviour. **Per-owner release:** if a module's `init` fails, the loader walks that owner's registrations (callbacks, IRQs, tick and PM hooks, devices) and removes them before the slot is freed, so a failed load leaves no dangling function pointer into freed pages. This was a review requirement of the wave and has a ktest for every callback kind.
+**Registration kinds.** Anything a module hands to the kernel is recorded against its owner id with a `RegKind` ([lib/kmod-abi](../../lib/kmod-abi/src/lib.rs)): `KTHREAD`, `NETDEV`, `HWRNG`, `USB_CLASS`, `V4L2`, `IRQ`, `PCI`, `TICK`, `PM`, `SND`, `BLK`, `INPUT`, `DRM` and one for each later class (thermal, I2C, KVM, file systems, …). `RegKind` is a newtype over `u16`, not an `enum`, so an out-of-range value from a buggy module is an error, not undefined behaviour. **Per-owner release:** if a module's `init` fails, the loader walks that owner's registrations (callbacks, IRQs, tick and PM hooks, devices) and removes them before the slot is freed, so a failed load leaves no dangling function pointer into freed pages. This was a review requirement of the wave and has a ktest for every callback kind.
 
 ## 4. Loading
 
@@ -93,7 +98,7 @@ sdio <vendor> <device|*> <module>
 
 When bus enumeration finds a device that no built-in driver claims, the kernel matches it against the aliases and loads the named module from the initrd (**enumerate-time autoload**): PCI during the scan, USB at device enumeration, `of:` and `sdio:` through the platform registry in `drivers/src/platform.rs`. The loaded module's own probe then binds. Why aliases instead of a hardcoded table: adding a device id is then a module-side change only.
 
-**Initrd modules and the early list.** The initrd carries `lib/modules/<build-id>/*.kmod`. [modules/BOOT](../../modules/BOOT) lists boot-critical modules loaded first, in file order (no sorting): `virtio_blk`, `nvme`, `usb_storage`. `virtio_blk` is first on purpose, because the positional-root rule names the first block device. Only names built `=m` are used; a BOOT name with no crate fails the build (`bidcheck bootcheck`).
+**Initrd modules and the early list.** The initrd carries `lib/modules/<build-id>/*.kmod`. [modules/BOOT](../../modules/BOOT) lists boot-critical modules loaded first, in file order (no sorting): `virtio_blk`, `nvme`, `usb_storage`, `sdhci`, `virtio_gpu`. `virtio_blk` is first on purpose, because the positional-root rule names the first block device. Only names built `=m` are used; a BOOT name with no crate fails the build (`bidcheck bootcheck`).
 
 ## 5. A root disk on a module
 
@@ -109,11 +114,11 @@ So NVMe, virtio-blk and USB mass storage can be `=m`, and SDHCI (`modules/sdhci`
 
 ## 6. Which drivers are modules
 
-Tristate symbols and their module (all default to `y`; slot numbers in [modules/SLOTS](../../modules/SLOTS)):
+Tristate symbols and their module (default `y` unless noted; slot numbers in [modules/SLOTS](../../modules/SLOTS)):
 
 | Kconfig | Module dir | Binds / registers |
 |---|---|---|
-| `KMOD_HELLO` | `hello` | test module, `of:` alias `leandros,test` |
+| `KMOD_HELLO` | `hello` | test module, `of:` alias `leandros,test`; default `n` |
 | `VIRTIO_RNG` | `virtio-rng` | PCI 1af4:1044/1005, `hwrng_register` |
 | `VIRTIO_NET` | `virtio-net` | netdev; MSI-X on x86, INTx on AArch64 |
 | `VIRTIO_SND` | `virtio-snd` | sound kapi |
@@ -134,6 +139,13 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 | `USB_STORAGE` | `usb-storage` | USB bulk pipes, block kapi, in BOOT |
 | `BT` | `bt` | HCI over USB (Intel), `usb_bt_*` pipes |
 | `SDHCI` | `sdhci` | SD/eMMC host, block kapi, `of:` aliases `brcm,bcm2712-sdhci` and `brcm,bcm2711-emmc2`, in BOOT; fixed 256 GiB capacity (no C_SIZE) |
+| `MT7921` | `mt7921` | Wi-Fi radio class, PCI; module only, default `n` |
+| `MACB` | `macb` | Pi 5 Ethernet |
+| `I2C_I801` | `i2c-i801` | Intel SMBus host ([i2c.md](i2c.md)); default `m` |
+| `ACPI_THERMAL`, `BCM2711_THERMAL`, `SENSORS_CORETEMP`, `SENSORS_K10TEMP`, `INTEL_PCH_THERMAL` | `acpi-thermal`, `bcm2711-thermal`, `coretemp`, `k10temp`, `intel-pch-thermal` | temperature sensors, registered with the `THERMAL` core |
+| `INTEL_RAPL` | `intel-rapl` | power zones under `/sys/class/powercap` |
+| `XFS_FS`, `FAT_FS`, `FUSE_FS`, `OVERLAY_FS` | `xfs`, `fat`, `fuse`, `overlay` | file systems, below |
+| `USB_DEVIO` | `usbfs` | `/dev/bus/usb`, below; default `n` |
 
 **Y-only (bool) drivers:** the platform pieces (RP1, bcm2712 blocks, PSMOUSE, I2C-HID, ...). `RPI_HEVC` is tristate and defaults to `n` (see the next paragraph).
 
@@ -150,7 +162,7 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 
 **`V3D` (tristate, Pi 5 only):** `modules/v3d` includes `drivers/src/v3d/*` (power, MMU, queue, IRQ, selftests, ioctl ops). Core DRM keeps the BO table, VA allocator, PRIME and syncobjs and reaches the driver through the `KV3dOps` table (`drivers/src/v3d_class.rs`); the module registers it with `kapi_v3d_register`, claims `of brcm,2712-v3d`, and gets the SPI, MMIO, mailbox and queue-wait services from `kapi_*` (`kapi_irq_request_spi`, `kapi_irq_line_state`, `kapi_v3d_queue_wait`, `kapi_v3d_bo_hold/_fence`). The scanout sink (`v3d_scanout`) stays in the kernel in all three modes. `=y` links the driver in and registers the same table statically; `=n` leaves the stub path (no `v3d_real`, no `ClQueue` in the kernel). The module is permanently resident (`RegKind::V3D` is busy forever), so `kmodctl unload v3d` refuses; `modules.blacklist=v3d` plus a late `kmodctl load v3d` brings card0 up after boot. Success shows `[v3d] mmu irq mode=irq` (`poll` means the SPI export is wrong) and `/proc/modules` lists `v3d Live`.
 
-**`THERMAL` (tristate, default `y`) and `THERMAL_SIM` (tristate, default `n`, tests only):** `modules/thermal` (slots 504-505) is the thermal/hwmon core (`drivers/src/thermal_core`: registry, 250 ms cache, thermal_hwmon bridge, emul_temp, sysfs text); `modules/thermal-sim` (slot 506) is a hardware-free provider (`thermal_sim`, zone `thermal-sim` + chip `simtemp`). The seam (`drivers/src/thermal_shim.rs`, `kapi_thermal_*` / `kapi_hwmon_*`, `servers/sysfs/src/thermal.rs`) is always built in and serves `/sys/class/{thermal,hwmon}` and `/sys/devices/virtual/{thermal,hwmon}`. The core is permanent once loaded (`rmmod thermal` is EBUSY); providers unload. Load the core first (`kmodctl load thermal`), then `thermal_sim`; `configs/thermsim.config` builds both in, `configs/thermmod.config` as modules (`thermal.sim=1` announces the simulator for alias autoload). Provider ABI: `lib/kmod-abi/src/thermal.rs`.
+**`THERMAL` (tristate, default `y`) and `THERMAL_SIM` (tristate, default `n`, tests only):** `modules/thermal` (slots 508-509) is the thermal/hwmon core (`drivers/src/thermal_core`: registry, 250 ms cache, thermal_hwmon bridge, emul_temp, sysfs text); `modules/thermal-sim` (slot 510) is a hardware-free provider (`thermal_sim`, zone `thermal-sim` + chip `simtemp`). The seam (`drivers/src/thermal_shim.rs`, `kapi_thermal_*` / `kapi_hwmon_*`, `servers/sysfs/src/thermal.rs`) is always built in and serves `/sys/class/{thermal,hwmon}` and `/sys/devices/virtual/{thermal,hwmon}`. The core is permanent once loaded (`rmmod thermal` is EBUSY); providers unload. Load the core first (`kmodctl load thermal`), then `thermal_sim`; `configs/thermsim.config` builds both in, `configs/thermmod.config` as modules (`thermal.sim=1` announces the simulator for alias autoload). Provider ABI: `lib/kmod-abi/src/thermal.rs`.
 
 **`HDMI_AUDIO` (tristate, Pi 5 only):** `modules/hdmi-audio` includes `drivers/src/hdmi_audio/mod.rs` and reaches the hardware through `kenv::hdmi` (dma40 kapi, `hdmi_sink_info`, `iounmap`, `dma_sync`, `serror_checkpoint`). The built-in `kenv::hdmi` lives in `drivers/src/kenv.rs`. The boot probe (`hdmi_probe`) always stays in the kernel; `drivers::hdmi_plat` holds the OF compatible `leandros,pi5-hdmi-audio`, the built-in claimer and `announce()`. `KHdmiSink` gained a `d0` field (ABI: same size class, export fills it; NEXPORTS unchanged). The module's `PROBE_/PORT_/SINK_` literals are pinned to `hdmi_probe` by const asserts in `kernel/src/kmod/exports/dma40.rs`. The module's init returns -19 when the sink state is NOT_RUN (virt).
 
@@ -185,7 +197,7 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 
 ## xfs as xfs.kmod
 
-`XFS_FS` is a `tristate` (default `y` everywhere). `CONFIG_MODULES=y` + `CONFIG_XFS_FS=m` builds `modules/xfs` (slots 448-455) from the same `servers/xfs` crate as the built-in server, with its `kenv.rs` seam over the `kapi_fs_*` / `kapi_blk_raw_read` group (see [fs-module-abi.md](../design/fs-module-abi.md)). `mount -t xfs` autoloads it through the `fs xfs xfs` alias; `rmmod xfs` is EBUSY while a volume is mounted; `modules.blacklist=xfs` makes the mount ENODEV. The `xfs.*` kernel command-line knobs only exist in the `=y` build. Test: `runtests --suite fsmod`; farm kernel variant: `RG_KCFG=xfsmod` (`configs/xfsmod.config`).
+`XFS_FS` is a `tristate` (default `y` everywhere). `CONFIG_MODULES=y` + `CONFIG_XFS_FS=m` builds `modules/xfs` (slots 448-455) from the same `servers/xfs` crate as the built-in server, with its `kenv.rs` seam over the `kapi_fs_*` / `kapi_blk_raw_read` group (see [fs-module-abi.md](../design/fs-module-abi.md)). `mount -t xfs` autoloads it through the `fs xfs xfs` alias; `rmmod xfs` is EBUSY while a volume is mounted; `modules.blacklist=xfs` makes the mount ENODEV. The `xfs.*` kernel command-line knobs work for both builds. Test: `runtests --suite fsmod`; farm kernel variant: `RG_KCFG=xfsmod` (`configs/xfsmod.config`).
 
 
 ## FAT as fat.kmod
@@ -210,18 +222,18 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
   input, hwrng and USB class objects do not pin: they detach. A netdev is unregistered (a generation/live slot pair, the net server's stack for it torn down, `DELLINK`/`DELADDR` sent, the interface name free for the next load); the earlier "detached, rebindable" state is gone, so the interface is gone after `rmmod` and a reload registers a new one rather than rebinding the old. A V3D module is pinned (`gpu in use`) like DRM/KMS. The check runs before the upper gate closes (fast refusal, no disturbance) and again after the Upper drain (D9), so a pin taken while the gate was closing is still seen. A refused unload reopens the gate and the module keeps working (the open fd still reads). Unload after `umount`/`close` succeeds. A block fd opened in the instant between the second check and the module's removal is not pinned: its I/O fails because the disk is gone, and it never reaches freed module code.
 - **ENOENT / EPERM.** ENOENT for a name not loaded (or a module with no `exit`); EPERM for non-root.
 - **Zombie.** If `exit` does not return in time, or the module still holds registrations the kernel cannot revoke (fixtures `kmbad_hang`, `kmbad_leak`), it becomes `Zombie` in `/proc/modules` (`ZOMBIE:` on the console). Its slot and image are never freed, reload of that name is refused, and its gates stay closed. Only a reboot clears it.
-- **Unloadable today:** hello, virtio_rng, virtio_net, nvme, usb_hid, usb_storage, uvc, e1000e (the e1000e exit also returns its 258 DMA pages), virtio_keyboard, virtio_snd, hda (an open /dev/pipewire pins the sound modules with EBUSY; the input and sound backends are released on unload), plus the `kmbad_*` fixtures.
+- **Unloadable today:** hello, virtio_rng, virtio_net, nvme, usb_hid, usb_storage, uvc, e1000e (the e1000e exit also returns its 258 DMA pages), virtio_keyboard, virtio_snd, hda, ena, r8169, mt7921, i2c_i801, usbfs, the file systems (xfs, fat, fuse, overlay) and the sensor and power modules (an open `/dev/pipewire` pins the sound modules with EBUSY; the input and sound backends are released on unload), plus the `kmbad_*` fixtures.
 - **nvme.** The module has an `exit` (the image had none, so it was never unloadable and every `rmmod` answered `EBUSY`). `unload_quiesce` shuts every controller down (queues deleted, `CC.SHN`), `exit` then clears `CC.EN` and forgets the controllers so a reload probes from scratch; the disks themselves were already taken back by the block registry. An open namespace fd refuses the unload. Module `init` now fails (`-5`, state reset) when the controllers answered but no namespace reached the block registry, instead of loading without a disk, and `kapi_blk_register` failures are logged with their reason. A flush after `CC.SHN` is committed, not failed (the shutdown already flushed the cache).
 - **Failed init.** The upper gate is closed and drained before a failed init's registrations are taken back and its pages freed, so nothing can call into a half-initialised module. `modules.blacklist` stops boot-time and alias loads only; an explicit `kmodctl load` always goes through.
 - **Refusals say why.** Every `EBUSY` before the busy scan logs its reason (`not unloadable`, `begin_unload refused`), and the busy scan itself logs the block-handle paths it checked.
-- **Known gaps.** Userspace filesystems and open `/dev/sdX` fds do not pin usb_storage (only a kernel mount does). Pages a module still owns at exit are logged (`exit left N DMA pages owned`) and never freed (no IOMMU).
+- **Known gaps.** Pages a module still owns at exit are logged (`exit left N DMA pages owned`) and never freed (no IOMMU).
 - **Tests.** `scripts/kmod/unloadtest.sh <arch>` (`UPPER=1` for the upper-edge cases), `scripts/kmod/e1000etest.sh` (x86_64, x10 reload with traffic and a zero-leak check), and `scripts/kmod/kmodregress.sh <arch>`, which runs them with a `KMOD_TEST` build. Like `autoloadtest.sh` they are standalone host scripts, not part of the default all-Y regress.
 
 **Fixed register addresses.** A module whose registers are at a constant address (the Raspberry Pi blocks) calls `kmod_kapi::plat::board_is(board_soc::...)` in its init before it maps or touches anything, and returns -19 when the kernel is for another board. The answer (`kapi_board_soc`) is the board the kernel was built for, not the device tree: a kexec FDT is a synthetic `linux,dummy-virt` on the Pi 5 too, and QEMU `raspi4b` boots without a DTB.
 
 ## 8. Testing
 
-All of this is in the regression/ktest tooling, none on real hardware:
+All of this is in the regression/ktest tooling and runs in QEMU:
 
 - **`ktest=kmodkapi`** ([kernel/src/ktest.rs](../../kernel/src/ktest.rs)) exercises the exports and per-callback-kind failed-init release, on both arches.
 - **`scripts/kmod/selftest.sh <arch>`** is the module pipeline self-test; **`scripts/kmod/autoloadtest.sh <mod>`** builds a kernel with that driver `=m` and asserts the device works through alias autoload, and that blacklisting it removes the device. Cases: e1000e, virtio_rng, virtio_net (via `nettest`), virtio_keyboard, virtio_snd, hda, iwlwifi, usb_hid, bt, virtio_blk/nvme (negative cases), and `of`.
@@ -254,7 +266,7 @@ All of this is in the regression/ktest tooling, none on real hardware:
 
 ## usbfs as usbfs.kmod (CONFIG_USB_DEVIO)
 
-`/dev/bus/usb/BBB/DDD` (char 189, `((bus-1)*128 + devnum-1)`, root 0600) with the USBDEVFS ioctls libusb needs, for devices no specific driver wants (docs: `lapfprint` design, lane fp-usbfs). Tristate, `default n`: `=m` builds `modules/usbfs` (alias `usb * * * * *`, so the enumerator loads it for a device nobody wants, or `kmodctl load usbfs`), `=y` compiles the same `modules/usbfs/src/devio.rs` into the kernel (`kernel/src/usbfs_builtin.rs`, owner 0 = no gate).
+`/dev/bus/usb/BBB/DDD` (char 189, `((bus-1)*128 + devnum-1)`, root 0600) with the USBDEVFS ioctls libusb needs, for devices no specific driver wants . Tristate, `default n`: `=m` builds `modules/usbfs` (alias `usb * * * * *`, so the enumerator loads it for a device nobody wants, or `kmodctl load usbfs`), `=y` compiles the same `modules/usbfs/src/devio.rs` into the kernel (`kernel/src/usbfs_builtin.rs`, owner 0 = no gate).
 
 - **Registry**: a class driver whose ids are all wildcards is a *fallback* (`class::Driver::fallback`): tried after every specific driver, never offered audio or Bluetooth functions, and it does not stop `wants_or_load` from autoloading a specific module. The usb alias hook now tries every matching alias in order (a blacklisted or failing module hands the interface on).
 - **kapi**: `kapi_usb_dev_info`, `kapi_usb_ep_config` (rings for the bulk/interrupt endpoints of one interface alternate setting, optional SET_INTERFACE), `kapi_usb_xfer` (one synchronous bulk/interrupt transfer, one in flight per endpoint), `kapi_usb_ep_clear_halt`; `kapi_chrdev_*` grew an `ioctl` op, keyed polls (`CHR_KEYED_POLL`, `kapi_chrdev_wake`), nested names (`bus/usb/001/002`) and `kapi_chrdev_hide` (unplugged device: node gone, open fds live on until closed).
