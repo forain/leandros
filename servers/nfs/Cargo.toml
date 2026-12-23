@@ -22,7 +22,7 @@ hosttest = ["fscore/kernel", "nfs4/mock"]
 sched      = { path = "../../sched", optional = true }
 net-server = { path = "../net", optional = true }
 vfs-server = { path = "../vfs", optional = true }
-fscore     = { path = "../fscore", default-features = false }
+fscore     = { path = "../fscore", default-features = false, features = ["nfs"] }
 xattr      = { path = "../xattr" }
 nfs4       = { path = "../../lib/nfs4" }
 spin.workspace = true

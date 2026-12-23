@@ -22,6 +22,8 @@ use crate::opts::Opts;
 pub const NFS_MAGIC: u32 = 0x6969;
 /// Nodes forgotten in one go when there are too many.
 const TRIM: usize = 2048;
+/// Longest link target that is kept with its node.
+const LINK_KEPT: usize = 256;
 /// Page-cache keys have 40 bits for the inode number. Numbers from here on are ours, for files whose own number is larger, is taken,
 /// or belongs to another file system of the server.
 const PRIV_BASE: u64 = 1 << 39;
@@ -299,12 +301,16 @@ impl NfsFs {
         let gone: Vec<(u64, bool)> = {
             let mut s = self.st.lock();
             if !all && s.nodes.len() <= s.trim_at { return; }
+            let useless = |i: u64, n: &Node| i != self.root && n.idle() && !(all && n.kind == S_IFDIR);
             let mut v: Vec<(u64, u64)> = Vec::new();
-            if v.try_reserve_exact(s.nodes.len()).is_err() { return; }
-            v.extend(s.nodes.iter().filter(|(i, n)| **i != self.root && n.idle() && !(all && n.kind == S_IFDIR)).map(|(i, n)| (n.stamp.max(n.used), *i)));
+            if v.try_reserve_exact(s.nodes.len()).is_err() {
+                drop(s);
+                return self.trim_few(all, useless);
+            }
+            v.extend(s.nodes.iter().filter(|(i, n)| useless(**i, n)).map(|(i, n)| (n.stamp.max(n.used), *i)));
             if !all && v.len() > TRIM { v.select_nth_unstable(TRIM); v.truncate(TRIM); }
             let mut out = Vec::new();
-            if out.try_reserve_exact(v.len()).is_err() { return; }
+            if out.try_reserve_exact(v.len()).is_err() { drop(s); return self.trim_few(all, useless); }
             for (_, i) in v { if let Some(n) = s.nodes.remove(&i) { s.by_fh.remove(&n.fh); out.push((i, n.cached)); } }
             // Most are in use: do not look through all of them again for each new one.
             s.trim_at = MAX_NODES.max(s.nodes.len() + TRIM / 2);
@@ -313,6 +319,23 @@ impl NfsFs {
         if gone.is_empty() { return; }
         self.sv.bump_ns_gen();
         for (i, cached) in gone { if cached { self.forget_pages(i); } }
+    }
+
+    /// `trim` without memory for a list: some at a time, in the order of the table.
+    fn trim_few(&self, all: bool, useless: impl Fn(u64, &Node) -> bool) {
+        loop {
+            let mut few = [(0u64, false); 32];
+            let mut n = 0;
+            {
+                let mut s = self.st.lock();
+                for (i, x) in s.nodes.iter().filter(|(i, x)| useless(**i, x)).take(few.len()) { few[n] = (*i, x.cached); n += 1; }
+                for (i, _) in &few[..n] { if let Some(x) = s.nodes.remove(i) { s.by_fh.remove(&x.fh); } }
+            }
+            if n == 0 { return; }
+            self.sv.bump_ns_gen();
+            for (i, cached) in &few[..n] { if *cached { self.forget_pages(*i); } }
+            if !all { return; }
+        }
     }
 
     // ---- access ----
@@ -501,7 +524,9 @@ impl NfsFs {
     /// End of the mount: write back, forget the pages, return the state, stop the threads.
     fn teardown(&self) {
         if self.down.swap(true, AcqRel) { return; }
-        let _ = self.flush_all();
+        // After `umount -l` this is a thread for all file systems, which nobody can kill: a server that is gone must not hold it.
+        self.c.finish_within(self.o.last.0, self.o.last.1);
+        if self.flush_all().is_err() { self.env.log("unmounted, but not all data could be written to the server"); }
         self.remove_silly();
         self.fl.stop.store(true, Release);
         nfs4::env::signal(&*self.env, &self.fl.ev);
@@ -627,7 +652,12 @@ impl InodeOps for NfsFs {
             Some(t) => t,
             None => {
                 let t = self.c.readlink(&Self::cred_now(), &fh).map_err(|e| self.failed(ino, e))?;
-                let _ = self.node(ino.0, |n| n.link = Some(t.clone()));
+                // (Long ones are rare; the limit keeps the memory for one node small.)
+                let mut keep = Vec::new();
+                if t.len() <= LINK_KEPT && keep.try_reserve_exact(t.len()).is_ok() {
+                    keep.extend_from_slice(&t);
+                    let _ = self.node(ino.0, |n| n.link = Some(keep));
+                }
                 t
             }
         };

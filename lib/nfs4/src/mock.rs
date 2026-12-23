@@ -46,7 +46,7 @@ pub struct Srv {
     pub faults: VecDeque<(u32, Fault)>,
     /// How often each operation was carried out (replays do not count).
     pub done: BTreeMap<u32, u64>,
-    pub slots: u32, pub delegate: bool, pub delegs: u64, pub unstable_only: bool, pub short_io: Option<usize>, pub refuse: bool,
+    pub slots: u32, pub delegate: bool, pub delegs: u64, pub unstable_only: bool, pub short_io: Option<usize>, pub refuse: bool, pub hangup: bool,
     pub max_io: u32, pub no_grace: bool, pub fileids: BTreeMap<u64, u64>,
 }
 pub struct Server { m: Mutex<Srv>, conns: Mutex<Vec<Arc<MockConn>>> }
@@ -63,7 +63,7 @@ impl Server {
         files.insert(ROOT_INO, Inode { ftype: ft::DIR, mode: 0o755, nlink: 2, change: 1, ..Inode::default() });
         Arc::new(Server { m: Mutex::new(Srv { files, next: 100, sessions: BTreeMap::new(), clients: BTreeMap::new(), opens: BTreeMap::new(), known: BTreeSet::new(),
             boot: 1, grace: false, ids: 1, faults: VecDeque::new(), done: BTreeMap::new(), slots: 16, delegate: false, delegs: 0, unstable_only: false,
-            short_io: None, refuse: false, max_io: 65536, no_grace: false, fileids: BTreeMap::new() }), conns: Mutex::new(Vec::new()) })
+            short_io: None, refuse: false, hangup: false, max_io: 65536, no_grace: false, fileids: BTreeMap::new() }), conns: Mutex::new(Vec::new()) })
     }
     pub fn lock(&self) -> MutexGuard<'_, Srv> { self.m.lock().unwrap_or_else(|e| e.into_inner()) }
     pub fn env(self: &Arc<Server>) -> Arc<HostEnv> { Arc::new(HostEnv { srv: self.clone(), t0: Instant::now(), m: Mutex::new(()), cv: Condvar::new(), logs: Mutex::new(Vec::new()) }) }
@@ -689,7 +689,7 @@ impl Env for HostEnv {
     fn now_ns(&self) -> u64 { self.t0.elapsed().as_nanos() as u64 + 1_000_000_000 }
     fn connect(&self) -> Result<Arc<dyn Conn>, i32> {
         if self.srv.lock().refuse { return Err(111); }
-        let c = Arc::new(MockConn { srv: self.srv.clone(), inb: Mutex::new(Vec::new()), out: Pipe { q: Mutex::new((VecDeque::new(), false)), cv: Condvar::new() } });
+        let c = Arc::new(MockConn { srv: self.srv.clone(), inb: Mutex::new(Vec::new()), out: Pipe { q: Mutex::new((VecDeque::new(), self.srv.lock().hangup)), cv: Condvar::new() } });
         self.srv.conns.lock().unwrap().push(c.clone());
         Ok(c)
     }

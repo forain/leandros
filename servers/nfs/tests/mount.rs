@@ -391,6 +391,30 @@ fn unmount_writes_back() {
     assert_eq!((s.live_opens(), s.live_clients()), (0, 0));
 }
 
+/// The server is gone and the mount is hard: the end of the mount gives up what it cannot write, and says so.
+#[test]
+fn unmount_without_a_server() {
+    let s = Server::new();
+    let mut o = opts("timeo=5");
+    o.last = (1_000_000_000, 60_000_000_000);
+    let env = s.env();
+    let fs = NfsFs::mount(env.clone(), o).unwrap();
+    let sv = Serve::new(fs.clone(), "/");
+    let w: std::sync::Weak<dyn std::any::Any + Send + Sync> = Arc::downgrade(&sv) as _;
+    fs.bind_serve(w);
+    let _ = Box::leak(Box::new(sv));
+    for i in 0..20u8 {
+        let (ino, fh) = create(&fs, fs.root(), &[b'a' + i]);
+        write(&fs, ino, fh, 0, b"never written").unwrap();
+    }
+    s.lock().refuse = true;
+    s.drop_connections();
+    let t = std::time::Instant::now();
+    fs.shutdown();
+    assert!(t.elapsed().as_secs() < 40, "{:?}", t.elapsed());
+    assert!(env.logs.lock().unwrap().iter().any(|l| l.contains("not all data")));
+}
+
 #[test]
 fn two_writers_one_append() {
     let s = Server::new();

@@ -15,7 +15,8 @@
 
 ## Behaviour
 
-- **Connection and calls.** One connection per mount, one session. Every request sits in a session slot, so a request repeated after a lost connection is carried out once. A `hard` mount (default) waits for the server for ever, but a killed process stops waiting; `soft` gives `EIO` and `softerr` `ETIMEDOUT` after `timeo` and `retrans`.
+- **Connection and calls.** One connection per mount, one session. Every request sits in a session slot, so a request repeated after a lost connection is carried out once. A `hard` mount (default) waits for the server for ever, but a killed process stops waiting; `soft` gives `EIO` and `softerr` `ETIMEDOUT` after `timeo` and `retrans`. A new connection is made at once if the last one brought a reply, otherwise after 1 s, then 2 s, up to 30 s: this holds for a server that refuses, that closes what it accepted, and that sends nonsense.
+- **Unmounting.** The rest is written back first. After `umount -l` the kernel does this in a thread for all file systems, so there is a limit: with no reply for 60 s, or after 10 minutes in any case, what is not written is lost, and the kernel log says so. (Linux waits without a limit.) An ordinary `umount` writes before that, and a signal that kills it stops it.
 - **Server restart.** The thread `nfs-state` renews the lease, makes a new session or client ID when the server asks for it, and reclaims the open files during the grace period. A file that cannot be reclaimed gives `EIO` from then on.
 - **Consistency** is close-to-open, as on Linux: `open()` asks the server and drops cached pages if the file changed; `close()`, `fsync()` and `msync()` return when the data is on the server's stable storage. In between, attributes are cached for 3 to 60 s (files) and 30 to 60 s (directories), changed with `acregmin` and its relatives, `actimeo` or `noac`.
 - **Writing.** Dirty pages stay in the page cache until close, fsync, or the periodic round. Small write-backs go as one stable write, larger ones as unstable writes plus COMMIT; a changed write verifier (the server restarted and lost them) sends the data again. `sync(2)`, `syncfs(2)` and a reboot write everything back too. An append asks the server for the size first, so that clients that take turns do not overwrite each other; two at the same moment still can, as on Linux.
@@ -46,4 +47,4 @@ With an address nothing else is needed: `mount -t nfs4 192.0.2.1:/srv /mnt`. A s
 
 - `cargo test -p nfs4 --features mock --target x86_64-unknown-linux-gnu`
 - `cargo test -p nfs-client --no-default-features --features hosttest --target x86_64-unknown-linux-gnu`
-- `/bin/nfstest` in a guest (suite `nfs` of `runtests.py`): mounts a server of its own over loopback TCP; `SKIP` when the kernel has no client. Not run yet.
+- `/bin/nfstest` in a guest (suite `nfs` of `runtests.py`): mounts a server of its own over loopback TCP. Only images built with `CONFIG_NFS_FS=y` have it. Not run yet.

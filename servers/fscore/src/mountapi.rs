@@ -81,6 +81,7 @@ pub const EXFAT: &[FsParam] = &[
     p("keep_last_dots", Flag), p("sys_tz", Flag), p("time_offset", Str),
 ];
 /// nfs and nfs4: what mount.nfs passes and what fstab lines contain. `Opts::parse` of servers/nfs decides what each means.
+#[cfg(feature = "nfs")]
 pub const NFS: &[FsParam] = &[
     p("nosuid", Flag), p("suid", Flag), p("noexec", Flag), p("exec", Flag), p("nodev", Flag), p("dev", Flag),
     p("noatime", Flag), p("atime", Flag), p("relatime", Flag), p("strictatime", Flag), p("nodiratime", Flag),
@@ -132,7 +133,9 @@ pub const BUILTIN: &[TypeEntry] = &[
     TypeEntry { name: "xfs", flags: FsTypeFlags::REQUIRES_DEV, params: XFS },
     TypeEntry { name: "vfat", flags: FsTypeFlags::REQUIRES_DEV, params: VFAT },
     TypeEntry { name: "exfat", flags: FsTypeFlags::REQUIRES_DEV, params: EXFAT },
+    #[cfg(feature = "nfs")]
     TypeEntry { name: "nfs", flags: FsTypeFlags::NET, params: NFS },
+    #[cfg(feature = "nfs")]
     TypeEntry { name: "nfs4", flags: FsTypeFlags::NET, params: NFS },
     TypeEntry { name: "fuse", flags: FsTypeFlags::USERNS_MOUNT, params: FUSE },
     TypeEntry { name: "fuseblk", flags: FsTypeFlags::USERNS_MOUNT | FsTypeFlags::REQUIRES_DEV, params: FUSE },

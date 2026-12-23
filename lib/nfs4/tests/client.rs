@@ -1,4 +1,5 @@
 //! The client against the in-process server: normal operation, lost connections, server restarts, revoked state, hostile replies.
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -210,6 +211,49 @@ fn delegations_are_returned() {
     assert_eq!(s.lock().delegs, 0);
     c.close(&o.open);
     c.stop();
+}
+
+/// A server that takes connections and closes them is not asked again and again; once it answers, it is asked at once.
+#[test]
+fn a_server_that_hangs_up_gets_a_pause() {
+    let s = Server::new();
+    let (c, root) = mount(&s);
+    s.lock().hangup = true;
+    s.drop_connections();
+    let before = c.stats.connects.load(Ordering::Relaxed);
+    let t = Instant::now();
+    std::thread::scope(|x| {
+        let h = x.spawn(|| c.getattr(&ROOT, &root));
+        std::thread::sleep(Duration::from_millis(2500));
+        let n = c.stats.connects.load(Ordering::Relaxed) - before;
+        assert!((1..=3).contains(&n), "{n} connections");
+        s.lock().hangup = false;
+        assert!(h.join().unwrap().is_ok());
+    });
+    assert!(t.elapsed() < Duration::from_secs(10));
+    let t = Instant::now();
+    for _ in 0..5 { s.drop_connections(); c.getattr(&ROOT, &root).unwrap(); }
+    assert!(t.elapsed() < Duration::from_millis(900), "{:?}", t.elapsed());
+    c.stop();
+}
+
+/// After `finish_within` a request ends, also on a hard mount; one that is answered goes on.
+#[test]
+fn the_end_of_a_mount_has_a_limit() {
+    let s = Server::new();
+    let (c, root) = mount(&s);
+    c.finish_within(500_000_000, 60_000_000_000);
+    c.getattr(&ROOT, &root).unwrap();
+    s.lock().refuse = true;
+    s.drop_connections();
+    let t = Instant::now();
+    assert_eq!(c.getattr(&ROOT, &root).err(), Some(Error::Os(110)));
+    assert_eq!(c.getattr(&ROOT, &root).err(), Some(Error::Os(110)));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    s.lock().refuse = false;
+    let (c, root) = mount(&s);
+    c.finish_within(60_000_000_000, 0);
+    assert_eq!(c.getattr(&ROOT, &root).err(), Some(Error::Os(110)));
 }
 
 #[test]

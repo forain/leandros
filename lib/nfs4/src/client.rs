@@ -56,6 +56,10 @@ mod need { pub const SESSION: u32 = 1; pub const CLIENT: u32 = 2; pub const RECL
 
 struct St {
     conn: Option<Arc<dyn Conn>>, gen: u64, connecting: bool, next_try: u64, back: u64,
+    /// This connection has brought a reply. Otherwise the next one has to wait, as after a refused one.
+    good: bool,
+    /// Set by `finish_within`: without a reply for the first, and in any case at the second, requests are given up.
+    heard: u64, last: Option<(u64, u64)>,
     sending: bool, xid: u32,
     calls: Vec<Option<Arc<Call>>>, busy: [bool; MAX_SLOTS], seq: [u32; MAX_SLOTS], nslots: usize, limit: usize,
     sid: Option<[u8; 16]>, sgen: u64, clientid: u64, cs_seq: u32,
@@ -64,6 +68,8 @@ struct St {
     /// 0 = running, 1 = the state thread ends, 2 = everything ends.
     stop: u8,
 }
+
+impl St { fn later(&mut self, now: u64) { self.next_try = now + self.back; self.back = (self.back * 2).min(30 * SEC); } }
 
 /// An open file on the server.
 pub struct Open { pub fh: FileHandle, pub access: u32, cred: Cred, owner: u64, m: Mutex<OpenSt> }
@@ -181,7 +187,7 @@ impl Client {
         let xid = u32::from_be_bytes([cfg.verifier[4], cfg.verifier[5], cfg.verifier[6], cfg.verifier[7]]);
         let c = Arc::new(Client {
             env, cfg, stats: Stats::default(), lim: Mutex::new(Limits::default()),
-            st: Mutex::new(St { conn: None, gen: 0, connecting: false, next_try: 0, back: SEC, sending: false, xid, calls, busy: [false; MAX_SLOTS], seq: [1; MAX_SLOTS],
+            st: Mutex::new(St { conn: None, gen: 0, connecting: false, next_try: 0, back: SEC, good: false, heard: 0, last: None, sending: false, xid, calls, busy: [false; MAX_SLOTS], seq: [1; MAX_SLOTS],
                 nslots: 0, limit: 0, sid: None, sgen: 0, clientid: 0, cs_seq: 0, need: 0, up: false, renewed: 0, checked: 0, opens: Vec::new(), late: Vec::new(), stop: 0 }),
             chg: Event::new(), gate: Event::new(), work: Event::new(), rx: Event::new(), nap: Event::new(),
             threads: AtomicU32::new(0), state_runs: AtomicBool::new(false), owners: AtomicU64::new(1),
@@ -265,11 +271,22 @@ impl Client {
 
     /// Why `who` must not wait any longer.
     fn give_up(&self, who: Who) -> Res<()> {
-        let stop = self.st.lock().stop;
+        let (stop, heard, last) = { let s = self.st.lock(); (s.stop, s.heard, s.last) };
         if stop == 2 || (stop == 1 && who == Who::State) { return Err(Error::Os(ENOTCONN)); }
         if let Who::Final(end) = who { if self.env.now_ns() >= end { return Err(Error::Os(ETIMEDOUT)); } }
+        if let (Who::User, Some((quiet, end))) = (who, last) {
+            let now = self.env.now_ns();
+            if now >= end || now >= heard.saturating_add(quiet) { return Err(Error::Os(ETIMEDOUT)); }
+        }
         if who != Who::State && self.env.killed() { return Err(Error::Os(EINTR)); }
         Ok(())
+    }
+    /// The end of a mount, in a thread that nobody can kill: from now on requests are given up once the server has sent no reply for
+    /// `quiet` ns, and all of them after `total` ns.
+    pub fn finish_within(&self, quiet: u64, total: u64) {
+        let now = self.env.now_ns();
+        { let mut s = self.st.lock(); s.heard = now; s.last = Some((quiet, now.saturating_add(total))); }
+        self.wake_all();
     }
     /// Sleep `ns` unless there is a reason to give up.
     pub(crate) fn pause(&self, who: Who, ns: u64) -> Res<()> {
@@ -291,7 +308,7 @@ impl Client {
         Ok(())
     }
     fn install(&self, c: Arc<dyn Conn>) {
-        { let mut s = self.st.lock(); s.conn = Some(c); s.gen += 1; s.connecting = false; s.back = SEC; s.sending = false; }
+        { let mut s = self.st.lock(); s.conn = Some(c); s.gen += 1; s.connecting = false; s.good = false; s.sending = false; }
         self.stats.connects.fetch_add(1, Ordering::Relaxed);
         self.wake_calls();
         for e in [&self.rx, &self.chg, &self.gate, &self.work] { signal(&*self.env, e); }
@@ -317,7 +334,7 @@ impl Client {
             Err(_) => {
                 // (Not for a caller that was killed meanwhile: that says nothing about the server.)
                 let killed = self.env.killed();
-                { let mut s = self.st.lock(); s.connecting = false; if !killed { s.next_try = self.env.now_ns() + s.back; s.back = (s.back * 2).min(30 * SEC); } }
+                { let mut s = self.st.lock(); s.connecting = false; if !killed { s.later(self.env.now_ns()); } }
                 signal(&*self.env, &self.chg);
             }
         }
@@ -326,7 +343,14 @@ impl Client {
 
     /// Give up connection number `gen` (no-op if it is already replaced).
     fn drop_conn(&self, gen: u64) {
-        let c = { let mut s = self.st.lock(); if s.gen == gen { s.conn.take() } else { None } };
+        let now = self.env.now_ns();
+        let c = {
+            let mut s = self.st.lock();
+            let c = if s.gen == gen { s.conn.take() } else { None };
+            // A server that accepts and then closes, sends nonsense or says nothing is not asked again at once.
+            if c.is_some() && !s.good { s.later(now); }
+            c
+        };
         let Some(c) = c else { return };
         c.shutdown();
         self.wake_calls();
@@ -413,6 +437,11 @@ impl Client {
             if frag == 0 && !last { break Err(EIO); }
         };
         if let Some(c) = call {
+            if r.is_ok() {
+                let now = self.env.now_ns();
+                let mut s = self.st.lock();
+                (s.good, s.back, s.next_try, s.heard) = (true, SEC, 0, now);
+            }
             let orphan = {
                 let mut m = c.m.lock();
                 if m.done.is_none() {

@@ -67,6 +67,19 @@ fn attributes() {
     assert!(attr::has(&attr::LIST, at::FILEHANDLE) && attr::has(&attr::STAT, at::TIME_MODIFY));
 }
 
+/// Owners are numbers; the number that means "no id" and everything unknown is nobody.
+#[test]
+fn owners() {
+    for (s, id) in [(&b"1000"[..], 1000), (b"root@example.org", 0), (b"4294967294", 4294967294), (b"4294967295", 65534), (b"4294967296", 65534), (b"-1", 65534), (b"", 65534), (b"someone", 65534)] {
+        let mut b = Enc::new();
+        b.opaque(s);
+        let mut e = Enc::new();
+        e.bitmap(&[0, 1 << (at::OWNER - 32), 0]);
+        e.opaque(&b.buf);
+        assert_eq!(Attrs::dec(&mut Dec::new(&e.buf)).unwrap().uid, id, "{s:?}");
+    }
+}
+
 #[test]
 fn set_attributes_in_bit_order() {
     let mut e = Enc::new();

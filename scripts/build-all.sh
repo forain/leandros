@@ -1528,7 +1528,11 @@ for arch in "${ARCHS[@]}"; do
     phase build_killmt crate_step userland/killmt build_killmt "$arch"
     phase build_futextest crate_step userland/futextest build_futextest "$arch"
     phase build_mmapfixrace crate_step userland/mmapfixrace build_mmapfixrace "$arch"
-    phase build_nfstest crate_step userland/nfstest build_nfstest "$arch"
+    # Only an image whose kernel has the NFS client gets its test.
+    if [[ -n "$(for f in "$ROOT_DIR/.config" $(printf "$ROOT_DIR/configs/%s.config " $KCONFIG_FRAGS); do [[ -f "$f" ]] && grep '^CONFIG_NFS_FS=y' "$f"; done || true)" ]]; then
+        export LEANDROS_NFSTEST=1
+        phase build_nfstest crate_step userland/nfstest build_nfstest "$arch"
+    fi
     phase build_tlbreuse crate_step userland/tlbreuse build_tlbreuse "$arch"
     phase build_schedstress crate_step userland/schedstress build_schedstress "$arch"
     phase build_nmtest crate_step userland/nmtest build_nmtest "$arch"

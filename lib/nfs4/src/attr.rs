@@ -57,10 +57,10 @@ fn time(d: &mut Dec) -> D<i64> {
     if n >= 1_000_000_000 { return Err(Bad); }
     Ok(s.saturating_mul(1_000_000_000).saturating_add(n as i64))
 }
-/// Owner string to an id: a plain number (what Linux servers send for sec=sys), else `root[@domain]`, else nobody.
+/// Owner string to an id: a plain number (what Linux servers send for sec=sys; -1 is no id), else `root[@domain]`, else nobody.
 fn owner(s: &[u8]) -> u32 {
     let Ok(s) = core::str::from_utf8(s) else { return NOBODY };
-    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) { return s.parse().unwrap_or(NOBODY); }
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) { return s.parse().ok().filter(|u| *u != u32::MAX).unwrap_or(NOBODY); }
     if s == "root" || s.starts_with("root@") { 0 } else { NOBODY }
 }
 
