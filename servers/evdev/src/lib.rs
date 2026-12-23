@@ -1598,9 +1598,7 @@ fn report_no_logins() {
     use core::sync::atomic::{AtomicBool, Ordering};
     static REPORTED: AtomicBool = AtomicBool::new(false);
     if REPORTED.swap(true, Ordering::Relaxed) { return; }
-    for &b in b"\n[EVDEV] no graphical session has a login id yet: without one, input devices open by file mode alone (if the desktop runs, its greetd does not write /proc/self/loginuid)\n" {
-        unsafe { arch_serial_putc(b); }
-    }
+    sched::conline::puts("\n[EVDEV] no graphical session has a login id yet: without one, input devices open by file mode alone (if the desktop runs, its greetd does not write /proc/self/loginuid)\n");
 }
 
 /// The first graphical session with a login id has begun: what was opened by
