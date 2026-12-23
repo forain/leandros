@@ -987,6 +987,29 @@ unsafe fn case_acl_chmod(root: &[u8]) -> bool {
     ok
 }
 
+/// Made in a set-group-ID directory: everything gets the directory's group, a directory the bit too.
+/// As uid 1000, a member of `video` (the group of <root>/open777/sg) and not of the group of <root>/open777/sn.
+unsafe fn case_setgid_dir(root: &[u8]) -> bool {
+    let mut ok = true;
+    let (f, q, d, l) = (p!(root, b"/open777/sg/f\0"), p!(root, b"/open777/sg/q\0"), p!(root, b"/open777/sg/d\0"), p!(root, b"/open777/sg/l\0"));
+    ok &= step(create(f.as_ptr(), 0o2755) && stat_gid(f.as_ptr()) == GID_VIDEO, b"a file has the directory's group");
+    ok &= step(stat_mode(f.as_ptr()) & 0o7777 == 0o2755, b"a member of the group may make a set-group-ID file");
+    ok &= step(raw_mknod(q.as_ptr(), S_IFIFO | 0o644) == 0 && stat_gid(q.as_ptr()) == GID_VIDEO, b"a FIFO has the directory's group");
+    ok &= step(mkdir(d.as_ptr(), 0o755) == 0 && stat_gid(d.as_ptr()) == GID_VIDEO, b"a directory has the directory's group");
+    ok &= step(stat_mode(d.as_ptr()) & 0o7777 == 0o2755, b"a directory gets the bit");
+    let mut st = [0u8; STAT_SIZE];
+    ok &= step(raw_symlink(b"x\0".as_ptr(), l.as_ptr()) == 0 && raw_lstat(l.as_ptr(), st.as_mut_ptr()) == 0
+               && st[STAT_GID_OFF..STAT_GID_OFF + 4] == GID_VIDEO.to_le_bytes(), b"a symlink has the directory's group");
+    let n = p!(root, b"/open777/sn/f\0");
+    ok &= step(create(n.as_ptr(), 0o2755) && stat_gid(n.as_ptr()) == GID_NONE, b"a file of a non-member has the group");
+    ok &= step(stat_mode(n.as_ptr()) & 0o7777 == 0o755, b"a non-member gets no set-group-ID file");
+    let c = p!(root, b"/open777/c\0");
+    ok &= step(create(c.as_ptr(), 0o644) && stat_gid(c.as_ptr()) == UID_USER, b"a plain directory leaves the creator's group");
+    for x in [f, q, l, n, c] { unlink(x.as_ptr()); }
+    rmdir(d.as_ptr());
+    ok
+}
+
 /// Root may set explicit times on anything.
 unsafe fn case_utimens_root(root: &[u8]) -> bool {
     let times: [i64; 4] = [10_000_000, 1, 11_000_000, 2];
@@ -1181,6 +1204,16 @@ unsafe fn run_matrix(root: &[u8], tag: &[u8], with_sockets: bool, with_exec: boo
     case!(b"utimens_rules", UID_USER, case_utimens);
     case!(b"noatime_is_the_owners", UID_USER, case_noatime);
     case!(b"acl_follows_chmod", 0, case_acl_chmod);
+    {
+        let mut made = true;
+        for (d, g) in [(p!(root, b"/open777/sg\0"), GID_VIDEO), (p!(root, b"/open777/sn\0"), GID_NONE)] {
+            made &= mkdir(d.as_ptr(), 0o777) == 0 && chown(d.as_ptr(), 0, g) == 0 && chmod(d.as_ptr(), 0o2777) == 0;
+        }
+        let ok = made && run_as_groups(UID_USER, UID_USER, &[GID_VIDEO], case_setgid_dir, root);
+        if !report(core::slice::from_raw_parts(named(b"setgid_dir_gives_group"), 22 + tag.len()), ok) { failures += 1; }
+        rmdir(p!(root, b"/open777/sg\0").as_ptr());
+        rmdir(p!(root, b"/open777/sn\0").as_ptr());
+    }
     case!(b"utimens_root", 0, case_utimens_root);
 
     case!(b"default_acl_inherit", UID_USER, case_default_acl_inherit);
