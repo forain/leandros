@@ -2721,7 +2721,7 @@ fn dispatch_inner(
         MEMFD_CREATE => sys_memfd_create(a0, a1),
         // splice(2) moves file -> pipe -> stdout for uutils `cat`; see
         // sys_splice for why it returns short counts instead of looping.
-        SPLICE       => { let r = sys_splice(a0, a1, a2, a3, a4, a5); if r == -32 && !vfs::is_handle(a2) { sigpipe_if(a2, r, 0) } else { r } }
+        SPLICE       => sigpipe_if(a2, sys_splice(a0, a1, a2, a3, a4, a5), 0),
         TEE          => sigpipe_if(a1, sys_tee(a0, a1, a2, a3), 0),
         VMSPLICE     => sys_vmsplice(a0, a1, a2, a3),
         SETITIMER    => sys_setitimer(a0, a1, a2),
@@ -8731,14 +8731,14 @@ fn sys_write_impl(fd: usize, buf_ptr: usize, count: usize, held: Option<(&vfs::F
 }
 
 /// SIGPIPE for an EPIPE result `r` of a write to `fd`: a pipe end, or a
-/// stream/seqpacket socket unless `flags` has MSG_NOSIGNAL. Call once per
-/// syscall on the way out; returns `r`.
+/// stream socket unless `flags` has MSG_NOSIGNAL. Call once per syscall on the
+/// way out; returns `r`.
 fn sigpipe_if(fd: usize, r: isize, flags: usize) -> isize {
     const MSG_NOSIGNAL: usize = 0x4000;
     if r != -32 { return r; }
     let pid = current_pid();
     let hit = if is_sock_handle(fd) {
-        flags & MSG_NOSIGNAL == 0 && !net_server::sock_is_dgram(pid, fd)
+        flags & MSG_NOSIGNAL == 0 && net_server::sock_is_stream(pid, fd)
     } else {
         vfs::pipe_end_of(pid, fd).is_some()
     };

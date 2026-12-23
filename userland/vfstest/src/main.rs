@@ -6143,6 +6143,8 @@ unsafe fn test_pipe_epipe(name: &[u8]) -> bool {
 
 #[cfg(target_arch = "aarch64")] const SYS_SENDTO_X: usize = 206;
 #[cfg(target_arch = "x86_64")]  const SYS_SENDTO_X: usize = 44;
+#[cfg(target_arch = "aarch64")] const SYS_SPLICE_X: usize = 76;
+#[cfg(target_arch = "x86_64")]  const SYS_SPLICE_X: usize = 275;
 
 /// writev of at most PIPE_BUF to a pipe with no reader (the atomic fast path): SIGPIPE kills by default, SIG_IGN
 /// leaves EPIPE; both also for a two-iovec vector. Each case is a forked child with a timeout.
@@ -6171,14 +6173,15 @@ unsafe fn test_writev_sigpipe(name: &[u8]) -> bool {
 }
 
 /// Stream socket whose peer is gone: write and send raise SIGPIPE; send with MSG_NOSIGNAL (0x4000) does not
-/// (EPIPE only); a datagram socketpair never raises it.
+/// (EPIPE only). splice(2) from a pipe into it raises it like a write. A datagram or seqpacket pair never raises it, and
+/// the seqpacket one still answers EPIPE.
 unsafe fn test_socket_sigpipe(name: &[u8]) -> bool {
     let mut ok = true;
-    // mode: 0 write, 1 send flags 0, 2 send MSG_NOSIGNAL, 3 stream writev
-    for mode in 0..4u32 {
+    // mode: 0 write, 1 send flags 0, 2 send MSG_NOSIGNAL, 3 stream writev, 4 splice, 5 splice with SIGPIPE ignored
+    for mode in 0..6u32 {
         let pid = fork();
         if pid == 0 {
-            pipe_sigpipe_disp(false);
+            pipe_sigpipe_disp(mode == 5);
             let mut sv = [0i32; 2];
             if syscall4(SYS_SOCKETPAIR_, 1, 1, 0, sv.as_mut_ptr() as usize) != 0 { exit(2); }
             close(sv[1]);
@@ -6187,27 +6190,35 @@ unsafe fn test_socket_sigpipe(name: &[u8]) -> bool {
                 0 => write(sv[0], buf.as_ptr(), buf.len()),
                 1 => syscall6(SYS_SENDTO_X, sv[0] as usize, buf.as_ptr() as usize, buf.len(), 0, 0, 0) as isize,
                 2 => syscall6(SYS_SENDTO_X, sv[0] as usize, buf.as_ptr() as usize, buf.len(), 0x4000, 0, 0) as isize,
+                4 | 5 => {
+                    let mut p = [0i32; 2];
+                    if pipe(p.as_mut_ptr()) != 0 || write(p[1], buf.as_ptr(), buf.len()) != buf.len() as isize { exit(3); }
+                    syscall6(SYS_SPLICE_X, p[0] as usize, 0, sv[0] as usize, 0, buf.len(), 0) as isize
+                }
                 _ => { let iov = [[buf.as_ptr() as usize, buf.len()]]; syscall3(SYS_WRITEV_, sv[0] as usize, iov.as_ptr() as usize, 1) as isize }
             };
             exit(if r == -(EPIPE as isize) || (r == -1 && get_errno() == EPIPE) { 0 } else { 1 });
         }
         let good = match pipe_wait_timeout(pid, 5000) {
             None => false,
-            Some(s) => if mode == 2 { s == 0 } else { (s & 0x7f) == 13 },
+            Some(s) => if mode == 2 || mode == 5 { s == 0 } else { (s & 0x7f) == 13 },
         };
         if !good { ok = false; }
     }
-    // datagram pair, peer closed: no signal whatever the result
-    let pid = fork();
-    if pid == 0 {
-        pipe_sigpipe_disp(false);
-        let mut sv = [0i32; 2];
-        if syscall4(SYS_SOCKETPAIR_, 1, 2, 0, sv.as_mut_ptr() as usize) != 0 { exit(2); }
-        close(sv[1]);
-        let buf = [0x41u8; 64];
-        let _ = write(sv[0], buf.as_ptr(), buf.len());
-        exit(0);
+    // datagram (2) and seqpacket (5) pairs, peer closed: no signal, and EPIPE from the seqpacket one
+    for ty in [2usize, 5] {
+        let pid = fork();
+        if pid == 0 {
+            pipe_sigpipe_disp(false);
+            let mut sv = [0i32; 2];
+            if syscall4(SYS_SOCKETPAIR_, 1, ty, 0, sv.as_mut_ptr() as usize) != 0 { exit(2); }
+            close(sv[1]);
+            let buf = [0x41u8; 64];
+            let r = write(sv[0], buf.as_ptr(), buf.len());
+            let epipe = r == -(EPIPE as isize) || (r == -1 && get_errno() == EPIPE);
+            exit(if ty == 2 || epipe { 0 } else { 1 });
+        }
+        if !matches!(pipe_wait_timeout(pid, 5000), Some(0)) { ok = false; }
     }
-    if !matches!(pipe_wait_timeout(pid, 5000), Some(0)) { ok = false; }
     report(name, ok)
 }
