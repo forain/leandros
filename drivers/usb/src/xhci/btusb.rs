@@ -230,7 +230,7 @@ impl BtUsb {
     /// the Intel bootloader).
     pub fn send_bulk(&mut self, pkt: &[u8]) -> Result<(), UsbErr> {
         self.check()?;
-        bulk(&self.hc, self.slot, self.dci_out, Some(pkt), None, CMD_TIMEOUT_MS).map(|_| ())
+        bulk(&self.hc, self.slot, self.serial, self.dci_out, Some(pkt), None, CMD_TIMEOUT_MS).map(|_| ())
     }
 
     pub fn poll(&mut self) -> BtPoll {
