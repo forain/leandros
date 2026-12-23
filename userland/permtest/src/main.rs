@@ -1010,6 +1010,45 @@ unsafe fn case_setgid_dir(root: &[u8]) -> bool {
     ok
 }
 
+/// rename: two names of one file both stay, and a rename that fails leaves its target.
+unsafe fn case_rename_keeps(root: &[u8]) -> bool {
+    let mut ok = true;
+    let (a, b) = (p!(root, b"/open777/ra\0"), p!(root, b"/open777/rb\0"));
+    ok &= step(create(a.as_ptr(), 0o644) && raw_link(a.as_ptr(), b.as_ptr()) == 0, b"one file with two names");
+    ok &= step(rename(a.as_ptr(), b.as_ptr()) == 0, b"rename between them succeeds");
+    ok &= step(raw_access(a.as_ptr(), F_OK) == 0 && raw_access(b.as_ptr(), F_OK) == 0, b"both names stay");
+    unlink(a.as_ptr()); unlink(b.as_ptr());
+    // Twenty directories deep, the last path fits in PATH_MAX below `rd` and not below a target with a long name: tmpfs, which
+    // keeps whole paths, refuses that rename. Elsewhere it may succeed.
+    let (src, up) = (p!(root, b"/open777/rd\0"), root.len() + 9);
+    let mut dst = [0u8; 128 + 256];
+    dst[..up].copy_from_slice(&src[..up]);
+    dst[up..up + 250].fill(b't');
+    let mut deep = [0u8; 4096];
+    let top = up + 2;
+    deep[..top].copy_from_slice(&src[..top]);
+    let mut made = mkdir(src.as_ptr(), 0o755) == 0 && mkdir(dst.as_ptr(), 0o755) == 0;
+    for i in 0..20 {
+        let at = top + i * 201;
+        deep[at] = b'/';
+        deep[at + 1..at + 201].fill(b'c');
+        made &= mkdir(deep.as_ptr(), 0o755) == 0;
+    }
+    ok &= step(made, b"make the deep directories");
+    if made {
+        let r = rename(src.as_ptr(), dst.as_ptr());
+        ok &= step(raw_access(dst.as_ptr(), F_OK) == 0, b"the target is there after the rename");
+        if r == 0 { ok &= step(rename(dst.as_ptr(), src.as_ptr()) == 0, b"and back"); }
+        ok &= step(raw_access(deep.as_ptr(), F_OK) == 0, b"the tree is whole");
+    }
+    for i in (0..20).rev() {
+        rmdir(deep.as_ptr());
+        deep[top + i * 201] = 0;
+    }
+    rmdir(src.as_ptr()); rmdir(dst.as_ptr());
+    ok
+}
+
 /// Root may set explicit times on anything.
 unsafe fn case_utimens_root(root: &[u8]) -> bool {
     let times: [i64; 4] = [10_000_000, 1, 11_000_000, 2];
@@ -1214,6 +1253,7 @@ unsafe fn run_matrix(root: &[u8], tag: &[u8], with_sockets: bool, with_exec: boo
         rmdir(p!(root, b"/open777/sg\0").as_ptr());
         rmdir(p!(root, b"/open777/sn\0").as_ptr());
     }
+    case!(b"rename_keeps_names", UID_USER, case_rename_keeps);
     case!(b"utimens_root", 0, case_utimens_root);
 
     case!(b"default_acl_inherit", UID_USER, case_default_acl_inherit);
