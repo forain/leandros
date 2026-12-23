@@ -266,9 +266,11 @@ impl BlockDev for RoBlk {
         if buf.len() <= BLOCK && in_off + buf.len() <= BLOCK {
             return self.block(byte / BLOCK as u64, in_off, buf);
         }
-        // Larger or block-crossing reads (file data, big dir blocks) go straight to the device.
+        // Larger or block-crossing reads (big dir blocks) go straight to the device.
         self.raw_ov(byte, buf)
     }
+    // (the page cache keeps it)
+    fn read_data(&self, daddr: u64, buf: &mut [u8]) -> Result<()> { self.raw_ov(daddr * 512, buf) }
 }
 
 /// The block device handle the reader and (on a read-write mount) the log writer share.
@@ -285,6 +287,7 @@ impl core::ops::Deref for SharedBlk {
 impl BlockDev for SharedBlk {
     fn vmemo(&self) -> Option<&xfs_core::read::VMemo> { BlockDev::vmemo(&*self.0) }
     fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> { BlockDev::read(&*self.0, daddr, buf) }
+    fn read_data(&self, daddr: u64, buf: &mut [u8]) -> Result<()> { BlockDev::read_data(&*self.0, daddr, buf) }
 }
 impl xfs_log::BlockDev for SharedBlk {
     fn read(&self, daddr: u64, buf: &mut [u8]) -> xfs_log::Result<()> { xfs_log::BlockDev::read(&*self.0, daddr, buf) }

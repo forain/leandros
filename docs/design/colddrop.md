@@ -17,9 +17,8 @@ What landed:
 * `drivers/blkdev`: `raw_read`, `raw_read_batch`, `raw_write` account in `/proc/diskstats` (and `note_block_read`).
 * Readahead (separate commit): f2fs `pc_fill` uses `ra_window_read` for read(2) misses (`ra_window` for faults);
   `ra_window_read` fetches a non-sequential miss at a non-zero offset as is (Linux random read), no window growth.
-* `f2fs_cache` serves level 1 too: what it holds (data and node blocks) is page cache on Linux. Level 1 alone still
-  leaves data blocks in the xfs RoBlk, so droptest asserts the cold re-read after drop 1 for f2fs only, after drop 3 for
-  both. xfs needs a hook of its own for it: `drop_block_caches_counted` also drops its inode cache, which is level 2.
+* `f2fs_cache` serves level 1 too: what it holds (data and node blocks) is page cache on Linux. The block
+  cache of xfs (RoBlk) holds no file data, so a re-read after drop 1 is cold on both.
 
 Test: `userland/droptest` + `.claude/skills/run-leandros/droptest.py` (suite `droptest`; f2fs on the rw root, xfs on
 the `xs` fixture read-only).

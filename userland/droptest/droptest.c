@@ -141,14 +141,13 @@ int main(int argc, char **argv) {
 	dropc('1');
 	struct sh p1 = shrink("pagecache");
 	s0 = rdsec(); uint64_t h2 = readall(big, NULL); uint64_t after1 = rdsec() - s0;
-	/* Drop 1 also clears the f2fs block cache; the xfs one (RoBlk) may still hold data blocks after it. Drop 3 clears
-	 * both and the re-read goes to the disk. */
+	/* Drop 1 also clears the f2fs block cache; the one of xfs holds no file data. */
 	dropc('3');
 	s0 = rdsec(); uint64_t h3 = readall(big, NULL); uint64_t cold = rdsec() - s0;
 	printf("a: warm %llu sectors, after drop1 %llu, after drop3 %llu of %llu, pagecache freed +%llu\n", (unsigned long long)warm, (unsigned long long)after1,
 	       (unsigned long long)cold, (unsigned long long)want, (unsigned long long)(p1.freed - p0.freed));
 	rep("a_warm_reread_cached", warm < 2048 && h1 == h0);
-	if (isf2fs) rep("a_drop1_rereads_from_disk", after1 * 10 >= want * 9 && h2 == h0);
+	rep("a_drop1_rereads_from_disk", after1 * 10 >= want * 9 && h2 == h0);
 	rep("a_drop3_rereads_from_disk", cold * 10 >= want * 9 && h2 == h0 && h3 == h0);
 	rep("a_pagecache_freed", p1.freed > p0.freed);
 
