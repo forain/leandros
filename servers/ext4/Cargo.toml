@@ -1,0 +1,28 @@
+# ext4, ext3 and ext2 file system server, read-only. It links the read-only `ext4-core` parsers, reads the disk through
+# `drivers::blkdev::raw_read` only, and the mount fences the device against every writer (`RDONLY_ONLY`). A log that needs
+# recovery is replayed in memory; nothing is ever written to the device.
+[package]
+name = "ext4-server"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["kernel"]
+# Built into the kernel: kenv.rs calls the block layer and mm directly.
+kernel = ["dep:mm", "dep:drivers"]
+# Built as the loadable module modules/ext4: kenv.rs calls the kapi_* file-system group (kmod-fs).
+module = ["dep:kmod-fs", "dep:kmod-rt"]
+
+[dependencies]
+# kernel crates: named by src/kenv.rs only (the module seam)
+mm         = { path = "../../mm", optional = true }
+drivers    = { path = "../../drivers", optional = true }
+spin       = "0.9"
+kmod-fs    = { path = "../../lib/kmod-fs", optional = true }
+kmod-rt    = { path = "../../lib/kmod-rt", optional = true }
+# module-facing subset only: no fast table, serve, filemap or kstore (the kernel owns those)
+fscore     = { path = "../fscore", default-features = false }
+ext4-core  = { path = "../../lib/ext4-core" }

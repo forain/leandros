@@ -192,6 +192,10 @@ Tristate symbols and their module (all default to `y`; slot numbers in [modules/
 
 `FAT_FS` is a `tristate` (default `y`). `CONFIG_MODULES=y` + `CONFIG_FAT_FS=m` builds `modules/fat` from the same `servers/fat` crate as the built-in server, with its `kenv.rs` seam over `kapi_blk_raw_read`, `kapi_blk_info` and `kapi_free_bytes` (the module is read-only, so it uses no write call). One module registers both `vfat` and `exfat` (aliases `fs vfat` and `fs exfat`), so `mount -t vfat` and `mount -t exfat` autoload it; `rmmod fat` is EBUSY while a volume is mounted. Both types are `RDONLY_ONLY`: a read-write mount request answers `EROFS` and the system `mount` reports a read-only device. Test: `runtests --suite fatmod` (private `=m` build, as `fsmod`); `scripts/kmod/kmodpost.py` allows the `fat-server` and `fat-core` crates as module dependencies.
 
+## ext4 as ext4.kmod
+
+`EXT4_FS` is a `tristate` (default `y`). `CONFIG_MODULES=y` + `CONFIG_EXT4_FS=m` builds `modules/ext4` (slots 524-531) from the same `servers/ext4` crate as the built-in server, with the same small `kenv.rs` seam as FAT. One module registers `ext4`, `ext3` and `ext2` (aliases `fs ext4`, `fs ext3`, `fs ext2`), all `RDONLY_ONLY`; `rmmod ext4` is EBUSY while a volume is mounted. Test: `runtests --suite ext4mod`.
+
 ## Unloading modules
 
 `rmmod <name>` or `kmodctl rmmod <name>` (root only; `delete_module(2)`). The kernel closes the module's upper gate and drains calls into it, checks for users, unbinds its devices, runs the module's `unload_quiesce` power-management hooks, quiesces PCI/IRQ/hrtimer/kthread registrations, closes the lower gate, runs the module's `exit`, then frees the slot and unmaps the image. `kmodctl load` of the same file afterwards starts a fresh generation.

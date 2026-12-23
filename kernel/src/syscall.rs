@@ -11941,6 +11941,15 @@ pub(crate) fn mount_exfat(c: &MountCall<'_>) -> isize {
     mount_fstype(c, &ty, &fat_server::FatType::EXFAT)
 }
 
+/// `ext4` / `ext3` / `ext2` built into the kernel (CONFIG_EXT4_FS=y), mounted like the FAT types above.
+#[cfg(feature = "drv-ext4-fs")]
+pub(crate) fn mount_ext(c: &MountCall<'_>) -> isize {
+    use ext4_server::ExtType;
+    let fst = match c.fstype { "ext4" => &ExtType::EXT4, "ext3" => &ExtType::EXT3, "ext2" => &ExtType::EXT2, _ => return -19 };
+    let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
+    mount_fstype(c, &ty, fst)
+}
+
 fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType) -> isize {
     fn any_dev(_: usize) -> bool { true }
     let fl = fst.flags();

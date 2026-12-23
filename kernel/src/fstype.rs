@@ -173,6 +173,11 @@ pub fn init() {
         let _ = register(def("vfat", 0, Some(sc::mount_vfat), Some(umount_serve), Some(remount_serve)));
         let _ = register(def("exfat", 0, Some(sc::mount_exfat), Some(umount_serve), Some(remount_serve)));
     }
+    // ext4, ext3 and ext2, read-only: one server, mounted like the FAT types.
+    #[cfg(feature = "drv-ext4-fs")]
+    for n in ["ext4", "ext3", "ext2"] {
+        let _ = register(def(n, 0, Some(sc::mount_ext), Some(umount_serve), Some(remount_serve)));
+    }
     let _ = register(def("f2fs", 0, Some(sc::mount_f2fs), Some(sc::umount_f2fs), Some(sc::remount_f2fs)));
     for n in ["proc", "sysfs", "devtmpfs", "devpts", "mqueue", "cgroup2"] {
         // Alias-mounted trees: do_mount's alias path serves them; listed here for /proc/filesystems and fsopen.

@@ -102,6 +102,9 @@ mod-xfs-fs = []
 # FAT12/16/32 (vfat) and exFAT, read-only (lane fatread). CONFIG_FAT_FS=y; =m builds modules/fat instead (mod-fat-fs).
 drv-fat-fs = ["dep:fat-server"]
 mod-fat-fs = []
+# ext4, ext3 and ext2, read-only. CONFIG_EXT4_FS=y; =m builds modules/ext4 instead (mod-ext4-fs).
+drv-ext4-fs = ["dep:ext4-server"]
+mod-ext4-fs = []
 # FUSE (lane fusemod6b). CONFIG_FUSE_FS=y; =m builds modules/fuse instead (mod-fuse-fs): no built-in /dev/fuse, mount_fuse or fuse type.
 drv-fuse-fs = ["dep:fuse-server"]
 mod-fuse-fs = []
@@ -138,6 +141,7 @@ f2fs-server = { path = "../servers/f2fs" }
 fscore      = { path = "../servers/fscore", default-features = false, features = ["kernel", "kstore"] }
 xfs-server  = { path = "../servers/xfs", optional = true }
 fat-server  = { path = "../servers/fat", optional = true }
+ext4-server = { path = "../servers/ext4", optional = true }
 xattr       = { path = "../servers/xattr" }
 net-server  = { path = "../servers/net" }
 tty-server  = { path = "../servers/tty" }

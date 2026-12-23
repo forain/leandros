@@ -61,6 +61,17 @@ config FAT_FS
 	  Both types live in one module: =m builds fat.ko (needs MODULES=y), mount -t vfat|exfat autoloads
 	  it, and rmmod is EBUSY while a volume is mounted.
 
+config EXT4_FS
+	tristate "ext4, ext3 and ext2 read-only file systems (ext4-server)"
+	default y
+	help
+	  Mount Linux disks (mount -t ext4, ext3 or ext2 -o ro). Read-only by construction: a read-write mount is
+	  refused with EROFS (mount(8) falls back to read-only), the server has no write path, and the device is fenced
+	  against every other writer while it is mounted. A log that needs recovery is replayed in memory only
+	  (noload/norecovery: not at all). Metadata checksums are verified; unknown incompatible features refuse the mount.
+	  One module for the three types: =m builds ext4.ko (needs MODULES=y), mount -t ext4|ext3|ext2 autoloads it, and
+	  rmmod is EBUSY while a volume is mounted.
+
 config FUSE_FS
 	tristate "FUSE (filesystem in userspace): /dev/fuse and mount -t fuse"
 	default y

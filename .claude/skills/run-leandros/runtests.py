@@ -33,6 +33,8 @@ Options:
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
                              fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro under =m)
                              fatro    host:fatrotest.py alone (read-only vfat/exfat, images from fatimg.py: every file by sha256, mount options, names, statfs, damaged images, 200x mount)
+                             ext4mod  host:ext4modtest.py (private EXT4_FS=m build: ext4.ko autoload by type ext4/ext3/ext2, EBUSY, reload x3, 200x race, blacklist, ext4ro under =m)
+                             ext4ro   host:ext4rotest.py alone (read-only ext4/ext3/ext2 on volumes the guest makes with mke2fs: every file by sha256, hashed directories, xattrs/ACL, dirty log vs e2fsck, options, refusals, damage, 200x mount)
                              xfsrwmnt host:xfsrwmnt.py alone (XFS read-write mount, xfs.rw=1: gate, owned write fence, setattr, fsync reaches the log, umount leaves a clean log; xfs.rw=0 images bit-identical; xfs_repair -n + Linux loop mount of the image FILES)
                              xfsrecov host:xfsrecov.py alone (XFS ro mount of DIRTY logs: in-memory replay, tree vs the Linux-recovered oracle, image hashes unchanged, write fence)
                              rpi5check host:rpi5checktest.py (cargo check of the --features rpi5 kernel)
@@ -527,6 +529,8 @@ ALONENEW = [
                 "host:xfsrotest.py",
                 "host:fatrotest.py",
                 "host:fatmodtest.py",
+                "host:ext4rotest.py",
+                "host:ext4modtest.py",
                 "host:v6injecttest.py",
 ]
 
@@ -957,6 +961,10 @@ SUITES = {
     "fatro": ["host:fatrotest.py"],
     # lane fatread: vfat and exfat as the loadable module fat.ko (private FAT_FS=m variant): autoload by type, EBUSY, reload x3, 200x race, blacklist, fatro under =m.
     "fatmod": ["host:fatmodtest.py"],
+    # read-only ext4, ext3 and ext2 on volumes the guest makes itself (mke2fs, debugfs, e2fsck): content, log replay, refusals, fence, 200x mount.
+    "ext4ro": ["host:ext4rotest.py"],
+    # the same types as the loadable module ext4.ko (private EXT4_FS=m variant), then ext4ro under =m.
+    "ext4mod": ["host:ext4modtest.py"],
     # lane xfsw7a: read-write mount of a volume that passes the gate (setattr only), fence, umount record, xfs.rw=0 unchanged.
     "xfsrwmnt": ["host:xfsrwmnt.py"],
     # lane xfsnofail: the rw mount's transaction mutex holds run in a nofail scope (pool of 1 MiB); chmod+fsync with order-0 blocks refused, no EIO
@@ -1282,6 +1290,8 @@ HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
 HOST_TIMEOUTS["fatmodtest.py"] = 5400
+HOST_TIMEOUTS["ext4rotest.py"] = 3600
+HOST_TIMEOUTS["ext4modtest.py"] = 7200
 HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge
 
 

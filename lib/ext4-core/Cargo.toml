@@ -1,0 +1,21 @@
+# ext2/ext3/ext4 on-disk formats, read side: superblock and feature gate, group descriptors, inodes, extent trees and
+# block maps, directories (linear, hashed, inline), extended attributes, checksums, and the jbd2 log replayed into an
+# in-memory block map. no_std + alloc, no unsafe, no panics, bounded on every untrusted value.
+#
+# Written from the public documentation of the on-disk format and from behaviour observed with mkfs.ext4, debugfs and
+# e2fsck (black-box oracles). No Linux or e2fsprogs source was copied.
+#
+# Host tests (the repo's .cargo config defaults to the kernel target):
+#   cargo test -p ext4-core --target x86_64-unknown-linux-gnu
+# tests/built.rs and tests/fuzz.rs write their images themselves. tests/mke2fs.rs needs mkfs.ext4, debugfs and e2fsck; without
+# them it prints a visible SKIP line (EXT4CORE_NEED_TOOLS=1 makes that a failure).
+[package]
+name = "ext4-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+publish = false
+
+[dependencies]
+# "kernel": aarch64 CRC detection via mrs, explicit so that a standalone module build gets the same hardware path (as xfs-core).
+fscrc = { path = "../fscrc", features = ["kernel"] }

@@ -49,3 +49,4 @@ intel_pch_thermal 541 1
 coretemp 540 1
 k10temp 542 1
 fat 376 8
+ext4 524 8
