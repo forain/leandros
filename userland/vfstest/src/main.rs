@@ -1919,12 +1919,18 @@ unsafe fn kobj_kind(k: usize, sink: i32) -> bool {
     let mut fds = [-1i32; 2];
     if k == KO_NS {
         // This process stays in the first namespace it makes; the count starts from there.
-        if !kobj_make(k, &mut fds) { return true; }
+        if !kobj_make(k, &mut fds) { return false; }
         close(fds[0]);
     }
     let Some(base) = kobj_read().map(|c| c[k]) else { return false };
     if base < 0 { return false; } // no such line
-    if !kobj_make(k, &mut fds) { return true; } // bpf, kvm, fanotify may be unavailable: skip that kind
+    if !kobj_make(k, &mut fds) {
+        // Only these need something that a kernel or machine may not have.
+        if !matches!(KO_KINDS[k], b"bpfprog" | b"kvmobj" | b"fanotify") { return false; }
+        let line = [&b"kobjcount: SKIP "[..], KO_KINDS[k], &b" (cannot be made here)\n"[..]];
+        for s in line { write(1, s.as_ptr(), s.len()); }
+        return true;
+    }
     // The object is counted at all (an old namespace went as this one came).
     if k != KO_NS && !kobj_settles(k, base + 1) { ok = false; }
     close(fds[0]); if fds[1] >= 0 { close(fds[1]); }
