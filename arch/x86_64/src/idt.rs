@@ -306,7 +306,8 @@ fn fatal_exception(frame: &InterruptStackFrame, vector: u64, error_code: u64) ->
         serial_str(b" RSP=0x"); serial_hex64(frame.sp);
         serial_str(b" err=0x"); serial_hex64(error_code);
         serial_str(b": task killed\r\n");
-        sched::exit_group_signal(fault_signal(vector));
+        // No core file: this entry saves no `UserFrame`, so there are no registers to write.
+        sched::exit_group_signal_in_kernel(fault_signal(vector));
     }
     fatal(report_plain, &PlainFault { frame, vector, error_code, rbp: 0 })
 }

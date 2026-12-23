@@ -10843,7 +10843,8 @@ pub fn exit_group_signal(signo: u32) -> ! {
     exit_group_as(128 + signo as i32, signo)
 }
 
-/// [`exit_group_signal`] in the middle of kernel code that cannot go on: it may hold sleeping locks, so no core file is written.
+/// [`exit_group_signal`] without a core file: in the middle of kernel code that cannot go on (it may hold sleeping locks), or
+/// after an exception entry that saved no `UserFrame`.
 pub fn exit_group_signal_in_kernel(signo: u32) -> ! { exit_group_as(128 + signo as i32, signo) }
 
 /// POSIX `execve` thread-group teardown ("de-thread"): terminate **every other

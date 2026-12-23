@@ -23,20 +23,25 @@ const MAX_NAMES: usize = 1 << 20;
 /// `sched::coredump::Hook`.
 pub(super) fn write(signo: u32, info: sched::SigInfo, limit: u64) -> bool {
     let Some(head) = header(signo, info) else { return false };
+    if head.bytes.len() as u64 > limit { return false; }
     let Some(mut o) = Out::create(signo, limit) else { return false };
     let done = o.emit(&head.bytes) && o.memory(&head);
     let _ = done; // Cut short by a full disk, the limit or a SIGKILL: what is there is there, as on Linux.
     let begun = o.at != 0;
     close_opened(o.fd);
+    if !begun { unlink(&o.path, o.pid); } // no empty file
     begun
 }
 
 // ── The file ─────────────────────────────────────────────────────────────────
 
-struct Out { pid: u32, fd: usize, file: vfs::FileRef, at: u64, end: u64, limit: u64 }
+fn unlink(path: &KPath, pid: u32) { let _ = vfs::handle(&make_vfs_msg(vfs::VFS_UNLINK, &[path.ptr() as u64]), pid); }
+
+struct Out { path: KPath, pid: u32, fd: usize, file: vfs::FileRef, at: u64, end: u64, limit: u64 }
 
 impl Out {
-    /// A new file with the name that core_pattern gives, of mode 0600, in place of one that has the name.
+    /// A new file with the name that core_pattern gives, of mode 0600, in place of one that has the name: as on Linux an old
+    /// one is unlinked, not overwritten, so that nobody who has it open or linked reads the new contents.
     fn create(signo: u32, limit: u64) -> Option<Out> {
         const O_RDWR: usize = 2;
         const O_EXCL: usize = 0o200;
@@ -45,7 +50,7 @@ impl Out {
         let name = file_name(signo)?;
         let path = resolve_at_path_once(AT_FDCWD, &name, PathMode::Last)?.ok()?;
         if path.other_root { return None; }
-        let _ = vfs::handle(&make_vfs_msg(vfs::VFS_UNLINK, &[path.ptr() as u64]), pid);
+        unlink(&path, pid);
         // Never through a link, never a file that somebody else has put there meanwhile.
         let fd = vfs_open_resolved(path.ptr(), OPEN_O_CREAT | O_EXCL | O_RDWR | OPEN_O_NOFOLLOW | O_CLOEXEC, 0o600);
         if fd < 0 { return None; }
@@ -56,9 +61,10 @@ impl Out {
         if r < 0 || vfs::read_stat_mode(st.as_ptr() as usize) & 0o170677 != 0o100600
             || vfs::read_stat_owner(st.as_ptr() as usize).0 != sched::fsuid_of(pid) {
             close_opened(fd);
+            unlink(&path, pid);
             return None;
         }
-        Some(Out { pid, fd, file: vfs::fd_ref(pid, fd), at: 0, end: 0, limit })
+        Some(Out { path, pid, fd, file: vfs::fd_ref(pid, fd), at: 0, end: 0, limit })
     }
 
     fn put(&mut self, b: &[u8], at: u64) -> bool {

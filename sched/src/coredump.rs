@@ -6,6 +6,9 @@
 //! `signal::deliver_pending_signals`), so once none of them is on a CPU the memory stands still, and the registers of each
 //! are in the frame at the top of its kernel stack.
 //!
+//! A process that shares the memory without being a thread of this one (`CLONE_VM` alone, `vfork`) is not stopped, as on today's
+//! Linux: the file may then show memory at slightly different times.
+//!
 //! The process counts as killed meanwhile, but the dumping thread has to wait for a disk and for locks as if it were not:
 //! for it only a SIGKILL counts ([`interrupted`]).
 
@@ -22,7 +25,8 @@ use crate::{signal, KERNEL_STACK_SIZE, MAX_CPUS, RUN_QUEUE};
 pub(crate) const DUMPED: u8 = 0x80;
 /// Below this limit Linux makes no file (`min_coredump`).
 const MIN_LIMIT: u64 = 4096;
-/// How long the other threads may take to leave their CPUs.
+/// How long the other threads may take to leave their CPUs. After that the file is written all the same: a thread that still
+/// runs then is left out ([`thread_state`]) and may change memory meanwhile.
 const QUIESCE_NS: u64 = 2_000_000_000;
 
 #[cfg(target_arch = "x86_64")]
