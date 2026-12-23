@@ -12,7 +12,8 @@ mod batpolicy;
 /// Backstop for init's critical-battery power-off (userland/init): the action level held this long means init
 /// did not do it (hung or gone), and the kernel asks for the power-off itself (SIGUSR2 to init, then its own fallback).
 /// init needs 20 s of grace and up to ~10 s to stop everything; `hw_protection_poweroff` waits 20 s more before it
-/// cuts the power, so the whole path ends after 80 s: about 1 Wh at 45 W, what 2 % of a 50 Wh battery holds.
+/// powers off itself, so the path ends after 80 s: about 1 Wh at 45 W, what 2 % of a 50 Wh battery holds. A shutdown
+/// that has begun is watched too: one that hangs is cut off after 110 s.
 const BAT_BACKSTOP_MS: u64 = 60_000;
 
 struct BatWatch { pol: batpolicy::Policy, next_ms: u64 }
@@ -21,7 +22,6 @@ impl BatWatch {
     fn tick(&mut self, now_ms: u64) {
         if now_ms < self.next_ms { return; }
         self.next_ms = now_ms + 2_000;
-        if crate::power::shutting_down() { return; }
         let (info, ac) = drivers::power_sysfs::battery_inputs();
         let mut bats = [batpolicy::Bat { present: false, status: batpolicy::Status::Unknown, capacity: None, full: 0 }; 4];
         let mut n = 0;

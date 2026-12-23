@@ -585,6 +585,10 @@ fn kernel_power_off() -> ! {
     phase(PH_STOPCPUS);
     stop_other_cpus();
     phase(PH_FINAL);
+    machine_power_off()
+}
+
+fn machine_power_off() -> ! {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         if let Some(p) = (*core::ptr::addr_of!(ACPI_POWER)).as_ref() {
@@ -610,12 +614,13 @@ fn kernel_power_off() -> ! {
 /// reason at emergency level (flushed into the persistent klog so the next boot can show it), send SIGUSR2
 /// to init (its orderly power-off request: stop the session, remount read-only, reboot(2) power-off) and arm
 /// a fallback thread that calls `kernel_power_off` after `thermal.emergency_ms` (default 20000) if no
-/// shutdown has begun by then. Without a running init the fallback alone does it.
+/// shutdown has begun by then. Without a running init the fallback alone does it. A shutdown that hangs (a disk
+/// or a mount that never answers a sync), init's or the fallback's, is cut off `HW_CUT_MS` later.
 pub fn hw_protection_poweroff(reason: &str) {
+    const HW_CUT_MS: u64 = 30_000;
     static ARMED: AtomicBool = AtomicBool::new(false);
     if ARMED.swap(true, Ordering::AcqRel) { return; }
     serial_print_str(&alloc::format!("[THERMAL] EMERGENCY: {}; powering off\n", reason));
-    crate::klog::flush_now();
     let delay_ms = opt("thermal.emergency_ms").and_then(|v| v.parse::<u64>().ok()).unwrap_or(20_000);
     let init = sched::init_pid();
     if init != 0 {
@@ -635,6 +640,14 @@ pub fn hw_protection_poweroff(reason: &str) {
         kernel_power_off();
     });
     if spawned.is_none() { serial_print_str("[THERMAL] fallback thread failed to start\n"); }
+    let cut = sched::kthread::spawn("thermal-cut", move || {
+        sched::kthread::msleep(delay_ms + HW_CUT_MS);
+        emergency_down("[THERMAL] the shutdown did not finish; cutting the power without a sync\n");
+        machine_power_off();
+    });
+    if cut.is_none() { serial_print_str("[THERMAL] power-cut thread failed to start\n"); }
+    // Last: this writes to the disk, which may be what hangs.
+    crate::klog::flush_now();
 }
 
 /// Linux `device_shutdown()` for restart and power-off: every registered
@@ -732,6 +745,12 @@ fn machine_restart(cfg: &RebootCfg) -> ! {
 /// For a watchdog whose orderly restart hangs; the disks see a power cut, which
 /// f2fs recovers from.
 pub fn emergency_restart(why: &str) -> ! {
+    emergency_down(why);
+    machine_restart(&RebootCfg::from_cmdline())
+}
+
+/// Say `why`, save the kernel log if that needs no waiting, interrupts off.
+fn emergency_down(why: &str) {
     drivers::framebuffer::console_nowait();
     serial_print_str(why);
     crate::klog::flush_stall();
@@ -743,7 +762,6 @@ pub fn emergency_restart(why: &str) -> ! {
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!("msr daifset, #0xf", options(nomem, nostack));
     }
-    machine_restart(&RebootCfg::from_cmdline())
 }
 
 /// `kernel_kexec`: boot the image staged by `kexec_file_load`. EINVAL when
