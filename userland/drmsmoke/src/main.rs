@@ -105,6 +105,7 @@ const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT: u32 = 1 << 1;
 const DRM_CAP_SYNCOBJ: u64 = 0x13;
 const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
 
+const EINTR: i32 = 4;
 const EINVAL: i32 = 22;
 const ENOENT: i32 = 2;
 const ENOMEM: i32 = 12;
@@ -490,6 +491,8 @@ extern "C" {
     // idiom as forktest.
     pub fn fork() -> i32;
     pub fn setuid(uid: u32) -> i32;
+    pub fn mkdir(path: *const u8, mode: c_uint) -> c_int;
+    pub fn rmdir(path: *const u8) -> c_int;
     pub fn waitpid(pid: i32, stat_loc: *mut c_int, options: c_int) -> i32;
     pub fn _exit(status: c_int) -> !;
     pub fn usleep(usec: c_uint) -> c_int;
@@ -2153,6 +2156,76 @@ unsafe fn dmabuf_grow(fd: c_int, size: usize) -> bool {
         munmap(all, size as size_t);
     }
     refused && ok
+}
+
+/// Write `text` to the file `path` (NUL-terminated).
+unsafe fn put(path: &[u8], text: &[u8]) -> bool {
+    let f = open(path.as_ptr(), O_WRONLY);
+    if f < 0 { return false; }
+    let n = write(f, text.as_ptr() as *const c_void, text.len());
+    close(f);
+    n == text.len() as isize
+}
+
+/// A process that waits for a sync object without a time limit can be frozen: its cgroup says so within a second. Thawed it
+/// waits on (after EINTR it asks again), and the signal ends the wait. None: no cgroup can be made here.
+unsafe fn syncobj_wait_frozen(fd: c_int) -> Option<bool> {
+    let dir = b"/sys/fs/cgroup/drmsmoke_frz\0";
+    let freeze = b"/sys/fs/cgroup/drmsmoke_frz/cgroup.freeze\0";
+    rmdir(dir.as_ptr()); // of an earlier run
+    if mkdir(dir.as_ptr(), 0o755) != 0 { return None; }
+    let mut c = DrmSyncobjCreate::default();
+    if ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &mut c as *mut _) != 0 { rmdir(dir.as_ptr()); return Some(false); }
+    let hs: [u32; 1] = [c.handle];
+    let child = fork();
+    if child == 0 {
+        // "0": the writer itself.
+        if !put(b"/sys/fs/cgroup/drmsmoke_frz/cgroup.procs\0", b"0") { _exit(2); }
+        loop {
+            let mut w = DrmSyncobjWait {
+                handles: hs.as_ptr() as u64,
+                timeout_nsec: i64::MAX,
+                count_handles: 1,
+                flags: DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+                first_signaled: 0,
+                pad: 0,
+            };
+            if ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &mut w as *mut _) == 0 { _exit(0); }
+            if errno() != EINTR { _exit(3); }
+        }
+    }
+    let mut ok = child > 0;
+    if ok {
+        usleep(300_000); // it sleeps in the wait
+        let t0 = monotonic_ns();
+        ok = put(freeze, b"1");
+        let mut frozen = false;
+        while ok && !frozen && monotonic_ns() - t0 < 1_000_000_000 {
+            usleep(10_000);
+            let mut b = [0u8; 256];
+            let f = open(b"/sys/fs/cgroup/drmsmoke_frz/cgroup.events\0".as_ptr(), O_RDONLY);
+            let n = if f >= 0 { read(f, b.as_mut_ptr() as *mut c_void, b.len()) } else { -1 };
+            if f >= 0 { close(f); }
+            frozen = n > 0 && b[..n as usize].windows(8).any(|w| w == b"frozen 1");
+        }
+        print_dec(b"  SYNCOBJ_FREEZE ms=", (monotonic_ns() - t0) / 1_000_000);
+        ok &= frozen;
+        ok &= put(freeze, b"0");
+        let mut a = DrmSyncobjArray { handles: hs.as_ptr() as u64, count_handles: 1, pad: 0 };
+        ok &= ioctl(fd, DRM_IOCTL_SYNCOBJ_SIGNAL, &mut a as *mut _) == 0;
+        let (mut st, t1): (c_int, u64) = (0, monotonic_ns());
+        let mut gone = false;
+        while !gone && monotonic_ns() - t1 < 3_000_000_000 {
+            usleep(10_000);
+            gone = waitpid(child, &mut st as *mut c_int, 1 /* WNOHANG */) == child;
+        }
+        if !gone { kill(child, 9); waitpid(child, &mut st as *mut c_int, 0); }
+        ok &= gone && st == 0;
+    }
+    let mut d = DrmSyncobjDestroy { handle: c.handle, pad: 0 };
+    ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &mut d as *mut _);
+    rmdir(dir.as_ptr());
+    Some(ok)
 }
 
 /// A mapping has no more rights than the open it comes from: a node opened read-only maps read-only, shared or private.
@@ -5009,6 +5082,10 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         }
     }
     if !report(b"SYNCOBJ_WAIT_WOKEN_BY_FORKED_SIGNAL", wake_ok) { failures += 1; }
+    match syncobj_wait_frozen(fd) {
+        None => report_skip(b"SYNCOBJ_WAIT_FREEZES (no cgroup can be made)"),
+        Some(ok) => if !report(b"SYNCOBJ_WAIT_FREEZES", ok) { failures += 1; },
+    }
 
     // ── Sync files (syncobj <-> sync_file, dma-buf implicit fences) ─────────
     //

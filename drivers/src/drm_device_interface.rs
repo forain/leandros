@@ -4926,9 +4926,11 @@ fn syncobj_try_wake() {
 /// Phase 1 of the three-phase block for a syncobj / GPU-fence waiter: the
 /// SYNCOBJ tag, so only `syncobj_wake` and its kin (and signals, and the
 /// deadline) wake it.
+///
+/// Returns after [`MAX_NAP_NS`] at the latest: the caller looks again.
 fn syncobj_park(deadline: u64) {
     let mask = if syncobj_herd() { sched::POLL_TAG_ALL } else { sched::POLL_TAG_SYNCOBJ };
-    sched::block_on_poll_prepare_masked(deadline, mask);
+    sched::block_on_poll_prepare_masked(nap_end(deadline), mask);
 }
 
 /// `drm.syncobjherd=1`: the pre-lane/gpuwake behaviour, kept for A/B
@@ -5319,9 +5321,9 @@ pub fn wait_fences(ids: &[u64], deadline_ns: u64) -> Result<(), DriverError> {
     let r = loop {
         if !pending(ids) { break Ok(()); }
         if sched::monotonic_ns() >= deadline_ns { break Err(DriverError::Busy); }
-        if sched::has_deliverable_signal() || must_leave() { break Err(DriverError::Errno(4)); }
+        if wait_interrupted() { break Err(DriverError::Errno(4)); }
         syncobj_park(wait_poll_deadline(deadline_ns, ext));
-        if !pending(ids) || sched::monotonic_ns() >= deadline_ns || sched::has_deliverable_signal() || must_leave() {
+        if !pending(ids) || sched::monotonic_ns() >= deadline_ns || wait_interrupted() {
             sched::block_on_poll_cancel();
             continue;
         }
@@ -5349,6 +5351,14 @@ impl Drop for MustFinish { fn drop(&mut self) { sched::ksync::must_finish_end();
 fn must_leave() -> bool {
     sched::ksync::klocks_held(sched::current_pid()) != 0 && sched::signal::stop_or_exit_pending()
 }
+
+/// Must a wait end with EINTR? A signal, or a stop, freeze or end of the process that waits for the caller ([`must_leave`]).
+pub(crate) fn wait_interrupted() -> bool { sched::has_deliverable_signal() || must_leave() }
+
+/// Longest sleep of a counted waiter ([`Sleeper`]): nobody wakes it when its process is to be stopped or frozen, so it looks
+/// by itself (as a vCPU does).
+const MAX_NAP_NS: u64 = 100_000_000;
+pub(crate) fn nap_end(deadline: u64) -> u64 { deadline.min(sched::monotonic_ns().saturating_add(MAX_NAP_NS)) }
 
 /// Default busy-spin budget of a GPU fence wait, us (Linux i915 busywaits
 /// ~8 us before sleeping; 200 = the old fixed spin, for A/B).
@@ -6116,12 +6126,11 @@ fn v3d_cpu_user_read(p: u64, buf: &mut [u8]) -> bool {
 /// Park the submitter for up to 1 ms of queue room (`kapi_v3d_queue_wait`); true when a signal is
 /// pending, or the process is stopped or ends, and the submit must give up.
 pub fn v3d_queue_wait(deadline: u64) -> bool {
-    if sched::has_deliverable_signal() || must_leave() { return true; }
-    let sleeper = Sleeper::new(&SYNCOBJ_WAITERS);
+    if wait_interrupted() { return true; }
+    let _sleeper = Sleeper::new(&SYNCOBJ_WAITERS);
     syncobj_park(deadline);
     sched::block_on_poll_commit();
-    drop(sleeper);
-    sched::has_deliverable_signal() || must_leave()
+    wait_interrupted() // while counted: only then does a stop wait for this thread
 }
 
 /// Copy the fixed ioctl struct in (`copy_raw`: `arg` is the bounced kernel-side address) and hand
@@ -11940,14 +11949,14 @@ impl DrmDeviceInterface {
         let sleeper = Sleeper::new(&FENCE_WAITERS);
         let outcome = loop {
             if sched::monotonic_ns() >= dl { break Err(DriverError::Busy); }
-            if sched::has_deliverable_signal() { break Err(DriverError::Errno(4)); }
-            sched::block_on_poll_prepare_masked(dl, tag);
+            if wait_interrupted() { break Err(DriverError::Errno(4)); }
+            sched::block_on_poll_prepare_masked(nap_end(dl), tag);
             match probe(fence) {
                 Err(e) => { sched::block_on_poll_cancel(); break Err(e); }
                 Ok(true) => { sched::block_on_poll_cancel(); break Ok(0); }
                 Ok(false) => {}
             }
-            if sched::monotonic_ns() >= dl || sched::has_deliverable_signal() {
+            if sched::monotonic_ns() >= dl || wait_interrupted() {
                 sched::block_on_poll_cancel();
                 continue;
             }
@@ -12129,12 +12138,12 @@ impl DrmDeviceInterface {
             // Returning EINTR is the honest equivalent at this seam; the
             // deadline is absolute, so a caller that restarts the ioctl waits
             // for exactly the time it had left.
-            if sched::has_deliverable_signal() { break Err(DriverError::Errno(4)); }
+            if wait_interrupted() { break Err(DriverError::Errno(4)); }
 
             waited = true;
             syncobj_park(wait_poll_deadline(dl, ext));
             let ready = !matches!(syncobj_probe(&handles, pts, open_id, flags).0, Ok(None));
-            if ready || sched::monotonic_ns() >= dl || sched::has_deliverable_signal() {
+            if ready || sched::monotonic_ns() >= dl || wait_interrupted() {
                 sched::block_on_poll_cancel();
                 continue;
             }
@@ -12849,10 +12858,10 @@ impl DrmDeviceInterface {
             // Upstream sleeps interruptibly and answers -ERESTARTSYS; EINTR is
             // the honest equivalent at this seam, and the deadline written back
             // below is what makes a restart wait only the remainder.
-            if sched::has_deliverable_signal() { break Err(DriverError::Errno(4)); }
+            if wait_interrupted() { break Err(DriverError::Errno(4)); }
 
             syncobj_park(dl);
-            if v3d_fence_done(fence) || sched::monotonic_ns() >= dl || sched::has_deliverable_signal() {
+            if v3d_fence_done(fence) || sched::monotonic_ns() >= dl || wait_interrupted() {
                 sched::block_on_poll_cancel();
                 continue;
             }
