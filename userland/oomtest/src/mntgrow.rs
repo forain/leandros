@@ -306,18 +306,28 @@ fn race(w: &What, mounters: &[usize], umounters: &[usize]) -> Result<String, Str
     Ok(format!("4 processes beside {} that mount and unmount each other's", mounters.len() + umounters.len()))
 }
 
-/// The race with the volume at `at`: it is unmounted for the test.
+/// The race with the volume at `at`: it is unmounted for the test, and mounted again with the options it had.
 fn f2fs(at: &str) -> Result<String, String> {
-    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let line = info.lines().find(|l| l.split(' ').nth(4) == Some(at) && l.contains(" - f2fs ")).ok_or(format!("no f2fs volume is mounted at {at}"))?;
-    let dev = line.split(" - f2fs ").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("");
+    let line = || std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default().lines().find(|l| l.split(' ').nth(4) == Some(at) && l.contains(" - f2fs ")).map(str::to_string);
+    let options = |l: &str| l.split(' ').nth(5).unwrap_or("").to_string();
+    let first = line().ok_or(format!("no f2fs volume is mounted at {at}"))?;
+    let (l0, had) = (first.as_str(), options(&first));
+    let flags = had.split(',').map(|o| match o { "ro" => 1, "nosuid" => 2, "nodev" => 4, "noexec" => 8, "noatime" => 1 << 10, "nodiratime" => 1 << 11, "relatime" => 1 << 21, _ => 0 }).sum();
+    let dev = l0.split(" - f2fs ").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("");
     let (w, home) = (What { src: c(dev), fs: c("f2fs"), opt: c("") }, c(at));
-    if unsafe { umount2(home.as_ptr(), 0) } != 0 { return Err(format!("umount {at}: errno {}", err())); }
+    // What an earlier test left running there may take a moment to go.
+    let t0 = Instant::now();
+    while unsafe { umount2(home.as_ptr(), 0) } != 0 {
+        if err() != 16 || t0.elapsed() > Duration::from_secs(20) { return Err(format!("umount {at}: errno {}", err())); }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let r = race(&w, &[4], &[4]);
-    let e = w.mount(&home);
+    let e = mnt(&w.src, &home, "f2fs", flags);
     if e != 0 { return Err(format!("mounting {dev} at {at} again: errno {e} (the race: {r:?})")); }
+    let has = line().map(|l| options(&l)).unwrap_or_default();
+    if has != had { return Err(format!("{at} was mounted {had}, now {has} ({r:?})")); }
     let f = format!("{at}/.mntgrow");
-    if std::fs::write(&f, b"x").is_err() || std::fs::read(&f).ok().as_deref() != Some(b"x") || std::fs::remove_file(&f).is_err() { return Err(format!("{at} does not work after the race ({r:?})")); }
+    if flags & 1 == 0 && (std::fs::write(&f, b"x").is_err() || std::fs::read(&f).ok().as_deref() != Some(b"x") || std::fs::remove_file(&f).is_err()) { return Err(format!("{at} does not work after the race ({r:?})")); }
     r
 }
 
@@ -325,12 +335,15 @@ const OPENERS: usize = 700;
 
 /// The openers: (refused before any answer, opened in the end). They wait for the group of the parent process.
 fn openers(k: Knob, file: &CString, go: i32) -> Result<(usize, usize), String> {
-    static START: AtomicUsize = AtomicUsize::new(0);
+    static READY: AtomicUsize = AtomicUsize::new(0);
+    static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
     static DONE: AtomicUsize = AtomicUsize::new(0);
+    let gate = GATE.write().unwrap();
     let th: Vec<_> = (0..OPENERS).map(|_| {
         let f = file.clone();
         std::thread::Builder::new().stack_size(32 << 10).spawn(move || {
-            while START.load(SeqCst) == 0 { std::thread::sleep(Duration::from_millis(5)); }
+            READY.fetch_add(1, SeqCst);
+            drop(GATE.read());
             let fd = unsafe { open(f.as_ptr(), 0, 0) };
             let e = if fd < 0 { err() } else { unsafe { close(fd); } 0 };
             DONE.fetch_add(1, SeqCst);
@@ -338,8 +351,10 @@ fn openers(k: Knob, file: &CString, go: i32) -> Result<(usize, usize), String> {
         })
     }).collect();
     if th.iter().any(|t| t.is_err()) { unsafe { _exit(9) } }
+    // A starting thread maps its signal stack, and std aborts when that is refused: arm only when all of them run.
+    while READY.load(SeqCst) < OPENERS { std::thread::sleep(Duration::from_millis(5)); }
     k.arm();
-    START.store(1, SeqCst);
+    drop(gate);
     std::thread::sleep(Duration::from_secs(3));
     let early = DONE.load(SeqCst);
     k.off();
