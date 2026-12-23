@@ -68,6 +68,7 @@ pub mod inotify;
 mod slotid;
 pub use slotid::SlotId;
 pub mod mqueue;
+pub mod sysvipc;
 
 /// Alias mounts (proc/devtmpfs/sysfs/bind) — how a chroot gets its /proc.
 pub mod alias;
@@ -3503,7 +3504,7 @@ fn proc_synth_owned(path: &[u8]) -> bool {
     path.strip_prefix(b"/proc").map_or(false, |rem| rem.len() > 1 && proc_claim(rem))
 }
 
-/// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, the global names, `self` and
+/// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, `/sysvipc/**`, the global names, `self` and
 /// `thread-self` (links the Serve walk follows), `<pid>`, `<pid>/task`, `<pid>/task/<tid>`, `<pid>[/task/<tid>]/<moved file>`, the
 /// same names below `self`, and `thread-self/<moved file>`.
 pub fn proc_claim(rem: &[u8]) -> bool {
@@ -3512,6 +3513,9 @@ pub fn proc_claim(rem: &[u8]) -> bool {
     let Some(r) = rem.strip_prefix(b"/") else { return false };
     let r = r.strip_suffix(b"/").unwrap_or(r);
     if r.first().map_or(false, |c| c.is_ascii_digit()) { return proc_pid_file_claim(rem); }
+    if let Some(f) = r.strip_prefix(b"sysvipc") {
+        return f.is_empty() || f.strip_prefix(b"/").map_or(false, |f| sysvipc::PROC_FILES.iter().any(|p| p.as_bytes() == f));
+    }
     if r == b"self" || r == b"thread-self" || PROC_SYNTH_NAMES.contains(&r) { return true; }
     if let Some(f) = r.strip_prefix(b"thread-self/") { return proc_moved_file(f); }
     r.strip_prefix(b"self/").is_some_and(proc_below_pid_claim)
@@ -3921,7 +3925,7 @@ fn proc_dir_on_synth(dir: &[u8]) -> bool { dir == b"/proc" || proc_synth_owned(d
 /// The files below /proc/sys. The synth mount owns all of them (and the directories) but for `fs/ovl_selftest`: values are the
 /// reader's (network, user and UTS namespace); `Fixed` ones never change, `Gen` ones come from `gen_proc_system_content`.
 #[derive(Clone, Copy)]
-enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Uts(bool), Gen, Fixed(&'static [u8]) }
+enum SysK { PidMax, Net(usize), NsLim(usize), Inot(usize), Prot(usize), DropCaches, MapCount, FailNth, KFail, Duid, CdevSelf, Ipc(usize), Uts(bool), Gen, Fixed(&'static [u8]) }
 impl SysK {
     /// Has a store; the others are 0444 and refuse to be opened for writing.
     fn writable(&self) -> bool { !matches!(self, SysK::Uts(_) | SysK::Gen | SysK::Fixed(_)) }
@@ -3944,6 +3948,7 @@ fn proc_sys_kind(path: &[u8], ns: u16) -> Option<SysK> {
         b"/proc/sys/kernel/cdev_selftest" if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) => return Some(SysK::CdevSelf),
         _ => {}
     }
+    if let Some(k) = path.strip_prefix(b"/proc/sys/kernel/").and_then(sysvipc::ctl::find) { return Some(SysK::Ipc(k)); }
     if let Some(c) = nslimit_sysctl(path) { return Some(SysK::NsLim(c)); }
     if let Some(k) = inotify_sysctl(path) { return Some(SysK::Inot(k)); }
     if let Some(n) = path.strip_prefix(b"/proc/sys/fs/") {
@@ -3964,6 +3969,7 @@ pub fn proc_sys_files() -> alloc::vec::Vec<(alloc::string::String, bool)> {
     if mm::failinj::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/failnth")); }
     if mm::kfail::ENABLED.load(core::sync::atomic::Ordering::Relaxed) { v.push(alloc::string::String::from("sys/vm/kfail")); }
     v.push(alloc::string::String::from("sys/kernel/pid_max"));
+    for f in sysvipc::ctl::FILES { v.push(alloc::format!("sys/kernel/{}", f)); }
     v.push(alloc::string::String::from("sys/net/ipv6/dhcp6_duid"));
     if cdev::SELFTEST.load(core::sync::atomic::Ordering::Acquire) { v.push(alloc::string::String::from("sys/kernel/cdev_selftest")); }
     for c in 1..sched::ns::LIMIT_N { v.push(alloc::format!("sys/user/{}", core::str::from_utf8(sched::ns::LIMIT_NAMES[c]).unwrap_or(""))); }
@@ -3989,9 +3995,10 @@ pub fn proc_sys_claim(rem: &[u8]) -> bool {
     (rem == b"/sys" || rem.starts_with(b"/sys/")) && rem != b"/sys/fs/ovl_selftest"
 }
 
-/// The kind of namespace (`sched::ns` link number) whose values the sysctl `/proc<rem>` shows: network, user, or none.
+/// The kind of namespace (`sched::ns` link number) whose values the sysctl `/proc<rem>` shows: network, user, IPC, or none.
 fn proc_sys_ns(rem: &[u8]) -> Option<u8> {
-    if rem.starts_with(b"/sys/net/") { Some(2) } else if rem.starts_with(b"/sys/user/") { Some(0) } else { None }
+    if rem.starts_with(b"/sys/net/") { Some(2) } else if rem.starts_with(b"/sys/user/") { Some(0) }
+        else if rem.strip_prefix(b"/sys/kernel/").and_then(sysvipc::ctl::find).is_some() { Some(3) } else { None }
 }
 /// Open of the owned sysctl `/proc<rem>` by task `pid`: the token of the namespace its values belong to, for as long as the file is
 /// open and whoever reads it (Linux finds the table once, by the opener). 0 for the files that have none. EACCES for a write the
@@ -4000,6 +4007,7 @@ pub fn proc_sys_open(rem: &[u8], pid: u32, write: bool, at: Option<u64>) -> Resu
     let tok = match (at, proc_sys_ns(rem)) {
         (Some(t), _) => t,
         (None, Some(2)) => sched::ns::token(sched::ns::netns_of(pid)),
+        (None, Some(3)) => sched::ns::token(sched::ns::ipcns_of(pid)),
         (None, Some(_)) => sched::ns::token(sched::ns::userns_of(pid)),
         (None, None) => 0,
     };
@@ -4043,6 +4051,7 @@ pub fn proc_sys_show(rem: &[u8], pid: u32, tok: u64, out: &mut alloc::vec::Vec<u
         SysK::Prot(i) => { let l = oom_text(xattr::PROTECTED[i].load(core::sync::atomic::Ordering::Relaxed) as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::PidMax => { let l = oom_text(sched::pid_max() as i32, &mut d); out.extend_from_slice(&d[..l]); }
         SysK::DropCaches => out.extend_from_slice(b"0\n"),
+        SysK::Ipc(k) => sysvipc::ctl::show(ns, k, out),
         SysK::FailNth => {
             for (i, v) in mm::failinj::status().iter().enumerate() {
                 if i != 0 { out.push(b' '); }
@@ -4083,6 +4092,8 @@ fn sysk_may_write(k: &SysK, pid: u32, ns: u16) -> bool {
         SysK::Net(_) => sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12),
         SysK::NsLim(_) => nslimit_may_write(pid, ns),
         SysK::Prot(_) => sched::host_root_of(pid),
+        // As the owner of the namespace's objects may (Linux `ipc_permissions`).
+        SysK::Ipc(_) => sysvipc::ctl::may_write(pid, ns),
         _ => sched::caps::pid_capable_in(pid, 0, 21),
     }
 }
@@ -4144,6 +4155,7 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, tok: u64, data: &[u8]) -> Result<usi
             let tg = sched::tgid_of(pid) as u32;
             mm::kfail::command(tg, trim_nl(&data[..count.min(63)])).map(|_| count)
         }
+        SysK::Ipc(k) => sysvipc::ctl::store(ns, k, &data[..count.min(127)]).map(|_| count),
         SysK::PidMax => {
             sched::set_pid_max(num(trim_nl(&data[..count.min(15)]))?).map(|_| count).map_err(|e| e as i32)
         }

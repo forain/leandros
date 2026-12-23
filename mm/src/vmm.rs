@@ -81,7 +81,7 @@ pub struct VmaRegion {
     /// Shared anonymous VMAs only: the object every mapping of this memory
     /// (across fork and VMA splits) resolves absent pages through, and the
     /// object page of this VMA's first page. See [`crate::shmem`].
-    pub shm:       Option<alloc::sync::Arc<crate::shmem::ShmObj>>,
+    pub shm:       Option<crate::shmem::ShmMap>,
     pub shm_pgoff: usize,
     /// tmpfs/memfd `MAP_SHARED` VMAs only (`map_shared_frames` + [`AddressSpace::set_vmo`]):
     /// the VFS's identity of the VMO whose frames this VMA aliases (0 = none),
@@ -1493,6 +1493,34 @@ impl AddressSpace {
     /// Returns `true` on success, `false` if the VMA table is full or the range
     /// overlaps an existing VMA.
     pub fn map_lazy(&mut self, virt: usize, size: usize, flags: PageFlags, is_shared: bool) -> bool {
+        self.map_lazy_obj(virt, size, flags, is_shared, None)
+    }
+
+    /// Map the System V segment `seg`, all of it, at `virt`: a shared [`map_lazy`](Self::map_lazy) of an object that
+    /// is already there. `prot` as for [`set_prot`](Self::set_prot).
+    pub fn map_shm(&mut self, virt: usize, size: usize, flags: PageFlags, prot: u32, seg: crate::shmem::ShmMap) -> bool {
+        if !self.map_lazy_obj(virt, size, flags, true, Some(seg)) { return false; }
+        self.set_prot(virt, prot);
+        true
+    }
+
+    /// The next piece, at most `max` bytes, of the System V attachment made at `addr`: `(object, start, length)`. A piece
+    /// belongs to it when it lies where that attachment had put its page (Linux `shmdt`). `of`: only this object.
+    pub fn shm_piece(&self, addr: usize, max: usize, of: Option<&alloc::sync::Arc<crate::shmem::ShmObj>>)
+        -> Option<(alloc::sync::Arc<crate::shmem::ShmObj>, usize, usize)> {
+        let mut best: Option<&VmaRegion> = None;
+        for r in self.regions.iter().flatten() {
+            let Some(m) = r.shm.as_ref() else { continue };
+            if m.sysv().is_none() || r.start.checked_sub(r.shm_pgoff * PAGE_SIZE) != Some(addr) { continue; }
+            if of.map_or(false, |o| !alloc::sync::Arc::ptr_eq(o, m)) { continue; }
+            if best.map_or(true, |b| r.start < b.start) { best = Some(r); }
+        }
+        let r = best?;
+        let obj: &alloc::sync::Arc<crate::shmem::ShmObj> = r.shm.as_ref()?;
+        Some((obj.clone(), r.start, (r.end - r.start).min(max)))
+    }
+
+    fn map_lazy_obj(&mut self, virt: usize, size: usize, flags: PageFlags, is_shared: bool, obj: Option<crate::shmem::ShmMap>) -> bool {
         if size == 0 { return note_fail(FAIL_ZERO_SIZE); }
 
         let slot = match self.alloc_vma_slot() {
@@ -1528,7 +1556,7 @@ impl AddressSpace {
             written:   Vec::new(),
             // Shared: one object for every mapping this VMA will ever be
             // forked or split into (see `crate::shmem`).
-            shm:       if is_shared { Some(crate::shmem::ShmObj::new()) } else { None },
+            shm:       if obj.is_some() { obj } else if is_shared { Some(crate::shmem::ShmMap::new(crate::shmem::ShmObj::new())) } else { None },
             shm_pgoff: 0,
             vmo: 0,
             fa: FaState::default(),
@@ -2249,6 +2277,8 @@ impl AddressSpace {
         // Shared anonymous memory: the page is the object's, whichever
         // mapping (in whichever process) touched it first.
         if let Some(obj) = region.shm.as_ref() {
+            // Behind the end of a System V segment (a mapping mremap made longer).
+            if !obj.covers(region.shm_pgoff + page_idx) { return FaultPlan::Done(Fault::Bus); }
             let phys = match obj.get_or_alloc(region.shm_pgoff + page_idx) {
                 Some(p) => p,
                 None    => return FaultPlan::Done(Fault::Oom),
@@ -4513,6 +4543,8 @@ pub struct VmaStat {
     pub vmo: u64,
     /// A device aperture.
     pub device: bool,
+    /// A System V segment: its key and identifier.
+    pub sysv: Option<(i32, i32)>,
 }
 
 /// `map_flags` bit (kernel-private, like [`MAP_EOF_SIGBUS`]): an eager VMA
@@ -4940,6 +4972,7 @@ impl AddressSpace {
                     file_cap: if is_file_backed(r.file_cap) { r.file_cap } else { 0 },
                     vmo: r.vmo,
                     device: r.file_cap == usize::MAX,
+                    sysv: r.shm.as_ref().and_then(|m| m.sysv()).map(|s| (s.key, s.id.load(Ordering::Relaxed))),
                     ..VmaStat::default()
                 }, true),
             };

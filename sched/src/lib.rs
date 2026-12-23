@@ -2520,6 +2520,9 @@ pub fn current_tgid() -> Pid {
     tgid_of(current_pid())
 }
 
+/// The thread group this CPU runs, without a lock; 0 in the scheduler's own context.
+pub fn cached_tgid() -> Pid { CURRENT_TGID[unsafe { cpu_id() }].load(Ordering::Relaxed) }
+
 pub fn ticks() -> u64 {
     TIMER_TICKS.load(Ordering::Relaxed)
 }
@@ -4667,6 +4670,8 @@ pub mod poll_class {
     pub const SYSFS: u32 = 32;
     /// A module-served character device with keyed polls (`kapi_chrdev_wake`), indexed by the VFS open id.
     pub const CHRDEV: u32 = 33;
+    /// A thread that waits in semop, msgsnd or msgrcv, indexed by its tid.
+    pub const SYSVIPC: u32 = 34;
 }
 
 /// Bumped by every producer whose object's poll tag itself changes (a

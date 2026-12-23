@@ -73,7 +73,7 @@ fn on_ns_gone(id: sched::ns::NsId) {
 
 /// Install the hook (once, from the daemon's start).
 pub(crate) fn init() {
-    sched::ns::set_ns_gone_hook(on_ns_gone);
+    sched::ns::add_ns_gone_hook(on_ns_gone);
     sched::ns::set_lo_hook(set_lo);
     sched::ns::set_ifnames_hook(ifnames);
 }
