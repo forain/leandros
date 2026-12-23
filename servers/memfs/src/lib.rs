@@ -192,6 +192,7 @@ const SEAL_SHRINK: u32 = 2;
 const SEAL_GROW: u32 = 4;
 const SEAL_WRITE: u32 = 8;
 const SEAL_FUTURE_WRITE: u32 = 0x10;
+const SEAL_EXEC: u32 = 0x20;
 const SEAL_KNOWN: u32 = 0x3f;
 
 fn gen_of(ino: u64) -> u32 { ((ino as u32) ^ ((ino >> 32) as u32)) | 1 }
@@ -606,6 +607,7 @@ impl InodeOps for MemFs {
             }
             let old = n.attr.size;
             if sa.mask & sa::SIZE != 0 && n.seals != 0 && ((sa.size < old && n.seals & SEAL_SHRINK != 0) || (sa.size > old && n.seals & SEAL_GROW != 0) || (sa.size != old && n.seals & SEAL_WRITE != 0)) { return Err(EPERM); }
+            if sa.mask & sa::MODE != 0 && n.seals & SEAL_EXEC != 0 && (n.attr.mode ^ sa.mode) & 0o111 != 0 { return Err(EPERM); }
             let first_gone = (sa.size + PG - 1) / PG;
             if sa.mask & sa::SIZE != 0 && sa.size < old {
                 let nn = s.nodes.get_mut(&ino.0).unwrap();
@@ -1242,7 +1244,9 @@ impl fscore::fast::FastFs for MemFast {
         let mut s = m.fs.st.lock();
         let Some(n) = s.nodes.get_mut(&ino) else { return -9 };
         if n.seals & SEAL_SEAL != 0 { return -1; }
-        n.seals |= bits;
+        // Linux: sealing an executable file's execute bits seals its contents too (W^X).
+        let implied = if bits & SEAL_EXEC != 0 && n.attr.mode & 0o111 != 0 { SEAL_SHRINK | SEAL_GROW | SEAL_WRITE | SEAL_FUTURE_WRITE } else { 0 };
+        n.seals |= bits | implied;
         0
     }
     fn deny_map(&self, port: u32, file_id: u64, shared_write: bool) -> bool {

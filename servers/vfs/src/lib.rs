@@ -399,7 +399,7 @@ struct TmpVmo {
     /// Logical file size in bytes (EOF). Mirrored into `TmpFileEntry.len` so
     /// fstat/lseek/poll — which read `entry.len` — stay correct unchanged.
     len:  usize,
-    /// `F_SEAL_*` bits. Only `F_SEAL_SHRINK` is enforced (in ftruncate).
+    /// `F_SEAL_*` bits: enforced by write, ftruncate, mmap, chmod (`F_SEAL_EXEC`) and `F_ADD_SEALS` itself.
     seals: u32,
     /// Seals are only permitted on memfd inodes; also gates `F_GET_SEALS`.
     is_memfd: bool,
@@ -1014,6 +1014,12 @@ pub fn vmo_debug_probe(idx: usize) -> Option<(usize, usize, u64, usize)> {
 pub fn memfd_seals_of(idx: usize) -> u32 {
     let vmos = TMP_VMOS.lock();
     match vmos[idx].as_ref() { Some(v) if v.is_memfd => v.seals, _ => 0 }
+}
+
+/// `F_SEAL_EXEC` of the pool memfd in slot `idx`: a chmod from mode `old` to `new` that changes an execute bit is EPERM
+/// (Linux `shmem_setattr`). Under TMP_FILES, which `F_ADD_SEALS` holds too.
+fn exec_sealed(idx: usize, old: u32, new: u32) -> bool {
+    (old ^ new) & 0o111 != 0 && memfd_seals_of(idx) & F_SEAL_EXEC != 0
 }
 
 /// Mark the tmpfs inode behind `fd` as a memfd: create an empty seal-capable
@@ -14514,14 +14520,13 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
             if arg > PIPE_RING_SIZE { err_reply(-22) } // EINVAL
             else { val_reply(PIPE_RING_SIZE as u64) }
         }
-        // memfd seals (K1). Only permitted on a memfd inode; F_SEAL_SHRINK is
-        // the only bit enforced (in handle_ftruncate). Other bits are accepted
-        // and stored but not acted on (F_SEAL_WRITE/GROW/SEAL out of scope).
+        // memfd seals (K1). Only permitted on a memfd inode.
         F_ADD_SEALS => {
             let kind = tbl.fds[fd].kind;
             let _held = FileRef::new(tbl.fds[fd], tbl.multi); // seals are for ever: never on another file
             drop(tbls);
             if let VnodeKind::TmpFile { idx, .. } = kind {
+                let tmp = TMP_FILES.lock(); // no chmod meanwhile
                 let mut vmos = TMP_VMOS.lock();
                 match vmos[idx].as_mut() {
                     Some(vmo) if vmo.is_memfd => {
@@ -14529,7 +14534,11 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
                         // set; unknown bits are EINVAL.
                         if arg as u32 & !F_SEAL_KNOWN != 0 { return err_reply(-22); }
                         if vmo.seals & F_SEAL_SEAL != 0 { return err_reply(-1); } // EPERM
-                        vmo.seals |= arg as u32; ok_reply()
+                        // Linux: sealing an executable file's execute bits seals its contents too (W^X).
+                        let implied = if arg as u32 & F_SEAL_EXEC != 0 && tmp[idx].mode as u32 & 0o111 != 0 {
+                            F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE
+                        } else { 0 };
+                        vmo.seals |= arg as u32 | implied; ok_reply()
                     }
                     _ => err_reply(-22), // EINVAL — not a memfd
                 }
@@ -18498,6 +18507,7 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool) -> Message {
                 let om = tmp_meta(&tmp[owner]);
                 if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
                 let mode = xattr::chmod_filter_mode_c(&cred, &om, mode);
+                if exec_sealed(owner, om.mode as u32, mode) { return err_reply(-1); }
                 tmp[owner].mode = mode & 0o7777;
                 tmp_acl_chmod_sync(&mut tmp, owner, mode);
                 tmp_touch_ctime(&mut tmp[owner]);
@@ -18583,6 +18593,7 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
             let om = tmp_meta(&tmp[owner]);
             if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
             let mode = xattr::chmod_filter_mode_c(&cred, &om, mode);
+            if exec_sealed(owner, om.mode as u32, mode) { return err_reply(-1); }
             tmp[owner].mode = mode & 0o7777;
             tmp_acl_chmod_sync(&mut tmp, owner, mode);
             tmp_touch_ctime(&mut tmp[owner]);

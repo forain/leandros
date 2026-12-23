@@ -20383,6 +20383,21 @@ fn sys_inotify_rm_watch(fd: usize, wd: usize) -> isize {
 
 /// memfd_create(name_ptr, flags) → writable anonymous fd backed by a TmpFile.
 fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
+    const MFD_NOEXEC_SEAL: usize = 8;
+    const MFD_EXEC: usize = 0x10;
+    // MFD_CLOEXEC, MFD_ALLOW_SEALING, MFD_HUGETLB (ordinary pages here) with its size field.
+    const MFD_KNOWN: usize = 1 | 2 | 4 | MFD_NOEXEC_SEAL | MFD_EXEC | 0x3f << 26;
+    let flags = flags as u32 as usize;
+    if flags & !MFD_KNOWN != 0 || flags & 4 == 0 && flags >> 26 != 0 { return -22; }
+    if flags & (MFD_NOEXEC_SEAL | MFD_EXEC) == MFD_NOEXEC_SEAL | MFD_EXEC { return -22; }
+    // MFD_NOEXEC_SEAL: not executable, and sealed so that it stays that way.
+    let noexec = flags & MFD_NOEXEC_SEAL != 0;
+    let mode = if noexec { 0o666u64 } else { 0o777 };
+    let sealed = |fd: isize| {
+        const F_ADD_SEALS: usize = 1033;
+        const F_SEAL_EXEC: usize = 0x20;
+        if noexec { let _ = sys_fcntl(fd_handle(fd as usize), F_ADD_SEALS, F_SEAL_EXEC); }
+    };
     vfs::exe_pin_gc(0); // release memfd-exe pins of tasks that moved on
     // A memfd must be a DISTINCT anonymous inode every call, even when two calls
     // pass identical names (Linux semantics — the name is only a debug label).
@@ -20418,10 +20433,11 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
         const O_TMPFILE_RDWR: u64 = 0o20200000 | 0x2; // __O_TMPFILE | O_DIRECTORY | O_RDWR
         let mut p = [0u8; 40];
         p[..root.len()].copy_from_slice(root.as_bytes());
-        let msg = make_vfs_msg(vfs::VFS_OPEN, &[p.as_ptr() as u64, O_TMPFILE_RDWR, 0o777u64]);
+        let msg = make_vfs_msg(vfs::VFS_OPEN, &[p.as_ptr() as u64, O_TMPFILE_RDWR, mode]);
         let fd = vfs_reply_val(&vfs::handle(&msg, pid));
         if fd >= 0 {
             vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)]);
+            sealed(fd);
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             return fd;
         }
@@ -20451,7 +20467,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
                                        // no O_TRUNC (which a sealed reopen would
                                        // reject). O_RDWR keeps the wl_shm
                                        // read()-coherence path legal (K1).
-            0o777u64, // Linux memfd inodes are 0777 (exec of a memfd needs x)
+            mode, // Linux memfd inodes are 0777 (exec of a memfd needs x)
         ]);
         let fd = vfs_reply_val(&vfs::handle(&msg, pid));
         if fd == EEXIST {
@@ -20462,6 +20478,7 @@ fn sys_memfd_create(name_ptr: usize, flags: usize) -> isize {
             // Mark the inode as a memfd: creates an empty seal-capable VMO so the
             // file is genuinely shareable and F_ADD_SEALS/F_GET_SEALS are honored.
             vfs::mark_memfd(pid, fd as usize, &name[..name.len().min(32)]);
+            sealed(fd);
             if flags & 1 != 0 { let _ = sys_fcntl(fd_handle(fd as usize), 2 /*F_SETFD*/, 1); } // MFD_CLOEXEC
             // [GAP2] Name the memfd, its owner pid and its tmpfs slot, so every
             // later [G2*] line can be attributed to a process and a pool. Also
