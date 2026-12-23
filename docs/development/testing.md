@@ -57,7 +57,7 @@ Not suites but test tools the lanes added:
 
 Programs link against **static musl** (the `MUSL_LINKED` list in `scripts/build-userland.sh`) for full POSIX behaviour (real `pthread`/`errno`/`sigaction`/`epoll`), against the lighter `leandros-libc` shim for `no_std` Rust programs, or against **musl** for ported software. `spawnwedge` and `killmt` are std/musl crates with their own `build.sh`, because they must exercise musl's own `pthread_create`/`fork` protocol.
 
-`nettest`, `udptest` and `syscalltest` are deliberately C: the same source builds for a Linux host (`cc nettest.c`) and for LeandrOS (`scripts/toolchain/<arch>-linux-musl-cc -static`), so every expectation is checked against a real Linux kernel first. They are the only C tests in the tree (`privtest` is Rust, a no_std crate on static musl like `exectest`); new tests are Rust ([conventions](conventions.md#rust-only)).
+`nettest`, `udptest` and `syscalltest` are deliberately C: the same source builds for a Linux host (`cc nettest.c`) and for LeandrOS (`scripts/toolchain/<arch>-linux-musl-cc -static`), so every expectation is checked against a real Linux kernel first. More tests in `userland/` are C for the same reason (`tcpresv`, `tcpstream`, `bpftest`, `brtest`, `camtest` and others); `privtest` is Rust, a no_std crate on static musl like `exectest`. New tests are Rust ([conventions](conventions.md#rust-only)).
 
 Some suites need particular conditions:
 
@@ -81,7 +81,7 @@ It boots, logs in as root on the serial console and runs each command through th
 
 | Suite | Commands |
 |---|---|
-| `regress` (default) | `sigtest`, `sigtest2`, `memtest`, `scmtest`, `polltest`, `fdmaxtest`, `pipebw`, `forktest`, `shmtest`, `exectest`, `pthreadtest`, `epolltest`, `timertest`, `jobtest`, `waittest`, `sigchldtest`, `vfstest`, `nettest`, `udptest`, `pcachetest`, `procmax`, `syscalltest`, `chroottest`, `netctltest`, `pstest`, `sudotest`, `nmtest --quick` (mock), host `sshsmoke.py`, and last host `wifisimtest.py` (it reboots into its own VM) |
+| `regress` (default) | About 250 commands (`--list` prints them), among them `sigtest`, `sigtest2`, `memtest`, `scmtest`, `polltest`, `fdmaxtest`, `pipebw`, `forktest`, `shmtest`, `exectest`, `pthreadtest`, `epolltest`, `timertest`, `jobtest`, `waittest`, `sigchldtest`, `vfstest`, `nettest`, `udptest`, `pcachetest`, `procmax`, `syscalltest`, `chroottest`, `netctltest`, `pstest`, `sudotest`, `nmtest --quick` (mock), host `sshsmoke.py`, and last host `wifisimtest.py` (it reboots into its own VM) |
 | `net-e2e` | `netctltest`, `nmtest` (mock, full and `--ro`), host `nmrealtest.py` and host `netroamtest.py` (each in its own boot) |
 | `net`, `udp`, `procps`, `netctl` | `nettest`, `udptest`, `pstest`, `netctltest` alone |
 | `wifisim`, `netroam` | `wifisimtest.py`, `netroamtest.py` alone |
@@ -101,7 +101,7 @@ Suites added since 2026-10-18 (all in `SUITES` of `runtests.py`, or commands in 
 | `pstest` (`test_kthread_exit`) | pid 1 stays init, returning kernel threads leave no process behind |
 | `schedstress short`, `futextest` | Scheduler stress; futex lost-wake guard |
 | `kexec -l â€¦ && kexec -u` (regress); `kexectest`; suites `kexecfdt`, `kexecblk` | Load/unload smoke; chained kexec generations (`kexecfdt` leaves the VM kexec'd gen0..gen4 and checks the FDT block is returned); kexec with the root on a block module |
-| `f2fscptest`, `f2fscrashtest` (`--linux`: knob `f2fs.lxchain=1`, crashed image recovered by Linux on the box + `fsck.f2fs`; suite `f2fscrashlx`, opt-in), `f2fsfulltest`, `f2fsorphantest`, `f2fsgctest` (`.py`) | f2fs checkpoint, power-cut, near-full, orphan and GC behaviour; `F2FS_TEST_LEGACY=1` selects the old-format fixture where one remains |
+| `f2fscptest`, `f2fscrashtest` (`--linux`: knob `f2fs.lxchain=1`, crashed image recovered by Linux on the box + `fsck.f2fs`; suite `f2fscrashlx`, opt-in), `f2fsfulltest`, `f2fsorphantest`, `f2fsgctest` (`.py`) | f2fs checkpoint, power-cut, near-full, orphan and GC behaviour |
 | `blkslow`, `blkmany`, `blkfault`, `nvmefault`, `nvmeebs`, `rootpick`, `stdev`, `pcibridge` | Block layer: slow media, many devices, injected faults, NVMe reset after a timeout, Amazon EBS quirks (`nvmeebs`: by-id links, auto-writable root disk, 300 s stall cap), the root not depending on virtio probe order, two disks cloned from one image (`stdev`: distinct device identity), PCI-PCI bridge chains on AArch64 |
 | `nitrox86` | x86_64 on an EC2 Nitro-like platform: no PIT, HPET, i8042 or display device (serial only); `/bin/timertest` plus a check that the TSC frequency came from CPUID/kvmclock and the PIT was seen absent |
 | `nitrolevel` | as `nitrox86` with KVM CPUID level capped at 0xd (no leaves 0x15/0x16): the TSC rate must come from kvmclock and the guest clock must agree with the host within 0.1 % (skips without KVM) |
@@ -118,7 +118,7 @@ Added in the 2026-11-11 to 11-17 wave:
 
 | Suite or command | What it guards |
 |---|---|
-| `slow` (group) | The long host tests kept out of the ten-minute `regress`: `f2fsorphantest`, `f2fscptest`, `f2fscrashtest`, `pagecache-crashtest`, `usbunplugtest`, `powerctltest`, `f2fsfulltest` (and `trialwatchtest`, which the full `regress` also runs, scheduled first). Each has its own timeout (`HOST_TIMEOUTS` in `runtests.py`) because a single 300 s default either killed them or hid a hang. Gate with `--suite slow` |
+| `slow` (group) | The long host tests in one list; some of them are now in `regress` too: `f2fsorphantest`, `f2fscptest`, `f2fscrashtest`, `pagecache-crashtest`, `usbunplugtest`, `powerctltest`, `f2fsfulltest` and `trialwatchtest`. Each has its own timeout (`HOST_TIMEOUTS` in `runtests.py`) because a single 300 s default either killed them or hid a hang. Gate with `--suite slow` |
 | `virgl` (group) and `audio-session`, `video`, `clickmove`, `udevhot`, `coreutils` | `host:virglsessiontest.py <name>`: each boots a virgl COSMIC session of its own and checks one thing (audio reaching the sink, video playback, a click moving the pointer, a hot-plugged device, a brush guest running coreutils). `virgl` runs the first four |
 | `gpuev`, `gpuevneg` | `host:virglsessiontest.py <name>`: per-process proof that the COSMIC desktop is drawn by the GPU. For the greeter, compositor, panel, notifications, OSD, Files, Store and Terminal it asks for a hardware Mesa driver, an open DRM node (`/proc/<pid>/fd`) and, where the process logs one, a virgl/Venus renderer name; a missing process or a software rasteriser fails. `gpuevneg` adds one Files window forced onto tiny-skia and passes only if that process alone is red. The panel applets are tiny-skia only and are listed, not failed. |
 | `cosmicapk` | The COSMIC packages from the Alpine lock: icons resolve, a per-device machine-id, `apk upgrade` leaves our packages alone, packages whose files the image replaces can be reinstalled. Needs the network. |
@@ -152,7 +152,7 @@ Added in the 2026-11-28 to 12-06 wave (suite names as in `SUITES`; "opt-in" suit
 | `blkpgreg` | `blkpgtest`: `BLKRRPART` and BLKPG add/delete make a partition mountable by `/dev` name, `LABEL=` and `PARTUUID=` |
 | `ssh` (parts) and `sshwhole` | `sshsmoke.py` split into six phase groups that run as separate commands, so no shard waits on one 20-minute suite; `sshwhole` is the unsplit run. Likewise `trialwatch` (setup, blip, loss, promote) and `f2fsckpt` (count, plain, cfg). Every case runs once across the parts; a part is scheduled by its share of the unsplit run's recorded duration until it has its own record |
 | `v4l2comp`, `vdec`, `uvc` | `v4l2-compliance` (Alpine `v4l-utils`) against the `vdec-test` node with asynchronous jobs; `vdec` (`vdectest` and the UVC probe) covers the V4L2 m2m framework (stateful and stateless nodes, media controller, `EXPBUF`, events) and `uvc` a fake UVC camera (`uvc.fake=1`) through the real capture path. `jobtest` restores the terminal after each case and bounds its `WCONTINUED` poll |
-| `kvm`, `kvmv2`, `kvmvhe`, `kvmmte`, `kvmgate` | The aarch64 KVM implementation, which exists only in kernels built with `CONFIG_KVM=y` (default off): `kvmtest all` on a GICv3 or GICv2 machine, the VHE variant, and guest MTE. `kvmgate` is the merge-queue meta-suite (`kvm`, `kvmv2`, `kvmvhe`) with a `CONFIG_KVM` preflight; run it as `RG_KCFG=kvm regress3.sh <ref> aarch64` ([workflow.md](workflow.md#locks-the-regress-farm-and-lane-discipline)). EL2 exists for the guest only under TCG (`virtualization=on`), so HVF and KVM hosts skip |
+| `kvm`, `kvmv2`, `kvmvhe`, `kvmmte`, `kvmgate` | The aarch64 KVM implementation, which exists only in kernels built with `CONFIG_KVM=y` (off by default on aarch64): `kvmtest all` on a GICv3 or GICv2 machine, the VHE variant, and guest MTE. `kvmgate` is the meta-suite (`kvm`, `kvmv2`, `kvmmte`, `kvmvhe`) with a `CONFIG_KVM` preflight; run it as `fleet run <sha> --arch aarch64 --kcfg kvm --suite kvmgate` ([workflow.md](workflow.md#locks-the-regress-farm-and-lane-discipline)). EL2 exists for the guest only under TCG (`virtualization=on`), so HVF and KVM hosts skip |
 | `kvmqemu`, `kvmqemuv2`, `kvmqemumig` | Opt-in: unmodified QEMU with `-accel kvm` inside the guest runs an Alpine guest (two vCPUs, virtio over MSI-X); `kvmqemumig` is only the save and restore (migrate to a file and back) case. Needs `CONFIG_KVM=y` and network for `apk` |
 | `el2boot`, `kexecel2` | A non-KVM kernel entered at EL2 with E2H set and the MMU on must boot and drop to EL1; the EL2 stub hands EL2 down kexec chains (`kexecel2`, TCG with `virtualization=on`, a KVM-sibling build) |
 | `kexectryboot` | A kexec-started kernel ignores an inherited `leandros.tryboot=1` (no deadline reset); `kexec --reuse-cmdline` drops it |
@@ -175,12 +175,10 @@ Test boots run with `ksync.atomic_sleep=strict` (Linux's `CONFIG_DEBUG_ATOMIC_SL
 - *The prompt is found under kernel log lines.* A prompt glued to a timestamped kernel line (`[   26.096999] [USB-MSC] ...`, any tag, any case) used to hide it, so the driver waited out a 3 s timeout per command; that looked like an echo stall on x86-64 and was the harness.
 - *Arch-only host suites skip* on the other architecture instead of failing, and `runtests` re-boots its VM after a host script that booted its own.
 - *Lines the harness parses are written with one `write()` each* (init's status and reboot-request lines), so another writer cannot splice into them. Splicing was the real cause of two sightings once read as lost output: an aarch64 diagnostic that bypassed the console lock ("lost console line") and long x86-64 console lines, which are now staged and written whole up to 2048 bytes.
-- *Output is line-buffered* and the box farm's runs are detached, so a dead waiter loses nothing (see [workflow](workflow.md#locks-the-regress-farm-and-lane-discipline)).
+- *Output is line-buffered* and farm runs do not depend on the waiting client (see [workflow](workflow.md#locks-the-regress-farm-and-lane-discipline)).
 - `ffsession.py --noterm` skips the cosmic-term step, which the session tests (`blanktest`, `portalshot`, the virgl suites) do not need and which was their main flake; `ffsession` runs under an inner time budget and prints `DIAG` lines (serial tail, `steps.json`) when it is killed, so a timeout carries its own evidence.
 
 Known flakes (re-run once under the lock before investigating): the `nettag2test` wake-count cases, `sigtest timed_wait_stop_resumes_remainder`, `timertest realtime_is_not_uptime`, `scmtest tcp_connect_refused`, `sshsmoke ssh_hostkey`. A wedged `socket_vmnet` bridge (one stalled VM deafens the others) makes `runtests` fall back to SLIRP.
-
-The graphical session has its own tests
 
 `portalshottest.py <arch> [tag]` (suite `portalshot`, also in `regress`) boots the same session, then as `leandro` runs `leandros-sysbus portal screenshot 90`: it grants the PermissionStore "screenshot" permission (otherwise the portal waits on an Access dialog nobody answers) and requires Screenshot response 0 and a non-empty PNG. About 1.5 min per arch.
 
@@ -194,7 +192,7 @@ Integration verification of a wave runs the full battery on both architectures â
 
 ## Suites added in December 2026
 
-Keys of `SUITES` in `runtests.py` (the earlier suites are above). `runtests.py --list` prints the keys, `--only FILE` runs the commands of a file and `--skip FILE` drops the commands it lists; both filters apply after suite expansion. A suite that runs zero commands looks like a pass, so check the count when you pass a key; the key is a `runtests` suite name (`kmodsuite`), not a `host:*.py` script.
+Keys of `SUITES` in `runtests.py` (the earlier suites are above). The help text (`runtests.py --help`) describes most keys. `--list` prints the expanded commands and boots nothing, `--only FILE` keeps only the commands listed in a file and `--skip FILE` drops them; both filters apply after suite expansion. A suite that runs zero commands looks like a pass, so check the count when you pass a key; the key is a `runtests` suite name (`kmodsuite`), not a `host:*.py` script.
 
 | Key | What it guards |
 |---|---|
@@ -218,7 +216,7 @@ Keys of `SUITES` in `runtests.py` (the earlier suites are above). `runtests.py -
 
 A host machine does not have to be Linux: `runtests` failure evidence works on macOS (no `/proc/loadavg`, BSD `ps`), `wdttest.py` takes `WDT_HOST_TARGET` and `WDT_CARGO_TARGET_DIR` so its host-logic `cargo test` runs natively on a Mac, and `imgclone` uses `/bin/cp -c` there so a gnubin `PATH` does not turn APFS clones into dense copies.
 
-`runtests.py` also changed in December 2026: it cleans its output directory at start and merges the shard results into one top-level `results.txt` (no stale FAIL line beside a PASS); a host test that times out gets `TERM` so its cleanup stops its VM, and a VM leaked by a previous test is reaped before the next one; `LEANDROS_RUN_CMDLINE` exports the run's extra kernel command line to host tests (a suite that needs a different desktop setting boots a private image). New guards include kernel stack guard and race tests, a USB flush test, a wait/reap suite and a block-layer batch test; `runtests.py --list` has the keys. [farmvm](farmvm.md) describes the big KVM guest that hosts aarch64 shards.
+`runtests.py` also changed in December 2026: it cleans its output directory at start and merges the shard results into one top-level `results.txt` (no stale FAIL line beside a PASS); a host test that times out gets `TERM` so its cleanup stops its VM, and a VM leaked by a previous test is reaped before the next one; `LEANDROS_RUN_CMDLINE` exports the run's extra kernel command line to host tests (a suite that needs a different desktop setting boots a private image). New guards include kernel stack guard and race tests, a USB flush test, a wait/reap suite and a block-layer batch test. [farmvm](farmvm.md) describes the big KVM guest that hosts aarch64 shards.
 
 ## Fresh images
 
