@@ -48,6 +48,55 @@ pub fn check<F: Read + Seek>(disk: &mut F, g: &Gpt) -> Check {
     c
 }
 
+/// What gate W1 says.
+#[derive(Debug, PartialEq)]
+pub enum Verdict { NotApplicable(String), Pass(String), Refuse(String) }
+
+/// `target`: the disk to install on. `esp`: does an ESP of it hold Windows' boot manager? That Windows may live on another
+/// disk, so then `others` counts too: every other disk by name, or why it could not be looked at.
+pub fn verdict(target: &Check, esp: Result<bool, String>, others: &[(String, Result<Check, String>)]) -> Verdict {
+    let mut problems = target.problems.clone();
+    let mut clean = target.clean;
+    let boots = match esp {
+        Ok(b) => b,
+        Err(e) => { problems.push(format!("cannot tell whether Windows starts from this disk ({e})")); false }
+    };
+    if boots {
+        for (name, r) in others {
+            match r {
+                Ok(c) => {
+                    clean += c.clean;
+                    problems.extend(c.problems.iter().map(|p| format!("{name} {p}")));
+                }
+                Err(e) => problems.push(format!("{name} cannot be checked for Windows ({e})")),
+            }
+        }
+        if clean == 0 && problems.is_empty() {
+            problems.push("the ESP holds Windows' boot manager, but no disk has a Windows volume, so it is unknown whether that Windows is \
+                           hibernated; connect its disk, or remove EFI/Microsoft from the ESP if that Windows is gone".into());
+        }
+    }
+    if !problems.is_empty() {
+        Verdict::Refuse(problems.join("; "))
+    } else if clean > 0 {
+        Verdict::Pass(format!("{clean} NTFS volume(s), clean, not hibernated, not encrypted"))
+    } else {
+        Verdict::NotApplicable("no Windows volume on this disk".into())
+    }
+}
+
+/// [`check`] for a disk that may have no GPT: a Windows started by UEFI is never on one of those.
+pub fn check_other<F: Read + Seek>(disk: &mut F, ss: u64, size: u64) -> Result<Check, String> {
+    let mut s0 = vec![0u8; ss.max(512) as usize];
+    disk.seek(SeekFrom::Start(0)).and_then(|_| disk.read_exact(&mut s0)).map_err(|e| e.to_string())?;
+    match Gpt::read(disk, ss, size / ss) {
+        Ok(g) => Ok(check(disk, &g)),
+        // A protective entry: there should be a GPT.
+        Err(e) if s0[510..512] == [0x55, 0xAA] && (0..4).any(|i| s0[446 + 16 * i + 4] == 0xEE) => Err(format!("damaged GPT: {e}")),
+        Err(_) => Ok(Check::default()),
+    }
+}
+
 /// Ok(true): NTFS, clean, Windows is shut down. Ok(false): some other file system.
 fn volume<F: Read + Seek>(disk: &mut F, base: u64, len: u64) -> Result<bool, String> {
     let mut bs = [0u8; 512];
@@ -140,6 +189,38 @@ mod tests {
         for (i, want) in ["hibernated", "chkdsk", "another volume", "BitLocker", "cannot check", "dynamic", "dynamic", "Storage Spaces"].iter().enumerate() {
             assert!(c.problems[i].starts_with(&format!("p{}", i + 1)) && c.problems[i].contains(want), "{i}: {}", c.problems[i]);
         }
+    }
+
+    #[test]
+    fn windows_on_another_disk_counts() {
+        let c = |clean, p: &[&str]| Check { clean, problems: p.iter().map(|s| s.to_string()).collect() };
+        let other = |r| [("sdb".to_string(), r)];
+        let refuses = |v: Verdict, want: &str| matches!(&v, Verdict::Refuse(m) if m.contains(want)) || panic!("{v:?}");
+        // Only an ESP that starts Windows makes the other disks count.
+        assert!(matches!(verdict(&c(0, &[]), Ok(false), &other(Ok(c(0, &["p2: hibernated"])))), Verdict::NotApplicable(_)));
+        assert!(refuses(verdict(&c(0, &[]), Ok(true), &other(Ok(c(0, &["p2: hibernated"])))), "sdb p2: hibernated"));
+        assert!(refuses(verdict(&c(1, &[]), Ok(true), &other(Ok(c(1, &["p2: hibernated"])))), "sdb p2: hibernated"));
+        assert!(matches!(verdict(&c(0, &[]), Ok(true), &other(Ok(c(1, &[])))), Verdict::Pass(_)));
+        // Undecided is a refusal.
+        assert!(refuses(verdict(&c(0, &[]), Ok(true), &other(Ok(c(0, &[])))), "unknown whether"));
+        assert!(refuses(verdict(&c(1, &[]), Ok(true), &other(Err("read error".into()))), "sdb cannot be checked"));
+        assert!(refuses(verdict(&c(0, &[]), Err("bad FAT".into()), &[]), "bad FAT"));
+    }
+
+    #[test]
+    fn other_disks_with_and_without_a_gpt() {
+        let (mut d, _) = disk(&[(BASIC_DATA_TYPE, build(&Spec { hiber: header(b"hibr"), ..Default::default() }))]);
+        let len = d.get_ref().len() as u64;
+        assert_eq!(check_other(&mut d, 512, len).unwrap().problems.len(), 1);
+        // Both tables gone, the protective MBR still there.
+        let end = len as usize;
+        d.get_mut()[512..1024].fill(0);
+        d.get_mut()[end - 512..].fill(0);
+        assert!(check_other(&mut d, 512, len).is_err());
+        let mut plain = std::io::Cursor::new(vec![0u8; 1 << 20]);
+        let c = check_other(&mut plain, 512, 1 << 20).unwrap();
+        assert_eq!((c.clean, c.problems.len()), (0, 0));
+        assert!(check_other(&mut std::io::Cursor::new(vec![0u8; 100]), 512, 1 << 20).is_err());
     }
 
     #[test]

@@ -69,7 +69,10 @@ LeandrOS never writes an NTFS volume, a file of Windows or a firmware variable.
 Gate `W1` runs in every dual-boot mode, also next to a Linux that shares the disk with Windows, and refuses when a
 Windows partition is hibernated (Fast Startup, the default "Shut down", counts), marked dirty, encrypted with
 BitLocker, part of a dynamic disk or of Storage Spaces, or cannot be read (`src/ntfs.rs` reads the volume, read only).
-It is `na` on a disk without Windows volumes.
+It is `na` on a disk without Windows volumes. When the disk's ESP holds Windows' boot manager, that Windows may be on
+another disk: all disks are then checked the same way, and the gate also refuses when none has a Windows volume or one
+cannot be read. `shrink` and `repair-esp` have no such gate. `shrink` changes only a Linux ext4 file system and not the
+partition table; `repair-esp` writes our three files to the ESP, so shut Windows down with `shutdown /s /t 0` first.
 
 An ESP without `/loader/entries` but with Windows' boot manager is accepted only with `--windows`: there is no boot
 menu to add LeandrOS to, so no `/loader/entries/leandros.conf` is written, Windows stays the default, and the run

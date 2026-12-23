@@ -120,15 +120,29 @@ impl<'a> Gate<'a> {
     }
 }
 
-/// W1: refuse while a Windows on the disk is not cleanly shut down.
-fn windows_gate(gate: &mut Gate, disk: &mut File, g: &Gpt) {
-    let c = crate::windows::check(disk, g);
-    if !c.problems.is_empty() {
-        gate.fail("W1", "Windows", &c.problems.join("; "));
-    } else if c.clean > 0 {
-        gate.pass("W1", "Windows", &format!("{} NTFS volume(s), clean, not hibernated, not encrypted", c.clean));
-    } else {
-        gate.na("W1", "Windows", "no Windows volume on this disk");
+/// W1: refuse while a Windows on the disk, or one on another disk that starts from this disk's ESP, is not cleanly shut down.
+fn windows_gate(gate: &mut Gate, disk: &mut File, g: &Gpt, target: &str) {
+    use crate::windows::{self, Verdict};
+    let mut boots = Ok(false);
+    for (_, e) in g.used().into_iter().filter(|(_, e)| e.ptype == gpt::ESP_TYPE) {
+        match Dev::open_window(target, e.first * S, (e.last - e.first + 1) * S, false).and_then(|d| esp::probe_shared(&d)) {
+            Ok(p) => if p.has_windows && boots.is_ok() { boots = Ok(true) },
+            Err(er) => boots = Err(format!("the ESP cannot be read: {er}")),
+        }
+    }
+    let mut others = Vec::new();
+    if boots == Ok(true) {
+        for n in crate::disks::whole_disks() {
+            let (dev, size) = (format!("/dev/{n}"), plan::disk_size(&n));
+            if dev == target || size == 0 { continue; } // 0: a card reader without a card
+            let r = File::open(&dev).map_err(|e| e.to_string()).and_then(|mut f| { let ss = lbs(&f); windows::check_other(&mut f, ss, size) });
+            others.push((n, r));
+        }
+    }
+    match windows::verdict(&windows::check(disk, g), boots, &others) {
+        Verdict::Refuse(m) => gate.fail("W1", "Windows", &m),
+        Verdict::Pass(m) => gate.pass("W1", "Windows", &m),
+        Verdict::NotApplicable(m) => gate.na("W1", "Windows", &m),
     }
 }
 
@@ -435,7 +449,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
     // to the shrunk filesystem, which opens the gap the v1a flow below installs into.
     let g_disk = g.clone();
     let mut g = g;
-    windows_gate(&mut gate, &mut disk, &g_disk);
+    windows_gate(&mut gate, &mut disk, &g_disk, &target);
     let mut sessb: Option<crate::shrink::SessB> = None;
     if o.after_shrink {
         match crate::shrink::session_b(&g_disk, &target, o.backup_root.as_deref()) {
@@ -806,7 +820,7 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
     if !gate.failed.iter().any(|f| f == "R2") {
         gate.pass("R2", "disk", "valid GPT (primary = backup), pure protective MBR, nothing mounted");
     }
-    windows_gate(&mut gate, &mut disk, &g);
+    windows_gate(&mut gate, &mut disk, &g, &target);
     // R3: the set, by type GUID and attribute bit 63.
     let set = match find_set(&g) {
         Ok(s) => {

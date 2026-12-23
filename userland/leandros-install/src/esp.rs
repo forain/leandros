@@ -351,7 +351,12 @@ pub fn probe_shared(dev: &Dev) -> io::Result<EspProbe> {
     let root = fs.root_dir();
     let has_entries_dir = root.open_dir("loader/entries").is_ok();
     let has_ours = root.open_dir("EFI/leandros").is_ok() || root.open_file("loader/entries/leandros.conf").is_ok();
-    let has_windows = root.open_file(crate::windows::BOOTMGR).is_ok();
+    // Only "not there" is a no.
+    let has_windows = match root.open_file(crate::windows::BOOTMGR) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
     drop(root);
     drop(fs);
     Ok(EspProbe { fat32, dirty, free_bytes, has_entries_dir, has_ours, has_windows })
