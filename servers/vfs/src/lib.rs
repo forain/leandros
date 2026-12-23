@@ -479,9 +479,10 @@ const _: () = assert!(MAX_TMP_FILES <= 1usize << VMO_ID_IDX_BITS);
 /// A free tmpfs slot, growing the pool when every slot is in use: TMP_VMOS
 /// first (so it always covers every pool slot), then the pool. `None` once
 /// `MAX_TMP_FILES` slots exist and all are in use, or the heap is out of
-/// memory; callers answer ENOSPC / `tmpfs_pool_full` as before. Caller holds
+/// memory, or the calling task's user has its share; callers answer ENOSPC. Caller holds
 /// TMP_FILES and must NOT hold TMP_VMOS (order TMP_FILES -> TMP_VMOS).
 fn tmp_free_slot(tmp: &mut TmpPool) -> Option<usize> {
+    tmp.may_claim(sched::cred::payer()).ok()?;
     if let Some(i) = tmp.free_slot() { return Some(i); }
     let cap = tmp.next_cap()?;
     {
@@ -11463,7 +11464,12 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                             tmp_init_created(&mut tmp, idx, path, m, um, false);
                             VnodeKind::TmpFile { idx, pos: 0, writable: true, ofd: 0 }
                         }
-                        None => { drop(tmp); tmpfs_pool_full(); return err_reply(-28) } // ENOSPC: tmpfs full
+                        None => {
+                            let full = tmp.count() >= MAX_TMP_FILES - tmppool::LIMITS.reserve; // else the user has its share
+                            drop(tmp);
+                            if full { tmpfs_pool_full(); }
+                            return err_reply(-28); // ENOSPC
+                        }
                     }
                 }
                 None => return err_reply(-2), // ENOENT
