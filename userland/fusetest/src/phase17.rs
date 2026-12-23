@@ -72,19 +72,12 @@ unsafe fn daemon10(fd: i32) -> ! {
 unsafe fn child(f: impl FnOnce() -> i32) -> i32 { let p = fork(); if p == 0 { exit(f()); } p }
 unsafe fn bind(src: &[u8], to: &[u8]) -> bool { mount(src.as_ptr(), to.as_ptr(), core::ptr::null(), BIND as _, core::ptr::null()) == 0 }
 
-/// In a mount namespace of its own.
-unsafe fn inside() -> i32 {
+/// In a mount namespace of its own. `m`: the mount(2) of the daemon's file system.
+unsafe fn inside(m: i32) -> i32 {
     if syscall1(SYS_UNSHARE10, NEWNS) != 0 || mount(b"none\0".as_ptr(), b"/\0".as_ptr(), core::ptr::null(), (16384u64 | 1 << 18) as _, core::ptr::null()) != 0 {
         verdict(b"rename10_namespace", false);
         return 1;
     }
-    let dev = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
-    let dp = fork();
-    if dp == 0 { daemon10(dev); }
-    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
-    opts[3] = b'0' + (dev / 100 % 10) as u8; opts[4] = b'0' + (dev / 10 % 10) as u8; opts[5] = b'0' + (dev % 10) as u8;
-    let m = mount(b"ren10\0".as_ptr(), M10.as_ptr(), b"fuse.ren10\0".as_ptr(), 0, opts.as_ptr());
-    close(dev);
     let stage = m == 0 && bind(SRC, b"/tmp/fusemnt10/d/m\0") && there(b"/tmp/fusemnt10/d/m/t\0");
     if !stage { say(b"  stage errno="); num(get_errno() as i64); say(b"\n"); }
     verdict(b"rename10_stage", stage);
@@ -138,7 +131,6 @@ unsafe fn inside() -> i32 {
     go();
     verdict(b"rename10_signal", wait_ms(mv, 5000) == 0);
     verdict(b"rename10_signal_mount_went_along", there(b"/tmp/fusemnt10/d/m/t\0") && !there(b"/tmp/fusemnt10/e/m\0"));
-    kill_child(dp);
     if FAILS != 0 { 1 } else { 0 }
 }
 
@@ -147,9 +139,19 @@ pub unsafe fn phase17() {
     for d in [M10, SRC, ELSE] { mkdir(d.as_ptr(), 0o755); }
     let f = open(b"/tmp/fuse10.src/t\0".as_ptr(), O_RDWR | O_CREAT, 0o644);
     if f >= 0 { close(f); }
-    let p = child(|| { FAILS = 0; inside() });
+    // The daemon's mount is made in the initial namespace, the only one that FUSE can be mounted in; the other one has a copy.
+    let dev = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
+    let dp = fork();
+    if dp == 0 { daemon10(dev); }
+    let mut opts = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
+    opts[3] = b'0' + (dev / 100 % 10) as u8; opts[4] = b'0' + (dev / 10 % 10) as u8; opts[5] = b'0' + (dev % 10) as u8;
+    let m = mount(b"ren10\0".as_ptr(), M10.as_ptr(), b"fuse.ren10\0".as_ptr(), 0, opts.as_ptr());
+    close(dev);
+    let p = child(|| { FAILS = 0; inside(m) });
     let r = wait_ms(p, 90_000);
     if r == -1 { syscall2(SYS_KILL, p as usize, 9); }
     verdict(b"rename10_all", r == 0);
+    umount2(M10.as_ptr(), 2); // MNT_DETACH
+    kill_child(dp);
     unlink(GO.as_ptr());
 }
