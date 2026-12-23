@@ -702,6 +702,24 @@ pub const MAP_NOMAYWRITE: u32 = 1 << 27;
 /// `map_flags` bit (kernel-private): a mapping of a tmpfs/memfd object made through a descriptor that was open for writing.
 /// It counts as a writer of the file until it goes (Linux: the VMA holds the open file).
 pub const MAP_WRITER: u32 = 1 << 25;
+/// `map_flags` bit (kernel-private): nothing but the reservation of a range between two holds of the call that replaces what was there
+/// ([`AddressSpace::set_placeholder`]).
+pub const MAP_PLACEHOLDER: u32 = 1 << 19;
+
+/// Every bit that `map_flags` uses, each once. A new marker goes in here.
+const MAP_BITS: &[u32] = &[
+    MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS, MAP_PLACEHOLDER, MAP_WRITER, MAP_NOMAYWRITE, MAP_NOEXEC_MOUNT, MAP_FILE_COPY,
+    MAP_EOF_SIGBUS, MAP_DONTFORK,
+    1 << 26, // memory a core file leaves out
+];
+const _: () = {
+    let (mut i, mut seen) = (0, 0u32);
+    while i < MAP_BITS.len() {
+        assert!(MAP_BITS[i] != 0 && seen & MAP_BITS[i] == 0, "two markers of map_flags have the same bit");
+        seen |= MAP_BITS[i];
+        i += 1;
+    }
+};
 
 /// What [`AddressSpace::futex_backing`] found at an address.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3503,6 +3521,22 @@ impl AddressSpace {
         }
     }
 
+    /// The VMA starting at `virt`, just made by [`map_lazy`](Self::map_lazy), only keeps the range from other threads: no access
+    /// rights, and never joined to a mapping next to it.
+    pub fn set_placeholder(&mut self, virt: usize) {
+        if let Some(r) = self.starting_at(virt) { r.prot = 0; r.map_flags |= MAP_PLACEHOLDER; }
+    }
+
+    /// Release what is left of the placeholders in `[start, end)`, and nothing that another thread mapped there meanwhile.
+    pub fn drop_placeholders(&mut self, start: usize, end: usize) {
+        let mut at = start;
+        while let Some(e) = self.next_in(&mut at, end) {
+            if !self.regions[e.slot as usize].as_ref().is_some_and(|r| r.map_flags & MAP_PLACEHOLDER != 0) { continue; }
+            let (lo, hi) = (e.start.max(start), e.end.min(end));
+            self.unmap_range(lo, hi - lo);
+        }
+    }
+
     /// Join the private anonymous VMAs in and next to `[start, end)` that touch and differ in nothing but their extent
     /// (Linux's `vma_merge`): after a new mapping, and after an mprotect that made pieces equal again. Without this an
     /// allocator that maps one page at a time (musl's mallocng under rustc) ends with ~25 000 adjacent identical VMAs in
@@ -4586,8 +4620,14 @@ impl AddressSpace {
         self.page_table_root
     }
 
+    /// The program break: the end of the heap.
+    pub fn current_break(&self) -> usize { if self.heap_end != 0 { self.heap_end } else { self.heap_start } }
+
+    /// The heap above `end` (page aligned) was just unmapped.
+    pub fn set_break(&mut self, end: usize) { self.heap_end = end; }
+
     pub fn brk(&mut self, new_end: usize) -> isize {
-        let current_break = if self.heap_end != 0 { self.heap_end } else { self.heap_start };
+        let current_break = self.current_break();
 
         // Query: return the current break without any modification.
         if new_end == 0 { return current_break as isize; }
