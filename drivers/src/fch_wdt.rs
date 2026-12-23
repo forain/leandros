@@ -11,7 +11,11 @@
 //! The probe reads PCI 00:14.0 (the FCH SMBus function, where Linux finds it)
 //! and is inert on anything else: QEMU and Intel boards print one line.
 //! Fed from `sched::set_hw_watchdog_hook` (every 0.5 s on cpu0, IRQ context),
-//! the same place the Pi 5 PM watchdog is fed. A panic stops feeding.
+//! the same place the Pi 5 PM watchdog is fed. A panic stops feeding, and so
+//! does userspace that opened /dev/watchdog and missed its timeout, or a
+//! shutdown that hangs (`sched::wdtdev::kernel_may_feed`). A restart, power-off,
+//! halt or kexec that gets through stops the timer, as Linux's
+//! `watchdog_stop_on_reboot`: the next kernel need not know the watchdog.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use leandros_lib::mmio::{MmioRd, MmioWr};
@@ -29,17 +33,6 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 /// `wdt.fch.hang=<s>` (window test only): cpu0 does `cli; hlt` from the feed hook
 /// that many seconds after boot; the hardware must reset the machine. 0 = off.
 static HANG_AT_S: AtomicU32 = AtomicU32::new(0);
-
-/// Registration seam for the /dev/watchdog framework (lane piwdt:
-/// `sched::wdtdev::set_hw`). Until it is merged nothing implements this.
-pub trait HwWatchdogRegistry {
-    fn set_hw(&self, identity: &'static [u8]);
-}
-
-/// Register the armed watchdog with the framework. No-op when not armed.
-pub fn register_with(r: &dyn HwWatchdogRegistry) {
-    if ARMED.load(Ordering::Acquire) { r.set_hw(IDENTITY); }
-}
 
 pub fn armed() -> bool { ARMED.load(Ordering::Acquire) }
 
@@ -61,6 +54,19 @@ fn map(phys: u64, len: usize) -> Option<usize> {
 /// A panic or fatal stop: stop feeding, the hardware resets after its timeout.
 pub fn panic_begin() { PANICKED.store(true, Ordering::Release); }
 
+/// Stop the timer; true (quiet) also when it never ran. No lock: cpu0 may be
+/// inside a ping (a read, then a write that would start the timer again), so
+/// the pings are switched off first and given time to end.
+pub fn stop() -> bool {
+    let va = WDT_VA.swap(0, Ordering::AcqRel);
+    if va != 0 {
+        let t0 = sched::monotonic_ns();
+        while sched::monotonic_ns().saturating_sub(t0) < 100_000 { core::hint::spin_loop(); }
+        l::stop(&mut Win(va));
+    }
+    true
+}
+
 fn feed_hook() {
     use sched::tryboot_state::{CONFIRMED, HOLD_UNTIL};
     let va = WDT_VA.load(Ordering::Acquire);
@@ -72,11 +78,14 @@ fn feed_hook() {
     }
     let ok = l::may_feed(PANICKED.load(Ordering::Acquire), TRIAL_MIN.load(Ordering::Relaxed),
                          CONFIRMED.load(Ordering::Acquire), sched::monotonic_ns(), HOLD_UNTIL.load(Ordering::Acquire));
-    if ok {
+    let user_ok = sched::wdtdev::kernel_may_feed();
+    if ok && user_ok {
         l::ping(&mut Win(va));
         FED.store(true, Ordering::Relaxed);
     } else if FED.swap(false, Ordering::Relaxed) {
         serial_debug(if PANICKED.load(Ordering::Acquire) { "[WDT] fch: kernel fatal: feeding stopped, hardware reset follows\n" }
+                     else if ok && sched::wdtdev::shutdown_bounded() { "[WDT] fch: the shutdown did not finish in time: feeding stopped, hardware reset follows\n" }
+                     else if ok { "[WDT] fch: userspace missed its /dev/watchdog timeout: feeding stopped, hardware reset follows\n" }
                      else { "[WDT] fch: trial not confirmed past trial.deadline: feeding stopped, hardware reset follows\n" });
         extern "C" { fn klog_flush_stall(); }
         unsafe { klog_flush_stall() }
@@ -118,6 +127,9 @@ pub fn init(cmdline: &str) {
             WDT_VA.store(base, Ordering::Release);
             ARMED.store(true, Ordering::Release);
             sched::set_hw_watchdog_hook(feed_hook);
+            sched::wdtdev::set_hw(IDENTITY);
+            if fired { sched::wdtdev::set_card_reset(); }
+            crate::dma_shutdown::register("fch-wdt", crate::dma_shutdown::Stage::Device, stop);
             if cfg.trial_deadline_min > 0 {
                 serial_line(format_args!("[WDT] fch armed {} s, fed from the timer tick; trial deadline {} min", cfg.timeout_s, cfg.trial_deadline_min));
             } else {

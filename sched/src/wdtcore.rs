@@ -15,6 +15,7 @@ pub const DEFAULT_TIMEOUT_S: u32 = 60;
 pub const MIN_TIMEOUT_S: u32 = 1;
 pub const MAX_TIMEOUT_S: u32 = 65535;
 
+pub const WDIOF_CARDRESET: i32 = 0x0020;
 pub const WDIOF_SETTIMEOUT: u32 = 0x0080;
 pub const WDIOF_MAGICCLOSE: u32 = 0x0100;
 pub const WDIOF_KEEPALIVEPING: u32 = 0x8000;

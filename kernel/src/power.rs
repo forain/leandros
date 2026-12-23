@@ -916,6 +916,8 @@ fn kernel_halt() -> ! {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     drivers::rpi_pm::wdt_stop_nolock();
     #[cfg(target_arch = "x86_64")]
+    drivers::fch_wdt::stop();
+    #[cfg(target_arch = "x86_64")]
     arch_x86_64::power::halt_forever();
     #[cfg(target_arch = "aarch64")]
     arch_aarch64::power::halt_forever();

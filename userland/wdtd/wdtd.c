@@ -1,9 +1,10 @@
 /* wdtd: the /dev/watchdog feeder (lane piwdt), a tiny busybox-`watchdog` equivalent started and
  * supervised by init.
  *
- * On the Raspberry Pi 5 (the PM hardware watchdog behind /dev/watchdog) it sets a 60 s timeout and
- * pings every 10 s: a starved userspace stops the pings and the kernel stops feeding the hardware,
- * so the board resets itself (kernel/src/softdog.rs, drivers/src/rpi_misc.rs). On a softdog (QEMU)
+ * With a hardware watchdog behind /dev/watchdog (the Raspberry Pi 5's PM block, the AMD FCH with
+ * `wdt.fch=`) it sets a 60 s timeout and pings every 10 s: a starved userspace stops the pings and
+ * the kernel stops feeding the hardware, so the machine resets itself (drivers/src/rpi_misc.rs,
+ * drivers/src/fch_wdt.rs). On a softdog (QEMU, kernel/src/softdog.rs)
  * it does nothing unless `wdt.user=1` is on the kernel command line: it closes the device with the
  * magic character and exits. `wdt.user=0` removes the device (the kernel keeps feeding); `wdt.timeout=N`
  * overrides the 60 s. SIGTERM stops the dog with the magic close (clean shutdown). `wdtd.disk=0` disables the storage check (one 4 KiB write+fsync+stat of /var/lib/wdtd/alive every 30 s; a failing or blocked check withholds the ping). Exit 0 = nothing
@@ -88,7 +89,7 @@ int main(int argc, char **argv)
     memset(&info, 0, sizeof info);
     {
         int forced = force_arg || ((k = knob("wdt.user")) && k[0] == '1');
-        if (ioctl(fd, WDIOC_GETSUPPORT, &info) != 0 || (!forced && strncmp((char *)info.id, "BCM2712", 7) != 0)) {
+        if (ioctl(fd, WDIOC_GETSUPPORT, &info) != 0 || (!forced && strcmp((char *)info.id, "Software Watchdog") == 0)) {
             /* A softdog (QEMU): not wanted unless forced. Magic close stops it; exit 0 = init does not respawn. */
             if (write(fd, "V", 1) == 1) close(fd);
             return 0;

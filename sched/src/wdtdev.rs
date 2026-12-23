@@ -3,8 +3,9 @@
 //! facts the feeders need as atomics (the Pi 5 PM-watchdog tick hook runs in
 //! IRQ context and takes no lock), and logs the transitions.
 //!
-//! Backends: the Pi 5 PM watchdog (`drivers::rpi_misc`) registers itself with
-//! [`set_hw`]; its tick hook feeds the hardware only while [`kernel_may_feed`].
+//! Backends: the Pi 5 PM watchdog (`drivers::rpi_misc`) and the AMD FCH one
+//! (`drivers::fch_wdt`, `wdt.fch=`) register themselves with [`set_hw`]; their
+//! tick hooks feed the hardware only while [`kernel_may_feed`].
 //! Everywhere else (QEMU x86_64 / aarch64, or `wdt.off=1` on the Pi) the device
 //! is a softdog: the `softdog` kthread (kernel/src/softdog.rs) restarts the
 //! machine when [`soft_expired`].
@@ -40,6 +41,11 @@ pub fn set_hw(identity: &'static [u8]) {
     *HW_NAME.lock() = identity;
     HW.store(true, Ordering::Release);
 }
+/// The hardware says that it caused the last reset (WDIOF_CARDRESET).
+static CARD_RESET: AtomicBool = AtomicBool::new(false);
+pub fn set_card_reset() { CARD_RESET.store(true, Ordering::Release); }
+/// WDIOC_GETBOOTSTATUS.
+pub fn boot_status() -> i32 { if CARD_RESET.load(Ordering::Acquire) { wdtcore::WDIOF_CARDRESET } else { 0 } }
 pub fn has_hw() -> bool { HW.load(Ordering::Acquire) }
 pub fn identity() -> &'static [u8] { *HW_NAME.lock() }
 
