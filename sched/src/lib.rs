@@ -3332,7 +3332,7 @@ fn sigq_payer(rq: &runqueue::RunQueue, pid: Pid) -> Option<rtq::Payer> {
 /// Queue an instance that was just taken from another place of the queue: no limit of the process applies.
 fn rt_requeue(rq: &mut runqueue::RunQueue, pid: Pid, signo: u32, info: task::SigInfo) {
     if info.is_timer() { rq.rtq.push_timer(pid, false, signo, info); }
-    else if let Some((ns, uid, _)) = sigq_payer(rq, pid) { rq.rtq.push(pid, false, signo, info, (ns, uid, u64::MAX)); }
+    else if let Some(payer) = sigq_payer(rq, pid) { rq.rtq.push_back(pid, false, signo, info, payer); }
 }
 
 /// `/proc/<pid>/status` SigQ: what is charged to the real user of `pid`, and its limit.
@@ -10025,7 +10025,7 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
         while both != 0 {
             let b = both.trailing_zeros();
             both &= both - 1;
-            rt_requeue(rq, tgid, b + 1, info[b as usize]);
+            rt_requeue(&mut rq, tgid, b + 1, info[b as usize]);
         }
     }
     {

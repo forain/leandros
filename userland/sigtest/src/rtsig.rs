@@ -21,6 +21,7 @@ mod rnr {
     pub const SETUID: i64 = 105;
     pub const PRLIMIT64: i64 = 302;
     pub const OPENAT: i64 = 257;
+    pub const UNSHARE: i64 = 272;
 }
 #[cfg(target_arch = "aarch64")]
 mod rnr {
@@ -35,6 +36,7 @@ mod rnr {
     pub const SETUID: i64 = 146;
     pub const PRLIMIT64: i64 = 261;
     pub const OPENAT: i64 = 56;
+    pub const UNSHARE: i64 = 97;
 }
 
 const SI_QUEUE: c_int = -1;
@@ -323,4 +325,43 @@ pub unsafe fn test_sigpending_limit() -> bool {
     let ok = pid > 0 && waitpid(pid, &mut st, 0) == pid && st == 0;
     if !ok { print_kv_rt(b"  sigpending_limit_status=\0", st as u32 as u64); }
     report(b"sigpending_limit\0", ok)
+}
+
+/// Queue `SIG_Q` to this process up to its limit, in a user namespace of its own; then hold it until the pipe closes.
+unsafe fn sigpending_filler(ready: c_int, hold: c_int) -> ! {
+    let mut old: sigset_t = 0;
+    sigprocmask(SIG_BLOCK, &sb(SIG_Q), &mut old);
+    if syscall(rnr::UNSHARE, 0x1000_0000i64) != 0 { _exit(1); } // CLONE_NEWUSER
+    let mut n = 0u64;
+    while n < 100_000 && sigqueue_proc(SIG_Q, n) == 0 { n += 1; }
+    let mut c = [(n < 100_000) as u8];
+    write(ready, c.as_ptr(), 1);
+    read(hold, c.as_mut_ptr(), 1);
+    _exit(0);
+}
+
+/// A user namespace at its limit leaves its creator's own processes their room.
+pub unsafe fn test_sigpending_namespaces() -> bool {
+    let (mut up, mut down) = ([0 as c_int; 2], [0 as c_int; 2]);
+    if pipe(up.as_mut_ptr()) != 0 || pipe(down.as_mut_ptr()) != 0 { return report(b"sigpending_namespaces\0", false); }
+    let pid = fork();
+    if pid == 0 { close(up[0]); close(down[1]); sigpending_filler(up[1], down[0]); }
+    close(up[1]);
+    close(down[0]);
+    let mut c = [0u8];
+    let full = read(up[0], c.as_mut_ptr(), 1) == 1 && c[0] == 1;
+    let mut old: sigset_t = 0;
+    sigprocmask(SIG_BLOCK, &sb(SIG_Q), &mut old);
+    let queued = sigqueue_proc(SIG_Q, 7) == 0;
+    let got = take(SIG_Q).0 == SIG_Q;
+    let mut id = 0u64;
+    let timer = syscall(rnr::TIMER_CREATE, CLOCK_MONOTONIC as c_long, 0i64, &mut id as *mut u64 as c_long) == 0;
+    if timer { syscall(rnr::TIMER_DELETE, id as u32 as c_long); }
+    sigprocmask(2, &old, core::ptr::null_mut());
+    close(down[1]);
+    close(up[0]);
+    let mut st: c_int = -1;
+    waitpid(pid, &mut st, 0);
+    if !full { print_kv_rt(b"  filler_status=\0", st as u32 as u64); }
+    report(b"sigpending_namespaces\0", full && queued && got && timer && st == 0)
 }

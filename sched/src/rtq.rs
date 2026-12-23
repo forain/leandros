@@ -36,6 +36,9 @@
 //! Above it `sigqueue` gets EAGAIN, and a `kill` still makes the signal pending but adds no instance. A POSIX timer pays for its
 //! instance when it is created and keeps the room for it, so an expiry never finds the pool full. The first thread-private instance
 //! is in the thread's own slot and takes no room here; it isn't counted, and neither are standard signals.
+//!
+//! What the namespaces of a creator hold is counted apart from what the creator's own processes hold, and the last part of the pool
+//! ([`RESERVE`]) is for root of the initial namespace: the system's daemons get their timers and signals whatever others queue.
 
 use crate::ns::{self, NsId};
 use crate::task::{Pid, SigInfo};
@@ -47,9 +50,11 @@ pub const SIGRTMIN: u32 = 32;
 pub const SIGRTMAX: u32 = 64;
 
 /// Queued instances across the whole system.
-pub const RTQ_MAX: usize = 4096;
+pub const RTQ_MAX: usize = 16384;
 /// Default RLIMIT_SIGPENDING: no single user can fill the pool.
 pub const PER_USER: u64 = RTQ_MAX as u64 / 4;
+/// Part of the pool that only root of the initial namespace gets.
+const RESERVE: usize = RTQ_MAX / 4;
 /// Counters of (user namespace, user): one for each instance and one for each namespace creator above them.
 const USERS: usize = 2 * RTQ_MAX;
 const HASH: usize = 256;
@@ -59,6 +64,11 @@ pub const fn is_rt(signo: u32) -> bool { signo >= SIGRTMIN && signo <= SIGRTMAX 
 
 /// Who pays for an instance: user namespace, real uid, and the limit of the receiving process.
 pub type Payer = (NsId, u32, u64);
+
+/// Payers that may use the reserve.
+fn first(p: Payer) -> bool { p.0 == 0 && p.1 == 0 }
+/// Instances the pool may hold when `p` adds one.
+fn room(p: Payer) -> usize { if first(p) { RTQ_MAX } else { RTQ_MAX - RESERVE } }
 
 // All-zero is "empty" everywhere below: links are index + 1, 0 is none.
 #[derive(Clone, Copy)]
@@ -83,6 +93,8 @@ struct User {
     next: u16,
     uid:  u32,
     n:    u32,
+    /// Counts what the namespaces made by this user hold, not its own processes.
+    made: bool,
 }
 
 struct Store {
@@ -101,6 +113,8 @@ struct Store {
     timers: usize,
     used:   usize,
     reserved: usize,
+    /// User counters in use.
+    users: usize,
 }
 
 struct Cell(core::cell::UnsafeCell<Store>);
@@ -110,8 +124,8 @@ unsafe impl Sync for Cell {}
 static STORE: Cell = Cell(core::cell::UnsafeCell::new(Store {
     e: [RtEntry { owner: 0, shared: false, sig: 0, timer: false, user: 0, next: 0, info: SigInfo::NONE }; RTQ_MAX],
     head: [0; HASH], tail: [0; HASH], free: 0, fresh: 0,
-    u: [User { ns: 0, up: 0, next: 0, uid: 0, n: 0 }; USERS],
-    uhead: [0; HASH], ufree: 0, ufresh: 0, timers: 0, used: 0, reserved: 0,
+    u: [User { ns: 0, up: 0, next: 0, uid: 0, n: 0, made: false }; USERS],
+    uhead: [0; HASH], ufree: 0, ufresh: 0, timers: 0, used: 0, reserved: 0, users: 0,
 }));
 
 /// The system's one real-time signal queue. `new` is for the run queue only.
@@ -132,8 +146,17 @@ impl RtQueue {
 
     /// Queue one instance and charge it to `payer`. False when the payer is at its limit or the pool is full.
     pub fn push(&mut self, owner: Pid, shared: bool, sig: u32, info: SigInfo, payer: Payer) -> bool {
+        self.push_within(owner, shared, sig, info, payer, room(payer))
+    }
+
+    /// Queue again an instance that was popped in the same hold: its place is still free, whoever uses the reserve.
+    pub fn push_back(&mut self, owner: Pid, shared: bool, sig: u32, info: SigInfo, (ns, uid, _): Payer) -> bool {
+        self.push_within(owner, shared, sig, info, (ns, uid, u64::MAX), RTQ_MAX)
+    }
+
+    fn push_within(&mut self, owner: Pid, shared: bool, sig: u32, info: SigInfo, payer: Payer, room: usize) -> bool {
         let s = self.st();
-        if owner == 0 || s.used + s.reserved.max(s.timers) >= RTQ_MAX { return false; }
+        if owner == 0 || s.used + s.reserved.max(s.timers) >= room { return false; }
         let Some(user) = s.charge(payer) else { return false };
         s.used += 1;
         s.insert(RtEntry { owner, shared, sig: sig as u8, timer: false, user, next: 0, info });
@@ -152,7 +175,7 @@ impl RtQueue {
     /// Room for one timer's instance, charged to `payer`: a token for [`unreserve`](Self::unreserve).
     pub fn reserve(&mut self, payer: Payer) -> Option<u16> {
         let s = self.st();
-        if s.used + (s.reserved + 1).max(s.timers) > RTQ_MAX { return None; }
+        if s.used + (s.reserved + 1).max(s.timers) > room(payer) { return None; }
         let user = s.charge(payer)?;
         s.reserved += 1;
         Some(user)
@@ -171,7 +194,7 @@ impl RtQueue {
     /// Instances and timers charged to user `uid` of namespace `ns`.
     pub fn charged(&self, ns: NsId, uid: u32) -> u32 {
         let s = self.sr();
-        match s.find_user(ns, uid) { 0 => 0, i => s.u[i as usize - 1].n }
+        match s.find_user(ns, uid, false) { 0 => 0, i => s.u[i as usize - 1].n }
     }
 
     /// Dequeue the oldest instance of `sig` queued for `(owner, shared)`.
@@ -298,11 +321,11 @@ impl Store {
         Some(info)
     }
 
-    fn find_user(&self, ns: NsId, uid: u32) -> u16 {
+    fn find_user(&self, ns: NsId, uid: u32, made: bool) -> u16 {
         let mut i = self.uhead[ubucket(ns, uid)];
         while i != 0 {
             let u = &self.u[i as usize - 1];
-            if u.ns == ns && u.uid == uid { break; }
+            if u.ns == ns && u.uid == uid && u.made == made { break; }
             i = u.next;
         }
         i
@@ -314,7 +337,8 @@ impl Store {
         if limit == 0 { return None; }
         let mut k = 0;
         let top = loop {
-            let i = self.find_user(ns, uid);
+            // The first level is the user itself, the others are creators of namespaces.
+            let i = self.find_user(ns, uid, k > 0);
             if i != 0 { break i; }
             new[k] = (ns, uid);
             k += 1;
@@ -336,21 +360,21 @@ impl Store {
     fn charge(&mut self, payer: Payer) -> Option<u16> {
         let mut new = [(0, 0); DEPTH];
         let (k, top) = self.chain(payer, &mut new)?;
+        if self.users + k > if first(payer) { USERS } else { USERS - USERS / 4 } { return None; }
         let mut leaf = top;
-        for &(ns, uid) in new[..k].iter().rev() {
+        for (level, &(ns, uid)) in new[..k].iter().enumerate().rev() {
+            // There is one: `users` counts them.
             let i = if self.ufree != 0 {
                 let i = self.ufree;
                 self.ufree = self.u[i as usize - 1].next;
                 i
-            } else if (self.ufresh as usize) < USERS {
+            } else {
                 self.ufresh += 1;
                 self.ufresh
-            } else {
-                while leaf != top { let up = self.u[leaf as usize - 1].up; self.free_user(leaf); leaf = up; }
-                return None;
             };
+            self.users += 1;
             let b = ubucket(ns, uid);
-            self.u[i as usize - 1] = User { ns, up: leaf, next: self.uhead[b], uid, n: 0 };
+            self.u[i as usize - 1] = User { ns, up: leaf, next: self.uhead[b], uid, n: 0, made: level > 0 };
             self.uhead[b] = i;
             leaf = i;
         }
@@ -385,5 +409,6 @@ impl Store {
         }
         self.u[i as usize - 1].next = self.ufree;
         self.ufree = i;
+        self.users -= 1;
     }
 }
