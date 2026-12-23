@@ -1,10 +1,10 @@
 #!/bin/sh
-# NTP client/server (lane netsvc)
+# NTP client/server. The program is not in the image: `apk add chrony`.
 # Disabled by default (`down` file): remove it to enable. Missing binary: stay down instead of looping.
 exec 2>&1
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 if [ ! -x /usr/sbin/chronyd ]; then
-    echo "svc: chronyd: /usr/sbin/chronyd is not installed, staying down"
+    echo "svc: chronyd: /usr/sbin/chronyd is not installed (apk add chrony), staying down"
     sv once .
     exit 0
 fi
