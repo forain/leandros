@@ -83,6 +83,8 @@ pub struct ScsiDisk<T: BulkTransport> {
     sector_size: u32,
     sectors: u64,
     read_only: bool,
+    /// INQUIRY RMB: the medium can be taken out (sticks and card readers; not USB hard disks). Linux's sysfs `removable`.
+    removable: bool,
     /// Set once the device answered SYNCHRONIZE CACHE with ILLEGAL REQUEST,
     /// NO SENSE or RECOVERED ERROR; the command is not issued again.
     sync_cache_unsupported: bool,
@@ -107,7 +109,7 @@ impl<T: BulkTransport> ScsiDisk<T> {
 
     /// `delay_ms` blocks the caller for at least the given milliseconds.
     pub fn new(transport: T, delay_ms: fn(u32)) -> Self {
-        ScsiDisk { bot: Bot::new(transport), delay_ms, atomic: || false, lun: 0, sector_size: 0, sectors: 0, read_only: false, sync_cache_unsupported: false, dpofua: false, no_fua: false,
+        ScsiDisk { bot: Bot::new(transport), delay_ms, atomic: || false, lun: 0, sector_size: 0, sectors: 0, read_only: false, removable: false, sync_cache_unsupported: false, dpofua: false, no_fua: false,
                    ready_timeout_ms: READY_TIMEOUT_MS, fault_not_ready_until_ns: 0 }
     }
 
@@ -123,6 +125,9 @@ impl<T: BulkTransport> ScsiDisk<T> {
     }
     pub fn capacity_sectors(&self) -> u64 {
         self.sectors
+    }
+    pub fn removable(&self) -> bool {
+        self.removable
     }
     pub fn read_only(&self) -> bool {
         self.read_only
@@ -289,6 +294,7 @@ impl<T: BulkTransport> ScsiDisk<T> {
         if inq[0] >> 5 != 0 || !matches!(inq[0] & 0x1F, 0x00 | 0x0E) {
             return Err(MscErr::NoDevice);
         }
+        self.removable = c.transferred >= 2 && inq[1] & 0x80 != 0;
 
         self.wait_ready()?;
         self.read_capacity()?;

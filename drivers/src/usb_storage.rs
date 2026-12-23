@@ -274,6 +274,8 @@ struct UsbDisk {
     sector_size: u32,
     sectors: u64,
     read_only: bool,
+    /// INQUIRY RMB (`BlockDevice::removable`).
+    removable: bool,
     /// One "write refused" log line per disk, not one per block.
     warned_ro: AtomicBool,
     /// WRITE commands may carry FUA (MODE SENSE DPOFUA, not refused since).
@@ -890,7 +892,7 @@ impl BlockDevice for UsbDisk {
         r
     }
 
-    fn removable(&self) -> bool { true }
+    fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { "sd" }
 }
 
@@ -1147,17 +1149,15 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
         log_dec(ss as u64);
         serial_debug(if ro { "-byte sectors, write-protected" } else { "-byte sectors" });
         serial_debug(if fua_ok { ", FUA\n" } else { "\n" });
+        let removable = disk.removable();
         let index = DISKS.lock().len();
-        let usbdev = usb::devices().into_iter().find(|d| (d.bus, d.slot) == loc);
-        let (sys_parent, vendor, model) = match usbdev {
-            Some(d) => (alloc::format!("platform/{}/{}:1.{}", usb::sys_path(&d), usb::sys_name(d.bus, d.port, d.route), iface), d.manufacturer, d.product_name),
-            None => Default::default(),
-        };
+        let (sys_parent, vendor, model) = usb::disk_place(loc.0, loc.1, iface).unwrap_or_default();
         let dev: &'static UsbDisk = Box::leak(Box::new(UsbDisk {
             disk: KMutex::new(disk),
             sector_size: ss,
             sectors,
             read_only: ro,
+            removable,
             warned_ro: AtomicBool::new(false),
             fua_ok: AtomicBool::new(fua_ok),
             index,

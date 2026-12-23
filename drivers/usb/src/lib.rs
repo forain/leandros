@@ -147,6 +147,13 @@ pub fn sys_name(bus: u8, port: u8, route: u32) -> String {
 /// Directory of a device below /sys/devices/platform (the tree is built in `servers/sysfs/src/devtree.rs`).
 pub fn sys_path(i: &UsbDeviceInfo) -> String { format!("usb{}/{}", i.bus, sys_name(i.bus, i.port, i.route)) }
 
+/// For a disk on interface `iface` of the device on (`bus`, `slot`): the interface's directory below /sys/devices, and the device's
+/// vendor and model strings. None when the device already left.
+pub fn disk_place(bus: u8, slot: u8, iface: u8) -> Option<(String, String, String)> {
+    let d = DEVICES.lock().iter().find(|d| d.bus == bus && d.slot == slot).cloned()?;
+    Some((format!("platform/{}/{}:1.{}", sys_path(&d), sys_name(d.bus, d.port, d.route), iface), d.manufacturer, d.product_name))
+}
+
 /// NETLINK_KOBJECT_UEVENT add/remove for a USB device (the usb_device kobject).
 fn uevent(action: &str, i: &UsbDeviceInfo) {
     let path = format!("/devices/platform/{}", sys_path(i));

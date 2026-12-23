@@ -1,7 +1,7 @@
 //! USB mass storage (bulk-only + SCSI) as a loadable module. The SCSI/BOT layer is the SAME source
 //! as the built-in (`drivers/usb/src/msc`); the transport is the kapi bulk pipe. Bound by the
 //! `usb * * 08 06 50` alias through the class registry; disks go through `kapi_blk_register`
-//! (removable, unplug drains the in-flight request and `kapi_blk_remove`s the disk). The built-in
+//! (with the interface's handle, for their place in /sys; unplug drains the in-flight request and `kapi_blk_remove`s the disk). The built-in
 //! driver's latency knobs, IoWindow and iostat counters are not carried over: the module sleeps.
 #![no_std]
 
@@ -77,6 +77,7 @@ struct UsbDisk {
     sector_size: u32,
     sectors: u64,
     read_only: bool,
+    removable: bool,
     gone: AtomicBool,
     blk_idx: AtomicUsize,
     handle: u64,
@@ -126,7 +127,7 @@ impl BlockDevice for UsbDisk {
         if g.sync_cache_unsupported() { return Ok(()); }
         g.flush().map_err(map_err)
     }
-    fn removable(&self) -> bool { true }
+    fn removable(&self) -> bool { self.removable }
     fn name_class(&self) -> &'static str { "sd" }
     fn read_only(&self) -> bool { self.read_only }
 }
@@ -150,15 +151,16 @@ extern "C" fn probe(intf: *const KUsbIf, _ctx: usize) -> i32 {
         kusb::bulk_close(pipe);
         return -19;
     }
+    let removable = disk.removable();
     let (ss, sectors, ro, lun) = (disk.sector_size(), disk.capacity_sectors(), disk.read_only(), disk.lun());
     kmod_rt::kinfo!("[USB-MSC] interface {} LUN {}: {} x {}-byte sectors{}", i.iface, lun, sectors, ss,
                     if ro { ", write-protected" } else { "" });
     let dev: &'static UsbDisk = Box::leak(Box::new(UsbDisk {
-        disk: KMutex::new(disk), sector_size: ss, sectors, read_only: ro,
+        disk: KMutex::new(disk), sector_size: ss, sectors, read_only: ro, removable,
         gone: AtomicBool::new(false), blk_idx: AtomicUsize::new(usize::MAX), handle: i.handle, pipe,
     }));
     DISKS.lock().push(dev);
-    match blkdev::register(dev) {
+    match blkdev::register_on_usb(dev, i.handle) {
         Ok(idx) => { dev.blk_idx.store(idx, Ordering::Release); 0 }
         Err(e) => {
             kmod_rt::kerr!("[USB-MSC] block registration failed: {:?}", e);

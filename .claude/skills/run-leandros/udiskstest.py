@@ -4,8 +4,11 @@
 udevd runs and has looked at the devices of the boot; programs can send uevents to each other (`uevtest user`). A stick with one FAT32
 partition is plugged in: udevd knows its label, the permissions of the nodes in /dev are the kernel's, udisksctl lists it. The login user
 mounts it below /run/media and reads a file, cannot mount a built-in disk, and gio (what cosmic-files uses) shows the stick by its name.
-It is pulled while mounted: the mount, the nodes and the udisks objects go away; a second stick works. Then the guest starts again with a
+It is pulled while mounted: the mount, the nodes and the udisks objects go away; a second stick, which says that its medium
+is not removable (as USB hard disks do), works. Then the guest starts again with a
 udevd that fails at once: the login comes up as before, udisksctl answers, and no process waits for udevd.
+
+The same suite is the test of the loadable usb-storage: build with CONFIG_MODULES=y and CONFIG_USB_STORAGE=m in .config.
 
 Usage: LEANDROS_RUN_ID=<id> udiskstest.py [x86_64|aarch64]
 """
@@ -79,7 +82,7 @@ def main():
     def plug(n):
         make_stick(img, f"STICK{n}")
         d("qmp", "blockdev-add", json.dumps({"driver": "raw", "node-name": f"st{n}", "file": {"driver": "file", "filename": img}}), timeout=60)
-        d("qmp", "device_add", json.dumps({"driver": "usb-storage", "bus": "xhs.0", "drive": f"st{n}", "id": f"stick{n}", "removable": True}), timeout=60)
+        d("qmp", "device_add", json.dumps({"driver": "usb-storage", "bus": "xhs.0", "drive": f"st{n}", "id": f"stick{n}", "removable": n == 1}), timeout=60)
         o = until(f"readlink -f /dev/disk/by-label/STICK{n}", lambda o: re.search(r"^/dev/sd[a-z]+1$", o, re.M))
         m = re.search(r"^/dev/(sd[a-z]+1)$", o, re.M)
         return m and m.group(1)
@@ -139,7 +142,7 @@ def main():
         check("udisks forgot it and removed the mount point", re.search(r"^0$", o, re.M) is not None and "NODIR" in o, o)
         part = plug(2)
         o = user(f"udisksctl mount -b /dev/{part}") if part else "no node"
-        check("a second stick is mounted", "/run/media/leandro/STICK2" in o, o)
+        check("a second stick, not marked removable, is mounted", "/run/media/leandro/STICK2" in o, o)
         user(f"udisksctl unmount -b /dev/{part}")
         unplug(2)
 
