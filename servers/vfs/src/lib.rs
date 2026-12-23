@@ -3913,7 +3913,12 @@ pub fn mounts() -> impl Iterator<Item = MountEntry> {
         b[k]
     }).filter(|m| m.in_use)
 }
-/// The registered mount at exactly `prefix`.
+/// Of the mounts at exactly `prefix` the one on top, which covers the others: the last one made (the routing table has it first).
+pub fn top_mount_at(prefix: &str) -> Option<MountEntry> {
+    let port = reg().by_prefix(prefix.as_bytes())?.port;
+    MOUNTS.lock().iter().find(|e| e.in_use && e.port == port && e.prefix == prefix).copied()
+}
+/// The registered mount at exactly `prefix` (one of them, when several stand there).
 pub fn mount_at_prefix(prefix: &str) -> Option<MountEntry> { MOUNTS.lock().iter().find(|e| e.in_use && e.prefix == prefix).copied() }
 
 /// Unregister the filesystem served on `port` and mounted at `prefix` (e.g. "/mnt"): another one may have been mounted there meanwhile.

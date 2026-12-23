@@ -779,9 +779,11 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
 /// umount(2) of the FUSE mount at `prefix`. Written pages the daemon does not have yet: plain, wait for it (SIGKILL: EINTR and
 /// the mount stays); `force` (MNT_FORCE), abort the connection as Linux does, they are lost; `detach` (MNT_DETACH), the mount
 /// leaves the tree now and `spawn` runs the rest in a thread that waits (false: it could not, the caller waits itself).
+/// Several mounts may stand on `prefix`: the one on top when this begins is the one that goes, or none.
 #[cfg(feature = "kernel")]
 pub fn unmount(prefix: &str, force: bool, detach: bool, spawn: &dyn Fn(alloc::boxed::Box<dyn FnOnce() + Send>) -> bool) -> isize {
-    let find = |g: &mut Vec<Option<Conn>>| g.iter().position(|c| c.as_ref().map_or(false, |c| c.live && c.prefix == prefix));
+    let Some(port) = vfs_server::top_mount_at(prefix).map(|e| e.port) else { return -22 };
+    let find = |g: &mut Vec<Option<Conn>>| g.iter().position(|c| c.as_ref().map_or(false, |c| c.live && c.port == port && c.prefix == prefix));
     let look = || {
         let mut g = CONNS.lock();
         let ci = find(&mut g)?;
@@ -803,16 +805,16 @@ pub fn unmount(prefix: &str, force: bool, detach: bool, spawn: &dyn Fn(alloc::bo
         }
     }
     let _stay = kenv::MustFinish::new();
-    let (ci, p) = {
+    let ci = {
         let mut g = CONNS.lock();
-        let Some(ci) = find(&mut g) else { return -22 };
+        // Still the mount that was looked at (a port number can be used again).
+        let Some(ci) = find(&mut g).filter(|&ci| g[ci].as_ref().map_or(false, |c| c.open_id == open_id)) else { return -22 };
         // Nobody finds it by its path any more.
-        let cn = conn_mut(&mut g, ci).unwrap();
-        cn.prefix = "";
-        (ci, cn.port)
+        conn_mut(&mut g, ci).unwrap().prefix = "";
+        ci
     };
     // Files that are still open keep working until the rest is done.
-    vfs_server::unregister_mount_keep_fast(prefix, p);
+    vfs_server::unregister_mount_keep_fast(prefix, port);
     if !(later && spawn(alloc::boxed::Box::new(move || unmount_rest(ci)))) { unmount_rest(ci); }
     0
 }

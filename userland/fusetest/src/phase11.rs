@@ -1,5 +1,6 @@
 //! Phase 11: written pages of a daemon that takes its time. Nothing is lost however long a WRITE is not answered; sync(2), a
-//! killed process, a thread whose process ends or runs execve, umount -l and umount -f do not wait for it; an error answer reaches every descriptor once.
+//! killed process, a thread whose process ends or runs execve, umount -l and umount -f do not wait for it; of two mounts on one name
+//! an umount takes the upper one, also when two come at once; an error answer reaches every descriptor once.
 use super::*;
 use leandros_libc::syscall::{syscall0, syscall1, syscall3, syscall5};
 
@@ -105,6 +106,92 @@ unsafe fn mount11() -> i32 {
     if r != 0 { kill_child(pid); return -1; }
     pid
 }
+/// Two mounts on one name, "a" below "b", each with a daemon. `b_first`: the connection of the upper one is the older one.
+unsafe fn mount_two(b_first: bool) -> Option<(i32, i32)> {
+    for i in 0..4 { set(i, 0); }
+    let (x, y) = (open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0), open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0));
+    if x < 0 || y < 0 { return None; }
+    let (a, b) = if b_first { (y, x) } else { (x, y) };
+    let pa = fork();
+    if pa == 0 { close(b); daemon11(a); }
+    let pb = fork();
+    if pb == 0 { close(a); daemon11(b); }
+    let mut ok = true;
+    for (fd, src) in [(a, &b"t11a\0"[..]), (b, b"t11b\0")] {
+        let mut o = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
+        o[3] = b'0' + (fd / 100 % 10) as u8; o[4] = b'0' + (fd / 10 % 10) as u8; o[5] = b'0' + (fd % 10) as u8;
+        ok &= mount(src.as_ptr(), M11.as_ptr(), b"fuse.t11\0".as_ptr(), 0, o.as_ptr()) == 0;
+        close(fd);
+    }
+    if !ok { umount2(M11.as_ptr(), 1); umount2(M11.as_ptr(), 1); kill_child(pa); kill_child(pb); return None; }
+    Some((pa, pb))
+}
+/// Which of the two /proc/mounts lists: bit 0 "a", bit 1 "b".
+unsafe fn listed() -> i32 {
+    static mut B: [u8; 32768] = [0; 32768];
+    let b = &mut *(&raw mut B);
+    let n = slurp(b"/proc/mounts\0", b).max(0) as usize;
+    let has = |w: &[u8]| b[..n].windows(w.len()).any(|x| x == w) as i32;
+    has(b"t11a /tmp/fusemnt11 ") | has(b"t11b /tmp/fusemnt11 ") << 1
+}
+/// A process that calls umount2; its exit status is the errno (0: done).
+unsafe fn umounter(flags: i32) -> i32 {
+    let p = fork();
+    if p == 0 { exit(if umount2(M11.as_ptr(), flags) == 0 { 0 } else { get_errno() }); }
+    p
+}
+unsafe fn ended(p: i32) -> i32 { let r = phase8::wait_ms(p, 10_000); if r == -1 { kill_child(p); } r }
+
+unsafe fn two_on_one_name(b_first: bool) {
+    let fail = |w: &[u8]| verdict(w, false);
+    // the upper one has an open file: EBUSY, and neither goes; without it only the upper one goes
+    let Some((pa, pb)) = mount_two(b_first) else { fail(b"fuse11_umount_takes_the_upper_mount"); return };
+    let f = open(F11.as_ptr(), O_RDONLY, 0);
+    let busy = ended(umounter(0));
+    let both = listed();
+    close(f);
+    let r = ended(umounter(0));
+    let one = listed();
+    let last = ended(umounter(0));
+    say(b"  busy="); num(busy as i64); say(b" listed="); num(both as i64); say(b" then="); num(r as i64); say(b" listed="); num(one as i64); say(b" last="); num(last as i64); say(b"\n");
+    verdict(b"fuse11_umount_takes_the_upper_mount", f >= 0 && busy == 16 && both == 3 && r == 0 && one == 1 && last == 0 && listed() == 0);
+    kill_child(pa); kill_child(pb);
+
+    // the lower one has an open file; two umounts wait for the upper one's page together, or one is forced: the lower one stays
+    for force in [false, true] {
+        let what: &[u8] = if force { b"fuse11_forced_umount_of_the_upper_mount" } else { b"fuse11_two_umounts_of_the_upper_mount" };
+        // (the file is opened between the two mounts)
+        let Some((pa, pb)) = mount_two(b_first) else { fail(what); return };
+        if ended(umounter(0)) != 0 { fail(what); umount2(M11.as_ptr(), 1); kill_child(pa); kill_child(pb); return; }
+        let f = open(F11.as_ptr(), O_RDONLY, 0);
+        kill_child(pb);
+        let up = mount11();
+        if f < 0 || up <= 0 { fail(what); close(f); umount2(M11.as_ptr(), 1); kill_child(pa); return; }
+        set(0, 1);
+        let w = storer(80, b'H', |_, _| 0);
+        let wrote = ended(w) == 0;
+        let u = [umounter(force as i32), if force { 0 } else { umounter(0) }];
+        let sent = force || until(20_000, || sh(2) >= 1);
+        usleep(300_000);
+        set(0, 0);
+        let r = [ended(u[0]), if force { 22 } else { ended(u[1]) }];
+        let left = listed();
+        let mut c = [0u8; 1];
+        let answers = read(f, c.as_mut_ptr(), 1) == 1;
+        let still = ended(umounter(0));
+        // (its daemon has a copy of the descriptor)
+        kill_child(up);
+        close(f);
+        let last = ended(umounter(0));
+        say(b"  wrote="); num(wrote as i64); say(b" sent="); num(sent as i64); say(b" umounts="); num(r[0] as i64); say(b","); num(r[1] as i64);
+        say(b" listed="); num(left as i64); say(b" lower answers="); num(answers as i64); say(b" its umount="); num(still as i64); say(b","); num(last as i64); say(b"\n");
+        // (the second one finds its mount gone, or comes late and finds the lower one busy)
+        let one = r == [0, 22] || r == [22, 0] || r == [0, 16] || r == [16, 0];
+        verdict(what, wrote && sent && one && left == 1 && answers && still == 16 && last == 0);
+        kill_child(pa);
+    }
+}
+
 unsafe fn until(ms: u32, f: impl Fn() -> bool) -> bool {
     for _ in 0..ms / 10 { if f() { return true; } usleep(10_000); }
     f()
@@ -248,4 +335,6 @@ pub unsafe fn phase11() {
     say(b"  umount -f="); num(quick as i64); say(b" msync="); num(r as i64); say(b"\n");
     verdict(b"fuse11_forced_umount_ends_waits", sent && quick == 0 && r > 0);
     kill_child(dp);
+
+    for b_first in [false, true] { two_on_one_name(b_first); }
 }
