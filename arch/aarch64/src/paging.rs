@@ -494,6 +494,7 @@ pub unsafe extern "C" fn arch_free_user_page_tables(pgd_phys: usize) -> usize {
             }
             mm::buddy::free(l2_phys, 0);
             freed += 1;
+            mm::vmm::teardown_tables_point();
         }
         mm::buddy::free(l1_phys, 0);
         freed += 1;
