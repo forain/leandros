@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "pkttest"
+version = "0.1.0"
+edition = "2021"
+description = "AF_PACKET sockets on a veth pair and the loopback device"
+
+# Standalone, outside the userland workspace, like userland/futextest: it needs
+# std threads and fork(). Built by build.sh.
+[[bin]]
+name = "pkttest"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+panic = "abort"
+opt-level = 2

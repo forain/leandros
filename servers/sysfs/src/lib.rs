@@ -13,6 +13,8 @@ pub mod f2fs;
 pub mod dmi;
 pub mod kern;
 pub mod legacy;
+pub mod net;
+pub mod params;
 pub mod powercap;
 pub mod thermal;
 pub mod tree;
@@ -82,6 +84,7 @@ pub fn mount(rpi5: bool) -> isize {
     f2fs::build(&fs);
     dmi::build(&fs);
     usb::build(&fs);
+    net::build(&fs);
     let Some(p) = port::create(0) else { vfs_server::mnt::sb_put(sb); return -12 };
     let sv = fscore::serve::Serve::new(fs.clone(), "/sys");
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);

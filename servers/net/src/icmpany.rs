@@ -119,18 +119,7 @@ pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
     }
 }
 
-/// Every (stack, socket), primary first.
-pub(crate) fn order(hs: &[Option<SocketHandle>; MIRROR_STACKS], primary: (Sid, SocketHandle))
-    -> alloc::vec::Vec<(Sid, SocketHandle)>
-{
-    let mut v = alloc::vec![primary];
-    for (sid, h) in hs.iter().enumerate() {
-        if let Some(h) = *h {
-            if sid as Sid != primary.0 { v.push((sid as Sid, h)); }
-        }
-    }
-    v
-}
+pub(crate) use crate::udpany::order;
 
 /// A socket still `IcmpUnbound` (made before any stack existed) takes the mirror `h` on `sid` as its primary.
 fn bind_unbound(ofd: u32, sid: Sid, h: SocketHandle) {

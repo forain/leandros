@@ -119,6 +119,7 @@ fn put(mut id: NsId) {
                 }
             }
         }
+        MNT_GEN[id as usize].fetch_add(1, AcqRel);
         // A cgroup namespace unpins its root cgroup (its owner userns, held as
         // PARENT, is released by the loop below).
         if CGNS_FLAG[id as usize].swap(0, AcqRel) != 0 {
@@ -378,8 +379,8 @@ pub fn swap_mntns(n: NsRef) -> Result<NsRef, isize> {
     }
 }
 
-/// Reuse generation of each mount namespace slot: bumped by `reap` before the tree is freed, so a token that names (slot, generation)
-/// can tell its namespace is gone even after the slot was handed to another namespace.
+/// Reuse generation of each namespace slot: bumped when the namespace ends (a mount namespace: by `reap` before the tree is freed),
+/// so a token that names (slot, generation) can tell its namespace is gone even after the slot was handed to another namespace.
 static MNT_GEN: [AtomicU32; NS_MAX] = [ZERO32; NS_MAX];
 pub fn mntns_gen(ns: NsId) -> u32 { MNT_GEN[ns as usize].load(Acquire) }
 
@@ -1033,6 +1034,17 @@ pub fn hold_checked(kind: u8, id: NsId) -> bool {
         if r.compare_exchange(v, v + 1, AcqRel, Relaxed).is_ok() { return true; }
     }
 }
+/// A number that names namespace `id` (which the caller's task is in, or holds) for as long as the system runs: never 0, and
+/// never another namespace's, also when the slot is used again.
+pub fn token(id: NsId) -> u64 { 1 | (id as u64) << 16 | (MNT_GEN[id as usize].load(Acquire) as u64) << 32 }
+/// The namespace of link `kind` that [`token`] named, held; None when it has ended.
+pub fn by_token(kind: u8, tok: u64) -> Option<NsRef> {
+    let id = (tok >> 16) as u16;
+    if tok & 1 == 0 || !hold_checked(kind, id) { return None; }
+    let r = NsRef(id);
+    // Held now, so the generation stands still.
+    if MNT_GEN[id as usize].load(Acquire) == (tok >> 32) as u32 { Some(r) } else { None }
+}
 /// Drop a reference taken by `hold_raw`.
 pub fn put_raw(id: NsId) { drop(NsRef(id)); }
 
@@ -1448,6 +1460,22 @@ fn if_exists(ns: NsId, name: &[u8]) -> bool {
         if i > 64 { return false; }
     }
 }
+/// `idx`-th link of netns `ns` that has per-interface sysctls of its own (`lo` has static ones), for listing `conf/`.
+pub fn ifctl_link(ns: NsId, idx: usize, out: &mut [u8; 16]) -> usize {
+    let (mut i, mut n) = (0, 0);
+    while i <= 64 {
+        let l = if_name(ns, i, out);
+        if l == 0 { break; }
+        if &out[..l] != b"lo" { if n == idx { return l; } n += 1; }
+        i += 1;
+    }
+    0
+}
+/// Does `ifctl_link` list `name` in netns `ns`?
+pub fn ifctl_has(ns: NsId, name: &[u8]) -> bool { name != b"lo" && if_exists(ns, name) }
+/// File names below `/proc/sys/net/<ipv>/conf/<if>/` (`ipv`: "ipv4" or "ipv6").
+pub fn ifctl_fields(ipv: &str) -> impl Iterator<Item = &'static str> + '_ { IF_FIELDS.iter().filter(move |f| f.0 == ipv).map(|f| f.1) }
+
 fn static_field(ns: NsId, scope: &str, ipv: &str, field: &str) -> u32 {
     let mut buf = [0u8; 64]; let mut n = 0;
     for part in [ipv, "/conf/", scope, "/", field] { for &c in part.as_bytes() { buf[n] = c; n += 1; } }

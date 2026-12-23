@@ -588,7 +588,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // Give the caller its chance to set up per-child kernel state (VFS
         // fd table) while the child is still invisible to other CPUs.
         before_enqueue(child_pid);
-        if crate::asfree::any_armed() { crate::asfree::fork_hold(parent_tgid); }
+        if crate::asfree::any_armed() { crate::asfree::fork_hold(parent_tgid); crate::killcheck::fork_point(parent_tgid); }
 
         crate::prof::stamp(49);
         child.exit_signal = opts.exit_signal;

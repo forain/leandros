@@ -1225,6 +1225,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_socket_sigpipe(b"socket_sigpipe\0") { failures += 1; }
     if !test_fifo_f2fs() { failures += 1; }
     if !test_dup2_last_ref_mounted(b"dup2_last_ref_mounted\0") { failures += 1; }
+    if !test_fd_int_args(b"fd_int_args\0") { failures += 1; }
     if !test_export_vs_sibling_close(b"export_vs_sibling_close\0") { failures += 1; }
     if !test_kobjcount(b"kobjcount_release\0") { failures += 1; }
     if !test_fifo_on(b"/home/.vfstest", b"fifo_f2fs_block\0", 0) { failures += 1; }
@@ -1290,6 +1291,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     if !test_vfast_perm(b"/home/.vfstest", b"vfast_perm_f2fs\0") { failures += 1; }
     if !test_vfast_storm(b"/home/.vfstest", b"vfast_storm_f2fs\0") { failures += 1; }
     if !test_vfast_storm(b"/mnt", b"vfast_storm_mnt\0") { failures += 1; }
+    if !test_vfast_open(b"/tmp", b"vfast_open_tmpfs\0") { failures += 1; }
+    if !test_vfast_open(b"/home/.vfstest", b"vfast_open_f2fs\0") { failures += 1; }
+    if !test_ofd_many() { failures += 1; }
     // vp4 (vfastneg): definitive ENOENT of stat / access, on tmpfs, f2fs under /home and the root mount itself.
     if !test_vfast_neg(b"/tmp", b"vfast_neg_tmpfs\0") { failures += 1; }
     if !test_vfast_neg(b"/home/.vfstest", b"vfast_neg_f2fs\0") { failures += 1; }
@@ -5824,6 +5828,92 @@ unsafe fn test_vfast_storm(root: &[u8], name: &[u8]) -> bool {
     report(name, ok)
 }
 
+/// One open of `path` for reading: its first byte, or the negative errno.
+unsafe fn first_byte(path: usize) -> isize {
+    let fd = open(path as *const u8, O_RDONLY, 0);
+    if fd < 0 { return -(get_errno() as isize); }
+    let mut c = [0u8; 1];
+    let r = read(fd, c.as_mut_ptr(), 1);
+    close(fd);
+    if r == 1 { c[0] as isize } else { -1000 }
+}
+
+/// A repeated open must see what changed since the last one: the file removed, made again or replaced by a rename, and another
+/// file at the same path because a filesystem was mounted on the directory or taken away. (The knob vfs.fast remembers the way
+/// from a path to its mount; the checks hold with it off too.)
+unsafe fn test_vfast_open(root: &[u8], name: &[u8]) -> bool {
+    let mut ok = true;
+    let mut b = [[0u8; 128]; 3];
+    let mut r0 = [0u8; 96];
+    let mut n = 0;
+    for &c in root { r0[n] = c; n += 1; }
+    for &c in b"/vfo" { r0[n] = c; n += 1; }
+    let base = &r0[..n];
+    let dir = ps_p(&mut b[0], base, b"");
+    let x = ps_p(&mut b[1], base, b"/x");
+    let y = ps_p(&mut b[2], base, b"/y");
+    macro_rules! chk { ($what:expr, $got:expr, $want:expr) => {
+        let g: isize = $got;
+        if g != $want { ok = false; ps_fail(b"vfopen", $what, g); }
+    } }
+    let put = |p: usize, c: u8| -> bool {
+        let fd = open(p as *const u8, O_CREAT | O_WRONLY | O_TRUNC, 0o644);
+        if fd < 0 { return false; }
+        let r = write(fd, &c, 1);
+        close(fd);
+        r == 1
+    };
+    unlink(x as *const u8);
+    unlink(y as *const u8);
+    rmdir(dir as *const u8);
+    if mkdir(dir as *const u8, 0o755) < 0 || !put(x, b'a') { return report(name, false); }
+    for _ in 0..4 { chk!(b"first file", first_byte(x), b'a' as isize); }
+    unlink(x as *const u8);
+    for _ in 0..3 { chk!(b"removed", first_byte(x), -2); }
+    chk!(b"made again", put(x, b'b') as isize, 1);
+    for _ in 0..3 { chk!(b"second file", first_byte(x), b'b' as isize); }
+    chk!(b"other file", put(y, b'c') as isize, 1);
+    chk!(b"rename", syscall4(SYS_RENAMEAT_PS, AT_FDCWD as usize, y, AT_FDCWD as usize, x) as isize, 0);
+    for _ in 0..3 { chk!(b"replaced", first_byte(x), b'c' as isize); }
+    for _ in 0..20 {
+        if syscall5(SYS_MOUNT_RAW, b"tmpfs\0".as_ptr() as usize, dir, b"tmpfs\0".as_ptr() as usize, 0, 0) != 0 { chk!(b"mount", 1, 0); break; }
+        for _ in 0..2 { chk!(b"empty mount", first_byte(x), -2); }
+        chk!(b"file on the mount", put(x, b'm') as isize, 1);
+        for _ in 0..3 { chk!(b"on the mount", first_byte(x), b'm' as isize); }
+        if syscall2(SYS_UMOUNT2, dir, 0) != 0 { chk!(b"umount", 1, 0); break; }
+        for _ in 0..3 { chk!(b"after umount", first_byte(x), b'c' as isize); }
+    }
+    unlink(x as *const u8);
+    rmdir(dir as *const u8);
+    report(name, ok)
+}
+
+/// 700 open file descriptions of one file, each with a lock (F_OFD_SETLK) on a byte of its own: no two may be taken for the same
+/// one, and closing one gives back its lock only. More of them than one block of the kernel's table holds.
+unsafe fn test_ofd_many() -> bool {
+    const N: usize = 700;
+    let path = b"/tmp/vt_ofdmany\0";
+    let mut fds = [-1i32; N];
+    let mut bad = 0isize;
+    unlink(path.as_ptr());
+    for (i, f) in fds.iter_mut().enumerate() {
+        *f = open(path.as_ptr(), O_CREAT | O_RDWR, 0o600);
+        if *f < 0 || ofd_lk(*f, 37, F_WRLCK, i as i64, 1, 0).0 != 0 { bad += 1; }
+    }
+    let probe = open(path.as_ptr(), O_RDWR, 0);
+    if probe < 0 { bad += 1; }
+    let locked = |i: usize| ofd_lk(probe, 36, F_WRLCK, i as i64, 1, 0).2.l_type != F_UNLCK;
+    for i in 0..N { if !locked(i) { bad += 1; } }
+    for f in fds.iter().skip(1).step_by(2) { close(*f); }
+    for i in 0..N { if locked(i) != (i % 2 == 0) { bad += 1; } }
+    for f in fds.iter().step_by(2) { close(*f); }
+    for i in 0..N { if locked(i) { bad += 1; } }
+    close(probe);
+    unlink(path.as_ptr());
+    if bad != 0 { ps_fail(b"ofdmany", b"wrong answers", bad); }
+    report(b"ofd_many\0", bad == 0)
+}
+
 /// Print the /vfm lines of /proc/self/mountinfo (mount id + fs) for the storm's failure detail.
 unsafe fn storm_dump_mountinfo() {
     let fd = open(b"/proc/self/mountinfo\0".as_ptr(), O_RDONLY, 0);
@@ -6241,4 +6331,64 @@ unsafe fn test_socket_sigpipe(name: &[u8]) -> bool {
     }
     if !matches!(pipe_wait_timeout(pid, 5000), Some(0)) { ok = false; }
     report(name, ok)
+}
+
+#[cfg(target_arch = "x86_64")]  mod nrfd { pub const READ: usize = 0; pub const CLOSE: usize = 3; pub const FCNTL: usize = 72; pub const DUP3: usize = 292; pub const PIPE2: usize = 293; pub const PPOLL: usize = 271; pub const O_DIRECT: usize = 0o40000; }
+#[cfg(target_arch = "aarch64")] mod nrfd { pub const READ: usize = 63; pub const CLOSE: usize = 57; pub const FCNTL: usize = 25; pub const DUP3: usize = 24; pub const PIPE2: usize = 59; pub const PPOLL: usize = 73; pub const O_DIRECT: usize = 0o200000; }
+
+/// Descriptors, dup3/pipe2 flags and the F_DUPFD minimum are C ints: the upper half of the register does not count, and a
+/// negative number is an error, never "any free descriptor". The same for a pipe end and a socket.
+unsafe fn test_fd_int_args(name: &[u8]) -> bool {
+    use nrfd::*;
+    const UP: usize = 1 << 32;
+    const NEG: usize = usize::MAX;       // -1 as a 64-bit value
+    const NEG32: usize = 0xffff_ffff;    // -1 in the low half only
+    const CLOEXEC: usize = 0x80000;
+    let mut bad = 0;
+    let mut want = |what: &[u8], got: isize, w: isize| {
+        if got == w { return; }
+        bad += 1;
+        write(1, b"  fd_int_args: ".as_ptr(), 15); write(1, what.as_ptr(), what.len()); write(1, b" differs\n".as_ptr(), 9);
+    };
+    let (mut p, mut sv) = ([0i32; 2], [0i32; 2]);
+    if pipe(p.as_mut_ptr()) != 0 || syscall4(SYS_SOCKETPAIR_, 1, 1, 0, sv.as_mut_ptr() as usize) != 0 { return report(name, false); }
+    let free = dup(p[0]);
+    close(free);
+    for fd in [p[0] as usize, sv[0] as usize] {
+        for neg in [NEG, NEG32, UP | NEG32 - 1] {
+            want(b"dup3 onto a negative number", syscall3(DUP3, fd, neg, 0), -9);
+            want(b"dup3 of a negative number", syscall3(DUP3, neg, 200, 0), -9);
+            want(b"F_DUPFD from a negative number", syscall3(FCNTL, fd, 0, neg), -22);
+            want(b"close of a negative number", syscall1(CLOSE, neg), -9);
+            #[cfg(target_arch = "x86_64")]
+            {
+                want(b"dup2 onto a negative number", syscall2(33, fd, neg), -9);
+                want(b"dup2 of a negative number onto itself", syscall2(33, neg, neg), -9);
+            }
+        }
+        want(b"dup3 onto itself", syscall3(DUP3, fd, fd, 0), -22);
+        want(b"dup3 with an unknown flag", syscall3(DUP3, fd, 200, 1), -22);
+        #[cfg(target_arch = "x86_64")]
+        want(b"dup2 onto itself", syscall2(33, UP | fd, fd), fd as isize);
+        want(b"dup3 with upper halves", syscall3(DUP3, UP | fd, UP | 200, UP | CLOEXEC), 200);
+        want(b"F_GETFD", syscall3(FCNTL, UP | 200, UP | 1, 0), 1);
+        want(b"F_DUPFD with upper halves", syscall3(FCNTL, UP | 200, UP, UP | 300), 300);
+        want(b"close with an upper half", syscall1(CLOSE, UP | 200), 0);
+        want(b"close with an upper half (2)", syscall1(CLOSE, UP | 300), 0);
+        want(b"F_DUPFD of a closed descriptor", syscall3(FCNTL, 200, 0, NEG), -9);
+    }
+    let mut q = [0i32; 2];
+    want(b"pipe2 with an unknown flag", syscall2(PIPE2, q.as_mut_ptr() as usize, 1), -22);
+    want(b"pipe2", syscall2(PIPE2, q.as_mut_ptr() as usize, UP | CLOEXEC | 0o4000 | O_DIRECT), 0);
+    want(b"pipe2's read end", syscall3(READ, UP | q[0] as usize, q.as_mut_ptr() as usize, 1), -11);
+    close(q[0]); close(q[1]);
+    // struct pollfd: a negative fd is passed over, its revents are cleared
+    let mut pf = [-1i32, -1, i32::MIN, -1];
+    let ts = [0i64; 2];
+    want(b"ppoll of negative numbers", syscall5(PPOLL, pf.as_mut_ptr() as usize, UP | 2, ts.as_ptr() as usize, 0, 0), 0);
+    want(b"revents of a negative number", (pf[1] >> 16 | pf[3] >> 16) as isize, 0);
+    // nothing above left a descriptor behind
+    want(b"lowest free descriptor", dup(p[0]) as isize, free as isize);
+    for f in [free, p[0], p[1], sv[0], sv[1]] { close(f); }
+    report(name, bad == 0)
 }

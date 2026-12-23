@@ -56,7 +56,8 @@ kmod_rt::module! {
         kmod_rt::pci(0x10ec, 0x8161),
         kmod_rt::pci(0x10ec, 0x8136),
         kmod_rt::pci(0x10ec, 0x8169),
-        kmod_rt::pci(0x10ec, 0x8167)
+        kmod_rt::pci(0x10ec, 0x8167),
+        kmod_rt::pci(0x10ec, 0x8125)
     ]
 }
 

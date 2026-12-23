@@ -57,7 +57,7 @@ pub struct Mount {
     pub icache: Option<Arc<ICache>>,
     /// `dev` came from the anonymous allocator and returns to it on removal.
     anon: bool,
-    /// Partial mount (procfs.synth): when set, only paths under the prefix whose remainder (`/name...`) the
+    /// Partial mount (/proc): when set, only paths under the prefix whose remainder (`/name...`) the
     /// predicate accepts route here; every other path under the prefix falls through to the next mount.
     pub claim: Option<fn(&[u8]) -> bool>,
 }

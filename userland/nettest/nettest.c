@@ -40,8 +40,8 @@
  *   tcp_http                GET / from -t, expects an "HTTP/1." status line
  *   tcp_shutdown            over 127.0.0.1: SHUT_WR on the client is EOF for
  *                           the server while the server's reply still reaches
- *                           the client; shutdown() of an unconnected socket and
- *                           of a listener is ENOTCONN
+ *                           the client; shutdown() of an unconnected socket is
+ *                           ENOTCONN, of a listener it ends the listening
  *   icmp_sockopt            SO_TYPE/SO_PROTOCOL of a ping socket are
  *                           SOCK_DGRAM/IPPROTO_ICMP
  *   tcp_nodelay             TCP_NODELAY reads back what was set (int, optlen
@@ -524,8 +524,17 @@ static void tcp_shutdown(void) {
     if (l < 0 || bind(l, (struct sockaddr *)&a, sizeof a) < 0 || listen(l, 4) < 0) {
         fail(N, "listener: %s", strerror(errno)); if (l >= 0) close(l); return;
     }
+    /* A listener stops listening (Linux tcp_disconnect); one of its own, l is still needed. */
+    int l2 = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a2 = sin4("127.0.0.1", 0);
+    if (l2 < 0 || bind(l2, (struct sockaddr *)&a2, sizeof a2) < 0 || listen(l2, 4) < 0) {
+        fail(N, "second listener: %s", strerror(errno)); if (l2 >= 0) close(l2); close(l); return;
+    }
+    int rl = shutdown(l2, SHUT_RDWR);
     errno = 0;
-    int rl = shutdown(l, SHUT_RDWR), el = errno;
+    int al = accept(l2, NULL, NULL), el = errno;
+    if (al >= 0) close(al);
+    close(l2);
     int u = socket(AF_INET, SOCK_STREAM, 0);
     errno = 0;
     int ru = shutdown(u, SHUT_WR), eu = errno;
@@ -554,9 +563,9 @@ static void tcp_shutdown(void) {
     else if (!srv_ok) fail(N, "server read %zd bytes before EOF (want \"ping\" then EOF)", n1);
     else if (w != 4 || n2 != 4 || memcmp(b, "pong", 4) != 0) fail(N, "reply after SHUT_WR: sent %zd, client read %zd", w, n2);
     else if (wc >= 0 || ew != EPIPE) fail(N, "send after SHUT_WR = %zd errno %s (want EPIPE)", wc, strerror((int)ew));
-    else if (rl == 0 || el != ENOTCONN) fail(N, "shutdown(listener) = %d errno %s (want ENOTCONN)", rl, strerror(el));
+    else if (rl != 0 || al >= 0 || el != EINVAL) fail(N, "shutdown(listener) = %d, accept then %d errno %s (want 0, EINVAL)", rl, al, strerror(el));
     else if (ru == 0 || eu != ENOTCONN) fail(N, "shutdown(unconnected) = %d errno %s (want ENOTCONN)", ru, strerror(eu));
-    else { printf("%s: half-close both ways, ENOTCONN on listener/unconnected\n", N); pass(N); }
+    else { printf("%s: half-close both ways, a listener stops, ENOTCONN on unconnected\n", N); pass(N); }
 }
 
 /* A process killed while it holds the last copy of an accepted socket must
@@ -659,6 +668,55 @@ static void lo_slash8(void) {
     close(t); close(u);
     if (un != 2) fail(N, "udp 127.0.0.5: recv %zd (%s)", un, strerror(errno));
     else { printf("%s: tcp 127.0.0.3 and udp 127.0.0.5 work\n", N); pass(N); }
+}
+
+/* A UDP server on INADDR_ANY with datagrams waiting on two interfaces: a burst over loopback that
+ * fits Linux's default receive buffer arrives whole, the datagram from the network gets its turn
+ * inside it, and recv() returns what MSG_PEEK showed. */
+static void udp_any_two_links(const char *dns, const char *name) {
+    const char *N = "udp_any_two_links";
+    enum { BURST = 200 };
+    if (!strncmp(dns, "127.", 4)) { skip(N, "(the name server is local)"); return; }
+    int s = socket(AF_INET, SOCK_DGRAM, 0), c = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in any = sin4("0.0.0.0", 0), to = sin4("127.0.0.1", 0), ns = sin4(dns, 53);
+    /* A chosen port, not port 0: only that is a server on every interface. */
+    int bound = 0;
+    for (int i = 0; i < 50 && s >= 0 && !bound; i++) {
+        any.sin_port = to.sin_port = htons((uint16_t)(20000 + (getpid() + i * 37) % 10000));
+        bound = bind(s, (struct sockaddr *)&any, sizeof any) == 0;
+    }
+    if (!bound || c < 0) { fail(N, "socket/bind: %s", strerror(errno)); close(s); close(c); return; }
+    struct pollfd p = { s, POLLIN, 0 };
+    uint8_t b[1500], k[1500], q[300];
+    /* The server is busy on loopback. */
+    for (int i = 0; i < 3; i++) {
+        if (sendto(c, "warm", 4, 0, (struct sockaddr *)&to, sizeof to) != 4 || poll(&p, 1, 2000) != 1 || recv(s, b, sizeof b, 0) != 4) {
+            fail(N, "loopback datagram %d: %s", i, strerror(errno)); close(s); close(c); return;
+        }
+    }
+    uint16_t id = (uint16_t)(getpid() * 17 + 3);
+    int ql = dns_query(q, id, name);
+    if (sendto(s, q, ql, 0, (struct sockaddr *)&ns, sizeof ns) != ql || poll(&p, 1, 3000) != 1) {
+        skip(N, "(no answer from the name server)"); close(s); close(c); return;
+    }
+    for (uint32_t i = 0; i < BURST; i++) {
+        if (sendto(c, &i, 4, 0, (struct sockaddr *)&to, sizeof to) != 4) { fail(N, "send %u: %s", i, strerror(errno)); close(s); close(c); return; }
+    }
+    int got = 0, dnsat = -1, ordered = 1, peeked = 1;
+    for (int i = 0; i < BURST + 8 && poll(&p, 1, 500) == 1; i++) {
+        ssize_t kn = recv(s, k, sizeof k, MSG_PEEK | MSG_DONTWAIT), n = recv(s, b, sizeof b, MSG_DONTWAIT);
+        if (n < 0) break;
+        if (kn != n || memcmp(k, b, (size_t)n)) peeked = 0;
+        if (n == 4) { uint32_t v; memcpy(&v, b, 4); if (v != (uint32_t)got) ordered = 0; got++; }
+        else if (n >= 12 && (uint16_t)(b[0] << 8 | b[1]) == id && dnsat < 0) dnsat = i;
+    }
+    close(s); close(c);
+    if (got != BURST) fail(N, "%d of %d loopback datagrams", got, BURST);
+    else if (!ordered) fail(N, "loopback datagrams out of order");
+    else if (!peeked) fail(N, "recv returned another datagram than MSG_PEEK");
+    else if (dnsat < 0) fail(N, "the datagram from the network was not received");
+    else if (dnsat >= BURST) fail(N, "the datagram from the network came after the whole burst");
+    else { printf("%s: network datagram at %d of %d\n", N, dnsat, BURST); pass(N); }
 }
 
 /* close() right after sendto must still deliver the queued raw ICMP packet. */
@@ -1290,6 +1348,7 @@ int main(int argc, char **argv) {
     if (want("tcp_shutdown")) tcp_shutdown();
     if (want("tcp_kill_closes")) tcp_kill_closes();
     if (want("lo_slash8")) lo_slash8();
+    if (want("udp_any_two_links")) udp_any_two_links(dns, name);
     if (want("raw_close_delivers")) raw_close_delivers();
     if (want("icmp_sockopt")) icmp_sockopt();
     if (want("tcp_nodelay")) tcp_nodelay();

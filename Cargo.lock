@@ -993,6 +993,7 @@ dependencies = [
  "netctl-abi",
  "sched",
  "smoltcp",
+ "sockfilter",
  "spin",
  "vfs-server",
 ]
@@ -1120,6 +1121,10 @@ dependencies = [
  "heapless",
  "managed",
 ]
+
+[[package]]
+name = "sockfilter"
+version = "0.1.0"
 
 [[package]]
 name = "spin"

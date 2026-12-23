@@ -42,6 +42,77 @@ pub(crate) struct Vif {
     pub peer: Sid,
     /// Veth: the bridge this end is enslaved to (`NO_PEER` = none). A port owns no stack.
     pub master: Sid,
+    pub report: Report,
+}
+
+/// What netlink and `/sys/class/net` tell about a link and nothing here depends on.
+#[derive(Clone, Copy)]
+pub(crate) struct Report {
+    /// NET_NAME_*: 1 a name the kernel numbered, 2 fixed, 3 given by the user, 4 renamed.
+    pub name_type: u8,
+    /// NET_ADDR_*: 0 permanent, 1 made up, 3 set.
+    pub addr_type: u8,
+    /// A bridge port's number in its bridge, from 1.
+    pub port_no: u8,
+    /// Bridge: it has had a port or got an address. Until then Linux gives it a carrier whose state it doesn't know.
+    pub settled: bool,
+    pub carrier: bool,
+    /// How often the carrier came and went.
+    pub changes: [u32; 2],
+}
+
+impl Report {
+    pub(crate) const LO: Report = Report { name_type: 2, addr_type: 0, port_no: 0, settled: false, carrier: true, changes: [0; 2] };
+    /// `named`, `mac`: the user gave a name, an address.
+    pub(crate) fn new(kind: VifKind, named: bool, mac: bool) -> Report {
+        let bridge = kind == VifKind::Bridge;
+        Report { name_type: if named { 3 } else { 1 }, addr_type: if mac { 3 } else { 1 }, port_no: 0, settled: mac,
+                 carrier: bridge, changes: [0, !bridge as u32] }
+    }
+}
+
+/// Bring every link's carrier up to date and count what changed. Called after each change that can move one.
+pub(crate) fn sync_carriers(v: &mut VifTable) {
+    // The bridges after their ports.
+    for bridges in [false, true] {
+        for i in 0..v.len() {
+            let Some(x) = v[i].as_ref() else { continue };
+            if (x.kind == VifKind::Bridge) != bridges { continue; }
+            let on = match x.kind {
+                VifKind::Lo => true,
+                VifKind::Tap | VifKind::Tun => x.tun != NO_TUN,
+                VifKind::Veth => x.admin_up && v.get(x.peer as usize).and_then(|p| p.as_ref()).is_some_and(|p| p.admin_up),
+                VifKind::Bridge => !x.report.settled || v.iter().flatten().any(|p| p.master as usize == i && p.report.carrier),
+            };
+            let Some(x) = v[i].as_mut() else { continue };
+            if x.report.carrier != on {
+                x.report.carrier = on;
+                let n = &mut x.report.changes[!on as usize];
+                *n = n.wrapping_add(1);
+            }
+        }
+    }
+}
+
+/// The lowest port number that is free in bridge `b`.
+pub(crate) fn free_port_no(v: &VifTable, b: Sid) -> u8 {
+    (1..=u8::MAX).find(|&n| !v.iter().flatten().any(|p| p.master == b && p.report.port_no == n)).unwrap_or(0)
+}
+
+/// IF_OPER_*, as Linux reports them.
+pub(crate) const OPER_UNKNOWN: u8 = 0;
+pub(crate) const OPER_DOWN: u8 = 2;
+pub(crate) const OPER_LOWER_DOWN: u8 = 3;
+pub(crate) const OPER_UP: u8 = 6;
+
+impl Vif {
+    pub(crate) fn running(&self) -> bool { self.admin_up && self.report.carrier }
+    pub(crate) fn oper(&self) -> u8 {
+        if !self.admin_up { OPER_DOWN }
+        else if !self.report.carrier { if self.kind == VifKind::Veth && self.peer != NO_PEER { OPER_LOWER_DOWN } else { OPER_DOWN } }
+        else if self.kind == VifKind::Lo || self.kind == VifKind::Bridge && !self.report.settled { OPER_UNKNOWN }
+        else { OPER_UP }
+    }
 }
 
 pub(crate) const NO_PEER: Sid = 255;
@@ -112,7 +183,34 @@ mod tests {
 
     fn vif(up: bool, addrs: &[([u8; 4], u8)]) -> Vif {
         Vif { netns: 1, ifindex: 2, name: [0; 16], kind: VifKind::Lo, admin_up: up, mtu: 1500, mac: [0; 6],
-              addrs: addrs.to_vec(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER }
+              addrs: addrs.to_vec(), addrs6: Vec::new(), routes6: Vec::new(), rxq: VecDeque::new(), rxsrc: VecDeque::new(), tun: NO_TUN, pending: false, peer: NO_PEER, master: NO_PEER, report: Report::LO }
+    }
+
+    #[test]
+    fn carriers_and_ports() {
+        let mut v: VifTable = [const { None }; MAX_STACKS];
+        let (br, a, b) = (5u8, 6u8, 7u8);
+        let mk = |kind, peer| Vif { kind, peer, report: Report::new(kind, true, false), ..vif(false, &[]) };
+        v[br as usize] = Some(mk(VifKind::Bridge, NO_PEER));
+        v[a as usize] = Some(mk(VifKind::Veth, b));
+        v[b as usize] = Some(mk(VifKind::Veth, a));
+        fn at(v: &mut VifTable, s: Sid) -> &mut Vif { v[s as usize].as_mut().unwrap() }
+        let see = |v: &mut VifTable, s: Sid| { sync_carriers(v); let x = at(v, s); (x.running(), x.oper(), x.report.changes) };
+        assert_eq!(see(&mut v, a), (false, OPER_DOWN, [0, 1]));
+        // Up without ever having had a port.
+        at(&mut v, br).admin_up = true;
+        assert_eq!(see(&mut v, br), (true, OPER_UNKNOWN, [0, 0]));
+        at(&mut v, a).admin_up = true;
+        assert_eq!(see(&mut v, a), (false, OPER_LOWER_DOWN, [0, 1]));
+        let n = free_port_no(&v, br);
+        (at(&mut v, a).master, at(&mut v, a).report.port_no, at(&mut v, br).report.settled) = (br, n, true);
+        assert_eq!((n, free_port_no(&v, br)), (1, 2));
+        assert_eq!(see(&mut v, br), (false, OPER_DOWN, [0, 1]));
+        at(&mut v, b).admin_up = true;
+        assert_eq!(see(&mut v, br), (true, OPER_UP, [1, 1]));
+        assert_eq!(see(&mut v, a), (true, OPER_UP, [1, 1]));
+        at(&mut v, a).master = NO_PEER;
+        assert_eq!(see(&mut v, br), (false, OPER_DOWN, [1, 2]));
     }
 
     #[test]

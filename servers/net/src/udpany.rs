@@ -23,29 +23,85 @@
 
 use super::*;
 
+/// Datagrams a mirror's receive buffer has slots for.
+const MIRROR_RX_SLOTS: usize = 256;
+
 /// Mirrors: smaller receive buffers than a primary's, but room for the
 /// largest datagram both ways (a send leaves through the mirror on the
 /// destination's interface; with 32 KiB a 64 KiB datagram never fit).
 fn new_mirror_socket() -> Option<udp::Socket<'static>> {
     let rxb = alloc_net_buf(128 * 1024, 16 * 1024)?;
     let txb = alloc_net_buf(128 * 1024, 8 * 1024)?;
-    let rx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 64], rxb);
+    // About what Linux's default receive buffer holds of small datagrams (212992 bytes, 768 each):
+    // with 64 slots a sender on another CPU overran the reader before it was awake.
+    let mut slots = alloc::vec::Vec::new();
+    slots.try_reserve_exact(MIRROR_RX_SLOTS).ok()?;
+    slots.resize(MIRROR_RX_SLOTS, udp::PacketMetadata::EMPTY);
+    let rx = udp::PacketBuffer::new(slots, rxb);
     let tx = udp::PacketBuffer::new(alloc::vec![udp::PacketMetadata::EMPTY; 32], txb);
     Some(udp::Socket::new(rx, tx))
 }
 
-/// Per description: the socket on each stack, primary included.
 /// Number of wildcard servers: `of` answers None without the map lock while it is 0.
 static MIRRORS_N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-fn mirrors_remove(ofd: u32) -> Option<[Option<SocketHandle>; MIRROR_STACKS]> {
+/// One wildcard server: the socket on each stack, primary included.
+#[derive(Clone, Copy)]
+struct Mirrors {
+    hs: [Option<SocketHandle>; MIRROR_STACKS],
+    /// Bit `sid`: `hs[sid]` is set (kept by `set`); a lookup reads only those.
+    mask: u64,
+    /// The stack the last datagram came from: the next receive looks there first.
+    first: Sid,
+}
+
+const _: () = assert!(MIRROR_STACKS <= u64::BITS as usize);
+
+impl Mirrors {
+    fn new(first: Sid) -> Self { Mirrors { hs: [None; MIRROR_STACKS], mask: 0, first } }
+    fn set(&mut self, sid: Sid, h: Option<SocketHandle>) {
+        self.hs[sid as usize] = h;
+        if h.is_some() { self.mask |= 1 << sid; } else { self.mask &= !(1 << sid); }
+    }
+    /// Every (stack, socket), `lead` first, then round from there (`rxturn::after`).
+    fn list(&self, lead: (Sid, SocketHandle)) -> Socks {
+        let mut v = Socks::one(lead);
+        for sid in crate::rxturn::after(self.mask, lead.0 as u32) {
+            if let Some(h) = self.hs[sid as usize] { v.push((sid as Sid, h)); }
+        }
+        v
+    }
+}
+
+/// The sockets of a server, one per stack. The usual handful (lo, a NIC or two, a bridge) needs no
+/// heap: a receive and a poll build one of these for every datagram.
+pub(crate) struct Socks { v: [(Sid, SocketHandle); SOCKS_INLINE], n: usize, more: alloc::vec::Vec<(Sid, SocketHandle)>, short: bool }
+const SOCKS_INLINE: usize = 6;
+
+impl Socks {
+    pub(crate) fn one(x: (Sid, SocketHandle)) -> Self { Socks { v: [x; SOCKS_INLINE], n: 1, more: alloc::vec::Vec::new(), short: false } }
+    /// Some sockets are missing: there was no memory for the long list.
+    pub(crate) fn short(&self) -> bool { self.short }
+    fn push(&mut self, x: (Sid, SocketHandle)) {
+        if self.n < SOCKS_INLINE { self.v[self.n] = x; self.n += 1; return; }
+        if self.more.try_reserve(self.n + 1).is_err() { self.short = true; return; }
+        if self.more.is_empty() { self.more.extend_from_slice(&self.v); }
+        self.more.push(x);
+    }
+}
+impl core::ops::Deref for Socks {
+    type Target = [(Sid, SocketHandle)];
+    fn deref(&self) -> &Self::Target { if self.more.is_empty() { &self.v[..self.n] } else { &self.more } }
+}
+
+fn mirrors_remove(ofd: u32) -> Option<Mirrors> {
     let mut m = MIRRORS.lock();
     let r = m.remove(&ofd);
     MIRRORS_N.store(m.len(), core::sync::atomic::Ordering::Release);
     r
 }
 
-static MIRRORS: Mutex<alloc::collections::BTreeMap<u32, [Option<SocketHandle>; MIRROR_STACKS]>> =
+static MIRRORS: Mutex<alloc::collections::BTreeMap<u32, Mirrors>> =
     Mutex::new(alloc::collections::BTreeMap::new());
 
 /// Port of each wildcard server in MIRRORS, for a stack built after it
@@ -59,7 +115,7 @@ static PORTS: Mutex<crate::latestack::Registry<(u16, Option<smoltcp::wire::IpVer
 /// holds no net lock.
 /// Stack `sid` was removed: its mirror sockets went with it.
 pub(crate) fn forget_sid(sid: Sid) {
-    for hs in MIRRORS.lock().values_mut() { hs[sid as usize] = None; }
+    for m in MIRRORS.lock().values_mut() { m.set(sid, None); }
 }
 
 pub(crate) fn adopt(sid: Sid) -> usize {
@@ -83,7 +139,7 @@ pub(crate) fn adopt(sid: Sid) -> usize {
             // Commit only into a server that is still a wildcard one and
             // has no socket there yet; otherwise the new one goes again.
             let kept = match MIRRORS.lock().get_mut(&ofd) {
-                Some(hs) if hs[sid as usize].is_none() => { hs[sid as usize] = Some(h); true }
+                Some(m) if m.hs[sid as usize].is_none() => { m.set(sid, Some(h)); true }
                 _ => false,
             };
             if !kept {
@@ -97,7 +153,50 @@ pub(crate) fn adopt(sid: Sid) -> usize {
 
 /// The per-stack sockets of description `ofd` (`None` = not a wildcard
 /// server: one stack only).
-pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MIRROR_STACKS]> {
+pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MIRROR_STACKS]> { with(ofd, |m| m.hs) }
+
+/// Whether description `ofd` is a wildcard server.
+pub(crate) fn is_server(ofd: u32) -> bool {
+    ofd != 0 && MIRRORS_N.load(core::sync::atomic::Ordering::Acquire) != 0 && MIRRORS.lock().contains_key(&ofd)
+}
+
+/// Every (stack, socket) of server `ofd`, `primary` first (`None` = not a wildcard server).
+pub(crate) fn socks(ofd: u32, primary: (Sid, SocketHandle)) -> Option<Socks> { listed(ofd, |_| Some(primary)) }
+
+/// As `socks`, in the order a receive looks at them: the stack that had the last datagram first,
+/// so a server busy on one interface does not lock the others' stacks for each datagram.
+pub(crate) fn rx_socks(ofd: u32) -> Option<Socks> {
+    listed(ofd, |m| {
+        let sid = if m.hs[m.first as usize].is_some() { m.first } else { m.mask.trailing_zeros() as Sid };
+        m.hs.get(sid as usize).copied().flatten().map(|h| (sid, h))
+    })
+}
+
+/// The list of server `ofd` led by the socket `lead` picks. One too long for `Socks`' inline part
+/// is built from a copy, so that nothing is allocated under the map lock.
+fn listed(ofd: u32, lead: impl FnOnce(&Mirrors) -> Option<(Sid, SocketHandle)>) -> Option<Socks> {
+    let r = with(ofd, |m| {
+        let lead = lead(m)?;
+        // The lead may be missing in the mask (its stack was removed): one more than the bits.
+        Some(if (m.mask.count_ones() as usize) < SOCKS_INLINE { Ok(m.list(lead)) } else { Err((*m, lead)) })
+    }).flatten()?;
+    Some(r.unwrap_or_else(|(m, lead)| m.list(lead)))
+}
+
+/// A receive took a datagram from stack `sid`, having looked at `order` (`rx_socks`). After
+/// `rxturn::TURN` datagrams from one stack the next one has its turn, so none waits for ever.
+pub(crate) fn rx_took(ofd: u32, order: &Socks, sid: Sid) {
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    if order.len() < 2 { return; }
+    // Datagrams since the last turn. Two servers may share a counter: a turn then comes early.
+    static TAKEN: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+    let count = || TAKEN[ofd as usize % TAKEN.len()].fetch_add(1, Relaxed);
+    let Some(next) = crate::rxturn::next(order[0].0, order[1].0, sid, count) else { return };
+    if let Some(m) = MIRRORS.lock().get_mut(&ofd) { m.first = next; }
+}
+
+/// Run `f` on the entry of server `ofd` under the map lock (no stack may be locked in it).
+fn with<R>(ofd: u32, f: impl FnOnce(&Mirrors) -> R) -> Option<R> {
     if ofd == 0 || MIRRORS_N.load(core::sync::atomic::Ordering::Acquire) == 0 { return None; }
     // A mirror on a stack that was freed (DELLINK / netns reap) names a socket
     // that is gone, or worse a socket of a new stack at the same id: callers
@@ -106,7 +205,7 @@ pub(crate) fn of(ofd: u32) -> Option<[Option<SocketHandle>; MIRROR_STACKS]> {
     // mirrors from the map instead of every call locking every mirror's stack.
     let g = crate::STACK_GEN.load(core::sync::atomic::Ordering::Acquire);
     if SWEPT_GEN.load(core::sync::atomic::Ordering::Acquire) != g { sweep(g); }
-    MIRRORS.lock().get(&ofd).copied()
+    MIRRORS.lock().get(&ofd).map(f)
 }
 
 /// Generation of `STACK_GEN` the map was last swept for.
@@ -115,7 +214,7 @@ static SWEPT_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64:
 /// Clear every mirror whose stack or socket is gone. Map lock released while the stacks are locked.
 fn sweep(g: u64) {
     let snap: alloc::vec::Vec<(u32, [Option<SocketHandle>; MIRROR_STACKS])> =
-        MIRRORS.lock().iter().map(|(k, v)| (*k, *v)).collect();
+        MIRRORS.lock().iter().map(|(k, v)| (*k, v.hs)).collect();
     let mut dead = alloc::vec::Vec::new();
     for (ofd, hs) in snap.iter() {
         for (sid, h) in hs.iter().enumerate() {
@@ -127,7 +226,7 @@ fn sweep(g: u64) {
     if !dead.is_empty() {
         let mut m = MIRRORS.lock();
         for (ofd, sid, x) in dead {
-            if let Some(hs) = m.get_mut(&ofd) { if hs[sid] == Some(x) { hs[sid] = None; } }
+            if let Some(e) = m.get_mut(&ofd) { if e.hs[sid] == Some(x) { e.set(sid as Sid, None); } }
         }
     }
     SWEPT_GEN.store(g, core::sync::atomic::Ordering::Release);
@@ -137,8 +236,8 @@ fn sweep(g: u64) {
 /// port `port`) a socket on every other stack. Caller holds SOCK_TABLES.
 pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: u16, fam: Option<smoltcp::wire::IpVersion>) {
     if ofd == 0 { return; }
-    let mut hs = [None; MIRROR_STACKS];
-    hs[psid as usize] = Some(primary);
+    let mut hs = Mirrors::new(psid);
+    hs.set(psid, Some(primary));
     for sid in iface::ns_sids(ns) {
         if sid == psid { continue; }
         let mut stack = stack_for(sid);
@@ -150,7 +249,7 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
         socket.set_reuseport(sock_opts(ofd).reuseport);
         socket.set_owner(ofd);
         if !s.socket_set.try_reserve_slot() { continue; }
-        hs[sid as usize] = Some(s.socket_set.add(socket));
+        hs.set(sid, Some(s.socket_set.add(socket)));
     }
     { let mut m = MIRRORS.lock(); m.insert(ofd, hs); MIRRORS_N.store(m.len(), core::sync::atomic::Ordering::Release); }
     // A stack built later in the namespace (wifi0, a veth) takes the server over (`adopt`).
@@ -162,8 +261,8 @@ pub(crate) fn create(ns: u16, ofd: u32, psid: Sid, primary: SocketHandle, port: 
 pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
     if ofd == 0 { return; }
     PORTS.lock().unregister(ofd);
-    let Some(hs) = mirrors_remove(ofd) else { return };
-    for (sid, h) in hs.iter().enumerate() {
+    let Some(m) = mirrors_remove(ofd) else { return };
+    for (sid, h) in m.hs.iter().enumerate() {
         let Some(h) = *h else { continue };
         if Some(sid as Sid) == primary_sid { continue; }
         let mut stack = stack_for(sid as Sid);
@@ -179,7 +278,7 @@ pub(crate) fn release(ofd: u32, primary_sid: Option<Sid>) {
 /// SOCK_TABLES; the map is released before any stack is locked.
 pub(crate) fn collapse(ofd: u32, keep: Sid) -> Option<Option<SocketHandle>> {
     if ofd == 0 { return None; }
-    let hs = mirrors_remove(ofd)?;
+    let hs = mirrors_remove(ofd)?.hs;
     PORTS.lock().unregister(ofd);
     let mut kept = None;
     for (sid, h) in hs.iter().enumerate() {
@@ -204,15 +303,13 @@ pub(crate) fn send_via(ns: u16, hs: &[Option<SocketHandle>; MIRROR_STACKS], prim
     }
 }
 
-/// Every (stack, socket) of a wildcard server, primary first.
+/// Every (stack, socket) of a set of mirrors (`icmpany` too), primary first.
 pub(crate) fn order(hs: &[Option<SocketHandle>; MIRROR_STACKS], primary: (Sid, SocketHandle))
-    -> alloc::vec::Vec<(Sid, SocketHandle)>
+    -> impl Iterator<Item = (Sid, SocketHandle)> + '_
 {
-    let mut v = alloc::vec![primary];
-    for (sid, h) in hs.iter().enumerate() {
-        if let Some(h) = *h {
-            if sid as Sid != primary.0 { v.push((sid as Sid, h)); }
-        }
-    }
-    v
+    core::iter::once(primary).chain(hs.iter().enumerate()
+        .filter_map(move |(sid, h)| h.filter(|_| sid as Sid != primary.0).map(|h| (sid as Sid, h))))
 }
+
+/// The `hs` of a socket with no mirrors.
+pub(crate) const NO_MIRRORS: [Option<SocketHandle>; MIRROR_STACKS] = [None; MIRROR_STACKS];

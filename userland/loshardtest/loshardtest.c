@@ -106,7 +106,7 @@ static void case_nettestlike(void) {
         close(c); close(l);
         ping_id = (getpid() ^ 0x5a00) & 0xffff;
         int ok = ping_once(0x5a5a);
-        if (ok != 1) printf("NOTE nettestlike %d: first echo after TCP + kill got no reply (%d)\n", round, ok);
+        CHECK(ok == 1, "nettestlike %d: first echo after TCP + kill got no reply (%d)", round, ok);
     }
 }
 // Echo replies for a spread of idents after shards exist (the pid-derived ident of nettest).
@@ -128,7 +128,9 @@ static void case_identscan(void) {
         if (ping_once(id) != 1) { if (first < 0) first = id; if (bad++ < 8) printf("identscan: no reply for ident 0x%x (seq %d)\n", ping_id, id); }
     }
     ping_wait = 2.0; ping_id = 0x4c53;
-    if (bad) printf("NOTE identscan: %d idents without a reply, first %d (open: first raw echo after a shard pair can be late, see TODO)\n", bad, first);
+    // The first packet to an address of lo waits for nobody (it used to wait for ARP, a second or two).
+    CHECK(r1 == 1 && ping_lat < 0.9, "identscan: first echo after the pair: %d, %.3f s", r1, ping_lat);
+    CHECK(bad == 0, "identscan: %d idents without a reply, first %d", bad, first);
 }
 static char sbuf[1 << 20];
 static void case_leak(int iters) {

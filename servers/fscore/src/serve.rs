@@ -87,6 +87,9 @@ pub trait Host: Sync {
     /// A named-FIFO pipe ring keyed `(port, payload)` (the open reply's `gen24 << 32 | ino32`) is still in use (open end or
     /// buffered data). Default: always, so nothing is ever pruned.
     fn fifo_busy(&self, _port: u32, _payload: u64) -> bool { true }
+    /// `old` was renamed to `new` in the mount at `port` (`exchange`: and `new` to `old`): `inos` (0: none) are what moved, a device
+    /// or a directory at least.
+    fn dev_renamed(&self, _port: u32, _inos: [u64; 2], _old: &[u8], _new: &[u8], _exchange: bool) {}
     /// The calling task (thread) and whether a task still exists: pending FIFO ids of an exited opener are dropped.
     fn cur_tid(&self) -> u32 { 0 }
     fn task_alive(&self, _tid: u32) -> bool { true }
@@ -407,13 +410,32 @@ pub struct LazyCred<'a> {
     bx: Option<&'a Cx>,
     c: core::cell::OnceCell<xattr::Cred>,
     x: core::cell::OnceCell<Cx>,
+    /// The device node an open answered with its number (`-DEVNODE_BASE` codes).
+    node: core::cell::Cell<DevNode>,
+}
+/// Which inode of a mount a device was opened through. `ino` 0: not known.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct DevNode { pub ino: u64, pub gen: u32 }
+impl DevNode {
+    /// From the reply of a `VFS_OPEN` message (behind the result code).
+    pub fn of_reply(m: &Message) -> DevNode {
+        let mut i = [0u8; 8];
+        let mut g = [0u8; 4];
+        i.copy_from_slice(&m.data[8..16]);
+        g.copy_from_slice(&m.data[16..20]);
+        DevNode { ino: u64::from_le_bytes(i), gen: u32::from_le_bytes(g) }
+    }
+    fn put(self, m: &mut Message) {
+        m.data[8..16].copy_from_slice(&self.ino.to_le_bytes());
+        m.data[16..20].copy_from_slice(&self.gen.to_le_bytes());
+    }
 }
 impl<'a> LazyCred<'a> {
     pub fn new(host: &'a dyn Host, pid: u32) -> Self {
-        LazyCred { host, pid, bc: None, bx: None, c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new() }
+        LazyCred { host, pid, bc: None, bx: None, c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default() }
     }
     fn built(host: &'a dyn Host, pid: u32, c: &'a xattr::Cred, cx: &'a Cx) -> Self {
-        LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new() }
+        LazyCred { host, pid, bc: Some(c), bx: Some(cx), c: core::cell::OnceCell::new(), x: core::cell::OnceCell::new(), node: Default::default() }
     }
     /// The credential was materialised (so a walk cannot be cred-independent).
     fn is_built(&self) -> bool { self.bc.is_some() || self.c.get().is_some() }
@@ -1804,6 +1826,10 @@ impl Serve {
     /// means "take the message path" (create, O_TMPFILE, canon mounts, owner gate, symlinks, `..`, chroot): nothing
     /// observable happened. `Some(v)` is the value `handle(VFS_OPEN)` would put in the reply (fid, `-errno`, device/FIFO code).
     pub fn open_direct(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32) -> Option<i64> {
+        self.open_direct_node(host, full, flags, pid, &mut DevNode::default())
+    }
+    /// [`Serve::open_direct`], and into `dev` the node when the answer is a device code.
+    pub fn open_direct_node(&self, host: &dyn Host, full: &[u8], flags: u64, pid: u32, dev: &mut DevNode) -> Option<i64> {
         if flags & O_CREAT != 0 || flags & (O_DIRECTORY | 0o20000000) == (O_DIRECTORY | 0o20000000)
             || self.owner_gate.load(SeqCst) != 0 { return None; }
         if self.canon.load(Relaxed) { return self.open_direct_canon(host, full, flags, pid); }
@@ -1815,9 +1841,25 @@ impl Serve {
             Err(Wr::Redirect) => return None,
         };
         let v = self.open_finish_v(host, node, full, flags, &lc, false, &[]);
+        *dev = lc.node.get();
         // Generation mismatch (inode number reused since the lookup): nothing observable happened; the message path retries.
         if v == ESTALE.neg() { return None; }
         Some(v)
+    }
+    /// An open of a character device that needs nothing but the per-CPU path cache: a device everybody may open this way
+    /// (mode bits, no ACL), below directories everybody may search (else the path is not in that cache). The same answer
+    /// [`Serve::open_direct_node`] gives; `None`: ask there. Runs with a per-CPU flag held: no lock, no file-system call.
+    pub fn open_dev_peek(&self, host: &dyn Host, full: &[u8], flags: u64) -> Option<(i64, DevNode)> {
+        if flags & (O_CREAT | O_PATH | O_DIRECTORY) != 0 || PCACHE.load(Relaxed) != 1 || self.owner_gate.load(SeqCst) != 0
+            || !self.is_direct() || self.canon.load(Relaxed) || self.nodev.load(Relaxed) || host.jailed() || host.exec_open() { return None; }
+        let rel = self.rl(full);
+        if rel.is_empty() || rel.len() > LC_NAME || rel.last() == Some(&b'/') { return None; }
+        let n = self.lc_get(PC_KEY, rel)?;
+        let a = &n.v.attr;
+        if n.ino == PC_NEG || a.kind() != S_IFCHR || a.rdev as u32 == 0 { return None; }
+        let want = match flags & O_ACCMODE { 0 => xattr::MAY_READ, 1 => xattr::MAY_WRITE, 2 => xattr::MAY_READ | xattr::MAY_WRITE, _ => return None };
+        if n.v.acl.is_some() || want & !perm_all(a.mode) != 0 { return None; }
+        Some((-(DEVNODE_BASE + (a.rdev & 0xFFFF_FFFF) as i64), DevNode { ino: n.ino, gen: a.gen }))
     }
     /// `open_direct` on a canonical-path mount: only a hit of the remembered walk (`walk_memo`) is answered here, exactly as
     /// `open_x` would after it; a miss, a truncating open and an `ESTALE` (the caller maps it) take the message path, with
@@ -1953,7 +1995,8 @@ impl Serve {
     fn open_finish(&self, host: &dyn Host, msg: &Message, node: Node, full: &[u8], flags: u64, lc: &LazyCred, want_canon: bool, canon_path: &[u8], budget: u32) -> Message {
         let ino = node.ino;
         let r = self.open_finish_v(host, node, full, flags, lc, want_canon, canon_path);
-        if r != ESTALE.neg() { return reply(r); }
+        let rep = |r: i64| { let mut m = reply(r); if r <= -DEVNODE_BASE && r > -FIFO_BASE { lc.node.get().put(&mut m); } m };
+        if r != ESTALE.neg() { return rep(r); }
         // The inode number was freed and reused between the lookup and the open (generation mismatch): drop the
         // stale cached view and look the name up once more (Linux LOOKUP_REVAL).
         self.drop_inode(ino);
@@ -1962,7 +2005,7 @@ impl Serve {
         let mut fresh: Vec<u8> = Vec::new();
         let walked = self.walk_open(host, full, follow, flags, cred, lc.cx(), want_canon.then_some(&mut fresh));
         match walked {
-            Ok(n) => reply(self.open_finish_v(host, n, full, flags, lc, want_canon, &fresh)),
+            Ok(n) => rep(self.open_finish_v(host, n, full, flags, lc, want_canon, &fresh)),
             // The name vanished with the old inode: an O_CREAT open creates it (Linux does).
             Err(Wr::E(e)) if e == ENOENT && flags & O_CREAT != 0 && !self.is_ro() && self.fs.trait_mutations() =>
                 self.open_create(host, msg, full, cred, lc.cx(), budget),
@@ -1999,6 +2042,7 @@ impl Serve {
                 }
                 let rd = node.v.attr.rdev;
                 if kind == S_IFCHR && rd as u32 == 0 { return erv(ENXIO); } // whiteout
+                lc.node.set(DevNode { ino: node.ino, gen: node.v.attr.gen });
                 return rv(-(DEVNODE_BASE + (((kind == S_IFBLK) as i64) << 32 | (rd & 0xFFFF_FFFF) as i64)));
             }
             _ => return erv(ENXIO),
@@ -2314,6 +2358,14 @@ pub fn with_direct_hit<R>(port: u32, hit: impl FnOnce(&Serve) -> Option<R>, f: i
         if let Some(r) = hit(sv) { return Some(r); }
         sv.clone()
     };
+    Some(f(&sv))
+}
+/// [`with_direct`] that also leaves the mount with this CPU for [`crate::vfast::dev_open`].
+#[cfg(feature = "kernel")]
+pub fn with_direct_dev<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
+    let g0 = crate::vfast::gen();
+    let sv = find_if(port, |sv| sv.is_direct())?;
+    crate::vfast::dev_note(g0, port, &*sv);
     Some(f(&sv))
 }
 pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {

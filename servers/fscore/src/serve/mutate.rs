@@ -412,6 +412,11 @@ impl Serve {
                 r?;
                 if !ex && dst.is_some() { self.files_deleted(nf); }
                 self.files_renamed(of, nf, ex);
+                // Descriptors of devices are not files of this table.
+                let other = dst.as_ref().filter(|_| ex);
+                if [Some(&src), other].into_iter().flatten().any(|n| matches!(n.v.attr.kind(), S_IFDIR | S_IFCHR | S_IFBLK)) {
+                    host.dev_renamed(self.port.load(Relaxed), [src.ino, other.map_or(0, |d| d.ino)], of, nf, ex);
+                }
                 Ok(0)
             })(),
             VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD => (|| {

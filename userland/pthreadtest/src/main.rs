@@ -20,6 +20,7 @@ use rt::syscall;
 use core::ffi::c_void;
 
 mod churn;
+mod killwait;
 
 pub type pthread_t = *mut c_void;
 pub type pthread_key_t = u32; // musl: unsigned int
@@ -186,6 +187,9 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     }
     if argc >= 2 && arg_eq(argv, 1, b"gkexit_effects") {
         return if test_group_kill_exiting_sibling_effects() { 0 } else { 1 };
+    }
+    if argc >= 2 && arg_eq(argv, 1, b"killwait") {
+        return if killwait::test_killwait() { 0 } else { 1 };
     }
     if argc >= 3 && arg_eq(argv, 1, b"late_leader_churn") {
         return churn_barrier_exit(arg_num(argv, 2));

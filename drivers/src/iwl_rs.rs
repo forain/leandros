@@ -403,11 +403,18 @@ impl Col {
 /// scaling inside it; kept when its best measured throughput beats the old
 /// column's by COL_KEEP_PCT, else the old column comes back and that
 /// column waits twice as long (up to COL_BACKOFF_MAX_MS).
+///
+/// Re-entry hysteresis: two columns of nearly equal throughput would beat each
+/// other by turns, one probe and one switch every COL_SEARCH_MS. A column the
+/// search left is therefore not tried again for COL_HOLD_MS, doubled each time it
+/// is left again (up to COL_BACKOFF_MAX_MS). All holds end when the column in use
+/// falls below half the throughput it was kept for: the channel has changed.
 pub const COL_SEARCH_MS: u64 = 10_000;
 pub const COL_PROBE_LEN_MS: u64 = 1500;
 pub const COL_PROBE_MAX_MS: u64 = 3000;
 pub const COL_KEEP_PCT: u32 = 108;
 pub const COL_BACKOFF_MAX_MS: u64 = 160_000;
+pub const COL_HOLD_MS: u64 = 20_000;
 
 /// What a column probe goes back to.
 #[derive(Clone, Debug)]
@@ -563,6 +570,10 @@ pub struct RateCtl {
     pub col_next_ms: u64,
     col_not_before: Vec<u64>,
     col_backoff: Vec<u64>,
+    /// Per column: how long it was held off when the search last left it (0 =
+    /// not left yet); and the throughput the column in use was kept for.
+    col_hold: Vec<u64>,
+    col_kept_tpt: u32,
     pub col_probes: u64,
     pub col_kept: u64,
     cfg: RateCfg,
@@ -594,7 +605,7 @@ impl RateCtl {
                   probe: None, next_probe_ms: 0, probes: 0, probes_kept: 0, reseeds: 0, leg_att: [0; 2], leg_ok: [0; 2], signal: None, band_24: cfg.band_24, ht_cfg: cfg.ht,
                   cols: alloc::vec![Col { mimo: cfg.ht.map_or(false, |h| h.mimo && h.vht.map_or(true, |v| v.max_mcs_2ss.is_some())), sgi: cfg.ht.map_or(false, |h| h.sgi) }], col: 0,
                   col_probe: None, col_next_ms: 0, col_not_before: alloc::vec![0], col_backoff: alloc::vec![COL_SEARCH_MS],
-                  col_probes: 0, col_kept: 0, cfg: cfg.clone() }
+                  col_hold: alloc::vec![0], col_kept_tpt: 0, col_probes: 0, col_kept: 0, cfg: cfg.clone() }
     }
 
     pub fn cur_r500k(&self) -> u8 { self.rates[self.cur] as u8 }
@@ -619,6 +630,8 @@ impl RateCtl {
         self.cols = cols;
         self.col_not_before = alloc::vec![0; n];
         self.col_backoff = alloc::vec![COL_SEARCH_MS; n];
+        self.col_hold = alloc::vec![0; n];
+        self.col_kept_tpt = 0;
     }
 
     /// The column in use.
@@ -645,13 +658,18 @@ impl RateCtl {
         self.pending = true;
     }
 
-    fn end_col_probe(&mut self, now: u64, keep: bool) {
+    /// `kept`: the probed column's throughput when it stays, None = go back.
+    fn end_col_probe(&mut self, now: u64, kept: Option<u32>) {
         let p = match self.col_probe.take() { Some(p) => p, None => return };
         self.col_next_ms = now + COL_SEARCH_MS;
-        if keep {
+        if let Some(tpt) = kept {
             self.col_kept += 1;
             for b in self.col_backoff.iter_mut() { *b = COL_SEARCH_MS; }
-            for t in self.col_not_before.iter_mut() { *t = 0; }
+            for (t, h) in self.col_not_before.iter_mut().zip(&self.col_hold) { if *h == 0 { *t = 0; } }
+            let hold = (self.col_hold[p.from] * 2).clamp(COL_HOLD_MS, COL_BACKOFF_MAX_MS);
+            self.col_hold[p.from] = hold;
+            self.col_not_before[p.from] = now + hold;
+            self.col_kept_tpt = tpt;
             return;
         }
         self.col_backoff[p.to] = (self.col_backoff[p.to] * 2).min(COL_BACKOFF_MAX_MS);
@@ -670,11 +688,11 @@ impl RateCtl {
     fn column_search(&mut self, now: u64) -> bool {
         if let Some(p) = self.col_probe.as_ref() {
             let (until, old) = (p.until_ms, p.old_tpt);
-            if self.fail_streak >= FAIL_STREAK_TOGGLE { self.end_col_probe(now, false); return true; }
+            if self.fail_streak >= FAIL_STREAK_TOGGLE { self.end_col_probe(now, None); return true; }
             let valid = self.win[self.cur].valid(now);
             if (now >= until && valid) || now >= until + COL_PROBE_MAX_MS {
                 let best = (0..self.rates.len()).filter_map(|i| self.tpt(i, now)).max().unwrap_or(0);
-                self.end_col_probe(now, best as u64 * 100 >= old as u64 * COL_KEEP_PCT as u64);
+                self.end_col_probe(now, (best as u64 * 100 >= old as u64 * COL_KEEP_PCT as u64).then_some(best));
                 return true;
             }
             return false;
@@ -682,6 +700,11 @@ impl RateCtl {
         if self.cols.len() < 2 || self.probe.is_some() { return false; }
         if self.col_next_ms == 0 { self.col_next_ms = now + COL_SEARCH_MS; return false; }
         if now < self.col_next_ms || !self.win[self.cur].valid(now) { return false; }
+        // The channel changed since this column was kept: columns left before may be tried again.
+        if (self.win[self.cur].sr as u64 * self.etpt(self.cur) as u64) * 2 < self.col_kept_tpt as u64 {
+            for (t, h) in self.col_not_before.iter_mut().zip(self.col_hold.iter_mut()) { if *h != 0 { *t = 0; *h = 0; } }
+            self.col_kept_tpt = 0;
+        }
         // Round robin over the other columns that are not backing off.
         let n = self.cols.len();
         let to = (1..n).map(|k| (self.col + k) % n).find(|&k| self.col_not_before[k] <= now);
