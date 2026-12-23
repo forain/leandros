@@ -552,6 +552,15 @@ pub fn owner(id: NsId) -> (u32, u32) {
 /// Live non-initial namespaces (debug/leak checks).
 pub fn live_count() -> usize { (1..NS_MAX).filter(|&i| { let r = REFS[i].load(Relaxed); r != 0 && r != DYING }).count() }
 
+/// Whom what the calling thread takes from the whole system is charged to: the user of the initial namespace who made
+/// the outermost user namespace it is in, since that one can have many mapped ids; its own uid if that was root.
+pub fn charged_uid() -> u32 {
+    let mut n = current_userns();
+    let mut owner = 0;
+    while n != 0 { owner = OWNER_EUID[n as usize].load(Acquire); n = PARENT[n as usize].load(Acquire); }
+    if owner != 0 { owner } else { crate::current_uid() }
+}
+
 /// User namespace of the calling thread.
 pub fn current_userns() -> NsId { userns_of(crate::current_pid()) }
 /// User namespace of `pid` (0 when it does not exist).

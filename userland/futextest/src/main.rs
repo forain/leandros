@@ -91,6 +91,7 @@ extern "C" {
     fn clock_gettime(clk: i32, ts: *mut Timespec) -> i32;
     fn clock_settime(clk: i32, ts: *const Timespec) -> i32;
     fn geteuid() -> u32;
+    fn setresuid(r: u32, e: u32, s: u32) -> i32;
     fn pthread_mutexattr_init(a: *mut MutexAttr) -> i32;
     fn pthread_mutexattr_setpshared(a: *mut MutexAttr, v: i32) -> i32;
     fn pthread_mutexattr_setrobust(a: *mut MutexAttr, v: i32) -> i32;
@@ -1741,6 +1742,140 @@ fn waitv_error() -> bool {
     c.report("waitv_error")
 }
 
+/// The owner of a shared PI lock is killed: a waiter gets the lock, and after it
+/// the next. In half of the rounds the owner is a waiter that is handed the lock
+/// just when it is killed.
+fn pi_owner_killed() -> bool {
+    let mut c = Check(Vec::new());
+    let base = map(4096, MAP_SHARED | MAP_ANON, -1);
+    let (lock, bad) = (word(base), word(unsafe { base.add(4) }));
+    let take = || futex(lock, FUTEX_LOCK_PI, 0, core::ptr::null(), 0);
+    let release = || futex(lock, FUTEX_UNLOCK_PI, 0, core::ptr::null(), 0);
+    let parked = |pid: i32| {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) {
+            if lock.load(SeqCst) & FUTEX_WAITERS != 0 && thread_state(pid as u32) == 'S' { return true; }
+            thread::sleep(Duration::from_millis(1));
+        }
+        false
+    };
+    let sleep_on = || loop { thread::sleep(Duration::from_secs(60)); };
+    for round in 0..60u64 {
+        lock.store(0, SeqCst);
+        let handed = round % 2 == 1;
+        if handed { c.eq("lock", take(), 0); }
+        // It keeps the lock when it gets it.
+        let owner = unsafe { fork() };
+        if owner == 0 { take(); sleep_on(); }
+        if handed { c.ok("first waiter", parked(owner)); }
+        else { c.ok("owner", wake_word(lock, owner as u32)); }
+        let waiters: Vec<i32> = (0..2).map(|_| {
+            let pid = unsafe { fork() };
+            if pid == 0 {
+                let r = take();
+                if r != 0 || lock.load(SeqCst) & TID_MASK != gettid() { bad.fetch_add(1, SeqCst); }
+                thread::sleep(Duration::from_millis(1));
+                if release() != 0 { bad.fetch_add(1, SeqCst); }
+                unsafe { _exit(0); }
+            }
+            c.ok("waiter", parked(pid));
+            pid
+        }).collect();
+        if handed {
+            c.eq("unlock", release(), 0);
+            thread::sleep(Duration::from_micros(round * 7 % 200));
+        }
+        unsafe { kill(owner, SIGKILL); }
+        let t0 = Instant::now();
+        while lock.load(SeqCst) & TID_MASK != 0 && t0.elapsed() < Duration::from_secs(5) { thread::sleep(Duration::from_millis(1)); }
+        let stuck = lock.load(SeqCst) & TID_MASK != 0;
+        c.ok(&format!("round {}: the lock is lost", round), !stuck);
+        for &p in &waiters { if stuck { unsafe { kill(p, SIGKILL); } } wait_child(p); }
+        wait_child(owner);
+        if stuck { break; }
+    }
+    c.eq("wrong results", bad.load(SeqCst) as i64, 0);
+    unsafe { munmap(base, 4096); }
+    c.report("pi_owner_killed")
+}
+
+/// Wait until `w` names task `tid`.
+fn wake_word(w: &AtomicU32, tid: u32) -> bool {
+    let t0 = Instant::now();
+    while w.load(SeqCst) & TID_MASK != tid {
+        if t0.elapsed() > Duration::from_secs(10) { return false; }
+        thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// 70 threads of one user other than root in futex_waitv with 128 entries each:
+/// each call times out or, on LeandrOS, finds that the user has too many waits
+/// already. Other users can still wait, and nothing is left afterwards.
+fn waitv_limit() -> bool {
+    let mut c = Check(Vec::new());
+    let base = map(4096, MAP_SHARED | MAP_ANON, -1);
+    let v: Vec<Waitv> = (0..128).map(|i| Waitv { val: 0, uaddr: base as u64 + i * 4, flags: U32_SHARED, reserved: 0 }).collect();
+    let (refused, wrong, ready) = (word(unsafe { base.add(2048) }), word(unsafe { base.add(2052) }), word(unsafe { base.add(2056) }));
+    let root = unsafe { geteuid() } == 0;
+    for round in 0..2 {
+        refused.store(0, SeqCst);
+        ready.store(0, SeqCst);
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            if root { unsafe { setresuid(1000, 1000, 1000); } }
+            thread::scope(|s| {
+                let hs: Vec<_> = (0..70).map(|_| s.spawn(|| match waitv_call(&v, 0, Some(mono_plus(3000)), 1) {
+                    -12 => { refused.fetch_add(1, SeqCst); }
+                    r if r == -(ETIMEDOUT as i64) => {}
+                    _ => { wrong.fetch_add(1, SeqCst); }
+                })).collect();
+                thread::sleep(Duration::from_millis(1000));
+                ready.store(1, SeqCst);
+                for h in hs { let _ = h.join(); }
+            });
+            unsafe { _exit(0); }
+        }
+        c.ok("child not ready", spin_until(ready, 20000));
+        if root { c.eq("another user", waitv_call(&v, 0, Some(mono_plus(20)), 1), -(ETIMEDOUT as i64)); }
+        c.eq("child", wait_child(pid) as i64, 0);
+        c.eq("wrong results", wrong.load(SeqCst) as i64, 0);
+        // /proc/rqhold is only there on LeandrOS.
+        let limit = std::path::Path::new("/proc/rqhold").exists();
+        c.eq(&format!("round {}: some refused", round), (refused.load(SeqCst) != 0) as i64, limit as i64);
+    }
+    c.eq("wait afterwards", waitv_call(&v, 0, Some(mono_plus(20)), 1), -(ETIMEDOUT as i64));
+    unsafe { munmap(base, 4096); }
+    c.report("waitv_limit")
+}
+
+/// A waiter on shared memory that has been unmapped isn't woken through a new
+/// object at the same address. For a private futex the address is all there is.
+fn key_reuse() -> bool {
+    let mut c = Check(Vec::new());
+    const MAP_FIXED: i32 = 0x10;
+    let again = |p: *mut u8, flags: i32| unsafe {
+        munmap(p, 4096);
+        mmap(p, 4096, PROT_RW, flags | MAP_ANON | MAP_FIXED, -1, 0) == p
+    };
+    for round in 0..20 {
+        let p = map(4096, MAP_SHARED | MAP_ANON, -1) as usize;
+        let w = Waiter::start(move || futex(word(p as *mut u8), FUTEX_WAIT, 0, &rel(300), 0));
+        c.ok("map again", again(p as *mut u8, MAP_SHARED));
+        c.eq(&format!("round {}: woken through a new object", round), futex(word(p as *mut u8), FUTEX_WAKE, 1, core::ptr::null(), 0), 0);
+        c.eq("waiter", w.result(), -(ETIMEDOUT as i64));
+        unsafe { munmap(p as *mut u8, 4096); }
+        if c.0.len() > 3 { break; }
+    }
+    let p = map(4096, MAP_PRIVATE | MAP_ANON, -1) as usize;
+    let w = Waiter::start(move || futex(word(p as *mut u8), FUTEX_WAIT | FUTEX_PRIVATE, 0, &rel(10000), 0));
+    c.ok("map again", again(p as *mut u8, MAP_PRIVATE));
+    c.eq("private", futex(word(p as *mut u8), FUTEX_WAKE | FUTEX_PRIVATE, 1, core::ptr::null(), 0), 1);
+    c.eq("private waiter", w.result(), 0);
+    unsafe { munmap(p as *mut u8, 4096); }
+    c.report("key_reuse")
+}
+
 /// 40 processes with two threads in futex_waitv on 128 shared words each are
 /// killed, then 200 with eight threads that are just on their way into the call.
 /// No waiter may be left on the words, and the kernel must still have room for a
@@ -1830,12 +1965,15 @@ fn main() {
         ("robust_pi_exit", || robust_process("robust_pi_exit", Death::ExitWhileWaited, true)),
         ("pi_handoff", pi_handoff),
         ("pi_dead_owner", pi_dead_owner),
+        ("pi_owner_killed", pi_owner_killed),
+        ("key_reuse", key_reuse),
         ("wake_bitset", wake_bitset),
         ("wake_op", wake_op),
         ("busy_word", busy_word),
         ("requeue_pi", requeue_pi),
         ("waitv", waitv),
         ("waitv_error", waitv_error),
+        ("waitv_limit", waitv_limit),
         ("waitv_killed", waitv_killed),
         ("realtime_restart", realtime_restart),
         ("shm_lock_contend", || shm_lock_contend("shm_lock_contend", false)),

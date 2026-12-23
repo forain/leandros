@@ -6357,7 +6357,7 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
             }
             match sched::futex_wait_requeue_pi(uaddr, val as u32, deadline, realtime, private, uaddr2) {
                 sched::FUTEX_HANDOFF => 0,
-                sched::FUTEX_REQUEUED => match futex_lock_pi(uaddr2, private, deadline, false) {
+                sched::FUTEX_REQUEUED => match futex_lock_pi(uaddr2, private, deadline, false, true) {
                     // Not restartable any more: the caller has to look at its condition again.
                     ERESTARTSYS => -11,
                     r => r,
@@ -6402,10 +6402,10 @@ fn sys_futex(uaddr: usize, op: usize, val: usize, timeout_ptr: usize, uaddr2: us
                     ns
                 })
             };
-            futex_lock_pi(uaddr, private, deadline, false)
+            futex_lock_pi(uaddr, private, deadline, false, false)
         }
         8 => {
-            futex_lock_pi(uaddr, private, None, true)
+            futex_lock_pi(uaddr, private, None, true, false)
         }
         7 => {
             futex_unlock_pi(uaddr, private)
@@ -6543,10 +6543,12 @@ const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 /// FUTEX_LOCK_PI / LOCK_PI2 (`try` = false) and FUTEX_TRYLOCK_PI (`try` =
 /// true). Returns 0 with the word = our TID (| FUTEX_WAITERS when others are
 /// still queued, | FUTEX_OWNER_DIED if it was set); EDEADLK if we already own
-/// it; ESRCH if the owner TID names no task; EAGAIN (trylock) when held;
+/// it; ESRCH if the owner TID names no task (or one that has ended) and nobody
+/// was waiting for it: a dead owner's lock goes to a waiter, with
+/// FUTEX_OWNER_DIED (`queued`: we have waited already); EAGAIN (trylock) when held;
 /// ETIMEDOUT at the deadline; a restartable interruption on a signal (musl
 /// retries EINTR itself).
-fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: bool) -> isize {
+fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: bool, mut queued: bool) -> isize {
     let ktid = current_pid() as u32;
     // The tid written to the word is the caller's own view (1 for a pid-ns init).
     let tid = sched::pidns::self_v(ktid);
@@ -6576,7 +6578,7 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
         if owner == tid { return -35; } // EDEADLK
         if try_only { return -11; }     // EWOULDBLOCK
         let owner_k = match sched::pidns::from_cur(owner) { Ok(k) => k, Err(e) => return e };
-        if !sched::futex_task_exists(owner_k) {
+        if !sched::futex_owner_alive(owner_k) {
             // The word was loaded before the lookup: the owner may have
             // unlocked and exited in between. ESRCH only if the word still
             // names the dead owner (Linux); otherwise re-evaluate. Each
@@ -6584,9 +6586,14 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
             // loop progresses with them and cannot spin on a stable word.
             match ua::load_user_u32(uaddr) {
                 Some(w2) if w2 != w => continue,
-                Some(_) => return -3, // ESRCH
+                Some(_) => {}
                 None => return -14,
             }
+            // It died with waiters: one of them, or we, get the lock from it
+            // (Linux: exit_pi_state_list). Without any it is ESRCH.
+            if !queued && !sched::futex_pi_queued(uaddr, private, ktid) { return -3; }
+            let waiters = if sched::futex_has_waiters(uaddr, private, ktid) { FUTEX_WAITERS } else { 0 };
+            match cas(w, tid | FUTEX_OWNER_DIED | waiters) { Ok(true) => return 0, Ok(false) => continue, Err(e) => return e }
         }
         // Held: make the owner's unlock come to the kernel, then park
         // expecting exactly that word. FUTEX_WAITERS goes in BEFORE any
@@ -6601,11 +6608,12 @@ fn futex_lock_pi(uaddr: usize, private: bool, deadline: Option<u64>, try_only: b
         if let Some(d) = deadline {
             if monotonic_ns() >= d { return -110; } // ETIMEDOUT
         }
-        match sched::futex_wait_pi(uaddr, expected, deadline, private) {
+        match sched::futex_wait_pi(uaddr, expected, deadline, private, owner_k) {
             // FUTEX_UNLOCK_PI handed us the lock: the word is ours already.
             sched::FUTEX_HANDOFF => return 0,
-            // Woken by an unlock, or the word moved before we parked: retry.
-            0 | -11 => continue,
+            // Woken by an unlock or the end of the owner, or the word moved before we parked: retry.
+            0 => queued = true,
+            -11 => continue,
             sched::FUTEX_INTERRUPTED => return ERESTARTSYS,
             -110 => return -110,
             r => return r,
@@ -6621,7 +6629,7 @@ fn futex_pi_mark(uaddr: usize) -> Result<bool, isize> {
         let w = ua::load_user_u32(uaddr).ok_or(-14isize)?;
         let owner = w & FUTEX_TID_MASK;
         if owner == 0 { return Ok(false); }
-        if !sched::futex_task_exists(sched::pidns::from_cur(owner)?) {
+        if !sched::futex_owner_alive(sched::pidns::from_cur(owner)?) {
             // As in futex_lock_pi: only if the word still names it.
             if ua::load_user_u32(uaddr).ok_or(-14isize)? == w { return Err(-3); }
             continue;
