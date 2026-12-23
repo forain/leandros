@@ -25,8 +25,8 @@ fn call(sv: &Serve, tag: u64, args: &[u64]) -> i64 {
 }
 
 type Step = Box<dyn FnOnce() + Send>;
-/// A RamFs that waits in the middle of two calls: before it makes a name, and after it removed one. Each once.
-struct Late { ram: Arc<RamFs>, making: Mutex<Option<Step>>, removed: Mutex<Option<Step>> }
+/// A RamFs that waits in the middle of three calls: before it makes a name, after it removed one, and before it reads a link. Each once.
+struct Late { ram: Arc<RamFs>, making: Mutex<Option<Step>>, removed: Mutex<Option<Step>>, reading: Mutex<Option<Step>> }
 fn step(s: &Mutex<Option<Step>>) { let f = s.lock().unwrap().take(); if let Some(f) = f { f(); } }
 impl SuperOps for Late {
     fn info(&self) -> FsInfo { self.ram.info() }
@@ -41,7 +41,7 @@ impl InodeOps for Late {
     fn getattr(&self, i: Ino) -> R<Attr> { self.ram.getattr(i) }
     fn setattr(&self, i: Ino, s: &SetAttr, cx: &Cx) -> R<Attr> { self.ram.setattr(i, s, cx) }
     fn readdir(&self, d: Ino, c: u64, p: bool, s: &mut dyn DirSink) -> R<()> { self.ram.readdir(d, c, p, s) }
-    fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { self.ram.readlink(i, o) }
+    fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { step(&self.reading); self.ram.readlink(i, o) }
     fn create(&self, d: Ino, n: &[u8], k: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { step(&self.making); self.ram.create(d, n, k, m, cx) }
     fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { step(&self.making); self.ram.link(i, d, n, cx) }
     fn unlink(&self, d: Ino, n: &[u8], r: bool, cx: &Cx) -> R<()> {
@@ -66,7 +66,7 @@ fn a_name_made_again_during_its_removal_is_found() {
     };
     for (rmdir, how) in [(false, VFS_OPEN), (false, VFS_LINK), (false, VFS_MKDIR), (true, VFS_MKDIR), (true, VFS_OPEN)] {
         let what = format!("rmdir {rmdir}, made again by {how:#x}");
-        let fs = Arc::new(Late { ram: RamFs::new(), making: Mutex::new(None), removed: Mutex::new(None) });
+        let fs = Arc::new(Late { ram: RamFs::new(), making: Mutex::new(None), removed: Mutex::new(None), reading: Mutex::new(None) });
         let sv = Serve::new(fs.clone(), "/mnt");
         assert_eq!(make(&sv, VFS_OPEN, yp), 0);
         let ((at_make, wait_make), (at_removal, wait_removal), (made, wait_made)) = (channel(), channel(), channel());
@@ -86,4 +86,30 @@ fn a_name_made_again_during_its_removal_is_found() {
         assert_eq!(call(&sv, if how == VFS_MKDIR { VFS_RMDIR } else { VFS_UNLINK }, &[xp]), 0, "{what}");
         assert_eq!(call(&sv, VFS_LSTAT, &[xp, st.as_mut_ptr() as u64]), -2, "{what}");
     }
+}
+
+#[test]
+fn a_link_replaced_while_it_is_read_gives_the_new_target() {
+    let c = |s: &str| std::ffi::CString::new(s).unwrap();
+    let (x, y, old, new) = (c("/mnt/x"), c("/mnt/y"), c("old"), c("newer"));
+    let (xp, yp) = (x.as_ptr() as u64, y.as_ptr() as u64);
+    let fs = Arc::new(Late { ram: RamFs::new(), making: Mutex::new(None), removed: Mutex::new(None), reading: Mutex::new(None) });
+    let sv = Serve::new(fs.clone(), "/mnt");
+    assert_eq!(call(&sv, VFS_SYMLINK, &[old.as_ptr() as u64, xp]), 0);
+    assert_eq!(call(&sv, VFS_SYMLINK, &[new.as_ptr() as u64, yp]), 0);
+    let mut b = [0u8; 16];
+    let bp = b.as_mut_ptr() as u64;
+    let other = sv.clone();
+    *fs.reading.lock().unwrap() = Some(Box::new(move || {
+        let (x, y) = (std::ffi::CString::new("/mnt/x").unwrap(), std::ffi::CString::new("/mnt/y").unwrap());
+        assert_eq!(call(&other, VFS_RENAME, &[y.as_ptr() as u64, x.as_ptr() as u64]), 0);
+    }));
+    assert_eq!(call(&sv, VFS_READLINK, &[xp, bp, 16]), 5);
+    // Removed meanwhile: there is no such name.
+    let other = sv.clone();
+    *fs.reading.lock().unwrap() = Some(Box::new(move || {
+        let x = std::ffi::CString::new("/mnt/x").unwrap();
+        assert_eq!(call(&other, VFS_UNLINK, &[x.as_ptr() as u64]), 0);
+    }));
+    assert_eq!(call(&sv, VFS_READLINK, &[xp, bp, 16]), -2);
 }
