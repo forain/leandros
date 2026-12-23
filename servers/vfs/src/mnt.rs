@@ -20,6 +20,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use fscore::text::Text;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -121,15 +122,21 @@ fn join(root: &[u8], rem: &[u8]) -> Vec<u8> {
     v
 }
 
+/// The mount on mount `id` that the path `rem` enters first. A mount point further down in the same mount is covered by it:
+/// had it been made later, it would be on the mount that is entered.
+fn next_mount<'a>(t: &'a [Mnt], id: u32, rem: &[u8]) -> Option<(usize, &'a Mnt)> {
+    t.iter().enumerate()
+        .filter(|(_, m)| m.parent == id && &*m.mp != b"/" && under(rem, &m.mp))
+        .min_by_key(|(_, m)| (m.mp.len(), core::cmp::Reverse(m.id)))
+}
+
 fn walk(t: &[Mnt], path: &[u8]) -> Option<Xlat> {
     let mut cur = top_of(t, root_idx(t)?);
     let mut rem: &[u8] = path;
     let mut consumed = 0usize;
     for _ in 0..256 {
         let id = t[cur].id;
-        let best = t.iter().enumerate()
-            .filter(|(_, m)| m.parent == id && &*m.mp != b"/" && under(rem, &m.mp))
-            .max_by_key(|(_, m)| (m.mp.len(), m.id));
+        let best = next_mount(t, id, rem);
         match best {
             Some((i, m)) => { consumed += m.mp.len(); rem = &rem[m.mp.len()..]; cur = top_of(t, i); }
             None => break,
@@ -247,6 +254,60 @@ pub fn orphan_requeue(p: Vec<u8>, tries: u8) { ORPHAN_EVER.store(true, Ordering:
 /// Backing root of mount `id` (for pinning at bind time).
 pub fn root_of(ns: NsId, id: u32) -> Option<Vec<u8>> {
     NS.lock().get(&ns)?.mnts.iter().find(|m| m.id == id).map(|m| m.root.to_vec())
+}
+
+/// What a mount that is gone leaves for the descriptors opened through it: its backing root, and the backing paths that its
+/// locked child mounts covered. As on Linux those stay attached to it, while the other children went with it.
+struct Gone { id: u32, root: Box<[u8]>, covers: Arc<[Box<[u8]>]> }
+static GONE: Mutex<Vec<Gone>> = Mutex::new(Vec::new());
+/// Length of `GONE` at which the entries that no open file refers to are dropped.
+static GONE_SWEEP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(GONE_MIN);
+const GONE_MIN: usize = 512;
+
+/// The backing paths in mount `m` of `t` that a child mount covers.
+fn covers_in(t: &[Mnt], m: &Mnt, locked: bool) -> Arc<[Box<[u8]>]> {
+    t.iter().filter(|c| c.parent == m.id && (!locked || c.locked & LOCK_MNT != 0)).map(|c| join(&m.root, &c.mp).into_boxed_slice()).collect()
+}
+fn gone_of(t: &[Mnt], m: &Mnt) -> Gone { Gone { id: m.id, root: m.root.clone(), covers: covers_in(t, m, true) } }
+
+fn note_gone(new: Vec<Gone>) {
+    let mut old: Vec<Gone> = Vec::new();
+    let len = GONE.lock().len();
+    if len + new.len() > GONE_SWEEP.load(Ordering::Relaxed) && old.try_reserve_exact(len).is_ok() {
+        if let Some(used) = crate::ofd::mounts_used() {
+            let mut g = GONE.lock();
+            let mut i = 0;
+            while i < g.len() && old.len() < old.capacity() {
+                if used.binary_search(&g[i].id).is_err() { old.push(g.swap_remove(i)); } else { i += 1; }
+            }
+            GONE_SWEEP.store((2 * (g.len() + new.len())).max(GONE_MIN), Ordering::Relaxed);
+        }
+    }
+    let mut g = GONE.lock();
+    // Without room nothing is noted, and nothing opens below such a descriptor ([`bounds`]).
+    if g.try_reserve(new.len()).is_ok() { g.extend(new); }
+    drop(g);
+    drop(old);
+}
+
+/// For a walk below a descriptor of the mount (`ns`, `id`) that does not go through a mount tree: the backing root of the
+/// mount, and the backing paths where another mount begins. The root is None for a mount of namespace 0. None: nothing is
+/// known of the mount any more.
+pub fn bounds(rec: Option<(u16, u32)>) -> Option<(Option<Vec<u8>>, Arc<[Box<[u8]>]>)> {
+    let (ns, id) = match rec { Some(r) if r.0 != u16::MAX => r, r => return Some((None, ns0::covers(r.map(|r| r.1)))) };
+    if let Some(n) = NS.lock().get(&ns) {
+        if let Some(m) = n.mnts.iter().find(|m| m.id == id) {
+            return Some((Some(m.root.to_vec()), covers_in(&n.mnts, m, sched::ns::is_dying(ns))));
+        }
+    }
+    GONE.lock().iter().find(|e| e.id == id).map(|e| (Some(e.root.to_vec()), e.covers.clone()))
+}
+
+/// The path of the file `backing` in the tree of `ns`, through its mount `id`. None also when the namespace is gone, whose
+/// tree stays until the next one is made.
+pub fn name_in(ns: NsId, id: u32, backing: &[u8]) -> Option<Vec<u8>> {
+    if sched::ns::is_dying(ns) || flags_opt(ns, id).is_none() { return None; }
+    reverse(ns, backing, id)
 }
 
 /// Flags of mount `id` in `ns`, None when that mount no longer exists.
@@ -430,9 +491,7 @@ fn walk_idx(t: &[Mnt], path: &[u8]) -> Option<(usize, usize)> {
     for _ in 0..256 {
         let id = t[cur].id;
         let rem = &path[consumed..];
-        let best = t.iter().enumerate()
-            .filter(|(_, m)| m.parent == id && &*m.mp != b"/" && under(rem, &m.mp))
-            .max_by_key(|(_, m)| (m.mp.len(), m.id));
+        let best = next_mount(t, id, rem);
         match best {
             Some((i, m)) => { consumed += m.mp.len(); cur = top_of(t, i); }
             None => break,
@@ -789,7 +848,7 @@ pub fn sole_sb_at(ns: NsId, target: &[u8]) -> Option<(SbId, usize)> {
 }
 
 pub fn umount(ns: NsId, target: &[u8], detach: bool) -> Result<(), i32> {
-    let dead_sbs: Vec<SbId> = {
+    let (dead_sbs, left): (Vec<SbId>, Vec<Gone>) = {
         let mut g = NS.lock();
         let t = &mut g.get_mut(&ns).ok_or(-22)?.mnts;
         let (i, off) = walk_idx(t, target).ok_or(-22)?;
@@ -803,9 +862,11 @@ pub fn umount(ns: NsId, target: &[u8], detach: bool) -> Result<(), i32> {
         let mut gone: Vec<u32> = kids.iter().map(|&k| t[k].id).collect();
         gone.push(m.id);
         let sbs: Vec<SbId> = t.iter().filter(|x| gone.contains(&x.id)).map(|x| x.sb).collect();
+        let left = t.iter().filter(|x| gone.contains(&x.id)).map(|x| gone_of(t, x)).collect();
         t.retain(|x| !gone.contains(&x.id));
-        sbs
+        (sbs, left)
     };
+    note_gone(left);
     for sb in dead_sbs { sb_put(sb); }
     orphan_mark_dirty();
     Ok(())
@@ -895,7 +956,10 @@ pub fn mount_count(ns: NsId) -> usize { NS.lock().get(&ns).map_or(0, |n| n.mnts.
 pub fn release(ns: NsId) {
     ANON.lock().retain(|a| a.0 != ns);
     let t = NS.lock().remove(&ns);
-    if let Some(t) = t { for m in t.mnts.iter() { sb_put(m.sb); } }
+    if let Some(t) = t {
+        for m in t.mnts.iter() { sb_put(m.sb); }
+        note_gone(t.mnts.iter().map(|m| gone_of(&t.mnts, m)).collect());
+    }
     orphan_mark_dirty();
 }
 
@@ -1179,7 +1243,24 @@ pub struct CallCtx { pub ptr: usize, pub ns_path: Vec<u8>, pub mnt_id: u32,
     pub hidden_flags: Option<u8>,
     /// The mount namespace `mnt_id` belongs to when it is not the caller's own
     /// (open of /proc/<pid>/root of a task in another namespace).
-    pub ns: Option<u16> }
+    pub ns: Option<u16>,
+    /// The mount of the descriptor or program that a /proc link on the way named: its flags apply too, and the new
+    /// descriptor belongs to it.
+    pub via: Option<crate::MntRec>,
+    /// The path is outside the caller's mount tree: how far up `..` leads there.
+    pub out: Option<Outside> }
+
+/// Bounds of a path that no name in the caller's mount tree leads to (below a descriptor from before a chroot or
+/// pivot_root). Up to the root of its mount when that is known (`..` stays there), else to the descriptor's directory, and
+/// `..` above that is EXDEV. A path equal to `floor` is one object, already resolved. `covers`: where another mount begins;
+/// what is under it is not shown, and the mount itself is not reached this way (ENOENT, as on
+/// Linux for a mount that is gone).
+#[derive(Clone)]
+pub struct Outside { pub floor: Vec<u8>, pub is_root: bool, pub covers: Arc<[Box<[u8]>]> }
+impl Outside {
+    /// One object, already resolved.
+    pub fn object(p: &[u8]) -> Outside { Outside { floor: p.to_vec(), is_root: false, covers: Arc::from([]) } }
+}
 
 /// Sharded by pid (a global lock + count was written by every path call of every thread in a mount namespace).
 #[repr(align(128))]
@@ -1191,9 +1272,28 @@ pub fn callctx_set(pid: u32, c: CallCtx) {
     let sh = &CALLCTX[pid as usize % CC_SHARDS];
     let mut g = sh.m.lock();
     let v = g.entry(pid).or_insert_with(Vec::new);
-    if v.len() >= 2 { v.remove(0); }
+    // Each lives as long as its buffer. None is dropped for another one: a path without its context would be a path of the
+    // backing tree.
+    v.retain(|o| o.ptr != c.ptr);
     v.push(c);
     sh.n.store(g.len(), Ordering::Release);
+}
+
+/// Give the context of `ptr` (a new one if there is none) the mount `m` of the link that led to the path.
+pub fn callctx_via(pid: u32, ptr: usize, m: crate::MntRec) {
+    {
+        let mut g = CALLCTX[pid as usize % CC_SHARDS].m.lock();
+        if let Some(c) = g.get_mut(&pid).and_then(|v| v.iter_mut().find(|c| c.ptr == ptr)) { c.via = Some(m); return; }
+    }
+    callctx_set(pid, CallCtx { ptr, ns_path: Vec::new(), mnt_id: 0, hidden_flags: Some(0), ns: None, via: Some(m), out: None });
+}
+
+/// Thread `pid` is gone: one killed while it sleeps in a call never gets to clear what it noted.
+pub fn callctx_exit(pid: u32) {
+    let sh = &CALLCTX[pid as usize % CC_SHARDS];
+    if sh.n.load(Ordering::Acquire) == 0 { return; }
+    let old = { let mut g = sh.m.lock(); let old = g.remove(&pid); sh.n.store(g.len(), Ordering::Release); old };
+    drop(old);
 }
 
 pub fn callctx_clear(pid: u32, ptr: usize) {
@@ -1253,6 +1353,10 @@ pub fn selftest() -> Vec<(&'static str, bool)> {
     out.push(("overmount_hides_children", chk(b"/a/f", b"/over/f")));
     with_ns(ns, |n| n.mnts.push(mk(6, 5, b"/", b"/over2", 0)));
     out.push(("overmount_stacked_on_root", chk(b"/a/x", b"/over2/x")));
+    // a mount above an older mount point covers it, for the walk and for what works on the mount itself
+    with_ns(ns, |n| { n.mnts.push(mk(7, 1, b"/c/d", b"/old", 0)); n.mnts.push(mk(8, 1, b"/c", b"/new", 0)); });
+    out.push(("covered_mount_point", chk(b"/c/d/x", b"/new/d/x")
+        && with_ns(ns, |n| walk_idx(&n.mnts, b"/c/d").map(|(i, l)| (n.mnts[i].id, l)) == Some((8, 2))).unwrap_or(false)));
     // copy keeps shape, new ids, sb refs
     let dst: NsId = 0xFFF1;
     let before = sb_refs(sb1);
@@ -1278,7 +1382,7 @@ pub fn selftest() -> Vec<(&'static str, bool)> {
         && linkscan(b"/.mnttest-ls/x", b"/", true).map(|r| r.0 == 1).unwrap_or(false)));
     LINKSCANNERS.lock().retain(|e| !e.0.starts_with(b"/.mnttest-ls"));
     // callctx keyed by pid
-    callctx_set(7777, CallCtx { ptr: 5, ns_path: b"/x".to_vec(), mnt_id: 9, hidden_flags: None, ns: None });
+    callctx_set(7777, CallCtx { ptr: 5, ns_path: b"/x".to_vec(), mnt_id: 9, hidden_flags: None, ns: None, via: None, out: None });
     let g = callctx_get(7777, 5).map(|c| c.mnt_id == 9).unwrap_or(false) && callctx_get(7778, 5).is_none();
     callctx_clear(7777, 5);
     out.push(("callctx", g && callctx_get(7777, 5).is_none()));
@@ -1333,6 +1437,16 @@ pub struct Alias {
     /// Set-ID bits are honoured below this mount (a further mount of an f2fs volume made without nosuid). Every other
     /// alias mount is nosuid.
     pub suid: bool,
+}
+
+/// The backing paths below the namespace-0 mount `id` (None, or one that is gone: the whole tree) where a further mount begins.
+pub fn covers(id: Option<u32>) -> super::Arc<[super::Box<[u8]>]> {
+    let own = SELF_BINDS.lock().clone();
+    let t = ALIASES.lock();
+    let (mp, src): (&[u8], &[u8]) = t.iter().find(|a| Some(a.gen) == id).map(|a| (&a.mountpoint[..], &a.source[..]))
+        .or_else(|| own.iter().find(|m| Some(m.2) == id).map(|m| (&m.0[..], &m.0[..]))).unwrap_or((b"/", b"/"));
+    t.iter().map(|a| &a.mountpoint[..]).chain(own.iter().map(|m| &m.0[..])).filter(|p| *p != mp && under(p, mp))
+        .map(|p| rebase(p, mp, src).into_boxed_slice()).collect()
 }
 
 /// The per-mount flags ns-0 mounts can carry and the VFS/exec paths enforce.
@@ -1441,6 +1555,17 @@ pub fn flags_by_id(id: u32) -> Option<u8> {
     for a in ALIASES.lock().iter() { if a.gen == id { return Some(a.flags & ENFORCED); } }
     for m in SELF_BINDS.lock().iter() { if m.2 == id { return Some(m.1 & ENFORCED); } }
     MREFS.lock().iter().find(|d| d.0 == id).and_then(|d| d.2)
+}
+
+/// What the alias mount with identity `id` shows (its backing path).
+pub fn source_by_id(id: u32) -> Option<Vec<u8>> {
+    ALIASES.lock().iter().find(|a| a.gen == id).map(|a| a.source.to_vec())
+}
+
+/// May a set-ID program run from the ns-0 mount with identity `id` (an alias mount made to honour them, or a self bind)?
+/// Not once the mount is gone.
+pub fn suid_by_id(id: u32) -> bool {
+    ALIASES.lock().iter().any(|a| a.gen == id && a.suid) || SELF_BINDS.lock().iter().any(|m| m.2 == id)
 }
 
 /// Replace the flags of the mount at exactly `mountpoint`. False when none is.

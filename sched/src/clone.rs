@@ -565,7 +565,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
         // (a `nohup`-style SIGHUP, Rust std's SIGPIPE) never reached the
         // child, and a handler installed before fork was silently gone in a
         // child that did not exec.
-        child.signal_mask   = signal_mask;
+        child.set_signal_mask(signal_mask);
         inherit_signal_actions(&mut child, parent_tgid);
         // sigaltstack(2): "A child created via fork(2) inherits a copy of its
         // parent's alternate signal stack settings" — the child's memory is a
@@ -946,7 +946,7 @@ pub fn clone_thread(
         // sibling's own table is never consulted and stays at the default;
         // a non-CLONE_THREAD child is a new process and copies them like
         // fork_current does.
-        child.signal_mask = signal_mask;
+        child.set_signal_mask(signal_mask);
         if flags & CLONE_THREAD == 0 {
             inherit_signal_actions(&mut child, parent_tgid);
         } else {

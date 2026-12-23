@@ -17,6 +17,9 @@
 //!     yield-spin in the kernel): the wait's CPU time is a small fraction of
 //!     its wall time, the wake is prompt, and the timeout path is honoured.
 //!
+//!  5. SIGKILL and SIGSTOP work whatever mask or signal set a program asks for:
+//!     they are dropped from it silently, as on Linux.
+//!
 //! Same shape as sigtest: musl crt1 -> main entry, musl's POSIX wrappers, one
 //! "<name>: PASS"/"<name>: FAIL" line per check and a final "SIGTEST2: PASS"
 //! or "SIGTEST2: FAIL <n>" summary; the exit code is the failure count.
@@ -138,6 +141,7 @@ extern "C" {
     pub fn clock_gettime(clk: c_int, tp: *mut timespec) -> c_int;
     pub fn getpid() -> pid_t;
     pub fn sigsuspend(mask: *const sigset_t) -> c_int;
+    pub fn signalfd(fd: c_int, mask: *const sigset_t, flags: c_int) -> c_int;
     pub fn sigtimedwait(set: *const sigset_t, info: *mut c_void, timeout: *const timespec) -> c_int;
 
     pub fn mmap(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int, fd: c_int, off: off_t) -> *mut c_void;
@@ -182,6 +186,12 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_sigsuspend_parks() { failures += 1; }
     if !test_sigtimedwait_parks() { failures += 1; }
     if !test_sigtimedwait_timeout() { failures += 1; }
+    // 5. SIGKILL and SIGSTOP under every way to set a mask
+    if !test_stop_and_kill(b"kill_with_handler_mask\0", full_mask_handler) { failures += 1; }
+    if !test_stop_and_kill(b"kill_with_sigsuspend_mask\0", full_mask_sigsuspend) { failures += 1; }
+    if !test_stop_and_kill(b"kill_with_sigtimedwait_set\0", full_mask_sigtimedwait) { failures += 1; }
+    if !test_stop_and_kill(b"kill_with_signalfd\0", full_mask_signalfd) { failures += 1; }
+    if !test_masks_read_back() { failures += 1; }
 
     puts(b"--- sigtest2 done ---\0".as_ptr());
     if failures == 0 {
@@ -771,4 +781,103 @@ unsafe fn test_sigtimedwait_timeout() -> bool {
     if r != -1 || e != EAGAIN { return fail_at(name, 2); }
     if !parked_ok(wall, cpu, 200, 300) { return fail_at(name, 3); }
     report(name, true)
+}
+
+// ── 5. SIGKILL and SIGSTOP are never blocked, waited for or read ───────────
+
+const FULL: [sigset_t; 16] = [!0; 16]; // musl's sigset_t is 1024 bits
+const UNBLOCKABLE: sigset_t = 1 << (SIGKILL - 1) | 1 << (SIGSTOP - 1);
+
+/// `uc_sigmask` in the kernel's `ucontext_t`.
+#[cfg(target_arch = "x86_64")]
+const UC_SIGMASK: usize = 296;
+#[cfg(target_arch = "aarch64")]
+const UC_SIGMASK: usize = 40;
+
+extern "C" fn set_full_mask(_sig: c_int, _info: *const siginfo_t, uc: *mut c_void) {
+    unsafe { core::ptr::write_unaligned((uc as usize + UC_SIGMASK) as *mut u64, !0); }
+}
+
+/// Take SIGUSR1 once, with a handler that chooses the mask to go on with.
+unsafe fn take_full_mask() {
+    if !install_siginfo(SIGUSR1, set_full_mask) { _exit(3); }
+    kill(getpid(), SIGUSR1);
+}
+
+unsafe fn full_mask_handler(ready: c_int) -> ! {
+    take_full_mask();
+    ticking_child(ready)
+}
+
+unsafe fn full_mask_sigsuspend(ready: c_int) -> ! {
+    write(ready, b".".as_ptr(), 1);
+    loop { sigsuspend(FULL.as_ptr()); }
+}
+
+unsafe fn full_mask_sigtimedwait(ready: c_int) -> ! {
+    sigprocmask(SIG_BLOCK, FULL.as_ptr(), core::ptr::null_mut());
+    write(ready, b".".as_ptr(), 1);
+    loop { sigtimedwait(FULL.as_ptr(), core::ptr::null_mut(), core::ptr::null()); }
+}
+
+unsafe fn full_mask_signalfd(ready: c_int) -> ! {
+    sigprocmask(SIG_BLOCK, FULL.as_ptr(), core::ptr::null_mut());
+    let fd = signalfd(-1, FULL.as_ptr(), O_NONBLOCK);
+    if fd < 0 { _exit(3); }
+    write(ready, b".".as_ptr(), 1);
+    let mut rec = [0u8; 128];
+    loop { read(fd, rec.as_mut_ptr(), rec.len()); }
+}
+
+/// `body` runs in a child and writes a byte once its mask or set is in force: SIGSTOP must stop it, SIGKILL must end it.
+unsafe fn test_stop_and_kill(name: &[u8], body: unsafe fn(c_int) -> !) -> bool {
+    let mut fds: [c_int; 2] = [0; 2];
+    if pipe(fds.as_mut_ptr()) != 0 { return fail_at(name, 1); }
+    let (rfd, wfd) = (fds[0], fds[1]);
+    let child = fork();
+    if child < 0 { return fail_at(name, 2); }
+    if child == 0 { close(rfd); body(wfd); }
+    close(wfd);
+    let ready = set_nonblock(rfd) && pipe_becomes_readable(rfd);
+    nap();
+    let mut st: c_int = 0;
+    let st_ptr: *mut c_int = &mut st;
+    let stopped = ready && kill(child, SIGSTOP) == 0
+        && wait_until(|| waitpid(child, st_ptr, WUNTRACED | WNOHANG) == child)
+        && wifstopped(*st_ptr) && wstopsig(*st_ptr) == SIGSTOP;
+    kill(child, SIGCONT);
+    nap();
+    kill(child, SIGKILL);
+    let end = reap(child);
+    close(rfd);
+    if !ready { return fail_at(name, 3); }
+    if !stopped { return fail_at(name, 4); }
+    match end {
+        Some(s) if wifsignaled(s) && wtermsig(s) == SIGKILL => report(name, true),
+        Some(_) => fail_at(name, 5),
+        None => fail_at(name, 6),
+    }
+}
+
+/// The mask in force reads back without the two, however it was set.
+unsafe fn test_masks_read_back() -> bool {
+    let name = b"masks_read_back\0";
+    let child = fork();
+    if child < 0 { return fail_at(name, 1); }
+    if child == 0 {
+        let mut now: [sigset_t; 16] = [0; 16];
+        take_full_mask();
+        sigprocmask(SIG_BLOCK, core::ptr::null(), now.as_mut_ptr());
+        if now[0] & UNBLOCKABLE != 0 || now[0] & 1 == 0 { _exit(1); }
+        let grandchild = fork();
+        if grandchild == 0 {
+            sigprocmask(SIG_BLOCK, core::ptr::null(), now.as_mut_ptr());
+            _exit((now[0] & UNBLOCKABLE != 0) as c_int);
+        }
+        _exit(match reap(grandchild) { Some(0) => 0, _ => 2 });
+    }
+    match reap(child) {
+        Some(0) => report(name, true),
+        _ => fail_at(name, 2),
+    }
 }

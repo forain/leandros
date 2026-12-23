@@ -536,7 +536,7 @@ pub struct Task {
     // ââ Signal state ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
     /// Bitmask of pending signals (bit N = signal N+1 is pending).
     pub signal_pending: u64,
-    /// Bitmask of blocked (masked) signals.
+    /// Bitmask of blocked (masked) signals. Written through `set_signal_mask` only.
     pub signal_mask:    u64,
     /// Process-level pending signals (bit N = signal N+1), meaningful only on
     /// the thread-group leader. A process-directed signal (child-exit SIGCHLD,
@@ -604,6 +604,8 @@ pub struct Task {
     /// Kernel exec open in progress on this task: 0 none, else 1 (active) | 2 (a filesystem consulted it) | 4 (that
     /// filesystem found the file unreadable for the caller: the image must not be dumpable, Linux `would_dump`).
     pub exec_open: u8,
+    /// The private descriptor table that open installs its descriptor in.
+    pub exec_open_key: u32,
     /// File-creation mask (POSIX umask).
     pub umask:   u32,
 
@@ -820,6 +822,17 @@ impl Task {
         self.sig_hint.store(1, core::sync::atomic::Ordering::Release);
     }
 
+    /// The only way to store a signal mask that comes from user space, a saved frame or another task: SIGKILL and SIGSTOP
+    /// are dropped (Linux `set_current_blocked`). The caller then calls [`Self::sig_kick`]: an unblock can make a
+    /// pending signal deliverable.
+    #[inline]
+    pub fn set_signal_mask(&mut self, mask: u64) { self.signal_mask = mask & !crate::signal::UNBLOCKABLE; }
+
+    /// The signals delivery must hold back. Without SIGKILL and SIGSTOP whatever `signal_mask` says, so that a store that
+    /// goes around `set_signal_mask` cannot hold those two back either.
+    #[inline]
+    pub fn blocked_signals(&self) -> u64 { self.signal_mask & !crate::signal::UNBLOCKABLE }
+
     /// Virtual-time length of one slice for a task of `weight`.
     pub fn slice_vt(weight: u32) -> u64 {
         (BASE_SLICE_TICKS * VT_PER_TICK * NICE0_WEIGHT / weight as u64).max(1)
@@ -977,6 +990,7 @@ impl Task {
             root: None, // not chrooted
             strict_links: false,
             exec_open: 0,
+            exec_open_key: 0,
             umask: 0o022,
             altstack_sp: 0,
             altstack_size: 0,
@@ -1436,6 +1450,7 @@ impl Task {
             root: None, // not chrooted
             strict_links: false,
             exec_open: 0,
+            exec_open_key: 0,
             umask: 0o022,
             altstack_sp: 0,
             altstack_size: 0,

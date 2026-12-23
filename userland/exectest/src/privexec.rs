@@ -10,6 +10,8 @@
 //!  e. a symlink flipped between a plain image and a set-uid one never runs the plain image with euid 0.
 //!  f. a sibling thread that dup2()s a readable-but-not-executable set-uid file onto the exec open's slot never gets
 //!     it run with the owner's ids.
+//!  h. a set-uid image gets no ids while another process shares the caller's cwd, root and umask (clone(CLONE_FS),
+//!     Linux LSM_UNSAFE_SHARE); threads of the same process do not count, nor a context already unshared.
 //!  g. errno: exec of a directory is EACCES, of a symlink loop ELOOP, of a file open for writing ETXTBSY.
 
 use super::*;
@@ -20,6 +22,7 @@ extern "C" {
     fn ptrace(req: c_long, pid: pid_t, addr: *mut c_void, data: *mut c_void) -> c_long;
     fn rename(a: *const u8, b: *const u8) -> c_int;
     fn getpid() -> pid_t;
+    fn syscall(nr: c_long, ...) -> c_long;
 }
 
 const PR_GET_DUMPABLE: c_int = 3;
@@ -46,6 +49,12 @@ pub unsafe fn stage(a: *const u8) -> Option<c_int> {
         let fd = open(b"/proc/self/exe\0".as_ptr(), O_RDONLY);
         return Some((fd >= 0) as c_int);
     }
+    if cstr_is(a, b"--reexec\0") {
+        // The program again, through the link to it: 0 = euid 0, 1 = not.
+        let argv: [*const u8; 3] = [b"x\0".as_ptr(), b"--euid0\0".as_ptr(), core::ptr::null()];
+        execve(b"/proc/self/exe\0".as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+        return Some(2);
+    }
     if cstr_is(a, b"--fds\0") {
         let mut n = 0;
         for fd in 3..256 { if fcntl(fd, F_GETFD, 0) >= 0 { n += 1; } }
@@ -60,7 +69,7 @@ pub unsafe fn stage(a: *const u8) -> Option<c_int> {
 }
 
 /// Copy /bin/exectest to `dst` (mode `mode`, root-owned), optionally patching MARK to '1'.
-unsafe fn stage_copy(dst: &[u8], mode: u32, mark: bool) -> bool {
+pub unsafe fn stage_copy(dst: &[u8], mode: u32, mark: bool) -> bool {
     let src = open(b"/bin/exectest\0".as_ptr(), O_RDONLY);
     if src < 0 { return false; }
     unlink(dst.as_ptr());
@@ -96,12 +105,13 @@ unsafe fn stage_copy(dst: &[u8], mode: u32, mark: bool) -> bool {
 }
 
 /// Fork; child drops to uid/gid 1000, runs `pre` and execs `path arg`; returns the child's exit code (255 = exec
-/// returned with errno 0, otherwise exec's errno), None on a signal or a fork failure.
-unsafe fn run_as_user(path: &[u8], arg: &[u8], pre: unsafe fn()) -> Option<c_int> {
+/// returned with errno 0, otherwise exec's errno), None on a signal or a fork failure. A caller that is not root keeps
+/// its ids.
+pub unsafe fn run_as_user(path: &[u8], arg: &[u8], pre: unsafe fn()) -> Option<c_int> {
     let child = fork();
     if child < 0 { return None; }
     if child == 0 {
-        if setgid(1000) != 0 || setuid(1000) != 0 { _exit(250); }
+        if geteuid() == 0 && (setgid(1000) != 0 || setuid(1000) != 0) { _exit(250); }
         pre();
         let argv: [*const u8; 3] = [path.as_ptr(), arg.as_ptr(), core::ptr::null()];
         execve(path.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
@@ -115,7 +125,7 @@ unsafe fn run_as_user(path: &[u8], arg: &[u8], pre: unsafe fn()) -> Option<c_int
 unsafe fn nothing() {}
 unsafe fn close_high() { for fd in 3..64 { close(fd); } }
 
-unsafe fn expect(name: &[u8], got: Option<c_int>, want: c_int) -> bool {
+pub unsafe fn expect(name: &[u8], got: Option<c_int>, want: c_int) -> bool {
     if got == Some(want) { return report(name, true); }
     let g = got.unwrap_or(999) as u32;
     let mut line = *b"  got 000\0";
@@ -367,6 +377,47 @@ unsafe fn test_dup2_race() -> c_int {
     (!report(b"dup2_swap_never_setuid\0", root == 0 && runs > 0)) as c_int
 }
 
+// ── h. set-ID and a shared filesystem context ────────────────────────────────
+
+#[cfg(target_arch = "x86_64")]
+const NR_CLONE: c_long = 56;
+#[cfg(target_arch = "x86_64")]
+const NR_UNSHARE: c_long = 272;
+#[cfg(target_arch = "aarch64")]
+const NR_CLONE: c_long = 220;
+#[cfg(target_arch = "aarch64")]
+const NR_UNSHARE: c_long = 97;
+const CLONE_FS: c_long = 0x200;
+
+/// A process sharing this one's cwd, root and umask, alive for ~3 s.
+unsafe fn share_pre() {
+    let c = syscall(NR_CLONE, CLONE_FS | 17, 0 as c_long, 0 as c_long, 0 as c_long, 0 as c_long);
+    if c < 0 { _exit(247); }
+    if c == 0 { for _ in 0..300 { nap(); } _exit(0); }
+}
+unsafe fn share_then_unshare_pre() {
+    share_pre();
+    if syscall(NR_UNSHARE, CLONE_FS) != 0 { _exit(246); }
+}
+extern "C" fn idle(_: *mut c_void) -> *mut c_void { unsafe { loop { nap(); } } }
+unsafe fn thread_pre() {
+    let mut t = 0usize;
+    if pthread_create(&mut t, core::ptr::null(), idle, core::ptr::null_mut()) != 0 { _exit(248); }
+}
+
+unsafe fn test_shared_fs() -> c_int {
+    let mut f = 0;
+    let p = b"/tmp/.privexec-share\0";
+    if !stage_copy(p, 0o4755, false) { return 1; }
+    if !expect(b"setuid_grants_alone\0", run_as_user(p, b"--mark\0", nothing), 101) { f += 1; }
+    if !expect(b"setuid_shared_fs_refused\0", run_as_user(p, b"--mark\0", share_pre), 100) { f += 1; }
+    if !expect(b"setuid_shared_fs_not_secure\0", run_as_user(p, b"--secure\0", share_pre), 0) { f += 1; }
+    if !expect(b"setuid_after_unshare_fs\0", run_as_user(p, b"--mark\0", share_then_unshare_pre), 101) { f += 1; }
+    if !expect(b"setuid_with_threads\0", run_as_user(p, b"--mark\0", thread_pre), 101) { f += 1; }
+    unlink(p.as_ptr());
+    f
+}
+
 // ── g. errno ─────────────────────────────────────────────────────────────────
 
 unsafe fn test_errnos() -> c_int {
@@ -403,6 +454,7 @@ pub unsafe fn run_all() -> c_int {
     f += test_fd_noleak();
     f += test_flip_race();
     f += test_dup2_race();
+    f += test_shared_fs();
     f += test_errnos();
     f
 }

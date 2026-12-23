@@ -514,6 +514,18 @@ static int c_big_filter(void) {
     if (syscall(SYS_getpid) != big_pid) return 5;
     return maxgap > 1000 ? 6 : 0;
 }
+/* The longest filter chain: 32768 instructions, each filter counts 4 more. A child shares it and ends first. */
+static int c_full_chain(void) {
+    int n = 0, st = -1;
+    nnp();
+    while (n < 7000 && prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) == 0) n++;
+    if (errno != ENOMEM || n != 32768 / 5) return 1;
+    pid_t p = fork();
+    if (p == 0) _exit(0);
+    if (p < 0 || waitpid(p, &st, 0) != p || st != 0) return 2;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     self = argv[0];
     if (argc > 1 && !strcmp(argv[1], "exec-child"))
@@ -558,6 +570,7 @@ int main(int argc, char **argv) {
     exit0("tsync_propagates_no_new_privs", c_tsync_nnp);
     exit0("tsync_esrch_without_tsync_einval", c_esrch_alone);
     exit0("max_len_filter_threads_tsync", c_big_filter);
+    exit0("full_chain", c_full_chain);
     exit0("proc_status_seccomp", c_proc_status);
     exit0("proc_status_strict", c_proc_strict);
 
