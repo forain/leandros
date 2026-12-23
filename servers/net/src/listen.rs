@@ -349,7 +349,7 @@ pub(crate) fn backlog(lid: u32) -> (usize, usize) {
 /// listener with how many of the stacks it belongs on carry it. A line
 /// `missing` names a stack that should hold a listener and does not (the
 /// symptom lane pisshrace fixed: SYNs on that interface get an RST).
-pub(crate) fn proc_listen(w: &mut dyn core::fmt::Write) {
+pub(crate) fn proc_listen(w: &mut dyn core::fmt::Write, ns: u16) {
     let name = |sid: Sid| -> alloc::string::String {
         if sid == LO { return "lo".into(); }
         if sid as usize >= iface::SHARD_BASE { return alloc::format!("lo#{}", sid as usize - iface::SHARD_BASE); }
@@ -357,7 +357,7 @@ pub(crate) fn proc_listen(w: &mut dyn core::fmt::Write) {
             .map(|n| alloc::string::String::from(n.name())).unwrap_or_else(|| alloc::format!("sid{}", sid))
     };
     let mut have: alloc::vec::Vec<(Sid, u32)> = alloc::vec::Vec::new();
-    for sid in all_sids().chain(crate::shard::built_sids()) {
+    for sid in crate::procnet::sids(ns) {
         let nm = name(sid);
         let mut stack = stack_for(sid);
         let Some(s) = stack.as_mut() else { let _ = writeln!(w, "{} nostack", nm); continue };
@@ -370,6 +370,8 @@ pub(crate) fn proc_listen(w: &mut dyn core::fmt::Write) {
             let _ = writeln!(w, "{} lid {} port {} arm {} queue {}", nm, l.lid, l.ep.port, arm, l.queue.len());
         }
     }
+    // (Only those of namespace 0 are registered.)
+    if ns != 0 { return; }
     for (lid, (local, _)) in REGISTRY.lock().snapshot() {
         let want = stacks_for(0, local);
         let on = want.iter().filter(|sid| have.contains(&(**sid, lid))).count();

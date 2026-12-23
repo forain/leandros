@@ -371,16 +371,30 @@ pub(crate) fn release(ofd: u32) {
     }
 }
 
+/// The stacks of namespace `ns` with the index and the name of their interface: `lo`, then the others.
+fn links_of(ns: u16) -> alloc::vec::Vec<(Sid, u32, alloc::string::String)> {
+    let mut v = alloc::vec::Vec::new();
+    if ns == 0 {
+        v.push((LO, 1, "lo".into()));
+        for n in drivers::netdev::iter() { v.push((iface::sid_of(n.id), n.ifindex(), n.name().into())); }
+    }
+    for sid in crate::vif::ns_sids_dyn(ns) {
+        let Some((at, i)) = crate::vif::rule_if(sid) else { continue };
+        let n = i.name.iter().position(|&c| c == 0).unwrap_or(i.name.len());
+        if at == ns { v.push((sid, i.idx, alloc::string::String::from_utf8_lossy(&i.name[..n]).into_owned())); }
+    }
+    v.sort_by_key(|x| x.1);
+    v
+}
+
 /// /proc/net/igmp in Linux's format: per interface its groups (the
 /// all-systems group 224.0.0.1 included, as Linux lists it) with how many
 /// sockets joined each.
-pub(crate) fn proc_igmp(out: &mut impl core::fmt::Write) {
+pub(crate) fn proc_igmp(out: &mut impl core::fmt::Write, ns: u16) {
     // Socket counts first: `GROUPS` is never taken under a stack lock.
     let counts: alloc::vec::Vec<(G, Sid)> = GROUPS.lock().values().flatten().copied().collect();
     let _ = out.write_str("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
-    let mut sids: alloc::vec::Vec<(Sid, alloc::string::String)> = alloc::vec![(LO, "lo".into())];
-    for n in drivers::netdev::iter() { sids.push((iface::sid_of(n.id), n.name().into())); }
-    for (sid, name) in sids {
+    for (sid, idx, name) in links_of(ns) {
         let ver;
         let groups: alloc::vec::Vec<[u8; 4]> = {
             let mut stack = stack_for(sid);
@@ -390,7 +404,7 @@ pub(crate) fn proc_igmp(out: &mut impl core::fmt::Write) {
         };
         let mut all = alloc::vec![[224u8, 0, 0, 1]];
         for g in groups { if !all.contains(&g) { all.push(g); } }
-        let _ = write!(out, "{}\t{:<10}: {:5}      V{}\n", sid as u32 + 1, name, all.len(), ver);
+        let _ = write!(out, "{}\t{:<10}: {:5}      V{}\n", idx, name, all.len(), ver);
         for g in all {
             let users = counts.iter().filter(|&&m| m == (m4(g), sid)).count().max(1);
             let _ = write!(out, "\t\t\t\t{:08X} {:5} 0:00000000\t\t0\n", u32::from_le_bytes(g), users);
@@ -403,11 +417,9 @@ pub(crate) fn proc_igmp(out: &mut impl core::fmt::Write) {
 /// interface but lo also of the solicited-node group of each of its
 /// addresses. Flags: 4 (no report) for the groups MLD never reports, 2
 /// (loaded) for the others.
-pub(crate) fn proc_igmp6(out: &mut impl core::fmt::Write) {
+pub(crate) fn proc_igmp6(out: &mut impl core::fmt::Write, ns: u16) {
     let counts: alloc::vec::Vec<(G, Sid)> = GROUPS.lock().values().flatten().copied().collect();
-    let mut sids: alloc::vec::Vec<(Sid, alloc::string::String)> = alloc::vec![(LO, "lo".into())];
-    for n in drivers::netdev::iter() { sids.push((iface::sid_of(n.id), n.name().into())); }
-    for (sid, name) in sids {
+    for (sid, idx, name) in links_of(ns) {
         let (groups, sol): (alloc::vec::Vec<[u8; 16]>, alloc::vec::Vec<[u8; 16]>) = {
             let stack = stack_for(sid);
             let Some(s) = stack.as_ref() else { continue };
@@ -418,9 +430,9 @@ pub(crate) fn proc_igmp6(out: &mut impl core::fmt::Write) {
         for g in sol.into_iter().chain(groups) { if !all.contains(&g) { all.push(g); } }
         for g in all {
             let users = counts.iter().filter(|&&m| m == (g, sid)).count().max(1);
-            let _ = write!(out, "{:<4} {:<15} ", sid as u32 + 1, name);
+            let _ = write!(out, "{:<4} {:<15} ", idx, name);
             for b in g { let _ = write!(out, "{:02x}", b); }
-            let flags = if sid != LO && mld2::reportable(&g) { 0x02 } else { 0x04 };
+            let flags = if idx != 1 && mld2::reportable(&g) { 0x02 } else { 0x04 };
             let _ = write!(out, " {:5} {:08X} 0\n", users, flags);
         }
     }

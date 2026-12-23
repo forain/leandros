@@ -207,6 +207,37 @@ fn one_name_two_callers_two_nodes() {
     assert!(s.getattr(d2).is_ok());
 }
 
+/// A directory whose open files go on without it.
+struct Kept(Arc<AtomicU64>, bool);
+impl DirProvider for Kept {
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        if self.1 {
+            let show: ShowTok = Arc::new(|o, _cx, tok| { o.extend_from_slice(format!("{tok}").as_bytes()); Ok(()) });
+            let gate: Gate = Arc::new(|_a, _cx| Ok(7));
+            return (name == b"f").then(|| Spec::attr_tok(show).gated(gate));
+        }
+        (name == b"d" && self.0.load(Ordering::Relaxed) == 1).then(|| Spec::dir_with(Arc::new(Kept(self.0.clone(), true))))
+    }
+    fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> { let n: &[u8] = if self.1 { b"f" } else { b"d" }; if idx == 0 { Some((n.to_vec(), self.lookup(n)?)) } else { None } }
+    fn outlived(&self) -> bool { self.1 }
+}
+#[test]
+fn an_open_file_outlives_its_directory() {
+    let s = Synth::new("proc");
+    let up = Arc::new(AtomicU64::new(1));
+    let top = s.add_path("top", Spec::dir_with(Arc::new(Kept(up.clone(), false)))).unwrap();
+    let cx = Cx::root();
+    let d = s.lookup(Ino(top), b"d", &cx).unwrap().ino;
+    let f = s.lookup(d, b"f", &cx).unwrap().ino;
+    let (h, _) = s.open(f, 0, &cx).unwrap();
+    up.store(0, Ordering::Relaxed);
+    let mut b = [0u8; 8];
+    for _ in 0..2 { assert_eq!(s.read_file(f, h, 0, b.as_mut_ptr(), 8, &cx).unwrap(), 1); assert_eq!(b[0], b'7'); }
+    assert!(s.lookup(d, b"f", &cx).is_err());
+    s.release(f, h);
+    assert!(s.getattr(f).is_err() && s.getattr(d).is_err());
+}
+
 #[test]
 fn remove_static_and_chmod() {
     let s = Synth::new("sysfs");

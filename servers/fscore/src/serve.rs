@@ -1666,7 +1666,7 @@ impl Serve {
                 if host.strict_links() {
                     let mut t = Vec::new();
                     let same = self.strict_samedir.load(core::sync::atomic::Ordering::Relaxed) && self.fs.readlink(Ino(node.ino), &mut t).is_ok()
-                        && !t.is_empty() && t != b"." && t != b".." && (!t.contains(&b'/') || strict_thread_link(&t));
+                        && !t.is_empty() && t != b"." && t != b".." && (!t.contains(&b'/') || strict_own_link(&t));
                     if !same { return Err(Wr::E(Errno(4100))); }
                 }
                 if node.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(node.ino), Access::Follow, cx)?; }
@@ -3066,8 +3066,10 @@ impl Serve {
 
 pub fn get(port: u32) -> Option<Arc<Serve>> { SERVES.read().get(port).cloned() }
 
-/// The synth-owned `thread-self` link text `<digits>/task/<digits>` (exactly that grammar: no `.`/`..`, not absolute).
-fn strict_thread_link(t: &[u8]) -> bool {
+/// The text of a link of /proc into its own tree: `net`'s `self/net`, or `thread-self`'s `<digits>/task/<digits>` (exactly that
+/// grammar: no `.`/`..`, not absolute).
+fn strict_own_link(t: &[u8]) -> bool {
+    if t == b"self/net" { return true; }
     let mut it = t.split(|&b| b == b'/');
     let (Some(a), Some(m), Some(b), None) = (it.next(), it.next(), it.next(), it.next()) else { return false };
     let num = |x: &[u8]| !x.is_empty() && x.len() <= 10 && x.iter().all(|c| c.is_ascii_digit());

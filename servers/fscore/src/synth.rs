@@ -166,6 +166,9 @@ pub trait DirProvider: Send + Sync {
     /// [`DirProvider::lookup_key`] finds it again without the caller. None (default): the name is the key. `token`, `alive`, `ino_of`
     /// and `fresh` get the key, and like `lookup_key` they answer the same whoever asks.
     fn key(&self, _name: &[u8]) -> Option<Vec<u8>> { None }
+    /// Do files of this directory that are open already go on when it is gone? They must need nothing of it: their text comes from the
+    /// token the gate gave at the open.
+    fn outlived(&self) -> bool { false }
     /// The child kept under `key`, or None when it is gone for everybody. Whoever asks: the answer never depends on the caller.
     fn lookup_key(&self, key: &[u8]) -> Option<Spec> { self.lookup(key) }
     /// Cheap liveness of child `name` for nodes whose spec does not depend on anything but existence (the owner may lag one
@@ -1163,7 +1166,8 @@ impl FileOps for Synth {
             Some(s) => s,
             None => {
                 // In sysfs what goes away is a device.
-                let current = self.handle_current(ino.0, hgen, hpar, hep).map_err(|e| if self.name == "sysfs" { ENODEV } else { e });
+                let current = self.handle_current(ino.0, hgen, hpar, hep)
+                    .or_else(|e| { let p = Self::provider(&self.st.lock(), hpar); if p.is_some_and(|p| p.outlived()) { Ok(()) } else { Err(e) } }).map_err(|e| if self.name == "sysfs" { ENODEV } else { e });
                 // A handle that read before has its producer in the state; its version can only be old at offset 0.
                 let kind = if seq.is_some() && off != 0 { None } else { match self.kind_of(ino.0) {
                     Ok((Kind::Seq { next }, ver)) => {

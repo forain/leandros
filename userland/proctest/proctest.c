@@ -36,6 +36,7 @@
  *   syscall_blocked      its /proc/<pid>/syscall is "nr 0xfd 0x.. x6 0xsp 0xpc"
  *   wchan_syscall_running  a busy child: wchan 0, syscall "running"
  *   sys_topology         /sys: topology and caches of the CPUs, node 0
+ *   proc_net_netns       /proc/net and /proc/<pid>/net with two network namespaces
  *   sys_listings         /sys: queue folders of disks, numbers of USB devices, SD card
  *   sysctl_files         settings without an effect take only their value; kernel.panic, tcp_keepalive_* work
  *   proc_write_errno     a write to a file of /proc that takes none: EINVAL below a process, EIO above
@@ -91,6 +92,7 @@
 #include <sys/mount.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -111,6 +113,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <sys/auxv.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -662,6 +665,121 @@ static void proc_sys_conf_netns(void) {
     waitpid(c, &s, 0);
     if (WIFEXITED(s) && WEXITSTATUS(s) == 77) { skip(n, "(no new network namespace)"); return; }
     if (s) { fail(n, "child status %x (link %s)", s, link); return; }
+    pass(n);
+}
+
+/* The whole of `dir`/`file`, or what is left of `fd` when `dir` is NULL. -1: it can't be read. */
+static ssize_t net_text(const char *dir, const char *file, int fd, char *b, size_t cap) {
+    char p[96];
+    if (dir) { snprintf(p, sizeof p, "%s/%s", dir, file); fd = open(p, O_RDONLY); }
+    if (fd < 0) return -1;
+    size_t n = 0;
+    ssize_t r;
+    while (n < cap - 1 && (r = read(fd, b + n, cap - 1 - n)) > 0) n += r;
+    b[n] = 0;
+    if (dir) close(fd);
+    return n;
+}
+static int net_lines(const char *b) { int n = 0; for (; *b; b++) n += *b == '\n'; return n; }
+/* One socket of every kind on `port`; a unix one is called after it. */
+static int net_sockets(int port) {
+    int one = 1;
+    for (int v6 = 0; v6 < 2; v6++) for (int tcp = 0; tcp < 2; tcp++) {
+        int s = socket(v6 ? AF_INET6 : AF_INET, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+        struct sockaddr_in6 a6 = { .sin6_family = AF_INET6, .sin6_port = htons(port) };
+        if (s < 0) return -1;
+        if (v6) setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
+        if (bind(s, v6 ? (void *)&a6 : (void *)&a, v6 ? sizeof a6 : sizeof a)) return -1;
+        if (tcp && listen(s, 1)) return -1;
+    }
+    struct sockaddr_un u = { .sun_family = AF_UNIX };
+    int s = socket(AF_UNIX, SOCK_STREAM, 0), l = snprintf(u.sun_path + 1, sizeof u.sun_path - 1, "netfiles-%d", port);
+    if (s < 0 || bind(s, (void *)&u, offsetof(struct sockaddr_un, sun_path) + 1 + l) || listen(s, 1)) return -1;
+    return 0;
+}
+/* The files in `dir` list the sockets on `own` and not those on `other`. 0, or which file is wrong (+10: it lists the others). */
+static int net_dir_ok(const char *dir, int own, int other) {
+    static const char *const f[] = { "tcp", "udp", "tcp6", "udp6", "unix" };
+    static char b[262144];
+    for (int i = 0; i < 5; i++) {
+        char a[24], o[24];
+        snprintf(a, sizeof a, i < 4 ? ":%04X " : "netfiles-%d\n", own);
+        snprintf(o, sizeof o, i < 4 ? ":%04X " : "netfiles-%d\n", other);
+        if (net_text(dir, f[i], -1, b, sizeof b) <= 0 || !strstr(b, a)) return 1 + i;
+        if (strstr(b, o)) return 11 + i;
+    }
+    return 0;
+}
+
+/* /proc/net has the files of the reader's network namespace, /proc/<pid>/net those of that process's, and an open file stays with
+ * the namespace it was opened in. */
+static void proc_net_netns(void) {
+    const char *n = "proc_net_netns";
+    enum { MINE = 7311, THEIRS = 7312 };
+    static char b[262144];
+    char dir[64], l[96];
+    int up[2], down[2], r, s = -1;
+    ssize_t k = readlink("/proc/net", l, sizeof l - 1);
+    if (k < 0 || (l[k] = 0, strcmp(l, "self/net"))) { fail(n, "/proc/net is no link to self/net"); return; }
+    struct stat st;
+    if (stat("/proc/self/net", &st) || (st.st_mode & 07777) != 0555 || !S_ISDIR(st.st_mode)) { fail(n, "/proc/self/net: mode %o", st.st_mode); return; }
+    if (stat("/proc/thread-self/net/tcp", &st) || (st.st_mode & 07777) != 0444 || !S_ISREG(st.st_mode)) { fail(n, "tcp: mode %o", st.st_mode); return; }
+    if (stat("/proc/net/no-such-file", &st) == 0 || errno != ENOENT) { fail(n, "a file that isn't there"); return; }
+    fflush(stdout);
+    if (pipe(up) || pipe(down)) { fail(n, "pipe"); return; }
+    /* The sockets go with a process of their own. */
+    pid_t c = fork();
+    if (c == 0) {
+        char x;
+        if (net_sockets(MINE)) _exit(40);
+        int raw = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+        int was = open("/proc/net/tcp", O_RDONLY), root = getuid() == 0;
+        /* An open file goes on without the process it was opened below. */
+        pid_t p = fork();
+        if (p == 0) for (;;) pause();
+        snprintf(dir, sizeof dir, "/proc/%d/net/tcp", (int)p);
+        int over = p > 0 ? open(dir, O_RDONLY) : -1;
+        if (p > 0) { kill(p, SIGKILL); waitpid(p, &s, 0); }
+        snprintf(l, sizeof l, ":%04X ", MINE);
+        if (over < 0 || net_text(NULL, NULL, over, b, sizeof b) <= 0 || !strstr(b, l)) _exit(51);
+        pid_t me = getpid(), g = fork();
+        if (g == 0) {
+            if (unshare(CLONE_NEWNET) && unshare(CLONE_NEWUSER | CLONE_NEWNET)) _exit(77);
+            if (net_sockets(THEIRS)) _exit(41);
+            if ((r = net_dir_ok("/proc/net", THEIRS, MINE))) _exit(100 + r);
+            if ((r = net_dir_ok("/proc/thread-self/net", THEIRS, MINE))) _exit(120 + r);
+            snprintf(dir, sizeof dir, "/proc/%d/net", (int)me);
+            if ((r = net_dir_ok(dir, MINE, THEIRS))) _exit(140 + r);
+            /* Opened before the move, read after it. */
+            snprintf(l, sizeof l, ":%04X ", MINE);
+            if (net_text(NULL, NULL, was, b, sizeof b) <= 0 || !strstr(b, l)) _exit(42);
+            /* No raw socket and no route here. */
+            if (net_text("/proc/net", "raw", -1, b, sizeof b) <= 0 || net_lines(b) != 1) _exit(43);
+            if (root && raw >= 0 && (net_text(dir, "raw", -1, b, sizeof b) <= 0 || net_lines(b) < 2)) _exit(44);
+            if (net_text("/proc/net", "route", -1, b, sizeof b) <= 0 || net_lines(b) != 1) _exit(45);
+            if (write(up[1], "x", 1) != 1 || read(down[0], &x, 1) != 1) _exit(46);
+            _exit(0);
+        }
+        close(up[1]);
+        if (read(up[0], &x, 1) != 1) { waitpid(g, &s, 0); _exit(WIFEXITED(s) ? WEXITSTATUS(s) : 47); }
+        snprintf(dir, sizeof dir, "/proc/%d/net", (int)g);
+        r = net_dir_ok(dir, THEIRS, MINE);
+        if (!r && (r = net_dir_ok("/proc/net", MINE, THEIRS))) r += 20;
+        int late = net_text(dir, "tcp", -1, b, sizeof b) > 0 ? (snprintf(l, sizeof l, "%s/udp", dir), open(l, O_RDONLY)) : -1;
+        if (write(down[1], "x", 1) != 1) _exit(48);
+        waitpid(g, &s, 0);
+        if (r) _exit(160 + r);
+        if (!WIFEXITED(s) || WEXITSTATUS(s)) _exit(49);
+        /* The namespace is gone, the open file is still its own. */
+        snprintf(l, sizeof l, ":%04X ", MINE);
+        if (late < 0 || net_text(NULL, NULL, late, b, sizeof b) < 0 || strstr(b, l)) _exit(50);
+        _exit(0);
+    }
+    for (int i = 0; i < 2; i++) { close(up[i]); close(down[i]); }
+    waitpid(c, &s, 0);
+    if (WIFEXITED(s) && WEXITSTATUS(s) == 77) { skip(n, "(no new network namespace)"); return; }
+    if (s) { fail(n, "child status %x", s); return; }
     pass(n);
 }
 
@@ -3635,6 +3753,7 @@ int main(int argc, char **argv) {
     proc_sys_tree();
     proc_sys_conf_netns();
     proc_sys_fd_netns();
+    proc_net_netns();
     exec_proc_self_exe();
     for (int i = 0; i < ndirs; i++) { fd_rename_follow(dirs[i]); fd_deleted(dirs[i]); }
 

@@ -81,11 +81,42 @@ impl fscore::synth::DirProvider for TaskProv {
         }
     }
 }
+/// `/proc/<pid>[/task/<tid>]/net`: the files of the network namespace the task is in. The names are the same in every namespace.
+struct NetProv { vname: Vec<u8>, tname: Option<Vec<u8>> }
+impl fscore::synth::DirProvider for NetProv {
+    // Whose files they are changes when the task goes to another namespace.
+    fn per_caller(&self) -> bool { true }
+    // An open file is the namespace's, not the task's.
+    fn outlived(&self) -> bool { true }
+    fn lookup(&self, name: &[u8]) -> Option<Spec> {
+        let file: &'static [u8] = *vfs_server::PROC_NET_FILES.iter().find(|f| **f == name)?;
+        let tn = self.tname.as_deref();
+        let (u, g) = vfs_server::proc_net_owner(&self.vname, tn)?;
+        let v = Nm::new(&self.vname)?;
+        let t = match tn { Some(n) => Some(Nm::new(n)?), None => None };
+        let show: ShowPages = Arc::new(move |o: &mut Text, _cx: &fscore::types::Cx, tok: u64| { vfs_server::proc_net_show(file, tok, o); Ok(()) });
+        let gate: Gate = Arc::new(move |a, _cx: &fscore::types::Cx| match a {
+            fscore::types::Access::Open(_) => vfs_server::proc_net_open(v.s(), t.as_ref().map(Nm::s)).map_err(errno),
+            _ => Ok(0),
+        });
+        Some(Spec::pages(show).gated(gate).with_mode(0o444).owned(u, g).mute(EIO))
+    }
+    fn entry(&self, idx: usize) -> Option<(Vec<u8>, Spec)> {
+        let n = *vfs_server::PROC_NET_FILES.get(idx)?;
+        Some((n.to_vec(), self.lookup(n)?))
+    }
+    fn ino_of(&self, name: &[u8]) -> u64 {
+        let mut p = Vec::with_capacity(40);
+        if let Some(t) = &self.tname { p.extend_from_slice(b"/task/"); p.extend_from_slice(t); }
+        p.extend_from_slice(b"/net/"); p.extend_from_slice(name);
+        vfs_server::proc_pid_ino(&self.vname, &p)
+    }
+}
 impl fscore::synth::DirProvider for PidProv {
     // A pid that is free now, or free in this pid namespace only, may be somebody the next moment.
     fn per_caller(&self) -> bool { true }
     fn alive(&self, name: &[u8]) -> Option<bool> {
-        if name == b"task" || !vfs_server::PROC_PID_SYNTH_FILES.iter().any(|f| *f == name) { return None; }
+        if name == b"task" || name == b"net" || !vfs_server::PROC_PID_SYNTH_FILES.iter().any(|f| *f == name) { return None; }
         Some(vfs_server::proc_family_live(&self.vname, self.tname.as_deref()))
     }
     fn lookup(&self, name: &[u8]) -> Option<Spec> {
@@ -94,6 +125,10 @@ impl fscore::synth::DirProvider for PidProv {
             if !vfs_server::proc_family_live(&self.vname, None) { return None; }
             let (u, g) = vfs_server::proc_pid_owner(&self.vname, None);
             return Some(Spec::dir_with(Arc::new(TaskProv { vname: self.vname.clone() })).with_mode(0o555).owned(u, g));
+        }
+        if name == b"net" {
+            let (u, g) = vfs_server::proc_tid_owner(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref())?);
+            return Some(Spec::dir_with(Arc::new(NetProv { vname: self.vname.clone(), tname: self.tname.clone() })).with_mode(0o555).owned(u, g));
         }
         let file: &'static [u8] = *vfs_server::PROC_PID_SYNTH_FILES.iter().find(|f| **f == name)?;
         let tn = self.tname.as_deref();
@@ -153,7 +188,8 @@ impl fscore::synth::DirProvider for PidProv {
         if let Some(_) = vfs_server::PROC_PID_SYNTH_FILES.iter().find(|f| **f == name) {
             return Some(vfs_server::proc_family_tid(&self.vname, self.tname.as_deref()).map_or(false, |t| sched::cred::proc_fresh(t, 0, uid, gid)));
         }
-        // The `task` directory of a process directory (the only directory child; token 0).
+        if name == b"net" { return Some(vfs_server::proc_family_fresh(&self.vname, self.tname.as_deref(), 0, uid, gid)); }
+        // The `task` directory of a process directory (token 0, as `net`).
         if name != b"task" || self.tname.is_some() { return None; }
         Some(vfs_server::proc_family_fresh(&self.vname, None, 0, uid, gid))
     }
@@ -379,6 +415,7 @@ fn build(fs: &Synth) {
         let f: fscore::synth::LinkFnCx = Arc::new(move |o: &mut Vec<u8>, cx: &fscore::types::Cx| { vfs_server::proc_self_link_text(thread, cx.pid, o); });
         let _ = fs.add_path(name, Spec::link_cx(f));
     }
+    let _ = fs.add_path("net", Spec::link(b"self/net"));
     for n in NAMES {
         let spec = if *n == b"mounts" {
             // The opener's mount namespace, as `/proc/self/mounts` (Linux makes this name a link to it).

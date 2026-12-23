@@ -3850,7 +3850,7 @@ fn proc_synth_owned(path: &[u8]) -> bool {
 }
 
 /// Which remainders (`/name`, relative to `/proc`) the synth mount claims: the root, `/sys/**`, `/sysvipc/**`, the global names, `self` and
-/// `thread-self` (links the Serve walk follows), `<pid>`, `<pid>/task`, `<pid>/task/<tid>`, `<pid>[/task/<tid>]/<moved file>`, the
+/// `thread-self` and `net` (links the Serve walk follows, with what is below `net`), `<pid>`, `<pid>/task`, `<pid>/task/<tid>`, `<pid>[/task/<tid>]/<moved file>`, the
 /// same names below `self`, and `thread-self/<moved file>`.
 pub fn proc_claim(rem: &[u8]) -> bool {
     if rem.is_empty() || rem == b"/" { return true; }
@@ -3861,7 +3861,7 @@ pub fn proc_claim(rem: &[u8]) -> bool {
     if let Some(f) = r.strip_prefix(b"sysvipc") {
         return f.is_empty() || f.strip_prefix(b"/").map_or(false, |f| sysvipc::PROC_FILES.iter().any(|p| p.as_bytes() == f));
     }
-    if r == b"self" || r == b"thread-self" || PROC_SYNTH_NAMES.contains(&r) { return true; }
+    if r == b"self" || r == b"thread-self" || proc_net_name(r) || PROC_SYNTH_NAMES.contains(&r) { return true; }
     if let Some(f) = r.strip_prefix(b"thread-self/") { return proc_moved_file(f); }
     r.strip_prefix(b"self/").is_some_and(proc_below_pid_claim)
 }
@@ -3994,7 +3994,9 @@ pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"com
     b"limits", b"cgroup", b"mountinfo", b"mounts", b"wchan", b"syscall"];
 /// Of those, the ones behind an open-time `proc_ptrace_gate` (token = the target's address space).
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
-fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) }
+fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) || proc_net_name(f) }
+/// `net` and everything below it.
+fn proc_net_name(f: &[u8]) -> bool { f.strip_prefix(b"net").is_some_and(|r| r.is_empty() || r[0] == b'/') }
 
 /// Real pid behind `/proc/<vname>`, when it is alive. The same whoever asks.
 fn proc_vname_pid(vname: &[u8]) -> Option<u32> { proc_in_ns(vname, proc_ns_pid) }
@@ -6445,32 +6447,6 @@ static RAMFS: &[RamEntry] = &[
     // (see the "/proc/mounts" arm there) — a static entry here would shadow
     // the generated one and go stale the moment a real filesystem is
     // mounted, which is exactly what broke `df`.
-    RamEntry { path: b"/proc/net/dev",
-               data: b"Inter-|   Receive                                       |  Transmit\n\
-                       face |bytes packets errs drop fifo frame compressed multicast\
-                       |bytes packets errs drop fifo colls carrier compressed\n\
-                   lo:      0       0    0    0    0     0          0         0       0       0    0    0    0     0       0          0\n" },
-    // The live /proc/net files come from the net server (`proc_net_open`);
-    // these entries are what stat, access and `ls /proc/net` see (size 0,
-    // as procfs reports).
-    RamEntry { path: b"/proc/net/route", data: b"" },
-    RamEntry { path: b"/proc/net/nic",   data: b"" },
-    RamEntry { path: b"/proc/net/listen", data: b"" },
-    RamEntry { path: b"/proc/net/loshard", data: b"" },
-    RamEntry { path: b"/proc/net/wifi",  data: b"" },
-    RamEntry { path: b"/proc/net/tcp",   data: b"" },
-    RamEntry { path: b"/proc/net/udp",   data: b"" },
-    RamEntry { path: b"/proc/net/unix",  data: b"" },
-    RamEntry { path: b"/proc/net/tcp6",  data: b"" },
-    RamEntry { path: b"/proc/net/if_inet6", data: b"" },
-    RamEntry { path: b"/proc/net/ipv6_route", data: b"" },
-    RamEntry { path: b"/proc/net/dhcp6", data: b"" },
-    RamEntry { path: b"/proc/net/udp6",  data: b"" },
-    RamEntry { path: b"/proc/net/raw",   data: b"" },
-    RamEntry { path: b"/proc/net/raw6",  data: b"" },
-    RamEntry { path: b"/proc/net/packet", data: b"" },
-    RamEntry { path: b"/proc/net/if_inet6",  data: b"" },
-    RamEntry { path: b"/proc/net/fib_trie",  data: b"Main:\n  +-- 0.0.0.0/0\n" },
     RamEntry { path: b"/proc/sys/kernel/hostname",   data: b"leandros\n" },
     RamEntry { path: b"/proc/sys/kernel/domainname", data: b"(none)\n" },
     RamEntry { path: b"/proc/sys/kernel/ostype",     data: b"Linux\n" },
@@ -6585,7 +6561,6 @@ static RAMFS_DIRS: &[&[u8]] = &[
     // listed here; only `/sys/class/block` and below are synthesized by
     // `block::sysfs_*` from the live block registry and open as a `SysBlock`
     // vnode.
-    b"/proc/net",
     b"/proc/sys",
     b"/proc/sys/kernel",
     b"/proc/sys/kernel/random",
@@ -10195,30 +10170,50 @@ fn fmt_v6(a: &[u8; 16], out: &mut alloc::vec::Vec<u8>) {
     }
 }
 
-/// The net server's `/proc/net/<name>` generator (`net_server::procnet`),
-/// registered at its init; 0 until then. A fn pointer, not a call, because
-/// the net server depends on this crate. It takes only net-server locks and
-/// is called with no VFS lock held.
+/// The net server's generator of the files in `/proc/<pid>/net` (`net_server::procnet`), registered at its init; 0 until then. A
+/// fn pointer, not a call, because the net server depends on this crate. It takes only net-server locks and is called with no VFS
+/// lock held.
 static PROC_NET_GEN: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
 
-/// Register the `/proc/net/*` generator: `f(name, out)` appends the file's
-/// bytes for `name` (the part after "/proc/net/") and returns false for a
-/// name it does not know.
-pub fn set_proc_net_gen(f: fn(&[u8], &mut Text) -> bool) {
+/// Register the generator: `f(ns, name, out)` appends the text of the file `name` as network namespace `ns` has it. The caller
+/// holds the namespace meanwhile.
+pub fn set_proc_net_gen(f: fn(sched::ns::NsId, &[u8], &mut Text)) {
     PROC_NET_GEN.store(f as usize, atomic::Ordering::Release);
 }
 
-/// A snapshot of a live `/proc/net/*` file, or None (not under /proc/net,
-/// no generator yet, or a name it does not produce — the static table then
-/// answers, e.g. if_inet6).
-fn proc_net_open(path: &[u8]) -> Option<Result<VnodeKind, i32>> {
-    let name = path.strip_prefix(b"/proc/net/")?;
+/// The files of `/proc/<pid>/net`. `nic`, `listen`, `loshard`, `tcpsnd`, `dhcp6` and `wifi` are LeandrOS' own.
+pub const PROC_NET_FILES: &[&[u8]] = &[b"dev", b"route", b"tcp", b"udp", b"unix", b"tcp6", b"udp6", b"raw", b"raw6", b"packet", b"if_inet6",
+    b"ipv6_route", b"igmp", b"igmp6", b"fib_trie", b"dhcp6", b"nic", b"listen", b"loshard", b"tcpsnd", b"wifi"];
+
+/// The network namespace of the task `/proc/<vname>[/task/<tname>]`, held.
+fn proc_net_ns(vname: &[u8], tname: Option<&[u8]>) -> Option<sched::ns::NsRef> {
+    sched::ns::grab_ref(proc_family_tid(vname, tname)?, 2)
+}
+
+/// Open of a file in `/proc/<vname>[/task/<tname>]/net`: the network namespace the task is in now, as a token (`sched::ns::token`).
+/// The open file shows this one, wherever the task or the reader goes. A task that is gone is ENOENT, never another namespace.
+pub fn proc_net_open(vname: &[u8], tname: Option<&[u8]>) -> Result<u64, i32> {
+    let ns = proc_net_ns(vname, tname).ok_or(-2)?;
+    Ok(sched::ns::token(ns.id()))
+}
+
+/// Owner of the files there: root of the user namespace that owns the network namespace, as on Linux.
+pub fn proc_net_owner(vname: &[u8], tname: Option<&[u8]>) -> Option<(u32, u32)> {
+    let ns = proc_net_ns(vname, tname)?;
+    let u = sched::ns::owner_userns(2, ns.id());
+    Some((sched::ns::to_k(0, u, 0).unwrap_or(0), sched::ns::to_k(1, u, 0).unwrap_or(0)))
+}
+
+/// Text of the file `name` for the token of [`proc_net_open`]. A namespace that has ended since is empty.
+pub fn proc_net_show(name: &[u8], tok: u64, out: &mut Text) {
     let f = PROC_NET_GEN.load(atomic::Ordering::Acquire);
-    if f == 0 { return None; }
-    let f: fn(&[u8], &mut Text) -> bool = unsafe { core::mem::transmute(f) };
-    let mut out = Text::new();
-    if !f(name, &mut out) { return None; }
-    Some(proc_snapshot_text(b"/tmp/.procnet", &out).ok_or(-12))
+    if f == 0 { return; }
+    // The text takes long to make, and a thread that is killed must not keep the reference.
+    let _run = MustFinish::new();
+    let Some(ns) = sched::ns::by_token(2, tok) else { return };
+    // SAFETY: only `set_proc_net_gen` stores here, always a function of this type.
+    let f: fn(sched::ns::NsId, &[u8], &mut Text) = unsafe { core::mem::transmute(f) };
+    f(ns.id(), name, out);
 }
 
 /// The system-wide files still made at open (`gen_proc_system_content` also serves the synth tree).
@@ -12409,7 +12404,7 @@ fn proc_stat_kind(path: &[u8]) -> Option<Option<(bool, u32, &[u8])>> {
 /// table both listings read (the synth `PidProv` and the getdents of the tasks' snapshot directories), so they cannot disagree; rows whose name is
 /// in [`PROC_PID_SYNTH_FILES`] (or `task`) are served by the synth tree, the rest are placeholders there.
 pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
-    (b"fd", 4, 0o500, true), (b"fdinfo", 4, 0o500, true), (b"ns", 4, 0o511, true), (b"task", 4, 0o555, false),
+    (b"fd", 4, 0o500, true), (b"fdinfo", 4, 0o500, true), (b"ns", 4, 0o511, true), (b"task", 4, 0o555, false), (b"net", 4, 0o555, true),
     (b"environ", 8, 0o400, true), (b"status", 8, 0o444, true), (b"cmdline", 8, 0o444, true), (b"limits", 8, 0o444, true), (b"comm", 8, 0o644, true),
     (b"stat", 8, 0o444, true), (b"statm", 8, 0o444, true), (b"maps", 8, 0o444, true), (b"smaps", 8, 0o444, true),
     (b"smaps_rollup", 8, 0o444, true), (b"mountinfo", 8, 0o444, true), (b"mounts", 8, 0o444, true), (b"cgroup", 8, 0o444, true),
@@ -13587,8 +13582,6 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
                 Some(v) => v,
                 None    => return err_reply(-2),
             }
-        } else if let Some(r) = proc_net_open(lookup_path) {
-            match r { Ok(v) => v, Err(e) => return err_reply(e) }
         } else if lookup_path == b"/proc/kobjcount" {
             match gen_kobjcount() {
                 Some(v) => v,
