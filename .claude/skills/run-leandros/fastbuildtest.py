@@ -366,8 +366,6 @@ def main(argv):
             # From here on without link-time optimisation: a kernel takes 5 to 15 s in place of 50. What cargo and the build
             # script compile and link again does not depend on it. --full keeps the shipped profile all the way.
             env["CARGO_PROFILE_RELEASE_LTO"] = "off"
-            if arch == "x86_64":   # arch/x86_64/src/cpufreq.rs names local labels of its global_asm!: one object file
-                env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "1"
             check("build_without_lto", Build(var, arch, full, **env).rc == 0)
         append(var, "kernel/src/buildtag.rs", "\n// touched\n")
         b = Build(var, arch, full, **env)
