@@ -6,7 +6,7 @@
  * so the board resets itself (kernel/src/softdog.rs, drivers/src/rpi_misc.rs). On a softdog (QEMU)
  * it does nothing unless `wdt.user=1` is on the kernel command line: it closes the device with the
  * magic character and exits. `wdt.user=0` removes the device (the kernel keeps feeding); `wdt.timeout=N`
- * overrides the 60 s. SIGTERM stops the dog with the magic close (clean shutdown). `wdtd.disk=0` disables the storage check (one 4 KiB write+fsync+stat of /var/lib/wdtd/alive every 30 s; a failing or blocked check withholds the ping). Exit 0 = nothing
+ * overrides the 60 s. SIGTERM stops the dog with the magic close (clean shutdown). `wdtd.disk=0` disables the storage check (one 4 KiB write+fsync+stat of /var/lib/wdtd/alive every 30 s; an I/O error or a blocked check withholds the ping, a full or read-only disk does not). Exit 0 = nothing
  * to do (init does not respawn it). */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -31,23 +31,38 @@ static void on_term(int s) { (void)s; stop = 1; }
 static char cmdline[4096];
 
 /* Storage check (Linux watchdog's file / test-directory checks): one small write + fsync + stat
- * per period. A blocked fsync blocks the loop, so no ping is sent and the reset follows; a failure
- * skips the ping too. */
+ * per period. A blocked fsync blocks the loop, so no ping is sent and the reset follows; an I/O
+ * error skips the ping too. A full disk, a used-up quota or a read-only mount is no failure: the
+ * file system answered, and a reset would only come back to the same disk. */
 static const char *alive_path = "/var/lib/wdtd/alive";
 
-static int disk_ok(unsigned long counter)
+static int fs_answered(int e) { return e == ENOSPC || e == EDQUOT || e == EROFS; }
+
+/* 0 = written, else the errno that decides (`fs_answered`). */
+static int disk_check(unsigned long counter)
 {
     char b[4096];
     struct stat st;
-    int fd, ok;
+    int fd, e = 0, mkerr;
+    size_t off = 0;
     memset(b, 0, sizeof b);
     snprintf(b, sizeof b, "%lu\n", counter);
-    mkdir("/var/lib/wdtd", 0700);
-    fd = open(alive_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return 0;
-    ok = write(fd, b, sizeof b) == (ssize_t)sizeof b && fsync(fd) == 0;
+    mkerr = mkdir("/var/lib/wdtd", 0700) == 0 || errno == EEXIST ? 0 : errno;
+    /* No O_TRUNC: the file keeps its block when the disk fills up. */
+    fd = open(alive_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return errno == ENOENT && mkerr ? mkerr : errno; /* the directory could not be made: that error counts */
+    while (off < sizeof b && !e) {
+        ssize_t r = pwrite(fd, b + off, sizeof b - off, (off_t)off);
+        if (r > 0) off += (size_t)r;
+        else e = r < 0 ? errno : EIO;
+    }
+    if (e && !fs_answered(e)) { close(fd); return e; }
+    /* Nothing was written: a new timestamp still gives the fsync something to take to the disk. */
+    if (e) futimens(fd, NULL);
+    if (fsync(fd) != 0) e = errno;
+    if (!e && (fstat(fd, &st) != 0 || st.st_size != (off_t)sizeof b)) e = EIO;
     close(fd);
-    return ok && stat(alive_path, &st) == 0 && st.st_size == (off_t)sizeof b;
+    return e;
 }
 
 static const char *knob(const char *name)
@@ -107,13 +122,15 @@ int main(int argc, char **argv)
     fflush(stdout);
     {
         unsigned long n = 0, since = dperiod; /* first cycle checks at once */
-        int bad = 0;
+        int bad = 0, last = 0;
         while (!stop) {
             int ok = 1;
             if (disk && since >= (unsigned long)dperiod) {
                 since = 0;
-                ok = disk_ok(++n);
-                if (!ok && !bad) { printf("wdtd: storage check failed (%s): not pinging\n", alive_path); fflush(stdout); }
+                int e = disk_check(++n);
+                ok = !e || fs_answered(e);
+                if (e && e != last) { printf("wdtd: storage check (%s): %s: %s\n", alive_path, strerror(e), ok ? "still pinging" : "not pinging"); fflush(stdout); }
+                last = e;
                 bad = !ok;
             } else if (disk && bad) ok = 0;
             if (ok) ioctl(fd, WDIOC_KEEPALIVE, &v);
