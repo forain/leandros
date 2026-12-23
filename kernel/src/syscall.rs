@@ -617,6 +617,15 @@ pub(crate) fn mapped_in_ns(first: u32, n: u32) -> bool {
     let is = |ns: u16, id: u32| ns != 0 && ns != u16::MAX && id.wrapping_sub(first) < n;
     MMAP_FILES.lock().v.iter().flatten().any(|e| is(e.via.mnt.0, e.via.mnt.1)) || sched::mapped_via_any(&|v| is((v >> 32) as u16, v as u32))
 }
+/// The mount in [`MapVia`] and [`via_word`] for a file whose open recorded `rec`: the one way for mmap(2) and for exec.
+/// (0, 0): none, or a record without a mount of its own, which is the file system's first one, as `ofd::writer_on_first` takes
+/// it. A mount that is gone stays as recorded and matches none.
+fn mapped_mnt(rec: Option<(u16, u32)>) -> (u16, u32) {
+    match rec {
+        Some((u16::MAX, m)) if !vfs::alias::is_gen(m) && m != vfs::MNT_GONE.1 => (0, 0),
+        m => m.unwrap_or((0, 0)),
+    }
+}
 /// The mount as a mapping of a built-in memory file has it (`VmaRegion::via`): these have no entry in `MMAP_FILES`.
 fn via_word(mnt: (u16, u32)) -> u64 { (mnt.0 as u64) << 32 | mnt.1 as u64 }
 
@@ -3385,7 +3394,7 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     let write = shared && !matches!(file.kind(), Some(vfs::VnodeKind::SockAlias { .. }))
         && (file.open_flags() & 3 == 0 || is_block_device(file.kind()) || (prot & 2 == 0 && shared_write_sealed(file.kind())));
     let via = match file.kind() {
-        Some(vfs::VnodeKind::TmpFile { .. }) => file.mnt().or_else(|| vfs::fd_mnt(current_pid(), fd)).map_or(0, via_word),
+        Some(vfs::VnodeKind::TmpFile { .. }) => file.mnt().or_else(|| vfs::fd_mnt(current_pid(), fd)).map_or(0, |m| via_word(mapped_mnt(Some(m)))),
         _ => 0,
     };
     let bars = MmapBars { exec: noexec_file, write, seal: if write { None } else { seal }, via };
@@ -4034,11 +4043,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
                 Some(Err(e)) => return e,
                 None => {}
             }
-            let mnt = match file.mnt().or_else(|| vfs::fd_mnt(pid, fd)) {
-                // A record without a mount of its own: the file system's first one, as `ofd::writer_on_first` takes it.
-                Some((u16::MAX, m)) if !vfs::alias::is_gen(m) && m != vfs::MNT_GONE.1 => (0, 0),
-                m => m.unwrap_or((0, 0)),
-            };
+            let mnt = mapped_mnt(file.mnt().or_else(|| vfs::fd_mnt(pid, fd)));
             let via = MapVia { mnt, port };
             let (port, cap_src) = match tgt {
                 Some((rp, sb, ino)) => (rp, Some((sb, ino))),
@@ -7858,7 +7863,7 @@ fn held_mount(p: &ExecProbe, kp: &KPath) -> (bool, bool) {
 }
 /// The mount of a program image for [`MapVia`]: what the open of `fd` of table `key` recorded, else what the path `kp` says.
 fn exec_mnt(key: u32, fd: usize, kp: &KPath) -> (u16, u32) {
-    if let Some(m) = vfs::fd_mnt_rec(key, fd) { return if m.1 == vfs::MNT_GONE.1 { (0, 0) } else { (m.0, m.1) }; }
+    if let Some(m) = vfs::fd_mnt_rec(key, fd) { return mapped_mnt(Some((m.0, m.1))); }
     match kp.mnt0 {
         Some((id, _)) if vfs::alias::is_gen(id) && open_host_path(key, fd).map_or(false, |h| vfs::alias::holds_landed(id, kp.bytes(), &h)) => (u16::MAX, id),
         None if kp.mnt_id != 0 => (sched::current_mntns(), kp.mnt_id),
@@ -14601,8 +14606,9 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             let t = target_str.trim_end_matches('/');
             let mns = sched::current_mntns();
             if sched::cwd_or_root_in(t.as_bytes(), mns, vfs::mount_made(target_str, port)) { return Some(-16); }
-            // Open files record the further mount they were opened through; the rest came through this one. Program
-            // images record none: not counted. The further mounts first: a close in between then only hides a file.
+            // Open files and mappings, program images among them, record the further mount they were opened through; the
+            // rest came through this one. Only an image in EXEC_FILES (no registry entry was to be had) knows its volume
+            // alone: not counted. The further mounts first: a close in between then only hides a file.
             let further = vfs::mounts().find(|e| e.port == port).map_or(Vec::new(), |e| vfs::alias::f2fs_ids_of(e.prefix.as_bytes(), e.device.as_bytes()));
             let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
             if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further) { return Some(-16); }
