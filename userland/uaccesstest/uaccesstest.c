@@ -17,6 +17,8 @@
  *   pty_read       read(2) from a pty slave
  *   anon_read      read(2) into a fresh MAP_ANONYMOUS page
  *   copy_edge      memfd pread/pwrite at every alignment/length, buffer ending at an unmapped page
+ *   gfx_arg        graphics ioctls without their argument, or with one that is not mapped: EFAULT
+ *                  (skipped without a graphics device)
  *
  * Builds for the host too: cc uaccesstest.c
  */
@@ -24,6 +26,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/ioctl.h>
 #include <sys/utsname.h>
 #include <sys/syscall.h>
 #include <stdlib.h>
@@ -207,11 +210,37 @@ static void copy_edge(void) {
     close(fd); munmap(a, 3 * PG);
 }
 
+/* gfx_arg: a graphics ioctl that takes a struct answers EFAULT when there is none to read. The
+ * 0x10xx commands are LeandrOS's own, Linux does not know them. */
+static void gfx_arg(void) {
+    static const unsigned long cmds[] = {
+        0xc0406400, 0xc010640c, 0xc04064a0, 0xc06864a1, 0xc01864b0, 0xc02064b2, 0xc01064b3, 0xc06864b8,
+        0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1008, 0x1009, 0x100A,
+    };
+    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) fd = open("/dev/dri/card1", O_RDWR | O_CLOEXEC);
+    if (fd < 0) { printf("gfx_arg: SKIP - no graphics device\n"); return; }
+    char *gone = mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (gone == MAP_FAILED) { result("gfx_arg", 0, "mmap"); close(fd); return; }
+    munmap(gone, PG);
+    char why[96] = "";
+    for (unsigned i = 0; i < sizeof cmds / sizeof cmds[0]; i++) {
+        errno = 0;
+        int r = ioctl(fd, cmds[i], NULL);
+        if (r != -1 || (errno != EFAULT && !(cmds[i] < 0x2000 && errno == ENOTTY)))
+            snprintf(why, sizeof why, "0x%lx without an argument: %d errno %d", cmds[i], r, errno);
+        r = ioctl(fd, cmds[i], gone);
+        if (r != -1) snprintf(why, sizeof why, "0x%lx with an unmapped argument: %d", cmds[i], r);
+    }
+    result("gfx_arg", !why[0], why[0] ? why : NULL);
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     int only_console = argc > 1 && strcmp(argv[1], "console") == 0;
     console_read("console_read", b_console);
     console_read("console_read_data", d_console);
-    if (!only_console) { pipe_cases(); file_read(); sock_read(); pty_read(); anon_read(); copy_edge(); }
+    if (!only_console) { pipe_cases(); file_read(); sock_read(); pty_read(); anon_read(); copy_edge(); gfx_arg(); }
     printf("uaccesstest: %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;
 }
