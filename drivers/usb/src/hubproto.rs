@@ -89,6 +89,14 @@ pub fn route_depth(route: u32) -> u8 {
     (0..5).take_while(|i| (route >> (4 * i)) & 0xF != 0).count() as u8
 }
 
+/// Sort key for the devices that leave together, from their route strings: what is behind a hub comes before the hub, and its ports come in
+/// order, as in Linux's usb_disconnect.
+pub fn removal_key(route: u32) -> [u8; MAX_DEPTH as usize] {
+    let mut k = [ROUTE_MAX_PORT + 1; MAX_DEPTH as usize];
+    for (i, k) in k.iter_mut().enumerate().take(route_depth(route) as usize) { *k = (route >> (4 * i)) as u8 & 0xF; }
+    k
+}
+
 /// Route string of the device on `port` of a hub at `depth` with `route`.
 /// None when the port cannot be expressed (port 0 or > 15, or too deep).
 pub fn child_route(route: u32, depth: u8, port: u8) -> Option<u32> {

@@ -275,7 +275,7 @@ fn under(route: u32, at: u32) -> bool {
 /// their slots freed, hubs dropped from the scan, and mass storage reported
 /// to its driver.
 fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>) {
-    let gone: Vec<UsbDeviceInfo> = {
+    let mut gone: Vec<UsbDeviceInfo> = {
         let mut d = DEVICES.lock();
         let (g, keep): (Vec<_>, Vec<_>) = d.drain(..)
             .partition(|x| x.bus == bus && x.port == port && under(x.route, route));
@@ -285,8 +285,10 @@ fn detach(bus: u8, hc: &Controller, port: u8, route: u32, ev: &mut Vec<HotEvent>
     HUBS.lock().retain(|(b, h)| !(*b == bus && h.root_port == port && under(h.route, route)));
     HOT_FAILED.lock().retain(|&(b, p, r)| !(b == bus && p == port && under(r, route)));
     if !gone.is_empty() { devices_changed(); }
+    // All of them stop answering first, then they leave one by one: devices before the hub they are on, as Linux reports it.
+    for i in &gone { xhci::mark_slot_gone(hc, i.slot); }
+    gone.sort_unstable_by_key(|i| hubproto::removal_key(i.route));
     for i in &gone {
-        xhci::mark_slot_gone(hc, i.slot);
         uevent("remove", i);
         usb_log!("[USB] Bus {:03} Device {:03}: disconnected from {}\n", bus, i.address, loc_name(port, i.route));
         if i.mass_storage {
