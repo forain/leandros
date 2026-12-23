@@ -3696,8 +3696,7 @@ pub fn block_family_busy(paths: &[&str]) -> Option<&'static str> {
         if let Some(d) = block::lookup_dev_node(path.as_bytes()) { roots.push(d); }
     }
     let fam = block::family_slots(&roots);
-    let mounts = list_mounts();
-    for m in mounts.iter().filter(|m| m.in_use) {
+    for m in mounts() {
         let w = m.device.strip_prefix("/dev/").unwrap_or(m.device);
         if fam.iter().any(|(_, n)| n.as_str() == w) { return Some("mounted"); }
     }
@@ -3708,11 +3707,12 @@ pub fn block_family_busy(paths: &[&str]) -> Option<&'static str> {
     None
 }
 
-/// Snapshot of every currently registered mount (for `/proc/mounts`, `mount`, `lsblk`).
-pub fn list_mounts() -> alloc::vec::Vec<MountEntry> {
-    MOUNTS.lock().clone()
-}
-/// Slot `i` of the mount table (perhaps not in use); None past its end. Slots never move, so a walk by index misses no mount that stays.
+/// Every registered mount, one at a time: the table is as long as user space makes it, so it is not copied under its spin lock.
+/// Not a snapshot, but slots never move: a mount that stays is seen once. No lock is held between two items.
+pub fn mounts() -> impl Iterator<Item = MountEntry> { (0..).map_while(mount_slot).filter(|m| m.in_use) }
+/// The registered mount at exactly `prefix`.
+pub fn mount_at_prefix(prefix: &str) -> Option<MountEntry> { MOUNTS.lock().iter().find(|e| e.in_use && e.prefix == prefix).copied() }
+/// Slot `i` of the mount table (perhaps not in use); None past its end.
 fn mount_slot(i: usize) -> Option<MountEntry> { MOUNTS.lock().get(i).copied() }
 
 /// Unregister a mounted filesystem at `prefix` (e.g. "/mnt").
@@ -5519,7 +5519,7 @@ static RAMFS: &[RamEntry] = &[
                data: b"processor\t: 0\nmodel name\t: Leandros Virtual CPU\ncpu MHz\t\t: 1000.000\n\
                        cache size\t: 4096 KB\nflags\t\t: fpu vme de pse tsc msr pae mce\n" },
     // /proc/filesystems is generated from the type registry (`gen_filesystems`).
-    // /proc/mounts is generated from list_mounts() by gen_proc_system_content
+    // /proc/mounts is generated from mounts() by gen_proc_system_content
     // (see the "/proc/mounts" arm there) — a static entry here would shadow
     // the generated one and go stale the moment a real filesystem is
     // mounted, which is exactly what broke `df`.
@@ -7986,8 +7986,8 @@ fn write_u64(buf: &mut [u8; TMP_BUF_SIZE], pos: usize, mut v: u64) -> usize {
 /// `raw[0]`=dev_name, `raw[1]`=mount_dir, `raw[2]`=fs_type,
 /// `raw[3]`=mount_option, split on the raw space-separated line).
 fn write_mtab_lines(w: &mut Text) {
-    for m in (0..).map_while(mount_slot) {
-        if !m.in_use || mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
+    for m in mounts() {
+        if mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
         w.extend_from_slice(m.device.as_bytes());
         w.extend_from_slice(b" ");
         w.extend_from_slice(m.prefix.as_bytes());
@@ -8081,7 +8081,7 @@ fn text_u32(w: &mut Text, n: u32) { let _ = core::fmt::Write::write_fmt(w, forma
 /// Namespace mountpoints of the initial namespace (see `ns0_snapshot`).
 pub(crate) fn ns0_mountpoints() -> Vec<Vec<u8>> {
     let mut v: Vec<Vec<u8>> = alloc::vec![b"/".to_vec()];
-    for m in list_mounts().iter().filter(|m| m.in_use) { v.push(m.prefix.as_bytes().to_vec()); }
+    for m in mounts() { v.push(m.prefix.as_bytes().to_vec()); }
     for r in TMPFS_ROOTS.iter() { v.push(r.to_vec()); }
     for p in [&b"/proc"[..], b"/dev", b"/dev/pts", b"/sys"] { v.push(p.to_vec()); }
     for (mp, ..) in alias::entries() { v.push(mp); }
@@ -8104,8 +8104,8 @@ fn write_mountinfo_lines(w: &mut Text) {
     // after the highest registry id.
     let root_id: u32 = reg().by_prefix(b"/").map_or(20, |r| r.mnt_id);
     let mut mount_id: u32 = reg().read(|s| s.mounts.iter().map(|m| m.mnt_id).max().unwrap_or(19)) + 1;
-    for m in (0..).map_while(mount_slot) {
-        if !m.in_use || mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
+    for m in mounts() {
+        if mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
         text_u32(w, m.mnt_id);
         w.extend_from_slice(b" ");
         text_u32(w, root_id);
@@ -8794,7 +8794,7 @@ pub(crate) fn ns0_snapshot() -> Vec<mnt::Mnt> {
     // (ns mountpoint, backing root, fstype, device, flags)
     let mut raw: Vec<(Vec<u8>, Vec<u8>, &'static str, Vec<u8>, u8)> = Vec::new();
     let mut have_root = false;
-    for m in list_mounts().iter().filter(|m| m.in_use && !mnt::is_sb_path(m.prefix.as_bytes())) {
+    for m in mounts().filter(|m| !mnt::is_sb_path(m.prefix.as_bytes())) {
         if m.prefix == "/" { have_root = true; }
         let mut fl = mnt::MNT_RELATIME;
         if m.nosuid { fl |= mnt::MNT_NOSUID; }
@@ -12389,12 +12389,18 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             drop(tbls);
             if inst == 0 { return err_reply(-11); } // silent stub: never any events
             if inotify::is_fan(inst) { return handle_fan_read(pid, inst, buf, count); }
-            let mut out: Vec<u8> = Vec::new();
-            match inotify::read(inst, count, &mut out) {
-                Err(e) => err_reply(e),
-                Ok(()) => {
-                    if unsafe { sched::uaccess::copy_raw(buf, out.as_ptr(), out.len()) } != 0 { return err_reply(-14); }
-                    val_reply(out.len() as u64)
+            // A few events at a time to the reader, so that nothing grows with the size of its buffer.
+            let mut out = [0u8; 4 * inotify::EV_MAX];
+            let mut done = 0;
+            loop {
+                match inotify::read(inst, count - done, &mut out) {
+                    Err(e) if done == 0 => return err_reply(e),
+                    Err(_) => return val_reply(done as u64), // no more events, or the next one does not fit
+                    Ok(n) => {
+                        // SAFETY: a fault-tolerant copy; `done + n <= count`.
+                        if unsafe { sched::uaccess::copy_raw(buf.add(done), out.as_ptr(), n) } != 0 { return err_reply(-14); }
+                        done += n;
+                    }
                 }
             }
         }
@@ -16091,7 +16097,7 @@ fn fan_rename_records(out: &mut Vec<u8>, gfid: u32, blob: &[u8]) {
 /// with an fd opened on the object in the reader's table.
 ///
 /// One event at a time, straight to the reader (Linux `copy_event_to_user`): nothing grows with the size of the reader's buffer,
-/// and an event that does not fit goes back to the head of the queue. An error after the first event ends the read there.
+/// and an event that does not fit goes back to the head of the queue. No further event ends the read; a bad address is EFAULT.
 fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
     const MD: usize = 24;
     if count < MD { return err_reply(-22); }
@@ -16137,8 +16143,7 @@ fn handle_fan_read(pid: u32, inst: u32, buf: *mut u8, count: usize) -> Message {
                            || sched::uaccess::copy_raw(buf.add(done + MD), info.as_ptr(), info.len()) != 0 };
         if bad {
             if efd >= 0 { let _ = handle_close(pid, efd as usize); }
-            if done == 0 { return err_reply(-14); }
-            break;
+            return err_reply(-14); // also after other events, as on Linux
         }
         done += len;
     }
