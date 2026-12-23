@@ -26,13 +26,14 @@ fn claim(rem: &[u8]) -> bool { vfs_server::proc_claim(rem) }
 fn root_owned(n: &[u8]) -> bool { n == b"self" || n == b"thread-self" || n == b"sys" || NAMES.iter().any(|x| *x == n) }
 
 /// `/proc/<pid>/{status,stat,statm,comm}`: the files of a process directory that live on the synth tree; the rest of the
-/// directory (fd, maps, task, ...) is still answered by the VFS intercepts. `vname` is the pid as the reader's pid namespace
-/// names it; every callback resolves it again for the caller, so one node serves every namespace.
-/// A pid / tid name (at most 10 ASCII digits) held inline: the per-open closures of a file spec own it without allocating.
+/// directory (fd, maps, task, ...) is still answered by the VFS intercepts. `vname` is the pid with the pid namespace that numbers
+/// it (`vfs_server::proc_caller_vname`): `5` of two namespaces are two directories, and an open one stays the process it is,
+/// whoever uses it.
+/// A `vname` (at most 8 + 9 bytes) or tid name held inline: the per-open closures of a file spec own it without allocating.
 #[derive(Clone, Copy)]
-struct Nm { b: [u8; 10], n: u8 }
+struct Nm { b: [u8; 20], n: u8 }
 impl Nm {
-    fn new(s: &[u8]) -> Option<Nm> { if s.len() > 10 { return None; } let mut b = [0u8; 10]; b[..s.len()].copy_from_slice(s); Some(Nm { b, n: s.len() as u8 }) }
+    fn new(s: &[u8]) -> Option<Nm> { if s.len() > 20 { return None; } let mut b = [0u8; 20]; b[..s.len()].copy_from_slice(s); Some(Nm { b, n: s.len() as u8 }) }
     fn s(&self) -> &[u8] { &self.b[..self.n as usize] }
 }
 struct PidProv { vname: alloc::vec::Vec<u8>, tname: Option<alloc::vec::Vec<u8>> }
@@ -57,14 +58,9 @@ impl fscore::synth::DirProvider for TaskProv {
         let sp = self.lookup(&name)?;
         Some((t as u64 + 1, name, sp))
     }
-    fn ino_of(&self, name: &[u8]) -> u64 {
-        let mut p = path_of(&self.vname); p.extend_from_slice(b"/task/"); p.extend_from_slice(name);
-        vfs_server::proc_path_ino(&p)
-    }
-    fn listing_key(&self) -> Option<u64> {
-        // Names are the reader's pid numbers of the group's threads: the task table generation and the reader's pid namespace.
-        Some(sched::task_gen() << 20 ^ (sched::pidns::pidns_of(sched::current_pid()) as u64 + 1))
-    }
+    fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_pid_ino(&self.vname, &[b"/task/", name].concat()) }
+    // The names are the numbers of the threads in the namespace of `vname`, whoever reads.
+    fn listing_key(&self) -> Option<u64> { Some(sched::task_gen() << 20) }
     fn fresh(&self, name: &[u8], tok: u64, uid: u32, gid: u32) -> Option<bool> {
         // A thread directory: gone, or a reused tid (new start token), or another owner all rebuild it.
         if !vfs_server::proc_family_fresh(&self.vname, Some(name), tok, uid, gid) { return Some(false); }
@@ -179,34 +175,37 @@ impl fscore::synth::DirProvider for PidProv {
         }
     }
     fn ino_of(&self, name: &[u8]) -> u64 {
-        let mut p = path_of(&self.vname);
+        let mut p = Vec::with_capacity(32);
         if let Some(t) = &self.tname { p.extend_from_slice(b"/task/"); p.extend_from_slice(t); }
         p.push(b'/'); p.extend_from_slice(name);
-        vfs_server::proc_path_ino(&p)
+        vfs_server::proc_pid_ino(&self.vname, &p)
     }
 }
 
 /// The part of the /proc root that is computed per listing: one directory per process visible to the reader's pid
 /// namespace (zombies included). The names that answer through the VFS intercepts are static children added once at mount.
-/// Every entry reports the inode number `stat` reports (`vfs_server::proc_path_ino`).
+/// Every entry reports the inode number `stat` reports (`vfs_server::proc_pid_ino`).
 struct RootProv;
+impl RootProv {
+    fn spec(&self, name: &[u8]) -> Spec { pid_dir_spec(vfs_server::proc_caller_vname(name).as_deref().unwrap_or(name)) }
+}
 fn path_of(name: &[u8]) -> alloc::vec::Vec<u8> { let mut p = alloc::vec::Vec::with_capacity(6 + name.len()); p.extend_from_slice(b"/proc/"); p.extend_from_slice(name); p }
 impl fscore::synth::DirProvider for RootProv {
     // A pid that is free now, or free in this pid namespace only, may be somebody the next moment.
     fn per_caller(&self) -> bool { true }
-    fn lookup(&self, name: &[u8]) -> Option<Spec> {
-        if vfs_server::proc_pid_name_live(name) { Some(pid_dir_spec(name)) } else { None }
-    }
+    fn lookup(&self, name: &[u8]) -> Option<Spec> { self.lookup_key(self.key(name).as_deref().unwrap_or(name)) }
+    fn key(&self, name: &[u8]) -> Option<Vec<u8>> { vfs_server::proc_caller_vname(name) }
+    fn lookup_key(&self, key: &[u8]) -> Option<Spec> { if vfs_server::proc_family_live(key, None) { Some(pid_dir_spec(key)) } else { None } }
     fn entry(&self, idx: usize) -> Option<(alloc::vec::Vec<u8>, Spec)> { self.entry_from(idx as u64).map(|(_, n, s)| (n, s)) }
     fn entry_from(&self, cursor: u64) -> Option<(u64, alloc::vec::Vec<u8>, Spec)> {
         let (pid, name) = vfs_server::proc_root_pid_from(cursor as u32)?;
-        let sp = pid_dir_spec(&name);
+        let sp = self.spec(&name);
         Some((pid as u64 + 1, name, sp))
     }
     fn entries_from(&self, cursor: u64, max: usize, out: &mut alloc::vec::Vec<(u64, alloc::vec::Vec<u8>, Spec)>) {
         let mut pids = alloc::vec::Vec::new();
         vfs_server::proc_root_pids_from(cursor as u32, max, &mut pids);
-        for (pid, name) in pids { let sp = pid_dir_spec(&name); out.push((pid as u64 + 1, name, sp)); }
+        for (pid, name) in pids { let sp = self.spec(&name); out.push((pid as u64 + 1, name, sp)); }
     }
     fn fresh(&self, name: &[u8], tok: u64, uid: u32, gid: u32) -> Option<bool> {
         Some(vfs_server::proc_family_fresh(name, None, tok, uid, gid))
@@ -216,15 +215,16 @@ impl fscore::synth::DirProvider for RootProv {
         vfs_server::proc_root_pids_tok_from(cursor as u32, max, &mut pids);
         for (pid, name, tok) in pids {
             let k = known(&name);
-            let spec = if k == Some(tok) { None } else {
+            let (spec, ino) = if k == Some(tok) { (None, 0) } else {
                 let (u, g) = sched::cred::proc_dump_owner(pid);
-                Some(Spec::dir_with(Arc::new(PidProv { vname: name.clone(), tname: None })).with_mode(0o555).owned(u, g))
+                let vname = self.key(&name).unwrap_or_else(|| name.clone());
+                let ino = if k.is_some() { 0 } else { self.ino_of(&vname) };
+                (Some(Spec::dir_with(Arc::new(PidProv { vname, tname: None })).with_mode(0o555).owned(u, g)), ino)
             };
-            let ino = if k.is_some() { 0 } else { vfs_server::proc_path_ino(&path_of(&name)) };
             out.push(DirEnt { next: pid as u64 + 1, name: Cow::Owned(name), spec, tok, ino });
         }
     }
-    fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_path_ino(&path_of(name)) }
+    fn ino_of(&self, name: &[u8]) -> u64 { vfs_server::proc_pid_ino(name, b"") }
     fn token(&self, name: &[u8]) -> u64 { vfs_server::proc_family_token(name, None) }
 }
 
@@ -233,6 +233,7 @@ fn errno(e: i32) -> fscore::errno::Errno { fscore::errno::Errno(-e) }
 /// The file `/proc<rem>` (`rem` = `/sys/...`). The values of a writable one belong to the network or user namespace of whoever
 /// opened it (`at`: to that network namespace); the open file keeps it, for whichever task reads or writes.
 fn sysctl_spec(rem: &[u8], writable: bool, at: Option<u64>) -> Spec {
+    let root_only = rem.starts_with(b"/sys/fs/protected_");
     let rem: Arc<[u8]> = rem.into();
     let r = rem.clone();
     if !writable {
@@ -245,12 +246,13 @@ fn sysctl_spec(rem: &[u8], writable: bool, at: Option<u64>) -> Spec {
     let r = rem.clone();
     let store: StoreTok = Arc::new(move |d: &[u8], cx: &fscore::types::Cx, tok: u64| vfs_server::proc_sys_store(&r, cx.pid, tok, d).map_err(errno));
     // Writers depend on the caller's namespaces (netns owner, own userns owner), which the generic owner/mode check cannot
-    // express: the open gate applies the same rule as the store; the mode stays Linux's 0644.
+    // express: the open gate applies the same rule as the store. The mode is Linux's: 0644, and 0600 for `fs/protected_*`.
     let gate: Gate = Arc::new(move |a, cx: &fscore::types::Cx| match a {
         fscore::types::Access::Open(fl) => vfs_server::proc_sys_open(&rem, cx.pid, fl & 3 != 0, at).map_err(errno),
         _ => Ok(0),
     });
-    Spec::attr_tok_rw(show, store).gated(gate).gate_decides_write()
+    let mode = if root_only { 0o600 } else { 0o644 };
+    Spec::attr_tok_rw(show, store).with_mode(mode).gated(gate).gate_decides_write()
 }
 
 /// `/proc/sys/net/<ipv>/conf`: beside the fixed `all`, `default` and `lo`, a directory per network link of the reader's
@@ -322,10 +324,7 @@ fn build_sys(fs: &Synth) {
         let mut rem = Vec::with_capacity(path.len() + 1);
         rem.push(b'/');
         rem.extend_from_slice(path.as_bytes());
-        let mut sp = sysctl_spec(&rem, writable, None);
-        // Linux lets only root read these.
-        if path.starts_with("sys/fs/protected_") { sp.mode = 0o600; }
-        let _ = fs.add_path(&path, sp);
+        let _ = fs.add_path(&path, sysctl_spec(&rem, writable, None));
     }
 }
 
@@ -424,7 +423,7 @@ pub fn mount() -> isize {
     fs.set_waker(|ino| sched::wake_poll_key_soon(sched::poll_key(sched::poll_class::SYSFS, ino as u32)));
     fs.set_magic(0x9fa0); // PROC_SUPER_MAGIC: one proc superblock to userspace
     // Claimed pid directories are remembered as current while nothing they derive from moves: the task table (names, start
-    // times, zombies), credentials and ownership (`CRED_GEN`), and the caller (names are resolved in its pid namespace).
+    // times, zombies), credentials and ownership (`CRED_GEN`); the caller is part of the key.
     // Both generations only grow, so their sum changes whenever either does; the sum and the pid are packed into one number.
     fs.set_memo_key(memo_key);
     build(&fs);
@@ -435,7 +434,7 @@ pub fn mount() -> isize {
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);
     sv.strict_samedir.store(true, core::sync::atomic::Ordering::Relaxed);
     sv.lean_read.store(true, core::sync::atomic::Ordering::Relaxed);
-    if let Some(s) = alloc::sync::Arc::get_mut(&mut sv) { s.set_ext_epoch(sched::cred::cred_gen); }
+    if let Some(s) = alloc::sync::Arc::get_mut(&mut sv) { s.set_ext_epoch(sched::cred::cred_gen); s.set_own_names(|| sched::pidns::cur() != 0); }
     // Opens and closes skip the message; every other operation still goes through `dispatch` (it maps ESTALE to ENOENT).
     sv.set_direct_open(true);
     sv.walk_memo_ns.store(20_000_000, core::sync::atomic::Ordering::Relaxed);

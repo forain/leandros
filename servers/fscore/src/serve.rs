@@ -377,6 +377,8 @@ pub struct Serve {
     /// Extra epoch source (a `fn() -> u64` as usize, 0 = none): folded into every cache epoch, so a mount whose attributes follow
     /// outside state (/proc owners follow task credentials) drops its cached entries when that state moves.
     ext_epoch: Option<fn() -> u64>,
+    /// See [`set_own_names`](Self::set_own_names).
+    own_names: Option<fn() -> bool>,
     inval_seq: AtomicU64,
     /// Bumped by every change of the dentry/inode caches (invalidations, fills): validates `lc`.
     cgen: AtomicU64,
@@ -587,7 +589,7 @@ impl Serve {
         Arc::new(Serve {
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
+            walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             igen: (0..GSH).map(|_| AtomicU64::new(1)).collect::<Vec<_>>().into_boxed_slice(),
             nocap: NoCap::new(),
@@ -644,6 +646,9 @@ impl Serve {
         let ext = match self.ext_epoch { Some(f) => f(), None => 0 };
         self.ns_gen.load(Relaxed).wrapping_add(ext)
     }
+    /// Is the calling task one for which names of the root that can expire may be other objects than for the rest (a pid namespace
+    /// of its own in /proc)? Set once before `register()`.
+    pub fn set_own_names(&mut self, f: fn() -> bool) { self.own_names = Some(f); }
     /// Set once before `register()`.
     pub fn set_ext_epoch(&mut self, f: fn() -> u64) { self.ext_epoch = Some(f); }
 
@@ -927,6 +932,13 @@ impl Serve {
 
     fn lookup_child(&self, host: &dyn Host, dir: u64, name: &[u8], cx: &Cx) -> R<Node> {
         if let Some(n) = self.lc_get(dir, name) { self.stats.dhit.fetch_add(1, Relaxed); return Ok(n); }
+        // A name of the root that is another object for this caller than for most: neither read from the cache nor put there.
+        if dir == self.root && self.own_names.map_or(false, |f| f()) && !self.dexp_forever(dir, name) {
+            return match self.fs.lookup2(Ino(dir), name, cx)? {
+                Lookup::Pos(ent) => Ok(Node { ino: ent.ino.0, v: self.iview(host, ent.ino.0, Some(&ent), Some((dir, name)))? }),
+                Lookup::Neg(_) => Err(ENOENT),
+            };
+        }
         let ep0 = self.epoch();
         let ng0 = self.ngen[fnv(dir, name) % GSH].load(SeqCst);
         if let Some((ino, gen, neg)) = self.dget(host, dir, name) {

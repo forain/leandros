@@ -47,7 +47,7 @@ impl W<'_> {
 struct Walk { ahead: VmaAhead, wide: bool, stats: Vec<VmaStat> }
 
 /// Next piece of `maps` or `smaps` of `pid`, or the whole of `smaps_rollup`. Mappings are named as on Linux: the file's path,
-/// a memfd as `/memfd:<name> (deleted)`, `[heap]` and `[stack]`. There is no vDSO. An address space that is gone ends the text.
+/// a memfd as `/memfd:<name> (deleted)`, `[heap]`, `[stack]`, `[vvar]` and `[vdso]`. An address space that is gone ends the text.
 ///
 /// The census runs under the target's address-space `busy` flag and only copies the per-VMA figures out; formatting and
 /// naming happen after it is released (naming takes registry and tmpfs locks, which are never taken under `busy`).
@@ -114,15 +114,21 @@ fn maps_line(w: &mut W, v: &VmaStat, name: &mut Vec<u8>) -> Result<(), i32> {
     hex(&mut l, &mut k, v.start);
     l[k] = b'-'; k += 1;
     hex(&mut l, &mut k, v.end);
-    l[k + 1] = if v.prot & 1 != 0 { b'r' } else { b'-' };
-    l[k + 2] = if v.prot & 2 != 0 { b'w' } else { b'-' };
-    l[k + 3] = if v.prot & 4 != 0 { b'x' } else { b'-' };
-    l[k + 4] = if v.shared { b's' } else { b'p' };
+    // The vDSO and its data page are device mappings here; they read as Linux's private ones.
+    let (vd, prot) = match v.start {
+        mm::vmm::VVAR_VA if v.device => (&b"[vvar]"[..], 1),
+        mm::vmm::VDSO_VA if v.device => (&b"[vdso]"[..], 5),
+        _ => (&b""[..], v.prot),
+    };
+    l[k + 1] = if prot & 1 != 0 { b'r' } else { b'-' };
+    l[k + 2] = if prot & 2 != 0 { b'w' } else { b'-' };
+    l[k + 3] = if prot & 4 != 0 { b'x' } else { b'-' };
+    l[k + 4] = if v.shared && vd.is_empty() { b's' } else { b'p' };
     k += 6;
     hex(&mut l, &mut k, if v.file_backed || v.vmo != 0 { v.file_off as usize } else { 0 });
     l[k..k + 8].copy_from_slice(b" 00:00 0");
     k += 8;
-    let label: &[u8] = if n > 0 { &name[..n] } else if v.is_stack { b"[stack]" } else if v.is_heap { b"[heap]" } else { b"" };
+    let label: &[u8] = if n > 0 { &name[..n] } else if !vd.is_empty() { vd } else if v.is_stack { b"[stack]" } else if v.is_heap { b"[heap]" } else { b"" };
     if label.is_empty() {
         l[k] = b'\n';
         w.s(&l[..k + 1]);

@@ -236,29 +236,61 @@ static PORTS: AtomicU64 = AtomicU64::new(0);
 
 /// In the mount at `port`, `old` became `new` (and with `exchange` the other way round): descriptions of devices opened by such a
 /// path, or by one below it, get the new one. `bare`: the inodes that were `old` and `new` where that is the name
-/// the kind of the device tells, so that their descriptions have none (else 0). Locks one block of slots at a time. Without memory a description keeps the old name.
+/// the kind of the device tells, so that their descriptions have none (else 0). Locks one block of slots at a time.
+/// The rename has happened, so there is nobody to tell that memory is short: such a description forgets its node (see
+/// [`alloc_dev`]) rather than keep a name that is another file's now.
 pub(crate) fn renamed(port: u32, bare: [u64; 2], old: &[u8], new: &[u8], exchange: bool) {
     if PORTS.load(Acquire) & 1 << (port % 64) == 0 { return; }
-    fn moved(p: &[u8], from: &[u8], to: &[u8]) -> Option<Option<Box<Box<[u8]>>>> {
-        let rest = p.strip_prefix(from).filter(|r| r.is_empty() || r[0] == b'/')?;
-        let mut v = Vec::new();
-        if v.try_reserve_exact(to.len() + rest.len()).is_err() { return Some(None); }
-        v.extend_from_slice(to);
-        v.extend_from_slice(rest);
-        Some(Some(Box::new(v.into_boxed_slice())))
+    // The new name in two parts.
+    fn moved<'a>(p: &'a [u8], from: &[u8], to: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+        p.strip_prefix(from).filter(|r| r.is_empty() || r[0] == b'/').map(|r| (to, r))
     }
     for s in &OFDS {
         for b in 0..SHARD_BLOCKS {
-            let mut t = s.0.lock();
-            let Some(slots) = t.b[b].as_mut() else { break };
-            for e in slots.iter_mut().filter(|e| e.refs != 0 && e.dev.ino != 0 && e.dev.port == port) {
-                let to = match e.name.as_ref() {
-                    None if bare[0] == e.dev.ino => moved(old, old, new),
-                    None if exchange && bare[1] == e.dev.ino => moved(new, new, old),
-                    None => None,
-                    Some(n) => moved(n, old, new).or_else(|| if exchange { moved(n, new, old) } else { None }),
-                };
-                if let Some(Some(n)) = to { e.name = Some(n); }
+            // Names are allocated and freed without the lock: `spare` is a buffer for the slot `at`, `gone` what it replaced.
+            let (mut at, mut spare) = (0usize, None::<Box<Box<[u8]>>>);
+            loop {
+                let mut gone = None;
+                let (mut need, mut gen) = (0, 0);
+                {
+                    let mut t = s.0.lock();
+                    let Some(slots) = t.b[b].as_mut() else { break };
+                    while let Some(e) = slots.get_mut(at) {
+                        if e.refs == 0 || e.dev.ino == 0 || e.dev.port != port { at += 1; continue; }
+                        let to = match e.name.as_ref() {
+                            None if bare[0] == e.dev.ino => Some((new, &b""[..])),
+                            None if exchange && bare[1] == e.dev.ino => Some((old, &b""[..])),
+                            None => None,
+                            Some(n) => moved(n, old, new).or_else(|| if exchange { moved(n, new, old) } else { None }),
+                        };
+                        let Some((x, y)) = to else { at += 1; continue };
+                        (need, gen) = (x.len() + y.len(), e.gen);
+                        let Some(mut v) = spare.take_if(|v| v.len() == need) else { break };
+                        v[..x.len()].copy_from_slice(x);
+                        v[x.len()..].copy_from_slice(y);
+                        need = 0;
+                        gone = e.name.replace(v);
+                        at += 1;
+                        break;
+                    }
+                    if need == 0 && gone.is_none() && at >= slots.len() { break; }
+                }
+                drop(gone.take());
+                if need == 0 { continue; }
+                let mut v = Vec::new();
+                if v.try_reserve_exact(need).is_ok() {
+                    v.resize(need, 0);
+                    spare = Some(Box::new(v.into_boxed_slice()));
+                } else {
+                    let mut t = s.0.lock();
+                    if let Some(e) = t.b[b].as_mut().and_then(|x| x.get_mut(at)).filter(|e| e.refs != 0 && e.gen == gen) {
+                        e.dev = DevAt::NONE;
+                        gone = e.name.take();
+                        at += 1;
+                    } // else another description has the slot now: look at it again
+                    drop(t);
+                    drop(gone);
+                }
             }
         }
     }

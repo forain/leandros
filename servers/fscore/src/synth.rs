@@ -160,7 +160,8 @@ pub trait DirProvider: Send + Sync {
     fn per_caller(&self) -> bool { false }
     /// The key the child `name` is kept under when the same name is another object for another caller (a network link of the
     /// caller's namespace): each object has its own node and inode number, an open one stays what it is whoever uses it, and
-    /// [`DirProvider::lookup_key`] finds it again without the caller. None (default): the name is the key.
+    /// [`DirProvider::lookup_key`] finds it again without the caller. None (default): the name is the key. `token`, `alive`, `ino_of`
+    /// and `fresh` get the key, and like `lookup_key` they answer the same whoever asks.
     fn key(&self, _name: &[u8]) -> Option<Vec<u8>> { None }
     /// The child kept under `key`, or None when it is gone for everybody. Whoever asks: the answer never depends on the caller.
     fn lookup_key(&self, key: &[u8]) -> Option<Spec> { self.lookup(key) }
@@ -196,8 +197,10 @@ pub trait DirProvider: Send + Sync {
         self.entries_from(cursor, max, &mut batch);
         for (next, name, spec) in batch {
             let k = known(&name);
-            let ino = if k.is_some() { 0 } else { self.ino_of(&name) };
-            let tok = self.token(&name);
+            let key = self.key(&name);
+            let key = key.as_deref().unwrap_or(&name);
+            let ino = if k.is_some() { 0 } else { self.ino_of(key) };
+            let tok = self.token(key);
             out.push(DirEnt { next, name: alloc::borrow::Cow::Owned(name), spec: Some(spec), tok, ino });
         }
     }
@@ -923,7 +926,7 @@ impl InodeOps for Synth {
         };
         let p = prov.ok_or(ENOENT)?;
         match p.lookup(name) {
-            Some(spec) => { let tok = p.token(name); let want = p.ino_of(name); let key = p.key(name); let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, key.as_deref().unwrap_or(name), spec, tok, want); self.entry_of(&st, i) }
+            Some(spec) => { let key = p.key(name); let key = key.as_deref().unwrap_or(name); let (tok, want) = (p.token(key), p.ino_of(key)); let mut st = self.st.lock(); let i = Self::intern(&mut st, dir.0, key, spec, tok, want); self.entry_of(&st, i) }
             None => Err(ENOENT),
         }
     }

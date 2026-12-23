@@ -470,6 +470,10 @@ pub fn vmo_pages(vmo: u64, off: u64, out: &mut [usize]) -> usize {
     f(vmo, off, out)
 }
 
+/// Where every exec maps the time data page and, right after it, the vDSO image (`kernel::vdso`).
+pub const VVAR_VA: usize = 0x0000_7fff_fe00_0000;
+pub const VDSO_VA: usize = VVAR_VA + 0x1000;
+
 /// Kernel-private `map_flags` bit (Linux never sets bit 30): the VMA is an
 /// mmap(2) file mapping, so a page lying wholly past the file's *current*
 /// end raises SIGBUS instead of being zero-filled, and the part of the last

@@ -130,6 +130,8 @@ Internally an ns file is a typed path `/.leandros-ns/<kind>/<id>`. It is **not o
 
 **Device controller.** `bpf(2)` accepts exactly `BPF_PROG_TYPE_CGROUP_DEVICE` programs (`PROG_LOAD`, `ATTACH`/`DETACH`/`QUERY`, `GET_FD_BY_ID`; `CAP_BPF|CAP_SYS_ADMIN`, `CAP_NET_ADMIN` or `CAP_SYS_ADMIN` in the **initial** user namespace). The in-kernel verifier and interpreter live in [`lib/ebpf-cgdev`](../../lib/ebpf-cgdev). Attached programs are enforced on device `open` and `mknod`, with the effective list computed hierarchically as Linux does.
 
+**Open files and directories** keep that id too (`cgroup::CgKey`), not the slot: once the cgroup is removed reads and writes answer `ENODEV` and lookups `ENOENT`, also when a new cgroup got its slot. A slot is not given away while a call works on it (`CgKey::hold`).
+
 **File handles.** `name_to_handle_at`/`open_by_handle_at` on cgroup2 use a never-reused, kernfs-style id (slot generation plus slot, also reported as `st_ino`) and decode without the path table; a removed cgroup answers `ESTALE` (lane kernfsfh; `inotifytest` cgroup2 cases). Other filesystems' handle classes are in [syscalls.md](syscalls.md#file-handles-are-classed-per-filesystem).
 
 ## seccomp

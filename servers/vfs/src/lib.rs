@@ -1853,7 +1853,7 @@ pub enum VnodeKind {
     ///
     /// No path string is stored: the pair *is* the identity, which is what
     /// keeps this variant inside the 32-byte `VnodeKind` budget below.
-    SysBlock { dev: u16, level: u8, pos: u32 },
+    SysBlock { dev: u16, level: u8, pos: u32, /** a cgroup's (`cgroupfs::dev_key`) */ gen: u32 },
     /// pidfd_open(2) / CLONE_PIDFD: names process `pid` (a thread-group id).
     /// No pool behind it — pids are never reused, so the number alone is a
     /// stable identity and close needs no teardown. POLLIN once the process
@@ -2949,7 +2949,7 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
             let Some(me) = sched::ns::opener(pid) else { return Err(-13) };
             if !snap_right(w, &me) { return Err(-13); }
         }
-        Snap::Proc | Snap::System | Snap::Cgroup if want_write => return Err(-13),
+        Snap::Proc | Snap::System | Snap::Cgroup(_) if want_write => return Err(-13),
         _ => {}
     }
     let mut tmp = TMP_FILES.lock();
@@ -3364,9 +3364,37 @@ pub fn proc_claim(rem: &[u8]) -> bool {
     r.strip_prefix(b"self/").is_some_and(proc_below_pid_claim)
 }
 
-/// `st_ino` of a /proc path, the number `stat` reports (a hash of the canonical path): the synth root listing gives its
-/// entries the same one, so `readdir` and `stat` agree.
-pub fn proc_path_ino(path: &[u8]) -> u64 { proc_ino(path) }
+/// `st_ino` of `/proc/<vname><tail>`, the number `stat` reports to a task of the pid namespace `vname` belongs to (a hash of the
+/// path, `proc_ino`): the synth tree gives its entries the same one, so `readdir` and `stat` agree.
+pub fn proc_pid_ino(vname: &[u8], tail: &[u8]) -> u64 {
+    let (tok, digits) = proc_vname_split(vname);
+    let mut p = alloc::vec::Vec::with_capacity(6 + digits.len() + tail.len() + 8);
+    p.extend_from_slice(b"/proc/"); p.extend_from_slice(digits); p.extend_from_slice(tail);
+    if tok != 0 { p.extend_from_slice(&tok.to_le_bytes()); }
+    path_ino(&p, 7)
+}
+
+/// The synth tree keeps a process directory under the pid namespace that numbers it: the digits alone for the initial one, else the
+/// namespace's token (`sched::ns::token`, whose first byte is 1 and so no digit) before them. Every `vname` below is one of these.
+fn proc_vname_split(vname: &[u8]) -> (u64, &[u8]) {
+    match vname.split_first_chunk::<8>() { Some((t, d)) if t[0] == 1 => (u64::from_le_bytes(*t), d), _ => (0, vname) }
+}
+/// `f` with the pid namespace of `vname`, held, and the digits; None when that namespace has ended.
+fn proc_in_ns<T>(vname: &[u8], f: impl FnOnce(sched::ns::NsId, &[u8]) -> Option<T>) -> Option<T> {
+    match proc_vname_split(vname) {
+        (0, d) => f(0, d),
+        (tok, d) => { let ns = sched::ns::by_token(1, tok)?; f(ns.id(), d) }
+    }
+}
+/// The `vname` of the process the calling task calls `name`, when that is not `name` itself.
+pub fn proc_caller_vname(name: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let ns = sched::pidns::cur();
+    if ns == 0 { return None; }
+    let mut v = alloc::vec::Vec::with_capacity(8 + name.len());
+    v.extend_from_slice(&sched::ns::token(ns).to_le_bytes());
+    v.extend_from_slice(name);
+    Some(v)
+}
 /// `st_ino` of a RAMFS entry under /proc (a different hash salt than the per-process nodes).
 pub fn proc_ramfs_ino(path: &[u8]) -> u64 { path_ino(path, 3) }
 
@@ -3396,10 +3424,9 @@ pub fn proc_root_pids_tok_from(from: u32, max: usize, out: &mut alloc::vec::Vec<
 }
 
 /// Up to `max` (<= 256) threads of `vname`'s group with tid >= `from` (kernel numbers), ascending, from one scan of the task
-/// table: (tid, name in the reader's pid namespace, start token as `proc_family_token` gives for the thread).
+/// table: (tid, name in the pid namespace of `vname`, start token as `proc_family_token` gives for the thread).
 pub fn proc_task_tids_from(vname: &[u8], from: u32, max: usize, out: &mut alloc::vec::Vec<(u32, alloc::vec::Vec<u8>, u64)>) {
-    let rn = sched::pidns::pidns_of(sched::current_pid());
-    let Some(pid) = proc_vname_pid(vname) else { return };
+    let Some((rn, pid)) = proc_in_ns(vname, |ns, _| Some((ns, proc_vname_pid(vname)?))) else { return };
     let tg = sched::tgid_of(pid);
     let mut buf = [0u32; 256];
     let n = sched::thread_ids_from(tg, from, &mut buf);
@@ -3438,9 +3465,6 @@ pub fn proc_root_pid_from(from: u32) -> Option<(u32, alloc::vec::Vec<u8>)> {
     }
 }
 
-/// True when `/proc/<name>` is a process directory the caller can see (digits naming a live pid in its namespace).
-pub fn proc_pid_name_live(name: &[u8]) -> bool { proc_vname_pid(name).is_some() }
-
 /// The `idx`-th name `readdir("/proc")` lists that is neither a process directory nor in `skip` (names the synth root
 /// carries itself): RAMFS directories then RAMFS files directly under /proc, as the VFS listing walks them. `true` = directory.
 pub fn proc_root_legacy_all(skip: &dyn Fn(&[u8]) -> bool) -> alloc::vec::Vec<(&'static [u8], bool)> {
@@ -3470,45 +3494,45 @@ pub const PROC_PID_SYNTH_FILES: &[&[u8]] = &[b"status", b"stat", b"statm", b"com
 pub const PROC_PID_GATED_FILES: &[&[u8]] = &[b"environ", b"maps", b"smaps", b"smaps_rollup"];
 fn proc_moved_file(f: &[u8]) -> bool { PROC_PID_SYNTH_FILES.contains(&f) }
 
-/// Real pid behind `/proc/<vname>` for the calling task's pid namespace, when it is alive.
-fn proc_vname_pid(vname: &[u8]) -> Option<u32> {
+/// Real pid behind `/proc/<vname>`, when it is alive. The same whoever asks.
+fn proc_vname_pid(vname: &[u8]) -> Option<u32> { proc_in_ns(vname, proc_ns_pid) }
+fn proc_ns_pid(ns: sched::ns::NsId, vname: &[u8]) -> Option<u32> {
     if vname.is_empty() || vname.len() > 9 || !vname.iter().all(|b| b.is_ascii_digit()) { return None; }
     let mut v = 0u32;
     for &d in vname { v = v * 10 + (d - b'0') as u32; }
-    let caller = sched::current_pid();
     let gen = sched::task_gen();
-    if let Some(r) = pidc_get(gen, caller, v, 0) { return r; }
-    let p = sched::pidns::from_v(sched::pidns::pidns_of(caller), v).ok().filter(|&p| sched::proc_exists(p));
-    pidc_put(gen, caller, v, 0, p);
+    if let Some(r) = pidc_get(gen, ns as u32, v, 0) { return r; }
+    let p = sched::pidns::from_v(ns, v).ok().filter(|&p| sched::proc_exists(p));
+    pidc_put(gen, ns as u32, v, 0, p);
     p
 }
 
-/// Small lock-free memo of `/proc/<v>[/task/<t>]` name resolution for the caller: (task table generation, caller pid, name, tid
+/// Small lock-free memo of `/proc/<v>[/task/<t>]` name resolution: (task table generation, pid namespace, name, tid
 /// name) -> kernel pid or none. The claim predicate, the walk and the revalidation all resolve the same name within one syscall;
 /// `sched::task_gen()` moves at every task add/remove/leader promotion and when a zombie is reaped, so a hit is always current.
 /// 4 entries, each guarded by its own seqlock (odd = being written; a reader that sees a change retries as a miss).
 struct PidcEnt { seq: atomic::AtomicU64, gen: atomic::AtomicU64, k1: atomic::AtomicU64, k2: atomic::AtomicU64, val: atomic::AtomicU64 }
 const PIDC_NONE: u64 = u64::MAX;
 static PIDC: [PidcEnt; 4] = [const { PidcEnt { seq: atomic::AtomicU64::new(0), gen: atomic::AtomicU64::new(0), k1: atomic::AtomicU64::new(0), k2: atomic::AtomicU64::new(0), val: atomic::AtomicU64::new(0) } }; 4];
-#[inline] fn pidc_slot(caller: u32, v: u32, t: u32) -> usize { ((v ^ t.wrapping_mul(7) ^ caller) & 3) as usize }
-fn pidc_get(gen: u64, caller: u32, v: u32, t: u32) -> Option<Option<u32>> {
-    let e = &PIDC[pidc_slot(caller, v, t)];
+#[inline] fn pidc_slot(ns: u32, v: u32, t: u32) -> usize { ((v ^ t.wrapping_mul(7) ^ ns) & 3) as usize }
+fn pidc_get(gen: u64, ns: u32, v: u32, t: u32) -> Option<Option<u32>> {
+    let e = &PIDC[pidc_slot(ns, v, t)];
     let s0 = e.seq.load(atomic::Ordering::Acquire);
     if s0 & 1 != 0 || s0 == 0 { return None; }
     let (g, k1, k2, val) = (e.gen.load(atomic::Ordering::Relaxed), e.k1.load(atomic::Ordering::Relaxed), e.k2.load(atomic::Ordering::Relaxed), e.val.load(atomic::Ordering::Relaxed));
     atomic::fence(atomic::Ordering::Acquire);
-    if e.seq.load(atomic::Ordering::Relaxed) != s0 || g != gen || k1 != ((caller as u64) << 32 | v as u64) || k2 != t as u64 { return None; }
+    if e.seq.load(atomic::Ordering::Relaxed) != s0 || g != gen || k1 != ((ns as u64) << 32 | v as u64) || k2 != t as u64 { return None; }
     Some(if val == PIDC_NONE { None } else { Some(val as u32) })
 }
-fn pidc_put(gen: u64, caller: u32, v: u32, t: u32, r: Option<u32>) {
+fn pidc_put(gen: u64, ns: u32, v: u32, t: u32, r: Option<u32>) {
     // Only a table that did not move while it was resolved may be remembered.
     if sched::task_gen() != gen { return; }
-    let e = &PIDC[pidc_slot(caller, v, t)];
+    let e = &PIDC[pidc_slot(ns, v, t)];
     let s0 = e.seq.load(atomic::Ordering::Relaxed);
     if s0 & 1 != 0 || e.seq.compare_exchange(s0, s0 + 1, atomic::Ordering::Acquire, atomic::Ordering::Relaxed).is_err() { return; }
     // Order the odd seq before the data stores (seqlock writer pattern); Acquire on the CAS alone does not on aarch64.
     atomic::fence(atomic::Ordering::Release);
-    e.gen.store(gen, atomic::Ordering::Relaxed); e.k1.store((caller as u64) << 32 | v as u64, atomic::Ordering::Relaxed);
+    e.gen.store(gen, atomic::Ordering::Relaxed); e.k1.store((ns as u64) << 32 | v as u64, atomic::Ordering::Relaxed);
     e.k2.store(t as u64, atomic::Ordering::Relaxed); e.val.store(r.map_or(PIDC_NONE, |p| p as u64), atomic::Ordering::Relaxed);
     e.seq.store(s0 + 2, atomic::Ordering::Release);
 }
@@ -3542,20 +3566,21 @@ pub fn proc_task_tid(vname: &[u8], tname: &[u8]) -> Option<u32> {
     if tname.is_empty() || tname.len() > 9 || !tname.iter().all(|b| b.is_ascii_digit()) { return None; }
     let mut v = 0u32;
     for &d in tname { v = v * 10 + (d - b'0') as u32; }
-    let caller = sched::current_pid();
-    let gen = sched::task_gen();
-    // Keyed by the process's kernel pid and the tid name + 1 (0 is the process-name entry kind).
-    if let Some(r) = pidc_get(gen, caller, pid, v.wrapping_add(1)) { return r; }
-    let tid = sched::pidns::from_v(sched::pidns::pidns_of(caller), v).ok()
-        .filter(|&tid| sched::proc_stat_of(tid).is_some() && sched::tgid_of(tid) == sched::tgid_of(pid));
-    pidc_put(gen, caller, pid, v.wrapping_add(1), tid);
-    tid
+    proc_in_ns(vname, |ns, _| {
+        let gen = sched::task_gen();
+        // Keyed by the process's kernel pid and the tid name + 1 (0 is the process-name entry kind).
+        if let Some(r) = pidc_get(gen, ns as u32, pid, v.wrapping_add(1)) { return r; }
+        let tid = sched::pidns::from_v(ns, v).ok()
+            .filter(|&tid| sched::proc_stat_of(tid).is_some() && sched::tgid_of(tid) == sched::tgid_of(pid));
+        pidc_put(gen, ns as u32, pid, v.wrapping_add(1), tid);
+        tid
+    })
 }
 
-/// The next thread of `vname`'s group with tid >= `from` (kernel numbers): (tid, name in the reader's pid namespace).
+/// The next thread of `vname`'s group with tid >= `from` (kernel numbers): (tid, name in the pid namespace of `vname`).
 pub fn proc_task_tid_from(vname: &[u8], from: u32) -> Option<(u32, alloc::vec::Vec<u8>)> {
-    let rn = sched::pidns::pidns_of(sched::current_pid());
-    let tg = sched::tgid_of(proc_vname_pid(vname)?);
+    let (rn, pid) = proc_in_ns(vname, |ns, _| Some((ns, proc_vname_pid(vname)?)))?;
+    let tg = sched::tgid_of(pid);
     let mut next = from;
     loop {
         let mut one = [0u32; 256];
@@ -3591,7 +3616,7 @@ pub fn proc_family_fresh(vname: &[u8], tname: Option<&[u8]>, tok: u64, uid: u32,
     sched::cred::proc_fresh(t, tok, uid, gid)
 }
 
-/// True when `/proc/<vname>[/task/<tname>]` names a live process (thread) of the reader.
+/// True when `/proc/<vname>[/task/<tname>]` names a live process (thread).
 pub fn proc_family_live(vname: &[u8], tname: Option<&[u8]>) -> bool { proc_family_tid(vname, tname).is_some() }
 
 /// Text of `/proc/<vname>[/task/<tname>]/<file>` (a [`PROC_PID_SYNTH_FILES`] name) appended to `out`; empty when the task is gone.
@@ -3616,7 +3641,7 @@ pub fn proc_pid_show(file: &[u8], vname: &[u8], tname: Option<&[u8]>, reader: u3
     // The path only selects the file inside the generator: built on the stack (a pid is at most 9 digits).
     let mut path = [0u8; 80];
     let mut l = 0;
-    for part in [&b"/proc/"[..], vname, if tname.is_some() { &b"/task/"[..] } else { &b""[..] }, tname.unwrap_or(&[]), &b"/"[..], file] {
+    for part in [&b"/proc/"[..], proc_vname_split(vname).1, if tname.is_some() { &b"/task/"[..] } else { &b""[..] }, tname.unwrap_or(&[]), &b"/"[..], file] {
         if l + part.len() > path.len() { return; }
         path[l..l + part.len()].copy_from_slice(part); l += part.len();
     }
@@ -3898,11 +3923,13 @@ fn trim_nl(mut s: &[u8]) -> &[u8] {
 }
 /// The one write-permission rule of the owned sysctls, asked at open (`proc_sys_open`) and again at store, of the task that writes: net
 /// sysctls need CAP_NET_ADMIN over the owner userns of the file's netns `ns`, the limits of user namespace `ns`
-/// `nslimit_may_write`, the rest CAP_SYS_ADMIN in the initial userns.
+/// `nslimit_may_write`, `fs/protected_*` root of the initial userns whatever its capabilities (Linux: global uid 0), the rest
+/// CAP_SYS_ADMIN in the initial userns.
 fn sysk_may_write(k: &SysK, pid: u32, ns: u16) -> bool {
     match k {
         SysK::Net(_) => sched::caps::pid_capable_in(pid, sched::ns::owner_userns(2, ns), 12),
         SysK::NsLim(_) => nslimit_may_write(pid, ns),
+        SysK::Prot(_) => sched::host_root_of(pid),
         _ => sched::caps::pid_capable_in(pid, 0, 21),
     }
 }
@@ -3912,14 +3939,14 @@ pub fn proc_sys_store(rem: &[u8], pid: u32, tok: u64, data: &[u8]) -> Result<usi
     let (p, held) = proc_sys_at(rem, tok)?;
     let ns = held.id();
     let k = proc_sys_kind(&p, ns).ok_or(-2)?;
-    if !sysk_may_write(&k, pid, ns) { return Err(-13); }
+    if !sysk_may_write(&k, pid, ns) { return Err(-1); } // EPERM, as from Linux's proc_sys_call_handler
     let count = data.len();
     let num = |t: &[u8]| -> Result<u64, i32> {
         if t.is_empty() || t.len() > 15 || !t.iter().all(|c| c.is_ascii_digit()) { return Err(-22); }
         Ok(t.iter().fold(0u64, |v, &d| v.saturating_mul(10).saturating_add((d - b'0') as u64)))
     };
     match k {
-        SysK::Uts(_) | SysK::Gen | SysK::Fixed(_) => Err(-13),
+        SysK::Uts(_) | SysK::Gen | SysK::Fixed(_) => Err(-1),
         SysK::Net(k) => {
             let r = sched::ns::netctl_set(ns, k, &data[..count.min(63)]);
             if r < 0 { Err(r as i32) } else { Ok(count) }
@@ -10370,7 +10397,7 @@ fn gen_pcache() -> Option<VnodeKind> {
 }
 
 /// A cgroupfs control file opened for writing: handle_write hands the bytes to cgroupfs.
-fn gen_cgroup_writable(pid: u32, cg: sched::cgroup::CgId, f: cgroupfs::F, data: &Text) -> Option<VnodeKind> {
+fn gen_cgroup_writable(pid: u32, cg: sched::cgroup::CgKey, f: cgroupfs::F, data: &Text) -> Option<VnodeKind> {
     let op = sched::ns::opener(pid)?;
     let kind = snap_of(b"/tmp/.cgw", data, Snap::Set(SnapSet::Cgroup(cg, f)))?;
     let VnodeKind::TmpFile { idx, pos, ofd, .. } = kind else { return None };
@@ -10602,43 +10629,45 @@ fn gen_proc_system_content(path: &[u8], root: bool, buf: &mut [u8; TMP_BUF_SIZE]
 
     if path == b"/proc/stat" {
         let mut p = 0;
-        // Real per-CPU accounting: idle = time parked in hlt/wfi, busy (shown as
-        // user time: no user/system split is kept) = uptime - idle, in jiffies.
+        // Real per-CPU accounting in jiffies: idle = time parked in hlt/wfi, steal = taken by the hypervisor, the rest is
+        // system (system calls, kernel threads) or user time.
         let ncpu = sched::active_cpu_count();
         let up_j = uptime_sec * 100 + (ticks % 100);
-        let mut idle_tot = 0u64;
-        let mut busy_tot = 0u64;
-        let mut steal_tot = 0u64;
-        // Hypervisor steal (KVM steal time) in jiffies; it is not busy time.
-        let steal_j = |c: usize, idle: u64| (sched::cpu_steal_ns(c) / 10_000_000).min(up_j - idle);
-        for c in 0..ncpu {
+        let row = |c: usize| -> [u64; 4] {
             let idle = (sched::cpu_idle_ns(c) / 10_000_000).min(up_j);
-            let st = steal_j(c, idle);
-            idle_tot += idle;
-            steal_tot += st;
-            busy_tot += up_j - idle - st;
-        }
-        p = write_lit(buf, p, b"cpu  ");
-        p = write_u64(buf, p, busy_tot);
-        p = write_lit(buf, p, b" 0 0 ");
-        p = write_u64(buf, p, idle_tot);
-        p = write_lit(buf, p, b" 0 0 0 ");
-        p = write_u64(buf, p, steal_tot);
-        for c in 0..ncpu {
-            let idle = (sched::cpu_idle_ns(c) / 10_000_000).min(up_j);
-            let st = steal_j(c, idle);
-            p = write_lit(buf, p, b" 0 0\ncpu");
-            p = write_u32(buf, p, c as u32);
+            let steal = (sched::cpu_steal_ns(c) / 10_000_000).min(up_j - idle);
+            let busy = up_j - idle - steal;
+            // Kernel time is known once a task is switched out. Until then it counts as user time, but neither figure
+            // that was shown may go back (`busy` can by one, from rounding): what is new since the last look is there to divide.
+            static SEEN: Mutex<[(u64, u64); sched::MAX_CPUS]> = Mutex::new([(0, 0); sched::MAX_CPUS]);
+            let mut g = SEEN.lock();
+            let (busy0, user0) = g[c];
+            let busy = busy.max(busy0);
+            let user = busy.saturating_sub(sched::cpu_sys_ns(c) / 10_000_000).max(user0).min(user0 + (busy - busy0));
+            g[c] = (busy, user);
+            [user, busy - user, idle, steal]
+        };
+        let mut rows = [[0u64; 4]; sched::MAX_CPUS];
+        let mut sum = [0u64; 4];
+        for c in 0..ncpu { rows[c] = row(c); for i in 0..4 { sum[i] += rows[c][i]; } }
+        for c in 0..=ncpu {
+            let r = if c == 0 { &sum } else { &rows[c - 1] };
+            p = write_lit(buf, p, b"cpu");
+            if c == 0 { p = write_lit(buf, p, b" "); } else { p = write_u32(buf, p, c as u32 - 1); }
             p = write_lit(buf, p, b" ");
-            p = write_u64(buf, p, up_j - idle - st);
-            p = write_lit(buf, p, b" 0 0 ");
-            p = write_u64(buf, p, idle);
+            p = write_u64(buf, p, r[0]);
+            p = write_lit(buf, p, b" 0 ");
+            p = write_u64(buf, p, r[1]);
+            p = write_lit(buf, p, b" ");
+            p = write_u64(buf, p, r[2]);
             p = write_lit(buf, p, b" 0 0 0 ");
-            p = write_u64(buf, p, st);
+            p = write_u64(buf, p, r[3]);
+            p = write_lit(buf, p, b" 0 0\n");
         }
-        p = write_lit(buf, p, b" 0 0\nbtime ");
-        // Boot time = now − uptime (fake: use 0)
-        p = write_lit(buf, p, b"0\nctxt ");
+        p = write_lit(buf, p, b"btime ");
+        // When the monotonic clock was 0, by the wall clock as it is set now (so is Linux's).
+        p = write_u64(buf, p, (sched::realtime_offset_ns() / 1_000_000_000).max(0) as u64);
+        p = write_lit(buf, p, b"\nctxt ");
         p = write_u64(buf, p, sched::slot::DISPATCHES.load(core::sync::atomic::Ordering::Relaxed));
         // `processes` is forks since boot (the last pid is the best count
         // kept); procs_running the runnable tasks now, as /proc/loadavg.
@@ -10788,8 +10817,8 @@ fn snap_right(w: SnapSet, who: &sched::ns::Opener) -> bool {
     use sched::caps::CAP_DAC_OVERRIDE;
     const SYS_ADMIN: u32 = 21;
     match w {
-        SnapSet::Oom(t) => who.capable(0, CAP_DAC_OVERRIDE) || who.euid() == sched::euid_of(t),
-        SnapSet::Cgroup(cg, _) => who.capable(0, CAP_DAC_OVERRIDE) || who.fsuid() == sched::cgroup::dir_owner(cg).0,
+        SnapSet::Oom(t, _) => who.capable(0, CAP_DAC_OVERRIDE) || who.euid() == sched::euid_of(t),
+        SnapSet::Cgroup(cg, _) => who.capable(0, CAP_DAC_OVERRIDE) || cg.hold().is_some_and(|h| who.fsuid() == sched::cgroup::dir_owner(h.id()).0),
         SnapSet::NsMap(_) => true, // `sched::ns::write_map` has rules of its own for both
         SnapSet::Hvs | SnapSet::DrmHold | SnapSet::Timer | SnapSet::AsFree | SnapSet::CallTrace => who.capable(0, SYS_ADMIN),
     }
@@ -10816,6 +10845,10 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
     if unsafe { sched::uaccess::copy_raw(data.as_mut_ptr(), buf, n) } != 0 { return err_reply(-14); }
     let data = &data[..n];
     let Some(writer) = sched::ns::opener(pid) else { return err_reply(-1) };
+    // The cgroup may be gone, and its number may be another one's.
+    // So may the process.
+    if let SnapSet::Oom(t, start) = w { if sched::task_start_ns(t) != Some(start) { return err_reply(-3); } }
+    let held = if let SnapSet::Cgroup(k, _) = w { let Some(h) = k.hold() else { return err_reply(-19) }; Some(h) } else { None };
     {
         let g = SNAP_OPENERS.lock();
         let Some(op) = g.get(idx).and_then(|o| o.as_ref()) else { return err_reply(-1) };
@@ -10824,7 +10857,7 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
             return if r < 0 { err_reply(r as i32) } else { val_reply(count as u64) };
         }
         // cgroupfs::write asks the writer itself; for oom_score_adj Linux asks it only when the value goes down.
-        let opener_only = matches!(w, SnapSet::Oom(_) | SnapSet::Cgroup(..));
+        let opener_only = matches!(w, SnapSet::Oom(..) | SnapSet::Cgroup(..));
         if !snap_right(w, op) || (!opener_only && !snap_right(w, &writer)) {
             return err_reply(-13);
         }
@@ -10833,11 +10866,11 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
     while let Some((&l, r)) = s.split_last() { if l == b'\n' || l == b' ' { s = r } else { break } }
     let r: isize = match w {
         SnapSet::NsMap(_) => -22, // above
-        SnapSet::Cgroup(cg, f) => cgroupfs::write(pid, cg, f, data),
-        SnapSet::Oom(tid) => {
+        SnapSet::Cgroup(_, f) => held.as_ref().map_or(-19, |h| cgroupfs::write(pid, h.id(), f, data)),
+        SnapSet::Oom(tid, start) => {
             let (neg, digits) = match s.split_first() { Some((b'-', d)) => (true, d), _ => (false, s) };
             match snap_num(digits) {
-                Some(v) => { let v = v.min(i32::MAX as u32) as i32; sched::set_oom_score_adj(pid, tid, if neg { -v } else { v }) }
+                Some(v) => { let v = v.min(i32::MAX as u32) as i32; sched::set_oom_score_adj(pid, tid, start, if neg { -v } else { v }) }
                 None => -22,
             }
         }
@@ -11184,8 +11217,9 @@ fn oom_text(v: i32, out: &mut [u8; 12]) -> usize {
 /// A writable snapshot of `/proc/<pid>/oom_score_adj`: the digits go to `sched::set_oom_score_adj`.
 fn gen_proc_oom_writable(pid: u32, tid: u32) -> Option<VnodeKind> {
     let mut data = [0u8; 12];
+    let start = sched::task_start_ns(tid)?;
     let l = oom_text(sched::oom_score_adj_of(tid).unwrap_or(0), &mut data);
-    snap_writable(pid, b"/tmp/.proc_oom", SnapSet::Oom(tid), &data[..l])
+    snap_writable(pid, b"/tmp/.proc_oom", SnapSet::Oom(tid, start), &data[..l])
 }
 
 /// `/proc/<pid|self>/{uid_map,gid_map,setgroups}` → (thread group, 0|1|2).
@@ -11868,7 +11902,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         }
     }
     let kind = if let Some(l) = self_link {
-        VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0 }
+        VnodeKind::SysBlock { dev: SELF_LINK_DEV, level: l, pos: 0, gen: 0 }
     } else if let Some(lookup_path) = if dev_pre.is_some() { None } else { should_lookup_ramfs(path).filter(|_| !mount_only_path(path) && !proc_synth_owned(path)) } {
         if PROC_ROOT_FILES.contains(&lookup_path) && !sched::caps::pid_capable_in(pid, 0, 21) { return err_reply(-13); }
         if let Some((maj, min)) = cdev::builtin_by_path(lookup_path) {
@@ -11890,8 +11924,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
         } else if cgroupfs::is_path(lookup_path) {
             match cgroupfs::open(pid, lookup_path, flags) {
                 cgroupfs::Open::Err(e) => return err_reply(e),
-                cgroupfs::Open::Dir(cg) => VnodeKind::SysBlock { dev: cgroupfs::DEV_BASE | cg, level: cgroupfs::LVL, pos: 0 },
-                cgroupfs::Open::Read(d) => match snap_of(b"/tmp/.cgr", &d, Snap::Cgroup) {
+                cgroupfs::Open::Dir(k) => VnodeKind::SysBlock { dev: cgroupfs::DEV_BASE | k.slot(), level: cgroupfs::LVL, pos: 0, gen: k.gen() },
+                cgroupfs::Open::Read(k, d) => match snap_of(b"/tmp/.cgr", &d, Snap::Cgroup(k)) {
                     Some(v) => v,
                     None => return err_reply(-12),
                 },
@@ -12929,6 +12963,9 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
             let id = ent.ofd;
             drop(tbls);
             let mut tmp = TMP_FILES.lock();
+            if let Snap::Cgroup(k) | Snap::Set(SnapSet::Cgroup(k, _)) = tmp[idx].snap() {
+                if !k.alive() { return err_reply(-19); } // ENODEV: the cgroup was removed
+            }
             // `entry.len` is the EOF for every regular file. A read is served
             // whole (up to TMP_READ_MAX per call, which bounds how long the
             // tmpfs locks are held): a short read from a regular file before
@@ -13332,7 +13369,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             match snap {
                 Snap::No => {}
                 Snap::Set(w) => return snap_write(pid, idx, w, buf, count),
-                Snap::Proc | Snap::System | Snap::Cgroup => return err_reply(-9),
+                Snap::Proc | Snap::System | Snap::Cgroup(_) => return err_reply(-9),
             }
             // RLIMIT_FSIZE (RUN_QUEUE: before the tmpfs locks).
             let fsize = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
@@ -15140,9 +15177,11 @@ fn handle_getdents64(pid: u32, fd: usize, buf_ptr: usize, count: usize, h: Held)
     // A synthesized sysfs directory has no path to walk and no static table to
     // sweep — the block registry is enumerated directly. Handled here rather
     // than in the sweeps below because nothing in them applies.
-    if let VnodeKind::SysBlock { dev, .. } = ent.kind {
+    if let VnodeKind::SysBlock { dev, gen, .. } = ent.kind {
       if cgroupfs::is_dev(dev) {
-        let list = cgroupfs::entries(cgroupfs::dev_cg(dev));
+        let Some(held) = cgroupfs::dev_key(dev, gen).hold() else { return err_reply(-2) }; // a removed directory: ENOENT
+        let list = cgroupfs::entries(held.id());
+        drop(held);
         let buf = buf_ptr as *mut u8;
         let mut off = 0usize;
         let mut cur = desc_pos(&*ent);
@@ -15926,15 +15965,12 @@ pub fn bpf_prog_of_fd(pid: u32, fd: usize) -> Result<u32, i32> {
 
 /// The live cgroup a directory fd names (bpf attach target): `Ok(cg)`, or
 /// `Err(-9)` for a closed fd / anything that is not a cgroupfs directory.
-pub fn cgroup_of_fd(pid: u32, fd: usize) -> Result<sched::cgroup::CgId, i32> {
+pub fn cgroup_of_fd(pid: u32, fd: usize) -> Result<sched::cgroup::Held, i32> {
     if fd >= FD_NUMBER_CEIL { return Err(-9); }
     let pid = sched::tgid_of(pid);
     let kind = with_tbl(pid, |t| t.fds.get(fd).map(|e| e.kind)).flatten().ok_or(-9)?;
     match kind {
-        VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(dev) => {
-            let cg = cgroupfs::dev_cg(dev);
-            if sched::cgroup::alive(cg) { Ok(cg) } else { Err(-9) }
-        }
+        VnodeKind::SysBlock { dev, gen, .. } if cgroupfs::is_dev(dev) => cgroupfs::dev_key(dev, gen).hold().ok_or(-9),
         _ => Err(-9),
     }
 }
@@ -19994,12 +20030,17 @@ fn proc_ino(path: &[u8]) -> u64 {
         Some((tail, thread)) => {
             use core::fmt::Write;
             let mut num = alloc::string::String::new();
-            let _ = if thread { write!(num, "/proc/{}/task/{}", sched::current_tgid(), sched::current_pid()) }
-                    else { write!(num, "/proc/{}", sched::current_tgid()) };
+            let (tg, t) = (sched::pidns::self_v(sched::current_tgid()), sched::pidns::self_v(sched::current_pid()));
+            let _ = if thread { write!(num, "/proc/{tg}/task/{t}") } else { write!(num, "/proc/{tg}") };
             buf.extend_from_slice(num.as_bytes());
             buf.extend_from_slice(tail);
         }
         None => buf.extend_from_slice(path),
+    }
+    // The same number is another process in another pid namespace (as `proc_pid_ino`).
+    if buf.get(6).map_or(false, |b| b.is_ascii_digit()) {
+        let ns = sched::pidns::cur();
+        if ns != 0 { buf.extend_from_slice(&sched::ns::token(ns).to_le_bytes()); }
     }
     path_ino(&buf, 7)
 }
@@ -20332,7 +20373,7 @@ fn handle_fstatfs(pid: u32, fd: usize, buf_ptr: usize) -> Message {
         // A /proc snapshot is procfs, not tmpfs: crun checks fstatfs(procfd).f_type == PROC_SUPER_MAGIC.
         match tmp[idx].snap() {
             Snap::No => {}
-            Snap::Cgroup | Snap::Set(SnapSet::Cgroup(..)) => is_cg = true,
+            Snap::Cgroup(_) | Snap::Set(SnapSet::Cgroup(..)) => is_cg = true,
             Snap::Proc | Snap::System | Snap::Set(_) => is_proc = true,
         }
     }
@@ -20425,9 +20466,9 @@ fn procfs_statfs() -> StatfsVals {
 /// is the one remaining gap.
 fn handle_fstat(pid: u32, fd: usize, stat_ptr: usize, h: Held) -> Message {
     if stat_ptr == 0 { return err_reply(-14); }
-    let Some(FdEntry { kind, ofd: ofd_id, .. }) = entry_copy(pid, fd, h) else { return err_reply(-9) };
+    let Some(FdEntry { kind, ofd, .. }) = entry_copy(pid, fd, h) else { return err_reply(-9) };
     let mut dev = None;
-    let r = handle_fstat_inner(kind, ofd_id, stat_ptr, &mut dev);
+    let r = handle_fstat_inner(kind, ofd, stat_ptr, &mut dev);
     if reply_val(&r) == 0 {
         if dev.is_none() { dev = fd_kind_stat_dev(kind); }
         fill_stat_dev(stat_ptr, DevSrc::Keep, &[], dev);
@@ -20518,12 +20559,12 @@ fn handle_fstat_inner(kind: VnodeKind, ofd_id: u32, stat_ptr: usize, dev_out: &m
     // A synthesized sysfs directory. musl's `fdopendir` (issued by every
     // `opendir`, and therefore by `fs::read_dir`) fstats the fd and answers
     // ENOTDIR unless this says S_IFDIR.
-    if let VnodeKind::SysBlock { dev, .. } = kind {
+    if let VnodeKind::SysBlock { dev, gen, .. } = kind {
         if cgroupfs::is_dev(dev) {
-            let cg = cgroupfs::dev_cg(dev);
-            let (u, g) = sched::cgroup::dir_owner(cg);
-            write_stat_full(stat_ptr, S_IFDIR | 0o755, (2 + sched::cgroup::nr_children(cg)) as u64, 0,
-                            cgroupfs::dir_ino(cg), u, g);
+            let key = cgroupfs::dev_key(dev, gen);
+            // Removed: the number stays, no link is left.
+            let (links, (u, g)) = key.hold().map_or((0, (0, 0)), |h| (2 + sched::cgroup::nr_children(h.id()), sched::cgroup::dir_owner(h.id())));
+            write_stat_full(stat_ptr, S_IFDIR | 0o755, links as u64, 0, cgroupfs::dir_ino(key), u, g);
             return ok_reply();
         }
     }
@@ -21078,7 +21119,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
 }
 
 enum FdInfo { Static(&'static [u8]), Pipe(usize), RamData(*const u8), TmpIdx(usize),
-              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgId), Dev(u32, u32), Node(u32), Bad }
+              Mounted(u32, u32), PtsSlave(u16), Cg(sched::cgroup::CgKey), Dev(u32, u32), Node(u32), Bad }
 
 fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) -> Message {
     if buf_ptr == 0 || buf_len == 0 { return err_reply(-14); }
@@ -21161,7 +21202,7 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             VnodeKind::MountedFile { port, file_id } => FdInfo::Mounted(*port, *file_id),
             // A cgroupfs directory fd names its tree path, so openat/openat2
             // relative to it (crun) resolve.
-            VnodeKind::SysBlock { dev, .. } if cgroupfs::is_dev(*dev) => FdInfo::Cg(cgroupfs::dev_cg(*dev)),
+            VnodeKind::SysBlock { dev, gen, .. } if cgroupfs::is_dev(*dev) => FdInfo::Cg(cgroupfs::dev_key(*dev, *gen)),
             // An O_PATH|O_NOFOLLOW descriptor of the link /proc/self or /proc/thread-self (the only other user of this
             // kind; a directory below /sys is a `MountedFile`).
             VnodeKind::SysBlock { level, .. } => FdInfo::Static(if *level == LVL_SELF_THREAD { b"/proc/thread-self" } else { b"/proc/self" }),
@@ -21225,7 +21266,9 @@ fn handle_fd_path(pid: u32, fd: usize, buf_ptr: usize, buf_len: usize, h: Held) 
             unsafe { let _ = sched::uaccess::copy_raw(buf_ptr as *mut u8, b.as_ptr(), c); }
             val_reply(c as u64)
         }
-        FdInfo::Cg(cg) => {
+        FdInfo::Cg(key) => {
+            let Some(held) = key.hold() else { return err_reply(-2) };
+            let cg = held.id();
             let mut p = alloc::vec::Vec::from(cgroupfs::ROOT);
             let rel = sched::cgroup::path_rel(cg, 0);
             if rel != "/" { p.extend_from_slice(rel.as_bytes()); }
