@@ -41,12 +41,16 @@ pub mod syscall;
 pub mod timer;
 pub mod pvclock;
 pub mod steal;
+#[cfg(target_arch = "x86_64")]
+pub mod pveoi;
 
 /// A CPU leaving this kernel for good (kexec, reboot, panic halt): stop the
-/// host writing the kvmclock and steal-time records into RAM the next kernel
+/// host writing the kvmclock, steal-time and EOI records into RAM the next kernel
 /// may reuse. The MSRs are per vCPU, so every CPU clears its own.
 pub fn pv_disable_self() {
     steal::disable_self();
+    #[cfg(target_arch = "x86_64")]
+    pveoi::disable_self();
     pvclock::disable_self();
 }
 
@@ -584,10 +588,13 @@ pub extern "C" fn arch_monotonic_ns() -> u64 {
 }
 
 /// Cumulative KVM steal nanoseconds of `cpu` (see `steal`); the calling CPU
-/// registers its record on first use. 0 without the feature.
+/// registers its record on first use, and its EOI word (`pveoi`) with it. 0 without the feature.
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
-pub extern "C" fn arch_steal_ns_self(cpu: usize) -> u64 { steal::steal_ns_self(cpu) }
+pub extern "C" fn arch_steal_ns_self(cpu: usize) -> u64 {
+    pveoi::enable_self(cpu);
+    steal::steal_ns_self(cpu)
+}
 
 /// Cumulative KVM steal nanoseconds of `cpu`, readable from any CPU.
 #[cfg(target_arch = "x86_64")]
