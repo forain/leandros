@@ -439,6 +439,19 @@ impl FuseFs {
     }
 }
 
+impl FuseFs {
+    /// Before the last FORGETs of an unmount: give the daemon a short time to answer what nobody waits for (the RELEASE of the
+    /// last close), because a node named by an open request is not forgotten. A daemon that does not answer holds up nothing.
+    pub(crate) fn settle(&self) {
+        let end = kenv::monotonic_ns() + 300_000_000;
+        while self.st.lock().nodes.iter().any(|(id, n)| *id != 1 && n.busy != 0) {
+            if self.tr.dead() || kenv::fatal() || kenv::monotonic_ns() > end { return; }
+            kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
+            kenv::poll_commit();
+        }
+    }
+}
+
 impl SuperOps for FuseFs {
     fn info(&self) -> FsInfo {
         let mut f = FsFeatures::REMOTE | FsFeatures::XATTR;
@@ -488,7 +501,7 @@ impl SuperOps for FuseFs {
     }
     /// The mount goes away: FORGET what the daemon was told about, then DESTROY.
     #[cfg(feature = "module")]
-    fn shutdown(&self) { let _ = self.flush_all(true, false); self.drop_caches(2); self.tr.destroy(); }
+    fn shutdown(&self) { let _ = self.flush_all(true, false); self.settle(); self.drop_caches(2); self.tr.destroy(); }
     fn evict(&self, ino: Ino, _nlookup: u64) {
         let v = {
             let mut s = self.st.lock();

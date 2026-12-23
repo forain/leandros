@@ -854,7 +854,7 @@ impl Gone {
             (!cn.dead, cn.fsx.clone())
         };
         if alive {
-            if let Some(f) = fsx { let _ = f.sync_fs(true); }
+            if let Some(f) = fsx { let _ = f.sync_fs(true); f.settle(); }
             // Every node the server was told about is FORGOTten (exact counts, BATCH_FORGET) before DESTROY.
             let sv = { let mut g = CONNS.lock(); conn_g(&mut g, ci, Some(id)).and_then(|c| c.serve.clone()) };
             if let Some(sv) = sv { sv.drop_caches(); }
