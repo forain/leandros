@@ -6,7 +6,7 @@
  * so the board resets itself (kernel/src/softdog.rs, drivers/src/rpi_misc.rs). On a softdog (QEMU)
  * it does nothing unless `wdt.user=1` is on the kernel command line: it closes the device with the
  * magic character and exits. `wdt.user=0` removes the device (the kernel keeps feeding); `wdt.timeout=N`
- * overrides the 60 s. SIGTERM stops the dog with the magic close (clean shutdown). `wdtd.disk=0` disables the storage check (one 4 KiB write+fsync+stat of /var/lib/wdtd/alive every 30 s; an I/O error or a blocked check withholds the ping, a full or read-only disk does not). Exit 0 = nothing
+ * overrides the 60 s. SIGTERM stops the dog with the magic close (clean shutdown). `wdtd.disk=0` disables the storage check (one 4 KiB write+fsync+stat of /var/lib/wdtd/alive every 30 s; an I/O error or a blocked check withholds the ping, a full or read-only disk that still answers does not, nor do up to 10 minutes without memory or free file descriptors). Exit 0 = nothing
  * to do (init does not respawn it). */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -19,6 +19,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #define WDIOC_GETSUPPORT  0x80285700u
@@ -33,13 +34,69 @@ static char cmdline[4096];
 /* Storage check (Linux watchdog's file / test-directory checks): one small write + fsync + stat
  * per period. A blocked fsync blocks the loop, so no ping is sent and the reset follows; an I/O
  * error skips the ping too. A full disk, a used-up quota or a read-only mount is no failure: the
- * file system answered, and a reset would only come back to the same disk. */
+ * file system answered, and a reset would only come back to the same disk. The device itself must
+ * then still answer (`device_check`). Too little memory or too many open files says nothing about
+ * the disk: that is fed through too, but only for SHORT_LIMIT_S. */
+#define SHORT_LIMIT_S 600
+
 static const char *alive_path = "/var/lib/wdtd/alive";
+static const char *exe_path = "/proc/self/exe";
+static long short_since = -1;
 
 static int fs_answered(int e) { return e == ENOSPC || e == EDQUOT || e == EROFS; }
+static int short_of(int e) { return e == ENOMEM || e == ENFILE || e == EMFILE; }
 
-/* 0 = written, else the errno that decides (`fs_answered`). */
-static int disk_check(unsigned long counter)
+/* May the watchdog be fed after a check that ended with `e` at second `now`? */
+static int may_ping(int e, long now)
+{
+    if (!e || fs_answered(e)) { short_since = -1; return 1; }
+    if (!short_of(e)) return 0; /* the shortage may go on behind an I/O error: its time keeps running */
+    if (short_since < 0) short_since = now;
+    return now - short_since < SHORT_LIMIT_S;
+}
+
+/* Nothing could be written: does the disk itself still answer? A new timestamp on the directory and its
+ * fsync are a write where the mount allows one (the fsync alone does no I/O when nothing is dirty). An
+ * O_DIRECT read of the alive file and of this program is for a read-only mount; a file on another file
+ * system proves nothing and is left out. No proof: f2fs may answer the read from its block cache (the
+ * alive file's block above all, wdtd wrote it itself), an overlay from the page cache of its lower
+ * layer, and sometimes no file qualifies. 0, or the errno that decides. */
+static int device_check(unsigned long counter)
+{
+    static char buf[4096] __attribute__((aligned(4096)));
+    const char *files[2] = { alive_path, exe_path };
+    char dir[4096];
+    struct stat ds, st;
+    char *cut;
+    int d, i, e = 0;
+    snprintf(dir, sizeof dir, "%s", alive_path);
+    do { /* the directory may be missing as well: take the nearest one that exists */
+        cut = strrchr(dir, '/');
+        if (!cut) return EIO;
+        if (cut == dir) cut[1] = 0; else *cut = 0;
+        d = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } while (d < 0 && errno == ENOENT && cut != dir);
+    if (d < 0) return errno;
+    futimens(d, NULL);
+    if (fsync(d) != 0 && !fs_answered(errno) && errno != EINVAL) e = errno;
+    if (!e && fstat(d, &ds) != 0) e = errno;
+    close(d);
+    for (i = 0; i < 2 && !e; i++) {
+        int fd = open(files[i], O_RDONLY | O_DIRECT | O_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EIO || short_of(errno)) e = errno;
+            continue;
+        }
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_dev == ds.st_dev && st.st_size >= (off_t)sizeof buf) {
+            ssize_t r = pread(fd, buf, sizeof buf, (off_t)(counter % (unsigned long)(st.st_size / (off_t)sizeof buf)) * (off_t)sizeof buf);
+            if (r < 0 && errno != EINVAL) e = errno; /* EINVAL: no direct I/O here */
+        }
+        close(fd);
+    }
+    return e;
+}
+
+static int file_check(unsigned long counter)
 {
     char b[4096];
     struct stat st;
@@ -56,13 +113,17 @@ static int disk_check(unsigned long counter)
         if (r > 0) off += (size_t)r;
         else e = r < 0 ? errno : EIO;
     }
-    if (e && !fs_answered(e)) { close(fd); return e; }
-    /* Nothing was written: a new timestamp still gives the fsync something to take to the disk. */
-    if (e) futimens(fd, NULL);
-    if (fsync(fd) != 0) e = errno;
+    if (!e && fsync(fd) != 0) e = errno;
     if (!e && (fstat(fd, &st) != 0 || st.st_size != (off_t)sizeof b)) e = EIO;
     close(fd);
     return e;
+}
+
+/* 0 = written, else the errno that decides (`may_ping`). */
+static int disk_check(unsigned long counter)
+{
+    int e = file_check(counter), dev = fs_answered(e) ? device_check(counter) : 0;
+    return dev ? dev : e;
 }
 
 static const char *knob(const char *name)
@@ -128,8 +189,10 @@ int main(int argc, char **argv)
             if (disk && since >= (unsigned long)dperiod) {
                 since = 0;
                 int e = disk_check(++n);
-                ok = !e || fs_answered(e);
-                if (e && e != last) { printf("wdtd: storage check (%s): %s: %s\n", alive_path, strerror(e), ok ? "still pinging" : "not pinging"); fflush(stdout); }
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                ok = may_ping(e, (long)now.tv_sec);
+                if (e && (e != last || (!ok && !bad))) { printf("wdtd: storage check (%s): %s: %s\n", alive_path, strerror(e), ok ? "still pinging" : "not pinging"); fflush(stdout); }
                 last = e;
                 bad = !ok;
             } else if (disk && bad) ok = 0;

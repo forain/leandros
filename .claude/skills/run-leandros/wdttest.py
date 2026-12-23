@@ -158,9 +158,12 @@ def main(argv):
             full = re.search(r"FULLRC=[1-9]", sh(f"N={n}; {prep}{fill}", 180))
             out = sh("/bin/wdttest wdtd-ok /mnt/wf/alive")
             ok = ok and bool(full) and "wdttest: PASS" in out and "not pinging" not in out
+            if n == 2:  # the file is missing: nothing can be written, so this must be the full-disk branch
+                ok = ok and "still pinging" in out
         verdict("wdtd-disk-full", ok, "" if ok else out[-300:].replace("\n", " | "))
         out = sh("mount -o remount,ro /mnt/wf && /bin/wdttest wdtd-ok /mnt/wf/alive; umount /mnt/wf")
-        verdict("wdtd-disk-ro", "wdttest: PASS" in out and "still pinging" in out, out[-300:].replace("\n", " | ") if "wdttest: PASS" not in out else "")
+        ok = "wdttest: PASS" in out and "still pinging" in out
+        verdict("wdtd-disk-ro", ok, "" if ok else out[-300:].replace("\n", " | "))
 
         if reset_case("starve", "starve", pid1) and reset_case("unclean", "unclean", pid1):
             # wdtd with a failing storage check withholds its pings: the softdog resets
