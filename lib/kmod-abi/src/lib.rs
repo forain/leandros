@@ -3,7 +3,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub const KMOD_MAGIC: [u8; 8] = *b"LKMOD\0\0\x01";
-pub const KMOD_ABI_VERSION: u32 = 2;
+pub const KMOD_ABI_VERSION: u32 = 3;
 
 pub const EM_X86_64: u32 = 62;
 pub const EM_AARCH64: u32 = 183;
@@ -706,7 +706,7 @@ pub mod sys {
         pub fn kapi_kvm_block_cancel();
         pub fn kapi_kvm_wake_tagged(tag: u64);
         pub fn kapi_kvm_yield_now(reason: *const u8, len: usize);
-        pub fn kapi_kvm_prefault(hva: usize);
+        pub fn kapi_kvm_prefault(hva: usize, write: bool) -> bool;
         pub fn kapi_kvm_irq_save() -> usize;
         pub fn kapi_kvm_irq_restore(flags: usize);
         pub fn kapi_kvm_as_root(root: *mut usize) -> bool;

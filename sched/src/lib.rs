@@ -7758,6 +7758,18 @@ pub fn prefault_user_page(addr: usize) -> bool {
     page_fault(addr, false, true)
 }
 
+/// [`prefault_user_page`] for an access the caller repeats only a few times (a hypervisor's pin): like a real access it
+/// faults until the page is there and, for `write`, private. So without memory it waits, or the OOM policy decides.
+/// False: the access is not allowed, nothing can be killed, or this task is being killed. May sleep: no spin lock held.
+pub fn prefault_user_page_for(addr: usize, write: bool) -> bool {
+    loop {
+        if !page_fault(addr, write, true) { return false; }
+        // `None`: the address space is going away.
+        match with_current_address_space_mut(|a| a.page_ready(addr, write)) { Some(false) => {} r => return r.is_some() }
+        if signal::fatal_signal_pending() { return false; }
+    }
+}
+
 /// Pin `out.len()` consecutive user pages starting at the page-aligned `ptr` of the current
 /// process for device DMA: each frame gets an extra `pageref` reference (it survives munmap and
 /// exit until [`unpin_user_pages`]) and its physical address is stored in `out`. `write` means the
@@ -7971,14 +7983,26 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
             mm::vmm::file_release(p.cap);
             f
         }
-        mm::vmm::FaultPlan::Vmo(p) => {
+        mm::vmm::FaultPlan::Vmo(mut p) => {
             pk = prof::F_VMO;
             unsafe { unlock_address_space(as_ptr); }
             let mut frames = [0usize; mm::vmm::VMO_FAULT_AROUND];
             let win_off = p.off - (p.page_va - p.win_va) as u64;
-            let n = mm::vmm::vmo_pages(p.vmo, win_off, &mut frames[..p.win_n.min(mm::vmm::VMO_FAULT_AROUND)]);
+            let (mut n, mut nomem) = mm::vmm::vmo_pages(p.vmo, win_off, &mut frames[..p.win_n.min(mm::vmm::VMO_FAULT_AROUND)]);
+            if n < p.win_n && p.page_va > p.win_va && n <= (p.page_va - p.win_va) / mm::buddy::PAGE_SIZE {
+                // The batch ended before the page itself, at a hole that got no page: that says nothing about this one.
+                for &f in &frames[..n] { mm::pageref::unref_or_free(f, 0); }
+                p.win_va = p.page_va;
+                p.win_n = 1;
+                (n, nomem) = mm::vmm::vmo_pages(p.vmo, p.off, &mut frames[..1]);
+            }
             let frames = &frames[..n];
-            match lock_leader_address_space(pid) {
+            // No memory for the page itself: the OOM policy below, as for any other page. (The object's end and a full
+            // tmpfs are SIGBUS.)
+            if nomem && n <= (p.page_va - p.win_va) / mm::buddy::PAGE_SIZE {
+                for &f in frames { mm::pageref::unref_or_free(f, 0); }
+                mm::vmm::Fault::Oom
+            } else { match lock_leader_address_space(pid) {
                 Some(a) => {
                     let f = unsafe { (*a).install_vmo_fault(&p, frames) };
                     if matches!(f, mm::vmm::Fault::Handled) {
@@ -7994,7 +8018,7 @@ fn page_fault(addr: usize, is_write: bool, quiet: bool) -> bool {
                     for &f in frames { mm::pageref::unref_or_free(f, 0); }
                     mm::vmm::Fault::Handled
                 }
-            }
+            } }
         }
     };
     if pt0 != 0 { prof::fault(pk, unsafe { arch_monotonic_ns() }.saturating_sub(pt0)); }

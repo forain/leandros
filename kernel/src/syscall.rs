@@ -4187,16 +4187,8 @@ fn sys_mremap(
     let cur_len = old_len.min(new_len);
     if new_len == old_len && !fixed && !dontunmap { return old_addr as isize; }
 
-    // A tmpfs/memfd mapping's frames are installed at map time, so its new
-    // pages are the object's own frames, taken here, before the address
-    // space (VFS locks are never taken under its `busy`).
     let grow = new_len - cur_len;
-    let tail: alloc::vec::Vec<usize> = if grow > 0 && src.vmo != 0 {
-        match vfs::vmo_acquire_frames_by_id(src.vmo, src.vmo_off as usize + cur_len, grow) {
-            Some(f) => f,
-            None => return -12,
-        }
-    } else { alloc::vec::Vec::new() };
+    if grow > 0 && src.vmo != 0 && !vfs::vmo_may_map_to(src.vmo, (src.vmo_off as usize).saturating_add(new_len)) { return -12; }
 
     // L1.13: the checks above are done, so empty a MREMAP_FIXED destination in
     // bounded holds before the single move hold.
@@ -4210,7 +4202,7 @@ fn sys_mremap(
             Err(e) => return e,
         }
         if !fixed && !dontunmap && grow > 0 {
-            let r = as_.mremap_grow(old_addr, cur_len, new_len, &tail);
+            let r = as_.mremap_grow(old_addr, cur_len, new_len);
             if r >= 0 || r == -14 || flags & MREMAP_MAYMOVE == 0 { return r; }
         }
         let dest = if fixed {
@@ -4219,7 +4211,7 @@ fn sys_mremap(
         } else {
             match mmap_place(as_, 0, new_len, MmapCand::Any) { Some(a) => a, None => return -12 }
         };
-        as_.mremap_move(old_addr, cur_len, dest, new_len, &tail, dontunmap)
+        as_.mremap_move(old_addr, cur_len, dest, new_len, dontunmap)
     }).unwrap_or(-14);
     let hold_us = monotonic_ns().saturating_sub(hold_t0) / 1000;
     if hold_us > 5000 {
@@ -4229,7 +4221,6 @@ fn sys_mremap(
         ps(" hold_us="); unsafe { print_number(hold_us as u32) };
         ps("\n");
     }
-    if r < 0 { vfs::vmo_release_frames(&tail); }
     r
 }
 

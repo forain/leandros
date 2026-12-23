@@ -128,22 +128,27 @@ impl Vm {
         if !self.mte() || c.reserved != [0; 2] || c.flags & !KVM_ARM_TAGS_FROM_GUEST != 0 { return -22; }
         if c.length & 0xfff != 0 || c.guest_ipa & 0xfff != 0 || c.length > i32::MAX as u64 { return -22; }
         let from_guest = c.flags & KVM_ARM_TAGS_FROM_GUEST != 0;
-        let _g = self.slots_lock.lock();
+        let mut g = self.slots_lock.lock();
         // Linux: writing tags under dirty logging would need the page marked dirty, refuse.
-        if !from_guest && { let st = self.slots.lock(); (0..KVM_NR_MEMSLOTS as usize).any(|i| st.get(i).map_or(false, |s| s.logging())) } { return -16; }
+        let refused = || !from_guest && { let st = self.slots.lock(); (0..KVM_NR_MEMSLOTS as usize).any(|i| st.get(i).map_or(false, |s| s.logging())) };
+        if refused() { return -16; }
+        let mut tries = 0;
         let (mut ipa, mut left, mut user) = (c.guest_ipa, c.length, c.addr as usize);
         let mut ret = 0isize;
         let mut tags = [0u8; GRANULES];
         while left > 0 {
             let Some((hva, _)) = self.slots.lock().gpa_to_hva(ipa) else { ret = -14; break };
-            let pin = || kenv::a64::pin_user_page(hva as usize, !from_guest);
-            let pa = match pin() {
-                Some(pa) => pa,
-                None => {
-                    kenv::prefault_user_page(hva as usize);
-                    match pin() { Some(pa) => pa, None => { ret = -14; break } }
-                }
+            let Some(pa) = kenv::a64::pin_user_page(hva as usize, !from_guest) else {
+                // The fault may read a file or wait for memory: not under the spin lock. The slots may change meanwhile.
+                drop(g);
+                tries += 1;
+                let ok = tries < 4 && kenv::prefault_user_page(hva as usize, !from_guest);
+                g = self.slots_lock.lock();
+                if !ok { ret = -14; break; }
+                if refused() { ret = -16; break; }
+                continue;
             };
+            tries = 0;
             let ok = if from_guest {
                 let ok = if kenv::a64::mtetag_is_marked(pa) { read_page_tags(pa as u64, &mut tags) } else { tags = [0; GRANULES]; true };
                 ok && unsafe { ua::copy_to_user(user, tags.as_ptr(), GRANULES) } == 0
@@ -159,6 +164,7 @@ impl Vm {
             user += GRANULES;
             left -= 4096;
         }
+        drop(g);
         if left != c.length { (c.length - left) as isize } else { ret }
     }
 
