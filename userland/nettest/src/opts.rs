@@ -204,3 +204,65 @@ pub fn accept_no_descriptor() {
 
 /// The errno of a call (0: it succeeded).
 fn e(r: libc::c_int) -> i32 { if r < 0 { errno() } else { 0 } }
+
+/// Error numbers of the socket calls for sockets and arguments that don't fit, as measured on Linux 7.3.
+pub fn errnos() {
+    use libc::{AF_INET, AF_NETLINK, AF_UNIX, EAGAIN, EAFNOSUPPORT, EDESTADDRREQ, EFAULT, EINVAL, ENOTCONN, EOPNOTSUPP, EPIPE,
+        EPROTONOSUPPORT, ESOCKTNOSUPPORT, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM};
+    let mut bad = Vec::new();
+    let mut want = |what: String, got: i32, want: i32| if got != want { bad.push(format!("{what}: {got}, not {want}")); };
+    let null = std::ptr::null_mut();
+    let far = usize::MAX & !0xfff; // no user address
+    for (name, dom, ty, listen, accept, peer, send, recv) in [
+        ("tcp", AF_INET, SOCK_STREAM, 0, EINVAL, ENOTCONN, EPIPE, ENOTCONN),
+        ("udp", AF_INET, SOCK_DGRAM, EOPNOTSUPP, EOPNOTSUPP, ENOTCONN, EDESTADDRREQ, EAGAIN),
+        ("unix stream", AF_UNIX, SOCK_STREAM, EINVAL, EINVAL, ENOTCONN, ENOTCONN, EINVAL),
+        ("unix dgram", AF_UNIX, SOCK_DGRAM, EOPNOTSUPP, EOPNOTSUPP, ENOTCONN, ENOTCONN, EAGAIN),
+        ("unix seqpacket", AF_UNIX, SOCK_SEQPACKET, EINVAL, EINVAL, ENOTCONN, ENOTCONN, ENOTCONN),
+        ("netlink", AF_NETLINK, SOCK_DGRAM, EOPNOTSUPP, EOPNOTSUPP, 0, -1, EAGAIN),
+    ] {
+        let s = match Sock::new(dom, ty | SOCK_NONBLOCK, 0) { Ok(s) => s, Err(x) => { want(format!("{name} socket"), x, 0); continue; } };
+        let fd = s.fd();
+        let mut a = [0u8; 128];
+        let (mut len, mut neg) = (128u32, u32::MAX);
+        unsafe {
+            let p: *mut libc::sockaddr = a.as_mut_ptr().cast();
+            want(format!("{name} accept"), e(libc::accept(fd, null, null.cast())), accept);
+            want(format!("{name} accept4 flag"), e(libc::accept4(fd, null, null.cast(), 1)), EINVAL);
+            want(format!("{name} getpeername"), e(libc::getpeername(fd, p, &mut len)), peer);
+            want(format!("{name} getsockname length -1"), e(libc::getsockname(fd, p, &mut neg)), EINVAL);
+            want(format!("{name} getsockname bad length"), e(libc::getsockname(fd, p, far as *mut u32)), EFAULT);
+            want(format!("{name} getsockname bad address"), e(libc::getsockname(fd, far as *mut _, &mut len)), EFAULT);
+            let one = 1i32;
+            let one = (&one as *const i32).cast();
+            want(format!("{name} SO_REUSEADDR short"), e(libc::setsockopt(fd, SOL_SOCKET, libc::SO_REUSEADDR, one, 2)), EINVAL);
+            want(format!("{name} SO_REUSEADDR length -1"), e(libc::setsockopt(fd, SOL_SOCKET, libc::SO_REUSEADDR, one, u32::MAX)), EINVAL);
+            want(format!("{name} SO_REUSEADDR bad"), e(libc::setsockopt(fd, SOL_SOCKET, libc::SO_REUSEADDR, far as *const _, 4)), EFAULT);
+            want(format!("{name} connect length -1"), e(libc::connect(fd, p, u32::MAX)), EINVAL);
+            want(format!("{name} bind length 200"), e(libc::bind(fd, p, 200)), EINVAL);
+            if dom != AF_NETLINK { want(format!("{name} SO_ACCEPTCONN"), s.geti(SOL_SOCKET, libc::SO_ACCEPTCONN).1, 0); }
+        }
+        if send >= 0 { want(format!("{name} send"), if s.send(b"x", libc::MSG_NOSIGNAL) < 0 { errno() } else { 0 }, send); }
+        want(format!("{name} recv"), if s.recv(&mut a, 0) < 0 { errno() } else { 0 }, recv);
+        // The send may have given a datagram socket its port.
+        let s = Sock::new(dom, ty | SOCK_NONBLOCK, 0).unwrap_or(s);
+        want(format!("{name} listen"), e(s.listen(1)), listen);
+        if listen == 0 {
+            want(format!("{name} accept of an empty queue"), s.accept().err().unwrap_or(0), EAGAIN);
+            want(format!("{name} SO_ACCEPTCONN of a listener"), s.geti(SOL_SOCKET, libc::SO_ACCEPTCONN).1, 1);
+            if s.local_port() == 0 { want(format!("{name} port of a listener never bound"), 0, 1); }
+        }
+    }
+    for (dom, ty, proto, err) in [
+        (AF_INET, 99, 0, EINVAL), (AF_INET, SOCK_STREAM | 0x100, 0, EINVAL), (AF_INET, SOCK_STREAM, 17, EPROTONOSUPPORT),
+        (AF_INET, SOCK_DGRAM, 6, EPROTONOSUPPORT), (AF_INET, 5, 0, ESOCKTNOSUPPORT), (AF_INET, SOCK_STREAM, -1, EINVAL),
+        (AF_INET, SOCK_STREAM, 300, EINVAL), (AF_UNIX, SOCK_STREAM, 5, EPROTONOSUPPORT), (AF_UNIX, SOCK_STREAM, 1, 0),
+        (AF_UNIX, 4, 0, ESOCKTNOSUPPORT), (AF_NETLINK, SOCK_STREAM, 0, ESOCKTNOSUPPORT), (-1, SOCK_STREAM, 0, EAFNOSUPPORT), (99, SOCK_STREAM, 0, EAFNOSUPPORT),
+    ] { want(format!("socket({dom}, {ty}, {proto})"), Sock::new(dom, ty, proto).err().unwrap_or(0), err); }
+    let mut p = [0i32; 2];
+    for (dom, ty, proto, to, err) in [
+        (AF_INET, SOCK_STREAM, 0, p.as_mut_ptr(), EOPNOTSUPP), (AF_UNIX, SOCK_STREAM, 9, p.as_mut_ptr(), EPROTONOSUPPORT),
+        (AF_UNIX, SOCK_STREAM, 0, far as *mut i32, EFAULT), (99, SOCK_STREAM, 0, p.as_mut_ptr(), EAFNOSUPPORT),
+    ] { want(format!("socketpair({dom}, {ty}, {proto})"), e(unsafe { libc::socketpair(dom, ty, proto, to) }), err); }
+    verdict("socket_errnos", if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) });
+}

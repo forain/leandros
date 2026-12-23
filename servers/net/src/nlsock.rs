@@ -164,7 +164,8 @@ pub fn connect(ofd: u32, addr_ptr: usize, addrlen: usize) -> Message {
 }
 
 pub fn getpeername(ofd: u32, addr_ptr: usize, addrlen_ptr: usize) -> Message {
-    let Some(Some((pid, groups))) = NL.lock().get(&ofd).map(|s| s.peer) else { return err_reply(-107) };
+    // Without a peer it names the kernel, as on Linux.
+    let Some((pid, groups)) = NL.lock().get(&ofd).map(|s| s.peer.unwrap_or((0, 0))) else { return err_reply(-9) };
     let sa = rt::sockaddr_nl(pid, groups);
     let cap = match sched::uaccess::read_user::<u32>(addrlen_ptr) { Some(c) => c as usize, None => return err_reply(-14) };
     if !ucopy_out(addr_ptr, &sa[..cap.min(12)]) || !wr_user(addrlen_ptr, 12u32) { return err_reply(-14); }

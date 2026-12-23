@@ -19240,7 +19240,9 @@ fn net_addr_call(tag: u64, sockfd: usize, addr_ptr: usize, addrlen: usize) -> is
 }
 
 fn sys_bind(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
-    if addrlen > 128 || !validate_user_buf(addr_ptr, addrlen) { return -14; }
+    if !(0..=128).contains(&(addrlen as i32)) { return -22; } // move_addr_to_kernel
+    let addrlen = addrlen as i32 as usize;
+    if !validate_user_buf(addr_ptr, addrlen) { return -14; }
     net_addr_call(net_server::NET_BIND, sockfd, addr_ptr, addrlen)
 }
 
@@ -19276,7 +19278,9 @@ fn sys_accept(sockfd: usize, addr_ptr: usize, addrlen_ptr: usize, flags: usize) 
 }
 
 fn sys_connect(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
-    if addrlen > 128 || !validate_user_buf(addr_ptr, addrlen) { return -14; }
+    if !(0..=128).contains(&(addrlen as i32)) { return -22; }
+    let addrlen = addrlen as i32 as usize;
+    if !validate_user_buf(addr_ptr, addrlen) { return -14; }
     let pid = current_pid();
     let r = net_addr_call(net_server::NET_CONNECT, sockfd, addr_ptr, addrlen);
     uxtrace("CON", pid, sockfd, r);
@@ -19699,6 +19703,8 @@ fn sys_socketpair(domain: usize, sock_type: usize, protocol: usize, sv_ptr: usiz
 
 fn sys_setsockopt(sockfd: usize, level: usize, optname: usize,
                   optval_ptr: usize, optlen: usize) -> isize {
+    if (optlen as i32) < 0 { return -22; }
+    let optlen = optlen as i32 as usize;
     if optlen > 512 || (optlen != 0 && !validate_user_buf(optval_ptr, optlen)) { return -14; }
     let pid = current_pid();
     let msg = make_vfs_msg(net_server::NET_SETSOCKOPT,

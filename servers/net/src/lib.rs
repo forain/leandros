@@ -5448,7 +5448,7 @@ pub fn handle(msg: &Message, caller_pid: u32) -> Message {
                                                 arg(msg,1) as usize, arg(msg,2) as usize),
         NET_GETPEERNAME  => handle_getpeername(caller_pid, arg(msg,0) as usize,
                                                 arg(msg,1) as usize, arg(msg,2) as usize),
-        NET_SOCKETPAIR  => handle_socketpair(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
+        NET_SOCKETPAIR  => handle_socketpair(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize, arg(msg,2) as usize),
         NET_SETSOCKOPT  => handle_setsockopt(caller_pid, arg(msg,0) as usize,
                                              arg(msg,1) as usize, arg(msg,2) as usize,
                                              arg(msg,3) as usize, arg(msg,4) as usize),
@@ -5475,7 +5475,32 @@ pub fn handle(msg: &Message, caller_pid: u32) -> Message {
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
 
+/// What socket() and socketpair() say about their arguments, in Linux's order: flags and type (__sys_socket, __sock_create), the
+/// family, then the type and protocol within it. Err is the errno; the families only this server knows more about pass.
+fn socket_args(domain: usize, sock_type: usize, protocol: usize) -> Result<(), i32> {
+    let (domain, protocol, ty) = (domain as i32, protocol as i32, sock_type & 0xf);
+    if sock_type as u32 as usize & !(0xf | 0x80000 | 0x800) != 0 { return Err(-22); } // SOCK_CLOEXEC, SOCK_NONBLOCK
+    if domain < 0 { return Err(-97); }
+    if ty > 10 { return Err(-22); }
+    match domain as usize {
+        AF_UNIX if protocol != 0 && protocol != AF_UNIX as i32 => Err(-93),
+        AF_UNIX if !matches!(ty, SOCK_STREAM | SOCK_DGRAM | SOCK_RAW | SOCK_SEQPACKET) => Err(-94),
+        AF_INET | AF_INET6 => match ty {
+            _ if !(0..263).contains(&protocol) => Err(-22), // IPPROTO_MAX
+            SOCK_STREAM if !matches!(protocol, 0 | 6) => Err(-93),
+            SOCK_DGRAM if !matches!(protocol, 0 | 17) && protocol != (if domain as usize == AF_INET { IPPROTO_ICMP } else { IPPROTO_ICMPV6 }) as i32 => Err(-93),
+            SOCK_RAW if protocol == 0 => Err(-93),
+            SOCK_STREAM | SOCK_DGRAM | SOCK_RAW => Ok(()),
+            _ => Err(-94), // ESOCKTNOSUPPORT
+        },
+        _ => Ok(()),
+    }
+}
+
 fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> Message {
+    if let Err(e) = socket_args(domain, sock_type, protocol) { return err_reply(e); }
+    // Linux makes a datagram socket of an AF_UNIX SOCK_RAW one.
+    let sock_type = if domain == AF_UNIX && sock_type & 0xf == SOCK_RAW { sock_type & !0xf | SOCK_DGRAM } else { sock_type };
     match domain {
         AF_UNIX | AF_INET => {}
         // TCP and UDP only until ICMPv6/raw sockets land (L3).
@@ -5846,16 +5871,32 @@ fn handle_listen(pid: u32, fd: usize, backlog: usize) -> Message {
     if packet::of(pid, fd).is_some() { return err_reply(-95); }
     let slot = match fd_to_slot(fd) { Some(s) => s, None => return err_reply(-9) };
     let me = PeerId::of(pid);
+    // Before SOCK_TABLES: TIME_WAIT is a leaf lock.
+    let mut resv = [0u16; MAX_TIME_WAIT];
+    let nresv = time_wait_snapshot(&mut resv);
     let mut tbls = SOCK_TABLES.lock();
+    let fresh_tcp = tbls.of(pid).and_then(|t| t.socks.get(slot))
+        .is_some_and(|e| e.in_use && is_tcp_entry(e) && matches!(e.state, SockState::Unbound { .. }));
+    // Picked here, as it reads every table.
+    let auto_port = if fresh_tcp { alloc_ephemeral_port(&*tbls, &resv[..nresv]) } else { None };
     let tbl = match find_tbl(pid, &mut *tbls) {
         Some(t) => t, None => return err_reply(-9),
     };
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
 
     if is_inet(tbl.socks[slot].domain) {
-        // bind() is what assigns the port (including the ephemeral one for a
-        // bind to :0), so a socket that never bound has no InetBound state and
-        // gets EINVAL — the same answer the old zero-bound_port check gave.
+        // Only TCP listens (sock_no_listen: UDP, ping and raw sockets).
+        if tbl.socks[slot].sock_type != SOCK_STREAM as u8 { return err_reply(-EOPNOTSUPP); }
+        // One that was never bound gets a port of its own on every address (inet_csk_listen_start).
+        if fresh_tcp {
+            let Some(port) = auto_port else { return err_reply(-98) };
+            let e = &mut tbl.socks[slot];
+            let any = if e.domain as usize == AF_INET6 { IpAddress::Ipv6(smoltcp::wire::Ipv6Address([0; 16])) } else { IpAddress::v4(0, 0, 0, 0) };
+            e.state = SockState::InetBound { domain: e.domain, sock_type: e.sock_type, local_endpoint: IpEndpoint::new(any, port) };
+            e.bound_port = port;
+            share_state(&mut *tbls, pid, slot);
+        }
+        let Some(tbl) = find_tbl(pid, &mut *tbls) else { return err_reply(-9) };
         let local = match tbl.socks[slot].state {
             SockState::InetBound { local_endpoint, .. } => local_endpoint,
             // A second listen() on an already-listening socket is legal on
@@ -5960,6 +6001,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
     const SOCK_NONBLOCK: usize = 0x800;
     let acc_cloexec  = flags & SOCK_CLOEXEC  != 0;
     let acc_nonblock = flags & SOCK_NONBLOCK != 0;
+    if flags as u32 as usize & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 { return err_reply(-22); }
     let slot = match fd_to_slot(fd) { Some(s) => s, None => return err_reply(-9) };
 
     let (state, _bound_port, sock_type, listen_ofd, lnetns) = {
@@ -6077,7 +6119,8 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
 
             val_reply((new_slot + SOCK_FD_BASE) as u64)
         }
-        SockState::UnixListening { .. } if sock_type & 0xf == SOCK_DGRAM as u8 => err_reply(-EOPNOTSUPP),
+        // sock_no_accept
+        _ if !matches!(sock_type as usize & 0xf, SOCK_STREAM | SOCK_SEQPACKET) => err_reply(-EOPNOTSUPP),
         SockState::UnixListening { bound_idx } => {
             // Only pair a pending connect that targeted *this* listener's
             // address (matched by its unique sock_id), so multiple concurrent
@@ -6851,8 +6894,10 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Opti
 
 /// Answers both handles in one value: the first in the low half, the second
 /// in the high half.
-fn handle_socketpair(pid: u32, domain: usize, sock_type: usize) -> Message {
-    if domain != AF_UNIX { return err_reply(-97); }
+fn handle_socketpair(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> Message {
+    if let Err(e) = socket_args(domain, sock_type, protocol) { return err_reply(e); }
+    if domain != AF_UNIX { return err_reply(if matches!(domain, AF_INET | AF_INET6 | AF_NETLINK | AF_PACKET) { -EOPNOTSUPP } else { -97 }); }
+    let sock_type = if sock_type & 0xf == SOCK_RAW { sock_type & !0xf | SOCK_DGRAM } else { sock_type };
 
     // Both ends belong to the creating process — SO_PEERCRED on either reports it.
     let cred = PeerId::of(pid);
@@ -7522,6 +7567,8 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                 Err(icmp::SendError::Unaddressable) => err_reply(-89),
             }
         }
+        // Not connected: an AF_UNIX stream says so, and refuses an address (unix_stream_sendmsg); a TCP socket is EPIPE.
+        _ if sock_domain == AF_UNIX => err_reply(if addrlen != 0 && sock_type == SOCK_STREAM as u8 { -EOPNOTSUPP } else { -107 }),
         _ => err_reply(-32),
     }
 }
@@ -7994,8 +8041,9 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
         // An AF_INET datagram socket nothing has been sent from or bound yet
         // has nothing to receive.
         SockState::Unbound { domain, sock_type: ty }
-            if is_inet(domain) && ty == SOCK_DGRAM as u8 => err_reply(-11),
-        _ => err_reply(-9),
+            if is_inet(domain) && ty != SOCK_STREAM as u8 || ty == SOCK_DGRAM as u8 => err_reply(-11),
+        // unix_stream_read_generic; tcp_recvmsg and unix_seqpacket_recvmsg.
+        _ => err_reply(if sock_domain == AF_UNIX && sock_type == SOCK_STREAM as u8 { -22 } else { -107 }),
     }
 }
 
@@ -9548,7 +9596,7 @@ fn handle_shutdown(pid: u32, fd: usize, how: usize) -> Message {
 /// on LeandrOS reads a unix socket's own address back, and Linux reports an
 /// unnamed unix socket exactly that way.
 fn handle_getsockname(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> Message {
-    if addr_ptr == 0 || addrlen_ptr == 0 { return err_reply(-14); }
+    if let Err(e) = name_room(addrlen_ptr) { return err_reply(e); }
     if let Some(o) = nlsock::of(pid, fd) { return nlsock::getsockname(o, addr_ptr, addrlen_ptr); }
     if let Some(o) = packet::of(pid, fd) { return packet::getsockname(o, addr_ptr, addrlen_ptr); }
     // Endpoint resolved first; user memory is written with no lock held.
@@ -9559,10 +9607,15 @@ fn handle_getsockname(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) 
             Some((name, len)) => if !put_sockaddr_un(addr_ptr, addrlen_ptr, &name[..len]) {
                 return err_reply(-14);
             },
-            None => if !put_sockaddr_unnamed(addr_ptr, addrlen_ptr, 0) { return err_reply(-14); },
+            None => if !put_sockaddr_un(addr_ptr, addrlen_ptr, &[]) { return err_reply(-14); },
         },
     }
     ok_reply()
+}
+
+/// The length getsockname and getpeername read before they write: a readable int (EFAULT) that isn't negative (EINVAL).
+fn name_room(addrlen_ptr: usize) -> Result<(), i32> {
+    match sched::uaccess::read_user::<i32>(addrlen_ptr) { None => Err(-14), Some(n) if n < 0 => Err(-22), Some(_) => Ok(()) }
 }
 
 /// The address a bound AF_UNIX socket was bound to, as the caller wrote it
@@ -9585,37 +9638,35 @@ fn unix_bound_name(pid: u32, fd: usize) -> Option<([u8; PATH_MAX], usize)> {
 
 /// Write `sockaddr_un { AF_UNIX, name }` for getsockname: a pathname gets its
 /// NUL, and *addrlen reports the full length even when the caller's buffer
-/// truncated it, as on Linux.
+/// truncated it, as on Linux. No name: the family alone.
 fn put_sockaddr_un(addr_ptr: usize, addrlen_ptr: usize, name: &[u8]) -> bool {
     let cap = match sched::uaccess::read_user::<u32>(addrlen_ptr) { Some(v) => v as usize, None => return false };
     let mut buf = [0u8; 2 + PATH_MAX + 1];
     buf[..2].copy_from_slice(&(AF_UNIX as u16).to_ne_bytes());
     buf[2..2 + name.len()].copy_from_slice(name);
-    let full = 2 + name.len() + if name.first() == Some(&0) { 0 } else { 1 };
+    let full = 2 + name.len() + matches!(name.first(), Some(&c) if c != 0) as usize;
     let n = full.min(cap);
     ucopy_out(addr_ptr, &buf[..n]) && wr_user(addrlen_ptr, full as u32)
 }
 
 fn handle_getpeername(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) -> Message {
-    if addr_ptr == 0 || addrlen_ptr == 0 { return err_reply(-14); }
-    if let Some(o) = nlsock::of(pid, fd) { return nlsock::getpeername(o, addr_ptr, addrlen_ptr); }
+    // An unconnected socket is ENOTCONN whatever the pointers say.
+    let room = name_room(addrlen_ptr);
+    if let Some(o) = nlsock::of(pid, fd) { return match room { Ok(()) => nlsock::getpeername(o, addr_ptr, addrlen_ptr), Err(e) => err_reply(e) }; }
     if packet::of(pid, fd).is_some() { return err_reply(-95); }
     if let Some(r) = unixdg::getpeername(pid, fd, addr_ptr, addrlen_ptr) { return r; }
     let endpoint = inet_remote_endpoint(pid, fd).map(|ep| {
         let slot = fd_to_slot(fd).unwrap_or(usize::MAX);
         ORIG_PEER.lock().iter().find(|x| x.0 == pid && x.1 == slot && x.3 == ep).map_or(ep, |x| x.2)
     });
+    // No peer (unconnected UDP, a listener, a socket never connected): ENOTCONN, as on Linux. It answered success with
+    // an AF_UNSPEC address, which a caller asking "am I connected?" (the UDP connect/disconnect dance) took for yes.
+    let unix = matches!(sock_entry(pid, fd).map(|e| e.state), Some(SockState::UnixConnected { .. } | SockState::UnixPendingAccept { .. }));
+    if endpoint.is_none() && !unix { return err_reply(-107); }
+    if let Err(e) = room { return err_reply(e); }
     match endpoint {
         Some(ep) => if !sa::write(sock_dom(pid, fd), addr_ptr, addrlen_ptr, ep) { return err_reply(-14); },
-        // An AF_INET socket with no peer (unconnected UDP, a listener, a
-        // TCP socket never connected): ENOTCONN, as on Linux. It answered
-        // success with an AF_UNSPEC address, which a caller asking "am I
-        // connected?" (the UDP connect/disconnect dance) took for yes.
-        None if inet_sock_info(pid, fd).map_or(false, |(st, _, _)| match st {
-            SockState::Unbound { domain, .. } => is_inet(domain),
-            st => is_inet_state(&st),
-        }) => return err_reply(-107),
-        None => if !put_sockaddr_unnamed(addr_ptr, addrlen_ptr, 0) { return err_reply(-14); },
+        None => if !put_sockaddr_un(addr_ptr, addrlen_ptr, &[]) { return err_reply(-14); },
     }
     ok_reply()
 }
@@ -9633,6 +9684,11 @@ fn handle_getpeername(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize) 
 /// SO_PEEK_OFF is one of these: it changes what MSG_PEEK returns.
 fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                      optval_ptr: usize, optlen: usize) -> Message {
+    // Every option of the socket level but one starts with an int, looked at before the option (sk_setsockopt).
+    if level == SOL_SOCKET as usize && optname != SO_BINDTODEVICE {
+        if (optlen as i32) < 4 { return err_reply(-22); }
+        if sched::uaccess::read_user::<u32>(optval_ptr).is_none() { return err_reply(-14); }
+    }
     // Netlink: group membership, credentials and the receive buffer are honoured, the rest has its answer in `abi_noop`.
     if let Some(o) = nlsock::of(pid, fd) {
         if level == 270 && (optname == 1 || optname == 2) && optlen >= 4 {
@@ -10435,6 +10491,7 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
     // read back what setsockopt stored (`SockOpts`).
     {
         const SO_TYPE: usize = 3;
+        const SO_ACCEPTCONN: usize = 30;
         const SO_PROTOCOL: usize = 38;
         const SO_DOMAIN: usize = 39;
         const SO_REUSEADDR: usize = 2;
@@ -10462,6 +10519,11 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             (l, SO_SNDBUF) | (l, SO_RCVBUF) if l == SOL_SOCKET as usize && is_udp_entry(&e) =>
                 Some(if optname == SO_SNDBUF { UDP_TX_BUF as u32 } else { UDP_RX_BUF as u32 }),
             (l, SO_SNDBUF) | (l, SO_RCVBUF) if l == SOL_SOCKET as usize => Some(if optname == SO_SNDBUF { tcp_tx_buf() as u32 } else { TCP_RX_BUF as u32 }),
+            (l, SO_ACCEPTCONN) if l == SOL_SOCKET as usize => Some(match e.state {
+                SockState::InetListening { .. } => true,
+                SockState::UnixListening { bound_idx } => BOUND_PATHS.lock().get(bound_idx).is_some_and(|b| b.in_use && b.listening),
+                _ => false,
+            } as u32),
             (l, SO_BROADCAST) if l == SOL_SOCKET as usize => Some(sock_opts(e.ofd).broadcast as u32),
             (l, SO_REUSEPORT) if l == SOL_SOCKET as usize => Some(sock_opts(e.ofd).reuseport as u32),
             (SOL_UDP, UDP_SEGMENT) if is_udp_entry(&e) => Some(sock_opts(e.ofd).gso as u32),
