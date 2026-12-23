@@ -13,7 +13,7 @@ use core::sync::atomic::Ordering;
 use fscore::*;
 
 use crate::lock::{Held, EINTR};
-use crate::{Data, Node, OvlFs};
+use crate::{Data, Listing, Node, OvlFs};
 
 const CHUNK: usize = 128 * 1024;
 
@@ -25,15 +25,6 @@ pub(crate) enum Need {
     /// The file is about to be truncated to nothing.
     Nothing,
     Data,
-}
-
-struct Names(Vec<(Vec<u8>, DirKind)>, u64);
-impl DirSink for Names {
-    fn push(&mut self, name: &[u8], _ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
-        if name != b"." && name != b".." { self.0.push((name.to_vec(), kind)); }
-        self.1 = next;
-        true
-    }
 }
 
 fn ns_split(full: &[u8]) -> Option<(XattrNs, &[u8])> {
@@ -132,37 +123,28 @@ impl OvlFs {
 
     /// Remove everything below `work/work` (leftovers of an interrupted copy-up).
     pub(crate) fn clean_work(&self) {
-        for (name, _) in self.names_in(self.workd) { self.rm_rf(self.workd, &name); }
+        for (name, _, _) in Listing::read(&self.layers[0], self.workd).0.iter() { self.rm_rf(self.workd, name); }
     }
 
     /// `work/incompat/<feature>`: a mount that a plain one cannot take over (`volatile`) was here. Linux refuses to mount.
     pub(crate) fn work_incompat(&self) -> R<bool> {
         match self.ufs().lookup(self.workd, b"incompat", &self.cx) {
-            Ok(e) => Ok(e.attr.is_dir() && !self.names_in(e.ino).is_empty()),
+            Ok(e) if !e.attr.is_dir() => Ok(false),
+            Ok(e) => { let (l, r) = Listing::read(&self.layers[0], e.ino); if l.is_empty() { r?; } Ok(!l.is_empty()) }
             Err(e) if e == ENOENT => Ok(false),
             Err(e) => Err(e),
         }
     }
 
-    /// The names in directory `dir` of the upper fs (those read before an error).
-    fn names_in(&self, dir: Ino) -> Vec<(Vec<u8>, DirKind)> {
-        let mut n = Names(Vec::new(), 0);
-        let mut cookie = 0;
-        loop {
-            let before = n.0.len();
-            if self.layers[0].reading(|fs| fs.readdir(dir, cookie, false, &mut n)).is_err() { break; }
-            if n.0.len() == before || n.1 == cookie { break; }
-            cookie = n.1;
-        }
-        n.0
-    }
+    /// Delete `parent/name` of the upper fs and what is below it. The overlay itself leaves at most a directory of whiteouts in
+    /// the workdir; a deeper tree is somebody else's and stays (Linux stops there too), so the recursion ends.
+    pub(crate) fn rm_rf(&self, parent: Ino, name: &[u8]) { self.rm_to(parent, name, 3) }
 
-    /// Delete `parent/name` of the upper fs, recursively (workdir scrap and emptied directories).
-    pub(crate) fn rm_rf(&self, parent: Ino, name: &[u8]) {
+    fn rm_to(&self, parent: Ino, name: &[u8], depth: u32) {
         let fs = self.ufs();
         let Ok(e) = fs.lookup(parent, name, &self.cx) else { return };
         if e.attr.is_dir() {
-            for (c, _) in self.names_in(e.ino) { self.rm_rf(e.ino, &c); }
+            if depth > 0 { for (c, _, _) in Listing::read(&self.layers[0], e.ino).0.iter() { self.rm_to(e.ino, c, depth - 1); } }
             let _ = fs.unlink(parent, name, true, &self.cx);
         } else {
             let _ = fs.unlink(parent, name, false, &self.cx);
@@ -450,7 +432,8 @@ impl OvlFs {
         if pino == ino { return Ok(Vec::new()); }
         let (li, r) = self.top(&n);
         if self.has_upper && li == 0 {
-            if let Some(rd) = self.redirect_of(r) {
+            if let Some(rd) = self.redirect_of(r)? {
+                super::redirect_path(&rd)?;
                 if rd[0] == b'/' { return Ok(rd); }
                 let mut p = self.lower_path(pino)?;
                 p.push(b'/'); p.extend_from_slice(&rd);

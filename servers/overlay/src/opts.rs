@@ -93,6 +93,8 @@ pub fn parse(data: &str) -> R<OvlOpts> {
     }
     if !have_lower || o.lower.is_empty() || o.lower.len() > MAX_LAYERS { return Err(EINVAL); }
     if o.upper.is_some() != o.work.is_some() { return Err(EINVAL); }
+    // Linux: with `userxattr` no redirect is followed; asking for it is a mistake.
+    if o.userxattr && redirect_given && o.redirect_follow { return Err(EINVAL); }
     if o.metacopy {
         // Linux: metacopy needs redirect_dir=on (implied, unless something else was asked for) and trusted.* xattrs.
         if o.userxattr || (redirect_given && !o.redirect_on) { return Err(EINVAL); }
@@ -140,11 +142,11 @@ mod tests {
     #[test]
     fn errors() {
         for bad in ["", "upperdir=/u,workdir=/w", "lowerdir=/a,upperdir=/u", "lowerdir=/a,metacopy=maybe", "lowerdir=/a,index=on",
-                    "lowerdir=/a,metacopy=on,userxattr", "lowerdir=/a,metacopy=on,redirect_dir=off", "lowerdir=/a,redirect_dir=follow,metacopy=on", "lowerdir=/a,nfs_export=on",
+                    "lowerdir=/a,metacopy=on,userxattr", "lowerdir=/a,userxattr,redirect_dir=on", "lowerdir=/a,redirect_dir=follow,userxattr", "lowerdir=/a,metacopy=on,redirect_dir=off", "lowerdir=/a,redirect_dir=follow,metacopy=on", "lowerdir=/a,nfs_export=on",
                     "lowerdir=/a,redirect_dir=maybe", "lowerdir=/a,xino=bogus", "lowerdir=/a,bogus", "lowerdir=/a::/b", "lowerdir=/a,context=x", "lowerdir=/a,datadir+=/b"] {
             assert_eq!(parse(bad), Err(EINVAL), "{bad}");
         }
-        for ok in ["lowerdir=/a,volatile", "lowerdir=/a,redirect_dir=off,index=off,xino=auto,metacopy=off,nfs_export=off", "lowerdir=/a,redirect_dir=on,xino=on"] {
+        for ok in ["lowerdir=/a,volatile", "lowerdir=/a,userxattr,redirect_dir=off", "lowerdir=/a,userxattr,redirect_dir=nofollow", "lowerdir=/a,redirect_dir=off,index=off,xino=auto,metacopy=off,nfs_export=off", "lowerdir=/a,redirect_dir=on,xino=on"] {
             assert!(parse(ok).is_ok(), "{ok}");
         }
         let many: Vec<String> = (0..501).map(|i| alloc::format!("/l{i}")).collect();

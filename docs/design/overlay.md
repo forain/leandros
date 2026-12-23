@@ -23,6 +23,8 @@ generic layer adapter (section "Write side" at the end).
 
 ## Semantics delivered
 
+* The names of a layer's directory are read by `Listing`: at most 1,000,000 names and 64 MiB of them, else ENOMEM, because a FUSE
+  server can go on for ever. Host tests: `servers/overlay/tests/damaged.rs`.
 * Lookup (design sec. 4): layers top to bottom; chr 0:0 whiteout stops (ENOENT if first), a non-directory ends the
   merge, a lower non-directory under a directory is hidden, `trusted.overlay.opaque="y"` (`user.` with
   `userxattr`) cuts the stack. Symlinks, devices, FIFOs are served from the top copy.
@@ -205,7 +207,10 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   opaque directory ends it; relative values name an entry in the lower layers of the parent). `redirect_dir=follow` (and the
   default) reads redirects but never creates one; `off`/`nofollow` ignore them. Under `=m` the options travel in the appended `KOvlStage.redir` field (size-handshake safe: an old side never sees it; bit 3 = valid)
   (layout in lib/kmod-fs/src/abi.rs; without it the module follows redirects and never creates them).
+* A redirect is a path from the lower roots or one name. With an empty component, `.` or `..` in it the lookup fails with EINVAL
+  (Linux too): on some file systems `..` is an entry like any other. With `userxattr` no redirect is followed or made, and
+  `redirect_dir=on|follow` is EINVAL there: every owner of an upper directory could write one.
 * `xino=on` is accepted (already effective: inode numbers carry the layer index when the layers are on different filesystems).
-* ovltest group `_D*_` (redirect off/on/follow/nofollow, nested lower dir, move to another parent, re-rename keeps the original
+* ovltest group `_D*_` (redirect off/on/follow/nofollow, bad redirects, `userxattr`, nested lower dir, move to another parent, re-rename keeps the original
   path, rename back onto the whiteout, persistence across remount) plus the host test `redirect_dir_rename_of_lower_dir`.
 

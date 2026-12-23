@@ -223,17 +223,25 @@ impl InodeOps for VfsFs {
         let mut all: Vec<(Vec<u8>, DirKind, u64)> = Vec::new();
         let dev = self.st(&p)?.dev;
         let mut buf = alloc::vec![0u8; 16384];
+        let mut bytes = 0;
         loop {
             let n = match real::getdents(self.pid, fd, &mut buf) { Ok(n) => n, Err(e) => { let _ = real::close(self.pid, fd); return Err(en(e)); } };
             if n == 0 { break; }
+            if sched::signal::fatal_signal_pending() { let _ = real::close(self.pid, fd); return Err(Errno(4)); } // EINTR
             let mut o = 0;
             while o + 19 <= n {
                 let reclen = u16::from_le_bytes([buf[o + 16], buf[o + 17]]) as usize;
-                if reclen == 0 || o + reclen > n { break; }
+                if reclen < 20 || o + reclen > n { break; }
                 let ty = buf[o + 18];
                 let nm = &buf[o + 19..o + reclen];
                 let nl = nm.iter().position(|&b| b == 0).unwrap_or(nm.len());
                 let kind = match ty { 1 => DirKind::Fifo, 2 => DirKind::Chr, 4 => DirKind::Dir, 6 => DirKind::Blk, 8 => DirKind::Reg, 10 => DirKind::Lnk, 12 => DirKind::Sock, _ => DirKind::Unknown };
+                // The other side may be a FUSE server that never ends, and this is kernel memory.
+                bytes += nl;
+                if all.len() >= 1_000_000 || bytes > 64 << 20 || all.try_reserve(1).is_err() {
+                    let _ = real::close(self.pid, fd);
+                    return Err(ENOMEM);
+                }
                 all.push((nm[..nl].to_vec(), kind, u64::from_le_bytes(buf[o..o + 8].try_into().unwrap())));
                 o += reclen;
             }

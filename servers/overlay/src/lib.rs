@@ -143,8 +143,9 @@ impl OvlFs {
     /// overlay are dropped from the overlay's page cache.
     /// Mount options `redirect_dir=on|follow|off|nofollow` (default: follow, do not create).
     pub fn set_redirect(&self, on: bool, follow: bool) {
-        self.redirect_on.store(on && self.rw, Ordering::Relaxed);
-        self.redirect_follow.store(follow, Ordering::Relaxed);
+        // With `userxattr` everybody who owns an upper directory can write a redirect: none is followed or made (Linux).
+        self.redirect_on.store(on && self.rw && !self.userxattr, Ordering::Relaxed);
+        self.redirect_follow.store(follow && !self.userxattr, Ordering::Relaxed);
     }
 
     /// Mount option `metacopy=on` (`trusted.` xattrs only, the caller has refused it with `userxattr`).
@@ -206,7 +207,7 @@ impl OvlFs {
                 Err(e) => return Err(e),
             };
         }
-        let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(true), metacopy: AtomicBool::new(false), volatile_: AtomicBool::new(false), samefs, cx: mounter, st: Mutex::new(St::default()),
+        let fs = Arc::new(OvlFs { layers, has_upper, rw, workd, userxattr, redirect_on: AtomicBool::new(false), redirect_follow: AtomicBool::new(!userxattr), metacopy: AtomicBool::new(false), volatile_: AtomicBool::new(false), samefs, cx: mounter, st: Mutex::new(St::default()),
             seq: AtomicU64::new(1), waits: Default::default(), ren: AtomicBool::new(false), inval: Mutex::new(None), inval_sb: Mutex::new(None) });
         if let (true, Some(w)) = (rw, &work) {
             // `work` was made behind the upper fs's dentry cache, which may hold a negative `(workdir, work)`: one left by
@@ -249,18 +250,13 @@ impl OvlFs {
     }
 
     /// The `overlay.redirect` value of upper directory `ino`, if any.
-    pub(crate) fn redirect_of(&self, ino: Ino) -> Option<Vec<u8>> {
-        let mut v = Vec::new();
-        if self.layers[0].reading(|fs| fs.xattr_get(ino, self.opaque_ns(), b"overlay.redirect", &mut v)).is_ok() && !v.is_empty() { Some(v) } else { None }
-    }
+    pub(crate) fn redirect_of(&self, ino: Ino) -> R<Option<Vec<u8>>> { Ok(self.marked(0, ino, b"overlay.redirect")?.filter(|v| !v.is_empty())) }
 
-    /// The lower directories a redirect `r` names: absolute (`/a/b`) from the lower roots, or (relative) a name in the
-    /// lower layers of the parent stack `pstack`. Directories only; stops at a whiteout or an opaque directory.
-    fn resolve_redirect(&self, r: &[u8], pstack: &[(u16, Ino)], _own: &[u8]) -> Vec<(u16, Ino)> {
+    /// The lower directories a redirect names: from the lower roots along `comps` (`abs`), or a name in the lower layers of the
+    /// parent stack `pstack`. Directories only; stops at a whiteout or an opaque directory.
+    fn resolve_redirect(&self, abs: bool, comps: &[&[u8]], pstack: &[(u16, Ino)]) -> R<Vec<(u16, Ino)>> {
         let mut out = Vec::new();
-        let rel = r.first() != Some(&b'/');
-        let comps: Vec<&[u8]> = if rel { alloc::vec![r] } else { r.split(|&c| c == b'/').filter(|c| !c.is_empty()).collect() };
-        let starts: Vec<(u16, Ino)> = if rel {
+        let starts: Vec<(u16, Ino)> = if !abs {
             pstack.iter().filter(|(li, _)| !(self.has_upper && *li == 0)).copied().collect()
         } else {
             (if self.has_upper { 1 } else { 0 }..self.layers.len()).map(|i| (i as u16, self.layers[i].root)).collect()
@@ -272,7 +268,11 @@ impl OvlFs {
             let mut hide_below = false;
             for (ci, c) in comps.iter().enumerate() {
                 let xwh = self.dir_xwh(li, cur);
-                let e = match fs.lookup(cur, c, &self.cx) { Ok(e) => e, Err(_) => continue 'layers };
+                let e = match fs.lookup(cur, c, &self.cx) {
+                    Ok(e) => e,
+                    Err(e) if e == ENOENT || e == ENOTDIR || e == ENAMETOOLONG => continue 'layers,
+                    Err(e) => return Err(e),
+                };
                 if self.is_wh(li, xwh, &e) { break 'layers; }
                 if e.attr.kind() != S_IFDIR { continue 'layers; }
                 cur = e.ino;
@@ -282,7 +282,7 @@ impl OvlFs {
             out.push((li, cur));
             if last_opaque || hide_below { break; }
         }
-        out
+        Ok(out)
     }
 
     /// Xattr `name` of `ino` in layer `li`; None when it has none. Any other error is the caller's: a file whose data is
@@ -316,11 +316,10 @@ impl OvlFs {
         loop {
             let rd = self.marked(li, ino, b"overlay.redirect")?.unwrap_or_default();
             if !rd.is_empty() {
-                match rd.iter().rposition(|&c| c == b'/') {
-                    Some(i) if rd[0] == b'/' => { dirs = self.resolve_redirect(if i == 0 { b"/" } else { &rd[..i] }, &dirs, &name); name = rd[i + 1..].to_vec(); }
-                    Some(_) => return Err(EIO),
-                    None => name = rd,
-                }
+                let p = redirect_path(&rd)?;
+                let (last, above) = p.names.split_last().ok_or(EINVAL)?;
+                if p.abs { dirs = self.resolve_redirect(true, above, &dirs)?; }
+                name = last.to_vec();
             }
             let mut next = None;
             for &(l, d) in dirs.iter().filter(|x| x.0 > li) {
@@ -557,9 +556,9 @@ impl OvlFs {
                         // An upper directory carrying `overlay.redirect` merges with the lower directories at that
                         // path, not with the ones at its own name.
                         if self.has_upper && li == 0 && a.kind() == S_IFDIR && self.redirect_follow.load(Ordering::Relaxed) {
-                            if let Some(r) = self.redirect_of(e.ino) {
-                                let lows = self.resolve_redirect(&r, &dstack, name);
-                                hit.extend(lows);
+                            if let Some(r) = self.redirect_of(e.ino)? {
+                                let p = redirect_path(&r)?;
+                                hit.extend(self.resolve_redirect(p.abs, &p.names, &dstack)?);
                                 break;
                             }
                         }
@@ -584,13 +583,65 @@ impl OvlFs {
     }
 }
 
-struct Collect(Vec<(Vec<u8>, Ino, DirKind)>, u64);
-impl DirSink for Collect {
+/// Most names of one directory, and most bytes in them. A layer may answer for ever (a FUSE server), so whoever reads a
+/// directory of a layer stops here with ENOMEM. The kernel pays for the memory.
+const MAX_NAMES: usize = 1_000_000;
+const MAX_NAME_BYTES: usize = 64 << 20;
+
+/// The names of a directory of one layer.
+#[derive(Default)]
+pub(crate) struct Listing { bytes: Vec<u8>, ents: Vec<(usize, Ino, DirKind)>, got: usize, next: u64, err: Option<Errno> }
+impl Listing {
+    /// All names of directory `dir` of `l`, without `.` and `..`. With an error: those read before it.
+    pub(crate) fn read(l: &Layer, dir: Ino) -> (Listing, R<()>) {
+        let mut c = Listing::default();
+        let mut cookie = 0u64;
+        loop {
+            c.next = cookie;
+            if let Err(e) = l.reading(|fs| fs.readdir(dir, cookie, false, &mut c)) { return (c, Err(e)); }
+            if let Some(e) = c.err { return (c, Err(e)); }
+            // (every entry moves the cookie, `.` and `..` too)
+            if c.next == cookie { return (c, Ok(())); }
+            cookie = c.next;
+        }
+    }
+    pub(crate) fn is_empty(&self) -> bool { self.ents.is_empty() }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&[u8], Ino, DirKind)> {
+        self.ents.iter().enumerate().map(|(i, &(at, ino, kind))| {
+            let end = self.ents.get(i + 1).map_or(self.bytes.len(), |n| n.0);
+            (&self.bytes[at..end], ino, kind)
+        })
+    }
+}
+impl DirSink for Listing {
     fn push(&mut self, name: &[u8], ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
-        self.0.push((name.to_vec(), ino, kind)); self.1 = next; true
+        if self.err.is_some() { return false; }
+        self.got += 1;
+        if self.got > MAX_NAMES { self.err = Some(ENOMEM); return false; }
+        if name != b"." && name != b".." {
+            if self.bytes.len() + name.len() > MAX_NAME_BYTES
+                || self.ents.try_reserve(1).is_err() || self.bytes.try_reserve(name.len()).is_err() {
+                self.err = Some(ENOMEM);
+                return false;
+            }
+            self.ents.push((self.bytes.len(), ino, kind));
+            self.bytes.extend_from_slice(name);
+        }
+        self.next = next;
+        true
     }
     /// Layers batch a bounded number of entries per call (f2fs 1024): the caller resumes at the last cookie.
     fn room(&self) -> usize { 1024 }
+}
+
+/// The path in an `overlay.redirect`: absolute, or one name. EINVAL for anything else, as Linux (`ovl_get_redirect_xattr`): `..`
+/// is a real entry on some file systems and would lead out of the layer.
+struct Redirect<'a> { abs: bool, names: Vec<&'a [u8]> }
+fn redirect_path(r: &[u8]) -> R<Redirect<'_>> {
+    let abs = r.first() == Some(&b'/');
+    let names: Vec<&[u8]> = r[abs as usize..].split(|&c| c == b'/').collect();
+    if names.iter().any(|n| n.is_empty() || *n == b"." || *n == b".." || n.contains(&0)) || !abs && names.len() != 1 { return Err(EINVAL); }
+    Ok(Redirect { abs, names })
 }
 
 impl OvlFs {
@@ -605,20 +656,17 @@ impl OvlFs {
         out.push(Ent { name: b".".to_vec(), ino: dir, kind: DirKind::Dir });
         out.push(Ent { name: b"..".to_vec(), ino: parent, kind: DirKind::Dir });
         let mut seen: alloc::collections::BTreeSet<Vec<u8>> = alloc::collections::BTreeSet::new();
+        let mut bytes = 0;
         for &(li, rino) in &dstack {
             let l = &self.layers[li as usize];
-            let mut c = Collect(Vec::new(), 0);
-            let mut cookie = 0u64;
-            loop {
-                let before = c.0.len();
-                l.reading(|fs| fs.readdir(rino, cookie, false, &mut c))?;
-                if c.0.len() == before || c.1 == cookie { break; }
-                cookie = c.1;
-            }
+            let (c, r) = Listing::read(l, rino);
+            r?;
             let xwh = self.dir_xwh(li, rino);
-            for (name, ino, mut kind) in c.0 {
-                if name == b"." || name == b".." { continue; }
-                if seen.contains(&name) { continue; }
+            for (name, ino, mut kind) in c.iter() {
+                if seen.contains(name) { continue; }
+                bytes += name.len();
+                if seen.len() >= MAX_NAMES || bytes > MAX_NAME_BYTES || out.try_reserve(1).is_err() { return Err(ENOMEM); }
+                let name = name.to_vec();
                 // A char device (or an fs that does not know d_type) may be a whiteout: ask the layer. In a directory
                 // marked `x` a regular file may be an xattr whiteout too.
                 if matches!(kind, DirKind::Chr | DirKind::Unknown) || (xwh && kind == DirKind::Reg) {
@@ -631,7 +679,6 @@ impl OvlFs {
                 seen.insert(name.clone());
                 let cached = if self.rw { let st = self.st.lock(); st.dents.get(&(dir, name.clone())).map(|i| st.nodes.get(i).map_or(*i, |n| n.shows(*i))) } else { None };
                 out.push(Ent { name, ino: cached.unwrap_or_else(|| self.tag(li, ino)), kind });
-                if out.len() > 1_000_000 { return Err(ENOMEM); }
             }
         }
         Ok(out)

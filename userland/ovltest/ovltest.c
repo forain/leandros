@@ -817,6 +817,22 @@ static void group_D(const char *tag)
     T("mount_off", rw_mount(0) == 0);
     P(p, sizeof p, "M/a"); P(q, sizeof q, "M/a1"); T("off_exdev", rename(p, q) == -1 && errno == EXDEV);
     um();
+    /* a redirect is a path below the lower layers, without `.` and `..`, and with userxattr there is none at all (Linux) */
+    mkd("U/bad"); mkd("U/good"); P(p, sizeof p, "U/bad"); P(q, sizeof q, "U/good");
+    T("set_redirects", setxattr(p, RX, "/../L1/a", 8, 0) == 0 && setxattr(q, RX, "/a", 2, 0) == 0);
+    RDIR = "";
+    T("mount_default", rw_mount(0) == 0);
+    { struct stat sb; P(p, sizeof p, "M/bad"); int r = lstat(p, &sb);
+      T("bad_redirect", UX ? r == 0 && absent("M/bad/f") : r == -1 && errno == EINVAL); }
+    T("good_redirect", UX ? absent("M/good/f") : content_is("M/good/f", "af"));
+    um();
+    P(p, sizeof p, "U/bad"); rmdir(p); P(p, sizeof p, "U/good"); rmdir(p);
+    if (UX) {
+        RDIR = ",redirect_dir=on"; T("ux_on_einval", rw_mount(0) != 0 && errno == EINVAL);
+        RDIR = ",redirect_dir=follow"; T("ux_follow_einval", rw_mount(0) != 0 && errno == EINVAL);
+        RDIR = "";
+        return;
+    }
     RDIR = ",redirect_dir=on";
     T("mount", rw_mount(0) == 0);
     P(p, sizeof p, "M/a"); P(q, sizeof q, "M/a2");
