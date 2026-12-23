@@ -30,11 +30,19 @@ fn lines() {
 }
 
 #[test]
-fn ignored_and_depth() {
+fn ignored() {
     assert!(entry("/dev/vdb none swap sw").is_ignored());
     assert!(entry("/dev/vdb swap swap sw").is_ignored());
     assert!(!entry("none /x tmpfs").is_ignored());
-    assert_eq!([depth(b"/"), depth(b"/a"), depth(b"/a//b/")], [0, 1, 2]);
+}
+
+#[test]
+fn entries_keep_the_order_of_the_file() {
+    // /srv is less deep than what it shows, and so is the overlay than its layers.
+    let t = "# x\n/dev/root / f2fs rw\n/dev/vdd /mnt/data f2fs rw\n\n/dev/vde none swap sw\nonly-one\n/mnt/data/www /srv none bind\n\
+             /dev/vdf /mnt/data/lib/up xfs rw\noverlay /ov overlay lowerdir=/srv,upperdir=/mnt/data/lib/up/u\n";
+    let got: Vec<String> = entries(t).map(|(l, e)| match e { Line::Entry(e) => e.mountpoint.as_str().into(), _ => format!("bad {l}") }).collect();
+    assert_eq!(got, ["/", "/mnt/data", "bad only-one", "/srv", "/mnt/data/lib/up", "/ov"]);
 }
 
 #[test]

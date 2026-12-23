@@ -127,10 +127,18 @@ impl Entry {
     pub fn is_ignored(&self) -> bool {
         matches!(self.fstype.bytes(), b"swap" | b"ignore") || matches!(self.mountpoint.bytes(), b"none" | b"swap")
     }
-    /// Number of directories in the mount point (`/` is 0): a mount can only depend on one with fewer.
-    pub fn depth(&self) -> usize { depth(self.mountpoint.bytes()) }
 }
-pub fn depth(p: &[u8]) -> usize { p.split(|&c| c == b'/').filter(|c| !c.is_empty()).count() }
+
+/// What `mount -a` and `init` go through, each with its line: the entries to mount and the bad lines, in the order of the
+/// file. The order is the user's: a bind mount or an overlay needs what an earlier line mounts, whatever the depth of its own
+/// mount point.
+pub fn entries(text: &str) -> impl Iterator<Item = (&str, Line)> {
+    text.lines().map(|l| (l, parse_line(l))).filter(|(_, e)| match e {
+        Line::Skip => false,
+        Line::Bad(_) => true,
+        Line::Entry(e) => !e.is_ignored(),
+    })
+}
 
 /// Is `name` in the list `pat` of `-t` (types) or `-O` (options)? `no` in front of the list turns the answer around
 /// (`-t nonfs,tmpfs`: neither of the two).

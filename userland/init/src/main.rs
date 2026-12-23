@@ -2601,9 +2601,9 @@ unsafe fn mount_root() -> bool {
     }
 }
 
-/// Mount what `/etc/fstab` lists, with its options. A directory comes after the ones above it, whatever the order of the
-/// lines. The root is mounted already (see the bootstrap mount above): when its entry asks for more than `rw`, it is
-/// remounted with that, first. Left out: `noauto`, swap, and `_netdev` (there is no network yet: `mount -a -O _netdev`
+/// Mount what `/etc/fstab` lists, with its options, in the order of the lines as `mount -a` does: a bind mount or an
+/// overlay may need any earlier one, which its own mount point does not show. The root is mounted already (see the
+/// bootstrap mount above): when its entry asks for more than `rw`, it is remounted with that. Left out: `noauto`, swap, and `_netdev` (there is no network yet: `mount -a -O _netdev`
 /// once there is). A failed mount only warns (whether or not it says `nofail`): init must reach a login prompt with or
 /// without the data disk. Helpers (`/sbin/mount.<type>`) are not run here.
 unsafe fn mount_from_fstab() {
@@ -2617,44 +2617,37 @@ unsafe fn mount_from_fstab() {
             return;
         }
     };
-    let deepest = content.lines().map(|l| match fstab::parse_line(l) { Line::Entry(e) => e.depth(), _ => 0 }).max().unwrap_or(0);
-    for depth in 0..=deepest {
-        for line in content.lines() {
-            let entry = match fstab::parse_line(line) {
-                Line::Entry(e) => e,
-                Line::Skip => continue,
-                Line::Bad(why) => {
-                    if depth == 0 { write_str("WARNING: /etc/fstab: "); write_str(why); write_str(": "); write_str(line); write_str("\n"); }
-                    continue;
-                }
-            };
-            if entry.is_ignored() || entry.depth() != depth { continue; }
-            let mut p = Parsed::default();
-            if let Err(e) = p.add(entry.options.bytes()) {
-                write_str("WARNING: /etc/fstab: "); write_str(entry.mountpoint.as_str()); write_str(": "); write_str(e.text()); write_str(", not mounted\n");
-                continue;
-            }
-            if depth == 0 {
-                if p.flags == 0 { continue; }
-                p.flags = (p.flags & !ms::BIND) | ms::REMOUNT;
-                write_str("Remounting / with the options of /etc/fstab (");
-                write_str(entry.options.as_str());
-                write_str(")\n");
-            } else {
-                if p.user & (user::NOAUTO | user::NETDEV) != 0 { continue; }
-                write_str("Mounting ");
-                write_str(entry.device.as_str());
-                write_str(" at ");
-                write_str(entry.mountpoint.as_str());
-                write_str(" (");
-                write_str(entry.fstype.as_str());
-                write_str(")...\n");
-                mkdir(entry.mountpoint.as_ptr(), 0o755);
-            }
-            if fstab::mount_steps(entry.device.as_ptr(), entry.mountpoint.as_ptr(), entry.fstype.bytes(), &p) != 0 {
-                write_str(if p.user & user::NOFAIL != 0 { "  WARNING: mount failed (nofail, continuing)\n" }
-                          else { "  WARNING: mount failed\n" });
-            }
+    for (line, entry) in fstab::entries(content) {
+        let entry = match entry {
+            Line::Entry(e) => e,
+            Line::Skip => continue,
+            Line::Bad(why) => { write_str("WARNING: /etc/fstab: "); write_str(why); write_str(": "); write_str(line); write_str("\n"); continue; }
+        };
+        let mut p = Parsed::default();
+        if let Err(e) = p.add(entry.options.bytes()) {
+            write_str("WARNING: /etc/fstab: "); write_str(entry.mountpoint.as_str()); write_str(": "); write_str(e.text()); write_str(", not mounted\n");
+            continue;
+        }
+        if entry.mountpoint.bytes() == b"/" {
+            if p.flags == 0 { continue; }
+            p.flags = (p.flags & !ms::BIND) | ms::REMOUNT;
+            write_str("Remounting / with the options of /etc/fstab (");
+            write_str(entry.options.as_str());
+            write_str(")\n");
+        } else {
+            if p.user & (user::NOAUTO | user::NETDEV) != 0 { continue; }
+            write_str("Mounting ");
+            write_str(entry.device.as_str());
+            write_str(" at ");
+            write_str(entry.mountpoint.as_str());
+            write_str(" (");
+            write_str(entry.fstype.as_str());
+            write_str(")...\n");
+            mkdir(entry.mountpoint.as_ptr(), 0o755);
+        }
+        if fstab::mount_steps(entry.device.as_ptr(), entry.mountpoint.as_ptr(), entry.fstype.bytes(), &p) != 0 {
+            write_str(if p.user & user::NOFAIL != 0 { "  WARNING: mount failed (nofail, continuing)\n" }
+                      else { "  WARNING: mount failed\n" });
         }
     }
 }

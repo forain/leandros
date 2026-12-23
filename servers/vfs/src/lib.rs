@@ -4019,6 +4019,19 @@ pub fn set_mount_nodev(prefix: &str, on: bool) {
     if let Some(sv) = port.and_then(fscore::serve::get) { sv.nodev.store(on, atomic::Ordering::Relaxed); }
 }
 
+/// The registry's mount that holds backing path `path` (the built-in trees included): the length of its mount point, and
+/// its id. Ids only grow.
+pub(crate) fn route_mount(path: &[u8]) -> (usize, u32) { reg().route(path).map_or((0, 0), |r| (r.plen, r.mnt_id)) }
+/// The id a mount made now would get.
+pub(crate) fn next_mount_id() -> u32 { reg().alloc_mnt_id() }
+
+/// The flags that a bind mount of backing path `path` takes over from the file system mounted there. Not read-only: that is
+/// the state of the file system itself, which the bind mount follows.
+pub fn path_mount_flags(path: &[u8]) -> u8 {
+    (if tmpfs_path(path).is_some() { tmpfs_flags_of(path) } else { mount_of_path(path).map_or(0, |e| mount_flags(&e)) })
+        & (mnt::MNT_NODEV | mnt::MNT_NOEXEC)
+}
+
 /// The mount `find_mount_port` routes backing path `path` to.
 fn mount_of_path(path: &[u8]) -> Option<MountEntry> {
     let m = MOUNTS.lock();
@@ -4067,7 +4080,8 @@ fn tmpfs_flags_of(path: &[u8]) -> u8 {
 
 /// MS_NOEXEC: execve of a file on this mount fails with EACCES. The mount is
 /// the one that holds the file, not one further up (a mount inside a noexec
-/// mount has its own flags); a tmpfs root carries its own.
+/// mount has its own flags); a tmpfs root carries its own. For a path that
+/// leads through no alias or bind mount: those have flags of their own.
 pub fn path_on_noexec_mount(path: &[u8]) -> bool {
     if tmpfs_path(path).is_some() { return tmpfs_flags_of(path) & TMPFS_MS_NOEXEC != 0; }
     ANY_NOEXEC.load(atomic::Ordering::Acquire) && mount_of_path(path).map_or(false, |e| e.noexec)
@@ -4087,9 +4101,18 @@ pub fn set_mount_noexec(prefix: &str, on: bool) {
 fn tmpfs_st_flags(path: &[u8]) -> u64 { mnt_to_st(tmpfs_flags_of(path)) }
 
 /// mmap(PROT_EXEC) / mprotect(PROT_EXEC) of `file` is refused
-/// (EPERM) when it lives on a noexec mount. Nameless/ephemeral inodes
-/// (memfd, dmabuf, unlinked) are not on a mount and are never refused.
+/// (EPERM) when it lives on a noexec mount: the one it was opened through
+/// (a volume may be mounted twice, or bound elsewhere, with other flags).
+/// Nameless/ephemeral inodes (memfd, dmabuf, unlinked) are not on a mount
+/// and are never refused.
 pub fn fd_on_noexec_mount(file: &FileRef) -> bool {
+    let Some(ofd) = file.e.as_ref().map(|e| e.ofd) else { return false };
+    match desc_mnt_flags(ofd) {
+        Some((_, fl)) if fl & mnt::MNT_NOEXEC != 0 => return true,
+        // A mount of the initial namespace decides alone; one of another namespace is also bound by the file system's.
+        Some((u16::MAX, _)) => return false,
+        _ => {}
+    }
     let Some(VnodeKind::TmpFile { idx, .. }) = file.kind() else {
         // A mounted file system: the mount its server belongs to.
         if !ANY_NOEXEC.load(atomic::Ordering::Acquire) { return false; }
@@ -6291,6 +6314,9 @@ fn mnt_flag_check(tag: u64, msg: &Message, backing: &[u8], flags: u8) -> Result<
     if tag == VFS_OPEN {
         let fl = arg(msg, 1) as u32;
         if fl & O_PATH != 0 { return Ok(()); }
+        // /proc/self/fd/0 is a terminal of /dev: `nodev` of the proc mount (every distribution's fstab) is not for it, and
+        // reopening a file checks the mount of that file.
+        if mnt::proc_link(backing) { return Ok(()); }
         let mode = st(backing);
         // Linux: O_CREAT|O_EXCL on an existing name is EEXIST before any write/ro-mount check
         if flags & mnt::MNT_RDONLY != 0 && fl & O_CREAT != 0 && fl & O_EXCL != 0 && mode.is_some() { return Err(-17); }
@@ -6844,9 +6870,12 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
             if let Some(cx) = cx {
                 let fd = reply_val(&r);
                 if fd >= 0 {
+                    let link = read_cstr_raw(arg(msg,0) as usize).map_or(false, |(p, n)| mnt::proc_link(&p[..n]));
                     match cx.hidden_flags {
+                        // The file of a /proc link is not on the proc mount.
+                        _ if link => {}
                         // Inherit the originating mount's flags (ns MAX: no live table).
-                        Some(hf) => fd_note_mnt(caller_pid, fd as usize, u16::MAX, cx.mnt_id.max(1), hf),
+                        Some(hf) => fd_note_ns0(caller_pid, fd as usize, cx.mnt_id, hf, arg(msg,0) as usize),
                         None => { let n = cx.ns.unwrap_or_else(sched::current_mntns);
                                   fd_note_mnt(caller_pid, fd as usize, n, cx.mnt_id, mnt::flags_of(n, cx.mnt_id)) }
                     }
@@ -18609,6 +18638,31 @@ pub fn fd_mnt(pid: u32, fd: usize) -> Option<(u16, u32)> {
 /// `(st_dev, st_ino)` out of a filled `struct stat` buffer (same offsets on both ABIs).
 pub fn read_stat_id(stat_ptr: usize) -> (u64, u64) {
     unsafe { ((stat_ptr as *const u64).read_unaligned(), ((stat_ptr + 8) as *const u64).read_unaligned()) }
+}
+
+/// The flags of the mount an open file description was opened through, as they are now or, when the mount is gone, as they
+/// were, behind the namespace it is recorded for. None: no alias, bind or namespace mount is recorded; the file system the
+/// file is on has the flags.
+fn desc_mnt_flags(ofd: u32) -> Option<(u16, u8)> {
+    let (ns, mid) = ofd::mnt_of(ofd)?;
+    let live = if ns == u16::MAX { alias::flags_by_id(mid) } else { mnt::flags_opt(ns, mid) };
+    Some((ns, live.or_else(|| ofd::mnt_flags_of(ofd))?))
+}
+
+/// Tag `pid`'s fd, opened by backing path `opened`, with the ns-0 mount `mid` (flags `mfl`) that path leads through, unless
+/// the file is not on that mount.
+fn fd_note_ns0(pid: u32, fd: usize, mid: u32, mfl: u8, opened: usize) {
+    // Only a link can lead elsewhere, and only flags make it matter.
+    if mnt::ns0::is_gen(mid) && (mnt::ns0::any_flags() || ANY_NOEXEC.load(atomic::Ordering::Acquire)) {
+        let mut landed = alloc::vec::Vec::new();
+        if let (Some((o, n)), Ok(())) = (read_cstr_raw(opened), landed.try_reserve_exact(HOST_PATH_MAX)) {
+            landed.resize(HOST_PATH_MAX, 0);
+            let n2 = reply_val(&handle_fd_path(pid, fd, landed.as_mut_ptr() as usize, HOST_PATH_MAX, None));
+            let name = &landed[..n2.clamp(0, HOST_PATH_MAX as i64) as usize];
+            if name.first() == Some(&b'/') && !mnt::ns0::holds_landed(mid, strip_trailing_slash(&o[..n]), name) { return; }
+        }
+    }
+    fd_note_mnt(pid, fd, u16::MAX, mid.max(1), mfl);
 }
 
 /// EROFS when `fd` was opened through a mount that is read-only now.

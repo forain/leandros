@@ -9320,7 +9320,9 @@ const RO_QUIET_MS: u32 = 10;
 /// `sb_prepare_remount_readonly`. None is the forced switch (`f2fs_ro=force`): writers lose their access; a store that
 /// comes later than [`RO_QUIET_MS`] through a shared mapping cannot be written, its fsync/msync reports EIO.
 pub fn remount_by_port(port: u32, ro: bool, busy: Option<&dyn Fn() -> bool>) -> isize {
-    let busy = || ro && busy.map_or(false, |b| b());
+    // A volume that is read-only already stays as it is, whoever has it open.
+    let done = || lock_mounts().iter().flatten().any(|m| m.port == port && m.read_only);
+    let busy = || ro && !done() && busy.map_or(false, |b| b());
     if busy() { return -16; }
     let mut tries = 0;
     let mut mounts = loop {

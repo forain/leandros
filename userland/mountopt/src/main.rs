@@ -1,11 +1,12 @@
 //! mountopt -- the options of `mount` and `mount -a`, and the flags that end up in /proc/self/mountinfo and in force.
 //!
 //! Works in directories of its own below /tmp with a table of its own (`mount -T`); /etc/fstab is not touched. /home is
-//! mounted a second time and never changed. Needs root. Prints `<case>: PASS|FAIL|SKIP`; exit status 0 = nothing failed.
+//! mounted a second time, holds a program for a moment and is noexec for a moment; /proc gets flags for a moment. Needs root. Prints `<case>: PASS|FAIL|SKIP`; exit status 0 = nothing failed.
 use std::ffi::CString;
 use std::fs;
 use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::process::{exit, Command};
 
 extern "C" {
@@ -13,6 +14,13 @@ extern "C" {
     fn umount2(dst: *const c_char, flags: c_int) -> c_int;
     fn mknod(p: *const c_char, mode: c_uint, dev: u64) -> c_int;
     fn geteuid() -> c_uint;
+    fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    fn munmap(a: *mut c_void, len: usize) -> c_int;
+    fn openat(dir: c_int, p: *const c_char, flags: c_int, mode: c_uint) -> c_int;
+    fn posix_openpt(flags: c_int) -> c_int;
+    fn grantpt(fd: c_int) -> c_int;
+    fn unlockpt(fd: c_int) -> c_int;
+    fn ptsname_r(fd: c_int, buf: *mut c_char, len: usize) -> c_int;
 }
 const BASE: &str = "/tmp/mountopt";
 const TABLE: &str = "/tmp/mountopt/fstab";
@@ -75,6 +83,30 @@ fn dev_in(dir: &str) -> i32 {
     r
 }
 
+/// Map an open file executable: 0 or the errno.
+fn map_exec(f: &fs::File) -> i32 {
+    let p = unsafe { mmap(std::ptr::null_mut(), 4096, 1 | 4, 2, f.as_raw_fd(), 0) };
+    if p as isize == -1 { return errno_of(std::io::Error::last_os_error()); }
+    unsafe { munmap(p, 4096) };
+    0
+}
+/// Copy a program to `file`: 0 or the errno.
+fn put_prog(file: &str) -> i32 {
+    let r = fs::copy("/proc/self/exe", file).err().map_or(0, errno_of);
+    let _ = fs::set_permissions(file, fs::Permissions::from_mode(0o755));
+    r
+}
+/// Open `file` and map it executable: 0 or minus the errno of the open, or the errno of the mmap.
+fn map_in(file: &str) -> i32 { match fs::File::open(file) { Ok(f) => map_exec(&f), Err(e) => -errno_of(e) } }
+/// Run `file`: its exit code, or minus the errno of the execve.
+fn run(file: &str) -> i32 {
+    match Command::new(file).arg("child").status() { Ok(s) => s.code().unwrap_or(-1000), Err(e) => -errno_of(e) }
+}
+fn ofile(dir: &fs::File, name: &str, flags: c_int) -> Result<fs::File, i32> {
+    let fd = unsafe { openat(dir.as_raw_fd(), cs(name).as_ptr(), flags | 0o2000000, 0o644) };
+    if fd < 0 { Err(errno_of(std::io::Error::last_os_error())) } else { Ok(unsafe { fs::File::from_raw_fd(fd) }) }
+}
+
 fn options(t: &mut T) {
     let a = d("a");
     let r = mnt(&["-t", "tmpfs", "-o", "nosuid,nodev,noexec,noatime,size=64m", "none", &a]);
@@ -109,6 +141,105 @@ fn binds(t: &mut T) {
     um(&a);
 }
 
+/// A file system mounted on a directory of a mount with flags has only its own flags, by path and below a descriptor.
+fn nested(t: &mut T) {
+    let (a, b, l, u, w) = (d("a"), d("b"), d("l"), d("u"), d("w"));
+    let over = |dir: &str| mnt(&["-t", "overlay", "-o", &format!("lowerdir={l},upperdir={u},workdir={w}"), "overlay", dir]);
+    // The outer mount: a tmpfs, then a bind mount. Both kinds of inner mount: with an entry of its own in the kernel's mount
+    // table (overlay, as a disk), and a tmpfs, which is shown by another path.
+    for outer in ["tmpfs", "bind"] {
+        let r = if outer == "tmpfs" { mnt(&["-t", "tmpfs", "none", &a]) } else { mnt(&["-o", "bind", &b, &a]) };
+        let (disk, tmp) = (format!("{a}/disk"), format!("{a}/tmp"));
+        for x in [&disk, &tmp] { let _ = fs::create_dir_all(x); }
+        let r = (r, unsafe { mount(cs("none").as_ptr(), cs(&a).as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND | 1 | 4 | 8, std::ptr::null()) });
+        t.check(&format!("mo_nested_{outer}_outer"), r.0 .0 == 0 && r.1 == 0 && has(&a, &["ro", "nodev", "noexec"], &[]), (&r, info(&a)));
+        let (r1, r2) = (over(&disk), mnt(&["-t", "tmpfs", "none", &tmp]));
+        if r1.0 != 0 { println!("mo_nested_{outer}_disk: SKIP ({})", r1.1.trim()); }
+        t.check(&format!("mo_nested_{outer}_mount"), r2.0 == 0, &r2);
+        for (kind, dir) in [("disk", &disk), ("tmpfs", &tmp)].into_iter().skip((r1.0 != 0) as usize) {
+            let n = format!("mo_nested_{outer}_{kind}");
+            let p = format!("{dir}/p");
+            let r = put_prog(&p);
+            t.check(&format!("{n}_write"), r == 0, r);
+            t.check(&format!("{n}_exec"), run(&p) == 42, run(&p));
+            t.check(&format!("{n}_mmap"), map_in(&p) == 0, map_in(&p));
+            t.check(&format!("{n}_dev"), dev_in(dir) == 0, dev_in(dir));
+            // From a descriptor of the outer mount, into the inner one.
+            let rel = &dir[a.len() + 1..];
+            let r = fs::File::open(&a).map_err(errno_of).and_then(|f| ofile(&f, &format!("{rel}/new"), 2 | 0o100)).err();
+            t.check(&format!("{n}_openat"), r.is_none() && fs::metadata(format!("{dir}/new")).is_ok(), r);
+            let _ = fs::remove_file(format!("{dir}/new"));
+            let _ = fs::remove_file(&p);
+        }
+        // The outer mount itself keeps its flags, below a descriptor too.
+        let r = fs::File::open(&a).map_err(errno_of).and_then(|f| ofile(&f, "x", 2 | 0o100)).err();
+        t.check(&format!("mo_nested_{outer}_outer_ro"), r == Some(30) && fs::write(format!("{a}/x"), "x").err().map(errno_of) == Some(30), r);
+        for x in [&disk, &tmp, &a] { um(x); }
+    }
+}
+
+/// noexec belongs to the mount a file is reached through, not to its file system.
+fn noexec_per_mount(t: &mut T) {
+    let (a, b) = (d("a"), d("b"));
+    mnt(&["-t", "tmpfs", "none", &a]);
+    let (pa, pb) = (format!("{a}/p"), format!("{b}/p"));
+    put_prog(&pa);
+    let r = mnt(&["-o", "bind,noexec", &a, &b]);
+    t.check("mo_noexec_bind_mmap", r.0 == 0 && map_in(&pb) == 1, (&r, map_in(&pb)));
+    t.check("mo_noexec_bind_exec", run(&pb) == -13, run(&pb));
+    t.check("mo_noexec_source_free", map_in(&pa) == 0 && run(&pa) == 42, (map_in(&pa), run(&pa)));
+    // Below a descriptor of the bind mount, and through a link that leads out of it.
+    let r = fs::File::open(&b).map_err(errno_of).and_then(|f| ofile(&f, "p", 0)).map(|f| map_exec(&f));
+    t.check("mo_noexec_bind_openat", r == Ok(1), r);
+    let _ = std::os::unix::fs::symlink(std::env::current_exe().unwrap_or_default(), format!("{a}/out"));
+    t.check("mo_noexec_link_out", map_in(&format!("{b}/out")) == 0, map_in(&format!("{b}/out")));
+    um(&b);
+    // The other way round: the source is noexec, the bind mount is told not to be.
+    unsafe { mount(cs("none").as_ptr(), cs(&a).as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND | 8, std::ptr::null()) };
+    let r = mnt(&["-o", "bind", &a, &b]);
+    t.check("mo_noexec_bind_copies", r.0 == 0 && has(&b, &["noexec"], &[]) && map_in(&pb) == 1, (&r, info(&b)));
+    let r = unsafe { mount(cs("none").as_ptr(), cs(&b).as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND, std::ptr::null()) };
+    t.check("mo_noexec_bind_lifted", r == 0 && map_in(&pb) == 0 && run(&pb) == 42, (r, map_in(&pb), run(&pb)));
+    t.check("mo_noexec_source_keeps", map_in(&pa) == 1 && run(&pa) == -13, (map_in(&pa), run(&pa)));
+    um(&b);
+    um(&a);
+}
+
+/// `proc /proc proc nosuid,nodev,noexec`, as every distribution has it: the files that /proc/self/fd/N and /proc/self/exe name
+/// are not on it.
+fn proc_flags(t: &mut T) {
+    let before = info("/proc").unwrap_or_default();
+    let had = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default().matches(" /proc ").count();
+    let r = mnt(&["-t", "proc", "-o", "nosuid,nodev,noexec", "proc", "/proc"]);
+    t.check("mo_proc_mount", r.0 == 0 && has("/proc", &["nodev", "noexec"], &[]), (&r, info("/proc")));
+    let mut name = [0 as c_char; 64];
+    let pty = unsafe { posix_openpt(2 | 0o400) };
+    let ok = pty >= 0 && unsafe { grantpt(pty) == 0 && unlockpt(pty) == 0 && ptsname_r(pty, name.as_mut_ptr(), 64) == 0 };
+    let slave = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_string_lossy().into_owned();
+    match fs::OpenOptions::new().read(true).write(true).custom_flags(0o400).open(&slave) {
+        Ok(s) if ok => {
+            let me = |f: &fs::File| format!("/proc/self/fd/{}", f.as_raw_fd());
+            let r = fs::OpenOptions::new().read(true).write(true).custom_flags(0o400).open(me(&s)).err().map(errno_of);
+            t.check("mo_proc_fd_tty", r.is_none(), r);
+            // As a program's standard input, by both names.
+            let r = Command::new("/bin/sh").args(["-c", ": < /proc/self/fd/0 && : < /dev/stdin"]).stdin(s).status();
+            t.check("mo_proc_stdin_tty", r.as_ref().is_ok_and(|s| s.success()), r);
+        }
+        r => t.check("mo_proc_pty", false, (slave, r.err())),
+    }
+    let null = fs::File::open("/dev/null").unwrap();
+    let r = fs::File::open(format!("/proc/self/fd/{}", null.as_raw_fd())).err().map(errno_of);
+    t.check("mo_proc_fd_null", r.is_none(), r);
+    t.check("mo_proc_exe", run("/proc/self/exe") == 42 && map_in("/proc/self/exe") == 0, (run("/proc/self/exe"), map_in("/proc/self/exe")));
+    unsafe { if pty >= 0 { drop(fs::File::from_raw_fd(pty)); } }
+    // Leave /proc as it was: take the new mount away, or the flags where there was only one place for them.
+    if fs::read_to_string("/proc/self/mountinfo").unwrap_or_default().matches(" /proc ").count() > had { um("/proc"); }
+    if has("/proc", &["nodev"], &[]) && !before.contains("nodev") {
+        unsafe { mount(cs("none").as_ptr(), cs("/proc").as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND, std::ptr::null()) };
+    }
+    t.check("mo_proc_restored", has("/proc", &[], &["nodev"]) || before.contains("nodev"), (before, info("/proc")));
+}
+
 /// A file system with an entry of its own in the mount table (tmpfs instances are shown by another path).
 fn overlay(t: &mut T) {
     let (l, u, w, m) = (d("l"), d("u"), d("w"), d("m"));
@@ -138,6 +269,22 @@ fn f2fs_again(t: &mut T) {
     let r = mnt(&["-t", "f2fs", "-o", "nodev,noexec,nosuid", &dev, &a]);
     t.check("mo_f2fs_second_flags", r.0 == 0 && has(&a, &["nosuid", "nodev", "noexec"], &[]) && info("/home") == home, (&r, info(&a), info("/home")));
     t.check("mo_f2fs_second_noexec", run_in(&a) == -13, run_in(&a));
+    // The same file by both mounts of the volume: noexec is only on this one.
+    let (ph, pa) = ("/home/.mountopt-prog", format!("{a}/.mountopt-prog"));
+    if put_prog(ph) == 0 {
+        t.check("mo_f2fs_second_mmap", map_in(&pa) == 1, map_in(&pa));
+        if !has("/home", &["noexec"], &[]) {
+            t.check("mo_f2fs_first_free", map_in(ph) == 0 && run(ph) == 42, (map_in(ph), run(ph)));
+            // And the other way round.
+            um(&a);
+            let r = (mnt(&["-t", "f2fs", &dev, &a]).0, unsafe { mount(cs("none").as_ptr(), cs("/home").as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND | 8, std::ptr::null()) });
+            t.check("mo_f2fs_first_noexec", r == (0, 0) && map_in(ph) == 1 && run(ph) == -13, (r, map_in(ph), run(ph)));
+            t.check("mo_f2fs_second_free", map_in(&pa) == 0 && run(&pa) == 42, (map_in(&pa), run(&pa)));
+            let r = unsafe { mount(cs("none").as_ptr(), cs("/home").as_ptr(), cs("none").as_ptr(), MS_REMOUNT_BIND, std::ptr::null()) };
+            t.check("mo_f2fs_home_restored", r == 0 && !has("/home", &["noexec"], &[]), info("/home"));
+        }
+    } else { println!("mo_f2fs_second_mmap: SKIP (/home is not writable)"); }
+    let _ = fs::remove_file(ph);
     um(&a);
 }
 
@@ -165,6 +312,14 @@ fn all(t: &mut T) {
     mnt(&["-a", "-T", TABLE]);
     t.check("mo_all_user", has(&b, &["nosuid", "nodev", "noexec"], &[]) && has(&c, &["nodev"], &["noexec"]), (info(&b), info(&c)));
     um_all();
+    // The order of the lines, not the depth: the bind mount shows what the line before it mounted.
+    let deep = format!("{b}/x/y");
+    let _ = fs::create_dir_all(&deep);
+    table(&format!("none {deep} tmpfs mode=0700\n{deep} {c} none bind\n"));
+    let r = mnt(&["-a", "-T", TABLE]);
+    let id = |p: &str| fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    t.check("mo_all_file_order", r.0 == 0 && id(&c).is_some() && id(&c) == id(&deep), &r);
+    um_all();
 }
 
 fn codes(t: &mut T) {
@@ -174,6 +329,9 @@ fn codes(t: &mut T) {
     code("mo_code_all_failed", format!("{none} {a} f2fs defaults\n"), 32);
     code("mo_code_some_ok", format!("{none} {a} f2fs defaults\nnone {b} tmpfs defaults\n"), 64);
     code("mo_code_nofail", format!("{none} {a} f2fs nofail\n"), 0);
+    code("mo_code_nofail_uuid", format!("UUID=00000000-1111-2222-3333-444444444444 {a} f2fs nofail\nLABEL=mountopt-none {b} f2fs nofail\n"), 0);
+    code("mo_code_uuid", format!("UUID=00000000-1111-2222-3333-444444444444 {a} f2fs defaults\n"), 32);
+    code("mo_code_nofail_bad_type", format!("none {a} ramfs-none nofail\n"), 32);
     code("mo_code_nofail_no_dir", format!("none {a}/missing tmpfs nofail\n"), 32);
     code("mo_code_bad_option", format!("none {a} tmpfs bogus=1\n"), 32);
     code("mo_code_bad_line", format!("none {a}\n"), 0); // reported and ignored
@@ -219,6 +377,9 @@ fn main() {
     let mut t = T { fails: 0 };
     options(&mut t);
     binds(&mut t);
+    nested(&mut t);
+    noexec_per_mount(&mut t);
+    proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);
     all(&mut t);

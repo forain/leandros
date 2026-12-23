@@ -916,6 +916,13 @@ pub fn f2fs_label_is(idx: usize, label: &str) -> bool {
     l.iter().enumerate().all(|(i, &c)| u(i) == c as u16) && u(l.len()) == 0
 }
 
+/// True if entry `idx` holds a file system with the UUID `id` ([`crate::blockdev::fs_uuid`]).
+fn fs_uuid_is(idx: usize, id: &str) -> bool {
+    if get(idx).is_none() { return false; }
+    let mut b = alloc::vec![0u8; BLOCK];
+    raw_read(idx, 0, &mut b) && crate::blockdev::fs_uuid(&b).map_or(false, |u| u.matches(id))
+}
+
 /// The whole disk an entry lives on (itself for a whole disk).
 fn disk_of(idx: usize) -> Option<usize> {
     get(idx).map(|e| e.parent.map_or(idx, |p| p as usize))
@@ -929,7 +936,8 @@ fn resolve_partuuid(id: &str) -> Result<usize, RootErr> {
 }
 
 /// Resolve a mount source given by identity rather than name:
-/// `LABEL=<f2fs label>` or `PARTUUID=<id>`. Several volumes with one label
+/// `LABEL=<f2fs label>`, `UUID=<id of the f2fs, XFS or FAT volume>` or
+/// `PARTUUID=<id>`. Several volumes with one label or UUID (clones of one image)
 /// are told apart by the disk: one on the root's disk wins, then one on the
 /// boot disk; a remaining tie is `Ambiguous`. `None` for any other form.
 pub fn resolve_source(spec: &str, cmdline: Option<&str>, boot: Option<BootDisk>)
@@ -938,9 +946,12 @@ pub fn resolve_source(spec: &str, cmdline: Option<&str>, boot: Option<BootDisk>)
     if let Some(id) = spec.strip_prefix("PARTUUID=") {
         return Some(resolve_partuuid(id));
     }
-    let label = spec.strip_prefix("LABEL=")?;
-    let mut cands: alloc::vec::Vec<usize> =
-        (0..device_count()).filter(|&i| f2fs_label_is(i, label)).collect();
+    let mut cands: alloc::vec::Vec<usize> = if let Some(id) = spec.strip_prefix("UUID=") {
+        (0..device_count()).filter(|&i| fs_uuid_is(i, id)).collect()
+    } else {
+        let label = spec.strip_prefix("LABEL=")?;
+        (0..device_count()).filter(|&i| f2fs_label_is(i, label)).collect()
+    };
     if cands.len() > 1 {
         let root_disk = resolve_root(cmdline, boot).ok().and_then(disk_of);
         let on_root: alloc::vec::Vec<usize> =
@@ -957,8 +968,8 @@ pub fn resolve_source(spec: &str, cmdline: Option<&str>, boot: Option<BootDisk>)
         0 => Err(RootErr::NotFound),
         1 => Ok(cands[0]),
         _ => {
-            log("[BLK] LABEL=");
-            log(label);
+            log("[BLK] ");
+            log(spec);
             log(" is ambiguous between:");
             for &i in &cands { log(" "); log(dev_path(i)); }
             log("\n");

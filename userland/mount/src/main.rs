@@ -162,8 +162,10 @@ unsafe fn do_one(spec: &Name, dir: &Name, fstype: &Name, base: &[u8], c: &Conf) 
         e = fstab::mount_steps(spec.as_ptr(), dir.as_ptr(), fstype.bytes(), &p);
     }
     if e == 0 { return ex::OK; }
-    // nofail: a device that is not there is no failure (the mount point was looked at above).
-    if p.user & user::NOFAIL != 0 && plain && matches!(e, 2 | 6) { return ex::OK; }
+    // nofail: a device that is not there is no failure (the mount point was looked at above). ENODEV is an unknown type,
+    // but for /dev/root, which stands for a disk that is still to be found.
+    let gone = matches!(e, 2 | 6) || e == 19 && spec.bytes() == b"/dev/root";
+    if p.user & user::NOFAIL != 0 && plain && gone { return ex::OK; }
     if e == 1 && geteuid() != 0 { warn!(dir.bytes(), ": must be superuser to use mount."); return ex::USAGE; }
     warn!(dir.bytes(), ": ", errno_text(e), " (", spec.bytes(), ", type ", fstype.bytes(), ").");
     ex::FAIL
@@ -182,14 +184,13 @@ unsafe fn load_fstab(path: *const u8) -> Option<&'static str> {
 unsafe fn mount_all(path: *const u8, types: Option<&[u8]>, only: Option<&[u8]>, c: &Conf) -> i32 {
     let Some(text) = load_fstab(path) else { return ex::USAGE };
     let (mut ok, mut bad) = (0, 0);
-    for line in text.lines() {
-        let e = match fstab::parse_line(line) {
+    for (line, e) in fstab::entries(text) {
+        let e = match e {
             Line::Skip => continue,
             // Reported and left out; the exit code is about the mounts.
             Line::Bad(why) => { warn!(cstr(path), ": ", why, " -- ignored: ", line); continue; }
             Line::Entry(e) => e,
         };
-        if e.is_ignored() { continue; }
         if fstab::words(e.options.bytes()).fold(false, |no, w| match w { b"noauto" => true, b"auto" => false, _ => no }) { continue; }
         if types.map_or(false, |t| !fstab::type_matches(e.fstype.bytes(), t)) { continue; }
         if only.map_or(false, |o| !fstab::options_match(e.options.bytes(), o)) { continue; }
