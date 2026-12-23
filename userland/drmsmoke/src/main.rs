@@ -2938,6 +2938,14 @@ unsafe fn pikms_planes_mode() -> i32 {
     if !report(b"PIKMS_PLANES_A_ZPOS_MUTABLE", zbad_a) { failures += 1; }
     if !report_errno(b"PIKMS_PLANES_B_HIDE", hide, hide_err) { failures += 1; }
     if !report_errno(b"PIKMS_PLANES_B_ZPOS_IMMUTABLE", zbad, if zr == 0 { 0 } else { zerr }) { failures += 1; }
+    // `pi.kms.scale=1` offers `rotation` (57), `pi.kms.yuv=1` COLOR_ENCODING (58) and COLOR_RANGE (59):
+    // valid values pass, others fail; without the option any value does.
+    let tested = |prop: u32, v: u64| { let mut a = Ab::new(); a.obj(0x40).prop(prop, v); a.go(fd, DRM_MODE_ATOMIC_TEST_ONLY) == 0 };
+    let has = |prop: u32| mc_has_prop(fd, 0x40, prop);
+    let rot = if has(57) { tested(57, 1) && tested(57, 4 | 0x10) && !tested(57, 2) && !tested(57, 5) } else { !tested(57, 1) };
+    let col = if has(58) && has(59) { tested(58, 2) && !tested(58, 3) && tested(59, 1) && !tested(59, 2) } else { !tested(58, 1) && !tested(59, 0) };
+    if !report(b"PIKMS_PLANES_A_ROTATION", rot) { failures += 1; }
+    if !report(b"PIKMS_PLANES_A_COLOR", col) { failures += 1; }
     if !report(b"PIKMS_PLANES_B_NOT_ON_A", wrong) { failures += 1; }
     if !report(b"PIKMS_PLANES_B_UNLIT_REFUSED", unlit) { failures += 1; }
     failures
@@ -3283,6 +3291,24 @@ unsafe fn hotplug_sim() -> i32 {
             _ => false,
         };
         if !report(b"HP_CURSOR_DDB_REPLANNED", shown && ok) { failures += 1; }
+        // An image the cursor plane doesn't have (48x48) is refused as a whole, before B flips.
+        let mut co = DrmModeFbCmd2::default();
+        co.width = 48; co.height = 48; co.pixel_format = 0x3432_5241;
+        co.handles[0] = cd.handle; co.pitches[0] = cd.pitch;
+        let odd = made && ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut co as *mut _) == 0;
+        let mut t = Ab::new();
+        t.plane(31, 1, co.fb_id, 48, 48);
+        let test = t.go(fd, DRM_MODE_ATOMIC_TEST_ONLY) != 0 && errno() == EINVAL;
+        let mut both = Ab::new();
+        both.plane(31, 1, co.fb_id, 48, 48).plane(32, 2, fb1, 1280, 720);
+        let refused = both.go(fd, FL) != 0 && errno() == EINVAL;
+        let mut pfd = pollfd { fd, events: POLLIN, revents: 0 };
+        let quiet = poll(&mut pfd as *mut _, 1, 150) == 0;
+        let mut again = Ab::new();
+        again.plane(32, 2, fb0, 1280, 720);
+        let usable = again.go(fd, FL) == 0 && mc_events(fd, 1) == 0b010;
+        if !report(b"HP_CURSOR_ODD_SIZE_REFUSED", odd && test && refused && quiet && usable) { failures += 1; }
+        if odd { rmfb(fd, co.fb_id); }
         let mut cf0 = Ab::new();
         cf0.plane(31, 1, 0, 0, 0);
         cf0.go(fd, 0);
@@ -3493,6 +3519,13 @@ unsafe fn mc_props(fd: c_int, obj: u32, ty: u32, ids: &mut [u32; 24], vals: &mut
     let mut g = G { props: ids.as_mut_ptr() as u64, values: vals.as_mut_ptr() as u64, count: 24, obj, ty, pad: 0 };
     if ioctl(fd, MC_OBJ_GETPROPERTIES, &mut g as *mut _) != 0 { return 0; }
     (g.count as usize).min(24)
+}
+
+/// Does plane `plane` have property `prop`?
+unsafe fn mc_has_prop(fd: c_int, plane: u32, prop: u32) -> bool {
+    let (mut ids, mut vals) = ([0u32; 24], [0u64; 24]);
+    let n = mc_props(fd, plane, 0xeeee_eeee, &mut ids, &mut vals);
+    ids[..n].contains(&prop)
 }
 
 fn mc_contains(hay: &[u8], needle: &[u8]) -> bool {

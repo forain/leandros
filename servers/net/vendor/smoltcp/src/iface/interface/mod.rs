@@ -39,6 +39,7 @@ use super::fragmentation::{Fragmenter, FragmentsBuffer};
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
 use super::neighbor::{Answer as NeighborAnswer, Cache as NeighborCache};
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+use super::stats::{IpStat, Stats, TcpStat};
 use super::neighbor::{neighbor_stat, NS_PENDING, NS_PROBE, NS_STALE};
 use super::socket_set::{Kind, SocketSet};
 #[cfg(feature = "proto-sixlowpan")]
@@ -56,6 +57,16 @@ use crate::time::{Duration, Instant};
 use crate::wire::*;
 
 macro_rules! check {
+    // LEANDROS: counted as `$stat` when it is malformed.
+    ($e:expr, $self:ident, $v6:expr, $stat:ident) => {
+        match $e {
+            Ok(x) => x,
+            Err(_) => {
+                $self.stats.count_ip($v6, IpStat::$stat);
+                return Default::default();
+            }
+        }
+    };
     ($e:expr) => {
         match $e {
             Ok(x) => x,
@@ -128,6 +139,8 @@ pub struct InterfaceInner {
     /// (addresses, routes, hardware address, multicast groups, neighbors).
     /// `poll` marks all sockets dirty when it moved.
     pub(crate) epoch: u32,
+    /// LEANDROS: what came, went and was dropped.
+    pub(crate) stats: Stats,
     caps: DeviceCapabilities,
     now: Instant,
     rand: Rand,
@@ -297,6 +310,7 @@ impl Interface {
                 routes: Routes::new(),
                 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
                 neighbor_cache: NeighborCache::new(),
+                stats: Stats::new(),
                 #[cfg(feature = "proto-igmp")]
                 ipv4_multicast_groups: LinearMap::new(),
                 #[cfg(feature = "proto-ipv6")]
@@ -336,6 +350,15 @@ impl Interface {
         self.inner.tcp_syn_limit = syn;
         self.inner.tcp_data_limit = data;
     }
+
+    /// LEANDROS: what it counted since it was made.
+    pub fn stats(&self) -> &Stats { &self.inner.stats }
+    /// LEANDROS: the same, and it starts again at 0.
+    pub fn take_stats(&mut self) -> Stats { core::mem::replace(&mut self.inner.stats, Stats::new()) }
+
+    /// LEANDROS: the neighbors it knows or is asking for.
+    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    pub fn neighbors(&self, now: Instant) -> impl Iterator<Item = super::Neigh> + '_ { self.inner.neighbor_cache.entries(now) }
 
     /// LEANDROS: the network namespace the interface is in (0 = the first).
     pub fn set_net_ns(&mut self, ns: u16) {
@@ -1633,6 +1656,9 @@ impl InterfaceInner {
         }
         }
 
+        if !handled_by_raw_socket {
+            self.stats.count_ip(ip_repr.version() == IpVersion::Ipv6, IpStat::UdpNoPorts);
+        }
         // The packet wasn't handled by a socket, send an ICMP port unreachable packet.
         match ip_repr {
             #[cfg(feature = "proto-ipv4")]
@@ -1682,13 +1708,16 @@ impl InterfaceInner {
         {
             return None;
         }
-        let tcp_packet = check!(TcpPacket::new_checked(ip_payload));
-        let tcp_repr = check!(TcpRepr::parse(
-            &tcp_packet,
-            &src_addr,
-            &dst_addr,
-            &self.caps.checksum
-        ));
+        self.stats.count_tcp(TcpStat::InSegs);
+        let tcp_packet = TcpPacket::new_checked(ip_payload);
+        let tcp_repr = tcp_packet
+            .as_ref()
+            .map_err(|_| ())
+            .and_then(|p| TcpRepr::parse(p, &src_addr, &dst_addr, &self.caps.checksum).map_err(|_| ()));
+        let Ok(tcp_repr) = tcp_repr else {
+            self.stats.count_tcp(TcpStat::InErrs);
+            return None;
+        };
 
         // LEANDROS: a socket of this very connection (its 4-tuple) first, a
         // LISTEN socket only after. Upstream took the first socket in slot
@@ -1732,6 +1761,7 @@ impl InterfaceInner {
             })
         {
             // LEANDROS: the listener takes no more for now; the peer retries (with a cookie of ours: when it sends data).
+            self.stats.count_tcp(TcpStat::ListenDrops);
             None
         } else {
             // The packet wasn't handled by a socket, send a TCP RST packet.
@@ -2026,6 +2056,21 @@ impl InterfaceInner {
             return Ok(());
         }
 
+        // LEANDROS: read before the packet is taken apart.
+        let v6 = ip_repr.version() == IpVersion::Ipv6;
+        let (counted, rst) = match packet.payload() {
+            #[cfg(feature = "socket-tcp")]
+            IpPayload::Tcp(t) => (None, Some(t.control == TcpControl::Rst)),
+            #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
+            IpPayload::Udp(..) => (Some(IpStat::UdpOutDatagrams), None),
+            #[cfg(feature = "proto-ipv4")]
+            IpPayload::Icmpv4(_) => (Some(IpStat::IcmpOutMsgs), None),
+            #[cfg(feature = "proto-ipv6")]
+            IpPayload::Icmpv6(_) => (Some(IpStat::IcmpOutMsgs), None),
+            #[allow(unreachable_patterns)]
+            _ => (None, None),
+        };
+
         // Dispatch IP/Ethernet:
 
         let caps = self.caps.clone();
@@ -2053,13 +2098,23 @@ impl InterfaceInner {
                     &ip_repr.src_addr(),
                     &ip_repr.dst_addr(),
                     frag,
-                )? {
-                    (HardwareAddress::Ethernet(addr), tx_token) => (addr, tx_token),
-                    (_, _) => unreachable!(),
+                ) {
+                    Ok((HardwareAddress::Ethernet(addr), tx_token)) => (addr, tx_token),
+                    Ok((_, _)) => unreachable!(),
+                    Err(e) => {
+                        if let DispatchError::NoRoute = e { self.stats.count_ip(v6, IpStat::OutNoRoutes); }
+                        return Err(e);
+                    }
                 }
             }
             _ => (EthernetAddress([0; 6]), tx_token),
         };
+        self.stats.count_ip(v6, IpStat::OutRequests);
+        if let Some(c) = counted { self.stats.count_ip(v6, c); }
+        if let Some(rst) = rst {
+            self.stats.count_tcp(TcpStat::OutSegs);
+            if rst { self.stats.count_tcp(TcpStat::OutRsts); }
+        }
 
         // Emit function for the Ethernet header.
         #[cfg(feature = "medium-ethernet")]

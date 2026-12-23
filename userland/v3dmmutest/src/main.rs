@@ -11,7 +11,8 @@
 //!   5 SHARING     B exports its BO over PRIME, A imports it: A's store lands
 //!   6 FREE        both handles closed: a later store to the old VA faults
 //!   7 TFU_MIPS    a mipmap job (WebGL generateMipmap): a one-colour 256x256 image and its 8 levels;
-//!                 the levels land below level 0, nothing outside the chain is written
+//!                 the levels land below level 0, every texel at its place, nothing outside the chain
+//!                 is written
 //!   8 CSD         (--csd) SUBMIT_CSD with a shader inside B's BO from A: EINVAL
 //!
 //! Prints "<name>: PASS|FAIL|SKIP"; exit code = failures. Options: --csd, --n N (alternate jobs, default 10000), --faults N (faulting repeats, default 20).
@@ -95,6 +96,8 @@ struct SubmitTfu {
     bo_handles: [u32; 4], in_sync: u32, out_sync: u32, flags: u32, extensions: u64, ioc: u32, pad: u32,
 }
 const _: () = assert!(core::mem::size_of::<SubmitTfu>() == 88);
+// The layout TFU_MIPS checks: levels of 1x1, 2x2, 4x4, 8x8 .. 128x128 RGBA8 texels, a utile (64 bytes) at least.
+const _: () = assert!(TFU_MIP_DIM == 256 && TFU_MIP_LEVELS == 8 && TFU_MIP_BELOW == 64 * 2 + 4 * (16 + 64 + 256 + 1024 + 4096 + 16384));
 
 #[derive(Clone, Copy)]
 struct Bo { handle: u32, va: u32, map: *mut u8, size: usize }
@@ -236,21 +239,34 @@ unsafe fn tfu_mips(fd: c_int) -> bool {
     let before = count_ne(&dst, 0, LEVEL0 - below, GUARD);
     let after = count_ne(&dst, LEVEL0 + img, DST - LEVEL0 - img, GUARD);
     let level0 = count_ne(&dst, LEVEL0, img, COLOR);
-    let (not_color, not_guard) = (count_ne(&dst, LEVEL0 - below, below, COLOR), count_ne(&dst, LEVEL0 - below, below, GUARD));
-    // Padding may stay as it was or take the colour, but nothing else; every texel is there.
-    let colored = below / 4 - not_color;
-    let mut texels = 0;
-    for l in 1..=TFU_MIP_LEVELS { let d = (TFU_MIP_DIM >> l) as usize; texels += d * d; }
+    // Below level 0, smallest level first: 1x1 and 2x2 in a utile (4x4 texels, row by row) each, then the
+    // levels that fill theirs. The TFU writes whole utiles and nothing defines what it puts into the texels
+    // that a small level does not have, so these are only shown.
+    let chain = dst.map.add(LEVEL0 - below) as *const u32;
+    let mut small = 0;
+    let mut padding = [0u32; 27];
+    let mut n = 0;
+    for (utile, dim) in [(0, 1), (1, 2)] {
+        for i in 0..16 {
+            let v = chain.add(utile * 16 + i).read_volatile();
+            if i % 4 < dim && i / 4 < dim { small += (v != COLOR) as usize; } else { padding[n] = v; n += 1; }
+        }
+    }
+    let large = count_ne(&dst, LEVEL0 - below + 128, below - 128, COLOR);
     note(b"  tfu mips: errno=", r as u64);
     note(b"  tfu mips: words outside the chain=", (before + after) as u64);
     note(b"  tfu mips: wrong words in level 0=", level0 as u64);
-    note(b"  tfu mips: coloured words below=", colored as u64);
+    note(b"  tfu mips: wrong texels in the 1x1 and 2x2 levels=", small as u64);
+    note(b"  tfu mips: wrong texels in the other levels=", large as u64);
+    let odd = |v: &&u32| **v != COLOR && **v != GUARD;
+    note(b"  tfu mips: padding words neither coloured nor untouched=", padding.iter().filter(odd).count() as u64);
+    if let Some(v) = padding.iter().find(odd) { note(b"  tfu mips: the first of them=", *v as u64); }
     for b in [&src, &dst] {
         munmap(b.map as *mut c_void, b.size);
         let mut gc = [b.handle, 0u32];
         ioctl(fd, IOCTL_GEM_CLOSE, gc.as_mut_ptr());
     }
-    r == 0 && before + after + level0 == 0 && colored >= texels && colored == not_guard
+    r == 0 && before + after + level0 + small + large == 0
 }
 
 unsafe fn arg_val(argc: isize, argv: *mut *mut u8, name: &[u8]) -> Option<u64> {

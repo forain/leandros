@@ -44,6 +44,10 @@ use crate::pci::{serial_debug as log, serial_debug_dec as log_dec};
 
 /// Registry capacity: disks plus their partitions.
 pub const MAX_ENTRIES: usize = 128;
+/// Slots that are never used: with the built-in SD driver the numbers 0 to 7 are its devices (`blkdev_sdhci`), so an index of this
+/// registry never is one of them.
+pub const RESERVED: usize =
+    if cfg!(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci")) { 8 } else { 0 };
 const BLOCK: usize = 4096;
 
 #[derive(Clone)]
@@ -97,7 +101,7 @@ struct Registry {
 }
 
 static REG: Mutex<Registry> = Mutex::new(Registry { e: [const { None }; MAX_ENTRIES], n: 0 });
-/// Published `Registry::n`: a slot below it always holds an entry (perhaps a retired one).
+/// Published `Registry::n`: a slot below it, from `RESERVED` on, always holds an entry (perhaps a retired one).
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Per-entry I/O accounting for `/proc/diskstats`: [read ios, read sectors,
@@ -304,6 +308,12 @@ pub fn family_paths(idx: usize) -> alloc::vec::Vec<&'static str> {
     t.live().filter(|e| e.id as usize == idx || e.parent.map(|p| p as usize) == Some(idx)).map(|e| e.path).collect()
 }
 
+/// Index of disk `idx` and of its live partitions.
+pub fn family_ids(idx: usize) -> alloc::vec::Vec<usize> {
+    let t = REG.lock();
+    t.live().filter(|e| e.id as usize == idx || e.parent.map(|p| p as usize) == Some(idx)).map(|e| e.id as usize).collect()
+}
+
 /// `/dev/<name>` for good. None: no memory. Callers hold `REGISTER`, not `REG`.
 fn intern_path(name: &[u8]) -> Option<&'static str> {
     intern("/dev/", core::str::from_utf8(name).unwrap_or("?"))
@@ -401,8 +411,8 @@ fn push(mut e: Entry) -> Result<usize, BlkErr> {
     };
     e.name = name;
     e.nlen = nlen as u8;
-    let slots = t.e.iter().map(|s| s.as_ref().map(|e| (e.gone, e.retired)));
-    let slot = crate::blockdev::pick_slot(slots, registry_generation()).ok_or(BlkErr::Full)?;
+    let slots = t.e[RESERVED..].iter().map(|s| s.as_ref().map(|e| (e.gone, e.retired)));
+    let slot = RESERVED + crate::blockdev::pick_slot(slots, registry_generation()).ok_or(BlkErr::Full)?;
     e.id = entry_id::<MAX_ENTRIES>(slot, t.e[slot].as_ref().map(|old| old.id));
     drop(t);
     e.path = intern_path(&name[..nlen]).ok_or(BlkErr::Full)?;

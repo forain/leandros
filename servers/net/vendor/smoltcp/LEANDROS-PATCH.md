@@ -456,3 +456,16 @@ A socket with a peer accepts messages from that address only (a connected raw so
   (`servers/net/src/listenq.rs`).
 - `Interface::process_tcp`: an ACK with a cookie for a listener that takes no more is dropped, not reset.
 - Tests: `test_cookie`, `cookies_*` in `servers/net/host-tests/src/listenq_tests.rs`.
+
+## storage::Held: memory of all rings (2026-12-23)
+
+- Every `RingBuffer` counts the size of its storage in one total (`Held::total()`) until it is dropped. The net server
+  compares it with `net.maxmem_mb` before it makes a socket.
+
+## Counters and the neighbour list
+
+- `iface/stats.rs`: `Interface::stats()` / `take_stats()`, packets received,
+  dropped, sent and resent under the names of `/proc/net/snmp`. Plain numbers
+  in `InterfaceInner`, counted where the packet is dropped or handed on.
+- `Interface::neighbors(now)`: the entries of the neighbour cache and the
+  addresses asked for without an answer yet.

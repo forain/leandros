@@ -10,7 +10,20 @@
 // --clocks: the hold time is counted as time asleep. CLOCK_BOOTTIME, /proc/uptime
 // and the wall clock go on by it, CLOCK_MONOTONIC and btime do not, and what waits
 // for CLOCK_BOOTTIME expires at once. Sets the wall clock back at the end.
-// Usage: suspendtest --clocks | --sysfs | [--hold MS] [--xhci-halt] [--pci|--pci-deep] [--net A.B.C.D:PORT] [--dir DIR]
+// --s3 [SECONDS]: a real suspend to RAM, woken by the RTC alarm (x86_64, booted
+// with pm.s3=1 nosmp), twice: the wake resets the virtio devices, and the second
+// sleep shows whether they were set up again (its results start with s3b_):
+//   s3_core         pm_test=core first: everything but the platform sleep
+//   s3_enter        the write to /sys/power/state returns 0
+//   s3_slept        the wall clock went on by the time asleep, as the RTC says
+//   s3_monotonic    CLOCK_MONOTONIC never goes back and leaves the sleep out
+//   s3_boottime     CLOCK_BOOTTIME counts the sleep, like the wall clock
+//   s3_clock_rate   3 s later the clocks and the RTC still agree
+//   s3_timers       sleeps and timers from before and after the wake end in time
+//   s3_steal        /proc/stat: no counter went back or jumped
+//   s3_io_during    a child doing write+fsync through the sleep finishes clean
+//   s3_disk         a file from before is unchanged, a new one can be written
+// Usage: suspendtest --s3 [SECONDS] | --clocks | --sysfs | [--hold MS] [--xhci-halt] [--pci|--pci-deep] [--net A.B.C.D:PORT] [--dir DIR]
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -165,11 +178,148 @@ static int clocks_mode(void) {
     return fails ? 1 : 0;
 }
 
+static long rtc_s(void) { char b[64]; return rd("/sys/class/rtc/rtc0/since_epoch", b, sizeof b) > 0 ? atol(b) : -1; }
+// The first line of /proc/stat: 10 counters in ticks.
+static int cpu_line(unsigned long long v[10]) {
+    char b[512];
+    if (rd("/proc/stat", b, sizeof b) <= 0) return -1;
+    return sscanf(b, "cpu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                  v, v + 1, v + 2, v + 3, v + 4, v + 5, v + 6, v + 7, v + 8, v + 9) == 10 ? 0 : -1;
+}
+
+// The child of io_during and s3_io_during: write+fsync rounds, then "rounds bad" into the pipe.
+static pid_t writer(const char *p, int rounds, int pfd[2]) {
+    if (pipe(pfd)) return -1;
+    pid_t kid = fork();
+    if (kid != 0) { close(pfd[1]); return kid; }
+    close(pfd[0]);
+    int bad = 0;
+    for (int i = 0; i < rounds; i++) {
+        if (write_file(p, i, 16) || check_file(p, i, 16)) bad++;
+        usleep(10000);
+    }
+    char m[64];
+    int n = snprintf(m, sizeof m, "%d %d", rounds, bad);
+    (void)!write(pfd[1], m, n);
+    _exit(0);
+}
+static int writer_done(pid_t kid, int fd, int want, char *why, size_t n) {
+    char m[64] = {0};
+    int rounds = 0, bad = -1, st;
+    if (read(fd, m, sizeof m - 1) > 0) sscanf(m, "%d %d", &rounds, &bad);
+    waitpid(kid, &st, 0);
+    close(fd);
+    snprintf(why, n, "rounds=%d bad=%d", rounds, bad);
+    return rounds == want && bad == 0;
+}
+
+// One sleep of `secs` seconds. The names of the second one's results start with s3b_.
+static void s3_sleep(int secs, int round) {
+#define result(n, ok, why) result(round == 1 ? "s3_" n : "s3b_" n, ok, why)
+    char why[256], alarm[16];
+    const char *old = "/root/.suspendtest-old", *new = "/root/.suspendtest-new", *busy = "/root/.suspendtest-busy";
+    int d = write_file(old, 42, 256);
+    // A sleep that starts before the suspend and ends after the wake: it counts CLOCK_MONOTONIC, so without the time asleep.
+    int tp[2];
+    if (pipe(tp)) { perror("pipe"); fails++; return; }
+    pid_t sleeper = fork();
+    if (sleeper == 0) {
+        double a = now_of(CLOCK_MONOTONIC);
+        sleep(4);
+        double e = now_of(CLOCK_MONOTONIC) - a;
+        (void)!write(tp[1], &e, sizeof e);
+        _exit(0);
+    }
+    close(tp[1]);
+    int pfd[2];
+    pid_t kid = writer(busy, 200, pfd);
+    if (kid < 0 || sleeper < 0) { perror("fork"); fails++; return; }
+    usleep(100000);
+
+    unsigned long long s0[10], s1[10];
+    int sr = cpu_line(s0);
+    long rtc0 = rtc_s();
+    double mono0 = now_of(CLOCK_MONOTONIC), real0 = now_of(CLOCK_REALTIME), boot0 = now_of(CLOCK_BOOTTIME);
+    snprintf(alarm, sizeof alarm, "+%d", secs);
+    int r = wr("/sys/class/rtc/rtc0/wakealarm", alarm);
+    if (r) { result("alarm", 0, alarm); goto out; }
+    r = wr("/sys/power/state", "mem");
+    double mono1 = now_of(CLOCK_MONOTONIC), real1 = now_of(CLOCK_REALTIME), boot1 = now_of(CLOCK_BOOTTIME);
+    long rtc1 = rtc_s();
+    sr |= cpu_line(s1);
+    snprintf(why, sizeof why, "%d", r);
+    result("enter", r == 0, why);
+
+    // The RTC counts whole seconds, the kernel sets the wall clock from it at the wake: up to 2 s of difference.
+    double slept = rtc1 - rtc0, real = real1 - real0, mono = mono1 - mono0;
+    snprintf(why, sizeof why, "RTC %.0f s, wall clock %.2f s, asked for %d s", slept, real, secs);
+    result("slept", slept >= secs - 2 && slept <= secs + 60 && real - slept < 2.1 && slept - real < 2.1, why);
+    snprintf(why, sizeof why, "%.3f s for a suspend and resume of %.2f s", mono, real);
+    result("monotonic", mono >= 0 && mono < real - 2, why);
+    snprintf(why, sizeof why, "%.3f s, the wall clock %.3f s", boot1 - boot0, real);
+    result("boottime", near_(boot1 - boot0, real, 0.5), why);
+
+    // A clock at a wrong rate, or one that the host does not feed any more.
+    double m = now_of(CLOCK_MONOTONIC), w = now_of(CLOCK_REALTIME);
+    long c = rtc_s(), c0 = c;
+    while ((c = rtc_s()) == c0 && now_of(CLOCK_MONOTONIC) - m < 5) usleep(1000); // to the edge of a second
+    m = now_of(CLOCK_MONOTONIC); w = now_of(CLOCK_REALTIME);
+    long e = c;
+    while ((e = rtc_s()) < c + 3 && now_of(CLOCK_MONOTONIC) - m < 10) usleep(1000);
+    m = now_of(CLOCK_MONOTONIC) - m; w = now_of(CLOCK_REALTIME) - w;
+    snprintf(why, sizeof why, "RTC %ld s, monotonic %.3f s, wall clock %.3f s", e - c, m, w);
+    result("clock_rate", e - c == 3 && m > 2.8 && m < 3.3 && w > 2.8 && w < 3.3, why);
+
+    double a = now_of(CLOCK_MONOTONIC), across = -1;
+    usleep(200000);
+    a = now_of(CLOCK_MONOTONIC) - a;
+    if (read(tp[0], &across, sizeof across) != sizeof across) across = -1;
+    waitpid(sleeper, NULL, 0);
+    snprintf(why, sizeof why, "200 ms took %.3f s, 4 s across the suspend %.3f s", a, across);
+    result("timers", a >= 0.2 && a < 1 && across >= 4 && across < 9, why);
+
+    int odd = 0;
+    unsigned long long hz = sysconf(_SC_CLK_TCK), most = 0;
+    for (int i = 0; i < 10 && !sr; i++) {
+        if (s1[i] < s0[i]) odd++; else if (s1[i] - s0[i] > most) most = s1[i] - s0[i];
+    }
+    snprintf(why, sizeof why, "%d went back, steal +%lld, the most +%llu ticks", odd, sr ? 0LL : (long long)(s1[7] - s0[7]), most);
+    result("steal", !sr && !odd && most <= (unsigned long long)((real + 2) * hz), why);
+
+    int ok = writer_done(kid, pfd[0], 200, why, sizeof why);
+    result("io_during", ok, why);
+    int c1 = d ? -9 : check_file(old, 42, 256), d2 = write_file(new, 43, 256), c2 = d2 ? -9 : check_file(new, 43, 256);
+    snprintf(why, sizeof why, "before: write=%d check=%d, after: write=%d check=%d", d, c1, d2, c2);
+    result("disk", d == 0 && c1 == 0 && d2 == 0 && c2 == 0, why);
+out:
+    unlink(old); unlink(new); unlink(busy);
+#undef result
+}
+
+static int s3_mode(int secs) {
+    char why[256], b[128];
+    result("s3_offered", rd("/sys/power/state", b, sizeof b) > 0 && strstr(b, "mem") != NULL, b);
+    if (fails) goto out; // no pm.s3=1, or the machine has no S3
+
+    int r = wr("/sys/power/pm_test", "core");
+    if (!r) r = wr("/sys/power/state", "mem");
+    int r2 = wr("/sys/power/pm_test", "none");
+    snprintf(why, sizeof why, "%d %d", r, r2);
+    result("s3_core", r == 0 && r2 == 0, why);
+    if (fails) goto out;
+
+    for (int i = 1; i <= 2; i++) s3_sleep(secs, i);
+out:
+    printf("suspendtest --s3: %s\n", fails ? "FAIL" : "PASS");
+    return fails ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     struct req r = { 0, 300, (uint64_t)(uintptr_t)rep, sizeof rep };
     const char *net = NULL, *dir = "/root";
     if (argc > 1 && !strcmp(argv[1], "--sysfs")) return sysfs_mode();
     if (argc > 1 && !strcmp(argv[1], "--clocks")) return clocks_mode();
+    if (argc > 1 && !strcmp(argv[1], "--s3")) return s3_mode(argc > 2 ? atoi(argv[2]) : 10);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--hold") && i + 1 < argc) r.hold_ms = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--xhci-halt")) r.flags |= 1;
@@ -177,7 +327,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--pci-deep")) r.flags |= 6;
         else if (!strcmp(argv[i], "--net") && i + 1 < argc) net = argv[++i];
         else if (!strcmp(argv[i], "--dir") && i + 1 < argc) dir = argv[++i];
-        else { fprintf(stderr, "usage: suspendtest [--hold MS] [--xhci-halt] [--net IP:PORT] [--dir DIR]\n"); return 2; }
+        else { fprintf(stderr, "usage: suspendtest --s3 [SECONDS] | --clocks | --sysfs | [--hold MS] [--xhci-halt] [--net IP:PORT] [--dir DIR]\n"); return 2; }
     }
     char pa[256], pb[256];
     snprintf(pa, sizeof pa, "%s/.suspendtest-a", dir);
@@ -185,22 +335,8 @@ int main(int argc, char **argv) {
 
     // Writer child: write+fsync rounds until told to stop.
     int pfd[2];
-    if (pipe(pfd)) { perror("pipe"); return 1; }
-    pid_t kid = fork();
-    if (kid == 0) {
-        close(pfd[0]);
-        int rounds = 0, bad = 0;
-        for (int i = 0; i < 200; i++) {
-            if (write_file(pb, i, 16) || check_file(pb, i, 16)) bad++;
-            rounds++;
-            usleep(10000);
-        }
-        char m[64];
-        int n = snprintf(m, sizeof m, "%d %d", rounds, bad);
-        (void)!write(pfd[1], m, n);
-        _exit(0);
-    }
-    close(pfd[1]);
+    pid_t kid = writer(pb, 200, pfd);
+    if (kid < 0) { perror("writer"); return 1; }
     usleep(100000);
 
     long rc = syscall(SYS_reboot, 0xfee1deadu, 672274793u, CMD_PM_TEST, &r);
@@ -210,14 +346,8 @@ int main(int argc, char **argv) {
     snprintf(why, sizeof why, "rc=%ld errno=%d", rc, err);
     result("pm_cycle", rc == 0 && strstr(rep, "cycle complete") != NULL, why);
 
-    char m[64] = {0};
-    int st = 0;
-    ssize_t n = read(pfd[0], m, sizeof m - 1);
-    waitpid(kid, &st, 0);
-    int rounds = 0, bad = -1;
-    if (n > 0) sscanf(m, "%d %d", &rounds, &bad);
-    snprintf(why, sizeof why, "rounds=%d bad=%d", rounds, bad);
-    result("io_during", rounds == 200 && bad == 0, why);
+    int io = writer_done(kid, pfd[0], 200, why, sizeof why);
+    result("io_during", io, why);
     unlink(pb);
 
     int d = write_file(pa, 42, 256);

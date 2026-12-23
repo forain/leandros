@@ -55,10 +55,7 @@ const EFAULT: isize = -14;
 const EOPNOTSUPP: isize = -95;
 const EINVAL: isize = -22;
 
-/// Ctrl-Alt-Del policy (`C_A_D`): true = the kernel reboots at once, false =
-/// init gets SIGINT. Linux boots with it enabled; init normally turns it off.
-/// Nothing generates the key event yet, so this is state only.
-static CAD_ENABLED: AtomicBool = AtomicBool::new(true);
+use tty_server::vt::CAD_ENABLED;
 
 /// `system_state` for the shutdown paths: 0 running, else one of below.
 const SYSTEM_RUNNING:   u8 = 0;
@@ -75,10 +72,23 @@ pub fn shutting_down() -> bool {
     SYSTEM_STATE.load(Ordering::Acquire) != SYSTEM_RUNNING
 }
 
-/// Whether Ctrl-Alt-Del reboots directly (reboot(2) CAD_ON/CAD_OFF).
-#[allow(dead_code)]
-pub fn cad_enabled() -> bool {
-    CAD_ENABLED.load(Ordering::Relaxed)
+/// Ctrl-Alt-Del was pressed on a text console (Linux `ctrl_alt_del`): restart from a thread of its own, or a SIGINT for
+/// init. Task context: the return of some task's system call.
+#[no_mangle]
+extern "C" fn kernel_ctrl_alt_del() {
+    if shutting_down() { return; }
+    if CAD_ENABLED.load(Ordering::Relaxed) {
+        serial_print_str("[POWER] Ctrl-Alt-Del: restart\n");
+        if sched::kthread::spawn("ctrl-alt-del", || { kernel_restart(); }).is_none() {
+            serial_print_str("[POWER] Ctrl-Alt-Del: no thread for the restart\n");
+        }
+        return;
+    }
+    let init = sched::init_pid();
+    if init == 0 { return; }
+    const SIGINT: u32 = 2;
+    serial_print_str("[POWER] Ctrl-Alt-Del: SIGINT to init\n");
+    sched::deliver_signal_process(init, SIGINT, sched::task::SigInfo::KERNEL);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -323,6 +333,26 @@ fn stop_park() -> ! {
     arch_x86_64::power::halt_forever()
 }
 
+/// Wait up to `ns` until every CPU in `want` is parked; the mask of the rest.
+fn wait_parked(want: usize, ns: u64) -> usize {
+    let t0 = sched::monotonic_ns();
+    loop {
+        let rest = want & !PARKED.load(Ordering::Acquire);
+        if rest == 0 || sched::monotonic_ns().saturating_sub(t0) >= ns { return rest; }
+        core::hint::spin_loop();
+    }
+}
+
+/// `stop.fiq=1`: the CPUs in `rest` did not take the stop SGI, so they have interrupts masked. Stop them with the FIQ, which
+/// no lock masks. Returns the mask of those that still run.
+#[cfg(target_arch = "aarch64")]
+fn stop_masked(rest: usize) -> usize {
+    if rest == 0 || !arch_aarch64::gic::stop_fiq() { return rest; }
+    arch_aarch64::exception::FIQ_STOP.store(stop_park as fn() -> ! as usize, Ordering::Release);
+    for i in 0..sched::MAX_CPUS { if rest & (1 << i) != 0 { arch_aarch64::gic::send_stop_fiq(i); } }
+    wait_parked(rest, 50_000_000)
+}
+
 /// The mask of CPUs `0..n` without `me`.
 fn cpus_but(me: usize, n: usize) -> usize {
     const { assert!(sched::MAX_CPUS <= usize::BITS as usize) };
@@ -365,10 +395,10 @@ fn stop_other_cpus() {
     crate::stoptest::stop_sent();
     let want = cpus_but(me, n);
     let t0 = sched::monotonic_ns();
-    while PARKED.load(Ordering::Acquire) & want != want && sched::monotonic_ns().saturating_sub(t0) < 500_000_000 {
-        core::hint::spin_loop();
-    }
-    let got = PARKED.load(Ordering::Acquire) & want;
+    let rest = wait_parked(want, 500_000_000);
+    #[cfg(target_arch = "aarch64")]
+    let rest = stop_masked(rest);
+    let got = want & !rest;
     #[cfg(target_arch = "x86_64")]
     arch_x86_64::idt::NMI_DIVERT.store(0, Ordering::Release);
     crate::console_after_stop();
@@ -388,7 +418,8 @@ fn stop_other_cpus() {
 /// of the CPUs that did not stop. An x86 NMI reaches a CPU whatever it does. On
 /// aarch64 the stop is an SGI; a CPU that waits for a lock with interrupts
 /// masked polls the park hook, and one that spins on anything else masked is
-/// given up on: it takes the pending SGI the moment it unmasks.
+/// given up on: it takes the pending SGI the moment it unmasks. With
+/// `stop.fiq=1` on a GICv3 it is stopped by an FIQ instead.
 pub fn panic_stop_other_cpus() -> usize {
     mm::vheap::disable();
     sched::clock::CLOCK.others_stop();
@@ -420,11 +451,10 @@ pub fn panic_stop_other_cpus() -> usize {
         for i in 0..n { if i != me { unsafe { arch_x86_64::smp::arch_send_nmi(i); } } }
     }
     let want = cpus_but(me, n);
-    let t0 = sched::monotonic_ns();
-    while PARKED.load(Ordering::Acquire) & want != want && sched::monotonic_ns().saturating_sub(t0) < 50_000_000 {
-        core::hint::spin_loop();
-    }
-    want & !PARKED.load(Ordering::Acquire)
+    let rest = wait_parked(want, 50_000_000);
+    #[cfg(target_arch = "aarch64")]
+    let rest = stop_masked(rest);
+    rest
 }
 
 /// Another CPU already reports a panic or a fatal fault: this one is done, for good.

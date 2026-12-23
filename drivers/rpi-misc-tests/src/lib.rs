@@ -669,3 +669,68 @@ mod sdhost_tests {
         assert_eq!(lock_mode(true, true), LockMode::Try);
     }
 }
+
+#[cfg(test)]
+mod sderase_tests {
+    use super::logic::sderase::*;
+
+    /// CSD version 2 with command classes `ccc`, as the response registers hold it.
+    fn csd(version: u32, ccc: u32) -> [u32; 4] { [0, 0, ccc << 12, version << 22] }
+
+    #[test]
+    fn only_a_card_that_says_so_is_erased() {
+        let mut ssr = [0u8; 64];
+        ssr[0] = 0x80; // 4-bit bus
+        ssr[10] = 9 << 4; // 4 MiB
+        assert!(parse(&csd(1, 0x5B5), &ssr).is_some());
+        assert!(parse(&csd(0, 0x5B5), &ssr).is_none(), "byte addressed");
+        assert!(parse(&csd(1, 0x595), &ssr).is_none(), "no class 5");
+        assert!(parse(&csd(1, 0x5B5), &[0; 64]).is_none());
+        assert!(parse(&csd(1, 0x5B5), &[0xFF; 64]).is_none());
+        assert_eq!(parse(&csd(1, 0x5B5), &ssr).unwrap().arg, 0);
+        ssr[24] = 2;
+        assert_eq!(parse(&csd(1, 0x5B5), &ssr).unwrap().arg, 1);
+    }
+
+    #[test]
+    fn the_time_limit_follows_the_card() {
+        let mut ssr = [0u8; 64];
+        (ssr[0], ssr[10]) = (0x80, 9 << 4);
+        // Not told: 250 ms for every unit that is touched.
+        let e = parse(&csd(1, 0x5B5), &ssr).unwrap();
+        assert_eq!((e.timeout_ms(0, 2048), e.max_sectors()), (1000, 2048));
+        assert_eq!(e.timeout_ms(8191, 8192 * 8), 9 * 250);
+        // 15 units in 30 seconds, and 2 seconds more.
+        (ssr[11], ssr[12], ssr[13]) = (0, 15, 30 << 2 | 2);
+        let e = parse(&csd(1, 0x5B5), &ssr).unwrap();
+        assert_eq!((e.timeout_ms(0, 2048), e.max_sectors()), (4000, 2048));
+        assert_eq!(e.timeout_ms(8191, 2048), 6000);
+        // Without a unit the smallest one counts.
+        ssr[10] = 0;
+        assert_eq!(parse(&csd(1, 0x5B5), &ssr).unwrap().max_sectors(), 1024);
+        // DISCARD does not depend on the size.
+        ssr[24] = 2;
+        assert_eq!(parse(&csd(1, 0x5B5), &ssr).unwrap().timeout_ms(0, 2048), 1000);
+    }
+
+    /// Whatever the card says: no command it is given may take longer than the limit, and the time waited is what it asked for.
+    #[test]
+    fn no_command_takes_longer_than_the_limit() {
+        let mut slow = 0;
+        for au in 0..16u8 { for size in [0u8, 1, 2, 15, 255] { for time in 0..=255u8 {
+            let mut ssr = [0u8; 64];
+            (ssr[0], ssr[10], ssr[12], ssr[13]) = (0x80, au << 4, size, time);
+            let Some(e) = parse(&csd(1, 0x5B5), &ssr) else { slow += 1; continue };
+            let n = e.max_sectors();
+            assert!((8..=MAX_SECTORS).contains(&n) && n % 8 == 0);
+            for at in [0u64, 1, 31, 8191, 131_071] {
+                let t = e.timeout_ms(at, n);
+                assert!(t <= LIMIT_MS);
+                if au != 0 && size != 0 && time >> 2 != 0 {
+                    assert!(t as u64 >= (time >> 2) as u64 * 1000 / size as u64 + (time & 3) as u64 * 1000);
+                }
+            }
+        } } }
+        assert!(slow > 0);
+    }
+}

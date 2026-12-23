@@ -380,8 +380,6 @@ fn full_handshake_and_rekey() {
     let new_gtk = [0x33u8; 16];
     let mut ev = sup.on_eapol(&auth.group_msg1(3, 2, &new_gtk));
     assert_eq!(ev.len(), 2);
-    let reply = expect_send(&mut ev);
-    auth.check_reply(&reply, 3, key_info::MIC | key_info::SECURE);
     match ev.remove(0) {
         HsEvent::InstallGtk { key_id, key, .. } => {
             assert_eq!(key_id, 2);
@@ -389,6 +387,8 @@ fn full_handshake_and_rekey() {
         }
         _ => panic!("expected InstallGtk"),
     }
+    let reply = expect_send(&mut ev);
+    auth.check_reply(&reply, 3, key_info::MIC | key_info::SECURE);
 }
 
 #[test]
@@ -432,15 +432,27 @@ fn retransmitted_msg3_is_reacknowledged_without_reinstall() {
 }
 
 #[test]
+fn a_group_key_the_hardware_refused_is_installed_from_the_next_message() {
+    let (mut sup, auth, _) = handshake_to_complete();
+    let new = [0x33u8; 16];
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(3, 2, &new))[..], [HsEvent::InstallGtk { key_id: 2, .. }, HsEvent::Send(_)]));
+    sup.group_key_refused(2);
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(4, 2, &new))[..], [HsEvent::InstallGtk { key_id: 2, .. }, HsEvent::Send(_)]));
+    // Accepted this time, and the key of the handshake was never forgotten.
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(5, 2, &new))[..], [HsEvent::Send(_)]));
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(6, 1, &[0x77; 16]))[..], [HsEvent::Send(_)]));
+}
+
+#[test]
 fn group_key_in_use_is_not_installed_again() {
     let (mut sup, auth, _) = handshake_to_complete();
     let new = [0x33u8; 16];
-    assert!(matches!(sup.on_eapol(&auth.group_msg1(3, 2, &new))[..], [HsEvent::Send(_), HsEvent::InstallGtk { key_id: 2, .. }]));
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(3, 2, &new))[..], [HsEvent::InstallGtk { key_id: 2, .. }, HsEvent::Send(_)]));
     // The AP repeats the message (our answer was lost): an answer only, under any index.
     assert!(matches!(sup.on_eapol(&auth.group_msg1(4, 2, &new))[..], [HsEvent::Send(_)]));
     assert!(matches!(sup.on_eapol(&auth.group_msg1(5, 1, &new))[..], [HsEvent::Send(_)]));
     // The next key is a new one.
-    assert!(matches!(sup.on_eapol(&auth.group_msg1(6, 1, &[0x44; 16]))[..], [HsEvent::Send(_), HsEvent::InstallGtk { key_id: 1, .. }]));
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(6, 1, &[0x44; 16]))[..], [HsEvent::InstallGtk { key_id: 1, .. }, HsEvent::Send(_)]));
 }
 
 #[test]
@@ -450,7 +462,7 @@ fn key_data_must_be_encrypted() {
     let mut m = build_eapol_key(2, 2 | key_info::ACK | key_info::MIC | key_info::SECURE, 16, &rc(3), &[0; 32], &gtk_kde(2, &[0x33; 16]));
     eapol_set_mic(&ptk.kck, &mut m);
     assert!(matches!(sup.on_eapol(&m)[..], [HsEvent::Error("group key data is not encrypted")]));
-    assert!(matches!(sup.on_eapol(&auth.group_msg1(3, 2, &[0x33; 16]))[..], [HsEvent::Send(_), HsEvent::InstallGtk { .. }]));
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(3, 2, &[0x33; 16]))[..], [HsEvent::InstallGtk { .. }, HsEvent::Send(_)]));
 }
 
 #[test]
@@ -534,9 +546,9 @@ fn tkip_group_handshake_installs_32_byte_gtk() {
     let g2 = [0x99u8; 32];
     let mut ev = sup.on_eapol(&auth.group_msg1(3, 2, &g2));
     assert_eq!(ev.len(), 2);
+    assert!(matches!(ev.remove(0), HsEvent::InstallGtk { key_id: 2, ref key, .. } if key[..] == g2[..]));
     let reply = expect_send(&mut ev);
     auth.check_reply(&reply, 3, key_info::MIC | key_info::SECURE);
-    assert!(matches!(ev.remove(0), HsEvent::InstallGtk { key_id: 2, ref key, .. } if key[..] == g2[..]));
     // A CCMP-length GTK is refused on a TKIP-group network.
     let ev = sup.on_eapol(&auth.group_msg1(4, 1, &[0x42u8; 16]));
     assert!(matches!(ev[..], [HsEvent::Error(_)]));
@@ -693,7 +705,7 @@ fn pairwise_rekey_installs_the_new_key_once() {
     let new = auth.ptk.replace(old);
     assert!(matches!(sup.on_eapol(&auth.group_msg1(6, 2, &gtk))[..], [HsEvent::Error(_)]));
     auth.ptk = new;
-    assert!(matches!(sup.on_eapol(&auth.group_msg1(6, 2, &gtk))[..], [HsEvent::Send(_), HsEvent::InstallGtk { key_id: 2, .. }]));
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(6, 2, &gtk))[..], [HsEvent::InstallGtk { key_id: 2, .. }, HsEvent::Send(_)]));
 }
 
 #[test]
@@ -730,7 +742,7 @@ fn message_1_alone_changes_nothing() {
     assert!(matches!(sup.on_eapol(&other)[..], [HsEvent::Send(_)]));
     // The keys in use stay: message 3 repeated, group rekey.
     assert!(matches!(sup.on_eapol(&auth.msg3(3, &[0x77; 16], [0; 8]))[..], [HsEvent::Send(_)]));
-    assert!(matches!(sup.on_eapol(&auth.group_msg1(4, 2, &[0x33; 16]))[..], [HsEvent::Send(_), HsEvent::InstallGtk { .. }]));
+    assert!(matches!(sup.on_eapol(&auth.group_msg1(4, 2, &[0x33; 16]))[..], [HsEvent::InstallGtk { .. }, HsEvent::Send(_)]));
     // An old counter is refused.
     other = build_eapol_key(2, 2 | key_info::TYPE_PAIRWISE | key_info::ACK, 16, &rc(4), &[0x99; 32], &[]);
     assert!(matches!(sup.on_eapol(&other)[..], [HsEvent::Error("message 1 replayed")]));

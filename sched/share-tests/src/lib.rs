@@ -34,6 +34,12 @@ mod tests {
         assert_eq!((s.of(7), s.of(8), s.total()), (0, 1, 1));
         s.sub(7); // nothing left of that user: no change
         assert_eq!((s.of(8), s.total()), (1, 1));
+        for _ in 0..5 { assert!(s.add(7)); }
+        s.sub_n(7, 0);
+        s.sub_n(7, 3);
+        assert_eq!((s.of(7), s.of(8), s.total()), (2, 1, 3));
+        s.sub_n(7, 9); // no more than there are
+        assert_eq!((s.of(7), s.of(8), s.total()), (0, 1, 1));
     }
 
     #[test]

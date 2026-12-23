@@ -130,6 +130,8 @@ pub mod drm_offset;
 pub mod drm_class;
 /// Pure DRM sync-object state (binary + timeline); host-tested in drivers/uapi-tests.
 pub mod syncobj_core;
+/// Commands that make the virtio-gpu resources again after a sleep; host-tested in drivers/uapi-tests.
+pub mod vgpu_replay;
 pub mod hostvis_core;
 pub mod v3d_va_core;
 /// V3D `SUBMIT_CPU` parsing and CPU job byte work; host-tested in drivers/v3d-tests.
@@ -365,10 +367,14 @@ pub mod iostats;
 /// (`blkdev.rs`): virtio disks at boot, USB disks via `blkdev::register` at
 /// any time, partitions scanned from both. On rpi5/raspi4b it stays the
 /// compile-time SD-card path (`blkdev_sdhci.rs` over `sdhci`; no PCI bus
-/// exists on either target). Both expose the same functions.
+/// exists on either target), with the registry behind it for loop devices only. Both expose the same functions.
 #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
 #[path = "blkdev_sdhci.rs"]
 pub mod blkdev;
+/// The runtime registry on such a board: it holds the mounted loop devices only, `blkdev` passes their indices on to it.
+#[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
+#[path = "blkdev.rs"]
+pub mod blkreg;
 #[cfg(not(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci")))]
 pub mod blkdev;
 

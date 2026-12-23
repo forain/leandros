@@ -268,3 +268,62 @@ pub fn parse_ram(d: &[u8]) -> Result<RamCode, FwError> {
         regions,
     })
 }
+
+// ---- country list (CLC) ------------------------------------------------------------
+
+/// `enum { MT7921_CLC_POWER, MT7921_CLC_CHAN, MT7921_CLC_MAX_NUM }`.
+pub const CLC_POWER: u8 = 0;
+pub const CLC_MAX_NUM: u8 = 2;
+const CLC_HDR_LEN: usize = 16;
+const CLC_RULE_HDR_LEN: usize = 6;
+
+/// One `struct mt7921_clc`: a list of per-country rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClcList<'a> {
+    pub idx: u8,
+    /// `type`: bit 0 is the chip package the power list is for.
+    pub kind: u8,
+    pub data: &'a [u8],
+}
+
+/// One `struct mt7921_clc_rule`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClcRule<'a> {
+    pub alpha2: [u8; 2],
+    pub kind: [u8; 2],
+    pub data: &'a [u8],
+}
+
+/// The lists in the RAM file's CLC region. Ends at the first length that does not fit.
+pub fn clc_lists(blob: &[u8]) -> impl Iterator<Item = ClcList<'_>> {
+    let mut rest = blob;
+    core::iter::from_fn(move || {
+        if rest.len() < CLC_HDR_LEN {
+            return None;
+        }
+        let len = le32(rest, 0) as usize;
+        if len < CLC_HDR_LEN || len > rest.len() {
+            return None;
+        }
+        let (l, r) = rest.split_at(len);
+        rest = r;
+        Some(ClcList { idx: l[4], kind: l[7], data: &l[CLC_HDR_LEN..] })
+    })
+}
+
+/// The rules of one list (`__mt7921_mcu_set_clc`: the last 16 bytes or fewer are padding).
+pub fn clc_rules(data: &[u8]) -> impl Iterator<Item = ClcRule<'_>> {
+    let mut rest = data;
+    core::iter::from_fn(move || {
+        if rest.len() <= 16 {
+            return None;
+        }
+        let end = CLC_RULE_HDR_LEN + u16::from_le_bytes([rest[4], rest[5]]) as usize;
+        if end > rest.len() {
+            return None;
+        }
+        let (r, more) = rest.split_at(end);
+        rest = more;
+        Some(ClcRule { alpha2: [r[0], r[1]], kind: [r[2], r[3]], data: &r[CLC_RULE_HDR_LEN..] })
+    })
+}

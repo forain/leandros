@@ -427,7 +427,8 @@ pub struct Task {
     pub poll_deadline: u64,
     /// Non-zero while this task is parked until a CLOCK_REALTIME instant
     /// (FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME, clock_nanosleep(CLOCK_REALTIME,
-    /// TIMER_ABSTIME)): that instant, in wall-clock ns. A clock step
+    /// TIMER_ABSTIME)), or one of CLOCK_TAI or CLOCK_BOOTTIME (`crate::WAIT_TAI`,
+    /// `crate::WAIT_BOOTTIME`): that instant, in ns of its clock. A clock step
     /// re-translates `poll_deadline` from it (`realtime_waiters_clock_was_set`).
     /// Set and cleared by the waiter itself, under RUN_QUEUE, around its park.
     pub rt_wait: u64,

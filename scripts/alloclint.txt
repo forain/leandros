@@ -1,12 +1,12 @@
-kernel 74
+kernel 72
 sched 2
 ipc 0
-servers/vfs 140
+servers/vfs 138
 servers/net 40
-servers/fscore 38
+servers/fscore 33
 servers/fuse 4
 servers/memfs 8
-servers/overlay 9
+servers/overlay 6
 servers/tty 2
 servers/drm 0
-drivers 273
+drivers 269

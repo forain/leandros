@@ -78,6 +78,8 @@ pub(super) fn create(vm: &Arc<Vm>, pid: u32, id: usize) -> isize {
         // `enable_mte` holds this lock while it checks for vCPUs: pick up the final `mte` here.
         if let Some(hw) = v.arch.lock().hw_mut() { hw.mte.en = vm.mte() as u64; }
         t[id] = Some(Arc::downgrade(&v));
+        #[cfg(target_arch = "x86_64")]
+        if let Some(s) = &vm.arch.smm { s.vcpus.lock()[id] = Some(Arc::downgrade(&v)); }
     }
     install(pid, K_VCPU, next_serial(), Obj::Vcpu(v))
 }

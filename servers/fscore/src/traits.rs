@@ -156,6 +156,9 @@ pub trait InodeOps {
     /// checking (`FsFeatures::NOPERM`): `mask` is `MAY_*` (R_OK|W_OK|X_OK bits). A filesystem without
     /// such a call answers `Ok(())`.
     fn remote_access(&self, _ino: Ino, _mask: u32, _cx: &Cx) -> R<()> { Ok(()) }
+    /// May the caller cut or extend this file by its path? Asked for a filesystem that does its own permission checking, where nothing is
+    /// opened for it. `Ok(())`: the change itself is refused if need be (FUSE without `default_permissions`, as on Linux).
+    fn may_truncate(&self, _ino: Ino, _cx: &Cx) -> R<()> { Ok(()) }
     fn link(&self, ino: Ino, dir: Ino, name: &[u8], cx: &Cx) -> R<Entry>;
     fn unlink(&self, dir: Ino, name: &[u8], rmdir: bool, cx: &Cx) -> R<()>;
     fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()>;
@@ -226,7 +229,8 @@ pub trait FileOps {
     fn fsync(&self, ino: Ino, fh: Fh, datasync: bool) -> R<()>;
     /// REMOTE file systems: where a new open file of `ino` starts to look for write-back errors, and the one recorded since
     /// `since`, once (`ErrSeq::sample` / `check`). For a file system whose server may give several open files one handle, so
-    /// that `fsync` cannot tell them apart. Defaults: `fsync` reports them all.
+    /// that `fsync` cannot tell them apart: its `fsync` then keeps quiet about them, and whoever calls it asks here afterwards.
+    /// Defaults: `fsync` reports them all.
     fn late_sample(&self, _ino: Ino) -> u32 { 0 }
     fn late_error(&self, _ino: Ino, _since: &mut u32) -> R<()> { Ok(()) }
     fn fallocate(&self, _ino: Ino, _mode: u32, _off: u64, _len: u64) -> R<()> { Err(EOPNOTSUPP) }
@@ -251,7 +255,7 @@ pub trait FileOps {
     /// msync(MS_ASYNC): start write-back of the dirty mapped pages of `ino`. Reports no error and consumes no handle's
     /// writeback-error sample (the error stays for a later fsync / MS_SYNC / close). Default: nothing to start.
     fn flush_pages(&self, _ino: Ino) {}
-    /// A DIRECT_IO file is about to be mapped privately: its cached pages go (dirty ones are written first), so that the
+    /// A DIRECT_IO file is about to be mapped: its cached pages go (dirty ones are written first), so that the
     /// mapping's faults read what the file holds now.
     fn map_direct(&self, _ino: Ino) {}
     /// Write through an open handle (`src` is kernel or user memory). Only with `trait_mutations`.

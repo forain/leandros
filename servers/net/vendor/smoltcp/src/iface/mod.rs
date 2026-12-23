@@ -13,6 +13,7 @@ mod route;
 mod rpl;
 mod socket_meta;
 mod socket_set;
+mod stats;
 
 mod packet;
 
@@ -25,5 +26,7 @@ pub use self::interface::{Config, Interface, InterfaceInner as Context};
 pub use self::route::{Route, RouteTableFull, Routes};
 // LEANDROS: neighbor cache counters (/proc/net/nic `neighbor:` line).
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-pub use self::neighbor::NEIGHBOR_STATS;
+pub use self::neighbor::{Neigh, NEIGHBOR_STATS};
+// LEANDROS: counters of an interface (/proc/net/snmp, netstat).
+pub use self::stats::{IpStat, Stats, TcpStat};
 pub use self::socket_set::{SocketHandle, SocketSet, SocketStorage};

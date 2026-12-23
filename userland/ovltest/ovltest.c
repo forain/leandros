@@ -755,6 +755,21 @@ static long pcnt(const char *name)
     ssize_t n = read(fd, buf, sizeof buf - 1); close(fd); if (n <= 0) return -1; buf[n] = 0;
     char *k = strstr(buf, name); return k ? atol(k + strlen(name)) : -1;
 }
+/* This program as `rel`, and its exit status when it is run to do nothing. */
+static void copy_prog(const char *rel)
+{
+    static char b[65536]; char p[256]; ssize_t n; P(p, sizeof p, rel);
+    int in = open("/proc/self/exe", O_RDONLY), out = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    if (in >= 0 && out >= 0) while ((n = read(in, b, sizeof b)) > 0) if (write(out, b, n) != n) break;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+}
+static int run_prog(const char *path)
+{
+    int st = 0; pid_t pid = fork();
+    if (pid == 0) { execl(path, path, "noop", (char *)NULL); _exit(100); }
+    return pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
 static void group_S(const char *tag)
 {
     char c[NAME_N], p[256], q[256], b[64];
@@ -782,6 +797,13 @@ static void group_S(const char *tag)
         }
         um(); return;
     }
+    /* 0: a program is run from the layer's pages, also after the file was replaced by a copy in the upper layer */
+    copy_prog("L1/prog");
+    { long r0 = pcnt("ovl_map_redirect "); P(p, sizeof p, "M/prog");
+      T("exec", run_prog(p) == 0);
+      T("exec_layer_pages", r0 >= 0 && pcnt("ovl_map_redirect ") > r0);
+      T("exec_copied_up", chmod(p, 0700) == 0 && exists("U/prog") && run_prog(p) == 0);
+      P(p, sizeof p, "U/prog"); T("exec_upper_path", run_prog(p) == 0); }
     long red0 = pcnt("ovl_map_redirect ");
     /* 1: store through a shared mapping of an O_RDWR fd; read(2) sees it at once */
     P(p, sizeof p, "M/sm"); int fd = open(p, O_RDWR); T("smap_open", fd >= 0);
@@ -869,6 +891,15 @@ static void group_S(const char *tag)
 
 
 /* ---- redirect_dir=on (lane ovlwrite): rename of a merged/lower directory records overlay.redirect ---- */
+/* U, with what was renamed on it, as a lower layer above L1; `up`: a new upper layer on top. */
+static int upper_as_lower(int up)
+{
+    char o[1400], l1[256], u[256], u2[256], w2[256];
+    P(l1, sizeof l1, "L1"); P(u, sizeof u, "U"); P(u2, sizeof u2, "U2"); P(w2, sizeof w2, "W2");
+    int n = snprintf(o, sizeof o, "lowerdir=%s:%s%s", u, l1, RDIR);
+    if (up) snprintf(o + n, sizeof o - n, ",upperdir=%s,workdir=%s", u2, w2);
+    return mnt(o);
+}
 static int xattr_is(const char *rel, const char *name, const char *want)
 {
     char p[256], v[256]; P(p, sizeof p, rel);
@@ -902,6 +933,22 @@ static void group_D(const char *tag)
     { struct stat sb; P(p, sizeof p, "M/good"); T("good_redirect", UX ? lstat(p, &sb) == -1 && errno == EPERM : content_is("M/good/f", "af")); }
     T("opaque_redirect", exists("M/opq") && absent("M/opq/f"));
     um();
+    /* the same directories in a lower layer */
+    if (!UX) {
+        struct stat sb;
+        T("lower_mount", upper_as_lower(0) == 0);
+        P(p, sizeof p, "M/bad"); T("lower_bad_redirect", lstat(p, &sb) == -1 && errno == EACCES);
+        T("lower_good_redirect", content_is("M/good/f", "af") && content_is("M/good/sub/g", "ag"));
+        T("lower_opaque_redirect", exists("M/opq") && absent("M/opq/f"));
+        um();
+    } else {
+        char l1[256], u[256], o[700]; struct stat sb; P(l1, sizeof l1, "L1"); P(u, sizeof u, "U");
+        snprintf(o, sizeof o, "lowerdir=%s:%s,userxattr", u, l1);
+        T("lower_mount", mnt(o) == 0);
+        P(p, sizeof p, "M/good"); T("lower_good_redirect", lstat(p, &sb) == -1 && errno == EPERM);
+        T("lower_opaque_redirect", exists("M/opq") && absent("M/opq/f"));
+        um();
+    }
     P(p, sizeof p, "U/bad"); rmdir(p); P(p, sizeof p, "U/good"); rmdir(p); P(p, sizeof p, "U/opq"); rmdir(p);
     if (UX) {
         RDIR = ",redirect_dir=on"; T("ux_on_einval", rw_mount(0) != 0 && errno == EINVAL);
@@ -959,6 +1006,28 @@ static void group_D(const char *tag)
     RDIR = ",redirect_dir=nofollow";
     T("nofollow_mount", rw_mount(0) == 0);
     { struct stat sb; P(p, sizeof p, "M/inner_out"); T("nofollow_not_followed", lstat(p, &sb) == -1 && errno == EPERM); }
+    um();
+    /* the upper layer becomes a lower one, as an image layer does: the renamed directories stay whole */
+    T("lower_nofollow_mount", upper_as_lower(0) == 0);
+    { struct stat sb; P(p, sizeof p, "M/inner_out"); T("lower_nofollow", lstat(p, &sb) == -1 && errno == EPERM); }
+    um();
+    RDIR = "";
+    T("lower_renamed_mount", upper_as_lower(0) == 0);
+    T("lower_renamed", content_is("M/inner_out/k", "tk") && absent("M/top/inner") && content_is("M/a/f", "af+") && content_is("M/a/new", "nw")
+        && content_is("M/a/sub2/g", "ag") && absent("M/a/sub"));
+    T("lower_renamed_listing", has_name("M/inner_out", "k", &n) == 1 && n == 3 && has_name("M/a", "sub2", &n) == 1 && n == 5);
+    um();
+    /* renamed again over that */
+    mkd("U2"); mkd("W2");
+    RDIR = ",redirect_dir=on";
+    T("lower_again_mount", upper_as_lower(1) == 0);
+    P(p, sizeof p, "M/inner_out"); P(q, sizeof q, "M/again");
+    T("lower_again_rename", rename(p, q) == 0 && content_is("M/again/k", "tk") && absent("M/inner_out") && xattr_is("U2/again", RX, "/inner_out"));
+    P(p, sizeof p, "M/a/sub2"); P(q, sizeof q, "M/again/sub3");
+    T("lower_again_nested", rename(p, q) == 0 && content_is("M/again/sub3/g", "ag") && absent("M/a/sub2") && absent("M/a/sub"));
+    um();
+    T("lower_again_remount", upper_as_lower(1) == 0 && content_is("M/again/k", "tk") && content_is("M/again/sub3/g", "ag") && absent("M/inner_out")
+        && absent("M/top/inner"));
     um();
     RDIR = "";
 #undef T
@@ -1164,6 +1233,8 @@ static void group_K(const char *tag)
 #define FD_SZ 32
 /* f_sh[0]: "slow" files may be read. f_sh[1]: reads of them that came so far. */
 static volatile int *f_sh;
+/* "other" has the marks of a metadata-only copy (trusted.overlay.*); set before the fork. */
+static int f_marks;
 static const char *const f_names[] = { "who", "hang", "slow", "slow2", "other" };     /* nodes 2.. */
 /* Root: "who" (a read answers "<uid> <pid> <requests so far with a uid other than 0>"; LOOKUPs do not
  * count, Linux revalidates a name as the caller), "hang" (reads are never answered), "slow" and "slow2" (reads are answered
@@ -1209,6 +1280,14 @@ static void f_daemon(int fd)
         case 28: { uint64_t off; memcpy(&off, (uint8_t *)(h + 1) + 8, 8);     /* READDIR */
             if (off) break;
             P8(0, 2); P8(8, 1); P4(16, 3); P4(20, 8); memcpy(b + 24, "who", 3); len = 32; break; }
+        case 22: {                                                    /* GETXATTR */
+            if (!f_marks) { err = -ENOSYS; break; }
+            uint32_t sz; memcpy(&sz, h + 1, 4); const char *nm = (char *)(h + 1) + 8, *v = NULL;
+            if (h->node == 6 && !strcmp(nm, "trusted.overlay.metacopy")) v = "";
+            if (h->node == 6 && !strcmp(nm, "trusted.overlay.redirect")) v = "/who";
+            if (!v) { err = -ENODATA; break; }
+            if (!sz) { P4(0, strlen(v)); len = 8; break; }
+            len = strlen(v); memcpy(b, v, len); break; }
         case 17: P4(40, 4096); P4(44, 255); P4(48, 4096); len = 80; break;    /* STATFS */
         case 18: case 29: case 25: break;                             /* RELEASE RELEASEDIR FLUSH */
         case 2: case 42: case 36: continue;                           /* FORGET BATCH_FORGET INTERRUPT */
@@ -1680,6 +1759,108 @@ static int esc_child(uid_t uid)
     P(q, sizeof q, "U/dev"); if (lstat(q, &sb) == 0) return 11;
     return 0;
 }
+/* Root of the initial namespace, in the mount namespace of a user's own overlay: the layers are changed with the rights of that
+ * user, whoever asks (Linux `ovl_override_creds`). */
+static int user_mount_child(uid_t uid, int ready, int go)
+{
+    char p[256], o[1200], c;
+    if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid) || prctl(PR_SET_DUMPABLE, 1)) return 1;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 2;
+    snprintf(p, sizeof p, "0 %u 1\n", uid);
+    if (wr_str("/proc/self/uid_map", p) || wr_str("/proc/self/setgroups", "deny") || wr_str("/proc/self/gid_map", p)) return 3;
+    snprintf(o, sizeof o, "lowerdir=%s/L1,upperdir=%s/U,workdir=%s/W,userxattr", B, B, B);
+    if (mount("overlay", MPT, "overlay", 0, o)) return 4;
+    if (write(ready, "r", 1) != 1) return 5;
+    return read(go, &c, 1) < 0 ? 6 : 0; /* until the parent closes its end */
+}
+static int entered_child(pid_t mounter)
+{
+    char p[256]; struct stat sb;
+    snprintf(p, sizeof p, "/proc/%d/ns/mnt", mounter);
+    int fd = open(p, O_RDONLY); if (fd < 0 || setns(fd, CLONE_NEWNS)) return 1;
+    close(fd);
+    if (!content_is("M/theirs/x", "t") || !content_is("M/own/x", "o")) return 2;
+    P(p, sizeof p, "M/theirs/x"); errno = 0;
+    if (unlink(p) != -1 || errno != EACCES) return 3;
+    if (lstat(p, &sb)) return 4;
+    P(p, sizeof p, "M/own/x"); if (unlink(p) || !absent("M/own/x")) return 5;
+    return 0;
+}
+static int entered(void)
+{
+    int a[2], b[2], r; char c;
+    if (pipe(a)) return 20;
+    if (pipe(b)) { close(a[0]); close(a[1]); return 20; }
+    pid_t m = fork();
+    if (m == 0) { close(a[0]); close(b[1]); _exit(user_mount_child(1000, a[1], b[0])); }
+    close(a[1]); close(b[0]);
+    r = m > 0 && read(a[0], &c, 1) == 1 ? 0 : 21;
+    if (r == 0) { pid_t e = fork(); if (e == 0) _exit(entered_child(m)); r = k_status(e); }
+    close(b[1]); close(a[0]);
+    int s = k_status(m);
+    return r ? r : s ? 30 + s : 0;
+}
+/* A user's overlay of lower layers only, without userxattr. Its marks would be trusted.overlay.*, which that user may not read:
+ * the layers' marks do not exist for this mount (Linux), whatever file system the layer is on. */
+static int marks_child(uid_t uid, const char *layer, int fuse)
+{
+    char p[256], o[1200]; struct stat sb;
+    if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid) || prctl(PR_SET_DUMPABLE, 1)) return 1;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 2;
+    snprintf(p, sizeof p, "0 %u 1\n", uid);
+    if (wr_str("/proc/self/uid_map", p) || wr_str("/proc/self/setgroups", "deny") || wr_str("/proc/self/gid_map", p)) return 3;
+    snprintf(o, sizeof o, "lowerdir=%s/%s:%s/L1", B, layer, B);
+    if (mount("overlay", MPT, "overlay", 0, o)) { printf("# marks mount: errno=%d\n", errno); return 4; }
+    if (!content_is("M/mv", "mv-data")) return 5; /* of the layer below */
+    if (fuse) {
+        char want[FD_SZ + 1]; memset(want, 'd', FD_SZ); want[FD_SZ] = 0;
+        P(p, sizeof p, "M/other"); if (stat(p, &sb) || sb.st_size != FD_SZ) return 6;
+        return content_is("M/other", want) ? 0 : 7;
+    }
+    if (!content_is("M/f", "0123456789")) return 8;                                    /* metacopy, and a redirect to /mv */
+    if (!content_is("M/mvd/own", "o") || !content_is("M/mvd/z", "z") || !absent("M/mvd/x")) return 9;    /* redirect to /d */
+    if (!content_is("M/e/new", "n") || !content_is("M/e/y", "ey")) return 10;          /* opaque */
+    if (!exists("M/cd/k")) return 11;                                                  /* a whiteout stored as a file */
+    return 0;
+}
+static int marks_run(const char *layer, int fuse) { pid_t pid = fork(); if (pid == 0) _exit(marks_child(1000, layer, fuse)); return k_status(pid); }
+static void marks(const char *tag)
+{
+    char c[NAME_N], p[256], o[1200]; int r, fd;
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_Z_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+#define X(rel, name, v) (P(p, sizeof p, rel), setxattr(p, "trusted.overlay." name, v, strlen(v), 0) == 0)
+    build_rw_tree();
+    mkd("A"); mkf("A/f", "0123456789"); mkd("A/mvd"); mkf("A/mvd/own", "o"); mkd("A/e"); mkf("A/e/new", "n"); mkd("A/cd"); mkf("A/cd/k", "");
+    T("marks_set", X("A/f", "metacopy", "") && X("A/f", "redirect", "/mv") && X("A/mvd", "redirect", "/d") && X("A/e", "opaque", "y")
+        && X("A/cd", "opaque", "x") && X("A/cd/k", "whiteout", "y"));
+    /* they count for root */
+    snprintf(o, sizeof o, "lowerdir=%s/A:%s/L1", B, B);
+    T("marks_root_mount", mnt(o) == 0);
+    { struct stat sb; P(p, sizeof p, "M/f"); T("marks_root_metacopy", lstat(p, &sb) == -1 && errno == EPERM); }
+    T("marks_root", content_is("M/mvd/x", "dx") && absent("M/mvd/z") && absent("M/e/y") && absent("M/cd/k"));
+    um();
+    r = marks_run("A", 0); if (r) printf("# marks, user: step %d\n", r);
+    T("ns_user_marks_ignored", r == 0);
+    /* a layer on FUSE */
+    mkd("F");
+    mknod("/dev/fuse", S_IFCHR | 0666, makedev(10, 229));
+    fd = open("/dev/fuse", O_RDWR); T("marks_open_dev_fuse", fd >= 0); if (fd < 0) return;
+    f_marks = 1; pid_t dp = fork(); if (dp == 0) f_daemon(fd);
+    f_marks = 0;
+    snprintf(o, sizeof o, "fd=%d,rootmode=40000,user_id=0,group_id=0,allow_other", fd);
+    P(p, sizeof p, "F"); T("marks_mount_fuse", mount("ovlf", p, "fuse.ovlf", 0, o) == 0);
+    close(fd);
+    snprintf(o, sizeof o, "lowerdir=%s/F:%s/L1", B, B);
+    T("marks_fuse_root_mount", mnt(o) == 0);
+    { struct stat sb; P(p, sizeof p, "M/other"); T("marks_fuse_root_metacopy", lstat(p, &sb) == -1 && errno == EPERM); }
+    um();
+    r = marks_run("F", 1); if (r) printf("# marks on FUSE, user: step %d\n", r);
+    T("ns_user_marks_ignored_fuse", r == 0);
+    if (dp > 0) { kill(dp, SIGKILL); waitpid(dp, NULL, 0); }
+    P(p, sizeof p, "F"); if (umount(p)) umount2(p, MNT_DETACH);
+#undef X
+#undef T
+}
 static void group_Z(const char *tag)
 {
     char c[NAME_N], p[256], o[2400], l1[256], u[256], w[256]; struct stat sb;
@@ -1748,6 +1929,12 @@ static void group_Z(const char *tag)
     P(p, sizeof p, "L1/dev"); mknod(p, S_IFCHR | 0600, makedev(1, 3));
     P(p, sizeof p, "U"); lchown(p, 1000, 1000); P(p, sizeof p, "W"); lchown(p, 1000, 1000);
     { int r; pid_t pid = fork(); if (pid == 0) _exit(esc_child(1000)); r = k_status(pid); if (r) printf("# ns_escape: step %d\n", r); T("ns_user_no_escape", r == 0); }
+    build_rw_tree();
+    P(p, sizeof p, "U"); lchown(p, 1000, 1000); P(p, sizeof p, "W"); lchown(p, 1000, 1000);
+    mkd("U/theirs"); mkf("U/theirs/x", "t"); mkd("U/own"); mkf("U/own/x", "o");
+    P(p, sizeof p, "U/own"); lchown(p, 1000, 1000); P(p, sizeof p, "U/own/x"); lchown(p, 1000, 1000);
+    { int r = entered(); if (r) printf("# ns_entered: step %d\n", r); T("ns_user_entered_by_root", r == 0);
+      T("ns_user_entered_layers", exists("U/theirs/x") && absent("U/own/x")); }
     for (int i = 0; i < 2; i++) {
         uid_t uid = i ? 1000 : 0;
         build_rw_tree();
@@ -1773,6 +1960,7 @@ static void group_Z(const char *tag)
       T("inside_own_lower", ok && lstat(t, &sb) == -1 && (errno == ENOENT || errno == ELOOP));
       P(t, sizeof t, "L1/m"); if (ok && umount(t)) umount2(t, MNT_DETACH); }
 #undef T
+    marks(tag);
 }
 
 /* remount,ro and back: refused while a file is open for writing, then nothing on the mount can be changed, then everything again */
@@ -1960,6 +2148,7 @@ int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc >= 3 && !strcmp(argv[1], "maphold")) return maphold(argv[2]);
+    if (argc == 2 && !strcmp(argv[1], "noop")) return 0;
     if (getenv("OVLBENCH")) return ovlbench();
     if (geteuid() != 0) { printf("SKIP: not root\n"); return 0; }
     kernel_selftest();

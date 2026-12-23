@@ -8,7 +8,8 @@ use spin::Mutex;
 use core::sync::atomic::Ordering;
 // Kernel APIs come through `kenv` so the same source builds as a module (kmod-kapi shim).
 use crate::kenv::pci::{PciDevice, find_all_devices, pci_read_config_8, pci_read_config_16, pci_read_config_32, pci_write_config_16};
-use crate::kenv::{irq, mm, sched};
+use crate::kenv::{irq, mm, pm, sched};
+use leandros_lib::virtio_state::{self, VirtioState};
 use crate::virtio::bar64;
 #[cfg(target_arch = "aarch64")]
 use crate::virtio::find_isr;
@@ -216,6 +217,8 @@ struct VirtioNetDevice {
     tx_free: u32,
     /// The TX slot a descriptor id carries (valid while in flight).
     tx_desc_slot: [u8; 256],
+    /// Set from the suspend to the end of the resume: the device is not touched, frames are dropped.
+    asleep: Option<VirtioState>,
 }
 
 /// Frames in flight on the TX queue. `send_packet` returns once the frame is
@@ -381,6 +384,7 @@ impl VirtioNetDevice {
             tx_req_phys: mm::buddy::alloc(4)?,
             tx_free: u32::MAX,
             tx_desc_slot: [0; 256],
+            asleep: None,
         };
 
         for i in 0..nbufs {
@@ -405,6 +409,7 @@ impl VirtioNetDevice {
     /// The link state, re-read from the device at most every `LINK_POLL_NS`.
     fn link_up(&mut self) -> bool {
         if !self.has_status { return true; }
+        if self.asleep.is_some() { return self.link; }
         let now = sched::monotonic_ns();
         if self.link_read_ns != 0 && now.saturating_sub(self.link_read_ns) < LINK_POLL_NS {
             return self.link;
@@ -453,7 +458,7 @@ impl VirtioNetDevice {
     }
 
     fn send_packet(&mut self, buf: &[u8]) -> bool {
-        if buf.len() > 1514 || self.hdr_len + buf.len() > TX_SLOT_BYTES {
+        if self.asleep.is_some() || buf.len() > 1514 || self.hdr_len + buf.len() > TX_SLOT_BYTES {
             return false;
         }
         self.reclaim_tx();
@@ -480,6 +485,7 @@ impl VirtioNetDevice {
     }
 
     fn poll_receive(&mut self, packet_buf: &mut [u8]) -> Option<usize> {
+        if self.asleep.is_some() { return None; }
         unsafe {
             let q = &mut self.rx_queue;
             let used_idx = core::ptr::addr_of!((*q.used).idx).read_volatile();
@@ -530,11 +536,62 @@ impl VirtioNetDevice {
 
     /// Flush the deferred RX doorbell; true when a frame is already waiting.
     fn rx_rearm(&mut self) -> bool {
+        if self.asleep.is_some() { return false; }
         self.flush_rx_notify();
         let q = &self.rx_queue;
         let used_idx = unsafe { core::ptr::addr_of!((*q.used).idx).read_volatile() };
         used_idx != q.last_used_idx
     }
+}
+
+impl VirtioNetDevice {
+    /// After the wake: true when the device was reset and is set up again, false when it had kept its state.
+    fn resume(&mut self) -> Result<bool, ()> {
+        let Some(s) = self.asleep else { return Ok(false) };
+        let cfg = self.common_cfg as usize;
+        unsafe {
+            if virtio_state::lost(cfg) {
+                if !virtio_state::reset(cfg) || !s.restore(cfg) { return Err(()); }
+                // Every receive buffer goes back to the device; frames that were being sent are lost.
+                let q = &mut self.rx_queue;
+                virtio_state::ring_restart(q.avail as *mut u8, q.used as *mut u8, q.size.min(RX_BUFS as u16));
+                q.last_used_idx = 0;
+                self.rx_unnotified = 0;
+                let q = &mut self.tx_queue;
+                virtio_state::ring_restart(q.avail as *mut u8, q.used as *mut u8, 0);
+                q.last_used_idx = 0;
+                for i in 0..q.size { (*q.desc.add(i as usize)).next = if i + 1 < q.size { i + 1 } else { 0xFFFF }; }
+                q.free_head = 0;
+                q.num_free = q.size;
+                self.tx_free = u32::MAX;
+                self.link_read_ns = 0;
+                virtio_state::start(cfg);
+                self.asleep = None;
+                self.notify_rx();
+                return Ok(true);
+            }
+        }
+        self.asleep = None;
+        Ok(false)
+    }
+}
+
+static SLEEP: pm::SleepOps = pm::SleepOps { name: "virtio-net", phase: pm::pm_phase::NET, suspend, resume };
+
+fn suspend() -> Result<&'static str, &'static str> {
+    for d in DEVICES.lock().iter_mut().flatten() {
+        if d.asleep.is_none() { d.asleep = Some(unsafe { VirtioState::save(d.common_cfg as usize) }); }
+    }
+    Ok("quiet")
+}
+
+fn resume() -> Result<&'static str, &'static str> {
+    let (mut again, mut bad) = (false, false);
+    for d in DEVICES.lock().iter_mut().flatten() {
+        match d.resume() { Ok(r) => again |= r, Err(()) => bad = true }
+    }
+    if bad { Err("a device does not take its setup back; it stays silent") }
+    else if again { Ok("set up again after a reset") } else { Ok("state kept") }
 }
 
 static DEVICES: Mutex<[Option<VirtioNetDevice>; MAX_NET_DEVICES]> =
@@ -655,6 +712,7 @@ pub fn init() {
     }
 
     *cnt = found;
+    if found > 0 { pm::register_sleep(&SLEEP); }
 }
 
 /// Link state of device `dev_idx` (always up without VIRTIO_NET_F_STATUS).

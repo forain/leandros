@@ -31,6 +31,8 @@ impl PageStore for KStore {
         // User-class gate: a read/fault/write fill never drains the reserve (refused -> uncached / NoRoom).
         let n = mm::buddy::user_budget(n);
         if n == 0 { return (0, 0); }
+        // The pages are charged to the caller's cgroup, which may have room for fewer (`memcg=1`).
+        mm::memcg::alloc_run(n, |n| {
         let mut order = 0usize;
         while (1usize << order) < n { order += 1; }
         loop {
@@ -43,6 +45,7 @@ impl PageStore for KStore {
             if order == 0 { return (0, 0); }
             order -= 1;
         }
+        })
     }
     fn free_run(&self, base: usize, n: usize) { for i in 0..n { mm::buddy::free(base + i * PG, 0); } }
     fn end_fill(&self, key: u64, token: u32, pg: u64, frames: &[usize], valid: usize) -> usize {
@@ -114,7 +117,8 @@ impl PageStore for KStore {
     fn oom_stall(&self) -> bool {
         // The OOM policy switches tasks: never under a spin lock or with interrupts off.
         if !sched::irqctx::can_sleep() || sched::signal::fatal_signal_pending() { return false; }
-        sched::oom::on_fault_oom()
+        // The limit of the caller's cgroup first: the machine may have plenty.
+        sched::oom::refused_by_limit().unwrap_or_else(sched::oom::on_fault_oom)
     }
     fn copy_to(&self, dst: *mut u8, src: *const u8, len: usize) -> usize {
         // SAFETY: the caller's pointers; `copy_raw` survives a faulting user side.
@@ -145,6 +149,12 @@ impl OomWait {
     pub fn again(&mut self) -> bool {
         let now = KSTORE.now_ns();
         if self.end == 0 { self.end = now + 5_000_000_000; }
+        // The limit of the caller's cgroup, not the machine's memory: that cgroup has to make room.
+        if let Some(more) = sched::oom::refused_by_limit() {
+            if !more || now > self.end { return false; }
+            KSTORE.wait();
+            return true;
+        }
         // Memory may come back between the refusal and this test, so a few such rounds are retried.
         if mm::buddy::below_reserve(64) { self.unshort = 0; } else { self.unshort += 1; }
         if self.unshort > 16 || now > self.end || !KSTORE.oom_stall() { return false; }
@@ -164,6 +174,18 @@ fn unmap_range(key: u64, first: u64, last: u64) {
 pub fn remote_store_waits(port: u32) -> bool {
     let max = crate::filemap::remote_dirty_max(&KSTORE);
     KSTORE.dirty_pages() >= max && crate::fast::key_range_of_port(port).map_or(false, |(lo, hi)| KSTORE.dirty_in(lo, hi) >= max)
+}
+/// Has a store to a clean page of a shared mapping of a file on that mount to ask [`remote_store`] first? Also when the mount is
+/// read-only by now (the mapping is older than the remount) or gone: nobody would write the page. (As above: no sleep.)
+pub fn remote_store_asks(port: u32) -> bool {
+    remote_store_waits(port) || crate::serve::get(port).map_or(true, |s| s.is_ro())
+}
+/// May the store go on? 0, or -EROFS or -EIO, the store's SIGBUS. Sleeps as `remote_store_wait` does.
+pub fn remote_store(port: u32) -> isize {
+    let ro = || match crate::serve::get(port) { Some(s) if s.is_ro() => -30, Some(_) => 0, None => -5 };
+    match ro() { 0 => {} e => return e }
+    remote_store_wait(port);
+    ro()
 }
 /// The first store to a clean page of a shared mapping sends pages and waits until there is room, the mount is gone or the
 /// process ends. Always 0: the store may go on.

@@ -137,6 +137,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_cow_isolation() { failures += 1; }
     if !test_cow_kernel_write() { failures += 1; }
     if !test_madv_dontfork() { failures += 1; }
+    if !test_madv_wipeonfork() { failures += 1; }
     if !test_cow_threads_fork() { failures += 1; }
     if !test_cow_socket_fork() { failures += 1; }
     if !test_cow_fork_cost() { failures += 1; }
@@ -538,6 +539,33 @@ unsafe fn test_madv_dontfork() -> bool {
     ok = ok && code == 0
         && check(p, LEN, 0x5151_5151);
     munmap(p as *mut c_void, LEN);
+    report(name, ok)
+}
+
+// MADV_WIPEONFORK / MADV_KEEPONFORK (Linux): the child reads zeros there and can write; the parent keeps every byte. The mark
+// goes on to a grandchild. Shared memory is refused.
+unsafe fn test_madv_wipeonfork() -> bool {
+    let name = b"madv_wipeonfork\0";
+    const LEN: size_t = 4 * PAGE;
+    let p = private_region(LEN);
+    if p.is_null() { return report(name, false); }
+    fill(p, LEN, 0x5151_5151);
+    let s = mmap(core::ptr::null_mut(), PAGE, 3, 0x21, -1, 0); // MAP_SHARED | MAP_ANONYMOUS
+    let mut ok = madvise(p.add(PAGE) as *mut c_void, 2 * PAGE, 18) == 0
+        && madvise(p.add(2 * PAGE) as *mut c_void, PAGE, 19) == 0
+        && madvise(s, PAGE, 18) == -1;
+    let byte = |pg: usize| p.add(pg * PAGE).read_volatile();
+    let pid = fork();
+    if pid == 0 {
+        if byte(0) != 0x51 || byte(1) != 0 || byte(2) != 0x51 || byte(3) != 0x51 { _exit(1); }
+        p.add(PAGE).write_volatile(9);
+        let again = fork();
+        if again == 0 { _exit((byte(1) != 0) as c_int); }
+        _exit(if again > 0 && wait_exit_code(again) == 0 && byte(1) == 9 { 0 } else { 2 });
+    }
+    ok = pid > 0 && wait_exit_code(pid) == 0 && ok && check(p, LEN, 0x5151_5151);
+    munmap(p as *mut c_void, LEN);
+    munmap(s, PAGE);
     report(name, ok)
 }
 

@@ -85,3 +85,39 @@ fn both_depths_share_the_column_geometry() {
         assert!(frame_bytes(w, h) > super::sand::frame_bytes(w, h));
     }
 }
+
+/// The stateful node's converter gives what `sand30_to_p010` gives, with a cropped start and a widened chroma row, too.
+#[test]
+fn desand_p010_equals_the_reference() {
+    use crate::front::{desand_p010, frame_layout, Geom};
+    for (w, h) in [(16u32, 16u32), (96, 64), (98, 66), (200, 70), (416, 240)] {
+        let (bpl, uv) = (2 * (w as usize + 6), h as usize + 2);
+        let mut src = vec![0u16; w as usize * (h + h / 2) as usize];
+        let mut s = 7u32;
+        for v in src.iter_mut() { s = s.wrapping_mul(1_103_515_245).wrapping_add(12345); *v = ((s >> 16) as u16) << 6; }
+        let g = Geom { w, h, x0: 0, y0: 0, vw: w, vh: h, ten: true };
+        let (cs, hh, bytes) = frame_layout(&g);
+        let mut sand = vec![0u8; bytes];
+        assert!(p010_to_sand30(&src, w, h, w as usize, w as usize * h as usize, &mut sand));
+        let at = |d: &[u8], o: usize| u16::from_le_bytes([d[o], d[o + 1]]);
+        for (x0, y0, vw, vh) in [(0, 0, w, h), (2, 2, w - 2, h - 2), (4, 0, w - 7, h - 3)] {
+            let g = Geom { x0, y0, vw, vh, ..g };
+            let mut dst = vec![0xEEu8; bpl * (uv + uv.div_ceil(2))];
+            assert!(desand_p010(&sand, cs, hh, &g, &mut dst, bpl, uv));
+            for y in 0..vh as usize { for x in 0..vw as usize {
+                assert_eq!(at(&dst, y * bpl + 2 * x), src[(y0 as usize + y) * w as usize + x0 as usize + x]);
+            } }
+            for y in 0..vh.div_ceil(2) as usize { for x in 0..(vw + vw % 2) as usize {
+                assert_eq!(at(&dst, (uv + y) * bpl + 2 * x), src[(h as usize + y0 as usize / 2 + y) * w as usize + x0 as usize + x]);
+            } }
+            // nothing behind a row
+            assert_eq!(at(&dst, 2 * vw as usize), 0xEEEE);
+            // too small in any way: refused
+            assert!(!desand_p010(&sand, cs, hh, &g, &mut dst, 2 * vw as usize - 2, uv));
+            let n = dst.len();
+            assert!(!desand_p010(&sand, cs, hh, &g, &mut dst[..n / 2], bpl, uv));
+        }
+        let mut dst = vec![0u8; bpl * 2 * uv];
+        assert!(!desand_p010(&sand[..bytes / 2], cs, hh, &g, &mut dst, bpl, uv));
+    }
+}

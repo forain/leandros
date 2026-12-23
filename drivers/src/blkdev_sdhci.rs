@@ -5,8 +5,21 @@
 //! `sys_mount` and the VFS `DiskOps` call on every build, answering them with
 //! the fixed virtio-style naming the SD driver already mirrors (the card is
 //! index 1, i.e. `vdb` — see `sdhci::init`).
+//!
+//! Mounted loop devices are in the runtime registry of the other builds (`blkreg`), which has nothing else in it here. Its indices
+//! begin after those of the SD devices; every function that takes an index passes one of them on (`up`). `device_count` and `id_at` count only
+//! the SD devices.
 
-pub use crate::sdhci::{device_count, has_f2fs, info, init, read_only};
+use crate::blkreg as reg;
+pub use crate::sdhci::{device_count, init};
+
+/// Is `idx` an entry of the registry (a loop device)?
+#[inline]
+fn up(idx: usize) -> bool { idx >= reg::RESERVED }
+
+pub fn has_f2fs(dev_idx: usize) -> bool { if up(dev_idx) { reg::has_f2fs(dev_idx) } else { crate::sdhci::has_f2fs(dev_idx) } }
+pub fn info(dev_idx: usize) -> Option<crate::BlkDevInfo> { if up(dev_idx) { reg::info(dev_idx) } else { crate::sdhci::info(dev_idx) } }
+pub fn read_only(dev_idx: usize) -> bool { if up(dev_idx) { reg::read_only(dev_idx) } else { crate::sdhci::read_only(dev_idx) } }
 
 const SD_BLOCK: usize = 4096;
 /// SD I/O lights the Pi 5 ACT LED (DTB `led-act` trigger `mmc0`).
@@ -25,18 +38,22 @@ fn counted(dev_idx: usize, write: bool, bytes: usize, f: impl FnOnce() -> bool) 
 }
 /// Commit the card's write cache, counted as a flush.
 pub fn flush(dev_idx: usize) -> bool {
+    if up(dev_idx) { return reg::flush(dev_idx); }
     IO_STATS.timed(dev_idx, crate::iostats::Kind::Flush, 0, || crate::sdhci::flush(dev_idx))
 }
 pub fn read_block(dev_idx: usize, blk: u64, buf: &mut [u8; SD_BLOCK]) -> bool {
+    if up(dev_idx) { return reg::read_block(dev_idx, blk, buf); }
     act();
     counted(dev_idx, false, SD_BLOCK, || crate::sdhci::read_block(dev_idx, blk, buf))
 }
 pub fn read_blocks(dev_idx: usize, blk: u64, buf: &mut [u8]) -> bool {
+    if up(dev_idx) { return reg::read_blocks(dev_idx, blk, buf); }
     act();
     let n = buf.len();
     counted(dev_idx, false, n, || crate::sdhci::read_blocks(dev_idx, blk, buf))
 }
 pub fn write_block(dev_idx: usize, blk: u64, buf: &[u8; SD_BLOCK]) -> bool {
+    if up(dev_idx) { return reg::write_block(dev_idx, blk, buf); }
     act();
     counted(dev_idx, true, SD_BLOCK, || crate::sdhci::write_block(dev_idx, blk, buf))
 }
@@ -60,11 +77,13 @@ pub fn lookup_name(name: &str) -> Option<usize> {
 }
 
 pub fn dev_path(idx: usize) -> &'static str {
+    if up(idx) { return reg::dev_path(idx); }
     if crate::sdhci::is_whole_card(idx) { return "/dev/mmcblk0"; }
     PATHS.get(idx).copied().unwrap_or("/dev/?")
 }
 
 pub fn describe(idx: usize) -> Option<DiskDesc> {
+    if up(idx) { return reg::describe(idx); }
     if idx >= device_count() || idx >= PATHS.len() { return None; }
     let mut name = [0u8; NAME_MAX];
     let whole = crate::sdhci::is_whole_card(idx);
@@ -144,39 +163,37 @@ pub fn resolve_root(cmdline: Option<&str>, _boot: Option<BootDisk>) -> Result<us
     if 1 < device_count() && has_f2fs(1) && !read_only(1) { Ok(1) } else { Err(RootErr::NotFound) }
 }
 
-/// The SD path has no runtime registration; always `Unsupported`.
+/// The SD path has no runtime registration of disks; always `Unsupported`.
 pub fn register(_dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
     Err(BlkErr::Unsupported)
 }
 
 pub fn register_plugged(_dev: alloc::sync::Arc<dyn BlockDevice>) -> Result<usize, BlkErr> { Err(BlkErr::Unsupported) }
-/// No loop device can be mounted on this build.
-pub fn register_stacked(_dev: alloc::sync::Arc<dyn BlockDevice>) -> Result<usize, BlkErr> { Err(BlkErr::Unsupported) }
+/// The one kind of disk that comes and goes here.
+pub use reg::register_stacked;
 
 /// No log partition support on the SD-card boards.
 pub fn find_log_partition(_boot: Option<BootDisk>) -> Option<usize> { None }
 
 /// Partition-table identity of whole disk `idx`: the SD path does not record one.
 pub fn disk_id_of(_idx: usize) -> Option<BootDisk> { None }
-pub fn raw_geometry(_idx: usize) -> Option<(u32, u64)> { None }
-pub fn raw_read(_idx: usize, _byte_off: u64, _buf: &mut [u8]) -> bool { false }
-pub fn raw_write(_idx: usize, _byte_off: u64, _buf: &[u8], _panic_path: bool) -> bool { false }
-pub fn raw_flush(_idx: usize) -> bool { false }
+// Access by sector: loop devices only.
+pub fn raw_geometry(idx: usize) -> Option<(u32, u64)> { if up(idx) { reg::raw_geometry(idx) } else { None } }
+pub fn raw_read(idx: usize, byte_off: u64, buf: &mut [u8]) -> bool { up(idx) && reg::raw_read(idx, byte_off, buf) }
+pub fn raw_write(idx: usize, byte_off: u64, buf: &[u8], panic_path: bool) -> bool { up(idx) && reg::raw_write(idx, byte_off, buf, panic_path) }
+pub fn raw_flush(idx: usize) -> bool { up(idx) && reg::raw_flush(idx) }
 /// The SD card is fixed and USB disks never register on this build, so
-/// there is nothing to unplug.
-pub fn remove_disk(_idx: usize) -> usize { 0 }
-pub fn remove_disk_sync(_idx: usize, _ms: u64) -> (usize, bool) { (0, true) }
-/// Kept for good; module disks never register on this build, so nothing grows.
-pub fn intern_name(s: &str) -> Option<&'static str> { Some(alloc::string::String::from(s).leak()) }
+/// there is nothing to unplug; a loop device goes with its last mount.
+pub fn remove_disk(idx: usize) -> usize { if up(idx) { reg::remove_disk(idx) } else { 0 } }
+pub fn remove_disk_sync(idx: usize, ms: u64) -> (usize, bool) { if up(idx) { reg::remove_disk_sync(idx, ms) } else { (0, true) } }
+pub use reg::{claim_eject, claim_mount, intern_name, DiskClaim};
 /// Nothing is ejected on this build.
-pub struct DiskClaim(());
-pub fn claim_mount(_idx: usize) -> Option<DiskClaim> { Some(DiskClaim(())) }
-pub fn claim_eject(_idx: usize) -> Option<DiskClaim> { Some(DiskClaim(())) }
 pub fn start_stop(_idx: usize, _op: u8) -> isize { -25 }
 
 /// FUA/PREFLUSH variant. The SD card path has no native FUA: PREFLUSH = flush
 /// first, FUA = flush after (a flush is a real CMD13 program-done wait).
 pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> bool {
+    if up(dev_idx) { return reg::write_blocks_flags(dev_idx, blk, buf, flags); }
     if flags & crate::blockdev::WRITE_PREFLUSH != 0 && !flush(dev_idx) { return false; }
     if !write_blocks(dev_idx, blk, buf) { return false; }
     if flags & crate::blockdev::WRITE_FUA != 0 { return flush(dev_idx); }
@@ -187,6 +204,7 @@ pub fn write_blocks_flags(dev_idx: usize, blk: u64, buf: &[u8], flags: u32) -> b
 /// so this is a loop over `write_block`. `false` on a short buffer or the
 /// first failing block.
 pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
+    if up(dev_idx) { return reg::write_blocks(dev_idx, blk, buf); }
     const BS: usize = 4096;
     if buf.is_empty() || buf.len() % BS != 0 { return false; }
     act();
@@ -247,8 +265,12 @@ pub fn pm_thaw() -> Result<alloc::string::String, alloc::string::String> {
 /// (the boot-FAT window, vdc, is its own device index, never a child of vdb),
 /// so a family is just the device itself.
 pub fn family_paths(idx: usize) -> alloc::vec::Vec<&'static str> {
+    if up(idx) { return reg::family_paths(idx); }
     if idx < device_count() && idx < PATHS.len() { alloc::vec![dev_path(idx)] } else { alloc::vec::Vec::new() }
 }
+
+/// As `family_paths`.
+pub fn family_ids(idx: usize) -> alloc::vec::Vec<usize> { if idx < device_count() { alloc::vec![idx] } else { alloc::vec::Vec::new() } }
 
 /// No per-disk write policy on the SD facade (see `set_rw_list`).
 pub fn rw_list_active() -> bool { false }
@@ -257,7 +279,7 @@ pub fn rw_list_active() -> bool { false }
 pub fn f2fs_label_is(_idx: usize, _label: &str) -> bool { false }
 
 /// Absolute byte range of device `idx` the mounted root filesystem occupies.
-pub fn busy_range(idx: usize) -> Option<(u64, u64)> { crate::sdhci::busy_range(idx) }
+pub fn busy_range(idx: usize) -> Option<(u64, u64)> { if up(idx) { None } else { crate::sdhci::busy_range(idx) } }
 
 /// Would a raw write of `len` bytes at `off` of device `idx` overlap the mounted root? (The facade has
 /// one busy range per device.)
@@ -278,12 +300,42 @@ pub fn rescan(_idx: usize) -> Result<(), BlkErr> { Err(BlkErr::Unsupported) }
 pub fn part_indices(_disk: usize) -> alloc::vec::Vec<usize> { alloc::vec::Vec::new() }
 
 /// See [`crate::iostats::NSTAT`] for the layout; device `dev_idx`.
-pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] { IO_STATS.get(dev_idx) }
+pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] { if up(dev_idx) { reg::io_stats(dev_idx) } else { IO_STATS.get(dev_idx) } }
 
-/// The SD path has no discard (CMD32/33/38 erase is not sent).
-pub fn io_discards(_dev_idx: usize) -> [u64; 3] { [0; 3] }
-pub fn discard_info(_idx: usize) -> Option<[u64; 3]> { None }
-pub fn raw_discard(_idx: usize, _byte_off: u64, _len: u64, _allowed: &dyn Fn(u64, u64) -> bool) -> Result<(), RawWriteErr> { Err(RawWriteErr::Io(BlkErr::Unsupported)) }
+/// `[ios, sectors, ms]` of the discards.
+pub fn io_discards(dev_idx: usize) -> [u64; 3] { if up(dev_idx) { reg::io_discards(dev_idx) } else { IO_STATS.discards(dev_idx) } }
+
+/// A sector is the unit an SDHC card erases, a block that of everything else here.
+const DISCARD_SECTORS: u32 = 8;
+
+/// SD: only the root file system's partition, and only with `sdhci.discard=1` on a card that has it (`sdhci::discard_limits`).
+pub fn discard_info(idx: usize) -> Option<[u64; 3]> {
+    if up(idx) { return reg::discard_info(idx); }
+    let (_, max) = crate::sdhci::discard_limits(idx)?;
+    Some([DISCARD_SECTORS as u64 * 512, 0, max as u64 * 512])
+}
+/// As the registry's `raw_discard`: whole units inside the range, `allowed` asked before every command, ended by a fatal signal.
+pub fn raw_discard(idx: usize, byte_off: u64, len: u64, allowed: &dyn Fn(u64, u64) -> bool) -> Result<(), RawWriteErr> {
+    if up(idx) { return reg::raw_discard(idx, byte_off, len, allowed); }
+    if len == 0 { return Ok(()); }
+    if byte_off % 512 != 0 || len % 512 != 0 { return Err(RawWriteErr::Unaligned); }
+    let Some((bytes, max)) = crate::sdhci::discard_limits(idx) else { return Err(RawWriteErr::Io(BlkErr::Unsupported)) };
+    let limits = crate::blockdev::DiscardLimits { granularity: DISCARD_SECTORS, alignment: 0, max };
+    if byte_off.checked_add(len).map_or(true, |e| e > bytes) { return Err(RawWriteErr::OutOfRange); }
+    if crate::sdhci::read_only(idx) { return Err(RawWriteErr::ReadOnly); }
+    for (k, (at, n)) in crate::discard::pieces(byte_off / 512, len / 512, limits, 512).enumerate() {
+        if k > 0 && sched::signal::fatal_signal_pending() { break; }
+        if !allowed(at * 512, n as u64 * 512) { return Err(RawWriteErr::Fenced); }
+        let mut res = Ok(());
+        let _finish = sched::ksync::MustFinish::new(); // per command, so that a killed task ends between two
+        IO_STATS.timed(idx, crate::iostats::Kind::Discard, n as usize * 512, || {
+            res = crate::sdhci::discard(idx, at, n);
+            res.is_ok()
+        });
+        res.map_err(RawWriteErr::Io)?;
+    }
+    Ok(())
+}
 
 /// Writes absorbed into another request; the SD path never merges.
 pub fn io_write_merges(_dev_idx: usize) -> u64 { 0 }
@@ -298,22 +350,14 @@ pub fn rw_pages(_dev_idx: usize, _write: bool, _blk: u64, _pages: &[u64]) -> ZcR
 /// No device DMA outlives a request on the SD path.
 pub fn dma_epoch(_dev_idx: usize) -> u64 { 0 }
 
-// XFS read-only server hooks (lane xfsrosrv): the SD-card build has no raw reads and no XFS.
-pub fn has_xfs(_dev_idx: usize) -> bool { false }
-pub fn fence_ro(_idx: usize) {}
-pub fn unfence(_idx: usize) {}
-pub fn is_fenced(_idx: usize) -> bool { false }
-
-// Owned fence and sector-granular flagged writes (lane xfsw2): no raw access here, so every write is refused.
+// The file systems that go by sectors (XFS, FAT, ext4) and their write fence: on loop devices only. An SD device has no raw access, so it is
+// in none of these: `fence_ro` does nothing for it and `raw_write_flags` knows no such device.
+pub fn has_xfs(dev_idx: usize) -> bool { up(dev_idx) && reg::has_xfs(dev_idx) }
+pub fn fence_ro(idx: usize) { if up(idx) { reg::fence_ro(idx) } }
+pub fn unfence(idx: usize) { if up(idx) { reg::unfence(idx) } }
+pub fn is_fenced(idx: usize) -> bool { up(idx) && reg::is_fenced(idx) }
 pub use crate::blockdev::RawWriteErr;
-/// Never the proof of anything on this build: `raw_write_flags` refuses with or without it.
-#[derive(Debug)]
-pub struct FenceOwner(());
-pub fn fence_owned(_idx: usize) -> FenceOwner { FenceOwner(()) }
-pub fn fence_owner_valid(_o: &FenceOwner) -> bool { false }
-pub fn fence_release(_o: &FenceOwner) {}
-pub fn raw_write_flags(_idx: usize, _byte_off: u64, _buf: &[u8], _flags: u32, _owner: Option<&FenceOwner>)
-    -> Result<(), RawWriteErr> { Err(RawWriteErr::NoDevice) }
+pub use reg::{fence_owned, fence_owner_valid, fence_release, raw_write_flags, FenceOwner};
 
 /// Write plug with the same API as the registry-backed `blkdev::Batch`. The SD card is driven
 /// by PIO one block at a time and has no queueing, so every write completes before `write`

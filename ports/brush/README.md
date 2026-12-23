@@ -107,18 +107,32 @@ processes in the pipeline's process group, so ^Z, `fg`, `bg` and ^C work on
 them. fork() is not safe in a process with threads, so the shell starts itself
 again (`/proc/self/exe --job-part <fd>`) and sends its state and the syntax
 tree through a pipe (`brush-core/src/jobpart.rs`, feature `job-parts`).
-Scripts, command substitutions and `&` lists keep the tasks. When a job stops,
+Pipeline parts of scripts and command substitutions keep the tasks. When a job stops,
 a task that is left (`echo x | ...`) joins the stopped job instead of being
 waited for. Tests: `suspend_and_fg_pipeline_parts_run_by_the_shell` and
 `scripts/shjobs.py`.
 
+`0009-jobs-run-lists-in-the-background-in-processes-…`: a list in the background (`( ... ) &`, `a && b &`, a loop,
+function, builtin or pipeline with `&`) was a task inside the shell and ended with it: when a script went on with `exec`, or
+just ended. It is now a process like the parts of 0008, in every shell: it has its whole state before the shell goes on,
+`$!` is its id, `kill` reaches it, and `exec` inside `( ... ) &` replaces it. A single program (`prog &`) is started as
+before; `exec` and the end of the shell wait up to 10 s until such a program has started (`prog "$(slow)" & exec other`).
+`$!` is that program and not a command in its arguments, so the shell waits for them, up to 2 s, before it goes on.
+`wait PID` works (`wait $!`) and has the status of the job, also when it ended before.
+Without `/proc` (a bare chroot) the lists stay tasks. Cost: one start of brush per list. Tests: `background_jobs.yaml`, suite `regress`.
+
 ## Known limits (upstream architecture, not regressions)
 
-* A background job whose first command is a builtin, a function body that
-  spawns nothing, or a loop has no pid: brush runs it as an in-process task
-  (bash forks a subshell). `$!` is empty and `kill %n` fails for such jobs.
-* `( ... )` that is not part of a pipeline runs inside the shell: ^Z reaches
-  only the program running in it.
+* `( ... )` in the foreground that is not part of a pipeline runs inside the
+  shell: ^Z reaches only the program running in it.
+* `$name &` where the name comes out of an expansion and is a function or a
+  builtin, `prog <(list) &`, `coproc`, and a program that a foreground
+  `( prog "$(slow)" & )` has not started after 2 s keep tasks inside the
+  shell, which end with it.
+* A background list does not ignore SIGINT as bash's does without job control:
+  ^C on the script ends it too.
+* An EXIT trap that a background list sets is not run.
 * `jobs` lists a job killed while stopped as `Stopped` until the next
   prompt reaps it (`Done`); `wait` returns immediately, so nothing is stuck.
-* `wait <pid>` is not implemented (`wait` without arguments is).
+* `wait -n`, `-f` and `-p` are not implemented; a trapped signal does not end
+  a `wait` early.

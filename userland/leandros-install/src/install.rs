@@ -201,6 +201,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
     emit_setup(o, &out);
     let sdisk = format!("/dev/{}", bdisk);
     let src_esp = Dev::open_window(&sdisk, esp_part.start, esp_part.size, false).map_err(|e| format!("boot ESP: {}", e))?;
+    crate::dualboot::check_secure_boot(&src_esp, &out)?;
     if o.dry_run {
         let (old, new) = esp::preview_conf(&src_esp, &root_pu, nvme).map_err(|e| format!("boot ESP limine.conf: {}", e))?;
         out.event(

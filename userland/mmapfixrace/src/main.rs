@@ -9,7 +9,7 @@
 //! inside A's reserve (nothing but A's own mappings may live there), munmap.
 //!
 //! Prints `mmapfixrace: PASS` or `mmapfixrace: FAIL (...)`; exit status 0/1.
-//! Usage: mmapfixrace [iterations] [max_seconds]
+//! Usage: mmapfixrace [iterations] [max_seconds] | stress [secs] [threads] | brk [secs]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
@@ -24,6 +24,8 @@ extern "C" {
     fn ftruncate(fd: i32, len: i64) -> i32;
     fn close(fd: i32) -> i32;
     fn sched_yield() -> i32;
+    fn mincore(addr: *mut u8, len: usize, vec: *mut u8) -> i32;
+    fn syscall(n: i64, ...) -> i64;
 }
 
 const PROT_NONE: i32 = 0;
@@ -88,8 +90,59 @@ fn stress(args: &[String]) {
     std::process::exit(if b == 0 { 0 } else { 1 });
 }
 
+/// `mmapfixrace brk [secs]`: one thread moves the program break up 64 MiB and back again; another places a page where the heap is not
+/// (MAP_FIXED_NOREPLACE), as soon as there is room. A shrink takes the heap away and nothing else: that page has to stay.
+fn brk_race(args: &[String]) -> ! {
+    #[cfg(target_arch = "x86_64")]
+    const SYS_BRK: i64 = 12;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_BRK: i64 = 214;
+    const NOREPLACE: i32 = 0x10_0000;
+    const GROW: usize = 64 * MIB;
+    let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10);
+    let brk = |to: usize| unsafe { syscall(SYS_BRK, to) } as usize;
+    // Some way above the break of now: malloc keeps a little of its own there.
+    let base = ((brk(0) + 4095) & !4095) + MIB;
+    if brk(base) != base { println!("mmapfixrace brk: FAIL (no heap of 1 MiB)"); std::process::exit(1); }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (placed, lost) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let b = {
+        let (stop, placed, lost) = (stop.clone(), placed.clone(), lost.clone());
+        thread::spawn(move || {
+            let mut i = 0usize;
+            while !stop.load(SeqCst) {
+                i += 1;
+                let at = (base + MIB + (i * 7 % 60) * MIB) as *mut u8;
+                let p = unsafe { mmap(at, 4096, PROT_RW, MAP_PRIVATE | MAP_ANON | NOREPLACE, -1, 0) };
+                if p != at { continue; }
+                placed.fetch_add(1, SeqCst);
+                let mut v = 0u8;
+                for _ in 0..2000 {
+                    if unsafe { mincore(p, 4096, &mut v) } != 0 { lost.fetch_add(1, SeqCst); break; }
+                }
+                unsafe { munmap(p, 4096); }
+            }
+        })
+    };
+    let t0 = Instant::now();
+    let (mut rounds, mut refused, mut wrong) = (0usize, 0usize, 0usize);
+    while t0.elapsed() < Duration::from_secs(secs) && lost.load(SeqCst) == 0 {
+        if brk(base + GROW) != base + GROW { refused += 1; continue; } // the other page is in the way
+        for o in (0..GROW).step_by(16 * 4096) { unsafe { ((base + o) as *mut u8).write_volatile(1); } }
+        if brk(base) != base { wrong += 1; }
+        rounds += 1;
+    }
+    stop.store(true, SeqCst);
+    b.join().ok();
+    let (p, l) = (placed.load(SeqCst), lost.load(SeqCst));
+    let ok = l == 0 && wrong == 0 && rounds != 0 && p != 0;
+    println!("mmapfixrace brk: {} ({rounds} rounds, {refused} refused, {wrong} shrinks refused, {p} pages placed, {l} lost)", if ok { "PASS" } else { "FAIL" });
+    std::process::exit(!ok as i32)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("brk") { brk_race(&args); }
     if args.get(1).map(|s| s.as_str()) == Some("stress") { stress(&args); }
     let iters: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(400);
     let secs: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(40);

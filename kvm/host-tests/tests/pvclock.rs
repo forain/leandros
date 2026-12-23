@@ -143,3 +143,26 @@ fn clock_without_a_common_tsc() {
     b.set(1_000_000, 10_000);
     assert_eq!(b.line(9, 10_500, 2_000_000).ns_at(9), 1_000_500);
 }
+
+#[test]
+fn tsc_scaling() {
+    let host = 3_000_000;
+    assert_eq!(tsc_ratio(host, host), Some(RATIO_ONE));
+    assert_eq!(tsc_ratio(1_500_000, host), Some(RATIO_ONE / 2));
+    assert_eq!(tsc_ratio(host, 0), None);
+    assert_eq!(tsc_ratio(0, host), None);
+    assert_eq!(tsc_ratio(u32::MAX, 1_000), None, "more than eight bits before the point");
+    assert_eq!(scale_tsc(1000, RATIO_ONE / 2), 500);
+    assert_eq!(scale_tsc(u64::MAX, RATIO_ONE), u64::MAX);
+    // A guest at half the rate reads the same time from its record as the host has.
+    let m = Master { tsc0: 1_000, ns0: 7, khz: host };
+    let r = tsc_ratio(1_500_000, host).unwrap();
+    let rec = m.record_scaled(3_001_000, scale_tsc(3_001_000, r), 1_500_000, 0, 1).unwrap();
+    let later = 3_001_000 + 3_000_000_000;
+    assert!(rec.read_ns(scale_tsc(later, r)).abs_diff(m.ns_at(later)) < 10);
+    // Two vCPUs at different rates do not share an offset.
+    let mut s = TscSync::default();
+    s.write(5_000, 10, 1_000, host);
+    assert!(s.write(5_000, 11, 1_000, host).1);
+    assert!(!s.write(5_000, 12, 500, 1_500_000).1);
+}

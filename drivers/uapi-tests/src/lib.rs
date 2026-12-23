@@ -21,6 +21,12 @@ pub mod v3d_va_core;
 #[path = "../../src/drm_fmt.rs"]
 pub mod drm_fmt;
 
+#[path = "../../src/vgpu_replay.rs"]
+pub mod vgpu_replay;
+
+#[cfg(test)]
+mod vgpu_replay_tests;
+
 #[path = "../../src/drm_quota.rs"]
 pub mod drm_quota;
 
@@ -156,6 +162,22 @@ mod syncobj_tests {
         let e = s.epoch();
         s.finish(2);
         assert!(s.is_done(2) && !s.is_done(4) && s.epoch() != e);
+    }
+
+    #[test]
+    fn a_fence_finds_its_place_taken() {
+        let s: SeqFences<4> = SeqFences::new();
+        // 5 and 9 belong where 1 is.
+        for f in [1, 5, 9] { assert!(s.start(f)); }
+        s.finish(9);
+        assert!(!s.is_done(1) && !s.is_done(5) && s.is_done(9) && s.is_done(4));
+        s.finish(1);
+        assert!(s.is_done(1) && !s.is_done(5));
+        s.finish(5);
+        assert!(s.is_done(5));
+        for f in 10..=13 { assert!(s.start(f)); }
+        assert!(!s.start(14));
+        for f in 10..=13 { s.finish(f); assert!(s.is_done(f)); }
     }
 
     #[test]

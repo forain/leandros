@@ -28,10 +28,13 @@
 //!   clean) before its fence signals: Linux's separate CACHE_CLEAN job, run on the CPU in order.
 //!   A dispatch with zero workgroups in any dimension is not started (HW reads 0 as 65536).
 //! - hang: every `HANG_TIMEOUT_NS` the running CT's CA/RA must have moved, else reset (GMP stop,
-//!   SMS reset, re-init) and the job's fence signals with the job marked failed.
-//! - dependency: a job that is its client's next one and whose in-fences from outside this queue do
-//!   not signal within `DEP_TIMEOUT_NS` fails (fence signalled, no reset: nothing of it runs on the
-//!   GPU). Linux has no such limit; it keeps a client's BOs and page table from staying forever.
+//!   SMS reset, re-init) and the job's fence signals with the job marked failed. As in Linux only this
+//!   job is lost: its client's queued jobs run after the reset, those that waited for its fence too.
+//! - dependency: a job that is its client's next one and whose in-fences from outside this queue have
+//!   not signalled `DEP_TIMEOUT_NS` after its submit fails (fence signalled, no reset: nothing of it
+//!   runs on the GPU). Linux has no such limit; it keeps a client's BOs and page table from staying forever.
+//!   The jobs the same client has queued by then fail with it (`drop_client`): hundreds that give up
+//!   one after the other would hold up every client that shares a BO with them.
 //! - a job whose bin half is done and whose render half waits is set aside when another job is
 //!   ready. One at a time: it keeps the overflow chunks its bin half was given.
 use super::ctx::CtxRef;
@@ -40,14 +43,21 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 pub const HANG_TIMEOUT_NS: u64 = 500_000_000;
-/// How long a client's next job may wait for a dependency from outside the queue.
+/// How long after its submit a client's next job may still wait for a dependency from outside the queue.
 pub const DEP_TIMEOUT_NS: u64 = 10_000_000_000;
+/// The least time such a wait gets, however long the job had to wait for older jobs before: the fence may
+/// come from work that itself waited for one of them.
+pub const DEP_GRACE_NS: u64 = 1_000_000_000;
 /// Hub TFUC, remapped into the core-bit word `service` takes (core INT bits stop at bit 6).
 pub const EV_TFU_DONE: u32 = 1 << 31;
 pub const OVERFLOW_BYTES: u32 = 256 * 1024;
 /// Jobs queued + retired-but-not-reaped; the submit path waits for space beyond this.
-pub const MAX_JOBS: usize = 64;
-const _: () = assert!(MAX_JOBS <= u64::BITS as usize);
+/// Linux queues without a limit; half of this for one client is far more than a program keeps in flight.
+pub const MAX_JOBS: usize = 512;
+/// BOs named by all unfinished jobs together; the submit path waits for room beyond this. `push` compares
+/// a new job's with those of the other clients under the queue's lock, so this bounds the time it takes
+/// (and the BO references that the queue holds).
+pub const MAX_KEYS: usize = 64 * 1024;
 /// Overflow chunks one job may take before the hang timer has to resolve it.
 pub const MAX_OVERFLOW_PER_JOB: usize = 16;
 pub const MAX_CHUNKS: usize = 64;
@@ -106,6 +116,23 @@ pub enum JobKind {
     Csd([u32; 7]),
 }
 
+/// A set of unfinished jobs, by `ClJob::id`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct JobSet([u64; MAX_JOBS / 64]);
+const _: () = assert!(MAX_JOBS % 64 == 0 && MAX_JOBS <= 1 << 16);
+
+impl JobSet {
+    pub const EMPTY: JobSet = JobSet([0; MAX_JOBS / 64]);
+    pub fn is_empty(&self) -> bool { self.0.iter().all(|w| *w == 0) }
+    fn insert(&mut self, id: u16) { self.0[id as usize / 64] |= 1 << (id % 64); }
+    fn remove_all(&mut self, o: &JobSet) { for (a, b) in self.0.iter_mut().zip(o.0) { *a &= !b; } }
+    fn remove(&mut self, id: u16) { self.0[id as usize / 64] &= !(1 << (id % 64)); }
+    /// The lowest id that is not in the set.
+    fn first_free(&self) -> Option<u16> {
+        self.0.iter().enumerate().find(|(_, w)| **w != !0).map(|(i, w)| (i * 64) as u16 + w.trailing_ones() as u16)
+    }
+}
+
 /// Whether a CSD config dispatches anything (Linux `v3d_csd_job_run`).
 pub fn csd_has_work(cfg: &[u32; 7]) -> bool {
     cfg[0] >> 16 != 0 && cfg[1] >> 16 != 0 && cfg[2] >> 16 != 0
@@ -136,13 +163,15 @@ pub struct ClJob {
     pub ctx: CtxRef,
     /// What names the job's BOs across clients, sorted.
     pub keys: Vec<u64>,
-    /// Set by `push`: this job's bit, and the bits of the unfinished jobs that must finish first.
-    pub bit: u64,
-    pub after: u64,
+    /// Set by `push`: this job's number among the unfinished ones, and those that must finish first.
+    pub id: u16,
+    pub after: JobSet,
     /// The bin half ran.
     pub bin_done: bool,
     /// Since when the job waits for a fence from outside the queue (0 = it does not).
     pub wait_since: u64,
+    /// When the queue first saw the job (0 = not yet).
+    pub queued_at: u64,
 }
 
 impl ClJob {
@@ -188,6 +217,8 @@ pub struct Stats {
     pub switch_fail: u64,
     /// Jobs failed because a dependency did not signal within `DEP_TIMEOUT_NS`.
     pub dep_timeouts: u64,
+    /// Queued jobs failed because an earlier one of their client waited too long for a dependency.
+    pub dropped: u64,
     /// Jobs started while an older one waited for a dependency.
     pub overtakes: u64,
 }
@@ -203,8 +234,8 @@ pub struct ClQueue {
     pub hang_regs: [u32; 12],
     /// Page table in `MMU_PT_PA_BASE` (0 = the kernel one: boot, after every reset).
     cur_pt: u64,
-    /// Bits of unfinished jobs (`ClJob::bit`).
-    live: u64,
+    /// The unfinished jobs.
+    live: JobSet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,8 +304,8 @@ impl ClQueue {
         ClQueue { hang_regs: [0; 12], pending: VecDeque::new(), run: None, retired: VecDeque::new(), chunks: Vec::new(), stats: Stats {
             submitted: 0, completed: 0, bin_done: 0, render_done: 0, outomem: 0, overflow_fail: 0,
             timeouts: 0, resets: 0, reset_fail: 0, clean_fail: 0, stray_irq: 0, tfu_done: 0, csd_done: 0, switches: 0, switch_fail: 0,
-            dep_timeouts: 0, overtakes: 0 },
-            cur_pt: 0, live: 0 }
+            dep_timeouts: 0, dropped: 0, overtakes: 0 },
+            cur_pt: 0, live: JobSet::EMPTY }
     }
 
     pub fn cur_pt(&self) -> u64 { self.cur_pt }
@@ -299,6 +330,13 @@ impl ClQueue {
         let own = self.unfinished().filter(|j| j.ctx == *ctx).count();
         self.has_space() && own < MAX_JOBS - self.pending.len() - self.retired.len() - self.run.is_some() as usize
     }
+    /// `has_space_for` the client of `job`, and room for the BOs it names by the same rule: a client may
+    /// name as many as the others leave free.
+    pub fn has_room_for(&self, job: &ClJob) -> bool {
+        let all: usize = self.unfinished().map(|j| j.keys.len()).sum();
+        let own: usize = self.unfinished().filter(|j| j.ctx == job.ctx).map(|j| j.keys.len()).sum();
+        self.has_space_for(&job.ctx) && own + job.keys.len() <= MAX_KEYS.saturating_sub(all)
+    }
     fn unfinished(&self) -> impl Iterator<Item = &ClJob> { self.run.iter().map(|r| &r.job).chain(self.pending.iter()) }
     pub fn idle(&self) -> bool { self.run.is_none() && self.pending.is_empty() }
     pub fn phase(&self) -> Option<Phase> { self.run.as_ref().map(|r| r.phase) }
@@ -311,16 +349,19 @@ impl ClQueue {
         true
     }
 
-    /// Task context: queues a job (call `service` afterwards to start it).
+    /// Task context: queues a job (call `service` afterwards to start it). Its fence is newer than that of
+    /// every job pushed before, so `pending` is sorted by fence.
     pub fn push(&mut self, mut job: ClJob) -> Result<(), PushError> {
         if !self.has_space() { return Err(PushError::Full); }
         job.overflow.reserve(MAX_OVERFLOW_PER_JOB);
         job.ok = true;
-        // At most `MAX_JOBS` - 1 others are unfinished, so a bit is free.
-        job.bit = 1 << (!self.live).trailing_zeros().min(63);
-        job.after = self.unfinished().filter(|j| j.ctx == job.ctx || intersect(&j.keys, &job.keys)).fold(0, |m, j| m | j.bit);
-        (job.bin_done, job.wait_since) = (false, 0);
-        self.live |= job.bit;
+        // At most `MAX_JOBS` - 1 others are unfinished, so a number is free.
+        let Some(id) = self.live.first_free() else { return Err(PushError::Full) };
+        job.id = id;
+        job.after = JobSet::EMPTY;
+        for j in self.unfinished().filter(|j| j.ctx == job.ctx || intersect(&j.keys, &job.keys)) { job.after.insert(j.id); }
+        (job.bin_done, job.wait_since, job.queued_at) = (false, 0, 0);
+        self.live.insert(id);
         self.pending.push_back(job);
         self.stats.submitted += 1;
         Ok(())
@@ -392,38 +433,68 @@ impl ClQueue {
         }
         self.pump(regs, env);
         let now = env.now_ns();
-        let due = |j: &ClJob| j.wait_since != 0 && now.wrapping_sub(j.wait_since) >= DEP_TIMEOUT_NS;
+        let due = |j: &ClJob| j.wait_since != 0 && now.saturating_sub(j.queued_at) >= DEP_TIMEOUT_NS
+            && now.saturating_sub(j.wait_since) >= DEP_GRACE_NS;
         let mut failed = false;
         // The GPU did nothing for these jobs that anything else uses: no reset.
-        if self.run.as_ref().map_or(false, |r| r.phase == Phase::WaitRender && due(&r.job)) {
+        if let Some(ctx) = self.run.as_ref().filter(|r| r.phase == Phase::WaitRender && due(&r.job)).map(|r| r.job.ctx) {
             self.stats.dep_timeouts += 1;
             self.finish(regs, env, false);
+            self.drop_client(regs, env, ctx);
             failed = true;
         }
         while let Some(i) = self.pending.iter().position(due) {
             let Some(job) = self.pending.remove(i) else { break };
             self.stats.dep_timeouts += 1;
+            let ctx = job.ctx;
             self.finish_job(regs, env, job, false);
+            self.drop_client(regs, env, ctx);
             failed = true;
         }
         if failed { self.pump(regs, env); }
+    }
+
+    /// A job of `ctx` gave up waiting: what the client has queued behind it fails with it, in order.
+    /// What it submits from now on runs. Without page tables per client every job has the kernel's context
+    /// and nobody can tell whose it is: then the others stay.
+    fn drop_client(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv, ctx: CtxRef) {
+        if ctx.is_kernel() { return; }
+        let mut gone = JobSet::EMPTY;
+        for j in self.pending.iter().filter(|j| j.ctx == ctx) { gone.insert(j.id); }
+        if gone.is_empty() { return; }
+        for j in self.pending.iter_mut() { j.after.remove_all(&gone); }
+        self.live.remove_all(&gone);
+        // Once around the ring: the others keep their order, nothing allocates.
+        for _ in 0..self.pending.len() {
+            let Some(job) = self.pending.pop_front() else { break };
+            if job.ctx != ctx { self.pending.push_back(job); continue; }
+            self.stats.dropped += 1;
+            self.retire(regs, env, job, false);
+        }
     }
 
     /// Starts and stops the dependency clocks of the jobs that are not running. A fence of a job in this
     /// queue always signals and does not count.
     fn note_waits(&mut self, env: &dyn QueueEnv) {
         if self.pending.is_empty() && self.phase() != Some(Phase::WaitRender) { return; }
-        let mut own = [0u64; MAX_JOBS];
-        let mut n = 0;
-        for j in self.unfinished() { if n < MAX_JOBS { own[n] = j.fence; n += 1; } }
-        let outside = |deps: &[u64]| deps.iter().any(|f| !own[..n].contains(f) && !env.fence_done(*f));
-        let waiting = self.run.as_mut().filter(|r| r.phase == Phase::WaitRender).map(|r| &mut r.job);
-        for j in waiting.into_iter().chain(self.pending.iter_mut()) {
-            if j.after != 0 { continue; }
-            // The half the job is waiting to start.
-            let blocked = if j.has_bin() && !j.bin_done { outside(&j.bin_deps) } else { outside(&j.render_deps) || (!j.has_bin() && outside(&j.bin_deps)) };
-            if !blocked { j.wait_since = 0; } else if j.wait_since == 0 { j.wait_since = env.now_ns().max(1); }
+        let clock = |old: u64, blocked: bool| if !blocked { 0 } else if old == 0 { env.now_ns().max(1) } else { old };
+        if let Some(r) = self.run.as_ref().filter(|r| r.phase == Phase::WaitRender) {
+            let new = clock(r.job.wait_since, self.blocked_outside(env, &r.job));
+            if let Some(r) = self.run.as_mut() { r.job.wait_since = new; }
         }
+        for i in 0..self.pending.len() {
+            if !self.pending[i].after.is_empty() { continue; }
+            let new = clock(self.pending[i].wait_since, self.blocked_outside(env, &self.pending[i]));
+            self.pending[i].wait_since = new;
+        }
+    }
+
+    /// Does the half that `j` is waiting to start wait for a fence that no job of this queue signals?
+    fn blocked_outside(&self, env: &dyn QueueEnv, j: &ClJob) -> bool {
+        let own = |f: u64| self.run.as_ref().map_or(false, |r| r.job.fence == f)
+            || self.pending.binary_search_by_key(&f, |p| p.fence).is_ok();
+        let outside = |deps: &[u64]| deps.iter().any(|&f| !env.fence_done(f) && !own(f));
+        if j.has_bin() && !j.bin_done { outside(&j.bin_deps) } else { outside(&j.render_deps) || (!j.has_bin() && outside(&j.bin_deps)) }
     }
 
     /// Kills the running job (fence signalled, `ok = false`) and resets the GPU.
@@ -519,7 +590,7 @@ impl ClQueue {
     fn next_ready(&self, env: &dyn QueueEnv) -> Option<usize> {
         let aside = self.phase() == Some(Phase::WaitRender) || self.pending.iter().any(|j| j.bin_done);
         self.pending.iter().position(|j| {
-            if j.after != 0 { return false; }
+            if !j.after.is_empty() { return false; }
             if j.bin_done { return Self::deps_done(env, &j.render_deps); }
             if !Self::deps_done(env, &j.bin_deps) { return false; }
             // A bin half may run ahead of its render half's dependencies, if the job can then be set aside.
@@ -536,6 +607,11 @@ impl ClQueue {
     }
 
     fn pump(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv) {
+        // Jobs come in at the back, and `push` is followed by a kick: this is the time of the submit.
+        for j in self.pending.iter_mut().rev() {
+            if j.queued_at != 0 { break; }
+            j.queued_at = env.now_ns().max(1);
+        }
         self.advance(regs, env);
         self.note_waits(env);
     }
@@ -599,9 +675,14 @@ impl ClQueue {
     }
 
     /// The job is over (`ok` false: failed): whoever waited for it may go, its fence signals.
-    fn finish_job(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv, mut job: ClJob, ok: bool) {
-        for j in self.pending.iter_mut() { j.after &= !job.bit; }
-        self.live &= !job.bit;
+    fn finish_job(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv, job: ClJob, ok: bool) {
+        for j in self.pending.iter_mut() { j.after.remove(job.id); }
+        self.live.remove(job.id);
+        self.retire(regs, env, job, ok);
+    }
+
+    /// A job nobody waits for in here any more: give back what it holds, signal its fence.
+    fn retire(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv, mut job: ClJob, ok: bool) {
         // Clean after every CSD job (Linux queues a CACHE_CLEAN job behind each one).
         let clean = job.flush_cache || matches!(job.kind, JobKind::Csd(_));
         if ok && clean && !clean_caches(regs, env) {

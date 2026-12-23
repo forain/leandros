@@ -282,6 +282,7 @@ pub fn init(boot_info: &boot::BootInfo) {
             hyp::dump_state("boot");
         }
         gic::init();
+        if boot_info.cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|t| t == "stop.fiq=1")) { gic::stop_fiq_init(); }
         // Boot line: which exception level the kernel runs at (see hyp.rs).
         hyp::report();
 

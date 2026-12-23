@@ -531,7 +531,9 @@ impl Drop for NameHold<'_> {
 }
 
 struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64, oflags: u32, sbseq: u32, /** sample of the inode's write-back error sequence (`Serve::fsync_with`) */ wbseq: u32,
-    by: By }
+    by: By,
+    /// How many open files have the handle `fh`, once another one was made with it (`Serve::dup_file`).
+    share: Option<Arc<AtomicU32>> }
 
 /// Who opened a file (Linux `f_cred`): fsuid, fsgid and the user namespace, whose id is not given out again while the file is open.
 struct By { uid: u32, gid: u32, ns: u32,
@@ -583,6 +585,9 @@ pub struct Serve {
     /// A second prefix paths may still arrive with (null: none): the old one after [`Serve::move_prefix`] (an op routed
     /// before the move), or the coming one while a move is under way ([`Serve::expect_prefix`]). Leaked like `prefix`.
     alt_prefix: core::sync::atomic::AtomicPtr<&'static str>,
+    /// What the doors of the volume begin with (`Registry::add_door`; null: it never had one), up to the number that tells them apart.
+    /// An open file keeps the door it was opened by in its path, so that names relative to it stay on its mount.
+    door: core::sync::atomic::AtomicPtr<&'static str>,
     pub info: FsInfo,
     /// Read-only now (starts as `info`'s RDONLY; a remount flips it, see `set_ro`).
     ro: core::sync::atomic::AtomicBool,
@@ -839,7 +844,7 @@ pub fn is_mutating(tag: u64) -> bool {
         | VFS_FALLOCATE | VFS_SYMLINK | VFS_LINK | VFS_CHMOD | VFS_LCHMOD | VFS_FCHMOD
         | VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN | VFS_SETXATTR | VFS_LSETXATTR
         | VFS_FSETXATTR | VFS_REMOVEXATTR | VFS_LREMOVEXATTR | VFS_FREMOVEXATTR
-        | VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS | VFS_COPY_RANGE)
+        | VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS | VFS_COPY_RANGE | VFS_TRUNCATE)
 }
 
 /// The memory of a [`Serve`], its caches included. A mount takes it before it makes anything: later nothing is refused.
@@ -891,6 +896,7 @@ impl Serve {
             id: NEXT.fetch_add(1, Relaxed),
             noperm: info.features.has(FsFeatures::NOPERM), ro: core::sync::atomic::AtomicBool::new(info.features.has(FsFeatures::RDONLY)), nodev: core::sync::atomic::AtomicBool::new(false), mnt_flags: core::sync::atomic::AtomicU8::new(0), untrusted: core::sync::atomic::AtomicBool::new(false), fifo_ids: Mutex::new(FifoIds::default()), canon: core::sync::atomic::AtomicBool::new(false), strict_samedir: core::sync::atomic::AtomicBool::new(false), fs, prefix: core::sync::atomic::AtomicPtr::new(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(prefix))), info, root,
             alt_prefix: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            door: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             walk_memo_ns: AtomicU64::new(0), lean_read: core::sync::atomic::AtomicBool::new(false), walk_memo: Mutex::new(Vec::new()), far_names: Mutex::new(Vec::new()), names: [const { NameLock::new() }; NAME_LOCKS], ns_gen: AtomicU64::new(1), ext_epoch: None, own_names: None, inval_seq: AtomicU64::new(0), cgen: AtomicU64::new(1),
             ngen, igen, pgen, made, nocap, lc, dc, ic,
             files: Files::new(paths), stats: Stats::default(),
@@ -913,6 +919,7 @@ impl Serve {
     /// The volume-relative part of the host path `full`: the current prefix stripped, else the alternate one
     /// (a path translated before a [`Serve::move_prefix`] completed names the same file).
     #[inline] fn rl<'a>(&self, full: &'a [u8]) -> &'a [u8] {
+        if let Some(r) = self.by_door(full) { return r; }
         let r = rel(self.pfx(), full);
         if r.len() != full.len() { return r; }
         let q = self.alt_prefix.load(core::sync::atomic::Ordering::Acquire);
@@ -920,6 +927,58 @@ impl Serve {
         let q: &'static str = unsafe { *q };
         if q == "/" { return r; }
         rel(q, full)
+    }
+    /// `full` came in by a door of the volume: what follows the door.
+    #[inline] fn by_door<'a>(&self, full: &'a [u8]) -> Option<&'a [u8]> {
+        let d = self.door.load(core::sync::atomic::Ordering::Acquire);
+        if d.is_null() { return None; }
+        let r = full.strip_prefix(unsafe { *d }.as_bytes())?;
+        Some(&r[r.iter().position(|&c| c == b'/').unwrap_or(r.len())..])
+    }
+    /// The prefix `full` came in by: a door, or the volume's own.
+    fn prefix_of<'a>(&self, full: &'a [u8]) -> &'a [u8] {
+        match self.by_door(full) { Some(r) => &full[..full.len() - r.len()], None => self.pfx().as_bytes() }
+    }
+    /// The same, to put a name of the volume after it: empty for "/".
+    fn above(&self, full: &[u8]) -> Vec<u8> { match self.prefix_of(full) { b"/" => Vec::new(), p => p.to_vec() } } // bounded: PATH_MAX
+    /// The name of `full` in the volume, without a slash in front: equal for equal names, by whichever prefix they came in.
+    fn name_in<'a>(&self, full: &'a [u8]) -> &'a [u8] {
+        let r = self.rl(full);
+        &r[r.iter().take_while(|&&c| c == b'/').count()..]
+    }
+    /// `path` names what `from` does or something below it, by whichever prefix: the same with `to` in place of `from`.
+    fn renamed(&self, path: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
+        let (p, f, t) = (self.name_in(path), self.name_in(from), self.name_in(to));
+        let (at, rest) = (path.len() - p.len(), p.strip_prefix(f)?);
+        if !rest.is_empty() && rest[0] != b'/' { return None; }
+        let mut v = Vec::with_capacity(at + t.len() + rest.len()); // bounded: PATH_MAX
+        v.extend_from_slice(&path[..at]); v.extend_from_slice(t); v.extend_from_slice(rest);
+        Some(v)
+    }
+    /// Paths may come in by doors that begin with `stem` from now on.
+    pub fn expect_doors(&self, stem: &str) {
+        if self.door.load(core::sync::atomic::Ordering::Acquire).is_null() {
+            let stem: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(stem).into_boxed_str());
+            self.door.store(alloc::boxed::Box::into_raw(alloc::boxed::Box::new(stem)), core::sync::atomic::Ordering::Release);
+        }
+    }
+    /// May a file be open by a name of `p`? (With a door, by another spelling of it than the one that is counted.)
+    fn may_be_open(&self, p: &[u8]) -> bool { !self.door.load(core::sync::atomic::Ordering::Acquire).is_null() || self.files.named(p) }
+    /// Is a file or directory open that lies at or below `full`, by whichever way it was opened?
+    pub fn open_below(&self, full: &[u8]) -> bool {
+        let at = self.name_in(full);
+        self.files.any(|f| self.name_in(&f.path).strip_prefix(at).is_some_and(|r| r.is_empty() || r[0] == b'/' || at.is_empty()))
+    }
+    /// The path `full` of this volume, by `door` instead of the prefix it has.
+    pub fn by_way(&self, door: &[u8], full: &[u8]) -> Vec<u8> {
+        let n = self.name_in(full);
+        let mut v = door.to_vec(); // bounded: PATH_MAX
+        if !n.is_empty() { v.push(b'/'); v.extend_from_slice(n); }
+        v
+    }
+    /// The mount behind `door` is gone: files opened by it go by `own` from now on.
+    pub fn door_closed(&self, door: &str, own: &str) {
+        self.files.each_mut(|f| { if let Some(p) = rebase_path(&f.path, door, own) { f.path = p; } });
     }
     /// A move of the volume to `new` is about to be published to the router: paths may arrive with it already.
     pub fn expect_prefix(&self, new: &'static str) {
@@ -1007,6 +1066,11 @@ impl Serve {
         g.fetch_add(1, SeqCst);
         self.cgen.fetch_add(1, SeqCst);
     }
+    /// A stacking mount (overlay) is made of this one: it names the files by their numbers without a handle or a cached name that
+    /// would show it (Linux: it holds the dentries), so a file system that can forget a number must not do so now.
+    pub fn stacked(&self) -> bool { self.layer_root(0).is_some() }
+    /// The first directory from number `from` on that a layer of such a mount is rooted at: without it the layer is gone.
+    pub fn layer_root(&self, from: u64) -> Option<u64> { crate::stack::layer_root(self.port.load(Relaxed), from) }
     /// drop_caches(2): forget all dentries and inodes.
     pub fn drop_caches(&self) { self.bump_ns_gen(); self.fs.drop_caches(2); }
     /// drop_caches(2), dentry/inode half (lane colddrop): stale every cached entry (epoch bump) and free the dcache,
@@ -1671,7 +1735,7 @@ impl Serve {
         let jroot = host.jail_root();
         let jailed = jroot.len() > 1;
         let jrel: Option<Vec<Vec<u8>>> = if jailed {
-            jail_in_volume(self.pfx(), &jroot).map(|r| r.split(|&b| b == b'/').filter(|x| !x.is_empty()).map(|x| x.to_vec()).collect())
+            self.by_door(&jroot).or_else(|| jail_in_volume(self.pfx(), &jroot)).map(|r| r.split(|&b| b == b'/').filter(|x| !x.is_empty()).map(|x| x.to_vec()).collect()) // bounded: PATH_MAX
         } else { None };
         let jdepth = jrel.as_ref().map_or(0, |j| j.len());
         let name_max = if self.info.name_max == 0 { 255 } else { self.info.name_max as usize };
@@ -1684,7 +1748,7 @@ impl Serve {
         let (asks, mut moved) = (!self.canon.load(Relaxed), false);
         let crosses = |names: &[Vec<u8>], cp: &[u8], comps: &VecDeque<Vec<u8>>, links: u32| -> bool {
             if !host.may_lead(cp) { return false; }
-            let mut dir = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() }; // bounded: PATH_MAX
+            let mut dir = self.above(full);
             for n in names { dir.push(b'/'); dir.extend_from_slice(n); }
             if dir.is_empty() { dir.push(b'/'); }
             let Some(mut to) = host.step_leads(full, &dir, cp) else { return false };
@@ -1707,6 +1771,14 @@ impl Serve {
                     continue;
                 }
                 if stack.len() > 1 { stack.pop(); names.pop(); continue; }
+                if let Some(r) = self.by_door(full) {
+                    // Where the mount behind the door stands is the VFS's to say.
+                    let mut to = full[..full.len() - r.len()].to_vec(); // bounded: PATH_MAX
+                    to.extend_from_slice(b"/..");
+                    to.extend_from_slice(&tail(&comps));
+                    host.redirect(&normalize(full), &to);
+                    return Err(Wr::Redirect);
+                }
                 if self.pfx() == "/" { continue; }
                 // `..` above the volume root: the VFS continues in the parent mount.
                 let mut to = dirname(self.pfx()).to_vec();
@@ -1808,7 +1880,7 @@ impl Serve {
         if !n.v.attr.is_dir() { return Err(Some(ENOTDIR)); }
         if !self.mayf(lc.cred(), &n.v, xattr::MAY_EXEC) { return Err(Some(EACCES)); }
         if n.v.attr.attributes & ATTR_GATED != 0 { self.fs.gate(Ino(n.ino), Access::Search, lc.cx()).map_err(Some)?; }
-        let mut p = if self.pfx() == "/" { Vec::new() } else { self.pfx().as_bytes().to_vec() }; // bounded: PATH_MAX
+        let mut p = self.above(full);
         if at != b"/" { p.extend_from_slice(&at); }
         if p.is_empty() { p.push(b'/'); }
         Ok((p, links))
@@ -1826,11 +1898,34 @@ impl Serve {
     }
     /// A second open of the inode behind regular open file `fid` with access mode `flags & 3` (the exe pin of an
     /// anonymous file re-opens through it); no path or permission check, the caller holds the descriptor.
+    ///
+    /// On a REMOTE file system a second open with the same access is the same open there, as for a mapping on Linux: the server is
+    /// not asked, and hears of the end when the last of them is closed.
     pub fn dup_file(&self, fid: u64, flags: u32, cx: &Cx) -> Option<u64> {
+        if self.info.features.has(FsFeatures::REMOTE) {
+            let new = Arc::new(AtomicU32::new(1));
+            let f = {
+                let mut g = self.files.lock(fid);
+                let f = g.get_mut(fid as usize)?.as_mut()?;
+                if f.dir { return None; }
+                (f.flags & O_ACCMODE == flags as u64 & O_ACCMODE).then(|| {
+                    let s = f.share.get_or_insert(new);
+                    s.fetch_add(1, SeqCst);
+                    (f.ino, f.path.clone(), f.fh, f.oflags, s.clone())
+                })
+            };
+            if let Some((ino, path, fh, oflags, share)) = f {
+                let f = OFile { ino, dir: false, pos: 0, path, fh, flags: flags as u64 & O_ACCMODE, oflags, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: By::new(cx), share: Some(share.clone()) };
+                return match self.add_file(f) {
+                    Ok(slot) => Some(slot as u64),
+                    Err(_) => { self.end_file(ino, fh, Some(&share)); None }
+                };
+            }
+        }
         let (ino, path) = { let g = self.files.lock(fid); let f = g.get(fid as usize)?.as_ref()?; if f.dir { return None; } (f.ino, f.path.clone()) };
         let of = (flags & 3) as u64;
         let (fh, ofl) = self.fs.open(Ino(ino), of as u32, cx).ok()?;
-        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: By::new(cx) }) {
+        match self.add_file(OFile { ino, dir: false, pos: 0, path, fh, flags: of, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(ino), by: By::new(cx), share: None }) {
             Ok(slot) => Some(slot as u64),
             Err(_) => { self.fs.release(Ino(ino), fh); None }
         }
@@ -2160,9 +2255,13 @@ impl Serve {
         self.dput_in(dir, name, (ent.ino.0, ent.attr.gen), false, Self::exp(host, ent.entry_ttl_ns), ep, Some((expected, now, keep, sh)), None);
         self.cgen.fetch_add(1, SeqCst);
     }
+    /// An open file left the table: its handle goes, unless another one has it too (`dup_file`).
+    fn end_file(&self, ino: u64, fh: Fh, share: Option<&AtomicU32>) {
+        if share.map_or(true, |s| s.fetch_sub(1, SeqCst) == 1) { self.fs.release(Ino(ino), fh); }
+    }
     pub fn close(&self, fid: u64) {
         let f = self.files.remove(fid);
-        if let Some(f) = f { self.fs.release(Ino(f.ino), f.fh); }
+        if let Some(f) = f { self.end_file(f.ino, f.fh, f.share.as_deref()); }
         release_hook();
     }
     /// close(2): flush (its error is the close's), then release.
@@ -2170,7 +2269,7 @@ impl Serve {
         let f = self.files.remove(fid);
         let Some(f) = f else { return Ok(()) };
         let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
-        self.fs.release(Ino(f.ino), f.fh);
+        self.end_file(f.ino, f.fh, f.share.as_deref());
         release_hook();
         r
     }
@@ -2627,7 +2726,7 @@ impl Serve {
         // `close_flush` with its existence test in the same lock round (an unknown slot is EBADF here, Ok there).
         let Some(f) = self.files.remove(fid) else { return EBADF.neg() };
         let r = if f.dir { Ok(()) } else { self.fs.flush(Ino(f.ino), f.fh) };
-        self.fs.release(Ino(f.ino), f.fh);
+        self.end_file(f.ino, f.fh, f.share.as_deref());
         release_hook();
         match r { Ok(()) => 0, Err(e) => e.neg() }
     }
@@ -2717,7 +2816,7 @@ impl Serve {
         if !matches!(node.v.attr.kind(), S_IFCHR | S_IFBLK) || flags & O_PATH != 0 { return None; }
         let code = self.open_finish_v(host, node, full, flags, &lc, false, &[]);
         if code > -DEVNODE_BASE { return None; }
-        let pfx = self.pfx().as_bytes();
+        let pfx = self.prefix_of(full);
         let mut p = Vec::new();
         p.try_reserve_exact(pfx.len() + at.len()).ok()?;
         p.extend_from_slice(if pfx == b"/" { b"" } else { pfx });
@@ -2837,12 +2936,13 @@ impl Serve {
        
        
         let opath = if want_canon && !canon_path.is_empty() {
-            let mut p = Vec::with_capacity(self.pfx().len() + canon_path.len());
-            if self.pfx() != "/" { p.extend_from_slice(self.pfx().as_bytes()); }
+            let pfx = self.prefix_of(full);
+            let mut p = Vec::with_capacity(pfx.len() + canon_path.len()); // bounded: PATH_MAX
+            if pfx != b"/" { p.extend_from_slice(pfx); }
             if canon_path == b"/" { if p.is_empty() { p.push(b'/'); } } else { p.extend_from_slice(canon_path); }
             p
         } else { full.to_vec() };
-        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(node.ino), by: By::new(lc.cx()) };
+        let f = OFile { ino: node.ino, dir, pos: 0, path: opath, fh, flags, oflags: ofl.0, sbseq: self.maps.sb.sample(), wbseq: self.wb_sample(node.ino), by: By::new(lc.cx()), share: None };
        
        
         match self.add_file(f) {

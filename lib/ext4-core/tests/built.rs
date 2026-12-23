@@ -307,27 +307,182 @@ fn journal_replays_metadata_and_superblock() {
     assert_eq!(fs.sb.compat, 0x24);
 }
 
+/// A volume with files, a log with one transaction, and an area of 11 blocks for fast commits. `f` fills it; it gets the first of 30 free blocks.
+fn fast(f: impl Fn(&mut Fc, u32)) -> (Img, Vec<usize>) { fast_with(f, 0, 0x31) }
+fn fast_with(f: impl Fn(&mut Fc, u32), tid: u32, inc: u32) -> (Img, Vec<usize>) {
+    let mut im = Img::new(1024, 700, true);
+    im.file(12, 3000, &[(0, pat(3000, 1))]);
+    im.file(13, 10, &[(0, pat(10, 2))]);
+    im.file(15, 700, &[(0, pat(700, 3))]);
+    im.dir(14, 2, &[(15, 1, "x"), (17, 2, "gone")]);
+    im.dir(17, 14, &[]);
+    im.dir(2, 2, &[(12, 1, "a"), (13, 1, "b"), (14, 2, "d")]);
+    let free = im.alloc(30);
+    for i in 0..30 { im.write(free + i, &pat(1024, 200 + i as u8)); }
+    let mut j = Jnl::new(&mut im, 60, 1, inc, 0);
+    j.tx(&mut im, &[Rec::Block(690, &[1; 1024])], true);
+    // the journal superblock says how many: 12, the first one is not used
+    let mut b = im.b[im.at(j.start)..im.at(j.start) + 1024].to_vec();
+    b32(&mut b, 0x54, 12);
+    b32(&mut b, 0xFC, 0);
+    let c = ext4_core::crc::crc32c(!0, &b);
+    b32(&mut b, 0xFC, c);
+    im.write(j.start, &b);
+    let mut fc = Fc::new(1024, j.seq.wrapping_add(tid));
+    f(&mut fc, free);
+    assert!(fc.b.len() <= 11 * 1024);
+    im.write(j.start + 49, &fc.b);
+    let at = im.at(j.start + 49);
+    (im, (0..fc.b.len()).step_by(1024).map(|o| at + o).collect())
+}
+const TREE: u32 = EXTENTS;
+fn tree(im: &mut Img) -> std::collections::BTreeMap<String, (u16, u64, Vec<u8>)> { walk(&open(&im.finish()).unwrap()).unwrap() }
+
 #[test]
-fn journal_fast_commits_and_unknown_features_are_refused() {
-    // The journal has 30 blocks, 4 of them for fast commits: the ring ends before block 26, the first fast commit is in block 27.
-    let mk_at = |inc: u32, tid: Option<u32>, at: u32| {
-        let mut im = Img::new(1024, 400, true);
-        im.dir(2, 2, &[]);
-        let mut j = Jnl::new(&mut im, 30, 1, inc, 0);
-        j.tx(&mut im, &[Rec::Block(390, &[1; 1024])], true);
-        if let Some(t) = tid {
-            let mut b = vec![0u8; 1024];
-            p16(&mut b, 0, 9);
-            p16(&mut b, 2, 8);
-            p32(&mut b, 8, j.seq.wrapping_add(t));
-            im.write(j.start + at, &b);
-        }
-        open(&im.finish()).err()
+fn fast_commits_are_laid_over_the_volume() {
+    let ops = |f: &mut Fc, free: u32| {
+        // a file, a directory with a link in it
+        f.inode(20, 7, 0o100600, 1, 1500, TREE, &[]);
+        f.add(20, 0, 2, free);
+        f.create(2, "new", 20);
+        f.inode(21, 8, 0o040700, 2, 1024, TREE, &[]);
+        f.create(2, "nd", 21);
+        f.inode(22, 9, 0o120777, 1, 6, 0, b"target");
+        f.create(21, "ln", 22);
+        f.commit();
+        // a removed name, a renamed file, one block exchanged and one gone, a removed directory
+        f.unlink(2, "b", 13);
+        f.link(2, "moved", 15);
+        f.unlink(14, "x", 15);
+        f.unlink(14, "gone", 17);
+        f.add(12, 1, 1, free + 5);
+        f.del(12, 0, 1);
+        f.inode(12, 1, 0o100640, 1, 2500, TREE, &[]);
+        f.commit();
+        // the number of a file is used again, with nothing of the former one
+        f.unlink(2, "new", 20);
+        f.inode(20, 70, 0o100600, 1, 2048, TREE, &[]);
+        f.add(20, 1, 1, free + 9);
+        f.create(21, "again", 20);
+        f.commit();
     };
-    let mk = |inc, tid| mk_at(inc, tid, 27);
-    assert_eq!(mk_at(0x31, Some(0), 26), None, "the block between the ring and the fast commits is not used");
-    assert_eq!(mk(0x31, None), None);
-    assert_eq!(mk(0x31, Some(u32::MAX)), None, "left over from an older transaction");
-    assert!(matches!(mk(0x31, Some(0)), Some(Error::Unsupported(_))));
-    assert_eq!(mk(0x51, None), Some(Error::Unsupported("journal features")));
+    let (mut im, _) = fast(ops);
+    let img = im.finish();
+    let v = open(&img).unwrap();
+    assert_eq!(v.fast_commits(), 3);
+    let t = walk(&v).unwrap();
+    assert_eq!(t.keys().collect::<Vec<_>>(), ["/a", "/d", "/moved", "/nd", "/nd/again", "/nd/ln"]);
+    let a = pat(3000, 1);
+    assert_eq!(t["/a"], (0o100640, 2500, [&[0; 1024][..], &pat(1024, 205), &a[2048..2500]].concat()));
+    assert_eq!(t["/moved"].2, pat(700, 3));
+    assert_eq!(t["/nd/ln"], (0o120777, 6, b"target".to_vec()));
+    assert_eq!(t["/nd/again"].2, [&[0; 1024][..], &pat(1024, 209)].concat());
+    let links = |n: u32| v.inode(n).unwrap().nlink;
+    assert_eq!((links(2), links(14), links(21)), (3, 2, 2), "directories in the root and in /d");
+    let (root, nd) = (v.inode(2).unwrap(), v.inode(21).unwrap());
+    assert_eq!((v.lookup(&nd, b"."), v.lookup(&nd, b".."), v.lookup(&nd, b"b")), (Ok(21), Ok(2), Err(Error::NotFound)));
+    assert_eq!(v.lookup(&root, b"new"), Err(Error::NotFound));
+    // a listing goes on after every entry
+    for (dir, want) in [(&root, 6), (&nd, 4)] {
+        let (mut cookie, mut names) = (0, vec![]);
+        loop {
+            let n = names.len();
+            v.readdir(dir, cookie, &mut |name, ino, ft, next| {
+                if names.len() > n { return false; }
+                names.push((name.to_vec(), ino, ft));
+                cookie = next;
+                true
+            }).unwrap();
+            if names.len() == n { break; }
+        }
+        assert_eq!(names.len(), want);
+        for (n, i, ft) in &names {
+            assert_eq!(v.lookup(dir, n), Ok(*i));
+            assert_eq!(*ft == 2, v.inode(*i).unwrap().is_dir());
+        }
+    }
+    let noload = Fs::open(Mem(img), Options { kind: Kind::Ext4, noload: true }).unwrap();
+    assert!(walk(&noload).unwrap().contains_key("/b"));
+}
+
+#[test]
+fn fast_commits_work_on_what_linux_left_half_done() {
+    // the names are changed already
+    let ops = |f: &mut Fc, _: u32| {
+        f.link(2, "a", 12);
+        f.unlink(2, "other", 12);
+        f.unlink(2, "b", 12); // the name is another file's now
+        f.unlink(30, "nowhere", 12);
+        f.commit();
+    };
+    let (mut im, _) = fast(|f, _| f.commit());
+    let before = tree(&mut im);
+    assert_eq!(tree(&mut fast(ops).0), before);
+}
+
+#[test]
+fn fast_commits_end_at_the_last_valid_tail() {
+    let ops = |f: &mut Fc, free: u32| {
+        f.unlink(2, "a", 12);
+        f.commit();
+        f.add(15, 0, 1, free);
+        // more than a block
+        for i in 0..40 { f.link(2, &format!("name {i} {}", "x".repeat(50)), 13); }
+        f.commit();
+        f.unlink(2, "b", 13);
+    };
+    let (mut im, spots) = fast(ops);
+    let whole = tree(&mut im);
+    assert_eq!(whole.len(), 40 + 4, "the last one has no tail");
+    let one = tree(&mut fast(|f, _| { f.unlink(2, "a", 12); f.commit(); }).0);
+    assert_eq!(one.keys().collect::<Vec<_>>(), ["/b", "/d", "/d/gone", "/d/x"]);
+    let none = tree(&mut fast(|_, _| {}).0);
+    assert!(none.contains_key("/a"));
+    // one wrong byte ends the log before its commit
+    for (n, s) in spots.iter().enumerate() {
+        for o in [20, 700] {
+            let mut im = fast(ops).0;
+            im.b[s + o] ^= 1;
+            let want = if n == 0 { if o == 20 { &none } else { &whole } } else if n + 1 < spots.len() { &one } else { &whole };
+            assert_eq!(tree(&mut im), *want, "block {n}, byte {o}");
+        }
+    }
+    // left over from another transaction, or without the feature
+    assert_eq!(tree(&mut fast_with(ops, 1, 0x31).0), none);
+    assert_eq!(tree(&mut fast_with(ops, u32::MAX, 0x31).0), none);
+    assert_eq!(tree(&mut fast_with(ops, 0, 0x11).0), none);
+}
+
+#[test]
+fn damaged_fast_commits() {
+    let refused = |f: &dyn Fn(&mut Fc, u32)| open(&fast(f).0.finish()).err();
+    assert_eq!(refused(&|f, _| { f.unlink(2, "a/b", 12); f.commit(); }), Some(Error::Corrupt("fast commit: name")));
+    assert_eq!(refused(&|f, _| { f.link(2, "..", 12); f.commit(); }), Some(Error::Corrupt("fast commit: name")));
+    assert_eq!(refused(&|f, _| { f.add(12, 0, 5, 698); f.commit(); }), Some(Error::Corrupt("fast commit: file range")));
+    assert_eq!(refused(&|f, _| { f.del(12, 5, u32::MAX); f.commit(); }), Some(Error::Corrupt("fast commit: file range")));
+    assert_eq!(refused(&|f, _| { f.b[4] = 1; f.commit(); }), Some(Error::Unsupported("fast commit features (mount it on Linux once)")));
+    assert_eq!(open(&fast_with(|_, _| {}, 0, 0x51).0.finish()).err(), Some(Error::Unsupported("journal features")));
+    // random values under a right checksum: no panic, no endless loop
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % n as u64) as usize };
+    for _ in 0..3000 {
+        let mut plan = vec![];
+        for _ in 0..1 + rnd(25) { plan.push((rnd(6), rnd(24) as u32, rnd(24) as u32, rnd(5), rnd(40) as u32, rnd(4))); }
+        let (mut im, _) = fast(|f, free| {
+            for (op, a, b, n, l, k) in &plan {
+                let name = ["a", "b", "x", "new", "gone"][*n];
+                match op {
+                    0 => f.inode(*a, *l % 3, [0o100644, 0o040755, 0o120777, 0][*k], (*l % 4) as u16, l * 300, [TREE, 0, 0x1000_0000, TREE][(*b % 4) as usize], &[*b as u8; 60]),
+                    1 => f.add(*a, *l, *b as u16 + [0, 32768][*k % 2], free + b),
+                    2 => f.del(*a, *l, *b),
+                    3 => f.create(*a, name, *b),
+                    4 => f.link(*a, name, *b),
+                    _ => f.unlink(*a, name, *b),
+                }
+                if *k == 0 && *n == 0 && f.b.len() < 6 * 1024 { f.commit(); }
+            }
+            f.commit();
+        });
+        if let Ok(v) = open(&im.finish()) { let _ = walk(&v); }
+    }
 }

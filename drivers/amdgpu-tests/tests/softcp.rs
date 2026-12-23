@@ -29,6 +29,9 @@ impl GpuMem for Vm {
         }
         true
     }
+    fn writable(&self, va: u64, len: usize) -> bool {
+        (va / 4096..=(va + len as u64 - 1) / 4096).all(|p| self.pages.contains_key(&p) && !self.ro.contains(&p))
+    }
     fn timestamp(&self) -> u64 { 0x1122_3344_5566_7788 }
     fn relax(&mut self) { self.relaxed += 1; }
     fn go_on(&mut self, bytes: u32) -> bool { assert!(bytes <= STEP); self.moved += bytes as u64; self.budget.map_or(true, |b| self.moved < b) }
@@ -471,4 +474,49 @@ fn long_jobs_end_when_told_to() {
     w.resize(10004, 5);
     vm.moved = 0;
     assert!(matches!(run(&mut vm, &w), Outcome::Runaway(_)));
+}
+
+/// A decode as `send_cmd_dec` (radeon_vcn_dec.c) emits it, filled up to 16 dwords with 0x81ff (amdgpu_cs.cpp).
+#[test]
+fn vcn_decode_checks_its_buffers() {
+    let cmd = |ib: &mut Vec<u32>, c: u32, a: u64| ib.extend([VCN_REG_DATA0, a as u32, VCN_REG_DATA1, (a >> 32) as u32, VCN_REG_CMD, c << 1]);
+    let fill = |ib: &mut Vec<u32>| while ib.len() % 16 != 0 { ib.push(VCN_NOP) };
+    let go = |vm: &mut Vm, ib: &[u32]| { vm.dw(IB, ib); run_vcn_dec(vm, IB, ib.len() as u32 * 4, 1 << 16) };
+    const HI: u64 = 0x1_0000_0000; // above 4 GiB: DATA1 counts
+    let setup = |ty: u32| {
+        let mut vm = Vm::default();
+        vm.map(IB, 1); vm.map(BUF, 1); vm.map(HI, 2);
+        vm.dw(BUF, &[40, 40, 1, ty, 7]);
+        vm
+    };
+    let ib_for = |target: Option<u64>| {
+        let mut ib = Vec::new();
+        cmd(&mut ib, VCN_CMD_SESSION_CONTEXT, BUF + 0x800);
+        cmd(&mut ib, VCN_CMD_MSG, BUF);
+        cmd(&mut ib, VCN_CMD_DPB, HI);
+        cmd(&mut ib, VCN_CMD_BITSTREAM, BUF + 0x400);
+        if let Some(t) = target { cmd(&mut ib, VCN_CMD_TARGET, t); }
+        cmd(&mut ib, VCN_CMD_FEEDBACK, BUF + 0x200);
+        ib.extend([VCN_REG_ENGINE_CNTL, 1]);
+        fill(&mut ib);
+        ib
+    };
+    assert!(go(&mut setup(VCN_MSG_DECODE), &ib_for(Some(HI + 4096))).is_done());
+    // a target that is not mapped, or mapped for reading only
+    assert!(matches!(go(&mut setup(VCN_MSG_DECODE), &ib_for(Some(HI + 0x10_0000))), Outcome::Fault { va, .. } if va == HI + 0x10_0000));
+    let mut vm = setup(VCN_MSG_DECODE);
+    vm.ro.push(HI / 4096 + 1);
+    assert!(matches!(go(&mut vm, &ib_for(Some(HI + 4096))), Outcome::Fault { va, .. } if va == HI + 4096));
+    // a decode without a target, but a create message needs none; no such message
+    assert_eq!(go(&mut setup(VCN_MSG_DECODE), &ib_for(None)).fence_error(), 22);
+    assert!(go(&mut setup(VCN_MSG_CREATE), &ib_for(None)).is_done());
+    assert_eq!(go(&mut setup(9), &ib_for(None)).fence_error(), 22);
+    // an unknown command, a type-3 packet, a packet past the end
+    let mut ib = Vec::new();
+    cmd(&mut ib, 0x77, BUF);
+    assert_eq!(go(&mut setup(0), &ib).fence_error(), 22);
+    assert_eq!(go(&mut setup(0), &[pkt3(PKT3_NOP, 0)]).fence_error(), 22);
+    assert_eq!(go(&mut setup(0), &[1 << 16 | VCN_REG_DATA0, 0]).fence_error(), 22);
+    // fillers alone
+    assert!(go(&mut setup(0), &[VCN_NOP, 2 << 30, VCN_NOP]).is_done());
 }

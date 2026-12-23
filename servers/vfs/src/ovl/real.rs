@@ -191,7 +191,14 @@ pub fn rmdir(pid: u32, path: &[u8]) -> Result<(), i32> {
 pub fn rename(pid: u32, old: &[u8], new: &[u8], noreplace: bool) -> Result<(), i32> {
     let o = cz(old);
     let n = cz(new);
-    call(pid, VFS_RENAME, &[p(&o), p(&n), if noreplace { 1 } else { 0 }]).map(|_| ())
+    // Again when another rename had the names (and mounts below them) for itself.
+    for _ in 0..crate::mnt::moves::TRIES {
+        match call(pid, VFS_RENAME, &[p(&o), p(&n), if noreplace { 1 } else { 0 }]) {
+            Err(e) if e == -crate::mnt::moves::VFS_EMOVED => {}
+            r => return r.map(|_| ()),
+        }
+    }
+    Err(16)
 }
 
 pub fn chmod(pid: u32, path: &[u8], mode: u32, seen: &fscore::SetAttr) -> Result<(), i32> {

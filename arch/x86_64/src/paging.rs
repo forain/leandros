@@ -373,7 +373,7 @@ unsafe fn ensure_table(parent: *mut u64, idx: usize, flags: PageTableFlags) -> O
         }
         let table_phys = match new_phys {
             Some(p) => p,
-            None => { let p = alloc_zeroed_page()?; new_phys = Some(p); p }
+            None => { let p = alloc_zeroed_page(flags.contains(PageTableFlags::USER))?; new_phys = Some(p); p }
         };
         let new = (table_phys as u64 & PHYS_ADDR_MASK) | intermediate_flags.bits();
         if slot.compare_exchange(entry, new, Ordering::AcqRel, Ordering::Acquire).is_ok() {
@@ -385,8 +385,9 @@ unsafe fn ensure_table(parent: *mut u64, idx: usize, flags: PageTableFlags) -> O
 /// Allocate and zero a 4 KiB page for an intermediate page-table node.
 /// Zeros it via the HHDM virtual address.
 /// Returns the PHYSICAL address (for storage in parent PTE), or `None` on OOM.
-unsafe fn alloc_zeroed_page() -> Option<usize> {
-    let phys = mm::buddy::alloc_user(0)?;
+/// `user`: a table of a process, charged to its cgroup.
+unsafe fn alloc_zeroed_page(user: bool) -> Option<usize> {
+    let phys = mm::memcg::alloc_table(user)?;
     let virt = mm::phys_to_virt(phys) as *mut u8;
     virt.write_bytes(0, mm::buddy::PAGE_SIZE);
     Some(phys)
@@ -711,7 +712,9 @@ unsafe fn flush_remote_wait(t: &mut mm::paging::FlushTicket) -> bool {
 unsafe fn flush_remote(root: usize) {
     let mut t = mm::paging::FlushTicket::EMPTY;
     flush_remote_start(root, &mut t);
-    flush_remote_wait(&mut t);
+    // Nobody hears of a CPU that did not answer in time, so this waits longer than a caller with a ticket of its own. What a
+    // flush protects from being used again must still go by a ticket.
+    for _ in 0..8 { if flush_remote_wait(&mut t) { return; } }
 }
 
 unsafe fn flush_local(root: usize, va: usize, pages: usize) {
@@ -960,7 +963,7 @@ pub unsafe fn debug_walk_pte(pml4_phys: usize, virt: usize) {
 /// Called by `sched::spawn_user` via an `extern "C"` declaration.
 #[no_mangle]
 pub unsafe extern "C" fn arch_alloc_page_table_root() -> usize {
-    match mm::buddy::alloc_user(0) {
+    match mm::memcg::alloc_table(true) {
         Some(phys) => {
             let hhdm_offset = mm::phys_to_virt(0);
             let new_pml4 = (phys + hhdm_offset) as *mut u64;

@@ -16,13 +16,19 @@ use alloc::vec::Vec;
 pub const NETLINK_KOBJECT_UEVENT: usize = 15;
 const MSG_TRUNC_F: usize = 0x20;
 const MAX_QUEUED: usize = 64;
-const MAX_QUEUED_NF: usize = 4096;
+/// Bytes that may wait in a socket before SO_RCVBUF is set.
+const RCVBUF: usize = 212_992;
+/// Bytes of answers longer than the receive buffer that may wait in all sockets of one user together.
+const USER_WAITING: usize = 16 << 20;
+/// What a waiting datagram costs besides its data.
+const DGRAM_COST: usize = 64;
 /// Most uevents a socket can queue, however large its receive buffer (`set_rcvbuf`).
 const MAX_QUEUED_UEV: usize = 8192;
 
 /// One queued datagram. Its address and credentials are the sender's: the kernel is port 0, pid 0, uid 0.
 #[derive(Clone)]
 struct Dgram { data: Arc<Vec<u8>>, from: u32, groups: u32, cred: Ucred }
+impl Dgram { fn cost(&self) -> usize { self.data.capacity() + DGRAM_COST } }
 impl From<Vec<u8>> for Dgram {
     fn from(d: Vec<u8>) -> Dgram { Dgram { data: Arc::new(d), from: 0, groups: 0, cred: Ucred { pid: 0, uid: 0, gid: 0 } } }
 }
@@ -43,8 +49,11 @@ struct NlSock {
     /// connect(2) destination (pid, groups); only the kernel (pid 0) is meaningful.
     peer: Option<(u32, u32)>,
     q: VecDeque<Dgram>,
-    /// Bytes of the queued uevents (`enqueue`).
+    /// What the queued datagrams cost (`Dgram::cost`).
     qbytes: usize,
+    /// How much of that may wait (SO_RCVBUF, doubled as on Linux), and the user who pays for longer answers.
+    rcvbuf: usize,
+    uid: u32,
     /// SO_PASSCRED: recvmsg attaches the sender's credentials (the kernel's: pid 0, uid 0).
     passcred: bool,
     /// Bumped on every enqueue: the poll edge sequence.
@@ -79,14 +88,14 @@ fn task_admin(ns: u16) -> bool { sched::caps::ns_capable_in(sched::ns::owner_use
 
 /// A new netlink description `ofd` owned by process `tgid`, the caller.
 pub fn create(ofd: u32, tgid: u32, netns: u16, proto: usize) {
-    let opener_admin = task_admin(netns);
+    let (opener_admin, uid) = (task_admin(netns), sched::ns::charged_uid());
     let mut m = NL.lock();
     m.retain(|&k, _| vfs::ofd::live(k));
     // Linux autobind: nl_portid is the pid as the creator sees it (task_tgid_vnr).
     // bwrap checks nlmsg_pid == getpid() inside its new pid namespace.
     let vn = sched::pidns::pidns_of(tgid);
     let portid = if vn != 0 { sched::pidns::to_v(vn, tgid) } else { tgid };
-    m.insert(ofd, NlSock { pid: portid, bound: false, cap: MAX_QUEUED, ns: sched::ns::NsRef::get(netns), opener_admin, groups: 0, proto, peer: None, q: VecDeque::new(), qbytes: 0, passcred: false, gen: 0, overrun: false });
+    m.insert(ofd, NlSock { pid: portid, bound: false, cap: MAX_QUEUED, ns: sched::ns::NsRef::get(netns), opener_admin, groups: 0, proto, peer: None, q: VecDeque::new(), qbytes: 0, rcvbuf: RCVBUF, uid, passcred: false, gen: 0, overrun: false });
     NL_EVER.store(1, Ordering::Release);
 }
 
@@ -255,10 +264,40 @@ fn trace_rep(replies: &[Vec<u8>], ns: u16) {
 
 /// Queue `d` for `s`. False when the queue is full or there is no memory.
 fn enqueue(s: &mut NlSock, d: Dgram) -> bool {
-    let bytes = s.qbytes + d.data.len();
-    let ok = s.q.len() < s.cap && bytes <= (s.cap * 768).max(212_992) && s.q.try_reserve(1).is_ok();
+    let bytes = s.qbytes + d.cost();
+    let ok = s.q.len() < s.cap && bytes <= (s.cap * 768).max(RCVBUF) && s.q.try_reserve(1).is_ok();
     if ok { s.q.push_back(d); s.qbytes = bytes; s.gen += 1; }
     ok
+}
+
+/// Queue the answers `replies` for `ofd`. As on Linux a socket takes datagrams until more than its receive buffer waits; the
+/// rest is lost and the next receive says ENOBUFS. Linux makes a long list piece by piece as it is read. Here it is made at
+/// once, so one that finds the queue empty may be longer than the buffer, as far as its user has room for such.
+fn answer(ofd: u32, replies: Vec<Vec<u8>>) {
+    let mut d: Vec<Dgram> = Vec::new();
+    let ok = d.try_reserve_exact(replies.len()).is_ok();
+    if ok { d.extend(replies.into_iter().map(Dgram::from)); }
+    let mut left = d.into_iter();
+    let mut m = NL.lock();
+    let Some((uid, empty, buf)) = m.get(&ofd).map(|s| (s.uid, s.q.is_empty(), s.rcvbuf)) else { return };
+    let may = if empty && left.as_slice().iter().map(|d| d.cost()).sum::<usize>() > buf {
+        let others: usize = m.values().filter(|s| s.uid == uid && s.qbytes > s.rcvbuf).map(|s| s.qbytes).sum();
+        buf.max(USER_WAITING.saturating_sub(others))
+    } else { buf };
+    if let Some(s) = m.get_mut(&ofd) {
+        if !ok || s.q.try_reserve(left.len()).is_err() { s.overrun = true; } else {
+            while s.qbytes <= may {
+                let Some(d) = left.next() else { break };
+                s.qbytes += d.cost();
+                s.q.push_back(d);
+            }
+            s.overrun |= left.len() != 0;
+        }
+        s.gen += 1;
+    }
+    drop(m);
+    drop(left); // outside the lock
+    sock_state_moved(&[sock_state_key(ofd)]);
 }
 
 /// A uevent from user space: udevd hands events to its workers (by port) and the finished ones to everybody who listens to
@@ -310,12 +349,13 @@ fn dest(ofd: u32, ptr: usize, len: usize) -> Result<((u32, u32), bool), i32> {
     Ok(((u32::from_ne_bytes([sa[4], sa[5], sa[6], sa[7]]), u32::from_ne_bytes([sa[8], sa[9], sa[10], sa[11]])), true))
 }
 
-/// SO_RCVBUF / SO_RCVBUFFORCE (`force`) on a netlink socket: how many uevents may wait. A small one counts 768 bytes, as on Linux.
+/// SO_RCVBUF / SO_RCVBUFFORCE (`force`) on a netlink socket: how much may wait, and how many uevents. A small one counts 768 bytes, as on Linux.
 pub fn set_rcvbuf(ofd: u32, bytes: u32, force: bool) -> Message {
     let mut m = NL.lock();
     let Some(s) = m.get_mut(&ofd) else { return err_reply(-9) };
     if force && !sched::caps::ns_capable_in(0, 12) { return err_reply(-1); }
     let bytes = if force { bytes } else { bytes.min(212_992) } as usize;
+    s.rcvbuf = (bytes * 2).max(2304);
     s.cap = (bytes * 2 / 768).clamp(MAX_QUEUED, MAX_QUEUED_UEV);
     ok_reply()
 }
@@ -344,14 +384,17 @@ fn send(ofd: u32, data: Vec<u8>, (to, named): ((u32, u32), bool)) -> Message {
                 trace_out(&format!("nfnl {} {} {}", tag, d.len(), hx));
             }
         }
-        let replies: Vec<Dgram> = replies.into_iter().map(Dgram::from).collect();
-        let mut m = NL.lock();
-        if let Some(s) = m.get_mut(&ofd) {
-            for r in replies { if s.q.len() >= MAX_QUEUED_NF { break; } s.q.push_back(r); }
-            s.gen += 1;
-        }
-        drop(m);
-        sock_state_moved(&[sock_state_key(ofd)]);
+        answer(ofd, replies);
+        return val_reply(data.len() as u64);
+    }
+    if matches!(proto, crate::nldiag::NETLINK_GENERIC | crate::nldiag::NETLINK_SOCK_DIAG) {
+        // Read it before more is asked for: there is no room for an answer.
+        if NL.lock().get(&ofd).is_some_and(|s| s.qbytes > s.rcvbuf) { return err_reply(-105); }
+        let replies = if proto == crate::nldiag::NETLINK_GENERIC { crate::nldiag::generic(data, pid) } else {
+            crate::nldiag::sock_diag(data, pid, &crate::procnet::SocketsOf(ns))
+        };
+        let Ok(replies) = replies else { return err_reply(-105) };
+        if !replies.is_empty() { answer(ofd, replies); }
         return val_reply(data.len() as u64);
     }
     crate::vif::daemon_pass(); // reap veth pairs of namespaces that died
@@ -361,29 +404,20 @@ fn send(ofd: u32, data: Vec<u8>, (to, named): ((u32, u32), bool)) -> Message {
     let (mut addrs6, mut routes6) = if ns == 0 { (crate::ip6::addrs6(), crate::ip6::routes6()) } else { (crate::ip6::lo_addrs6(ns), alloc::vec::Vec::new()) };
     addrs6.extend(crate::tunbe::addrs6(ns));
     routes6.extend(crate::tunbe::routes6(ns));
-    let env = rt::Env { addrs6: &addrs6, routes6: &routes6, route6: &|d| if ns == 0 { crate::ip6::lookup6(d) } else { None }, links: &links, routes: &routes, route: &|d| if ns == 0 { rt::route_lookup(d) } else { None }, lo_set: &lo_set,
+    let env = rt::Env { addrs6: &addrs6, routes6: &routes6, route6: &|d| if ns == 0 { crate::ip6::lookup6(d) } else { None }, links: &links, routes: &routes, route: &|d| if ns == 0 { rt::route_lookup(d) } else { None }, lo_set: &lo_set, neighs: &|| crate::procstat::neighbours(ns),
         apply: &|op| crate::tunbe::rtnl_apply(ns, op),
         admin };
     let tr = nltrace();
     if tr { trace_req(data, ns, pid); }
     let replies = rt::handle_request_env(data, pid, &env);
     if tr { trace_rep(&replies, ns); }
-    if !replies.is_empty() {
-        let replies: Vec<Dgram> = replies.into_iter().map(Dgram::from).collect();
-        let mut m = NL.lock();
-        if let Some(s) = m.get_mut(&ofd) {
-            for r in replies {
-                if s.q.len() >= MAX_QUEUED { break; }
-                s.q.push_back(r);
-            }
-            s.gen += 1;
-        }
-    }
-    sock_state_moved(&[sock_state_key(ofd)]);
+    if !replies.is_empty() { answer(ofd, replies); }
     poll_notify();
     val_reply(data.len() as u64)
 }
 
+/// The largest value SO_SNDBUFFORCE takes (Linux has no limit): a request is copied into the kernel in one piece.
+pub const SNDBUF_FORCED_MAX: u32 = 16 << 20;
 /// The longest request one send takes: Linux netlink_sendmsg's `sk_sndbuf - 32`.
 fn max_req(ofd: u32) -> usize { unix_sndbuf(ofd).saturating_sub(32) }
 
@@ -417,7 +451,7 @@ fn next(ofd: u32, peek: bool) -> Result<Dgram, i32> {
     if s.overrun { s.overrun = false; return Err(-105); }
     if peek { return s.q.front().cloned().ok_or(-11); }
     let d = s.q.pop_front().ok_or(-11)?;
-    s.qbytes = s.qbytes.saturating_sub(d.data.len());
+    s.qbytes = s.qbytes.saturating_sub(d.cost());
     Ok(d)
 }
 
@@ -595,7 +629,7 @@ pub fn poll_notify() {
                 if s.proto != rt::NETLINK_ROUTE || s.ns.id() != ns { continue; }
                 let mut got = false;
                 for (g, msg) in &ev {
-                    if s.groups & g != 0 && s.q.len() < MAX_QUEUED { s.q.push_back(msg.clone()); got = true; }
+                    if s.groups & g != 0 && s.q.len() < MAX_QUEUED { s.qbytes += msg.cost(); s.q.push_back(msg.clone()); got = true; }
                 }
                 if got { s.gen += 1; keys.push(sock_state_key(ofd)); }
             }

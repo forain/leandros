@@ -197,3 +197,34 @@ fn parses_real_ram_code() {
         assert!(g.data().end <= table);
     }
 }
+
+#[test]
+fn country_lists_and_rules_stop_at_bad_lengths() {
+    let mut b = vec![0u8; 16];
+    b[4] = 1;
+    b[7] = 1;
+    b.extend_from_slice(b"DE-0\x02\x00\xaa\xbb"); // rule of 2 bytes
+    b.extend_from_slice(b"00-0\x01\x00\xcc");
+    b.extend_from_slice(&[0; 12]);
+    let n = b.len() as u32;
+    b[0..4].copy_from_slice(&n.to_le_bytes());
+    let l: Vec<_> = clc_lists(&b).collect();
+    assert_eq!((l.len(), l[0].idx, l[0].kind), (1, 1, 1));
+    let r: Vec<_> = clc_rules(l[0].data).collect();
+    assert_eq!(r.len(), 2);
+    assert_eq!((r[0].alpha2, r[0].kind, r[0].data), (*b"DE", *b"-0", &[0xaa, 0xbb][..]));
+    assert_eq!((r[1].alpha2, r[1].data), (*b"00", &[0xcc][..]));
+    // a list longer than the blob, a list shorter than its header, a rule past the list
+    b[0] += 1;
+    assert_eq!(clc_lists(&b).count(), 0);
+    b[0] = 3;
+    assert_eq!(clc_lists(&b).count(), 0);
+    let mut data = l_data(&b);
+    data[4] = 0xff;
+    data[5] = 0xff;
+    assert_eq!(clc_rules(&data).count(), 0);
+}
+
+fn l_data(b: &[u8]) -> Vec<u8> {
+    b[16..].to_vec()
+}

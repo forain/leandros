@@ -273,7 +273,7 @@ impl<T: smoltcp::phy::TxToken> smoltcp::phy::TxToken for GateTx<'_, T> {
         };
         buf.fill(0);
         let r = f(&mut buf);
-        if nf.tx(&buf) { self.tx.consume(len, |b| b.copy_from_slice(&buf)); }
+        if nf.tx(&mut buf) { self.tx.consume(len, |b| b.copy_from_slice(&buf)); }
         frame_pool::give(buf);
         r
     }
@@ -304,9 +304,9 @@ impl<'d, D: Frames> smoltcp::phy::Device for SynGate<'d, D> {
         }
         let (f, p) = loop {
             let (rx, _) = self.dev.receive(ts)?;
-            let (f, p) = D::frame_placed(rx);
+            let (mut f, p) = D::frame_placed(rx);
             let via = self.dev.via();
-            if self.nf.as_mut().map_or(true, |nf| nf.rx(&f, via.and_then(vif::rule_if).map(|v| v.1))) { break (f, p); }
+            if self.nf.as_mut().map_or(true, |nf| nf.rx(&mut f, via.and_then(vif::rule_if).map(|v| v.1))) { break (f, p); }
             frame_pool::give(f);
             // Its payload is still in the sender's ring: smoltcp gets an empty
             // frame with the span and lets go of the ring.

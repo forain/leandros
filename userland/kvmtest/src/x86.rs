@@ -48,6 +48,8 @@ const KVM_CAP_TSC_DEADLINE_TIMER: usize = 0x48;
 const KVM_CAP_XSAVE2: usize = 0xd0;
 const KVM_CAP_SREGS2: usize = 0xc8;
 const KVM_CAP_PIT2: usize = 0x21;
+const KVM_CAP_PIT_STATE2: usize = 35;
+const KVM_CAP_REINJECT_CONTROL: usize = 24;
 const KVM_CAP_EXCEPTION_PAYLOAD: usize = 0xa4;
 const KVM_CAP_X86_USER_SPACE_MSR: usize = 0xbc;
 const KVM_CAP_USER_MEMORY: usize = 3;
@@ -162,6 +164,118 @@ g_skip3_s:
   iretw
 .globl g_skip3_e
 g_skip3_e:
+// irqchip: the PIC at vectors 0x20/0x28. Port 0x80 = set up, 0x82 = IRQ 4 and 10 taken (counts at 0x2004 and 0x200a),
+// 0x84 = 50 ticks of the PIT at 1 kHz (0x2000).
+.globl g_pic_s
+g_pic_s:
+  mov $0x11, %al
+  out %al, $0x20
+  out %al, $0xa0
+  mov $0x20, %al
+  out %al, $0x21
+  mov $0x28, %al
+  out %al, $0xa1
+  mov $4, %al
+  out %al, $0x21
+  mov $2, %al
+  out %al, $0xa1
+  mov $1, %al
+  out %al, $0x21
+  out %al, $0xa1
+  mov $0xeb, %al
+  out %al, $0x21
+  mov $0xfb, %al
+  out %al, $0xa1
+  movw $(g_pic_4 - g_pic_s + 0x1000), 0x90
+  movw $0, 0x92
+  movw $(g_pic_10 - g_pic_s + 0x1000), 0xa8
+  movw $0, 0xaa
+  movw $(g_pic_0 - g_pic_s + 0x1000), 0x80
+  movw $0, 0x82
+  mov $0x80, %dx
+  out %al, %dx
+1:
+  sti
+  hlt
+  cli
+  cmpw $0, 0x2004
+  je 1b
+  cmpw $0, 0x200a
+  je 1b
+  mov $0x82, %dx
+  out %al, %dx
+  mov $0x34, %al
+  out %al, $0x43
+  mov $0xa9, %al
+  out %al, $0x40
+  mov $0x04, %al
+  out %al, $0x40
+  mov $0xea, %al
+  out %al, $0x21
+2:
+  sti
+  hlt
+  cli
+  cmpw $50, 0x2000
+  jb 2b
+  mov $0x84, %dx
+  out %al, %dx
+  hlt
+g_pic_4:
+  incw 0x2004
+  push %ax
+  mov $0x20, %al
+  out %al, $0x20
+  pop %ax
+  iret
+g_pic_10:
+  incw 0x200a
+  push %ax
+  mov $0x20, %al
+  out %al, $0xa0
+  out %al, $0x20
+  pop %ax
+  iret
+g_pic_0:
+  incw 0x2000
+  push %ax
+  mov $0x20, %al
+  out %al, $0x20
+  pop %ax
+  iret
+.globl g_pic_e
+g_pic_e:
+// smm: the SMI handler reports the word at 0x2000 of its address space, moves SMBASE and leaves
+.globl g_smi_s
+g_smi_s:
+  mov 0x2000, %ax
+  mov $0x81, %dx
+  out %ax, %dx
+  movl $0x40000, %cs:0xff00
+  rsm
+.globl g_smi_e
+g_smi_e:
+// largepages: report the word at 0x2000 and add one, again and again
+.globl g_large_s
+g_large_s:
+  mov $0x80, %dx
+1:
+  mov 0x2000, %ax
+  out %ax, %dx
+  incw 0x2000
+  jmp 1b
+.globl g_large_e
+g_large_e:
+// manyvms: report the word at 0x2000 again and again
+.globl g_peek_s
+g_peek_s:
+  mov $0x80, %dx
+1:
+  mov 0x2000, %ax
+  out %ax, %dx
+  jmp 1b
+.globl g_peek_e
+g_peek_e:
 .globl g_basic_s
 g_basic_s:
   mov $0x1234, %ax
@@ -649,6 +763,8 @@ g_la_e:
 
 extern "C" {
     static g_dr_s: u8; static g_dr_e: u8; static g_hostregs_s: u8; static g_hostregs_e: u8; static g_skip2_s: u8; static g_skip2_e: u8; static g_skip3_s: u8; static g_skip3_e: u8;
+    static g_pic_s: u8; static g_pic_e: u8;
+    static g_peek_s: u8; static g_peek_e: u8;
     static g_basic_s: u8; static g_basic_e: u8; static g_cpuid_s: u8; static g_cpuid_e: u8; static g_pio_s: u8; static g_pio_e: u8;
     static g_touch_s: u8; static g_touch_e: u8; static g_hlt_s: u8; static g_hlt_e: u8; static g_irq_s: u8; static g_irq_e: u8; static g_h20_s: u8; static g_h20_e: u8;
     static g_h02_s: u8; static g_h02_e: u8; static g_smp_s: u8; static g_smp_e: u8; static g_spin_s: u8; static g_spin_e: u8;
@@ -656,6 +772,7 @@ extern "C" {
     static g_pv_s: u8; static g_pv_e: u8; static g_tsc_s: u8; static g_tsc_e: u8; static g_adj_s: u8; static g_adj_e: u8; static g_spec_s: u8; static g_spec_e: u8;
     static g_hv_s: u8; static g_hv_e: u8; static g_x2_s: u8; static g_x2_e: u8; static g_td_s: u8; static g_td_e: u8;
     static g_ip0_s: u8; static g_ip0_e: u8; static g_ip1_s: u8; static g_ip1_e: u8; static g_wm_s: u8; static g_wm_e: u8;
+    static g_large_s: u8; static g_large_e: u8; static g_smi_s: u8; static g_smi_e: u8;
     static g_wf_s: u8; static g_wf_e: u8; static g_we_s: u8; static g_we_e: u8; static g_la_s: u8; static g_la_e: u8;
 }
 unsafe fn blob(s: *const u8, e: *const u8) -> &'static [u8] { core::slice::from_raw_parts(s, e as usize - s as usize) }
@@ -768,6 +885,36 @@ unsafe fn ph_open() -> bool {
     pass(n, b"/dev/kvm opens, API 12, VM + vCPU + 2-page mmap")
 }
 
+/// Is `word` one of the words of the kernel's command line?
+unsafe fn cmdline_has(word: &[u8]) -> bool {
+    extern "C" { fn read(fd: c_int, buf: *mut u8, n: usize) -> isize; }
+    let fd = open(b"/proc/cmdline\0".as_ptr(), 0);
+    if fd < 0 { return false; }
+    let (mut b, mut len) = ([0u8; 4096], 0);
+    while len < b.len() {
+        let r = read(fd, b.as_mut_ptr().add(len), b.len() - len);
+        if r <= 0 { break; }
+        len += r as usize;
+    }
+    close(fd);
+    b[..len].split(|c| c.is_ascii_whitespace()).any(|w| w == word)
+}
+
+/// The kernel has no in-kernel PIC, IOAPIC and PIT (`kvm.irqchip=on` is not given): the ioctls must be unknown, then the phase is skipped.
+unsafe fn no_irqchip(n: &[u8]) -> bool {
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let vm = ioctl(kvm, KVM_CREATE_VM_, 0usize);
+    if vm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
+    let pit = [0u32; 16];
+    if ioctl(vm, KVM_CREATE_IRQCHIP_, 0usize) != -1 || errno() != ENOTTY_ { return fail(n, b"CREATE_IRQCHIP with the option off (want ENOTTY)", errno() as u64); }
+    if ioctl(vm, KVM_CREATE_PIT2_, pit.as_ptr()) != -1 || errno() != ENOTTY_ { return fail(n, b"CREATE_PIT2 with the option off (want ENOTTY)", errno() as u64); }
+    close(vm);
+    close(kvm);
+    skip(n, b"needs kvm.irqchip=on on the kernel command line; without it the ioctls are ENOTTY")
+}
+const ENOTTY_: c_int = 25;
+
 unsafe fn ph_caps() -> bool {
     let n = b"caps";
     let kvm = open_kvm();
@@ -779,8 +926,14 @@ unsafe fn ph_caps() -> bool {
         (KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2, b"MANUAL_DIRTY_LOG_PROTECT2"), (KVM_CAP_SET_TSS_ADDR, b"SET_TSS_ADDR"), (KVM_CAP_ADJUST_CLOCK, b"ADJUST_CLOCK")] {
         if ext(c) <= 0 { return fail(n, name, ext(c) as u64); }
     }
+    // All of the in-kernel irqchip or nothing of it, as the kernel's command line says.
+    let chip = cmdline_has(b"kvm.irqchip=on") as c_int;
+    for (c, name) in [(KVM_CAP_PIT2, &b"PIT2 against kvm.irqchip="[..]), (KVM_CAP_PIT_STATE2, b"PIT_STATE2 against kvm.irqchip="),
+        (KVM_CAP_REINJECT_CONTROL, b"REINJECT_CONTROL against kvm.irqchip=")] {
+        if ext(c) != chip { return fail(n, name, ext(c) as u64); }
+    }
     // Not offered in M1 (svm.md D1/D3/D5): QEMU then takes the userspace paths.
-    for (c, name) in [(KVM_CAP_PIT2, &b"PIT2"[..]), (KVM_CAP_XSAVE2, b"XSAVE2"), (KVM_CAP_SREGS2, b"SREGS2"),
+    for (c, name) in [(KVM_CAP_XSAVE2, &b"XSAVE2"[..]), (KVM_CAP_SREGS2, b"SREGS2"),
         (KVM_CAP_EXCEPTION_PAYLOAD, b"EXCEPTION_PAYLOAD"), (KVM_CAP_X86_USER_SPACE_MSR, b"X86_USER_SPACE_MSR"),
         (192, b"DIRTY_LOG_RING")] {
         if ext(c) != 0 { return fail(n, name, ext(c) as u64); }
@@ -790,7 +943,7 @@ unsafe fn ph_caps() -> bool {
     let sz = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0usize);
     if !want(n, b"GET_VCPU_MMAP_SIZE", sz as u64, 8192) { return false; }
     close(kvm);
-    pass(n, b"M1 capability set: userspace-irqchip caps on, IRQCHIP/XSAVE2/SREGS2/dirty ring off, mmap size 8192")
+    pass(n, b"capability set: PIT2 as kvm.irqchip= says, XSAVE2/SREGS2/dirty ring off, mmap size 8192")
 }
 
 unsafe fn ph_cpuid() -> bool {
@@ -1317,6 +1470,129 @@ unsafe fn ph_forkvm() -> bool {
     if mem16(&x, 0x2000) != 0xBEEF { return fail(n, b"parent guest memory", mem16(&x, 0x2000) as u64); }
     pass(n, b"a forked child cannot drive the vCPU (EIO); the parent's guest still runs on its memory")
 }
+/// Seven VMs on the same memory: a page the process gives back is gone from the tables of every one of them.
+unsafe fn ph_manyvms() -> bool {
+    extern "C" { fn madvise(a: *mut c_void, l: usize, adv: c_int) -> c_int; }
+    let n = b"manyvms";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(ram) = guest_ram(n, RAM) else { return false };
+    let code = code!(g_peek_s, g_peek_e);
+    core::ptr::copy_nonoverlapping(code.as_ptr(), ram.add(CODE as usize), code.len());
+    let mut xs: [Option<X>; 7] = [const { None }; 7];
+    for e in xs.iter_mut() {
+        let vm = ioctl(kvm, KVM_CREATE_VM_, 0usize);
+        if vm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
+        if set_slot(vm, 0, 0, 0, RAM as u64, ram) != 0 { return fail(n, b"SET_USER_MEMORY_REGION errno", errno() as u64); }
+        let Some((vcpu, run)) = new_vcpu(n, vm, kvm, 0) else { return false };
+        let x = X { kvm, vm, vcpu, run, ram };
+        if !real_regs(&x, CODE) { return fail(n, b"set real-mode regs errno", errno() as u64); }
+        *e = Some(x);
+    }
+    for round in 1..=3u16 {
+        (ram.add(0x2000) as *mut u16).write_volatile(round);
+        for x in xs.iter().flatten() {
+            if !expect_io(n, x, b"peek", 0x80, true, 2) { return false; }
+            let got = (pio(x) as *const u16).read_volatile();
+            if got != round { return fail(n, b"a VM still sees the page that was given back, value", got as u64); }
+        }
+        if madvise(ram.add(0x2000) as *mut c_void, 4096, 4 /* MADV_DONTNEED */) != 0 { return fail(n, b"madvise errno", errno() as u64); }
+    }
+    pass(n, b"seven VMs of one process follow their shared memory through MADV_DONTNEED")
+}
+/// `kvm.smm=on`: an SMI runs the handler in the second address space, RSM comes back, SMBASE moves, and a save area that
+/// describes no CPU state is a shutdown. Off: neither the capability nor the ioctl.
+unsafe fn ph_smm() -> bool {
+    const KVM_SMI: usize = 0xaeb7;
+    const MSR_SMBASE: u32 = 0x9e;
+    let n = b"smm";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_peek_s, g_peek_e)) else { return false };
+    let (smm, spaces) = (ioctl(kvm, KVM_CHECK_EXTENSION_, 117usize), ioctl(kvm, KVM_CHECK_EXTENSION_, 118usize));
+    if smm == 0 {
+        if spaces > 1 { return fail(n, b"address spaces without SMM", spaces as u64); }
+        if ioctl(x.vcpu, KVM_SMI, 0usize) != -1 || errno() != 25 { return fail(n, b"KVM_SMI with SMM off (want ENOTTY), errno", errno() as u64); }
+        if set_slot(x.vm, 1 << 16, 0, 0, RAM as u64, x.ram) != -1 { return fail(n, b"a slot in address space 1 with SMM off", 0); }
+        return pass(n, b"kvm.smm is off: no capability, KVM_SMI = ENOTTY, one address space");
+    }
+    if spaces != 2 { return fail(n, b"KVM_CAP_MULTI_ADDRESS_SPACE (want 2)", spaces as u64); }
+    let Some(smram) = guest_ram(n, RAM) else { return false };
+    let h = code!(g_smi_s, g_smi_e);
+    for at in [0x38000usize, 0x48000] { core::ptr::copy_nonoverlapping(h.as_ptr(), smram.add(at), h.len()); }
+    (x.ram.add(0x2000) as *mut u16).write_volatile(0x1111);
+    (smram.add(0x2000) as *mut u16).write_volatile(0x2222);
+    if set_slot(x.vm, 1 << 16, 0, 0, RAM as u64, smram) != 0 { return fail(n, b"slot in address space 1 errno", errno() as u64); }
+    let step = |port: u16, want: u16, in_smm: u16| {
+        if !expect_io(n, &x, b"smm step", port, true, 2) { return false; }
+        let (got, flags) = ((pio(&x) as *const u16).read_volatile(), (x.run.add(14) as *const u16).read_volatile() & 1);
+        if got != want { return fail(n, b"wrong memory seen, word", got as u64); }
+        flags == in_smm || fail(n, b"KVM_RUN_X86_SMM in kvm_run.flags", flags as u64)
+    };
+    if !step(0x80, 0x1111, 0) { return false; }
+    for base in [0x3_0000usize, 0x4_0000] {
+        if get_msr(x.vcpu, MSR_SMBASE) != Some(base as u64) { return fail(n, b"MSR SMBASE, want", base as u64); }
+        if ioctl(x.vcpu, KVM_SMI, 0usize) != 0 { return fail(n, b"KVM_SMI errno", errno() as u64); }
+        if !step(0x81, 0x2222, 1) { return false; }
+        let rev = (smram.add(base + 0xfefc) as *const u32).read_volatile();
+        if rev != 0x2_0064 { return fail(n, b"save area revision", rev as u64); }
+        if (x.ram.add(base + 0xfefc) as *const u32).read_volatile() != 0 { return fail(n, b"the save area is in the normal address space", base as u64); }
+        if !step(0x80, 0x1111, 0) { return false; }
+    }
+    if ioctl(x.vcpu, KVM_SMI, 0usize) != 0 || !step(0x81, 0x2222, 1) { return false; }
+    (smram.add(0x4_ff58) as *mut u64).write_volatile(1 << 31); // CR0: paging without protection
+    if !expect(n, &x, b"RSM with an impossible CR0", 8 /* KVM_EXIT_SHUTDOWN */) { return false; }
+    pass(n, b"SMI and RSM in the second address space, SMBASE moved, bad save area = shutdown")
+}
+/// Memory that `kvm.large_pages=on` maps in 2 MiB entries: the same results with and without, and with it the entries are made.
+unsafe fn ph_largepages() -> bool {
+    extern "C" { fn madvise(a: *mut c_void, l: usize, adv: c_int) -> c_int; }
+    const BLOCK: usize = 2 << 20;
+    let n = b"largepages";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_large_s, g_large_e)) else { return false };
+    let Some(m) = guest_ram(n, 2 * BLOCK) else { return false };
+    let mem = m.add((m as usize).wrapping_neg() & (BLOCK - 1));
+    let gpa = 16 * BLOCK as u64;
+    let slot = |flags: u32| set_slot(x.vm, 1, flags, gpa, BLOCK as u64, mem);
+    if slot(0) != 0 { return fail(n, b"slot errno", errno() as u64); }
+    let mut s: Sregs = core::mem::zeroed();
+    if ioctl(x.vcpu, KVM_GET_SREGS, &mut s as *mut Sregs) != 0 { return fail(n, b"GET_SREGS errno", errno() as u64); }
+    s.ds.base = gpa - 0x2000;
+    if ioctl(x.vcpu, KVM_SET_SREGS, &s as *const Sregs) != 0 { return fail(n, b"SET_SREGS errno", errno() as u64); }
+    let blocks = || ioctl(kvm, KVM_CHECK_EXTENSION_, KVM_CAP_LEANDROS_BLOCKS);
+    let step = |want: u16| {
+        if !expect_io(n, &x, b"count", 0x80, true, 2) { return false; }
+        let got = (pio(&x) as *const u16).read_volatile();
+        got == want || fail(n, b"the guest reads a wrong count", got as u64)
+    };
+    let word = mem as *const u16;
+    let b0 = blocks();
+    if !step(0) || !step(1) { return false; }
+    if b0 != 0 && blocks() == b0 { return fail(n, b"kvm.large_pages=on made no 2 MiB entry, entries", b0 as u64); }
+    if word.read_volatile() != 1 { return fail(n, b"the VMM does not see the guest's count", word.read_volatile() as u64); }
+    // The dirty log counts pages also where one entry had all of them.
+    #[repr(C)] struct DirtyLog { slot: u32, pad: u32, bitmap: *mut u64 }
+    if slot(1) != 0 { return fail(n, b"dirty log on errno", errno() as u64); }
+    for want in 2..=3u16 {
+        if !step(want) { return false; }
+        let mut bm = [0u64; BLOCK / 4096 / 64];
+        let d = DirtyLog { slot: 1, pad: 0, bitmap: bm.as_mut_ptr() };
+        if ioctl(x.vm, KVM_GET_DIRTY_LOG, &d as *const DirtyLog) != 0 { return fail(n, b"GET_DIRTY_LOG errno", errno() as u64); }
+        if bm[0] != 1 || bm[1..].iter().any(|&w| w != 0) { return fail(n, b"dirty log (want page 0 only)", bm[0]); }
+    }
+    if slot(0) != 0 { return fail(n, b"dirty log off errno", errno() as u64); }
+    // One page given back, then all: the guest follows.
+    if madvise(mem.add(5 * 4096) as *mut c_void, 4096, 4 /* MADV_DONTNEED */) != 0 { return fail(n, b"madvise errno", errno() as u64); }
+    if !step(4) { return false; }
+    let b1 = blocks();
+    if madvise(mem as *mut c_void, BLOCK, 4) != 0 { return fail(n, b"madvise errno", errno() as u64); }
+    // The guest stands behind its read of 4: it adds one to memory that is zero again.
+    if !step(1) || !step(2) { return false; }
+    if b0 != 0 && blocks() == b1 { return fail(n, b"no 2 MiB entry after MADV_DONTNEED, entries", b1 as u64); }
+    pass(n, if b0 != 0 { b"2 MiB entries: contents, dirty log per page, MADV_DONTNEED" } else { b"kvm.large_pages is off: contents, dirty log per page, MADV_DONTNEED" })
+}
 unsafe fn madvise_dontfork(p: *mut u8) {
     extern "C" { fn madvise(a: *mut c_void, l: usize, adv: c_int) -> c_int; }
     madvise(p as *mut c_void, RAM, 10 /* MADV_DONTFORK */);
@@ -1375,7 +1651,7 @@ unsafe fn ph_kvmclock() -> bool {
     for (c, name) in [(KVM_CAP_ADJUST_CLOCK, &b"ADJUST_CLOCK"[..]), (KVM_CAP_GET_TSC_KHZ, b"GET_TSC_KHZ"), (KVM_CAP_KVMCLOCK_CTRL, b"KVMCLOCK_CTRL")] {
         if ioctl(kvm, KVM_CHECK_EXTENSION, c) <= 0 { return fail(n, name, 0); }
     }
-    if ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_TSC_CONTROL) != 0 { return fail(n, b"TSC_CONTROL must be 0 (no scaling)", 0); }
+    if !cmdline_has(b"kvm.tsc_scaling=on") && ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_TSC_CONTROL) != 0 { return fail(n, b"TSC_CONTROL must be 0 without kvm.tsc_scaling=on", 0); }
     let Some(x) = setup_x(n, kvm, code!(g_pv_s, g_pv_e)) else { return false };
     if ioctl(x.vcpu, KVM_KVMCLOCK_CTRL_, 0usize) != -1 || errno() != EINVAL_ { return fail(n, b"KVMCLOCK_CTRL before the guest enabled kvmclock (want EINVAL)", errno() as u64); }
     if !expect_io(n, &x, b"guest enables kvmclock + wall clock", 0x80, true, 1) { return false; }
@@ -1449,9 +1725,14 @@ unsafe fn ph_tsc() -> bool {
     let host = ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize);
     if ioctl(x.vcpu, KVM_SET_TSC_KHZ, host as usize + (host as usize) / 5000) != 0 { return fail(n, b"SET_TSC_KHZ +200 ppm errno", errno() as u64); }
     if ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) != host + host / 5000 { return fail(n, b"GET_TSC_KHZ after SET", 0); }
-    for (bad, name) in [(host as usize + (host as usize) / 2000, &b"+500 ppm"[..]), (host as usize - (host as usize) / 2000, b"-500 ppm"), (host as usize / 2, b"half"), (0usize, b"zero")] {
+    let scaling = ioctl(kvm, KVM_CHECK_EXTENSION, 60usize /* KVM_CAP_TSC_CONTROL */) == 1;
+    for (bad, name) in [(host as usize + (host as usize) / 2000, &b"+500 ppm"[..]), (host as usize - (host as usize) / 2000, b"-500 ppm"), (host as usize / 2, b"half")] {
+        if scaling { continue; } // see tscscale
         if ioctl(x.vcpu, KVM_SET_TSC_KHZ, bad) != -1 || errno() != EINVAL_ { return fail(n, name, errno() as u64); }
     }
+    // 0 is the host's rate, as on Linux.
+    if ioctl(x.vcpu, KVM_SET_TSC_KHZ, 0usize) != 0 { return fail(n, b"SET_TSC_KHZ 0 errno", errno() as u64); }
+    if ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) != host { return fail(n, b"GET_TSC_KHZ after SET_TSC_KHZ 0 (want the host's rate)", 0); }
     // Offset sync across vCPUs: both start at guest TSC 0 at VM creation, one clock.
     let Some((v1, _)) = new_vcpu(n, x.vm, kvm, 1) else { return false };
     let (a, b) = (get_msr(x.vcpu, MSR_TSC_), get_msr(v1, MSR_TSC_));
@@ -1468,7 +1749,43 @@ unsafe fn ph_tsc() -> bool {
     if !set_msr(x.vcpu, MSR_TSC_, v + 7_000_000_000_000) { return fail(n, b"SET TSC far errno", errno() as u64); }
     let (a, b) = (get_msr(x.vcpu, MSR_TSC_).unwrap_or(0), get_msr(v1, MSR_TSC_).unwrap_or(0));
     if a < b || a - b < 6_000_000_000_000 { return fail(n, b"unsynchronised vCPU TSCs should differ", a.wrapping_sub(b)); }
-    pass(n, b"guest RDTSC follows SET TSC, SET_TSC_KHZ window +-250 ppm (EINVAL outside), vCPUs start synchronised and matched writes share an offset")
+    pass(n, b"guest RDTSC follows SET TSC, SET_TSC_KHZ window +-250 ppm (EINVAL outside), 0 = host rate, vCPUs start synchronised and matched writes share an offset")
+}
+
+/// KVM_CAP_TSC_CONTROL: a guest whose TSC runs at half the host's rate and at one and a half times it.
+unsafe fn ph_tscscale() -> bool {
+    let n = b"tscscale";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let cpuid = |l: u32| core::arch::x86_64::__cpuid(l);
+    // CPUID TscRateMsr, and whether a hypervisor is under us, which may refuse the MSR all the same.
+    let has = cpuid(0x8000_0000).eax >= 0x8000_000a && cpuid(0x8000_000a).edx & (1 << 4) != 0;
+    let nested = cpuid(1).ecx >> 31 != 0;
+    let (on, cap) = (cmdline_has(b"kvm.tsc_scaling=on"), ioctl(kvm, KVM_CHECK_EXTENSION, KVM_CAP_TSC_CONTROL));
+    if cap != (on && has) as c_int && !(cap == 0 && nested) { return fail(n, b"KVM_CAP_TSC_CONTROL against CPUID TscRateMsr and kvm.tsc_scaling=", cap as u64); }
+    // Never a pass without a scaled guest.
+    if !on { return skip(n, b"NOT TESTED: needs kvm.tsc_scaling=on on the kernel command line"); }
+    if !has { return skip(n, b"NOT TESTED: the CPU has no TscRateMsr"); }
+    if cap == 0 { return skip(n, b"NOT TESTED: the outer hypervisor refuses TSC_RATIO"); }
+    for (mul, div) in [(1u64, 2u64), (3, 2)] {
+        let Some(x) = setup_x(n, kvm, code!(g_tsc_s, g_tsc_e)) else { return false };
+        let host = ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) as u64;
+        let khz = host * mul / div;
+        if ioctl(x.vcpu, KVM_SET_TSC_KHZ, khz as usize) != 0 { return fail(n, b"SET_TSC_KHZ errno", errno() as u64); }
+        if ioctl(x.vcpu, KVM_GET_TSC_KHZ, 0usize) as u64 != khz { return fail(n, b"GET_TSC_KHZ after SET", khz); }
+        if !set_msr(x.vcpu, MSR_TSC_, 1_000_000_000) { return fail(n, b"SET_MSRS TSC errno", errno() as u64); }
+        if !expect_io(n, &x, b"first rdtsc", 0x80, true, 1) { return false; }
+        let (g1, t1) = (mem64(&x, 0x2000), now_ns());
+        if g1 < 1_000_000_000 || g1 > 1_000_000_000 + khz * 20 { return fail(n, b"guest RDTSC after SET TSC", g1); }
+        usleep(200_000);
+        if !expect(n, &x, b"hlt", X_HLT) { return false; }
+        let (g2, t2) = (mem64(&x, 0x2008), now_ns());
+        let want = (t2 - t1) * khz / 1_000_000;
+        if absdiff(g2 - g1, want) > want / 20 { return fail(n, b"guest ticks in 200 ms (want within 5 percent), got", g2 - g1); }
+        let Some(m) = get_msr(x.vcpu, MSR_TSC_) else { return fail(n, b"GET_MSRS TSC", 0) };
+        if m < g2 || m - g2 > khz * 20 { return fail(n, b"KVM_GET_MSRS and RDTSC disagree by ticks", m.wrapping_sub(g2)); }
+    }
+    pass(n, b"guest TSC at 1/2 and 3/2 of the host rate: RDTSC, KVM_GET_MSRS and the time agree")
 }
 
 unsafe fn ph_tscadj() -> bool {
@@ -1507,6 +1824,7 @@ const KVM_CHECK_EXTENSION_: usize = 0xAE03;
 const KVM_CAP_LEANDROS_SRSO: usize = 0x7ff0_0001;
 const KVM_CAP_LEANDROS_IBPB_EXITS: usize = 0x7ff0_0002;
 const KVM_CAP_LEANDROS_VMS: usize = 0x7ff0_0003;
+const KVM_CAP_LEANDROS_BLOCKS: usize = 0x7ff0_0004;
 
 /// Guest SPEC_CTRL (dynamic passthrough after the first non-zero write), VIRT_SSBD, and the kvm.srso knob: with
 /// ibpb_exit every exit issues an IBPB (the count follows the exits), with off none does. Also prints the round-trip
@@ -1682,11 +2000,14 @@ unsafe fn set_routes(vm: c_int, f: fn(u32) -> u32) -> c_int {
 fn route_vec(g: u32) -> u32 { match g { 3 => 0x63, 4 => 0x64, 5 => 0x65, 6 => 0x66 | 0x8000, 7 => 0x67 | 0x8000, _ => 0x80 + g } }
 
 /// Split-irqchip VM: SPLIT_IRQCHIP(24), RAM, the handler blob + IVT, `code` (and optionally `code1`), `nv` vCPUs in real mode.
-unsafe fn split_vm(n: &[u8], kvm: c_int, code: &[u8], nv: usize) -> Option<(c_int, *mut u8, [Option<X>; 2])> {
+unsafe fn split_vm(n: &[u8], kvm: c_int, code: &[u8], nv: usize) -> Option<(c_int, *mut u8, [Option<X>; 2])> { lapic_vm(n, kvm, code, nv, false) }
+/// `full`: KVM_CREATE_IRQCHIP instead.
+unsafe fn lapic_vm(n: &[u8], kvm: c_int, code: &[u8], nv: usize, full: bool) -> Option<(c_int, *mut u8, [Option<X>; 2])> {
     let vm = ioctl(kvm, KVM_CREATE_VM_, 0usize);
     if vm < 0 { fail(n, b"CREATE_VM errno", errno() as u64); return None; }
-    if en_cap(vm, KVM_CAP_SPLIT_IRQCHIP, 24) != 0 { fail(n, b"ENABLE_CAP SPLIT_IRQCHIP errno", errno() as u64); return None; }
-    if en_cap(vm, KVM_CAP_SPLIT_IRQCHIP, 24) == 0 { fail(n, b"second SPLIT_IRQCHIP must fail", 0); return None; }
+    if full && ioctl(vm, KVM_CREATE_IRQCHIP_, 0usize) != 0 { fail(n, b"CREATE_IRQCHIP errno", errno() as u64); return None; }
+    if !full && en_cap(vm, KVM_CAP_SPLIT_IRQCHIP, 24) != 0 { fail(n, b"ENABLE_CAP SPLIT_IRQCHIP errno", errno() as u64); return None; }
+    if en_cap(vm, KVM_CAP_SPLIT_IRQCHIP, 24) == 0 { fail(n, b"SPLIT_IRQCHIP with an irqchip must fail", 0); return None; }
     let ram = guest_ram(n, RAM)?;
     core::ptr::copy_nonoverlapping(code.as_ptr(), ram.add(CODE as usize), code.len());
     let hv = code!(g_hv_s, g_hv_e);
@@ -1840,6 +2161,115 @@ unsafe fn ph_ipi() -> bool {
     pass(n, b"INIT+SIPI over x2APIC ICR starts a sleeping AP at the SIPI vector; a fixed IPI wakes its HLT and runs the handler")
 }
 
+const KVM_CREATE_IRQCHIP_: usize = 0xAE60;
+const KVM_GET_IRQCHIP_: usize = 0xC208_AE62;
+const KVM_SET_IRQCHIP_: usize = 0x8208_AE63;
+const KVM_CREATE_PIT2_: usize = 0x4040_AE77;
+const KVM_GET_PIT2_: usize = 0x8070_AE9F;
+const KVM_SET_PIT2_: usize = 0x4070_AEA0;
+const EEXIST_: c_int = 17;
+const ENXIO_: c_int = 6;
+#[repr(C)] #[derive(Clone, Copy, PartialEq)] struct Irqchip { id: u32, pad: u32, b: [u8; 512] }
+
+/// The PIC masked; IOAPIC pin 5 = edge, vector 0x65, pin 6 = level, vector 0x66, both to APIC 0.
+unsafe fn set_pins(n: &[u8], vm: c_int) -> bool {
+    for id in 0..2 {
+        let mut c = Irqchip { id, pad: 0, b: [0; 512] };
+        if ioctl(vm, KVM_GET_IRQCHIP_, &mut c as *mut Irqchip) != 0 { return fail(n, b"GET_IRQCHIP pic errno", errno() as u64); }
+        c.b[2] = 0xff;
+        if ioctl(vm, KVM_SET_IRQCHIP_, &c as *const Irqchip) != 0 { return fail(n, b"SET_IRQCHIP pic errno", errno() as u64); }
+    }
+    let mut c = Irqchip { id: 2, pad: 0, b: [0; 512] };
+    if ioctl(vm, KVM_GET_IRQCHIP_, &mut c as *mut Irqchip) != 0 { return fail(n, b"GET_IRQCHIP ioapic errno", errno() as u64); }
+    if c.b[..8] != 0xFEC0_0000u64.to_le_bytes() || c.b[24 + 2] != 1 { return fail(n, b"IOAPIC at reset: base, pin 0 masked", c.b[26] as u64); }
+    c.b[24 + 5 * 8..24 + 6 * 8].copy_from_slice(&0x65u64.to_le_bytes());
+    c.b[24 + 6 * 8..24 + 7 * 8].copy_from_slice(&0x8066u64.to_le_bytes());
+    if ioctl(vm, KVM_SET_IRQCHIP_, &c as *const Irqchip) != 0 { return fail(n, b"SET_IRQCHIP ioapic errno", errno() as u64); }
+    let mut d = Irqchip { id: 2, pad: 0, b: [0; 512] };
+    ioctl(vm, KVM_GET_IRQCHIP_, &mut d as *mut Irqchip);
+    if d != c { return fail(n, b"GET_IRQCHIP after SET_IRQCHIP differs", 0); }
+    c.id = 3;
+    if ioctl(vm, KVM_SET_IRQCHIP_, &c as *const Irqchip) == 0 || errno() != EINVAL_ { return fail(n, b"SET_IRQCHIP chip 3 (want EINVAL)", errno() as u64); }
+    true
+}
+
+unsafe fn ph_ioapic() -> bool {
+    let n = b"ioapic";
+    if !cmdline_has(b"kvm.irqchip=on") { return no_irqchip(n); }
+    let Some((x, _e, ne, fds)) = inject_case(n, code!(g_wf_s, g_wf_e), 3) else { return false };
+    if mem16(&x, 0x2300 + 2 * 0x65) != 0x65 { return fail(n, b"edge irqfd -> IOAPIC pin 5 -> vector 0x65 handler", 0); }
+    if mem16(&x, 0x2300 + 2 * 0x66) != 0x66 { return fail(n, b"level irqfd -> IOAPIC pin 6 -> vector 0x66 handler", 0); }
+    let mut c: u64 = 0;
+    if read(fds[2], &mut c as *mut u64 as *mut u8, 8) != 8 || c == 0 { return fail(n, b"resamplefd not signalled by the guest EOI", c); }
+    if ne != 0 { return fail(n, b"IOAPIC_EOI exits with the IOAPIC in the kernel", ne as u64); }
+    let mut s = Irqchip { id: 2, pad: 0, b: [0; 512] };
+    ioctl(x.vm, KVM_GET_IRQCHIP_, &mut s as *mut Irqchip);
+    if s.b[16..20] != [0; 4] || s.b[24 + 6 * 8 + 1] & 0x40 != 0 { return fail(n, b"pin 6 after the EOI: line or remote IRR still set", s.b[24 + 6 * 8 + 1] as u64); }
+    pass(n, b"KVM_CREATE_IRQCHIP: irqfds reach the guest through IOAPIC pins, the EOI lowers the level pin and signals the resamplefd without an exit")
+}
+
+struct PicT { vm: c_int }
+extern "C" fn pic_thread(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let vm = (*(a as *const PicT)).vm;
+        for irq in [4, 10] {
+            usleep(20_000);
+            for level in [1, 0] { let l = IrqLvl { irq, level }; ioctl(vm, KVM_IRQ_LINE_, &l as *const IrqLvl); }
+        }
+    }
+    null_mut()
+}
+unsafe fn ph_pic() -> bool {
+    let n = b"pic";
+    if !cmdline_has(b"kvm.irqchip=on") { return no_irqchip(n); }
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let vm = ioctl(kvm, KVM_CREATE_VM_, 0usize);
+    if vm < 0 { return fail(n, b"CREATE_VM errno", errno() as u64); }
+    let pit = [0u32; 16];
+    if ioctl(vm, KVM_CREATE_PIT2_, pit.as_ptr()) == 0 { return fail(n, b"CREATE_PIT2 without an irqchip must fail", 0); }
+    if ioctl(vm, KVM_CREATE_IRQCHIP_, 0usize) != 0 { return fail(n, b"CREATE_IRQCHIP errno", errno() as u64); }
+    if ioctl(vm, KVM_CREATE_IRQCHIP_, 0usize) == 0 || errno() != EEXIST_ { return fail(n, b"second CREATE_IRQCHIP (want EEXIST)", errno() as u64); }
+    if ioctl(vm, KVM_CREATE_PIT2_, pit.as_ptr()) != 0 { return fail(n, b"CREATE_PIT2 errno", errno() as u64); }
+    if ioctl(vm, KVM_CREATE_PIT2_, pit.as_ptr()) == 0 || errno() != EEXIST_ { return fail(n, b"second CREATE_PIT2 (want EEXIST)", errno() as u64); }
+    // Two pins of one controller for a GSI.
+    let mut two: Routing = core::mem::zeroed();
+    two.nr = 2;
+    for i in 0..2 { two.e[i] = [9, 1, 0, 0, 2, 9 + i as u32, 0, 0, 0, 0, 0, 0]; }
+    if ioctl(vm, KVM_SET_GSI_ROUTING_, &two as *const Routing) == 0 { return fail(n, b"a GSI on two pins of the IOAPIC must fail", 0); }
+    let Some(ram) = guest_ram(n, RAM) else { return false };
+    let code = code!(g_pic_s, g_pic_e);
+    core::ptr::copy_nonoverlapping(code.as_ptr(), ram.add(CODE as usize), code.len());
+    if set_slot(vm, 0, 0, 0, RAM as u64, ram) != 0 { return fail(n, b"SET_USER_MEMORY_REGION errno", errno() as u64); }
+    let Some((vcpu, run)) = new_vcpu(n, vm, kvm, 0) else { return false };
+    let x = X { kvm, vm, vcpu, run, ram };
+    if !real_regs(&x, CODE) { return fail(n, b"set real-mode regs errno", errno() as u64); }
+    let irq = 0x20u32;
+    if ioctl(vcpu, KVM_INTERRUPT, &irq as *const u32) == 0 || errno() != ENXIO_ { return fail(n, b"KVM_INTERRUPT with a PIC in the kernel (want ENXIO)", errno() as u64); }
+    if !expect_io(n, &x, b"PIC set up", 0x80, true, 1) { return false; }
+    let mut a = PicT { vm };
+    let mut t = 0usize;
+    pthread_create(&mut t, null(), pic_thread, &mut a as *mut PicT as *mut c_void);
+    let ok = expect_io(n, &x, b"IRQ 4 and 10", 0x82, true, 1);
+    pthread_join(t, null_mut());
+    if !ok { return false; }
+    if mem16(&x, 0x2004) != 1 || mem16(&x, 0x200a) != 1 { return fail(n, b"IRQ 4/10 handler runs", (mem16(&x, 0x2004) as u64) << 16 | mem16(&x, 0x200a) as u64); }
+    let t0 = now_ns();
+    if !expect_io(n, &x, b"50 ticks", 0x84, true, 1) { return false; }
+    let ms = (now_ns() - t0) / 1_000_000;
+    if ms < 40 { return fail(n, b"50 ticks at 1 kHz came too fast, ms", ms); }
+    // Bytes no VMM would send: refused or cleaned, never a crash.
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    for i in 0..60u32 {
+        let mut c = Irqchip { id: i % 3, pad: 0, b: [0; 512] };
+        for b in c.b.iter_mut() { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; *b = seed as u8; }
+        if ioctl(vm, KVM_SET_IRQCHIP_, &c as *const Irqchip) != 0 { return fail(n, b"SET_IRQCHIP with odd bytes errno", errno() as u64); }
+        if ioctl(vm, KVM_SET_PIT2_, c.b.as_ptr()) != 0 { return fail(n, b"SET_PIT2 with odd bytes errno", errno() as u64); }
+        if ioctl(vm, KVM_GET_PIT2_, c.b.as_mut_ptr()) != 0 { return fail(n, b"GET_PIT2 errno", errno() as u64); }
+    }
+    pass(n, b"in-kernel PIC and PIT: cascade, EOI, 50 ticks at 1 kHz, EEXIST/ENXIO rules, any chip state is taken")
+}
+
 struct Inj { vm: c_int, mode: u32, fds: [c_int; 4] }
 extern "C" fn inj_thread(a: *mut c_void) -> *mut c_void {
     unsafe {
@@ -1858,7 +2288,7 @@ extern "C" fn inj_thread(a: *mut c_void) -> *mut c_void {
                 ioctl(j.vm, KVM_IRQ_LINE_STATUS_, &mut d as *mut IrqLvl);
                 if d.irq as i32 != -1 { FAIL += 1; Line::new().s(b"KVMTEST msi FAIL deassert status ").d(d.irq as u64).flush(); }
             }
-            1 => {
+            1 | 3 => {
                 let one: u64 = 1;
                 write(j.fds[0], &one as *const u64 as *const u8, 8);
                 usleep(20_000);
@@ -1880,11 +2310,12 @@ extern "C" fn inj_thread(a: *mut c_void) -> *mut c_void {
 unsafe fn inject_case(n: &[u8], code: &[u8], mode: u32) -> Option<(X, [u8; 8], usize, [c_int; 4])> {
     let kvm = open_kvm();
     if kvm < 0 { fail(n, b"open errno", errno() as u64); return None; }
-    let (vm, _ram, mut xs) = split_vm(n, kvm, code, 1)?;
+    let (vm, _ram, mut xs) = lapic_vm(n, kvm, code, 1, mode == 3)?;
     if ioctl(vm, KVM_SET_GSI_ROUTING_, &Routing { nr: 1, flags: 1, e: [[0; 12]; 24] } as *const Routing) == 0 { fail(n, b"routing with flags must fail", 0); return None; }
-    if set_routes(vm, route_vec) != 0 { fail(n, b"SET_GSI_ROUTING (24 MSI) errno", errno() as u64); return None; }
+    if mode != 3 && set_routes(vm, route_vec) != 0 { fail(n, b"SET_GSI_ROUTING (24 MSI) errno", errno() as u64); return None; }
+    if mode == 3 && !set_pins(n, vm) { return None; }
     let mut fds = [-1; 4];
-    if mode == 1 {
+    if mode == 1 || mode == 3 {
         fds = [eventfd(0, EFD_NONBLOCK), eventfd(0, EFD_NONBLOCK), eventfd(0, EFD_NONBLOCK), -1];
         let a = IrqfdArg { fd: fds[0] as u32, gsi: 5, flags: 0, resample: 0, pad: [0; 16] };
         if ioctl(vm, KVM_IRQFD_, &a as *const IrqfdArg) != 0 { fail(n, b"KVM_IRQFD edge errno", errno() as u64); return None; }
@@ -2425,13 +2856,14 @@ unsafe fn ph_vmstop() -> bool {
     pass(n, b"SIGSTOP and SIGCONT reach a VMM with a spinning guest, a halted one, and a thread that waits for the vCPU")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 43] = [
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 49] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"pinslot", ph_pinslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
-    (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
+    (b"forkvm", ph_forkvm), (b"kvmclock", ph_kvmclock), (b"tsc", ph_tsc), (b"tscadj", ph_tscadj), (b"tscscale", ph_tscscale), (b"xsave", ph_xsave), (b"kicklat", ph_kicklat),
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
     (b"specctrl", ph_specctrl), (b"hostinsn", ph_hostinsn), (b"drswitch", ph_drswitch), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev), (b"vcpushare", ph_vcpushare),
-    (b"flushshare", ph_flushshare), (b"vmkill", ph_vmkill), (b"vmstop", ph_vmstop),
+    (b"flushshare", ph_flushshare), (b"vmkill", ph_vmkill), (b"vmstop", ph_vmstop), (b"manyvms", ph_manyvms), (b"pic", ph_pic), (b"ioapic", ph_ioapic),
+    (b"largepages", ph_largepages), (b"smm", ph_smm),
 ];
 

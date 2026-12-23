@@ -7,9 +7,8 @@
 //! only honest way to reach the greeter role is to actually be that account.
 //!
 //! This binary is the privilege boundary of the greeter phase. cosmic-comp runs
-//! as root — libseat is a shim with no seatd behind it, there is no VT layer,
-//! and the /dev/dri and /dev/input node modes are unverified — so the compositor
-//! stays privileged and only its kiosk child crosses down. cosmic-comp spawns
+//! as root unless asked otherwise (see the end of this comment), and only its
+//! kiosk child crosses down. cosmic-comp spawns
 //! this program with the compositor environment injected; it looks the greeter
 //! account up in /etc/passwd, rewrites the per-user part of the environment,
 //! setresgid/setresuid's, and execs the greeter binary. It never forks: the
@@ -29,6 +28,12 @@
 //! that user). The directory they live in is the greeter account's own runtime
 //! dir, `/run/user/990`, selected by /etc/profile for the greeter session class
 //! and by /bin/greeter-env for greetd itself, so traversal is the owner's.
+//!
+//! `greeter-launch --compositor <program> [args]` crosses one step earlier: it
+//! hands over greetd's socket, becomes the account and execs the compositor. Its
+//! kiosk child is this program again, which then finds itself to be the account
+//! and only prepares the environment. /etc/profile does this when the session has
+//! a seat process (`SEATD_SOCK`) and the kernel command line has `greeter=user`.
 
 #![no_std]
 #![no_main]
@@ -371,6 +376,11 @@ unsafe fn chown_to_greeter(envp: *const *const u8, dir_key: &[u8], name_key: &[u
     }
 }
 
+/// Is the C string `a` equal to `want` (with its NUL)?
+unsafe fn arg_is(a: *const u8, want: &[u8]) -> bool {
+    !a.is_null() && want.iter().enumerate().all(|(i, &b)| *a.add(i) == b)
+}
+
 fn fail(msg: &[u8]) -> ! {
     emit(b"greeter-launch: ");
     emit(msg);
@@ -390,6 +400,17 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         fail(b"cosmic-greeter account has uid 0; it must be a real unprivileged account");
     }
     let home = &acct.home[..acct.home_len];
+
+    // The program to become instead of the greeter: argv[2] after --compositor.
+    let mut compositor: *const u8 = core::ptr::null();
+    if argc >= 2 && !argv.is_null() && arg_is(*argv.add(1), b"--compositor\0") {
+        if argc < 3 {
+            fail(b"--compositor needs a program");
+        }
+        compositor = *argv.add(2);
+    }
+    // Started by a compositor that is the account already: nothing to give up.
+    let crossed = getuid() == acct.uid;
 
     // ---- the child's environment --------------------------------------------
     let mut arena = Arena::new();
@@ -444,9 +465,13 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
         arena.push(&[b"XDG_DATA_HOME=", home, b"/.local/share"]),
         arena.push(&[b"XDG_STATE_HOME=", home, b"/.local/state"]),
     ];
-    for p in added {
+    for (i, p) in added.into_iter().enumerate() {
         if p.is_null() {
             fail(b"environment arena exhausted");
+        }
+        // The compositor has no bus: /etc/profile unsets the variable for it.
+        if i == 0 && !compositor.is_null() {
+            continue;
         }
         env[nenv] = p;
         nenv += 1;
@@ -463,8 +488,13 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     args[2] = DASHDASH.as_ptr();
     args[3] = GREETER_BIN.as_ptr();
     let mut nargs = 4usize;
+    let mut first = 1i32;
+    if !compositor.is_null() {
+        nargs = 0;
+        first = 2;
+    }
     if !argv.is_null() {
-        let mut i = 1i32;
+        let mut i = first;
         while i < argc && nargs + 1 < MAX_ARGV {
             let a = *argv.add(i as usize);
             if a.is_null() {
@@ -482,21 +512,26 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     // connect exactly as it would have without this step, and greetd's
     // supervision (and init's) applies — a hard exit here would turn a missing
     // variable into a respawn loop with no screen to show for it.
-    chown_to_greeter(envp, b"XDG_RUNTIME_DIR=", b"WAYLAND_DISPLAY=", &acct);
-    chown_to_greeter(envp, b"", b"GREETD_SOCK=", &acct);
+    if !crossed {
+        // A compositor makes its socket later, as the account.
+        if compositor.is_null() {
+            chown_to_greeter(envp, b"XDG_RUNTIME_DIR=", b"WAYLAND_DISPLAY=", &acct);
+        }
+        chown_to_greeter(envp, b"", b"GREETD_SOCK=", &acct);
 
-    // Join the greeter account's session cgroup while still root (the
-    // slice is created and handed to the account here, as /bin/login does).
-    leandros_libc::cgsession::join(acct.uid, acct.gid);
+        // Join the greeter account's session cgroup while still root (the
+        // slice is created and handed to the account here, as /bin/login does).
+        leandros_libc::cgsession::join(acct.uid, acct.gid);
 
-    // ---- cross the boundary --------------------------------------------------
-    // Supplementary groups first: setgroups needs root, which setresuid below
-    // gives up, and the effective gid becoming non-root right after setresgid
-    // would make it ambiguous which privilege level a failure here ran at.
-    let mut groups = [0u32; MAX_GROUPS];
-    let ngroups = lookup_groups(GREETER_USER, &mut groups);
-    if setgroups(ngroups, groups.as_ptr()) != 0 {
-        fail(b"setgroups failed");
+        // ---- cross the boundary ----------------------------------------------
+        // Supplementary groups first: setgroups needs root, which setresuid below
+        // gives up, and the effective gid becoming non-root right after setresgid
+        // would make it ambiguous which privilege level a failure here ran at.
+        let mut groups = [0u32; MAX_GROUPS];
+        let ngroups = lookup_groups(GREETER_USER, &mut groups);
+        if setgroups(ngroups, groups.as_ptr()) != 0 {
+            fail(b"setgroups failed");
+        }
     }
     // gid first: after the uid drop the process can no longer change its gid.
     if setresgid(acct.gid, acct.gid, acct.gid) != 0 {
@@ -523,6 +558,11 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, envp: *const *c
     emit_u32(now);
     emit(b" gid ");
     emit_u32(acct.gid);
+    if !compositor.is_null() {
+        emit(b", exec the compositor\n");
+        execve(compositor, args.as_ptr(), env.as_ptr());
+        fail(b"execve of the compositor failed");
+    }
     emit(b", exec dbus-run-session -- /bin/cosmic-greeter-login\n");
 
     execve(SH_BIN.as_ptr(), args.as_ptr(), env.as_ptr());

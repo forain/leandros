@@ -44,6 +44,10 @@ const IFLA_BR_STP_STATE: u16 = 5;
 const IFLA_BR_VLAN_FILTERING: u16 = 7;
 const NLA_F_NESTED: u16 = 0x8000;
 const IFLA_INFO_KIND: u16 = 1;
+const IFLA_VLAN_ID: u16 = 1;
+const IFLA_VLAN_PROTOCOL: u16 = 5;
+const ETH_P_8021Q: u16 = 0x8100;
+const IFF_NOARP: u32 = 0x80;
 const RTA_DST: u16 = 1;
 const NLM_F_REPLACE: u16 = 0x100;
 const NLM_F_CREATE: u16 = 0x400;
@@ -51,6 +55,10 @@ const RTM_GETADDR: u16 = 22;
 const RTM_GETROUTE: u16 = 26;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_GETNEIGH: u16 = 30;
+const RTM_NEWNEIGH: u16 = 28;
+const NDA_DST: u16 = 1;
+const NDA_LLADDR: u16 = 2;
+const NDA_IFINDEX: u16 = 8;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const RTA_PREFSRC: u16 = 7;
@@ -123,6 +131,10 @@ pub struct Link {
     pub master: u32,
     /// A bridge (IFLA_INFO_KIND "bridge"): (ageing, forward_delay, stp_state, vlan_filtering).
     pub br: Option<(u32, u32, u32, u8)>,
+    /// A VLAN (IFLA_INFO_KIND "vlan"): its id; `peer` is the interface below.
+    pub vlan: Option<u16>,
+    /// A dummy interface (IFLA_INFO_KIND "dummy").
+    pub dummy: bool,
     /// IPv4 address and prefix length, when configured.
     pub addr: Option<([u8; 4], u8)>,
     /// The addresses after the first.
@@ -141,7 +153,7 @@ impl Link {
         let mut f = 0;
         if self.up { f |= IFF_UP; }
         if self.running { f |= IFF_RUNNING | IFF_LOWER_UP; }
-        if self.loopback { f |= IFF_LOOPBACK; } else { f |= IFF_BROADCAST | IFF_MULTICAST; }
+        if self.loopback { f |= IFF_LOOPBACK; } else if self.dummy { f |= IFF_BROADCAST | IFF_NOARP; } else { f |= IFF_BROADCAST | IFF_MULTICAST; }
         f
     }
     fn arphrd(&self) -> u16 { if self.loopback { ARPHRD_LOOPBACK } else { ARPHRD_ETHER } }
@@ -210,7 +222,7 @@ pub fn link_msg(l: &Link, f6: u32, seq: u32, pid: u32) -> Vec<u8> {
     attr(&mut v, IFLA_MTU, &l.mtu.to_ne_bytes());
     attr(&mut v, IFLA_OPERSTATE, &[l.oper]);
     attr(&mut v, IFLA_TXQLEN, &1000u32.to_ne_bytes());
-    if l.veth && l.peer != 0 { attr(&mut v, IFLA_LINK, &l.peer.to_ne_bytes()); }
+    if (l.veth || l.vlan.is_some()) && l.peer != 0 { attr(&mut v, IFLA_LINK, &l.peer.to_ne_bytes()); }
     {
         // IFLA_AF_SPEC { AF_INET6 { IFLA_INET6_FLAGS, IFLA_INET6_ADDR_GEN_MODE } }:
         // IF_READY / IF_RA_RCVD from `inet6_flags`, IN6_ADDR_GEN_MODE_EUI64.
@@ -224,7 +236,13 @@ pub fn link_msg(l: &Link, f6: u32, seq: u32, pid: u32) -> Vec<u8> {
     if l.master != 0 { attr(&mut v, IFLA_MASTER, &l.master.to_ne_bytes()); }
     if l.tap {
         let mut li = Vec::new();
-        attr_str(&mut li, IFLA_INFO_KIND, if l.br.is_some() { "bridge" } else if l.veth { "veth" } else { "tun" });
+        attr_str(&mut li, IFLA_INFO_KIND, if l.br.is_some() { "bridge" } else if l.veth { "veth" } else if l.vlan.is_some() { "vlan" } else if l.dummy { "dummy" } else { "tun" });
+        if let Some(id) = l.vlan {
+            let mut d = Vec::new();
+            attr(&mut d, IFLA_VLAN_PROTOCOL, &ETH_P_8021Q.to_be_bytes());
+            attr(&mut d, IFLA_VLAN_ID, &id.to_ne_bytes());
+            attr(&mut li, IFLA_INFO_DATA | NLA_F_NESTED, &d);
+        }
         if let Some((ageing, fwd, stp, vlan)) = l.br {
             let mut d = Vec::new();
             attr(&mut d, IFLA_BR_FORWARD_DELAY, &fwd.to_ne_bytes());
@@ -414,11 +432,63 @@ pub struct Env<'a> {
     pub routes: &'a [RouteEnt],
     pub route: &'a dyn Fn([u8; 4]) -> Option<RouteHit>,
     pub lo_set: &'a dyn Fn(bool) -> bool,
+    /// The neighbours, None without memory for them.
+    pub neighs: &'a dyn Fn() -> Option<Vec<Neigh>>,
     /// Applies a parsed write to an interface of the caller's namespace;
     /// 0 or a positive errno.
     pub apply: &'a dyn Fn(RtOp) -> i32,
     /// The caller holds CAP_NET_ADMIN over the namespace (D7).
     pub admin: bool,
+}
+
+/// A neighbour of interface `index`. An IPv4 address is in the first four bytes. Without `mac`: asked for,
+/// no answer yet; `fresh`: confirmed a short time ago.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Neigh { pub index: u32, pub v6: bool, pub addr: [u8; 16], pub mac: Option<[u8; 6]>, pub fresh: bool }
+
+impl Neigh {
+    fn dst(&self) -> &[u8] { if self.v6 { &self.addr } else { &self.addr[..4] } }
+}
+
+/// RTM_NEWNEIGH: struct ndmsg, NDA_DST, NDA_LLADDR.
+fn neigh_msg(n: &Neigh, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+    const NUD_INCOMPLETE: u16 = 1;
+    const NUD_REACHABLE: u16 = 2;
+    const NUD_STALE: u16 = 4;
+    let mut v = Vec::new();
+    let s = begin_msg(&mut v, RTM_NEWNEIGH, flags, seq, pid);
+    v.extend_from_slice(&[if n.v6 { AF_INET6 } else { AF_INET }, 0, 0, 0]);
+    put32(&mut v, n.index);
+    put16(&mut v, if n.mac.is_none() { NUD_INCOMPLETE } else if n.fresh { NUD_REACHABLE } else { NUD_STALE });
+    v.extend_from_slice(&[0, RTN_UNICAST]);
+    attr(&mut v, NDA_DST, n.dst());
+    if let Some(m) = &n.mac { attr(&mut v, NDA_LLADDR, m); }
+    end_msg(&mut v, s);
+    v
+}
+
+/// RTM_GETNEIGH: the neighbours, of one family or one interface if the request says so, or the one asked for.
+fn get_neigh(msg: &[u8], dump: bool, env: &Env, seq: u32, pid: u32, out: &mut Vec<Vec<u8>>) -> Result<(), i32> {
+    const NTF_PROXY: u8 = 8;
+    // Old programs send a shorter header with a dump.
+    let (fam, index) = (msg.get(16).copied().unwrap_or(AF_UNSPEC), if msg.len() >= 28 { rd32(msg, 20) } else { 0 });
+    let proxy = msg.len() >= 28 && msg[26] & NTF_PROXY != 0;
+    if dump {
+        let index = find_attr(msg, 12, NDA_IFINDEX).filter(|a| a.len() >= 4).map_or(index, |a| rd32(a, 0));
+        if !proxy {
+            let list = (env.neighs)().ok_or(105)?;
+            pack(list.iter().filter(|n| (index == 0 || n.index == index) && (fam == AF_UNSPEC || fam == if n.v6 { AF_INET6 } else { AF_INET }))
+                .map(|n| neigh_msg(n, NLM_F_MULTI, seq, pid)).collect(), out);
+        }
+        out.push(done_msg(seq, pid));
+        return Ok(());
+    }
+    let dst = find_attr(msg, 12, NDA_DST).ok_or(22)?;
+    if msg.len() < 28 || index == 0 || dst.len() != if fam == AF_INET6 { 16 } else { 4 } { return Err(22); }
+    if !env.links.iter().any(|l| l.index == index) { return Err(19); }
+    let n = (env.neighs)().ok_or(105)?.into_iter().find(|n| !proxy && n.index == index && n.v6 == (fam == AF_INET6) && n.dst() == dst).ok_or(2)?;
+    out.push(neigh_msg(&n, 0, seq, pid));
+    Ok(())
 }
 
 /// A rtnetlink write, parsed and validated by [`parse_write`].
@@ -431,7 +501,9 @@ pub enum RtOp {
     NewVeth { name: Option<String>, mtu: Option<u32>, mac: Option<[u8; 6]>, up: bool, master: Option<u32>, peer: VethPeer },
     /// RTM_NEWLINK kind=bridge.
     NewBridge { name: Option<String>, mtu: Option<u32>, mac: Option<[u8; 6]>, up: bool, opts: BrOpts },
-    /// RTM_DELLINK of a veth end: removes both ends.
+    /// RTM_NEWLINK kind=dummy, or kind=vlan with (interface below, id).
+    NewPlain { name: Option<String>, mtu: Option<u32>, mac: Option<[u8; 6]>, up: bool, vlan: Option<(u32, u16)>, ns: PeerNs },
+    /// RTM_DELLINK: a veth goes with its other end.
     DelLink { index: u32 },
     AddRoute { dst: [u8; 4], prefix: u8, gw: Option<[u8; 4]>, oif: u32, metric: u32, excl: bool, replace: bool },
     DelRoute { dst: [u8; 4], prefix: u8, gw: Option<[u8; 4]>, oif: u32, metric: Option<u32> },
@@ -607,10 +679,17 @@ fn create_link(msg: &[u8], flags: u16, env: &Env) -> Option<i32> {
     let li = find_attr(msg, 16, IFLA_LINKINFO)?;
     let kind = nla_find(li, IFLA_INFO_KIND)?;
     let is_br = cstr_eq(kind, "bridge");
-    if !cstr_eq(kind, "veth") && !is_br { return None; }
+    let (is_dummy, is_vlan) = (cstr_eq(kind, "dummy"), cstr_eq(kind, "vlan"));
+    if !cstr_eq(kind, "veth") && !is_br && !is_dummy && !is_vlan { return None; }
     let name = nla_name(find_attr(msg, 16, IFLA_IFNAME));
     if let Some(n) = name.as_ref() { if env.links.iter().any(|l| l.name == *n) { return Some(17); } }
     let (f, c) = (rd32(msg, 24), rd32(msg, 28));
+    if is_dummy || is_vlan {
+        let me = match veth_end(&msg[16 + 16..], f, c) { Ok(e) => e, Err(e) => return Some(e) };
+        if me.master.is_some_and(|m| m != 0) { return Some(95); } // only a veth can be a bridge port
+        let vlan = match is_vlan.then(|| vlan_of(msg, li)).transpose() { Ok(v) => v, Err(e) => return Some(e) };
+        return Some((env.apply)(RtOp::NewPlain { name, mtu: me.mtu, mac: me.mac, up: me.up, vlan, ns: me.ns }));
+    }
     if is_br {
         let me = match veth_end(&msg[16 + 16..], f, c) { Ok(e) => e, Err(e) => return Some(e) };
         let mut opts = BrOpts::default();
@@ -633,6 +712,18 @@ fn create_link(msg: &[u8], flags: u16, env: &Env) -> Option<i32> {
     };
     if let (Some(a), PeerNs::Same) = (name.as_ref(), peer.ns) { if peer.name.as_ref() == Some(a) { return Some(17); } }
     Some((env.apply)(RtOp::NewVeth { name, mtu: me.mtu, mac: me.mac, up: me.up, master: me.master, peer }))
+}
+
+/// The interface below and the id of a VLAN to create (Linux vlan_validate, vlan_newlink).
+fn vlan_of(msg: &[u8], li: &[u8]) -> Result<(u32, u16), i32> {
+    let d = nla_find(li, IFLA_INFO_DATA).ok_or(22)?;
+    if nla_find(d, IFLA_VLAN_PROTOCOL).is_some_and(|p| p != ETH_P_8021Q.to_be_bytes()) { return Err(93); } // EPROTONOSUPPORT
+    let id = nla_find(d, IFLA_VLAN_ID).filter(|a| a.len() >= 2).map(|a| rd16(a, 0)).ok_or(22)?;
+    if id >= 4095 { return Err(34); } // ERANGE
+    let low = find_attr(msg, 16, IFLA_LINK).filter(|a| a.len() >= 4).map(|a| rd32(a, 0)).ok_or(22)?;
+    if low == 0 { return Err(19); }
+    if low == 1 { return Err(95); }
+    Ok((low, id))
 }
 
 fn cstr_eq(a: &[u8], name: &str) -> bool {
@@ -717,7 +808,7 @@ fn new_addr(msg: &[u8], flags: u16, env: &Env) -> i32 {
 /// [`handle_request`] with a route lookup for non-dump RTM_GETROUTE.
 pub fn handle_request_r(req: &[u8], links: &[Link], pid: u32,
                         route: &dyn Fn([u8; 4]) -> Option<RouteHit>) -> Vec<Vec<u8>> {
-    handle_request_env(req, pid, &Env { addrs6: &[], routes6: &[], route6: &|_| None, links, routes: &[], route, lo_set: &|_| false, apply: &|_| 95, admin: true })
+    handle_request_env(req, pid, &Env { addrs6: &[], routes6: &[], route6: &|_| None, links, routes: &[], route, lo_set: &|_| false, neighs: &|| Some(Vec::new()), apply: &|_| 95, admin: true })
 }
 
 /// Answer the netlink request(s) in `req` from `env`.
@@ -790,7 +881,10 @@ pub fn handle_request_env(req: &[u8], pid: u32, env: &Env) -> Vec<Vec<u8>> {
                 Some((d, h)) => out.push(route_msg(d, h, links, seq, pid)),
                 None => { out.push(error_msg(101, msg, seq, pid)); ack = false; } // ENETUNREACH
             },
-            RTM_GETNEIGH if dump => out.push(done_msg(seq, pid)),
+            RTM_GETNEIGH => if let Err(e) = get_neigh(msg, dump, env, seq, pid, &mut out) {
+                out.push(error_msg(e, msg, seq, pid));
+                ack = false;
+            },
             RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE | RTM_DELROUTE
                 if flags & NLM_F_REQUEST != 0 && !env.admin => {
                 out.push(error_msg(1, msg, seq, pid)); ack = false; // EPERM
@@ -801,7 +895,7 @@ pub fn handle_request_env(req: &[u8], pid: u32, env: &Env) -> Vec<Vec<u8>> {
             }
             RTM_DELLINK if flags & NLM_F_REQUEST != 0 => {
                 let e = if len < 32 { 22 } else {
-                    match target_link(msg, links) { Some(t) if t.veth || t.br.is_some() => (env.apply)(RtOp::DelLink { index: t.index }), Some(_) => 95, None => 19 }
+                    match target_link(msg, links) { Some(t) if t.veth || t.br.is_some() || t.vlan.is_some() || t.dummy => (env.apply)(RtOp::DelLink { index: t.index }), Some(_) => 95, None => 19 }
                 };
                 if e != 0 { out.push(error_msg(e, msg, seq, pid)); ack = false; }
             }
@@ -970,7 +1064,7 @@ pub fn current_links(ns: u16) -> Vec<Link> {
         let up = sched::ns::lo_admin_up(ns);
         v.push(Link {
             index: 1, name: String::from("lo"), mac: [0; 6], mtu: 65536,
-            up, running: up, oper: if up { 0 } else { 2 }, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true,
+            up, running: up, oper: if up { 0 } else { 2 }, tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: true,
             addr: if up { Some(([127, 0, 0, 1], 8)) } else { None }, more: super::vif::lo_more(ns),
         });
         v.extend(super::tunbe::links(ns));
@@ -978,7 +1072,7 @@ pub fn current_links(ns: u16) -> Vec<Link> {
     }
     v.push(Link {
         index: 1, name: String::from("lo"), mac: [0; 6], mtu: 65536,
-        up: true, running: true, oper: 0, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true, addr: Some(([127, 0, 0, 1], 8)), more: super::vif::lo_more(ns),
+        up: true, running: true, oper: 0, tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: true, addr: Some(([127, 0, 0, 1], 8)), more: super::vif::lo_more(ns),
     });
     for s in super::iface::snapshot() {
         v.push(Link {
@@ -988,7 +1082,7 @@ pub fn current_links(ns: u16) -> Vec<Link> {
             mtu: 1500,
             up: s.admin_up,
             running: s.carrier && s.admin_up, oper: if s.carrier && s.admin_up { 6 } else { 2 },
-            tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false,
+            tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: false,
             addr: if s.admin_up { s.addr } else { None }, more: Vec::new(),
         });
     }
@@ -1024,11 +1118,11 @@ mod tests {
     fn links() -> Vec<Link> {
         alloc::vec![
             Link { index: 1, name: "lo".into(), mac: [0; 6], mtu: 65536, up: true, running: true, oper: 6,
-                   tap: false, veth: false, peer: 0, master: 0, br: None, loopback: true, addr: Some(([127, 0, 0, 1], 8)), more: Vec::new() },
+                   tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: true, addr: Some(([127, 0, 0, 1], 8)), more: Vec::new() },
             Link { index: 2, name: "eth0".into(), mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56], mtu: 1500,
-                   up: true, running: true, oper: 6, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: Some(([10, 0, 2, 15], 24)), more: Vec::new() },
+                   up: true, running: true, oper: 6, tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: false, addr: Some(([10, 0, 2, 15], 24)), more: Vec::new() },
             Link { index: 3, name: "wifi0".into(), mac: [2; 6], mtu: 1500, up: true, running: false, oper: 2,
-                   tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: None, more: Vec::new() },
+                   tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: false, addr: None, more: Vec::new() },
         ]
     }
 
@@ -1165,11 +1259,48 @@ mod tests {
     }
 
     #[test]
+    fn dummy_and_vlan() {
+        let ask = |kind: &str, low: Option<u32>, data: &[(u16, &[u8])]| {
+            let mut v = Vec::new();
+            let s = begin_msg(&mut v, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_CREATE, 1, 0);
+            v.extend_from_slice(&[0; 16]);
+            attr_str(&mut v, IFLA_IFNAME, "x0");
+            if let Some(l) = low { attr(&mut v, IFLA_LINK, &l.to_ne_bytes()); }
+            let (mut li, mut d) = (Vec::new(), Vec::new());
+            attr_str(&mut li, IFLA_INFO_KIND, kind);
+            for (t, b) in data { attr(&mut d, *t, b); }
+            if !data.is_empty() { attr(&mut li, IFLA_INFO_DATA | NLA_F_NESTED, &d); }
+            attr(&mut v, IFLA_LINKINFO, &li);
+            end_msg(&mut v, s);
+            let got = core::cell::RefCell::new(None);
+            let e = create_link(&v, NLM_F_REQUEST | NLM_F_CREATE, &Env { links: &links(), addrs6: &[], routes6: &[], route6: &|_| None, routes: &[], route: &|_| None, admin: true,
+                apply: &|op| { *got.borrow_mut() = Some(op); 0 }, lo_set: &|_| false, neighs: &|| None }).unwrap();
+            (e, got.into_inner().map(|op| match op { RtOp::NewPlain { vlan, .. } => vlan, _ => panic!() }))
+        };
+        let id = |n: u16| n.to_ne_bytes();
+        assert_eq!(ask("dummy", None, &[]), (0, Some(None)));
+        assert_eq!(ask("vlan", Some(2), &[(IFLA_VLAN_ID, &id(10))]), (0, Some(Some((2, 10)))));
+        assert_eq!(ask("vlan", Some(2), &[(IFLA_VLAN_ID, &id(4095))]), (34, None));
+        assert_eq!(ask("vlan", Some(2), &[]), (22, None));
+        assert_eq!(ask("vlan", None, &[(IFLA_VLAN_ID, &id(1))]), (22, None));
+        assert_eq!(ask("vlan", Some(1), &[(IFLA_VLAN_ID, &id(1))]), (95, None));
+        assert_eq!(ask("vlan", Some(2), &[(IFLA_VLAN_PROTOCOL, &[0x88, 0xa8]), (IFLA_VLAN_ID, &id(1))]), (93, None));
+        let l = Link { tap: true, vlan: Some(10), peer: 2, ..links()[1].clone() };
+        let m = &split(&link_msg(&l, 0, 1, 0))[0].1;
+        let a = attrs(&m[16..]);
+        assert!(a.iter().any(|x| x.0 == IFLA_LINK && x.1 == [2, 0, 0, 0]));
+        let li = attrs(&a.iter().find(|x| x.0 == IFLA_LINKINFO).unwrap().1);
+        assert_eq!(li[0].1, b"vlan\0");
+        assert_eq!(attrs(&li[1].1), [(IFLA_VLAN_PROTOCOL, alloc::vec![0x81, 0]), (IFLA_VLAN_ID, alloc::vec![10, 0])]);
+        assert_eq!(Link { dummy: true, ..l }.flags() & (IFF_NOARP | IFF_MULTICAST), IFF_NOARP);
+    }
+
+    #[test]
     fn many_links_split_datagrams() {
         let mut ls = Vec::new();
         for i in 0..100 {
             ls.push(Link { index: i + 1, name: alloc::format!("eth{}", i), mac: [1; 6], mtu: 1500,
-                           up: true, running: true, oper: 6, tap: false, veth: false, peer: 0, master: 0, br: None, loopback: false, addr: Some(([10, 0, 0, 1], 24)), more: Vec::new() });
+                           up: true, running: true, oper: 6, tap: false, veth: false, peer: 0, master: 0, br: None, vlan: None, dummy: false, loopback: false, addr: Some(([10, 0, 0, 1], 24)), more: Vec::new() });
         }
         let out = handle_request(&req(RTM_GETLINK, 0x301, 1), &ls, 1);
         assert!(out.len() > 2);
@@ -1221,8 +1352,42 @@ mod tests {
         v
     }
 
+    fn neighs() -> Vec<Neigh> {
+        let mut six = [0; 16];
+        (six[0], six[15]) = (0xfd, 1);
+        let mut four = [0; 16];
+        four[..4].copy_from_slice(&[10, 0, 2, 2]);
+        alloc::vec![Neigh { index: 2, v6: false, addr: four, mac: Some([2; 6]), fresh: true }, Neigh { index: 3, v6: false, addr: four, mac: None, fresh: false },
+                    Neigh { index: 2, v6: true, addr: six, mac: Some([4; 6]), fresh: false }]
+    }
+
+    #[test]
+    fn neighbours_are_listed() {
+        let ask = |flags: u16, fam: u8, index: u32, dst: &[u8]| {
+            let mut v = Vec::new();
+            let s = begin_msg(&mut v, RTM_GETNEIGH, flags, 5, 0);
+            v.extend_from_slice(&[fam, 0, 0, 0]);
+            put32(&mut v, index);
+            put32(&mut v, 0);
+            if !dst.is_empty() { attr(&mut v, NDA_DST, dst); }
+            end_msg(&mut v, s);
+            run(&v, &links(), &[], false)
+        };
+        let all = ask(0x301, AF_UNSPEC, 0, &[]);
+        assert_eq!(all.iter().map(|m| m.0).collect::<Vec<_>>(), [RTM_NEWNEIGH, RTM_NEWNEIGH, RTM_NEWNEIGH, NLMSG_DONE]);
+        // Family, interface, state; the address and the MAC.
+        assert_eq!(all[0].1, [&[AF_INET, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 1, 8, 0, 1, 0, 10, 0, 2, 2, 10, 0, 2, 0][..], &[2; 6], &[0, 0]].concat());
+        assert_eq!((all[1].1[8], all[1].1.len(), all[2].1[8], all[2].1.len()), (1, 20, 4, 12 + 20 + 12));
+        assert_eq!((ask(0x301, AF_INET6, 0, &[]).len(), ask(0x301, AF_INET, 2, &[]).len(), ask(0x301, 7, 0, &[]).len()), (2, 2, 1));
+        assert_eq!(ask(1, AF_INET, 2, &[10, 0, 2, 2])[0].0, RTM_NEWNEIGH);
+        for (index, dst, e) in [(2, &[10, 0, 2, 9][..], 2), (9, &[10, 0, 2, 2], 19), (2, &[], 22), (2, &[10], 22), (0, &[10, 0, 2, 2], 22)] {
+            let m = ask(1, AF_INET, index, dst);
+            assert_eq!((m[0].0, rd32(&m[0].1, 0) as i32), (NLMSG_ERROR, -e));
+        }
+    }
+
     fn run(req: &[u8], ls: &[Link], routes: &[RouteEnt], lo: bool) -> Vec<(u16, Vec<u8>)> {
-        let env = Env { addrs6: &[], routes6: &[], route6: &|_| None, links: ls, routes, route: &|_| None, lo_set: &|_| lo, apply: &|_| 95, admin: true };
+        let env = Env { addrs6: &[], routes6: &[], route6: &|_| None, links: ls, routes, route: &|_| None, lo_set: &|_| lo, neighs: &|| Some(neighs()), apply: &|_| 95, admin: true };
         split(&handle_request_env(req, 1, &env).concat())
     }
 

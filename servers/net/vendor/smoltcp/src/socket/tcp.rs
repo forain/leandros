@@ -267,6 +267,7 @@ use alloc::collections::VecDeque;
 
 #[cfg(feature = "tcp-loan")]
 use crate::iface::SocketHandle;
+use crate::iface::TcpStat;
 #[cfg(feature = "async")]
 use crate::socket::WakerRegistration;
 use crate::socket::{Context, PollAt};
@@ -1657,6 +1658,7 @@ impl<'a> Socket<'a> {
             remote: remote_endpoint,
         });
         self.set_state(State::SynSent);
+        cx.stats.count_tcp(TcpStat::ActiveOpens);
 
         let seq = Self::initial_seq_no(cx, local_endpoint, remote_endpoint);
         self.local_seq_no = seq;
@@ -2814,6 +2816,7 @@ impl<'a> Socket<'a> {
                     self.remote_win_shift = 0;
                 }
                 self.set_state(State::SynReceived);
+                cx.stats.count_tcp(TcpStat::PassiveOpens);
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
 
@@ -3028,6 +3031,7 @@ impl<'a> Socket<'a> {
                             self.cc.on_dup3(Cc::mode(), flight, self.remote_mss);
                         }
                         self.ctr.fast += 1;
+                        cx.stats.count_tcp(TcpStat::FastRetrans);
                         self.timer.set_for_fast_retransmit();
                         net_debug!("started fast retransmit");
                     }
@@ -3389,6 +3393,7 @@ impl<'a> Socket<'a> {
                 net_debug!("retransmitting at t+{}", retransmit_delta);
                 stat(1);
                 self.ctr.rto += 1;
+                cx.stats.count_tcp(TcpStat::Timeouts);
                 let flight = self.cc_flight();
                 let repeated = self.rtte.rto_count > 0;
                 self.cc.on_rto(Cc::mode(), flight, self.remote_mss, repeated);
@@ -3684,6 +3689,11 @@ impl<'a> Socket<'a> {
         // carry a fake segment.
         if is_keep_alive {
             return Ok(());
+        }
+
+        // LEANDROS: sent before: the hole of a recovery, or what an expired timer went back over.
+        if repr.segment_len() > 0 && (resume_seq.is_some() || self.rto_recover.map_or(false, |r| repr.seq_number < r)) {
+            cx.stats.count_tcp(TcpStat::RetransSegs);
         }
 
         // We've sent a packet successfully, so we can update the internal state now.

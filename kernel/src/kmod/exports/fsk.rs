@@ -270,6 +270,10 @@ pub extern "C" fn kapi_serve_iview_peek(sb: usize, ino: u64, attr: *mut fscore::
 pub extern "C" fn kapi_serve_sbid(sb: usize) -> i64 {
     match serve_of(sb).and_then(|s| s.sb_id()) { Some(i) => i as i64, None => -19 }
 }
+/// The first directory from number `from` on that a layer of a stacking mount (overlay) on the mount `sb` is rooted at
+/// (`Serve::layer_root`), 0: none.
+#[no_mangle]
+pub extern "C" fn kapi_serve_layer_root(sb: usize, from: u64) -> u64 { serve_of(sb).and_then(|s| s.layer_root(from)).unwrap_or(0) }
 /// Only callers with exactly these effective ids reach the mount (FUSE without allow_other).
 #[no_mangle]
 pub extern "C" fn kapi_serve_set_owner(sb: usize, uid: u32, gid: u32) -> i32 {

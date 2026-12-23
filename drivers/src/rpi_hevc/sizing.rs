@@ -25,6 +25,15 @@ pub const STATUS_PU_EXHAUSTED: u32 = 16;
 /// Upper bound for a grown scratch buffer (stops a hostile stream from eating memory).
 pub const SCRATCH_MAX: usize = 96 << 20;
 
+/// FNV-1a over 8-byte words (and the bytes left over): did a buffer change?
+pub fn checksum(b: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut w = b.chunks_exact(8);
+    for c in &mut w { h = (h ^ u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).wrapping_mul(0x0000_0100_0000_01b3); }
+    for c in w.remainder() { h = (h ^ *c as u64).wrapping_mul(0x0000_0100_0000_01b3); }
+    h
+}
+
 /// Timeouts in a row after which the decoder is no longer reset but stays off.
 pub const RESETS_MAX: u32 = 3;
 
@@ -73,6 +82,13 @@ pub fn linux_frame_bytes(w: u32, h: u32) -> usize { align_up(h as usize, 8) * 3 
 
 pub fn colmv_stride(w: u32) -> usize { align_up(w as usize, 64) }
 pub fn colmv_picsize(w: u32, h: u32) -> usize { colmv_stride(w) * (align_up(h as usize, 64) >> 4) }
+
+/// Bytes of the block behind a buffer of `len` bytes: whole pages and the smallest guard, rounded up to a power of two.
+pub fn block_bytes(len: usize) -> usize { (align_up(len.max(1), 4096) + GUARD_MIN).next_power_of_two() }
+
+/// What the frames of all stateful sessions together may take on a machine with `ram` bytes: a quarter, at most 1 GiB
+/// (about 60 frames of 3840x2160).
+pub fn frame_limit(ram: usize) -> usize { (ram / 4).min(1 << 30) }
 
 /// Guard length for a block of `block` bytes holding `len` usable bytes.
 pub fn guard_len(block: usize, len: usize) -> usize { block.saturating_sub(len).min(GUARD_MAX) }

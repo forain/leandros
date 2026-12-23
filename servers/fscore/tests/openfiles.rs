@@ -148,3 +148,19 @@ fn no_open_during_an_unmount() {
         s.spawn(|| for _ in 0..5000 { if t.sv.end_opens() { assert_eq!(t.sv.open_files(), 0); t.sv.opens_again(); } });
     });
 }
+
+#[test]
+fn truncate_by_path() {
+    let t = T::new();
+    assert_eq!(t.op(VFS_MKDIR, &["/d"], &[0o755]), 0);
+    let f = t.open("/d/f", CREAT);
+    assert!(f >= 0 && t.op(VFS_SYMLINK, &["d/f", "/l"], &[]) == 0);
+    let size = || { let (ino, _) = t.sv.file(f as u64).unwrap(); t.sv.fs.getattr(Ino(ino)).unwrap().size };
+    let n = t.sv.open_files();
+    assert_eq!((t.op(VFS_TRUNCATE, &["/l"], &[700, u64::MAX]), size()), (0, 700));
+    // The limit counts for a file that grows.
+    assert_eq!((t.op(VFS_TRUNCATE, &["/d/f"], &[701, 100]), size()), (-27, 700));
+    assert_eq!((t.op(VFS_TRUNCATE, &["/d/f"], &[600, 100]), size()), (0, 600));
+    assert_eq!((t.op(VFS_TRUNCATE, &["/d"], &[0, u64::MAX]), t.op(VFS_TRUNCATE, &["/no"], &[0, u64::MAX])), (-21, -2));
+    assert_eq!(t.sv.open_files(), n);
+}

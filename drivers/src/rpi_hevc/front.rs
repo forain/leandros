@@ -44,6 +44,13 @@ pub struct Geom {
     pub y0: u32,
     pub vw: u32,
     pub vh: u32,
+    /// 10 bits per sample (Main10): the frame is in packed 10-bit columns.
+    pub ten: bool,
+}
+
+impl Geom {
+    /// Frames of both have the same layout: one can be a reference of the other.
+    pub fn same_frame(&self, o: &Geom) -> bool { self.w == o.w && self.h == o.h && self.ten == o.ten }
 }
 
 /// One picture for the hardware. Slice NALs were staged by [`Backend::stage`] at `plan`'s addresses.
@@ -102,6 +109,8 @@ pub struct Front {
     info: VecDeque<(u32, Ts, bool)>,
     scratch: Vec<u8>,
     skip_pic: bool,
+    /// Main10 streams are decoded, too.
+    main10: bool,
 }
 
 impl Default for Front {
@@ -111,17 +120,19 @@ impl Default for Front {
 fn geom_of(sps: &hevcparse::Sps) -> Geom {
     let [l, r, t, b] = sps.conf_win;
     let (cl, cr, ct, cb) = (l.saturating_mul(2), r.saturating_mul(2), t.saturating_mul(2), b.saturating_mul(2));
+    let ten = sps.bit_depth_luma == 10;
     let vw = sps.width.saturating_sub(cl.saturating_add(cr));
     let vh = sps.height.saturating_sub(ct.saturating_add(cb));
     if vw == 0 || vh == 0 || vw > sps.width || vh > sps.height {
-        return Geom { w: sps.width, h: sps.height, x0: 0, y0: 0, vw: sps.width, vh: sps.height };
+        return Geom { w: sps.width, h: sps.height, x0: 0, y0: 0, vw: sps.width, vh: sps.height, ten };
     }
-    Geom { w: sps.width, h: sps.height, x0: cl, y0: ct, vw, vh }
+    Geom { w: sps.width, h: sps.height, x0: cl, y0: ct, vw, vh, ten }
 }
 
-/// Whether the SPS is something the decoder block can produce NV12 from.
-fn supported(sps: &hevcparse::Sps) -> bool {
-    sps.chroma_format_idc == 1 && !sps.separate_colour_plane && sps.bit_depth_luma == 8 && sps.bit_depth_chroma == 8
+/// Whether the SPS is something the decoder block can produce NV12 from, or P010 with `main10`.
+fn supported(sps: &hevcparse::Sps, main10: bool) -> bool {
+    sps.chroma_format_idc == 1 && !sps.separate_colour_plane && sps.bit_depth_luma == sps.bit_depth_chroma
+        && (sps.bit_depth_luma == 8 || (main10 && sps.bit_depth_luma == 10))
         && sps.width >= 16 && sps.height >= 16 && sps.width <= MAX_DIM && sps.height <= MAX_DIM
 }
 
@@ -135,8 +146,12 @@ impl Front {
         Front {
             announced: None, pic: None, carry: Vec::new(), carry_ts: (0, 0), backlog: Vec::new(), backlog_head: (0, (0, 0)), backlog_ts: (0, 0), backlog_more: false,
             info: VecDeque::new(), scratch: alloc::vec![0u8; 65536], skip_pic: false,
+            main10: false,
         }
     }
+
+    /// Decode 10-bit streams, too (off in `new`: they are damaged input then).
+    pub fn set_main10(&mut self, on: bool) { self.main10 = on; }
 
     /// Geometry the consumer has been told about.
     pub fn announced(&self) -> Option<Geom> { self.announced }
@@ -337,7 +352,7 @@ impl Front {
         let Ok(pps_id) = r.ue() else { return Peek::Bad };
         let Some(pps) = u8::try_from(pps_id).ok().and_then(|i| seq.ps.pps(i)) else { return Peek::Bad };
         let Some(sps) = seq.ps.sps(pps.sps_id) else { return Peek::Bad };
-        if !supported(sps) { return Peek::Unsupported; }
+        if !supported(sps, self.main10) { return Peek::Unsupported; }
         Peek::Geom(geom_of(sps))
     }
 
@@ -358,7 +373,7 @@ impl Front {
         let Some((_, hdr0, _)) = p.slices.first() else { return false };
         let Some(pps) = seq.ps.pps(hdr0.pps_id) else { return false };
         let Some(sps) = seq.ps.sps(pps.sps_id) else { return false };
-        if !supported(sps) { return false; }
+        if !supported(sps, self.main10) { return false; }
         let Ok(tb) = pps.tile_bounds(sps) else { return false };
         let u = |v: u8| u32::from(v);
         let log2_ctb = u(sps.log2_ctb);
@@ -550,6 +565,61 @@ fn copy_row(src: &[u8], col_stride: usize, x0: usize, row: usize, drow: &mut [u8
         x += take;
     }
     true
+}
+
+/// As [`desand_nv12`] for a 10-bit frame (`sand30`: three samples in a 32-bit word, 96 in a 128-byte row of a column)
+/// to linear P010: 16-bit little-endian samples, the 10 bits at the top.
+pub fn desand_p010(src: &[u8], col_stride: usize, hh: usize, g: &Geom, dst: &mut [u8], bpl: usize, dst_h: usize) -> bool {
+    let (x0, y0, w, h) = (g.x0 as usize, g.y0 as usize, g.vw as usize, g.vh as usize);
+    // The chroma row holds whole pairs.
+    let cw = w.saturating_add(w & 1);
+    if w == 0 || h == 0 || cw.saturating_mul(2) > bpl || h > dst_h || x0 & 1 != 0 || y0 & 1 != 0 { return false; }
+    let ch = h.div_ceil(2);
+    let chroma_base = dst_h.saturating_mul(bpl);
+    if chroma_base.saturating_add(ch.saturating_mul(bpl)) > dst.len() { return false; }
+    for r in 0..h {
+        let Some(drow) = dst.get_mut(r * bpl..r * bpl + 2 * w) else { return false };
+        if !unpack_row(src, col_stride, x0, y0 + r, drow) { return false; }
+    }
+    for r in 0..ch {
+        let o = chroma_base + r * bpl;
+        let Some(drow) = dst.get_mut(o..o + 2 * cw) else { return false };
+        if !unpack_row(src, col_stride, x0, hh + y0 / 2 + r, drow) { return false; }
+    }
+    true
+}
+
+/// `drow.len() / 2` samples of column row `row`, from sample `x0` on.
+fn unpack_row(src: &[u8], col_stride: usize, x0: usize, row: usize, drow: &mut [u8]) -> bool {
+    let total = drow.len() / 2;
+    let mut x = 0usize;
+    while x < total {
+        let sx = x0 + x;
+        let take = (96 - sx % 96).min(total - x);
+        let so = (sx / 96).saturating_mul(col_stride).saturating_add(row.saturating_mul(128));
+        let Some(s) = src.get(so..so.saturating_add(128)) else { return false };
+        let Some(d) = drow.get_mut(2 * x..2 * (x + take)) else { return false };
+        let mut out = d.chunks_exact_mut(2);
+        let mut skip = sx % 3;
+        'row: for w in s.chunks_exact(4).skip(sx % 96 / 3) {
+            let v = w.iter().rev().fold(0u32, |a, b| a << 8 | u32::from(*b));
+            for k in skip..3 {
+                let Some(o) = out.next() else { break 'row };
+                let sample = (((v >> (10 * k)) & 0x3ff) as u16) << 6;
+                o.copy_from_slice(&sample.to_le_bytes());
+            }
+            skip = 0;
+        }
+        x += take;
+    }
+    true
+}
+
+/// Column stride, luma rows of a column and bytes of the frame of `g` in the decoder's layout. Both depths have the same
+/// columns, a 10-bit one is 96 samples wide instead of 128.
+pub fn frame_layout(g: &Geom) -> (usize, usize, usize) {
+    let (cs, hh, bytes) = sand_layout(g.w, g.h);
+    (cs, hh, if g.ten { super::sand30::frame_bytes(g.w, g.h) } else { bytes })
 }
 
 /// SAND128 stripe stride of a `h`-line picture (luma + chroma rows per column) and the frame size.

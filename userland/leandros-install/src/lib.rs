@@ -25,4 +25,5 @@ pub mod plan;
 pub mod progress;
 pub mod setup;
 pub mod sbguard;
+pub mod secureboot;
 pub mod shrink;

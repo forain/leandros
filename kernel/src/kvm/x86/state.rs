@@ -93,6 +93,12 @@ pub struct XState {
     pub halted: bool,
     /// A level-triggered vector was EOI'd and userspace's IOAPIC has to see it (KVM_EXIT_IOAPIC_EOI).
     pub eoi_exit: Option<u8>,
+    /// System management mode (`smm.rs`): in it, an SMI waits, where the handler and the save area are, and whether NMIs were
+    /// masked before.
+    pub smm: bool,
+    pub smi_pending: bool,
+    pub smbase: u32,
+    pub smm_in_nmi: bool,
 }
 
 pub const FP_MASK_ALL: u64 = 7;
@@ -155,6 +161,7 @@ impl XState {
             tsc_khz: 0, tsc_adjust: 0, pv_time: 0, pv_ver: 0, pv_stamp: 0, pv_gen: 0, pv_cpu: 0, pv_dirty: false, guest_stopped: false, wall_gpa: 0, wall_dirty: false, ev: KvmVcpuEvents::default(), nmi_pending: 0, nmi_masked: false, irq_pending: None,
             pending: Pending::None, mce_cap: msr::MCG_CTL_P | msr::DEFAULT_MCE_BANKS, unknown_msr_logged: 0, invalid_logged: 0, emul_logged: 0,
             mp_state: KVM_MP_STATE_RUNNABLE, fault_once: false, nrips: true, id, halted: false, eoi_exit: None,
+            smm: false, smi_pending: false, smbase: ::kvm::x86::smm::SMBASE_RESET, smm_in_nmi: false,
         });
         if let Some(c) = kenv::x86::caps() {
             st.nrips = c.nrips;
@@ -168,6 +175,8 @@ impl XState {
             (p.add(24) as *mut u32).write(0x1f80);
         }
         st.reset_vmcb(vm.s2.lock().root_pa());
+        // What a vCPU that had this number left there.
+        vm.arch.in_smm[id as usize].store(false, Ordering::Relaxed);
         time::init_vcpu(vm, &mut st);
         if let Some(b) = apic::with(vm, id as usize, |l| l.base()) {
             st.apic_base = b;
@@ -199,6 +208,7 @@ impl XState {
         c.intercepts[vmcb::W_EXC] = (1 << 1) | (1 << 17) | (1 << 18); // #DB #AC #MC
         c.intercepts[vmcb::W3] = w3::INTR | w3::NMI | w3::CPUID | w3::HLT | w3::IOIO_PROT | w3::MSR_PROT | w3::SHUTDOWN
             | w3::INVD | w3::PAUSE | w3::RDPMC | w3::INVLPGA;
+        if smm::on() { c.intercepts[vmcb::W3] |= w3::RSM; }
         c.intercepts[vmcb::W_DR] = !0;
         c.intercepts[vmcb::W4] = w4::VMRUN | w4::VMMCALL | w4::VMLOAD | w4::VMSAVE | w4::STGI | w4::CLGI | w4::SKINIT
             | w4::XSETBV | w4::WBINVD | w4::MONITOR | w4::MWAIT | w4::MWAIT_COND | w4::RDPRU;
@@ -238,9 +248,20 @@ impl XState {
         self.ev = KvmVcpuEvents::default();
         self.nmi_pending = 0;
         self.nmi_masked = false;
+        self.smi_pending = false;
+        self.smm_in_nmi = false;
         self.irq_pending = None;
         self.pending = Pending::None;
     }
+
+    // ---- the guest's TSC -----------------------------------------------------------------------
+    /// Host TSC `host` in ticks of the guest, before the offset.
+    pub fn scaled_tsc(&self, host: u64) -> u64 { match self.hw.0.tsc_ratio { 0 => host, r => ::kvm::x86::pvclock::scale_tsc(host, r) } }
+    /// What the guest reads at host TSC `host`.
+    pub fn guest_tsc(&self, host: u64) -> u64 { self.scaled_tsc(host).wrapping_add(self.vmcb().control.tsc_offset) }
+    /// The rate the guest's TSC really runs at.
+    pub fn rate_khz(&self) -> u32 { if self.hw.0.tsc_ratio != 0 { self.tsc_khz } else { ioctl::host_tsc_khz() } }
+    pub fn now(&self) -> ::kvm::x86::lapic::Now { ::kvm::x86::lapic::Now { ns: kenv::monotonic_ns(), tsc: self.guest_tsc(rdtsc()) } }
 
     // ---- registers --------------------------------------------------------------------------
     pub fn gpr(&self, i: usize) -> u64 {
@@ -326,9 +347,9 @@ impl XState {
     }
 
     pub fn emul_regs(&self) -> ::kvm::x86::emul::Regs {
-        use ::kvm::x86::emul::{CpuMode, Regs};
+        use ::kvm::x86::emul::{CpuMode, Regs, SegLimit};
         let s = &self.vmcb().save;
-        let mode = if s.cr0 & 1 == 0 { CpuMode::Real }
+        let mode = if s.cr0 & 1 == 0 || s.rflags & (1 << 17) != 0 { CpuMode::Real } // virtual-8086 too
             else if self.efer & vmcb::EFER_LMA != 0 && s.cs.attrib & ::kvm::x86::seg::ATTR_L != 0 { CpuMode::Long }
             else if s.cs.attrib & ::kvm::x86::seg::ATTR_DB != 0 { CpuMode::Prot32 } else { CpuMode::Prot16 };
         let mut r = Regs::new(mode);
@@ -336,6 +357,7 @@ impl XState {
         r.rip = s.rip;
         r.rflags = s.rflags;
         r.seg_base = [s.es.base, s.cs.base, s.ss.base, s.ds.base, s.fs.base, s.gs.base];
+        r.seg = [&s.es, &s.cs, &s.ss, &s.ds, &s.fs, &s.gs].map(|g| SegLimit { limit: g.limit, attr: g.attrib });
         r
     }
     pub fn apply_emul_regs(&mut self, r: &::kvm::x86::emul::Regs) {
@@ -356,9 +378,10 @@ impl XState {
     pub fn msr_read(&mut self, vm: &Vm, idx: u32, host: bool) -> Result<u64, ()> {
         use ::kvm::x86::msr::{MsrErr, Route};
         if Self::apic_msr(idx) && apic::on(vm) {
-            let n = apic::now(self.vmcb().control.tsc_offset);
+            let n = self.now();
             return apic::with(vm, self.id as usize, |l| l.msr_read(idx, n)).unwrap().map_err(|_| ());
         }
+        if idx == uapi::MSR_SMBASE && host && smm::on() { return Ok(self.smbase as u64); }
         match if host { self.msrs.read_host(idx, &self.mf) } else { self.msrs.read(idx, &self.mf) } {
             // Under passthrough the MSR store is stale: the live value is the one read back at the last exit.
             Ok(_) if idx == msr::MSR_SPEC_CTRL && self.hw.0.spec_pass => return Ok(self.hw.0.spec_ctrl),
@@ -371,7 +394,7 @@ impl XState {
             Some(Route::Efer) => self.efer,
             Some(Route::Pat) => s.g_pat,
             Some(Route::ApicBase) => self.apic_base,
-            Some(Route::Tsc) => rdtsc().wrapping_add(self.vmcb().control.tsc_offset),
+            Some(Route::Tsc) => self.guest_tsc(rdtsc()),
             Some(Route::TscAdjust) => self.tsc_adjust,
             Some(Route::PvClock) => match idx { msr::MSR_KVM_WALL_CLOCK | msr::MSR_KVM_WALL_CLOCK_NEW => self.wall_gpa, _ => self.pv_time },
             Some(Route::Vmcb) => match idx {
@@ -390,7 +413,7 @@ impl XState {
     pub fn msr_write(&mut self, vm: &Vm, idx: u32, val: u64, host: bool) -> Result<(), ()> {
         use ::kvm::x86::msr::{Effect, MsrErr, Route};
         if Self::apic_msr(idx) && apic::on(vm) {
-            let n = apic::now(self.vmcb().control.tsc_offset);
+            let n = self.now();
             let id = self.id as usize;
             let r = if host && idx == ::kvm::x86::lapic::MSR_APIC_BASE {
                 apic::with(vm, id, |l| { l.set_base_host(val); Ok(la_effect_none()) }).unwrap()
@@ -400,6 +423,7 @@ impl XState {
                 Err(_) => Err(()),
             };
         }
+        if idx == uapi::MSR_SMBASE && host && smm::on() { self.smbase = val as u32; return Ok(()); }
         match self.msrs.write(idx, val, host, &self.mf) {
             Ok(Effect::Ibpb) => { if kenv::x86::caps().map_or(false, |c| c.ibpb) { unsafe { core::arch::asm!("wrmsr", in("ecx") 0x49u32, in("eax") 1u32, in("edx") 0u32, options(nomem, nostack)); } } return Ok(()); }
             Ok(Effect::None) => {
@@ -460,6 +484,7 @@ impl XState {
             Effect::None => {}
             Effect::Ipi(i) => { apic::send_ipi(vm, Some(self.id as usize), &i); }
             Effect::IoapicEoi(v) => { if apic::eoi(vm, v) { self.eoi_exit = Some(v); } }
+            Effect::EdgeEoi(v) => apic::ioapic_eoi(vm, v, false),
         }
     }
 

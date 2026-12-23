@@ -209,17 +209,19 @@ struct ServeMnt {
     dev: Option<usize>,
     fenced: bool,
     serve: Arc<fscore::serve::Serve>,
-    /// The device is marked in `fscore::detach` as "being finished" until this is dropped: a reboot waits for that.
+    /// The mount is marked in `fscore::detach` as "being finished" until this is dropped: sync(2) waits for that, and a reboot when it
+    /// has a device.
     ending: core::sync::atomic::AtomicBool,
     /// Keeps the type pinned while the volume is mounted.
     _ty: TypeRef,
 }
 impl ServeMnt {
+    fn who(&self) -> fscore::detach::Who { fscore::detach::Who::of(self.dev, self.port) }
     /// The mount leaves the lists. Called under the lock of the list it leaves, so that the device never looks free.
-    fn ending(&self) { if !self.ending.swap(true, Ordering::AcqRel) { fscore::detach::finalizing_begin(self.dev); } }
+    fn ending(&self) { if !self.ending.swap(true, Ordering::AcqRel) { fscore::detach::finalizing_begin(self.who()); } }
 }
 impl Drop for ServeMnt {
-    fn drop(&mut self) { if *self.ending.get_mut() { fscore::detach::finalizing_end(self.dev); } }
+    fn drop(&mut self) { if *self.ending.get_mut() { fscore::detach::finalizing_end(self.who()); } }
 }
 
 static MOUNTS: Mutex<Vec<Arc<ServeMnt>>> = Mutex::new(Vec::new());
@@ -364,12 +366,12 @@ impl fscore::fast::FastFs for ServeFast {
     fn page_mkwrite_sleeps(&self, port: u32, _ino: u64) -> bool {
         // A mount being torn down answers like its page faults: the sleeping call below fails, SIGBUS.
         // A remote one (FUSE) makes the store wait while the mount has its share of dirty pages.
-        if self.remote { return fscore::kstore::remote_store_waits(port); }
+        if self.remote { return fscore::kstore::remote_store_asks(port); }
         // So does a read-only one (a mapping older than the remount): the store must not dirty a page nobody will write.
         fscore::serve::get(port).map_or(true, |sv| sv.fs.wants_page_mkwrite() || sv.is_ro())
     }
     fn page_mkwrite_sleep(&self, port: u32, ino: u64, pgoff: u64) -> isize {
-        if self.remote { return fscore::kstore::remote_store_wait(port); }
+        if self.remote { return fscore::kstore::remote_store(port); }
         let Some(sv) = fscore::serve::get(port) else { return -5 };
         let Some(_ch) = sv.changing() else { return -30 }; // a mapping that outlived the remount or the reboot's finalise
         match sv.fs.page_mkwrite(fscore::Ino(ino), pgoff, &fscore::Cx::root()) { Ok(()) => 0, Err(e) => e.neg() as isize }
@@ -757,6 +759,12 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
     // What a hand-over needs, before the mount closes.
     if !crate::fsdetach::start_reaper() { return Err(-12); }
     let later = fscore::room::arc(ServeDetached(m.clone(), fscore::fast::key_range_of_port(port)))?;
+    // A mount of a daemon or a server is out of the path tree first: nobody is led into one that is half gone, nor finds one there
+    // that no list has any more. One caller takes it out, for the others there is no mount. One with a block device stays there
+    // until its last data is written: by its entry the module of the disk's driver is known to be in use.
+    // (sync(2) looks there and in the list of the detached ones first, then for the unmounts under way.)
+    let _mark = fscore::detach::Finalizing::of(m.who());
+    if m.dev.is_none() && is_remote(&m.serve) && !vfs_server::unregister_mount_keep_fast(mp, m.port) { return Ok(false); }
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return Ok(false) };
@@ -769,7 +777,7 @@ fn serve_unmount_inner(mp: &str, port: u32) -> Result<bool, i32> {
         m.serve.shutdown();
         if let Some((lo, hi)) = later.1 { mm::pagecache::drop_range(lo, hi); }
     }
-    vfs_server::unregister_mount(mp, m.port);
+    vfs_server::unregister_mount(mp, m.port); // (of the former only the fast path is left)
     if !synced { later.hand_over(); return Ok(true); }
     ipc::port::close(m.port);
     if m.fenced { if let Some(d) = m.dev { drivers::blkdev::unfence(d); } }

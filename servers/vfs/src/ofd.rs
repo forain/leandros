@@ -219,6 +219,11 @@ pub(crate) fn pos_lock(p: &'static PosLock) -> Option<PosGuard> {
     Some(PosGuard(Some(p)))
 }
 
+/// [`pos_lock`] without a wait. None: somebody has it.
+pub(crate) fn pos_try_lock(p: &'static PosLock) -> Option<PosGuard> {
+    if p.m.try_lock() { Some(PosGuard(Some(p))) } else { None }
+}
+
 static RELEASE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Install the function the last `put` of a watched description calls (the
@@ -449,6 +454,7 @@ pub fn put_deferred(id: u32) -> (bool, bool) {
 pub fn release(id: u32) {
     crate::ofd_locks_dropped(id);
     crate::inotify::released(id);
+    crate::block::excl_closed(id);
     let f = RELEASE_HOOK.load(core::sync::atomic::Ordering::Acquire);
     if f != 0 {
         let f: fn(u32) = unsafe { core::mem::transmute(f) };

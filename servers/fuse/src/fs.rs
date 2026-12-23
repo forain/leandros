@@ -46,10 +46,22 @@ struct St {
     handles: BTreeMap<(u64, u64), Vec<Hd>>,
     /// Lookup counter: `Node::tick` of a node answered last (least recently used goes first).
     clock: u64,
+    /// How many requests hold a node other than the root (the sum of `Node::busy`).
+    held: usize,
     no_access: bool,
     no_create: bool,
     no_open: bool,
     no_opendir: bool,
+}
+
+impl St {
+    /// A request holds node `id`, or (false) does no longer. None: the node is not known.
+    fn hold(&mut self, id: u64, on: bool) -> Option<&mut Node> {
+        let n = self.nodes.get_mut(&id)?;
+        if on { n.busy += 1 } else { n.busy -= 1 }
+        if id != 1 { if on { self.held += 1 } else { self.held -= 1 } }
+        Some(n)
+    }
 }
 
 #[derive(Default)]
@@ -74,8 +86,7 @@ impl Drop for Pin<'_> {
     fn drop(&mut self) {
         let v = {
             let mut s = self.fs.st.lock();
-            let Some(n) = s.nodes.get_mut(&self.id) else { return };
-            n.busy -= 1;
+            let Some(n) = s.hold(self.id, false) else { return };
             if n.busy != 0 || !n.gone || s.handles.range((self.id, 0)..=(self.id, u64::MAX)).next().is_some() { return; }
             s.nodes.remove(&self.id).map(|n| (self.id, n.nlookup))
         };
@@ -116,7 +127,7 @@ impl FuseFs {
         FuseFs {
             tr, cfg, sv: kenv::ServeBind::new(), ctr: Counters::default(), pc: Pc::new(),
             no_poll: AtomicBool::new(false), no_ioctl: AtomicBool::new(false), no_copy: AtomicBool::new(false), no_falloc: AtomicBool::new(false), no_rename2: AtomicBool::new(false), no_flush: AtomicBool::new(false), no_getxattr: AtomicBool::new(false), poll_gen: AtomicU64::new(0),
-            st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
+            st: Mutex::new(St { nodes, handles: BTreeMap::new(), clock: 0, held: 0, no_access: false, no_create: false, no_open: false, no_opendir: false }),
         }
     }
     #[cfg(feature = "kernel")]
@@ -138,8 +149,7 @@ impl FuseFs {
     fn pin(&self, id: u64) -> R<Pin<'_>> {
         let mut s = self.st.lock();
         let tick = s.clock;
-        let n = s.nodes.get_mut(&id).ok_or(ESTALE)?;
-        n.busy += 1;
+        let n = s.hold(id, true).ok_or(ESTALE)?;
         n.tick = tick;
         Ok(Pin { fs: self, id })
     }
@@ -154,6 +164,11 @@ impl FuseFs {
     /// [`call`](Self::call) of a request whose body names the node `other`.
     fn call2(&self, op: u32, nodeid: u64, other: Ino, cr: &Cr, parts: &[&[u8]]) -> R<Vec<u8>> {
         self.request(op, nodeid, Some(other.0), cr, parts, &Wait::default())
+    }
+
+    /// [`call2`](Self::call2) of a rename: the caller learns what the server did, also when it is being killed.
+    fn call_sent(&self, op: u32, nodeid: u64, other: Ino, cr: &Cr, parts: &[&[u8]]) -> R<Vec<u8>> {
+        self.request(op, nodeid, Some(other.0), cr, parts, &Wait { sent: true, ..Wait::default() })
     }
 
     /// Both nodes stay held until the daemon has answered, whatever becomes of the caller (`MustFinish`), also when the caller stops waiting before that (`answered`).
@@ -185,8 +200,7 @@ impl FuseFs {
             let key = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, id));
             let v = {
                 let mut s = self.st.lock();
-                let Some(n) = s.nodes.get_mut(&id) else { continue };
-                n.busy -= 1;
+                let Some(n) = s.hold(id, false) else { continue };
                 if n.busy != 0 || !n.gone { continue; }
                 if key.map_or(false, |k| kenv::KSTORE.dirty_in(k, k) != 0) { n.gone = false; continue; }
                 if s.handles.range((id, 0)..=(id, u64::MAX)).next().is_some() { continue; }
@@ -218,7 +232,7 @@ impl FuseFs {
                     let tick = s.clock;
                     let n = s.nodes.entry(id).or_insert(Node { nlookup: 0, kind: S_IFREG, gen: u64_at(r, 8), tick, busy: 0, gone: true });
                     n.nlookup += 1;
-                    n.busy += 1;
+                    s.hold(id, true);
                 }
                 self.ctr.lookups.fetch_add(1, Relaxed);
                 release(Some(Pin { fs: self, id }), RELEASE, id, u64_at(r, ENTRY_SZ));
@@ -288,20 +302,37 @@ impl FuseFs {
 
     /// Over `MAX_NODES`: FORGET the least recently used half (never the root, `keep`, or a node held by an open
     /// handle or a request in flight) and drop the generic caches that may still name them. Not a full
-    /// `drop_caches` on every lookup.
+    /// `drop_caches` on every lookup. An overlay may use any of them (see `drop_caches`): below one it is twice as many, the
+    /// directories its layers are rooted at stay, and the daemon is not told. The overlay gets ESTALE for one that is gone and looks
+    /// it up again; a daemon that was told could have given the node id to another file by then. It keeps such nodes until the DESTROY.
     fn trim(&self, keep: Ino) {
+        if self.st.lock().nodes.len() <= MAX_NODES { return; }
+        let stacked = self.sv.stacked();
+        let limit = if stacked { 2 * MAX_NODES } else { MAX_NODES };
+        if self.st.lock().nodes.len() <= limit { return; }
+        // As if just used.
+        let mut from = 0;
+        while let Some(r) = self.sv.layer_root(from) {
+            let mut s = self.st.lock();
+            let tick = s.clock;
+            if let Some(n) = s.nodes.get_mut(&r) { n.tick = tick; }
+            let Some(next) = r.checked_add(1) else { break };
+            from = next;
+        }
         let v: Vec<(u64, u64)> = {
             let mut s = self.st.lock();
-            if s.nodes.len() <= MAX_NODES { return; }
+            if s.nodes.len() <= limit { return; }
             let open: alloc::collections::BTreeSet<u64> = s.handles.keys().map(|k| k.0).collect();
-            let mut c: Vec<(u64, u64)> = s.nodes.iter().filter(|(id, _)| **id != 1 && **id != keep.0 && !open.contains(id)).filter(|(_, n)| n.busy == 0).map(|(id, n)| (n.tick, *id)).collect();
+            let mut c: Vec<(u64, u64)> = Vec::new();
+            if c.try_reserve_exact(s.nodes.len()).is_err() { return; } // the next lookup tries again
+            c.extend(s.nodes.iter().filter(|(id, _)| **id != 1 && **id != keep.0 && !open.contains(id)).filter(|(_, n)| n.busy == 0).map(|(id, n)| (n.tick, *id)));
             c.sort_unstable();
-            c.truncate(s.nodes.len() - MAX_NODES / 2);
+            c.truncate(s.nodes.len() - limit / 2);
             c.into_iter().filter_map(|(_, id)| s.nodes.remove(&id).map(|n| (id, n.nlookup))).collect()
         };
         if v.is_empty() { return; }
         self.sv.bump_ns_gen();
-        self.forget(v);
+        if !stacked { self.forget(v); }
     }
 
     fn check_kind(&self, ino: Ino, a: &Attr) -> R<()> {
@@ -444,7 +475,7 @@ impl FuseFs {
     /// last close), because a node named by an open request is not forgotten. A daemon that does not answer holds up nothing.
     pub(crate) fn settle(&self) {
         let end = kenv::monotonic_ns() + 300_000_000;
-        while self.st.lock().nodes.iter().any(|(id, n)| *id != 1 && n.busy != 0) {
+        while self.st.lock().held != 0 {
             if self.tr.dead() || kenv::fatal() || kenv::monotonic_ns() > end { return; }
             kenv::poll_prepare_until(kenv::monotonic_ns() + 2_000_000);
             kenv::poll_commit();
@@ -484,8 +515,11 @@ impl SuperOps for FuseFs {
     fn atomic_trunc(&self) -> bool { self.init().flags & F_ATOMIC_O_TRUNC != 0 }
     /// drop_caches: the generic layer forgot every dentry/inode, so every node the server was told
     /// about (except the root and nodes held by open handles or a request in flight) is FORGOTten with its exact count.
+    /// Below an overlay none is: it keeps the node ids of its files, and the next access would be ESTALE (see `trim`). Linux keeps
+    /// those the overlay has dentries of, and forgets the others.
     fn drop_caches(&self, _level: u32) {
         self.pc_drop_caches();
+        if self.sv.stacked() { return; }
         let v: Vec<(u64, u64)> = {
             let mut s = self.st.lock();
             let open: Vec<u64> = s.handles.keys().map(|k| k.0).collect();
@@ -675,12 +709,12 @@ impl InodeOps for FuseFs {
         if !valid_name(on) || !valid_name(nn) { return Err(EINVAL); }
         let cr = Self::cr(cx);
         if f.0 == 0 {
-            self.call2(RENAME, od.0, nd, &cr, &[&nd.0.to_le_bytes(), &nul(on), &nul(nn)]).map(|_| ())
+            self.call_sent(RENAME, od.0, nd, &cr, &[&nd.0.to_le_bytes(), &nul(on), &nul(nn)]).map(|_| ())
         } else {
             if self.no_rename2.load(Relaxed) { return Err(EINVAL); }
             let mut h = [0u8; 16];
             p64(&mut h, 0, nd.0); p32(&mut h, 8, f.0);
-            match self.call2(RENAME2, od.0, nd, &cr, &[&h, &nul(on), &nul(nn)]) {
+            match self.call_sent(RENAME2, od.0, nd, &cr, &[&h, &nul(on), &nul(nn)]) {
                 Err(e) if e == ENOSYS => { self.no_rename2.store(true, Relaxed); Err(EINVAL) }
                 r => r.map(|_| ()),
             }
@@ -906,7 +940,8 @@ impl FileOps for FuseFs {
         let mut b = [0u8; 16];
         p64(&mut b, 0, fh.0); p32(&mut b, 8, datasync as u32);
         let dir = self.is_dir(ino);
-        if !dir { self.fsync_pages(ino, fh)?; }
+        // (As on Linux the daemon gets no FSYNC then.)
+        if !dir && !self.fsync_pages(ino, fh)? { return Ok(()); }
         match self.call(if dir { FSYNCDIR } else { FSYNC }, ino.0, &Self::cr(&Self::cx_now()), &[&b]) {
             Err(e) if e == ENOSYS => Ok(()),
             x => x.map(|_| ()),

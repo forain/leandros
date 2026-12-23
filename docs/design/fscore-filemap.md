@@ -98,9 +98,10 @@ fault reads through `FileOps::read_file` (`filemap::read` over the FUSE `Address
 fault sleeps for the daemon, the fault plan runs it outside the address-space lock), a store faults `page_mkwrite` (default
 true), marks the cache page dirty and maps it writable. Because a mapping outlives its descriptor and a daemon needs a handle
 (`fh`) for READ/WRITE, the mmap registry entry of a REMOTE mount keeps **an open handle of its own**: sys_mmap asks the mount
-for a second open-file slot (`FastFs::hold_open` = `Serve::dup_file`, i.e. one more FUSE_OPEN with the descriptor's access
-mode; a shared writable mapping upgrades a read-only hold). That slot is the "`ff` held by the VMA" of Linux: faults read
-through it, `FuseFs::writer_of` finds it for write-back after every descriptor is closed, and it is closed (FLUSH, dirty pages
+for a second open-file slot (`FastFs::hold_open` = `Serve::dup_file`) with the daemon's handle of the descriptor: as on Linux
+there is no other FUSE_OPEN, mmap(2) does not wait for the daemon, and the last of the slots to close sends the RELEASE (a
+shared writable mapping replaces a read-only hold). That slot is the "`ff` held by the VMA" of Linux: faults read
+through it, `FuseFs::writer_of` finds it for write-back after every descriptor is closed, and it is closed (dirty pages
 written, RELEASE) only once the last VMA of the inode is gone. munmap/exit run in contexts that cannot sleep for the daemon, so
 the close is queued (`MAP_HOLD_DROP`) and done by the `fuse-flush` kernel task (100 ms) and by umount before its EBUSY check
 (a mount with live mappings is busy, as on Linux).

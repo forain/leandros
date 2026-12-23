@@ -63,7 +63,12 @@ impl Inode {
     }
 
     /// `parse` that also takes an inode without links (an unlinked file that is still open).
-    pub(crate) fn parse_any(sb: &Super, ino: u32, b: &[u8]) -> Result<Inode> {
+    pub(crate) fn parse_any(sb: &Super, ino: u32, b: &[u8]) -> Result<Inode> { Inode::parse_as(sb, ino, b, sb.metadata_csum()) }
+
+    /// `parse_any` for bytes that something else than the inode's own checksum vouches for.
+    pub(crate) fn parse_unsealed(sb: &Super, ino: u32, b: &[u8]) -> Result<Inode> { Inode::parse_as(sb, ino, b, false) }
+
+    fn parse_as(sb: &Super, ino: u32, b: &[u8], sealed: bool) -> Result<Inode> {
         let large = b.len() > 128;
         let extra = if large { le16(b, 0x80)? as usize } else { 0 };
         let mode = le16(b, 0)?;
@@ -78,7 +83,7 @@ impl Inode {
         let seed = crc32c(crc32c(sb.csum_seed, &ino.to_le_bytes()), &generation.to_le_bytes());
         // the fields from byte 128 on exist only as far as `extra` says
         let has = |end: usize| large && end <= 128 + extra;
-        if sb.metadata_csum() {
+        if sealed {
             let wide = has(0x84);
             let c = crc32c(crc32c(crc32c(seed, sub(b, 0, 0x7C)?), &[0, 0]), sub(b, 0x7E, 2)?);
             let c = if !large {

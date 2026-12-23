@@ -203,6 +203,12 @@ pub fn clone_as_step(src: &mut AddressSpace, c: &mut CloneCursor, budget_pages: 
             c.region += 1; c.page = 0;
             continue;
         }
+        // MADV_WIPEONFORK: the mapping without its pages; the parent keeps them as they are.
+        if region.map_flags & crate::vmm::MAP_WIPEONFORK != 0 {
+            c.dst.regions[ri] = Some(region.wiped());
+            c.region += 1; c.page = 0;
+            continue;
+        }
         // A forked-from page becomes read-only: a hypervisor mapping it
         // writable in stage 2 must drop it first. The address-space lock is dropped
         // between steps (a hypervisor can map new pages of the remaining range

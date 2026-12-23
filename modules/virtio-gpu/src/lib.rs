@@ -20,6 +20,8 @@ mod vgpu_abi;
 #[path = "../../../drivers/src/edid_len.rs"]
 #[allow(dead_code)]
 mod edid_len;
+#[path = "../../../drivers/src/vgpu_replay.rs"]
+mod vgpu_replay;
 #[path = "../../../drivers/src/virtio_gpu.rs"]
 #[allow(dead_code)]
 mod virtio_gpu;

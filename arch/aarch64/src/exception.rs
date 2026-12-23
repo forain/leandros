@@ -13,6 +13,22 @@ core::arch::global_asm!(include_str!("exception_asm.s"));
 #[no_mangle]
 pub static mut A64_RETFLUSH: u8 = 0;
 
+/// 1 = `gic::stop_fiq_init` succeeded: the EL0 entries open the FIQ. Read by asm.
+#[no_mangle]
+pub static mut A64_STOP_FIQ: u8 = 0;
+
+/// Where the stop FIQ goes, a `fn() -> !`; 0 = no stop under way.
+pub static FIQ_STOP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[no_mangle]
+unsafe extern "C" fn exc_fiq_handler(esr: u64, elr: u64) {
+    let f = FIQ_STOP.load(core::sync::atomic::Ordering::Acquire);
+    if f == 0 { fatal(report_unexpected, &[esr, elr]) }
+    // SAFETY: only ever set from a `fn() -> !`.
+    let f: fn() -> ! = core::mem::transmute::<usize, fn() -> !>(f);
+    f()
+}
+
 extern "C" {
     fn serial_print(ptr: *const u8, len: usize);
     fn print_hex(n: usize);

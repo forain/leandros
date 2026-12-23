@@ -33,6 +33,57 @@ mod trim_tests {
         assert_eq!(count(&m), 30);
     }
     const ALL: (u64, u64) = (0, u64::MAX);
+
+    /// The `discard` mount option: allocate, free, commit and discard in random order. A block that is named is free, and it is free in the last
+    /// checkpoint, too: after a crash nothing that is discarded is missed.
+    #[test]
+    fn the_queue_names_only_what_a_checkpoint_freed() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+        let set = |m: &mut [u64; 8], b: u32, on: bool| if on { m[b as usize / 64] |= 1 << (b % 64) } else { m[b as usize / 64] &= !(1 << (b % 64)) };
+        let get = |m: &[u64; 8], b: u32| m[b as usize / 64] >> (b % 64) & 1 != 0;
+        let mut now = vec![[0u64; 8]; 100];
+        let mut durable = now.clone();
+        let (mut pending, mut queue) = (BTreeMap::<u32, [u64; 8]>::new(), Queue::new(60).unwrap());
+        let mut named = 0;
+        for _ in 0..20_000 {
+            let (s, b) = ((rnd() % 100) as u32, (rnd() % 500) as u32);
+            let len = 1 + (rnd() % 12) as u32;
+            match rnd() % 40 {
+                0..=17 => for b in b..b + len {
+                    // The allocator: neither used nor freed since the checkpoint.
+                    if !get(&now[s as usize], b) && !pending.get(&s).is_some_and(|m| get(m, b)) { set(&mut now[s as usize], b, true); }
+                },
+                18..=37 => for b in b..b + len {
+                    if get(&now[s as usize], b) { set(&mut now[s as usize], b, false); set(pending.entry(s).or_insert([0; 8]), b, true); }
+                },
+                38 => { durable = now.clone(); queue.add(&core::mem::take(&mut pending)); }
+                _ => {
+                    let busy = |s: u32| -> [u64; 8] { core::array::from_fn(|w| now[s as usize][w] | pending.get(&s).map_or(0, |m| m[w])) };
+                    let (_, runs, hold) = run(0, ALL, 4, 64, |s| match queue.get(s) { Some(q) => Seg::Busy(only_freed(&busy(s), q)), None => Seg::Skip });
+                    check(&runs, &hold, ALL, |s, b| get(&now[s as usize], b) || get(&durable[s as usize], b) || !queue.get(s).is_some_and(|q| get(q, b)));
+                    named += count(&hold);
+                    queue.clear();
+                }
+            }
+        }
+        assert!(named > 1000, "{named}");
+    }
+
+    #[test]
+    fn a_full_queue_forgets_new_segments_and_stays_in_order() {
+        let map = |l: &[(u32, u64)]| l.iter().map(|&(s, w)| (s, [w; 8])).collect::<BTreeMap<_, _>>();
+        let mut q = Queue::new(3).unwrap();
+        assert!(q.is_empty() && q.first().is_none());
+        q.add(&map(&[(5, 1), (9, 1)]));
+        q.add(&map(&[(2, 1), (7, 1), (9, 2)])); // 7 has no room, 9 is there
+        assert_eq!([2, 5, 7, 9].map(|s| q.get(s).map(|m| m[7])), [Some(1), Some(1), None, Some(3)]);
+        assert_eq!(q.first(), Some(2));
+        q.drop_below(5);
+        assert_eq!((q.first(), q.get(2)), (Some(5), None));
+        q.drop_below(10);
+        assert!(q.is_empty());
+    }
     const FREE: [u64; 8] = [0; 8];
 
     fn run(seg: u32, range: (u64, u64), min: u32, take: u32, map: impl FnMut(u32) -> Seg) -> (Option<Next>, Vec<(u32, u32)>, BTreeMap<u32, [u64; 8]>) {

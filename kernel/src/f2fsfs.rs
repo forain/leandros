@@ -29,7 +29,7 @@ mod none {
     pub fn shutdown_on(_dev: Option<usize>) -> usize { 0 }
     pub fn dev_mounted(_dev: usize) -> bool { false }
     pub fn dev_detached(_dev: usize) -> bool { false }
-    pub fn has_other_mounts(_prefix: &str, _port: u32) -> bool { false }
+    pub fn has_other_mounts(_port: u32) -> bool { false }
     /// msync of a mapping whose file has no write-back through its mount: nothing to write.
     pub fn pcache_msync(_key: u64, _sync: bool) -> isize { 0 }
     /// Firmware files are read from the f2fs root, and there is none (`firmware::root_port`).

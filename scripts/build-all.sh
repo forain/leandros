@@ -153,6 +153,10 @@ source "$ROOT_DIR/scripts/lib/deny-warnings.sh"
 # KVM body reaches the kernel only through kvm::kenv (modsplit2 K2).
 "$ROOT_DIR/scripts/check-kvm-seam.sh" >/dev/null || { "$ROOT_DIR/scripts/check-kvm-seam.sh"; echo "kvm seam check failed"; exit 1; }
 
+# A program's address is copied through the checking helpers, or its check is on record.
+python3 "$ROOT_DIR/scripts/check-user-copies.py" --selftest && python3 "$ROOT_DIR/scripts/check-user-copies.py" \
+    || { echo "user copy check failed"; exit 1; }
+
 # Emit `.stack_sizes` (exact per-function frame sizes, straight from the
 # backend) into the linked kernel, and refuse to ship one whose frames threaten
 # the kernel stack. A frame larger than the 128 KiB stack does not fault — the
@@ -1319,7 +1323,7 @@ stage_dbus_session() {
     par_run port_busd_sysbus step "dbus-$arch" --own ports/sysbus/target --own ports/busd/.work/busd-0.5.0 --in ports/busd --in ports/dbus --crate ports/sysbus \
         --depinfo "ports/sysbus/target/$arch-unknown-linux-musl/release/*.d" \
         --out "$ship/libexec/busd" --out "$ship/bin/dbus-run-session" --out "$ship/share/dbus-1" \
-        --out "$ship/libexec/leandros-sysbus" --out "$ship/libexec/leandros-pk-helper" --out "$ship/lib/polkit-1/polkit-agent-helper-1" --out "$ship/bin/busctl" --out "$ship/bin/pkcon" \
+        --out "$ship/libexec/leandros-sysbus" --out "$ship/libexec/leandros-pk-helper" --out "$ship/lib/polkit-1/polkit-agent-helper-1" --out "$ship/libexec/leandros-seat" --out "$ship/bin/busctl" --out "$ship/bin/pkcon" \
         -- _dbus_ports "$arch"
     # Alpine appstream snapshot for cosmic-store's PackageKit backend (kept when fresh or offline).
     par_run port_appstream _port_step appstream-alpine "$arch" "cosmic-store would list no Alpine apps"

@@ -127,5 +127,8 @@ fn an_overlay_has_acls() {
         let mut v = vec![];
         o.xattr_get(e.ino, XattrNs::System, b"posix_acl_access", &mut v).unwrap();
         assert_eq!(v, b"value");
+        // These layers are not served by a mount whose page cache could be read.
+        o.set_layer_read(true);
+        assert!(o.info().features.has(FsFeatures::PCREAD));
     }
 }

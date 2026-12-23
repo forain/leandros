@@ -626,7 +626,7 @@ pub fn modes_a() -> ([KmsTiming; 32], usize) {
 pub const OVERLAY_MAX: usize = 4;
 
 /// One overlay plane's requested state (CRTC rectangle in pixels, source rectangle x, y, w, h).
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KmsOverlayReq {
     pub token: u32,
     pub src: [Fx16; 4],
@@ -638,7 +638,47 @@ pub struct KmsOverlayReq {
     pub alpha: u16,
     /// 0 pre-multiplied, 1 coverage, 2 none (Linux values).
     pub blend: u8,
+    /// `ROTATE_0` or `ROTATE_180` with `REFLECT_X` / `REFLECT_Y`; other than `ROTATE_0` only with `OVERLAY_ROTATION`.
+    pub rotation: u8,
+    /// COLOR_ENCODING (0 BT.601, 1 BT.709, 2 BT.2020) and COLOR_RANGE (0 limited, 1 full) of a YUV
+    /// framebuffer; other than the default only with `OVERLAY_COLOR`.
+    pub color_enc: u8,
+    pub color_range: u8,
 }
+
+/// Bits of the DRM `rotation` property.
+pub const ROTATE_0: u8 = 1 << 0;
+pub const ROTATE_180: u8 = 1 << 2;
+pub const REFLECT_X: u8 = 1 << 4;
+pub const REFLECT_Y: u8 = 1 << 5;
+
+/// Is `v` a value of the `rotation` property as overlays offer it: one of the two angles, any reflection?
+pub fn rotation_ok(v: u64) -> bool {
+    v & !((ROTATE_0 | ROTATE_180 | REFLECT_X | REFLECT_Y) as u64) == 0 && (v & (ROTATE_0 | ROTATE_180) as u64).count_ones() == 1
+}
+
+impl KmsOverlayReq {
+    /// A hidden plane with every property at its default.
+    pub const OFF: KmsOverlayReq = KmsOverlayReq {
+        token: 0, src: [Fx16::ZERO; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0,
+        rotation: ROTATE_0, color_enc: 1, color_range: 0,
+    };
+    /// Mirrored left to right / top to bottom: 180 degrees is both.
+    pub fn flip(&self) -> [bool; 2] {
+        let half = self.rotation & ROTATE_180 != 0;
+        [half ^ (self.rotation & REFLECT_X != 0), half ^ (self.rotation & REFLECT_Y != 0)]
+    }
+}
+
+impl Default for KmsOverlayReq { fn default() -> Self { Self::OFF } }
+
+/// Properties beyond the common ones the overlay planes have (built-in backends only: a module's request
+/// structure does not carry them).
+pub const OVERLAY_ROTATION: u32 = 1 << 0;
+pub const OVERLAY_COLOR: u32 = 1 << 1;
+static OVERLAY_PROPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub fn offer_overlay_props(bits: u32) { OVERLAY_PROPS.fetch_or(bits, Ordering::Release); }
+pub fn overlay_props() -> u32 { OVERLAY_PROPS.load(Ordering::Acquire) }
 
 /// Overlay planes beside the primary of each CRTC. `crtc` is 0 (A), 1 (B), 2 (C).
 /// Task context, no DRM lock held.

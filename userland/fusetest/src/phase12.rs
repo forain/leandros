@@ -31,9 +31,11 @@ static mut SH: *mut u32 = core::ptr::null_mut();
 unsafe fn sh(i: usize) -> u32 { SH.add(i).read_volatile() }
 unsafe fn set(i: usize, v: u32) { SH.add(i).write_volatile(v); }
 unsafe extern "C" fn on_usr1(_: i32) { set(5, sh(5) + 1); }
-unsafe fn catch_usr1() {
-    let act = [on_usr1 as *const () as usize, 0x0400_0000, fuse12_restorer as *const () as usize, 0]; // SA_RESTORER, no SA_RESTART
-    syscall4(nr::SIGACTION, 10, act.as_ptr() as usize, 0, 8);
+unsafe fn catch_usr1() { handle(10, on_usr1); }
+/// Set the handler of `sig`.
+pub unsafe fn handle(sig: usize, handler: unsafe extern "C" fn(i32)) -> bool {
+    let act = [handler as *const () as usize, 0x0400_0000, fuse12_restorer as *const () as usize, 0]; // SA_RESTORER, no SA_RESTART
+    syscall4(nr::SIGACTION, sig, act.as_ptr() as usize, 0, 8) == 0
 }
 
 unsafe fn attr12(b: &mut [u8], n: u64) {

@@ -585,6 +585,7 @@ ksymtab! {
     sym!("kapi_serve_iview_peek", kapi_serve_iview_peek),
     sym!("kapi_serve_sbid", kapi_serve_sbid),
     sym!("kapi_serve_set_owner", kapi_serve_set_owner),
+    sym!("kapi_serve_layer_root", kapi_serve_layer_root),
     sym!("kapi_serve_pc_inval", kapi_serve_pc_inval),
     sym!("kapi_ovl_stage_info", kapi_ovl_stage_info),
     sym!("kapi_ovl_stage_layer", kapi_ovl_stage_layer),

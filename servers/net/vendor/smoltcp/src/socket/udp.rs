@@ -2,7 +2,7 @@ use core::cmp::min;
 #[cfg(feature = "async")]
 use core::task::Waker;
 
-use crate::iface::Context;
+use crate::iface::{Context, IpStat};
 use crate::phy::PacketMeta;
 use crate::socket::PollAt;
 use crate::time::Instant;
@@ -758,13 +758,21 @@ impl<'a> Socket<'a> {
             hop_limit: Some(ip_repr.hop_limit()),
         };
 
+        let v6 = ip_repr.version() == crate::wire::IpVersion::Ipv6;
         match self.rx_buffer.enqueue(size, metadata) {
-            Ok(buf) => buf.copy_from_slice(payload),
-            Err(_) => net_trace!(
-                "udp:{}:{}: buffer full, dropped incoming packet",
-                self.endpoint,
-                remote_endpoint
-            ),
+            Ok(buf) => {
+                buf.copy_from_slice(payload);
+                cx.stats.count_ip(v6, IpStat::UdpInDatagrams);
+            }
+            Err(_) => {
+                cx.stats.count_ip(v6, IpStat::UdpInErrors);
+                cx.stats.count_ip(v6, IpStat::UdpRcvbufErrors);
+                net_trace!(
+                    "udp:{}:{}: buffer full, dropped incoming packet",
+                    self.endpoint,
+                    remote_endpoint
+                );
+            }
         }
 
         #[cfg(feature = "async")]

@@ -22,6 +22,8 @@ mod phase13;
 mod phase14;
 mod phase15;
 mod phase16;
+mod phase17;
+mod phase18;
 
 #[cfg(target_arch = "aarch64")] const SYS_NEWFSTATAT: usize = 79;
 #[cfg(target_arch = "x86_64")]  const SYS_NEWFSTATAT: usize = 262;
@@ -205,7 +207,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if argc >= 2 && **argv.add(1) == b'n' { return 0; } // "nothing" (phase 11)
     if argc >= 2 { let p = *argv.add(1); if *p == b'b' && *p.add(1) == b'e' { bench(); return 0; } }
     if argc >= 2 && { let p = *argv.add(1); *p == b'o' && *p.add(1) == b'o' } { return phase4::oom_write(); }
-    if argc >= 2 && **argv.add(1) == b'k' { phase16::phase16(); return if FAILS != 0 { 1 } else { 0 }; } // "killunwind"
+    if argc >= 2 && **argv.add(1) == b'k' { phase18::phase18(); return if FAILS != 0 { 1 } else { 0 }; } // "killunwind"
     // FUSE_FS=m: /dev/fuse does not exist before the module's first load; the first open of a 10:229 node loads it.
     #[cfg(target_arch = "x86_64")] const SYS_MKNODAT: usize = 259;
     #[cfg(target_arch = "aarch64")] const SYS_MKNODAT: usize = 33;
@@ -335,6 +337,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     phase13::phase13();
     phase14::phase14();
     phase15::phase15();
+    phase16::phase16();
+    phase17::phase17();
     if unsafe { FAILS } != 0 { 1 } else { 0 }
 }
 

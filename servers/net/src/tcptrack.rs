@@ -60,6 +60,10 @@ impl Track {
     /// Whose FIN was seen: 1 the opener's, 2 the other's.
     pub(crate) fn fins(&self) -> u8 { self.side[0].fin as u8 | (self.side[1].fin as u8) << 1 }
 
+    /// A segment with `flags` opens a new connection between the addresses and ports of this one, which is over:
+    /// the entry has to go, with its translation, mark and what the rules said about it.
+    pub(crate) fn reopened(&self, flags: u8) -> bool { self.st == 4 && flags & (SYN | ACK | RST) == SYN }
+
     /// Count segment `s`; `opener`: from the side that began.
     pub(crate) fn step(&mut self, s: &Seg, opener: bool) {
         let d = !opener as usize;

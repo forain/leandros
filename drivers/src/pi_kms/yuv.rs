@@ -1,12 +1,11 @@
 //! HVS6 (BCM2712 "D" revision) display-list words for 2-plane YUV planes (pure, host-tested).
 //!
-//! Follows Linux `vc6_plane_mode_set` / `vc6_plane_get_csc_mode` / `vc4_write_ppf` (rpi-6.12.y) for
-//! unity (source size == CRTC size) NV12 LINEAR, NV12 SAND128 and P030 SAND128 planes. Linux forces
-//! the chroma channel through the PPF scaler even at 1:1, so a unity YUV entry is longer than an RGB
-//! one: CTL0 POS0 CTL2 POS2 POS3, PTR0..2 of Y, PTR0..2 of CbCr, the LBM base word, the chroma H-PPF
-//! word, the chroma V-PPF word + context, and the four PPF kernel pointer words (19 words). POS1 is
-//! absent (unity luma). Source rectangles are whole pixels, already clipped to the CRTC (Linux's
-//! `src_x/src_y/src_w/src_h`); scaled YUV is `scaler.rs` territory.
+//! Follows Linux `vc6_plane_mode_set` / `vc6_plane_get_csc_mode` (rpi-6.12.y) for NV12 LINEAR, NV12
+//! SAND128 and P030 SAND128 planes. Linux forces the chroma channel through a scaler even at 1:1, so
+//! a unity YUV entry is longer than an RGB one: CTL0 POS0 CTL2 POS2 POS3, PTR0..2 of Y, PTR0..2 of
+//! CbCr, the LBM base word, the chroma H-PPF word, the chroma V-PPF word + context, and the four PPF
+//! kernel pointer words (19 words). Scaled luma adds POS1 and its own filter words (`scaler.rs`).
+//! Source rectangles are already clipped to the CRTC.
 //!
 //! Linux appends a per-plane `SCALER6_CTL0_END` word and counts it in CTL0.NEXT; the in-tree RGB
 //! entries (`plane.rs`) leave it out and let the list terminator end the chain. `Req::plane_end`
@@ -16,9 +15,10 @@
 
 use super::plane::PlaneErr;
 use super::regs::*;
+use super::scaler::{self, Axis, Mode, Words};
 
-/// Most words an entry can take (19 + the optional END).
-pub const MAX_WORDS: usize = 20;
+/// Most words an entry can take (both channels scaled, the optional END).
+pub const MAX_WORDS: usize = scaler::MAX_WORDS;
 /// Body words of a unity 2-plane YUV entry (without the optional END).
 pub const BODY_WORDS: usize = 19;
 
@@ -36,20 +36,24 @@ const PTR2_PITCH_SAND: u32 = 0xffff;
 const PTR2_FETCH_SHIFT: u32 = 16;
 /// `SCALER_TILE_HEIGHT_MASK`: the largest SAND column height Linux accepts.
 pub const TILE_HEIGHT_MAX: u32 = 0xffff;
-const PPF_AGC: u32 = 1 << 30;
-const PPF_SCALE_SHIFT: u32 = 8;
-const PPF_IPHASE_MASK: u32 = 0x7f;
-const PPF_KERNEL_MASK: u32 = 0x3fff;
-const PHASE_BITS: i32 = 6;
-const CONTEXT: u32 = 0xc0c0_c0c0;
 
 /// DRM colour encoding (values of `enum drm_color_encoding`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Encoding { Bt601 = 0, Bt709 = 1, Bt2020 = 2 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Encoding { Bt601 = 0, #[default] Bt709 = 1, Bt2020 = 2 }
+
+impl Encoding {
+    pub fn from_drm(v: u8) -> Option<Encoding> {
+        match v { 0 => Some(Encoding::Bt601), 1 => Some(Encoding::Bt709), 2 => Some(Encoding::Bt2020), _ => None }
+    }
+}
 
 /// DRM colour range (values of `enum drm_color_range`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Range { Limited = 0, Full = 1 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Range { #[default] Limited = 0, Full = 1 }
+
+impl Range {
+    pub fn from_drm(v: u8) -> Option<Range> { match v { 0 => Some(Range::Limited), 1 => Some(Range::Full), _ => None } }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -95,13 +99,13 @@ pub struct Alloc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Req {
     pub fb: Fb,
-    /// Whole-pixel source rectangle (clipped); the CRTC rectangle has the same size.
-    pub src_x: u32,
-    pub src_y: u32,
-    pub w: u32,
-    pub h: u32,
+    /// The clipped source rectangle and its size on the CRTC.
+    pub xs: Axis,
+    pub ys: Axis,
     pub x: u32,
     pub y: u32,
+    /// Mirrored left to right / top to bottom.
+    pub flip: [bool; 2],
     /// Plane alpha (16 bit, 0xffff opaque) and blend mode (0 premultiplied / 1 coverage / 2 none).
     pub alpha: u16,
     pub blend: u8,
@@ -144,10 +148,16 @@ pub fn upm_units(fb: &Fb, plane: usize, lines_code: u32) -> u32 {
     (bytes + 255) / 256
 }
 
-/// LBM lines of a unity 4:2:0 plane whose source is `src_w` pixels wide (`__vc6_lbm_size`): luma
-/// is not scaled and needs none; chroma goes through the vertical PPF (4 words per component,
-/// 2 components, half the width rounded up to 4) at 128 / hsub = 64 words per line.
-pub fn lbm_lines(src_w: u32) -> u32 { (align(src_w / 2, 4) * 4 * 2).div_ceil(64) }
+/// LBM lines of the CbCr channel of a 4:2:0 plane whose source is `src_w` pixels wide, at up to one and a
+/// half times its size (`__vc6_lbm_size`): half the width, 2 components, 4 words each.
+pub fn lbm_lines(src_w: u32) -> u32 { scaler::lbm_lines(src_w, Mode::Ppf, 2, 2) }
+
+/// LBM lines of a plane whose source is `src_w` pixels wide, shown `dst_w` wide, with the vertical scaling
+/// `ys`. The channels share the lines; CbCr always counts by the source's width.
+pub fn plane_lbm_lines(src_w: u32, dst_w: u32, ys: &Axis) -> u32 {
+    let c = match ys.chroma().mode { Mode::Ppf => lbm_lines(src_w), m => scaler::lbm_lines(src_w, m, 2, 2) };
+    c.max(scaler::lbm_lines(src_w.min(dst_w), ys.mode(), 1, 2))
+}
 
 /// Words of the PPF filter kernel in dlist RAM.
 pub const KERNEL_WORDS: usize = 11;
@@ -166,37 +176,18 @@ pub fn kernel_words() -> [u32; KERNEL_WORDS] {
 
 fn align(v: u32, a: u32) -> u32 { (v + a - 1) / a * a }
 
-/// `vc4_write_ppf` for one chroma channel (channel 1) of a 1:1 plane. `src16`/`dst` are the Linux
-/// 16.16 source size of the chroma channel and the CRTC size, `xy16` the source origin 16.16.
-fn ppf_chroma(src16: u32, dst: u32, xy16: u32) -> u32 {
-    let scale = src16 / dst;
-    let mut offset = ((xy16 & 0x1ffff) >> (16 - PHASE_BITS) >> 1) as i32;
-    // chroma_offset (chroma siting) is 0
-    offset += -((1 << PHASE_BITS) >> 2);
-    let offset2 = ((src16 - dst * scale) as i32) >> (16 - PHASE_BITS);
-    let mut phase = offset + (offset2 >> 1);
-    if phase >= 1 << PHASE_BITS { phase = (1 << PHASE_BITS) - 1; }
-    let phase = (phase as u32) & PPF_IPHASE_MASK;
-    PPF_AGC | (scale << PPF_SCALE_SHIFT) | phase
-}
-
-struct Words { w: [u32; MAX_WORDS], n: usize }
-
-impl Words {
-    fn push(&mut self, v: u32) -> usize { self.w[self.n] = v; self.n += 1; self.n - 1 }
-}
-
-/// Encode one unity 2-plane YUV entry.
+/// Encode one 2-plane YUV entry.
 pub fn encode(r: &Req, a: &Alloc) -> Result<Entry, PlaneErr> {
     let f = &r.fb;
-    if r.w == 0 || r.h == 0 { return Err(PlaneErr::TooBig); }
-    if r.w > POS_MASK + 1 || r.h > POS_MASK + 1 || r.x > POS_MASK || r.y > POS_MASK { return Err(PlaneErr::TooBig); }
-    if r.src_x.checked_add(r.w).map_or(true, |e| e > f.w) || r.src_y.checked_add(r.h).map_or(true, |e| e > f.h) {
-        return Err(PlaneErr::OutsideFb);
-    }
+    let (xs, ys) = (&r.xs, &r.ys);
+    let (width, height) = (xs.pixels(), ys.pixels());
+    if xs.dst == 0 || ys.dst == 0 || width == 0 || height == 0 { return Err(PlaneErr::TooBig); }
+    if [width, height, xs.dst, ys.dst].iter().any(|&v| v > POS_MASK + 1) || r.x > POS_MASK || r.y > POS_MASK { return Err(PlaneErr::TooBig); }
+    if xs.first() + width > f.w || ys.first() + height > f.h { return Err(PlaneErr::OutsideFb); }
     if f.phys.iter().any(|&p| p == 0 || p >> 40 != 0) { return Err(PlaneErr::BadAddress); }
     // YUV420: chroma is half size, so odd origins/sizes are fine for Linux (it floors); keep them.
-    let (src_x, src_y) = (r.src_x, r.src_y);
+    // Upside down, the HVS starts with the last line.
+    let (src_x, src_y) = (xs.first(), ys.first() + if r.flip[1] { height - 1 } else { 0 });
     let mut offs = [0u64; 2];
     let mut ptr2 = [0u32; 2];
     let (tiling, hvs_format);
@@ -218,7 +209,7 @@ pub fn encode(r: &Req, a: &Alloc) -> Result<Entry, PlaneErr> {
             hvs_format = if fmt == Format::P030 { PIXEL_FORMAT_YCBCR_10BIT } else { PIXEL_FORMAT_YUV420_2PLANE };
             let cpw = components_per_word(fmt);
             let starting = src_x % cpw;
-            let fetch_count = (r.w + starting + cpw - 1) / cpw;
+            let fetch_count = (width + starting + cpw - 1) / cpw;
             for i in 0..2 {
                 let pitch = if param == 0 { f.pitch[i] } else { param };
                 if pitch == 0 || pitch > PTR2_PITCH_SAND || fetch_count == 0 || fetch_count > 0x7ff { return Err(PlaneErr::BadAddress); }
@@ -237,13 +228,17 @@ pub fn encode(r: &Req, a: &Alloc) -> Result<Entry, PlaneErr> {
             }
         }
     }
-    let mut w = Words { w: [0u32; MAX_WORDS], n: 0 };
-    // CTL0: VALID, ADDR_MODE, ALPHA_MASK fixed (no alpha in YUV), UNITY, ORDER, SCL0/1 = 0 (the
-    // chroma PPF/PPF channel and the unscaled luma channel both encode 0), PIXEL_FORMAT.
-    let ctl0 = w.push(CTL0_VALID | (tiling << 20) | (ALPHA_MASK_FIXED << 18) | CTL0_UNITY | (ORDER_XYCBCR << 13) | hvs_format);
-    w.push(((r.y & POS_MASK) << 16) | (r.x & POS_MASK));
+    let (xc, yc, xl, yl) = (xs.chroma(), ys.chroma(), xs.full(), ys.full());
+    let unity = xl.mode == Mode::None && yl.mode == Mode::None;
+    let mut w = Words::new();
+    // CTL0: VALID, ADDR_MODE, ALPHA_MASK fixed (no alpha in YUV), UNITY (luma), ORDER, SCL1 = luma,
+    // SCL0 = chroma, PIXEL_FORMAT.
+    let ctl0 = w.push(CTL0_VALID | (tiling << 20) | (ALPHA_MASK_FIXED << 18) | if unity { CTL0_UNITY } else { 0 } | (ORDER_XYCBCR << 13)
+        | (scaler::scl_field(xl.mode, yl.mode) << CTL0_SCL1_SHIFT) | (scaler::scl_field(xc.mode, yc.mode) << CTL0_SCL0_SHIFT) | hvs_format);
+    w.push(((r.y & POS_MASK) << 16) | if r.flip[0] { POS0_HFLIP } else { 0 } | (r.x & POS_MASK));
     w.push(csc_word(r.enc, r.range) | if r.blend == 0 { CTL2_PREMULT } else { 0 } | (((r.alpha >> 4) as u32) << 4));
-    w.push((((r.h - 1) & POS_MASK) << 16) | ((r.w - 1) & POS_MASK));
+    if !unity { w.push((((ys.dst - 1) & POS_MASK) << 16) | ((xs.dst - 1) & POS_MASK)); }
+    w.push((((height - 1) & POS_MASK) << 16) | ((width - 1) & POS_MASK));
     w.push(POS3_CONTEXT);
     let mut ptr0 = [0usize; 2];
     for i in 0..2 {
@@ -252,20 +247,16 @@ pub fn encode(r: &Req, a: &Alloc) -> Result<Entry, PlaneErr> {
         ptr0[i] = w.push(((a.upm_base[i] << PTR0_UPM_BASE_SHIFT) & PTR0_UPM_BASE_MASK)
             | ((a.upm_handle[i] << PTR0_UPM_HANDLE_SHIFT) & PTR0_UPM_HANDLE_MASK)
             | ((a.upm_lines << PTR0_UPM_SIZE_SHIFT) & PTR0_UPM_SIZE_MASK)
+            | if r.flip[1] { PTR0_VFLIP } else { 0 }
             | (((phys >> 32) as u32) & PTR0_UPPER_ADDR_MASK));
         w.push(phys as u32);
         w.push(ptr2[i]);
     }
-    // LBM base (reserved because the chroma channel scales vertically), then chroma channel 1:
-    // H-PPF word; V-PPF word + context. Luma (channel 0) is unscaled: no words.
+    // LBM base (the chroma channel always scales vertically), the filter words of chroma, then of luma.
     let lbm = w.push(a.lbm_base);
-    let (cw16, ch16) = ((r.w << 16) / 2, (r.h << 16) / 2);
-    w.push(ppf_chroma(cw16, r.w, src_x << 16));
-    w.push(ppf_chroma(ch16, r.h, src_y << 16));
-    w.push(CONTEXT);
-    // HPPF/VPPF kernel pointers of plane 0 and 1
-    for _ in 0..4 { w.push(a.kernel & PPF_KERNEL_MASK); }
-    debug_assert_eq!(w.n, BODY_WORDS);
+    w.channel(&xc, &yc);
+    w.channel(&xl, &yl);
+    w.kernels(a.kernel, &[&xc, &yc, &xl, &yl]);
     if r.plane_end { w.push(CTL0_END); }
     w.w[ctl0] |= (w.n as u32) << CTL0_NEXT_SHIFT;
     Ok(Entry { words: w.w, len: w.n, ptr0, lbm })

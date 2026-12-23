@@ -4649,6 +4649,12 @@ unsafe fn test_fsctx_perm() -> bool {
         if f < 0 || fsx_str(f, b"source\0", b"/dev/vda\0") != 0 || fsx_cmd(f, FSC_CREATE) != FSX_NEG_EPERM { exit(5); }
         let t = fsx_open(b"tmpfs\0");
         if t < 0 || fsx_cmd(t, FSC_CREATE) != 0 { exit(6); }
+        // It shows an IPC namespace: refused with this step, not later, until the caller has one of its own.
+        let q = fsx_open(b"mqueue\0");
+        if q < 0 || fsx_cmd(q, FSC_CREATE) != FSX_NEG_EPERM { exit(7); }
+        if syscall1(SYS_UNSHARE_RAW, 0x0800_0000) as isize != 0 { exit(8); } // CLONE_NEWIPC
+        let q = fsx_open(b"mqueue\0");
+        if q < 0 || fsx_cmd(q, FSC_CREATE) != 0 { exit(9); }
         exit(0);
     }
     let mut status = 0i32;

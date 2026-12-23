@@ -228,9 +228,11 @@ static HVS_FLIP: gpu_kms::KmsFlip = gpu_kms::KmsFlip { queue: f_queue, event: f_
 fn pk_plane_req(r: &gpu_kms::KmsOverlayReq) -> Option<(u32, crate::pi_kms::plane::Req)> {
     let g = FBS.lock();
     let fb = g.get(&r.token)?;
+    let (enc, range) = (crate::pi_kms::yuv::Encoding::from_drm(r.color_enc)?, crate::pi_kms::yuv::Range::from_drm(r.color_range)?);
     Some((fb.obj, crate::pi_kms::plane::Req {
         fb: crate::pi_kms::plane::Fb { phys: fb.phys, pitch: fb.pitch, w: fb.w, h: fb.h, argb: fb.argb, yuv: fb.yuv },
         src: r.src, x: r.crtc_x, y: r.crtc_y, w: r.crtc_w, h: r.crtc_h, alpha: r.alpha, blend: r.blend,
+        flip: r.flip(), enc, range,
     }))
 }
 /// Overlay planes per CRTC: 0 = A (HDMI0), 1 = B (HDMI1).
@@ -560,6 +562,8 @@ pub fn register(cmdline: &str, serror_check: fn() -> Option<u64>) {
     if core::ptr::eq(s, &PIKMS) {
         gpu_kms::register_flip(&PIKMS_FLIP);
         if crate::pi_kms::overlay_count() != 0 { gpu_kms::register_overlay(&PIKMS_OVL); gpu_kms::register_overlay_stage(&PIKMS_OVL_STAGE); gpu_kms::set_zpos_mutable(0); }
+        if crate::pi_kms::scaled_planes() { gpu_kms::offer_overlay_props(gpu_kms::OVERLAY_ROTATION); }
+        if crate::pi_kms::yuv_planes() { gpu_kms::offer_overlay_props(gpu_kms::OVERLAY_COLOR); }
         if crate::pi_kms::yuv_planes() { gpu_kms::register_plane_fmts(&PIKMS_FMTS); }
         if crate::pi_kms::cursor_available() { gpu_kms::register_cursor(&PIKMS_CURSOR); }
         if crate::pi_kms::modeset_ready() {

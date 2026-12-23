@@ -8,6 +8,7 @@
 #include <linux/if_tun.h>
 #include <linux/netlink.h>
 #include <linux/if_link.h>
+#include <linux/if_packet.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <net/if_arp.h>
@@ -1114,7 +1115,419 @@ static void msg_lengths(void) {
     close(s);
 }
 
+/* Send `len` bytes at `q` and read answers until an error, the end of a dump, or a message that is no part of one.
+ * Returns the number of messages with type `ty`; the first is copied to `first`; *err is the error, -1 without one. */
+static int nl_ask(int s, void *q, int len, int ty, char *first, int cap, int *err) {
+    static char buf[16384];
+    struct pollfd p = { .fd = s, .events = POLLIN };
+    int hits = 0;
+    *err = -1;
+    if (send(s, q, len, 0) != len) return -1;
+    while (poll(&p, 1, 2000) > 0) {
+        int n = recv(s, buf, sizeof buf, 0);
+        for (struct nlmsghdr *h = (void *)buf; n > 0 && NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+            if (h->nlmsg_type == NLMSG_ERROR) { *err = -((struct nlmsgerr *)NLMSG_DATA(h))->error; return hits; }
+            if (h->nlmsg_type == NLMSG_DONE) return hits;
+            if (h->nlmsg_type == ty && hits++ == 0) memcpy(first, h, (int)h->nlmsg_len < cap ? (int)h->nlmsg_len : cap);
+            if (!(h->nlmsg_flags & NLM_F_MULTI)) return hits;
+        }
+    }
+    return -1;
+}
+/* NETLINK_GENERIC (16): the number of a family by its name. */
+static void genl_tests(void) {
+    struct { struct nlmsghdr h; unsigned char g[4]; unsigned short al, at; char name[12]; } q;
+    char got[512] = "";
+    int err, s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 16);
+    CHECK("genl: socket", s >= 0);
+    memset(&q, 0, sizeof q);
+    q.h.nlmsg_len = sizeof q; q.h.nlmsg_type = 16; q.h.nlmsg_flags = NLM_F_REQUEST; q.g[0] = 3; q.g[1] = 1;
+    q.al = 4 + 7; q.at = 2; strcpy(q.name, "nlctrl");
+    CHECK("genl: nlctrl is a family", nl_ask(s, &q, sizeof q, 16, got, sizeof got, &err) == 1 && got[16] == 1 && !memcmp(got + 24, "nlctrl", 7));
+    q.al = 4 + 8; strcpy(q.name, "no-such");
+    CHECK("genl: an unknown family is ENOENT", nl_ask(s, &q, sizeof q, 16, got, sizeof got, &err) == 0 && err == ENOENT);
+    q.h.nlmsg_flags |= NLM_F_DUMP;
+    CHECK("genl: the families are listed", nl_ask(s, &q, sizeof q, 16, got, sizeof got, &err) >= 1 && err == -1);
+    close(s);
+}
+/* NETLINK_SOCK_DIAG (4): what ss reads. struct inet_diag_req_v2 and unix_diag_req by their bytes. */
+static int diag_ask(int s, int fam, int proto, unsigned states, unsigned short port, char *first, int cap) {
+    struct { struct nlmsghdr h; unsigned char fam, proto, ext, pad; unsigned states; unsigned char id[48]; } q;
+    int err;
+    memset(&q, 0, sizeof q);
+    q.h.nlmsg_len = sizeof q; q.h.nlmsg_type = 20; q.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    q.fam = fam; q.proto = proto; q.states = states;
+    q.id[0] = port >> 8; q.id[1] = port & 255;
+    int n = nl_ask(s, &q, sizeof q, 20, first, cap, &err);
+    return err == -1 ? n : -err;
+}
+/* Answers nobody reads: about as many wait as fit into the receive buffer, then a receive says ENOBUFS once. */
+static void rcvbuf_tests(void) {
+    static char buf[65536];
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, NETLINK_ROUTE), small = 8192, lost = 0;
+    struct sockaddr_nl to = { .nl_family = AF_NETLINK };
+    struct req r;
+    memset(&r, 0, sizeof r);
+    r.h.nlmsg_len = sizeof r;
+    r.h.nlmsg_type = RTM_GETLINK;
+    r.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    int ok = s >= 0 && setsockopt(s, SOL_SOCKET, SO_RCVBUF, &small, sizeof small) == 0;
+    for (int i = 0; i < 500; i++) ok = ok && sendto(s, &r, sizeof r, 0, (void *)&to, sizeof to) == (ssize_t)sizeof r;
+    CHECK("rcvbuf: 500 requests without a read", ok);
+    long bytes = 0;
+    for (;;) {
+        ssize_t n = recv(s, buf, sizeof buf, 0);
+        if (n > 0) bytes += n; else if (n < 0 && errno == ENOBUFS && !lost) lost = 1; else break;
+    }
+    char msg[80];
+    snprintf(msg, sizeof msg, "rcvbuf: the rest is lost, and said to be (%ld bytes came)", bytes);
+    CHECK(msg, lost && bytes > 0 && bytes < 4 * small);
+    CHECK("rcvbuf: then it answers again", dump_fam(s, RTM_GETLINK, 78, AF_UNSPEC, buf, sizeof buf) > 0);
+    close(s);
+}
+static void sockdiag_tests(void) {
+    char got[512];
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, 4), on = 1;
+    CHECK("sock_diag: socket", s >= 0);
+    int l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(5093), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    CHECK("sock_diag: test sockets", bind(l, (void *)&a, sizeof a) == 0 && listen(l, 2) == 0 && connect(c, (void *)&a, sizeof a) == 0 && bind(u, (void *)&a, sizeof a) == 0);
+    memset(got, 0, sizeof got);
+    CHECK("sock_diag: one listener on the port", diag_ask(s, AF_INET, 6, 1 << 10, 5093, got, sizeof got) == 1
+          && got[16] == AF_INET && got[17] == 10 && !memcmp(got + 24, "\x7f\0\0\1", 4) && *(unsigned *)(got + 80) == geteuid());
+    CHECK("sock_diag: and its connection", diag_ask(s, AF_INET, 6, 1 << 1, 0, got, sizeof got) >= 1);
+    CHECK("sock_diag: UDP", diag_ask(s, AF_INET, 17, 1 << 7, 5093, got, sizeof got) == 1);
+    CHECK("sock_diag: no such port", diag_ask(s, AF_INET, 6, ~0u, 5094, got, sizeof got) == 0);
+    CHECK("sock_diag: an unknown family is ENOENT", diag_ask(s, 99, 6, ~0u, 0, got, sizeof got) == -ENOENT);
+    pid_t p = fork();
+    if (p == 0) {
+        if (unshare(CLONE_NEWNET) != 0) _exit(2);
+        int t = socket(AF_NETLINK, SOCK_RAW, 4);
+        _exit(diag_ask(t, AF_INET, 6, ~0u, 5093, got, sizeof got) == 0 && diag_ask(s, AF_INET, 6, 1 << 10, 5093, got, sizeof got) == 1 ? 0 : 1);
+    }
+    int st = -1;
+    waitpid(p, &st, 0);
+    CHECK("sock_diag: a namespace sees its own sockets", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    close(l); close(c); close(u); close(s);
+}
+
+/* The value of column `col` of the table `name` in a file like /proc/net/snmp, -1 without it. */
+static long long snmp_val(const char *file, const char *name, const char *col) {
+    FILE *f = fopen(file, "r");
+    char h[2048], v[2048];
+    long long got = -1;
+    while (f && got < 0 && fgets(h, sizeof h, f) && fgets(v, sizeof v, f)) {
+        char *a, *b, *x = strtok_r(h, " \n", &a), *y = strtok_r(v, " \n", &b);
+        if (!x || strncmp(x, name, strlen(name)) || x[strlen(name)] != ':') continue;
+        while ((x = strtok_r(NULL, " \n", &a)) && (y = strtok_r(NULL, " \n", &b))) if (!strcmp(x, col)) got = atoll(y);
+    }
+    if (f) fclose(f);
+    return got;
+}
+static void counter_tests(void) {
+    const char *snmp = "/proc/net/snmp";
+    long long in = snmp_val(snmp, "Udp", "InDatagrams"), out = snmp_val(snmp, "Udp", "OutDatagrams"), no = snmp_val(snmp, "Udp", "NoPorts"),
+              act = snmp_val(snmp, "Tcp", "ActiveOpens"), seg = snmp_val(snmp, "Tcp", "OutSegs"), rcv = snmp_val(snmp, "Ip", "InReceives");
+    CHECK("snmp: the tables are there", in >= 0 && out >= 0 && no >= 0 && act >= 0 && seg >= 0 && rcv >= 0 && snmp_val(snmp, "Tcp", "RetransSegs") >= 0);
+    CHECK("netstat: TcpExt is there", snmp_val("/proc/net/netstat", "TcpExt", "TCPTimeouts") >= 0);
+    int u = socket(AF_INET, SOCK_DGRAM, 0), l = socket(AF_INET, SOCK_STREAM, 0), c = socket(AF_INET, SOCK_STREAM, 0), on = 1;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(5095), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }, b = a;
+    struct pollfd p = { .fd = u, .events = POLLIN };
+    b.sin_port = htons(5096);
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    int ok = bind(u, (void *)&a, sizeof a) == 0 && bind(l, (void *)&a, sizeof a) == 0 && listen(l, 2) == 0;
+    for (int i = 0; i < 5; i++) ok = ok && sendto(u, "x", 1, 0, (void *)&a, sizeof a) == 1;
+    ok = ok && poll(&p, 1, 2000) == 1 && connect(c, (void *)&a, sizeof a) == 0 && sendto(u, "x", 1, 0, (void *)&b, sizeof b) == 1;
+    usleep(200000);
+    CHECK("snmp: test traffic", ok);
+    CHECK("snmp: datagrams are counted", snmp_val(snmp, "Udp", "InDatagrams") >= in + 5 && snmp_val(snmp, "Udp", "OutDatagrams") >= out + 6);
+    CHECK("snmp: and those to no port", snmp_val(snmp, "Udp", "NoPorts") >= no + 1);
+    CHECK("snmp: a connection is counted", snmp_val(snmp, "Tcp", "ActiveOpens") >= act + 1 && snmp_val(snmp, "Tcp", "OutSegs") >= seg + 2 && snmp_val(snmp, "Tcp", "CurrEstab") >= 1);
+    CHECK("snmp: packets are counted", snmp_val(snmp, "Ip", "InReceives") >= rcv + 8);
+    CHECK("snmp6 and sockstat are there", proc_has("/proc/net/snmp6", "Ip6InReceives") && proc_has("/proc/net/sockstat", "TCP: inuse ") && proc_has("/proc/net/sockstat6", "TCP6: inuse "));
+    close(u); close(l); close(c);
+    CHECK("arp: the header is there", proc_has("/proc/net/arp", "IP address       HW type     Flags"));
+}
+/* Two namespaces on a veth pair: each knows the other after a ping of its datagrams. */
+static int neigh_body(void) {
+    static char buf[16384];
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    if (nl_newlink_kind(s, "na0", "veth", "nb0") != 0) return 3;
+    int ia = if_nametoindex("na0"), ib = if_nametoindex("nb0");
+    int go[2], up[2];
+    if (pipe(go) || pipe(up)) return 4;
+    pid_t p = fork();
+    char ch = 0;
+    if (p == 0) {
+        if (unshare(CLONE_NEWNET) != 0 || write(up[1], &ch, 1) != 1 || read(go[0], &ch, 1) != 1) _exit(1);
+        int t = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), i = if_nametoindex("nb0");
+        if (nl_addr(t, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, i, "10.96.0.2", 24) || nl_link(t, RTM_NEWLINK, 0, i, IFF_UP, IFF_UP, 0, NULL, NULL)) _exit(1);
+        if (write(up[1], &ch, 1) != 1) _exit(1);
+        read(go[0], &ch, 1);
+        _exit(0);
+    }
+    if (read(up[0], &ch, 1) != 1) return 5;
+    struct ifinfomsg li;
+    memset(&li, 0, sizeof li);
+    li.ifi_index = ib;
+    struct nlb m;
+    nl_begin(&m, RTM_NEWLINK, 0, &li, sizeof li);
+    nl_attr(&m, 19 /* IFLA_NET_NS_PID */, &p, 4);
+    if (nl_do(s, &m) != 0 || write(go[1], &ch, 1) != 1 || read(up[0], &ch, 1) != 1) return 6;
+    if (nl_addr(s, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, ia, "10.96.0.1", 24) || nl_link(s, RTM_NEWLINK, 0, ia, IFF_UP, IFF_UP, 0, NULL, NULL)) return 7;
+    int u = socket(AF_INET, SOCK_DGRAM, 0), found = 0;
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(9) };
+    inet_pton(AF_INET, "10.96.0.2", &a.sin_addr);
+    for (int k = 0; k < 30 && !found; k++) {
+        sendto(u, "x", 1, 0, (void *)&a, sizeof a);
+        usleep(100000);
+        int n = dump_fam(s, 30 /* RTM_GETNEIGH */, 77, AF_INET, buf, sizeof buf);
+        for (struct nlmsghdr *h = (void *)buf; n > 0 && NLMSG_OK(h, n); h = NLMSG_NEXT(h, n)) {
+            unsigned char *b = NLMSG_DATA(h);   /* struct ndmsg, then NDA_DST and NDA_LLADDR */
+            if (h->nlmsg_type == 28 && h->nlmsg_len >= 16 + 12 + 8 + 12 && *(int *)(b + 4) == ia && !memcmp(b + 16, &a.sin_addr, 4)) found = 1;
+        }
+    }
+    int arp = proc_has("/proc/net/arp", "10.96.0.2");
+    if (write(go[1], &ch, 1) != 1) return 8;
+    waitpid(p, NULL, 0);
+    return !found ? 9 : !arp ? 10 : 0;
+}
+/* A dummy interface, or with `low` the VLAN `id` on that interface. */
+static int nl_newplain(int s, const char *name, int low, int id) {
+    struct ifinfomsg i; memset(&i, 0, sizeof i);
+    struct nlb m; nl_begin(&m, RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &i, sizeof i);
+    nl_attr(&m, IFLA_IFNAME, name, strlen(name) + 1);
+    char li[128], dat[32];
+    unsigned short v = id;
+    memset(li, 0, sizeof li);
+    memset(dat, 0, sizeof dat);
+    const char *kind = low ? "vlan" : "dummy";
+    int lo = nest_put(li, 0, IFLA_INFO_KIND, kind, strlen(kind) + 1);
+    if (low) {
+        nl_attr(&m, 5 /* IFLA_LINK */, &low, 4);
+        lo = nest_put(li, lo, IFLA_INFO_DATA, dat, nest_put(dat, 0, 1 /* IFLA_VLAN_ID */, &v, 2));
+    }
+    nl_attr(&m, IFLA_LINKINFO, li, lo);
+    return nl_do(s, &m);
+}
+static int up_with(int s, const char *name, const char *ip) {
+    int i = if_nametoindex(name);
+    return !i || (ip && nl_addr(s, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, i, ip, 24)) || nl_link(s, RTM_NEWLINK, 0, i, IFF_UP, IFF_UP, 0, NULL, NULL);
+}
+static int mac_of(const char *name, unsigned char *mac) {
+    struct ifreq r;
+    memset(&r, 0, sizeof r);
+    strcpy(r.ifr_name, name);
+    int s = socket(AF_INET, SOCK_DGRAM, 0), e = ioctl(s, SIOCGIFHWADDR, &r);
+    close(s);
+    memcpy(mac, r.ifr_hwaddr.sa_data, 6);
+    return e;
+}
+/* A datagram with a priority tag (VLAN id 0) from 10.95.0.1 on `ifi` to `mac`, port 7095 of 10.95.0.2: is it echoed? */
+static int prio_echo(int ifi, const unsigned char *mac) {
+    unsigned char f[14 + 4 + 20 + 8 + 4] = { 0 }, *ip = f + 18, *u = ip + 20;
+    memcpy(f, mac, 6);
+    if (mac_of("va0", f + 6)) return 0;
+    memcpy(f + 12, "\x81\0\x60\0\x08\0", 6);
+    memcpy(ip, "\x45\0\0\x20\0\x01\0\0\x40\x11\0\0\x0a\x5f\0\x01\x0a\x5f\0\x02", 20);
+    unsigned sum = 0;
+    for (int i = 0; i < 20; i += 2) sum += ip[i] << 8 | ip[i + 1];
+    sum = ~((sum & 0xffff) + (sum >> 16));
+    ip[10] = sum >> 8; ip[11] = sum;
+    memcpy(u, "\x1e\x61\x1b\xb7\0\x0c\0\0prio", 12); /* 7777 to 7095, no checksum */
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(7777) };
+    struct sockaddr_ll l = { .sll_family = AF_PACKET, .sll_ifindex = ifi, .sll_halen = 6, .sll_protocol = htons(0x8100) };
+    memcpy(l.sll_addr, mac, 6);
+    struct pollfd p = { .fd = socket(AF_INET, SOCK_DGRAM, 0), .events = POLLIN };
+    int raw = socket(AF_PACKET, SOCK_RAW, 0), got = 0;
+    char b[8];
+    if (raw >= 0 && bind(p.fd, (void *)&a, sizeof a) == 0)
+        for (int i = 0; i < 10 && !got; i++) {
+            sendto(raw, f, sizeof f, 0, (void *)&l, sizeof l);
+            got = poll(&p, 1, 300) == 1 && recv(p.fd, b, sizeof b, 0) == 4 && !memcmp(b, "prio", 4);
+        }
+    close(raw); close(p.fd);
+    return got;
+}
+/* VLANs 10 and 20 on both ends of a veth pair, the other end in its own namespace. */
+static int vlan_body(void) {
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), go[2], up[2];
+    char ch = 0, b[8] = { 0 };
+    if (nl_newplain(s, "du0", 0, 0) || up_with(s, "du0", "10.94.0.1")) return 3;
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    inet_pton(AF_INET, "10.94.0.1", &a.sin_addr);
+    if (bind(u, (void *)&a, sizeof a)) return 4;                  /* its address is one of this host */
+    close(u);
+    if (nl_newlink_kind(s, "va0", "veth", "vb0") || pipe(go) || pipe(up)) return 5;
+    int ia = if_nametoindex("va0"), ib = if_nametoindex("vb0");
+    unsigned char mac[6];
+    if (mac_of("vb0", mac)) return 5;
+    pid_t p = fork();
+    if (p == 0) {
+        if (unshare(CLONE_NEWNET) != 0 || write(up[1], &ch, 1) != 1 || read(go[0], &ch, 1) != 1) _exit(1);
+        int t = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), low = if_nametoindex("vb0");
+        if (nl_newplain(t, "vb0.10", low, 10) || nl_newplain(t, "vb0.20", low, 20)) _exit(1);
+        if (up_with(t, "vb0", "10.95.0.2") || up_with(t, "vb0.10", "10.95.10.2") || up_with(t, "vb0.20", "10.95.20.2")) _exit(1);
+        int r = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in m = { .sin_family = AF_INET, .sin_port = htons(7095) };
+        if (bind(r, (void *)&m, sizeof m) || write(up[1], &ch, 1) != 1) _exit(1);
+        for (;;) {
+            struct sockaddr_in f; socklen_t fl = sizeof f; char q[8];
+            ssize_t n = recvfrom(r, q, sizeof q, 0, (void *)&f, &fl);
+            if (n > 0) sendto(r, q, n, 0, (void *)&f, fl);
+        }
+    }
+    struct ifinfomsg li;
+    memset(&li, 0, sizeof li);
+    li.ifi_index = ib;
+    struct nlb m;
+    nl_begin(&m, RTM_NEWLINK, 0, &li, sizeof li);
+    nl_attr(&m, 19 /* IFLA_NET_NS_PID */, &p, 4);
+    int rc = 0;
+    if (read(up[0], &ch, 1) != 1 || nl_do(s, &m) || write(go[1], &ch, 1) != 1 || read(up[0], &ch, 1) != 1) rc = 6;
+    if (!rc && (nl_newplain(s, "va0.10", ia, 10) || nl_newplain(s, "va0.20", ia, 20))) rc = 7;
+    if (!rc && !nl_newplain(s, "again", ia, 10)) rc = 8;          /* one of each id */
+    if (!rc && !nl_newplain(s, "far", ia, 4095)) rc = 9;
+    if (!rc && (up_with(s, "va0", "10.95.0.1") || up_with(s, "va0.10", "10.95.10.1") || up_with(s, "va0.20", "10.95.20.1"))) rc = 10;
+    const char *to[] = { "10.95.10.2", "10.95.20.2" };
+    for (int k = 0; k < 2 && !rc; k++) {
+        struct pollfd pf = { .fd = socket(AF_INET, SOCK_DGRAM, 0), .events = POLLIN };
+        struct sockaddr_in d = { .sin_family = AF_INET, .sin_port = htons(7095) };
+        inet_pton(AF_INET, to[k], &d.sin_addr);
+        rc = 11 + k;
+        for (int i = 0; i < 20 && rc; i++) {
+            sendto(pf.fd, "vlan", 4, 0, (void *)&d, sizeof d);
+            if (poll(&pf, 1, 300) == 1 && recv(pf.fd, b, 4, 0) == 4 && !memcmp(b, "vlan", 4)) rc = 0;
+        }
+        close(pf.fd);
+    }
+    if (!rc && !prio_echo(ia, mac)) rc = 15;
+    /* A VLAN goes with the namespace it was moved to, and its id is free again soon. */
+    if (!rc) {
+        pid_t q = fork();
+        if (q == 0) { if (unshare(CLONE_NEWNET) != 0 || write(up[1], &ch, 1) != 1) _exit(1); pause(); _exit(0); }
+        if (nl_newplain(s, "va0.30", ia, 30) || read(up[0], &ch, 1) != 1) rc = 16;
+        li.ifi_index = if_nametoindex("va0.30");
+        nl_begin(&m, RTM_NEWLINK, 0, &li, sizeof li);
+        nl_attr(&m, 19 /* IFLA_NET_NS_PID */, &q, 4);
+        if (!rc && (nl_do(s, &m) || if_nametoindex("va0.30") || !nl_newplain(s, "va0.30", ia, 30))) rc = 17;
+        kill(q, SIGKILL);
+        waitpid(q, NULL, 0);
+        int e = 1;
+        for (int i = 0; i < 15 && e && !rc; i++) { e = nl_newplain(s, "va0.30", ia, 30); if (e) usleep(100000); }
+        if (!rc && e) rc = 18;
+    }
+    kill(p, SIGKILL);
+    waitpid(p, NULL, 0);
+    /* The lower interface takes its VLANs along; the peer's end may be gone with its namespace already. */
+    struct ifinfomsg di;
+    memset(&di, 0, sizeof di);
+    di.ifi_index = ia;
+    nl_begin(&m, RTM_DELLINK, 0, &di, sizeof di);
+    nl_do(s, &m);
+    for (int i = 0; i < 50 && !rc && if_nametoindex("va0"); i++) usleep(100000);
+    if (!rc && (if_nametoindex("va0") || if_nametoindex("va0.10") || if_nametoindex("va0.20"))) rc = 13;
+    if (!rc && !if_nametoindex("du0")) rc = 14;
+    return rc;
+}
+static void vlan_tests(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) _exit(vlan_body());
+    int st = -1;
+    waitpid(p, &st, 0);
+    char msg[80];
+    snprintf(msg, sizeof msg, "dummy and vlan links (exit %d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    CHECK(msg, WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+/* A tap whose program closes it goes, also while it is moved to another namespace. */
+static int tap_move_body(void) {
+    if (unshare(CLONE_NEWNET) != 0) return 2;
+    int go[2], up[2], end[2], ans[2], left = -1;
+    char ch = 0;
+    if (pipe(go) || pipe(up) || pipe(end) || pipe(ans)) return 3;
+    pid_t far = fork();
+    if (far == 0) {     /* the other namespace: at the end, how many of the taps it still has */
+        if (unshare(CLONE_NEWNET) != 0 || write(up[1], &ch, 1) != 1 || read(end[0], &ch, 1) != 1) _exit(1);
+        int n = 0;
+        for (int k = 0; k < 50; k++) {
+            n = proc_has("/proc/net/dev", "mv0:") + proc_has("/proc/net/dev", "eth0:");
+            if (!n) break;
+            usleep(100000);
+        }
+        if (write(ans[1], &n, sizeof n) != sizeof n) _exit(1);
+        _exit(0);
+    }
+    if (read(up[0], &ch, 1) != 1) return 4;
+    pid_t mover = fork();
+    if (mover == 0) {
+        int s = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE), idx;
+        while (read(go[0], &idx, sizeof idx) == sizeof idx && idx) {
+            struct ifinfomsg i;
+            memset(&i, 0, sizeof i);
+            i.ifi_index = idx;
+            struct nlb m;
+            nl_begin(&m, RTM_NEWLINK, 0, &i, sizeof i);
+            nl_attr(&m, 19 /* IFLA_NET_NS_PID */, &far, 4);
+            nl_do(s, &m);
+            if (write(up[1], &ch, 1) != 1) _exit(1);
+        }
+        _exit(0);
+    }
+    int bad = 0;
+    for (int k = 0; k < 300 && !bad; k++) {
+        int fd = open("/dev/net/tun", O_RDWR), idx;
+        char ifr[40];
+        memset(ifr, 0, sizeof ifr);
+        strcpy(ifr, "mv0");
+        *(short *)(ifr + 16) = 0x1002; /* IFF_TAP | IFF_NO_PI */
+        if (fd < 0 || ioctl(fd, TUNSETIFF, ifr) != 0 || !(idx = if_nametoindex("mv0"))) { bad = 5; break; }
+        if (write(go[1], &idx, sizeof idx) != sizeof idx) bad = 6;
+        for (volatile int d = 0; d < k * 200; d++) { }
+        close(fd);
+        if (read(up[0], &ch, 1) != 1) bad = 7;
+    }
+    int stop = 0;
+    if (write(go[1], &stop, sizeof stop) != sizeof stop) bad = 8;
+    waitpid(mover, NULL, 0);
+    if (write(end[1], &ch, 1) != 1 || read(ans[0], &left, sizeof left) != sizeof left) bad = 9;
+    waitpid(far, NULL, 0);
+    if (!bad && if_nametoindex("mv0")) bad = 10;
+    return bad ? bad : left ? 11 : 0;
+}
+static void tap_move_tests(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) _exit(tap_move_body());
+    int st = -1;
+    waitpid(p, &st, 0);
+    char msg[96];
+    snprintf(msg, sizeof msg, "tap: closed while it is moved, it is gone from both namespaces (exit %d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    CHECK(msg, WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+static void neigh_tests(void) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) _exit(neigh_body());
+    int st = -1;
+    waitpid(p, &st, 0);
+    char msg[80];
+    snprintf(msg, sizeof msg, "neigh: a veth peer is listed (exit %d)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    CHECK(msg, WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
 int main(void) {
+    genl_tests();
+    rcvbuf_tests();
+    sockdiag_tests();
+    counter_tests();
+    neigh_tests();
+    tap_move_tests();
+    vlan_tests();
     rtnl_write_tests();
     nl_opener();
     mcgone();

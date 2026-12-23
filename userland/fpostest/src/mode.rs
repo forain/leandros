@@ -9,6 +9,7 @@ extern "C" {
     fn setuid(u: u32) -> i32;
     fn chmod(p: *const std::ffi::c_char, mode: u32) -> i32;
     fn getuid() -> u32;
+    fn epoll_create1(flags: i32) -> i32;
     fn mkfifo(p: *const std::ffi::c_char, mode: u32) -> i32;
     fn inotify_init1(flags: i32) -> i32;
     fn inotify_add_watch(fd: i32, p: *const std::ffi::c_char, mask: u32) -> i32;
@@ -68,6 +69,54 @@ fn call(what: &str, fd: i32, other: i32) -> i32 {
     if r < 0 { errno() } else if r == 0 && !matches!(what, "fallocate" | "ftruncate") { -1 } else { 0 }
 }
 
+/// O_PATH names a place: ioctl and epoll_ctl are EBADF, poll says POLLNVAL, and select does not wait.
+fn path_only(o: &mut Out, dir: &str) {
+    const POLLNVAL: u64 = 0x20;
+    let (nr_ppoll, nr_pselect, nr_epoll_ctl) = if cfg!(target_arch = "aarch64") { (73, 72, 21) } else { (271, 270, 233) };
+    let file = format!("{dir}/fpos-opath");
+    fresh(&file, 0o600);
+    for p in [file.as_str(), dir, "/dev/null", "/dev/tty"] {
+        let fd = opn(p, O_PATH);
+        let mut n = 0i32;
+        let io = [0x541Bu64, 0x5421, 0x5401].map(|c| if unsafe { ioctl(fd, c, &mut n as *mut i32 as usize) } < 0 { errno() } else { 0 });
+        let t = [1i64, 0];
+        // struct pollfd: the number, POLLIN | POLLOUT, the answer
+        let mut pf = fd as u32 as u64 | 5 << 32;
+        let r = unsafe { syscall(nr_ppoll, &mut pf as *mut u64, 1i64, t.as_ptr(), 0i64, 8i64) } as i64;
+        let mut set = [0u64; 16];
+        set[fd as usize / 64] = 1 << (fd % 64);
+        let sel = unsafe { syscall(nr_pselect, fd as i64 + 1, set.as_mut_ptr(), 0i64, 0i64, t.as_ptr(), 0i64) } as i64;
+        let ep = unsafe { epoll_create1(0) };
+        let ev = [1u32, 0, 0, 0];
+        // EPOLL_CTL_ADD, DEL and MOD
+        let ctl = [1i64, 2, 3].map(|op| if unsafe { syscall(nr_epoll_ctl, ep as i64, op, fd as i64, ev.as_ptr()) } < 0 { errno() } else { 0 });
+        o.say(io == [EBADF; 3] && r == 1 && pf >> 48 == POLLNVAL && sel == 1 && ctl == [EBADF; 3], &format!("O_PATH {p}"), "ioctl and poll",
+              format!("ioctl errno {io:?}, poll {r} with {:#x}, select {sel}, epoll_ctl errno {ctl:?}", pf >> 48));
+        unsafe { close(ep); close(fd); }
+    }
+    let _ = std::fs::remove_file(file);
+}
+
+/// `pipe:[N]` in /proc/self/fd is the pipe's inode number, both ends have it, and no later pipe does.
+pub fn pipe_names(o: &mut Out) {
+    let (mut seen, mut twice, mut wrong) = (std::collections::HashSet::new(), 0, 0);
+    for _ in 0..500 {
+        let mut p = [-1i32; 2];
+        assert!(unsafe { pipe(p.as_mut_ptr()) } == 0);
+        let ino = p.map(|fd| {
+            let file = std::mem::ManuallyDrop::new(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+            let ino = std::os::unix::fs::MetadataExt::ino(&file.metadata().unwrap());
+            let link = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+            if link.to_str() != Some(format!("pipe:[{ino}]").as_str()) { wrong += 1; }
+            ino
+        });
+        if ino[0] != ino[1] { wrong += 1; }
+        if !seen.insert(ino[0]) { twice += 1; }
+        unsafe { close(p[0]); close(p[1]); }
+    }
+    o.say(twice == 0 && wrong == 0, "pipe names", "500 pipes", format!("{twice} had the number of an earlier one, {wrong} differ between fstat, readlink and the other end"));
+}
+
 fn fresh(p: &str, mode: u32) {
     let _ = std::fs::remove_file(p);
     std::fs::write(p, [b'o'; LEN]).unwrap();
@@ -95,6 +144,7 @@ fn all_calls(p: &str, other: i32, fl: i32, bad: &mut Vec<String>) {
 }
 
 pub fn modes(o: &mut Out, dir: &str) {
+    path_only(o, dir);
     let (p, q) = (format!("{dir}/fpos-m"), format!("{dir}/fpos-m2"));
     fresh(&q, 0o600);
     let other = opn(&q, O_RDWR);

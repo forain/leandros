@@ -189,22 +189,32 @@ def main():
             check(f"podman_publish_ctr_{nm}", rc == 0 and "hello-pbpub" in out, f"rc={rc} " + out.strip()[-120:].replace("\n", " | "))
         # The Mac reaches it through the QEMU hostfwd (net0 -> nic_rx -> PREROUTING DNAT).
         hp = int(os.environ.get("PODBRIDGE_HOSTFWD_PORT", "18581"))
-        got = b""
-        try:
-            import socket
-            # SLIRP: through the QEMU hostfwd; vmnet (192.168.x): straight at the guest's address.
-            c = socket.create_connection(("127.0.0.1", hp) if nicip.startswith("10.0.2.") else (nicip, 18081), timeout=15)
-            c.settimeout(15)
-            c.sendall(b"GET / HTTP/1.0\r\n\r\n")
-            while True:
-                d = c.recv(512)
-                if not d:
-                    break
-                got += d
-            c.close()
-        except Exception as e:  # noqa: BLE001
-            got = f"ERR {e}".encode()
+        def ext_get():
+            got = b""
+            try:
+                import socket
+                # SLIRP: through the QEMU hostfwd; vmnet (192.168.x): straight at the guest's address.
+                c = socket.create_connection(("127.0.0.1", hp) if nicip.startswith("10.0.2.") else (nicip, 18081), timeout=15)
+                c.settimeout(15)
+                c.sendall(b"GET / HTTP/1.0\r\n\r\n")
+                while True:
+                    d = c.recv(512)
+                    if not d:
+                        break
+                    got += d
+                c.close()
+            except Exception as e:  # noqa: BLE001
+                got = f"ERR {e}".encode()
+            return got
+        got = ext_get()
         check("podman_publish_ext", b"hello-pbpub" in got, got.decode(errors="replace")[:100])
+        # The same with the client's address hidden from the container.
+        rc, out = run("nft 'table ip pbmasq { chain post { type nat hook postrouting priority 90; policy accept; "
+                      "oifname \"podman0\" tcp dport 80 counter masquerade; } }' 2>&1")
+        got = ext_get()
+        rc2, rs = run("nft list table ip pbmasq 2>&1; grep fwd_ /proc/net/nic | head -8; nft delete table ip pbmasq")
+        check("podman_publish_ext_masq", rc == 0 and b"hello-pbpub" in got and re.search(r"counter packets [1-9]", rs) is not None,
+              (out + got.decode(errors="replace") + rs)[:300].replace("\n", " | "))
         run("podman rm -f pbpub >/dev/null 2>&1")
 
         # UDP on loopback only, and a port range.

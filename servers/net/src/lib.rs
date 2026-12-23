@@ -8,11 +8,13 @@ pub mod nftables;
 /// `/dev/netctl` (docs/servers/netctl.md).
 pub mod netctl;
 mod procnet;
+mod procstat;
 pub(crate) mod shard;
 pub mod pollwake;
 pub mod rtnetlink;
 mod addrcheck;
 mod nlsock;
+mod nldiag;
 pub mod packet;
 mod pktring;
 mod nfeval;
@@ -35,6 +37,7 @@ mod framedev;
 mod l2;
 mod fwd;
 mod fwd6;
+mod icmperr;
 pub mod netwatch;
 
 use iface::{Sid, LO, MAX_STACKS};
@@ -513,6 +516,8 @@ fn net_poll_reply(revents: u64, seq: Option<u64>, tag: Option<sched::PollTag>) -
 
 struct UnixRing {
     buf:   alloc::vec::Vec<u8>,
+    /// Counts `buf` as socket memory.
+    _held: smoltcp::storage::Held,
     rpos:  usize,
     wpos:  usize,
     count: usize,
@@ -583,7 +588,7 @@ const DGRAM_OVERHEAD: usize = 576;
 
 impl UnixRing {
     const fn new() -> Self {
-        Self { buf: alloc::vec::Vec::new(), rpos: 0, wpos: 0, count: 0, wtotal: 0, rtotal: 0, nrec: 0, wbusy: false, rbusy: false }
+        Self { buf: alloc::vec::Vec::new(), _held: smoltcp::storage::Held::NONE, rpos: 0, wpos: 0, count: 0, wtotal: 0, rtotal: 0, nrec: 0, wbusy: false, rbusy: false }
     }
 
     /// What the queued datagrams cost against SO_SNDBUF (see `DGRAM_OVERHEAD`).
@@ -648,6 +653,7 @@ impl UnixRing {
     fn shrink_if_drained(&mut self) {
         if self.count == 0 && self.buf.len() > RING_INIT && !self.wbusy && !self.rbusy {
             self.buf = alloc::vec::Vec::new();
+            self._held = smoltcp::storage::Held::NONE;
             self.rpos = 0;
             self.wpos = 0;
         }
@@ -744,6 +750,9 @@ impl UnixRing {
         let mut new_cap = cap.max(RING_INIT);
         while new_cap < need { new_cap = new_cap.saturating_mul(2); }
         let new_cap = new_cap.min(RING_MAX);
+        // At the limit for all sockets a ring with data keeps its size: the writer waits until the reader has taken some. An empty
+        // one may grow, or a waiting writer would never be woken.
+        if self.count != 0 && sockmem_full(new_cap - cap) { return; }
         let mut nb: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if nb.try_reserve_exact(new_cap).is_err() { return; }
         // No zero-fill (it was a memset of up to RING_MAX per grow, and every
@@ -758,6 +767,7 @@ impl UnixRing {
             nb.set_len(new_cap);
         }
         self.buf = nb;
+        self._held = smoltcp::storage::Held::new(new_cap);
         self.rpos = 0;
         self.wpos = self.count % new_cap;
     }
@@ -3429,6 +3439,17 @@ static TCP_TX_BUF_CFG: core::sync::atomic::AtomicUsize = core::sync::atomic::Ato
 static NET_CADENCE_NS: AtomicU64 = AtomicU64::new(1_000_000);
 fn tcp_tx_buf() -> usize { TCP_TX_BUF_CFG.load(Ordering::Relaxed) }
 
+/// `net.maxmem_mb=`: the most memory the buffers of all sockets (TCP, UDP, ICMP, AF_UNIX streams) take together, in bytes. 0: no
+/// limit. At the limit a new socket gets smaller buffers, then ENOMEM, like Linux's `tcp_mem`.
+static SOCKMEM_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Would `more` bytes of socket buffers pass the limit?
+fn sockmem_full(more: usize) -> bool {
+    let max = SOCKMEM_MAX.load(Ordering::Relaxed);
+    max != 0 && smoltcp::storage::Held::total() + more > max
+}
+/// Bytes of socket buffers now, and the limit (0: none).
+pub(crate) fn sockmem() -> (usize, usize) { (smoltcp::storage::Held::total(), SOCKMEM_MAX.load(Ordering::Relaxed)) }
+
 /// Read the TCP / cadence knobs once (kernel command line).
 fn read_net_knobs() {
     syngate::diag::init(drivers::nvidia_probe::cmdline_opt("net.syndiag") == Some(1));
@@ -3446,6 +3467,7 @@ fn read_net_knobs() {
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.sack") { t::SACK_MODE.store(v.min(2) as u8, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.iw") { t::CC_IW.store(v.clamp(1, 1000) as u32, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.rto_min_ms") { t::RTO_MIN_MS.store(v.clamp(1, 5000) as u32, Ordering::Relaxed); }
+    if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.maxmem_mb") { SOCKMEM_MAX.store((v as usize).saturating_mul(1 << 20), Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.sndbuf_kb") { TCP_TX_BUF_CFG.store((v.clamp(64, 16384) as usize) * 1024, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.loshard") { sched::ns::netctl_set(0, sched::ns::NETCTL_LOSHARD, alloc::format!("{}", v.min(16)).as_bytes()); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.lopoll") { LO_INLINE.store(v != 0, Ordering::Relaxed); }
@@ -3466,7 +3488,7 @@ fn alloc_net_buf(want: usize, min: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut size = want;
     loop {
         let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        if v.try_reserve_exact(size).is_ok() {
+        if !sockmem_full(size) && v.try_reserve_exact(size).is_ok() {
             v.resize(size, 0);
             return Some(v);
         }
@@ -4022,6 +4044,10 @@ fn rx_one(netif: drivers::netdev::Netif, own: (&[[u8; 4]], &[[u8; 16]]), buf: &m
     let stats = &iface::STATS[netif.id as usize];
     stats.rx(len);
     if packet::on(0) { packet::tap_nic(&netif, &buf[..len], false); }
+    // Before anything looks at the packet: a priority tag comes off, and what belongs to a VLAN goes there (its own
+    // stack checks it).
+    let len = tunbe::untag(iface::sid_of(netif.id), &mut buf[..len]);
+    if tunbe::vlan_in(iface::sid_of(netif.id), &buf[..len]) { return Rx::Elsewhere; }
     // A source address of this host (`own`), or a loopback one, is not from the wire.
     if rxcheck::from_itself(&buf[..len], own.0, own.1) {
         stats.rx_drop.fetch_add(1, Ordering::Relaxed);
@@ -4737,6 +4763,7 @@ fn teardown_nic(id: u8, track: &mut NicTrack) {
         let mut stack = stack_for(sid);
         if let Some(ref mut s) = *stack { dhcp6::reset(id as usize, s); }
     }
+    vif::free_vifs(&vif::above(&[sid]));
     ip6::detach(id as usize);
     dhcp6::detach(id as usize);
     l2::forget(sid);
@@ -5562,10 +5589,11 @@ fn handle_socket(pid: u32, domain: usize, sock_type: usize, protocol: usize) -> 
                 }
             }
         }
-        // NETLINK_ROUTE (`rtnetlink`) and NETLINK_NETFILTER (`nfnl`): getifaddrs, if_nameindex, nICEr.
+        // NETLINK_ROUTE (`rtnetlink`), NETLINK_NETFILTER (`nfnl`), generic netlink and socket diagnosis (`nldiag`).
         AF_NETLINK => {
             if sock_type & 0xf != SOCK_RAW && sock_type & 0xf != SOCK_DGRAM { return err_reply(-94); } // ESOCKTNOSUPPORT
-            if protocol != rtnetlink::NETLINK_ROUTE && protocol != nfnl::NETLINK_NETFILTER && protocol != nlsock::NETLINK_KOBJECT_UEVENT { return err_reply(-93); } // EPROTONOSUPPORT
+            if protocol != rtnetlink::NETLINK_ROUTE && protocol != nfnl::NETLINK_NETFILTER && protocol != nlsock::NETLINK_KOBJECT_UEVENT
+                && protocol != nldiag::NETLINK_GENERIC && protocol != nldiag::NETLINK_SOCK_DIAG { return err_reply(-93); } // EPROTONOSUPPORT
         }
         // As on Linux the capability is looked at first.
         AF_PACKET => {
@@ -6604,14 +6632,25 @@ static ORIG_PEER: Mutex<alloc::vec::Vec<(u32, usize, IpEndpoint, IpEndpoint)>> =
 
 /// nftables OUTPUT chain for a host-local connect (podnat L2): `fib daddr type local` + DNAT redirects
 /// 127.0.0.1:H / nicip:H to the container. getpeername keeps the original (see `ORIG_PEER`).
+/// Outside the initial namespace: for a connect to any address, by the rules of the socket's namespace.
 fn nft_output_dnat(pid: u32, fd: usize, slot: usize, ip: IpAddress, ep: IpEndpoint) -> (IpAddress, IpEndpoint) {
-    if !nfnl::has_tables(0) || sock_netns(pid, slot) != 0 { return (ip, ep) }
+    if !nfnl::any_tables() { return (ip, ep) }
+    let ns = sock_netns(pid, slot);
+    if !nfnl::translates_out(ns) { return (ip, ep) }
     let l4 = match sock_entry(pid, fd).map(|e| e.sock_type) {
         Some(t) if t == SOCK_STREAM as u8 => 6u8,
         Some(t) if t == SOCK_DGRAM as u8 => 17u8,
         _ => return (ip, ep),
     };
-    let (mut m, v6) = match ip {
+    let (mut m, v6) = if ns != 0 {
+        let oif = iface::route_select(ns, ip).and_then(vif::rule_if).map_or(nfnl::Ifc::NONE, |v| v.1);
+        let m = nfnl::Pkt { l4, dport: ep.port, oif, local: vif::is_addr_in(ns, ip), ..nfnl::Pkt::BLANK };
+        // The source is chosen with the route, after this: one of the interface, or the same address.
+        match ip {
+            IpAddress::Ipv4(a) => (nfnl::Pkt { src: if m.local { a.0 } else { [0; 4] }, dst: a.0, ..m }, false),
+            IpAddress::Ipv6(a) => (nfnl::Pkt { v6: Some((if m.local { a.0 } else { [0; 16] }, a.0)), ..m }, true),
+        }
+    } else { match ip {
         IpAddress::Ipv4(a) => {
             let d = a.0;
             if !fwd::host_local(d) { return (ip, ep) }
@@ -6624,10 +6663,10 @@ fn nft_output_dnat(pid: u32, fd: usize, slot: usize, ip: IpAddress, ep: IpEndpoi
             if !lo && !ip6::is_host6(&d) { return (ip, ep) }
             (nfnl::Pkt { l4, dport: ep.port, oif: nfnl::Ifc::LO, local: true, v6: Some((d, d)), ..nfnl::Pkt::BLANK }, true)
         }
-    };
+    } };
     // Only asked for a translation here: `nfhook` takes the packets themselves through output.
     m.again = true;
-    let nat = nfnl::eval(0, nfnl::H_OUT, &mut m).1;
+    let nat = nfnl::eval(ns, nfnl::H_OUT, &mut m).1;
     let real = match (nat, v6) {
         (nfnl::Nat::Dnat(c, cp), false) => IpEndpoint::new(IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(c[0], c[1], c[2], c[3])), if cp == 0 { ep.port } else { cp }),
         (nfnl::Nat::Dnat6(c, cp), true) => IpEndpoint::new(IpAddress::Ipv6(smoltcp::wire::Ipv6Address(c)), if cp == 0 { ep.port } else { cp }),
@@ -6643,7 +6682,7 @@ fn nft_output_dnat(pid: u32, fd: usize, slot: usize, ip: IpAddress, ep: IpEndpoi
 /// A datagram's source as the application knows the peer: the container's address maps back to the
 /// 127.0.0.1:H it sent to (see `ORIG_PEER`).
 fn nft_unorig(pid: u32, fd: usize, ep: IpEndpoint) -> IpEndpoint {
-    if !nfnl::has_tables(0) { return ep; }
+    if !nfnl::any_tables() { return ep; }
     let Some(slot) = fd_to_slot(fd) else { return ep };
     ORIG_PEER.lock().iter().find(|x| x.0 == pid && x.1 == slot && x.3 == ep).map_or(ep, |x| x.2)
 }
@@ -9752,6 +9791,18 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             let Some(v) = sched::uaccess::read_user::<u32>(optval_ptr) else { return err_reply(-14) };
             return nlsock::set_rcvbuf(o, v, optname == 33);
         }
+        // It bounds the length of one send (`nlsock::max_req`): nft asks for the size of its batch.
+        if level == SOL_SOCKET as usize && matches!(optname, SO_SNDBUF | 32) && optlen >= 4 { // SO_SNDBUFFORCE
+            let Some(v) = sched::uaccess::read_user::<i32>(optval_ptr) else { return err_reply(-14) };
+            let v = if optname == SO_SNDBUF { (v as u32).min(SNDBUF_MAX / 2) } else {
+                if !sched::caps::ns_capable_in(0, 12) { return err_reply(-1); }
+                (v.max(0) as u32).min(nlsock::SNDBUF_FORCED_MAX)
+            };
+            let mut so = sock_opts(o);
+            so.sndbuf = (v * 2).max(SNDBUF_MIN);
+            set_sock_opts(o, so);
+            return ok_reply();
+        }
         // The programs that filter uevents in the socket (libudev) filter what they read again.
         if level == SOL_SOCKET as usize && optname == SO_ATTACH_FILTER { return ok_reply(); }
         return match abi_noop::sockopt(level, optname) { 0 => ok_reply(), e => err_reply(e) };
@@ -10567,7 +10618,7 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
                 Some(sock_opts(e.ofd).sndbuf),
             (l, SO_RCVBUF) if l == SOL_SOCKET as usize && sock_opts(e.ofd).rcvbuf != 0 =>
                 Some(sock_opts(e.ofd).rcvbuf),
-            (l, SO_SNDBUF) | (l, SO_RCVBUF) if l == SOL_SOCKET as usize && e.domain as usize == AF_UNIX =>
+            (l, SO_SNDBUF) | (l, SO_RCVBUF) if l == SOL_SOCKET as usize && matches!(e.domain as usize, AF_UNIX | AF_NETLINK) =>
                 Some(UNIX_SNDBUF_DEFAULT),
             (l, SO_SNDBUF) | (l, SO_RCVBUF) if l == SOL_SOCKET as usize && is_udp_entry(&e) =>
                 Some(if optname == SO_SNDBUF { UDP_TX_BUF as u32 } else { UDP_RX_BUF as u32 }),

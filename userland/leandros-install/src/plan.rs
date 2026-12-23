@@ -214,8 +214,14 @@ pub fn gather(allow_removable: bool, root_bytes: u64) -> Vec<DiskInfo> {
         };
         let parts = disks::scan_disk(n);
         let gaps = if is_boot || is_mounted { Vec::new() } else { crate::dualboot::gaps_of(&format!("/dev/{}", n), size) };
-        let (dualboot, dualboot_reason) =
-            crate::dualboot::eligibility(is_boot, is_mounted, size, parts.iter().any(|p| p.kind == Kind::Esp), &gaps);
+        let has_esp = parts.iter().any(|p| p.kind == Kind::Esp);
+        let (dualboot, mut dualboot_reason) = crate::dualboot::eligibility(is_boot, is_mounted, size, has_esp, &gaps);
+        if !dualboot && !is_boot && !is_mounted && has_esp {
+            // Only the space is missing.
+            if let Some(a) = crate::dualboot::windows_can_shrink(&format!("/dev/{}", n), crate::dualboot::min_gap_bytes()) {
+                dualboot_reason = format!("{dualboot_reason}. {a}");
+            }
+        }
         let shrink = if is_boot || is_mounted {
             None
         } else {

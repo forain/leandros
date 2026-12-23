@@ -16,7 +16,8 @@
 //!   (`softcp.rs`) walks IBs through it.
 //! * CS validates its chunks like Linux, checks every IB lies in a mapping, bumps the per
 //!   (ctx, ip, ring) sequence number, then runs each IB on the soft CP (PM4 for GFX/compute,
-//!   SDMA 5.2 for DMA; VCN/JPEG complete without effect) before it returns, so the fence is
+//!   SDMA 5.2 for DMA; a VCN decode has its buffers checked but writes no picture; VCN encode and JPEG
+//!   complete without effect) before it returns, so the fence is
 //!   signalled when it exists: syncobj outputs are installed after the walk. A walk that faults,
 //!   hangs or hits an unsizable packet leaves an errno on the fence that WAIT_CS/WAIT_FENCES
 //!   return. FENCE_TO_HANDLE mints a signalled syncobj.
@@ -649,6 +650,7 @@ impl softcp::GpuMem for VmMem {
         let src = data.as_ptr();
         self.walk(va, data.len(), AMDGPU_VM_PAGE_WRITEABLE, |p, at, n| unsafe { core::ptr::copy_nonoverlapping(src.add(at), p, n) })
     }
+    fn writable(&self, va: u64, len: usize) -> bool { self.walk(va, len, AMDGPU_VM_PAGE_WRITEABLE, |_, _, _| {}) }
     fn timestamp(&self) -> u64 {
         (crate::kenv::now_ns() as u128 * table::DEV_INFO.gpu_counter_freq as u128 / 1_000_000) as u64
     }
@@ -770,7 +772,8 @@ fn cs(a: u64, open_id: u32) -> Result<usize, i32> {
             let r = match ib.ip {
                 AMDGPU_HW_IP_GFX | AMDGPU_HW_IP_COMPUTE => softcp::run_pm4(&mut mem, ib.va, ib.bytes, limit),
                 AMDGPU_HW_IP_DMA => softcp::run_sdma(&mut mem, ib.va, ib.bytes, limit),
-                _ => softcp::Outcome::Done(softcp::Stats::default()), // VCN/JPEG: complete, no pixels
+                AMDGPU_HW_IP_VCN_DEC => softcp::run_vcn_dec(&mut mem, ib.va, ib.bytes, limit), // buffers checked, no picture
+                _ => softcp::Outcome::Done(softcp::Stats::default()), // VCN encode, JPEG: complete, no pixels
             };
             // The sequence number appears with the end of the job: whoever finds it waits for a finished one.
             let key = (c.ctx_id, ib.ip, ib.inst, ib.ring);
@@ -950,16 +953,43 @@ fn mmap_pin(token: usize, len: usize, open_id: u32) -> Option<Vec<usize>> {
 
 fn gem_close(handle: u32, open_id: u32) -> Option<Result<usize, DriverError>> {
     let mut st = STATE.lock();
-    let obj = st.opens.get_mut(&open_id).and_then(|o| o.handles.remove(&handle))?;
+    let o = st.opens.get_mut(&open_id)?;
+    let obj = o.handles.remove(&handle)?;
+    // The mappings go with the handle (`amdgpu_gem_object_close`), also when somebody else keeps the object.
+    o.va.retain(|_, m| m.obj != obj);
     st.bo_unref(obj, true);
     drop(st);
     ulog!(2, "open {}: GEM_CLOSE {}", open_id, handle);
     Some(Ok(0))
 }
 
-// PRIME is lane A6c: the DRM layer's generic path answers until then.
-fn prime_export(_handle: u32, _open_id: u32) -> Option<UapiPrime> { None }
-fn prime_import(_obj: u32, _open_id: u32) -> Option<u32> { None }
+/// `amdgpu_gem_prime_export`: the dma-buf takes one reference on the object. An object that belongs to one VM for good is not
+/// shared. Tiling and metadata are the object's, so an importer reads what the exporter set.
+fn prime_export(handle: u32, open_id: u32) -> Option<UapiPrime> {
+    let mut st = STATE.lock();
+    let obj = *st.opens.get(&open_id)?.handles.get(&handle)?;
+    let b = st.bos.get_mut(&obj)?;
+    if b.create.domain_flags & AMDGPU_GEM_CREATE_VM_ALWAYS_VALID != 0 { return Some(UapiPrime::REFUSED); }
+    b.exports += 1;
+    ulog!(2, "open {}: PRIME export {} (obj {}, {} KiB)", open_id, handle, obj, b.size >> 10);
+    // Without CPU access the dma-buf cannot be mapped either.
+    let cpu = b.create.domain_flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS == 0;
+    Some(UapiPrime { phys: if cpu { b.phys as usize } else { 0 }, order: 0, pages: if cpu { (b.size / 4096) as usize } else { 0 }, len: b.size as usize, obj })
+}
+
+/// The importer's own handle on the object, or the one it already has (`drm_gem_prime_fd_to_handle`). No wait for fences: a
+/// submission has ended when its ioctl returns, so whoever finds an object finds finished work.
+fn prime_import(obj: u32, open_id: u32) -> Option<u32> {
+    let mut st = STATE.lock();
+    if st.bos.get(&obj).map_or(true, |b| b.dead) { return None; }
+    let o = st.open(open_id).ok()?;
+    if let Some((&h, _)) = o.handles.iter().find(|(_, &v)| v == obj) { return Some(h); }
+    let h = alloc_handle(o);
+    o.handles.insert(h, obj);
+    st.bos.get_mut(&obj)?.handles += 1;
+    ulog!(2, "open {}: PRIME import obj {} -> handle {}", open_id, obj, h);
+    Some(h)
+}
 fn bo_release(obj: u32) -> bool {
     let mut st = STATE.lock();
     if !st.bos.contains_key(&obj) { return false; }

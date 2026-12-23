@@ -25,7 +25,7 @@ pub(crate) fn at(t: u16, body: &[u8]) -> Vec<u8> {
     while o.len() % 4 != 0 { o.push(0); }
     o
 }
-fn st(t: u16, s: &str) -> Vec<u8> { at(t, &[s.as_bytes(), b"\0"].concat()) }
+pub(crate) fn st(t: u16, s: &str) -> Vec<u8> { at(t, &[s.as_bytes(), b"\0"].concat()) }
 pub(crate) fn n32(t: u16, v: u32) -> Vec<u8> { at(t, &v.to_be_bytes()) }
 
 fn msg(ty: u16, flags: u16, family: u8, body: &[u8]) -> Vec<u8> {
@@ -38,7 +38,7 @@ fn msg(ty: u16, flags: u16, family: u8, body: &[u8]) -> Vec<u8> {
     m.extend_from_slice(body);
     m
 }
-fn nft(cmd: u16, flags: u16, body: &[Vec<u8>]) -> Vec<u8> { msg(10 << 8 | cmd, flags, INET, &body.concat()) }
+pub(crate) fn nft(cmd: u16, flags: u16, body: &[Vec<u8>]) -> Vec<u8> { msg(10 << 8 | cmd, flags, INET, &body.concat()) }
 
 pub(crate) fn table() -> Vec<u8> { nft(0, 0x400, &[st(1, "t")]) }
 fn chain(name: &str) -> Vec<u8> { nft(3, 0x400, &[st(1, "t"), st(3, name)]) }
@@ -563,7 +563,7 @@ fn ports_of_short_and_fragmented_packets() {
 }
 
 /// A base chain of type nat.
-fn nat_base(name: &str, hook: u32) -> Vec<u8> {
+pub(crate) fn nat_base(name: &str, hook: u32) -> Vec<u8> {
     nft(3, 0x400, &[st(1, "t"), st(3, name), at(4 | NEST, &[n32(1, hook), n32(2, 0)].concat()), st(7, "nat")])
 }
 fn set_mark(kind: &str, key: u32, v: u32) -> Vec<Vec<u8>> {

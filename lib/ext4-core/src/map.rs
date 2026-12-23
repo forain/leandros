@@ -79,6 +79,13 @@ impl<'a> Node<'a> {
 impl<D: BlockDev> Fs<D> {
     /// What backs file block `lblk`; at most `want` (>= 1) blocks are looked at.
     pub fn map(&self, ip: &Inode, lblk: u64, want: u64) -> Result<Run> {
+        let mut want = want;
+        if !self.replay.fast.is_empty() {
+            match self.replay.fast.range(ip.ino, lblk) {
+                Ok(r) => return Ok(Run { len: r.len.min(want).max(1), kind: r.kind }), // checked when the log was read
+                Err(n) => want = want.min(n),
+            }
+        }
         let r = if ip.has(FL_EXTENTS) { self.map_extent(ip, lblk)? } else { self.map_blocks(ip, lblk, want)? };
         if let Kind::Data(p) = r.kind {
             if !self.sb.block_ok(p, r.len) {

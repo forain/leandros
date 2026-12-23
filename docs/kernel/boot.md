@@ -180,6 +180,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on memfs | [fscore](../servers/fscore.md) |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | xfs mount policy and cache | [filesystems](../servers/filesystems.md#xfs) |
 | `xfs.rw=`, `xfs.rw_uuid=` | `0`, none | `xfs.rw=1` allows read-write mounts of the volumes whose UUID is listed and that pass the feature gate | [filesystems](../servers/filesystems.md#xfs) |
+| `ovl.layer_read=` | `0` | `1`: `read(2)` on an overlay uses the page cache of the layer's file instead of a copy of its own | [overlay](../design/overlay.md) |
 | `f2fs.ownerfix=` | off | `1` checks, `2` repairs block ownership at mount | [filesystems](../servers/filesystems.md) |
 | `f2fs.wbatch=`, `serve.fastw=` | `1`, `1` | `0` turns off batched f2fs writes, the direct write path of served file systems | [filesystems](../servers/filesystems.md) |
 | `f2fs.mra=` | `8` | f2fs metadata readahead batch | [filesystems](../servers/filesystems.md) |
@@ -190,11 +191,14 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, forward, `0`, `0` | fault-around window in pages, window alignment, adaptive growth, neighbours mapped as one run | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `mm.tmplazy=1` | off | private maps of tmpfs files are copy-on-write aliases faulted in on demand (SIGBUS past EOF) instead of a copy made at mmap time | [memory](memory.md#shared-tmpfs-and-memfd-mappings-vmos) |
 | `memcg=` | `0` | `1` counts the memory of each cgroup and enforces `memory.max` | [memory](memory.md) |
+| `mm.shmmax_mb=` | `0` (no limit) | the most shared anonymous memory, System V segments, memfds and built-in tmpfs together, in MiB; over it an access gets SIGBUS and a write `ENOSPC` | [memory](memory.md) |
+| `net.maxmem_mb=` | `0` (no limit) | the most memory the buffers of all sockets take, in MiB; at the limit new sockets get smaller buffers, then `ENOMEM` | [networking](../servers/networking.md) |
 | `kstack.trace=` | `0` | `1` records the deepest kernel stacks per syscall in `/proc/kstackstat` | [invariants](invariants.md) |
 | `pci.scan=` | (auto) | `flat` probes all 256 PCI buses also in a virtual machine with one root bus | [drivers](../hardware/drivers.md) |
 | `usb-storage.fua=` | `1` | `0` never sends SCSI FUA writes | [drivers](../hardware/drivers.md) |
 | `kalloc.kill=` | `0` | `1`: a kernel allocation that must not fail and finds no memory ends the program that asked, where its site is known to allow that, instead of stopping the machine | [memory](memory.md) |
 | `usb-storage.discard=` | `0` | `1` asks USB disks for UNMAP and uses it for discard when they announce it with its limits | [filesystems](../servers/filesystems.md) |
+| `sdhci.discard=` | `0` | `1` lets `fstrim` and the mount option `discard` of the root file system erase free blocks on the Pi's SD card, when the card announces it | [filesystems](../servers/filesystems.md) |
 | `net.syndiag=` | `0` | `1` traces SYN handling (diagnostic) | [networking](../servers/networking.md) |
 | `fscore.fillg=`, `fscore.pattr=`, `vfs.fastopen=`, `vfs.fast=` | `1`, `1`, `1`, `0` | fscore and VFS fast-path knobs | [fscore](../servers/fscore.md#kernel-command-line-knobs) |
 | `sched.fsctx=` | on | `0` disables the lock-free fs/credential snapshot | [processes](processes.md) |
@@ -207,10 +211,15 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `apic.x2apic=`, `timer.tscdeadline=` | on | `0` disables x2APIC / TSC-deadline under a hypervisor | [arch-x86_64](arch-x86_64.md) |
 | `pveoi=` | on | `0` sends every EOI to the APIC under KVM (no paravirtual EOI) | [arch-x86_64](arch-x86_64.md) |
 | `amdvi.off=` | `0` | `1` skips AMD-Vi detection | [arch-x86_64](arch-x86_64.md) |
+| `stop.fiq=` | `0` | `1` also stops CPUs that keep interrupts masked (panic, reboot, power-off, kexec), with an FIQ; GICv3, kernel at EL1 | [arch-aarch64](arch-aarch64.md) |
 | `a64.retflush=` | `0` | `1` flushes the TLB on every return to user | [arch-aarch64](arch-aarch64.md) |
 | `its.sweep=`, `its.lab=`, `its.diag2=`, `gic.its.force=` | off | GICv3 ITS diagnostics | [arch-aarch64](arch-aarch64.md) |
 | `vdso.tsc=` | auto | `0`/`1` force the vDSO user-mode clock off/on | [time](time.md) |
 | `kvm.srso=` | `ibpb_exit` | `off`: no IBPB per VM exit (trusted guests only) | [kvm](kvm.md) |
+| `kvm.irqchip=` | `off` | `on`: VMs may have PIC, IOAPIC and PIT in the kernel (x86_64) | [kvm](kvm.md) |
+| `kvm.tsc_scaling=` | `off` | `on`: a guest TSC may have another rate than the host's (x86_64, CPUs with TSC_RATIO) | [kvm](kvm.md) |
+| `kvm.large_pages=` | `off` | `on`: guest memory in 2 MiB nested-table entries where possible (x86_64) | [kvm](kvm.md) |
+| `kvm.smm=` | `off` | `on`: guests have system management mode (x86_64) | [kvm](kvm.md) |
 | `net.lopoll=`, `net.loshard=`, `net.txresv=`, `net.rxresv=`, `tcp.sack=` | `1`, `0`, `4096`, `4096`, `2` | loopback and socket-path tuning | [networking](../servers/networking.md) |
 | `nvme.queues=N`, `nvme.spin=NS` | auto, `0` | I/O queue pairs; microseconds an MSI-X waiter spins before parking (`0` parks at once) | [drivers](../hardware/drivers.md) |
 | `stop.test_hang=sync` | off | test: a shutdown sleeps for ever before its first sync (suite `wdt`) | [drivers](../hardware/drivers.md) |
@@ -221,6 +230,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `wdt.fch=SECS`, `trial.deadline=MIN` | off | AMD FCH hardware watchdog (a deadline trial turns it on at the default heartbeat) | [pc](../hardware/pc.md) |
 | `mm.forkskip=` | `1` | `0`: fork also shares the clean pages of private file mappings | [memory](memory.md#copy-on-write-fork) |
 | `mm.reserve=A-B` | none | keeps physical ranges out of the allocator | [memory](memory.md) |
+| `aio=1` | off | Linux AIO: `io_setup`, `io_submit` and the others | [syscalls](syscalls.md) |
 | `mm.failinj=`, `kmem.failinj=`, `tasktab.failgrow=` | off | allocation-failure injection (tests) | [memory](memory.md) |
 | `epoll.ready=`, `epoll.kids=`, `poll.ready=` | `1` | `0` returns to re-probing every descriptor after a wake | [event-loop](event-loop.md) |
 | `idle=`, `cpuidle.off=`, `cpuidle.max=`, `intel_idle.max_cstate=`, `idle.max_latency_us=` | `hlt` | x86-64 idle states | [scheduler](scheduler.md#idle-states) |
@@ -231,6 +241,8 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `i2c.dev_write=1`, `i2c.stub=1` | off | root may write through `/dev/i2c-N`; fake SMBus host | [i2c](i2c.md) |
 | `ena.keepalive=` | on | `0` ignores ENA keep-alive loss | [aws-ec2](../hardware/aws-ec2.md) |
 | `amdgpu.fake=1`, `drm.testfmts=1`, `mt7921.sim=1` | off | test backends | [drivers](../hardware/drivers.md) |
+| `mt7921=1 mt7921.test=bm1` (`bm2`, `bm3`) | off | one bring-up trial of the MediaTek Wi-Fi card, then the card is handed back | [drivers](../hardware/drivers.md) |
+| `mt7921=1 mt7921.net=1` | off | use the MediaTek Wi-Fi card as a network interface | [drivers](../hardware/drivers.md) |
 
 ## Design decisions
 

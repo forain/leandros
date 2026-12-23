@@ -56,6 +56,10 @@
 //!     lo/hi, reference, mask, interval/retry count; 6 dwords, FUNC as in WAIT_REG_MEM.
 //!   * TIMESTAMP GET (sub 1) and GET_GLOBAL (sub 2): header, addr lo (8-aligned)/hi; 3 dwords, stores 64 bits.
 //!
+//! VCN 3.1 decode ring (Mesa `ac_vcn_dec.h`, `radeon_vcn_dec.c`): `RDECODE_PKT0(reg >> 2, 0)` and a value, registers DATA0 0x40
+//! and DATA1 0x44 (an address), CMD 0x3c (`command << 1`: what the address is), ENGINE_CNTL 0x9b4 (1 = start). There is no video
+//! decoder here: the buffers and the message are checked as the firmware would find them, no picture is written.
+//!
 //! Pure: the host tests in drivers/amdgpu-tests drive it over a sparse byte map.
 
 #![allow(dead_code)]
@@ -73,6 +77,9 @@ pub trait GpuMem {
     fn go_on(&mut self, _bytes: u32) -> bool { true }
     /// A PM4 opcode / SDMA op the walker only skipped (or could not size); called every time.
     fn unknown(&mut self, _sdma: bool, _op: u32) {}
+
+    /// May the engine write `len` bytes at `va`?
+    fn writable(&self, va: u64, len: usize) -> bool;
 
     fn read32(&self, va: u64) -> Option<u32> {
         let mut b = [0u8; 4];
@@ -448,5 +455,82 @@ pub fn run_sdma(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcom
         }
         pc += len as u64 * 4;
     }
+    Outcome::Done(st)
+}
+
+// ── VCN decode ───────────────────────────────────────────────────────────────
+
+pub const VCN_REG_CMD: u32 = 0x3c >> 2;
+pub const VCN_REG_DATA0: u32 = 0x40 >> 2;
+pub const VCN_REG_DATA1: u32 = 0x44 >> 2;
+pub const VCN_REG_ENGINE_CNTL: u32 = 0x9b4 >> 2;
+/// The one-dword filler at the end of an IB.
+pub const VCN_NOP: u32 = 0x81ff;
+
+pub const VCN_CMD_MSG: u32 = 0;
+pub const VCN_CMD_DPB: u32 = 1;
+pub const VCN_CMD_TARGET: u32 = 2;
+pub const VCN_CMD_FEEDBACK: u32 = 3;
+pub const VCN_CMD_PROB_TBL: u32 = 4;
+pub const VCN_CMD_SESSION_CONTEXT: u32 = 5;
+pub const VCN_CMD_BITSTREAM: u32 = 0x100;
+pub const VCN_CMD_IT_SCALING: u32 = 0x204;
+pub const VCN_CMD_CONTEXT: u32 = 0x206;
+
+pub const VCN_MSG_CREATE: u32 = 0;
+pub const VCN_MSG_DECODE: u32 = 1;
+pub const VCN_MSG_DESTROY: u32 = 2;
+
+/// Run the IB at `va` on the VCN decode ring. `Fault`: a buffer is not mapped as its use needs. `Bad`: an unknown command or
+/// message, or a decode that starts without a bitstream or a target.
+pub fn run_vcn_dec(mem: &mut dyn GpuMem, va: u64, bytes: u32, limit: u32) -> Outcome {
+    let mut st = Stats::default();
+    let end = va + bytes as u64;
+    let mut pc = va;
+    let mut data = [0u32; 2];
+    let (mut msg, mut bitstream, mut target) = (None, false, false);
+    macro_rules! bad { ($dw:expr) => { return Outcome::Bad { va: pc, dw: $dw, stats: st } }; }
+    macro_rules! rd { ($a:expr) => { { let a = $a; match mem.read32(a) { Some(v) => v, None => return Outcome::Fault { va: a, stats: st } } } }; }
+    while pc < end {
+        if st.dwords >= limit || !mem.go_on(8) { return Outcome::Runaway(st); }
+        let h = rd!(pc);
+        st.packets += 1;
+        // A type-2 packet and the filler are one dword; a type-0 one writes `count + 1` registers from `index` on.
+        if h >> 30 == 2 || h == VCN_NOP { st.dwords += 1; st.skipped += 1; pc += 4; continue; }
+        if h >> 30 != 0 { bad!(h); }
+        let n = ((h >> 16) & 0x3FFF) + 1;
+        if pc + (1 + n) as u64 * 4 > end { bad!(h); }
+        for i in 0..n {
+            if i % 256 == 255 && !mem.go_on(STEP) { return Outcome::Runaway(st); }
+            let v = rd!(pc + (1 + i) as u64 * 4);
+            match (h & 0xFFFF) + i {
+                VCN_REG_DATA0 => data[0] = v,
+                VCN_REG_DATA1 => data[1] = v,
+                VCN_REG_CMD => {
+                    let a = data[0] as u64 | (data[1] as u64) << 32;
+                    let writes = match v >> 1 {
+                        VCN_CMD_MSG => {
+                            let ty = rd!(a.wrapping_add(12));
+                            if ty > VCN_MSG_DESTROY { bad!(v); }
+                            msg = Some(ty);
+                            false
+                        }
+                        VCN_CMD_BITSTREAM => { bitstream = true; false }
+                        VCN_CMD_TARGET => { target = true; true }
+                        VCN_CMD_DPB | VCN_CMD_FEEDBACK | VCN_CMD_SESSION_CONTEXT | VCN_CMD_CONTEXT => true,
+                        VCN_CMD_PROB_TBL | VCN_CMD_IT_SCALING => false,
+                        _ => { st.unknown += 1; bad!(v) }
+                    };
+                    let _ = rd!(a);
+                    if writes && !mem.writable(a, 4) { return Outcome::Fault { va: a, stats: st }; }
+                }
+                VCN_REG_ENGINE_CNTL => if v & 1 != 0 && msg == Some(VCN_MSG_DECODE) && !(bitstream && target) { bad!(v) },
+                _ => st.skipped += 1,
+            }
+        }
+        st.dwords += 1 + n;
+        pc += (1 + n) as u64 * 4;
+    }
+    // An IB without a message gives the engine nothing to do.
     Outcome::Done(st)
 }

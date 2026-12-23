@@ -10,7 +10,7 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 mod kenv {
-    pub use kmod_kapi::{irq, mm, netdev, pci, sched, serial_raw};
+    pub use kmod_kapi::{irq, mm, netdev, pci, pm, sched, serial_raw};
 }
 
 #[path = "../../../drivers/src/virtio.rs"]

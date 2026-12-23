@@ -3,6 +3,9 @@
 /// True in the loadable-module build.
 pub const IN_KMOD: bool = true;
 
+pub use kmod_kapi::blk::env::{cmdline_known, cmdline_word};
+pub use kmod_kapi::pm;
+
 /// The four hot atomics are the kernel's: the table registration returned their address.
 #[inline(always)]
 pub fn vgpu_shared() -> &'static crate::vgpu_abi::VgShared { crate::shared() }

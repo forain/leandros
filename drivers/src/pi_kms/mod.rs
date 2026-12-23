@@ -15,7 +15,8 @@
 //! `timing`, `hdmi_phy`, `edid`, `clk`, `ddc`, `plane`.
 //!
 //! Planes (`plane.rs`, knobs `pi.kms.cursor=0` / `pi.kms.overlays=0`): two overlay planes (zpos 1, 2) and a
-//! cursor plane (top) on CRTC A, unity linear XRGB/ARGB8888 entries after the primary in the same list. The
+//! cursor plane (top) on CRTC A, linear XRGB/ARGB8888 entries after the primary in the same list, unity but for
+//! overlays with `pi.kms.scale=1` (`scaler.rs`). The
 //! cursor image is copied into one of two driver buffers; a cursor move rewrites only POS0 of the live
 //! list (as Linux `vc4_plane_atomic_async_update`), a geometry change (edge clip, image, show/hide) builds
 //! a new list. A commit that touches planes after the primary replaces the not yet latched list.
@@ -41,6 +42,7 @@ mod planetest;
 pub mod proc;
 pub mod pv;
 pub mod regs;
+pub mod scaler;
 pub mod timing;
 pub mod yuv;
 
@@ -95,6 +97,9 @@ static OVL_KNOB: AtomicBool = AtomicBool::new(true);
 /// `pi.kms.yuv=1` and the filter kernel is loaded: the overlays take NV12 / P030 buffers.
 static YUV_ON: AtomicBool = AtomicBool::new(false);
 pub fn yuv_planes() -> bool { YUV_ON.load(Ordering::Relaxed) && OVL_KNOB.load(Ordering::Relaxed) }
+/// `pi.kms.scale=1` and the filter kernel is loaded: the overlays may be scaled and mirrored.
+static SCALE_ON: AtomicBool = AtomicBool::new(false);
+pub fn scaled_planes() -> bool { SCALE_ON.load(Ordering::Relaxed) && OVL_KNOB.load(Ordering::Relaxed) }
 /// Phys of the two cursor image buffers (CURSOR_BYTES each); 0 when none.
 static CURSOR_BUF: AtomicU64 = AtomicU64::new(0);
 static CURSOR_ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -313,7 +318,9 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
             }
         }
     }
-    if cmdline.split_ascii_whitespace().any(|t| t == "pi.kms.yuv=1") {
+    let asked = |k: &str| cmdline.split_ascii_whitespace().any(|t| t == k);
+    let (yuv, scale) = (asked("pi.kms.yuv=1"), asked("pi.kms.scale=1"));
+    if yuv || scale {
         // A scaled firmware plane on channel 1 would use line buffers we do not know about.
         let fw_scales = chs[1].enabled && {
             let head = chs[1].head();
@@ -322,8 +329,11 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
             dlist::walk(&raw).map_or(true, |li| li.planes[..li.n].iter().any(|q| !q.unity))
         };
         upm.kernel = if fw_scales { None } else { load_kernel(&mut alloc, hi) };
-        YUV_ON.store(upm.kernel.is_some(), Ordering::Relaxed);
-        log(&format!("[pikms] yuv overlays: {} (kernel at {:?}, fw_scales={})\n", if upm.kernel.is_some() { "on" } else { "off" }, upm.kernel, fw_scales as u8));
+        upm.scale = scale && upm.kernel.is_some();
+        SCALE_ON.store(upm.scale, Ordering::Relaxed);
+        YUV_ON.store(yuv && upm.kernel.is_some(), Ordering::Relaxed);
+        let on = |v: bool| if v && upm.kernel.is_some() { "on" } else { "off" };
+        log(&format!("[pikms] yuv overlays: {}, scaled overlays: {} (kernel at {:?}, fw_scales={})\n", on(yuv), on(scale), upm.kernel, fw_scales as u8));
     }
     let knob = |k: &str| !cmdline.split_ascii_whitespace().any(|t| t == k);
     CURSOR_KNOB.store(knob("pi.kms.cursor=0"), Ordering::Relaxed);
@@ -664,7 +674,7 @@ pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result
     Ok(())
 }
 
-/// Put the PPF filter kernel of the YUV planes in dlist RAM, once: a copy an earlier kernel left
+/// Put the PPF filter kernel of the YUV and scaled planes in dlist RAM, once: a copy an earlier kernel left
 /// there (it stays across a kexec) is used again. Returns its word offset.
 fn load_kernel(alloc: &mut dlist::DlistAlloc<32>, hi: usize) -> Option<u32> {
     let k = yuv::kernel_words();
@@ -775,7 +785,7 @@ pub fn overlay_count() -> usize {
     if is_live() && OVL_KNOB.load(Ordering::Relaxed) && proc::LIVE.load(Ordering::Relaxed) == 1 { plane::OVERLAYS } else { 0 }
 }
 
-/// Atomic check (TEST_ONLY and real commits): the plane clips, is unity, its UPM buffer and a list fit.
+/// Atomic check (TEST_ONLY and real commits): the plane clips, is unity unless scaling is on, its HVS memory and a list fit.
 pub fn overlay_check(idx: usize, r: &plane::Req) -> Result<(), DriverError> {
     if idx >= plane::OVERLAYS { return Err(DriverError::InvalidParameter); }
     let mut g = STATE.lock();
@@ -788,7 +798,7 @@ pub fn overlay_check(idx: usize, r: &plane::Req) -> Result<(), DriverError> {
         }
         DriverError::InvalidParameter
     })?;
-    if plane::place(r, s.port.ch.width, s.port.ch.lines).ok().flatten().is_none() { return Ok(()); }
+    if plane::place_with(r, s.port.ch.width, s.port.ch.lines, s.upm.scale).ok().flatten().is_none() { return Ok(()); }
     match s.alloc.alloc(plane::LIST_MAX, |at, n| (0..n).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 })) {
         Some(at) => { s.alloc.free(at); Ok(()) }
         None => { proc::set_err("overlay check: no free dlist RAM"); Err(DriverError::InvalidParameter) }
@@ -880,7 +890,7 @@ pub fn cursor_set(src_phys: u64, pitch: u32, size: u32, x: i32, y: i32) -> bool 
         let Some(s) = g.as_mut() else { return false };
         s.slots.req[plane::CURSOR] = Some(plane::Req {
             fb: plane::Fb { phys: dst_phys, pitch: size * 4, w: size, h: size, argb: true, yuv: None },
-            src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(size), Fx16::px(size)], x, y, w: size, h: size, alpha: 0xffff, blend: 0,
+            src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(size), Fx16::px(size)], x, y, w: size, h: size, alpha: 0xffff, blend: 0, ..Default::default()
         });
         s.slots.obj[plane::CURSOR] = 0;
     }

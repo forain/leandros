@@ -32,7 +32,8 @@
 use leandros_lib::mmio::{MmioRd, MmioWr};
 use spin::Mutex;
 // Kernel APIs come through `kenv` so the same source builds as a module (kmod-kapi shim).
-use crate::kenv::{mm, sched, pci};
+use crate::kenv::{mm, pm, sched, pci};
+use leandros_lib::virtio_state::{self, VirtioState};
 use pci::{PciDevice, pci_read_config_8, pci_read_config_16, pci_read_config_32, pci_write_config_16};
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1af4;
@@ -90,6 +91,8 @@ struct VirtioRng {
     status: *mut u8,
     last_used: u16,
     in_flight: bool,
+    /// Set from the suspend to the end of the resume: reads get nothing.
+    asleep: Option<VirtioState>,
 }
 
 unsafe impl Send for VirtioRng {}
@@ -208,6 +211,7 @@ impl VirtioRng {
             status: ds,
             last_used: 0,
             in_flight: false,
+            asleep: None,
         })
     }
 
@@ -245,7 +249,7 @@ impl VirtioRng {
 
     fn read(&mut self, out: &mut [u8], timeout_ns: u64) -> usize {
         let want = out.len().min(MAX_READ);
-        if want == 0 { return 0; }
+        if want == 0 || self.asleep.is_some() { return 0; }
         unsafe {
             if !self.in_flight { self.post(want); }
             let start = sched::monotonic_ns();
@@ -308,11 +312,43 @@ pub fn init() {
     match unsafe { VirtioRng::probe(pci) } {
         Some(d) => {
             *DEVICE.lock() = Some(d);
+            pm::register_sleep(&SLEEP);
             pci::serial_debug("[RNG] virtio-rng bound\n");
             sched::random::register_source("virtio-rng", read);
         }
         None => pci::serial_debug("[RNG] virtio-rng probe failed\n"),
     }
+}
+
+static SLEEP: pm::SleepOps = pm::SleepOps { name: "virtio-rng", phase: pm::pm_phase::NET, suspend, resume };
+
+impl VirtioRng {
+    /// The common configuration that `status` is a register of.
+    fn cfg(&self) -> usize { self.status as usize - core::mem::offset_of!(VirtioPciCommonCfg, device_status) }
+}
+
+fn suspend() -> Result<&'static str, &'static str> {
+    if let Some(d) = DEVICE.lock().as_mut() {
+        if d.asleep.is_none() { d.asleep = Some(unsafe { VirtioState::save(d.cfg()) }); }
+    }
+    Ok("quiet")
+}
+
+fn resume() -> Result<&'static str, &'static str> {
+    let mut g = DEVICE.lock();
+    let Some(d) = g.as_mut() else { return Ok("no device") };
+    let Some(s) = d.asleep else { return Ok("was not asleep") };
+    let cfg = d.cfg();
+    unsafe {
+        if !virtio_state::lost(cfg) { d.asleep = None; return Ok("state kept"); }
+        if !virtio_state::reset(cfg) || !s.restore(cfg) { return Err("the device does not take its setup back"); }
+        virtio_state::ring_restart(d.avail, d.used, 0);
+        d.last_used = 0;
+        d.in_flight = false;
+        virtio_state::start(cfg);
+    }
+    d.asleep = None;
+    Ok("set up again after a reset")
 }
 
 /// Module unload: reset the device (it stops DMA), then give the buffer page back. The ring pages

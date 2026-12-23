@@ -45,7 +45,7 @@ pub fn run(delay_s: u64) {
     fill_argb(cup, 64, 64, |x, y| if x + y < 64 && x < 40 { if x < 3 || y < 3 || x + y > 61 { 0xff00_0000 } else { 0xffff_ffff } } else { 0 });
     let req = plane::Req {
         fb: plane::Fb { phys: ovp, pitch: ow * 4, w: ow, h: oh, argb: true, yuv: None },
-        src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(ow), Fx16::px(oh)], x: 100, y: 100, w: ow, h: oh, alpha: 0xffff, blend: 0,
+        src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(ow), Fx16::px(oh)], x: 100, y: 100, w: ow, h: oh, alpha: 0xffff, blend: 0, ..Default::default()
     };
     let chk = overlay_check(0, &req);
     let set = overlay_set(0, Some((0, req)));
@@ -69,9 +69,22 @@ pub fn run(delay_s: u64) {
         if o_def != 12 || o_swap != 102 || o_back != 12 { fail.push(format!("zpos order default/swapped/back {:03}/{:03}/{:03}", o_def, o_swap, o_back)); }
         let _ = overlay_set(1, None);
     }
-    // refused cases: scaled, off-fb source
+    // A scaled one is refused, or shown at twice its size, upside down, then small.
     let mut sc = req; sc.w = 800;
-    if overlay_check(0, &sc).is_ok() { fail.push(String::from("scaled overlay accepted")); }
+    if !scaled_planes() {
+        if overlay_check(0, &sc).is_ok() { fail.push(String::from("scaled overlay accepted")); }
+    } else {
+        sc.h = 600;
+        let big = overlay_set(0, Some((0, sc)));
+        sched::kthread::sleep_ns(2_000_000_000);
+        let turned = overlay_set(0, Some((0, plane::Req { flip: [false, true], ..sc })));
+        sched::kthread::sleep_ns(2_000_000_000);
+        let small = overlay_set(0, Some((0, plane::Req { w: 100, h: 75, ..req })));
+        sched::kthread::sleep_ns(2_000_000_000);
+        let back = overlay_set(0, Some((0, req)));
+        log(&format!("[pikms] planetest scaled: twice={:?} turned={:?} quarter={:?} back={:?}\n", big, turned, small, back));
+        if big.is_err() || turned.is_err() || small.is_err() || back.is_err() { fail.push(String::from("scaled overlay refused")); }
+    }
     sched::kthread::sleep_ns(300_000_000);
     let shown = cursor_set(cup, 256, 64, 10, 10);
     log(&format!("[pikms] planetest cursor_set={}\n", shown));

@@ -946,6 +946,30 @@ pub mod pm {
     pub fn register(suspend: Option<KPmFn>, resume: Option<KPmFn>, shutdown: Option<KPmFn>, ctx: usize) -> Result<(), i32> {
         match unsafe { sys::kapi_pm_register(owner(), suspend, resume, shutdown, ctx) } { 0 => Ok(()), e => Err(e) }
     }
+
+    pub use kmod_abi::SleepOps;
+    fn sleep_text(r: Result<&'static str, &'static str>, buf: *mut u8, cap: usize) -> i32 {
+        let (s, sign) = match r { Ok(s) => (s, 1), Err(s) => (if s.is_empty() { "failed" } else { s }, -1) };
+        let n = s.len().min(cap);
+        unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), buf, n); }
+        n as i32 * sign
+    }
+    extern "C" fn sleep_suspend(ctx: usize, buf: *mut u8, cap: usize) -> i32 {
+        sleep_text((unsafe { &*(ctx as *const SleepOps) }.suspend)(), buf, cap)
+    }
+    extern "C" fn sleep_resume(ctx: usize, buf: *mut u8, cap: usize) -> i32 {
+        sleep_text((unsafe { &*(ctx as *const SleepOps) }.resume)(), buf, cap)
+    }
+    /// Register the suspend and resume hooks of a driver (the built-in twin is `drivers::kenv::pm`).
+    pub fn register_sleep(o: &'static SleepOps) {
+        let ops = KPmOps {
+            size: core::mem::size_of::<KPmOps>() as u32, phase: o.phase, suspend: Some(sleep_suspend), resume: Some(sleep_resume),
+            freeze: None, thaw: None, shutdown: None, kexec_quiesce: None, resume_check: None, unload_quiesce: None,
+        };
+        if register2(&ops, o as *const SleepOps as usize).is_err() {
+            crate::pci::serial_debug("[PM] no suspend hooks: registration refused\n");
+        }
+    }
 }
 
 /// Scheduler and address helpers (kmodW2 common kapi).

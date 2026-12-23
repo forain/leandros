@@ -72,7 +72,7 @@ impl Out {
         let mut done = 0;
         while done < b.len() {
             if sched::signal::fatal_signal_pending() { return false; }
-            let n = pwrite_at(self.pid, self.fd, &self.file, b[done..].as_ptr() as usize, b.len() - done, at as usize + done, 1, false);
+            let n = pwrite_at(self.pid, self.fd, &self.file, b[done..].as_ptr() as usize, b.len() - done, at as usize + done, 1, false, false);
             if n <= 0 { return false; }
             done += (n as usize).min(b.len() - done);
         }

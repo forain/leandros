@@ -17,7 +17,7 @@
 extern crate alloc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use crate::paging::{PageFlags, map_page, map_run, unmap_page, tlb_flush_range, tlb_flush_range_start, tlb_flush_as, tlb_flush_local_page};
+use crate::paging::{PageFlags, map_page, map_run, unmap_page, tlb_flush_range, tlb_flush_range_start, tlb_flush_local_page};
 use crate::vmaindex::{Entry, VmaIndex};
 use crate::buddy::{PAGE_SIZE, alloc as buddy_alloc, free as buddy_free};
 
@@ -195,6 +195,19 @@ static DEFERRED_LEN: AtomicUsize = AtomicUsize::new(0);
 pub static DEFERRED_FREES: AtomicUsize = AtomicUsize::new(0);
 /// Waits that timed out (entry kept, nothing freed).
 pub static DEFERRED_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+/// Pages given up for good because a CPU never acknowledged the flush that protects them. A page that others share counts for each
+/// reference kept.
+static LOST_PAGES: AtomicUsize = AtomicUsize::new(0);
+pub fn lost_pages() -> usize { LOST_PAGES.load(Ordering::Relaxed) }
+#[cold]
+fn lost(pages: usize) { LOST_PAGES.fetch_add(pages, Ordering::Relaxed); }
+
+/// No CPU's answer and no memory to wait for it any longer: `d` is kept for good.
+#[cold]
+fn give_up(d: Deferred) {
+    lost(d.frames.len() + d.more.iter().map(|v| v.len()).sum::<usize>() + d.blocks.iter().map(|b| 1usize << b.1).sum::<usize>() + d.tables.count());
+    core::mem::forget(d);
+}
 
 fn release_deferred(d: Deferred) {
     let mut shared = false;
@@ -224,7 +237,6 @@ struct Span { root: usize, va: usize, pages: usize }
 
 impl Span {
     /// Flush and wait; see [`wait_flushed`].
-    #[cold]
     fn flush_now(self) -> bool { wait_flushed(&mut tlb_flush_range_start(self.root, self.va, self.pages)) }
 }
 
@@ -279,7 +291,7 @@ impl Gone {
             let mut shared = false;
             for &phys in &self.small[..self.nsmall] { shared |= !crate::pageref::unref_or_free(phys, 0); }
             if shared { crate::pageref::released(); }
-        }
+        } else { lost(self.nsmall); }
         self.nsmall = 0;
     }
 
@@ -297,7 +309,7 @@ fn free_after_flush(mut d: Deferred) {
     // SAFETY: a layout of non-zero size.
     let p = if crate::failinj::fail(crate::failinj::DEFER) { core::ptr::null_mut() } else { unsafe { alloc::alloc::alloc(l) as *mut Deferred } };
     if p.is_null() {
-        if wait_flushed(&mut d.ticket) { release_deferred(d); } else { core::mem::forget(d); }
+        if wait_flushed(&mut d.ticket) { release_deferred(d); } else { give_up(d); }
         return;
     }
     // SAFETY: a fresh block of the global allocator with the layout of `Deferred`, written before it becomes a Box.
@@ -430,6 +442,13 @@ pub fn set_file_backing_hooks(read: FileReadFn, retain: FileRefFn, release: File
 /// user-visible mmap flag): `clone_as` skips such a region, so the child has
 /// nothing there and the parent's guest-RAM frames never become CoW-shared.
 pub const MAP_DONTFORK: u32 = 1 << 31;
+/// `MADV_WIPEONFORK` marker, kept in the same way: a child gets the mapping without its pages, so they read as zeros there.
+pub const MAP_WIPEONFORK: u32 = 1 << 20;
+/// `MADV_GUARD_INSTALL` marker, kept in the same way: the VMA has no access rights until the guard is removed; the protection it
+/// then gets back (and that mprotect changes meanwhile) is in the three bits from [`GUARD_PROT_SHIFT`] on.
+pub const MAP_GUARD: u32 = 1 << 24;
+const GUARD_PROT_SHIFT: u32 = 21;
+const GUARD_PROT: u32 = 7 << GUARD_PROT_SHIFT;
 /// `MADV_DONTDUMP` marker, likewise: the range stays out of core files.
 pub const MAP_DONTDUMP: u32 = 1 << 26;
 
@@ -457,6 +476,12 @@ pub fn notify_range_invalidate(as_id: usize, va: usize, len: usize) {
         f(as_id, va, len);
     }
 }
+
+/// Told the `AddressSpace::id` of an address space whose contents are about to go (exit, execve), once for each: what the
+/// kernel keeps for a process by that id goes too (Linux AIO). May be interrupted, holds no lock of `mm`.
+static SPACE_END_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_space_end_hook(f: fn(u64)) { SPACE_END_HOOK.store(f as usize, Ordering::Release); }
 
 /// Reference a device range that a VMA maps (`phys`, `len` bytes). Called once
 /// per device VMA that comes into being by aliasing (fork), and the release
@@ -704,6 +729,50 @@ pub const MAP_NOMAYWRITE: u32 = 1 << 27;
 /// `map_flags` bit (kernel-private): a mapping of a tmpfs/memfd object made through a descriptor that was open for writing.
 /// It counts as a writer of the file until it goes (Linux: the VMA holds the open file).
 pub const MAP_WRITER: u32 = 1 << 25;
+/// `map_flags` bit (kernel-private): nothing but the reservation of a range between two holds of the call that replaces what was there
+/// ([`AddressSpace::set_placeholder`]).
+pub const MAP_PLACEHOLDER: u32 = 1 << 19;
+
+/// Every bit that `map_flags` uses, each once. A new marker goes in here.
+const MAP_BITS: &[u32] = &[
+    MAP_SHARED, MAP_PRIVATE, MAP_FIXED, MAP_ANONYMOUS, MAP_PLACEHOLDER, MAP_WRITER, MAP_NOMAYWRITE, MAP_NOEXEC_MOUNT, MAP_FILE_COPY,
+    MAP_EOF_SIGBUS, MAP_DONTFORK, MAP_WIPEONFORK, MAP_GUARD, GUARD_PROT, MAP_DONTDUMP,
+];
+const _: () = {
+    let (mut i, mut seen) = (0, 0u32);
+    while i < MAP_BITS.len() {
+        assert!(MAP_BITS[i] != 0 && seen & MAP_BITS[i] == 0, "two markers of map_flags have the same bit");
+        seen |= MAP_BITS[i];
+        i += 1;
+    }
+};
+
+/// Page flags of anonymous memory with protection `prot`.
+fn anon_flags(prot: u32) -> PageFlags {
+    let mut f = PageFlags::PRESENT | PageFlags::USER;
+    if prot & PROT_WRITE != 0 { f |= PageFlags::WRITABLE; }
+    if prot & PROT_EXEC != 0 { f |= PageFlags::EXECUTE; }
+    f
+}
+
+/// Answer of [`AddressSpace::populate_step`].
+pub enum Populate {
+    /// Everything up to this address is there.
+    Next(usize),
+    /// This page has to be faulted in.
+    Fault(usize),
+    /// A negative errno: nothing is mapped, or the mapping does not allow it.
+    Fail(isize),
+}
+
+/// The object behind `[start, stop)`, see [`AddressSpace::hole_at`].
+pub struct Hole { pub start: usize, pub stop: usize, pub of: HoleOf }
+pub enum HoleOf {
+    /// Shared anonymous memory or a System V segment, and the page of it at `start`.
+    Shm(alloc::sync::Arc<crate::shmem::ShmObj>, usize),
+    /// A tmpfs or memfd object, and the byte of it at `start`.
+    Vmo(u64, u64),
+}
 
 /// What [`AddressSpace::futex_backing`] found at an address.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1144,10 +1213,20 @@ impl AddressSpace {
     pub fn release_contents(&mut self) {
         if self.contents_released { return; }
         self.contents_released = true;
+        let f = SPACE_END_HOOK.load(Ordering::Acquire);
+        if f != 0 {
+            // SAFETY: only `set_space_end_hook` stores here.
+            let f: fn(u64) = unsafe { core::mem::transmute(f) };
+            f(self.id);
+        }
         let mut batch = 0usize;
         let mut freed = 0usize;
         let mut pt_freed = 0usize;
         let mut shared = false;
+        // No CPU has a dying address space loaded, but one may still cache translations of it: they go before any page does. Without
+        // an answer neither the pages nor the tables are returned.
+        let root = self.page_table_root;
+        let flushed = root == 0 || (Span { root, va: 0, pages: usize::MAX }).flush_now();
         // Free all VMA backing pages.
         self.index.clear();
         self.free_slots = Vec::new(); // the table stays empty from here on
@@ -1160,7 +1239,10 @@ impl AddressSpace {
                     batch = 0;
                     teardown_resched();
                 }
-                if region.lazy {
+                if !flushed {
+                    if region.lazy { lost(region.lazy_pages.present().count()); }
+                    else if region.file_cap != usize::MAX && region.phys != 0 { lost(1 << pages_to_order((region.end - region.start) / PAGE_SIZE)); }
+                } else if region.lazy {
                     for (_, phys) in region.lazy_pages.present() {
                         if crate::pageref::unref_or_free(phys, 0) { freed += 1; } else { shared = true; }
                         batch += 1;
@@ -1195,13 +1277,19 @@ impl AddressSpace {
         // boot — ~50 pages per `brush -c true`, ~1000 per greeter chain.
         // The leaves were unmapped or discarded above, so the walk frees
         // nodes only (see `arch_free_user_page_tables`).
-        if self.page_table_root != 0 {
-            // Flush stale TLB entries on any CPU that may still cache this
-            // root before its table pages are returned (normally none: a
-            // dying address space is loaded nowhere).
-            tlb_flush_as(self.page_table_root);
-            pt_freed = unsafe { crate::paging::free_user_page_tables(self.page_table_root) };
-            buddy_free(self.page_table_root, 0);
+        if root != 0 {
+            if flushed {
+                pt_freed = unsafe { crate::paging::free_user_page_tables(root) };
+                buddy_free(root, 0);
+            } else {
+                let mut at = 0;
+                while at != usize::MAX {
+                    // SAFETY: the tables are this address space's own and stay.
+                    let (n, next) = unsafe { crate::paging::count_user_page_tables(root, at, 128) };
+                    lost(n);
+                    at = next;
+                }
+            }
             self.page_table_root = 0;
         }
         asfree_record(self.owner_tgid.load(Ordering::Relaxed), freed, pt_freed);
@@ -2101,8 +2189,8 @@ impl AddressSpace {
                             region.lazy_pages[page_idx] = 0;
                             region.lazy_count = region.lazy_count.saturating_sub(1);
                             unsafe { unmap_page(page_table_root, page_va); }
-                            tlb_flush_range(page_table_root, page_va, 1);
-                            crate::pageref::unref_or_free(lazy_phys, 0);
+                            // Not acknowledged: the reference stays, see `free_after_flush`.
+                            if (Span { root: page_table_root, va: page_va, pages: 1 }).flush_now() { crate::pageref::unref_or_free(lazy_phys, 0); } else { lost(1); }
                             return FaultPlan::Done(Fault::Handled);
                         }
                     }
@@ -2321,6 +2409,8 @@ impl AddressSpace {
             if !obj.covers(region.shm_pgoff + page_idx) { return FaultPlan::Done(Fault::Bus); }
             let phys = match obj.get_or_alloc(region.shm_pgoff + page_idx) {
                 Some(p) => p,
+                // At the limit for all shared memory: SIGBUS, as on a full tmpfs. Nobody is ended for it.
+                None if crate::shmem::over_limit(1) => return FaultPlan::Done(Fault::Bus),
                 None    => return FaultPlan::Done(Fault::Oom),
             };
             if !region.lazy_pages.try_prepare(page_idx, page_idx + 1) {
@@ -3172,6 +3262,7 @@ impl AddressSpace {
                 if region.phys != 0 {
                     if released_blocks.try_reserve(1).is_ok() { released_blocks.push((region.phys, pages_to_order(n_pages))); }
                     else if span.flush_now() { buddy_free(region.phys, pages_to_order(n_pages)); }
+                    else { lost(1 << pages_to_order(n_pages)); }
                 }
                 did_unmap = true;
             }
@@ -3440,6 +3531,22 @@ impl AddressSpace {
         }
     }
 
+    /// The VMA starting at `virt`, just made by [`map_lazy`](Self::map_lazy), only keeps the range from other threads: no access
+    /// rights, and never joined to a mapping next to it.
+    pub fn set_placeholder(&mut self, virt: usize) {
+        if let Some(r) = self.starting_at(virt) { r.prot = 0; r.map_flags |= MAP_PLACEHOLDER; }
+    }
+
+    /// Release what is left of the placeholders in `[start, end)`, and nothing that another thread mapped there meanwhile.
+    pub fn drop_placeholders(&mut self, start: usize, end: usize) {
+        let mut at = start;
+        while let Some(e) = self.next_in(&mut at, end) {
+            if !self.regions[e.slot as usize].as_ref().is_some_and(|r| r.map_flags & MAP_PLACEHOLDER != 0) { continue; }
+            let (lo, hi) = (e.start.max(start), e.end.min(end));
+            self.unmap_range(lo, hi - lo);
+        }
+    }
+
     /// Join the private anonymous VMAs in and next to `[start, end)` that touch and differ in nothing but their extent
     /// (Linux's `vma_merge`): after a new mapping, and after an mprotect that made pieces equal again. Without this an
     /// allocator that maps one page at a time (musl's mallocng under rustc) ends with ~25 000 adjacent identical VMAs in
@@ -3470,6 +3577,24 @@ impl AddressSpace {
         None
     }
 
+    /// One bounded hold of making `[start, end)` a single VMA, for a call that needs it to be one. Unlike [`Self::merge_anon_step`]
+    /// it also takes a neighbour with a long table of frames, over in pieces, each cut off its front and joined to the VMA before
+    /// it. `true`: there is more to do. What is not joined yet is as valid as before.
+    pub fn join_step(&mut self, start: usize, end: usize) -> bool {
+        /// Whole chunks of the table of frames, which a cut moves without copying, and no more than `try_join` takes.
+        const PIECE: usize = 512;
+        for _ in 0..WALK_BUDGET / PIECE {
+            let Some(cur) = self.index.find(start).filter(|e| e.end < end) else { return false };
+            let Some(next) = self.index.from(cur.end).filter(|e| e.start == cur.end) else { return false };
+            let (a, b) = (cur.slot as usize, next.slot as usize);
+            if !self.joinable(a, b) { return false; }
+            if self.try_join(a, b) { continue; }
+            if (next.end - next.start) / PAGE_SIZE <= PIECE
+                || self.try_split_at(next.start + PIECE * PAGE_SIZE) != Ok(true) || !self.try_join(a, b) { return false; }
+        }
+        true
+    }
+
     /// `[start, end)`, not empty, just got a protection. `.0`: leave it a VMA of its own, because its protection goes back and
     /// forth and every join is a split again at the next call, both moving the frames of the shorter neighbour. `.1`: a range
     /// left so before that is no longer among the last ones, to be joined now.
@@ -3492,11 +3617,8 @@ impl AddressSpace {
     /// The child of a fork has the parent's VMAs, so also the unjoined ones.
     pub(crate) fn copy_flips(&mut self, from: &Self) { (self.flips, self.flip_next) = (from.flips, from.flip_next); }
 
-    /// Make the VMA in slot `b` part of the one in slot `a`, which ends where it starts. Only plain private anonymous
-    /// memory outside the heap and the main stack (these two are known by one address in them).
-    fn try_join(&mut self, a: usize, b: usize) -> bool {
-        /// A VMA with a longer table of frames stays by itself: moving the table would cost more than it saves.
-        const MOVE_PAGES: usize = 512;
+    /// Are the VMAs in slots `a` and `b` neighbours that differ in nothing but their extent?
+    fn joinable(&self, a: usize, b: usize) -> bool {
         fn plain(r: &VmaRegion) -> bool {
             r.lazy && r.phys == 0 && r.file_cap == 0 && r.file_off == 0 && r.file_len == 0
                 && r.shm.is_none() && r.vmo == 0 && r.via == 0 && r.written.is_empty()
@@ -3505,10 +3627,18 @@ impl AddressSpace {
         let (stack, heap) = (self.stack_top, self.heap_start);
         let named = |r: &VmaRegion| (stack != 0 && r.start < stack && stack <= r.end) || (heap != 0 && r.start <= heap && heap < r.end);
         let (Some(Some(p)), Some(Some(n))) = (self.regions.get(a), self.regions.get(b)) else { return false };
-        if p.end != n.start || !plain(p) || !plain(n) || named(p) || named(n)
-            || p.flags.bits() != n.flags.bits() || p.prot != n.prot || p.map_flags != n.map_flags || p.fa.adv != n.fa.adv
-            || (n.lazy_count != 0 && n.lazy_pages.len() > MOVE_PAGES)
-        { return false; }
+        p.end == n.start && plain(p) && plain(n) && !named(p) && !named(n)
+            && p.flags.bits() == n.flags.bits() && p.prot == n.prot && p.map_flags == n.map_flags && p.fa.adv == n.fa.adv
+    }
+
+    /// Make the VMA in slot `b` part of the one in slot `a`, which ends where it starts. Only plain private anonymous
+    /// memory outside the heap and the main stack (these two are known by one address in them).
+    fn try_join(&mut self, a: usize, b: usize) -> bool {
+        /// A VMA with a longer table of frames stays by itself: moving the table would cost more than it saves.
+        const MOVE_PAGES: usize = 512;
+        if !self.joinable(a, b) { return false; }
+        let (Some(Some(p)), Some(Some(n))) = (self.regions.get(a), self.regions.get(b)) else { return false };
+        if n.lazy_count != 0 && n.lazy_pages.len() > MOVE_PAGES { return false; }
         let (off, end, count) = (p.pages(), n.end, n.lazy_count);
         if count != 0 {
             let last = n.lazy_pages.present().last().map_or(0, |(i, _)| i);
@@ -3624,7 +3754,8 @@ impl AddressSpace {
     pub fn mremap_source(&self, addr: usize, len: usize) -> Result<MremapSource, isize> {
         let end = addr.checked_add(len).ok_or(-14isize)?;
         let r = self.find(addr).ok_or(-14isize)?;
-        if end > r.end { return Err(-14); }
+        // A guard is a mapping of its own here: nothing moves or grows out of it.
+        if end > r.end || r.map_flags & MAP_GUARD != 0 { return Err(-14); }
         Ok(MremapSource {
             vmo: r.vmo,
             // Plain memory has no offset: its VMA may start elsewhere at the caller's second look, when a neighbour was joined or
@@ -3747,9 +3878,11 @@ impl AddressSpace {
         if !dontunmap {
             unsafe { crate::paging::prune_user_page_tables(pt, addr, old_end, &mut tables); }
         }
-        if had_pte || !tables.is_empty() { tlb_flush_range(pt, addr, old_pages); }
-        if !tables.is_empty() {
-            PT_PAGES_PRUNED.fetch_add(tables.free(), Ordering::Relaxed);
+        if had_pte || !tables.is_empty() {
+            let mut t = tlb_flush_range_start(pt, addr, old_pages);
+            // The pages show up at the new place below: no CPU should still write to them at the old one.
+            if had_pte { wait_flushed(&mut t); }
+            if !tables.is_empty() { free_after_flush(Deferred { tables, ..Deferred::new(pt, t) }); }
         }
 
         r.start = dest;
@@ -3794,6 +3927,11 @@ impl AddressSpace {
         self.zap_backing_if(from, to, |r| (file_cap != 0 && r.file_cap == file_cap) || (vmo != 0 && r.vmo == vmo), to != u64::MAX)
     }
 
+    /// [`zap_backing`](Self::zap_backing) for shared anonymous object `id`; the bytes are those of the object.
+    pub fn zap_shm(&mut self, id: u64, from: u64, to: u64) -> usize {
+        self.zap_backing_if(from, to, |r| r.shm.as_ref().is_some_and(|m| m.id == id), false)
+    }
+
     /// [`zap_backing`](Self::zap_backing) for every file mapping of page-cache key `key`, private copies included.
     pub fn zap_backing_key(&mut self, key: u64, from: u64, to: u64) -> usize {
         if key == 0 || from >= to { return 0; }
@@ -3826,9 +3964,9 @@ impl AddressSpace {
             let Some(cow_from) = self.regions[i].as_ref().filter(|r| r.lazy).and_then(&sel) else { continue };
             if !peak_noted { self.update_hiwater(); peak_noted = true; }
             let r = self.regions[i].as_mut().unwrap();
-            let base = r.file_off;
+            let base = if r.shm.is_some() { (r.shm_pgoff * PAGE_SIZE) as u64 } else { r.file_off };
             // An ELF segment's pages past its file extent are BSS, not file.
-            let extent = if r.vmo != 0 { u64::MAX } else { r.file_len };
+            let extent = if r.vmo != 0 || r.shm.is_some() { u64::MAX } else { r.file_len };
             // A hypervisor lets go of these pages as well, or its guest would go on with the bytes the file lost. Also when
             // none is resident: a write fault may have dropped a stale one already.
             let size = (r.end - r.start) as u64;
@@ -3873,8 +4011,8 @@ impl AddressSpace {
                     let ticket = tlb_flush_range_start(pt, va, pages);
                     free_after_flush(Deferred { frames: big, ..Deferred::new(pt, ticket) });
                 } else {
-                    tlb_flush_range(pt, va, pages);
-                    for &phys in &small[..n] { crate::pageref::unref_or_free(phys, 0); }
+                    if (Span { root: pt, va, pages }).flush_now() { for &phys in &small[..n] { crate::pageref::unref_or_free(phys, 0); } }
+                    else { lost(n); }
                 }
             }
         }
@@ -3890,7 +4028,7 @@ impl AddressSpace {
     /// and so left alone: the size of a tmpfs object (`vmo`), and that a file shrank and grew again since.
     pub fn zap_all_refaultable(&mut self) -> usize {
         self.zap_backing_by(0, u64::MAX, |r| {
-            if r.vmo != 0 { return Some(u64::MAX); }
+            if r.vmo != 0 || r.shm.is_some() { return Some(u64::MAX); }
             if !is_file_backed(r.file_cap) { return None; }
             let key = file_key(r.file_cap);
             if key == 0 { return None; }
@@ -4320,7 +4458,7 @@ impl AddressSpace {
     /// Pages of `[at, end)` that [`Self::mem_counters`] would count as data once they are writable and doesn't count now.
     pub fn not_data_pages(&self, at: usize, end: usize) -> usize {
         self.overlapping(at, end)
-            .filter(|r| r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE == 0 && r.file_cap != usize::MAX && !self.is_stack_vma(r))
+            .filter(|r| r.map_flags & MAP_SHARED == 0 && r.without_guard().0 & PROT_WRITE == 0 && r.file_cap != usize::MAX && !self.is_stack_vma(r))
             .map(|r| (r.end.min(end) - r.start.max(at)) / PAGE_SIZE).sum()
     }
 
@@ -4364,9 +4502,13 @@ impl AddressSpace {
 
             // Device mappings keep their cache attributes across mprotect.
             let new_flags = new_flags | (region.flags & (PageFlags::NOCACHE | PageFlags::WRITECOMBINE));
+            changed = true;
+            if region.map_flags & MAP_GUARD != 0 {
+                region.map_flags = region.map_flags & !GUARD_PROT | (prot & PROT_ACCESS) << GUARD_PROT_SHIFT;
+                continue;
+            }
             region.prot  = prot;
             region.flags = new_flags;
-            changed = true;
         }
         if changed { self.shape += 1; }
         changed
@@ -4433,6 +4575,47 @@ impl AddressSpace {
     /// `sched::prefault_user_page`, and retries).
     pub fn pin_user_page(&mut self, hva: usize, write: bool) -> Option<usize> {
         self.pin_user_page_inner(hva, write, false)
+    }
+
+    /// The 2 MiB of private anonymous memory from `va` on as one block of physical memory, every page pinned as
+    /// [`pin_user_page`](Self::pin_user_page) does for writing: for a hypervisor that maps them with one entry.
+    ///
+    /// Where nothing was touched yet, the block in `fresh` (order [`BLOCK_ORDER`], zeroed, charged) goes in and is taken out of
+    /// the option. Whatever is still in it afterwards belongs to the caller. No page is ever moved.
+    pub fn pin_user_block(&mut self, va: usize, fresh: &mut Option<usize>) -> UserBlock {
+        const N: usize = 1 << BLOCK_ORDER;
+        if va % (N * PAGE_SIZE) != 0 { return UserBlock::No; }
+        self.faulting(va, |a, slot| {
+            let root = a.page_table_root;
+            let Some(r) = a.regions[slot].as_mut() else { return UserBlock::No };
+            let own = r.lazy && !r.cow && r.file_cap == 0 && r.vmo == 0 && r.shm.is_none() && r.map_flags & MAP_SHARED == 0;
+            if !own || r.prot & (PROT_READ | PROT_WRITE) != PROT_READ | PROT_WRITE || !r.flags.contains(PageFlags::WRITABLE)
+                || r.end - va < N * PAGE_SIZE { return UserBlock::No; }
+            let idx = (va - r.start) / PAGE_SIZE;
+            let page = |r: &VmaRegion, k: usize| r.lazy_pages.get(idx + k).copied().unwrap_or(0);
+            let base = if (0..N).all(|k| page(r, k) == 0) {
+                let Some(blk) = *fresh else { return UserBlock::Untouched };
+                if !r.lazy_pages.try_prepare(idx, idx + N) { return UserBlock::No; }
+                if r.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(blk, 0, N * PAGE_SIZE); }
+                let done = unsafe { crate::paging::map_block(root, va, blk, N, r.flags) };
+                if done == 0 { return UserBlock::No; } // no memory for the page table
+                // Threads of the process use the pages from here on.
+                *fresh = None;
+                for k in done..N { buddy_free(blk + k * PAGE_SIZE, 0); }
+                r.lazy_pages.set_run(idx, blk, done);
+                r.lazy_count += done;
+                if done < N { return UserBlock::No; }
+                blk
+            } else {
+                let base = page(r, 0);
+                if base == 0 || base % (N * PAGE_SIZE) != 0 || (1..N).any(|k| page(r, k) != base + k * PAGE_SIZE) { return UserBlock::No; }
+                base
+            };
+            // See `pin_user_page_inner`. Without `cow` no other address space has the pages.
+            let _cow_guard = crate::cow::COW_LOCK.lock();
+            for k in 0..N { crate::pageref::pin(base + k * PAGE_SIZE); }
+            UserBlock::Pinned(base)
+        }).unwrap_or(UserBlock::No)
     }
 
     /// [`pin_user_page`] for a device that only reads (`write == false`) from a frame the process
@@ -4502,7 +4685,16 @@ impl AddressSpace {
     /// mapping (never split) or wraps.
     pub fn set_dontfork(&mut self, addr: usize, len: usize, on: bool) -> isize { self.set_mark(addr, len, MAP_DONTFORK, on) }
 
-    /// The same for one of the `MAP_DONT*` markers.
+    /// `madvise(MADV_WIPEONFORK/KEEPONFORK)`: for private anonymous memory only (`-EINVAL`), else as [`Self::set_dontfork`].
+    pub fn set_wipeonfork(&mut self, addr: usize, len: usize, on: bool) -> isize {
+        if on && !self.only_private_anon(addr, addr.saturating_add(len)) { return -22; }
+        self.set_mark(addr, len, MAP_WIPEONFORK, on)
+    }
+
+    /// Is everything that is mapped in `[at, end)` private anonymous memory?
+    pub fn only_private_anon(&self, at: usize, end: usize) -> bool { self.overlapping(at, end).all(|r| r.private_anon()) }
+
+    /// The same for one of the markers above.
     pub fn set_mark(&mut self, addr: usize, len: usize, mark: u32, on: bool) -> isize {
         let addr = addr & !(PAGE_SIZE - 1);
         let end = match addr.checked_add((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) {
@@ -4547,6 +4739,62 @@ impl AddressSpace {
         run
     }
 
+    /// `madvise(MADV_GUARD_INSTALL/REMOVE)`, first half: the VMAs of `[addr, end)` (page aligned) lose all access rights, or get
+    /// back those they had. After an install the caller drops the pages ([`Self::drop_pages`]) and after both it brings the
+    /// page-table entries in line ([`Self::mprotect_pages`]). Holes are passed over. Unlike on Linux a guard is a VMA of its own.
+    pub fn set_guard(&mut self, addr: usize, end: usize, on: bool) -> isize {
+        if !self.only_private_anon(addr, end) { return -22; }
+        // Only a guard is cut for a removal: the rest stays as it is.
+        let cut = |s: &Self, b: usize| on || s.find(b).is_some_and(|r| r.map_flags & MAP_GUARD != 0);
+        for b in [addr, end] { if cut(self, b) && self.try_split_at(b).is_err() { return -12; } }
+        notify_range_invalidate(self.page_table_root, addr, end - addr);
+        let mut at = addr;
+        while let Some(e) = self.next_in(&mut at, end) {
+            let Some(r) = self.regions[e.slot as usize].as_mut() else { continue };
+            if (r.map_flags & MAP_GUARD != 0) == on { continue; }
+            if on {
+                r.map_flags |= MAP_GUARD | (r.prot & PROT_ACCESS) << GUARD_PROT_SHIFT;
+                r.prot = 0;
+                r.flags = anon_flags(0);
+            } else {
+                (r.prot, r.map_flags) = r.without_guard();
+                r.flags = anon_flags(r.prot);
+            }
+            self.shape += 1;
+        }
+        0
+    }
+
+    /// `madvise(MADV_POPULATE_READ/WRITE)`: the next page of `[at, end)` that is not there for this access, in one bounded hold.
+    pub fn populate_step(&self, at: usize, end: usize, write: bool) -> Populate {
+        let mut va = at;
+        while va < end && va - at < WALK_BUDGET * PAGE_SIZE {
+            let Some(r) = self.find(va) else { return Populate::Fail(-12) };
+            if r.map_flags & MAP_GUARD != 0 { return Populate::Fail(-14); }
+            if r.file_cap == usize::MAX || r.prot & (if write { PROT_WRITE } else { PROT_READ }) == 0 { return Populate::Fail(-22); }
+            if !self.page_ready(va, write) { return Populate::Fault(va); }
+            va += PAGE_SIZE;
+        }
+        Populate::Next(va)
+    }
+
+    /// `madvise(MADV_REMOVE)`: what the first mapping in `[at, end)` shows there, and the part of the range it covers. None: nothing
+    /// is mapped there.
+    pub fn hole_at(&self, at: usize, end: usize) -> Result<Option<Hole>, isize> {
+        let Some(r) = self.overlapping(at, end).next() else { return Ok(None) };
+        let (start, stop) = (r.start.max(at), r.end.min(end));
+        let skip = start - r.start;
+        if r.file_cap == usize::MAX || r.private_anon() { return Err(-22); }
+        // Who could not make the mapping writable must not change the object either.
+        let may_write = r.prot & PROT_WRITE != 0
+            || (r.map_flags & MAP_NOMAYWRITE == 0 && !r.shm.as_ref().is_some_and(|m| m.sysv().is_some()));
+        if r.map_flags & MAP_SHARED == 0 || !may_write { return Err(-13); }
+        let of = if let Some(m) = &r.shm { HoleOf::Shm((**m).clone(), r.shm_pgoff + skip / PAGE_SIZE) }
+            else if r.vmo != 0 { HoleOf::Vmo(r.vmo, r.file_off + skip as u64) }
+            else { return Err(-95) }; // EOPNOTSUPP: a file of a mounted volume, which only a descriptor can punch
+        Ok(Some(Hole { start, stop, of }))
+    }
+
     /// `madvise(MADV_NORMAL/RANDOM/SEQUENTIAL)` over `[addr, addr+len)`: sets the fault-around
     /// hint of the file-backed VMAs it covers (whole VMAs only after splitting). 0 or -ENOMEM.
     pub fn set_fa_advice(&mut self, addr: usize, len: usize, adv: u8) -> isize {
@@ -4576,8 +4824,14 @@ impl AddressSpace {
         self.page_table_root
     }
 
+    /// The program break: the end of the heap.
+    pub fn current_break(&self) -> usize { if self.heap_end != 0 { self.heap_end } else { self.heap_start } }
+
+    /// The heap above `end` (page aligned) was just unmapped.
+    pub fn set_break(&mut self, end: usize) { self.heap_end = end; }
+
     pub fn brk(&mut self, new_end: usize) -> isize {
-        let current_break = if self.heap_end != 0 { self.heap_end } else { self.heap_start };
+        let current_break = self.current_break();
 
         // Query: return the current break without any modification.
         if new_end == 0 { return current_break as isize; }
@@ -4850,7 +5104,7 @@ impl VmaRegion {
         // against promotions in the sibling address space — see
         // cow::COW_LOCK's doc comment.
         let t_promo = crate::paging::tlbstat::now_ns();
-        let _cow_guard = crate::lockprof::lock(&crate::cow::COW_LOCK, crate::lockprof::COW_LOCK);
+        let cow_guard = crate::lockprof::lock(&crate::cow::COW_LOCK, crate::lockprof::COW_LOCK);
         let refcount = crate::pageref::sharers(lazy_phys);
         if refcount <= 1 {
             // Sole remaining owner: same frame, read-only → writable. A
@@ -4900,7 +5154,9 @@ impl VmaRegion {
         // the instruction caches still hold of the frame.
         if self.flags.contains(PageFlags::EXECUTE) { crate::pagecache::sync_icache(new_phys, 0, PAGE_SIZE); }
         unsafe { unmap_page(page_table_root, page_va); }
-        tlb_flush_range(page_table_root, page_va, 1);
+        // One bounded wait: every fork and every other copy waits for this lock.
+        let mut ticket = tlb_flush_range_start(page_table_root, page_va, 1);
+        let flushed = crate::paging::flush_wait(&mut ticket);
         // The frame changes: see `RangeInvalidateFn`.
         notify_range_invalidate(page_table_root, page_va, PAGE_SIZE);
         if !unsafe { map_page(page_table_root, page_va, new_phys, self.flags) } {
@@ -4914,7 +5170,16 @@ impl VmaRegion {
         // reuse it in place (and write it) as soon as it is sole owner.
         // `unref_or_free`, not `dec`: if the other owner already dropped its reference
         // (exit/unmap) the entry is gone and we are the last owner, and `dec` leaked the frame.
-        crate::pageref::unref_or_free(lazy_phys, 0);
+        // Without the acknowledgement of every CPU the reference stays until it is in: then the other owner copies as well.
+        if flushed { crate::pageref::unref_or_free(lazy_phys, 0); }
+        else {
+            drop(cow_guard);
+            DEFERRED_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            let mut d = Deferred::new(page_table_root, ticket);
+            if d.frames.try_reserve_exact(1).is_ok() { d.frames.push(lazy_phys); free_after_flush(d); }
+            else if wait_flushed(&mut d.ticket) { crate::pageref::unref_or_free(lazy_phys, 0); }
+            else { lost(1); }
+        }
         {
             use crate::paging::tlbstat as ts;
             ts::COW_COPY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -5121,6 +5386,27 @@ impl VmaRegion {
         self.map_flags & MAP_FILE_COPY == 0 && if self.lazy { self.strippable() } else { !is_file_backed(self.file_cap) && self.map_flags & MAP_SHARED == 0 && self.file_cap != usize::MAX }
     }
 
+    /// Memory that is this mapping's alone and belongs to no file: Linux's `vma_is_anonymous`.
+    fn private_anon(&self) -> bool {
+        self.file_cap == 0 && self.vmo == 0 && self.shm.is_none() && self.map_flags & (MAP_SHARED | MAP_FILE_COPY) == 0
+    }
+
+    /// Protection and `map_flags` of this VMA once it is no guard any more.
+    fn without_guard(&self) -> (u32, u32) {
+        if self.map_flags & MAP_GUARD == 0 { return (self.prot, self.map_flags); }
+        ((self.map_flags & GUARD_PROT) >> GUARD_PROT_SHIFT, self.map_flags & !(MAP_GUARD | GUARD_PROT))
+    }
+
+    /// What the child of a fork gets for a VMA with [`MAP_WIPEONFORK`]: the same without a page, and without a guard.
+    pub(crate) fn wiped(&self) -> VmaRegion {
+        let (prot, map_flags) = self.without_guard();
+        VmaRegion {
+            start: self.start, end: self.end, phys: 0, flags: anon_flags(prot), lazy: true,
+            lazy_pages: crate::pagevec::PageVec::new(), lazy_count: 0, prot, map_flags, file_cap: 0, file_off: 0, file_len: 0,
+            cow: false, written: Vec::new(), shm: None, shm_pgoff: 0, vmo: 0, via: 0, fa: self.fa,
+        }
+    }
+
     /// Can the pages of this VMA be dropped ahead of the VMA itself, a touch in between finding the same contents?
     fn strippable(&self) -> bool {
         self.lazy && self.file_cap != usize::MAX && (self.map_flags & MAP_SHARED == 0 || self.shm.is_some())
@@ -5226,13 +5512,15 @@ impl AddressSpace {
             c.size += span;
             lists += r.lazy_pages.bytes() + r.written.capacity() * 8;
             let stack = self.is_stack_vma(r);
+            // Memory under a guard counts as before: the guard goes without a check of the limits.
+            let prot = r.without_guard().0;
             if stack { c.stk += span; }
-            else if r.map_flags & MAP_SHARED == 0 && r.prot & PROT_WRITE != 0
+            else if r.map_flags & MAP_SHARED == 0 && prot & PROT_WRITE != 0
                 && r.file_cap != usize::MAX
             {
                 c.data += span;
             }
-            if r.prot & PROT_EXEC != 0 && r.prot & PROT_WRITE == 0 { c.exe += span; }
+            if prot & PROT_EXEC != 0 && prot & PROT_WRITE == 0 { c.exe += span; }
             match r.rss_kind() {
                 RssKind::None  => {}
                 RssKind::Anon  => c.rss_anon += r.resident_pages(),
@@ -5402,6 +5690,20 @@ impl VmaAhead {
     fn slot(e: u64) -> usize { (e & 0xfff_ffff) as usize }
     /// VMAs lie beyond what the last scan kept.
     pub fn more(&self) -> bool { self.more }
+}
+
+/// Order of the blocks of [`AddressSpace::pin_user_block`]: 2 MiB.
+pub const BLOCK_ORDER: usize = 9;
+
+/// Answer of [`AddressSpace::pin_user_block`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum UserBlock {
+    /// Physical address of the first page.
+    Pinned(usize),
+    /// No page is there: call again with a block.
+    Untouched,
+    /// Not such memory, or its pages are spread, or no memory for the tables.
+    No,
 }
 
 /// Drop the reference taken by [`AddressSpace::pin_user_page`]; frees the

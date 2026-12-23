@@ -156,11 +156,11 @@ fn gone(hc: &Hc, id: u8, why: &str) {
 
 /// Re-address `id` in place and check it is still the same device.
 fn readdress(hc: &Arc<Hc>, id: u8, port: u8) -> Result<(), &'static str> {
-    let (csz, p_speed, p_cfg, p_alt, p_iface, p_dd, p_serial, p_lang) = {
+    let (csz, serial, p_speed, p_cfg, p_alt, p_iface, p_dd, p_serial, p_lang) = {
         let x = hc.lock();
         let s = x.slot(id).ok_or("slot vanished")?;
         let p = &s.persist;
-        (x.csz, p.speed, p.config, p.alt, p.iface, p.dd, p.serial.clone(), p.lang)
+        (x.csz, s.serial, p.speed, p.config, p.alt, p.iface, p.dd, p.serial.clone(), p.lang)
     };
     let in_phys = {
         let mut x = hc.lock();
@@ -196,7 +196,7 @@ fn readdress(hc: &Arc<Hc>, id: u8, port: u8) -> Result<(), &'static str> {
     let n = control(hc, id, 0x80, 6, 0x0100, 0, CtrlData::In(&mut dd), ENUM_CTRL_TIMEOUT_MS)
         .map_err(|_| "GET_DESCRIPTOR(device) failed")?;
     if n < 18 || dd != p_dd { return Err("device descriptor changed"); }
-    if get_string(hc, id, dd[16], p_lang) != p_serial { return Err("serial number changed"); }
+    if get_string(hc, id, serial, dd[16], p_lang) != p_serial { return Err("serial number changed"); }
     // Endpoints other than EP0: fresh rings, then Configure Endpoint.
     let in_phys = {
         let mut x = hc.lock();

@@ -14,4 +14,6 @@ impl VirtioSnd {
     pub fn tx_level(&self) -> u16 { 0 }
     pub fn top_up_silence(&mut self) {}
     pub fn recover_stream(&mut self) {}
+    pub fn pm_suspend(&mut self) -> Result<&'static str, &'static str> { Ok("no device") }
+    pub fn pm_resume(&mut self) -> Result<&'static str, &'static str> { Ok("no device") }
 }

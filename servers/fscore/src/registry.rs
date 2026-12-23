@@ -61,6 +61,8 @@ pub struct Mount {
     /// Partial mount (/proc): when set, only paths under the prefix whose remainder (`/name...`) the
     /// predicate accepts route here; every other path under the prefix falls through to the next mount.
     pub claim: Option<fn(&[u8]) -> bool>,
+    /// A further way into a mount that has its own entry ([`Registry::add_door`]): only a lookup by path finds it.
+    pub door: bool,
 }
 
 /// What a lookup hands back: plain data, no reference into the snapshot.
@@ -76,12 +78,14 @@ pub struct Route {
     pub plen: usize,
     /// The matched mount is a partial (claim) mount sharing its parent's `dev`.
     pub partial: bool,
+    /// The path came in by a door of the mount ([`Registry::add_door`]).
+    pub door: bool,
 }
 
 impl Mount {
     fn route(&self) -> Route {
         Route { id: self.id, mnt_id: self.mnt_id, port: self.port, dev: self.dev, fsid: self.fsid,
-                mnt_flags: self.mnt_flags, plen: self.prefix.len(), partial: self.claim.is_some() }
+                mnt_flags: self.mnt_flags, plen: self.prefix.len(), partial: self.claim.is_some(), door: self.door }
     }
     fn covers(&self, path: &[u8]) -> bool {
         let pb = &self.prefix[..];
@@ -248,7 +252,7 @@ impl Registry {
     pub fn sole_port_at(&self, prefix: &[u8], ignore: impl Fn(&[u8]) -> bool) -> Option<u32> {
         self.read(|s| {
             let mut port = None;
-            for m in s.iter() {
+            for m in s.iter().filter(|m| !m.door) {
                 if m.prefix == prefix {
                     if m.claim.is_some() { return None; }
                     if port.is_none() && m.port != 0 { port = Some(m.port); }
@@ -258,13 +262,13 @@ impl Registry {
         })
     }
     pub fn by_port(&self, port: u32) -> Option<Route> {
-        self.read(|s| s.find(|m| m.port == port && port != 0).map(|m| m.route()))
+        self.read(|s| s.find(|m| m.port == port && port != 0 && !m.door).map(|m| m.route()))
     }
     pub fn by_dev(&self, dev: u64) -> Option<Route> {
-        self.read(|s| s.find(|m| m.dev == dev && m.claim.is_none()).map(|m| m.route()))
+        self.read(|s| s.find(|m| m.dev == dev && m.claim.is_none() && !m.door).map(|m| m.route()))
     }
     pub fn by_prefix(&self, prefix: &[u8]) -> Option<Route> {
-        self.read(|s| s.find(|m| m.prefix == prefix).map(|m| m.route()))
+        self.read(|s| s.find(|m| m.prefix == prefix && !m.door).map(|m| m.route()))
     }
     pub fn len(&self) -> usize { self.read(|s| s.len()) }
     /// Can `name` be the last name of some mount point?
@@ -356,7 +360,7 @@ impl Registry {
     fn blank(prefix: &[u8], port: u32, fstype: &'static str, mnt_flags: u32, claim: Option<fn(&[u8]) -> bool>) -> Arc<Mount> {
         Arc::new(Mount {
             id: SbId(0), mnt_id: 0, port, dev: 0, fsid: [0; 2], mnt_flags, prefix: prefix.to_vec(), fstype,
-            fs: None, info: None, dcache: None, icache: None, anon: false, claim,
+            fs: None, info: None, dcache: None, icache: None, anon: false, claim, door: false,
         })
     }
     /// Give `m` its numbers: `dev`, or an anonymous one.
@@ -430,6 +434,31 @@ impl Registry {
         r
     }
 
+    /// A further way into the mount served on `port`: paths below `prefix` lead to it too, with its numbers. What is mounted over or
+    /// below the mount's own prefix does not show there, nor the other way round. [`Registry::remove`] takes it away; it has to go
+    /// before the mount does.
+    pub fn add_door(&self, prefix: &[u8], port: u32) -> bool {
+        loop {
+            let Some(old) = self.read(|s| s.iter().find(|m| m.port == port && port != 0 && !m.door).cloned()) else { return false };
+            let mut m = Self::clone_with(&old, prefix.to_vec(), old.mnt_flags); // bounded: PATH_MAX
+            (m.door, m.anon) = (true, false);
+            let m = Arc::new(m);
+            let (_w, cur, new) = self.begin(1);
+            if !cur.iter().any(|x| Arc::ptr_eq(x, &old)) { continue; } // changed meanwhile
+            let new = Self::added(cur, new, m);
+            self.publish(new);
+            return true;
+        }
+    }
+    /// The doors into the mount served on `port`, or all.
+    pub fn doors(&self, port: Option<u32>) -> Vec<Vec<u8>> {
+        self.read(|s| s.iter().filter(|m| m.door && port.is_none_or(|p| m.port == p)).map(|m| m.prefix.clone()).collect())
+    }
+    /// Is a mount attached at or below `prefix` (doors do not count)?
+    pub fn any_below(&self, prefix: &[u8]) -> bool {
+        self.read(|s| s.iter().any(|m| !m.door && m.prefix.starts_with(prefix) && matches!(m.prefix.get(prefix.len()), None | Some(b'/'))))
+    }
+
     /// Drop the mount at `prefix` served on `port`, returning its anonymous minor to the pool.
     pub fn remove(&self, prefix: &[u8], port: u32) -> bool {
         let (mut w, cur, mut new) = self.begin(0);
@@ -464,7 +493,7 @@ impl Registry {
 
     fn clone_with(o: &Mount, prefix: Vec<u8>, mnt_flags: u32) -> Mount {
         Mount { id: o.id, mnt_id: o.mnt_id, port: o.port, dev: o.dev, fsid: o.fsid, mnt_flags, prefix,
-                fstype: o.fstype, fs: o.fs.clone(), info: o.info, dcache: o.dcache.clone(), icache: o.icache.clone(), anon: o.anon, claim: o.claim }
+                fstype: o.fstype, fs: o.fs.clone(), info: o.info, dcache: o.dcache.clone(), icache: o.icache.clone(), anon: o.anon, claim: o.claim, door: o.door }
     }
 
     /// Make the mount at `prefix`/`port` a partial mount that only claims the paths `claim` accepts.
@@ -476,7 +505,7 @@ impl Registry {
     pub fn set_flags(&self, prefix: &[u8], port: u32, mnt_flags: u32) -> bool {
         self.edit(prefix, port, |n| Some(Snapshot::with_room(n)), |o| Self::clone_with(o, o.prefix.clone(), mnt_flags))
     }
-    /// Update the mount flags of every mount served on `port`.
+    /// Update the mount flags of every mount served on `port`, and of the doors into it.
     pub fn set_flags_port(&self, port: u32, mnt_flags: u32) -> bool {
         let (_w, cur, mut new) = self.begin(0);
         let mut hit = false;
@@ -601,6 +630,32 @@ mod tests {
         }
         for (i, p) in paths.iter().step_by(3).enumerate() { if i % 2 == 0 { r.remove(p, i as u32 % 4); } else { r.rename(p, i as u32 % 4, b"/moved"); } }
         check(&r);
+    }
+
+    /// A door leads to its mount by path only, whatever covers the mount's own prefix, and a mount below one place is not below the other.
+    #[test]
+    fn doors() {
+        let r = Registry::new();
+        r.add(b"/", 1, "x", Some(makedev(8, 1)), 0);
+        let a = r.add(b"/a", 2, "x", Some(makedev(8, 2)), 0);
+        assert!(!r.add_door(b"/d/9", 9) && r.add_door(b"/d/2", 2));
+        let port = |p: &[u8]| r.route(p).map(|x| (x.port, x.door));
+        let d = r.route(b"/d/2/x").unwrap();
+        assert_eq!((d.port, d.dev, d.mnt_id, d.plen, d.door), (2, a.dev, a.mnt_id, 4, true));
+        assert!(!r.by_port(2).unwrap().door && !r.by_dev(a.dev).unwrap().door && r.by_prefix(b"/d/2").is_none());
+        r.add(b"/a", 3, "x", None, 0);
+        r.add(b"/a/in", 4, "x", None, 0);
+        assert_eq!((port(b"/a/x"), port(b"/a/in/x"), port(b"/d/2/x"), port(b"/d/2/in/x")), (Some((3, false)), Some((4, false)), Some((2, true)), Some((2, true))));
+        assert!(!r.any_below(b"/d/2"));
+        r.add(b"/d/2/in", 5, "x", None, 0);
+        r.add(b"/d/2", 6, "x", None, 0);
+        assert!(r.any_below(b"/d/2") && r.by_prefix(b"/d/2").unwrap().port == 6);
+        assert_eq!((port(b"/d/2/x"), port(b"/d/2/in/x"), port(b"/a/in/x")), (Some((6, false)), Some((5, false)), Some((4, false))));
+        assert!(r.remove(b"/d/2", 6) && r.rename(b"/a", 2, b"/b") && r.set_flags_port(2, 1));
+        assert_eq!((port(b"/d/2/x"), port(b"/b/x")), (Some((2, true)), Some((2, false))));
+        assert_eq!([b"/d/2/x".as_slice(), b"/b/x"].map(|p| r.route(p).map(|x| x.mnt_flags)), [Some(1); 2]);
+        assert!(r.remove(b"/d/2", 2) && r.by_port(2).is_some());
+        assert_eq!(port(b"/d/2/x"), Some((1, false)));
     }
 
     /// A prepared mount has its numbers and is not found; inserted, it is the first of its name with the same numbers.

@@ -387,7 +387,7 @@ fn open_fd(d: &Domain, kp: KPath, fd: usize, flags: usize, mode: usize) -> Try<i
 pub(super) fn exec(p: &ExecProbe) -> isize {
     if !ll::confined() { return 0; }
     let at = FdPlace {
-        pid: p.key, fd: p.fd, kind: vfs::vfs_get_node_kind(p.key, p.fd), host: open_host_path(p.key, p.fd), mnt: vfs::fd_mnt_rec(p.key, p.fd),
+        pid: p.key, fd: p.fd, kind: vfs::vfs_get_node_kind(p.key, p.fd), host: open_host_path(p.key, p.fd), mnt: vfs::fd_mnt_rec(p.key, p.fd), id: None,
     };
     if let Some(vfs::VnodeKind::MountedFile { port, file_id }) = at.kind {
         if fscore::fast::memfd_name(port, file_id as u64).is_some() { return 0; }
@@ -504,7 +504,8 @@ pub(super) fn rename(olddir: usize, old_ptr: usize, newdir: usize, new_ptr: usiz
 
 /// link. `fd`: it is the open file of this descriptor of the caller that gets the name, not `old_ptr`; `foreign`: that of
 /// another process. Only within one directory, as for [`rename`].
-pub(super) fn link(olddir: usize, old_ptr: usize, fd: Option<usize>, foreign: bool, newdir: usize, new_ptr: usize) -> isize {
+pub(super) fn link(olddir: usize, old_ptr: usize, fd: Option<usize>, foreign: bool, newdir: usize, new_ptr: usize,
+                   seen: &Moves) -> isize {
     let new = match path_of(newdir, new_ptr) { Ok(p) => p, Err(e) => return e };
     if foreign { return EXDEV; }
     let old = if fd.is_some() { Vec::new() } else { match path_of(olddir, old_ptr) { Ok(p) => p, Err(e) => return e } };
@@ -528,6 +529,7 @@ pub(super) fn link(olddir: usize, old_ptr: usize, fd: Option<usize>, foreign: bo
         let held = Held { parent: may_make(d, &n, there.mode)?, object: there.way, ..Held::default() };
         if parent(&o) != parent(&n) { return Err(EXDEV.into()); }
         let (o, n) = (KPath::from_ns(o)?, KPath::from_ns(n)?);
+        if seen.moved(&o, &n) { return Ok(vfs::mnt::moves::VFS_EMOVED as isize); }
         act(&held, || vfs_reply_val(&vfs::handle(&make_vfs_msg(vfs::VFS_LINK, &[o.ptr() as u64, n.ptr() as u64, 0, 0]), current_pid())))
     })
 }

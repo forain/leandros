@@ -184,24 +184,53 @@ def main():
               f"{g3('FDU_RC')} {g3('FDLINK')!r} stray={g3('STRAY')}")
         check("double_mount_alias_cwd_ebusy", g3("CWDB_RC") not in ("", "0") and g3("FDU2_RC") == "0" and g3("FDU3_RC") == "0" and "DONE3" in out3,
               f"{g3('CWDB_RC')} {g3('FDU2_RC')} {g3('FDU3_RC')} {out3.strip()[-200:] if 'DONE3' not in out3 else ''}")
-        # Nothing covers a mount point of a volume that has two (EBUSY; Linux allows it), and a covered volume gets no second one.
-        rc, out4 = drv("run", f"mount -t f2fs /dev/{db} /mnt/sda && echo B > /mnt/sda/who; umount /mnt/sda; "
-                       f"mount -t f2fs /dev/{da} /mnt/sda && echo A > /mnt/sda/who; mount -t f2fs /dev/{da} /mnt/dup; "
-                       "for d in sda dup; do "
-                       f"mount -t f2fs /dev/{db} /mnt/$d 2>/dev/null; a=$?; mount -t tmpfs tmpfs /mnt/$d 2>/dev/null; b=$?; mount --bind /tmp /mnt/$d 2>/dev/null; "
-                       "echo OVER_$d=$a $b $? $(cat /mnt/sda/who) $(cat /mnt/dup/who); done; "
-                       "mount -t tmpfs tmpfs /mnt/sda/in 2>/dev/null || { mkdir -p /mnt/sda/in; mount -t tmpfs tmpfs /mnt/sda/in; }; echo BELOW=$?; umount /mnt/sda/in; rmdir /mnt/sda/in; "
-                       f"umount /mnt/dup; mount -t f2fs /dev/{db} /mnt/sda; echo ONE=$? $(cat /mnt/sda/who); "
-                       f"mount -t f2fs /dev/{da} /mnt/dup 2>/dev/null; echo SECOND=$? $(ls /mnt/dup | wc -l); "
-                       "umount /mnt/sda; echo BACK=$? $(cat /mnt/sda/who); rm -f /mnt/sda/who; "
-                       f"umount /mnt/sda; echo LAST=$? $(grep -c -e /dev/{da} -e /dev/{db} /proc/mounts); echo DONE4", "120", timeout=200)
+        # What is mounted on or below one mount point of a volume does not show at the other, and does not hide the volume there.
+        rc, out4 = drv("run", f"mount -t f2fs /dev/{db} /mnt/sda && echo B > /mnt/sda/who; mkdir -p /mnt/sda/in; umount /mnt/sda; "
+                       f"mount -t f2fs /dev/{da} /mnt/sda && echo A > /mnt/sda/who; mkdir -p /mnt/sda/in; mount -t f2fs /dev/{da} /mnt/dup; "
+                       f"mount -t f2fs /dev/{db} /mnt/sda; echo FIRST=$? $(cat /mnt/sda/who) $(cat /mnt/dup/who); "
+                       "echo viaDup > /mnt/dup/new; echo HID=$(ls /mnt/sda | grep -c new) $(cat /mnt/dup/new); "
+                       "umount /mnt/sda; echo BACK=$? $(cat /mnt/sda/who) $(cat /mnt/sda/new); "
+                       f"mount -t f2fs /dev/{db} /mnt/dup; echo SECOND=$? $(cat /mnt/sda/who) $(cat /mnt/dup/who) $(grep -c ' /mnt/dup ' /proc/mounts); "
+                       "umount /mnt/dup; echo BACK2=$? $(cat /mnt/dup/who); "
+                       f"mount -t f2fs /dev/{db} /mnt/dup/in; echo BELOW=$? $(cat /mnt/dup/in/who) $(ls /mnt/sda/in | wc -l) $(grep -c ' /mnt/dup/in ' /proc/mounts); "
+                       "umount /mnt/dup 2>/dev/null; echo BUSY=$?; umount /mnt/dup/in; echo BELOW2=$? $(ls /mnt/dup/in | wc -l); "
+                       "mount -t tmpfs tmpfs /mnt/dup 2>/dev/null; echo TMP=$? $(cat /mnt/dup/who); "
+                       "mount -t tmpfs tmpfs /mnt/sda; echo TMPA=$? $(ls /mnt/sda | wc -l) $(cat /mnt/dup/who); umount /mnt/sda; "
+                       "ln -s ../sda/who /mnt/dup/up; echo UP=$(cat /mnt/dup/up); "
+                       "cd /mnt/dup/in; echo CWD=$(pwd) $(cat ../who); cd /; "
+                       f"mount -t f2fs /dev/{da} /mnt/sda 2>/dev/null; echo SAME=$?; "
+                       "ls -a / | grep -c leandros-sb; ls /.leandros-sb/vol 2>/dev/null; echo HIDDEN=$?; "
+                       "rm -f /mnt/sda/new /mnt/sda/up /mnt/sda/who; rmdir /mnt/sda/in; umount /mnt/sda; umount /mnt/dup; "
+                       f"echo LAST=$? $(grep -c -e /dev/{da} -e /dev/{db} /proc/mounts); echo DONE4", "120", timeout=200)
         g4 = lambda tag: (re.search(rf"^{tag}=(.*)$", out4, re.M) or [None, ""])[1].strip()
-        for d in ("sda", "dup"):
-            v = g4(f"OVER_{d}").split()
-            check(f"double_mount_not_covered_{d}", len(v) == 5 and "0" not in v[:3] and v[3:] == ["A", "A"], str(v))
-        check("double_mount_mount_below_is_fine", g4("BELOW") == "0", g4("BELOW"))
-        check("covered_volume_gets_no_second_mount", g4("ONE") == "0 B" and re.match(r"[1-9]\d* 0$", g4("SECOND")) is not None and g4("BACK") == "0 A"
-              and g4("LAST") == "0 0" and "DONE4" in out4, f"{g4('ONE')!r} {g4('SECOND')!r} {g4('BACK')!r} {g4('LAST')!r}")
+        for tag, want, name in (("FIRST", "0 B A", "covered_first_mount"), ("HID", "0 viaDup", "covered_first_mount_write"), ("BACK", "0 A viaDup", "uncovered_first_mount"),
+                                ("SECOND", "0 A B 2", "covered_second_mount"), ("BACK2", "0 A", "uncovered_second_mount"), ("BELOW", "0 B 0 1", "mount_below_second"),
+                                ("BELOW2", "0 0", "umount_below_second"), ("TMPA", "0 0 A", "tmpfs_over_first_mount"), ("UP", "A", "link_out_of_second_mount"),
+                                ("CWD", "/mnt/dup/in A", "cwd_in_second_mount"), ("LAST", "0 0", "both_umounted")):
+            check(f"double_mount_{name}", g4(tag) == want, g4(tag))
+        check("double_mount_busy_with_mount_below", g4("BUSY") not in ("", "0"), g4("BUSY"))
+        check("double_mount_tmpfs_over_second_ebusy", re.match(r"[1-9]\d* A$", g4("TMP")) is not None, g4("TMP"))
+        check("double_mount_same_place_ebusy", g4("SAME") not in ("", "0"), g4("SAME"))
+        check("double_mount_door_hidden", g4("HIDDEN") not in ("", "0") and "DONE4" in out4, out4.strip()[-200:])
+        # A task in a mount that stands on a further mount point, descriptors of a further mount, and the flags of the mount that stays.
+        rc, out6 = drv("run", f"mount -t f2fs /dev/{da} /mnt/sda; mkdir -p /mnt/sda/d /mnt/sda/m; echo A > /mnt/sda/who; "
+                       f"mount -t f2fs -o nosuid,nodev,noexec /dev/{da} /mnt/dup; mount -t f2fs /dev/{db} /mnt/dup; mkdir -p /mnt/dup/bd; "
+                       "(cd /mnt/dup/bd && sleep 4) & sleep 1; umount /mnt/dup 2>/dev/null; echo CWDON=$?; wait; rmdir /mnt/dup/bd; umount /mnt/dup; echo CWDOFF=$?; "
+                       "exec 7< /mnt/dup/d; echo DOTS=$(cat /proc/self/fd/7/../who) $(ls -d /proc/self/fd/7/../../dup/d); "
+                       "ls /proc/self/fd/7/../../../.leandros-sb/vol >/dev/null 2>&1; echo HIDFD=$?; "
+                       "exec 8< /mnt/dup/m; mount -t tmpfs tmpfs /proc/self/fd/8; echo FDMNT=$? $(grep -c ' /mnt/dup/m ' /proc/mounts); umount /mnt/dup/m; exec 8<&-; "
+                       f"mount -t f2fs /dev/{db} /mnt/sda; umount /mnt/dup 2>/dev/null; echo HELD=$?; exec 7<&-; umount /mnt/dup; echo FREE=$?; umount /mnt/sda; "
+                       f"mount -t f2fs -o nosuid,nodev,noexec /dev/{da} /mnt/dup; echo x > /mnt/sda/x; "
+                       "echo XDEV=$(ln /mnt/sda/x /mnt/dup/y 2>&1 | grep -ciE 'cross-device|os error 18') $(ls /mnt/dup | grep -c y); "
+                       "umount /mnt/sda; echo STAY=$? $(grep ' /mnt/dup ' /proc/mounts | grep nosuid | grep nodev | grep -c noexec); "
+                       "rm -rf /mnt/dup/d /mnt/dup/m /mnt/dup/who /mnt/dup/x /mnt/dup/y; umount /mnt/dup; echo LAST6=$?; echo DONE6", "120", timeout=200)
+        g6 = lambda tag: (re.search(rf"^{tag}=(.*)$", out6, re.M) or [None, ""])[1].strip()
+        for tag, name in (("CWDON", "covering_mount_cwd_ebusy"), ("HIDFD", "fd_dotdot_door_hidden"), ("HELD", "second_mount_held_while_first_covered")):
+            check(f"double_mount_{name}", g6(tag) not in ("", "0"), g6(tag))
+        for tag, want, name in (("CWDOFF", "0", "covering_mount_umount"), ("DOTS", "A /proc/self/fd/7/../../dup/d", "fd_dotdot"), ("FDMNT", "0 1", "mount_on_fd"),
+                                ("FREE", "0", "second_mount_let_go"), ("STAY", "0 1", "keeps_flags_when_first_goes"), ("LAST6", "0", "last_umount_6")):
+            check(f"double_mount_{name}", g6(tag) == want, g6(tag))
+        check("double_mount_link_exdev", g6("XDEV") == "1 0" and "DONE6" in out6, out6.strip()[-200:])
         # The second mount of a volume has its own flags, from mount(2) and from a remount; the first one keeps its own.
         # mount(8) adds a remount's options to the present ones.
         rc, out5 = drv("run", "o() { echo $(grep \" $1 \" /proc/mounts | cut -d' ' -f4); }; "
@@ -223,6 +252,12 @@ def main():
         # With `bind` as well: the flags of that one mount, nosuid too.
         for tag in ("S_sda", "E_sda", "E_dup"): flags2(tag, set(), True, True)
         flags2("S_dup", {"nosuid"}, True, True)
+        # The first mount is nosuid, the second is not: a set-user-ID program gets the owner's id at the second one only.
+        rc, outs = drv("run", f"mount -t f2fs -o nosuid /dev/{da} /mnt/sda && mount -t f2fs /dev/{da} /mnt/dup; cp /bin/mountopt /mnt/sda/s; "
+                       "chown 0:0 /mnt/sda/s; chmod 4755 /mnt/sda/s; for m in sda dup; do /bin/mountopt as-user /mnt/$m/s; echo SUID_$m=$?; done; "
+                       "rm -f /mnt/sda/s; umount /mnt/dup; umount /mnt/sda; echo DONES", "120", timeout=200)
+        gs = lambda tag: (re.search(rf"^{tag}=(.*)$", outs, re.M) or [None, ""])[1].strip()
+        check("second_mount_own_suid", gs("SUID_sda") == "1" and gs("SUID_dup") == "0" and "DONES" in outs, outs.strip()[-300:])
         check("second_mount_flags_done", "DONE5" in out5, out5.strip()[-200:] if "DONE5" not in out5 else "")
         # Each mount is a mount of its own (card f2fs-double-mount-leftovers): the volume's device number in mountinfo, own
         # flags, `ro` of the volume shown at both, files opened through one keep that one busy and not the other, and the
