@@ -17,3 +17,5 @@ tty-server = { path = "../tty" }
 f2fs-server = { path = "../f2fs" }
 fscore     = { path = "../fscore", features = ["kernel"] }
 boot       = { path = "../../boot" }
+mm         = { path = "../../mm" }
+cputopo    = { path = "../../lib/cputopo" }

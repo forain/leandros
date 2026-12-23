@@ -35,6 +35,7 @@
  *                        under task/<tid>/)
  *   syscall_blocked      its /proc/<pid>/syscall is "nr 0xfd 0x.. x6 0xsp 0xpc"
  *   wchan_syscall_running  a busy child: wchan 0, syscall "running"
+ *   sys_topology         /sys: topology and caches of the CPUs, node 0
  *   sys_listings         /sys: queue folders of disks, numbers of USB devices, SD card
  *   sysctl_files         settings without an effect take only their value; kernel.panic, tcp_keepalive_* work
  *   proc_write_errno     a write to a file of /proc that takes none: EINVAL below a process, EIO above
@@ -428,6 +429,48 @@ static void sys_devices_cpu(void) {
     if (d) closedir(d);
     if (!saw0) { fail(n, "cpu0 not listed"); return; }
     pass(n);
+}
+
+/* The topology, cache and node files: every CPU is among its own siblings, shares its first cache with itself, and node 0 has all. */
+static int in_list(const char *s, long n) {
+    while (*s) {
+        char *e; long a = strtol(s, &e, 10), b = a;
+        if (e == s) return 0;
+        if (*e == '-') b = strtol(e + 1, &e, 10);
+        if (n >= a && n <= b) return 1;
+        s = *e == ',' ? e + 1 : e;
+        if (*s == '\n') return 0;
+    }
+    return 0;
+}
+static void sys_topology(void) {
+    const char *n = "sys_topology";
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    char p[160], b[512];
+    int bad = 0;
+#define TOPO_READ(...) (snprintf(p, sizeof p, __VA_ARGS__), memset(b, 0, sizeof b), read_whole(p, b, sizeof b - 1))
+#define TOPO_BAD(...) do { printf("  %s: '%s' ", p, b); printf(__VA_ARGS__); printf("\n"); bad++; } while (0)
+    for (long c = 0; c < cpus; c++) {
+        static const char *lists[] = { "thread_siblings_list", "core_cpus_list", "cluster_cpus_list", "core_siblings_list", "package_cpus_list" };
+        for (int i = 0; i < 5; i++)
+            if (TOPO_READ("/sys/devices/system/cpu/cpu%ld/topology/%s", c, lists[i]) <= 0 || !in_list(b, c)) TOPO_BAD("without CPU %ld", c);
+        static const char *ids[] = { "physical_package_id", "core_id" };
+        for (int i = 0; i < 2; i++)
+            if (TOPO_READ("/sys/devices/system/cpu/cpu%ld/topology/%s", c, ids[i]) <= 0 || b[0] < '0' || b[0] > '9') TOPO_BAD("is no number");
+        if (TOPO_READ("/sys/devices/system/cpu/cpu%ld/cache/index0/level", c) > 0) {
+            if (b[0] < '1' || b[0] > '7') TOPO_BAD("is no level");
+            if (TOPO_READ("/sys/devices/system/cpu/cpu%ld/cache/index0/shared_cpu_list", c) <= 0 || !in_list(b, c)) TOPO_BAD("without CPU %ld", c);
+        }
+        snprintf(p, sizeof p, "/sys/devices/system/node/node0/cpu%ld/topology", c); b[0] = 0;
+        if (access(p, F_OK)) TOPO_BAD("%s", strerror(errno));
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/node0/cpulist", c);
+        if (access(p, F_OK)) TOPO_BAD("%s", strerror(errno));
+    }
+    if (TOPO_READ("/sys/devices/system/node/node0/cpulist") <= 0 || !in_list(b, 0) || !in_list(b, cpus - 1)) TOPO_BAD("does not have every CPU");
+    if (TOPO_READ("/sys/devices/system/node/node0/meminfo") <= 0 || !strstr(b, "Node 0 MemTotal:")) TOPO_BAD("has no MemTotal");
+    if (TOPO_READ("/sys/devices/system/node/online") <= 0 || b[0] != '0') TOPO_BAD("without node 0");
+    if (TOPO_READ("/sys/kernel/mm/transparent_hugepage/enabled") <= 0 || !strchr(b, '[')) TOPO_BAD("has no choice");
+    if (bad) fail(n, "%d wrong", bad); else pass(n);
 }
 
 static void sysstat_whole(void) {
@@ -3583,6 +3626,7 @@ int main(int argc, char **argv) {
 
     status_groups();
     sys_devices_cpu();
+    sys_topology();
     sysstat_whole();
     sysstat_subrows();
     lstat_magic();

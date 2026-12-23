@@ -64,6 +64,41 @@ fn usb_remove(bus: u8, port: u8, route: u32, address: u8) -> i32 {
     0
 }
 
+/// Place and caches of every CPU: each CPU's own CPUID.
+#[cfg(target_arch = "x86_64")]
+fn cpu_topology(_: &boot::BootInfo) -> alloc::vec::Vec<cputopo::Cpu> {
+    (0..sched::active_cpu_count()).map(arch_x86_64::cpus::topology).collect()
+}
+
+/// Place and caches of every CPU: the PPTT of ACPI, or the device tree. Where they don't name the caches, `CLIDR_EL1` at
+/// least says which there are.
+#[cfg(target_arch = "aarch64")]
+fn cpu_topology(bi: &boot::BootInfo) -> alloc::vec::Vec<cputopo::Cpu> {
+    use alloc::vec::Vec;
+    let ids: Vec<u64> = (0..sched::active_cpu_count()).map(|i| arch_aarch64::smp::mpidr_of(i).unwrap_or(u64::MAX)).collect();
+    let mut uids = alloc::vec![u32::MAX; ids.len()];
+    // SAFETY: the ACPI tables stay mapped at the HHDM; `find_table` checked the signature.
+    let pptt = unsafe {
+        boot::acpi::for_each_madt_cpu(bi.rsdp_addr, bi.hhdm_offset, &mut |c| {
+            if c.kind != boot::acpi::MADT_GICC { return; }
+            if let Some(i) = ids.iter().position(|&m| m == c.id & 0xff_00ff_ffff) { uids[i] = c.uid; }
+        });
+        boot::acpi::find_table(bi.rsdp_addr, bi.hhdm_offset, b"PPTT").and_then(|t| {
+            let len = core::ptr::read_unaligned(t.add(4) as *const u32) as usize;
+            (36..1 << 20).contains(&len).then(|| core::slice::from_raw_parts(t, len))
+        })
+    };
+    let mut v = pptt.and_then(|t| cputopo::pptt::cpus(t, &uids))
+        // SAFETY: the recorded tree stays mapped.
+        .or_else(|| unsafe { boot::device_tree::recorded_dtb() }.and_then(|t| cputopo::dt::cpus(t, &ids)))
+        .unwrap_or_else(|| (0..ids.len()).map(cputopo::Cpu::unknown).collect());
+    let clidr: u64;
+    // SAFETY: a read of an ID register.
+    unsafe { core::arch::asm!("mrs {}, clidr_el1", out(reg) clidr, options(nomem, nostack)); }
+    for (i, c) in v.iter_mut().enumerate() { if c.caches.is_empty() { c.caches = cputopo::clidr(i, clidr); } }
+    v
+}
+
 pub fn init_task_main(boot_info: &boot::BootInfo) {
     serial_print_str("[INIT] Kernel init task starting\n");
     // Hardware watchdog first (lane pisdmisc): a hang in any later bring-up resets the Pi.
@@ -241,6 +276,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     // sysfs: the synthetic tree (fscore::synth) at /sys, replacing the staged-on-disk skeleton.
     {
         sysfs_server::kern::TEST_ATTR.store(crate::boot_cmdline().map_or(false, |c| c.split_ascii_whitespace().any(|w| w == "sysfs.test=1")), core::sync::atomic::Ordering::Relaxed);
+        sysfs_server::cpu::set(cpu_topology(boot_info));
         let r = sysfs_server::mount(cfg!(feature = "rpi5"));
         if r != 0 { serial_print_str("[sysfs] mount failed\n"); }
     }

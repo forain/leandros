@@ -147,7 +147,6 @@ pub fn build(s: &Arc<Synth>, rpi5: bool) {
     attach(s, "devices/cpu", "/sys/devices/cpu", &[]);
     attach(s, "dev/char", "/sys/dev/char", &["226:0", "226:128"]);
     attach(s, "dev/block", "/sys/dev/block", &[]);
-    attach(s, "devices/system/cpu", "/sys/devices/system/cpu", &[]);
     attach(s, "firmware/acpi/tables", "/sys/firmware/acpi/tables", &[]);
     attach(s, &card, &format!("/sys/{card}"), &["uevent", "dev", "device", "subsystem"]);
     crate::thermal::build(s); // class/{thermal,hwmon}, devices/virtual/{thermal,hwmon} (thermal core registry)

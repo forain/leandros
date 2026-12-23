@@ -41,6 +41,7 @@ members = [
     "lib/nfs4",
     "lib/instsetup",
     "lib/mntopts",
+    "lib/cputopo",
     "lib/modconf",
     "lib/kmod-abi",
     "lib/kmod-fs",
