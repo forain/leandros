@@ -6872,8 +6872,9 @@ fn backing_link(backing: &[u8]) -> Result<Vec<u8>, i32> {
     // and a strict-links filesystem answers VFS_ELINKRACE for a link the
     // namespace walk left unresolved, so every such path was ELOOP in a
     // mount namespace (flatpak's Mesa: drmGetDeviceFromDevId found no device).
-    // (/dev/shm is a tmpfs like /tmp: nobody but the walk that asks here follows its links.)
-    if backing.starts_with(b"/proc") || backing.starts_with(b"/dev") && !is_tmp_path(backing) { return Err(-22); }
+    // The links of /dev (/dev/fd, /dev/disk/by-label) and of what is mounted below it are followed here too: nobody else does.
+    // Only /dev/stdin, stdout and stderr are opened by their names (`std_alias`).
+    if alias::under(backing, b"/proc") || matches!(backing, b"/dev/stdin" | b"/dev/stdout" | b"/dev/stderr") { return Err(-22); }
     let mut p = backing.to_vec();
     p.push(0);
     // (Most targets are short, and PATH_MAX holds every one.)
@@ -6885,6 +6886,14 @@ fn backing_link(backing: &[u8]) -> Result<Vec<u8>, i32> {
         if (n as usize) < room { out.truncate(n as usize); return Ok(out); }
     }
     Err(-36)
+}
+/// [`backing_readlink`] of `dir`/name on the way of a walk: EACCES when it is a link in a directory the caller may not search. (A
+/// mounted file system asks for that itself, the tmpfs pool tells everybody.) `dir`: a backing path without links, "" is "/".
+fn link_on_way(dir: &[u8], link: &[u8]) -> Result<Option<Vec<u8>>, i32> {
+    match backing_readlink(link) {
+        Some(_) if is_tmp_path(link) && !may_search(if dir.is_empty() { b"/" } else { dir }) => Err(-13),
+        t => Ok(t),
+    }
 }
 /// The target of the link at a backing path, up to `max` bytes; None when there is no link.
 fn readlink_at(backing: &[u8], max: usize) -> Option<Vec<u8>> {
@@ -6939,7 +6948,10 @@ pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
         let x = match mnt::translate(ns, &cur) { Some(x) => x, None => return Ok(None) };
         // A bind root swapped for a link must fail before that link is followed.
         bindpin_verify(ns, x.mnt_id)?;
-        if let Some(mut t) = backing_readlink(&x.backing) {
+        // (The root of a mount is not in the directory its source is in.)
+        let up = if x.ns_prefix_len == cur.len() { 0 } else { x.backing.iter().rposition(|&b| b == b'/').unwrap_or(0) };
+        let t = if up == 0 { backing_readlink(&x.backing) } else { link_on_way(&x.backing[..up], &x.backing)? };
+        if let Some(mut t) = t {
             if x.flags & mnt::MNT_NOSYMFOLLOW != 0 { return Err(-40); }
             let mut link = true;
             if last {
@@ -7383,7 +7395,8 @@ fn walk_links_strict(start: &[u8], rel: &[u8], o: &mnt::Outside, follow: bool, h
         // walk through a mount tree can translate.
         if proc_magic_hop(&cur) { return Err(-40); }
         if todo.is_empty() && !follow { break; }
-        if let Some(mut t) = backing_readlink(&cur) {
+        let t = if host { backing_readlink(&cur) } else { link_on_way(&cur[..save], &cur)? };
+        if let Some(mut t) = t {
             if o.nosymfollow { return Err(-40); }
             // (With `host` nobody follows: it is about a name that was recorded.)
             let link = host || !todo.is_empty() || link_follow_check(if save == 0 { b"/" } else { &cur[..save] }, &cur, &mut t)?;

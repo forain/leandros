@@ -1123,6 +1123,46 @@ fn links_in_tmpfs(t: &mut T) {
     um(&a);
 }
 
+/// Links in a mount namespace of its own: those in /dev and in a mount below it lead somewhere, and a link is followed only by who may
+/// search the directory it is in.
+fn links_in_ns(t: &mut T) {
+    let c = d("c");
+    let (link, dir) = ("/dev/mo-link", "/dev/mo-dir");
+    let to = format!("{c}/to");
+    let shut = d("shut");
+    let ok = fs::create_dir_all(&to).is_ok() && fs::write(format!("{to}/f"), "to").is_ok() && fs::create_dir(&shut).is_ok()
+        && std::os::unix::fs::symlink(&to, format!("{shut}/l")).is_ok() && fs::set_permissions(&shut, fs::Permissions::from_mode(0o700)).is_ok()
+        && std::os::unix::fs::symlink(&to, link).is_ok() && fs::create_dir(dir).is_ok();
+    let is_to = |p: String| fs::read_to_string(p).is_ok_and(|s| s == "to");
+    let in_ns = |f: &dyn Fn() -> i32| in_child(|| if en(unsafe { unshare(0x20000) }) != 0 { 100 } else { f() });
+    let r = in_ns(&|| !is_to(format!("{link}/f")) as i32);
+    t.check("mo_ns_dev_link", ok && r == 0, (ok, r));
+    let r = in_ns(&|| {
+        let Ok(f) = fs::File::open(format!("{to}/f")) else { return 2 };
+        !is_to(format!("/dev/fd/{}", f.as_raw_fd())) as i32
+    });
+    t.check("mo_ns_dev_fd", ok && r == 0, r);
+    let r = in_ns(&|| {
+        if en(unsafe { mount(cs("none").as_ptr(), cs(dir).as_ptr(), cs("tmpfs").as_ptr(), 0, std::ptr::null()) }) != 0 { return 2; }
+        if std::os::unix::fs::symlink(&to, format!("{dir}/l")).is_err() { return 3; }
+        let r = !is_to(format!("{dir}/l/f")) as i32;
+        um(dir);
+        r
+    });
+    t.check("mo_ns_dev_mount_link", ok && r == 0, r);
+    let r = in_ns(&|| {
+        if !is_to(format!("{shut}/l/f")) { return 2; }
+        let gone = unsafe { setgroups(0, std::ptr::null()) == 0 && setgid(1000) == 0 && setuid(1000) == 0 };
+        if !gone { return 3; }
+        fs::read(format!("{shut}/l/f")).err().map_or(0, errno_of)
+    });
+    t.check("mo_ns_link_dir_rights", ok && r == 13, r);
+    let _ = fs::remove_file(link);
+    let _ = fs::remove_dir(dir);
+    let _ = fs::remove_dir_all(&to);
+    let _ = fs::remove_dir_all(&shut);
+}
+
 /// A link counts for the mount where it leads.
 fn links_lead(t: &mut T) {
     let (a, b, c) = (d("a"), d("b"), d("c"));
@@ -1705,6 +1745,7 @@ fn main() {
     links_lead(&mut t);
     links_in_tmp(&mut t);
     links_in_tmpfs(&mut t);
+    links_in_ns(&mut t);
     proc_flags(&mut t);
     overlay(&mut t);
     f2fs_again(&mut t);
