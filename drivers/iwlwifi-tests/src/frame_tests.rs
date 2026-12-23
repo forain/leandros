@@ -581,9 +581,138 @@ fn ccmp_pn_parse() {
     assert_eq!(ccmp_pn(&f[24..30]), None);
 }
 
+fn eapol_payload() -> Vec<u8> {
+    vec![0xaa, 0xaa, 0x03, 0, 0, 0, 0x88, 0x8e, 2, 3, 0, 1, 2]
+}
+
+/// The guard of an encrypted link after the handshake: a pairwise key and group key 1.
+fn keyed() -> RxGuard {
+    let mut g = RxGuard::new(BSSID, OWN, true);
+    g.pairwise_key();
+    g.group_key(1);
+    g
+}
+
+/// A frame of the AP in the clear.
+fn clear_frame(a1: &[u8; 6], tid: Option<u8>, payload: &[u8]) -> Vec<u8> {
+    let mut f = data_hdr(if tid.is_some() { 0x0288 } else { 0x0208 }, a1, &BSSID, &PEER);
+    if let Some(t) = tid { f.extend_from_slice(&[t, 0]); }
+    f.extend_from_slice(payload);
+    f
+}
+
+const BC: [u8; 6] = [0xff; 6];
+
+#[test]
+fn encrypted_link_takes_only_eapol_in_the_clear() {
+    let mut early = RxGuard::new(BSSID, OWN, true); // associated, no keys yet
+    let mut late = keyed();
+    for g in [&mut early, &mut late] {
+        for tid in [None, Some(0), Some(6)] {
+            assert_eq!(g.check(&clear_frame(&OWN, tid, &eapol_payload()), false), Ok(()));
+            assert_eq!(g.check(&clear_frame(&OWN, tid, &msdu_payload()), false), Err(RxReject::Unprotected));
+            assert_eq!(g.check(&clear_frame(&BC, tid, &msdu_payload()), false), Err(RxReject::Unprotected));
+            assert_eq!(g.check(&clear_frame(&BC, tid, &eapol_payload()), false), Err(RxReject::Unprotected));
+            assert_eq!(g.check(&clear_frame(&PEER, tid, &eapol_payload()), false), Err(RxReject::Foreign));
+            // Too short for an EtherType.
+            assert_eq!(g.check(&clear_frame(&OWN, tid, &eapol_payload()[..7]), false), Err(RxReject::Unprotected));
+        }
+        // The EtherType alone does not make it EAPOL: another LLC header, an A-MSDU.
+        let mut p = eapol_payload();
+        p[0] = 0xab;
+        assert_eq!(g.check(&clear_frame(&OWN, None, &p), false), Err(RxReject::Unprotected));
+        assert_eq!(g.check(&clear_frame(&OWN, Some(0x80), &eapol_payload()), false), Err(RxReject::Unprotected));
+        assert_eq!(g.check(&amsdu_frame(), false), Err(RxReject::Unprotected));
+        // Marked encrypted, but the hardware did not decrypt it.
+        assert_eq!(g.check(&rx_frame(&OWN, 1, false, 1, 0, None), false), Err(RxReject::NoKey));
+        assert_eq!(g.check(&rx_frame(&BC, 1, false, 1, 1, None), false), Err(RxReject::NoKey));
+    }
+}
+
+#[test]
+fn encrypted_frames_need_the_key_of_their_kind() {
+    let mut g = RxGuard::new(BSSID, OWN, true);
+    assert_eq!(g.check(&rx_frame(&OWN, 1, false, 1, 0, None), true), Err(RxReject::NoKey));
+    assert_eq!(g.check(&rx_frame(&BC, 1, false, 1, 1, None), true), Err(RxReject::NoKey));
+    g.pairwise_key();
+    assert_eq!(g.check(&rx_frame(&OWN, 2, false, 2, 0, None), true), Ok(()));
+    assert_eq!(g.check(&rx_frame(&BC, 2, false, 2, 1, None), true), Err(RxReject::NoKey));
+    g.group_key(1);
+    assert_eq!(g.check(&rx_frame(&BC, 3, false, 3, 1, None), true), Ok(()));
+    // Unicast with a group key, a group frame with the pairwise one, a key that is not there.
+    assert_eq!(g.check(&rx_frame(&OWN, 4, false, 4, 1, None), true), Err(RxReject::NoKey));
+    assert_eq!(g.check(&rx_frame(&BC, 4, false, 4, 0, None), true), Err(RxReject::NoKey));
+    assert_eq!(g.check(&rx_frame(&BC, 4, false, 4, 2, None), true), Err(RxReject::NoKey));
+    // Encrypted EAPOL (a group key handshake) passes like any other frame.
+    let mut f = rx_frame(&OWN, 5, false, 5, 0, None);
+    f[38..40].copy_from_slice(&[0x88, 0x8e]);
+    assert_eq!(g.check(&f, true), Ok(()));
+    // Reported as decrypted without the Protected bit or without a cipher header.
+    let mut f = rx_frame(&OWN, 6, false, 6, 0, None);
+    f[1] &= !0x40;
+    assert_eq!(g.check(&f, true), Err(RxReject::NoKey));
+    let mut f = rx_frame(&OWN, 7, false, 7, 0, None);
+    f[27] &= !0x20;
+    assert_eq!(rx_key_id(&f), None);
+    assert_eq!(g.check(&f, true), Err(RxReject::Malformed));
+}
+
+#[test]
+fn group_rekey_keeps_both_keys_and_the_pairwise_one() {
+    let mut g = keyed();
+    assert_eq!(g.check(&rx_frame(&BC, 1, false, 50, 1, None), true), Ok(()));
+    g.group_key(2);
+    // The AP changes over when every station has the new key.
+    assert_eq!(g.check(&rx_frame(&BC, 2, false, 51, 1, None), true), Ok(()));
+    assert_eq!(g.check(&rx_frame(&BC, 3, false, 1, 2, None), true), Ok(()));
+    assert_eq!(g.check(&rx_frame(&OWN, 4, false, 9, 0, None), true), Ok(()));
+    assert_eq!(g.check(&rx_frame(&BC, 5, false, 1, 2, None), true), Err(RxReject::Replay));
+}
+
+#[test]
+fn open_network_takes_clear_frames_only() {
+    let mut g = RxGuard::new(BSSID, OWN, false);
+    for a1 in [OWN, BC] {
+        assert_eq!(g.check(&clear_frame(&a1, None, &msdu_payload()), false), Ok(()));
+        assert_eq!(g.check(&clear_frame(&a1, Some(3), &msdu_payload()), false), Ok(()));
+    }
+    assert_eq!(g.check(&amsdu_frame(), false), Ok(()));
+    assert_eq!(g.check(&rx_frame(&OWN, 1, false, 1, 0, None), false), Err(RxReject::NoKey));
+    assert_eq!(g.check(&rx_frame(&OWN, 1, false, 1, 0, None), true), Err(RxReject::NoKey));
+}
+
+#[test]
+fn eapol_is_for_our_address_only() {
+    let g = keyed();
+    assert!(g.eapol_for_us(&eth_frame(&OWN, &BSSID, [0x88, 0x8e], &[1])));
+    assert!(!g.eapol_for_us(&eth_frame(&PEER, &BSSID, [0x88, 0x8e], &[1])));
+    assert!(!g.eapol_for_us(&eth_frame(&BC, &BSSID, [0x88, 0x8e], &[1])));
+    assert!(!g.eapol_for_us(&eth_frame(&OWN, &BSSID, [0x08, 0x00], &[1])));
+}
+
+#[test]
+fn amsdu_subframes_are_checked() {
+    let count = |f: &[u8]| { let mut n = 0; amsdu_to_ethernet(f, 0, 0, &mut |_| n += 1); n };
+    let good = amsdu_frame();
+    assert_eq!(count(&good), 2);
+    let second = 26 + 28; // 14 + 8 + 6 bytes, already a multiple of 4
+    assert_eq!(good[second..second + 6], OWN);
+    // A subframe for a group is fine, one for another station spoils all of them.
+    let mut f = good.clone();
+    f[second..second + 6].copy_from_slice(&BC);
+    assert_eq!(count(&f), 2);
+    f[second..second + 6].copy_from_slice(&PEER);
+    assert_eq!(count(&f), 0);
+    // A plain MSDU with the A-MSDU bit; a group addressed A-MSDU.
+    assert_eq!(count(&clear_frame(&OWN, Some(0x80), &msdu_payload())), 0);
+    let mut f = good.clone();
+    f[4..10].copy_from_slice(&BC);
+    assert_eq!(count(&f), 0);
+}
+
 #[test]
 fn guard_drops_retransmitted_duplicate() {
-    let mut g = RxGuard::new(BSSID, OWN);
+    let mut g = keyed();
     assert_eq!(g.check(&rx_frame(&OWN, 10, false, 1, 0, None), true), Ok(()));
     // The AP missed our ACK and sent it again: same seq, Retry set.
     assert_eq!(g.check(&rx_frame(&OWN, 10, true, 1, 0, None), true), Err(RxReject::Duplicate));
@@ -595,7 +724,7 @@ fn guard_drops_retransmitted_duplicate() {
 
 #[test]
 fn guard_replay_protection() {
-    let mut g = RxGuard::new(BSSID, OWN);
+    let mut g = keyed();
     assert_eq!(g.check(&rx_frame(&OWN, 1, false, 100, 0, None), true), Ok(()));
     // A stale frame (lower or equal PN, different seq so not a duplicate).
     assert_eq!(g.check(&rx_frame(&OWN, 2, false, 100, 0, None), true), Err(RxReject::Replay));
@@ -609,19 +738,19 @@ fn guard_replay_protection() {
     assert_eq!(g.check(&rx_frame(&bc, 7, false, 5, 1, None), true), Ok(()));
     assert_eq!(g.check(&rx_frame(&bc, 8, false, 5, 1, None), true), Err(RxReject::Replay));
     // A rekey restarts the counter of that key index only.
-    g.reset_key(1);
+    g.group_key(1);
     assert_eq!(g.check(&rx_frame(&bc, 9, false, 1, 1, None), true), Ok(()));
     assert_eq!(g.check(&rx_frame(&OWN, 10, false, 101, 0, None), true), Err(RxReject::Replay));
-    // Unprotected frames (EAPOL before the keys) carry no PN.
+    // An EAPOL frame in the clear carries no PN.
     let mut f = data_hdr(0x0208, &OWN, &BSSID, &PEER);
     f[22..24].copy_from_slice(&(20u16 << 4).to_le_bytes());
-    f.extend(msdu_payload());
+    f.extend(eapol_payload());
     assert_eq!(g.check(&f, false), Ok(()));
 }
 
 #[test]
 fn guard_address_and_fragment_filters() {
-    let mut g = RxGuard::new(BSSID, OWN);
+    let mut g = keyed();
     // Another station's unicast, or another BSS.
     assert_eq!(g.check(&rx_frame(&PEER, 1, false, 1, 0, None), true), Err(RxReject::Foreign));
     let mut f = rx_frame(&OWN, 1, false, 1, 0, None);
