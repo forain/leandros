@@ -261,7 +261,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         serial_print_str("\n");
     }
     static DISK_OPS: vfs_server::block::DiskOps = vfs_server::block::DiskOps {
-        disk_count: || drivers::blkdev::device_count(),
+        disk_slots: || drivers::blkdev::device_count(),
+        disk_at: |slot| drivers::blkdev::id_at(slot),
         // Names, parents and sizes straight from the registry (no I/O): the
         // VFS mirrors every disk and kernel-scanned partition, including ones
         // a USB disk registers long after boot.
@@ -284,7 +285,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             special: d.special,
             ident: nvme_ident(&d),
         }),
-        removed_gen: || drivers::blkdev::removed_generation(),
+        registry_gen: || drivers::blkdev::registry_generation(),
         busy: |i| drivers::blkdev::busy_range(i),
         busy_hits: |i, off, len| drivers::blkdev::busy_hits(i, off, len),
         part_add: |i, pno, start, bytes| drivers::blkdev::part_add(i, pno, start, bytes).is_ok(),

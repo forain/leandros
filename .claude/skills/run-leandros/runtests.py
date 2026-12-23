@@ -1105,6 +1105,7 @@ SUITES = {
     "uartgap": ["host:uartgaptest.py"],
     "usbstall": ["host:usbstalltest.py"],
     "usbunplug": ["host:usbunplugtest.py"],
+    "usbmany": ["host:usbunplugtest.py many"],  # block registry slots are reused: 60 plug-ins of a stick with two partitions
     # slow group: each boots its own VM and takes 2-6 min (too slow for regress,
     # which stays ~10 min); gate with `--suite slow` (box: regress2.sh <ref> <arch> --suite slow).
     # Per-suite timeouts live in HOST_TIMEOUTS.

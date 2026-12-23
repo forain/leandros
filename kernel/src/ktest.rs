@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 23] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
+const EXTRA: [&str; 24] = ["mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -101,6 +101,7 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "mkwrite" => t_mkwrite(),
             "blkbatch" => t_blkbatch(),
             "blkfua" => t_blkfua(),
+            "blkreuse" => t_blkreuse(),
             "pinrace" => t_pinrace(),
             "kvalow" => t_kvalow(),
             "kmodflush" => t_kmodflush(),
@@ -3722,6 +3723,50 @@ impl drivers::blockdev::BlockDevice for MockNative {
         if flags & WRITE_PREFLUSH != 0 { self.0.do_flush()?; }
         self.0.put(lba, buf, flags & WRITE_FUA != 0, flags & WRITE_FUA != 0)
     }
+}
+
+/// `ktest=blkreuse`: a disk with two partitions is plugged in and out far more often than either block
+/// registry has slots. Every round it gets its nodes, and an index of an earlier round never works again.
+fn t_blkreuse() -> T {
+    use drivers::blkdev;
+    use vfs_server::block;
+    const ROUNDS: usize = 400;
+    let mut t = T::new("blkreuse");
+    let dev: &'static MockPlain = alloc::boxed::Box::leak(alloc::boxed::Box::new(MockPlain(MockCore::new(128))));
+    let sec = alloc::vec![0x5Au8; 512];
+    let mut old: Vec<usize> = Vec::new();
+    let (mut names, mut done) = (None, 0);
+    for round in 0..ROUNDS {
+        let d = match blkdev::register(dev) {
+            Ok(d) => d,
+            Err(drivers::blockdev::BlkErr::Unsupported) => { t.skip("no runtime block registry on this build (SD-card facade)"); return t; }
+            Err(e) => { t.check(false, &format!("round {}: register: {:?}", round, e)); break; }
+        };
+        let (Ok(p1), Ok(p2)) = (blkdev::part_add(d, 1, 8 * 512, 16 * 512), blkdev::part_add(d, 2, 32 * 512, 64 * 512)) else {
+            t.check(false, &format!("round {}: partitions added", round)); break;
+        };
+        let paths = blkdev::family_paths(d);
+        let first: &Vec<&'static str> = names.get_or_insert_with(|| paths.clone());
+        let nodes: Vec<Option<u16>> = paths.iter().map(|p| block::lookup_dev_node(p.as_bytes())).collect();
+        let good = [d, p1, p2].iter().all(|i| !old.contains(i))
+            && paths.len() == 3 && paths.iter().all(|p| first.contains(p))
+            && nodes.iter().all(|n| n.is_some())
+            && blkdev::io_stats(p1)[2] == 0
+            && blkdev::raw_write(p1, 0, &sec, false) && blkdev::io_stats(p1)[2] == 1
+            && blkdev::part_indices(d).len() == 2
+            && blkdev::lookup_name(&paths[0][5..]).is_some();
+        if !good { t.check(false, &format!("round {}: disk {} parts {} {} paths {:?} nodes {:?} writes {}", round, d, p1, p2, paths, nodes, blkdev::io_stats(p1)[2])); break; }
+        blkdev::remove_disk(d);
+        // The old indices are dead now and stay so when their slots have new owners.
+        for i in [d, p1, p2] { old.push(i); }
+        let dead = old.iter().all(|&i| !blkdev::raw_write(i, 0, &sec, false) && blkdev::describe(i).map_or(true, |x| x.gone))
+            && blkdev::remove_disk(old[0]) == 0
+            && paths.iter().all(|p| block::lookup_dev_node(p.as_bytes()).is_none());
+        if !dead { t.check(false, &format!("round {}: an old index or node still works", round)); break; }
+        done += 1;
+    }
+    t.check(done == ROUNDS, &format!("{} of {} plug-ins", done, ROUNDS));
+    t
 }
 
 /// `ktest=blkfua`: `blkdev::raw_write_flags` and the owned write fence, on memory disks with a volatile

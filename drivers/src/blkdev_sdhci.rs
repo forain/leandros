@@ -180,7 +180,9 @@ pub fn write_blocks(dev_idx: usize, blk: u64, buf: &[u8]) -> bool {
 }
 
 /// Nothing is ever unplugged on this build (see `remove_disk`).
-pub fn removed_generation() -> usize { 0 }
+pub fn registry_generation() -> usize { device_count() }
+/// Index of the entry in slot `slot`: here they are the same.
+pub fn id_at(slot: usize) -> Option<usize> { (slot < device_count()).then_some(slot) }
 
 /// `blk.rw=` policy: the SD facade has no per-disk write policy (boot FAT is read-only by construction).
 pub fn set_rw_list(_cmdline: &str) {}

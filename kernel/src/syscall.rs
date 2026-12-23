@@ -11487,7 +11487,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     const MS_RDONLY: usize = 1;
     // Source forms: `/dev/root` (resolved now — see blkdev::resolve_root),
     // `/dev/<registry name>` (vdb, sda2, …), `LABEL=`/`PARTUUID=`, or a bare
-    // registry index.
+    // registry slot number.
     let dev_idx = if source_str == "/dev/root" {
         match drivers::blkdev::resolve_root(crate::boot_cmdline(), crate::boot_disk()) {
             Ok(i) => {
@@ -11521,13 +11521,13 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
             Some(i) => i,
             None => return Err(-6), // ENXIO, as an out-of-range /dev/vdX always was
         }
-    } else if let Ok(idx) = source_str.parse::<usize>() {
-        idx
+    } else if let Ok(slot) = source_str.parse::<usize>() {
+        match drivers::blkdev::id_at(slot) { Some(i) => i, None => return Err(-6) } // ENXIO
     } else {
         return Err(-22); // EINVAL
     };
 
-    if dev_idx >= drivers::blkdev::device_count() {
+    if drivers::blkdev::describe(dev_idx).map_or(true, |d| d.gone) {
         return Err(-6); // ENXIO
     }
 
@@ -12935,7 +12935,8 @@ const BLKDEV_INFO_SIZE: usize = 24;
 
 fn sys_blkdev_info(index: usize, out_ptr: usize) -> isize {
     if !validate_user_buf(out_ptr, BLKDEV_INFO_SIZE) { return -14; } // EFAULT
-    let info = match drivers::blkdev::info(index) {
+    // User space counts slots (SYS_BLKDEV_COUNT of them); an empty one is ENODEV.
+    let info = match drivers::blkdev::id_at(index).and_then(drivers::blkdev::info) {
         Some(i) => i,
         None => return -19, // ENODEV
     };
@@ -12951,8 +12952,8 @@ fn sys_blkdev_info(index: usize, out_ptr: usize) -> isize {
 }
 
 fn sys_blkdev_name(index: usize, out_ptr: usize) -> isize {
-    let d = match drivers::blkdev::describe(index) {
-        Some(d) if !d.gone => d,
+    let d = match drivers::blkdev::id_at(index).and_then(drivers::blkdev::describe) {
+        Some(d) => d,
         _ => return -19, // ENODEV (never registered, or unplugged)
     };
     let name = d.name();

@@ -38,6 +38,7 @@ use spin::Mutex;
 pub use crate::blockdev::{
     is_f2fs_block0, parse_root_arg, BlkBuf, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
 };
+use crate::blockdev::{entry_id, id_slot};
 use crate::partscan::{self, PartType, PartUuid, Table};
 use crate::pci::{serial_debug as log, serial_debug_dec as log_dec};
 
@@ -50,9 +51,9 @@ struct Entry {
     dev: &'static dyn BlockDevice,
     name: [u8; NAME_MAX],
     nlen: u8,
-    /// `/dev/<name>`, leaked once at registration (entries are permanent).
+    /// `/dev/<name>` (`intern_path`).
     path: &'static str,
-    parent: Option<u16>,
+    parent: Option<u32>,
     pno: u32,
     /// First sector within `dev` (0 for a whole disk).
     start: u64,
@@ -68,10 +69,14 @@ struct Entry {
     class: &'static str,
     ordinal: u16,
     removable: bool,
-    /// The device was unplugged (lane usbunplug): the index stays taken
-    /// (open files keep naming it, and fail with EIO), but it no longer has
-    /// a name, I/O or geometry.
+    /// The device was unplugged (lane usbunplug): open files that still name the entry fail with
+    /// EIO, and it no longer has a name, I/O or geometry. Its slot may be given to a new entry.
     gone: bool,
+    /// The index callers know this entry by: `blockdev::entry_id(slot, generation)`. An index
+    /// whose slot was given to another entry since no longer matches and finds nothing.
+    id: u32,
+    /// `REG_GEN` when it was retired: the slot retired longest ago is reused first.
+    retired: usize,
 }
 
 impl Entry {
@@ -80,29 +85,46 @@ impl Entry {
 
 struct Registry {
     e: [Option<Entry>; MAX_ENTRIES],
+    /// Slots ever used (high-water mark).
     n: usize,
 }
 
 static REG: Mutex<Registry> = Mutex::new(Registry { e: [None; MAX_ENTRIES], n: 0 });
-/// Published entry count; an index below it always names a filled slot.
+/// Published `Registry::n`: a slot below it always holds an entry (perhaps a retired one).
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Per-entry I/O accounting for `/proc/diskstats`: [read ios, read sectors,
 /// write ios, write sectors], sectors in 512-byte units. Counted on success.
+/// Counted per slot; `IO_BASE` holds what a slot had counted when its present entry took it.
 static IO_STATS: crate::iostats::IoStats<MAX_ENTRIES> = crate::iostats::IoStats::new();
+static IO_BASE: Mutex<[([u64; crate::iostats::NSTAT], u64); MAX_ENTRIES]> = Mutex::new([([0; crate::iostats::NSTAT], 0); MAX_ENTRIES]);
+/// Slot of index `idx`, for `IO_STATS`.
+#[inline]
+fn st(idx: usize) -> usize { id_slot::<MAX_ENTRIES>(idx) }
 
 /// Run one device request under the entry's `/proc/diskstats` accounting.
 #[inline]
 fn timed(dev_idx: usize, write: bool, bytes: usize, f: impl FnOnce() -> bool) -> bool {
     let k = if write { crate::iostats::Kind::Write } else { crate::iostats::Kind::Read };
-    IO_STATS.timed(dev_idx, k, bytes, f)
+    IO_STATS.timed(st(dev_idx), k, bytes, f)
 }
 
 /// Writes of entry `dev_idx` absorbed into another request by [`Batch`].
-pub fn io_write_merges(dev_idx: usize) -> u64 { IO_STATS.merges(dev_idx) }
+pub fn io_write_merges(dev_idx: usize) -> u64 {
+    if get_any(dev_idx).is_none() { return 0; }
+    IO_STATS.merges(st(dev_idx)).saturating_sub(IO_BASE.lock()[st(dev_idx)].1)
+}
 
 /// See [`crate::iostats::NSTAT`] for the layout; entry `dev_idx`.
-pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] { IO_STATS.get(dev_idx) }
+pub fn io_stats(dev_idx: usize) -> [u64; crate::iostats::NSTAT] {
+    if get_any(dev_idx).is_none() { return [0; crate::iostats::NSTAT]; }
+    let mut v = IO_STATS.get(st(dev_idx));
+    let base = IO_BASE.lock()[st(dev_idx)].0;
+    for (i, (v, b)) in v.iter_mut().zip(base).enumerate() {
+        if i != crate::iostats::IN_FLIGHT { *v = v.saturating_sub(b); } // a gauge, not a counter
+    }
+    v
+}
 /// Serializes whole registrations (a disk plus its partition scan). `REG`
 /// alone only makes each `push` atomic: two disks registering at once (an
 /// NVMe namespace and a USB stick, each from its own probe thread) used to
@@ -117,52 +139,107 @@ fn get(idx: usize) -> Option<Entry> {
 
 /// [`get`], including entries whose device was unplugged.
 fn get_any(idx: usize) -> Option<Entry> {
-    if idx >= COUNT.load(Ordering::Acquire) { return None; }
-    REG.lock().e.get(idx).copied().flatten()
+    if id_slot::<MAX_ENTRIES>(idx) >= COUNT.load(Ordering::Acquire) { return None; }
+    REG.lock().entry(idx).copied()
 }
 
-/// Bumped whenever an entry goes away (lane usbunplug): the VFS mirror
-/// rescans when it changes.
-static REMOVED_GEN: AtomicUsize = AtomicUsize::new(0);
+impl Registry {
+    /// The entry known by index `idx`: none when its slot belongs to a later entry.
+    fn entry(&self, idx: usize) -> Option<&Entry> {
+        self.e[id_slot::<MAX_ENTRIES>(idx)].as_ref().filter(|e| e.id as usize == idx)
+    }
+    fn entry_mut(&mut self, idx: usize) -> Option<&mut Entry> {
+        self.e[id_slot::<MAX_ENTRIES>(idx)].as_mut().filter(|e| e.id as usize == idx)
+    }
+    /// Entries with a device, in slot order.
+    fn live(&self) -> impl Iterator<Item = &Entry> {
+        self.e[..self.n].iter().flatten().filter(|e| !e.gone)
+    }
+}
 
-pub fn removed_generation() -> usize { REMOVED_GEN.load(Ordering::Acquire) }
+/// Index of the live entry in slot `slot` (`0..device_count()`): how to walk the registry. A walk
+/// that must see every entry of a disk may not assume that partitions follow it.
+pub fn id_at(slot: usize) -> Option<usize> {
+    if slot >= COUNT.load(Ordering::Acquire) { return None; }
+    REG.lock().e[slot].filter(|e| !e.gone).map(|e| e.id as usize)
+}
+
+/// Indices of every live entry, in slot order.
+fn live_ids() -> alloc::vec::Vec<usize> {
+    (0..device_count()).filter_map(id_at).collect()
+}
+
+/// Bumped whenever an entry appears or goes away: the VFS mirror rescans when it changes.
+static REG_GEN: AtomicUsize = AtomicUsize::new(0);
+
+pub fn registry_generation() -> usize { REG_GEN.load(Ordering::Acquire) }
+
+/// Tell the desktop (NETLINK_KOBJECT_UEVENT, subsystem `block`) that `e` appeared, changed or went
+/// away. DEVPATH is where the entry is in /sys. Callers hold `REGISTER` (it keeps the order), not `REG`.
+fn uevent(action: &str, e: &Entry) {
+    let name = core::str::from_utf8(e.name()).unwrap_or("?");
+    // The numbers the VFS gives the node (`vfs_server::block`): 16 minors per disk.
+    let major = match e.class { "nvme" => 259, "sd" => 8, "mmcblk" => 179, _ => 254 };
+    let mut props = alloc::vec![
+        ("SUBSYSTEM", alloc::string::String::from("block")),
+        ("MAJOR", alloc::format!("{}", major)),
+        ("MINOR", alloc::format!("{}", e.ordinal as u32 * 16 + e.pno)),
+        ("DEVNAME", alloc::string::String::from(name)),
+        ("DEVTYPE", alloc::string::String::from(if e.parent.is_some() { "partition" } else { "disk" })),
+    ];
+    if e.parent.is_some() { props.push(("PARTN", alloc::format!("{}", e.pno))); }
+    ipc::uevent::emit(action, &alloc::format!("/class/block/{}", name), &props);
+}
+
+/// Mark `e` as gone. The caller holds `REG`.
+fn retire(e: &mut Entry) {
+    e.gone = true;
+    e.retired = REG_GEN.fetch_add(1, Ordering::AcqRel);
+}
 
 /// Retire disk `idx` and its partitions after the device was unplugged.
-/// Indices are never reused, so an open file that still names one of them
-/// fails every request (EIO) instead of reaching a different disk. The
-/// device object itself stays alive (drivers leak it). Returns the number
-/// of entries retired.
+/// An index never names a second entry (only its slot is reused, `entry_id`),
+/// so an open file, mount or module that still holds one of them fails every
+/// request (EIO) instead of reaching a different disk. The device object
+/// itself stays alive (drivers leak it). Returns the number of entries retired.
 pub fn remove_disk(idx: usize) -> usize {
     let _g = REGISTER.lock();
+    // Partitions first, as on Linux.
+    let mut out: alloc::vec::Vec<(usize, Entry)> = live_parts(idx);
+    if let Some(e) = get(idx) { out.push((idx, e)); }
     let mut t = REG.lock();
-    let n = t.n;
-    let mut k = 0;
-    for (i, slot) in t.e[..n].iter_mut().enumerate() {
-        if let Some(e) = slot {
-            if !e.gone && (i == idx || e.parent.map(|p| p as usize) == Some(idx)) {
-                e.gone = true;
-                k += 1;
-            }
-        }
-    }
+    for &(i, _) in &out { if let Some(e) = t.entry_mut(i) { retire(e); } }
     drop(t);
-    REMOVED_GEN.fetch_add(1, Ordering::AcqRel);
-    k
+    for (_, e) in &out { uevent("remove", e); }
+    out.len()
 }
 
 /// `/dev/<name>` of disk `idx` and of its live partitions (a mount names one of them).
 pub fn family_paths(idx: usize) -> alloc::vec::Vec<&'static str> {
     let t = REG.lock();
-    t.e[..t.n].iter().enumerate().filter_map(|(i, s)| {
-        let e = s.as_ref()?;
-        (!e.gone && (i == idx || e.parent.map(|p| p as usize) == Some(idx))).then_some(e.path)
-    }).collect()
+    t.live().filter(|e| e.id as usize == idx || e.parent.map(|p| p as usize) == Some(idx)).map(|e| e.path).collect()
 }
 
-fn leak_path(name: &[u8]) -> &'static str {
-    let mut s = alloc::string::String::from("/dev/");
-    s.push_str(core::str::from_utf8(name).unwrap_or("?"));
-    alloc::boxed::Box::leak(s.into_boxed_str())
+/// `/dev/<name>` for good. Each name is stored once however often a disk of that name comes back.
+/// None: no memory. Callers hold `REGISTER`, not `REG`.
+fn intern_path(name: &[u8]) -> Option<&'static str> {
+    static PATHS: Mutex<alloc::vec::Vec<&'static str>> = Mutex::new(alloc::vec::Vec::new());
+    let name = core::str::from_utf8(name).unwrap_or("?");
+    if let Some(p) = PATHS.lock().iter().copied().find(|p| p.strip_prefix("/dev/") == Some(name)) { return Some(p); }
+    let mut s = alloc::string::String::new();
+    s.try_reserve_exact(5 + name.len()).ok()?;
+    s.push_str("/dev/");
+    s.push_str(name);
+    // Only registrations add names and REGISTER lets one at a time in: nobody else grows the list now.
+    let mut grown: alloc::vec::Vec<&'static str> = alloc::vec::Vec::new();
+    let len = PATHS.lock().len();
+    if len == PATHS.lock().capacity() { grown.try_reserve_exact(len * 2 + 16).ok()?; }
+    let p: &'static str = s.leak();
+    let mut l = PATHS.lock();
+    if grown.capacity() != 0 { grown.extend_from_slice(&l); core::mem::swap(&mut *l, &mut grown); }
+    l.push(p);
+    drop(l); // the old list is freed after the lock
+    Some(p)
 }
 
 fn push_dec(out: &mut [u8; NAME_MAX], mut n: usize, v: u32) -> Option<usize> {
@@ -175,25 +252,25 @@ fn push_dec(out: &mut [u8; NAME_MAX], mut n: usize, v: u32) -> Option<usize> {
     Some(n)
 }
 
-/// Append an entry under the lock, naming it there (so two concurrent
-/// registrations of the same class cannot draw the same letter).
+/// Name an entry and put it into a slot: a fresh one, else the one retired longest ago. The caller
+/// holds `REGISTER`, so nobody else adds an entry between the two holds of `REG` and no two
+/// registrations of a class draw the same letter.
 fn push(mut e: Entry) -> Result<usize, BlkErr> {
-    let mut t = REG.lock();
-    if t.n >= MAX_ENTRIES { return Err(BlkErr::Full); }
+    let t = REG.lock();
     let mut name = [0u8; NAME_MAX];
     let nlen = match e.parent {
         None => {
             // Lowest ordinal no live disk of the class holds: a stick that
             // is unplugged and plugged back in gets its old name again.
-            let taken = |o: usize| t.e[..t.n].iter().flatten()
-                .any(|x| !x.gone && x.parent.is_none() && x.class == e.class && x.ordinal as usize == o);
+            let taken = |o: usize| t.live()
+                .any(|x| x.parent.is_none() && x.class == e.class && x.ordinal as usize == o);
             let ord = (0..).find(|&o| !taken(o)).unwrap_or(0);
             e.ordinal = ord as u16;
             if let Some(fixed) = e.dev.disk_name() {
                 // The driver names the disk itself (`nvme0n1`).
                 let f = fixed.as_bytes();
                 if f.is_empty() || f.len() > NAME_MAX - 3 { return Err(BlkErr::Unsupported); }
-                if t.e[..t.n].iter().flatten().any(|x| !x.gone && x.name() == f) { return Err(BlkErr::Unsupported); }
+                if t.live().any(|x| x.name() == f) { return Err(BlkErr::Unsupported); }
                 name[..f.len()].copy_from_slice(f);
                 f.len()
             } else {
@@ -211,7 +288,7 @@ fn push(mut e: Entry) -> Result<usize, BlkErr> {
             }
         }
         Some(p) => {
-            let parent = t.e[p as usize].ok_or(BlkErr::NoDevice)?;
+            let parent = *t.entry(p as usize).filter(|p| !p.gone).ok_or(BlkErr::NoDevice)?;
             let pn = parent.name();
             let mut n = pn.len();
             name[..n].copy_from_slice(pn);
@@ -226,12 +303,20 @@ fn push(mut e: Entry) -> Result<usize, BlkErr> {
     };
     e.name = name;
     e.nlen = nlen as u8;
-    e.path = leak_path(&name[..nlen]);
-    let idx = t.n;
-    t.e[idx] = Some(e);
-    t.n += 1;
+    let slots = t.e.iter().map(|s| s.as_ref().map(|e| (e.gone, e.retired)));
+    let slot = crate::blockdev::pick_slot(slots, registry_generation()).ok_or(BlkErr::Full)?;
+    e.id = entry_id::<MAX_ENTRIES>(slot, t.e[slot].map(|old| old.id));
+    drop(t);
+    e.path = intern_path(&name[..nlen]).ok_or(BlkErr::Full)?;
+    // The slot's counters go on from the last owner: remember where this entry starts.
+    let base = (IO_STATS.get(slot), IO_STATS.merges(slot));
+    IO_BASE.lock()[slot] = base;
+    let mut t = REG.lock();
+    t.e[slot] = Some(e);
+    t.n = t.n.max(slot + 1);
     COUNT.store(t.n, Ordering::Release);
-    Ok(idx)
+    REG_GEN.fetch_add(1, Ordering::AcqRel);
+    Ok(e.id as usize)
 }
 
 fn add_disk(dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
@@ -254,7 +339,7 @@ fn add_disk(dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
         class: dev.name_class(),
         ordinal: 0,
         removable: dev.removable(),
-        gone: false,
+        gone: false, id: 0, retired: 0,
     })?;
     if let Some(e) = get(idx) {
         log("[BLK] ");
@@ -286,7 +371,7 @@ fn scan_partitions(idx: usize) {
             BootDisk::Gpt(disk_guid)
         }
     };
-    if let Some(Some(slot)) = REG.lock().e.get_mut(idx) { slot.disk_id = Some(disk_id); }
+    if let Some(e) = REG.lock().entry_mut(idx) { e.disk_id = Some(disk_id); }
     for p in res.parts {
         if !push_part(idx, &e, &p) { break; }
     }
@@ -301,7 +386,7 @@ fn push_part(idx: usize, e: &Entry, p: &partscan::Partition) -> bool {
         name: [0; NAME_MAX],
         nlen: 0,
         path: "",
-        parent: Some(idx as u16),
+        parent: Some(idx as u32),
         pno: p.pno,
         start: p.start_lba,
         nsectors: p.num_lbas,
@@ -313,7 +398,7 @@ fn push_part(idx: usize, e: &Entry, p: &partscan::Partition) -> bool {
         class: e.class,
         ordinal: 0,
         removable: e.removable,
-        gone: false,
+        gone: false, id: 0, retired: 0,
     });
     match r {
         Ok(pi) => {
@@ -338,9 +423,7 @@ fn push_part(idx: usize, e: &Entry, p: &partscan::Partition) -> bool {
 /// Live partition entries of whole disk `idx`: (registry index, entry).
 fn live_parts(idx: usize) -> alloc::vec::Vec<(usize, Entry)> {
     let t = REG.lock();
-    t.e[..t.n].iter().enumerate()
-        .filter_map(|(i, e)| e.filter(|e| !e.gone && e.parent == Some(idx as u16)).map(|e| (i, e)))
-        .collect()
+    t.live().filter(|e| e.parent == Some(idx as u32)).map(|e| (e.id as usize, *e)).collect()
 }
 
 /// Registry index of partition `pno` of whole disk `disk`.
@@ -367,23 +450,22 @@ pub fn part_add(disk: usize, pno: u32, start_bytes: u64, bytes: u64) -> Result<u
         if o.pno == pno || (start < o.start + o.nsectors && o.start < start + n) { return Err(BlkErr::Unsupported); }
     }
     let aligned = start_bytes % BLOCK as u64 == 0;
-    push(Entry {
-        dev: e.dev, name: [0; NAME_MAX], nlen: 0, path: "", parent: Some(disk as u16), pno,
+    let i = push(Entry {
+        dev: e.dev, name: [0; NAME_MAX], nlen: 0, path: "", parent: Some(disk as u32), pno,
         start, nsectors: n, ss: e.ss, aligned, ptype: None, partuuid: None, disk_id: None,
-        class: e.class, ordinal: 0, removable: e.removable, gone: false,
-    })
+        class: e.class, ordinal: 0, removable: e.removable, gone: false, id: 0, retired: 0,
+    })?;
+    if let Some(e) = get(i) { uevent("add", &e); }
+    Ok(i)
 }
 
-/// BLKPG DEL_PARTITION at runtime: the name stops resolving. The index stays
-/// taken (indices are never reused).
+/// BLKPG DEL_PARTITION at runtime: the name stops resolving, the index is dead.
 pub fn part_del(disk: usize, pno: u32) -> bool {
     let _g = REGISTER.lock();
-    let mut t = REG.lock();
-    let n = t.n;
-    for slot in t.e[..n].iter_mut().flatten() {
-        if !slot.gone && slot.parent == Some(disk as u16) && slot.pno == pno { slot.gone = true; return true; }
-    }
-    false
+    let Some((i, e)) = live_parts(disk).into_iter().find(|(_, e)| e.pno == pno) else { return false };
+    if let Some(e) = REG.lock().entry_mut(i) { retire(e); }
+    uevent("remove", &e);
+    true
 }
 
 /// BLKRRPART at runtime: re-read whole disk `idx`'s table and make the
@@ -397,9 +479,9 @@ pub fn rescan(idx: usize) -> Result<(), BlkErr> {
     let dev = e.dev;
     let res = partscan::scan(e.ss, e.nsectors, |lba, buf| dev.read_sectors(lba, buf).is_ok());
     if let Table::Gpt { disk_guid, .. } = res.table {
-        if let Some(Some(slot)) = REG.lock().e.get_mut(idx) { slot.disk_id = Some(BootDisk::Gpt(disk_guid)); }
+        if let Some(slot) = REG.lock().entry_mut(idx) { slot.disk_id = Some(BootDisk::Gpt(disk_guid)); }
     } else if let Table::Mbr { disk_sig } = res.table {
-        if let Some(Some(slot)) = REG.lock().e.get_mut(idx) { slot.disk_id = Some(BootDisk::Mbr(disk_sig)); }
+        if let Some(slot) = REG.lock().entry_mut(idx) { slot.disk_id = Some(BootDisk::Mbr(disk_sig)); }
     }
     let mut kept = alloc::vec::Vec::new();
     for (i, o) in live_parts(idx) {
@@ -407,18 +489,20 @@ pub fn rescan(idx: usize) -> Result<(), BlkErr> {
             Some(p) => {
                 kept.push(p.pno);
                 if o.partuuid.is_none() {
-                    if let Some(Some(slot)) = REG.lock().e.get_mut(i) {
+                    if let Some(slot) = REG.lock().entry_mut(i) {
                         slot.partuuid = Some(p.uuid);
                         slot.ptype = Some(p.ptype);
                     }
                 }
             }
-            None => { if let Some(Some(slot)) = REG.lock().e.get_mut(i) { slot.gone = true; } }
+            None => { if let Some(slot) = REG.lock().entry_mut(i) { retire(slot); } uevent("remove", &o); }
         }
     }
     for p in res.parts.iter().filter(|p| !kept.contains(&p.pno)) {
         if !push_part(idx, &e, p) { return Err(BlkErr::Full); }
+        if let Some((_, e)) = live_parts(idx).into_iter().find(|(_, e)| e.pno == p.pno) { uevent("add", &e); }
     }
+    uevent("change", &e);
     Ok(())
 }
 
@@ -429,14 +513,16 @@ pub fn rescan(idx: usize) -> Result<(), BlkErr> {
 /// Callable at any time after `init()` from thread context (it performs I/O:
 /// sector 0, the GPT headers and the GPT entry array). The device must live
 /// forever — a hot-plug driver typically `Box::leak`s its device object. The
-/// returned index and the indices of its partitions are permanent; partitions
-/// follow the disk at the next indices, in table order: registrations are
-/// serialized, so a concurrent one waits instead of interleaving. Errors:
-/// `Unsupported` sector size, or `Full` registry.
+/// returned index and the indices of its partitions name these entries for
+/// good, but say nothing about each other: partitions take free slots, which
+/// need not follow the disk's (`part_indices` finds them). Registrations are
+/// serialized. Errors: `Unsupported` sector size, or `Full` registry.
 pub fn register(dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
     let _g = REGISTER.lock();
     let idx = add_disk(dev)?;
     scan_partitions(idx);
+    if let Some(e) = get(idx) { uevent("add", &e); }
+    for (_, e) in live_parts(idx) { uevent("add", &e); }
     Ok(idx)
 }
 
@@ -472,6 +558,7 @@ fn locate(e: &Entry, blk: u64, len: usize) -> Option<u64> {
     e.start.checked_add(lba)
 }
 
+/// Slots ever used; `id_at` gives the index of the entry in each.
 pub fn device_count() -> usize { COUNT.load(Ordering::Acquire) }
 
 /// Read one 4096-byte block from device `dev_idx` at logical block `blk`.
@@ -541,9 +628,9 @@ fn policy_ro(idx: usize) -> bool {
     if let Some(BootDisk::Gpt(g)) = d.disk_id {
         if rw_listed("disk:", &PartUuid::Gpt(g)) { return false; }
     }
-    let n = device_count();
-    let governed = d.class == "nvme" || (0..n).any(|i| get(i).map_or(false, |x| x.parent == Some(di as u16)
-        && x.partuuid.map_or(false, |u| rw_listed("partuuid=", &u))));
+    // RW_LIST inside REG: nothing takes them the other way round.
+    let governed = d.class == "nvme" || REG.lock().live().any(|x| x.parent == Some(di as u32)
+        && x.partuuid.map_or(false, |u| rw_listed("partuuid=", &u)));
     if !governed { return false; }
     match e.partuuid {
         Some(u) if e.parent.is_some() => !rw_listed("partuuid=", &u),
@@ -729,10 +816,10 @@ pub fn rw_pages(dev_idx: usize, write: bool, blk: u64, pages: &[u64]) -> ZcRes {
     if !write { sched::note_block_read(); }
     let epoch = e.dev.dma_epoch();
     let k = if write { crate::iostats::Kind::Write } else { crate::iostats::Kind::Read };
-    let t0 = IO_STATS.begin(dev_idx);
+    let t0 = IO_STATS.begin(st(dev_idx));
     let r = e.dev.rw_pages(write, lba, pages);
     // NoZc: nothing was submitted, so it is not a request.
-    IO_STATS.end(dev_idx, k, len, t0, matches!(r, Some(Ok(()))));
+    IO_STATS.end(st(dev_idx), k, len, t0, matches!(r, Some(Ok(()))));
     match r {
         None => ZcRes::NoZc,
         Some(Ok(())) => ZcRes::Done,
@@ -831,11 +918,11 @@ impl<'a> Batch<'a> {
             // One io per request, the bytes summed into the first (the batch is timed as a whole by
             // the caller; per-request latency is not tracked here).
             let k = crate::iostats::Kind::Write;
-            let t = IO_STATS.begin(self.idx);
-            IO_STATS.end(self.idx, k, b as usize, t, true);
-            for _ in 1..n { let t = IO_STATS.begin(self.idx); IO_STATS.end(self.idx, k, 0, t, true); }
+            let t = IO_STATS.begin(st(self.idx));
+            IO_STATS.end(st(self.idx), k, b as usize, t, true);
+            for _ in 1..n { let t = IO_STATS.begin(st(self.idx)); IO_STATS.end(st(self.idx), k, 0, t, true); }
         }
-        if m != 0 { IO_STATS.account_merges(self.idx, m); }
+        if m != 0 { IO_STATS.account_merges(st(self.idx), m); }
         self.accounted = c;
     }
     /// Submit what is queued and wait for all of it (a flush issued after this covers it).
@@ -873,7 +960,7 @@ impl Drop for Batch<'_> {
 pub fn flush(dev_idx: usize) -> bool {
     let _io = io_enter();
     match get(dev_idx) {
-        Some(e) => IO_STATS.timed(dev_idx, crate::iostats::Kind::Flush, 0, || e.dev.flush().is_ok()),
+        Some(e) => IO_STATS.timed(st(dev_idx), crate::iostats::Kind::Flush, 0, || e.dev.flush().is_ok()),
         None => false,
     }
 }
@@ -924,8 +1011,8 @@ fn disk_of(idx: usize) -> Option<usize> {
 /// The registry entry whose PARTUUID is `id`; two matches are `Ambiguous`.
 fn resolve_partuuid(id: &str) -> Result<usize, RootErr> {
     let t = REG.lock();
-    crate::blockdev::pick_unique((0..t.n)
-        .filter(|&i| t.e[i].and_then(|e| e.partuuid).map_or(false, |u| u.matches(id))))
+    crate::blockdev::pick_unique(t.live()
+        .filter(|e| e.partuuid.map_or(false, |u| u.matches(id))).map(|e| e.id as usize))
 }
 
 /// Resolve a mount source given by identity rather than name:
@@ -940,7 +1027,7 @@ pub fn resolve_source(spec: &str, cmdline: Option<&str>, boot: Option<BootDisk>)
     }
     let label = spec.strip_prefix("LABEL=")?;
     let mut cands: alloc::vec::Vec<usize> =
-        (0..device_count()).filter(|&i| f2fs_label_is(i, label)).collect();
+        live_ids().into_iter().filter(|&i| f2fs_label_is(i, label)).collect();
     if cands.len() > 1 {
         let root_disk = resolve_root(cmdline, boot).ok().and_then(disk_of);
         let on_root: alloc::vec::Vec<usize> =
@@ -987,11 +1074,11 @@ pub fn find_log_partition(boot: Option<BootDisk>) -> Option<usize> {
     let t = REG.lock();
     let mut found = None;
     let mut count = 0;
-    for (i, e) in t.e[..t.n].iter().enumerate() {
-        let e = match e { Some(e) => e, None => continue };
+    for e in t.live() {
+        let i = e.id as usize;
         match (e.parent, e.ptype) {
             (Some(p), Some(pt)) if pt.is_log() => {
-                let pd = t.e[p as usize].and_then(|d| d.disk_id);
+                let pd = t.entry(p as usize).and_then(|d| d.disk_id);
                 match boot {
                     Some(b) => if pd == Some(b) { return Some(i); },
                     None => { count += 1; found = Some(i); }
@@ -1045,17 +1132,17 @@ pub fn raw_read_batch(idx: usize, reqs: &mut [(u64, &mut [u8])]) -> bool {
             None => return false,
         }
     }
-    let t0 = IO_STATS.begin(idx);
+    let t0 = IO_STATS.begin(st(idx));
     let res = e.dev.submit_batch(&mut b);
     let mut all = true;
     for (i, (r, (_, buf))) in res.iter().zip(reqs.iter()).enumerate() {
         // The batch is in flight as a whole: the first completion closes the
         // begin, the rest are begun and ended in place (zero-width).
-        if i > 0 { IO_STATS.begin(idx); }
-        IO_STATS.end(idx, crate::iostats::Kind::Read, buf.len(), t0, r.is_ok());
+        if i > 0 { IO_STATS.begin(st(idx)); }
+        IO_STATS.end(st(idx), crate::iostats::Kind::Read, buf.len(), t0, r.is_ok());
         if !r.is_ok() { all = false; }
     }
-    if res.is_empty() { IO_STATS.end(idx, crate::iostats::Kind::Read, 0, t0, false); }
+    if res.is_empty() { IO_STATS.end(st(idx), crate::iostats::Kind::Read, 0, t0, false); }
     all && res.len() == reqs.len()
 }
 
@@ -1066,7 +1153,7 @@ pub fn raw_write(idx: usize, byte_off: u64, buf: &[u8], panic_path: bool) -> boo
     let e = if panic_path {
         // The registry lock may be held by the panicking CPU.
         let t = match REG.try_lock() { Some(t) => t, None => return false };
-        match t.e.get(idx).copied().flatten() { Some(e) => e, None => return false }
+        match t.entry(idx).copied() { Some(e) => e, None => return false }
     } else {
         match get(idx) { Some(e) => e, None => return false }
     };
@@ -1155,7 +1242,7 @@ pub fn flush_all_disks() -> (usize, usize) {
 pub fn flush_all_disks_tally() -> crate::flush_logic::FlushTally {
     use crate::flush_logic::{FlushResult, FlushTally};
     let mut t = FlushTally::default();
-    for i in 0..device_count() {
+    for i in (0..device_count()).filter_map(id_at) {
         let e = match get(i) { Some(e) => e, None => continue };
         if e.parent.is_some() || e.dev.read_only() { continue; }
         t.add(match e.dev.flush() {
@@ -1242,7 +1329,8 @@ pub fn pm_thaw() -> Result<alloc::string::String, alloc::string::String> {
 /// Registry index of `name` (`"vdb"`, `"sda2"`; no `/dev/` prefix).
 pub fn lookup_name(name: &str) -> Option<usize> {
     let t = REG.lock();
-    t.e[..t.n].iter().position(|e| e.map_or(false, |e| !e.gone && e.name() == name.as_bytes()))
+    let i = t.live().find(|e| e.name() == name.as_bytes()).map(|e| e.id as usize);
+    i
 }
 
 /// `/dev/<name>` of entry `idx` (`"/dev/?"` when there is none).
@@ -1294,7 +1382,7 @@ static NO_HINT_WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// No match is `NotFound`: the disk may still be enumerating.
 fn resolve_root_label(label: &str) -> Result<usize, RootErr> {
     let mut cands: alloc::vec::Vec<usize> =
-        (0..device_count()).filter(|&i| f2fs_label_is(i, label)).collect();
+        live_ids().into_iter().filter(|&i| f2fs_label_is(i, label)).collect();
     if cands.len() > 1 {
         let vd: alloc::vec::Vec<usize> = cands.iter().copied()
             .filter(|&i| get(i).map_or(false, |e| e.parent.is_none() && e.class == "vd")).collect();
@@ -1442,9 +1530,8 @@ fn resolve_root_inner(cmdline: Option<&str>, boot: Option<BootDisk>) -> Result<u
     }
 
     // Snapshot, then probe for magic with the lock dropped.
-    let n = device_count();
     let mut cands: alloc::vec::Vec<(usize, Entry)> = alloc::vec::Vec::new();
-    for i in 0..n {
+    for i in live_ids() {
         if let Some(e) = get(i) {
             // The home volume is f2fs too, on the same stick as the root:
             // it must never be taken for the root.
