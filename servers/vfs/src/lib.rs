@@ -6220,13 +6220,20 @@ fn backing_readlink(backing: &[u8]) -> Option<Vec<u8>> {
 /// anchored at the namespace root). Returns the resolved namespace path, its
 /// backing path and the final mount id; `None` when the namespace has no
 /// tree. Namespace-0 tasks never come here.
-pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, floor: &[u8])
-    -> Result<Option<(Vec<u8>, Vec<u8>, u32)>, i32>
+///
+/// `ns` may be another namespace than the caller's (a path below one of its directories). As on Linux an absolute link
+/// leads to the caller's own root from there, so the namespace the path ends in is returned too, first; `None` also when
+/// that is namespace 0.
+pub fn ns_resolve_links(mut ns: sched::ns::NsId, ns_path: &[u8], follow: bool)
+    -> Result<Option<(sched::ns::NsId, Vec<u8>, Vec<u8>, u32)>, i32>
 {
-    // `floor` is the caller's chroot prefix in namespace space ("/" or "" when
-    // not chrooted): an absolute link body re-anchors there and `..` never
+    let own = sched::current_mntns();
+    let jail = sched::current_root_arc();
+    // `floor` is the caller's chroot prefix in namespace space (empty when
+    // not chrooted, and in a foreign tree): an absolute link body re-anchors there and `..` never
     // climbs above it (Linux path_walk root semantics).
-    let floor: &[u8] = if floor.len() <= 1 { &[] } else { floor.strip_suffix(b"/").unwrap_or(floor) };
+    let root: &[u8] = match jail.as_deref() { Some(r) if r.len() > 1 => r.strip_suffix(b"/").unwrap_or(r), _ => &[] };
+    let mut floor: &[u8] = if ns == own { root } else { &[] };
     let mut todo: Vec<Vec<u8>> = ns_path.split(|&c| c == b'/').filter(|c| !c.is_empty())
         .map(|c| c.to_vec()).collect();
     todo.reverse();
@@ -6252,14 +6259,21 @@ pub fn ns_resolve_links(ns: sched::ns::NsId, ns_path: &[u8], follow: bool, floor
             hops += 1;
             if hops > SYMLINK_MAX_HOPS { return Err(-40); }
             cur.truncate(save);
-            if t.first() == Some(&b'/') { cur.clear(); cur.extend_from_slice(floor); }
+            if t.first() == Some(&b'/') {
+                if ns != own {
+                    if own == 0 { return Ok(None); }
+                    (ns, floor) = (own, root);
+                }
+                cur.clear();
+                cur.extend_from_slice(floor);
+            }
             for comp in t.split(|&b| b == b'/').filter(|c| !c.is_empty()).rev() { todo.push(comp.to_vec()); }
         }
     }
     if cur.is_empty() { cur.push(b'/'); }
     let x = match mnt::translate(ns, &cur) { Some(x) => x, None => return Ok(None) };
     bindpin_verify(ns, x.mnt_id)?;
-    Ok(Some((cur, x.backing, x.mnt_id)))
+    Ok(Some((ns, cur, x.backing, x.mnt_id)))
 }
 
 /// `(st_dev, st_ino)` of backing path `root`, `None` when it cannot be stat'ed.
@@ -6364,25 +6378,28 @@ fn rewrite_one(msg: &mut Message, spec: Option<(usize, bool)>, buf: &mut Vec<u8>
             // Unflagged ns-0 mount (carried only for identity): resolve as usual.
             if hf != 0 { return Ok(()); }
         } else {
-        let ns = sched::current_mntns();
-        if ns != 0 { sched::set_strict_links(true); }
-        let jail = sched::current_root_arc();
-        let floor: &[u8] = jail.as_deref().unwrap_or(b"/");
-        let rr = ns_resolve_links(ns, &cx.ns_path, follow, floor);
-        if let Some((nsp, backing, mid)) = rr? {
+        // The tree the path is in: that of another namespace below one of its directories.
+        let foreign = cx.ns.filter(|&n| n != sched::current_mntns());
+        let ns = foreign.unwrap_or_else(sched::current_mntns);
+        if sched::current_mntns() != 0 { sched::set_strict_links(true); }
+        let rr = ns_resolve_links(ns, &cx.ns_path, follow)?;
+        // That namespace is gone, and with it the flags of the mount.
+        if rr.is_none() && foreign.is_some() && mnt::translate(ns, &cx.ns_path).is_none() { return Err(-2); }
+        if let Some((end, nsp, backing, mid)) = rr {
+            sched::set_strict_links(true);
             *mid_out = Some(mid);
             // A mount root is busy for unlink/rmdir/rename (Linux: EBUSY); the
             // backing source must never be modified through the mount point.
-            if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && mnt::is_mount_root(ns, &nsp) {
+            if matches!(msg.tag, VFS_UNLINK | VFS_RMDIR | VFS_RENAME) && mnt::is_mount_root(end, &nsp) {
                 return Err(-16);
             }
-            let fl = mnt::flags_of(ns, mid);
+            let fl = mnt::flags_of(end, mid);
             if fl & (mnt::MNT_RDONLY | mnt::MNT_NODEV) != 0 { mnt_flag_check(msg.tag, msg, &backing, fl)?; }
-            if nsp != cx.ns_path {
+            if nsp != cx.ns_path || end != ns {
                 *buf = backing;
                 buf.push(0);
                 let nptr = buf.as_ptr() as usize;
-                mnt::callctx_set(pid, mnt::CallCtx { ptr: nptr, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: None });
+                mnt::callctx_set(pid, mnt::CallCtx { ptr: nptr, ns_path: nsp, mnt_id: mid, hidden_flags: None, ns: foreign.filter(|_| end == ns) });
                 msg.data[idx * 8..idx * 8 + 8].copy_from_slice(&(nptr as u64).to_le_bytes());
                 return Ok(());
             }

@@ -7060,7 +7060,7 @@ fn parse_shebang(buf: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
 fn exec_permitted(kp: &KPath, pid: u32) -> isize {
     const X_OK: u64 = 1;
     // MS_NOEXEC on the file's mount (mount namespaces other than the host's).
-    if kp.mnt_id != 0 && vfs::mnt::flags_of(sched::current_mntns(), kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return -13; }
+    if kp.mnt_id != 0 && vfs::mnt::flags_of(kp.tree().0, kp.mnt_id) & vfs::mnt::MNT_NOEXEC != 0 { return -13; }
     // A path below a dirfd hidden from this namespace keeps its originating mount's flags.
     if kp.ctx_pid != 0 {
         if let Some(cx) = vfs::mnt::callctx_get(kp.ctx_pid, kp.ptr()) {
@@ -7098,7 +7098,8 @@ fn exec_setid(kp: &KPath, pid: u32, fst: Option<&[u8; STAT_SIZE]>) -> (Option<u3
     // mount the path went through, ignores the set-ID bits.
     let mut crossed = false;
     let _ = backing_walk(kp.ns_bytes(), &mut crossed);
-    if crossed || vfs::path_on_nosuid_mount(kp.bytes()) { return (None, None); }
+    // A mount of another mount namespace counts as nosuid.
+    if crossed || kp.tree().0 != sched::current_mntns() || vfs::path_on_nosuid_mount(kp.bytes()) { return (None, None); }
     // The mode and owner come from the very inode the loader reads (fstat of the
     // exec fd), not from a second path lookup that could name another file.
     let mut stat_buf = [0u8; STAT_SIZE];
@@ -7442,13 +7443,12 @@ fn ns_follow_links(kp: KPath) -> Result<KPath, isize> { ns_follow_links_ex(kp, t
 /// As `ns_follow_links`, with the final component followed only when `follow`
 /// (AF_UNIX bind names the socket node itself).
 fn ns_follow_links_ex(kp: KPath, follow: bool) -> Result<KPath, isize> {
-    let mns = sched::current_mntns();
+    let cur = sched::current_mntns();
+    let (mns, foreign) = kp.tree();
     if mns == 0 { return Ok(kp); }
-    let nsb = match kp.ns.as_ref() { Some(n) => n.clone(), None => return Ok(kp) };
-    let jail = sched::current_root_arc();
-    let floor: &[u8] = jail.as_deref().unwrap_or(b"/");
-    match vfs::ns_resolve_links(mns, &nsb, follow, floor) {
-        Ok(Some((nsp, _, _))) if nsp != nsb => KPath::from_ns(nsp),
+    let nsb = match foreign.or_else(|| kp.ns.clone()) { Some(n) => n, None => return Ok(kp) };
+    match vfs::ns_resolve_links(mns, &nsb, follow) {
+        Ok(Some((end, nsp, _, _))) if nsp != nsb || end != mns => if end == cur { KPath::from_ns(nsp) } else { KPath::from_ns_mnt(nsp, end) },
         Ok(_) => Ok(kp),
         Err(e) => Err(e as isize),
     }
@@ -14894,25 +14894,32 @@ impl KPath {
     /// namespace path goes through that namespace's mount tree, and the
     /// (pointer -> ns path, mount id) pair is published to the VFS chokepoint
     /// keyed by thread pid.
-    fn from_ns_mnt(mut ns: Vec<u8>, mns: sched::ns::NsId) -> Result<KPath, isize> {
+    fn from_ns_mnt(mut ns: Vec<u8>, mut mns: sched::ns::NsId) -> Result<KPath, isize> {
+        let cur = sched::current_mntns();
+        // The path in the caller's namespace, once a link has led into another one: that is what chdir records.
+        let mut own: Option<Vec<u8>> = None;
         let mut links = 0;
         loop {
             // /proc/self/fd/N/<below>: the directory the fd names lives in the
             // mount the fd was opened through, not in /proc. Resolve it as the
             // namespace path it really is, so links, ro/nodev and masking apply.
-            // The same for a directory behind `/proc/<pid>/{root,cwd}` in this namespace.
+            // The same for a directory behind `/proc/<pid>/{root,cwd}`, which may lead into another namespace: the flags
+            // are those of the mount in the tree where the path ends.
             let next = match proc_own_fd(&ns) {
+                // The descriptor is not looked for in another namespace's tree: it has its mount.
+                Some((fd, below)) if !below.is_empty() && mns != cur => match fd_host_path(fd) { Some(h) => return hidden_below(h, below, fd), None => return Err(-2) },
                 Some((fd, below)) if !below.is_empty() => match fd_ns_path(mns, fd, below) {
-                    Some(p) => Some(p),
+                    Some(p) => Some((mns, p)),
                     None => { if let Some(h) = fd_hidden_host(mns, fd) { return hidden_below(h, below, fd); } None }
                 },
                 _ => proc_dir_target(&ns, mns),
             };
-            let Some(p) = next else { break };
+            let Some((to, p)) = next else { break };
             links += proc_links(&ns);
             if links > MAX_LINKS { return Err(-40); }
             if p.len() >= HOST_PATH_MAX { return Err(-36); }
-            ns = p;
+            if to == cur { own = None; } else if mns == cur { own = Some(core::mem::take(&mut ns)); }
+            (mns, ns) = (to, p);
         }
         let (mut err, mut crossed) = (0, false);
         let (mut mid, mut plen) = (0u32, 0usize);
@@ -14926,10 +14933,20 @@ impl KPath {
         kp.ns_prefix_len = plen;
         let pid = current_pid();
         vfs::mnt::callctx_set(pid, vfs::mnt::CallCtx { ptr: kp.ptr(), ns_path: ns.clone(), mnt_id: mid, hidden_flags: None,
-            ns: if mns != sched::current_mntns() { Some(mns) } else { None } });
+            ns: if mns != cur { Some(mns) } else { None } });
         kp.ctx_pid = pid;
-        kp.ns = Some(ns);
+        kp.ns = Some(own.unwrap_or(ns));
         Ok(kp)
+    }
+
+    /// The mount namespace whose tree the path is in, and the path there if that is not the caller's own.
+    fn tree(&self) -> (sched::ns::NsId, Option<Vec<u8>>) {
+        let cur = sched::current_mntns();
+        if self.ctx_pid == 0 { return (cur, None); }
+        match vfs::mnt::callctx_get(self.ctx_pid, self.ptr()) {
+            Some(vfs::mnt::CallCtx { ns: Some(n), ns_path, .. }) if n != cur => (n, Some(ns_path)),
+            _ => (cur, None),
+        }
     }
 
     /// Pointer to pass to the VFS in place of the user `path_ptr`.
@@ -15034,20 +15051,21 @@ fn proc_link_left(p: &[u8]) -> bool {
         || proc_own_fd(p).map_or(false, |(_, below)| !below.is_empty())
 }
 
-/// The path in mount namespace `mns`, the caller's own, that `ns` through a `/proc/<pid>/{root,cwd}` link stands for. None: it is
-/// no such path, the process has another namespace, or the caller may not follow the link (`backing_walk_m` decides).
-fn proc_dir_target(ns: &[u8], mns: sched::ns::NsId) -> Option<Vec<u8>> {
-    if mns != sched::current_mntns() || !ns.split(|&c| c == b'/').any(|c| c == b"root" || c == b"cwd") { return None; }
+/// The mount namespace, and the path in it, that `ns` in namespace `mns` through a `/proc/<pid>/{root,cwd}` link stands for.
+/// None: it is no such path, or the caller may not follow the link (`backing_walk_m` decides).
+fn proc_dir_target(ns: &[u8], mns: sched::ns::NsId) -> Option<(sched::ns::NsId, Vec<u8>)> {
+    if !ns.split(|&c| c == b'/').any(|c| c == b"root" || c == b"cwd") { return None; }
     let x = vfs::mnt::translate(mns, ns)?;
     let hit = proc_magic(&x.backing, b"root").map(|h| (h, true)).or_else(|| proc_magic(&x.backing, b"cwd").map(|h| (h, false)));
     let ((pid, rest), is_root) = hit.filter(|h| !(h.0).1.is_empty())?;
-    if sched::exists_probe(pid) != 0 || !proc_root_allowed(pid) { return None; }
+    let to = if is_root { sched::ns::mntns_of(pid) } else { sched::current_mntns() };
+    if sched::exists_probe(pid) != 0 || !(if is_root { proc_root_hop_allowed(pid) } else { proc_root_allowed(pid) }) { return None; }
     let base = if is_root { sched::root_arc_of(pid) } else { Some(sched::cwd_arc_of(pid)?) };
     let base = base.as_deref().filter(|b| *b != b"/").unwrap_or(b"");
     let mut v = Vec::with_capacity(base.len() + rest.len());
     v.extend_from_slice(base);
     v.extend_from_slice(rest);
-    if vfs::mnt::is_sb_path(&v) { None } else { Some(v) }
+    if vfs::mnt::is_sb_path(&v) { None } else { Some((to, v)) }
 }
 
 /// How many links the first step of such a path is: `/proc/self` is one itself.

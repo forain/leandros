@@ -275,6 +275,23 @@ fn proc_dirs(t: &mut T) {
         strict(&mut t, "mo_procdir_ns_root", &format!("/proc/self/root{b}"));
         strict(&mut t, "mo_procdir_ns_roots_39", &format!("{}{b}", format!("/proc/{me}/root").repeat(39)));
         strict(&mut t, "mo_procdir_ns_root_fd", &format!("/proc/self/root/proc/self/fd/{}", dir.as_raw_fd()));
+        // A process with a namespace of its own, whose mount nobody else has.
+        let c = d("c");
+        let other = unsafe { fork() };
+        if other == 0 {
+            if unsafe { unshare(0x20000) } == 0 {
+                unsafe { mount(cs("none").as_ptr(), cs("/").as_ptr(), cs("none").as_ptr(), 0x4000 | 0x40000, std::ptr::null()); }
+                mnt(&["-o", "bind,ro,nodev,noexec", &a, &c]);
+            }
+            loop { unsafe { pause(); } }
+        }
+        let there = || fs::read_to_string(format!("/proc/{other}/mountinfo")).is_ok_and(|s| s.lines().any(|l| l.contains(&format!(" {c} ro,"))));
+        for _ in 0..500 { if there() { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        t.check("mo_procdir_ns_third_mount", there() && info(&c).is_none(), info(&c));
+        strict(&mut t, "mo_procdir_ns_third", &format!("/proc/{other}/root{c}"));
+        let r = fs::File::create(format!("/proc/{other}/root{a}/z")).err().map(errno_of);
+        t.check("mo_procdir_ns_third_free", r.is_none(), r);
+        unsafe { kill(other, 9); waitpid(other, std::ptr::null_mut(), 0); }
         let r = fs::File::open(format!("{}{b}/p", format!("/proc/{me}/root").repeat(41))).err().map_or(0, errno_of);
         t.check("mo_procdir_ns_too_many", r == 40, r);
         exit((t.fails != 0) as i32);
