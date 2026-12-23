@@ -37,6 +37,8 @@ pub fn realtime_ns() -> u64 { unsafe { sys::kapi_realtime_ns() } }
 pub fn tsc_khz() -> u64 { unsafe { sys::kapi_tsc_khz() } }
 pub fn current_tgid() -> u32 { unsafe { sys::kapi_current_tgid() } }
 pub fn current_euid() -> u32 { unsafe { sys::kapi_current_euid() } }
+/// A SIGKILL is pending or the process is ending: a long loop in the kernel gives up.
+pub fn fatal_signal_pending() -> bool { unsafe { sys::kapi_fatal_signal_pending() } }
 pub fn host_capable(cap: u32) -> bool { unsafe { sys::kapi_host_capable(cap) } }
 pub fn exe_path() -> Option<String> {
     let mut b = [0u8; 256];
@@ -44,6 +46,10 @@ pub fn exe_path() -> Option<String> {
     if n < 0 { return None; }
     Some(String::from_utf8_lossy(&b[..n as usize]).into_owned())
 }
+/// The current task must leave the code up to [`must_finish_end`] before a kill of its process may reap it (it holds a lock
+/// the kernel does not know). Pairs nest.
+pub fn must_finish_begin() { unsafe { sys::kapi_must_finish_begin() } }
+pub fn must_finish_end() { unsafe { sys::kapi_must_finish_end() } }
 pub fn in_irq() -> bool { unsafe { sys::kapi_in_irq() } }
 pub fn can_sleep() -> bool { unsafe { sys::kapi_can_sleep() } }
 pub fn atomic_depth() -> u32 { unsafe { sys::kapi_atomic_depth() } }

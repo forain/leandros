@@ -5,7 +5,7 @@ use fscore::serve::{Host, Serve};
 use fscore::testfs::RamFs;
 use fscore::*;
 use ipc::Message;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 struct H { args: Mutex<Vec<Vec<u8>>>, cred: Mutex<xattr::Cred> }
@@ -25,11 +25,16 @@ impl Host for H {
 }
 
 /// A RamFs whose inodes must be pinned while they are changed by number.
-struct PinFs { ram: Arc<RamFs>, pins: Mutex<Vec<u64>>, stale: AtomicBool, changes: AtomicUsize }
+/// `refuse`: how many pins of each call are refused. `reused`: this number belongs to another file by now (its generation moved).
+struct PinFs { ram: Arc<RamFs>, pins: Mutex<Vec<u64>>, refuse: AtomicUsize, left: AtomicUsize, reused: Mutex<Option<u64>>, changes: AtomicUsize }
 impl PinFs {
+    fn is_reused(&self, i: Ino) -> bool { *self.reused.lock().unwrap() == Some(i.0) }
     fn need(&self, inos: &[Ino]) {
         let p = self.pins.lock().unwrap();
-        for i in inos { assert!(p.contains(&i.0), "inode {} changed without a pin", i.0); }
+        for i in inos {
+            assert!(p.contains(&i.0), "inode {} changed without a pin", i.0);
+            assert!(!self.is_reused(*i), "a change reached the new owner of number {}", i.0);
+        }
         self.changes.fetch_add(1, SeqCst);
     }
 }
@@ -43,7 +48,11 @@ impl SuperOps for PinFs {
 }
 impl InodeOps for PinFs {
     fn pin_inode(&self, ino: Ino, gen: Gen) -> R<bool> {
-        if self.stale.load(SeqCst) || self.ram.getattr(ino)?.gen != gen.0 { return Err(ESTALE); }
+        if self.left.load(SeqCst) > 0 {
+            self.left.fetch_sub(1, SeqCst);
+            return Err(ESTALE);
+        }
+        if self.getattr(ino)?.gen != gen.0 { return Err(ESTALE); }
         self.pins.lock().unwrap().push(ino.0);
         Ok(true)
     }
@@ -53,7 +62,13 @@ impl InodeOps for PinFs {
         p.remove(i);
     }
     fn lookup(&self, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.ram.lookup(d, n, cx) }
-    fn getattr(&self, i: Ino) -> R<Attr> { self.ram.getattr(i) }
+    fn getattr(&self, i: Ino) -> R<Attr> {
+        if !self.is_reused(i) { return self.ram.getattr(i); }
+        // somebody else's file, readable and writable for all
+        let mut a = self.ram.getattr(self.root())?;
+        (a.gen, a.mode) = (a.gen.wrapping_add(1000), S_IFREG | 0o666);
+        Ok(a)
+    }
     fn setattr(&self, i: Ino, s: &SetAttr, cx: &Cx) -> R<Attr> { self.need(&[i]); self.ram.setattr(i, s, cx) }
     fn readdir(&self, d: Ino, c: u64, p: bool, s: &mut dyn DirSink) -> R<()> { self.ram.readdir(d, c, p, s) }
     fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { self.ram.readlink(i, o) }
@@ -71,7 +86,7 @@ impl AddressSpaceOps for PinFs {}
 struct T { sv: Arc<Serve>, fs: Arc<PinFs>, h: H }
 impl T {
     fn new() -> T {
-        let fs = Arc::new(PinFs { ram: RamFs::new(), pins: Mutex::new(vec![]), stale: AtomicBool::new(false), changes: AtomicUsize::new(0) });
+        let fs = Arc::new(PinFs { ram: RamFs::new(), pins: Mutex::new(vec![]), refuse: AtomicUsize::new(0), left: AtomicUsize::new(0), reused: Mutex::new(None), changes: AtomicUsize::new(0) });
         T { sv: Serve::new(fs.clone(), "/"), fs, h: H { args: Mutex::new(vec![]), cred: Mutex::new(xattr::Cred::ROOT) } }
     }
     fn op(&self, tag: u64, paths: &[&str], extra: &[u64]) -> i64 {
@@ -79,6 +94,7 @@ impl T {
         m.tag = tag;
         let a = paths.iter().map(|p| self.h.p(p.as_bytes())).chain(extra.iter().copied()).collect::<Vec<u64>>();
         for (i, a) in a.iter().enumerate() { m.data[i * 8..i * 8 + 8].copy_from_slice(&a.to_le_bytes()); }
+        self.fs.left.store(self.fs.refuse.load(SeqCst), SeqCst);
         let r = i64::from_le_bytes(self.sv.handle(&self.h, &m, 1).data[0..8].try_into().unwrap());
         assert!(self.fs.pins.lock().unwrap().is_empty(), "a pin is left after call {tag:#x}");
         r
@@ -118,13 +134,53 @@ fn a_stale_inode_is_not_changed() {
     for f in ["/d/f", "/e/g"] { assert!(t.op(VFS_OPEN, &[f], &[0o102, 0o644]) >= 0); }
     assert_eq!(t.setx("/d/f", "user.a", b"1"), 0);
     let before = t.fs.changes.load(SeqCst);
-    t.fs.stale.store(true, SeqCst);
+    t.fs.refuse.store(usize::MAX / 2, SeqCst);
     for (what, r) in t.ops() {
         // (its name exists: refused before the pin)
         let want = if what == "mkdir" { EEXIST } else { ESTALE };
         assert_eq!(r, want.neg(), "{what}");
     }
     assert_eq!(t.fs.changes.load(SeqCst), before, "no change reached the filesystem");
+}
+
+/// A file that went between the walk and the change: the path is walked again, once.
+#[test]
+fn a_refused_pin_walks_again() {
+    let t = T::new();
+    for d in ["/d", "/e"] { assert_eq!(t.op(VFS_MKDIR, &[d], &[0o755]), 0); }
+    assert!(t.op(VFS_OPEN, &["/d/f"], &[0o102, 0o644]) >= 0);
+    t.fs.refuse.store(1, SeqCst);
+    for (what, r) in t.ops() { assert_eq!(r, 0, "{what}"); }
+}
+
+/// The name was removed behind the cached dentry, its number given to another file and the name to a new one: a change goes to
+/// what the name is now. The same for a parent directory.
+#[test]
+fn a_cached_name_does_not_lead_to_the_new_owner_of_its_number() {
+    let t = T::new();
+    assert_eq!(t.op(VFS_MKDIR, &["/d"], &[0o755]), 0);
+    assert!(t.op(VFS_OPEN, &["/d/f"], &[0o102, 0o644]) >= 0);
+    let (cx, ram) = (Cx::root(), t.fs.ram.clone());
+    let find = |d: Ino, n: &[u8]| ram.lookup(d, n, &cx).unwrap().ino;
+    let d = find(ram.root(), b"d");
+    let f = find(d, b"f");
+    // (cached by the calls above; only the attributes go)
+    ram.unlink(d, b"f", false, &cx).unwrap();
+    ram.create(d, b"f", NewNode::Reg, 0o644, &cx).unwrap();
+    let new = find(d, b"f");
+    assert_ne!(f.0, new.0);
+    *t.fs.reused.lock().unwrap() = Some(f.0);
+    t.sv.drop_inode(f.0);
+    assert_eq!(t.op(VFS_CHMOD, &["/d/f"], &[0o600]), 0);
+    assert_eq!(ram.getattr(new).unwrap().mode & 0o777, 0o600);
+    assert_eq!(t.setx("/d/f", "user.a", b"1"), 0);
+
+    ram.rename(ram.root(), b"d", ram.root(), b"old", RenameFlags(0), &cx).unwrap();
+    ram.create(ram.root(), b"d", NewNode::Dir, 0o755, &cx).unwrap();
+    *t.fs.reused.lock().unwrap() = Some(d.0);
+    t.sv.drop_inode(d.0);
+    assert!(t.op(VFS_OPEN, &["/d/in"], &[0o102, 0o644]) >= 0);
+    find(find(ram.root(), b"d"), b"in");
 }
 
 #[test]

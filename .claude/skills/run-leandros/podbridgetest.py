@@ -338,6 +338,7 @@ def main():
             leak.append("conntrack: " + ct)
         check("podman_leaks", not leak, "; ".join(leak))
     finally:
+        driver.print_abi_answers(ser, arch)
         srv.shutdown()
         if srv6:
             srv6.shutdown()

@@ -767,6 +767,13 @@ extern "C" fn fault_common(frame: *mut sched::context::UserFrame, vector: u64, e
                 return;
             }
         }
+        // A copy under a spin lock: no page is brought in, the copy ends short.
+        if !from_user && cr2 < USER_VA_LIMIT {
+            if let Some(landing) = sched::uaccess::fixup_nofault(frame.rip as usize) {
+                frame.rip = landing as u64;
+                return;
+            }
+        }
         if (from_user || cr2 < USER_VA_LIMIT) && sched::handle_page_fault(cr2 as usize, is_write) {
             return; // fault handled — resume the interrupted instruction
         }

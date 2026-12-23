@@ -64,9 +64,19 @@ pub struct Cache {
     // wants a refresh request: (our source address, the neighbor).
     probe: Option<(IpAddress, IpAddress)>,
     probe_silent_until: Instant,
+    // LEANDROS: the addresses last asked for and when (Linux's
+    // NUD_INCOMPLETE entries); only their answers add an entry.
+    asked: [Option<(IpAddress, Instant)>; ASKED],
+    asked_next: usize,
 }
 
+/// LEANDROS: requests remembered; at most one a second goes out.
+const ASKED: usize = 8;
+
 impl Cache {
+    /// LEANDROS: how long after a request its answer is taken.
+    const ANSWER_TIME: Duration = Duration::from_millis(8_000);
+
     /// Minimum delay between discovery requests, in milliseconds.
     pub(crate) const SILENT_TIME: Duration = Duration::from_millis(1_000);
 
@@ -88,7 +98,30 @@ impl Cache {
             silent_until: Instant::from_millis(0),
             probe: None,
             probe_silent_until: Instant::from_millis(0),
+            asked: [None; ASKED],
+            asked_next: 0,
         }
+    }
+
+    /// LEANDROS: a request for `addr` was sent.
+    pub(crate) fn note_request(&mut self, addr: IpAddress, timestamp: Instant) {
+        if let Some(e) = self.asked.iter_mut().flatten().find(|e| e.0 == addr) {
+            e.1 = timestamp;
+            return;
+        }
+        self.asked[self.asked_next] = Some((addr, timestamp));
+        self.asked_next = (self.asked_next + 1) % ASKED;
+    }
+
+    /// LEANDROS: may an answer for `addr` be taken: there is an entry (it may
+    /// have expired) or it was asked for a short time ago.
+    pub(crate) fn expects(&self, addr: &IpAddress, timestamp: Instant) -> bool {
+        self.storage.contains_key(addr)
+            || self
+                .asked
+                .iter()
+                .flatten()
+                .any(|(a, at)| a == addr && timestamp < *at + Self::ANSWER_TIME)
     }
 
     /// LEANDROS: a frame came from `hardware_addr`, so every entry that
@@ -222,7 +255,10 @@ impl Cache {
     }
 
     pub(crate) fn lookup(&self, protocol_addr: &IpAddress, timestamp: Instant) -> Answer {
-        assert!(protocol_addr.is_unicast());
+        // LEANDROS: no such neighbor can exist, so nothing is asked for either.
+        if !protocol_addr.is_unicast() {
+            return Answer::RateLimited;
+        }
 
         if let Some(&Neighbor {
             expires_at,

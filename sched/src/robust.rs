@@ -139,7 +139,8 @@ fn handle_death(uaddr: usize, tid: Pid, pi: bool, pending_op: bool) {
     crate::uaccess::prefault(uaddr, 4, false);
     // An aligned user address in a writable mapping of the current address
     // space, accessed with no lock held, through the fault-tolerant helpers.
-    loop {
+    // Another process can change the word all the time: give up at some point.
+    for _ in 0..1 << 16 {
         let Some(uval) = crate::uaccess::load_user_u32(uaddr) else { return };
         // Died between taking the lock in user space and recording it
         // (list_op_pending, word still 0): a waiter may have been passed

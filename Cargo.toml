@@ -41,6 +41,7 @@ members = [
     "lib/kmod-abi",
     "lib/kmod-fs",
     "lib/seccomp-bpf",
+    "lib/abi-noop",
     "lib/lockdep-core",
     "kvm",
     "lib/ebpf-cgdev",

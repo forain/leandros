@@ -136,7 +136,7 @@ pub const BUILTIN: &[TypeEntry] = &[
 
 /// Builtin type lookup (`fuse.<subtype>` is the `fuse` type).
 pub fn builtin(name: &str) -> Option<&'static TypeEntry> {
-    let base = if name.starts_with("fuse.") { "fuse" } else { name };
+    let base = match name.split_once('.') { Some((b @ ("fuse" | "fuseblk"), _)) => b, _ => name };
     BUILTIN.iter().find(|t| t.name == base)
 }
 
@@ -172,7 +172,7 @@ impl TypeRegistry {
     }
     pub fn unregister(&self, name: &str) { self.types.lock().retain(|e| e.name() != name); }
     pub fn get(&self, name: &str) -> Option<Arc<dyn FsType>> {
-        let base = if name.starts_with("fuse.") { "fuse" } else { name };
+        let base = match name.split_once('.') { Some((b @ ("fuse" | "fuseblk"), _)) => b, _ => name };
         self.types.lock().iter().find(|e| e.name() == base).cloned()
     }
     pub fn names(&self) -> Vec<&'static str> { self.types.lock().iter().map(|e| e.name()).collect() }
@@ -356,6 +356,8 @@ mod tests {
         assert!(r.get("tmpfs").unwrap().flags().0 & FsTypeFlags::USERNS_MOUNT != 0);
         assert!(r.get("f2fs").unwrap().flags().0 & FsTypeFlags::USERNS_MOUNT == 0);
         assert!(r.get("fuse.sshfs").is_some());
+        assert_eq!(r.get("fuseblk.ntfs").map(|t| t.name()), Some("fuseblk"));
+        assert!(r.get("fusey.x").is_none());
         assert!(r.get("ext4").is_none());
         assert_eq!(r.register(Arc::new(Legacy(&BUILTIN[0]))), Err(EEXIST));
         let mut c = FsContext::new("tmpfs");
