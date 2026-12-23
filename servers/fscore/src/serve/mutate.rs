@@ -270,7 +270,7 @@ impl Serve {
                 if !rmdir && isdir { return Err(Wr::E(EISDIR)); }
                 if trailing && !isdir { return Err(Wr::E(ENOTDIR)); }
                 if xattr::sticky_denies_c(&fm(&p.v), &fm(&child.v), c) { return Err(Wr::E(EPERM)); }
-                let (seq0, ep) = (self.seed_tk(p.ino, &name), self.epoch());
+                let (was, ep) = (self.gone_tk(p.ino, &name), self.epoch());
                 let (g0, gc) = (self.ig_now(p.ino), self.ig_now(child.ino));
                 let r = self.fs.unlink_x(Ino(p.ino), &name, rmdir, cx);
                 self.inval_entry(p.ino, &name);
@@ -280,11 +280,11 @@ impl Serve {
                 let vic = r.as_ref().ok().and_then(|x| x.victim).filter(|(i, _)| *i == child.ino).map(|(_, a)| a);
                 self.post_inode(host, child.ino, gc, vic);
                 // The name is gone: leave a negative dentry (the next lookup of it, a create's own, needs no
-                // filesystem call), unless any other invalidation ran meanwhile (our three moved the counter by 3).
-                // The check is made under the bucket lock (dput_if), so a create of the name that seeded between
+                // filesystem call), unless any other invalidation or a create ran meanwhile (our three moved the counter by 3).
+                // The check is made under the bucket lock (dput_x), so a create of the name that seeded between
                 // our check and our insert cannot be overwritten by the negative.
                 let r = r.map(|_| ());
-                if r.is_ok() { self.dput_if(p.ino, &name, 0, true, Self::exp(host, self.neg_ttl()), ep, Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg()))); }
+                if r.is_ok() { self.dput_gone(host, p.ino, &name, was, Self::exp(host, self.neg_ttl()), ep); }
                 r?;
                 self.files_deleted(full);
                 Ok(0)
