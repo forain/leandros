@@ -237,7 +237,8 @@ the one overlay-server symbol the kernel always links), resolves every layer pat
 adapter, and pins the layer ports. For `=m` it then **stages** the resolved layers (`OVL_STAGE`, token = the `ovl.stage=N` parameter of the
 `FsContext`) and calls the module type's `get_tree` through `ModType`. Three kapis carry the stage:
 
-* `kapi_ovl_stage_info(token, &KOvlStage)`: layer count, has_upper/has_work/userxattr/want_ro and the mounter `Cx`.
+* `kapi_ovl_stage_info(token, &KOvlStage)`: layer count, has_upper/has_work/userxattr/want_ro, the mounter `Cx`, and appended `redir` and `flags`
+  (`OVL_F_VOLATILE`, `OVL_F_METACOPY`).
 * `kapi_ovl_stage_layer(token, idx, &KLayer)`: takes layer `idx` once (`idx >= nlayers` = the workdir layer). A `KLayer` is the **reverse** of
   a module superblock: the kernel's `Arc<dyn Fs>` of the layer is boxed behind the same `kmod_fs::shim::OPS` table a module would export, so the
   module wraps it in the existing `ModFs` adapter and gets an `Arc<dyn Fs>` back. `fs_id` identifies the underlying object (`sb` = 0 repeats an

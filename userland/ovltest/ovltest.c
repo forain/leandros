@@ -29,6 +29,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/statfs.h>
 #include <sys/types.h>
@@ -249,8 +250,14 @@ static void group_M(const char *tag)
     T("upper_without_work_einval", mnt(o) == -1 && errno == EINVAL);
     snprintf(o, sizeof o, "lowerdir=%s,bogus=1", l1);
     T("unknown_opt_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,metacopy=bogus", l1);
+    T("metacopy_bogus_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,metacopy=on,userxattr", l1);
+    T("metacopy_userxattr_einval", mnt(o) == -1 && errno == EINVAL);
+    snprintf(o, sizeof o, "lowerdir=%s,metacopy=on,redirect_dir=off", l1);
+    T("metacopy_no_redirect_einval", mnt(o) == -1 && errno == EINVAL);
     snprintf(o, sizeof o, "lowerdir=%s,metacopy=on", l1);
-    T("metacopy_on_einval", mnt(o) == -1 && errno == EINVAL);
+    T("metacopy_on", mnt(o) == 0); um();
     snprintf(o, sizeof o, "lowerdir=%s,redirect_dir=bogus", l1);
     T("redirect_dir_bogus_einval", mnt(o) == -1 && errno == EINVAL);
     snprintf(o, sizeof o, "lowerdir=%s,index=on", l1);
@@ -1387,6 +1394,135 @@ static void group_H(const char *tag)
 #undef T
 }
 
+/* ---- option string longer than 256 bytes, volatile, metacopy, mount namespaces (podman's native overlay) ---- */
+static int wr_str(const char *p, const char *s)
+{
+    int fd = open(p, O_WRONLY); if (fd < 0) return -1;
+    ssize_t n = write(fd, s, strlen(s)); close(fd); return n == (ssize_t)strlen(s) ? 0 : -1;
+}
+/* What podman's storage library does before it picks the native driver: mount, delete a merged directory. In a child, in
+ * its own mount namespace, as root of a user namespace when `uid` is not 0. The exit status names the failing step. */
+static int ns_child(uid_t uid)
+{
+    char p[256], o[1200], l1[256], u[256], w[256]; struct stat sb;
+    P(l1, sizeof l1, "L1"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+    if (uid) {
+        if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid) || prctl(PR_SET_DUMPABLE, 1)) return 1;
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 2;
+        snprintf(p, sizeof p, "0 %u 1\n", uid);
+        if (wr_str("/proc/self/uid_map", p) || wr_str("/proc/self/setgroups", "deny") || wr_str("/proc/self/gid_map", p)) return 3;
+    } else if (unshare(CLONE_NEWNS)) return 2;
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 4;
+    snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s%s", l1, u, w, uid ? ",userxattr" : "");
+    if (mount("overlay", MPT, "overlay", 0, o)) { printf("# namespace mount: errno=%d\n", errno); return 5; }
+    if (!content_is("M/f", "lower-file") || !content_is("M/d/x", "dx")) return 6;
+    { char mi[16384]; int fd = open("/proc/self/mountinfo", O_RDONLY); ssize_t n = fd >= 0 ? read(fd, mi, sizeof mi - 1) : -1;
+      if (fd >= 0) close(fd);
+      if (n <= 0) return 7;
+      mi[n] = 0;
+      if (!strstr(mi, " - overlay ") || strstr(mi, ".leandros-sb")) return 7; }
+    { struct statfs sf; if (statfs(MPT, &sf) || sf.f_type != 0x794c7630) return 8; }
+    P(p, sizeof p, "M/f"); { int fd = open(p, O_WRONLY | O_APPEND); if (fd < 0 || write(fd, "+", 1) != 1) return 9; close(fd); }
+    if (!content_is("M/f", "lower-file+") || !content_is("L1/f", "lower-file") || !content_is("U/f", "lower-file+")) return 10;
+    P(p, sizeof p, "M/d/x"); if (unlink(p)) return 11;
+    P(p, sizeof p, "M/d"); if (rmdir(p) || !is_whiteout_raw("U/d") || !absent("M/d")) return 12;
+    if (mkdir(p, 0755) || !absent("M/d/x")) return 13;
+    P(p, sizeof p, "M/nf"); { int fd = open(p, O_WRONLY | O_CREAT, 0644); if (fd < 0) return 14;
+      if (umount(MPT) == 0 || errno != EBUSY) return 15;
+      close(fd); }
+    P(p, sizeof p, "U/nf"); if (stat(p, &sb) || sb.st_uid != geteuid()) return 16;
+    if (umount(MPT)) return 17;
+    if (!absent("M/f")) return 18;
+    /* Mounted when the namespace goes away: nothing may keep it. */
+    if (mount("overlay", MPT, "overlay", 0, o) || !content_is("M/f", "lower-file+")) return 19;
+    return 0;
+}
+/* A user's own overlay gives no access the user does not have: a layer below a directory they cannot search, somebody
+ * else's directory as upper or work, a root-only device node of the lower layer copied up by a rename. */
+static int esc_child(uid_t uid)
+{
+    char p[256], q[256], o[1200], b[8]; struct stat sb;
+    if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid) || prctl(PR_SET_DUMPABLE, 1)) return 1;
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) return 2;
+    snprintf(p, sizeof p, "0 %u 1\n", uid);
+    if (wr_str("/proc/self/uid_map", p) || wr_str("/proc/self/setgroups", "deny") || wr_str("/proc/self/gid_map", p)) return 3;
+    snprintf(o, sizeof o, "lowerdir=%s/S/in,userxattr", B);
+    if (mount("overlay", MPT, "overlay", 0, o) == 0 || errno != EACCES) return 4;
+    snprintf(o, sizeof o, "lowerdir=%s/L1,upperdir=%s/U,workdir=%s/RW,userxattr", B, B, B);
+    if (mount("overlay", MPT, "overlay", 0, o) == 0) return 5;
+    P(p, sizeof p, "RW/work"); if (lstat(p, &sb) == 0) return 6;
+    snprintf(o, sizeof o, "lowerdir=%s/L1,upperdir=%s/U,workdir=%s/W,userxattr", B, B, B);
+    if (mount("overlay", MPT, "overlay", 0, o)) return 7;
+    P(p, sizeof p, "M/secret"); { int fd = open(p, O_RDONLY); if (fd >= 0) { read(fd, b, 1); return 8; } }
+    P(p, sizeof p, "M/dev"); P(q, sizeof q, "M/dev2");
+    if (rename(p, q) == 0) return 9;
+    P(q, sizeof q, "U/dev2"); if (lstat(q, &sb) == 0) return 10;
+    P(q, sizeof q, "U/dev"); if (lstat(q, &sb) == 0) return 11;
+    return 0;
+}
+static void group_Z(const char *tag)
+{
+    char c[NAME_N], p[256], o[2400], l1[256], u[256], w[256]; struct stat sb;
+    UX = 0; OPQ = "trusted.overlay.opaque";
+    build_rw_tree();
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_Z_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    /* 12 x the same lower layer: far beyond 256 bytes, below a page */
+    P(l1, sizeof l1, "L1"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+    { size_t n = snprintf(o, sizeof o, "lowerdir=");
+      for (int i = 0; i < 12; i++) n += snprintf(o + n, sizeof o - n, "%s%s/../L1", i ? ":" : "", l1);
+      snprintf(o + n, sizeof o - n, ",upperdir=%s,workdir=%s", u, w);
+      T("long_options", strlen(o) > 256 && mnt(o) == 0 && content_is("M/f", "lower-file")); um(); }
+    /* volatile */
+    RDIR = ",volatile";
+    T("volatile_mount", rw_mount(0) == 0);
+    P(p, sizeof p, "M/v"); { int fd = open(p, O_RDWR | O_CREAT | O_SYNC, 0644);
+      T("volatile_fsync", fd >= 0 && write(fd, "v", 1) == 1 && fsync(fd) == 0 && syncfs(fd) == 0 && content_is("U/v", "v")); if (fd >= 0) close(fd); }
+    um();
+    T("volatile_mark", exists("W/work/incompat/volatile/dirty"));
+    T("volatile_remount_einval", rw_mount(0) == -1 && errno == EINVAL);
+    RDIR = "";
+    T("volatile_plain_remount_einval", rw_mount(0) == -1 && errno == EINVAL);
+    P(p, sizeof p, "W/work/incompat"); rmtree(p);
+    T("volatile_mark_removed", rw_mount(0) == 0 && content_is("M/v", "v")); um();
+    /* metacopy */
+    build_rw_tree();
+    RDIR = ",metacopy=on";
+    T("meta_mount", rw_mount(0) == 0);
+    P(p, sizeof p, "M/f"); T("meta_chmod", chmod(p, 0600) == 0 && stat(p, &sb) == 0 && (sb.st_mode & 07777) == 0600 && sb.st_size == 10);
+    T("meta_xattr", xattr_is("U/f", "trusted.overlay.metacopy", ""));
+    T("meta_no_data_in_upper", !content_is("U/f", "lower-file"));
+    T("meta_read", content_is("M/f", "lower-file"));
+    { int fd = open(p, O_RDONLY); char *m = fd >= 0 ? mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+      T("meta_mmap", m != MAP_FAILED && !memcmp(m, "lower-file", 10)); if (m != MAP_FAILED) munmap(m, 4096); if (fd >= 0) close(fd); }
+    um();
+    T("meta_remount", rw_mount(0) == 0 && content_is("M/f", "lower-file"));
+    { int fd = open(p, O_WRONLY | O_APPEND); T("meta_append", fd >= 0 && write(fd, "+", 1) == 1); if (fd >= 0) close(fd); }
+    T("meta_completed", content_is("M/f", "lower-file+") && content_is("U/f", "lower-file+") && !xattr_is("U/f", "trusted.overlay.metacopy", ""));
+    { char q[256]; P(p, sizeof p, "M/mv"); P(q, sizeof q, "M/mv2");
+      T("meta_rename", chmod(p, 0600) == 0 && rename(p, q) == 0 && content_is("M/mv2", "mv-data") && content_is("U/mv2", "mv-data")); }
+    P(p, sizeof p, "M/t"); T("meta_before_off", chmod(p, 0600) == 0);
+    um(); RDIR = "";
+    { int fd; T("meta_off_refused", rw_mount(0) == 0 && (P(p, sizeof p, "M/t"), fd = open(p, O_RDONLY)) == -1 && errno == EPERM); }
+    um();
+    /* mount namespaces: as root, then as an unprivileged user in a user namespace */
+    build_rw_tree();
+    { int r; pid_t pid = fork(); if (pid == 0) _exit(ns_child(0)); r = k_status(pid); if (r) printf("# ns_root: step %d\n", r); T("ns_root", r == 0); }
+    T("ns_root_not_visible_outside", absent("M/f") && content_is("U/f", "lower-file+"));
+    /* The test directory's parents must let the user through (/home and tmpfs roots do). */
+    build_rw_tree();
+    { const char *own[] = { "U", "W", "L1", "L1/d", "L1/d/x", "L1/f" };
+      for (int i = 0; i < 6; i++) { P(p, sizeof p, own[i]); lchown(p, 1000, 1000); } }
+    { int r; pid_t pid = fork(); if (pid == 0) _exit(ns_child(1000)); r = k_status(pid); if (r) printf("# ns_user: step %d\n", r); T("ns_user", r == 0); }
+    P(p, sizeof p, "U/nf"); T("ns_user_owner", lstat(p, &sb) == 0 && sb.st_uid == 1000);
+    build_rw_tree();
+    mkd("S"); mkd("S/in"); mkf("S/in/x", "s"); P(p, sizeof p, "S"); chmod(p, 0700);
+    mkd("RW"); mkf("L1/secret", "s"); P(p, sizeof p, "L1/secret"); chmod(p, 0600);
+    P(p, sizeof p, "L1/dev"); mknod(p, S_IFCHR | 0600, makedev(1, 3));
+    P(p, sizeof p, "U"); lchown(p, 1000, 1000); P(p, sizeof p, "W"); lchown(p, 1000, 1000);
+    { int r; pid_t pid = fork(); if (pid == 0) _exit(esc_child(1000)); r = k_status(pid); if (r) printf("# ns_escape: step %d\n", r); T("ns_user_no_escape", r == 0); }
+#undef T
+}
+
 static void rw_groups(const char *base, const char *tag)
 {
     snprintf(B, sizeof B, "%s/.ovl2", base);
@@ -1395,6 +1531,7 @@ static void rw_groups(const char *base, const char *tag)
     group_F(tag);
     group_W(tag);
     group_H(tag);
+    group_Z(tag);
     rmtree(B);
 }
 

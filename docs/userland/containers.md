@@ -17,7 +17,7 @@ The image ships Alpine's container stack (`podman`, `crun`, `conmon`, `netavark`
 
 ## Configuration shipped
 
-- [`ports/podman/storage.conf`](../../ports/podman/storage.conf) selects `driver = "vfs"`, `runroot = "/run/containers/storage"`, `graphroot = "/var/lib/containers/storage"`. The overlay driver is not available: overlayfs cannot be mounted yet and `fsopen`-family mounts are `ENOSYS`, so each layer is copied.
+- [`ports/podman/storage.conf`](../../ports/podman/storage.conf) selects `driver = "vfs"`, `runroot = "/run/containers/storage"`, `graphroot = "/var/lib/containers/storage"`. Each layer is copied; the native overlay driver can be chosen with `--storage-driver overlay` (see the limitations below).
 - [`ports/podman/containers.conf`](../../ports/podman/containers.conf) sets `firewall_driver = "nftables"` (netavark programs the net server's nf_tables store through the vanilla `nft` binary over NETLINK_NETFILTER; the net server's datapath enforces the resulting ruleset) and `pasta_options = ["--no-map-gw"]` (IPv4 and IPv6 are both forwarded, and `--no-map-gw` lets a container reach the LAN gateway instead of having it mapped to the host's loopback).
 - The file replaces the packaged `/usr/share/containers/containers.conf`, so it repeats the packaged `default_sysctls = ["net.ipv4.ping_group_range=0 0"]`. Without `NET_RAW` (the podman 5+ default) a container's busybox `ping` needs a ping socket, i.e. a `ping_group_range` that includes gid 0; dropping the line broke rootless `ping -6`.
 - `newuidmap` and `newgidmap` are installed setuid; Alpine ships them with file capabilities, which the image's filesystem does not carry.
@@ -51,12 +51,13 @@ The image ships Alpine's container stack (`podman`, `crun`, `conmon`, `netavark`
 | `leakns`, `leakdns` | 16 leaked uid-1001 user-namespace holders must not break DNS or later runs (the namespace-limit leak class above) |
 | `podbridge` | root `podman run` on the bridge: echo, host and bridge `wget`, DNS, 20x churn, no leaks (opt-in; needs a `LEANDROS_IMAGE_ARCHIVE` image) |
 | `podpasta` | rootless `podman` on pasta: echo, host `wget`, `-p` forward, IPv6 address/route and `ping -6`, DNS, churn, no leaked namespaces (opt-in, same image) |
+| `podovl` | root and rootless `podman --storage-driver overlay` with storage of its own: native mount, writes, `commit`, no mounts left (opt-in, same image) |
 
 `LEANDROS_IMAGE_ARCHIVE=<tar>` embeds a local OCI archive in the image so no registry is needed in-guest.
 
 ## Limitations and open work
 
-- **Storage stays on the `vfs` driver for now.** The kernel has a native overlayfs (`mount -t overlay`, writable with `upperdir`/`workdir`, layers on any mounted filesystem; see [../servers/filesystems.md](../servers/filesystems.md#overlayfs)) and the new mount API (`fsopen`/`fsconfig`/`fsmount`/`fspick`, `move_mount`, `mount_setattr`, crun's private procfs and sysfs). Podman's native overlay driver was tried and failed `podsmoke` and rootless podman on the farm, so `storage.conf` keeps `vfs` and sets no `graphroot`/`runroot` override for rootless users (an explicit graphroot overrides the rootless defaults). The vDSO exports Linux's symbol versions (`LINUX_2.6`, `LINUX_2.6.39` on arm64) because Go's runtime, which podman is built with, crashed without them.
+- **Storage stays on the `vfs` driver for now.** The kernel has a native overlayfs (`mount -t overlay`, writable with `upperdir`/`workdir`, layers on any mounted filesystem; see [../servers/filesystems.md](../servers/filesystems.md#overlayfs)) and the new mount API (`fsopen`/`fsconfig`/`fsmount`/`fspick`, `move_mount`, `mount_setattr`, crun's private procfs and sysfs). Podman's native overlay driver failed `podsmoke` and rootless podman when it was last tried. Two causes are fixed since (mount options longer than 256 bytes were refused, and overlay could not be mounted in a mount namespace); the opt-in suite `podovl` runs podman with `--storage-driver overlay`. Until it has passed on both architectures `storage.conf` keeps `vfs`. It sets no `graphroot`/`runroot` override for rootless users (an explicit graphroot overrides the rootless defaults). The vDSO exports Linux's symbol versions (`LINUX_2.6`, `LINUX_2.6.39` on arm64) because Go's runtime, which podman is built with, crashed without them.
 - VLAN filtering and STP on the bridge are stored only; ICMP errors for NATed flows are not translated.
 - Repeated rootless runs (20x churn) failed a few times in 20 before the lock-keying fix above; it had not been re-measured when this page was written.
 - `keyctl` is `ENOSYS`.

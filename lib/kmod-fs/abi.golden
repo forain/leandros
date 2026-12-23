@@ -239,7 +239,7 @@ KLayer.release 64
 KLayer.real 72
 KLayer.run_as 80
 KLayer.run_always 88
-KOvlStage size 192
+KOvlStage size 200
 KOvlStage.size 0
 KOvlStage.nlayers 4
 KOvlStage.has_upper 8
@@ -247,6 +247,8 @@ KOvlStage.has_work 12
 KOvlStage.userxattr 16
 KOvlStage.want_ro 20
 KOvlStage.cx 24
+KOvlStage.redir 184
+KOvlStage.flags 192
 KPostAttrs size 280
 KPostAttrs.size 0
 KPostAttrs.valid 4

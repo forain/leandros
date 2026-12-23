@@ -7,8 +7,8 @@ generic layer adapter (section "Write side" at the end).
 ## Pieces
 
 * `servers/overlay` (`overlay-server`): `OvlFs`, an ordinary `fscore::Fs` over stacked layers; `opts::parse`
-  (option table of design sec. 3.1, unknown key / `metacopy=on` / `redirect_dir=on` / `index=on` / `datadir+` /
-  `::` / `volatile`-less combinations EINVAL, `lowerdir+=`, `\:` and `\,` escapes, 1..500 layers, `upperdir`
+  (option table of design sec. 3.1, unknown key / `index=on` / `nfs_export=on` / `datadir+` / `::` /
+  `metacopy=on` with `userxattr` or a `redirect_dir` other than `on` EINVAL, `lowerdir+=`, `\:` and `\,` escapes, 1..500 layers, `upperdir`
   xor `workdir` is EINVAL). Host tests: `cargo test -p overlay-server --target x86_64-unknown-linux-gnu`
   (RamFs layers: merge, whiteouts, opaque dirs, type mismatch, d_ino == st_ino, cookie resume, private xattrs).
 * `fscore::stack`: the generic stacking layer. A `Layer` = `Arc<dyn Fs>` + the directory ino the layer is rooted
@@ -61,13 +61,11 @@ generic layer adapter (section "Write side" at the end).
   `VfsFs` (and the `/proc/sys/fs/ovl_selftest` self-test).
 * The overlay mount point must be a path that is its own backing path (a directory of the root volume, not inside
   a tmpfs instance): the mount table is keyed by backing path.
-* Mount namespaces other than 0: not wired (`sys_mount_ns` has no overlay path yet).
 * Access ACL decoding uses the generic Linux-xattr codec; a layer with another codec (f2fs compact) is not
   translated.
 * xattr-form whiteouts (`overlay.whiteout` on a zero-size regular file inside a directory whose `overlay.opaque` is `x`,
   as Linux) are honoured on the read side (lookup, readdir, "does a lower have it", write-side whiteout detection);
-  they are never created (whiteouts are chr 0:0). `xino=on`, `metacopy`, `redirect_dir`, `index`, `volatile` semantics
-  are not implemented.
+  they are never created (whiteouts are chr 0:0). `index=on` and `nfs_export=on` are EINVAL.
 * mmap of an overlay file maps the REAL layer file (lane ovlmmap, Linux `ovl_mmap`): `sys_mmap_inner` asks
   `fscore::fast::real_target` (overlay `FileOps::map_target` -> `Layer.real`) for the real `(port, ino)` of the open file
   and registers THAT inode in the mmap registry, so faults, `page_mkwrite`, write-back and msync run on the real fs's
@@ -152,6 +150,25 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   link/unlink/rmdir/mkdir-opaque/rename incl. EXDEV and NOREPLACE, unprivileged caller creds and ownership,
   persistence across remount), each for the trusted. and the userxattr (`ux`) forms, on a tmpfs instance, the legacy
   `/tmp` root and the default f2fs `/home` (the `tmproot_` and `f2fsleg_` tags are the `VfsFs` layers).
+
+### Mount namespaces, credentials, volatile, metacopy
+
+* A mount in a non-initial mount namespace gets a hidden superblock root (`mnt::sb_create`) and is attached to the namespace's
+  mount table; the last reference destroys it. Layers are resolved in the caller's namespace and hold a reference on the mounts
+  they stand on. The option string may be 4095 bytes long, as on Linux.
+* Every layer operation runs as the mounter's credential **registered at mount time**, never as the mounter's pid (which may be
+  gone or reused). When the mounter is not root of the initial user namespace every layer goes through `VfsFs`, whose path
+  operations check that credential: a mount in a user namespace gives no access the mounter did not have. Such a mount is
+  `nodev` and implies `userxattr`; device nodes of a lower layer are not copied up (EPERM), and a copy-up that cannot keep the
+  owner fails instead of giving the file to the mounter.
+* `volatile`: `fsync`, `O_SYNC` and `syncfs` on the overlay do nothing. `work/incompat/volatile/dirty` is created and any later
+  mount with that workdir is EINVAL until the directory is removed.
+* `metacopy=on` (implies `redirect_dir=on`): chmod, chown, utimes and xattr changes copy only the metadata up. The upper file has
+  the full size, no data and an empty `trusted.overlay.metacopy`; `Node.data` names the layer that has the data and reads, maps
+  and execs go there. A write open, a truncate to a non-zero size, a rename or a link copies the data first, syncs it, and
+  removes the xattr last. Such a file is EPERM on a mount without `metacopy=on` and EIO when its data is gone. Difference from
+  Linux: a rename completes the data instead of writing a redirect on the file; file redirects written by Linux are followed.
+* ovltest group `_Z_`, host tests `metacopy_*` and `volatile_marks_the_workdir`; podman on it: suite `podovl`.
 
 ### redirect_dir (lane ovlwrite)
 

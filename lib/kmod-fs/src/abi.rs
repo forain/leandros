@@ -528,7 +528,13 @@ pub struct KOvlStage {
     /// Layout: bit 0 = redirect_dir=on (create), bit 1 = follow redirects, bit 3 = the field is valid. Bits 2 and 4..31 are
     /// reserved: a module ignores them; with bit 3 clear the whole field is ignored (default: follow, never create).
     pub redir: u32,
+    /// Appended field after `redir` (same handshake: 0 from an older kernel, never read by an older module): `OVL_F_*`.
+    pub flags: u64,
 }
+/// `KOvlStage::flags`: `volatile` (syncs are skipped, the workdir is marked).
+pub const OVL_F_VOLATILE: u64 = 1;
+/// `KOvlStage::flags`: `metacopy=on`.
+pub const OVL_F_METACOPY: u64 = 2;
 
 pub type KstoreOpsFn = unsafe extern "C" fn() -> *const KStoreOps;
 pub type CopyRawFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> usize;

@@ -17,6 +17,16 @@ use crate::{Node, OvlFs};
 
 const CHUNK: usize = 128 * 1024;
 
+/// What the caller of a copy-up needs of a regular file's data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    /// Only the metadata changes: with `metacopy=on` the data stays below.
+    Meta,
+    /// The file is about to be truncated to nothing.
+    Nothing,
+    Data,
+}
+
 struct Names(Vec<(Vec<u8>, DirKind)>, u64);
 impl DirSink for Names {
     fn push(&mut self, name: &[u8], _ino: Ino, kind: DirKind, next: u64, _p: Option<Entry>) -> bool {
@@ -92,15 +102,29 @@ impl OvlFs {
 
     /// Remove everything below `work/work` (leftovers of an interrupted copy-up).
     pub(crate) fn clean_work(&self) {
+        for (name, _) in self.names_in(self.workd) { self.rm_rf(self.workd, &name); }
+    }
+
+    /// `work/incompat/<feature>`: a mount that a plain one cannot take over (`volatile`) was here. Linux refuses to mount.
+    pub(crate) fn work_incompat(&self) -> R<bool> {
+        match self.ufs().lookup(self.workd, b"incompat", &self.cx) {
+            Ok(e) => Ok(e.attr.is_dir() && !self.names_in(e.ino).is_empty()),
+            Err(e) if e == ENOENT => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The names in directory `dir` of the upper fs (those read before an error).
+    fn names_in(&self, dir: Ino) -> Vec<(Vec<u8>, DirKind)> {
         let mut n = Names(Vec::new(), 0);
         let mut cookie = 0;
         loop {
             let before = n.0.len();
-            if self.layers[0].reading(|fs| fs.readdir(self.workd, cookie, false, &mut n)).is_err() { break; }
+            if self.layers[0].reading(|fs| fs.readdir(dir, cookie, false, &mut n)).is_err() { break; }
             if n.0.len() == before || n.1 == cookie { break; }
             cookie = n.1;
         }
-        for (name, _) in n.0 { self.rm_rf(self.workd, &name); }
+        n.0
     }
 
     /// Delete `parent/name` of the upper fs, recursively (workdir scrap and emptied directories).
@@ -108,15 +132,7 @@ impl OvlFs {
         let fs = self.ufs();
         let Ok(e) = fs.lookup(parent, name, &self.cx) else { return };
         if e.attr.is_dir() {
-            let mut n = Names(Vec::new(), 0);
-            let mut cookie = 0;
-            loop {
-                let before = n.0.len();
-                if self.layers[0].reading(|fs| fs.readdir(e.ino, cookie, false, &mut n)).is_err() { break; }
-                if n.0.len() == before || n.1 == cookie { break; }
-                cookie = n.1;
-            }
-            for (c, _) in n.0 { self.rm_rf(e.ino, &c); }
+            for (c, _) in self.names_in(e.ino) { self.rm_rf(e.ino, &c); }
             let _ = fs.unlink(parent, name, true, &self.cx);
         } else {
             let _ = fs.unlink(parent, name, false, &self.cx);
@@ -225,10 +241,12 @@ impl OvlFs {
         Ok(true)
     }
 
-    /// Build a copy of lower object (`li`, `rino`) in the workdir and publish it at `to` = (upper directory, name); returns its
-    /// upper ino. Without `to` (the object has no name any more) it stays in the workdir until the next mount.
-    fn copy_object(&self, li: usize, rino: Ino, a: &Attr, t: &[u8], to: Option<(Ino, &[u8])>, data: bool) -> R<Ino> {
+    /// Build a copy of lower object (`li`, `rino`; data in `src`) in the workdir and publish it at `to` = (upper directory, name);
+    /// returns its upper ino and whether it is a metadata-only copy. Without `to` (the object has no name any more) it stays in
+    /// the workdir until the next mount.
+    fn copy_object(&self, li: usize, rino: Ino, a: &Attr, t: &[u8], to: Option<(Ino, &[u8])>, src: (usize, Ino), need: Need) -> R<(Ino, bool)> {
         let fs = self.ufs();
+        let mut meta_only = false;
         let mut link = Vec::new();
         let kind = a.kind();
         let e = match kind {
@@ -246,7 +264,14 @@ impl OvlFs {
         };
         self.forget_previous(e.ino);
         let r = (|| -> R<()> {
-            if kind == S_IFREG && data && a.size > 0 { self.copy_data(li, rino, e.ino, a.size)?; }
+            if kind == S_IFREG && a.size > 0 && need != Need::Nothing {
+                if need == Need::Meta && self.metacopy.load(Ordering::Relaxed) {
+                    // An upper file system without the xattr gets a full copy.
+                    meta_only = self.layers[0].changing(|fs| fs.xattr_set(e.ino, self.opaque_ns(), b"overlay.metacopy", b"", 0)).is_ok();
+                }
+                if meta_only { fs.setattr(e.ino, &SetAttr { mask: sa::SIZE, size: a.size, ..SetAttr::default() }, &self.cx)?; }
+                else { self.copy_data(src.0, src.1, e.ino, a.size)?; }
+            }
             self.copy_xattrs(li, rino, e.ino)?;
             // The mode while the copy is still the mounter's (afterwards it takes CAP_FOWNER), then the owner, as Linux
             // `ovl_set_attr`. Our chown clears the setid bits, so a file that has them gets its mode once more.
@@ -259,18 +284,51 @@ impl OvlFs {
         if let Err(x) = r { self.rm_rf(self.workd, t); self.ne(self.workd, t); return Err(x); }
         self.ne(self.workd, t); self.nt(e.ino);
         if let Some((pup, name)) = to { self.ne(pup, name); self.nt(pup); }
-        Ok(e.ino)
+        Ok((e.ino, meta_only))
+    }
+
+    /// Upper file `up` of node `n` is a metadata-only copy: give it the data `need` asks for. The xattr goes last, so after
+    /// a crash, an error or a kill the file is still read from below. The caller holds `Node::cpl`.
+    fn finish_data(&self, n: &Node, up: Ino, need: Need) -> R<()> {
+        let src = *n.data.lock();
+        let Some((dl, di)) = src else { return Ok(()) };
+        if need == Need::Meta { return Ok(()); }
+        let fs = self.ufs();
+        let a = self.layers[0].reading(|fs| fs.getattr(up))?;
+        if need == Need::Nothing {
+            fs.setattr(up, &SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() }, &self.cx)?;
+        } else {
+            self.copy_data(dl as usize, di, up, a.size)?;
+            if !self.is_volatile() {
+                let (fh, _) = fs.open(up, 1, &self.cx)?;
+                let r = self.layers[0].reading(|fs| fs.fsync(up, fh, true));
+                self.layers[0].reading(|fs| fs.release(up, fh));
+                r?;
+            }
+            // A link or a rename is not a change of the data.
+            let _ = fs.setattr(up, &SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: a.atime_ns, mtime_ns: a.mtime_ns, ..SetAttr::default() }, &self.cx);
+        }
+        self.layers[0].changing(|fs| fs.xattr_remove(up, self.opaque_ns(), b"overlay.metacopy"))?;
+        *n.data.lock() = None;
+        self.nt(up);
+        Ok(())
     }
 
     /// Copy node `ino` (and its parents, topmost first) up to the upper layer; returns its upper ino. The caller holds no
     /// `Node::cpl`, or `ino` is a directory and it holds that of a file. A copy that fails or whose thread is killed leaves
     /// nothing, and the next one who needs it tries again.
-    pub(crate) fn copy_up(&self, ino: u64, data: bool) -> R<Ino> {
+    pub(crate) fn copy_up(&self, ino: u64, need: Need) -> R<Ino> {
         if !self.rw { return Err(EROFS); }
         let n = self.node(ino)?;
         loop {
             let (li, rino) = self.top(&n);
-            if li == 0 { return Ok(rino); }
+            if li == 0 {
+                if need != Need::Meta && n.data.lock().is_some() {
+                    let _copying = self.hold_copy(&n)?;
+                    self.finish_data(&n, rino, need)?;
+                }
+                return Ok(rino);
+            }
             // The highest one whose parent is in the upper layer already.
             let (mut at, mut an) = (ino, n.clone());
             loop {
@@ -280,12 +338,12 @@ impl OvlFs {
                 if self.top(&pn).0 == 0 { break; }
                 (at, an) = (p, pn);
             }
-            self.copy_one(&an, at != ino || data)?;
+            self.copy_one(&an, if at == ino { need } else { Need::Meta })?;
         }
     }
 
     /// Copy `n` up unless another thread did so while this one waited.
-    fn copy_one(&self, n: &Node, data: bool) -> R<()> {
+    fn copy_one(&self, n: &Node, need: Need) -> R<()> {
         let _copying = self.hold_copy(n)?;
         let (li, rino) = self.top(n);
         if li == 0 { return Ok(()); }
@@ -294,18 +352,23 @@ impl OvlFs {
         let (pli, pup) = self.top(&*self.node(pino)?);
         if named && pli != 0 { return Ok(()); } // moved to another directory meanwhile: look again
         let a = self.layers[li].reading(|fs| fs.getattr(rino))?;
+        let src = self.data_src(n);
         let t = self.tmpname();
-        let new = self.copy_object(li, rino, &a, &t, named.then_some((pup, &name[..])), data)?;
+        let (new, meta_only) = self.copy_object(li, rino, &a, &t, named.then_some((pup, &name[..])), src, need)?;
+        // A reader that finds the new top must already find where its data is.
+        if meta_only { *n.data.lock() = Some((src.0 as u16, src.1)); }
         let mut st = n.stack.lock();
         if a.is_dir() { st.insert(0, (0, new)); } else { *st = alloc::vec![(0u16, new)]; }
+        drop(st);
+        if !meta_only { *n.data.lock() = None; }
         // The other names keep the lower file: this one is another file now, and shows so.
         if n.shown.load(Ordering::Relaxed) != 0 { n.shown.store(self.tag(0, new), Ordering::Relaxed); }
         Ok(())
     }
 
     pub(crate) fn w_setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> {
-        let data = !(sa.mask & fscore::sa::SIZE != 0 && sa.size == 0);
-        let up = self.copy_up(ino.0, data)?;
+        let need = if sa.mask & fscore::sa::SIZE == 0 { Need::Meta } else if sa.size == 0 { Need::Nothing } else { Need::Data };
+        let up = self.copy_up(ino.0, need)?;
         // The set-id kill of a write stays the kernel's own change (Serve asks for it with this flag).
         let r = self.ufs().setattr(up, sa, &Cx { _rsvd: cx._rsvd & CX_KILLPRIV, ..self.cx });
         self.nt(up);
@@ -314,7 +377,7 @@ impl OvlFs {
     }
 
     pub(crate) fn w_xattr(&self, ino: Ino, f: impl FnOnce(&Arc<dyn Fs>, Ino) -> R<()>) -> R<()> {
-        let up = self.copy_up(ino.0, true)?;
+        let up = self.copy_up(ino.0, Need::Meta)?;
         let r = self.layers[0].changing(|fs| f(fs, up));
         self.nt(up);
         r
@@ -349,7 +412,7 @@ impl OvlFs {
         let _names = self.hold_dir(&dn)?;
         if dn.gone.load(Ordering::SeqCst) { return Err(ENOENT); }
         match self.lookup_nolock(dir, name, cx) { Ok(_) => return Err(EEXIST), Err(e) if e == ENOENT => {} Err(e) => return Err(e) }
-        let pup = self.copy_up(dir.0, false)?;
+        let pup = self.copy_up(dir.0, Need::Meta)?;
         let dstack: Vec<(u16, Ino)> = dn.stack.lock().clone();
         let fs = self.ufs();
         let upstate = fs.lookup(pup, name, &self.cx);
@@ -437,7 +500,7 @@ impl OvlFs {
             if !isdir { return Err(ENOTDIR); }
             if !self.dir_empty(e.ino.0)? { return Err(ENOTEMPTY); }
         } else if isdir { return Err(EISDIR); }
-        let pup = self.copy_up(dir.0, false)?;
+        let pup = self.copy_up(dir.0, Need::Meta)?;
         let _no_copy = self.hold_copy(&vn)?; // a copy-up under way would publish the name again
         let dstack: Vec<(u16, Ino)> = dn.stack.lock().clone();
         let lower = self.lower_has(&dstack, name)?;
@@ -483,8 +546,8 @@ impl OvlFs {
         let (sli, sr) = self.top(&sn);
         if self.layers[sli].reading(|fs| fs.getattr(sr))?.is_dir() { return Err(EPERM); }
         if sli != 0 && sn.gone.load(Ordering::SeqCst) { return Err(ENOENT); }
-        let up = self.copy_up(ino.0, true)?;
-        let pup = self.copy_up(dir.0, false)?;
+        let up = self.copy_up(ino.0, Need::Data)?;
+        let pup = self.copy_up(dir.0, Need::Meta)?;
         let fs = self.ufs();
         let t = self.tmpname();
         fs.link(up, self.workd, &t, &self.cx)?;
@@ -538,9 +601,9 @@ impl OvlFs {
                 redirect = Some(self.lower_path(se.ino.0)?);
             }
         }
-        let spup = self.copy_up(od.0, false)?;
-        let dpup = self.copy_up(nd.0, false)?;
-        let up = if isdir { if redirect.is_some() { self.copy_up(se.ino.0, false)? } else { self.top(&sn).1 } } else { self.copy_up(se.ino.0, true)? };
+        let spup = self.copy_up(od.0, Need::Meta)?;
+        let dpup = self.copy_up(nd.0, Need::Meta)?;
+        let up = if isdir { if redirect.is_some() { self.copy_up(se.ino.0, Need::Meta)? } else { self.top(&sn).1 } } else { self.copy_up(se.ino.0, Need::Data)? };
         // From here on nobody copies the object up whose name is taken over: it would publish that name again.
         let _no_copy = match &tn { Some(t) => Some(self.hold_copy(t)?), None => None };
         let sdstack: Vec<(u16, Ino)> = odn.stack.lock().clone();

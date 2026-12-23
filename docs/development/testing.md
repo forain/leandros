@@ -127,7 +127,7 @@ Added in the 2026-11-11 to 11-17 wave:
 | `longline` and `rawline` | The serial input path: an 85-step command of about 4 KB must run, and (`rawline`) typed as one unpaced burst it must arrive above a minimum end-to-end rate. They exist because of the COM1 receive-FIFO trigger (set to 14 bytes on x86-64 so console input is no longer starved) |
 | `execdev` (regress) | an `ET_EXEC` image whose segments sit at the QEMU virt GIC and UART addresses must run: every aarch64 user page-table root used to carry kernel-only identity pages there, which shadowed the user mapping and made MAME (linked at lld's default base) fault forever. Fixed in `arch/aarch64/src/paging.rs` |
 | `harness` | `harnesstest.py`: the harness itself (line-buffered output, automatic `-D` when host tracing is on, quoted commands surviving the ssh hop) |
-| `podsmoke`, `podbridge`, `podpasta`, `podpause` | Root and rootless `podman run`, the default bridge, pasta port forwarding, pause/unpause |
+| `podsmoke`, `podbridge`, `podpasta`, `podpause`, `podovl` | Root and rootless `podman run`, the default bridge, pasta port forwarding, pause/unpause, the native overlay storage driver |
 
 Added in the 2026-11-17 to 11-28 wave (suite names as in `SUITES`; `host:` scripts boot their own VM):
 

@@ -15,6 +15,7 @@ struct Node {
     attr: Attr,
     parent: u64,
     link: Vec<u8>,
+    data: Vec<u8>, // may be shorter than attr.size: the rest reads as zeros
     names: BTreeMap<Vec<u8>, (u64, u64)>, // name -> (seq, ino)
     order: BTreeMap<u64, Vec<u8>>,        // seq -> name
     next_seq: u64,
@@ -53,7 +54,7 @@ impl Inner {
             ..Attr::default()
         };
         self.nodes.insert(ino, Node {
-            attr, parent, link: Vec::new(), names: BTreeMap::new(), order: BTreeMap::new(),
+            attr, parent, link: Vec::new(), data: Vec::new(), names: BTreeMap::new(), order: BTreeMap::new(),
             next_seq: 1, xattrs: BTreeMap::new(),
         });
         ino
@@ -169,6 +170,7 @@ impl InodeOps for RamFs {
         if sa.mask & sa::SIZE != 0 {
             match n.attr.kind() { S_IFREG => {}, S_IFDIR => return Err(EISDIR), _ => return Err(EINVAL) }
             n.attr.size = sa.size;
+            n.data.truncate(sa.size as usize);
             n.attr.blocks = (sa.size + 511) / 512;
             n.attr.mtime_ns = t;
         }
@@ -376,6 +378,28 @@ impl InodeOps for RamFs {
 
 impl FileOps for RamFs {
     fn fsync(&self, _ino: Ino, _fh: Fh, _datasync: bool) -> R<()> { self.probe.log.lock().push("fsync"); Ok(()) }
+    fn write_file(&self, ino: Ino, _fh: Fh, off: u64, src: *const u8, len: usize, _cx: &Cx) -> R<usize> {
+        let mut g = self.inner.lock();
+        let t = g.tick();
+        let n = g.nodes.get_mut(&ino.0).ok_or(ESTALE)?;
+        let end = off as usize + len;
+        if n.data.len() < end { n.data.resize(end, 0); }
+        // SAFETY: the caller hands `len` readable bytes (host tests only).
+        unsafe { core::ptr::copy_nonoverlapping(src, n.data.as_mut_ptr().add(off as usize), len); }
+        n.attr.size = n.attr.size.max(end as u64);
+        n.attr.mtime_ns = t;
+        Ok(len)
+    }
+    fn read_user(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        let g = self.inner.lock();
+        let n = g.nodes.get(&ino.0).ok_or(ESTALE)?;
+        let len = (n.attr.size.saturating_sub(off) as usize).min(len);
+        for i in 0..len {
+            // SAFETY: `dst` holds `len` bytes (host tests only).
+            unsafe { *dst.add(i) = n.data.get(off as usize + i).copied().unwrap_or(0); }
+        }
+        Ok(len)
+    }
 }
 impl AddressSpaceOps for RamFs {
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {

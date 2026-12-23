@@ -268,3 +268,139 @@ fn owners_without_cap_chown() {
         } else { assert_eq!(r, Ok((7, 0o4755))); }
     }
 }
+
+fn put(fs: &Arc<RamFs>, i: Ino, s: &[u8]) { let (fh, _) = fs.open(i, 1, &cx()).unwrap(); fs.write_file(i, fh, 0, s.as_ptr(), s.len(), &cx()).unwrap(); fs.release(i, fh); }
+fn get(o: &dyn FileOps, i: Ino) -> Vec<u8> { let mut b = vec![0u8; 64]; let n = o.read_user(i, 0, b.as_mut_ptr(), 64).unwrap(); b.truncate(n); b }
+fn is_meta(up: &Arc<RamFs>, dir: Ino, n: &str) -> bool {
+    let i = up.lookup(dir, n.as_bytes(), &cx()).unwrap().ino;
+    up.xattr_get(i, XattrNs::Trusted, b"overlay.metacopy", &mut Vec::new()).is_ok()
+}
+fn chmod(o: &OvlFs, i: Ino, mode: u32) { o.setattr(i, &SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &cx()).unwrap(); }
+fn meta_setup() -> (Arc<RamFs>, Arc<RamFs>, Arc<OvlFs>) {
+    let (up, lo, o) = setup();
+    put(&lo, lo.lookup(lo.root(), b"f", &cx()).unwrap().ino, b"lower-data");
+    o.set_metacopy(true);
+    o.set_redirect(true, true);
+    (up, lo, o)
+}
+fn again(up: &Arc<RamFs>, lo: &Arc<RamFs>) -> R<Arc<OvlFs>> {
+    let w = up.lookup(up.root(), b"w", &cx()).unwrap().ino;
+    OvlFs::new_rw(vec![layer(up), layer(lo)], false, cx(), Layer::new(up.clone(), w))
+}
+
+/// `metacopy=on`: a chmod copies no data, reads still show it, a later write open completes the file.
+#[test]
+fn metacopy_chmod_then_write() {
+    let (up, lo, o) = meta_setup();
+    let f = lk(&o, o.root(), "f").unwrap().ino;
+    chmod(&o, f, 0o600);
+    let u = up.lookup(up.root(), b"f", &cx()).unwrap();
+    assert!(is_meta(&up, up.root(), "f") && u.attr.size == 10);
+    assert_eq!(get(&*up, u.ino), vec![0u8; 10], "no data was copied");
+    let a = o.getattr(f).unwrap();
+    assert_eq!((a.mode & 0o7777, a.size), (0o600, 10));
+    assert_eq!(get(&*o, f), b"lower-data");
+    let (fh, _) = o.open(f, 0, &cx()).unwrap();
+    let mut b = [0u8; 10];
+    assert_eq!(o.read_file(f, fh, 0, b.as_mut_ptr(), 10, &cx()).unwrap(), 10);
+    o.release(f, fh);
+    assert_eq!(&b, b"lower-data");
+    let (fh, _) = o.open(f, 1, &cx()).unwrap();
+    o.write_file(f, fh, 0, b"UPPER".as_ptr(), 5, &cx()).unwrap();
+    o.release(f, fh);
+    assert!(!is_meta(&up, up.root(), "f"));
+    assert_eq!(get(&*o, f), b"UPPER-data");
+    assert_eq!(get(&*lo, lo.lookup(lo.root(), b"f", &cx()).unwrap().ino), b"lower-data");
+}
+
+/// The next mount finds the data again; without `metacopy=on` it refuses the file instead of showing zeros; EIO without the data.
+#[test]
+fn metacopy_survives_a_remount() {
+    let (up, lo, o) = meta_setup();
+    chmod(&o, lk(&o, o.root(), "f").unwrap().ino, 0o600);
+    drop(o);
+    let o = again(&up, &lo).unwrap();
+    assert_eq!(lk(&o, o.root(), "f").err(), Some(EPERM));
+    o.set_metacopy(true);
+    let f = lk(&o, o.root(), "f").unwrap().ino;
+    assert_eq!(get(&*o, f), b"lower-data");
+    drop(o);
+    lo.unlink(lo.root(), b"f", false, &cx()).unwrap();
+    let o = again(&up, &lo).unwrap();
+    o.set_metacopy(true);
+    assert_eq!(lk(&o, o.root(), "f").err(), Some(EIO));
+}
+
+/// Rename and link complete the data first; truncating to nothing needs none and leaves an ordinary file.
+#[test]
+fn metacopy_rename_link_truncate() {
+    let (up, lo, o) = meta_setup();
+    let f = lk(&o, o.root(), "f").unwrap().ino;
+    chmod(&o, f, 0o600);
+    o.rename(o.root(), b"f", o.root(), b"f2", RenameFlags(0), &cx()).unwrap();
+    assert!(!is_meta(&up, up.root(), "f2"));
+    assert_eq!(get(&*o, lk(&o, o.root(), "f2").unwrap().ino), b"lower-data");
+    let (up, _lo, o) = meta_setup();
+    let f = lk(&o, o.root(), "f").unwrap().ino;
+    chmod(&o, f, 0o600);
+    o.link(f, o.root(), b"l", &cx()).unwrap();
+    assert!(!is_meta(&up, up.root(), "l"));
+    assert_eq!(get(&*o, f), b"lower-data");
+    let (up, _lo, o) = meta_setup();
+    let f = lk(&o, o.root(), "f").unwrap().ino;
+    chmod(&o, f, 0o600);
+    o.setattr(f, &SetAttr { mask: sa::SIZE, size: 0, ..SetAttr::default() }, &cx()).unwrap();
+    assert!(!is_meta(&up, up.root(), "f"));
+    assert_eq!(get(&*o, f), b"");
+    let _ = lo;
+}
+
+/// A redirect on a metadata-only file (written by Linux on rename) names its data.
+#[test]
+fn metacopy_follows_a_file_redirect() {
+    let (up, lo) = (RamFs::new(), RamFs::new());
+    let w = mk(&up, up.root(), "w", NewNode::Dir);
+    let d = mk(&lo, lo.root(), "d", NewNode::Dir);
+    put(&lo, mk(&lo, d, "orig", NewNode::Reg), b"abc");
+    for (n, r) in [("abs", &b"/d/orig"[..]), ("gone", b"/d/none")] {
+        let i = mk(&up, up.root(), n, NewNode::Reg);
+        up.setattr(i, &SetAttr { mask: sa::SIZE, size: 3, ..SetAttr::default() }, &cx()).unwrap();
+        up.xattr_set(i, XattrNs::Trusted, b"overlay.metacopy", b"", 0).unwrap();
+        up.xattr_set(i, XattrNs::Trusted, b"overlay.redirect", r, 0).unwrap();
+    }
+    let o = OvlFs::new_rw(vec![layer(&up), layer(&lo)], false, cx(), Layer::new(up.clone(), w)).unwrap();
+    o.set_metacopy(true);
+    assert_eq!(get(&*o, lk(&o, o.root(), "abs").unwrap().ino), b"abc");
+    assert_eq!(lk(&o, o.root(), "gone").err(), Some(EIO));
+}
+
+/// Without `metacopy=on` a chmod copies the data as before.
+#[test]
+fn no_metacopy_by_default() {
+    let (up, lo, o) = setup();
+    put(&lo, lo.lookup(lo.root(), b"f", &cx()).unwrap().ino, b"lower-data");
+    chmod(&o, lk(&o, o.root(), "f").unwrap().ino, 0o600);
+    assert!(!is_meta(&up, up.root(), "f"));
+    assert_eq!(get(&*up, up.lookup(up.root(), b"f", &cx()).unwrap().ino), b"lower-data");
+}
+
+/// `volatile` marks the workdir; no later mount takes it over until the mark is removed.
+#[test]
+fn volatile_marks_the_workdir() {
+    let (up, lo, o) = setup();
+    o.set_volatile().unwrap();
+    let f = lk(&o, o.root(), "f").unwrap().ino;
+    let (fh, _) = o.open(f, 1, &cx()).unwrap();
+    o.fsync(f, fh, false).unwrap();
+    o.release(f, fh);
+    drop(o);
+    assert_eq!(again(&up, &lo).err(), Some(EINVAL));
+    let w = up.lookup(up.root(), b"w", &cx()).unwrap().ino;
+    let wk = up.lookup(w, b"work", &cx()).unwrap().ino;
+    let i = up.lookup(wk, b"incompat", &cx()).unwrap().ino;
+    let v = up.lookup(i, b"volatile", &cx()).unwrap().ino;
+    up.unlink(v, b"dirty", false, &cx()).unwrap();
+    up.unlink(i, b"volatile", true, &cx()).unwrap();
+    // an empty `incompat` is no objection
+    assert!(again(&up, &lo).is_ok());
+}
