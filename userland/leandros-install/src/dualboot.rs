@@ -120,6 +120,18 @@ impl<'a> Gate<'a> {
     }
 }
 
+/// W1: refuse while a Windows on the disk is not cleanly shut down.
+fn windows_gate(gate: &mut Gate, disk: &mut File, g: &Gpt) {
+    let c = crate::windows::check(disk, g);
+    if !c.problems.is_empty() {
+        gate.fail("W1", "Windows", &c.problems.join("; "));
+    } else if c.clean > 0 {
+        gate.pass("W1", "Windows", &format!("{} NTFS volume(s), clean, not hibernated, not encrypted", c.clean));
+    } else {
+        gate.na("W1", "Windows", "no Windows volume on this disk");
+    }
+}
+
 /// `BLKWRWIN` on `f` (a whole-disk node). Ranges are (start, len) in 512-byte
 /// units; an empty list closes the window.
 #[repr(C)]
@@ -423,6 +435,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
     // to the shrunk filesystem, which opens the gap the v1a flow below installs into.
     let g_disk = g.clone();
     let mut g = g;
+    windows_gate(&mut gate, &mut disk, &g_disk);
     let mut sessb: Option<crate::shrink::SessB> = None;
     if o.after_shrink {
         match crate::shrink::session_b(&g_disk, &target, o.backup_root.as_deref()) {
@@ -478,6 +491,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
         f.read_to_end(&mut v).map_err(|e| e.to_string())?;
         v
     };
+    let mut menu = true;
     match &esp_ent {
         None => gate.fail("G6", "ESP", &format!("{} EFI system partitions on the target (need exactly 1)", esps.len())),
         Some(e) => {
@@ -487,9 +501,14 @@ pub fn install(o: &Opts) -> Result<(), String> {
                 Ok(p) if !p.fat32 => gate.fail("G6", "ESP", "the ESP is not FAT32"),
                 Ok(p) if p.dirty => gate.fail("G6", "ESP", "the ESP has its dirty bit set (fsck it first)"),
                 Ok(p) if p.has_ours => gate.fail("G6", "ESP", "LeandrOS files already exist on the ESP (repair flow: leandros-install repair-esp)"),
-                Ok(p) if !p.has_entries_dir => gate.fail("G6", "ESP", "no /loader/entries (not a systemd-boot ESP)"),
+                Ok(p) if !p.has_entries_dir && !p.has_windows => gate.fail("G6", "ESP", "no /loader/entries (not a systemd-boot ESP) and no Windows boot manager"),
+                Ok(p) if !p.has_entries_dir && !o.windows => gate.fail("G6", "ESP", "only Windows boots from this ESP: LeandrOS would need a firmware boot entry that you add yourself (--windows accepts that)"),
                 Ok(p) if p.free_bytes < MIB + limine_bin.len() as u64 => gate.fail("G6", "ESP", "not enough free space on the ESP"),
-                Ok(p) => gate.pass("G6", "ESP", &format!("FAT32, clean, systemd-boot layout, {} KiB free, no LeandrOS files yet", p.free_bytes >> 10)),
+                Ok(p) => {
+                    menu = p.has_entries_dir;
+                    let kind = if menu { "systemd-boot layout" } else { "Windows boot manager" };
+                    gate.pass("G6", "ESP", &format!("FAT32, clean, {kind}, {} KiB free, no LeandrOS files yet", p.free_bytes >> 10));
+                }
             }
         }
     }
@@ -541,7 +560,7 @@ pub fn install(o: &Opts) -> Result<(), String> {
             &format!("p{} entry:\n  old: {}\n  new: {}", sb_.slot + 1, fmt(&old), fmt(&new)),
         );
     }
-    let shared = esp::shared_files(efi_name, &limine_bin, &boot_pu);
+    let shared = esp::shared_files(efi_name, &limine_bin, &boot_pu, menu);
     let esp_list: Vec<String> = shared.iter().map(|(p, d)| format!("{{\"path\":\"/{}\",\"bytes\":{}}}", esc(p), d.len())).collect();
     out.event(
         &format!(
@@ -555,6 +574,9 @@ pub fn install(o: &Opts) -> Result<(), String> {
         ),
     );
     crate::install::emit_setup(o, &out);
+    if !menu && o.dry_run {
+        out.info(&crate::windows::boot_help(efi_name));
+    }
     if o.dry_run {
         let (old, new) = esp::preview_conf_rw(&src_esp, &root_pu, &rw).map_err(|e| format!("boot ESP limine.conf: {}", e))?;
         out.event(
@@ -664,6 +686,9 @@ pub fn install(o: &Opts) -> Result<(), String> {
 
     if let Some(sb_) = &sessb {
         crate::shrink::finish_b(&sb_.dir);
+    }
+    if !menu {
+        out.info(&crate::windows::boot_help(efi_name));
     }
     out.event(
         &format!(
@@ -781,6 +806,7 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
     if !gate.failed.iter().any(|f| f == "R2") {
         gate.pass("R2", "disk", "valid GPT (primary = backup), pure protective MBR, nothing mounted");
     }
+    windows_gate(&mut gate, &mut disk, &g);
     // R3: the set, by type GUID and attribute bit 63.
     let set = match find_set(&g) {
         Ok(s) => {
@@ -830,15 +856,19 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
     let src_esp = Dev::open_window(&sdisk, esp_part.start, esp_part.size, false).map_err(|e| format!("boot ESP: {}", e))?;
     let efi_name = crate::conf::EFI_NAME;
     let limine_bin = read_fat_file(&src_esp, &format!("EFI/BOOT/{}", efi_name)).map_err(|e| format!("boot ESP {}: {}", efi_name, e))?;
+    let mut menu = true;
     {
         let d = Dev::open_window(&target, set.esp.first * S, len(&set.esp), false).map_err(|e| e.to_string())?;
         match esp::probe_shared(&d) {
             Err(er) => gate.fail("R6", "ESP", &format!("cannot read the ESP: {}", er)),
             Ok(p) if !p.fat32 => gate.fail("R6", "ESP", "the ESP is not FAT32"),
             Ok(p) if p.dirty => gate.fail("R6", "ESP", "the ESP has its dirty bit set (fsck it first)"),
-            Ok(p) if !p.has_entries_dir => gate.fail("R6", "ESP", "no /loader/entries (not a systemd-boot ESP)"),
+            Ok(p) if !p.has_entries_dir && !p.has_windows => gate.fail("R6", "ESP", "no /loader/entries (not a systemd-boot ESP) and no Windows boot manager"),
             Ok(p) if p.free_bytes < MIB => gate.fail("R6", "ESP", "not enough free space on the ESP"),
-            Ok(p) => gate.pass("R6", "ESP", &format!("FAT32, clean, systemd-boot layout, {} KiB free", p.free_bytes >> 10)),
+            Ok(p) => {
+                menu = p.has_entries_dir;
+                gate.pass("R6", "ESP", &format!("FAT32, clean, {}, {} KiB free", if menu { "systemd-boot layout" } else { "Windows boot manager" }, p.free_bytes >> 10));
+            }
         }
     }
     // R7: backup space; R8: power.
@@ -858,7 +888,7 @@ pub fn reinstall(o: &Opts) -> Result<(), String> {
         return Err(format!("preflight failed: {}", gate.failed.join(",")));
     }
     let nvme = plan::bus_of(&tname) == "nvme";
-    let shared = esp::shared_files(efi_name, &limine_bin, &boot_pu);
+    let shared = esp::shared_files(efi_name, &limine_bin, &boot_pu, menu);
     let n = |e: &gpt::Entry| g.used().iter().find(|(_, x)| x.first == e.first).map_or(0, |(i, _)| i + 1);
     let act = |role: &str, e: &gpt::Entry, action: &str| {
         format!("{{\"role\":\"{}\",\"n\":{},\"first\":{},\"last\":{},\"partuuid\":\"{}\",\"action\":\"{}\"}}", role, n(e), e.first, e.last, pu(e), action)

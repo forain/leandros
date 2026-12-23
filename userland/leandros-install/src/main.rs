@@ -18,7 +18,8 @@ const USAGE: &str = "usage:
   leandros-install install --target /dev/X --yes [--root-gib N] [--allow-removable]
                            [--no-verify] [--zero-fill] [--json] [--dry-run]
   leandros-install install --mode dualboot --target /dev/X --use-free --yes [--root-gib N]
-                           [--json] [--dry-run]   (installs only into unallocated space)
+                           [--windows] [--json] [--dry-run]   (installs only into unallocated space; --windows
+                           accepts a disk only Windows boots from, LeandrOS then needs a firmware boot entry)
   leandros-install install --mode dualboot --target /dev/X --after-shrink --yes [--root-gib N]
                            [--json] [--dry-run]   (session B: needs shrink-status ready_b; shrinks the
                            p2 GPT entry to the shrunk filesystem, then installs into the freed gap)
@@ -118,6 +119,7 @@ fn parse_opts(args: &[String]) -> Opts {
             "--keep-home" => { o.wipe_home = false; i += 1; }
             "--wipe-home" => { o.wipe_home = true; i += 1; }
             "--use-free" => { o.use_free = true; i += 1; }
+            "--windows" => { o.windows = true; i += 1; }
             "--after-shrink" => { o.after_shrink = true; o.use_free = true; i += 1; }
             "--backup-root" => { o.backup_root = Some(args.get(i + 1).cloned().unwrap_or_else(|| die("missing value"))); i += 2; }
             "--user" => { o.setup_args.user = Some(val(i)); i += 2; }

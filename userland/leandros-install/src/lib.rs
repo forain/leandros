@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 
 pub mod mkhome;
+pub mod ntfs;
+pub mod windows;
 
 // Shared with userland/espctl (no fork): block cache, partition scan, limine.conf.
 #[path = "../../espctl/src/conf.rs"]

@@ -23,6 +23,8 @@ pub struct Opts {
     pub json: bool,
     pub dualboot: bool,
     pub use_free: bool,
+    /// The person agreed to an ESP that only Windows boots from (no menu entry is added).
+    pub windows: bool,
     pub after_shrink: bool,
     pub backup_root: Option<String>,
     pub reinstall: bool,
