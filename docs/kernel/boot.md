@@ -203,7 +203,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `apic.x2apic=`, `timer.tscdeadline=` | on | `0` disables x2APIC / TSC-deadline under a hypervisor | [arch-x86_64](arch-x86_64.md) |
 | `pveoi=` | on | `0` sends every EOI to the APIC under KVM (no paravirtual EOI) | [arch-x86_64](arch-x86_64.md) |
 | `amdvi.off=` | `0` | `1` skips AMD-Vi detection | [arch-x86_64](arch-x86_64.md) |
-| `stop.fiq=` | `0` | `1` also stops CPUs that keep interrupts masked (panic, reboot, power-off), with an FIQ; GICv3, kernel at EL1 | [arch-aarch64](arch-aarch64.md) |
+| `stop.fiq=` | `0` | `1` also stops CPUs that keep interrupts masked (panic, reboot, power-off, kexec), with an FIQ; GICv3, kernel at EL1 | [arch-aarch64](arch-aarch64.md) |
 | `a64.retflush=` | `0` | `1` flushes the TLB on every return to user | [arch-aarch64](arch-aarch64.md) |
 | `its.sweep=`, `its.lab=`, `its.diag2=`, `gic.its.force=` | off | GICv3 ITS diagnostics | [arch-aarch64](arch-aarch64.md) |
 | `vdso.tsc=` | auto | `0`/`1` force the vDSO user-mode clock off/on | [time](time.md) |

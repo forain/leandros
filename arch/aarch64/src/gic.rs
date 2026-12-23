@@ -1508,7 +1508,11 @@ fn gich_quiesce_if_present() {
 /// This CPU's interface off (an AP on its way to CPU_OFF).
 pub fn kexec_cpu_off() {
     unsafe {
-        if is_v3() { icc::igrpen1_el1::write(0); isb(); } else {
+        if is_v3() {
+            icc::igrpen1_el1::write(0);
+            if stop_fiq() { icc::igrpen0_el1::write(0); }
+            isb();
+        } else {
             // This CPU's banked SGI/PPI state lives in the always-on
             // distributor: disable, unpend and deactivate it before CPU_OFF.
             gicd_w32(GICD_ICENABLER0, 0xFFFF_FFFF);

@@ -371,7 +371,7 @@ def main(argv):
             restart("restart broken", arch, "fault", -1, broken=True)
     if "fiq" in only and arch == "aarch64":
         fault("fiq fault", arch, "irqmask", " stop.fiq=1")
-        cycle("fiq", arch, "irqmask", False, " stop.fiq=1")
+        cycle("fiq", arch, "irqmask", True, " stop.fiq=1")
     if "cross" in only and arch == "x86_64":  # aarch64: the panicking CPU has the stop SGI masked
         cross("cross", arch)
     if "resetlog" in only:
