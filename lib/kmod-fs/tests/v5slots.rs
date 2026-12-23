@@ -51,7 +51,9 @@ fn klayer_v4_prefix_leaves_the_tail() {
     let src = [0x11u8; 256];
     unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), canary.as_mut_ptr(), v4); }
     assert!(canary[v4..core::mem::size_of::<KLayer>()].iter().all(|&b| b == 0xA5));
-    assert!(v4 + core::mem::size_of::<usize>() == core::mem::size_of::<KLayer>());
+    // `real` directly after the v4 fields, then `run_as` and `run_always` (with its padding) as the tail.
+    assert!(v4 + core::mem::size_of::<usize>() == core::mem::offset_of!(KLayer, run_as));
+    assert!(core::mem::offset_of!(KLayer, run_as) + 2 * core::mem::size_of::<usize>() == core::mem::size_of::<KLayer>());
 }
 
 extern "C" fn rf(_sb: usize, ino: u64, fh: u64, off: u64, _dst: *mut u8, len: usize, _cx: *const Cx) -> i64 {

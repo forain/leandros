@@ -23,7 +23,12 @@
 #include <sys/mount.h>
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
+#include <sys/prctl.h>
 #include <dirent.h>
+#include <grp.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
 #include <sys/mman.h>
 #include <sys/statfs.h>
 #include <sys/types.h>
@@ -859,10 +864,276 @@ static void group_D(const char *tag)
 #undef T
 }
 
+/* ---- the layers are accessed with the credential the mounter had at mount time (Linux override_creds), not with whatever
+ * the mounter's pid means later: nobody, or an unprivileged process that got the number ---- */
+static int k_status(pid_t pid) { int st = 0; if (pid < 0 || waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -1; return WEXITSTATUS(st); }
+static int k_owner(const char *rel, uid_t uid) { char p[256]; struct stat sb; P(p, sizeof p, rel); return lstat(p, &sb) == 0 && sb.st_uid == uid; }
+static int k_become(uid_t uid) { return setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid); }
+/* fork() whose child gets pid `want`. */
+static pid_t k_fork_pid(pid_t want)
+{
+    struct { uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup; } a = { 0 };
+    a.exit_signal = SIGCHLD; a.set_tid = (uintptr_t)&want; a.set_tid_size = 1;
+    for (int i = 0; ; i++) {
+        long r = syscall(SYS_clone3, &a, sizeof a);
+        if (r >= 0 || errno != EEXIST || i == 500) return r;
+        usleep(10000);
+    }
+}
+/* What uid may and may not do in M; the exit status names the first wrong answer. */
+static int k_user(uid_t uid)
+{
+    char p[256], b[16];
+    if (k_become(uid)) return 1;
+    P(p, sizeof p, "M/priv"); if (open(p, O_RDONLY) != -1 || errno != EACCES) return 2;
+    P(p, sizeof p, "M/f"); if (open(p, O_WRONLY) != -1 || errno != EACCES) return 3;
+    if (chmod(p, 0777) != -1 || errno != EPERM) return 4;
+    if (chown(p, uid, uid) != -1 || errno != EPERM) return 5;
+    if (unlink(p) != -1 || errno != EACCES) return 6;
+    P(p, sizeof p, "M/mine"); if (open(p, O_WRONLY | O_CREAT, 0644) != -1 || errno != EACCES) return 7;
+    if (!content_is("M/f", "lower-file")) return 8;
+    P(p, sizeof p, "M/f"); { int fd = open(p, O_RDONLY); char *m = fd < 0 ? MAP_FAILED : mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m == MAP_FAILED || memcmp(m, "lower-file", 10)) return 9;
+        munmap(m, 4096); close(fd); }
+    { int n = 0; if (has_name("M", "priv", &n) != 1) return 10; }
+    snprintf(b, sizeof b, "M/pub/u%u", uid); P(p, sizeof p, b);
+    { int fd = open(p, O_RDWR | O_CREAT | O_EXCL, 0644); if (fd < 0 || write(fd, "u", 1) != 1) return 11; close(fd); }
+    if (!k_owner(b, uid)) return 12;
+    b[6] = 'd'; P(p, sizeof p, b); if (mkdir(p, 0755) || !k_owner(b, uid)) return 13;
+    b[6] = 's'; P(p, sizeof p, b); if (symlink("x", p) || !k_owner(b, uid)) return 14;
+    return 0;
+}
+/* Root's own work in M: everything it makes or copies up stays root's, in the merged view and in the upper layer. */
+static void k_root(const char *tag, const char *when)
+{
+    char c[NAME_N], p[256], q[256]; struct stat sb;
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_K_%s_%s", tag, when, what); errno = 0; check(c, (expr)); } while (0)
+    P(p, sizeof p, "M/newf"); { int fd = open(p, O_WRONLY | O_CREAT | O_EXCL, 0644); T("root_create", fd >= 0 && write(fd, "n", 1) == 1); if (fd >= 0) close(fd); }
+    T("root_create_owner", k_owner("M/newf", 0) && k_owner("U/newf", 0));
+    P(p, sizeof p, "M/newd"); T("root_mkdir_owner", mkdir(p, 0755) == 0 && k_owner("M/newd", 0) && k_owner("U/newd", 0));
+    P(p, sizeof p, "M/suid"); T("root_copyup_chmod", chmod(p, 04711) == 0);
+    T("root_copyup_owner", k_owner("M/suid", 0) && k_owner("U/suid", 0) && stat(p, &sb) == 0 && (sb.st_mode & 07777) == 04711);
+    P(p, sizeof p, "M/t"); { int fd = open(p, O_WRONLY | O_APPEND); T("root_copyup_write", fd >= 0 && write(fd, "+", 1) == 1); if (fd >= 0) close(fd); }
+    T("root_write_owner", k_owner("U/t", 0) && content_is("U/t", "ttt+"));
+    P(p, sizeof p, "M/of1000"); T("copyup_keeps_owner", chmod(p, 0640) == 0 && k_owner("M/of1000", 1000) && k_owner("U/of1000", 1000));
+    P(p, sizeof p, "M/x"); T("root_xattr", setxattr(p, "user.k", "v", 1, 0) == 0 && xattr_is("U/x", "user.k", "v") && k_owner("U/x", 0));
+    P(p, sizeof p, "M/gone"); T("root_whiteout", unlink(p) == 0 && absent("M/gone") && is_whiteout_raw("U/gone") && k_owner("U/gone", 0));
+    P(p, sizeof p, "M/mv"); P(q, sizeof q, "M/mv2"); T("root_rename", rename(p, q) == 0 && k_owner("U/mv2", 0) && is_whiteout_raw("U/mv"));
+#undef T
+}
+static void k_tree(void)
+{
+    char p[256];
+    build_rw_tree();
+    mkf("L1/priv", "secret"); P(p, sizeof p, "L1/priv"); chmod(p, 0600);
+    mkf("L1/suid", "s"); P(p, sizeof p, "L1/suid"); chmod(p, 04755);
+    mkf("L1/of1000", "o"); P(p, sizeof p, "L1/of1000"); lchown(p, 1000, 1000);
+    mkd("L1/pub"); P(p, sizeof p, "L1/pub"); chmod(p, 0777);
+}
+static void group_K(const char *tag)
+{
+    char c[NAME_N], p[256], b; int up[2], down[2], r;
+    UX = 0; OPQ = "trusted.overlay.opaque"; RDIR = "";
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_K_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    /* 1: the mounter is gone and an unprivileged process has its pid */
+    k_tree();
+    pid_t m = fork();
+    if (m == 0) _exit(rw_mount(0) == 0 ? 0 : 1);
+    T("mount_and_exit", k_status(m) == 0);
+    if (pipe(up) || pipe(down)) { T("pipe", 0); um(); return; }
+    pid_t im = k_fork_pid(m);
+    if (im == 0) {
+        close(up[0]); close(down[1]);
+        b = k_user(1000);
+        write(up[1], &b, 1);
+        read(down[0], &b, 1);   /* EOF: the parent is done */
+        _exit(0);
+    }
+    close(up[1]); close(down[0]);
+    T("pid_reused", im == m);
+    if (im > 0) {
+        b = -1;
+        if (read(up[0], &b, 1) != 1) b = -1;
+        if (b) printf("# holder of the pid: step %d\n", b);
+        T("reused_holder_no_rights", b == 0);
+        pid_t u = fork();
+        if (u == 0) _exit(k_user(1001));
+        r = k_status(u);
+        if (r) printf("# other user: step %d\n", r);
+        T("reused_other_user", r == 0);
+        k_root(tag, "reused");
+    }
+    close(down[1]); close(up[0]);
+    if (im > 0) T("holder_exit", k_status(im) == 0);
+    um();
+    /* 2: the pid is nobody's. Only a control: a pid nobody has once counted as root, which is what this mounter was; case 3 has
+     * the mounter that shows the difference. */
+    k_tree();
+    m = fork();
+    if (m == 0) _exit(rw_mount(0) == 0 ? 0 : 1);
+    T("control_mount_dead", k_status(m) == 0);
+    { pid_t u = fork(); if (u == 0) _exit(k_user(1001)); r = k_status(u); if (r) printf("# user, dead mounter: step %d\n", r); T("control_dead_user", r == 0); }
+    k_root(tag, "control_dead");
+    um();
+    /* 3: a mounter with uid 1000, CAP_SYS_ADMIN and CAP_DAC_OVERRIDE (Linux needs it for the workdir), no CAP_CHOWN: its mount
+     * does not turn into root's when it exits */
+    k_tree();
+    P(p, sizeof p, "U"); lchown(p, 1000, 1000); P(p, sizeof p, "W"); lchown(p, 1000, 1000);
+    m = fork();
+    if (m == 0) {
+        struct { uint32_t version; int pid; } h = { 0x20080522, 0 };
+        struct { uint32_t eff, prm, inh; } d[2] = { { 1u << 21 | 2, 1u << 21 | 2, 0 }, { 0, 0, 0 } };
+        if (prctl(PR_SET_KEEPCAPS, 1) || k_become(1000) || syscall(SYS_capset, &h, d)) _exit(2);
+        _exit(rw_mount(0) == 0 ? 0 : 1);
+    }
+    T("capmounter_mount", k_status(m) == 0);
+    /* Creating needs no CAP_CHOWN of the mounter: the object is the caller's from the start. */
+    mode_t um0 = umask(0); P(p, sizeof p, "M/open"); r = mkdir(p, 0777); umask(um0);
+    T("capmounter_root_mkdir", r == 0 && k_owner("M/open", 0) && k_owner("U/open", 0));
+    for (uid_t id = 1000; id < 1002; id++) {
+        char rel[32], up_[32]; snprintf(rel, sizeof rel, "M/open/o%u", id); snprintf(up_, sizeof up_, "U/open/o%u", id);
+        pid_t u = fork();
+        if (u == 0) { if (k_become(id)) _exit(1); P(p, sizeof p, rel); _exit(open(p, O_WRONLY | O_CREAT | O_EXCL, 0644) >= 0 ? 0 : 2); }
+        T(id == 1000 ? "capmounter_create_own" : "capmounter_create_other", k_status(u) == 0 && k_owner(rel, id) && k_owner(up_, id));
+    }
+    /* It may not give files away: root's file cannot be copied up. A mounter that had become root when it exited could. */
+    P(p, sizeof p, "M/suid"); T("capmounter_copyup_eperm", chmod(p, 04711) == -1 && errno == EPERM);
+    T("capmounter_copyup_left_nothing", k_owner("M/suid", 0) && absent("U/suid"));
+    /* Its own file it can. */
+    P(p, sizeof p, "M/of1000"); T("capmounter_copyup_own", chmod(p, 0640) == 0 && k_owner("U/of1000", 1000));
+    um();
+#undef T
+}
+
+/* ---- a FUSE lower layer: the daemon sees the mounter's ids and the caller's pid in every request, and a thread killed while
+ * it waits for the daemon leaves none of the mounter's rights to the next owner of its tid ---- */
+#define FD_SZ 32
+/* Root: "who" (a read answers "<uid> <pid> <requests so far with a uid other than 0>"; LOOKUPs do not
+ * count, Linux revalidates a name as the caller) and "hang" (reads are never answered). */
+static void f_daemon(int fd)
+{
+    static uint8_t rq[1 << 17]; unsigned bad = 0;
+    struct in { uint32_t len, op; uint64_t unique, node; uint32_t uid, gid, pid, pad; } *h = (void *)rq;
+#define P4(o, v) do { uint32_t v_ = (v); memcpy(b + (o), &v_, 4); } while (0)
+#define P8(o, v) do { uint64_t v_ = (v); memcpy(b + (o), &v_, 8); } while (0)
+#define AT(o, n) do { P8(o, n); P8((o) + 8, (n) == 1 ? 0 : FD_SZ); P4((o) + 60, (n) == 1 ? 040755 : 0100644); P4((o) + 64, 1); P4((o) + 80, 4096); } while (0)
+    for (;;) {
+        ssize_t n = read(fd, rq, sizeof rq - 1);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EPERM)) { usleep(1000); continue; }  /* EPERM: not mounted yet */
+        if (n < (ssize_t)sizeof *h) _exit(0);
+        rq[n] = 0;
+        uint8_t out[16 + 256] = { 0 }, *b = out + 16; int err = 0; size_t len = 0;
+        if (h->uid && (h->op == 3 || h->op == 14 || h->op == 15 || h->op == 27 || h->op == 28)) bad++;
+        switch (h->op) {
+        case 26: P4(0, 7); P4(4, 31); P4(8, 65536); P4(20, 65536); P4(24, 1); len = 64; break;  /* INIT */
+        case 1: { uint64_t i = !strcmp((char *)(h + 1), "who") ? 2 : !strcmp((char *)(h + 1), "hang") ? 3 : 0;   /* LOOKUP */
+            if (h->node != 1 || !i) { err = -ENOENT; break; }
+            P8(0, i); AT(40, i); len = 128; break; }
+        case 3: AT(16, h->node); len = 104; break;                    /* GETATTR */
+        case 14: P4(8, 1); len = 16; break;                           /* OPEN: FOPEN_DIRECT_IO */
+        case 27: len = 16; break;                                     /* OPENDIR */
+        case 15: { uint64_t off; memcpy(&off, (uint8_t *)(h + 1) + 8, 8);     /* READ */
+            if (h->node == 3) continue;
+            if (off < FD_SZ) { snprintf((char *)b, FD_SZ, "%u %u %u", h->uid, h->pid, bad); len = FD_SZ; }
+            break; }
+        case 28: { uint64_t off; memcpy(&off, (uint8_t *)(h + 1) + 8, 8);     /* READDIR */
+            if (off) break;
+            P8(0, 2); P8(8, 1); P4(16, 3); P4(20, 8); memcpy(b + 24, "who", 3); len = 32; break; }
+        case 17: P4(40, 4096); P4(44, 255); P4(48, 4096); len = 80; break;    /* STATFS */
+        case 18: case 29: case 25: break;                             /* RELEASE RELEASEDIR FLUSH */
+        case 2: case 42: case 36: continue;                           /* FORGET BATCH_FORGET INTERRUPT */
+        default: err = -ENOSYS;
+        }
+        uint32_t l = 16 + len; memcpy(out, &l, 4); memcpy(out + 4, &err, 4); memcpy(out + 8, &h->unique, 8);
+        write(fd, out, l);
+    }
+#undef AT
+#undef P4
+#undef P8
+}
+static int f_user(uid_t uid)
+{
+    char p[256], b[FD_SZ + 1] = { 0 }; unsigned u, pid, bad; int n = 0; struct stat sb;
+    if (k_become(uid)) return 1;
+    if (has_name("M", "who", &n) != 1) return 2;
+    P(p, sizeof p, "M/who"); if (stat(p, &sb) || sb.st_size != FD_SZ) return 3;
+    int fd = open(p, O_RDONLY); if (fd < 0) return 4;
+    if (read(fd, b, FD_SZ) != FD_SZ || sscanf(b, "%u %u %u", &u, &pid, &bad) != 3) return 5;
+    printf("# FUSE layer: uid=%u pid=%u (mine %d) foreign uids=%u\n", u, pid, getpid(), bad); fflush(stdout);
+    return u != 0 ? 6 : pid != (unsigned)getpid() ? 7 : bad ? 8 : 0;
+}
+static volatile int *f_tid;
+static void *f_reader(void *a)
+{
+    char p[256], b[8]; (void)a;
+    P(p, sizeof p, "M/hang"); int fd = open(p, O_RDONLY);
+    *f_tid = fd < 0 ? -1 : (int)syscall(SYS_gettid);
+    read(fd, b, sizeof b);
+    *f_tid = -2;    /* the read must not come back */
+    return NULL;
+}
+static void group_F(const char *tag)
+{
+    char c[NAME_N], p[256], f[256], u[256], w[256], o[900];
+#define T(what, expr) do { snprintf(c, sizeof c, "%s_F_%s", tag, what); errno = 0; check(c, (expr)); } while (0)
+    k_tree(); mkd("F"); mkf("sec", "secret"); P(p, sizeof p, "sec"); chmod(p, 0600); mkd("pub"); P(p, sizeof p, "pub"); chmod(p, 0777);
+    P(f, sizeof f, "F"); P(u, sizeof u, "U"); P(w, sizeof w, "W");
+    mknod("/dev/fuse", S_IFCHR | 0666, makedev(10, 229));   /* FUSE_FS=m: the first open loads it */
+    int fd = open("/dev/fuse", O_RDWR); T("open_dev_fuse", fd >= 0); if (fd < 0) return;
+    pid_t dp = fork(); if (dp == 0) f_daemon(fd);
+    snprintf(o, sizeof o, "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
+    T("mount_fuse", mount("ovlf", f, "fuse.ovlf", 0, o) == 0);
+    close(fd);
+    snprintf(o, sizeof o, "lowerdir=%s,upperdir=%s,workdir=%s", f, u, w);
+    pid_t m = fork(); if (m == 0) _exit(mnt(o) == 0 ? 0 : 1);
+    T("mount", k_status(m) == 0);
+    pid_t x = fork(); if (x == 0) _exit(f_user(1001));
+    int r = k_status(x); if (r) printf("# user on the FUSE layer: step %d\n", r);
+    T("requests_carry_mounter_ids", r == 0);
+    f_tid = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (f_tid == MAP_FAILED) { T("mmap", 0); goto out; }
+    x = fork();
+    if (x == 0) {
+        pthread_t t;
+        if (k_become(1000) || pthread_create(&t, NULL, f_reader, NULL)) _exit(1);
+        for (int i = 0; i < 500 && *f_tid == 0; i++) usleep(10000);
+        usleep(300000);     /* the reader is waiting for the daemon now */
+        _exit(*f_tid > 0 ? 0 : 2);
+    }
+    /* Linux: a request the daemon has taken is waited for even by a killed thread, until the daemon dies. */
+    int st = -1, got = 0;
+    for (int i = 0; i < 300 && !got; i++) { if (waitpid(x, &st, WNOHANG) == x) got = 1; else usleep(10000); }
+    if (!got) { kill(dp, SIGKILL); waitpid(dp, NULL, 0); dp = -1; waitpid(x, &st, 0); }
+    int tid = *f_tid;
+    T("thread_killed_in_the_read", WIFEXITED(st) && WEXITSTATUS(st) == 0 && tid > 0);
+    if (tid > 0) {
+        x = k_fork_pid(tid);
+        if (x == 0) {
+            struct stat sb;
+            if (k_become(1001)) _exit(1);
+            P(p, sizeof p, "sec"); if (open(p, O_RDONLY) != -1 || errno != EACCES) _exit(2);
+            if (chmod(p, 0666) != -1 || errno != EPERM) _exit(3);
+            P(p, sizeof p, "pub/n"); if (open(p, O_WRONLY | O_CREAT | O_EXCL, 0644) < 0 || stat(p, &sb) || sb.st_uid != 1001) _exit(4);
+            _exit(0);
+        }
+        T("tid_reused", x == tid);
+        r = k_status(x); if (r) printf("# next owner of the tid: step %d\n", r);
+        T("next_owner_of_tid_has_no_rights", r == 0);
+    }
+    munmap((void *)f_tid, 4096);
+out:
+    um();
+    if (dp > 0) { kill(dp, SIGKILL); waitpid(dp, NULL, 0); }
+    if (umount(f)) umount2(f, MNT_DETACH);
+#undef T
+}
+
 static void rw_groups(const char *base, const char *tag)
 {
     snprintf(B, sizeof B, "%s/.ovl2", base);
     for (UX = 0; UX < 2; UX++) { group_C(tag); group_N(tag); group_S(tag); group_D(tag); }
+    group_K(tag);
+    group_F(tag);
     rmtree(B);
 }
 

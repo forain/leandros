@@ -142,7 +142,7 @@ impl OvlFs {
     /// hold xattr whiteouts), if any.
     fn opaque_val(&self, li: u16, ino: Ino) -> Option<u8> {
         let mut v = Vec::new();
-        if self.layers[li as usize].fs.xattr_get(ino, self.opaque_ns(), b"overlay.opaque", &mut v).is_ok() { v.first().copied() } else { None }
+        if self.layers[li as usize].reading(|fs| fs.xattr_get(ino, self.opaque_ns(), b"overlay.opaque", &mut v)).is_ok() { v.first().copied() } else { None }
     }
 
     fn is_opaque(&self, li: u16, ino: Ino) -> bool { matches!(self.opaque_val(li, ino), Some(b'y') | Some(b'x')) }
@@ -153,13 +153,13 @@ impl OvlFs {
         if is_whiteout(&e.attr) { return true; }
         if !xwh || e.attr.kind() != S_IFREG || e.attr.size != 0 { return false; }
         let mut v = Vec::new();
-        self.layers[li as usize].fs.xattr_get(e.ino, self.opaque_ns(), b"overlay.whiteout", &mut v).is_ok()
+        self.layers[li as usize].reading(|fs| fs.xattr_get(e.ino, self.opaque_ns(), b"overlay.whiteout", &mut v)).is_ok()
     }
 
     /// The `overlay.redirect` value of upper directory `ino`, if any.
     pub(crate) fn redirect_of(&self, ino: Ino) -> Option<Vec<u8>> {
         let mut v = Vec::new();
-        if self.layers[0].fs.xattr_get(ino, self.opaque_ns(), b"overlay.redirect", &mut v).is_ok() && !v.is_empty() { Some(v) } else { None }
+        if self.layers[0].reading(|fs| fs.xattr_get(ino, self.opaque_ns(), b"overlay.redirect", &mut v)).is_ok() && !v.is_empty() { Some(v) } else { None }
     }
 
     /// The lower directories a redirect `r` names: absolute (`/a/b`) from the lower roots, or (relative) a name in the
@@ -215,7 +215,7 @@ impl SuperOps for OvlFs {
     fn statfs(&self) -> R<StatFs> {
         // The upper layer's numbers; read-only overlays report the lowest layer (Linux).
         let l = if self.has_upper { &self.layers[0] } else { self.layers.last().unwrap() };
-        let mut s = l.fs.statfs()?;
+        let mut s = l.reading(|fs| fs.statfs())?;
         s.magic = OVL_MAGIC;
         Ok(s)
     }
@@ -223,7 +223,7 @@ impl SuperOps for OvlFs {
     fn iget(&self, ino: Ino, gen: Gen) -> R<Attr> {
         let n = self.node(ino.0)?;
         let (li, r) = self.top(&n);
-        let a = self.layers[li].fs.getattr(r).map_err(|e| if e == ENOENT { ESTALE } else { e })?;
+        let a = self.layers[li].reading(|fs| fs.getattr(r)).map_err(|e| if e == ENOENT { ESTALE } else { e })?;
         if gen.0 != 0 && a.gen != gen.0 { return Err(ESTALE); }
         Ok(a)
     }
@@ -238,7 +238,7 @@ impl InodeOps for OvlFs {
             if let Some(i) = cached {
                 if let Ok(n) = self.node(i) {
                     let (li, r) = self.top(&n);
-                    if let Ok(a) = self.layers[li].fs.getattr(r) {
+                    if let Ok(a) = self.layers[li].reading(|fs| fs.getattr(r)) {
                         return Ok(Entry { ino: Ino(i), gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER });
                     }
                 }
@@ -293,7 +293,7 @@ impl InodeOps for OvlFs {
     fn getattr(&self, ino: Ino) -> R<Attr> {
         let n = self.node(ino.0)?;
         let (li, r) = self.top(&n);
-        self.layers[li].fs.getattr(r)
+        self.layers[li].reading(|fs| fs.getattr(r))
     }
     fn setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> { self.w_setattr(ino, sa, cx) }
     fn readdir(&self, dir: Ino, cookie: u64, _plus: bool, sink: &mut dyn DirSink) -> R<()> {
@@ -309,7 +309,7 @@ impl InodeOps for OvlFs {
     fn readlink(&self, ino: Ino, out: &mut Vec<u8>) -> R<()> {
         let n = self.node(ino.0)?;
         let (li, r) = self.top(&n);
-        self.layers[li].fs.readlink(r, out)
+        self.layers[li].reading(|fs| fs.readlink(r, out))
     }
     fn create(&self, d: Ino, n: &[u8], nn: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { self.w_create(d, n, nn, m, cx) }
     fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.w_link(i, d, n, cx) }
@@ -319,7 +319,7 @@ impl InodeOps for OvlFs {
         if Self::private(ns, name) { return Err(EOPNOTSUPP); }
         let n = self.node(ino.0)?;
         let (li, r) = self.top(&n);
-        self.layers[li].fs.xattr_get(r, ns, name, out)
+        self.layers[li].reading(|fs| fs.xattr_get(r, ns, name, out))
     }
     fn xattr_set(&self, i: Ino, ns: XattrNs, name: &[u8], v: &[u8], f: u32) -> R<()> {
         if Self::private(ns, name) { return Err(EOPNOTSUPP); }
@@ -329,7 +329,7 @@ impl InodeOps for OvlFs {
         let n = self.node(ino.0)?;
         let (li, r) = self.top(&n);
         let mut raw = Vec::new();
-        self.layers[li].fs.xattr_list(r, &mut raw)?;
+        self.layers[li].reading(|fs| fs.xattr_list(r, &mut raw))?;
         for nm in raw.split(|&b| b == 0).filter(|n| !n.is_empty()) {
             if nm.starts_with(b"trusted.overlay.") || nm.starts_with(b"user.overlay.") { continue; }
             out.extend_from_slice(nm);
@@ -370,7 +370,7 @@ impl OvlFs {
             let mut cookie = 0u64;
             loop {
                 let before = c.0.len();
-                l.fs.readdir(rino, cookie, false, &mut c)?;
+                l.reading(|fs| fs.readdir(rino, cookie, false, &mut c))?;
                 if c.0.len() == before || c.1 == cookie { break; }
                 cookie = c.1;
             }
@@ -401,7 +401,7 @@ impl FileOps for OvlFs {
     fn open(&self, ino: Ino, flags: u32, _cx: &Cx) -> R<(Fh, OpenFlags)> {
         let mut n = self.node(ino.0)?;
         let (mut li, mut r) = self.top(&n);
-        let a = self.layers[li].fs.getattr(r)?;
+        let a = self.layers[li].reading(|fs| fs.getattr(r))?;
         if a.is_dir() { return Ok((Fh(0), OpenFlags(0))); }
         if flags & 3 != 0 || flags & 0o1000 != 0 {
             if !self.rw { return Err(EROFS); }
@@ -420,19 +420,19 @@ impl FileOps for OvlFs {
         Ok((Fh(id), of))
     }
     fn release(&self, _ino: Ino, fh: Fh) {
-        if let Some(f) = self.st.lock().files.remove(&fh.0) { self.layers[f.li as usize].fs.release(f.rino, f.fh); }
+        if let Some(f) = self.st.lock().files.remove(&fh.0) { self.layers[f.li as usize].reading(|fs| fs.release(f.rino, f.fh)); }
     }
     fn flush(&self, _ino: Ino, fh: Fh) -> R<()> {
-        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.flush(f.1, f.2), None => Ok(()) }
+        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].reading(|fs| fs.flush(f.1, f.2)), None => Ok(()) }
     }
     fn fsync(&self, _ino: Ino, fh: Fh, datasync: bool) -> R<()> {
-        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.fsync(f.1, f.2, datasync), None => Ok(()) }
+        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].reading(|fs| fs.fsync(f.1, f.2, datasync)), None => Ok(()) }
     }
-    fn fallocate_fh(&self, _ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, cx: &Cx) -> R<()> {
-        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.fallocate_fh(f.1, f.2, mode, off, len, cx), None => Err(EBADF) }
+    fn fallocate_fh(&self, _ino: Ino, fh: Fh, mode: u32, off: u64, len: u64, _cx: &Cx) -> R<()> {
+        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.fallocate_fh(f.1, f.2, mode, off, len, &self.cx), None => Err(EBADF) }
     }
-    fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, cx: &Cx) -> R<u64> {
-        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.seek_data_hole(f.1, f.2, off, whence, size, cx), None => { let _ = ino; Err(EBADF) } }
+    fn seek_data_hole(&self, ino: Ino, fh: Fh, off: u64, whence: u32, size: u64, _cx: &Cx) -> R<u64> {
+        match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.seek_data_hole(f.1, f.2, off, whence, size, &self.cx), None => { let _ = ino; Err(EBADF) } }
     }
     fn map_target(&self, ino: Ino, fh: Fh, shared: bool) -> R<Option<fscore::stack::RealTarget>> {
         let n = self.node(ino.0)?;

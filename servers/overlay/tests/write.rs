@@ -211,3 +211,60 @@ fn recycled_upper_ino_is_a_new_node() {
     assert_eq!(ls(&o, e), [".", ".."]);
     assert_eq!(lk(&o, e, "x").err(), Some(ENOENT));
 }
+
+/// Calls that carry no `Cx` run inside `Layer::run_as`: those that change something always, the reading ones when the file
+/// system asks for it.
+#[test]
+fn calls_without_a_context_run_as_the_mounter() {
+    for always in [false, true] {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runs = || n.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let (up, lo) = (RamFs::new(), RamFs::new());
+        let w = mk(&up, up.root(), "w", NewNode::Dir);
+        mk(&lo, lo.root(), "f", NewNode::Reg);
+        let with = |fs: &Arc<RamFs>| {
+            let c = n.clone();
+            let mut l = layer(fs);
+            l.run_as = Some(fscore::stack::RunAs { always, run: Arc::new(move |f| { c.fetch_add(1, std::sync::atomic::Ordering::Relaxed); f() }) });
+            l
+        };
+        let mut wl = with(&up);
+        wl.root = w;
+        let o = OvlFs::new_rw(vec![with(&up), with(&lo)], false, cx(), wl).unwrap_or_else(|e| panic!("new_rw {:?}", e));
+        let f = lk(&o, o.root(), "f").unwrap().ino;
+        runs();
+        o.getattr(f).unwrap();
+        ls(&o, o.root());
+        assert_eq!(runs() > 0, always);
+        o.xattr_set(f, XattrNs::User, b"a", b"1", 0).unwrap();
+        assert!(runs() > 0);
+        o.xattr_remove(f, XattrNs::User, b"a").unwrap();
+        assert!(runs() > 0);
+    }
+}
+
+/// A mounter without CAP_CHOWN: new objects are the caller's from the start, a copy-up of somebody else's file fails and leaves
+/// nothing, one of its own file works. With the capability the copy keeps owner and setid bits.
+#[test]
+fn owners_without_cap_chown() {
+    for caps in [0, u64::MAX] {
+        let (up, lo) = (RamFs::new(), RamFs::new());
+        let w = mk(&up, up.root(), "w", NewNode::Dir);
+        for (n, uid) in [("theirs", 7), ("own", 1000)] {
+            let i = mk(&lo, lo.root(), n, NewNode::Reg);
+            lo.setattr(i, &SetAttr { mask: sa::UID | sa::GID | sa::MODE, uid, gid: uid, mode: 0o4755, ..SetAttr::default() }, &cx()).unwrap();
+        }
+        let me = Cx { caps, fsuid: 1000, fsgid: 1000, ..Cx::default() };
+        let o = OvlFs::new_rw(vec![layer(&up), layer(&lo)], false, me, Layer::new(up.clone(), w)).unwrap_or_else(|e| panic!("new_rw {:?}", e));
+        let e = o.create(o.root(), b"new", NewNode::Reg, 0o644, &Cx { fsuid: 1001, fsgid: 1002, ..Cx::default() }).unwrap();
+        assert_eq!((e.attr.uid, e.attr.gid), (1001, 1002));
+        let utimes = SetAttr { mask: sa::MTIME, mtime_ns: 5, ..SetAttr::default() };
+        let (own, theirs) = (lk(&o, o.root(), "own").unwrap().ino, lk(&o, o.root(), "theirs").unwrap().ino);
+        assert_eq!(o.setattr(own, &utimes, &cx()).map(|a| (a.uid, a.mode & 0o7777)), Ok((1000, 0o4755)));
+        let r = o.setattr(theirs, &utimes, &cx()).map(|a| (a.uid, a.mode & 0o7777));
+        if caps == 0 {
+            assert_eq!(r, Err(EPERM));
+            assert!(up.lookup(up.root(), b"theirs", &cx()).is_err());
+        } else { assert_eq!(r, Ok((7, 0o4755))); }
+    }
+}

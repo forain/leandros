@@ -25,6 +25,18 @@ pub enum RealTarget { Ino { port: u32, sb: crate::types::SbId, ino: u64 } }
 /// The closure resolves everything it needs while the caller still holds the open file (no use-after-close).
 pub type RealFn = Arc<dyn Fn(Ino, crate::types::Fh) -> Option<RealTarget> + Send + Sync>;
 
+/// Runs its argument, on the calling thread, with the credential of the stacking mount's mounter (Linux `ovl_override_creds`).
+pub type RunAsFn = Arc<dyn Fn(&mut dyn FnMut()) + Send + Sync>;
+
+/// How calls that carry no `Cx` (xattrs, readdir, reads, ...) get the mounter's credential; those that do carry the mounter's `Cx`.
+#[derive(Clone)]
+pub struct RunAs {
+    pub run: RunAsFn,
+    /// The file system looks at the calling task in every call without a `Cx` (FUSE sends its ids with each request). The
+    /// others do so at most when they change something, and reads, close and fsync stay free of the switch.
+    pub always: bool,
+}
+
 #[derive(Clone)]
 pub struct Layer {
     pub fs: Arc<dyn Fs>,
@@ -35,13 +47,29 @@ pub struct Layer {
     pub port: u32,
     pub notify: Option<NotifyFn>,
     pub real: Option<RealFn>,
+    /// None: the file system does not need it (`VfsFs` runs everything as the mounter itself).
+    pub run_as: Option<RunAs>,
 }
 
 impl Layer {
-    pub fn new(fs: Arc<dyn Fs>, root: Ino) -> Layer { Layer { fs, root, read: None, port: 0, notify: None, real: None } }
+    pub fn new(fs: Arc<dyn Fs>, root: Ino) -> Layer { Layer { fs, root, read: None, port: 0, notify: None, real: None, run_as: None } }
     /// Read `len` bytes of `ino` at `off` into kernel-or-user memory `dst`.
     pub fn read_at(&self, ino: Ino, off: u64, dst: *mut u8, len: usize) -> R<usize> {
-        match &self.read { Some(f) => f(ino, off, dst, len), None => self.fs.read_user(ino, off, dst, len) }
+        self.reading(|fs| match &self.read { Some(f) => f(ino, off, dst, len), None => fs.read_user(ino, off, dst, len) })
+    }
+    /// A call without a `Cx` that reads, closes or syncs, as the mounter.
+    #[inline]
+    pub fn reading<T>(&self, f: impl FnOnce(&Arc<dyn Fs>) -> T) -> T {
+        match &self.run_as { Some(r) if r.always => self.switched(r, f), _ => f(&self.fs) }
+    }
+    /// A call without a `Cx` that changes something, as the mounter.
+    pub fn changing<T>(&self, f: impl FnOnce(&Arc<dyn Fs>) -> T) -> T {
+        match &self.run_as { Some(r) => self.switched(r, f), None => f(&self.fs) }
+    }
+    fn switched<T>(&self, r: &RunAs, f: impl FnOnce(&Arc<dyn Fs>) -> T) -> T {
+        let (mut f, mut out) = (Some(f), None);
+        (r.run)(&mut || if let Some(f) = f.take() { out = Some(f(&self.fs)); });
+        out.expect("RunAsFn runs its argument")
     }
 }
 

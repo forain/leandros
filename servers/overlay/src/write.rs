@@ -48,7 +48,7 @@ impl OvlFs {
         let mut cookie = 0;
         loop {
             let before = n.0.len();
-            if self.ufs().readdir(self.workd, cookie, false, &mut n).is_err() { break; }
+            if self.layers[0].reading(|fs| fs.readdir(self.workd, cookie, false, &mut n)).is_err() { break; }
             if n.0.len() == before || n.1 == cookie { break; }
             cookie = n.1;
         }
@@ -64,7 +64,7 @@ impl OvlFs {
             let mut cookie = 0;
             loop {
                 let before = n.0.len();
-                if fs.readdir(e.ino, cookie, false, &mut n).is_err() { break; }
+                if self.layers[0].reading(|fs| fs.readdir(e.ino, cookie, false, &mut n)).is_err() { break; }
                 if n.0.len() == before || n.1 == cookie { break; }
                 cookie = n.1;
             }
@@ -107,8 +107,8 @@ impl OvlFs {
         // Reflink first where the upper fs supports it (same fs object, remap ops).
         if Arc::ptr_eq(&self.layers[li].fs, fs) {
             if let Some(r) = fs.remap() {
-                if r.remap_range(src, 0, dst, 0, size, RemapFlags(RemapFlags::CLONE)).is_ok() {
-                    if fs.getattr(dst).map_or(false, |a| a.size == size) { return Ok(()); }
+                if self.layers[0].changing(|_| r.remap_range(src, 0, dst, 0, size, RemapFlags(RemapFlags::CLONE))).is_ok() {
+                    if self.layers[0].reading(|fs| fs.getattr(dst)).map_or(false, |a| a.size == size) { return Ok(()); }
                 }
             }
         }
@@ -133,30 +133,40 @@ impl OvlFs {
             }
             Ok(())
         })();
-        fs.release(dst, fh);
+        self.layers[0].reading(|fs| fs.release(dst, fh));
         r?;
-        if fs.getattr(dst)?.size != size {
+        if self.layers[0].reading(|fs| fs.getattr(dst))?.size != size {
             fs.setattr(dst, &SetAttr { mask: sa::SIZE, size, ..SetAttr::default() }, &self.cx)?;
         }
         Ok(())
     }
 
     fn copy_xattrs(&self, li: usize, src: Ino, dst: Ino) -> R<()> {
-        let sfs = &self.layers[li].fs;
+        let src_l = &self.layers[li];
         let mut raw = Vec::new();
-        match sfs.xattr_list(src, &mut raw) { Ok(()) => {} Err(e) if e == EOPNOTSUPP => return Ok(()), Err(e) => return Err(e) }
+        match src_l.reading(|fs| fs.xattr_list(src, &mut raw)) { Ok(()) => {} Err(e) if e == EOPNOTSUPP => return Ok(()), Err(e) => return Err(e) }
         for full in raw.split(|&b| b == 0).filter(|n| !n.is_empty()) {
             if full.starts_with(b"trusted.overlay.") || full.starts_with(b"user.overlay.") { continue; }
             let Some((ns, rest)) = ns_split(full) else { continue };
             let mut v = Vec::new();
-            if sfs.xattr_get(src, ns, rest, &mut v).is_err() { continue; }
-            match self.ufs().xattr_set(dst, ns, rest, &v, 0) {
+            if src_l.reading(|fs| fs.xattr_get(src, ns, rest, &mut v)).is_err() { continue; }
+            match self.layers[0].changing(|fs| fs.xattr_set(dst, ns, rest, &v, 0)) {
                 Ok(()) => {}
                 Err(e) if e == ENOSPC => return Err(e),
                 Err(_) => {} // security./system. the mounter may not set, or a codec the upper fs lacks
             }
         }
         Ok(())
+    }
+
+    /// Give the new object `e` its owner; true when that took a chown. A mounter who may not do that gets EPERM, as on Linux
+    /// (checked here: not every file system checks a direct call): the object must not stay the mounter's.
+    fn give(&self, e: &Entry, uid: u32, gid: u32) -> R<bool> {
+        if (e.attr.uid, e.attr.gid) == (uid, gid) { return Ok(false); }
+        let own_group = uid == e.attr.uid && uid == self.cx.fsuid && self.cx.in_group(gid);
+        if self.cx.caps & 1 == 0 && !own_group { return Err(EPERM); } // CAP_CHOWN
+        self.ufs().setattr(e.ino, &SetAttr { mask: sa::UID | sa::GID, uid, gid, ..SetAttr::default() }, &self.cx)?;
+        Ok(true)
     }
 
     /// Build a copy of lower object (`li`, `rino`) in the workdir and publish it at `pup/name`; returns its upper ino.
@@ -169,7 +179,7 @@ impl OvlFs {
             S_IFREG => fs.create(self.workd, &t, NewNode::Reg, 0o600, &self.cx)?,
             S_IFDIR => fs.create(self.workd, &t, NewNode::Dir, 0o700, &self.cx)?,
             S_IFLNK => {
-                self.layers[li].fs.readlink(rino, &mut link)?;
+                self.layers[li].reading(|fs| fs.readlink(rino, &mut link))?;
                 fs.create(self.workd, &t, NewNode::Symlink(&link), 0o777, &self.cx)?
             }
             S_IFCHR => fs.create(self.workd, &t, NewNode::Chr(a.rdev), 0o600, &self.cx)?,
@@ -181,15 +191,11 @@ impl OvlFs {
         let r = (|| -> R<()> {
             if kind == S_IFREG && data && a.size > 0 { self.copy_data(li, rino, e.ino, a.size)?; }
             self.copy_xattrs(li, rino, e.ino)?;
-            // chown first (it clears the setid bits), then the mode, then the times.
-            match fs.setattr(e.ino, &SetAttr { mask: sa::UID | sa::GID, uid: a.uid, gid: a.gid, ..SetAttr::default() }, &self.cx) {
-                Ok(_) => {}
-                Err(x) if x == EPERM => {}
-                Err(x) => return Err(x),
-            }
-            if kind != S_IFLNK {
-                fs.setattr(e.ino, &SetAttr { mask: sa::MODE, mode: a.mode & 0o7777, ..SetAttr::default() }, &self.cx)?;
-            }
+            // The mode while the copy is still the mounter's (afterwards it takes CAP_FOWNER), then the owner, as Linux
+            // `ovl_set_attr`. Our chown clears the setid bits, so a file that has them gets its mode once more.
+            let mode = SetAttr { mask: sa::MODE, mode: a.mode & 0o7777, ..SetAttr::default() };
+            if kind != S_IFLNK { fs.setattr(e.ino, &mode, &self.cx)?; }
+            if self.give(&e, a.uid, a.gid)? && kind != S_IFLNK && a.mode & 0o6000 != 0 { fs.setattr(e.ino, &mode, &self.cx)?; }
             let _ = fs.setattr(e.ino, &SetAttr { mask: sa::ATIME | sa::MTIME, atime_ns: a.atime_ns, mtime_ns: a.mtime_ns, ..SetAttr::default() }, &self.cx);
             fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx)
         })();
@@ -210,7 +216,7 @@ impl OvlFs {
         // Another caller may have copied it up while we resolved the parent.
         let (li, rino) = self.top(&n);
         if li == 0 { return Ok(rino); }
-        let a = self.layers[li].fs.getattr(rino)?;
+        let a = self.layers[li].reading(|fs| fs.getattr(rino))?;
         let new = self.copy_object(li, rino, &a, pup, &name, data)?;
         let mut st = n.stack.lock();
         if a.is_dir() { st.insert(0, (0, new)); } else { *st = alloc::vec![(0u16, new)]; }
@@ -222,12 +228,13 @@ impl OvlFs {
         self.copy_up(ino, data)
     }
 
-    pub(crate) fn w_setattr(&self, ino: Ino, sa: &SetAttr, _cx: &Cx) -> R<Attr> {
+    pub(crate) fn w_setattr(&self, ino: Ino, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         if !self.rw { return Err(EROFS); }
         let _g = self.mu.lock();
         let data = !(sa.mask & fscore::sa::SIZE != 0 && sa.size == 0);
         let up = self.copy_up(ino.0, data)?;
-        let r = self.ufs().setattr(up, sa, &self.cx);
+        // The set-id kill of a write stays the kernel's own change (Serve asks for it with this flag).
+        let r = self.ufs().setattr(up, sa, &Cx { _rsvd: cx._rsvd & CX_KILLPRIV, ..self.cx });
         self.nt(up);
         if sa.mask & fscore::sa::SIZE != 0 { self.do_inval(ino.0, 0, 1 << 50); }
         r
@@ -237,7 +244,7 @@ impl OvlFs {
         if !self.rw { return Err(EROFS); }
         let _g = self.mu.lock();
         let up = self.copy_up(ino.0, true)?;
-        let r = f(self.ufs(), up);
+        let r = self.layers[0].changing(|fs| f(fs, up));
         self.nt(up);
         r
     }
@@ -277,17 +284,12 @@ impl OvlFs {
         let had_wh = matches!(&upstate, Ok(e) if self.is_wh(0, self.dir_xwh(0, pup), e));
         let is_dir = matches!(nn, NewNode::Dir);
         let t = self.tmpname();
-        let e = fs.create(self.workd, &t, nn, mode & 0o7777, &self.cx)?;
+        // The caller's file, made with the mounter's rights: no chown, so the mounter needs no CAP_CHOWN (Linux `ovl_setup_cred_for_create`).
+        let e = fs.create(self.workd, &t, nn, mode & 0o7777, &Cx { fsuid: cx.fsuid, fsgid: cx.fsgid, ..self.cx })?;
         let r = (|| -> R<()> {
-            if cx.fsuid != self.cx.fsuid || cx.fsgid != self.cx.fsgid {
-                match fs.setattr(e.ino, &SetAttr { mask: sa::UID | sa::GID, uid: cx.fsuid, gid: cx.fsgid, ..SetAttr::default() }, &self.cx) {
-                    Ok(_) => {}
-                    Err(x) if x == EPERM => {}
-                    Err(x) => return Err(x),
-                }
-            }
+            self.give(&e, cx.fsuid, cx.fsgid)?; // nothing to do unless the file system chose other ids
             if is_dir && (had_wh || self.lower_has(&dstack, name)?) {
-                fs.xattr_set(e.ino, self.opaque_ns(), b"overlay.opaque", b"y", 0)?;
+                self.layers[0].changing(|fs| fs.xattr_set(e.ino, self.opaque_ns(), b"overlay.opaque", b"y", 0))?;
             }
             if had_wh && is_dir { fs.unlink(pup, name, false, &self.cx)?; }
             fs.rename(self.workd, &t, pup, name, RenameFlags(0), &self.cx)
@@ -352,7 +354,7 @@ impl OvlFs {
         match self.lookup_nolock(dir, name, cx) { Ok(_) => return Err(EEXIST), Err(e) if e == ENOENT => {} Err(e) => return Err(e) }
         let sn = self.node(ino.0)?;
         let (sli, sr) = self.top(&sn);
-        if self.layers[sli].fs.getattr(sr)?.is_dir() { return Err(EPERM); }
+        if self.layers[sli].reading(|fs| fs.getattr(sr))?.is_dir() { return Err(EPERM); }
         let up = self.copy_up(ino.0, true)?;
         let pup = self.copy_up(dir.0, false)?;
         let fs = self.ufs();
@@ -368,7 +370,7 @@ impl OvlFs {
             st.dents.insert((dir.0, name.to_vec()), ino.0);
         }
         self.ne(self.workd, &t); self.ne(pup, name); self.nt(pup); self.nt(up);
-        let a = fs.getattr(up)?;
+        let a = self.layers[0].reading(|fs| fs.getattr(up))?;
         Ok(Entry { ino, gen: Gen(a.gen), attr: a, entry_ttl_ns: TTL_FOREVER, attr_ttl_ns: TTL_FOREVER })
     }
 
@@ -416,8 +418,8 @@ impl OvlFs {
                 self.rm_rf(self.workd, &t);
             }
         }
-        if let Some(r) = &redirect { fs.xattr_set(up, self.opaque_ns(), b"overlay.redirect", r, 0)?; }
-        else if isdir && dst_lower { fs.xattr_set(up, self.opaque_ns(), b"overlay.opaque", b"y", 0)?; }
+        if let Some(r) = &redirect { self.layers[0].changing(|fs| fs.xattr_set(up, self.opaque_ns(), b"overlay.redirect", r, 0))?; }
+        else if isdir && dst_lower { self.layers[0].changing(|fs| fs.xattr_set(up, self.opaque_ns(), b"overlay.opaque", b"y", 0))?; }
         fs.rename(spup, on, dpup, nn, RenameFlags(0), &self.cx)?;
         self.ne(spup, on); self.ne(dpup, nn); self.nt(spup); self.nt(dpup); self.nt(up);
         if src_lower { self.place_whiteout(spup, on)?; }

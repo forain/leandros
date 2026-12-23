@@ -503,6 +503,12 @@ pub struct KLayer {
     // ---- ABI v5 (size handshake: the kernel writes only `min(size the module set, its own size)` bytes) ----
     /// (ctx, ino, fh, out) -> 0 (`out` set) or 1 (no redirect target for this layer file).
     pub real: Option<extern "C" fn(usize, u64, u64, *mut KRealTarget) -> i32>,
+    // ---- appended (same size handshake) ----
+    /// (ctx, f, arg): run `f(arg)` on this thread with the mounter's credential (`fscore::stack::RunAs`); None = not needed.
+    pub run_as: Option<extern "C" fn(usize, extern "C" fn(usize), usize)>,
+    /// `RunAs::always`.
+    pub run_always: u32,
+    pub _pad: u32,
 }
 
 /// `kapi_ovl_stage_info`: the staged mount a module's `get_tree` builds its overlay from.
