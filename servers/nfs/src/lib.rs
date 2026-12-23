@@ -5,6 +5,7 @@ extern crate alloc;
 mod cache;
 mod fs;
 pub mod kenv;
+mod locks;
 mod opts;
 
 pub use fs::NfsFs;

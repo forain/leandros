@@ -460,7 +460,7 @@ pub fn snapshot() -> alloc::vec::Vec<IfSnapshot> {
             speed,
             addr: r.cfg.map(|c| (c.addr, c.prefix)),
             gateway: r.cfg.and_then(|c| c.gateway),
-            dns: r.dns[..r.ndns as usize].to_vec(), // bounded: the array
+            dns: r.dns[..r.ndns as usize].to_vec(), // bounded: the array of the reply
             metric: r.metric,
             default_route: def == Some(nif.id),
             leased: DHCP[nif.id as usize].lock().lease.is_some(),

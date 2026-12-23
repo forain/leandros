@@ -142,7 +142,7 @@ Never `promote` a kernel that did not boot.
 
 Prefer `scripts/device-update.sh laptop <expected-tag> [--via-linux USER@HOST]`
 (release x86_64 build in the current tree; LEANDROS_REMOTE set). It re-execs
-itself under ONE `lock3.sh laptop` hold and does deploy-kernel --reboot, checks
+itself under ONE `device-lock.sh laptop` hold and does deploy-kernel --reboot, checks
 (booted trial id == deployed id, `uname -v` has the tag, ssh, klog without
 panic/WDOG/oops, no netwatch reboot within its window) and `promote` in that
 same hold; on any failure nothing is promoted and it exits 1. Do not split

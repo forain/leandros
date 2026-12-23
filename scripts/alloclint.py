@@ -3,7 +3,8 @@
 
 Such an allocation stops the kernel when memory is short or fragmented and the size comes from a program. A crate may
 only get better: more sites than its number in the file is an error, fewer asks for `--update`. A site whose size is
-bounded by a small constant says so in a comment on its line, `bounded: <why>`, and is not counted.
+bounded by a small constant says so in a comment on its line, `bounded: <why>`, and is not counted; the copy of a
+literal is not counted either.
 
   scripts/alloclint.py            compare
   scripts/alloclint.py --list X   the sites of crate X
@@ -15,6 +16,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASE = ROOT / "scripts/alloclint.txt"
 CRATES = ["kernel", "sched", "ipc", "servers/vfs", "servers/net", "servers/fscore", "servers/fuse", "servers/memfs",
           "servers/overlay", "servers/tty", "servers/drm", "drivers"]
+# A copy of a literal has the size of the literal, whatever a program does.
+LITERAL = re.compile(r'b"(?:[^"\\]|\\.)*"(?:\[\.\.\])?\.to_vec\(\)')
 # A size with a lower-case letter in it is not a constant.
 SITES = [re.compile(p) for p in (
     r"\bvec!\[[^;\]]*;\s*[^\]]*[a-z]", r"\bwith_capacity\([^)]*[a-z]", r"\.reserve(_exact)?\([^)]*[a-z]", r"\.to_vec\(\)")]
@@ -25,7 +28,7 @@ def sites(crate):
         if "test" in f.name: continue
         for n, line in enumerate(f.read_text().splitlines(), 1):
             if line.strip() == "mod tests {": break
-            code, _, note = line.partition("//")
+            code, _, note = LITERAL.sub("", line).partition("//")
             if "bounded:" not in note and any(p.search(code) for p in SITES): yield f"{f.relative_to(ROOT)}:{n}: {line.strip()[:120]}"
 
 

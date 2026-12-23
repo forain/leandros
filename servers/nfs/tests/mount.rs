@@ -85,6 +85,123 @@ impl DirSink for Names {
     fn room(&self) -> usize { self.room }
 }
 
+fn lock(m: &M, who: u32, ino: Ino, fh: Fh, start: u64, end: u64, want: Option<bool>) -> R<bool> {
+    let mut r = kenv::test::Req { port: kenv::port_of(m.sv), ino: ino.0, who, start, end, want };
+    m.set_lock(ino, fh, start, end, want, &mut r)
+}
+
+#[test]
+fn locks_between_machines() {
+    let s = Server::new();
+    let (a, b) = (mount(&s, ""), mount(&s, ""));
+    let (ia, fa) = create(&a, a.root(), b"db");
+    write(&a, ia, fa, 0, b"0000").unwrap();
+    a.flush(ia, fa).unwrap();
+    let id = s.find(ROOT_INO, b"db").unwrap();
+    let ib = b.lookup(b.root(), b"db", &root()).unwrap().ino;
+    let (fb, _) = b.open(ib, 2, &root()).unwrap();
+    const END: u64 = u64::MAX;
+    assert_eq!(lock(&a, 1001, ia, fa, 0, END, Some(true)), Ok(true));
+    assert_eq!(lock(&b, 1002, ib, fb, 0, 1, Some(false)), Ok(false));
+    assert_eq!(b.test_lock(ib, fb, 0, 1, false), Ok(Some((0, END, true))));
+    // What was written under the lock is seen by the next holder, although his copy is still fresh by its age.
+    assert_eq!(read(&b, ib, fb, 0, 4).unwrap(), b"0000");
+    write(&a, ia, fa, 0, b"1111").unwrap();
+    assert_eq!(lock(&a, 1001, ia, fa, 0, END, None), Ok(true));
+    assert_eq!(s.locked(id), []);
+    assert_eq!(lock(&b, 1002, ib, fb, 0, END, Some(true)), Ok(true));
+    assert_eq!(read(&b, ib, fb, 0, 4).unwrap(), b"1111");
+    // The close of the program that holds it gives it back at once.
+    kenv::test::drop_locks(1002);
+    close(&b, ib, fb);
+    assert_eq!(s.locked(id), []);
+    assert_eq!(lock(&a, 1001, ia, fa, 0, 1, Some(true)), Ok(true));
+    // The end of a program without a close: the flush thread does it.
+    kenv::test::drop_locks(1001);
+    a.locks_dropped(ia);
+    until("the lock is given back", || s.locked(id).is_empty());
+    close(&a, ia, fa);
+    a.shutdown();
+    b.shutdown();
+    assert_eq!((s.live_opens(), s.live_clients()), (0, 0));
+}
+
+#[test]
+fn any_close_writes_the_data_before_the_lock_goes() {
+    let s = Server::new();
+    let (a, b) = (mount(&s, ""), mount(&s, ""));
+    let (ia, fa) = create(&a, a.root(), b"db");
+    write(&a, ia, fa, 0, b"0000").unwrap();
+    a.flush(ia, fa).unwrap();
+    let id = s.find(ROOT_INO, b"db").unwrap();
+    let ib = b.lookup(b.root(), b"db", &root()).unwrap().ino;
+    let (fb, _) = b.open(ib, 2, &root()).unwrap();
+    assert_eq!(read(&b, ib, fb, 0, 4).unwrap(), b"0000");
+    assert_eq!(lock(&a, 4001, ia, fa, 0, u64::MAX, Some(true)), Ok(true));
+    write(&a, ia, fa, 0, b"1111").unwrap();
+    // The program opens the file a second time, only to read, and closes that: its fcntl(2) locks are gone, the first descriptor
+    // with the new data is still open.
+    let (ro, _) = a.open(ia, 0, &root()).unwrap();
+    kenv::test::drop_locks(4001);
+    close(&a, ia, ro);
+    assert_eq!(s.locked(id), []);
+    assert_eq!(lock(&b, 4002, ib, fb, 0, u64::MAX, Some(true)), Ok(true));
+    assert_eq!(read(&b, ib, fb, 0, 4).unwrap(), b"1111");
+    kenv::test::drop_locks(4002);
+    close(&b, ib, fb);
+    close(&a, ia, fa);
+    a.shutdown();
+    b.shutdown();
+}
+
+#[test]
+fn a_shared_lock_outlives_the_file_it_came_through() {
+    let s = Server::new();
+    let m = mount(&s, "");
+    let (ino, f1) = create(&m, m.root(), b"db");
+    let id = s.find(ROOT_INO, b"db").unwrap();
+    let (f2, _) = m.open(ino, 0, &root()).unwrap();
+    assert_eq!(lock(&m, 2001, ino, f1, 0, 10, Some(false)), Ok(true));
+    assert_eq!(lock(&m, 2002, ino, f2, 0, 10, Some(false)), Ok(true));
+    kenv::test::drop_locks(2001);
+    close(&m, ino, f1);
+    assert_eq!(s.locked(id), [(0, 10, false)]);
+    // A weaker lock in place of a stronger one reaches the server as well.
+    let (f3, _) = m.open(ino, 2, &root()).unwrap();
+    assert_eq!(lock(&m, 2003, ino, f3, 20, 30, Some(true)), Ok(true));
+    assert_eq!(lock(&m, 2003, ino, f3, 20, 30, Some(false)), Ok(true));
+    assert!(s.locked(id).iter().all(|l| !l.2), "{:?}", s.locked(id));
+    kenv::test::drop_locks(2002);
+    kenv::test::drop_locks(2003);
+    close(&m, ino, f2);
+    close(&m, ino, f3);
+    assert_eq!(s.locked(id), []);
+    until("every open is closed", || s.live_opens() == 0);
+    m.shutdown();
+}
+
+#[test]
+fn lost_locks_stop_reads_and_writes() {
+    let s = Server::new();
+    let m = mount(&s, "");
+    let (ino, fh) = create(&m, m.root(), b"db");
+    write(&m, ino, fh, 0, b"data").unwrap();
+    assert_eq!(lock(&m, 3001, ino, fh, 0, 10, Some(true)), Ok(true));
+    s.lock().no_grace = true;
+    s.restart();
+    m.statfs().unwrap();
+    until("the loss is known", || read(&m, ino, fh, 0, 4).is_err());
+    assert_eq!(write(&m, ino, fh, 0, b"late"), Err(EIO));
+    assert_eq!(lock(&m, 3001, ino, fh, 20, 30, Some(true)), Err(EIO));
+    // After the unlock the file is usable again.
+    assert_eq!(lock(&m, 3001, ino, fh, 0, u64::MAX, None), Ok(true));
+    assert_eq!(read(&m, ino, fh, 0, 4).unwrap(), b"data");
+    assert_eq!(lock(&m, 3001, ino, fh, 0, 10, Some(true)), Ok(true));
+    kenv::test::drop_locks(3001);
+    close(&m, ino, fh);
+    m.shutdown();
+}
+
 #[test]
 fn write_close_read() {
     let s = Server::new();

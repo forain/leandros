@@ -360,3 +360,123 @@ fn damaged_replies() {
     assert_eq!(s.stable(ino).len(), 300);
     c.stop();
 }
+
+// ---- locks ----
+
+use nfs4::lockmap::{Cover, EXCLUSIVE, SHARED};
+use nfs4::{Locks, Open};
+const END: u64 = u64::MAX;
+fn none() -> Cover { Cover::default() }
+fn cover(l: &[(u64, u64, bool)]) -> Cover { Cover::new(l).unwrap() }
+fn locked_file(s: &Arc<Server>) -> (Arc<Client>, u64, Arc<Open>, Arc<Locks>) {
+    let ino = s.put(ROOT_INO, b"db", ft::REG, 0o644, b"0123456789");
+    let (c, root) = mount(s);
+    let o = c.open_name(&ROOT, &root, b"db", 3).unwrap().open;
+    let l = c.new_locks(&o.fh).unwrap();
+    (c, ino, o, l)
+}
+
+#[test]
+fn locks_reach_the_server() {
+    let s = Server::new();
+    let (c, ino, o, l) = locked_file(&s);
+    assert_eq!(c.lock(&l, &o, 0, 100, SHARED, &none()), Ok(true));
+    let first = cover(&[(0, 100, false)]);
+    // Held already: no request.
+    assert_eq!(c.lock(&l, &o, 10, 20, SHARED, &first), Ok(false));
+    assert_eq!(c.lock(&l, &o, 50, END, EXCLUSIVE, &first), Ok(true));
+    assert_eq!(s.locked(ino), [(0, 50, false), (50, END, true)]);
+    // The second one is unlocked, the first still counts.
+    c.settle_locks(&l, &first).unwrap();
+    assert_eq!(s.locked(ino).iter().map(|l| (l.0, l.1)).fold(0, |at, r| { assert_eq!(r.0, at); r.1 }), 100);
+    assert!(s.locked(ino).iter().all(|l| !l.2));
+    s.foreign_lock(ino, 200, 300, false);
+    assert_eq!(c.lock(&l, &o, 250, 260, SHARED, &first), Ok(true));
+    assert_eq!(c.lock(&l, &o, 250, 260, EXCLUSIVE, &first), Err(Error::Nfs(st::DENIED)));
+    assert_eq!(c.lock_test(&ROOT, &o.fh, 0, END, EXCLUSIVE), Ok(Some((200, 300, false))));
+    assert_eq!(c.lock_test(&ROOT, &o.fh, 0, END, SHARED), Ok(None));
+    assert!(c.locks_done(&l).is_none());
+    c.settle_locks(&l, &none()).unwrap();
+    assert_eq!(s.locked(ino), []);
+    assert_eq!(c.locks_done(&l).unwrap().len(), 1);
+    c.close(&o);
+    c.stop();
+    assert_eq!((s.live_opens(), s.live_clients()), (0, 0));
+}
+
+#[test]
+fn a_reading_open_gets_help_for_an_exclusive_lock() {
+    let s = Server::new();
+    let (c, ino, rw, l) = locked_file(&s);
+    let ro = c.open_fh(&ROOT, &rw.fh, 1).unwrap().open;
+    c.lock(&l, &ro, 0, 10, SHARED, &none()).unwrap();
+    c.lock(&l, &rw, 0, 10, EXCLUSIVE, &none()).unwrap();
+    assert_eq!(s.locked(ino), [(0, 10, true)]);
+    assert!(l.carries(&ro) && l.carries(&rw));
+    c.settle_locks(&l, &none()).unwrap();
+    assert_eq!(s.locked(ino), []);
+    c.stop();
+}
+
+#[test]
+fn locks_survive_a_server_restart() {
+    let s = Server::new();
+    let (c, ino, o, l) = locked_file(&s);
+    c.lock(&l, &o, 0, 10, EXCLUSIVE, &none()).unwrap();
+    c.lock(&l, &o, 20, 30, SHARED, &cover(&[(0, 10, true)])).unwrap();
+    s.restart();
+    c.getattr(&ROOT, &o.fh).unwrap();
+    until("the locks are claimed", || s.locked(ino) == [(0, 10, true), (20, 30, false)]);
+    assert!(!l.lost());
+    // The new state works.
+    c.settle_locks(&l, &cover(&[(20, 30, false)])).unwrap();
+    assert_eq!(s.locked(ino), [(20, 30, false)]);
+    // A server without a grace period gives nothing back.
+    s.lock().no_grace = true;
+    s.restart();
+    c.getattr(&ROOT, &o.fh).unwrap();
+    until("the locks are lost", || l.lost());
+    assert_eq!(c.lock(&l, &o, 40, 50, SHARED, &none()), Err(Error::IO));
+    c.settle_locks(&l, &none()).unwrap();
+    assert!(c.locks_done(&l).is_some());
+    c.stop();
+}
+
+#[test]
+fn a_lost_lease_loses_the_locks() {
+    for only_locks in [false, true] {
+        let s = Server::new();
+        let (c, ino, o, l) = locked_file(&s);
+        c.lock(&l, &o, 0, 10, EXCLUSIVE, &none()).unwrap();
+        if only_locks { s.revoke_locks(); } else { s.revoke_opens(); }
+        // An unlock through state that is gone is no error; a new lock finds out.
+        let r = c.lock(&l, &o, 20, 30, EXCLUSIVE, &cover(&[(0, 10, true)]));
+        assert_eq!((r, l.lost()), (Err(Error::IO), true), "only_locks {only_locks}");
+        c.settle_locks(&l, &none()).unwrap();
+        c.locks_done(&l).unwrap();
+        let l = c.new_locks(&o.fh).unwrap();
+        c.lock(&l, &o, 0, 5, SHARED, &none()).unwrap();
+        assert_eq!(s.locked(ino).iter().map(|l| l.1 - l.0).sum::<u64>(), 5);
+        c.stop();
+    }
+}
+
+#[test]
+fn a_killed_caller_leaves_no_lock() {
+    for fault in [Fault::Silent, Fault::DropAfter, Fault::DropBefore] {
+        let s = Server::new();
+        let (c, ino, o, l) = locked_file(&s);
+        s.fault(op::LOCK, fault);
+        let (c2, o2, l2) = (c.clone(), o.clone(), l.clone());
+        std::thread::spawn(move || {
+            // Killed while it waits: `killed` is per thread, so the wait ends at the next look.
+            set_killed(true);
+            assert!(c2.lock(&l2, &o2, 0, 10, EXCLUSIVE, &none()).is_err());
+        }).join().unwrap();
+        c.settle_locks(&l, &none()).unwrap();
+        assert_eq!(s.locked(ino), [], "{fault:?}");
+        assert!(c.locks_done(&l).is_some());
+        c.lock(&c.new_locks(&o.fh).unwrap(), &o, 0, 10, EXCLUSIVE, &none()).unwrap();
+        c.stop();
+    }
+}

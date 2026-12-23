@@ -12,10 +12,11 @@ use crate::fs::{Local, NfsFs};
 use crate::kenv;
 
 /// Held while the size of one file must not change under a writer (extending writes, truncate, O_APPEND). It sleeps, so a request may
-/// run under it. No task holds two.
-pub(crate) struct Gate<'a> { fs: &'a NfsFs, ino: u64 }
+/// run under it. No task holds two. The lock gate is another kind: it orders what is done with the record locks of a file, and while it
+/// is held no task takes the first kind.
+pub(crate) struct Gate<'a> { fs: &'a NfsFs, key: u64 }
 impl Drop for Gate<'_> {
-    fn drop(&mut self) { self.fs.gates.lock().remove(&self.ino); nfs4::env::signal(&*self.fs.env, &self.fs.gate_ev); }
+    fn drop(&mut self) { self.fs.gates.lock().remove(&self.key); nfs4::env::signal(&*self.fs.env, &self.fs.gate_ev); }
 }
 
 /// The page cache's way to the server for one call; reads go through `open`.
@@ -37,6 +38,8 @@ impl AddressSpaceOps for NfsAs<'_> {
         Ok(done)
     }
     fn writepages(&self, ino: Ino, pages: &[DirtyPage]) -> R<()> {
+        // Another machine may have the lock by now that these were written under.
+        if self.fs.locks_lost(ino) { return Err(EIO); }
         let o = self.fs.writer_of(ino).ok_or(EIO)?;
         for part in pages.chunks(filemap::WB_BATCH) {
             let mut v: [(u64, &[u8]); filemap::WB_BATCH] = [(0, &[]); filemap::WB_BATCH];
@@ -75,10 +78,13 @@ impl NfsFs {
         self.node(ino.0, |n| n.handles.get(&fh.0).filter(|h| h.wr || !wr).and_then(|h| h.open.clone()))?.ok_or(EBADF)
     }
 
-    pub(crate) fn gate_of(&self, ino: Ino) -> R<Gate<'_>> {
+    pub(crate) fn gate_of(&self, ino: Ino) -> R<Gate<'_>> { self.gate_at(ino.0) }
+    /// Inode numbers have 40 bits (`fs::PRIV_BASE`).
+    pub(crate) fn lock_gate_of(&self, ino: Ino) -> R<Gate<'_>> { self.gate_at(ino.0 | 1 << 63) }
+    fn gate_at(&self, key: u64) -> R<Gate<'_>> {
         loop {
             let seen = self.gate_ev.seq();
-            if self.gates.lock().insert(ino.0) { return Ok(Gate { fs: self, ino: ino.0 }); }
+            if self.gates.lock().insert(key) { return Ok(Gate { fs: self, key }); }
             if self.is_down() { return Err(EIO); }
             if self.env.killed() { return Err(Errno(4)); }
             self.env.wait(&self.gate_ev, seen, self.env.now_ns() + 1_000_000_000);
@@ -103,8 +109,9 @@ impl NfsFs {
             let _ = self.node(ino.0, |n| if let Some(h) = n.handles.get_mut(&fh.0) { res = m.err.check(&mut h.since); });
         }
         if self.key(ino.0).map_or(true, |k| kenv::store().dirty_in(k, k) == 0) {
-            let keep = self.node(ino.0, |n| { n.local = None; n.keep.take() }).ok().flatten();
-            if let Some(o) = keep { self.c.close_soon(&o); self.reap(ino); }
+            let keep = self.node(ino.0, |n| { n.local = None; n.keep.take().map(|o| { let locks = n.locks.as_ref().is_some_and(|l| l.carries(&o)); (o, locks) }) }).ok().flatten();
+            // (One that carries locks is closed after the last of them.)
+            if let Some((o, locks)) = keep { if !locks { self.c.close_soon(&o); } self.reap(ino); }
         }
         if dirty { self.sv.drop_inode(ino.0); }
         (res.and(if p.deferred == 0 { Ok(()) } else { Err(EIO) }), p.err)
@@ -149,6 +156,7 @@ impl NfsFs {
     }
 
     pub(crate) fn read_at(&self, ino: Ino, fh: Fh, off: u64, dst: *mut u8, len: usize) -> R<usize> {
+        if self.locks_lost(ino) { return Err(EIO); }
         let o = self.open_of(ino, fh, false)?;
         let len = len.min(1 << 20);
         let size = self.attr(ino)?.0.size;
@@ -182,6 +190,7 @@ impl NfsFs {
     pub(crate) fn write_at(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         let (o, direct) = self.node(ino.0, |n| n.handles.get(&fh.0).filter(|h| h.wr).and_then(|h| h.open.clone().map(|o| (o, h.direct))))?.ok_or(EBADF)?;
         if len == 0 { return Ok(0); }
+        if self.locks_lost(ino) { return Err(EIO); }
         if off.checked_add(len as u64).map_or(true, |e| e > i64::MAX as u64) { return Err(EFBIG); }
         if direct { return self.write_plain(ino, &o, off, src, len); }
         let size = self.attr(ino)?.0.size;

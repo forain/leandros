@@ -799,12 +799,20 @@ struct Graph {
     effects: Vec<bool>,
 }
 
+/// `n` times `x`, or ENOMEM: a program decides how many chains there are.
+fn filled<T: Clone>(x: T, n: usize) -> Result<Vec<T>, i32> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| ENOMEM)?;
+    v.resize(n, x);
+    Ok(v)
+}
+
 /// The jump graph of a table: ELOOP when a chain reaches itself, EMLINK when a
 /// path from a base chain has more than `MAX_LEVELS` chains. No recursion: chains are taken in topological order.
 fn check_jumps(t: &Table, names: &Names) -> Result<Graph, i32> {
     let n = t.chains.len();
-    let mut out: Vec<Vec<u32>> = alloc::vec![Vec::new(); n];
-    let mut into = alloc::vec![0u32; n];
+    let mut out: Vec<Vec<u32>> = filled(Vec::new(), n)?;
+    let mut into = filled(0u32, n)?;
     for (i, c) in t.chains.iter().enumerate() {
         for j in c.rules.iter().flat_map(|r| &r.jumps) {
             let Some(&to) = names.chains.get(j) else { return Err(ENOENT) };
@@ -829,7 +837,7 @@ fn check_jumps(t: &Table, names: &Names) -> Result<Graph, i32> {
     }
     if order.len() < n { return Err(ELOOP); }
     if deepest > MAX_LEVELS { return Err(EMLINK); }
-    let mut expanded = alloc::vec![0u64; n];
+    let mut expanded = filled(0u64, n)?;
     let mut total = 0u64;
     let mut drops: Vec<bool> = t.chains.iter().map(|c| c.rules.iter().any(|r| r.drops)).collect();
     let mut effects: Vec<bool> = t.chains.iter().map(|c| c.rules.iter().any(|r| nfeval::has_effect(&r.ops))).collect();

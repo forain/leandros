@@ -36,6 +36,11 @@ impl ServeBind {
     }
 }
 
+/// The locks of programs here on file `ino` of the mount, see `Host::file_locks`. False: no memory.
+pub fn file_locks(sv: &ServeBind, ino: u64, posix: bool, flock: bool, out: &mut alloc::vec::Vec<(u64, u64, bool)>) -> bool {
+    sv.sv().is_none_or(|s| host().file_locks(port_of(&s), ino, posix, flock, out))
+}
+
 /// While one lives the task is not taken down in the middle of its work, even when its process is killed: requests, the sender's
 /// turn, slots and gates have others waiting for them. What waits looks at `Env::killed` and ends soon.
 pub struct Finish(());
@@ -58,6 +63,7 @@ mod imp {
     pub fn store() -> &'static dyn PageStore { &fscore::kstore::KSTORE }
     pub fn host() -> &'static dyn Host { &vfs_server::FSCORE_HOST }
     pub fn sb_of(s: &Serve) -> Option<SbId> { s.sb_id().map(SbId) }
+    pub fn port_of(s: &Serve) -> u32 { s.port() }
     /// Copy between kernel and user memory; returns the number of bytes not copied.
     /// # Safety
     /// The kernel side must be valid for `n` bytes.
@@ -155,6 +161,10 @@ mod imp {
         let i = v.iter().position(|x| *x == p).unwrap_or_else(|| { v.push(p); v.len() - 1 });
         Some(SbId(i as u32 + 1))
     }
+    /// The tests' mounts have no port: the page-cache number tells them apart.
+    pub fn port_of(s: &Serve) -> u32 { sb_of(s).map_or(0, |s| s.0) }
+    /// The lock table: port, inode, program, start, end, exclusive.
+    static LOCKS: Mutex<Vec<(u32, u64, u32, u64, u64, bool)>> = Mutex::new(Vec::new());
     pub struct TestHost;
     impl Host for TestHost {
         fn cred(&self, pid: u32) -> xattr::Cred { cred_of(pid) }
@@ -166,6 +176,10 @@ mod imp {
         fn now_ns(&self) -> u64 { static T: OnceLock<std::time::Instant> = OnceLock::new(); T.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1 }
         fn strict_links(&self) -> bool { false }
         fn redirect(&self, _: &[u8], _: &[u8]) {}
+        fn file_locks(&self, port: u32, ino: u64, posix: bool, _flock: bool, out: &mut Vec<(u64, u64, bool)>) -> bool {
+            if posix { out.extend(LOCKS.lock().unwrap().iter().filter(|l| (l.0, l.1) == (port, ino)).map(|l| (l.3, l.4, l.5))); }
+            true
+        }
     }
     pub fn host() -> &'static dyn Host { &TestHost }
 
@@ -173,6 +187,30 @@ mod imp {
     pub fn env(_o: &Opts) -> Arc<dyn Env> { nfs4::mock::Server::new().env() }
 
     pub mod test {
+        use super::*;
+        /// One request of program `who`, as the VFS makes it.
+        pub struct Req { pub port: u32, pub ino: u64, pub who: u32, pub start: u64, pub end: u64, pub want: Option<bool> }
+        impl fscore::LocalLock for Req {
+            fn busy(&mut self) -> fscore::R<bool> {
+                let x = self.want == Some(true);
+                Ok(LOCKS.lock().unwrap().iter().any(|l| (l.0, l.1) == (self.port, self.ino) && l.2 != self.who && l.3 < self.end && self.start < l.4 && (x || l.5)))
+            }
+            fn set(&mut self) -> fscore::R<bool> {
+                let mut t = LOCKS.lock().unwrap();
+                let old = std::mem::take(&mut *t);
+                let mut freed = false;
+                for l in old {
+                    if (l.0, l.1, l.2) != (self.port, self.ino, self.who) || l.4 <= self.start || self.end <= l.3 { t.push(l); continue; }
+                    freed |= self.want != Some(l.5);
+                    if l.3 < self.start { t.push((l.0, l.1, l.2, l.3, self.start, l.5)); }
+                    if self.end < l.4 { t.push((l.0, l.1, l.2, self.end, l.4, l.5)); }
+                }
+                if let Some(x) = self.want { t.push((self.port, self.ino, self.who, self.start, self.end, x)); }
+                Ok(freed)
+            }
+        }
+        /// Program `who` closed the file or ended.
+        pub fn drop_locks(who: u32) { LOCKS.lock().unwrap().retain(|l| l.2 != who); }
         /// Who the calling thread is from now on.
         pub fn set_cred(c: xattr::Cred) { super::CRED.with(|s| *s.borrow_mut() = c); }
         pub fn set_exec(on: bool) { super::EXEC.with(|s| s.set(on)); }

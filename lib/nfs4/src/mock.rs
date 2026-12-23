@@ -38,10 +38,15 @@ struct Slot { seq: u32, reply: Vec<u8>, cached: bool }
 struct Sess { client: u64, slots: Vec<Slot> }
 struct Clnt { owner: Vec<u8>, confirmed: bool, cs_seq: u32, reclaimed: bool }
 struct OpenS { ino: u64, access: u32, client: u64, revoked: bool, seqid: u32, owner: Vec<u8> }
+/// The state of a lock owner at one open file.
+struct LockS { open: [u8; 12], client: u64, owner: Vec<u8>, revoked: bool, seqid: u32 }
+/// One lock: file, client (0: somebody else, see `Server::foreign_lock`), owner, range, exclusive.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Held { pub ino: u64, pub client: u64, pub owner: Vec<u8>, pub start: u64, pub end: u64, pub exclusive: bool }
 
 pub struct Srv {
     pub files: BTreeMap<u64, Inode>, next: u64,
-    sessions: BTreeMap<[u8; 16], Sess>, clients: BTreeMap<u64, Clnt>, opens: BTreeMap<[u8; 12], OpenS>, known: BTreeSet<Vec<u8>>,
+    sessions: BTreeMap<[u8; 16], Sess>, clients: BTreeMap<u64, Clnt>, opens: BTreeMap<[u8; 12], OpenS>, known: BTreeSet<Vec<u8>>, lock_states: BTreeMap<[u8; 12], LockS>, pub locks: Vec<Held>,
     boot: u64, pub grace: bool, ids: u64,
     pub faults: VecDeque<(u32, Fault)>,
     /// How often each operation was carried out (replays do not count).
@@ -61,7 +66,7 @@ impl Server {
     pub fn new() -> Arc<Server> {
         let mut files = BTreeMap::new();
         files.insert(ROOT_INO, Inode { ftype: ft::DIR, mode: 0o755, nlink: 2, change: 1, ..Inode::default() });
-        Arc::new(Server { m: Mutex::new(Srv { files, next: 100, sessions: BTreeMap::new(), clients: BTreeMap::new(), opens: BTreeMap::new(), known: BTreeSet::new(),
+        Arc::new(Server { m: Mutex::new(Srv { files, next: 100, sessions: BTreeMap::new(), clients: BTreeMap::new(), opens: BTreeMap::new(), known: BTreeSet::new(), lock_states: BTreeMap::new(), locks: Vec::new(),
             boot: 1, grace: false, ids: 1, faults: VecDeque::new(), done: BTreeMap::new(), slots: 16, delegate: false, delegs: 0, unstable_only: false,
             short_io: None, refuse: false, hangup: false, max_io: 65536, no_grace: false, fileids: BTreeMap::new() }), conns: Mutex::new(Vec::new()) })
     }
@@ -79,13 +84,31 @@ impl Server {
             s.known = s.clients.values().map(|c| c.owner.clone()).collect();
             s.clients.clear();
             s.opens.clear();
+            s.lock_states.clear();
+            s.locks.clear();
             s.grace = !s.no_grace;
             for f in s.files.values_mut() { f.data = f.stable.clone(); }
         }
         self.drop_connections();
     }
     /// The lease of every client ran out: opens are revoked, sessions stay.
-    pub fn revoke_opens(&self) { for o in self.lock().opens.values_mut() { o.revoked = true; } }
+    pub fn revoke_opens(&self) {
+        let mut s = self.lock();
+        for o in s.opens.values_mut() { o.revoked = true; }
+        for l in s.lock_states.values_mut() { l.revoked = true; }
+        s.locks.retain(|l| l.client == 0);
+    }
+    /// Only the locks are taken away.
+    pub fn revoke_locks(&self) { let mut s = self.lock(); for l in s.lock_states.values_mut() { l.revoked = true; } s.locks.retain(|l| l.client == 0); }
+    /// Another client locks `[start, end)`.
+    pub fn foreign_lock(&self, ino: u64, start: u64, end: u64, exclusive: bool) { self.lock().locks.push(Held { ino, client: 0, owner: b"other".to_vec(), start, end, exclusive }); }
+    pub fn foreign_unlock(&self) { self.lock().locks.retain(|l| l.client != 0); }
+    /// What our clients have locked in a file: (start, end, exclusive), sorted.
+    pub fn locked(&self, ino: u64) -> Vec<(u64, u64, bool)> {
+        let mut v: Vec<_> = self.lock().locks.iter().filter(|l| l.ino == ino && l.client != 0).map(|l| (l.start, l.end, l.exclusive)).collect();
+        v.sort();
+        v
+    }
     pub fn forget_sessions(&self) { self.lock().sessions.clear(); }
     pub fn live_opens(&self) -> usize { self.lock().opens.len() }
     pub fn live_clients(&self) -> usize { self.lock().clients.len() }
@@ -100,6 +123,19 @@ fn fh_of(ino: u64) -> Vec<u8> { let mut v = ino.to_be_bytes().to_vec(); v.extend
 
 struct Cx { uid: u32, gids: Vec<u32>, cur: Option<u64>, saved: Option<u64>, client: u64, sid: Option<Stateid> }
 type R = Result<(), u32>;
+
+fn lock_range(off: u64, len: u64) -> Result<(u64, u64), u32> {
+    if len == 0 { return Err(st::INVAL); }
+    if len == u64::MAX { return Ok((off, len)); }
+    off.checked_add(len).map(|e| (off, e)).ok_or(st::INVAL)
+}
+fn denied(e: &mut Enc, l: &Held) {
+    e.u64(l.start);
+    e.u64(if l.end == u64::MAX { l.end } else { l.end - l.start });
+    e.u32(if l.exclusive { WRITE_LT } else { READ_LT });
+    e.u64(l.client);
+    e.opaque(&l.owner);
+}
 
 impl Srv {
     fn add(&mut self, dir: u64, name: &[u8], mut n: Inode) -> u64 {
@@ -186,6 +222,18 @@ impl Srv {
         if o.access & if write { OPEN_WRITE } else { OPEN_READ } == 0 && write { return Err(st::OPENMODE); }
         Ok(())
     }
+    fn lock_conflict(&self, ino: u64, client: u64, owner: &[u8], start: u64, end: u64, exclusive: bool) -> Option<Held> {
+        self.locks.iter().find(|l| l.ino == ino && !(l.client == client && l.owner == owner) && l.start < end && start < l.end && (exclusive || l.exclusive)).cloned()
+    }
+    /// Replace what the owner has in the range by `h`, or by nothing.
+    fn lock_set(&mut self, h: Held, on: bool) {
+        for l in std::mem::take(&mut self.locks) {
+            if l.ino != h.ino || l.client != h.client || l.owner != h.owner || l.end <= h.start || h.end <= l.start { self.locks.push(l); continue; }
+            if l.start < h.start { self.locks.push(Held { end: h.start, ..l.clone() }); }
+            if h.end < l.end { self.locks.push(Held { start: h.end, ..l }); }
+        }
+        if on { self.locks.push(h); }
+    }
     fn cinfo(&self, e: &mut Enc, dir: u64) { let c = self.files[&dir].change; e.bool(true); e.u64(c - 1); e.u64(c); }
     fn unlink_ino(&mut self, ino: u64) {
         let f = self.files.get_mut(&ino).unwrap();
@@ -263,8 +311,65 @@ impl Srv {
             op::CLOSE => {
                 d.u32().unwrap();
                 let s = Stateid::dec(d).unwrap();
-                self.opens.remove(&s.other).ok_or(st::BAD_STATEID)?;
+                let o = self.opens.remove(&s.other).ok_or(st::BAD_STATEID)?;
+                // The locks set through an open end with it; a client that still wants them must not close it.
+                let gone: Vec<Vec<u8>> = self.lock_states.values().filter(|l| l.open == s.other).map(|l| l.owner.clone()).collect();
+                self.lock_states.retain(|_, l| l.open != s.other);
+                self.locks.retain(|l| !(l.ino == o.ino && l.client == o.client && gone.contains(&l.owner)));
                 Stateid { seqid: u32::MAX, other: [0; 12] }.enc(e);
+            }
+            op::LOCK => {
+                let (kind, reclaim, off, len) = (d.u32().unwrap(), d.bool().unwrap(), d.u64().unwrap(), d.u64().unwrap());
+                assert!(kind == READ_LT || kind == WRITE_LT, "no callback channel to announce a free lock on");
+                let i = cur(cx, self)?;
+                let (open, owner, other) = if d.bool().unwrap() {
+                    assert_eq!(d.u32().unwrap(), 0);
+                    let s = Stateid::dec(d).unwrap();
+                    assert_eq!((d.u32().unwrap(), d.u64().unwrap()), (0, cx.client));
+                    (s.other, d.opaque(1024).unwrap().to_vec(), None)
+                } else {
+                    let s = Stateid::dec(d).unwrap();
+                    assert_eq!(d.u32().unwrap(), 0);
+                    let l = self.lock_states.get(&s.other).ok_or(st::BAD_STATEID)?;
+                    if l.revoked { return Err(st::ADMIN_REVOKED); }
+                    (l.open, l.owner.clone(), Some(s.other))
+                };
+                let o = self.opens.get(&open).ok_or(st::BAD_STATEID)?;
+                if o.revoked { return Err(st::ADMIN_REVOKED); }
+                if o.ino != i || o.client != cx.client { return Err(st::BAD_STATEID); }
+                if self.grace != reclaim { return Err(if reclaim { st::NO_GRACE } else { st::GRACE }); }
+                let exclusive = kind == WRITE_LT;
+                if o.access & if exclusive { OPEN_WRITE } else { OPEN_READ } == 0 { return Err(st::OPENMODE); }
+                let (start, end) = lock_range(off, len)?;
+                if let Some(l) = self.lock_conflict(i, cx.client, &owner, start, end, exclusive) { denied(e, &l); return Err(st::DENIED); }
+                self.lock_set(Held { ino: i, client: cx.client, owner: owner.clone(), start, end, exclusive }, true);
+                let other = other.or_else(|| self.lock_states.iter().find(|(_, l)| l.open == open && l.owner == owner).map(|(k, _)| *k))
+                    .unwrap_or_else(|| { let mut b = [2u8; 12]; b[4..].copy_from_slice(&self.ids.to_be_bytes()); self.ids += 1; b });
+                let s = self.lock_states.entry(other).or_insert(LockS { open, client: cx.client, owner, revoked: false, seqid: 0 });
+                s.seqid += 1;
+                Stateid { seqid: s.seqid, other }.enc(e);
+            }
+            op::LOCKU => {
+                d.u32().unwrap();
+                assert_eq!(d.u32().unwrap(), 0);
+                let s = Stateid::dec(d).unwrap();
+                let (start, end) = lock_range(d.u64().unwrap(), d.u64().unwrap())?;
+                let i = cur(cx, self)?;
+                let l = self.lock_states.get_mut(&s.other).ok_or(st::BAD_STATEID)?;
+                if l.revoked { return Err(st::ADMIN_REVOKED); }
+                assert_eq!(l.client, cx.client);
+                l.seqid += 1;
+                Stateid { seqid: l.seqid, other: s.other }.enc(e);
+                let owner = l.owner.clone();
+                self.lock_set(Held { ino: i, client: cx.client, owner, start, end, exclusive: false }, false);
+            }
+            op::LOCKT => {
+                let (kind, off, len) = (d.u32().unwrap(), d.u64().unwrap(), d.u64().unwrap());
+                assert_eq!(d.u64().unwrap(), cx.client);
+                let owner = d.opaque(1024).unwrap().to_vec();
+                let (start, end) = lock_range(off, len)?;
+                let i = cur(cx, self)?;
+                if let Some(l) = self.lock_conflict(i, cx.client, &owner, start, end, kind == WRITE_LT) { denied(e, &l); return Err(st::DENIED); }
             }
             op::DELEGRETURN => { Stateid::dec(d).unwrap(); self.delegs -= 1; }
             op::READ => {
@@ -422,9 +527,11 @@ impl Srv {
             op::TEST_STATEID => {
                 let n = d.u32().unwrap();
                 e.u32(n);
-                for _ in 0..n { let s = Stateid::dec(d).unwrap(); e.u32(match self.opens.get(&s.other) { None => st::BAD_STATEID, Some(o) if o.revoked => st::ADMIN_REVOKED, _ => 0 }); }
+                for _ in 0..n { let s = Stateid::dec(d).unwrap(); e.u32(match self.opens.get(&s.other).map(|o| o.revoked).or(self.lock_states.get(&s.other).map(|l| l.revoked)) { None => st::BAD_STATEID, Some(true) => st::ADMIN_REVOKED, _ => 0 }); }
             }
-            op::FREE_STATEID => { let s = Stateid::dec(d).unwrap(); if !self.opens.get(&s.other).ok_or(st::BAD_STATEID)?.revoked { return Err(10037); } self.opens.remove(&s.other); }
+            op::FREE_STATEID => { let s = Stateid::dec(d).unwrap();
+                if let Some(l) = self.lock_states.get(&s.other) { if !l.revoked { return Err(st::LOCKS_HELD); } self.lock_states.remove(&s.other); return Ok(()); }
+                if !self.opens.get(&s.other).ok_or(st::BAD_STATEID)?.revoked { return Err(10037); } self.opens.remove(&s.other); }
             op::RECLAIM_COMPLETE => {
                 assert!(!d.bool().unwrap());
                 let c = self.clients.get_mut(&cx.client).unwrap();
@@ -609,7 +716,7 @@ impl Srv {
             };
             match r {
                 Ok(()) => { *self.done.entry(o).or_default() += 1; }
-                Err(s) => { status = s; e.buf.truncate(stat); e.u32(s); if o == op::SETATTR { e.u32(0); } break; }
+                Err(s) => { status = s; if s == st::DENIED { e.patch(stat, s); break; } e.buf.truncate(stat); e.u32(s); if o == op::SETATTR { e.u32(0); } break; }
             }
         }
         if status == 0 { assert_eq!(d.left(), 0, "bytes after the last operation"); }

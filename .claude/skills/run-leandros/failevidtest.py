@@ -32,7 +32,7 @@ def run_main(arch, cmds, serial):
     lines = []
     open(driver.SERIAL_FULL_LOG, "w").write("boot line\n" * 10)
     state = {"alive": True}
-    def fake_serial(c, timeout=0, arch=None, raw=False):
+    def fake_serial(c, timeout=0, arch=None, raw=False, watch_login=False):
         if c in serial:
             with open(driver.SERIAL_FULL_LOG, "a") as f:
                 f.write(f"guest wrote output for {c}\n")

@@ -16,6 +16,9 @@ use crate::proto::*;
 use crate::rpc::{self, Cred, LAST_FRAG};
 use crate::xdr::{Dec, Enc};
 
+mod locks;
+pub use locks::Locks;
+
 const MS: u64 = 1_000_000;
 const SEC: u64 = 1000 * MS;
 /// Requests in flight at most; slot 0 belongs to the state thread.
@@ -47,10 +50,18 @@ pub struct Config {
 pub struct Stats { pub calls: AtomicU64, pub resent: AtomicU64, pub connects: AtomicU64, pub recoveries: AtomicU64, pub late: AtomicU64 }
 
 /// One request. It owns its bytes until a reply came, so it can be sent again on another connection by anyone.
-struct Call { xid: u32, sgen: u64, seq: u32, sid: [u8; 16], req: Vec<u8>, m: Mutex<CallSt>, ev: Event, late_open: Option<(Cred, u32)> }
+struct Call { xid: u32, sgen: u64, seq: u32, sid: [u8; 16], req: Vec<u8>, m: Mutex<CallSt>, ev: Event, kind: Kind }
+/// What an answer that nobody waits for any more has done.
+enum Kind { Plain, Open(Cred), Lock(Arc<Locks>, Arc<Open>) }
+#[derive(Clone, Copy)]
+pub(crate) enum Late<'a> { Open, Lock(&'a Arc<Locks>, &'a Arc<Open>) }
+impl Drop for Call {
+    /// Now nobody can send it again.
+    fn drop(&mut self) { if let (Kind::Lock(l, _), true) = (&self.kind, self.m.get_mut().orphan) { l.late.fetch_sub(1, Ordering::AcqRel); } }
+}
 struct CallSt { reply: Vec<u8>, cap: usize, done: Option<Result<(), i32>>, sent: u64, sent_at: u64, orphan: bool }
 
-struct Late { fh: FileHandle, sid: Stateid, cred: Cred }
+struct Unclosed { fh: FileHandle, sid: Stateid, cred: Cred }
 
 mod need { pub const SESSION: u32 = 1; pub const CLIENT: u32 = 2; pub const RECLAIM: u32 = 4; pub const CHECK: u32 = 8; }
 
@@ -64,7 +75,7 @@ struct St {
     calls: Vec<Option<Arc<Call>>>, busy: [bool; MAX_SLOTS], seq: [u32; MAX_SLOTS], nslots: usize, limit: usize,
     sid: Option<[u8; 16]>, sgen: u64, clientid: u64, cs_seq: u32,
     need: u32, up: bool, renewed: u64, checked: u64,
-    opens: Vec<Arc<Open>>, late: Vec<Late>,
+    opens: Vec<Arc<Open>>, locks: Vec<Arc<Locks>>, late: Vec<Unclosed>,
     /// 0 = running, 1 = the state thread ends, 2 = everything ends.
     stop: u8,
 }
@@ -73,7 +84,8 @@ impl St { fn later(&mut self, now: u64) { self.next_try = now + self.back; self.
 
 /// An open file on the server.
 pub struct Open { pub fh: FileHandle, pub access: u32, cred: Cred, owner: u64, m: Mutex<OpenSt> }
-struct OpenSt { sid: Stateid, gen: u32, suspect: bool, closed: bool, dead: bool }
+/// `lock`: the state of the locks set through it (`locks`).
+struct OpenSt { sid: Stateid, lock: Option<Stateid>, gen: u32, suspect: bool, closed: bool, dead: bool }
 impl Open {
     fn get(&self) -> Res<(Stateid, u32)> {
         let m = self.m.lock();
@@ -188,7 +200,7 @@ impl Client {
         let c = Arc::new(Client {
             env, cfg, stats: Stats::default(), lim: Mutex::new(Limits::default()),
             st: Mutex::new(St { conn: None, gen: 0, connecting: false, next_try: 0, back: SEC, good: false, heard: 0, last: None, sending: false, xid, calls, busy: [false; MAX_SLOTS], seq: [1; MAX_SLOTS],
-                nslots: 0, limit: 0, sid: None, sgen: 0, clientid: 0, cs_seq: 0, need: 0, up: false, renewed: 0, checked: 0, opens: Vec::new(), late: Vec::new(), stop: 0 }),
+                nslots: 0, limit: 0, sid: None, sgen: 0, clientid: 0, cs_seq: 0, need: 0, up: false, renewed: 0, checked: 0, opens: Vec::new(), locks: Vec::new(), late: Vec::new(), stop: 0 }),
             chg: Event::new(), gate: Event::new(), work: Event::new(), rx: Event::new(), nap: Event::new(),
             threads: AtomicU32::new(0), state_runs: AtomicBool::new(false), owners: AtomicU64::new(1),
         });
@@ -238,7 +250,7 @@ impl Client {
                 let l = match l {
                     Ok(l) => l,
                     Err(None) => break,
-                    Err(Some(o)) => { let m = o.m.lock(); if m.dead { continue; } Late { fh: o.fh, sid: m.sid.latest(), cred: o.cred } }
+                    Err(Some(o)) => { let m = o.m.lock(); if m.dead { continue; } Unclosed { fh: o.fh, sid: m.sid.latest(), cred: o.cred } }
                 };
                 self.send_close(who, &l);
             }
@@ -518,7 +530,7 @@ impl Client {
         let xid = { let mut s = self.st.lock(); s.xid = s.xid.wrapping_add(1); s.xid };
         let sh = Shape::ONCE;
         let req = self.build(xid, &Cred::ROOT, &sh, None, build)?;
-        let call = Arc::new(Call { xid, sgen: 0, seq: 0, sid: [0; 16], req, m: Mutex::new(Self::reply_buf(&sh)?), ev: Event::new(), late_open: None });
+        let call = Arc::new(Call { xid, sgen: 0, seq: 0, sid: [0; 16], req, m: Mutex::new(Self::reply_buf(&sh)?), ev: Event::new(), kind: Kind::Plain });
         self.st.lock().calls[CTL] = Some(call.clone());
         let r = self.exchange(&call, who);
         self.st.lock().calls[CTL] = None;
@@ -618,14 +630,14 @@ impl Client {
         }
     }
 
-    fn once<T>(&self, who: Who, cred: &Cred, sh: &Shape, late: Option<u32>, end: u64, build: &dyn Fn(&mut Ops), parse: &dyn Fn(&mut Rd) -> Res<T>) -> Once<T> {
+    fn once<T>(&self, who: Who, cred: &Cred, sh: &Shape, late: Option<Late>, end: u64, build: &dyn Fn(&mut Ops), parse: &dyn Fn(&mut Rd) -> Res<T>) -> Once<T> {
         let buf = match Self::reply_buf(sh) { Ok(b) => b, Err(e) => return Once::Done(Err(e)) };
         let (i, seq, sid, sgen, xid, high) = match self.acquire(who, end) { Ok(v) => v, Err(e) => return Once::Done(Err(e)) };
         let req = match self.build(xid, cred, sh, Some((&sid, seq, i as u32, high)), build) {
             Ok(r) => r,
             Err(e) => { self.release(i, sgen, false); return Once::Done(Err(e)); }
         };
-        let call = Arc::new(Call { xid, sgen, seq, sid, req, m: Mutex::new(buf), ev: Event::new(), late_open: late.map(|a| (*cred, a)) });
+        let call = Arc::new(Call { xid, sgen, seq, sid, req, m: Mutex::new(buf), ev: Event::new(), kind: match late { None => Kind::Plain, Some(Late::Open) => Kind::Open(*cred), Some(Late::Lock(l, o)) => Kind::Lock(l.clone(), o.clone()) } });
         { let mut s = self.st.lock(); if s.sgen != sgen { return Once::Again; } s.calls[i] = Some(call.clone()); }
         self.stats.calls.fetch_add(1, Ordering::Relaxed);
         let mut back = 100 * MS;
@@ -661,6 +673,7 @@ impl Client {
 
     /// The caller of `call` leaves; the state thread sees the request through, because its slot is usable again only with the reply.
     fn orphan(&self, call: &Arc<Call>, i: usize) {
+        if let Kind::Lock(l, _) = &call.kind { l.late.fetch_add(1, Ordering::AcqRel); }
         call.m.lock().orphan = true;
         self.stats.late.fetch_add(1, Ordering::Relaxed);
         let ours = self.st.lock().calls[i].as_ref().is_some_and(|c| Arc::ptr_eq(c, call));
@@ -668,7 +681,7 @@ impl Client {
     }
 
     /// Run a COMPOUND until the server has an answer other than "later" or "no such session".
-    pub(crate) fn run_as<T>(&self, who: Who, cred: &Cred, sh: Shape, late: Option<u32>, build: &dyn Fn(&mut Ops), parse: &dyn Fn(&mut Rd) -> Res<T>) -> Res<T> {
+    pub(crate) fn run_as<T>(&self, who: Who, cred: &Cred, sh: Shape, late: Option<Late>, build: &dyn Fn(&mut Ops), parse: &dyn Fn(&mut Rd) -> Res<T>) -> Res<T> {
         let end = match self.cfg.soft { Some(n) if who == Who::User => self.env.now_ns().saturating_add(self.cfg.timeo_ns.saturating_mul(n as u64 + 1)), _ => u64::MAX };
         let (mut back, mut lost) = (100 * MS, 0);
         loop {
@@ -723,7 +736,8 @@ impl Client {
             let seen = self.chg.seq();
             {
                 let mut m = o.m.lock();
-                if m.dead { return Err(Error::IO); }
+                // (A closed one is not regained.)
+                if m.dead || m.closed { return Err(Error::IO); }
                 if m.gen != used { return Ok(()); }
                 m.suspect = true;
             }
@@ -756,7 +770,7 @@ impl Client {
         // Room for the entry first, so nothing can fail once the server has opened the file.
         self.reserve_open()?;
         let owner = self.owners.fetch_add(1, Ordering::Relaxed);
-        let (r, fh, attrs) = self.run_as(Who::User, cred, Shape::ONCE, Some(access), &|b| {
+        let (r, fh, attrs) = self.run_as(Who::User, cred, Shape::ONCE, Some(Late::Open), &|b| {
             b.putfh(target);
             self.enc_open(b, owner, access, how);
             b.op(op::GETFH);
@@ -766,12 +780,12 @@ impl Client {
             let o = dec_open(r)?;
             let fh = match r.getfh() {
                 Ok(fh) => fh,
-                Err(e) => { self.close_later(Late { fh: *target, sid: o.sid, cred: *cred }); return Err(match e { Error::Nfs(st::DELAY | st::GRACE) => Error::IO, e => e }); }
+                Err(e) => { self.close_later(Unclosed { fh: *target, sid: o.sid, cred: *cred }); return Err(match e { Error::Nfs(st::DELAY | st::GRACE) => Error::IO, e => e }); }
             };
             Ok((o, fh, r.getattr().ok().filter(Attrs::usable)))
         })?;
         if let Some(d) = r.deleg { self.return_deleg(Who::User, cred, &fh, &d); }
-        let open = Arc::new(Open { fh, access, cred: *cred, owner, m: Mutex::new(OpenSt { sid: r.sid, gen: 0, suspect: false, closed: false, dead: false }) });
+        let open = Arc::new(Open { fh, access, cred: *cred, owner, m: Mutex::new(OpenSt { sid: r.sid, lock: None, gen: 0, suspect: false, closed: false, dead: false }) });
         if !self.add_open(&open) {
             self.close(&open);
             return Err(Error::NOMEM);
@@ -809,15 +823,15 @@ impl Client {
     fn close_how(&self, o: &Arc<Open>, wait: bool) {
         { let mut s = self.st.lock(); if let Some(i) = s.opens.iter().position(|x| Arc::ptr_eq(x, o)) { s.opens.swap_remove(i); } }
         let sid = { let mut m = o.m.lock(); m.closed = true; if m.dead { return; } m.sid.latest() };
-        let l = Late { fh: o.fh, sid, cred: o.cred };
+        let l = Unclosed { fh: o.fh, sid, cred: o.cred };
         if !wait || !self.send_close(Who::User, &l) { self.close_later(l); }
     }
     /// False: the server did not get it, or may not have.
-    fn send_close(&self, who: Who, l: &Late) -> bool {
+    fn send_close(&self, who: Who, l: &Unclosed) -> bool {
         let r = self.run_as(who, &l.cred, Shape::ONCE, None, &|b| { b.putfh(&l.fh); let e = b.op(op::CLOSE); e.u32(0); l.sid.enc(e); }, &|r| { r.op(op::PUTFH)?; r.op(op::CLOSE) });
         !matches!(r, Err(e) if transient(e))
     }
-    fn close_later(&self, l: Late) {
+    fn close_later(&self, l: Unclosed) {
         { let mut s = self.st.lock(); if s.late.try_reserve(1).is_ok() { s.late.push(l); } }
         signal(&*self.env, &self.work);
     }
@@ -885,10 +899,15 @@ impl Client {
             match done {
                 Some(Ok(())) => match self.settle(i, &c, &reply) {
                     None => { let mut m = c.m.lock(); m.reply = reply; m.done = None; m.sent = 0; some = true; }
-                    Some(Once::Done(Ok(mut r))) => if let Some((cred, _)) = &c.late_open {
-                        // The file was opened for a caller that is gone: close it again.
-                        let o = (|| { r.op(op::PUTFH)?; let o = dec_open(&mut r)?; Ok::<_, Error>((o, r.getfh()?)) })();
-                        if let Ok((o, fh)) = o { self.close_later(Late { fh, sid: o.sid, cred: *cred }); }
+                    Some(Once::Done(Ok(mut r))) => match &c.kind {
+                        Kind::Plain => {}
+                        Kind::Open(cred) => {
+                            // The file was opened for a caller that is gone: close it again.
+                            let o = (|| { r.op(op::PUTFH)?; let o = dec_open(&mut r)?; Ok::<_, Error>((o, r.getfh()?)) })();
+                            if let Ok((o, fh)) = o { self.close_later(Unclosed { fh, sid: o.sid, cred: *cred }); }
+                        }
+                        // The unlock needs the state of the lock.
+                        Kind::Lock(_, o) => if let Ok(sid) = (|| { r.op(op::PUTFH)?; r.op(op::LOCK)?; r.stateid() })() { o.m.lock().lock = Some(sid.latest()); },
                     },
                     _ => {}
                 },
@@ -1026,22 +1045,33 @@ impl Client {
                     Err(_) => { refused.try_reserve(1).map_err(|_| Error::NOMEM)?; refused.push(o.clone()); }
                 }
             }
+            self.reclaim_locks(&refused)?;
             self.reclaim_complete(who)?;
             for o in &refused { self.reopen_or_bury(o)?; }
             self.st.lock().need &= !need::RECLAIM;
         }
         if what & need::CHECK != 0 {
             for o in &opens {
-                let (sid, suspect) = { let m = o.m.lock(); if m.dead || m.closed { continue; } (m.sid, m.suspect) };
-                if !suspect {
+                let (sid, lock, suspect) = { let m = o.m.lock(); if m.dead || m.closed { continue; } (m.sid, m.lock, m.suspect) };
+                let good = |sid: Stateid| -> Res<bool> {
                     let r = self.run_as(who, &Cred::ROOT, Shape::READ, None, &|b| { let e = b.op(op::TEST_STATEID); e.u32(1); sid.enc(e); }, &|r| {
                         r.op(op::TEST_STATEID)?;
                         if r.d.u32()? != 1 { return Err(Error::IO); }
                         Ok(r.d.u32()?)
                     })?;
-                    if r == st::OK || r == st::OLD_STATEID { continue; }
+                    Ok(r == st::OK || r == st::OLD_STATEID)
+                };
+                let free = |sid: Stateid| { let _ = self.run_as(who, &Cred::ROOT, Shape::ONCE, None, &|b| sid.enc(b.op(op::FREE_STATEID)), &|r| r.op(op::FREE_STATEID)); };
+                let bad = suspect || !good(sid)?;
+                if let Some(l) = lock {
+                    if bad || !good(l)? {
+                        free(l);
+                        self.lose_locks_of(o)?;
+                        o.m.lock().lock = None;
+                    }
                 }
-                let _ = self.run_as(who, &Cred::ROOT, Shape::ONCE, None, &|b| sid.enc(b.op(op::FREE_STATEID)), &|r| r.op(op::FREE_STATEID));
+                if !bad { continue; }
+                free(sid);
                 self.reopen_or_bury(o)?;
             }
             let now = self.env.now_ns();
@@ -1058,8 +1088,8 @@ impl Client {
             self.enc_open(b, o.owner, o.access, &|e| { e.u32(0); if previous { e.u32(1); e.u32(0); } else { e.u32(4); } });
         }, &|r| { r.op(op::PUTFH)?; dec_open(r) })?;
         if let Some(d) = r.deleg { self.return_deleg(Who::State, &o.cred, &o.fh, &d); }
-        let closed = { let mut m = o.m.lock(); m.sid = r.sid; m.gen = m.gen.wrapping_add(1); m.suspect = false; m.closed };
-        if closed { self.close_later(Late { fh: o.fh, sid: r.sid, cred: o.cred }); }
+        let closed = { let mut m = o.m.lock(); if previous || m.sid.other != r.sid.other { m.lock = None; } m.sid = r.sid; m.gen = m.gen.wrapping_add(1); m.suspect = false; m.closed };
+        if closed { self.close_later(Unclosed { fh: o.fh, sid: r.sid, cred: o.cred }); }
         Ok(())
     }
     fn reopen_or_bury(&self, o: &Arc<Open>) -> Res<()> {

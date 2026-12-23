@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -1126,6 +1127,22 @@ static void fs_copy(const char *name, int cfr) {
     close(in); close(out); unlink(dp);
     emit(name, "\"mb_per_s\":%.1f,\"bytes\":%llu,\"write_ms\":%.1f,\"fsync_ms\":%.1f,\"errno\":%d", (double)tot / e / 1e6, (unsigned long long)tot, wr_ms, fs_ms, err);
 }
+// FICLONE of the 64 MiB file: ns per clone, each one with fsync. Where a file system has no shared blocks the row is its errno.
+static void fs_clone(double secs) {
+    char sp[512], dp[512]; fs_path(sp, sizeof sp, "mid"); fs_path(dp, sizeof dp, "work/clone");
+    int in = open(sp, O_RDONLY), err = in < 0 ? errno : 0;
+    uint64_t t0 = now_ns(), lim = (uint64_t)(secs * 1e9), n = 0;
+    while (!err && now_ns() - t0 < lim) {
+        int out = open(dp, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (out < 0 || ioctl(out, _IOW(0x94, 9, int), in) || fsync(out)) err = errno; else n++;
+        if (out >= 0) close(out);
+        unlink(dp);
+    }
+    double e = (double)(now_ns() - t0);
+    if (in >= 0) close(in);
+    if (n) emit("reflink_64m", "\"ns_per_op\":%.0f,\"errno\":%d", e / (double)n, err);
+    else emit("reflink_64m", "\"errno\":%d", err);
+}
 // drop_caches proof: a re-read of `mid` after the drop must read it from the device again.
 static unsigned long fs_cached_kb(void) {
     FILE *f = fopen("/proc/meminfo", "r");
@@ -1190,6 +1207,7 @@ static void fs_bench(int argc, char **argv) {
     else if (FC("untar_tar")) fs_untar_tar();
     else if (FC("copy")) fs_copy("copy_rw", 0);
     else if (FC("copy_cfr")) fs_copy("copy_file_range", 1);
+    else if (FC("reflink")) fs_clone(secs);
     else fprintf(stderr, "fs: unknown case %s\n", c);
 }
 
