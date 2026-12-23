@@ -1,7 +1,7 @@
 //! Runtime block-device registry and the 4096-byte block façade.
 //!
 //! Every disk — virtio-blk at boot, USB mass storage whenever it finishes
-//! enumerating — is a `&'static dyn BlockDevice` registered here and gets an
+//! enumerating — is a `BlockDevice` (shared, `DevRef`, when it can be unplugged) registered here and gets an
 //! index plus a Linux name. Partitions found on a disk become further entries
 //! (`sda2`, `vda1`) that point at the same device with a sector offset.
 //!
@@ -38,7 +38,7 @@ use spin::Mutex;
 pub use crate::blockdev::{
     is_f2fs_block0, parse_root_arg, BlkBuf, BlkErr, BlkReq, BlockDevice, BootDisk, DiskDesc, RootErr, NAME_MAX,
 };
-use crate::blockdev::{entry_id, id_slot};
+use crate::blockdev::{entry_id, id_slot, DevRef};
 use crate::partscan::{self, PartType, PartUuid, Table};
 use crate::pci::{serial_debug as log, serial_debug_dec as log_dec};
 
@@ -46,9 +46,12 @@ use crate::pci::{serial_debug as log, serial_debug_dec as log_dec};
 pub const MAX_ENTRIES: usize = 128;
 const BLOCK: usize = 4096;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Entry {
-    dev: &'static dyn BlockDevice,
+    dev: DevRef<'static>,
+    /// `BlockDevice::sys_parent` and `product`, kept for good (`intern`): the VFS mirror and sysfs name them later.
+    sys_parent: &'static str,
+    product: (&'static str, &'static str),
     name: [u8; NAME_MAX],
     nlen: u8,
     /// `/dev/<name>` (`intern_path`).
@@ -89,7 +92,7 @@ struct Registry {
     n: usize,
 }
 
-static REG: Mutex<Registry> = Mutex::new(Registry { e: [None; MAX_ENTRIES], n: 0 });
+static REG: Mutex<Registry> = Mutex::new(Registry { e: [const { None }; MAX_ENTRIES], n: 0 });
 /// Published `Registry::n`: a slot below it always holds an entry (perhaps a retired one).
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -140,7 +143,7 @@ fn get(idx: usize) -> Option<Entry> {
 /// [`get`], including entries whose device was unplugged.
 fn get_any(idx: usize) -> Option<Entry> {
     if id_slot::<MAX_ENTRIES>(idx) >= COUNT.load(Ordering::Acquire) { return None; }
-    REG.lock().entry(idx).copied()
+    REG.lock().entry(idx).cloned()
 }
 
 impl Registry {
@@ -161,7 +164,7 @@ impl Registry {
 /// that must see every entry of a disk may not assume that partitions follow it.
 pub fn id_at(slot: usize) -> Option<usize> {
     if slot >= COUNT.load(Ordering::Acquire) { return None; }
-    REG.lock().e[slot].filter(|e| !e.gone).map(|e| e.id as usize)
+    REG.lock().e[slot].as_ref().filter(|e| !e.gone).map(|e| e.id as usize)
 }
 
 /// Indices of every live entry, in slot order.
@@ -192,7 +195,7 @@ fn uevent(action: &str, e: &Entry) {
     props.push(("DEVMODE", mode.into()));
     props.push(("DEVGID", gid.into()));
     if e.parent.is_some() { props.push(("PARTN", alloc::format!("{}", e.pno))); }
-    let at = match e.dev.sys_parent() { "" => "platform/disks", p => p };
+    let at = match e.sys_parent { "" => "platform/disks", p => p };
     let mut path = alloc::format!("/devices/{}/block/", at);
     if let Some(d) = e.parent.and_then(|p| get_any(p as usize)) {
         path.push_str(core::str::from_utf8(d.name()).unwrap_or("?"));
@@ -202,27 +205,46 @@ fn uevent(action: &str, e: &Entry) {
     ipc::uevent::emit(action, &path, &props);
 }
 
-/// Mark `e` as gone. The caller holds `REG`.
-fn retire(e: &mut Entry) {
+/// Mark `e` as gone. The caller holds `REG` and drops the returned device after it let `REG` go: that may free it.
+#[must_use = "drop it without REG"]
+fn retire(e: &mut Entry) -> DevRef<'static> {
     e.gone = true;
     e.retired = REG_GEN.fetch_add(1, Ordering::AcqRel);
+    core::mem::replace(&mut e.dev, DevRef::Fixed(&crate::blockdev::NoDisk))
 }
 
 /// Retire disk `idx` and its partitions after the device was unplugged.
 /// An index never names a second entry (only its slot is reused, `entry_id`),
 /// so an open file, mount or module that still holds one of them fails every
-/// request (EIO) instead of reaching a different disk. The device object
-/// itself stays alive (drivers leak it). Returns the number of entries retired.
-pub fn remove_disk(idx: usize) -> usize {
-    let _g = REGISTER.lock();
+/// request (EIO) instead of reaching a different disk. The registry lets go of
+/// the device: a `Plugged` one is freed when the last request on it returns.
+/// Returns the number of entries retired.
+pub fn remove_disk(idx: usize) -> usize { remove_disk_sync(idx, 0).0 }
+
+/// [`remove_disk`], then wait up to `ms` until no request is inside the device any more. The second value: none is, so
+/// what the device object points to may be freed (always true for an index that names no disk).
+pub fn remove_disk_sync(idx: usize, ms: u64) -> (usize, bool) {
+    let g = REGISTER.lock();
     // Partitions first, as on Linux.
     let mut out: alloc::vec::Vec<(usize, Entry)> = live_parts(idx);
     if let Some(e) = get(idx) { out.push((idx, e)); }
-    let mut t = REG.lock();
-    for &(i, _) in &out { if let Some(e) = t.entry_mut(i) { retire(e); } }
-    drop(t);
+    for (i, _) in &out {
+        // `_dev` goes after the lock: `out` still holds the device, so nothing is freed here either way.
+        let _dev = REG.lock().entry_mut(*i).map(retire);
+    }
     for (_, e) in &out { uevent("remove", e); }
-    out.len()
+    drop(g);
+    let n = out.len();
+    let dev = out.pop().map(|(_, e)| e.dev);
+    drop(out);
+    let Some(DevRef::Plugged(d)) = dev else { return (n, dev.is_none()) };
+    let end = sched::monotonic_ns().saturating_add(ms * 1_000_000);
+    loop {
+        // Entries give out no new reference now, so the count only falls.
+        if alloc::sync::Arc::strong_count(&d) == 1 { return (n, true); }
+        if sched::monotonic_ns() >= end { return (n, false); }
+        sched::kthread::msleep(1);
+    }
 }
 
 /// `/dev/<name>` of disk `idx` and of its live partitions (a mount names one of them).
@@ -231,22 +253,33 @@ pub fn family_paths(idx: usize) -> alloc::vec::Vec<&'static str> {
     t.live().filter(|e| e.id as usize == idx || e.parent.map(|p| p as usize) == Some(idx)).map(|e| e.path).collect()
 }
 
-/// `/dev/<name>` for good. Each name is stored once however often a disk of that name comes back.
-/// None: no memory. Callers hold `REGISTER`, not `REG`.
+/// `/dev/<name>` for good. None: no memory. Callers hold `REGISTER`, not `REG`.
 fn intern_path(name: &[u8]) -> Option<&'static str> {
-    static PATHS: Mutex<alloc::vec::Vec<&'static str>> = Mutex::new(alloc::vec::Vec::new());
-    let name = core::str::from_utf8(name).unwrap_or("?");
-    if let Some(p) = PATHS.lock().iter().copied().find(|p| p.strip_prefix("/dev/") == Some(name)) { return Some(p); }
-    let mut s = alloc::string::String::new();
-    s.try_reserve_exact(5 + name.len()).ok()?;
-    s.push_str("/dev/");
-    s.push_str(name);
-    // Only registrations add names and REGISTER lets one at a time in: nobody else grows the list now.
+    intern("/dev/", core::str::from_utf8(name).unwrap_or("?"))
+}
+
+/// `s` for good, stored once ([`intern`]): the class or name of a module's disk. Task context, no lock held.
+pub fn intern_name(s: &str) -> Option<&'static str> {
+    let _g = REGISTER.lock();
+    intern("", s)
+}
+
+/// `prefix` + `s` for good: each text is stored once, however often a disk of that name, place or model comes back.
+/// None: no memory. Callers hold `REGISTER`, not `REG`.
+fn intern(prefix: &str, s: &str) -> Option<&'static str> {
+    static TEXTS: Mutex<alloc::vec::Vec<&'static str>> = Mutex::new(alloc::vec::Vec::new());
+    if prefix.is_empty() && s.is_empty() { return Some(""); }
+    if let Some(p) = TEXTS.lock().iter().copied().find(|p| p.strip_prefix(prefix) == Some(s)) { return Some(p); }
+    let mut n = alloc::string::String::new();
+    n.try_reserve_exact(prefix.len() + s.len()).ok()?;
+    n.push_str(prefix);
+    n.push_str(s);
+    // Only registrations add texts and REGISTER lets one at a time in: nobody else grows the list now.
     let mut grown: alloc::vec::Vec<&'static str> = alloc::vec::Vec::new();
-    let len = PATHS.lock().len();
-    if len == PATHS.lock().capacity() { grown.try_reserve_exact(len * 2 + 16).ok()?; }
-    let p: &'static str = s.leak();
-    let mut l = PATHS.lock();
+    let len = TEXTS.lock().len();
+    if len == TEXTS.lock().capacity() { grown.try_reserve_exact(len * 2 + 16).ok()?; }
+    let p: &'static str = n.leak();
+    let mut l = TEXTS.lock();
     if grown.capacity() != 0 { grown.extend_from_slice(&l); core::mem::swap(&mut *l, &mut grown); }
     l.push(p);
     drop(l); // the old list is freed after the lock
@@ -299,7 +332,7 @@ fn push(mut e: Entry) -> Result<usize, BlkErr> {
             }
         }
         Some(p) => {
-            let parent = *t.entry(p as usize).filter(|p| !p.gone).ok_or(BlkErr::NoDevice)?;
+            let parent = t.entry(p as usize).filter(|p| !p.gone).ok_or(BlkErr::NoDevice)?;
             let pn = parent.name();
             let mut n = pn.len();
             name[..n].copy_from_slice(pn);
@@ -316,25 +349,30 @@ fn push(mut e: Entry) -> Result<usize, BlkErr> {
     e.nlen = nlen as u8;
     let slots = t.e.iter().map(|s| s.as_ref().map(|e| (e.gone, e.retired)));
     let slot = crate::blockdev::pick_slot(slots, registry_generation()).ok_or(BlkErr::Full)?;
-    e.id = entry_id::<MAX_ENTRIES>(slot, t.e[slot].map(|old| old.id));
+    e.id = entry_id::<MAX_ENTRIES>(slot, t.e[slot].as_ref().map(|old| old.id));
     drop(t);
     e.path = intern_path(&name[..nlen]).ok_or(BlkErr::Full)?;
     // The slot's counters go on from the last owner: remember where this entry starts.
     let base = (IO_STATS.get(slot), IO_STATS.merges(slot));
     IO_BASE.lock()[slot] = base;
+    let id = e.id as usize;
     let mut t = REG.lock();
+    // The old entry is a retired one: it holds no device.
     t.e[slot] = Some(e);
     t.n = t.n.max(slot + 1);
     COUNT.store(t.n, Ordering::Release);
     REG_GEN.fetch_add(1, Ordering::AcqRel);
-    Ok(e.id as usize)
+    Ok(id)
 }
 
-fn add_disk(dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
+fn add_disk(dev: DevRef<'static>) -> Result<usize, BlkErr> {
     let ss = dev.sector_size();
     if ss < 512 || ss > BLOCK as u32 || !ss.is_power_of_two() { return Err(BlkErr::Unsupported); }
+    let (vendor, model) = dev.product();
     let idx = push(Entry {
-        dev,
+        sys_parent: intern("", dev.sys_parent()).ok_or(BlkErr::Full)?,
+        product: (intern("", vendor).ok_or(BlkErr::Full)?, intern("", model).ok_or(BlkErr::Full)?),
+        dev: dev.clone(),
         name: [0; NAME_MAX],
         nlen: 0,
         path: "",
@@ -368,7 +406,7 @@ fn add_disk(dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
 /// Read the partition table of whole disk `idx` and append its partitions.
 fn scan_partitions(idx: usize) {
     let e = match get(idx) { Some(e) if e.parent.is_none() => e, _ => return };
-    let dev = e.dev;
+    let dev = &e.dev;
     let res = partscan::scan(e.ss, e.nsectors, |lba, buf| dev.read_sectors(lba, buf).is_ok());
     let disk_id = match res.table {
         Table::None => return,
@@ -393,7 +431,9 @@ fn scan_partitions(idx: usize) {
 fn push_part(idx: usize, e: &Entry, p: &partscan::Partition) -> bool {
     let aligned = p.aligned_4k(e.ss);
     let r = push(Entry {
-        dev: e.dev,
+        dev: e.dev.clone(),
+        sys_parent: e.sys_parent,
+        product: e.product,
         name: [0; NAME_MAX],
         nlen: 0,
         path: "",
@@ -434,7 +474,7 @@ fn push_part(idx: usize, e: &Entry, p: &partscan::Partition) -> bool {
 /// Live partition entries of whole disk `idx`: (registry index, entry).
 fn live_parts(idx: usize) -> alloc::vec::Vec<(usize, Entry)> {
     let t = REG.lock();
-    t.live().filter(|e| e.parent == Some(idx as u32)).map(|e| (e.id as usize, *e)).collect()
+    t.live().filter(|e| e.parent == Some(idx as u32)).map(|e| (e.id as usize, e.clone())).collect()
 }
 
 /// Registry index of partition `pno` of whole disk `disk`.
@@ -462,7 +502,7 @@ pub fn part_add(disk: usize, pno: u32, start_bytes: u64, bytes: u64) -> Result<u
     }
     let aligned = start_bytes % BLOCK as u64 == 0;
     let i = push(Entry {
-        dev: e.dev, name: [0; NAME_MAX], nlen: 0, path: "", parent: Some(disk as u32), pno,
+        dev: e.dev.clone(), sys_parent: e.sys_parent, product: e.product, name: [0; NAME_MAX], nlen: 0, path: "", parent: Some(disk as u32), pno,
         start, nsectors: n, ss: e.ss, aligned, ptype: None, partuuid: None, disk_id: None,
         class: e.class, ordinal: 0, removable: e.removable, gone: false, id: 0, retired: 0,
     })?;
@@ -474,7 +514,7 @@ pub fn part_add(disk: usize, pno: u32, start_bytes: u64, bytes: u64) -> Result<u
 pub fn part_del(disk: usize, pno: u32) -> bool {
     let _g = REGISTER.lock();
     let Some((i, e)) = live_parts(disk).into_iter().find(|(_, e)| e.pno == pno) else { return false };
-    if let Some(e) = REG.lock().entry_mut(i) { retire(e); }
+    let _dev = REG.lock().entry_mut(i).map(retire);
     uevent("remove", &e);
     true
 }
@@ -487,7 +527,7 @@ pub fn part_del(disk: usize, pno: u32) -> bool {
 pub fn rescan(idx: usize) -> Result<(), BlkErr> {
     let _g = REGISTER.lock();
     let e = match get(idx) { Some(e) if e.parent.is_none() && e.class != "mmcblk" => e, _ => return Err(BlkErr::NoDevice) };
-    let dev = e.dev;
+    let dev = &e.dev;
     let res = partscan::scan(e.ss, e.nsectors, |lba, buf| dev.read_sectors(lba, buf).is_ok());
     if let Table::Gpt { disk_guid, .. } = res.table {
         if let Some(slot) = REG.lock().entry_mut(idx) { slot.disk_id = Some(BootDisk::Gpt(disk_guid)); }
@@ -506,7 +546,7 @@ pub fn rescan(idx: usize) -> Result<(), BlkErr> {
                     }
                 }
             }
-            None => { if let Some(slot) = REG.lock().entry_mut(i) { retire(slot); } uevent("remove", &o); }
+            None => { let _dev = REG.lock().entry_mut(i).map(retire); uevent("remove", &o); }
         }
     }
     for p in res.parts.iter().filter(|p| !kept.contains(&p.pno)) {
@@ -523,12 +563,17 @@ pub fn rescan(idx: usize) -> Result<(), BlkErr> {
 ///
 /// Callable at any time after `init()` from thread context (it performs I/O:
 /// sector 0, the GPT headers and the GPT entry array). The device must live
-/// forever — a hot-plug driver typically `Box::leak`s its device object. The
+/// forever; one that can be unplugged goes through [`register_plugged`]. The
 /// returned index and the indices of its partitions name these entries for
 /// good, but say nothing about each other: partitions take free slots, which
 /// need not follow the disk's (`part_indices` finds them). Registrations are
 /// serialized. Errors: `Unsupported` sector size, or `Full` registry.
-pub fn register(dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
+pub fn register(dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> { register_ref(DevRef::Fixed(dev)) }
+
+/// [`register`] for a device that can be unplugged: the registry shares it until [`remove_disk`].
+pub fn register_plugged(dev: alloc::sync::Arc<dyn BlockDevice>) -> Result<usize, BlkErr> { register_ref(DevRef::Plugged(dev)) }
+
+fn register_ref(dev: DevRef<'static>) -> Result<usize, BlkErr> {
     let _g = REGISTER.lock();
     let idx = add_disk(dev)?;
     scan_partitions(idx);
@@ -547,7 +592,7 @@ pub fn init() {
     let _g = REGISTER.lock();
     let mut added: alloc::vec::Vec<usize> = alloc::vec::Vec::with_capacity(disks.len());
     for d in disks {
-        match add_disk(d) {
+        match add_disk(DevRef::Fixed(d)) {
             Ok(i) => added.push(i),
             Err(_) => log("[BLK] could not register a virtio disk\n"),
         }
@@ -903,7 +948,7 @@ impl<'a> Batch<'a> {
     pub fn with_limit(dev_idx: usize, limit_bytes: usize) -> Option<Batch<'a>> {
         let io = io_enter();
         let e = get(dev_idx)?;
-        let mut core = crate::batch::Core::new(e.dev, limit_bytes);
+        let mut core = crate::batch::Core::new(e.dev.clone(), limit_bytes);
         core.set_nomem(|| mm::failinj::fail(mm::failinj::BLK_BATCH));
         Some(Batch { idx: dev_idx, e, core, refused: 0,
                      accounted: crate::batch::Counts::default(), t0: sched::monotonic_ns(), done: false, _io: io })
@@ -1164,7 +1209,7 @@ pub fn raw_write(idx: usize, byte_off: u64, buf: &[u8], panic_path: bool) -> boo
     let e = if panic_path {
         // The registry lock may be held by the panicking CPU.
         let t = match REG.try_lock() { Some(t) => t, None => return false };
-        match t.entry(idx).copied() { Some(e) => e, None => return false }
+        match t.entry(idx).cloned() { Some(e) => e, None => return false }
     } else {
         match get(idx) { Some(e) => e, None => return false }
     };
@@ -1174,7 +1219,11 @@ pub fn raw_write(idx: usize, byte_off: u64, buf: &[u8], panic_path: bool) -> boo
     match raw_locate(&e, byte_off, buf.len()) {
         Some(lba) => {
             // The panic path skips the accounting (no clock or atomics while dying).
-            if panic_path { e.dev.try_write_sectors(lba, buf).is_ok() }
+            if panic_path {
+                let ok = e.dev.try_write_sectors(lba, buf).is_ok();
+                core::mem::forget(e); // never the one that frees a device while dying
+                ok
+            }
             else { timed(idx, true, buf.len(), || e.dev.write_sectors(lba, buf).is_ok()) }
         }
         None => false,
@@ -1370,8 +1419,8 @@ pub fn describe(idx: usize) -> Option<DiskDesc> {
         ordinal: e.ordinal,
         gone: e.gone,
         special: tb,
-        sys_parent: e.dev.sys_parent(),
-        product: e.dev.product(),
+        sys_parent: e.sys_parent,
+        product: e.product,
     })
 }
 
@@ -1554,10 +1603,10 @@ fn resolve_root_inner(cmdline: Option<&str>, boot: Option<BootDisk>) -> Result<u
         }
     }
     if let Some(bd) = boot {
-        let on_boot: alloc::vec::Vec<(usize, Entry)> = cands.iter().copied().filter(|(_, e)| {
-            let disk = match e.parent { Some(p) => get(p as usize), None => Some(*e) };
-            disk.and_then(|d| d.disk_id) == Some(bd)
-        }).collect();
+        let on_boot: alloc::vec::Vec<(usize, Entry)> = cands.iter().filter(|(_, e)| {
+            let id = match e.parent { Some(p) => get(p as usize).and_then(|d| d.disk_id), None => e.disk_id };
+            id == Some(bd)
+        }).cloned().collect();
         if !on_boot.is_empty() { cands = on_boot; }
     }
     let linux: alloc::vec::Vec<usize> = cands.iter()

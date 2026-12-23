@@ -3732,18 +3732,21 @@ impl drivers::blockdev::BlockDevice for MockNative {
 }
 
 /// `ktest=blkreuse`: a disk with two partitions is plugged in and out far more often than either block
-/// registry has slots. Every round it gets its nodes, and an index of an earlier round never works again.
+/// registry has slots, and freed each time. Every round it gets its nodes, and an index of an earlier round never works again.
 fn t_blkreuse() -> T {
     use drivers::blkdev;
     use vfs_server::block;
     const ROUNDS: usize = 400;
     let mut t = T::new("blkreuse");
-    let dev: &'static MockPlain = alloc::boxed::Box::leak(alloc::boxed::Box::new(MockPlain(MockCore::new(128))));
     let sec = alloc::vec![0x5Au8; 512];
     let mut old: Vec<usize> = Vec::new();
     let (mut names, mut done) = (None, 0);
     for round in 0..ROUNDS {
-        let d = match blkdev::register(dev) {
+        let dev = alloc::sync::Arc::new(MockPlain(MockCore::new(128)));
+        let seen = alloc::sync::Arc::downgrade(&dev);
+        // Every other round a request is still in the device at the unplug: it is freed after that, not before.
+        let inside = (round % 2 == 1).then(|| dev.clone());
+        let d = match blkdev::register_plugged(dev) {
             Ok(d) => d,
             Err(drivers::blockdev::BlkErr::Unsupported) => { t.skip("no runtime block registry on this build (SD-card facade)"); return t; }
             Err(e) => { t.check(false, &format!("round {}: register: {:?}", round, e)); break; }
@@ -3762,7 +3765,12 @@ fn t_blkreuse() -> T {
             && blkdev::part_indices(d).len() == 2
             && blkdev::lookup_name(&paths[0][5..]).is_some();
         if !good { t.check(false, &format!("round {}: disk {} parts {} {} paths {:?} nodes {:?} writes {}", round, d, p1, p2, paths, nodes, blkdev::io_stats(p1)[2])); break; }
-        blkdev::remove_disk(d);
+        let (_, quiet) = blkdev::remove_disk_sync(d, 0);
+        let kept = quiet == inside.is_none() && seen.strong_count() == inside.is_some() as usize;
+        drop(inside);
+        if !kept || seen.strong_count() != 0 {
+            t.check(false, &format!("round {}: the disk object: quiet {}, {} references left", round, quiet, seen.strong_count())); break;
+        }
         // The old indices are dead now and stay so when their slots have new owners.
         for i in [d, p1, p2] { old.push(i); }
         let dead = old.iter().all(|&i| !blkdev::raw_write(i, 0, &sec, false) && blkdev::describe(i).map_or(true, |x| x.gone))

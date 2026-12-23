@@ -76,7 +76,7 @@
 //! prints an `[IOWAIT]` line (rate-limited) naming the waiter, what was on
 //! the wire when it started waiting and how many writes and reads went first.
 
-use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -321,7 +321,7 @@ struct UsbDisk {
     inflight_bytes: AtomicU32,
     inflight_pid: AtomicU32,
     /// Unplugged (lane usbunplug): every request fails at once. The object
-    /// itself stays alive (leaked) for files still open on it.
+    /// lives until the last request on it has returned.
     gone: AtomicBool,
     /// Registry index of the whole disk (`usize::MAX` before registration).
     blk_idx: AtomicUsize,
@@ -446,7 +446,7 @@ pub struct Inflight {
 /// Every USB disk request in flight right now (lock-free snapshot).
 pub fn inflight(now: u64) -> Vec<Inflight> {
     let mut v = Vec::new();
-    let disks: Vec<&'static UsbDisk> = match DISKS.try_lock() { Some(d) => d.clone(), None => return v };
+    let disks: Vec<Arc<UsbDisk>> = match DISKS.try_lock() { Some(d) => d.clone(), None => return v };
     for d in disks {
         let op = d.inflight_op.load(Ordering::Acquire);
         if op == 0 { continue; }
@@ -465,7 +465,7 @@ pub fn inflight(now: u64) -> Vec<Inflight> {
 /// `(disk, owner pid, waiters)` of every USB disk lock that is held.
 pub fn lock_owners() -> Vec<(usize, u32, usize)> {
     let mut v = Vec::new();
-    let disks: Vec<&'static UsbDisk> = match DISKS.try_lock() { Some(d) => d.clone(), None => return v };
+    let disks: Vec<Arc<UsbDisk>> = match DISKS.try_lock() { Some(d) => d.clone(), None => return v };
     for d in disks {
         let o = d.disk.owner_raw();
         if o != 0 { v.push((d.index, o - 1, d.disk.waiters_snapshot().0)); }
@@ -503,7 +503,7 @@ pub fn task_disk_wait_ns(pid: u32) -> u64 {
 }
 
 /// Every registered disk, for the periodic summary.
-static DISKS: spin::Mutex<Vec<&'static UsbDisk>> = spin::Mutex::new(Vec::new());
+static DISKS: spin::Mutex<Vec<Arc<UsbDisk>>> = spin::Mutex::new(Vec::new());
 
 /// Log (at most once per reason, and every 1024th time after) that a block
 /// request reached the stick in a context that may not sleep: such a request
@@ -917,7 +917,7 @@ const TOP_WAIT_REPORT_NS: u64 = 100_000_000;
 /// bottleneck. "behind <= N wr": the most write commands any read waited
 /// for (1 = only the one already on the wire, the design goal).
 pub fn stats_report(window_ns: u64) {
-    let disks: Vec<&'static UsbDisk> = DISKS.lock().clone();
+    let disks: Vec<Arc<UsbDisk>> = DISKS.lock().clone();
     for d in disks {
         let (rc, rb, rns, rmax, rh) = d.rd.take();
         let (wc, wb, wns, wmax, wh) = d.wr.take();
@@ -1083,13 +1083,21 @@ fn poll_waiting(waiting: &mut Vec<Waiting>) {
     }
 }
 
+/// Take `d` out of the list; the old list entry goes after the lock.
+fn forget_disk(d: &Arc<UsbDisk>) {
+    let mut l = DISKS.lock();
+    let old = l.iter().position(|x| Arc::ptr_eq(x, d)).map(|i| l.remove(i));
+    drop(l);
+    drop(old);
+}
+
 /// The device on (bus, slot) is gone: fail its disks, wait for the request
 /// on the wire (it sees the disconnect and fails), drop the block entries,
 /// then free the xHCI slot.
 fn unplug(bus: u8, slot: u8, waiting: &mut Vec<Waiting>) {
     waiting.retain(|w| w.loc != (bus, slot));
-    let disks: Vec<&'static UsbDisk> = DISKS.lock().iter().copied()
-        .filter(|d| d.bus == bus && d.slot == slot && !d.gone.load(Ordering::Acquire)).collect();
+    let disks: Vec<Arc<UsbDisk>> = DISKS.lock().iter()
+        .filter(|d| d.bus == bus && d.slot == slot && !d.gone.load(Ordering::Acquire)).cloned().collect();
     for d in disks {
         d.gone.store(true, Ordering::Release);
         let t0 = sched::monotonic_ns();
@@ -1099,6 +1107,8 @@ fn unplug(bus: u8, slot: u8, waiting: &mut Vec<Waiting>) {
         let k = if idx != usize::MAX { blkdev::remove_disk(idx) } else { 0 };
         log_line(format_args!("[USB-MSC] disk {} (bus {} slot {}) unplugged: {} block entries removed, in-flight request drained in {} ms\n",
                               d.index, bus, slot, k, ms));
+        // The disk is freed with the last request that is still on its way out of it.
+        forget_disk(&d);
     }
     usb::release_slot(bus, slot);
 }
@@ -1150,9 +1160,9 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
         serial_debug(if ro { "-byte sectors, write-protected" } else { "-byte sectors" });
         serial_debug(if fua_ok { ", FUA\n" } else { "\n" });
         let removable = disk.removable();
-        let index = DISKS.lock().len();
+        let index = { let l = DISKS.lock(); (0..).find(|i| l.iter().all(|d| d.index != *i)).unwrap_or(0) };
         let (sys_parent, vendor, model) = usb::disk_place(loc.0, loc.1, iface).unwrap_or_default();
-        let dev: &'static UsbDisk = Box::leak(Box::new(UsbDisk {
+        let dev = Arc::new(UsbDisk {
             disk: KMutex::new(disk),
             sector_size: ss,
             sectors,
@@ -1190,12 +1200,13 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
             sys_parent,
             vendor,
             model,
-        }));
-        DISKS.lock().push(dev);
-        match blkdev::register(dev) {
+        });
+        DISKS.lock().push(dev.clone());
+        match blkdev::register_plugged(dev.clone()) {
             Ok(idx) => { dev.blk_idx.store(idx, Ordering::Release); true }
             Err(e) => {
                 log_line(format_args!("[USB-MSC] block registration failed: {:?}\n", e));
+                forget_disk(&dev);
                 false
             }
         }
@@ -1207,7 +1218,7 @@ fn publish(mut disk: ScsiDisk<XhciBulk>, loc: (u8, u8)) -> bool {
 /// capacity as before. A disk that does not is marked gone: no further I/O,
 /// no writes (lane s3xhci).
 pub fn pm_resume_check() -> Result<alloc::string::String, alloc::string::String> {
-    let disks: Vec<&'static UsbDisk> = DISKS.lock().clone();
+    let disks: Vec<Arc<UsbDisk>> = DISKS.lock().clone();
     let mut bad = alloc::string::String::new();
     let mut ok = 0;
     for d in disks {

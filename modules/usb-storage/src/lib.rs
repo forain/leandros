@@ -159,12 +159,19 @@ extern "C" fn probe(intf: *const KUsbIf, _ctx: usize) -> i32 {
         disk: KMutex::new(disk), sector_size: ss, sectors, read_only: ro, removable,
         gone: AtomicBool::new(false), blk_idx: AtomicUsize::new(usize::MAX), handle: i.handle, pipe,
     }));
-    DISKS.lock().push(dev);
     match blkdev::register_on_usb(dev, i.handle) {
-        Ok(idx) => { dev.blk_idx.store(idx, Ordering::Release); 0 }
+        Ok(idx) => {
+            dev.blk_idx.store(idx, Ordering::Release);
+            // Listed last: `detach` takes a disk from the list and may free it.
+            DISKS.lock().push(dev);
+            0
+        }
         Err(e) => {
             kmod_rt::kerr!("[USB-MSC] block registration failed: {:?}", e);
             dev.gone.store(true, Ordering::Release);
+            kusb::bulk_close(pipe);
+            // Never registered, never listed: nobody else has it.
+            drop(unsafe { Box::from_raw(dev as *const UsbDisk as *mut UsbDisk) });
             -5
         }
     }
@@ -173,17 +180,19 @@ extern "C" fn probe(intf: *const KUsbIf, _ctx: usize) -> i32 {
 /// The device is gone: fail the disk, wait for the request on the wire (it sees the disconnect and
 /// fails), drop the block entry, close the pipe.
 extern "C" fn detach(handle: u64, _ctx: usize) {
-    let disks: Vec<&'static UsbDisk> = DISKS.lock().iter().copied().filter(|d| d.handle == handle).collect();
-    for d in disks {
+    // Who takes a disk from the list owns it (an unplug can meet the module's exit).
+    let next = || { let mut l = DISKS.lock(); l.iter().position(|d| d.handle == handle).map(|i| l.swap_remove(i)) };
+    while let Some(d) = next() {
         d.gone.store(true, Ordering::Release);
         let t0 = kmod_kapi::sched::monotonic_ns();
         drop(d.disk.lock());
         let idx = d.blk_idx.load(Ordering::Acquire);
-        if idx != usize::MAX { kmod_kapi::blk::remove(idx as i64); }
+        let quiet = idx == usize::MAX || blkdev::remove(idx);
         kusb::bulk_close(d.pipe);
-        DISKS.lock().retain(|x| !core::ptr::eq(*x, d));
         kmod_rt::kinfo!("[USB-MSC] disk (slot handle {}) unplugged: block entry removed, drained in {} ms", handle,
                         kmod_kapi::sched::monotonic_ns().saturating_sub(t0) / 1_000_000);
+        // Unregistered and without a request inside: nobody else has it.
+        if quiet { drop(unsafe { Box::from_raw(d as *const UsbDisk as *mut UsbDisk) }); }
     }
 }
 

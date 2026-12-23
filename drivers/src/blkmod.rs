@@ -65,6 +65,23 @@ pub fn register_on_usb(d: &'static dyn BlockDevice, handle: u64) -> Result<usize
     desc.usb_handle = handle;
     put(&mut desc.class, d.name_class());
     if let Some(n) = d.disk_name() { put(&mut desc.name, n); }
-    let ctx = alloc::boxed::Box::leak(alloc::boxed::Box::new(d)) as *const Dev as usize;
-    kmod_kapi::blk::register(&desc, &OPS, ctx).map(|i| i as usize).map_err(|_| BlkErr::Io)
+    let ctx = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(d)) as usize;
+    match kmod_kapi::blk::register(&desc, &OPS, ctx) {
+        Ok(i) => { CTX.lock().push((i as usize, ctx)); Ok(i as usize) }
+        Err(_) => { drop(unsafe { alloc::boxed::Box::from_raw(ctx as *mut Dev) }); Err(BlkErr::Io) }
+    }
+}
+
+/// `(registry index, ctx)` of the disks that are registered.
+static CTX: spin::Mutex<alloc::vec::Vec<(usize, usize)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Unplug disk `idx`. True: no request is inside its device any more and none will come, so it may be freed. False: one
+/// is still there after seconds; the device must stay.
+pub fn remove(idx: usize) -> bool {
+    if !kmod_kapi::blk::remove(idx as i64) { return false; }
+    let mut l = CTX.lock();
+    let ctx = l.iter().position(|c| c.0 == idx).map(|i| l.swap_remove(i).1);
+    drop(l);
+    if let Some(c) = ctx { drop(unsafe { alloc::boxed::Box::from_raw(c as *mut Dev) }); }
+    true
 }

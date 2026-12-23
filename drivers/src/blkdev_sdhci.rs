@@ -149,6 +149,8 @@ pub fn register(_dev: &'static dyn BlockDevice) -> Result<usize, BlkErr> {
     Err(BlkErr::Unsupported)
 }
 
+pub fn register_plugged(_dev: alloc::sync::Arc<dyn BlockDevice>) -> Result<usize, BlkErr> { Err(BlkErr::Unsupported) }
+
 /// No log partition support on the SD-card boards.
 pub fn find_log_partition(_boot: Option<BootDisk>) -> Option<usize> { None }
 
@@ -161,6 +163,9 @@ pub fn raw_flush(_idx: usize) -> bool { false }
 /// The SD card is fixed and USB disks never register on this build, so
 /// there is nothing to unplug.
 pub fn remove_disk(_idx: usize) -> usize { 0 }
+pub fn remove_disk_sync(_idx: usize, _ms: u64) -> (usize, bool) { (0, true) }
+/// Kept for good; module disks never register on this build, so nothing grows.
+pub fn intern_name(s: &str) -> Option<&'static str> { Some(alloc::string::String::from(s).leak()) }
 
 /// FUA/PREFLUSH variant. The SD card path has no native FUA: PREFLUSH = flush
 /// first, FUA = flush after (a flush is a real CMD13 program-done wait).

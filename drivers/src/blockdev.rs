@@ -121,6 +121,34 @@ pub trait BlockDevice: Send + Sync {
     fn product(&self) -> (&str, &str) { ("", "") }
 }
 
+/// How the registry holds a device: one that stays until the machine stops, or one that can be unplugged and is freed
+/// when its entry is retired and the last request on it has returned.
+pub enum DevRef<'a> { Fixed(&'a dyn BlockDevice), Plugged(alloc::sync::Arc<dyn BlockDevice>) }
+
+impl Clone for DevRef<'_> {
+    fn clone(&self) -> Self {
+        match self { DevRef::Fixed(d) => DevRef::Fixed(*d), DevRef::Plugged(d) => DevRef::Plugged(d.clone()) }
+    }
+}
+impl<'a> core::ops::Deref for DevRef<'a> {
+    type Target = dyn BlockDevice + 'a;
+    fn deref(&self) -> &Self::Target { match self { DevRef::Fixed(d) => *d, DevRef::Plugged(d) => &**d } }
+}
+impl<'a, D: BlockDevice + 'a> From<&'a D> for DevRef<'a> { fn from(d: &'a D) -> Self { DevRef::Fixed(d) } }
+
+/// What a retired entry has in place of its device.
+pub struct NoDisk;
+impl BlockDevice for NoDisk {
+    fn sector_size(&self) -> u32 { 512 }
+    fn capacity_sectors(&self) -> u64 { 0 }
+    fn read_sectors(&self, _lba: u64, _buf: &mut [u8]) -> Result<(), BlkErr> { Err(BlkErr::NoDevice) }
+    fn write_sectors(&self, _lba: u64, _buf: &[u8]) -> Result<(), BlkErr> { Err(BlkErr::NoDevice) }
+    fn flush(&self) -> Result<(), BlkErr> { Err(BlkErr::NoDevice) }
+    fn removable(&self) -> bool { true }
+    fn name_class(&self) -> &'static str { "" }
+    fn read_only(&self) -> bool { true }
+}
+
 /// `write_sectors_flags`: this write's own data is durable on completion.
 pub const WRITE_FUA: u32 = 1;
 /// `write_sectors_flags`: all previously completed writes are durable first.
