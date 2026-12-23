@@ -4923,17 +4923,19 @@ static void sysfsbind_suite(void) {
     for (int i = 0; i < n; i++)
         if (!strcmp(v[i], "DSDT") || !strcmp(v[i], "FACP") || !strncmp(v[i], "SSDT", 4) || !strcmp(v[i], "ECDT")) bad = 1;
     report("sysfsbind_block_no_acpi", !bad);
-    /* /sys/dev/block/<maj>:<min> -> ../../class/block/<name>, one per entry */
+    /* /sys/dev/block/<maj>:<min> -> ../../devices/.../block/<disk>[/<part>] as on Linux, one per entry: the directory
+     * /sys/class/block/<name> leads to */
     {
         char **bl = NULL; int nb = sfb_list("/sys/dev/block", &bl), okb = nb > 0 && nb == n_class_block();
         for (int i = 0; okb && i < nb; i++) {
-            char p[96], t[96], want[64]; struct stat lst, sst, cst;
+            char p[96], t[160], want[64]; struct stat lst, sst, cst;
             snprintf(p, sizeof p, "/sys/dev/block/%s", bl[i]);
             ssize_t r = readlink(p, t, sizeof t - 1);
             if (r < 0) { printf("  blk: readlink %s: %d\n", p, errno); okb = 0; break; }
             t[r] = 0;
-            snprintf(want, sizeof want, "/sys/class/block/%s", t + (strncmp(t, "../../class/block/", 18) ? 0 : 18));
-            if (strncmp(t, "../../class/block/", 18)) { printf("  blk: %s -> %s\n", p, t); okb = 0; break; }
+            const char *base = strrchr(t, '/');
+            snprintf(want, sizeof want, "/sys/class/block/%.40s", base ? base + 1 : t);
+            if (strncmp(t, "../../devices/", 14) || !strstr(t, "/block/")) { printf("  blk: %s -> %s\n", p, t); okb = 0; break; }
             if (lstat(p, &lst) != 0 || !S_ISLNK(lst.st_mode) || lst.st_size != r) { printf("  blk: lstat %s\n", p); okb = 0; break; }
             if (stat(p, &sst) != 0 || !S_ISDIR(sst.st_mode) || stat(want, &cst) != 0 || sst.st_ino != cst.st_ino) { printf("  blk: stat %s vs %s\n", p, want); okb = 0; break; }
             char dp[96], dv[32], devbuf[32]; snprintf(dp, sizeof dp, "%s/dev", p);
@@ -5257,7 +5259,47 @@ static void sysfshotplug_suite(void) {
     report("sysfshotplug_remove_unlisted", n2 == n0);
 }
 
+/* A change of the mount table is POLLERR | POLLPRI on an open mountinfo (or mounts), once per open file: the poll itself takes
+ * the event (Linux mounts_poll; GLib and udisks read the table through another open). */
+static int mntpoll_ev(int fd, int ms) {
+    struct pollfd p = { fd, POLLPRI, 0 };
+    int r = poll(&p, 1, ms);
+    return r < 0 ? -1 : r == 0 ? 0 : p.revents;
+}
+static void mntpoll_suite(void) {
+    const int EV = POLLERR | POLLPRI;
+    mkdir("/tmp/mpoll", 0755);
+    static const char *F[] = { "/proc/self/mountinfo", "/proc/self/mounts", "/proc/mounts" };
+    for (unsigned i = 0; i < 3; i++) {
+        char n[64];
+        int fd = open(F[i], O_RDONLY | O_CLOEXEC);
+        int r0 = mntpoll_ev(fd, 0);
+        int m = mount("none", "/tmp/mpoll", "tmpfs", 0, NULL);
+        int r1 = mntpoll_ev(fd, 0), r2 = mntpoll_ev(fd, 0);
+        int u = umount("/tmp/mpoll");
+        int r3 = mntpoll_ev(fd, 0), r4 = mntpoll_ev(fd, 0);
+        if (r0 || m || r1 != EV || r2 || u || r3 != EV || r4) printf("  mntpoll %s: %d mount %d %#x %#x umount %d %#x %#x\n", F[i], r0, m, r1, r2, u, r3, r4);
+        snprintf(n, sizeof n, "mntpoll_once_%u", i);
+        report(n, fd >= 0 && !r0 && !m && r1 == EV && !r2 && !u && r3 == EV && !r4);
+        close(fd);
+    }
+    /* a sleeping poll and an epoll are woken */
+    int fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC), ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event e = { .events = EPOLLPRI }, got = { 0 };
+    epoll_ctl(ep, EPOLL_CTL_ADD, fd, &e);
+    for (int k = 0; k < 2; k++) {
+        pid_t c = fork();
+        if (c == 0) { usleep(300000); _exit(k ? umount("/tmp/mpoll") != 0 : mount("none", "/tmp/mpoll", "tmpfs", 0, NULL) != 0); }
+        int r = k ? (epoll_wait(ep, &got, 1, 5000) == 1 ? (int)got.events : 0) : mntpoll_ev(fd, 5000);
+        int st = -1; waitpid(c, &st, 0);
+        if (!k) (void)epoll_wait(ep, &got, 1, 0);
+        report(k ? "mntpoll_wakes_epoll" : "mntpoll_wakes_poll", st == 0 && r == EV);
+    }
+    close(ep); close(fd); rmdir("/tmp/mpoll");
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "mntpoll")) { mntpoll_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "nscd")) { nscd_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "nsrun")) { nsrun_suite(); return fails ? 1 : 0; }
     if (argc > 1 && !strcmp(argv[1], "sysfshotplug")) { sysfshotplug_suite(); return fails ? 1 : 0; }
@@ -5306,6 +5348,7 @@ int main(int argc, char **argv) {
     tmpfs_ino_suite();
     nscd_suite();
     nsrun_suite();
+    mntpoll_suite();
     printf("%s\n", fails ? "mnttest: FAILED" : "mnttest: ALL PASSED");
     return fails ? 1 : 0;
 }

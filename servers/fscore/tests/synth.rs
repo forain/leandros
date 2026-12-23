@@ -263,6 +263,38 @@ fn seq_errors_and_changes_during_the_read() {
 }
 
 #[test]
+fn requests_written_to_a_uevent_file() {
+    assert_eq!(uevent_action(b"add"), Some(("add", "0")));
+    assert_eq!(uevent_action(b"change\n"), Some(("change", "0")));
+    let u = "fe4d7c9d-b8c6-4a70-9ef1-3d8a58d18eed";
+    assert_eq!(uevent_action(format!("add {u} A=1 B=abc\n").as_bytes()), Some(("add", u)));
+    for bad in [&b""[..], b"\n", b"plug", b"add x", b"add fe4d7c9d-b8c6-4a70-9ef1-3d8a58d18eeg", b"\xff"] { assert_eq!(uevent_action(bad), None); }
+}
+
+#[test]
+fn a_mount_event_is_reported_once_per_open_file() {
+    let s = Synth::new("proc");
+    s.set_poll_pages();
+    let ino = s.add(ROOT, b"mountinfo", Spec::pages(Arc::new(|t, _cx, _tok| { t.push_str("x"); Ok(()) }))).unwrap();
+    let other = s.add(ROOT, b"comm", Spec::attr(Arc::new(|o: &mut Vec<u8>| o.push(b'c')))).unwrap();
+    let (a, _) = s.open(Ino(ino), 0, &Cx::root()).unwrap();
+    let ev = |fh| s.poll(Ino(ino), fh, POLLIN | POLLOUT).unwrap();
+    assert_eq!(ev(a), POLLIN, "nothing changed since the open");
+    s.notify_pages();
+    let (b, _) = s.open(Ino(ino), 0, &Cx::root()).unwrap();
+    assert_eq!(ev(b), POLLIN, "opened after the change");
+    assert_eq!(ev(a), POLLIN | POLLPRI | POLLERR);
+    assert_eq!(ev(a), POLLIN, "the poll took the event, no read is needed");
+    s.notify_pages();
+    s.notify_pages();
+    assert_eq!((ev(a), ev(b)), (POLLIN | POLLPRI | POLLERR, POLLIN | POLLPRI | POLLERR));
+    assert_eq!((ev(a), ev(b)), (POLLIN, POLLIN));
+    assert!(s.poll_info(Ino(ino), a).is_some());
+    let (c, _) = s.open(Ino(other), 0, &Cx::root()).unwrap();
+    assert!(s.poll_info(Ino(other), c).is_none(), "no source of events: the caller treats it as always ready");
+}
+
+#[test]
 fn pages_snapshot_and_bin() {
     let s = Synth::new("proc");
     let n = Arc::new(AtomicU64::new(3000));

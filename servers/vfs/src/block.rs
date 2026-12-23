@@ -194,6 +194,10 @@ pub struct DiskInfo {
     pub special: bool,
     /// NVMe controller identity (disks and their partitions).
     pub ident: Option<DiskIdent>,
+    /// Directory below `/sys/devices` of the device a disk is on (`platform/usb1/1-3/1-3:1.0`); empty: none known.
+    pub sys_parent: &'static str,
+    /// Vendor and model as the device names itself; empty: unknown.
+    pub product: (&'static str, &'static str),
 }
 
 static DISK_OPS: core::sync::atomic::AtomicUsize =
@@ -252,6 +256,9 @@ struct BDev {
     /// 0600 root:root instead of 0660 root:disk (the whole SD card).
     private: bool,
     ident: Option<DiskIdent>,
+    /// See `DiskInfo`.
+    sys_parent: &'static str,
+    product: (&'static str, &'static str),
 }
 
 impl BDev {
@@ -272,6 +279,8 @@ impl BDev {
             special: false,
             private: false,
             ident: None,
+            sys_parent: "",
+            product: ("", ""),
         }
     }
     fn name(&self) -> &[u8] { &self.name[..self.nlen as usize] }
@@ -350,6 +359,8 @@ fn add_loop_node(b: &mut [BDev; MAX_BDEV], l: usize) -> bool {
         special: false,
         private: false,
         ident: None,
+        sys_parent: "",
+        product: ("", ""),
     }).is_some()
 }
 
@@ -443,6 +454,7 @@ fn mirror(b: &mut [BDev; MAX_BDEV], id: usize, d: &DiskInfo) -> bool {
     let entry = BDev {
         in_use: true, seq: 0, name: d.name, nlen: d.nlen, backing, start: d.start, size: d.bytes, lbs: d.lbs,
         major, minor, removable: d.removable, ro: d.ro, special: d.special, private: d.private, ident: d.ident,
+        sys_parent: d.sys_parent, product: d.product,
     };
     let Some(slot) = place(b, entry) else { return false };
     if d.mmc && d.parent.is_none() {
@@ -1231,6 +1243,48 @@ pub fn sysfs_dir_path(dev: u16, level: u8) -> Option<alloc::vec::Vec<u8>> {
     Some(p)
 }
 
+/// Place of disk or partition `name` in the device tree, from /sys: `devices/platform/disks/block/vda/vda1`. The sysfs server
+/// builds the tree from this; the attributes stay with the functions below, which know the device as
+/// `/sys/class/block/<name>`. `drivers::blkdev` sends uevents with the same path.
+pub fn sys_devpath(name: &[u8]) -> Option<alloc::string::String> {
+    let b = synced();
+    let e = b[find_name(&b, name)? as usize];
+    let disk = match e.backing { Backing::Part { parent, .. } => b[parent as usize], _ => e };
+    drop(b);
+    let mut p = alloc::string::String::from("devices/");
+    p.push_str(match disk.backing { Backing::Loop(_) => "virtual", _ if disk.sys_parent.is_empty() => "platform/disks", _ => disk.sys_parent });
+    p.push_str("/block/");
+    p.push_str(core::str::from_utf8(disk.name()).ok()?);
+    if matches!(e.backing, Backing::Part { .. }) {
+        p.push('/');
+        p.push_str(core::str::from_utf8(e.name()).ok()?);
+    }
+    Some(p)
+}
+
+/// Sequence number of the disk `name` is or belongs to (BLKGETDISKSEQ).
+pub fn diskseq(name: &[u8]) -> Option<u32> {
+    let b = synced();
+    let i = find_name(&b, name)? as usize;
+    Some(match b[i].backing { Backing::Part { parent, .. } => b[parent as usize].seq, _ => b[i].seq })
+}
+
+/// The lines of the `uevent` file of disk or partition `name`.
+pub fn uevent_props(name: &[u8]) -> Option<alloc::vec::Vec<(&'static str, alloc::string::String)>> {
+    let seq = diskseq(name)?;
+    let b = synced();
+    let e = b[find_name(&b, name)? as usize];
+    drop(b);
+    let mut v = alloc::vec![
+        ("MAJOR", alloc::format!("{}", e.major)), ("MINOR", alloc::format!("{}", e.minor)),
+        ("DEVNAME", core::str::from_utf8(name).ok()?.into()),
+        ("DEVTYPE", (if matches!(e.backing, Backing::Part { .. }) { "partition" } else { "disk" }).into()),
+        ("DISKSEQ", alloc::format!("{}", seq)),
+    ];
+    if let Backing::Part { pno, .. } = e.backing { v.push(("PARTN", alloc::format!("{}", pno))); }
+    Some(v)
+}
+
 /// Resolve `path` to a sysfs *directory*, as `(registry slot, level)`.
 pub fn sysfs_dir(path: &[u8]) -> Option<(u16, u8)> {
     if path == SYS_BLOCK { return Some((NO_DEV, LVL_BLOCK)); }
@@ -1393,6 +1447,8 @@ fn sub_attr(e: &BDev, level: u8, leaf: &[u8], out: &mut [u8]) -> Option<usize> {
             _ => None,
         },
         LVL_DEVICE => match leaf {
+            b"model" if !e.product.1.is_empty() => { let p = put(out, 0, e.product.1.as_bytes()); Some(put(out, p, b"\n")) }
+            b"vendor" if !e.product.0.is_empty() => { let p = put(out, 0, e.product.0.as_bytes()); Some(put(out, p, b"\n")) }
             b"model" => Some(put(out, 0, match e.backing {
                 Backing::Loop(_) => b"Loopback\n".as_slice(),
                 _ if e.major == 8 => b"Mass Storage Device\n".as_slice(),
@@ -2115,6 +2171,8 @@ fn add_partition(dev: u16, pno: u32, start: i64, length: i64) -> isize {
         special: false,
         private,
         ident: None,
+        sys_parent: "",
+        product: ("", ""),
     };
     if place(&mut b, new).is_some() { 0 } else { -28 } // ENOSPC
 }

@@ -114,6 +114,11 @@ pub trait BlockDevice: Send + Sync {
     fn read_only(&self) -> bool { false }
     /// A fixed disk name (`nvme0n1`) instead of `<class><letter>`.
     fn disk_name(&self) -> Option<&'static str> { None }
+    /// Directory below `/sys/devices` of the device the disk is on (`platform/usb1/1-3/1-3:1.0`); empty when it has none.
+    /// Must not change.
+    fn sys_parent(&self) -> &str { "" }
+    /// Vendor and model as the device names itself; empty when unknown.
+    fn product(&self) -> (&str, &str) { ("", "") }
 }
 
 /// `write_sectors_flags`: this write's own data is durable on completion.
@@ -292,6 +297,9 @@ pub struct DiskDesc {
     /// Boot-firmware device (Pi boot FAT): opened only by its explicit path,
     /// never listed by generic disk enumeration (/dev, /sys/class/block).
     pub special: bool,
+    /// `BlockDevice::sys_parent` and `product` of the disk.
+    pub sys_parent: &'static str,
+    pub product: (&'static str, &'static str),
 }
 
 impl DiskDesc {

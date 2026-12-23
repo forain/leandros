@@ -175,7 +175,7 @@ static REG_GEN: AtomicUsize = AtomicUsize::new(0);
 pub fn registry_generation() -> usize { REG_GEN.load(Ordering::Acquire) }
 
 /// Tell the desktop (NETLINK_KOBJECT_UEVENT, subsystem `block`) that `e` appeared, changed or went
-/// away. DEVPATH is where the entry is in /sys. Callers hold `REGISTER` (it keeps the order), not `REG`.
+/// away. DEVPATH is where the entry is in /sys (`vfs_server::block::sys_devpath`). Callers hold `REGISTER` (it keeps the order), not `REG`.
 fn uevent(action: &str, e: &Entry) {
     let name = core::str::from_utf8(e.name()).unwrap_or("?");
     // The numbers the VFS gives the node (`vfs_server::block`): 16 minors per disk.
@@ -188,7 +188,14 @@ fn uevent(action: &str, e: &Entry) {
         ("DEVTYPE", alloc::string::String::from(if e.parent.is_some() { "partition" } else { "disk" })),
     ];
     if e.parent.is_some() { props.push(("PARTN", alloc::format!("{}", e.pno))); }
-    ipc::uevent::emit(action, &alloc::format!("/class/block/{}", name), &props);
+    let at = match e.dev.sys_parent() { "" => "platform/disks", p => p };
+    let mut path = alloc::format!("/devices/{}/block/", at);
+    if let Some(d) = e.parent.and_then(|p| get_any(p as usize)) {
+        path.push_str(core::str::from_utf8(d.name()).unwrap_or("?"));
+        path.push('/');
+    }
+    path.push_str(name);
+    ipc::uevent::emit(action, &path, &props);
 }
 
 /// Mark `e` as gone. The caller holds `REG`.
@@ -1359,6 +1366,8 @@ pub fn describe(idx: usize) -> Option<DiskDesc> {
         ordinal: e.ordinal,
         gone: e.gone,
         special: tb,
+        sys_parent: e.dev.sys_parent(),
+        product: e.dev.product(),
     })
 }
 

@@ -2671,9 +2671,9 @@ fn dispatch_inner(
         #[cfg(not(target_arch = "aarch64"))]
         ACCESS      => sys_faccessat(AT_FDCWD, a0, a1, 0),
 
-        MOUNT       => sys_mount(a0, a1, a2, a3, a4),
-        UMOUNT2     => sys_umount2(a0, a1),
-        PIVOT_ROOT  => sys_pivot_root(a0, a1),
+        MOUNT       => mnt_event(sys_mount(a0, a1, a2, a3, a4)),
+        UMOUNT2     => mnt_event(sys_umount2(a0, a1)),
+        PIVOT_ROOT  => mnt_event(sys_pivot_root(a0, a1)),
 
         // ── Socket syscalls ───────────────────────────────────────────────────
         SOCKET      => sys_socket(a0, a1, a2),
@@ -2893,8 +2893,8 @@ fn dispatch_inner(
         // New mount API: open_tree/move_mount/mount_setattr, and the fs_context
         // calls fsopen/fsconfig/fsmount/fspick (docs/design/fscore-mount.md).
         OPEN_TREE => sys_open_tree(a0, a1, a2),
-        MOVE_MOUNT => sys_move_mount(a0, a1, a2, a3, a4),
-        MOUNT_SETATTR => sys_mount_setattr(a0, a1, a2, a3, a4),
+        MOVE_MOUNT => mnt_event(sys_move_mount(a0, a1, a2, a3, a4)),
+        MOUNT_SETATTR => mnt_event(sys_mount_setattr(a0, a1, a2, a3, a4)),
         FSOPEN => sys_fsopen(a0, a1),
         FSCONFIG => sys_fsconfig(a0, a1, a2, a3, a4),
         FSMOUNT => sys_fsmount(a0, a1, a2),
@@ -11219,6 +11219,12 @@ fn nsfd_bind_source(source_m: MStr) -> Option<Vec<u8>> {
         if let Some((n, b"")) = proc_own_fd(rp.bytes()) { fd = Some(n); }
     }
     vfs::nsfd_bind_source(current_pid(), fd?)
+}
+
+/// Result `r` of a syscall that changes the mount table: success wakes whoever polls `/proc/<pid>/mountinfo` or `mounts`.
+fn mnt_event(r: isize) -> isize {
+    if r == 0 { procfs_server::mounts_changed(); }
+    r
 }
 
 fn sys_mount(source_ptr: usize, target_ptr: usize, fstype_ptr: usize, flags: usize, data_ptr: usize) -> isize {

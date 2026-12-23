@@ -2,6 +2,7 @@
 // uevtest init           : open+bind like libusb's hotplug init; exit 0 when that works.
 // uevtest ctrunc [secs] : one event with a too-short control buffer must set MSG_CTRUNC.
 // uevtest overflow [secs]: queue overflow reports ENOBUFS once (the host floods hotplug events, then touches /tmp/uevgo).
+// uevtest log [secs]     : print every event as one line "UEV KEY=VAL|KEY=VAL|...".
 // uevtest wait [secs]    : print kernel uevents until `secs` (default 60) pass or both a USB "add" and a
 //                          "remove" arrived from the kernel (pid 0, group 1, uid-0 credentials); exit 0 then.
 #define _GNU_SOURCE
@@ -47,6 +48,25 @@ static int do_ctrunc(int secs) {
     return 1;
 }
 
+static int do_log(int secs) {
+    int fd = open_uevent();
+    if (fd < 0) return 1;
+    printf("uevtest: listening\n"); fflush(stdout);
+    for (time_t end = time(NULL) + secs; time(NULL) < end;) {
+        struct pollfd p = { fd, POLLIN, 0 };
+        if (poll(&p, 1, 1000) <= 0) continue;
+        char buf[4097];
+        ssize_t n = recv(fd, buf, sizeof buf - 1, 0);
+        if (n <= 0) continue;
+        size_t head = strnlen(buf, n) + 1; // "action@devpath"
+        for (ssize_t i = head; i < n; i++) if (!buf[i]) buf[i] = '|';
+        buf[n] = 0;
+        printf("UEV %s\n", (ssize_t)head < n ? buf + head : "");
+        fflush(stdout);
+    }
+    return 0;
+}
+
 // overflow [secs]: do not read until /tmp/uevgo exists (the host floods the queue meanwhile), then the first
 // recv must fail with ENOBUFS exactly once, after which queued events (and then EAGAIN) follow.
 static int do_overflow(int secs) {
@@ -84,6 +104,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc >= 2 && !strcmp(argv[1], "ctrunc")) return do_ctrunc(argc >= 3 ? atoi(argv[2]) : 60);
+    if (argc >= 2 && !strcmp(argv[1], "log")) return do_log(argc >= 3 ? atoi(argv[2]) : 60);
     if (argc >= 2 && !strcmp(argv[1], "overflow")) return do_overflow(argc >= 3 ? atoi(argv[2]) : 300);
     int secs = argc >= 3 ? atoi(argv[2]) : 60;
     int fd = open_uevent();

@@ -16922,8 +16922,9 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
                 (raw as u32, u64::from_le_bytes(reply.data[8..16].try_into().unwrap_or([0u8; 8])), sched::poll_tag(sched::poll_class::FUSE, 0))
             }
         }
-        // A sysfs attribute: ready, plus POLLPRI|POLLERR after a notify (sysfs_notify); woken by that notify's keyed wake.
-        VnodeKind::MountedFile { port, file_id } if *port != 0 && *port == fscore::serve::poll_port() => {
+        // A sysfs attribute, or mounts / mountinfo in /proc: ready, plus POLLPRI|POLLERR after a notify (sysfs_notify, a change
+        // of the mount table); woken by that notify's keyed wake.
+        VnodeKind::MountedFile { port, file_id } if fscore::serve::is_poll_port(*port) => {
             match fscore::serve::get(*port).and_then(|sv| sv.poll_file(*file_id as u64)) {
                 Some((ev, idx, seq)) => {
                     let k = sched::poll_key(sched::poll_class::SYSFS, idx);
