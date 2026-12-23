@@ -2480,7 +2480,8 @@ pub fn clock_mult_shift(freq_hz: u64) -> (u64, u32) {
 /// wall-clock offset steps.
 static CLOCK_PUBLISH: AtomicUsize = AtomicUsize::new(0);
 pub fn register_clock_publish(f: fn()) { CLOCK_PUBLISH.store(f as usize, Ordering::Release); }
-fn clock_publish() {
+/// Refresh the vDSO data page. Also from the timer interrupt.
+pub fn clock_publish() {
     let f = CLOCK_PUBLISH.load(Ordering::Acquire);
     if f != 0 { let f: fn() = unsafe { core::mem::transmute(f) }; f(); }
 }

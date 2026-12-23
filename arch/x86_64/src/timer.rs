@@ -974,7 +974,8 @@ pub fn on_tick() {
                 return;
             }
         }
-        TICK_COUNT.fetch_add(elapsed, Ordering::Relaxed);
+        let t0 = TICK_COUNT.fetch_add(elapsed, Ordering::Relaxed);
+        if (t0 + elapsed) / 100 != t0 / 100 { super::pvclock::watch(TSC_KHZ.load(Ordering::Relaxed)); }
 
         // Poll VirtIO input devices (keyboard + tablet). The primary x86_64
         // console keyboard still comes from the UART drain below; this drains

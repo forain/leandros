@@ -1,0 +1,13 @@
+# Host unit tests for the watch over the KVM pvclock records (arch/x86_64/src/pvwatch.rs).
+#
+#   cd arch/x86_64/pvwatch-tests && cargo test
+[package]
+name = "pvwatch-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
