@@ -17163,13 +17163,13 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     // fd_is_console_stdio is false exactly when 0/1/2 has been redirected onto
     // a real VFS object (file, pipe, directory), and true for the console and
     // for console proxies — including the fd>2 ones the remap above folded to 0.
-    if fd <= 2 && !console_proxy && !vfs::fd_is_console_stdio(pid, fd) {
-        return ENOTTY;
-    }
-    // Nothing above took it, and the TTY server does not look at the
-    // descriptor: one that is not open is EBADF, whatever the command. A socket
-    // or an epoll instance arrives as its handle, so it is open.
-    if fd > 2 && !vfs::is_handle(fd) && vfs::fd_ofd(pid, fd).is_none() { return -9; }
+    //
+    // The TTY server does not look at the descriptor: one that is not open is
+    // EBADF, whatever the command. The console on 0/1/2 may have no table entry,
+    // and a socket or an epoll instance arrives as its handle: both are open.
+    let console = fd <= 2 && (console_proxy || vfs::fd_is_console_stdio(pid, fd));
+    if !console && !vfs::is_handle(fd) && vfs::fd_ofd(pid, fd).is_none() { return -9; }
+    if fd <= 2 && !console { return ENOTTY; }
 
     // termios/winsize are copied with CONSOLE_TERMIOS held: bounce them.
     tty_ioctl_bounce(cmd, arg, |karg| {

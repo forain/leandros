@@ -24,6 +24,8 @@ extern "C" {
 mod nr {
     pub const MMAP: i64 = 9;
     pub const CLOSE: i64 = 3;
+    pub const DUP: i64 = 32;
+    pub const DUP3: i64 = 292;
     pub const MADVISE: i64 = 28;
     pub const SOCKET: i64 = 41;
     pub const SETSOCKOPT: i64 = 54;
@@ -46,6 +48,8 @@ mod nr {
 mod nr {
     pub const MMAP: i64 = 222;
     pub const CLOSE: i64 = 57;
+    pub const DUP: i64 = 23;
+    pub const DUP3: i64 = 24;
     pub const MADVISE: i64 = 233;
     pub const SOCKET: i64 = 198;
     pub const SETSOCKOPT: i64 = 208;
@@ -323,6 +327,20 @@ unsafe fn socket_namespace() {
     // No terminal call either on a number that was never open.
     let mut t = [0u8; 64];
     check(b"ioctl_not_open\0", sc(nr::IOCTL, 900, 0x5401, t.as_mut_ptr() as i64, 0, 0), EBADF);
+    // The same for a standard descriptor that was closed, and it works again after.
+    let before = sc(nr::IOCTL, 0, 0x5401, t.as_mut_ptr() as i64, 0, 0);
+    let keep = sc(nr::DUP, 0, 0, 0, 0, 0);
+    if keep > 2 {
+        sc(nr::CLOSE, 0, 0, 0, 0, 0);
+        let closed = sc(nr::IOCTL, 0, 0x5401, t.as_mut_ptr() as i64, 0, 0);
+        let vt = sc(nr::IOCTL, 0, 0x5603, t.as_mut_ptr() as i64, 0, 0);
+        let back = sc(nr::DUP3, keep, 0, 0, 0, 0);
+        sc(nr::CLOSE, keep, 0, 0, 0, 0);
+        check(b"ioctl_stdin_closed\0", closed, EBADF);
+        check(b"ioctl_stdin_closed_vt\0", vt, EBADF);
+        check(b"ioctl_stdin_back\0", back, 0);
+        check(b"ioctl_stdin_again\0", sc(nr::IOCTL, 0, 0x5401, t.as_mut_ptr() as i64, 0, 0), before);
+    }
 }
 
 #[no_mangle]
