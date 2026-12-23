@@ -68,7 +68,8 @@ pub const CC_STALL: u8 = 6;
 pub const CC_SHORT: u8 = 13;
 pub const CC_RING_UNDERRUN: u8 = 14;
 pub const CC_RING_OVERRUN: u8 = 15;
-pub const CC_BANDWIDTH: u8 = 11;
+pub const CC_BANDWIDTH: u8 = 8;
+pub const CC_SLOT_NOT_ENABLED: u8 = 11;
 pub const CC_ISOCH_BUFFER_OVERRUN: u8 = 22;
 pub const CC_MISSED_SERVICE: u8 = 23;
 pub const CC_CONTEXT_STATE: u8 = 19;
@@ -140,6 +141,13 @@ impl Endpoint {
 
 struct Slot {
     port: u8,
+    /// Which device this is. The controller gives a slot id to the next
+    /// device after a release, this number never comes back: a handle that
+    /// outlived its device is told apart by it.
+    serial: u32,
+    /// `InputCtx`: who fills in `in_ctx` (0 = nobody), and the last ticket.
+    ctx_owner: u32,
+    ctx_ticket: u32,
     /// The device left (hot-plug scan): transfers fail with `Disconnected`
     /// at once, even when the root port still reports a connection (a
     /// device behind a hub, or a re-plug between two scans).
@@ -171,6 +179,12 @@ pub struct Xhci {
     /// Command completions not yet claimed: (command TRB pointer, cc, slot).
     cmd_done: Vec<(u64, u8, u8)>,
     slots: ManuallyDrop<Vec<Option<Box<Slot>>>>,
+    /// `Slot::serial` of the next device.
+    next_serial: u32,
+    /// Slot ids that were disabled while the device list still has their
+    /// device (`quarantine_slot`), one bit each: not given to another device
+    /// before `release_slot`.
+    held: crate::binding::HeldSlots,
     dead: bool,
     /// Register image saved at S3 suspend (lane s3xhci).
     pm: Option<Box<pm::Saved>>,
@@ -324,6 +338,8 @@ impl Xhci {
             cmd_done: Vec::with_capacity(33),
             slots: ManuallyDrop::new(slots),
             dead: false,
+            next_serial: 1,
+            held: crate::binding::HeldSlots::new(),
             pm: None,
         };
 
@@ -500,6 +516,14 @@ impl Xhci {
         Some(Ctx::output(&s.out_ctx, self.csz).ep_state(dci))
     }
 
+    fn serial(&self, slot: u8) -> u32 { self.slot(slot).map_or(0, |s| s.serial) }
+
+    /// Whether `slot` still belongs to the device a handle was made for, and
+    /// that device is connected.
+    fn alive(&self, slot: u8, serial: u32) -> bool {
+        self.serial(slot) == serial && self.port_connected(slot)
+    }
+
     fn port_connected(&self, slot: u8) -> bool {
         match self.slot(slot) {
             Some(s) => !s.gone && self.regs.portsc(s.port) & PORTSC_CCS != 0,
@@ -512,8 +536,9 @@ impl Xhci {
     fn start_td(&mut self, slot: u8, dci: usize, trbs: &[Trb], control: bool) -> Result<Td, UsbErr> {
         if self.dead { return Err(UsbErr::Other(0xFF)); }
         let regs = self.regs;
+        let serial = self.serial(slot);
         let ep = self.ep_mut(slot, dci).ok_or(UsbErr::Disconnected)?;
-        let mut td = Td { ptrs: [0; TD_MAX_TRBS], lens: [0; TD_MAX_TRBS], n: trbs.len(), control };
+        let mut td = Td { ptrs: [0; TD_MAX_TRBS], lens: [0; TD_MAX_TRBS], n: trbs.len(), control, serial };
         for (i, t) in trbs.iter().enumerate() {
             if matches!(t.ty(), TRB_NORMAL | TRB_DATA) {
                 td.lens[i] = t.status & 0x1_FFFF;
@@ -527,6 +552,7 @@ impl Xhci {
 
     /// Has `td` finished? `Some(Ok(bytes))`, `Some(Err)`, or `None` (pending).
     fn check_td(&mut self, slot: u8, dci: usize, td: &Td) -> Option<Result<usize, UsbErr>> {
+        if self.serial(slot) != td.serial { return Some(Err(UsbErr::Disconnected)); }
         let Some(ep) = self.ep_mut(slot, dci) else { return Some(Err(UsbErr::Disconnected)) };
         let last = td.n - 1;
         let mut short: Option<(usize, u32)> = None;
@@ -587,7 +613,8 @@ impl Xhci {
         inp.set_add(add | 1);
         let mut entries = 1u32;
         for (dci, e) in s.eps.iter().enumerate() {
-            if e.is_some() && dci > entries as usize { entries = dci as u32; }
+            let stays = drop & !add & (1 << dci) == 0;
+            if e.is_some() && stays && dci > entries as usize { entries = dci as u32; }
         }
         let dw0 = out.slot(0);
         inp.set_slot(0, (dw0 & !(0x1F << 27)) | (entries << 27));
@@ -647,6 +674,8 @@ struct Td {
     lens: [u32; TD_MAX_TRBS],
     n: usize,
     control: bool,
+    /// `Slot::serial` of the device it was queued for.
+    serial: u32,
 }
 
 impl Td {
@@ -741,10 +770,68 @@ fn wait_td(hc: &Hc, slot: u8, dci: usize, td: &Td, timeout_ms: u32) -> Result<us
     }
 }
 
+/// The right to fill in a slot's input context and run the command that
+/// reads it: there is one context for each slot, and two tasks may configure
+/// different endpoints of a device. An owner that never comes back (its
+/// thread was killed while it waited) loses the right after the longest time
+/// a command can take.
+struct InputCtx<'a> { hc: &'a Hc, slot: u8, serial: u32, ticket: u32 }
+
+impl<'a> InputCtx<'a> {
+    fn claim(hc: &'a Hc, slot: u8) -> Result<Self, &'static str> {
+        let serial = hc.lock().serial(slot);
+        let d = Deadline::after_ms(CMD_TIMEOUT_MS + 6000);
+        loop {
+            {
+                let mut x = hc.lock();
+                let s = x.slot_mut(slot).filter(|s| s.serial == serial).ok_or("slot vanished")?;
+                if s.ctx_owner == 0 || d.expired() {
+                    s.ctx_ticket = s.ctx_ticket.wrapping_add(1).max(1);
+                    s.ctx_owner = s.ctx_ticket;
+                    return Ok(InputCtx { hc, slot, serial, ticket: s.ctx_ticket });
+                }
+            }
+            platform::relax();
+        }
+    }
+}
+
+impl Drop for InputCtx<'_> {
+    fn drop(&mut self) {
+        let mut x = self.hc.lock();
+        let Some(s) = x.slot_mut(self.slot).filter(|s| s.serial == self.serial) else { return };
+        if s.ctx_owner == self.ticket { s.ctx_owner = 0; }
+    }
+}
+
+/// Drop the endpoints of `mask`. They leave the slot, and their memory is
+/// freed, only after the controller confirmed that it let go of them. In
+/// every other case they stay: with a device that left, or a controller that
+/// failed, until the slot is released.
+fn drop_eps(hc: &Hc, slot: u8, mask: u32) -> Result<(), &'static str> {
+    let _ctx = InputCtx::claim(hc, slot)?;
+    let (serial, in_phys) = {
+        let mut x = hc.lock();
+        if x.dead || !x.port_connected(slot) { return Ok(()); }
+        (x.serial(slot), x.build_configure_input(slot, mask, 0).ok_or("slot vanished")?)
+    };
+    let r = run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, in_phys, 0, (slot as u32) << 24));
+    if !matches!(r, Ok((CC_SUCCESS, _))) {
+        usb_log!("[XHCI] slot {}: endpoints {:#x} not dropped ({:?})\n", slot, mask, r);
+        return Err("Configure Endpoint failed");
+    }
+    let _old = {
+        let mut x = hc.lock();
+        if x.serial(slot) == serial { take_eps(&mut x, slot, mask) } else { Vec::new() }
+    };
+    Ok(())
+}
+
 /// Add endpoints to a slot and tell the controller (Configure Endpoint). A
 /// refusal takes them out again; after a timeout they stay, because the
 /// controller may still have accepted them.
 fn configure_eps(hc: &Hc, slot: u8, eps: Vec<(usize, Endpoint)>) -> Result<(), &'static str> {
+    let _ctx = InputCtx::claim(hc, slot)?;
     let (mask, in_phys) = {
         let mut x = hc.lock();
         let mask = x.add_eps(slot, eps)?;
@@ -781,30 +868,7 @@ pub fn release_eps(hc: &Hc, slot: u8, config_value: u8) {
     for dci in (2..32usize).filter(|d| mask & (1 << d) != 0) {
         let _ = run_cmd(hc, ep_cmd(TRB_STOP_EP, slot, dci)); // an error means it does not run
     }
-    // The input context takes the number of entries from the endpoints that
-    // are left, so they leave the slot first and come back on a failure.
-    let old: Vec<(usize, Endpoint)> = {
-        let mut x = hc.lock();
-        let Some(s) = x.slot_mut(slot) else { return };
-        (2..32usize).filter(|d| mask & (1 << d) != 0).filter_map(|d| Some((d, s.eps.get_mut(d)?.take()?))).collect()
-    };
-    let in_phys = hc.lock().build_configure_input(slot, mask, 0);
-    let r = match in_phys {
-        Some(p) => run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, p, 0, (slot as u32) << 24)),
-        None => Err(UsbErr::Disconnected),
-    };
-    if !matches!(r, Ok((CC_SUCCESS, _))) {
-        usb_log!("[XHCI] slot {}: endpoints not released ({:?})\n", slot, r);
-        if let Some(s) = hc.lock().slot_mut(slot) {
-            for (d, e) in old {
-                if s.eps[d].is_none() { s.eps[d] = Some(e); } else { core::mem::forget(e); }
-            }
-        } else {
-            core::mem::forget(old); // the controller may still use them
-        }
-        return;
-    }
-    drop(old);
+    if drop_eps(hc, slot, mask).is_err() { return; }
     let _ = control(hc, slot, 0x00, 9, config_value as u16, 0, CtrlData::None, ENUM_CTRL_TIMEOUT_MS);
 }
 
@@ -836,8 +900,10 @@ fn recover_ep_for(hc: &Hc, slot: u8, dci: usize, td: Option<&Td>) -> Result<Opti
 /// our back.
 pub(crate) fn quarantine_slot(hc: &Hc, slot: u8, why: &str) {
     {
-        let x = hc.lock();
+        let mut x = hc.lock();
         if x.dead || x.slot(slot).is_none() { return; }
+        // Drivers and the device list still know this device by the slot id.
+        x.held.set(slot, true);
         usb_log!("[XHCI] bus {}: slot {}: {}, disabling the slot\n", x.bus, slot, why);
     }
     disable_slot(hc, slot);
@@ -894,6 +960,7 @@ fn reset_ep_toggle(hc: &Hc, slot: u8, dci: usize) -> Result<(), UsbErr> {
         if cc != CC_SUCCESS && cc != CC_CONTEXT_STATE { return Err(UsbErr::Other(cc)); }
     }
     let bit = 1u32 << dci;
+    let _ctx = InputCtx::claim(hc, slot).map_err(|_| UsbErr::Disconnected)?;
     let inp = hc.lock().build_configure_input(slot, bit, bit).ok_or(UsbErr::Disconnected)?;
     let (cc, _) = run_cmd(hc, Trb::new(TRB_CONFIGURE_EP, inp, 0, (slot as u32) << 24))?;
     let mut x = hc.lock();
@@ -949,7 +1016,7 @@ fn control(hc: &Hc, slot: u8, req_type: u8, req: u8, value: u16, index: u16,
             let got = got.min(len);
             if let CtrlData::In(b) = data {
                 let x = hc.lock();
-                let s = x.slot(slot).ok_or(UsbErr::Disconnected)?;
+                let s = x.slot(slot).filter(|s| s.serial == td.serial).ok_or(UsbErr::Disconnected)?;
                 s.ctrl_buf.sync_for_cpu();
                 s.ctrl_buf.copy_out(0, &mut b[..got]);
             }
@@ -978,11 +1045,13 @@ fn bulk(hc: &Hc, slot: u8, dci: usize, out: Option<&[u8]>, mut inb: Option<&mut 
         _ => 0,
     };
     let mut done = 0usize;
+    let serial = hc.lock().serial(slot);
     loop {
         let chunk = (total - done).min(TD_MAX_BYTES);
         let td = {
             let mut x = hc.lock();
             if x.dead { return Err(UsbErr::Other(0xFF)); }
+            if x.serial(slot) != serial { return Err(UsbErr::Disconnected); }
             let dma32 = x.dma32;
             let ep = x.ep_mut(slot, dci).ok_or(UsbErr::Disconnected)?;
             let want = chunk.max(1).next_power_of_two().max(TRB_MAX_BYTES);
@@ -1027,8 +1096,9 @@ fn bulk(hc: &Hc, slot: u8, dci: usize, out: Option<&[u8]>, mut inb: Option<&mut 
         };
         if let Some(dst) = inb.as_mut() {
             let mut x = hc.lock();
+            if x.serial(slot) != serial { return Err(UsbErr::Disconnected); }
             let ep = x.ep_mut(slot, dci).ok_or(UsbErr::Disconnected)?;
-            let bounce = ep.bounce.as_ref().ok_or(UsbErr::Other(0xFF))?;
+            let bounce = ep.bounce.as_ref().filter(|b| b.len() >= got).ok_or(UsbErr::Other(0xFF))?;
             bounce.sync_for_cpu();
             bounce.copy_out(0, &mut dst[done..done + got]);
         }
@@ -1119,7 +1189,8 @@ fn parse_config(d: &[u8]) -> ConfigInfo {
     let mut ci = ConfigInfo { value: d.get(5).copied().unwrap_or(1), first_class: 0, bot: None, uas_seen: false };
     let mut cur: Option<BotIface> = None;
     let mut cur_is_bot = false;
-    let mut last_ep_in = true;
+    // Direction of the bulk endpoint just before, which a companion belongs to.
+    let mut last_bulk: Option<bool> = None;
     let mut seen_iface = false;
     let mut off = 0usize;
     while off + 2 <= d.len() {
@@ -1137,24 +1208,22 @@ fn parse_config(d: &[u8]) -> ConfigInfo {
                 cur = Some(BotIface { iface: b[2], alt: b[3], subclass: sub, ..Default::default() });
             }
             crate::descriptor::DT_ENDPOINT if len >= 7 => {
+                last_bulk = None;
                 if let Some(c) = cur.as_mut() {
                     let addr = b[2];
                     let mps = u16::from_le_bytes([b[4], b[5]]) & 0x7FF;
                     if b[3] & 0x3 == 2 {
                         let e = EpDesc { addr, mps, burst: 0 };
-                        last_ep_in = addr & 0x80 != 0;
-                        if last_ep_in {
-                            if c.ep_in.addr == 0 { c.ep_in = e; }
-                        } else if c.ep_out.addr == 0 {
-                            c.ep_out = e;
-                        }
+                        let dir_in = addr & 0x80 != 0;
+                        let slot = if dir_in { &mut c.ep_in } else { &mut c.ep_out };
+                        if slot.addr == 0 { *slot = e; last_bulk = Some(dir_in); }
                     }
                 }
             }
             crate::descriptor::DT_SS_ENDPOINT if len >= 6 => {
-                if let Some(c) = cur.as_mut() {
-                    let e = if last_ep_in { &mut c.ep_in } else { &mut c.ep_out };
-                    if e.addr != 0 { e.burst = b[2].min(15); }
+                if let (Some(c), Some(dir_in)) = (cur.as_mut(), last_bulk.take()) {
+                    let e = if dir_in { &mut c.ep_in } else { &mut c.ep_out };
+                    e.burst = b[2].min(15);
                 }
             }
             _ => {}
@@ -1181,10 +1250,36 @@ fn get_string(hc: &Hc, slot: u8, idx: u8, langid: u16) -> String {
     String::from(s.trim())
 }
 
-/// Tear a slot down after a failed enumeration. Memory is released only if
-/// the controller confirms the slot is disabled (or is halted).
+/// Get a device slot whose id nobody uses any more.
+fn enable_slot(hc: &Hc, slot_type: u8) -> Result<u8, &'static str> {
+    let mut parked: Vec<u8> = Vec::new();
+    let r = loop {
+        match run_cmd(hc, Trb::new(TRB_ENABLE_SLOT, 0, 0, (slot_type as u32) << 16)) {
+            Err(_) => break Err("Enable Slot timed out"),
+            Ok((CC_SUCCESS, id)) if id != 0 => {
+                if !hc.lock().held.has(id) { break Ok(id); }
+                parked.push(id); // keep it while asking for the next one
+            }
+            Ok(_) => break Err("Enable Slot failed"),
+        }
+    };
+    for id in parked {
+        let _ = run_cmd(hc, Trb::new(TRB_DISABLE_SLOT, 0, 0, (id as u32) << 24));
+    }
+    r
+}
+
+/// Tear down the slot of a device that never got into the device list.
+fn abandon_slot(hc: &Hc, slot: u8) {
+    disable_slot(hc, slot);
+    hc.lock().held.set(slot, false);
+}
+
+/// Tear a slot down. Memory is released only if the controller confirms the
+/// slot is disabled (or is halted).
 fn disable_slot(hc: &Hc, slot: u8) {
-    let ok = matches!(run_cmd(hc, Trb::new(TRB_DISABLE_SLOT, 0, 0, (slot as u32) << 24)), Ok((CC_SUCCESS, _)));
+    let ok = matches!(run_cmd(hc, Trb::new(TRB_DISABLE_SLOT, 0, 0, (slot as u32) << 24)),
+                      Ok((CC_SUCCESS | CC_SLOT_NOT_ENABLED, _)));
     let mut x = hc.lock();
     let halted = x.dead && x.regs.op(OP_USBSTS) & STS_HCH != 0;
     if ok || halted {
@@ -1204,14 +1299,12 @@ fn enumerate_port(hc: &Arc<Hc>, port: u8) -> Result<Enumerated, &'static str> {
     let speed = reset_port(&regs, port, rev)?;
     usb_dbg!("[XHCI] bus {} port {}: USB{} port, {} device\n", bus, port, if rev == 0 { 2 } else { rev }, speed_name(speed));
 
-    let (cc, slot) = run_cmd(hc, Trb::new(TRB_ENABLE_SLOT, 0, 0, (slot_type as u32) << 16))
-        .map_err(|_| "Enable Slot timed out")?;
-    if cc != CC_SUCCESS || slot == 0 { return Err("Enable Slot failed"); }
+    let slot = enable_slot(hc, slot_type)?;
 
     match enumerate_slot(hc, port, slot, speed, 0, 0) {
         Ok(e) => Ok(e),
         Err(e) => {
-            disable_slot(hc, slot);
+            abandon_slot(hc, slot);
             Err(e)
         }
     }
@@ -1260,7 +1353,9 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u
         in_ctx.sync_for_device();
         let in_phys = in_ctx.phys();
         x.dcbaa.write64(slot as usize * 8, out_ctx.phys());
-        x.slots[slot as usize] = Some(Box::new(Slot { port, gone: false, out_ctx, in_ctx, ctrl_buf, eps, persist: pm::Persist::default() }));
+        let serial = x.next_serial;
+        x.next_serial = serial.wrapping_add(1).max(1); // 0 = no device
+        x.slots[slot as usize] = Some(Box::new(Slot { port, serial, ctx_owner: 0, ctx_ticket: 0, gone: false, out_ctx, in_ctx, ctrl_buf, eps, persist: pm::Persist::default() }));
         in_phys
     };
 
@@ -1333,11 +1428,11 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u
     let product_name = get_string(hc, slot, dd[15], lang);
     let persist_serial = get_string(hc, slot, dd[16], lang);
 
-    let address = {
+    let (address, serial) = {
         let x = hc.lock();
         let s = x.slot(slot).ok_or("slot vanished")?;
         s.out_ctx.sync_for_cpu();
-        Ctx::output(&s.out_ctx, csz).usb_address()
+        (Ctx::output(&s.out_ctx, csz).usb_address(), s.serial)
     };
 
     let mut info = crate::UsbDeviceInfo {
@@ -1391,7 +1486,7 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u
                     // from init and `adopt` then offers it the function.
                     if cfg!(feature = "bt-module") { let _ = crate::class::wants_or_load(&cfg, vendor, product); }
                     info.class = 0xE0;
-                    let f = isoch::UsbFunction { hc: hc.clone(), slot, speed, config_value: ci.value, cfg: cfg.clone() };
+                    let f = isoch::UsbFunction { hc: hc.clone(), slot, serial, speed, config_value: ci.value, cfg: cfg.clone() };
                     return Ok(Enumerated { info, bulk: None, hid, hub: None, audio: Some(f) });
                 }
                 Err(e) => usb_log!("[XHCI] slot {}: Bluetooth SET_CONFIGURATION failed ({:?})\n", slot, e),
@@ -1404,7 +1499,7 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u
                 Ok(_) => {
                     info.class = video.unwrap_or(0x01);
                     audio = Some(isoch::UsbFunction {
-                        hc: hc.clone(), slot, speed, config_value: ci.value, cfg: cfg.clone(),
+                        hc: hc.clone(), slot, serial, speed, config_value: ci.value, cfg: cfg.clone(),
                     });
                 }
                 Err(e) => usb_log!("[XHCI] slot {}: audio SET_CONFIGURATION failed ({:?})\n", slot, e),
@@ -1445,7 +1540,7 @@ fn enumerate_slot(hc: &Arc<Hc>, port: u8, slot: u8, speed: u8, route: u32, tt: u
         hub: None,
         audio: None,
         bulk: Some(XhciBulk {
-            hc: hc.clone(), slot, iface: bot.iface,
+            hc: hc.clone(), slot, serial, iface: bot.iface,
             ep_in: bot.ep_in.addr, ep_out: bot.ep_out.addr, dci_in, dci_out,
             vid_pid: (vendor, product),
         }),
@@ -1475,6 +1570,7 @@ pub fn open_bulk_on(f: &isoch::UsbFunction, iface: u8) -> Result<XhciBulk, &'sta
     let dci_in = dci_of(bot.ep_in.addr);
     let dci_out = dci_of(bot.ep_out.addr);
     let _ = speed;
+    f.check()?;
     configure_eps(hc, slot, bulk_pair(&bot, dma32)?)?;
     if bot.alt != 0 {
         control(hc, slot, 0x01, 11, bot.alt as u16, bot.iface as u16, CtrlData::None, ENUM_CTRL_TIMEOUT_MS)
@@ -1485,7 +1581,7 @@ pub fn open_bulk_on(f: &isoch::UsbFunction, iface: u8) -> Result<XhciBulk, &'sta
         Ok(n) if n >= 12 => (u16::from_le_bytes([dd[8], dd[9]]), u16::from_le_bytes([dd[10], dd[11]])),
         _ => (0, 0),
     };
-    Ok(XhciBulk { hc: hc.clone(), slot, iface: bot.iface, ep_in: bot.ep_in.addr, ep_out: bot.ep_out.addr, dci_in, dci_out, vid_pid })
+    Ok(XhciBulk { hc: hc.clone(), slot, serial: f.serial, iface: bot.iface, ep_in: bot.ep_in.addr, ep_out: bot.ep_out.addr, dci_in, dci_out, vid_pid })
 }
 
 /// Bring up one controller and enumerate its root ports (hubs are not
@@ -1539,6 +1635,9 @@ pub fn root_hub_shape(hc: &Hc) -> (u8, bool) {
     (x.max_ports, x.port_rev.iter().any(|&r| r >= 3))
 }
 
+/// True once the driver gave the controller up (`Xhci::die`).
+pub fn controller_dead(hc: &Hc) -> bool { hc.lock().dead }
+
 /// Number of root ports, or 0 for a controller that died.
 pub fn root_ports(hc: &Hc) -> u8 {
     let x = hc.lock();
@@ -1591,6 +1690,7 @@ pub fn mark_slot_gone(hc: &Hc, slot: u8) {
 pub fn release_slot(hc: &Hc, slot: u8) -> bool {
     let present = hc.lock().slot(slot).is_some();
     if present { disable_slot(hc, slot); }
+    hc.lock().held.set(slot, false);
     present
 }
 
@@ -1721,13 +1821,11 @@ pub fn enumerate_hub_port(hc: &Arc<Hc>, hub: &HubPorts, port: u8) -> Result<Enum
         if speed != SPEED_HS { hub.slot as u32 | (port as u32) << 8 } else { 0 }
     } else { hub.tt };
     let slot_type = hc.lock().port_slot_type[hub.root_port as usize - 1];
-    let (cc, slot) = run_cmd(hc, Trb::new(TRB_ENABLE_SLOT, 0, 0, (slot_type as u32) << 16))
-        .map_err(|_| "Enable Slot timed out")?;
-    if cc != CC_SUCCESS || slot == 0 { return Err("Enable Slot failed"); }
+    let slot = enable_slot(hc, slot_type)?;
     match enumerate_slot(hc, hub.root_port, slot, speed, hub.child_route(port), tt) {
         Ok(e) => Ok(e),
         Err(e) => {
-            disable_slot(hc, slot);
+            abandon_slot(hc, slot);
             Err(e)
         }
     }
@@ -1739,6 +1837,8 @@ pub fn enumerate_hub_port(hc: &Arc<Hc>, hub: &HubPorts, port: u8) -> Result<Enum
 pub struct XhciBulk {
     hc: Arc<Hc>,
     slot: u8,
+    /// The device this was opened on (`Slot::serial`).
+    serial: u32,
     iface: u8,
     ep_in: u8,
     ep_out: u8,
@@ -1758,7 +1858,12 @@ impl XhciBulk {
     /// (bulk IN, bulk OUT) endpoint addresses.
     pub fn endpoints(&self) -> (u8, u8) { (self.ep_in, self.ep_out) }
 
+    fn check(&self) -> Result<(), UsbErr> {
+        if self.hc.lock().serial(self.slot) == self.serial { Ok(()) } else { Err(UsbErr::Disconnected) }
+    }
+
     fn clear_halt(&mut self, dci: usize, ep_addr: u8) -> Result<(), UsbErr> {
+        self.check()?;
         reset_ep_toggle(&self.hc, self.slot, dci)?;
         // CLEAR_FEATURE(ENDPOINT_HALT) to the endpoint.
         control(&self.hc, self.slot, 0x02, 1, 0, ep_addr as u16, CtrlData::None, CLASS_CTRL_TIMEOUT_MS)?;
@@ -1786,17 +1891,21 @@ fn fault_stall(timeout_ms: u32) -> Option<UsbErr> {
 impl BulkTransport for XhciBulk {
     fn bulk_out(&mut self, data: &[u8], timeout_ms: u32) -> Result<usize, UsbErr> {
         if let Some(e) = fault_stall(timeout_ms) { return Err(e); }
+        self.check()?;
         bulk(&self.hc, self.slot, self.dci_out, Some(data), None, timeout_ms)
     }
     fn bulk_in(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize, UsbErr> {
         if let Some(e) = fault_stall(timeout_ms) { return Err(e); }
+        self.check()?;
         bulk(&self.hc, self.slot, self.dci_in, None, Some(buf), timeout_ms)
     }
     fn class_control_out(&mut self, request: u8, value: u16, index: u16, data: &[u8]) -> Result<(), UsbErr> {
+        self.check()?;
         let d = if data.is_empty() { CtrlData::None } else { CtrlData::Out(data) };
         control(&self.hc, self.slot, 0x21, request, value, index, d, CLASS_CTRL_TIMEOUT_MS).map(|_| ())
     }
     fn class_control_in(&mut self, request: u8, value: u16, index: u16, buf: &mut [u8]) -> Result<usize, UsbErr> {
+        self.check()?;
         control(&self.hc, self.slot, 0xA1, request, value, index, CtrlData::In(buf), CLASS_CTRL_TIMEOUT_MS)
     }
     fn clear_halt_in(&mut self) -> Result<(), UsbErr> { self.clear_halt(self.dci_in, self.ep_in) }
