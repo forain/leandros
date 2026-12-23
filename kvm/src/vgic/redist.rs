@@ -45,8 +45,17 @@ impl Vgic {
                 match rel {
                     0x0 => {
                         let en = val & 1 != 0;
-                        if en && !c.lpi_en { c.lpi_sync = true; self.lpi_sync_any = true; }
+                        let on = en && !c.lpi_en;
                         c.lpi_en = en;
+                        if on {
+                            c.lpi_sync = true;
+                            let table = c.pendbaser >> 62 & 1 == 0; // not PTZ
+                            self.lpi_sync_any = true;
+                            // The pending table replaces the old latches. They go now: an MSI from here on must stay.
+                            if table && self.pend_addr(vcpu) != 0 {
+                                for l in self.lpis.values_mut().filter(|l| l.vcpu == vcpu) { l.irq.latch = false; }
+                            }
+                        }
                         self.kick_one(vcpu);
                     }
                     0x70 => self.propbaser = (self.propbaser & !0xffff_ffff) | val as u64,

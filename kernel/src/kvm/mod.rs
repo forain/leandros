@@ -30,6 +30,8 @@ pub(crate) mod kenv;
 mod irqfd;
 mod memslot;
 mod ring;
+#[cfg(target_arch = "aarch64")]
+mod sleeplock;
 mod vcpu;
 mod vm;
 

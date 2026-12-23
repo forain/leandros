@@ -621,5 +621,86 @@ fn restore_of_endless_tables_is_refused() {
     // Every device-table entry: valid, next = 1, 16 event-id bits, an ITT without a single used entry.
     for i in 0..256 { m.page[i * 8..i * 8 + 8].copy_from_slice(&dte_encode(1, 0x800, 16).to_le_bytes()); }
     g.its_attr_access(GRP_ITS_REGS, 0x100, &mut (1u64 << 63 | 0x4000_0000 | 7), true, &mut m).unwrap();
-    assert_eq!(g.its_restore_tables(&mut m), Err(EINVAL));
+    assert_eq!(g.its_attr_access(GRP_CTRL, CTRL_ITS_RESTORE_TABLES, &mut 0, true, &mut m), Err(EINVAL));
+}
+
+/// ITT of device 6 in the test below: 1024 events of 8 bytes.
+const ITT2: u64 = QUEUE + 0x7_0000;
+
+/// The vGIC state behind a "lock", and guest memory that must not be touched while it is held: an access can sleep.
+struct Locked { g: Vgic, held: std::rc::Rc<std::cell::Cell<bool>> }
+impl VgicCell for Locked {
+    fn with<R>(&mut self, f: impl FnOnce(&mut Vgic) -> R) -> R {
+        assert!(!self.held.replace(true), "nested");
+        let r = f(&mut self.g);
+        self.held.set(false);
+        r
+    }
+}
+struct Sleepy { m: Mem, held: std::rc::Rc<std::cell::Cell<bool>>, accesses: usize }
+impl GuestMem for Sleepy {
+    fn read(&mut self, gpa: u64, buf: &mut [u8]) -> bool { assert!(!self.held.get()); self.accesses += 1; self.m.read(gpa, buf) }
+    fn write(&mut self, gpa: u64, buf: &[u8]) -> bool { assert!(!self.held.get()); self.accesses += 1; self.m.write(gpa, buf) }
+}
+impl Sleepy {
+    fn count(&mut self) -> usize { core::mem::take(&mut self.accesses) }
+}
+
+#[test]
+fn guest_memory_is_never_touched_under_the_lock() {
+    let held = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut g = gic(2);
+    let mut m = mem();
+    tables_up(&mut g, &mut m);
+    populate(&mut g, &mut m); // device 5, LPIs on, queue running
+    for i in 0..300u32 { m.bytes[(PROP - QUEUE) as usize + 1000 + i as usize] = 0xa1; }
+    let mut g = Locked { g, held: held.clone() };
+    let mut m = Sleepy { m, held, accesses: 0 };
+    // Each batch of commands goes to the start of the queue.
+    let queue = |g: &mut Locked, m: &mut Sleepy, cmds: &[[u64; 4]]| {
+        for (i, c) in cmds.iter().enumerate() { put(&mut m.m, i, *c); }
+        for (off, len, v) in [(0, 4, 0), (0x80, 8, QUEUE | 1u64 << 63), (0x88, 8, cmds.len() as u64 * 32), (0, 4, 1)] {
+            assert!(g.mmio_mem(0, ITS + off, len, true, &mut { v }, m));
+        }
+        while g.its_step(m) {}
+        assert!(m.count() >= cmds.len());
+        assert_eq!(r(&mut g.g, ITS + 0x90, 8), cmds.len() as u64 * 32);
+    };
+    queue(&mut g, &mut m, &[cmd(0x08, 6, 9, 1 << 63 | ITT2)]); // MAPD dev 6, 1024 events
+    let mapti: Vec<[u64; 4]> = (0..300u64).map(|e| cmd(0x0a, 6, e * 2 | (9192 + e) << 32, 4)).collect();
+    for c in mapti.chunks(100) { queue(&mut g, &mut m, c); }
+    let lpis = g.g.lpis.len();
+    assert!(lpis >= 300);
+    for i in 0..300 { m.m.bytes[(PROP - QUEUE) as usize + 1000 + i] = 0x81; }
+    queue(&mut g, &mut m, &[cmd(0x0d, 0, 0, 4), cmd(0x0c, 6, 598, 0)]); // INVALL, INV
+    assert!((9192..9492).all(|i| g.g.lpis[&i].irq.enabled && g.g.lpis[&i].irq.prio == 0x80));
+
+    for e in 0..300 { g.g.its_msi(6, e * 2).unwrap(); }
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_SAVE_TABLES, &mut 0, true, &mut m).unwrap();
+    assert!(m.count() > 300);
+    g.save_pending_tables(&mut m).unwrap();
+    assert!(m.count() >= 300);
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_RESET, &mut 0, true, &mut m).unwrap();
+    tables_up(&mut g.g, &mut m.m);
+    g.its_attr_access(GRP_CTRL, CTRL_ITS_RESTORE_TABLES, &mut 0, true, &mut m).unwrap();
+    assert!(m.count() > 300);
+    assert_eq!(g.g.lpis.len(), lpis);
+    assert!((9192..9492).all(|i| g.g.lpis[&i].irq.enabled && g.g.lpis[&i].irq.latch));
+}
+
+#[test]
+fn an_msi_between_enable_and_table_read_is_kept() {
+    let mut g = gic(2);
+    let mut m = mem();
+    tables_up(&mut g, &mut m);
+    populate(&mut g, &mut m); // event 5 of device 5 -> LPI 8300 on vCPU 0
+    w(&mut g, &mut m, REDIST, 4, 0);
+    g.lpis.get_mut(&8300).unwrap().irq.latch = true; // left over from before
+    assert!(g.mmio_state(0, REDIST, 4, true, &mut 1));
+    assert!(g.its_work());
+    assert!(!g.lpis[&8300].irq.latch, "the table replaces the old latch");
+    g.its_msi(5, 5).unwrap();
+    g.lpi_pending_sync(&mut m);
+    assert!(!g.its_work());
+    assert!(g.lpis[&8300].irq.latch);
 }

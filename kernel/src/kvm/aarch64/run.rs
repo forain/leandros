@@ -19,7 +19,7 @@ use ::kvm::hw::{self as khw, RawExit, VcpuHw, GUEST_HCR, HCR_ATA, HCR_VF, HCR_VI
 use ::kvm::psci::{self, CpuState, PsciOut, PsciVm};
 use ::kvm::sysreg::{self, TrapResult};
 use ::kvm::vgic::lr::{VgicHw, V2Codec, V3Codec, HCR_EN};
-use ::kvm::vgic::Version;
+use ::kvm::vgic::{ItsOps, Version};
 use kenv::a64::{self as vgic_hw, V2Hw, V3Hw};
 
 const EINTR: isize = 4;
@@ -169,8 +169,8 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
             set_exit(run, KVM_EXIT_INTR);
             return -EINTR;
         }
-        // The guest queued more ITS commands than one pass runs: go on, with the vGIC lock dropped in between.
-        if vm.arch.its_more.load(Ordering::Relaxed) { its_pass(vm, v); continue; }
+        // The guest queued more ITS commands than one pass runs, or switched LPIs on: go on with it.
+        if vm.arch.its_more.load(Ordering::Relaxed) && its_pass(vm, v) { continue; }
         // Dirty ring at its soft limit: userspace must harvest and KVM_RESET_DIRTY_RINGS (Linux
         // kvm_dirty_ring_check_request; it stays requested while the ring is still soft full).
         if v.ring.as_ref().map_or(false, |r| r.soft_full()) {
@@ -297,16 +297,16 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, run: *mut KvmRun, gfp: *mut u8) -> isiz
     }
 }
 
-/// One pass over the ITS command queue on behalf of the run loop.
-fn its_pass(vm: &Vm, v: &Vcpu) {
-    let kicks = {
-        let mut guard = vm.vgic.lock();
-        let Some(g) = guard.as_mut() else { return };
-        let more = g.its_step(&mut super::vgicdev::VmMem(vm, Some(v)));
-        vm.arch.its_more.store(more, Ordering::Relaxed);
-        g.take_kicks()
-    };
-    super::kick::kick_mask(vm, kicks & !(1u64 << v.id));
+/// One pass over the ITS command queue on behalf of the run loop. False = another thread is at it: run the guest
+/// meanwhile, it sees the progress in GITS_CREADR (as on Linux, where only the writer of GITS_CWRITER waits).
+fn its_pass(vm: &Vm, v: &Vcpu) -> bool {
+    let Some(_its) = vm.arch.its_lock.try_lock() else { return false };
+    let Some(mut cell) = super::vgicdev::VmVgic::new(vm) else { return false };
+    let mut mem = super::vgicdev::VmMem(vm, Some(v));
+    cell.lpi_pending_sync(&mut mem);
+    cell.its_step(&mut mem);
+    super::kick::kick_mask(vm, cell.finish() & !(1u64 << v.id));
+    true
 }
 
 /// Publish the run loop's working copy of the vCPU state back into `Vcpu::arch`.
@@ -494,15 +494,21 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, hw: &mut VcpuHw, run: *mut KvmRun, r
                 advance(hw, raw.esr);
                 return Flow::Resume;
             }
-            let vg = {
-                let mut guard = vm.vgic.lock();
-                match guard.as_mut() {
-                    Some(g) => if g.mmio_mem(v.id as usize, da.ipa, len, da.write, &mut val, &mut super::vgicdev::VmMem(vm, Some(v))) {
-                        if g.its_queued() { vm.arch.its_more.store(true, Ordering::Relaxed); }
-                        Some(g.take_kicks())
-                    } else { None },
-                    None => None,
-                }
+            // A write to the ITS reads its command queue and tables, which can sleep: under the ITS lock, the vGIC lock only
+            // in between. A signal ends the wait for it; the guest then executes the instruction again.
+            let its = da.write && vm.vgic.lock().as_ref().map_or(false, |g| g.its_frame(da.ipa));
+            let vg = if its {
+                let Some(_its) = vm.arch.its_lock.lock_intr() else { return Flow::Resume };
+                super::vgicdev::VmVgic::new(vm).map(|mut cell| {
+                    cell.its_mmio_write(da.ipa, len, val, &mut super::vgicdev::VmMem(vm, Some(v)));
+                    cell.finish()
+                })
+            } else {
+                vm.vgic.lock().as_mut().and_then(|g| {
+                    if !g.mmio_state(v.id as usize, da.ipa, len, da.write, &mut val) { return None; }
+                    if g.its_work() { vm.arch.its_more.store(true, Ordering::Relaxed); }
+                    Some(g.take_kicks())
+                })
             };
             if let Some(k) = vg {
                 if !da.write { ::kvm::mmio::finish_read(hw, da.srt, da.sse, da.sf, da.sas, val); }

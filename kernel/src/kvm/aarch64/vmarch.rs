@@ -13,7 +13,10 @@ pub struct VmArch {
     pub vtcr: u64,
     /// Per CPU: id + 1 of the vCPU of this VM that ran there last (0 = none), Linux `last_vcpu_ran`.
     last_ran: [AtomicU8; LAST_RAN_CPUS],
-    /// The ITS command queue has commands left (`run::its_drain`). Written with `Vm::vgic` held.
+    /// Serializes everything that changes the ITS or copies vGIC state from and to guest memory (Linux `its_lock` and
+    /// `cmd_lock`). Order: its_lock, then `Vm::vgic`; never take it with a spin lock held.
+    pub its_lock: super::super::sleeplock::SleepLock,
+    /// `Vgic::its_work`: queued commands or a pending table to read (`run::its_pass`). Written with `Vm::vgic` held.
     pub its_more: AtomicBool,
 }
 /// CPUs `last_ran` covers; on a CPU beyond it every entry flushes.
@@ -25,7 +28,7 @@ impl VmArch {
         // generation (`vmid_enter`); running out rolls the generation over with a full TLB
         // flush, so any number of VMs can exist.
         VmArch { vmid: Mutex::new(VmidSlot::default()), vttbr: AtomicU64::new(s2.vttbr(0)), vtcr: s2.vtcr_with(parange(), false),
-                 last_ran: [const { AtomicU8::new(0) }; LAST_RAN_CPUS], its_more: AtomicBool::new(false) }
+                 last_ran: [const { AtomicU8::new(0) }; LAST_RAN_CPUS], its_lock: super::super::sleeplock::SleepLock::new(), its_more: AtomicBool::new(false) }
     }
 }
 

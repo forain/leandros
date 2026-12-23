@@ -115,7 +115,7 @@ pub(super) fn ioctl(v: &Arc<Vcpu>, pid: u32, cmd: usize, arg: usize) -> isize {
             Err(e) => e,
         },
         #[cfg(not(target_arch = "x86_64"))]
-        KVM_LEANDROS_VCPU_EXITS => wr(arg, &v.run.lock().total_exits),
+        KVM_LEANDROS_VCPU_EXITS => { let n = v.run.lock().total_exits; wr(arg, &n) } // the copy can fault: not under the lock
         KVM_ENABLE_CAP => -22,
         _ => -25,
     }

@@ -13,6 +13,7 @@ pub mod lr;
 pub mod redist;
 pub mod v2dist;
 
+pub use its::{ItsOps, VgicCell};
 use lr::{LrCodec, LrEntry, VgicHw, HCR_EN, HCR_UIE, MISR_EOI, MISR_U};
 
 pub const NR_SGI: u32 = 16;
