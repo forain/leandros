@@ -70,7 +70,7 @@ A `MountedFile { port, file_id }` names an open file in a mount server's own ope
 - **Mount-side slots are refcounted** by `(port, file_id)` across every fd table. `close` used to free the mount's slot while a `dup` still referenced it; `read_dir`'s dup-then-close then killed the original directory fd.
 - `O_APPEND` travels per write (a fourth message word), because the mount server owns the file position and `fcntl(F_SETFL)` can set the bit after the open was forwarded.
 
-`mount(2)`, `umount2(2)`, `pivot_root(2)` and `/etc/fstab` (via `userland/fstab`, `userland/mount`, `userland/umount`) drive the mount table. `/proc/mounts`, `/etc/mtab` and `/proc/self/mountinfo` list the registered mounts and the tmpfs roots (each with its own minor), so `df /tmp` reports `tmpfs`, not the root f2fs.
+`mount(2)`, `umount2(2)`, `pivot_root(2)` and `/etc/fstab` (via `userland/fstab`, `userland/mount`, `userland/umount`) drive the mount table. `/proc/mounts`, `/etc/mtab` and `/proc/self/mountinfo` list the registered mounts and the in-VFS tmpfs roots (each with its own minor), so `df /tmp` reports `tmpfs`, not the root f2fs.
 
 ### Open file descriptions
 
