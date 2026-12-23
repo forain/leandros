@@ -63,14 +63,11 @@ impl Mirrors {
         self.hs[sid as usize] = h;
         if h.is_some() { self.mask |= 1 << sid; } else { self.mask &= !(1 << sid); }
     }
-    /// Every (stack, socket), `lead` first, then in stack order.
+    /// Every (stack, socket), `lead` first, then round from there (`rxturn::after`).
     fn list(&self, lead: (Sid, SocketHandle)) -> Socks {
         let mut v = Socks::one(lead);
-        let mut m = self.mask & !(1 << lead.0);
-        while m != 0 {
-            let sid = m.trailing_zeros() as Sid;
-            m &= m - 1;
-            if let Some(h) = self.hs[sid as usize] { v.push((sid, h)); }
+        for sid in crate::rxturn::after(self.mask, lead.0 as u32) {
+            if let Some(h) = self.hs[sid as usize] { v.push((sid as Sid, h)); }
         }
         v
     }
@@ -187,21 +184,16 @@ fn listed(ofd: u32, lead: impl FnOnce(&Mirrors) -> Option<(Sid, SocketHandle)>) 
 }
 
 /// A receive took a datagram from stack `sid`, having looked at `order` (`rx_socks`). After
-/// `RX_TURN` datagrams from one stack the next one has its turn, so none waits for ever.
+/// `rxturn::TURN` datagrams from one stack the next one has its turn, so none waits for ever.
 pub(crate) fn rx_took(ofd: u32, order: &Socks, sid: Sid) {
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
     if order.len() < 2 { return; }
     // Datagrams since the last turn. Two servers may share a counter: a turn then comes early.
     static TAKEN: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
-    let next = if order[0].0 != sid { sid }
-        else if TAKEN[ofd as usize % TAKEN.len()].fetch_add(1, Relaxed) % RX_TURN == RX_TURN - 1 {
-            let above = order.iter().map(|x| x.0).filter(|&s| s > sid).min();
-            above.or_else(|| order.iter().map(|x| x.0).min()).unwrap_or(sid)
-        }
-        else { return };
+    let count = || TAKEN[ofd as usize % TAKEN.len()].fetch_add(1, Relaxed);
+    let Some(next) = crate::rxturn::next(order[0].0, order[1].0, sid, count) else { return };
     if let Some(m) = MIRRORS.lock().get_mut(&ofd) { m.first = next; }
 }
-const RX_TURN: u32 = 64;
 
 /// Run `f` on the entry of server `ofd` under the map lock (no stack may be locked in it).
 fn with<R>(ofd: u32, f: impl FnOnce(&Mirrors) -> R) -> Option<R> {
