@@ -27,7 +27,7 @@
 //! intents, no concurrency, no log stripe unit, internal log only.
 use crate::items::*;
 use crate::log::*;
-use crate::replay::{crc_off, lsn_off};
+use crate::replay::{crc_off, id_offs, lsn_off};
 use crate::*;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
@@ -1998,33 +1998,24 @@ impl<D: LogDev> XLog<D> {
     /// A metadata block recognised by its magic: CRC, own block address and filesystem uuid.
     /// An unrecognised block passes when `strict` is false (the caller's parser refuses it).
     fn check_meta(&self, daddr: u64, d: &[u8], strict: bool) -> Result<()> {
-        use xfs_core::btree::{MAGIC_BMBT, MAGIC_BNOBT, MAGIC_CNTBT, MAGIC_FINOBT, MAGIC_INOBT, MAGIC_REFCBT, MAGIC_RMAPBT};
         let bad = || LogError::Corrupt("block failed verification on read");
-        let Some(co) = crc_off(d) else {
+        let (Some(co), Some((bo, uo))) = (crc_off(d), id_offs(d, false)) else {
             return if strict { Err(bad()) } else { Ok(()) };
         };
-        // (own block address offset, uuid offset)
-        let (bo, uo) = match be32(d, 0) {
-            m @ (AGF_MAGIC | AGI_MAGIC | AGFL_MAGIC) => {
-                // an AG header names its AG, not its address
-                let (seq, sec, uo) = match m {
-                    AGF_MAGIC => (8, 1, 64),
-                    AGI_MAGIC => (8, 2, 296),
-                    _ => (4, 3, 8),
-                };
-                let ag = be32(d, seq);
-                if ag >= self.sb.agcount || self.sb.agb_daddr(ag, 0) + sec != daddr {
-                    return Err(bad());
-                }
-                (None, Some(uo))
+        // the superblock's uuid is the mount gate's business
+        let uo = (be32(d, 0) != SB_MAGIC).then_some(uo);
+        if let m @ (AGF_MAGIC | AGI_MAGIC | AGFL_MAGIC) = be32(d, 0) {
+            // an AG header names its AG, not its address
+            let (seq, sec) = match m {
+                AGF_MAGIC => (8, 1),
+                AGI_MAGIC => (8, 2),
+                _ => (4, 3),
+            };
+            let ag = be32(d, seq);
+            if ag >= self.sb.agcount || self.sb.agb_daddr(ag, 0) + sec != daddr {
+                return Err(bad());
             }
-            SB_MAGIC => (None, None),
-            MAGIC_BNOBT | MAGIC_CNTBT | MAGIC_INOBT | MAGIC_FINOBT | MAGIC_RMAPBT | MAGIC_REFCBT => (Some(H_BLKNO), Some(32)),
-            MAGIC_BMBT => (Some(24), Some(40)),
-            DIR3_BLOCK_MAGIC | DIR3_DATA_MAGIC | DIR3_FREE_MAGIC => (Some(8), Some(24)),
-            ATTR_RMT_MAGIC | SYMLINK_RMT_MAGIC => (Some(40), Some(16)),
-            _ => (Some(16), Some(32)),
-        };
+        }
         if !xfs_core::crc::verify_cksum(d, co) {
             return Err(bad());
         }

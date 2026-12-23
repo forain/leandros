@@ -13,6 +13,8 @@ struct SynDev {
     base: File,
     log_start: u64,
     log: Vec<u8>,
+    /// Sectors a test put on the "device" (old contents the replay meets).
+    disk: std::collections::BTreeMap<u64, [u8; 512]>,
 }
 impl BlockDev for SynDev {
     fn read(&self, daddr: u64, buf: &mut [u8]) -> Result<()> {
@@ -24,6 +26,9 @@ impl BlockDev for SynDev {
             } else {
                 c.fill(0);
                 self.base.read_at(c, d * 512).map_err(|_| LogError::Io)?;
+                if let Some(s) = self.disk.get(&d) {
+                    c.copy_from_slice(&s[..c.len()]);
+                }
             }
         }
         Ok(())
@@ -42,10 +47,10 @@ fn setup() -> Option<(SynDev, Superblock)> {
     let mut b = vec![0u8; 4096];
     f.read_at(&mut b, 0).ok()?;
     let (sb, _) = Superblock::open(&b).ok()?;
-    let probe = SynDev { base: f.try_clone().ok()?, log_start: 0, log: vec![] };
+    let probe = SynDev { base: f.try_clone().ok()?, log_start: 0, log: vec![], disk: Default::default() };
     let start = Log::new(&probe, &sb).ok()?.start;
     let n = Log::new(&probe, &sb).ok()?.blocks as usize;
-    Some((SynDev { base: f, log_start: start, log: vec![0u8; n * 512] }, sb))
+    Some((SynDev { base: f, log_start: start, log: vec![0u8; n * 512], disk: Default::default() }, sb))
 }
 
 /// Writes records into the in-memory log ring.
@@ -424,4 +429,104 @@ fn every_intent_type_parses_and_unpaired_intents_stay_pending() {
     assert_eq!(tys, vec![LI_EFI, LI_RUI, LI_CUI, LI_BUI, LI_ATTRI, LI_XMI]);
     assert!(r.pending.iter().all(|p| p.id >= 0x2000));
     assert!(r.sectors.is_empty(), "intents replay nothing by themselves");
+}
+
+fn put_disk(dev: &mut SynDev, daddr: u64, b: &[u8]) {
+    for (i, c) in b.chunks(512).enumerate() {
+        let mut s = [0u8; 512];
+        s[..c.len()].copy_from_slice(c);
+        dev.disk.insert(daddr + i as u64, s);
+    }
+}
+
+/// Old contents of a block that look like metadata with a newer LSN: only a block of this filesystem that names this
+/// very address may keep the logged change out (card: old file data that looks like XFS metadata).
+#[test]
+fn stale_block_of_another_volume_or_place_does_not_stop_replay() {
+    let Some((_, sb)) = setup() else { return };
+    // (32-bit magic at 0 or 16-bit magic at 8, own address, lsn, uuid)
+    let kinds: [(u32, u16, usize, usize, usize); 8] = [
+        (u32::from_be_bytes(*b"XDD3"), 0, 8, 16, 24),
+        (u32::from_be_bytes(*b"XDB3"), 0, 8, 16, 24),
+        (u32::from_be_bytes(*b"XDF3"), 0, 8, 16, 24),
+        (u32::from_be_bytes(*b"AB3B"), 0, 16, 24, 32),
+        (u32::from_be_bytes(*b"BMA3"), 0, 24, 32, 40),
+        (u32::from_be_bytes(*b"XSLM"), 0, 40, 48, 16),
+        (0, 0x3bee, 16, 24, 32),
+        (0, 0x3dff, 16, 24, 32),
+    ];
+    for (m32, m16, bo, lo, uo) in kinds {
+        for (own_uuid, own_addr) in [(true, true), (false, true), (true, false)] {
+            let Some((mut dev, sb)) = setup() else { return };
+            let d = some_free_daddr(&sb);
+            let mut old = vec![0u8; 4096];
+            old[0..4].copy_from_slice(&m32.to_be_bytes());
+            if m16 != 0 {
+                old[8..10].copy_from_slice(&m16.to_be_bytes());
+            }
+            old[bo..bo + 8].copy_from_slice(&(if own_addr { d } else { d + 8 }).to_be_bytes());
+            old[lo..lo + 8].copy_from_slice(&(Pos { cycle: 900, blk: 5 }).lsn().to_be_bytes());
+            let mut u = sb.block_uuid();
+            if !own_uuid {
+                u[3] ^= 0x40;
+            }
+            old[uo..uo + 16].copy_from_slice(&u);
+            put_disk(&mut dev, d, &old);
+            let mut b = Builder::new(&dev, &sb);
+            b.record(&mut dev, &txn(0x81, vec![buf_item(0x81, d, 8, 0, 8, 0xAB, 1)]), 32768);
+            let r = recover(&dev, &sb).unwrap();
+            let mut got = vec![0u8; 4096];
+            r.read(&dev, d, &mut got).unwrap();
+            let newer = own_uuid && own_addr;
+            assert_eq!(got[1024] == 0xAB, !newer, "magic {m32:#x}/{m16:#x} own uuid {own_uuid} own address {own_addr}");
+            assert_eq!(r.stats.bufs_skipped_lsn, newer as u32);
+        }
+    }
+    let _ = sb;
+}
+
+/// The same for an inode: the bytes at its place are an inode of another volume (or another inode) with a newer LSN.
+#[test]
+fn stale_inode_of_another_volume_does_not_stop_replay() {
+    for (own_uuid, own_ino) in [(true, true), (false, true), (true, false)] {
+        let Some((mut dev, sb)) = setup() else { return };
+        let d = some_free_daddr(&sb);
+        let isz = sb.inodesize as usize;
+        let ino = 0x1234u64;
+        let mut disk = vec![0u8; 8192];
+        for i in disk.chunks_mut(isz) {
+            i[0..2].copy_from_slice(&0x494eu16.to_be_bytes());
+            i[4] = 3;
+            i[112..120].copy_from_slice(&(Pos { cycle: 900, blk: 5 }).lsn().to_be_bytes());
+            i[152..160].copy_from_slice(&(if own_ino { ino } else { ino + 1 }).to_be_bytes());
+            let mut u = sb.block_uuid();
+            if !own_uuid {
+                u[0] ^= 1;
+            }
+            i[160..176].copy_from_slice(&u);
+        }
+        put_disk(&mut dev, d, &disk);
+        // the logged core: link count 7
+        let mut img = disk[..176].to_vec();
+        img[16..20].copy_from_slice(&7u32.to_be_bytes());
+        img[152..160].copy_from_slice(&ino.to_be_bytes());
+        img[160..176].copy_from_slice(&sb.block_uuid());
+        let mut core = vec![0u8; 176];
+        disk_core_to_log(&img, &mut core);
+        let mut f = vec![0u8; 56];
+        f[0..2].copy_from_slice(&LI_INODE.to_le_bytes());
+        f[2..4].copy_from_slice(&2u16.to_le_bytes());
+        f[4..8].copy_from_slice(&ILOG_CORE.to_le_bytes());
+        f[16..24].copy_from_slice(&ino.to_le_bytes());
+        f[40..48].copy_from_slice(&d.to_le_bytes());
+        f[48..52].copy_from_slice(&16u32.to_le_bytes());
+        let mut b = Builder::new(&dev, &sb);
+        b.record(&mut dev, &txn(0x91, vec![vec![op(0x91, 0, &f), op(0x91, 0, &core)]]), 32768);
+        let r = recover(&dev, &sb).unwrap();
+        let mut got = vec![0u8; 512];
+        r.read(&dev, d, &mut got).unwrap();
+        let newer = own_uuid && own_ino;
+        assert_eq!(got[16..20] == 7u32.to_be_bytes(), !newer, "own uuid {own_uuid} own number {own_ino}");
+        assert_eq!(r.stats.inodes_skipped_lsn, newer as u32);
+    }
 }
