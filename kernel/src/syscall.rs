@@ -3538,11 +3538,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
 
     const PROT_WRITE: usize = 0x2;
     const O_WRONLY: u32 = 1;
-    const O_ACCMODE: u32 = 3;
     const O_RDWR: u32 = 2;
     const O_PATH: u32 = 0o10000000;
     let kind = file.kind();
-    let acc = file.open_flags() & O_ACCMODE;
+    let acc = file.access_mode();
     // As Linux, whatever the file system: a mapping needs a file that may be read, a writable shared one a file that
     // may be written too.
     if file.is_file() {
@@ -3671,8 +3670,12 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         // This is a device mapping — map the physical address directly.
         // MAP_PRIVATE gets no copy here: its stores reach the device as well, so it needs a file opened for writing too.
         let bars = MmapBars { write: acc != O_RDWR, ..bars };
-        if acc == O_WRONLY || bars.write && prot & PROT_WRITE != 0 { return -13; } // EACCES
-        if eager_too_big { return -22; }
+        let refused = if acc == O_WRONLY || bars.write && prot & PROT_WRITE != 0 { -13 } // EACCES
+            else if eager_too_big { -22 } else { 0 };
+        if refused != 0 {
+            for p in own_pins.into_iter().flatten() { mm::pageref::unref_or_free(p, 0); }
+            return refused;
+        }
         //
         // Offset 0 of a DRM node is the firmware framebuffer: no page past its end.
         if off == 0 {
