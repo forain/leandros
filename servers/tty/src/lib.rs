@@ -1162,7 +1162,7 @@ fn cpu_clock_now(clock: u8, of: u32) -> u64 {
         CK_THREAD => sched::thread_cpu_ns(of),
         CK_THREAD_VIRT => user(sched::thread_cpu_sys_ns(of)),
         CK_VIRT => user(sched::process_cpu_sys_ns(of)),
-        _ => sched::process_cpu_sys_ns(of).0,
+        _ => sched::process_cpu_ns(of),
     }
 }
 
@@ -1276,7 +1276,6 @@ pub fn get_real_itimer(pid: u32) -> (u64, u64) {
 /// due. Task context: blocking locks.
 pub fn service_cpu_timers(tid: u32) {
     let tgid = sched::tgid_of(tid);
-    let (cpu, sys) = sched::process_cpu_sys_ns(tgid);
     // (signal, info, target thread or 0 and its start, owner). More than fit are due again at the next check.
     let mut fire: [(u32, sched::SigInfo, u32, u64, u32); NSLOTS] = [(0, sched::SigInfo::NONE, 0, 0, 0); NSLOTS];
     let mut nfire = 0;
@@ -1286,11 +1285,7 @@ pub fn service_cpu_timers(tid: u32) {
         let mut look = |idx: usize, t: &mut PosixTimer| {
             if !t.in_use || t.clock == CK_MONO || t.deadline == 0 || t.runs_with() != tgid || nfire == fire.len() { return; }
             if t.clock_gone() { t.end_clock(); return; }
-            let now = match t.clock {
-                CK_PROF => cpu,
-                CK_VIRT => cpu.saturating_sub(sys),
-                c => cpu_clock_now(c, t.clock_of),
-            };
+            let now = cpu_clock_now(t.clock, t.clock_of);
             if now < t.deadline { return; }
             if t.signo != 0 {
                 fire[nfire] = (t.signo, timer_info(idx, t), t.target_tid, t.target_start, t.owner_pid);

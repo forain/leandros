@@ -277,6 +277,67 @@ static int t_timers(void)
     return 0;
 }
 
+/* the time the process is running at this moment counts in its clock, as in the thread's: alone in its process, a thread
+ * never has more of it than the process */
+static int t_running(void)
+{
+    pid_t p = fork();
+    CHECK(p >= 0);
+    if (p == 0) {
+        long long last = 0;
+        for (int i = 0; i < 40; i++) {
+            burn(1);
+            long long t = rd(CLOCK_THREAD_CPUTIME_ID), a = rd(CLOCK_PROCESS_CPUTIME_ID), b = rd(ID(getpid(), 2));
+            if (t < 0 || a < t || b < a || a < last) _exit(1);
+            last = b;
+        }
+        _exit(0);
+    }
+    int st;
+    CHECK(waitpid(p, &st, 0) == p);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    return 0;
+}
+
+static void *stretches(void *a)
+{
+    (void)a;
+    for (int i = 0; i < 3; i++) { burn(3); usleep(100); }
+    return NULL;
+}
+
+/* threads of a process run, sleep and end while another process reads its clock: it never goes back, and between two
+ * readings it gains no more than its three threads can have used. A reading may lack what ran since the one before it. */
+static int t_switching(void)
+{
+    pid_t p = fork();
+    CHECK(p >= 0);
+    if (p == 0) {
+        for (;;) {
+            pthread_t t[2];
+            for (int i = 0; i < 2; i++) if (pthread_create(&t[i], NULL, stretches, NULL)) _exit(1);
+            for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+        }
+    }
+    long long start = rd(CLOCK_MONOTONIC), w2 = start, w1 = start, last = rd(ID(p, 2)), back = 0, jump = 0;
+    long long first = last;
+    while (w1 - start < 2000000000LL) {
+        long long before = rd(CLOCK_MONOTONIC), c = rd(ID(p, 2)), after = rd(CLOCK_MONOTONIC);
+        if (c < last && last - c > back) back = last - c;
+        if (c - last > 3 * (after - w2) + 1000000 && c - last > jump) jump = c - last;
+        last = c;
+        w2 = w1;
+        w1 = before;
+    }
+    int st;
+    pid_t ended = waitpid(p, &st, WNOHANG);
+    kill(p, SIGKILL);
+    if (ended == 0) waitpid(p, NULL, 0);
+    if (back || jump) printf("  back %lld ns, too far on %lld ns\n", back, jump);
+    CHECK(ended == 0 && first >= 0 && last > first && !back && !jump);
+    return 0;
+}
+
 /* more processes with an armed CPU timer than any fixed table: each still gets its signal, and nobody else's */
 static int t_many(void)
 {
@@ -317,7 +378,7 @@ static int t_many(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *n; int (*f)(void); } c[] = {
-        { "ids", t_ids }, { "tai", t_tai }, { "thread", t_thread }, { "process", t_process }, { "timers", t_timers }, { "many", t_many },
+        { "ids", t_ids }, { "tai", t_tai }, { "thread", t_thread }, { "process", t_process }, { "timers", t_timers }, { "running", t_running }, { "switching", t_switching }, { "many", t_many },
     };
     int bad = 0, n = 0;
     setvbuf(stdout, NULL, _IOLBF, 0);

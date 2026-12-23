@@ -336,7 +336,7 @@ fn group_acct(rq: &runqueue::RunQueue, tgid: Pid) -> ChildAcct {
     for i in rq.thread_slots(tgid) {
         if let Some(t) = rq.get(i) {
             if t.tgid == tgid {
-                a.cpu_ns += t.cpu_ns(); a.sys_ns += t.sys_ns();
+                a.cpu_ns += cpu_ns_now(t); a.sys_ns += t.sys_ns();
                 let (v, iv, _, _) = t.thread_rusage();
                 a.nvcsw += v; a.nivcsw += iv;
             }
@@ -367,7 +367,7 @@ fn exit_acct(rq: &mut runqueue::RunQueue, pid: Pid, is_process: bool) -> ChildAc
     let tgid = t.tgid;
     if is_process || pid == tgid { return group_acct(rq, tgid); }
     let (v, iv, _, _) = t.thread_rusage();
-    let moved = (t.cpu_ns() + t.dead_cpu_ns, t.sys_ns() + t.dead_sys_ns,
+    let moved = (cpu_ns_now(t) + t.dead_cpu_ns, t.sys_ns() + t.dead_sys_ns,
                  ChildAcct { cpu_ns: t.c_cpu_ns, sys_ns: t.c_sys_ns, minflt: t.c_minflt, majflt: t.c_majflt,
                              nvcsw: t.c_nvcsw, nivcsw: t.c_nivcsw, maxrss_kb: t.c_maxrss_kb },
                  (v + t.dead_nvcsw, iv + t.dead_nivcsw));
@@ -7041,19 +7041,43 @@ fn thread_cpu_ns_when(pid: Pid, ok: impl FnOnce(&Task) -> bool) -> u64 {
 /// Cumulative hypervisor steal time of `cpu` in ns (0 without KVM steal time).
 pub fn cpu_steal_ns(cpu: usize) -> u64 { unsafe { arch_steal_ns(cpu) } }
 
-/// `(cpu_ns, sys_ns)` of every live task of a thread group, summed (see
-/// `process_cpu_ns`; `sys_ns` is the in-syscall part, `sysacct`).
+/// CPU nanoseconds of `t` up to now, the stretch it is running included (`slot::cpu_ns_live`). `t` comes from the run
+/// queue, whose guard the caller holds: the slot must not get another task meanwhile.
+fn cpu_ns_now(t: &Task) -> u64 {
+    if t.slot == slot::NO_SLOT { return 0; }
+    slot::cpu_ns_live(t.slot as usize, unsafe { arch_monotonic_ns() }, |c| unsafe { arch_steal_ns(c) })
+}
+
+/// CPU nanoseconds of thread group `tgid` up to now, its reaped threads' included.
+fn group_cpu_now(rq: &runqueue::RunQueue, tgid: Pid) -> u64 {
+    let mut c = rq.find_pid(tgid).map_or(0, |l| l.dead_cpu_ns);
+    for i in rq.thread_slots(tgid) {
+        if let Some(t) = rq.get(i) {
+            if t.tgid == tgid { c = c.saturating_add(cpu_ns_now(t)); }
+        }
+    }
+    c
+}
+
+/// `(cpu_ns, sys_ns)` of every live task of a thread group, summed, up to each one's last switch: the split into
+/// user and system time is known only then (`sys_ns` is the in-syscall part, `sysacct`). For the time up to now see
+/// `process_cpu_ns`.
 pub fn process_cpu_sys_ns(tgid: Pid) -> (u64, u64) { group_cpu_sys(&RUN_QUEUE.lock(), tgid) }
 
-/// `process_cpu_sys_ns` for a pid that may name no process: None then, and for a thread that is not a group's leader.
+/// The CPU time of a pid that may name no process: None then, and for a thread that is not a group's leader. All of it
+/// up to now, or (`user`) that spent in user mode, up to the last switch of each thread.
 /// A zombie nobody has waited for keeps its times, as on Linux.
-pub fn process_clock(tgid: Pid) -> Option<(u64, u64)> {
+pub fn process_clock(tgid: Pid, user: bool) -> Option<u64> {
+    let user_of = |(c, s): (u64, u64)| c.saturating_sub(s);
     let rq = RUN_QUEUE.lock();
-    if let Some(t) = rq.find_pid(tgid) { return if t.tgid == tgid { Some(group_cpu_sys(&rq, tgid)) } else { None }; }
+    if let Some(t) = rq.find_pid(tgid) {
+        if t.tgid != tgid { return None; }
+        return Some(if user { user_of(group_cpu_sys(&rq, tgid)) } else { group_cpu_now(&rq, tgid) });
+    }
     drop(rq);
     let mut hit = None;
     EXIT_LOG.lock().any_pending(|e| { if e.pid == tgid && e.is_process && !e.consumed { hit = Some(e.own_cpu); true } else { false } });
-    hit
+    hit.map(|t| if user { user_of(t) } else { t.0 })
 }
 
 /// CPU nanoseconds of thread `tid` if it is one of group `tgid`: all of them up to now, like `thread_cpu_ns`, or
@@ -7062,7 +7086,7 @@ pub fn thread_clock(tid: Pid, tgid: Pid, user: bool) -> Option<u64> {
     let rq = RUN_QUEUE.lock();
     let t = rq.find_pid(tid).filter(|t| t.tgid == tgid && t.slot != slot::NO_SLOT)?;
     if user { return Some(t.cpu_ns().saturating_sub(t.sys_ns())); }
-    Some(slot::cpu_ns_live(t.slot as usize, unsafe { arch_monotonic_ns() }, |c| unsafe { arch_steal_ns(c) }))
+    Some(cpu_ns_now(t))
 }
 
 /// Who is behind a pid whose CPU time a timer measures.
@@ -7242,13 +7266,12 @@ pub fn thread_cpu_sys_ns(pid: Pid) -> (u64, u64) {
     RUN_QUEUE.lock().find_pid(pid).map(|t| (t.cpu_ns(), t.sys_ns())).unwrap_or((0, 0))
 }
 
-/// CPU nanoseconds consumed by every live task of a thread group. Exited
-/// threads are not folded in (no accounting survives a slot's recycling), so
-/// this is a floor for a group that has lost threads.
+/// CPU nanoseconds consumed by a thread group up to now, the stretches its
+/// threads are running included, as `thread_cpu_ns` counts them for one.
 pub fn process_cpu_ns(tgid: Pid) -> u64 {
     // Reaped threads count too (`dead_cpu_ns`, kept on the leader), as
     // Linux's CLOCK_PROCESS_CPUTIME_ID and `times(2)` count them.
-    process_cpu_sys_ns(tgid).0
+    group_cpu_now(&RUN_QUEUE.lock(), tgid)
 }
 
 /// When process `tgid` was created, in `monotonic_ns()` nanoseconds: its
