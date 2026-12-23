@@ -4334,6 +4334,45 @@ fn ring_ident(ring: usize) -> RingIdent {
     (r.fifo, r.fifo_port, (r.meta.mode, r.meta.uid, r.meta.gid))
 }
 
+/// fchmod (`Ok`) or fchown (`Err`, `u32::MAX` leaves the owner or the group) of the open pipe or FIFO `ring`. A FIFO's inode is
+/// changed, whatever name it has now; a pipe, or a FIFO that is gone from its file system, has its owner and mode in the ring.
+fn ring_change(pid: u32, ring: usize, to: Result<u32, (u32, u32)>) -> Message {
+    let (fifo, port, _) = ring_ident(ring);
+    let cred = cred_of(pid);
+    if fifo != 0 {
+        let id = fifo & !(1 << 63);
+        let done = if port == TMPFS_SB {
+            let mut tmp = TMP_FILES.lock();
+            let i = tmp.iter().position(|e| e.in_use() && e.is_fifo && e.serial == id);
+            i.map(|i| {
+                let r = match to { Ok(mode) => tmp_chmod(&mut tmp, i, &cred, mode), Err((u, g)) => apply_chown(&mut tmp, i, &cred, u, g) };
+                (reply_val(&r), Some(tmp_meta(&tmp[i])))
+            })
+        } else {
+            fscore::serve::get(port).and_then(|sv| Some((sv.fifo_change(&FSCORE_HOST, id, pid, to)?, sv.fifo_meta(&FSCORE_HOST, id))))
+        };
+        if let Some((r, now)) = done {
+            if let Some(now) = now { PIPE_RINGS.lock()[ring].meta = now; }
+            return make_reply(r);
+        }
+    }
+    let mut rings = PIPE_RINGS.lock();
+    let m = &mut rings[ring].meta;
+    match to {
+        Ok(mode) => {
+            if cred.euid != m.uid && !cred.cap_inode(xattr::CAP_FOWNER, m.uid, m.gid) { return err_reply(-1); } // EPERM
+            m.mode = m.mode & !0o7777 | xattr::chmod_filter_mode_c(&cred, m, mode) as u16 & 0o7777;
+        }
+        Err((uid, gid)) => {
+            if !chown_ok(&cred, m.uid, m.gid, uid, gid) { return err_reply(-1); } // EPERM
+            if uid != u32::MAX { m.uid = uid; }
+            if gid != u32::MAX { m.gid = gid; }
+            m.mode &= if m.mode & 0o2010 == 0o2010 { !0o6000 } else { !0o4000 };
+        }
+    }
+    ok_reply()
+}
+
 /// May `pid` open the pipe or FIFO `who` with the rights `want`? A FIFO is asked by its inode, with the mode and ACL it has now.
 fn ring_may(pid: u32, who: &RingIdent, want: u8) -> bool {
     let (fifo, port, (mode, uid, gid)) = *who;
@@ -19004,6 +19043,15 @@ fn handle_rmdir(pid: u32, path_ptr: usize) -> Message {
 /// no special handling — `path_args` has already resolved (or deliberately not
 /// resolved) the path by the time we get here — but the mounted branch must
 /// forward the distinction, since the server does its own lookup.
+fn tmp_chmod(tmp: &mut TmpPool, owner: usize, cred: &xattr::Cred, mode: u32) -> Message {
+    let om = tmp_meta(&tmp[owner]);
+    if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
+    let mode = xattr::chmod_filter_mode_c(cred, &om, mode);
+    if let Err(e) = tmp_acl_chmod_sync(tmp, owner, mode) { return err_reply(e); }
+    tmp[owner].mode = mode & 0o7777;
+    tmp_touch_ctime(&mut tmp[owner]);
+    ok_reply()
+}
 fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool, seen: &SetAttr) -> Message {
     let (pbuf, plen) = match read_cstr_raw(path_ptr) { Some(r) => r, None => return err_reply(-14) };
     let raw = &pbuf[..plen];
@@ -19025,12 +19073,7 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool, seen: &SetAt
                 let owner = tmp_owner(&tmp, idx);
                 let om = tmp_meta(&tmp[owner]);
                 if !as_seen(seen, &om) { return err_reply(-11); }
-                if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
-                let mode = xattr::chmod_filter_mode_c(&cred, &om, mode);
-                if let Err(e) = tmp_acl_chmod_sync(&mut tmp, owner, mode) { return err_reply(e); }
-                tmp[owner].mode = mode & 0o7777;
-                tmp_touch_ctime(&mut tmp[owner]);
-                ok_reply()
+                tmp_chmod(&mut tmp, owner, &cred, mode)
             }
             None => err_reply(-2), // ENOENT
         };
@@ -19110,13 +19153,7 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
             let owner = tmp_owner(&tmp, idx);
-            let om = tmp_meta(&tmp[owner]);
-            if cred.euid != om.uid && !cred.cap_inode(xattr::CAP_FOWNER, om.uid, om.gid) { return err_reply(-1); } // EPERM
-            let mode = xattr::chmod_filter_mode_c(&cred, &om, mode);
-            if let Err(e) = tmp_acl_chmod_sync(&mut tmp, owner, mode) { return err_reply(e); }
-            tmp[owner].mode = mode & 0o7777;
-            tmp_touch_ctime(&mut tmp[owner]);
-            ok_reply()
+            tmp_chmod(&mut tmp, owner, &cred, mode)
         }
         VnodeKind::MountedFile { port, file_id } => {
             let mut proxy = Message::empty();
@@ -19128,20 +19165,7 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 => {
             pts_chmod(pid, pair as usize, mode)
         }
-        // A named-FIFO descriptor changes the FIFO inode's mode, not the anonymous ring's.
-        VnodeKind::Pipe { ring, .. } => {
-            match fifo_ring_path(ring) {
-                Some(p) => handle_chmod(pid, p.as_ptr() as usize, mode, true, &SetAttr::default()),
-                None => {
-                    let cred = cred_of(pid);
-                    let mut rings = PIPE_RINGS.lock();
-                    let m = &mut rings[ring].meta;
-                    if cred.euid != m.uid && !cred.cap_inode(xattr::CAP_FOWNER, m.uid, m.gid) { return err_reply(-1); } // EPERM
-                    m.mode = xattr::chmod_filter_mode_c(&cred, m, mode) as u16 & 0o7777;
-                    ok_reply()
-                }
-            }
-        }
+        VnodeKind::Pipe { ring, .. } => ring_change(pid, ring, Ok(mode)),
         _ => err_reply(-1), // EPERM — devices/RAMFS have fixed, root-owned modes
     }
 }
@@ -19205,16 +19229,7 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
             pts_chown(pid, pair as usize, uid, gid)
         }
         // A pipe can be given to another user, who may then open it again through /proc/self/fd.
-        VnodeKind::Pipe { ring, .. } if fifo_ring_path(ring).is_none() => {
-            let cred = cred_of(pid);
-            let mut rings = PIPE_RINGS.lock();
-            let m = &mut rings[ring].meta;
-            if !chown_ok(&cred, m.uid, m.gid, uid, gid) { return err_reply(-1); } // EPERM
-            if uid != u32::MAX { m.uid = uid; }
-            if gid != u32::MAX { m.gid = gid; }
-            m.mode &= if m.mode & 0o2010 == 0o2010 { !0o6000 } else { !0o4000 };
-            ok_reply()
-        }
+        VnodeKind::Pipe { ring, .. } => ring_change(pid, ring, Err((uid, gid))),
         _ => err_reply(-1),
     }
 }

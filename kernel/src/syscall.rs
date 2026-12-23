@@ -10553,6 +10553,13 @@ fn proc_own_deleted_fd(ns_path: &[u8]) -> Option<usize> {
     if host.ends_with(b" (deleted)") { Some(h) } else { None }
 }
 
+/// `/proc/<own>/fd/N` naming a pipe or FIFO: its VFS handle. chmod and chown change its inode (fchmod / fchown).
+fn proc_own_pipe_fd(ns_path: &[u8]) -> Option<usize> {
+    let (fd, below) = proc_own_fd(ns_path)?;
+    if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
+    matches!(vfs::vfs_get_node_kind(current_pid(), fd), Some(vfs::VnodeKind::Pipe { .. })).then(|| fd_handle(fd))
+}
+
 fn proc_own_tmp_inode_fd(ns_path: &[u8]) -> Option<usize> {
     let (fd, below) = proc_own_fd(ns_path)?;
     if !below.is_empty() || fd >= net_server::SOCK_FD_BASE { return None; }
@@ -13514,6 +13521,9 @@ fn sys_fchmodat(dirfd: usize, path_ptr: usize, mode: usize, flags: usize) -> isi
         if let Some(h) = proc_own_tmpfs_dir_fd(path.ns_bytes()) {
             return sys_fchmod(h, mode);
         }
+        if let Some(h) = proc_own_pipe_fd(path.ns_bytes()) {
+            return sys_fchmod(h, mode);
+        }
         if let Some(fd) = proc_own_anon_fd(path.ns_bytes()) {
             let mut kb = [0u64; STAT_SIZE.div_ceil(8)];
             let r = fstat_into(fd, kb.as_mut_ptr() as usize, false);
@@ -13731,7 +13741,7 @@ fn sys_fchownat(dirfd: usize, path_ptr: usize, uid: usize, gid: usize, flags: us
     }
     let path = match resolve_at_path(dirfd, path_ptr) { Ok(p) => p, Err(e) => return e };
     if flags & AT_SYMLINK_NOFOLLOW == 0 {
-        if let Some(h) = proc_own_tmp_inode_fd(path.ns_bytes()) {
+        if let Some(h) = proc_own_pipe_fd(path.ns_bytes()).or_else(|| proc_own_tmp_inode_fd(path.ns_bytes())) {
             return fchown_kids(h, uid, gid);
         }
     }

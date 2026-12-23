@@ -156,10 +156,60 @@ impl Serve {
         }
     }
 
+    /// The file handle of an open-descriptor argument (not of a path, `pth`).
+    fn fh_arg(&self, msg: &Message, pth: bool) -> Option<Fh> { if pth { None } else { self.file_info(arg(msg, 0)).map(|t| t.2) } }
+    fn chmod_node(&self, host: &dyn Host, n: &Node, fh: Option<Fh>, mode: u32, c: &xattr::Cred, cx: &Cx) -> Result<i64, Wr> {
+        self.owner_or_root(c, n)?;
+        // S_ISGID needs membership of the file's group (or CAP_FSETID).
+        let mode = xattr::chmod_filter_mode_c(c, &fm(&n.v), mode & 0o7777);
+        self.setattr_node_fh(host, n, fh, &self.checked(SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &n.v), cx)
+    }
+    /// `u32::MAX` leaves the owner or the group.
+    fn chown_node(&self, host: &dyn Host, n: &Node, fh: Option<Fh>, (u, g): (u32, u32), c: &xattr::Cred, cx: &Cx) -> Result<i64, Wr> {
+        let mut m = 0;
+        if u != u32::MAX { m |= sa::UID; }
+        if g != u32::MAX { m |= sa::GID; }
+        if m == 0 { return Ok(0); }
+        if !self.noperm && !c.cap_inode(xattr::CAP_CHOWN, n.v.attr.uid, n.v.attr.gid) {
+            let uid_ok = u == u32::MAX || u == n.v.attr.uid;
+            let gid_ok = g == u32::MAX || c.in_group(g) || g == n.v.attr.gid;
+            if !(c.euid == n.v.attr.uid && uid_ok && gid_ok) { return Err(Wr::E(EPERM)); }
+        }
+        // chown drops S_ISUID, and S_ISGID when group-executable (Linux chown_common), on non-directories.
+        let mut mode = 0;
+        if !n.v.attr.is_dir() {
+            let cur = n.v.attr.mode & 0o7777;
+            let mut k = cur & 0o4000;
+            if cur & 0o2010 == 0o2010 { k |= 0o2000; }
+            if k != 0 { m |= sa::MODE; mode = cur & !k; }
+            // The file capabilities go too, and first: a failure in between leaves the old owner without them, never
+            // the new one with them (Linux `notify_change`).
+            if self.fs.xattr_get(Ino(n.ino), XattrNs::Security, b"capability", &mut Vec::new()).is_ok() {
+                let r = self.fs.xattr_change(Ino(n.ino), XattrNs::Security, b"capability", None, 0, &self.checked(SetAttr::default(), &n.v));
+                self.drop_inode(n.ino);
+                match r { Err(e) if e != ENODATA => return Err(Wr::E(e)), _ => {} }
+            }
+        }
+        self.setattr_node_fh(host, n, fh, &self.checked(SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, &n.v), cx)
+    }
+    /// fchmod (`Ok`) or fchown (`Err`) by `pid` of the FIFO whose open was answered with `payload`. None: the inode is gone.
+    pub fn fifo_change(&self, host: &dyn Host, payload: u64, pid: u32, to: Result<u32, (u32, u32)>) -> Option<i64> {
+        self.fifo_node(host, payload)?;
+        let c = host.cred(pid);
+        let cx = super::mkcx(pid, &c);
+        Some(match self.retry_same(&SetAttr::default(), || {
+            let n = self.fifo_node(host, payload).ok_or(Wr::E(ESTALE))?;
+            match to { Ok(mode) => self.chmod_node(host, &n, None, mode, &c, &cx), Err(own) => self.chown_node(host, &n, None, own, &c, &cx) }
+        }) {
+            Ok(v) => v,
+            Err(Wr::E(e)) => e.neg(),
+            Err(Wr::Redirect) => EIO.neg(),
+        })
+    }
+
     /// `setattr_node` for a path (`pth`) or open-descriptor argument: the descriptor's handle goes along (FUSE FATTR_FH).
     fn setattr_node_arg(&self, host: &dyn Host, msg: &Message, pth: bool, n: &Node, sa: &SetAttr, cx: &Cx) -> Result<i64, Wr> {
-        let fh = if pth { None } else { self.file_info(arg(msg, 0)).map(|t| t.2) };
-        self.setattr_node_fh(host, n, fh, sa, cx)
+        self.setattr_node_fh(host, n, self.fh_arg(msg, pth), sa, cx)
     }
     fn setattr_node_fh(&self, host: &dyn Host, n: &Node, fh: Option<Fh>, sa: &SetAttr, cx: &Cx) -> Result<i64, Wr> {
         let _ = host;
@@ -400,40 +450,12 @@ impl Serve {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FCHMOD, msg.tag == VFS_CHMOD)?;
                 if msg.tag != VFS_FCHMOD { Self::as_seen(msg, &n)?; }
                 if msg.tag == VFS_LCHMOD && n.v.attr.kind() == S_IFLNK { return Err(Wr::E(EOPNOTSUPP)); }
-                self.owner_or_root(c, &n)?;
-                // S_ISGID needs membership of the file's group (or CAP_FSETID).
-                let mode = xattr::chmod_filter_mode_c(c, &fm(&n.v), a(1) as u32 & 0o7777);
-                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHMOD, &n, &self.checked(SetAttr { mask: sa::MODE, mode, ..SetAttr::default() }, &n.v), cx)
+                self.chmod_node(host, &n, self.fh_arg(msg, msg.tag != VFS_FCHMOD), a(1) as u32, c, cx)
             }),
             VFS_CHOWN | VFS_LCHOWN | VFS_FCHOWN => self.retry_same(&seen(msg), || {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FCHOWN, msg.tag == VFS_CHOWN)?;
                 if msg.tag != VFS_FCHOWN { Self::as_seen(msg, &n)?; }
-                let (u, g) = (a(1) as u32, a(2) as u32);
-                let mut m = 0;
-                if u != u32::MAX { m |= sa::UID; }
-                if g != u32::MAX { m |= sa::GID; }
-                if m == 0 { return Ok(0); }
-                if !self.noperm && !c.cap_inode(xattr::CAP_CHOWN, n.v.attr.uid, n.v.attr.gid) {
-                    let uid_ok = u == u32::MAX || u == n.v.attr.uid;
-                    let gid_ok = g == u32::MAX || c.in_group(g) || g == n.v.attr.gid;
-                    if !(c.euid == n.v.attr.uid && uid_ok && gid_ok) { return Err(Wr::E(EPERM)); }
-                }
-                // chown drops S_ISUID, and S_ISGID when group-executable (Linux chown_common), on non-directories.
-                let mut mode = 0;
-                if !n.v.attr.is_dir() {
-                    let cur = n.v.attr.mode & 0o7777;
-                    let mut k = cur & 0o4000;
-                    if cur & 0o2010 == 0o2010 { k |= 0o2000; }
-                    if k != 0 { m |= sa::MODE; mode = cur & !k; }
-                    // The file capabilities go too, and first: a failure in between leaves the old owner without them, never
-                    // the new one with them (Linux `notify_change`).
-                    if self.fs.xattr_get(Ino(n.ino), XattrNs::Security, b"capability", &mut Vec::new()).is_ok() {
-                        let r = self.fs.xattr_remove(Ino(n.ino), XattrNs::Security, b"capability");
-                        self.drop_inode(n.ino);
-                        match r { Err(e) if e != ENODATA => return Err(Wr::E(e)), _ => {} }
-                    }
-                }
-                self.setattr_node_arg(host, msg, msg.tag != VFS_FCHOWN, &n, &self.checked(SetAttr { mask: m, mode, uid: u, gid: g, ..SetAttr::default() }, &n.v), cx)
+                self.chown_node(host, &n, self.fh_arg(msg, msg.tag != VFS_FCHOWN), (a(1) as u32, a(2) as u32), c, cx)
             }),
             VFS_UTIMENS | VFS_LUTIMENS | VFS_FUTIMENS => self.retry_same(&seen(msg), || {
                 let n = self.target(host, msg, c, cx, msg.tag != VFS_FUTIMENS, msg.tag == VFS_UTIMENS)?;
