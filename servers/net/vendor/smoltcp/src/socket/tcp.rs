@@ -25,6 +25,9 @@ fn stat(i: usize) { RECOVERY_STATS[i].fetch_add(1, AtomicOrdering::Relaxed); }
 /// send SACK blocks only on passive ones (the behaviour before active-open SACK
 /// was recorded), 2 = full SACK (default).
 pub static SACK_MODE: AtomicU8 = AtomicU8::new(2);
+/// LEANDROS: a peer cannot make us send smaller segments than this (Linux
+/// net.ipv4.tcp_min_snd_mss).
+const MIN_REMOTE_MSS: usize = 48;
 fn sack_mode() -> u8 { SACK_MODE.load(AtomicOrdering::Relaxed) }
 /// LEANDROS: congestion-control knobs, set once by netd from the kernel
 /// command line: `tcp.cc=none|reno|cubic` (0/1/2, default 2), `tcp.iw` (segments),
@@ -2159,7 +2162,7 @@ impl<'a> Socket<'a> {
                 let (lp, rp) = self.tuple.map(|t| (t.local.port, t.remote.port)).unwrap_or((0, 0));
                 let h = SYN_HEAD.load(AtomicOrdering::Relaxed);
                 let e = &SYN_RING[h % 32];
-                let delta = (repr.seq_number - rcv_nxt) as i32;
+                let delta = repr.seq_number.0.wrapping_sub(rcv_nxt.0);
                 e[0].store((self.state as u64) | ((lp as u64) << 8) | ((rp as u64) << 24), AtomicOrdering::Relaxed);
                 e[1].store((delta as u32 as u64) | ((self.rx_buffer.len() as u64) << 32), AtomicOrdering::Relaxed);
                 e[2].store((diag_now - self.diag_born_ms) as u64, AtomicOrdering::Relaxed);
@@ -2476,7 +2479,7 @@ impl<'a> Socket<'a> {
                         tcp_trace!("received SYNACK with zero MSS, ignoring");
                         return None;
                     }
-                    self.remote_mss = max_seg_size as usize
+                    self.remote_mss = (max_seg_size as usize).max(MIN_REMOTE_MSS)
                 }
 
                 let (local, remote) = (
@@ -2521,7 +2524,7 @@ impl<'a> Socket<'a> {
                         tcp_trace!("received SYNACK with zero MSS, ignoring");
                         return None;
                     }
-                    self.remote_mss = max_seg_size as usize;
+                    self.remote_mss = (max_seg_size as usize).max(MIN_REMOTE_MSS);
                 }
 
                 self.remote_seq_no = repr.seq_number + 1;
