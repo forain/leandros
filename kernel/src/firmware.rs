@@ -32,7 +32,7 @@ fn root_port() -> Option<u32> {
 struct FwFile { port: u32, id: u64 }
 
 impl Drop for FwFile {
-    fn drop(&mut self) { f2fs_server::close_by_port(self.port, self.id) }
+    fn drop(&mut self) { crate::f2fsfs::close_by_port(self.port, self.id) }
 }
 
 fn open(path: &str) -> Result<FwFile, i32> {
@@ -71,7 +71,7 @@ fn read(path: &str, sink: &mut dyn FnMut(u64, &[u8]) -> bool) -> Result<u64, i32
     let mut off = 0u64;
     while off < total {
         let want = ((total - off) as usize).min(buf.len());
-        let n = f2fs_server::pread_by_port(fh.port, fh.id, buf.as_mut_ptr(), want, off);
+        let n = crate::f2fsfs::pread_by_port(fh.port, fh.id, buf.as_mut_ptr(), want, off);
         if n < 0 { return Err(n as i32); }
         if n == 0 { return Err(EIO); }
         if !sink(off, &buf[..n as usize]) { return Ok(off + n as u64); }

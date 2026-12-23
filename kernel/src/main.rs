@@ -38,6 +38,7 @@ mod kexec;
 mod direct_hhdm;
 mod netwatch;
 mod tryboot;
+mod f2fsfs;
 mod fstype;
 mod fsdetach;
 mod loopdisk;

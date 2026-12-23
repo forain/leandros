@@ -11,10 +11,10 @@ path = "src/main.rs"
 # Target Raspberry Pi 5 (BCM2712 + RP1).
 # Propagates to arch-aarch64 (MMIO addresses) and drivers/f2fs-server
 # (selects the sdhci SD-card driver as drivers::blkdev instead of virtio_blk).
-rpi5 = ["arch-aarch64/rpi5", "drivers/rpi5", "f2fs-server/rpi5"]
+rpi5 = ["arch-aarch64/rpi5", "drivers/rpi5", "f2fs-server?/rpi5"]
 # Target QEMU's -M raspi4b machine — testable stepping stone for the sdhci
 # driver (see drivers/src/sdhci.rs). Not a hardware target.
-raspi4b = ["arch-aarch64/raspi4b", "drivers/raspi4b", "f2fs-server/raspi4b"]
+raspi4b = ["arch-aarch64/raspi4b", "drivers/raspi4b", "f2fs-server?/raspi4b"]
 # Verbose xHCI tracing + boot-time USB mass-storage self-test.
 usb-debug = ["drivers/usb-debug"]
 # NVIDIA GPUs via NVIDIA's open-gpu-kernel-modules resource manager linked in
@@ -96,6 +96,8 @@ drv-virtio-snd = ["drivers/virtio-snd"]
 drv-bt = []
 mod-bt = ["usb/bt-module"]
 drv-hdmi-audio = ["drivers/hdmi-audio"]
+# F2FS. CONFIG_F2FS_FS=y; the rest of the kernel reaches it through src/f2fsfs.rs.
+drv-f2fs-fs = ["dep:f2fs-server", "sysfs-server/f2fs"]
 # Read-only XFS server (lane xfsrosrv). CONFIG_XFS_FS=y; =m builds modules/xfs instead (mod-xfs-fs).
 drv-xfs-fs = ["dep:xfs-server"]
 mod-xfs-fs = []
@@ -141,7 +143,7 @@ sysfs-server = { path = "../servers/sysfs" }
 procfs-server = { path = "../servers/procfs" }
 drm-server = { path = "../servers/drm" }
 pipewire-server = { path = "../servers/pipewire" }
-f2fs-server = { path = "../servers/f2fs" }
+f2fs-server = { path = "../servers/f2fs", optional = true }
 fscore      = { path = "../servers/fscore", default-features = false, features = ["kernel", "kstore"] }
 xfs-server  = { path = "../servers/xfs", optional = true }
 fat-server  = { path = "../servers/fat", optional = true }

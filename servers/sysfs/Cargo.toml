@@ -8,12 +8,16 @@ edition.workspace = true
 [lib]
 crate-type = ["rlib"]
 
+[features]
+# /sys/fs/f2fs (CONFIG_F2FS_FS=y).
+f2fs = ["dep:f2fs-server"]
+
 [dependencies]
 ipc        = { path = "../../ipc" }
 sched      = { path = "../../sched" }
 spin       = "0.9"
 vfs-server = { path = "../vfs" }
 tty-server = { path = "../tty" }
-f2fs-server = { path = "../f2fs" }
+f2fs-server = { path = "../f2fs", optional = true }
 fscore     = { path = "../fscore", features = ["kernel"] }
 boot       = { path = "../../boot" }

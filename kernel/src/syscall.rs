@@ -565,13 +565,15 @@ fn exec_file_wfault_around(cap: usize) -> bool {
 }
 
 /// Number of program images held open on the mount on `port`.
+#[cfg(feature = "drv-f2fs-fs")]
 fn exec_files_on_port(port: u32) -> usize { EXEC_FILES.lock().iter().flatten().filter(|e| e.port == port).count() }
 
 /// Can somebody still write to the volume on `port`: a file open for writing (through any of its mounts), a shared
 /// mapping of a file opened for writing, a deleted file still in use. Linux refuses to remount it read-only then
 /// (`sb_prepare_remount_readonly`). Takes address spaces: no filesystem lock held.
+#[cfg(feature = "drv-f2fs-fs")]
 fn f2fs_has_writers(port: u32) -> bool {
-    fscore::serve::get(port).map_or(false, |s| s.open_writers() > 0) || mapped_for_write(|e| e.port == port) || f2fs_server::has_held_orphans(port)
+    fscore::serve::get(port).map_or(false, |s| s.open_writers() > 0) || mapped_for_write(|e| e.port == port) || crate::f2fsfs::has_held_orphans(port)
 }
 
 /// Is a file whose registry entry `sel` accepts mapped shared from a descriptor that could write? Takes address spaces.
@@ -605,6 +607,7 @@ pub(crate) fn mapped_in_ns(first: u32, n: u32) -> bool {
 fn via_word(mnt: (u16, u32)) -> u64 { (mnt.0 as u64) << 32 | mnt.1 as u64 }
 
 /// Is a file of the f2fs volume on `port` mapped that was not opened through one of its further mounts (ns-0 ids `further`)?
+#[cfg(feature = "drv-f2fs-fs")]
 fn mmap_files_of_first_mount(port: u32, further: &[u32]) -> bool {
     MMAP_FILES.lock().v.iter().flatten().any(|e| e.port == port && !(e.via.mnt.0 == u16::MAX && further.contains(&e.via.mnt.1)))
 }
@@ -4273,7 +4276,7 @@ fn sys_msync(addr: usize, len: usize, flags: usize) -> isize {
             // MS_ASYNC starts nothing, as on Linux.
             if flags & MS_SYNC != 0 { sv.msync(ino).map_or_else(|e| e.neg() as isize, |_| 0) } else { 0 }
         } else {
-            f2fs_server::pcache_msync(key, flags & MS_SYNC != 0)
+            crate::f2fsfs::pcache_msync(key, flags & MS_SYNC != 0)
         };
         if r < 0 { rc = r; }
     }
@@ -12433,6 +12436,7 @@ fn do_mount(
         // A further mount of an f2fs volume (lane f2fsdblmnt2): the read-only state belongs to the shared instance, the other
         // flags to this mount. Asked by the name the caller sees: `t` is where the volume's first mount stands.
         // (MS_REMOUNT | MS_BIND changes the flags of this mount alone, above.)
+        #[cfg(feature = "drv-f2fs-fs")]
         {
             let inst = vfs::alias::f2fs_source_at(alias_mp)
                 .and_then(|(src, dev)| vfs::mounts().find(|e| e.prefix.as_bytes() == &src[..] && e.device.as_bytes() == &dev[..]));
@@ -12621,7 +12625,7 @@ fn do_mount(
 fn covers_shared_volume(target: &KPath) -> bool {
     let Ok(t) = core::str::from_utf8(target.bytes()) else { return false };
     let t = if t.len() > 1 { t.trim_end_matches('/') } else { t };
-    vfs::top_mount_at(t).is_some_and(|e| e.fstype == "f2fs" && f2fs_server::has_other_mounts(e.prefix, e.port))
+    vfs::top_mount_at(t).is_some_and(|e| e.fstype == "f2fs" && crate::f2fsfs::has_other_mounts(e.prefix, e.port))
 }
 
 /// The decoded arguments of a mount(2) handed to a type's `mount` entry point.
@@ -12697,7 +12701,7 @@ pub(crate) fn mount_fuse(c: &MountCall<'_>) -> isize {
     let mut _claim = None;
     let dev = if c.fstype == "fuseblk" || c.fstype.starts_with("fuseblk.") {
         let d = match blk_mount_args(c, any_dev) { Ok((d, _, _, c)) => { _claim = Some(c); d } Err(e) => return e };
-        if f2fs_server::dev_mounted(d) || f2fs_server::dev_detached(d) || crate::fstype::dev_mounted(d) { return -16; } // EBUSY
+        if crate::f2fsfs::dev_mounted(d) || crate::f2fsfs::dev_detached(d) || crate::fstype::dev_mounted(d) { return -16; } // EBUSY
         Some(d)
     } else { None };
     sys_mount_fuse(c.source, c.target.bytes(), c.fstype, c.flags, c.data, c.ex, dev)
@@ -13483,30 +13487,31 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
     }
 }
 
+#[cfg(feature = "drv-f2fs-fs")]
 pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     // A mount is made whole or not at all, also when the process is killed meanwhile.
     let _finish = sched::ksync::MustFinish::new();
     let (dev_idx, read_only, mount_point, _claim) = match blk_mount_args(c, drivers::blkdev::has_f2fs) { Ok(x) => x, Err(e) => return e };
     let f2fs_data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
     // a lazily unmounted volume still holds the device, or another type has it (fuseblk takes any)
-    if f2fs_server::dev_detached(dev_idx) || crate::fstype::dev_mounted(dev_idx) { return -16; }
+    if crate::f2fsfs::dev_detached(dev_idx) || crate::fstype::dev_mounted(dev_idx) { return -16; }
     // One volume, one instance (Linux get_tree_bdev reuses the superblock): a second mount of a mounted device with the
     // same read-only state shows the same instance at the new mount point; the opposite state is EBUSY. The decision
     // and the attachment are made under the f2fs mount-table lock.
     let data = core::str::from_utf8(&f2fs_data).unwrap_or("");
-    if f2fs_server::dev_mounted(dev_idx) {
+    if crate::f2fsfs::dev_mounted(dev_idx) {
         match kpath_is_dir(c.target) { Ok(true) => {} Ok(false) => return -20, Err(e) => return e }
     }
-    match f2fs_server::mount_shared(dev_idx, mount_point, c.target.ns_bytes(), vfs::MountFlags { rdonly: read_only, ..vfs::MountFlags::from_ms(c.flags) }, data) {
-        f2fs_server::MountRes::New(port) => { new_mount_extras(port, c.flags); 0 }
-        f2fs_server::MountRes::Attached => {
+    match crate::f2fsfs::mount_shared(dev_idx, mount_point, c.target.ns_bytes(), vfs::MountFlags { rdonly: read_only, ..vfs::MountFlags::from_ms(c.flags) }, data) {
+        crate::f2fsfs::MountRes::New(port) => { new_mount_extras(port, c.flags); 0 }
+        crate::f2fsfs::MountRes::Attached => {
             // The further mount's own flags (its nosuid is set with the attachment).
             let fl = ns0_mnt_flags(c.flags & !1 | read_only as usize);
             if fl != 0 { vfs::alias::set_flags(c.target.ns_bytes(), fl); }
             0
         }
-        f2fs_server::MountRes::Busy => -16, // EBUSY
-        f2fs_server::MountRes::Failed(e) => e,
+        crate::f2fsfs::MountRes::Busy => -16, // EBUSY
+        crate::f2fsfs::MountRes::Failed(e) => e,
     }
 }
 
@@ -14443,8 +14448,10 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
 }
 
 /// What keeps an f2fs volume from a plain umount, checked in the order the umount cares about.
+#[cfg(feature = "drv-f2fs-fs")]
 enum MountHolder { File, Mapping, Overlay, Cwd(u32), Root(u32) }
 
+#[cfg(feature = "drv-f2fs-fs")]
 fn f2fs_holder(port: u32, target: &str) -> Option<MountHolder> {
     drain_map_holds();
     let t = target.trim_end_matches('/').as_bytes(); // "/" -> "": every cwd/root is below it
@@ -14457,6 +14464,7 @@ fn f2fs_holder(port: u32, target: &str) -> Option<MountHolder> {
 
 /// One log line naming what made a plain umount EBUSY (a holder may be gone before anybody can look in /proc).
 /// At most one a second.
+#[cfg(feature = "drv-f2fs-fs")]
 fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
     use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -14528,12 +14536,14 @@ fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
 /// opened (`Serve::end_opens`): an open meanwhile waits for how the umount ends.
 /// MNT_FORCE does not skip the check (a deleted file that is still open would lose its blocks); it only lets a volume go whose
 /// dirty pages cannot be written any more.
+#[cfg(feature = "drv-f2fs-fs")]
 pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize> {
     for _ in 0..8 { if let Some(r) = umount_f2fs_once(target_str, umount_flags, false) { return r; } }
     umount_f2fs_once(target_str, umount_flags, true).flatten()
 }
 
 /// None: MNT_DETACH found no user, but one came before the teardown: look again (not with `last`).
+#[cfg(feature = "drv-f2fs-fs")]
 fn umount_f2fs_once(target_str: &str, umount_flags: usize, last: bool) -> Option<Option<isize>> {
     // The mount on top of the name, for every step below: other mounts may stand under it.
     let port = vfs::top_mount_at(target_str).filter(|e| e.fstype == "f2fs");
@@ -14545,7 +14555,7 @@ fn umount_f2fs_once(target_str: &str, umount_flags: usize, last: bool) -> Option
     let left = || if let Some(p) = vfs::mount_prefix_by_port(port) {
         vfs::inotify_mount_moved(target_str.as_bytes(), p.as_bytes());
     };
-    if f2fs_server::has_other_mounts(target_str, port) {
+    if crate::f2fsfs::has_other_mounts(target_str, port) {
         if plain {
             let t = target_str.trim_end_matches('/');
             let mns = sched::current_mntns();
@@ -14556,7 +14566,7 @@ fn umount_f2fs_once(target_str: &str, umount_flags: usize, last: bool) -> Option
             let others = further.iter().map(|&id| vfs::alias::open_refs(id)).sum::<usize>() + exec_files_on_port(port);
             if fscore::serve::get(port).map_or(0, |s| s.open_files()) > others || mmap_files_of_first_mount(port, &further) { return Some(Some(-16)); }
         }
-        if let Some(r) = f2fs_server::leave_shared(target_str, port) {
+        if let Some(r) = crate::f2fsfs::leave_shared(target_str, port) {
             if r == 0 { left(); }
             return Some(Some(r));
         }
@@ -14577,8 +14587,8 @@ fn umount_f2fs_once(target_str: &str, umount_flags: usize, last: bool) -> Option
             return Some(Some(0));
         }
         // detach_rekey refuses when an alias joined meanwhile: leave the shared instance, never tear it down.
-        if f2fs_server::has_other_mounts(target_str, port) {
-            let r = f2fs_server::leave_shared(target_str, port).unwrap_or(-16);
+        if crate::f2fsfs::has_other_mounts(target_str, port) {
+            let r = crate::f2fsfs::leave_shared(target_str, port).unwrap_or(-16);
             if r == 0 { left(); }
             return Some(Some(r));
         }
@@ -14591,7 +14601,7 @@ fn umount_f2fs_once(target_str: &str, umount_flags: usize, last: bool) -> Option
     let again = || if let Some(s) = &sv { s.opens_again(); };
     let (mut ended, mut _run) = (false, None);
     for _ in 0..4 {
-        if !f2fs_server::flush_all(port) && !force { return Some(Some(-5)); }
+        if !crate::f2fsfs::flush_all(port) && !force { return Some(Some(-5)); }
         // A holder that appeared during the (sleeping) flush: still EBUSY, nothing torn down.
         if plain && busy() { return Some(Some(-16)); }
         if dirty() { continue; }
@@ -14611,7 +14621,7 @@ fn umount_f2fs_once(target_str: &str, umount_flags: usize, last: bool) -> Option
         if !ended && target_str != "/" && !last { return None; }
         if ended && plain && (mmap_files_on_port(port) || dirty() && !force) { again(); return Some(Some(-16)); }
     }
-    let r = f2fs_server::unmount_ex(target_str, port);
+    let r = crate::f2fsfs::unmount_ex(target_str, port);
     if r != Some(0) { again(); }
     Some(match r {
         Some(0) => {
@@ -14637,6 +14647,7 @@ pub(crate) fn reconf_tmpfs(prefix: &str, data: &dyn Fn() -> Result<alloc::string
     Some(memfs_server::reconfigure(prefix, &ds))
 }
 
+#[cfg(feature = "drv-f2fs-fs")]
 pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<usize>, data: &dyn Fn() -> Result<alloc::string::String, isize>) -> Option<isize> {
     // `f2fs_owner=check|repair` (lane f2fsowner): scan the volume's NAT owners, on the read-write side of the switch
     // (a repair of a read-only mount is EROFS). Host CAP_SYS_ADMIN, whichever remount path led here.
@@ -14659,10 +14670,10 @@ pub(crate) fn remount_f2fs(_prefix: &str, port: u32, ro: bool, _flags: Option<us
         }
     }
     if owner.is_some() && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return Some(-1); }
-    let scan = || owner.map_or(0, |repair| f2fs_server::owner_scan_by_port(port, repair) as isize);
+    let scan = || owner.map_or(0, |repair| crate::f2fsfs::owner_scan_by_port(port, repair) as isize);
     let writers = || f2fs_has_writers(port);
     let busy: Option<&dyn Fn() -> bool> = if force { None } else { Some(&writers) };
-    let switch = || f2fs_server::remount_by_port(port, ro, busy) as isize;
+    let switch = || crate::f2fsfs::remount_by_port(port, ro, busy) as isize;
     Some(if ro { match scan() { 0 => switch(), e => e } } else { match switch() { 0 => scan(), e => e } })
 }
 

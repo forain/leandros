@@ -244,7 +244,7 @@ fn reap_one() -> bool {
     let gone = {
         let mut l = DISKS.lock();
         // The claim first: it ends after its mount is in the lists.
-        let Some(i) = l.iter().position(|d| !claimed(d.idx) && !f2fs_server::dev_mounted(d.idx) && !crate::fstype::dev_mounted(d.idx)) else { return false };
+        let Some(i) = l.iter().position(|d| !claimed(d.idx) && !crate::f2fsfs::dev_mounted(d.idx) && !crate::fstype::dev_mounted(d.idx)) else { return false };
         let d = l.remove(i);
         COUNT.store(l.len(), Ordering::SeqCst);
         drivers::blkdev::remove_disk(d.idx);

@@ -3,6 +3,7 @@
 //! /proc/mounts, but its server, port, device fence and open files and mappings live until the last holder releases.
 //!
 //! Hot-path cost while nothing is detached: `kick_reap` is one relaxed load of `fscore::detach::count()`.
+#[cfg(feature = "drv-f2fs-fs")]
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -58,7 +59,9 @@ pub(crate) fn start_reaper() -> bool {
 /// runs the ordinary unmount (umount checkpoint).
 ///
 /// `force` (MNT_FORCE with MNT_DETACH): pages that cannot be written any more, the disk is gone, do not keep the volume.
+#[cfg(feature = "drv-f2fs-fs")]
 pub(crate) struct F2fsDetached { pub port: u32, pub key: &'static str, pub range: Option<(u64, u64)>, pub force: bool, pub dev: usize }
+#[cfg(feature = "drv-f2fs-fs")]
 impl fscore::detach::Detached for F2fsDetached {
     fn port(&self) -> u32 { self.port }
     fn dev(&self) -> Option<usize> { Some(self.dev) }
@@ -68,8 +71,8 @@ impl fscore::detach::Detached for F2fsDetached {
     }
     fn finalize(self: Arc<Self>) {
         // Pages that could not be written back keep the volume: a later reap retries. Not after a forced umount.
-        let clean = f2fs_server::flush_all(self.port);
-        if (clean || self.force) && f2fs_server::unmount(self.key, self.port) {
+        let clean = crate::f2fsfs::flush_all(self.port);
+        if (clean || self.force) && crate::f2fsfs::unmount(self.key, self.port) {
             fscore::fast::detach(self.port); // the registry entry left earlier with its fast table kept
             if let Some((lo, hi)) = self.range { mm::pagecache::drop_range(lo, hi); }
         } else {
@@ -83,9 +86,10 @@ impl fscore::detach::Detached for F2fsDetached {
 
 /// MNT_DETACH of the f2fs volume at `target` whose holders (open files, mappings) keep it alive. True when the mount
 /// went into the detach registry (the path is free from here on).
+#[cfg(feature = "drv-f2fs-fs")]
 pub(crate) fn detach_f2fs(target: &str, port: u32, force: bool) -> bool {
     let range = fscore::fast::key_range_of_port(port);
-    let Some((key, dev)) = f2fs_server::detach_rekey(target, port) else { return false };
+    let Some((key, dev)) = crate::f2fsfs::detach_rekey(target, port) else { return false };
     // In this order, so that a sync(2) finds the volume in one of the two places.
     fscore::detach::register(Arc::new(F2fsDetached { port, key, range, force, dev }));
     vfs_server::unregister_mount_keep_fast(target, port);
