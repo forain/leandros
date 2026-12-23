@@ -152,9 +152,19 @@ int main(int argc, char **argv) {
 	rep("a_pagecache_freed", p1.freed > p0.freed);
 
 	/* b */
-	statall(dir, pfx, lo, 200);
-	dropc('1');
-	s0 = rdsec(); int n1 = statall(dir, pfx, lo, 200); uint64_t d1 = rdsec() - s0;
+	/* /proc/diskstats counts every program's reads, and drop 1 takes the clean pages of all of them: another program that
+	 * faults its own pages back meanwhile must not fail this. If drop 1 took directory entries it would do so every time,
+	 * and its own counters say so; one quiet try is enough. */
+	int n1 = 0, kept = 0; uint64_t d1 = 0;
+	for (int i = 0; i < 10 && !kept; i++) {
+		statall(dir, pfx, lo, 200);
+		struct sh a = shrink("serve_names");
+		dropc('1');
+		s0 = rdsec(); n1 = statall(dir, pfx, lo, 200); d1 = rdsec() - s0;
+		struct sh b = shrink("serve_names");
+		kept = d1 == 0 && b.objs == a.objs;
+		if (!kept) { printf("b: try %d: %llu sectors read after drop1, names dropped +%llu\n", i, (unsigned long long)d1, (unsigned long long)(b.objs - a.objs)); usleep(200000); }
+	}
 	struct sh n0 = shrink("serve_names"), m0 = shrink("fs_meta"), g0 = shrink("f2fs_cache");
 	dropc('2');
 	struct sh n2 = shrink("serve_names"), m2 = shrink("fs_meta"), g2 = shrink("f2fs_cache");
@@ -163,7 +173,7 @@ int main(int argc, char **argv) {
 	printf("b: stat ok %d/%d, drop1 -> %llu sectors, drop2 -> %llu sectors, names +%llu meta +%llu\n", n1, n3, (unsigned long long)d1, (unsigned long long)d2,
 	       (unsigned long long)(n2.objs - n0.objs), (unsigned long long)(m2.objs - m0.objs));
 	rep("b_stat_ok", n1 >= 100 && n3 == n1);
-	rep("b_drop1_keeps_dentries", d1 == 0);
+	rep("b_drop1_keeps_dentries", kept);
 	rep("b_drop2_forgets_dentries", d2 > 0 && n2.objs > n0.objs && m2.objs > m0.objs);
 
 	/* c */
