@@ -1125,8 +1125,9 @@ unsafe fn bt_services() {
     if BT_STARTED || !exists(b"/dev/hci0\0") { return; }
     BT_STARTED = true;
     if !exists(BTD_PATH) || cmdline_has(b"bt=0") { return; }
-    write_str("starting btd and bthid (/dev/hci0 is up)\n");
-    daemon_start(0);
+    write_str("Bluetooth: /dev/hci0 is up\n");
+    // Not when runit owns it.
+    if daemon_wanted(0) && DAEMONS[0].pid <= 0 { daemon_start(0); }
     // bthid may already be running (started without /dev/hci0, see
     // `start_bthid_early`).
     if daemon_wanted(1) && DAEMONS[1].pid <= 0 { daemon_start(1); }
