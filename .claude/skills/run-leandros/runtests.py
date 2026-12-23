@@ -1016,7 +1016,7 @@ SUITES = {
     # lane pidwrap: kernel.pid_max sysctl, pid wrap to 300, no live pid/pgid/sid reuse, EAGAIN when full, clone3 set_tid.
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
-    "oomtest": ["/bin/oomtest"],
+    "oomtest": ["/bin/oomtest part1", "/bin/oomtest part2", "/bin/oomtest part3", "/bin/oomtest part4"],  # all cases of a plain run; in one command they need more than 300 s on a Pi 5
     "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait", "/bin/oomtest tmpfs_pwrite", "/bin/oomtest tmpfs_wait_ops"],  # lane bufwait: fast
     "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
     "oomkheap": ["/bin/oomtest kheap_pressure"],  # lane kallocpol: kernel-heap OOM with a hog holding the rest (1G guest, like oomtest)

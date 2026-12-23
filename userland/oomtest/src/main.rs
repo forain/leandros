@@ -36,6 +36,7 @@
 //!                a process with over 4096 descriptors, /proc/self/maps with many mappings, epoll over many fds)
 //!                must answer with data or ENOMEM, never panic
 //!   memcg     -- opt-in (runtests `memcg`, boot memcg=1): memory.max, memory.current, memory.events of cgroups (memcg.rs)
+//!   part1 .. part4 -- the cases of a run without arguments in four commands (runtests `oomtest`), see `PARTS`
 //!   after     -- init alive, a command still runs, memory came back
 //!
 //! A case passes when the victim ended with ENOMEM/EAGAIN or SIGKILL (never
@@ -2490,6 +2491,15 @@ fn kmem_pcache_cap() -> Option<u64> {
     t.lines().find_map(|l| l.trim().strip_prefix("cap_pages")?.split_whitespace().next()?.parse().ok())
 }
 
+/// The cases of a run without arguments, in parts that each end within 300 s on a Raspberry Pi 5 (all of them together do not).
+/// `trunc_big` opens a file in memory the cases before it have fragmented, so it is in both parts that do that.
+const PARTS: [(&str, &[&str]); 4] = [
+    ("part1", &["meas", "meas2", "bounds", "forkbomb", "trunc_big", "after"]),
+    ("part2", &["hog", "hog_read", "threads", "trunc_big", "after"]),
+    ("part3", &["memfd_fault", "mapcount", "mapcount_w", "after"]),
+    ("part4", &["write_pressure", "tmpfs_cap", "tmpfs_fill", "pagecache_fill", "after"]),
+];
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("knofail-linger2") {
         thread::spawn(|| { knob_cmd("nofail linger 4000"); });
@@ -2518,8 +2528,22 @@ fn main() {
         std::process::exit(f as i32);
     }
     let want = std::env::args().nth(1);
-    let on = |c: &str| want.as_deref().map_or(true, |w| w == c);
-    if want.is_none() { drop_clean_cache(); } // `after` compares free memory with and without the same cache
+    // A part runs its cases in the order of the whole program, then `after`.
+    let part = want.as_deref().and_then(|w| PARTS.iter().find(|p| p.0 == w)).map(|p| p.1);
+    if want.as_deref().map_or(false, |w| w.starts_with("part")) && part.is_none() { println!("OOMTEST: FAIL no such part"); std::process::exit(2); }
+    let clock = std::cell::RefCell::new((Instant::now(), String::new()));
+    // The time of the case before, printed when the next one starts: a run cut short by its time limit shows where the time went.
+    let lap = |next: &str| {
+        let mut c = clock.borrow_mut();
+        if !c.1.is_empty() { println!("oomtest: {} took {:.1} s", c.1, c.0.elapsed().as_secs_f32()); }
+        *c = (Instant::now(), next.to_string());
+    };
+    let on = |c: &str| {
+        let r = match part { Some(p) => p.contains(&c), None => want.as_deref().map_or(true, |w| w == c) };
+        if r { lap(c); }
+        r
+    };
+    if want.is_none() || part.is_some() { drop_clean_cache(); } // `after` compares free memory with and without the same cache
     let k = kmem();
     println!("oomtest: total {} MiB, free {} MiB", k.total * 4 / 1024, k.free * 4 / 1024);
     let mut f = 0;
@@ -2557,7 +2581,8 @@ fn main() {
     if on("tmpfs_cap") { f += case_tmpfs_cap(); }
     if on("tmpfs_fill") { f += case_tmpfs_fill(); }
     if on("pagecache_fill") { f += case_pagecache_fill(); }
-    if on("after") || want.is_none() { f += case_after(k.free); }
+    if on("after") { f += case_after(k.free); }
+    lap("");
     if f == 0 { println!("OOMTEST: PASS"); } else { println!("OOMTEST: FAIL {f}"); }
     std::process::exit(f as i32);
 }
