@@ -171,6 +171,71 @@ class Firmware(Base):
         self.assertIn("is gone too", str(c.exception))
 
 
+class Upstream(Base):
+    """A file of the linux-firmware tree: git.kernel.org, else the GitLab mirror, else the release archive."""
+    KERNEL, LAB, ARC = "/k/amd/a.bin?h=20261124", "/m/20261124/amd/a.bin", "/a/20261124.tar.xz"
+
+    def setUp(self):
+        super().setUp()
+        self.old = (fw.UPSTREAM, fw.MIRROR, fw.ARCHIVE, fw.LICCACHE, fw.read_lock)
+        fw.UPSTREAM, fw.MIRROR, fw.ARCHIVE = self.url + "/k", self.url + "/m", self.url + "/a/%s.tar.xz"
+        fw.LICCACHE = os.path.join(self.td.name, "up")
+
+        def read_lock():
+            return "edge", {}
+        read_lock.files = {("x86_64", "b.bin"): (SHA, self.url + "/k/b.bin?h=20260101")}
+        read_lock.lics = {("20260101", "LICENCE.x"): SHA}
+        fw.read_lock = read_lock
+
+    def tearDown(self):
+        fw.UPSTREAM, fw.MIRROR, fw.ARCHIVE, fw.LICCACHE, fw.read_lock = self.old
+        super().tearDown()
+
+    def get(self, want=SHA):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return fw.http_get(self.url + self.KERNEL, want)
+
+    @staticmethod
+    def archive(**files):
+        b = io.BytesIO()
+        with tarfile.open(fileobj=b, mode="w:xz") as t:
+            for n, data in files.items():
+                m = tarfile.TarInfo("linux-firmware-20261124/" + n.replace("__", "/").replace("_bin", ".bin"))
+                m.size = len(data)
+                t.addfile(m, io.BytesIO(data))
+        return b.getvalue()
+
+    def test_first_source(self):
+        Handler.files = {self.KERNEL: GOOD}
+        self.assertEqual(self.get(), GOOD)
+        self.assertEqual(Handler.log, [self.KERNEL])
+
+    def test_refused_takes_the_mirror(self):
+        Handler.files = {self.KERNEL: 403, self.LAB: GOOD}
+        self.assertEqual(self.get(), GOOD)
+
+    def test_another_file_is_never_used(self):
+        """A 200 with something else (a page for browsers) goes on to the next source, and is an error when that was the last."""
+        Handler.files = {self.KERNEL: EVIL, self.LAB: GOOD}
+        self.assertEqual(self.get(), GOOD)
+        Handler.files = {self.KERNEL: EVIL, self.LAB: EVIL}
+        with self.assertRaises(SystemExit) as c:
+            self.get()
+        self.assertIn("wrong file", str(c.exception))
+
+    def test_archive_is_read_once(self):
+        Handler.files = {self.KERNEL: 403, self.LAB: 403, self.ARC: self.archive(amd__a_bin=GOOD, b_bin=EVIL, c_bin=EVIL)}
+        self.assertEqual(self.get(), GOOD)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(fw.from_archive("20261124", "b.bin"), EVIL)       # the lock names it: kept in the same pass
+        self.assertEqual(Handler.log.count(self.ARC), 1)
+        self.assertFalse(os.path.exists(os.path.join(fw.LICCACHE, "20261124", ".archive", "c.bin")))
+
+    def test_not_in_the_tree(self):
+        self.assertIsNone(self.get())
+        self.assertEqual(Handler.log, [self.KERNEL])
+
+
 class Check(Base):
     def check(self, files, want):
         Handler.files = files
