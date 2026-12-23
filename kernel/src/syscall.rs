@@ -8307,8 +8307,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // below runs the loader again and would otherwise reset heap_start to sit
     // after INTERP_BASE (768 MiB) instead of after the ~2 MiB main image.
     let main_heap = new_as.heap_start;
-    // A program in a built-in memory file keeps the mount it was started through busy (one of a file system has its entry in
-    // EXEC_FILES or MMAP_FILES).
+    // A program in a built-in memory file keeps the mount it was started through busy. One of a file system does
+    // so with its MMAP_FILES entry; the EXEC_FILES entry it has instead when that table takes no more knows its port only.
     if img_via != 0 { new_as.set_image_via(img_via); }
 
     // ── Dynamic interpreter (PT_INTERP) ────────────────────────────────────────
