@@ -1,7 +1,8 @@
 //! `f2fstest romap MNT` (card remount-ro-writable-mapping-busy): MNT is an f2fs mount point that nobody else maps files of.
 //! Remounting it read-only is EBUSY while a process has one of its files mapped shared and writable (or may make it so),
 //! also when only a forked child still does. `ro_force` switches anyway: then a store through the mapping is a SIGBUS, and
-//! what was stored before is in the file. The mount is read-write again at the end.
+//! what was stored before is in the file. Processes killed while they fork do not keep the mount read-write. The mount is
+//! read-write again at the end.
 
 use leandros_libc::*;
 use crate::churn::{out, out_dec, path, errno};
@@ -79,6 +80,24 @@ pub unsafe fn romap(mnt: &[u8]) -> i32 {
     chk(b"no writable mapping left", remnt(&mp, MS_RDONLY, b""), 0);
     chk(b"read-write again", remnt(&mp, 0, b""), 0);
     chk(b"data of the read-only mapping", core::ptr::read_volatile(r) as u64, 0x22);
+
+    // Processes killed in the middle of a fork do not count as forks under way for ever.
+    for i in 0..200u32 {
+        let kid = fork();
+        if kid == 0 {
+            loop {
+                let k = fork();
+                if k == 0 { exit(0); }
+                if k > 0 { wait4(k, core::ptr::null_mut(), 0, core::ptr::null_mut()); }
+            }
+        }
+        if kid < 0 { chk(b"fork", errno(), 0); break; }
+        usleep(300 + i * 137 % 3000);
+        syscall::syscall2(nr::KILL, kid as usize, SIGKILL);
+        wait4(kid, core::ptr::null_mut(), 0, core::ptr::null_mut());
+    }
+    chk(b"after kills during fork", remnt(&mp, MS_RDONLY, b""), 0);
+    chk(b"read-write after the kills", remnt(&mp, 0, b""), 0);
 
     // ro_force.
     let f = path(&mut pb, mnt, b"romap_data", None);

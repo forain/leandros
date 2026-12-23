@@ -9306,6 +9306,9 @@ pub fn remount_by_port(port: u32, ro: bool, force: bool) -> isize {
     let was_ro = match lock_mounts().iter().flatten().find(|m| m.port == port) { Some(m) => m.read_only, None => return -22 };
     if ro && !was_ro {
         if !force && fscore::fast::key_range_of_port(port).map_or(false, |(lo, hi)| sched::shared_writable_in(lo, hi)) { return -16; }
+        // Most of the data goes out, and most errors show, while everybody can still write: a remount that fails here has
+        // disturbed nobody. What gets dirty until the switch is left for the rounds below.
+        if !fsimpl::flush_all(port) { return -5; }
         fsimpl::remounted(port, true);
     }
     let r = remount_locked(port, ro);

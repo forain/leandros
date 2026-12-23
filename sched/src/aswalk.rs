@@ -55,12 +55,14 @@ pub static FORKS_REDONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static ENQUEUED: AtomicU64 = AtomicU64::new(0);
 
-/// Taken by a fork under the parent's `busy`, when the copy is complete; dropped when the child is enqueued.
+/// Taken by a fork under the parent's `busy`, when the copy is complete; dropped when the child is enqueued. A kill of the
+/// group waits for it (`must_finish_begin`): a fork reaped with the mark would leave [`COPIED`] ahead for ever.
 pub struct ForkMark { gen: [u64; 2], walking: [bool; 2] }
 
 impl ForkMark {
     #[inline]
     pub fn take() -> ForkMark {
+        crate::ksync::must_finish_begin();
         COPIED.fetch_add(1, SeqCst);
         // `gen` first: a walk that begins between the two loads raises `active` before `gen`, so it is
         // seen either as walking now or as a newer generation later.
@@ -76,7 +78,10 @@ impl ForkMark {
 }
 
 impl Drop for ForkMark {
-    fn drop(&mut self) { ENQUEUED.fetch_add(1, SeqCst); }
+    fn drop(&mut self) {
+        ENQUEUED.fetch_add(1, SeqCst);
+        crate::ksync::must_finish_end();
+    }
 }
 
 /// Does `f` hold for the address space of any process? Also for one that a fork is about to enqueue: while there is such
