@@ -50,6 +50,7 @@
 //! biased by one so zero means "never set — `K_XLATE`".
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::pty::PairId;
 use spin::Mutex;
 
 // ── Geometry ──────────────────────────────────────────────────────────────────
@@ -2104,8 +2105,8 @@ pub fn ioctl_arg_len(cmd: usize) -> usize {
 //   prompt. [`render`] answers them from the mirror's cursor, as the console's
 //   `answer_cursor_position_report` does from the framebuffer's.
 
-/// The pty pair backing VT `idx` (zero-based), plus one; 0 = no session yet.
-static VT_PAIR: [AtomicUsize; VT_COUNT] = [const { AtomicUsize::new(0) }; VT_COUNT];
+/// The pty pair backing VT `idx` (zero-based), `PairId::to_bits`; 0 = no session yet.
+static VT_PAIR: [AtomicU64; VT_COUNT] = [const { AtomicU64::new(0) }; VT_COUNT];
 /// Serialises session allocation, so two racing first opens share one pair.
 static SESSION_LOCK: Mutex<()> = Mutex::new(());
 /// Taken around "decide whether this VT is on screen, mirror, draw" by
@@ -2116,9 +2117,12 @@ static DRAW_LOCK: Mutex<()> = Mutex::new(());
 /// reorder one VT's byte stream between the drain and the paint.
 static RENDER_LOCK: Mutex<()> = Mutex::new(());
 
-fn session_pair(idx: usize) -> Option<usize> {
-    match VT_PAIR[idx].load(Ordering::Acquire) { 0 => None, p => Some(p - 1) }
+fn session_pair(idx: usize) -> Option<PairId> {
+    PairId::from_bits(VT_PAIR[idx].load(Ordering::Acquire))
 }
+
+/// Is `pair` the pair of VT `n` (2..=6)?
+pub(crate) fn is_session(n: usize, pair: PairId) -> bool { VT_PAIR[n - 1].load(Ordering::Acquire) == pair.to_bits() }
 
 /// True while some process holds VT `idx`'s session open.
 fn session_busy(idx: usize) -> bool {
@@ -2127,7 +2131,7 @@ fn session_busy(idx: usize) -> bool {
 
 /// Open the session on VT `n` (2..=6), allocating it on first use. Returns the
 /// pty pair, with one slave reference taken for the caller's new fd.
-pub fn session_open(n: usize) -> Result<usize, i32> {
+pub fn session_open(n: usize) -> Result<PairId, i32> {
     if n < 2 || n > VT_COUNT { return Err(-6); } // ENXIO
     if !READY.load(Ordering::Acquire) { init(); }
     let idx = n - 1;
@@ -2141,7 +2145,7 @@ pub fn session_open(n: usize) -> Result<usize, i32> {
                     let (cols, rows, _) = grid();
                     let p = crate::pty::alloc_vt(n as u8, rows as u16, cols as u16)
                         .ok_or(-23)?; // ENFILE: pty pool exhausted
-                    VT_PAIR[idx].store(p + 1, Ordering::Release);
+                    VT_PAIR[idx].store(p.to_bits(), Ordering::Release);
                     MODES.lock()[idx].allocated = true;
                     p
                 }
@@ -2268,7 +2272,7 @@ pub fn kbd_wake_tags() -> u64 {
     for idx in 0..VT_COUNT {
         if pend & (1 << idx) == 0 { continue; }
         if let Some(p) = session_pair(idx) {
-            tags |= sched::poll_tag(sched::poll_class::PTY, p as u32);
+            tags |= sched::poll_tag(sched::poll_class::PTY, p.slot() as u32);
         }
     }
     tags
@@ -2553,7 +2557,7 @@ pub fn stats_text(buf: &mut [u8]) -> usize {
                 i + 1, m[i].allocated as u8, if m[i].graphics { "graphics" } else { "text" },
                 m[i].gfx_owner, m[i].kb_mode(), crate::keyboard::get_led(i),
                 if m[i].mode == VT_PROCESS { "process" } else { "auto" },
-                m[i].owner, pair.map_or(-1, |p| p as i64),
+                m[i].owner, pair.map_or(-1, |p| p.slot() as i64),
                 pair.map_or(0, crate::pty::slave_refs), r(&KBD_ROUTED[i]), r(&REPAINTS[i]));
         }
     }

@@ -265,14 +265,19 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_oneshot_rearm_warm() { failures += 1; }
     if !test_foreign_add_does_not_widen() { failures += 1; }
     if !test_eventfd_semaphore() { failures += 1; }
+    if !test_eventfd_full() { failures += 1; }
+    if !test_pool_closed_under_calls() { failures += 1; }
     if !test_epoll_closed_under_calls() { failures += 1; }
+    if !test_epoll_wait_keeps_instance() { failures += 1; }
+    if !test_epoll_nested_closed_in_wait() { failures += 1; }
+    if !test_epoll_end_in_wait() { failures += 1; }
     if !test_unix_listener_close_resets_pending() { failures += 1; }
     if !test_nested_inner_add_while_away() { failures += 1; }
     if !test_alternating_instances_cached() { failures += 1; }
 
     failures += share::share_main();
 
-    write_summary(28 + share::SHARE_CHECKS, failures);
+    write_summary(33 + share::SHARE_CHECKS, failures);
     puts(b"--- epolltest done ---\n\0".as_ptr());
     failures
 }
@@ -1494,6 +1499,90 @@ unsafe fn test_eventfd_semaphore() -> bool {
     report(name, ok)
 }
 
+/// The counter goes up to 2^64 - 2: a write that does not fit is EAGAIN and changes nothing, or waits for a read.
+unsafe fn test_eventfd_full() -> bool {
+    let name = b"eventfd_full\0";
+    let fd = syscall(nr::EVENTFD2, 0i64, 0o4000i64) as c_int;
+    let ep = epoll_create1(0);
+    if fd < 0 || ep < 0 || !ep_add(ep, fd, 4 /* EPOLLOUT */) { return report(name, false); }
+    let wr = |v: u64| write(fd, &v as *const u64 as *const u8, 8) == 8;
+    let mut v = 0u64;
+    let mut ok = wr(u64::MAX - 1) && !wr(1) && !wr(u64::MAX);
+    ok &= ep_seen(ep, 0, &[fd]).1 == 0;
+    ok &= read(fd, &mut v as *mut u64 as *mut u8, 8) == 8 && v == u64::MAX - 1;
+    ok &= ep_seen(ep, 0, &[fd]).1 == 1;
+    ok &= wr(7) && read(fd, &mut v as *mut u64 as *mut u8, 8) == 8 && v == 7;
+    close(fd); close(ep);
+    // A blocking write waits.
+    let fd = syscall(nr::EVENTFD2, 0i64, 0i64) as c_int;
+    let max = u64::MAX - 1;
+    ok &= write(fd, &max as *const u64 as *const u8, 8) == 8;
+    let mut th: pthread_t = core::ptr::null_mut();
+    if pthread_create(&mut th, core::ptr::null(), write_three, fd as usize as *mut c_void) != 0 { return report(name, false); }
+    usleep(50_000);
+    ok &= read(fd, &mut v as *mut u64 as *mut u8, 8) == 8 && v == max;
+    ok &= read(fd, &mut v as *mut u64 as *mut u8, 8) == 8 && v == 3;
+    pthread_join(th, core::ptr::null_mut());
+    close(fd);
+    report(name, ok)
+}
+extern "C" fn write_three(fd: *mut c_void) -> *mut c_void {
+    let v = 3u64;
+    unsafe { write(fd as usize as c_int, &v as *const u64 as *const u8, 8); }
+    core::ptr::null_mut()
+}
+
+/// Two threads use an eventfd and a timerfd while a third closes and makes them. Another process makes its own all the time:
+/// a new counter keeps its value and a timer nobody set does not fire.
+unsafe fn test_pool_closed_under_calls() -> bool {
+    let name = b"pool_closed_under_calls\0";
+    let other = fork();
+    if other == 0 {
+        for _ in 0..40_000 {
+            let e = syscall(nr::EVENTFD2, 5i64, 0o4000i64) as c_int;
+            let t = syscall(nr::TIMERFD_CREATE, 1i64, 0o4000i64) as c_int;
+            if e < 0 || t < 0 { _exit(2); }
+            let mut v = 0u64;
+            for _ in 0..4 { if read(t, &mut v as *mut u64 as *mut u8, 8) == 8 { _exit(3); } }
+            if read(e, &mut v as *mut u64 as *mut u8, 8) != 8 || v != 5 { _exit(4); }
+            close(t); close(e);
+        }
+        _exit(0);
+    }
+    UNDER_STOP.store(false, SeqCst);
+    let mut th = [core::ptr::null_mut() as pthread_t; 2];
+    for t in th.iter_mut() { if pthread_create(t, core::ptr::null(), use_closed, core::ptr::null_mut()) != 0 { return report(name, false); } }
+    let mut st = 0;
+    while waitpid(other, &mut st, 1 /* WNOHANG */) == 0 {
+        for _ in 0..200 {
+            let e = syscall(nr::EVENTFD2, 0i64, 0o4000i64) as c_int;
+            let t = syscall(nr::TIMERFD_CREATE, 1i64, 0o4000i64) as c_int;
+            UNDER_FDS[0].store(e, SeqCst);
+            UNDER_FDS[1].store(t, SeqCst);
+            close(e); close(t);
+        }
+    }
+    UNDER_STOP.store(true, SeqCst);
+    for t in th { pthread_join(t, core::ptr::null_mut()); }
+    report(name, st == 0)
+}
+use core::sync::atomic::Ordering::SeqCst;
+static UNDER_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static UNDER_FDS: [core::sync::atomic::AtomicI32; 2] = [const { core::sync::atomic::AtomicI32::new(-1) }; 2];
+extern "C" fn use_closed(_: *mut c_void) -> *mut c_void {
+    let soon = [0i64, 0, 0, 1000]; // once, after 1 us
+    while !UNDER_STOP.load(SeqCst) {
+        let (e, t) = (UNDER_FDS[0].load(SeqCst), UNDER_FDS[1].load(SeqCst));
+        let mut v = 1u64;
+        unsafe {
+            write(e, &v as *const u64 as *const u8, 8);
+            read(e, &mut v as *mut u64 as *mut u8, 8);
+            syscall(nr::TIMERFD_SETTIME, t as i64, 0i64, soon.as_ptr() as i64, 0i64);
+        }
+    }
+    core::ptr::null_mut()
+}
+
 /// Threads wait on and change an epoll instance while it is closed and made again. Another process has instances of its own
 /// all the time: they report its registrations and nothing else.
 unsafe fn test_epoll_closed_under_calls() -> bool {
@@ -1552,9 +1641,110 @@ extern "C" fn use_closed_epoll(_: *mut c_void) -> *mut c_void {
     bad as *mut c_void
 }
 
-use core::sync::atomic::Ordering::SeqCst;
-static UNDER_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static UNDER_FDS: [core::sync::atomic::AtomicI32; 2] = [const { core::sync::atomic::AtomicI32::new(-1) }; 2];
+/// A thread's `epoll_wait` on `ep`, begun and asleep when [`sleep_on`] returns.
+#[repr(C)]
+struct Sleeper { ep: c_int, ms: c_int, n: c_int, data: u64 }
+extern "C" fn sleeper(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let a = &mut *(a as *mut Sleeper);
+        let mut out: [epoll_event; 4] = core::mem::zeroed();
+        a.n = epoll_wait(a.ep, out.as_mut_ptr(), 4, a.ms);
+        let d = out[0].data;
+        a.data = d.u64;
+    }
+    core::ptr::null_mut()
+}
+/// Start the wait and return when the kernel has counted its sleep. None: no thread, or it did not go to sleep in 10 s.
+unsafe fn sleep_on(s: &mut Sleeper) -> Option<pthread_t> {
+    let mut t = core::ptr::null_mut() as pthread_t;
+    let ep = s.ep;
+    stat::prime(ep);
+    let before = stat::parks(ep);
+    if pthread_create(&mut t, core::ptr::null(), sleeper, s as *mut Sleeper as *mut c_void) != 0 { return None; }
+    for _ in 0..1000 {
+        if stat::parks(ep) > before { return Some(t); }
+        usleep(10_000);
+    }
+    None
+}
+unsafe fn add_in(ep: c_int, fd: c_int, data: u64) -> bool {
+    let mut ev = epoll_event { events: EPOLLIN, data: epoll_data { u64: data } };
+    epoll_ctl(ep, EPOLL_CTL_ADD, fd, &mut ev) == 0
+}
+unsafe fn event_fd(v: i64) -> c_int { syscall(nr::EVENTFD2, v, 0i64) as c_int }
+
+/// The last descriptor of an instance is closed while a thread sleeps in `epoll_wait` on it: the wait goes on and reports
+/// this instance's events, not those of one made after it. Once with the event source in it, once with a nested instance.
+unsafe fn test_epoll_wait_keeps_instance() -> bool {
+    let name = b"epoll_wait_keeps_instance\0";
+    let mut ok = true;
+    for nested in [false, true] {
+        let (ep, e, ready) = (epoll_create1(0), event_fd(0), event_fd(1));
+        let inner = epoll_create1(0);
+        ok &= if nested { add_in(inner, e, 1) && add_in(ep, inner, 0x77) } else { add_in(ep, e, 0x77) };
+        let mut s = Sleeper { ep, ms: 5000, n: -99, data: 0 };
+        let Some(t) = sleep_on(&mut s) else { return report(name, false) };
+        close(ep);
+        let new = epoll_create1(0);
+        ok &= add_in(new, ready, 0x99);
+        usleep(50_000);
+        let one = 1u64;
+        write(e, &one as *const u64 as *const u8, 8);
+        pthread_join(t, core::ptr::null_mut());
+        ok &= core::ptr::read_volatile(&s.n) == 1 && core::ptr::read_volatile(&s.data) == 0x77;
+        for f in [e, ready, inner, new] { close(f); }
+    }
+    report(name, ok)
+}
+
+/// Processes end while a thread of theirs sleeps in `epoll_wait`, every second one with the instance's descriptor closed
+/// before: no instance stays behind.
+unsafe fn test_epoll_end_in_wait() -> bool {
+    const PROCS: i64 = 32;
+    let name = b"epoll_end_in_wait\0";
+    let Some(before) = stat::instances() else { return report(name, false) };
+    let mut ok = true;
+    for k in 0..PROCS {
+        let p = fork();
+        if p == 0 {
+            let ep = epoll_create1(0);
+            if !add_in(ep, event_fd(0), 1) { _exit(2); }
+            let mut s = Sleeper { ep, ms: -1, n: 0, data: 0 };
+            if sleep_on(&mut s).is_none() { _exit(3); }
+            if k & 1 == 1 { close(ep); }
+            _exit(0);
+        }
+        let mut st = -1;
+        ok &= p > 0 && waitpid(p, &mut st, 0) == p && st == 0;
+    }
+    // The dead threads are freed a little later, and other programs may make a few instances meanwhile.
+    let mut left = PROCS;
+    for _ in 0..500 {
+        left = stat::instances().unwrap_or(before + PROCS) - before;
+        if left <= 4 { break; }
+        usleep(10_000);
+    }
+    report(name, ok && left <= 4)
+}
+
+/// The inner instance is closed while a thread sleeps on the outer one: its registration goes with it, and an instance made
+/// after it is not reported.
+unsafe fn test_epoll_nested_closed_in_wait() -> bool {
+    let name = b"epoll_nested_closed_in_wait\0";
+    let (outer, inner, e, ready) = (epoll_create1(0), epoll_create1(0), event_fd(0), event_fd(1));
+    let mut ok = add_in(inner, e, 1) && add_in(outer, inner, 0x77);
+    let mut s = Sleeper { ep: outer, ms: 2000, n: -99, data: 0 };
+    let Some(t) = sleep_on(&mut s) else { return report(name, false) };
+    close(inner);
+    let new = epoll_create1(0);
+    ok &= add_in(new, ready, 0x99);
+    let one = 1u64;
+    write(e, &one as *const u64 as *const u8, 8);
+    pthread_join(t, core::ptr::null_mut());
+    ok &= core::ptr::read_volatile(&s.n) == 0;
+    for f in [outer, e, ready, new] { close(f); }
+    report(name, ok)
+}
 
 unsafe fn test_foreign_add_does_not_widen() -> bool {
     let name = b"foreign_add_does_not_widen\0";

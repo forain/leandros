@@ -307,4 +307,5 @@ impl fscore::AddressSpaceOps for XfsFs {
         let ip = self.run_inode(ino)?;
         self.m.fs.read_file(&ip, off, buf).map_err(ferr)
     }
+    fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(fscore::InodeOps::getattr(self, ino).map(|a| a.size)) }
 }

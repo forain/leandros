@@ -627,7 +627,10 @@ fn slow_path(size: usize, scatter: bool) -> *mut u8 {
     let order = if size_class_idx(size).is_some() { 0 }
         else { match pages_to_order((size + PAGE_SIZE - 1) / PAGE_SIZE) { Some(o) => o, None => return null } };
     // An injected buddy-order failure is a simulated failure: report it as is.
-    if crate::kfail::order_injected(order) && !nofail::covers_heap(size) { return null; }
+    // `pages` refuses single pages too, but a small request nobody guards is served: its caller could not take the null.
+    if crate::kfail::order_injected(order) && !nofail::covers_heap(size) {
+        return if order <= COSTLY_ORDER { crate::kfail::let_through(|| alloc(size)).unwrap_or(null) } else { null };
+    }
     let h = SLOW_HOOKS.load(Ordering::Acquire);
     if h.is_null() { return null; }
     let h = unsafe { &*h };
@@ -661,7 +664,7 @@ fn slow_path(size: usize, scatter: bool) -> *mut u8 {
 fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&nofail::Pool>, scatter: bool) -> *mut u8 {
     let null = core::ptr::null_mut();
     let want = (4usize << order).max(64);
-    let reclaim = || { crate::vheap::purge(true); crate::pagecache::emergency_reclaim(want); mag_drain_all(); };
+    let reclaim = || { crate::vheap::purge(true); crate::vmm::drain_deferred_pages(true); crate::pagecache::emergency_reclaim(want); mag_drain_all(); };
     // After a reclaim: a contiguous block, else the single pages it freed.
     let again = || alloc(size).or_else(|| {
         if scatter && order > 0 && crate::kfail::large(order) != crate::kfail::Large::Contiguous { crate::vheap::alloc(size) } else { None }

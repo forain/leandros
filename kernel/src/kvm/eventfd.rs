@@ -8,7 +8,7 @@ impl Vm {
         let dereg = a.flags & KVM_IOEVENTFD_FLAG_DEASSIGN != 0;
         if a.fd < 0 { return -9; }
         let slot = match vfs::vfs_get_node_kind(pid, a.fd as usize) {
-            Some(vfs::VnodeKind::EventFd { slot }) => slot,
+            Some(vfs::VnodeKind::EventFd { slot }) => slot.to_bits() as usize,
             Some(_) => return -22,
             None => return -9,
         };

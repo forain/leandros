@@ -21,7 +21,7 @@ use sched::{irqctx, kthread};
 
 const ALL: [&str; 12] = ["irqctx", "lockdep", "sync", "kthread", "workqueue", "hrtimer", "atomicpool", "kva", "pci", "msi", "firmware", "gpulock"];
 /// Opt-in only (not in `all`): a timing report, not a pass/fail facility test.
-const EXTRA: [&str; 25] = ["vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback"];
+const EXTRA: [&str; 27] = ["vheap", "mkwrite", "msrcall", "blkbatch", "blkfua", "blkreuse", "kstackguard", "kstackrace", "stackoverflow", "irqpanic", "ksyncsleep", "sleepstress", "memperf", "kmodwin", "kmodload", "kmodkapi", "spinfw", "kvmmem", "elcheck", "kvmswitch", "svmswitch", "pinrace", "kvalow", "kmodflush", "tlback", "lateflush", "pctrunc"];
 
 /// UART only, never the framebuffer console: a console
 /// print flushes the framebuffer through virtio-gpu, and a test thread
@@ -99,6 +99,8 @@ fn run(names: Vec<&'static str>, fw: Option<String>) {
             "gpulock" => t_gpulock(),
             "kvmmem" => t_kvmmem(),
             "mkwrite" => t_mkwrite(),
+            "pctrunc" => t_pctrunc(),
+            "lateflush" => t_lateflush(),
             "blkbatch" => t_blkbatch(),
             "blkfua" => t_blkfua(),
             "blkreuse" => t_blkreuse(),
@@ -1430,6 +1432,46 @@ fn t_kvalow() -> T {
     if let Some(b) = big { kva::iounmap(b); }
     kva::drain(true);
     t.check(kva::parked_frames() == base, "the parked unmap is released by the drain");
+    t
+}
+
+// ── lateflush: user pages that wait for a late TLB flush are collected before memory is refused ─────────────────────
+// Opt-in (`ktest=lateflush`). Memory is squeezed to the reserve while an unmap of 1024 pages is queued.
+fn t_lateflush() -> T {
+    let mut t = T::new("lateflush");
+    const N: usize = 1024;
+    let mut frames: Vec<usize> = Vec::new();
+    for _ in 0..N { match mm::buddy::alloc(0) { Some(f) => frames.push(f), None => break } }
+    if frames.len() != N { for f in frames { mm::buddy::free(f, 0); } t.skip("no memory"); return t; }
+    mm::vmm::set_hold_deferred(true);
+    mm::vmm::test_defer(frames);
+    let res = mm::buddy::reserve_pages();
+    let (mut head, mut grabbed) = (0usize, 0usize); // a list through the grabbed blocks: no heap use while squeezed
+    let mut keep = |p: usize, order: usize| {
+        let hv = mm::phys_to_virt(p) as *mut usize;
+        unsafe { hv.write(head); hv.add(1).write(order); }
+        head = p;
+        grabbed += 1;
+        if grabbed % 128 == 0 { kthread::msleep(1); } // threads run with IRQs masked: let the tick through
+    };
+    while mm::buddy::free_pages() > res + 2048 { match mm::buddy::alloc(9) { Some(p) => keep(p, 9), None => break } }
+    // To the first refusal, page cache included.
+    let mut refused = false;
+    for _ in 0..1 << 20 { match mm::buddy::alloc_user(0) { Some(p) => keep(p, 0), None => { refused = true; break } } }
+    let held = mm::vmm::deferred_len() != 0;
+    mm::vmm::set_hold_deferred(false);
+    let got = mm::buddy::alloc_user(0);
+    let rest = mm::vmm::deferred_len();
+    if let Some(p) = got { mm::buddy::free(p, 0); }
+    while head != 0 {
+        let hv = mm::phys_to_virt(head) as *const usize;
+        let (next, order) = unsafe { (hv.read(), hv.add(1).read()) };
+        mm::buddy::free(head, order);
+        head = next;
+    }
+    t.check(refused && held, "memory is refused while the flush is not complete, and the pages stay queued");
+    t.check(got.is_some(), "the same request gets memory once the flush is complete");
+    t.check(rest == 0, "the queue was emptied for it");
     t
 }
 
@@ -3698,6 +3740,48 @@ fn t_mkwrite() -> T {
     t
 }
 
+/// `ktest=pctrunc`: a truncate against fills in flight and against a size read before it (`mm::pagecache`), on a file of
+/// several drop chunks (128 pages each) and several publish chunks (64).
+fn t_pctrunc() -> T {
+    use mm::pagecache as pc;
+    const P: usize = 4096;
+    const N: usize = 300;
+    let mut t = T::new("pctrunc");
+    let Some(key) = fscore::fast::key_of(fscore::SbId(0x7f_fff1), 5) else { t.skip("no key"); return t };
+    let mut frames: Vec<usize> = Vec::new();
+    for _ in 0..N { match mm::buddy::alloc(0) { Some(f) => frames.push(f), None => break } }
+    if frames.len() != N { for f in frames { mm::buddy::free(f, 0); } t.skip("no memory"); return t; }
+    let present = |from: usize| (from..N).filter(|&pg| pc::pin_page(key, pg as u64).map(|f| pc::unpin(&[f])).is_some()).count();
+    pc::drop_file(key);
+    pc::set_size(key, (N * P) as u64);
+    let old = pc::shrink_seq(key);
+    let fill = pc::begin_fill(key, 0, N);
+    t.check(fill.map_or(false, |f| f.1 == N), "placeholders for the whole file");
+    pc::truncate(key, (10 * P + 5) as u64);
+    let tok = fill.map_or(0, |f| f.0);
+    t.check(pc::end_fill(key, tok, 0, &frames, N * P) == 10, "a fill from before the truncate publishes only whole pages before the new end");
+    t.check(present(0) == 10, "no other page is there");
+    t.check(!pc::set_size_if(key, (N * P) as u64, old) && pc::file_size(key) == Some((10 * P + 5) as u64), "a size read before the truncate is refused");
+    t.check(!pc::note_grown_if(key, (N * P) as u64, old), "so is the end of a write from before it");
+    t.check(pc::begin_fill(key, 11, 1).is_none(), "nothing can be filled past the end");
+    let now = pc::shrink_seq(key);
+    t.check(pc::set_size_if(key, 1, now) && pc::file_size(key) == Some((10 * P + 5) as u64), "a refresh never lowers the size");
+    t.check(pc::set_size_if(key, (N * P) as u64, now) && pc::file_size(key) == Some((N * P) as u64), "a fresh size is taken");
+    // Cached to the end, then cut: every page of every chunk goes.
+    let fill = pc::begin_fill(key, 10, N - 10);
+    let more: Vec<usize> = (10..N).filter_map(|_| mm::buddy::alloc(0)).collect();
+    if more.len() == N - 10 {
+        t.check(fill.map_or(0, |f| pc::end_fill(key, f.0, 10, &more, N * P)) == N - 10 && present(0) == N, "the whole file cached");
+    } else { for f in more { mm::buddy::free(f, 0); } }
+    pc::truncate(key, P as u64);
+    t.check(present(1) == 0 && present(0) == 1, "a truncate over several chunks leaves nothing behind it");
+    // An inode that is gone: its number may come back as another file.
+    let s = pc::shrink_seq(key);
+    pc::drop_file(key);
+    t.check(!pc::set_size_if(key, P as u64, s) && pc::file_size(key).is_none(), "a size of the dropped file is refused");
+    t
+}
+
 static KVMMEM_AS: AtomicUsize = AtomicUsize::new(0);
 static KVMMEM_BYTES: AtomicUsize = AtomicUsize::new(0);
 fn kvmmem_hook(as_id: usize, _va: usize, len: usize) {
@@ -3762,6 +3846,37 @@ fn t_kvmmem() -> T {
     t.check(pe != 0 && mm::pageref::is_pinned(pe) && mm::pageref::get(pe) == 1, "pinned frame of an eager VMA survives unmap (only the pin holds it)");
     mm::vmm::unpin_user_page(pe);
     t.check(pe != 0 && !mm::pageref::is_pinned(pe) && mm::pageref::pinned_total() == 0, "unpin releases it");
+
+    // A write pin of a copy-on-write page without memory for the copy: refused. `pinmem` boots with kmem.failinj=1.
+    let ro = 0x7000_0000usize;
+    match mm::buddy::alloc(0) {
+        Some(f) if mm::kfail::ENABLED.load(Ordering::Relaxed) => {
+            let tg = sched::current_tgid() as u32;
+            mm::pageref::inc(f); // ours, as the file's; the first one goes to the mapping
+            t.check(as_.map_private_vmo_frames(ro, &[f], flags), "map a shared frame privately");
+            // Nothing but the pins until page allocations work again: a report may allocate.
+            let armed = mm::kfail::command(tg, b"pages").is_ok();
+            let w = as_.pin_user_page(ro, true);
+            let d = as_.pin_user_page_dma(ro, true);
+            let _ = mm::kfail::command(tg, b"0");
+            let r = as_.pin_user_page(ro, false);
+            t.check(armed, "page allocations failed meanwhile");
+            t.check(w.is_none() && d.is_none(), "write pin without memory for the copy is refused");
+            t.check(r == Some(f), "read pin takes the shared frame");
+            for p in [w, d, r].into_iter().flatten() { mm::vmm::unpin_user_page(p); }
+            let w = as_.pin_user_page(ro, true);
+            t.check(w.map_or(false, |p| p != f), "with memory the write pin gets a private copy");
+            t.check(mm::pageref::get(f) == 1, "the shared frame has only its owner left");
+            if let Some(p) = w {
+                t.check(as_.pin_user_page(ro, true) == Some(p), "a second write pin takes the same copy");
+                mm::vmm::unpin_user_page(p); mm::vmm::unpin_user_page(p);
+            }
+            as_.unmap_range(ro, 4096);
+            mm::pageref::unref_or_free(f, 0);
+        }
+        Some(f) => { mm::buddy::free(f, 0); say!("kvmmem: kmem.failinj=1 not set, the failed copy is not tested"); }
+        None => t.check(false, "a frame for the failed copy"),
+    }
 
     // MADV_DONTFORK marks the VMA; DOFORK clears it
     t.check(as_.map_lazy(base, 4 * 4096, flags, false), "remap 4 lazy pages");

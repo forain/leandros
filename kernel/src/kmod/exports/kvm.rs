@@ -195,7 +195,7 @@ mod imp {
         let r = match k {
             vfs::VnodeKind::KvmObj { id } => KKvmFd { kind: KKVM_FD_KVM_OBJ, a: id, slot: 0 },
             vfs::VnodeKind::DynamicDevice { port, .. } => KKvmFd { kind: KKVM_FD_DEVICE, a: port, slot: 0 },
-            vfs::VnodeKind::EventFd { slot } => KKvmFd { kind: KKVM_FD_EVENTFD, a: 0, slot },
+            vfs::VnodeKind::EventFd { slot } => KKvmFd { kind: KKVM_FD_EVENTFD, a: 0, slot: slot.to_bits() as usize },
             _ => KKvmFd { kind: KKVM_FD_OTHER, a: 0, slot: 0 },
         };
         unsafe { out(o, r) };

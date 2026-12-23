@@ -531,6 +531,7 @@ impl FileOps for ModFs {
 }
 
 impl AddressSpaceOps for ModFs {
+    fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(self.getattr(ino).map(|a| a.size)) }
     fn wants_page_mkwrite(&self) -> bool { self.has_mkwrite }
     fn page_mkwrite(&self, ino: Ino, pgoff: u64, _cx: &Cx) -> R<()> {
         match self.ops.page_mkwrite { Some(f) if self.has_mkwrite => match f(self.sb, ino.0, pgoff) { 0 => Ok(()), r => Err(e(r)) }, _ => Ok(()) }

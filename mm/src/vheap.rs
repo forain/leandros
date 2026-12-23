@@ -64,8 +64,11 @@ struct Node { next: usize, mapped: usize, span: usize }
 #[repr(C)]
 struct Frame { next: usize, start: usize, span: usize }
 
-/// Unmapped pages (a list of [`Frame`]s, 0 = none) and the flush they wait for. Only ever taken with `try_lock`: the holder may wait for a flush.
+/// Unmapped pages (a list of [`Frame`]s, 0 = none) and the flush they wait for. Only ever taken with `try_lock`: the holder
+/// may wait for a flush.
 struct Unmapped { t: FlushTicket, head: usize }
+/// The longest wait for another CPU's [`purge`].
+const LOCK_WAIT_NS: u64 = 20_000_000;
 static UNMAPPED: Mutex<Unmapped> = Mutex::new(Unmapped { t: FlushTicket::EMPTY, head: 0 });
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
@@ -221,11 +224,19 @@ pub unsafe fn free(ptr: *mut u8, size: usize) {
 }
 
 /// Unmap the freed blocks and give their pages back once every CPU has flushed. `wait`: wait (bounded) for that; otherwise, or
-/// when a CPU does not answer in time, a later call finishes it. Any context but IRQ. Two calls at once: the second does nothing.
+/// when a CPU does not answer in time, a later call finishes it. Any context but IRQ. While another CPU is at it, a call
+/// with `wait` waits for that too (bounded), so that a caller short of memory finds those pages free; without, it does nothing.
 pub fn purge(wait: bool) {
     // After `disable` the page tables stay as they are, and a CPU stopped for good may hold `RANGES`.
     if FREED_PAGES.load(Relaxed) == 0 || OFF.load(Relaxed) || crate::atomic_pool::in_irq_context() { return; }
-    let Some(mut u) = UNMAPPED.try_lock() else { return };
+    let t0 = paging::tlbstat::now_ns();
+    let mut u = loop {
+        if let Some(u) = UNMAPPED.try_lock() { break u; }
+        if !wait || paging::tlbstat::now_ns().saturating_sub(t0) >= LOCK_WAIT_NS { return; }
+        // The holder may wait for this CPU's flush.
+        paging::tlb_service_pending();
+        core::hint::spin_loop();
+    };
     let done = |t: &mut FlushTicket| !HOLD.load(Relaxed) && if wait { paging::flush_wait(t) } else { paging::flush_poll(t) };
     if u.head != 0 {
         // A batch at a time: a new flush would put off the end of the one that is on its way.

@@ -735,12 +735,16 @@ impl FuseFs {
         // Until the handle is in the table, which holds the node from then on: `drop_caches` may come between the answer and that.
         let _pin = self.pin(ino.0)?;
         let isdir = dir || self.is_dir(ino);
+        let atomic = !isdir && flags & O_TRUNC != 0 && self.init().flags & F_ATOMIC_O_TRUNC != 0;
+        // The OPEN truncates in the daemon: with a writeback cache, whose size the kernel keeps, writers wait until it is
+        // done, as for a truncate (see `setattr_x`). Only then, as on Linux: a daemon may write the same file while it answers.
+        let mut _g = if atomic && self.wb_on() { Some(self.gate(ino)?) } else { None };
         // Dirty pages reach the daemon before an O_TRUNC open empties the file under them.
         if !isdir && flags & O_TRUNC != 0 { self.flush_first(ino)?; }
         let noop = { let s = self.st.lock(); if isdir { s.no_opendir } else { s.no_open } };
         let (fh, fl) = if noop { (0, 0) } else {
             let mut of = if isdir { 0 } else { flags & (O_ACCMODE | O_APPEND) };
-            if !isdir && flags & O_TRUNC != 0 && self.init().flags & F_ATOMIC_O_TRUNC != 0 { of |= O_TRUNC; }
+            if atomic { of |= O_TRUNC; }
             let mut oi = [0u8; 8];
             p32(&mut oi, 0, of);
             match self.call(if isdir { OPENDIR } else { OPEN }, ino.0, &Self::cr(cx), &[&oi]) {
@@ -758,7 +762,11 @@ impl FuseFs {
         // Linux fuse_finish_open: an open without KEEP_CACHE drops the cached pages (dirty ones are
         // written first); an atomic O_TRUNC open leaves an empty file.
         if !isdir && !noop && fl & 3 == 0 { self.pc_drop_all(ino); }
-        if !isdir && flags & O_TRUNC != 0 && self.init().flags & F_ATOMIC_O_TRUNC != 0 { self.pc_truncated(ino, 0); }
+        if atomic {
+            // The file is open already, so a signal does not end it here: the size is asked for again anyway.
+            if _g.is_none() { _g = self.gate(ino).ok(); }
+            self.pc_truncated(ino, 0);
+        }
         Ok((Fh(fh), open_flags(fl, self.init().flags2 & px::F2_DIRECT_IO_ALLOW_MMAP != 0)))
     }
 
@@ -986,9 +994,14 @@ impl FileOps for FuseFs {
     fn write_file(&self, ino: Ino, fh: Fh, off: u64, src: *const u8, len: usize, cx: &Cx) -> R<usize> {
         self.known(ino)?;
         if self.cfg.rdonly { return Err(EROFS); }
-        // Extending writers of a writeback-cache file serialise like i_rwsem (size read + write are one step).
-        let _g = if self.wb_on() { Some(self.gate(ino)?) } else { None };
-        let size = self.cur_size(ino)?;
+        // Extending writers serialise like i_rwsem (size read + write are one step), with each other and with a truncate;
+        // so does every writer of a writeback-cache file, whose size the kernel keeps.
+        let mut size = self.cur_size(ino)?;
+        let _g = if self.wb_on() || off.saturating_add(len as u64) > size {
+            let g = self.gate(ino)?;
+            size = self.cur_size(ino)?;
+            Some(g)
+        } else { None };
         self.write_at(ino, fh, off, src, len, cx, size)
     }
 }
@@ -1018,6 +1031,10 @@ impl FuseFs {
     fn setattr_x(&self, ino: Ino, fh: Option<Fh>, sa: &SetAttr, cx: &Cx) -> R<Attr> {
         let _stay = kenv::MustFinish::new();
         self.known(ino)?;
+        // A size change and the cache's truncate are one step for every writer that can extend the file (Linux: i_rwsem).
+        // Without that a write that began before the truncate gave the file its old size back, and the truncate's walk
+        // could drop a page that a mapping had dirtied after the file grew again.
+        let _g = if sa.mask & sa::SIZE != 0 { Some(self.gate(ino)?) } else { None };
         self.flush_first(ino)?;
         let mut b = [0u8; 88];
         let mut v = 0u32;

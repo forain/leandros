@@ -121,9 +121,10 @@ impl AddressSpaceOps for FuseAs<'_> {
         Ok(())
     }
     fn invalidate(&self, _ino: Ino, _off: u64, _len: u64) {}
+    fn cur_size(&self, ino: Ino) -> Option<R<u64>> { Some(self.fs.cur_size(ino)) }
 }
 
-/// Held while an `O_APPEND` write of one inode is in flight.
+/// Held while a write that may extend one inode, or a truncate of it, is in flight.
 pub(super) struct AppendGate<'a> { fs: &'a FuseFs, ino: u64, _stay: kenv::MustFinish }
 impl Drop for AppendGate<'_> { fn drop(&mut self) { self.fs.pc.busy.lock().remove(&self.ino); kenv::wake_poll(); } }
 
@@ -469,6 +470,8 @@ impl FuseFs {
     pub(super) fn pc_truncated(&self, ino: Ino, size: u64) {
         // The overlay must not keep a size the truncate just made stale.
         if let Some(l) = self.pc.local.lock().get_mut(&ino.0) { l.size = size; }
+        // Nor may the cached attributes: a reader that settles the cache's size after the truncate reads them (`cur_size`).
+        self.sv.drop_inode(ino.0);
         self.with_fm(ino, Fh(0), Cr { uid: 0, gid: 0, pid: 0 }, WritePolicy::Through, |fm, _| filemap::truncate(fm, ino, size));
     }
 
@@ -528,8 +531,8 @@ impl FuseFs {
             e.size = e.size.max(ks).max(end);
             e.mtime_ns = kenv::realtime_ns() as i64;
         } else {
+            // The cache's size followed in `filemap::write`, which also knows whether a truncate came between.
             self.pc.selfw.lock().insert(ino.0);
-            if let Some(key) = self.pc_sb().and_then(|sb| fscore::fast::key_of(sb, ino.0)) { KSTORE.note_size(key, end); }
         }
         Some(Ok(n as usize))
     }

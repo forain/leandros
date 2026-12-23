@@ -42,6 +42,8 @@
 //!                    mapping shows what the file holds, and a private page that was written stays
 //!   pipefail         pipe() fails (no number free, one free, bad address) more often than there are pipes in the system:
 //!                    nothing stays behind, and the next one works
+//!   splicewait       splice and tee wait on a pipe whose ends are closed meanwhile: the call ends, and a pipe made right
+//!                    after that is not touched
 //!   getdents         every name of a directory exactly once
 //!   sendfile, splice, copyrange   without offsets, from the shared description. Linux takes no lock for these,
 //!                    so they are run and counted (`INFO`), not judged
@@ -1325,7 +1327,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 35] = ["openmode", "kstore", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 37] = ["splicewait", "bufgone", "openmode", "kstore", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1383,6 +1385,7 @@ fn main() {
                                 for listening in [false, true] { dup::sock_race(&mut o, listening); }
                             },
                             "closechange" => if !procs { for w in ["ftruncate", "fallocate", "fchmod", "fchown", "futimens", "fsetxattr", "fremovexattr"] { dup::change_race(&mut o, d, w); } },
+                            "bufgone" => if !procs { for wr in [false, true] { map::buffer_goes(&mut o, d, wr); } },
                             "mapswap" => if !procs { map::swaps(&mut o, d); },
                             "mapaccess" => if !procs { map::access(&mut o, d); },
                             "openmode" => if !procs { mode::modes(&mut o, d); },
@@ -1391,6 +1394,7 @@ fn main() {
                             "sealwrite" => if !procs { seal::seals(&mut o); },
                             "pipefault" => if !procs { seal::pipe_fault(&mut o); seal::pipe_two_pages(&mut o); seal::pipe_sock(&mut o); seal::pipe_exec(&mut o); },
                             "sealdio" => if !procs { seal::seal_dio(&mut o, d); },
+                            "splicewait" => if !procs { for w in ["out of", "into", "pipe to pipe", "tee"] { dup::splice_wait(&mut o, d, w); } },
                             "pipefail" => if !procs { map::pipe_fail(&mut o); },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
                             "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { close_wait(&mut o, d, w); } },

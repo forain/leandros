@@ -129,6 +129,8 @@ fn put(mut id: NsId) {
         // owning user namespace (setns lane).
         let ou = OWNER_UNS[id as usize].swap(0, AcqRel);
         if ou != 0 { put(ou); }
+        ERA[id as usize].fetch_add(1, AcqRel);
+        if SLOT_KIND[id as usize].load(Acquire) == IPC_CLASS { IPC_GONE.store(true, Release); }
         let h = GONE_HOOK.load(Acquire);
         if h != 0 {
             // SAFETY: only `set_ns_gone_hook` stores here, always a `fn(NsId)`.
@@ -324,6 +326,19 @@ static MNT_LIVE: AtomicU32 = AtomicU32::new(0);
 /// True while any non-initial mount namespace exists.
 #[inline]
 pub fn mnt_active() -> bool { MNT_LIVE.load(Relaxed) != 0 }
+
+/// How many flat or user namespaces have had each id and are gone.
+static ERA: [AtomicU32; NS_MAX] = [const { AtomicU32::new(0) }; NS_MAX];
+const IPC_CLASS: u8 = 7;
+static IPC_GONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// A name for the namespace that has `id` now, for objects that belong to it: a later one with the same id has another.
+/// Not for mount namespaces.
+pub fn key_of(id: NsId) -> u64 { (ERA[id as usize].load(Acquire) as u64) << 16 | id as u64 }
+/// Is the namespace of that name still there?
+pub fn key_live(key: u64) -> bool { key_of(key as NsId) == key }
+/// True once after IPC namespaces have gone: their objects are to be removed.
+pub fn take_ipc_gone() -> bool { IPC_GONE.load(Relaxed) && IPC_GONE.swap(false, AcqRel) }
 
 static GONE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -1068,14 +1083,17 @@ pub fn put_raw(id: NsId) { drop(NsRef(id)); }
 /// reading it. `None` when the task does not exist. Kinds without a per-task
 /// table (mnt, uts, cgroup) yield the initial namespace 0.
 pub fn grab(pid: u32, kind: usize) -> Option<NsId> {
+    grab_ref(pid, kind).map(|r| { let id = r.id(); core::mem::forget(r); id })
+}
+/// [`grab`], the reference as a value.
+pub fn grab_ref(pid: u32, kind: usize) -> Option<NsRef> {
     let rq = crate::RUN_QUEUE.lock();
     let t = rq.find_pid(pid)?;
     let id = match kind {
         0 => t.userns.id(), 1 => t.pidns.id(), 2 => t.netns.id(), 3 => t.ipcns.id(),
         7 => t.pidns_child.id(), 5 => t.utsns.id(), 4 => t.mntns.id(), 6 => t.cgns.id(), _ => 0,
     };
-    core::mem::forget(NsRef::get(id));
-    Some(id)
+    Some(NsRef::get(id))
 }
 
 pub const CLONE_NEWNS: usize = 0x0002_0000;

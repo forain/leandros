@@ -1505,8 +1505,8 @@ fn knob_cmd(c: &str) -> i32 {
     e
 }
 
-/// xfsnofail PATH: setattr and fsync of a file on a read-write XFS mount (lane xfsnofail), with the buddy refusing every order-0 block
-/// to this task while one call runs (`retry 4096`: memory is not short, the blocks are gone). Whatever the call needs from a new
+/// xfsnofail PATH: setattr and fsync of a file on a read-write XFS mount (lane xfsnofail), with the buddy refusing every block, single
+/// pages included, to this task while one call runs (`pages`: memory is not short, the blocks are gone). Whatever the call needs from a new
 /// page inside the transaction mutex comes from the mount's nofail pool; the call ends with 0 or ENOMEM (from outside the mutex),
 /// never EIO (a shut down mount). The mount's holds are counted (`oom_nofail_entered`): at least one per call.
 fn case_xfsnofail(path: &str) -> u32 {
@@ -1518,11 +1518,38 @@ fn case_xfsnofail(path: &str) -> u32 {
     if get(&a, "oom_nofail_entered") < 0 { return fail("xfsnofail", "oom_nofail_entered missing".to_string()); }
     let f = match std::fs::File::open(path) /* read-only: the mount takes no data writes; fchmod and fsync work on it */ { Ok(f) => f, Err(e) => return fail("xfsnofail", format!("open {path}: {e}")) };
     let (mut ok, mut enomem, mut bad) = (0u32, 0u32, 0u32);
+    // Open all the time: an open could fail while the pages are refused, and then nothing would end that.
+    let kf = unsafe { open(c"/proc/sys/vm/kfail".as_ptr(), 2, 0) };
+    let knob = |c: &str| unsafe { pwrite(kf, c.as_ptr(), c.len(), 0) == c.len() as isize };
+    let give_back = || (0..1000).any(|_| knob("0"));
+    let refused = || -> i64 { std::fs::read_to_string(KNOB).ok().and_then(|s| s.split_whitespace().nth(8)?.parse().ok()).unwrap_or(-1) };
+    // The refusal is real: a new page of a memfd is one.
+    {
+        extern "C" { fn memfd_create(n: *const std::ffi::c_char, f: u32) -> i32; }
+        let mfd = unsafe { memfd_create(c"xfsnofail".as_ptr(), 0) };
+        let page = [1u8; 4096];
+        let n0 = refused();
+        let armed = knob("pages");
+        let r = unsafe { write(mfd, page.as_ptr(), page.len()) };
+        let e = errno();
+        let off = give_back();
+        let n = refused() - n0;
+        let again = unsafe { write(mfd, page.as_ptr(), page.len()) };
+        unsafe { close(mfd); }
+        if kf < 0 || !armed || !off || r >= 0 || e != ENOMEM || n < 1 || n0 < 0 || again != 4096 {
+            return fail("xfsnofail", format!("pages are not refused: armed={armed} off={off} write={r} errno={e} refused=+{n} write after={again}"));
+        }
+    }
+    let round = |mode: u32| f.set_permissions(std::fs::Permissions::from_mode(mode)).and_then(|_| f.sync_all());
+    let _ = round(0o640); // the pages of this program that a round touches are there from now on
+    let (refused0, t0, mut armed) = (refused(), Instant::now(), 0u32);
     for i in 0..300u32 {
         let mode = if i % 2 == 0 { 0o600 } else { 0o640 };
-        if knob_cmd("order 0") != 0 { return fail("xfsnofail", "the injection was refused".to_string()); }
-        let r = f.set_permissions(std::fs::Permissions::from_mode(mode)).and_then(|_| f.sync_all());
-        knob_cmd("0");
+        // The mount may wait 2 s for its pool in a call: after two minutes the rest of the rounds has its memory.
+        let arm = t0.elapsed().as_secs() < 120;
+        if arm { armed += 1; if !knob("pages") { return fail("xfsnofail", "the injection was refused".to_string()); } }
+        let r = round(mode);
+        if arm && !give_back() { return fail("xfsnofail", "the injection could not be ended".to_string()); }
         let _ = f.sync_all(); // without the injection: the pool is refilled for the next round
         match r {
             Ok(()) => ok += 1,
@@ -1530,6 +1557,9 @@ fn case_xfsnofail(path: &str) -> u32 {
             Err(e) => { bad += 1; if bad < 4 { println!("xfsnofail: call {i}: {e}"); } }
         }
     }
+    unsafe { close(kf); }
+    println!("xfsnofail: {armed} rounds with every page refused, {} refusals, {} ms", refused() - refused0, t0.elapsed().as_millis());
+    if armed < 20 { bad += 1; println!("xfsnofail.armed(rounds={armed}): FAIL"); }
     // The caches serve those calls' small requests without a page, so the pool was not asked. Now every 4th request made under the mount's
     // lock comes from the pool: the calls succeed and the pages were taken.
     let forced0 = get(&kmem(), "oom_nofail_taken");
@@ -2231,6 +2261,82 @@ fn case_failsites() -> u32 {
         unsafe { munmap(m, len); close(kf); }
         off();
         match r { Ok(s) => println!("failsites: maps ok {s}"), Err(s) => { println!("failsites: FAIL maps: {s}"); bad.push("maps".into()); } }
+    }
+    // defer: munmap frees pages that other threads' CPUs still have translations of, and there is no memory for the queue
+    // entry: it waits for the CPUs itself. Fires only where an acknowledgement is late (x86-64 with two CPUs or more).
+    {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let rel = std::sync::atomic::Ordering::Relaxed;
+        let n0 = fired();
+        let r = thread::scope(|s| {
+            for _ in 0..3 { s.spawn(|| while !stop.load(rel) { std::hint::spin_loop(); }); }
+            let run = || -> Result<(), String> {
+                if std::fs::write(P, "1+ defer").is_err() { return Err("cannot arm".into()); }
+                for i in 0..2000usize {
+                    let len = 32 * 4096;
+                    let m = unsafe { mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0) } as *mut u8;
+                    if m as isize == -1 { return Err(format!("mmap errno {}", errno())); }
+                    for p in (0..len).step_by(4096) {
+                        let v = unsafe { m.add(p).read_volatile() };
+                        if v != 0 { return Err(format!("round {i}: a fresh page holds {v}")); }
+                        unsafe { m.add(p).write_volatile(0xA5); }
+                    }
+                    if unsafe { munmap(m as _, len) } != 0 { return Err(format!("munmap errno {}", errno())); }
+                }
+                Ok(())
+            };
+            let r = run();
+            stop.store(true, rel);
+            r
+        });
+        off();
+        match r { Ok(()) => println!("failsites: defer ok (fired {})", fired() - n0), Err(e) => { println!("failsites: FAIL defer: {e}"); bad.push("defer".into()); } }
+    }
+    // unmaplist: munmap, madvise and a mapping over the old one have no memory for the list of the pages they take out. The
+    // pages must all come back, those of a shared object too, and none twice.
+    {
+        extern "C" { fn madvise(a: *mut u8, l: usize, adv: i32) -> i32; }
+        const N: usize = 4096;
+        let len = N * 4096;
+        let fill = |flags: i32| -> Result<*mut u8, String> {
+            let m = unsafe { mmap(std::ptr::null_mut(), len, 3, flags, -1, 0) } as *mut u8;
+            if m as isize == -1 { return Err(format!("mmap errno {}", errno())); }
+            for p in (0..len).step_by(4096) { unsafe { m.add(p).write_volatile(0x5A); } }
+            Ok(m)
+        };
+        let round = |arm: &str, flags: i32| -> Result<(), String> {
+            let m = fill(flags)?;
+            if std::fs::write(P, arm).is_err() { return Err("cannot arm".into()); }
+            let r = unsafe { madvise(m as _, len / 2, 4 /* MADV_DONTNEED */) };
+            off();
+            if r != 0 { return Err(format!("madvise errno {}", errno())); }
+            if flags & 2 != 0 && (0..len / 2).step_by(4096).any(|p| unsafe { m.add(p).read_volatile() } != 0) { return Err("madvise left old data".into()); }
+            if std::fs::write(P, arm).is_err() { return Err("cannot arm".into()); }
+            let q = unsafe { mmap(m as _, len / 4, 3, 0x32, -1, 0) }; // MAP_FIXED over the first quarter
+            let u = unsafe { munmap((m as usize + len / 4) as _, len - len / 4) };
+            off();
+            let zero = q as usize == m as usize && (0..len / 4).step_by(4096).all(|p| unsafe { m.add(p).read_volatile() } == 0);
+            unsafe { munmap(m as _, len / 4); }
+            if !zero || u != 0 { return Err(format!("mmap over it: zero={zero}, munmap {u}")); }
+            Ok(())
+        };
+        let n0 = fired();
+        let mut r = Ok(());
+        for arm in ["1+ unmaplist", "2+ unmaplist", "9+ unmaplist"] {
+            for flags in [0x22, 0x21] { if r.is_ok() { r = round(arm, flags).map_err(|e| format!("{arm} flags {flags:#x}: {e}")); } }
+        }
+        let hits = fired() - n0;
+        if r.is_ok() && hits == 0 { r = Err("the site never fired".into()); }
+        if r.is_ok() {
+            let free = || meminfo("MemFree:");
+            let before = free();
+            for _ in 0..8 { if r.is_ok() { r = round("1+ unmaplist", 0x21).and_then(|_| round("1+ unmaplist", 0x22)); } }
+            // 256 MiB went through; losing the lists would keep it all.
+            let lost = before.saturating_sub(free());
+            if r.is_ok() && lost > 64 << 10 { r = Err(format!("{lost} KiB did not come back")); }
+        }
+        off();
+        match r { Ok(()) => println!("failsites: unmaplist ok (fired {hits})"), Err(e) => { println!("failsites: FAIL unmaplist: {e}"); bad.push("unmaplist".into()); } }
     }
     if bad.is_empty() { pass("failsites", format!("sites={:?}", st())) } else { fail("failsites", bad.join(" ")) }
 }

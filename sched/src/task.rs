@@ -286,6 +286,7 @@ pub const RLIMIT_AS: usize = 9;
 pub const RLIMIT_NPROC: usize = 6;
 pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_SIGPENDING: usize = 11;
+pub const RLIMIT_MSGQUEUE: usize = 12;
 pub const RLIMIT_NICE: usize = 13;
 pub const RLIMIT_RTPRIO: usize = 14;
 /// `/proc/sys/fs/nr_open`: the ceiling RLIMIT_NOFILE's hard limit may be
@@ -304,11 +305,13 @@ pub const NOFILE_DEFAULT_MAX: u64 = 524_288;
 /// table, as Linux defaults it to half of `threads-max`), and is enforced for
 /// non-root callers by `fork_admission`.
 /// RLIMIT_SIGPENDING is a quarter of the real-time signal queue (see `rtq`).
+/// RLIMIT_MSGQUEUE is Linux's default, for the message queues a user has made.
 /// RLIMIT_NOFILE starts at soft 1024 / hard 524288 and is enforced by the fd tables.
 pub const RLIMIT_DEFAULTS: [[u64; 2]; RLIM_NLIMITS] = {
     let mut l = [[RLIM_INFINITY, RLIM_INFINITY]; RLIM_NLIMITS];
     l[RLIMIT_NPROC] = [crate::runqueue::MAX_PROCESSES as u64, crate::runqueue::MAX_PROCESSES as u64];
     l[RLIMIT_SIGPENDING] = [crate::rtq::PER_USER, crate::rtq::PER_USER];
+    l[RLIMIT_MSGQUEUE] = [819_200, 819_200];
     l[RLIMIT_NICE] = [0, 0];
     l[RLIMIT_RTPRIO] = [0, 0];
     l[RLIMIT_NOFILE] = [NOFILE_DEFAULT_CUR, NOFILE_DEFAULT_MAX];
@@ -745,6 +748,8 @@ pub struct Task {
     /// The epoll syscall layer's per-thread interest snapshot (opaque here;
     /// `kernel/src/syscall.rs` `EpCache`). Dropped with the task.
     pub ep_cache: Option<alloc::boxed::Box<dyn core::any::Any + Send>>,
+    /// What the thread died with (`crate::task_kept_swap`), from its scheduler slot. Dropped with the task.
+    pub kept: Option<crate::TaskKept>,
 
     // ââ lane percpu ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
     /// Slot index in the run-queue table (`crate::slot::NO_SLOT` until
@@ -1027,6 +1032,7 @@ impl Task {
             seccomp: crate::seccomp::SeccompSlot::new(),
             listen: crate::PollListen::OFF,
             ep_cache: None,
+            kept: None,
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,
         };
@@ -1348,6 +1354,7 @@ impl Task {
         let ep_cache_ptr = (dest as usize + core::mem::offset_of!(Task, ep_cache))
             as *mut Option<alloc::boxed::Box<dyn core::any::Any + Send>>;
         core::ptr::write(ep_cache_ptr, None);
+        core::ptr::write((dest as usize + core::mem::offset_of!(Task, kept)) as *mut Option<crate::TaskKept>, None);
 
         let msg2 = b"Task::new_kernel_inplace: completed\r\n";
         for &b in msg2 { arch_serial_putc(b); }
@@ -1488,6 +1495,7 @@ impl Task {
             seccomp: crate::seccomp::SeccompSlot::new(),
             listen: crate::PollListen::OFF,
             ep_cache: None,
+            kept: None,
             slot: crate::slot::NO_SLOT,
             magic: crate::slot::TASK_MAGIC,
         };
