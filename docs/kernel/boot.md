@@ -163,6 +163,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 |---|---|---|---|
 | `fscore.fs=` | all on | `none`, `-xfs`, `-fuse`: keep that filesystem on its previous path (a f2fs token only logs a no-op line: its legacy path is deleted) | [fscore](../servers/fscore.md) |
 | `fscore.pcache=` | `1` | per-CPU path cache: `0` off, `verify` compare | [fscore](../servers/fscore.md) |
+| `memfd.memfs=`, `tmpfs.builtin=` | off | `memfd.memfs=1`: memfds on memfs. `tmpfs.builtin=` `all` or a comma list of `tmp`, `shm`, `run`: these trees are memfs instances from boot | [memfs](../design/fscore-memfs.md) |
 | `procfs.synth=`, `tmpfs.memfs=` | `1` | `0` restores the previous VFS-served `/proc` arms, tmpfs | [fscore](../servers/fscore.md) |
 | `memfd.memfs=` | `0` | `1` puts `memfd_create` on memfs | [fscore](../servers/fscore.md) |
 | `xfs.mountro=`, `xfs.dirty=`, `xfs.cache_mb=` | `0`, `recover`, `8` | xfs mount policy and cache | [filesystems](../servers/filesystems.md#xfs) |

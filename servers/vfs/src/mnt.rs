@@ -771,6 +771,13 @@ pub fn fully_visible(ns: NsId, fstype: &str, new_flags: u8) -> bool {
     })
 }
 
+/// Is the mount at exactly `target` in namespace `ns` one of a tmpfs instance?
+pub fn tmpfs_mounted_at(ns: NsId, target: &[u8]) -> bool {
+    let g = NS.lock();
+    let Some(n) = g.get(&ns) else { return false };
+    walk_idx(&n.mnts, target).map_or(false, |(i, off)| off == target.len() && n.mnts[i].fstype == "tmpfs" && n.mnts[i].sb != 0)
+}
+
 /// umount2 of the mount at namespace path `target`. The mount must be the
 /// final component's mountpoint (EINVAL otherwise), not the namespace root,
 /// not locked (EINVAL), and without submounts unless `detach` (EBUSY). A
@@ -1551,6 +1558,11 @@ pub fn tmpfs_inst_of(p: &[u8]) -> Option<u32> {
 pub fn tmpfs_sb_at(mountpoint: &[u8]) -> Option<(u32, u32)> {
     let sb = { let t = ALIASES.lock(); t.iter().find(|a| a.mountpoint == mountpoint).and_then(|a| tmpfs_inst_of(&a.source))? };
     Some((sb, super::sb_refs(sb)?))
+}
+
+/// Is `p` hidden by an alias mounted on it or on a directory above it?
+pub fn covered(p: &[u8]) -> bool {
+    ACTIVE.load(Ordering::Acquire) != 0 && ALIASES.lock().iter().any(|a| under(p, &a.mountpoint))
 }
 
 /// Mount points of the aliases that are further mounts of the f2fs instance served at `source` (lane f2fsdblmnt2).
