@@ -13465,6 +13465,14 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
             None => ctx.params.push((alloc::string::String::from(opt), None)),
         }
     }
+    // The owner of a FUSE mount, as in sys_mount_fuse.
+    if c.fstype.split('.').next() == Some("fuse") {
+        for (k, v) in ctx.params.iter_mut() {
+            let kind = match k.as_str() { "user_id" => 0, "group_id" => 1, _ => continue };
+            let Some(id) = v.as_deref().and_then(|v| v.parse().ok()).and_then(|id| sched::ns::to_k(kind, c.ex.userns, id)) else { return -22 };
+            *v = Some(alloc::format!("{}", id));
+        }
+    }
     let fl = vfs::MountFlags { rdonly: read_only, ..vfs::MountFlags::from_ms(c.flags) };
     let r = match rw {
         Some((tree, d)) => crate::fstype::serve_mount_ex(ty, dev, mount_point, fl, false,
@@ -14299,7 +14307,11 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
 #[cfg(feature = "drv-fuse-fs")]
 fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_m: MStr, ex: &MountExtra, dev: Option<usize>) -> isize {
     let data = if data_m.is_null() { Vec::new() } else { match data_m.short() { Ok(v) => v, Err(e) => return e } };
-    let opts = match core::str::from_utf8(&data).ok().and_then(fuse_server::parse_opts) { Some(o) => o, None => return -22 };
+    let mut opts = match core::str::from_utf8(&data).ok().and_then(fuse_server::parse_opts) { Some(o) => o, None => return -22 };
+    // The ids are those of the user namespace that makes the mount; EINVAL for one it does not have.
+    let ids = (sched::ns::to_k(0, ex.userns, opts.user_id), sched::ns::to_k(1, ex.userns, opts.group_id));
+    let (Some(uid), Some(gid)) = ids else { return -22 };
+    (opts.user_id, opts.group_id) = (uid, gid);
     let pid = current_pid();
     let open_id = match ex.pin.or_else(|| vfs::vfs_get_node_kind(pid, opts.fd as usize)) {
         Some(vfs::VnodeKind::DynamicDevice { port, dev_id, open_id }) if fuse_server::is_fuse_device(port, dev_id) => open_id,

@@ -179,6 +179,17 @@ pub unsafe fn phase16() {
     let dev = open(b"/dev/fuse\0".as_ptr(), O_RDWR, 0);
     let dp = fork();
     if dp == 0 { daemon16(dev); }
+    // Each of these options has to be there.
+    let mut refused = true;
+    for t in [&b"fd=000,user_id=0,group_id=0,allow_other\0"[..], b"fd=000,rootmode=40000,group_id=0,allow_other\0", b"fd=000,rootmode=40000,user_id=0,allow_other\0"] {
+        let mut o = [0u8; 64];
+        o[..t.len()].copy_from_slice(t);
+        o[3] = b'0' + (dev / 100 % 10) as u8; o[4] = b'0' + (dev / 10 % 10) as u8; o[5] = b'0' + (dev % 10) as u8;
+        let r = mount(b"t16\0".as_ptr(), M16.as_ptr(), b"fuse.t16\0".as_ptr(), 0, o.as_ptr());
+        refused &= r != 0 && get_errno() == 22;
+        if r == 0 { umount2(M16.as_ptr(), 2); }
+    }
+    verdict(b"fuse16_mount_needs_its_options", refused);
     let mut o = *b"fd=000,rootmode=40000,user_id=0,group_id=0,allow_other\0";
     o[3] = b'0' + (dev / 100 % 10) as u8; o[4] = b'0' + (dev / 10 % 10) as u8; o[5] = b'0' + (dev % 10) as u8;
     let m = mount(b"t16\0".as_ptr(), M16.as_ptr(), b"fuse.t16\0".as_ptr(), 0, o.as_ptr());

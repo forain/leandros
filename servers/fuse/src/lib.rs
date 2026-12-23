@@ -640,21 +640,23 @@ fn give_back(fsx: Option<Arc<fs::FuseFs>>, reqs: Vec<Req>) {
 /// Parsed `mount(2)` data string.
 pub struct MountOpts { pub fd: i32, pub rootmode: u32, pub user_id: u32, pub group_id: u32, pub allow_other: bool, pub default_permissions: bool }
 
+/// As on Linux `fd`, `rootmode`, `user_id` and `group_id` have to be there.
 pub fn parse_opts(s: &str) -> Option<MountOpts> {
+    let mut there = [false; 3];
     let mut o = MountOpts { fd: -1, rootmode: 0o40000, user_id: 0, group_id: 0, allow_other: false, default_permissions: false };
     for kv in s.split(',') {
         let (k, v) = match kv.split_once('=') { Some((k, v)) => (k, v), None => (kv, "") };
         match k {
             "fd" => o.fd = v.parse().ok()?,
-            "rootmode" => o.rootmode = u32::from_str_radix(v, 8).ok()?,
-            "user_id" => o.user_id = v.parse().ok()?,
-            "group_id" => o.group_id = v.parse().ok()?,
+            "rootmode" => { o.rootmode = u32::from_str_radix(v, 8).ok()?; there[0] = true; }
+            "user_id" => { o.user_id = v.parse().ok()?; there[1] = true; }
+            "group_id" => { o.group_id = v.parse().ok()?; there[2] = true; }
             "allow_other" => o.allow_other = true,
             "default_permissions" => o.default_permissions = true,
             _ => {}
         }
     }
-    if o.fd < 0 { None } else { Some(o) }
+    if o.fd < 0 || there != [true; 3] { None } else { Some(o) }
 }
 
 /// Attach the daemon's device open `open_id` to a new mount (`prefix`, kernel `port`; the module
