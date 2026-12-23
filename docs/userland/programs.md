@@ -243,7 +243,7 @@ real argv from `/proc/<pid>/cmdline`, or `[comm]` for kernel threads. The simple
 | `firefox` | Firefox 136 from Alpine, hardware WebRender on virgl | [ports.md](ports.md#firefox) |
 | `doom` | doomgeneric, as a Wayland client under COSMIC or on KMS/fbdev on a text VT | [ports.md](ports.md#doom) |
 | `mame` | MAME with a LeandrOS OSD | [ports.md](ports.md#mame) |
-| `leandros-applet`, `wl-globals` | the panel's stand-in clock; a `wl_registry` dumper for every Wayland socket (measurement only) | [../desktop/session.md](../desktop/session.md#the-panel-and-its-applets) |
+| `wl-globals` | a `wl_registry` dumper for every Wayland socket (measurement only) | [../desktop/session.md](../desktop/session.md#the-panel-and-its-applets) |
 
 ## Regression tests
 

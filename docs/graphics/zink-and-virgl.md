@@ -120,7 +120,7 @@ Frame rates come from [`scripts/zinkbench.py`](../../scripts/zinkbench.py) (80 s
 
 ## Code and tests
 
-- [`ports/greetd/data/gpu-env`](../../ports/greetd/data/gpu-env), [`ports/mesa/gpuprobe.c`](../../ports/mesa/gpuprobe.c) — renderer selection and verification.
+- [`ports/greetd/data/gpu-env`](../../ports/greetd/data/gpu-env), [`ports/gputests/gpuprobe.c`](../../ports/gputests/gpuprobe.c) — renderer selection and verification.
 - [`scripts/run-qemu.sh`](../../scripts/run-qemu.sh) — device selection, host workarounds; [`scripts/mac-qemu-gpu/`](../../scripts/mac-qemu-gpu) — the Mac GPU QEMU.
 - [`scripts/zinkbench.py`](../../scripts/zinkbench.py), [`scripts/gpuirqbench.py`](../../scripts/gpuirqbench.py) — benchmarks.
 - [`userland/drmsmoke`](../../userland/drmsmoke/src/main.rs), [`userland/venustest`](../../userland/venustest).

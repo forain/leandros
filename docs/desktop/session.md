@@ -209,7 +209,7 @@ cosmic-settings-daemon asks `login1.Session.SetBrightness` to change the backlig
 ### The panel and its applets
 
 Five real applets ship — `CosmicPanel{Launcher,App,Workspaces}Button`, `CosmicAppletTiling`
-and `CosmicAppletMinimize` — plus the stand-in clock (replaced by the real time applet where `cosmic-applets-panel` is staged), and, when the PipeWire port is staged,
+and `CosmicAppletMinimize` — and, when the PipeWire port is staged,
 `cosmic-applet-audio` (the panel's Sound icon). Eight applet processes run for the first
 six, because `entries` is `["Panel", "Dock"]`: the two spaces resolve their plugin lists
 independently, and two applets appear in both. **A name is not a process**, and reasoning
@@ -217,7 +217,7 @@ about "how many applets" as a count is what made an earlier diagnosis wrong (bel
 
 **Panel config defaults** (lane panellate, 2026-11-18). The epoch-1.3.0 default schema lacks two keys the panel's config struct has, `padding_overlap` and `keep_style_on_maximize`. A missing key makes `CosmicPanelContainerConfig::load()` fail, and the panel then rewrites every key of both entries into `~/.config/cosmic` before it connects to Wayland: 9 to 14 s on x86_64 KVM with virgl, during which the first terminal was mapped before the Panel and Dock layer surfaces, which then took its keyboard focus and swallowed the first typing. `scripts/mkfs-f2fs-populated.py` now stages the code defaults (`0.5` and `false`) for any entry that lacks them. `ffsession --paneltrace` (opt-in) records the panel's Wayland timestamps and sampler period. A lone f2fs `fsync` no longer waits out the group-commit window, which cut a cosmic-config key write from 175 to 23 ms on x86_64 (lane cfgwrite);
 
-Since lane cosapplets the unmodified upstream applets from cosmic-applets are staged too ([`ports/cosmic-applets-panel`](../../ports/cosmic-applets-panel): `build.sh` plus eight upstream `.desktop` files, and a build-all/mkfs hook that stages each binary together with its `.desktop`, or neither, with a WARNING): time (the real one replaces the stand-in clock's `.desktop`), battery, notifications, status-area, workspaces, input-sources, a11y and cosmic-app-list; lane deskmenu adds `cosmic-applet-power` (started exactly once per session) and the Bluetooth applet comes from lane cosmicbt (below). In an aarch64/virgl session the panel started time, battery, notifications, status-area, input-sources, a11y and app-list and each stayed up with no applet panic. Two honest caveats: the workspaces applet is staged but cosmic-panel's default config does not launch it (it needs a panel config entry), and the battery applet shows data only where UPower has some (above). In the power applet, Lock is a no-op (no locker exists), Suspend returns `NotSupported`, and log-out to the greeter is unverified on hardware.
+Since lane cosapplets the unmodified upstream applets from cosmic-applets are staged too ([`ports/cosmic-applets-panel`](../../ports/cosmic-applets-panel): `build.sh` plus eight upstream `.desktop` files, and a build-all/mkfs hook that stages each binary together with its `.desktop`, or neither, with a WARNING): time (the real one replaces the stand-in clock's `.desktop`), battery, notifications, status-area, workspaces, input-sources, a11y and cosmic-app-list; lane deskmenu adds `cosmic-applet-power` (started exactly once per session) and the Bluetooth applet comes from lane cosmicbt (below). In an aarch64/virgl session the panel started time, battery, notifications, status-area, input-sources, a11y and app-list and each stayed up with no applet panic. Two honest caveats: the workspaces applet needs a panel config entry, which the image ships ([below](#audio-applet-and-workspaces-applet-cosapplets2-2026-10-30)), and the battery applet shows data only where UPower has some (above). In the power applet, Lock is a no-op (no locker exists), Suspend returns `NotSupported`, and log-out to the greeter is unverified on hardware.
 
 **Bluetooth.** The Bluetooth applet and Settings page use the `org.bluez` shim over btd ([../servers/bluetooth.md](../servers/bluetooth.md#c-orgbluez-for-the-desktop-leandros-sysbus-bluez-portssysbussrcbluez)), D-Bus-activated on first use through `org.bluez.service`. `ports/cosmic-applet-bluetooth` builds unmodified upstream (bluer 0.17.4, linked against `libdbus-1.so.3` from `ports/libdbus`). Access is by group: `bluetooth` (gid 112, containing the desktop user) owns `btd.sock` and `/run/bluetooth/bthid.connect` as `root:bluetooth 0660`; `/run` is a tmpfs. Because the shim and the other sysbus services live in one shared binary, `leandros-sysbus` embeds a `leandros-sysbus-services:<subcommands>;` marker and mkfs refuses an image whose staged binary does not list every subcommand a `.service` names (a stale shared artifact otherwise looks like "service unknown").
 
@@ -241,10 +241,8 @@ How the panel finds an applet shapes the staging
   dock lays out around it, and zero pixels are painted — identical to "the applet never
   started". The staging therefore cross-checks every `Icon=` name against the staged themes
   and warns on a miss.
-- The clock is `leandros-applet`, a ~230-line dependency-free `wl_shm` client staged under
-  `com.system76.CosmicAppletTime.desktop`. It exists because cosmic-panel renders nothing
-  while it has no content (`actual_size <= 20` early-returns), which is what kept the first
-  desktop's bar invisible; the real time applet was not needed to prove the panel.
+- cosmic-panel renders nothing while it has no content (`actual_size <= 20` returns early): a panel whose applets all
+  fail to start is an invisible bar, not an empty one.
 - The panel applets stay on iced's tiny-skia renderer: they are clients of cosmic-panel's
   embedded Wayland server, which only offers `zwp_linux_dmabuf_v1` if its GLES renderer
   already exists when the display is bound at startup.

@@ -20,7 +20,7 @@
 #               `guid(UUID):` so Limine loads kernel and initrd from there.
 #   --yes       required by install and remove.
 #
-# Follows docs/design/dualboot-methodology.md principle 8. The only paths this
+# Follows the rule of userland/leandros-install/README.md. The only paths this
 # script ever writes or deletes on the ESP:
 #   /EFI/leandros/BOOTX64.EFI        Limine (revision >= 6 boot protocol;
 #                                    never use an older Limine)
