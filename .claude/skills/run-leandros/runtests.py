@@ -32,6 +32,7 @@ Options:
                              blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
                              fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro under =m)
+                             fatrw    host:fatrwtest.py alone (vfat/exfat read-write with fat.rw=1: file operations, full volume, remount, power cut, fsck.fat / fsck.exfat on the host)
                              fatro    host:fatrotest.py alone (read-only vfat/exfat, images from fatimg.py: every file by sha256, mount options, names, statfs, damaged images, 200x mount)
                              xfsrwmnt host:xfsrwmnt.py alone (XFS read-write mount, xfs.rw=1: gate, owned write fence, setattr, fsync reaches the log, umount leaves a clean log; xfs.rw=0 images bit-identical; xfs_repair -n + Linux loop mount of the image FILES)
                              xfsrecov host:xfsrecov.py alone (XFS ro mount of DIRTY logs: in-memory replay, tree vs the Linux-recovered oracle, image hashes unchanged, write fence)
@@ -528,6 +529,7 @@ ALONENEW = [
                 "host:udppeertest.py",
                 "host:xfsrotest.py",
                 "host:fatrotest.py",
+                "host:fatrwtest.py",
                 "host:fatmodtest.py",
                 "host:v6injecttest.py",
 ]
@@ -970,6 +972,8 @@ SUITES = {
     "xfsro": ["host:xfsrotest.py"],
     # lane fatread: read-only vfat and exfat (images from fatimg.py: every file by hash, options, names, statfs, fence, damaged images, 200x mount).
     "fatro": ["host:fatrotest.py"],
+    # vfat and exfat mounted read-write (fat.rw=1): file operations, full volume, remount, power cut, fsck on the host.
+    "fatrw": ["host:fatrwtest.py"],
     # lane fatread: vfat and exfat as the loadable module fat.ko (private FAT_FS=m variant): autoload by type, EBUSY, reload x3, 200x race, blacklist, fatro under =m.
     "fatmod": ["host:fatmodtest.py"],
     # lane xfsw7a: read-write mount of a volume that passes the gate (setattr only), fence, umount record, xfs.rw=0 unchanged.
@@ -1302,6 +1306,7 @@ HOST_TIMEOUTS["stoplocktest.py"] = 1500
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
+HOST_TIMEOUTS["fatrwtest.py"] = 1800
 HOST_TIMEOUTS["fatmodtest.py"] = 5400
 HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge
 

@@ -357,6 +357,8 @@ impl Serve {
                 if !self.mayf(c, &op.v, xattr::MAY_EXEC) || !self.mayf(c, &np.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
                 let src = self.lookup_child(host, op.ino, on, cx)?;
                 let dst = match self.lookup_child(host, np.ino, nn, cx) {
+                    // Another spelling of the source itself (no hard links there): the name changes its case, nothing is replaced.
+                    Ok(d) if d.ino == src.ino && !ex && (on != nn || op.ino != np.ino) && self.info.features.has(FsFeatures::CASEFOLD) => None,
                     Ok(d) => Some(d),
                     Err(e) if e == ENOENT => None,
                     Err(e) => return Err(e.into()),
