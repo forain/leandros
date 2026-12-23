@@ -141,11 +141,19 @@ struct Deferred {
     owner: usize,
     ticket: crate::paging::FlushTicket,
     frames: Vec<usize>,
+    /// More frames, in full lists.
+    more: Vec<Vec<usize>>,
     blocks: Vec<(usize, usize)>,
     dev: Vec<(usize, usize)>,
-    tables: Vec<usize>,
+    tables: crate::paging::TableList,
     /// Next entry of the queue. A list, so that nothing is allocated under its lock and putting an entry back needs no memory.
     next: Option<Box<Deferred>>,
+}
+
+impl Deferred {
+    fn new(owner: usize, ticket: crate::paging::FlushTicket) -> Deferred {
+        Deferred { owner, ticket, frames: Vec::new(), more: Vec::new(), blocks: Vec::new(), dev: Vec::new(), tables: Default::default(), next: None }
+    }
 }
 
 static DEFERRED: spin::Mutex<Option<Box<Deferred>>> = spin::Mutex::new(None);
@@ -157,11 +165,89 @@ pub static DEFERRED_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
 
 fn release_deferred(d: Deferred) {
     for phys in d.frames { crate::pageref::unref_or_free(phys, 0); }
+    for v in d.more { for phys in v { crate::pageref::unref_or_free(phys, 0); } }
     for (phys, order) in d.blocks { buddy_free(phys, order); }
     for (phys, len) in d.dev { device_vma_release(phys, len); }
     if !d.tables.is_empty() {
-        PT_PAGES_PRUNED.fetch_add(d.tables.len(), Ordering::Relaxed);
-        for phys in d.tables { buddy_free(phys, 0); }
+        PT_PAGES_PRUNED.fetch_add(d.tables.free(), Ordering::Relaxed);
+    }
+}
+
+/// Wait for `t` right here, whoever wants the address space meanwhile: there is no memory to remember what it protects. False:
+/// a CPU never answered. The caller then gives that memory up; a stale translation of memory in use would cost more.
+fn wait_flushed(t: &mut crate::paging::FlushTicket) -> bool {
+    for _ in 0..8 {
+        if crate::paging::flush_wait(t) { return true; }
+        DEFERRED_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+    }
+    false
+}
+
+/// The range an unmap flushes: page-table root, first address, pages.
+#[derive(Clone, Copy)]
+struct Span { root: usize, va: usize, pages: usize }
+
+impl Span {
+    /// Flush and wait; see [`wait_flushed`].
+    #[cold]
+    fn flush_now(self) -> bool { wait_flushed(&mut tlb_flush_range_start(self.root, self.va, self.pages)) }
+}
+
+/// The frames an unmap takes out of a mapping, kept until the flush. An unmap cannot fail halfway, so neither can this: the
+/// lists have at most a page each, however large the mapping, and without memory for another one the frames go through a small
+/// array, flushed and released batch by batch.
+struct Gone {
+    list: Vec<usize>,
+    full: Vec<Vec<usize>>,
+    small: [usize; 32],
+    nsmall: usize,
+    /// No memory for a list: not asked for again, each try may wait for some.
+    dry: bool,
+    n: usize,
+}
+
+impl Gone {
+    /// Frames in one list.
+    const LIST: usize = PAGE_SIZE / core::mem::size_of::<usize>();
+
+    fn new() -> Gone { Gone { list: Vec::new(), full: Vec::new(), small: [0; 32], nsmall: 0, dry: false, n: 0 } }
+
+    /// `phys` left the page table; `s` is the range the caller unmaps.
+    #[inline]
+    fn push(&mut self, phys: usize, s: Span) {
+        self.n += 1;
+        if self.list.len() < self.list.capacity() || self.grow() { self.list.push(phys); return; }
+        self.small[self.nsmall] = phys;
+        self.nsmall += 1;
+        if self.nsmall == self.small.len() { self.settle(s); }
+    }
+
+    #[inline(never)]
+    fn grow(&mut self) -> bool {
+        if self.dry { return false; }
+        let ok = !crate::failinj::fail(crate::failinj::UNMAP_LIST) && if self.list.capacity() < Self::LIST {
+            self.list.try_reserve_exact(self.list.capacity().max(8).min(Self::LIST - self.list.len())).is_ok()
+        } else {
+            let mut next = Vec::new();
+            next.try_reserve_exact(Self::LIST).is_ok() && self.full.try_reserve(1).is_ok() && {
+                self.full.push(core::mem::replace(&mut self.list, next));
+                true
+            }
+        };
+        self.dry = !ok;
+        ok
+    }
+
+    #[cold]
+    fn settle(&mut self, s: Span) {
+        if s.flush_now() { for &phys in &self.small[..self.nsmall] { crate::pageref::unref_or_free(phys, 0); } }
+        self.nsmall = 0;
+    }
+
+    /// All frames are in: the lists, for the entry of the unmap's own flush.
+    fn into_lists(mut self, s: Span) -> (Vec<usize>, Vec<Vec<usize>>) {
+        if self.nsmall != 0 { self.settle(s); }
+        (self.list, self.full)
     }
 }
 
@@ -172,10 +258,7 @@ fn free_after_flush(mut d: Deferred) {
     // SAFETY: a layout of non-zero size.
     let p = if crate::failinj::fail(crate::failinj::DEFER) { core::ptr::null_mut() } else { unsafe { alloc::alloc::alloc(l) as *mut Deferred } };
     if p.is_null() {
-        // No memory for the entry: wait here, whoever wants the address space meanwhile. Frames are being freed,
-        // so it is worth it. A CPU that never answers costs the frames, a stale translation would cost more.
-        for _ in 0..8 { if crate::paging::flush_wait(&mut d.ticket) { release_deferred(d); return; } DEFERRED_TIMEOUTS.fetch_add(1, Ordering::Relaxed); }
-        core::mem::forget(d);
+        if wait_flushed(&mut d.ticket) { release_deferred(d); } else { core::mem::forget(d); }
         return;
     }
     // SAFETY: a fresh block of the global allocator with the layout of `Deferred`, written before it becomes a Box.
@@ -197,9 +280,13 @@ fn queue_deferred(mut b: Box<Deferred>) {
 /// so no large allocation is made here, where memory is usually short.
 fn free_prefill_after(owner: usize, t: crate::paging::FlushTicket, fill: Prefill) {
     let copy = || crate::paging::FlushTicket { mask: t.mask, root: t.root, gens: t.gens };
-    let put = |frames, blocks| free_after_flush(Deferred { owner, ticket: copy(), frames, blocks, dev: Vec::new(), tables: Vec::new(), next: None });
+    let put = |frames, blocks| free_after_flush(Deferred { frames, blocks, ..Deferred::new(owner, copy()) });
     match fill {
-        Prefill::Block { phys, pages } => put(Vec::new(), alloc::vec![(phys, pages_to_order(pages))]),
+        Prefill::Block { phys, pages } => {
+            let mut b = Vec::new();
+            if b.try_reserve_exact(1).is_ok() { b.push((phys, pages_to_order(pages))); put(Vec::new(), b); }
+            else if wait_flushed(&mut copy()) { buddy_free(phys, pages_to_order(pages)); }
+        }
         Prefill::Pages(v) => for c in v.into_chunks() { put(c, Vec::new()); },
     }
 }
@@ -232,7 +319,7 @@ pub fn set_hold_deferred(on: bool) { HOLD_DEFERRED.store(on, Ordering::Relaxed);
 /// Tests: queue `frames` as an unmap whose flush is complete, but nobody looked yet.
 pub fn test_defer(frames: Vec<usize>) {
     DEFERRED_LEN.fetch_add(1, Ordering::Relaxed);
-    queue_deferred(Box::new(Deferred { owner: 0, ticket: crate::paging::FlushTicket::EMPTY, frames, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new(), next: None }));
+    queue_deferred(Box::new(Deferred { frames, ..Deferred::new(0, crate::paging::FlushTicket::EMPTY) }));
 }
 
 /// `None`: poll all. `Some(None)`: wait for all. `Some(Some(o))`: wait for owner `o`'s.
@@ -2743,7 +2830,10 @@ impl AddressSpace {
         // CPU has dropped its translation, a sibling thread can still write
         // through it, and a frame already handed to another process would
         // take that write.
-        let mut released: Vec<usize> = Vec::new();
+        // Neither list may need memory that is not there: half an unmap
+        // cannot be taken back (see `Gone`).
+        let span = Span { root: pt, va: virt, pages: len / PAGE_SIZE };
+        let mut released = Gone::new();
         let mut released_blocks: Vec<(usize, usize)> = Vec::new();
         let mut released_dev: Vec<(usize, usize)> = Vec::new();
 
@@ -2761,7 +2851,7 @@ impl AddressSpace {
                 for (i, phys) in region.lazy_pages.present() {
                     {
                         unsafe { unmap_page(pt, r_start + i * PAGE_SIZE); }
-                        released.push(phys);
+                        released.push(phys, span);
                         did_unmap = true;
                     }
                 }
@@ -2769,13 +2859,15 @@ impl AddressSpace {
                 // Device mapping: drop the PTEs but never free the phys range.
                 // Its reference on the range goes after the TLB flush below.
                 unsafe { crate::paging::unmap_pages(pt, r_start, n_pages); }
-                released_dev.push((region.phys, r_end - r_start));
+                if released_dev.try_reserve(1).is_ok() { released_dev.push((region.phys, r_end - r_start)); }
+                else if span.flush_now() { device_vma_release(region.phys, r_end - r_start); }
                 did_unmap = true;
             } else {
                 // Eager, contiguous buddy-backed block: unmap and free whole.
                 unsafe { crate::paging::unmap_pages(pt, r_start, n_pages); }
                 if region.phys != 0 {
-                    released_blocks.push((region.phys, pages_to_order(n_pages)));
+                    if released_blocks.try_reserve(1).is_ok() { released_blocks.push((region.phys, pages_to_order(n_pages))); }
+                    else if span.flush_now() { buddy_free(region.phys, pages_to_order(n_pages)); }
                 }
                 did_unmap = true;
             }
@@ -2805,14 +2897,15 @@ impl AddressSpace {
         // `tlbi vaae1is`/`vmalle1is` drop the non-leaf entries too).
         crate::lockprof::seg(1, q1);
         let q2 = crate::lockprof::t();
-        let mut tables: Vec<usize> = Vec::new();
+        let mut tables = crate::paging::TableList::default();
         unsafe { crate::paging::prune_user_page_tables(pt, virt, end, &mut tables); }
         crate::lockprof::seg(2, q2);
         let q3 = crate::lockprof::t();
         let ticket = if did_unmap || !tables.is_empty() { tlb_flush_range_start(pt, virt, len / PAGE_SIZE) } else { crate::paging::FlushTicket::EMPTY };
         crate::lockprof::seg(3, q3);
         let q4 = crate::lockprof::t();
-        free_after_flush(Deferred { owner: pt, ticket, frames: released, blocks: released_blocks, dev: released_dev, tables, next: None });
+        let (frames, more) = released.into_lists(span);
+        free_after_flush(Deferred { frames, more, blocks: released_blocks, dev: released_dev, tables, ..Deferred::new(pt, ticket) });
         crate::lockprof::seg(4, q4);
         true
     }
@@ -2937,7 +3030,8 @@ impl AddressSpace {
 
         let pt = self.page_table_root;
         let mut covered = 0usize;
-        let mut released: Vec<usize> = Vec::new();
+        let span = Span { root: pt, va: virt, pages: len / PAGE_SIZE };
+        let mut released = Gone::new();
         for region in self.regions.iter_mut().filter_map(|r| r.as_mut()) {
             if region.end <= virt || region.start >= end { continue; }
             let lo = region.start.max(virt);
@@ -2964,7 +3058,7 @@ impl AddressSpace {
                     region.lazy_pages[i] = 0;
                     region.set_written(i, false);
                     region.lazy_count = region.lazy_count.saturating_sub(1);
-                    released.push(phys);
+                    released.push(phys, span);
                 }
             } else if region.phys != 0 && !is_file_backed(region.file_cap) {
                 // An eager anonymous block is never shared (fork converts it
@@ -2975,9 +3069,10 @@ impl AddressSpace {
                 }
             }
         }
-        if !released.is_empty() {
+        if released.n != 0 {
             let t = tlb_flush_range_start(pt, virt, len / PAGE_SIZE);
-            free_after_flush(Deferred { owner: pt, ticket: t, frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new(), next: None });
+            let (frames, more) = released.into_lists(span);
+            free_after_flush(Deferred { frames, more, ..Deferred::new(pt, t) });
         }
         covered == len
     }
@@ -2995,7 +3090,8 @@ impl AddressSpace {
         if len == 0 { return 0; }
         self.update_hiwater();
         let pt = self.page_table_root;
-        let mut released: Vec<usize> = Vec::new();
+        let span = Span { root: pt, va: virt, pages: len / PAGE_SIZE };
+        let mut released = Gone::new();
         for region in self.regions.iter_mut().filter_map(|r| r.as_mut()) {
             if region.end <= virt || region.start >= end { continue; }
             if !region.lazy || region.map_flags & MAP_SHARED != 0 || region.file_cap == usize::MAX { continue; }
@@ -3011,13 +3107,14 @@ impl AddressSpace {
                 region.lazy_pages[i] = 0;
                 region.set_written(i, false);
                 region.lazy_count = region.lazy_count.saturating_sub(1);
-                released.push(phys);
+                released.push(phys, span);
             }
         }
-        let n = released.len();
+        let n = released.n;
         if n != 0 {
             let t = tlb_flush_range_start(pt, virt, len / PAGE_SIZE);
-            free_after_flush(Deferred { owner: pt, ticket: t, frames: released, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new(), next: None });
+            let (frames, more) = released.into_lists(span);
+            free_after_flush(Deferred { frames, more, ..Deferred::new(pt, t) });
         }
         n
     }
@@ -3318,30 +3415,30 @@ impl AddressSpace {
             unsafe { unmap_page(pt, addr + i * PAGE_SIZE); }
             had_pte = true;
         }
-        let mut tables: Vec<usize> = Vec::new();
+        let mut tables = crate::paging::TableList::default();
         if !dontunmap {
             unsafe { crate::paging::prune_user_page_tables(pt, addr, old_end, &mut tables); }
         }
         if had_pte || !tables.is_empty() { tlb_flush_range(pt, addr, old_pages); }
         if !tables.is_empty() {
-            PT_PAGES_PRUNED.fetch_add(tables.len(), Ordering::Relaxed);
-            for phys in tables { buddy_free(phys, 0); }
+            PT_PAGES_PRUNED.fetch_add(tables.free(), Ordering::Relaxed);
         }
 
         r.start = dest;
         r.end = dest + old_len;
         if access {
-            let mut lost: Vec<usize> = Vec::new();
+            let mut lost = usize::MAX; // the first one
             for (i, phys) in r.lazy_pages.present() {
                 // A frame still shared copy-on-write stays read-only; a
                 // clean file page too (`install_flags`).
                 let mut f = r.install_flags(i, r.flags);
                 if r.cow && crate::pageref::sharers(phys) > 1 { f = f & !PageFlags::WRITABLE; }
-                if !unsafe { map_page(pt, dest + i * PAGE_SIZE, phys, f) } { lost.push(i); }
+                if !unsafe { map_page(pt, dest + i * PAGE_SIZE, phys, f) } { lost = lost.min(i); }
             }
             // No page table for the destination (out of memory): such a
             // page is dropped rather than left present without a PTE.
-            for i in lost {
+            for i in lost..r.lazy_pages.len() {
+                if r.lazy_pages[i] == 0 || crate::paging::leaf_pte(pt, dest + i * PAGE_SIZE) != 0 { continue; }
                 let phys = core::mem::replace(&mut r.lazy_pages[i], 0);
                 r.set_written(i, false);
                 r.lazy_count -= 1;
@@ -3438,7 +3535,7 @@ impl AddressSpace {
                 let (va, pages) = (r.start + lo * PAGE_SIZE, hi - lo + 1);
                 if heap {
                     let ticket = tlb_flush_range_start(pt, va, pages);
-                    free_after_flush(Deferred { owner: pt, ticket, frames: big, blocks: Vec::new(), dev: Vec::new(), tables: Vec::new(), next: None });
+                    free_after_flush(Deferred { frames: big, ..Deferred::new(pt, ticket) });
                 } else {
                     tlb_flush_range(pt, va, pages);
                     for &phys in &small[..n] { crate::pageref::unref_or_free(phys, 0); }

@@ -100,20 +100,48 @@ extern "C" {
     fn arch_user_reserved_range(i: usize, out: *mut usize) -> bool;
 }
 
+/// Page tables taken out of an address space, to be freed after the flush. The list is in the tables' own first entries, so an
+/// unmap needs no memory for it. A link is a page address: bit 0 is clear, which both architectures read as "not present"
+/// (a CPU may walk through an unlinked table until the flush).
+#[derive(Default)]
+pub struct TableList { head: usize }
+
+impl TableList {
+    pub fn is_empty(&self) -> bool { self.head == 0 }
+    /// Free the tables; how many there were. Every CPU must have flushed.
+    pub fn free(mut self) -> usize {
+        let mut n = 0;
+        while self.head != 0 {
+            let phys = self.head;
+            // SAFETY: an unlinked table nobody else uses; its first entry is the link.
+            self.head = unsafe { (crate::phys_to_virt(phys) as *const usize).read() };
+            // SAFETY: as above. The other entries are empty already.
+            unsafe { (crate::phys_to_virt(phys) as *mut usize).write(0); }
+            crate::buddy::free(phys, 0);
+            n += 1;
+        }
+        n
+    }
+}
+
 extern "C" fn push_table(ctx: *mut u8, phys: usize) {
-    let v = unsafe { &mut *(ctx as *mut alloc::vec::Vec<usize>) };
-    v.push(phys);
+    // SAFETY: `prune_user_page_tables` passes its list; `phys` is an empty table that is no longer linked.
+    unsafe {
+        let l = &mut *(ctx as *mut TableList);
+        (crate::phys_to_virt(phys) as *mut usize).write_volatile(l.head);
+        l.head = phys;
+    }
 }
 
 /// Unlink the page-table nodes left empty in `[va, end)` of the user root
-/// `page_table_root`, appending their physical addresses to `out`. The caller
+/// `page_table_root`, putting them on `out`. The caller
 /// must flush `[va, end)` on every CPU (`tlb_flush_range`) before freeing
 /// them: a walk cache may still point into an unlinked node until then.
 pub unsafe fn prune_user_page_tables(page_table_root: usize, va: usize, end: usize,
-                                     out: &mut alloc::vec::Vec<usize>) -> usize {
+                                     out: &mut TableList) -> usize {
     if va >= end { return 0; }
     arch_prune_user_tables(page_table_root, va, end, push_table,
-                           out as *mut alloc::vec::Vec<usize> as *mut u8)
+                           out as *mut TableList as *mut u8)
 }
 
 /// The `i`-th arch-reserved user range (see `arch_user_reserved_range`).
