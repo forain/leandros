@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""NVMe lost-interrupt watchdog (lane nvmepark), QEMU x86_64 `-device nvme` over MSI-X.
+"""NVMe lost-interrupt watchdog (lane nvmepark), QEMU `-device nvme` over MSI-X (x86_64, and aarch64 with a GICv3 ITS).
 
 Two boots with the Amazon quirks forced and `nvme.dropirq=3` (the I/O MSI-X handler skips its reap on every
 3rd interrupt, as if the interrupt were lost):
@@ -9,9 +9,9 @@ Two boots with the Amazon quirks forced and `nvme.dropirq=3` (the I/O MSI-X hand
     (`max_ns`) stays far below the 30 s I/O timeout;
   * `nvme.park=timed` (the default): same workload, no watchdog thread (wd off), the 2 ms timed park recovers.
 
-x86_64 only (aarch64 MSI-X needs an ITS; the driver code is shared).
+An aarch64 guest without an ITS has no MSI-X: skipped.
 
-Usage: LEANDROS_RUN_ID=<lane> python3 nvmedroptest.py
+Usage: LEANDROS_RUN_ID=<lane> [LEANDROS_TEST_ARCH=aarch64] python3 nvmedroptest.py
 """
 import imgclone
 import hashlib, os, re, subprocess, sys, time
@@ -21,6 +21,7 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 MIB = 1024 * 1024
 BLOCKS = 2048
+SCALE = 1.0  # guest-paced waits: 3 when the guest is emulated (driver.wait_scale)
 # NVMEMSIX_IOPS=<n>: throttle the disk to n IOPS (EBS-like latency) for the CPU comparison.
 THROTTLE = f",throttling.iops-total={os.environ['NVMEMSIX_IOPS']}" if os.environ.get("NVMEMSIX_IOPS") else ""
 WORKLOAD = f"dd if=/dev/nvme1n1 bs=4k count={BLOCKS} 2>/dev/null | sha256sum"
@@ -46,6 +47,18 @@ def cpu_ticks(text):
     return sum(v) - v[3] - (v[4] if len(v) > 4 else 0)   # all but idle / iowait
 
 
+def no_its(arch, run_id):
+    """aarch64: does the machine have no GICv3 ITS (a GICv2 KVM host, HVF)? Then there is no MSI-X. The kernel says nothing
+    about an ITS then; one that is there but did not start is a failure, not a reason to skip."""
+    return arch == "aarch64" and "[ITS] " not in serial_log(run_id)
+
+
+def its_down(arch, run_id):
+    """aarch64: the ITS of the machine is not in use."""
+    log = serial_log(run_id)
+    return arch == "aarch64" and ("[ITS] ready" not in log or "ITS not used" in log)
+
+
 def one_mode(arch, run_id, mode, img, want_hash, base, check):
     knobs = f"nvme.park={mode}"
     boot_img = os.path.join(REPO, f"nvmedrop-{run_id}-{mode}-boot.img")
@@ -61,17 +74,20 @@ def one_mode(arch, run_id, mode, img, want_hash, base, check):
         "-device nvme-ns,bus=nvc,drive=nv,nsid=1")
     try:
         drv("stop", timeout=60)
-        rc, out = drv("start", arch, timeout=300, env=env)
+        rc, out = drv("start", arch, timeout=900, env=env)
         if rc != 0:
             check(False, f"{mode}: boot", out); return None
-        rc, out = drv("login", "root", "root", "180", timeout=400, env=env)
+        rc, out = drv("login", "root", "root", str(int(180 * SCALE)), timeout=900, env=env)
         if rc != 0:
             check(False, f"{mode}: login", out); return None
+        if no_its(arch, run_id): return "skip"
+        if its_down(arch, run_id):
+            check(False, f"{mode}: the ITS of this machine did not start", "\n".join(l for l in serial_log(run_id).splitlines() if "[ITS]" in l)); return None
         t_start = time.time()
-        out = drv("run", WORKLOAD, "120", timeout=200)[1]
+        out = drv("run", WORKLOAD, str(int(120 * SCALE)), timeout=200 * SCALE)[1]
         el = time.time() - t_start
         check(want_hash in out, f"{mode}: data correct with every 3rd interrupt lost", out)
-        check(el < 90, f"{mode}: workload finished in {el:.0f} s (no hang)", el)
+        check(el < 90 * SCALE, f"{mode}: workload finished in {el:.0f} s (no hang)", el)
         pn = drv("run", "cat /proc/nvme", "30", timeout=90)[1]
         m = re.search(r"nvme(\d+) wd on (\d) park (\w+) ticks (\d+) rescues (\d+) dropirq (\d+)", pn)
         check(m, f"{mode}: /proc/nvme has the wd line", pn)
@@ -82,8 +98,9 @@ def one_mode(arch, run_id, mode, img, want_hash, base, check):
             else:
                 check(m.group(2) == "0", f"{mode}: no watchdog thread started", m.group(0))
         for mm in re.finditer(r"max_ns (\d+)", pn):
-            # 200 ms: the host is shared and often heavily loaded; this still sits far below the 30 s I/O timeout.
-            check(int(mm.group(1)) < 200_000_000, f"{mode}: slowest command {int(mm.group(1)) // 1000} us < 200 ms", pn)
+            # 200 ms (emulated: 600): the host is shared and often heavily loaded; this still sits far below the 30 s I/O timeout.
+            lim = int(200 * SCALE)
+            check(int(mm.group(1)) < lim * 1_000_000, f"{mode}: slowest command {int(mm.group(1)) // 1000} us < {lim} ms", pn)
     finally:
         try: drv("stop", timeout=60)
         except subprocess.TimeoutExpired: pass
@@ -92,10 +109,11 @@ def one_mode(arch, run_id, mode, img, want_hash, base, check):
 
 
 def main():
-    arch = "x86_64"
-    if os.environ.get("LEANDROS_TEST_ARCH") == "aarch64":
-        print("SKIP nvmedrop: x86_64-only test (own QEMU x86_64 guest); aarch64 has no MSI-X yet")
-        return 0
+    global SCALE
+    arch = os.environ.get("LEANDROS_TEST_ARCH") or "x86_64"
+    sys.path.insert(0, HERE)
+    import driver  # noqa: E402
+    SCALE = driver.wait_scale(arch)
     run_id = os.environ.get("LEANDROS_RUN_ID", "x")
     img = os.path.join(REPO, f"nvmedrop-{run_id}.img")
     data = os.urandom(8 * MIB)
@@ -110,7 +128,9 @@ def main():
         ok = ok and bool(cond)
 
     try:
-        one_mode(arch, run_id, "untimed", img, want, base, check)
+        if one_mode(arch, run_id, "untimed", img, want, base, check) == "skip":
+            print("SKIP nvmedrop: this aarch64 guest has no GICv3 ITS, so no MSI-X (GICv2 host or HVF)")
+            return 0
         one_mode(arch, run_id, "timed", img, want, base, check)
     finally:
         try: os.unlink(img)

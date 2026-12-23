@@ -12,7 +12,8 @@ Boot 2:
   recs    mount(2), read-only and read-write, with each read of it failing in turn: it is there, writable or read-only
           (then for good), all files are there, and the failures change nothing on the volume
   home    the same for the writes of the journal replay and its flush: read-only, with all files
-  csum    the same for a volume Linux made, whose mount counts the reservations in all nodes: a node it cannot read there
+  csum    the same for a volume whose mount counts the reservations in all nodes (the host takes the mark that saves the
+          count out of its checkpoint): a node it cannot read there
           leaves the mount writable
   lx      the same for a volume Linux left after a crash, with an orphan and fsync records: read-only mounts cannot be
           remounted read-write (that would drop them), and the first writable mount has everything
@@ -36,6 +37,8 @@ import hostclean  # noqa: E402
 import imgclone  # noqa: E402
 import linuxtool  # noqa: E402
 linuxtool.install_infra_hook()
+sys.path.insert(0, os.path.join(REPO, "scripts"))
+import f2fslx  # noqa: E402
 
 VOLS = ["csum", "meta", "data", "recs", "home", "lx"]
 OPS, RECS, LEN = 14, 12, 3 * 4096 + 2000   # userland/f2fstest/src/rerr.rs
@@ -102,6 +105,25 @@ def make_crashed(img):
         flags = struct.unpack_from("<I", head, 132)[0]
     if flags & 3 != 2:   # CP_UMOUNT_FLAG, CP_ORPHAN_PRESENT_FLAG
         sys.exit(f"the crashed volume has checkpoint flags {flags:#x}, not an orphan list without a clean unmount")
+
+def drop_resv_mark(img):
+    """Take the mark out of the newest checkpoint that says its count of reservations is good: as a kernel from before the
+    mark left it, so the next mounts count. The number it vouched for, or None."""
+    with open(img, "r+b") as f:
+        def blk(a):
+            f.seek(a * 4096)
+            return bytearray(f.read(4096))
+        sb = blk(0)[1024:]
+        pack, cp = struct.unpack_from("<I", sb, 52)[0] // 2 * 512, struct.unpack_from("<I", sb, 76)[0]
+        base = max((cp, cp + pack), key=lambda a: struct.unpack_from("<Q", blk(a), 0)[0])
+        n = f2fslx.resv_mark(blk(base))
+        for a in (base, base + struct.unpack_from("<I", blk(base), 136)[0] - 1):
+            b = blk(a)
+            b[f2fslx.CP_RESV_CNT:f2fslx.CP_RESV_SIG + 4] = bytes(12)
+            f2fslx.seal_cp(b)
+            f.seek(a * 4096)
+            f.write(b)
+        return n
 
 
 def wipe_homes(img):
@@ -225,6 +247,8 @@ def main():
         result("hard kill", [why])
     n = wipe_homes(imgs["home"])
     result("wiped homes", [] if n else ["the checkpoint has no journal in its pack"])
+    n = drop_resv_mark(imgs["csum"])
+    result("dropped the reservation mark", [] if n is not None else ["the checkpoint has no mark"])
     boot()
     for v, how in (("recs", "f2fsmeta all"), ("home", "f2fshome home"), ("csum", "f2fsmeta count"), ("lx", "f2fsmeta linux")):
         if v in dev:

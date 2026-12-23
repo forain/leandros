@@ -25,7 +25,7 @@ kernel fault. See [servers/README.md](../servers/README.md) for the server layer
 | [pci.rs](../../drivers/src/pci.rs) | Bus scan (cached), config space through port `0xCF8` (x86_64) or ECAM, ECAM from ACPI MCFG on x86_64, `PciFunction` with full 4 KiB config access | [below](#pci) |
 | [irq.rs](../../drivers/src/irq.rs) | `request_irq`/`free_irq`, x86_64 IDT vector allocator, MSI and MSI-X for any PCI function, aarch64 GIC lines | [below](#interrupts) |
 | [virtio.rs](../../drivers/src/virtio.rs) | Shared virtio PCI capability and virtqueue structures | [below](#virtio) |
-| [virtio_blk.rs](../../drivers/src/virtio_blk.rs) | Block devices, 512-byte sectors, one lock per disk, batched multi-block requests | [block devices](#block-devices) |
+| [virtio_blk.rs](../../drivers/src/virtio_blk.rs) | Block devices, 512-byte sectors, one lane per kind of request, batched multi-block requests | [block devices](#block-devices) |
 | [virtio_net.rs](../../drivers/src/virtio_net.rs) | Network device under smoltcp | [servers/networking.md](../servers/networking.md) |
 | [virtio_keyboard.rs](../../drivers/src/virtio_keyboard.rs) | virtio-input keyboard and tablet → evdev event0/event1 | [input.md](../input.md) |
 | [virtio_rng.rs](../../drivers/src/virtio_rng.rs) | Entropy for the kernel CSPRNG | [virtual-machines.md](virtual-machines.md#entropy) |
@@ -114,8 +114,8 @@ Drivers that do need interrupts use [irq.rs](../../drivers/src/irq.rs):
   **ITS** (lane a64its): the kernel builds the command queue and device/collection tables, maps the
   function's requester ID to a DeviceID through the ACPI IORT, and delivers each vector as an LPI.
   virtio-net and NVMe (`nvme.msix=1`) use it, `/proc/interrupts` lists the LPI counts, and
-  `gic.its=0` turns it off. Limits: a flat device table (DeviceID below 65536), delivery to the BSP
-  only, IORT SMMU chains are not followed, and HVF refuses an ITS so the Mac stays on INTx. Real
+  `gic.its=0` turns it off. The device table is two-level when a flat one would be too large, and a vector can be aimed
+  at any CPU (`request_msi` with a CPU; `nvme.irqaff=1` uses it), the boot CPU by default. Limits: DeviceIDs below 65536, IORT SMMU chains are not followed, and HVF refuses an ITS so the Mac stays on INTx. Real
   Graviton is unverified. Without an ITS `request_msi` returns `Unsupported` and drivers poll.
 - **Handler contract**: handlers run in hard-IRQ context with interrupts masked on whatever task was
   interrupted. They must not sleep; they may take `KSpinLock`s, wake waiters, queue work items, and
@@ -163,8 +163,16 @@ The block layer has a stable seam and two compile-time shapes:
 - **Runtime changes to the registry.** `BLKRRPART` and `BLKPG` add and delete partitions in the registry, so a partition created at run time is mountable by `/dev` name, `LABEL=` and `PARTUUID=`.
   A raw write to a block node sends its head, body and tail as one `write_blocks` request (only the partial first and last blocks are read first) with the same read-only and bounds checks.
 - **I/O counters.** Each device counts successful reads, writes and 512-byte sectors in the block driver itself (`iostats.rs`, shared by the runtime registry and the SD facade); a whole-disk row includes its
-  partitions. `/proc/diskstats` prints them in the Linux 5.5+ 17-field layout (the discard and flush fields are zero), which `btm` and `iostat`-style tools read.
+  partitions. `/proc/diskstats` prints them in the Linux 5.5+ 17-field layout (discards and flushes included), which `btm` and `iostat`-style tools read.
 
+- **virtio-blk lanes.** No lock covers a whole virtio disk while it works. Reads, writes, flushes and callers
+  that cannot sleep each have a lane (header page, 256 KiB bounce buffer, three descriptors) behind a FIFO
+  sleeping mutex held for one request, so a flush that keeps the host busy for seconds delays no reader. The
+  ring is behind a spinlock held for a few instructions, and any waiter files all completions it finds. The
+  lanes show up as `VIRTIO_BLK_RD`, `_WR`, `_FLUSH` and `_ATOMIC` in `[LOCKHOLD]`/`[LOCKWAIT]` lines. A flush
+  queued behind one that started after it was asked for is not sent again. A caller that may sleep gives its
+  CPU away once a request is 1 ms old; the atomic lane never does. With a queue below 12 descriptors or no
+  memory for the lanes, all requests share one lane.
 - **virtio-blk completion wait** is hybrid: the waiter polls the used ring for `virtio_blk.spin_us`
   microseconds (default 50) and only then parks (`wfi`/`hlt`) until the completion interrupt (MSI-X on
   x86_64, the shared INTx SPI on aarch64). Parking straight away was measured slower on aarch64 HVF

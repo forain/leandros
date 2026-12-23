@@ -1,9 +1,9 @@
 """kexecstealtest.py -- the pv records are disarmed across a kexec chain (lane stealtime).
 
 x86_64 on KVM: a kernel that registered MSR_KVM_STEAL_TIME / kvmclock records
-must write 0 to both MSRs on every CPU before it kexecs, or the host keeps
+(and MSR_KVM_PV_EOI_EN) must write 0 to these MSRs on every CPU before it kexecs, or the host keeps
 writing into the next kernel's memory. gen0 -> gen1 -> gen2 -> gen3 (three
-kexecs); after each hop the new kernel must boot, steal time must be on,
+kexecs); after each hop the new kernel must boot, steal time and the paravirtual EOI must be on,
 /proc/stat must have 10 columns, and `memtest` (pattern write+verify over
 fresh pages) plus a /proc/stat steal check must stay clean. The VM ends in the
 kexec'd kernel: run alone (runtests kexecsteal).
@@ -72,6 +72,7 @@ def main():
         pv = re.search(r"\[KEXEC\] pv disarmed cpus=0x([0-9a-fA-F]+) of 0x([0-9a-fA-F]+)", lg)
         check(f"gen{gen - 1} disarmed every CPU before the jump", pv is not None and int(pv.group(1), 16) == int(pv.group(2), 16)
               and int(pv.group(2), 16) == (1 << int(smp)) - 1, pv.group(0) if pv else "no line")
+        check(f"gen{gen} uses the paravirtual EOI", "KVM paravirtual EOI on" in lg)
         check(f"gen{gen} no panic/fault", "panic" not in lg.lower() and "[NMI]" not in lg)
     # gen2 carries kexec.pvack_drop=1: CPU 1 drops its ack, so the leave must end in a reset, not gen3.
     rc, out = guest(f"{KX} --reuse-cmdline --append='kexec.gen=3'")

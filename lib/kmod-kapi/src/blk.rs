@@ -11,7 +11,8 @@ pub fn register(desc: &KBlkDesc, ops: &'static KBlkOps, ctx: usize) -> Result<i6
         e => Err(e),
     }
 }
-pub fn remove(idx: i64) { unsafe { sys_blk::kapi_blk_remove(idx); } }
+/// Unplug disk `idx`. True: no request is inside its functions any more, its `ctx` may be freed.
+pub fn remove(idx: i64) -> bool { unsafe { sys_blk::kapi_blk_remove(idx) == 0 } }
 
 impl crate::pci::PciFunction {
     pub fn set_command(&self, v: u16) { self.write16(0x04, v); }

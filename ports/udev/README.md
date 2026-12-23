@@ -1,0 +1,12 @@
+# udev
+
+`udevd` is Alpine's eudev package. Here is what the image adds to it (packed by `scripts/mkfs-f2fs-populated.py`):
+
+- `rules.d/` goes to `/etc/udev/rules.d` and replaces the package's rules of the same name. The kernel makes the nodes in `/dev`
+  with their final owner and mode and says so in each uevent (`DEVMODE`, `DEVGID`), and it loads its own modules.
+- `udev-env` starts a program with the real `libudev.so.1` in `/usr/lib/eudev` (`ports/alpine/private.list`). The one in `/usr/lib`
+  is the shim of `ports/input-stack`: it knows input devices only and works without udevd.
+- `system-services/`, `services/` go to `/usr/local/share/dbus-1`, which both buses read before `/usr/share`: udisks2 and the gvfs
+  volume monitors start through `udev-env`.
+
+The service is `userland/svc/service/udevd`. Boot option `udev=0` turns it off; nothing else in the system waits for it.

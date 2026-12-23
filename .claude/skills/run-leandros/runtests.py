@@ -24,14 +24,16 @@ Options:
                              mcfgseg  host:mcfgsegtest.py alone (x86_64 pxb-pcie expander: MCFG records logged, rng on bus 0x41 enumerated)
                              usbisoch host:usbisochtest.py alone (xHCI isoch OUT: 2 s 1 kHz sine to usb-audio, WAV checked)
                              blkbatch host:blkbatchtest.py alone (ktest=blkbatch: merged + batched writes on a scratch NVMe, verified)
-                             blkfua   host:blkfuatest.py (ktest=blkfua x2: raw_write_flags FUA/PREFLUSH order, crash cut, fault injection, owned write fence token; scratch NVMe and virtio-blk)
+                             blkfua   host:blkfuatest.py (ktest=blkfua x2: raw_write_flags FUA/PREFLUSH order, crash cut, fault injection, owned write fence token; scratch NVMe and virtio-blk; BLKDISCARD on both, FITRIM under writes, loop discard)
                              blkslow  host:blkslowtest.py alone (3 s late virtio-blk request survives; page-in EIO = SIGBUS)
                              blksteal host:blkstealtest.py alone (late device-lock holder: no [WDOG] on running CPUs)
                              blkmany  host:blkmanytest.py alone (12 extra virtio-blk disks: all in /dev, all mount)
                              blkflush host:blkflushtest.py + usbflushtest.py (usb-storage FUA/fsync; virtio-blk cache=writeback + nvme VWC=1: F_FLUSH / Flush+FUA used, fsync claim survives a SIGKILL x3)
                              blkpgreg host:blkpgregtest.py alone (runtime GPT + BLKRRPART/BLKPG: new partition mounts, EBUSY, delete -> ENXIO)
                              xfsro    host:xfsrotest.py alone (XFS read-only server, gate G1: factory images xs/xr/xsp mounted ro, tree vs the Linux oracle manifest, write fence)
-                             fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro under =m)
+                             fatmod   host:fatmodtest.py (private FAT_FS=m build: fat.ko autoload by type vfat/exfat, EBUSY, reload x3, 200x race, blacklist, fatro and fatrw under =m)
+                             fatrw    host:fatrwtest.py alone (vfat/exfat read-write with fat.rw=1: file operations, full volume, remount, power cut, fsck.fat / fsck.exfat on the host)
+                             udisks   host:udiskstest.py alone (udevd + udisks2 + gvfs without a desktop: a USB stick is listed, mounted by the login user, pulled; start with a failing udevd)
                              fatro    host:fatrotest.py alone (read-only vfat/exfat, images from fatimg.py: every file by sha256, mount options, names, statfs, damaged images, 200x mount)
                              xfsrwmnt host:xfsrwmnt.py alone (XFS read-write mount, xfs.rw=1: gate, owned write fence, setattr, fsync reaches the log, umount leaves a clean log; xfs.rw=0 images bit-identical; xfs_repair -n + Linux loop mount of the image FILES)
                              xfsrecov host:xfsrecov.py alone (XFS ro mount of DIRTY logs: in-memory replay, tree vs the Linux-recovered oracle, image hashes unchanged, write fence)
@@ -528,6 +530,7 @@ ALONENEW = [
                 "host:udppeertest.py",
                 "host:xfsrotest.py",
                 "host:fatrotest.py",
+                "host:fatrwtest.py",
                 "host:fatmodtest.py",
                 "host:v6injecttest.py",
 ]
@@ -536,6 +539,7 @@ ALONENEW = [
 ALONENIGHT = [
                 "host:autologintest.py",
                 "host:f2fscrashtest.py",
+                "host:f2fscrashtest.py --loop --iters 2",  # fsync of a loop device reaches its file
                 "host:f2fsogentest.py",
                 "host:f2fsorphantest.py",
                 "host:f2fsrfdroptest.py",
@@ -663,6 +667,8 @@ SUITES = {
                 "mkdir -p /home/fpos && /bin/fpostest /home/fpos", "mkdir -p /tmp/fpos && /bin/fpostest /tmp/fpos",
                 "mkdir -p /home/fposo/l /home/fposo/u /home/fposo/w /home/fposo/m && mount -t overlay overlay -o lowerdir=/home/fposo/l,upperdir=/home/fposo/u,workdir=/home/fposo/w /home/fposo/m && { /bin/fpostest /home/fposo/m && /bin/fpostest -l /home/fposo/m; r=$?; umount /home/fposo/m; test $r = 0; }",
                 "mkdir -p /home/fpos /tmp/fpos && /bin/fpostest -l /home/fpos /tmp/fpos",
+                # A loop device's file taken away or changed in use, and opens of a loop device being removed.
+                "mkdir -p /home/fposL /tmp/fposL && /bin/fpostest -L /home/fposL /tmp/fposL",
                 # 5000 spawn/join + 2500 detached threads: VMAs/VmSize/RSS stay flat (lane threadleak).
                 "/bin/pthreadtest churn 5000",
                 # kmscube on the v3d UAPI stub (lane kmscube2, openbugs L11.8):
@@ -782,7 +788,7 @@ SUITES = {
                 # overlay as a module (OVERLAY_FS=m): autoload, copy-up, EBUSY while mounted, ovltest, reload x3, race, blacklist (lane ovlmod).
                 "host:ovlmodtest.py",
                 # Console must not starve serial RX; NVMe MSI-X vectors (<30 s each; lane suitefail).
-                "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:nvmedroptest.py", "host:zen4boottest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", "host:espresettest.py", "host:a64acpitest.py", "host:cmdlinetest.py", "host:kerneltagtest.py",
+                "host:uartgaptest.py", "host:conlosstest.py", "host:conlossnoisetest.py", "host:nvmemsixtest.py", "host:nvmedroptest.py", "host:a64itstest.py", "host:zen4boottest.py", "host:reboottest.py", "host:wdttest.py", "host:usbstalltest.py", "host:espresettest.py", "host:a64acpitest.py", "host:cmdlinetest.py", "host:kerneltagtest.py",
                 # Out-of-tree host suites that were solo-green 3x x86_64 KVM + aarch64 TCG (lane hostcov 2026-11-22): USB unplug, F2FS checkpoint, power control (~2-5 min each).
                 "host:usbunplugtest.py", "host:f2fscptest.py", "host:powerctltest.py",
                 # Input event paths in the running VM (lane regresscov2; ~20 s total).
@@ -975,6 +981,8 @@ SUITES = {
     "xfsro": ["host:xfsrotest.py"],
     # lane fatread: read-only vfat and exfat (images from fatimg.py: every file by hash, options, names, statfs, fence, damaged images, 200x mount).
     "fatro": ["host:fatrotest.py"],
+    # vfat and exfat mounted read-write (fat.rw=1): file operations, full volume, remount, power cut, fsck on the host.
+    "fatrw": ["host:fatrwtest.py"],
     # lane fatread: vfat and exfat as the loadable module fat.ko (private FAT_FS=m variant): autoload by type, EBUSY, reload x3, 200x race, blacklist, fatro under =m.
     "fatmod": ["host:fatmodtest.py"],
     # lane xfsw7a: read-write mount of a volume that passes the gate (setattr only), fence, umount record, xfs.rw=0 unchanged.
@@ -1046,7 +1054,8 @@ SUITES = {
     # (with `fleet run --cmdline serve.fastw=0` the writes of a loop device on overlay go to the mount as messages)
     "fpos": ["mkdir -p /home/fpos && /bin/fpostest /home/fpos", "mkdir -p /tmp/fpos && /bin/fpostest /tmp/fpos",
              "mkdir -p /home/fposo/l /home/fposo/u /home/fposo/w /home/fposo/m && mount -t overlay overlay -o lowerdir=/home/fposo/l,upperdir=/home/fposo/u,workdir=/home/fposo/w /home/fposo/m && { /bin/fpostest /home/fposo/m && /bin/fpostest -l /home/fposo/m; r=$?; umount /home/fposo/m; test $r = 0; }",
-             "mkdir -p /home/fpos /tmp/fpos && /bin/fpostest -l /home/fpos /tmp/fpos"],
+             "mkdir -p /home/fpos /tmp/fpos && /bin/fpostest -l /home/fpos /tmp/fpos",
+             "mkdir -p /home/fposL /tmp/fposL && /bin/fpostest -L /home/fposL /tmp/fposL"],
     "killmt": ["/bin/killmt 40 proclife", "/bin/pthreadtest churn 5000", "/bin/futextest", "/bin/sigtest", "/bin/sigtest2"],  # threads killed or exec'd while siblings are inside the kernel
     "fposbench": ["/bin/fpostest -b /home"],  # speed test: ns per read/write/lseek/dup/close/fork/mmap/pipe on f2fs, alone, with a dup, with a second thread
     "oomsig": ["/bin/oomtest sigorder"],  # signals while no two pages in a row can be allocated (kmem.failinj=1, set below); also in regress
@@ -1090,7 +1099,7 @@ SUITES = {
     "evbtn": ["host:evbtntest.py"],
     "evclock": ["host:evclocktest.py"],
     "f2fscp": ["host:f2fscptest.py"],
-    "f2fscrash": ["host:f2fscrashtest.py"],
+    "f2fscrash": ["host:f2fscrashtest.py", "host:f2fscrashtest.py --loop --iters 2"],
     "f2fsogen": ["host:f2fsogentest.py"],  # f2fs open must not return a nid-reused file (opendelay_us knob), nor may a change by path reach it (pindelay_us)
     "f2fsmag": ["host:f2fsmagtest.py"],  # open-slot magazine (f2fs.fastopen=3): parallel RO opens, unmount in flight, remount reuse
     "f2fsrfdrop": ["host:f2fsrfdroptest.py"],  # LRF1 data CRC: dropped data blocks (rfdrop hook), seal, overflow
@@ -1133,6 +1142,11 @@ SUITES = {
     "uartgap": ["host:uartgaptest.py"],
     "usbstall": ["host:usbstalltest.py"],
     "usbunplug": ["host:usbunplugtest.py"],
+    "blkevent": ["host:blkeventtest.py"],  # a stick is plugged in: block uevents, /sys/devices tree, uevent files
+    "udisks": ["host:udiskstest.py"],  # udevd, udisks2 and gvfs: a stick is listed, mounted by the user, pulled; start with a failing udevd
+    "usbmany": ["host:usbunplugtest.py many"],  # block registry slots are reused: 60 plug-ins of a stick with two partitions
+    # With --venus: a Venus session leaves no context, buffer or handle behind (the gpu_ lines of /proc/kobjcount).
+    "venusleak": ["/bin/sh -c 'g() { grep ^gpu_ /proc/kobjcount; }; a=$(g); /bin/venustest; r=$?; for i in 1 2 3 4 5 6 7 8 9 10; do b=$(g); [ \"$a\" = \"$b\" ] && break; sleep 1; done; echo before $a; echo after $b; [ $r = 0 ] && [ -n \"$a\" ] && [ \"$a\" = \"$b\" ]'"],
     # slow group: each boots its own VM and takes 2-6 min (too slow for regress,
     # which stays ~10 min); gate with `--suite slow` (box: regress2.sh <ref> <arch> --suite slow).
     # Per-suite timeouts live in HOST_TIMEOUTS.
@@ -1305,13 +1319,18 @@ SUITES = {
 # their timeout (seconds, before scaling) when it exceeds --timeout.
 HOST_TIMEOUTS = {"f2fsdamagetest.py": 900, "f2fstailtest.py": 2400, "f2fsreaderrtest.py": 3000, "usbfstest.py": 1800, "xfsrwmnt.py": 1800, "xfsnofailtest.py": 1800, "xfsrecov.py": 1800, "xfsrotest.py": 600, "zen4boottest.py": 900, "autologintest.py": 1200, "rootstricttest.py": 3600, "deadtimertest.py": 900, "virglsessiontest.py": 1800, "appstreamtest.py": 900, "flatpaktest.py": 900, "sshsmoke.py": 900, "churn127live.py": 900, "podbridgetest.py": 2400, "podpausetest.py": 900, "podpastatest.py": 2400, "netroamtest.py": 1500, "udppeertest.py": 1500, "v6injecttest.py": 1500, "pcibridgetest.py": 600, "mcfgsegtest.py": 600, "kexecacpitest.py": 900, "kvmvhetest.py": 1200, "kexecel2test.py": 3600, "kvmqemutest.py": 3600, "kvmqemux86test.py": 3600, "vkwltest.py": 1500, "vkwlload.py": 1800, "usbisochtest.py": 900, "f2fsckpttest.py": 1500, "f2fsownertest.py": 3600, "wdttest.py": 900,
                  "netwatchtest.py": 1200, "blkhangtest.py": 600, "powerctltest.py": 600, "f2fsfulltest.py": 900, "f2fsumdltest.py": 900, "f2fsumlazytest.py": 900, "espresettest.py": 900, "trialwatchtest.py": 1200, "usbunplugtest.py": 1200, "f2fscrashtest.py": 900, "f2fsrfdroptest.py": 1500, "f2fsscantest.py": 900, "portalshottest.py": 900,
-                 "f2fscptest.py": 900, "f2fsorphantest.py": 900, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
+                 "f2fscptest.py": 900, "f2fsorphantest.py": 1800, "pagecache-crashtest.py": 600, "kmodbuildtest.py": 1500, "kmodsuitetest.py": 1800, "wifimodtest.py": 1800, "fsabitest.py": 1800, "fsmodtest.py": 5400, "fusemodtest.py": 5400, "ovlmodtest.py": 5400, "mt7921simtest.py": 1800, "instsetuptest.py": 5400, "rawwritetest.py": 900, "dbreinstalltest.py": 7200, "../../../ports/leandros-installer/test/guiwalk.py": 1800}
 HOST_TIMEOUTS["stoplocktest.py"] = 1500
+HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
+HOST_TIMEOUTS["nvmemsixtest.py"] = 600
+HOST_TIMEOUTS["nvmedroptest.py"] = 600
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800
-HOST_TIMEOUTS["fatmodtest.py"] = 5400
+HOST_TIMEOUTS["udiskstest.py"] = 1800
 HOST_TIMEOUTS["f2fsdiotest.py"] = 1800
+HOST_TIMEOUTS["fatrwtest.py"] = 1800
+HOST_TIMEOUTS["fatmodtest.py"] = 7200
 HOST_TIMEOUTS["batlowtest.py"] = 1500  # own line: the table above conflicts in every merge
 
 
@@ -1371,7 +1390,7 @@ def find_fails(out):
 
 # Host scripts that only make sense on one arch (they boot their own VM of that
 # arch). A run of the other arch reports them as a skip, not a failure.
-HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "nvmemsixtest.py": "x86_64", "zen4boottest.py": "x86_64",
+HOST_ARCH_ONLY = {"kvmvhetest.py": "aarch64", "kexecel2test.py": "aarch64", "kvmqemutest.py": "aarch64", "kvmqemux86test.py": "x86_64", "kexecacpitest.py": "x86_64", "kexecstealtest.py": "x86_64", "zen4boottest.py": "x86_64",
                   "nitrotest.py": "x86_64", "nitrolevel.py": "x86_64", "a64itstest.py": "aarch64", "vkwltest.py": "x86_64", "vkwlload.py": "x86_64",
                   "a64acpitest.py": "aarch64", "deadtimertest.py": "x86_64", "mcfgsegtest.py": "x86_64"}
 

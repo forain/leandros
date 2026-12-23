@@ -74,6 +74,33 @@ pub fn broken_fua(vid: u16, pid: u16) -> bool {
     BROKEN_FUA.iter().any(|&(v, p)| v == vid && p == pid)
 }
 
+/// UNMAP geometry in logical blocks, all from VPD page B0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unmap {
+    /// Most blocks in one command.
+    pub max: u32,
+    /// Unmap unit, at least 1.
+    pub granularity: u32,
+    /// First block of the first whole unit.
+    pub alignment: u32,
+}
+
+/// UNMAP may be used when all of this holds: the logical unit is thin-provisioned (READ CAPACITY(16) LBPME), page B2
+/// says it knows UNMAP (LBPU), and page B0 names a maximum and at least one descriptor. Anything short, missing or
+/// zero means no UNMAP; `None` also for a page that is not the one asked for.
+pub fn unmap_limits(cap16: &[u8], b0: &[u8], b2: &[u8]) -> Option<Unmap> {
+    let page = |p: &[u8], code: u8, need: usize| p.len() >= need && p[1] == code
+        && u16::from_be_bytes([p[2], p[3]]) as usize + 4 >= need;
+    if cap16.len() < 15 || cap16[14] & 0x80 == 0 { return None; }
+    if !page(b2, 0xB2, 6) || b2[5] & 0x80 == 0 { return None; }
+    if !page(b0, 0xB0, 36) { return None; }
+    let be = |o: usize| u32::from_be_bytes([b0[o], b0[o + 1], b0[o + 2], b0[o + 3]]);
+    let (max, descs, gran, align) = (be(20), be(24), be(28).max(1), be(32));
+    if max < gran || descs == 0 { return None; }
+    let alignment = if align & 0x8000_0000 != 0 { (align & 0x7FFF_FFFF) % gran } else { 0 };
+    Some(Unmap { max, granularity: gran, alignment })
+}
+
 pub struct ScsiDisk<T: BulkTransport> {
     bot: Bot<T>,
     delay_ms: fn(u32),
@@ -83,6 +110,8 @@ pub struct ScsiDisk<T: BulkTransport> {
     sector_size: u32,
     sectors: u64,
     read_only: bool,
+    /// INQUIRY RMB: the medium can be taken out (sticks and card readers; not USB hard disks). Linux's sysfs `removable`.
+    removable: bool,
     /// Set once the device answered SYNCHRONIZE CACHE with ILLEGAL REQUEST,
     /// NO SENSE or RECOVERED ERROR; the command is not issued again.
     sync_cache_unsupported: bool,
@@ -92,6 +121,9 @@ pub struct ScsiDisk<T: BulkTransport> {
     dpofua: bool,
     /// Never use FUA on this device (bridge quirk or `usb-storage.fua=0`).
     no_fua: bool,
+    /// Look for UNMAP at `init` (`usb-storage.discard=1`), and what it found.
+    want_unmap: bool,
+    unmap: Option<Unmap>,
     /// How long `wait_ready` polls a LUN that reports "becoming ready"
     /// (lane usbunplug: a short boot probe, the rest in the background).
     ready_timeout_ms: u32,
@@ -107,7 +139,8 @@ impl<T: BulkTransport> ScsiDisk<T> {
 
     /// `delay_ms` blocks the caller for at least the given milliseconds.
     pub fn new(transport: T, delay_ms: fn(u32)) -> Self {
-        ScsiDisk { bot: Bot::new(transport), delay_ms, atomic: || false, lun: 0, sector_size: 0, sectors: 0, read_only: false, sync_cache_unsupported: false, dpofua: false, no_fua: false,
+        ScsiDisk { bot: Bot::new(transport), delay_ms, atomic: || false, lun: 0, sector_size: 0, sectors: 0, read_only: false, removable: false, sync_cache_unsupported: false, dpofua: false, no_fua: false,
+                   want_unmap: false, unmap: None,
                    ready_timeout_ms: READY_TIMEOUT_MS, fault_not_ready_until_ns: 0 }
     }
 
@@ -124,12 +157,23 @@ impl<T: BulkTransport> ScsiDisk<T> {
     pub fn capacity_sectors(&self) -> u64 {
         self.sectors
     }
+    pub fn removable(&self) -> bool {
+        self.removable
+    }
     pub fn read_only(&self) -> bool {
         self.read_only
     }
     /// True once SYNCHRONIZE CACHE has been found unusable on this device.
     pub fn sync_cache_unsupported(&self) -> bool {
         self.sync_cache_unsupported
+    }
+    /// A completed write may still sit in a cache that `flush` can commit.
+    /// False for a write-protected medium, and once the device refused
+    /// SYNCHRONIZE CACHE: nothing can commit a cache then, so the device
+    /// counts as write-through, as Linux assumes for USB disks ("Assuming
+    /// drive cache: write through").
+    pub fn has_volatile_cache(&self) -> bool {
+        !self.read_only && !self.sync_cache_unsupported
     }
     /// True when WRITE commands may carry the FUA bit (device reported DPOFUA
     /// and has not refused it since).
@@ -141,6 +185,10 @@ impl<T: BulkTransport> ScsiDisk<T> {
         self.no_fua = v;
         if v { self.dpofua = false; }
     }
+    /// Ask the device for UNMAP support in `init`. Off by default, as in Linux, whose usb-storage reads no VPD pages
+    /// because some sticks fail on them; there an administrator sets `provisioning_mode`.
+    pub fn set_want_unmap(&mut self, v: bool) { self.want_unmap = v; }
+    pub fn unmap(&self) -> Option<Unmap> { self.unmap }
     pub fn lun(&self) -> u8 {
         self.lun
     }
@@ -188,6 +236,11 @@ impl<T: BulkTransport> ScsiDisk<T> {
         }
     }
 
+    /// SYNCHRONIZE CACHE did its work, though the device flags something: RECOVERED ERROR, or NO SENSE.
+    fn sync_done(e: &MscErr) -> bool {
+        matches!(e, MscErr::CheckCondition { key: SK_NO_SENSE | SK_RECOVERED_ERROR, .. })
+    }
+
     /// Error ladder: 3 attempts, then reset recovery, then 3 more.
     /// With `exact`, a data stage shorter than the buffer counts as failure.
     fn run(&mut self, cdb: &[u8], mut data: Data<'_>, exact: bool) -> Result<Completion, MscErr> {
@@ -222,7 +275,7 @@ impl<T: BulkTransport> ScsiDisk<T> {
                         return Ok(c);
                     }
                     Err(e) => {
-                        if !Self::retryable(&e) {
+                        if !Self::retryable(&e) || cdb[0] == 0x35 && Self::sync_done(&e) {
                             return Err(e);
                         }
                         last = e;
@@ -289,10 +342,14 @@ impl<T: BulkTransport> ScsiDisk<T> {
         if inq[0] >> 5 != 0 || !matches!(inq[0] & 0x1F, 0x00 | 0x0E) {
             return Err(MscErr::NoDevice);
         }
+        self.removable = c.transferred >= 2 && inq[1] & 0x80 != 0;
 
         self.wait_ready()?;
         self.read_capacity()?;
         self.read_only = self.probe_write_protect();
+        // SPC-3 or later only: older devices have none of these pages.
+        let modern = c.transferred >= 3 && inq[2] >= 5;
+        self.unmap = if self.want_unmap && modern && !self.read_only { self.probe_unmap() } else { None };
         Ok(())
     }
 
@@ -358,6 +415,40 @@ impl<T: BulkTransport> ScsiDisk<T> {
         self.sector_size = bs;
         self.sectors = sectors;
         Ok(())
+    }
+
+    /// One optional query, one attempt; a failed transfer is cleaned up so the next command finds working pipes.
+    fn query(&mut self, cdb: &[u8], buf: &mut [u8]) -> Option<usize> {
+        match self.once(cdb, Data::In(buf)) {
+            Ok(c) => Some(c.transferred),
+            Err(MscErr::Transport(_) | MscErr::Protocol) => { let _ = self.bot.reset_recovery(); None }
+            Err(_) => None,
+        }
+    }
+
+    fn vpd(&mut self, page: u8, buf: &mut [u8]) -> Option<usize> {
+        let n = buf.len() as u8;
+        self.query(&[0x12, 1, page, 0, n, 0], buf)
+    }
+
+    fn probe_unmap(&mut self) -> Option<Unmap> {
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x9E;
+        cdb[1] = 0x10;
+        cdb[13] = 32;
+        let mut cap = [0u8; 32];
+        let ncap = self.query(&cdb, &mut cap)?.min(32);
+        if ncap < 15 || cap[14] & 0x80 == 0 { return None; }
+        // Page 0 lists the pages: the others are asked for only when they are in it.
+        let mut list = [0u8; 64];
+        let n = self.vpd(0, &mut list)?.min(64);
+        if n < 4 || list[1] != 0 { return None; }
+        let end = (4 + u16::from_be_bytes([list[2], list[3]]) as usize).min(n);
+        if !list[4..end.max(4)].contains(&0xB0) || !list[4..end.max(4)].contains(&0xB2) { return None; }
+        let (mut b0, mut b2) = ([0u8; 64], [0u8; 8]);
+        let n0 = self.vpd(0xB0, &mut b0)?.min(64);
+        let n2 = self.vpd(0xB2, &mut b2)?.min(8);
+        unmap_limits(&cap[..ncap], &b0[..n0], &b2[..n2])
     }
 
     fn probe_write_protect(&mut self) -> bool {
@@ -471,11 +562,12 @@ impl<T: BulkTransport> ScsiDisk<T> {
         Ok(())
     }
 
-    /// SYNCHRONIZE CACHE(10). Many USB sticks answer it with ILLEGAL REQUEST,
-    /// or with CHECK CONDITION carrying NO SENSE / RECOVERED ERROR (the
-    /// command completed but the bridge still flags it); none of these is a
-    /// data-loss condition, so they count as success and the command is not
-    /// issued again on this device.
+    /// SYNCHRONIZE CACHE(10). Many USB sticks answer it with ILLEGAL REQUEST:
+    /// they do not have the command, so it counts as success, is not issued
+    /// again on this device, and `has_volatile_cache` is false from then on.
+    /// CHECK CONDITION with NO SENSE or RECOVERED ERROR says that this one
+    /// flush was carried out; it says nothing about the next, which is issued
+    /// as ever.
     pub fn flush(&mut self) -> Result<(), MscErr> {
         if self.sync_cache_unsupported {
             return Ok(());
@@ -488,10 +580,38 @@ impl<T: BulkTransport> ScsiDisk<T> {
         self.bot.timeout_ms = saved;
         match r {
             Ok(_) => Ok(()),
-            Err(MscErr::CheckCondition { key: SK_ILLEGAL_REQUEST | SK_NO_SENSE | SK_RECOVERED_ERROR, .. }) => {
+            Err(e) if Self::sync_done(&e) => Ok(()),
+            Err(MscErr::CheckCondition { key: SK_ILLEGAL_REQUEST, .. }) => {
                 self.sync_cache_unsupported = true;
                 Ok(())
             }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// UNMAP `count` blocks from `lba`: whole units and at most `Unmap::max` blocks (the caller cuts the range).
+    /// `Ok(false)`: the device has no UNMAP, or refused it, and none is sent any more.
+    pub fn unmap_blocks(&mut self, lba: u64, count: u32) -> Result<bool, MscErr> {
+        let Some(u) = self.unmap else { return Ok(false) };
+        if self.read_only { return Err(MscErr::WriteProtected); }
+        if count == 0 || count > u.max || lba.checked_add(count as u64).map_or(true, |e| e > self.sectors) {
+            return Err(MscErr::InvalidArg);
+        }
+        let mut p = [0u8; 24];
+        p[1] = 22; // bytes that follow this field
+        p[3] = 16; // one block descriptor
+        p[8..16].copy_from_slice(&lba.to_be_bytes());
+        p[16..20].copy_from_slice(&count.to_be_bytes());
+        let mut cdb = [0u8; 10];
+        cdb[0] = 0x42;
+        cdb[8] = p.len() as u8;
+        let saved = self.bot.timeout_ms;
+        self.bot.timeout_ms = 30_000;
+        let r = self.run(&cdb, Data::Out(&p), true);
+        self.bot.timeout_ms = saved;
+        match r {
+            Ok(_) => Ok(true),
+            Err(MscErr::CheckCondition { key: SK_ILLEGAL_REQUEST, .. }) => { self.unmap = None; Ok(false) }
             Err(e) => Err(e),
         }
     }

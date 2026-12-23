@@ -463,7 +463,7 @@ pub mod input;
 pub mod plat;
 pub mod thermal;
 pub mod powercap;
-pub use blk::{KBlkDesc, KBlkOps, KBlkPages, KBLK_NOZC, KBLK_OPS_V0_SIZE};
+pub use blk::{KBlkDesc, KBlkDiscardLimits, KBlkOps, KBlkPages, KBLK_DESC_V0_SIZE, KBLK_NOZC, KBLK_OPS_V0_SIZE};
 pub use plat::{KDmaQuiesceFn, KHdmiSink, KPlatDev, KPlatProbeFn, KPlatReg};
 
 /// Export-table entry; `name` is NUL-terminated.
@@ -604,6 +604,8 @@ pub mod sys {
         pub fn kapi_dma_sync(va: usize, len: usize, dir: u32);
         pub fn kapi_dma_coherent() -> bool;
         pub fn kapi_mutex_new(name: *const u8, len: usize) -> usize;
+        /// Nobody holds the mutex or waits for it.
+        pub fn kapi_mutex_free(h: usize);
         pub fn kapi_mutex_lock(h: usize);
         pub fn kapi_mutex_unlock(h: usize);
         pub fn kapi_mutex_trylock(h: usize) -> bool;

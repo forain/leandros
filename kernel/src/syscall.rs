@@ -2698,9 +2698,9 @@ fn dispatch_inner(
         #[cfg(not(target_arch = "aarch64"))]
         ACCESS      => sys_faccessat(AT_FDCWD, a0, a1, 0),
 
-        MOUNT       => sys_mount(a0, a1, a2, a3, a4),
-        UMOUNT2     => sys_umount2(a0, a1),
-        PIVOT_ROOT  => sys_pivot_root(a0, a1),
+        MOUNT       => mnt_event(sys_mount(a0, a1, a2, a3, a4)),
+        UMOUNT2     => mnt_event(sys_umount2(a0, a1)),
+        PIVOT_ROOT  => mnt_event(sys_pivot_root(a0, a1)),
 
         // ── Socket syscalls ───────────────────────────────────────────────────
         SOCKET      => sys_socket(a0, a1, a2),
@@ -2926,8 +2926,8 @@ fn dispatch_inner(
         // New mount API: open_tree/move_mount/mount_setattr, and the fs_context
         // calls fsopen/fsconfig/fsmount/fspick (docs/design/fscore-mount.md).
         OPEN_TREE => sys_open_tree(a0, a1, a2),
-        MOVE_MOUNT => sys_move_mount(a0, a1, a2, a3, a4),
-        MOUNT_SETATTR => sys_mount_setattr(a0, a1, a2, a3, a4),
+        MOVE_MOUNT => mnt_event(sys_move_mount(a0, a1, a2, a3, a4)),
+        MOUNT_SETATTR => mnt_event(sys_mount_setattr(a0, a1, a2, a3, a4)),
         FSOPEN => sys_fsopen(a0, a1),
         FSCONFIG => sys_fsconfig(a0, a1, a2, a3, a4),
         FSMOUNT => sys_fsmount(a0, a1, a2),
@@ -3200,6 +3200,8 @@ fn sys_mmap(addr: usize, len: usize, prot: usize,
 /// What [`sys_mmap_of`] says when a file was sealed while it mapped one: check the seals and map again.
 const MMAP_AGAIN: isize = -4096;
 
+fn is_block_device(kind: Option<vfs::VnodeKind>) -> bool { matches!(kind, Some(vfs::VnodeKind::BlockDev { .. })) }
+
 /// [`sys_mmap`] of `file`, which `fd` named (nothing for MAP_ANONYMOUS).
 fn sys_mmap_of(addr: usize, len: usize, prot: usize,
                flags: usize, fd: usize, off: usize, file: &vfs::FileRef) -> isize {
@@ -3213,7 +3215,7 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
     let shared = flags & 0x01 != 0 && !file.is_none();
     let seal = if shared && file.is_file() && file.open_flags() & 3 != 0 { Some(vfs::seal_seq()) } else { None };
-    let write = shared && (file.open_flags() & 3 == 0 || (prot & 2 == 0 && shared_write_sealed(file.kind())));
+    let write = shared && (file.open_flags() & 3 == 0 || is_block_device(file.kind()) || (prot & 2 == 0 && shared_write_sealed(file.kind())));
     let bars = MmapBars { exec: noexec_file, write, seal: if write { None } else { seal } };
     let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, file, bars, &mut tr);
     if r == -12 && bars.sealed_since() { return MMAP_AGAIN; }
@@ -3425,6 +3427,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         if file.open_flags() & O_PATH != 0 { return -9; } // EBADF
         if !file.allows(false) || flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && acc != O_RDWR { return -13; } // EACCES
     }
+
+    // A block device has no page cache, so a shared mapping of one is a copy like a private one. Good for reading; a store
+    // would never reach the device and msync would say it had. Refused, so programs fall back to pwrite.
+    if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && is_block_device(kind) { return -19; } // ENODEV
 
     // Step 1: Check if the fd is a device supporting direct mmap via ioctl 0x1007
     // /dev/zero maps as anonymous memory (the offset is ignored), as on
@@ -11552,6 +11558,13 @@ fn nsfd_bind_source(source_m: MStr) -> Option<Vec<u8>> {
     vfs::nsfd_bind_source(current_pid(), fd?)
 }
 
+/// Result `r` of a syscall that changes the caller's mount table (nothing propagates to other namespaces): success wakes whoever
+/// polls the `mountinfo` or `mounts` file of a process in it.
+fn mnt_event(r: isize) -> isize {
+    if r == 0 { procfs_server::mounts_changed(sched::current_mntns()); }
+    r
+}
+
 fn sys_mount(source_ptr: usize, target_ptr: usize, fstype_ptr: usize, flags: usize, data_ptr: usize) -> isize {
     do_mount(MStr::User(source_ptr), MStr::User(target_ptr), MStr::User(fstype_ptr), flags, MStr::User(data_ptr), &MountExtra::current())
 }
@@ -11824,7 +11837,7 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
     const MS_RDONLY: usize = 1;
     // Source forms: `/dev/root` (resolved now — see blkdev::resolve_root),
     // `/dev/<registry name>` (vdb, sda2, …), `LABEL=`/`PARTUUID=`, or a bare
-    // registry index.
+    // registry slot number.
     let dev_idx = if source_str == "/dev/root" {
         match drivers::blkdev::resolve_root(crate::boot_cmdline(), crate::boot_disk()) {
             Ok(i) => {
@@ -11858,13 +11871,13 @@ fn blk_mount_args(c: &MountCall<'_>, probe: fn(usize) -> bool) -> Result<(usize,
             Some(i) => i,
             None => return Err(-6), // ENXIO, as an out-of-range /dev/vdX always was
         }
-    } else if let Ok(idx) = source_str.parse::<usize>() {
-        idx
+    } else if let Ok(slot) = source_str.parse::<usize>() {
+        match drivers::blkdev::id_at(slot) { Some(i) => i, None => return Err(-6) } // ENXIO
     } else {
         return Err(-22); // EINVAL
     };
 
-    if dev_idx >= drivers::blkdev::device_count() {
+    if drivers::blkdev::describe(dev_idx).map_or(true, |d| d.gone) {
         return Err(-6); // ENXIO
     }
 
@@ -12269,23 +12282,35 @@ const MS_NOSUID_BIT: usize = 2;
 pub(crate) fn mount_module(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get(c.fstype) { Some(t) => t, None => return -19 };
     let Some(fst) = ty.def().module.clone() else { return -22 };
-    mount_fstype(c, &ty, &*fst)
+    // A type that can write is asked to when this mount wants it and the administrator allowed it; get_tree sees `ctx.rdonly`.
+    let rw = fst.flags().has(fscore::FsTypeFlags::RW) && fs_rw_allowed(c.fstype);
+    let tree: RwTree<'_> = &|_, x| fst.get_tree(x);
+    mount_fstype(c, &ty, &*fst, rw.then_some(tree))
+}
+
+/// `<type>.rw=1` on the kernel command line (`fat.rw=1` for vfat and exfat): this type may be mounted read-write.
+fn fs_rw_allowed(fstype: &str) -> bool {
+    let n = if matches!(fstype, "vfat" | "exfat") { "fat" } else { fstype };
+    crate::boot_cmdline().unwrap_or("").split_ascii_whitespace().any(|t| t.strip_prefix(n) == Some(".rw=1"))
 }
 
 /// `vfat` / `exfat` built into the kernel (CONFIG_FAT_FS=y): the same `FsType` the loadable module registers, mounted by
-/// the module path (device resolved from the source, read-only only, device fenced).
+/// the module path (device resolved from the source, read-only only, device fenced). With `fat.rw=1` on the kernel command line
+/// a read-write request is served too; the file system then owns the device's write fence.
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_vfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("vfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::VFAT)
+    mount_fstype(c, &ty, &fat_server::FatType::VFAT, fs_rw_allowed("vfat").then_some(&|d, x| fat_server::get_tree_rw(d, x, false)))
 }
 #[cfg(feature = "drv-fat-fs")]
 pub(crate) fn mount_exfat(c: &MountCall<'_>) -> isize {
     let ty = match crate::fstype::get("exfat") { Some(t) => t, None => return -19 };
-    mount_fstype(c, &ty, &fat_server::FatType::EXFAT)
+    mount_fstype(c, &ty, &fat_server::FatType::EXFAT, fs_rw_allowed("exfat").then_some(&|d, x| fat_server::get_tree_rw(d, x, true)))
 }
+/// Builds the read-write instance of a type that is `RDONLY_ONLY` without it, on the block device given; it owns the device's write fence.
+type RwTree<'a> = &'a dyn Fn(usize, &fscore::FsContext) -> fscore::R<alloc::sync::Arc<dyn fscore::Fs>>;
 
-fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType) -> isize {
+fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore::FsType, rw: Option<RwTree<'_>>) -> isize {
     fn any_dev(_: usize) -> bool { true }
     let fl = fst.flags();
     let data = if c.data.is_null() { Vec::new() } else { match c.data.short() { Ok(v) => v, Err(e) => return e } };
@@ -12295,7 +12320,8 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
         (None, c.flags & 1 != 0, mount_point_static(c.target_str))
     };
     let ro_only = fl.has(fscore::FsTypeFlags::RDONLY_ONLY);
-    if ro_only && !read_only { return -30; } // EROFS
+    let rw = rw.filter(|_| !read_only).zip(dev);
+    if ro_only && !read_only && rw.is_none() { return -30; } // EROFS
     let mut ctx = fscore::FsContext::new(c.fstype);
     ctx.source = Some(alloc::string::String::from(c.source));
     ctx.rdonly = read_only;
@@ -12307,8 +12333,12 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
             None => ctx.params.push((alloc::string::String::from(opt), None)),
         }
     }
-    match crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only,
-                                     |_port| fst.get_tree(&ctx).map_err(|e| -e.0)) {
+    let r = match rw {
+        Some((tree, d)) => crate::fstype::serve_mount_ex(ty, dev, mount_point, false, false,
+            |_port| tree(d, &ctx).map(|fs| crate::fstype::ServeBuilt { fs, ro: None, fence: Some(false) }).map_err(|e| -e.0)),
+        None => crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only, |_port| fst.get_tree(&ctx).map_err(|e| -e.0)),
+    };
+    match r {
         Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); vfs::set_mount_noexec(mount_point, c.flags & 8 != 0); 0 }
         Err(e) => e as isize,
     }
@@ -12801,7 +12831,10 @@ fn fsctx_setattr(cid: u32, set: u8, clr: u8, prop: usize, rec: bool) -> isize {
             if ns == 0 { return newmnt_ns0(); }
             vfs::mnt::reap();
             if id == 0 { return -22; }
-            match vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) { Ok(()) => 0, Err(e) => e as isize }
+            match vfs::mnt::setattr_id(ns, id, set, clr, prop, rec) {
+                Ok(()) => { if ns != sched::current_mntns() { procfs_server::mounts_changed(ns); } 0 }
+                Err(e) => e as isize,
+            }
         }
         Some(Err(e)) => e,
         None => -9,
@@ -13140,6 +13173,87 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
     Some(r)
 }
 
+/// What keeps an f2fs volume from a plain umount, checked in the order the umount cares about.
+enum MountHolder { File, Mapping, Overlay, Cwd(u32), Root(u32) }
+
+fn f2fs_holder(port: u32, target: &str) -> Option<MountHolder> {
+    drain_map_holds();
+    let t = target.trim_end_matches('/').as_bytes(); // "/" -> "": every cwd/root is below it
+    let mns = sched::current_mntns();
+    if fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) { return Some(MountHolder::File); }
+    if mmap_files_on_port(port) { return Some(MountHolder::Mapping); }
+    if fscore::stack::pinned(port) { return Some(MountHolder::Overlay); }
+    if let Some(p) = sched::cwd_holder_under_ns(t, mns) { return Some(MountHolder::Cwd(p)); }
+    sched::root_holder_under_ns(t, mns).map(MountHolder::Root)
+}
+
+/// One log line naming what made a plain umount EBUSY (a holder may be gone before anybody can look in /proc).
+/// At most one a second.
+fn report_busy_umount(port: u32, target: &str, why: &MountHolder) {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let (now, last) = (sched::monotonic_ns(), LAST.load(Relaxed));
+    if last != 0 && now.saturating_sub(last) < 1_000_000_000 { return; }
+    if LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() { return; }
+    struct Line { b: [u8; 384], n: usize }
+    impl core::fmt::Write for Line {
+        fn write_str(&mut self, t: &str) -> core::fmt::Result {
+            for c in t.chars() {
+                let k = c.len_utf8();
+                if self.n + k > self.b.len() { return Err(core::fmt::Error); }
+                c.encode_utf8(&mut self.b[self.n..]);
+                self.n += k;
+            }
+            Ok(())
+        }
+    }
+    let mut l = Line { b: [0; 384], n: 0 };
+    let show = |p: &[u8]| -> [u8; 128] {
+        let mut o = [0u8; 128];
+        for (d, &c) in o.iter_mut().zip(p) { *d = if (0x20..0x7f).contains(&c) { c } else { b'?' }; }
+        o
+    };
+    use core::fmt::Write;
+    let _ = write!(l, "[UMOUNT] {} is busy: ", target);
+    let _ = match why {
+        MountHolder::File => {
+            let sv = fscore::serve::get(port);
+            let n = sv.as_ref().map_or(0, |s| s.open_files());
+            match sv.and_then(|s| s.an_open_file()) {
+                Some((ino, p, len)) => {
+                    let p = show(&p[..len]);
+                    write!(l, "{} open file(s), one is inode {} ({})", n, ino, core::str::from_utf8(&p[..len]).unwrap_or("?"))
+                }
+                None => write!(l, "an open file, closed by now"),
+            }
+        }
+        MountHolder::Mapping => {
+            let m = MMAP_FILES.lock().v.iter().enumerate().find_map(|(i, e)| e.as_ref().filter(|e| e.port == port).map(|e| (i, e.ino, e.refs)));
+            match m {
+                Some((i, ino, refs)) => {
+                    let mut b = [0u8; 128];
+                    let len = exec_file_name(MMAP_CAP_BASE + i, &mut b);
+                    let p = show(&b[..len]);
+                    write!(l, "a mapping of inode {} ({}), {} reference(s)", ino, core::str::from_utf8(&p[..len]).unwrap_or("?"), refs)
+                }
+                None => write!(l, "a mapping, gone by now"),
+            }
+        }
+        MountHolder::Overlay => write!(l, "an overlay is stacked on it"),
+        MountHolder::Cwd(p) | MountHolder::Root(p) => {
+            let mut c = [0u8; 15];
+            let n = sched::comm_of(*p, &mut c).min(15);
+            let s = show(&c[..n]);
+            write!(l, "the {} of task {} ({})", if matches!(why, MountHolder::Cwd(_)) { "working directory" } else { "root" },
+                p, core::str::from_utf8(&s[..n]).unwrap_or("?"))
+        }
+    };
+    if l.n == l.b.len() { l.n -= 1; }
+    l.b[l.n] = b'\n';
+    l.n += 1;
+    crate::serial_print_str(core::str::from_utf8(&l.b[..l.n]).unwrap_or("[UMOUNT] busy\n"));
+}
+
 /// umount of an f2fs volume. Without MNT_FORCE / MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
 /// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
 /// back BEFORE the mount lock is taken (writepages takes it); the TOCTOU between check and teardown is accepted.
@@ -13160,12 +13274,9 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
             return Some(r);
         }
     }
-    let busy = || {
-        drain_map_holds();
-        let t = target_str.trim_end_matches('/'); // "/" -> "": every cwd/root is below it
-        let mns = sched::current_mntns();
-        fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port) || fscore::stack::pinned(port)
-            || sched::any_cwd_under_ns(t.as_bytes(), mns) || sched::any_root_under_ns(t.as_bytes(), mns)
+    let busy = || match f2fs_holder(port, target_str) {
+        Some(why) => { report_busy_umount(port, target_str, &why); true }
+        None => false,
     };
     if plain && busy() { return Some(-16); }
     // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
@@ -13281,7 +13392,8 @@ const BLKDEV_INFO_SIZE: usize = 24;
 
 fn sys_blkdev_info(index: usize, out_ptr: usize) -> isize {
     if !validate_user_buf(out_ptr, BLKDEV_INFO_SIZE) { return -14; } // EFAULT
-    let info = match drivers::blkdev::info(index) {
+    // User space counts slots (SYS_BLKDEV_COUNT of them); an empty one is ENODEV.
+    let info = match drivers::blkdev::id_at(index).and_then(drivers::blkdev::info) {
         Some(i) => i,
         None => return -19, // ENODEV
     };
@@ -13297,8 +13409,8 @@ fn sys_blkdev_info(index: usize, out_ptr: usize) -> isize {
 }
 
 fn sys_blkdev_name(index: usize, out_ptr: usize) -> isize {
-    let d = match drivers::blkdev::describe(index) {
-        Some(d) if !d.gone => d,
+    let d = match drivers::blkdev::id_at(index).and_then(drivers::blkdev::describe) {
+        Some(d) => d,
         _ => return -19, // ENODEV (never registered, or unplugged)
     };
     let name = d.name();
@@ -16201,7 +16313,7 @@ fn sys_ioctl(fd: usize, cmd: usize, arg: usize, frame_ptr: usize) -> isize {
     }
 
     // File-range ioctls (lane fsrange): chattr flags, FIEMAP and the reflink family on a regular file.
-    if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
+    if matches!(cmd, 0x8008_6601 | 0x4008_6602 | 0xc020_660b | 0xc018_5879 | 0x4004_9409 | 0x4020_940d | 0xc018_9436) {
         let file = vfs::fd_ref(pid, fd);
         if file.regular_flags().is_some() {
             let msg = make_vfs_msg(vfs::VFS_IOCTL, &[fd as u64, cmd as u64, arg as u64]);

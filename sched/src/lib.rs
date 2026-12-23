@@ -3432,23 +3432,29 @@ pub fn any_cwd_under(prefix: &[u8]) -> bool {
 }
 
 /// Like [`any_cwd_under`], restricted to tasks in mount namespace `mntns` (cwd strings of other namespaces are not comparable).
-pub fn any_cwd_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
+pub fn any_cwd_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool { cwd_holder_under_ns(prefix, mntns).is_some() }
+
+/// The first task whose cwd makes [`any_cwd_under_ns`] true.
+pub fn cwd_holder_under_ns(prefix: &[u8], mntns: ns::NsId) -> Option<Pid> {
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.cwd {
+    let r = rq.iter_tasks().find(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.cwd {
         Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
         None => false,
-    });
+    }).map(|t| t.pid);
     r
 }
 
 /// True when any task of mount namespace `mntns` is chrooted to `prefix` or below it (umount busy check; a chroot
 /// whose root lies inside the mount keeps it alive like a cwd does).
-pub fn any_root_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool {
+pub fn any_root_under_ns(prefix: &[u8], mntns: ns::NsId) -> bool { root_holder_under_ns(prefix, mntns).is_some() }
+
+/// The first task whose root makes [`any_root_under_ns`] true.
+pub fn root_holder_under_ns(prefix: &[u8], mntns: ns::NsId) -> Option<Pid> {
     let rq = RUN_QUEUE.lock();
-    let r = rq.iter_tasks().any(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.root {
+    let r = rq.iter_tasks().find(|t| t.state != TaskState::Zombie && t.mntns.id() == mntns && match &t.root {
         Some(c) => c.starts_with(prefix) && (c.len() == prefix.len() || c[prefix.len()] == b'/'),
         None => false,
-    });
+    }).map(|t| t.pid);
     r
 }
 

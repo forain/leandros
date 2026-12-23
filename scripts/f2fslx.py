@@ -119,6 +119,27 @@ def f2fs_crc32(data):
     return ~zlib.crc32(bytes(data), ~F2FS_MAGIC & 0xFFFFFFFF) & 0xFFFFFFFF
 
 
+CP_RESV_CNT, CP_RESV_SIG = 2064, 2072   # servers/f2fs/src/resv.rs
+
+
+def _resv_sig(b):
+    return f2fs_crc32(bytes(b[0:8]) + bytes(b[CP_RESV_CNT:CP_RESV_CNT + 8]) + b"RESV-CNT")
+
+
+def mark_resv(b, count):
+    """Vouch in a commit block (version in place, not sealed yet) that valid_block_count holds `count` fallocate
+    reservations; without this mark the kernel's first mount counts them with a walk over every file."""
+    struct.pack_into("<Q", b, CP_RESV_CNT, count)
+    struct.pack_into("<I", b, CP_RESV_SIG, _resv_sig(b))
+
+
+def resv_mark(b):
+    """The count a commit block vouches for, or None (`resv::mark`)."""
+    if struct.unpack_from("<I", b, CP_RESV_SIG)[0] != _resv_sig(b):
+        return None
+    return struct.unpack_from("<Q", b, CP_RESV_CNT)[0]
+
+
 def seal_cp(b):
     """Stamp checksum_offset and the Linux CRC into a commit block."""
     struct.pack_into("<I", b, CP_CHKSUM_FIELD, CP_CRC_OFF)

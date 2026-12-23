@@ -7,7 +7,7 @@
 | File system | Crate | Runs on fscore since | Notes |
 |---|---|---|---|
 | xfs | [`servers/xfs`](../../servers/xfs) | first user | read-write with log recovery; optional module |
-| vfat, exfat | [`servers/fat`](../../servers/fat) | lane fatread | read-only (`RDONLY_ONLY`), FAT12/16/32 and exFAT in one module `fat.ko`, built in by default; see [filesystems.md](filesystems.md#fat) |
+| vfat, exfat | [`servers/fat`](../../servers/fat) | lane fatread | read-only (`RDONLY_ONLY`), read-write with `fat.rw=1` (`trait_mutations`, policy `Back`, `CASEFOLD`); FAT12/16/32 and exFAT in one module `fat.ko`, built in by default; see [filesystems.md](filesystems.md#fat) |
 | FUSE | [`servers/fuse`](../../servers/fuse) | December 2026 | page cache, writeback cache, shared mappings; optional module |
 | tmpfs (memfd opt-in) | [`servers/memfs`](../../servers/memfs) | default on | one hidden superblock per tmpfs mount |
 | sysfs | `fscore::synth` | default | the path intercepts in the VFS are gone |

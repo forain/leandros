@@ -242,6 +242,10 @@ def main(argv):
         if not mount():
             fails.append("wberr: mount failed")
         else:
+            def filemaps():
+                m = re.search(r"^filemaps (\d+)", run("cat /proc/f2fsstat", 60), re.M)
+                return int(m.group(1)) if m else -1
+            fm0 = filemaps()
             wb = run("/bin/f2fstest wberr /mnt/cr/wb", 420)
             ok = "WBERR_PASS" in wb
             print(f"wberr: {'PASS' if ok else 'FAIL'}", flush=True)
@@ -250,6 +254,11 @@ def main(argv):
                 for l in wb.splitlines():
                     if "FAIL" in l: print("   ", l[:120], flush=True)
             run("umount /mnt/cr && sync && echo UMOUNT_OK", 120)
+            # The error records of the hundreds of files it wrote are gone with the volume (the root volume keeps a few).
+            fm1 = filemaps()
+            ok = 0 <= fm0 and 0 <= fm1 <= fm0 + 16
+            print(f"wberr: live mappings {fm0} -> {fm1}: {'PASS' if ok else 'FAIL'}", flush=True)
+            if not ok: fails.append("wberr live mappings")
             # lane f2fsmap: unmount + mount again gives a clean syncfs (no error sequence survives the mount).
             if not mount():
                 fails.append("wberr: remount failed")

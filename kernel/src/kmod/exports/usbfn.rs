@@ -23,6 +23,12 @@ pub fn usb_claimed() -> usize { FUNCS.lock().len() }
 /// Number of open isochronous pipes held by modules (ktest).
 pub fn usb_pipes() -> usize { PIPES.lock().len() }
 
+/// Pipes and transports modules hold, and claimed functions, for /proc/kobjcount: back to the old counts after an unplug.
+pub fn usb_counts(w: &mut dyn core::fmt::Write) {
+    let _ = write!(w, "usb_func {}\nusb_isoch {}\nusb_intr {}\nusb_bulk {}\nusb_bt {}\n", usb_claimed(), usb_pipes(),
+        INTRS.lock().len(), BULKS.lock().len(), super::hci::bt_pipes());
+}
+
 pub(super) fn func(h: u64) -> Option<Arc<UsbFunction>> { FUNCS.lock().iter().find(|e| e.0 == h).map(|e| e.2.clone()) }
 
 pub(super) fn usb_errno(e: usb::UsbErr) -> i32 {
@@ -424,6 +430,13 @@ pub fn usb_class_teardown(p: u64) {
 }
 
 // ── generic bulk / interrupt endpoints (usbfs) ──
+
+/// Place in /sys/devices, vendor and model for a disk on the interface `handle` was probed with (`usb::disk_place`).
+pub(super) fn disk_place(handle: u64) -> Option<(alloc::string::String, alloc::string::String, alloc::string::String)> {
+    let slot = func(handle)?.slot;
+    let m = MATCHES.lock().iter().find(|e| e.0 == handle).map(|e| e.1)?;
+    usb::disk_place(m.bus, slot, m.iface)
+}
 
 /// Where the function's device sits: bus number, USB address, speed. 0 or -errno.
 #[no_mangle]

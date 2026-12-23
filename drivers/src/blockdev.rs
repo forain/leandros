@@ -65,9 +65,10 @@ pub trait BlockDevice: Send + Sync {
     /// through `read_sectors`/`write_sectors` instead). `Some(Err)` is a real failure; the pages
     /// may still be a DMA target then, so the caller must not release them.
     fn rw_pages(&self, _write: bool, _lba: u64, _pages: &[u64]) -> Option<Result<(), BlkErr>> { None }
-    /// Count of resets that confirmed the controller stopped (CC.EN = 0, RDY clear). A zero-copy
-    /// request that failed with [`BlkErr::Hung`] holds its pages until this exceeds the value read
-    /// before it was submitted. Devices without such a reset never advance it (pages stay pinned).
+    /// Count of confirmed stops of the controller's DMA (a reset that took effect, bus mastering turned
+    /// off). A zero-copy request that failed with [`BlkErr::Hung`] holds its pages until this exceeds the
+    /// value read after the failure: a stop before that was before the command's last submission and says
+    /// nothing about it. Devices without such a count never advance it (pages stay pinned).
     fn dma_epoch(&self) -> u64 { 0 }
     /// Commit any volatile write cache to stable media (Linux `REQ_PREFLUSH`
     /// without data). **Contract:** when this returns `Ok`, every write that
@@ -101,6 +102,12 @@ pub trait BlockDevice: Send + Sync {
         if flags & WRITE_FUA != 0 && volatile && !self.supports_fua() { self.flush()?; }
         Ok(())
     }
+    /// Tell the device that `nsect` sectors from `lba` hold nothing of value (Linux `REQ_OP_DISCARD`: NVMe
+    /// Deallocate). What they read as afterwards is the device's choice. `Unsupported`: it cannot, nothing happened.
+    fn discard(&self, _lba: u64, _nsect: u32) -> Result<(), BlkErr> { Err(BlkErr::Unsupported) }
+    /// What the device announces about [`Self::discard`]; `None`: it has none, or does not say enough to use it. The
+    /// block layer calls `discard` only with whole granules and at most `max` sectors.
+    fn discard_limits(&self) -> Option<DiscardLimits> { None }
     /// True for hot-pluggable media (USB mass storage, SD readers).
     fn removable(&self) -> bool;
     /// Linux name class: `"vd"` for virtio-blk, `"sd"` for SCSI/USB mass
@@ -114,6 +121,50 @@ pub trait BlockDevice: Send + Sync {
     fn read_only(&self) -> bool { false }
     /// A fixed disk name (`nvme0n1`) instead of `<class><letter>`.
     fn disk_name(&self) -> Option<&'static str> { None }
+    /// Directory below `/sys/devices` of the device the disk is on (`platform/usb1/1-3/1-3:1.0`); empty when it has none.
+    /// Must not change.
+    fn sys_parent(&self) -> &str { "" }
+    /// Vendor and model as the device names itself; empty when unknown.
+    fn product(&self) -> (&str, &str) { ("", "") }
+}
+
+/// How the registry holds a device: one that stays until the machine stops, or one that can be unplugged and is freed
+/// when its entry is retired and the last request on it has returned.
+pub enum DevRef<'a> { Fixed(&'a dyn BlockDevice), Plugged(alloc::sync::Arc<dyn BlockDevice>) }
+
+impl Clone for DevRef<'_> {
+    fn clone(&self) -> Self {
+        match self { DevRef::Fixed(d) => DevRef::Fixed(*d), DevRef::Plugged(d) => DevRef::Plugged(d.clone()) }
+    }
+}
+impl<'a> core::ops::Deref for DevRef<'a> {
+    type Target = dyn BlockDevice + 'a;
+    fn deref(&self) -> &Self::Target { match self { DevRef::Fixed(d) => *d, DevRef::Plugged(d) => &**d } }
+}
+impl<'a, D: BlockDevice + 'a> From<&'a D> for DevRef<'a> { fn from(d: &'a D) -> Self { DevRef::Fixed(d) } }
+
+/// What a retired entry has in place of its device.
+pub struct NoDisk;
+impl BlockDevice for NoDisk {
+    fn sector_size(&self) -> u32 { 512 }
+    fn capacity_sectors(&self) -> u64 { 0 }
+    fn read_sectors(&self, _lba: u64, _buf: &mut [u8]) -> Result<(), BlkErr> { Err(BlkErr::NoDevice) }
+    fn write_sectors(&self, _lba: u64, _buf: &[u8]) -> Result<(), BlkErr> { Err(BlkErr::NoDevice) }
+    fn flush(&self) -> Result<(), BlkErr> { Err(BlkErr::NoDevice) }
+    fn removable(&self) -> bool { true }
+    fn name_class(&self) -> &'static str { "" }
+    fn read_only(&self) -> bool { true }
+}
+
+/// Discard geometry of a device, in its logical sectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscardLimits {
+    /// Smallest unit the device can discard; at least 1.
+    pub granularity: u32,
+    /// First sector of the first whole unit.
+    pub alignment: u32,
+    /// Most sectors in one command.
+    pub max: u32,
 }
 
 /// `write_sectors_flags`: this write's own data is durable on completion.
@@ -191,6 +242,76 @@ pub enum BlkErr {
     Hung,
 }
 
+/// Index of a registry entry in slot `slot` of a table of `N` slots, `old` being the index of the
+/// slot's last entry: slot + generation * N. The first entry of a slot has generation 0, so its index
+/// is the slot number. 2^24 generations fit into the `u32` for every table of up to 256 slots.
+pub fn entry_id<const N: usize>(slot: usize, old: Option<u32>) -> u32 {
+    let gen = old.map_or(0, |o| (o / N as u32 + 1) & 0x00FF_FFFF);
+    gen * N as u32 + slot as u32
+}
+
+/// The slot of index `id` ([`entry_id`]); any number gives a slot of the table.
+#[inline]
+pub fn id_slot<const N: usize>(id: usize) -> usize { id % N }
+
+/// The slot for a new registry entry: the first that never had one (`None`), else the one that was
+/// retired longest ago before `now`. Each item is `(retired?, stamp when it was retired)`; stamps
+/// count up and may wrap. `None` when every slot is live.
+pub fn pick_slot(slots: impl Iterator<Item = Option<(bool, usize)>>, now: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None; // (age, slot)
+    for (i, s) in slots.enumerate() {
+        match s {
+            None => return Some(i),
+            Some((true, at)) => {
+                let age = now.wrapping_sub(at);
+                if best.map_or(true, |b| age > b.0) { best = Some((age, i)); }
+            }
+            Some((false, _)) => {}
+        }
+    }
+    best.map(|b| b.1)
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    #[test]
+    fn an_index_never_comes_back() {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut old = None;
+        for g in 0..1000u32 {
+            let id = entry_id::<128>(5, old);
+            assert_eq!(id_slot::<128>(id as usize), 5);
+            assert!(seen.insert(id), "generation {g}");
+            old = Some(id);
+        }
+        assert_eq!(entry_id::<128>(5, None), 5, "the first entry's index is its slot");
+        assert_eq!(id_slot::<128>(usize::MAX), 127, "'no device' stays inside the table");
+        // The last generation wraps to 0 and still fits.
+        assert_eq!(entry_id::<128>(127, Some(0x00FF_FFFF * 128 + 127)), 127);
+    }
+    #[test]
+    fn slots_fresh_first_then_oldest() {
+        let live = Some((false, 0));
+        assert_eq!(pick_slot([live, Some((true, 3)), None].into_iter(), 9), Some(2));
+        assert_eq!(pick_slot([live, Some((true, 7)), Some((true, 3)), live].into_iter(), 9), Some(2));
+        assert_eq!(pick_slot([live, live].into_iter(), 9), None);
+        // Stamps wrap: MAX was before 1.
+        assert_eq!(pick_slot([Some((true, 1)), Some((true, usize::MAX))].into_iter(), 2), Some(1));
+    }
+    #[test]
+    fn plugging_goes_on_for_ever() {
+        let mut t: Vec<Option<(bool, usize)>> = vec![None; 8];
+        t[0] = Some((false, 0));
+        for now in 1..1000 {
+            let s = pick_slot(t.iter().copied(), now).expect("a free slot");
+            assert_ne!(s, 0, "never the live one");
+            t[s] = Some((true, now));
+        }
+    }
+}
+
 /// Longest registry name (`sdz15` and `mmcblk0p15` fit).
 pub const NAME_MAX: usize = 16;
 
@@ -222,6 +343,9 @@ pub struct DiskDesc {
     /// Boot-firmware device (Pi boot FAT): opened only by its explicit path,
     /// never listed by generic disk enumeration (/dev, /sys/class/block).
     pub special: bool,
+    /// `BlockDevice::sys_parent` and `product` of the disk.
+    pub sys_parent: &'static str,
+    pub product: (&'static str, &'static str),
 }
 
 impl DiskDesc {

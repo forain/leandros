@@ -205,8 +205,10 @@ dependencies = [
  "fat-core",
  "fscore",
  "kmod-fs",
+ "kmod-kapi",
  "kmod-rt",
  "mm",
+ "sched",
  "spin",
 ]
 

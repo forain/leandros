@@ -21,11 +21,14 @@ use drivers::blkdev as virtio_blk;
 
 mod cpflags;
 mod lxchain;
+mod resv;
 mod slotmag;
 mod errdevs;
 mod sane;
 mod durable;
 mod ownerfix;
+mod trim;
+mod trim_scan;
 pub use ownerfix::scan_by_port as owner_scan_by_port;
 mod fsimpl;
 
@@ -612,6 +615,11 @@ struct BlockCache {
     /// Bumped on every slot reuse (take_slot): a held slot index is stale once it changes.
     pub(crate) evict_gen: u64,
     evictu_disarm: bool,
+    /// `f2fs.victimfail=K` (tests): the K-th take_slot after a roll-forward fsync, with a dirty slot, has to write that slot
+    /// back and the device refuses the write (`write_victim`'s error path: no slot, EIO, mount read-only).
+    victimfail: u32,
+    victimfail_n: u32,
+    victimfail_now: bool,
     exhausted: u32,
     /// Most slots the cache may grow to when everything is pinned
     /// (`2 * CACHE_MAX_SLOTS`; `f2fs.cachemax=N` lowers it for tests).
@@ -762,6 +770,9 @@ impl BlockCache {
             evictu_n: 0,
             evict_gen: 0,
             evictu_disarm: drivers::nvidia_probe::cmdline_opt("f2fs.evictu_disarm").map_or(false, |v| v != 0),
+            victimfail: drivers::nvidia_probe::cmdline_opt("f2fs.victimfail").unwrap_or(0) as u32,
+            victimfail_n: 0,
+            victimfail_now: false,
             exhausted: 0,
             grow_max: match drivers::nvidia_probe::cmdline_opt("f2fs.cachemax") {
                 Some(n) if n > 0 => (n as usize).clamp(cap, 2 * CACHE_MAX_SLOTS),
@@ -1211,6 +1222,20 @@ impl BlockCache {
                 return self.evict_unsealed(dev, true);
             }
         }
+        if self.victimfail > self.victimfail_n && !self.unsealed.is_empty()
+            && dev == durable::RFDROP_DEV.load(atomic::Ordering::SeqCst) {
+            let dirty = |c: &Self, any: bool| (0..c.meta.len()).find(|&i| c.meta[i].dirty && !c.meta[i].wb && (any || !c.is_unsealed_slot(i)));
+            if dirty(self, true).is_some() { self.victimfail_n += 1; }
+            if self.victimfail_n == self.victimfail {
+                dbg_str("[F2FS] victimfail hit\n");
+                self.probe_abandon();
+                wait_wb_idle();
+                if let Some(i) = dirty(self, false).or_else(|| dirty(self, true)) {
+                    self.victimfail_now = true;
+                    return self.write_victim(dev, i, "victimfail");
+                }
+            }
+        }
         let tail_used = self.tail == NIL || self.meta[self.tail as usize].blk_no != NULL_BLK;
         if tail_used && self.meta.len() < self.cap { let _ = self.grow(); }
         if self.tail == NIL && self.meta.len() < self.grow_max && self.grow() {
@@ -1292,7 +1317,8 @@ impl BlockCache {
         let blk = self.meta[i].blk_no;
         if durable::rf_audit_on() && self.is_unsealed_slot(i) { durable::rf_audit_hit(site, blk); }
         self.icsum_stamp(dev, i);
-        if !io_write_block(dev, blk, self.data(i)) {
+        let refused = core::mem::replace(&mut self.victimfail_now, false);
+        if refused || !io_write_block(dev, blk, self.data(i)) {
             // Keep the block dirty (never mark a failed write clean) and stop the mount.
             io_err_mark_why(dev, "block write-back failed: mount read-only");
             return usize::MAX;
@@ -1821,15 +1847,19 @@ struct MountState {
     valid_blocks: u64,
     /// Blocks reserved by fallocate (`NEW_ADDR` slots): counted against free space like Linux's
     /// `total_valid_block_count`, but they own no device block, so the SIT does not hold them.
-    /// Written to the checkpoint as `valid_blocks + reserved_blocks`, seeded from it at mount and
-    /// kept incrementally; walked from the NAT only when the seed cannot be trusted (`resv_bad`).
+    /// Written to the checkpoint as `valid_blocks + reserved_blocks` with a mark that they are in it
+    /// (`resv.rs`), seeded from it at mount and kept incrementally; walked from the NAT only when the
+    /// seed cannot be trusted or proves wrong (`resv_bad`).
     reserved_blocks: u64,
     /// More reservations were released than `reserved_blocks` held: the count (so its seed, the
-    /// checkpoint's) was too low. The mount and the remount rw walk the NAT then.
+    /// checkpoint's) was too low. The mount, the remount rw and the next checkpoint walk the NAT
+    /// then; until one did, checkpoints carry no mark.
     resv_bad: bool,
     /// Read-only for good: a block the mount needs is lost, or a checkpoint of ours would drop something of Linux's or of a newer
     /// kernel's (`mount_with_pinned`). No remount rw.
     salvage: bool,
+    /// The walk failed: not tried again at every checkpoint, only by a mount or a remount rw.
+    resv_unwalkable: bool,
     /// Mount-time roll-forward: restoring a fsynced file's name may take a block although the
     /// resurrected reservations fill the volume (the checkpoint's files plus the replayed ones).
     resv_replay: bool,
@@ -1839,15 +1869,6 @@ struct MountState {
     /// Open-file slots; `file_id` indexes it. Grows (never shrinks) in
     /// `OF_CHUNK` steps, each backed by a `SLOT_FAST` chunk.
     open_files:   alloc::vec::Vec<OpenFile>,
-    /// The absolute path each open-file slot was opened by, parallel to
-    /// `open_files` (heap: up to HOST_PATH_MAX bytes). The kernel resolves
-    /// every path syscall against the caller's cwd before the VFS ever sees
-    /// it, so what arrives is already absolute and normalised — exactly what
-    /// `/proc/self/fd/N` reports. Nothing else can reconstruct it: the slot
-    /// holds only an inode number, and F2FS has no inode→dentry reverse map.
-    /// Only meaningful while the slot is `in_use` (a slot an undone open
-    /// left behind is overwritten by the next open).
-    open_paths:   alloc::vec::Vec<Option<Box<[u8]>>>,
     cache:        BlockCache,
     /// Credentials of the process whose request is being served. Set by
     /// `dispatch_msg` on entry (the server is single-threaded and IPC is
@@ -1896,6 +1917,14 @@ struct MountState {
     /// released when it completes, folded back into `prot_pending` if it
     /// failed.
     prot_inflight: alloc::collections::BTreeMap<u32, SegMap>,
+    /// Free blocks a FITRIM is discarding with the lock dropped (`trim`): not to be allocated until it is done.
+    trim_hold: trim::SegMaps,
+    /// Free blocks whose discard failed, perhaps only by a timeout: never allocated again before the next boot.
+    trim_lost: trim::SegMaps,
+    /// How many blocks that is.
+    trim_lost_n: u64,
+    /// Held by a running FITRIM; an unmount takes it after setting `unmounting`.
+    trim_lock: trim::Lock,
     /// The allocator ran out of space this run while protected blocks
     /// existed: `with_mount` runs a checkpoint and retries the request.
     space_short:  bool,
@@ -2871,6 +2900,7 @@ fn with_mount_st<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Optio
         ms.space_short = false;
         ms.cache.cp_wanted = false;
         let r = tracked(ms, &mut f);
+        let bad = run_verdict(ms);
         if ms.cache.poisoned() {
             if let Some(ino) = ms.dio_ino {
                 if gate.is_none() { gate = DioGate::new(port, ino); }
@@ -2888,7 +2918,6 @@ fn with_mount_st<R>(port: u32, mut f: impl FnMut(&mut MountState) -> R) -> Optio
                 }
             }
         }
-        let bad = run_verdict(ms);
         if bad && ms.cache.poisoned() {
             // The volume is damaged there (`damaged`; only blocks that were there count): another run finds the same.
             let _ = probe_end(ms, &snap);
@@ -3441,7 +3470,6 @@ fn mag_refill(ms: &mut MountState) {
         let Some(sf) = slot_fast(ms.port, s) else { continue };
         if !slotmag::park(&sf.state, &sf.ino) { mag_bad(); continue; }
         ms.open_files[s] = OpenFile { inode: 0, writable: false, in_use: true, parked: true };
-        if s < ms.open_paths.len() { ms.open_paths[s] = None; }
         if !MAG[m].lock().park(ms.port, s as u16) {
             mag_bad();
             ms.open_files[s].in_use = false;
@@ -5051,8 +5079,15 @@ pub(crate) fn sit_entry_loc(ms: &MountState, seg: u32) -> (u64, usize) {
 /// Segment `seg`'s blocks that may not be allocated: valid now, or freed
 /// since the last durable checkpoint.
 fn seg_busy_map(ms: &mut MountState, seg: u32) -> SegMap {
+    // Not read: a run that is done again takes anything; after a failed read nothing there may be used.
+    seg_map(ms, seg).unwrap_or(if ms.cache.poisoned() { [0; 8] } else { [u64::MAX; 8] })
+}
+
+/// [`seg_busy_map`]; None when the SIT block is not in memory: it could not be read, or this run is done again with it.
+fn seg_map(ms: &mut MountState, seg: u32) -> Option<SegMap> {
     let (blkno, off) = sit_entry_loc(ms, seg);
-    let blk = ms.cache.read(ms.dev, blkno);
+    let i = ms.cache.load(ms.dev, blkno)?;
+    let blk = ms.cache.data(i);
     let mut m: SegMap = [0; 8];
     for (w, word) in m.iter_mut().enumerate() {
         let o = off + SIT_VMAP_OFF + w * 8;
@@ -5062,7 +5097,7 @@ fn seg_busy_map(ms: &mut MountState, seg: u32) -> SegMap {
         *word = u64::from_le_bytes(bytes);
     }
     for (w, word) in m.iter_mut().enumerate() { *word |= prot_word(ms, seg, w); }
-    m
+    Some(m)
 }
 
 /// First usable block of `seg` at or after `from`.
@@ -5134,7 +5169,8 @@ fn ssr_enabled() -> bool {
 /// thread is inside a checkpoint) answers ENOSPC.
 fn space_exhausted(ms: &mut MountState) {
     if ms.cache.poisoned() { return; }
-    if ms.cache.probe == PROBE_ON && prot_nonempty(ms)
+    // (Blocks a FITRIM holds are free again a moment later: the checkpoint gives it that time.)
+    if ms.cache.probe == PROBE_ON && (prot_nonempty(ms) || !ms.trim_hold.is_empty())
         && CP_MUTEX.owner_raw() != sched::current_pid() as u32 + 1 {
         ms.space_short = true;
         ms.cache.doom();
@@ -5154,11 +5190,15 @@ fn prot_note_free(ms: &mut MountState, seg: u32, b: u32) {
 }
 
 fn prot_word(ms: &MountState, seg: u32, w: usize) -> u64 {
-    ms.prot_pending.get(&seg).map_or(0, |m| m[w]) | ms.prot_inflight.get(&seg).map_or(0, |m| m[w])
+    let mut hold = if ms.trim_hold.is_empty() { 0 } else { ms.trim_hold.get(&seg).map_or(0, |m| m[w]) };
+    if !ms.trim_lost.is_empty() { hold |= ms.trim_lost.get(&seg).map_or(0, |m| m[w]); }
+    ms.prot_pending.get(&seg).map_or(0, |m| m[w]) | ms.prot_inflight.get(&seg).map_or(0, |m| m[w]) | hold
 }
 
 fn prot_any(ms: &MountState, seg: u32) -> bool {
     ms.prot_pending.contains_key(&seg) || ms.prot_inflight.contains_key(&seg)
+        || (!ms.trim_hold.is_empty() && ms.trim_hold.contains_key(&seg))
+        || (!ms.trim_lost.is_empty() && ms.trim_lost.contains_key(&seg))
 }
 
 fn prot_nonempty(ms: &MountState) -> bool {
@@ -5318,6 +5358,7 @@ fn build_cp_block(ms: &mut MountState, umount: bool, pack: u8, logs: &LinuxLogs)
     w32(&mut buf, CP_CKPT_FLAGS,      ms.cp.flags);
     let sig = cp_own_sig(&buf);
     w32(&mut buf, CP_OWN_SIG,         sig);
+    if !ms.resv_bad { resv::set_mark(&mut buf, ms.reserved_blocks); }
     (cp_blkno as u64, buf)
 }
 
@@ -6056,10 +6097,10 @@ static FS_WIN: Mutex<FsWin> = Mutex::new(FsWin {
 });
 
 /// One finished fsync for the attribution table.
-struct FsSample<'a> {
+struct FsSample {
+    port: u32,
     pid: u32,
     ino: u32,
-    path: &'a [u8],
     full: bool,
     clean: bool,
     lazy: bool,
@@ -6068,6 +6109,11 @@ struct FsSample<'a> {
     lat: u64,
     wait: u64,
     delay: u64,
+}
+
+/// The end of the path open inode `ino` was opened by (fscore keeps the paths of open files). No f2fs lock held.
+fn open_path_tail(port: u32, ino: u32, out: &mut [u8]) -> usize {
+    fscore::serve::get(port).map_or(0, |sv| sv.open_path_tail(ino as u64, out))
 }
 
 fn fsync_record(x: &FsSample) {
@@ -6081,6 +6127,13 @@ fn fsync_record(x: &FsSample) {
         clen = base.len().min(15);
         comm[..clen].copy_from_slice(&base[..clen]);
     }
+    let known = |w: &FsWin| w.recs[..w.n].iter().position(|r| r.tgid == tgid && r.ino == x.ino);
+    // The path, once per caller and file (not under this lock).
+    let mut path = [0u8; FS_PATH];
+    let mut plen = 0;
+    if x.ino != 0 && { let w = FS_WIN.lock(); w.n < FS_RECS && known(&w).is_none() } {
+        plen = open_path_tail(x.port, x.ino, &mut path);
+    }
     let mut w = FS_WIN.lock();
     w.total += 1;
     if x.full { w.full += 1; }
@@ -6090,7 +6143,7 @@ fn fsync_record(x: &FsSample) {
     if x.rf { w.rf += 1; }
     w.lat_max = w.lat_max.max(x.lat);
     let n = w.n;
-    let k = match w.recs[..n].iter().position(|r| r.tgid == tgid && r.ino == x.ino) {
+    let k = match known(&w) {
         Some(k) => k,
         None if n < FS_RECS => {
             let mut r = FsRec::empty();
@@ -6098,9 +6151,8 @@ fn fsync_record(x: &FsSample) {
             r.ino = x.ino;
             r.comm = comm;
             r.clen = clen as u8;
-            let pl = x.path.len().min(FS_PATH);
-            r.path[..pl].copy_from_slice(&x.path[x.path.len() - pl..]);
-            r.plen = pl as u8;
+            r.path = path;
+            r.plen = plen as u8;
             w.recs[n] = r;
             w.n = n + 1;
             n
@@ -6205,8 +6257,6 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
     FSYNC_LAST_PID.store(caller_pid, atomic::Ordering::Relaxed);
     let per_file = kind == FSYNC_KIND_FILE || kind == FSYNC_KIND_DATA;
     let mut ino = 0u32;
-    let mut path = [0u8; FS_PATH];
-    let mut plen = 0usize;
     let mut dead = false;
     // The checkpoint this call must see completed. No device I/O here.
     let need = {
@@ -6219,12 +6269,6 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
             let fid = file_id as usize;
             if let Some((fi, _)) = of_ino(ms, fid).filter(|_| per_file) {
                 ino = fi;
-                if let Some(Some(fp)) = ms.open_paths.get(fid) {
-                    let pl = fp.len();
-                    let st = pl.saturating_sub(FS_PATH);
-                    plen = pl - st;
-                    path[..plen].copy_from_slice(&fp[st..pl]);
-                }
                 if FSYNCBATCH_ON.load(atomic::Ordering::Relaxed) {
                     need = ms.ino_mod[ino_mod_idx(ino)].max(ms.mod_global).min(next);
                 }
@@ -6234,7 +6278,7 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
     };
     if dead { return err_reply(-5); }
     let s = cp_seq(port);
-    let mut x = FsSample { pid: caller_pid, ino, path: &path[..plen], full: !per_file, clean: false,
+    let mut x = FsSample { port, pid: caller_pid, ino, full: !per_file, clean: false,
                            lazy: false, ran: false, rf: false, lat: 0, wait: 0, delay: 0 };
     if s.map_or(true, |s| s.done.load(atomic::Ordering::SeqCst) >= need) {
         // Nothing this file (or anything unattributed) changed since the
@@ -6263,9 +6307,12 @@ fn fsync_port(port: u32, caller_pid: u32, file_id: u64, kind: u64) -> Message {
     // The shrink state directory (state, sb.orig, sbk.orig, hashes, and the
     // directory entries that name them) is exempt too: --recover decides from it
     // after a power cut, so every fsync of it is a real commit.
-    let undo_file = path[..plen].ends_with(b".e2undo")
-        || path[..plen].windows(15).any(|w| w == b"dualboot-backup");
-    if per_file && lazy_ns != 0 && !undo_file {
+    let undo_file = || {
+        let mut path = [0u8; 256];
+        let n = open_path_tail(port, ino, &mut path);
+        path[..n].ends_with(b".e2undo") || path[..n].windows(15).any(|w| w == b"dualboot-backup")
+    };
+    if per_file && lazy_ns != 0 && !undo_file() {
         // `f2fs.fsync=lazy`: commit within the promised time, return now.
         // (The write-back task checks the promise every second.)
         lazy_owe(port, lazy_ns.saturating_sub(1_000_000_000));
@@ -6589,7 +6636,7 @@ fn create_inode(ms: &mut MountState, mode: u16, uid: u32, gid: u32,
     w32(&mut buf, 84, parent_ino); // i_pino
     // i_generation (@68): a per-mount counter, so a reused inode number never repeats a generation a stale
     // reference (lookup before the free) still holds: values are distinct for 2^24-1 creations. Nonzero. 24 bits: the
-    // FIFO open reply and the VFS_INO_PATH reply carry it whole above bit 32 (a longer one would be truncated and could
+    // FIFO open reply carries it whole above bit 32 (a longer one would be truncated and could
     // alias a reused inode's FIFO ring). Persisted in the inode block; the counter is re-seeded from the checkpoint
     // version at mount, which only grows over a crash or remount, and no reference survives a mount.
     ms.igen = ms.igen.wrapping_add(1) & 0x00FF_FFFF;
@@ -6649,13 +6696,18 @@ fn data_addr(a: u32) -> u32 { if a >= COMPRESS_ADDR { 0 } else { a } }
 
 /// What the allocator can fill: the overprovision and the lx reserve never hold user data.
 fn user_block_cap(ms: &MountState) -> u64 {
-    (ms.sb.seg_cnt_main as u64).saturating_sub(lx_ovp_segs(ms) as u64 + LX_RESERVE_SEGS as u64)
-        * ms.sb.blocks_per_seg as u64
+    ((ms.sb.seg_cnt_main as u64).saturating_sub(lx_ovp_segs(ms) as u64 + LX_RESERVE_SEGS as u64)
+        * ms.sb.blocks_per_seg as u64).saturating_sub(ms.trim_lost_n)
 }
 
 /// Release `n` reservations. Releasing more than are counted proves the count wrong (`resv_bad`).
 fn resv_release(ms: &mut MountState, n: u64) {
-    if n > ms.reserved_blocks { ms.resv_bad = true; }
+    if n > ms.reserved_blocks && !ms.resv_bad {
+        ms.resv_bad = true;
+        dbg_str("[F2FS] ");
+        dbg_str(virtio_blk::dev_path(ms.dev));
+        dbg_str(": more reserved blocks released than counted; counting again\n");
+    }
     ms.reserved_blocks = ms.reserved_blocks.saturating_sub(n);
 }
 
@@ -8680,33 +8732,85 @@ fn node_new_addrs(b: &[u8], nid: u32) -> Option<u64> {
     } else {
         (0, NODE_FOOTER)
     };
-    Some(b[from..to].chunks_exact(4).filter(|s| *s == [0xff; 4]).count() as u64)
+    Some(resv::new_slots(b, from, to))
 }
 
-/// Where [`count_reserved_step`] is: next NAT block, reservations so far.
-#[derive(Default)]
-struct ResvCount { nb: u32, total: u64 }
-
-/// Every reservation of the volume: each NAT block and each live node block is read once. Goes on until `until`
-/// (`monotonic_ns`); Some(true): done. None: a block cannot be read or is not what the NAT says, or there is no memory.
-fn count_reserved_step(ms: &mut MountState, c: &mut ResvCount, until: u64) -> Option<bool> {
-    let per = NAT_ENTRY_PER_BLK as u32;
-    let last = ms.cp.next_free_nid.min(ms.sb.seg_cnt_nat / 2 * ms.sb.blocks_per_seg * per);
-    let mut nat: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    nat.try_reserve_exact(BLOCK_SIZE).ok()?;
-    while c.nb < last.div_ceil(per) {
-        let at = ms.sb.nat_addr(c.nb) as u64;
-        nat.clear();
-        peek_block(ms, at, |b| nat.extend_from_slice(b))?;
-        for i in 0..per.min(last - c.nb * per) {
-            let a = r32(&nat, i as usize * NAT_ENTRY_SIZE + 5);
-            if a < ms.sb.main_blkaddr || a == NEW_ADDR { continue; }
-            c.total += peek_block(ms, a as u64, |b| node_new_addrs(b, c.nb * per + i))??;
+/// `f(block, tag)` for every (device address, tag) of `list`, sorted here, several blocks per device command; `f` refuses a
+/// block with false. None: one was refused or cannot be read, or there is no memory.
+fn each_block(ms: &mut MountState, list: &mut [(u64, u32)], f: &mut dyn FnMut(&[u8], u32) -> bool) -> Option<()> {
+    list.sort_unstable();
+    let mut i = 0;
+    while i < list.len() {
+        let k = resv::run_len(&list[i..], FETCH_GAP, FETCH_MAX as u64);
+        let run = &list[i..i + k];
+        i += k;
+        let first = run[0].0;
+        let mut buf = None;
+        // The cache holds what is newer than the device; what it does not hold is current there.
+        if run.iter().any(|n| ms.cache.find(n.0).is_none()) {
+            buf = fetch_read(ms.dev, FetchRange { blk: first, n: (run[k - 1].0 - first) as usize + 1 }).filter(|r| r.1);
         }
-        c.nb += 1;
-        if sched::monotonic_ns() >= until { return Some(c.nb >= last.div_ceil(per)); }
+        for &(a, tag) in run {
+            let ok = match &buf {
+                Some((d, _)) if ms.cache.find(a).is_none() => {
+                    let o = (a - first) as usize * BLOCK_SIZE;
+                    f(&d[o..o + BLOCK_SIZE], tag)
+                }
+                // In the cache; or no memory for the run, or its read failed (perhaps in a gap): one block at a time.
+                _ => peek_block(ms, a, |b| f(b, tag))?,
+            };
+            if !ok { return None; }
+        }
     }
-    Some(true)
+    Some(())
+}
+
+/// Where [`count_reserved_step`] is: next NAT block, reservations so far, and the live nodes (address, id) of the NAT blocks
+/// read last, of which the first `at` are done.
+#[derive(Default)]
+struct ResvCount { nb: u32, total: u64, nodes: alloc::vec::Vec<(u64, u32)>, at: usize }
+
+/// Every reservation of the volume: the NAT and each live node block are read once, in device order (a file costs its inode
+/// and one block per 4 MiB, not one lookup per block of it). Goes on until `until` (`monotonic_ns`); Some(true): done. None: a
+/// block cannot be read or is not what the NAT says, or there is no memory.
+fn count_reserved_step(ms: &mut MountState, c: &mut ResvCount, until: u64) -> Option<bool> {
+    /// Node blocks between two looks at the clock.
+    const NODES: usize = 64;
+    let per = NAT_ENTRY_PER_BLK as u32;
+    let nat_blks = ms.sb.seg_cnt_nat / 2 * ms.sb.blocks_per_seg;
+    let main = ms.sb.main_blkaddr;
+    if c.nodes.capacity() == 0 && ![65536usize, 4096, NAT_ENTRY_PER_BLK].iter().any(|&n| c.nodes.try_reserve_exact(n).is_ok()) { return None; }
+    // NAT blocks per command: their entries must fit.
+    let step = (c.nodes.capacity() / NAT_ENTRY_PER_BLK).clamp(1, FETCH_MAX) as u32;
+    let ResvCount { nb, total, nodes, at } = c;
+    // Room for the entries of one more command: the list still grows.
+    let mut fill = *at == 0;
+    loop {
+        if fill && *nb < nat_blks && nodes.capacity() - nodes.len() >= step as usize * NAT_ENTRY_PER_BLK {
+            let n = step.min(nat_blks - *nb);
+            let mut nat = [(0u64, 0u32); FETCH_MAX];
+            for i in 0..n { nat[i as usize] = (ms.sb.nat_addr(*nb + i) as u64, *nb + i); }
+            *nb += n;
+            each_block(ms, &mut nat[..n as usize], &mut |b, nb| {
+                for i in 0..per {
+                    let a = r32(b, i as usize * NAT_ENTRY_SIZE + 5);
+                    if a >= main && a != NEW_ADDR { nodes.push((a as u64, nb * per + i)); }
+                }
+                true
+            })?;
+        } else if *at < nodes.len() {
+            if fill { nodes.sort_unstable(); }
+            fill = false;
+            let to = (*at + NODES).min(nodes.len());
+            each_block(ms, &mut nodes[*at..to], &mut |b, nid| match node_new_addrs(b, nid) { Some(n) => { *total += n; true } None => false })?;
+            *at = to;
+        } else {
+            if *nb >= nat_blks { return Some(true); }
+            nodes.clear();
+            (*at, fill) = (0, true);
+        }
+        if sched::monotonic_ns() >= until { return Some(false); }
+    }
 }
 
 /// [`count_reserved_step`] in one go: for a mount, whose state nobody else waits for.
@@ -8745,12 +8849,20 @@ fn resv_counted(ms: &mut MountState, n: Option<u64>) {
             dbg_str("[F2FS] reservations recounted from the NAT\n");
             ms.reserved_blocks = n;
             ms.resv_bad = false;
+            ms.resv_unwalkable = false;
         }
         None => {
             dbg_str("[F2FS] reservations could not be counted (unreadable or wrong node); keeping the checkpoint's number\n");
             ms.resv_bad = true;
+            ms.resv_unwalkable = true;
         }
     }
+}
+
+/// Before a checkpoint records the count: walk if a release proved it wrong. The walk reads the
+/// device with the lock held, so a caller that may not sleep leaves it to the next checkpoint.
+pub(crate) fn resv_settle(ms: &mut MountState) {
+    if ms.resv_bad && !ms.resv_unwalkable && sched::irqctx::can_sleep() { resv_recount(ms); }
 }
 
 fn inode_is_inline_data(ms: &mut MountState, ino: u32) -> bool {
@@ -9587,6 +9699,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         dbg_str(" is NOT a clean unmount: the previous shutdown was unclean (writes after it were lost)\n");
     }
 
+    let resv_mark = resv::mark(pbuf);
+    // Linux and fsck.f2fs keep the count themselves. (With a private area moved to the pack footer, a Linux pack has none to
+    // judge; after a roll-forward of Linux's fsync chain the count is worth a check: both walk.)
+    let resv_linux = foreign && !sb.big_cp() && lx_chain.is_empty() && resv::linux_keeps_it(pbuf);
+
     // A slot in the global mount table. The claim kept every other mount of the device out, so there is no instance of it.
     let mut place = {
         let mounts = lock_mounts();
@@ -9651,6 +9768,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).valid_blocks).write(0);
         core::ptr::addr_of_mut!((*p).reserved_blocks).write(0);
         core::ptr::addr_of_mut!((*p).resv_bad).write(false);
+        core::ptr::addr_of_mut!((*p).resv_unwalkable).write(false);
         core::ptr::addr_of_mut!((*p).resv_replay).write(false);
         core::ptr::addr_of_mut!((*p).valid_nodes).write(0);
         core::ptr::addr_of_mut!((*p).cred).write(xattr::Cred::ROOT);
@@ -9671,12 +9789,16 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         core::ptr::addr_of_mut!((*p).req_marked).write(false);
         core::ptr::addr_of_mut!((*p).prot_pending).write(alloc::collections::BTreeMap::new());
         core::ptr::addr_of_mut!((*p).prot_inflight).write(alloc::collections::BTreeMap::new());
+        core::ptr::addr_of_mut!((*p).trim_hold).write(alloc::collections::BTreeMap::new());
+        let lost = trim::lost_of(dev_idx);
+        core::ptr::addr_of_mut!((*p).trim_lost_n).write(trim_scan::count(&lost));
+        core::ptr::addr_of_mut!((*p).trim_lost).write(lost);
+        core::ptr::addr_of_mut!((*p).trim_lock).write(alloc::sync::Arc::new(sched::ksync::KMutex::new(())));
         core::ptr::addr_of_mut!((*p).space_short).write(false);
         core::ptr::addr_of_mut!((*p).dio_ino).write(None);
         core::ptr::addr_of_mut!((*p).dio_refused).write(false);
         core::ptr::addr_of_mut!((*p).dur).write(durable::Durable::new(cp.ver, cp.active_pack));
         core::ptr::addr_of_mut!((*p).open_files).write(alloc::vec::Vec::new());
-        core::ptr::addr_of_mut!((*p).open_paths).write(alloc::vec::Vec::new());
         core::ptr::addr_of_mut!((*p).cache).write(BlockCache::new(cache_cap()));
         (*p).cache.spare = Some(spare);
         (*p).cache.dev_blocks = if dev_blocks == 0 { sb.block_count } else { sb.block_count.min(dev_blocks) };
@@ -9715,10 +9837,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // Reservations (`NEW_ADDR` slots) are in no SIT: the checkpoint's block count over the SIT
         // is exactly the checkpoint's reservations. Roll-forward and the orphan reap then adjust it
         // per inode (`durable::recover*`, `free_block`), as Linux does, instead of a NAT walk.
-        let cp_reserved_ok = ms.cp.valid_blocks >= sit_sum
-            && ms.cp.valid_blocks <= ms.sb.seg_cnt_main as u64 * ms.sb.blocks_per_seg as u64;
+        // Only a checkpoint whose writer vouches for that count is taken at its word (`resv.rs`).
+        let surplus = resv::surplus(ms.cp.valid_blocks, sit_sum, ms.sb.seg_cnt_main as u64 * ms.sb.blocks_per_seg as u64);
+        let cp_reserved_ok = resv::seed_ok(surplus, resv_mark) || (resv_linux && surplus.is_some());
         ms.resv_replay = true;
-        ms.reserved_blocks = if cp_reserved_ok { ms.cp.valid_blocks - sit_sum } else { 0 };
+        ms.reserved_blocks = surplus.unwrap_or(0);
         let mut recovered = durable::recover(ms, records, rf_start, cp_tail);
         if !lx_chain.is_empty() && !ms.read_only { recovered += durable::recover_linux(ms, &lx_chain); }
         // lx: valid_inode_count drifts across a crash (roll-forward recreates
@@ -9755,12 +9878,12 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         }
         // Fallocate reservations (`NEW_ADDR` slots) are in no SIT; `reserved_blocks` was seeded
         // from the checkpoint's surplus over the SIT and kept exact through roll-forward and the
-        // orphan reap. Only a volume that cannot be trusted that way is walked: a Linux-made one
-        // or a SIT that needed repair, a checkpoint count below the SIT sum or above the
-        // main area, or a count that went below zero (a checkpoint of a kernel that did not count
-        // reservations).
+        // orphan reap. Only a volume that cannot be trusted that way is walked: a checkpoint
+        // without the mark (a kernel from before it wrote it, some of which left the reservations
+        // out, and Linux may have carried that on), one whose block count does not fit it, a SIT that
+        // needed repair, or a count that went below zero.
         ms.resv_replay = false;
-        if ms.sb.native || sit_fixed || !cp_reserved_ok || ms.resv_bad {
+        if sit_fixed || !cp_reserved_ok || ms.resv_bad {
             // Nobody allocates on a read-only mount: a later remount rw counts.
             if ms.read_only { ms.resv_bad = true; } else { resv_recount(ms); }
         } else if drivers::nvidia_probe::cmdline_opt("f2fs.reservecheck").map_or(false, |v| v != 0) {
@@ -10058,11 +10181,13 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
                 Some(m) => {
                     if !vfs_server::alias::f2fs_mounts_of(mount_point.as_bytes()).is_empty() { return Some(-16); }
                     m.unmounting = true;
-                    Some(m.port)
+                    Some((m.port, m.trim_lock.clone()))
                 }
                 None => None,
             }
         };
+        // Wait for the FITRIM batch on its way; `unmounting` ends that FITRIM and lets no other start.
+        let early_port = early_port.map(|(port, trim)| { drop(trim.lock()); port });
         let early_sv = early_port.and_then(fsimpl::unregister_early);
         let g = lock_mounts();
         let cur = g.iter().flatten().find(|m| m.mount_prefix == mount_point).map(|m| m.port);
@@ -10128,6 +10253,7 @@ pub fn unmount_ex(mount_point: &str) -> Option<isize> {
             // us, so release its pins now.
             MMAP_PINS.lock().retain(|&(p, _)| p != ms.port);
             ro_overlay_clear(ms.dev);
+            trim::lost_keep(ms.dev, core::mem::take(&mut ms.trim_lost));
             // Close IPC port (implicitly unregisters handler)
             port::close(ms.port);
             // Unregister from VFS

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub mod exfat_build;
+pub mod rwsim;
 
 pub fn have(tool: &str) -> bool {
     let found = std::env::var_os("PATH")

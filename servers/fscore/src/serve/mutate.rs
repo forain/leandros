@@ -330,18 +330,19 @@ impl Serve {
                 let pin = self.pin(&p)?;
                 let r = self.fs.unlink_x(Ino(p.ino), &name, rmdir, cx);
                 drop(pin);
-                self.inval_entry(p.ino, &name);
-                self.post_inode(host, p.ino, g0, r.as_ref().ok().and_then(|x| x.dir));
-                // The filesystem unlinked by name, without our lookup's lock: a concurrent rename may have put another inode
-                // there. Its attributes belong to that inode, never to `child`: publish only a matching number.
-                let vic = r.as_ref().ok().and_then(|x| x.victim).filter(|(i, _)| *i == child.ino).map(|(_, a)| a);
-                self.post_inode(host, child.ino, gc, vic);
-                // The name is gone: leave a negative dentry (the next lookup of it, a create's own, needs no
-                // filesystem call), unless any other invalidation ran meanwhile (our three moved the counter by 3).
-                // The check is made under the bucket lock (dput_if), so a create of the name that seeded between
-                // our check and our insert cannot be overwritten by the negative.
-                let r = r.map(|_| ());
-                if r.is_ok() { self.dput_if(p.ino, &name, (0, 0), true, Self::exp(host, self.neg_ttl()), ep, Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg()))); }
+                self.names_change(|| {
+                    self.inval_entry_in(p.ino, &name);
+                    self.post_inode_nc(host, p.ino, g0, r.as_ref().ok().and_then(|x| x.dir));
+                    // The filesystem unlinked by name, without our lookup's lock: a concurrent rename may have put another inode
+                    // there. Its attributes belong to that inode, never to `child`: publish only a matching number.
+                    let vic = r.as_ref().ok().and_then(|x| x.victim).filter(|(i, _)| *i == child.ino).map(|(_, a)| a);
+                    self.post_inode_nc(host, child.ino, gc, vic);
+                    // The name is gone: leave a negative dentry (the next lookup of it, a create's own, needs no
+                    // filesystem call), unless any other invalidation ran meanwhile (our three moved the counter by 3).
+                    // The check is made under the bucket lock (dput_if), so a create of the name that seeded between
+                    // our check and our insert cannot be overwritten by the negative.
+                    if r.is_ok() { self.dput_in(p.ino, &name, (0, 0), true, Self::exp(host, self.neg_ttl()), ep, Some((self.seed_exp(seq0, 3, 2), host.now_ns(), true, fillg()))); }
+                });
                 r?;
                 self.files_deleted(full);
                 Ok(0)
@@ -358,6 +359,8 @@ impl Serve {
                 if !self.mayf(c, &op.v, xattr::MAY_EXEC) || !self.mayf(c, &np.v, xattr::MAY_EXEC) { return Err(Wr::E(EACCES)); }
                 let src = self.lookup_child(host, op.ino, on, cx)?;
                 let dst = match self.lookup_child(host, np.ino, nn, cx) {
+                    // Another spelling of the source itself (no hard links there): the name changes its case, nothing is replaced.
+                    Ok(d) if d.ino == src.ino && !ex && (on != nn || op.ino != np.ino) && self.info.features.has(FsFeatures::CASEFOLD) => None,
                     Ok(d) => Some(d),
                     Err(e) if e == ENOENT => None,
                     Err(e) => return Err(e.into()),

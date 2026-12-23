@@ -1,8 +1,9 @@
-//! FAT12/16/32 and exFAT as one loadable module (`CONFIG_FAT_FS=m`): the same read-only server crate as the built-in
-//! `drv-fat-fs`, built over the `kapi_fs_*` / `kapi_blk_raw_read` / `kapi_blk_info` group instead of the kernel crates
+//! FAT12/16/32 and exFAT as one loadable module (`CONFIG_FAT_FS=m`): the same server crate as the built-in
+//! `drv-fat-fs`, built over the `kapi_fs_*` / `kapi_blk_*` / `kapi_serve_*` / `kapi_nofail_*` groups instead of the kernel crates
 //! (`servers/fat/src/kenv.rs` is the only file that differs). It registers two types, `vfat` and `exfat`; `mount -t vfat`
-//! and `mount -t exfat` autoload it (aliases `fs vfat`, `fs exfat`). Both types are `RDONLY_ONLY`: the kernel refuses a
-//! read-write mount (EROFS, mount(8) falls back to read-only) and fences the device while a volume is mounted.
+//! and `mount -t exfat` autoload it (aliases `fs vfat`, `fs exfat`). Both types are `RDONLY_ONLY | RW`: without `fat.rw=1` on
+//! the kernel command line the kernel refuses a read-write mount (EROFS, mount(8) falls back to read-only) and fences the device
+//! while a volume is mounted; with it `get_tree` sees `rdonly` off and the mount owns the fence.
 #![no_std]
 extern crate alloc;
 

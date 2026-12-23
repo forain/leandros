@@ -506,10 +506,9 @@ impl fscore::SuperOps for F2fsFs {
     fn statfs(&self) -> R<StatFs> {
         self.rd(|ms| {
             let bps = ms.sb.blocks_per_seg as u64;
-            let user_blocks = (ms.sb.seg_cnt_main as u64).saturating_sub(lx_ovp_segs(ms) as u64 + LX_RESERVE_SEGS as u64) * bps;
             let total = ms.sb.block_count.saturating_sub(ms.sb.segment0_blkaddr as u64);
             let total = if total == 0 { (ms.sb.seg_cnt_main as u64 * bps).max(1) } else { total };
-            let free = user_blocks.saturating_sub(ms.valid_blocks + ms.reserved_blocks);
+            let free = user_block_cap(ms).saturating_sub(ms.valid_blocks + ms.reserved_blocks);
             let nodes = (ms.sb.seg_cnt_nat as u64 / 2) * bps * NAT_ENTRY_PER_BLK as u64;
             Ok(StatFs {
                 magic: vfs_server::F2FS_MAGIC as u32, bsize: BLOCK_SIZE as u32, blocks: total, bfree: free, bavail: free,
@@ -804,6 +803,10 @@ impl fscore::FileOps for F2fsFs {
     fn ioctl(&self, _ino: Ino, fh: Fh, cmd: u32, arg: &mut fscore::IoctlArg) -> R<i64> {
         let pid = arg.pid;
         let user = arg.user;
+        if cmd == crate::trim::FITRIM {
+            let r = crate::trim::fitrim(self.port, pid, user as usize);
+            return if r < 0 { Err(eneg(r as i32)) } else { Ok(0) };
+        }
         let m = run_mutating(self.port, |ms| {
             act_code(VFS_IOCTL);
             ms.cred = vfs_server::cred_of(pid);
@@ -1201,7 +1204,8 @@ pub(crate) fn detach(port: u32, sv: Option<Arc<fscore::serve::Serve>>) {
         LAST_PORT.store(0, atomic::Ordering::Release);
         LAST_MAP.store(core::ptr::null_mut(), atomic::Ordering::Release);
     }
-    g.remove(&port);
+    // The table itself stays (a reader may still hold the reference), what it held goes.
+    if let Some(m) = g.remove(&port) { m.clear(); }
 }
 
 /// The open-file slot (`Fh`) behind a `Serve` descriptor id; the id itself when the mount is not on `Serve`.
@@ -1283,7 +1287,6 @@ fn open_slot(ms: &mut MountState, i: u32, fl: u64, gen: Option<u32>, mag: bool) 
         ms.mag_want = true; // topped up after the run is kept, when the magazine is short
         if let Some(s) = crate::mag_peek(ms) {
             if slot_fast_ensure(ms.port, s) {
-                if s < ms.open_paths.len() { ms.open_paths[s] = None; }
                 ms.mag_claim = crate::MagClaim { slot: s as u32 + 1, ino: i, dio: false, convert: false };
                 return Ok(s);
             }
@@ -1308,19 +1311,13 @@ fn open_slot(ms: &mut MountState, i: u32, fl: u64, gen: Option<u32>, mag: bool) 
                     report_open_files_full();
                     return Err(fscore::Errno(23));
                 }
-                if ms.open_paths.try_reserve_exact(OF_CHUNK).is_err() {
-                    report_open_files_full();
-                    return Err(fscore::Errno(23));
-                }
                 ms.open_files.resize(n + OF_CHUNK, OpenFile::empty());
-                ms.open_paths.resize_with(n + OF_CHUNK, || None);
                 n
             }
         }
     };
     if !of_log(ms, slot) { return Err(X_EIO); }
     ms.open_files[slot] = OpenFile { inode: i, writable, in_use: true, parked: false };
-    if slot < ms.open_paths.len() { ms.open_paths[slot] = None; }
     if convert {
         ms.mag_claim = crate::MagClaim { slot: slot as u32 + 1, ino: i, dio: fl & O_DIRECT != 0, convert: true };
     } else if !ms.cache.poisoned() {

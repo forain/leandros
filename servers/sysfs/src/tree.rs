@@ -137,7 +137,7 @@ pub fn build(s: &Arc<Synth>, rpi5: bool) {
     crate::powercap::build(s); // class/powercap (RAPL provider registry; x86_64)
     // Hook-backed directories: the VFS synthesisers answer below these (legacy.rs).
     let card = format!("{devdir}/drm/card0");
-    let _ = s.add_path("class/block", Spec::dir_with(provider("/sys/class/block", &[])));
+    crate::devtree::build(s); // disks and USB devices
     attach(s, "class/drm", "/sys/class/drm", &["card0", "renderD128"]);
     attach(s, "class/input", "/sys/class/input", &[]);
     attach(s, "class/power_supply", "/sys/class/power_supply", &[]);

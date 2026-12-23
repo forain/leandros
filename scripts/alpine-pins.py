@@ -59,6 +59,8 @@ def all_pins():
                 add(arch + ".devlock", arch, dict(zip(("name", "ver", "repo", "C", "sha256"), t[1:6])))
         for p in lk.read_genlock(arch).values():
             add(arch + ".genlock", arch, p)
+        for p in lk.read_privlock(arch).values():
+            add(arch + ".privlock", arch, p)
         for p in tl.read()[1].get(arch, {}).values():
             add("toolchain.lock", arch, p)
         for (a, _), p in fw.read_lock()[1].items():
@@ -341,7 +343,7 @@ def snapshot():
 
 
 def lock_files():
-    return [os.path.join(lk.ADIR, f) for f in sorted(os.listdir(lk.ADIR)) if f.endswith((".lock", ".devlock", ".genlock"))]
+    return [os.path.join(lk.ADIR, f) for f in sorted(os.listdir(lk.ADIR)) if f.endswith((".lock", ".devlock", ".genlock", ".privlock"))]
 
 
 def table(before, after):
@@ -368,7 +370,8 @@ def follow(dry=False, fetch=True, listfile=None):
     before = snapshot()
     notes = []
     with lk.locks_kept(lock_files(), always=dry) as saved:   # any failure puts every lock back: a retry starts from the old state
-        for step in (lambda a: follow_lock(a, notes), lambda a: follow_dev(a, notes)):
+        for step in (lambda a: follow_lock(a, notes), lambda a: follow_dev(a, notes),
+                     lambda a: lk.follow_private(a, lk.load_index(a, True))):
             for arch in lk.ARCHS:
                 lk.REL = rel
                 step(arch)

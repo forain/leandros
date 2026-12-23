@@ -174,6 +174,50 @@ fn memory_policy_pages_are_the_data() {
 }
 
 #[test]
+fn memory_writes_make_new_pages_in_runs() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Memory);
+    let d = pattern(40 * P + 100);
+    let f0 = e.st.stat_fills.load(Relaxed);
+    assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+    assert_eq!(e.st.stat_fills.load(Relaxed) - f0, 4, "16 + 16 + 8 pages and the tail");
+    assert_eq!(e.st.dirty_of(key(&fm)), 41, "every page is dirty: memory pages are the data");
+    assert_eq!(rd(&fm, d.len() as u64, 0, d.len()), d);
+    // An append that starts in the middle of a page goes page by page first, then in runs.
+    let old = d.len() as u64;
+    let more = pattern(20 * P);
+    assert_eq!(wr(&fm, old, old, &more), more.len() as isize);
+    let v = rd(&fm, old + more.len() as u64, 0, d.len() + more.len());
+    assert!(v[..d.len()] == d[..] && v[d.len()..] == more[..]);
+    truncate(&fm, INO, 0);
+    assert_eq!(e.st.frames_in_use(), 0, "no frame leaked");
+}
+
+#[test]
+fn a_run_with_a_faulting_source_leaves_nothing() {
+    let e = env(4096);
+    let fm = e.fm(WritePolicy::Memory);
+    e.st.fail_copy_from.store(true, Relaxed);
+    let d = pattern(8 * P);
+    assert_eq!(wr(&fm, 0, 0, &d), -(EFAULT.0 as isize));
+    assert_eq!(e.st.frames_in_use(), 0);
+    e.st.fail_copy_from.store(false, Relaxed);
+    assert_eq!(wr(&fm, 0, 0, &d), d.len() as isize);
+    assert_eq!(rd(&fm, d.len() as u64, 0, d.len()), d);
+}
+
+#[test]
+fn a_run_with_little_memory_falls_back_to_pages() {
+    let e = env(5);
+    let fm = e.fm(WritePolicy::Memory);
+    let d = pattern(8 * P);
+    let r = wr(&fm, 0, 0, &d);
+    assert_eq!(r, 5 * P as isize, "what fits lands, the rest is cut");
+    assert_eq!(rd(&fm, r as u64, 0, r as usize), &d[..r as usize]);
+    assert_eq!(e.st.dirty_of(key(&fm)), 5);
+}
+
+#[test]
 fn through_policy_patches_cached_pages() {
     let e = env(4096);
     let fm = e.fm(WritePolicy::Through);
@@ -753,4 +797,25 @@ fn a_store_without_a_scan_is_not_done() {
     assert_eq!(fsync(&fm, INO, None, &mut since, false), Err(EIO));
     e.st.scan_refused.store(false, Relaxed);
     assert_eq!(fsync(&fm, INO, None, &mut since, false), Ok(()));
+}
+
+/// The live counter follows creation, both ways to forget, `clear` and the end of the mount. Other tests of this binary run
+/// in parallel and move it too, so the count is taken of many mappings at once.
+#[test]
+fn live_mapping_counter() {
+    const N: u64 = 100_000;
+    let base = live_mappings();
+    let near = |want: u64| { let d = live_mappings() as i64 - base as i64 - want as i64; assert!(d.abs() < 10_000, "off by {d}"); };
+    let m = Mappings::new();
+    for i in 0..N { m.get(Ino(i)); m.get(Ino(i)); }
+    near(N);
+    for i in 0..N / 4 { m.forget(Ino(i)); m.forget(Ino(i)); }
+    for i in N / 4..N / 2 { assert!(m.forget_if(Ino(i), |_| true)); assert!(!m.forget_if(Ino(i), |_| true)); }
+    near(N / 2);
+    m.clear();
+    assert_eq!(m.len(), 0);
+    near(0);
+    for i in 0..N { m.get(Ino(i)); }
+    drop(m);
+    near(0);
 }

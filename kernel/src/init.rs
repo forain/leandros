@@ -261,7 +261,8 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         serial_print_str("\n");
     }
     static DISK_OPS: vfs_server::block::DiskOps = vfs_server::block::DiskOps {
-        disk_count: || drivers::blkdev::device_count(),
+        disk_slots: || drivers::blkdev::device_count(),
+        disk_at: |slot| drivers::blkdev::id_at(slot),
         // Names, parents and sizes straight from the registry (no I/O): the
         // VFS mirrors every disk and kernel-scanned partition, including ones
         // a USB disk registers long after boot.
@@ -283,8 +284,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
             gone: d.gone,
             special: d.special,
             ident: nvme_ident(&d),
+            sys_parent: d.sys_parent,
+            product: d.product,
         }),
-        removed_gen: || drivers::blkdev::removed_generation(),
+        registry_gen: || drivers::blkdev::registry_generation(),
         busy: |i| drivers::blkdev::busy_range(i),
         busy_hits: |i, off, len| drivers::blkdev::busy_hits(i, off, len),
         part_add: |i, pno, start, bytes| drivers::blkdev::part_add(i, pno, start, bytes).is_ok(),
@@ -292,6 +295,10 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         rescan: |i| drivers::blkdev::rescan(i).is_ok(),
         part_mounted: |i, pno| drivers::blkdev::part_indices(i).into_iter().any(|x| {
             (pno == 0 || drivers::blkdev::describe(x).map_or(false, |d| d.pno == pno)) && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
+        }),
+        mounted_hits: |i, off, len| core::iter::once(i).chain(drivers::blkdev::part_indices(i)).any(|x| {
+            drivers::blkdev::describe(x).map_or(false, |d| off < d.start_bytes.saturating_add(d.bytes) && d.start_bytes < off.saturating_add(len))
+                && (f2fs_server::dev_mounted(x) || crate::fstype::dev_mounted(x))
         }),
         read_blocks: |i, blk, buf| drivers::blkdev::read_blocks(i, blk, buf),
         write_block: |i, blk, buf| match <&[u8; 4096]>::try_from(buf) {
@@ -308,6 +315,20 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
         flush: |i| drivers::blkdev::flush(i),
         io_stats: |i| drivers::blkdev::io_stats(i),
         io_merges: |i| drivers::blkdev::io_write_merges(i),
+        io_discards: |i| drivers::blkdev::io_discards(i),
+        discard_info: |i| drivers::blkdev::discard_info(i),
+        discard: |i, off, len, allowed| {
+            use drivers::blockdev::{BlkErr, RawWriteErr as E};
+            match drivers::blkdev::raw_discard(i, off, len, allowed) {
+                Ok(()) => 0,
+                Err(E::Io(BlkErr::Unsupported)) => -95,
+                Err(E::ReadOnly | E::Io(BlkErr::ReadOnly)) => -1,
+                Err(E::Fenced) => -16,
+                Err(E::Unaligned | E::OutOfRange) => -22,
+                Err(E::NoDevice | E::Io(BlkErr::NoDevice)) => -6,
+                Err(_) => -5,
+            }
+        },
         set_rw: |i| match drivers::blkdev::describe(i) {
             Some(d) if d.class == "nvme" && d.parent.is_none() =>
                 core::str::from_utf8(&d.name[..d.nlen as usize])
@@ -341,7 +362,7 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     sysfs_server::usb::set_source(|| usb::devices().into_iter().map(|d| sysfs_server::usb::Dev {
         bus: d.bus, port: d.port, route: d.route, address: d.address, vendor: d.vendor, product: d.product,
         speed_mbps: match d.speed { 2 => "1.5", 1 => "12", 3 => "480", 4 => "5000", 5 => "10000", _ => "unknown" },
-        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name,
+        class: d.class, manufacturer: d.manufacturer, product_name: d.product_name, storage: d.mass_storage.then_some(d.interface),
     }).collect());
     drivers::usb_hcd::init();
     // USB Bluetooth (btusb + Intel firmware): a kthread that registers
@@ -372,6 +393,12 @@ pub fn init_task_main(boot_info: &boot::BootInfo) {
     arch_x86_64::psmouse::init();
     vfs_server::set_kernel_cmdline(crate::boot_cmdline().unwrap_or("")); // /proc/cmdline
     vfs_server::set_proc_pcipm(drivers::pci::pm_report); // /proc/pcipm
+    vfs_server::set_kobj_extra(|w| { // /proc/kobjcount: USB and GPU objects
+        let _ = write!(w, "usb_dev {}\n", usb::device_count());
+        crate::kmod::exports::usb_counts(w);
+        let (ctxs, objs, handles) = drivers::drm_device_interface::obj_counts();
+        let _ = write!(w, "gpu_ctx {}\ngpu_bo {}\ngpu_handle {}\n", ctxs, objs, handles);
+    });
     vfs_server::set_char_autoload(Some(crate::kmod::autoload::char_hook)); // open of an unclaimed char node (lane fsautoload)
     #[cfg(all(target_arch = "aarch64", any(feature = "rpi5", feature = "raspi4b"), feature = "drv-sdhci"))]
     vfs_server::set_proc_sd(drivers::sdhci::proc_text); // /proc/leandros_sd

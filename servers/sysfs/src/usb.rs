@@ -1,9 +1,8 @@
-//! `/sys/bus/usb/devices/<bus>-<port>[.<hubport>...]`: one directory per enumerated USB device with the attributes
+//! `/sys/bus/usb/devices/<bus>-<port>[.<hubport>...]`: one per enumerated USB device with the attributes
 //! `lsusb` and libusb's sysfs backend read first (`busnum`, `devnum`, `idVendor`, `idProduct`, `speed`, ...).
 //!
 //! The kernel registers the device list ([`set_source`]) and emits `sysfs_ev::USB` when it changes, so the
-//! provider directory is rebuilt on the next request. Directories are real here (Linux has symlinks into the
-//! PCI device tree); the `descriptors` file is not served yet.
+//! provider directory is rebuilt on the next request. The entries are links into `/sys/devices` (`devtree.rs`); the `descriptors` file is not served yet.
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -25,6 +24,8 @@ pub struct Dev {
     pub class: u8,
     pub manufacturer: String,
     pub product_name: String,
+    /// Number of its bulk-only mass-storage interface.
+    pub storage: Option<u8>,
 }
 
 pub type SourceFn = fn() -> Vec<Dev>;
@@ -36,7 +37,7 @@ pub fn set_source(f: SourceFn) {
     vfs_server::sysfs_ev::emit(vfs_server::sysfs_ev::USB);
 }
 
-fn devices() -> Vec<Dev> {
+pub fn devices() -> Vec<Dev> {
     let p = SOURCE.load(Ordering::Acquire);
     // SAFETY: only `set_source` stores here, with a `SourceFn`.
     if p == 0 { Vec::new() } else { (unsafe { core::mem::transmute::<usize, SourceFn>(p) })() }
@@ -52,7 +53,7 @@ pub fn name(d: &Dev) -> String {
 
 fn devpath(d: &Dev) -> String { name(d).split_once('-').map(|x| x.1.into()).unwrap_or_default() }
 
-fn attrs(d: &Dev) -> Vec<(&'static str, String)> {
+pub fn attrs(d: &Dev) -> Vec<(&'static str, String)> {
     let mut v = alloc::vec![
         ("busnum", format!("{}\n", d.bus)),
         ("devnum", format!("{}\n", d.address)),
@@ -61,42 +62,40 @@ fn attrs(d: &Dev) -> Vec<(&'static str, String)> {
         ("idProduct", format!("{:04x}\n", d.product)),
         ("bDeviceClass", format!("{:02x}\n", d.class)),
         ("speed", format!("{}\n", d.speed_mbps)),
-        ("uevent", format!("DEVTYPE=usb_device\nDEVNAME=bus/usb/{:03}/{:03}\nBUSNUM={:03}\nDEVNUM={:03}\nPRODUCT={:x}/{:x}/0\nTYPE={}/0/0\n",
-            d.bus, d.address, d.bus, d.address, d.vendor, d.product, d.class)),
+        ("dev", format!("189:{}\n", minor(d))),
     ];
     if !d.manufacturer.is_empty() { v.push(("manufacturer", format!("{}\n", d.manufacturer))); }
     if !d.product_name.is_empty() { v.push(("product", format!("{}\n", d.product_name))); }
     v
 }
 
-/// The attribute files of one device (a snapshot taken when the directory is looked up).
-struct DevDir(Vec<(&'static str, String)>);
-impl DirProvider for DevDir {
-    fn lookup(&self, n: &[u8]) -> Option<Spec> {
-        self.0.iter().find(|a| a.0.as_bytes() == n).map(|a| Spec::text(&a.1))
-    }
-    fn entry(&self, i: usize) -> Option<(Vec<u8>, Spec)> {
-        self.0.get(i).map(|a| (a.0.as_bytes().to_vec(), Spec::text(&a.1)))
-    }
+fn minor(d: &Dev) -> u32 { (d.bus as u32).saturating_sub(1) * 128 + (d.address as u32).saturating_sub(1) }
+
+/// The lines of the device's `uevent` file; its events carry the same (`usb::uevent` in drivers/usb).
+pub fn props(d: &Dev) -> Vec<(&'static str, String)> {
+    alloc::vec![
+        ("MAJOR", "189".into()), ("MINOR", format!("{}", minor(d))),
+        ("DEVNAME", format!("bus/usb/{:03}/{:03}", d.bus, d.address)), ("DEVTYPE", "usb_device".into()), ("DEVMODE", "0600".into()),
+        ("PRODUCT", format!("{:x}/{:x}/0", d.vendor, d.product)), ("TYPE", format!("{:x}/0/0", d.class)),
+        ("BUSNUM", format!("{:03}", d.bus)), ("DEVNUM", format!("{:03}", d.address)),
+    ]
 }
 
+/// A link per device to its directory (`devtree`).
 struct Devices;
+impl Devices {
+    fn link(d: &Dev) -> Spec { Spec::link(format!("../../../{}", crate::devtree::usb_path(d)).as_bytes()) }
+}
 impl DirProvider for Devices {
-    fn lookup(&self, n: &[u8]) -> Option<Spec> {
-        let d = devices().into_iter().find(|d| name(d).as_bytes() == n)?;
-        Some(Spec::dir_with(Arc::new(DevDir(attrs(&d)))))
-    }
-    fn entry(&self, i: usize) -> Option<(Vec<u8>, Spec)> {
-        let d = devices().into_iter().nth(i)?;
-        Some((name(&d).into_bytes(), Spec::dir_with(Arc::new(DevDir(attrs(&d))))))
-    }
+    fn lookup(&self, n: &[u8]) -> Option<Spec> { devices().iter().find(|d| name(d).as_bytes() == n).map(Self::link) }
+    fn entry(&self, i: usize) -> Option<(Vec<u8>, Spec)> { devices().get(i).map(|d| (name(d).into_bytes(), Self::link(d))) }
     /// One device-list snapshot per batch (not one per entry): a batch never skips or repeats a device.
     fn entries_from(&self, cursor: u64, max: usize, out: &mut Vec<(u64, Vec<u8>, Spec)>) {
         let mut c = cursor;
-        for d in devices().into_iter().skip(cursor as usize) {
+        for d in devices().iter().skip(cursor as usize) {
             if out.len() >= max { break; }
             c += 1;
-            out.push((c, name(&d).into_bytes(), Spec::dir_with(Arc::new(DevDir(attrs(&d))))));
+            out.push((c, name(d).into_bytes(), Self::link(d)));
         }
     }
 }

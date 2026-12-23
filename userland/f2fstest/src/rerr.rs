@@ -11,9 +11,10 @@
 //! `rerrmount DIR DEV f2fsmeta|f2fshome all|home|count|linux`: mount(2) with exactly the N-th read (or write of the journal replay)
 //!   failing. It must succeed, read-write or, when it lost a block it needs, read-only; then a change is EROFS and so is
 //!   `remount,rw`. The volume keeps everything: `all` (first with `-o ro`, which may write nothing, then read-write from the last
-//!   read to the first) and `home` find every file of `rerrrecs` at the end, `count` (a volume Linux made: the mount counts
-//!   reservations in all its nodes) those of `rerrops`. `linux`: the volume Linux left after a crash. Read-only mounts show the files
-//!   of its last checkpoint and cannot be remounted read-write; the first writable mount has the fsynced files as well.
+//!   read to the first) and `home` find every file of `rerrrecs` at the end, `count` (a volume Linux made, or one without the mark
+//!   in its checkpoint: the mount counts reservations in all its nodes) those of `rerrops`. `linux`: the volume Linux left after a
+//!   crash. Read-only mounts show the files of its last checkpoint and cannot be remounted read-write; the first writable mount
+//!   has the fsynced files as well.
 //! `rerrcheck DIR`: the files of `rerrrecs` are there.
 
 use leandros_libc::*;

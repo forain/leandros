@@ -49,7 +49,10 @@
 //! usage: fpostest <dir>...          all cases in each directory (writable)
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
-//!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root)
+//!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory, and copies of a device
+//!                                   descriptor (loop, /dev/fb0, /dev/mem) share the position (root)
+//!        fpostest -t <dir>...       discard: FITRIM on the volume of the directory under writes, BLKDISCARD on its disk (refused) and on a loop device (root)
+//!        fpostest -L <dir>...       the file of a loop device taken away, changed or cut short while the device is in use (root)
 //!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork, mmap, pipe, signals with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
@@ -59,9 +62,11 @@
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
 
 mod dup;
+mod loops;
 mod map;
 mod mode;
 mod seal;
+mod trim;
 
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -84,6 +89,7 @@ extern "C" {
     fn pipe(fds: *mut i32) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn sendfile(out: i32, inp: i32, off: *mut i64, n: usize) -> isize;
     fn splice(fd_in: i32, off_in: *mut i64, fd_out: i32, off_out: *mut i64, len: usize, flags: u32) -> isize;
     fn syscall(n: i64, ...) -> i64;
@@ -939,6 +945,9 @@ fn loop_dev(o: &mut Out, dir: &str) {
         at_case(o, "loop", "pread", Some(&dev), procs, how);
         at_case(o, "loop", "pwrite", Some(&dev), procs, how);
     }
+    dev_copies(o, &dev, true);
+    if std::path::Path::new("/dev/fb0").exists() { dev_copies(o, "/dev/fb0", false); }
+    if std::path::Path::new("/dev/mem").exists() { dev_copies(o, "/dev/mem", false); }
     // The device holds its file: without a name and without another descriptor it stays that file, whatever is made next.
     unsafe { close(ifd); }
     std::fs::remove_file(&img).unwrap();
@@ -956,6 +965,42 @@ fn loop_dev(o: &mut Out, dir: &str) {
     if !refused { unsafe { ioctl(lfd, LOOP_CLR_FD, 0usize); } }
     o.say(refused, "loop directory", dir, String::from("LOOP_SET_FD of a directory"));
     unsafe { close(d); close(lfd); close(ctl); }
+}
+
+/// Copies of a descriptor of the device `dev` (dup, a forked child) go on where the other one stopped; a second open has a
+/// position of its own. `io`: also with read and write, not only lseek.
+fn dev_copies(o: &mut Out, dev: &str, io: bool) {
+    const SEEK_SET: i32 = 0;
+    const SEEK_CUR: i32 = 1;
+    let path = CString::new(dev).unwrap();
+    let fd = unsafe { open(path.as_ptr(), if io { O_RDWR } else { O_RDONLY }, 0) };
+    if fd < 0 { println!("{dev} copies: SKIP (open: errno {})", errno()); return; }
+    let at = |f: i32| unsafe { lseek(f, 0, SEEK_CUR) };
+    let in_child = |f: &dyn Fn() -> bool| unsafe {
+        let p = fork();
+        if p == 0 { _exit(if f() { 0 } else { 1 }); }
+        let mut st = 0;
+        waitpid(p, &mut st, 0) == p && st == 0
+    };
+    let mut bad: Vec<String> = Vec::new();
+    let mut want = |what: &str, ok: bool| if !ok { bad.push(what.into()); };
+    let d = unsafe { dup(fd) };
+    want("lseek seen through dup", unsafe { lseek(fd, 4096, SEEK_SET) } == 4096 && at(d) == 4096);
+    want("lseek in a child", in_child(&|| at(fd) == 4096 && unsafe { lseek(fd, 8192, SEEK_SET) } == 8192) && at(fd) == 8192 && at(d) == 8192);
+    let other = opn(dev, O_RDONLY);
+    want("second open has its own", at(other) == 0 && unsafe { lseek(other, 512, SEEK_SET) } == 512 && at(fd) == 8192);
+    if io {
+        let rd = |f: i32| { let mut b = [0u8; 512]; (unsafe { read(f, b.as_mut_ptr(), 512) } == 512).then_some(b) };
+        let direct = |off: i64| { let mut b = [0u8; 512]; (unsafe { pread(other, b.as_mut_ptr(), 512, off) } == 512).then_some(b) };
+        unsafe { lseek(fd, 0, SEEK_SET); }
+        want("read, then read through dup", rd(fd).is_some() && rd(d).is_some() && rd(fd) == direct(1024) && at(d) == 1536);
+        want("read in a child", in_child(&|| rd(fd) == direct(1536)) && at(fd) == 2048);
+        let (x, y) = ([0x11u8; 512], [0x22u8; 512]);
+        want("write, then write through dup", unsafe { write(fd, x.as_ptr(), 512) == 512 && write(d, y.as_ptr(), 512) == 512 }
+            && direct(2048) == Some(x) && direct(2560) == Some(y) && at(fd) == 3072);
+    }
+    unsafe { close(other); close(d); close(fd); }
+    if bad.is_empty() { println!("{dev} copies: PASS"); } else { o.bad += 1; println!("{dev} copies: FAIL {}", bad.join("; ")); }
 }
 
 /// Cost of one call in ns (the fastest of 15 rounds), one user at a time: `alone` one descriptor in a process without
@@ -1029,7 +1074,7 @@ fn main() {
     let mut o = Out { bad: 0 };
     unsafe { alarm(600); }
     let (mode, rest) = match a.first().map(|s| s.as_str()) {
-        Some(m @ ("-r" | "-d" | "-l" | "-b")) => (m, &a[1..]),
+        Some(m @ ("-r" | "-d" | "-l" | "-t" | "-L" | "-b")) => (m, &a[1..]),
         Some("-c") if a.len() >= 3 => ("-c", &a[2..]),
         _ => ("", &a[..]),
     };
@@ -1054,11 +1099,13 @@ fn main() {
     }
     if a.first().map(|s| s.as_str()) == Some("-9") { std::process::exit(9); }
     if a.first().map(|s| s.as_str()) == Some("-8") { std::process::exit(seal::no_number_busy()); }
-    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -c case dir... | dir...]"); std::process::exit(2); }
+    if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -t dir... | -L dir... | -c case dir... | dir...]"); std::process::exit(2); }
     if mode == "-c" && !CASES.contains(&a[1].as_str()) { eprintln!("fpostest: no case {}", a[1]); std::process::exit(2); }
     for d in rest {
         if mode == "-b" { bench(d); continue; }
         if mode == "-l" { loop_dev(&mut o, d); continue; }
+        if mode == "-t" { trim::fitrim(&mut o, d); trim::mounted(&mut o, d); trim::loop_discard(&mut o, d); continue; }
+        if mode == "-L" { loops::all(&mut o, d); continue; }
         for (procs, how) in [(false, "threads"), (true, "procs")] {
             match mode {
                 "-r" => any_file(&mut o, d, procs, how),
