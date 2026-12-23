@@ -17353,6 +17353,9 @@ struct EpollInstance {
     /// instance (mio/tokio clone their registry handle this way); the
     /// instance is only torn down when the last alias closes.
     refs:      u32,
+    /// Sleeping `epoll_wait` calls ([`EpHold`]). Like Linux's `struct file` under such a call, the instance outlives its last
+    /// number until they return.
+    waits:     u32,
     /// High-water mark: one past the highest interest slot ever used by this
     /// instance, so the probe loops can stop there instead of walking all
     /// `MAX_EPOLL_INTERESTS`.
@@ -17378,7 +17381,7 @@ impl EpollInstance {
     const fn empty() -> Self {
         Self { owner_pid: 0, owner_tgid: 0,
                interests: alloc::vec::Vec::new(),
-               in_use: false, refs: 0, hi: 0, id: 0 }
+               in_use: false, refs: 0, waits: 0, hi: 0, id: 0 }
     }
 }
 
@@ -17393,6 +17396,31 @@ fn ep_index(id: u64) -> usize { id as usize & (MAX_EPOLL_INSTANCES - 1) }
 /// Instance `id`, unless it is gone.
 fn ep_at(ep: &[EpollInstance], id: u64) -> Option<&EpollInstance> { ep.get(ep_index(id)).filter(|e| e.in_use && e.id == id) }
 fn ep_at_mut(ep: &mut [EpollInstance], id: u64) -> Option<&mut EpollInstance> { ep.get_mut(ep_index(id)).filter(|e| e.in_use && e.id == id) }
+/// An `epoll_wait` that sleeps keeps its instance. The thread may be killed in its sleep and never return: then the undo in
+/// its scheduler slot ([`sched::TaskKept`]) gives the instance back, so slot and count change together under the lock.
+struct EpHold(u64);
+impl EpHold {
+    /// None: the instance is gone.
+    fn new(id: u64) -> Option<EpHold> {
+        let mut ep = EPOLL_INSTANCES.lock();
+        ep_at_mut(&mut ep, id)?.waits += 1;
+        if let Some(old) = sched::task_kept_swap(Some(sched::TaskKept::new(ep_hold_undo, id, 0))) { old.forget(); }
+        Some(EpHold(id))
+    }
+}
+impl Drop for EpHold {
+    fn drop(&mut self) {
+        let mut ep = EPOLL_INSTANCES.lock();
+        if let Some(k) = sched::task_kept_swap(None) { k.forget(); }
+        ep_wait_over(&mut ep, self.0);
+    }
+}
+fn ep_hold_undo(id: u64, _: u64) { ep_wait_over(&mut EPOLL_INSTANCES.lock(), id); }
+fn ep_wait_over(ep: &mut [EpollInstance], id: u64) {
+    let Some(e) = ep_at_mut(ep, id) else { return };
+    e.waits = e.waits.saturating_sub(1);
+    if e.refs == 0 && e.waits == 0 { *e = EpollInstance::empty(); }
+}
 /// Registration slot `i` of instance `id`. None: past the last one, or the instance is gone.
 fn ep_item(id: u64, i: usize) -> Option<EpollInterest> {
     let ep = EPOLL_INSTANCES.lock();
@@ -17818,7 +17846,7 @@ fn epoll_fd_drop(i: usize, tgid: u32) -> isize {
         }
         Some(slot) => {
             ep[slot].refs = ep[slot].refs.saturating_sub(1);
-            if ep[slot].refs == 0 { ep[slot] = EpollInstance::empty(); }
+            if ep[slot].refs == 0 { if ep[slot].waits == 0 { ep[slot] = EpollInstance::empty(); } }
             else if ep[slot].owner_tgid == tgid { epoll_rehome(&mut ep[slot], slot, &t, tgid); }
             epoll_renest(&mut ep[..], &t, EPOLL_FD_BASE + i, slot);
             0
@@ -18328,6 +18356,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         return epoll_wait_ready(pid, epfd, inst, events_ptr, maxevents, infinite, deadline);
     }
     let mut gd_woke = 0u64;
+    let mut hold: Option<EpHold> = None;
     loop {
         let gen0 = poll_gen();
         // ---- PROBE ---- per-interest snapshot: hold EPOLL_INSTANCES only to
@@ -18399,6 +18428,8 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
         // NOT park narrow — poll_mask 0 is immune even to a broadcast wake, a
         // hang. Fall back to broadcast.
         // (`block_on_poll_prepare_set` parks an empty set broadcast.)
+        if hold.is_none() { hold = EpHold::new(inst); }
+        if hold.is_none() { return -9; } // closed before the sleep
         if gd_stats() && (set.mask() == 0 || set.mask() == sched::POLL_TAG_ALL) { gd_inc(K_PARKALL); }
         sched::block_on_poll_prepare_set(if infinite { u64::MAX } else { deadline }, &set);
         if poll_gen() != gen0
@@ -18888,6 +18919,7 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
     let mut woke_ring; // that wake named registrations (else: an unattributed full re-probe)
     let mut last_ring = sched::WakeRing::EMPTY; // that wake's ring (EP_NAMELESS)
     let st = ws::ep_stat(c.inst, sched::current_tgid(), epfd as u32);
+    let mut hold: Option<EpHold> = None;
     loop {
         let gen0 = EPOLL_CTL_GEN.load(Ordering::Acquire);
         let mut dirty = false;
@@ -19103,6 +19135,11 @@ fn epoll_wait_ready(pid: u32, epfd: usize, inst: u64, events_ptr: usize, maxeven
                 }
             }
             continue;
+        }
+        if hold.is_none() { hold = EpHold::new(inst); }
+        if hold.is_none() { // closed before the sleep: EBADF
+            sched::poll_listen_store(Some(c));
+            return -9;
         }
         // ---- BLOCK ---- unless a wake is already waiting (one RUN_QUEUE
         // hold, so none falls between the look and the sleep).

@@ -268,13 +268,15 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     if !test_eventfd_full() { failures += 1; }
     if !test_pool_closed_under_calls() { failures += 1; }
     if !test_epoll_closed_under_calls() { failures += 1; }
+    if !test_epoll_wait_keeps_instance() { failures += 1; }
+    if !test_epoll_nested_closed_in_wait() { failures += 1; }
     if !test_unix_listener_close_resets_pending() { failures += 1; }
     if !test_nested_inner_add_while_away() { failures += 1; }
     if !test_alternating_instances_cached() { failures += 1; }
 
     failures += share::share_main();
 
-    write_summary(30 + share::SHARE_CHECKS, failures);
+    write_summary(32 + share::SHARE_CHECKS, failures);
     puts(b"--- epolltest done ---\n\0".as_ptr());
     failures
 }
@@ -1636,6 +1638,74 @@ extern "C" fn use_closed_epoll(_: *mut c_void) -> *mut c_void {
         }
     }
     bad as *mut c_void
+}
+
+/// A thread's `epoll_wait` on `ep`, begun and asleep when [`sleep_on`] returns.
+#[repr(C)]
+struct Sleeper { ep: c_int, ms: c_int, n: c_int, data: u64 }
+extern "C" fn sleeper(a: *mut c_void) -> *mut c_void {
+    unsafe {
+        let a = &mut *(a as *mut Sleeper);
+        let mut out: [epoll_event; 4] = core::mem::zeroed();
+        a.n = epoll_wait(a.ep, out.as_mut_ptr(), 4, a.ms);
+        let d = out[0].data;
+        a.data = d.u64;
+    }
+    core::ptr::null_mut()
+}
+unsafe fn sleep_on(s: &mut Sleeper) -> Option<pthread_t> {
+    let mut t = core::ptr::null_mut() as pthread_t;
+    if pthread_create(&mut t, core::ptr::null(), sleeper, s as *mut Sleeper as *mut c_void) != 0 { return None; }
+    usleep(100_000);
+    Some(t)
+}
+unsafe fn add_in(ep: c_int, fd: c_int, data: u64) -> bool {
+    let mut ev = epoll_event { events: EPOLLIN, data: epoll_data { u64: data } };
+    epoll_ctl(ep, EPOLL_CTL_ADD, fd, &mut ev) == 0
+}
+unsafe fn event_fd(v: i64) -> c_int { syscall(nr::EVENTFD2, v, 0i64) as c_int }
+
+/// The last descriptor of an instance is closed while a thread sleeps in `epoll_wait` on it: the wait goes on and reports
+/// this instance's events, not those of one made after it. Once with the event source in it, once with a nested instance.
+unsafe fn test_epoll_wait_keeps_instance() -> bool {
+    let name = b"epoll_wait_keeps_instance\0";
+    let mut ok = true;
+    for nested in [false, true] {
+        let (ep, e, ready) = (epoll_create1(0), event_fd(0), event_fd(1));
+        let inner = epoll_create1(0);
+        ok &= if nested { add_in(inner, e, 1) && add_in(ep, inner, 0x77) } else { add_in(ep, e, 0x77) };
+        let mut s = Sleeper { ep, ms: 5000, n: -99, data: 0 };
+        let Some(t) = sleep_on(&mut s) else { return report(name, false) };
+        close(ep);
+        let new = epoll_create1(0);
+        ok &= add_in(new, ready, 0x99);
+        usleep(50_000);
+        let one = 1u64;
+        write(e, &one as *const u64 as *const u8, 8);
+        pthread_join(t, core::ptr::null_mut());
+        ok &= core::ptr::read_volatile(&s.n) == 1 && core::ptr::read_volatile(&s.data) == 0x77;
+        for f in [e, ready, inner, new] { close(f); }
+    }
+    report(name, ok)
+}
+
+/// The inner instance is closed while a thread sleeps on the outer one: its registration goes with it, and an instance made
+/// after it is not reported.
+unsafe fn test_epoll_nested_closed_in_wait() -> bool {
+    let name = b"epoll_nested_closed_in_wait\0";
+    let (outer, inner, e, ready) = (epoll_create1(0), epoll_create1(0), event_fd(0), event_fd(1));
+    let mut ok = add_in(inner, e, 1) && add_in(outer, inner, 0x77);
+    let mut s = Sleeper { ep: outer, ms: 500, n: -99, data: 0 };
+    let Some(t) = sleep_on(&mut s) else { return report(name, false) };
+    close(inner);
+    let new = epoll_create1(0);
+    ok &= add_in(new, ready, 0x99);
+    let one = 1u64;
+    write(e, &one as *const u64 as *const u8, 8);
+    pthread_join(t, core::ptr::null_mut());
+    ok &= core::ptr::read_volatile(&s.n) == 0;
+    for f in [outer, e, ready, new] { close(f); }
+    report(name, ok)
 }
 
 unsafe fn test_foreign_add_does_not_widen() -> bool {

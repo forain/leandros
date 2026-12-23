@@ -120,7 +120,7 @@ pub extern "C" fn kapi_poll_commit() { sched::block_on_poll_commit() }
 #[no_mangle]
 pub extern "C" fn kapi_poll_cancel() { sched::block_on_poll_cancel() }
 #[no_mangle]
-pub extern "C" fn kapi_has_signal() -> u32 { sched::signal::wait_cut_short() as u32 }
+pub extern "C" fn kapi_has_signal() -> u32 { sched::has_deliverable_signal() as u32 }
 
 #[no_mangle]
 pub extern "C" fn kapi_cred_of(pid: u32, out: *mut xattr::Cred, size: usize) -> i32 {

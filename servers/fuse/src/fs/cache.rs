@@ -97,6 +97,9 @@ impl AddressSpaceOps for FuseAs<'_> {
                 // SAFETY: as above.
                 unsafe { core::slice::from_raw_parts(pages[i].frame_va as *const u8, (pages[i].len as usize).min(PG)) }
             };
+            // Nothing but the deadline or a dead connection ends this wait, not even the end of the process: the data would be
+            // lost with the last close. So a closing thread holds up the end of its group for `WB_DEADLINE_NS` at most, once:
+            // while the server stays silent, `wb_stall` fails what comes after at once.
             let w = match self.fs.wr(ino, fh, start * PG as u64, data, WRITE_CACHE, &cr, kenv::monotonic_ns() + WB_DEADLINE_NS) {
                 Ok(w) => w,
                 // A signal never loses data: the pages stay dirty and the flush is retried.
