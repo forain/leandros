@@ -19299,43 +19299,70 @@ fn open_table(pid: u32) -> u32 {
     }
 }
 
+/// The file held as `fd` of the private table `key`, and the files of lower layers it stands for on a stacked file system.
+fn text_files(key: u32, fd: usize) -> impl Iterator<Item = VnodeKind> {
+    let mut next = Some((key, fd));
+    core::iter::from_fn(move || {
+        let (key, fd) = next.take()?;
+        let k = vfs_get_node_kind(key, fd)?;
+        if let VnodeKind::MountedFile { port, file_id } = k {
+            next = fscore::serve::get(port).and_then(|sv| sv.backing_fd(file_id as u64));
+        }
+        Some(k)
+    }).take(sched::EXE_TEXT_FILES)
+}
+/// Is it a memfd? As on Linux the descriptor memfd_create returned does not count as a writer; here no descriptor of a
+/// memfd does, and a running memfd can be written to.
+fn text_memfd(k: &VnodeKind) -> bool {
+    match *k {
+        VnodeKind::MountedFile { port, file_id } => fscore::fast::memfd_name(port, file_id as u64).is_some(),
+        VnodeKind::TmpFile { idx, .. } if idx < MAX_TMP_FILES => TMP_VMOS.lock()[idx].as_ref().map_or(false, |v| v.is_memfd),
+        _ => false,
+    }
+}
+
 /// The file held as `fd` of the private table `key` is about to run: from now on it cannot be opened for writing
 /// (ETXTBSY), until the last clone of the answer is dropped. Ask [`exec_text_busy`] after this, so that of an exec and
-/// a write open at the same time not both miss the other. `Ok(None)`: a memfd, whose writers do not count either, or a
-/// file system without inodes to compare. Err: out of memory.
+/// a write open at the same time not both miss the other. Put the answer where the end of the thread finds it
+/// (`sched::exec_text_set`) before anything can sleep. `Ok(None)`: a memfd, or a file system without inodes to compare.
+/// Err: out of memory.
 pub fn exec_text_hold(key: u32, fd: usize) -> Result<Option<sched::ExeText>, isize> {
     use fscore::textbusy as tb;
-    let k = match vfs_get_node_kind(key, fd) {
-        Some(VnodeKind::MountedFile { port, file_id }) => {
-            if fscore::fast::memfd_name(port, file_id as u64).is_some() { return Ok(None); }
-            match fscore::serve::get(port).and_then(|sv| sv.text_key(&FSCORE_HOST, file_id as u64).ok()) { Some(k) => k, None => return Ok(None) }
-        }
-        Some(VnodeKind::TmpFile { idx, .. }) if idx < MAX_TMP_FILES => {
-            if TMP_VMOS.lock()[idx].as_ref().map_or(false, |v| v.is_memfd) { return Ok(None); }
-            tmp_text_key(&TMP_FILES.lock()[idx])
-        }
-        _ => return Ok(None),
-    };
-    match tb::hold(k) { Some(slot) => Ok(Some(sched::ExeText::new(slot, tb::clone_ref, tb::put))), None => Err(-12) }
+    // The keys first: finding them may sleep.
+    let mut keys = [None; sched::EXE_TEXT_FILES];
+    for (k, to) in text_files(key, fd).zip(keys.iter_mut()) {
+        if text_memfd(&k) { break; }
+        *to = match k {
+            VnodeKind::MountedFile { port, file_id } =>
+                fscore::serve::get(port).and_then(|sv| sv.text_key(&FSCORE_HOST, file_id as u64).ok()),
+            VnodeKind::TmpFile { idx, .. } if idx < MAX_TMP_FILES => Some(tmp_text_key(&TMP_FILES.lock()[idx])),
+            _ => None,
+        };
+    }
+    let mut text: Option<sched::ExeText> = None;
+    for k in keys.into_iter().flatten() {
+        let slot = tb::hold(k).ok_or(-12isize)?;
+        text.get_or_insert_with(|| sched::ExeText::new(tb::clone_ref, tb::put)).add(slot);
+    }
+    Ok(text)
 }
 fn tmp_text_key(e: &TmpFileEntry) -> fscore::textbusy::Key {
-    fscore::textbusy::Key { port: fscore::textbusy::POOL, ino: e.serial, gen: 0 }
+    fscore::textbusy::Key { fs: fscore::textbusy::POOL, ino: e.serial, gen: 0 }
 }
 
 /// Is the file held as `fd` of the private table `key` open for writing somewhere (Linux `exe_file_deny_write_access`:
-/// execve answers ETXTBSY)? As on Linux the descriptor memfd_create returned does not count; here no descriptor of a
-/// memfd does.
+/// execve answers ETXTBSY)?
 pub fn exec_text_busy(key: u32, fd: usize) -> bool {
-    match vfs_get_node_kind(key, fd) {
-        Some(VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_none()
-            && fscore::serve::get(port).map_or(false, |sv| sv.open_for_write(file_id as u64)),
-        Some(VnodeKind::TmpFile { idx, .. }) if idx < MAX_TMP_FILES => {
+    text_files(key, fd).any(|k| match k {
+        _ if text_memfd(&k) => false,
+        VnodeKind::MountedFile { port, file_id } => fscore::serve::get(port).map_or(false, |sv| sv.open_for_write(file_id as u64)),
+        VnodeKind::TmpFile { idx, .. } if idx < MAX_TMP_FILES => {
             // Descriptors, also those on their way over a socket, and mappings that are left of closed ones.
             let open = TMP_WRREFS[idx].load(atomic::Ordering::Acquire) != 0;
-            TMP_VMOS.lock()[idx].as_ref().map_or(open, |v| !v.is_memfd && (open || v.wmaps != 0))
+            TMP_VMOS.lock()[idx].as_ref().map_or(open, |v| open || v.wmaps != 0)
         }
         _ => false,
-    }
+    })
 }
 
 /// The caller's credentials as every permission gate consumes them: the

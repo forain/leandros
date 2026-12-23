@@ -9,12 +9,12 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use spin::Mutex;
 
-/// The file: which file system (`port` of the mount, [`POOL`] for the built-in tmpfs), inode, generation. With the
+/// The file: which file system (`Serve::id`, never used twice, or [`POOL`] for the built-in tmpfs), inode, generation. With the
 /// generation a new file that got the inode number of a deleted, still running one is not taken for it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Key { pub port: u32, pub ino: u64, pub gen: u64 }
-/// `Key::port` of the built-in tmpfs pool; its `ino` is the entry's serial, which is never used twice.
-pub const POOL: u32 = u32::MAX;
+pub struct Key { pub fs: u64, pub ino: u64, pub gen: u64 }
+/// `Key::fs` of the built-in tmpfs pool; its `ino` is the entry's serial, which is never used twice.
+pub const POOL: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
 struct Slot { key: Key, n: u32 }
@@ -24,7 +24,7 @@ const BUCKETS: usize = 256;
 static HELD: [AtomicU32; BUCKETS] = [const { AtomicU32::new(0) }; BUCKETS];
 
 fn bucket(k: &Key) -> &'static AtomicU32 {
-    let h = (k.ino ^ (k.port as u64) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let h = (k.ino ^ k.fs << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     &HELD[(h >> 56) as usize]
 }
 
@@ -76,12 +76,12 @@ mod tests {
     use super::*;
     #[test]
     fn counts_and_reuse() {
-        let k = |i: u64| Key { port: 7, ino: i, gen: 1 };
+        let k = |i: u64| Key { fs: 7, ino: i, gen: 1 };
         // More than one growth of the list, twice over the same slots.
         for _ in 0..2 {
             let s: Vec<u32> = (0..200).map(|i| hold(k(i)).unwrap()).collect();
             assert!((0..200).all(|i| busy(k(i))));
-            assert!(!busy(k(200)) && !busy(Key { gen: 2, ..k(3) }) && !busy(Key { port: 8, ..k(3) }));
+            assert!(!busy(k(200)) && !busy(Key { gen: 2, ..k(3) }) && !busy(Key { fs: 8, ..k(3) }));
             assert_eq!(hold(k(5)), Some(s[5]));
             clone_ref(s[5]);
             for x in &s { put(*x); }

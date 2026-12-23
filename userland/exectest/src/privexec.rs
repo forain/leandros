@@ -444,9 +444,51 @@ unsafe fn test_errnos() -> c_int {
             if !expect(b"exec_after_writer_mapping\0", run_as_user(p, b"--exit0\0", nothing), 0) { f += 1; }
         }
         if !write_to_running(p) { f += 1; }
+        if !write_after_exec_race(p) { f += 1; }
         unlink(p.as_ptr());
     }
     f
+}
+
+static mut RACE_PATH: *const u8 = core::ptr::null();
+extern "C" fn race_exec(_: *mut c_void) -> *mut c_void {
+    unsafe {
+        let argv: [*const u8; 3] = [RACE_PATH, b"--exit0\0".as_ptr(), core::ptr::null()];
+        loop { execve(RACE_PATH, argv.as_ptr(), ENVP.as_ptr()); }
+    }
+}
+/// Threads exec `p` at the same time, and the process ends under them, by its own _exit or by SIGKILL: the execs that never
+/// come to an end must not leave the file busy.
+unsafe fn write_after_exec_race(p: &[u8]) -> bool {
+    RACE_PATH = p.as_ptr();
+    let (mut bad, mut started) = (0, 0);
+    for round in 0..300u32 {
+        let child = fork();
+        if child == 0 {
+            let mut t = 0usize;
+            for _ in 0..3 { if pthread_create(&mut t, core::ptr::null(), race_exec, core::ptr::null_mut()) != 0 { _exit(248); } }
+            for i in 0..(round * 97) % 20_000 { core::hint::black_box(i); }
+            if round % 3 == 0 { _exit(0); }
+            if round % 3 == 1 { race_exec(core::ptr::null_mut()); }
+            loop { core::hint::spin_loop(); }
+        }
+        if child < 0 { continue; }
+        for i in 0..(round * 61) % 50_000 { core::hint::black_box(i); }
+        if round % 3 == 2 { kill(child, 9); }
+        let mut st: c_int = 0;
+        if waitpid(child, &mut st, 0) == child && !(wifexited(st) && wexitstatus(st) == 248) { started += 1; }
+        // A dead thread may be freed a moment after its process was reported.
+        let mut tries = 0;
+        loop {
+            let fd = open(p.as_ptr(), O_WRONLY);
+            if fd >= 0 { close(fd); break; }
+            tries += 1;
+            if tries == 100 { bad += 1; break; }
+            nap();
+        }
+        if bad != 0 { break; }
+    }
+    expect(b"write_after_exec_race\0", Some((bad != 0 || started < 250) as c_int), 0)
 }
 
 /// While `p` runs it can be read but neither opened for writing nor truncated; once it ended it can.

@@ -6915,9 +6915,23 @@ impl Drop for ExecProbe {
     }
 }
 
+/// Keeps a file the calling thread's exec loads from being opened for writing (ETXTBSY), until this is dropped or, for the
+/// program, until the process that runs it takes over (`sched::set_exe_path_mnt`). The hold itself is in the thread's
+/// `Task`: an exec whose process ends meanwhile never drops its locals.
+struct ExecText(usize);
+impl ExecText {
+    /// Hold `p`'s file; an error if somebody has it open for writing.
+    fn hold(&self, p: &ExecProbe) -> Result<(), isize> {
+        sched::exec_text_set(self.0, vfs::exec_text_hold(p.key, p.fd)?);
+        if vfs::exec_text_busy(p.key, p.fd) { return Err(-26); } // ETXTBSY
+        Ok(())
+    }
+}
+impl Drop for ExecText { fn drop(&mut self) { sched::exec_text_set(self.0, None); } }
+
 /// Open the ELF interpreter (PT_INTERP) `path`, the backing path of `kp`, with the checks of the program itself, as
 /// Linux does (`open_exec`): the caller may execute it, and its mount is not noexec. The probe is what gets mapped.
-fn open_elf_interp(kp: &KPath, path: &str, pid: u32) -> Result<ExecProbe, isize> {
+fn open_elf_interp(kp: &KPath, path: &str, pid: u32, text: &ExecText) -> Result<ExecProbe, isize> {
     if vfs::path_on_noexec_mount(kp.bytes()) { return Err(-13); }
     let perm = exec_permitted(kp, pid);
     if perm != 0 { return Err(perm); }
@@ -6925,7 +6939,7 @@ fn open_elf_interp(kp: &KPath, path: &str, pid: u32) -> Result<ExecProbe, isize>
     if held_mount(&p).0 { return Err(-13); }
     let perm = held_exec_perm(&mut p, pid);
     if perm != 0 { return Err(perm); }
-    if vfs::exec_text_busy(p.key, p.fd) { return Err(-26); } // ETXTBSY
+    text.hold(&p)?;
     Ok(p)
 }
 
@@ -7389,8 +7403,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // The program's mount, and whether it ignores set-ID bits.
     let mut nosuid = false;
     let mut exe_mnt: Option<vfs::MntRec> = None;
-    // Keeps the program's file from being opened for writing while it runs (ETXTBSY).
-    let mut exe_text: Option<sched::ExeText> = None;
+    let text = ExecText(sched::EXEC_PROGRAM);
     loop {
         let cur = match core::str::from_utf8(kpath.bytes()) {
             Ok(s) => s,
@@ -7409,9 +7422,9 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         // Script, binary or interpreter: not while somebody has it open for writing.
         let perm = held_exec_perm(&mut p, pid);
         if perm != 0 { return perm; }
-        let text = match vfs::exec_text_hold(p.key, p.fd) { Ok(t) => t, Err(e) => return e };
-        if vfs::exec_text_busy(p.key, p.fd) { return -26; } // ETXTBSY
-        if p.buf.len() < 2 || &p.buf[..2] != b"#!" { nosuid = held_nosuid; exe_mnt = vfs::fd_mnt_rec(p.key, p.fd); exe_text = text; probe = Some(p); break; }
+        if let Err(e) = text.hold(&p) { return e; }
+        if p.buf.len() < 2 || &p.buf[..2] != b"#!" { nosuid = held_nosuid; exe_mnt = vfs::fd_mnt_rec(p.key, p.fd); probe = Some(p); break; }
+        sched::exec_text_set(sched::EXEC_PROGRAM, None); // the interpreter runs, not the script
         // A script: its fd is not needed again, only its first line.
         let head = &p.buf[..p.buf.len().min(SHEBANG_BUF)];
         if fd_cloexec && depth == 0 { return -2; } // ENOENT, as Linux
@@ -7549,8 +7562,7 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
             if perm != 0 { return perm; }
             let (noexec, held_nosuid) = held_mount(&p);
             if noexec { return -13; }
-            exe_text = match vfs::exec_text_hold(p.key, p.fd) { Ok(t) => t, Err(e) => return e };
-            if vfs::exec_text_busy(p.key, p.fd) { return -26; } // ETXTBSY
+            if let Err(e) = text.hold(&p) { return e; }
             exe_mnt = vfs::fd_mnt_rec(p.key, p.fd).or(exe_mnt).or(if held_nosuid { Some(MNT_GONE) } else { None });
             nodump |= p.unreadable;
             probe = Some(p);
@@ -7715,7 +7727,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         // of them, no open-file slot held) rather than EXEC_FILES. Nothing is
         // read here beyond its headers; the eager whole-file read and copy
         // below (~1 MiB of libc per exec) is only the fallback.
-        let ip = match open_elf_interp(&interp_kp, interp_path, pid) {
+        let itext = ExecText(sched::EXEC_INTERP);
+        let ip = match open_elf_interp(&interp_kp, interp_path, pid, &itext) {
             Ok(p) => p,
             Err(e) => {
                 if e == -2 {
@@ -8126,9 +8139,9 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     if let Some(r) = memfd_ref.take() {
         let p = r.path();
         vfs::exe_pin_commit(fd_owner, r);
-        sched::set_exe_path_of(fd_owner, &p, exe_mnt, None, exe_text);
+        sched::set_exe_path_of(fd_owner, &p, exe_mnt, None);
     } else {
-        sched::set_exe_path_of(fd_owner, kpath.bytes(), exe_mnt, exe_id, exe_text);
+        sched::set_exe_path_of(fd_owner, kpath.bytes(), exe_mnt, exe_id);
     }
     // Where argv/envp strings sit on the new stack: /proc/<pid>/cmdline and
     // environ read them back from there (see sched::read_proc_args).

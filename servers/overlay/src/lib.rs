@@ -422,6 +422,10 @@ impl FileOps for OvlFs {
     fn release(&self, _ino: Ino, fh: Fh) {
         if let Some(f) = self.st.lock().files.remove(&fh.0) { self.layers[f.li as usize].fs.release(f.rino, f.fh); }
     }
+    fn backing_fd(&self, fh: Fh) -> Option<(u32, usize)> {
+        let f = self.ofile(fh)?;
+        self.layers[f.0 as usize].fs.backing_fd(f.2)
+    }
     fn flush(&self, _ino: Ino, fh: Fh) -> R<()> {
         match self.ofile(fh) { Some(f) => self.layers[f.0 as usize].fs.flush(f.1, f.2), None => Ok(()) }
     }
