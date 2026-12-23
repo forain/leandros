@@ -2063,6 +2063,11 @@ fn io_read_blocks(kind: usize, dev: usize, blk: u64, buf: &mut [u8]) -> bool {
 /// Test only: this metadata read fails (`f2fsmeta` of /proc/sys/vm/failnth, on the volume mounted last under /mnt/).
 fn meta_read_fails(dev: usize) -> bool { durable::is_test_volume(dev) && mm::failinj::fail(mm::failinj::F2FS_META) }
 
+/// A read of the mount itself, before the cache is there.
+fn mount_read(dev: usize, blk: u64, buf: &mut [u8; BLOCK_SIZE]) -> bool {
+    !meta_read_fails(dev) && virtio_blk::read_block(dev, blk, buf)
+}
+
 /// Test only: this read of a file's data fails (`f2fsdata`).
 fn data_read_fails(dev: usize) -> bool { durable::is_test_volume(dev) && mm::failinj::fail(mm::failinj::F2FS_DATA) }
 
@@ -4428,7 +4433,7 @@ fn linux_chain(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], flags: u32) -> Op
     let mut b = [0u8; BLOCK_SIZE];
     while addr >= main && addr < end {
         if all.len() > 100_000 { return None; }
-        if !virtio_blk::read_block(dev, addr, &mut b) { return None; }
+        if !mount_read(dev, addr, &mut b) { return None; }
         if !cpflags::chain_matches(want, r64(&b, ft + 12), flags) { break; }
         let (nid, ino, fl) = (r32(&b, ft), r32(&b, ft + 4), r32(&b, ft + 8));
         let ofs = fl >> 3;
@@ -4491,17 +4496,17 @@ fn ro_overlay_read(dev: usize, blk: u64, b: &mut [u8; BLOCK_SIZE]) -> bool {
 /// CRC, then take the private area from the pack's footer (same version, valid
 /// CRC), and reseal. A Linux-written pack's footer is a copy of its commit
 /// block, so nothing changes there. False: the pack is torn or absent.
-fn cp_merge_footer(dev: usize, sb: &SbInfo, base: u64, b: &mut [u8; BLOCK_SIZE]) -> bool {
-    if durable::linux_crc(&b[..durable::CP_CRC_OFF]) != r32(b, durable::CP_CRC_OFF) { return false; }
+fn cp_merge_footer(dev: usize, sb: &SbInfo, base: u64, b: &mut [u8; BLOCK_SIZE]) -> Result<bool, ()> {
+    if durable::linux_crc(&b[..durable::CP_CRC_OFF]) != r32(b, durable::CP_CRC_OFF) { return Ok(false); }
     let total = r32(b, CP_PACK_TOTAL) as u64;
-    if total < 3 || total > sb.blocks_per_seg as u64 { return false; }
+    if total < 3 || total > sb.blocks_per_seg as u64 { return Ok(false); }
     let mut f = [0u8; BLOCK_SIZE];
-    if !virtio_blk::read_block(dev, base + total - 1, &mut f)
-        || durable::linux_crc(&f[..durable::CP_CRC_OFF]) != r32(&f, durable::CP_CRC_OFF)
-        || r64(&f, CP_VER) != r64(b, CP_VER) { return false; }
+    if !mount_read(dev, base + total - 1, &mut f) { return Err(()); }
+    if durable::linux_crc(&f[..durable::CP_CRC_OFF]) != r32(&f, durable::CP_CRC_OFF)
+        || r64(&f, CP_VER) != r64(b, CP_VER) { return Ok(false); }
     b[CP_OWN_VER..durable::CP_CRC_OFF].copy_from_slice(&f[CP_OWN_VER..durable::CP_CRC_OFF]);
     durable::cp_seal(b);
-    true
+    Ok(true)
 }
 
 fn linux_import(dev: usize, sb: &SbInfo, cp: &[u8; BLOCK_SIZE], cp_addr: u64, ro: bool) -> Option<usize> {
@@ -7787,18 +7792,25 @@ fn reclaim_orphans_last(ms: &mut MountState) {
 /// Mount: reclaim every inode of the committed orphan list (lane f2fsorphan)
 /// that is still an inode block of that nid with no links. A stale entry (the
 /// inode was reclaimed after that checkpoint and its nid reused) fails the
-/// footer or link check and is left alone. Returns the count reclaimed.
+/// footer or link check and is left alone. One that cannot be read stays on the list. Returns the count reclaimed.
 fn reap_persisted_orphans(ms: &mut MountState, list: &[u32]) -> usize {
     let mut n = 0;
     for &ino in list {
         if ino <= ms.sb.root_ino { continue; }
         let a = nat_lookup(ms, ino);
         if a == 0 { continue; }
+        ms.cache.run_bad = false;
         let orphan = {
             let b = ms.cache.read(ms.dev, a as u64);
             footer_nid(b) == ino && footer_ino(b) == ino
                 && inode_links(b) == 0 && inode_mode(b) != 0
         };
+        // Its inode has a wrong checksum: it stays an orphan, for the next checkpoint's list and the next mount.
+        if ms.cache.run_bad {
+            if !ms.orphans.contains(&ino) { ms.orphans.push(ino); }
+            orphan_note(ms, ino);
+            continue;
+        }
         if !orphan { continue; }
         free_inode_data_and_nodes(ms, ino);
         free_block(ms, a);
@@ -8731,7 +8743,15 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     }
     // Read and parse superblock
     let mut block0 = [0u8; BLOCK_SIZE];
-    if !virtio_blk::read_block(dev_idx, 0, &mut block0) { return None; }
+    // Test only: injected read failures hit the volume that is being mounted.
+    if mm::failinj::ENABLED.load(atomic::Ordering::Relaxed) { durable::test_volume(dev_idx, mount_point); }
+    // A block the disk does not give is never taken for "not there": it may be the newest checkpoint, its journal or
+    // a file's last fsync, and the next write would lose it for good. The mount fails with EIO.
+    let eio = |what: &str| -> Option<MountRes> {
+        dbg_str("[F2FS] cannot read "); dbg_str(what); dbg_str("; not mounting\n");
+        Some(MountRes::Failed(-5))
+    };
+    if !mount_read(dev_idx, 0, &mut block0) { *shared_out = eio("the superblock"); return None; }
     let sb = SbInfo::parse(&block0)?;
     // The legacy LeandrOS-private node layout (volumes made before lane
     // lxdefault, `init_version` neither "LeandrOS lxnode" nor "Linux
@@ -8769,20 +8789,27 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     let pack_blks = (sb.seg_cnt_ckpt / 2) * sb.blocks_per_seg;
     let mut cp_buf0 = [0u8; BLOCK_SIZE];
     let mut cp_buf1 = [0u8; BLOCK_SIZE];
-    // A failed read must never be parsed as a (zeroed) checkpoint: that pack
-    // is treated as absent, and with neither readable the mount fails.
-    let rd0 = virtio_blk::read_block(dev_idx, sb.cp_blkaddr as u64, &mut cp_buf0);
-    let rd1 = virtio_blk::read_block(dev_idx, (sb.cp_blkaddr + pack_blks) as u64, &mut cp_buf1);
+    // Both must be read: the one that cannot be may be the newest. (Linux takes the other one then. Here the newest
+    // checkpoint's journal may already be home in part, which the older one does not fit.)
+    if !mount_read(dev_idx, sb.cp_blkaddr as u64, &mut cp_buf0)
+        || !mount_read(dev_idx, (sb.cp_blkaddr + pack_blks) as u64, &mut cp_buf1) {
+        *shared_out = eio("a checkpoint pack");
+        return None;
+    }
     // Big volumes: the version bitmaps fill the commit block's private area,
-    // so our fields come from the pack's footer (durable::commit_pack).
+    // so our fields come from the pack's footer (durable::commit_pack). A
+    // footer that was read and does not fit is a torn pack.
     let (rd0, rd1) = if sb.big_cp() {
-        (rd0 && cp_merge_footer(dev_idx, &sb, sb.cp_blkaddr as u64, &mut cp_buf0),
-         rd1 && cp_merge_footer(dev_idx, &sb, (sb.cp_blkaddr + pack_blks) as u64, &mut cp_buf1))
-    } else { (rd0, rd1) };
+        match (cp_merge_footer(dev_idx, &sb, sb.cp_blkaddr as u64, &mut cp_buf0),
+               cp_merge_footer(dev_idx, &sb, (sb.cp_blkaddr + pack_blks) as u64, &mut cp_buf1)) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => { *shared_out = eio("a checkpoint pack's footer"); return None; }
+        }
+    } else { (true, true) };
     if !rd0 { cp_buf0 = [0u8; BLOCK_SIZE]; }
     if !rd1 { cp_buf1 = [0u8; BLOCK_SIZE]; }
     if !rd0 && !rd1 {
-        dbg_str("[F2FS] both checkpoint packs unreadable; not mounting\n");
+        dbg_str("[F2FS] both checkpoint packs are torn; not mounting\n");
         return None;
     }
 
@@ -8827,12 +8854,13 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     // Its journal must read back whole, else the other pack.
     let mut jnl = durable::read_journal(dev_idx, &sb, (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64,
                                         if pick1 { &cp_buf1 } else { &cp_buf0 });
-    if jnl.is_err() && (if pick1 { ok0 } else { ok1 }) {
+    if matches!(jnl, Err(durable::JnlErr::Bad)) && (if pick1 { ok0 } else { ok1 }) {
         dbg_str("[F2FS] the newest checkpoint's journal is corrupt; using the previous checkpoint\n");
         pick1 = !pick1;
         jnl = durable::read_journal(dev_idx, &sb, (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64,
                                     if pick1 { &cp_buf1 } else { &cp_buf0 });
     }
+    if matches!(jnl, Err(durable::JnlErr::Io)) { *shared_out = eio("the checkpoint's journal"); return None; }
     let (jhomes, jimgs, rf_start) = jnl.unwrap_or_else(|_| {
         dbg_str("[F2FS] checkpoint journal unreadable; mounting without it\n");
         (alloc::vec::Vec::new(), alloc::vec::Vec::new(), 0)
@@ -8852,7 +8880,7 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         if nblk == 0 || nblk > 512 { orphan_unread = true; }
         let mut ob = [0u8; BLOCK_SIZE];
         for k in 0..nblk.min(512) {
-            if !virtio_blk::read_block(dev_idx, base + k, &mut ob) { orphan_unread = true; break; }
+            if !mount_read(dev_idx, base + k, &mut ob) { orphan_unread = true; break; }
             let ec = r32(&ob, 4088) as usize;
             if ec > 1020 { orphan_unread = true; break; }
             for q in 0..ec { cp_orphans.push(r32(&ob, 4 * q)); }
@@ -8921,7 +8949,11 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         let cp_addr = (sb.cp_blkaddr + if pick1 { pack_blks } else { 0 }) as u64;
         match linux_import(dev_idx, &sb, pbuf, cp_addr, read_only) {
             Some(n) => { dbg_str("[F2FS] imported a Linux checkpoint: "); dbg_dec(n); dbg_str(" SIT/NAT block(s)/entries"); dbg_str(if read_only { " (read-only, in memory)\n" } else { "\n" }); }
-            None => { dbg_str("[F2FS] cannot import the Linux checkpoint; not mounting\n"); return None; }
+            None => {
+                dbg_str("[F2FS] cannot import the Linux checkpoint; not mounting\n");
+                *shared_out = Some(MountRes::Failed(-5));
+                return None;
+            }
         }
     }
     let read_only = if unknown != 0 {
@@ -9057,12 +9089,23 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
             && ms.cp.valid_blocks <= ms.sb.seg_cnt_main as u64 * ms.sb.blocks_per_seg as u64;
         ms.resv_replay = true;
         ms.reserved_blocks = if cp_reserved_ok { ms.cp.valid_blocks - sit_sum } else { 0 };
-        let mut recovered = durable::recover(ms, rf_start, cp_tail);
+        let mut recovered = match durable::recover(ms, rf_start, cp_tail) {
+            Ok(n) => n,
+            Err(()) => { *shared_out = eio("the fsync records"); mount_undo(mounts, slot_idx); return None; }
+        };
         if !lx_chain.is_empty() && !ms.read_only { recovered += durable::recover_linux(ms, &lx_chain); }
         // lx: valid_inode_count drifts across a crash (roll-forward recreates
         // inodes without counting them): recount from the NAT, which is exact.
         nat_raise_next_free_nid(ms);
         if !ms.read_only { ms.cp.valid_inodes = nat_count_inodes(ms); }
+        // Everything up to here is needed to go on: a table block, or a node of a file that was rolled forward
+        // (`run_bad`: its inode's checksum is wrong). Nothing has been written but the journal's blocks, which any
+        // later mount writes again. A read-only mount shows what there is; the wrong inode answers EIO.
+        if io_err(dev_idx) || (ms.cache.run_bad && !ms.read_only) {
+            *shared_out = eio("the volume's tables or a recovered file");
+            mount_undo(mounts, slot_idx);
+            return None;
+        }
         // Lane f2fsorphan: inodes unlinked while open when that checkpoint
         // was cut; nothing holds them now. After roll-forward, so a record
         // can no longer bring one back over freed blocks.
@@ -9110,6 +9153,9 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
         // workload (mmap read faults) must not touch the medium at mount.
         let lx_mount_cp = !durable::lx_enabled()
             && (!foreign && ms.cp.flags & cpflags::CP_CRC_RECOVERY_FLAG != 0);
+        // Not a word of what the reap or the recount could not read may be committed.
+        if io_err(dev_idx) { *shared_out = eio("an orphan or a node"); mount_undo(mounts, slot_idx); return None; }
+        ms.cache.run_bad = false;
         if (recovered > 0 || reaped > 0 || foreign || lx_mount_cp) && !ms.read_only { write_checkpoint(ms, false); }
         ms.dur.ext_free = durable::count_ext_free(ms);
     }
@@ -9129,6 +9175,16 @@ fn mount_with_pinned(dev_idx: usize, mount_point: &'static str, owner_pid: u32, 
     ownerfix::at_mount(port);
 
     Some(port)
+}
+
+/// A mount that failed after its state was in the table (nothing outside f2fs knows it yet): take the state out again,
+/// with everything that is dirty in its cache.
+fn mount_undo(mut mounts: MountsGuard, slot_idx: usize) {
+    let Some(ms) = mounts[slot_idx].take() else { return };
+    CP_SEQ[slot_idx].port.store(0, atomic::Ordering::Release);
+    let _ = mag_teardown(slot_idx);
+    ro_overlay_clear(ms.dev);
+    port::close(ms.port);
 }
 
 /// Positional read for the kernel's demand-paged exec path.
