@@ -37,6 +37,9 @@ mod nr {
     pub const CONNECT: i64 = 42;
     pub const ACCEPT4: i64 = 288;
     pub const GETSOCKNAME: i64 = 51;
+    pub const SENDTO: i64 = 44;
+    pub const SHUTDOWN: i64 = 48;
+    pub const PPOLL: i64 = 271;
     pub const OPENAT: i64 = 257;
     pub const PRIO_MAX: i64 = 146;
     pub const PRIO_MIN: i64 = 147;
@@ -58,6 +61,9 @@ mod nr {
     pub const CONNECT: i64 = 203;
     pub const ACCEPT4: i64 = 242;
     pub const GETSOCKNAME: i64 = 204;
+    pub const SENDTO: i64 = 206;
+    pub const SHUTDOWN: i64 = 210;
+    pub const PPOLL: i64 = 73;
     pub const OPENAT: i64 = 56;
     pub const PRIO_MAX: i64 = 125;
     pub const PRIO_MIN: i64 = 126;
@@ -278,11 +284,93 @@ unsafe fn linger() {
         set(s, SOL_SOCKET, 20, &[5], 16); // 5 s
         sc(nr::CLOSE, d, 0, 0, 0, 0);
         check(name, rd(&mut b), if on == 1 { ECONNRESET } else { 0 });
+        check(name, rd(&mut b), 0);
         if on == 1 {
             let c2 = tcp();
             check(name, sc(nr::BIND, c2, mp, 16, 0, 0), 0);
             sc(nr::CLOSE, c2, 0, 0, 0, 0);
         }
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+    }
+    sc(nr::CLOSE, l, 0, 0, 0, 0);
+}
+
+/// A connection that the peer resets: what had arrived is read first, then the
+/// error is reported once, by whichever of read, send and SO_ERROR asks first.
+unsafe fn resets() {
+    const ECONNRESET: i64 = -104;
+    const EPIPE: i64 = -32;
+    const NOSIGNAL: i64 = 0x4000;
+    // The events of `fd` among `ev` (and POLLERR, POLLHUP), waiting up to 5 s.
+    let poll = |fd: i64, ev: i16| -> i64 {
+        let mut p = [fd as i32, ev as u16 as i32];
+        let ts = [5i64, 0];
+        let r = sc(nr::PPOLL, p.as_mut_ptr() as i64, 1, ts.as_ptr() as i64, 0, 8);
+        if r < 0 { r } else { (p[1] as u32 >> 16) as i64 }
+    };
+    let mut b = [0u8; 8];
+    let bp = b.as_mut_ptr() as i64;
+    let read = |fd: i64| sc(nr::READ, fd, bp, 8, 0, 0);
+    let send = |fd: i64| raw_syscall(nr::SENDTO, [fd, bp, 4, NOSIGNAL, 0, 0]);
+    let so_error = |fd: i64| -> i64 {
+        let (mut v, mut len) = (-1i32, 4i32);
+        let r = sc(nr::GETSOCKOPT, fd, SOL_SOCKET, 4, &mut v as *mut i32 as i64, &mut len as *mut i32 as i64);
+        if r != 0 { r } else { v as i64 }
+    };
+    let reset = |c: i64| { set(c, SOL_SOCKET, 13, &[1], 8); sc(nr::CLOSE, c, 0, 0, 0, 0); };
+
+    let mut a = [0u8; 16];
+    a[0] = 2; a[4] = 127; a[7] = 1;
+    let ap = a.as_mut_ptr() as i64;
+    let mut n = 16i32;
+    let l = sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+    check(b"reset_listen\0", sc(nr::BIND, l, ap, 16, 0, 0) | sc(nr::LISTEN, l, 8, 0, 0, 0) | sc(nr::GETSOCKNAME, l, ap, &mut n as *mut i32 as i64, 0, 0), 0);
+    // (the end that resets, the end that is reset): the accepted one or the connecting one.
+    let pair = |accepted: bool| -> (i64, i64) {
+        let c = sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+        check(b"reset_connect\0", sc(nr::CONNECT, c, ap, 16, 0, 0), 0);
+        let s = sc(nr::ACCEPT4, l, 0, 0, 0, 0);
+        check(b"reset_accept\0", (s < 0) as i64, 0);
+        if accepted { (c, s) } else { (s, c) }
+    };
+    for accepted in [true, false] {
+        // Data, then the reset. POLLERR|POLLHUP are reported unasked.
+        let (c, s) = pair(accepted);
+        check(b"reset_data_send\0", send(c), 4);
+        check(b"reset_data_in\0", poll(s, 1), 1);
+        reset(c);
+        check(b"reset_data_poll\0", poll(s, 0), 0x18);
+        check(b"reset_data_read\0", read(s), 4);
+        check(b"reset_data_error\0", read(s), ECONNRESET);
+        check(b"reset_data_once\0", read(s), 0);
+        check(b"reset_data_after\0", poll(s, 0x2005), 0x2015);
+        check(b"reset_data_so_error\0", so_error(s), 0);
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+
+        let (c, s) = pair(accepted);
+        reset(c);
+        check(b"reset_so_poll\0", poll(s, 0), 0x18);
+        check(b"reset_so_error\0", so_error(s), 104);
+        check(b"reset_so_once\0", so_error(s), 0);
+        check(b"reset_so_read\0", read(s), 0);
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+
+        let (c, s) = pair(accepted);
+        reset(c);
+        check(b"reset_send_poll\0", poll(s, 0), 0x18);
+        check(b"reset_send_error\0", send(s), ECONNRESET);
+        check(b"reset_send_once\0", send(s), EPIPE);
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+
+        // The end of the stream had arrived before: a reader sees that.
+        let (c, s) = pair(accepted);
+        check(b"reset_end_shutdown\0", sc(nr::SHUTDOWN, c, 1, 0, 0, 0), 0);
+        check(b"reset_end_poll\0", poll(s, 0x2000), 0x2000);
+        reset(c);
+        check(b"reset_end_error_poll\0", poll(s, 0), 0x18);
+        check(b"reset_end_read\0", read(s), 0);
+        check(b"reset_end_so_error\0", so_error(s), 32);
+        check(b"reset_end_send\0", send(s), EPIPE);
         sc(nr::CLOSE, s, 0, 0, 0, 0);
     }
     sc(nr::CLOSE, l, 0, 0, 0, 0);
@@ -303,6 +391,7 @@ unsafe fn priorities() {
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     sockets();
     linger();
+    resets();
     madvise();
     prctl();
     fcntl();

@@ -237,7 +237,7 @@ fn test_tcp_syn_sent_ends_on_icmp_unreachable() {
     icmp_error(&mut iface, &mut sockets, Icmpv4DstUnreachable::HostUnreachable, IpProtocol::Tcp, tcp_head);
     let t = sockets.get::<tcp::Socket>(h);
     assert_eq!(t.state(), tcp::State::Closed);
-    assert_eq!(t.icmp_errno(), 113);
+    assert_eq!(t.error(), 113);
 }
 
 #[test]

@@ -1893,6 +1893,19 @@ fn release_inet_state(state: SockState, sock_type: u8, park: bool, reset: bool) 
                 s.orphans.push((h, sched::ticks() + ORPHAN_TICKS));
                 continue;
             }
+            // Both sides have closed: no reset unless data is still queued,
+            // and the port is free at once here too. (In TIME_WAIT the
+            // connection has already ended, and its port stays parked.)
+            if matches!(sk.state(), tcp::State::Closing | tcp::State::LastAck) {
+                if sk.send_queue() > 0 {
+                    sk.abort();
+                    s.orphans.push((h, sched::ticks() + ORPHAN_TICKS));
+                } else {
+                    s.icmp_peeked.remove(&h);
+                    s.remove_socket(h);
+                }
+                continue;
+            }
         }
         if park && sock_type == SOCK_STREAM as u8
             && matches!(state, SockState::InetConnected { .. })
@@ -1953,8 +1966,8 @@ pub fn tcp_connect_pending(pid: u32, fd: usize) -> bool {
 
 /// Where a TCP connect() on `fd` stands: 0 once the handshake completed (and
 /// for any fd that is not a TCP socket with a connect outstanding), -EAGAIN
-/// while it is in flight, -ECONNREFUSED when the connection ended before it
-/// was ever seen established. A final answer clears `connecting`, so a
+/// while it is in flight, the error that ended it before it was ever seen
+/// established (-ECONNREFUSED when none is known). A final answer clears `connecting`, so a
 /// refusal is reported once, as Linux reports a pending socket error once.
 /// The kernel's connect() waits on this for a blocking socket; SO_ERROR,
 /// send and recv use it to name the error.
@@ -1969,7 +1982,7 @@ pub fn tcp_connect_status(pid: u32, fd: usize) -> isize {
         _ => { tbl.socks[slot].connecting = false; return 0; }
     };
     let opts = sock_opts(tbl.socks[slot].ofd);
-    let (st, icmp) = {
+    let (st, err) = {
         let mut stack = stack_for(sid);
         match stack.as_mut() {
             Some(s) => {
@@ -1983,16 +1996,19 @@ pub fn tcp_connect_status(pid: u32, fd: usize) -> isize {
                 if opts.keepalive && !matches!(st, tcp::State::SynSent | tcp::State::SynReceived | tcp::State::Closed) {
                     apply_tcp_opts(t, opts, true);
                 }
-                (st, t.icmp_errno())
+                // After the peer's FIN the attempt had succeeded: a later
+                // error stays with the socket (`tcp_take_error`).
+                if st == tcp::State::Closed && t.fin_received() { (tcp::State::CloseWait, 0) }
+                else { (st, if st == tcp::State::Closed { t.take_error() } else { 0 }) }
             }
             None => (tcp::State::Closed, 0),
         }
     };
     let r = match st {
         tcp::State::SynSent | tcp::State::SynReceived => return -11,
-        // An ICMP error ended the attempt (EHOSTUNREACH, ECONNREFUSED, ...:
-        // Linux tcp_v4_err in SYN-SENT); else a reset refused it.
-        tcp::State::Closed if icmp != 0 => -(icmp as isize),
+        // An ICMP error (EHOSTUNREACH, ECONNREFUSED, ...: Linux tcp_v4_err in
+        // SYN-SENT) or a reset ended it.
+        tcp::State::Closed if err != 0 => -(err as isize),
         tcp::State::Closed => -111,
         _ => 0,
     };
@@ -2000,6 +2016,20 @@ pub fn tcp_connect_status(pid: u32, fd: usize) -> isize {
     tbl.socks[slot].connecting = false;
     share_state(&mut *tbls, pid, slot);
     r
+}
+
+/// The error that ended the TCP connection of `fd` (socket `h` of stack
+/// `sid`), as a negative errno, or 0. Reported once, as Linux's `sock_error`:
+/// the next call returns 0. `rx`: for a reader, who gets the end of the stream
+/// instead once the peer's FIN has arrived; the error then stays for the
+/// others. Caller holds no net lock.
+fn tcp_take_error(pid: u32, fd: usize, sid: Sid, h: SocketHandle, rx: bool) -> i32 {
+    let e = tcp_connect_status(pid, fd);
+    if e < 0 && e != -11 { return e as i32; }
+    let mut stack = stack_for(sid);
+    let Some(t) = stack.as_mut().and_then(|s| s.socket_set.try_get_mut::<tcp::Socket>(h)) else { return 0 };
+    if rx && t.fin_received() { return 0; }
+    -(t.take_error() as i32)
 }
 
 /// Counts stack creations and removals (see `udpany::of`).
@@ -6545,8 +6575,8 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                             return err_reply(-11);
                         }
                         drop(stack);
-                        let e = tcp_connect_status(pid, fd);
-                        return err_reply(if e < 0 && e != -11 { e as i32 } else { -32 }); // EPIPE
+                        let e = tcp_take_error(pid, fd, sid, socket_handle, false);
+                        return err_reply(if e != 0 { e } else { -32 }); // EPIPE
                     }
                     // The segment leaves on the daemon's next pass: kick it
                     // now (with the stack lock released) instead of waiting.
@@ -7197,8 +7227,8 @@ fn handle_recv(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usize,
                     if !socket.can_recv() {
                         if tcp_rx_eof(socket) {
                             drop(stack);
-                            let e = tcp_connect_status(pid, fd);
-                            return if e < 0 && e != -11 { err_reply(e as i32) } else { val_reply(0) };
+                            let e = tcp_take_error(pid, fd, sid, socket_handle, true);
+                            return if e != 0 { err_reply(e) } else { val_reply(0) };
                         }
                         return err_reply(-11);
                     }
@@ -7419,8 +7449,8 @@ fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
                 return err_reply(-11);
             }
             drop(stack);
-            let e = tcp_connect_status(pid, fd);
-            return err_reply(if e < 0 && e != -11 { e as i32 } else { -32 });
+            let e = tcp_take_error(pid, fd, sid, h, false);
+            return err_reply(if e != 0 { e } else { -32 });
         }
         match socket.send_reserve(len) {
             Ok(r) => break r,
@@ -7445,7 +7475,8 @@ fn tcp_send_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
     if socket.send_commit(rsv.gen, done).is_err() {
         let reset = socket.buf_gen() != rsv.gen;
         drop(stack);
-        return err_reply(if reset { -104 } else { -32 });
+        let e = tcp_take_error(pid, fd, sid, h, false);
+        return err_reply(if e != 0 { e } else if reset { -104 } else { -32 });
     }
     if done == 0 {
         drop(stack);
@@ -7467,8 +7498,8 @@ fn tcp_recv_resv(pid: u32, fd: usize, sid: Sid, h: SocketHandle, buf_ptr: usize,
         if !socket.can_recv() {
             if tcp_rx_eof(socket) {
                 drop(stack);
-                let e = tcp_connect_status(pid, fd);
-                return if e < 0 && e != -11 { err_reply(e as i32) } else { val_reply(0) };
+                let e = tcp_take_error(pid, fd, sid, h, true);
+                return if e != 0 { err_reply(e) } else { val_reply(0) };
             }
             return err_reply(-11);
         }
@@ -9451,10 +9482,10 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         if optlen_ptr != 0 && !wr_user(optlen_ptr, 12u32) { return err_reply(-14); }
         return ok_reply();
     }
-    // SO_ERROR: the pending socket error, read once. The only one this
-    // server tracks is a refused TCP connect, which a non-blocking connect's
-    // caller (NSPR's PR_ConnectContinue, mio) reads here when poll reports the
-    // socket; anything else, including a connect still in flight, is 0.
+    // SO_ERROR: the pending socket error, read once: for TCP what ended the
+    // connection or the attempt (a non-blocking connect's caller, NSPR's
+    // PR_ConnectContinue or mio, reads it here when poll reports the socket).
+    // Nothing pending, including a connect still in flight, is 0.
     if level == SOL_SOCKET as usize && optname == SO_ERROR {
         // A connected UDP socket's pending ICMP error, read once.
         if let Some(err) = udp_take_error(pid, fd) {
@@ -9477,8 +9508,11 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
             if optlen_ptr != 0 && !wr_user(optlen_ptr, 4u32) { return err_reply(-14); }
             return ok_reply();
         }
-        let e = tcp_connect_status(pid, fd);
-        let v: u32 = if e < 0 && e != -11 { (-e) as u32 } else { 0 };
+        let v: u32 = match sock_entry(pid, fd) {
+            Some(SockEntry { state: SockState::InetConnected { socket_handle, sid, .. }, sock_type, .. }) if sock_type == SOCK_STREAM as u8 =>
+                -tcp_take_error(pid, fd, sid, socket_handle, false) as u32,
+            _ => 0,
+        };
         if optval_ptr != 0 && !wr_user(optval_ptr, v) { return err_reply(-14); }
         if optlen_ptr != 0 && !wr_user(optlen_ptr, 4u32) { return err_reply(-14); }
         return ok_reply();
@@ -10430,8 +10464,9 @@ fn handle_poll(pid: u32, fd: usize, requested: u32, want_ofd: u32) -> Message {
                         // connect that never completed also raises POLLERR,
                         // which is what makes a non-blocking connect's caller
                         // (NSPR's PR_ConnectContinue) read SO_ERROR.
+                        // So does any error nobody has read yet.
                         ev |= POLLHUP | POLLOUT;
-                        if connecting { ev |= POLLERR; }
+                        if connecting || socket.error() != 0 { ev |= POLLERR; }
                     }
                     // Settle a connect that has completed, so a later reset
                     // is not mistaken for a refusal.
