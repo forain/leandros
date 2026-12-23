@@ -28,6 +28,10 @@
 //!   seekneg          lseek to before the start or past the largest offset: EINVAL, and the position stays
 //!                    (the close cases print in how many rounds the call was really running at the close, and fail when
 //!                    that was hardly ever so)
+//!   dupclose         a descriptor is copied (dup, dup2, fork, recvmsg) while another thread closes it and opens something
+//!                    else: the copy names the old file or pipe, whole, and shares nothing with the new one
+//!   closechange      a thread closes the descriptor and opens another file while a second one does ftruncate, fallocate,
+//!                    fchmod, fchown, futimens, fsetxattr or fremovexattr with it: the new file stays as it is
 //!   getdents         every name of a directory exactly once
 //!   sendfile, splice, copyrange   without offsets, from the shared description. Linux takes no lock for these,
 //!                    so they are run and counted (`INFO`), not judged
@@ -36,13 +40,15 @@
 //!        fpostest -r <file>...      only the reading cases, on a file of any content (read-only file systems)
 //!        fpostest -d <dir>...       only getdents, on an existing directory
 //!        fpostest -l <dir>...       pread and pwrite on a loop device whose file is in the directory (root)
-//!        fpostest -b <dir>          cost of read, write and lseek with nobody else at it (`BENCH alone_read1=...`, ns)
+//!        fpostest -b <dir>          cost of read, write, lseek, dup, close, fork with nobody else at it (`BENCH alone_read1=...`, ns)
 //!        fpostest -x <file|fd> [how]  read it once from every thread and end (fusetest: a file that never answers).
 //!                                   how: after 0.3 s, with the threads still in read, the first thread does `exit`
 //!                                   (status 7), `exec` (the new program ends with 9) or `close` (of the descriptor,
 //!                                   then it sleeps; `pclose`: the same with pread); `texec`: another thread does the exec
 //!        fpostest -c <case> <dir>   one case
 //! Prints `<dir> <case> <threads|procs>: PASS|FAIL ...`, then `FPOSTEST: PASS` or `FPOSTEST: FAIL n`.
+
+mod dup;
 
 use std::ffi::CString;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -941,14 +947,16 @@ fn bench(dir: &str) {
     let s2 = stop.clone();
     let t = std::thread::spawn(move || { s2.wait(); });
     round("thr");
+    dup::bench(&p, "thr", &mut line);
     stop.wait();
     let _ = t.join();
+    dup::bench(&p, "alone", &mut line);
     unsafe { close(fd); }
     let _ = std::fs::remove_file(&p);
     println!("{line}");
 }
 
-const CASES: [&str; 24] = ["pwritesync", "seekneg", "moved", "setappend", "killcopy", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 26] = ["pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -980,6 +988,7 @@ fn main() {
     }
     if a.first().map(|s| s.as_str()) == Some("-9") { std::process::exit(9); }
     if rest.is_empty() { eprintln!("usage: fpostest [-r file... | -d dir... | -l dir... | -c case dir... | dir...]"); std::process::exit(2); }
+    if mode == "-c" && !CASES.contains(&a[1].as_str()) { eprintln!("fpostest: no case {}", a[1]); std::process::exit(2); }
     for d in rest {
         if mode == "-b" { bench(d); continue; }
         if mode == "-l" { loop_dev(&mut o, d); continue; }
@@ -997,6 +1006,12 @@ fn main() {
                     for c in CASES.iter().filter(|c| only.is_empty() || **c == only) {
                         match *c {
                             "closerace" => if !procs { for wr in [false, true] { for plug in [true, false] { close_race(&mut o, d, wr, plug); } } },
+                            "dupclose" => if !procs {
+                                for how in ["dup", "dup2", "fork"] { for pipes in [false, true] { dup::dup_race(&mut o, d, how, pipes); } }
+                                dup::recv_race(&mut o, d);
+                                for listening in [false, true] { dup::sock_race(&mut o, listening); }
+                            },
+                            "closechange" => if !procs { for w in ["ftruncate", "fallocate", "fchmod", "fchown", "futimens", "fsetxattr", "fremovexattr"] { dup::change_race(&mut o, d, w); } },
                             "closevec" => if !procs { for w in ["writev", "readv", "pwritev", "preadv", "sendfile to", "sendfile from"] { close_vec(&mut o, d, w); } },
                             "closewait" => if !procs { for w in ["write", "read", "writev", "readv", "sendfile to", "sendfile from"] { close_wait(&mut o, d, w); } },
                             "moved" => if !procs { for (w, n) in [("write", 100), ("write", 100_000), ("writev", 100), ("writev", 20_000), ("pwritev2 dsync", 100), ("pwritev2 dsync", 20_000), ("read", 100)] { moved(&mut o, d, w, n); } },

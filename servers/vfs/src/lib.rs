@@ -2018,6 +2018,12 @@ fn entry_of<'a>(pid: u32, fd: usize, h: Held, tbls: &'a mut TblSlot, own: &'a mu
     Some(e)
 }
 
+/// [`entry_of`] for a handler that needs no more of the entry than what it says now.
+fn entry_copy(pid: u32, fd: usize, h: Held) -> Option<FdEntry> {
+    let (mut tbls, mut own) = (TblSlot::new(), None);
+    entry_of(pid, fd, h, &mut tbls, &mut own).map(|e| *e)
+}
+
 /// What [`fd_pos_lock`] returns: the position lock and the open file it belongs to. The lock goes first: the file keeps
 /// the description's slot, and freeing it may take long.
 pub struct PosGuard { _lock: ofd::PosGuard, append: Option<u32>, file: FileRef }
@@ -4212,7 +4218,8 @@ static PIPE_RINGS: sched::lockwatch::TrackedMutex<alloc::vec::Vec<PipeRing>> =
 
 /// Bump the reader/writer refcount for a pipe endpoint when an fd referring to
 /// it is duplicated (dup, dup2, fork inheritance). No-op for non-pipe fds.
-/// Caller must NOT hold the FD_TABLES lock (we take PIPE_RINGS here).
+/// Called with the source's fd table locked, before the copy is visible to
+/// anyone (`desc_ref_inc`): it takes only leaf locks (PIPE_RINGS and the like).
 fn pipe_ref_inc(kind: &VnodeKind) {
     match kind {
         VnodeKind::Pipe { ring, is_write, rdwr, .. } => {
@@ -4247,6 +4254,16 @@ fn pipe_ref_inc(kind: &VnodeKind) {
         VnodeKind::TmpFile { ofd, .. } => tmp_ofd_get(*ofd),
         _ => {}
     }
+}
+
+/// The references of a copy of `e` on its description and on what it names (a pipe end, a tmpfs position, a pool
+/// slot). The lock of the table `e` is in must be held, and the copy must not be in any table yet: once it is, or once
+/// the lock is gone, another thread's close of the original may drop the last reference, and one taken after that lands
+/// on whatever took the slot. The table counts mounted files and tmpfs inodes itself (`FdVec::set`, clone).
+#[inline]
+fn desc_ref_inc(e: &FdEntry) {
+    ofd::get(e.ofd);
+    pipe_ref_inc(&e.kind);
 }
 
 /// Drop one reference to a pipe endpoint (a close, or a dup2 that overwrites an
@@ -6322,8 +6339,8 @@ pub fn handle(msg: &Message, caller_pid: u32) -> Message {
     handle_as(msg, caller_pid)
 }
 
-/// [`handle`] of a read, write, lseek, getdents or fsync (the messages that name a descriptor and no path) on the file the
-/// call already has: `r` decides, not the number in the message.
+/// [`handle`] of a message that names a descriptor and no path, and whose handler takes a [`Held`], on the file the call
+/// already has: `r` decides, not the number in the message.
 #[inline]
 pub fn handle_held(msg: &Message, caller_pid: u32, r: &FileRef) -> Message {
     if r.e.is_none() { return handle(msg, caller_pid); }
@@ -6822,9 +6839,9 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_UNLINK       => handle_unlink(caller_pid, arg(msg,0) as usize),
         VFS_MKDIR        => handle_mkdir(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
         VFS_MKNOD        => handle_mknod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2)),
-        VFS_FTRUNCATE    => handle_ftruncate(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
+        VFS_FTRUNCATE    => handle_ftruncate(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize, h),
         VFS_FALLOCATE    => handle_fallocate(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32,
-                                             arg(msg,2) as i64, arg(msg,3) as i64),
+                                             arg(msg,2) as i64, arg(msg,3) as i64, h),
         VFS_FSYNC        => handle_fsync(caller_pid, arg(msg,0) as usize, arg(msg,1), h),
         VFS_SYNC         => handle_sync(),
         VFS_RENAME       => handle_rename(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize,
@@ -6845,21 +6862,21 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_TIMERFD_GETTIME  => handle_timerfd_gettime(caller_pid, arg(msg,0) as usize,
                                                         arg(msg,1) as usize),
         VFS_IOCTL            => handle_ioctl(caller_pid, arg(msg,0) as usize,
-                                              arg(msg,1) as usize, arg(msg,2) as usize),
+                                              arg(msg,1) as usize, arg(msg,2) as usize, h),
         VFS_RMDIR            => handle_rmdir(caller_pid, arg(msg,0) as usize),
         VFS_FLOCK            => handle_flock(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
         VFS_CHMOD            => handle_chmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, true),
         VFS_LCHMOD           => handle_chmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, false),
-        VFS_FCHMOD           => handle_fchmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
+        VFS_FCHMOD           => handle_fchmod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, h),
         VFS_CHOWN            => handle_chown(caller_pid, arg(msg,0) as usize,
                                               arg(msg,1) as u32, arg(msg,2) as u32, true),
         VFS_LCHOWN           => handle_chown(caller_pid, arg(msg,0) as usize,
                                               arg(msg,1) as u32, arg(msg,2) as u32, false),
         VFS_UTIMENS          => handle_utimens(caller_pid, msg, true),
         VFS_LUTIMENS         => handle_utimens(caller_pid, msg, false),
-        VFS_FUTIMENS         => handle_futimens(caller_pid, msg),
+        VFS_FUTIMENS         => handle_futimens(caller_pid, msg, h),
         VFS_FCHOWN           => handle_fchown(caller_pid, arg(msg,0) as usize,
-                                               arg(msg,1) as u32, arg(msg,2) as u32),
+                                               arg(msg,1) as u32, arg(msg,2) as u32, h),
         VFS_POLL             => handle_poll(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
         VFS_PIVOT_ROOT       => handle_pivot_root(arg(msg,0) as usize, arg(msg,1) as usize),
         VFS_SYMLINK          => handle_symlink(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize),
@@ -6873,7 +6890,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
                                                 arg(msg,3) as usize, arg(msg,4) as u32),
         VFS_FSETXATTR        => handle_fsetxattr(caller_pid, arg(msg,0) as usize,
                                                  arg(msg,1) as usize, arg(msg,2) as usize,
-                                                 arg(msg,3) as usize, arg(msg,4) as u32),
+                                                 arg(msg,3) as usize, arg(msg,4) as u32, h),
         VFS_GETXATTR | VFS_LGETXATTR
                              => handle_getxattr(caller_pid, msg.tag, arg(msg,0) as usize,
                                                 arg(msg,1) as usize, arg(msg,2) as usize,
@@ -6890,7 +6907,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
                              => handle_removexattr(caller_pid, msg.tag, arg(msg,0) as usize,
                                                    arg(msg,1) as usize),
         VFS_FREMOVEXATTR     => handle_fremovexattr(caller_pid, arg(msg,0) as usize,
-                                                    arg(msg,1) as usize),
+                                                    arg(msg,1) as usize, h),
         VFS_ACCESS           => handle_access(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) != 0),
         _                    => err_reply(-38), // ENOSYS
     }
@@ -7811,9 +7828,8 @@ fn tmp_inflight_inc(kind: &VnodeKind) {
     }
 }
 
-/// Drop an in-flight reference taken by `tmp_inflight_inc`. In `import_fd` this
-/// must run *after* the descriptor is installed in the receiver's table, so the
-/// slot is never unreferenced for even an instant.
+/// Drop an in-flight reference taken by `tmp_inflight_inc` (a copy never
+/// delivered; `import_fd` hands the reference to the table entry instead).
 fn tmp_inflight_dec(kind: &VnodeKind) {
     if matches!(*kind, VnodeKind::MountedFile { .. } | VnodeKind::BlockDev { .. } | VnodeKind::DevWatchdog) { tmp_fdref_dec(kind); }
     if let VnodeKind::TmpFile { idx, .. } = *kind {
@@ -13636,19 +13652,16 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
     if handle_of(&tbl.fds[oldfd].kind).is_some() { return err_reply(-9); }
     // dup2 silently closes newfd first if it was open; drop its pipe ref.
     let replaced = tbl.fds.get(newfd).map(|e| (e.kind, e.ofd));
-    let dupled = tbl.fds[oldfd].kind;
-    let shared = tbl.fds[oldfd].ofd;
+    // The new copy's references come before the replaced one's go: dup2(a, b) where b already names a's description
+    // must not see it die in between.
+    desc_ref_inc(&tbl.fds[oldfd]);
     if replaced.is_some() { tbl.fds.clear_counted(newfd); }
     { let e = tbl.fds[oldfd]; tbl.fds.set(newfd, e); }
     // The duplicate never inherits close-on-exec — only dup3's own flag sets it.
     if cloexec { tbl.fds[newfd].flags |= O_CLOEXEC; }
     else       { tbl.fds[newfd].flags &= !O_CLOEXEC; }
     drop(tbls);
-    // Reference the new copy before dropping the replaced one: dup2(a, b) where
-    // b already names a's description must not see it die in between.
-    ofd::get(shared);
     if let Some((old, old_ofd)) = replaced { retire_replaced_fd(old, old_ofd, pid); }
-    pipe_ref_inc(&dupled); // newfd is a second fd on the same pipe endpoint
     val_reply(newfd as u64)
 }
 
@@ -13764,12 +13777,14 @@ pub fn import_fd(pid: u32, tf: TransferFd, cloexec: bool) -> isize {
     }};
     let mut flags = tf.flags;
     if cloexec { flags |= O_CLOEXEC; } else { flags &= !O_CLOEXEC; }
-    tbl.fds.set(slot, FdEntry { kind: tf.kind, flags, in_use: true, ofd: tf.ofd });
+    // The in-flight reference becomes the table entry's, under the lock. An
+    // extra one dropped after the unlock could be the last (another thread had
+    // closed the new number by then), and nobody would free the file.
+    tbl.fds.set_counted(slot, FdEntry { kind: tf.kind, flags, in_use: true, ofd: tf.ofd });
+    if let VnodeKind::TmpFile { idx, .. } = tf.kind {
+        if idx < MAX_TMP_FILES { let mut f = TMP_INFLIGHT.lock(); f[idx] = f[idx].saturating_sub(1); }
+    }
     drop(tbls);
-    // Strictly after the install: the table entry is now the reference, so the
-    // slot is never momentarily unreferenced. Over-counting is safe here,
-    // under-counting frees the inode out from under the receiver.
-    tmp_inflight_dec(&tf.kind);
     // [GAP2] SCM_RIGHTS hand-off of a tmpfs/memfd fd — this is exactly the
     // Wayland wl_shm pool arriving in the compositor. If `idx` here does not
     // match the sender's, or the kind is not TmpFile, the receiver's mmap will
@@ -13808,11 +13823,15 @@ pub fn copy_fd_table(src_pid: u32, dst_key: u32, owner: u32) -> bool {
     // The new table is a copy of the source, built on the heap under the
     // source's lock (chunk by chunk: no table-sized temporary anywhere) and
     // published whole, so no second table lock is ever held.
-    let copied = {
+    {
         let mut tbls = TblSlot::new();
         let parent = match find_tbl(src_pid, &mut tbls) { Some(t) => t, None => return false };
         let child = ProcFdTable { pid: dst_key, owner, fds: parent.fds.clone(), limit: parent.limit, dead: false, multi: false };
-        let entries: alloc::vec::Vec<FdEntry> = child.fds.iter_used().map(|(_, e)| *e).collect();
+        // The copy holds a second fd on every inherited pipe endpoint, so its
+        // reader/writer refcount must go up: otherwise the parent closing its copy
+        // would falsely signal EOF/EPIPE/POLLHUP to the still-open child (and vice
+        // versa) -- the exact defect that broke poll/select/epoll across fork.
+        for (_, e) in child.fds.iter_used() { desc_ref_inc(e); }
         let child: FdTableRef = alloc::sync::Arc::new(FdTableLock::new_typed(child));
         let stale = FD_TABLES.lock().map.insert(dst_key, child);
         drop(tbls);
@@ -13824,14 +13843,6 @@ pub fn copy_fd_table(src_pid: u32, dst_key: u32, owner: u32) -> bool {
             s.dead = true;
             if s.fds.len() != 0 { dbg_str("\n[VFS] fork: replaced a stale fd table\n"); }
         }
-        entries
-    };
-    // The copy holds a second fd on every inherited pipe endpoint, so its
-    // reader/writer refcount must go up: otherwise the parent closing its copy
-    // would falsely signal EOF/EPIPE/POLLHUP to the still-open child (and vice
-    // versa) -- the exact defect that broke poll/select/epoll across fork.
-    for f in copied.iter() {
-        pipe_ref_inc(&f.kind); ofd::get(f.ofd);
     }
     true
 }
@@ -14452,6 +14463,8 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
             let kind = tbl.fds[fd].kind;
             tbl.fds[fd].flags = (old_flags & !SETFL_MASK) | set;
             let id = tbl.fds[fd].ofd;
+            // The file system is told about O_DIRECT below: of this open file, whatever closes the number now.
+            let _held = if (old_flags ^ set) & 0o40000 != 0 { FileRef::new(tbl.fds[fd], tbl.multi) } else { FileRef::none() };
             drop(tbls);
             // O_DIRECT is read by the filesystem server per open file (f2fs slot, xfs open file):
             // tell it, set or clear (GNU dd drops O_DIRECT before its last short block).
@@ -14495,6 +14508,7 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
         // and stored but not acted on (F_SEAL_WRITE/GROW/SEAL out of scope).
         F_ADD_SEALS => {
             let kind = tbl.fds[fd].kind;
+            let _held = FileRef::new(tbl.fds[fd], tbl.multi); // seals are for ever: never on another file
             drop(tbls);
             if let VnodeKind::TmpFile { idx, .. } = kind {
                 let mut vmos = TMP_VMOS.lock();
@@ -14571,17 +14585,13 @@ fn dup_fd_min(pid: u32, oldfd: usize, minfd: usize, cloexec: bool) -> Message {
         return err_reply(-9);
     }
 
+    desc_ref_inc(&tbl.fds[oldfd]);
     { let e = tbl.fds[oldfd]; tbl.fds.set(newfd, e); }
     tbl.fds[newfd].flags = if cloexec {
         tbl.fds[oldfd].flags | O_CLOEXEC
     } else {
         tbl.fds[oldfd].flags & !O_CLOEXEC
     };
-    let dupled = tbl.fds[newfd].kind;
-    let shared = tbl.fds[newfd].ofd;
-    drop(tbls);
-    pipe_ref_inc(&dupled); // newfd is a second fd on the same pipe endpoint
-    ofd::get(shared);      // ... and on the same open file description
     val_reply(newfd as u64)
 }
 
@@ -16557,7 +16567,7 @@ const FBIOGET_VSCREENINFO: usize = 0x4600;
 
 /// `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FIEMAP` and the reflink family (`FICLONE`,
 /// `FICLONERANGE`, `FIDEDUPERANGE`) on a file. `None`: not one of these commands.
-fn fs_range_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<Message> {
+fn fs_range_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Option<Message> {
     const GETFLAGS: usize = 0x8008_6601;
     const SETFLAGS: usize = 0x4008_6602;
     const FIEMAP: usize = 0xc020_660b;
@@ -16565,14 +16575,9 @@ fn fs_range_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<Message
     const FICLONERANGE: usize = 0x4020_940d;
     const FIDEDUPERANGE: usize = 0xc018_9436;
     if !matches!(cmd, GETFLAGS | SETFLAGS | FIEMAP | FICLONE | FICLONERANGE | FIDEDUPERANGE) { return None; }
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return Some(err_reply(-9)) };
-        if !tbl.fds.used(fd) { return Some(err_reply(-9)); }
-        // An O_PATH descriptor takes no ioctl: EBADF, as Linux.
-        if tbl.fds[fd].flags & 0o10000000 != 0 { return Some(err_reply(-9)); }
-        tbl.fds[fd].kind
-    };
+    let Some(FdEntry { kind, flags, .. }) = entry_copy(pid, fd, h) else { return Some(err_reply(-9)) };
+    // An O_PATH descriptor takes no ioctl: EBADF, as Linux.
+    if flags & 0o10000000 != 0 { return Some(err_reply(-9)); }
     if matches!(cmd, GETFLAGS | SETFLAGS | FIEMAP) {
         return match kind {
             VnodeKind::MountedFile { port, .. } if fuse_port(port) && !fuse_ioctl_arg_ok(cmd, arg) => Some(err_reply(-14)),
@@ -16617,28 +16622,26 @@ fn fs_range_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<Message
     })
 }
 
-fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
-    if let Some(m) = fs_range_ioctl(pid, fd, cmd, arg) { return m; }
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-    if !tbl.fds.used(fd) { return err_reply(-9); }
-
+fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize, h: Held) -> Message {
+    if let Some(m) = fs_range_ioctl(pid, fd, cmd, arg, h) { return m; }
+    let (mut tbls, mut own) = (TblSlot::new(), None);
+    let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
 
     // Block-device ioctls (BLKGETSIZE64, BLKSSZGET, BLKPG, LOOP_*). The FD
     // table lock is dropped first: LOOP_SET_FD re-enters this server to
     // resolve and open the backing file, and every arm touches user memory
     // through `arg`, which must be able to demand-page.
-    if let VnodeKind::NsFd { kind, id } = tbl.fds[fd].kind {
+    if let VnodeKind::NsFd { kind, id } = ent.kind {
         drop(tbls);
         return make_reply(ns_ioctl(pid, kind, id, cmd, arg) as i64);
     }
-    if let VnodeKind::BlockDev { dev, .. } = tbl.fds[fd].kind {
-        let ofd_id = tbl.fds[fd].ofd;
+    if let VnodeKind::BlockDev { dev, .. } = ent.kind {
+        let ofd_id = ent.ofd;
         drop(tbls);
         return make_reply(block::ioctl(pid, ofd_id, dev, cmd, arg) as i64);
     }
 
-    if let VnodeKind::DynamicDevice { port, dev_id, open_id } = &tbl.fds[fd].kind {
+    if let VnodeKind::DynamicDevice { port, dev_id, open_id } = &ent.kind {
         let port = *port;
         let dev_id = *dev_id;
         let open_id = *open_id;
@@ -16659,13 +16662,13 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
         return reply;
     }
 
-    if let VnodeKind::DevWatchdog = tbl.fds[fd].kind {
+    if let VnodeKind::DevWatchdog = ent.kind {
         drop(tbls);
         return wdt_ioctl(cmd, arg);
     }
 
     if cmd == FBIOGET_VSCREENINFO {
-        if let VnodeKind::DevFb { .. } = &tbl.fds[fd].kind {
+        if let VnodeKind::DevFb { .. } = &ent.kind {
             let width  = FB_WIDTH.load(atomic::Ordering::SeqCst);
             let height = FB_HEIGHT.load(atomic::Ordering::SeqCst);
             let pitch  = FB_PITCH.load(atomic::Ordering::SeqCst);
@@ -16687,7 +16690,7 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
     }
 
     // A FUSE file: every other command is the daemon's (FUSE_IOCTL; ENOTTY when it has none).
-    if let VnodeKind::MountedFile { port, file_id } = tbl.fds[fd].kind {
+    if let VnodeKind::MountedFile { port, file_id } = ent.kind {
         if fuse_port(port) && cmd != FIONREAD && cmd != 0x5450 && cmd != 0x5451 {
             drop(tbls);
             if !fuse_ioctl_arg_ok(cmd, arg) { return err_reply(-14); }
@@ -16703,7 +16706,7 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
     if cmd != FIONREAD { return err_reply(-25); }
     if arg == 0 { return err_reply(-14); }
 
-    let bytes_avail: i32 = match &tbl.fds[fd].kind {
+    let bytes_avail: i32 = match &ent.kind {
         // Either end, as on Linux: the write end's count is how far ahead a
         // producer is of its reader (DOOM paces its PCM pipe to pw-cat by it).
         VnodeKind::Pipe { ring, .. } => { let r = *ring; drop(tbls); PIPE_RINGS.lock()[r].count as i32 }
@@ -16713,11 +16716,11 @@ fn handle_ioctl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
         }
         VnodeKind::RamFile { data, is_dir, .. } => {
             if *is_dir { return err_reply(-25); } // ENOTTY — no readable byte stream
-            let n = (data.len().saturating_sub(desc_pos(&tbl.fds[fd]))) as i32;
+            let n = (data.len().saturating_sub(desc_pos(ent))) as i32;
             drop(tbls); // the count is stored below, with no lock held
             n
         }
-        VnodeKind::TmpFile { idx, .. } => { let i = *idx; let c = tmp_pos_get(&tbl.fds[fd].kind); drop(tbls); TMP_FILES.lock()[i].len.saturating_sub(c) as i32 }
+        VnodeKind::TmpFile { idx, .. } => { let i = *idx; let c = tmp_pos_get(&ent.kind); drop(tbls); TMP_FILES.lock()[i].len.saturating_sub(c) as i32 }
         VnodeKind::Inotify { inst } => { let i = *inst; drop(tbls); inotify::nbytes(i) as i32 }
         VnodeKind::EventFd { slot } => { let s = *slot; drop(tbls); if EVENTFD_COUNTERS.lock()[s] > 0 { 8 } else { 0 } }
         VnodeKind::TimerFd { slot } => { let s = *slot; drop(tbls); if timerfd_poll_expirations(s) > 0 || TIMERFD_POOL.lock()[s].canceled { 8 } else { 0 } }
@@ -17066,11 +17069,10 @@ fn poll_vnode_k(kind: &VnodeKind, pid: u32) -> (u32, u64, u64, Option<u64>) {
     (r.0, r.1, r.2, dev_key)
 }
 
-fn handle_ftruncate(pid: u32, fd: usize, new_len: usize) -> Message {
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-    if !tbl.fds.used(fd) { return err_reply(-9); }
-    match tbl.fds[fd].kind {
+fn handle_ftruncate(pid: u32, fd: usize, new_len: usize, h: Held) -> Message {
+    let (mut tbls, mut own) = (TblSlot::new(), None);
+    let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
+    match ent.kind {
         VnodeKind::TmpFile { idx, .. } => {
             drop(tbls);
             let kcred = cred_of(pid);
@@ -17117,17 +17119,13 @@ fn handle_ftruncate(pid: u32, fd: usize, new_len: usize) -> Message {
 /// tmpfs really allocates: every page of the range becomes a charged frame
 /// (ENOSPC against the tmpfs budget), and mode 0 moves EOF to the end of the
 /// range. A punched range reads back as zeros and its whole pages are freed.
-fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64) -> Message {
+fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64, h: Held) -> Message {
     const FALLOC_FL_KEEP_SIZE:  u32 = 0x01;
     const FALLOC_FL_PUNCH_HOLE: u32 = 0x02;
     use fscore::range as rg;
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-    if !tbl.fds.used(fd) { return err_reply(-9); }
-    if tbl.fds[fd].flags & O_PATH != 0 { return err_reply(-9); }
-    let acc = tbl.fds[fd].flags & 3;
-    let kind = tbl.fds[fd].kind;
-    drop(tbls);
+    let Some(FdEntry { kind, flags, .. }) = entry_copy(pid, fd, h) else { return err_reply(-9) };
+    if flags & O_PATH != 0 { return err_reply(-9); }
+    let acc = flags & 3;
     let punch = mode == FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
     let (is_dir, is_reg, supported) = match kind {
         VnodeKind::TmpFile { idx, .. } => {
@@ -17201,6 +17199,8 @@ fn handle_fallocate(pid: u32, fd: usize, mode: u32, offset: i64, len: i64) -> Me
             const CHUNK: usize = 8 << 20;
             let mut at = offset;
             while at < end {
+                // The caller holds the file, so a SIGKILL waits for this call: it ends between two chunks.
+                if at != offset && sched::signal::fatal_signal_pending() { return err_reply(-4); }
                 // Chunk ends sit on 4 KiB boundaries so every chunk after the first starts block-aligned.
                 let n = (((at + CHUNK) & !4095).min(end)) - at;
                 let mut proxy = Message::empty();
@@ -18550,14 +18550,10 @@ pub fn read_stat_id(stat_ptr: usize) -> (u64, u64) {
 }
 
 /// EROFS when `fd` was opened through a mount that is read-only now.
-fn fd_mnt_ro(pid: u32, fd: usize) -> bool {
-    let ofd = {
-        let mut tbls = TblSlot::new();
-        match find_tbl(pid, &mut tbls) {
-            Some(tbl) if tbl.fds.used(fd) => tbl.fds[fd].ofd,
-            _ => return false,
-        }
-    };
+fn fd_mnt_ro(pid: u32, fd: usize) -> bool { entry_copy(pid, fd, None).map_or(false, |e| desc_mnt_ro(e.ofd)) }
+
+/// [`fd_mnt_ro`] of an open file description.
+fn desc_mnt_ro(ofd: u32) -> bool {
     match ofd::mnt_of(ofd) {
         Some((u16::MAX, mid)) => alias::flags_by_id(mid).or_else(|| ofd::mnt_flags_of(ofd)).map_or(false, |f| f & mnt::MNT_RDONLY != 0),
         Some((ns, mid)) => mnt::flags_of(ns, mid) & mnt::MNT_RDONLY != 0,
@@ -18565,14 +18561,11 @@ fn fd_mnt_ro(pid: u32, fd: usize) -> bool {
     }
 }
 
-fn handle_fchmod(pid: u32, fd: usize, mode: u32) -> Message {
-    if fd_mnt_ro(pid, fd) { return err_reply(-30); }
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-    if !tbl.fds.used(fd) { return err_reply(-9); }
-    match tbl.fds[fd].kind {
+fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
+    let Some(ent) = entry_copy(pid, fd, h) else { return err_reply(-9) };
+    if desc_mnt_ro(ent.ofd) { return err_reply(-30); }
+    match ent.kind {
         VnodeKind::TmpFile { idx, .. } => {
-            drop(tbls);
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
             let owner = tmp_owner(&tmp, idx);
@@ -18585,7 +18578,6 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32) -> Message {
             ok_reply()
         }
         VnodeKind::MountedFile { port, file_id } => {
-            drop(tbls);
             let mut proxy = Message::empty();
             proxy.tag = VFS_FCHMOD;
             proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
@@ -18593,12 +18585,10 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32) -> Message {
             call_port(port, proxy)
         }
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 => {
-            drop(tbls);
             pts_chmod(pid, pair as usize, mode)
         }
         // A named-FIFO descriptor changes the FIFO inode's mode, not the anonymous ring's.
         VnodeKind::Pipe { ring, .. } => {
-            drop(tbls);
             match fifo_ring_path(ring) {
                 Some(p) => handle_chmod(pid, p.as_ptr() as usize, mode, true),
                 None => err_reply(-1),
@@ -18644,21 +18634,17 @@ fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool) -> 
     err_reply(-30) // EROFS
 }
 
-fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32) -> Message {
-    if fd_mnt_ro(pid, fd) { return err_reply(-30); }
-    let mut tbls = TblSlot::new();
-    let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-    if !tbl.fds.used(fd) { return err_reply(-9); }
-    match tbl.fds[fd].kind {
+fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
+    let Some(ent) = entry_copy(pid, fd, h) else { return err_reply(-9) };
+    if desc_mnt_ro(ent.ofd) { return err_reply(-30); }
+    match ent.kind {
         VnodeKind::TmpFile { idx, .. } => {
-            drop(tbls);
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
             let o = tmp_owner(&tmp, idx);
             apply_chown(&mut tmp[o], &cred, uid, gid)
         }
         VnodeKind::MountedFile { port, file_id } => {
-            drop(tbls);
             let mut proxy = Message::empty();
             proxy.tag = VFS_FCHOWN;
             proxy.data[0..8].copy_from_slice(&(file_id as u64).to_le_bytes());
@@ -18667,7 +18653,6 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32) -> Message {
             call_port(port, proxy)
         }
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair as usize) == 0 => {
-            drop(tbls);
             pts_chown(pid, pair as usize, uid, gid)
         }
         _ => err_reply(-1),
@@ -18744,19 +18729,14 @@ fn handle_utimens(pid: u32, msg: &Message, follow: bool) -> Message {
 
 /// `VFS_FUTIMENS(fd, ...)` — the fd form; rewritten to the mount-local
 /// file_id when proxied, exactly like fchmod.
-fn handle_futimens(pid: u32, msg: &Message) -> Message {
+fn handle_futimens(pid: u32, msg: &Message, h: Held) -> Message {
     let fd = arg(msg, 0) as usize;
     let at = (arg(msg, 1) as i64, arg(msg, 2) as i64);
     let mt = (arg(msg, 3) as i64, arg(msg, 4) as i64);
     let explicit = arg(msg, 5) & UTIMENS_EXPLICIT != 0;
-    if fd_mnt_ro(pid, fd) { return err_reply(-30); }
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-        if !tbl.fds.used(fd) { return err_reply(-9); }
-        tbl.fds[fd].kind
-    };
-    match kind {
+    let Some(ent) = entry_copy(pid, fd, h) else { return err_reply(-9) };
+    if desc_mnt_ro(ent.ofd) { return err_reply(-30); }
+    match ent.kind {
         VnodeKind::TmpFile { idx, .. } => {
             let cred = cred_of(pid);
             let mut tmp = TMP_FILES.lock();
@@ -19431,13 +19411,8 @@ fn handle_access(pid: u32, path_ptr: usize, amode: u32, eaccess: bool) -> Messag
 // TMP_FILES — the fixed FD_TABLES → TMP_FILES ordering every other handler uses.
 
 fn handle_fsetxattr(pid: u32, fd: usize, name_ptr: usize,
-                    val_ptr: usize, size: usize, flags: u32) -> Message {
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-        if !tbl.fds.used(fd) { return err_reply(-9); }
-        tbl.fds[fd].kind
-    };
+                    val_ptr: usize, size: usize, flags: u32, h: Held) -> Message {
+    let Some(FdEntry { kind, .. }) = entry_copy(pid, fd, h) else { return err_reply(-9) };
     match kind {
         VnodeKind::TmpFile { idx, .. } => {
             let cred = cred_of(pid);
@@ -19492,13 +19467,8 @@ fn handle_flistxattr(pid: u32, fd: usize, list_ptr: usize, size: usize) -> Messa
     }
 }
 
-fn handle_fremovexattr(pid: u32, fd: usize, name_ptr: usize) -> Message {
-    let kind = {
-        let mut tbls = TblSlot::new();
-        let tbl = match find_tbl(pid, &mut tbls) { Some(t) => t, None => return err_reply(-9) };
-        if !tbl.fds.used(fd) { return err_reply(-9); }
-        tbl.fds[fd].kind
-    };
+fn handle_fremovexattr(pid: u32, fd: usize, name_ptr: usize, h: Held) -> Message {
+    let Some(FdEntry { kind, .. }) = entry_copy(pid, fd, h) else { return err_reply(-9) };
     match kind {
         VnodeKind::TmpFile { idx, .. } => {
             let cred = cred_of(pid);
