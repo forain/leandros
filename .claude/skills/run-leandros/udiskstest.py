@@ -203,7 +203,7 @@ def main():
             check("nor switch it off", denied(o) and "NONODE" not in sh(f"test -e /dev/{disk} || echo NO''NODE"), o)
 
         # On a virtual terminal: only while it is on the screen.
-        sh("rm -f /tmp/vt.*; printf 'tty > /tmp/vt.id\\nid -un >> /tmp/vt.id\\nfor i in 1 2; do\\nuntil [ -e /tmp/vt.go$i ]; do sleep 1; done\\n"
+        sh("rm -f /tmp/vt.*; printf 'echo $(tty) > /tmp/vt.id\\nid -un >> /tmp/vt.id\\nfor i in 1 2; do\\nuntil [ -e /tmp/vt.go$i ]; do sleep 1; done\\n"
            f"udisksctl mount --no-user-interaction -b /dev/{part} > /tmp/vt.o$i 2>&1\\necho RC=$? >> /tmp/vt.o$i\\ndone\\n"
            f"udisksctl unmount -b /dev/{part}\\necho > /tmp/vt.done\\n' > /tmp/vt.sh; chmod 644 /tmp/vt.sh; vttest chvt 2")
         time.sleep(2)
@@ -234,6 +234,7 @@ def main():
             check("nor does the kernel eject it", "busy" in o and "RC=0" not in o and re.search(r"^1$", o, re.M) is not None, o)
             o = user(f"eject /dev/{disk}; echo RC=$?")
             check("a user has no access to the drive itself", "denied" in o and "RC=0" not in o, o)
+        builtin = sh("cat /proc/mounts")
         src = re.search(r"^/dev/(\S+) / ", builtin, re.M)
         if check("the root disk is known", src is not None, builtin):
             o = user(f"udisksctl mount --no-user-interaction -b /dev/{src.group(1)}")
