@@ -413,3 +413,8 @@ Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of c
 - `abort_and_free()`: like `abort()`, and frees both buffers at once, for a
   socket without an owner that only waits for its RST to be sent.
 - Test: `servers/net/host-tests/src/resetq_tests.rs`.
+
+## storage::Held: memory of all rings (2026-12-23)
+
+- Every `RingBuffer` counts the size of its storage in one total (`Held::total()`) until it is dropped. The net server
+  compares it with `net.maxmem_mb` before it makes a socket.

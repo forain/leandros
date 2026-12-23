@@ -526,13 +526,14 @@ pub fn tmpfs_used_pages() -> usize {
 /// budget, ENOMEM when the buddy allocator itself is empty.
 fn tmp_page_alloc(check_budget: bool) -> Result<usize, i64> {
     use core::sync::atomic::Ordering;
-    if check_budget && TMP_PAGES_USED.load(Ordering::Relaxed) >= tmpfs_budget_pages() {
+    if check_budget && (TMP_PAGES_USED.load(Ordering::Relaxed) >= tmpfs_budget_pages() || mm::shmem::over_limit(1)) {
         return Err(-28); // ENOSPC
     }
     // Userspace-driven pages stop at the reserve (ENOMEM); kernel snapshots may dip into it.
-    let phys = if check_budget { mm::buddy::alloc_user(0) } else { mm::buddy::alloc(0) }.ok_or(-12i64)?; // ENOMEM
+    let phys = if check_budget { mm::memcg::alloc_kind(mm::memcg::SHMEM, 0, || mm::buddy::alloc_user(0)) } else { mm::buddy::alloc(0) }.ok_or(-12i64)?; // ENOMEM
     unsafe { (mm::phys_to_virt(phys) as *mut u8).write_bytes(0, 4096); }
     TMP_PAGES_USED.fetch_add(1, Ordering::Relaxed);
+    mm::shmem::OTHER.fetch_add(1, Ordering::Relaxed);
     Ok(phys)
 }
 
@@ -542,6 +543,7 @@ fn tmp_page_put(phys: usize) {
     if phys == 0 { return; }
     mm::pageref::unref_or_free(phys, 0);
     TMP_PAGES_USED.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    mm::shmem::OTHER.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// What a hole reads as.
@@ -10295,6 +10297,7 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("\nfree_pages "); w.i(mm::buddy::free_pages() as isize);
     w.s("\nkstack_parked "); w.i(mm::kstack::parked() as isize);
     w.s("\nkva_parked "); w.i(mm::kva::parked() as isize);
+    w.s("\ntlb_lost_pages "); w.i((mm::vmm::lost_pages() + mm::kva::lost_frames()) as isize);
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
     w.s("\noom_kills "); w.i(sched::oom::kills() as isize);
     w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
@@ -18701,6 +18704,35 @@ pub(crate) fn backing_punchable(kind: VnodeKind) -> bool {
         VnodeKind::TmpFile { .. } => true,
         VnodeKind::MountedFile { port, .. } => MOUNTS.lock().iter().any(|e| e.in_use && e.port == port && e.fstype == "f2fs"),
         _ => false,
+    }
+}
+
+/// Punch bytes `[off, end)` (page aligned) out of the tmpfs or memfd object `id` for one of its mappings (`MADV_REMOVE`): 0 or a
+/// negative errno. The object may have lost its name and its last descriptor.
+pub fn vmo_punch_hole(id: u64, off: usize, end: usize) -> i64 {
+    if id == 0 { return -22; }
+    fn punch(v: &mut TmpVmo, off: usize, end: usize) -> Result<(usize, usize), i64> {
+        if v.borrowed { return Err(-95); }
+        if v.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 { return Err(-1); } // EPERM
+        Ok(vmo_punch(v, off, end))
+    }
+    let idx = vmo_id_slot(id);
+    let named = {
+        let mut tmp = TMP_FILES.lock();
+        let mut vmos = TMP_VMOS.lock();
+        match vmos.get_mut(idx).and_then(|v| v.as_mut()).filter(|v| v.id == id) {
+            Some(_) if tmp[idx].snap() != Snap::No => return -95,
+            Some(v) => { let r = punch(v, off, end); if r.is_ok() { tmp_touch_mtime(&mut tmp[idx]); } Some(r) }
+            None => None,
+        }
+    };
+    let r = named.or_else(|| TMP_ZOMBIES.lock().iter_mut().find(|v| v.id == id).map(|v| punch(v, off, end)));
+    match r {
+        Some(Ok((first, last))) if last > first => { sched::zap_backing_all(0, id, (first * 4096) as u64, (last * 4096) as u64); 0 }
+        Some(Err(e)) => e,
+        Some(Ok(_)) => 0,
+        // No such object: nothing was freed, and the caller must not believe it.
+        None => -22,
     }
 }
 

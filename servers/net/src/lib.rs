@@ -506,6 +506,8 @@ fn net_poll_reply(revents: u64, seq: Option<u64>, tag: Option<sched::PollTag>) -
 
 struct UnixRing {
     buf:   alloc::vec::Vec<u8>,
+    /// Counts `buf` as socket memory.
+    _held: smoltcp::storage::Held,
     rpos:  usize,
     wpos:  usize,
     count: usize,
@@ -576,7 +578,7 @@ const DGRAM_OVERHEAD: usize = 576;
 
 impl UnixRing {
     const fn new() -> Self {
-        Self { buf: alloc::vec::Vec::new(), rpos: 0, wpos: 0, count: 0, wtotal: 0, rtotal: 0, nrec: 0, wbusy: false, rbusy: false }
+        Self { buf: alloc::vec::Vec::new(), _held: smoltcp::storage::Held::NONE, rpos: 0, wpos: 0, count: 0, wtotal: 0, rtotal: 0, nrec: 0, wbusy: false, rbusy: false }
     }
 
     /// What the queued datagrams cost against SO_SNDBUF (see `DGRAM_OVERHEAD`).
@@ -641,6 +643,7 @@ impl UnixRing {
     fn shrink_if_drained(&mut self) {
         if self.count == 0 && self.buf.len() > RING_INIT && !self.wbusy && !self.rbusy {
             self.buf = alloc::vec::Vec::new();
+            self._held = smoltcp::storage::Held::NONE;
             self.rpos = 0;
             self.wpos = 0;
         }
@@ -737,6 +740,9 @@ impl UnixRing {
         let mut new_cap = cap.max(RING_INIT);
         while new_cap < need { new_cap = new_cap.saturating_mul(2); }
         let new_cap = new_cap.min(RING_MAX);
+        // At the limit for all sockets a ring with data keeps its size: the writer waits until the reader has taken some. An empty
+        // one may grow, or a waiting writer would never be woken.
+        if self.count != 0 && sockmem_full(new_cap - cap) { return; }
         let mut nb: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         if nb.try_reserve_exact(new_cap).is_err() { return; }
         // No zero-fill (it was a memset of up to RING_MAX per grow, and every
@@ -751,6 +757,7 @@ impl UnixRing {
             nb.set_len(new_cap);
         }
         self.buf = nb;
+        self._held = smoltcp::storage::Held::new(new_cap);
         self.rpos = 0;
         self.wpos = self.count % new_cap;
     }
@@ -3370,6 +3377,17 @@ static TCP_TX_BUF_CFG: core::sync::atomic::AtomicUsize = core::sync::atomic::Ato
 static NET_CADENCE_NS: AtomicU64 = AtomicU64::new(1_000_000);
 fn tcp_tx_buf() -> usize { TCP_TX_BUF_CFG.load(Ordering::Relaxed) }
 
+/// `net.maxmem_mb=`: the most memory the buffers of all sockets (TCP, UDP, ICMP, AF_UNIX streams) take together, in bytes. 0: no
+/// limit. At the limit a new socket gets smaller buffers, then ENOMEM, like Linux's `tcp_mem`.
+static SOCKMEM_MAX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Would `more` bytes of socket buffers pass the limit?
+fn sockmem_full(more: usize) -> bool {
+    let max = SOCKMEM_MAX.load(Ordering::Relaxed);
+    max != 0 && smoltcp::storage::Held::total() + more > max
+}
+/// Bytes of socket buffers now, and the limit (0: none).
+pub(crate) fn sockmem() -> (usize, usize) { (smoltcp::storage::Held::total(), SOCKMEM_MAX.load(Ordering::Relaxed)) }
+
 /// Read the TCP / cadence knobs once (kernel command line).
 fn read_net_knobs() {
     syngate::diag::init(drivers::nvidia_probe::cmdline_opt("net.syndiag") == Some(1));
@@ -3386,6 +3404,7 @@ fn read_net_knobs() {
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.sack") { t::SACK_MODE.store(v.min(2) as u8, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.iw") { t::CC_IW.store(v.clamp(1, 1000) as u32, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.rto_min_ms") { t::RTO_MIN_MS.store(v.clamp(1, 5000) as u32, Ordering::Relaxed); }
+    if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.maxmem_mb") { SOCKMEM_MAX.store((v as usize).saturating_mul(1 << 20), Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("tcp.sndbuf_kb") { TCP_TX_BUF_CFG.store((v.clamp(64, 16384) as usize) * 1024, Ordering::Relaxed); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.loshard") { sched::ns::netctl_set(0, sched::ns::NETCTL_LOSHARD, alloc::format!("{}", v.min(16)).as_bytes()); }
     if let Some(v) = drivers::nvidia_probe::cmdline_opt("net.lopoll") { LO_INLINE.store(v != 0, Ordering::Relaxed); }
@@ -3406,7 +3425,7 @@ fn alloc_net_buf(want: usize, min: usize) -> Option<alloc::vec::Vec<u8>> {
     let mut size = want;
     loop {
         let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-        if v.try_reserve_exact(size).is_ok() {
+        if !sockmem_full(size) && v.try_reserve_exact(size).is_ok() {
             v.resize(size, 0);
             return Some(v);
         }

@@ -113,6 +113,12 @@ pub struct TableList { head: usize }
 
 impl TableList {
     pub fn is_empty(&self) -> bool { self.head == 0 }
+    pub fn count(&self) -> usize {
+        let (mut n, mut at) = (0, self.head);
+        // SAFETY: as in `free`; the list is ours and does not change.
+        while at != 0 { n += 1; at = unsafe { (crate::phys_to_virt(at) as *const usize).read() }; }
+        n
+    }
     /// Free the tables; how many there were. Every CPU must have flushed.
     pub fn free(mut self) -> usize {
         let mut n = 0;
@@ -284,7 +290,9 @@ pub fn tlb_shootdown_all_start() -> FlushTicket {
 
 /// Invalidate `[va, va + pages * 4 KiB)` of the address space rooted at
 /// `root` on every CPU that may cache it — only those (x86-64 tracks which
-/// CPUs have which root loaded). Waits, bounded, for remote completion.
+/// CPUs have which root loaded). Waits, bounded, for remote completion, and
+/// does not say whether it came: before memory is given back, take
+/// [`tlb_flush_range_start`] and its ticket.
 pub fn tlb_flush_range(root: usize, va: usize, pages: usize) {
     if pages == 0 { return; }
     unsafe { arch_tlb_flush_range(root, va, pages); }

@@ -178,13 +178,6 @@ fn alloc_range(st: &mut State, pages: usize) -> Option<usize> {
     None
 }
 
-fn flush_kernel_range(va: usize, pages: usize) {
-    #[cfg(target_arch = "x86_64")]
-    { let _ = (va, pages); crate::paging::tlb_shootdown_kernel(); }
-    #[cfg(not(target_arch = "x86_64"))]
-    { crate::paging::tlb_flush_range(crate::paging::get_kernel_root(), va, pages); }
-}
-
 /// Start the kernel-mapping flush for `[va, va+pages)`; the ticket tracks this flush's own acks.
 fn flush_kernel_start(va: usize, pages: usize) -> crate::paging::FlushTicket {
     #[cfg(target_arch = "x86_64")]
@@ -193,12 +186,14 @@ fn flush_kernel_start(va: usize, pages: usize) -> crate::paging::FlushTicket {
     { crate::paging::tlb_flush_range(crate::paging::get_kernel_root(), va, pages); crate::paging::FlushTicket::EMPTY }
 }
 
-fn unmap_pages(va: usize, pages: usize) {
+/// Take back the first `pages` pages of a range that could not be mapped whole. The range (`all` pages and its guard) can be used
+/// again only if every CPU has acknowledged the flush.
+fn undo_map(va: usize, pages: usize, all: usize) {
     let root = crate::paging::get_kernel_root();
     for i in 0..pages {
         unsafe { crate::paging::unmap_page(root, va + i * PAGE); }
     }
-    flush_kernel_range(va, pages);
+    if pages == 0 || wait_long(&mut flush_kernel_start(va, pages)) { STATE.lock().free.push((va - KVA_BASE, all + 1)); }
 }
 
 /// Put a flushed range (offset, pages incl. guard) on the reuse list, merged with adjacent free ranges.
@@ -230,11 +225,10 @@ fn map_frames(frames: &mut dyn Iterator<Item = u64>, pages: usize, mode: CacheMo
     for i in 0..pages {
         let pa = match frames.next() {
             Some(p) => p,
-            None => { unmap_pages(va, i); STATE.lock().free.push((va - KVA_BASE, pages + 1)); return None; }
+            None => { undo_map(va, i, pages); return None; }
         };
         if !unsafe { crate::paging::map_page(root, va + i * PAGE, pa as usize & !(PAGE - 1), flags) } {
-            unmap_pages(va, i);
-            STATE.lock().free.push((va - KVA_BASE, pages + 1));
+            undo_map(va, i, pages);
             return None;
         }
     }
