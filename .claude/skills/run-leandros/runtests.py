@@ -1223,6 +1223,9 @@ SUITES = {
     # stay far under the 10 ms tick (wakelat limits, smpwaketest). The grep proves the MWAIT driver (not hlt) was active;
     # KVM needs `-overcommit cpu-pm=on` to expose MONITOR/MWAIT (set below if LEANDROS_QEMU_EXTRA is empty).
     "cpuidlepoll": ["/bin/sh -c 'grep -a \"C1 hint\" /proc/cpuidle'", "/bin/wakelat quick", "/bin/smpwaketest", "/bin/polltest"],
+    # The learning governor (teo) on the same forced MWAIT mode: only C1 and C1E exist in a guest, so this proves the
+    # bookkeeping on every idle entry and the wake-ups, not the choice (host tests in arch/x86_64/src/teo.rs do).
+    "cpuidleteo": ["/bin/sh -c 'grep -a \"governor: teo\" /proc/cpuidle && grep -a \"C1 hint\" /proc/cpuidle'", "/bin/wakelat quick", "/bin/smpwaketest", "/bin/polltest"],
     # amdgpu UAPI on the fake device (amdgpu.fake=1; amdfaketest replays the libdrm_amdgpu
     # init/BO/VA/CS/fence ioctl sequence against the values captured from the real GPU).
     "amdfake": ["/bin/amdfaketest"],
@@ -2285,6 +2288,9 @@ def main(argv, _claimed=False):
         cmdline = "cdev.selftest=1"
     if "cpuidlepoll" in suites and cmdline is None:
         cmdline = "idle=mwait cpuidle.force=1 idle.max_latency_us=0"
+        os.environ.setdefault("LEANDROS_QEMU_EXTRA", "-overcommit cpu-pm=on")
+    if "cpuidleteo" in suites and cmdline is None:
+        cmdline = "idle=mwait cpuidle.force=1 cpuidle.governor=teo"
         os.environ.setdefault("LEANDROS_QEMU_EXTRA", "-overcommit cpu-pm=on")
     if "i915fake" in suites and cmdline is None:
         cmdline = "i915.fake=2 i915.kms=1"

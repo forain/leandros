@@ -199,6 +199,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `net.lopoll=`, `net.loshard=`, `net.txresv=`, `net.rxresv=`, `tcp.sack=` | `1`, `0`, `4096`, `4096`, `2` | loopback and socket-path tuning | [networking](../servers/networking.md) |
 | `nvme.queues=N`, `nvme.spin=NS` | auto, `0` | I/O queue pairs; microseconds an MSI-X waiter spins before parking (`0` parks at once) | [drivers](../hardware/drivers.md) |
 | `stop.test_hang=sync` | off | test: a shutdown sleeps for ever before its first sync (suite `wdt`) | [drivers](../hardware/drivers.md) |
+| `idle=hlt\|mwait\|poll`, `cpuidle.max=N\|NAME`, `idle.max_latency_us=N`, `cpuidle.governor=ladder\|teo` | `hlt`, all, no limit, `ladder` | x86_64 idle states (MWAIT: Skylake and Kaby Lake on bare metal); `/proc/cpuidle` shows use and package residency | [arch-x86_64](arch-x86_64.md) |
 | `wdt.user=`, `tryboot.arm=SECS` | on, off | `/dev/watchdog`; arm a kexec trial deadline | [raspberry-pi-5](../hardware/raspberry-pi-5.md) |
 | `panic=SECS` | `0` (Pi 5: `5`) | restart after a panic; `0` stays, negative restarts at once | [boot](#panic-and-fatal-kernel-faults) |
 | `ramlog=PHYS` | `0x0b000000` on the Pi 5, else off | 16 KiB of RAM that keep the last log lines over a restart; `0` = off | below |
