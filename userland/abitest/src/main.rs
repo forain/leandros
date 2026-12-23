@@ -32,6 +32,8 @@ mod nr {
     pub const FCNTL: i64 = 72;
     pub const OPENAT: i64 = 257;
     pub const PRIO_MAX: i64 = 146;
+    pub const IOCTL: i64 = 16;
+    pub const UNSHARE: i64 = 272;
     pub const PRIO_MIN: i64 = 147;
 }
 #[cfg(target_arch = "aarch64")]
@@ -46,6 +48,8 @@ mod nr {
     pub const FCNTL: i64 = 25;
     pub const OPENAT: i64 = 56;
     pub const PRIO_MAX: i64 = 125;
+    pub const IOCTL: i64 = 29;
+    pub const UNSHARE: i64 = 97;
     pub const PRIO_MIN: i64 = 126;
 }
 
@@ -199,6 +203,48 @@ unsafe fn priorities() {
     }
 }
 
+/// An interface ioctl works in the network namespace the socket was made in,
+/// not in the one the caller is in. Leaves the caller in a new namespace: last.
+unsafe fn socket_namespace() {
+    const EPERM: i64 = -1;
+    const SIOCGIFFLAGS: i64 = 0x8913;
+    const SIOCSIFFLAGS: i64 = 0x8914;
+    const CLONE_NEWNET: i64 = 0x4000_0000;
+    let udp = || sc(nr::SOCKET, AF_INET, SOCK_DGRAM, 0, 0, 0);
+    // IFF_UP of `lo`, or the errno.
+    let up = |fd: i64| -> i64 {
+        let mut r = [0u8; 40];
+        r[..2].copy_from_slice(b"lo");
+        let e = sc(nr::IOCTL, fd, SIOCGIFFLAGS, r.as_mut_ptr() as i64, 0, 0);
+        if e != 0 { e } else { (r[16] & 1) as i64 }
+    };
+    let set_up = |fd: i64, on: u8| -> i64 {
+        let mut r = [0u8; 40];
+        r[..2].copy_from_slice(b"lo");
+        r[16] = on;
+        sc(nr::IOCTL, fd, SIOCSIFFLAGS, r.as_mut_ptr() as i64, 0, 0)
+    };
+    let s0 = udp();
+    let first = up(s0);
+    match sc(nr::UNSHARE, CLONE_NEWNET, 0, 0, 0, 0) {
+        EPERM => { printf(b"netns_ioctl: SKIP (not allowed to make a namespace)\n\0".as_ptr()); return; }
+        r => check(b"netns_unshare\0", r, 0),
+    }
+    let s1 = udp();
+    check(b"netns_new_lo_down\0", up(s1), 0);
+    check(b"netns_old_socket\0", up(s0), first);
+    check(b"netns_unshare_2\0", sc(nr::UNSHARE, CLONE_NEWNET, 0, 0, 0, 0), 0);
+    let s2 = udp();
+    check(b"netns_set_up\0", set_up(s1, 1), 0);
+    check(b"netns_set_there\0", up(s1), 1);
+    check(b"netns_not_here\0", up(s2), 0);
+    check(b"netns_set_down\0", set_up(s1, 0), 0);
+    check(b"netns_down_there\0", up(s1), 0);
+    check(b"netns_first_kept\0", up(s0), first);
+    for s in [s0, s1, s2] { sc(nr::CLOSE, s, 0, 0, 0, 0); }
+    check(b"netns_closed\0", up(s1), EBADF);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     sockets();
@@ -206,6 +252,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     prctl();
     fcntl();
     priorities();
+    socket_namespace();
     let n = FAILED;
     printf(b"abitest: %d failed\n\0".as_ptr(), n);
     n
