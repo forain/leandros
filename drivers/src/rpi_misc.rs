@@ -49,8 +49,9 @@ fn map(phys: u64, len: usize) -> Option<usize> {
     mm::kva::ioremap(phys, len, mm::kva::CacheMode::Uncached)
 }
 
+/// The value of `key=`; the last one counts if it is given twice, as in Linux and in `power.rs`.
 fn opt<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
-    cmdline.split_ascii_whitespace().find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
+    cmdline.split_ascii_whitespace().filter_map(|t| t.strip_prefix(key)?.strip_prefix('=')).last()
 }
 
 fn line(f: impl FnOnce(&mut Buf)) {
