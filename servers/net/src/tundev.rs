@@ -106,10 +106,13 @@ pub fn deliver(h: TunHandle, frame: Vec<u8>) {
         let out = if a.pi {
             let et = if a.tap { if frame.len() >= 14 { u16::from_be_bytes([frame[12], frame[13]]) } else { 0 } }
                      else if frame.first().map_or(false, |b| b >> 4 == 6) { 0x86dd } else { 0x0800 };
-            let mut v = alloc::vec![0u8, 0, (et >> 8) as u8, et as u8];
+            let mut v = alloc::vec::Vec::new();
+            if v.try_reserve_exact(4 + frame.len()).is_err() { return; } // no memory: the frame is lost
+            v.extend_from_slice(&[0, 0, (et >> 8) as u8, et as u8]);
             v.extend_from_slice(&frame);
             v
         } else { frame };
+        if t.rq.try_reserve(1).is_err() { return; }
         t.rq.push_back(out);
         t.seq += 1;
         mask |= wake_tag(h);

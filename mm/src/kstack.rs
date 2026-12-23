@@ -25,9 +25,11 @@
 //!   `#DF` on its IST stack, whose report calls [`classify`].
 //!
 //! Mapping cost is paid at allocation only: freed stacks go to a small cache
-//! of still-mapped slots (LIFO, 64 entries); when it fills, half of it is
-//! unmapped with ONE TLB broadcast. A slot whose flush was not acknowledged
-//! by every CPU is never reused (same rule as `kva`).
+//! of still-mapped slots; when it holds 64, a batch of 32 is unmapped with ONE
+//! TLB broadcast. Frames, page tables and slots of a batch are reused
+//! only once every CPU acknowledged that batch's own flush; until then it is
+//! in a fixed table (`Park`) that every CPU can see and wait on. With the
+//! table full nothing is unmapped and the cache grows instead.
 //!
 //! One leaf page table serves the four slots of 2 MiB (a GROUP). When a batch
 //! leaves a group without a mapped slot, its table goes too, with the same
@@ -46,7 +48,6 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering::*};
 extern crate alloc;
-use alloc::vec::Vec;
 use spin::Mutex;
 use crate::paging::PageFlags;
 use crate::kva::{KVA_BASE, KVA_SIZE, KSTACK_RESERVE};
@@ -78,6 +79,16 @@ impl Kind {
 /// Slots below one leaf page table.
 const GROUP: usize = (2 << 20) / SLOT;
 
+/// What a slot is (`State::st`). `phys` is valid in every state but `S_FREE`; the stack is mapped in all but
+/// `S_FREE` and `S_PARKED`.
+const S_FREE: u8 = 0;
+const S_LIVE: u8 = 1;
+/// [`free`] is cleaning it.
+const S_FREEING: u8 = 2;
+const S_CACHED: u8 = 3;
+/// Being unmapped, or unmapped and waiting for its flush.
+const S_PARKED: u8 = 4;
+
 struct State {
     ready: bool,
     /// Every slot from here on was never used.
@@ -86,18 +97,22 @@ struct State {
     /// One bit per slot, set: in use (mapped, or its flush is outstanding). No free slot lies below word `low`.
     used: [u64; MAX_SLOTS / 64],
     low: usize,
-    cache: [u16; CACHE_CAP],
+    /// Normally below `CACHE_CAP`; longer only while the park table is full.
+    cache: [u16; MAX_SLOTS],
     phys: [usize; MAX_SLOTS],
     kind: [u8; MAX_SLOTS],
+    st: [u8; MAX_SLOTS],
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     ready: false, next: 0, ncache: 0,
-    used: [0; MAX_SLOTS / 64], low: 0, cache: [0; CACHE_CAP], phys: [0; MAX_SLOTS], kind: [0; MAX_SLOTS],
+    used: [0; MAX_SLOTS / 64], low: 0, cache: [0; MAX_SLOTS], phys: [0; MAX_SLOTS], kind: [0; MAX_SLOTS],
+    st: [S_FREE; MAX_SLOTS],
 });
 
 impl State {
     fn is_free(&self, i: usize) -> bool { self.used[i / 64] & (1 << (i % 64)) == 0 }
+    fn kind_of(&self, i: usize) -> Kind { if self.kind[i] == Kind::Cpu as u8 { Kind::Cpu } else { Kind::Task } }
     fn take(&mut self, i: usize) { self.used[i / 64] |= 1 << (i % 64); }
     /// Take the lowest free slot. `low` only passes over full words, so the search costs one step per word that filled up since.
     fn take_lowest(&mut self) -> Option<usize> {
@@ -129,7 +144,6 @@ static NO_BLOCKS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 pub fn set_no_blocks(on: bool) { NO_BLOCKS.store(on, Relaxed); }
 static SCATTERED_STACKS: AtomicUsize = AtomicUsize::new(0);
 static TABLES_FREED: AtomicUsize = AtomicUsize::new(0);
-static LEAKED_SLOTS: AtomicUsize = AtomicUsize::new(0); // never incremented any more: unacked batches are parked
 static FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 /// Freed task stacks by depth, 4 KiB buckets (bucket 32 = the whole 128 KiB).
 static HIST: [AtomicUsize; 33] = [const { AtomicUsize::new(0) }; 33];
@@ -305,6 +319,7 @@ pub fn alloc(kind: Kind) -> Option<usize> {
             let last = st.ncache - 1;
             st.cache[i] = st.cache[last];
             st.ncache = last;
+            st.st[idx] = S_LIVE;
             mapped = Some(());
         } else {
             idx = st.take_lowest()?;
@@ -328,6 +343,7 @@ pub fn alloc(kind: Kind) -> Option<usize> {
         let mut st = STATE.lock();
         st.phys[idx] = if phys & SCATTERED != 0 { SCATTERED } else { phys };
         st.kind[idx] = kind as u8;
+        st.st[idx] = S_LIVE;
     }
     let base = stack_base(idx);
     unsafe { (base as *mut u64).write(CANARY); }
@@ -347,9 +363,10 @@ pub fn free(base: usize) -> bool {
     let idx = (base - BASE) / SLOT;
     let kind;
     {
-        let st = STATE.lock();
-        if st.phys[idx] == 0 { return true; } // double free: ignore (never a buddy address)
-        kind = if st.kind[idx] == Kind::Cpu as u8 { Kind::Cpu } else { Kind::Task };
+        let mut st = STATE.lock();
+        if st.st[idx] != S_LIVE { return true; } // double free: ignore (never a buddy address)
+        st.st[idx] = S_FREEING;
+        kind = st.kind_of(idx);
     }
     let d = depth_of(base, kind.size());
     MAX_DEPTH[kind as usize].fetch_max(d, Relaxed);
@@ -364,124 +381,207 @@ pub fn free(base: usize) -> bool {
     }
     FREES[kind as usize].fetch_add(1, Relaxed);
 
-    let mut evict = [0u16; EVICT];
-    let mut n_ev = 0usize;
-    {
+    let full = {
         let mut st = STATE.lock();
         let c = st.ncache;
         st.cache[c] = idx as u16;
         st.ncache = c + 1;
-        if st.ncache >= CACHE_CAP {
-            // Evict the half with the highest slots: the mapped ones gather in the low groups.
-            st.cache.sort_unstable();
-            evict.copy_from_slice(&st.cache[CACHE_CAP - EVICT..]);
-            st.ncache = CACHE_CAP - EVICT;
-            n_ev = EVICT;
-        }
-    }
-    if n_ev != 0 { evict_batch(&evict[..n_ev]); }
+        st.st[idx] = S_CACHED;
+        st.ncache >= CACHE_CAP
+    };
+    if full { evict(); }
     true
 }
 
-/// What a batch gives back after its flush: a slot (`usize::MAX`: none) and memory (`phys` 0: none; `None`: one page).
-type Part = (usize, usize, Option<Kind>); // (idx, phys, kind of stack)
-fn release(&(idx, phys, kind): &Part) {
-    match kind { Some(k) => free_mem(phys, k), None if phys != 0 => crate::buddy::free(phys, 0), None => {} }
-    if idx != usize::MAX { give_back_idx(idx); }
-}
+// ---- stacks behind a flush not every CPU has acknowledged yet ----
+//
+// Neither the frames nor the tables nor the VA slots of a batch are reused before the batch's OWN ticket completes (acks latch, so a
+// later poll succeeds). The table is fixed: this code runs when memory is short. A batch stays in it while CPUs wait
+// for it, so every CPU that needs memory finds it; it is released under the table's lock, so whoever has the lock sees
+// its frames either parked or free. Lock order: PARK, then STATE, then the buddy's own locks.
 
-/// Slots unmapped by a flush that not every CPU acknowledged in time: neither the frames nor the VA
-/// slots are reused until THIS flush's ticket completes (acks latch, so a later poll succeeds).
-struct Parked { t: crate::paging::FlushTicket, slots: Vec<Part> }
-static PARKED: Mutex<Vec<Parked>> = Mutex::new(Vec::new());
+/// Most batches in flight: 16 x 32 x 128 KiB = 64 MiB.
+const BATCHES: usize = 16;
+
+struct Batch {
+    t: crate::paging::FlushTicket,
+    /// Start order (the oldest is waited for first).
+    seq: u64,
+    n: usize,
+    slots: [u16; EVICT],
+    /// Page tables that went with it.
+    ntables: usize,
+    tables: [Table; EVICT],
+    /// Claimed by an eviction that has not started its flush yet: `t` says nothing.
+    reserved: bool,
+}
+/// A leaf page table no slot needs any more. `phys` 0: there was none. `taken`: the free slots of its group (one bit each) that are
+/// kept back with it, so that nobody maps there before the flush is confirmed.
+#[derive(Clone, Copy)]
+struct Table { phys: usize, group: u16, taken: u8 }
+const NO_TABLE: Table = Table { phys: 0, group: 0, taken: 0 };
+struct Park { b: [Batch; BATCHES], seq: u64 }
+static PARK: Mutex<Park> = Mutex::new(Park {
+    b: [const { Batch { t: crate::paging::FlushTicket::EMPTY, seq: 0, n: 0, slots: [0; EVICT], ntables: 0, tables: [NO_TABLE; EVICT], reserved: false } }; BATCHES], seq: 0,
+});
+/// Batches with a started flush, and their slots.
 static PARKED_LEN: AtomicUsize = AtomicUsize::new(0);
 static PARKED_SLOTS: AtomicUsize = AtomicUsize::new(0);
+/// Evictions not done because the table was full (the stacks stayed in the cache).
+static PARK_FULL: AtomicUsize = AtomicUsize::new(0);
+
+/// Test knob: every ticket looks unacknowledged.
+static HOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_hold_parked(on: bool) { HOLD.store(on, Relaxed); }
 
 /// Stack slots currently parked behind an unacked shootdown.
 pub fn parked() -> usize { PARKED_SLOTS.load(Relaxed) }
+/// The batches another CPU finds in the table right now.
+pub fn parked_batches() -> usize { PARK.lock().b.iter().filter(|b| b.n != 0).count() }
+/// Mapped stacks waiting to be used again.
+pub fn cached() -> usize { STATE.lock().ncache }
+/// Does `phys` lie in a parked stack? (tests)
+pub fn is_parked_frame(phys: usize) -> bool {
+    let st = STATE.lock();
+    (0..st.next).filter(|&i| st.st[i] == S_PARKED).any(|i| {
+        let mut p = st.phys[i];
+        if p & SCATTERED == 0 { return phys >= p && phys < p + st.kind_of(i).size(); }
+        p &= !SCATTERED;
+        // The pages stay linked until they are freed, under the lock held here.
+        while p != 0 {
+            if phys & !(PAGE - 1) == p { return true; }
+            p = unsafe { (crate::phys_to_virt(p) as *const usize).read() };
+        }
+        false
+    })
+}
 
-/// Release parked batches whose flush completed. `wait`: bounded wait for the others (call with no
-/// lock held; used before OOM). Cheap when nothing is parked.
-pub fn drain(wait: bool) {
-    if PARKED_LEN.load(Relaxed) == 0 { return; }
-    let list = core::mem::take(&mut *PARKED.lock());
-    PARKED_LEN.fetch_sub(list.len(), Relaxed);
-    let mut keep = Vec::new();
-    let mut timed_out = false;
-    for mut p in list {
-        let done = if wait && !timed_out { crate::paging::flush_wait(&mut p.t) } else { crate::paging::flush_poll(&mut p.t) };
-        if done {
-            p.slots.iter().for_each(release);
-            PARKED_SLOTS.fetch_sub(p.slots.len(), Relaxed);
-        } else { timed_out = true; keep.push(p); }
-    }
-    if !keep.is_empty() {
-        PARKED_LEN.fetch_add(keep.len(), Relaxed);
-        let mut g = PARKED.lock();
-        keep.append(&mut g);
-        *g = keep;
+/// Records in use at most: 1/64 of RAM, at least 2.
+pub fn max_batches() -> usize {
+    (crate::buddy::total_pages() / 64 / (EVICT * TASK_SIZE / PAGE)).clamp(2, BATCHES)
+}
+
+/// Release every batch whose flush completed. `st_try`: only if STATE is free too (a caller that may hold it).
+fn release_done(p: &mut Park, st_try: bool) {
+    if HOLD.load(Relaxed) { return; }
+    for b in p.b.iter_mut() {
+        if b.n == 0 || b.reserved || !crate::paging::flush_poll(&mut b.t) { continue; }
+        let mut st = if st_try { match STATE.try_lock() { Some(s) => s, None => return } } else { STATE.lock() };
+        for t in &b.tables[..b.ntables] {
+            if t.phys != 0 { crate::buddy::free(t.phys, 0); }
+            for k in (0..GROUP).filter(|k| t.taken & (1 << k) != 0) { st.give_back(t.group as usize * GROUP + k); }
+        }
+        for &i in &b.slots[..b.n] {
+            let i = i as usize;
+            free_mem(st.phys[i], st.kind_of(i));
+            st.phys[i] = 0;
+            st.st[i] = S_FREE;
+            st.give_back(i);
+        }
+        PARKED_SLOTS.fetch_sub(b.n, Relaxed);
+        PARKED_LEN.fetch_sub(1, Relaxed);
+        (b.n, b.ntables) = (0, 0);
     }
 }
 
-fn evict_batch(idxs: &[u16]) {
-    let mut phys = [(0usize, 0usize); EVICT];
-    {
-        let mut st = STATE.lock();
-        for (k, &i) in idxs.iter().enumerate() {
-            let i = i as usize;
-            phys[k] = (st.phys[i], st.kind[i] as usize);
-            st.phys[i] = 0;
-        }
-    }
-    let kind_of = |k: usize| if k == Kind::Cpu as usize { Kind::Cpu } else { Kind::Task };
-    for (k, &i) in idxs.iter().enumerate() {
-        phys[k].0 = unmap_slot(i as usize, phys[k].0, kind_of(phys[k].1));
-    }
-    // Groups with no mapped slot left. Their free slots are taken until the flush is confirmed, so nobody maps there meanwhile.
-    let mut taken = [0u16; EVICT * (GROUP - 1)];
-    let mut n_taken = 0;
-    let mut groups = [0u16; EVICT];
-    let mut n_groups = 0;
-    {
-        let mut st = STATE.lock();
-        for &i in idxs {
-            let g = i as usize / GROUP;
-            if groups[..n_groups].contains(&(g as u16)) { continue; }
-            let slots = g * GROUP..(g + 1) * GROUP;
-            if !slots.clone().all(|s| st.is_free(s) || idxs.contains(&(s as u16))) { continue; }
-            for s in slots {
-                if st.is_free(s) { st.take(s); taken[n_taken] = s as u16; n_taken += 1; }
+/// Release parked batches whose flush completed. `wait`: bounded wait for the others, the oldest first, until one wait
+/// times out (call with no lock held; used before a user allocation is refused). Cheap when nothing is parked.
+pub fn drain(wait: bool) {
+    if PARKED_LEN.load(Relaxed) == 0 { return; }
+    // One more round than there are records: others may park meanwhile.
+    for _ in 0..=BATCHES {
+        let mut t = {
+            let mut p = PARK.lock();
+            release_done(&mut p, false);
+            if !wait { return; }
+            match p.b.iter().filter(|b| b.n != 0 && !b.reserved).min_by_key(|b| b.seq) {
+                Some(b) => crate::paging::FlushTicket { mask: b.t.mask, root: b.t.root, gens: b.t.gens },
+                None => break,
             }
-            groups[n_groups] = g as u16;
-            n_groups += 1;
+        };
+        if HOLD.load(Relaxed) || !crate::paging::flush_wait(&mut t) { break; }
+    }
+    // The table was full for a while: the cache holds more than it should.
+    if STATE.lock().ncache >= CACHE_CAP { evict(); }
+}
+
+/// [`drain`] for a kernel allocation about to fail: no wait, and nothing if a lock is taken (perhaps by the caller).
+/// True if there was something to look at.
+pub fn try_drain() -> bool {
+    if PARKED_LEN.load(Relaxed) == 0 { return false; }
+    let Some(mut p) = PARK.try_lock() else { return false };
+    release_done(&mut p, true);
+    true
+}
+
+/// Unmap the `EVICT` cached stacks with the highest slots with one flush: the mapped ones gather in the low groups. The batch is in
+/// the table before anybody waits for it.
+fn evict() {
+    let rec = {
+        let mut p = PARK.lock();
+        release_done(&mut p, false);
+        match p.b[..max_batches()].iter().position(|b| b.n == 0 && !b.reserved) {
+            Some(i) => { p.b[i].reserved = true; i }
+            // Not unmapped, so nothing to wait for: these stacks are used again as they are.
+            None => { PARK_FULL.fetch_add(1, Relaxed); return; }
+        }
+    };
+    let mut slots = [0u16; EVICT];
+    let mut mem = [(0usize, Kind::Task); EVICT];
+    let took = {
+        let mut st = STATE.lock();
+        let c = st.ncache;
+        if c < CACHE_CAP { false } else {
+            st.cache[..c].select_nth_unstable(c - EVICT);
+            slots.copy_from_slice(&st.cache[c - EVICT..c]);
+            st.ncache = c - EVICT;
+            for (k, &i) in slots.iter().enumerate() {
+                let i = i as usize;
+                st.st[i] = S_PARKED;
+                mem[k] = (st.phys[i], st.kind_of(i));
+            }
+            true
+        }
+    };
+    if !took { PARK.lock().b[rec].reserved = false; return; } // another CPU was faster
+    for (k, &i) in slots.iter().enumerate() { mem[k].0 = unmap_slot(i as usize, mem[k].0, mem[k].1); }
+    // Groups with no mapped slot left. Their free slots are taken until the flush is confirmed, so nobody maps there meanwhile.
+    let (mut tables, mut ntables) = ([NO_TABLE; EVICT], 0);
+    {
+        let mut st = STATE.lock();
+        for (k, &i) in slots.iter().enumerate() {
+            st.phys[i as usize] = mem[k].0;
+            let group = i / GROUP as u16;
+            if tables[..ntables].iter().any(|t| t.group == group) { continue; }
+            let first = group as usize * GROUP;
+            if !(first..first + GROUP).all(|s| st.is_free(s) || slots.contains(&(s as u16))) { continue; }
+            let mut taken = 0u8;
+            for k in 0..GROUP { if st.is_free(first + k) { st.take(first + k); taken |= 1 << k; } }
+            tables[ntables] = Table { phys: 0, group, taken };
+            ntables += 1;
         }
     }
-    let mut tables = [0usize; EVICT];
     let root = crate::paging::get_kernel_root();
-    for k in 0..n_groups {
-        tables[k] = crate::paging::unlink_leaf_table(root, BASE + groups[k] as usize * GROUP * SLOT).unwrap_or(0);
+    for t in &mut tables[..ntables] {
+        t.phys = crate::paging::unlink_leaf_table(root, BASE + t.group as usize * GROUP * SLOT).unwrap_or(0);
     }
-    TABLES_FREED.fetch_add(tables.iter().filter(|&&t| t != 0).count(), Relaxed);
+    TABLES_FREED.fetch_add(tables.iter().filter(|t| t.phys != 0).count(), Relaxed);
+    EVICTIONS.fetch_add(EVICT, Relaxed);
     // One flush for the whole batch, reaching EVERY online CPU (a CPU idling
     // or reaping on the kernel CR3 may have probed these stacks). Acked is decided from THIS flush's
     // own ticket, never from a global counter.
-    let mut t = crate::paging::tlb_shootdown_kernel_start();
-    let acked = crate::paging::flush_wait(&mut t);
-    EVICTIONS.fetch_add(idxs.len(), Relaxed);
-    // Tables first: a slot that is free again may get a new one at once.
-    let parts = || tables[..n_groups].iter().map(|&t| (usize::MAX, t, None))
-        .chain(idxs.iter().enumerate().map(|(k, &i)| (i as usize, phys[k].0, Some(kind_of(phys[k].1)))))
-        .chain(taken[..n_taken].iter().map(|&s| (s as usize, 0, None)));
-    if acked {
-        parts().for_each(|p| release(&p));
-        drain(false);
-    } else {
-        // A remote TLB may still hold the stacks: park them until this ticket completes.
-        let slots: Vec<Part> = parts().collect();
-        PARKED_SLOTS.fetch_add(slots.len(), Relaxed);
+    let t = crate::paging::tlb_shootdown_kernel_start();
+    let mut mine = crate::paging::FlushTicket { mask: t.mask, root: t.root, gens: t.gens };
+    {
+        let mut p = PARK.lock();
+        p.seq += 1;
+        let seq = p.seq;
+        p.b[rec] = Batch { t, seq, n: EVICT, slots, ntables, tables, reserved: false };
+        PARKED_SLOTS.fetch_add(EVICT, Relaxed);
         PARKED_LEN.fetch_add(1, Relaxed);
-        PARKED.lock().push(Parked { t, slots });
     }
+    if !HOLD.load(Relaxed) { let _ = crate::paging::flush_wait(&mut mine); }
+    release_done(&mut PARK.lock(), false);
 }
 
 /// A boot/AP CPU stack of [`CPU_SIZE`]: guarded if the region is up, else a
@@ -549,7 +649,7 @@ pub fn max_depths() -> (usize, usize) {
     let mut m = [MAX_DEPTH[0].load(Relaxed), MAX_DEPTH[1].load(Relaxed)];
     let st = STATE.lock();
     for i in 0..st.next {
-        if st.phys[i] == 0 { continue; }
+        if st.st[i] == S_FREE || st.st[i] == S_PARKED { continue; } // not mapped
         let k = st.kind[i] as usize;
         let kind = if k == 1 { Kind::Cpu } else { Kind::Task };
         m[k] = m[k].max(depth_of(stack_base(i), kind.size()));
@@ -581,7 +681,7 @@ pub fn tables_freed() -> usize { TABLES_FREED.load(Relaxed) }
 pub fn counts() -> (usize, usize, usize, usize) {
     let st = STATE.lock();
     let mut c = [0usize; 2];
-    for i in 0..st.next { if st.phys[i] != 0 { c[st.kind[i] as usize] += 1; } }
+    for i in 0..st.next { if st.st[i] != S_FREE && st.st[i] != S_PARKED { c[st.kind[i] as usize] += 1; } }
     let cached = st.ncache;
     (c[0].saturating_sub(st.cache[..cached].iter().filter(|&&i| st.kind[i as usize] == 0).count()),
      c[1].saturating_sub(st.cache[..cached].iter().filter(|&&i| st.kind[i as usize] == 1).count()),
@@ -610,8 +710,8 @@ pub fn render(out: &mut alloc::string::String) {
     let _ = writeln!(out, "tables_unused {}", unused);
     let _ = writeln!(out, "tables_freed {}", TABLES_FREED.load(Relaxed));
     let _ = writeln!(out, "scattered_stacks {}", SCATTERED_STACKS.load(Relaxed));
-    let _ = writeln!(out, "leaked_slots {}", LEAKED_SLOTS.load(Relaxed));
     let _ = writeln!(out, "parked_slots {}", PARKED_SLOTS.load(Relaxed));
+    let _ = writeln!(out, "park_table_full {}", PARK_FULL.load(Relaxed));
     let _ = writeln!(out, "unguarded_fallbacks {}", FALLBACKS.load(Relaxed));
     let _ = writeln!(out, "trace {}", TRACE.load(Relaxed) as u8);
     let _ = write!(out, "depth_hist_4k");

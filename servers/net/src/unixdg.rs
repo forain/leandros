@@ -454,6 +454,7 @@ pub(super) fn sendmsg(pid: u32, fd: usize, e: SockEntry, msghdr_ptr: usize, syn:
     }
     let data = match gather_iovs(iov_ptr, iovcnt, one, |t| t <= UNIX_DGRAM_MAX) { Ok(d) => d, Err(er) => return err_reply(er) };
     let mut batch: Vec<XferFd> = Vec::new();
+    if batch.try_reserve_exact(nfd).is_err() { return err_reply(-12); }
     for i in 0..nfd {
         match xfer_export(pid, fd_nums[i] as usize) {
             Some(tf) => batch.push(tf),

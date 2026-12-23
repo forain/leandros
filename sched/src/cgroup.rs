@@ -91,6 +91,20 @@ static DEAD_SYS_NS: [AtomicU64; CG_MAX] = [Z64; CG_MAX];
 static STAT_USER_NS: [AtomicU64; CG_MAX] = [Z64; CG_MAX];
 static STAT_SYS_NS: [AtomicU64; CG_MAX] = [Z64; CG_MAX];
 
+/// `memory.oom.group`: the OOM killer ends all processes of the cgroup together.
+static OOM_GROUP: [AtomicU8; CG_MAX] = [Z8; CG_MAX];
+pub fn set_oom_group(cg: CgId, on: bool) { OOM_GROUP[cg as usize % CG_MAX].store(on as u8, Release) }
+
+/// The highest cgroup from `cg` up to `top` that has `memory.oom.group` set.
+pub fn oom_group_of(cg: CgId, top: CgId) -> Option<CgId> {
+    let (mut a, mut found) = (cg, None);
+    loop {
+        if OOM_GROUP[a as usize % CG_MAX].load(Acquire) != 0 { found = Some(a); }
+        if a == top || a == 0 { return found; }
+        a = parent(a);
+    }
+}
+
 struct CgTree {
     names: Vec<String>,
     owner: Vec<(u32, u32)>,
@@ -272,7 +286,7 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32, forget: fn(CgId))
         a = parent(a);
     }
     for i in 1..CG_MAX {
-        if ALIVE[i].compare_exchange(0, 2, SeqCst, Relaxed).is_ok() {
+        if mm::memcg::node_idle(i as CgId) && ALIVE[i].compare_exchange(0, 2, SeqCst, Relaxed).is_ok() {
             core::sync::atomic::fence(SeqCst);
             if USERS[i].load(SeqCst) != 0 { ALIVE[i].store(0, Release); continue; }
             PARENT[i].store(parent_cg, Release);
@@ -294,6 +308,8 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32, forget: fn(CgId))
             STAT_USER_NS[i].store(0, Release);
             STAT_SYS_NS[i].store(0, Release);
             crate::cgcpu::reset(i as CgId);
+            OOM_GROUP[i].store(0, Release);
+            mm::memcg::node_new(i as CgId, parent_cg);
             GEN[i].fetch_add(1, AcqRel);
             t.names[i] = own;
             t.owner[i] = (uid, gid);
@@ -319,6 +335,14 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32, forget: fn(CgId))
 /// Its accumulated CPU time moves to the parent. `forget`: as for [`create`], before the number can be given to another.
 pub fn remove(cg: CgId, forget: fn(CgId)) -> isize {
     if cg == 0 { return E_INVAL; }
+    // Until the node is free again a kill waits: nobody else would finish the removal.
+    crate::ksync::must_finish_begin();
+    let r = remove_node(cg);
+    crate::ksync::must_finish_end();
+    r
+}
+
+fn remove_node(cg: CgId) -> isize {
     let mut t = TREE.lock();
     init_tree(&mut t);
     if !alive(cg) { return E_NODEV; }
@@ -331,6 +355,10 @@ pub fn remove(cg: CgId, forget: fn(CgId)) -> isize {
     }
     ALIVE[cg as usize].store(2, Release);
     drop(rq);
+    // State 2 keeps the node and, as its child, the parent from going away or being reused meanwhile.
+    drop(t);
+    mm::memcg::node_gone(cg);
+    let mut t = TREE.lock();
     let p = parent(cg);
     DEAD_USER_NS[p as usize].fetch_add(DEAD_USER_NS[cg as usize].load(Acquire), AcqRel);
     DEAD_SYS_NS[p as usize].fetch_add(DEAD_SYS_NS[cg as usize].load(Acquire), AcqRel);
@@ -489,7 +517,7 @@ pub fn kill_subtree(cg: CgId) {
     let mut ids = [0u32; 128];
     let mut after = 1;
     loop {
-        let n = next_tgids_in(cg, true, after, &mut ids);
+        let n = next_tgids_below(cg, after, &mut ids);
         if n == 0 { break; }
         for &t in &ids[..n] {
             // The process that was listed, not one that got its number since.
@@ -590,15 +618,17 @@ pub fn subtree_tgids(cg: CgId) -> Vec<u32> {
 /// Tgids directly in `cg` (the content of its `cgroup.procs`).
 /// The lowest ids above `after`, sorted, as many as `out` takes; 0 = no more. No memory is needed under the task table lock,
 /// and a list that changes between calls still gives every process that stays in the cgroup once.
-pub fn next_tgids(cg: CgId, after: u32, out: &mut [u32]) -> usize { next_tgids_in(cg, false, after, out) }
-/// The same for the whole subtree of `cg` when `sub`.
-fn next_tgids_in(cg: CgId, sub: bool, after: u32, out: &mut [u32]) -> usize {
+pub fn next_tgids(cg: CgId, after: u32, out: &mut [u32]) -> usize { next_tgids_if(|c| c == cg, after, out) }
+/// [`next_tgids`] of `cg` and everything below it.
+pub fn next_tgids_below(cg: CgId, after: u32, out: &mut [u32]) -> usize { next_tgids_if(|c| in_subtree(c, cg), after, out) }
+
+fn next_tgids_if(member: impl Fn(CgId) -> bool, after: u32, out: &mut [u32]) -> usize {
     let (mut n, mut cut) = (0usize, u32::MAX);
     {
         let rq = crate::RUN_QUEUE.lock();
         for i in rq.live_slots() {
             let Some(t) = rq.get(i) else { continue };
-            if t.tgid <= after || t.tgid >= cut || !(t.cgroup == cg || sub && in_subtree(t.cgroup, cg)) { continue; }
+            if !member(t.cgroup) || t.tgid <= after || t.tgid >= cut { continue; }
             if n > 0 && out[n - 1] == t.tgid { continue; } // threads of one process often follow each other
             if n == out.len() {
                 n = sort_dedup(out);

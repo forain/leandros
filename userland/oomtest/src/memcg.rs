@@ -1,0 +1,240 @@
+//! `oomtest memcg` (runtests suite `memcg`, booted with memcg=1): memory.max of a cgroup v2 hierarchy. Every expected value is
+//! Linux behaviour: memory.current follows what the processes touch, the limit ends a process of the cgroup and nobody else,
+//! the limit of a parent counts for its children, a moved process leaves its charge behind, memory.oom.group ends all.
+
+use crate::{errno, fork, kmem, mmap, munmap, reap, signaled, _exit};
+use std::fs;
+
+const ROOT: &str = "/sys/fs/cgroup";
+const MIB: usize = 1 << 20;
+
+fn put(f: &str, v: &str) -> Result<(), String> { fs::write(f, v).map_err(|e| format!("write {v:?} to {f}: {e}")) }
+fn num(f: &str) -> i64 { fs::read_to_string(f).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(-1) }
+fn event(cg: &str, name: &str) -> i64 {
+    fs::read_to_string(format!("{cg}/memory.events")).unwrap_or_default().lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok()).unwrap_or(-1)
+}
+
+fn touch(mib: usize) -> *mut u8 {
+    let p = unsafe { mmap(std::ptr::null_mut(), mib * MIB, 3, 0x22, -1, 0) };
+    if p as isize == -1 { unsafe { _exit(20) } }
+    for o in (0..mib * MIB).step_by(4096) { unsafe { p.add(o).write_volatile(1); } }
+    p
+}
+
+/// A cgroup directory, removed at the end of the test (its processes have ended by then).
+struct Cg(String);
+impl Cg {
+    fn new(parent: &str, name: &str) -> Result<Cg, String> {
+        put(&format!("{parent}/cgroup.subtree_control"), "+memory")?;
+        let d = format!("{parent}/{name}");
+        let _ = fs::remove_dir(&d);
+        fs::create_dir(&d).map_err(|e| format!("mkdir {d}: {e}"))?;
+        Ok(Cg(d))
+    }
+    fn f(&self, n: &str) -> String { format!("{}/{n}", self.0) }
+    fn current(&self) -> i64 { num(&self.f("memory.current")) }
+    /// Run `f` in a child that is a member of this cgroup; its exit code is what `f` returns.
+    fn child(&self, f: impl FnOnce() -> i32) -> i32 {
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            if put(&self.f("cgroup.procs"), "0").is_err() { unsafe { _exit(21) } }
+            let r = f();
+            unsafe { _exit(r) }
+        }
+        pid
+    }
+    /// memory.current once it is at most `most` bytes, or after two seconds.
+    fn settled(&self, most: i64) -> i64 {
+        for _ in 0..200 { if self.current() <= most { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        self.current()
+    }
+}
+impl Drop for Cg {
+    fn drop(&mut self) {
+        for _ in 0..200 { if fs::remove_dir(&self.0).is_ok() { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+    }
+}
+
+fn want(ok: bool, what: impl FnOnce() -> String) -> Result<(), String> { if ok { Ok(()) } else { Err(what()) } }
+const M: i64 = MIB as i64;
+
+fn counts() -> Result<(), String> {
+    let g = Cg::new(ROOT, "oomt1")?;
+    let me = g.f("memory.current");
+    let st = reap(g.child(|| {
+        let base = num(&me);
+        let p = touch(16);
+        let full = num(&me);
+        unsafe { munmap(p, 16 * MIB); }
+        let after = num(&me);
+        if full - base < 16 * M || full - base > 18 * M { return 1; }
+        if after - base > M { return 2; }
+        0
+    }));
+    want(st == 0, || format!("status {st:#x} (1: 16 MiB touched are not in memory.current, 2: they stay after munmap)"))?;
+    want(num(&g.f("memory.peak")) >= 16 * M, || "memory.peak below what was touched".into())?;
+    let left = g.settled(0);
+    want(left == 0, || format!("{left} bytes charged after the last process ended"))
+}
+
+fn limit_kills() -> Result<(), String> {
+    let g = Cg::new(ROOT, "oomt2")?;
+    put(&g.f("memory.max"), "32M")?;
+    want(num(&g.f("memory.max")) == 32 * M, || "memory.max does not read back".into())?;
+    let kills = |k: &crate::Kmem| k.ctr.get("oom_kills").copied().unwrap_or(0);
+    let global = kills(&kmem());
+    let st = reap(g.child(|| { touch(24); 0 }));
+    want(st == 0, || format!("24 MiB under a limit of 32 MiB: status {st:#x}"))?;
+    let st = reap(g.child(|| { touch(64); 0 }));
+    want(signaled(st) == Some(9), || format!("64 MiB under a limit of 32 MiB: status {st:#x}, wanted SIGKILL"))?;
+    // The same through the kernel: read(2) into memory that was never touched.
+    let st = reap(g.child(|| {
+        let p = unsafe { mmap(std::ptr::null_mut(), 64 * MIB, 3, 0x22, -1, 0) };
+        let buf = unsafe { std::slice::from_raw_parts_mut(p, 64 * MIB) };
+        use std::io::Read;
+        let _ = fs::File::open("/dev/zero").and_then(|mut f| f.read_exact(buf));
+        0
+    }));
+    want(signaled(st) == Some(9), || format!("read of 64 MiB from /dev/zero: status {st:#x}, wanted SIGKILL"))?;
+    let (max, oom, killed) = (event(&g.0, "max"), event(&g.0, "oom"), event(&g.0, "oom_kill"));
+    want(max >= 2 && oom >= 2 && killed == 2, || format!("memory.events max {max} oom {oom} oom_kill {killed}, wanted oom_kill 2"))?;
+    let now = kills(&kmem());
+    want(now == global, || format!("{} kills for the whole machine", now - global))?;
+    want(num(&g.f("memory.peak")) <= 34 * M, || format!("memory.peak {} above the limit", num(&g.f("memory.peak"))))
+}
+
+fn parent_limit() -> Result<(), String> {
+    let p = Cg::new(ROOT, "oomt3")?;
+    put(&p.f("memory.max"), "32M")?;
+    let c = Cg::new(&p.0, "sub")?;
+    want(fs::read_to_string(c.f("memory.max")).unwrap_or_default().trim() == "max", || "memory.max of a new cgroup".into())?;
+    let st = reap(c.child(|| { touch(64); 0 }));
+    want(signaled(st) == Some(9), || format!("limit of the parent: status {st:#x}, wanted SIGKILL"))?;
+    want(event(&p.0, "oom") >= 1 && event(&c.0, "oom_kill") == 1, || "events: the parent met its limit, the child lost a process".into())
+}
+
+fn moved() -> Result<(), String> {
+    let g = Cg::new(ROOT, "oomt4")?;
+    let cur = g.f("memory.current");
+    let st = reap(g.child(|| {
+        touch(8);
+        if put(&format!("{ROOT}/cgroup.procs"), "0").is_err() { return 1; }
+        if num(&cur) < 8 * M { return 2; }
+        // New memory belongs to the cgroup the process is in now.
+        let was = num(&cur);
+        touch(8);
+        if num(&cur) > was + M { 3 } else { 0 }
+    }));
+    want(st == 0, || format!("status {st:#x} (2: the charge left with the process, 3: new pages still charged)"))?;
+    let left = g.settled(0);
+    want(left == 0, || format!("{left} bytes charged after exit"))
+}
+
+fn group() -> Result<(), String> {
+    let g = Cg::new(ROOT, "oomt5")?;
+    put(&g.f("memory.max"), "32M")?;
+    put(&g.f("memory.oom.group"), "1")?;
+    let idle = g.child(|| loop { std::thread::sleep(std::time::Duration::from_secs(1)); });
+    let st = reap(g.child(|| { touch(64); 0 }));
+    want(signaled(st) == Some(9), || format!("the large process: status {st:#x}"))?;
+    let st = reap(idle);
+    want(signaled(st) == Some(9), || format!("the other process of the group: status {st:#x}"))
+}
+
+/// A process of the cgroup `dir` touches `mib` MiB of private memory and ends; one it forked shares the pages, but has left for
+/// the root cgroup. That one ends when the returned pipe is closed.
+fn shared_outside(dir: &str, mib: usize) -> Result<[i32; 2], String> {
+    let mut fds = [0i32; 2];
+    if unsafe { crate::pipe(fds.as_mut_ptr()) } != 0 { return Err(format!("pipe: errno {}", errno())); }
+    let path = dir.strip_prefix(ROOT).unwrap_or(dir);
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        if put(&format!("{dir}/cgroup.procs"), "0").is_err() { unsafe { _exit(21) } }
+        touch(mib);
+        let k = unsafe { fork() };
+        if k < 0 { unsafe { _exit(22) } }
+        if k == 0 {
+            let left = put(&format!("{ROOT}/cgroup.procs"), "0").is_ok();
+            let mut b = 0u8;
+            unsafe { crate::close(fds[1]); if left { crate::read(fds[0], &mut b, 1); } _exit(0) }
+        }
+        // End only when the other one has left the cgroup.
+        while fs::read_to_string(format!("/proc/{k}/cgroup")).map_or(false, |t| t.contains(path)) { std::thread::yield_now(); }
+        unsafe { _exit(0) }
+    }
+    let st = reap(pid);
+    if st != 0 { let_go(fds); return Err(format!("status {st:#x} of the process that shares its memory")); }
+    Ok(fds)
+}
+fn let_go(fds: [i32; 2]) { unsafe { crate::close(fds[0]); crate::close(fds[1]); } }
+
+/// rmdir while a process outside still shares pages that were charged to the cgroup.
+fn removed() -> Result<(), String> {
+    let p = Cg::new(ROOT, "oomt6")?;
+    let c = Cg::new(&p.0, "sub")?;
+    let fds = shared_outside(&c.0, 8)?;
+    let shared = c.current();
+    want(shared >= 7 * M, || format!("{shared} bytes charged while a process shares 8 MiB"))?;
+    drop(c);
+    let up = p.current();
+    let_go(fds);
+    want(up >= 7 * M, || format!("the parent holds {up} bytes after rmdir of the child"))?;
+    let left = p.settled(0);
+    want(left == 0, || format!("{left} bytes charged after the last user ended"))
+}
+
+/// A process ends, by itself or by SIGKILL, while one of its threads removes a cgroup that still has pages: the cgroup is there
+/// or it is gone, and a parent whose children are gone can be removed.
+fn removal_cut() -> Result<(), String> {
+    let p = Cg::new(ROOT, "oomt7")?;
+    put(&p.f("cgroup.subtree_control"), "+memory")?;
+    let d = p.f("sub");
+    let mut cut = 0;
+    for i in 0..150u64 {
+        fs::create_dir(&d).map_err(|e| format!("round {i}: mkdir {d}: {e}"))?;
+        let fds = shared_outside(&d, 1).map_err(|e| format!("round {i}: {e}"))?;
+        let held = num(&format!("{d}/memory.current"));
+        want(held >= M, || format!("round {i}: {held} bytes charged while a process outside shares 1 MiB"))?;
+        let by_kill = i % 2 == 1;
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            let dir = d.clone();
+            let going = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let g = going.clone();
+            std::thread::spawn(move || {
+                g.store(true, std::sync::atomic::Ordering::Release);
+                let _ = fs::remove_dir(&dir);
+            });
+            while !going.load(std::sync::atomic::Ordering::Acquire) { std::hint::spin_loop(); }
+            let t = std::time::Instant::now();
+            while t.elapsed() < std::time::Duration::from_micros(i * 40) { std::hint::spin_loop(); }
+            unsafe { if by_kill { crate::kill(std::process::id() as i32, 9); } _exit(0) }
+        }
+        let st = reap(pid);
+        want(if by_kill { signaled(st) == Some(9) } else { st == 0 }, || format!("round {i}: status {st:#x} of the process that ends"))?;
+        if fs::metadata(&d).is_ok() { cut += 1; fs::remove_dir(&d).map_err(|e| format!("round {i}: rmdir {d}: {e}"))?; }
+        // Removed by the one or the other: the pages are the parent's now, and it gets rid of them.
+        let up = p.current();
+        want(up >= M, || format!("round {i}: the parent holds {up} bytes after the removal"))?;
+        let_go(fds);
+        let left = p.settled(0);
+        want(left == 0, || format!("round {i}: {left} bytes charged after the last user ended"))?;
+    }
+    println!("memcg_removal_cut: the end came before the removal in {cut} of 150 rounds");
+    // A child that is neither there nor gone would keep its parent.
+    fs::remove_dir(&p.0).map_err(|e| format!("rmdir of the parent: {e}"))
+}
+
+pub fn run() -> u32 {
+    if !std::path::Path::new(ROOT).join("cgroup.controllers").exists() { return crate::fail("memcg", format!("no cgroup2 at {ROOT}")); }
+    if !fs::read_to_string("/proc/cmdline").unwrap_or_default().split_whitespace().any(|w| w == "memcg=1") {
+        return crate::fail("memcg", "needs a boot with memcg=1".into());
+    }
+    let mut bad = 0;
+    for (name, f) in [("memcg_counts", counts as fn() -> Result<(), String>), ("memcg_limit_kills", limit_kills), ("memcg_parent_limit", parent_limit),
+                      ("memcg_moved", moved), ("memcg_group", group), ("memcg_removed", removed), ("memcg_removal_cut", removal_cut)] {
+        bad += match f() { Ok(()) => crate::pass(name, String::new()), Err(e) => crate::fail(name, e) };
+    }
+    bad
+}

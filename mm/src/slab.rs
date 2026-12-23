@@ -85,9 +85,16 @@ impl Cache {
     }
 
     /// Slice a freshly-allocated buddy page into `obj_size` chunks and push
-    /// them onto the free list.  Returns `false` on OOM.
+    /// them onto the free list.  Returns `false` on OOM, and when only the last part of the reserve is left (`dip`).
     #[inline(never)]
     fn refill(&mut self) -> bool {
+        if buddy::kernel_low() { return false; }
+        self.refill_low()
+    }
+
+    /// [`Cache::refill`] that may take the last page.
+    #[inline(never)]
+    fn refill_low(&mut self) -> bool {
         match buddy::alloc(0) {
             Some(p) => { self.refill_with(p); true }
             None    => false,
@@ -393,7 +400,7 @@ pub fn init() {
     INUSE.store(virt, Ordering::Release);
 }
 
-/// Allocate `size` bytes.  Returns `None` on OOM.
+/// Allocate `size` bytes, from the last part of the reserve too.  Returns `None` on OOM.
 ///
 /// For `size == 0` a dangling non-null pointer is returned (matches the
 /// Rust allocator contract for zero-sized types).
@@ -401,6 +408,11 @@ pub fn alloc(size: usize) -> Option<*mut u8> {
     if size == 0 {
         return Some(core::ptr::NonNull::dangling().as_ptr());
     }
+    alloc_gated(size).or_else(|| dip(size))
+}
+
+/// [`alloc`] that leaves the last part of the reserve alone ([`buddy::kernel_low`]).
+fn alloc_gated(size: usize) -> Option<*mut u8> {
     let r = alloc_inner(size);
     if r.is_some() { account(size, 1); }
     r
@@ -409,6 +421,23 @@ pub fn alloc(size: usize) -> Option<*mut u8> {
 #[inline(always)]
 fn alloc_class(idx: usize) -> Option<*mut u8> { mag_alloc(idx).or_else(|| CACHES.lock().0[idx].alloc()) }
 
+/// Allocate `size` bytes without regard to the reserve: for callers that cannot wait, and for those that waited in vain.
+#[cold]
+#[inline(never)]
+fn dip(size: usize) -> Option<*mut u8> {
+    let r = match size_class_idx(size) {
+        Some(idx) => {
+            let mut g = CACHES.lock();
+            let c = &mut g.0[idx];
+            if c.free_head == 0 && !c.refill_low() { return None; }
+            c.alloc()
+        }
+        None => buddy::alloc(pages_to_order(size.div_ceil(PAGE_SIZE))?).map(|p| crate::phys_to_virt(p) as *mut u8),
+    };
+    if r.is_some() { account(size, 1); SLOW_DIPS.fetch_add(1, Ordering::Relaxed); }
+    r
+}
+
 fn alloc_inner(size: usize) -> Option<*mut u8> {
     match size_class_idx(size) {
         Some(idx) => alloc_class(idx),
@@ -416,6 +445,7 @@ fn alloc_inner(size: usize) -> Option<*mut u8> {
             // Larger than the biggest class: round up to pages, use buddy.
             let pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
             let order = pages_to_order(pages)?; // None → OOM (too large)
+            if buddy::kernel_low() { return None; }
             buddy::alloc(order).map(|p| crate::phys_to_virt(p) as *mut u8)
         }
     }
@@ -426,7 +456,15 @@ fn alloc_inner(size: usize) -> Option<*mut u8> {
 pub fn try_alloc(size: usize) -> Option<*mut u8> {
     if size == 0 { return Some(core::ptr::NonNull::dangling().as_ptr()); }
     let idx = size_class_idx(size)?;
-    let r = match mag_alloc(idx) { Some(p) => Some(p), None => CACHES.try_lock()?.0[idx].alloc() };
+    let r = match mag_alloc(idx) {
+        Some(p) => Some(p),
+        None => {
+            let mut g = CACHES.try_lock()?;
+            let c = &mut g.0[idx];
+            if c.free_head == 0 && !c.refill_low() { return None; }
+            c.alloc()
+        }
+    };
     if r.is_some() { account(size, 1); }
     r
 }
@@ -494,7 +532,7 @@ unsafe impl core::alloc::GlobalAlloc for SlabAllocator {
 /// for a contiguous block before that; then the slow path.
 #[inline(never)]
 fn alloc_large(layout: core::alloc::Layout) -> *mut u8 {
-    try_large(layout).or_else(|| alloc(layout.size())).unwrap_or_else(|| slow_path(layout.size(), layout.align() <= PAGE_SIZE))
+    try_large(layout).or_else(|| alloc_gated(layout.size())).unwrap_or_else(|| slow_path(layout.size(), layout.align() <= PAGE_SIZE))
 }
 
 fn try_large(layout: core::alloc::Layout) -> Option<*mut u8> {
@@ -502,7 +540,7 @@ fn try_large(layout: core::alloc::Layout) -> Option<*mut u8> {
     let order = pages_to_order(size.div_ceil(PAGE_SIZE))?;
     // Injected failures and probes of the slow path are about contiguous blocks (except the ones for this path).
     let kf = crate::kfail::large(order);
-    if kf == crate::kfail::Large::Contiguous { return None; }
+    if kf == crate::kfail::Large::Contiguous || buddy::kernel_low() { return None; }
     if kf == crate::kfail::Large::Usual {
         if let Some(p) = buddy::try_alloc(order) {
             account(size, 1);
@@ -511,6 +549,17 @@ fn try_large(layout: core::alloc::Layout) -> Option<*mut u8> {
     }
     if layout.align() > PAGE_SIZE { return None; }
     crate::vheap::alloc(size)
+}
+
+/// The slow path's last look at the reserve: [`dip`], then single pages where they will do.
+#[cold]
+#[inline(never)]
+fn dip_large(size: usize, order: usize, scatter: bool) -> Option<*mut u8> { dip(size).or_else(|| scattered(size, order, scatter)) }
+
+#[cold]
+#[inline(never)]
+fn scattered(size: usize, order: usize, scatter: bool) -> Option<*mut u8> {
+    if scatter && order > 0 && crate::kfail::large(order) != crate::kfail::Large::Contiguous { crate::vheap::alloc(size) } else { None }
 }
 
 /// May the running task wait for memory or for other CPUs? (`false` before the scheduler runs.)
@@ -576,6 +625,18 @@ pub struct SlowHooks {
     /// Entering (true) / leaving (false) code that must run to completion even if the task's group is killed.
     pub hold: fn(bool),
     pub now_ns: fn() -> u64,
+    /// The running task may use the last part of the reserve without waiting (`sched::kalloc_may_dip`).
+    pub may_dip: fn() -> bool,
+    /// The running task is being killed (`sched::signal::fatal_signal_pending`).
+    pub dying: fn() -> bool,
+}
+
+/// Is the running task being killed? What it still allocates it needs to reach its end.
+#[cold]
+pub(crate) fn task_dying() -> bool {
+    let h = SLOW_HOOKS.load(Ordering::Acquire);
+    // SAFETY: set once, to a static.
+    !h.is_null() && !crate::atomic_pool::in_irq_context() && unsafe { ((*h).dying)() }
 }
 
 static SLOW_HOOKS: core::sync::atomic::AtomicPtr<SlowHooks> = core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
@@ -601,12 +662,13 @@ static SLOW_ENTERED: AtomicUsize = AtomicUsize::new(0);
 static SLOW_RETRIES: AtomicUsize = AtomicUsize::new(0);
 static SLOW_RECOVERED: AtomicUsize = AtomicUsize::new(0);
 static SLOW_NULL: AtomicUsize = AtomicUsize::new(0);
-/// `[entered, retry rounds, recovered, null returned, refused: the context may not wait]` since boot.
-/// Counted in the slow path only.
-pub fn slow_stats() -> [usize; 5] {
+static SLOW_DIPS: AtomicUsize = AtomicUsize::new(0);
+/// `[entered, retry rounds, recovered, null returned, refused: the context may not wait, served from the last part of the
+/// reserve]` since boot. Counted in the slow path only.
+pub fn slow_stats() -> [usize; 6] {
     [SLOW_ENTERED.load(Ordering::Relaxed), SLOW_RETRIES.load(Ordering::Relaxed),
      SLOW_RECOVERED.load(Ordering::Relaxed), SLOW_NULL.load(Ordering::Relaxed),
-     SLOW_ATOMIC.load(Ordering::Relaxed)]
+     SLOW_ATOMIC.load(Ordering::Relaxed), SLOW_DIPS.load(Ordering::Relaxed)]
 }
 
 enum Enter { Marked(usize), Nested, Full }
@@ -632,13 +694,18 @@ fn slow_path(size: usize, scatter: bool) -> *mut u8 {
         return if order <= COSTLY_ORDER { crate::kfail::let_through(|| alloc(size)).unwrap_or(null) } else { null };
     }
     let h = SLOW_HOOKS.load(Ordering::Acquire);
-    if h.is_null() { return null; }
+    if h.is_null() { return dip_large(size, order, scatter).unwrap_or(null); }
     let h = unsafe { &*h };
-    if SLOW_OFF.load(Ordering::Relaxed) { return null; }
+    if SLOW_OFF.load(Ordering::Relaxed) { return dip_large(size, order, scatter).unwrap_or(null); }
+    // Who cannot wait, or gives memory back when it gets some, has the last part of the reserve.
+    let can_wait = (h.can_wait)();
+    if !can_wait || (h.may_dip)() || (order <= COSTLY_ORDER && nofail::pool_of(h).is_some()) {
+        if let Some(p) = dip_large(size, order, scatter) { return p; }
+    }
     // A task inside a nofail scope (lane nofailmm): small requests are served from its pool and wait instead of failing.
     if order <= COSTLY_ORDER {
         if let Some(pool) = nofail::pool_of(h) {
-            if !(h.can_wait)() {
+            if !can_wait {
                 // May not sleep: the pool only (no reclaim, no wait).
                 return match nofail::serve(size, order, pool) { Some(p) => p, None => { SLOW_ATOMIC.fetch_add(1, Ordering::Relaxed); null } };
             }
@@ -650,9 +717,9 @@ fn slow_path(size: usize, scatter: bool) -> *mut u8 {
         }
     }
     // Atomic context (including hard IRQ, whose atomic-pool attempt already happened): no waiting.
-    if !(h.can_wait)() { SLOW_ATOMIC.fetch_add(1, Ordering::Relaxed); return null; }
+    if !can_wait { SLOW_ATOMIC.fetch_add(1, Ordering::Relaxed); return null; }
     let id = (h.task_id)();
-    if id == 0 { return null; }
+    if id == 0 { return dip_large(size, order, scatter).unwrap_or(null); }
     (h.hold)(true);
     let p = slow_wait(size, order, id, h, None, scatter);
     (h.hold)(false);
@@ -666,9 +733,8 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
     let want = (4usize << order).max(64);
     let reclaim = || { crate::vheap::purge(true); crate::vmm::drain_deferred_pages(true); crate::pagecache::emergency_reclaim(want); mag_drain_all(); };
     // After a reclaim: a contiguous block, else the single pages it freed.
-    let again = || alloc(size).or_else(|| {
-        if scatter && order > 0 && crate::kfail::large(order) != crate::kfail::Large::Contiguous { crate::vheap::alloc(size) } else { None }
-    });
+    let again = || alloc_gated(size).or_else(|| if crate::buddy::kernel_low() { None } else { scattered(size, order, scatter) });
+    let low = || dip_large(size, order, scatter);
     let t0 = (h.now_ns)();
     let late = || (h.now_ns)().saturating_sub(t0) >= SLOW_LIMIT_NS;
     let slot = loop {
@@ -677,15 +743,16 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
             // Nested allocation made by the slow path itself: one reclaim, one retry, no loop.
             Enter::Nested => {
                 reclaim();
-                if let Some(p) = again() { return p; }
+                if let Some(p) = again().or_else(low) { return p; }
                 return pool.and_then(|pl| nofail::serve(size, order, pl)).unwrap_or(null);
             }
             // SLOW_SLOTS tasks already wait (and kill): wait behind them without judging.
             Enter::Full => {
                 reclaim();
                 if let Some(p) = again() { return p; }
+                if pool.is_some() { if let Some(p) = low() { return p; } }
                 if let Some(p) = pool.and_then(|pl| nofail::serve(size, order, pl)) { return p; }
-                if pool.is_none() && late() { return null; }
+                if pool.is_none() && late() { return low().unwrap_or(null); }
                 (h.pause)();
             }
         }
@@ -699,7 +766,7 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
         let mut last_log = t0;
         loop {
             reclaim();
-            if let Some(p) = again() { res = p; break; }
+            if let Some(p) = again().or_else(low) { res = p; break; }
             if let Some(p) = nofail::serve(size, order, pl) { res = p; break; }
             if !waited { waited = true; nofail::WAITS.fetch_add(1, Ordering::Relaxed); nofail::set_waiting(id, true); }
             SLOW_RETRIES.fetch_add(1, Ordering::Relaxed);
@@ -751,6 +818,8 @@ fn slow_wait(size: usize, order: usize, id: usize, h: &SlowHooks, pool: Option<&
         }
     }
     IN_SLOW[slot].store(0, Ordering::Release);
+    // Waiting did not help: rather the last pages than a caller without an error path stopping the machine.
+    if res.is_null() { if let Some(p) = low() { res = p; } }
     if res.is_null() { SLOW_NULL.fetch_add(1, Ordering::Relaxed); } else { SLOW_RECOVERED.fetch_add(1, Ordering::Relaxed); }
     res
 }

@@ -1934,6 +1934,8 @@ pub extern "C" fn kernel_main(boot_info_addr: usize) -> ! {
         mm::kfail::set_tgid_hook(|| sched::current_tgid() as u32);
         mm::kfail::ENABLED.store(true, Ordering::Relaxed);
     }
+    // `kalloc.kill=1` (default off): a failed allocation without an error path ends the process, not the machine, where that is safe.
+    sched::oom::set_kalloc_kill(cmdline_knob("kalloc.kill").map_or(false, |v| v == "1"));
     mm::vmm::set_fault_around(
         cmdline_knob("mm.fawin").and_then(|v| v.parse().ok()).unwrap_or(16),
         cmdline_knob("mm.faalign").map_or(false, |v| v != "0"));
@@ -2553,6 +2555,52 @@ static FATAL_CPU: AtomicUsize = AtomicUsize::new(0);
 /// How often that CPU came here: the report itself may fault.
 static FATAL_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
+/// Is this the panic of `alloc`'s error handler ("memory allocation of N bytes failed")? Looks at the start of the message only.
+fn is_alloc_failure(info: &core::panic::PanicInfo) -> bool {
+    use core::fmt::Write;
+    const HEAD: &[u8] = b"memory allocation of ";
+    struct Head { n: usize, same: bool }
+    impl Write for Head {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for &b in s.as_bytes() {
+                if self.n == HEAD.len() { return Err(core::fmt::Error); } // enough seen
+                self.same &= HEAD[self.n] == b;
+                self.n += 1;
+            }
+            Ok(())
+        }
+    }
+    let mut h = Head { n: 0, same: true };
+    let _ = write!(h, "{}", info.message());
+    h.same && h.n == HEAD.len()
+}
+
+/// `kalloc.kill=1`: end the current process instead of the machine if that is safe (`sched::oom::kill_current_for_kalloc`);
+/// returns if not. The call path goes to the log first: this is the place that needs an error path. Only for a context
+/// that may sleep: no spin lock is held, the console's among them.
+#[cold]
+#[inline(never)]
+fn nomem_or_kill(info: &core::panic::PanicInfo) {
+    if !sched::oom::kalloc_kill_on() { return; }
+    klog_alloc_failure(info);
+    sched::oom::kill_current_for_kalloc();
+}
+
+/// One line for a failed allocation: message and call path (addresses).
+fn klog_alloc_failure(info: &core::panic::PanicInfo) {
+    use core::fmt::Write;
+    struct Out;
+    impl Write for Out { fn write_str(&mut self, s: &str) -> core::fmt::Result { serial_print_str(s); Ok(()) } }
+    let mut bt = [0u64; 12];
+    #[cfg(target_arch = "x86_64")]
+    let n = arch_x86_64::idt::panic_backtrace(&mut bt);
+    #[cfg(target_arch = "aarch64")]
+    let n = arch_aarch64::exception::panic_backtrace(&mut bt);
+    let _ = write!(Out, "\nkalloc: {}, bt:", info.message());
+    for a in &bt[..n] { let _ = write!(Out, " {:016x}", a); }
+    serial_print_str("\n");
+}
+
 /// Mask interrupts (a timer IRQ must not park this CPU before the report is out) and claim the report. Returns how many
 /// claims this CPU made: 1 = go on, more = the report failed. Any other CPU is parked here (Linux: `panic_smp_self_stop`);
 /// it counts as stopped. Works on an exception stack and before the per-CPU block is set up.
@@ -2760,8 +2808,15 @@ pub extern "C" fn print_backtrace(bt: *const u64, n: usize) {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    // A failed heap allocation: why it could not wait for memory, asked before anything here changes the answer. It says
+    // whether the call site must take an error (a lock is held) or memory really ran out.
+    let nomem = is_alloc_failure(info);
+    let why = if nomem { sched::irqctx::sleep_forbidden_reason() } else { None };
+    if nomem && why.is_none() && FATAL_CPU.load(Ordering::Acquire) == 0 { nomem_or_kill(info); }
     // A panic while panicking prints a fixed string; one on a second CPU parks it. Nothing below is re-entrant.
     if fatal_claim() > 1 { fatal_nested(None); }
+    // SAFETY: only the claiming CPU comes here, once; the report runs after it on the same CPU.
+    unsafe { FATAL_NOMEM = nomem.then_some(why); }
     FATAL_CTX.store(info as *const _ as usize, Ordering::Relaxed);
     FATAL_REPORT.store(report_panic as *const () as usize, Ordering::Relaxed);
     fatal_stop();
@@ -2770,6 +2825,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     fatal_first_report();
     fatal_finish()
 }
+
+/// The panic is that of a failed heap allocation; inside, why it could not wait for memory (None: it could).
+static mut FATAL_NOMEM: Option<Option<&'static str>> = None;
 
 /// `ctx` is the `PanicInfo`.
 extern "C" fn report_panic(ctx: *const ()) {
@@ -2795,6 +2853,14 @@ extern "C" fn report_panic(ctx: *const ()) {
         let bytes = &buf.b[..buf.n];
         let s = match core::str::from_utf8(bytes) { Ok(s) => s, Err(e) => core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or("") };
         serial_print_str(s);
+    }
+    if let Some(nomem_why) = unsafe { FATAL_NOMEM } {
+        serial_print_str("\nFree pages: ");
+        print_number(mm::buddy::free_pages() as u32);
+        serial_print_str(" of ");
+        print_number(mm::buddy::total_pages() as u32);
+        serial_print_str(", could not wait for memory: ");
+        serial_print_str(nomem_why.unwrap_or("it could; the wait ended without memory or the block was too large"));
     }
     if let Some(loc) = info.location() {
         serial_print_str("\nLocation: ");

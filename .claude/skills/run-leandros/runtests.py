@@ -86,6 +86,8 @@ Options:
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
                              vheap    host:vheaptest.py alone (ktest=vheap: heap blocks made of scattered pages; opt-in)
                              kvalow   host:kvalowtest.py alone (ktest=kvalow: kva page tables under memory pressure with an unmap parked; opt-in)
+                             vmatable host:vmatabletest.py alone (ktest=vmatable: the VMA table and its index against a page model; opt-in)
+                             tlbpark  host:tlbparktest.py alone (ktest=tlbpark: kernel stacks behind a late TLB flush stay visible and bounded; opt-in)
                              kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
                              tlback   host:tlbacktest.py alone (ktest=tlback: the TLB-flush ack runs with IRQs masked; opt-in)
                              kstackrace host:kstackracetest.py alone (ktest=kstackrace: concurrent kstack allocs into fresh 2 MiB regions; opt-in)
@@ -508,6 +510,8 @@ ALONENEW = [
                 "host:kstackguardtest.py",
                 "host:kmodflushtest.py",
                 "host:kstackracetest.py",
+                "host:vmatabletest.py",
+                "host:tlbparktest.py",
                 "host:tlbacktest.py",
                 "host:kvalowtest.py",
                 "host:vheaptest.py",
@@ -899,6 +903,7 @@ SUITES = {
     "podsmoke": ["host:podsmoketest.py"],
     "memfd": ["/bin/memfdtest"],
     "memfdbench": ["/bin/memfdbench"],
+    "tablebench": ["/bin/fdmaxtest tablebench"],  # timing, no gate: fork, unshare and exec with 20 and 10000 descriptors (null, sockets)
     # Root podman on the default bridge network (needs LEANDROS_IMAGE_ARCHIVE image).
     "podbridge": ["host:podbridgetest.py"],
     # podman pause/unpause freeze and resume a container (needs LEANDROS_IMAGE_ARCHIVE image).
@@ -920,6 +925,7 @@ SUITES = {
     "mnt": ["/bin/mnttest", "grep -q tmpfs /proc/filesystems && grep -q xfs /proc/filesystems && grep -q nodev /proc/filesystems && ! grep -q ext2 /proc/filesystems"],
     # FUSE on fscore::serve (lane fuse1): hello daemon + the counting/hostile daemon.
     "fuse": ["/bin/fusetest"],
+    "fuseoom": ["/bin/fusetest oom"],  # writes to a FUSE write-back mount while another process holds all memory (1G guest)
     # tmpfs on fscore (lane memfs): generic cases always, the memfs-only ones unless the kernel runs tmpfs.memfs=0 (memfs is the default; --cmdline tmpfs.memfs=0 exercises the pool path).
     "memfs": ["/bin/memfstest"],
     "nsrun": ["/bin/mnttest nsrun"],
@@ -1071,9 +1077,9 @@ SUITES = {
     # lane pidwrap: kernel.pid_max sysctl, pid wrap to 300, no live pid/pgid/sid reuse, EAGAIN when full, clone3 set_tid.
     "pidwrap": ["/bin/pidwraptest"],
     # lane procmem: memory exhaustion in a small guest (fork bomb, mmap hog, thread bomb) must fail with ENOMEM or an OOM kill, never panic.
-    "oomtest": ["/bin/oomtest"],
+    "oomtest": ["/bin/oomtest part1", "/bin/oomtest part2", "/bin/oomtest part3", "/bin/oomtest part4"],  # all cases of a plain run; in one command they need more than 300 s on a Pi 5
+    "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait", "/bin/oomtest tmpfs_pwrite", "/bin/oomtest tmpfs_wait_ops"],  # lane bufwait: fast
     "oomtables": ["/bin/oomtest sparse_tables"],  # kernel tables of large mappings count for their process (1G guest)
-    "oomfloor": ["/bin/oomtest tmpfs_floor_a", "/bin/oomtest tmpfs_floor_b", "/bin/oomtest tmpfs_wait", "/bin/oomtest tmpfs_pwrite"],  # lane bufwait: fast
     "wrbench": ["/bin/oomtest wrbench"],  # lane bufwait perf gate: buffered write MB/s (tmpfs, f2fs), no pressure
     "oomkheap": ["/bin/oomtest kheap_pressure"],  # lane kallocpol: kernel-heap OOM with a hog holding the rest (1G guest, like oomtest)
     "oomkfrag": ["/bin/oomtest kfrag"],  # lane kpanic78k: fragmented memory + kernel heap pressure: socket table growth, big /proc reads, poll, exec, mmap answer data or ENOMEM, no panic  # NAMED ONLY (not in the default oomtest set): the worker still often dies of SIGSEGV when its map passes 340 MiB (87040 pages): the PageVec chunk table then needs more than one contiguous page = card oomaudit-l3-l7 (L6)
@@ -1103,7 +1109,11 @@ SUITES = {
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
     "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
-    "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites", "/bin/pcachetest truncrace", "/bin/memfstest"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
+    # Discovery, not a gate: every allocation of the corpus fails once, with no list of known sites; a site without an error path ends
+    # its process (KFAIL-KILLED), one under a spin lock still stops the kernel. Alone in its boot (knobs set below).
+    "oomkfailkill": ["/bin/oomtest kfail"],
+    "memcg": ["/bin/oomtest memcg", "/bin/cgtest"],  # memory.max of a cgroup, booted with memcg=1 (set below); cgtest again with accounting on
+    "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites", "/bin/pcachetest truncrace", "/bin/memfstest", "/bin/fdmaxtest"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
     "oomklog": ["/bin/oomtest klog"],  # /proc/klog: content at 40/100/300 KiB of log, no 64 KiB+ heap request, ENOMEM not panic (mm.failinj=1)
     "portalshot": ["host:portalshottest.py"],
     "appstream": ["host:appstreamtest.py"],
@@ -1210,6 +1220,9 @@ SUITES = {
     "kvalow": ["host:kvalowtest.py"],  # lane tlbfix: ktest=kvalow, kva page tables under memory pressure with an unmap parked. Opt-in.
     "kmodflush": ["host:kmodflushtest.py"],  # lane tlbfix: ktest=kmodflush, module window unmap from a process root reaches CPUs idling on the kernel root. Opt-in.
     "tlback": ["host:tlbacktest.py"],  # lane tlbfix: ktest=tlback, the TLB-flush ack runs with IRQs masked (x86_64). Opt-in.
+    "vmatable": ["host:vmatabletest.py"],  # ktest=vmatable, the VMA table and its index against a page model. Opt-in.
+    "vmascale": ["/bin/memtest vmascale"],  # cost of mmap+munmap with 25 000 mappings; mprotect pieces join again (also in plain memtest)
+    "tlbpark": ["host:tlbparktest.py"],  # ktest=tlbpark, kernel stacks parked behind held TLB flushes. Opt-in.
     "kstackrace": ["host:kstackracetest.py"],  # lane kstackrace: ktest=kstackrace, concurrent first map of a fresh kstack region. Opt-in.
     "ksync": ["host:ksynctest.py"],
     "irqctx": ["host:irqctxtest.py"],  # ktest=irqctx: sleep-context checks, the OOM pick and nofail scopes. Also in regress.
@@ -2177,6 +2190,7 @@ SMALL_RAM = {
     "oomfloor": "1G",
     "oomtables": "1G",
     "oomkheap": "1G",
+    "fuseoom": "1G",
     "oomkfrag": "1G",
     "oomkfragrep": "1G",
     "oomkscatter": "1G",
@@ -2352,6 +2366,8 @@ def main(argv, _claimed=False):
     if cmdline is None:
         cmdline = " ".join(dict.fromkeys(k for n, k in (("oomfail", "mm.failinj=1"), ("oomfail", "kmem.failinj=1"), ("oomklog", "mm.failinj=1"), ("oomkfail", "kmem.failinj=1"), ("oomkslow", "kmem.failinj=1"), ("oomkscatter", "kmem.failinj=1"), ("oomsig", "kmem.failinj=1"), ("socknomem", "kmem.failinj=1"), ("procseq", "kmem.failinj=1"), ("ckbuf", "kmem.failinj=1"), ("mntgrow", "kmem.failinj=1")) if n in suites)) or None
     if "oomknofail" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1"]))
+    if "memcg" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["memcg=1"]))
+    if "oomkfailkill" in suites: cmdline = " ".join(dict.fromkeys((cmdline or "").split() + ["kmem.failinj=1", "kalloc.kill=1", "kfail.noknown=1"]))
     if "tasktabinj" in suites and cmdline is None:
         cmdline = "tasktab.failgrow=100"  # alone only (case tasktab refuses a boot with it); 64 failures pass unseen (mapped headroom), the rest are EAGAINs
     if "pidnszap" in suites and cmdline is None:

@@ -42,9 +42,11 @@ pub const PGBUSY: usize = 16;
 pub const DEFER: usize = 17;
 /// A list of the frames an unmap takes out cannot grow (`vmm::Gone`).
 pub const UNMAP_LIST: usize = 18;
-pub const NSITES: usize = 19;
+/// Descriptor tables: a chunk or the list of chunks, the lists fork and unshare make of a table, and the socket and epoll tables.
+pub const FDTAB: usize = 19;
+pub const NSITES: usize = 20;
 const NAMES: [&[u8]; NSITES] = [b"pagevec", b"fork", b"written", b"split", b"bounce", b"heap", b"f2fstail", b"f2fstailio",
-                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"uaccess", b"pgbusy", b"defer", b"unmaplist"];
+                                b"faultwin", b"epoll", b"epollkids", b"netlisten", b"netudp", b"f2fswb", b"blkbatch", b"uaccess", b"pgbusy", b"defer", b"unmaplist", b"fdtab"];
 /// The sites that count and fail when no site is named: the mm allocations. The others are armed by name only.
 pub const ALL: usize = (1 << F2FS_TAIL) - 1;
 

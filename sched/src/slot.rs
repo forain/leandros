@@ -139,6 +139,8 @@ pub struct SchedSlot {
     /// Block-device reads this thread issued (`note_block_read`): what tells
     /// a major fault from a page-cache hit.
     pub io_rd: AtomicU64,
+    /// The cgroup whose memory limit refused this thread a page (`mm::memcg`), until the fault has dealt with it; 0 = none.
+    pub mem_refused: AtomicU32,
     /// sched_setaffinity mask mirror (CPU i = bit i; 0 = every CPU).
     pub aff: AtomicU64,
     /// The thread's epoll snapshot (lane percpu2; was `Task::ep_cache`
@@ -583,6 +585,7 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.cg_cpu0.store(0, Ordering::Relaxed);
     s.cg_sys0.store(0, Ordering::Relaxed);
     for c in [&s.nvcsw, &s.nivcsw, &s.minflt, &s.majflt, &s.io_rd] { c.store(0, Ordering::Relaxed); }
+    s.mem_refused.store(0, Ordering::Relaxed);
     s.lm_full.store(0, Ordering::Relaxed);
     s.state.store(state_code(t.state), Ordering::Release);
     s.ready_since.store(crate::monotonic_ns(), Ordering::Relaxed);

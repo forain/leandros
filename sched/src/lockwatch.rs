@@ -665,6 +665,10 @@ impl<T, const ID: u8> TrackedMutex<T, ID> {
         Self { id: 0, inner: spin::Mutex::new(value) }
     }
 
+    /// The value of a lock nobody else can reach yet.
+    #[inline(always)]
+    pub fn get_mut(&mut self) -> &mut T { self.inner.get_mut() }
+
     #[inline(always)]
     fn lock_id(&self) -> u8 { if ID != 0 { ID } else { self.id } }
 

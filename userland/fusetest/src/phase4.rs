@@ -209,6 +209,67 @@ unsafe fn daemon4(fd: i32, wb: bool) -> ! {
     }
 }
 
+/// A number of /proc/kmemstat ("name value" lines), -1 if it cannot be read.
+unsafe fn kmemstat(name: &[u8]) -> i64 {
+    static mut T: [u8; 16384] = [0; 16384];
+    let t = &mut *(&raw mut T);
+    let n = slurp(b"/proc/kmemstat\0", t);
+    if n <= 0 { return -1; }
+    for l in t[..n as usize].split(|&c| c == b'\n') {
+        if l.len() > name.len() && l.starts_with(name) && l[name.len()] == b' ' {
+            let mut i = name.len() + 1;
+            return num_at(l, &mut i) as i64;
+        }
+    }
+    -1
+}
+
+/// `fusetest oom` (runtests suite "fuseoom", 1G guest): 64 MiB are written to a file of a write-back mount, and synced, while
+/// another process holds all memory but 8 MiB. Every write has to land: by writing back and reclaiming, or, when that gives
+/// nothing, by waiting for the OOM killer to stop the holder. Never ENOMEM, and no deadlock with the daemon.
+pub unsafe fn oom_write() -> i32 {
+    let Some(pb) = mount4(MB, true, 0) else { verdict(b"fuseoom_mount", false); return 1 };
+    let (rsv, mut fds) = (kmemstat(b"reserve_pages"), [0i32; 2]);
+    if rsv < 0 || pipe(fds.as_mut_ptr()) != 0 { verdict(b"fuseoom_setup", false); kill_child(pb); return 1; }
+    let hog = fork();
+    if hog == 0 {
+        close(fds[0]);
+        loop {
+            let free = kmemstat(b"free_pages");
+            if free >= 0 && free <= rsv + 2048 { break; }
+            let p = mmap(core::ptr::null_mut(), 1 << 20, 3, 0x22, -1, 0);
+            if p as isize == -1 { break; }
+            let mut o = 0; while o < 1 << 20 { p.cast::<u8>().add(o).write_volatile(1); o += 4096; }
+        }
+        write(fds[1], b"h".as_ptr(), 1);
+        loop { usleep(1_000_000); }
+    }
+    close(fds[1]);
+    let mut b = [0u8; 1];
+    let held = read(fds[0], b.as_mut_ptr(), 1) == 1;
+    close(fds[0]);
+    static BLOCK: [u8; 65536] = [0x3c; 65536];
+    let f = open_in(MB, b"big", O_RDWR);
+    let (mut done, mut e) = (0usize, 0);
+    while f >= 0 && done < 64 << 20 {
+        let n = write(f, BLOCK.as_ptr(), BLOCK.len());
+        if n != BLOCK.len() as isize { e = get_errno(); break; }
+        done += BLOCK.len();
+    }
+    let s = syscall1(nr4::FSYNC, f as usize);
+    let mut st = 0;
+    let killed = wait4(hog, &mut st, 1, core::ptr::null_mut()) == hog;
+    if !killed { kill_child(hog); }
+    say(b"  fuseoom: KiB="); num((done >> 10) as i64); say(b" errno="); num(e as i64); say(b" fsync="); num(s as i64);
+    say(if killed { b" holder stopped by the OOM killer\n" } else { b" holder still there\n" });
+    let ok = held && f >= 0 && done == 64 << 20 && s == 0;
+    verdict(b"fuseoom_writes_land", ok);
+    if f >= 0 { close(f); }
+    umount2(b"/tmp/fusemnt4b\0".as_ptr(), 0);
+    kill_child(pb);
+    if ok { 0 } else { 1 }
+}
+
 // ── test helpers ─────────────────────────────────────────────────────────────
 
 fn pth(buf: &mut [u8; 80], mnt: &[u8], name: &[u8]) -> *const u8 {

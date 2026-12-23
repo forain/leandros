@@ -24,9 +24,10 @@ fn cstr<'a>(p: u64) -> &'a [u8] {
 fn put(dst: u64, src: &[u8]) -> bool {
     src.is_empty() || unsafe { sched::uaccess::copy_raw(dst as *mut u8, src.as_ptr(), src.len()) } == 0
 }
-fn get(src: u64, n: usize) -> Option<Vec<u8>> {
-    let mut v = alloc::vec![0u8; n];
-    if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Some(v) } else { None }
+/// `n` bytes of the caller at `src`, or `-errno` (ENOMEM, EFAULT).
+fn get(src: u64, n: usize) -> Result<Vec<u8>, i32> {
+    let mut v = crate::try_zeroed(n).ok_or(-12)?;
+    if n == 0 || unsafe { sched::uaccess::copy_raw(v.as_mut_ptr(), src as *const u8, n) } == 0 { Ok(v) } else { Err(-14) }
 }
 fn nul(name: &[u8]) -> Vec<u8> { let mut v = name.to_vec(); v.push(0); v }
 fn e(r: i32) -> Message { reply(r as i64) }
@@ -212,7 +213,7 @@ fn run(ci: usize, prefix: &str, msg: &Message, c: &Cr, looked: &mut Vec<u64>) ->
             let mut done = 0usize;
             while done < count {
                 let n = (count - done).min(maxw(ci));
-                let Some(data) = get(a(1) + done as u64, n) else { return Err(e(-14)) };
+                let data = get(a(1) + done as u64, n).map_err(e)?;
                 let mut wi = [0u8; 40];
                 wi[0..8].copy_from_slice(&fh.to_le_bytes());
                 wi[8..16].copy_from_slice(&pos.to_le_bytes());
@@ -422,7 +423,7 @@ fn xattr(ci: usize, prefix: &str, msg: &Message, c: &Cr, looked: &mut Vec<u64>) 
         VFS_SETXATTR | VFS_LSETXATTR | VFS_FSETXATTR => {
             let name = cstr(a(1)).to_vec();
             let size = a(3) as usize;
-            let Some(val) = get(a(2), size) else { return Err(e(-14)) };
+            let val = get(a(2), size).map_err(e)?;
             let mut h = [0u8; 8];
             h[0..4].copy_from_slice(&(size as u32).to_le_bytes());
             h[4..8].copy_from_slice(&(a(4) as u32).to_le_bytes());
@@ -566,6 +567,7 @@ fn getdents(ci: usize, fid: u64, buf: u64, count: usize, c: &Cr) -> Result<Messa
         let reclen = (19 + nl + 1 + 7) & !7;
         if out.len() + reclen > count { break; }
         let st = out.len();
+        if out.try_reserve(reclen).is_err() { if st == 0 { return Err(e(-12)); } break; }
         out.resize(st + reclen, 0);
         out[st..st + 8].copy_from_slice(&ino.to_le_bytes());
         out[st + 8..st + 16].copy_from_slice(&off.to_le_bytes());
@@ -662,7 +664,7 @@ pub fn fast_pwrite(port: u32, fid: u64, buf: u64, count: usize, mut pos: u64, ap
     let mut done = 0usize;
     while done < count {
         let n = (count - done).min(maxw(ci));
-        let Some(data) = get(buf + done as u64, n) else { return if done > 0 { done as isize } else { -14 } };
+        let data = match get(buf + done as u64, n) { Ok(d) => d, Err(x) => return if done > 0 { done as isize } else { x as isize } };
         let mut wi = [0u8; 40];
         wi[0..8].copy_from_slice(&fh.to_le_bytes());
         wi[8..16].copy_from_slice(&pos.to_le_bytes());

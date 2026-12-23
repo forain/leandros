@@ -17,6 +17,16 @@ const O_EXCL: u32 = 0o200;
 const O_DIRECTORY: u32 = 0o200000;
 const CHUNK: usize = 64 * 1024;
 
+fn zeroed(n: usize) -> R<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| ENOMEM)?;
+    v.resize(n, 0);
+    Ok(v)
+}
+
+/// A copy buffer of `want` bytes, or of one page when a larger block cannot be had.
+fn bounce(want: usize) -> R<Vec<u8>> { zeroed(want).or_else(|e| if want > 4096 { zeroed(4096) } else { Err(e) }) }
+
 #[derive(Default)]
 struct T {
     by_path: BTreeMap<Vec<u8>, u64>,
@@ -122,9 +132,9 @@ impl VfsFs {
 
     fn read_fd(&self, fd: usize, off: u64, dst: *mut u8, len: usize) -> R<usize> {
         let mut done = 0usize;
-        let mut buf = alloc::vec![0u8; len.min(CHUNK)];
+        let mut buf = bounce(len.min(CHUNK))?;
         while done < len {
-            let want = (len - done).min(CHUNK);
+            let want = (len - done).min(buf.len());
             let n = real::pread(self.pid, fd, &mut buf[..want], off + done as u64).map_err(en)?;
             if n == 0 { break; }
             // `dst` is a user address of the caller (read(2) through the overlay) or kernel memory: fault-safe copy
@@ -141,9 +151,9 @@ impl VfsFs {
 
     fn write_fd(&self, fd: usize, off: u64, src: *const u8, len: usize) -> R<usize> {
         let mut done = 0usize;
-        let mut buf = alloc::vec![0u8; len.min(CHUNK)];
+        let mut buf = bounce(len.min(CHUNK))?;
         while done < len {
-            let n = (len - done).min(CHUNK);
+            let n = (len - done).min(buf.len());
             if unsafe { sched::uaccess::copy_raw(buf.as_mut_ptr(), src.add(done), n) } != 0 {
                 if done == 0 { return Err(EFAULT); }
                 break;
@@ -278,7 +288,7 @@ impl InodeOps for VfsFs {
         let p = self.path(ino)?;
         let full = xname(ns, name);
         let n = real::lgetxattr(self.pid, &p, &full, &mut []).map_err(en)?;
-        let mut b = alloc::vec![0u8; n];
+        let mut b = zeroed(n)?;
         let n = real::lgetxattr(self.pid, &p, &full, &mut b).map_err(en)?;
         b.truncate(n);
         out.extend_from_slice(&b);
@@ -291,7 +301,7 @@ impl InodeOps for VfsFs {
         let p = self.path(ino)?;
         let n = real::llistxattr(self.pid, &p, &mut []).map_err(en)?;
         if n == 0 { return Ok(()); }
-        let mut b = alloc::vec![0u8; n];
+        let mut b = zeroed(n)?;
         let n = real::llistxattr(self.pid, &p, &mut b).map_err(en)?;
         out.extend_from_slice(&b[..n]);
         Ok(())

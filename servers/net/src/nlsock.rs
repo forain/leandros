@@ -481,6 +481,7 @@ pub fn uevent_deliver(msg: &[u8]) {
             // init netns and netns owned by the init userns (rootful containers); rootless ones get none.
             let id = s.ns.id();
             if id != 0 && sched::ns::owner_userns(2, id) != 0 { continue; }
+            // No memory counts as an overrun: the reader gets ENOBUFS and knows it missed one (Linux).
             if !enqueue(s, msg.clone()) { s.overrun = true; s.gen += 1; }
             keys.push(sock_state_key(ofd));
         }

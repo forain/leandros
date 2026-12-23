@@ -281,12 +281,12 @@ fn install_fd(pid: u32, id: SlotId, oflag: u32) -> isize {
     let access = if oflag & O_PATH != 0 { O_PATH } else { oflag & O_ACCMODE };
     let stored = (oflag & (O_NONBLOCK | O_CLOEXEC)) | access;
     let mut tbls = TblSlot::new();
-    let fd = match get_or_create(pid, &mut tbls).and_then(|t| t.alloc_fd().map(|f| (t, f))) {
-        Some((tbl, fd)) => {
+    let fd = match get_or_create(pid, &mut tbls).ok_or(-23).and_then(|t| match t.alloc_fd() { Some(f) => Ok((t, f)), None => Err(t.no_fd) }) {
+        Ok((tbl, fd)) => {
             tbl.fds.set(fd, FdEntry { kind: VnodeKind::Mq { slot: id }, flags: stored, in_use: true, ofd: ofd::alloc() });
             fd
         }
-        None => return -24, // EMFILE
+        Err(e) => return e as isize, // EMFILE, ENOMEM
     };
     fd as isize
 }

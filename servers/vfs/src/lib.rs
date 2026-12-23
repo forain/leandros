@@ -863,17 +863,19 @@ fn tmp_read_kernel(tmp: &TmpPool, owner: usize, off: usize, out: &mut [u8]) -> u
 }
 
 /// Kernel-buffer write into a tmpfs file at `off`, extending EOF (loop
-/// devices). Caller holds TMP_FILES. Returns false on EFBIG/ENOSPC/ENOMEM or
-/// a short write.
-fn tmp_write_kernel(tmp: &mut TmpPool, owner: usize, off: usize, data: &[u8]) -> bool {
-    let end = match off.checked_add(data.len()) { Some(e) if e <= MAX_TMP_FILE_SIZE => e, _ => return false };
+/// devices). Caller holds TMP_FILES. Err: EFBIG, ENOSPC, or ENOMEM (nothing
+/// moved the end of the file, the same write can be made again).
+fn tmp_write_kernel(tmp: &mut TmpPool, owner: usize, off: usize, data: &[u8]) -> Result<(), i64> {
+    let end = match off.checked_add(data.len()) { Some(e) if e <= MAX_TMP_FILE_SIZE => e, _ => return Err(-27) };
     let mut vmos = TMP_VMOS.lock();
     let len = tmp[owner].len;
     let vmo = vmos[owner].get_or_insert_with(|| TmpVmo::new_owned(false));
     if off > len { vmo_zero_range(vmo, len, off); }
-    let ok = unsafe { vmo_copy_in(vmo, off, data.as_ptr(), data.len(), true) } == Ok(data.len());
-    if ok && end > len { vmo.len = end; tmp[owner].len = end; }
-    ok
+    let mut done = 0;
+    // A short count is followed by the error that ended it.
+    while done < data.len() { done += unsafe { vmo_copy_in(vmo, off + done, data.as_ptr().add(done), data.len() - done, true) }?; }
+    if end > len { vmo.len = end; tmp[owner].len = end; }
+    Ok(())
 }
 
 // ── The DRM dmabuf release hook ───────────────────────────────────────────────
@@ -1357,7 +1359,8 @@ pub fn install_dmabuf_vmo(pid: u32, fd: usize, phys: usize, n_pages: usize, len:
     let pages = if phys == 0 {
         alloc::vec::Vec::new()
     } else {
-        let mut v = alloc::vec::Vec::with_capacity(n_pages);
+        let mut v = alloc::vec::Vec::new();
+        if v.try_reserve_exact(n_pages).is_err() { return false; }
         for i in 0..n_pages { v.push(phys + i * 4096); }
         v
     };
@@ -1615,16 +1618,33 @@ fn tmpfs_pool_full() {
 /// Lock order: FD_TABLES → TMP_FILES → TMP_VMOS, all leaf `spin::Mutex`es,
 /// never nested under AS-`busy` or RUN_QUEUE. The caller maps the returned
 /// frames *after* this returns (AS-`busy` taken second).
+///
+/// Without memory it waits for the OOM killer with none of the locks held.
 pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
     -> Option<(alloc::vec::Vec<usize>, u64)>
 {
-    if len == 0 || off % 4096 != 0 { return None; }
+    let mut w = fscore::kstore::OomWait::new();
+    let mut id = 0;
+    loop {
+        match vmo_acquire_once(idx, off, len, &mut id) {
+            Err(-12) if w.again() => {}
+            r => return r.ok(),
+        }
+    }
+}
+
+/// [`vmo_acquire_frames`] without the wait: Err(-12) without memory. Frames filled so far stay in the file. `same`: the
+/// object's identity, set by the first call; while the caller waited, the file may have gone and `idx` be another one's.
+fn vmo_acquire_once(idx: usize, off: usize, len: usize, same: &mut u64) -> Result<(alloc::vec::Vec<usize>, u64), i64> {
+    const REFUSED: i64 = -22; // the caller makes its own errno of it
+    if len == 0 || off % 4096 != 0 { return Err(REFUSED); }
     let first = off / 4096;
     let n = (len + 4095) / 4096;
-    let need_pages = first.checked_add(n)?;
+    let need_pages = first.checked_add(n).ok_or(REFUSED)?;
 
     let tmp = TMP_FILES.lock();
     let mut vmos = TMP_VMOS.lock();
+    if *same != 0 && vmos[idx].as_ref().map_or(0, |v| v.id) != *same { return Err(REFUSED); }
 
     // Every regular file's bytes already live in its VMO; one that has never
     // been written simply has none yet.
@@ -1637,6 +1657,7 @@ pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
 
     let vmo = vmos[idx].as_mut().unwrap();
     let id = vmo_assign_id(vmo, idx);
+    *same = id;
     // A borrowed (dmabuf) VMO's page list is IMMUTABLE. Two reasons, and the
     // first one is a pre-existing leak this closes:
     //   * its frames belong to the DRM layer, and `vmo_free_slot` returns early
@@ -1647,19 +1668,17 @@ pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
     //     resource, which is a coherence bug that presents as a Vulkan bug.
     // Refuse instead: sys_mmap turns None into ENOMEM, which is what "this fd
     // is a shareable token, not a mapping" looks like from userspace.
-    if vmo.borrowed && need_pages > vmo.pages.len() { return None; }
+    if vmo.borrowed && need_pages > vmo.pages.len() { return Err(REFUSED); }
     // Fill every hole in the mapped range — sparse pages, and pages past EOF
     // for a mapping larger than the file. This does NOT move EOF (`vmo.len`):
     // those frames are zero-filled. Partial growth is harmless (the VMO owns
     // and accounts every frame it got). The mapping aliases these frames, so
     // they must exist now; a full tmpfs refuses the mmap (ENOMEM).
-    for p in first..need_pages {
-        if vmo.ensure_page(p, true).is_err() { return None; }
-    }
+    for p in first..need_pages { vmo.ensure_page(p, true)?; }
 
     // Pin and collect the mapped range's frames (inc under the lock).
     let mut out = alloc::vec::Vec::new();
-    if out.try_reserve_exact(n).is_err() { return None; }
+    if out.try_reserve_exact(n).is_err() { return Err(-12); }
     for p in first..need_pages {
         let phys = vmo.pages[p];
         mm::pageref::inc(phys);
@@ -1695,7 +1714,7 @@ pub fn vmo_acquire_frames(idx: usize, off: usize, len: usize)
     if mm::gap2::ON && g2_memfd && g2_vlen == 0x28000 {
         mm::gap2::set_watch(idx);
     }
-    Some((out, id))
+    Ok((out, id))
 }
 
 /// The page fault of a MAP_SHARED tmpfs/memfd mapping whose page a truncate
@@ -2860,7 +2879,7 @@ pub fn install_handle(pid: u32, h: usize, min: usize) -> isize {
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
     if min >= tbl.cap() { return -22; }
-    let fd = match tbl.alloc_fd_from(min) { Some(f) => f, None => return -24 };
+    let fd = match tbl.alloc_fd_from(min) { Some(f) => f, None => return tbl.no_fd as isize };
     tbl.fds.set(fd, handle_entry(h));
     fd as isize
 }
@@ -2878,6 +2897,7 @@ pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
         let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
         if fd >= tbl.cap() { return -9; }
         if tbl.fds.is_reserved(fd) { return -16; } // EBUSY: another thread's pipe2
+        if !tbl.fds.make_room(fd) { return -12; }
         let replaced = displace(tbl, fd);
         tbl.fds.set(fd, handle_entry(h));
         replaced
@@ -2898,36 +2918,34 @@ pub fn renumber_handle(pid: u32, fd: usize, h: Option<usize>) {
     });
 }
 
+/// `fd` of a table that was just copied names a handle of the table it came
+/// from: name the copy's own handle `h` instead, or nothing (`None`). The old
+/// handle still belongs to the other table and is not closed.
+pub fn renumber_handle(pid: u32, fd: usize, h: Option<usize>) {
+    with_tbl(sched::tgid_of(pid), |t| {
+        if t.fds.get(fd).and_then(|e| handle_of(&e.kind)).is_none() { return; }
+        match h { Some(h) => { t.fds.set(fd, handle_entry(h)); } None => { t.fds.clear(fd); } }
+    });
+}
+
 /// Drop every handle entry in `pid`'s table whose handle is gone
 /// (`alive(h)` is false): after execve's close-on-exec sweeps closed the
 /// sockets/epoll fds behind them, and after fork for the sockets the net
 /// server does not copy (inet, listening).
 pub fn prune_handles(pid: u32, alive: impl Fn(usize) -> bool) {
     let pid = sched::tgid_of(pid);
-    let found: alloc::vec::Vec<(usize, usize)> = {
-        let mut tbls = TblSlot::new();
-        let Some(tbl) = find_tbl(pid, &mut tbls) else { return };
-        tbl.fds.iter_used().filter_map(|(fd, e)| handle_of(&e.kind).map(|h| (fd, h))).collect()
-    };
-    for &(fd, h) in found.iter() {
-        if alive(h) { continue; }
-        let mut tbls = TblSlot::new();
-        if let Some(tbl) = find_tbl(pid, &mut tbls) {
-            if tbl.fds.get(fd).and_then(|e| handle_of(&e.kind)) == Some(h) {
-                tbl.fds.clear(fd);
-            }
+    // In steps, without a list: this must not fail for want of memory.
+    let mut from = 0;
+    loop {
+        let mut fds = [0usize; 32];
+        let n = open_fds_from(pid, from, &mut fds);
+        if n == 0 { return; }
+        from = fds[n - 1] + 1;
+        for &fd in &fds[..n] {
+            let handle = |t: &mut ProcFdTable| t.fds.get(fd).and_then(|e| handle_of(&e.kind));
+            let Some(h) = with_tbl(pid, handle).flatten() else { continue };
+            if !alive(h) { with_tbl(pid, |t| if handle(t) == Some(h) { t.fds.clear(fd); }); }
         }
-    }
-}
-
-/// Every socket / epoll handle the table `pid` resolves to still names
-/// (fork: the child's copy of one thread's table).
-pub fn table_handles(pid: u32) -> alloc::vec::Vec<usize> {
-    let pid = sched::tgid_of(pid);
-    let mut tbls = TblSlot::new();
-    match find_tbl(pid, &mut tbls) {
-        Some(t) => t.fds.iter_used().filter_map(|(_, e)| handle_of(&e.kind)).collect(),
-        None => alloc::vec::Vec::new(),
     }
 }
 
@@ -2936,11 +2954,20 @@ pub fn prune_sock_aliases(pid: u32, alive: impl Fn(usize) -> bool) {
     prune_handles(pid, alive)
 }
 
-/// Every handle entry of `pid`'s process, as (fd, handle).
-pub fn handle_fds(pid: u32) -> alloc::vec::Vec<(usize, usize)> {
+/// Every handle entry of `pid`'s process, as (fd, handle). None: no memory for the list.
+pub fn handle_fds(pid: u32) -> Option<alloc::vec::Vec<(usize, usize)>> {
     let pid = sched::tgid_of(pid);
-    with_tbl(pid, |t| t.fds.iter_used().filter_map(|(fd, e)| handle_of(&e.kind).map(|h| (fd, h))).collect())
-        .unwrap_or_default()
+    let mut v = alloc::vec::Vec::new();
+    loop {
+        // Room first, without the lock; again when there are more by then.
+        let need = with_tbl(pid, |t| {
+            let handles = || t.fds.iter_used().filter_map(|(fd, e)| handle_of(&e.kind).map(|h| (fd, h)));
+            let n = handles().count();
+            if n <= v.capacity() { v.extend(handles()); None } else { Some(n) }
+        }).flatten();
+        let Some(n) = need else { return Some(v) };
+        if !fd_room(&mut v, n) { return None; }
+    }
 }
 
 /// The directory listing the caller's descriptors.
@@ -4984,21 +5011,32 @@ struct FdVec {
     con_closed: u8,
     /// How many numbers are reserved (`reserve`): their bit is set, but there is no entry yet.
     reserved: usize,
+    /// The chunk that went last, for the next one needed: an entry that is taken out and replaced under one lock
+    /// (dup2) needs no memory for the second half.
+    spare: Option<FdChunk>,
 }
 
-impl Clone for FdVec {
-    fn clone(&self) -> Self {
-        // Every tmpfs entry the copy holds is one more reference to its slot.
-        for (_, e) in self.iter_used() { tmp_fdref_inc(&e.kind); }
-        let mut c = Self { chunks: self.chunks.clone(), bits: self.bits.clone(), count: self.count, con_closed: self.con_closed,
-                           reserved: 0 };
-        // A number another thread has only reserved is free in the copy.
-        if self.reserved != 0 {
-            for ci in 0..c.bits.len() {
-                for b in BitIter(c.bits[ci]) { if !c.used(ci * FD_CHUNK + b) { c.bits[ci] &= !(1u64 << b); c.count -= 1; } }
-            }
-        }
-        c
+fn fd_chunk() -> Option<FdChunk> {
+    if mm::failinj::fail(mm::failinj::FDTAB) { return None; }
+    fscore::synth::try_box([FdEntry::empty(); FD_CHUNK])
+}
+
+/// `v` gets room for `n` elements in all.
+fn fd_room<T>(v: &mut alloc::vec::Vec<T>, n: usize) -> bool {
+    n <= v.capacity() || (!mm::failinj::fail(mm::failinj::FDTAB) && v.try_reserve(n - v.len()).is_ok())
+}
+
+/// The memory for a copy of a table, taken before the table is locked: a spin lock allows no waiting for memory.
+struct FdCopyRoom { chunks: alloc::vec::Vec<Option<FdChunk>>, bits: alloc::vec::Vec<u64>, full: alloc::vec::Vec<FdChunk> }
+
+impl FdCopyRoom {
+    const fn new() -> Self { Self { chunks: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new(), full: alloc::vec::Vec::new() } }
+
+    /// Make it large enough for a table of `(chunks, chunks in use)`. false: no memory; what is there is freed with it.
+    fn fit(&mut self, (len, used): (usize, usize)) -> bool {
+        if !fd_room(&mut self.chunks, len) || !fd_room(&mut self.bits, len) || !fd_room(&mut self.full, used) { return false; }
+        while self.full.len() < used { match fd_chunk() { Some(c) => self.full.push(c), None => return false } }
+        true
     }
 }
 
@@ -5010,7 +5048,48 @@ impl Drop for FdVec {
 
 impl FdVec {
     const fn new() -> Self {
-        Self { chunks: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new(), count: 0, con_closed: 0, reserved: 0 }
+        Self { chunks: alloc::vec::Vec::new(), bits: alloc::vec::Vec::new(), count: 0, con_closed: 0, reserved: 0, spare: None }
+    }
+
+    /// What [`FdCopyRoom::fit`] needs for a copy.
+    fn copy_size(&self) -> (usize, usize) { (self.chunks.len(), self.bits.iter().filter(|&&w| w != 0).count()) }
+
+    /// A copy in the memory of `room`, which stays as it is when that is too small (None). Every entry of the copy is one
+    /// more reference to its object.
+    fn copy(&self, room: &mut FdCopyRoom) -> Option<Self> {
+        let (len, used) = self.copy_size();
+        if room.chunks.capacity() < len || room.bits.capacity() < len || room.full.len() < used { return None; }
+        let (mut chunks, mut bits) = (core::mem::take(&mut room.chunks), core::mem::take(&mut room.bits));
+        for (c, &w) in self.chunks.iter().zip(self.bits.iter()) {
+            chunks.push(match c {
+                Some(c) if w != 0 => room.full.pop().map(|mut n| { *n = **c; n }),
+                _ => None,
+            });
+            bits.push(w);
+        }
+        let mut new = Self { chunks, bits, count: self.count, con_closed: self.con_closed, reserved: 0, spare: None };
+        // A number another thread has only reserved is free in the copy.
+        if self.reserved != 0 {
+            for ci in 0..new.bits.len() {
+                for b in BitIter(new.bits[ci]) { if !new.used(ci * FD_CHUNK + b) { new.bits[ci] &= !(1u64 << b); new.count -= 1; } }
+            }
+        }
+        for (_, e) in new.iter_used() { tmp_fdref_inc(&e.kind); }
+        Some(new)
+    }
+
+    /// Get the memory an entry at `fd` needs, so that `set` cannot fail. false: there is none (ENOMEM).
+    #[inline]
+    fn make_room(&mut self, fd: usize) -> bool {
+        matches!(self.chunks.get(fd / FD_CHUNK), Some(Some(_))) || self.make_room_slow(fd / FD_CHUNK)
+    }
+
+    #[cold]
+    fn make_room_slow(&mut self, ci: usize) -> bool {
+        if ci >= self.chunks.len() && !(fd_room(&mut self.chunks, ci + 1) && fd_room(&mut self.bits, ci + 1)) { return false; }
+        // Only the memory: the table does not grow before the entry is there.
+        if self.spare.is_none() { self.spare = fd_chunk(); }
+        self.spare.is_some()
     }
 
     /// fd 0-2 with no entry that has not been closed: the raw console.
@@ -5035,12 +5114,14 @@ impl FdVec {
         if e.in_use { Some(e) } else { None }
     }
 
+    /// The chunk of `fd`, after `make_room` (or `clear` under the same lock): then this allocates nothing.
     fn chunk_mut(&mut self, fd: usize) -> &mut [FdEntry; FD_CHUNK] {
         let ci = fd / FD_CHUNK;
         if ci >= self.chunks.len() {
             self.chunks.resize_with(ci + 1, || None);
             self.bits.resize(ci + 1, 0);
         }
+        if self.chunks[ci].is_none() { self.chunks[ci] = self.spare.take(); }
         self.chunks[ci].get_or_insert_with(|| alloc::boxed::Box::new([FdEntry::empty(); FD_CHUNK]))
     }
 
@@ -5072,8 +5153,8 @@ impl FdVec {
     }
 
     /// Remove whatever is at `fd`, returning it (an empty entry if none).
-    /// The chunk itself is freed once its last entry goes, so a burst of
-    /// descriptors (or one dup2 to a high number) does not pin memory.
+    /// The chunk itself goes once its last entry does, so a burst of
+    /// descriptors (or one dup2 to a high number) pins one spare chunk at most.
     fn clear(&mut self, fd: usize) -> FdEntry { self.clear_impl(fd, true) }
 
     /// [`FdVec::clear`] without the per-object reference drop (`tmp_fdref_dec`): the caller drops it after unlocking the
@@ -5096,7 +5177,7 @@ impl FdVec {
         // Chunk 0 stays allocated: closing the last descriptor and opening another (an open/close loop on an
         // otherwise empty table) would free and re-zero a 64-entry chunk on every pass.
         if self.bits[ci] == 0 && ci != 0 {
-            self.chunks[ci] = None;
+            self.spare = self.chunks[ci].take();
             while matches!(self.chunks.last(), Some(None)) { self.chunks.pop(); self.bits.pop(); }
         }
         old
@@ -5153,6 +5234,18 @@ impl FdVec {
             let w = if c.is_some() { w } else { 0 };
             BitIter(w).map(move |b| (ci * FD_CHUNK + b, &c.as_ref().unwrap()[b]))
         }).filter(|(_, e)| e.in_use) // not the reserved ones
+    }
+
+    /// The lowest descriptor at or above `from` that execve closes.
+    fn next_cloexec(&self, from: usize) -> Option<usize> {
+        let mut mask = !0u64 << (from % FD_CHUNK);
+        for ci in from / FD_CHUNK..self.bits.len() {
+            if let Some(c) = self.chunks[ci].as_ref() {
+                if let Some(b) = BitIter(self.bits[ci] & mask).find(|&b| c[b].flags & O_CLOEXEC != 0) { return Some(ci * FD_CHUNK + b); }
+            }
+            mask = !0;
+        }
+        None
     }
 
     /// The in-use fd numbers at or above `from`, ascending, as many as fit in
@@ -5227,13 +5320,15 @@ struct ProcFdTable {
     /// More than one task uses this table, or did (threads, CLONE_FILES). Set before the second one can run and never
     /// cleared: any descriptor may be in use by another task (`fd_pos_lock`).
     multi: bool,
+    /// Why `alloc_fd` found no number last: EMFILE or ENOMEM.
+    no_fd: i32,
     /// Some call has held a socket of this table ([`resolve_held`]).
     held: bool,
 }
 
 impl ProcFdTable {
     fn new(pid: u32) -> Self {
-        Self { pid, owner: pid, fds: FdVec::new(), limit: DEFAULT_NOFILE_CUR, dead: false, multi: false, held: false }
+        Self { pid, owner: pid, fds: FdVec::new(), limit: DEFAULT_NOFILE_CUR, dead: false, multi: false, no_fd: -24, held: false }
     }
 
     /// The exclusive upper bound for new descriptor numbers.
@@ -5244,8 +5339,8 @@ impl ProcFdTable {
         self.alloc_fd_from(0)
     }
 
-    /// The lowest free number `>= min` below the limit (F_DUPFD), or None:
-    /// EMFILE.
+    /// The lowest free number `>= min` below the limit (F_DUPFD), with the
+    /// memory for its entry, or None: `no_fd` says why.
     ///
     /// An fd 0-2 with no entry is the implicit console (the kernel's serial
     /// fast paths), so it is free only once closed (`close_console`): after
@@ -5253,11 +5348,18 @@ impl ProcFdTable {
     /// created fresh never hands its first pipe() a number the console holds.
     fn alloc_fd_from(&mut self, min: usize) -> Option<usize> {
         for c in min..3 {
-            if self.fds.console_closed(c) && !self.fds.is_reserved(c) && c < self.cap() { return Some(c); }
+            if self.fds.console_closed(c) && !self.fds.is_reserved(c) && c < self.cap() { return self.with_room(c); }
         }
         let fd = self.fds.lowest_free(min.max(3));
-        if fd < self.cap() { return Some(fd); }
+        if fd < self.cap() { return self.with_room(fd); }
         report_fd_table_full(self.pid, self.cap());
+        self.no_fd = -24;
+        None
+    }
+
+    fn with_room(&mut self, fd: usize) -> Option<usize> {
+        if self.fds.make_room(fd) { return Some(fd); }
+        self.no_fd = -12;
         None
     }
 }
@@ -7314,7 +7416,7 @@ fn dispatch_inner(msg: &Message, caller_pid: u32, h: Held) -> Message {
         VFS_MKDIR        => handle_mkdir(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
         VFS_MKNOD        => handle_mknod(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2)),
         VFS_FTRUNCATE    => handle_ftruncate(caller_pid, arg(msg,0) as usize, arg(msg,1) as usize, h),
-        VFS_FALLOCATE    => handle_fallocate(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32,
+        VFS_FALLOCATE    => handle_fallocate_wait(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32,
                                              arg(msg,2) as i64, arg(msg,3) as i64, h),
         VFS_FSYNC        => handle_fsync(caller_pid, arg(msg,0) as usize, arg(msg,1), h),
         VFS_SYNC         => handle_sync(),
@@ -9064,9 +9166,13 @@ fn gen_kmemstat() -> Option<VnodeKind> {
     w.s("\nrefused_frees "); w.i(mm::buddy::bad_frees() as isize);
     w.s("\noom_kills "); w.i(sched::oom::kills() as isize);
     w.s("\noom_killed_pages "); w.i(sched::oom::killed_pages() as isize);
+    w.s("\noom_dying_took "); w.i(mm::buddy::dying_took() as isize);
+    w.s("\noom_wb_rounds "); w.i(sched::oom::wb::rounds() as isize);
+    w.s("\noom_wb_pages "); w.i(sched::oom::wb::pages() as isize);
+    w.s("\noom_kalloc_kills "); w.i(sched::oom::kalloc_kills() as isize);
     w.s("\noom_user_refused "); w.i(mm::buddy::user_refused() as isize);
     w.s("\noom_fork_refused "); w.i(mm::buddy::admit_refused() as isize);
-    for (n, v) in ["entered", "retries", "recovered", "null", "nowait"].iter().zip(mm::slab::slow_stats()) {
+    for (n, v) in ["entered", "retries", "recovered", "null", "nowait", "dips"].iter().zip(mm::slab::slow_stats()) {
         w.s("\noom_kslow_"); w.s(n); w.s(" "); w.i(v as isize);
     }
     for (n, v) in ["taken", "lowest", "waits", "scopes", "fragwaits", "fragrefills", "entered"].iter().zip(mm::slab::nofail::stats()) {
@@ -12551,7 +12657,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                     }
                 }
                 match tbl.alloc_fd() {
-                    None     => Err(-24),
+                    None     => Err(tbl.no_fd),
                     Some(fd) => {
                         // A second descriptor on fd N's object: the reference dup takes, before anybody can close either.
                         if aliased { pipe_ref_inc(&kind); }
@@ -13065,6 +13171,18 @@ fn handle_write_wait(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64,
     let mut w = fscore::kstore::OomWait::new();
     loop {
         let r = handle_write(pid, fd, buf_ptr, count, ap, at, h);
+        if reply_val(&r) != -12 { return r; }
+        let tmpf = entry_of(pid, fd, h, &mut TblSlot::new(), &mut None).map_or(false, |e| matches!(e.kind, VnodeKind::TmpFile { .. }));
+        if !tmpf || !w.again() { return r; }
+    }
+}
+
+/// `handle_fallocate`, waiting for memory like [`handle_write_wait`]. The pages the refused call got stay, so making it again
+/// goes on where it stopped.
+fn handle_fallocate_wait(pid: u32, fd: usize, mode: u32, offset: i64, len: i64, h: Held) -> Message {
+    let mut w = fscore::kstore::OomWait::new();
+    loop {
+        let r = handle_fallocate(pid, fd, mode, offset, len, h);
         if reply_val(&r) != -12 { return r; }
         let tmpf = entry_of(pid, fd, h, &mut TblSlot::new(), &mut None).map_or(false, |e| matches!(e.kind, VnodeKind::TmpFile { .. }));
         if !tmpf || !w.again() { return r; }
@@ -13637,11 +13755,12 @@ pub fn pipe_new(pid: u32, flags: u32, put: impl FnOnce([u32; 2]) -> bool) -> i32
     };
     let mut tbls = TblSlot::new();
     let Some(tbl) = get_or_create(pid, &mut tbls) else { return give_back(tbls, -23) };
-    let Some(rfd) = tbl.alloc_fd() else { return give_back(tbls, -24) };
+    let Some(rfd) = tbl.alloc_fd() else { let e = tbl.no_fd; return give_back(tbls, e) };
     tbl.fds.reserve(rfd);
     let Some(wfd) = tbl.alloc_fd() else {
+        let e = tbl.no_fd;
         tbl.fds.unreserve(rfd);
-        return give_back(tbls, -24);
+        return give_back(tbls, e);
     };
     tbl.fds.reserve(wfd);
     drop(tbls);
@@ -13723,6 +13842,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
         // A closed one is EBADF like any other free number.
         if !tbl.fds.implicit_console(oldfd) { return err_reply(-9); }
         if oldfd != newfd {
+            if !tbl.fds.make_room(newfd) { return err_reply(-12); }
             let replaced = displace(tbl, newfd);
             tbl.fds.set(newfd, FdEntry {
                 kind:   VnodeKind::DevStdio { target_fd: oldfd },
@@ -13740,6 +13860,7 @@ fn handle_dup2(pid: u32, oldfd: usize, newfd: usize, cloexec: bool) -> Message {
     // A socket/epoll entry is duplicated by the kernel (a new handle per
     // entry); copying it here would make two entries share one handle.
     if handle_of(&tbl.fds[oldfd].kind).is_some() { return err_reply(-9); }
+    if !tbl.fds.make_room(newfd) { return err_reply(-12); }
     // dup2 silently closes newfd first if it was open; drop its pipe ref.
     // The new copy's references come before the replaced one's go: dup2(a, b) where b already names a's description
     // must not see it die in between.
@@ -13865,7 +13986,7 @@ pub fn import_fd(pid: u32, tf: TransferFd, cloexec: bool) -> isize {
         drop(tbls); return -23; // ENFILE (fd-table pool full); `tf` is still the caller's to drop
     }};
     let slot = match tbl.alloc_fd() { Some(s) => s, None => {
-        drop(tbls); return -24; // EMFILE; `tf` is still the caller's to drop
+        return tbl.no_fd as isize; // EMFILE or ENOMEM; `tf` is still the caller's to drop
     }};
     let mut flags = match ofd::status(tf.ofd) { Some(s) => (tf.flags & !SETFL_MASK) | s, None => tf.flags };
     if cloexec { flags |= O_CLOEXEC; } else { flags &= !O_CLOEXEC; }
@@ -13905,39 +14026,58 @@ pub fn drop_transfer(tf: TransferFd) {
 }
 
 fn handle_fork_dup(parent_pid: u32, child_pid: u32) -> Message {
-    copy_fd_table(parent_pid, child_pid, child_pid);
-    ok_reply()
+    match copy_fd_table(parent_pid, child_pid, child_pid) { Ok(_) => ok_reply(), Err(e) => err_reply(e as i32) }
 }
 
 /// Copy `src_pid`'s table (the calling thread's, if it is that process's)
-/// into a new table `dst_key` owned by tgid `owner`. false: no source table.
-pub fn copy_fd_table(src_pid: u32, dst_key: u32, owner: u32) -> bool {
-    // The new table is a copy of the source, built on the heap under the
-    // source's lock (chunk by chunk: no table-sized temporary anywhere) and
-    // published whole, so no second table lock is ever held.
-    {
-        let mut tbls = TblSlot::new();
-        let parent = match find_tbl(src_pid, &mut tbls) { Some(t) => t, None => return false };
-        let child = ProcFdTable { pid: dst_key, owner, fds: parent.fds.clone(), limit: parent.limit, dead: false, multi: false, held: false };
-        // The copy holds a second fd on every inherited pipe endpoint, so its
-        // reader/writer refcount must go up: otherwise the parent closing its copy
-        // would falsely signal EOF/EPIPE/POLLHUP to the still-open child (and vice
-        // versa) -- the exact defect that broke poll/select/epoll across fork.
-        for (_, e) in child.fds.iter_used() { desc_ref_inc(e); }
-        let child: FdTableRef = alloc::sync::Arc::new(FdTableLock::new_typed(child));
-        let stale = FD_TABLES.lock().map.insert(dst_key, child);
-        drop(tbls);
-        if let Some(stale) = stale {
-            // A table left behind by an earlier process with this pid would
-            // leak its references; it cannot happen (close_all runs at exit),
-            // but if it did, keep the new one and say so.
-            let mut s = stale.lock();
-            s.dead = true;
-            if s.fds.len() != 0 { dbg_str("\n[VFS] fork: replaced a stale fd table\n"); }
-        }
-    }
-    true
+/// into a new table `dst_key` owned by tgid `owner`. Ok(false): no source
+/// table. Err: no memory; nothing was made. A kill waits until the copy is
+/// whole or gone.
+pub fn copy_fd_table(src_pid: u32, dst_key: u32, owner: u32) -> Result<bool, isize> {
+    sched::ksync::must_finish_begin();
+    let r = copy_fd_table_whole(src_pid, dst_key, owner);
+    sched::ksync::must_finish_end();
+    r
 }
+
+fn copy_fd_table_whole(src_pid: u32, dst_key: u32, owner: u32) -> Result<bool, isize> {
+    // The new table is built from a copy of the source, made under the
+    // source's lock, and published whole, so no second table lock is ever
+    // held. Its memory is taken before that, with no lock held, and again
+    // when the table has grown meanwhile.
+    let mut room = FdCopyRoom::new();
+    let (fds, limit) = loop {
+        let mut tbls = TblSlot::new();
+        let Some(parent) = find_tbl(src_pid, &mut tbls) else { return Ok(false) };
+        if let Some(fds) = parent.fds.copy(&mut room) {
+            // The copy holds a second fd on every inherited pipe endpoint, so its
+            // reader/writer refcount must go up: otherwise the parent closing its copy
+            // would falsely signal EOF/EPIPE/POLLHUP to the still-open child (and vice
+            // versa) -- the exact defect that broke poll/select/epoll across fork.
+            for (_, e) in fds.iter_used() { desc_ref_inc(e); }
+            break (fds, parent.limit);
+        }
+        let need = parent.fds.copy_size();
+        drop(tbls);
+        if !room.fit(need) { return Err(-12); }
+    };
+    let child = ProcFdTable { pid: dst_key, owner, fds, limit, dead: false, multi: false, no_fd: -24, held: false };
+    let child: FdTableRef = alloc::sync::Arc::new(FdTableLock::new_typed(child));
+    let stale = FD_TABLES.lock().map.insert(dst_key, child);
+    if let Some(stale) = stale {
+        // A table left behind by an earlier process with this pid would
+        // leak its references; it cannot happen (close_all runs at exit),
+        // but if it did, keep the new one and say so.
+        let mut s = stale.lock();
+        s.dead = true;
+        if s.fds.len() != 0 { dbg_str("\n[VFS] fork: replaced a stale fd table\n"); }
+    }
+    Ok(true)
+}
+
+/// Table `key` belongs to process `owner` from now on. A copy that may still be thrown away has an owner of its own until
+/// then: closing it must not release the record locks of the process.
+pub fn set_table_owner(key: u32, owner: u32) { with_tbl_raw(key, |t| t.owner = owner); }
 
 /// Move the table `from` to id `to` (exec: a private table becomes the
 /// process table). The map lock is never held with a table lock.
@@ -14020,24 +14160,19 @@ fn release_vnode(kind: VnodeKind, pid: u32, last_mount: bool) {
 }
 
 fn handle_exec_cloexec(pid: u32) -> Message {
-    // Collect first, release after dropping the table lock: release_vnode takes
-    // a pipe ring and may call out to a device port.
-    let mut closed: alloc::vec::Vec<FdEntry> = alloc::vec::Vec::new();
     let _f = sched::ksync::MustFinish::new(); // as in handle_close
-    {
-        let mut tbls = TblSlot::new();
-        if let Some(t) = find_tbl(pid, &mut tbls) {
-            let doomed: alloc::vec::Vec<usize> = t.fds.iter_used()
-                .filter(|(_, f)| f.flags & O_CLOEXEC != 0).map(|(i, _)| i).collect();
-            for i in doomed { closed.push(t.fds.clear_counted(i)); }
-        }
-    }
-    for e in closed.iter() { ofd::put(e.ofd); }
-    // Without this the close-on-exec sweep silently leaked a reference on every
-    // pipe end it retired, so the peer's reader never reached EOF: brush's
+    // One at a time, without a list (an exec under memory pressure closes every one), and released with the table
+    // unlocked: release_vnode takes a pipe ring and may call out to a device port. Without the release the sweep
+    // silently leaked a reference on every pipe end it retired, so the peer's reader never reached EOF: brush's
     // `$(...)` read_to_string and every `a | b` reader blocked forever waiting
     // for a writer count that could no longer reach zero.
-    for e in closed {
+    let mut from = 0;
+    while let Some(e) = with_tbl(pid, |t| {
+        let fd = t.fds.next_cloexec(from)?;
+        from = fd + 1;
+        Some(t.fds.clear_counted(fd))
+    }).flatten() {
+        ofd::put(e.ofd);
         if !matches!(e.kind, VnodeKind::None) { let last = fdref_release(&e.kind); release_vnode(e.kind, pid, last); }
     }
     ok_reply()
@@ -14743,7 +14878,7 @@ fn dup_fd_min(pid: u32, oldfd: usize, minfd: usize, cloexec: bool) -> Message {
     FDDUP[fdkind_idx(&tbl.fds[oldfd].kind)].fetch_add(1, atomic::Ordering::Relaxed);
 
     let newfd = match tbl.alloc_fd_from(floor) {
-        Some(f) => f, None => return err_reply(-24), // EMFILE
+        Some(f) => f, None => return err_reply(tbl.no_fd), // EMFILE, ENOMEM
     };
 
     if !tbl.fds[oldfd].in_use {
@@ -14811,7 +14946,7 @@ pub fn pty_get_peer(pid: u32, master_fd: usize, open_flags: u32) -> isize {
     if let Err(e) = tty_server::pty::slave_open(pair) { return e as isize; }
     let newfd = {
         let mut tbls = TblSlot::new();
-        let slot = get_or_create(pid, &mut tbls).and_then(|tbl| {
+        let slot = get_or_create(pid, &mut tbls).ok_or(-23).and_then(|tbl| {
             tbl.alloc_fd().map(|f| {
                 tbl.fds.set(f, FdEntry {
                     kind: VnodeKind::Pty { pair, is_master: false },
@@ -14823,15 +14958,15 @@ pub fn pty_get_peer(pid: u32, master_fd: usize, open_flags: u32) -> isize {
                     ofd: ofd::alloc(),
                 });
                 f
-            })
+            }).ok_or(tbl.no_fd)
         });
         drop(tbls);
         match slot {
-            Some(f) => f,
-            None => {
+            Ok(f) => f,
+            Err(e) => {
                 // The reference `slave_open` just took has no fd to own it.
                 tty_server::pty::drop_ref(pair, false);
-                return -24; // EMFILE
+                return e as isize; // EMFILE, ENOMEM
             }
         }
     };
@@ -15557,7 +15692,7 @@ pub fn eventfd_install(pid: u32, slot: usize, flags: u32) -> isize {
     let stored = flags & (O_NONBLOCK_FL | O_CLOEXEC);
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
-    let fd = match tbl.alloc_fd() { Some(f) => f, None => return -24 };
+    let fd = match tbl.alloc_fd() { Some(f) => f, None => return tbl.no_fd as isize };
     tbl.fds.set(fd, FdEntry { kind: VnodeKind::EventFd { slot: SlotId::from_bits(slot as u64) }, flags: stored, in_use: true, ofd: ofd::alloc() });
     fd as isize
 }
@@ -15573,7 +15708,7 @@ pub fn install_pidfd(pid: u32, target: u32, flags: u32) -> isize {
     let stored = (flags & O_NONBLOCK_FL) | O_CLOEXEC;
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
-    let fd = match tbl.alloc_fd() { Some(f) => f, None => return -24 };
+    let fd = match tbl.alloc_fd() { Some(f) => f, None => return tbl.no_fd as isize };
     tbl.fds.set(fd, FdEntry { kind: pidfd_kind(target), flags: stored, in_use: true, ofd: ofd::alloc() });
     fd as isize
 }
@@ -15585,7 +15720,7 @@ pub fn install_bpf_prog(pid: u32, id: u32) -> isize {
     let pid = sched::tgid_of(pid);
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
-    let fd = match tbl.alloc_fd() { Some(f) => f, None => return -24 };
+    let fd = match tbl.alloc_fd() { Some(f) => f, None => return tbl.no_fd as isize };
     tbl.fds.set(fd, FdEntry { kind: VnodeKind::BpfProg { id }, flags: O_CLOEXEC, in_use: true, ofd: ofd::alloc() });
     fd as isize
 }
@@ -15616,7 +15751,7 @@ pub fn install_kvm_obj(pid: u32, id: u32) -> isize {
     let pid = sched::tgid_of(pid);
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
-    let fd = match tbl.alloc_fd() { Some(f) => f, None => return -24 };
+    let fd = match tbl.alloc_fd() { Some(f) => f, None => return tbl.no_fd as isize };
     tbl.fds.set(fd, FdEntry { kind: VnodeKind::KvmObj { id }, flags: O_CLOEXEC, in_use: true, ofd: ofd::alloc() });
     fd as isize
 }
@@ -15736,7 +15871,7 @@ pub fn install_fsctx(pid: u32, id: u32, cloexec: bool) -> isize {
     let pid = sched::tgid_of(pid);
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
-    let fd = match tbl.alloc_fd() { Some(f) => f, None => return -24 };
+    let fd = match tbl.alloc_fd() { Some(f) => f, None => return tbl.no_fd as isize };
     tbl.fds.set(fd, FdEntry { kind: VnodeKind::FsCtx { id }, flags: if cloexec { O_CLOEXEC } else { 0 }, in_use: true, ofd: ofd::alloc() });
     fd as isize
 }
@@ -15754,7 +15889,7 @@ pub fn install_nsfd(pid: u32, kind: u8, id: u16) -> isize {
     let pid = sched::tgid_of(pid);
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return -23 };
-    let fd = match tbl.alloc_fd() { Some(f) => f, None => return -24 };
+    let fd = match tbl.alloc_fd() { Some(f) => f, None => return tbl.no_fd as isize };
     sched::ns::hold_raw(id);
     tbl.fds.set(fd, FdEntry { kind: VnodeKind::NsFd { kind, id }, flags: O_CLOEXEC, in_use: true, ofd: ofd::alloc() });
     fd as isize
@@ -15835,7 +15970,7 @@ fn handle_signalfd_create(pid: u32, existing_fd: usize, mask: u64, flags: u32) -
         // Preserve SFD_NONBLOCK/SFD_CLOEXEC (== O_NONBLOCK/O_CLOEXEC).
         let stored = flags & (O_NONBLOCK_FL | O_CLOEXEC);
         let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return err_reply(-23) };
-        let fd = match tbl.alloc_fd() { Some(f) => f, None => return err_reply(-24) };
+        let fd = match tbl.alloc_fd() { Some(f) => f, None => return err_reply(tbl.no_fd) };
         let id = ofd::alloc();
         tbl.fds.set(fd, FdEntry { kind: VnodeKind::SignalFd { mask, ofd: id }, flags: stored, in_use: true, ofd: id });
         drop(tbls);
@@ -15862,7 +15997,7 @@ fn handle_inotify_create(pid: u32, flags: u32) -> Message {
     let real = inotify_enabled();
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(pid, &mut tbls) { Some(t) => t, None => return err_reply(-23) };
-    let fd = match tbl.alloc_fd() { Some(f) => f, None => return err_reply(-24) };
+    let fd = match tbl.alloc_fd() { Some(f) => f, None => return err_reply(tbl.no_fd) };
     let stored = flags & (O_CLOEXEC | O_NONBLOCK_FL);
     let o = ofd::alloc();
     let mut inst = 0;
@@ -16390,7 +16525,7 @@ fn handle_timerfd_create(pid: u32, flags: u32, clockid: u32) -> Message {
         match get_or_create(pid, &mut tbls) {
             None => -23,
             Some(tbl) => match tbl.alloc_fd() {
-                None => -24,
+                None => tbl.no_fd,
                 Some(fd) => {
                     tbl.fds.set(fd, FdEntry { kind: VnodeKind::TimerFd { slot: id }, flags: stored, in_use: true, ofd: ofd::alloc() });
                     fd as i32
@@ -17859,7 +17994,7 @@ pub fn fifo_wait_install(pid: u32, w: FifoWait, flags: u32) -> Result<usize, i32
     let r = match get_or_create(pid, &mut tbls) {
         None => Err(-23),
         Some(tbl) => match tbl.alloc_fd() {
-            None => Err(-24),
+            None => Err(tbl.no_fd),
             Some(fd) => {
                 tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd::alloc() });
                 pipe::kept_done(); // the descriptor has the end now
@@ -17963,7 +18098,7 @@ fn install_dev_fd(pid: u32, kind: VnodeKind, flags: u32, ofd_id: u32) -> Message
         match get_or_create(pid, &mut tbls) {
             None => Err(-23),
             Some(tbl) => match tbl.alloc_fd() {
-                None => Err(-24),
+                None => Err(tbl.no_fd),
                 Some(fd) => { tbl.fds.set(fd, FdEntry { kind, flags, in_use: true, ofd: ofd_id }); Ok(fd) }
             },
         }
@@ -21266,7 +21401,7 @@ pub mod op {
             match get_or_create(pid, &mut tbls) {
                 None => Err(-23isize),
                 Some(tbl) => match tbl.alloc_fd() {
-                    None => Err(-24),
+                    None => Err(tbl.no_fd as isize),
                     Some(fd) => { tbl.fds.set_counted(fd, FdEntry { kind, flags, in_use: true, ofd: ofd_id }); Ok(fd) }
                 },
             }

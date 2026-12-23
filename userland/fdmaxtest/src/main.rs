@@ -7,9 +7,12 @@
 //! tests the kernel, not a libc's emulation of it — except `musl_poll_*`,
 //! which goes through musl's poll() (built on epoll) on purpose.
 //!
+//! `table_no_memory` and `handles_no_memory` need mm.failinj=1 (regress and oomfail boot with it).
+//!
 //! `fdmaxtest` runs every case and exits with the number of failures.
 //! `fdmaxtest bench` prints per-syscall costs for a few hot fd paths, with a
-//! small table and again with 5000 extra descriptors open.
+//! small table and again with 5000 extra descriptors open; `fdmaxtest tablebench`
+//! the cost of a fork, an unshare and an exec with few and with many.
 
 #![no_std]
 #![no_main]
@@ -40,9 +43,19 @@ mod nr {
     pub const CLOSE: usize = 3;
     pub const DUP: usize = 32;
     pub const GETPID: usize = 39;
+    pub const PREAD64: usize = 17;
+    pub const PWRITE64: usize = 18;
+    pub const CLONE: usize = 56;
+    pub const UNSHARE: usize = 272;
     pub const SENDMSG: usize = 46;
     pub const RECVMSG: usize = 47;
     pub const SOCKETPAIR: usize = 53;
+    pub const BIND: usize = 49;
+    pub const LISTEN: usize = 50;
+    pub const CONNECT: usize = 42;
+    pub const ACCEPT4: usize = 288;
+    pub const EXECVE: usize = 59;
+    pub const KILL: usize = 62;
     pub const FCNTL: usize = 72;
     pub const GETDENTS64: usize = 217;
     pub const EPOLL_CTL: usize = 233;
@@ -64,9 +77,19 @@ mod nr {
     pub const CLOSE: usize = 57;
     pub const DUP: usize = 23;
     pub const GETPID: usize = 172;
+    pub const PREAD64: usize = 67;
+    pub const PWRITE64: usize = 68;
+    pub const CLONE: usize = 220;
+    pub const UNSHARE: usize = 97;
     pub const SENDMSG: usize = 211;
     pub const RECVMSG: usize = 212;
     pub const SOCKETPAIR: usize = 199;
+    pub const BIND: usize = 200;
+    pub const LISTEN: usize = 201;
+    pub const CONNECT: usize = 203;
+    pub const ACCEPT4: usize = 242;
+    pub const EXECVE: usize = 221;
+    pub const KILL: usize = 129;
     pub const FCNTL: usize = 25;
     pub const GETDENTS64: usize = 61;
     pub const EPOLL_CTL: usize = 21;
@@ -112,6 +135,9 @@ const EBADF: isize = -9;
 const EINVAL: isize = -22;
 const EMFILE: isize = -24;
 const EPERM: isize = -1;
+const ENOMEM: isize = -12;
+const CLONE_FILES: usize = 0x400;
+const CLOSE_RANGE_UNSHARE: usize = 2;
 const AF_UNIX: usize = 1;
 const SOCK_STREAM: usize = 1;
 const EPOLLIN: u32 = 1;
@@ -863,6 +889,371 @@ unsafe fn closebench() {
     closefrom(3);
 }
 
+/// `fdmaxtest tablebench`: fork, unshare(CLONE_FILES) and fork+exec with 20 and 10000 descriptors, of /dev/null and of sockets.
+unsafe fn tablebench() {
+    const ROUNDS: u64 = 100;
+    if setrlimit(20000, 524288) != 0 { puts(b"[tablebench] setrlimit failed\n"); return; }
+    for sockets in [false, true] {
+        for want in [20usize, 10000] {
+            closefrom(3);
+            let (r, w) = pipe();
+            let mut open = 5usize; // 0, 1, 2 and the pipe
+            while open < want {
+                if sockets { if sockpair().0 < 0 { break; } open += 2; } else { if open_null() < 0 { break; } open += 1; }
+            }
+            let (mut fork_ns, mut unshare_ns, mut exec_ns, mut bad) = (0u64, 0u64, 0u64, 0u64);
+            for _ in 0..ROUNDS {
+                let t = now_ns();
+                let pid = fork();
+                if pid == 0 { _exit(0); }
+                bad += (status_of(pid as isize) != 0) as u64;
+                fork_ns += now_ns() - t;
+
+                let pid = clone_files();
+                if pid == 0 {
+                    let t = now_ns();
+                    let ok = sc(nr::UNSHARE, CLONE_FILES, 0, 0) == 0;
+                    let d = (now_ns() - t).to_ne_bytes();
+                    _exit(if ok && wr(w, &d) == 8 { 0 } else { 1 });
+                }
+                let ok = status_of(pid) == 0;
+                bad += !ok as u64;
+                let mut d = [0u8; 8];
+                if ok && rd(r, &mut d) == 8 { unshare_ns += u64::from_ne_bytes(d); }
+
+                let t = now_ns();
+                let pid = fork();
+                if pid == 0 { exec_self(b"n\0", 0); _exit(1); }
+                bad += (status_of(pid as isize) != 0) as u64;
+                exec_ns += now_ns() - t;
+            }
+            puts(b"[tablebench] "); puts(if sockets { b"sockets" } else { b"null" });
+            puts(b" fds="); putn(open as u64);
+            puts(b" fork_exit_ns="); putn(fork_ns / ROUNDS);
+            puts(b" unshare_ns="); putn(unshare_ns / ROUNDS);
+            puts(b" fork_exec_exit_ns="); putn(exec_ns / ROUNDS);
+            puts(b" failed="); putn(bad); puts(b"\n");
+        }
+    }
+    closefrom(3);
+}
+
+// ── No memory for a table ───────────────────────────────────────────────────
+
+/// Fail the `n`-th following allocation of a descriptor table (0: none). Needs a boot with mm.failinj=1.
+unsafe fn arm(ctl: isize, n: usize) {
+    let mut b = *b"000 fdtab\n";
+    b[0] += (n / 100) as u8; b[1] += (n / 10 % 10) as u8; b[2] += (n % 10) as u8;
+    let b: &[u8] = if n == 0 { b"0\n" } else { &b };
+    let _ = sc6(nr::PWRITE64, ctl as usize, b.as_ptr() as usize, b.len(), 0, 0, 0);
+}
+/// Is an armed failure still waiting? (The first number of the file.)
+unsafe fn armed(ctl: isize) -> bool {
+    let mut b = [0u8; 256];
+    let n = sc6(nr::PREAD64, ctl as usize, b.as_mut_ptr() as usize, b.len(), 0, 0, 0);
+    n > 0 && b[0] != b'0'
+}
+unsafe fn clone_files() -> isize { sc6(nr::CLONE, CLONE_FILES | 17, 0, 0, 0, 0, 0) }
+
+const MAX_N: usize = 200;
+
+/// `op` with the 1st, 2nd, ... allocation failing until none is left to fail. It must say ENOMEM each time; what it
+/// returned at last, or -1 after a wrong answer.
+unsafe fn each_failure(what: &[u8], ctl: isize, hits: &mut usize, mut op: impl FnMut() -> isize) -> isize {
+    for n in 1..MAX_N {
+        arm(ctl, n);
+        let r = op();
+        let left = armed(ctl);
+        arm(ctl, 0);
+        if left { return r; }
+        *hits += 1;
+        if !expect(what, r, ENOMEM) { return -1; }
+    }
+    puts(what); puts(b": does not end\n");
+    -1
+}
+
+/// dup2 and F_DUPFD to a high number, fork, unshare and close_range with a table that needs large lists: every
+/// allocation fails once. The call says ENOMEM, the caller's descriptors stay, nothing the copy took stays taken.
+unsafe fn t_no_memory() {
+    const HIGH: isize = 500_000;
+    let ctl = sc(nr::OPENAT, AT_FDCWD, b"/proc/sys/vm/failnth\0".as_ptr() as usize, O_RDWR);
+    if ctl < 0 { puts(b"NOT RUN: table_no_memory (boot with mm.failinj=1)\n"); return; }
+    let old = getrlimit();
+    let mut ok = expect(b"setrlimit", setrlimit(524288, old.1), 0);
+    let mut hits = 0usize;
+    let (r, w) = pipe();
+    let (sa, sb) = sockpair();
+    let ep = epoll();
+    ok &= ep_add(ep, r, 1) == 0;
+    ok &= expect(b"dup2 high", each_failure(b"dup2 high", ctl, &mut hits, || dup2(w, HIGH)), HIGH);
+    ok &= hits >= 3; // two lists and a chunk
+    // Onto itself again: the entry is replaced, which needs no memory.
+    let h = hits;
+    ok &= expect(b"dup2 again", each_failure(b"dup2 again", ctl, &mut hits, || dup2(w, HIGH)), HIGH) && hits == h;
+    close(HIGH);
+    ok &= expect(b"F_DUPFD high", each_failure(b"F_DUPFD high", ctl, &mut hits, || sc(nr::FCNTL, w as usize, F_DUPFD, HIGH as usize)), HIGH);
+    let has_all = || is_open(r) && is_open(w) && is_open(HIGH) && is_open(sa) && is_open(sb) && is_open(ep);
+
+    // fork
+    let h = hits;
+    let pid = each_failure(b"fork", ctl, &mut hits, || {
+        let p = sc6(nr::CLONE, 17, 0, 0, 0, 0, 0);
+        if p == 0 { _exit(if has_all() && ep_wait(ep, &mut [EpollEvent { events: 0, data: 0 }; 1]) >= 0 { 0 } else { 1 }); }
+        p
+    });
+    let mut st = -1;
+    ok &= pid > 0 && waitpid(pid as c_int, &mut st, 0) == pid as c_int && st == 0;
+    ok &= hits >= h + 6 && has_all();
+    puts(b"  fork: failures "); putn((hits - h) as u64); puts(b"\n");
+
+    // unshare and close_range(CLOSE_RANGE_UNSHARE) of a table that a CLONE_FILES child shares
+    for by_range in [false, true] {
+        let worker = fork();
+        if worker == 0 {
+            let (go_r, go_w) = pipe();
+            let x = open_null();
+            let child = clone_files();
+            if child == 0 {
+                let mut b = [0u8; 1];
+                let _ = rd(go_r, &mut b);
+                // What the parent closed in its copy is still open here.
+                _exit(if is_open(x) && has_all() { 0 } else { 1 });
+            }
+            let mut hits = 0;
+            let r = each_failure(b"unshare", ctl, &mut hits, || {
+                let e = if by_range { sc(nr::CLOSE_RANGE, x as usize, x as usize, CLOSE_RANGE_UNSHARE) }
+                        else { sc(nr::UNSHARE, CLONE_FILES, 0, 0) };
+                if e != 0 && !(is_open(x) && has_all()) { return -1000; }
+                e
+            });
+            let mut good = r == 0 && hits >= 6 && has_all();
+            if !by_range { close(x); }
+            good &= !is_open(x);
+            let _ = wr(go_w, b"g");
+            let mut st = -1;
+            good &= child > 0 && waitpid(child as c_int, &mut st, 0) == child as c_int && st == 0;
+            _exit(if good { 0 } else { 1 });
+        }
+        let mut st = -1;
+        ok &= waitpid(worker, &mut st, 0) == worker && expect(if by_range { b"close_range" } else { b"unshare" }, st as isize, 0);
+    }
+
+    // No copy that failed holds the pipe or the socket any more: both ends see the end.
+    close(HIGH); close(w);
+    let mut b = [0u8; 1];
+    let mut p = [PollFd { fd: r as c_int, events: POLLIN, revents: 0 }, PollFd { fd: sb as c_int, events: POLLIN, revents: 0 }];
+    close(sa);
+    ok &= poll(p.as_mut_ptr(), 2, 1000) == 2 && expect(b"pipe end", rd(r, &mut b), 0) && expect(b"socket end", rd(sb, &mut b), 0);
+    close(r); close(sb); close(ep); close(ctl);
+    ok &= expect(b"setrlimit back", setrlimit(old.0, old.1), 0);
+    report(b"table_no_memory", ok);
+}
+
+/// Run this program again as `mode <fd>`. Returns only on an error.
+unsafe fn exec_self(mode: &[u8; 2], fd: isize) -> isize {
+    let mut num = [0u8; 8];
+    let (mut i, mut n) = (num.len() - 1, fd as usize);
+    loop { i -= 1; num[i] = b'0' + (n % 10) as u8; n /= 10; if n == 0 { break; } }
+    let argv = [b"fdmaxtest\0".as_ptr(), mode.as_ptr(), num.as_ptr().add(i), core::ptr::null()];
+    let envp = [core::ptr::null::<u8>()];
+    sc(nr::EXECVE, b"/bin/fdmaxtest\0".as_ptr() as usize, argv.as_ptr() as usize, envp.as_ptr() as usize)
+}
+unsafe fn status_of(pid: isize) -> isize {
+    let mut st = -1;
+    if pid <= 0 || waitpid(pid as c_int, &mut st, 0) != pid as c_int { return -1; }
+    st as isize
+}
+/// A connection that the listener has not accepted yet goes into the copy of a shared table: unshare, close_range and
+/// execve succeed and the copy's descriptor is the connection.
+unsafe fn t_unaccepted_in_copy() {
+    closefrom(3);
+    let mut ok = true;
+    // sockaddr_un with an abstract name
+    let mut sa = [0u8; 2 + 12];
+    sa[0] = AF_UNIX as u8;
+    sa[3..14].copy_from_slice(b"fdmax-unacc");
+    let l = sc(nr_socket(), AF_UNIX, SOCK_STREAM, 0);
+    ok &= expect(b"bind", sc(nr::BIND, l as usize, sa.as_ptr() as usize, sa.len()), 0);
+    ok &= expect(b"listen", sc(nr::LISTEN, l as usize, 4, 0), 0);
+    for (what, how) in [(&b"unshare"[..], 0), (&b"close_range"[..], 1), (&b"execve"[..], 2)] {
+        let c = sc(nr_socket(), AF_UNIX, SOCK_STREAM, 0);
+        ok &= expect(b"connect", sc(nr::CONNECT, c as usize, sa.as_ptr() as usize, sa.len()), 0);
+        let (go_r, go_w) = pipe();
+        let worker = fork() as isize;
+        if worker == 0 {
+            close(go_w);
+            let child = clone_files();
+            if child == 0 { let mut b = [0u8; 1]; let _ = rd(go_r, &mut b); _exit(0); }
+            if child < 0 { _exit(2); }
+            let e = match how {
+                0 => sc(nr::UNSHARE, CLONE_FILES, 0, 0),
+                1 => sc(nr::CLOSE_RANGE, go_r as usize, go_r as usize, CLOSE_RANGE_UNSHARE),
+                _ => exec_self(b"w\0", c),
+            };
+            if !expect(what, e, 0) { _exit(3); }
+            _exit(if wr(c, b"u") == 1 { 0 } else { 4 });
+        }
+        close(go_r);
+        ok &= expect(what, status_of(worker), 0);
+        close(go_w); // the sharer ends
+        close(c);
+        let a = sc6(nr::ACCEPT4, l as usize, 0, 0, 0, 0, 0);
+        let mut b = [0u8; 2];
+        ok &= a >= 0 && expect(b"byte of the copy", rd(a, &mut b), 1);
+        // No holder is left over: the connection ends.
+        let mut p = [PollFd { fd: a as c_int, events: POLLIN, revents: 0 }];
+        ok &= poll(p.as_mut_ptr(), 1, 2000) == 1 && expect(b"its end", rd(a, &mut b), 0);
+        close(a);
+    }
+    closefrom(3);
+    report(b"unaccepted_in_copy", ok);
+}
+
+/// Duplicate the socket or epoll descriptor `fd` until its handle table has to grow and that fails: the table is full to
+/// its last allocated entry then, while the descriptor table has room.
+unsafe fn fill(what: &[u8], ctl: isize, fd: isize) -> bool {
+    for _ in 0..20_000 {
+        arm(ctl, 1);
+        let d = sc(nr::DUP, fd as usize, 0, 0);
+        arm(ctl, 0);
+        if d >= 0 { continue; }
+        if !expect(what, d, ENOMEM) { return false; }
+        // Which table was it? `ctl` needs a descriptor only.
+        arm(ctl, 1);
+        let v = sc(nr::DUP, ctl as usize, 0, 0);
+        let left = armed(ctl);
+        arm(ctl, 0);
+        if v >= 0 { close(v); if left { return true; } }
+        // The descriptor table: let it grow.
+        if sc(nr::DUP, ctl as usize, 0, 0) < 0 { return false; }
+    }
+    puts(what); puts(b": the table never grew\n");
+    false
+}
+/// The tables behind socket and epoll descriptors, and a descriptor received without room for it.
+unsafe fn t_no_memory_handles() {
+    closefrom(3);
+    let ctl = sc(nr::OPENAT, AT_FDCWD, b"/proc/sys/vm/failnth\0".as_ptr() as usize, O_RDWR);
+    if ctl < 0 { puts(b"NOT RUN: handles_no_memory (boot with mm.failinj=1)\n"); return; }
+    let old = getrlimit();
+    let mut ok = expect(b"setrlimit", setrlimit(524288, old.1), 0);
+    for (what, which) in [(&b"socket dup"[..], 0), (&b"epoll dup"[..], 1), (&b"receive"[..], 2)] {
+        let worker = fork() as isize;
+        if worker == 0 {
+            let mut hits = 0;
+            // A process's first sockets need a table.
+            let mut p = [-1i32; 2];
+            let r = each_failure(b"socketpair", ctl, &mut hits, || sc6(nr::SOCKETPAIR, AF_UNIX, SOCK_STREAM, 0, p.as_mut_ptr() as usize, 0, 0));
+            if r != 0 || hits == 0 { _exit(2); }
+            let (a, b) = (p[0] as isize, p[1] as isize);
+            if which == 1 {
+                let ep = epoll();
+                let good = ep >= 0 && fill(what, ctl, ep) && sc(nr::DUP, ep as usize, 0, 0) >= 0;
+                _exit(if good { 0 } else { 3 });
+            }
+            let (x, y) = sockpair();
+            if which == 2 && send_fd(a, x) != 1 { _exit(4); }
+            if !fill(what, ctl, a) { _exit(5); }
+            if which == 0 { _exit(if sc(nr::DUP, a as usize, 0, 0) >= 0 { 0 } else { 6 }); }
+            // The message arrives, its descriptor does not, and nobody holds what it named.
+            close(x);
+            // Closing `x` freed an entry: take it again.
+            if sc(nr::DUP, a as usize, 0, 0) < 0 { _exit(7); }
+            arm(ctl, 1);
+            let (n, flags, ctllen) = recv_fd(b);
+            arm(ctl, 0);
+            if !expect(b"recvmsg", n, 1) || flags & MSG_CTRUNC == 0 || ctllen != 0 { _exit(8); }
+            let mut c = [0u8; 1];
+            let mut p = [PollFd { fd: y as c_int, events: POLLIN, revents: 0 }];
+            _exit(if poll(p.as_mut_ptr(), 1, 1000) == 1 && rd(y, &mut c) == 0 { 0 } else { 9 });
+        }
+        ok &= expect(what, status_of(worker), 0);
+    }
+
+    // execve of a process that shares its table: without memory for the copy it ends by SIGSEGV, the sharer keeps all.
+    let (sa, sb) = sockpair();
+    let ep = epoll();
+    let (mut hits, mut ran) = (0u64, false);
+    for n in 1..MAX_N {
+        let (go_r, go_w) = pipe();
+        let (res_r, res_w) = pipe();
+        let worker = fork() as isize;
+        if worker == 0 {
+            close(go_w); close(res_r);
+            let child = clone_files();
+            if child == 0 {
+                let mut b = [0u8; 1];
+                let _ = rd(go_r, &mut b);
+                if is_open(sa) && is_open(sb) && is_open(ep) && ep_wait(ep, &mut [EpollEvent { events: 0, data: 0 }; 1]) >= 0 { let _ = wr(res_w, b"k"); }
+                _exit(0);
+            }
+            if child < 0 { _exit(2); }
+            arm(ctl, n);
+            exec_self(b"n\0", 0);
+            _exit(3);
+        }
+        close(go_r); close(res_w);
+        let st = status_of(worker);
+        let left = armed(ctl);
+        arm(ctl, 0);
+        close(go_w);
+        let mut b = [0u8; 1];
+        ok &= expect(b"sharer after execve", rd(res_r, &mut b), 1);
+        close(res_r);
+        if left { ran = expect(b"execve", st, 0); break; }
+        hits += 1;
+        if !expect(b"execve without memory", st & 0x7f, 11) { break; }
+    }
+    ok &= ran && hits >= 4; // the table and its list, the handles, the socket table
+    puts(b"  execve: failures "); putn(hits); puts(b"\n");
+
+    // Killed at any point of unshare and clone: what the copies took is given back.
+    for i in 0..80 {
+        let worker = fork() as isize;
+        if worker == 0 {
+            loop {
+                let c = clone_files();
+                if c == 0 { let _ = sc(nr::UNSHARE, CLONE_FILES, 0, 0); _exit(0); }
+                let _ = sc(nr::UNSHARE, CLONE_FILES, 0, 0);
+                let mut st = 0;
+                if c > 0 { let _ = waitpid(c as c_int, &mut st, 0); }
+            }
+        }
+        poll(core::ptr::null_mut(), 0, 1 + i % 7);
+        ok &= expect(b"kill", sc(nr::KILL, worker as usize, 9, 0), 0) && expect(b"killed", status_of(worker) & 0x7f, 9);
+    }
+    close(sa);
+    let mut p = [PollFd { fd: sb as c_int, events: POLLIN, revents: 0 }];
+    let mut b = [0u8; 1];
+    ok &= poll(p.as_mut_ptr(), 1, 2000) == 1 && expect(b"end after the kills", rd(sb, &mut b), 0);
+    ok &= expect(b"setrlimit back", setrlimit(old.0, old.1), 0);
+    closefrom(3);
+    report(b"handles_no_memory", ok);
+}
+
+const MSG_CTRUNC: i32 = 8;
+#[repr(C)] struct Iov { base: *mut u8, len: usize }
+#[repr(C)] struct Msg { name: *mut u8, namelen: u32, iov: *mut Iov, iovlen: usize, ctl: *mut u8, ctllen: usize, flags: i32 }
+/// One byte with the descriptor `fd`.
+unsafe fn send_fd(sock: isize, fd: isize) -> isize {
+    let mut byte = [b'm'];
+    let mut iov = Iov { base: byte.as_mut_ptr(), len: 1 };
+    // cmsg_len 20, SOL_SOCKET, SCM_RIGHTS, the descriptor
+    let mut ctl = [20u64, 1 | 1 << 32, fd as u64];
+    let msg = Msg { name: core::ptr::null_mut(), namelen: 0, iov: &mut iov, iovlen: 1, ctl: ctl.as_mut_ptr() as *mut u8, ctllen: 24, flags: 0 };
+    sc(nr::SENDMSG, sock as usize, &msg as *const _ as usize, 0)
+}
+/// (recvmsg's result, msg_flags, length of the control data)
+unsafe fn recv_fd(sock: isize) -> (isize, i32, usize) {
+    let mut byte = [0u8];
+    let mut iov = Iov { base: byte.as_mut_ptr(), len: 1 };
+    let mut ctl = [0u64; 4];
+    let mut msg = Msg { name: core::ptr::null_mut(), namelen: 0, iov: &mut iov, iovlen: 1, ctl: ctl.as_mut_ptr() as *mut u8, ctllen: 32, flags: 0 };
+    let n = sc(nr::RECVMSG, sock as usize, &mut msg as *mut _ as usize, 0);
+    (n, core::ptr::read_volatile(&msg.flags), core::ptr::read_volatile(&msg.ctllen))
+}
+
 // ── Entry ───────────────────────────────────────────────────────────────────
 
 
@@ -873,11 +1264,13 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
         let a = *argv.add(1);
         if *a == b'b' { bench(); return 0; }
         if *a == b'n' { return 0; }
+        if *a == b't' { tablebench(); return 0; }
         if *a == b'c' { closebench(); return 0; }
-        if *a == b'x' && argc > 2 {
+        if (*a == b'x' || *a == b'w') && argc > 2 {
             let s = *argv.add(2);
             let mut n = 0isize; let mut i = 0;
             while *s.add(i) != 0 { n = n * 10 + (*s.add(i) - b'0') as isize; i += 1; }
+            if *a == b'w' { return if wr(n, b"w") == 1 { 0 } else { 6 }; }
             return exec_child(n);
         }
     }
@@ -887,6 +1280,9 @@ pub unsafe extern "C" fn main(argc_c: i32, argv: *mut *mut u8, _envp: *mut *mut 
     t_mixed_kinds_lowest();
     t_high_numbers_and_fork();
     t_close_range();
+    t_no_memory();
+    t_unaccepted_in_copy();
+    t_no_memory_handles();
     t_500_pipes_poll();
     t_scm_rights_high();
     t_exec_keeps_sockets();
