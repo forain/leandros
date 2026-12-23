@@ -117,6 +117,10 @@ unsafe fn cmd_mount_all() {
 const MS_RDONLY: usize = 1;
 /// mount(2) MS_NOSUID.
 const MS_NOSUID: usize = 2;
+/// mount(2) MS_NODEV.
+const MS_NODEV: usize = 4;
+/// mount(2) MS_NOEXEC.
+const MS_NOEXEC: usize = 8;
 /// errno EROFS.
 const EROFS: i32 = 30;
 /// errno EACCES.
@@ -186,7 +190,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             rw_explicit = true;
         } else if ceq(a, b"-o\0") && i + 1 < argc {
             i += 1;
-            // Comma-separated: ro, rw, remount, nosuid, suid.
+            // Comma-separated: ro, rw, remount, [no]suid, [no]dev, [no]exec.
             let mut o = arg(argv, argc, i);
             loop {
                 let mut n = 0usize;
@@ -197,6 +201,10 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
                 else if w == b"remount" { flags |= MS_REMOUNT; }
                 else if w == b"nosuid" { flags |= MS_NOSUID; }
                 else if w == b"suid" { flags &= !MS_NOSUID; }
+                else if w == b"nodev" { flags |= MS_NODEV; }
+                else if w == b"dev" { flags &= !MS_NODEV; }
+                else if w == b"noexec" { flags |= MS_NOEXEC; }
+                else if w == b"exec" { flags &= !MS_NOEXEC; }
                 else if n == 0 {
                     // an empty word ("ro," or "a,,b") is skipped, as mount(8) does
                 } else {

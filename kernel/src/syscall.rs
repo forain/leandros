@@ -11308,7 +11308,7 @@ fn do_mount(
         let r = crate::fstype::get(entry.fstype).and_then(|ty| ty.def().remount)
             .and_then(|f| f(entry.prefix, entry.port, flags & MS_RDONLY != 0, Some(flags), &data)).unwrap_or(0);
         // A remount's flags replace the old ones, nosuid included; a refused one changes nothing.
-        if r == 0 { vfs::set_mount_nosuid(entry.prefix, flags & MS_NOSUID != 0); }
+        if r == 0 { set_mount_flags(entry.prefix, flags); }
         return r;
     }
     const MS_BIND: usize = 4096;
@@ -11762,7 +11762,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
             }));
             for p in &ports { fscore::stack::pin_port(*p); }
             OVL_MOUNTS.lock().push((mp, port, ports, mid));
-            vfs::set_mount_nosuid(mp, c.flags & MS_NOSUID_BIT != 0);
+            set_mount_flags(mp, c.flags);
             0
         }
         Err(e) => { vfs::ovl::unregister(mid); e as isize }
@@ -11919,11 +11919,18 @@ pub(crate) fn mount_xfs(c: &MountCall<'_>) -> isize {
             fs: m.fs, ro: Some(m.ro), fence: Some(!m.owns_fence),
         })
     }) {
-        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); 0 }
+        Ok(_) => { set_mount_flags(mount_point, c.flags); 0 }
         Err(e) => e as isize,
     }
 }
 const MS_NOSUID_BIT: usize = 2;
+
+/// Record the nosuid, nodev and noexec bits of a mount(2) flags word for the new or remounted mount at `prefix`.
+fn set_mount_flags(prefix: &str, flags: usize) {
+    vfs::set_mount_nosuid(prefix, flags & MS_NOSUID_BIT != 0);
+    vfs::set_mount_nodev(prefix, flags & 4 != 0);
+    vfs::set_mount_noexec(prefix, flags & 8 != 0);
+}
 
 /// mount(2) of a type a loadable module registered (`kapi_fs_register`): resolve the device when the
 /// type wants one (or `source` names `/dev/...`), build the superblock through the type's `get_tree`
@@ -11988,7 +11995,7 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
         None => crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only, |_port| fst.get_tree(&ctx).map_err(|e| -e.0)),
     };
     match r {
-        Ok(_) => { vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0); vfs::set_mount_noexec(mount_point, c.flags & 8 != 0); 0 }
+        Ok(_) => { set_mount_flags(mount_point, c.flags); 0 }
         Err(e) => e as isize,
     }
 }
@@ -12006,7 +12013,7 @@ pub(crate) fn mount_f2fs(c: &MountCall<'_>) -> isize {
     }
     match f2fs_server::mount_shared(dev_idx, mount_point, c.target.ns_bytes(), read_only, c.flags & MS_NOSUID_BIT != 0, data) {
         f2fs_server::MountRes::New(_) => {
-            vfs::set_mount_nosuid(mount_point, c.flags & MS_NOSUID_BIT != 0);
+            set_mount_flags(mount_point, c.flags);
             0
         }
         f2fs_server::MountRes::Attached => 0,
@@ -12747,7 +12754,7 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
     let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0);
     if r == 0 { crate::fstype::start_remote_flusher(); }
-    if r == 0 { vfs::set_mount_nosuid(prefix, flags & MS_NOSUID != 0); vfs::set_mount_noexec(prefix, flags & 8 != 0); }
+    if r == 0 { set_mount_flags(prefix, flags); }
     r
 }
 

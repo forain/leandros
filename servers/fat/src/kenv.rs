@@ -42,6 +42,8 @@ mod imp {
     /// Dirty pages of the file.
     pub fn dirty_pages(key: u64) -> usize { fscore::filemap::PageStore::dirty_in(&fscore::kstore::KSTORE, key, key) }
     pub fn drop_file(key: u64) { mm::pagecache::drop_file(key) }
+    /// The calling process is being killed.
+    pub fn killed() -> bool { sched::signal::fatal_signal_pending() }
 
     // Memory of a read-write mount while its lock is held (as in the xfs server).
     pub type NoPool = mm::slab::nofail::Pool;

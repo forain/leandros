@@ -110,6 +110,35 @@ def main():
                 want[mp] = (str((d >> 8) & 0xfff), str((d & 0xff) | ((d >> 12) & ~0xff)))
         got = {mp: (a, b) for a, b, mp in mi}
         check("mountinfo_agrees", len(got) == 2 and got == want, f"{got} vs {want}")
+        # nosuid, nodev and noexec of the first mount of a volume, one at a time: listed (alone), enforced, cleared by a
+        # remount, and not inherited by a mount inside. The script and the null device are made on a mount without options.
+        opts = ("o() { echo $(grep \" $1 \" /proc/mounts | cut -d' ' -f4); }; "
+                "t() { /mnt/sda/x 2>/dev/null; e=$?; cat /mnt/sda/n 2>/dev/null; echo $1 $(o /mnt/sda) exec=$e dev=$?; }; ")
+        rc, outf = drv("run", opts + f"mount -t f2fs /dev/{da} /mnt/sda; printf '#!/bin/sh\\nexit 0\\n' > /mnt/sda/x; chmod 755 /mnt/sda/x; "
+                       "mknod /mnt/sda/n c 1 3; mkdir -p /mnt/sda/in; t F0; umount /mnt/sda; "
+                       + "".join(f"mount -t f2fs -o {o} /dev/{da} /mnt/sda; t F_{o}; mount -o remount,rw,{o} /mnt/sda; t K_{o}; "
+                                 f"umount /mnt/sda; " for o in ("nosuid", "nodev", "noexec"))
+                       + f"mount -t f2fs -o nosuid,nodev,noexec /dev/{da} /mnt/sda; t F_all; echo MI $(grep ' /mnt/sda ' /proc/self/mountinfo | cut -d' ' -f6); "
+                       f"mount -t f2fs /dev/{db} /mnt/sda/in; cp /mnt/sda/x /mnt/sda/in/x; /mnt/sda/in/x; echo INNER $?; umount /mnt/sda/in; "
+                       f"umount /mnt/sda; mount -t f2fs /dev/{da} /mnt/sda; t F_after; mount -o remount,noexec /mnt/sda; t R_on; "
+                       "mount -o remount,exec /mnt/sda; t R_off; rm -rf /mnt/sda/x /mnt/sda/n /mnt/sda/in; umount /mnt/sda; echo DONEF", "120", timeout=200)
+        gf = lambda tag: (re.search(rf"^{tag} (.*)$", outf, re.M) or [None, ""])[1].strip()
+        def flags(tag, want, ex, dev):
+            m = re.match(r"(\S+) exec=(\d+) dev=(\d+)$", gf(tag))
+            got = {x for x in m[1].split(",") if x in ("nosuid", "nodev", "noexec")} if m else None
+            check(f"mount_flags_{tag}", bool(m) and got == want and (int(m[2]) == 126) == (not ex) and (int(m[3]) == 0) == dev, gf(tag))
+        flags("F0", set(), True, True)
+        for tag in ("F", "K"):
+            flags(f"{tag}_nosuid", {"nosuid"}, True, True)
+            flags(f"{tag}_nodev", {"nodev"}, True, False)
+            flags(f"{tag}_noexec", {"noexec"}, False, True)
+        flags("F_all", {"nosuid", "nodev", "noexec"}, False, False)
+        check("mount_flags_mountinfo", all(x in gf("MI").split(",") for x in ("nosuid", "nodev", "noexec")), gf("MI"))
+        check("mount_flags_not_inherited", gf("INNER") == "0", gf("INNER"))
+        flags("F_after", set(), True, True)
+        flags("R_on", {"noexec"}, False, True)
+        flags("R_off", set(), True, True)
+        check("mount_flags_done", "DONEF" in outf, outf.strip()[-200:] if "DONEF" not in outf else "")
         # Double mount (lanes f2fsdblmnt, f2fsdblmnt2), Linux semantics: a second mount of a mounted device with the same
         # read-only state shows the SAME instance; the opposite state is EBUSY; the instance lives until the last umount.
         rc, out2 = drv("run", f"mkdir -p /mnt/sda /mnt/dup /mnt/ro && mount -t f2fs /dev/{da} /mnt/sda && echo first > /mnt/sda/dm && sync; "
