@@ -326,9 +326,9 @@ impl XState {
     }
 
     pub fn emul_regs(&self) -> ::kvm::x86::emul::Regs {
-        use ::kvm::x86::emul::{CpuMode, Regs};
+        use ::kvm::x86::emul::{CpuMode, Regs, SegLimit};
         let s = &self.vmcb().save;
-        let mode = if s.cr0 & 1 == 0 { CpuMode::Real }
+        let mode = if s.cr0 & 1 == 0 || s.rflags & (1 << 17) != 0 { CpuMode::Real } // virtual-8086 too
             else if self.efer & vmcb::EFER_LMA != 0 && s.cs.attrib & ::kvm::x86::seg::ATTR_L != 0 { CpuMode::Long }
             else if s.cs.attrib & ::kvm::x86::seg::ATTR_DB != 0 { CpuMode::Prot32 } else { CpuMode::Prot16 };
         let mut r = Regs::new(mode);
@@ -336,6 +336,7 @@ impl XState {
         r.rip = s.rip;
         r.rflags = s.rflags;
         r.seg_base = [s.es.base, s.cs.base, s.ss.base, s.ds.base, s.fs.base, s.gs.base];
+        r.seg = [&s.es, &s.cs, &s.ss, &s.ds, &s.fs, &s.gs].map(|g| SegLimit { limit: g.limit, attr: g.attrib });
         r
     }
     pub fn apply_emul_regs(&mut self, r: &::kvm::x86::emul::Regs) {

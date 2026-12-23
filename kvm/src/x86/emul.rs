@@ -8,8 +8,10 @@
 //!
 //! Pure. Memory goes through [`Env`], which translates and classifies (RAM vs MMIO). An access that must leave the
 //! kernel (MMIO, port) comes back as [`Outcome::Io`]; the caller performs it and calls [`Emul::resume`] with the read
-//! data (ignored for writes). Source: Intel SDM Vol. 2 / AMD APM Vol. 3 opcode maps. Segment limits and access
-//! rights are not checked (the NPF / DecodeAssists path already established the access is to a mapped gpa).
+//! data (ignored for writes). Source: Intel SDM Vol. 2 / AMD APM Vol. 3 opcode maps. Outside 64-bit mode every access is
+//! checked against the limit and the type of its segment: the CPU has done that at most for the access that made it exit, not
+//! for the other operand or for the next iterations of a REP.
+use super::seg;
 use super::walk::{self, Access, GuestPhys, WalkCfg, WalkErr};
 
 pub const ES: usize = 0;
@@ -51,6 +53,33 @@ pub enum CpuMode {
     Long,
 }
 
+/// Limit (in bytes, granularity applied) and attributes of a segment, as in the VMCB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegLimit {
+    pub limit: u32,
+    pub attr: u16,
+}
+
+impl SegLimit {
+    /// Flat, writable, 32 bits.
+    pub const FLAT: SegLimit = SegLimit { limit: u32::MAX, attr: seg::ATTR_P | seg::ATTR_S | seg::ATTR_DB | seg::ATTR_G | 3 };
+
+    /// May `size` bytes at offset `ea` be read or written? `prot`: a code segment is not writable (in real mode it is).
+    fn allows(&self, ea: u64, size: u8, write: bool, prot: bool) -> bool {
+        let (code, down, rw) = (self.attr & 8 != 0, self.attr & 4 != 0, self.attr & 2 != 0);
+        if self.attr & seg::ATTR_P == 0 { return false; }
+        let denied = if write { !rw || (code && prot) } else { code && !rw };
+        if denied { return false; }
+        let last = ea + size.max(1) as u64 - 1;
+        if !code && down {
+            // Expand-down: the valid offsets are above the limit.
+            ea > self.limit as u64 && last <= if self.attr & seg::ATTR_DB != 0 { 0xffff_ffff } else { 0xffff }
+        } else {
+            last <= self.limit as u64
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Regs {
     pub gpr: [u64; 16],
@@ -58,13 +87,15 @@ pub struct Regs {
     pub rflags: u64,
     /// Segment bases indexed ES, CS, SS, DS, FS, GS.
     pub seg_base: [u64; 6],
+    /// In the same order. Not looked at in 64-bit mode.
+    pub seg: [SegLimit; 6],
     pub mode: CpuMode,
     pub la57: bool,
 }
 
 impl Regs {
     pub fn new(mode: CpuMode) -> Regs {
-        Regs { gpr: [0; 16], rip: 0, rflags: 2, seg_base: [0; 6], mode, la57: false }
+        Regs { gpr: [0; 16], rip: 0, rflags: 2, seg_base: [0; 6], seg: [SegLimit::FLAT; 6], mode, la57: false }
     }
 }
 
@@ -657,7 +688,8 @@ impl Emul {
         Ok(Emul { insn: Insn::decode(mode, bytes)?, pend: Pend::None })
     }
 
-    fn lin(&self, r: &Regs, seg: usize, ea: u64) -> Result<u64, Exc> {
+    /// Linear address of `size` bytes at `seg`:`ea`, or the exception the access takes.
+    fn lin(&self, r: &Regs, seg: usize, ea: u64, size: u8, write: bool) -> Result<u64, Exc> {
         let ea = ea & mask(self.insn.adsz);
         if r.mode == CpuMode::Long {
             let b = if seg == FS || seg == GS { r.seg_base[seg] } else { 0 };
@@ -667,6 +699,8 @@ impl Emul {
                 return Err(if seg == SS { Exc::ss0() } else { Exc::gp0() });
             }
             Ok(l)
+        } else if !r.seg[seg].allows(ea, size, write, r.mode != CpuMode::Real) {
+            Err(if seg == SS { Exc::ss0() } else { Exc::gp0() })
         } else {
             Ok(r.seg_base[seg].wrapping_add(ea) & 0xffff_ffff)
         }
@@ -687,10 +721,10 @@ impl Emul {
         ea
     }
 
-    /// Linear address of the explicit memory operand (r/m or moffs).
-    pub fn mem_lin(&self, r: &Regs) -> Result<u64, Exc> {
+    /// Linear address of the explicit memory operand (r/m or moffs) for a read or write of `size` bytes.
+    pub fn mem_lin(&self, r: &Regs, size: u8, write: bool) -> Result<u64, Exc> {
         let ea = if matches!(self.insn.kind, Kind::MovMoffs { .. }) { self.insn.disp as u64 } else { self.modrm_ea(r) };
-        self.lin(r, self.insn.seg as usize, ea)
+        self.lin(r, self.insn.seg as usize, ea, size, write)
     }
 
     fn retire(&self, r: &mut Regs) {
@@ -733,7 +767,7 @@ impl Emul {
             }
             Pend::Alu => self.alu_complete(r, env, data),
             Pend::Retire => None,
-            Pend::MovsSrc | Pend::InsPort => match self.lin(r, ES, r.gpr[RDI]) {
+            Pend::MovsSrc | Pend::InsPort => match self.lin(r, ES, r.gpr[RDI], i.opsz, true) {
                 Ok(dst) => self.put(env, dst, data & mask(i.opsz)),
                 Err(e) => Some(Outcome::Exception(e)),
             },
@@ -815,7 +849,7 @@ impl Emul {
         };
         let (res, f) = alu(op, a, b, cf, sz);
         let o = if store {
-            match self.mem_lin(r) {
+            match self.mem_lin(r, sz, true) {
                 Ok(l) => self.put(env, l, res),
                 Err(e) => Some(Outcome::Exception(e)),
             }
@@ -866,7 +900,7 @@ impl Emul {
                     set_reg(r, m.rm, i.opsz, i.rex, v);
                     return None;
                 }
-                let l = self.mem_lin(r).map_err(Outcome::Exception);
+                let l = self.mem_lin(r, i.opsz, true).map_err(Outcome::Exception);
                 match l {
                     Ok(l) => self.put(env, l, v),
                     Err(o) => Some(o),
@@ -879,12 +913,12 @@ impl Emul {
                     set_reg(r, m.rm, i.opsz, i.rex, v);
                     return None;
                 }
-                match self.mem_lin(r) {
+                match self.mem_lin(r, i.opsz, true) {
                     Ok(l) => self.put(env, l, v),
                     Err(e) => Some(Outcome::Exception(e)),
                 }
             }
-            Kind::MovMoffs { store: true } => match self.mem_lin(r) {
+            Kind::MovMoffs { store: true } => match self.mem_lin(r, i.opsz, true) {
                 Ok(l) => self.put(env, l, r.gpr[RAX] & mask(i.opsz)),
                 Err(e) => Some(Outcome::Exception(e)),
             },
@@ -893,7 +927,7 @@ impl Emul {
                 let v = if regform {
                     get_reg(r, m.unwrap().rm, rdsz, i.rex)
                 } else {
-                    let l = match self.mem_lin(r) {
+                    let l = match self.mem_lin(r, rdsz, false) {
                         Ok(l) => l,
                         Err(e) => return Some(Outcome::Exception(e)),
                     };
@@ -909,7 +943,7 @@ impl Emul {
                 let v = if regform {
                     get_reg(r, m.unwrap().rm, i.opsz, i.rex)
                 } else {
-                    let l = match self.mem_lin(r) {
+                    let l = match self.mem_lin(r, i.opsz, false) {
                         Ok(l) => l,
                         Err(e) => return Some(Outcome::Exception(e)),
                     };
@@ -922,7 +956,9 @@ impl Emul {
                 None
             }
             Kind::AluRm { .. } | Kind::AluImm { .. } => {
-                let l = match self.mem_lin(r) {
+                // A store form needs the right to write before it reads: a device must not see the read of an instruction
+                // that then faults.
+                let l = match self.mem_lin(r, i.opsz, !matches!(i.kind, Kind::AluRm { store: false, .. })) {
                     Ok(l) => l,
                     Err(e) => return Some(Outcome::Exception(e)),
                 };
@@ -937,29 +973,29 @@ impl Emul {
                 self.alu_complete(r, env, v)
             }
             Kind::Movs => {
-                let src = match self.lin(r, i.seg as usize, r.gpr[RSI]) {
-                    Ok(l) => l,
-                    Err(e) => return Some(Outcome::Exception(e)),
+                let (src, dst) = match (self.lin(r, i.seg as usize, r.gpr[RSI], i.opsz, false), self.lin(r, ES, r.gpr[RDI], i.opsz, true)) {
+                    (Ok(s), Ok(d)) => (s, d),
+                    (Err(e), _) | (_, Err(e)) => return Some(Outcome::Exception(e)),
                 };
                 let v = match self.get(env, src, i.opsz, Pend::MovsSrc) {
                     Ok(v) => v,
                     Err(o) => return Some(o),
                 };
-                match self.lin(r, ES, r.gpr[RDI]) {
-                    Ok(dst) => self.put(env, dst, v),
-                    Err(e) => Some(Outcome::Exception(e)),
-                }
+                self.put(env, dst, v)
             }
-            Kind::Stos => match self.lin(r, ES, r.gpr[RDI]) {
+            Kind::Stos => match self.lin(r, ES, r.gpr[RDI], i.opsz, true) {
                 Ok(dst) => self.put(env, dst, r.gpr[RAX] & mask(i.opsz)),
                 Err(e) => Some(Outcome::Exception(e)),
             },
             Kind::Ins => {
+                if let Err(e) = self.lin(r, ES, r.gpr[RDI], i.opsz, true) {
+                    return Some(Outcome::Exception(e));
+                }
                 self.pend = Pend::InsPort;
                 Some(Outcome::Io(IoReq { pio: true, addr: r.gpr[RDX] & 0xffff, size: i.opsz, write: false, data: 0 }))
             }
             Kind::Outs => {
-                let src = match self.lin(r, i.seg as usize, r.gpr[RSI]) {
+                let src = match self.lin(r, i.seg as usize, r.gpr[RSI], i.opsz, false) {
                     Ok(l) => l,
                     Err(e) => return Some(Outcome::Exception(e)),
                 };
@@ -1108,11 +1144,14 @@ pub fn fetch_decode(
     let lin0 = if r.mode == CpuMode::Long { r.rip } else { r.seg_base[CS].wrapping_add(r.rip) & 0xffff_ffff };
     let mut buf = [0u8; 15];
     let mut have = 0usize;
+    // Bytes of the code segment from RIP on.
+    let left = if r.mode == CpuMode::Long { 15 } else { (r.seg[CS].limit as u64 + 1).saturating_sub(r.rip).min(15) as usize };
     loop {
         let lin = if r.mode == CpuMode::Long { lin0.wrapping_add(have as u64) } else { lin0.wrapping_add(have as u64) & 0xffff_ffff };
         let fault = match walk::walk(mem, cfg, lin, Access::FETCH) {
+            _ if have >= left => Some(FetchErr::Exc(Exc::gp0())),
             Ok(t) => {
-                let n = (15 - have).min(0x1000 - (t.gpa & 0xfff) as usize);
+                let n = (left - have).min(0x1000 - (t.gpa & 0xfff) as usize);
                 if !mem.read(t.gpa, &mut buf[have..have + n]) {
                     Some(FetchErr::BadPhys(t.gpa))
                 } else {
