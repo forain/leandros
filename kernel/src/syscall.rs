@@ -2502,13 +2502,7 @@ fn dispatch_inner(
             // The fd table must be duplicated BEFORE the child is enqueued:
             // on SMP another CPU can run the child immediately, and its
             // first fd-allocating syscall would otherwise see an empty table.
-            let mut child = 0u32;
-            let ret = sched::fork_current(frame_ptr, |child_pid| {
-                child = child_pid;
-                fork_dup_tables(parent_pid, child_pid);
-            });
-            if ret < 0 { undo_unborn_child(child); }
-            ret
+            sched::fork_current(frame_ptr, |child_pid| fork_dup_tables(parent_pid, child_pid), undo_unborn_child)
         }
 
         // ── Time ─────────────────────────────────────────────────────────────
@@ -8517,23 +8511,40 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // private copy (they keep the original); a task on someone else's table
     // (or a private one shared with other processes) leaves it with a copy.
     let exec_tgid = sched::current_tgid();
+    let mut fd_err = 0;
     if sched::fdkey::any() {
         match sched::fdkey::override_of(my_tid) {
-            None => { fd_leave_to_sharers(exec_tgid); }
+            None => if let Err(e) = fd_leave_to_sharers(exec_tgid) { fd_err = e; },
             // The caller's table is not the one named by the tgid. With the
             // other threads gone that one is used by CLONE_FILES children only,
             // who take it over, or by nobody.
-            Some(k) => {
+            Some(_) => {
                 if fd_detach_sharers(exec_tgid).is_none() { close_table(exec_tgid); }
+                let k = vfs::tbl_key(exec_tgid);
                 // A private table that only the caller names moves as it is: nobody else can join it.
                 let sole = k & sched::fdkey::FD_KEY_PRIVATE != 0 && sched::fdkey::users(k, exec_tgid) == 1;
-                let new = if sole { Some(k) } else { fd_copy_own(exec_tgid, false) };
-                // First the new table gets its name: a kill during the close below finds it as the process's own.
-                if let Some(n) = new { fd_rename_table(n, exec_tgid); }
-                // Named until here, so the table outlived its copy; its other users may have gone meanwhile.
-                if sole { let _ = sched::fdkey::drop(my_tid); } else { close_own_table(my_tid); }
+                match if sole { Ok(Some(k)) } else { fd_copy_own(exec_tgid) } {
+                    // The caller goes on naming its table: the end of the process lets go of it.
+                    Err(e) => fd_err = e,
+                    Ok(new) => {
+                        // First the new table gets its name: a kill during the close below finds it as the process's own.
+                        if let Some(n) = new { fd_rename_table(n, exec_tgid, || true); }
+                        // Named until here, so the table outlived its copy; its other users may have gone meanwhile.
+                        if sole { let _ = sched::fdkey::drop(my_tid); } else { close_own_table(my_tid); }
+                        // By the tgid, which leads to the new table only now.
+                        if new.is_some() { fd_limit_sync(exec_tgid); }
+                    }
+                }
             }
         }
+    }
+    if fd_err < 0 {
+        // No memory for the copy, and no way back to the old image: the process ends, as on Linux, rather than run the
+        // new one with descriptors missing or shared.
+        drop(new_as);
+        drop(kpath);
+        drop(memfd_ref);
+        sched::exit_group_signal(11);
     }
     sched::prof::stamp(42);
     sched::robust::release_orphans(sched::current_tgid());
@@ -10463,22 +10474,50 @@ fn fd_private() -> bool {
 /// Re-create every descriptor of `tid`'s table as its own handle: a socket or
 /// epoll handle is owned by exactly one descriptor (dup makes a new handle),
 /// so a copied table must not share handle numbers with its source.
-fn fd_redup_handles(tid: u32, src: u32, dst: u32) {
-    for (fd, h) in vfs::handle_fds(tid) {
-        let d = dup_handle_across(src, dst, h);
-        vfs::renumber_handle(tid, fd, (d >= 0).then_some(d as usize));
+/// Negative: there was no room for one of them; the copy is of no use then.
+fn fd_redup_handles(src: u32, dst: u32) -> isize {
+    let Some(all) = vfs::handle_fds(dst) else { return -12 };
+    let mut err = 0;
+    // To the end in any case: no entry of the copy may go on naming a handle of the source.
+    for (fd, h) in all {
+        let d = if err == 0 { dup_handle_across(src, dst, h) } else { err };
+        vfs::renumber_handle(dst, fd, (d >= 0).then_some(d as usize));
+        // Only a shortage ends the copy. What cannot be duplicated (closed meanwhile, no description) is left out, as in fork.
+        if d == -12 || d == -24 { err = d; }
+    }
+    err
+}
+
+/// Held while a table that others name changes its key, and while a table is copied: the key read for the copy stays that
+/// table's until the end of it.
+static FD_RENAME: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
+/// The table `from` becomes `to`, if `rename` says so, which changes the key in its users: fd table, sockets and epoll holds in
+/// one step. Every lock is held until the end, and each lookup reads its key under the lock of what it looks in.
+fn fd_rename_table(from: u32, to: u32, rename: impl Fn() -> bool) -> bool {
+    // A table that is locked again at every try is waited for with the other locks held in the end.
+    const TRIES: u32 = 16;
+    let mut n = 0;
+    loop {
+        let r = epoll_rekey_if(from, to, || net_server::rekey_table_if(from, to,
+            || vfs::rekey_table_if(from, to, n >= TRIES, &rename)));
+        if let Some(r) = r { return r; }
+        n += 1;
+        vfs::table_settle(from);
     }
 }
 
-/// The table `from`, with its sockets and epoll descriptors, becomes `to`.
-fn fd_rename_table(from: u32, to: u32) {
-    vfs::rekey_table(from, to);
-    net_server::rekey_table(from, to);
-    epoll_rekey(from, to);
+/// The table of process `tgid` was a copy that belonged to nobody: a limit set meanwhile (prlimit) missed it.
+fn fd_limit_sync(tgid: u32) {
+    let limit = || sched::rlimit_of(tgid, sched::task::RLIMIT_NOFILE).min(sched::task::NR_OPEN as u64) as usize;
+    let mut l = limit();
+    loop {
+        vfs::set_fd_limit(tgid, l);
+        let now = limit();
+        if now == l { return; }
+        l = now; // set between the two: that call may have come before this one
+    }
 }
-
-/// Held while a table that others name changes its key, and while a table is copied: the copy finds all of it.
-static FD_RENAME: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
 
 /// The owner of the plain process table `tgid` stops owning it while CLONE_FILES
 /// children still share it: the table moves to a private key those children
@@ -10488,38 +10527,43 @@ fn fd_detach_sharers(tgid: u32) -> Option<u32> {
     if !sched::fdkey::any() || !sched::fdkey::has_sharers(tgid) { return None; }
     let _g = FD_RENAME.lock();
     let n = sched::fdkey::alloc_key();
-    fd_rename_table(tgid, n);
-    if sched::fdkey::rekey_shared(tgid, n) { Some(n) }
-    else { fd_rename_table(n, tgid); None }
+    fd_rename_table(tgid, n, || sched::fdkey::rekey_shared(tgid, n)).then_some(n)
 }
 
 /// Copy the calling thread's table, whatever its key is, into a new one that
 /// nobody names yet. The caller must still use its table, by its entry in
 /// `fdkey` or as the owner, so that no other user's end closes it meanwhile.
-/// `spare`: it may never be used. Until `fd_rename_table` it doesn't belong to
-/// the process then, whose record locks its end would release.
-fn fd_copy_own(tgid: u32, spare: bool) -> Option<u32> {
-    let _g = FD_RENAME.lock();
+/// Until `fd_rename_table` the copy doesn't belong to the process, whose
+/// record locks its end would release. Ok(None): the caller has no table. Err:
+/// no memory; nothing is left of the copy.
+fn fd_copy_own(tgid: u32) -> Result<Option<u32>, isize> {
+    let g = FD_RENAME.lock();
     let n = sched::fdkey::alloc_key();
-    if !vfs::copy_fd_table(tgid, n, if spare { n } else { tgid }) { return None; }
-    fd_redup_handles(n, vfs::tbl_key(tgid), n);
-    Some(n)
+    if !vfs::copy_fd_table(tgid, n, n)? { return Ok(None); }
+    let e = fd_redup_handles(vfs::tbl_key(tgid), n);
+    drop(g);
+    if e < 0 { close_table(n); return Err(e); }
+    Ok(Some(n))
 }
 
 /// The single thread of process `tgid` leaves the process's table to the
-/// CLONE_FILES children that share it and goes on with a copy. false: none does.
-fn fd_leave_to_sharers(tgid: u32) -> bool {
-    if !sched::fdkey::has_sharers(tgid) { return false; }
+/// CLONE_FILES children that share it and goes on with a copy. false: none
+/// does. Err: no memory; everything is as it was.
+fn fd_leave_to_sharers(tgid: u32) -> Result<bool, isize> {
+    if !sched::fdkey::has_sharers(tgid) { return Ok(false); }
     // First the copy: once the children have the table, their end closes it.
-    let new = fd_copy_own(tgid, true);
+    let new = fd_copy_own(tgid)?;
     let left = fd_detach_sharers(tgid).is_some();
     match new {
-        Some(n) if left => fd_rename_table(n, tgid),
+        Some(n) if left => {
+            fd_rename_table(n, tgid, || true);
+            fd_limit_sync(tgid);
+        }
         // The children went meanwhile: the table is the caller's alone.
         Some(n) => close_table(n),
         None => {}
     }
-    left
+    Ok(left)
 }
 
 /// CLONE_FILES for a non-thread child: it names the creator's fd table.
@@ -10528,12 +10572,22 @@ fn fd_share_with(parent_pid: u32, child_pid: u32) -> bool {
 }
 
 fn fd_unshare_current() -> isize {
+    // A kill waits: until the thread names its copy nobody else could give it back.
+    sched::ksync::must_finish_begin();
+    let r = fd_unshare_own();
+    sched::ksync::must_finish_end();
+    r
+}
+
+fn fd_unshare_own() -> isize {
     let tid = current_pid();
     let tgid = sched::current_tgid();
     let old = vfs::tbl_key(tgid);
     // The owner of a table CLONE_FILES children share: they keep the original,
     // the caller continues on a copy.
-    if old == tgid && sched::fdkey::thread_group_single(tgid) && fd_leave_to_sharers(tgid) { return 0; }
+    if old == tgid && sched::fdkey::thread_group_single(tgid) {
+        match fd_leave_to_sharers(tgid) { Ok(true) => return 0, Ok(false) => {} Err(e) => return e }
+    }
     // The owner may have left the table meanwhile: its key and its users belong together.
     let users = {
         let _g = FD_RENAME.lock();
@@ -10542,13 +10596,15 @@ fn fd_unshare_current() -> isize {
         sched::fdkey::users(old, owner)
     };
     if users <= 1 { return 0; }
-    let Some(new) = fd_copy_own(tgid, false) else { return 0 };
+    let new = match fd_copy_own(tgid) { Ok(Some(n)) => n, Ok(None) => return 0, Err(e) => return e };
     match sched::fdkey::replace(tid, new, tgid) {
         None => { close_table(new); return -12; }
         // The other users of a private table went meanwhile.
         Some((k, true)) if k & sched::fdkey::FD_KEY_PRIVATE != 0 => close_table(k),
         Some(_) => {}
     }
+    vfs::set_table_owner(new, tgid);
+    fd_limit_sync(tgid);
     0
 }
 
@@ -14590,7 +14646,7 @@ fn close_displaced(pid: u32, h: usize, maybe_held: bool) {
 /// Is handle `h` still open in thread group `tgid` (after an exec sweep or a
 /// fork that did not copy it)?
 fn handle_alive(tgid: u32, h: usize) -> bool {
-    if is_epoll_handle(h) { epoll_inst_for(h, ep_key(tgid)).is_some() }
+    if is_epoll_handle(h) { epoll_inst_for(h, tgid).is_some() }
     else if is_sock_handle(h) { net_server::sock_is_open(tgid, h) }
     else { true }
 }
@@ -14612,7 +14668,7 @@ const ANON_INODE_INO: u64 = 0x5000_0000;
 fn handle_stat(pid: u32, h: usize) -> Option<(u32, u64, u64)> {
     const S_IFSOCK: u32 = 0o140000;
     if is_epoll_handle(h) {
-        return epoll_inst_for(h, ep_key(pid)).map(|_| (0o600, ANON_INODE_INO, ANON_INODE_DEV));
+        return epoll_inst_for(h, pid).map(|_| (0o600, ANON_INODE_INO, ANON_INODE_DEV));
     }
     if is_sock_handle(h) {
         return net_server::fd_ofd(pid, h).map(|ofd| (S_IFSOCK | 0o777, ofd as u64, SOCKFS_DEV));
@@ -14638,7 +14694,7 @@ fn not_a_socket(number: usize, fd: usize) -> Option<isize> {
     // Epoll fds live above the socket range, in their own table: an open one
     // is a non-socket too, a closed (or never-held) number is EBADF.
     if is_epoll_handle(fd) {
-        return Some(if epoll_inst_for(fd, ep_cur()).is_some() { -88 } else { -9 });
+        return Some(if epoll_inst_for(fd, sched::current_tgid()).is_some() { -88 } else { -9 });
     }
     if is_sock_handle(fd) { return None; }
     Some(if vfs::fd_ofd(current_pid(), fd).is_some() { -88 } else { -9 }) // ENOTSOCK / EBADF
@@ -16593,12 +16649,11 @@ pub fn init_exit_teardown() {
 /// (`EXIT_GROUP` below) can release a *sibling* thread's resources too — that
 /// thread never gets to run its own `EXIT` syscall, since it's being killed
 /// out from under it.
-/// A fork/vfork whose `before_enqueue` hook already duplicated the parent's fd
-/// and socket tables for `child`, and which then failed (the task table was
-/// full at enqueue): release everything the hook took, or those tables stay
-/// claimed by a pid that never ran. `child == 0`: the hook never ran.
+/// A fork/vfork whose `before_enqueue` hook duplicated the parent's fd
+/// and socket tables for `child`, or a part of them, and which then failed (no
+/// memory, the task table was full at enqueue): release everything the hook
+/// took, or those tables stay claimed by a pid that never ran.
 fn undo_unborn_child(child: u32) {
-    if child == 0 { return; }
     vfs_close_all_for(child);
     sched::clear_exe_path(child);
 }
@@ -18471,18 +18526,20 @@ impl EpollFdTable {
     }
 
     /// A fresh entry for instance `inst`, held by `tgid` (the caller takes the
-    /// instance reference). None: the table is full.
-    fn alloc(&mut self, inst: u64, tgid: u32, cloexec: bool) -> Option<usize> {
+    /// instance reference). EMFILE: the table is full; ENOMEM.
+    fn alloc(&mut self, inst: u64, tgid: u32, cloexec: bool) -> Result<usize, isize> {
         let i = match self.t.iter().position(|e| !e.in_use) {
             Some(i) => i,
             None => {
-                if self.t.len() >= MAX_EPOLL_FDS || self.t.try_reserve(1).is_err() { return None; }
+                if self.t.len() >= MAX_EPOLL_FDS { return Err(-24); }
+                if self.t.len() == self.t.capacity()
+                    && (mm::failinj::fail(mm::failinj::FDTAB) || self.t.try_reserve(1).is_err()) { return Err(-12); }
                 self.t.push(EpollFdEntry::EMPTY);
                 self.t.len() - 1
             }
         };
         self.t[i] = EpollFdEntry { in_use: true, inst, cloexec, tgid, extra: 0 };
-        Some(i)
+        Ok(i)
     }
 
     /// Give `tgid` a copy of entry `i` (fork).
@@ -18518,19 +18575,27 @@ impl EpollFdTable {
         Some(usize::MAX)
     }
 
-    /// Every entry index `tgid` holds, with its FD_CLOEXEC.
-    fn held_by(&self, tgid: u32) -> alloc::vec::Vec<(usize, bool)> {
-        let mut v: alloc::vec::Vec<(usize, bool)> = self.t.iter().enumerate()
-            .filter(|(_, e)| e.in_use && e.tgid == tgid).map(|(i, e)| (i, e.cloexec)).collect();
-        v.extend(self.extra.iter().filter(|h| h.tgid == tgid).map(|h| (h.idx as usize, h.cloexec)));
-        v
-    }
-
     /// The lowest number from `from` on that `tgid` holds.
     fn next_held_by(&self, tgid: u32, from: usize) -> Option<usize> {
         let own = self.t.iter().enumerate().skip(from).find(|(_, e)| e.in_use && e.tgid == tgid).map(|(i, _)| i);
         let copy = self.extra.iter().filter(|h| h.tgid == tgid && h.idx as usize >= from).map(|h| h.idx as usize).min();
         own.into_iter().chain(copy).min()
+    }
+
+    /// Give `child`, a new process, a copy of every entry `parent` holds. false: no memory, and nothing done.
+    fn fork(&mut self, parent: u32, child: u32) -> bool {
+        let old = self.extra.len();
+        let n = self.t.iter().filter(|e| e.in_use && e.tgid == parent).count()
+            + self.extra.iter().filter(|h| h.tgid == parent).count();
+        if n == 0 { return true; }
+        if mm::failinj::fail(mm::failinj::FDTAB) || self.extra.try_reserve(n).is_err() { return false; }
+        for i in 0..self.t.len() {
+            if self.t[i].in_use && self.t[i].tgid == parent { let c = self.t[i].cloexec; self.add_holder(i, child, c); }
+        }
+        for k in 0..old {
+            if self.extra[k].tgid == parent { let h = self.extra[k]; self.add_holder(h.idx as usize, child, h.cloexec); }
+        }
+        true
     }
 
     /// Some holder of any number on instance `slot` (to re-home an instance
@@ -18563,12 +18628,14 @@ fn epoll_inst_of(epfd: usize) -> Option<u64> {
     if e.in_use { Some(e.inst) } else { None }
 }
 
-/// Resolve an epoll fd to its instance for thread group `tgid`: None
-/// (EBADF) unless `tgid` holds the number — it created it, dup'd it, or
-/// inherited it across fork.
-fn epoll_inst_for(epfd: usize, tgid: u32) -> Option<u64> {
+/// Resolve an epoll fd to its instance for process `pid` (or the table with
+/// that private key): None (EBADF) unless it holds the number — it created it,
+/// dup'd it, or inherited it across fork. The holder id is read under the lock
+/// (`epoll_rekey_if`), so pass the process and not an id read before.
+fn epoll_inst_for(epfd: usize, pid: u32) -> Option<u64> {
     let i = epoll_fd_index(epfd)?;
-    EPOLL_FDS.lock().inst_for(i, tgid)
+    let t = EPOLL_FDS.lock();
+    t.inst_for(i, ep_key(pid))
 }
 
 /// fork/vfork: the child (`child`, its own thread group) gets a copy of
@@ -18582,12 +18649,15 @@ fn epoll_inst_for(epfd: usize, tgid: u32) -> Option<u64> {
 /// parent's does; the net server does not copy inet and listening sockets,
 /// so their descriptors are dropped from the child's table here. (All three
 /// fork paths go through this one function so none can miss a step.)
-fn fork_dup_tables(parent_pid: u32, child_pid: u32) {
+/// Negative: no memory; the caller gives back what is there (`undo_unborn_child`).
+fn fork_dup_tables(parent_pid: u32, child_pid: u32) -> isize {
     let msg = make_vfs_msg(vfs::VFS_FORK_DUP, &[parent_pid as u64, child_pid as u64]);
-    let _ = vfs::handle(&msg, parent_pid);
+    let r = net_reply_val(&vfs::handle(&msg, parent_pid));
+    if r < 0 { return r; }
     let nmsg = make_vfs_msg(net_server::NET_FORK_DUP, &[parent_pid as u64, child_pid as u64]);
-    let _ = net_server::handle(&nmsg, parent_pid);
-    epoll_fork_dup(parent_pid, child_pid);
+    let r = net_reply_val(&net_server::handle(&nmsg, parent_pid));
+    if r < 0 { return r; }
+    if !epoll_fork_dup(parent_pid, child_pid) { return -12; }
     vfs::exe_pin_inherit(sched::tgid_of(parent_pid), child_pid);
     stdio_flags_fork(sched::tgid_of(parent_pid), child_pid);
     vfs::prune_handles(child_pid, |h| handle_alive(child_pid, h));
@@ -18595,16 +18665,25 @@ fn fork_dup_tables(parent_pid: u32, child_pid: u32) {
     // reference on every handle of the parent's PROCESS, but the child only
     // inherited the fd table of the forking thread (a thread that unshared
     // its table has a different one). Release what the child cannot name.
-    let named = vfs::table_handles(child_pid);
-    for fd in net_server::open_sock_fds(child_pid) {
-        if !named.contains(&fd) {
+    let Some(mut named) = vfs::handle_fds(child_pid) else { return -12 };
+    named.sort_unstable_by_key(|&(_, h)| h);
+    let is_named = |h: usize| named.binary_search_by_key(&h, |&(_, h)| h).is_ok();
+    let mut from = 0;
+    loop {
+        let mut fds = [0usize; 32];
+        let n = net_server::open_sock_fds_from(child_pid, from, &mut fds);
+        if n == 0 { break; }
+        from = fds[n - 1] + 1;
+        for &fd in fds[..n].iter().filter(|&&fd| !is_named(fd)) {
             let m = make_vfs_msg(net_server::NET_CLOSE, &[fd as u64]);
             let _ = net_server::handle(&m, child_pid);
         }
     }
-    let held = { EPOLL_FDS.lock().held_by(child_pid) };
-    for (i, _) in held {
-        if !named.contains(&(EPOLL_FD_BASE + i)) { let _ = epoll_fd_drop(i, child_pid); }
+    let mut from = 0;
+    loop {
+        let Some(i) = EPOLL_FDS.lock().next_held_by(child_pid, from) else { return 0 };
+        if !is_named(EPOLL_FD_BASE + i) { let _ = epoll_fd_drop(i, || child_pid); }
+        from = i + 1;
     }
 }
 
@@ -18618,33 +18697,31 @@ fn ep_key(pid: u32) -> u32 {
 fn ep_cur() -> u32 { vfs::tbl_key(sched::current_tgid()) }
 
 /// The fd table `from` becomes `to`: its epoll holds and instance ownership follow.
-fn epoll_rekey(from: u32, to: u32) {
+/// If `rename` says so; it runs with both epoll locks held (they come before the net server's and the fd tables'). Returns its
+/// answer; None: not now (see `vfs::rekey_table_if`).
+fn epoll_rekey_if(from: u32, to: u32, rename: impl Fn() -> Option<bool>) -> Option<bool> {
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
+    if !rename()? { return Some(false); }
     for e in t.t.iter_mut() { if e.in_use && e.tgid == from { e.tgid = to; } }
     for h in t.extra.iter_mut() { if h.tgid == from { h.tgid = to; } }
     for inst in ep.iter_mut() {
         if inst.in_use && inst.owner_tgid == from { inst.owner_tgid = to; inst.owner_pid = to; }
     }
+    Some(true)
 }
 
 /// Duplicate handle `h` of table `src` into table `dst` (a split fd table:
 /// every descriptor gets its own handle). Returns the new handle.
 fn dup_handle_across(src: u32, dst: u32, h: usize) -> isize {
     if is_epoll_handle(h) {
-        let cx = EPOLL_FDS.lock().held_by(src).iter().any(|&(i, c)| c && EPOLL_FD_BASE + i == h);
-        return epoll_dup_into(h, src, dst, cx);
+        let cx = epoll_fd_index(h).and_then(|i| EPOLL_FDS.lock().held(i, src)) == Some(true);
+        return epoll_dup_into(h, || src, || dst, cx);
     }
-    let cx = net_server::sock_cloexec(src, h);
-    let d = net_server::dup_in(src, h, cx);
-    if d < 0 { return d; }
-    net_server::move_slot(src, d as usize, dst)
+    net_server::dup_across(src, h, dst)
 }
 
-fn epoll_fork_dup(parent: u32, child: u32) {
-    let mut t = EPOLL_FDS.lock();
-    for (i, cloexec) in t.held_by(parent) { t.add_holder(i, child, cloexec); }
-}
+fn epoll_fork_dup(parent: u32, child: u32) -> bool { EPOLL_FDS.lock().fork(parent, child) }
 
 /// fcntl on an epoll fd. Supports the dup commands mio/tokio actually use;
 /// flag commands are accepted as no-ops (epoll fds carry no meaningful
@@ -18654,11 +18731,11 @@ fn epoll_fcntl(epfd: usize, cmd: usize, arg: usize) -> isize {
     const F_GETFD: usize = 1;
     const F_SETFD: usize = 2;
     const F_DUPFD_CLOEXEC: usize = 1030;
-    let tgid = sched::current_tgid();
     let i = match epoll_fd_index(epfd) { Some(i) => i, None => return -9 };
     match cmd {
         F_GETFD | F_SETFD => {
             let mut t = EPOLL_FDS.lock();
+            let tgid = ep_cur();
             let c = match t.held(i, tgid) { Some(c) => c, None => return -9 };
             if cmd == F_SETFD { t.set_cloexec(i, tgid, arg & 1 != 0); 0 } else { c as isize }
         }
@@ -18666,29 +18743,34 @@ fn epoll_fcntl(epfd: usize, cmd: usize, arg: usize) -> isize {
             if arg >= vfs::fd_limit(sched::current_pid()) { return -22; } // EINVAL
             let mut ep = EPOLL_INSTANCES.lock();
             let mut t = EPOLL_FDS.lock();
+            let tgid = ep_cur();
             let inst = match t.inst_for(i, tgid) { Some(s) => s, None => return -9 };
             let Some(e) = ep_at_mut(&mut ep, inst) else { return -9 };
             match t.alloc(inst, tgid, cmd == F_DUPFD_CLOEXEC) {
-                Some(n) => { e.refs += 1; (EPOLL_FD_BASE + n) as isize }
-                None => -24, // EMFILE
+                Ok(n) => { e.refs += 1; (EPOLL_FD_BASE + n) as isize }
+                Err(er) => er,
             }
         }
-        _ => if EPOLL_FDS.lock().held(i, tgid).is_some() { fcntl_rest(cmd) } else { -9 }, // F_GETFL/F_SETFL among them
+        // F_GETFL/F_SETFL among them
+        _ => {
+            let held = { let t = EPOLL_FDS.lock(); t.held(i, ep_cur()).is_some() };
+            if held { fcntl_rest(cmd) } else { -9 }
+        }
     }
 }
 
 /// A new epoll handle for thread group `dst` on the instance that handle `h`
 /// names in thread group `src` (pidfd_getfd). EBADF unless `src` holds `h`.
 /// The caller gives the new handle a descriptor (or closes it).
-fn epoll_dup_into(h: usize, src: u32, dst: u32, cloexec: bool) -> isize {
+fn epoll_dup_into(h: usize, src: impl FnOnce() -> u32, dst: impl FnOnce() -> u32, cloexec: bool) -> isize {
     let i = match epoll_fd_index(h) { Some(i) => i, None => return -9 };
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
-    let inst = match t.inst_for(i, src) { Some(s) => s, None => return -9 };
+    let inst = match t.inst_for(i, src()) { Some(s) => s, None => return -9 };
     let Some(e) = ep_at_mut(&mut ep, inst) else { return -9 };
-    match t.alloc(inst, dst, cloexec) {
-        Some(n) => { e.refs += 1; (EPOLL_FD_BASE + n) as isize }
-        None => -24, // EMFILE
+    match t.alloc(inst, dst(), cloexec) {
+        Ok(n) => { e.refs += 1; (EPOLL_FD_BASE + n) as isize }
+        Err(er) => er,
     }
 }
 
@@ -18697,9 +18779,16 @@ fn epoll_dup_into(h: usize, src: u32, dst: u32, cloexec: bool) -> isize {
 /// by holder, so without this every EPOLL_CLOEXEC instance survived exec and
 /// held its slot of the global pool until the process exited.
 fn epoll_exec_cloexec(tgid: u32) {
-    let fds: alloc::vec::Vec<usize> = EPOLL_FDS.lock().held_by(tgid).into_iter()
-        .filter(|&(_, c)| c).map(|(i, _)| i).collect();
-    for i in fds { let _ = epoll_fd_drop(i, tgid); }
+    let mut from = 0;
+    loop {
+        let (i, cloexec) = {
+            let t = EPOLL_FDS.lock();
+            let Some(i) = t.next_held_by(tgid, from) else { return };
+            (i, t.held(i, tgid) == Some(true))
+        };
+        if cloexec { let _ = epoll_fd_drop(i, || tgid); }
+        from = i + 1;
+    }
 }
 
 /// First epoll handle (see `vfs::EPOLL_HANDLE_BASE`): above every descriptor
@@ -18797,16 +18886,18 @@ static EPOLL_INSTANCES: sched::lockwatch::TrackedMutex<alloc::vec::Vec<EpollInst
 /// (and all interests with it) when the last alias goes away.
 fn sys_epoll_close(epfd: usize) -> isize {
     match epoll_fd_index(epfd) {
-        Some(i) => epoll_fd_drop(i, ep_cur()),
+        Some(i) => epoll_fd_drop(i, ep_cur),
         None => -9,
     }
 }
 
-/// Drop `tgid`'s copy of epoll fd index `i`; the instance goes with the
+/// Drop the copy of epoll fd index `i` that the table `key()` has (asked under
+/// the locks, see `epoll_rekey_if`); the instance goes with the
 /// last reference to it (every number aliasing it, in every process).
-fn epoll_fd_drop(i: usize, tgid: u32) -> isize {
+fn epoll_fd_drop(i: usize, key: impl FnOnce() -> u32) -> isize {
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
+    let tgid = key();
     match t.drop_holder(i, tgid) {
         None => -9, // EBADF
         Some(usize::MAX) => {
@@ -18872,7 +18963,7 @@ fn epoll_close_all(tgid: u32) {
     let mut from = 0;
     loop {
         let Some(i) = EPOLL_FDS.lock().next_held_by(tgid, from) else { return };
-        let _ = epoll_fd_drop(i, tgid);
+        let _ = epoll_fd_drop(i, || tgid);
         from = i + 1;
     }
 }
@@ -19001,12 +19092,13 @@ fn sys_epoll_create1(flags: usize) -> isize {
     }
     // Owner is the thread group, not the creating thread: the instance must
     // survive its creator thread's exit and be cleaned up with the process.
-    let pid = ep_cur();
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
+    let pid = ep_cur();
     let i = match ep.iter().position(|e| !e.in_use) {
         Some(i) => i,
-        None if ep.len() < MAX_EPOLL_INSTANCES && ep.try_reserve(1).is_ok() => {
+        None if ep.len() < MAX_EPOLL_INSTANCES => {
+            if ep.try_reserve(1).is_err() { return -12; }
             ep.push(EpollInstance::empty());
             ep.len() - 1
         }
@@ -19014,7 +19106,7 @@ fn sys_epoll_create1(flags: usize) -> isize {
     };
     let id = ep_id(i);
     match t.alloc(id, pid, flags & EPOLL_CLOEXEC != 0) {
-        Some(fd_idx) => {
+        Ok(fd_idx) => {
             ep[i] = EpollInstance::empty();
             ep[i].in_use    = true;
             ep[i].owner_pid  = pid;
@@ -19024,7 +19116,8 @@ fn sys_epoll_create1(flags: usize) -> isize {
             drop(t); drop(ep);
             publish_handle(current_pid(), fd_idx + EPOLL_FD_BASE, 0)
         }
-        None => { drop(t); drop(ep); report_epoll_full("fd", MAX_EPOLL_FDS); -23 } // ENFILE: global table
+        Err(-12) => -12,
+        Err(_) => { drop(t); drop(ep); report_epoll_full("fd", MAX_EPOLL_FDS); -23 } // ENFILE: global table
     }
 }
 
@@ -19040,7 +19133,7 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     // process (real POSIX fd-table semantics) — see the identical comment on
     // sys_epoll_wait's check for the bug this fixes — and by a fork child's
     // copy of the number (`epoll_fork_dup`).
-    let tgid = ep_cur();
+    let tgid = sched::current_tgid();
     // The event is read before EPOLL_INSTANCES is taken, fault-tolerantly: a
     // fault under that lock stalls every epoll caller, and a bad pointer is
     // EFAULT, not a killed caller holding it. (Not necessarily 8-byte
@@ -19289,7 +19382,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
     if !validate_user_buf(events_ptr, maxevents * EPOLL_EVENT_SIZE) { return -14; }
 
     // Held by the caller's thread group: its creator, a dup, or a fork copy.
-    let inst = match epoll_inst_for(epfd, ep_cur()) {
+    let inst = match epoll_inst_for(epfd, sched::current_tgid()) {
         Some(s) => s,
         None => return -9, // EBADF
     };
@@ -20307,6 +20400,10 @@ fn probe_interest(pid: u32, inst: u64, it: &EpollInterest, depth: u32) -> (u32, 
     };
     let holder = if (it.fd as usize) < net_server::SOCK_FD_BASE { vfs::ofd_holder(owner, it.ofd) }
                  else { net_server::ofd_holder(owner, it.ofd) };
+    // The table got another key meanwhile (`epoll_rekey_if`): look there.
+    if holder.is_none() && ep_at(&EPOLL_INSTANCES.lock(), inst).is_some_and(|e| e.owner_tgid != owner) {
+        return probe_interest(pid, inst, it, depth);
+    }
     match holder {
         Some((t, f)) if f <= u32::MAX as usize => {
             {
@@ -20942,7 +21039,7 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32, events: u32) -> u32 {
     // `poll_fd()` IS an epoll fd) returned from `dispatch(100ms)` ~4600×/s in
     // the COSMIC panel.
     if is_epoll_handle(fd) {
-        let inst = match epoll_inst_for(fd, ep_key(pid)) { Some(s) => s, None => return POLLNVAL };
+        let inst = match epoll_inst_for(fd, pid) { Some(s) => s, None => return POLLNVAL };
         {
             // Scoped: the lock must be dropped before the recursive probe —
             // epoll_any_ready_nested re-takes it per interest (invariant
@@ -22356,7 +22453,7 @@ fn sys_pidfd_getfd(pidfd: usize, targetfd: usize, flags: usize) -> isize {
         let h = vfs::resolve_user_fd(pid, targetfd);
         if is_epoll_handle(h) {
             let me = current_pid();
-            let d = epoll_dup_into(h, pid, sched::current_tgid(), true);
+            let d = epoll_dup_into(h, || ep_key(pid), ep_cur, true);
             if !same() {
                 if d >= 0 { close_handle(me, d as usize); }
                 continue;
@@ -22821,8 +22918,6 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
         // A vfork-style child gets its own fd table (below): EAGAIN up front
         // when the vfs pool has none left, as for fork.
         if flags & CLONE_THREAD == 0 && !vfs::fd_table_slot_free() { return -11; }
-        let mut child = 0u32;
-        let mut threaded = 0u32;
         let ret = clone_thread(flags, req.set_tid, child_stack, tls, ptid, ctid, frame_ptr, req.mntns, |child_pid| {
             // Real CLONE_THREAD siblings (pthread_create) share the leader's
             // tgid and, today, have no fd table of their own at all — every
@@ -22838,24 +22933,23 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
             // first fd syscall — VFS_FORK_DUP is exactly fork_current's own
             // fix for the identical fork() case (see the FORK arm above).
             if flags & CLONE_THREAD == 0 {
-                child = child_pid;
                 if flags & CLONE_FILES != 0 && fd_share_with(parent_pid, child_pid) {
                     vfs::fd_table_shared(parent_pid);
                     stdio_flags_fork(sched::tgid_of(parent_pid), child_pid);
                 } else {
-                    fork_dup_tables(parent_pid, child_pid);
+                    let e = fork_dup_tables(parent_pid, child_pid);
+                    if e < 0 { return e; }
                 }
                 drop_child_pidfd(child_pid);
             } else {
                 vfs::fd_table_shared(parent_pid);
                 // A thread joins its creator's private fd table, if any.
-                if sched::fdkey::any() && sched::fdkey::inherit(current_pid(), child_pid) { threaded = child_pid; }
+                if sched::fdkey::any() { sched::fdkey::inherit(current_pid(), child_pid); }
             }
+            0
+        }, |child_pid| {
+            if flags & CLONE_THREAD == 0 { undo_unborn_child(child_pid); } else { let _ = sched::fdkey::drop(child_pid); }
         });
-        if ret < 0 {
-            undo_unborn_child(child);
-            if threaded != 0 { let _ = sched::fdkey::drop(threaded); }
-        }
         ret
     } else {
         // fd tables are keyed by tgid, so the parent must be identified by its
@@ -22881,18 +22975,17 @@ fn clone_or_fork_inner(req: &CloneReq, pidfd: Option<usize>, frame_ptr: usize) -
         };
         // Duplicate the fd table before the child becomes runnable (see the
         // FORK arm of syscall_dispatch for the SMP race this prevents).
-        let mut child = 0u32;
         let ret = sched::fork_current_with(frame_ptr, opts, |child_pid| {
-            child = child_pid;
             if flags & CLONE_FILES != 0 && fd_share_with(parent_pid, child_pid) {
                 vfs::fd_table_shared(parent_pid);
                 stdio_flags_fork(sched::tgid_of(parent_pid), child_pid);
             } else {
-                fork_dup_tables(parent_pid, child_pid);
+                let e = fork_dup_tables(parent_pid, child_pid);
+                if e < 0 { return e; }
             }
             drop_child_pidfd(child_pid);
-        });
-        if ret < 0 { undo_unborn_child(child); }
+            0
+        }, undo_unborn_child);
         // CLONE_PARENT_SETTID on a plain fork names a word in the PARENT's
         // memory (the child got its own copy at fork), and only the parent
         // returns here with a positive pid.
