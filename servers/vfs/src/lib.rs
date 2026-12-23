@@ -2493,6 +2493,41 @@ pub fn resolve_user_fd(pid: u32, fd: usize) -> usize {
     resolve_fd(pid, fd)
 }
 
+/// [`resolve_user_fd`] for a call that uses the descriptor more than once. A socket handle of a table that several threads
+/// use (or of any table, with `always`) is given to `hold` with the table's key while the table is still locked, so no
+/// close can come in between: that removes the entry first ([`take_handle`]). `hold` says no: `BAD_FD`.
+#[inline]
+pub fn resolve_held(pid: u32, fd: usize, always: bool, hold: impl FnOnce(u32, usize) -> bool) -> (usize, bool) {
+    if fd >= FD_NUMBER_CEIL { return (resolve_user_fd(pid, fd), false); }
+    with_tbl(sched::tgid_of(pid), |t| {
+        let h = handle_of(&t.fds.get(fd)?.kind)?;
+        if h >= EPOLL_HANDLE_BASE || !(t.multi || always) { return Some((h, false)); }
+        Some(if hold(t.pid, h) { (h, true) } else { (BAD_FD, false) })
+    }).flatten().unwrap_or((fd, false))
+}
+
+/// A socket handle that no socket ever has: what a descriptor names whose socket is being replaced.
+const NO_HANDLE: usize = EPOLL_HANDLE_BASE - 1;
+
+/// close(2) of a socket or epoll descriptor: free the number and return the handle, which is the caller's to close. Of two
+/// threads that close one descriptor only one gets it. With `keep` the number stays taken and names nothing (dup2, which
+/// puts something else there next).
+pub fn take_handle(pid: u32, fd: usize, keep: bool) -> Option<usize> {
+    with_tbl(sched::tgid_of(pid), |t| {
+        let h = handle_of(&t.fds.get(fd)?.kind)?;
+        if h == NO_HANDLE { return None; }
+        if keep { t.fds.set(fd, handle_entry(NO_HANDLE)); } else { t.fds.clear(fd); }
+        Some(h)
+    }).flatten()
+}
+
+/// The replacement [`take_handle`] kept `fd` for did not happen: the number is free.
+pub fn free_kept(pid: u32, fd: usize) {
+    with_tbl(sched::tgid_of(pid), |t| {
+        if t.fds.get(fd).and_then(|e| handle_of(&e.kind)) == Some(NO_HANDLE) { t.fds.clear(fd); }
+    });
+}
+
 /// The socket handle a descriptor names, if `fd` is a socket's.
 pub fn sock_alias_of(pid: u32, fd: usize) -> Option<usize> {
     match vfs_get_node_kind(pid, fd) {
@@ -2611,8 +2646,8 @@ pub fn install_handle(pid: u32, h: usize, min: usize) -> isize {
 }
 
 /// Make descriptor `fd` name handle `h` (dup2/dup3 of a socket or an epoll fd
-/// onto `fd`). Whatever `fd` held is released, as dup2 does; a handle entry it
-/// held has already been closed by the caller. Returns `fd`, or -EBADF when
+/// onto `fd`). Whatever `fd` held is released, as dup2 does; a handle it
+/// named was taken out and closed by the caller ([`take_handle`]). Returns `fd`, or -EBADF when
 /// `fd` is at or past the limit (the caller still owns `h` then).
 pub fn install_handle_at(pid: u32, fd: usize, h: usize) -> isize {
     if fd >= FD_NUMBER_CEIL || !is_handle(h) { return -9; } // EBADF
