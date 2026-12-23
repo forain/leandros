@@ -644,6 +644,8 @@ Suspend is layered, from safe to risky, and everything past the first layer is b
    `pm.s3_xhci=auto|restore|reinit`.
 
 State: S3 works end to end in QEMU x86_64 (`echo +6 > wakealarm; echo mem > state`, resumed with `PM1_STS` RTC and WAK set).
+`suspendtest --s3` checks clocks, timers, steal time and disks across one such sleep; `runtests.py x86_64 <tag> --suite s3guesthost` boots a
+guest for it. One sleep per boot: QEMU resets the virtio devices at the wake, and a second one hangs.
 On the laptop the first attempt did not come back and needed the power button; the AP-park step (to drop `nosmp`) and a
 supervised retry with the xHCI layer in place have not been done. Treat laptop S3 as unresolved; the freeze cycle is the
 part proven on hardware paths.
