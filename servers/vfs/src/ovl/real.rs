@@ -197,17 +197,8 @@ pub fn lchown(pid: u32, path: &[u8], uid: u32, gid: u32) -> Result<(), i32> {
     call(pid, VFS_LCHOWN, &[p(&c), uid as u64, gid as u64]).map(|_| ())
 }
 
-/// Make the new object `path` of mount `pid` the property of the task that asked for it: the kernel's own change, without
-/// the mounter's CAP_CHOWN. `mode`: set again afterwards (a chown clears the setid bits). EOVERFLOW: the ids do not exist
-/// in the mounter's user namespace.
-pub fn set_creator(pid: u32, path: &[u8], uid: u32, gid: u32, mode: Option<u32>) -> Result<(), i32> {
-    let view = crate::cred_of(pid).view;
-    if !view.maps_k(0, uid) || !view.maps_k(1, gid) { return Err(75); }
-    let k = super::kernel_pid();
-    lchown(k, path, uid, gid)?;
-    if let Some(m) = mode { chmod(k, path, m)?; }
-    Ok(())
-}
+/// The file ids `pid` creates with.
+pub fn ids(pid: u32) -> (u32, u32) { let c = crate::cred_of(pid); (c.euid, c.egid) }
 
 /// Set atime/mtime (sec, nsec each) without following a final symlink.
 pub fn utimens(pid: u32, path: &[u8], at: (i64, i64), mt: (i64, i64)) -> Result<(), i32> {
@@ -273,8 +264,6 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
 // Selftest mount ids: far from anything a real overlay mount will use.
 const ST_ROOT: u32 = 0x0FFF_FFF0;
 const ST_USER: u32 = 0x0FFF_FFF1;
-/// Mount id of [`super::kernel_pid`].
-pub(super) const KERNEL_ID: u32 = 0x0FFF_FFF2;
 
 fn run_base(out: &mut Vec<u8>, base: &[u8], tag: &str) {
     let rp = super::pseudo_pid(ST_ROOT);

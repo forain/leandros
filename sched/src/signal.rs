@@ -1140,6 +1140,25 @@ pub fn fatal_signal_pending() -> bool {
     false
 }
 
+/// [`fatal_signal_pending`], or an unblocked signal waits for this thread whose default action ends the process (Ctrl-C without a
+/// handler): Linux turns such a signal into a SIGKILL when it is sent, so there it ends every killable wait.
+pub fn fatal_or_default_kill_pending() -> bool {
+    let pid = super::current_pid();
+    if pid == 0 { return false; }
+    if fatal_signal_pending() { return true; }
+    if super::current_sig_quiet() { return false; }
+    let rq = super::RUN_QUEUE.lock();
+    let Some(t) = rq.find_pid(pid) else { return false };
+    let Some(l) = rq.find_pid(t.tgid) else { return true };
+    let mut set = (t.signal_pending | l.shared_signal_pending) & !t.signal_mask;
+    while set != 0 {
+        let sig = set.trailing_zeros() + 1;
+        if default_terminates(sig) && l.signal_actions[(sig - 1) as usize].handler == 0 { return true; }
+        set &= set - 1;
+    }
+    false
+}
+
 /// SIGCHLD to the parent of process `tgid` for a stop/continue, honouring
 /// the parent's SA_NOCLDSTOP. Runs with no locks held.
 pub(crate) fn notify_parent_state_change(tgid: super::task::Pid, ppid: super::task::Pid,

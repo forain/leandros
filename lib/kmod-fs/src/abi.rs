@@ -533,6 +533,7 @@ pub type CopyRawFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> usize;
 pub type PollWakeFn = unsafe extern "C" fn();
 pub type PollPrepareFn = unsafe extern "C" fn(u64);
 pub type HasSignalFn = unsafe extern "C" fn() -> u32;
+pub type FsWaitFn = unsafe extern "C" fn(Option<extern "C" fn(usize) -> u32>, usize) -> u32;
 pub type CredOfFn = unsafe extern "C" fn(u32, *mut xattr::Cred, usize) -> i32;
 pub type ChrdevRegisterFn = unsafe extern "C" fn(kmod_abi::KmodId, u32, u32, *const u8, usize, *const KChrOps, usize) -> i64;
 pub type ChrdevUnregisterFn = unsafe extern "C" fn(i64) -> i32;
@@ -559,6 +560,14 @@ pub mod sys_fsk {
         pub fn kapi_poll_cancel();
         /// 1 when the current task has a deliverable signal.
         pub fn kapi_has_signal() -> u32;
+        /// Sleep until `cond(ctx)` is not 0 (1) or a signal the thread will die of is pending (0): the wait of a module's sleeping
+        /// lock. `cond` runs with interrupts off and must not sleep. The caller has entered `KStoreOps::critical`: a thread killed in
+        /// this wait must come back out of it.
+        pub fn kapi_fs_wait_killable(cond: Option<extern "C" fn(usize) -> u32>, ctx: usize) -> u32;
+        /// Every `kapi_fs_wait_killable` looks at its condition again. Any context.
+        pub fn kapi_fs_wait_wake();
+        /// 1 when a signal the current thread will die of is pending (killed, or a default action that ends the process).
+        pub fn kapi_fs_dying() -> u32;
         /// Credentials of `pid` (`vfs_server::cred_of`). `size` = `size_of::<xattr::Cred>()` of the
         /// caller's build; -22 on a mismatch.
         pub fn kapi_cred_of(pid: u32, out: *mut xattr::Cred, size: usize) -> i32;

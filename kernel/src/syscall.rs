@@ -11677,6 +11677,26 @@ fn ovl_layer(path: &str, cx: &fscore::Cx, ad: &alloc::sync::Arc<vfs::ovl::vfsfs:
     }
 }
 
+/// A killable wait on `q`: until `cond()` (true), or a signal the thread will die of is pending (false).
+pub(crate) fn ovl_wait(q: &sched::ksync::KWaitQueue, mut cond: impl FnMut() -> bool) -> bool {
+    let mut ok = false;
+    q.wait_event_killable_deadline(|| { ok = cond(); ok || sched::signal::fatal_or_default_kill_pending() }, u64::MAX);
+    ok
+}
+
+/// Sleeping and waking for the overlay's own locks (=m: `kapi_fs_wait_killable`, `kapi_fs_wait_wake`).
+#[cfg(feature = "drv-overlay-fs")]
+struct OvlWaits;
+#[cfg(feature = "drv-overlay-fs")]
+static OVL_WAITQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
+#[cfg(feature = "drv-overlay-fs")]
+impl overlay_server::Waits for OvlWaits {
+    fn critical(&self, on: bool) { if on { sched::ksync::must_finish_begin() } else { sched::ksync::must_finish_end() } }
+    fn wait(&self, cond: &mut dyn FnMut() -> bool) -> bool { ovl_wait(&OVL_WAITQ, cond) }
+    fn killed(&self) -> bool { sched::signal::fatal_or_default_kill_pending() }
+    fn wake(&self) { OVL_WAITQ.wake_all(); }
+}
+
 /// mount -t overlay. With `upperdir`/`workdir` the overlay is writable (copy-up, whiteouts, dirops); layers may be on
 /// any mounted file system. Without an upper layer, or with `ro`, it is read-only.
 pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
@@ -11726,6 +11746,7 @@ pub(crate) fn mount_overlay(c: &MountCall<'_>) -> isize {
         };
         let fs = match built { Ok(f) => f, Err(e) => { return fail(e.neg() as isize) } };
         fs.set_redirect(o.redirect_on, o.redirect_follow);
+        fs.set_waits(alloc::sync::Arc::new(OvlWaits));
         let ty = match crate::fstype::get("overlay") { Some(t) => t, None => return fail(-19) };
         (ty, fs)
     };

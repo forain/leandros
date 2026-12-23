@@ -238,28 +238,24 @@ impl InodeOps for VfsFs {
     fn create(&self, dir: Ino, name: &[u8], n: NewNode<'_>, mode: u32, cx: &Cx) -> R<Entry> {
         let p = join(&self.path(dir)?, name);
         let perm = mode & 0o7777;
+        // The object is the caller's from the start, so the mounter needs no CAP_CHOWN, and no owner is given afterwards to
+        // whatever has the name by then.
+        let own = real::ids(self.pid) == (cx.fsuid, cx.fsgid);
+        let creator = if own { None } else { Some(super::Creator::new(self.pid, cx.fsuid, cx.fsgid).map_err(en)?) };
+        let pid = creator.as_ref().map_or(self.pid, |c| c.pid());
         match n {
             NewNode::Reg => {
-                let fd = real::open(self.pid, &p, O_ACCMODE & 1 | O_CREAT | O_EXCL, perm).map_err(en)?;
-                let _ = real::close(self.pid, fd);
+                let fd = real::open(pid, &p, O_ACCMODE & 1 | O_CREAT | O_EXCL, perm).map_err(en)?;
+                let _ = real::close(pid, fd);
             }
-            NewNode::Dir => real::mkdir(self.pid, &p, perm).map_err(en)?,
-            NewNode::Symlink(t) => real::symlink(self.pid, t, &p).map_err(en)?,
-            NewNode::Chr(d) => real::mknod_dev(self.pid, &p, S_IFCHR | perm, d).map_err(en)?,
-            NewNode::Whiteout => real::mknod_dev(self.pid, &p, S_IFCHR, 0).map_err(en)?,
-            NewNode::Blk(d) => real::mknod_dev(self.pid, &p, S_IFBLK | perm, d).map_err(en)?,
-            NewNode::Fifo => real::mknod_dev(self.pid, &p, S_IFIFO | perm, 0).map_err(en)?,
-            NewNode::Sock => real::mknod_dev(self.pid, &p, S_IFSOCK | perm, 0).map_err(en)?,
+            NewNode::Dir => real::mkdir(pid, &p, perm).map_err(en)?,
+            NewNode::Symlink(t) => real::symlink(pid, t, &p).map_err(en)?,
+            NewNode::Chr(d) => real::mknod_dev(pid, &p, S_IFCHR | perm, d).map_err(en)?,
+            NewNode::Whiteout => real::mknod_dev(pid, &p, S_IFCHR, 0).map_err(en)?,
+            NewNode::Blk(d) => real::mknod_dev(pid, &p, S_IFBLK | perm, d).map_err(en)?,
+            NewNode::Fifo => real::mknod_dev(pid, &p, S_IFIFO | perm, 0).map_err(en)?,
+            NewNode::Sock => real::mknod_dev(pid, &p, S_IFSOCK | perm, 0).map_err(en)?,
             NewNode::Tmpfile => return Err(EOPNOTSUPP),
-        }
-        let e = self.entry(&p)?;
-        if (e.attr.uid, e.attr.gid) == (cx.fsuid, cx.fsgid) { return Ok(e); }
-        // The object is the caller's from the start (Linux creates it with the caller's fsuid), so the mounter needs no
-        // CAP_CHOWN for this; the ids must exist in the mounter's user namespace. The chown clears the setid bits.
-        let r = real::set_creator(self.pid, &p, cx.fsuid, cx.fsgid, (!matches!(n, NewNode::Symlink(_)) && e.attr.mode & 0o6000 != 0).then_some(e.attr.mode & 0o7777));
-        if let Err(x) = r {
-            let _ = if matches!(n, NewNode::Dir) { real::rmdir(self.pid, &p) } else { real::unlink(self.pid, &p) };
-            return Err(en(x));
         }
         self.entry(&p)
     }

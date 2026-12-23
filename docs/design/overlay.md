@@ -95,7 +95,21 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
 
 ## Write side (lane ovl2)
 
-* Mutations are serialised by `OvlFs::mu`; wherever a layer's file system asks who is calling, it gets the mounter's
+* A layer call may sleep, on a FUSE layer for as long as the daemon likes, so no spin lock is held across one (`OvlFs::st` and the
+  spin locks in a `Node` are for the tables only). The locks of the write side are flags a thread waits for asleep
+  (`lock.rs`), one per object as in Linux: `Node::dirl` of a directory while its names change, `Node::cpl` of an object while
+  it is copied up or loses its name, `OvlFs::ren` for a rename between two directories. Order: `ren`, `dirl` (ancestor first),
+  `cpl` last (of a file, then of a directory above it). One thread copies an object up, the others that need the
+  copy wait; other files of the overlay, in the same directory too, go on. A kill, or a signal whose default action ends the
+  process, ends the wait. The thread that holds a lock is not reaped by a group kill before it
+  has let go of it (`must_finish_begin`): the kill makes its FUSE request fail (a long copy looks for it before each chunk), it
+  removes its scrap, and the next thread that needs the copy starts anew. Kernel side: `overlay_server::Waits`.
+* Lookups take none of these locks. `Node::changes` is odd while a directory's names change in the layers and moves on after it;
+  what a lookup found meanwhile does not count, and after a few attempts it asks with the directory's lock held. A copy-up of
+  an object whose name is gone (`Node::gone`) goes to another known name of it (a hard link in the lower layer, from `dents`).
+  When there is none (a descriptor changes a removed file) the copy stays in the workdir (`Node::orphan`), gets a name when one
+  turns up, and is otherwise removed at the next mount.
+* Wherever a layer's file system asks who is calling, it gets the mounter's
   credential as it was at mount time (Linux `ovl_override_creds`). It is registered under a pseudo-pid
   (`vfs::ovl::register`) that is the pid of the mounter's
   `Cx`; a file system that asks `cred_of(cx.pid)` (f2fs) gets it whatever became of the mounter's process. Calls without a
@@ -103,13 +117,17 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   layer, all of them on FUSE (whose daemon sees the mounter's ids and the caller's pid). Reads, readdir and fsync of the other
   file systems ask nobody and run without the switch. A pseudo-pid whose mount is gone counts as nobody, never as root.
 * The credential a thread borrows (`vfs::ovl::enter`, also the kernel's exec open) is kept in the thread's own scheduler slot
-  (`sched::fsctx::borrow_cred`) and goes with the task when the slot is emptied. It must not be keyed by the tid: a thread
-  killed while it sleeps in a layer never unwinds, and the next task with its number would inherit the rights.
+  (`sched::fsctx::borrow_cred`) and goes with the task when the slot is emptied. It must not be keyed by the tid: the next task
+  with that number would inherit the rights. A group kill lets a thread give the credential back before it is reaped.
 * A copy-up that cannot give the copy its owner fails with EPERM instead of leaving the file to the mounter.
 * Tests: ovltest groups `_K_` (mounter exited, its pid reused by an unprivileged process; a mounter without CAP_CHOWN) and
-  `_F_` (FUSE lower layer: ids and pid the daemon sees; a thread killed in a read, its tid reused). Overlay inode numbers are stable across copy-up (`Node.stack`
+  `_F_` (FUSE lower layer: ids and pid the daemon sees; a thread killed in a read, its tid reused) and `_W_` (a daemon that does
+  not answer: other files, waiters, a killed copier) and `_H_` (the other hard link of a removed name, across a remount; a
+  directory made over a whiteout against lookups). Host tests of the locks: `servers/overlay/tests/locks.rs`. Overlay inode numbers are stable across copy-up (`Node.stack`
   is rewritten, `dents` maps (dir, name) to the node already handed out); the caller's fsuid/fsgid own new objects:
-  they are created with these ids and the mounter's other rights, so the mounter needs no CAP_CHOWN for it.
+  they are created with these ids and the mounter's other rights, so the mounter needs no CAP_CHOWN for it (`VfsFs`: as a
+  pseudo-pid of its own with that credential, `vfs::ovl::Creator`; never a chown by name afterwards). In a setgid directory of
+  the merged view they take its group, directories the bit too; `work` itself is stripped of setid bits and ACLs at mount.
 * Copy-up (`write.rs`): parent chain first, object built in `<workdir>/work/#<seq>` (regular: data via the reflink
   `RemapOps::remap_range` when the layers share the upper fs, else 128 KiB read/write chunks with all-zero chunks
   skipped so holes stay holes; dir 0700; symlink; fifo/sock/chr/blk), xattrs copied minus `*.overlay.*`, then

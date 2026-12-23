@@ -177,6 +177,7 @@ marshals every slot through a hand-built table and checks that a v2-sized table 
 |---|---|
 | `kapi_kstore_ops()` | `KStoreOps`, a size-prefixed table over `fscore::kstore::KSTORE` (the page cache: pin/fill/dirty/writeback/invalidate/truncate). `kmod_fs::kstore::ModKStore` is a `fscore::filemap::PageStore` over it, so `filemap::Fm` runs unchanged in a module. `fscore::filemap` now builds without the `kernel` feature (it never needed `ipc`) |
 | `kapi_copy_raw` | `sched::uaccess::copy_raw` (bytes NOT copied; user or kernel pointers) |
+| `kapi_fs_wait_killable(cond, ctx)`, `kapi_fs_wait_wake`, `kapi_fs_dying` | sleep until `cond` holds or a signal is pending that the thread will die of, for sleeping locks inside a module (the caller is in `KStoreOps::critical`); the overlay's `Waits` |
 | `kapi_poll_wake`, `kapi_poll_prepare_until(deadline)`, `kapi_poll_commit`, `kapi_poll_cancel`, `kapi_has_signal` | `wake_poll` and the `block_on_poll_*` triple; time comes from `kapi_monotonic_ns` |
 | `kapi_cred_of(pid, out, size)` | `vfs_server::cred_of` as is (`xattr::Cred`; -22 when `size` differs from the caller's build) |
 | `kapi_serve_{bump_ns_gen,inval_entry,inval_inode,drop_inode,seed,iview,append_write,kill_priv_at}(sb, ..)` | the `fscore::serve::Serve` of the mount whose superblock handle is `sb`; -19 when there is none (not mounted yet / unmounted) |

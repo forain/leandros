@@ -122,6 +122,18 @@ pub extern "C" fn kapi_poll_cancel() { sched::block_on_poll_cancel() }
 #[no_mangle]
 pub extern "C" fn kapi_has_signal() -> u32 { sched::has_deliverable_signal() as u32 }
 
+/// Where the sleeping locks of the module file systems wait. One queue for all: a wake makes each waiter look at its own flag.
+static FS_WAITQ: sched::ksync::KWaitQueue = sched::ksync::KWaitQueue::new();
+#[no_mangle]
+pub extern "C" fn kapi_fs_wait_killable(cond: Option<extern "C" fn(usize) -> u32>, ctx: usize) -> u32 {
+    let Some(cond) = cond else { return 0 };
+    crate::syscall::ovl_wait(&FS_WAITQ, || cond(ctx) != 0) as u32
+}
+#[no_mangle]
+pub extern "C" fn kapi_fs_wait_wake() { FS_WAITQ.wake_all(); }
+#[no_mangle]
+pub extern "C" fn kapi_fs_dying() -> u32 { sched::signal::fatal_or_default_kill_pending() as u32 }
+
 #[no_mangle]
 pub extern "C" fn kapi_cred_of(pid: u32, out: *mut xattr::Cred, size: usize) -> i32 {
     if out.is_null() || size != core::mem::size_of::<xattr::Cred>() { return -22; }
