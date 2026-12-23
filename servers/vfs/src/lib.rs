@@ -5317,13 +5317,15 @@ fn table_ref_uncached(pid: u32) -> Option<FdTableRef> {
     Some(t)
 }
 
-/// `pid`'s table, created empty if it has none.
-fn table_ref_or_create(pid: u32) -> FdTableRef {
+/// The table `pid`, created empty if there is none. None: it isn't `who`'s any more. That is looked at under the map lock
+/// (`rekey_table_if`), so no table is made under a key that `who` has left.
+fn table_ref_or_create(who: u32, pid: u32) -> Option<FdTableRef> {
     let mut m = FD_TABLES.lock();
-    if let Some(t) = m.map.get(&pid) { return t.clone(); }
+    if let Some(t) = m.map.get(&pid) { return Some(t.clone()); }
+    if tbl_key(who) != pid { return None; }
     let t: FdTableRef = alloc::sync::Arc::new(FdTableLock::new_typed(ProcFdTable::new(pid)));
     m.map.insert(pid, t.clone());
-    t
+    Some(t)
 }
 
 /// Every table, for a scan: references taken under the map lock, each table
@@ -5409,7 +5411,7 @@ fn get_or_create<'a>(who: u32, slot: &'a mut TblSlot) -> Option<&'a mut ProcFdTa
         let mut found = lock_tbl(pid, slot);
         for _ in 0..4 {
             if found { break; }
-            let t = table_ref_or_create(pid);
+            let Some(t) = table_ref_or_create(who, pid) else { break };
             slot.lock(t);
             found = slot.holds(pid);
             if !found { slot.release(); }
@@ -13911,13 +13913,28 @@ pub fn copy_fd_table(src_pid: u32, dst_key: u32, owner: u32) -> bool {
 }
 
 /// Move the table `from` to id `to` (exec: a private table becomes the
-/// process table). The map lock is never held with a table lock.
-pub fn rekey_table(from: u32, to: u32) {
-    let t = FD_TABLES.lock().map.remove(&from);
-    let Some(t) = t else { return };
-    t.lock().pid = to;
-    let stale = FD_TABLES.lock().map.insert(to, t);
+/// process table).
+pub fn rekey_table(from: u32, to: u32) { rekey_table_if(from, to, || true); }
+
+/// [`rekey_table`], if `rename` says so. `rename` changes the key in the tasks that use the table. It runs under the table's
+/// lock and the map's, so a lookup finds the table by the old key or by the new one, and never none. It must only take leaf
+/// locks. Returns its answer.
+pub fn rekey_table_if(from: u32, to: u32, rename: impl FnOnce() -> bool) -> bool {
+    let mut slot = TblSlot::new();
+    let mut m = loop {
+        let found = lock_tbl(from, &mut slot);
+        let m = FD_TABLES.lock();
+        if found || !m.map.contains_key(&from) { break m; }
+        // Made since `lock_tbl` looked. The map lock comes after the table's.
+    };
+    if !rename() { return false; }
+    let Some(t) = m.map.remove(&from) else { return true };
+    slot.get().pid = to;
+    let stale = m.map.insert(to, t);
+    drop(m);
+    slot.release();
     if let Some(stale) = stale { stale.lock().dead = true; }
+    true
 }
 
 /// dup2/dup3 implicitly closes the replaced newfd (its table entry left with `clear_counted`): drop the per-object

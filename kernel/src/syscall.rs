@@ -10026,11 +10026,10 @@ fn fd_detach_sharers(tgid: u32) -> Option<u32> {
     if !sched::fdkey::any() || !sched::fdkey::has_sharers(tgid) { return None; }
     let _g = FD_RENAME.lock();
     let n = sched::fdkey::alloc_key();
-    vfs::rekey_table(tgid, n);
-    net_server::rekey_table(tgid, n);
-    epoll_rekey(tgid, n);
-    if sched::fdkey::rekey_shared(tgid, n) { Some(n) }
-    else { vfs::rekey_table(n, tgid); net_server::rekey_table(n, tgid); epoll_rekey(n, tgid); None }
+    // One step for the sharers, who go on using the table: every lock is held until the end, and each lookup reads its key
+    // under the lock of what it looks in.
+    epoll_rekey_if(tgid, n, || net_server::rekey_table_if(tgid, n, || vfs::rekey_table_if(tgid, n,
+        || sched::fdkey::rekey_shared(tgid, n)))).then_some(n)
 }
 
 /// CLONE_FILES for a non-thread child: it names the creator's fd table.
@@ -13974,7 +13973,7 @@ fn close_handle(pid: u32, h: usize, maybe_held: bool) {
 /// Is handle `h` still open in thread group `tgid` (after an exec sweep or a
 /// fork that did not copy it)?
 fn handle_alive(tgid: u32, h: usize) -> bool {
-    if is_epoll_handle(h) { epoll_slot_for(h, ep_key(tgid)).is_some() }
+    if is_epoll_handle(h) { epoll_slot_for(h, tgid).is_some() }
     else if is_sock_handle(h) { net_server::sock_is_open(tgid, h) }
     else { true }
 }
@@ -13996,7 +13995,7 @@ const ANON_INODE_INO: u64 = 0x5000_0000;
 fn handle_stat(pid: u32, h: usize) -> Option<(u32, u64, u64)> {
     const S_IFSOCK: u32 = 0o140000;
     if is_epoll_handle(h) {
-        return epoll_slot_for(h, ep_key(pid)).map(|_| (0o600, ANON_INODE_INO, ANON_INODE_DEV));
+        return epoll_slot_for(h, pid).map(|_| (0o600, ANON_INODE_INO, ANON_INODE_DEV));
     }
     if is_sock_handle(h) {
         return net_server::fd_ofd(pid, h).map(|ofd| (S_IFSOCK | 0o777, ofd as u64, SOCKFS_DEV));
@@ -14022,7 +14021,7 @@ fn not_a_socket(number: usize, fd: usize) -> Option<isize> {
     // Epoll fds live above the socket range, in their own table: an open one
     // is a non-socket too, a closed (or never-held) number is EBADF.
     if is_epoll_handle(fd) {
-        return Some(if epoll_slot_for(fd, ep_cur()).is_some() { -88 } else { -9 });
+        return Some(if epoll_slot_for(fd, sched::current_tgid()).is_some() { -88 } else { -9 });
     }
     if is_sock_handle(fd) { return None; }
     Some(if vfs::fd_ofd(current_pid(), fd).is_some() { -88 } else { -9 }) // ENOTSOCK / EBADF
@@ -17592,12 +17591,14 @@ fn epoll_slot_of(epfd: usize) -> Option<usize> {
     if e.in_use { Some(e.slot as usize) } else { None }
 }
 
-/// Resolve an epoll fd to its instance slot for thread group `tgid`: None
-/// (EBADF) unless `tgid` holds the number — it created it, dup'd it, or
-/// inherited it across fork.
-fn epoll_slot_for(epfd: usize, tgid: u32) -> Option<usize> {
+/// Resolve an epoll fd to its instance slot for process `pid` (or the table with
+/// that private key): None (EBADF) unless it holds the number — it created it,
+/// dup'd it, or inherited it across fork. The holder id is read under the lock
+/// (`epoll_rekey_if`), so pass the process and not an id read before.
+fn epoll_slot_for(epfd: usize, pid: u32) -> Option<usize> {
     let i = epoll_fd_index(epfd)?;
-    EPOLL_FDS.lock().slot_for(i, tgid)
+    let t = EPOLL_FDS.lock();
+    t.slot_for(i, ep_key(pid))
 }
 
 /// fork/vfork: the child (`child`, its own thread group) gets a copy of
@@ -17633,7 +17634,7 @@ fn fork_dup_tables(parent_pid: u32, child_pid: u32) {
     }
     let held = { EPOLL_FDS.lock().held_by(child_pid) };
     for (i, _) in held {
-        if !named.contains(&(EPOLL_FD_BASE + i)) { let _ = epoll_fd_drop(i, child_pid); }
+        if !named.contains(&(EPOLL_FD_BASE + i)) { let _ = epoll_fd_drop(i, || child_pid); }
     }
 }
 
@@ -17647,14 +17648,20 @@ fn ep_key(pid: u32) -> u32 {
 fn ep_cur() -> u32 { vfs::tbl_key(sched::current_tgid()) }
 
 /// The fd table `from` becomes `to`: its epoll holds and instance ownership follow.
-fn epoll_rekey(from: u32, to: u32) {
+fn epoll_rekey(from: u32, to: u32) { epoll_rekey_if(from, to, || true); }
+
+/// [`epoll_rekey`], if `rename` says so; it runs with both epoll locks held (they come before the net server's and the fd
+/// tables'). Returns its answer.
+fn epoll_rekey_if(from: u32, to: u32, rename: impl FnOnce() -> bool) -> bool {
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
+    if !rename() { return false; }
     for e in t.t.iter_mut() { if e.in_use && e.tgid == from { e.tgid = to; } }
     for h in t.extra.iter_mut() { if h.tgid == from { h.tgid = to; } }
     for inst in ep.iter_mut() {
         if inst.in_use && inst.owner_tgid == from { inst.owner_tgid = to; inst.owner_pid = to; }
     }
+    true
 }
 
 /// Duplicate handle `h` of table `src` into table `dst` (a split fd table:
@@ -17662,7 +17669,7 @@ fn epoll_rekey(from: u32, to: u32) {
 fn dup_handle_across(src: u32, dst: u32, h: usize) -> isize {
     if is_epoll_handle(h) {
         let cx = EPOLL_FDS.lock().held_by(src).iter().any(|&(i, c)| c && EPOLL_FD_BASE + i == h);
-        return epoll_dup_into(h, src, dst, cx);
+        return epoll_dup_into(h, || src, || dst, cx);
     }
     let cx = net_server::sock_cloexec(src, h);
     let d = net_server::dup_in(src, h, cx);
@@ -17683,11 +17690,11 @@ fn epoll_fcntl(epfd: usize, cmd: usize, arg: usize) -> isize {
     const F_GETFD: usize = 1;
     const F_SETFD: usize = 2;
     const F_DUPFD_CLOEXEC: usize = 1030;
-    let tgid = sched::current_tgid();
     let i = match epoll_fd_index(epfd) { Some(i) => i, None => return -9 };
     match cmd {
         F_GETFD | F_SETFD => {
             let mut t = EPOLL_FDS.lock();
+            let tgid = ep_cur();
             let c = match t.held(i, tgid) { Some(c) => c, None => return -9 };
             if cmd == F_SETFD { t.set_cloexec(i, tgid, arg & 1 != 0); 0 } else { c as isize }
         }
@@ -17695,6 +17702,7 @@ fn epoll_fcntl(epfd: usize, cmd: usize, arg: usize) -> isize {
             if arg >= vfs::fd_limit(sched::current_pid()) { return -22; } // EINVAL
             let mut ep = EPOLL_INSTANCES.lock();
             let mut t = EPOLL_FDS.lock();
+            let tgid = ep_cur();
             let slot = match t.slot_for(i, tgid) { Some(s) => s, None => return -9 };
             if !ep[slot].in_use { return -9; }
             match t.alloc(slot, tgid, cmd == F_DUPFD_CLOEXEC) {
@@ -17702,20 +17710,20 @@ fn epoll_fcntl(epfd: usize, cmd: usize, arg: usize) -> isize {
                 None => -24, // EMFILE
             }
         }
-        _ => if EPOLL_FDS.lock().held(i, tgid).is_some() { 0 } else { -9 }, // F_GETFL/F_SETFL
+        _ => { let t = EPOLL_FDS.lock(); if t.held(i, ep_cur()).is_some() { 0 } else { -9 } } // F_GETFL/F_SETFL
     }
 }
 
 /// A new epoll handle for thread group `dst` on the instance that handle `h`
 /// names in thread group `src` (pidfd_getfd). EBADF unless `src` holds `h`.
 /// The caller gives the new handle a descriptor (or closes it).
-fn epoll_dup_into(h: usize, src: u32, dst: u32, cloexec: bool) -> isize {
+fn epoll_dup_into(h: usize, src: impl FnOnce() -> u32, dst: impl FnOnce() -> u32, cloexec: bool) -> isize {
     let i = match epoll_fd_index(h) { Some(i) => i, None => return -9 };
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
-    let slot = match t.slot_for(i, src) { Some(s) => s, None => return -9 };
+    let slot = match t.slot_for(i, src()) { Some(s) => s, None => return -9 };
     if !ep[slot].in_use { return -9; }
-    match t.alloc(slot, dst, cloexec) {
+    match t.alloc(slot, dst(), cloexec) {
         Some(n) => { ep[slot].refs += 1; (EPOLL_FD_BASE + n) as isize }
         None => -24, // EMFILE
     }
@@ -17728,7 +17736,7 @@ fn epoll_dup_into(h: usize, src: u32, dst: u32, cloexec: bool) -> isize {
 fn epoll_exec_cloexec(tgid: u32) {
     let fds: alloc::vec::Vec<usize> = EPOLL_FDS.lock().held_by(tgid).into_iter()
         .filter(|&(_, c)| c).map(|(i, _)| i).collect();
-    for i in fds { let _ = epoll_fd_drop(i, tgid); }
+    for i in fds { let _ = epoll_fd_drop(i, || tgid); }
 }
 
 /// First epoll handle (see `vfs::EPOLL_HANDLE_BASE`): above every descriptor
@@ -17826,16 +17834,18 @@ static EPOLL_INSTANCES: sched::lockwatch::TrackedMutex<alloc::vec::Vec<EpollInst
 /// (and all interests with it) when the last alias goes away.
 fn sys_epoll_close(epfd: usize) -> isize {
     match epoll_fd_index(epfd) {
-        Some(i) => epoll_fd_drop(i, ep_cur()),
+        Some(i) => epoll_fd_drop(i, ep_cur),
         None => -9,
     }
 }
 
-/// Drop `tgid`'s copy of epoll fd index `i`; the instance goes with the
+/// Drop the copy of epoll fd index `i` that the table `key()` has (asked under
+/// the locks, see `epoll_rekey_if`); the instance goes with the
 /// last reference to it (every number aliasing it, in every process).
-fn epoll_fd_drop(i: usize, tgid: u32) -> isize {
+fn epoll_fd_drop(i: usize, key: impl FnOnce() -> u32) -> isize {
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
+    let tgid = key();
     match t.drop_holder(i, tgid) {
         None => -9, // EBADF
         Some(usize::MAX) => {
@@ -17901,7 +17911,7 @@ fn epoll_close_all(tgid: u32) {
     let mut from = 0;
     loop {
         let Some(i) = EPOLL_FDS.lock().next_held_by(tgid, from) else { return };
-        let _ = epoll_fd_drop(i, tgid);
+        let _ = epoll_fd_drop(i, || tgid);
         from = i + 1;
     }
 }
@@ -18030,9 +18040,9 @@ fn sys_epoll_create1(flags: usize) -> isize {
     }
     // Owner is the thread group, not the creating thread: the instance must
     // survive its creator thread's exit and be cleaned up with the process.
-    let pid = ep_cur();
     let mut ep = EPOLL_INSTANCES.lock();
     let mut t = EPOLL_FDS.lock();
+    let pid = ep_cur();
     let i = match ep.iter().position(|e| !e.in_use) {
         Some(i) => i,
         None if ep.len() < MAX_EPOLL_INSTANCES && ep.try_reserve(1).is_ok() => {
@@ -18068,7 +18078,7 @@ fn sys_epoll_ctl(epfd: usize, op: usize, fd: usize, event_ptr: usize) -> isize {
     // process (real POSIX fd-table semantics) — see the identical comment on
     // sys_epoll_wait's check for the bug this fixes — and by a fork child's
     // copy of the number (`epoll_fork_dup`).
-    let tgid = ep_cur();
+    let tgid = sched::current_tgid();
     // The event is read before EPOLL_INSTANCES is taken, fault-tolerantly: a
     // fault under that lock stalls every epoll caller, and a bad pointer is
     // EFAULT, not a killed caller holding it. (Not necessarily 8-byte
@@ -18317,7 +18327,7 @@ fn epoll_wait_until(epfd: usize, events_ptr: usize, maxevents: usize, infinite: 
     if !validate_user_buf(events_ptr, maxevents * EPOLL_EVENT_SIZE) { return -14; }
 
     // Held by the caller's thread group: its creator, a dup, or a fork copy.
-    let slot = match epoll_slot_for(epfd, ep_cur()) {
+    let slot = match epoll_slot_for(epfd, sched::current_tgid()) {
         Some(s) => s,
         None => return -9, // EBADF
     };
@@ -19363,6 +19373,8 @@ fn probe_interest(pid: u32, slot: usize, it: &EpollInterest, depth: u32) -> (u32
     let owner = { EPOLL_INSTANCES.lock()[slot].owner_tgid };
     let holder = if (it.fd as usize) < net_server::SOCK_FD_BASE { vfs::ofd_holder(owner, it.ofd) }
                  else { net_server::ofd_holder(owner, it.ofd) };
+    // The table got another key meanwhile (`epoll_rekey_if`): look there.
+    if holder.is_none() && EPOLL_INSTANCES.lock()[slot].owner_tgid != owner { return probe_interest(pid, slot, it, depth); }
     match holder {
         Some((t, f)) if f <= u32::MAX as usize => {
             {
@@ -19998,7 +20010,7 @@ fn poll_fd_state_nested(pid: u32, fd: usize, depth: u32) -> u32 {
     // `poll_fd()` IS an epoll fd) returned from `dispatch(100ms)` ~4600×/s in
     // the COSMIC panel.
     if is_epoll_handle(fd) {
-        let slot = match epoll_slot_for(fd, ep_key(pid)) { Some(s) => s, None => return POLLNVAL };
+        let slot = match epoll_slot_for(fd, pid) { Some(s) => s, None => return POLLNVAL };
         {
             // Scoped: the lock must be dropped before the recursive probe —
             // epoll_any_ready_nested re-takes it per interest (invariant
@@ -21386,7 +21398,7 @@ fn sys_pidfd_getfd(pidfd: usize, targetfd: usize, flags: usize) -> isize {
     let h = vfs::resolve_user_fd(pid, targetfd);
     if is_epoll_handle(h) {
         let me = current_pid();
-        let d = epoll_dup_into(h, pid, sched::current_tgid(), true);
+        let d = epoll_dup_into(h, || ep_key(pid), ep_cur, true);
         if d < 0 { return d; }
         return publish_handle(me, d as usize, 0);
     }

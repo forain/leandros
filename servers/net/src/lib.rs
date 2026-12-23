@@ -1616,12 +1616,18 @@ fn tk(pid: u32) -> u32 {
 }
 
 /// Move the socket table `from` to key `to` (the table follows its fd table).
-pub fn rekey_table(from: u32, to: u32) {
+pub fn rekey_table(from: u32, to: u32) { rekey_table_if(from, to, || true); }
+
+/// [`rekey_table`], if `rename` says so. `rename` moves the fd table and changes the key in its users, all in one hold of
+/// SOCK_TABLES: a lookup, which reads its key under that lock, finds the sockets before and after. Returns its answer.
+pub fn rekey_table_if(from: u32, to: u32, rename: impl FnOnce() -> bool) -> bool {
     let mut tbls = SOCK_TABLES.lock();
+    if !rename() { return false; }
     if let Some(t) = tbls.iter_mut().find(|t| t.in_use && t.pid == from) {
         t.pid = to;
         sched::held::rename(|v| (v as u32 == from).then_some(v >> 32 << 32 | to as u64));
     }
+    true
 }
 
 /// Move the socket at `slot` of table `src` into a free slot of table `dst`
@@ -1647,7 +1653,7 @@ fn find_tbl_key<'a>(key: u32, tbls: &'a mut SockTables) -> Option<&'a mut ProcSo
 
 /// Duplicate socket `fd` inside table `key` (exact key), returning the new fd.
 pub fn dup_in(key: u32, fd: usize, cloexec: bool) -> isize {
-    let m = handle_dup(key, fd, cloexec, false);
+    let m = handle_dup(|| key, fd, cloexec, false);
     let b: [u8; 8] = m.data[0..8].try_into().unwrap_or([0u8; 8]);
     i64::from_le_bytes(b) as isize
 }
@@ -1733,7 +1739,7 @@ fn close_held(t: usize) {
         // As NET_CLOSE does (`handle`). The hold ends in there, unless the
         // table has got another key (`rekey_table`): then once more.
         let keys = e.as_ref().map(sock_wake_set);
-        close_key(key, slot + SOCK_FD_BASE, Close::Held(t));
+        close_key(|| key, slot + SOCK_FD_BASE, Close::Held(t));
         if let Some(k) = keys { sock_state_moved(&k); }
         if e.map_or(false, |e| is_inet(e.domain)) { drivers::netdev::kick(); }
     }
@@ -5005,7 +5011,7 @@ pub fn handle(msg: &Message, caller_pid: u32) -> Message {
         NET_CLOSE       => with_state_wake(caller_pid, arg(msg,0) as usize, true, ||
                                handle_close(caller_pid, arg(msg,0) as usize, arg(msg,1) != 0)),
         NET_POLL        => handle_poll(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32, arg(msg,2) as u32),
-        NET_DUP         => handle_dup(tk(caller_pid), arg(msg,0) as usize, arg(msg,1) != 0, arg(msg,2) != 0),
+        NET_DUP         => handle_dup(|| tk(caller_pid), arg(msg,0) as usize, arg(msg,1) != 0, arg(msg,2) != 0),
         NET_FORK_DUP    => handle_fork_dup(arg(msg,0) as u32, arg(msg,1) as u32),
         NET_EXEC_CLOEXEC => handle_exec_cloexec(arg(msg,0) as u32),
         NET_SETFL       => handle_setfl(caller_pid, arg(msg,0) as usize, arg(msg,1) as u32),
@@ -10147,10 +10153,10 @@ fn handle_getfd(pid: u32, sockfd: usize) -> Message {
 /// fcntl(F_DUPFD/F_DUPFD_CLOEXEC) on a socket fd: allocate a second slot
 /// aliasing the same connection end (tokio/mio clone the fd of one
 /// socketpair end this way for their signal driver).
-fn handle_dup(key: u32, sockfd: usize, cloexec: bool, hidden: bool) -> Message {
+fn handle_dup(key: impl FnOnce() -> u32, sockfd: usize, cloexec: bool, hidden: bool) -> Message {
     let slot = match fd_to_slot(sockfd) { Some(s) => s, None => return err_reply(-9) };
     let mut tbls = SOCK_TABLES.lock();
-    let tbl = match find_tbl_key(key, &mut *tbls) {
+    let tbl = match find_tbl_key(key(), &mut *tbls) {
         Some(t) => t, None => return err_reply(-9),
     };
     if slot >= tbl.socks.len() || !tbl.socks[slot].is_open() { return err_reply(-9); }
@@ -10265,7 +10271,7 @@ fn unix_end_drop(conn_idx: usize, is_a: bool) {
 /// the fd's reference on its open file description — the last one releases
 /// the description's epoll registrations (`vfs::ofd`), and for an inet socket
 /// its smoltcp handles (see "Shared inet sockets").
-fn handle_close(pid: u32, sockfd: usize, unheld: bool) -> Message { close_key(tk(pid), sockfd, Close::Fd { unheld }) }
+fn handle_close(pid: u32, sockfd: usize, unheld: bool) -> Message { close_key(|| tk(pid), sockfd, Close::Fd { unheld }) }
 
 /// Why a table entry goes.
 #[derive(Clone, Copy, PartialEq)]
@@ -10279,8 +10285,8 @@ enum Close {
     Exit,
 }
 
-/// [`handle_close`] in table `key`.
-fn close_key(key: u32, sockfd: usize, why: Close) -> Message {
+/// [`handle_close`] in table `key()`, asked under SOCK_TABLES (see `rekey_table_if`).
+fn close_key(key: impl FnOnce() -> u32, sockfd: usize, why: Close) -> Message {
     let (r, removed) = close_entry(key, sockfd, why);
     match removed {
         // A reference just went away, so a cycle of in-flight sockets may now
@@ -10297,14 +10303,15 @@ fn close_key(key: u32, sockfd: usize, why: Close) -> Message {
 /// SOCK_TABLES, to finish.
 enum Closed { Plain(u32), Inet(InetPut) }
 
-/// Remove `sockfd` from table `key` and drop this holder's reference on
+/// Remove `sockfd` from table `key()` and drop this holder's reference on
 /// the object (None: EBADF, or a running call still holds it and will do it).
 /// The caller finishes it, and runs `unix_gc`. Allocates nothing.
-fn close_entry(key: u32, sockfd: usize, why: Close) -> (Message, Option<Closed>) {
+fn close_entry(key: impl FnOnce() -> u32, sockfd: usize, why: Close) -> (Message, Option<Closed>) {
     if sockfd < SOCK_FD_BASE { return (err_reply(-9), None); }
     let slot = sockfd - SOCK_FD_BASE;
-    let name = hold_name(key, slot);
     let mut tbls = SOCK_TABLES.lock();
+    let key = key();
+    let name = hold_name(key, slot);
     if let Close::Held(t) = why {
         if sched::held::value(t) != name { return (err_reply(-9), None); }
         sched::held::forget(t);
@@ -10712,7 +10719,7 @@ fn handle_close_all(pid: u32) -> bool {
             }
         }
         any = true;
-        match close_entry(pid, slot + SOCK_FD_BASE, Close::Exit).1 {
+        match close_entry(|| pid, slot + SOCK_FD_BASE, Close::Exit).1 {
             Some(Closed::Plain(ofd)) => vfs::ofd::put(ofd),
             // Process exit parks no TIME_WAIT port.
             Some(Closed::Inet(p)) => { had_inet = true; inet_put_finish(p, false); }
