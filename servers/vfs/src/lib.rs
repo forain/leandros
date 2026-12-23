@@ -3585,6 +3585,8 @@ pub fn block_family_busy(paths: &[&str]) -> Option<&'static str> {
 pub fn list_mounts() -> alloc::vec::Vec<MountEntry> {
     MOUNTS.lock().clone()
 }
+/// Slot `i` of the mount table (perhaps not in use); None past its end. Slots never move, so a walk by index misses no mount that stays.
+fn mount_slot(i: usize) -> Option<MountEntry> { MOUNTS.lock().get(i).copied() }
 
 /// Unregister a mounted filesystem at `prefix` (e.g. "/mnt").
 pub fn unregister_mount(prefix: &str) -> bool { unregister_mount_impl(prefix, true) }
@@ -7854,7 +7856,7 @@ fn write_u64(buf: &mut [u8; TMP_BUF_SIZE], pos: usize, mut v: u64) -> usize {
 /// `raw[0]`=dev_name, `raw[1]`=mount_dir, `raw[2]`=fs_type,
 /// `raw[3]`=mount_option, split on the raw space-separated line).
 fn write_mtab_lines(w: &mut Text) {
-    for m in list_mounts().iter() {
+    for m in (0..).map_while(mount_slot) {
         if !m.in_use || mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
         w.extend_from_slice(m.device.as_bytes());
         w.extend_from_slice(b" ");
@@ -7862,7 +7864,7 @@ fn write_mtab_lines(w: &mut Text) {
         w.extend_from_slice(b" ");
         w.extend_from_slice(m.fstype.as_bytes());
         w.extend_from_slice(b" ");
-        w.extend_from_slice(mount_opts(m));
+        w.extend_from_slice(mount_opts(&m));
         w.extend_from_slice(b" 0 0\n");
     }
     // The in-memory tmpfs roots are served by this server rather than a
@@ -7877,17 +7879,17 @@ fn write_mtab_lines(w: &mut Text) {
         w.extend_from_slice(b" 0 0\n");
     }
     // Alias mounts (proc/devtmpfs/sysfs/bind), where the reader sees them.
-    for (dev, mp, fstype, _sbi, fl) in alias_mounts_for_reader() {
-        w.extend_from_slice(&dev);
+    alias_mounts_for_reader(w, &mut |w, r, mp, fl| {
+        w.extend_from_slice(&r.device);
         w.extend_from_slice(b" ");
-        w.extend_from_slice(&mp);
+        w.extend_from_slice(mp);
         w.extend_from_slice(b" ");
-        w.extend_from_slice(fstype.as_bytes());
+        w.extend_from_slice(r.fstype.as_bytes());
         // Alias mounts are always nosuid (see alias.rs).
         w.extend_from_slice(b" ");
         write_alias_opts(w, fl);
         w.extend_from_slice(b" 0 0\n");
-    }
+    });
     // The built-in mqueue tree (served at /dev/mqueue like /dev/pts) is a mount
     // too; an explicit `mount -t mqueue` at the same place is a no-op alias
     // and would otherwise leave /proc/mounts without it.
@@ -7904,20 +7906,20 @@ fn write_mtab_lines(w: &mut Text) {
 /// The alias mounts as the calling task sees them: mount points inside its
 /// chroot with the root stripped; the rest omitted (as Linux hides mounts
 /// outside a reader's root). Unjailed readers see them all.
-fn alias_mounts_for_reader() -> Vec<(Vec<u8>, Vec<u8>, &'static str, Option<u32>, u8)> {
+fn alias_mounts_for_reader(w: &mut Text, line: &mut dyn FnMut(&mut Text, &alias::Row, &[u8], u8)) {
     let root = sched::current_root_arc();
-    alias::list().into_iter().filter_map(|(dev, mp, fstype, sbi)| {
+    let ok = alias::each(&mut |r| {
+        let mp = &r.mountpoint[..];
         // MNT_NOSUID (not an enforced alias flag) stands for "printed nosuid": every alias mount but a suid-honouring f2fs one.
-        let fl = alias::flags_at(&mp) | if alias::suid_at(&mp) { 0 } else { mnt::MNT_NOSUID };
+        let fl = alias::flags_at(mp) | if alias::suid_at(mp) { 0 } else { mnt::MNT_NOSUID };
         match root.as_deref() {
-            Some(r) if r.len() > 1 => {
-                if !alias::under(&mp, r) { return None; }
-                let v = if mp.len() == r.len() { b"/".to_vec() } else { mp[r.len()..].to_vec() };
-                Some((dev, v, fstype, sbi, fl))
+            Some(jail) if jail.len() > 1 => {
+                if alias::under(mp, jail) { line(w, r, if mp.len() == jail.len() { b"/" } else { &mp[jail.len()..] }, fl); }
             }
-            _ => Some((dev, mp, fstype, sbi, fl)),
+            _ => line(w, r, mp, fl),
         }
-    }).collect()
+    });
+    if !ok { w.set_oom(); }
 }
 
 /// Per-mount options of an ns-0 alias/bind mount: `ro`/`rw`, `nosuid`, then
@@ -7972,7 +7974,7 @@ fn write_mountinfo_lines(w: &mut Text) {
     // after the highest registry id.
     let root_id: u32 = reg().by_prefix(b"/").map_or(20, |r| r.mnt_id);
     let mut mount_id: u32 = reg().read(|s| s.mounts.iter().map(|m| m.mnt_id).max().unwrap_or(19)) + 1;
-    for m in list_mounts().iter() {
+    for m in (0..).map_while(mount_slot) {
         if !m.in_use || mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
         text_u32(w, m.mnt_id);
         w.extend_from_slice(b" ");
@@ -7985,7 +7987,7 @@ fn write_mountinfo_lines(w: &mut Text) {
         w.extend_from_slice(b" / ");
         w.extend_from_slice(m.prefix.as_bytes());
         w.extend_from_slice(b" ");
-        w.extend_from_slice(mount_opts(m));
+        w.extend_from_slice(mount_opts(&m));
         w.extend_from_slice(b",relatime");
         write_prop_fields(w, m.prefix.as_bytes());
         w.extend_from_slice(b" - ");
@@ -8010,30 +8012,30 @@ fn write_mountinfo_lines(w: &mut Text) {
         write_prop_fields(w, root);
         w.extend_from_slice(b" - tmpfs tmpfs rw\n");
     }
-    for (dev, mp, fstype, sbi, fl) in alias_mounts_for_reader() {
+    alias_mounts_for_reader(w, &mut |w, r, mp, fl| {
         text_u32(w, mount_id);
         w.extend_from_slice(b" ");
         text_u32(w, root_id);
         w.extend_from_slice(b" ");
         // A tmpfs instance shows its superblock's device number (as Linux
         // does); other aliases keep the synthetic `0:<mount id>`.
-        match sbi.and_then(mnt::sb_dev) {
+        match r.sb.and_then(mnt::sb_dev) {
             Some(d) => { let (ma, mi) = dev_major_minor(d as u64); text_u32(w, ma); w.extend_from_slice(b":"); text_u32(w, mi); }
             None => { w.extend_from_slice(b"0:"); text_u32(w, mount_id); }
         }
         w.extend_from_slice(b" / ");
-        w.extend_from_slice(&mp);
+        w.extend_from_slice(mp);
         w.extend_from_slice(b" ");
         write_alias_opts(w, fl);
         w.extend_from_slice(b",relatime");
-        write_prop_fields(w, &mp);
+        write_prop_fields(w, mp);
         w.extend_from_slice(b" - ");
-        w.extend_from_slice(fstype.as_bytes());
+        w.extend_from_slice(r.fstype.as_bytes());
         w.extend_from_slice(b" ");
-        w.extend_from_slice(&dev);
+        w.extend_from_slice(&r.device);
         w.extend_from_slice(b" rw\n");
         mount_id += 1;
-    }
+    });
     // cgroup2, once mounted (the initial-namespace line only).
     if cgroupfs::mounted() && !matches!(sched::current_root_arc().as_deref(), Some(r) if r.len() > 1) {
         let cg = reg().by_prefix(b"/sys/fs/cgroup");

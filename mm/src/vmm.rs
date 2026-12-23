@@ -4442,7 +4442,7 @@ impl AddressSpace {
                 (n, cut, a.more) = (k, a.buf[k].0, true);
                 if r.start >= cut { continue; }
             }
-            a.buf[n] = (r.start, i as u32);
+            a.buf[n] = (r.start, i as u32, r.pages() as u32);
             n += 1;
         }
         a.buf[..n].sort_unstable();
@@ -4464,10 +4464,11 @@ impl AddressSpace {
                 self.vmas_ahead(cur.next_start, ahead);
                 if ahead.n == 0 { return true; }
             }
-            let (start, i) = ahead.buf[ahead.at];
+            let (start, i, pages_seen) = ahead.buf[ahead.at];
             let r = match self.regions.get(i as usize).and_then(|r| r.as_ref()) {
-                Some(r) if r.start == start && r.end > cur.next_start => r,
-                _ => { ahead.forget(); continue; } // the table changed since the scan: scan again
+                Some(r) if r.start == start && r.pages() as u32 == pages_seen && r.end > cur.next_start => r,
+                // Changed since the scan: scan again. The end counts too: a split leaves its tail in a slot the scan did not see.
+                _ => { ahead.forget(); continue; }
             };
             let mut resumed = None;
             if cur.page > 0 {
@@ -4548,16 +4549,16 @@ pub struct CensusCursor {
     pub partial: Option<VmaStat>,
 }
 
-/// The next VMAs of a census in address order, `(start, table index)`: the table itself is not sorted. Its size (one page of
+/// The next VMAs of a census in address order, `(start, table index, pages)`: the table itself is not sorted. Its size (one page of
 /// entries, more when that is to be had) only decides how many scans of the table a long walk takes.
-pub struct VmaAhead { buf: Vec<(usize, u32)>, n: usize, at: usize, more: bool }
+pub struct VmaAhead { buf: Vec<(usize, u32, u32)>, n: usize, at: usize, more: bool }
 impl VmaAhead {
     /// For about `want` entries; at least one page of them. None: no memory.
     pub fn new(want: usize) -> Option<VmaAhead> {
-        const PAGE: usize = PAGE_SIZE / core::mem::size_of::<(usize, u32)>();
+        const PAGE: usize = PAGE_SIZE / core::mem::size_of::<(usize, u32, u32)>();
         let mut buf = Vec::new();
         let n = if want > PAGE && buf.try_reserve_exact(want).is_ok() { want } else { buf.try_reserve_exact(PAGE).ok()?; PAGE };
-        buf.resize(n, (0, 0));
+        buf.resize(n, (0, 0, 0));
         Some(VmaAhead { buf, n: 0, at: 0, more: true })
     }
     fn forget(&mut self) { (self.n, self.at) = (0, 0); }

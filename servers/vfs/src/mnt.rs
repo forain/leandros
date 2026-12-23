@@ -1718,11 +1718,48 @@ pub fn entries() -> Vec<(Vec<u8>, Vec<u8>, &'static str, Vec<u8>)> {
     ALIASES.lock().iter().map(|a| (a.mountpoint.clone(), a.source.clone(), a.fstype, a.device.clone())).collect()
 }
 
-/// Snapshot `(device, mountpoint, fstype)` of every alias, for /proc/mounts.
-pub fn list() -> Vec<(Vec<u8>, Vec<u8>, &'static str, Option<u32>)> {
-    let mut v: Vec<_> = ALIASES.lock().iter().map(|a| (a.device.clone(), a.mountpoint.clone(), a.fstype, tmpfs_inst_of(&a.source))).collect();
-    for m in SELF_BINDS.lock().iter() { v.push((b"none".to_vec(), m.0.clone(), "none", None)); }
-    v
+/// One alias or self-bind mount, for /proc/mounts.
+pub struct Row { pub device: Vec<u8>, pub mountpoint: Vec<u8>, pub fstype: &'static str, pub sb: Option<u32> }
+
+/// `f` for every alias, then every self-bind, that is mounted now and still is when its turn comes. No lock is held in `f`, and
+/// memory is only taken while no lock is held: the ids first, then one mount at a time. False: no memory.
+pub fn each(f: &mut dyn FnMut(&Row)) -> bool {
+    let mut row = Row { device: Vec::new(), mountpoint: Vec::new(), fstype: "none", sb: None };
+    each_of(&ALIASES, |a| a.gen, |a| (&a.device, &a.mountpoint, a.fstype, tmpfs_inst_of(&a.source)), &mut row, f)
+        && each_of(&SELF_BINDS, |m| m.2, |m| (b"none", &m.0, "none", None), &mut row, f)
+}
+fn each_of<T>(tab: &Mutex<Vec<T>>, id: fn(&T) -> u32, get: for<'a> fn(&'a T) -> (&'a [u8], &'a [u8], &'static str, Option<u32>),
+              row: &mut Row, f: &mut dyn FnMut(&Row)) -> bool {
+    let mut ids: Vec<u32> = Vec::new();
+    loop {
+        let n = tab.lock().len();
+        if ids.try_reserve_exact(n).is_err() { return false; }
+        let t = tab.lock();
+        if t.len() <= ids.capacity() { ids.extend(t.iter().map(id)); break; }
+    }
+    for (i, &want) in ids.iter().enumerate() {
+        loop {
+            let (nd, nm);
+            {
+                let t = tab.lock();
+                // Entries only move towards the front (removals): look from where it was.
+                let Some(e) = t.iter().take(i + 1).rev().find(|e| id(e) == want) else { break };
+                let (d, m, fs, sb) = get(e);
+                if d.len() <= row.device.capacity() && m.len() <= row.mountpoint.capacity() {
+                    row.device.clear(); row.device.extend_from_slice(d);
+                    row.mountpoint.clear(); row.mountpoint.extend_from_slice(m);
+                    (row.fstype, row.sb) = (fs, sb);
+                    drop(t);
+                    f(row);
+                    break;
+                }
+                (nd, nm) = (d.len(), m.len());
+            }
+            row.device.clear(); row.mountpoint.clear();
+            if row.device.try_reserve(nd).is_err() || row.mountpoint.try_reserve(nm).is_err() { return false; }
+        }
+    }
+    true
 }
 
 }

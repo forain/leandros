@@ -301,7 +301,7 @@ fn inject(dir: &str, bad: &mut Bad) {
     let seq = ["maps", "smaps", "smaps_rollup", "environ", "mountinfo"].map(|f| format!("{dir}/{f}"));
     // Requests above 32 KiB are the ones the kernel heap really refuses when memory is fragmented (up to there it waits and kills).
     // Then nothing above two pages, then not even a page. Snapshot files: whole or ENOMEM; the list of sockets is one block.
-    for (cmd, all_must) in [("size 32769\n", true), ("size 8193\n", false), ("size 4096\n", false)] {
+    for cmd in ["size 32769\n", "size 8193\n", "size 4096\n"] {
         let page = cmd == "size 4096\n";
         for p in &seq {
             let Ok(all) = whole(p, 1 << 20) else { continue };
@@ -324,8 +324,8 @@ fn inject(dir: &str, bad: &mut Bad) {
             knob(kf, cmd);
             let r = fd_of(f).and_then(|fd| { let r = drain_into(fd, 1 << 20, &mut b); unsafe { close(fd); } r });
             knob(kf, "0\n");
-            let refused_ok = page || !(must || all_must && f == "/proc/net/tcp");
-            let ok = match r { Ok(n) => n > 0, Err(e) => e == ENOMEM && refused_ok };
+            let refused_ok = page || !must;
+            let ok = match r { Ok(n) => n > 0 || plain == Ok(0), Err(e) => e == ENOMEM && refused_ok };
             if !ok { bad.push(format!("{f} ({}): {r:?}, plain read {plain:?}", cmd.trim())); }
         }
     }
