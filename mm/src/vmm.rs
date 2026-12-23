@@ -2958,7 +2958,7 @@ impl AddressSpace {
 
             (r_end, tail, right_count, r.flags, r.prot, r.map_flags,
              r.file_cap, right_off, right_len, r.cow, tail_w,
-             r.shm.clone(), r.shm_pgoff + split_idx, r.vmo, right_count)
+             r.shm.clone(), r.shm_pgoff + split_idx, r.vmo)
         };
 
         // Each surviving VMA holds its own reference on the backing file.

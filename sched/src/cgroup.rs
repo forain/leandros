@@ -337,12 +337,12 @@ pub fn remove(cg: CgId, forget: fn(CgId)) -> isize {
     if cg == 0 { return E_INVAL; }
     // Until the node is free again a kill waits: nobody else would finish the removal.
     crate::ksync::must_finish_begin();
-    let r = remove_node(cg);
+    let r = remove_node(cg, forget);
     crate::ksync::must_finish_end();
     r
 }
 
-fn remove_node(cg: CgId) -> isize {
+fn remove_node(cg: CgId, forget: fn(CgId)) -> isize {
     let mut t = TREE.lock();
     init_tree(&mut t);
     if !alive(cg) { return E_NODEV; }

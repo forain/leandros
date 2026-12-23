@@ -2918,16 +2918,6 @@ pub fn renumber_handle(pid: u32, fd: usize, h: Option<usize>) {
     });
 }
 
-/// `fd` of a table that was just copied names a handle of the table it came
-/// from: name the copy's own handle `h` instead, or nothing (`None`). The old
-/// handle still belongs to the other table and is not closed.
-pub fn renumber_handle(pid: u32, fd: usize, h: Option<usize>) {
-    with_tbl(sched::tgid_of(pid), |t| {
-        if t.fds.get(fd).and_then(|e| handle_of(&e.kind)).is_none() { return; }
-        match h { Some(h) => { t.fds.set(fd, handle_entry(h)); } None => { t.fds.clear(fd); } }
-    });
-}
-
 /// Drop every handle entry in `pid`'s table whose handle is gone
 /// (`alive(h)` is false): after execve's close-on-exec sweeps closed the
 /// sockets/epoll fds behind them, and after fork for the sockets the net
