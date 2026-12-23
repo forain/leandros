@@ -15,7 +15,7 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   room / no key / cache disabled: uncached read straight from the fs. `fault` = read of one page with
   `over_cap_ok` (a mapping must cache).
 * **Write** (`write`) by `FsInfo.wpolicy`:
-  `Through` = bounce, `write_through`, then `update_cached` patches cached pages and the size is noted;
+  `Through` = bounce, `write_through`, then `update_cached` patches cached pages and the size is noted (`note_grown_if`);
   `Back` = `write_begin` reservation, pages filled (read-modify-write only for partial pages inside the old
   file; full overwrites and pages past the old EOF are zero-filled), copied, `mark_dirty` (a page that left the
   cache between pin and mark is redone); `Memory` = same without any fs read, never written back.
@@ -25,6 +25,13 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   the new tail is zeroed, fills in flight are doomed; `invalidate_range` flushes dirty pages first then drops the
   file's cache (fallocate PUNCH/COLLAPSE, remote invalidate). Writeback clips each page to the cache size and
   skips pages gone since `take_dirty`; the fs `writepages` must also clip to its own i_size under its lock.
+* **Size and truncate** (card pagecache-truncate-race-tests): the size a reader brings along may be from before a truncate, and
+  a page cached past EOF would be mapped without SIGBUS. So a reader never gives the cache a size of its own:
+  `settle_size` reads the file's shrink counter (`PageStore::shrink_seq`, moved by every `truncate` and `drop_file`, also for
+  untracked files), asks the file system (`AddressSpaceOps::cur_size`) and stores the answer with `set_size_if`, which
+  refuses when the counter moved. `write_through` tells the end of its write the same way (`note_grown_if`). File systems
+  without `cur_size` keep the caller's size. A FUSE truncate takes the inode's gate like an append; f2fs and tmpfs
+  hold their own lock around the size change and the cache truncate.
 * **Writeback / errors**: `writeback_pass(lo, hi, max, mapped)` batches `take_dirty_from`, `mkclean` (write-protects
   mapped PTEs), calls `writepages` once per inode with contiguous-sorted `DirtyPage`s. On error the pages are
   marked clean and the errno is recorded in the inode's `Mapping.err` (`ErrSeq`, Linux errseq semantics: each
@@ -51,8 +58,8 @@ It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the
   `update_cached` does for Through).
 * Tests: `servers/fscore/tests/filemap.rs` (13: readahead window, uncached, each policy, truncate/regrow
   no-stale, errseq per fd, throttle incl. no-progress, fault/mkwrite, invalidate, worker loop, 5-thread
-  read/write/truncate/worker with frame-leak check). Run:
-  `cargo test --release --no-default-features --target x86_64-unknown-linux-gnu --test filemap` in `servers/fscore`.
+  read/write/truncate/worker with frame-leak check; since then more, stale readers beside truncates among them). Run:
+  `cargo test --target x86_64-unknown-linux-gnu --test filemap` in `servers/fscore`.
 
 O_DIRECT (alignment, iomap plan, f2fs/xfs direct paths): see fscore-odirect.md.
 

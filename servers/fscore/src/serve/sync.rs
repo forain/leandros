@@ -210,6 +210,9 @@ impl PageStore for NoStore {
     fn truncate(&self, _: u64, _: u64) {}
     fn extend(&self, _: u64, _: u64, _: u64) {}
     fn note_size(&self, _: u64, _: u64) {}
+    fn shrink_seq(&self, _: u64) -> u32 { 0 }
+    fn set_size_if(&self, _: u64, _: u64, _: u32) -> bool { false }
+    fn note_grown_if(&self, _: u64, _: u64, _: u32) -> bool { true }
     fn update_cached(&self, _: u64, _: u64, _: &[u8]) {}
     fn mark_dirty(&self, _: u64, _: u64, _: usize) -> bool { false }
     fn take_dirty(&self, _: u64, _: u64, _: bool, _: usize, _: &mut Vec<crate::filemap::WbPage>) {}

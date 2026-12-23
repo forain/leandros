@@ -75,6 +75,7 @@ Options:
                              sleepstress host:sleepstresstest.py alone (ktest=sleepstress: timed sleepers never stall; opt-in)
                              ksyncsleep host:ksyncsleeptest.py alone (ktest=ksyncsleep: IRQ-driven waits made under a spin::Mutex complete; opt-in)
                              mkwrite  host:mkwritetest.py alone (ktest=mkwrite: the sleeping page_mkwrite protocol of shared file mappings; opt-in)
+                             pctrunc  host:pctrunctest.py alone (ktest=pctrunc: page-cache truncate against fills in flight and stale sizes; opt-in)
                              kstackguard host:kstackguardtest.py alone (ktest=kstackguard: guarded kernel stacks; opt-in)
                              kvalow   host:kvalowtest.py alone (ktest=kvalow: kva page tables under memory pressure with an unmap parked; opt-in)
                              kmodflush host:kmodflushtest.py alone (ktest=kmodflush: module window unmap from a process root flushes every CPU; opt-in)
@@ -507,6 +508,7 @@ ALONENEW = [
                 "host:bigmaptest.py",
                 "host:mcfgsegtest.py",
                 "host:mkwritetest.py",
+                "host:pctrunctest.py",
                 "host:netidletest.py",
                 "host:netmetrictest.py",
                 "host:nettxtest.py --shape eth0:20000:20000:64:256:2",
@@ -1042,7 +1044,7 @@ SUITES = {
     "kallocab": ["/bin/oomtest abench"],  # lane kallocpol A/B microbench (pipe/epoll create+close, fork, fork+exec); timing, run under quiet.sh hold
     "kallocsmoke": ["/bin/forktest", "/bin/exectest", "/bin/pipebw", "/bin/epolltest", "/bin/mqtest"],  # lane kallocpol: fork/exec, pipe, epoll, mq without the whole regress
     "oomkfail": ["/bin/oomtest kfail"],   # kernel-heap fault injection over a syscall corpus (kmem.failinj=1, set below)
-    "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
+    "oomfail": ["/bin/oomtest failinj", "/bin/oomtest failsites", "/bin/pcachetest truncrace"],  # mm fault injection (mm.failinj=1; failsites also kmem.failinj=1, set below)
     "oomklog": ["/bin/oomtest klog"],  # /proc/klog: content at 40/100/300 KiB of log, no 64 KiB+ heap request, ENOMEM not panic (mm.failinj=1)
     "portalshot": ["host:portalshottest.py"],
     "appstream": ["host:appstreamtest.py"],
@@ -1136,6 +1138,7 @@ SUITES = {
     "ksyncsleep": ["host:ksyncsleeptest.py"],
     # lane xfsw3: a write fault that needs the file system's sleeping page_mkwrite (ktest=mkwrite). Opt-in.
     "mkwrite": ["host:mkwritetest.py"],
+    "pctrunc": ["host:pctrunctest.py"],  # ktest=pctrunc: page-cache truncate against fills in flight and stale sizes
     # lane stackguard: guarded kernel stacks (ktest=kstackguard) and a deliberate overflow report (ktest=stackoverflow). Opt-in.
     "kstackguard": ["host:kstackguardtest.py"],
     "stackoverflow": ["host:stackoverflowtest.py"],

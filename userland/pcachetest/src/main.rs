@@ -43,6 +43,10 @@
 //!                   store after it is writable again reaches the disk
 //!   sync_hot_pages  sync(2) while a process keeps dirtying the pages of a file
 //!                   that sorts first: a page of a later file is on the disk
+//!   truncate_race   readers, faults and stores through a mapping run beside a loop of
+//!                   truncates and regrowths, on f2fs and tmpfs: past the new end a page
+//!                   is never there, after the regrowth it reads zeros
+//!                   (`pcachetest truncrace`: this case alone, see trunc.rs)
 //!
 //! Prints `<case>: PASS|FAIL` lines, exit status = number of failures.
 
@@ -52,6 +56,8 @@
 extern crate leandros_libc;
 use leandros_libc::*;
 use leandros_libc::syscall::{syscall2, syscall3, syscall4};
+
+mod trunc;
 
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -1290,6 +1296,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         let mut n = 0; while *a.add(n) != 0 { n += 1; }
         let arg = core::slice::from_raw_parts(a, n);
         if arg == b"verify" { return verify_durable(); }
+        if arg == b"truncrace" { return if trunc::t_truncate_race() { 0 } else { 1 }; }
         if arg == b"mmapsync" { return mmap_helper(argc, argv, false); }
         if arg == b"mmaphot" { return hot_helper(argc, argv); }
         if arg == b"mmaphold" { return mmap_helper(argc, argv, true); }
@@ -1298,7 +1305,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
                       t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
                       t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces,
-                      t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_write_fault_dropped, t_sync_hot_pages] {
+                      t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_write_fault_dropped, t_sync_hot_pages, trunc::t_truncate_race] {
                 if !t() { f += 1; }
             }
             say(b"--- pcachetest done ---\n");
@@ -1309,7 +1316,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     for t in [t_write_read, t_mmap_coherent, t_mmap_clean, t_mmap_fork, t_truncate, t_unlink_open,
               t_two_procs, t_append, t_fsync_durable, t_bg_writeback_mapped,
               t_shared_two_procs, t_munmap_fsync_private, t_truncate_sigbus, t_seek_after_mmap, t_mprotect_eacces,
-              t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_write_fault_dropped, t_sync_hot_pages, t_big_evict] {
+              t_fork_writeback, t_fork_truncate, t_fork_sealed, t_memfd_future_seal, t_mprotect_wb, t_write_fault_dropped, t_sync_hot_pages, trunc::t_truncate_race, t_big_evict] {
         if !t() { failures += 1; }
     }
     let (a, c) = (pcache_val(b"cache_lock_acq").unwrap_or(0), pcache_val(b"cache_lock_contended").unwrap_or(0));
