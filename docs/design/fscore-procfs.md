@@ -1,5 +1,7 @@
 # /proc handles and lifetime semantics (lane procfs, 2026-12-11)
 
+> **Record.** Built; the synth port is the default and has done part of the list under "Not done". Current description: [fscore](../servers/fscore.md).
+
 FS plan row 17 asked for /proc on `fscore::synth`. /proc is still answered by the VFS path intercepts (about 200
 `/proc` branches in `servers/vfs/src/lib.rs`, snapshots parked in ephemeral tmp slots by `proc_snapshot`), not by a
 synth mount. This lane fixed the user-visible semantics row 17 names inside that structure and added the tests
@@ -132,7 +134,6 @@ that a synth port must keep green. The synth port has since landed in steps (see
 
 ## Synth port (lane procsyn7, step 7: open-time gates, reads by handle, environ/maps on synth)
 
-Design: `~/code/leandros-artifacts/orch/designs/procsyn7.md` (procsyn7..9). Base `lane/procsyn6`.
 
 * **Gates.** `Spec::gated(Gate)`; `Gate = Fn(Access, &Cx) -> R<u64>`, `Access = Open(flags) | Search | Readlink | Follow`.
   `Synth::open` runs the gate once (outside the lock) and keeps the returned token in the handle; `Kind::AttrTok` shows/stores

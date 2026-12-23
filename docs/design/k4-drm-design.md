@@ -1,5 +1,7 @@
 # K4 — DRM + synthetic sysfs + evdev tablet: Implementation Design
 
+> **Record.** Built; sysfs has since moved to `servers/sysfs` and the DRM surface has grown. Current description: [DRM and KMS](../graphics/drm-kms.md), [Input](../input.md).
+
 STATUS: COMPLETE 2026-07-22. All research done; full design in §D below. The §K/§C reference
 sections that follow this header are the evidence base; §D is the executable plan.
 

@@ -1,5 +1,7 @@
 # AArch64 Boot Investigation & Fix Report
 
+> **Record.** Report of the first AArch64 bring-up. Its fixes are in the kernel; the boot path is described in [Boot](../kernel/boot.md) and [AArch64](../kernel/arch-aarch64.md).
+
 ## Overview
 This document details the investigation and technical changes performed to fix the AArch64 boot process in LeandrOS. The primary goal is to enable the AArch64 target to reach a functional shell prompt, matching the current state of the x86_64 target.
 

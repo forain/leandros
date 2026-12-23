@@ -1,5 +1,7 @@
 # fscore::filemap (lane filemap, 2026-12-09)
 
+> **Record.** Built. Current description: [fscore](../servers/fscore.md).
+
 `servers/fscore/src/filemap.rs` is the generic page-cache I/O of every filesystem (fscommon.md lane 7).
 It sits on a `PageStore` (the cache) and the filesystem's `AddressSpaceOps`; the page-cache key stays
 `fast::key_of(sb, ino)` (24-bit sb over 40-bit ino) and the immutable-slot rules of `fast.rs` are untouched.
