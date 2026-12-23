@@ -964,7 +964,7 @@ impl RunQueue {
     /// that never looks would spin. The sleeping locks are left out: they look after their prepare step, or not at all.
     fn end_wait_if_dying(&mut self, idx: usize, port: u32) {
         const KILL_WAKES: u8 = 16;
-        if !crate::killunwind::on() || port == crate::KWAIT_CHANNEL { return; }
+        if !crate::killunwind::ever_on() || port == crate::KWAIT_CHANNEL { return; }
         let Some(t) = self.get(idx) else { return };
         if t.exiting || t.sig_hint.load(Ordering::Relaxed) == 0 || !self.group_dying(t.tgid) { return; }
         // Writing the core file: only a SIGKILL ends its waits (`coredump`).

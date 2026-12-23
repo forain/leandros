@@ -19,6 +19,7 @@ use crate::slot;
 use crate::task::{Pid, Task, TaskState};
 
 static ON: AtomicBool = AtomicBool::new(false);
+static EVER: AtomicBool = AtomicBool::new(false);
 
 /// Threads reaped in place inside a system call, by what they did: blocked, ready (preempted), stopped.
 static IN_PLACE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -37,7 +38,15 @@ static LAST_ROW: [AtomicU64; LAST] = [const { AtomicU64::new(0) }; LAST];
 #[inline]
 pub fn on() -> bool { ON.load(Relaxed) }
 /// At boot, or from a task.
-pub fn set_on(v: bool) { ON.store(v, Relaxed) }
+pub fn set_on(v: bool) {
+    if v { EVER.store(true, Relaxed); }
+    ON.store(v, Relaxed)
+}
+
+/// Was the option on at any time? A process whose end began then (`Task::group_dying`) goes on ending that way after `off`, as
+/// nobody reaps its threads.
+#[inline]
+pub(crate) fn ever_on() -> bool { EVER.load(Relaxed) }
 
 /// With the option on, a thread inside `exit()` has no signals any more, as on Linux after `exit_signals`: what it still does,
 /// such as the FLUSH of a FUSE file, must not be cut short by the kill that made it exit, or by one that comes later.

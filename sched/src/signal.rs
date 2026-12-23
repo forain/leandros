@@ -283,7 +283,7 @@ pub(crate) fn has_deliverable_signal_locked(
 ) -> bool {
     let t = match rq.find_pid(pid) { Some(t) => t, None => return false };
     if super::killunwind::past_signals(t) { return false; }
-    if super::killunwind::on() && rq.group_dying(t.tgid) {
+    if super::killunwind::ever_on() && rq.group_dying(t.tgid) {
         if rq.find_pid(t.tgid).is_some_and(|l| super::coredump::is_dumper(l, t.pid)) { return super::coredump::interrupted(&rq, t.tgid); }
         super::killunwind::note_looked(t);
         return true;
@@ -464,7 +464,7 @@ pub(crate) fn park_for_group_exit() -> ! {
     if super::killunwind::on() { super::wake_poll_key(super::poll_key(super::poll_class::GROUP_EXIT, super::current_tgid())); }
     loop {
         // The process was killed while this thread waited for an `execve` to take it.
-        if super::killunwind::on() && super::RUN_QUEUE.lock().group_dying(super::current_tgid()) {
+        if super::RUN_QUEUE.lock().group_dying(super::current_tgid()) {
             super::coredump::wait_if_dumping(super::current_tgid());
             super::exit(0);
         }
@@ -1168,7 +1168,7 @@ pub(crate) fn fatal_pending(told: bool) -> bool {
         Some(t) => {
             if super::killunwind::past_signals(t) { return false; }
             if rq.find_pid(t.tgid).is_some_and(|l| super::coredump::is_dumper(l, pid)) { return super::coredump::interrupted(&rq, t.tgid); }
-            if super::killunwind::on() && rq.group_dying(t.tgid) {
+            if super::killunwind::ever_on() && rq.group_dying(t.tgid) {
                 if told { super::killunwind::note_looked(t); }
                 return true;
             }

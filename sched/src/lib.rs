@@ -11309,7 +11309,7 @@ pub fn exit(code: i32) -> ! {
     let reaped_leader = {
         let mut rq = RUN_QUEUE.lock();
         // The process can have been ended as a whole since the look above.
-        let code = if killunwind::on() { rq.find_pid(tgid).filter(|l| l.group_dying != 0).map_or(code, |l| l.group_exit_code) } else { code };
+        let code = if killunwind::ever_on() { rq.find_pid(tgid).filter(|l| l.group_dying != 0).map_or(code, |l| l.group_exit_code) } else { code };
         let (uid, had_vfork) = match rq.find_pid_mut(pid) {
             Some(t) => {
                 t.set_state(TaskState::Zombie);
