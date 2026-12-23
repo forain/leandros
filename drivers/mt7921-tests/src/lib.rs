@@ -22,6 +22,9 @@ pub mod sim;
 #[path = "../../src/mt76/op.rs"]
 pub mod op;
 
+#[path = "../../src/mt76/sta.rs"]
+pub mod sta;
+
 #[path = "../../src/wifi_he.rs"]
 pub mod wifi_he;
 
@@ -29,6 +32,8 @@ pub mod wifi_he;
 pub mod wifi_crypto;
 #[path = "../../src/wifi_frame.rs"]
 pub mod wifi_frame;
+#[path = "../../src/wifi_ht.rs"]
+pub mod wifi_ht;
 #[path = "../../src/wifi_sae.rs"]
 pub mod wifi_sae;
 #[path = "../../src/iwl_sae.rs"]

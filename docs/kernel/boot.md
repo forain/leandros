@@ -232,6 +232,8 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `i2c.dev_write=1`, `i2c.stub=1` | off | root may write through `/dev/i2c-N`; fake SMBus host | [i2c](i2c.md) |
 | `ena.keepalive=` | on | `0` ignores ENA keep-alive loss | [aws-ec2](../hardware/aws-ec2.md) |
 | `amdgpu.fake=1`, `drm.testfmts=1`, `mt7921.sim=1` | off | test backends | [drivers](../hardware/drivers.md) |
+| `mt7921=1 mt7921.test=bm1` (`bm2`, `bm3`) | off | one bring-up trial of the MediaTek Wi-Fi card, then the card is handed back | [drivers](../hardware/drivers.md) |
+| `mt7921=1 mt7921.net=1` | off | use the MediaTek Wi-Fi card as a network interface | [drivers](../hardware/drivers.md) |
 
 ## Design decisions
 

@@ -577,7 +577,11 @@ struct Dev {
     /// Receive filtering of the current association (duplicates, replays).
     guard: Option<wf::RxGuard>,
     /// TKIP group key of a WPA/WPA2 mixed-mode network (receive only).
-    tkip_group: Option<TkipRx>,
+    /// By the low bit of the key id, as the key slots of the firmware: the old
+    /// group key stays valid while the AP changes to the next.
+    tkip_group: [Option<TkipRx>; 2],
+    /// Michael MIC failure times (ms) for the 60 s countermeasure window.
+    mic_fail_ms: [u64; 2],
     rxs: RxStats,
     /// iwlwifi.csumcheck=1: verify IP/TCP/UDP checksums of received frames.
     csumcheck: bool,
@@ -720,11 +724,10 @@ impl RxStats {
 
 /// The receive state of a TKIP group key.
 struct TkipRx {
+    id: u8,
     key: crate::wifi_crypto::TkipKey,
     /// Phase-1 key cache for the host decryption fallback: (IV32, TTAK).
     p1k: Option<(u32, [u16; 5])>,
-    /// Michael MIC failure times (ms) for the 60 s countermeasure window.
-    mic_fail_ms: [u64; 2],
 }
 
 /// What `send_packet` needs to build frames for the AP.
@@ -1060,7 +1063,8 @@ impl Dev {
         HELD.clear();
         self.link = None;
         self.guard = None;
-        self.tkip_group = None;
+        self.tkip_group = [None, None];
+        self.mic_fail_ms = [0; 2];
         self.track = None;
         self.rc = None;
         self.erp = None;
@@ -1289,7 +1293,8 @@ impl Dev {
     fn rx_tkip(&mut self, frame: &[u8], status: u32, sw: &mut Vec<u8>) -> Option<bool> {
         let fc = wf::frame_control(frame)?;
         let hl = wf::hdr_len(fc);
-        let Some(k) = self.tkip_group.as_mut() else { self.rxs.undecrypted += 1; wm::gk::note_rx(wm::gk::UNDECRYPTED); return None; };
+        let id = frame.get(hl + 3).map_or(0, |b| b >> 6);
+        let Some(k) = self.tkip_group[(id & 1) as usize].as_mut().filter(|k| k.id == id) else { self.rxs.undecrypted += 1; wm::gk::note_rx(wm::gk::UNDECRYPTED); return None; };
         if frame.len() < hl + 8 + 8 + 4 || frame[4] & 1 == 0 { self.rxs.undecrypted += 1; wm::gk::note_rx(wm::gk::UNDECRYPTED); return None; }
         let ok = cmd::RX_MPDU_STATUS_ICV_OK | cmd::RX_MPDU_STATUS_TTAK_OK;
         let by_fw = status & ok == ok;
@@ -1323,8 +1328,9 @@ impl Dev {
             let now = now_ms();
             self.rxs.mic_fail += 1;
             wm::gk::note_rx(wm::gk::MIC);
-            let second = now.saturating_sub(k.mic_fail_ms[1]) < 60_000 && k.mic_fail_ms[1] != 0;
-            k.mic_fail_ms = [k.mic_fail_ms[1], now];
+            let last = self.mic_fail_ms[1];
+            let second = now.saturating_sub(last) < 60_000 && last != 0;
+            self.mic_fail_ms = [last, now];
             if self.rxs.mic_fail <= 20 {
                 ilog!("rx: TKIP Michael MIC failure #{} (group, {} byte frame){}", self.rxs.mic_fail, frame.len(),
                       if second { "; second within 60 s: countermeasures would apply (not implemented)" } else { "" });
@@ -1613,7 +1619,7 @@ pub fn init(cmdline: &str) {
         scanning: false, scan_results: Vec::new(), rx_eth: VecDeque::new(), in_netd: false, quiet_mark: 0,
         rx_frames: 0, rx_dropped: 0, txs: TxStats::default(), txs_mark: TxStats::default(), rc: None,
         async_cmds: Vec::new(), reg: cmd::Regdom::default(), last_txrsp_ms: [0; 2], fail_logged: 0, erp: None, erp_changed: false, notif_dropped: 0,
-        guard: None, tkip_group: None, last_service_ms: 0, rxs: RxStats::default(), csumcheck: opts.csumcheck,
+        guard: None, tkip_group: [None, None], mic_fail_ms: [0; 2], last_service_ms: 0, rxs: RxStats::default(), csumcheck: opts.csumcheck,
         link: None, track: None, bcn: None, bcn_rssi: None,
         htl: None, amsdu: agg::AmsduBuf::default(), ht_op_mode: None, agg: ht::RxAgg::default(), bas: BaStats::default(),
         tagg: TxAgg::new(true), bar_idx: None, agg_queue: false, te: asc::TeTrack::new(), agg_rate: 0, wmm_new: None, wmm_updates: 0,
@@ -3179,9 +3185,13 @@ fn handle_eapol(sup: &mut crate::wifi_crypto::Supplicant, eth: &[u8], sent: &mut
         sched::random::fill(&mut n);
         sup.set_snonce(n);
     }
+    // A refused group key does not keep the message's other keys out, but the AP gets no answer
+    // and repeats the message.
+    let mut refused = None;
     for ev in sup.on_eapol(&eth[14..]) {
         use crate::wifi_crypto::HsEvent;
         match ev {
+            HsEvent::Send(_) if refused.is_some() => {}
             HsEvent::Send(pdu) => {
                 let mut f = Vec::with_capacity(14 + pdu.len());
                 f.extend_from_slice(&eth[6..12]); // to the AP
@@ -3221,11 +3231,14 @@ fn handle_eapol(sup: &mut crate::wifi_crypto::Supplicant, eth: &[u8], sent: &mut
                 let (iv32, _) = crate::wifi_crypto::tkip_rsc_split(&rsc);
                 let bssid = with_dev(|d| d.link.as_ref().map(|l| l.bssid)).flatten().unwrap_or([0; 6]);
                 let p1k = crate::wifi_crypto::tkip_phase1(&tk.tk, &bssid, iv32);
-                let r = send(cmd::ADD_STA_KEY, None, &asc::add_sta_key_tkip(AP_STA_ID, 1 + (key_id & 1), key_id, &tk.driver_layout(), true, iv32, &p1k))?;
-                let st = cmd::le32(&r, 0).unwrap_or(0) & 0xff;
-                if st != cmd::ADD_STA_SUCCESS { return Err(Err::Status("group key (TKIP)", st)); }
+                let c = asc::add_sta_key_tkip(AP_STA_ID, 1 + (key_id & 1), key_id, &tk.driver_layout(), true, iv32, &p1k);
+                if let Err(e) = send_key(&c, "group key (TKIP)") {
+                    sup.group_key_refused(key_id);
+                    refused = Some(e);
+                    continue;
+                }
                 with_dev(|d| {
-                    d.tkip_group = Some(TkipRx { key: tk, p1k: Some((iv32, p1k)), mic_fail_ms: [0; 2] });
+                    d.tkip_group[(key_id & 1) as usize] = Some(TkipRx { id: key_id, key: tk, p1k: Some((iv32, p1k)) });
                     if let Some(g) = d.guard.as_mut() { g.set_tkip_group(true); g.group_key(key_id, crate::wifi_crypto::rsc_pn(&rsc)); }
                 });
                 wm::gk::note_install(key_id, true);
@@ -3235,9 +3248,11 @@ fn handle_eapol(sup: &mut crate::wifi_crypto::Supplicant, eth: &[u8], sent: &mut
                 if key.len() != 16 { return Err(Err::Other(String::from("group key is not CCMP-128"))); }
                 let mut k = [0u8; 16];
                 k.copy_from_slice(&key);
-                let r = send(cmd::ADD_STA_KEY, None, &asc::add_sta_key_ccmp(AP_STA_ID, 1 + (key_id & 1), key_id, &k, true))?;
-                let st = cmd::le32(&r, 0).unwrap_or(0) & 0xff;
-                if st != cmd::ADD_STA_SUCCESS { return Err(Err::Status("group key", st)); }
+                if let Err(e) = send_key(&asc::add_sta_key_ccmp(AP_STA_ID, 1 + (key_id & 1), key_id, &k, true), "group key") {
+                    sup.group_key_refused(key_id);
+                    refused = Some(e);
+                    continue;
+                }
                 with_dev(|d| if let Some(g) = d.guard.as_mut() { g.group_key(key_id, crate::wifi_crypto::rsc_pn(&rsc)); });
                 wm::gk::note_install(key_id, false);
                 ilog!("group key {} (CCMP) installed", key_id);
@@ -3261,7 +3276,16 @@ fn handle_eapol(sup: &mut crate::wifi_crypto::Supplicant, eth: &[u8], sent: &mut
             HsEvent::Error(e) => ilog!("EAPOL: {}", e),
         }
     }
-    Ok(())
+    refused.map_or(Ok(()), Err)
+}
+
+/// Hand a key to the firmware; its refusal is an error.
+fn send_key(c: &[u8], what: &'static str) -> Res<()> {
+    let r = send(cmd::ADD_STA_KEY, None, c)?;
+    match cmd::le32(&r, 0).unwrap_or(0) & 0xff {
+        cmd::ADD_STA_SUCCESS => Ok(()),
+        st => Err(Err::Status(what, st)),
+    }
 }
 
 /// Last time the connected-link statistics line was logged.

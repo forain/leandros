@@ -19,9 +19,9 @@
 //! License (BSD-3-Clause-Clear): the full notice, conditions and disclaimer
 //! are in drivers/src/mt76/LICENSE.mt76 and apply to this file.
 //!
-//! Not yet covered (later lanes add them with their golden vectors): the HW
-//! scan request, BSS_INFO RLM/HE/QoS, STA_REC HT/VHT/HE/PHY/BA/KEY_V2, EDCA,
-//! EFUSE_BUFFER_MODE, SET_CLC and the rate power limits.
+//! The HE TLVs of STA_REC and BSS_INFO are in `wifi_he.rs`. The 802.11
+//! TXD is in `sta.rs`. Not covered: the rate power limits, scheduled scans and
+//! power save.
 
 use alloc::vec::Vec;
 
@@ -858,5 +858,491 @@ pub fn channel_domain(alpha2: [u8; 2], chans: &[(u16, u32)], n_2g: u8, n_5g: u8,
         o.extend_from_slice(&0u16.to_le_bytes());
         o.extend_from_slice(&fl.to_le_bytes());
     }
+    o
+}
+
+// ---- hardware init -----------------------------------------------------------------
+
+/// `mt7921_mcu_set_eeprom`: calibration from the efuse, whole format.
+pub fn efuse_buffer_mode() -> Vec<u8> {
+    alloc::vec![0, 1, 0, 0] // EE_MODE_EFUSE, EE_FORMAT_WHOLE, len 0
+}
+
+pub const EE_HW_TYPE: u32 = 0x55b;
+pub const EE_HW_TYPE_ENCAP: u8 = 1 << 0;
+const EE_BLOCK: u32 = 16;
+
+/// `mt7921_mcu_read_eeprom` (`EXT_QUERY(EFUSE_ACCESS)`): the 16-byte block holding `offset`.
+pub fn efuse_access(offset: u32) -> Vec<u8> {
+    let mut o = alloc::vec![0u8; 8 + EE_BLOCK as usize];
+    o[0..4].copy_from_slice(&(offset & !(EE_BLOCK - 1)).to_le_bytes());
+    o
+}
+
+/// The byte at `offset` from the answer (`struct mt7921_mcu_eeprom_info`).
+pub fn parse_efuse_access(p: &[u8], offset: u32) -> Option<u8> {
+    p.get(8 + (offset % EE_BLOCK) as usize).copied()
+}
+
+/// `mt76_connac_mcu_set_rts_thresh` (`EXT_CMD(PROTECT_CTRL)`).
+pub fn rts_thresh(len: u32, band: u8) -> Vec<u8> {
+    let mut o = alloc::vec![1, band, 0, 0];
+    o.extend_from_slice(&len.to_le_bytes());
+    o.extend_from_slice(&2u32.to_le_bytes());
+    o
+}
+
+/// `MT792x_CHIP_CAP_CLC_EVT_EN` in `NicCapab::chip_cap`: `SET_CLC` is answered.
+pub const CHIP_CAP_CLC_EVT_EN: u64 = 1 << 0;
+pub const ENVIRON_INDOOR: u8 = 1;
+
+/// `__mt7921_mcu_set_clc` (`CE_CMD(SET_CLC)`), one rule. Without ACPI tables:
+/// `acpi_conf` 0, `mtcl_conf` "invalid"; the 6 GHz power type is unset.
+pub fn set_clc(idx: u8, env: u8, evt: bool, rule: &super::fw::ClcRule) -> Vec<u8> {
+    const HDR: usize = 76;
+    let mut o = alloc::vec![0u8; HDR];
+    o[0] = 1; // ver
+    o[2..4].copy_from_slice(&((HDR + rule.data.len()) as u16).to_le_bytes());
+    o[4] = idx;
+    o[5] = env;
+    o[7] = evt as u8; // CLC_CAP_EVT_EN
+    o[8..10].copy_from_slice(&rule.alpha2);
+    o[10..12].copy_from_slice(&rule.kind);
+    o[13] = 0xff; // mtcl_conf
+    o.extend_from_slice(rule.data);
+    o
+}
+
+/// `struct mt7921_clc_info_tlv` 4 bytes into the answer: `chan_conf`, one bit
+/// per UNII-4..8 range. `None` when the answer carries no TLV.
+pub fn parse_clc_info(p: &[u8]) -> Option<u8> {
+    p.get(8).copied()
+}
+
+/// `mt76_connac_mcu_set_mac_enable` (`EXT_CMD(MAC_INIT_CTRL)`).
+pub fn mac_enable(band: u8, enable: bool) -> Vec<u8> {
+    alloc::vec![enable as u8, band, 0, 0]
+}
+
+/// `mt7921_mcu_set_chan_info` as `EXT_CMD(SET_RX_PATH)`: 20 MHz on `ch`, `chains` the antenna
+/// mask, `band` the nl80211 number.
+pub fn rx_path(ch: u8, band: u8, chains: u8) -> Vec<u8> {
+    let mut o = alloc::vec![0u8; 76];
+    o[..5].copy_from_slice(&[ch, ch, CMD_CBW_20MHZ, chains.count_ones() as u8, chains]);
+    o[10] = band;
+    o
+}
+
+/// `mt7921_mcu_set_rxfilter` with a whole filter word (`CE_CMD(SET_RX_FILTER)`, not answered).
+pub fn rx_filter(fif: u32) -> Vec<u8> {
+    let mut o = alloc::vec![0u8; 68];
+    o[4] = 1;
+    o[8..12].copy_from_slice(&fif.to_le_bytes());
+    o
+}
+
+// ---- scan --------------------------------------------------------------------------
+
+/// What `hw_scan` asks for.
+#[derive(Clone, Debug, Default)]
+pub struct ScanReq {
+    /// Send probe requests (with `ssid`, or the wildcard); false listens only.
+    pub active: bool,
+    pub ssid: Vec<u8>,
+    /// `(band, channel)`: band 1 = 2.4, 2 = 5, 3 = 6 GHz. Empty or more than 64: every channel.
+    pub chans: Vec<(u8, u8)>,
+    /// Elements of the probe request after the SSID; at most 600 bytes are sent.
+    pub ies: Vec<u8>,
+}
+
+/// `sizeof(struct mt76_connac_hw_scan_req)`.
+pub const HW_SCAN_LEN: usize = 1186;
+const SCAN_IE_LEN: usize = 600;
+const SCAN_FUNC_SPLIT_SCAN: u8 = 1 << 5;
+
+/// `mt76_connac_mcu_hw_scan` (`CE_CMD(START_HW_SCAN)`) for the mt7921 (dwell
+/// times 0: the firmware's own). `seq` already carries the band in bit 7.
+pub fn hw_scan(seq: u8, bss_idx: u8, r: &ScanReq) -> Vec<u8> {
+    let mut o = alloc::vec![0u8; HW_SCAN_LEN];
+    let ssid = &r.ssid[..r.ssid.len().min(32)];
+    let named = r.active && !ssid.is_empty();
+    o[0] = seq;
+    o[1] = bss_idx;
+    o[2] = r.active as u8;
+    o[3] = if named { 1 << 2 } else { 1 << 0 };
+    o[4] = named as u8;
+    o[5] = if r.active { 2 } else { 0 };
+    o[6] = SCAN_FUNC_SPLIT_SCAN;
+    o[7] = 1; // version: the fields after `ies` are valid
+    if named {
+        o[8..12].copy_from_slice(&(ssid.len() as u32).to_le_bytes());
+        o[12..12 + ssid.len()].copy_from_slice(ssid);
+        o[HW_SCAN_LEN - 1] = 1; // ssid_type_ext: this SSID only
+    }
+    if !r.chans.is_empty() && r.chans.len() <= 64 {
+        o[158] = 4; // the listed channels
+        o[159] = r.chans.len().min(32) as u8;
+        o[826] = r.chans.len().saturating_sub(32) as u8;
+        for (i, &(band, ch)) in r.chans.iter().enumerate() {
+            let at = if i < 32 { 160 + 2 * i } else { 830 + 2 * (i - 32) };
+            o[at] = band;
+            o[at + 1] = ch;
+        }
+    }
+    let ies = &r.ies[..r.ies.len().min(SCAN_IE_LEN)];
+    o[224..226].copy_from_slice(&(ies.len() as u16).to_le_bytes());
+    o[226..226 + ies.len()].copy_from_slice(ies);
+    o[1110..1116].fill(0xff); // bssid: any
+    o
+}
+
+/// `mt76_connac_mcu_cancel_hw_scan`.
+pub fn cancel_hw_scan(seq: u8) -> Vec<u8> {
+    alloc::vec![seq, 0, 0, 0]
+}
+
+/// The sequence number of a SCAN_DONE event (`struct mt76_connac_hw_scan_done`), else `None`.
+pub fn parse_scan_done(ev: &[u8]) -> Option<u8> {
+    if McuRxd::parse(ev).ok()?.eid != event::SCAN_DONE {
+        return None;
+    }
+    ev.get(MCU_RXD_LEN).copied()
+}
+
+// ---- connection: BSS_INFO -----------------------------------------------------------
+
+pub const UNI_BSS_INFO_RLM: u16 = 2;
+pub const UNI_BSS_INFO_QBSS: u16 = 15;
+
+/// `CMD_CBW_*` (`CMD_CBW_20MHZ` is above).
+pub const CMD_CBW_40MHZ: u8 = 1;
+pub const CMD_CBW_80MHZ: u8 = 2;
+pub const CMD_CBW_160MHZ: u8 = 3;
+
+/// `mt76_connac_bss_qos_tlv`, sent behind the BASIC tag in one request.
+pub fn bss_qos(qos: bool) -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, UNI_BSS_INFO_QBSS, 8);
+    o.extend_from_slice(&[qos as u8, 0, 0, 0]);
+    o
+}
+
+/// `mt76_connac_mcu_uni_set_chctx`: the whole BSS_INFO request with the RLM
+/// tag. `band` is the nl80211 number (0 = 2.4, 1 = 5, 3 = 6 GHz), `chains` the
+/// antenna mask.
+pub fn uni_bss_rlm(bss_idx: u8, ch: u8, center_ch: u8, bw: u8, band: u8, chains: u8) -> Vec<u8> {
+    let sco = match ch.cmp(&center_ch) {
+        core::cmp::Ordering::Less => 1,
+        core::cmp::Ordering::Greater => 3,
+        core::cmp::Ordering::Equal => 0,
+    };
+    let ht_op = if bw == CMD_CBW_20MHZ { 0 } else { 4 }; // 40 MHz allowed
+    let mut o = alloc::vec![bss_idx, 0, 0, 0];
+    tlv_hdr(&mut o, UNI_BSS_INFO_RLM, 16);
+    o.extend_from_slice(&[ch, center_ch, 0, bw, chains.count_ones() as u8, chains, 1, ht_op, sco, band, 0, 0]);
+    o
+}
+
+/// One access category of `SET_EDCA_PARMS`, the values of mac80211's
+/// `ieee80211_tx_queue_params` (windows, not exponents); a window of 0 = the
+/// firmware default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Edca {
+    pub cw_min: u16,
+    pub cw_max: u16,
+    pub txop: u16,
+    pub aifs: u16,
+}
+
+/// `mt7921_mcu_set_tx` (`CE_CMD(SET_EDCA_PARMS)`, not answered). `ac` in the
+/// order VO, VI, BE, BK, stored in the slots Linux's `to_aci` gives them.
+pub fn set_edca(bss_idx: u8, wmm_idx: u8, qos: bool, ac: &[Edca; 4]) -> Vec<u8> {
+    const TO_ACI: [usize; 4] = [1, 0, 2, 3];
+    let mut o = alloc::vec![0u8; 44];
+    for (i, q) in ac.iter().enumerate() {
+        let at = TO_ACI[i] * 10;
+        let or = |v: u16, d: u16| if v == 0 { d } else { v };
+        o[at..at + 2].copy_from_slice(&or(q.cw_min, 5).to_le_bytes());
+        o[at + 2..at + 4].copy_from_slice(&or(q.cw_max, 10).to_le_bytes());
+        o[at + 4..at + 6].copy_from_slice(&q.txop.to_le_bytes());
+        o[at + 6..at + 8].copy_from_slice(&q.aifs.to_le_bytes());
+    }
+    o[40] = bss_idx;
+    o[41] = qos as u8;
+    o[42] = wmm_idx;
+    o
+}
+
+/// `PHY_MODE_*` (`mt76_connac_get_phy_mode`).
+pub const PHY_MODE_A: u8 = 1 << 0;
+pub const PHY_MODE_B: u8 = 1 << 1;
+pub const PHY_MODE_G: u8 = 1 << 2;
+pub const PHY_MODE_GN: u8 = 1 << 3;
+pub const PHY_MODE_AN: u8 = 1 << 4;
+pub const PHY_MODE_AC: u8 = 1 << 5;
+
+/// The BSS a station joins (or leaves), for `uni_bss_link`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BssLink {
+    pub bssid: [u8; 6],
+    pub beacon_int: u16,
+    pub dtim: u8,
+    /// `PHY_MODE_*` of our own radio on this band.
+    pub phymode: u8,
+    /// `PHY_TYPE_*` of the same.
+    pub basic_phy: u8,
+    pub qos: bool,
+}
+
+/// `mt76_connac_mcu_uni_add_bss`, first message, station: BASIC and QBSS. The BSS stays active
+/// when the station leaves; only `conn_state` tells the two apart.
+pub fn uni_bss_link(v: &VifLink, wcid_idx: u16, b: &BssLink, connected: bool) -> Vec<u8> {
+    let mut o = uni_bss_basic_sta(v, wcid_idx, true);
+    o[16] = !connected as u8;
+    o[18..24].copy_from_slice(&b.bssid);
+    o[26..28].copy_from_slice(&b.beacon_int.to_le_bytes());
+    o[28] = b.dtim;
+    o[29] = b.phymode;
+    o[32..34].copy_from_slice(&(b.basic_phy as u16).to_le_bytes());
+    o.extend_from_slice(&bss_qos(b.qos));
+    o
+}
+
+pub const UNI_BSS_INFO_BCNFT: u16 = 22;
+
+/// `mt7921_mcu_uni_bss_bcnft`: the beacon timing the firmware watches for losses.
+pub fn uni_bss_bcnft(bss_idx: u8, beacon_int: u16, dtim: u8) -> Vec<u8> {
+    let mut o = alloc::vec![bss_idx, 0, 0, 0];
+    tlv_hdr(&mut o, UNI_BSS_INFO_BCNFT, 8);
+    o.extend_from_slice(&beacon_int.to_le_bytes());
+    o.extend_from_slice(&[dtim, 0]);
+    o
+}
+
+/// `mt7921_mcu_set_bss_pm(enable = false)`: `CE_CMD(SET_BSS_ABORT)`, not answered.
+pub fn bss_abort(bss_idx: u8) -> Vec<u8> {
+    alloc::vec![bss_idx, 0, 0, 0]
+}
+
+// ---- connection: STA_REC -------------------------------------------------------------
+
+pub const STA_REC_RA: u16 = 1;
+pub const STA_REC_BA: u16 = 6;
+pub const STA_REC_HT: u16 = 9;
+pub const STA_REC_VHT: u16 = 10;
+pub const STA_REC_WTBL: u16 = 13;
+pub const STA_REC_HW_AMSDU: u16 = 15;
+pub const STA_REC_KEY_V2: u16 = 17;
+pub const STA_REC_PHY: u16 = 0x15;
+
+/// `PHY_TYPE_BIT_*` (`mt76_connac_get_phy_mode_v2`).
+pub const PHY_TYPE_HR_DSSS: u8 = 1 << 0;
+pub const PHY_TYPE_ERP: u8 = 1 << 1;
+pub const PHY_TYPE_OFDM: u8 = 1 << 3;
+pub const PHY_TYPE_HT: u8 = 1 << 4;
+pub const PHY_TYPE_VHT: u8 = 1 << 5;
+pub const PHY_TYPE_HE: u8 = 1 << 6;
+
+pub fn sta_rec_ht(ht_cap: u16) -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, STA_REC_HT, 8);
+    o.extend_from_slice(&ht_cap.to_le_bytes());
+    o.extend_from_slice(&[0; 2]);
+    o
+}
+
+/// `struct sta_rec_vht`; the mt7921 takes the long form with `rts_bw_sig`.
+pub fn sta_rec_vht(cap: u32, rx_mcs_map: u16, tx_mcs_map: u16) -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, STA_REC_VHT, 16);
+    o.extend_from_slice(&cap.to_le_bytes());
+    o.extend_from_slice(&rx_mcs_map.to_le_bytes());
+    o.extend_from_slice(&tx_mcs_map.to_le_bytes());
+    o.extend_from_slice(&[0; 4]);
+    o
+}
+
+/// `mt76_connac_mcu_sta_amsdu_tlv`: hardware A-MSDU, 8 subframes.
+/// `big_mpdu`: the peer takes 7991-byte MPDUs or longer.
+pub fn sta_rec_hw_amsdu(big_mpdu: bool) -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, STA_REC_HW_AMSDU, 8);
+    o.extend_from_slice(&[8, big_mpdu as u8, 1, 0]);
+    o
+}
+
+/// `struct sta_rec_phy`. `ampdu_factor` 0-3 and `ampdu_density` 0-7 from the
+/// peer's HT capabilities.
+pub fn sta_rec_phy(basic_rates: u16, phy_type: u8, ampdu_factor: u8, ampdu_density: u8, rcpi: u8) -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, STA_REC_PHY, 12);
+    o.extend_from_slice(&basic_rates.to_le_bytes());
+    o.extend_from_slice(&[phy_type, (ampdu_factor & 3) | (ampdu_density & 7) << 2, 0, rcpi, 0, 0]);
+    o
+}
+
+/// `struct sta_rec_ra_info`. `rates`: the supported legacy rates in mac80211's
+/// order for the band (2.4 GHz: four CCK rates, then OFDM; else OFDM only).
+pub fn sta_rec_ra(two_ghz: bool, rates: u16, ht_rx_mask: &[u8; 10]) -> Vec<u8> {
+    let legacy = if two_ghz { (rates >> 4 & 0xff) << 6 | (rates & 0xf) } else { (rates & 0xff) << 6 };
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, STA_REC_RA, 16);
+    o.extend_from_slice(&legacy.to_le_bytes());
+    o.extend_from_slice(ht_rx_mask);
+    o
+}
+
+/// A receive block-ack session, the second message of `mt76_connac_mcu_sta_ba`.
+pub fn sta_rec_ba_rx(tid: u8, enable: bool, ssn: u16, winsize: u16, amsdu: bool) -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, STA_REC_BA, 12);
+    o.extend_from_slice(&[tid, BA_TYPE_RECIPIENT, amsdu as u8, (enable as u8) << (tid & 7)]);
+    o.extend_from_slice(&ssn.to_le_bytes());
+    o.extend_from_slice(&winsize.to_le_bytes());
+    o
+}
+const BA_TYPE_ORIGINATOR: u8 = 1;
+const BA_TYPE_RECIPIENT: u8 = 2;
+
+/// A transmit block-ack session, the second message of `mt76_connac_mcu_sta_ba`.
+pub fn sta_rec_ba_tx(tid: u8, enable: bool, ssn: u16, winsize: u16) -> Vec<u8> {
+    let mut o = sta_rec_ba_rx(tid, enable, ssn, winsize, false);
+    o[5] = BA_TYPE_ORIGINATOR;
+    o
+}
+
+pub const CIPHER_TKIP: u8 = 4;
+pub const CIPHER_AES_CCMP: u8 = 5;
+pub const CIPHER_GCMP: u8 = 7;
+pub const CIPHER_GCMP_256: u8 = 8;
+pub const CIPHER_BIP_CMAC_128: u8 = 10;
+
+fn sec_key(o: &mut Vec<u8>, cipher: u8, key_id: u8, key: &[u8]) {
+    let key = &key[..key.len().min(32)];
+    o.extend_from_slice(&[cipher, 36, key_id, key.len() as u8]);
+    o.extend_from_slice(key);
+    o.resize(o.len() + 32 - key.len(), 0);
+}
+
+/// `mt76_connac_mcu_sta_key_tlv`, SET_KEY of one pairwise or group key (not WEP or BIP).
+/// TKIP takes the 32 bytes in the order of the GTK KDE: Linux swaps the two Michael keys twice on the way.
+pub fn sta_rec_key(cipher: u8, key_id: u8, key: &[u8]) -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, STA_REC_KEY_V2, 44);
+    o.extend_from_slice(&[0, 1, 0, 0]); // add = SET_KEY (0), n_cipher
+    sec_key(&mut o, cipher, key_id, key);
+    o
+}
+
+/// The same for a management group key: the firmware wants it together with
+/// the CCMP group key installed before it.
+pub fn sta_rec_key_bip(gtk_id: u8, gtk: &[u8; 16], igtk: &[u8; 16]) -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, STA_REC_KEY_V2, 80);
+    o.extend_from_slice(&[0, 2, 0, 0]);
+    sec_key(&mut o, CIPHER_AES_CCMP, gtk_id, gtk);
+    sec_key(&mut o, CIPHER_BIP_CMAC_128, 0, igtk);
+    o
+}
+
+// ---- connection: the WTBL block nested in STA_REC -------------------------------------
+
+/// `WTBL_RESET_AND_SET` / `WTBL_SET`.
+pub const WTBL_RESET_AND_SET: u8 = 1;
+pub const WTBL_SET: u8 = 2;
+
+const WTBL_GENERIC: u16 = 0;
+const WTBL_RX: u16 = 1;
+const WTBL_HT: u16 = 2;
+const WTBL_VHT: u16 = 3;
+const WTBL_HDR_TRANS: u16 = 6;
+const WTBL_BA: u16 = 8;
+const WTBL_SMPS: u16 = 13;
+
+/// `STA_REC_WTBL` around a `struct wtbl_req_hdr` and its nested TLVs; the
+/// outer length covers all of them.
+pub fn sta_rec_wtbl(wlan_idx: u16, op: u8, nested: &[Vec<u8>]) -> Vec<u8> {
+    let n: usize = nested.iter().map(|t| t.len()).sum();
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, STA_REC_WTBL, 12 + n);
+    o.extend_from_slice(&[wlan_idx as u8, op]);
+    o.extend_from_slice(&(nested.len() as u16).to_le_bytes());
+    o.extend_from_slice(&[(wlan_idx >> 8) as u8, 0, 0, 0]);
+    for t in nested {
+        o.extend_from_slice(t);
+    }
+    o
+}
+
+/// `mt76_connac_mcu_wtbl_generic_tlv` for the peer AP: the GENERIC and RX entries.
+pub fn wtbl_generic(peer: &[u8; 6], muar_idx: u8, qos: bool, aid: u16) -> [Vec<u8>; 2] {
+    let mut g = Vec::new();
+    tlv_hdr(&mut g, WTBL_GENERIC, 20);
+    g.extend_from_slice(peer);
+    g.extend_from_slice(&[muar_idx, 0, 0, qos as u8, 0, 0]);
+    g.extend_from_slice(&aid.to_le_bytes());
+    g.extend_from_slice(&[0, 0]);
+    let mut r = Vec::new();
+    tlv_hdr(&mut r, WTBL_RX, 12);
+    r.extend_from_slice(&[0, 1, 1, 1, 0, 0, 0, 0]); // rca1, rca2, rv
+    [g, r]
+}
+
+/// `mt76_connac_mcu_wtbl_hdr_trans_tlv`, station: to-DS, receive translation off.
+pub fn wtbl_hdr_trans() -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, WTBL_HDR_TRANS, 8);
+    o.extend_from_slice(&[1, 0, 1, 0]);
+    o
+}
+
+/// `mt76_connac_mcu_wtbl_ht_tlv` without 6 GHz and SMPS: the HT entry, the VHT
+/// one when the peer has it (`vht_cap`), SMPS off. LDPC follows the peer; the
+/// A-MPDU factor is the larger of the two.
+pub fn wtbl_ht(ht_cap: u16, ampdu_factor: u8, ampdu_density: u8, vht_cap: Option<u32>) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let af = ampdu_factor.max(vht_cap.map_or(0, |c| (c >> 23 & 7) as u8));
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, WTBL_HT, 12);
+    o.extend_from_slice(&[1, (ht_cap & 1) as u8, af, ampdu_density, 0, 0, 0, 0]);
+    out.push(o);
+    if let Some(c) = vht_cap {
+        let mut o = Vec::new();
+        tlv_hdr(&mut o, WTBL_VHT, 12);
+        o.extend_from_slice(&[(c >> 4 & 1) as u8, 0, 1, 0, 0, 0, 0, 0]);
+        out.push(o);
+    }
+    out.push(wtbl_smps());
+    out
+}
+
+/// SM power save off, the one entry of `mt76_connac_mcu_wtbl_ht_tlv` a peer without HT gets.
+pub fn wtbl_smps() -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, WTBL_SMPS, 8);
+    o.extend_from_slice(&[0; 4]);
+    o
+}
+
+/// `mt76_connac_mcu_wtbl_ba_tlv`, receive side: the first message of a receive block-ack session.
+pub fn wtbl_ba_rx(peer: &[u8; 6], tid: u8, enable: bool, winsize: u16) -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, WTBL_BA, 28);
+    o.extend_from_slice(&[tid, BA_TYPE_RECIPIENT, 0, 0, 0, 0, 0, 0]);
+    o.extend_from_slice(&(if enable { winsize } else { 0 }).to_le_bytes());
+    o.extend_from_slice(peer);
+    o.extend_from_slice(&[tid, 0, 1, 0, 0, 0, 0, 0]); // rst_ba_tid, RST_BA_MAC_TID_MATCH, rst_ba_sb
+    o
+}
+
+/// The same, transmit side.
+pub fn wtbl_ba_tx(tid: u8, enable: bool, ssn: u16, winsize: u16) -> Vec<u8> {
+    let mut o = Vec::new();
+    tlv_hdr(&mut o, WTBL_BA, 28);
+    o.extend_from_slice(&[tid, BA_TYPE_ORIGINATOR, 0, 0]);
+    o.extend_from_slice(&(if enable { ssn } else { 0 }).to_le_bytes());
+    o.extend_from_slice(&[enable as u8, 0]);
+    o.extend_from_slice(&(if enable { winsize } else { 0 }).to_le_bytes());
+    o.extend_from_slice(&[0; 14]);
     o
 }

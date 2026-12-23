@@ -759,10 +759,10 @@ pub fn is_amsdu(frame: &[u8]) -> bool {
 /// Ethernet II to `f`. Returns the number of subframes delivered; a
 /// malformed trailing subframe ends the walk.
 ///
-/// As mac80211 (`ieee80211_amsdu_to_8023s`), nothing is taken from a group
-/// addressed A-MSDU, from one that begins with an LLC/SNAP header (then it
-/// is a single MSDU), and from one of the AP with a subframe for another
-/// station.
+/// As in mac80211 (`ieee80211_amsdu_to_8023s`), nothing is taken from a group
+/// addressed A-MSDU and from one that begins with an LLC/SNAP header (then it
+/// is a single MSDU). In one of the AP a subframe for another station is left
+/// out; the others are taken.
 pub fn amsdu_to_ethernet(
     frame: &[u8],
     crypto_hdr: usize,
@@ -782,13 +782,6 @@ pub fn amsdu_to_ethernet(
         return 0;
     }
     let mut off = 0;
-    while let (true, Some(h)) = (from_ap, body.get(off..off + 14)) {
-        if h[0] & 1 == 0 && h[..6] != l.da {
-            return 0;
-        }
-        off += (14 + u16::from_be_bytes([h[12], h[13]]) as usize + 3) & !3;
-    }
-    let mut off = 0;
     let mut count = 0;
     let mut buf: Vec<u8> = Vec::new();
     while off + 14 <= body.len() {
@@ -801,11 +794,13 @@ pub fn amsdu_to_ethernet(
         let Some(sub) = body.get(data_off..data_off + len) else {
             break;
         };
-        buf.clear();
-        buf.resize(14 + len, 0);
-        if let Some(n) = msdu_to_ethernet(&da, &sa, sub, &mut buf) {
-            f(&buf[..n]);
-            count += 1;
+        if !from_ap || da[0] & 1 != 0 || da == l.da {
+            buf.clear();
+            buf.resize(14 + len, 0);
+            if let Some(n) = msdu_to_ethernet(&da, &sa, sub, &mut buf) {
+                f(&buf[..n]);
+                count += 1;
+            }
         }
         // Each subframe (14-byte header + MSDU) is padded to a multiple of
         // 4 bytes, except the last.

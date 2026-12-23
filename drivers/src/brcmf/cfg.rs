@@ -401,6 +401,19 @@ pub fn wsec_key(index: u32, key: &[u8], ea: Option<[u8; 6]>) -> [u8; WSEC_KEY_LE
     p
 }
 
+/// `wsec_key` for a group key that the AP has used up to the packet number `seq` (lowest byte
+/// first): the firmware takes nothing older (`iv_initialized`, `rxiv`, as `brcmf_cfg80211_add_key`).
+/// Zero is where a key starts by itself.
+pub fn wsec_group_key(index: u32, key: &[u8], seq: &[u8; 6]) -> [u8; WSEC_KEY_LEN] {
+    let mut p = wsec_key(index, key, None);
+    if *seq != [0; 6] {
+        p[132] = 1;
+        p[140..144].copy_from_slice(&seq[2..]);
+        p[144..146].copy_from_slice(&seq[..2]);
+    }
+    p
+}
+
 // ── join options (live-tunable over /etc/brcmf.ctl) ────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1664,9 +1677,12 @@ impl<F: Fwil> Brcmf<F> {
                 s.set_snonce(n);
             }
             let evs = h.sup.as_mut().map(|s| s.on_eapol(&f[14..])).unwrap_or_default();
+            // After a refused group key the AP gets no answer and repeats the message.
+            let mut refused = false;
             for e in evs {
                 use crate::wifi_crypto::HsEvent;
                 match e {
+                    HsEvent::Send(_) if refused => {}
                     HsEvent::Send(pdu) => {
                         let mut fr = Vec::with_capacity(14 + pdu.len());
                         fr.extend_from_slice(&h.ap);
@@ -1689,14 +1705,21 @@ impl<F: Fwil> Brcmf<F> {
                             self.rx.down = Some(Down::SupFailed { status: 0, reason: 0 });
                         }
                     }
-                    HsEvent::InstallGtk { key_id, key, .. } => {
-                        let r = self.fw.iovar_set("wsec_key", &wsec_key(key_id as u32, &key, None));
-                        let _ = self.step(&alloc::format!("iovar wsec_key (group {})", key_id), r);
+                    HsEvent::InstallGtk { key_id, key, rsc } => {
+                        let seq = [rsc[0], rsc[1], rsc[2], rsc[3], rsc[4], rsc[5]];
+                        let r = self.fw.iovar_set("wsec_key", &wsec_group_key(key_id as u32, &key, &seq));
+                        if self.step(&alloc::format!("iovar wsec_key (group {})", key_id), r).is_err() {
+                            if let Some(s) = h.sup.as_mut() { s.group_key_refused(key_id); }
+                            refused = true;
+                        }
                     }
-                    HsEvent::InstallIgtk { key_id, key, .. } => {
+                    HsEvent::InstallIgtk { key_id, key, ipn } => {
                         // As Linux brcmfmac: BIP key through "wsec_key" at index 4/5.
-                        let r = self.fw.iovar_set("wsec_key", &wsec_key(key_id as u32, &key, None));
-                        let _ = self.step(&alloc::format!("iovar wsec_key (igtk {})", key_id), r);
+                        let r = self.fw.iovar_set("wsec_key", &wsec_group_key(key_id as u32, &key, &ipn));
+                        if self.step(&alloc::format!("iovar wsec_key (igtk {})", key_id), r).is_err() {
+                            if let Some(s) = h.sup.as_mut() { s.group_key_refused(key_id as u8); }
+                            refused = true;
+                        }
                     }
                     HsEvent::Complete => {
                         if !self.rx.sup_done { self.log("host supplicant: 4-way handshake complete"); }

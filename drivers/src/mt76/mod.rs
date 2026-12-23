@@ -7,3 +7,4 @@ pub mod mcu;
 pub mod op;
 pub mod regs;
 pub mod sim;
+pub mod sta;

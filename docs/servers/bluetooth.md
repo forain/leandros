@@ -201,7 +201,8 @@ resetting the controller (the root is on USB). `bt::usb_reasm` reassembles H4 pa
 `0xfc09` fragments (584092 bytes in 2361 fragments, 1331 ms in the lane's log), Intel Reset with the boot
 address, wait for the operational image, then the DDC file and the event mask. An already operational
 controller (warm reboot, kexec) skips the download. The firmware set (`ibt-12-16.sfi`/`.ddc`) is fetched by
-Alpine's `linux-firmware-intel` via `ports/alpine/firmware.list`. Knobs: `bt=0`, `btusb.fw=0`. The `btusb` thread is spawned only when a BT function
+Alpine's `linux-firmware-intel` via `ports/alpine/firmware.list`. Knobs: `bt=0`, `btusb.fw=0`, `bt.skip=<vendor id>`
+(hex, for example `bt.skip=0e8d`: that vendor's controllers are left alone). The `btusb` thread is spawned only when a BT function
 was enumerated, and it registers the same `/dev/hci0`.
 
 Hardening from review (`xhcisafe`): a failed xHCI endpoint disables only its slot, the transport claims the
@@ -209,7 +210,7 @@ function once, resets reassembly state, and retries the Intel set-up.
 
 **Kernel-module status.** Bluetooth is a tristate (`CONFIG_BT`, default `y`; shipped configs keep `y`).
 With `CONFIG_BT=m` the USB transport moves into `modules/bt` (feature `mod-bt`, alias `usb * * e0 01 01`) using
-`kapi_hci_*` and `kapi_usb_bt_*`; the HCI core, the Pi UART transport, `btd` and `bthid` stay built in. See
+`kapi_hci_*`, `kapi_usb_bt_*` and `kapi_usb_ctrl`, with the Intel and MediaTek set-up of the built-in (the MediaTek one only with `bt.mtk=1`, off until it ran on a real controller); the HCI core, the Pi UART transport, `btd` and `bthid` stay built in. See
 [kernel/modules.md](../kernel/modules.md). The module is exercised by `scripts/kmod/autoloadtest.sh <arch> bt`
 with a synthetic interface, because QEMU has no USB Bluetooth controller.
 

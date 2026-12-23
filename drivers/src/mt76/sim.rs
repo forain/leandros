@@ -29,11 +29,11 @@
 //! Anything the host does wrong is recorded as a `SimErr` (read them with
 //! `errors()`), never panics: tests assert the list is empty.
 //!
-//! Not modelled yet (later lanes extend it with their own tests): the RXV
-//! rate bits of RX frames (RCPI only; `RxExtra::prxv0` can set them), beacon
-//! offload, TXS (TX status) packets, the 802.11 HT/VHT/HE IEs of an association response, and
-//! the PSK / SAE / EAPOL authenticator side of the air (plug `wifi_sim`'s in
-//! through the `Air` trait in the lane that has the data path, `mtconn`).
+//! Not modelled: the RXV rate bits of RX frames (RCPI only; `RxExtra::prxv0`
+//! can set them), beacon offload, TXS (TX status) packets, encryption (the air
+//! sees frames as the host queued them; `deliver` hands over decrypted ones),
+//! and an access point's side of a handshake (the tests plug one in through
+//! the `Air` trait).
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -73,6 +73,7 @@ pub mod reg {
 
     pub const HW_CHIPID: u32 = 0x7001_0200;
     pub const HW_REV: u32 = 0x7001_0204;
+    pub const HW_BOUND: u32 = 0x7001_0020;
     pub const CONN_ON_LPCTL: u32 = 0x7c06_0010;
     pub const LPCR_HOST_SET_OWN: u32 = 1 << 0;
     pub const LPCR_HOST_CLR_OWN: u32 = 1 << 1;
@@ -260,6 +261,8 @@ pub struct Faults {
     pub assert_on: Option<u32>,
     /// Never post TX-free notifications (the host must not leak tokens silently).
     pub no_tx_free: bool,
+    /// The download ring takes one descriptor per 16 register reads instead of all at once.
+    pub slow_fwdl: bool,
 }
 
 #[derive(Clone)]
@@ -277,6 +280,10 @@ pub struct SimConfig {
     pub alpha2: [u8; 2],
     /// Number of station records (WTBL entries).
     pub wtbl_size: u16,
+    /// Efuse byte `MT_EE_HW_TYPE` (bit 0: chip package).
+    pub hw_type: u8,
+    /// `MT_HW_BOUND` (bit 7: this is an MT7920).
+    pub hw_bound: u32,
 }
 
 impl Default for SimConfig {
@@ -291,6 +298,8 @@ impl Default for SimConfig {
             scan_dwell: 2,
             alpha2: *b"00",
             wtbl_size: 20,
+            hw_type: 0,
+            hw_bound: 0,
         }
     }
 }
@@ -645,6 +654,8 @@ pub struct Sim<M: DmaMem> {
     dl: Option<Download>,
     dl_bytes_total: u64,
     cur_chan: u8,
+    /// The operating channel of the BSS, 0 = none.
+    bss_chan: u8,
 
     dev: Option<DevState>,
     bss: BTreeMap<u8, BssState>,
@@ -746,6 +757,10 @@ pub struct RxExtra {
     /// `SEC_MODE` = CCMP and the PN, most significant byte first (the
     /// hardware block holds it reversed: block byte `i` = `pn[5 - i]`).
     pub ccmp_pn: Option<[u8; 6]>,
+    /// `RXD1.KEY_ID` of a decrypted frame.
+    pub key_id: u8,
+    /// `RXD4.PAYLOAD_FORMAT`: 3 first, 2 middle, 1 last subframe of an A-MSDU.
+    pub amsdu: u8,
     /// GROUP_2: TSF timestamp.
     pub timestamp: Option<u32>,
     /// Unicast to me (`RXD3.ADDR_TYPE = U2M`).
@@ -784,7 +799,7 @@ pub fn mk_rx_frame_ext(frame: &[u8], rssi: i8, chan: u8, x: &RxExtra) -> Vec<u8>
         hdr.extend_from_slice(&g);
     }
     if let Some(pn) = x.ccmp_pn {
-        rxd1 |= RXD1_GROUP_1 | (CIPHER_AES_CCMP << 16);
+        rxd1 |= RXD1_GROUP_1 | (CIPHER_AES_CCMP << 16) | (x.key_id as u32 & 3) << 21;
         let mut g = [0u8; 16];
         for i in 0..6 {
             g[i] = pn[5 - i];
@@ -812,6 +827,7 @@ pub fn mk_rx_frame_ext(frame: &[u8], rssi: i8, chan: u8, x: &RxExtra) -> Vec<u8>
     hdr[4..8].copy_from_slice(&rxd1.to_le_bytes());
     hdr[8..12].copy_from_slice(&rxd2.to_le_bytes());
     hdr[12..16].copy_from_slice(&rxd3.to_le_bytes());
+    hdr[16..20].copy_from_slice(&(x.amsdu as u32 & 3).to_le_bytes());
     let mut b = hdr;
     b.extend_from_slice(frame);
     b
@@ -856,6 +872,7 @@ impl<M: DmaMem> Sim<M> {
             dl: None,
             dl_bytes_total: 0,
             cur_chan: 0,
+            bss_chan: 0,
             dev: None,
             bss: BTreeMap::new(),
             sta: BTreeMap::new(),
@@ -1057,6 +1074,11 @@ impl<M: DmaMem> Sim<M> {
         self.push_event(ev);
     }
 
+    /// A received packet as the hardware builds it (`mk_rx_frame_ext`).
+    pub fn inject_rx(&mut self, pkt: Vec<u8>) {
+        self.push_frame(pkt);
+    }
+
     // ---- events and RX ------------------------------------------------------------
     fn push_event(&mut self, ev: Vec<u8>) {
         self.ev_q.push_back(ev);
@@ -1149,6 +1171,19 @@ impl<M: DmaMem> Sim<M> {
     }
 
     fn kick_tx(&mut self, q: usize) {
+        if self.faults.slow_fwdl {
+            if q == TXQ_FWDL {
+                return; // `rr` feeds it
+            }
+            if q == TXQ_MCU_WM && self.tx[q].cidx != self.tx[q].didx {
+                // the ROM answers a command after the data queued before it
+                self.consume_tx(TXQ_FWDL, u32::MAX);
+            }
+        }
+        self.consume_tx(q, u32::MAX);
+    }
+
+    fn consume_tx(&mut self, q: usize, mut max: u32) {
         if self.tx[q].cidx == self.tx[q].didx {
             return;
         }
@@ -1159,7 +1194,8 @@ impl<M: DmaMem> Sim<M> {
         if self.glo_cfg & reg::GLO_CFG_TX_DMA_EN == 0 {
             return; // picked up when the engine is enabled
         }
-        while self.tx[q].didx != self.tx[q].cidx {
+        while self.tx[q].didx != self.tx[q].cidx && max > 0 {
+            max -= 1;
             let r = self.tx[q];
             let da = r.base as u64 + r.didx as u64 * DESC_LEN;
             let Some((buf0, ctrl, buf1, _info)) = self.desc_read(da) else { return };
@@ -1265,6 +1301,7 @@ impl<M: DmaMem> Sim<M> {
         self.free_q.clear();
         self.tokens.clear();
         self.cur_chan = 0;
+        self.bss_chan = 0;
     }
 
     // ---- download accounting (ROM) ------------------------------------------------------
@@ -1585,6 +1622,15 @@ impl<M: DmaMem> Sim<M> {
                     }
                     Some(mk_event(reid(c.id), c.seq, 0, 0, 0, &[]))
                 }
+                mcu::ce::SET_CLC => {
+                    if p.len() < 76 || le16(p, 2) as usize != p.len() {
+                        self.errors.push(SimErr::State("SET_CLC length"));
+                    }
+                    // 4 bytes, then struct mt7921_clc_info_tlv: every channel range allowed
+                    let mut r = alloc::vec![0u8; 4 + 68];
+                    r[8] = 0x1f;
+                    Some(mk_event(reid(c.id), c.seq, 0, 0, 0, &r))
+                }
                 _ => {
                     self.unknown_cmds.push(c.key);
                     Some(mk_event(reid(c.id), c.seq, 0, 0, 0, &[]))
@@ -1594,7 +1640,17 @@ impl<M: DmaMem> Sim<M> {
                 if c.ext_id as u32 != ext::EFUSE_BUFFER_MODE && c.wa {
                     self.unknown_cmds.push(c.key);
                 }
-                Some(mk_event(0xed, c.seq, 0, c.ext_id, 0, &[]))
+                let mut p = p.to_vec();
+                if c.ext_id as u32 == ext::EFUSE_ACCESS && p.len() >= 24 {
+                    // struct mt7921_mcu_eeprom_info: the same layout both ways
+                    p[4] = 1;
+                    if le32(&p, 0) == mcu::EE_HW_TYPE & !15 {
+                        p[8 + (mcu::EE_HW_TYPE & 15) as usize] = self.cfg.hw_type;
+                    }
+                } else {
+                    p.clear();
+                }
+                Some(mk_event(0xed, c.seq, 0, c.ext_id, 0, &p))
             }
             Class::Plain => {
                 // PATCH_*/FW_START after the firmware runs: harmless acks, but stray.
@@ -1672,8 +1728,12 @@ impl<M: DmaMem> Sim<M> {
         let bss_idx = p[0];
         let tl = self.tlvs(p, 4);
         for (tag, t) in tl {
+            if tag == mcu::UNI_BSS_INFO_RLM && t.len() >= 16 {
+                self.bss_chan = t[4];
+                self.cur_chan = t[4];
+            }
             if tag != mcu::UNI_BSS_INFO_BASIC {
-                continue; // RLM/HE/QoS/... accepted once their lanes build them
+                continue; // the others change nothing here
             }
             if t.len() < 32 {
                 self.errors.push(SimErr::BadTlv { tag });
@@ -1729,7 +1789,8 @@ impl<M: DmaMem> Sim<M> {
                             return self.fail("STA_REC moves a station to another BSS");
                         }
                     }
-                    if conn_state == mcu::CONN_STATE_PORT_SECURE && s.conn_state == mcu::CONN_STATE_DISCONNECT {
+                    // Linux creates a station as PORT_SECURE at once, marked as new.
+                    if conn_state == mcu::CONN_STATE_PORT_SECURE && s.conn_state == mcu::CONN_STATE_DISCONNECT && extra & mcu::EXTRA_INFO_NEW == 0 {
                         return self.fail("PORT_SECURE before CONNECT");
                     }
                     if conn_state == mcu::CONN_STATE_DISCONNECT && extra & mcu::EXTRA_INFO_NEW == 0 {
@@ -1750,7 +1811,11 @@ impl<M: DmaMem> Sim<M> {
                     let Some(s) = st.as_mut() else { return self.fail("STA_REC state without a station record") };
                     s.state = t[8];
                 }
-                STA_REC_KEY_V2 => {
+                // The group station of the BSS has no BASIC record: its table entry makes it.
+                mcu::STA_REC_WTBL if t.len() >= 23 && t[5] == mcu::WTBL_RESET_AND_SET && self.bss.get(&bss_idx).map(|b| b.bmc_wlan_idx) == Some(wlan) => {
+                    st = Some(StaState { bss_idx, conn_type: mcu::CONNECTION_INFRA_BC, conn_state: mcu::CONN_STATE_CONNECT, aid: 0, peer: t[16..22].try_into().unwrap(), state: 0, keys: Vec::new() });
+                }
+                mcu::STA_REC_KEY_V2 => {
                     // struct sta_rec_sec: add, n_cipher, rsv[2], key[2] {cipher_id, cipher_len, key_id, key_len, key[32]}
                     if t.len() < 8 {
                         self.errors.push(SimErr::BadTlv { tag });
@@ -1760,7 +1825,8 @@ impl<M: DmaMem> Sim<M> {
                     if s.conn_state == mcu::CONN_STATE_DISCONNECT {
                         return self.fail("key install on a disconnected station");
                     }
-                    let (add, n) = (t[4] != 0, t[5] as usize);
+                    // `enum set_key_cmd`: SET_KEY is 0, DISABLE_KEY 1.
+                    let (add, n) = (t[4] == 0, t[5] as usize);
                     if n > 2 || t.len() < 8 + n * 36 {
                         self.errors.push(SimErr::BadTlv { tag });
                         return 22;
@@ -1821,6 +1887,7 @@ impl<M: DmaMem> Sim<M> {
                     Some(r) if r.bss_idx == t[4] && r.token == t[5] => {
                         self.roc = None;
                         self.timers.retain(|x| !matches!(x.act, Act::RocGrant { .. }));
+                        self.cur_chan = self.bss_chan;
                         0
                     }
                     _ => self.fail("ROC abort without a matching ROC"),
@@ -1875,9 +1942,6 @@ impl<M: DmaMem> Sim<M> {
         0
     }
 }
-
-/// `STA_REC_KEY_V2` tag (`enum STA_REC_*` position 17).
-pub const STA_REC_KEY_V2: u16 = 17;
 
 /// The `MCU_UNI_EVENT_ROC` grant, as `mt7921_mcu_uni_roc_event` reads it.
 pub fn roc_grant_event(bss: u8, token: u8, chan: u8, reqtype: u8, interval_ms: u32) -> Vec<u8> {
@@ -2011,6 +2075,9 @@ impl<M: DmaMem> Mmio for Sim<M> {
     fn rr(&mut self, addr: u32) -> u32 {
         self.now += 1;
         self.run_timers();
+        if self.faults.slow_fwdl && self.now % 16 == 0 {
+            self.consume_tx(TXQ_FWDL, 1);
+        }
         let Some(chip) = self.to_chip(addr) else {
             self.errors.push(SimErr::BadRegAddr { addr, write: false });
             return 0xffff_ffff;
@@ -2022,6 +2089,7 @@ impl<M: DmaMem> Mmio for Sim<M> {
             reg::HIF_REMAP_L1 => self.l1,
             reg::HW_CHIPID => CHIP_ID,
             reg::HW_REV => CHIP_REV,
+            reg::HW_BOUND => self.cfg.hw_bound,
             reg::CONN_ON_LPCTL => {
                 if self.drv_own {
                     0
@@ -2053,7 +2121,7 @@ impl<M: DmaMem> Mmio for Sim<M> {
         }
         match chip {
             reg::HIF_REMAP_L1 => self.l1 = val & 0xffff,
-            reg::HW_CHIPID | reg::HW_REV => {}
+            reg::HW_CHIPID | reg::HW_REV | reg::HW_BOUND => {}
             reg::CONN_ON_LPCTL => {
                 if val & reg::LPCR_HOST_CLR_OWN != 0 {
                     self.drv_own = true;

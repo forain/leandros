@@ -1,9 +1,11 @@
-//! Bluetooth over USB (btusb) as a loadable module. The Intel set-up (`btintel`) and the H4
-//! reassembly (`usb_reasm`) are the SAME source as the built-in (`drivers/src/bt`); the transport is
+//! Bluetooth over USB (btusb) as a loadable module. The Intel and MediaTek set-up (`btintel`, `btmtk`) and
+//! the H4 reassembly (`usb_reasm`) are the SAME source as the built-in (`drivers/src/bt`); the transport is
 //! the kapi USB BT pipe and the node is the kernel's /dev/hci0 through `kapi_hci_*`. Bound by the
 //! `usb * * e0 01 01` alias through the class registry. HCI core, the Pi UART transport, btd and
-//! bthid stay in the kernel. Command line: `bt=0` skips the driver, `btusb.fw=0` skips the Intel
-//! download. Firmware: /lib/firmware/intel/ibt-<variant>-<revid>.{sfi,ddc}.
+//! bthid stay in the kernel. Command line: `bt=0` skips the driver, `bt.skip=<vendor id, hex>` leaves one
+//! vendor's controllers alone, `btusb.fw=0` skips the Intel/MediaTek download. The MediaTek set-up of this module
+//! has not run on a real controller yet: it needs `bt.mtk=1`, without it the controller is used as found. Firmware:
+//! /lib/firmware/intel/ibt-<variant>-<revid>.{sfi,ddc}, /lib/firmware/mediatek/BT_RAM_CODE_MT7961_1[a]_2_hdr.bin.
 #![no_std]
 
 extern crate alloc;
@@ -16,6 +18,9 @@ use kmod_kapi::{hci, usb as kusb};
 
 #[path = "../../../drivers/src/bt/btintel.rs"]
 mod btintel;
+#[path = "../../../drivers/src/bt/btmtk.rs"]
+#[allow(dead_code)] // shared source: the kernel build checks it
+mod btmtk;
 #[path = "../../../drivers/src/bt/usb_reasm.rs"]
 #[allow(dead_code)] // shared source: the kernel build checks it
 mod usb_reasm;
@@ -33,14 +38,15 @@ fn opt<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
 }
 
 const FW_DIR: &str = "/lib/firmware/intel/";
+const FW_DIR_MTK: &str = "/lib/firmware/mediatek/";
 
-fn load_fw(name: &str) -> Option<Vec<u8>> {
+fn load_fw(dir: &str, name: &str) -> Option<Vec<u8>> {
     let t0 = now_ms();
     while !kmod_kapi::sys_common::fw_root_ready() {
         if now_ms() - t0 > 120_000 { blog!("root filesystem not mounted within 120 s"); return None; }
         msleep(250);
     }
-    let (h, p, n) = kmod_kapi::sys_common::fw_request(&format!("{}{}", FW_DIR, name), 4 << 20)?;
+    let (h, p, n) = kmod_kapi::sys_common::fw_request(&format!("{}{}", dir, name), 4 << 20)?;
     let v = unsafe { core::slice::from_raw_parts(p, n) }.to_vec();
     kmod_kapi::sys_common::fw_release(h);
     Some(v)
@@ -69,7 +75,7 @@ impl Rx {
     }
 }
 
-struct Link { rx: Rx, q: VecDeque<Vec<u8>>, boot: bool }
+struct Link { rx: Rx, handle: u64, q: VecDeque<Vec<u8>>, boot: bool }
 
 impl btintel::Link for Link {
     fn send_cmd(&mut self, pkt: &[u8], bulk: bool) -> bool {
@@ -97,17 +103,59 @@ impl btintel::Link for Link {
     fn log(&mut self, msg: &str) { blog!("{}", msg) }
 }
 
+impl Link {
+    /// Vendor control IN on EP0; the bytes the controller sent.
+    fn vendor_in(&mut self, request: u8, value: u16, index: u16, buf: &mut [u8]) -> Result<usize, i32> {
+        let s = kmod_abi::KUsbSetup { request_type: 0xC0, request, value, index, length: buf.len() as u16 };
+        kusb::ctrl(self.handle, &s, buf, 2000)
+    }
+}
+
+impl btmtk::Link for Link {
+    fn reg_read(&mut self, reg: u32) -> Option<u32> {
+        let mut b = [0u8; 4];
+        match self.vendor_in(0x63, (reg >> 16) as u16, reg as u16, &mut b) {
+            Ok(4) => Some(u32::from_le_bytes(b)),
+            _ => None,
+        }
+    }
+    fn send_cmd(&mut self, pkt: &[u8]) -> bool { btintel::Link::send_cmd(self, pkt, false) }
+    fn wmt_recv(&mut self) -> Option<Vec<u8>> {
+        let mut b = [0u8; 64];
+        match self.vendor_in(1, 0x30, 0, &mut b) {
+            Ok(n) if n > 0 => Some(b[..n].to_vec()),
+            _ => None,
+        }
+    }
+    fn event(&mut self, timeout_ms: u32) -> Option<Vec<u8>> { btintel::Link::event(self, timeout_ms) }
+    fn now_ms(&mut self) -> u64 { now_ms() }
+    fn sleep_ms(&mut self, ms: u32) { msleep(ms as u64) }
+    fn log(&mut self, msg: &str) { blog!("{}", msg) }
+}
+
 fn park() -> ! { loop { msleep(3_600_000); } }
 
-fn run(pipe: u64, vid: u16, fw: bool) {
+fn run(pipe: u64, handle: u64, vid: u16, fw: bool, mtk: bool) {
     let rx = Rx { pipe, ev: Reasm::new(H4_EVENT), bev: Reasm::new(H4_EVENT), acl: Reasm::new(H4_ACL), buf: [0; 1024], gone: false };
-    let mut link = Link { rx, q: VecDeque::new(), boot: true };
+    let mut link = Link { rx, handle, q: VecDeque::new(), boot: true };
     if vid == 0x8087 && fw {
         let t = now_ms();
-        match btintel::setup(&mut link, &mut |n| load_fw(n)) {
+        match btintel::setup(&mut link, &mut |n| load_fw(FW_DIR, n)) {
             Ok(r) => blog!("intel set-up done in {} ms ({}{} DDC records)", now_ms() - t,
                            if r.already_operational { "firmware already running, " } else { "" }, r.ddc_records),
             Err(e) => { blog!("fail stage=intel {}", e.describe()); park(); }
+        }
+    }
+    if vid == 0x0e8d && fw && !mtk {
+        blog!("MediaTek set-up is off (bt.mtk=1 turns it on)");
+    }
+    if vid == 0x0e8d && fw && mtk {
+        link.boot = false; // MediaTek answers on EP0/interrupt, never on bulk IN
+        let t = now_ms();
+        match btmtk::setup(&mut link, &mut |n| load_fw(FW_DIR_MTK, n)) {
+            Ok(r) => blog!("mediatek set-up done in {} ms ({}: {} sections, {} already in the chip, {} bytes in {} chunks)",
+                           now_ms() - t, r.fw, r.sections, r.already_done, r.downloaded_bytes, r.chunks),
+            Err(e) => { blog!("fail stage=mediatek {}", e.describe()); park(); }
         }
     }
     let leftover = link.q.len();
@@ -157,14 +205,19 @@ extern "C" fn probe(intf: *const KUsbIf, _ctx: usize) -> i32 {
     let i = unsafe { &*intf };
     let cl = kmod_kapi::cmdline();
     if opt(cl, "bt") == Some("0") { return -19; }
+    if opt(cl, "bt.skip").and_then(|v| u16::from_str_radix(v, 16).ok()) == Some(i.vid) {
+        blog!("controller {:04x}:{:04x} left alone (bt.skip)", i.vid, i.pid);
+        return -19;
+    }
     let fw = opt(cl, "btusb.fw") != Some("0");
+    let mtk = opt(cl, "bt.mtk") == Some("1");
     let pipe = match kusb::bt_open(i.handle) {
         Ok(p) => p,
         Err(e) => { blog!("slot {}: no usable HCI interface ({})", i.slot, e); return -19; }
     };
     blog!("controller {:04x}:{:04x} on slot {}", i.vid, i.pid, i.slot);
-    let vid = i.vid;
-    if kmod_kapi::sched::kthread::spawn("btusb", move || run(pipe, vid, fw)).is_none() {
+    let (vid, handle) = (i.vid, i.handle);
+    if kmod_kapi::sched::kthread::spawn("btusb", move || run(pipe, handle, vid, fw, mtk)).is_none() {
         blog!("thread spawn failed");
         kusb::bt_close(pipe);
         return -5;

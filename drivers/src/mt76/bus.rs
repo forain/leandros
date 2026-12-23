@@ -11,6 +11,7 @@
 //! Licensed under the Clear BSD License like the rest of drivers/src/mt76/
 //! (see LICENSE.mt76).
 
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -184,5 +185,121 @@ impl DmaPool for SharedMem {
         let off = addr as u64 - g.mem.base();
         g.live = g.live.saturating_sub(len.max(1));
         g.free.push((off as usize, len.max(1)));
+    }
+}
+
+/// Physically contiguous blocks below 4 GiB, naturally aligned (the kernel's page allocator).
+pub trait Pages {
+    fn alloc(&mut self, order: usize) -> Option<u32>;
+    fn free(&mut self, phys: u32, order: usize);
+    /// CPU address of a block from `alloc`.
+    fn ptr(&self, phys: u32) -> *mut u8;
+}
+
+const PAGE: usize = 4096;
+const MIN_SHIFT: u32 = 6;
+/// Buffer sizes 64 bytes to 64 KiB, one free list per power of two.
+const CLASSES: usize = 11;
+
+/// The real device's `DmaPool` over `Pages`. Freed buffers are kept for reuse;
+/// the pages go back when the pool is dropped, which must be after the device
+/// stopped DMA (`op::shutdown`, then bus mastering off).
+pub struct PagePool<S: Pages> {
+    src: S,
+    /// Base address -> order.
+    blocks: BTreeMap<u32, usize>,
+    free: [Vec<u32>; CLASSES],
+}
+
+impl<S: Pages> PagePool<S> {
+    pub fn new(src: S) -> PagePool<S> {
+        PagePool { src, blocks: BTreeMap::new(), free: core::array::from_fn(|_| Vec::new()) }
+    }
+
+    fn class(len: usize) -> Option<usize> {
+        let c = (len.max(1).checked_next_power_of_two()?.trailing_zeros().max(MIN_SHIFT) - MIN_SHIFT) as usize;
+        (c < CLASSES).then_some(c)
+    }
+
+    /// The CPU address of `[addr, addr + len)` when one block holds all of it.
+    fn at(&self, addr: u64, len: usize) -> Option<*mut u8> {
+        let a = u32::try_from(addr).ok()?;
+        let (&base, &order) = self.blocks.range(..=a).next_back()?;
+        let off = (a - base) as usize;
+        if off.checked_add(len)? > PAGE << order {
+            return None;
+        }
+        // SAFETY: inside the block, whose memory is `PAGE << order` bytes long.
+        Some(unsafe { self.src.ptr(base).add(off) })
+    }
+}
+
+impl<S: Pages> Drop for PagePool<S> {
+    fn drop(&mut self) {
+        for (&base, &order) in self.blocks.iter() {
+            self.src.free(base, order);
+        }
+    }
+}
+
+// The device writes this memory while we read it, so every access is volatile
+// (by dword where the address allows it: a descriptor's DMA_DONE and its length
+// are one dword) and a fence keeps a buffer's bytes behind its descriptor's.
+impl<S: Pages> DmaMem for PagePool<S> {
+    fn read(&self, addr: u64, out: &mut [u8]) -> bool {
+        let Some(p) = self.at(addr, out.len()) else { return false };
+        let words = if p as usize % 4 == 0 { out.len() / 4 } else { 0 };
+        // SAFETY: `at` checked the range.
+        unsafe {
+            for i in 0..words {
+                out[i * 4..i * 4 + 4].copy_from_slice(&(p as *const u32).add(i).read_volatile().to_ne_bytes());
+            }
+            for i in words * 4..out.len() {
+                out[i] = p.add(i).read_volatile();
+            }
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        true
+    }
+    fn write(&mut self, addr: u64, data: &[u8]) -> bool {
+        let Some(p) = self.at(addr, data.len()) else { return false };
+        let words = if p as usize % 4 == 0 { data.len() / 4 } else { 0 };
+        // SAFETY: `at` checked the range.
+        unsafe {
+            for i in 0..words {
+                let w = [data[i * 4], data[i * 4 + 1], data[i * 4 + 2], data[i * 4 + 3]];
+                (p as *mut u32).add(i).write_volatile(u32::from_ne_bytes(w));
+            }
+            for i in words * 4..data.len() {
+                p.add(i).write_volatile(data[i]);
+            }
+        }
+        true
+    }
+}
+
+impl<S: Pages> DmaPool for PagePool<S> {
+    fn alloc(&mut self, len: usize, align: usize) -> Option<u32> {
+        if align > 1 << MIN_SHIFT {
+            return None; // `free` could not find the size class again
+        }
+        let c = Self::class(len)?;
+        let size = 1usize << (c as u32 + MIN_SHIFT);
+        if self.free[c].is_empty() {
+            let order = (size.div_ceil(PAGE)).trailing_zeros() as usize;
+            let base = self.src.alloc(order)?;
+            self.blocks.insert(base, order);
+            for i in (0..(PAGE << order) / size).rev() {
+                self.free[c].push(base + (i * size) as u32);
+            }
+        }
+        let a = self.free[c].pop()?;
+        self.write(a as u64, &alloc::vec![0u8; size]);
+        Some(a)
+    }
+    fn free(&mut self, addr: u32, len: usize) {
+        if let Some(c) = Self::class(len) {
+            self.free[c].push(addr);
+        }
     }
 }
