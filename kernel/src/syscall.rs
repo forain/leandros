@@ -8407,7 +8407,6 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
                         }
                     }
                 }
-                }
             }
         }
     }
