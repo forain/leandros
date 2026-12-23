@@ -131,7 +131,10 @@ def reboot(name, arch, hold, scale):
     send("reboot", arch, scale)
     ok = wait_for(lambda: "other CPUs stopped" in log(m) and "login:" in log(m).split("other CPUs stopped", 1)[1], 150 * scale)
     t = log(m)
-    return verdict(f"{name} reboot", ok and held(t, hold) and stopped(t), "" if ok else tail(t)) and login(scale)
+    if not verdict(f"{name} reboot", ok and held(t, hold) and stopped(t), "" if ok else tail(t)):
+        return False
+    # The caller goes on with the power-off only when this is true: a skipped case has to show.
+    return login(scale) or verdict(f"{name} login after the reboot", False, "power-off not tried")
 
 
 def poweroff(name, arch, hold, scale):
