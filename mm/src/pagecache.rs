@@ -870,6 +870,21 @@ pub fn dirty_at(key: u64, pgoff: u64) -> bool {
     true
 }
 
+/// [`dirty_at`] of `n` pages from `pgoff` on in one lock hold. Returns the pages dirtied, up to the first that is not cached.
+pub fn dirty_run(key: u64, pgoff: u64, n: usize) -> usize {
+    let mut c = cache_lock();
+    let fe = match c.files.get_mut(&key) { Some(f) => f, None => return 0 };
+    for i in 0..n {
+        let p = match fe.pages.get_mut(&(pgoff + i as u64)) { Some(p) if p.state == ST_UPTODATE && p.phys != 0 => p, _ => return i };
+        p.seq = p.seq.wrapping_add(1);
+        if p.flags & F_DIRTY == 0 {
+            p.flags |= F_DIRTY;
+            fe.note_dirty();
+        }
+    }
+    n
+}
+
 /// PTEs write-protected by write-back before it copied a mapped page
 /// (`sched::wrprotect_cache_all`), for /proc/pcache `mkclean_ptes`.
 pub static MKCLEAN_PTES: AtomicUsize = AtomicUsize::new(0);

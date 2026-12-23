@@ -214,6 +214,13 @@ impl PageStore for MemStore {
             unsafe { core::ptr::copy_nonoverlapping(src.as_ptr().add((lo - pos) as usize), (p.phys + (lo - ps) as usize) as *mut u8, (hi - lo) as usize); }
         }
     }
+    fn dirty_run(&self, key: u64, pg: u64, n: usize) -> usize {
+        for i in 0..n {
+            let ph = match self.inner.lock().files.get(&key).and_then(|f| f.pages.get(&(pg + i as u64))) { Some(p) if !p.filling => p.phys, _ => return i };
+            if !self.mark_dirty(key, pg + i as u64, ph) { return i; }
+        }
+        n
+    }
     fn mark_dirty(&self, key: u64, pg: u64, phys: usize) -> bool {
         let mut g = self.inner.lock();
         let epoch = g.epoch;
