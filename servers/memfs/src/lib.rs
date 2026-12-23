@@ -1117,7 +1117,7 @@ pub fn seed_dirs(sb: u32, dirs: &[(&[u8], u32)]) -> R<()> {
 pub fn sb_destroy(sb_root: &[u8]) {
     let Ok(s) = core::str::from_utf8(sb_root) else { return };
     vfs_server::set_mount_noexec(s, false);
-    unmount(s, false, true);
+    unmount(s, true);
 }
 
 fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: bool, nodev: bool, outer: Option<u32>, fstype: &'static str) -> isize {
@@ -1153,7 +1153,7 @@ fn mount_inner(prefix: &'static str, o: &MountOpts, uid: u32, gid: u32, rdonly: 
 }
 
 /// Does the memfs instance of superblock `sb` have an open file or a mapping (umount(2) without
-/// MNT_DETACH/MNT_FORCE of its last mount is EBUSY then)? False for a superblock that is not memfs.
+/// MNT_DETACH of its last mount is EBUSY then)? False for a superblock that is not memfs.
 pub fn sb_busy(sb: u32) -> bool {
     let m = { let g = MOUNTS.lock(); g.iter().find(|m| m.sb == sb || m.outer == sb).cloned() };
     m.map_or(false, |m| !idle(&m))
@@ -1192,19 +1192,19 @@ pub fn covers(path: &[u8]) -> bool {
 pub fn is_mounted(prefix: &str) -> bool { MOUNTS.lock().iter().any(|m| m.prefix == prefix) }
 
 /// umount(2) of the memfs at `prefix`. Busy = an open file, a mapping or a task's cwd inside: EBUSY.
-/// `force` (MNT_FORCE) tears it down regardless; `detach` (MNT_DETACH) removes the path now and
+/// MNT_FORCE changes nothing, as on Linux; `detach` (MNT_DETACH) removes the path now and
 /// keeps the filesystem alive until its last handle and mapping are gone.
-pub fn unmount(prefix: &str, force: bool, detach: bool) -> isize {
+pub fn unmount(prefix: &str, detach: bool) -> isize {
     let Some(m) = find_mnt(prefix) else { return -22 };
     let held = !idle(&m);
-    if !force && !detach && (held || sched::any_cwd_under(prefix.as_bytes())) { return -16; }
+    if !detach && (held || sched::any_cwd_under(prefix.as_bytes())) { return -16; }
     {
         let mut g = MOUNTS.lock();
         let Some(i) = g.iter().position(|x| Arc::ptr_eq(x, &m)) else { return -22 };
         g.remove(i);
     }
     vfs_server::unregister_mount(prefix, m.port);
-    if detach && !force && held {
+    if detach && held {
         let mut g = DETACHED.lock();
         g.insert(m.port, m.clone());
         DETACHED_N.store(g.len(), Ordering::Relaxed);

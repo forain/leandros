@@ -12759,7 +12759,7 @@ fn sys_umount_ns(mns: sched::ns::NsId, target_ptr: usize, flags: usize) -> isize
     let target = match resolve_user_path(target_ptr).and_then(|p| ns_follow_links_ex(p, flags & UMOUNT_NOFOLLOW == 0)) { Ok(p) => p, Err(e) => return e };
     // Any mount is busy while a file opened through it is open. A tmpfs mount is also busy while a task of this namespace has
     // its cwd or root inside, and the last mount of an instance while a file of it is mapped.
-    if flags & (MNT_FORCE | MNT_DETACH) == 0 {
+    if flags & MNT_DETACH == 0 {
         let t = target.ns_bytes();
         if vfs::mnt::opened_at(mns, t) { return -16; }
         if t != b"/" && vfs::mnt::tmpfs_mounted_at(mns, t) && (sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns)) { return -16; }
@@ -12810,18 +12810,21 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     if mns != 0 { return sys_umount_ns(mns, target_ptr, umount_flags); }
     if !may_mount() { return -1; } // EPERM (CAP_SYS_ADMIN over the mntns owner)
     let target_path = match resolve_user_path(target_ptr) { Ok(p) => p, Err(e) => return e };
+    // Only MNT_DETACH skips the checks. MNT_FORCE is for file systems that wait for a server (`umount_serve_port`, FUSE): there it
+    // ends the waiting calls; a local file system in use stays EBUSY, as on Linux.
+    let lazy = umount_flags & 2 != 0;
     // An alias mount (bind, tmpfs, devpts, a further f2fs mount) is busy while a file opened through it is open. Mappings of
     // files that are closed by now carry no mount: only the last mount of a tmpfs instance sees those (`sb_busy`).
-    if umount_flags & 3 == 0 && vfs::alias::opened_at(target_path.ns_bytes()) != 0 { return -16; }
-    // A mount of a tmpfs instance is also busy while a task's cwd or root is inside (MNT_DETACH / MNT_FORCE skip the checks).
-    if umount_flags & 3 == 0 {
+    if !lazy && vfs::alias::opened_at(target_path.ns_bytes()) != 0 { return -16; }
+    // A mount of a tmpfs instance is also busy while a task's cwd or root is inside.
+    if !lazy {
         if let Some((sb, refs)) = vfs::alias::tmpfs_sb_at(target_path.ns_bytes()) {
             let t = target_path.ns_bytes();
             if sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns) || (refs <= 1 && memfs_server::sb_busy(sb)) { return -16; }
         }
     }
     // A mount an overlay is stacked on is busy (Linux: the overlay holds a reference to it).
-    if umount_flags & 3 == 0 {
+    if !lazy {
         if let Some((port, plen)) = vfs::route_port_of(target_path.bytes()) {
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) { ovl_prune_stale(); }
             if plen == target_path.bytes().len().max(1) && fscore::stack::pinned(port) {
@@ -12831,7 +12834,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
     }
     // A further mount of an f2fs volume (lane f2fsdblmnt2) is busy, like the volume's first mount, while a task's
     // cwd or root lies below it: cwds are paths, and one left below a vanished mount point names another directory.
-    if umount_flags & 3 == 0 && vfs::alias::f2fs_source_at(target_path.ns_bytes()).is_some() {
+    if !lazy && vfs::alias::f2fs_source_at(target_path.ns_bytes()).is_some() {
         let t = target_path.ns_bytes();
         let t = if t.len() > 1 && t.ends_with(b"/") { &t[..t.len() - 1] } else { t };
         if sched::any_cwd_under_ns(t, mns) || sched::any_root_under_ns(t, mns) { return -16; }
@@ -12856,7 +12859,7 @@ fn sys_umount2(target_ptr: usize, umount_flags: usize) -> isize {
 pub(crate) fn umount_tmpfs(target_str: &str, umount_flags: usize) -> Option<isize> {
     let t = target_str.trim_end_matches('/');
     if !memfs_server::is_mounted(t) { return None; }
-    let r = memfs_server::unmount(t, umount_flags & 1 != 0, umount_flags & 2 != 0);
+    let r = memfs_server::unmount(t, umount_flags & 2 != 0);
     if r == 0 {
         vfs::set_mount_noexec(t, false); vfs::inotify_unmounted(target_str.as_bytes());
         if fscore::detach::count() != 0 { crate::fsdetach::start_reaper(); crate::fstype::reap_detached(); } // a detached memfs is reaped by the shared reaper too
@@ -12876,13 +12879,15 @@ pub(crate) fn umount_fuse(target_str: &str, umount_flags: usize) -> Option<isize
     Some(r)
 }
 
-/// umount of an f2fs volume. Without MNT_FORCE / MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
+/// umount of an f2fs volume. Without MNT_DETACH an open file, a live mapping, a task's cwd or chroot root
 /// inside, or an overlay stacked on it is EBUSY (what xfs/serve do). Every dirty page, mapped ones included, is written
 /// back BEFORE the mount lock is taken (writepages takes it); the TOCTOU between check and teardown is accepted.
+/// MNT_FORCE does not skip the check (a deleted file that is still open would lose its blocks); it only lets a volume go whose
+/// dirty pages cannot be written any more.
 pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize> {
     let port = f2fs_server::port_of_prefix(target_str)?;
     let (force, detach) = (umount_flags & 1 != 0, umount_flags & 2 != 0);
-    let plain = !force && !detach;
+    let plain = !detach;
     // Another mount of the volume (a second mount of the device, lane f2fsdblmnt2) keeps it: this mount point only
     // goes away, and only a cwd or root below THIS mount point or a file opened through it makes that busy.
     let left = || if let Some(p) = vfs::mount_prefix_by_port(port) {
@@ -12913,7 +12918,7 @@ pub(crate) fn umount_f2fs(target_str: &str, umount_flags: usize) -> Option<isize
     if plain && busy() { return Some(-16); }
     // MNT_DETACH with a holder (open file or mapping): the volume leaves the path tree now and stays fully live until
     // the last holder goes (fscore::detach); only then flush, checkpoint, unfence. "/" is torn down at once as before.
-    if detach && !force && target_str != "/" {
+    if detach && target_str != "/" {
         drain_map_holds();
         if (fscore::serve::get(port).map_or(false, |s| s.open_files() > 0) || mmap_files_on_port(port))
             && crate::fsdetach::detach_f2fs(target_str, port) {

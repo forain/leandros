@@ -621,7 +621,7 @@ fn serve_unmount(mp: &str, port: u32) -> bool {
 }
 
 /// `UmountFn` of every Serve-based type. A mount with an open file, a mapping or a task's cwd inside is EBUSY (FUSE and
-/// xfs; overlay keeps its own rule) unless MNT_FORCE/MNT_DETACH; MNT_DETACH removes the mount from the path tree now and
+/// xfs; overlay keeps its own rule) unless MNT_DETACH, or MNT_FORCE of a REMOTE one; MNT_DETACH removes the mount from the path tree now and
 /// keeps the server, device fence and type pin until the last reference drops (`reap_detached`).
 pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
     // Two mounts may stand on one name: the last one covers the others. One is chosen here, for every step below.
@@ -630,7 +630,10 @@ pub fn umount_serve(target: &str, flags: usize) -> Option<isize> {
 }
 /// [`umount_serve`] of the mount served on `port`.
 pub fn umount_serve_port(target: &str, port: u32, flags: usize) -> Option<isize> {
-    let (force, detach) = (flags & 1 != 0, flags & 2 != 0);
+    let detach = flags & 2 != 0;
+    // MNT_FORCE is for a file system that waits for a server. A local one in use is EBUSY with it too, as on Linux.
+    let force = flags & 1 != 0
+        && fscore::serve::get(port).map_or(false, |s| s.info.features.has(fscore::FsFeatures::REMOTE));
     let check = !force && !detach;
     let mut held = false;
     if check || detach {

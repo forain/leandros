@@ -139,5 +139,5 @@ the generic path takes size/type from the attribute cache), randread_4k_cold 71.
 
 `fscore::stack` (`Layer`, `ReadFn`, `pin_port`/`unpin_port`/`pinned`) is the generic "path -> mounted fs handle + ops with
 refcounts" a stacking file system uses; the overlay resolves each layer directory to a `Layer` at mount time and pins the
-layer's mount port, so `umount(2)` of a mount an overlay stands on is EBUSY (not with MNT_FORCE/MNT_DETACH). See
+layer's mount port, so `umount(2)` of a mount an overlay stands on is EBUSY (not with MNT_DETACH). See
 docs/design/overlay.md.

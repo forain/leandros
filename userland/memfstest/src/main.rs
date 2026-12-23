@@ -642,6 +642,9 @@ unsafe fn umount_pins() {
     if !fresh(b"\0") { verdict(b"umount_pins_mount", false); return; }
     let fd = openp(b"/tmp/memfsmnt2/p\0", O_CREAT | O_RDWR, 0o644);
     pwr(fd, &[1u8; 8192], 0);
+    let forced = syscall3(nr::UMOUNT2, M2.as_ptr() as usize, 1, 0);
+    if forced != EBUSY { note(b"umount_forced_rc", forced as i64); }
+    verdict(b"umount_forced_ebusy_with_open_file", forced == EBUSY);
     let p = syscall6(MMAP, 0, 8192, 3, 1, fd as usize, 0);
     closef(fd);
     let r0 = umnt(M2);

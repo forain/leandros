@@ -88,7 +88,7 @@ the data path (page cache + fast pread/pwrite instead of the VFS message).
 * **set-group-ID.** `Cx::strip_sgid` is Linux `mode_strip_sgid` (memfs create path). f2fs has no set-group-ID
   directory handling at all (not changed here).
 * **Mounts.** `umount` is EBUSY with open files, mappings (pins) or a task cwd inside; `MNT_DETACH` removes the path
-  at once and keeps the instance (`DETACHED`) until the last handle and mapping goes; `MNT_FORCE` tears down.
+  at once and keeps the instance (`DETACHED`) until the last handle and mapping goes; `MNT_FORCE` changes nothing.
   Remount: ro with writers open is EBUSY, `size=`/`nr_inodes=` go through `reconfigure_opts` (below current use or
   limiting an unlimited mount is EINVAL, like `shmem_reconfigure`), `nodev` (EACCES on device-node opens in
   `Serve`) and `noexec` are refreshed. `size=N%` is not capped at 100 (as Linux). Each instance owns a
@@ -227,7 +227,7 @@ reference that does not live in a BTree, a batched fill for sequential writes, a
 * `umount_ebusy_with_mapping` / `umount_ebusy_with_cwd` / `umount_after_unmap` were NOT a cascade: since memfs2 every tmpfs mount is an
   alias/mount-namespace mount of a hidden instance, so `sys_umount2` never reached `memfs_server::unmount` (its busy check) and
   `vfs::alias::remove` / `vfs::mnt::umount` just dropped the mount. Now the last mount of an instance (`sb_refs` equals the mounts
-  of it in this namespace) is EBUSY without MNT_DETACH/MNT_FORCE while a file is open, a mapping pins an inode, or a task's cwd is
+  of it in this namespace) is EBUSY without MNT_DETACH while a file is open, a mapping pins an inode, or a task's cwd is
   inside (`memfs_server::sb_busy`, `vfs::alias::tmpfs_sb_at`, `vfs::mnt::sole_sb_at`). A cwd or root inside is checked for every
   mount of the instance since the migration step below; open files only for its last mount.
 
