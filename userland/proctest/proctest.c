@@ -35,6 +35,7 @@
  *                        under task/<tid>/)
  *   syscall_blocked      its /proc/<pid>/syscall is "nr 0xfd 0x.. x6 0xsp 0xpc"
  *   wchan_syscall_running  a busy child: wchan 0, syscall "running"
+ *   proc_write_errno     a write to a file of /proc that takes none: EINVAL below a process, EIO above
  *   proc_write_files     the files of /proc that take a write: value, right, fstatfs
  *   kernel_log           /dev/kmsg records, /proc/kmsg, syslog(2)       [root]
  *   dmesg_restrict       who may read the log at 0 and at 1             [root]
@@ -2419,6 +2420,26 @@ static ssize_t proc_get(const char *path, char *b, size_t cap) {
     b[r > 0 ? r : 0] = 0;
     return r;
 }
+/* A file without a write function: root may open it for writing, and a write is EINVAL below a process, EIO above. */
+static void proc_write_errno(void) {
+    const char *n = "proc_write_errno";
+    if (geteuid() != 0) { skip(n, "needs root"); return; }
+    static const struct { const char *path; int err; } f[] = {
+        { "/proc/self/stat", EINVAL }, { "/proc/self/status", EINVAL }, { "/proc/self/maps", EINVAL }, { "/proc/self/environ", EINVAL },
+        { "/proc/self/cmdline", EINVAL }, { "/proc/self/mountinfo", EINVAL }, { "/proc/thread-self/statm", EINVAL },
+        { "/proc/version", EIO }, { "/proc/meminfo", EIO }, { "/proc/uptime", EIO }, { "/proc/filesystems", EIO },
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof f / sizeof *f; i++) for (int m = O_WRONLY; m <= O_RDWR; m++) {
+        int d = open(f[i].path, m);
+        errno = 0;
+        ssize_t r = write(d, "x", 1);
+        if (d < 0 || r != -1 || errno != f[i].err) { printf("  %s (mode %d): write %zd, %s\n", f[i].path, m, r, strerror(errno)); bad++; }
+        if (d >= 0) close(d);
+    }
+    if (open("/proc/sys/kernel/osrelease", O_WRONLY) >= 0 || errno != EACCES) { printf("  osrelease: open for writing: %s\n", strerror(errno)); bad++; }
+    if (bad) fail(n, "%d wrong", bad); else pass(n);
+}
 static void proc_write_files(void) {
     const char *n = "proc_write_files";
     if (geteuid() != 0) { skip(n, "needs root"); return; }
@@ -3485,6 +3506,7 @@ int main(int argc, char **argv) {
     proc_seq_short();
     environ_fdpass();
     proc_write_files();
+    proc_write_errno();
     maps_other_uid();
     stat_split();
     maps_vdso();

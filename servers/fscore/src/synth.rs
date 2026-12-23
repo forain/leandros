@@ -91,33 +91,36 @@ pub enum Kind {
 
 /// What a node is plus its permission bits (`mode` is only the permission part) and owner.
 #[derive(Clone)]
-pub struct Spec { pub kind: Kind, pub mode: u32, pub uid: u32, pub gid: u32, pub gate: Option<Gate>, pub gate_wr: bool, pub per_caller: bool }
+pub struct Spec { pub kind: Kind, pub mode: u32, pub uid: u32, pub gid: u32, pub gate: Option<Gate>, pub gate_wr: bool, pub per_caller: bool, /** See [`Spec::mute`]. */ pub mute: i32 }
 
 impl Spec {
-    pub fn dir(mode: u32) -> Spec { Spec { kind: Kind::Dir(None), mode, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
-    pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
-    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(target.to_vec())), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
-    pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
-    pub fn link_cx(f: LinkFnCx) -> Spec { Spec { kind: Kind::Link(LinkTarget::DynCx(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
-    pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn dir(mode: u32) -> Spec { Spec { kind: Kind::Dir(None), mode, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
+    pub fn dir_with(p: Arc<dyn DirProvider>) -> Spec { Spec { kind: Kind::Dir(Some(p)), mode: 0o755, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
+    pub fn link(target: &[u8]) -> Spec { Spec { kind: Kind::Link(LinkTarget::Fixed(target.to_vec())), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
+    pub fn link_fn(f: LinkFn) -> Spec { Spec { kind: Kind::Link(LinkTarget::Dyn(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
+    pub fn link_cx(f: LinkFnCx) -> Spec { Spec { kind: Kind::Link(LinkTarget::DynCx(f)), mode: 0o777, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
+    pub fn bin(data: &[u8], mode: u32) -> Spec { Spec { kind: Kind::Bin(data.into()), mode, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
     /// Fixed text, read-only 0444.
     pub fn text(s: &str) -> Spec { Spec::bin(s.as_bytes(), 0o444) }
-    pub fn attr(show: Show) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
-    pub fn attr_rw(show: Show, store: Store) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
-    pub fn attr_cx(show: ShowCx) -> Spec { Spec { kind: Kind::AttrCx { show, store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
-    pub fn attr_cx_rw(show: ShowCx, store: Store) -> Spec { Spec { kind: Kind::AttrCx { show, store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn attr(show: Show) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
+    pub fn attr_rw(show: Show, store: Store) -> Spec { Spec { kind: Kind::Attr { show: Some(show), store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
+    pub fn attr_cx(show: ShowCx) -> Spec { Spec { kind: Kind::AttrCx { show, store: None, size: 4096 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
+    pub fn attr_cx_rw(show: ShowCx, store: Store) -> Spec { Spec { kind: Kind::AttrCx { show, store: Some(store), size: 4096 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
     /// Read-only attribute whose text depends on the caller and on the token of its gate (see [`Spec::gated`]).
-    pub fn attr_tok(show: ShowTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: None, size: 0 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn attr_tok(show: ShowTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: None, size: 0 }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
     /// Writable [`Spec::attr_tok`]: show and store both get the open-time gate token of the handle.
-    pub fn attr_tok_rw(show: ShowTok, store: StoreTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: Some(store), size: 0 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
-    pub fn seq(next: SeqNext) -> Spec { Spec { kind: Kind::Seq { next }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
-    pub fn pages(show: ShowPages) -> Spec { Spec { kind: Kind::Pages { show }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false } }
+    pub fn attr_tok_rw(show: ShowTok, store: StoreTok) -> Spec { Spec { kind: Kind::AttrTok { show, store: Some(store), size: 0 }, mode: 0o644, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
+    pub fn seq(next: SeqNext) -> Spec { Spec { kind: Kind::Seq { next }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
+    pub fn pages(show: ShowPages) -> Spec { Spec { kind: Kind::Pages { show }, mode: 0o444, uid: 0, gid: 0, gate: None, gate_wr: false, per_caller: false, mute: 0 } }
     /// Attach a permission gate: asked at open (and, for directories and links, on every walk through the node).
     pub fn gated(mut self, g: Gate) -> Spec { self.gate = Some(g); self }
     /// With a gate: the gate alone decides write opens (the generic owner/mode check is skipped for them).
     pub fn gate_decides_write(mut self) -> Spec { self.gate_wr = true; self }
     /// The name exists for some callers only: nothing remembers that it was found (see [`DirProvider::per_caller`]).
     pub fn per_caller(mut self) -> Spec { self.per_caller = true; self }
+    /// A file without a store can be opened for writing by those who have the right, and a write is the error `e` (procfs).
+    /// Without this the open is EACCES, also for root (sysfs, /proc/sys).
+    pub fn mute(mut self, e: Errno) -> Spec { self.mute = e.0; self }
     pub fn owned(mut self, uid: u32, gid: u32) -> Spec { self.uid = uid; self.gid = gid; self }
     pub fn with_mode(mut self, mode: u32) -> Spec { self.mode = mode; self }
 }
@@ -1093,7 +1096,8 @@ impl FileOps for Synth {
             }
             if matches!(n.spec.kind, Kind::Dir(_)) { return Ok((Fh(0), OpenFlags::default())); }
         let wr = flags & 3 != 0;
-        if let Kind::Attr { store, show, .. } = &n.spec.kind {
+        if wr && n.spec.mute != 0 {
+        } else if let Kind::Attr { store, show, .. } = &n.spec.kind {
             if wr && store.is_none() { return Err(EACCES); }
             if !wr && show.is_none() { return Err(EACCES); }
         } else if let Kind::AttrCx { store, .. } = &n.spec.kind {
@@ -1211,7 +1215,7 @@ impl FileOps for Synth {
             match &st.nodes.get(&ino.0).ok_or(ESTALE)?.spec.kind {
                 Kind::Attr { store: Some(s), .. } | Kind::AttrCx { store: Some(s), .. } => (Some(s.clone()), None, tok),
                 Kind::AttrTok { store: Some(s), .. } => (None, Some(s.clone()), tok),
-                _ => return Err(EACCES),
+                _ => return Err(match st.nodes.get(&ino.0) { Some(n) if n.spec.mute != 0 => Errno(n.spec.mute), _ => EACCES }),
             }
         };
         let len = len.min(4096);

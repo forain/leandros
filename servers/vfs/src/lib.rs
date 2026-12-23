@@ -14626,7 +14626,9 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             match snap {
                 Snap::No => {}
                 Snap::Set(w) => return snap_write(pid, idx, w, buf, count),
-                Snap::Proc | Snap::System | Snap::Cgroup(_) => return err_reply(-9),
+                Snap::Proc => return err_reply(-22),
+                Snap::System => return err_reply(-5),
+                Snap::Cgroup(_) => return err_reply(-9),
             }
             // RLIMIT_FSIZE (RUN_QUEUE: before the tmpfs locks).
             let fsize = sched::rlimit_of(pid, sched::task::RLIMIT_FSIZE);
