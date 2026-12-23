@@ -162,7 +162,7 @@ fn look(ns: &[u8]) -> Try<Look> {
 /// The directories are looked at one after the other. That they were above each other at one moment, the moment `there` was
 /// looked at, is checked by its way: a directory of the same mount must lie on it.
 fn granted(d: &Domain, ns: &[u8], there: &Look, rights: u32) -> Try<bool> {
-    let mut back = KPath::from_ns(ns.to_vec())?.bytes().to_vec();
+    let mut back = KPath::from_ns(ns.to_vec())?.bytes().to_vec(); // bounded: PATH_MAX
     // The old tmpfs (`tmpfs.memfs=0`) tells of no walks.
     if vfs::in_old_tmpfs(&back) { return Ok(false); }
     let mut ask = d.ask(rights);
@@ -170,7 +170,7 @@ fn granted(d: &Domain, ns: &[u8], there: &Look, rights: u32) -> Try<bool> {
     let (mut at, mut way) = (ns, there.way.clone());
     while !ask.granted() && at.len() > 1 {
         at = parent(at);
-        let up = KPath::from_ns(at.to_vec())?.bytes().to_vec();
+        let up = KPath::from_ns(at.to_vec())?.bytes().to_vec(); // bounded: PATH_MAX
         // The way to this directory, unless another mount begins below it.
         way = way.and_then(|mut w| { w.inos.pop(); (parent(&back) == &up[..] && !w.inos.is_empty()).then_some(w) });
         back = up;

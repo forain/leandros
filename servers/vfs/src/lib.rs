@@ -3125,7 +3125,7 @@ pub fn reserve_handle(pid: u32) -> isize {
     let mut tbls = TblSlot::new();
     let tbl = match get_or_create(sched::tgid_of(pid), &mut tbls) { Some(t) => t, None => return -23 };
     let fd = match tbl.alloc_fd_from(0) { Some(f) => f, None => return tbl.no_fd as isize };
-    tbl.fds.reserve(fd);
+    tbl.fds.reserve(fd); // bounded: takes no memory, `alloc_fd_from` made the room
     fd as isize
 }
 
@@ -8634,7 +8634,7 @@ fn inotify_ident(path: &[u8]) -> Option<InoIdent> {
         }
     }
     if tmpfs_path(path).is_some() { return None; }
-    let mut z = path.to_vec();
+    let mut z = path.to_vec(); // bounded: PATH_MAX
     z.push(0);
     let mut st = [0u8; STAT_SIZE];
     if reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, false)) < 0 { return None; }
@@ -18375,7 +18375,7 @@ pub fn fh_ident_flags(path: &[u8], fid: bool) -> Option<(u64, u64)> {
 
 /// Why `path`, which has no handle, cannot be looked at at all: the -errno of an lstat, 0 when it is there.
 pub fn fh_gone(path: &[u8]) -> i64 {
-    let mut z = path.to_vec();
+    let mut z = path.to_vec(); // bounded: PATH_MAX
     z.push(0);
     let mut st = [0u8; STAT_SIZE];
     match reply_val(&stat_common(z.as_ptr() as usize, st.as_mut_ptr() as usize, false)) as i64 {

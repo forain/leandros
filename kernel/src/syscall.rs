@@ -18350,7 +18350,7 @@ fn host_to_view_hint(p: &[u8], hint: u32) -> Vec<u8> { view_of(p, hint, false) }
 /// A mount of another mount namespace names it as seen there (Linux `d_path`).
 fn exe_name(p: &[u8], m: Option<vfs::MntRec>, id: Option<(u64, u64)>, moved: bool) -> Vec<u8> {
     // A memfd's name is no path.
-    if !p.starts_with(b"/") || p.starts_with(b"/memfd:") { return p.to_vec(); }
+    if !p.starts_with(b"/") || p.starts_with(b"/memfd:") { return p.to_vec(); } // bounded: PATH_MAX
     let (base, gone) = match p.strip_suffix(b" (deleted)") { Some(b) if moved => (b, true), _ => (p, false) };
     // The name exec used may lead over symlinks. If the caller cannot find the file by it, it stays as it is.
     let found = if gone || id.is_none() { None } else { vfs::outside_object(base, id).ok() };
@@ -18364,7 +18364,7 @@ fn exe_name(p: &[u8], m: Option<vfs::MntRec>, id: Option<(u64, u64)>, moved: boo
             None => host_to_view(base),
         },
         // Run in namespace 0, from no mount of the table.
-        None if cur != 0 && !vfs::mnt::is_sb_path(base) => base.to_vec(),
+        None if cur != 0 && !vfs::mnt::is_sb_path(base) => base.to_vec(), // bounded: PATH_MAX
         Some((ns, id, _)) if ns != u16::MAX && ns != cur => live(ns, id).unwrap_or_else(|| host_to_view(base)),
         Some((ns, id, _)) if ns == cur => host_to_view_hint(base, id),
         _ => host_to_view(base),
@@ -18376,7 +18376,7 @@ fn exe_name(p: &[u8], m: Option<vfs::MntRec>, id: Option<(u64, u64)>, moved: boo
 /// A path of the caller's namespace below its root; one outside of it stays as it is.
 fn below_root(p: Vec<u8>) -> Vec<u8> {
     match sched::current_root_arc().as_deref() {
-        Some(r) if r.len() > 1 && vfs::alias::under(&p, r) => if p.len() == r.len() { b"/".to_vec() } else { p[r.len()..].to_vec() },
+        Some(r) if r.len() > 1 && vfs::alias::under(&p, r) => if p.len() == r.len() { b"/".to_vec() } else { p[r.len()..].to_vec() }, // bounded: PATH_MAX
         _ => p,
     }
 }

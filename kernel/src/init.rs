@@ -76,7 +76,7 @@ fn cpu_topology(_: &boot::BootInfo) -> alloc::vec::Vec<cputopo::Cpu> {
 fn cpu_topology(bi: &boot::BootInfo) -> alloc::vec::Vec<cputopo::Cpu> {
     use alloc::vec::Vec;
     let ids: Vec<u64> = (0..sched::active_cpu_count()).map(|i| arch_aarch64::smp::mpidr_of(i).unwrap_or(u64::MAX)).collect();
-    let mut uids = alloc::vec![u32::MAX; ids.len()];
+    let mut uids = alloc::vec![u32::MAX; ids.len()]; // bounded: the CPUs
     // SAFETY: the ACPI tables stay mapped at the HHDM; `find_table` checked the signature.
     let pptt = unsafe {
         boot::acpi::for_each_madt_cpu(bi.rsdp_addr, bi.hhdm_offset, &mut |c| {
