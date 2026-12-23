@@ -108,6 +108,14 @@ impl Snapshot {
             more: (1..n.div_ceil(PIECE)).map(|i| Vec::with_capacity((n - i * PIECE).min(PIECE))).collect(),
         })
     }
+    /// [`Snapshot::with_room`], or `None` when memory is short.
+    fn try_with_room(n: usize) -> Option<Box<Snapshot>> {
+        let piece = |n: usize| -> Option<Vec<Arc<Mount>>> { let mut v = Vec::new(); v.try_reserve_exact(n.min(PIECE)).ok()?; Some(v) };
+        let mut more = Vec::new();
+        more.try_reserve_exact(n.div_ceil(PIECE).saturating_sub(1)).ok()?;
+        for i in 1..n.div_ceil(PIECE) { more.push(piece(n - i * PIECE)?); }
+        Some(Box::new(Snapshot { first: piece(n)?, more }))
+    }
     /// Append `m`; there must be room.
     fn put(&mut self, m: Arc<Mount>) {
         if let Some(p) = core::iter::once(&mut self.first).chain(&mut self.more).find(|p| p.len() < p.capacity()) { p.push(m); } else { debug_assert!(false); }
@@ -247,14 +255,18 @@ impl Registry {
 
     /// Start a change: the writer lock, the current snapshot and an empty one with room for it and `extra` more mounts.
     fn begin(&self, extra: usize) -> (MutexGuard<'_, Writer>, &Snapshot, Box<Snapshot>) {
+        loop { if let Some(b) = self.begin_with(extra, |n| Some(Snapshot::with_room(n))) { return b; } }
+    }
+    /// [`Registry::begin`] with the memory from `room`; `None` when that has none.
+    fn begin_with(&self, extra: usize, room: impl Fn(usize) -> Option<Box<Snapshot>>) -> Option<(MutexGuard<'_, Writer>, &Snapshot, Box<Snapshot>)> {
         loop {
             let n = self.len() + extra;
-            let new = Snapshot::with_room(n);
+            let new = room(n)?;
             let w = self.w.lock();
             let p = self.cur.load(SeqCst);
             // SAFETY: only a writer frees a snapshot, and writers are serialized by `w`, which the caller holds as long as the reference.
             let cur = if p.is_null() { &EMPTY } else { unsafe { &*p } };
-            if cur.len() + extra <= n { return (w, cur, new); }
+            if cur.len() + extra <= n { return Some((w, cur, new)); }
         }
     }
 
@@ -347,12 +359,13 @@ impl Registry {
         true
     }
 
-    /// Rebuild the entry at `prefix`/`port` with `f` applied (flags, new prefix after pivot_root).
-    fn edit(&self, prefix: &[u8], port: u32, f: impl Fn(&Mount) -> Mount) -> bool {
+    /// Rebuild the entry at `prefix`/`port` with `f` applied (flags, new prefix after pivot_root). False: there is none, or `room` has
+    /// no memory for the new table.
+    fn edit(&self, prefix: &[u8], port: u32, room: fn(usize) -> Option<Box<Snapshot>>, f: impl Fn(&Mount) -> Mount) -> bool {
         loop {
             let Some(old) = self.read(|s| s.iter().find(|m| m.prefix == prefix && m.port == port).cloned()) else { return false };
             let m = Arc::new(f(&old));
-            let (_w, cur, mut new) = self.begin(0);
+            let Some((_w, cur, mut new)) = self.begin_with(0, room) else { return false };
             if !cur.iter().any(|x| Arc::ptr_eq(x, &old)) { continue; } // changed meanwhile
             // Its place among equal lengths: the one it had, first when it got shorter, last when it got longer.
             let (was, len, mut m) = (old.prefix.len(), m.prefix.len(), Some(m));
@@ -374,12 +387,12 @@ impl Registry {
 
     /// Make the mount at `prefix`/`port` a partial mount that only claims the paths `claim` accepts.
     pub fn set_claim(&self, prefix: &[u8], port: u32, claim: fn(&[u8]) -> bool) -> bool {
-        self.edit(prefix, port, |o| { let mut m = Self::clone_with(o, o.prefix.clone(), o.mnt_flags); m.claim = Some(claim); m })
+        self.edit(prefix, port, |n| Some(Snapshot::with_room(n)), |o| { let mut m = Self::clone_with(o, o.prefix.clone(), o.mnt_flags); m.claim = Some(claim); m })
     }
 
     /// Update the mount flags of the mount at `prefix`/`port` (remount).
     pub fn set_flags(&self, prefix: &[u8], port: u32, mnt_flags: u32) -> bool {
-        self.edit(prefix, port, |o| Self::clone_with(o, o.prefix.clone(), mnt_flags))
+        self.edit(prefix, port, |n| Some(Snapshot::with_room(n)), |o| Self::clone_with(o, o.prefix.clone(), mnt_flags))
     }
     /// Update the mount flags of every mount served on `port`.
     pub fn set_flags_port(&self, port: u32, mnt_flags: u32) -> bool {
@@ -391,9 +404,10 @@ impl Registry {
         if hit { self.publish(new); }
         hit
     }
-    /// Move a mount to a new prefix (pivot_root).
+    /// Move a mount to a new prefix (pivot_root, the umount of a volume's first mount). The callers hold the lock of the mount table, where
+    /// memory cannot be waited for: false, with nothing changed, when there is none.
     pub fn rename(&self, prefix: &[u8], port: u32, new_prefix: &[u8]) -> bool {
-        self.edit(prefix, port, |o| Self::clone_with(o, new_prefix.to_vec(), o.mnt_flags))
+        self.edit(prefix, port, Snapshot::try_with_room, |o| Self::clone_with(o, new_prefix.to_vec(), o.mnt_flags))
     }
     /// Longest-prefix route over the mounts served by a port (legacy filesystem servers).
     pub fn route_port(&self, path: &[u8]) -> Option<Route> {

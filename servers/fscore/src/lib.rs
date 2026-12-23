@@ -7,6 +7,7 @@
 //!
 //! `--no-default-features` builds without the kernel (`ipc`) and is host-testable.
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(feature = "kernel", feature(allocator_api))] // `Arc::try_new_uninit`
 
 extern crate alloc;
 

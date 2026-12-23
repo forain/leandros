@@ -717,6 +717,9 @@ pub fn dev_mounted(dev: usize) -> bool { CONNS.lock().iter().flatten().any(|c| c
 pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &'static str,
              o: &MountOpts, rdonly: bool, dev: Option<usize>) -> isize {
     let slot = match vfs_server::mount_slot() { Ok(s) => s, Err(e) => return e as isize };
+    let room = if o.fscore.unwrap_or_else(|| FSCORE_ON.load(Ordering::Relaxed)) {
+        match fscore::serve::Room::take() { Ok(r) => Some(r), Err(e) => return e as isize }
+    } else { None };
     let Some(p) = port::create(0) else { return -12 };
     if dev.is_some() {
         let mut g = CONNS.lock();
@@ -732,10 +735,10 @@ pub fn mount(open_id: u32, prefix: &'static str, source: &'static str, fstype: &
         return e as isize;
     } };
     port::register_kernel_handler(p, ops::dispatch);
-    if o.fscore.unwrap_or_else(|| FSCORE_ON.load(Ordering::Relaxed)) {
+    if let Some(room) = room {
         let cfg = fs::FuseCfg { default_perms: o.default_permissions, readdirplus: true, owner: None };
         let fsx = Arc::new(fs::FuseFs::new(Arc::new(transport::DevTransport { ci, open_id }), cfg));
-        let sv = fscore::serve::Serve::new(fsx.clone(), prefix);
+        let sv = fscore::serve::Serve::in_room(room, fsx.clone(), prefix);
         if rdonly { sv.set_ro(true); } // a state of the mount, not of the file system: a remount can end it
         fsx.bind(Arc::downgrade(&sv));
         fsx.set_port(p);

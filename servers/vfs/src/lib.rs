@@ -3158,6 +3158,7 @@ const SLOT_RESERVED: u32 = u32::MAX;
 
 /// Reserve a [`MountSlot`]; -ENOMEM.
 pub fn mount_slot() -> Result<MountSlot, i32> {
+    if !fscore::fast::reserve() { return Err(-12); }
     let mut m = fscore::room::lock_room(&MOUNTS, 1)?;
     let i = m.iter().position(|e| !e.in_use && e.port != SLOT_RESERVED).unwrap_or(m.len());
     if i == m.len() { m.push(MountEntry::empty()); }
@@ -7172,15 +7173,9 @@ fn handle_pivot_root(new_root_ptr: usize, put_old_ptr: usize) -> Message {
         put_old
     };
 
-    let put_old_str = match core::str::from_utf8(rel_old) {
-        Ok(s) => {
-            let s_obj = alloc::string::String::from(s);
-            alloc::boxed::Box::leak(s_obj.into_boxed_str())
-        }
-        Err(_) => return err_reply(-22), // EINVAL
-    };
-
-    reg().rename(mounts[mount_idx].prefix.as_bytes(), mounts[mount_idx].port, b"/");
+    let Ok(rel_old) = core::str::from_utf8(rel_old) else { return err_reply(-22) }; // EINVAL
+    if !reg().rename(mounts[mount_idx].prefix.as_bytes(), mounts[mount_idx].port, b"/") { return err_reply(-12); } // ENOMEM
+    let put_old_str = alloc::boxed::Box::leak(alloc::string::String::from(rel_old).into_boxed_str());
     mounts[mount_idx].prefix = "/";
     if let Some(sv) = fscore::serve::get(mounts[mount_idx].port) { sv.set_prefix("/"); }
     OLD_ROOT_PTR.store(put_old_str.as_ptr() as usize, atomic::Ordering::Relaxed);

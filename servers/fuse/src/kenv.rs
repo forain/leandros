@@ -33,17 +33,19 @@ mod imp {
     pub struct FillTok { pub seq: u64, pub ep: u64 }
 
     /// The kernel's `Serve` of this mount (direct calls).
-    pub struct ServeBind { serve: Once<Weak<Serve>>, port: AtomicU32 }
+    pub struct ServeBind { serve: Once<Weak<Serve>>, port: AtomicU32, sb: Once<SbId> }
     impl ServeBind {
-        pub fn new() -> Self { ServeBind { serve: Once::new(), port: AtomicU32::new(0) } }
+        pub fn new() -> Self { ServeBind { serve: Once::new(), port: AtomicU32::new(0), sb: Once::new() } }
         pub fn bind(&self, s: Weak<Serve>) { self.serve.call_once(|| s); }
         pub fn set_port(&self, p: u32) { self.port.store(p, Relaxed); }
         fn sv(&self) -> Option<Arc<Serve>> { self.serve.get().and_then(|w| w.upgrade()) }
-        /// Superblock id once the fast table attached the mount (page cache keys).
+        /// Superblock id once the fast table attached the mount (page cache keys). Kept here: the table forgets a mount that is gone.
         pub fn sb_id(&self) -> Option<SbId> {
+            if let Some(s) = self.sb.get() { return Some(*s); }
             let p = self.port.load(Relaxed);
             if p == 0 { return None; }
-            fscore::fast::sb_bound(p)
+            let s = fscore::fast::sb_bound(p)?;
+            Some(*self.sb.call_once(|| s))
         }
         pub fn bump_ns_gen(&self) { if let Some(s) = self.sv() { s.bump_ns_gen(); } }
         pub fn inval_inode(&self, ino: u64, off: u64, len: u64) { if let Some(s) = self.sv() { s.inval_inode(ino, off, len); } }

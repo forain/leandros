@@ -346,6 +346,7 @@ pub fn mount() -> isize {
     if !enabled() { return 0; }
     let mut g = MOUNT.lock();
     if g.is_some() { return 0; }
+    let room = match fscore::serve::Room::take() { Ok(r) => r, Err(e) => return e as isize };
     let fs = Synth::with_copy("proc", copy, copy);
     fs.set_caller(caller_cx);
     fs.set_caller_pid(caller_pid_cx);
@@ -356,7 +357,7 @@ pub fn mount() -> isize {
     if PIDDIRS.load(Ordering::Relaxed) { fs.set_memo_key(memo_key); }
     build(&fs);
     let Some(p) = port::create(0) else { return -12 };
-    let mut sv = fscore::serve::Serve::new(fs, "/proc");
+    let mut sv = fscore::serve::Serve::in_room(room, fs, "/proc");
     // A directory fd opened through `/proc/self` records `/proc/<tgid>`, not the spelling: it must name the same process
     // after fork or when passed to another one.
     sv.canon.store(true, core::sync::atomic::Ordering::Relaxed);

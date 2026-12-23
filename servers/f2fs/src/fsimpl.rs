@@ -1036,9 +1036,9 @@ fn sync_volume(port: u32, pid: u32, kind: u64, fh: Option<u64>) -> R<Message> {
 }
 
 /// Build the `Serve` of a mount and register it for its port.
-pub(crate) fn attach(port: u32, mount_point: &'static str, ro: bool) {
+pub(crate) fn attach(room: fscore::serve::Room, port: u32, mount_point: &'static str, ro: bool) {
     let _ = maps_of(port); // created now: write-back, which may run without memory, only looks it up
-    let s = fscore::serve::Serve::new(Arc::new(F2fsFs::new(port, ro)), mount_point);
+    let s = fscore::serve::Serve::in_room(room, Arc::new(F2fsFs::new(port, ro)), mount_point);
     // Plain `Serve::handle` behind the port (`route` only special-cases fsync/setdirect): the VFS may open/close directly.
     s.set_direct(true);
     fscore::serve::register(port, s);
