@@ -5,7 +5,7 @@
 //! binary passes on a Linux host: `pkttest [test]`.
 
 use std::ffi::{c_char, c_int, c_long, c_void};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 extern "C" {
@@ -24,6 +24,8 @@ extern "C" {
     fn ioctl(fd: c_int, r: c_long, ...) -> c_int;
     fn poll(p: *mut Poll, n: usize, ms: c_int) -> c_int;
     fn close(fd: c_int) -> c_int;
+    fn mmap(a: *mut c_void, l: usize, p: c_int, f: c_int, fd: c_int, o: i64) -> *mut c_void;
+    fn munmap(a: *mut c_void, l: usize) -> c_int;
     fn unshare(f: c_int) -> c_int;
     fn fork() -> c_int;
     fn waitpid(p: c_int, s: *mut c_int, o: c_int) -> c_int;
@@ -55,6 +57,7 @@ const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
 const ENXIO: i64 = 6;
 const EAGAIN: i64 = 11;
+const EBUSY: i64 = 16;
 const ENODEV: i64 = 19;
 const EINVAL: i64 = 22;
 const EMSGSIZE: i64 = 90;
@@ -502,6 +505,144 @@ fn control(n: &Net, c: &mut Check) {
     c.ok("no timestamp", time);
 }
 
+/// The mapping of a ring.
+struct Map(*mut u8, usize);
+impl Map {
+    fn try_new(s: &Sock, len: usize) -> Result<Map, i64> {
+        let p = unsafe { mmap(core::ptr::null_mut(), len, 3, 1, s.0, 0) };
+        if p as isize == -1 { Err(err()) } else { Ok(Map(p as *mut u8, len)) }
+    }
+    fn u32(&self, o: usize) -> u32 { assert!(o + 4 <= self.1); unsafe { (self.0.add(o) as *const u32).read_volatile() } }
+    fn u16(&self, o: usize) -> usize { assert!(o + 2 <= self.1); unsafe { (self.0.add(o) as *const u16).read_volatile() as usize } }
+    fn status(&self, o: usize) -> &AtomicU32 { assert!(o + 4 <= self.1); unsafe { &*(self.0.add(o) as *const AtomicU32) } }
+    fn bytes(&self, o: usize, n: usize) -> Vec<u8> { assert!(o + n <= self.1); (o..o + n).map(|i| unsafe { self.0.add(i).read_volatile() }).collect() }
+}
+impl Drop for Map { fn drop(&mut self) { unsafe { munmap(self.0 as *mut c_void, self.1); } } }
+
+/// PACKET_RX_RING with TPACKET_V2: 8 frames of 2048 bytes in 4 blocks.
+fn ring_v2(n: &Net, c: &mut Check) {
+    let tx = Sock::on(RAW, 0, n.a);
+    let rx = Sock::on(RAW, TEST, n.b);
+    let mut h = [1u32];
+    let mut l = 4u32;
+    unsafe { getsockopt(rx.0, SOL_PACKET, 11, h.as_mut_ptr() as *mut c_void, &mut l); }
+    c.eq("PACKET_HDRLEN", h, [32]);
+    c.eq("version 9", rx.set(SOL_PACKET, 10, &9i32), -EINVAL);
+    c.eq("version", rx.set(SOL_PACKET, 10, &1i32), 0);
+    c.eq("mmap without a ring", Map::try_new(&rx, 16384).err(), Some(-EINVAL));
+    for (what, r) in [("block size", [4000u32, 4, 2000, 8]), ("frame size", [4096, 4, 2040, 8]), ("small frames", [4096, 4, 48, 340]), ("frames", [4096, 4, 2048, 9])] {
+        c.eq(what, rx.set(SOL_PACKET, 5, &r), -EINVAL);
+    }
+    let req = [4096u32, 4, 2048, 8];
+    c.eq("ring", rx.set(SOL_PACKET, 5, &req), 0);
+    c.eq("second ring", rx.set(SOL_PACKET, 5, &req), -EBUSY);
+    c.eq("version with a ring", rx.set(SOL_PACKET, 10, &2i32), -EBUSY);
+    c.eq("wrong length", Map::try_new(&rx, 8192).err(), Some(-EINVAL));
+    let m = match Map::try_new(&rx, 16384) { Ok(m) => m, Err(e) => { c.eq("mmap", e, 0); return; } };
+    c.eq("poll, empty", rx.poll(0), 0);
+    // More than there is room for; the ring starts at its first frame.
+    let f = |i: u8| frame(n.mb, n.ma, TEST, &vec![i; 100 + i as usize]);
+    for i in 0..12 { tx.send(&f(i), None); }
+    let mut st = [0, 0];
+    let t0 = Instant::now();
+    while st[0] < 12 && t0.elapsed() < Duration::from_secs(5) {
+        let s = rx.get::<2>(SOL_PACKET, 6).unwrap_or([99, 0]);
+        st = [st[0] + s[0], st[1] + s[1]];
+    }
+    c.eq("statistics", st, [12, 4]);
+    c.eq("poll", rx.poll(5000), 1);
+    for i in 0..8usize {
+        let (o, want) = (i * 2048, f(i as u8));
+        c.eq("tp_status", m.status(o).load(SeqCst) & 1, 1);
+        c.eq("tp_len, tp_snaplen", (m.u32(o + 4) as usize, m.u32(o + 8) as usize), (want.len(), want.len()));
+        c.eq("tp_mac, tp_net", (m.u16(o + 12), m.u16(o + 14)), (66, 80));
+        c.eq("frame", m.bytes(o + 66, want.len()) == want, true);
+        c.eq("sockaddr_ll", (m.u16(o + 32), m.u32(o + 36), m.bytes(o + 44, 6)), (AF_PACKET as usize, n.b, n.ma.to_vec()));
+        m.status(o).store(0, SeqCst);
+    }
+    c.eq("poll, read", rx.poll(0), 0);
+    tx.send(&f(50), None);
+    c.eq("poll, next", rx.poll(5000), 1);
+    c.eq("next", m.bytes(66, 164) == f(50), true);
+    c.eq("drop while mapped", rx.set(SOL_PACKET, 5, &[0u32; 4]), -EBUSY);
+    drop(m);
+    c.eq("drop", rx.set(SOL_PACKET, 5, &[0u32; 4]), 0);
+    tx.send(&f(3), None);
+    c.eq("recv again", rx.recv().map(|x| x.0), Ok(f(3)));
+    // A mapping outlives its socket.
+    c.eq("ring again", rx.set(SOL_PACKET, 5, &req), 0);
+    if let Ok(m) = Map::try_new(&rx, 16384) {
+        tx.send(&f(9), None);
+        rx.poll(5000);
+        drop(rx);
+        c.eq("after close", m.bytes(66, 123) == f(9), true);
+    } else { c.ok("mmap again", false); }
+}
+
+/// PACKET_RX_RING with TPACKET_V3: 4 blocks of 8 KB, closed when they are full or after 40 ms.
+fn ring_v3(n: &Net, c: &mut Check) {
+    const BLOCK: usize = 8192;
+    let tx = Sock::on(RAW, 0, n.a);
+    let rx = Sock::on(RAW, TEST, n.b);
+    c.eq("version", rx.set(SOL_PACKET, 10, &2i32), 0);
+    c.eq("ring", rx.set(SOL_PACKET, 5, &[BLOCK as u32, 4, 2048, 16, 40, 0, 0]), 0);
+    let m = match Map::try_new(&rx, BLOCK * 4) { Ok(m) => m, Err(e) => { c.eq("mmap", e, 0); return; } };
+    let f = |i: u32| frame(n.mb, n.ma, TEST, &[&i.to_ne_bytes()[..], &[7; 900]].concat());
+    let number = |d: &[u8]| u32::from_ne_bytes(d[14..18].try_into().unwrap());
+    // The next block's packets.
+    let (mut at, mut seq) = (0, 0u32);
+    let mut block = |c: &mut Check, ms: u64| -> Option<(u32, Vec<Vec<u8>>)> {
+        let o = at * BLOCK;
+        let t0 = Instant::now();
+        while m.status(o + 8).load(SeqCst) & 1 == 0 {
+            if t0.elapsed() > Duration::from_millis(ms) { return None; }
+            rx.poll(20);
+        }
+        let st = m.status(o + 8).load(SeqCst);
+        c.eq("version, offset_to_priv", (m.u32(o), m.u32(o + 4)), (2, 48));
+        c.ok("seq_num", m.u32(o + 24) == seq + 1);
+        seq = m.u32(o + 24);
+        let mut v = Vec::new();
+        let mut p = o + m.u32(o + 16) as usize;
+        for i in 0..m.u32(o + 12) {
+            c.eq("tp_mac, tp_net", (m.u16(p + 24), m.u16(p + 26)), (82, 96));
+            v.push(m.bytes(p + 82, m.u32(p + 12) as usize));
+            let next = m.u32(p) as usize;
+            c.eq("last packet", next == 0, i + 1 == m.u32(o + 12));
+            p += next;
+        }
+        m.status(o + 8).store(0, SeqCst);
+        at = (at + 1) % 4;
+        Some((st, v))
+    };
+    for i in 0..3 { tx.send(&f(i), None); }
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        let Some((st, v)) = block(c, 5000) else { break };
+        c.eq("closed by its time", st & 0x20, 0x20);
+        got.extend(v);
+    }
+    c.eq("packets", got == [f(0), f(1), f(2)], true);
+    // Too many: what is kept is the beginning, and the ring goes on once it is read.
+    let _ = rx.get::<3>(SOL_PACKET, 6);
+    for i in 0..100 { tx.send(&f(i), None); }
+    let mut st = [0; 3];
+    let t0 = Instant::now();
+    while st[0] < 100 && t0.elapsed() < Duration::from_secs(5) {
+        let s = rx.get::<3>(SOL_PACKET, 6).unwrap_or([999, 0, 0]);
+        st = [st[0] + s[0], st[1] + s[1], st[2] + s[2]];
+    }
+    c.eq("counted", st[0], 100);
+    c.ok("dropped, frozen", st[1] > 0 && st[2] > 0);
+    let mut got = Vec::new();
+    while let Some((_, v)) = block(c, 300) { got.extend(v); }
+    c.eq("kept", got.len() as u32, 100 - st[1]);
+    c.ok("order", got.iter().enumerate().all(|(i, d)| *d == f(i as u32)));
+    tx.send(&f(500), None);
+    let next = block(c, 5000).map(|(_, v)| v.iter().map(|d| number(d)).collect::<Vec<_>>());
+    c.eq("goes on", next, Some(vec![500]));
+}
+
 /// A program that waits in recv or poll is woken.
 fn wakes(n: &Net, c: &mut Check) {
     let tx = Sock::on(RAW, 0, n.a);
@@ -679,7 +820,7 @@ fn main() {
     };
     let tests: &[(&str, fn(&Net, &mut Check))] = &[
         ("raw", raw), ("dgram", dgram), ("directions", directions), ("lengths", lengths), ("filter", filter),
-        ("statistics", statistics), ("errors", errors), ("membership", membership), ("control", control), ("wakes", wakes),
+        ("statistics", statistics), ("errors", errors), ("membership", membership), ("control", control), ("ring_v2", ring_v2), ("ring_v3", ring_v3), ("wakes", wakes),
         ("down", down), ("loopback", loopback), ("arp", arp), ("namespaces", namespaces), ("proc", proc_file), ("churn", churn),
         ("removed", removed),
     ];

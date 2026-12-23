@@ -12,7 +12,8 @@ pub(crate) mod shard;
 pub mod pollwake;
 pub mod rtnetlink;
 mod nlsock;
-mod packet;
+pub mod packet;
+mod pktring;
 mod nfnl;
 mod iface;
 mod ip6;
@@ -4721,7 +4722,7 @@ pub fn net_daemon() -> ! {
         let cadence_ns: u64 = if active { NET_CADENCE_NS.load(Ordering::Relaxed) }
             else if irq_driven { IDLE_CAP_NS }
             else { 10_000_000 };
-        if let Some(ns) = igmp3::next_due(now).into_iter().chain(mld2::next_due(now)).min() {
+        if let Some(ns) = igmp3::next_due(now).into_iter().chain(mld2::next_due(now)).chain(packet::next_due(now)).min() {
             let d = smoltcp::time::Duration::from_micros(ns.max(1_000_000) / 1000);
             next_poll = Some(next_poll.map_or(d, |n| n.min(d)));
         }

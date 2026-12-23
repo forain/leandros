@@ -3177,7 +3177,7 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     // VM_MAYWRITE): mprotect(PROT_WRITE) on it is EACCES, whatever the file system.
     let bars = MmapBars {
         exec: noexec_file,
-        write: flags & 0x01 != 0 && !file.is_none()
+        write: flags & 0x01 != 0 && !file.is_none() && !matches!(file.kind(), Some(vfs::VnodeKind::SockAlias { .. }))
             && (file.open_flags() & 3 == 0 || (prot & 2 == 0 && shared_write_sealed(file.kind()))),
     };
     let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, file, bars, &mut tr);
@@ -3410,12 +3410,21 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
     }
     // Set from slot 1 of the device's 0x1007 reply; see MMAP_HINT_UNCACHED.
     let mut dev_uncached = false;
-    let mut v4l2_pins: Option<Vec<usize>> = None;
+    // Frames with a reference for this mapping already.
+    let mut own_pins: Option<Vec<usize>> = None;
+    // A packet socket: its receive ring.
+    if let Some(vfs::VnodeKind::SockAlias { sock }) = kind {
+        match net_server::packet::mmap(pid, sock, off, len) {
+            Some(Ok(f)) => { phys_addr = f[0]; own_pins = Some(f); }
+            Some(Err(e)) => return e,
+            None => {}
+        }
+    }
     // /dev/video0: the V4L2 layer hands out its frame buffers directly.
     if let Some(vfs::VnodeKind::DynamicDevice { port, dev_id, open_id }) = kind {
         if vfs::dynamic_device_major(port, dev_id) == Some(v4l2::VIDEO_MAJOR) {
             match v4l2::mmap_frames(dev_id, open_id, off, len) {
-                Ok(f) => { phys_addr = f[0]; v4l2_pins = Some(f); }
+                Ok(f) => { phys_addr = f[0]; own_pins = Some(f); }
                 Err(e) => return e,
             }
         }
@@ -3523,7 +3532,7 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         // framebuffer, host-visible window, GPU apertures) keep the plain
         // device mapping. Asked before the AS hold (the BO maps are never
         // taken under it).
-        let pinned = v4l2_pins.take().or_else(|| match kind {
+        let pinned = own_pins.take().or_else(|| match kind {
             Some(vfs::VnodeKind::DynamicDevice { open_id, .. }) =>
                 drivers::drm_device_interface::mmap_pin_frames(phys_addr, len, open_id as u32),
             _ => None,

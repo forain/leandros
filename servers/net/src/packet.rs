@@ -12,6 +12,7 @@
 //! under it.
 
 use super::*;
+use crate::pktring::{self, Put, Ring};
 use crate::tunbe::Xmit;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -98,6 +99,11 @@ struct PktSock {
     /// SO_TIMESTAMP (1) or SO_TIMESTAMPNS (2).
     stamp: u8,
     members: Vec<Member>,
+    /// PACKET_VERSION and PACKET_RESERVE, for the next ring.
+    version: u32,
+    reserve: u32,
+    /// With a ring, packets go there and not to `q`.
+    ring: Option<Ring>,
     /// Counts what makes the socket readable: the poll edge sequence.
     gen: u64,
     /// Its pollers have a wake to come.
@@ -133,7 +139,7 @@ pub(crate) fn create(ofd: u32, pid: u32, ns: u16, raw: bool, proto_be: u16) -> b
     let s = PktSock {
         ofd, ns: sched::ns::NsRef::get(ns), raw, uid: sched::euid_of(pid), proto: u16::from_be(proto_be), ifindex: 0, up: true, err: 0,
         filter: None, filter_locked: false, q: VecDeque::new(), bytes: 0, limit: RCVBUF, packets: 0, drops: 0,
-        auxdata: false, ignore_outgoing: false, stamp: 0, members: Vec::new(), gen: 0, moved: false,
+        auxdata: false, ignore_outgoing: false, stamp: 0, members: Vec::new(), version: 0, reserve: 0, ring: None, gen: 0, moved: false,
     };
     let mut v = SOCKS.lock();
     if v.try_reserve(1).is_err() { drop(v); return false; }
@@ -166,7 +172,7 @@ pub(crate) fn of(pid: u32, fd: usize) -> Option<u32> {
 
 /// (readable, pending error, edge sequence) for poll.
 pub(crate) fn poll_state(ofd: u32) -> (bool, bool, u64) {
-    with(ofd, |s| (!s.q.is_empty() || s.err != 0, s.err != 0, s.gen)).unwrap_or((false, false, 0))
+    with(ofd, |s| (!s.q.is_empty() || s.err != 0 || s.ring.as_ref().is_some_and(|r| r.readable()), s.err != 0, s.gen)).unwrap_or((false, false, 0))
 }
 
 /// FIONREAD: the length of the next packet.
@@ -207,6 +213,19 @@ fn tap_from(at: &At, frame: &[u8], out: bool, skip: u32) {
             keep = keep.min(sockfilter::run(f, &pkt) as usize);
             if keep == 0 { continue; }
         }
+        let mut src = [0u8; 6];
+        if !ll.is_empty() { src.copy_from_slice(&ll[6..12]); }
+        let halen = if ll.is_empty() { 0 } else { 6 };
+        if ts == 0 { ts = sched::realtime_ns(); }
+        if let Some(r) = s.ring.as_mut() {
+            let sll = sll(proto, at.ifindex, at.hat.arphrd(), pkttype, halen, src);
+            let wake = match r.put(&pktring::Frame { l2, net, keep, status: status(at.hat.arphrd()), ts, sll }, s.drops != 0) {
+                Put::Stored { wake } => { s.packets = s.packets.wrapping_add(1); wake }
+                Put::Full { wake } => { s.drops = s.drops.wrapping_add(1); wake }
+            };
+            if wake { s.gen += 1; s.moved = true; hit = true; }
+            continue;
+        }
         let mut data = Vec::new();
         if s.bytes >= s.limit || data.try_reserve_exact(keep).is_err() || s.q.try_reserve(1).is_err() {
             s.drops = s.drops.wrapping_add(1);
@@ -215,13 +234,10 @@ fn tap_from(at: &At, frame: &[u8], out: bool, skip: u32) {
         let k = keep.min(l2.len());
         data.extend_from_slice(&l2[..k]);
         data.extend_from_slice(&net[..keep - k]);
-        if ts == 0 { ts = sched::realtime_ns(); }
-        let mut src = [0u8; 6];
-        if !ll.is_empty() { src.copy_from_slice(&ll[6..12]); }
         s.bytes += keep + OVERHEAD;
         s.packets = s.packets.wrapping_add(1);
         s.q.push_back(Pkt { data, wire: (l2.len() + net.len()) as u32, net: k as u16, proto, ifindex: at.ifindex, hatype: at.hat.arphrd(),
-                            pkttype, halen: if ll.is_empty() { 0 } else { 6 }, src, ts });
+                            pkttype, halen, src, ts });
         s.gen += 1;
         s.moved = true;
         hit = true;
@@ -279,6 +295,11 @@ pub(crate) fn daemon_pass() {
             if was_up && !up { s.err = 100; s.gen += 1; s.moved = true; MOVED.store(true, Ordering::Release); }
         });
     }
+    let now = sched::monotonic_ns();
+    for s in SOCKS.lock().iter_mut() {
+        let losing = s.drops != 0;
+        if s.ring.as_mut().is_some_and(|r| r.expire(now, losing)) { s.gen += 1; s.moved = true; MOVED.store(true, Ordering::Release); }
+    }
     if !MOVED.swap(false, Ordering::AcqRel) { return; }
     loop {
         let mut keys = [0u64; 16];
@@ -291,6 +312,12 @@ pub(crate) fn daemon_pass() {
         for &k in &keys[..n] { sched::wake_poll_key(k); }
         if n < keys.len() { return; }
     }
+}
+
+/// Nanoseconds until a ring's open block has to be closed.
+pub(crate) fn next_due(now: u64) -> Option<u64> {
+    if OPEN.load(Ordering::Acquire) == 0 { return None; }
+    SOCKS.lock().iter().filter_map(|s| s.ring.as_ref()?.due()).min().map(|d| d.saturating_sub(now))
 }
 
 /// Give the frames that wait for `nif` to it; while it is down they are dropped.
@@ -548,7 +575,7 @@ pub(crate) fn recv_msg(ofd: u32, msghdr_ptr: usize, flags: usize, syn: Option<(u
         if aux {
             // struct tpacket_auxdata: status, len, snaplen, mac, net, vlan_tci, vlan_tpid. A VLAN tag stays in the frame.
             let mut b = [0u8; 20];
-            b[0..4].copy_from_slice(&status(&p).to_ne_bytes());
+            b[0..4].copy_from_slice(&status(p.hatype).to_ne_bytes());
             b[4..8].copy_from_slice(&p.wire.to_ne_bytes());
             b[8..12].copy_from_slice(&(p.data.len() as u32).to_ne_bytes());
             b[14..16].copy_from_slice(&p.net.to_ne_bytes());
@@ -560,8 +587,8 @@ pub(crate) fn recv_msg(ofd: u32, msghdr_ptr: usize, flags: usize, syn: Option<(u
     match run() { Ok(n) => val_reply(n as u64), Err(e) => err_reply(e) }
 }
 
-/// tp_status of `p`: for the user (1); the checksums of loopback packets are not filled in (8).
-fn status(p: &Pkt) -> u32 { 1 | if p.hatype == ARPHRD_LOOPBACK { 8 } else { 0 } }
+/// tp_status of a packet: for the user (1); the checksums of loopback packets are not filled in (8).
+fn status(hatype: u16) -> u32 { 1 | if hatype == ARPHRD_LOOPBACK { 8 } else { 0 } }
 
 /// Control messages for the caller's buffer.
 struct Control { ptr: usize, room: usize, used: usize, cut: bool }
@@ -582,10 +609,14 @@ impl Control {
 
 const PACKET_ADD_MEMBERSHIP: usize = 1;
 const PACKET_DROP_MEMBERSHIP: usize = 2;
+const PACKET_RX_RING: usize = 5;
 const PACKET_STATISTICS: usize = 6;
 const PACKET_COPY_THRESH: usize = 7;
 const PACKET_AUXDATA: usize = 8;
 const PACKET_ORIGDEV: usize = 9;
+const PACKET_VERSION: usize = 10;
+const PACKET_HDRLEN: usize = 11;
+const PACKET_RESERVE: usize = 12;
 const PACKET_QDISC_BYPASS: usize = 20;
 const PACKET_IGNORE_OUTGOING: usize = 23;
 const SO_RCVBUF: usize = 8;
@@ -606,6 +637,19 @@ pub(crate) fn setsockopt(ofd: u32, pid: u32, level: usize, name: usize, ptr: usi
             PACKET_ADD_MEMBERSHIP | PACKET_DROP_MEMBERSHIP => membership(ofd, name == PACKET_ADD_MEMBERSHIP, ptr, len),
             PACKET_AUXDATA => int().map(|v| { with(ofd, |s| s.auxdata = v != 0); }),
             PACKET_IGNORE_OUTGOING => int().and_then(|v| if v & !1 != 0 { Err(-22) } else { with(ofd, |s| s.ignore_outgoing = v != 0); Ok(()) }),
+            PACKET_RX_RING => {
+                // A killed task runs on until every page has an owner.
+                sched::ksync::must_finish_begin();
+                let r = set_ring(ofd, ptr, len);
+                sched::ksync::must_finish_end();
+                r
+            }
+            PACKET_VERSION | PACKET_RESERVE => int().and_then(|v| with(ofd, |s| {
+                if v < 0 || name == PACKET_VERSION && v as u32 > pktring::V3 { return Err(-22); }
+                if s.ring.is_some() { return Err(-16); } // EBUSY
+                if name == PACKET_VERSION { s.version = v as u32; } else { s.reserve = v as u32; }
+                Ok(())
+            }).unwrap_or(Err(-9))),
             // Without a meaning here: no copy to a second queue, no bonded interfaces, no queueing discipline.
             PACKET_COPY_THRESH | PACKET_ORIGDEV | PACKET_QDISC_BYPASS => int().map(|_| ()),
             _ => Err(-ENOPROTOOPT),
@@ -656,6 +700,37 @@ fn attach(ofd: u32, ptr: usize, len: usize) -> Result<(), i32> {
     r.unwrap_or(Err(-9))
 }
 
+/// PACKET_RX_RING: a new ring instead of none, or none (no blocks) instead of the present one, unless it is mapped.
+fn set_ring(ofd: u32, ptr: usize, len: usize) -> Result<(), i32> {
+    let (version, reserve, have, mapped) = with(ofd, |s| (s.version, s.reserve, s.ring.is_some(), s.ring.as_ref().is_some_and(|r| r.mapped()))).ok_or(-9)?;
+    let size = if version == pktring::V3 { 28 } else { 16 };
+    if len < size { return Err(-22); }
+    let mut b = [0u8; 28];
+    if !ucopy_in(&mut b[..size], ptr) { return Err(-14); }
+    let w = |i: usize| u32::from_ne_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+    let r = pktring::Req { block_size: w(0), block_nr: w(1), frame_size: w(2), frame_nr: w(3), tov: w(4), private: w(5) };
+    if mapped || have && r.block_nr != 0 { return Err(-16); }
+    let mut new = if r.block_nr != 0 { Some(Ring::new(version, reserve, &r)?) } else if r.frame_nr != 0 { return Err(-22) } else { None };
+    let mut q = VecDeque::new();
+    // What it replaces is freed after the lock.
+    let r = with(ofd, |s| {
+        // Another thread may have been here meanwhile.
+        if s.version != version || s.reserve != reserve || s.ring.as_ref().is_some_and(|r| new.is_some() || r.mapped()) { return Err(-16); }
+        core::mem::swap(&mut s.ring, &mut new);
+        core::mem::swap(&mut s.q, &mut q);
+        s.bytes = 0;
+        Ok(())
+    });
+    drop((new, q));
+    r.unwrap_or(Err(-9))
+}
+
+/// mmap of socket `fd` of `pid`: the pages of its ring, each with a reference for the mapping. `None`: no packet socket.
+pub fn mmap(pid: u32, fd: usize, off: usize, len: usize) -> Option<Result<Vec<usize>, isize>> {
+    let ofd = of(pid, fd)?;
+    with(ofd, |s| match &s.ring { Some(r) if off == 0 => r.pin(len), _ => Err(-22) })
+}
+
 /// `struct packet_mreq { int ifindex; unsigned short type, alen; unsigned char address[8]; }`. The interfaces take
 /// every multicast frame already, and none has a promiscuous mode to switch on: a membership is only kept.
 fn membership(ofd: u32, add: bool, ptr: usize, len: usize) -> Result<(), i32> {
@@ -688,15 +763,23 @@ fn membership(ofd: u32, add: bool, ptr: usize, len: usize) -> Result<(), i32> {
 
 /// `None`: an option every socket has, which the caller handles.
 pub(crate) fn getsockopt(ofd: u32, level: usize, name: usize, ptr: usize, len_ptr: usize) -> Option<Message> {
-    let int = |v: Option<u32>| v.map(|v| ([v, 0], 4)).ok_or(-9);
-    let r: Result<([u32; 2], usize), i32> = if level == SOL_PACKET {
+    let int = |v: Option<u32>| v.map(|v| ([v, 0, 0], 4)).ok_or(-9);
+    let r: Result<([u32; 3], usize), i32> = if level == SOL_PACKET {
         match name {
-            // Reading them clears them. The packets include the dropped ones.
+            // Reading them clears them. The packets include the dropped ones. V3 also counts how often the ring stood still.
             PACKET_STATISTICS => with(ofd, |s| {
-                let r = [s.packets.wrapping_add(s.drops), s.drops];
+                let r = [s.packets.wrapping_add(s.drops), s.drops, s.ring.as_mut().map_or(0, |r| r.take_freezes())];
                 s.packets = 0; s.drops = 0;
-                (r, 8)
+                (r, if s.version == pktring::V3 { 12 } else { 8 })
             }).ok_or(-9),
+            PACKET_VERSION => int(with(ofd, |s| s.version)),
+            PACKET_RESERVE => int(with(ofd, |s| s.reserve)),
+            // Asked with a version in the buffer.
+            PACKET_HDRLEN => match (read_user::<i32>(len_ptr), read_user::<u32>(ptr)) {
+                (Some(l), _) if l < 4 => Err(-22),
+                (Some(_), Some(v)) => pktring::header_len(v).map(|n| ([n, 0, 0], 4)).ok_or(-22),
+                _ => Err(-14),
+            },
             PACKET_AUXDATA => int(with(ofd, |s| s.auxdata as u32)),
             PACKET_IGNORE_OUTGOING => int(with(ofd, |s| s.ignore_outgoing as u32)),
             PACKET_ORIGDEV | PACKET_QDISC_BYPASS => int(Some(0)),
@@ -716,9 +799,8 @@ pub(crate) fn getsockopt(ofd: u32, level: usize, name: usize, ptr: usize, len_pt
     let r = r.and_then(|(v, size)| {
         let cap = read_user::<i32>(len_ptr).ok_or(-14)?;
         if cap < 0 { return Err(-22); }
-        let mut b = [0u8; 8];
-        b[..4].copy_from_slice(&v[0].to_ne_bytes());
-        b[4..].copy_from_slice(&v[1].to_ne_bytes());
+        let mut b = [0u8; 12];
+        for (d, v) in b.chunks_exact_mut(4).zip(v) { d.copy_from_slice(&v.to_ne_bytes()); }
         let n = size.min(cap as usize);
         if !ucopy_out(ptr, &b[..n]) || !wr_user(len_ptr, n as u32) { return Err(-14); }
         Ok(())
