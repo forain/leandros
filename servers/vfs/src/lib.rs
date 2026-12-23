@@ -13866,7 +13866,12 @@ pub fn copy_fd_table(src_pid: u32, dst_key: u32, owner: u32) -> bool {
 pub fn rekey_table(from: u32, to: u32) {
     let t = FD_TABLES.lock().map.remove(&from);
     let Some(t) = t else { return };
-    t.lock().pid = to;
+    {
+        let mut g = t.lock();
+        // A table that was its own owner so far (a spare copy) goes to the process.
+        if g.owner == from && from & sched::fdkey::FD_KEY_PRIVATE != 0 { g.owner = to; }
+        g.pid = to;
+    }
     let stale = FD_TABLES.lock().map.insert(to, t);
     if let Some(stale) = stale { stale.lock().dead = true; }
 }

@@ -64,6 +64,16 @@ pub fn set(tid: u32, key: u32, tgid: u32) -> bool {
     put(tid, key, tgid)
 }
 
+/// [`set`] for a thread that may have a table here already: that one's key (0: none) and whether nobody names it any more.
+/// None: the registry is full.
+pub fn replace(tid: u32, key: u32, tgid: u32) -> Option<(u32, bool)> {
+    let _g = WRITE.lock();
+    let named = |k: u32| TID_KEY.iter().any(|s| { let w = s.load(Ordering::Relaxed); w != 0 && w as u32 == k });
+    let old = override_of(tid).unwrap_or(0);
+    if !put(tid, key, tgid) { return None; }
+    Some((old, old != 0 && !named(old)))
+}
+
 /// Forget `tid`'s private table. `Some((key, tgid, last))`: `last` = no other
 /// thread still uses `key`.
 pub fn drop(tid: u32) -> Option<(u32, u32, bool)> {

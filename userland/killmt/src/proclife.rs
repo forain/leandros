@@ -891,9 +891,18 @@ fn exec_state(iters: usize) -> Result<String, String> {
 const CLONE_FILES: u64 = 0x400;
 #[cfg(target_arch = "x86_64")]  const SYS_CLONE: u64 = 56;
 #[cfg(target_arch = "aarch64")] const SYS_CLONE: u64 = 220;
-const OWN_TABLE: [&str; 6] = ["SIGKILL", "exit_group by the leader", "execve by the leader",
+const OWN_TABLE: [&str; 8] = ["SIGKILL", "exit_group by the leader", "execve by the leader",
                               "execve by the thread with its own table", "execve while the leader has its own table",
-                              "execve by such a thread while a CLONE_FILES child has the other table"];
+                              "execve by such a thread while a CLONE_FILES child has the other table",
+                              "execve by such a thread while a CLONE_FILES child that shares its table ends",
+                              "execve by the leader while a CLONE_FILES child ends"];
+
+/// A CLONE_FILES child that ends some time in the next 3 ms, so around the execve of its parent.
+fn short_sharer(res: i32) {
+    let c = unsafe { syscall4(SYS_CLONE, CLONE_FILES | 17 /* SIGCHLD */, 0, 0, 0) };
+    if c == 0 { unsafe { spin_for(Duration::from_micros(getpid() as u64 * 37 % 3000)); _exit(0) } }
+    if c < 0 { say(res, "clone failed "); }
+}
 
 /// `--own-table keep gone res`: the image own_table's child execs. It writes to `keep`, which its table must have, checks
 /// that the number `gone` names nothing, and lives until it is killed.
@@ -934,7 +943,7 @@ fn own_table_child(variant: usize, own: i32, rest: i32, res: i32, go: i32) -> ! 
         st.fetch_add(1, Ordering::SeqCst);
         while st.load(Ordering::SeqCst) < 2 { std::hint::spin_loop(); }
         spin_for(Duration::from_millis(1));
-        match variant { 3 | 5 => own_table_exec(own, rest, res), 4 => own_table_exec(rest, own, res), _ => spin_forever() }
+        match variant { 3 | 5 => own_table_exec(own, rest, res), 6 => { short_sharer(res); own_table_exec(own, rest, res) } 4 => own_table_exec(rest, own, res), _ => spin_forever() }
     });
     if leader_has {
         split();
@@ -958,6 +967,7 @@ fn own_table_child(variant: usize, own: i32, rest: i32, res: i32, go: i32) -> ! 
         0 => { say(res, "up"); unsafe { close(res); } spin_forever() }
         1 => { unsafe { syscall1(nr::EXIT_GROUP, 0); } }
         2 => own_table_exec(rest, own, res),
+        7 => { short_sharer(res); own_table_exec(rest, own, res) }
         _ => {}
     }
     spin_forever()
@@ -989,7 +999,7 @@ fn own_table(iters: usize) -> Result<String, String> {
         if variant == 0 { unsafe { kill(pid, SIGKILL); } }
         if variant == 5 { unsafe { write(go[1], b"g".as_ptr(), 1); } }
         // The new image holds one of the two, and has written to it.
-        let (held, closed) = match variant { 3 | 5 => (Some(own[0]), rest[0]), 2 | 4 => (Some(rest[0]), own[0]), _ => (None, own[0]) };
+        let (held, closed) = match variant { 3 | 5 | 6 => (Some(own[0]), rest[0]), 2 | 4 | 7 => (Some(rest[0]), own[0]), _ => (None, own[0]) };
         let (text, eof) = drain(closed, Duration::from_secs(10));
         let kept = held.map_or(true, |fd| { let mut b = 0u8; unsafe { read(fd, &mut b, 1) == 1 && b == b'K' } });
         if variant >= 2 { unsafe { kill(pid, SIGKILL); } }
