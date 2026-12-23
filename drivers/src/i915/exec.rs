@@ -88,6 +88,10 @@ const KERNEL: Key = (0, u32::MAX, 0);
 /// every later render batch drew nothing and blitted nothing (boot 16,
 /// i915gltest comp-*: the first batch rendered, everything after the first
 /// glFinish — which flushes the compute batch — read back zeros).
+///
+/// Above the slot (8 bits) stands how often the engine map was set: new logical
+/// contexts then, while the old ones may still have requests to run. A key is
+/// never used again after its `release`.
 pub(super) type Key = (u32, u32, u32);
 
 /// A request that left the engine: `guilty` is set when it hung.
@@ -173,8 +177,6 @@ pub(super) fn admit(eng: usize, key: Key, uid: u32, ring_size: u32) -> Result<()
             let mut g = CORE.lock();
             if !LEDGER.lock().admit(eng, key, uid, kib, total) { return Err(12); }
             let Some(c) = g.as_mut() else { return Ok(()) };
-            // In use again after its engine map was set anew: it stays.
-            c.eng[eng].dead.remove(&key);
             if c.lrc(eng, key, ring, 0).is_ok() { return Ok(()); }
             if !c.busy(eng, key) { LEDGER.lock().put(eng, key); }
         }
