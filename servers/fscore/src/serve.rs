@@ -303,9 +303,10 @@ struct OFile { ino: u64, dir: bool, pos: u64, path: Vec<u8>, fh: Fh, flags: u64,
 /// The owner of the inode, or CAP_FOWNER over it: who may read without a trace (O_NOATIME, Linux `inode_owner_or_capable`).
 fn owns(c: &xattr::Cred, v: &IView) -> bool { c.euid == v.attr.uid || c.cap_inode(xattr::CAP_FOWNER, v.attr.uid, v.attr.gid) }
 
-/// Is `path` what `open_tmpfile` put down for the unnamed inode `ino`, `<dir>/#tmpfile:<ino>`?
+/// Is `path` what `open_tmpfile` put down for the unnamed inode `ino`, `<dir>/#tmpfile:<ino>` (with an "x" after it: never to be named)?
 fn unnamed_path(ino: u64, path: &[u8]) -> bool {
     path.rsplit(|&b| b == b'/').next().and_then(|n| n.strip_prefix(b"#tmpfile:".as_slice()))
+        .map(|n| n.strip_suffix(mutate::TMPFILE_EXCL).unwrap_or(n))
         .and_then(|n| core::str::from_utf8(n).ok()).and_then(|n| n.parse::<u64>().ok()) == Some(ino)
 }
 

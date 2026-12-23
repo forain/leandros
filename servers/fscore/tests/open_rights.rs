@@ -160,3 +160,18 @@ fn sticky_directory_keeps_a_new_file() {
         assert_eq!(lost, 0, "of {made} files");
     });
 }
+
+/// O_TMPFILE with O_EXCL: no descriptor of the file gives it a name, but it opens again.
+#[test]
+fn exclusive_unnamed_file_is_never_named() {
+    let (fs, sv) = mount();
+    let (d, to) = (p("/mnt/pub"), p("/mnt/pub/named"));
+    let fd = call(&sv, 1, VFS_OPEN, &[d.as_ptr() as u64, O_TMPFILE | O_RDWR | 0o200, 0o600]);
+    assert!(fd >= 0 && sv.is_unnamed(fd as u64));
+    let again = sv.reopen_fid(&Users, fd as u64, O_RDWR, 1).unwrap();
+    assert!(again >= 0);
+    for f in [fd, again] {
+        assert_eq!(call(&sv, 1, VFS_LINK, &[to.as_ptr() as u64, to.as_ptr() as u64, f as u64 + 1]), -2);
+    }
+    assert!(ino_of(&fs, &[b"pub", b"named"]).is_none());
+}

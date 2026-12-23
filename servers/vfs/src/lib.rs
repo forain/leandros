@@ -14910,7 +14910,7 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
         if e.flags & O_NOATIME == 0 {
             let mut st = [0u64; STAT_SIZE.div_ceil(8)];
             let at = st.as_mut_ptr() as usize;
-            let r = handle_fstat_inner(pid, fd, at, &mut None);
+            let r = handle_fstat_inner(e.kind, at, &mut None);
             if reply_val(&r) < 0 { return r; }
             let (uid, gid) = read_stat_owner(at);
             if !noatime_ok(&cred_of(pid), &xattr::FileMeta { mode: 0, uid, gid }) { return err_reply(-1); } // EPERM
