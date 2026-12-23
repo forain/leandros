@@ -8,7 +8,7 @@
 # Holds lock3.sh laptop for the whole session. No screenshots.
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-LOCK=/home/forain/code/leandros-artifacts/orch/box/lock3.sh
+LOCK=${LOCK3:-${LEANDROS_ARTIFACTS:-$HOME/code/leandros-artifacts}/orch/box/lock3.sh}
 CREDS=${1:?usage: laptop-ffcheck.sh CREDENTIALS_FILE [WAIT_SECS]}
 WAIT=${2:-150}
 if [ -z "${LAPFF_LOCKED:-}" ]; then LAPFF_LOCKED=1 exec bash "$LOCK" laptop bash "$0" "$@"; fi
