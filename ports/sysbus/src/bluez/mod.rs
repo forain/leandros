@@ -14,6 +14,7 @@
 //! Mapping: StartDiscovery = btd SCAN in 30 s rounds until StopDiscovery
 //! (Discovering stays true across rounds: bluer ends its stream on false);
 //! Pair = btd PAIR (SSP just-works; agents are accepted, never called);
+//! Connect on an unpaired input device pairs it first, as BlueZ does;
 //! Connect on an input device = the bthid hook (see `hid_hook`), otherwise an
 //! SDP channel held open until Disconnect; Disconnect = btd DISCONNECT;
 //! RemoveDevice = btd REMOVE (forgets the link key). State is re-read from btd
@@ -139,6 +140,8 @@ pub struct Dev {
     pub blocked: bool,
     pub le: bool,
     pub random: bool,
+    /// It did not accept the stored link key: it must be removed and paired again.
+    pub key_rejected: bool,
     pub seen: Instant,
 }
 
@@ -230,6 +233,7 @@ impl Model {
             blocked: false,
             le: false,
             random: false,
+            key_rejected: false,
             seen: now,
         });
         if !d.name.is_empty() {
@@ -246,6 +250,7 @@ impl Model {
         e.connected = d.flags & bt_host::api::dev_flags::CONNECTED != 0;
         e.le = d.flags & bt_host::api::dev_flags::LE != 0;
         e.random = d.flags & bt_host::api::dev_flags::LE_RANDOM != 0;
+        e.key_rejected = d.flags & bt_host::api::dev_flags::KEY_REJECTED != 0;
         if from_scan {
             e.seen = now;
             if d.rssi != 0 {
@@ -389,13 +394,19 @@ pub fn hid_hook(a: &Addr) -> bool {
     }
 }
 
-/// Polls btd until `a` reports connected (or not), up to `secs`.
+/// Polls btd until `a` reports connected (or not), up to `secs`. Gives up at
+/// once when the device does not accept its stored link key.
 pub async fn wait_connected(sh: &Sh, a: &Addr, want: bool, secs: u64) -> bool {
     let t0 = Instant::now();
     while t0.elapsed() < Duration::from_secs(secs) {
         poll(sh).await;
-        if sh.lock().devs.get(&a.0).map(|d| d.connected) == Some(want) {
-            return true;
+        if let Some(d) = sh.lock().devs.get(&a.0) {
+            if d.connected == want {
+                return true;
+            }
+            if want && d.key_rejected && t0.elapsed() > Duration::from_secs(3) {
+                return false;
+            }
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
