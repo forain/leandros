@@ -57,6 +57,12 @@ $B find . -type l -exec $B readlink {} \; | $B sort >> "$2"
 cd /; echo LINES=$($B wc -l < "$2")
 '''
 
+# The image has cmp and diff only in busybox, and for attributes and ACLs only its own `xattr` (-p text, -X hexadecimal, no option: names).
+TOOLS = ("for t in cmp diff find sha256sum sort stat; do /bin/busybox.static --list | grep -qx $t || echo \"ERR no $t in busybox\"; done; "
+         "for t in cat chmod dd grep head ls mkdir mv od rm sha256sum stat tail touch tr wc /bin/xattr /bin/fsmodhold mke2fs debugfs dumpe2fs e2fsck; do "
+         "command -v $t > /dev/null || echo \"ERR no $t in the image\"; done; echo TOOLS_END")
+CMP = "cmp() { /bin/busybox.static cmp \"$@\"; }; diff() { /bin/busybox.static diff \"$@\"; }; "
+
 
 def main():
     arch = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("LEANDROS_TEST_ARCH", "x86_64")
@@ -119,6 +125,8 @@ def main():
             return 1
         if os.environ.get("EXT4RO_MODULE"):  # ext4=m: the types appear once the module is loaded
             run("kmodctl load ext4")
+        o = run(TOOLS)
+        check("the image has the tools", "TOOLS_END" in o and not re.search(r"^ERR", o, re.M), o.strip()[-300:])
         o = run("mkdir -p /mnt/x; grep -cE '^.(ext4|ext3|ext2)$' /proc/filesystems; echo FS_END")
         check("ext4, ext3 and ext2 in /proc/filesystems", re.search(r"^3$", o, re.M) is not None, o[-100:])
         script("/tmp/list.sh", LIST)
@@ -136,7 +144,7 @@ def main():
                 if how == "hashed":
                     o = run(f"e2fsck -fyD {x} > /tmp/fsck.log 2>&1; echo CK_RC=$?", 300)
                     check(f"{n}: e2fsck -D", re.search(r"CK_RC=[01]$", o, re.M) is not None, o.strip()[-200:])
-                o = run(f"sync; H0=$(sha256sum < {x}); mount -t {ty} -o ro {x} /mnt/x; echo MNT_RC=$?; brush /tmp/list.sh /mnt/x /tmp/have; cmp /tmp/want /tmp/have && echo SAME; "
+                o = run(CMP + f"sync; H0=$(sha256sum < {x}); mount -t {ty} -o ro {x} /mnt/x; echo MNT_RC=$?; brush /tmp/list.sh /mnt/x /tmp/have; cmp /tmp/want /tmp/have && echo SAME; "
                         f"diff /tmp/want /tmp/have | head -n 4; cat '/mnt/x/many/none' 2>&1 | head -n 1; ls -a /mnt/x/many | wc -l; umount /mnt/x; echo UM_RC=$?; H1=$(sha256sum < {x}); [ \"$H0\" = \"$H1\" ] && echo DISK_SAME", 900)
                 check(f"{n} ({ty}, {how}): mounted, every file, attribute and link equals the source", "MNT_RC=0" in o and "UM_RC=0" in o and re.search(r"^SAME$", o, re.M) is not None, o.strip()[-300:])
                 check(f"{n} ({how}): 1500 names listed, a missing one is ENOENT", re.search(r"^1502$", o, re.M) is not None and "No such file" in o, o.strip()[-200:])
@@ -153,17 +161,18 @@ def main():
 
         # ---- extended attributes and an ACL (debugfs writes them; it turns the ACL into its stored form)
         x = dev["e4"]
-        o = run("printf '\\002\\000\\000\\000\\001\\000\\006\\000\\377\\377\\377\\377\\002\\000\\004\\000\\350\\003\\000\\000\\004\\000\\004\\000\\377\\377\\377\\377\\020\\000\\004\\000\\377\\377\\377\\377\\040\\000\\000\\000\\377\\377\\377\\377' > /tmp/acl; head -c 900 /dev/urandom > /tmp/ea; "
+        o = run(CMP + "printf '\\002\\000\\000\\000\\001\\000\\006\\000\\377\\377\\377\\377\\002\\000\\004\\000\\350\\003\\000\\000\\004\\000\\004\\000\\377\\377\\377\\377\\020\\000\\004\\000\\377\\377\\377\\377\\040\\000\\000\\000\\377\\377\\377\\377' > /tmp/acl; head -c 900 /dev/urandom > /tmp/ea; "
                 f"debugfs -w -R 'ea_set /tiny1 user.note hello' {x}; debugfs -w -R 'ea_set -f /tmp/ea /tiny1 trusted.blob' {x}; debugfs -w -R 'ea_set -f /tmp/acl /tiny1 system.posix_acl_access' {x}; "
-                f"mount -t ext4 -o ro {x} /mnt/x; getfattr -n user.note --only-values /mnt/x/tiny1; echo; getfattr -n trusted.blob --only-values /mnt/x/tiny1 | cmp - /tmp/ea && echo BLOB_OK; getfacl -n /mnt/x/tiny1; "
-                f"umount /mnt/x; mount -t ext4 -o ro,noacl,nouser_xattr {x} /mnt/x; getfattr -d -m - /mnt/x/tiny1 2>&1 | grep -c -E 'user.note|posix_acl'; echo NOX_END; umount /mnt/x", 120)
+                f"mount -t ext4 -o ro {x} /mnt/x; xattr -p user.note /mnt/x/tiny1; [ \"$(xattr -X trusted.blob /mnt/x/tiny1)\" = \"$(od -An -v -tx1 /tmp/ea | tr -d ' \\n')\" ] && echo BLOB_OK; echo ACL=$(xattr -X system.posix_acl_access /mnt/x/tiny1); "
+                f"umount /mnt/x; mount -t ext4 -o ro,noacl,nouser_xattr {x} /mnt/x; xattr /mnt/x/tiny1 > /tmp/names; echo LIST_RC=$?; grep -c -E 'user.note|posix_acl' /tmp/names; echo NOX_END; umount /mnt/x", 120)
         check("user and trusted attributes", "hello" in o and "BLOB_OK" in o, o.strip()[-300:])
-        check("the ACL reads as Linux shows it", "user:1000:r--" in o and "mask::r--" in o, o.strip()[-300:])
-        check("noacl, nouser_xattr hide them", re.search(r"^0\nNOX_END", o, re.M) is not None, o.strip()[-100:])
+        # u::rw-, u:1000:r--, g::r--, m::r--, o::---
+        check("the ACL reads as Linux shows it", "ACL=0200000001000600ffffffff02000400e803000004000400ffffffff10000400ffffffff20000000ffffffff" in o, o.strip()[-300:])
+        check("noacl, nouser_xattr hide them", re.search(r"^LIST_RC=0\n0\nNOX_END", o, re.M) is not None, o.strip()[-100:])
 
         # ---- a log that needs recovery: our replay (memory only) against e2fsck's recovery of a copy
         x, y = dev["log"], dev["chk"]
-        o = run(f"mke2fs -q -F -t ext4 -b 4096 -d /tmp/src {x}; set -- $(debugfs -R 'blocks /sub/deep/big' {x} 2>/dev/null); echo BLK=${{10}},${{11}},${{12}}; head -c 12288 /dev/urandom > /tmp/three; "
+        o = run(CMP + f"mke2fs -q -F -t ext4 -b 4096 -d /tmp/src {x}; set -- $(debugfs -R 'blocks /sub/deep/big' {x} 2>/dev/null); echo BLK=${{10}},${{11}},${{12}}; head -c 12288 /dev/urandom > /tmp/three; "
                 f"printf 'jo -c\\njw -b %s,%s,%s /tmp/three\\njw -b %s /tmp/three\\njc\\n' ${{10}} ${{11}} ${{12}} ${{11}} > /tmp/j.cmd; debugfs -w -f /tmp/j.cmd {x} 2>&1 | tail -n 2; "
                 f"sync; dumpe2fs -h {x} 2>/dev/null | grep -c needs_recovery; dd if={x} of={y} bs=1M 2>/dev/null; e2fsck -fy {y} > /tmp/fsck.log 2>&1; echo CK_RC=$?; sync; "
                 f"H0=$(sha256sum < {x}); mount -t ext4 -o ro {x} /mnt/x; echo M1_RC=$?; brush /tmp/list.sh /mnt/x /tmp/a; umount /mnt/x; mount -t ext4 -o ro {y} /mnt/x; echo M2_RC=$?; brush /tmp/list.sh /mnt/x /tmp/b; umount /mnt/x; "

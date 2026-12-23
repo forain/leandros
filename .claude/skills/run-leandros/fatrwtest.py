@@ -27,8 +27,20 @@ from fatimg import Dir, File, Gen  # noqa: E402
 
 DRV = [sys.executable, os.path.join(HERE, "driver.py")]
 
+# The image has cmp and find only in busybox. Without a tool a script ends with an ERR line instead of a wrong result.
+# `frename` is rename(2) and nothing else: uutils mv refuses a change of case only ("are the same file"), because both names have one
+# device and inode number, as on Linux's vfat.
+TOOLS = r'''
+for t in cat chmod cp grep head ln ls mkdir mv rm rmdir sha256sum sort stat sync tail touch tr truncate wc dd /bin/busybox.static; do
+  command -v $t >/dev/null || { echo "ERR no $t in the image"; exit 1; }
+done
+for t in cmp find mv; do /bin/busybox.static --list | grep -qx $t || { echo "ERR no $t in busybox"; exit 1; }; done
+cmp() { /bin/busybox.static cmp "$@"; }
+find() { /bin/busybox.static find "$@"; }
+frename() { /bin/busybox.static mv "$1" "$2"; }
+'''
 # Runs in the guest: $1 = mount point. Prints ERR lines for what went wrong, the hashes of the tree at the end.
-WORK = r'''
+WORK = TOOLS + r'''
 cd "$1" || { echo "ERR cd"; exit 1; }
 err() { echo "ERR $*"; }
 mkdir "New Folder" "New Folder/inner" || err mkdir
@@ -41,8 +53,13 @@ for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo "line $i" >
 truncate -s 100 copy.bin || err "truncate down"
 truncate -s 70000 copy.bin || err "truncate up"
 [ "$(tail -c 60000 copy.bin | tr -d '\000' | wc -c)" = 0 ] || err "old data after a truncate"
-mv copy.bin Copy.BIN || err "case rename"
+h=$(sha256sum < copy.bin); i=$(stat -c %i copy.bin)
+frename copy.bin Copy.BIN || err "case rename"
 ls | grep -qx Copy.BIN || err "case rename not shown"
+ls | grep -qx copy.bin && err "case rename: the old spelling is still there"
+[ "$(ls | grep -ic '^copy.bin$')" = 1 ] || err "case rename: $(ls | grep -ic '^copy.bin$') entries"
+[ "$(sha256sum < Copy.BIN)" = "$h" ] && [ "$(sha256sum < copy.bin)" = "$h" ] || err "case rename: content"
+[ "$(stat -c %i Copy.BIN)" = "$i" ] || err "case rename: another inode"
 echo target > target.txt; echo source > source.txt
 mv source.txt target.txt || err "rename over"
 [ "$(cat target.txt)" = source ] || err "rename over content"
@@ -66,14 +83,14 @@ f0=$(stat -f -c %f .); head -c 200000 /dev/zero > z; rm z; sync; f1=$(stat -f -c
 sync || err sync
 '''
 # sync(2) while two volumes on slow disks are being unmounted: $1 by an umount that is killed, $2 by the last close after umount -l.
-LATE = r'''
+LATE = TOOLS + r'''
 yes killed | head -c 8000000 > "$1/late.bin"; umount "$1" & p=$!
 exec 7> "$2/late.bin"; umount -l "$2" || echo "ERR umount -l"
 yes lazy | head -c 8000000 >&7
 sleep 0.3; kill -9 $p; exec 7>&-; sync; echo SYNCED
 '''
-HASH = r'''cd "$1" || exit 1; find . -type f -exec sha256sum {} + | sort -k 2; echo ==HASHED=='''
-FULL = r'''
+HASH = TOOLS + r'''cd "$1" || exit 1; find . -type f -exec sha256sum {} + | sort -k 2; echo ==HASHED=='''
+FULL = TOOLS + r'''
 cd "$1" || exit 1
 dd if=/dev/zero of=fill bs=64k 2>/dev/null && echo "ERR the volume was never full"
 [ "$(stat -f -c %f .)" -lt 4 ] || echo "ERR full at $(stat -f -c %f .)"

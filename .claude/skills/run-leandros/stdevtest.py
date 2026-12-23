@@ -111,9 +111,9 @@ def main():
         got = {mp: (a, b) for a, b, mp in mi}
         check("mountinfo_agrees", len(got) == 2 and got == want, f"{got} vs {want}")
         # nosuid, nodev and noexec of the first mount of a volume, one at a time: listed (alone), enforced, cleared by a
-        # remount, and not inherited by a mount inside. The script and the null device are made on a mount without options.
+        # remount, and not inherited by a mount inside. `$(...)` sets `$?`: keep a status before the echo. The script and the null device are made on a mount without options.
         opts = ("o() { echo $(grep \" $1 \" /proc/mounts | cut -d' ' -f4); }; "
-                "t() { /mnt/sda/x 2>/dev/null; e=$?; cat /mnt/sda/n 2>/dev/null; echo $1 $(o /mnt/sda) exec=$e dev=$?; }; ")
+                "t() { /mnt/sda/x 2>/dev/null; e=$?; cat /mnt/sda/n 2>/dev/null; n=$?; echo $1 $(o /mnt/sda) exec=$e dev=$n; }; ")
         rc, outf = drv("run", opts + f"mount -t f2fs /dev/{da} /mnt/sda; printf '#!/bin/sh\\nexit 0\\n' > /mnt/sda/x; chmod 755 /mnt/sda/x; "
                        "mknod /mnt/sda/n c 1 3; mkdir -p /mnt/sda/in; t F0; umount /mnt/sda; "
                        + "".join(f"mount -t f2fs -o {o} /dev/{da} /mnt/sda; t F_{o}; mount -o remount,rw,{o} /mnt/sda; t K_{o}; "
@@ -204,7 +204,7 @@ def main():
               and g4("LAST") == "0 0" and "DONE4" in out4, f"{g4('ONE')!r} {g4('SECOND')!r} {g4('BACK')!r} {g4('LAST')!r}")
         # The second mount of a volume has its own flags, from mount(2) and from a remount; the first one keeps its own.
         rc, out5 = drv("run", "o() { echo $(grep \" $1 \" /proc/mounts | cut -d' ' -f4); }; "
-                       "t() { /mnt/$2/x 2>/dev/null; e=$?; cat /mnt/$2/n 2>/dev/null; echo $1_$2=$(o /mnt/$2) exec=$e dev=$?; }; "
+                       "t() { /mnt/$2/x 2>/dev/null; e=$?; cat /mnt/$2/n 2>/dev/null; n=$?; echo $1_$2=$(o /mnt/$2) exec=$e dev=$n; }; "
                        f"mount -t f2fs /dev/{da} /mnt/sda; printf '#!/bin/sh\\nexit 0\\n' > /mnt/sda/x; chmod 755 /mnt/sda/x; mknod /mnt/sda/n c 1 3; "
                        f"mount -t f2fs -o nosuid,nodev,noexec /dev/{da} /mnt/dup; t N sda; t N dup; "
                        "mount -o remount,rw /mnt/dup; t C sda; t C dup; mount -o remount,noexec /mnt/dup; t X sda; t X dup; "

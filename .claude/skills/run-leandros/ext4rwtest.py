@@ -32,8 +32,18 @@ VOLS = {
     "e3": "-t ext3 -b 4096",
 }
 
+# The image has cmp and fallocate only in busybox, and for attributes and ACLs only its own `xattr` (-w text, -W and -X hexadecimal).
+# Without a tool a script ends with an ERR line instead of a wrong result.
+TOOLS = r'''
+for t in chgrp chown cmp fallocate find sha256sum sort stat; do /bin/busybox.static --list | grep -qx $t || { echo "ERR no $t in busybox"; exit 1; }; done
+for t in cat chgrp chmod chown cp dd grep head ln ls mkdir mknod mv readlink rm rmdir stat sync tail touch tr truncate wc /bin/xattr; do
+  command -v $t >/dev/null || { echo "ERR no $t in the image"; exit 1; }
+done
+cmp() { /bin/busybox.static cmp "$@"; }
+fallocate() { /bin/busybox.static fallocate "$@"; }
+'''
 # Runs in the guest: $1 = mount point. Prints ERR lines for what went wrong.
-WORK = r'''
+WORK = TOOLS + r'''
 cd "$1" || { echo "ERR cd"; exit 1; }
 err() { echo "ERR $*"; }
 mkdir -p dir/inner || err mkdir
@@ -58,9 +68,11 @@ ln -s "$L" longlink && [ "$(readlink longlink)" = "$L" ] || err "long symlink"
 mknod fifo p && mknod chr c 300 70000 && [ "$(stat -c '%t %T' chr)" = "12c 11170" ] || err "special files $(stat -c '%t %T' chr)"
 chmod 4751 append; chown 1000:100000 append; [ "$(stat -c '%a %u %g' append)" = "751 1000 100000" ] || [ "$(stat -c '%a %u %g' append)" = "4751 1000 100000" ] || err "owner $(stat -c '%a %u %g' append)"
 touch -d '2101-03-04 05:06:08' soft append; [ "$(stat -c %Y append)" = 4139355968 ] || err "mtime $(stat -c %Y append)"
-setfattr -n user.note -v "some text" append && [ "$(getfattr --only-values -n user.note append 2>/dev/null)" = "some text" ] || err xattr
+xattr -w user.note "some text" append && [ "$(xattr -p user.note append)" = "some text" ] || err xattr
 mkdir g; chgrp 100 g; chmod 2775 g; touch g/f; mkdir g/d; [ "$(stat -c '%g %a' g/d)" = "100 2755" ] && [ "$(stat -c %g g/f)" = 100 ] || err "set-gid directory $(stat -c '%g %a' g/d)"
-setfacl -d -m u:1000:rwx g && mkdir g/e && getfacl -d g/e 2>/dev/null | grep -q '^user:1000:rwx' || err "default ACL"
+# u::rwx, u:1000:rwx, g::r-x, m::rwx, o::r-x
+A=0200000001000700ffffffff02000700e803000004000500ffffffff10000700ffffffff20000500ffffffff
+xattr -W system.posix_acl_default $A g && mkdir g/e && [ "$(xattr -X system.posix_acl_default g/e | tr 'A-F' 'a-f')" = $A ] || err "default ACL"
 mkdir many; i=0; while [ $i -lt 3000 ]; do : > "many/a rather long name for number $i" || { err "many $i"; break; }; i=$((i+1)); done
 rm many/*7 || err "rm many"
 [ "$(ls many | wc -l)" = 2700 ] || err "many: $(ls many | wc -l)"
@@ -69,13 +81,13 @@ fallocate -l 2000000 pre && [ "$(tr -d '\000' < pre | wc -c)" = 0 ] || err fallo
 sync; f0=$(stat -f -c %f .); head -c 200000 /dev/urandom > z; sync; rm z; sync; f1=$(stat -f -c %f .); [ "$f0" = "$f1" ] || err "free count $f0 $f1"
 sync || err sync
 '''
-LIST = r'''B=/bin/busybox.static; cd "$1" || exit 9
+LIST = TOOLS + r'''B=/bin/busybox.static; cd "$1" || exit 9
 { $B find . -type f -exec $B sha256sum {} + | $B sort -k2
 $B find . -mindepth 1 ! -type d -exec $B stat -c '%n %f %u %g %h %s %Y %t %T' {} + | $B sort
 $B find . -mindepth 1 -type d -exec $B stat -c '%n %f %u %g %h' {} + | $B sort; } | $B sha256sum | $B sed 's/^/TREE /'
 echo COUNT=$($B find . | $B wc -l)
 '''
-FULL = r'''
+FULL = TOOLS + r'''
 cd "$1" || exit 1
 dd if=/dev/zero of=fill bs=64k 2>/dev/null && echo "ERR the volume was never full"
 [ "$(stat -c %s fill)" -gt 20000000 ] || echo "ERR full at $(stat -c %s fill)"
