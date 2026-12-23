@@ -327,7 +327,9 @@ pub fn pick_slot(slots: impl Iterator<Item = Option<(bool, usize)>>, now: usize)
 
 #[cfg(test)]
 mod slot_tests {
+    extern crate std;
     use super::*;
+    use std::{vec, vec::Vec};
 
     #[test]
     fn an_index_never_comes_back() {

@@ -19,16 +19,21 @@ CARGO = os.path.join(HERE, "../../../scripts/lib/deny-warnings/cargo")   # shows
 
 # crate directory: more arguments for cargo test
 CRATES = {d: [] for d in (
-    "boot", "kvm", "lib/bt-host", "lib/ebpf-cgdev", "lib/fat-core", "lib/fscrc", "lib/hevcparse", "lib/instsetup", "lib/kmod-abi",
-    "lib/kmod-elf", "lib/kmod-fs", "lib/lockdep-core", "lib/netctl-abi", "lib/seccomp-bpf", "mm", "ports/sysbus", "servers/fscore",
+    "arch/x86_64", "boot", "kvm", "lib/abi-noop", "lib/bt-host",
+    "lib/ebpf-cgdev", "lib/ext4-core", "lib/fat-core", "lib/fscrc", "lib/hevcparse",
+    "lib/instsetup", "lib/kmod-abi", "lib/kmod-elf", "lib/kmod-fs", "lib/lockdep-core", "lib/mntopts", "lib/modconf", "lib/netctl-abi", "lib/nfs4",
+    "lib/seccomp-bpf", "lib/sockfilter", "mm", "ports/sysbus", "servers/f2fs", "servers/fscore",
     "servers/overlay", "servers/vfs", "userland/espctl", "userland/grep", "userland/leandros-install",
     "userland/shadowfix", "userland/sshd", "userland/sshd/unit")}
 CRATES["drivers"] = ["--lib"]   # not its examples in comments, they are no tests; drivers/*-tests have the drivers behind features
+CRATES["servers/nfs"] = ["--no-default-features", "--features", "hosttest"]   # without the kernel's own crates
 CRATES["drivers/usb"] = ["--features", "uvc"]   # its test is in the camera driver
 SLOW = {"lib/xfs-core": [], "lib/xfs-log": []}
 # Not run here, and why.
 NOT_HERE = {
     "sched": "does not link on the host; sched/wedge-tests runs the tests of wedge.rs",
+    "servers/xfs": "needs an XFS image; tests/xfs/xfsnames-test.sh makes it and runs the tests",
+    "userland/login": "built without std; userland/session-tests runs the tests of acct.rs",
     "userland/init": "built without std; userland/init/rootspec-tests runs the tests of rootspec.rs",
     "servers/net": "does not link on the host; servers/net/host-tests includes its files",
     "lib": "batpolicy.rs and shadowhash.rs: ports/sysbus and userland/shadowfix include them and run their tests",

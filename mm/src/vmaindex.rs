@@ -205,6 +205,7 @@ impl VmaIndex {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
     use std::collections::BTreeMap;
 

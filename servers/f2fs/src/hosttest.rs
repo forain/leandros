@@ -282,10 +282,13 @@ mod stubs {
     #[unsafe(no_mangle)] extern "C" fn arch_interrupt_restore() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_interrupt_save() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_irqs_enabled() -> u64 { 1 }
+    #[unsafe(no_mangle)] extern "C" fn arch_map_block() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_map_page() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_map_run() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_monotonic_ns() -> u64 { use core::sync::atomic::*; static N: AtomicU64 = AtomicU64::new(1_000_000_000); N.fetch_add(1000, Ordering::Relaxed) }
     #[unsafe(no_mangle)] extern "C" fn arch_send_resched_ipi() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_serial_putc() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn arch_serial_write() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_timer_arm_deadline() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_timer_check_alive() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_tlb_flush_local_page() -> u64 { 0 }
@@ -300,6 +303,7 @@ mod stubs {
     #[unsafe(no_mangle)] extern "C" fn arch_count_user_tables() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_leaf_pte() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn arch_wedge_putc() -> u64 { 0 }
+    #[unsafe(no_mangle)] extern "C" fn iretq_to_user() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn restore_user_gs() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn serial_print() -> u64 { 0 }
     #[unsafe(no_mangle)] extern "C" fn serial_write_byte_direct() -> u64 { 0 }
