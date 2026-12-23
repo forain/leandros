@@ -2,7 +2,7 @@
 """The pinned Alpine packages of every lock in ports/alpine, and how they follow Alpine edge (stdlib only).
 
   alpine-pins.py follow [--dry-run] [--list <file>]
-                                      move ALL locks (both architectures, dev locks, toolchain, firmware) to what Alpine
+                                      move ALL locks (both architectures, dev, generator and port locks, toolchain, firmware) to what Alpine
                                       serves now, with the resolver of alpine-lock.py, both architectures from the same
                                       index state; prints a table (package, old, new, where). A package with the same
                                       version and hash leaves its file unchanged. Our own packages (repository `leandros`)
@@ -59,6 +59,8 @@ def all_pins():
                 add(arch + ".devlock", arch, dict(zip(("name", "ver", "repo", "C", "sha256"), t[1:6])))
         for p in lk.read_genlock(arch).values():
             add(arch + ".genlock", arch, p)
+        for p in lk.read_portlock(arch)[0].values():
+            add(arch + ".portlock", arch, p)
         for p in tl.read()[1].get(arch, {}).values():
             add("toolchain.lock", arch, p)
         for (a, _), p in fw.read_lock()[1].items():
@@ -316,6 +318,11 @@ def follow_dev(arch, notes):
     ad.write_devlock(arch, out)
 
 
+def follow_ports(arch):
+    """<arch>.portlock again, after <arch>.lock: a package both name has one version."""
+    lk.write_portlock(arch, *lk.port_pins(arch, lk.load_index(arch, True)))
+
+
 def follow_toolchain():
     toolchain_lock().refresh()
 
@@ -341,7 +348,7 @@ def snapshot():
 
 
 def lock_files():
-    return [os.path.join(lk.ADIR, f) for f in sorted(os.listdir(lk.ADIR)) if f.endswith((".lock", ".devlock", ".genlock"))]
+    return [os.path.join(lk.ADIR, f) for f in sorted(os.listdir(lk.ADIR)) if f.endswith((".lock", ".devlock", ".genlock", ".portlock"))]
 
 
 def table(before, after):
@@ -368,7 +375,7 @@ def follow(dry=False, fetch=True, listfile=None):
     before = snapshot()
     notes = []
     with lk.locks_kept(lock_files(), always=dry) as saved:   # any failure puts every lock back: a retry starts from the old state
-        for step in (lambda a: follow_lock(a, notes), lambda a: follow_dev(a, notes)):
+        for step in (lambda a: follow_lock(a, notes), lambda a: follow_dev(a, notes), follow_ports):
             for arch in lk.ARCHS:
                 lk.REL = rel
                 step(arch)

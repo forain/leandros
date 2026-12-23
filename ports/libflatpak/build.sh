@@ -24,9 +24,12 @@ stage_alpine() {
   SNAP=$(mktemp -d "${TMPDIR:-/tmp}/libflatpak-port-src.XXXXXX")
   cp "$HERE/build-in-alpine.sh" "$SNAP/"
   : > "$SNAP/image-sonames.txt"
-  MNT=""
+  # the locked packages: the container installs these files, without network (ports/alpine/portworld)
+  rm -rf "$OUT/.pkgs-$ARCH".*; PKGS=$(mktemp -d "$OUT/.pkgs-$ARCH.XXXXXX")
+  leandros_port_pkgs "$ROOT" libflatpak "$ARCH" "$PLAT" "$PKGS" || { rm -rf "$SNAP" "$PKGS"; return 1; }
+  MNT="-v $PKGS:/pkgs:ro"
   LIBC_DIR="$ART/musl-dynamic/sysroot/$ARCH/usr/lib"
-  [ -f "$LIBC_DIR/libc.so" ] && MNT="-v $LIBC_DIR:/leandros-libc:ro"
+  [ -f "$LIBC_DIR/libc.so" ] && MNT="$MNT -v $LIBC_DIR:/leandros-libc:ro"
   n=0
   for d in "$ART/m3-gl-stack/gpu-stage-$ARCH/usr/lib" \
            "$ROOT/target/input-stack-sysroot/$ARCH/usr/lib" \
@@ -39,9 +42,10 @@ stage_alpine() {
   # mirrors) and keeps every failed attempt's log as $OUT/$ARCH.alpine.log.tryN.
   _rc=0
   # shellcheck disable=SC2086
+  LEANDROS_CT_ARGS="--network=none ${LEANDROS_CT_ARGS:-}" \
   leandros_alpine_stage "$OUT/$ARCH.alpine.log" --arch "$PLAT" $MNT -v "$SNAP:/src:ro" -v "$OUT:/out" \
       -- sh /src/build-in-alpine.sh "$ARCH" || _rc=1
-  rm -rf "$SNAP"
+  rm -rf "$SNAP" "$PKGS"
   return $_rc
 }
 
