@@ -4,7 +4,7 @@
 # never blocks. Bounded; safe to background. Usage: m4-sysfs-probe.sh <arch>
 set -u
 ARCH="${1:-aarch64}"
-D=/Users/forain/code/leandros/.claude/skills/run-leandros/driver.py
+D=$HOME/code/leandros/.claude/skills/run-leandros/driver.py
 
 echo "===== M4 SYSFS PROBE $ARCH $(date +%T) ====="
 python3 "$D" stop >/dev/null 2>&1; sleep 1

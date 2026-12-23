@@ -1,6 +1,6 @@
 # Lane sessmisc — 2026-09-24
 
-Machine: linux laptop 172.16.149.179 (x86_64/KVM, also x86_64/TCG for the WDOG repro);
+Machine: linux laptop 192.0.2.179 (x86_64/KVM, also x86_64/TCG for the WDOG repro);
 worktree `~/Projects/leandros-sessmisc`, branch `lane/sessmisc` (base `fc5a6bc`).
 aarch64 check on the Mac (HVF), worktree `~/code/leandros-sessmisc`.
 
@@ -56,7 +56,7 @@ in a loop, and count page faults on the comp's per-frame anon buffers.
 ⚠ A 12 ms screendump poll loop starves QEMU's main loop and inflates the lag — poll ≥0.5 s.
 
 ## aarch64 (Mac HVF, `~/code/leandros-sessmisc` @ a573652, full aarch64 build)
-Build prints `COSMIC system defaults: 263 file(s) from /Users/forain/code/cosmic-epoch`.
+Build prints `COSMIC system defaults: 263 file(s) from ~/code/cosmic-epoch`.
 Greeter boot: same slow maps (`[MMAP-SLOW]` comp exe 32 MiB 1.0 s, greeter 37 MiB 1.66 s),
 0 `[WDOG]`. Serial-started session (text-login): desktop up, Super+T → cosmic-term window with a
 brush prompt within 40 s. Greeter lag not measured on aarch64.

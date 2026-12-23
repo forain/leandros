@@ -23,7 +23,7 @@ import time
 
 ART = os.path.expanduser("~/code/leandros-artifacts")
 REPO = os.path.expanduser("~/code/leandros")
-SCRATCH = ("/private/tmp/claude-501/-Users-forain-code-leandros/"
+SCRATCH = ("/tmp/leandros-notes/"
            "07b19cad-edf7-479d-84b0-21f06bc8ec0a/scratchpad")
 RESULTS = os.path.join(SCRATCH, "m9c-clock-results.txt")
 NOTES = os.path.expanduser("~/code/leandros-artifacts/notes")

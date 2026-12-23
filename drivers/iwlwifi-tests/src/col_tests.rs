@@ -79,7 +79,7 @@ fn mimo2_column_ladder_has_low_two_stream_mcs() {
     assert_eq!(t[0] & RATE_MCS_STBC, 0);
 }
 
-/// -77 dBm, the 'Anvara 5G' position: SISO MCS 0-3 deliver 75 %, MCS 4+
+/// -77 dBm, the 'HomeAP 5G' position: SISO MCS 0-3 deliver 75 %, MCS 4+
 /// under 45 %; two streams deliver well up to MCS 10.
 #[test]
 fn col_search_switches_to_mimo2_when_it_delivers_more() {

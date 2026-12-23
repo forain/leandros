@@ -8,7 +8,7 @@ Status: READY FOR PI TRIAL (PARTIAL until the Pi trial confirms the `[brcmf]` ch
 - init: `kapi_soc_stepping()` unavailable (-19, not a BCM2712) returns -19 before any pin is touched. Otherwise: `brcmf::netdev::init`, register netif `wifi`, register the WIFI-phase shutdown hook, spawn kthread `brcmf-probe` that runs `sdio_host::boot_probe()` then `brcmf_boot::start()`. init returns 0 at once (a missing chip shows as `[brcmf] fail ...`, not -19; the module stays loaded).
 - init.rs `drv-brcmf` sites (:154/:349) need no change: `drv-brcmf` is off for =m, so the kernel neither probes nor starts.
 - Pi trial build: `printf 'CONFIG_MODULES=y\nCONFIG_BRCMF=m\n' > .config; ./scripts/build-all.sh --rpi5; rm .config`.
-- Pi expectations: `[kmod] alias of brcm,bcm4329-fmac brcmf` then `[sdio]` and `[brcmf]` chip/fw/clm/ver lines; wifi0 joins about 350 ms later than =y (WL_ON cycle after BT start). Do not run the trial over wifi0 (use eth0 192.168.2.4, macb=y).
+- Pi expectations: `[kmod] alias of brcm,bcm4329-fmac brcmf` then `[sdio]` and `[brcmf]` chip/fw/clm/ver lines; wifi0 joins about 350 ms later than =y (WL_ON cycle after BT start). Do not run the trial over wifi0 (use eth0 198.51.100.4, macb=y).
 
 ## Evidence
 - `--rpi5` default (BRCMF=y) builds. `--rpi5` with CONFIG_MODULES=y CONFIG_BRCMF=m: brcmf.kmod links (slot 0xfffffe0002000000+0x800000), kmodcheck + bidcheck pass on both arches, modules.alias has `of brcm,bcm4329-fmac brcmf`; target/kconfig-aarch64/.config has BOARD_RPI5=y, SDHCI=y, WIFI_STACK=y, BRCMF=m.

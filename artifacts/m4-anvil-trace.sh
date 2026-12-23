@@ -4,7 +4,7 @@
 # Usage: m4-anvil-trace.sh <arch>
 set -u
 ARCH="${1:-aarch64}"
-D=/Users/forain/code/leandros/.claude/skills/run-leandros/driver.py
+D=$HOME/code/leandros/.claude/skills/run-leandros/driver.py
 
 echo "===== M4 ANVIL TRACE $ARCH $(date +%T) ====="
 python3 "$D" stop >/dev/null 2>&1; sleep 1

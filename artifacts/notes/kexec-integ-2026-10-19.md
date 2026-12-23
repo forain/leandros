@@ -9,4 +9,4 @@ Tree: main 7c59caea (detached), release build-all, Mac.
   - x86_64 TCG, 4 CPUs, 6 GiB: same, nproc 4 (xAPIC), MemTotal 6257616 kB; gen1 `from cpu0 (BSP)`, gen2 `from cpu2 (AP): NMI to the BSP`, `BSP cpu0: INIT sent to 3 CPU(s)`; cmdline `kexec.gen=2` only.
   - device reset lines: virtio status-reset only (0 functions hard-reset, none "not back"); 00:1f.2 AHCI not reset (no FLR/PM, no parent bridge).
 - `--direct` (driver direct mode): x86_64 4 CPUs (MemTotal 4.1 GB), aarch64 4 CPUs, both reach login.
-- KVM (linux desktop 172.16.158.150, also tried Tailscale 100.106.210.103): NOT RUN, ssh port 22 timed out from the Mac (no ping reply). Open.
+- KVM (linux desktop 192.0.2.150, also tried Tailscale 203.0.113.103): NOT RUN, ssh port 22 timed out from the Mac (no ping reply). Open.

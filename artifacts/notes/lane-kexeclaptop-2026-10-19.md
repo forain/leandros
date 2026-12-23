@@ -65,4 +65,4 @@ Devices in every kexec'd gen, compared with gen0:
 
 Laptop left on its good kernel main-cfe62bbf (d3c90702a894). The trial was
 discarded, and /boot/kexec*, /bin/kexec were removed again.
-Redacted logs: artifacts/remote-logs/20261019-1431..1437-172.16.149.179 (not committed).
+Redacted logs: artifacts/remote-logs/20261019-1431..1437-192.0.2.179 (not committed).

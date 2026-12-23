@@ -2,7 +2,7 @@
 
 Branch `lane/netgaps`, worktree `.claude/worktrees/netgaps`, base `f994928` (main). Not merged, not pushed to main.
 
-All testing was done on the Mac: aarch64 on HVF, x86_64 on TCG, each under socket_vmnet (the default) and slirp (`LEANDROS_NET=user`). Neither Linux machine was reachable (desktop 172.16.158.150 and its Tailscale address, and the laptop 172.16.149.179, all timed out), so nothing ran under KVM.
+All testing was done on the Mac: aarch64 on HVF, x86_64 on TCG, each under socket_vmnet (the default) and slirp (`LEANDROS_NET=user`). Neither Linux machine was reachable (desktop 192.0.2.150 and its Tailscale address, and the laptop 192.0.2.179, all timed out), so nothing ran under KVM.
 
 ## Commits
 - `b4f694c` nettest: ICMP peek/recvmsg/sockopt and TCP half-close cases

@@ -1,6 +1,6 @@
 # lane/rscol — 2026-10-24 (L6.1 remainder: rs.c column search) — FIXED, laptop promoted
 
-Laptop EliteBook 840 G5, Intel 8265 (2x2), 'Anvara 5G' 5 GHz / 40 MHz, -73 dBm this session.
+Laptop EliteBook 840 G5, Intel 8265 (2x2), 'HomeAP 5G' 5 GHz / 40 MHz, -73 dBm this session.
 Commit 097c2d91 (column search); trial a0ad7cd53e99 (build rscol-t1 = main 00a345a9 + lane) PROMOTED as good,
 cmdline `iwlwifi.mgr=1`. Contains i915ddb 35c6790e, regdom e10ce203, taskshot ad95f7b0, deskplay 00a345a9.
 

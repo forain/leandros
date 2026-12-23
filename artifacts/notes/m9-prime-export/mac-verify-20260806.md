@@ -188,7 +188,7 @@ level, unexecuted.** The literal output lines my brief asked for
 (`phase5_prime_export_guest_blob: FAIL` on unpatched,
 `phase5_prime_export_guest_blob: PASS` on patched) **do not exist in either of
 my logs**, and I am not going to paraphrase their absence into a result. The
-A/B must be run on the Linux box (`ssh forain@172.16.158.150`,
+A/B must be run on the Linux box (`ssh user@192.0.2.150`,
 `virtio-gpu-gl-pci,venus=on,blob=on,hostmem=4G -display egl-headless`), where
 `RESOURCE_BLOB` is actually advertised.
 
@@ -385,6 +385,6 @@ them every agent worktree builds an image with no shell and boots to
 `login: exec failed`.
 
 Raw logs:
-`/private/tmp/claude-501/-Users-forain-code-leandros/b625f53e-1f90-454e-8d4a-e4da9aae5da2/scratchpad/`
+`/tmp/leandros-notes/b625f53e-1f90-454e-8d4a-e4da9aae5da2/scratchpad/`
 (`aa-*`, `x86-*`, `build-*`, `kernel-*`).
 

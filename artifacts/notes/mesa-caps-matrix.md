@@ -1,6 +1,6 @@
 # Mesa capability matrix — softpipe (current on-target) vs llvmpipe (Alpine lane)
 
-Host-only analysis lane. Repo `/Users/forain/code/leandros` READ-ONLY (read for evidence only).
+Host-only analysis lane. Repo `~/code/leandros` READ-ONLY (read for evidence only).
 Mesa source examined: `~/code/leandros-artifacts/llvmpipe-lane/src/mesa` (VERSION 25.3.6 — the exact
 source both ship sets were built from). Empirical probes: Alpine 3.21 containers, both arches.
 

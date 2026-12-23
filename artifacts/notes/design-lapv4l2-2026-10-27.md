@@ -1,7 +1,7 @@
 # design lapv4l2 — V4L2 /dev/video0 + camtest (2026-10-27)
 
 Status: **code written and committed on `lane/lapv4l2` @ 3c927c41** (base main c899c44b, NOT merged).
-aarch64 release build clean. Worktree: /Users/forain/code/leandros-lapv4l2.
+aarch64 release build clean. Worktree: ~/code/leandros-lapv4l2.
 What a fast-worker still has to do: rebuild (rootfs fix below), run the QEMU probe + regress, build x86_64 INTEL=1,
 prove on the laptop, write the lane note, merge.
 
@@ -41,7 +41,7 @@ prove on the laptop, write the lane note, merge.
 - Note: `build-all.sh` exits 0 even when the kernel fails to compile — grep the log for `^error`.
 
 ## Remaining steps (fast-worker)
-1. `cd /Users/forain/code/leandros-lapv4l2 && git merge main`; `./scripts/build-all.sh --arch aarch64 > log 2>&1; grep -c '^error' log` (must be 0).
+1. `cd ~/code/leandros-lapv4l2 && git merge main`; `./scripts/build-all.sh --arch aarch64 > log 2>&1; grep -c '^error' log` (must be 0).
 2. QEMU: `LEANDROS_RUN_ID=lapv4l2-a64 $SP/lock.sh qemu python3 .claude/skills/run-leandros/runtests.py aarch64 lapv4l2p "/bin/camtest --probe"`
    → expect `camtest: probe: no camera (No such device) PASS`, RC=0. Then the default regress (box farm fine).
 3. Laptop: `INTEL=1 ./scripts/build-all.sh --arch x86_64`; under ONE `$SP/lock.sh laptop` hold:

@@ -1,7 +1,7 @@
 # lane/ctrlqout — sync control-queue waits out of VIRTIO_GPU, real park count, audio script path
 
 Branch `lane/ctrlqout` @ `b8c492d` (on zinkverify `93184de`). Desktop worktree
-`/run/media/forain/samsung970pro512/leandros-siblings/leandros-ctrlqout`; edited from Mac worktree `~/code/leandros-ctrlqout`.
+`/mnt/disk/leandros-siblings/leandros-ctrlqout`; edited from Mac worktree `~/code/leandros-ctrlqout`.
 
 ## Changes
 - `drivers/src/virtio_gpu.rs`: `submit` split into `submit_begin`/`submit_finish`. There is a new `GpuSync` trait: the reply-needing commands are written once, for either a bare `&mut VirtioGpuDevice` (which waits holding the lock, via `submit_locked`) or a `GpuLocked` handle (`lock_gpu()`). `GpuLocked` enqueues under the lock, drops it for the wait (`wait_sync_unlocked`), and retakes it. Completion is tracked per chain: `SYNC_DONE`/`SYNC_WAITER`, set in `ctrlq_reap`, which IPIs the waiter. `ctrlq_tick` returns whether it got the lock. When it did not, the ISR kicks every CPU in `SYNC_WAITING_CPUS` so each reaps for itself. A waiter never parks while the used ring holds unreaped entries. This uses a lock-free `CTRLQ_USED_IDX_PTR`/`CTRLQ_LAST_USED`. `ctx_create` now reserves its id before the wait. `CTRLQ_PARKED` now counts waits that really parked. DRMSTAT gains `unlocked_waits stranded lost_wake` at the end of the line, and `park_phase` now repeats `ctrlq_parked`. `[CTRLQ-SLOW]` lines appear for waits ≥1 ms (DRM_STATS).

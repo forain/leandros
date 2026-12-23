@@ -1,9 +1,9 @@
 # Lane hostgpufault — 2026-09-27
 
 Branch `lane/hostgpufault` from `origin/integ-wave-0924` @ 0c8d50a, head `7960651`, pushed.
-Worktrees: desktop `/run/media/forain/samsung970pro512/leandros-siblings/leandros-hostgpufault`
+Worktrees: desktop `/mnt/disk/leandros-siblings/leandros-hostgpufault`
 (the Mac `~/code/leandros-hostgpufault` was only used for an aarch64 launch smoke test).
-Desktop scratch: `/run/media/forain/samsung970pro512/hostgpufault-tmp/` (loop logs, `boots/<tag>/` serial + QEMU stderr, apitrace build).
+Desktop scratch: `/mnt/disk/hostgpufault-tmp/` (loop logs, `boots/<tag>/` serial + QEMU stderr, apitrace build).
 
 ## Outcome: host driver bug (radeonsi threaded context). Our kernel is not the cause. Worked around in our launchers.
 

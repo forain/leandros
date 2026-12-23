@@ -139,7 +139,7 @@ the old mask).
    merge and replace the relibc line with the census result.
    docs/kernel/event-loop.md still has the relibc poll() bullet.
 
-Scratch: `/private/tmp/claude-501/-Users-forain-code-leandros/d7f39651-5cb0-4edb-ab21-fbb65b064269/scratchpad/nowake/`
+Scratch: `/tmp/leandros-notes/d7f39651-5cb0-4edb-ab21-fbb65b064269/scratchpad/nowake/`
 (`runs/`, `suites.sh <sfx> arch:suite...`, `stage.py` hunk stager).
 
 ## Result of Remaining item 1 (f31168f9 validation, HEAD 5aeb0ac1)

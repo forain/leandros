@@ -10,9 +10,9 @@ The firmware boots systemd-boot, whose default is EndeavourOS. `remote.py
 deploy-kernel` / `espctl arm` only arm the trial inside Limine, so reaching
 LeandrOS needs a one-shot from Linux:
 
-    ssh forain@<laptop> 'sudo -n bootctl set-oneshot leandros.conf && sudo -n systemctl reboot'
+    ssh user@<laptop> 'sudo -n bootctl set-oneshot leandros.conf && sudo -n systemctl reboot'
 
-LeandrOS has no Wi-Fi link on this install; use wired eth0 (192.168.2.5).
+LeandrOS has no Wi-Fi link on this install; use wired eth0 (198.51.100.5).
 
 ## Results (real hardware)
 

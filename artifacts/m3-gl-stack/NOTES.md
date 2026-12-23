@@ -1,6 +1,6 @@
 # M3-GL-STACK lane — kmscube (M3) + anvil (M4) + cosmic-comp probe (M5)
 
-Workdir: `/Users/forain/.claude-forain/jobs/afde2e74/tmp/m3-gl-stack`
+Workdir: `~/.claude/jobs/afde2e74/tmp/m3-gl-stack`
 HOST-ONLY cross-build lane. No QEMU, no leandros-repo writes, no OS build. Preps the
 next-three-milestone test binaries so they're ready when kernel K3 (dynamic linking) + K4 (DRM) land.
 

@@ -55,7 +55,7 @@ defaults: `BUSD_BIN=/usr/libexec/busd`, `SESSION_CONF=/usr/share/dbus-1/session.
 | `m5-session-ship/<arch>/usr/bin/dbus-run-session` | `/usr/bin/dbus-run-session` | both (identical file) |
 
 Source: busd binaries built earlier this effort at
-`~/.claude-forain/jobs/afde2e74/tmp/s5-busd-probe/busd/target/{x86_64,aarch64}-unknown-linux-musl/release/busd`
+`~/.claude/jobs/afde2e74/tmp/s5-busd-probe/busd/target/{x86_64,aarch64}-unknown-linux-musl/release/busd`
 (referenced from `ports/dbus/RUNTIME-NOTES.md`; not in the repo, a job tmp dir
 — read-only source, copied not moved). `session.conf` and `dbus-run-session`
 copied verbatim from `ports/dbus/session-pkg/` (repo, read-only source).

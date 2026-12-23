@@ -6,7 +6,7 @@
 set -u
 ARCH="${1:-aarch64}"
 RLOG="${2:-debug}"
-D=/Users/forain/code/leandros/.claude/skills/run-leandros/driver.py
+D=$HOME/code/leandros/.claude/skills/run-leandros/driver.py
 export LEANDROS_QEMU_EXTRA='-qmp unix:/tmp/leandros-qmp.sock,server,nowait'
 
 echo "===== M4 ANVIL DEBUG $ARCH RUST_LOG=$RLOG $(date +%T) ====="

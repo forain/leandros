@@ -1,7 +1,7 @@
 === fresh images ===
 aaf1d14090a30ccb80bd32df3bd54327  target/final-x86_64/kernel
--rw-r--r-- 1 forain forain 2097152000 08:47 f2fs-data0-x86_64.img
--rw-r--r-- 1 forain forain 2097152000 08:47 f2fs-data1-x86_64.img
+-rw-r--r-- 1 user user 2097152000 08:47 f2fs-data0-x86_64.img
+-rw-r--r-- 1 user user 2097152000 08:47 f2fs-data1-x86_64.img
 
 === control ===
 [?2004l[31merror:[39m command not found: nosuchbinary_xyz42

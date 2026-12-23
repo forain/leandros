@@ -490,12 +490,12 @@ fn gtk_kde_parsing() {
     assert!(find_gtk_kde(&[0x30, 0x20, 1]).is_none());
 }
 
-/// WPA/WPA2 mixed mode (LEANDRO2026): pairwise CCMP, group TKIP. The station
+/// WPA/WPA2 mixed mode (HomeMix2026): pairwise CCMP, group TKIP. The station
 /// echoes group TKIP in its RSN IE, the descriptor stays version 2, and the
 /// 32-byte TKIP GTK is unwrapped and handed over with its RSC.
 #[test]
 fn tkip_group_handshake_installs_32_byte_gtk() {
-    let pmk = wpa_psk(b"correct horse", b"LEANDRO2026");
+    let pmk = wpa_psk(b"correct horse", b"HomeMix2026");
     let ie = rsn_ie_psk(0x000f_ac02);
     assert_eq!(&ie[..8], &[0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02]);
     assert_eq!(&ie[8..], &rsn_ie_psk_ccmp()[8..]);

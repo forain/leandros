@@ -1,5 +1,5 @@
 === KERNEL md5 ===
-d72de2061d8efb62855f54a77b618f84  /home/forain/Projects/leandros/target/final-x86_64/kernel
+d72de2061d8efb62855f54a77b618f84  ~/Projects/leandros/target/final-x86_64/kernel
 === BOOT ===
 Serial socket up. Waiting for login/shell prompt (up to 120s)...
 Login prompt ready (use: driver.py login <user> <password>).

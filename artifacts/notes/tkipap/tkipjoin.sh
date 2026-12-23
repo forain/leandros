@@ -1,5 +1,5 @@
 #!/bin/sh
-# test window on the throwaway TKIP-group AP, then always back to Anvara
+# test window on the throwaway TKIP-group AP, then always back to HomeAP
 P=$(cat /root/tkip.psk)
 netctl save leandros-tkip-test "$P" --no-auto --prio 0 > /root/tkip-join.log 2>&1
 netctl connect leandros-tkip-test "$P" --if wifi0 >> /root/tkip-join.log 2>&1

@@ -61,6 +61,6 @@ All runs after the fix were clean.
   - zinkbench recorded 0 `[DRMSTAT]` samples. Its stats parser no longer matches the current log; the session itself was fine.
 
 ## Housekeeping / for the orchestrator
-- **The desktop's `/run/media/forain/samsung970pro512` hit 100 % (24 KiB free)** while my first x86_64 build was writing its f2fs image. Other lanes' builds there will fail with ENOSPC. I removed my worktree and outputs, which brought it back to 2.2 GB free. That is still very low. The biggest sibling dirs are mame 43G, leandros-artifacts 32G, coreutils 25G, brush 23G and old lane worktrees of 7–13G each (term20, wgpuapps, ctrlq, applets, integ, lazystack). I left them alone.
+- **The desktop's `/mnt/disk` hit 100 % (24 KiB free)** while my first x86_64 build was writing its f2fs image. Other lanes' builds there will fail with ENOSPC. I removed my worktree and outputs, which brought it back to 2.2 GB free. That is still very low. The biggest sibling dirs are mame 43G, leandros-artifacts 32G, coreutils 25G, brush 23G and old lane worktrees of 7–13G each (term20, wgpuapps, ctrlq, applets, integ, lazystack). I left them alone.
 - Suggested TODO.md change: delete the first "Open work (2026-09-24)" bullet, or replace it with "CLOSED 2026-10-01 (lane/futexload): fixed by futexsig/futexrem; timed FUTEX_WAIT + handler = EINTR, as on Linux 7.2; 0 EINTR in 200 loaded iterations per arch".
 - Scripts are in the session scratchpad and not committed: `guestrun.sh`, `futextimed.c`, `macsmoke.py`.

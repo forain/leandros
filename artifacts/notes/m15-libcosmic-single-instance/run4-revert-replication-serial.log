@@ -168,31 +168,31 @@ M15B: ==== BEGIN sizes ====
 M15B: ==== END sizes ====
 M15B: ==== BEGIN ctrl.log ====
   [32m INFO[0m  [32mCurrent Locale: [][0m
-    [2;3mat[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/requester.rs:299 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/requester.rs:299 [2;3mon[0m main
 
   [32m INFO[0m  [32mSelecting translations for domain "cosmic_settings"[0m
-    [2;3mat[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/lib.rs:602 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/lib.rs:602 [2;3mon[0m main
 
   [31mERROR[0m  [31merror loading system dark theme, [1;31merror[0m[31m: GetKey("list_button", Os { code: 2, kind: NotFound, message: "No such file or directory" })[0m
-    [2;3mat[0m /Users/forain/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/src/theme/mod.rs:95 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/src/theme/mod.rs:95 [2;3mon[0m main
 
 
 M15B: ==== END ctrl.log ====
 M15B: ==== BEGIN fix-head ====
   [32m INFO[0m  [32mCurrent Locale: [][0m
-    [2;3mat[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/requester.rs:299 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/requester.rs:299 [2;3mon[0m main
 
   [32m INFO[0m  [32mSelecting translations for domain "cosmic_settings"[0m
-    [2;3mat[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/lib.rs:602 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i18n-embed-0.16.0/src/lib.rs:602 [2;3mon[0m main
 
   [31mERROR[0m  [31merror loading system dark theme, [1;31merror[0m[31m: GetKey("list_button", Os { code: 2, kind: NotFound, message: "No such file or directory" })[0m
-    [2;3mat[0m /Users/forain/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/src/theme/mod.rs:95 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/src/theme/mod.rs:95 [2;3mon[0m main
 
   [33m WARN[0m  [33mfailed to get system locale, falling back to en-US[0m
-    [2;3mat[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cosmic-text-0.19.0/src/font/system.rs:423 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cosmic-text-0.19.0/src/font/system.rs:423 [2;3mon[0m main
 
   [33m WARN[0m  [33mFallback to loading from known font dir paths.[0m
-    [2;3mat[0m /Users/forain/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/fontdb-0.23.0/src/lib.rs:466 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/fontdb-0.23.0/src/lib.rs:466 [2;3mon[0m main
 
 [  62219.078]  -> wl_display#1.get_registry(new id wl_registry#2)
 [  62219.093]  -> wl_display#1.sync(new id wl_callback#3)
@@ -315,7 +315,7 @@ xkbcommon: ERROR: couldn't find a Compose file for locale "C" (mapped to "C")
     [2;3mat[0m cosmic-settings/src/pages/accessibility/magnifier.rs:55 [2;3mon[0m main
 
   [31mERROR[0m  [31mshortcuts custom config error: GetKey("custom", Os { code: 2, kind: NotFound, message: "No such file or directory" })[0m
-    [2;3mat[0m /Users/forain/.cargo/git/checkouts/cosmic-settings-daemon-8c237d6ae6a8c1ec/1af414f/config/src/shortcuts/mod.rs:43 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/git/checkouts/cosmic-settings-daemon-8c237d6ae6a8c1ec/1af414f/config/src/shortcuts/mod.rs:43 [2;3mon[0m main
 
   [33m WARN[0m  [33mError while loading theme: GetKey("list_button", Os { code: 2, kind: NotFound, message: "No such file or directory" })[0m
     [2;3mat[0m cosmic-settings/src/pages/desktop/appearance/theme_manager.rs:52 [2;3mon[0m main
@@ -360,7 +360,7 @@ xkbcommon: ERROR: couldn't find a Compose file for locale "C" (mapped to "C")
     [2;3mat[0m cosmic-settings/src/pages/desktop/window_management.rs:84 [2;3mon[0m main
 
   [31mERROR[0m  [31mshortcuts custom config error: GetKey("custom", Os { code: 2, kind: NotFound, message: "No such file or directory" })[0m
-    [2;3mat[0m /Users/forain/.cargo/git/checkouts/cosmic-settings-daemon-8c237d6ae6a8c1ec/1af414f/config/src/shortcuts/mod.rs:43 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/git/checkouts/cosmic-settings-daemon-8c237d6ae6a8c1ec/1af414f/config/src/shortcuts/mod.rs:43 [2;3mon[0m main
 
   [31mERROR[0m  [31mFailed to read config 'workspaces', [1;31merr[0m[31m: GetKey("workspaces", Os { code: 2, kind: NotFound, message: "No such file or directory" })[0m
     [2;3mat[0m cosmic-settings/src/pages/desktop/workspaces.rs:40 [2;3mon[0m main
@@ -375,10 +375,10 @@ xkbcommon: ERROR: couldn't find a Compose file for locale "C" (mapped to "C")
     [2;3mat[0m cosmic-settings/src/pages/applications/legacy_applications.rs:62 [2;3mon[0m main
 
   [31mERROR[0m  [31merror loading system dark theme, [1;31merror[0m[31m: GetKey("list_button", Os { code: 2, kind: NotFound, message: "No such file or directory" })[0m
-    [2;3mat[0m /Users/forain/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/src/theme/mod.rs:95 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/src/theme/mod.rs:95 [2;3mon[0m main
 
   [32m INFO[0m  [32mSystem theme: None[0m
-    [2;3mat[0m /Users/forain/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/iced/winit/src/lib.rs:843 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/iced/winit/src/lib.rs:843 [2;3mon[0m main
 
   [32m INFO[0m  [32mWindow attributes for id `Id(
     1,
@@ -435,7 +435,7 @@ xkbcommon: ERROR: couldn't find a Compose file for locale "C" (mapped to "C")
         },
     ),
 }[0m
-    [2;3mat[0m /Users/forain/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/iced/winit/src/lib.rs:433 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/git/checkouts/libcosmic-41009aea1d72760b/96a8204/iced/winit/src/lib.rs:433 [2;3mon[0m main
 
 [  66511.737]  -> wl_compositor#3.create_surface(new id wl_surface#34)
 [  66511.836]  -> xdg_wm_base#14.get_xdg_surface(new id xdg_surface#35, wl_surface#34)
@@ -445,7 +445,7 @@ xkbcommon: ERROR: couldn't find a Compose file for locale "C" (mapped to "C")
 [  66512.174]  -> wp_viewporter#11.get_viewport(new id wp_viewport#38, wl_surface#34)
 [  66512.233]  -> wp_fractional_scale_manager_v1#10.get_fractional_scale(new id wp_fractional_scale_v1#39, wl_surface#34)
   [33m WARN[0m  [33m`xdg_toplevel_icon_manager_v1` is not supported[0m
-    [2;3mat[0m /Users/forain/.cargo/git/checkouts/winit-d03127a0b2faf55d/71ce08c/winit-wayland/src/window/state.rs:1134 [2;3mon[0m main
+    [2;3mat[0m ~/.cargo/git/checkouts/winit-d03127a0b2faf55d/71ce08c/winit-wayland/src/window/state.rs:1134 [2;3mon[0m main
 
 [  66512.297]  -> wl_surface#34.set_opaque_region(nil)
 [  66512.347]  -> xdg_toplevel#36.set_app_id("com.system76.CosmicSettings")

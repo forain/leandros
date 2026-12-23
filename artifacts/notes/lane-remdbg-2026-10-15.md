@@ -158,7 +158,7 @@ this lane.
    this lane's build is needed anyway.
 3. Boot the laptop from the stick with Ethernet or Wi-Fi up. Then find it:
    - `python3 scripts/remote.py discover` (it may get its Arch DHCP address,
-     172.16.149.179);
+     192.0.2.179);
    - or read `DHCP configured, address:` on the console.
 4. Connect:
    - `export LEANDROS_REMOTE=<addr>`

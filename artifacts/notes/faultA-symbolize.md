@@ -1,6 +1,6 @@
 # Fault A — offline symbolization of the COSMIC-panel software-GL EL0 DATA ABORT (READ)
 
-**Lane:** host-only, read-only. `/Users/forain/code/leandros` untouched (M7s wave owns tree/QEMU).
+**Lane:** host-only, read-only. `~/code/leandros` untouched (M7s wave owns tree/QEMU).
 Pure offline disassembly of the shipped aarch64 GL stack with Apple-LLVM `objdump` (aarch64 target).
 
 **Fault A signature (given):** deterministic EL0 DATA ABORT **READ**, **FAR small (0x1B or 0x10)** =

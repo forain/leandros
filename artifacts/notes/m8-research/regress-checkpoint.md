@@ -1,6 +1,6 @@
 # M8 regression verification checkpoint
 
-Repo: /Users/forain/code/leandros @ e69f71b (clean). Verification/triage only.
+Repo: ~/code/leandros @ e69f71b (clean). Verification/triage only.
 
 ## Step log
 
@@ -44,7 +44,7 @@ Aggravating factor: wrapper shells whose own command line contains the literal
 
 FIX = serialize (one owner) + harness hardening (below). Killed the competitor.
 
-## Harness changes made (/Users/forain/code/leandros-artifacts/m7v_regress.py)
+## Harness changes made (~/code/leandros-artifacts/m7v_regress.py)
 - clean() now uses the non-self-matching pattern `qemu-syste[m]`.
 - added vm_alive() (serial socket present AND pidfile pid still alive) checked before and
   after every test; on death it logs a tail of qemu-stderr + serial log and aborts the

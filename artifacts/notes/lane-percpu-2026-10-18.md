@@ -377,7 +377,7 @@ regress alone. (Open item for procfix: sysacct keys never freed.)
 ## (historical) Hand-off to phase 3a
 
 State: branch `lane/percpu`, everything committed, worktree
-`/Users/forain/code/leandros/.claude/worktrees/agent-a716a84e7bd4e1bb0`.
+`~/code/leandros/.claude/worktrees/agent-a716a84e7bd4e1bb0`.
 Phase 2 keeps ALL scheduling under RUN_QUEUE (TASKS); the data is already
 split so 3a can move it.
 

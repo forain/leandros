@@ -79,7 +79,7 @@ Until then main's images still have the fan bug (patch 0002 missing). The kernel
   - Neither arch crashed: no EXIT line and no SEGV in any of the four proof sessions (x86_64 ran 300 s).
   - Network flake: the first Wikipedia attempt, with both arches booted at once, got "Server Not Found" (DNS) on both. Run again one at a time, it loaded.
 - Proof: `firefox-ffmagenta-{wikipedia,example}-{aarch64,x86_64}.png`. The older `firefox-https-wikipedia-aarch64.png` is the before picture.
-- Not done: the linux desktop comparison. 172.16.158.150 was unreachable from the Mac's network today, so a non-Mac host was not tested. Per the macmagenta note, unwritten texels are black/garbage there, so bug 1 would show as dark slivers (or not at all), and bug 2 would show the same way.
+- Not done: the linux desktop comparison. 192.0.2.150 was unreachable from the Mac's network today, so a non-Mac host was not tested. Per the macmagenta note, unwritten texels are black/garbage there, so bug 1 would show as dark slivers (or not at all), and bug 2 would show the same way.
 
 ### Tools
 - `magcount.py IMG.ppm...` counts `#FF00FF` pixels and prints their bbox.
@@ -160,7 +160,7 @@ Three different crashes on one arch smell like memory or register corruption rat
 ### Tools added
 - `nettool.c` (static musl, build line in the file): `resolve NAME`, `get HOST PORT PATH` (non-blocking connect, poll, SO_ERROR, getsockname/getpeername, HTTP/1.0 GET to EOF), `v6`. Stage with `LEANDROS_EXTRA_BIN=<dir>`; `scripts/mkfs-f2fs-populated.py` alone rebuilds an image in about 2 s.
 - Packet capture without root: `LEANDROS_QEMU_EXTRA="-object filter-dump,id=fd0,netdev=net0,file=/path/net.pcap"` on `driver.py start`, then `tcpdump -r`.
-- Host servers: the Mac's firewall lets python http.server through on 192.168.105.1; the linux desktop (172.16.158.150) is reachable from the guest too.
+- Host servers: the Mac's firewall lets python http.server through on 192.168.105.1; the linux desktop (192.0.2.150) is reachable from the guest too.
 
 ## Previous RESUME HERE (paused 2026-10-01, superseded)
 Branch `lane/firefox`, worktree `.claude/worktrees/agent-a40da30690bad16e4`. Not merged, not pushed. Base `7b28aa05`; everything up to `bb26903` is described further down. The tree is clean.

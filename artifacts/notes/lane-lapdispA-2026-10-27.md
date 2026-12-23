@@ -9,7 +9,7 @@ Default: `i915.extout` stays OFF (`== Some(1)` in drivers/src/i915/outputs.rs in
   (GET_CAP_SYNCOBJ_TIMELINE_IS_ZERO, SYNCOBJ_TIMELINE_WAIT_ENOSYS, V3D_VERSION_NAME_IS_EXACTLY_V3D); CONNECTOR_ENUM passes.
 - x86_64 default boot (headless, no GPU on Mac): boots, /dev/dri present. COSMIC not run (needs a GPU path).
 - aarch64 boot: /dev/dri present, hello OK.
-- NOT done: --rpi5 build; laptop (172.16.149.179 did not answer ping, skipped, no waiting).
+- NOT done: --rpi5 build; laptop (192.0.2.179 did not answer ping, skipped, no waiting).
 
 ## [MONITOR] steps for the user
 1. Laptop: deploy an INTEL=1 trial with per-boot `i915.extout=1` (laptop-deploy-kernel skill, --append, never bare espctl cmdline);

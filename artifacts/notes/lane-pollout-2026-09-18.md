@@ -11,7 +11,7 @@ under the 4096-byte PIPE_BUF threshold, so on the new (correct) rule it correctl
 stays not-writable, and the test's assertion was the stale side.
 
 Verified against real Linux, not from memory, as instructed: ssh'd to the desktop
-(172.16.158.150) and ran a `python3`/`os.pipe`+`fcntl(O_NONBLOCK)`+`select.poll`
+(192.0.2.150) and ran a `python3`/`os.pipe`+`fcntl(O_NONBLOCK)`+`select.poll`
 script that fills a stock 65536-byte Linux pipe to EAGAIN, then reads back byte
 counts one at a time around the boundary:
 - free=4095 bytes → `poll()` reports NOT writable.
@@ -44,7 +44,7 @@ passing (so nothing there needed correcting either). Left TODO.md untouched.
 
 Confirmed the bug: `scripts/build-all.sh`'s `build_doom()` runs
 `make -f Makefile.leandros ARCH=$arch ... clean` in the single shared sibling
-`/Users/forain/code/doomgeneric` (not a git repo; `../doomgeneric` resolves to
+`~/code/doomgeneric` (not a git repo; `../doomgeneric` resolves to
 the same physical directory from every worktree since they share `~/code/` as
 parent). `Makefile.leandros`'s `clean` target is `rm -rf x86_64 aarch64
 doom-x86_64 doom-aarch64` — wipes BOTH arches' object dirs and BOTH final
@@ -69,7 +69,7 @@ Planned fix (not implemented, not tested — do this next):
 4. Prove it with two concurrent `build-all.sh` runs from two worktrees (this one
    + a throwaway third worktree, NOT leandros-integ), then remove the throwaway.
 
-I did not touch `/Users/forain/code/doomgeneric/Makefile.leandros` or
+I did not touch `~/code/doomgeneric/Makefile.leandros` or
 `scripts/build-all.sh` at all — zero risk to the other lanes currently building
 against that shared sibling. Whoever picks this up next can start clean from the
 plan above.

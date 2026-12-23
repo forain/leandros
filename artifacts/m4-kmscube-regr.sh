@@ -4,7 +4,7 @@
 # Usage: m4-kmscube-regr.sh <arch>
 set -u
 ARCH="${1:-aarch64}"
-D=/Users/forain/code/leandros/.claude/skills/run-leandros/driver.py
+D=$HOME/code/leandros/.claude/skills/run-leandros/driver.py
 OUT=~/code/leandros-artifacts/notes/m4-screenshots
 mkdir -p "$OUT"
 clean() { python3 "$D" stop >/dev/null 2>&1; pkill -9 -f qemu-system 2>/dev/null; \

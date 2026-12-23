@@ -25,7 +25,7 @@
 - **Clock step** (`step_realtime_ns`): FUTEX_WAIT_BITSET|FUTEX_CLOCK_REALTIME and
   clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME) waiters re-translate their deadline
   (`sched::realtime_waiters_clock_was_set`), as do absolute realtime POSIX timers.
-- **relibc** (`/Users/forain/code/relibc`, src/header/unistd/alarm.rs): alarm() is
+- **relibc** (`~/code/relibc`, src/header/unistd/alarm.rs): alarm() is
   setitimer(ITIMER_REAL) on non-Redox targets (was a hidden timer_create timer, which only
   shared state with setitimer through the old slot-0 coupling).
 

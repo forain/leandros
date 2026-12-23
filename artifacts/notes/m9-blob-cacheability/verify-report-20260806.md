@@ -1,6 +1,6 @@
 # Blob-mapping cacheability — verification report (2026-08-06)
 
-Lane B. Linux box `forain@172.16.158.150`, `/home/forain/Projects/leandros`, EndeavourOS,
+Lane B. Linux box `user@192.0.2.150`, `~/Projects/leandros`, EndeavourOS,
 virglrenderer 1.3.0, QEMU 11.0.1. Base commit `a0f2c46`, clean tree; both pre-existing
 stashes left untouched. `blob_cacheability.patch` applied with `git apply` (7 files,
 +211/−21), plus two instrumentation additions described below.

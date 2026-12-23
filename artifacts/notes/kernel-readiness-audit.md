@@ -1,6 +1,6 @@
 # Kernel Readiness Audit — llvmpipe JIT, busy-poller census, image budget
 
-Host-only read-only lane. Repo `/Users/forain/code/leandros` untouched.
+Host-only read-only lane. Repo `~/code/leandros` untouched.
 Evidence is `file:line` against the tree at HEAD (main, 06defe1 + uncommitted syscall.rs instrumentation).
 
 ---

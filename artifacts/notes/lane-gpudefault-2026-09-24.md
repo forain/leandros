@@ -1,8 +1,8 @@
 # Lane gpudefault — 2026-09-25
 
 Branch `lane/gpudefault` (from origin/integ-wave-0924 `d16c563`), head `a03f1c1`, pushed.
-Worktrees: Mac `~/code/leandros-gpudefault`, desktop `/run/media/forain/samsung970pro512/leandros-siblings/leandros-gpudefault`.
-Scratch on desktop: `/run/media/forain/samsung970pro512/gpudefault-tmp/` (build.sh, gd-vnclag.py latency probe, zb/ zinkbench logs).
+Worktrees: Mac `~/code/leandros-gpudefault`, desktop `/mnt/disk/leandros-siblings/leandros-gpudefault`.
+Scratch on desktop: `/mnt/disk/gpudefault-tmp/` (build.sh, gd-vnclag.py latency probe, zb/ zinkbench logs).
 
 ## Phase 1: which GPU path works, per machine and arch
 | host | arch/accel | path | status |
