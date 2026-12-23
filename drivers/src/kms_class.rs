@@ -103,6 +103,8 @@ pub struct KKmsFlipOps {
     /// `queue` with the in-fence ids to wait first (`ids` x `n`, n <= 8; see `KmsFlip::queue_fenced`).
     /// Read only when `size` covers it.
     pub queue_fenced: Option<extern "C" fn(ctx: usize, token: u32, src_x: u32, src_y: u32, ev: u32, ids: *const u64, n: usize) -> i32>,
+    /// See `KmsFlip::flip_check`. Read only when `size` covers it.
+    pub flip_check: Option<extern "C" fn(ctx: usize, token: u32, src_x: u32, src_y: u32, asyn: bool) -> i32>,
 }
 
 #[repr(C)]
@@ -151,6 +153,8 @@ pub struct KKmsPipe2Ops {
     pub wait_frame: Option<extern "C" fn(ctx: usize, target: u32, timeout_ns: u64, out: *mut u64) -> bool>,
     pub vblank_enable: Option<extern "C" fn(ctx: usize, on: bool) -> bool>,
     pub console_restore: Option<extern "C" fn(ctx: usize)>,
+    /// See `KmsPipe::flip_check`. Read only when `size` covers it (an older module's table ends at `console_restore`).
+    pub flip_check: Option<extern "C" fn(ctx: usize, token: u32, src_x: u32, src_y: u32) -> i32>,
 }
 
 #[repr(C)]
@@ -185,7 +189,8 @@ pub struct KKmsModesetAOps {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct KKmsOverlayReq {
-    pub token: u32, pub src: [u32; 4], pub crtc_x: i32, pub crtc_y: i32, pub crtc_w: u32, pub crtc_h: u32,
+    /// `src`: x, y, w, h in 16.16 (`Fx16` is a transparent u32).
+    pub token: u32, pub src: [crate::fx16::Fx16; 4], pub crtc_x: i32, pub crtc_y: i32, pub crtc_w: u32, pub crtc_h: u32,
     pub zpos: u32, pub alpha: u16, pub blend: u8,
 }
 
@@ -256,6 +261,11 @@ fn f_wait(ns: u64) -> bool { let (t, c) = tb!(FL_T, FL_C); (t.wait_idle)(c, ns) 
 const FL_V1: usize = core::mem::offset_of!(KKmsFlipOps, queue_async);
 const FL_V2: usize = core::mem::offset_of!(KKmsFlipOps, vblank_enable);
 const FL_V3: usize = core::mem::offset_of!(KKmsFlipOps, queue_fenced);
+const FL_V4: usize = core::mem::offset_of!(KKmsFlipOps, flip_check);
+fn f_flip_check(tok: u32, sx: u32, sy: u32, asyn: bool) -> Result<(), DriverError> {
+    let (t, c) = tb!(FL_T, FL_C);
+    match t.flip_check { Some(f) if t.size as usize > FL_V4 => errno(f(c, tok, sx, sy, asyn)), _ => Ok(()) }
+}
 fn f_queue_fenced(tok: u32, sx: u32, sy: u32, ev: u32, ids: &[u64]) -> Result<(), DriverError> {
     let (t, c) = tb!(FL_T, FL_C);
     match t.queue_fenced { Some(f) if t.size as usize > FL_V3 => errno(f(c, tok, sx, sy, ev, ids.as_ptr(), ids.len())), _ => Err(DriverError::Errno(22)) }
@@ -311,6 +321,11 @@ fn o_mask(i: usize) -> u32 { let (t, c) = tb!(OU_T, OU_C); (t.crtc_mask)(c, i) }
 // extra pipes (const generic = slot: 0 = B, 1 = C)
 macro_rules! tbx { ($n:expr) => { (unsafe { &*PX_T[$n].load(Ordering::Acquire) }, PX_C[$n].load(Ordering::Acquire)) }; }
 const PX_V1: usize = core::mem::offset_of!(KKmsPipe2Ops, queue_fenced);
+const PX_V2: usize = core::mem::offset_of!(KKmsPipe2Ops, flip_check);
+fn p_flip_check<const N: usize>(tok: u32, sx: u32, sy: u32) -> Result<(), DriverError> {
+    let (t, c) = tbx!(N);
+    match t.flip_check { Some(f) if t.size as usize > PX_V2 => errno(f(c, tok, sx, sy)), _ => Ok(()) }
+}
 fn p_modeset<const N: usize>(i: usize, t2: &KmsTiming) -> Result<(), DriverError> { let (t, c) = tbx!(N); errno((t.modeset)(c, i, &to_c_timing(t2))) }
 fn p_disable<const N: usize>() { let (t, c) = tbx!(N); (t.disable)(c) }
 fn p_queue<const N: usize>(tok: u32, sx: u32, sy: u32, ev: u32) -> Result<(), DriverError> { let (t, c) = tbx!(N); errno((t.queue)(c, tok, sx, sy, ev)) }
@@ -398,7 +413,9 @@ pub fn register_raw(kind: u32, ops: *const u8, ctx: usize) -> i32 {
             gpu_kms::register(b);
         }
         KIND_FLIP => {
-            let o = get!(KKmsFlipOps);
+            // Size-gated: the first release of this table is `FL_V1` bytes.
+            let o = unsafe { &*(ops as *const KKmsFlipOps) };
+            if (o.size as usize) < FL_V1 { return -22; }
             if !claim(&FL_T, o as *const _) { return -17; }
             FL_C.store(ctx, Ordering::Release);
             gpu_kms::register_flip(FL.call_once(|| {
@@ -408,7 +425,8 @@ pub fn register_raw(kind: u32, ops: *const u8, ctx: usize) -> i32 {
                     frame: if v && o.frame.is_some() { Some(f_frame) } else { None },
                     wait_frame: if v && o.wait_frame.is_some() { Some(f_wait_frame) } else { None },
                     vblank_enable: if o.size as usize > FL_V2 && o.vblank_enable.is_some() { Some(f_vblank_enable) } else { None },
-                    queue_fenced: if o.size as usize > FL_V3 && o.queue_fenced.is_some() { Some(f_queue_fenced) } else { None } }
+                    queue_fenced: if o.size as usize > FL_V3 && o.queue_fenced.is_some() { Some(f_queue_fenced) } else { None },
+                    flip_check: if o.size as usize > FL_V4 && o.flip_check.is_some() { Some(f_flip_check) } else { None } }
             }));
         }
         KIND_CURSOR | KIND_CURSOR2 => {
@@ -449,7 +467,7 @@ pub fn register_raw(kind: u32, ops: *const u8, ctx: usize) -> i32 {
                 wait_frame: if v && o.wait_frame.is_some() { Some(p_wait_frame::<$n>) } else { None },
                 vblank_enable: if v && o.vblank_enable.is_some() { Some(p_vblank_enable::<$n>) } else { None },
                 console_restore: if v && o.console_restore.is_some() { Some(p_restore::<$n>) } else { None },
-                flip_check: None,
+                flip_check: if o.size as usize > PX_V2 && o.flip_check.is_some() { Some(p_flip_check::<$n>) } else { None },
             } }; }
             let pipe = if n == 0 { PX[0].call_once(|| mk!(0)) } else { PX[1].call_once(|| mk!(1)) };
             gpu_kms::register_pipe(n + 1, pipe);

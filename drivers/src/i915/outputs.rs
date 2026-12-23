@@ -11,10 +11,12 @@
 //! (`GMBUS0..5`). Status is re-probed on GETCONNECTOR whenever the live HPD
 //! bit changed (no DRM lock held there); every other path reads the cache.
 //!
-//! WHAT IS NOT. No second pipe / transcoder / DPLL / DDI modeset and no DP
-//! link training yet: the encoders report possible_crtcs 0, so a compositor
-//! lists the outputs (with EDID modes) but cannot light them. No HPD
-//! interrupt and no hotplug uevent: status updates when a client asks.
+//! Hotplug: the PCH interrupt feeds the `i915-hpd` thread, which probes, checks
+//! DP links and sends the uevent. Lighting an output is `pipeb.rs` / `extpipe.rs`
+//! (`i915.extpipe=1`); without it the encoders report possible_crtcs 0.
+//!
+//! HDMI modes are limited by the port (VBT), a DP++ adaptor (DDC address 0x40)
+//! and the sink's EDID, whichever is lowest (`hdmi::port_limit_khz`).
 //!
 //! Knobs: `i915.extout=1` enables it; `i915.extout_show=1` also reports extras that have no CRTC (debug; default hides them as disconnected); `i915.extout_aux=0` skips the
 //! boot-time AUX probe of unplugged ports (the register-path proof).
@@ -68,6 +70,8 @@ struct Port {
     iboost: Option<u32>,
     /// VBT hdmi_max_data_rate in kHz TMDS (0 = the platform's).
     max_tmds: u32,
+    /// The VBT calls it a DP++ port (HDMI through a passive adaptor).
+    dual: bool,
 }
 
 /// What the extra-pipe sequencer needs to know about a DDI (lane lapmulti-hdmi).
@@ -102,6 +106,8 @@ struct Conn {
     next_ns: u64,
     /// DP only: sink max link rate (kHz symbol clock) x lanes, from DPCD 0x001/0x002.
     dp_khz: u32,
+    /// HDMI only: TMDS limit in kHz of adaptor, cable and sink (`hdmi::port_limit_khz`), 0 = the platform's.
+    tmds_khz: u32,
     /// fnv1a of the EDID bytes at the last probe (0 = none).
     edid_hash: u32,
     /// Bumped when presence, EDID, mode list or DP rate changed (Linux `epoch_counter`).
@@ -178,7 +184,8 @@ fn sim_edid(ddi: u8) -> alloc::vec::Vec<u8> {
 
 /// DRM_DEBUG_FAKE_HPD with an argument: `ev` 0 unplug, 1 plug, 2 DP short pulse (link
 /// loss on the lit sink), 3 dongle: the DDI's DP sink becomes a branch device and the sink
-/// behind it toggles (SINK_COUNT 1 <-> 0) with a short pulse only. Sets the simulated sink state and raises the same pulse bits
+/// behind it toggles (SINK_COUNT 1 <-> 0) with a short pulse only, 4 the lit sink's link breaks for
+/// good with a short pulse, or (second time, no pulse) can be trained again. Sets the simulated sink state and raises the same pulse bits
 /// the PCH ISR would, so `i915-hpd` runs reprobe -> hpd_event -> uevent as on hardware.
 fn sim_hpd(ddi: u32, ev: u32) {
     if (5..=8).contains(&ev) { return force_hpd(ddi, ev); }
@@ -192,10 +199,11 @@ fn sim_hpd(ddi: u32, ev: u32) {
             SIM_SINKS.fetch_xor(1 << ddi, Ordering::AcqRel);
             HPD_PENDING.fetch_or(1 << shift | 1 << 31, Ordering::AcqRel);
         }
+        4 => if super::pipeb::sim_break_link(ddi) { HPD_PENDING.fetch_or(1 << shift | 1 << 31, Ordering::AcqRel); }
         _ => { super::pipeb::sim_lose_link(ddi); HPD_PENDING.fetch_or(1 << shift | 1 << 31, Ordering::AcqRel); }
     }
     ilog!("outputs: simulated HPD DDI-{} {} (plug mask 0x{:x})", (b'A' + ddi as u8) as char,
-        match ev { 0 => "unplug", 1 => "plug", 3 => "dongle sink toggle (short pulse)", _ => "short pulse" }, SIM_PLUG.load(Ordering::Relaxed));
+        match ev { 0 => "unplug", 1 => "plug", 3 => "dongle sink toggle (short pulse)", 4 => "link broken / repaired", _ => "short pulse" }, SIM_PLUG.load(Ordering::Relaxed));
     HPD_WAKE.up();
 }
 
@@ -252,6 +260,14 @@ pub(super) fn conn_ddi(idx: usize) -> Option<(u8, bool)> {
     PORTS.lock().get(c.port).map(|p| (p.ddi, c.is_dp))
 }
 
+/// What an HDMI-A connector's sink allows: (TMDS limit in kHz, 0 = the platform's; it is an HDMI
+/// sink, not DVI). Cache only.
+pub(super) fn conn_hdmi(idx: usize) -> Option<(u32, bool)> {
+    let l = CONNS.lock();
+    let c = l.get(idx)?;
+    Some((c.tmds_khz, super::hdmi::edid_hdmi_sink(&c.info.edid_vec())))
+}
+
 /// Present state of extra connector `idx`: (connected, EDID signature). Cache only.
 pub(super) fn conn_sig(idx: usize) -> Option<(bool, u64)> {
     let c = CONNS.lock().get(idx).map(|c| c.info)?;
@@ -294,11 +310,11 @@ pub(super) fn set_vbt(vbt: &[u8]) {
                     let aux = match c[0x19] { 0x10 => 1, 0x20 => 2, 0x30 => 3, 0x40 => 0, _ => ddi };
                     // The same DDI can appear as an HDMI-only and a DP child: merge.
                     if let Some(q) = out.iter_mut().find(|q: &&mut Port| q.ddi == ddi) {
-                        q.dp |= dp; q.hdmi |= hdmi;
+                        q.dp |= dp; q.hdmi |= hdmi; q.dual |= super::hdmi::vbt_dual_mode(ty);
                     } else {
                         let (lane_rev, iboost) = super::extpipe::vbt_child_phy(c);
                         let rate = match c[7] >> 5 { 1 => 297_000, 2 => 165_000, 3 => 594_000, 4 => 340_000, 5 => 300_000, _ => 0 };
-                        out.push(Port { ddi, gmbus_pin: c[0x13], aux, dp, hdmi, level: Some(c[7] & 0x1F), max_tmds: rate, lane_rev, iboost });
+                        out.push(Port { ddi, gmbus_pin: c[0x13], aux, dp, hdmi, level: Some(c[7] & 0x1F), max_tmds: rate, dual: super::hdmi::vbt_dual_mode(ty), lane_rev, iboost });
                     }
                 }
             }
@@ -330,7 +346,7 @@ pub(super) fn init(d: &Device) {
         // SFUSE_STRAP bit 2/1/0 = DDI B/C/D present; SKL default GMBUS pins.
         let s = if d.fake { 0b110 } else { m.r(SFUSE_STRAP) };
         for (bit, ddi, pin) in [(2u32, 1u8, 5u8), (1, 2, 4), (0, 3, 6)] {
-            if s & (1 << bit) != 0 { ports.push(Port { ddi, gmbus_pin: pin, aux: ddi, dp: true, hdmi: true, level: None, max_tmds: 0, lane_rev: false, iboost: None }); }
+            if s & (1 << bit) != 0 { ports.push(Port { ddi, gmbus_pin: pin, aux: ddi, dp: true, hdmi: true, level: None, max_tmds: 0, dual: false, lane_rev: false, iboost: None }); }
         }
         if d.fake { "fake device" } else { "SFUSE_STRAP" }
     };
@@ -375,7 +391,7 @@ pub(super) fn init(d: &Device) {
 
 fn conn(port: usize, is_dp: bool, type_id: u32) -> Conn {
     let info = KmsConnInfo { conn_type: if is_dp { 10 } else { 11 }, type_id, enc_type: 2, ..Default::default() };
-    Conn { port, is_dp, type_id, info, hpd: u8::MAX, fail: 0, next_ns: 0, dp_khz: 0, edid_hash: 0, epoch: 0 }
+    Conn { port, is_dp, type_id, info, hpd: u8::MAX, fail: 0, next_ns: 0, dp_khz: 0, tmds_khz: 0, edid_hash: 0, epoch: 0 }
 }
 
 /// Enable PCH hotplug detection for DDI B/C/D (Linux spt_hpd_detection_setup).
@@ -405,7 +421,7 @@ pub(super) fn cdclk_khz(m: &Mmio) -> Option<u32> {
 fn mode_ok(m: &Mmio, c: &Conn, t: &KmsTiming) -> bool {
     if c.is_dp {
         if c.dp_khz != 0 && t.clock_khz as u64 * 3 > c.dp_khz as u64 { return false; }
-    } else if t.clock_khz > 300_000 { return false; }
+    } else if t.clock_khz > if c.tmds_khz != 0 { c.tmds_khz.min(300_000) } else { 300_000 } { return false; }
     match cdclk_khz(m) { Some(cd) => t.clock_khz <= cd, None => true }
 }
 
@@ -446,6 +462,7 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
     inf.connected = false;
     inf.nmodes = 0;
     let mut dp_khz = 0u32;
+    let mut tmds_khz = 0u32;
     let mut clean = true;
     let mut over = 0;
     let mut edid_hash = 0u32;
@@ -489,7 +506,16 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
                 inf.mm_w = edid[21] as u32 * 10;
                 inf.mm_h = edid[22] as u32 * 10;
                 inf.set_edid_blocks(&edid);
-                let cc = Conn { dp_khz, ..c };
+                if !c.is_dp {
+                    let ada = if FAKE.load(Ordering::Relaxed) { 0 } else {
+                        let mut r = [0u8; 32];
+                        let got = gmbus_read_dual_mode(&m, p.gmbus_pin, &mut r).is_ok();
+                        super::hdmi::dual_mode_max_khz(got.then_some(&r), p.dual)
+                    };
+                    tmds_khz = super::hdmi::port_limit_khz(p.max_tmds, ada, &edid);
+                    if tmds_khz != 0 { ilog!("outputs: HDMI-A-{} TMDS limit {} kHz (VBT {}, DP++ adaptor {}, HDMI sink {})", c.type_id, tmds_khz, p.max_tmds, ada, super::hdmi::edid_hdmi_sink(&edid)); }
+                }
+                let cc = Conn { dp_khz, tmds_khz, ..c };
                 let (sel, dropped) = super::edid::select(super::edid::modes(&edid), |t| mode_ok(&m, &cc, &to_timing(t)));
                 for t in sel.iter().take(inf.modes.len()) { inf.modes[inf.nmodes] = to_timing(t); inf.nmodes += 1; }
                 if let Some(d) = edid.get(54..72) {
@@ -512,6 +538,7 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
         inf = c.info;
         edid_hash = c.edid_hash;
         dp_khz = c.dp_khz;
+        tmds_khz = c.tmds_khz;
         over = 0;
     }
     {
@@ -522,6 +549,7 @@ fn reprobe(i: usize) -> Option<KmsConnInfo> {
             if kms_hpd::epoch_changed(&old, &new) { e.epoch = e.epoch.wrapping_add(1); }
             e.info = inf;
             e.dp_khz = dp_khz;
+            e.tmds_khz = tmds_khz;
             e.edid_hash = edid_hash;
             if clean || c.fail + 1 >= kms_hpd::PROBE_ATTEMPTS {
                 e.hpd = hpd as u8;
@@ -664,9 +692,24 @@ fn aux_i2c_read_block(m: &Mmio, ch: u8, blk: usize, edid: &mut [u8; 128]) -> Res
 
 fn gmbus_read_edid(m: &Mmio, pin: u8, edid: &mut alloc::vec::Vec<u8>) -> Result<(), &'static str> {
     if FAKE.load(Ordering::Relaxed) { return Err("fake device"); }
+    gmbus_clocked(m, || super::edid::read_all(|blk, out| gmbus_read_edid_inner(m, pin, blk, out)).map(|e| *edid = e))
+}
+
+/// The registers of a DP++ adaptor (DDC address 0x40). Ports without one answer with a NAK.
+fn gmbus_read_dual_mode(m: &Mmio, pin: u8, out: &mut [u8; 32]) -> Result<(), &'static str> {
+    gmbus_clocked(m, || {
+        m.w(GMBUS4, 0);
+        m.w(GMBUS5, 0);
+        m.w(GMBUS0, pin as u32);
+        gmbus_index_read(m, 0x40, 0, out)
+    })
+}
+
+/// Run `f` with the GMBUS unit's clock gating off.
+fn gmbus_clocked<T>(m: &Mmio, f: impl FnOnce() -> T) -> T {
     let gate = m.r(SOUTH_DSPCLK_GATE_D);
     m.w(SOUTH_DSPCLK_GATE_D, gate | GMBUSUNIT_CLK_GATE_DIS);
-    let r = super::edid::read_all(|blk, out| gmbus_read_edid_inner(m, pin, blk, out)).map(|e| *edid = e);
+    let r = f();
     m.w(SOUTH_DSPCLK_GATE_D, gate);
     r
 }
@@ -690,7 +733,6 @@ fn gmbus_read_edid_inner(m: &Mmio, pin: u8, blk: usize, edid: &mut [u8; 128]) ->
     m.w(GMBUS4, 0);
     m.w(GMBUS5, 0);
     m.w(GMBUS0, pin as u32); // 100 kHz
-    let len = 128u32;
     if blk >= 2 {
         m.w(GMBUS3, (blk / 2) as u32);
         m.w(GMBUS1, 1 << 30 | 1 << 25 | 1 << 16 | (0x30 << 1));
@@ -703,14 +745,19 @@ fn gmbus_read_edid_inner(m: &Mmio, pin: u8, blk: usize, edid: &mut [u8; 128]) ->
             return Err(e);
         }
     }
-    // CYCLE_INDEX (offset) + CYCLE_WAIT, read from 0x50.
-    m.w(GMBUS1, 1 << 30 | 1 << 26 | 1 << 25 | len << 16 | ((blk % 2) as u32 * 128) << 8 | (0x50 << 1) | 1);
+    gmbus_index_read(m, 0x50, (blk % 2) as u8 * 128, edid)
+}
+
+/// Read `buf.len()` (at most 256) bytes from `index` of the device at `addr`, then release the bus. The
+/// pin is selected already.
+fn gmbus_index_read(m: &Mmio, addr: u32, index: u8, buf: &mut [u8]) -> Result<(), &'static str> {
+    // CYCLE_INDEX (offset) + CYCLE_WAIT.
+    m.w(GMBUS1, 1 << 30 | 1 << 26 | 1 << 25 | (buf.len() as u32) << 16 | (index as u32) << 8 | addr << 1 | 1);
     let mut r = Ok(());
-    let mut off = 0usize;
-    while off < 128 {
+    for c in buf.chunks_mut(4) {
         if let Err(e) = gmbus_wait_rdy(m) { r = Err(e); break; }
         let w = m.r(GMBUS3).to_le_bytes();
-        for j in 0..4 { if off < 128 { edid[off] = w[j]; off += 1; } }
+        c.copy_from_slice(&w[..c.len()]);
     }
     if r.is_ok() {
         let _ = m.wait(GMBUS2, 1 << 14, 1 << 14, 50_000);

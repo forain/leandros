@@ -7,6 +7,7 @@ pub mod regs;
 pub mod job;
 #[cfg(feature = "rpi-hevc-api")]
 pub mod front;
+pub mod ctrl;
 pub mod sand;
 pub mod sand30;
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "rpi-hevc"))]
@@ -266,7 +267,8 @@ pub mod hw {
             // stops with an EXHAUSTED status when the row is full (Linux phase1_claimed).
             let pu_stride = sizing::row_stride(b.pu.len, ch);
             let coeff_stride = sizing::row_stride(b.coeff.len, ch);
-            if pu_stride == 0 || coeff_stride == 0 || b.out_y == 0 || b.out_c == 0 || (plan.mk_aux && b.mv_base == 0) {
+            if pu_stride == 0 || coeff_stride == 0 || b.out_y == 0 || b.out_c == 0 || (plan.mk_aux && b.mv_base == 0)
+                || (plan.dpbno_col.is_some() && b.col_base == 0) {
                 return Err(RunError::BadBuffer);
             }
             // Phase 1.

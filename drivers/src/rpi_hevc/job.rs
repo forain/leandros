@@ -377,7 +377,7 @@ impl<'a> Builder<'a> {
         if weighted {
             let w = &sh.weights;
             let lden = 1i32 << w.luma_log2_denom;
-            let clog = (w.luma_log2_denom as i32 + w.delta_chroma_log2_denom) as u32 & 31;
+            let clog = (w.luma_log2_denom as i32 + w.delta_chroma_log2_denom) as u32;
             let cden = 1i32 << clog;
             self.msgs.push((w.luma_log2_denom | ((((w.delta_luma_weight[l][idx] + lden) as u32) & 0x1ff) << 3)) as u16);
             self.msgs.push((w.luma_offset[l][idx] & 0xff) as u16);
@@ -449,7 +449,8 @@ impl<'a> Builder<'a> {
         self.write_slice(slice_const, endx, endy);
         if reset_qp_y {
             let off = 6 * self.sps.bit_depth_luma_minus8;
-            self.w(RPI_QP, off + slice_qp);
+            // A 10-bit picture may have a negative slice QP.
+            self.w(RPI_QP, off.wrapping_add(slice_qp));
         }
         self.w(RPI_MODE, pause_mode | (((endx == self.ctb_w - 1) as u32) << 17) | (((endy == self.ctb_h - 1) as u32) << 18));
         self.w(RPI_CONTROL, ctb_col | (ctb_row << 16));
@@ -543,6 +544,58 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// Is every parameter in the range H.265 gives it and in the width of its register field? The callers pass on
+/// what a client or a stream says; the core parses the bitstream with these values and has no checks of its own.
+fn check_params(sps: &Sps, pps: &Pps, log2_ctb: u32) -> Result<(), JobError> {
+    let ok = |c: bool| if c { Ok(()) } else { Err(JobError::BadParam) };
+    let min_cb = sps.log2_min_cb_minus3 + 3;
+    let cb_mask = (1u32 << min_cb) - 1;
+    ok(sps.width & cb_mask == 0 && sps.height & cb_mask == 0 && sps.width <= 0xffff && sps.height <= 0xffff)?;
+    let min_tb = sps.log2_min_tb_minus2.saturating_add(2);
+    let max_tb = min_tb.saturating_add(sps.log2_diff_max_min_tb);
+    ok(min_tb < min_cb && max_tb <= log2_ctb.min(5))?;
+    ok(sps.max_th_depth_inter <= log2_ctb - min_tb && sps.max_th_depth_intra <= log2_ctb - min_tb)?;
+    if sps.pcm {
+        let min_pcm = sps.log2_min_pcm_cb_minus3.saturating_add(3);
+        ok(sps.pcm_bit_depth_luma_minus1 < sps.bit_depth_luma_minus8 + 8 && sps.pcm_bit_depth_chroma_minus1 < sps.bit_depth_chroma_minus8 + 8)?;
+        ok(min_pcm.saturating_add(sps.log2_diff_max_min_pcm_cb) <= log2_ctb.min(5))?;
+    }
+    ok(pps.diff_cu_qp_delta_depth <= sps.log2_diff_max_min_cb)?;
+    ok((-12..=12).contains(&pps.cb_qp_offset) && (-12..=12).contains(&pps.cr_qp_offset))?;
+    ok(pps.log2_parallel_merge_level_minus2.saturating_add(2) <= log2_ctb)?;
+    // No profile the core decodes combines the two, and the command list describes one or the other.
+    if pps.entropy_coding_sync && (pps.col_bd.len() > 2 || pps.row_bd.len() > 2) { return Err(JobError::Unsupported); }
+    // Every tile has a width and a height.
+    for bd in [&pps.col_bd, &pps.row_bd] { ok(bd.first() == Some(&0) && bd.windows(2).all(|w| w[0] < w[1]))?; }
+    Ok(())
+}
+
+/// The same for one slice segment; `temporal_mvp` is the picture's flag (that of its first slice).
+fn check_slice(sps: &Sps, pps: &Pps, sh: &Slice, temporal_mvp: bool) -> Result<(), JobError> {
+    let ok = |c: bool| if c { Ok(()) } else { Err(JobError::BadParam) };
+    ok(sh.slice_type <= SLICE_I)?;
+    let qp = 26i32.saturating_add(pps.init_qp_minus26).saturating_add(sh.qp_delta);
+    ok((-6 * sps.bit_depth_luma_minus8 as i32..=51).contains(&qp))?;
+    // The slice's own offset and its sum with the picture's (H.265 7.4.7.1).
+    for (slice, pic) in [(sh.cb_qp_offset, pps.cb_qp_offset), (sh.cr_qp_offset, pps.cr_qp_offset)] {
+        ok((-12..=12).contains(&slice) && (-12..=12).contains(&slice.saturating_add(pic)))?;
+    }
+    ok((-6..=6).contains(&sh.beta_offset_div2) && (-6..=6).contains(&sh.tc_offset_div2))?;
+    if sh.slice_type == SLICE_I { return Ok(()); }
+    let nlists = if sh.slice_type == SLICE_B { 2 } else { 1 };
+    ok(sh.num_ref_idx_active_minus1[..nlists].iter().all(|&n| n < MAX_REFS as u32 - 1))?;
+    ok(sh.five_minus_max_num_merge_cand <= 4)?;
+    if temporal_mvp {
+        let l = if sh.slice_type == SLICE_B && !sh.collocated_from_l0 { 1 } else { 0 };
+        ok(sh.collocated_ref_idx <= sh.num_ref_idx_active_minus1[l])?;
+    }
+    if if sh.slice_type == SLICE_P { pps.weighted_pred } else { pps.weighted_bipred } {
+        let w = &sh.weights;
+        ok(w.luma_log2_denom <= 7 && (0..=7).contains(&(w.luma_log2_denom as i32).saturating_add(w.delta_chroma_log2_denom)))?;
+    }
+    Ok(())
+}
+
 /// Phase-2 `RPI_CONFIG2` word.
 fn mk_config2(sps: &Sps, pps: &Pps, log2_ctb: u32, mk_aux: bool, temporal_mvp: bool, cb: i32, cr: i32) -> u32 {
     let mut c = (sps.bit_depth_luma_minus8 + 8) | ((sps.bit_depth_chroma_minus8 + 8) << 4);
@@ -574,8 +627,8 @@ pub fn build_plan(sps: &Sps, pps: &Pps, dpb: &[DpbEntry], scaling: Option<&Scali
                   slices: &[Slice], src_addrs: &[u64], nal_unit_type: u32, temporal_id_plus1: u32) -> Result<Plan, JobError> {
     if slices.is_empty() || slices.len() != src_addrs.len() { return Err(JobError::BadParam); }
     if sps.bit_depth_luma_minus8 != sps.bit_depth_chroma_minus8 || sps.bit_depth_luma_minus8 > 2 { return Err(JobError::Unsupported); }
-    if sps.chroma_format_idc != 1 { return Err(JobError::Unsupported); }
-    let log2_ctb = sps.log2_min_cb_minus3 + 3 + sps.log2_diff_max_min_cb;
+    if sps.chroma_format_idc != 1 || sps.separate_colour_plane { return Err(JobError::Unsupported); }
+    let log2_ctb = sps.log2_min_cb_minus3.saturating_add(3).saturating_add(sps.log2_diff_max_min_cb);
     if !(4..=6).contains(&log2_ctb) || sps.width == 0 || sps.height == 0 { return Err(JobError::BadParam); }
     let ctb_w = (sps.width + (1 << log2_ctb) - 1) >> log2_ctb;
     let ctb_h = (sps.height + (1 << log2_ctb) - 1) >> log2_ctb;
@@ -583,7 +636,8 @@ pub fn build_plan(sps: &Sps, pps: &Pps, dpb: &[DpbEntry], scaling: Option<&Scali
     let tile_h = (pps.row_bd.len() as u32).saturating_sub(1);
     if tile_w == 0 || tile_h == 0 || pps.col_bd.last() != Some(&ctb_w) || pps.row_bd.last() != Some(&ctb_h) { return Err(JobError::BadParam); }
     let sh0 = &slices[0];
-    if sh0.segment_addr != 0 { return Err(JobError::BadParam); }
+    check_params(sps, pps, log2_ctb)?;
+    if sh0.segment_addr != 0 || sh0.dependent || (sh0.temporal_mvp && !sps.temporal_mvp) { return Err(JobError::BadParam); }
     let mut b = Builder {
         sps, pps, dpb, scaling, log2_ctb, ctb_w, ctb_h, tile_w, tile_h,
         cmds: Vec::with_capacity(8192), msgs: Vec::new(), entry: Entry::default(), reg_slicestart: 0,
@@ -602,12 +656,15 @@ pub fn build_plan(sps: &Sps, pps: &Pps, dpb: &[DpbEntry], scaling: Option<&Scali
     for (i, sh) in slices.iter().enumerate() {
         let last = i + 1 == slices.len();
         if sh.segment_addr >= ctb_w * ctb_h || sh.bit_size / 8 <= sh.data_byte_offset { return Err(JobError::BadParam); }
+        check_slice(sps, pps, sh, sh0.temporal_mvp)?;
+        // The list says for each slice where the one before it ended: they come in decoding order.
+        let start_ts = b.rs_to_ts[sh.segment_addr as usize];
+        if i > 0 && start_ts <= b.start_ts { return Err(JobError::BadParam); }
         b.slice_qp = 26 + pps.init_qp_minus26 + sh.qp_delta;
         b.max_merge = if sh.slice_type == SLICE_I { 0 } else { 5u32.saturating_sub(sh.five_minus_max_num_merge_cand) };
         b.nb_refs[0] = if sh.slice_type == SLICE_I { 0 } else { sh.num_ref_idx_active_minus1[0] + 1 };
         b.nb_refs[1] = if sh.slice_type != SLICE_B { 0 } else { sh.num_ref_idx_active_minus1[1] + 1 };
-        if b.nb_refs[0] > MAX_REFS as u32 || b.nb_refs[1] > MAX_REFS as u32 { return Err(JobError::BadParam); }
-        b.start_ts = b.rs_to_ts[sh.segment_addr as usize];
+        b.start_ts = start_ts;
         b.start_ctb_x = sh.segment_addr % ctb_w;
         b.start_ctb_y = sh.segment_addr / ctb_w;
         let prev_rs = if b.start_ts == 0 { 0 } else { b.ts_to_rs[(b.start_ts - 1) as usize] };

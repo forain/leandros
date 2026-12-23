@@ -70,6 +70,8 @@ pub struct DrmFramebuffer {
     /// `drm_release_open` removes an open's framebuffers when it closes, as
     /// upstream `drm_fb_release` does for a `drm_file`.
     pub owner: u32,
+    /// The user it counts for.
+    pub uid: u32,
     /// Token of a framebuffer the registered KMS backend (`gpu_kms`) wraps
     /// around one of its own GEM handles, or 0. Such a framebuffer has no
     /// guest pages and no virtio resource: it is presented and destroyed
@@ -113,6 +115,7 @@ impl DrmFramebuffer {
             bo_obj: 0,
             bo_more: [0; 3],
             owner: 0,
+            uid: 0,
             ext_fb: 0,
             fourcc: 0,
         }
@@ -137,6 +140,7 @@ impl DrmFramebuffer {
             bo_obj: 0,
             bo_more: [0; 3],
             owner: 0,
+            uid: 0,
             ext_fb: 0,
             fourcc: 0,
         }

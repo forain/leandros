@@ -30,3 +30,9 @@ pub const GTL: [u8; 17] = [
 /// The tile store address word inside the BO (GTL): patching it aims the store anywhere.
 pub const STORE_PATCH: usize = 0x40b;
 pub const PATCHES: [usize; 4] = [0x1e, 0x54, 0x58, 0x40b];
+
+/// Mipmap job of `/bin/v3dmmutest` (TFU_MIPS): a square RGBA8 image, its levels after the first, and the
+/// bytes these take below level 0 (`submit::mesa_chain_range`, checked in drivers/v3d-tests).
+pub const TFU_MIP_DIM: u32 = 256;
+pub const TFU_MIP_LEVELS: u32 = 8;
+pub const TFU_MIP_BELOW: u32 = 87_488;

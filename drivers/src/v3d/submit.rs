@@ -300,7 +300,7 @@ fn tfu_image_bytes(t: TfuTiling, w: u64, h: u64, cpp: u64, stride: u64) -> Optio
 /// `w0` x `h0` (levels laid out from the smallest up, 2D, one layer) = the distance from the base
 /// of level `hi` to that of level `lo - 1`: with a TFU base level `b` the levels `b+1 ..= b+n` sit
 /// below IOA (`lo = b + 1`, `hi = b + n`).
-fn mesa_chain_range(w0: u64, h0: u64, cpp: u64, lo: u32, hi: u32) -> u64 {
+pub fn mesa_chain_range(w0: u64, h0: u64, cpp: u64, lo: u32, hi: u32) -> u64 {
     let (uw, uh) = utile(cpp);
     let (ubw, ubh) = (2 * uw, 2 * uh);
     let pw = 2 * (minify(w0, 1)).next_power_of_two();
@@ -581,6 +581,8 @@ mod hw {
 
     static QUEUE: Mutex<ClQueue> = Mutex::new(ClQueue::new());
     static PENDING: AtomicU32 = AtomicU32::new(0);
+    /// A fence outside the queue signalled: look at the waiting jobs again.
+    static RECHECK: AtomicBool = AtomicBool::new(false);
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static REGS: AtomicPtr<MmioRegs> = AtomicPtr::new(core::ptr::null_mut());
     static VER: AtomicU32 = AtomicU32::new(0);
@@ -604,6 +606,8 @@ mod hw {
         fn reinit(&self, regs: &dyn V3dRegs) -> bool {
             let ok = mmu::reenable(regs);
             irq::enable(regs, VER.load(Ordering::Relaxed));
+            // Done bits latched for the job the reset killed must not complete the next one.
+            PENDING.store(0, Ordering::Release);
             ok
         }
         fn switch_pt(&self, regs: &dyn V3dRegs, pt_pa: u64) -> Switch {
@@ -632,10 +636,19 @@ mod hw {
         loop {
             let mut q = match QUEUE.try_lock() { Some(q) => q, None => return };
             let bits = PENDING.swap(0, Ordering::AcqRel);
+            RECHECK.store(false, Ordering::SeqCst);
             q.service(r, &HwEnv, bits);
             drop(q);
-            if PENDING.load(Ordering::Acquire) == 0 { return; }
+            if PENDING.load(Ordering::Acquire) == 0 && !RECHECK.load(Ordering::SeqCst) { return; }
         }
+    }
+
+    /// An outside fence signalled (a flip's, from its vblank interrupt): a job waiting for it starts
+    /// now instead of at the next tick.
+    pub fn fence_kick() {
+        if !active() { return; }
+        RECHECK.store(true, Ordering::SeqCst);
+        service();
     }
 
     fn core_hook(bits: u32) {
@@ -664,11 +677,20 @@ mod hw {
         stats_line();
         let r = match regs() { Some(r) => r, None => return };
         let mut hang = None;
+        let mut dep_timeout = None;
         if let Some(mut q) = QUEUE.try_lock() {
             if !q.idle() {
-                let (phase, before) = (q.running_phase(), q.stats.timeouts);
+                let (phase, before, deps) = (q.running_phase(), q.stats.timeouts, q.stats.dep_timeouts);
                 q.tick(r, &HwEnv);
                 if q.stats.timeouts != before { hang = Some((phase, q.stats, q.hang_regs)); }
+                if q.stats.dep_timeouts != deps { dep_timeout = Some(q.stats); }
+            }
+        }
+        if let Some(st) = dep_timeout {
+            if st.dep_timeouts <= 8 || st.dep_timeouts % 32 == 0 {
+                crate::kenv::v3d::serial_debug(&alloc::format!(
+                    "[v3d] job failed: its in-fence did not signal in {} s (dep_timeouts={} submitted={} completed={})\n",
+                    super::super::queue::DEP_TIMEOUT_NS / 1_000_000_000, st.dep_timeouts, st.submitted, st.completed));
             }
         }
         // A hang resets the GPU and bumps GLOBAL_RESET_COUNTER, which Mesa reads as an innocent
@@ -707,13 +729,13 @@ mod hw {
     }
 
     /// Task context: queues a job; `alloc_fence` runs under the queue lock so fence order equals
-    /// queue order (the global watermark retirement depends on it).
-    /// A full queue hands the job back (its BO references are still the caller's).
+    /// submission order.
+    /// A full queue (or a client that holds its share of it) hands the job back (its BO references are still the caller's).
     pub fn submit(mut job: ClJob, alloc_fence: &mut dyn FnMut() -> u64) -> Result<u64, ClJob> {
         if QUEUE.lock().free_chunks() < 2 { let _ = add_chunk(); }
         let fence = {
             let mut q = QUEUE.lock();
-            if !q.has_space() { return Err(job); }
+            if !q.has_space_for(&job.ctx) { return Err(job); }
             job.fence = alloc_fence();
             let f = job.fence;
             let _ = q.push(job); // cannot fail: space checked under the same lock
@@ -784,11 +806,14 @@ mod hw {
             15 => QUEUE.lock().stats.resets,
             16 => 0,
             // Per-client MMU diagnostics (v3dmmutest): fault count, last faulting VA, switches,
-            // refused switches, live contexts.
+            // refused switches, live contexts, jobs failed on a dependency that never signalled, jobs
+            // started before an older one that still waited for a dependency.
             17 => irq::MMU_FAULTS.load(Ordering::Relaxed),
             18 => irq::LAST_FAULT_VA.load(Ordering::Relaxed),
             19 => QUEUE.lock().stats.switches,
             20 => QUEUE.lock().stats.switch_fail,
+            22 => QUEUE.lock().stats.dep_timeouts,
+            23 => QUEUE.lock().stats.overtakes,
             21 => mmu::ctx_stats().map_or(0, |s| s.0 as u64),
             _ => return None,
         })

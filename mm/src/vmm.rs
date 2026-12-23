@@ -157,7 +157,9 @@ pub static DEFERRED_FREES: AtomicUsize = AtomicUsize::new(0);
 pub static DEFERRED_TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
 
 fn release_deferred(d: Deferred) {
-    for phys in d.frames { crate::pageref::unref_or_free(phys, 0); }
+    let mut shared = false;
+    for phys in d.frames { shared |= !crate::pageref::unref_or_free(phys, 0); }
+    if shared { crate::pageref::released(); }
     for (phys, order) in d.blocks { buddy_free(phys, order); }
     for (phys, len) in d.dev { device_vma_release(phys, len); }
     if !d.tables.is_empty() {
@@ -901,12 +903,13 @@ impl AddressSpace {
         let mut batch = 0usize;
         let mut freed = 0usize;
         let mut pt_freed = 0usize;
+        let mut shared = false;
         // Free all VMA backing pages.
         for slot in self.regions.iter_mut() {
             if let Some(region) = slot.take() {
                 if region.lazy {
                     for (_, phys) in region.lazy_pages.present() {
-                        if crate::pageref::unref_or_free(phys, 0) { freed += 1; }
+                        if crate::pageref::unref_or_free(phys, 0) { freed += 1; } else { shared = true; }
                         batch += 1;
                         if batch >= TEARDOWN_BATCH {
                             batch = 0;
@@ -929,6 +932,7 @@ impl AddressSpace {
                 vmo_release(region.vmo);
             }
         }
+        if shared { crate::pageref::released(); }
         // Free the page-table tree: every intermediate node `map_page`
         // allocated on the way down, then the root (PGD on AArch64, PML4 on
         // x86-64). Every level below the root was allocated by this address

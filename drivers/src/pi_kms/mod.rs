@@ -46,6 +46,7 @@ pub mod yuv;
 
 pub use modeset::{big_allowed, boot_mode, current as current_mode, find as find_mode, modes, ready as modeset_ready, set_mode, refuse_bigger_than_boot};
 
+use crate::fx16::Fx16;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -91,6 +92,9 @@ const LIST_WORDS: usize = dlist::PLANE_WORDS + 1;
 const CURSOR_BYTES: usize = 256 * 256 * 4;
 static CURSOR_KNOB: AtomicBool = AtomicBool::new(false);
 static OVL_KNOB: AtomicBool = AtomicBool::new(true);
+/// `pi.kms.yuv=1` and the filter kernel is loaded: the overlays take NV12 / P030 buffers.
+static YUV_ON: AtomicBool = AtomicBool::new(false);
+pub fn yuv_planes() -> bool { YUV_ON.load(Ordering::Relaxed) && OVL_KNOB.load(Ordering::Relaxed) }
 /// Phys of the two cursor image buffers (CURSOR_BYTES each); 0 when none.
 static CURSOR_BUF: AtomicU64 = AtomicU64::new(0);
 static CURSOR_ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -120,12 +124,13 @@ struct State {
     cur_phys: u64, cur_pitch: u32, cur_w: u32, cur_h: u32,
     pend_phys: u64, pend_pitch: u32, pend_w: u32, pend_h: u32,
     ev: u32,
-    /// Overlay/cursor planes (index `plane::CURSOR` is the cursor) and the UPM allocator they draw from.
-    slots: [Slot; plane::SLOTS],
-    /// Stacking value per plane slot (overlays changeable through the DRM zpos property).
-    zpos: [u32; plane::SLOTS],
+    /// Overlay/cursor planes (index `plane::CURSOR` is the cursor; an object of 0 is the driver's own
+    /// cursor buffer) and the UPM/LBM allocator every CRTC's planes draw from.
+    slots: plane::SlotSet,
+    /// Overlay planes of the commit being applied: the next `queue` or `overlay_show` takes them.
+    staged: plane::Staged,
     upm: plane::UpmAlloc,
-    /// UPM blocks released by a hidden plane: (base, handle, frame count then).
+    /// UPM / LBM blocks released by a hidden plane: (base, handle, frame count then).
     upm_stale: Vec<(u32, u32, u32)>,
     /// The primary the newest list shows (None before the first flip).
     last_prim: Option<Prim>,
@@ -144,15 +149,6 @@ struct State {
     frames: u32,
     last_hd: u32,
     flips: u64,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Slot {
-    req: Option<plane::Req>,
-    /// v3d BO behind the framebuffer (0: the driver's own cursor buffer).
-    obj: u32,
-    /// (base units, units, handle) of its UPM buffer.
-    upm: Option<(u32, u32, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -315,6 +311,18 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
             }
         }
     }
+    if cmdline.split_ascii_whitespace().any(|t| t == "pi.kms.yuv=1") {
+        // A scaled firmware plane on channel 1 would use line buffers we do not know about.
+        let fw_scales = chs[1].enabled && {
+            let head = chs[1].head();
+            let n = dlist::MAX_WORDS.min(DLIST_ADDR_WORDS.saturating_sub(head));
+            let raw: Vec<u32> = (0..n).map(|i| dl_word(head + i)).collect();
+            dlist::walk(&raw).map_or(true, |li| li.planes[..li.n].iter().any(|q| !q.unity))
+        };
+        upm.kernel = if fw_scales { None } else { load_kernel(&mut alloc, hi) };
+        YUV_ON.store(upm.kernel.is_some(), Ordering::Relaxed);
+        log(&format!("[pikms] yuv overlays: {} (kernel at {:?}, fw_scales={})\n", if upm.kernel.is_some() { "on" } else { "off" }, upm.kernel, fw_scales as u8));
+    }
     let knob = |k: &str| !cmdline.split_ascii_whitespace().any(|t| t == k);
     CURSOR_KNOB.store(knob("pi.kms.cursor=0"), Ordering::Relaxed);
     OVL_KNOB.store(knob("pi.kms.overlays=0"), Ordering::Relaxed);
@@ -328,7 +336,7 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     *STATE.lock() = Some(State {
         port, phase: Phase::Adopted, alloc, cur: 0, pend: 0, pending: false, cur_obj: 0, pend_obj: 0, ev: 0,
         cur_phys: 0, cur_pitch: 0, cur_w: 0, cur_h: 0, pend_phys: 0, pend_pitch: 0, pend_w: 0, pend_h: 0,
-        slots: [Slot::default(); plane::SLOTS], zpos: [1, 2, plane::CURSOR_ZPOS], upm, upm_stale: Vec::new(), last_prim: None,
+        slots: plane::SlotSet::new(), staged: plane::Staged::new(), upm, upm_stale: Vec::new(), last_prim: None,
         cur_len: 0, pend_len: 0, cur_ov: [0; plane::SLOTS], pend_ov: [0; plane::SLOTS], cur_cursor: None, pend_cursor: None,
         extra: Vec::new(), issued_ns: 0, stale: Vec::new(), retire: Vec::new(), frames: 0, last_hd: hd_count(), flips: 0,
     });
@@ -617,7 +625,10 @@ pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result
     }
     let s = g.as_mut().ok_or(DriverError::NotFound)?;
     let prim = Prim { obj, phys, pitch, w, h };
-    let comp = compose(s, &prim)?;
+    // The commit's overlay planes go into the same list as its primary.
+    let (old, _) = apply_staged(s);
+    let comp = match compose(s, &prim) { Ok(c) => c, Err(e) => { s.slots.undo(&old); return Err(e); } };
+    s.staged = plane::Staged::new();
     let head = comp.head;
     let now = sched::monotonic_ns();
     install(s, comp, &prim, now, false);
@@ -651,6 +662,21 @@ pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result
     Ok(())
 }
 
+/// Put the PPF filter kernel of the YUV planes in dlist RAM, once: a copy an earlier kernel left
+/// there (it stays across a kexec) is used again. Returns its word offset.
+fn load_kernel(alloc: &mut dlist::DlistAlloc<32>, hi: usize) -> Option<u32> {
+    let k = yuv::kernel_words();
+    let same = |at: usize| k.iter().enumerate().all(|(i, &w)| dl_word(at + i) == w);
+    // `DlistAlloc` hands out 8-word aligned blocks, so a copy of ours is on such a boundary.
+    if (2048..hi.saturating_sub(k.len())).step_by(8).any(same) {
+        if let Some(at) = alloc.alloc(k.len(), |at, _| same(at)) { return Some(at as u32); }
+    }
+    let at = alloc.alloc(k.len(), |at, n| (0..n).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 }))?;
+    for (i, w) in k.iter().enumerate() { wr(DLIST_OFF + (at + i) * 4, *w); }
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); }
+    Some(at as u32)
+}
+
 // ---- list composition: primary + overlay/cursor planes -------------------------------------------
 
 /// A composed list written to dlist RAM, not yet pointed at.
@@ -666,50 +692,27 @@ fn unref_all(prim: u32, ov: &[u32; plane::SLOTS]) {
     for &o in ov { if o != 0 { dri::v3d_scanout_unref(o); } }
 }
 
-/// The UPM buffer of slot `i` for a plane of `pitch`, (re)allocated when it is missing or too small.
-fn ensure_upm(s: &mut State, i: usize, pitch: u32) -> Option<(u32, u32)> {
-    let units = plane::upm_units(pitch, 0);
-    if let Some((b, u, h)) = s.slots[i].upm {
-        if u >= units { return Some((b, h)); }
-        s.upm_stale.push((b, h, s.frames));
-        s.slots[i].upm = None;
-    }
-    let (b, h) = s.upm.alloc(units)?;
-    s.slots[i].upm = Some((b, units, h));
-    Some((b, h))
-}
-
-/// Release slot `i`'s UPM buffer once the HVS has surely left it.
-fn release_upm(s: &mut State, i: usize) {
-    if let Some((b, _, h)) = s.slots[i].upm.take() { s.upm_stale.push((b, h, s.frames)); }
+/// Hide slot `i`; its HVS memory is freed once the HVS has surely left it.
+fn hide_slot(s: &mut State, i: usize) {
+    let State { slots, upm_stale, frames, .. } = s;
+    slots.hide(i, &mut |b, h| upm_stale.push((b, h, *frames)));
 }
 
 /// Write a list showing `prim` plus every visible slot; takes one BO reference per plane.
 fn compose(s: &mut State, p: &Prim) -> Result<Comp, DriverError> {
     if p.obj != 0 && !dri::v3d_scanout_ref_obj(p.obj) { return Err(DriverError::NotFound); }
     let (cw, chh) = (s.port.ch.width, s.port.ch.lines);
-    let mut words: [Option<[u32; plane::WORDS]>; plane::SLOTS] = [None; plane::SLOTS];
-    let mut ov = [0u32; plane::SLOTS];
-    let mut placed_cursor = None;
-    for i in 0..plane::SLOTS {
-        let Some(req) = s.slots[i].req else { continue };
-        let Some(pl) = plane::place(&req, cw, chh).ok().flatten() else { continue };
-        let Some((base, handle)) = ensure_upm(s, i, req.fb.pitch) else { proc::set_err("no UPM space for a plane"); continue };
-        let o = s.slots[i].obj;
-        if o != 0 && !dri::v3d_scanout_ref_obj(o) { continue; }
-        ov[i] = o;
-        words[i] = Some(plane::encode(&req, &pl, base, handle));
-        if i == plane::CURSOR { placed_cursor = Some(pl); }
-    }
     let prim_list = dlist::build_primary_sized(&s.port.fw_words, p.phys, p.pitch, p.w, p.h);
     let mut prim_words = [0u32; plane::WORDS];
     prim_words.copy_from_slice(&prim_list[..plane::WORDS]);
-    let mut out = [0u32; plane::LIST_MAX];
-    let (len, offs) = plane::build_list_ordered(&mut out, &prim_words, &words, &plane::stack_order(&s.zpos));
+    let State { slots, upm, upm_stale, frames, .. } = s;
+    let c = slots.compose(&prim_words, cw, chh, upm, &mut |b, h| upm_stale.push((b, h, *frames)), &mut |_, o| dri::v3d_scanout_ref_obj(o));
+    if c.no_mem { proc::set_err("no HVS memory for a plane"); }
+    let plane::Composed { out, len, offs, ov, cursor, .. } = c;
     {
-        let o = plane::stack_order(&s.zpos);
+        let o = plane::stack_order(&s.slots.zpos);
         let code = (o[0] * 100 + o[1] * 10 + o[2]) as u32;
-        if proc::LIST_ORDER.swap(code, Ordering::Relaxed) != code && words[0].is_some() && words[1].is_some() { proc::ZPOS_REORDERS.fetch_add(1, Ordering::Relaxed); }
+        if proc::LIST_ORDER.swap(code, Ordering::Relaxed) != code && offs[0].is_some() && offs[1].is_some() { proc::ZPOS_REORDERS.fetch_add(1, Ordering::Relaxed); }
     }
     let Some(head) = s.alloc.alloc(len, |at, n| (0..n).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 })) else {
         unref_all(p.obj, &ov);
@@ -718,8 +721,7 @@ fn compose(s: &mut State, p: &Prim) -> Result<Comp, DriverError> {
     };
     for (i, wd) in out[..len].iter().enumerate() { wr(DLIST_OFF + (head + i) * 4, *wd); }
     unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)); }
-    let cursor = match (offs[plane::CURSOR], placed_cursor) { (Some(o), Some(pl)) => Some((head + o, pl)), _ => None };
-    Ok(Comp { head, len, ov, cursor })
+    Ok(Comp { head, len, ov, cursor: cursor.map(|(o, pl)| (head + o, pl)) })
 }
 
 /// Point the channel at a composed list. `replace`: a list still waiting to latch is dropped in favour of
@@ -771,62 +773,84 @@ pub fn overlay_count() -> usize {
     if is_live() && OVL_KNOB.load(Ordering::Relaxed) && proc::LIVE.load(Ordering::Relaxed) == 1 { plane::OVERLAYS } else { 0 }
 }
 
-fn map_err(e: plane::PlaneErr) -> DriverError {
-    let _ = e;
-    DriverError::InvalidParameter
-}
-
 /// Atomic check (TEST_ONLY and real commits): the plane clips, is unity, its UPM buffer and a list fit.
 pub fn overlay_check(idx: usize, r: &plane::Req) -> Result<(), DriverError> {
     if idx >= plane::OVERLAYS { return Err(DriverError::InvalidParameter); }
     let mut g = STATE.lock();
     let s = g.as_mut().ok_or(DriverError::NotFound)?;
-    let placed = plane::place(r, s.port.ch.width, s.port.ch.lines).map_err(map_err)?;
-    if placed.is_none() { return Ok(()); }
-    let units = plane::upm_units(r.fb.pitch, 0);
-    let have = s.slots[idx].upm.map_or(false, |u| u.1 >= units);
-    if !have {
-        let mut t = s.upm;
-        if t.alloc(units).is_none() { proc::set_err("overlay check: no UPM space"); return Err(DriverError::InvalidParameter); }
-    }
+    s.slots.check(idx, r, s.port.ch.width, s.port.ch.lines, &s.upm).map_err(|e| {
+        match e {
+            plane::PlaneErr::NoUpm => proc::set_err("overlay check: no UPM space"),
+            plane::PlaneErr::NoLbm => proc::set_err("overlay check: no line-buffer space"),
+            _ => {}
+        }
+        DriverError::InvalidParameter
+    })?;
+    if plane::place(r, s.port.ch.width, s.port.ch.lines).ok().flatten().is_none() { return Ok(()); }
     match s.alloc.alloc(plane::LIST_MAX, |at, n| (0..n).all(|i| { let x = dl_word(at + i); x == DLIST_FREE || x == 0 })) {
         Some(at) => { s.alloc.free(at); Ok(()) }
         None => { proc::set_err("overlay check: no free dlist RAM"); Err(DriverError::InvalidParameter) }
     }
 }
 
-/// Set overlay `idx`'s stacking value; takes effect with the next `overlay_set` (the same commit).
+/// Set overlay `idx`'s stacking value; takes effect with the next list.
 pub fn overlay_zpos(idx: usize, z: u32) -> Result<(), DriverError> {
     if idx >= plane::OVERLAYS { return Err(DriverError::InvalidParameter); }
     let mut g = STATE.lock();
     let s = g.as_mut().ok_or(DriverError::NotFound)?;
-    s.zpos[idx] = z.min(plane::CURSOR_ZPOS - 1);
+    s.slots.zpos[idx] = z.min(plane::CURSOR_ZPOS - 1);
     Ok(())
 }
 
 /// Current stacking value of overlay `idx`.
 pub fn overlay_zpos_get(idx: usize) -> u32 {
-    STATE.lock().as_ref().map_or(1 + idx as u32, |s| s.zpos[idx.min(plane::OVERLAYS - 1)])
+    STATE.lock().as_ref().map_or(1 + idx as u32, |s| s.slots.zpos[idx.min(plane::OVERLAYS - 1)])
 }
 
-/// Show (`Some((obj, req))`) or hide overlay `idx`.
-pub fn overlay_set(idx: usize, plane_req: Option<(u32, plane::Req)>) -> Result<(), DriverError> {
+/// Note what the commit being applied asks of overlay `idx`: show (`Some((obj, req))`) or hide it. On screen
+/// with the commit's flip (`queue`), or without one by `overlay_show`.
+pub fn overlay_stage(idx: usize, plane_req: Option<(u32, plane::Req)>, zpos: Option<u32>) -> Result<(), DriverError> {
     if idx >= plane::OVERLAYS { return Err(DriverError::InvalidParameter); }
-    {
+    let mut g = STATE.lock();
+    let s = g.as_mut().ok_or(DriverError::NotFound)?;
+    s.staged.set(idx, plane_req, zpos);
+    proc::OVL_SETS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The commit failed before anything of it was shown.
+pub fn overlay_drop() {
+    if let Some(s) = STATE.lock().as_mut() { s.staged = plane::Staged::new(); }
+}
+
+fn apply_staged(s: &mut State) -> (plane::Saved, bool) {
+    let State { slots, staged, upm_stale, frames, .. } = s;
+    slots.apply(staged, &mut |b, h| upm_stale.push((b, h, *frames)))
+}
+
+/// The staged planes become the current ones without a list: the next list has them.
+pub fn overlay_keep() {
+    if let Some(s) = STATE.lock().as_mut() { apply_staged(s); s.staged = plane::Staged::new(); }
+}
+
+/// Show the staged planes with the primary that is up; nothing to do when the commit's flip took them.
+pub fn overlay_show() -> Result<(), DriverError> {
+    let old = {
         let mut g = STATE.lock();
         let s = g.as_mut().ok_or(DriverError::NotFound)?;
-        match plane_req {
-            Some((obj, r)) => { s.slots[idx].req = Some(r); s.slots[idx].obj = obj; }
-            None => {
-                if s.slots[idx].req.is_none() { return Ok(()); }
-                s.slots[idx].req = None;
-                s.slots[idx].obj = 0;
-                release_upm(s, idx);
-            }
-        }
-    }
-    proc::OVL_SETS.fetch_add(1, Ordering::Relaxed);
-    rebuild()
+        if s.staged.is_empty() { return Ok(()); }
+        let (old, changed) = apply_staged(s);
+        s.staged = plane::Staged::new();
+        if !changed { return Ok(()); }
+        old
+    };
+    rebuild().map_err(|e| { if let Some(s) = STATE.lock().as_mut() { s.slots.undo(&old); } e })
+}
+
+/// Show or hide overlay `idx` now, without a flip.
+pub fn overlay_set(idx: usize, plane_req: Option<(u32, plane::Req)>) -> Result<(), DriverError> {
+    overlay_stage(idx, plane_req, None)?;
+    overlay_show()
 }
 
 // ---- cursor plane -------------------------------------------------------------------------------
@@ -852,11 +876,11 @@ pub fn cursor_set(src_phys: u64, pitch: u32, size: u32, x: i32, y: i32) -> bool 
     {
         let mut g = STATE.lock();
         let Some(s) = g.as_mut() else { return false };
-        s.slots[plane::CURSOR].req = Some(plane::Req {
-            fb: plane::Fb { phys: dst_phys, pitch: size * 4, w: size, h: size, argb: true },
-            src: [0, 0, size << 16, size << 16], x, y, w: size, h: size, alpha: 0xffff, blend: 0,
+        s.slots.req[plane::CURSOR] = Some(plane::Req {
+            fb: plane::Fb { phys: dst_phys, pitch: size * 4, w: size, h: size, argb: true, yuv: None },
+            src: [Fx16::ZERO, Fx16::ZERO, Fx16::px(size), Fx16::px(size)], x, y, w: size, h: size, alpha: 0xffff, blend: 0,
         });
-        s.slots[plane::CURSOR].obj = 0;
+        s.slots.obj[plane::CURSOR] = 0;
     }
     proc::CURSOR_SETS.fetch_add(1, Ordering::Relaxed);
     rebuild().is_ok()
@@ -867,10 +891,10 @@ pub fn cursor_move(x: i32, y: i32) {
     {
         let mut g = STATE.lock();
         let Some(s) = g.as_mut() else { return };
-        let Some(mut req) = s.slots[plane::CURSOR].req else { return };
+        let Some(mut req) = s.slots.req[plane::CURSOR] else { return };
         req.x = x;
         req.y = y;
-        s.slots[plane::CURSOR].req = Some(req);
+        s.slots.req[plane::CURSOR] = Some(req);
         let now = plane::place(&req, s.port.ch.width, s.port.ch.lines).ok().flatten();
         let newest = if s.pending { s.pend_cursor } else { s.cur_cursor };
         if let (Some(n), Some((_, old))) = (now, newest) {
@@ -896,9 +920,8 @@ pub fn cursor_hide() {
     {
         let mut g = STATE.lock();
         let Some(s) = g.as_mut() else { return };
-        if s.slots[plane::CURSOR].req.is_none() { return; }
-        s.slots[plane::CURSOR].req = None;
-        release_upm(s, plane::CURSOR);
+        if s.slots.req[plane::CURSOR].is_none() { return; }
+        hide_slot(s, plane::CURSOR);
     }
     let _ = rebuild();
 }

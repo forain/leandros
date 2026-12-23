@@ -3,12 +3,13 @@
 //! This module provides the kernel-side interface that userspace applications
 //! like DOOM can use to communicate with the DRM subsystem.
 
+use crate::fx16::Fx16;
 use ::core::slice;
 use ::core::ptr;
 use super::drm::*;
 use super::drm_driver::*;
 use super::{Driver, DriverError};
-use crate::syncobj_core::{Fence, FenceId, Lookup, Payload, WaitState};
+use crate::syncobj_core::{Fence, FenceId, Lookup, Payload, SeqFences, WaitState};
 
 // ── Standard Linux DRM IOCTL Constants ───────────────────────────────────────
 
@@ -1480,7 +1481,7 @@ struct drm_virtgpu_context_init {
     ctx_set_params: u64,
 }
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use alloc::vec;
 use alloc::collections::VecDeque;
@@ -1640,13 +1641,12 @@ pub fn sg_pages_of_obj(obj: u32) -> Option<alloc::vec::Vec<usize>> {
 /// Return a dumb buffer's pages to the buddy allocator, contiguous or scattered.
 fn dumb_free_backing(b: &DumbBuf) {
     v3d_dumb_va_release(b.obj);
-    bo_uncharge(b.obj);
     if !b.sg {
-        bo_free_block(b.phys, b.order);
+        pages_free(b.phys, b.order);
         return;
     }
     if let Some(frames) = DUMB_SG.lock().remove(&b.obj) {
-        for (p, o) in frames { bo_free_block(p, o); }
+        for (p, o) in frames { pages_free(p, o); }
     }
 }
 
@@ -1664,36 +1664,189 @@ fn dumb_free_backing(b: &DumbBuf) {
 // `sys_mmap` installs them with `map_shared_frames`, whose VMA owns those pins.
 // munmap (also partial), mremap, fork (each child VMA takes its own +1) and
 // exit already release such a VMA page by page with `unref_or_free`. The BO's
-// own teardown releases its pages through `bo_free_block`, which frees the
-// block whole when nothing else holds a page of it, and otherwise drops the
-// owner's reference page by page so the last holder frees each page.
+// own teardown releases its pages through `pages_free`, which frees the
+// block whole when nothing else holds a page of it, and otherwise keeps it
+// until the last mapping is gone.
 //
 // Ordering: a pin finds the BO under its map lock; teardown removes the record
 // under that same lock before it frees. A pin therefore either lands before
 // the removal (and teardown sees the page tracked) or finds nothing.
 
-/// Buffer pages per user (`drm_quota`).
+/// Buffer pages per user (`drm_quota`). Leaf lock.
 static BO_LEDGER: Mutex<crate::drm_quota::Ledger> = Mutex::new(crate::drm_quota::Ledger::new());
 
-/// Charge the pages of a new BO object to the calling user: at most three
-/// quarters of the memory for one user, unlimited with CAP_SYS_RESOURCE (and
-/// for the kernel itself). ENOMEM above that, and nothing is charged.
-fn bo_charge(obj: u32, pages: usize) -> Result<(), DriverError> {
-    if sched::caps::host_capable(CAP_SYS_RESOURCE) { return Ok(()); }
-    let uid = sched::ruid_of(sched::current_pid());
-    if BO_LEDGER.lock().charge(uid, obj, pages, mm::buddy::total_pages() / 4 * 3) { Ok(()) } else { Err(DriverError::Errno(12)) }
+/// The calling user, and the pages they may have: three quarters of the
+/// memory. `None` with CAP_SYS_RESOURCE (and for the kernel itself): no limit, not counted.
+fn bo_limit() -> Option<(u32, usize)> {
+    const CAP_SYS_RESOURCE: u32 = 24;
+    if sched::caps::host_capable(CAP_SYS_RESOURCE) { return None; }
+    Some((sched::ruid_of(sched::current_pid()), mm::buddy::total_pages() / 4 * 3))
 }
 
-const CAP_SYS_RESOURCE: u32 = 24;
+/// Charge the pages `[phys, phys + pages * 4096)` of a new buffer to the
+/// calling user. False above the limit, and nothing is charged.
+/// The charge ends when `pages_free` has given the pages back.
+pub fn pages_charge(phys: usize, pages: usize) -> bool {
+    let Some((uid, limit)) = bo_limit() else { return true };
+    if BO_LEDGER.lock().charge(uid, phys >> 12, pages, limit) { return true; }
+    // Buffers that are gone may still be charged because their last unmapping was just now.
+    lingering_reap();
+    BO_LEDGER.lock().charge(uid, phys >> 12, pages, limit)
+}
 
-/// The object is gone.
-fn bo_uncharge(obj: u32) { BO_LEDGER.lock().uncharge(obj); }
+/// The same for an object that has no pages here: it counts as one.
+fn bo_charge_obj(obj: u32) -> Result<(), DriverError> {
+    let Some((uid, limit)) = bo_limit() else { return Ok(()) };
+    if BO_LEDGER.lock().charge_obj(uid, obj, limit) { Ok(()) } else { Err(DriverError::Errno(12)) }
+}
+fn bo_uncharge_obj(obj: u32) { BO_LEDGER.lock().uncharge_obj(obj); }
 
-/// Free a BO backing block of `2^order` pages at `phys`, honouring mmap pins.
-fn bo_free_block(phys: usize, order: usize) {
-    if mm::pageref::free_block_pinned(phys, order) {
-        BO_FREES_DEFERRED.fetch_add(1, Ordering::Relaxed);
+/// A zeroed block of `2^order` pages for a buffer, below the physical address `below`
+/// (`usize::MAX` = anywhere), charged to the calling user.
+/// `Err(true)`: the user is at the limit; `Err(false)`: no such block is free.
+fn block_alloc(order: usize, below: usize) -> Result<usize, bool> {
+    let get = || if below == usize::MAX { mm::buddy::alloc(order) } else { mm::buddy::alloc_below(order, below) };
+    let phys = match get() {
+        Some(p) => p,
+        None => { lingering_reap(); get().ok_or(false)? }
+    };
+    if !pages_charge(phys, 1 << order) { mm::buddy::free(phys, order); return Err(true); }
+    pages_zero(phys, 4096usize << order);
+    Ok(phys)
+}
+
+/// `block_alloc` for the GPU backends. Give the block back with `pages_free`.
+pub fn pages_alloc(order: usize) -> Option<usize> { block_alloc(order, usize::MAX).ok() }
+
+/// Clear `[phys, phys + len)`, which may be large: where interrupts are masked
+/// and no spin lock is held, they get a window every 2 MiB.
+pub fn pages_zero(phys: usize, len: usize) {
+    const STEP: usize = 2 << 20;
+    let base = mm::phys_to_virt(phys) as *mut u8;
+    let mut off = 0;
+    while off < len {
+        let n = (len - off).min(STEP);
+        unsafe { ptr::write_bytes(base.add(off), 0, n); }
+        off += n;
+        if off < len { irq_breath(); }
     }
+}
+
+/// A window for interrupts in a long loop, where they are masked and no spin
+/// lock is held. No task switch: the caller holds pages nobody else knows about.
+fn irq_breath() {
+    if sched::irqs_masked() && sched::current_pid() != 0
+        && !sched::irqctx::in_interrupt() && sched::irqctx::atomic_depth() == 0 && sched::spinheld::held() == 0 {
+        sched::preempt_disable();
+        sched::irq_window();
+        sched::preempt_enable_no_resched();
+    }
+}
+
+/// A buffer is done with the `2^order` pages at `phys`. Pages of a charged
+/// block that is still mapped stay with the kernel, and charged, until the last
+/// mapping is gone, as in Linux, where a mapping holds the whole object. A
+/// block without a charge goes back page by page (`free_block_pinned`).
+/// True when some page was still held.
+pub fn pages_free(phys: usize, order: usize) -> bool {
+    let len = mm::buddy::PAGE_SIZE << order;
+    if !mm::pageref::any_tracked(phys, len) { block_give_back(phys, order); return false; }
+    BO_FREES_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    let queued = BO_LEDGER.lock().is_charged(phys >> 12) && {
+        let mut l = LINGERING.lock();
+        // And one for the block a reaper may have in hand.
+        let ok = l.try_reserve(2).is_ok();
+        if ok { mm::pageref::watch_releases(true); l.push_back(Lingering { phys, order, clear: 0 }); }
+        ok
+    };
+    if queued {
+        // The last mapping may have gone before the push.
+        lingering_kick();
+    } else {
+        BO_LEDGER.lock().uncharge(phys >> 12, 1 << order);
+        mm::pageref::free_block_pinned(phys, order);
+    }
+    true
+}
+
+/// End the charge, then free: once free, the pages may be charged to somebody else.
+fn block_give_back(phys: usize, order: usize) {
+    BO_LEDGER.lock().uncharge(phys >> 12, 1 << order);
+    // Through kva's gate: a module's mapping of these pages may still be going away.
+    mm::kva::free_frames(phys, order, mm::kva::buddy_free);
+}
+
+/// A block whose buffer is gone and that some process still maps.
+struct Lingering {
+    phys: usize,
+    order: usize,
+    /// Bytes from the start that nobody maps. They stay so: only a mapping of
+    /// a page can give rise to another one.
+    clear: usize,
+}
+/// Every block is in here, except the one the holder of `REAPER` looks at. Leaf lock.
+static LINGERING: Mutex<VecDeque<Lingering>> = Mutex::new(VecDeque::new());
+/// One reaper at a time: whoever has it knows that no block is in other hands.
+static REAPER: sched::ksync::KMutex<()> = sched::ksync::KMutex::new(());
+
+/// Look at up to `max` of the next `left` lingering blocks and free those
+/// nobody maps any more. Returns how many are left to look at.
+fn lingering_pass(max: usize, left: usize) -> usize {
+    let _one = REAPER.lock();
+    let mut left = left.min(LINGERING.lock().len());
+    let mut n = 0;
+    while n < max && left > 0 {
+        let Some(mut b) = LINGERING.lock().pop_front() else { return 0 };
+        n += 1;
+        left -= 1;
+        if block_is_mapped(&mut b) {
+            // Has room: `pages_free` keeps a place for the one block that is out.
+            LINGERING.lock().push_back(b);
+        } else {
+            block_give_back(b.phys, b.order);
+            mm::pageref::watch_releases(false);
+        }
+        if n % 64 == 0 { irq_breath(); }
+    }
+    left
+}
+
+fn block_is_mapped(b: &mut Lingering) -> bool {
+    const STEP: usize = 16 << 20;
+    let len = mm::buddy::PAGE_SIZE << b.order;
+    while b.clear < len {
+        let n = (len - b.clear).min(STEP);
+        if let Some(off) = mm::pageref::first_tracked(b.phys + b.clear, n) { b.clear += off; return true; }
+        b.clear += n;
+        if b.clear < len { irq_breath(); }
+    }
+    false
+}
+
+/// All of them now, for an allocation that failed. Not where the caller may not sleep.
+fn lingering_reap() {
+    if sched::irqctx::can_sleep() { lingering_pass(usize::MAX, usize::MAX); }
+}
+
+/// Look at the lingering blocks soon. Any context: `mm::pageref` calls it after
+/// an unmapping gave pages back while there are such blocks.
+pub fn lingering_kick() {
+    KICKED.store(true, Ordering::Release);
+    sched::workqueue::queue_work(&LINGERING_WORK);
+}
+/// Start again with all of them.
+static KICKED: AtomicBool = AtomicBool::new(false);
+static LINGERING_WORK: sched::workqueue::Work = sched::workqueue::Work::new(lingering_work, 0);
+
+/// Some at a time, then the other work of the system queue has its turn.
+extern "C" fn lingering_work(_: usize) {
+    const BATCH: usize = 256;
+    /// Only this function uses it, and it never runs twice at once.
+    static LEFT: AtomicUsize = AtomicUsize::new(0);
+    let left = if KICKED.swap(false, Ordering::AcqRel) { usize::MAX } else { LEFT.load(Ordering::Relaxed) };
+    let left = lingering_pass(BATCH, left);
+    LEFT.store(left, Ordering::Relaxed);
+    if left != 0 { sched::workqueue::queue_work(&LINGERING_WORK); }
 }
 
 /// BO teardowns that found a page still mapped (diagnostic).
@@ -2349,7 +2502,7 @@ pub fn drm_release_open(open_id: u32) {
     // Its property blobs.
     {
         let mut own = BLOB_OWNERS.lock();
-        let ids: Vec<u32> = own.iter().filter(|(_, o)| o.0 == open_id).map(|(&id, _)| id).collect();
+        let ids: Vec<u32> = own.map.iter().filter(|(_, o)| o.0 == open_id).map(|(&id, _)| id).collect();
         for id in ids { prop_blob_drop(&mut own, id); }
     }
 
@@ -2810,8 +2963,10 @@ fn fb_set_resource_id(handle: u32, res_id: u32) {
 // to go. The console reclaim that follows a close (or the compositor's next
 // present) re-points it.
 
-/// Framebuffers one open may have.
-const FBS_PER_OPEN: usize = 4096;
+/// Framebuffers one user may have.
+const FBS_PER_USER: usize = 16384;
+/// How many each user has. Leaf lock.
+static FB_USERS: Mutex<crate::drm_quota::Users> = Mutex::new(crate::drm_quota::Users::new());
 
 /// Framebuffers removed while they were the live scanout (scanout disabled).
 static FB_SCANOUT_DISABLES: AtomicU64 = AtomicU64::new(0);
@@ -2876,7 +3031,8 @@ fn fb_detach_scanout(device: &mut DrmDevice, fb: &DrmFramebuffer, why: &str) {
         if p.fb_id == Some(id) { p.fb_id = None; }
     }
     let _ = LAST_PRIMARY_FB.compare_exchange(id.0, 0, Ordering::Relaxed, Ordering::Relaxed);
-    let _ = LAST_CURSOR_FB.compare_exchange(id.0, 0, Ordering::Relaxed, Ordering::Relaxed);
+    for f in SHOWN_FB.lock().iter_mut() { if f.0 == id.0 { f.0 = 0; } }
+    for c in LAST_CURSOR_FB.iter() { let _ = c.compare_exchange(id.0, 0, Ordering::Relaxed, Ordering::Relaxed); }
     let res = if fb.blob_res != 0 { fb.blob_res } else { fb.handles[0] };
     // Resource 1 is the console's own surface, never a client framebuffer's.
     if res == 0 || res == 1 { return; }
@@ -2918,7 +3074,7 @@ fn fb_release_open(open_id: u32) {
         gone
     };
     FB_SWEPT.fetch_add(gone.len() as u64, Ordering::Relaxed);
-    for fb in &gone { fb_unref_all(fb); }
+    for fb in &gone { FB_USERS.lock().sub(fb.uid, 1); fb_unref_all(fb); }
     ext_fb_destroy(&ext);
 }
 
@@ -3365,6 +3521,7 @@ fn ext_present(
     match &r {
         Ok(()) => {
             EXT_PRESENTS.fetch_add(1, Ordering::Relaxed);
+            SHOWN_FB.lock()[0] = (fb_id, src.0, src.1);
             let d = get_drm_device();
             let mut g = d.lock();
             if let Some(plane) = g.planes.first_mut() {
@@ -3487,6 +3644,7 @@ fn take_out_fence(crtc: usize) -> u64 {
 fn out_flip_signal(tok: u64) {
     if tok == 0 { return; }
     flip_fence_clear(FLIP_FENCE | (tok >> 20));
+    if let Some(v) = crate::v3d_class::ops() { (v.fence_kick)(); }
     if SYNCOBJ_WAITERS.load(Ordering::Relaxed) != 0 { syncobj_try_wake(); }
     let p = OUT_FENCE_SIGNAL.load(Ordering::Acquire);
     if p == 0 { return; }
@@ -3567,6 +3725,7 @@ fn ext_present_async(fb_id: u32, open_id: u32, src: (u32, u32), ev: u32, asyn: b
     match &r {
         Ok(()) => {
             EXT_PRESENTS.fetch_add(1, Ordering::Relaxed);
+            SHOWN_FB.lock()[0] = (fb_id, src.0, src.1);
             let d = get_drm_device();
             let mut g = d.lock();
             if let Some(plane) = g.planes.first_mut() {
@@ -3844,7 +4003,10 @@ fn bo_fence(handle: u32, open_id: u32) -> Option<u64> {
 /// Attach `fence` to `handle`. False if the BO went away between validation and
 /// submission (a concurrent GEM_CLOSE), which is benign — a closed BO is one
 /// nothing can wait on.
-fn bo_attach_fence(handle: u32, open_id: u32, fence: u64) -> bool {
+fn bo_attach_fence(handle: u32, open_id: u32, fence: u64) -> bool { bo_update_fence(handle, open_id, |_| fence) }
+
+/// `bo_attach_fence` with the new fence made from the attached one.
+fn bo_update_fence(handle: u32, open_id: u32, new: impl Fn(u64) -> u64) -> bool {
     // Resolve handle → object under the handle map, then write the fence under
     // the object map. Never both at once (see `BO LIFETIME`). The fence lives on
     // the object because a submission fences the buffer, not the name for it.
@@ -3858,7 +4020,7 @@ fn bo_attach_fence(handle: u32, open_id: u32, fence: u64) -> bool {
     };
     if let Some(obj) = obj {
         return match BLOB_OBJS.lock().get_mut(&obj) {
-            Some(o) => { o.last_fence = fence; true }
+            Some(o) => { o.last_fence = new(o.last_fence); true }
             None => false,
         };
     }
@@ -3867,7 +4029,7 @@ fn bo_attach_fence(handle: u32, open_id: u32, fence: u64) -> bool {
     // The fence belongs to the object: an alias writes its primary's.
     let key = dumb_primary_key(&map, handle);
     match map.get_mut(&key) {
-        Some(b) => { b.last_fence = fence; true }
+        Some(b) => { b.last_fence = new(b.last_fence); true }
         None => false,
     }
 }
@@ -3897,7 +4059,7 @@ fn blob_unref(obj: u32, detach_ctx: u32) -> bool {
     let dead = if zero { m.remove(&obj) } else { None };
     drop(m); // never hold a BO map across the device round-trip
     if let Some(o) = dead.as_ref() {
-        bo_uncharge(obj);
+        bo_uncharge_obj(obj);
         crate::drm_offset::release(o.phys as u64);
         crate::drm_offset::release(o.map_phys);
     }
@@ -3973,7 +4135,7 @@ fn blob_unref(obj: u32, detach_ctx: u32) -> bool {
             }
         }
         if o.phys != 0 {
-            bo_free_block(o.phys, o.order);
+            pages_free(o.phys, o.order);
         }
         let _ = o.size;
     }
@@ -4151,25 +4313,38 @@ pub fn blob_map_cache_type(phys: u64) -> u32 {
 // from later commits, so they must outlive the ioctl that created them.
 static BLOBS: Mutex<BTreeMap<u32, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
-/// Property blobs clients created: id -> (open, bytes). They end with their
-/// open and only it destroys them; the kernel's own blobs are not in here.
-/// Lock order: before `BLOBS`.
-static BLOB_OWNERS: Mutex<BTreeMap<u32, (u32, usize)>> = Mutex::new(BTreeMap::new());
+/// Property blobs clients created. They end with their open and only it
+/// destroys them; the kernel's own blobs are not in here. Lock order: before `BLOBS`.
+static BLOB_OWNERS: Mutex<PropOwners> = Mutex::new(PropOwners { map: BTreeMap::new(), kept: Vec::new(), users: crate::drm_quota::Users::new() });
+
+struct PropOwners {
+    /// id -> (open, bytes, user)
+    map: BTreeMap<u32, (u32, usize, u32)>,
+    /// Those without an open that are still some CRTC's mode.
+    kept: Vec<u32>,
+    /// Bytes per user.
+    users: crate::drm_quota::Users,
+}
+
 /// Take blob `id` from its creator. One that is a CRTC's current mode stays
 /// readable (owner 0) until the CRTC has another, as the mode state's own
 /// reference does in Linux.
-fn prop_blob_drop(own: &mut BTreeMap<u32, (u32, usize)>, id: u32) {
-    if let Some(o) = own.get_mut(&id) { o.0 = 0; }
+fn prop_blob_drop(own: &mut PropOwners, id: u32) {
+    let PropOwners { map, kept, users } = own;
+    if let Some(o) = map.get_mut(&id) {
+        if o.0 != 0 { o.0 = 0; kept.push(id); }
+    }
     let mut blobs = BLOBS.lock();
-    own.retain(|k, o| {
-        let keep = o.0 != 0 || CRTC_MODE_BLOB.iter().any(|b| b.load(Ordering::Relaxed) == *k);
-        if !keep { blobs.remove(k); }
-        keep
+    kept.retain(|k| {
+        if CRTC_MODE_BLOB.iter().any(|b| b.load(Ordering::Relaxed) == *k) { return true; }
+        if let Some((_, bytes, uid)) = map.remove(k) { users.sub(uid, bytes); }
+        blobs.remove(k);
+        false
     });
 }
 
-/// Bytes of property blobs one open may hold (each counts as 256 at least).
-const PROP_BLOB_BYTES_PER_OPEN: usize = 16 << 20;
+/// Bytes of property blobs one user may hold (each counts as 256 at least).
+const PROP_BLOB_BYTES_PER_USER: usize = 16 << 20;
 static NEXT_BLOB_ID: AtomicU32 = AtomicU32::new(0x1000);
 
 /// True once a client has taken DRM_CLIENT_CAP_ATOMIC. The legacy handlers stay
@@ -4183,7 +4358,7 @@ pub fn atomic_client() -> bool {
 
 /// Framebuffer id whose pixels are currently loaded into the host cursor
 /// resource. A commit naming this same id needs no upload.
-static LAST_CURSOR_FB: AtomicU32 = AtomicU32::new(0);
+static LAST_CURSOR_FB: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 static CURSOR_UPDATES: AtomicU64 = AtomicU64::new(0);
 static CURSOR_MOVES: AtomicU64 = AtomicU64::new(0);
 /// Atomic commits actually applied (TEST_ONLY validations are not counted).
@@ -4231,6 +4406,9 @@ static BLOBS_CREATED: AtomicU64 = AtomicU64::new(0);
 /// Blob id 0 means "no clip list", which is not a fingerprint — never skip on
 /// it.
 static LAST_PRIMARY_FB: AtomicU32 = AtomicU32::new(0);
+/// The framebuffer the last successful flip of each CRTC showed and its source offset: (fb id, x, y), 0 = none.
+/// What a modeset that fails half way puts back on screen.
+static SHOWN_FB: Mutex<[(u32, u32, u32); 3]> = Mutex::new([(0, 0, 0); 3]);
 static LAST_PRIMARY_DAMAGE: AtomicU32 = AtomicU32::new(0);
 
 /// Past this many clips the per-rect bookkeeping and the widening union cost
@@ -4250,7 +4428,7 @@ static PLANE_X_CRTC: [[AtomicU32; 2]; 2] = [const { [const { AtomicU32::new(0) }
 /// Overlay planes: the CRTC id each is bound to, its last request, alpha and blend.
 static OV_CRTC: [AtomicU32; OV_TOTAL] = [const { AtomicU32::new(0) }; OV_TOTAL];
 static OV_STATE: Mutex<[crate::gpu_kms::KmsOverlayReq; OV_TOTAL]> = Mutex::new([crate::gpu_kms::KmsOverlayReq {
-    token: 0, src: [0; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL]);
+    token: 0, src: [Fx16::ZERO; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL]);
 
 /// The console owns the scanout again (VT switch away, last close): the extra
 /// pipes go dark (their backend hook) and the core forgets their bindings.
@@ -4262,8 +4440,10 @@ fn ext_extras_off() {
     if crate::gpu_kms::extra_crtcs() == 0 { return; }
     crate::gpu_kms::console_restore_extras();
     for o in OV_CRTC.iter() { o.store(0, Ordering::Relaxed); }
-    *OV_STATE.lock() = [crate::gpu_kms::KmsOverlayReq { token: 0, src: [0; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL];
+    *OV_STATE.lock() = [crate::gpu_kms::KmsOverlayReq { token: 0, src: [Fx16::ZERO; 4], crtc_x: 0, crtc_y: 0, crtc_w: 0, crtc_h: 0, zpos: 0, alpha: 0xffff, blend: 0 }; OV_TOTAL];
     EXT_OWNER.store(0, Ordering::Relaxed);
+    for f in SHOWN_FB.lock().iter_mut().skip(1) { f.0 = 0; }
+    for c in LAST_CURSOR_FB.iter().skip(1) { c.store(0, Ordering::Relaxed); }
     for c in CRTC_ACTIVE.iter().skip(1) { c.store(0, Ordering::Relaxed); }
     for c in CRTC_MODE_BLOB.iter().skip(1) { c.store(0, Ordering::Relaxed); }
     for c in EXT_CONN_CRTC.iter() { c.store(0, Ordering::Relaxed); }
@@ -4314,10 +4494,10 @@ struct OvReq {
 struct AtomicPlaneReq {
     crtc_id: Option<u32>,
     fb_id: Option<u32>,
-    src_x: Option<u32>,
-    src_y: Option<u32>,
-    src_w: Option<u32>,
-    src_h: Option<u32>,
+    src_x: Option<Fx16>,
+    src_y: Option<Fx16>,
+    src_w: Option<Fx16>,
+    src_h: Option<Fx16>,
     crtc_x: Option<i32>,
     crtc_y: Option<i32>,
     crtc_w: Option<u32>,
@@ -4400,12 +4580,12 @@ pub struct PrimeExport {
 }
 
 /// `pages` pages of zeroed contiguous memory for the kernel itself (the V4L2
-/// m2m queues), as a BO object so that it can be exported as a dma-buf:
+/// m2m queues), below the physical address `limit`, as a BO object so that it can be exported as a dma-buf:
 /// `(object id, physical address, buddy order)`. There is no handle on it; the
 /// caller owns its one reference and gives it back with `bo_release_exported`.
 /// An exported dma-buf fd or a pinned mapping keeps the pages alive after that.
-pub fn kernel_buf_alloc(pages: u32) -> Option<(u32, usize, usize)> {
-    let handle = DrmDumbBuffer::create(4096, pages, 8, KERNEL_OWNER).ok()?.handle;
+pub fn kernel_buf_alloc(pages: u32, limit: usize) -> Option<(u32, usize, usize)> {
+    let handle = DrmDumbBuffer::create_below(4096, pages, 8, KERNEL_OWNER, limit).ok()?.handle;
     let mut map = DUMB_BUFFERS.lock();
     let b = map.get_mut(&handle)?;
     b.handle_live = false; // its reference is the caller's now
@@ -4591,14 +4771,14 @@ pub fn prime_import_blob(obj: u32, open_id: u32) -> Option<u32> {
 //                                  already folded in.
 //   * `fence != 0 && !signaled`  — a real pending fence, signalled iff it has
 //                                  been retired.
-// Retirement is published as a **lock-free watermark** (`SYNCOBJ_FENCE_DONE`),
-// not by walking the table, so `syncobj_retire_fence` is callable straight from
-// a GPU completion ISR: it is one `fetch_max` plus a try-wake, takes no lock at
-// all, and therefore cannot be the 82d0cc3 shape (a lock ordered against
-// RUN_QUEUE taken with IRQs off). The cost of a watermark is that it assumes
-// fence ids retire in issue order, which holds for a single in-order job queue
-// — v3d's bin and render queues each are one — and is why the retire entry
-// point is documented as per-queue-monotonic rather than arbitrary.
+// Retirement is published **lock-free** (`SYNCOBJ_FENCES`), not by walking the
+// table, so `syncobj_retire_fence` is callable straight from
+// a GPU completion ISR: a few atomic operations plus a try-wake, no lock at
+// all, and therefore it cannot be the 82d0cc3 shape (a lock ordered against
+// RUN_QUEUE taken with IRQs off). A watermark alone would assume that fence ids
+// retire in issue order. The V3D queue lets a job overtake one whose
+// dependencies are not ready, so the ids it has issued and not finished are
+// kept beside the mark (`syncobj_core::SeqFences`).
 //
 // LOCK ORDER. `SYNCOBJS` is a leaf, exactly like `BLOB_OBJS`/`BLOB_BUFFERS`:
 // nothing else is ever locked while it is held, no user memory is touched while
@@ -4618,6 +4798,8 @@ struct SyncObj {
     /// `open_may_reach` so there is one ownership rule in this file and not
     /// two that can drift.
     owner: u32,
+    /// The user it counts for (`SyncObjs::users`).
+    uid: u32,
     /// Binary: NULL / a signalled stub / one fence. Timeline: the point chain.
     payload: Payload,
     /// Live references. One per handle. The second reference a
@@ -4632,12 +4814,26 @@ struct SyncObj {
 /// Syncobj handles. A namespace of its own, disjoint from GEM handles by
 /// definition (upstream keeps a separate idr per `drm_file`), so this starts at
 /// 1 and does not have to dodge `NEXT_BLOB_HANDLE`.
-static SYNCOBJS: Mutex<BTreeMap<u32, SyncObj>> = Mutex::new(BTreeMap::new());
+static SYNCOBJS: Mutex<SyncObjs> = Mutex::new(SyncObjs { map: BTreeMap::new(), opens: BTreeSet::new(), users: crate::drm_quota::Users::new() });
+
+/// The sync objects by handle, those of each open, and how many each user has:
+/// neither a create nor a close looks at the objects of others.
+struct SyncObjs {
+    map: BTreeMap<u32, SyncObj>,
+    /// (open, handle)
+    opens: BTreeSet<(u32, u32)>,
+    users: crate::drm_quota::Users,
+}
+
+/// Objects come and go only through `syncobj_create` and `syncobj_put`.
+impl ::core::ops::Deref for SyncObjs { type Target = BTreeMap<u32, SyncObj>; fn deref(&self) -> &Self::Target { &self.map } }
+impl ::core::ops::DerefMut for SyncObjs { fn deref_mut(&mut self) -> &mut Self::Target { &mut self.map } }
+
 static NEXT_SYNCOBJ_HANDLE: AtomicU32 = AtomicU32::new(1);
 
-/// Highest retired fence id. Lock-free so an ISR can publish into it. See
-/// "THE FENCE MODEL" above for the in-order assumption this encodes.
-static SYNCOBJ_FENCE_DONE: AtomicU64 = AtomicU64::new(0);
+/// The virtio/v3d fences that have retired. Lock-free so an ISR can publish into it. The size is twice the
+/// most jobs the V3D queue holds (`v3d::queue::MAX_JOBS`).
+static SYNCOBJ_FENCES: SeqFences<128> = SeqFences::new();
 
 /// Tasks currently parked inside a syncobj wait (or any other wait on a
 /// syncobj fence: `wait_fences`, VIRTGPU_WAIT).
@@ -4649,7 +4845,7 @@ static SYNCOBJ_FENCE_DONE: AtomicU64 = AtomicU64::new(0);
 /// nothing.
 static SYNCOBJ_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
-/// `SYNCOBJ_FENCE_DONE` as of the last wake `drm_tick` issued for it. The
+/// `SYNCOBJ_FENCES` (its epoch) as of the last wake `drm_tick` issued for it. The
 /// backstop for a retirement whose `try_wake_poll` lost the RUN_QUEUE race:
 /// `try_wake_poll` is allowed to defer, and unlike the flip queue there is
 /// nothing that would naturally retry, so the tick does.
@@ -4666,8 +4862,7 @@ const SYNCOBJ_GC_LINKS: usize = 32;
 
 /// THE fence oracle. A backend fence (`gpu_uapi::EXT_FENCE` set) is asked of
 /// the backend — a semaphore read, lock-free, and `true` once its producer is
-/// gone; every other id is a virtio/v3d fence, retired by the in-order
-/// watermark exactly as before the backend seam existed.
+/// gone; every other id is a virtio/v3d fence (`SYNCOBJ_FENCES`).
 pub fn fence_is_done(f: FenceId) -> bool {
     if f == 0 { return true; }
     if f & FLIP_FENCE != 0 && f & crate::gpu_uapi::EXT_FENCE == 0 { return !flip_fence_pending(f); }
@@ -4679,7 +4874,7 @@ pub fn fence_is_done(f: FenceId) -> bool {
             None => true,
         };
     }
-    if f <= SYNCOBJ_FENCE_DONE.load(Ordering::Acquire) { return true; }
+    if SYNCOBJ_FENCES.is_done(f) { return true; }
     // A virtio-gpu fence (EXECBUFFER out-syncobj, FENCE_FD_IN): retired once
     // the device's in-order floor has passed it, the same test the out-fence
     // eventfds use. The v3d stub has its own id space.
@@ -4745,11 +4940,14 @@ fn syncobj_herd() -> bool {
 /// Drop one reference on `handle`, removing it at zero. Takes the map the
 /// caller already holds: this is called from teardown loops and from DESTROY,
 /// and re-locking inside would be a nested acquisition of a leaf lock.
-fn syncobj_put(map: &mut BTreeMap<u32, SyncObj>, handle: u32) {
-    if let Some(s) = map.get_mut(&handle) {
-        s.refs = s.refs.saturating_sub(1);
-        if s.refs == 0 { map.remove(&handle); }
-    }
+fn syncobj_put(t: &mut SyncObjs, handle: u32) {
+    let Some(s) = t.map.get_mut(&handle) else { return };
+    s.refs = s.refs.saturating_sub(1);
+    if s.refs != 0 { return; }
+    let (owner, uid) = (s.owner, s.uid);
+    t.map.remove(&handle);
+    t.opens.remove(&(owner, handle));
+    t.users.sub(uid, 1);
 }
 
 /// Copy a user array of `count` `u32` syncobj handles into kernel memory.
@@ -4886,13 +5084,16 @@ fn wait_poll_deadline(dl: u64, ext: bool) -> u64 {
 /// sits next to — collect the keys, then drop the references, all under one
 /// acquisition of the leaf map and with no device round trip inside it.
 fn syncobj_release_open(open_id: u32) {
-    let mut map = SYNCOBJS.lock();
-    let dead: Vec<u32> = map
-        .iter()
-        .filter(|(_, s)| s.owner == open_id)
-        .map(|(h, _)| *h)
-        .collect();
-    for h in dead { syncobj_put(&mut map, h); }
+    // A few at a time, so that a large number does not keep the lock.
+    loop {
+        let mut t = SYNCOBJS.lock();
+        let mut dead = [0u32; 64];
+        let mut n = 0;
+        for &(_, h) in t.opens.range((open_id, 0)..=(open_id, u32::MAX)).take(dead.len()) { dead[n] = h; n += 1; }
+        if n == 0 { return; }
+        // The handle goes, and with it the one reference that is the handle's.
+        for &h in &dead[..n] { t.opens.remove(&(open_id, h)); syncobj_put(&mut t, h); }
+    }
 }
 
 // ── The V3D submit seam ──────────────────────────────────────────────────────
@@ -4934,19 +5135,18 @@ pub fn syncobj_attach_fence(handle: u32, open_id: u32, fence: u64) -> bool {
     }
 }
 
-/// Publish "every fence up to and including `fence` has retired".
+/// Publish "`fence` has retired", and with it every earlier one that was not announced as unfinished
+/// (`v3d_alloc_fence_id`): a producer that retires in issue order need not announce any.
 ///
-/// **Callable from a GPU completion ISR**: one `fetch_max` and one non-blocking
+/// **Callable from a GPU completion ISR**: atomics and one non-blocking
 /// wake, no lock of any kind, so it cannot take a lock ordered against
-/// RUN_QUEUE with IRQs off. `fence` must come from a single in-order queue (see
-/// "THE FENCE MODEL"); calling it with an out-of-order id would signal earlier
-/// fences that have not actually completed.
+/// RUN_QUEUE with IRQs off.
 ///
 /// The wake is targeted (`POLL_TAG_SYNCOBJ`) and non-blocking; a try-wake
 /// that loses the RUN_QUEUE race is queued for the next tick.
 pub fn syncobj_retire_fence(fence: u64) {
     if fence == 0 { return; }
-    SYNCOBJ_FENCE_DONE.fetch_max(fence, Ordering::Release);
+    SYNCOBJ_FENCES.finish(fence);
     if SYNCOBJ_WAITERS.load(Ordering::Relaxed) != 0 {
         syncobj_try_wake();
     }
@@ -4964,7 +5164,7 @@ pub fn syncobj_retire_fence(fence: u64) {
 /// parked task for as long as a GL client was rendering.
 fn syncobj_tick() {
     if SYNCOBJ_WAITERS.load(Ordering::Relaxed) == 0 { return; }
-    let done = SYNCOBJ_FENCE_DONE.load(Ordering::Relaxed)
+    let done = SYNCOBJ_FENCES.epoch()
         ^ crate::vgpu::gpu_fence_floor().load(Ordering::Relaxed).rotate_left(32)
         ^ crate::vgpu::fence_floor_epoch().load(Ordering::Relaxed).rotate_left(48)
         ^ crate::vgpu::fences_retired_ahead().rotate_left(16);
@@ -5030,27 +5230,28 @@ pub fn syncobj_install(handle: u32, open_id: u32, point: u64, fence: u64) -> Res
     Ok(())
 }
 
-/// Sync objects one open may hold.
-const SYNCOBJS_PER_OPEN: usize = 1 << 16;
-
-/// May `open_id` have one more? Counted only once the table is that large.
-fn syncobj_room(map: &BTreeMap<u32, SyncObj>, open_id: u32) -> bool {
-    map.len() < SYNCOBJS_PER_OPEN || map.values().filter(|s| s.owner == open_id).count() < SYNCOBJS_PER_OPEN
-}
+/// Sync objects one user may hold.
+const SYNCOBJS_PER_USER: usize = 1 << 17;
 
 /// Mint a syncobj owned by `open_id` (`drm_syncobj_create` + `drm_syncobj_get_handle`), holding
-/// the signalled fence when `signaled`, else the NULL fence. Handles are never reused in a boot.
+/// the signalled fence when `signaled`, else the NULL fence. `None`: the user has too many.
+/// Handles count up, so a stale one names nothing; after 2^32 of them the numbers still in use are skipped.
 pub fn syncobj_create(open_id: u32, signaled: bool) -> Option<u32> {
-    let handle = NEXT_SYNCOBJ_HANDLE.fetch_add(1, Ordering::Relaxed);
-    if handle == 0 { return None; }
-    let mut map = SYNCOBJS.lock();
-    if !syncobj_room(&map, open_id) { return None; }
-    map.insert(handle, SyncObj {
-        owner: open_id,
-        payload: if signaled { Payload::signaled() } else { Payload::null() },
-        refs: 1,
-    });
-    Some(handle)
+    let uid = sched::ruid_of(sched::current_pid());
+    loop {
+        let handle = NEXT_SYNCOBJ_HANDLE.fetch_add(1, Ordering::Relaxed);
+        let mut t = SYNCOBJS.lock();
+        if handle == 0 || t.map.contains_key(&handle) { continue; }
+        if !t.users.add(uid, 1, SYNCOBJS_PER_USER) { return None; }
+        t.opens.insert((open_id, handle));
+        t.map.insert(handle, SyncObj {
+            owner: open_id,
+            uid,
+            payload: if signaled { Payload::signaled() } else { Payload::null() },
+            refs: 1,
+        });
+        return Some(handle);
+    }
 }
 
 /// Block on a whole `syncobj_core::Fence` (an EXECBUFFER FENCE_FD_IN
@@ -5445,6 +5646,21 @@ pub fn v3d_set_enabled(on: bool) {
     V3D_ENABLED.store(on, Ordering::Relaxed);
 }
 
+/// The open that armed the backend through `SET_CLIENT_CAP`, 0 for none.
+static V3D_ARMED_BY: AtomicU32 = AtomicU32::new(0);
+
+/// The client's switch. The flag is the whole device's, so changing it takes
+/// CAP_SYS_ADMIN, or the open that armed it. Asking for what is already so, or
+/// for a real GPU to be disarmed (ignored), changes nothing and is allowed.
+fn v3d_switch(on: bool, open_id: u32) -> Result<(), DriverError> {
+    if on == v3d_active() || (!on && v3d_hw_armed()) { return Ok(()); }
+    let owner = !on && open_id != 0 && V3D_ARMED_BY.load(Ordering::Relaxed) == open_id;
+    if !owner && !sched::caps::host_capable(sched::caps::CAP_SYS_ADMIN) { return Err(DriverError::Access); }
+    V3D_ARMED_BY.store(if on { open_id } else { 0 }, Ordering::Relaxed);
+    v3d_set_enabled(on);
+    Ok(())
+}
+
 /// Set once by the Pi 5 probe (`v3d::hw::probe_boot`, phase F) when the real GPU's MMU and
 /// CL queue are up. Never set on QEMU virt: that probe is `rpi5`-only.
 static V3D_HW_ARMED: AtomicBool = AtomicBool::new(false);
@@ -5673,15 +5889,21 @@ fn v3d_tick() {
     if highest != 0 { syncobj_retire_fence(highest); }
 }
 
-/// Has `fence` retired? Reads the same watermark `syncobj_is_signaled` does, so
+/// Has `fence` retired? Reads the same `SYNCOBJ_FENCES` as `fence_is_done`, so
 /// WAIT_BO and SYNCOBJ_WAIT can never disagree about one fence.
 fn v3d_fence_done(fence: u64) -> bool {
-    fence == 0 || fence <= SYNCOBJ_FENCE_DONE.load(Ordering::Acquire)
+    SYNCOBJ_FENCES.is_done(fence)
 }
 
 /// A v3d BO pinned for scanout by a KMS backend (`v3d_scanout`).
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]
-pub struct V3dScanoutBo { pub obj: u32, pub phys: u64, pub size: u64 }
+pub struct V3dScanoutBo {
+    pub obj: u32,
+    pub phys: u64,
+    pub size: u64,
+    /// Ordinary (cacheable) memory the CPU may have written, not a GPU buffer.
+    pub dumb: bool,
+}
 
 /// Take a framebuffer reference on the v3d BO `handle` names (None: not a v3d BO this open may
 /// reach). The reference keeps the pages alive past GEM_CLOSE until `v3d_scanout_unref`.
@@ -5690,21 +5912,29 @@ pub fn v3d_scanout_ref(handle: u32, open_id: u32) -> Option<V3dScanoutBo> {
     let b = blob_lookup(handle, open_id)?;
     if b.v3d_va == 0 || b.phys == 0 { return None; }
     let obj = fb_bo_ref(handle, open_id)?;
-    Some(V3dScanoutBo { obj, phys: b.phys as u64, size: b.size })
+    Some(V3dScanoutBo { obj, phys: b.phys as u64, size: b.size, dumb: false })
+}
+
+/// `v3d_scanout_ref`, or the same for a contiguous dumb object: the video decoder's CAPTURE buffers
+/// are such objects, and PRIME import gives the opener a handle on them.
+#[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]
+pub fn video_scanout_ref(handle: u32, open_id: u32) -> Option<V3dScanoutBo> {
+    if let Some(b) = v3d_scanout_ref(handle, open_id) { return Some(b); }
+    if blob_lookup(handle, open_id).is_some() { return None; }
+    let b = dumb_lookup(handle, open_id).filter(|b| !b.sg && b.phys != 0)?;
+    let obj = fb_bo_ref(handle, open_id)?;
+    // The handle may have been closed and reused between the lookup and the reference.
+    if obj != b.obj { fb_bo_unref(obj); return None; }
+    Some(V3dScanoutBo { obj, phys: b.phys as u64, size: 4096u64 << b.order, dumb: true })
 }
 
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]
 pub fn v3d_scanout_unref(obj: u32) { fb_bo_unref(obj); }
 
-/// One more reference on the v3d BO `obj` (from `V3dScanoutBo`), for a scanout engine that keeps
+/// One more reference on the BO `obj` (from `V3dScanoutBo`), for a scanout engine that keeps
 /// reading it after the framebuffer is gone. Released with `v3d_scanout_unref`. False: not a live BO.
 #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
-pub fn v3d_scanout_ref_obj(obj: u32) -> bool {
-    match BLOB_OBJS.lock().get_mut(&obj) {
-        Some(o) => { o.refs = o.refs.saturating_add(1); true }
-        None => false,
-    }
-}
+pub fn v3d_scanout_ref_obj(obj: u32) -> bool { bo_acquire_obj(obj) }
 
 /// Wait (task context, bounded) for the last job that named BO `obj`. False on timeout.
 #[cfg(all(target_arch = "aarch64", feature = "rpi5", feature = "v3d-core"))]
@@ -5729,8 +5959,14 @@ pub fn proc_v3d_headless(dump: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bool
 }
 
 /// Phase C (pv3d-cl) seams for `crate::v3d::submit`: the shared fence namespace and V3D VA space.
-pub fn v3d_fence_signalled(fence: u64) -> bool { v3d_fence_done(fence) }
-pub fn v3d_alloc_fence_id() -> u64 { V3D_FENCE_NEXT.fetch_add(1, Ordering::Relaxed) }
+/// The driver asks this about its jobs' dependencies too, which may be fences of other producers (a page flip).
+pub fn v3d_fence_signalled(fence: u64) -> bool { fence_is_done(fence) }
+/// The next job's fence. It stays unsignalled until `syncobj_retire_fence` names it, whatever later ones do.
+pub fn v3d_alloc_fence_id() -> u64 {
+    let f = V3D_FENCE_NEXT.fetch_add(1, Ordering::Relaxed);
+    if !SYNCOBJ_FENCES.start(f) { crate::pci::serial_debug("[DRM] v3d: too many unfinished fences\n"); }
+    f
+}
 pub fn v3d_kernel_va_alloc(bytes: u64) -> Option<u64> { v3d_va_alloc(bytes) }
 pub fn v3d_kernel_va_free(va: u64) { v3d_va_free(va) }
 
@@ -5774,7 +6010,9 @@ pub fn v3d_bo_span(handle: u32, open_id: u32) -> Option<(u64, u64)> {
 pub fn v3d_bo_unref(obj: u32) { if !blob_unref(obj, 0) { dumb_unref_by_obj(obj); } }
 
 /// Fence a BO by handle (`kapi_v3d_bo_fence`).
-pub fn v3d_bo_fence(handle: u32, open_id: u32, fence: u64) { bo_attach_fence(handle, open_id, fence); }
+/// Fences are attached after queueing, so of two submits at once the later one's may come first:
+/// the BO keeps the newer.
+pub fn v3d_bo_fence(handle: u32, open_id: u32, fence: u64) { bo_update_fence(handle, open_id, |old| old.max(fence)); }
 
 // ── DRM_IOCTL_V3D_SUBMIT_CPU: kernel-side access (parsing + byte work: crate::v3d_cpu) ───────────
 
@@ -6169,11 +6407,9 @@ static EXT_EBUSY: AtomicU64 = AtomicU64::new(0);
 /// How long a blocking commit / SETCRTC waits for the flip in flight.
 const EXT_BLOCKING_WAIT_NS: u64 = 250_000_000;
 /// Last hardware-cursor position (x << 32 | y, both as u32): a commit that
-/// names only one coordinate keeps the other.
-static EXT_CURSOR_POS: AtomicU64 = AtomicU64::new(0);
+/// names only one coordinate keeps the other. Per CRTC, as `LAST_CURSOR_FB`.
+static EXT_CURSOR_POS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// A cookie for this commit's event (nonzero), or None when the table is
-/// full (answered EBUSY).
 /// Test fault knob (lane kmsprecheck): a commit whose user_data is `KMS_KNOB_C_QUEUE` / `KMS_KNOB_C_EVENT`
 /// makes the stub backend's pipe C (xi 2) fail its flip queue / event allocation. Stub backend only.
 const KMS_KNOB_C_QUEUE: u64 = 0x4B4D_5052_4543_4B01;
@@ -6182,6 +6418,17 @@ fn kms_knob(px: &crate::gpu_kms::KmsPipe, xi: usize, user_data: u64, knob: u64) 
     xi == 2 && user_data == knob && px.name == "stub"
 }
 
+/// `KMS_KNOB_A_CHECK`: pipe A refuses the commit in its pre-check; `KMS_KNOB_OV_SET`: every overlay
+/// `set` of the commit fails. Only with the stub extra pipes (never registered on real hardware
+/// without `i915.fake` / `i915.extpipe`).
+const KMS_KNOB_A_CHECK: u64 = 0x4B4D_5052_4543_4B03;
+const KMS_KNOB_OV_SET: u64 = 0x4B4D_5052_4543_4B04;
+fn kms_knob_a(nx: usize, user_data: u64, knob: u64) -> bool {
+    nx == 2 && user_data == knob && crate::gpu_kms::pipe_x(2).map_or(false, |p| p.name == "stub")
+}
+
+/// A cookie for this commit's event (nonzero), or None when the table is
+/// full (answered EBUSY).
 fn ext_event_new(open_id: u32, crtc_id: u32, user_data: u64) -> Option<u32> {
     // The retry timer `ext_event_complete` may need from IRQ context is
     // created here, in task context (it allocates).
@@ -7100,6 +7347,16 @@ fn commit_fail_trace(what: &str, e: &DriverError, cfg: &crate::gpu_kms::KmsPipeC
     unsafe { klog_write_only(line.as_ptr(), line.len()); }
 }
 
+/// Part of an atomic commit the driver refused after another part was applied (see
+/// `std_handle_atomic`): the commit still succeeds. Rate-limited to 32 lines per boot.
+fn commit_late_fail(what: &str, crtc: usize, e: &DriverError) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) >= 32 { return; }
+    extern "C" { fn klog_write_only(s: *const u8, len: usize); }
+    let line = alloc::format!("drm: atomic commit: {} of CRTC {} failed after the check: {:?}; the plane keeps its old contents\n", what, crtc + 1, e);
+    unsafe { klog_write_only(line.as_ptr(), line.len()); }
+}
+
 /// `DRM_IOCTL_SET_MASTER`.
 fn master_set(open_id: u32) -> Result<usize, DriverError> {
     if open_id == 0 { return Ok(0); }
@@ -7363,7 +7620,7 @@ impl DrmDeviceInterface {
             DRM_IOCTL_WAIT_VBLANK => Self::std_wait_vblank(arg, open_id),
             DRM_IOCTL_CRTC_GET_SEQUENCE => Self::std_crtc_get_sequence(arg),
             DRM_IOCTL_CRTC_QUEUE_SEQUENCE => Self::std_crtc_queue_sequence(arg, open_id),
-            DRM_IOCTL_SET_CLIENT_CAP => self.std_handle_set_client_cap(arg),
+            DRM_IOCTL_SET_CLIENT_CAP => self.std_handle_set_client_cap(arg, open_id),
             DRM_IOCTL_SET_MASTER => master_set(open_id),
             DRM_IOCTL_DROP_MASTER => master_drop(open_id),
             DRM_IOCTL_GET_MAGIC => self.std_handle_get_magic(arg),
@@ -7575,6 +7832,7 @@ impl DrmDeviceInterface {
     /// prints a banner. `open_id` 0 means "no open identity" and releases
     /// unconditionally.
     pub fn release(&mut self, open_id: u32) {
+        let _ = V3D_ARMED_BY.compare_exchange(open_id, 0, Ordering::Relaxed, Ordering::Relaxed);
         crate::framebuffer::drm_scanout_release(open_id);
         if crate::framebuffer::scanout_owner() == 0 && crate::gpu_kms::extra_crtcs() > 0
             && (open_id == 0 || EXT_OWNER.load(Ordering::Relaxed) == open_id) {
@@ -8279,7 +8537,7 @@ impl DrmDeviceInterface {
             } else { 0 };
             let r = (p2.queue)(ext_fb_token(flip.fb_id), 0, 0, ev);
             match r {
-                Ok(()) => { FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed); }
+                Ok(()) => { FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed); SHOWN_FB.lock()[xi] = (flip.fb_id, 0, 0); }
                 Err(_) => if ev != 0 { ext_event_cancel(ev); },
             }
             return Some(r.map(|_| 0));
@@ -8549,7 +8807,7 @@ impl DrmDeviceInterface {
 
     /// DRM_IOCTL_SET_CLIENT_CAP — refuse ATOMIC so Smithay selects the legacy
     /// (non-atomic) KMS path we implement; accept UNIVERSAL_PLANES and others.
-    fn std_handle_set_client_cap(&mut self, arg: usize) -> Result<usize, DriverError> {
+    fn std_handle_set_client_cap(&mut self, arg: usize, open_id: u32) -> Result<usize, DriverError> {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         let cap = uread::<drm_set_client_cap>(arg)?;
         match cap.capability {
@@ -8565,7 +8823,7 @@ impl DrmDeviceInterface {
             // accepted-and-ignored so nothing existing can be broken by adding
             // one, and no Mesa/libdrm caller sets a capability above 6.
             DRM_CLIENT_CAP_LEANDROS_V3D => {
-                v3d_set_enabled(cap.value != 0);
+                v3d_switch(cap.value != 0, open_id)?;
                 crate::pci::serial_debug(if cap.value != 0 {
                     "[DRM] v3d backend ARMED (card0 and renderD128 now report \"v3d\")\n"
                 } else {
@@ -8842,12 +9100,12 @@ impl DrmDeviceInterface {
         ucp_in(buf.as_mut_ptr(), data as u64, length);
 
         let id = NEXT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
+        let uid = sched::ruid_of(sched::current_pid());
         {
             let mut own = BLOB_OWNERS.lock();
-            let held: usize = own.values().filter(|o| o.0 == open_id).map(|o| o.1).sum();
             let cost = length.max(256);
-            if held + cost > PROP_BLOB_BYTES_PER_OPEN { return Err(DriverError::Errno(12)); }
-            own.insert(id, (open_id, cost));
+            if !own.users.add(uid, cost, PROP_BLOB_BYTES_PER_USER) { return Err(DriverError::Errno(12)); }
+            own.map.insert(id, (open_id, cost, uid));
             BLOBS.lock().insert(id, buf);
         }
         if DRM_STATS { BLOBS_CREATED.fetch_add(1, Ordering::Relaxed); }
@@ -8860,7 +9118,7 @@ impl DrmDeviceInterface {
         if arg == 0 { return Err(DriverError::InvalidParameter); }
         let id = uread::<u32>(arg)?;
         let mut own = BLOB_OWNERS.lock();
-        if !own.get(&id).map_or(false, |o| open_may_reach(open_id, o.0)) {
+        if !own.map.get(&id).map_or(false, |o| open_may_reach(open_id, o.0)) {
             return Err(DriverError::Errno(if BLOBS.lock().contains_key(&id) { 1 } else { 2 })); // EPERM, ENOENT
         }
         prop_blob_drop(&mut own, id);
@@ -9067,11 +9325,11 @@ impl DrmDeviceInterface {
                                 if val != 0 && !fb_fits_plane(obj, val as u32) { return Err(DriverError::InvalidParameter); }
                                 p.fb_id = Some(val as u32)
                             }
-                            // SRC_* are 16.16 fixed point.
-                            PROP_SRC_X => p.src_x = Some((val >> 16) as u32),
-                            PROP_SRC_Y => p.src_y = Some((val >> 16) as u32),
-                            PROP_SRC_W => p.src_w = Some((val >> 16) as u32),
-                            PROP_SRC_H => p.src_h = Some((val >> 16) as u32),
+                            // 16.16 fixed point, kept as such up to the driver.
+                            PROP_SRC_X => p.src_x = Some(Fx16::from_prop(val).ok_or(DriverError::InvalidParameter)?),
+                            PROP_SRC_Y => p.src_y = Some(Fx16::from_prop(val).ok_or(DriverError::InvalidParameter)?),
+                            PROP_SRC_W => p.src_w = Some(Fx16::from_prop(val).ok_or(DriverError::InvalidParameter)?),
+                            PROP_SRC_H => p.src_h = Some(Fx16::from_prop(val).ok_or(DriverError::InvalidParameter)?),
                             PROP_CRTC_X => p.crtc_x = Some(val as i32),
                             PROP_CRTC_Y => p.crtc_y = Some(val as i32),
                             PROP_CRTC_W => p.crtc_w = Some(val as u32),
@@ -9164,8 +9422,9 @@ impl DrmDeviceInterface {
                         if let Some(t) = st.timing.as_ref() {
                             let fit = get_drm_device().lock().get_framebuffer(DrmObjectId(fb)).map(|f| (f.width, f.height, f.pitch));
                             if let Some((fw, fh, fp)) = fit {
-                                let (hd, vd) = (t.h[0] as u32, t.v[0] as u32);
-                                if fw < hd || fh < vd || fp < hd * 4 { return Err(DriverError::InvalidParameter); }
+                                let (hd, vd) = (t.h[0] as u64, t.v[0] as u64);
+                                let (sx, sy) = (primary_x[xi].src_x.map_or(0, |v| v.trunc()) as u64, primary_x[xi].src_y.map_or(0, |v| v.trunc()) as u64);
+                                if (fw as u64) < sx + hd || (fh as u64) < sy + vd || (fp as u64) < (sx + hd) * 4 { return Err(DriverError::InvalidParameter); }
                             }
                         }
                     }
@@ -9190,6 +9449,12 @@ impl DrmDeviceInterface {
             if xs[xi].act != 0 {
                 if let (Some(c), Some(t)) = (xs[xi].conn, xs[xi].timing) { pipe_cfg[xi - 1] = Some((c, t)); }
             }
+        }
+        // What the extra pipes show now, for undoing a modeset that fails half way.
+        let mut old_cfg: crate::gpu_kms::KmsPipeCfg = [None, None];
+        for xi in 1..=nx {
+            if CRTC_ACTIVE[xi].load(Ordering::Relaxed) == 0 { continue; }
+            if let (Some(c), Some(t)) = (xs[xi].old_conn, blob_timing(CRTC_MODE_BLOB[xi].load(Ordering::Relaxed))) { old_cfg[xi - 1] = Some((c, t)); }
         }
         if (changes_modeset || changes_x_any) && !allow_modeset {
             return Err(DriverError::InvalidParameter);
@@ -9237,7 +9502,7 @@ impl DrmDeviceInterface {
             // A visible overlay needs an active CRTC and a nonempty rectangle.
             if q.token != 0 {
                 let active = if ci == 0 { true } else { xs[ci].act != 0 };
-                if !active || q.crtc_w == 0 || q.crtc_h == 0 || q.src[2] == 0 || q.src[3] == 0 { return Err(DriverError::InvalidParameter); }
+                if !active || q.crtc_w == 0 || q.crtc_h == 0 || q.src[2].trunc() == 0 || q.src[3].trunc() == 0 { return Err(DriverError::InvalidParameter); }
             }
             (o.check)(ci, oi % crate::gpu_kms::OVERLAY_MAX, &q)?;
             ov_reqs[oi] = Some((oi, q, crtc_id));
@@ -9268,6 +9533,24 @@ impl DrmDeviceInterface {
                 return Err(DriverError::InvalidParameter);
             }
         }
+
+        // Every primary-plane flip of the commit, as its driver would judge it: asked for a real
+        // commit too, before anything is applied (Linux drm_atomic_check_only), so neither pipe A
+        // nor an extra pipe can refuse its framebuffer once another pipe's flip is queued.
+        for xi in 1..=nx {
+            if !touch_x[xi] || !xs[xi].fb { continue; }
+            let (sx, sy) = (primary_x[xi].src_x.map_or(0, |v| v.trunc()), primary_x[xi].src_y.map_or(0, |v| v.trunc()));
+            if let Some(f) = crate::gpu_kms::pipe_x(xi).and_then(|p| p.flip_check) { f(xs[xi].token, sx, sy)?; }
+        }
+        let a_check = |asyn: bool| -> Result<(), DriverError> {
+            let Some(fb) = primary.fb_id.filter(|&f| f != 0 && touch_a) else { return Ok(()) };
+            match ext_fb_token(fb) {
+                0 if touch_any_x && get_drm_device().lock().get_framebuffer(DrmObjectId(fb)).is_none() => Err(DriverError::InvalidParameter),
+                0 => Ok(()),
+                t => crate::gpu_kms::flip().and_then(|f| f.flip_check).map_or(Ok(()), |f| f(t, primary.src_x.map_or(0, |v| v.trunc()), primary.src_y.map_or(0, |v| v.trunc()), asyn)),
+            }
+        };
+        a_check(false)?;
 
         // TEST_ONLY: everything above is the validation. Never present.
         // smithay issues these constantly; a spurious failure here silently
@@ -9335,6 +9618,10 @@ impl DrmDeviceInterface {
                 }
             }
         }
+        // An asynchronous flip is judged against the buffer on screen, which the flip just waited
+        // for may have changed.
+        if flags & DRM_MODE_PAGE_FLIP_ASYNC != 0 { a_check(true)?; }
+        if kms_knob_a(nx, user_data, KMS_KNOB_A_CHECK) { return Err(DriverError::Errno(EBUSY)); }
         // Its event cookie: allocated before anything is presented, so a
         // flip that latches at once has somewhere to complete to.
         // OUT_FENCE_PTR rides the same cookie (a silent one when no event was
@@ -9357,7 +9644,7 @@ impl DrmDeviceInterface {
         }
         let _hw_ev_guard = HwEvGuard(&hw_ev_owned, hw_ev);
 
-        // ── Extra pipes: pre-check every flip and allocate every event before ANY state is applied
+        // ── Extra pipes: allocate every event (the flips are checked above) before ANY state is applied
         // (modesets included) or any flip queued, so a failure here leaves the commit unapplied: no
         // earlier pipe's flip is queued and no event is delivered (the guard cancels the cookies).
         let ev_pre: [::core::cell::Cell<u32>; 3] = [::core::cell::Cell::new(0), ::core::cell::Cell::new(0), ::core::cell::Cell::new(0)];
@@ -9371,10 +9658,7 @@ impl DrmDeviceInterface {
             let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
             let out_x = take_out_fence(xi);
             if xs[xi].fb {
-                let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
-                let chk = if kms_knob(px, xi, user_data, KMS_KNOB_C_QUEUE) { Err(DriverError::Errno(EBUSY)) }
-                    else { px.flip_check.map_or(Ok(()), |f| f(xs[xi].token, sx, sy)) };
-                if let Err(e) = chk { out_flip_signal(out_x); return Err(e); }
+                if kms_knob(px, xi, user_data, KMS_KNOB_C_QUEUE) { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
             }
             if flags & DRM_MODE_PAGE_FLIP_EVENT != 0 || out_x != 0 {
                 if kms_knob(px, xi, user_data, KMS_KNOB_C_EVENT) { out_flip_signal(out_x); return Err(DriverError::Errno(EBUSY)); }
@@ -9389,9 +9673,21 @@ impl DrmDeviceInterface {
         // ── Modesets: pipe A's hook, then the extra pipes (one KmsPipes::apply
         // with the whole desired state, else each pipe's own modeset/disable).
         // Synchronous, no DRM lock held; the driver disables before it enables.
+        // A hardware failure here is still an error to the caller, with the pipes put back.
         if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), a_timing.as_ref()) { (m.modeset)(t)?; }
         if changes_x_any {
-            if let Some(ps) = crate::gpu_kms::pipes() { (ps.apply)(&pipe_cfg).map_err(|e| { commit_fail_trace("apply", &e, &pipe_cfg); e })?; }
+            if let Some(ps) = crate::gpu_kms::pipes() {
+                if let Err(e) = (ps.apply)(&pipe_cfg) {
+                    commit_fail_trace("apply", &e, &pipe_cfg);
+                    // The core still holds the previous state: bring the hardware back to it.
+                    if let Err(e2) = (ps.apply)(&old_cfg) { commit_fail_trace("restore", &e2, &old_cfg); }
+                    if a_timing.is_some() {
+                        if let (Some(m), Some(t)) = (crate::gpu_kms::modeset_a(), blob_timing(cur_mode as u32)) { let _ = (m.modeset)(&t); }
+                    }
+                    Self::reshow(&old_cfg, a_timing.is_some(), open_id);
+                    return Err(e);
+                }
+            }
             else {
                 // Modesets first, then the pure disables: a failing modeset must not leave the other pipe off.
                 for pass in 0..2 {
@@ -9415,6 +9711,7 @@ impl DrmDeviceInterface {
             if !touch_x[xi] { continue; }
             CRTC_ACTIVE[xi].store(xs[xi].act as u32, Ordering::Relaxed);
             CRTC_MODE_BLOB[xi].store(xs[xi].mode as u32, Ordering::Relaxed);
+            if primary_x[xi].fb_id == Some(0) { SHOWN_FB.lock()[xi].0 = 0; }
             if let Some(c) = primary_x[xi].crtc_id { PLANE_X_CRTC[xi - 1][0].store(c, Ordering::Relaxed); }
             if let Some(c) = cursor_x[xi].crtc_id { PLANE_X_CRTC[xi - 1][1].store(c, Ordering::Relaxed); }
         }
@@ -9457,30 +9754,104 @@ impl DrmDeviceInterface {
 
         // ── Extra pipes' flips and events (lane lapdisp C1, multicrtc) ──
         // One event (and OUT_FENCE) per CRTC, each completing on its own vblank.
+        //
+        // From the first modeset or flip on the commit cannot be taken back, so it no longer fails
+        // (Linux: nothing after drm_atomic_helper_swap_state can). What a driver refuses in spite of
+        // the checks (a framebuffer removed by another thread meanwhile, a hardware error) keeps
+        // that plane as it was, is logged, and its event is still delivered.
+        let mut applied = a_timing.is_some() || changes_x_any;
+        // Overlay planes of a driver that shows them in the same list as the primary: handed over before the
+        // flips, so the frame with the new overlay is the one with the new primary.
+        let ov_stage = crate::gpu_kms::overlay_stage();
+        struct StagedOverlays(Option<&'static crate::gpu_kms::KmsOverlayStage>, ::core::cell::Cell<u32>);
+        impl StagedOverlays {
+            /// The flips are queued: anything of `ci` no flip took is shown now.
+            fn show(&self, ci: usize) -> Result<(), DriverError> {
+                match self.0 { Some(o) if self.1.get() & 1 << ci != 0 => { self.1.set(self.1.get() & !(1 << ci)); (o.show)(ci) } _ => Ok(()) }
+            }
+        }
+        impl Drop for StagedOverlays {
+            fn drop(&mut self) { if let Some(o) = self.0 { for ci in 0..3 { if self.1.get() & 1 << ci != 0 { (o.drop)(ci); } } } }
+        }
+        let staged = StagedOverlays(ov_stage, ::core::cell::Cell::new(0));
+        if let Some(o) = ov_stage {
+            for slot in ov_reqs.iter_mut() {
+                let Some((oi, q, _)) = *slot else { continue };
+                let ci = ov_crtc_index(oi);
+                staged.1.set(staged.1.get() | 1 << ci);
+                if let Err(e) = (o.stage)(ci, oi % crate::gpu_kms::OVERLAY_MAX, &q) {
+                    if !applied { return Err(e); }
+                    commit_late_fail("overlay", ci, &e);
+                    *slot = None;
+                }
+            }
+        }
+        // The core's copy of the overlay state of CRTC `ci`, once its planes are on their way.
+        let ov_commit = |ci: usize| for (oi, q, crtc_id) in ov_reqs.iter().flatten().filter(|o| ov_crtc_index(o.0) == ci) {
+            OV_STATE.lock()[*oi] = *q;
+            OV_CRTC[*oi].store(*crtc_id, Ordering::Relaxed);
+        };
         for xi in 1..=nx {
             if !touch_x[xi] { continue; }
             let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
             let ev_x = ev_pre[xi].replace(0);
             if xs[xi].fb {
-                let (sx, sy) = (primary_x[xi].src_x.unwrap_or(0), primary_x[xi].src_y.unwrap_or(0));
+                let (sx, sy) = (primary_x[xi].src_x.map_or(0, |v| v.trunc()), primary_x[xi].src_y.map_or(0, |v| v.trunc()));
                 let r = match px.queue_fenced {
                     Some(qf) if fence_x == Some(xi) && !fenced_ids.is_empty() => qf(xs[xi].token, sx, sy, ev_x, &fenced_ids),
                     _ => (px.queue)(xs[xi].token, sx, sy, ev_x),
                 };
-                if r.is_err() && ev_x != 0 { ext_event_cancel(ev_x); }
-                r?;
-                FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
-            } else if ev_x != 0 {
-                (px.event)(ev_x);
+                match r {
+                    Ok(()) => {
+                        applied = true;
+                        FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+                        SHOWN_FB.lock()[xi] = (primary_x[xi].fb_id.unwrap_or(0), sx, sy);
+                    }
+                    Err(e) if applied => { commit_late_fail("extra pipe flip", xi, &e); if ev_x != 0 { (px.event)(ev_x); } }
+                    Err(e) => { if ev_x != 0 { ext_event_cancel(ev_x); } return Err(e); }
+                }
+            } else {
+                // Owed at the next vblank, once the overlays below are taken.
+                ev_pre[xi].set(ev_x);
             }
         }
-        // Overlay planes (every CRTC): after the primaries, so a failed primary changes nothing.
-        for slot in ov_reqs.iter() {
+        // Overlay planes (every CRTC): after the primaries, so a failed primary changes nothing. Pipe A's staged
+        // ones wait for its flip below, when the commit has one.
+        for ci in 0..=nx {
+            if ov_stage.is_none() || staged.1.get() & 1 << ci == 0 || (ci == 0 && a_fb && touch_a) { continue; }
+            match staged.show(ci) {
+                Ok(()) => { applied = true; ov_commit(ci); }
+                Err(e) if applied => commit_late_fail("overlay", ci, &e),
+                Err(e) => return Err(e),
+            }
+        }
+        for slot in ov_reqs.iter().filter(|_| ov_stage.is_none()) {
             let Some((oi, q, crtc_id)) = *slot else { continue };
             let o = crate::gpu_kms::overlay().ok_or(DriverError::InvalidParameter)?;
-            (o.set)(ov_crtc_index(oi), oi % crate::gpu_kms::OVERLAY_MAX, &q)?;
+            let ci = ov_crtc_index(oi);
+            let r = if kms_knob_a(nx, user_data, KMS_KNOB_OV_SET) { Err(DriverError::Io) }
+                else { (o.set)(ci, oi % crate::gpu_kms::OVERLAY_MAX, &q) };
+            if let Err(e) = r {
+                if !applied { return Err(e); }
+                commit_late_fail("overlay", ci, &e);
+                continue;
+            }
+            applied = true;
             OV_STATE.lock()[oi] = q;
             OV_CRTC[oi].store(crtc_id, Ordering::Relaxed);
+        }
+        // The extra pipes' cursors, after the picture they lie on.
+        for xi in 1..=nx {
+            if !touch_x[xi] { continue; }
+            let (Some(c), q) = (crate::gpu_kms::pipe_x(xi).and_then(|p| p.cursor), &cursor_x[xi]) else { continue };
+            if xs[xi].act != 0 { Self::commit_cursor_plane_ext(c, q, xi, xs[xi].changes); }
+            // Dark: remembered for the modeset that lights the pipe again.
+            else if q.crtc_id == Some(0) || q.fb_id == Some(0) { LAST_CURSOR_FB[xi].store(0, Ordering::Relaxed); }
+            else if let Some(fb) = q.fb_id { LAST_CURSOR_FB[xi].store(fb, Ordering::Relaxed); }
+        }
+        for xi in 1..=nx {
+            let ev_x = ev_pre[xi].replace(0);
+            if ev_x != 0 { if let Some(px) = crate::gpu_kms::pipe_x(xi) { (px.event)(ev_x); } }
         }
         if !touch_a { return Ok(0); }
 
@@ -9491,6 +9862,7 @@ impl DrmDeviceInterface {
         // be nested, in either order.
         let mut presented = false;
         let mut ext_presented = false;
+        let mut refused = false;
         if let Some(fb_id) = primary.fb_id {
             if fb_id != 0 {
                 let blob = primary.damage_blob.unwrap_or(0);
@@ -9515,7 +9887,7 @@ impl DrmDeviceInterface {
                     // with no DRM lock held ("Backend framebuffers"); with
                     // real-vblank flips only queued, and the event cookie
                     // goes with it.
-                    let src = (primary.src_x.unwrap_or(0), primary.src_y.unwrap_or(0));
+                    let src = (primary.src_x.map_or(0, |v| v.trunc()), primary.src_y.map_or(0, |v| v.trunc()));
                     let ext = if hw_flip.is_some() {
                         let r = ext_present_async(fb_id, open_id, src, hw_ev, flags & DRM_MODE_PAGE_FLIP_ASYNC != 0, &fenced_ids);
                         if r.is_some() { hw_ev_owned.set(false); }
@@ -9524,8 +9896,10 @@ impl DrmDeviceInterface {
                         ext_present(fb_id, open_id, src, rects.as_deref())
                     };
                     if let Some(Err(_)) = ext {
-                        // Refused (validation): the cookie was not taken.
-                        if hw_ev != 0 { ext_event_cancel(hw_ev); hw_ev_owned.set(false); }
+                        // Refused: the cookie was not taken. It is cancelled, or completes at the
+                        // next vblank when the rest of the commit is already on its way.
+                        if applied { hw_ev_owned.set(hw_ev != 0); }
+                        else if hw_ev != 0 { ext_event_cancel(hw_ev); hw_ev_owned.set(false); }
                     }
                     ext_presented = ext.is_some();
                     let r = if let Some(r) = ext { r.map(|_| 0usize) } else {
@@ -9558,11 +9932,15 @@ impl DrmDeviceInterface {
                         FLIP_US_TOTAL
                             .fetch_add(crate::snd::monotonic_us().wrapping_sub(t0), Ordering::Relaxed);
                     }
-                    r?;
+                    let shown = r.is_ok();
+                    if let Err(e) = r {
+                        if !applied { return Err(e); }
+                        commit_late_fail("pipe A flip", 0, &e);
+                    }
                     // Counts presents that moved pixels, not atomic commits. It
                     // used to be the same number by construction, which is what
                     // made "smithay flips the primary every frame" unfalsifiable.
-                    FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
+                    if shown { FLIPS_SUBMITTED.fetch_add(1, Ordering::Relaxed); }
                     if DRM_STATS {
                         let now = crate::snd::monotonic_us();
                         mm::gap2::s("[FLIP] t_us="); mm::gap2::h(now as usize);
@@ -9571,16 +9949,28 @@ impl DrmDeviceInterface {
                         mm::gap2::kv(" n=", FLIPS_SUBMITTED.load(Ordering::Relaxed) as usize);
                         mm::gap2::nl();
                     }
-                    presented = true;
+                    presented = shown;
+                    refused = !shown;
                 }
 
-                LAST_PRIMARY_FB.store(fb_id, Ordering::Relaxed);
-                LAST_PRIMARY_DAMAGE.store(blob, Ordering::Relaxed);
+                if !refused {
+                    LAST_PRIMARY_FB.store(fb_id, Ordering::Relaxed);
+                    LAST_PRIMARY_DAMAGE.store(blob, Ordering::Relaxed);
+                }
+            }
+        }
+
+        // Taken by the flip above, or shown now (an unchanged or refused primary).
+        if staged.1.get() & 1 != 0 {
+            match staged.show(0) {
+                Ok(()) => ov_commit(0),
+                Err(e) if applied || presented => commit_late_fail("overlay", 0, &e),
+                Err(e) => return Err(e),
             }
         }
 
         match crate::gpu_kms::cursor() {
-            Some(c) => Self::commit_cursor_plane_ext(c, &cursor),
+            Some(c) => Self::commit_cursor_plane_ext(c, &cursor, 0, a_timing.is_some()),
             None => Self::commit_cursor_plane(&cursor),
         }
         if DRM_STATS { ATOMIC_COMMITS.fetch_add(1, Ordering::Relaxed); }
@@ -9616,6 +10006,34 @@ impl DrmDeviceInterface {
         Ok(0)
     }
 
+    /// The old configuration was brought back after a modeset that failed: a pipe that was lit again scans out
+    /// its driver's black buffer, so the picture each pipe had (primary, overlays, cursor) is put back. The
+    /// client learns from the error that its commit was not applied and draws nothing by itself.
+    fn reshow(old_cfg: &crate::gpu_kms::KmsPipeCfg, pipe_a: bool, open_id: u32) {
+        let shown = *SHOWN_FB.lock();
+        for (ci, &(fb, x, y)) in shown.iter().enumerate() {
+            let lit = if ci == 0 { pipe_a } else { old_cfg.get(ci - 1).map_or(false, |c| c.is_some()) };
+            if !lit || fb == 0 { continue; }
+            let r = if ci == 0 {
+                match crate::gpu_kms::flip() {
+                    Some(_) => ext_present_async(fb, open_id, (x, y), 0, false, &[]).unwrap_or(Ok(())),
+                    None => ext_present(fb, open_id, (x, y), None).unwrap_or(Ok(())),
+                }
+            } else if let Some(px) = crate::gpu_kms::pipe_x(ci) {
+                let _ = (px.wait_idle)(EXT_BLOCKING_WAIT_NS);
+                (px.queue)(ext_fb_token(fb), x, y, 0)
+            } else { Ok(()) };
+            if let Err(e) = r { commit_late_fail("picture after a failed modeset", ci, &e); }
+            let cur = if ci == 0 { crate::gpu_kms::cursor() } else { crate::gpu_kms::pipe_x(ci).and_then(|p| p.cursor) };
+            if let Some(c) = cur { Self::commit_cursor_plane_ext(c, &AtomicPlaneReq::default(), ci, true); }
+            let Some(o) = crate::gpu_kms::overlay() else { continue };
+            let ovs = *OV_STATE.lock();
+            for (oi, q) in ovs.iter().enumerate().filter(|(oi, q)| ov_crtc_index(*oi) == ci && q.token != 0) {
+                if let Err(e) = (o.set)(ci, oi % crate::gpu_kms::OVERLAY_MAX, q) { commit_late_fail("overlay after a failed modeset", ci, &e); }
+            }
+        }
+    }
+
     /// Apply the cursor plane's share of an atomic commit to the virtio-gpu
     /// cursor queue.
     ///
@@ -9628,7 +10046,7 @@ impl DrmDeviceInterface {
         // Unbinding the plane (either the crtc or the fb going to 0) hides it.
         let unbound = req.crtc_id == Some(0) || req.fb_id == Some(0);
         if unbound {
-            LAST_CURSOR_FB.store(0, Ordering::Relaxed);
+            LAST_CURSOR_FB[0].store(0, Ordering::Relaxed);
             crate::vgpu::cursor_hide();
             return;
         }
@@ -9642,7 +10060,7 @@ impl DrmDeviceInterface {
         match req.fb_id {
             // A framebuffer we have not uploaded yet: copy its pixels into the
             // cursor resource and publish it.
-            Some(fb_id) if fb_id != LAST_CURSOR_FB.load(Ordering::Relaxed) => {
+            Some(fb_id) if fb_id != LAST_CURSOR_FB[0].load(Ordering::Relaxed) => {
                 let (px, w, h, _hold) = {
                     let dev = get_drm_device();
                     let g = dev.lock();
@@ -9670,7 +10088,7 @@ impl DrmDeviceInterface {
                 }
                 let src = unsafe { slice::from_raw_parts(img.as_ptr() as *const u8, img.len() * 4) };
                 if crate::vgpu::cursor_update(src, 0, 0, x, y) {
-                    LAST_CURSOR_FB.store(fb_id, Ordering::Relaxed);
+                    LAST_CURSOR_FB[0].store(fb_id, Ordering::Relaxed);
                     if DRM_STATS { CURSOR_UPDATES.fetch_add(1, Ordering::Relaxed); }
                 }
             }
@@ -9690,18 +10108,22 @@ impl DrmDeviceInterface {
     /// pixels move only when a different framebuffer is named; a position
     /// change is a register write. Coordinates keep their sign (the hardware
     /// clips a cursor hanging off the top/left edge).
-    fn commit_cursor_plane_ext(c: &crate::gpu_kms::KmsCursor, req: &AtomicPlaneReq) {
+    fn commit_cursor_plane_ext(c: &crate::gpu_kms::KmsCursor, req: &AtomicPlaneReq, ci: usize, relit: bool) {
+        let (shown, pos) = (&LAST_CURSOR_FB[ci], &EXT_CURSOR_POS[ci]);
+        // A modeset leaves the pipe without its cursor: load the image again, the old one if none is named.
+        let again = if relit { shown.swap(0, Ordering::Relaxed) } else { 0 };
+        let req = &AtomicPlaneReq { fb_id: req.fb_id.or((again != 0).then_some(again)), ..*req };
         if req.crtc_id == Some(0) || req.fb_id == Some(0) {
-            LAST_CURSOR_FB.store(0, Ordering::Relaxed);
+            shown.store(0, Ordering::Relaxed);
             (c.hide)();
             return;
         }
-        let last = EXT_CURSOR_POS.load(Ordering::Relaxed);
+        let last = pos.load(Ordering::Relaxed);
         let x = req.crtc_x.unwrap_or((last >> 32) as i32);
         let y = req.crtc_y.unwrap_or(last as u32 as i32);
-        EXT_CURSOR_POS.store((x as u32 as u64) << 32 | y as u32 as u64, Ordering::Relaxed);
+        pos.store((x as u32 as u64) << 32 | y as u32 as u64, Ordering::Relaxed);
         match req.fb_id {
-            Some(fb_id) if fb_id != LAST_CURSOR_FB.load(Ordering::Relaxed) => {
+            Some(fb_id) if fb_id != shown.load(Ordering::Relaxed) => {
                 let (src, _hold) = {
                     let dev = get_drm_device();
                     let g = dev.lock();
@@ -9721,7 +10143,7 @@ impl DrmDeviceInterface {
                     return;
                 }
                 if (c.set)(&src, x, y) {
-                    LAST_CURSOR_FB.store(fb_id, Ordering::Relaxed);
+                    shown.store(fb_id, Ordering::Relaxed);
                     if DRM_STATS { CURSOR_UPDATES.fetch_add(1, Ordering::Relaxed); }
                 }
             }
@@ -9911,11 +10333,11 @@ impl DrmDeviceInterface {
         fb.fourcc = cmd2.pixel_format;
         fb.modifier = modifier;
         fb.owner = open_id;
+        fb.uid = sched::ruid_of(sched::current_pid());
         let fb_id = fb.id().0;
         {
             let mut d = get_drm_device().lock();
-            // Counted only once the list is that long.
-            if d.framebuffers.len() >= FBS_PER_OPEN && d.framebuffers.values().filter(|f| f.owner == open_id).count() >= FBS_PER_OPEN {
+            if !FB_USERS.lock().add(fb.uid, 1, FBS_PER_USER) {
                 drop(d);
                 fb_unref_all(&fb);
                 if fb.ext_fb != 0 { ext_fb_destroy(&[fb.ext_fb]); }
@@ -10004,6 +10426,7 @@ impl DrmDeviceInterface {
             fb_detach_scanout(&mut g, &fb, "RMFB");
             fb
         };
+        FB_USERS.lock().sub(fb.uid, 1);
         fb_unref_all(&fb);
         ext_fb_destroy(&[fb.ext_fb]);
         Ok(0)
@@ -10217,42 +10640,37 @@ impl DrmDeviceInterface {
         let pages = size.div_ceil(4096);
         let order = pages.next_power_of_two().trailing_zeros() as usize;
         let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
-        bo_charge(obj, pages)?;
         // Fast path: one contiguous block. Under fragmentation (or for a large
         // texture the power-of-two rounding would double) fall back to a list of
         // 2 MiB chunks and single pages covering exactly `pages`.
         let mut frames: alloc::vec::Vec<(usize, usize)> = alloc::vec::Vec::new();
-        let first = if force_scatter() { None } else { mm::buddy::alloc(order) };
+        let first = if force_scatter() { None } else {
+            match block_alloc(order, usize::MAX) { Ok(p) => Some(p), Err(true) if order == 0 => return Err(DriverError::Errno(12)), Err(_) => None }
+        };
         let phys = match first {
             Some(p) => p,
             None => {
                 let mut left = pages;
                 while left > 0 && frames.len() < 4096 {
                     let want = if left >= 512 { 9 } else { 0 };
-                    let got = mm::buddy::alloc(want).map(|p| (p, want))
-                        .or_else(|| if want > 0 { mm::buddy::alloc(0).map(|p| (p, 0)) } else { None });
+                    let got = block_alloc(want, usize::MAX).ok().map(|p| (p, want))
+                        .or_else(|| if want > 0 { block_alloc(0, usize::MAX).ok().map(|p| (p, 0)) } else { None });
                     match got {
                         Some((p, o)) => { frames.push((p, o)); left -= 1usize << o; }
                         None => break,
                     }
                 }
                 if left > 0 {
-                    for &(p, o) in &frames { mm::buddy::free(p, o); }
-                    bo_uncharge(obj);
-                    return Err(DriverError::Io);
+                    for &(p, o) in &frames { pages_free(p, o); }
+                    return Err(DriverError::Errno(12));
                 }
                 0
             }
         };
         let free_all = |frames: &[(usize, usize)]| {
-            bo_uncharge(obj);
-            if frames.is_empty() { mm::buddy::free(phys, order); }
-            else { for &(p, o) in frames { mm::buddy::free(p, o); } }
+            if frames.is_empty() { pages_free(phys, order); }
+            else { for &(p, o) in frames { pages_free(p, o); } }
         };
-
-        // Zeroed before anybody can map it, the whole of every block.
-        let zero = |p: usize, o: usize| unsafe { ptr::write_bytes(mm::phys_to_virt(p) as *mut u8, 0, 4096usize << o) };
-        if frames.is_empty() { zero(phys, order); } else { for &(p, o) in &frames { zero(p, o); } }
 
         let res_handle = {
             let mut guard = crate::vgpu::lock_sync();
@@ -11001,16 +11419,15 @@ impl DrmDeviceInterface {
 
         let size = req.size as usize;
         let order = vg::order_for_bytes(size);
-        // A blob in host memory takes no pages here and counts as one.
         let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
-        bo_charge(obj, if guest_backed { 1 << order } else { 1 })?;
         let phys = if guest_backed {
-            let Some(p) = mm::buddy::alloc(order) else { bo_uncharge(obj); return Err(DriverError::Io) };
-            unsafe { ::core::ptr::write_bytes(mm::phys_to_virt(p) as *mut u8, 0, (1usize << order) * 4096) };
-            p
+            block_alloc(order, usize::MAX).map_err(|_| DriverError::Errno(12))?
         } else {
+            // A blob in host memory takes no pages here and counts as one.
+            bo_charge_obj(obj)?;
             0
         };
+        let undo = || if phys != 0 { pages_free(phys, order); } else { bo_uncharge_obj(obj); };
 
         let ctx = ctx_lookup(open_id);
         let backing = if guest_backed { Some((phys as u64, size as u32)) } else { None };
@@ -11024,8 +11441,7 @@ impl DrmDeviceInterface {
         if req.cmd_size != 0 {
             const MAX_BLOB_CMD: u32 = 64 * 1024;
             if ctx == 0 || req.cmd == 0 || req.cmd_size > MAX_BLOB_CMD || req.cmd_size % 4 != 0 {
-                bo_uncharge(obj);
-                if phys != 0 { mm::buddy::free(phys, order); }
+                undo();
                 return Err(DriverError::InvalidParameter);
             }
             let mut cmds = vec![0u8; req.cmd_size as usize];
@@ -11035,8 +11451,7 @@ impl DrmDeviceInterface {
                 match guard.dev() { Some(mut gpu) => gpu.submit_3d(ctx, &cmds, None), None => Err(crate::vgpu::Submit3dErr::Other) }
             };
             if let Err(e) = sub {
-                bo_uncharge(obj);
-                if phys != 0 { mm::buddy::free(phys, order); }
+                undo();
                 if e == crate::vgpu::Submit3dErr::Busy {
                     sched::yield_now("gpu-fence-ceiling");
                     return Err(DriverError::Errno(11));
@@ -11050,8 +11465,7 @@ impl DrmDeviceInterface {
             let gpu = match guard.as_mut() {
                 Some(g) => g,
                 None => {
-                    bo_uncharge(obj);
-                if phys != 0 { mm::buddy::free(phys, order); }
+                    undo();
                     return Err(DriverError::NotFound);
                 }
             };
@@ -11087,8 +11501,7 @@ impl DrmDeviceInterface {
                 }
                 Err(()) => {
                     drop(guard);
-                    bo_uncharge(obj);
-                if phys != 0 { mm::buddy::free(phys, order); }
+                    undo();
                     return Err(DriverError::Io);
                 }
             }
@@ -11557,24 +11970,7 @@ impl DrmDeviceInterface {
         if c.flags & !DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
             return Err(DriverError::InvalidParameter);
         }
-        let handle = NEXT_SYNCOBJ_HANDLE.fetch_add(1, Ordering::Relaxed);
-        // Never reused within a boot, so a stale handle resolves to nothing
-        // rather than to somebody else's syncobj — the same property
-        // `NEXT_BO_OBJ` buys for BOs. 2^32 creates is not reachable.
-        if handle == 0 { return Err(DriverError::Io); }
-        {
-            let mut map = SYNCOBJS.lock();
-            if !syncobj_room(&map, open_id) { return Err(DriverError::Errno(12)); }
-            map.insert(handle, SyncObj {
-                owner: open_id,
-                payload: if c.flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
-                    Payload::signaled()
-                } else {
-                    Payload::null()
-                },
-                refs: 1,
-            });
-        }
+        let handle = syncobj_create(open_id, c.flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0).ok_or(DriverError::Errno(12))?;
         // Write-back with the map dropped: user memory, never under a lock.
         c.handle = handle;
         uwrite(arg, &c)?;
@@ -12260,22 +12656,20 @@ impl DrmDeviceInterface {
         // allocation stays a power of two (`alloc_bytes`, `BlobObj.size`).
         let va_bytes = (pages as u64) * 4096;
         let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
-        bo_charge(obj, 1 << order)?;
-        let phys = match mm::buddy::alloc(order) {
+        let phys = match pages_alloc(order) {
             Some(p) => p,
-            None => { bo_uncharge(obj); V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed); return Err(DriverError::Errno(12)); }
+            None => { V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed); return Err(DriverError::Errno(12)); }
         };
         // Zeroed, like every other BO this driver hands out. A GPU BO whose
         // contents are whatever the buddy allocator last had there is an
         // information leak across processes, and the one class of bug that
         // looks like a rendering artefact rather than like a security hole.
-        unsafe { ptr::write_bytes(mm::phys_to_virt(phys) as *mut u8, 0, alloc_bytes as usize); }
+        // `pages_alloc` clears the whole block.
 
         let va = match v3d_va_alloc(va_bytes) {
             Some(v) => v,
             None => {
-                bo_uncharge(obj);
-                mm::buddy::free(phys, order);
+                pages_free(phys, order);
                 V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed);
                 return Err(DriverError::Errno(12));
             }
@@ -12290,8 +12684,7 @@ impl DrmDeviceInterface {
             let r = (v.map_bo)(open_id, obj, va, phys as u64, va_bytes);
             if r < 0 {
                 v3d_va_free(va);
-                bo_uncharge(obj);
-                mm::buddy::free(phys, order);
+                pages_free(phys, order);
                 V3D_CREATE_BO_NOMEM.fetch_add(1, Ordering::Relaxed);
                 // ENOMEM for every failure: EINTR would make drmIoctl() retry forever.
                 return Err(DriverError::Errno(12));
@@ -12389,7 +12782,7 @@ impl DrmDeviceInterface {
     /// u64 timeout_ns; }`.
     ///
     /// Waits for the last submission that named this BO. Built on the existing
-    /// per-BO `bo_fence` state and the same `SYNCOBJ_FENCE_DONE` watermark
+    /// per-BO `bo_fence` state and the same `SYNCOBJ_FENCES`
     /// SYNCOBJ_WAIT reads, so the two can never disagree about one fence.
     ///
     /// `timeout_ns` is a **RELATIVE** duration here, unlike `drm_syncobj_wait`'s
@@ -12683,6 +13076,11 @@ pub struct DrmDumbBuffer {
 impl DrmDumbBuffer {
     /// Create a dumb buffer for simple framebuffer access
     pub fn create(width: u32, height: u32, bpp: u32, owner: u32) -> Result<Self, DriverError> {
+        Self::create_below(width, height, bpp, owner, usize::MAX)
+    }
+
+    /// `create` with memory below the physical address `limit` (`usize::MAX` = anywhere).
+    pub fn create_below(width: u32, height: u32, bpp: u32, owner: u32, limit: usize) -> Result<Self, DriverError> {
         // Linux `drm_mode_create_dumb`: nothing zero, nothing past 32 bits.
         if width == 0 || height == 0 || bpp == 0 { return Err(DriverError::InvalidParameter); }
         let pitch = width.checked_mul(bpp.div_ceil(8)).ok_or(DriverError::InvalidParameter)?;
@@ -12701,21 +13099,14 @@ impl DrmDumbBuffer {
         crate::pci::rdebug(")\n");
 
         // Allocate physical memory for the framebuffer
-        // We use buddy_alloc to get contiguous physical memory
+        // Contiguous, and all of it zero: all of it can be mapped, not only `size` bytes.
         let obj = NEXT_BO_OBJ.fetch_add(1, Ordering::Relaxed);
-        bo_charge(obj, 1 << order)?;
-        let Some(phys_addr) = mm::buddy::alloc(order) else { bo_uncharge(obj); return Err(DriverError::Errno(12)) };
+        let phys_addr = block_alloc(order, limit).map_err(|_| DriverError::Errno(12))?;
         let phys_addr = phys_addr as u64;
 
         crate::pci::rdebug("[DRM-IF] Allocated at ");
         crate::pci::rdebug_hex_64(phys_addr);
         crate::pci::rdebug("\n");
-
-        // Zero the whole block: all of it can be mapped, not only `size` bytes.
-        let virt_addr = mm::phys_to_virt(phys_addr as usize) as *mut u8;
-        unsafe {
-            ptr::write_bytes(virt_addr, 0, 4096usize << order);
-        }
 
         let handle = Self::next_handle();
         // `refs: 1` is the gem handle itself; an exported dmabuf fd takes a

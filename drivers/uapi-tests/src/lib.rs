@@ -141,6 +141,29 @@ mod hostvis_tests {
 #[cfg(test)]
 mod syncobj_tests {
     use super::syncobj_core::*;
+
+    #[test]
+    fn fences_that_finish_out_of_order() {
+        let s: SeqFences<3> = SeqFences::new();
+        assert!(s.is_done(0) && !s.is_done(1));
+        for f in 1..=3 { assert!(s.start(f)); }
+        s.finish(3);
+        assert!(s.is_done(3) && !s.is_done(1) && !s.is_done(2) && !s.is_done(4));
+        s.finish(1);
+        assert!(s.is_done(1) && !s.is_done(2));
+        // Its place is free again.
+        assert!(s.start(4) && s.start(5) && !s.start(6));
+        let e = s.epoch();
+        s.finish(2);
+        assert!(s.is_done(2) && !s.is_done(4) && s.epoch() != e);
+    }
+
+    #[test]
+    fn fences_never_announced_retire_with_a_later_one() {
+        let s: SeqFences<2> = SeqFences::new();
+        s.finish(7);
+        assert!((0..=7).all(|f| s.is_done(f)) && !s.is_done(8));
+    }
     use std::cell::RefCell;
     use std::collections::BTreeSet;
 
@@ -754,6 +777,18 @@ mod pageref_tests {
         let b = 0x10_0000_0000;
         assert!(!pageref::free_block_pinned(b, 3));
         assert_eq!(freed_in(b, b + 8 * P), [(b, 3)]);
+    }
+
+    #[test]
+    fn first_tracked_finds_the_lowest_held_page() {
+        let b = 0x28_0000_0000;
+        assert_eq!(pageref::first_tracked(b, 8 * P), None);
+        pageref::inc_many(&[b + 5 * P, b + 3 * P]);
+        assert_eq!(pageref::first_tracked(b, 8 * P), Some(3 * P));
+        assert_eq!(pageref::first_tracked(b + 4 * P, 4 * P), Some(P));
+        assert_eq!(pageref::first_tracked(b, 3 * P), None);
+        for p in [b + 5 * P, b + 3 * P] { pageref::unref_or_free(p, 0); }
+        assert!(!pageref::any_tracked(b, 8 * P));
     }
 
     #[test]

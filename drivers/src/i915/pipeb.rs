@@ -277,20 +277,20 @@ fn hdmi_selftest(m: &Mmio, ddi: u8) { ext_selftest(m, ddi, false) }
 /// knobs `i915.dp_rate` (DPCD code 6/10/20), `dp_lanes`, `dp_tps3`.
 fn dp_cfg(g: &Guard<'_, KHw>, ddi: u8, pi: Option<super::outputs::PortInfo>) -> Option<super::dp::DpCfg> {
     if pi.map_or(false, |p| p.aux != ddi) {
-        ilog!("pipeb: dp{}: AUX channel {} != DDI {} is not supported", ddi, pi.map_or(0, |p| p.aux), ddi);
-        return None;
+        ilog!("pipeb: dp{}: AUX channel {} differs from the DDI (VBT)", ddi, pi.map_or(0, |p| p.aux));
     }
+    let ch = pi.map_or(ddi, |p| p.aux);
     let io = Pw::ddi_io(ddi as u32)?;
     g.pw_get(Pw::Pw2);
     g.pw_get(io);
-    let caps = super::dp::read_caps(g, ddi, ddi as u32);
+    let caps = super::dp::read_caps(g, ch, ddi as u32);
     g.pw_put(io);
     g.pw_put(Pw::Pw2);
     let caps = match caps { Ok(c) => c, Err(e) => { ilog!("pipeb: dp{}: DPCD caps unreadable ({:?})", ddi, e); return None; } };
     ilog!("pipeb: dp{}: sink DPCD rev 0x{:02x} max rate 0x{:02x} x{} lanes{}{}{}", ddi, caps.rev, caps.max_rate, caps.max_lanes,
           if caps.enhanced { ", enhanced" } else { "" }, if caps.tps3 { ", TPS3" } else { "" }, if caps.dfp { ", branch device" } else { "" });
-    Some(super::dp::DpCfg { ch: ddi, caps, force_rate: opt("i915.dp_rate").unwrap_or(0) as u8, force_lanes: opt("i915.dp_lanes").unwrap_or(0) as u8,
-                            tps3: opt("i915.dp_tps3") != Some(0), devid: DEVID.load(core::sync::atomic::Ordering::Relaxed) as u16 })
+    Some(super::dp::DpCfg { ch, caps, force_rate: opt("i915.dp_rate").unwrap_or(0) as u8, force_lanes: opt("i915.dp_lanes").unwrap_or(0) as u8,
+                            tps3: opt("i915.dp_tps3") != Some(0), normal_late: opt("i915.dp_normal_late") == Some(1), devid: DEVID.load(core::sync::atomic::Ordering::Relaxed) as u16 })
 }
 
 static DEVID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -426,7 +426,7 @@ fn sim_selftest_dp(ddi: u8) {
     let h = s.into_handle();
     hw.set_sink(ddi, alloc::boxed::Box::new(h.clone()));
     let cfg = super::dp::DpCfg { ch: ddi, caps: DpCaps::parse(&b), force_rate: opt("i915.dp_rate").unwrap_or(if fail.is_some() { 20 } else { 0 }) as u8,
-                                 force_lanes: opt("i915.dp_lanes").unwrap_or(if fail.is_some() { 4 } else { 0 }) as u8, tps3: opt("i915.dp_tps3") != Some(0), devid: 0x5917 };
+                                 force_lanes: opt("i915.dp_lanes").unwrap_or(if fail.is_some() { 4 } else { 0 }) as u8, tps3: opt("i915.dp_tps3") != Some(0), normal_late: opt("i915.dp_normal_late") == Some(1), devid: 0x5917 };
     let mut x = ExtPipes::new();
     let r = x.enable_dp(&g, sim_req(ddi as u32, ddi as u32, M1080, 0x1000_0000), cfg);
     let (rate, lanes, fb) = x.ports[ddi as usize - 1].as_ref().and_then(|p| p.dp.as_ref()).map_or((0, 0, 0), |d| (d.link.rate, d.link.lanes, d.fallbacks));
@@ -454,12 +454,30 @@ pub(super) fn dp_lit_lanes(ddi: u32) -> u32 {
 /// From `extpipe::hpd_event` (the HPD thread): DP short pulses and long pulses
 /// check the lit port's link; BAD shows as `link-status`.
 fn hpd_hook(ddi: u32, long_pulse: bool, connected: bool) {
-    if let Some(st) = SIM.lock().as_mut() { let g = Guard::new(&st.hw); st.x.hpd(&g, ddi, long_pulse, connected); return; }
-    let m = super::kms::mmio();
-    if m.va == 0 { return; }
-    let hw = KHw { m };
-    let g = Guard::new(&hw);
-    EXT.lock().hpd(&g, ddi, long_pulse, connected);
+    let was_bad = extpipe::link_bad(ddi);
+    let sim = SIM.lock().as_mut().map(|st| { let g = Guard::new(&st.hw); st.x.hpd(&g, ddi, long_pulse, connected) });
+    let st = match sim {
+        Some(s) => s,
+        None => {
+            let m = super::kms::mmio();
+            if m.va == 0 { return; }
+            let hw = KHw { m };
+            let g = Guard::new(&hw);
+            let s = EXT.lock().hpd(&g, ddi, long_pulse, connected);
+            s
+        }
+    };
+    // Linux intel_dp_modeset_retry_work_fn: `link-status` of the connector goes BAD and userspace
+    // gets a hotplug uevent, so the compositor sets the mode again. An unplugged sink is reported by
+    // the connector probe already.
+    if !connected || was_bad || !matches!(st, Some(s) if s != extpipe::LinkState::Good) { return; }
+    for c in lit_conns().into_iter().flatten() {
+        if super::outputs::conn_ddi(c) == Some((ddi as u8, true)) {
+            ilog!("drm: extpipe: DP link of connector {} lost: link-status BAD, uevent", c);
+            crate::kenv::drm_link_bad(c);
+            crate::kenv::drm_hotplug(0, 0);
+        }
+    }
 }
 
 static SIM_TICK: crate::kenv::sched::ksync::KSemaphore = crate::kenv::sched::ksync::KSemaphore::new(0);
@@ -618,6 +636,18 @@ pub(super) fn sim_lose_link(ddi: u32) {
     }
 }
 
+/// The simulated sink behind DDI `ddi` loses its link and no longer trains at any rate, or (second
+/// call) trains again. True when it is broken now.
+pub(super) fn sim_break_link(ddi: u32) -> bool {
+    let mut g = SIM.lock();
+    let Some(Some(h)) = g.as_mut().and_then(|st| st.sinks.get(ddi as usize - 1)) else { return false };
+    let mut s = h.borrow_mut();
+    if !s.cr_fail_rates.is_empty() { s.cr_fail_rates.clear(); return false; }
+    s.cr_fail_rates = alloc::vec![super::dp_train::RBR, super::dp_train::HBR, super::dp_train::HBR2];
+    s.lose_link();
+    true
+}
+
 fn sim_ddi_req(st: &mut SimState, pipe: usize, conn: usize, t: &crate::kenv::kms::KmsTiming) -> Option<(HdmiReq, Option<super::dp::DpCfg>)> {
     use super::dp_train::*;
     let (ddi, is_dp) = super::outputs::conn_ddi(conn)?;
@@ -634,7 +664,7 @@ fn sim_ddi_req(st: &mut SimState, pipe: usize, conn: usize, t: &crate::kenv::kms
     }
     let mut b = [0u8; 16];
     b.copy_from_slice(&st.sinks[slot].as_ref()?.borrow().dpcd[..16]);
-    let cfg = super::dp::DpCfg { ch: ddi, caps: DpCaps::parse(&b), force_rate: 0, force_lanes: 0, tps3: true, devid: 0x5917 };
+    let cfg = super::dp::DpCfg { ch: ddi, caps: DpCaps::parse(&b), force_rate: 0, force_lanes: 0, tps3: true, normal_late: false, devid: 0x5917 };
     Some((req, Some(cfg)))
 }
 
@@ -645,7 +675,6 @@ pub(super) fn sim_check(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(),
     let mut reqs = alloc::vec::Vec::new();
     for (pipe, e) in cfg.iter().enumerate() {
         let Some((conn, t)) = e else { continue };
-        if st.cur[pipe] == Some((*conn, t.clock_khz, t.h[0], t.v[0])) { continue; } // already lit as asked
         let Some(rd) = sim_ddi_req(st, pipe, *conn, t) else { return Some(Err(crate::DriverError::InvalidParameter)); };
         reqs.push(rd);
     }
@@ -660,7 +689,8 @@ pub(super) fn sim_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(),
     let st = g.as_mut()?;
     for pipe in 0..2 {
         let want = cfg[pipe].map(|(c, t)| (c, t.clock_khz, t.h[0], t.v[0]));
-        if st.cur[pipe].is_some() && st.cur[pipe] != want {
+        // A modeset on a connector with a bad DP link trains it again, same mode or not.
+        if st.cur[pipe].is_some() && (st.cur[pipe] != want || st.x.link_is_bad(pipe)) {
             st.x.disable_pipe(&Guard::new(&st.hw), pipe as u32 + 1);
             st.cur[pipe] = None;
         }
@@ -682,8 +712,7 @@ pub(super) fn sim_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<(),
 // ---------------------------------------------------------------------------
 // `i915.extout=1 i915.extpipe=1` on the real hardware: the same global KmsPipes
 // check/apply as `sim_*`, driving `EXT` through `KHw`. The CRTC objects, events
-// and fences are the `pipeb_stub` ones (a 60 Hz tick completes a flip event, it is
-// not tied to the pipe's vblank yet). An enable lights the pipe on a black buffer
+// and fences are the `pipeb_stub` ones (a flip completes on the pipe's own vblank). An enable lights the pipe on a black buffer
 // (the self-test GGTT slot, all PTEs on one zeroed page); a flip writes the plane
 // surface address of the client's framebuffer (its pitch must equal hdisplay * 4).
 
@@ -713,41 +742,64 @@ fn black_surf(size: u64) -> Option<u32> {
     Some(*gaddr as u32)
 }
 
-/// A client flip on real pipe `pipe` (1 = B, 2 = C): point plane 1 at the new surface.
-pub(super) fn real_flip(pipe: u32, token: u32) {
+/// The scanout registers of framebuffer `token` on real pipe `pipe`: what a flip needs, resolved
+/// without touching the hardware (the pre-check of a commit asks it too).
+pub(super) struct ExtFlip { surf: u32, stride: u32, offset: u32, w: u32, h: u32, tiling: super::hw::Tiling, aux: u32 }
+
+/// `token` is the backend framebuffer token (1-based slot), not an address. A framebuffer the plane
+/// cannot show is EINVAL, as Linux's skl_plane_check: no such framebuffer (a dumb buffer has no GGTT
+/// slot), a stride the register cannot hold, render decompression on pipe C or panned.
+pub(super) fn real_flip_regs(pipe: u32, token: u32, sx: u32, sy: u32) -> Result<ExtFlip, crate::DriverError> {
+    use super::hw;
+    let (surf, pitch, w, h, tiling, aux) = super::kms::ext_fb_regs(token).ok_or(crate::DriverError::InvalidParameter)?;
+    if tiling == hw::Tiling::YCcs && (!hw::skl_plane_has_ccs(pipe, 0) || sx != 0 || sy != 0) { return Err(crate::DriverError::InvalidParameter); }
+    if sx >= w || sy >= h { return Err(crate::DriverError::InvalidParameter); }
+    let stride = hw::plane_stride_reg(pitch, tiling).ok_or(crate::DriverError::InvalidParameter)?;
+    Ok(ExtFlip { surf, stride, offset: hw::plane_offset_reg(sx, sy), w: w - sx, h: h - sy, tiling, aux })
+}
+
+/// A client flip on real pipe `pipe` (1 = B, 2 = C): point plane 1 at the new surface. Stride, size
+/// and offset first, PLANE_SURF last, which arms the others. The framebuffer's rendering is done
+/// and flushed (`pipeb_stub::real_tick`). Returns (hardware frame before the arm, surface).
+/// EBUSY: a modeset holds the pipes, try again; NotFound: the pipe is off.
+pub(super) fn real_flip(pipe: u32, token: u32, sx: u32, sy: u32) -> Result<(u32, u32), crate::DriverError> {
     let m = super::kms::mmio();
-    if m.va == 0 { return; }
-    // `token` is the backend framebuffer token (1-based slot), not an address: program the
-    // plane from the real fb (surface, pitch in 64 B units, size cropped to the mode),
-    // then PLANE_SURF last, which arms the others.
-    let Some((surf, pitch, fw, fh, t, aux)) = super::kms::ext_flip_prep(token) else { return };
-    // Render decompression only on pipes A and B (skl_plane_has_ccs: not pipe C).
-    if t == super::hw::Tiling::YCcs && !super::hw::skl_plane_has_ccs(pipe, 0) {
-        ilog!("drm: extpipe: pipe {} fb {}: Y_TILED_CCS not supported on this pipe; flip dropped", pipe + 1, token);
-        return;
-    }
-    let Some(stride) = super::hw::plane_stride_reg(pitch, t) else { return };
-    let (mw, mh) = match REAL_CUR.lock().get(pipe as usize - 1).copied().flatten() { Some((_, _, w, h)) => (w as u32, h as u32), None => (fw, fh) };
+    if m.va == 0 { return Err(crate::DriverError::NotFound); }
+    let ExtFlip { surf, stride, offset, w: fw, h: fh, tiling: t, aux } = real_flip_regs(pipe, token, sx, sy)?;
+    // Held over the writes: the pipe cannot be turned off between them.
+    let cur = REAL_CUR.try_lock().ok_or(crate::DriverError::Errno(16))?;
+    let (mw, mh) = match cur.get(pipe as usize - 1).copied().flatten() { Some((_, _, w, h)) => (w as u32, h as u32), None => return Err(crate::DriverError::NotFound) };
     let (w, h) = (fw.min(mw), fh.min(mh));
     if (w, h) != (mw, mh) { ilog!("drm: extpipe: pipe {} fb {}x{} vs mode {}x{}: plane cropped to {}x{}", pipe + 1, fw, fh, mw, mh, w, h); }
     let base = 0x70000 + 0x1000 * pipe;
     m.w(base + 0x188, stride);
     m.w(base + 0x190, (h - 1) << 16 | (w - 1));
-    m.w(base + 0x1A4, 0);
+    m.w(base + 0x1A4, offset);
     m.w(base + (super::hw::PLANE_AUX_DIST_1_A - 0x70000), aux);
     m.w(base + (super::hw::PLANE_AUX_OFFSET_1_A - 0x70000), 0);
     m.w(base + 0x180, (m.r(base + 0x180) & !super::hw::PLANE_CTL_TILING_MASK) | super::hw::plane_ctl_tiling_bits(t));
     let ccs = t == super::hw::Tiling::YCcs;
+    let frame = real_frame(pipe);
     if ccs { super::dispdbg::step(|| alloc::format!("ccstrace: pipe {} real_flip CCS pre-SURF fb {} surf 0x{:08x} stride 0x{:x} aux 0x{:08x}", pipe + 1, token, surf, stride, aux)); }
     m.w(base + 0x19C, surf);
     if ccs { super::dispdbg::step(|| alloc::format!("ccstrace: pipe {} real_flip CCS post-SURF", pipe + 1)); }
     ON_TOKEN[pipe as usize - 1].store(token, core::sync::atomic::Ordering::Release);
-    super::kms::crc_log_ext(pipe, token, t, fw, fh, pitch);
+    Ok((frame, surf))
 }
+
+/// `i915.kmscrc=1`: the pipe CRC of the framebuffer just armed. Sleeps for some frames: no lock held.
+pub(super) fn real_crc(pipe: u32, token: u32) {
+    if let Some((_, pitch, w, h, tiling, _)) = super::kms::ext_fb_regs(token) { super::kms::crc_log_ext(pipe, token, tiling, w, h, pitch); }
+}
+
+/// Hardware frame counter and surface on screen of real pipe `pipe` (1 = B, 2 = C).
+pub(super) fn real_frame(pipe: u32) -> u32 { super::kms::mmio().r(super::hw::reg::PIPE_FRMCOUNT_A + 0x1000 * pipe) }
+pub(super) fn real_surflive(pipe: u32) -> u32 { super::kms::mmio().r(super::kms::PLANE_SURFLIVE_1_A + 0x1000 * pipe) }
 
 /// Backend fb token each extra pipe's plane last got from `real_flip` (0 = the
 /// black buffer or off).
 static ON_TOKEN: [core::sync::atomic::AtomicU32; 2] = [const { core::sync::atomic::AtomicU32::new(0) }; 2];
+pub(super) fn on_token(pipe: u32) -> u32 { ON_TOKEN[pipe as usize - 1].load(core::sync::atomic::Ordering::Acquire) }
 
 /// `kms::fb_destroy` of `token`: an extra pipe still scanning it goes back to the
 /// black buffer and one frame is waited out, so the slot's PTEs can be zeroed and the
@@ -755,6 +807,7 @@ static ON_TOKEN: [core::sync::atomic::AtomicU32; 2] = [const { core::sync::atomi
 /// drm_framebuffer_remove; this keeps the CRTC lit, black).
 pub(super) fn real_fb_destroy(token: u32) {
     use core::sync::atomic::Ordering::*;
+    super::pipeb_stub::quiesce(token);
     for i in 0..2usize {
         if ON_TOKEN[i].compare_exchange(token, 0, AcqRel, Acquire).is_err() { continue; }
         let m = super::kms::mmio();
@@ -768,6 +821,7 @@ pub(super) fn real_fb_destroy(token: u32) {
         // The black buffer has no aux surface: render decompression off first.
         m.w(base + 0x180, m.r(base + 0x180) & !super::hw::PLANE_CTL_RENDER_DECOMP);
         m.w(base + (super::hw::PLANE_AUX_DIST_1_A - 0x70000), 0);
+        m.w(base + 0x1A4, 0);
         m.w(base + 0x19C, surf);
         crate::kenv::sched::kthread::msleep(40);
         ilog!("drm: extpipe: pipe {} fb {} destroyed while on screen: plane back to the black buffer", ['B', 'C'][i], token);
@@ -782,10 +836,13 @@ fn real_req(g: &Guard<'_, KHw>, pipe: usize, conn: usize, t: &crate::kenv::kms::
     let pitch = (tm.hd * 4 + 255) & !255;
     let surf = black_surf(pitch as u64 * tm.vd as u64)?;
     let m = super::kms::mmio();
+    let sink = super::outputs::conn_hdmi(conn).unwrap_or((0, false));
     let req = HdmiReq {
-        pipe: pipe as u32 + 1, port: ddi as u32, t: tm, dvi: opt("i915.hdmi_dvi") != Some(0),
+        pipe: pipe as u32 + 1, port: ddi as u32, t: tm,
+        // 1 (default): DVI timing without infoframes; 0: HDMI; 2: as the sink's EDID says (Linux).
+        dvi: match opt("i915.hdmi_dvi") { Some(0) => false, Some(2) => !sink.1, _ => true },
         level: pi.and_then(|p| p.level), iboost: pi.and_then(|p| p.iboost), lane_rev: pi.map_or(false, |p| p.lane_rev), surf, pitch,
-        max_tmds_khz: pi.map_or(0, |p| p.max_tmds_khz), cdclk_khz: super::outputs::cdclk_khz(&m).unwrap_or(0), wide: tm.hd * 9 == tm.vd * 16,
+        max_tmds_khz: [pi.map_or(0, |p| p.max_tmds_khz), sink.0].into_iter().filter(|&v| v != 0).min().unwrap_or(0), cdclk_khz: super::outputs::cdclk_khz(&m).unwrap_or(0), wide: tm.hd * 9 == tm.vd * 16,
     };
     if !is_dp { return Some((req, None)); }
     Some((req, Some(dp_cfg(g, ddi, pi)?)))
@@ -823,7 +880,7 @@ pub(super) fn real_apply(cfg: &crate::kenv::kms::KmsPipeCfg) -> Option<Result<()
     let mut cur = REAL_CUR.lock();
     for pipe in 0..2 {
         let want = cfg[pipe].map(|(c, t)| (c, t.clock_khz, t.h[0], t.v[0]));
-        if cur[pipe].is_some() && cur[pipe] != want { x.disable_pipe(&g, pipe as u32 + 1); cur[pipe] = None; ON_TOKEN[pipe].store(0, core::sync::atomic::Ordering::Release); }
+        if cur[pipe].is_some() && (cur[pipe] != want || x.link_is_bad(pipe)) { x.disable_pipe(&g, pipe as u32 + 1); cur[pipe] = None; ON_TOKEN[pipe].store(0, core::sync::atomic::Ordering::Release); }
     }
     for pipe in 0..2 {
         let Some((conn, t)) = cfg[pipe] else { continue };

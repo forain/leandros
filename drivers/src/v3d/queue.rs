@@ -1,10 +1,13 @@
 //! V3D 7.1 job queue (openbugs #98 phases C + D): bin (CT0) + render (CT1) control-list jobs, TFU
-//! jobs and CSD (compute) jobs share ONE pipeline: one job in flight across all of them, strictly
-//! in submission order, so fences retire in order and the global fence watermark
-//! (`syncobj_retire_fence`) stays exact. Phase D chose this over per-queue retirement: a
-//! watermark cannot express "fence 7 (TFU) done, fence 6 (render) not yet", and every in-sync a
-//! job can name is an older fence, so in-order execution never deadlocks; the cost is no TFU/CSD
-//! overlap with bin/render (a throughput item, like bin/render overlap).
+//! jobs and CSD (compute) jobs share ONE pipeline: one job in flight across all of them. The cost
+//! is no TFU/CSD overlap with bin/render (a throughput item, like bin/render overlap).
+//!
+//! ORDER, as Linux's drm_sched: the jobs of one client run in submission order; a job whose
+//! dependencies have not signalled does not occupy the pipeline, the oldest ready job of another
+//! client runs instead. Jobs of different clients that name the same BO keep their order (Linux:
+//! the implicit fences of the BO), so the last fence of a BO still says when it is idle. A job only
+//! ever waits for older jobs and for fences of other producers, so nothing waits in a circle.
+//! Fences may therefore retire out of order (`syncobj_core::SeqFences`).
 //!
 //! Pure logic over the `V3dRegs` seam; the kernel glue (`submit.rs`, `aarch64 + rpi5`) owns the
 //! lock, the fence ids and the BO references. Nothing here allocates while servicing an interrupt:
@@ -26,17 +29,25 @@
 //!   A dispatch with zero workgroups in any dimension is not started (HW reads 0 as 65536).
 //! - hang: every `HANG_TIMEOUT_NS` the running CT's CA/RA must have moved, else reset (GMP stop,
 //!   SMS reset, re-init) and the job's fence signals with the job marked failed.
+//! - dependency: a job that is its client's next one and whose in-fences from outside this queue do
+//!   not signal within `DEP_TIMEOUT_NS` fails (fence signalled, no reset: nothing of it runs on the
+//!   GPU). Linux has no such limit; it keeps a client's BOs and page table from staying forever.
+//! - a job whose bin half is done and whose render half waits is set aside when another job is
+//!   ready. One at a time: it keeps the overflow chunks its bin half was given.
 use super::ctx::CtxRef;
 use super::regs::*;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 pub const HANG_TIMEOUT_NS: u64 = 500_000_000;
+/// How long a client's next job may wait for a dependency from outside the queue.
+pub const DEP_TIMEOUT_NS: u64 = 10_000_000_000;
 /// Hub TFUC, remapped into the core-bit word `service` takes (core INT bits stop at bit 6).
 pub const EV_TFU_DONE: u32 = 1 << 31;
 pub const OVERFLOW_BYTES: u32 = 256 * 1024;
 /// Jobs queued + retired-but-not-reaped; the submit path waits for space beyond this.
 pub const MAX_JOBS: usize = 64;
+const _: () = assert!(MAX_JOBS <= u64::BITS as usize);
 /// Overflow chunks one job may take before the hang timer has to resolve it.
 pub const MAX_OVERFLOW_PER_JOB: usize = 16;
 pub const MAX_CHUNKS: usize = 64;
@@ -62,7 +73,7 @@ pub trait QueueEnv {
     fn now_ns(&self) -> u64;
     /// True once a dependency fence has signalled.
     fn fence_done(&self, fence: u64) -> bool;
-    /// Signals the job's fence (in order).
+    /// Signals the job's fence (not necessarily in submission order).
     fn signal(&self, fence: u64);
     /// After a reset: MMU page table + enable, interrupt masks. False = could not re-init.
     fn reinit(&self, regs: &dyn V3dRegs) -> bool;
@@ -123,6 +134,15 @@ pub struct ClJob {
     pub ok: bool,
     /// The submitting client's page table (default = the kernel one).
     pub ctx: CtxRef,
+    /// What names the job's BOs across clients, sorted.
+    pub keys: Vec<u64>,
+    /// Set by `push`: this job's bit, and the bits of the unfinished jobs that must finish first.
+    pub bit: u64,
+    pub after: u64,
+    /// The bin half ran.
+    pub bin_done: bool,
+    /// Since when the job waits for a fence from outside the queue (0 = it does not).
+    pub wait_since: u64,
 }
 
 impl ClJob {
@@ -166,6 +186,10 @@ pub struct Stats {
     /// Page-table switches done / refused (flush timeout: the job was failed, not started).
     pub switches: u64,
     pub switch_fail: u64,
+    /// Jobs failed because a dependency did not signal within `DEP_TIMEOUT_NS`.
+    pub dep_timeouts: u64,
+    /// Jobs started while an older one waited for a dependency.
+    pub overtakes: u64,
 }
 
 pub struct ClQueue {
@@ -179,11 +203,25 @@ pub struct ClQueue {
     pub hang_regs: [u32; 12],
     /// Page table in `MMU_PT_PA_BASE` (0 = the kernel one: boot, after every reset).
     cur_pt: u64,
+    /// Bits of unfinished jobs (`ClJob::bit`).
+    live: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushError {
     Full,
+}
+
+/// Do two sorted lists have an element in common?
+fn intersect(a: &[u64], b: &[u64]) -> bool {
+    let (s, l) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if l.len() / 8 > s.len() { return s.iter().any(|k| l.binary_search(k).is_ok()); }
+    let (mut i, mut j) = (0, 0);
+    while i < s.len() && j < l.len() {
+        if s[i] == l[j] { return true; }
+        if s[i] < l[j] { i += 1 } else { j += 1 }
+    }
+    false
 }
 
 /// Polls `f` until it returns true, bounded by time and by an iteration cap (a frozen clock ends).
@@ -234,8 +272,9 @@ impl ClQueue {
     pub const fn new() -> Self {
         ClQueue { hang_regs: [0; 12], pending: VecDeque::new(), run: None, retired: VecDeque::new(), chunks: Vec::new(), stats: Stats {
             submitted: 0, completed: 0, bin_done: 0, render_done: 0, outomem: 0, overflow_fail: 0,
-            timeouts: 0, resets: 0, reset_fail: 0, clean_fail: 0, stray_irq: 0, tfu_done: 0, csd_done: 0, switches: 0, switch_fail: 0 },
-            cur_pt: 0 }
+            timeouts: 0, resets: 0, reset_fail: 0, clean_fail: 0, stray_irq: 0, tfu_done: 0, csd_done: 0, switches: 0, switch_fail: 0,
+            dep_timeouts: 0, overtakes: 0 },
+            cur_pt: 0, live: 0 }
     }
 
     pub fn cur_pt(&self) -> u64 { self.cur_pt }
@@ -254,6 +293,13 @@ impl ClQueue {
     pub fn has_space(&self) -> bool {
         self.pending.len() + self.retired.len() + (self.run.is_some() as usize) < MAX_JOBS
     }
+    /// Whether the client of `ctx` may queue one more job: it may hold as many unfinished jobs as there
+    /// are free places, so whoever comes next always finds one.
+    pub fn has_space_for(&self, ctx: &CtxRef) -> bool {
+        let own = self.unfinished().filter(|j| j.ctx == *ctx).count();
+        self.has_space() && own < MAX_JOBS - self.pending.len() - self.retired.len() - self.run.is_some() as usize
+    }
+    fn unfinished(&self) -> impl Iterator<Item = &ClJob> { self.run.iter().map(|r| &r.job).chain(self.pending.iter()) }
     pub fn idle(&self) -> bool { self.run.is_none() && self.pending.is_empty() }
     pub fn phase(&self) -> Option<Phase> { self.run.as_ref().map(|r| r.phase) }
     pub fn free_chunks(&self) -> usize { self.chunks.len() }
@@ -270,6 +316,11 @@ impl ClQueue {
         if !self.has_space() { return Err(PushError::Full); }
         job.overflow.reserve(MAX_OVERFLOW_PER_JOB);
         job.ok = true;
+        // At most `MAX_JOBS` - 1 others are unfinished, so a bit is free.
+        job.bit = 1 << (!self.live).trailing_zeros().min(63);
+        job.after = self.unfinished().filter(|j| j.ctx == job.ctx || intersect(&j.keys, &job.keys)).fold(0, |m, j| m | j.bit);
+        (job.bin_done, job.wait_since) = (false, 0);
+        self.live |= job.bit;
         self.pending.push_back(job);
         self.stats.submitted += 1;
         Ok(())
@@ -283,7 +334,7 @@ impl ClQueue {
         if bits & INT_OUTOMEM != 0 { self.on_outomem(regs); }
         if bits & INT_FLDONE != 0 {
             match self.run.as_mut() {
-                Some(r) if r.phase == Phase::Bin => { r.phase = Phase::WaitRender; self.stats.bin_done += 1; }
+                Some(r) if r.phase == Phase::Bin => { r.phase = Phase::WaitRender; r.job.bin_done = true; self.stats.bin_done += 1; }
                 _ => self.stats.stray_irq += 1,
             }
         }
@@ -340,6 +391,39 @@ impl ClQueue {
             self.reset(regs, env);
         }
         self.pump(regs, env);
+        let now = env.now_ns();
+        let due = |j: &ClJob| j.wait_since != 0 && now.wrapping_sub(j.wait_since) >= DEP_TIMEOUT_NS;
+        let mut failed = false;
+        // The GPU did nothing for these jobs that anything else uses: no reset.
+        if self.run.as_ref().map_or(false, |r| r.phase == Phase::WaitRender && due(&r.job)) {
+            self.stats.dep_timeouts += 1;
+            self.finish(regs, env, false);
+            failed = true;
+        }
+        while let Some(i) = self.pending.iter().position(due) {
+            let Some(job) = self.pending.remove(i) else { break };
+            self.stats.dep_timeouts += 1;
+            self.finish_job(regs, env, job, false);
+            failed = true;
+        }
+        if failed { self.pump(regs, env); }
+    }
+
+    /// Starts and stops the dependency clocks of the jobs that are not running. A fence of a job in this
+    /// queue always signals and does not count.
+    fn note_waits(&mut self, env: &dyn QueueEnv) {
+        if self.pending.is_empty() && self.phase() != Some(Phase::WaitRender) { return; }
+        let mut own = [0u64; MAX_JOBS];
+        let mut n = 0;
+        for j in self.unfinished() { if n < MAX_JOBS { own[n] = j.fence; n += 1; } }
+        let outside = |deps: &[u64]| deps.iter().any(|f| !own[..n].contains(f) && !env.fence_done(*f));
+        let waiting = self.run.as_mut().filter(|r| r.phase == Phase::WaitRender).map(|r| &mut r.job);
+        for j in waiting.into_iter().chain(self.pending.iter_mut()) {
+            if j.after != 0 { continue; }
+            // The half the job is waiting to start.
+            let blocked = if j.has_bin() && !j.bin_done { outside(&j.bin_deps) } else { outside(&j.render_deps) || (!j.has_bin() && outside(&j.bin_deps)) };
+            if !blocked { j.wait_since = 0; } else if j.wait_since == 0 { j.wait_since = env.now_ns().max(1); }
+        }
     }
 
     /// Kills the running job (fence signalled, `ok = false`) and resets the GPU.
@@ -419,10 +503,10 @@ impl ClQueue {
         r.ra = 0;
     }
 
-    /// Before the first phase of the head job: if it belongs to another client than the table
-    /// the MMU holds, switch tables (the GPU is idle: one job in flight).
-    fn switch_for_head(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv) -> Switch {
-        let want = match self.pending.front() { Some(j) => j.ctx.pt_pa, None => return Switch::Done };
+    /// Before job `i` starts: if it belongs to another client than the table the MMU holds, switch
+    /// tables (the GPU is idle: one job in flight).
+    fn switch_for(&mut self, i: usize, regs: &dyn V3dRegs, env: &dyn QueueEnv) -> Switch {
+        let want = match self.pending.get(i) { Some(j) => j.ctx.pt_pa, None => return Switch::Done };
         if want == self.cur_pt { return Switch::Done; }
         match env.switch_pt(regs, want) {
             Switch::Done => { self.cur_pt = want; self.stats.switches += 1; Switch::Done }
@@ -431,15 +515,32 @@ impl ClQueue {
         }
     }
 
-    /// The switch failed: the head job is NOT started. Its fence signals failed and the GPU is
-    /// reset back to the kernel table.
-    fn fail_head(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv) {
-        let job = self.pending.pop_front().unwrap();
-        self.run = Some(Running { job, phase: Phase::WaitRender, deadline: 0, ca: 0, ra: 0 });
-        self.reset(regs, env);
+    /// The oldest job that can start now, if any.
+    fn next_ready(&self, env: &dyn QueueEnv) -> Option<usize> {
+        let aside = self.phase() == Some(Phase::WaitRender) || self.pending.iter().any(|j| j.bin_done);
+        self.pending.iter().position(|j| {
+            if j.after != 0 { return false; }
+            if j.bin_done { return Self::deps_done(env, &j.render_deps); }
+            if !Self::deps_done(env, &j.bin_deps) { return false; }
+            // A bin half may run ahead of its render half's dependencies, if the job can then be set aside.
+            j.kind != JobKind::Cl || (j.has_bin() && !aside) || Self::deps_done(env, &j.render_deps)
+        })
+    }
+
+    /// The job whose render half waits makes room: back to its place among the pending ones. Capacity was
+    /// reserved for every job (`has_space`), nothing allocates.
+    fn set_aside(&mut self) {
+        let Some(r) = self.run.take() else { return };
+        let at = self.pending.iter().position(|j| j.fence > r.job.fence).unwrap_or(self.pending.len());
+        self.pending.insert(at, r.job);
     }
 
     fn pump(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv) {
+        self.advance(regs, env);
+        self.note_waits(env);
+    }
+
+    fn advance(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv) {
         loop {
             match self.run.as_ref().map(|r| r.phase) {
                 Some(Phase::WaitRender) => {
@@ -447,7 +548,11 @@ impl ClQueue {
                     // With no bin job the in_sync_bcl dependencies gate the render job instead.
                     let ready = Self::deps_done(env, &r.job.render_deps)
                         && (r.job.has_bin() || Self::deps_done(env, &r.job.bin_deps));
-                    if !ready { return; }
+                    if !ready {
+                        if self.next_ready(env).is_none() { return; }
+                        self.set_aside();
+                        continue;
+                    }
                     if !r.job.has_render() {
                         self.finish(regs, env, true);
                         continue;
@@ -457,39 +562,30 @@ impl ClQueue {
                 }
                 Some(_) => return,
                 None => {
-                    let head = match self.pending.front() { Some(j) => j, None => return };
-                    if head.kind != JobKind::Cl {
-                        if !Self::deps_done(env, &head.bin_deps) { return; }
-                        match self.switch_for_head(regs, env) {
-                            Switch::Busy => return,
-                            Switch::Failed => { self.fail_head(regs, env); continue; }
-                            Switch::Done => {}
-                        }
-                        let job = self.pending.pop_front().unwrap();
-                        let (phase, start) = match job.kind {
-                            JobKind::Tfu(_) => (Phase::Tfu, true),
-                            JobKind::Csd(c) => (Phase::Csd, csd_has_work(&c)),
-                            JobKind::Cl => unreachable!(),
-                        };
-                        self.run = Some(Running { job, phase, deadline: 0, ca: 0, ra: 0 });
-                        if start {
-                            self.arm(regs, env, phase);
-                            return;
-                        }
+                    let Some(i) = self.next_ready(env) else { return };
+                    let switched = self.switch_for(i, regs, env);
+                    if switched == Switch::Busy { return; }
+                    let Some(mut job) = self.pending.remove(i) else { return };
+                    job.wait_since = 0;
+                    if i != 0 { self.stats.overtakes += 1; }
+                    let (phase, start) = match job.kind {
+                        JobKind::Tfu(_) => (Phase::Tfu, true),
+                        JobKind::Csd(c) => (Phase::Csd, csd_has_work(&c)),
+                        JobKind::Cl => (Phase::WaitRender, false),
+                    };
+                    let bin = job.has_bin() && !job.bin_done;
+                    self.run = Some(Running { job, phase, deadline: 0, ca: 0, ra: 0 });
+                    if switched == Switch::Failed {
+                        // The job is NOT started. Its fence signals failed and the GPU is reset back to the
+                        // kernel table.
+                        self.reset(regs, env);
+                    } else if start {
+                        self.arm(regs, env, phase);
+                        return;
+                    } else if phase == Phase::Csd {
                         // An empty dispatch: nothing to start, the clean still runs.
                         self.finish(regs, env, true);
-                        continue;
-                    }
-                    if head.has_bin() && !Self::deps_done(env, &head.bin_deps) { return; }
-                    match self.switch_for_head(regs, env) {
-                        Switch::Busy => return,
-                        Switch::Failed => { self.fail_head(regs, env); continue; }
-                        Switch::Done => {}
-                    }
-                    let job = self.pending.pop_front().unwrap();
-                    let bin = job.has_bin();
-                    self.run = Some(Running { job, phase: Phase::WaitRender, deadline: 0, ca: 0, ra: 0 });
-                    if bin {
+                    } else if bin {
                         self.arm(regs, env, Phase::Bin);
                         return;
                     }
@@ -499,25 +595,31 @@ impl ClQueue {
     }
 
     fn finish(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv, ok: bool) {
-        let mut r = self.run.take().unwrap();
+        if let Some(r) = self.run.take() { self.finish_job(regs, env, r.job, ok); }
+    }
+
+    /// The job is over (`ok` false: failed): whoever waited for it may go, its fence signals.
+    fn finish_job(&mut self, regs: &dyn V3dRegs, env: &dyn QueueEnv, mut job: ClJob, ok: bool) {
+        for j in self.pending.iter_mut() { j.after &= !job.bit; }
+        self.live &= !job.bit;
         // Clean after every CSD job (Linux queues a CACHE_CLEAN job behind each one).
-        let clean = r.job.flush_cache || matches!(r.job.kind, JobKind::Csd(_));
+        let clean = job.flush_cache || matches!(job.kind, JobKind::Csd(_));
         if ok && clean && !clean_caches(regs, env) {
             self.stats.clean_fail += 1;
-            r.job.ok = false;
+            job.ok = false;
         }
-        if !ok { r.job.ok = false; }
+        if !ok { job.ok = false; }
         // Overflow chunks go back to the pool (capacity reserved: no allocation).
-        while let Some(va) = r.job.overflow.pop() {
+        while let Some(va) = job.overflow.pop() {
             if self.chunks.len() < self.chunks.capacity() { self.chunks.push(va); }
         }
-        let fence = r.job.fence;
+        let fence = job.fence;
         self.stats.completed += 1;
         if self.retired.len() < self.retired.capacity() {
-            self.retired.push_back(r.job);
+            self.retired.push_back(job);
         } else {
             // Unreachable with `has_space`; leak rather than allocate or free in IRQ context.
-            core::mem::forget(r.job);
+            core::mem::forget(job);
         }
         env.signal(fence);
     }

@@ -15,9 +15,8 @@
 //! only, one discrete frame interval per frame size (the device default).
 //!
 //! Buffers: physically contiguous buddy blocks sized for the largest frame of
-//! the camera, allocated on the first REQBUFS and kept for the life of the
-//! kernel (a process may still have them mapped after close; they are never
-//! handed back to the allocator, so a stale mapping can only see old frames).
+//! the camera, allocated by REQBUFS, charged to the user and given back at close
+//! (pages a process still has mapped follow with their last unmapping).
 //! mmap offset of buffer i = i << 24.
 //!
 //! Cameras register through `register_camera(owner, ops, ctx)` with a
@@ -370,32 +369,34 @@ fn buf_fill(b: &mut [u8; 88], i: usize, bytes: u32, flags: u32, seq: u32, ts_ns:
     p32(b, 72, len);
 }
 
-/// Give the buffers back. The stream is stopped. A mapping keeps its pages.
+/// Give the buffers back. The stream is stopped. A mapping keeps its pages, and they stay charged.
 fn pool_free() {
     let old = core::mem::replace(&mut *POOL.lock(), Pool { cap: 0, order: 0, phys: [0; MAX_BUFS], n: 0 });
-    for &p in &old.phys[..old.n] { mm::pageref::free_block_pinned(p, old.order); }
+    for &p in &old.phys[..old.n] { drivers::drm_device_interface::pages_free(p, old.order); }
 }
 
-/// Make sure the pool holds `n` zeroed buffers of at least `cap` bytes. A pool
+/// Make sure the pool holds `n` zeroed buffers of at least `cap` bytes, charged to the
+/// caller like graphics buffers (`drm_quota`); ENOMEM above the user's limit. A pool
 /// belongs to one client: `pool_free` runs when it closes the device.
 fn pool_ensure(n: usize, cap: usize) -> Result<(), isize> {
-    let mut p = POOL.lock();
-    if p.cap < cap {
-        drop(p);
+    if POOL.lock().cap < cap {
         pool_free();
-        p = POOL.lock();
-        let pages = (cap + 4095) / 4096;
-        let order = (usize::BITS - (pages - 1).leading_zeros()) as usize;
-        *p = Pool { cap: 4096 << order, order, phys: [0; MAX_BUFS], n: 0 };
+        let order = cap.div_ceil(4096).next_power_of_two().trailing_zeros() as usize;
+        *POOL.lock() = Pool { cap: 4096 << order, order, phys: [0; MAX_BUFS], n: 0 };
     }
-    while p.n < n {
-        let phys = mm::buddy::alloc(p.order).ok_or(ENOMEM)?;
-        unsafe { core::ptr::write_bytes(mm::phys_to_virt(phys) as *mut u8, 0, p.cap); }
+    // `DEV` is held: nobody else changes the pool meanwhile.
+    loop {
+        let order = {
+            let p = POOL.lock();
+            if p.n >= n { return Ok(()); }
+            p.order
+        };
+        let phys = drivers::drm_device_interface::pages_alloc(order).ok_or(ENOMEM)?;
+        let mut p = POOL.lock();
         let k = p.n;
         p.phys[k] = phys;
         p.n += 1;
     }
-    Ok(())
 }
 
 fn stream_off(d: &mut Dev) {

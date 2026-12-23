@@ -8,7 +8,8 @@
   alpine-lock.py genlock <arch>     pin the tools of that container (ports/alpine/genworld) in ports/alpine/<arch>.genlock
   alpine-lock.py private <arch>     pin the packages of ports/alpine/private.list in ports/alpine/<arch>.privlock
   alpine-lock.py match   <arch>     COSMIC set version-match rule over the lock (exit 1 when mixed)
-  alpine-lock.py check   <arch>     exit 1 when latest-stable or any locked package is newer
+  alpine-lock.py check   <arch>     exit 1 when latest-stable or any locked package is newer, or when a locked package
+                                    of the leandros repository stands in for an older version than Alpine has
   alpine-lock.py mirror  <arch>     copy the leandros index + locked leandros .apk files to
                                     $LEANDROS_APK_MIRROR/edge/leandros/<arch>/ (a file:// LEANDROS_APK_URL)
 
@@ -787,6 +788,21 @@ def extract_one(arch, p):
     return final
 
 
+def overtaken(idx, name):
+    """[(name, version ours provides, Alpine's version)]: the Alpine packages that the leandros package `name` stands
+    in for (`provides: ffmpeg-libavcodec=9.1-r1`) and that Alpine has in a newer version. A refresh does not help
+    then: the package has to be rebuilt in leandros-apk."""
+    p, out = idx.get(name), []
+    if p is None or p["repo"] != "leandros":
+        return out
+    for pr in p["prov"]:
+        base, eq, ver = pr.partition("=")
+        q = idx.get(base)
+        if eq and ":" not in base and q is not None and q["repo"] != "leandros" and vcmp(q["ver"], ver) > 0:
+            out.append((base, ver, q["ver"]))
+    return sorted(out)
+
+
 def cmd_check(arch):
     """Exit 1 (and say why) when latest-stable or a locked package moved on."""
     global REL
@@ -807,6 +823,11 @@ def cmd_check(arch):
         elif vcmp(q["ver"], p["ver"]) > 0:
             print("%s: %s %s -> %s" % (arch, n, p["ver"], q["ver"]))
             stale.append(n)
+        old = overtaken(idx, n)
+        if old:
+            print("%s: %s needs a rebuild in leandros-apk: Alpine has newer %s"
+                  % (arch, n, ", ".join("%s %s -> %s" % t for t in old)))
+            stale.append(n + " rebuild")
     print("%s: lock %s is %s" % (arch, cur, "STALE (%d changes)" % len(stale) if stale else "current"))
     sys.exit(1 if stale else 0)
 

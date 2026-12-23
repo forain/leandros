@@ -380,6 +380,8 @@ struct Open {
 struct Bo {
     size: u64,
     sysmem: bool,
+    /// Who made it: a VRAM buffer counts towards this user's share until it is gone.
+    uid: u32,
     /// Physical address of a sysmem buffer (its mmap token); 0 for VRAM.
     phys: u64,
     domain: u32,
@@ -873,6 +875,14 @@ fn vm_init(arg: u64, open_id: u32) -> Result<usize, DriverError> {
     Ok(0)
 }
 
+/// May `uid` have `size` more bytes of VRAM? A user's buffers, also shared ones, take at most three
+/// quarters of the card, as of memory (`drm_quota`). `limit` None: no limit.
+fn vram_fits(st: &State, uid: u32, size: u64, limit: Option<u64>) -> bool {
+    let Some(limit) = limit else { return true };
+    let used = st.bos.values().filter(|b| !b.sysmem && b.uid == uid).fold(0u64, |a, b| a.saturating_add(b.size));
+    used.saturating_add(size) <= limit
+}
+
 fn gem_new(arg: u64, open_id: u32) -> Result<usize, DriverError> {
     let mut g: GemNew = read_user(arg);
     let size = g.info.size;
@@ -888,7 +898,13 @@ fn gem_new(arg: u64, open_id: u32) -> Result<usize, DriverError> {
     if dom & (GEM_DOMAIN_VRAM | GEM_DOMAIN_GART) == 0 {
         return Err(err(EINVAL));
     }
+    const CAP_SYS_RESOURCE: u32 = 24;
+    let uid = sched::current_euid();
+    let vram_limit = if sched::caps::host_capable(CAP_SYS_RESOURCE) { None } else { FACTS.lock().as_ref().map(|f| f.vram / 4 * 3) };
     let mut st = STATE.lock();
+    if !sysmem && !vram_fits(&st, uid, size, vram_limit) {
+        return Err(err(ENOMEM));
+    }
     let o = open_mut(&mut st, open_id)?;
     let (mem, phys) = if sysmem {
         let attrs = MemAttrs { contiguous: true, ..Default::default() };
@@ -915,6 +931,11 @@ fn gem_new(arg: u64, open_id: u32) -> Result<usize, DriverError> {
         let phys = phys as u64;
         // The direct-map alias stays valid; the RM mapping is not needed.
         let _ = o.c.unmap_cpu(o.dev, mem, cpu as *mut u8);
+        // To the user, until the RM's allocation gives the pages back (`mem::free_run`).
+        if !drivers::drm_device_interface::pages_charge(phys as usize, (size / 4096) as usize) {
+            let _ = o.c.free(o.dev, mem);
+            return Err(err(ENOMEM));
+        }
         (mem, phys)
     } else {
         let mem = o.c.alloc_memory(o.dev, o.sub, MemLocation::Vidmem, size, MemAttrs::default()).map_err(|e| {
@@ -929,7 +950,7 @@ fn gem_new(arg: u64, open_id: u32) -> Result<usize, DriverError> {
     o.mem.insert(obj, mem);
     let domain = if sysmem { GEM_DOMAIN_GART | (dom & GEM_DOMAIN_MAPPABLE) | GEM_DOMAIN_COHERENT } else { GEM_DOMAIN_VRAM };
     st.bos.insert(obj, Bo {
-        size, sysmem, phys, domain, tile_mode: g.info.tile_mode, tile_flags: g.info.tile_flags,
+        size, sysmem, uid, phys, domain, tile_mode: g.info.tile_mode, tile_flags: g.info.tile_flags,
         handles: 1, exports: 0, keeper_mem: 0,
     });
     // Under STATE, so that a GEM_CLOSE cannot come between the buffer and its token.

@@ -286,6 +286,53 @@ fn check_cfg_checks_a_changed_mode_as_drop_then_enable() {
     let mut bad = r;
     bad.t.clock = 0;
     assert_eq!(x.check_cfg(&g, &[(bad, None)]), Err(ExtErr::Inval));
-    // the other pipe cannot take the lit port
-    assert_eq!(x.check_cfg(&g, &[(req(2, 1, Timing::M1080, true), None)]), Err(ExtErr::Busy));
+    // two pipes of one commit cannot share a port
+    assert_eq!(x.check_cfg(&g, &[(req(1, 1, m2160(), true), None), (req(2, 1, Timing::M1080, true), None)]), Err(ExtErr::Busy));
+    // the other pipe takes the port over when the commit leaves pipe B out (B goes off first) ...
+    let moved = req(2, 1, Timing::M1080, true);
+    assert_eq!(x.check_cfg(&g, &[(moved, None)]), Ok(()));
+    // ... and the apply (drop, then enable) really can
+    x.disable_pipe(&g, 1);
+    x.enable_hdmi(&g, moved).unwrap();
+    assert_eq!(sim.violations(), Vec::<String>::new());
+}
+
+/// Both new pipes of one commit count towards the display buffer: what fits
+/// alone may not fit together, and the check must say so before the apply
+/// lights the first of them.
+#[test]
+fn check_cfg_judges_new_pipes_together() {
+    let sim = SimHw::new();
+    let g = Guard::new(&sim);
+    let mut x = ExtPipes::new();
+    let mut t = Timing::M720;
+    t.hd = 64;
+    let (b, c) = (req(1, 1, t, true), req(2, 2, m2160(), true));
+    assert_eq!(x.check_cfg(&g, &[(b, None)]), Ok(()));
+    assert_eq!(x.check_cfg(&g, &[(c, None)]), Ok(()));
+    let both = x.check_cfg(&g, &[(b, None), (c, None)]);
+    assert!(matches!(both, Err(ExtErr::Wm) | Err(ExtErr::NoDdb)), "{:?}", both);
+    // the prediction is the apply's: B lights up, C is then refused
+    x.enable_hdmi(&g, b).unwrap();
+    assert!(x.enable_hdmi(&g, c).is_err());
+    // and a pipe the commit turns off no longer counts
+    assert_eq!(x.check_cfg(&g, &[(c, None)]), Ok(()));
+}
+
+/// A flip is on screen when the counter moved and the surface shows, not before; it never waits
+/// for ever.
+#[test]
+fn flip_state_follows_the_pipe() {
+    use FlipState::*;
+    let s = Some(0x4000_0000);
+    assert_eq!(flip_state(7, 7, s, 0x4000_0000, 1000), Wait);
+    assert_eq!(flip_state(7, 8, s, 0x4100_0000, 1000), Wait);
+    assert_eq!(flip_state(7, 8, s, 0x4000_0004, 1000), Done);
+    assert_eq!(flip_state(u32::MAX, 0, s, 0x4000_0000, 1000), Done);
+    assert_eq!(flip_state(7, 10, s, 0x4100_0000, 1000), Stuck);
+    // the pipe was turned off under the flip
+    assert_eq!(flip_state(7, 7, s, 0x4000_0000, FLIP_STUCK_NS), Stuck);
+    // event only
+    assert_eq!(flip_state(7, 7, None, 0, 1000), Wait);
+    assert_eq!(flip_state(7, 8, None, 0, 1000), Done);
 }

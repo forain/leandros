@@ -43,6 +43,8 @@ mod tests {
         ree_busy_reads: Cell<u32>,
         tee_stuck: bool,
         ree_stuck: bool,
+        /// The SMS holds INTERRUPT until V3DRSTN goes low (shared with `MockEnv`).
+        sms_int: Rc<Cell<bool>>,
     }
 
     impl MockRegs {
@@ -56,7 +58,7 @@ mod tests {
             let mut core = HashMap::new();
             core.insert(CTL_IDENT0, 0x0744_3356);
             core.insert(CTL_IDENT1, 0x2000_0421);
-            MockRegs { log, hub: RefCell::new(hub), core: RefCell::new(core), tee_busy_reads: Cell::new(3), ree_busy_reads: Cell::new(2), tee_stuck: false, ree_stuck: false }
+            MockRegs { log, hub: RefCell::new(hub), core: RefCell::new(core), tee_busy_reads: Cell::new(3), ree_busy_reads: Cell::new(2), tee_stuck: false, ree_stuck: false, sms_int: Rc::new(Cell::new(false)) }
         }
     }
 
@@ -67,16 +69,17 @@ mod tests {
         fn core_w(&self, off: u32, v: u32) { self.log.borrow_mut().push(Ev::CoreW(off, v)); self.core.borrow_mut().insert(off, v); }
         fn sms_r(&self, off: u32) -> u32 {
             self.log.borrow_mut().push(Ev::SmsR(off));
+            let int = if self.sms_int.get() { SMS_INTERRUPT } else { 0 };
             if off == SMS_TEE_CS {
                 if self.tee_stuck { return SMS_STATE_POWER_OFF; }
                 let n = self.tee_busy_reads.get();
                 if n > 0 { self.tee_busy_reads.set(n - 1); return SMS_STATE_POWER_OFF; }
-                SMS_STATE_IDLE
+                SMS_STATE_IDLE | int
             } else {
                 if self.ree_stuck { return SMS_STATE_RESETTING; }
                 let n = self.ree_busy_reads.get();
                 if n > 0 { self.ree_busy_reads.set(n - 1); return if n % 2 == 0 { SMS_STATE_ISOLATING_FOR_RESET } else { SMS_STATE_RESETTING }; }
-                SMS_STATE_IDLE
+                SMS_STATE_IDLE | int
             }
         }
         fn sms_w(&self, off: u32, v: u32) { self.log.borrow_mut().push(Ev::SmsW(off, v)); }
@@ -100,11 +103,13 @@ mod tests {
         /// Microseconds each now_us() call advances (0 = frozen clock).
         tick: u64,
         delays: u64,
+        sms_int: Rc<Cell<bool>>,
+        rst_allowed: bool,
     }
 
     impl MockEnv {
         fn pi5(log: Log) -> Self {
-            MockEnv { log, pm: 0x0000_1000, grafx: 0x0000_1000, grafx_powok_at: Some(1), grafx_mrdone: true, pm_ignores: false, clk_state_reply: Some(CLK_STATE_ON), clk_max: Some(960_000_000), clk_rate_ok: true, now: 0, tick: 1, delays: 0 }
+            MockEnv { log, pm: 0x0000_1000, grafx: 0x0000_1000, grafx_powok_at: Some(1), grafx_mrdone: true, pm_ignores: false, clk_state_reply: Some(CLK_STATE_ON), clk_max: Some(960_000_000), clk_rate_ok: true, now: 0, tick: 1, delays: 0, sms_int: Rc::new(Cell::new(false)), rst_allowed: false }
         }
     }
 
@@ -124,12 +129,14 @@ mod tests {
                 if v & PM_MEMREP != 0 && self.grafx_mrdone { g |= PM_MRDONE; }
                 self.grafx = g;
             } else if !self.pm_ignores {
+                if v & PM_V3DRSTN == 0 { self.sms_int.set(false); }
                 self.pm = v;
             }
         }
         fn clk_set_state(&mut self, id: u32, on: bool) -> Option<u32> { self.log.borrow_mut().push(Ev::ClkState(id, on)); self.clk_state_reply }
         fn clk_get_max_rate(&mut self, id: u32) -> Option<u32> { self.log.borrow_mut().push(Ev::ClkMax(id)); self.clk_max }
         fn clk_set_rate(&mut self, id: u32, hz: u32) -> Option<u32> { self.log.borrow_mut().push(Ev::ClkRate(id, hz)); if self.clk_rate_ok { Some(hz) } else { None } }
+        fn rst_pulse_allowed(&mut self) -> bool { self.rst_allowed }
         fn delay_us(&mut self, us: u32) { self.delays += us as u64; self.now += us as u64; }
         fn now_us(&mut self) -> u64 { self.now += self.tick; self.now }
     }
@@ -412,6 +419,53 @@ mod tests {
         let (e, _) = power_on(regs, &mut f).err().expect("must fail");
         assert_eq!(e.step(), Step::Grafx);
         assert_eq!(f.0.delays, 4 * (POWOK_TIMEOUT_US + 1));
+    }
+
+    /// Regs and env of a boot whose SMS holds INTERRUPT (SPI 281 asserted).
+    fn setup_stuck(allowed: bool) -> (Log, MockRegs, MockEnv) {
+        let (log, regs, mut env) = setup();
+        regs.sms_int.set(true);
+        env.sms_int = regs.sms_int.clone();
+        env.rst_allowed = allowed;
+        (log, regs, env)
+    }
+    fn pm_v3d_writes(l: &[Ev]) -> Vec<bool> {
+        l.iter().filter_map(|e| match e { Ev::PmW(PM_GRAFX_2712, v) => Some(v & PM_V3DRSTN != 0), _ => None }).collect()
+    }
+
+    #[test]
+    fn held_sms_interrupt_is_cleared_by_a_v3drstn_pulse() {
+        let (log, regs, mut env) = setup_stuck(true);
+        let (dev, rep) = power_on(regs, &mut env).expect("power_on");
+        assert_eq!(dev.ver, 71);
+        assert!(rep.sms_post[0] & SMS_INTERRUPT != 0 && rep.sms_clr[0] & SMS_INTERRUPT != 0, "the SMS reset alone keeps it");
+        assert_eq!(rep.sms_rst, Some([SMS_STATE_IDLE, SMS_STATE_IDLE]));
+        assert_eq!(rep.sms_state, SMS_STATE_IDLE);
+        let l = log.borrow();
+        assert_eq!(pm_v3d_writes(&l), [true, false, true], "released, then one pulse");
+        // The GMP was stopped before the pulse and nothing touched the V3D while its reset was low.
+        let low = pos(&l, |e| matches!(e, Ev::PmW(PM_GRAFX_2712, v) if v & PM_V3DRSTN == 0));
+        let high = low + 1 + pos(&l[low + 1..], |e| matches!(e, Ev::PmW(PM_GRAFX_2712, v) if v & PM_V3DRSTN != 0));
+        assert!(pos(&l, |e| matches!(e, Ev::HubW(GMP_CFG, GMP_CFG_STOP_REQ))) < low);
+        assert!(!l[low..high].iter().any(is_v3d));
+        // A fresh power-on sequence follows before the identity is read.
+        let tail = &l[high..];
+        let on = pos(tail, |e| matches!(e, Ev::SmsW(SMS_TEE_CS, SMS_CLEAR_POWER_OFF)));
+        let rst = pos(tail, |e| matches!(e, Ev::SmsW(SMS_REE_CS, SMS_STATE_RESET_REQ)));
+        assert!(on < rst && rst < pos(tail, |e| matches!(e, Ev::CoreR(CTL_IDENT0))));
+    }
+
+    #[test]
+    fn no_pulse_without_the_option_or_without_the_interrupt() {
+        let (log, regs, mut env) = setup_stuck(false);
+        let (_, rep) = power_on(regs, &mut env).expect("power_on");
+        assert_eq!(rep.sms_rst, None);
+        assert_eq!(pm_v3d_writes(&log.borrow()), [true]);
+        let (log, regs, mut env) = setup();
+        env.rst_allowed = true;
+        let (_, rep) = power_on(regs, &mut env).expect("power_on");
+        assert_eq!(rep.sms_rst, None);
+        assert_eq!(pm_v3d_writes(&log.borrow()), [true]);
     }
 
     #[test]

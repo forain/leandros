@@ -627,7 +627,7 @@ impl State {
             MMAP_TOKENS.lock().remove(&b.phys);
             // A CPU mapping pins each frame it maps (`mmap_pin`): those pages
             // go back to the allocator when the last mapping does.
-            crate::kenv::mm::pageref::free_block_pinned(b.phys as usize, b.order);
+            crate::kenv::drm::pages_free(b.phys as usize, b.order);
             ulog!(2, "bo {} freed ({} KiB)", obj, b.size >> 10);
         }
     }
@@ -906,11 +906,10 @@ fn gem_create(a: u64, open_id: u32, ext: bool) -> Result<usize, i32> {
         st.reap();
     }
     // A large object takes long to clear: not with the state locked.
-    let phys = crate::kenv::mm::buddy::alloc(order).ok_or(ENOMEM)? as u64;
-    unsafe { ptr::write_bytes(crate::kenv::mm::phys_to_virt(phys as usize) as *mut u8, 0, 4096usize << order); }
+    let phys = crate::kenv::drm::pages_alloc(order).ok_or(ENOMEM)? as u64;
     let mut st = STATE.lock();
     if let Err(e) = st.open(open_id) {
-        crate::kenv::mm::buddy::free(phys as usize, order);
+        crate::kenv::drm::pages_free(phys as usize, order);
         return Err(e);
     }
     // A dma-buf records only a bare object number, and the DRM layer's
