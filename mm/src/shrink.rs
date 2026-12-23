@@ -1,4 +1,4 @@
-//! Shrinker registry (lane colddrop): one place where `drop_caches` (and later memory pressure) reaches every
+//! Shrinker registry (lane colddrop): one place where `drop_caches` and a shortage of memory reach every
 //! reclaimable cache, in a fixed top-down order: dentry/inode (0), page cache (1), fs metadata (2), block layer (3).
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use spin::Mutex;
@@ -38,6 +38,9 @@ static REG: Mutex<[Option<Slot>; MAXS]> = Mutex::new([const { None }; MAXS]);
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 static DROP_PAGECACHE_N: AtomicU64 = AtomicU64::new(0);
 static DROP_SLAB_N: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_N: AtomicU64 = AtomicU64::new(0);
+/// `mm.kshrink=1`: the shrinkers run when memory stays short, too (off by default).
+pub static PRESSURE_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn register(s: &'static dyn Shrinker) -> ShrinkId {
     let id = NEXT_ID.fetch_add(1, Relaxed);
@@ -55,7 +58,7 @@ pub fn shrink_all(level: u32, reason: Reason, want: usize) -> ShrinkStat {
     if reason == Reason::DropCaches {
         if level & DROP_PAGECACHE != 0 { DROP_PAGECACHE_N.fetch_add(1, Relaxed); }
         if level & DROP_SLAB != 0 { DROP_SLAB_N.fetch_add(1, Relaxed); }
-    }
+    } else { PRESSURE_N.fetch_add(1, Relaxed); }
     let mut list: [Option<(usize, &'static dyn Shrinker)>; MAXS] = [None; MAXS];
     let mut n = 0;
     for x in REG.lock().iter().flatten() { list[n] = Some((x.id, x.s)); n += 1; }
@@ -80,10 +83,10 @@ pub fn shrink_all(level: u32, reason: Reason, want: usize) -> ShrinkStat {
 pub fn drop_pagecache_count() -> u64 { DROP_PAGECACHE_N.load(Relaxed) }
 pub fn drop_slab_count() -> u64 { DROP_SLAB_N.load(Relaxed) }
 
-/// `/proc/leandros_shrink`: a header with the drop counters, then one line per shrinker
+/// `/proc/leandros_shrink`: a header with the drop counters and the runs because memory was short, then one line per shrinker
 /// `name order calls objs freed_pages kept last_level last_ns`.
 pub fn render(out: &mut dyn core::fmt::Write) {
-    let _ = writeln!(out, "drop_pagecache {} drop_slab {}", drop_pagecache_count(), drop_slab_count());
+    let _ = writeln!(out, "drop_pagecache {} drop_slab {} pressure {}", drop_pagecache_count(), drop_slab_count(), PRESSURE_N.load(Relaxed));
     for x in REG.lock().iter().flatten() {
         let _ = writeln!(out, "{} {} {} {} {} {} {} {}", x.s.name(), x.s.order(), x.calls, x.objs, x.freed, x.kept, x.last_level, x.last_ns);
     }

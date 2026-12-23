@@ -19,6 +19,8 @@ What landed:
   `ra_window_read` fetches a non-sequential miss at a non-zero offset as is (Linux random read), no window growth.
 * `f2fs_cache` serves level 1 too: what it holds (data and node blocks) is page cache on Linux. The block
   cache of xfs (RoBlk) holds no file data, so a re-read after drop 1 is cold on both.
+* Shortage of memory (`mm.kshrink=1`, off by default): `/proc/meminfo` (read by init's guard) hands `shrink_all(DROP_SLAB, Pressure)` to the thread `kshrink` when
+  free memory stays under the low watermark after the page cache was reclaimed, at most every ten seconds.
 
 Test: `userland/droptest` + `.claude/skills/run-leandros/droptest.py` (suite `droptest`; f2fs on the rw root, xfs on
 the `xs` fixture read-only).

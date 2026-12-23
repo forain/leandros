@@ -1,4 +1,4 @@
-/* droptest <f2fs|xfs> (lane colddrop): /proc/sys/vm/drop_caches really makes reads cold.
+/* droptest <f2fs|xfs|short> (lane colddrop): /proc/sys/vm/drop_caches really makes reads cold.
  *
  * f2fs: creates its own files under /var/dt on the root volume (rw). xfs: mounts the first XFS disk read-only
  * on /mnt/dt-xfs (the `xs` fixture of tests/xfs: files/frag is 12 MiB, d/btree/n_100..n_299 are the stat set).
@@ -11,6 +11,8 @@
  *   d  (f2fs) an unsynced write survives drop 3
  *   e  an inotify watch on the directory survives drop 2
  *   f  5 s of a read loop against a drop loop: checksum stable
+ * short (needs the kernel option mm.kshrink=1): memory is taken until less than an eighth is free although the page cache gave back its pages; then the names and
+ * the metadata of the file systems are given back too, files read as before, and at most one run in ten seconds.
  * Output "<case>: PASS|FAIL" lines and "droptest <fs>: PASS|FAIL". */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -61,6 +63,19 @@ static void dropc(char v) {
 	int fd = open("/proc/sys/vm/drop_caches", O_WRONLY);
 	if (fd < 0 || write(fd, &v, 1) != 1) { printf("drop_caches %c failed: errno %d\n", v, errno); fails++; }
 	if (fd >= 0) close(fd);
+}
+static unsigned long long meminfo(const char *key) {
+	FILE *f = fopen("/proc/meminfo", "r");
+	char l[128]; unsigned long long v = 0; size_t n = strlen(key);
+	while (f && fgets(l, sizeof l, f)) if (!strncmp(l, key, n) && l[n] == ':') v = strtoull(l + n + 1, NULL, 10);
+	if (f) fclose(f);
+	return v;
+}
+static unsigned long long pressure(void) {
+	FILE *f = fopen("/proc/leandros_shrink", "r");
+	unsigned long long a, b, n = 0;
+	if (f) { if (fscanf(f, "drop_pagecache %llu drop_slab %llu pressure %llu", &a, &b, &n) != 3) n = 0; fclose(f); }
+	return n;
 }
 static uint64_t fnv(uint64_t h, const uint8_t *p, size_t n) { while (n--) { h ^= *p++; h *= 1099511628211ULL; } return h; }
 static uint64_t readall(const char *p, size_t *sz) {
@@ -119,8 +134,47 @@ static int mk_xfs(char *big, char *dir, char *pfx, int *lo) {
 	return 0;
 }
 
+/* Only an eighth less a little is left: above the tenth at which init begins to end programs. */
+static int short_of_memory(void) {
+	enum { STEP = 4 << 20, MAX = 65536 };
+	static char *got[MAX];
+	int n = 0, i;
+	struct stat st;
+	unsigned long long total = meminfo("MemTotal"), p0 = pressure();
+	mkdir("/var/dt", 0755);
+	for (i = 0; i < 200; i++) { char p[64]; snprintf(p, sizeof p, "/var/dt/s_%d", i); int fd = open(p, O_CREAT | O_WRONLY, 0644); if (fd >= 0) { if (write(fd, p, strlen(p)) < 0) fails++; close(fd); } stat(p, &st); }
+	struct sh a = shrink("serve_names"), m = shrink("fs_meta"), g = shrink("f2fs_cache");
+	/* (the page cache gives way first, so what is free is asked again after every step) */
+	while (n < MAX && meminfo("MemFree") > total * 118 / 1000) {
+		char *q = mmap(NULL, STEP, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (q == MAP_FAILED) break;
+		memset(q, 1, STEP); got[n++] = q;
+	}
+	int ran = 0, runs = 0, good = 1;
+	for (i = 0; i < 80 && !ran; i++) { usleep(250000); meminfo("MemFree"); ran = pressure() != p0; }
+	unsigned long long p1 = pressure();
+	for (i = 0; i < 12; i++) { usleep(250000); meminfo("MemFree"); runs = pressure() - p1; }
+	struct sh a2 = shrink("serve_names"), m2 = shrink("fs_meta"), g2 = shrink("f2fs_cache");
+	printf("short: %d MiB taken, %llu of %llu KiB free, runs %llu, names +%llu, metadata calls +%llu\n", n * 4, meminfo("MemFree"), total, p1 - p0,
+	       (unsigned long long)(a2.objs - a.objs), (unsigned long long)(m2.calls - m.calls + g2.calls - g.calls));
+	for (i = 0; i < 200; i++) {
+		char p[64], b[64]; snprintf(p, sizeof p, "/var/dt/s_%d", i);
+		int fd = open(p, O_RDONLY); ssize_t r = fd < 0 ? -1 : read(fd, b, sizeof b);
+		if (r != (ssize_t)strlen(p) || memcmp(b, p, r)) good = 0;
+		if (fd >= 0) close(fd);
+	}
+	while (n) munmap(got[--n], STEP);
+	for (i = 0; i < 200; i++) { char p[64]; snprintf(p, sizeof p, "/var/dt/s_%d", i); unlink(p); }
+	rep("short_file_systems_give_back", ran && a2.objs > a.objs && m2.calls > m.calls);
+	rep("short_not_again_at_once", runs <= 1);
+	rep("short_files_read_as_before", good);
+	printf("droptest short: %s\n", fails ? "FAIL" : "PASS");
+	return fails ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
-	if (argc < 2) { printf("usage: droptest f2fs|xfs\n"); return 2; }
+	if (argc < 2) { printf("usage: droptest f2fs|xfs|short\n"); return 2; }
+	if (!strcmp(argv[1], "short")) return short_of_memory();
 	int isf2fs = !strcmp(argv[1], "f2fs");
 	char big[200], dir[200], pfx[16]; int lo;
 	if ((isf2fs ? mk_f2fs(big, dir, pfx, &lo) : mk_xfs(big, dir, pfx, &lo)) != 0) { printf("droptest %s: FAIL (setup)\n", argv[1]); return 1; }

@@ -1490,6 +1490,7 @@ HOST_TIMEOUTS["wdttest.py"] = 2100  # wdtd on a full and a read-only disk, a han
 HOST_TIMEOUTS["a64itstest.py"] = 900  # three boots; about 6 minutes emulated
 HOST_TIMEOUTS["nvmemsixtest.py"] = 600
 HOST_TIMEOUTS["nvmedroptest.py"] = 600
+HOST_TIMEOUTS["droptest.py"] = 1800  # two boots, up to three runs of 600 s
 HOST_TIMEOUTS["fastbuildtest.py"] = 5400
 HOST_TIMEOUTS["stepaudittest.py"] = 7200
 HOST_TIMEOUTS["fatrotest.py"] = 1800

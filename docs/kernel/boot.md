@@ -184,6 +184,7 @@ Read once at boot (`/proc/cmdline`); an unknown or malformed value keeps the def
 | `f2fs.wbatch=`, `serve.fastw=` | `1`, `1` | `0` turns off batched f2fs writes, the direct write path of served file systems | [filesystems](../servers/filesystems.md) |
 | `f2fs.mra=` | `8` | f2fs metadata readahead batch | [filesystems](../servers/filesystems.md) |
 | `mm.pcp=`, `mm.mag=` | on | `0` disables per-CPU page lists / slab magazines | [memory](memory.md) |
+| `mm.kshrink=` | `0` | `1`: when memory stays short after page-cache reclaim, the file systems give back names, inodes and metadata as well | [memory](memory.md#dma-pins-fork-and-the-shrinker-registry-december-2026) |
 | `mm.prefarr=` | `1` | `0` returns page reference counts to the map-based path | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `mm.fawin=`, `mm.faalign=`, `mm.faadapt=`, `mm.farun=` | `16`, forward, `0`, `0` | fault-around window in pages, window alignment, adaptive growth, neighbours mapped as one run | [memory](memory.md#page-references-fault-around-and-limits-december-2026) |
 | `mm.tmplazy=1` | off | private maps of tmpfs files are copy-on-write aliases faulted in on demand (SIGBUS past EOF) instead of a copy made at mmap time | [memory](memory.md#shared-tmpfs-and-memfd-mappings-vmos) |
