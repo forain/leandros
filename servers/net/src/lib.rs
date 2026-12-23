@@ -7975,7 +7975,7 @@ fn handle_sendmsg_x(pid: u32, fd: usize, msghdr_ptr: usize, _flags: usize, syn: 
     // No ancillary fds or credentials → original plain-data fast path (also covers inet).
     if nfd == 0 && cred.is_none() {
         let mut total = 0isize;
-        let iovs = match read_iovs(iov_ptr, iovcnt) { Ok(v) => v, Err(e) => return err_reply(e) };
+        let iovs = match one.map_or_else(|| read_iovs(iov_ptr, iovcnt), |b| Ok(Iovs::one(b))) { Ok(v) => v, Err(e) => return err_reply(e) };
         for &(base, len) in iovs.iter() {
             let n = net_val(&handle_send(pid, fd, base, len, 0, 0));
             if n < 0 { return if total > 0 { val_reply(total as u64) } else { make_reply(n as i64) }; }
