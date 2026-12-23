@@ -158,6 +158,8 @@ fn f_queue(token: u32, src_x: u32, src_y: u32, ev: u32) -> Result<(), DriverErro
     // Cannot scan out directly: firmware framebuffer back, copy, and finish the event now.
     restore();
     let r = (FWCOPY.present)(phys + off, w - src_x, h - src_y, pitch);
+    // The firmware framebuffer has no overlay planes; the next list shows the commit's.
+    if r.is_ok() && pk() { crate::pi_kms::overlay_keep(); }
     if ev != 0 { dri::ext_event_complete(ev, 0, sched::monotonic_ns()); }
     r
 }
@@ -219,21 +221,33 @@ fn pk_ov_check(crtc: usize, idx: usize, r: &gpu_kms::KmsOverlayReq) -> Result<()
     let (_, q) = pk_plane_req(r).ok_or(DriverError::InvalidParameter)?;
     if crtc == 1 { crate::pi_kms::crtcb::overlay_check(idx, &q) } else { crate::pi_kms::overlay_check(idx, &q) }
 }
-fn pk_ov_set(crtc: usize, idx: usize, r: &gpu_kms::KmsOverlayReq) -> Result<(), DriverError> {
+fn pk_ov_stage(crtc: usize, idx: usize, r: &gpu_kms::KmsOverlayReq) -> Result<(), DriverError> {
     if crtc > 1 { return Err(DriverError::InvalidParameter); }
-    if crtc == 0 && r.zpos != 0 { crate::pi_kms::overlay_zpos(idx, r.zpos)?; }
-    if r.token == 0 { return if crtc == 1 { crate::pi_kms::crtcb::overlay_set(idx, None) } else { crate::pi_kms::overlay_set(idx, None) }; }
-    let (obj, q) = pk_plane_req(r).ok_or(DriverError::InvalidParameter)?;
-    pk_ov_check(crtc, idx, r)?;
-    if crtc == 0 { crate::pi_kms::overlay_zpos(idx, r.zpos)?; }
-    // The GPU wrote the BO: its last job retires before the HVS reads it.
-    if !dri::v3d_scanout_wait(obj, 200_000_000) { log("[kms] pi-scanout: overlay BO job wait timed out, showing anyway\n"); }
-    let clean = FBS.lock().get(&r.token).filter(|f| f.obj == obj).map_or(0, |f| f.clean);
-    if clean != 0 { kms_v3d::dc_range(mm::phys_to_virt(q.fb.phys as usize) as usize, clean, true); }
-    if crtc == 1 { crate::pi_kms::crtcb::overlay_set(idx, Some((obj, q))) } else { crate::pi_kms::overlay_set(idx, Some((obj, q))) }
+    let plane = if r.token == 0 { None } else {
+        let (obj, q) = pk_plane_req(r).ok_or(DriverError::InvalidParameter)?;
+        pk_ov_check(crtc, idx, r)?;
+        // The GPU wrote the BO: its last job retires before the HVS reads it.
+        if !dri::v3d_scanout_wait(obj, 200_000_000) { log("[kms] pi-scanout: overlay BO job wait timed out, showing anyway\n"); }
+        let clean = FBS.lock().get(&r.token).filter(|f| f.obj == obj).map_or(0, |f| f.clean);
+        if clean != 0 { kms_v3d::dc_range(mm::phys_to_virt(q.fb.phys as usize) as usize, clean, true); }
+        Some((obj, q))
+    };
+    if crtc == 1 { return crate::pi_kms::crtcb::overlay_stage(idx, plane, None); }
+    crate::pi_kms::overlay_stage(idx, plane, Some(r.zpos).filter(|&z| z != 0 || r.token != 0))
+}
+fn pk_ov_show(crtc: usize) -> Result<(), DriverError> {
+    match crtc { 0 => crate::pi_kms::overlay_show(), 1 => crate::pi_kms::crtcb::overlay_show(), _ => Err(DriverError::InvalidParameter) }
+}
+fn pk_ov_drop(crtc: usize) {
+    match crtc { 0 => crate::pi_kms::overlay_drop(), 1 => crate::pi_kms::crtcb::overlay_drop(), _ => {} }
+}
+fn pk_ov_set(crtc: usize, idx: usize, r: &gpu_kms::KmsOverlayReq) -> Result<(), DriverError> {
+    pk_ov_stage(crtc, idx, r)?;
+    pk_ov_show(crtc)
 }
 fn pk_ov_zpos(crtc: usize, idx: usize) -> u32 { if crtc == 0 { crate::pi_kms::overlay_zpos_get(idx) } else { 1 + idx as u32 } }
 static PIKMS_OVL: gpu_kms::KmsOverlay = gpu_kms::KmsOverlay { count: pk_ov_count, set: pk_ov_set, check: pk_ov_check, zpos: pk_ov_zpos };
+static PIKMS_OVL_STAGE: gpu_kms::KmsOverlayStage = gpu_kms::KmsOverlayStage { stage: pk_ov_stage, show: pk_ov_show, drop: pk_ov_drop };
 
 /// (phys, pitch, width, height) of a cursor image source; the GPU's last job on its BO retires first.
 fn pk_cur_img(src: &gpu_kms::KmsCursorSrc) -> Option<(u64, u32, u32, u32)> {
@@ -521,7 +535,7 @@ pub fn register(cmdline: &str, serror_check: fn() -> Option<u64>) {
     if core::ptr::eq(s, &HVS) { gpu_kms::register_flip(&HVS_FLIP); }
     if core::ptr::eq(s, &PIKMS) {
         gpu_kms::register_flip(&PIKMS_FLIP);
-        if crate::pi_kms::overlay_count() != 0 { gpu_kms::register_overlay(&PIKMS_OVL); gpu_kms::set_zpos_mutable(0); }
+        if crate::pi_kms::overlay_count() != 0 { gpu_kms::register_overlay(&PIKMS_OVL); gpu_kms::register_overlay_stage(&PIKMS_OVL_STAGE); gpu_kms::set_zpos_mutable(0); }
         if crate::pi_kms::yuv_planes() { gpu_kms::register_plane_fmts(&PIKMS_FMTS); }
         if crate::pi_kms::cursor_available() { gpu_kms::register_cursor(&PIKMS_CURSOR); }
         if crate::pi_kms::modeset_ready() {

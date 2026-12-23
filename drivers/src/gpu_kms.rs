@@ -669,5 +669,25 @@ pub fn overlay() -> Option<&'static KmsOverlay> {
     if p.is_null() { None } else { Some(unsafe { &*p }) }
 }
 
+/// For a driver that shows primary and overlays with one hardware update: the core hands over every overlay
+/// of a commit before the primary flips, so both change in the same frame. Without this table each overlay
+/// is `set` after the flips. Task context, no DRM lock held.
+pub struct KmsOverlayStage {
+    /// Note what the commit asks of overlay `idx`; refuses what `KmsOverlay::set` would.
+    pub stage: fn(crtc: usize, idx: usize, req: &KmsOverlayReq) -> Result<(), DriverError>,
+    /// The flips are queued: show what is still staged (a commit without a flip on `crtc`).
+    pub show: fn(crtc: usize) -> Result<(), DriverError>,
+    /// The commit failed: forget what is staged.
+    pub drop: fn(crtc: usize),
+}
+
+static OVERLAY_STAGE: AtomicPtr<KmsOverlayStage> = AtomicPtr::new(core::ptr::null_mut());
+pub fn register_overlay_stage(o: &'static KmsOverlayStage) { OVERLAY_STAGE.store(o as *const KmsOverlayStage as *mut KmsOverlayStage, Ordering::Release); }
+pub fn overlay_stage() -> Option<&'static KmsOverlayStage> {
+    overlay()?;
+    let p = OVERLAY_STAGE.load(Ordering::Acquire);
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
+}
+
 /// Overlay planes of `crtc` (0 when none).
 pub fn overlay_count(crtc: usize) -> usize { overlay().map_or(0, |o| (o.count)(crtc).min(OVERLAY_MAX)) }

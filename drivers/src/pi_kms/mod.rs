@@ -127,6 +127,8 @@ struct State {
     /// Overlay/cursor planes (index `plane::CURSOR` is the cursor; an object of 0 is the driver's own
     /// cursor buffer) and the UPM/LBM allocator every CRTC's planes draw from.
     slots: plane::SlotSet,
+    /// Overlay planes of the commit being applied: the next `queue` or `overlay_show` takes them.
+    staged: plane::Staged,
     upm: plane::UpmAlloc,
     /// UPM / LBM blocks released by a hidden plane: (base, handle, frame count then).
     upm_stale: Vec<(u32, u32, u32)>,
@@ -334,7 +336,7 @@ pub fn init(cmdline: &str, serror_check: fn() -> Option<u64>) -> Option<(u32, u3
     *STATE.lock() = Some(State {
         port, phase: Phase::Adopted, alloc, cur: 0, pend: 0, pending: false, cur_obj: 0, pend_obj: 0, ev: 0,
         cur_phys: 0, cur_pitch: 0, cur_w: 0, cur_h: 0, pend_phys: 0, pend_pitch: 0, pend_w: 0, pend_h: 0,
-        slots: plane::SlotSet::new(), upm, upm_stale: Vec::new(), last_prim: None,
+        slots: plane::SlotSet::new(), staged: plane::Staged::new(), upm, upm_stale: Vec::new(), last_prim: None,
         cur_len: 0, pend_len: 0, cur_ov: [0; plane::SLOTS], pend_ov: [0; plane::SLOTS], cur_cursor: None, pend_cursor: None,
         extra: Vec::new(), issued_ns: 0, stale: Vec::new(), retire: Vec::new(), frames: 0, last_hd: hd_count(), flips: 0,
     });
@@ -623,7 +625,10 @@ pub fn queue(obj: u32, phys: u64, w: u32, h: u32, pitch: u32, ev: u32) -> Result
     }
     let s = g.as_mut().ok_or(DriverError::NotFound)?;
     let prim = Prim { obj, phys, pitch, w, h };
-    let comp = compose(s, &prim)?;
+    // The commit's overlay planes go into the same list as its primary.
+    let (old, _) = apply_staged(s);
+    let comp = match compose(s, &prim) { Ok(c) => c, Err(e) => { s.slots.undo(&old); return Err(e); } };
+    s.staged = plane::Staged::new();
     let head = comp.head;
     let now = sched::monotonic_ns();
     install(s, comp, &prim, now, false);
@@ -788,7 +793,7 @@ pub fn overlay_check(idx: usize, r: &plane::Req) -> Result<(), DriverError> {
     }
 }
 
-/// Set overlay `idx`'s stacking value; takes effect with the next `overlay_set` (the same commit).
+/// Set overlay `idx`'s stacking value; takes effect with the next list.
 pub fn overlay_zpos(idx: usize, z: u32) -> Result<(), DriverError> {
     if idx >= plane::OVERLAYS { return Err(DriverError::InvalidParameter); }
     let mut g = STATE.lock();
@@ -802,22 +807,50 @@ pub fn overlay_zpos_get(idx: usize) -> u32 {
     STATE.lock().as_ref().map_or(1 + idx as u32, |s| s.slots.zpos[idx.min(plane::OVERLAYS - 1)])
 }
 
-/// Show (`Some((obj, req))`) or hide overlay `idx`.
-pub fn overlay_set(idx: usize, plane_req: Option<(u32, plane::Req)>) -> Result<(), DriverError> {
+/// Note what the commit being applied asks of overlay `idx`: show (`Some((obj, req))`) or hide it. On screen
+/// with the commit's flip (`queue`), or without one by `overlay_show`.
+pub fn overlay_stage(idx: usize, plane_req: Option<(u32, plane::Req)>, zpos: Option<u32>) -> Result<(), DriverError> {
     if idx >= plane::OVERLAYS { return Err(DriverError::InvalidParameter); }
-    {
+    let mut g = STATE.lock();
+    let s = g.as_mut().ok_or(DriverError::NotFound)?;
+    s.staged.set(idx, plane_req, zpos);
+    proc::OVL_SETS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// The commit failed before anything of it was shown.
+pub fn overlay_drop() {
+    if let Some(s) = STATE.lock().as_mut() { s.staged = plane::Staged::new(); }
+}
+
+fn apply_staged(s: &mut State) -> (plane::Saved, bool) {
+    let State { slots, staged, upm_stale, frames, .. } = s;
+    slots.apply(staged, &mut |b, h| upm_stale.push((b, h, *frames)))
+}
+
+/// The staged planes become the current ones without a list: the next list has them.
+pub fn overlay_keep() {
+    if let Some(s) = STATE.lock().as_mut() { apply_staged(s); s.staged = plane::Staged::new(); }
+}
+
+/// Show the staged planes with the primary that is up; nothing to do when the commit's flip took them.
+pub fn overlay_show() -> Result<(), DriverError> {
+    let old = {
         let mut g = STATE.lock();
         let s = g.as_mut().ok_or(DriverError::NotFound)?;
-        match plane_req {
-            Some((obj, r)) => { s.slots.req[idx] = Some(r); s.slots.obj[idx] = obj; }
-            None => {
-                if s.slots.req[idx].is_none() { return Ok(()); }
-                hide_slot(s, idx);
-            }
-        }
-    }
-    proc::OVL_SETS.fetch_add(1, Ordering::Relaxed);
-    rebuild()
+        if s.staged.is_empty() { return Ok(()); }
+        let (old, changed) = apply_staged(s);
+        s.staged = plane::Staged::new();
+        if !changed { return Ok(()); }
+        old
+    };
+    rebuild().map_err(|e| { if let Some(s) = STATE.lock().as_mut() { s.slots.undo(&old); } e })
+}
+
+/// Show or hide overlay `idx` now, without a flip.
+pub fn overlay_set(idx: usize, plane_req: Option<(u32, plane::Req)>) -> Result<(), DriverError> {
+    overlay_stage(idx, plane_req, None)?;
+    overlay_show()
 }
 
 // ---- cursor plane -------------------------------------------------------------------------------

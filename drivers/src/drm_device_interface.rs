@@ -9544,6 +9544,37 @@ impl DrmDeviceInterface {
         // the checks (a framebuffer removed by another thread meanwhile, a hardware error) keeps
         // that plane as it was, is logged, and its event is still delivered.
         let mut applied = a_timing.is_some() || changes_x_any;
+        // Overlay planes of a driver that shows them in the same list as the primary: handed over before the
+        // flips, so the frame with the new overlay is the one with the new primary.
+        let ov_stage = crate::gpu_kms::overlay_stage();
+        struct StagedOverlays(Option<&'static crate::gpu_kms::KmsOverlayStage>, ::core::cell::Cell<u32>);
+        impl StagedOverlays {
+            /// The flips are queued: anything of `ci` no flip took is shown now.
+            fn show(&self, ci: usize) -> Result<(), DriverError> {
+                match self.0 { Some(o) if self.1.get() & 1 << ci != 0 => { self.1.set(self.1.get() & !(1 << ci)); (o.show)(ci) } _ => Ok(()) }
+            }
+        }
+        impl Drop for StagedOverlays {
+            fn drop(&mut self) { if let Some(o) = self.0 { for ci in 0..3 { if self.1.get() & 1 << ci != 0 { (o.drop)(ci); } } } }
+        }
+        let staged = StagedOverlays(ov_stage, ::core::cell::Cell::new(0));
+        if let Some(o) = ov_stage {
+            for slot in ov_reqs.iter_mut() {
+                let Some((oi, q, _)) = *slot else { continue };
+                let ci = ov_crtc_index(oi);
+                staged.1.set(staged.1.get() | 1 << ci);
+                if let Err(e) = (o.stage)(ci, oi % crate::gpu_kms::OVERLAY_MAX, &q) {
+                    if !applied { return Err(e); }
+                    commit_late_fail("overlay", ci, &e);
+                    *slot = None;
+                }
+            }
+        }
+        // The core's copy of the overlay state of CRTC `ci`, once its planes are on their way.
+        let ov_commit = |ci: usize| for (oi, q, crtc_id) in ov_reqs.iter().flatten().filter(|o| ov_crtc_index(o.0) == ci) {
+            OV_STATE.lock()[*oi] = *q;
+            OV_CRTC[*oi].store(*crtc_id, Ordering::Relaxed);
+        };
         for xi in 1..=nx {
             if !touch_x[xi] { continue; }
             let px = crate::gpu_kms::pipe_x(xi).ok_or(DriverError::InvalidParameter)?;
@@ -9568,8 +9599,17 @@ impl DrmDeviceInterface {
                 ev_pre[xi].set(ev_x);
             }
         }
-        // Overlay planes (every CRTC): after the primaries, so a failed primary changes nothing.
-        for slot in ov_reqs.iter() {
+        // Overlay planes (every CRTC): after the primaries, so a failed primary changes nothing. Pipe A's staged
+        // ones wait for its flip below, when the commit has one.
+        for ci in 0..=nx {
+            if ov_stage.is_none() || staged.1.get() & 1 << ci == 0 || (ci == 0 && a_fb && touch_a) { continue; }
+            match staged.show(ci) {
+                Ok(()) => { applied = true; ov_commit(ci); }
+                Err(e) if applied => commit_late_fail("overlay", ci, &e),
+                Err(e) => return Err(e),
+            }
+        }
+        for slot in ov_reqs.iter().filter(|_| ov_stage.is_none()) {
             let Some((oi, q, crtc_id)) = *slot else { continue };
             let o = crate::gpu_kms::overlay().ok_or(DriverError::InvalidParameter)?;
             let ci = ov_crtc_index(oi);
@@ -9692,6 +9732,15 @@ impl DrmDeviceInterface {
                     LAST_PRIMARY_FB.store(fb_id, Ordering::Relaxed);
                     LAST_PRIMARY_DAMAGE.store(blob, Ordering::Relaxed);
                 }
+            }
+        }
+
+        // Taken by the flip above, or shown now (an unchanged or refused primary).
+        if staged.1.get() & 1 != 0 {
+            match staged.show(0) {
+                Ok(()) => ov_commit(0),
+                Err(e) if applied || presented => commit_late_fail("overlay", 0, &e),
+                Err(e) => return Err(e),
             }
         }
 

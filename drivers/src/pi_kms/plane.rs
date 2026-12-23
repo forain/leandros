@@ -335,6 +335,30 @@ pub struct SlotSet {
     pub zpos: [u32; SLOTS],
 }
 
+/// What one commit asks of the overlay planes, kept apart from the slots until the list that also shows the
+/// commit's primary is written: planes and primary change in the same frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Staged {
+    /// Per overlay: untouched, or hide (`None`) / show (BO, request).
+    plane: [Option<Option<(u32, Req)>>; OVERLAYS],
+    zpos: [Option<u32>; OVERLAYS],
+}
+
+impl Staged {
+    pub const fn new() -> Self { Staged { plane: [None; OVERLAYS], zpos: [None; OVERLAYS] } }
+    /// Overlay `i` of the commit; `zpos` None keeps its stacking value.
+    pub fn set(&mut self, i: usize, plane: Option<(u32, Req)>, zpos: Option<u32>) {
+        self.plane[i] = Some(plane);
+        self.zpos[i] = zpos.map(|z| z.min(CURSOR_ZPOS - 1));
+    }
+    /// Nothing staged that changes the picture.
+    pub fn is_empty(&self) -> bool { self.plane.iter().all(|p| p.is_none()) && self.zpos.iter().all(|z| z.is_none()) }
+}
+
+/// The requests of the slots before `SlotSet::apply`.
+#[derive(Clone, Copy, Debug)]
+pub struct Saved { req: [Option<Req>; SLOTS], obj: [u32; SLOTS], zpos: [u32; SLOTS] }
+
 /// A composed list: words, per-plane entry offsets, the BO of every plane that made it in, and the
 /// cursor entry (offset of its CTL0 in `out`, placement).
 pub struct Composed {
@@ -378,6 +402,30 @@ impl SlotSet {
         for s in [&mut self.upm[i], &mut self.upm_c[i], &mut self.lbm[i]] {
             if let Some((b, _, h)) = s.take() { retire(b, h); }
         }
+    }
+
+    /// Take a commit's overlay planes over. Returns the requests they replace (for `undo`) and whether the
+    /// picture changes: hiding a hidden plane or restacking one does not.
+    pub fn apply(&mut self, st: &Staged, retire: &mut dyn FnMut(u32, u32)) -> (Saved, bool) {
+        let old = Saved { req: self.req, obj: self.obj, zpos: self.zpos };
+        let mut changed = false;
+        for i in 0..OVERLAYS {
+            if let Some(z) = st.zpos[i] { self.zpos[i] = z; }
+            match st.plane[i] {
+                None => {}
+                Some(Some((obj, r))) => { self.req[i] = Some(r); self.obj[i] = obj; changed = true; }
+                Some(None) => if self.req[i].is_some() { self.hide(i, retire); changed = true; },
+            }
+        }
+        (old, changed)
+    }
+
+    /// The list for `apply` could not be shown: the overlays as they were (their HVS memory is obtained again
+    /// by the next list). The cursor slot is not part of a commit's overlays and stays.
+    pub fn undo(&mut self, old: &Saved) {
+        self.req[..OVERLAYS].copy_from_slice(&old.req[..OVERLAYS]);
+        self.obj[..OVERLAYS].copy_from_slice(&old.obj[..OVERLAYS]);
+        self.zpos[..OVERLAYS].copy_from_slice(&old.zpos[..OVERLAYS]);
     }
 
     /// Atomic check of a request for slot `i` on a `cw` x `ch` CRTC against the current UPM state;

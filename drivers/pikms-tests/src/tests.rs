@@ -1397,6 +1397,51 @@ mod yuv_overlay {
     }
 
     #[test]
+    fn a_commit_s_planes_wait_for_its_list() {
+        let (mut m, mut s) = (mem(), SlotSet::new());
+        let (old, new) = (req(rgb(256, 256), 10, 10), req(rgb(320, 200), 40, 50));
+        s.req[0] = Some(old);
+        s.obj[0] = 7;
+        s.req[CURSOR] = Some(req(rgb(64, 64), 5, 6));
+        let mut st = Staged::new();
+        assert!(st.is_empty());
+        st.set(0, Some((8, new)), Some(2));
+        st.set(1, None, Some(1));
+        assert!(!st.is_empty());
+        // A list written meanwhile (a cursor image) still has the old overlay.
+        let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| {}, &mut |_, _| true);
+        assert_eq!(c.ov[0], 7);
+        let (before, changed) = s.apply(&st, &mut |_, _| panic!("nothing to free"));
+        assert!(changed);
+        let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| {}, &mut |_, _| true);
+        assert_eq!((c.ov[0], s.req[0], &s.zpos[..2]), (8, Some(new), &[2u32, 1][..]));
+        // The list could not be written: the overlays as before, the cursor untouched.
+        s.req[CURSOR] = None;
+        s.undo(&before);
+        assert_eq!((s.req[0], s.obj[0], s.zpos, s.req[CURSOR]), (Some(old), 7, [1, 2, CURSOR_ZPOS], None));
+    }
+
+    #[test]
+    fn staging_what_is_already_so_changes_no_picture() {
+        let (mut m, mut s) = (mem(), SlotSet::new());
+        let mut st = Staged::new();
+        st.set(0, None, Some(1));
+        assert!(!s.apply(&st, &mut |_, _| ()).1);
+        // Hiding a visible plane frees its blocks; undone, the next list obtains them again.
+        s.req[1] = Some(req(nv12(1280, 720), 0, 0));
+        s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| (), &mut |_, _| true);
+        let mut st = Staged::new();
+        st.set(1, None, None);
+        let mut gone = Vec::new();
+        let (before, changed) = s.apply(&st, &mut |b, h| gone.push((b, h)));
+        assert!(changed && gone.len() == 3 && s.blocks().count() == 0);
+        s.undo(&before);
+        for (b, h) in gone { m.free(b, h); }
+        let c = s.compose(&PRIM, 1920, 1080, &mut m, &mut |_, _| (), &mut |_, _| true);
+        assert!(!c.no_mem && c.offs[1].is_some() && s.blocks().count() == 3);
+    }
+
+    #[test]
     fn refused_without_a_kernel_scaled_or_out_of_line_buffers() {
         let s = SlotSet::new();
         let r = req(nv12(1920, 1080), 0, 0);
