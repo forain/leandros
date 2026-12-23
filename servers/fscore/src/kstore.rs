@@ -115,7 +115,7 @@ impl PageStore for KStore {
         else { let t = sched::monotonic_ns() + 50_000; while sched::monotonic_ns() < t { core::hint::spin_loop(); } }
     }
     fn now_ns(&self) -> u64 { sched::monotonic_ns().max(1) }
-    fn fatal(&self) -> bool { sched::signal::fatal_signal_pending() }
+    fn fatal(&self) -> bool { sched::signal::ending_signal_pending() }
     fn oom_stall(&self) -> bool {
         // The OOM policy switches tasks: never under a spin lock or with interrupts off.
         if !sched::irqctx::can_sleep() || sched::signal::fatal_signal_pending() { return false; }
@@ -157,4 +157,20 @@ fn unmap_range(key: u64, first: u64, last: u64) {
     if pc::users(key) == 0 || !sched::irqctx::can_sleep() { return; }
     let (from, to) = (first.saturating_mul(PG as u64), last.saturating_add(1).saturating_mul(PG as u64));
     sched::zap_cached_key_all(key, from, to);
+}
+
+/// Is the mount at `port`, whose server is a process, at its share of dirty pages? (Under the address-space lock: no sleep.)
+pub fn remote_store_waits(port: u32) -> bool {
+    let max = crate::filemap::remote_dirty_max(&KSTORE);
+    KSTORE.dirty_pages() >= max && crate::fast::key_range_of_port(port).map_or(false, |(lo, hi)| KSTORE.dirty_in(lo, hi) >= max)
+}
+/// The first store to a clean page of a shared mapping sends pages and waits until there is room, the mount is gone or the
+/// process ends. Always 0: the store may go on.
+pub fn remote_store_wait(port: u32) -> isize {
+    while remote_store_waits(port) && !sched::signal::ending_signal_pending() {
+        let Some(sv) = crate::serve::get(port) else { break };
+        let _ = sv.fs.sync_fs(false);
+        KSTORE.wait();
+    }
+    0
 }

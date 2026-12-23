@@ -55,12 +55,8 @@ pub(super) fn intercept(pid: u32, fd: usize, cmd: usize, arg: usize) -> Option<i
     }
 }
 
-fn open_id_of(pid: u32, fd: usize) -> Option<u32> {
-    match vfs::vfs_get_node_kind(pid, fd) {
-        Some(vfs::VnodeKind::DynamicDevice { open_id, .. }) => Some(open_id),
-        _ => None,
-    }
-}
+/// Character major of the DRM nodes.
+pub(super) const DRM_MAJOR: u32 = 226;
 
 // Ioctl args are user memory: every access goes through `sched::uaccess`
 // (PAN-safe, fault-tolerant). Callers validate the range first, so a failed
@@ -124,7 +120,8 @@ fn syncobj_export(pid: u32, fd: usize, arg: usize) -> Option<isize> {
         return None; // an opaque syncobj fd: still ENOSYS
     }
     if flags != DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE { return Some(EINVAL); }
-    let open_id = open_id_of(pid, fd)?;
+    let drm = match vfs::device_ref(pid, fd, DRM_MAJOR) { Ok(d) => d, Err(e) => return Some(e) };
+    let open_id = drm.open_id();
     let fence = match drivers::drm_device_interface::syncobj_export_fence(handle, open_id) {
         Ok(f) => f,
         Err(e) => return Some(-(e as isize)),
@@ -144,7 +141,8 @@ fn syncobj_import(pid: u32, fd: usize, arg: usize) -> Option<isize> {
         return None; // an opaque syncobj fd: still ENOSYS
     }
     if flags != DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE { return Some(EINVAL); }
-    let open_id = open_id_of(pid, fd)?;
+    let drm = match vfs::device_ref(pid, fd, DRM_MAJOR) { Ok(d) => d, Err(e) => return Some(e) };
+    let open_id = drm.open_id();
     let fence = match fence_of_fd(pid, read_i32(arg + 8)) {
         Some(f) => f,
         None => return Some(EINVAL), // not a sync file (upstream: sync_file_get_fence fails)

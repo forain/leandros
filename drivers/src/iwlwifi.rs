@@ -685,6 +685,8 @@ struct RxStats {
     tkip_sw: u64,
     /// TKIP Michael MIC failures (dropped, logged; countermeasures not done).
     mic_fail: u64,
+    /// Data frames in the clear on an encrypted link.
+    unprotected: u64,
     /// Not convertible to Ethernet (no LLC/SNAP, truncated).
     unconvertible: u64,
     amsdu: u64,
@@ -708,9 +710,9 @@ struct RxStats {
 
 impl RxStats {
     fn line(&self) -> String {
-        let mut s = format!("undecrypted {} dup {} replay {} foreign {} echo {} frag {} malformed {} unconvertible {} amsdu {} csum ok/bad {}/{}",
+        let mut s = format!("undecrypted {} dup {} replay {} foreign {} echo {} frag {} malformed {} unconvertible {} amsdu {} csum ok/bad {}/{} unprotected {}",
                 self.undecrypted, self.duplicate, self.replay, self.foreign, self.echo, self.fragment, self.malformed,
-                self.unconvertible, self.amsdu, self.csum_ok, self.csum_bad);
+                self.unconvertible, self.amsdu, self.csum_ok, self.csum_bad, self.unprotected);
         if self.tkip_sw != 0 || self.mic_fail != 0 { s.push_str(&format!(" tkip sw {} michael fail {}", self.tkip_sw, self.mic_fail)); }
         s
     }
@@ -1222,9 +1224,11 @@ impl Dev {
         };
         // Null data frames carry nothing (power-save signalling).
         if fc & 0x0040 != 0 { return; }
-        if let Some(g) = self.guard.as_ref() {
-            if let Err(r) = g.check_addr(frame) { self.count_reject(r, frame, fc); return; }
-        }
+        // Without an association no data frame is for us.
+        let Some(g) = self.guard.as_ref() else { self.rxs.foreign += 1; return };
+        // `h` != 0: decrypted here or by the firmware, and its MIC is right.
+        let key = if h != 0 { wf::rx_key_id(frame) } else { None };
+        if let Err(r) = g.check_addr(frame).and_then(|()| g.check_key(frame, key)) { self.count_reject(r, frame, fc); return; }
         // An RX Block Ack session's TID: through its reorder buffer first
         // (duplicates and replays are judged in sequence order after it).
         if let Some((tid, sn)) = ht::qos_tid_seq(frame) {
@@ -1256,6 +1260,8 @@ impl Dev {
             wf::RxReject::Duplicate => &mut self.rxs.duplicate,
             wf::RxReject::Replay => &mut self.rxs.replay,
             wf::RxReject::Malformed => &mut self.rxs.malformed,
+            wf::RxReject::Unprotected => &mut self.rxs.unprotected,
+            wf::RxReject::NoKey => &mut self.rxs.undecrypted,
         };
         *c += 1;
         if r == wf::RxReject::Replay { wm::gk::note_rx(wm::gk::REPLAY); }
@@ -1359,6 +1365,7 @@ impl Dev {
     fn rx_eth_frame(&mut self, frame: &[u8], eth: &[u8]) {
         let n = eth.len();
         if wf::is_eapol(eth) {
+            if !self.guard.as_ref().map_or(false, |g| g.eapol_for_us(eth)) { self.rxs.foreign += 1; return; }
             let mut v = Vec::with_capacity(n);
             v.extend_from_slice(eth);
             wm::gk::note_eapol_rx(ht::qos_tid_seq(frame).map_or(0xff, |(t, _)| t));
@@ -2763,7 +2770,7 @@ fn connect_steps(hw: &mut Hw, b: &wf::Bss, scan_rssi: i8, pmk: Option<&[u8; 32]>
     with_dev(|d| {
         d.link = Some(LinkTx { bssid, own: hw.mac, tk: None, pn: 0, lq, fixed_rate: asc::legacy_rate(24).unwrap(), qos: false, seq: 0,
                               channel: ch });
-        d.guard = Some(wf::RxGuard::new(bssid, hw.mac));
+        d.guard = Some(wf::RxGuard::new(bssid, hw.mac, secured));
         d.htl = None;
         d.ht_op_mode = None;
         let mut dropped = Vec::new();
@@ -3175,7 +3182,7 @@ fn handle_eapol(sup: &mut crate::wifi_crypto::Supplicant, eth: &[u8], sent: &mut
                 if st != cmd::ADD_STA_SUCCESS { return Err(Err::Status("pairwise key", st)); }
                 with_dev(|d| {
                     if let Some(l) = d.link.as_mut() { l.tk = Some(tk); l.pn = 0; }
-                    if let Some(g) = d.guard.as_mut() { g.reset_key(0); }
+                    if let Some(g) = d.guard.as_mut() { g.pairwise_key(); }
                 });
                 log("pairwise key (CCMP) installed");
             }
@@ -3192,19 +3199,19 @@ fn handle_eapol(sup: &mut crate::wifi_crypto::Supplicant, eth: &[u8], sent: &mut
                 if st != cmd::ADD_STA_SUCCESS { return Err(Err::Status("group key (TKIP)", st)); }
                 with_dev(|d| {
                     d.tkip_group = Some(TkipRx { key: tk, p1k: Some((iv32, p1k)), mic_fail_ms: [0; 2] });
-                    if let Some(g) = d.guard.as_mut() { g.set_tkip_group(true); g.reset_key(key_id); }
+                    if let Some(g) = d.guard.as_mut() { g.set_tkip_group(true); g.group_key(key_id, crate::wifi_crypto::rsc_pn(&rsc)); }
                 });
                 wm::gk::note_install(key_id, true);
                 ilog!("group key {} (TKIP) installed", key_id);
             }
-            HsEvent::InstallGtk { key_id, key, rsc: _ } => {
+            HsEvent::InstallGtk { key_id, key, rsc } => {
                 if key.len() != 16 { return Err(Err::Other(String::from("group key is not CCMP-128"))); }
                 let mut k = [0u8; 16];
                 k.copy_from_slice(&key);
                 let r = send(cmd::ADD_STA_KEY, None, &asc::add_sta_key_ccmp(AP_STA_ID, 1 + (key_id & 1), key_id, &k, true))?;
                 let st = cmd::le32(&r, 0).unwrap_or(0) & 0xff;
                 if st != cmd::ADD_STA_SUCCESS { return Err(Err::Status("group key", st)); }
-                with_dev(|d| if let Some(g) = d.guard.as_mut() { g.reset_key(key_id); });
+                with_dev(|d| if let Some(g) = d.guard.as_mut() { g.group_key(key_id, crate::wifi_crypto::rsc_pn(&rsc)); });
                 wm::gk::note_install(key_id, false);
                 ilog!("group key {} (CCMP) installed", key_id);
             }

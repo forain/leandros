@@ -27,6 +27,7 @@ pub const ENOMEM: i32 = 12;
 pub const EFAULT: i32 = 14;
 pub const EBUSY: i32 = 16;
 pub const ENODEV: i32 = 19;
+pub const EPERM: i32 = 1;
 pub const EINVAL: i32 = 22;
 pub const ENOSPC: i32 = 28;
 pub const ENOSYS: i32 = 38;

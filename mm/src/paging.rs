@@ -130,6 +130,9 @@ pub unsafe fn free_user_page_tables(page_table_root: usize) -> usize {
 }
 
 /// Map a single virtual page to a physical frame in the given address space.
+///
+/// A user page ends below [`crate::vmm::USER_VA_END`], or this answers false
+/// like a page table that could not be allocated.
 pub unsafe fn map_page(
     page_table_root: usize,
     virt: usize,
@@ -155,6 +158,40 @@ pub unsafe fn unmap_pages(page_table_root: usize, virt: usize, pages: usize) {
 /// be 4 KiB-mapped; false if it is inside a large page or unmapped already).
 pub fn unmap_image_guard(va: usize) -> bool {
     unsafe { arch_unmap_guard_page(arch_get_kernel_root(), va) }
+}
+
+/// Take the leaf table (2 MiB of addresses) that covers `va` out of a kernel window mapped with 4 KiB pages only. Its physical
+/// address, or `None` when there is none or it still has an entry (nothing is changed then). The caller keeps everyone from
+/// mapping there, flushes every CPU, and frees the page only after that flush is confirmed: a CPU may hold the pointer to it.
+pub fn unlink_leaf_table(root: usize, va: usize) -> Option<usize> {
+    const M: u64 = 0x0000_FFFF_FFFF_F000;
+    let mut t = crate::phys_to_virt(root) as *mut u64;
+    unsafe {
+        for sh in [39usize, 30] {
+            let e = t.add((va >> sh) & 0x1FF).read_volatile();
+            if e & 1 == 0 { return None; }
+            t = crate::phys_to_virt((e & M) as usize) as *mut u64;
+        }
+        let slot = t.add((va >> 21) & 0x1FF);
+        let e = slot.read_volatile();
+        // Bit 7: a 2 MiB page (x86_64); on aarch64 the bit is not set in a table entry.
+        if e & 1 == 0 || e & (1 << 7) != 0 { return None; }
+        let leaf = crate::phys_to_virt((e & M) as usize) as *const u64;
+        if (0..512).any(|i| leaf.add(i).read_volatile() != 0) { return None; }
+        slot.write_volatile(0);
+        Some((e & M) as usize)
+    }
+}
+
+/// Does a kernel window mapped with 4 KiB pages have a leaf table for `va`? For statistics.
+pub fn has_leaf_table(root: usize, va: usize) -> bool {
+    let mut t = crate::phys_to_virt(root) as *const u64;
+    for sh in [39usize, 30, 21] {
+        let e = unsafe { t.add((va >> sh) & 0x1FF).read_volatile() };
+        if e & 1 == 0 { return false; }
+        t = crate::phys_to_virt((e & 0x0000_FFFF_FFFF_F000) as usize) as *const u64;
+    }
+    true
 }
 
 /// Raw leaf PTE for `va` (0 if unmapped). For diagnostics and self-tests.

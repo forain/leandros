@@ -62,7 +62,7 @@ this page is the explanation.
   sets (a root `capset` drop is accepted with no effect); rlimits are stored but only
   `RLIMIT_NICE`/`RLIMIT_RTPRIO` are enforced; the private IPC syscalls, `SYS_SPAWN` and the
   serial debug write carry no credential check; `setsid()` still succeeds for a process-group
-  leader; `protected_regular`/`protected_fifos` are not implemented. Details are in
+  leader. Details are in
   [../servers/security.md](../servers/security.md).
 
 ### Applications and toolkits

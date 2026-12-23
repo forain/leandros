@@ -599,6 +599,32 @@ fn old_sample_never_equals_a_later_mappings_sequence() {
     assert_eq!(m3.err.check(&mut fd_old), Err(EIO));
 }
 
+/// A page that somebody else reads from a filesystem that does not answer: a process that is ending does not wait for it, and
+/// keeps what it has read before that page.
+#[test]
+fn a_reader_that_ends_does_not_wait_for_another_ones_page() {
+    let e = env(64);
+    let fm = e.fm(WritePolicy::Through);
+    let d = pattern(4 * P);
+    e.fs.put(INO, d.clone());
+    e.st.set_size(key(&fm), d.len() as u64);
+    let (tok, n) = e.st.begin_fill(key(&fm), 1, 1).unwrap();
+    assert_eq!(n, 1);
+    e.st.fatal.store(true, Relaxed);
+    let mut b = vec![0u8; 4 * P];
+    assert_eq!(read(&fm, INO, d.len() as u64, P as u64, b.as_mut_ptr(), P), -4);
+    assert_eq!(fault(&fm, INO, d.len() as u64, 1, b.as_mut_ptr(), P), -4);
+    assert_eq!(read(&fm, INO, P as u64, 0, b.as_mut_ptr(), P), P as isize);
+    let r = read(&fm, INO, d.len() as u64, 0, b.as_mut_ptr(), 4 * P);
+    assert_eq!(r, P as isize);
+    assert_eq!(&b[..P], &d[..P]);
+    // Answered: it is read as ever.
+    e.st.abort_fill(key(&fm), tok, 1, 1);
+    e.st.fatal.store(false, Relaxed);
+    assert_eq!(read(&fm, INO, d.len() as u64, 0, b.as_mut_ptr(), 4 * P), d.len() as isize);
+    assert_eq!(b, d);
+}
+
 /// A filesystem under a writer that never stops: every `writepages` call is followed by a store to each of the first `hot`
 /// pages of `INO`, and with `spawn` by a new dirty file that sorts after every other one.
 struct BusyFs<'a> { e: &'a Env, hot: u64, spawn: bool, spawned: AtomicUsize }
