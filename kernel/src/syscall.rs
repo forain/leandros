@@ -17090,7 +17090,10 @@ fn sys_sendto(sockfd: usize, buf_ptr: usize, len: usize,
 fn sys_recvfrom(sockfd: usize, buf_ptr: usize, len: usize,
                 flags: usize, addr_ptr: usize, addrlen_ptr: usize) -> isize {
     let len = len.min(MAX_RW_COUNT);
-    if len != 0 && !validate_user_buf(buf_ptr, len) { return -14; }
+    // recv(fd, NULL, n, MSG_TRUNC) throws `n` bytes of a TCP stream away (pasta). For any other socket the copy to NULL faults.
+    const MSG_TRUNC: usize = 0x20;
+    let discard = buf_ptr == 0 && flags & MSG_TRUNC != 0;
+    if len != 0 && !discard && !validate_user_buf(buf_ptr, len) { return -14; }
     let pid = current_pid();
     let msg = make_vfs_msg(net_server::NET_RECV,
         &[sockfd as u64, buf_ptr as u64, len as u64,

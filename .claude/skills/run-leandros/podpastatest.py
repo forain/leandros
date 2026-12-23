@@ -4,17 +4,21 @@
 Runs in the running VM (same LEANDROS_RUN_ID); needs an image built with
 LEANDROS_IMAGE_ARCHIVE=<alpine-oci.tar>
   Checks, over one held serial connection:
-  podman_echo      podman run --rm alpine:3.21 echo hi: RC=0, no "Rolling back"
-  podman_hostnet   wget from a container to a host-side python http.server
-                   at the guest's default gateway
-  podman_bridge_ip wget to 10.88.0.1 (busybox.static httpd in the guest host netns)
-  podman_dns       nslookup (skipped, not failed, if the guest has no resolver reach)
-  podman_churn     20x `run --rm true`, then no veth/podman0 link, no netns
-                   file or bind mount under /run/netns, no conntrack entry
+  pasta_echo          podman run --rm alpine:3.21 echo hi: RC=0, no "ERRO"
+  pasta_hostnet       wget from a container (default pasta network, not --network=host) to a python
+                      http.server on the host, at the guest's default gateway
+  pasta_hostnet_split the same with the body sent 1 s after the header: pasta has to throw the
+                      acknowledged header away and send only the body
+  pasta_hostnet_big   2 MiB from the same server, compared by checksum
+  pasta_portfwd       -p 8080:80 from the guest to a server in the container
+  pasta_v6_*          IPv6 address, route and ping (skipped without a global address)
+  pasta_dns           nslookup (skipped, not failed, if the guest has no resolver reach)
+  pasta_churn_runs    20x `run --rm true`; pasta_leaks: no pasta process, netns file or mount left
 Exit status 0 iff every check passed.
 
-    LEANDROS_RUN_ID=x python3 podbridgetest.py
+    LEANDROS_RUN_ID=x python3 podpastatest.py
 """
+import hashlib
 import http.server
 import os
 import re
@@ -22,21 +26,26 @@ import shlex
 import socketserver
 import sys
 import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import driver  # noqa: E402
 
 IMG = "alpine:3.21"
+BIG = bytes((i * 7 + (i >> 8)) & 0xff for i in range(2 << 20))
 CHURN = int(os.environ.get("PODPASTA_CHURN", "20"))
 
 
 class _H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = b"hello-from-host-podpasta\n"
+        body = BIG if self.path == "/big" else b"hello-from-host-podpasta\n"
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if self.path == "/split":
+            self.wfile.flush()
+            time.sleep(1)
         self.wfile.write(body)
 
     def log_message(self, *a):
@@ -89,6 +98,11 @@ def main():
 
         rc, out = run(f"podman run --rm {IMG} wget -T 15 -qO- http://{gw}:{port}/ 2>&1")
         check("pasta_hostnet", rc == 0 and "hello-from-host-podpasta" in out, f"rc={rc} " + tail(out))
+
+        rc, out = run(f"podman run --rm {IMG} wget -T 15 -qO- http://{gw}:{port}/split 2>&1")
+        check("pasta_hostnet_split", rc == 0 and "hello-from-host-podpasta" in out, f"rc={rc} " + tail(out))
+        rc, out = run(f"podman run --rm {IMG} sh -c 'wget -T 30 -qO- http://{gw}:{port}/big | md5sum' 2>&1")
+        check("pasta_hostnet_big", rc == 0 and hashlib.md5(BIG).hexdigest() in out, f"rc={rc} " + tail(out))
 
         run(f"podman rm -f pphttpd >/dev/null 2>&1; mkdir -p /tmp/ppwww && echo hello-from-container-httpd > /tmp/ppwww/index.html && "
             f"podman run -d --rm --name pphttpd -p 8080:80 {IMG} sh -c "
