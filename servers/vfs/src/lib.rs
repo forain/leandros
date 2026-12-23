@@ -19758,6 +19758,8 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
     // The mount tables are asked for the directories that the names lead to. The file system gets the names as they are.
     let found = mnt::moves::names_of(o, n);
     let loose = matches!(found, mnt::moves::Names::Loose);
+    // The names have no symlinks in them.
+    let sure = matches!(found, mnt::moves::Names::Straight(..)) || sched::current_mntns() != 0;
     let (o, n): (&[u8], &[u8]) = if let mnt::moves::Names::Straight(o, n) = &found { (o, n) } else { (o, n) };
     if o == n { return rename_in_fs(pid, old_ptr, new_ptr, flags); }
     // An overlay renames in its upper directory too.
@@ -19788,7 +19790,7 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
     let names = if more.is_empty() { names } else { &more[..] };
     // From here on no mount is made at the names, and what is made there already is seen below. (Also when the task is killed.)
     let _stay = sched::ksync::must_finish();
-    let _run = match mnt::moves::renaming(names, loose) { Ok(r) => r, Err(e) => return err_reply(e) };
+    let run = match mnt::moves::renaming(names, loose) { Ok(r) => r, Err(e) => return err_reply(e) };
     if loose && !mnt::moves::still_loose(names) { return err_reply(mnt::moves::VFS_EMOVED); }
     let touch = !loose && names.iter().any(|p| mnt::moves::may_touch(p));
     // The place of a mounted volume is what its driver, the router and its open files know it by, and calls on their way to it
@@ -19817,22 +19819,28 @@ fn handle_rename(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Mess
         v
     };
     let moved = |r: &Message| match reply_val(r) { v if v >= 0 => true, -4 | -110 => id(o).is_none() && id(n).is_some(), _ => false };
-    let catch_up = |r: &Message| {
+    let catch_up = |r: &Message, dir: bool| {
         let done = match reply_val(r) {
-            v if v >= 0 => exchange || id(o).is_none(),
+            // (Two names of one file: it succeeds and does nothing. A directory has moved, whatever has its old name by now. Should
+            // somebody make a new one there before `close`, and bind a mount below it, that mount goes to the new name too: only its
+            // path is known.)
+            v if v >= 0 => exchange || dir || id(o).is_none(),
             -4 | -110 => !exchange && id(o).is_none() && id(n).is_some(),
             _ => false,
         };
         if done { mnt::moves::late(pairs(), exchange); }
     };
-    // No mount is there. It may take long; a copy of a mount that is made in a new namespace meanwhile goes along as well.
+    // No mount is there. It may take long; a bind mount or a copy of a mount in a new namespace that is made meanwhile goes along.
     let mounts = mnt::moves::tables();
     let task_dir = |p: &[u8]| taskdirs::may(p) && meta_at(p).is_some_and(|m| m.0.mode & 0o170000 == 0o040000);
     let dirs = || if task_dir(o) || (exchange && task_dir(n)) { taskdirs::before(&pairs(), exchange) } else { taskdirs::Dirs::none() };
     let plain = || {
         let dirs = dirs();
+        let open = sure && !exchange && !mnt::moves::mine();
+        if open { run.open(); }
         let r = rename_in_fs(pid, old_ptr, new_ptr, flags);
-        if mnt::moves::tables() != mounts && !mnt::moves::mine() && names.iter().any(|p| mnt::moves::may_touch(p)) { catch_up(&r); }
+        let dir = open && run.close();
+        if mnt::moves::tables() != mounts && !mnt::moves::mine() && names.iter().any(|p| mnt::moves::may_touch(p)) { catch_up(&r, dir); }
         if !dirs.is_empty() && moved(&r) { dirs.renamed(); }
         r
     };

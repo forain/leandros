@@ -425,20 +425,28 @@ pub(super) fn also(from: NsId, new: NsId) {
 
 /// The names of a rename that runs, whether or not a mount is concerned: slices of the renaming thread's stack or heap that live as
 /// long as the entry. `more`: those that do not fit (a volume that is mounted more than once). `loose`: see [`Names::Loose`].
-struct Run { id: u32, pid: u32, loose: bool, names: [(usize, usize); 4], more: Vec<(usize, usize)> }
+/// `open`: bind mounts may be made below the old name meanwhile ([`Renaming::open`]); `joined`: one was.
+struct Run { id: u32, pid: u32, loose: bool, open: bool, joined: bool, names: [(usize, usize); 4], more: Vec<(usize, usize)> }
 impl Run {
     /// Is `p` at or below one of the names, or can it be? Call it with the shard locked.
     fn at(&self, p: &[u8]) -> bool { self.names().any(|n| meets(p, n, self.loose)) }
+    /// Must a mount at (or of) `p` wait for the rename? `bind`: it is the mount point of a bind mount. Call it with the shard locked.
+    fn stops(&self, p: &[u8], bind: bool) -> bool { self.at(p) && !(bind && self.open && self.names().enumerate().all(|(i, n)| below(p, n) == (i == 0) && p != n)) }
     /// Read it with the shard locked.
     fn names(&self) -> impl Iterator<Item = &[u8]> {
         self.names.iter().chain(&self.more).filter(|n| n.1 != 0).map(|n| unsafe { core::slice::from_raw_parts(n.0 as *const u8, n.1) })
     }
 }
 fn meets(p: &[u8], name: &[u8], loose: bool) -> bool { if loose { has_name(p, last(name)) } else { under(p, name) } }
+/// Is `p` below `dir`, and not `dir` itself?
+fn below(p: &[u8], dir: &[u8]) -> bool { p != dir && under(p, dir) }
 const RUN_SHARDS: usize = 16;
 static RUNS: [Mutex<Vec<Run>>; RUN_SHARDS] = [const { Mutex::new(Vec::new()) }; RUN_SHARDS];
-/// The places (backing paths) that calls which make a mount found for it: (id, thread, places).
-static PLACES: Mutex<Vec<(u32, u32, Vec<Vec<u8>>)>> = Mutex::new(Vec::new());
+/// How it is with a call that makes a mount: it goes on, waits for a rename, or took too long for one that is done now ([`outdated`]).
+#[derive(Clone, Copy, PartialEq)]
+enum State { Goes, Waits, Outdated }
+/// The places (backing paths) that calls which make a mount found for it: (id, thread, places, state).
+static PLACES: Mutex<Vec<(u32, u32, Vec<Vec<u8>>, State)>> = Mutex::new(Vec::new());
 static PLACES_N: AtomicUsize = AtomicUsize::new(0);
 
 /// A rename that runs, until it is dropped.
@@ -450,6 +458,36 @@ impl Drop for Renaming<'_> {
         let gone = t.iter().position(|r| r.id == self.0).map(|i| t.swap_remove(i));
         drop(t);
         drop(gone);
+    }
+}
+impl Renaming<'_> {
+    fn edit<R>(&self, f: impl FnOnce(&mut Run) -> R) -> Option<R> { RUNS[self.1 as usize % RUN_SHARDS].lock().iter_mut().find(|r| r.id == self.0).map(f) }
+    /// No mount is concerned, so the names are free while the server works, however long that takes. A bind mount in another
+    /// namespace than the initial one, whose mount point is below the old name, is made at once from here on, as on Linux, and goes
+    /// along by [`late`]. (The others wait: a volume keeps its place, what is at the names themselves may be either directory, and the
+    /// source of a bind is looked at once more after the mount is made.)
+    pub fn open(&self) { self.edit(|r| r.open = !r.loose); }
+    /// The file system is through: mounts wait again, and those being made below the old name are in the tables when this returns.
+    /// One that takes longer than 5 s fails with EBUSY. True: there were any, so the old name was that of a directory.
+    pub fn close(&self) -> bool {
+        self.edit(|r| r.open = false);
+        fence(Ordering::SeqCst); // the place is seen here, or `placing` sees that it has to wait
+        if PLACES_N.load(Ordering::SeqCst) != 0 {
+            let there = || {
+                let t = PLACES.lock();
+                self.edit(|r| t.iter().any(|p| p.1 != r.pid && p.3 == State::Goes && p.2.iter().any(|p| r.at(p)))).unwrap_or(false)
+            };
+            let t0 = sched::monotonic_ns();
+            while there() {
+                if sched::monotonic_ns().saturating_sub(t0) > WAIT_NS {
+                    let mut t = PLACES.lock();
+                    self.edit(|r| for p in t.iter_mut().filter(|p| p.1 != r.pid && p.3 == State::Goes) { if p.2.iter().any(|p| r.at(p)) { p.3 = State::Outdated; } });
+                    break;
+                }
+                sched::kthread::msleep(1);
+            }
+        }
+        self.edit(|r| r.joined).unwrap_or(false)
     }
 }
 /// A rename of these names (backing paths) starts. A mount that is being made at or below one of them is waited for: it goes
@@ -464,7 +502,7 @@ pub fn renaming<'a>(names: &[&'a [u8]], loose: bool) -> Result<Renaming<'a>, i32
     {
         let sh = &RUNS[me as usize % RUN_SHARDS];
         let mut t = fscore::room::lock_room(sh, 1)?;
-        t.push(Run { id, pid: me, loose, names: n, more });
+        t.push(Run { id, pid: me, loose, open: false, joined: false, names: n, more });
     }
     let run = Renaming(id, me, core::marker::PhantomData);
     fence(Ordering::SeqCst); // the place is seen here, or the rename is in `placing`
@@ -495,8 +533,10 @@ impl Drop for Placing {
 }
 /// The calling thread makes a mount at (or of) the directories `at`, backing paths it has just translated. From now on no
 /// rename moves them. True: one ran that may have, and the names must be translated again.
-/// EBUSY: that rename waits for a server that does not answer.
-pub fn placing(at: &[&[u8]]) -> Result<(Placing, bool), i32> {
+/// EBUSY: that rename waits for a server that does not answer. `bind`: it is a bind mount, and `at` begins with its mount point
+/// (see [`Renaming::open`]).
+pub fn placing(at: &[&[u8]], bind: bool) -> Result<(Placing, bool), i32> {
+    let bind = bind && sched::current_mntns() != 0;
     let (id, me) = (NEXT.fetch_add(1, Ordering::Relaxed), sched::current_pid());
     let mut v = Vec::new();
     for p in at { try_push(&mut v, copied(p)?)?; }
@@ -508,13 +548,19 @@ pub fn placing(at: &[&[u8]]) -> Result<(Placing, bool), i32> {
     for p in &v { try_push(&mut places, copied(p)?)?; }
     {
         let mut t = fscore::room::lock_room(&PLACES, 1)?;
-        t.push((id, me, places));
+        t.push((id, me, places, State::Goes));
         PLACES_N.store(t.len(), Ordering::SeqCst);
     }
     let here = Placing(id);
     fence(Ordering::SeqCst);
-    let runs = || RUNS.iter().any(|sh| sh.lock().iter().any(|r| r.pid != me && v.iter().any(|p| r.at(p))));
+    // (`joined` is set in the same step: the rename closes before or after it.)
+    let runs = || RUNS.iter().any(|sh| sh.lock().iter_mut().any(|r| {
+        let stops = r.pid != me && v.iter().enumerate().any(|(i, p)| r.stops(p, bind && i == 0));
+        r.joined |= !stops && r.pid != me && v.iter().any(|p| r.at(p));
+        stops
+    }));
     if !runs() { return Ok((here, false)); }
+    if let Some(p) = PLACES.lock().iter_mut().find(|p| p.0 == id) { p.3 = State::Waits; }
     // A rename that moves mounts waits for the notes of this call, and this call for the rename.
     park();
     let t0 = sched::monotonic_ns();
@@ -523,6 +569,14 @@ pub fn placing(at: &[&[u8]]) -> Result<(Placing, bool), i32> {
         pause()?;
     }
     Ok((here, true))
+}
+
+/// Was the directory renamed that the calling thread is about to make a mount on? Asked with the trees locked, after their count of
+/// changes went up: the rename has either marked the call by then, or it finds the mount.
+pub(super) fn outdated() -> bool {
+    if PLACES_N.load(Ordering::SeqCst) == 0 { return false; }
+    let me = sched::current_pid();
+    PLACES.lock().iter().any(|p| p.1 == me && p.3 == State::Outdated)
 }
 
 /// Thread `pid` is gone, and what it was mounting with it.
@@ -844,6 +898,19 @@ pub(super) fn selftest(out: &mut Vec<(&'static str, bool)>) {
     NS.edit().remove(&ns);
     // A mount and a rename that meet, from one thread: each sees the other's entry but its own.
     let r = renaming(&[b"/mvt/p", b"/mvt/q"], false);
-    let p = placing(&[b"/mvt/p/d"]);
+    let p = placing(&[b"/mvt/p/d"], false);
     out.push(("move_place", r.is_ok() && matches!(p, Ok((_, false))) && PLACES_N.load(Ordering::SeqCst) != 0));
+    // Only a bind mount below the old name of an open rename is made at once.
+    if let Ok(r) = &r {
+        let stops = |p: &[u8], bind| r.edit(|r| r.stops(p, bind)).unwrap_or(false);
+        let shut = stops(b"/mvt/p/d", true);
+        r.open();
+        out.push(("move_place_open", shut && !stops(b"/mvt/p/d", true) && stops(b"/mvt/p/d", false) && stops(b"/mvt/p", true)
+            && stops(b"/mvt/q", true) && stops(b"/mvt/q/d", true) && !stops(b"/mvt/pp", true)));
+        // One that does not end in time is told.
+        if let Some(p) = PLACES.lock().iter_mut().find(|p| p.1 == sched::current_pid()) { p.3 = State::Outdated; }
+        out.push(("move_place_outdated", outdated()));
+        let joined = r.close();
+        out.push(("move_place_closed", !joined && stops(b"/mvt/p/d", true)));
+    }
 }
