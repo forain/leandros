@@ -1906,7 +1906,9 @@ impl Serve {
             S_IFLNK => return erv(ELOOP),
             // An O_PATH open is a path handle for any type (never an end of the FIFO / the device).
             S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK if flags & O_PATH != 0 => {}
-            // Device nodes and FIFOs: the VFS owns the object (same reply encodings as f2fs).
+            // Device nodes and FIFOs: the VFS owns the object (same reply encodings as f2fs). Without permission checks of ours
+            // (FUSE without default_permissions) every caller gets it and the daemon is not asked, as on Linux; `nodev` is
+            // what protects the devices (fusermount sets it on every user's mount).
             S_IFCHR | S_IFBLK | S_IFIFO if flags & O_PATH == 0 => {
                 let mut want = 0u8;
                 if acc == 0 || acc == 2 { want |= xattr::MAY_READ; }

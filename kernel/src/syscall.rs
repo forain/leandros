@@ -11971,7 +11971,11 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
     }
     match crate::fstype::serve_mount(ty, dev, mount_point, read_only, ro_only,
                                      |_port| fst.get_tree(&ctx).map_err(|e| -e.0)) {
-        Ok(_) => { set_mount_flags(mount_point, c.flags); 0 }
+        Ok(_) => {
+            if c.ex.userns != 0 { vfs::set_mount_untrusted(mount_point); } // as in sys_mount_fuse, which a FUSE module does not use
+            set_mount_flags(mount_point, c.flags);
+            0
+        }
         Err(e) => e as isize,
     }
 }
@@ -12727,7 +12731,12 @@ fn sys_mount_fuse(source: &str, target: &[u8], fstype: &str, flags: usize, data_
     let fst: &'static str = alloc::boxed::Box::leak(alloc::string::String::from(fstype).into_boxed_str());
     let r = fuse_server::mount(open_id, prefix, source, fst, &opts, flags & MS_RDONLY != 0);
     if r == 0 { crate::fstype::start_remote_flusher(); }
-    if r == 0 { set_mount_flags(prefix, flags); }
+    if r == 0 {
+        // A context that a user namespace made (fsopen there, attached here by the host's root) brings the nodes and set-ID
+        // files of a daemon nobody vouches for. Without `default_permissions` opening them is not checked, as on Linux.
+        if ex.userns != 0 { vfs::set_mount_untrusted(prefix); }
+        set_mount_flags(prefix, flags);
+    }
     r
 }
 

@@ -2943,6 +2943,9 @@ pub struct MountEntry {
     pub nosuid: bool,
     /// MS_NOEXEC: no execve and no PROT_EXEC mapping of files on this mount. (MS_NODEV is the mount's `Serve::nodev`.)
     pub noexec: bool,
+    /// Set up in a user namespace other than the initial one: always nosuid and nodev, whatever a mount or remount asks
+    /// (Linux `SB_I_NODEV` and `mnt_may_suid`).
+    pub untrusted: bool,
     /// MS_RDONLY: mounted (or remounted) read-only; /proc/mounts lists `ro`
     /// and statfs reports ST_RDONLY. The filesystem server keeps it current
     /// (`set_mount_rdonly_by_port`).
@@ -2958,7 +2961,7 @@ pub struct MountEntry {
 
 impl MountEntry {
     const fn empty() -> Self {
-        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, rdonly: false, dev: 0, mnt_id: 0 }
+        Self { prefix: "", port: 0, in_use: false, device: "", fstype: "", nosuid: false, noexec: false, untrusted: false, rdonly: false, dev: 0, mnt_id: 0 }
     }
 }
 
@@ -3162,7 +3165,7 @@ pub fn register_mount_dev(prefix: &'static str, port: u32, device: &'static str,
         // The registry picks the dev_t: the backing device's, else an anonymous 0:N.
         let r = reg().add(prefix.as_bytes(), port, fstype, bdev, 0);
         fscore::fast::bind(port, r.id);
-        m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, noexec: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
+        m[i] = MountEntry { prefix, port, in_use: true, device, fstype, nosuid: false, noexec: false, untrusted: false, rdonly: false, dev: r.dev, mnt_id: r.mnt_id };
         fuse_pc_clear();
         recount_tmp_nested(&*m);
     }
@@ -3932,7 +3935,7 @@ fn mounted_inside_tmpfs(path: &[u8]) -> bool {
 pub fn set_mount_nosuid(prefix: &str, nosuid: bool) -> bool {
     let mut m = MOUNTS.lock();
     match m.iter_mut().find(|e| e.in_use && e.prefix == prefix) {
-        Some(e) => { e.nosuid = nosuid; reg().set_flags(e.prefix.as_bytes(), e.port, (e.rdonly as u32 * RF_RDONLY) | (nosuid as u32 * RF_NOSUID)); true }
+        Some(e) => { let nosuid = nosuid || e.untrusted; e.nosuid = nosuid; reg().set_flags(e.prefix.as_bytes(), e.port, (e.rdonly as u32 * RF_RDONLY) | (nosuid as u32 * RF_NOSUID)); true }
         None => false,
     }
 }
@@ -3965,8 +3968,16 @@ fn mount_flags(m: &MountEntry) -> u8 {
 
 /// Set or clear MS_NODEV on the mount at exactly `prefix`: its device nodes cannot be opened (EACCES).
 pub fn set_mount_nodev(prefix: &str, on: bool) {
-    let port = MOUNTS.lock().iter().find(|e| e.in_use && e.prefix == prefix).map(|e| e.port);
-    if let Some(sv) = port.and_then(fscore::serve::get) { sv.nodev.store(on, atomic::Ordering::Relaxed); }
+    let Some((port, on)) = MOUNTS.lock().iter().find(|e| e.in_use && e.prefix == prefix).map(|e| (e.port, on || e.untrusted)) else { return };
+    if let Some(sv) = fscore::serve::get(port) { sv.nodev.store(on, atomic::Ordering::Relaxed); }
+}
+
+/// The mount at exactly `prefix` was set up in another user namespace (see [`MountEntry::untrusted`]): nosuid and nodev
+/// from now on.
+pub fn set_mount_untrusted(prefix: &str) {
+    if let Some(e) = MOUNTS.lock().iter_mut().find(|e| e.in_use && e.prefix == prefix) { e.untrusted = true; }
+    set_mount_nosuid(prefix, true);
+    set_mount_nodev(prefix, true);
 }
 
 /// The mount `find_mount_port` routes backing path `path` to.
