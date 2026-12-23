@@ -118,6 +118,15 @@ def main():
                 d("chord", names.get(c, c), timeout=30)
             time.sleep(4)
 
+    def udev_state(why):
+        """What udevd and its workers are doing, for the output of a failed run."""
+        print(f"  ---- {why}: state of udevd", flush=True)
+        for c in ("ls -l /dev/sd* /dev/disk/by-label /dev/disk/by-id /run/udev /run/udev/data /run/udev/watch /run/udev/links 2>&1; sv status /etc/service/udevd",
+                  "for p in /proc/[0-9]*; do read -r n < $p/comm; case $n in udevd*) echo \"== $p\"; cat $p/stat $p/wchan $p/syscall; ls -l $p/fd;; esac; done 2>&1",
+                  "sleep 2; for p in /proc/[0-9]*; do read -r n < $p/comm; case $n in udevd*) cat $p/stat;; esac; done 2>&1",
+                  "udevadm settle --timeout=2; echo SETTLED=$?"):
+            print("\n".join("  | " + x for x in sh(c, 30).splitlines() if "[FORK]" not in x), flush=True)
+
     def plug(n, volume=None):
         make_stick(img, f"STICK{n}")
         if volume:
@@ -128,6 +137,8 @@ def main():
         d("qmp", "device_add", json.dumps({"driver": "usb-storage", "bus": "xhs.0", "drive": f"st{n}", "id": f"stick{n}", "removable": n in (1, 4)}), timeout=60)
         o = until(f"readlink -f /dev/disk/by-label/STICK{n}", lambda o: re.search(r"^/dev/sd[a-z]+1$", o, re.M))
         m = re.search(r"^/dev/(sd[a-z]+1)$", o, re.M)
+        if not m:
+            udev_state(f"no link for STICK{n}")
         return m and m.group(1)
 
     def unplug(n):
