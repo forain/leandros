@@ -4441,6 +4441,40 @@ static int e7x_ns0(int m) {
     rmdir("/tmp/e7x/src/m5");
     return rc;
 }
+/* Can a file be made in directory `d`? 0 or errno. */
+static int rbo_make(const char *d) {
+    char p[96]; snprintf(p, sizeof p, "%s/.rbo", d);
+    int fd = open(p, O_WRONLY | O_CREAT, 0644);
+    if (fd < 0) return errno;
+    close(fd); unlink(p);
+    return 0;
+}
+/* Flags of a bind mount in the initial namespace: MS_BIND | MS_REMOUNT changes the named mount only, a bind of that mount takes
+ * them over, and a remount without MS_BIND replaces them. m = 0: of a tmpfs, 1: of the volume on /home. */
+static int e7x_bind_own(int m) {
+    const char *a = m ? "/home" : "/tmp/rbo_a", *b = "/tmp/rbo_b", *c = "/tmp/rbo_c";
+    struct stat s, r; int rc = 0;
+    if (m && (stat("/home", &s) < 0 || stat("/", &r) < 0 || s.st_dev == r.st_dev || rbo_make(a))) { printf("  /home is no writable volume, skipped\n"); return 0; }
+    mkdir("/tmp/rbo_a", 0755); mkdir(b, 0755); mkdir(c, 0755);
+    if (!m && mount("tmpfs", a, "tmpfs", 0, NULL) < 0) return 10;
+    if (mount(a, b, NULL, MS_BIND, NULL) < 0) { if (!m) umount(a); return 11; }
+    if (mount(NULL, b, NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) < 0) rc = 12;
+    else if (rbo_make(b) != EROFS) rc = 13;
+    else if (rbo_make(a) != 0) rc = 14;
+    else if (mount(b, c, NULL, MS_BIND, NULL) < 0) rc = 15;
+    else {
+        if (rbo_make(c) != EROFS) rc = 16;
+        else if (mount(NULL, b, NULL, MS_REMOUNT, NULL) < 0) rc = 17;
+        else if (rbo_make(b) != 0) rc = 18;
+        else if (rbo_make(c) != EROFS) rc = 19;
+        else if (rbo_make(a) != 0) rc = 20;
+        umount(c);
+    }
+    if (rc) printf("  %s step %d errno=%d\n", a, rc, errno);
+    umount(b); if (!m) umount(a);
+    rmdir(c); rmdir(b); rmdir("/tmp/rbo_a");
+    return rc;
+}
 static int e7x_ns0_view(int m) {
     (void)m;
     static char b[16384];
@@ -4620,6 +4654,8 @@ static void e7x_suite(void) {
     mknod("/tmp/e7x/src/nul", S_IFCHR | 0666, makedev(1, 3));
     report("e7_hidden_fd_noexec_nodev", nn_in_child(e7x_child, 0));
     report("e7_ns0_permount_flags_enforced", nn_in_child(e7x_ns0, 0));
+    report("e7_ns0_bind_flags_own", nn_in_child(e7x_bind_own, 0));
+    report("e7_ns0_bind_flags_own_volume", nn_in_child(e7x_bind_own, 1));
     report("e7_ns0_mounts_show_flags", nn_in_child(e7x_ns0_view, 0));
     report("e7_ns0_dirfd_flags_live", nn_in_child(e7x_ns0_dirfd, 0));
     report("e7_ns0_dirfd_detached_keeps_flags", nn_in_child(e7x_ns0_gen, 0));
