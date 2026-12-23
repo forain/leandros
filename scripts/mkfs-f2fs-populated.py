@@ -1812,6 +1812,11 @@ def main():
     if os.path.exists(p):
         bin_files.append(("mmapfixrace", p, 0o100755))
 
+    # nfstest: the NFS client against a server of its own; build-all.sh sets the variable with CONFIG_NFS_FS=y.
+    p = f"userland/nfstest/target/{_musl_triple}/release/nfstest"
+    if os.environ.get("LEANDROS_NFSTEST") == "1" and os.path.exists(p):
+        bin_files.append(("nfstest", p, 0o100755))
+
     # tlbreuse: use-after-unmap / TLB shootdown reuse test (lane tlbreuse).
     p = f"userland/tlbreuse/target/{_musl_triple}/release/tlbreuse"
     if os.path.exists(p):

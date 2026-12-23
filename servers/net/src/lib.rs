@@ -4026,6 +4026,7 @@ mod syngate;
 mod sysnet;
 mod lotap;
 mod sa;
+pub mod ksock;
 mod msgvec;
 
 pub fn init() {
@@ -5217,7 +5218,7 @@ fn handle_bind(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, ua: Option<
             let explicit_port = port != 0;
             // Ports below 1024 need CAP_NET_BIND_SERVICE (root): Linux's
             // net.ipv4.ip_unprivileged_port_start default, EACCES.
-            if port != 0 && !sched::ns::bind_port_allowed(pid, sock_netns(pid, slot), port) { return err_reply(-13); }
+            if port != 0 && !sched::ns::bind_port_allowed(pid, sock_netns(pid, slot), port) && !ksock::owns(pid) { return err_reply(-13); }
             let ip = parsed.ip;
             // A V6ONLY socket cannot take a v4-mapped address (Linux inet6_bind: EINVAL).
             if sdom == AF_INET6 && matches!(ip, IpAddress::Ipv4(_)) {

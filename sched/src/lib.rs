@@ -4492,6 +4492,8 @@ pub mod poll_class {
     /// key and the net daemon wakes it whenever a queued connection becomes
     /// ready for accept(), and when the listener goes away.
     pub const LISTEN: u32 = 20;
+    /// NFS client events (calls in flight, session slots, recovery): index = the event's number.
+    pub const NFS: u32 = 21;
     /// A socket's state, indexed by its open file description (servers/net
     /// `sock_state_key`): what a socket with no smoltcp object yet (unbound,
     /// bound but not listening, an ICMP socket before its first send) is

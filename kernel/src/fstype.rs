@@ -187,6 +187,11 @@ pub fn init() {
     for n in ["ext4", "ext3", "ext2"] {
         let _ = register(def(n, 0, Some(sc::mount_ext), Some(umount_serve), Some(remount_serve)));
     }
+    #[cfg(feature = "drv-nfs-fs")]
+    {
+        let _ = register(def("nfs", NODEV, Some(sc::mount_nfs), Some(umount_serve), Some(remount_serve)));
+        let _ = register(def("nfs4", NODEV, Some(sc::mount_nfs4), Some(umount_serve), Some(remount_serve)));
+    }
     let _ = register(def("f2fs", 0, Some(sc::mount_f2fs), Some(sc::umount_f2fs), Some(sc::remount_f2fs)));
     for n in ["proc", "sysfs", "devtmpfs", "devpts", "mqueue", "cgroup2"] {
         // Alias-mounted trees: do_mount's alias path serves them; listed here for /proc/filesystems and fsopen.
@@ -572,7 +577,8 @@ fn flush_local_back(st: &mut Vec<(u32, fscore::syncer::FlushState)>, now: u64) {
 /// overlay (its upper layer is a mount of its own), memory-backed mounts and f2fs (own `shutdown_all`) are not here.
 fn finalizable() -> Vec<Arc<fscore::serve::Serve>> {
     live_serves()
-        .filter(|sv| !sv.is_ro() && sv.info.wpolicy != fscore::WritePolicy::Memory && !sv.info.features.has(fscore::FsFeatures::REMOTE) && !sv.info.features.has(fscore::FsFeatures::RDONLY) && sv.info.name != "overlay")
+        .filter(|sv| !sv.is_ro() && sv.info.wpolicy != fscore::WritePolicy::Memory
+            && (!sv.info.features.has(fscore::FsFeatures::REMOTE) || sv.info.features.has(fscore::FsFeatures::OWN_SYNC)) && !sv.info.features.has(fscore::FsFeatures::RDONLY) && sv.info.name != "overlay")
         .collect()
 }
 

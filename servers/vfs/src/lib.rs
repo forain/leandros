@@ -4256,6 +4256,11 @@ pub fn set_mount_rdonly_by_port(port: u32, rdonly: bool) -> bool {
     set
 }
 
+/// Name the source of a mount that has no block device (`server:/path`), for /proc/mounts and mountinfo.
+pub fn set_mount_source_by_port(port: u32, source: &'static str) {
+    for e in MOUNTS.lock().iter_mut().filter(|e| e.in_use && e.port == port) { e.device = source; }
+}
+
 /// The ST_* flags statfs reports for the mount served by `port`.
 fn mount_st_flags(port: u32) -> u64 {
     // ST_RDONLY, ST_NOSUID, ST_NODEV and ST_NOEXEC have the values of the MNT_* bits.

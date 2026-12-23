@@ -328,6 +328,7 @@ dependencies = [
  "miniz_oxide",
  "mm",
  "net-server",
+ "nfs-client",
  "nvidia-rm",
  "overlay-server",
  "pipewire-server",
@@ -1037,6 +1038,27 @@ dependencies = [
 [[package]]
 name = "netctl-abi"
 version = "0.1.0"
+
+[[package]]
+name = "nfs-client"
+version = "0.1.0"
+dependencies = [
+ "fscore",
+ "ipc",
+ "net-server",
+ "nfs4",
+ "sched",
+ "spin",
+ "vfs-server",
+ "xattr",
+]
+
+[[package]]
+name = "nfs4"
+version = "0.1.0"
+dependencies = [
+ "spin",
+]
 
 [[package]]
 name = "nvidia-rm"

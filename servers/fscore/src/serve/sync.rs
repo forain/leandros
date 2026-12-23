@@ -108,7 +108,7 @@ impl Serve {
     }
 
     fn sync_all_with(&self, store: &dyn PageStore, wait: bool, killable: bool) -> R<()> {
-        match self.fm_with(store) {
+        match self.fm_with(store).filter(|_| !self.info.features.has(FsFeatures::OWN_SYNC)) {
             Some(fm) if killable => syncer::sync_mount(&fm, &*self.fs, wait),
             Some(fm) => syncer::sync_mount_final(&fm, &*self.fs),
             None => self.fs.sync_fs(wait),

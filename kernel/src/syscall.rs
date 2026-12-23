@@ -12540,6 +12540,18 @@ pub(crate) fn mount_ext(c: &MountCall<'_>) -> isize {
     mount_fstype(c, &ty, fst, (c.fstype == "ext4" && boot_flag("ext4.rw=1")).then_some(&ext4_server::get_tree_rw))
 }
 
+/// `nfs` / `nfs4` (CONFIG_NFS_FS=y): one client that speaks version 4.2; the source is `server:/path`, resolved by mount.nfs.
+#[cfg(feature = "drv-nfs-fs")]
+pub(crate) fn mount_nfs(c: &MountCall<'_>) -> isize {
+    let ty = match crate::fstype::get("nfs") { Some(t) => t, None => return -19 };
+    mount_fstype(c, &ty, &nfs_client::NfsType("nfs"), None)
+}
+#[cfg(feature = "drv-nfs-fs")]
+pub(crate) fn mount_nfs4(c: &MountCall<'_>) -> isize {
+    let ty = match crate::fstype::get("nfs4") { Some(t) => t, None => return -19 };
+    mount_fstype(c, &ty, &nfs_client::NfsType("nfs4"), None)
+}
+
 /// Builds the read-write instance of a type that is `RDONLY_ONLY` without it, on the block device given; it owns the device's write fence.
 type RwTree<'a> = &'a dyn Fn(usize, &fscore::FsContext) -> fscore::R<alloc::sync::Arc<dyn fscore::Fs>>;
 
@@ -12573,7 +12585,11 @@ fn mount_fstype(c: &MountCall<'_>, ty: &crate::fstype::TypeRef, fst: &dyn fscore
         None => crate::fstype::serve_mount(ty, dev, mount_point, fl, ro_only, |_port| fst.get_tree(&ctx).map_err(|e| -e.0)),
     };
     match r {
-        Ok(_) => 0,
+        Ok(port) => {
+            // /proc/mounts names the server's directory (as umount.nfs and findmnt expect); kept for good, like the mount point.
+            if fst.flags().has(fscore::FsTypeFlags::NET) { vfs::set_mount_source_by_port(port, alloc::boxed::Box::leak(c.source.into())); }
+            0
+        }
         Err(e) => e as isize,
     }
 }
