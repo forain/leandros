@@ -3127,6 +3127,17 @@ impl AddressSpace {
         if let Some(r) = self.regions.iter_mut().flatten().find(|r| r.start == virt) { r.via = via; }
     }
 
+    /// The program in this new address space was started through mount `via`: its first mapping keeps it.
+    pub fn set_image_via(&mut self, via: u64) {
+        let first = self.regions.iter().flatten().filter(|r| r.start < r.end).map(|r| r.start).min();
+        if let Some(virt) = first { self.set_via(virt, via); }
+    }
+
+    /// Mappings of files opened through a mount that `f` accepts.
+    pub fn mapped_via_any(&self, f: &dyn Fn(u64) -> bool) -> usize {
+        self.regions.iter().flatten().filter(|r| r.via != 0 && r.start < r.end && f(r.via)).count()
+    }
+
     /// Mappings of files opened through mount `via`; with `write` those that are shared and are or can become writable.
     pub fn mapped_via(&self, via: u64, write: bool) -> usize {
         self.regions.iter().flatten().filter(|r| r.via == via && r.start < r.end

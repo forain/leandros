@@ -347,6 +347,9 @@ pub fn mnt_of(id: u32) -> Option<(u16, u32)> {
 /// `mnt::ns0`.)
 pub fn opened_through(ns: u16, mnt: u32) -> bool { any_open(|e| e.mnt == mnt && e.mns == ns) }
 
+/// Is a description opened through a mount of a mount namespace (not ns-0) whose id `is` one of these still open?
+pub(crate) fn opened_in_ns(is: impl Fn(u32) -> bool) -> bool { any_open(|e| e.mnt != 0 && e.mns != 0 && e.mns != u16::MAX && is(e.mnt)) }
+
 /// Is a file open for writing that was opened through mount `mnt` of namespace `ns` (u16::MAX: a bind or alias mount of ns-0)?
 pub fn writer_through(ns: u16, mnt: u32) -> bool { any_open(|e| e.wport != 0 && e.mnt == mnt && e.mns == ns) }
 

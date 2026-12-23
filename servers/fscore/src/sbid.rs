@@ -71,11 +71,16 @@ impl Round {
     pub const fn new(span: u32) -> Self { Round { next: core::sync::atomic::AtomicU64::new(0), span } }
     /// The next id for which `known` is false. It is asked in later rounds only, and must become true once the id is used; at most
     /// `span` - 1 ids can be known. Any number of callers at once, each gets an id of its own.
-    pub fn take(&self, known: impl Fn(u32) -> bool) -> u32 {
+    pub fn take(&self, known: impl Fn(u32) -> bool) -> u32 { self.run(1, |id, _| known(id)) }
+    /// The first of `n` consecutive ids (`n` much smaller than `span`): `known(first, n)` is false, no one of them is known.
+    pub fn run(&self, n: u32, known: impl Fn(u32, u32) -> bool) -> u32 {
+        let span = self.span as u64;
         loop {
-            let n = self.next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let id = (n % self.span as u64) as u32 + 1;
-            if n < self.span as u64 || !known(id) { return id; }
+            let at = self.next.fetch_add(n as u64, core::sync::atomic::Ordering::Relaxed);
+            let first = at % span;
+            if first + n as u64 > span { continue; } // across the end
+            let first = first as u32 + 1;
+            if at < span || !known(first, n) { return first; }
         }
     }
 }
@@ -119,5 +124,14 @@ mod tests {
         let r = Round::new(5);
         assert_eq!([0; 5].map(|_| r.take(|_| panic!("asked in the first round"))), [1, 2, 3, 4, 5]);
         assert_eq!([0; 4].map(|_| r.take(|id| id == 2 || id == 5)), [1, 3, 4, 1]);
+    }
+
+    #[test]
+    fn runs_of_mount_ids_stay_together() {
+        let r = Round::new(10);
+        assert_eq!([r.run(4, |_, _| panic!("asked in the first round")), r.run(4, |_, _| panic!("asked in the first round"))], [1, 5]);
+        // 9..=12 does not exist; 3..=6 has a known one.
+        assert_eq!(r.run(4, |f, n| (f..f + n).contains(&4)), 7);
+        assert_eq!(r.run(4, |_, _| false), 1);
     }
 }

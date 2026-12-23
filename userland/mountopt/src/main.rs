@@ -279,6 +279,17 @@ fn noatime_per_mount(t: &mut T) {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// In a mount namespace of its own, the cwd in what the mount on `b` hides, or (`inside`) in the mount: 0, or the number of the step
+/// that failed.
+fn child_copied(b: &str, inside: bool) -> i32 {
+    if inside && std::env::set_current_dir(b).is_err() { return 5; }
+    if unsafe { unshare(0x20000) } != 0 { return 1; }
+    if unsafe { mount(cs("none").as_ptr(), cs("/").as_ptr(), std::ptr::null(), 0x4000 | (1 << 18), std::ptr::null()) } != 0 { return 2; }
+    if inside && (um_err(b) != 16 || std::env::set_current_dir("/").is_err()) { return 3; }
+    if um_err(b) != 0 { return 4; }
+    0
+}
+
 /// In a mount namespace of its own: 0, or the number of the step that failed.
 fn child_ns(dir: &str, a: &str) -> i32 {
     if unsafe { unshare(0x20000) } != 0 { return 1; }
@@ -506,6 +517,28 @@ fn busy(t: &mut T) {
         um_all();
     }
     t.check("mo_mapped_file_keeps_mount_busy", got == [(true, 16, 16, 0), (true, 0, 16, 0), (true, 0, 16, 0)], got);
+    // A running program holds the mount it was started through.
+    let copied = fs::copy("/proc/self/exe", format!("{a}/prog")).and_then(|_| fs::set_permissions(format!("{a}/prog"), fs::Permissions::from_mode(0o755)));
+    let m = mnt(&["--bind", &a, &b]).0;
+    let mut r = (copied.is_ok(), m, -1, false);
+    if let Ok(mut c) = Command::new(format!("{b}/prog")).arg("child-wait").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn() {
+        // Its answer: the program runs.
+        let mut b1 = [0u8; 1];
+        r.3 = c.stdout.take().is_some_and(|mut o| std::io::Read::read_exact(&mut o, &mut b1).is_ok());
+        r.2 = um_err(&b);
+        drop(c.stdin.take());
+        let _ = c.wait();
+    }
+    let last = um_err(&b);
+    t.check("mo_program_keeps_mount_busy", r == (true, 0, 16, true) && last == 0, (r, last));
+    um_all();
+    // In the copy of the mounts that a new mount namespace gets it is the same as before: standing below, then inside.
+    let _ = std::env::set_current_dir(&b);
+    let m = mnt(&["--bind", &a, &b]).0;
+    let r = ["below", "inside"].map(|w| Command::new("/proc/self/exe").args(["child-copied", &b, w]).status().ok().and_then(|s| s.code()));
+    let _ = std::env::set_current_dir("/");
+    t.check("mo_cwd_below_copied_mount", m == 0 && r == [Some(0); 2], (m, r));
+    um_all();
     // The same file mapped from its own place does not hold the bind mount.
     let f = fs::File::open(format!("{a}/map"));
     let m = mnt(&["--bind", &a, &b]).0;
@@ -539,6 +572,12 @@ fn helper(t: &mut T) {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("child") { exit(42); }
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 4 && args[1] == "child-copied" { exit(child_copied(&args[2], args[3] == "inside")); }
+    if args.len() == 2 && args[1] == "child-wait" {
+        println!("up");
+        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1]);
+        exit(0);
+    }
     if args.len() == 4 && args[1] == "child-ns" { exit(child_ns(&args[2], &args[3])); }
     if unsafe { geteuid() } != 0 { println!("mountopt: SKIP (not root)"); return; }
     um_all();
