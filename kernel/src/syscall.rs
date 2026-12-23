@@ -13531,6 +13531,10 @@ fn sys_mount_ns(mns: sched::ns::NsId, source_m: MStr, target_m: MStr, fstype_m: 
             return match vfs::mnt::add_mount(mns, &tns, root, 0, fs, fs.as_bytes(), mflags0) { Ok(_) => 0, Err(e) => e as isize };
         }
         b"mqueue" | b"cgroup2" => {
+            // They show the caller's IPC or cgroup namespace: Linux asks for CAP_SYS_ADMIN over its owner.
+            let owner = if &fstype[..] == b"mqueue" { sched::ns::owner_userns(3, sched::ns::ipcns_of(current_pid())) }
+                        else { sched::ns::cgns_owner(sched::ns::current_cgns()) };
+            if !sched::caps::ns_capable_in(owner, 21) { return -1; } // EPERM
             let (fs, root): (&'static str, &[u8]) = if &fstype[..] == b"mqueue" { ("mqueue", b"/dev/mqueue") } else { ("cgroup2", b"/sys/fs/cgroup") };
             return match vfs::mnt::add_mount(mns, &tns, root, 0, fs, fs.as_bytes(), mflags0) {
                 Ok(_) => { if fs == "cgroup2" { vfs::cgroupfs::set_mounted(); } 0 }

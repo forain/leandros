@@ -46,9 +46,10 @@ pub struct Ctx {
     pub rootfile: [u8; 64], // root-owned 0644 file in /tmp (root mode), else ""
     pub rootsecret: [u8; 64], // root-owned 0600 file in /tmp (root mode), else ""
     pub rootport: i64,      // LeandrOS queue port created by the root parent, else 0
+    pub blkfd: i32,         // block device opened by root and inherited (root mode), else -1
 }
 impl Ctx {
-    pub fn new() -> Ctx { Ctx { victim: 0, victim_pg: 0, rootfile: [0; 64], rootsecret: [0; 64], rootport: 0 } }
+    pub fn new() -> Ctx { Ctx { victim: 0, victim_pg: 0, rootfile: [0; 64], rootsecret: [0; 64], rootport: 0, blkfd: -1 } }
     pub fn has_rootfile(&self) -> bool { self.rootfile[0] != 0 }
 }
 
@@ -287,6 +288,14 @@ unsafe fn user_pgid_cases(c: &Ctx) {
 // /dev/pipewire is root:audio 0660 and single-writer (servers/pipewire). The
 // legacy players reach the same device through the audio server's IPC port
 // (auxv 258, SET_PARAMS = tag 0x100), which must apply the same checks.
+
+/// Partition table and buffer controls ask for CAP_SYS_ADMIN, whoever opened the descriptor.
+unsafe fn user_blk_ioctl_cases(c: &Ctx) {
+    if c.blkfd < 0 { skip("blk_ioctl_*", "no block device opened by root"); return; }
+    expect("blkpg_eacces", sc!(SYS_IOCTL, c.blkfd, 0x1269, 0), EACCES);
+    expect("blkrrpart_eacces", sc!(SYS_IOCTL, c.blkfd, 0x125F, 0), EACCES);
+    expect("blkflsbuf_eacces", sc!(SYS_IOCTL, c.blkfd, 0x1261, 0), EACCES);
+}
 
 unsafe fn user_dev_net_cases() {
     let blk: [&[u8]; 3] = [b"/dev/vda\0", b"/dev/nvme0n1\0", b"/dev/sda\0"];
@@ -540,6 +549,7 @@ unsafe fn user_cases(arg: *mut c_void) {
     user_sched_cases(c);
     user_pgid_cases(c);
     user_dev_net_cases();
+    user_blk_ioctl_cases(c);
     user_leandros_cases(c);
     vfs_port_kernel_only();
     device_ports_kernel_only();
@@ -594,6 +604,9 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
         user_cases(&mut c as *mut Ctx as *mut c_void);
         fails = nfail();
     } else {
+        for n in [&b"/dev/loop0\0"[..], b"/dev/vda\0", b"/dev/nvme0n1\0", b"/dev/sda\0"] {
+            if c.blkfd < 0 { c.blkfd = open(n.as_ptr(), O_RDONLY); }
+        }
         fails += root::root_main(&mut c);
     }
     out!("privtest: {} ({} failures)\n", if fails != 0 { "FAIL" } else { "PASS" }, fails);

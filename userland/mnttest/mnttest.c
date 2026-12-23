@@ -2104,12 +2104,18 @@ static int fdm_userns_pid(int m) {
     mkdir("/tmp/fdmu", 0755);
     { static const char *pd[] = {"proc", "tmp", "pts", "mq", "cg"}; char q[64];
       for (int i = 0; i < 5; i++) { snprintf(q, sizeof q, "/tmp/fdmu/%s", pd[i]); mkdir(q, 0755); } }
+    /* mqueue and cgroup2 show the caller's IPC and cgroup namespace: the right to mount them comes with their owner. */
     if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID) < 0) return 91;
     wr("/proc/self/setgroups", "deny"); wr("/proc/self/uid_map", "0 1000 1"); wr("/proc/self/gid_map", "0 1000 1");
     pid_t c = fork();
     if (c < 0) return 92;
     if (c == 0) {
         if (getpid() != 1) _exit(93);
+        errno = 0;
+        if (mount("mqueue", "/tmp/fdmu/mq", "mqueue", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != -1 || errno != EPERM) _exit(94);
+        errno = 0;
+        if (mount("cgroup2", "/tmp/fdmu/cg", "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != -1 || errno != EPERM) _exit(95);
+        if (unshare(CLONE_NEWIPC | CLONE_NEWCGROUP) < 0) _exit(97);
         if (fdm_mount("/tmp/fdmu/proc", "proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0) _exit(errno == EPERM ? 96 : 1);
         if (fdm_mount("/tmp/fdmu/tmp", "tmpfs", "tmpfs", MS_NOSUID, "mode=755") < 0) _exit(2);
         if (fdm_mount("/tmp/fdmu/pts", "devpts", "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") < 0) _exit(4);
