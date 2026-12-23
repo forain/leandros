@@ -30,12 +30,17 @@ pub fn is_pseudo_pid(pid: u32) -> bool { pid & OVL_PID_MASK == OVL_PID_BASE }
 
 /// Record the mounter's credentials for mount `mnt_id`; returns the pseudo-pid.
 pub fn register(mnt_id: u32, cred: xattr::Cred) -> u32 {
-    let pid = pseudo_pid(mnt_id);
-    let cred = Arc::new(cred);
-    CREDS.lock().insert(pid, cred);
+    let pid = record(mnt_id, cred);
     // Every file open through the mount is one descriptor of the pseudo-pid: the files of all its users together must not
     // run into one process's default limit. The users' own limits still apply to them.
     crate::set_fd_limit(pid, usize::MAX);
+    pid
+}
+
+fn record(mnt_id: u32, cred: xattr::Cred) -> u32 {
+    let pid = pseudo_pid(mnt_id);
+    let cred = Arc::new(cred);
+    CREDS.lock().insert(pid, cred);
     pid
 }
 
@@ -54,7 +59,8 @@ impl Creator {
         let mut n = xattr::Cred::new(uid, gid);
         (n.groups, n.ngroups) = (c.groups, c.ngroups);
         let id = CREATOR_BASE + CREATORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % CREATOR_IDS;
-        register(id, n.with_ns(c.view, c.caps));
+        // It has one descriptor at a time: no descriptor limit to set, which would go through every process's table.
+        record(id, n.with_ns(c.view, c.caps));
         Ok(Creator(id))
     }
     pub fn pid(&self) -> u32 { pseudo_pid(self.0) }
