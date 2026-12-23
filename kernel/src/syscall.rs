@@ -3156,6 +3156,8 @@ fn sys_mmap(addr: usize, len: usize, prot: usize,
     }
 }
 
+fn is_block_device(kind: Option<vfs::VnodeKind>) -> bool { matches!(kind, Some(vfs::VnodeKind::BlockDev { .. })) }
+
 /// [`sys_mmap`] of `file`, which `fd` named (nothing for MAP_ANONYMOUS).
 fn sys_mmap_of(addr: usize, len: usize, prot: usize,
                flags: usize, fd: usize, off: usize, file: &vfs::FileRef) -> isize {
@@ -3170,7 +3172,7 @@ fn sys_mmap_of(addr: usize, len: usize, prot: usize,
     let bars = MmapBars {
         exec: noexec_file,
         write: flags & 0x01 != 0 && !file.is_none()
-            && (file.open_flags() & 3 == 0 || (prot & 2 == 0 && shared_write_sealed(file.kind()))),
+            && (file.open_flags() & 3 == 0 || is_block_device(file.kind()) || (prot & 2 == 0 && shared_write_sealed(file.kind()))),
     };
     let mut r = sys_mmap_inner(addr, len, prot, flags, fd, off, file, bars, &mut tr);
     // These two are mapped as anonymous memory or by the KVM module, which know no bars.
@@ -3382,6 +3384,10 @@ fn sys_mmap_inner(addr: usize, len: usize, prot: usize,
         if file.open_flags() & O_PATH != 0 { return -9; } // EBADF
         if acc == O_WRONLY || flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && acc != O_RDWR { return -13; } // EACCES
     }
+
+    // A block device has no page cache, so a shared mapping of one is a copy like a private one. Good for reading; a store
+    // would never reach the device and msync would say it had. Refused, so programs fall back to pwrite.
+    if flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && is_block_device(kind) { return -19; } // ENODEV
 
     // Step 1: Check if the fd is a device supporting direct mmap via ioctl 0x1007
     // /dev/zero maps as anonymous memory (the offset is ignored), as on

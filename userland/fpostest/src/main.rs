@@ -84,6 +84,7 @@ extern "C" {
     fn pipe(fds: *mut i32) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn sendfile(out: i32, inp: i32, off: *mut i64, n: usize) -> isize;
     fn splice(fd_in: i32, off_in: *mut i64, fd_out: i32, off_out: *mut i64, len: usize, flags: u32) -> isize;
     fn syscall(n: i64, ...) -> i64;

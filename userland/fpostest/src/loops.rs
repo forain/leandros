@@ -169,6 +169,27 @@ fn answers(o: &mut Out, dir: &str) {
     let past = unsafe { pwrite(fd, b.as_ptr(), 4096, 8192) };
     let data = slurp(&pa);
     is("a write lands behind the offset only", (w != 4096 || past > 0 || data.iter().enumerate().any(|(i, &c)| (c == b'x') != (8192..12288).contains(&i))) as i32, 0);
+    // A block device has no page cache. Not as on Linux: what cannot reach the device is refused, not copied.
+    let map = |prot: i32, flags: i32| {
+        let p = unsafe { mmap(std::ptr::null_mut(), 8192, prot, flags, fd, 0) };
+        if p as isize == -1 { Err(errno()) } else { Ok(p) }
+    };
+    is("writable shared mapping", map(3, 1).err().unwrap_or(0), 19);
+    for (what, prot, flags) in [("private mapping", 3, 2), ("read-only shared mapping", 1, 1)] {
+        match map(prot, flags) {
+            Ok(p) => {
+                is(what, unsafe { (*p != b'a' || *p.add(4096) != b'x') as i32 }, 0);
+                if flags == 1 {
+                    is("made writable later", if unsafe { mprotect(p, 8192, 3) } < 0 { errno() } else { 0 }, 13);
+                } else {
+                    unsafe { *p = b'p'; }
+                    is("a store in it stays private", (at(fd, 0) != b'a') as i32, 0);
+                }
+                unsafe { munmap(p, 8192); }
+            }
+            Err(e) => is(what, e, 0),
+        }
+    }
     is("clear", ctl(fd, CLR_FD, 0), 0);
     is("configure read-only, direct I/O asked for", config(fa, 0, 0, 1 | 16), 0);
     is("change to a file of another size", ctl(fd, CHANGE_FD, fc as usize), 22);
