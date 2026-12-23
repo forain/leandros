@@ -60,8 +60,8 @@ scripts/perfab/perfab.sh down
 
 `run` and `all` (and `up` and `knobcheck.sh`) ask FleetCI for the machine through
 [`scripts/perfab/fleet-hold.sh`](../../scripts/perfab/fleet-hold.sh): it drains the machine, so nothing new is placed on it, waits for the
-running tasks (up to `PERFAB_DRAIN_MAX`, 3600 s, then exit 75), runs the benchmark and puts the machine back to work, also when the benchmark is
-killed. The machine's name comes from the worker's configuration; `PERFAB_MACHINE=<name>` overrides it. On a machine that is no FleetCI worker
+running tasks (up to `PERFAB_DRAIN_MAX`, 3600 s, then exit 75), runs the benchmark and puts the machine back to work. If the script itself is
+killed, a background process stops the benchmark and does that. The drain's reason carries an id of the hold, so a drain made by a person stays. The machine's name comes from the worker's configuration; `PERFAB_MACHINE=<name>` overrides it. On a machine that is no FleetCI worker
 nothing is held. `PERFAB_QUIET=0` turns it off (a timing run on a busy host is not a measurement). The hold ends with each command: use `all`, or
 `fleet-hold.sh <who> <command>` around `up`, `run` and `down`.
 

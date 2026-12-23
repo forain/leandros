@@ -2,7 +2,8 @@
 # fleet-hold.sh <who> <command...>: run a timing command while FleetCI leaves this machine alone.
 #
 # Drains the machine (`fleet drain`: no new task is placed here), waits until the running tasks are done, runs the command
-# and puts the machine back to work. A machine that was drained already stays drained. One hold at a time per user.
+# and puts the machine back to work. Every hold has an id in the drain's reason: only a drain with this id is taken back, one
+# that a person made before or meanwhile stays. One hold at a time per user; the next waits until the machine is released.
 # Exit: the command's status, or 75 when the machine did not become free in time (nothing was run).
 #
 #   PERFAB_MACHINE     FleetCI's name of this machine (default: `name` in ~/.config/leandros-fleet/worker.toml)
@@ -10,7 +11,7 @@
 #   PERFAB_POLL        seconds between two looks (10)
 # A machine that is no worker of a FleetCI has nothing to hold: the command runs at once, with a note.
 set -uo pipefail
-[[ $# -ge 2 ]] || { sed -n 2,12p "$0"; exit 2; }
+[[ $# -ge 2 ]] || { sed -n 2,13p "$0"; exit 2; }
 WHO=$1; shift
 say() { echo "fleet-hold: $*" >&2; }
 conf="${XDG_CONFIG_HOME:-$HOME/.config}/leandros-fleet/worker.toml"
@@ -21,43 +22,108 @@ if [[ -z "$M" ]]; then
     exec "$@"
 fi
 command -v fleet >/dev/null || { say "$M is a FleetCI worker, but there is no \`fleet\` command to ask it with"; exit 2; }
+RUN="${XDG_RUNTIME_DIR:-/tmp}"; MAX="${PERFAB_DRAIN_MAX:-3600}"; POLL="${PERFAB_POLL:-10}"
 
-# "<state> <time of the snapshot> <running tasks>" of the machine
+# "<state> <time of the snapshot> <running tasks> <reason of the state>" of the machine
 look() {
-    fleet --json machine "$M" | python3 -I -c '
+    timeout 60 fleet --json machine "$M" | python3 -I -c '
 import json, sys
 m = json.load(sys.stdin); m = m.get("machine", m); s = m.get("snapshot") or {}
-print(m["state"], s.get("ts", 0), len(s["running_tasks"]) if "running_tasks" in s else 1)'
+print(m["state"], s.get("ts", 0), len(s["running_tasks"]) if "running_tasks" in s else 1, " ".join((m.get("state_reason") or "").split()))'
 }
 
-exec 9>"${XDG_RUNTIME_DIR:-/tmp}/leandros-fleet-hold.$(id -u).lock"
-flock -n 9 || { say "waiting for another timing run"; flock -w "${PERFAB_DRAIN_MAX:-3600}" 9 || exit 75; }
+exec 9>"$RUN/leandros-fleet-hold.$(id -u).lock"
+flock -n 9 || { say "waiting for another timing run"; flock -w "$MAX" 9 || exit 75; }
 
-L=$(look) || { say "cannot ask FleetCI about $M"; exit 2; }
-if [[ ${L%% *} == online ]]; then
-    MARK=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/leandros-fleet-hold.XXXXXX") || exit 2
-    release() { [[ -e $MARK ]] || return 0; if fleet undrain "$M" >/dev/null; then rm -f "$MARK"; else say "UNDRAIN FAILED: run  fleet undrain $M"; fi; }
-    trap release EXIT
-    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
-    # A hold that dies without its trap (SIGKILL, a closed session) must not keep the machine out of the farm.
-    ( trap '' HUP INT TERM; exec 9>&-; while kill -0 $$ 2>/dev/null; do sleep 5; done; release ) </dev/null >/dev/null 2>&1 &
-    fleet drain "$M" --reason "timing run: $WHO" >/dev/null || { say "cannot drain $M"; rm -f "$MARK"; exit 2; }
+MARK=$(mktemp "$RUN/leandros-fleet-hold.XXXXXX") || exit 2     # holds the benchmark's process group while it runs
+ID=hold-${MARK##*.}
+
+# Take our drain back: 0 = the machine does not have it (any more), 1 = the server did not answer.
+release_once() {
+    local l
+    l=$(look 2>/dev/null) || return 1
+    [[ $l == online* || $l != *"$ID"* ]] && return 0             # at work, or somebody else's drain
+    timeout 60 fleet undrain "$M" >/dev/null 2>&1
+    l=$(look 2>/dev/null) && [[ $l != *"$ID"* || $l == online* ]]
+}
+# stop_group <process group> <signal>: end the benchmark and everything it started in its group
+stop_group() {
+    kill -"$2" -- "-$1" 2>/dev/null
+    for ((i = 0; i < 600; i++)); do
+        kill -0 -- "-$1" 2>/dev/null || return 0
+        (( i == 100 )) && kill -TERM -- "-$1" 2>/dev/null
+        sleep 0.1
+    done
+    kill -KILL -- "-$1" 2>/dev/null
+}
+# Lives as long as the hold and keeps its lock. When the holder is gone, however it ended, a benchmark that still runs is
+# stopped and the drain taken back, for as long as it takes the server to answer.
+watcher() {
+    trap '' HUP INT TERM
+    while kill -0 $$ 2>/dev/null; do sleep 1; done
+    pg=$(cat "$MARK" 2>/dev/null); [[ -z "$pg" ]] || stop_group "$pg" TERM
+    # Three looks: a drain whose request failed on our side may be applied a moment later.
+    for ((ok = 0; ok < 3; )); do
+        if release_once; then ok=$((ok + 1)); [[ -e "$MARK.sure" ]] && break; else ok=0; fi
+        sleep "$POLL"
+    done
+    rm -f "$MARK" "$MARK.sure"
+}
+finish() {
+    [[ -n "${OURS:-}" ]] || return 0
+    for _ in 1 2 3; do
+        release_once && { [[ $OURS != sure ]] || : > "$MARK.sure"; return 0; }
+        sleep 1
+    done
+    say "FleetCI does not answer; a background process goes on trying to undrain $M"
+}
+
+T0=$(date +%s)
+while :; do
+    L=$(look) || { say "cannot ask FleetCI about $M"; rm -f "$MARK"; exit 2; }
+    read -r state _ _ reason <<<"$L"
+    [[ $state != online && $reason == *"timing run: "*hold-* ]] || break
+    # another user's hold, or one whose undrain is still to come: it ends by itself, and would end under us
+    (( $(date +%s) - T0 > MAX )) && { say "$M is held by '$reason'"; rm -f "$MARK"; exit 75; }
+    sleep "$POLL"
+done
+OURS=
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+if [[ $state == online ]]; then
+    OURS=maybe
+    trap finish EXIT
+    set -m; watcher </dev/null >/dev/null 2>&1 & set +m
+    timeout 60 fleet drain "$M" --reason "timing run: $ID $WHO" >/dev/null || { say "cannot drain $M"; exit 2; }
+    OURS=sure
+    if L=$(look) && [[ $L != online* && $L != *"$ID"* ]]; then
+        # Either somebody drained it in this moment (theirs stays), or this server does not show reasons: then nobody could
+        # tell our drain from theirs later.
+        read -r _ _ _ reason <<<"$L"
+        [[ -n $reason ]] || { say "FleetCI shows no reason for the drain of $M; giving it back"; fleet undrain "$M" >/dev/null; }
+        exit 2
+    fi
 else
-    say "$M is '${L%% *}' already; it stays so afterwards"
+    trap 'rm -f "$MARK"' EXIT
+    say "$M is '$state' already (${reason:-no reason given}); it stays so afterwards"
 fi
 
 T0=$(date +%s); told=
 while :; do
-    L=$(look) && read -r _ ts n <<<"$L" || { ts=0; n=1; }
+    L=$(look) && read -r _ ts n _ <<<"$L" || { ts=0; n=1; }
     # only a snapshot from after the drain counts, one task may have been placed in the last moment before it
     (( ts > T0 && n == 0 )) && break
-    (( $(date +%s) - T0 > ${PERFAB_DRAIN_MAX:-3600} )) && { say "$M is still busy ($n tasks): nothing was run"; exit 75; }
+    (( $(date +%s) - T0 > MAX )) && { say "$M is still busy ($n tasks): nothing was run"; exit 75; }
     [[ -n $told ]] || { say "waiting until $M is free"; told=1; }
-    sleep "${PERFAB_POLL:-10}"
+    sleep "$POLL"
 done
-"$@" 9>&- &
-C=$!
-trap 'kill -HUP $C 2>/dev/null; wait $C; exit 129' HUP
-trap 'kill -INT $C 2>/dev/null; wait $C; exit 130' INT
-trap 'kill -TERM $C 2>/dev/null; wait $C; exit 143' TERM
-wait $C
+
+C=
+stop() { trap '' HUP INT TERM; [[ -z $C ]] || { stop_group "$C" "$1"; : > "$MARK"; }; exit "$2"; }
+trap 'stop HUP 129' HUP; trap 'stop INT 130' INT; trap 'stop TERM 143' TERM
+# A process group of its own: a Ctrl-C comes to us alone, and `stop` ends the benchmark with all it started.
+set -m; "$@" </dev/null 9>&- & C=$!; set +m
+echo "$C" > "$MARK"
+wait "$C"; rc=$?
+: > "$MARK"     # it ended by itself: what it left running (perfab.sh up) stays
+L=$(look 2>/dev/null) && [[ $L == online* ]] && say "WARNING: $M was put back to work during the run; its numbers cannot be trusted"
+exit $rc
