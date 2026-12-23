@@ -367,10 +367,53 @@ static void test_peek(void) {
     free(ref); free(g); free(b1); free(b2);
 }
 
+/* What pasta does with every stream it forwards: peek with the bytes it has seen in a first iovec, throw acknowledged
+ * bytes away with recv(NULL, MSG_TRUNC), ask for SO_PEEK_OFF. */
+static void test_pasta(void) {
+    int a, b;
+    if (pair(&a, &b) < 0) { CHECK("pasta_pair", 0); return; }
+    static uint8_t ref[40000], seen[40000], x[40000], y[40000];
+    fill(ref, 7, 0, sizeof ref);
+    int off = 0;
+    errno = 0;
+    int so = setsockopt(b, SOL_SOCKET, SO_PEEK_OFF, &off, sizeof off);
+    int peek_off = so == 0;
+    CHECK("pasta_peek_off_honest", peek_off || errno == EOPNOTSUPP);
+    if (peek_off) { off = -1; setsockopt(b, SOL_SOCKET, SO_PEEK_OFF, &off, sizeof off); }
+    CHECK("pasta_send_head", send(a, ref, 150, 0) == 150 && wait_queued(b, 150) >= 150);
+    CHECK("pasta_peek_head", recv(b, x, sizeof x, MSG_PEEK) == 150 && !memcmp(x, ref, 150));
+    CHECK("pasta_send_body", send(a, ref + 150, 25, 0) == 25 && wait_queued(b, 175) >= 175);
+    struct iovec v[3] = { { seen, 150 }, { x, 10 }, { y, sizeof y } };
+    struct msghdr m = { .msg_iov = v, .msg_iovlen = 3 };
+    memset(x, 0, 200); memset(y, 0, 200);
+    ssize_t n = recvmsg(b, &m, MSG_PEEK | MSG_DONTWAIT);
+    CHECK("pasta_peek_past_seen", n == 175 && !memcmp(seen, ref, 150) && !memcmp(x, ref + 150, 10) && !memcmp(y, ref + 160, 15));
+    CHECK("pasta_peek_trunc", recv(b, NULL, 100, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT) == 100);
+    CHECK("pasta_discard", recv(b, NULL, 150, MSG_TRUNC | MSG_DONTWAIT) == 150);
+    CHECK("pasta_rest", recv(b, x, sizeof x, MSG_DONTWAIT) == 25 && !memcmp(x, ref + 150, 25));
+    errno = 0;
+    CHECK("pasta_discard_empty", recv(b, NULL, 10, MSG_TRUNC | MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    /* Without MSG_TRUNC a NULL buffer is an error and takes nothing. */
+    CHECK("pasta_send_large", send(a, ref, sizeof ref, 0) == (ssize_t)sizeof ref && wait_queued(b, sizeof ref) >= (int)sizeof ref);
+    errno = 0;
+    CHECK("pasta_null_efault", recv(b, NULL, 100, MSG_DONTWAIT) == -1 && errno == EFAULT);
+    v[0].iov_len = 20000; v[1].iov_len = 7; v[2].iov_len = sizeof y;
+    n = recvmsg(b, &m, MSG_PEEK | MSG_DONTWAIT);
+    CHECK("pasta_peek_large", n == (ssize_t)sizeof ref && !memcmp(seen, ref, 20000) && !memcmp(x, ref + 20000, 7) && !memcmp(y, ref + 20007, sizeof ref - 20007));
+    CHECK("pasta_discard_large", recv(b, NULL, 20000, MSG_TRUNC | MSG_DONTWAIT) == 20000);
+    CHECK("pasta_rest_large", recv(b, x, sizeof x, MSG_DONTWAIT) == 20000 && !memcmp(x, ref + 20000, 20000));
+    close(a);
+    struct pollfd p = { .fd = b, .events = POLLIN };
+    poll(&p, 1, 5000);
+    CHECK("pasta_discard_eof", recv(b, NULL, 10, MSG_TRUNC) == 0);
+    close(b);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     listen_lo();
     test_peek();
+    test_pasta();
     test_streams();
     test_stress();
     printf("tcpresv: %d passed, %d failed\n", npass, nfail);
