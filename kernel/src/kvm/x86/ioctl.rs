@@ -5,7 +5,8 @@ use super::*;
 use ::kvm::x86::abi::*;
 use ::kvm::x86::cpuid::{self, Entry};
 use ::kvm::x86::{msr, pit};
-use ::kvm::abi::ioctl::{KVM_SET_GSI_ROUTING, KVM_SIGNAL_MSI, KVM_ENABLE_CAP, KVM_GET_MP_STATE, KVM_GET_STATS_FD, KVM_SET_MP_STATE, KVM_SET_SIGNAL_MASK};
+use ::kvm::abi::ioctl::{KVM_SET_GSI_ROUTING, KVM_SIGNAL_MSI, KVM_ENABLE_CAP, KVM_GET_MP_STATE, KVM_GET_STATS_FD, KVM_SET_MP_STATE, KVM_SET_SIGNAL_MASK, KVM_SET_USER_MEMORY_REGION, KVM_GET_DIRTY_LOG, KVM_CLEAR_DIRTY_LOG};
+use ::kvm::abi::cap;
 
 fn host_msrs() -> msr::HostMsrs { msr::HostMsrs::default() }
 
@@ -37,7 +38,11 @@ pub fn dev_ioctl(cmd: usize, arg: usize) -> Option<isize> {
     Some(match cmd {
         KVM_GET_SUPPORTED_CPUID => cpuid_out(arg, &cpuid::supported_cpuid(&host_cpuid, &cpuid::Opts { lapic_in_kernel: true })),
         KVM_GET_EMULATED_CPUID => cpuid_out(arg, &cpuid::emulated_cpuid()),
-        KVM_GET_MSR_INDEX_LIST => u32_list_out(arg, &msr::msr_index_list(&msr::IndexOpts { lapic_in_kernel: true, virt_ssbd: kenv::x86::caps().map_or(false, |c| c.ssbd) })),
+        KVM_GET_MSR_INDEX_LIST => {
+            let mut l = msr::msr_index_list(&msr::IndexOpts { lapic_in_kernel: true, virt_ssbd: kenv::x86::caps().map_or(false, |c| c.ssbd) });
+            if smm::on() { l.push(MSR_SMBASE); }
+            u32_list_out(arg, &l)
+        }
         KVM_GET_MSR_FEATURE_INDEX_LIST => u32_list_out(arg, &msr::msr_feature_list()),
         KVM_X86_GET_MCE_CAP_SUPPORTED => wr(arg, &msr::MsrFile::mce_cap_supported()),
         KVM_GET_MSRS => msrs_io(None, arg),
@@ -84,9 +89,22 @@ pub fn vm_ioctl(vm: &Arc<Vm>, cmd: usize, arg: usize) -> Option<isize> {
                 if c.flags != 0 || c.args[0] & !(apic::X2APIC_API_VALID as u64) != 0 { -EINVAL }
                 else { vm.arch.apic.x2api.store(c.args[0] as u32, Ordering::Relaxed); 0 }
             }
+            // The entries of a dirty ring are made for one address space.
+            Ok(c) if vm.arch.smm.is_some() && matches!(c.cap, cap::KVM_CAP_DIRTY_LOG_RING | cap::KVM_CAP_DIRTY_LOG_RING_ACQ_REL) => -EINVAL,
             Ok(_) => return None,
             Err(e) => e,
         },
+        // Bits 31:16 of a slot are its address space: 1 is that of SMM.
+        KVM_SET_USER_MEMORY_REGION | KVM_GET_DIRTY_LOG | KVM_CLEAR_DIRTY_LOG => {
+            let slot = match rd::<u32>(arg) { Ok(s) => s, Err(e) => return Some(e) };
+            let Some(s) = vm.arch.smm.as_ref().filter(|_| slot >> 16 == 1) else { return None };
+            s.manual_protect.store(vm.manual_protect.load(Ordering::Acquire), Ordering::Release);
+            match cmd {
+                KVM_SET_USER_MEMORY_REGION => match rd::<KvmUserspaceMemoryRegion>(arg) { Ok(mut r) => { r.slot &= 0xffff; s.set_memory_region(&r) } Err(e) => e },
+                KVM_GET_DIRTY_LOG => match rd::<KvmDirtyLog>(arg) { Ok(mut l) => { l.slot &= 0xffff; s.get_dirty_log(&l) } Err(e) => e },
+                _ => match rd::<KvmClearDirtyLog>(arg) { Ok(mut l) => { l.slot &= 0xffff; s.clear_dirty_log(&l) } Err(e) => e },
+            }
+        }
         KVM_CREATE_IRQCHIP => apic::create_irqchip(vm),
         KVM_GET_IRQCHIP => apic::get_irqchip(vm, arg),
         KVM_SET_IRQCHIP => apic::set_irqchip(vm, arg),
@@ -263,11 +281,19 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
             e.nmi.pending = (st.nmi_pending != 0) as u8;
             e.nmi.masked = st.nmi_masked as u8;
             e.flags = KVM_VCPUEVENT_VALID_NMI_PENDING | KVM_VCPUEVENT_VALID_SHADOW;
+            if smm::on() {
+                let (smi, init) = apic::with(&v.vm, v.id as usize, |l| (l.take_smi(), l.init_latched())).unwrap_or((false, false));
+                st.smi_pending |= smi;
+                e.flags |= KVM_VCPUEVENT_VALID_SMM;
+                e.smi = KvmSmiEv { smm: st.smm as u8, pending: st.smi_pending as u8, smm_inside_nmi: st.smm_in_nmi as u8, latched_init: (st.smm && init) as u8 };
+            }
             wr(arg, &e)
         }
         KVM_SET_VCPU_EVENTS => match rd::<KvmVcpuEvents>(arg) {
             Ok(e) => {
-                if e.flags & !(KVM_VCPUEVENT_VALID_NMI_PENDING | KVM_VCPUEVENT_VALID_SIPI_VECTOR | KVM_VCPUEVENT_VALID_SHADOW) != 0 { return Some(-EINVAL); }
+                let known = KVM_VCPUEVENT_VALID_NMI_PENDING | KVM_VCPUEVENT_VALID_SIPI_VECTOR | KVM_VCPUEVENT_VALID_SHADOW
+                    | if smm::on() { KVM_VCPUEVENT_VALID_SMM } else { 0 };
+                if e.flags & !known != 0 { return Some(-EINVAL); }
                 // Vectors above 31 and the NMI are no exceptions: VMRUN refuses them.
                 if e.exception.injected != 0 && (e.exception.nr > 31 || e.exception.nr == 2) { return Some(-EINVAL); }
                 st.ev.exception = e.exception;
@@ -281,6 +307,12 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
                 if e.flags & KVM_VCPUEVENT_VALID_SHADOW != 0 {
                     let c = &mut st.vmcb().control;
                     c.int_state = (c.int_state & !1) | (e.interrupt.shadow & 1) as u32;
+                }
+                if e.flags & KVM_VCPUEVENT_VALID_SMM != 0 {
+                    if st.smm != (e.smi.smm != 0) { smm::switch(&v.vm, st, e.smi.smm != 0); }
+                    st.smi_pending = e.smi.pending != 0;
+                    st.smm_in_nmi = st.smm && e.smi.smm_inside_nmi != 0;
+                    if st.smm { apic::with(&v.vm, v.id as usize, |l| { l.take_smi(); l.set_init_latched(e.smi.latched_init != 0) }); }
                 }
                 0
             }
@@ -310,6 +342,7 @@ pub fn vcpu_ioctl(v: &Arc<Vcpu>, cmd: usize, arg: usize) -> Option<isize> {
         // QEMU's kvmvapic hands the guest-patching TPR page over; TPR is synced through CR8/V_TPR, the page is not used.
         KVM_SET_VAPIC_ADDR => if apic::on(&v.vm) { 0 } else { -EINVAL },
         KVM_NMI => { st.nmi_pending = (st.nmi_pending + 1).min(2); 0 }
+        KVM_SMI => { if smm::on() { st.smi_pending = true; 0 } else { -ENOTTY } }
         KVM_X86_SETUP_MCE => match rd::<u64>(arg) {
             Ok(c) => if st.msrs.setup_mce(c).is_ok() { st.mce_cap = c; 0 } else { -EINVAL },
             Err(e) => e,

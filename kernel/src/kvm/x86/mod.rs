@@ -8,6 +8,7 @@ use ::kvm::x86::flush::{flush_all, FlushGen, VcpuFlush};
 pub(super) mod apic;
 mod ioctl;
 mod run;
+pub(super) mod smm;
 mod state;
 mod time;
 pub(super) mod uapi;
@@ -29,11 +30,15 @@ pub struct VmArch {
     pub time_gen: AtomicU32,
     /// The in-kernel interrupt controllers (`apic.rs`).
     pub apic: apic::VmApic,
+    /// The address space of SMM (`smm.rs`), and the vCPUs that are in it.
+    pub smm: Option<Arc<Vm>>,
+    pub in_smm: [AtomicBool; KVM_MAX_VCPUS as usize],
 }
 impl VmArch {
     pub(super) fn new(_s2: &Stage2<vm::KFrames, S2Fmt>) -> VmArch {
         VmArch { flush_gen: FlushGen::new(), flush: [const { VcpuFlush::new() }; KVM_MAX_VCPUS as usize],
-                time: Mutex::new(time::VmTime::new()), time_gen: AtomicU32::new(0), apic: apic::VmApic::new() }
+                time: Mutex::new(time::VmTime::new()), time_gen: AtomicU32::new(0), apic: apic::VmApic::new(),
+                smm: None, in_smm: [const { AtomicBool::new(false) }; KVM_MAX_VCPUS as usize] }
     }
 }
 
@@ -169,6 +174,7 @@ pub(super) fn install_backends() {
     apic::knob();
     srso_knob();
     large_knob();
+    smm::knob();
     set_run_fn(run::run);
     set_kick_fn(run::kick);
     kenv::set_kick_hook(run::kick_cpu);
@@ -204,12 +210,14 @@ pub(super) fn check_extension(c: u32) -> Option<i32> {
         | KVM_CAP_USER_NMI | KVM_CAP_X86_ROBUST_SINGLESTEP => 1,
         KVM_CAP_MCE => ::kvm::x86::msr::MsrFile::mce_cap_supported() as i32,
         KVM_CAP_VM_TYPES => 1,
+        KVM_CAP_X86_SMM => smm::on() as i32,
+        KVM_CAP_MULTI_ADDRESS_SPACE => if smm::on() { 2 } else { 0 },
         KVM_CAP_TSC_CONTROL => time::scaling() as i32,
         // LeandrOS private, read-only: 1 = IBPB on every exit (kvm.srso=ibpb_exit), 0 = off; and the exit-IBPB count (low 31 bits).
         CAP_LEANDROS_SRSO => kenv::x86::ibpb_exit() as i32,
         CAP_LEANDROS_IBPB_EXITS => (kenv::x86::ibpb_exit_count() & 0x7fff_ffff) as i32,
-        // Private too: VMs of all users that exist now, for the leak tests; 0 for everybody but root.
         CAP_LEANDROS_BLOCKS => if large_pages() { 1 + (BLOCKS.load(Ordering::Relaxed) & 0x3fff_ffff) as i32 } else { 0 },
+        // Private too: VMs of all users that exist now, for the leak tests; 0 for everybody but root.
         CAP_LEANDROS_VMS => if kenv::host_admin() { super::vm::NVMS.load(Ordering::Acquire) as i32 } else { 0 },
         _ => 0,
     })

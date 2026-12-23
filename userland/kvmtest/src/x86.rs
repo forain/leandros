@@ -245,6 +245,16 @@ g_pic_0:
   iret
 .globl g_pic_e
 g_pic_e:
+// smm: the SMI handler reports the word at 0x2000 of its address space, moves SMBASE and leaves
+.globl g_smi_s
+g_smi_s:
+  mov 0x2000, %ax
+  mov $0x81, %dx
+  out %ax, %dx
+  movl $0x40000, %cs:0xff00
+  rsm
+.globl g_smi_e
+g_smi_e:
 // largepages: report the word at 0x2000 and add one, again and again
 .globl g_large_s
 g_large_s:
@@ -762,7 +772,7 @@ extern "C" {
     static g_pv_s: u8; static g_pv_e: u8; static g_tsc_s: u8; static g_tsc_e: u8; static g_adj_s: u8; static g_adj_e: u8; static g_spec_s: u8; static g_spec_e: u8;
     static g_hv_s: u8; static g_hv_e: u8; static g_x2_s: u8; static g_x2_e: u8; static g_td_s: u8; static g_td_e: u8;
     static g_ip0_s: u8; static g_ip0_e: u8; static g_ip1_s: u8; static g_ip1_e: u8; static g_wm_s: u8; static g_wm_e: u8;
-    static g_large_s: u8; static g_large_e: u8;
+    static g_large_s: u8; static g_large_e: u8; static g_smi_s: u8; static g_smi_e: u8;
     static g_wf_s: u8; static g_wf_e: u8; static g_we_s: u8; static g_we_e: u8; static g_la_s: u8; static g_la_e: u8;
 }
 unsafe fn blob(s: *const u8, e: *const u8) -> &'static [u8] { core::slice::from_raw_parts(s, e as usize - s as usize) }
@@ -1489,6 +1499,50 @@ unsafe fn ph_manyvms() -> bool {
         if madvise(ram.add(0x2000) as *mut c_void, 4096, 4 /* MADV_DONTNEED */) != 0 { return fail(n, b"madvise errno", errno() as u64); }
     }
     pass(n, b"seven VMs of one process follow their shared memory through MADV_DONTNEED")
+}
+/// `kvm.smm=on`: an SMI runs the handler in the second address space, RSM comes back, SMBASE moves, and a save area that
+/// describes no CPU state is a shutdown. Off: neither the capability nor the ioctl.
+unsafe fn ph_smm() -> bool {
+    const KVM_SMI: usize = 0xaeb7;
+    const MSR_SMBASE: u32 = 0x9e;
+    let n = b"smm";
+    let kvm = open_kvm();
+    if kvm < 0 { return fail(n, b"open errno", errno() as u64); }
+    let Some(x) = setup_x(n, kvm, code!(g_peek_s, g_peek_e)) else { return false };
+    let (smm, spaces) = (ioctl(kvm, KVM_CHECK_EXTENSION_, 117usize), ioctl(kvm, KVM_CHECK_EXTENSION_, 118usize));
+    if smm == 0 {
+        if spaces > 1 { return fail(n, b"address spaces without SMM", spaces as u64); }
+        if ioctl(x.vcpu, KVM_SMI, 0usize) != -1 || errno() != 25 { return fail(n, b"KVM_SMI with SMM off (want ENOTTY), errno", errno() as u64); }
+        if set_slot(x.vm, 1 << 16, 0, 0, RAM as u64, x.ram) != -1 { return fail(n, b"a slot in address space 1 with SMM off", 0); }
+        return pass(n, b"kvm.smm is off: no capability, KVM_SMI = ENOTTY, one address space");
+    }
+    if spaces != 2 { return fail(n, b"KVM_CAP_MULTI_ADDRESS_SPACE (want 2)", spaces as u64); }
+    let Some(smram) = guest_ram(n, RAM) else { return false };
+    let h = code!(g_smi_s, g_smi_e);
+    for at in [0x38000usize, 0x48000] { core::ptr::copy_nonoverlapping(h.as_ptr(), smram.add(at), h.len()); }
+    (x.ram.add(0x2000) as *mut u16).write_volatile(0x1111);
+    (smram.add(0x2000) as *mut u16).write_volatile(0x2222);
+    if set_slot(x.vm, 1 << 16, 0, 0, RAM as u64, smram) != 0 { return fail(n, b"slot in address space 1 errno", errno() as u64); }
+    let step = |port: u16, want: u16, in_smm: u16| {
+        if !expect_io(n, &x, b"smm step", port, true, 2) { return false; }
+        let (got, flags) = ((pio(&x) as *const u16).read_volatile(), (x.run.add(14) as *const u16).read_volatile() & 1);
+        if got != want { return fail(n, b"wrong memory seen, word", got as u64); }
+        flags == in_smm || fail(n, b"KVM_RUN_X86_SMM in kvm_run.flags", flags as u64)
+    };
+    if !step(0x80, 0x1111, 0) { return false; }
+    for base in [0x3_0000usize, 0x4_0000] {
+        if get_msr(x.vcpu, MSR_SMBASE) != Some(base as u64) { return fail(n, b"MSR SMBASE, want", base as u64); }
+        if ioctl(x.vcpu, KVM_SMI, 0usize) != 0 { return fail(n, b"KVM_SMI errno", errno() as u64); }
+        if !step(0x81, 0x2222, 1) { return false; }
+        let rev = (smram.add(base + 0xfefc) as *const u32).read_volatile();
+        if rev != 0x2_0064 { return fail(n, b"save area revision", rev as u64); }
+        if (x.ram.add(base + 0xfefc) as *const u32).read_volatile() != 0 { return fail(n, b"the save area is in the normal address space", base as u64); }
+        if !step(0x80, 0x1111, 0) { return false; }
+    }
+    if ioctl(x.vcpu, KVM_SMI, 0usize) != 0 || !step(0x81, 0x2222, 1) { return false; }
+    (smram.add(0x4_ff58) as *mut u64).write_volatile(1 << 31); // CR0: paging without protection
+    if !expect(n, &x, b"RSM with an impossible CR0", 8 /* KVM_EXIT_SHUTDOWN */) { return false; }
+    pass(n, b"SMI and RSM in the second address space, SMBASE moved, bad save area = shutdown")
 }
 /// Memory that `kvm.large_pages=on` maps in 2 MiB entries: the same results with and without, and with it the entries are made.
 unsafe fn ph_largepages() -> bool {
@@ -2802,7 +2856,7 @@ unsafe fn ph_vmstop() -> bool {
     pass(n, b"SIGSTOP and SIGCONT reach a VMM with a spinning guest, a halted one, and a thread that waits for the vCPU")
 }
 
-pub const PHASES: [(&[u8], unsafe fn() -> bool); 48] = [
+pub const PHASES: [(&[u8], unsafe fn() -> bool); 49] = [
     (b"open", ph_open), (b"caps", ph_caps), (b"cpuid", ph_cpuid), (b"msrlist", ph_msrlist), (b"regs", ph_regs), (b"realmode", ph_realmode),
     (b"longmode", ph_longmode), (b"pio", ph_pio), (b"hlt", ph_hlt), (b"immexit", ph_immexit), (b"sigkick", ph_sigkick), (b"irqwin", ph_irqwin),
     (b"nmi", ph_nmi), (b"smp", ph_smp), (b"memslot", ph_memslot), (b"pinslot", ph_pinslot), (b"rofault", ph_rofault), (b"dirtylog", ph_dirtylog), (b"unmapmid", ph_unmapmid),
@@ -2810,6 +2864,6 @@ pub const PHASES: [(&[u8], unsafe fn() -> bool); 48] = [
     (b"lapic", ph_lapic), (b"x2apic", ph_x2apic), (b"tscdeadline", ph_tscdeadline), (b"ipi", ph_ipi), (b"msi", ph_msi), (b"irqfd", ph_irqfd), (b"ioapiceoi", ph_ioapiceoi), (b"splitreplay", ph_splitreplay),
     (b"specctrl", ph_specctrl), (b"hostinsn", ph_hostinsn), (b"drswitch", ph_drswitch), (b"hostregs", ph_hostregs), (b"xsetbvcpl", ph_xsetbvcpl), (b"repdev", ph_repdev), (b"vcpushare", ph_vcpushare),
     (b"flushshare", ph_flushshare), (b"vmkill", ph_vmkill), (b"vmstop", ph_vmstop), (b"manyvms", ph_manyvms), (b"pic", ph_pic), (b"ioapic", ph_ioapic),
-    (b"largepages", ph_largepages),
+    (b"largepages", ph_largepages), (b"smm", ph_smm),
 ];
 

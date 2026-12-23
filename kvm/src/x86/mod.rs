@@ -14,6 +14,7 @@ pub mod lapic;
 pub mod pic;
 pub mod pit;
 pub mod seg;
+pub mod smm;
 pub mod svmabi;
 pub mod vmcb;
 pub mod walk;

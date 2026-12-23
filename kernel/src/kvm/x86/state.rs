@@ -93,6 +93,12 @@ pub struct XState {
     pub halted: bool,
     /// A level-triggered vector was EOI'd and userspace's IOAPIC has to see it (KVM_EXIT_IOAPIC_EOI).
     pub eoi_exit: Option<u8>,
+    /// System management mode (`smm.rs`): in it, an SMI waits, where the handler and the save area are, and whether NMIs were
+    /// masked before.
+    pub smm: bool,
+    pub smi_pending: bool,
+    pub smbase: u32,
+    pub smm_in_nmi: bool,
 }
 
 pub const FP_MASK_ALL: u64 = 7;
@@ -155,6 +161,7 @@ impl XState {
             tsc_khz: 0, tsc_adjust: 0, pv_time: 0, pv_ver: 0, pv_stamp: 0, pv_gen: 0, pv_cpu: 0, pv_dirty: false, guest_stopped: false, wall_gpa: 0, wall_dirty: false, ev: KvmVcpuEvents::default(), nmi_pending: 0, nmi_masked: false, irq_pending: None,
             pending: Pending::None, mce_cap: msr::MCG_CTL_P | msr::DEFAULT_MCE_BANKS, unknown_msr_logged: 0, invalid_logged: 0, emul_logged: 0,
             mp_state: KVM_MP_STATE_RUNNABLE, fault_once: false, nrips: true, id, halted: false, eoi_exit: None,
+            smm: false, smi_pending: false, smbase: ::kvm::x86::smm::SMBASE_RESET, smm_in_nmi: false,
         });
         if let Some(c) = kenv::x86::caps() {
             st.nrips = c.nrips;
@@ -168,6 +175,8 @@ impl XState {
             (p.add(24) as *mut u32).write(0x1f80);
         }
         st.reset_vmcb(vm.s2.lock().root_pa());
+        // What a vCPU that had this number left there.
+        vm.arch.in_smm[id as usize].store(false, Ordering::Relaxed);
         time::init_vcpu(vm, &mut st);
         if let Some(b) = apic::with(vm, id as usize, |l| l.base()) {
             st.apic_base = b;
@@ -199,6 +208,7 @@ impl XState {
         c.intercepts[vmcb::W_EXC] = (1 << 1) | (1 << 17) | (1 << 18); // #DB #AC #MC
         c.intercepts[vmcb::W3] = w3::INTR | w3::NMI | w3::CPUID | w3::HLT | w3::IOIO_PROT | w3::MSR_PROT | w3::SHUTDOWN
             | w3::INVD | w3::PAUSE | w3::RDPMC | w3::INVLPGA;
+        if smm::on() { c.intercepts[vmcb::W3] |= w3::RSM; }
         c.intercepts[vmcb::W_DR] = !0;
         c.intercepts[vmcb::W4] = w4::VMRUN | w4::VMMCALL | w4::VMLOAD | w4::VMSAVE | w4::STGI | w4::CLGI | w4::SKINIT
             | w4::XSETBV | w4::WBINVD | w4::MONITOR | w4::MWAIT | w4::MWAIT_COND | w4::RDPRU;
@@ -238,6 +248,8 @@ impl XState {
         self.ev = KvmVcpuEvents::default();
         self.nmi_pending = 0;
         self.nmi_masked = false;
+        self.smi_pending = false;
+        self.smm_in_nmi = false;
         self.irq_pending = None;
         self.pending = Pending::None;
     }
@@ -369,6 +381,7 @@ impl XState {
             let n = self.now();
             return apic::with(vm, self.id as usize, |l| l.msr_read(idx, n)).unwrap().map_err(|_| ());
         }
+        if idx == uapi::MSR_SMBASE && host && smm::on() { return Ok(self.smbase as u64); }
         match if host { self.msrs.read_host(idx, &self.mf) } else { self.msrs.read(idx, &self.mf) } {
             // Under passthrough the MSR store is stale: the live value is the one read back at the last exit.
             Ok(_) if idx == msr::MSR_SPEC_CTRL && self.hw.0.spec_pass => return Ok(self.hw.0.spec_ctrl),
@@ -410,6 +423,7 @@ impl XState {
                 Err(_) => Err(()),
             };
         }
+        if idx == uapi::MSR_SMBASE && host && smm::on() { self.smbase = val as u32; return Ok(()); }
         match self.msrs.write(idx, val, host, &self.mf) {
             Ok(Effect::Ibpb) => { if kenv::x86::caps().map_or(false, |c| c.ibpb) { unsafe { core::arch::asm!("wrmsr", in("ecx") 0x49u32, in("eax") 1u32, in("edx") 0u32, options(nomem, nostack)); } } return Ok(()); }
             Ok(Effect::None) => {

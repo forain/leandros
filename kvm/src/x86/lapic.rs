@@ -407,6 +407,9 @@ impl Lapic {
     }
     pub fn nmi_pending(&self) -> u8 { self.nmi_pending }
     pub fn take_smi(&mut self) -> bool { core::mem::take(&mut self.smi_pending) }
+    /// An INIT that waits: a vCPU in SMM takes it after RSM.
+    pub fn init_latched(&self) -> bool { self.init_pending }
+    pub fn set_init_latched(&mut self, on: bool) { self.init_pending = on; }
     /// Consume a pending INIT: performs the INIT reset and returns true.
     pub fn take_init(&mut self) -> bool {
         if !self.init_pending { return false; }

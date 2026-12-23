@@ -85,6 +85,7 @@ fn post_save(st: &mut XState, run: *mut KvmRun) {
         (*run).if_flag = (s.rflags >> 9 & 1) as u8;
         (*run).cr8 = (c.int_ctl & int_ctl::V_TPR_MASK) as u64;
         (*run).apic_base = st.apic_base;
+        (*run).flags = if st.smm { super::uapi::KVM_RUN_X86_SMM } else { 0 };
     }
 }
 
@@ -112,8 +113,8 @@ fn complete_pending(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmR
             } else { unsafe { u64::from_le_bytes((*run).exit.mmio.data) } };
             let mut regs = st.emul_regs();
             let cfg = st.walk_cfg(st.maxphys());
-            let mut mem = VmMem { vm, v };
-            let isio = |gpa: u64| is_mmio(vm, gpa);
+            let mut mem = VmMem { vm: smm::space(vm, v.id), v };
+            let isio = |gpa: u64| is_mmio(smm::space(vm, v.id), gpa);
             let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
             let o = emul.resume(&mut regs, &mut env, data);
             match finish_emul(vm, st, run, v, emul, regs, o) { Flow::Resume => None, Flow::User(r) => Some(r) }
@@ -138,8 +139,8 @@ fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, m
             }
             Outcome::Io(req) if req.write && vm.try_ioeventfd_bus(req.pio, req.addr, req.size as u32, req.data) => {
                 let cfg = st.walk_cfg(st.maxphys());
-                let mut mem = VmMem { vm, v };
-                let isio = |gpa: u64| is_mmio(vm, gpa);
+                let mut mem = VmMem { vm: smm::space(vm, v.id), v };
+                let isio = |gpa: u64| is_mmio(smm::space(vm, v.id), gpa);
                 let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
                 o = emul.resume(&mut regs, &mut env, 0);
                 budget.served(&req);
@@ -147,16 +148,16 @@ fn finish_emul(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun, v: &Arc<Vcpu>, m
             Outcome::Io(req) if !req.pio && apic_mmio(vm, st, req.addr) => {
                 let data = apic_mmio_access(vm, st, &req);
                 let cfg = st.walk_cfg(st.maxphys());
-                let mut mem = VmMem { vm, v };
-                let isio = |gpa: u64| is_mmio(vm, gpa);
+                let mut mem = VmMem { vm: smm::space(vm, v.id), v };
+                let isio = |gpa: u64| is_mmio(smm::space(vm, v.id), gpa);
                 let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
                 o = emul.resume(&mut regs, &mut env, data);
                 budget.served(&req);
             }
             Outcome::Io(req) if chip_access(vm, st, &req).map(|d| served = d).is_some() => {
                 let cfg = st.walk_cfg(st.maxphys());
-                let mut mem = VmMem { vm, v };
-                let isio = |gpa: u64| is_mmio(vm, gpa);
+                let mut mem = VmMem { vm: smm::space(vm, v.id), v };
+                let isio = |gpa: u64| is_mmio(smm::space(vm, v.id), gpa);
                 let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
                 o = emul.resume(&mut regs, &mut env, served);
                 budget.served(&req);
@@ -319,6 +320,14 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, tota
                 Prep::Block(d) => { block_until(v, d, run); continue; }
             }
         }
+        if st.smi_pending && !st.smm {
+            if st.ev.exception.injected == 0 && st.ev.interrupt.injected == 0 && st.ev.nmi.injected == 0 {
+                if !smm::enter(vm, v, st) { return shutdown(vm, st, run); }
+            } else {
+                // First the event that is on its way: out of the guest again right behind it.
+                deadline = Some(kenv::monotonic_ns());
+            }
+        }
         super::time::pv_update(vm, v, st);
         prepare_entry(vm, st, run);
         v.guest_cpu.store(unsafe { kenv::cpu_id() }, Ordering::Relaxed);
@@ -329,13 +338,14 @@ fn run_loop(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, tota
         let mut ran = false;
         let mut err = None;
         if !abort_now() {
-            if vm.flush_enter(v.id as usize) { st.hw.0.flush = true; }
+            let space = smm::space(vm, v.id);
+            if space.flush_enter(v.id as usize) { st.hw.0.flush = true; }
             // LAPIC timer: a host one-shot at the guest deadline forces the VMEXIT (INTR) that lets the loop deliver it.
             if let Some(d) = deadline { kenv::x86::arm_deadline(d); }
             // The same check runs again inside svm::run after CLGI: a kick IPI landing after the check above is either seen
             // there or stays pending behind GIF and exits the guest at once (no wait for the next host tick).
             match unsafe { kenv::x86::run(&mut st.hw.0, false, Some(&abort_now)) } { Ok(o) => ran = !o.aborted, Err(e) => err = Some(e) }
-            vm.flush_exit(v.id as usize);
+            space.flush_exit(v.id as usize);
         }
         kenv::set_vcpu_in_guest(false);
         v.in_guest.store(false, Ordering::SeqCst);
@@ -377,18 +387,18 @@ fn apic_prepare(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState) -> Prep {
     let id = v.id as usize;
     let n = st.now();
     let tick = apic::pit_poll(vm, id, n.ns);
-    let (init, sipi, nmis, dl) = apic::with(vm, id, |l| {
+    let smm = st.smm;
+    let (init, sipi, nmis, smi, dl) = apic::with(vm, id, |l| {
         l.poll_timer(n);
-        let init = l.take_init();
+        // In SMM an INIT waits for RSM.
+        let init = !smm && l.take_init();
         let sipi = l.take_sipi();
         let mut nm = 0u32;
         while l.take_nmi() { nm += 1; }
-        l.take_smi();
-        (init, sipi, nm, l.timer_deadline())
+        (init, sipi, nm, l.take_smi(), l.timer_deadline())
     }).unwrap();
     if init {
-        let root = vm.s2.lock().root_pa();
-        st.reset_vmcb(root);
+        smm::reset(vm, st);
         st.mp_state = KVM_MP_STATE_INIT_RECEIVED;
         st.halted = false;
         st.apic_base = apic::with(vm, id, |l| l.base()).unwrap();
@@ -402,13 +412,14 @@ fn apic_prepare(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState) -> Prep {
         st.hw.0.flush = true;
     }
     st.nmi_pending = (st.nmi_pending + nmis).min(2);
+    st.smi_pending |= smi && smm::on();
     if matches!(st.mp_state, KVM_MP_STATE_UNINITIALIZED | KVM_MP_STATE_INIT_RECEIVED) { return Prep::Block(tick.unwrap_or(u64::MAX)); }
     let dl_ns = dl.map(|d| apic::deadline_ns(d, n, st.rate_khz())).into_iter().chain(tick).min();
     if st.halted {
         let (rflags, shadow) = { let s = &st.vmcb().save; (s.rflags, st.vmcb().control.int_state & 1 != 0) };
         let can_irq = rflags & (1 << 9) != 0 && !shadow;
         let pend = next_irq(vm, id).is_some() || st.irq_pending.is_some();
-        if st.nmi_pending > 0 || (pend && can_irq) { st.halted = false; } else { return Prep::Block(dl_ns.unwrap_or(u64::MAX)); }
+        if (st.nmi_pending > 0 && !st.nmi_masked) || (st.smi_pending && !st.smm) || (pend && can_irq) { st.halted = false; } else { return Prep::Block(dl_ns.unwrap_or(u64::MAX)); }
     }
     Prep::Go(dl_ns)
 }
@@ -443,11 +454,11 @@ fn simple_len(b: &[u8]) -> Option<u64> {
 }
 
 /// Without NRIP save (TCG): compute NEXT_RIP for the instruction that caused the intercept.
-fn fix_next_rip(vm: &Vm, v: &Vcpu, st: &mut XState) {
+fn fix_next_rip(vm: &Arc<Vm>, v: &Vcpu, st: &mut XState) {
     let regs = st.emul_regs();
     let cfg = st.walk_cfg(st.maxphys());
     let lin = if regs.mode == CpuMode::Long { regs.rip } else { regs.seg_base[1].wrapping_add(regs.rip) & 0xffff_ffff };
-    let mut mem = VmMem { vm, v };
+    let mut mem = VmMem { vm: smm::space(vm, v.id), v };
     let mut buf = [0u8; 15];
     let mut have = 0;
     while have < 15 {
@@ -496,7 +507,7 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
             }
             Flow::Resume
         }
-        xc::NPF => match vm.npf(Some(v), i1, i2) {
+        xc::NPF => match smm::space(vm, v.id).npf(Some(v), i1, i2) {
             Ok(()) => Flow::Resume,
             Err(memslot::FaultErr::NoSlot) | Err(memslot::FaultErr::ReadOnly) => emulate(vm, v, st, run),
             Err(_) => internal_error(run, SUBERR_EMULATION, &[code, i1, i2, 0xbad]),
@@ -524,11 +535,11 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
             }
             Flow::Resume
         }
-        xc::SHUTDOWN => {
-            let root = vm.s2.lock().root_pa();
-            st.reset_vmcb(root);
-            unsafe { set_exit(run, kx::KVM_EXIT_SHUTDOWN); }
-            Flow::User(0)
+        xc::SHUTDOWN => Flow::User(shutdown(vm, st, run)),
+        // Only intercepted with SMM on. Outside of it the instruction does not exist.
+        xc::RSM => {
+            if !st.smm { st.queue_exception(6, None); return Flow::Resume; }
+            if smm::leave(vm, v, st) { Flow::Resume } else { Flow::User(shutdown(vm, st, run)) }
         }
         xc::VMMCALL => { st.set_gpr(0, 0u64.wrapping_sub(KVM_ENOSYS)); advance(st); Flow::Resume }
         xc::PAUSE => {
@@ -559,6 +570,12 @@ fn handle_exit(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -
         }
         _ => internal_error(run, SUBERR_EMULATION, &[code, i1, i2, st.vmcb().save.rip]),
     }
+}
+
+fn shutdown(vm: &Arc<Vm>, st: &mut XState, run: *mut KvmRun) -> isize {
+    smm::reset(vm, st);
+    unsafe { set_exit(run, kx::KVM_EXIT_SHUTDOWN); }
+    0
 }
 
 fn msr_gp(st: &mut XState, idx: u32, write: bool) {
@@ -602,7 +619,7 @@ fn handle_io(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun, i1:
 fn emulate(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -> Flow {
     let regs = st.emul_regs();
     let cfg = st.walk_cfg(st.maxphys());
-    let mut mem = VmMem { vm, v };
+    let mut mem = VmMem { vm: smm::space(vm, v.id), v };
     let assist: Option<[u8; 15]> = {
         let c = &st.vmcb().control;
         if c.insn_len > 0 && c.insn_len <= 15 && kenv::x86::caps().map_or(false, |c| c.decode_assists) { Some(c.insn_bytes) } else { None }
@@ -625,7 +642,7 @@ fn emulate(vm: &Arc<Vm>, v: &Arc<Vcpu>, st: &mut XState, run: *mut KvmRun) -> Fl
         }
     };
     let mut regs = regs;
-    let isio = |gpa: u64| is_mmio(vm, gpa);
+    let isio = |gpa: u64| is_mmio(smm::space(vm, v.id), gpa);
     let mut env = WalkEnv { mem: &mut mem, cfg, is_mmio: &isio };
     // Restart (a batch of a long REP is done) goes back into the guest, not round here.
     let o = em.run(&mut regs, &mut env);

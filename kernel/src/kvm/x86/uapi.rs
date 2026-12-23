@@ -29,6 +29,13 @@ pub const KVM_GET_VCPU_EVENTS: usize = 0x8040ae9f;
 pub const KVM_SET_VCPU_EVENTS: usize = 0x4040aea0;
 pub const KVM_INTERRUPT: usize = 0x4004ae86;
 pub const KVM_NMI: usize = 0xae9a;
+pub const KVM_SMI: usize = 0xaeb7;
+pub const KVM_CAP_X86_SMM: usize = 117;
+pub const KVM_CAP_MULTI_ADDRESS_SPACE: usize = 118;
+/// `kvm_run.flags`: the vCPU is in SMM.
+pub const KVM_RUN_X86_SMM: u16 = 1;
+/// For the VMM only.
+pub const MSR_SMBASE: u32 = 0x9e;
 pub const KVM_SET_VAPIC_ADDR: usize = 0x4008ae93;
 pub const KVM_X86_SETUP_MCE: usize = 0x4008ae9c;
 pub const KVM_X86_SET_MCE: usize = 0x4040ae9e;

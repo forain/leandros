@@ -163,9 +163,24 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
     let max = archm::ipa_max_bits();
     let want = match (arg & 0xff) as u32 { 0 => 40u32.min(max), b => b };
     if want < 32 || want > max { return -22; }
-    let (Some(as_root), Some(as_id)) = (kenv::as_root(), kenv::as_id()) else { return -22 };
-    let s2 = match Stage2::new(KFrames, want) { Ok(s) => s, Err((_, _)) => return -12 };
-    let arch = archm::VmArch::new(&s2);
+    // x86 with SMM: the second address space first, the VM owns it.
+    #[cfg(target_arch = "x86_64")]
+    let smm = if archm::smm::on() { match new_vm(pid, want, None) { Ok(v) => Some(v), Err(e) => return e } } else { None };
+    #[cfg(not(target_arch = "x86_64"))]
+    let smm = None;
+    match new_vm(pid, want, smm) { Ok(vm) => install(pid, K_VM, vm.id, Obj::Vm(vm)), Err(e) => e }
+}
+
+/// A VM on the list, without an fd.
+fn new_vm(pid: u32, want: u32, smm: Option<Arc<Vm>>) -> Result<Arc<Vm>, isize> {
+    let (Some(as_root), Some(as_id)) = (kenv::as_root(), kenv::as_id()) else { return Err(-22) };
+    let s2 = match Stage2::new(KFrames, want) { Ok(s) => s, Err((_, _)) => return Err(-12) };
+    #[allow(unused_mut)]
+    let mut arch = archm::VmArch::new(&s2);
+    #[cfg(target_arch = "x86_64")]
+    { arch.smm = smm; }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = smm;
     let id = next_serial();
     let vm = Arc::new(Vm {
         id, tgid: kenv::tgid_of(pid), as_root, as_id, ipa_bits: want,
@@ -174,8 +189,8 @@ pub(super) fn create(pid: u32, arg: usize) -> isize {
         ioevents: Mutex::new(Vec::new()), irqfds: super::irqfd::new_table(), routes: Mutex::new(::kvm::irqfd::Routes::new()), vgic_dev: AtomicU32::new(0), vgic: Mutex::new(None),
     });
     NVMS.fetch_add(1, Ordering::AcqRel);
-    if !list_vm(&vm) { return -12; }
-    install(pid, K_VM, id, Obj::Vm(vm))
+    if !list_vm(&vm) { return Err(-12); }
+    Ok(vm)
 }
 
 impl Vm {
