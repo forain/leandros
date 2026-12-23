@@ -405,7 +405,7 @@ pub fn open(pid: u32, path: &[u8], flags: u32) -> Open {
         None => Open::Err(if flags & O_CREAT != 0 { -13 } else { -2 }),
         Some(_) if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) => Open::Err(-17),
         Some(Node::Static(d)) => if wr { Open::Err(-13) } else { { let mut t = Text::new(); t.extend_from_slice(d); Open::Read(CgKey::of(0), t) } },
-        Some(Node::Dir(cg)) => if wr { Open::Err(-21) } else { Open::Dir(key) },
+        Some(Node::Dir(_)) => if wr { Open::Err(-21) } else { Open::Dir(key) },
         Some(Node::File(cg, f)) => {
             if !wr {
                 if f == F::Kill { return Open::Err(-22); }
