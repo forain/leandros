@@ -12958,6 +12958,24 @@ pub const PROC_PID_ENTRIES: &[(&[u8], u8, u32, bool)] = &[
     (b"loginuid", 8, 0o644, true), (b"sessionid", 8, 0o444, true),
     (b"exe", 10, 0o777, true), (b"cwd", 10, 0o777, true), (b"root", 10, 0o777, true),
 ];
+/// Why [`mode_allows`] refuses a write: a text of /proc has an errno of its own when the descriptor is open for writing.
+fn no_write_errno(kind: &VnodeKind, flags: u32) -> i32 {
+    match kind {
+        VnodeKind::TmpFile { idx, .. } if flags & O_PATH == 0 && matches!(flags & 3, O_WRONLY | O_RDWR) => proc_write_errno(*idx),
+        _ => -9,
+    }
+}
+/// A write to a text of /proc that takes none, through a descriptor open for writing: EINVAL for a file of a process
+/// (`gen_proc_self_file`), EIO for one of the system, as on Linux. EBADF for what is no such text.
+fn proc_write_errno(idx: usize) -> i32 {
+    let tmp = TMP_FILES.lock();
+    match tmp[idx].snap() {
+        Snap::Proc => match tmp[idx].path().strip_prefix(b"/tmp/.proc_") { Some(n) if n == b"cmdline" || n.first().is_some_and(|c| c.is_ascii_digit()) => -22, _ => -5 },
+        Snap::System => -5,
+        _ => -9,
+    }
+}
+
 /// The `i`-th row of [`PROC_PID_ENTRIES`] visible in a process directory (`with_task`) or a thread directory.
 pub fn proc_pid_entry(i: usize, with_task: bool) -> Option<(&'static [u8], u8, u32)> {
     PROC_PID_ENTRIES.iter().filter(|e| e.3 || with_task).nth(i).map(|e| (e.0, e.1, e.2))
@@ -15032,7 +15050,11 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
     if count == 0 { return val_reply(0); }
     let (mut tbls, mut own) = (TblSlot::new(), None);
     let Some(ent) = entry_of(pid, fd, h, &mut tbls, &mut own) else { return err_reply(-9) };
-    if !mode_allows(&ent.kind, ent.flags, true) { return err_reply(-9); }
+    if !mode_allows(&ent.kind, ent.flags, true) {
+        let (kind, flags) = (ent.kind, ent.flags);
+        drop(tbls);
+        return err_reply(no_write_errno(&kind, flags));
+    }
     let buf = buf_ptr as *const u8;
     match &mut ent.kind {
         VnodeKind::DevFull => err_reply(-28), // ENOSPC
@@ -15117,8 +15139,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
             match snap {
                 Snap::No => {}
                 Snap::Set(w) => return snap_write(pid, idx, w, buf, count),
-                Snap::Proc => return err_reply(-22),
-                Snap::System => return err_reply(-5),
+                Snap::Proc | Snap::System => return err_reply(proc_write_errno(idx)),
                 Snap::Cgroup(_) => return err_reply(-9),
             }
             // RLIMIT_FSIZE (RUN_QUEUE: before the tmpfs locks).
