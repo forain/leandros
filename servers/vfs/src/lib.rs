@@ -11027,6 +11027,14 @@ fn gen_asfree(pid: u32, write: bool) -> Option<VnodeKind> {
     snap_writable(pid, b"/tmp/.proc_asfree", SnapSet::AsFree, s.as_bytes())
 }
 
+/// `/proc/leandros_killunwind` (`sched::killunwind`); writing needs CAP_SYS_ADMIN in the initial user namespace.
+fn gen_killunwind(pid: u32, write: bool) -> Option<VnodeKind> {
+    let mut s = Text::new();
+    sched::killunwind::render(&mut s);
+    if !write { return proc_snapshot(b"/tmp/.proc_killunwind", s.at(0), false); }
+    snap_writable(pid, b"/tmp/.proc_killunwind", SnapSet::KillUnwind, s.at(0))
+}
+
 /// `/proc/syscall_trace_pid`: reads the
 /// traced thread group (0 = off), a write of a tgid starts `[SCTRACE]` logging
 /// of that group's path-taking syscalls, 0 stops it (CAP_SYS_ADMIN, initial ns).
@@ -11945,7 +11953,7 @@ fn snap_right(w: SnapSet, who: &sched::ns::Opener) -> bool {
         SnapSet::Oom(t, _) | SnapSet::LoginUid(t) => who.capable(0, CAP_DAC_OVERRIDE) || sched::cred::proc_owner_or_self(who.target(), who.fsuid(), t),
         SnapSet::Cgroup(_) => true, // at a write only (a reopen is a new open): `cgroupfs::write` asks once it knows that the cgroup still exists
         SnapSet::NsMap(_) => true, // `sched::ns::write_map` has rules of its own for both
-        SnapSet::Hvs | SnapSet::DrmHold | SnapSet::Timer | SnapSet::AsFree | SnapSet::CallTrace => who.capable(0, SYS_ADMIN),
+        SnapSet::Hvs | SnapSet::DrmHold | SnapSet::Timer | SnapSet::AsFree | SnapSet::KillUnwind | SnapSet::CallTrace => who.capable(0, SYS_ADMIN),
     }
 }
 
@@ -12028,6 +12036,7 @@ fn snap_write(pid: u32, idx: usize, w: SnapSet, buf: *const u8, count: usize) ->
             -22
         }
         SnapSet::AsFree => core::str::from_utf8(data).map_or(-22, |t| sched::asfree::control(t) as isize),
+        SnapSet::KillUnwind => core::str::from_utf8(data).map_or(-22, |t| sched::killunwind::control(t) as isize),
         SnapSet::CallTrace => match snap_num(s) {
             None => -22,
             Some(v) if v != 0 && sched::proc_stat_of(v).is_none() => -3, // ESRCH
@@ -12517,7 +12526,7 @@ fn gen_proc_self_file(reader: u32, pid: u32, path: &[u8]) -> Option<VnodeKind> {
 /// and what a `/proc/<pid>` directory lists. `/proc/<pid>/fd` is served too
 /// (`proc_pid_fd_dir`); the rest of `/proc/<pid>/` is still `/proc/self/`-only.
 /// Synthesized at open (see handle_open) and not in RAMFS: stat must know them.
-const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
+const PROC_DIAG_FILES: &[&[u8]] = &[b"/proc/sysstat", b"/proc/kmemstat", b"/proc/kobjcount", b"/proc/wakestat", b"/proc/leandros_timer", b"/proc/leandros_asfree", b"/proc/leandros_killunwind", b"/proc/syscall_trace_pid", b"/proc/leandros_sd",
                                      b"/proc/vtstat", b"/proc/vtgrid", b"/proc/pollfds", b"/proc/rqhold", b"/proc/pcsample",
                                      b"/proc/lockstat", b"/proc/lockdep", b"/proc/kstackstat", b"/proc/i915", b"/proc/nvme", b"/proc/cpufreq", b"/proc/cpuidle", b"/proc/thermal",
                                      b"/proc/pcache", b"/proc/leandros_shrink", b"/proc/vmstat", b"/proc/sys/vm/drop_caches", b"/proc/f2fsstat", b"/proc/f2fsdropcache", b"/proc/epollstat", b"/proc/pcipm", b"/proc/klog", b"/proc/klog_ram", b"/proc/modules", b"/proc/filesystems", b"/proc/kmod_buildid", b"/proc/kmod_initrd", b"/proc/tryboot", b"/proc/mntselftest", b"/proc/cgroups", b"/proc/drm/fence_stats", b"/proc/drm/fence_hold", b"/proc/leandros_hvs", b"/proc/v3d_headless", b"/proc/v3d_headless_fb"];
@@ -13553,6 +13562,12 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Open
             // dropped is refused); an unknown pid is refused too.
             if !sched::caps::pid_capable_in(pid, 0, 21) { return err_reply(-13); }
             match gen_asfree(pid, flags & 0o3 != 0) {
+                Some(v) => v,
+                None    => return err_reply(-23),
+            }
+        } else if lookup_path == b"/proc/leandros_killunwind" {
+            if flags & 0o3 != 0 && !sched::caps::pid_capable_in(pid, 0, 21) { return err_reply(-13); }
+            match gen_killunwind(pid, flags & 0o3 != 0) {
                 Some(v) => v,
                 None    => return err_reply(-23),
             }

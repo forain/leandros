@@ -684,6 +684,11 @@ pub struct Task {
     /// (see `sched::claim_group_exit`). A leader that is gone means the same
     /// thing as a foreign owner: the group is dying, just exit.
     pub group_exit_owner: Pid,
+    /// Leader only: `monotonic_ns` when the group began to end with every thread running its own exit (`killunwind`), 0 while it
+    /// lives, is exec'ing or is ended by the owner's loop.
+    pub group_dying: u64,
+    /// The process's exit code, valid while `group_dying` is set.
+    pub group_exit_code: i32,
     /// Marked Zombie by a sibling's group kill while it was on a CPU (lane
     /// loginhang). The dispatch loop reaps such a thread when it switches out
     /// â unless it has meanwhile taken a sleeping kernel lock, in which case
@@ -1035,6 +1040,8 @@ impl Task {
             stop_reported: false,
             cont_pending: false,
             group_exit_owner: 0,
+            group_dying: 0,
+            group_exit_code: 0,
             group_killed: false,
             mm_released: false,
             notice_deferred: false,
@@ -1341,6 +1348,8 @@ impl Task {
         core::ptr::write_volatile(cont_pending_ptr, false);
         let group_exit_owner_ptr = (dest as usize + core::mem::offset_of!(Task, group_exit_owner)) as *mut Pid;
         core::ptr::write_volatile(group_exit_owner_ptr, 0);
+        core::ptr::write_volatile((dest as usize + core::mem::offset_of!(Task, group_dying)) as *mut u64, 0);
+        core::ptr::write_volatile((dest as usize + core::mem::offset_of!(Task, group_exit_code)) as *mut i32, 0);
         let group_killed_ptr = (dest as usize + core::mem::offset_of!(Task, group_killed)) as *mut bool;
         core::ptr::write_volatile(group_killed_ptr, false);
         let mm_released_ptr = (dest as usize + core::mem::offset_of!(Task, mm_released)) as *mut bool;
@@ -1501,6 +1510,8 @@ impl Task {
             stop_reported: false,
             cont_pending: false,
             group_exit_owner: 0,
+            group_dying: 0,
+            group_exit_code: 0,
             group_killed: false,
             mm_released: false,
             notice_deferred: false,

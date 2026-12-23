@@ -372,6 +372,11 @@ impl RunQueue {
     #[inline]
     pub fn thread_slots(&self, tgid: Pid) -> RingWalk { self.walk(RingKind::Thread, tgid) }
 
+    /// The rest of a [`Self::thread_slots`] walk, from slot `i` on, which must
+    /// hold a thread of the group.
+    #[inline]
+    pub fn thread_slots_from(&self, i: usize) -> RingWalk { RingWalk { kind: RingKind::Thread, at: Some(i) } }
+
     /// Slots of the child processes of `tgid`, oldest first, whichever of its
     /// threads forked them.
     #[inline]
@@ -922,6 +927,26 @@ impl RunQueue {
         }
     }
 
+    /// Is thread group `tgid` ending with every thread running its own exit (`killunwind`)?
+    #[inline]
+    pub fn group_dying(&self, tgid: Pid) -> bool { self.find_pid(tgid).map_or(false, |l| l.group_dying != 0) }
+
+    /// The task in `idx` has just been marked Blocked on `port` by itself. If its process was killed after the wait looked for a
+    /// kill, the wake of the kill came too early: this sleep returns at once, as `schedule()` does on Linux for a sleeper with a
+    /// signal. Until the task has been told of the kill (`killunwind::note_looked`), and at most `KILL_WAKES` times, or a wait
+    /// that never looks would spin. The sleeping locks are left out: they look after their prepare step, or not at all.
+    fn end_wait_if_dying(&mut self, idx: usize, port: u32) {
+        const KILL_WAKES: u8 = 16;
+        if !crate::killunwind::on() || port == crate::KWAIT_CHANNEL { return; }
+        let Some(t) = self.get(idx) else { return };
+        if t.exiting || t.sig_hint.load(Ordering::Relaxed) == 0 || !self.group_dying(t.tgid) { return; }
+        let seen = &crate::slot::SCHED[idx].kill_seen;
+        let n = seen.load(Ordering::Relaxed);
+        if n >= KILL_WAKES { return; }
+        seen.store(n + 1, Ordering::Relaxed);
+        if let Some(t) = self.get_mut(idx) { t.set_state(TaskState::Ready); }
+    }
+
     /// Block the task with `pid`, recording the port it is waiting on.
     pub fn block_on_port(&mut self, pid: Pid, port: u32) {
         // IPC/generic waiters are woken by an untagged `unblock_port`; register
@@ -955,6 +980,7 @@ impl RunQueue {
             task.poll_nfp      = 0;
             task.poll_nx       = 0;
         }
+        self.end_wait_if_dying(idx, port);
     }
 
     /// `block_on_port_until` with the exact-key refinement of `mask` (see
@@ -998,6 +1024,7 @@ impl RunQueue {
             self.pk_kb[idx] = 0;
         }
         self.wx_sync(idx);
+        self.end_wait_if_dying(idx, port);
     }
 
     /// Start listening (see `crate::poll_listen_begin`); returns the new id.
@@ -1177,6 +1204,7 @@ impl RunQueue {
             t.poll_nx       = t.listen.nx;
             t.listen.parked = true;
         }
+        self.end_wait_if_dying(idx, port);
         crate::ListenPark::Parked
     }
 

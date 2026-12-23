@@ -945,6 +945,8 @@ fn perm_wait(inst: u32, id: u32) -> i32 {
         if now >= deadline { perm_drop(inst, id); return 0; }
         sched::block_on_poll_prepare_tag(deadline, &sched::PollTag::keyed(&[k], 0));
         if let Some(v) = perm_poll(inst, id) { sched::block_on_poll_cancel(); return v; }
+        // Only a kill ends the wait early, as on Linux.
+        if sched::signal::fatal_signal_pending() { sched::block_on_poll_cancel(); perm_drop(inst, id); return -4; }
         sched::block_on_poll_commit();
     }
 }

@@ -144,6 +144,14 @@ pub struct SchedSlot {
     pub w_base: AtomicU32,
     /// Sleeping locks the task holds or is queued for, and its `must_finish_begin` sections (`ksync::klocks_held`).
     pub klocks: AtomicU32,
+    /// The task is in the part of a page fault that may sleep with something in hand (`killunwind::FaultMark`). Written by the
+    /// task alone.
+    pub in_fault: core::sync::atomic::AtomicBool,
+    /// Sleeps of the task that returned at once since its group began to end, `u8::MAX` once it has been told of the kill
+    /// (`RunQueue::end_wait_if_dying`). Under TASKS.
+    pub kill_seen: AtomicU8,
+    /// `wake_group` has woken the task for the end of its group. Under TASKS.
+    pub kill_woken: core::sync::atomic::AtomicBool,
     /// Block-device reads this thread issued (`note_block_read`): what tells
     /// a major fault from a page-cache hit.
     pub io_rd: AtomicU64,
@@ -585,6 +593,9 @@ pub(crate) fn on_insert(idx: usize, t: &mut Task) {
     s.klocks.store(0, Ordering::Relaxed);
     s.w_base.store(t.weight.max(1), Ordering::Relaxed);
     s.weight.store(crate::cgweight::effective(t.weight, t.cgroup), Ordering::Relaxed);
+    s.in_fault.store(false, Ordering::Relaxed);
+    s.kill_seen.store(0, Ordering::Relaxed);
+    s.kill_woken.store(false, Ordering::Relaxed);
     s.vr.store(0, Ordering::Relaxed);
     s.vd.store(0, Ordering::Relaxed);
     s.cpu_ns.store(0, Ordering::Relaxed);

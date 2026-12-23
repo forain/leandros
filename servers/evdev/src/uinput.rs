@@ -311,6 +311,7 @@ fn submit(dev: usize, kind: u16, new: &[u8; FF_EFFECT_SZ], old: &[u8; FF_EFFECT_
             Ok(true) => break,
             Ok(false) => {
                 if unsafe { arch_monotonic_ns() } - start > FF_TIMEOUT_NS { return -110; }
+                if sched::signal::fatal_signal_pending() { return -4; }
                 sched::yield_now("uinput-ff");
             }
         }
@@ -327,9 +328,10 @@ fn submit(dev: usize, kind: u16, new: &[u8; FF_EFFECT_SZ], old: &[u8; FF_EFFECT_
             Err(e) => return e,
             Ok(Some(v)) => return v,
             Ok(None) => {
-                if unsafe { arch_monotonic_ns() } - start > FF_TIMEOUT_NS {
+                let killed = sched::signal::fatal_signal_pending();
+                if killed || unsafe { arch_monotonic_ns() } - start > FF_TIMEOUT_NS {
                     with_ctxs(|cs| if let Some(c) = find_dev(cs, dev) { if c.req_id == rid { c.req_state = 0; } });
-                    return -110;
+                    return if killed { -4 } else { -110 };
                 }
                 sched::yield_now("uinput-ff");
             }

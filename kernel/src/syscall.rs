@@ -2587,7 +2587,7 @@ fn dispatch_inner(
 
         // ── exec / fork ───────────────────────────────────────────────────────
         EXECVE  => {
-            let res = sys_execve(a0, a1, a2);
+            let res = execve_ended(sys_execve(a0, a1, a2));
             // ENOENT is a routine PATH-search probe (every Rust/libc PATH
             // lookup tries /usr/bin before /bin) — the caller reports it.
             // Linux prints nothing for a failed execve; only surface the
@@ -2599,7 +2599,7 @@ fn dispatch_inner(
             }
             res
         }
-        EXECVEAT => sys_execveat(a0, a1, a2, a3, a4),
+        EXECVEAT => execve_ended(sys_execveat(a0, a1, a2, a3, a4)),
         CLONE   => sys_clone_or_fork(a0, a1, a2, a3, a4, frame_ptr),
         CLONE3  => sys_clone3(a0, a1, frame_ptr),
         #[cfg(not(target_arch = "aarch64"))]
@@ -8104,6 +8104,16 @@ fn jail_relative(p: &[u8]) -> alloc::vec::Vec<u8> {
     p.to_vec()
 }
 
+/// `sys_execve_kp`: the process was ended by another thread before the point of no return. Not an errno.
+const EXEC_LOST: isize = isize::MIN;
+
+/// The end of an exec: with [`EXEC_LOST`] the process dies here, where the new image and the arguments are given back.
+#[inline]
+fn execve_ended(res: isize) -> isize {
+    if res == EXEC_LOST { sched::exec_lost(); }
+    res
+}
+
 fn sys_execve(path_ptr: usize, argv_ptr: usize, envp_ptr: usize) -> isize {
     // Resolve against the cwd through the shared helper, so `./prog` and
     // `prog` name the same file execve sees as every other path syscall.
@@ -8940,7 +8950,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     sched::prof::stamp(56);
     let old_tid = current_pid();
     vfs::sysvipc::sem::exec_begin();
-    sched::dethread_current_group();
+    // False: the process is dying. `execve_ended` ends it once this frame is gone, and its end finds the semaphores' entry.
+    if !sched::dethread_current_group() { return EXEC_LOST; }
     vfs::sysvipc::sem::exec_end(old_tid);
     // A table of the caller's own is named by its tid, which may be a new one now.
     let my_tid = current_pid();

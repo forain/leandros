@@ -786,7 +786,8 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
 /// address space: the child exec'd or exited (`vfork_complete` / the exit
 /// paths wake VFORK_WAIT_CHANNEL). Three-phase so a release that lands
 /// between the check and the park is not lost. Signals do not interrupt this
-/// wait — Linux holds them too while the child borrows the address space.
+/// wait — Linux holds them too while the child borrows the address space —
+/// but a kill does (`TASK_KILLABLE`): the space lives on with the child.
 fn vfork_wait(child_pid: u32) {
     let pending = |child_pid| {
         let rq = super::RUN_QUEUE.lock();
@@ -797,7 +798,7 @@ fn vfork_wait(child_pid: u32) {
     };
     while pending(child_pid) {
         super::block_on_port_prepare(super::VFORK_WAIT_CHANNEL);
-        if !pending(child_pid) { super::block_on_port_cancel(); break; }
+        if !pending(child_pid) || (!super::current_sig_quiet() && super::signal::fatal_signal_pending()) { super::block_on_port_cancel(); break; }
         super::block_on_port_commit();
     }
 }

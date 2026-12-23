@@ -79,6 +79,9 @@ pub(crate) fn default_terminates(sig: u32) -> bool {
     bit & (SIGDFL_IGNORE | SIGDFL_STOP) == 0
 }
 
+/// Linux `SIG_KERNEL_COREDUMP_MASK`: QUIT ILL TRAP ABRT BUS FPE SEGV XCPU XFSZ SYS.
+pub(crate) const SIG_COREDUMP: u64 = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 10 | 1 << 23 | 1 << 24 | 1 << 30;
+
 // Signal numbers used for default-terminate calculation.
 const SIGBUS:  u32 = 7;
 const SIGSEGV: u32 = 11;
@@ -144,6 +147,7 @@ pub fn stop_or_exit_pending() -> bool {
     if pid == 0 || super::current_sig_quiet() { return false; }
     let rq = super::RUN_QUEUE.lock();
     let Some(t) = rq.find_pid(pid) else { return false };
+    if super::killunwind::past_signals(t) { return false; }
     t.stop_pending || rq.find_pid(t.tgid).map_or(false, |l| l.group_exit_owner != 0 && l.group_exit_owner != pid)
 }
 
@@ -161,6 +165,7 @@ pub fn stop_or_exit_pending() -> bool {
 //   || T.signal_pending & !T.signal_mask != 0
 //   || leader.shared_signal_pending & !T.signal_mask != 0
 //   || leader.group_exit_owner not in {0, T.pid}   (all of it `group_exiting_locked`)
+//   || leader.group_dying != 0   (every thread, the owner too: `killunwind`)
 // Dispositions are deliberately not part of it (a pending SIG_IGN'd signal
 // still has to be dequeued), so `sigaction` needs no hint update.
 //
@@ -203,6 +208,8 @@ pub(crate) fn sig_work_locked(rq: &super::runqueue::RunQueue, pid: super::task::
         Some(l) => {
             (l.shared_signal_pending & !blocked) != 0
                 || (l.group_exit_owner != 0 && l.group_exit_owner != pid)
+                // The process ends as a whole: its owner too, which need not be the thread that has the signal.
+                || l.group_dying != 0
         }
         None => false,
     }
@@ -275,6 +282,8 @@ pub(crate) fn has_deliverable_signal_locked(
     pid: super::task::Pid,
 ) -> bool {
     let t = match rq.find_pid(pid) { Some(t) => t, None => return false };
+    if super::killunwind::past_signals(t) { return false; }
+    if super::killunwind::on() && rq.group_dying(t.tgid) { super::killunwind::note_looked(t); return true; }
     // Another thread is ending the process (or runs execve) and waits for this one to leave the kernel: Linux's
     // zap_other_threads sends each thread a SIGKILL. Without it a FUSE read that holds the position lock of a shared
     // file waited on for a daemon that never answers, and the process could not die.
@@ -446,7 +455,12 @@ fn rewind_syscall(frame_ptr: usize, (nr, a0): (u64, u64)) {
 /// `deliver_pending_signals`). Woken by every broadcast (signals) and once a
 /// second; it just parks again.
 pub(crate) fn park_for_group_exit() -> ! {
+    // Nothing on this stack is in use any more: the killer need not wait (`killunwind`).
+    super::note_syscall_exit(0);
+    if super::killunwind::on() { super::wake_poll_key(super::poll_key(super::poll_class::GROUP_EXIT, super::current_tgid())); }
     loop {
+        // The process was killed while this thread waited for an `execve` to take it.
+        if super::killunwind::on() && super::RUN_QUEUE.lock().group_dying(super::current_tgid()) { super::exit(0); }
         let deadline = super::monotonic_ns().saturating_add(1_000_000_000);
         super::block_on_poll_prepare_masked(deadline, super::POLL_MASK_TIMED_ONLY);
         super::block_on_poll_commit();
@@ -486,6 +500,11 @@ fn deliver_pending_signals(frame_ptr: usize, restart: &mut Option<(u64, u64)>) {
         // left that code now: park for good, off-CPU, so the owner's next
         // round reaps it (or takes over its pid). Never return to user space.
         let owner = rq.find_pid(tgid).map(|l| l.group_exit_owner).unwrap_or(0);
+        if rq.group_dying(tgid) {
+            // Every thread ends by itself (`killunwind`), with the code and the signal of the group.
+            drop(rq);
+            super::exit(0);
+        }
         if owner != 0 && owner != pid {
             drop(rq);
             park_for_group_exit();
@@ -842,6 +861,8 @@ fn do_signal_stop(pid: super::task::Pid, sig: u32) {
             Some(t) => (t.tgid, t.ppid, t.uid),
             None => return,
         };
+        // A stop does not hold a process that is ending.
+        if rq.group_dying(tgid) { return; }
         // A non-leader thread's ppid names the sibling that created it; the
         // parent to notify is the leader's.
         let ppid = rq.find_pid(tgid).map_or(ppid, |l| l.ppid);
@@ -1127,12 +1148,25 @@ pub(crate) fn hup_orphaned_stopped_pgrps(cands: &[super::task::Pid]) {
 /// is true, or it never reaches the return to user space where the kill is
 /// acted on: SIGKILL resumes the stopped thread, the retry re-raises SIGTTOU
 /// and it stops again, for ever.
-pub fn fatal_signal_pending() -> bool {
+pub fn fatal_signal_pending() -> bool { fatal_pending(true) }
+
+/// [`fatal_signal_pending`]; `told` = the caller ends its wait on the answer (`killunwind::note_looked`).
+pub(crate) fn fatal_pending(told: bool) -> bool {
     let pid = super::current_pid();
     if pid == 0 { return false; }
     let bit = 1u64 << (SIGKILL - 1);
     let rq = super::RUN_QUEUE.lock();
-    let tgid = match rq.find_pid(pid) { Some(t) => t.tgid, None => return false };
+    let tgid = match rq.find_pid(pid) {
+        Some(t) => {
+            if super::killunwind::past_signals(t) { return false; }
+            if super::killunwind::on() && rq.group_dying(t.tgid) {
+                if told { super::killunwind::note_looked(t); }
+                return true;
+            }
+            t.tgid
+        }
+        None => return false,
+    };
     if let Some(l) = rq.find_pid(tgid) {
         if l.shared_signal_pending & bit != 0 || l.group_exit_owner != 0 { return true; }
     } else {

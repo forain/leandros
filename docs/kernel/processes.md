@@ -104,6 +104,24 @@ When a non-leader thread calls `execve`, `dethread_current_group` → `take_over
 
 On the way out, `release_exiting_address_space` drops the last thread's address space *before* the task is marked Zombie (after the `clear_child_tid` write): it detaches TTBR0/CR3 under `RUN_QUEUE`, sets `page_table = 0`, then drops the space once `busy` clears. This matches Linux, where `exit_mm` runs before `exit_notify`, and it closed a measurement window in which `sysinfo` read straight after `wait4` still counted the dead child's 8–15 MiB.
 
+### Threads killed inside a system call
+
+The killer frees a sleeping sibling's kernel stack in place, so no destructor on that stack runs: buffers, references, counters and flags of the call it slept in are lost. Only siblings that hold or wait for a sleeping lock, or are in a `ksync::must_finish_begin` section, are let out first.
+
+`sched.killunwind=1` (off by default, [sched/src/killunwind.rs](../../sched/src/killunwind.rs)) works as Linux does: sending SIGKILL or another signal whose default action ends the process (not one that dumps core on Linux), or the first thread to call `exit_group`, sets the leader's `group_dying` and wakes every thread, also the one noted as owner, which need not be the one that has the signal (`sig_work_locked`); a wait returns an error, the stack unwinds, and at the return to user mode each thread runs its own `exit()` with the exit code and signal of the group (`group_exit_code`, `term_signal`). Nobody waits for the others, and the last thread does the process's part. A stop or a cgroup freeze does not hold a dying process, and it cannot clone. A thread inside `exit()` has no signals any more (`killunwind::past_signals`), so its closes are not cut short: a FUSE file is flushed. If all threads are there when SIGKILL comes, the process keeps its exit status. Only `execve` still waits: it wakes its siblings, they park at their return to user mode, and its loop takes them there; a kill during that wait ends the `execve`. A page fault from user mode counts in the same way while it reads a file, waits for the file system or fetches shared pages (`killunwind::FaultMark`). Rules for a wait in a system call:
+
+- It ends on `has_deliverable_signal()` (interruptible) or `signal::fatal_signal_pending()` (killable), and it looks **after** the `prepare` step: the kill is published before the sleepers are woken, so a later look sees it and an earlier sleeper is woken. A wait that looks too early is saved: until the thread has been told of the kill, its sleeps return at once, at most 16 times (`RunQueue::end_wait_if_dying`; not the sleeping locks).
+- It never retries in the kernel after an interruption without asking `fatal_signal_pending()`.
+- Only a wait whose end is certain (a device command, another thread's critical section) may ignore a kill.
+
+With the option nothing is reaped inside a system call: a wait that ignores the kill keeps its process, as on Linux. `dying` lines in `/proc/leandros_killunwind` name such threads, their system call and the time since the kill, and an `execve` that waits for one logs it every 5 s. `/proc/leandros_killunwind` counts the threads reaped in place in either mode (`in_place_blocked`, `in_place_ready`, `in_place_stopped`, `in_place_fault`), lists the last of them, and takes `on` and `off` from root. `pthreadtest killunwind` checks that objects leak with the mode off and none do with it on.
+
+Memory: a killed thread needs some to get out. It has the reserve like every task being killed (`killunwind::dying`), also inside `exit()`, and a copy to or from user memory fails instead of waiting for a page. The OOM killer keeps its victim while threads of it end or free memory grows, and chooses another process after 2 s without either.
+
+An `execve` that loses against another thread ending the process returns from `sys_execve` first (`EXEC_LOST`), so the new image and the argument buffers are given back; `exec_lost` then ends the thread.
+
+What goes when the option becomes the only way: the in-place reap in `kill_next_group_member` for everything but an `execve`, and `must_finish` sections whose only purpose is that reap. A `must_finish` section that keeps a *signal* from cutting a sequence short stays.
+
 ### Reaping: wait4, waitid and the exit log
 
 `wait4`/`waitid` select by pid, any child, or process group (`WaitSel`), and by what changed (`WaitWhat`: exited, stopped, continued — `WUNTRACED`/`WCONTINUED`, `WEXITED`/`WSTOPPED`). They block on the poll wait-channel tagged `poll_class::WAIT` + the caller's tgid, rather than spinning; `log_exit` requests that wake on every exit.

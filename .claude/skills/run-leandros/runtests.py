@@ -1200,6 +1200,8 @@ SUITES = {
     "sysvipc": ["/bin/sysvtest"],  # System V IPC: segments, semaphores, message queues; also in regress
     # a group kill leaves no wait node on a freed stack and reaps no lock holder; kill -9 of file lock and port waiters
     "killwait": ["/bin/pthreadtest killwait"],
+    # a thread killed inside a system call gives back what the call held; switches sched.killunwind on for itself
+    "killunwind": ["/bin/pthreadtest killunwind", "/bin/fusetest killunwind", "cat /proc/leandros_killunwind"],
     "killmt": ["/bin/killmt 40 proclife", "/bin/pthreadtest killwait", "/bin/pthreadtest churn 5000", "/bin/futextest", "/bin/sigtest", "/bin/sigtest2"],  # threads killed or exec'd while siblings are inside the kernel
     "sockrace": ["/bin/sockrace"],  # a socket closed by one thread while another is inside a call on it: no other socket is touched
     "socknomem": ["/bin/sockrace -c nomem"],  # sockets closed by close, exit and the collector while the heap refuses 1 KiB and more (kmem.failinj=1, set below)
