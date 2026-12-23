@@ -947,12 +947,21 @@ impl fscore::AddressSpaceOps for F2fsAs {
         }
         Ok(())
     }
+    /// The inode block's size, under the mount lock every size change runs under.
+    fn cur_size(&self, ino: Ino) -> Option<R<u64>> {
+        let i = match i32_of(ino) { Ok(i) => i, Err(e) => return Some(Err(e)) };
+        Some(with_mount(self.port, |ms| {
+            act_code(VFS_READ);
+            match nat_lookup(ms, i) { 0 => None, a => Some(inode_size(ms.cache.read(ms.dev, a as u64))) }
+        }).flatten().ok_or(X_ESTALE))
+    }
 }
 
 impl fscore::AddressSpaceOps for F2fsFs {
     fn read_run(&self, ino: Ino, off: u64, buf: &mut [u8]) -> R<usize> { F2fsAs { port: self.port }.read_run(ino, off, buf) }
     fn write_through(&self, ino: Ino, off: u64, src: &[u8]) -> R<usize> { F2fsAs { port: self.port }.write_through(ino, off, src) }
     fn writepages(&self, ino: Ino, pages: &[fscore::DirtyPage]) -> R<()> { F2fsAs { port: self.port }.writepages(ino, pages) }
+    fn cur_size(&self, ino: Ino) -> Option<R<u64>> { F2fsAs { port: self.port }.cur_size(ino) }
 }
 
 /// Read through the shared filemap (every mount is on `Serve`; -EBADF if it is not attached).

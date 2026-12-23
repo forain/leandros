@@ -450,6 +450,10 @@ pub struct KStoreOps {
     pub wb_epoch: extern "C" fn() -> u64,
     /// `PageStore::take_dirty_from`: (key, pgoff, end, hi, mapped, epoch, out, cap) -> count written.
     pub take_dirty_from: extern "C" fn(u64, u64, u64, u64, u32, u64, *mut KWbPage, usize) -> usize,
+    /// `PageStore::shrink_seq` / `set_size_if` / `note_grown_if` (check `size`, older kernels end above).
+    pub shrink_seq: extern "C" fn(u64) -> u32,
+    pub set_size_if: extern "C" fn(u64, u64, u32) -> u32,
+    pub note_grown_if: extern "C" fn(u64, u64, u32) -> u32,
 }
 
 /// Character-device operations a module serves (`kapi_chrdev_register`). `open_id` is the kernel's
