@@ -99,27 +99,28 @@ impl Dfops {
     pub fn new() -> Dfops {
         Dfops::default()
     }
-    pub fn free(&mut self, e: Extent) {
-        self.frees.push(e);
+    pub fn free(&mut self, e: Extent) -> Result<()> {
+        try_push(&mut self.frees, e)
     }
-    pub fn rmap(&mut self, op: RmapOp, e: Extent, owner: u64, off: u64) {
-        self.rmaps.push(RmapWork { op, e, owner, off });
+    pub fn rmap(&mut self, op: RmapOp, e: Extent, owner: u64, off: u64) -> Result<()> {
+        try_push(&mut self.rmaps, RmapWork { op, e, owner, off })
     }
-    pub fn bui(&mut self, b: BuiWork) {
-        self.buis.push(b);
+    pub fn bui(&mut self, b: BuiWork) -> Result<()> {
+        try_push(&mut self.buis, b)
     }
     pub fn is_empty(&self) -> bool {
         self.frees.is_empty() && self.rmaps.is_empty() && self.buis.is_empty()
     }
 }
 
-fn hdr(ty: u16, n: u32, id: u64) -> Vec<u8> {
-    let mut v = Vec::with_capacity(16);
+/// Header of an intent or done item with room for `body` bytes after it.
+fn hdr(ty: u16, n: u32, id: u64, body: usize) -> Result<Vec<u8>> {
+    let mut v = try_with_cap(16 + body)?;
     v.extend_from_slice(&ty.to_le_bytes());
     v.extend_from_slice(&1u16.to_le_bytes());
     v.extend_from_slice(&n.to_le_bytes());
     v.extend_from_slice(&id.to_le_bytes());
-    v
+    Ok(v)
 }
 
 impl<'a, D: LogDev> Alloc<'a, D> {
@@ -127,18 +128,18 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         ((e.agno as u64) << self.xl.sb.agblklog) | e.agbno as u64
     }
 
-    fn ext_region(&self, ty: u16, id: u64, frees: &[Extent]) -> Vec<u8> {
-        let mut v = hdr(ty, frees.len() as u32, id);
+    fn ext_region(&self, ty: u16, id: u64, frees: &[Extent]) -> Result<Vec<u8>> {
+        let mut v = hdr(ty, frees.len() as u32, id, frees.len() * 16)?;
         for e in frees {
             v.extend_from_slice(&self.fsb(e).to_le_bytes());
             v.extend_from_slice(&e.len.to_le_bytes());
             v.extend_from_slice(&0u32.to_le_bytes());
         }
-        v
+        Ok(v)
     }
 
-    fn rui_region(&self, ty: u16, id: u64, w: &[RmapWork]) -> Vec<u8> {
-        let mut v = hdr(ty, w.len() as u32, id);
+    fn rui_region(&self, ty: u16, id: u64, w: &[RmapWork]) -> Result<Vec<u8>> {
+        let mut v = hdr(ty, w.len() as u32, id, w.len() * 32)?;
         for r in w {
             let special = special_owner(r.owner);
             let mut ty = match (r.op, special) {
@@ -162,7 +163,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             v.extend_from_slice(&(r.e.len as u64).to_le_bytes()[..4]);
             v.extend_from_slice(&ty.to_le_bytes());
         }
-        v
+        Ok(v)
     }
 
     /// Commit the running transaction and start a new one: its changes sit in the CIL, nothing
@@ -178,30 +179,26 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         Ok(())
     }
 
-    fn log_bui(&mut self, b: &BuiWork) -> u64 {
+    fn log_bui(&mut self, b: &BuiWork) -> Result<u64> {
         let id = self.xl.new_intent_id();
-        let mut v = hdr(LI_BUI, 1, id);
+        let mut v = hdr(LI_BUI, 1, id, 32)?;
         v.extend_from_slice(&b.ino.to_le_bytes());
         v.extend_from_slice(&self.fsb(&b.e).to_le_bytes());
         v.extend_from_slice(&b.off.to_le_bytes());
         v.extend_from_slice(&b.e.len.to_le_bytes());
         let ty = if b.map { LI_BUI_MAP } else { LI_BUI_UNMAP } | if b.unw { BUI_UNWRITTEN } else { 0 };
         v.extend_from_slice(&ty.to_le_bytes());
-        self.xl.log_raw(self.tp, Key::Intent(id), alloc::vec![v]);
-        id
+        self.xl.log_raw(self.tp, Key::Intent(id), try_one(v)?)?;
+        Ok(id)
     }
 
-    fn log_bud(&mut self, id: u64) {
+    fn log_bud(&mut self, id: u64) -> Result<()> {
         if BROKEN_NO_BUD.load(core::sync::atomic::Ordering::Relaxed) {
             // broken on purpose: the done item of a mapping change is never logged
-            return;
+            return Ok(());
         }
-        let mut v = Vec::with_capacity(16);
-        v.extend_from_slice(&LI_BUD.to_le_bytes());
-        v.extend_from_slice(&1u16.to_le_bytes());
-        v.extend_from_slice(&0u32.to_le_bytes());
-        v.extend_from_slice(&id.to_le_bytes());
-        self.xl.log_raw(self.tp, Key::Done(id), alloc::vec![v]);
+        let v = hdr(LI_BUD, 0, id, 0)?;
+        self.xl.log_raw(self.tp, Key::Done(id), try_one(v)?)
     }
 
     /// Perform one BUI: edit the fork, queue the rmap change.
@@ -211,14 +208,14 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         let delta;
         if b.map {
             fk.insert(crate::bmap::Ext { off: b.off, fsb: self.fsb(&b.e), len: b.e.len, unw: b.unw })?;
-            rmaps.push(RmapWork { op: RmapOp::Map, e: b.e, owner: b.ino, off: rmap_pack(b.off, flags) });
+            try_push(rmaps, RmapWork { op: RmapOp::Map, e: b.e, owner: b.ino, off: rmap_pack(b.off, flags) })?;
             delta = b.e.len as i64;
         } else {
             let gone = fk.cut(b.off, b.e.len as u64)?;
             if gone.len() != 1 || gone[0].fsb != self.fsb(&b.e) || gone[0].len != b.e.len || gone[0].unw != b.unw {
                 return Err(LogError::Corrupt("bui: unmap does not match a mapping"));
             }
-            rmaps.push(RmapWork { op: RmapOp::Unmap, e: b.e, owner: b.ino, off: rmap_pack(b.off, flags) });
+            try_push(rmaps, RmapWork { op: RmapOp::Unmap, e: b.e, owner: b.ino, off: rmap_pack(b.off, flags) })?;
             delta = -(b.e.len as i64);
         }
         let mut sub = Dfops::new();
@@ -227,36 +224,43 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             return Err(LogError::Unsupported("bui: unexpected queued work of a fork store"));
         }
         // blocks of a tree that shrank: freed by an EFI logged in the same transaction
-        extra.extend(sub.frees);
+        try_append(extra, sub.frees)?;
         Ok(())
     }
 
-    fn log_rui(&mut self, rmaps: &[RmapWork]) -> u64 {
+    fn log_rui(&mut self, rmaps: &[RmapWork]) -> Result<u64> {
         let id = self.xl.new_intent_id();
-        let r = self.rui_region(LI_RUI, id, rmaps);
-        self.xl.log_raw(self.tp, Key::Intent(id), alloc::vec![r]);
-        id
+        let r = self.rui_region(LI_RUI, id, rmaps)?;
+        self.xl.log_raw(self.tp, Key::Intent(id), try_one(r)?)?;
+        Ok(id)
     }
 
-    fn log_efi(&mut self, frees: &[Extent]) -> u64 {
+    fn log_efi(&mut self, frees: &[Extent]) -> Result<u64> {
         let id = self.xl.new_intent_id();
-        let r = self.ext_region(LI_EFI, id, frees);
-        self.xl.log_raw(self.tp, Key::Intent(id), alloc::vec![r]);
-        id
+        let r = self.ext_region(LI_EFI, id, frees)?;
+        self.xl.log_raw(self.tp, Key::Intent(id), try_one(r)?)?;
+        Ok(id)
     }
 
     /// The frees as EFIs of at most `EFI_MAX` extents each (Linux recovers an EFI in one
     /// transaction of the size of a truncate, so an intent must stay small).
-    fn log_efis(&mut self, frees: &[Extent]) -> Vec<(u64, Vec<Extent>)> {
-        frees.chunks(EFI_MAX).map(|c| (self.log_efi(c), c.to_vec())).collect()
+    fn log_efis(&mut self, frees: &[Extent]) -> Result<Vec<(u64, Vec<Extent>)>> {
+        let mut out = try_with_cap(frees.len().div_ceil(EFI_MAX))?;
+        for c in frees.chunks(EFI_MAX) {
+            let mut l = try_with_cap(c.len())?;
+            l.extend_from_slice(c);
+            out.push((self.log_efi(c)?, l));
+        }
+        Ok(out)
     }
 
     /// The done items of the EFIs, each naming the extents of the intent it closes.
-    fn done_efis(&mut self, efis: Vec<(u64, Vec<Extent>)>) {
+    fn done_efis(&mut self, efis: Vec<(u64, Vec<Extent>)>) -> Result<()> {
         for (id, list) in efis {
-            let v = self.ext_region(LI_EFD, id, &list);
-            self.xl.log_raw(self.tp, Key::Done(id), alloc::vec![v]);
+            let v = self.ext_region(LI_EFD, id, &list)?;
+            self.xl.log_raw(self.tp, Key::Done(id), try_one(v)?)?;
         }
+        Ok(())
     }
 
     /// A short AGFL is tolerated here: work that frees space must not fail because the AG is out
@@ -283,16 +287,19 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             return Ok(());
         }
         let mut frees = core::mem::take(&mut d.frees);
-        frees.sort_by_key(|e| (e.agno, e.agbno));
+        frees.sort_unstable_by_key(|e| (e.agno, e.agbno));
         let mut rmaps = core::mem::take(&mut d.rmaps);
         rmaps.sort_by_key(|r| (r.e.agno, r.e.agbno));
         // the RUI first: recovery finishes the unfinished intents in log order, and the
         // reverse-mapping change must precede the free-space change (see the module comment)
         let buis = core::mem::take(&mut d.buis);
         // the mapping changes come first: their reverse mappings are queued by their work
-        let bui_ids: Vec<(u64, BuiWork)> = buis.iter().map(|b| (self.log_bui(b), *b)).collect();
-        let rui = if rmaps.is_empty() { None } else { Some(self.log_rui(&rmaps)) };
-        let efi = self.log_efis(&frees);
+        let mut bui_ids: Vec<(u64, BuiWork)> = try_with_cap(buis.len())?;
+        for b in &buis {
+            bui_ids.push((self.log_bui(b)?, *b));
+        }
+        let rui = if rmaps.is_empty() { None } else { Some(self.log_rui(&rmaps)?) };
+        let efi = self.log_efis(&frees)?;
         let old = core::mem::replace(self.tp, Txn::null());
         d.carry = XLog::<D>::txn_blocks(&old);
         self.xl.trans_commit(old)?;
@@ -329,18 +336,18 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             nr.sort_by_key(|r| (r.e.agno, r.e.agbno));
             // the reverse-mapping change is logged before any free: recovery finishes intents in log order
             if !nr.is_empty() {
-                rui = Some(self.log_rui(&nr));
+                rui = Some(self.log_rui(&nr)?);
             }
             if !extra.is_empty() {
                 // EFIs that cover every free of the chain replace the first ones
                 let old = core::mem::take(&mut efi);
-                self.done_efis(old);
-                frees.extend(extra);
-                frees.sort_by_key(|e| (e.agno, e.agbno));
-                efi = self.log_efis(&frees);
+                self.done_efis(old)?;
+                try_append(&mut frees, extra)?;
+                frees.sort_unstable_by_key(|e| (e.agno, e.agbno));
+                efi = self.log_efis(&frees)?;
             }
             for (id, _) in &buis {
-                self.log_bud(*id);
+                self.log_bud(*id)?;
             }
             rmaps = nr;
             if rmaps.is_empty() && frees.is_empty() {
@@ -351,7 +358,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         loop {
             if !rmaps.is_empty() {
                 let k = n.min(rmaps.len());
-                for r in rmaps.drain(..k).collect::<Vec<_>>() {
+                for r in rmaps.drain(..k) {
                     self.xl.lock_ag(self.tp, r.e.agno)?;
                     self.agfl_fix_soft(r.e.agno)?;
                     match r.op {
@@ -361,7 +368,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                 }
             } else {
                 let k = n.min(frees.len());
-                for e in frees.drain(..k).collect::<Vec<_>>() {
+                for e in frees.drain(..k) {
                     self.xl.lock_ag(self.tp, e.agno)?;
                     self.agfl_fix_soft(e.agno)?;
                     self.free_now(e.agno, e.agbno, e.len)?;
@@ -372,18 +379,14 @@ impl<'a, D: LogDev> Alloc<'a, D> {
             // done items for the intents this transaction replaces, new intents for the rest
             let (old_rui, old_efi) = (rui.take(), core::mem::take(&mut efi));
             if !rmaps.is_empty() {
-                rui = Some(self.log_rui(&rmaps));
+                rui = Some(self.log_rui(&rmaps)?);
             }
-            efi = self.log_efis(&frees);
+            efi = self.log_efis(&frees)?;
             if let Some(id) = old_rui {
-                let mut v = Vec::with_capacity(16);
-                v.extend_from_slice(&LI_RUD.to_le_bytes());
-                v.extend_from_slice(&1u16.to_le_bytes());
-                v.extend_from_slice(&0u32.to_le_bytes());
-                v.extend_from_slice(&id.to_le_bytes());
-                self.xl.log_raw(self.tp, Key::Done(id), alloc::vec![v]);
+                let v = hdr(LI_RUD, 0, id, 0)?;
+                self.xl.log_raw(self.tp, Key::Done(id), try_one(v)?)?;
             }
-            self.done_efis(old_efi);
+            self.done_efis(old_efi)?;
             if rmaps.is_empty() && frees.is_empty() {
                 return Ok(());
             }

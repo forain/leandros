@@ -274,7 +274,7 @@ fn an_error_inside_a_checkpoint_leaves_it_uncommitted() {
             // committed, then lost with the failed checkpoint; it also freed blocks
             chmod(&mut xl, &inos, 0o604, &mut model);
             let mut tp = xl.trans_alloc(512).unwrap();
-            xl.busy_add(&mut tp, 0, 5000, 3);
+            xl.busy_add(&mut tp, 0, 5000, 3).unwrap();
             xl.inode_mut(&mut tp, inos[0]).unwrap();
             xl.log_inode(&mut tp, inos[0]).unwrap();
             xl.trans_commit(tp).unwrap();
@@ -310,7 +310,7 @@ fn an_error_inside_a_checkpoint_leaves_it_uncommitted() {
 fn free_some(xl: &mut XLog<SimDev>, ino: u64, perm: u16, n: usize, model: &mut Modes) {
     let mut tp = xl.trans_alloc(512).unwrap();
     for k in 0..n {
-        xl.busy_add(&mut tp, 0, 5000 + 2 * k as u32, 1);
+        xl.busy_add(&mut tp, 0, 5000 + 2 * k as u32, 1).unwrap();
     }
     let ip = xl.inode_mut(&mut tp, ino).unwrap();
     let m = u16::from_be_bytes([ip[2], ip[3]]) & 0o170000 | perm;

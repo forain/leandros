@@ -467,8 +467,8 @@ impl Files {
         };
         let fsb = se.fsb + (soff - se.off);
         let p = ext_at(&sb, fsb, 1);
-        d.bui(BuiWork { map: false, ino: src, off: soff, e: p, unw: se.unw });
-        d.bui(BuiWork { map: true, ino: dst, off: doff, e: p, unw: se.unw });
+        d.bui(BuiWork { map: false, ino: src, off: soff, e: p, unw: se.unw })?;
+        d.bui(BuiWork { map: true, ino: dst, off: doff, e: p, unw: se.unw })?;
         if !se.unw {
             // the block carries the source's pattern to its new place
             if let Some(w) = self.writes.iter().rev().find(|w| w.ino == src && w.fb == soff && w.fsb == fsb).copied() {

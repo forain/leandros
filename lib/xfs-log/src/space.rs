@@ -683,7 +683,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         self.fs_ins(agno, s, l)?;
         self.agf_add(agno, AGF_FREEBLKS, len as i64)?;
         // free in core now, durable only after a log force: not for data until then
-        self.xl.busy_add(self.tp, agno, start, len);
+        self.xl.busy_add(self.tp, agno, start, len)?;
         self.update_longest(agno)
     }
 
@@ -922,7 +922,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
         for pass in 0..3 {
             for i in 0..if only_pref { 1 } else { n } {
                 let agno = (pref + i) % n;
-                let had = self.tp.locked_ags().contains(&agno);
+                let had = self.tp.has_ag(agno);
                 if pass == 0 {
                     if !self.xl.try_lock_ag(self.tp, agno) {
                         continue;
@@ -947,7 +947,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                             if off & RMAP_BMBT_BLOCK != 0 {
                                 self.rmap_map(agno, e.agbno, e.len, owner, off)?;
                             } else {
-                                d.rmap(RmapOp::Map, e, owner, off);
+                                d.rmap(RmapOp::Map, e, owner, off)?;
                             }
                         }
                         return Ok(Some(e));
@@ -964,7 +964,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
     /// Free an extent through the deferred-operation queue: an EFI for the free-space change and
     /// an RUI for the rmap record, finished by `finish` in rolled transactions.
     pub fn free_extent(&mut self, d: &mut Dfops, e: Extent, owner: Owner) -> Result<()> {
-        d.free(e);
+        d.free(e)?;
         if let Some((o, off)) = owner.parts() {
             if off & RMAP_BMBT_BLOCK != 0 {
                 // a bmbt-block mapping cannot be carried by an RUI (Linux's recovery drops the flag),
@@ -973,7 +973,7 @@ impl<'a, D: LogDev> Alloc<'a, D> {
                 self.agfl_fix_soft(e.agno)?;
                 self.rmap_unmap(e.agno, e.agbno, e.len, o, off)?;
             } else {
-                d.rmap(RmapOp::Unmap, e, o, off);
+                d.rmap(RmapOp::Unmap, e, o, off)?;
             }
         }
         Ok(())
