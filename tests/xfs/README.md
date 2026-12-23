@@ -514,3 +514,7 @@ errno per line (documented differences are written in the script as `=> LINUX/OU
 xfs-core does, `xfs_repair -n` clean. N seeded workloads with a crash at a random log write are replayed by this crate
 (replay, then replay + reclaim of the unlinked lists) and by Linux; clean-unmount seeds must mount without replay.
 `XFSNS_BREAK=1` (no unlinked list) must be caught.
+
+`xfsext-test.sh`: files with a huge number of extents. The host tests `extedit` and `extstore` (skipped without an image) and the
+reservation tests of `src/bmap.rs` on an image made with an `mkfs.xfs` prototype file (no mount, no root); then `xfs_repair -n`
+of the image with the edited file and of the one after it was removed.
