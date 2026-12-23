@@ -6627,7 +6627,6 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
         }
         SockState::IcmpUnbound => {
             if addr_ptr == 0 || addrlen < 8 { return err_reply(-89); }
-            if len < 8 { return err_reply(-22); }
             let dest_ip = match icmp_dest(sock_domain, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
             // Bind smoltcp's filter to whatever ident the caller already put in its
             // own ICMP header (bytes 4..6), rather than picking one ourselves and
@@ -6642,6 +6641,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     d
                 }
             };
+            if !icmp_sendable(sock_domain, sock_is_raw, &data) { return err_reply(-22); }
             let ident = u16::from_be_bytes([data[4], data[5]]);
             drop(tbls);
 
@@ -6705,7 +6705,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
         SockState::IcmpBound { socket_handle, sid } => {
             if addr_ptr == 0 || addrlen < 8 { return err_reply(-89); }
             let dest_ip = match icmp_dest(sock_domain, addr_ptr, addrlen) { Ok(a) => a, Err(e) => return err_reply(e) };
-            let data = match kdata {
+            let mut data = match kdata {
                 Some(d) => d,
                 None => {
                     if len > icmp_max_len(sock_domain) { return err_reply(-90); } // EMSGSIZE, before allocating
@@ -6714,6 +6714,7 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
                     d
                 }
             };
+            if !icmp_sendable(sock_domain, sock_is_raw, &data) { return err_reply(-22); }
             drop(tbls);
 
             // A raw ICMPv6 socket was bound on the default route's stack at socket(); a destination on another
@@ -6779,6 +6780,9 @@ fn handle_send_k(pid: u32, fd: usize, buf_ptr: usize, len: usize, addr_ptr: usiz
             let socket = s.socket_set.get_mut::<icmp::Socket>(socket_handle);
             let ttl = sock_opts(ofd).ttl;
             socket.set_hop_limit(if ttl != 0 { Some(ttl) } else { None });
+            // A ping socket's requests carry its own identifier (Linux
+            // ping_v4_push_pending_frames), the one its answers are found by.
+            if let icmp::Endpoint::Ident(id) = socket.endpoint() { data[4..6].copy_from_slice(&id.to_be_bytes()); }
             let r = socket.send_slice(&data, dest_ip);
             drop(stack);
             drivers::netdev::kick();
@@ -7933,6 +7937,13 @@ fn udp_dgram_limit(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize) -> usiz
 }
 /// Largest ICMP message, header included, a ping or raw ICMP socket sends:
 /// the IPv4 total length less its header, or IPV6_MAXPLEN.
+/// May this ICMP message leave through a socket of `domain`? A whole header;
+/// and from a ping socket an echo request (Linux ping_common_sendmsg,
+/// ping_supported; extended echo is not implemented). Any type from a raw one.
+fn icmp_sendable(domain: usize, raw: bool, d: &[u8]) -> bool {
+    d.len() >= 8 && (raw || (d[0] == if domain == AF_INET6 { 128 } else { 8 } && d[1] == 0))
+}
+
 fn icmp_max_len(domain: usize) -> usize { if domain == AF_INET6 { 65535 } else { 65515 } }
 const MSG_TRUNC: i32 = 0x20;
 

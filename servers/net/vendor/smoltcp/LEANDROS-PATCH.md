@@ -374,3 +374,11 @@ Tests: `servers/net/host-tests/src/input_tests.rs`, among them a seeded run of c
 - Route and neighbor lookup answer "no route" / "rate limited" for a destination that is not unicast, a route whose router is not unicast is skipped, and a packet to the unspecified address is `NoRoute`.
 - `udp::Socket::send*` returns `Unaddressable` when the socket is bound to an address of the other family; `dispatch` drops such a datagram.
 - IGMP reports ignore a dispatch error.
+
+## icmp::Socket: queued messages are checked (2026-12-23)
+
+- `dispatch` opens a queued message with `new_checked` and drops one that is
+  shorter than its header, as `raw::Socket` does.
+- `endpoint()` returns what the socket is bound to; the net server writes a
+  ping socket's identifier into its requests.
+- Tests: `socket/icmp.rs`, `test_queued_messages`.
