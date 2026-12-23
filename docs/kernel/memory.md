@@ -125,9 +125,20 @@ On AArch64, every page entering the cache is cleaned to the point of coherency, 
 - **`mprotect`** over a hole changes the part before the hole and answers ENOMEM, as on Linux. Private pages that become writable, and the growth of a private writable mapping by `mremap`, count for RLIMIT_DATA.
 - **Accounting.** The pages are `RssShmem`. In `smaps`, a frame's backing reference (from the object, the VMO or the page cache) is not counted as a mapper, so a shared page that only one process maps is `Private_*` and `Pss` divides by the number of mappers, as Linux's mapcount does. `/proc/meminfo` `Shmem:` is the number of frames held by live objects.
 
+### Long walks are done in bounded holds
+
+Work on a range of an address space is split into holds of its lock of about `WALK_BUDGET` pages, with interrupts let in between: `madvise`, `mprotect`, `mincore`, `munmap`, `brk`, `mremap` and `fork`. What a sibling thread sees between two holds is what it could have seen just before or just after the call.
+
+- **`munmap`, a shrinking `brk`** (`unmap_chunked`): `drop_pages` takes the pages that a touch would bring back, `unmap_tail` removes the VMAs from the top down (a large tmpfs or file mapping loses its tail in each hold), and `prune_step` frees the page tables of a range above 1 GiB. The break itself moves last.
+- **`mremap`** of a large mapping: `drop_entries` takes the page-table entries (a touch puts one back), one short hold moves the VMA, and `mprotect_pages` puts the entries in at the new place. More than `WALK_BUDGET` new pages of a tmpfs/memfd mapping are left to the page faults.
+- **`fork`**: a lock taken by somebody else between two holds restarts the copy, twice. After that only a change of the VMAs (`AddressSpace::shape`) does, and the fork mark is taken before the copy (`sched::aswalk`).
+- **Still in one hold:** a device range and an eager block (at most 256 MiB), and one split of a large VMA at an address that isn't a multiple of 2 MiB from its start.
+
+Guards: `memtest` `range_calls` and `range_moves`.
+
 ### `MAP_FIXED` and `MREMAP_FIXED` leave no hole
 
-A fixed mapping over a large range is replaced in chunks, so the address-space lock is not held for the whole teardown (`unmap_chunked` in [kernel/src/syscall.rs](../../kernel/src/syscall.rs)). That used to leave the range unmapped between the last chunk and the map that follows, and a sibling thread's unhinted `mmap` could be placed in it and then silently replaced (a `cosmic-store` SIGSEGV on a `libgallium` `dlopen`). `unmap_chunked_reserve` is the variant for `MAP_FIXED`/`MREMAP_FIXED` destinations: its last hold leaves a `PROT_NONE` placeholder VMA, which the caller's in-hold `unmap_range` plus map then replaces atomically. A failed map still leaves the range unmapped, as on Linux. Guard: `/bin/mmapfixrace` (400 iterations on both architectures; red at iteration 1 before the fix).
+A fixed mapping over a large range is replaced in chunks, so the address-space lock is not held for the whole teardown (`unmap_chunked` in [kernel/src/syscall.rs](../../kernel/src/syscall.rs)). That used to leave the range unmapped between the last chunk and the map that follows, and a sibling thread's unhinted `mmap` could be placed in it and then silently replaced (a `cosmic-store` SIGSEGV on a `libgallium` `dlopen`). `unmap_chunked_reserve` is the variant for `MAP_FIXED`/`MREMAP_FIXED` destinations: each hold that removes VMAs leaves a `PROT_NONE` placeholder VMA, which the caller's in-hold `unmap_range` plus map then replaces atomically. A failed map still leaves the range unmapped, as on Linux. Guard: `/bin/mmapfixrace` (400 iterations on both architectures; red at iteration 1 before the fix).
 
 Before lane shmfork (2026-10-18), shared anonymous memory had no object. It was a per-VMA lazy region, so a page first touched after `fork()` was faulted separately in each process and writes stopped crossing the fork; only pages touched before the fork were shared. `MAP_SHARED` of `/dev/zero` was an eager private copy of the device's zeros, and `mremap` of any shared mapping copied it into private memory. `shmtest` covers all of these cases.
 

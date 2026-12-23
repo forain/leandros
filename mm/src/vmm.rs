@@ -742,8 +742,8 @@ pub struct AddressSpace {
     /// Bumped on every release of `busy`; a chunked operation compares it
     /// across its own unlock/relock to detect a foreign holder in between.
     pub lock_epoch: core::sync::atomic::AtomicU64,
-    /// Changes whenever a VMA appears, goes, moves, is resized or changes its slot in `regions` (not when only its pages or its
-    /// protection change). Different address spaces never have the same value, so a list of slots taken earlier
+    /// Changes whenever a VMA appears, goes, moves, is resized, or changes its protection or its slot in `regions` (not when only its
+    /// pages change). Different address spaces never have the same value, so a list of slots taken earlier
     /// ([`VmaAhead`]) is exact as long as this is equal.
     shape: u64,
     /// Never used again, unlike the address of the page-table root: what keeps an address space by name keeps this.
@@ -2599,7 +2599,7 @@ impl AddressSpace {
         let head_adv = self.regions[idx].as_ref().map_or(0, |r| r.fa.adv);
         let (r_end, tail_pages, flags, prot, map_flags,
              file_cap, right_off, right_len, cow, tail_written,
-             tail_shm, tail_shm_pgoff, tail_vmo) = {
+             tail_shm, tail_shm_pgoff, tail_vmo, right_count) = {
             let r = self.regions[idx].as_mut().unwrap();
             if !r.try_make_lazy() { return Err(()); }
 
@@ -2637,7 +2637,9 @@ impl AddressSpace {
             // extent is clipped to what precedes the boundary.
             self.shape += 1;
             r.end = boundary;
-            r.lazy_count = r.lazy_pages.count_present();
+            // Count the smaller half only: a large VMA is taken apart in many cuts.
+            let right_count = if tail.len() <= r.lazy_pages.len() { tail.count_present() } else { r.lazy_count - r.lazy_pages.count_present().min(r.lazy_count) };
+            r.lazy_count = r.lazy_count.saturating_sub(right_count);
             let right_off = r.file_off + split_bytes;
             let right_len = orig_len.saturating_sub(split_bytes);
             if is_file_backed(r.file_cap) && r.file_len > split_bytes {
@@ -2646,14 +2648,13 @@ impl AddressSpace {
 
             (r_end, tail, r.flags, r.prot, r.map_flags,
              r.file_cap, right_off, right_len, r.cow, tail_w,
-             r.shm.clone(), r.shm_pgoff + split_idx, r.vmo)
+             r.shm.clone(), r.shm_pgoff + split_idx, r.vmo, right_count)
         };
 
         // Each surviving VMA holds its own reference on the backing file.
         if is_file_backed(file_cap) { file_retain(file_cap); }
         vmo_retain(tail_vmo);
 
-        let right_count = tail_pages.count_present();
         let new_region = VmaRegion {
             start: boundary,
             end:   r_end,
@@ -2691,7 +2692,90 @@ impl AddressSpace {
     /// its `MAP_FIXED` segment overlays.
     ///
     /// [`split_at`]: Self::split_at
-    pub fn unmap_range(&mut self, virt: usize, len: usize) -> bool {
+    pub fn unmap_range(&mut self, virt: usize, len: usize) -> bool { self.unmap_range_inner(virt, len, true) }
+
+    /// The last part of a munmap of `[virt, end)`, as much as one bounded hold may do, from the top down: the end of what is left, `virt`
+    /// when that is nothing. From the top, so that a large VMA only loses its tail each time, which costs what is in the tail. An
+    /// eager block and a device range go whole. `tables`: free the page tables that get empty too (else [`Self::prune_step`] has to).
+    /// `width`: kept by the caller, `usize::MAX` at first. `None`: no memory for a split, nothing changed.
+    pub fn unmap_tail(&mut self, virt: usize, end: usize, tables: bool, width: &mut usize) -> Option<usize> {
+        // Removing a VMA costs about as much as this many pages.
+        const PER_VMA: usize = 8;
+        let last = self.regions.iter().flatten().filter(|r| r.start < end && r.end > virt).max_by_key(|r| r.start);
+        let Some(r) = last else {
+            if tables { self.unmap_range_inner(virt, end - virt, true).then_some(())?; }
+            return Some(virt);
+        };
+        let first = r.start.max(virt);
+        let mut lo = first;
+        let cut = if r.lazy && r.walk_cost(first, r.end.min(end)) > WALK_BUDGET {
+            let ix = |va: usize| (va - r.start) / PAGE_SIZE;
+            r.lazy_pages.last_part(ix(first), ix(r.end.min(end)), WALK_BUDGET).map(|i| r.start + i * PAGE_SIZE)
+        } else {
+            // More VMAs below it, as far as the budget goes.
+            lo = first.saturating_sub(*width).max(virt);
+            while lo < first {
+                let mut cost = 0usize;
+                for r in self.regions.iter().flatten().filter(|r| r.start < end && r.end > lo) {
+                    cost += PER_VMA + r.walk_cost(r.start.max(lo), r.end.min(end));
+                    if cost > WALK_BUDGET { break; }
+                }
+                if cost <= WALK_BUDGET { break; }
+                lo = first - ((first - lo) / 4 & !(PAGE_SIZE - 1));
+            }
+            *width = (first - lo).saturating_mul(16).max(PAGE_SIZE);
+            // Whole VMAs only.
+            if lo > virt {
+                if let Some(r) = self.regions.iter().flatten().find(|r| r.start < lo && r.end > lo) { lo = r.end; }
+            }
+            None
+        };
+        // No memory for the cut: the VMA goes whole.
+        if let Some(c) = cut { if self.try_split_at(c).is_ok() { lo = c; } }
+        self.unmap_range_inner(lo, end - lo, tables).then_some(lo)
+    }
+
+    /// Free the empty page tables of `[at, end)`, those of one GiB in one hold; returns the address to go on at, `end` when done. May run
+    /// at any time: only empty tables go, and a table that is needed again is made again.
+    pub fn prune_step(&mut self, at: usize, end: usize) -> usize {
+        let pt = self.page_table_root;
+        // Where the next GiB with tables after the first one begins: absent ones cost nothing.
+        let next = unsafe { crate::paging::count_user_page_tables(pt, at, 1) }.1.min(end);
+        let mut tables: Vec<usize> = Vec::new();
+        unsafe { crate::paging::prune_user_page_tables(pt, at, next, &mut tables); }
+        if !tables.is_empty() {
+            let t = tlb_flush_range_start(pt, at, (next - at) / PAGE_SIZE);
+            free_after_flush(Deferred { owner: pt, tickets: alloc::vec![t], frames: Vec::new(), blocks: Vec::new(), dev: Vec::new(), tables });
+        }
+        next
+    }
+
+    /// Take the page-table entries of the resident pages of `[at, end)` away, one bounded hold; returns the address to go on at, `end`
+    /// when done. The pages stay: a touch puts the entry back. Before a move of a large mapping, whose own hold then finds few of them.
+    pub fn drop_entries(&mut self, at: usize, end: usize, width: &mut usize) -> usize {
+        // A fault repairs entries of per-page VMAs only.
+        for r in self.regions.iter_mut().flatten().filter(|r| r.start < end && r.end > at) {
+            if !r.try_make_lazy() { return end; }
+        }
+        let Some((lo, hi)) = self.walk_window(at, end, width, |r| r.lazy) else { return end };
+        notify_range_invalidate(self.page_table_root, lo, hi - lo);
+        let pt = self.page_table_root;
+        let (mut next, mut left, mut top) = (hi, WALK_BUDGET, lo);
+        for r in self.regions.iter().flatten().filter(|r| r.lazy && r.start < hi && r.end > lo && r.has_pages()) {
+            let (first, last) = ((r.start.max(lo) - r.start) / PAGE_SIZE, (r.end.min(hi) - r.start) / PAGE_SIZE);
+            for (i, _) in r.lazy_pages.present_from(first).take_while(|&(i, _)| i < last) {
+                let va = r.start + i * PAGE_SIZE;
+                if left == 0 { next = next.min(va); break; }
+                left -= 1;
+                unsafe { unmap_page(pt, va); }
+                top = top.max(va + PAGE_SIZE);
+            }
+        }
+        tlb_flush_range(pt, lo, (top - lo) / PAGE_SIZE);
+        next
+    }
+
+    fn unmap_range_inner(&mut self, virt: usize, len: usize, prune: bool) -> bool {
         if len == 0 { return true; }
         let virt = virt & !(PAGE_SIZE - 1);
         let len  = (len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
@@ -2781,7 +2865,7 @@ impl AddressSpace {
         crate::lockprof::seg(1, q1);
         let q2 = crate::lockprof::t();
         let mut tables: Vec<usize> = Vec::new();
-        unsafe { crate::paging::prune_user_page_tables(pt, virt, end, &mut tables); }
+        if prune { unsafe { crate::paging::prune_user_page_tables(pt, virt, end, &mut tables); } }
         crate::lockprof::seg(2, q2);
         let q3 = crate::lockprof::t();
         let mut tickets = Vec::new();
@@ -2957,7 +3041,7 @@ impl AddressSpace {
         let select = if discard { VmaRegion::discardable } else { VmaRegion::strippable };
         let Some((lo, hi)) = self.walk_window(at, end, width, select) else { return end };
         self.update_hiwater();
-        if discard { notify_range_invalidate(self.page_table_root, lo, hi - lo); }
+        notify_range_invalidate(self.page_table_root, lo, hi - lo);
         let pt = self.page_table_root;
         let mut next = hi;
         let mut left = WALK_BUDGET;
@@ -3216,7 +3300,7 @@ impl AddressSpace {
             if old_end > r.end { return -14; }
             if old_end != r.end || r.file_cap == usize::MAX || new_end > USER_VA_END
                 || new_end <= old_end
-                || (r.vmo != 0 && tail.len() != (new_end - old_end) / PAGE_SIZE)
+                || (r.vmo != 0 && !tail.is_empty() && tail.len() != (new_end - old_end) / PAGE_SIZE)
             {
                 return -12;
             }
@@ -3240,7 +3324,7 @@ impl AddressSpace {
     /// shared file, a tmpfs/memfd object) keeps sharing with every other
     /// mapper, and a private one keeps its copy-on-write state. A grown tail
     /// faults in through the VMA's object or file as usual; a tmpfs/memfd
-    /// VMA's tail is `tail` (taken over only on success). With `dontunmap`
+    /// VMA's tail is `tail` (taken over only on success; empty: it faults in too). With `dontunmap`
     /// (MREMAP_DONTUNMAP, private anonymous only) the old range stays mapped,
     /// empty. Returns `dest` or a negative errno.
     pub fn mremap_move(&mut self, addr: usize, old_len: usize, dest: usize, new_len: usize,
@@ -3257,7 +3341,7 @@ impl AddressSpace {
         if self.overlap_end(dest, new_len).is_some() { return -12; }
         let src = match self.mremap_source(addr, old_len) { Ok(s) => s, Err(e) => return e };
         let grow_pages = (new_len - old_len) / PAGE_SIZE;
-        if src.vmo != 0 && tail.len() != grow_pages { return -12; }
+        if src.vmo != 0 && !tail.is_empty() && tail.len() != grow_pages { return -12; }
         if dontunmap && !src.private_anon { return -22; }
         if src.device {
             // A device aperture is never split or grown (Linux: EFAULT for a
@@ -3301,9 +3385,15 @@ impl AddressSpace {
         // a mapping without access rights may still have had PTEs installed
         // (and the frames are freed once the new range goes away).
         let mut had_pte = false;
-        for (i, _) in r.lazy_pages.present() {
-            unsafe { unmap_page(pt, addr + i * PAGE_SIZE); }
+        if r.lazy_count > WALK_BUDGET {
+            // Most went before this hold (`drop_entries`): by the tables there are, not by the pages.
+            unsafe { crate::paging::unmap_pages(pt, addr, old_pages); }
             had_pte = true;
+        } else {
+            for (i, _) in r.lazy_pages.present() {
+                unsafe { unmap_page(pt, addr + i * PAGE_SIZE); }
+                had_pte = true;
+            }
         }
         let mut tables: Vec<usize> = Vec::new();
         if !dontunmap {
@@ -3318,7 +3408,8 @@ impl AddressSpace {
         r.start = dest;
         r.end = dest + old_len;
         if access {
-            for (i, phys) in r.lazy_pages.present() {
+            // The first ones; the caller brings the others in (`mprotect_pages`), or a touch does.
+            for (i, phys) in r.lazy_pages.present().take(WALK_BUDGET) {
                 // A frame still shared copy-on-write stays read-only; a
                 // clean file page too. An entry without memory for its table
                 // is put there by the first access (`plan_fault`).
@@ -3790,6 +3881,7 @@ impl AddressSpace {
             region.flags = new_flags;
             changed = true;
         }
+        if changed { self.shape += 1; }
         changed
     }
 
@@ -4588,6 +4680,8 @@ impl AddressSpace {
 
     /// The table changed its shape (see `shape`).
     pub(crate) fn note_shape(&mut self) { self.shape += 1; }
+    /// Changes whenever a VMA comes, goes, or changes its extent or protection; not when pages do.
+    pub fn shape(&self) -> u64 { self.shape }
 
     /// Fill `a` with the lowest VMAs that end above `from`, in address order. One scan of the unsorted table, no memory.
     fn vmas_ahead(&self, from: usize, a: &mut VmaAhead) {

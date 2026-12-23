@@ -150,6 +150,22 @@ impl PageVec {
         None
     }
 
+    /// Where the last part of `[from, to)` begins that holds at most `max` frames (and as few empty chunks as [`take_range`](Self::take_range)
+    /// allows for that many), at the edge of a chunk. `None`: all of it does.
+    pub fn last_part(&self, from: usize, to: usize, max: usize) -> Option<usize> {
+        let (mut stop, mut n, mut chunks) = (to.min(self.len), 0usize, 0usize);
+        while stop > from {
+            let base = (stop - 1) / CHUNK * CHUNK;
+            let c = &self.chunks[base / CHUNK];
+            let lo = from.max(base) - base;
+            n += c.get(lo..(stop - base).min(c.len())).map_or(0, |s| s.iter().filter(|&&p| p != 0).count());
+            chunks += 1;
+            if n > max || chunks > max.saturating_mul(EMPTY_PER_PAGE) { return Some(stop).filter(|&s| s < to.min(self.len)); }
+            stop = base;
+        }
+        None
+    }
+
     /// Cost of looking for the frames of `span` slots from slot `from`, in frames (see [`take_range`](Self::take_range)).
     pub fn scan_cost(&self, from: usize, span: usize) -> usize {
         self.len.saturating_sub(from).min(span) / (CHUNK * EMPTY_PER_PAGE)
