@@ -31,7 +31,7 @@ mod nr {
     pub const MQ_OPEN: i64 = 240; pub const MQ_UNLINK: i64 = 241; pub const MQ_TIMEDSEND: i64 = 242;
     pub const MQ_TIMEDRECEIVE: i64 = 243; pub const MQ_NOTIFY: i64 = 244; pub const MQ_GETSETATTR: i64 = 245;
     pub const SETGROUPS: i64 = 116; pub const SETRESUID: i64 = 117; pub const SETRESGID: i64 = 119; pub const UMASK: i64 = 95;
-    pub const FCHOWNAT: i64 = 260; pub const FCHMODAT: i64 = 268; pub const FACCESSAT: i64 = 269; pub const FCHMOD: i64 = 91;
+    pub const FCHOWNAT: i64 = 260; pub const FCHMODAT: i64 = 268; pub const FACCESSAT: i64 = 269; pub const FCHMOD: i64 = 91; pub const PRLIMIT64: i64 = 302;
 }
 #[cfg(target_arch = "aarch64")]
 mod nr {
@@ -43,7 +43,7 @@ mod nr {
     pub const MQ_OPEN: i64 = 180; pub const MQ_UNLINK: i64 = 181; pub const MQ_TIMEDSEND: i64 = 182;
     pub const MQ_TIMEDRECEIVE: i64 = 183; pub const MQ_NOTIFY: i64 = 184; pub const MQ_GETSETATTR: i64 = 185;
     pub const SETGROUPS: i64 = 159; pub const SETRESUID: i64 = 147; pub const SETRESGID: i64 = 149; pub const UMASK: i64 = 166;
-    pub const FCHOWNAT: i64 = 54; pub const FCHMODAT: i64 = 53; pub const FACCESSAT: i64 = 48; pub const FCHMOD: i64 = 52;
+    pub const FCHOWNAT: i64 = 54; pub const FCHMODAT: i64 = 53; pub const FACCESSAT: i64 = 48; pub const FCHMOD: i64 = 52; pub const PRLIMIT64: i64 = 261;
 }
 
 const O_RDONLY: i64 = 0; const O_RDWR: i64 = 2; const O_CREAT: i64 = 0o100; const O_EXCL: i64 = 0o200;
@@ -374,6 +374,45 @@ unsafe fn t_permissions() {
     check(b"root removes its queue", mq_unlink(b"/mqt_p_644"), 0);
 }
 
+/// RLIMIT_MSGQUEUE: a queue of 4 messages of 16 bytes counts 4 * (16 + 112).
+unsafe fn limit_1002() {
+    let lim = [1024u64, 1024];
+    check(b"prlimit RLIMIT_MSGQUEUE", sc(nr::PRLIMIT64, [0, 12, lim.as_ptr() as i64, 0, 0, 0]), 0);
+    let make = |n: &[u8]| mq_open(n, O_CREAT | O_EXCL | O_RDWR, Some((4, 16)));
+    let (a, b) = (make(b"/mqt_l_a"), make(b"/mqt_l_b"));
+    truth(b"two queues within the limit", a >= 0 && b >= 0);
+    check(b"the third is over it", make(b"/mqt_l_c"), -24);
+    mq_unlink(b"/mqt_l_a");
+    check(b"a removed queue counts while it is open", make(b"/mqt_l_c"), -24);
+    close(a);
+    let c = make(b"/mqt_l_c");
+    truth(b"room again after its last close", c >= 0);
+    for q in [b, c] { close(q); }
+    mq_unlink(b"/mqt_l_b"); mq_unlink(b"/mqt_l_c");
+}
+
+/// The queues of an IPC namespace go with it: neither a limit nor a later namespace sees them.
+unsafe fn t_dead_namespaces() {
+    let mut bad = 0;
+    for _ in 0..100 {
+        let k = fork();
+        if k == 0 {
+            if sc(nr::UNSHARE, [0x0800_0000, 0, 0, 0, 0, 0]) != 0 { _exit(1); }
+            // The last namespace goes a moment after its last process.
+            let end = now_ns() + 3_000_000_000;
+            loop {
+                let q = mq_mode(b"/mqt_left", O_CREAT | O_EXCL | O_RDWR, 0o600);
+                if q >= 0 { _exit(0); }
+                if q != -24 || now_ns() > end { _exit(2); }
+            }
+        }
+        let mut st = 0;
+        waitpid(k, &mut st, 0);
+        bad += (st != 0) as i64;
+    }
+    check(b"a queue in each of 100 namespaces, one after the other", bad, 0);
+}
+
 /// Another process that makes one queue after the other, all with names of its own, and must get back what it sent.
 unsafe fn own_queues() -> ! {
     loop {
@@ -455,6 +494,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     t_fs();
     t_proc();
     t_permissions();
+    as_user(1002, limit_1002);
+    t_dead_namespaces();
     t_two_processes();
     t_open_unlink();
     puts(b"--- mqtest done: "); putn(FAILS as i64); puts(b" failed ---\n");

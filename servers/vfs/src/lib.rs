@@ -14001,6 +14001,7 @@ fn handle_close_all(pid: u32) -> Message {
         }
         drop(t);
     }
+    mqueue::reap();
     ok_reply()
 }
 

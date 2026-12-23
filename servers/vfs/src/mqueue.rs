@@ -13,11 +13,13 @@
 
 use alloc::vec::Vec;
 use spin::Mutex;
-use crate::slotid::{SlotId, MAX_SLOTS};
+use crate::slotid::SlotId;
 use crate::{err_reply, ok_reply, O_DIRECTORY, VnodeKind, FdEntry, TblSlot, find_tbl, get_or_create, ofd};
 
 pub const MQ_DIR: &[u8] = b"/dev/mqueue";
 const NAME_MAX: usize = 255;
+/// In all namespaces together.
+const MAX_QUEUES: usize = 4096;
 const O_ACCMODE: u32 = 3;
 const O_CREAT: u32 = 0o100;
 const O_EXCL: u32 = 0o200;
@@ -39,7 +41,11 @@ struct Msg { prio: u32, data: Vec<u8> }
 
 struct Mq {
     id: SlotId,
-    ns: u32,
+    /// `sched::ns::key_of` its IPC namespace.
+    ns: u64,
+    /// Real uid of the maker, whose RLIMIT_MSGQUEUE it counts for with `charge` bytes.
+    payer: u32,
+    charge: u64,
     name: Vec<u8>,
     maxmsg: i64,
     msgsize: i64,
@@ -75,8 +81,33 @@ impl Mq {
     }
 }
 
+/// The caller's IPC namespace.
+fn ipc_key(pid: u32) -> u64 { sched::ns::key_of(sched::ns::ipcns_of(pid)) }
+
+/// Remove the queues of IPC namespaces that are gone; the ones still open go with their last descriptor.
+pub fn reap() {
+    if !sched::ns::take_ipc_gone() { return; }
+    let mut from = 0;
+    loop {
+        let gone = {
+            let mut mqs = MQS.lock();
+            let Some(i) = mqs.iter().skip(from).position(|q| matches!(q, Some(q) if !q.unlinked && !sched::ns::key_live(q.ns))) else { return };
+            from += i + 1;
+            let e = &mut mqs[from - 1];
+            match e { Some(q) if q.refs != 0 => { q.unlinked = true; None } _ => e.take() }
+        };
+        if let Some(q) = gone { sched::wake_poll_key(key(q.id)); }
+    }
+}
+
+/// What a queue counts for in RLIMIT_MSGQUEUE (Linux: its messages with their headers and the nodes of the tree).
+fn charge_of(maxmsg: i64, msgsize: i64) -> Option<u64> {
+    const PER_MSG: u64 = 48 + 64;
+    (maxmsg as u64).checked_mul((msgsize as u64).checked_add(PER_MSG)?)
+}
+
 /// The directory of the queues of IPC namespace `ns`: anybody may make one, only its owner removes it.
-fn dir_meta(ns: u32) -> xattr::FileMeta {
+fn dir_meta(ns: u64) -> xattr::FileMeta {
     let uid = sched::ns::root_k(sched::ns::owner_userns(NS_KIND_IPC, ns as _)).unwrap_or(0);
     xattr::FileMeta { mode: 0o041777, uid, gid: uid }
 }
@@ -90,7 +121,7 @@ fn put(id: SlotId, also: impl FnOnce(&mut Mq)) {
         let Some(q) = live(&mut mqs, id) else { return };
         q.refs = q.refs.saturating_sub(1);
         also(q);
-        if q.refs != 0 || !q.unlinked { return; }
+        if q.refs != 0 || !(q.unlinked || !sched::ns::key_live(q.ns)) { return; }
         mqs[id.index()].take()
     };
     drop(gone);
@@ -140,7 +171,7 @@ fn clean_name(name: &[u8]) -> Result<&[u8], isize> {
     Ok(n)
 }
 
-fn find(mqs: &[Option<Mq>], ns: u32, name: &[u8]) -> Option<usize> {
+fn find(mqs: &[Option<Mq>], ns: u64, name: &[u8]) -> Option<usize> {
     mqs.iter().position(|q| matches!(q, Some(q) if !q.unlinked && q.ns == ns && q.name == name))
 }
 
@@ -152,8 +183,12 @@ pub fn open(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64
 }
 
 fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i64)>) -> isize {
-    let ns = sched::ns::ipcns_of(pid) as u32;
+    let ns = ipc_key(pid);
     let (cred, umask) = (crate::cred_of(pid), sched::umask(u32::MAX));
+    let (payer, limit) = if oflag & O_CREAT == 0 { (0, 0) } else {
+        reap();
+        (sched::cred_snap_of(pid).map_or(0, |s| s.ruid), sched::rlimit_of(pid, sched::task::RLIMIT_MSGQUEUE))
+    };
     // Before the lock: memory for a queue that may have to be made.
     let mut own = Vec::new();
     if oflag & O_CREAT != 0 {
@@ -182,19 +217,25 @@ fn open_named(pid: u32, name: &[u8], oflag: u32, mode: u32, attr: Option<(i64, i
                     }
                     None => (*MSG_DEFAULT.lock(), *MSGSIZE_DEFAULT.lock()),
                 };
-                let live = mqs.iter().filter(|q| q.is_some()).count() as i64;
-                if live >= *QUEUES_MAX.lock() { return -28; } // ENOSPC
+                let (mut here, mut paid) = (0, 0u64);
+                for q in mqs.iter().flatten() {
+                    here += (q.ns == ns) as i64;
+                    if q.payer == payer { paid += q.charge; }
+                }
+                if here >= *QUEUES_MAX.lock() { return -28; } // ENOSPC
+                let Some(charge) = charge_of(maxmsg, msgsize) else { return -75 }; // EOVERFLOW
+                if paid.saturating_add(charge) > limit { return -24; } // EMFILE
                 let s = match mqs.iter().position(|q| q.is_none()) {
                     Some(s) => s,
                     None => {
-                        if mqs.len() >= MAX_SLOTS || mqs.try_reserve(1).is_err() { return -12; }
+                        if mqs.len() >= MAX_QUEUES || mqs.try_reserve(1).is_err() { return -12; }
                         mqs.push(None);
                         mqs.len() - 1
                     }
                 };
                 let id = SlotId::new(s);
                 mqs[s] = Some(Mq {
-                    id, ns, name: own, maxmsg, msgsize, mode: mode & 0o7777 & !umask,
+                    id, ns, payer, charge, name: own, maxmsg, msgsize, mode: mode & 0o7777 & !umask,
                     uid: cred.euid, gid: cred.egid,
                     refs: 1, unlinked: false, seq: 1, bytes: 0, msgs: Vec::new(),
                     recv_waiters: 0, notify: None,
@@ -241,7 +282,7 @@ pub fn ref_dec(id: SlotId, pid: u32) {
 
 pub fn unlink(pid: u32, name: &[u8]) -> isize {
     let name = match clean_name(name) { Ok(n) => n, Err(e) => return e };
-    let ns = sched::ns::ipcns_of(pid) as u32;
+    let ns = ipc_key(pid);
     let (cred, dir) = (crate::cred_of(pid), dir_meta(ns));
     let mut mqs = MQS.lock();
     let Some(e) = find(&mqs, ns, name).and_then(|s| mqs.get_mut(s)) else { return -2 };
@@ -361,7 +402,7 @@ fn with<T>(pid: u32, w: Which, f: impl FnOnce(&mut Mq) -> T) -> Option<T> {
     match w {
         Which::Id(id) => live(&mut MQS.lock(), id).map(f),
         Which::Name(name) => {
-            let ns = sched::ns::ipcns_of(pid) as u32;
+            let ns = ipc_key(pid);
             let mut mqs = MQS.lock();
             let s = find(&mqs, ns, name)?;
             mqs[s].as_mut().map(f)
@@ -408,7 +449,7 @@ pub fn chown(pid: u32, w: Which, uid: u32, gid: u32) -> ipc::Message {
 
 /// Names of the queues of `pid`'s IPC namespace, with their inodes.
 pub fn list(pid: u32) -> Vec<(Vec<u8>, u64)> {
-    let ns = sched::ns::ipcns_of(pid) as u32;
+    let ns = ipc_key(pid);
     let mqs = MQS.lock();
     let mut v: Vec<(Vec<u8>, u64)> = Vec::new();
     for (i, q) in mqs.iter().enumerate() {
