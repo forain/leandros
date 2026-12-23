@@ -18,7 +18,7 @@ const SIZE: usize = (LAST + 1) * PG;
 
 /// What the server and the test tell each other, in shared memory.
 #[repr(C)]
-struct Ctl { up: AtomicU32, hold: [AtomicU32; 2], held: [AtomicU32; 2] }
+struct Ctl { up: AtomicU32, go: AtomicU32, hold: [AtomicU32; 2], held: [AtomicU32; 2] }
 static HOW: [&str; 2] = ["first page", "last page"];
 
 fn now() -> u64 {
@@ -95,9 +95,10 @@ fn serve(dir: &std::ffi::CStr, c: &Ctl) -> i32 {
     }
 }
 
-/// The page for the child's number is gone when clone() wants to store it, and its server does not answer. A seal asked for
-/// meanwhile gets an answer (EBUSY: a fork may just be copying a mapping), new shared mappings can be made, and clone()
-/// ends with both numbers stored when the server answers.
+/// The page for the child's number is gone when clone() wants to store it, and its server does not answer. Meanwhile this
+/// process and another one seal a file and make new shared mappings as ever. A file that the parent had mapped when the
+/// child got its copy cannot be sealed, though the parent's own mapping is gone: the child has it. clone() ends with both
+/// numbers stored when the server answers.
 pub fn fork_stall(o: &mut Out) {
     let what = "forkstall seal while a fork waits for a page";
     let ctl = map_shared();
@@ -122,6 +123,19 @@ fn map_shared() -> *mut u8 {
     p
 }
 
+/// Seal the memfd `a`, and map the memfd `b` to write to it.
+fn seal_and_map(who: &str, a: i32, b: i32) -> Result<String, String> {
+    let t = now();
+    let e = if unsafe { fcntl(a, ADD_SEALS, WRITE) } == 0 { 0 } else { errno() };
+    let seal = now() - t;
+    let q = unsafe { mmap(std::ptr::null_mut(), PG, 3, 1, b, 0) };
+    let mapped = now() - t - seal;
+    if q as isize == -1 { return Err(format!("{who}: mmap of another file: errno {}", errno())); }
+    unsafe { munmap(q, PG); }
+    let text = format!("{who}: seal: errno {e} after {seal} ms, mapping after {mapped} ms");
+    if e != 0 || seal > 4000 || mapped > 4000 { Err(text) } else { Ok(text) }
+}
+
 fn stalled(c: &Ctl, path: &str) -> Result<String, String> {
     let f = opn(path, O_RDWR);
     let p = unsafe { mmap(std::ptr::null_mut(), SIZE, 3, 1, f, 0) };
@@ -129,6 +143,18 @@ fn stalled(c: &Ctl, path: &str) -> Result<String, String> {
     unsafe { madvise(p, SIZE, 1); } // MADV_RANDOM: one page at a time
     let (a, b) = (p as usize + LAST * PG + 8, p as usize + 8);
     let word = |at: usize| unsafe { (at as *const u32).read_volatile() };
+    let m = [memfd(&[0; PG]), memfd(&[0; PG]), memfd(&[0; PG])];
+    let k = unsafe { fork() };
+    if k == 0 {
+        if !until(30_000, || c.go.load(SeqCst) != 0) { unsafe { _exit(2) } }
+        let r = seal_and_map("another process", m[0], m[2]);
+        if let Err(e) = &r { println!("{e}"); }
+        unsafe { _exit(r.is_err() as i32) }
+    }
+    if k < 0 { return Err(format!("fork: errno {}", errno())); }
+    let kept = memfd(&[0; PG]);
+    let q = unsafe { mmap(std::ptr::null_mut(), PG, 3, 1, kept, 0) };
+    if q as isize == -1 { return Err(format!("mmap of a memfd: errno {}", errno())); }
     let (done, pid) = (AtomicU32::new(0), AtomicU32::new(0));
     let held = |i: usize| until(5000, || c.held[i].load(SeqCst) != 0 || done.load(SeqCst) != 0) && done.load(SeqCst) == 0;
     let r = std::thread::scope(|s| {
@@ -150,29 +176,31 @@ fn stalled(c: &Ctl, path: &str) -> Result<String, String> {
                 c.hold[0].store(0, SeqCst);
             }
             if !held(1) { return Err(format!("clone() did not wait for the {}", HOW[1])); }
-            let (m, other) = (memfd(&[0; PG]), memfd(&[0; PG]));
-            let t = now();
-            let e = match unsafe { fcntl(m, ADD_SEALS, WRITE) } { 0 => 0, _ => errno() };
-            let seal = now() - t;
-            let q = unsafe { mmap(std::ptr::null_mut(), PG, 3, 1, other, 0) };
-            let mapped = now() - t - seal;
-            if q as isize == -1 { return Err(format!("mmap of another file: errno {}", errno())); }
-            unsafe { munmap(q, PG); close(other); }
+            // the parent's mapping goes, the copy in the child stays
+            unsafe { munmap(q, PG); }
+            // another process first: it has nothing to do with the fork that waits
+            c.go.store(1, SeqCst);
+            let mut st = -1;
+            if unsafe { waitpid(k, &mut st, 0) } != k || st != 0 { return Err(format!("another process: status {st:#x}")); }
+            let text = seal_and_map("this process", m[1], m[2])?;
+            let busy = if unsafe { fcntl(kept, ADD_SEALS, WRITE) } == 0 { 0 } else { errno() };
+            if busy != 16 { return Err(format!("{text}; the seal of the file the child has mapped: errno {busy}, not EBUSY")); }
             if done.load(SeqCst) != 0 { return Err("clone() ended too early".into()); }
-            if !matches!(e, 0 | 16) || seal > 4000 || mapped > 4000 { return Err(format!("the seal took {seal} ms, errno {e}; the mapping {mapped} ms")); }
-            Ok((m, format!("seal: errno {e} after {seal} ms, mapping after {mapped} ms")))
+            Ok(text)
         })();
         for h in &c.hold { h.store(0, SeqCst); }
+        c.go.store(1, SeqCst);
         r
     });
+    unsafe { waitpid(k, std::ptr::null_mut(), 0); } // unless that was done
     let n = pid.load(SeqCst) as i32;
     if n > 0 { unsafe { waitpid(n, std::ptr::null_mut(), 0); } }
-    let (m, text) = r?;
+    let text = r?;
     let words = (word(a), word(b));
     unsafe { munmap(p, SIZE); close(f); }
     if n <= 0 || words != (n as u32, n as u32) { return Err(format!("{text}; child {n}, stored {words:?}")); }
-    // nobody waits any more: the seal is taken
-    if unsafe { fcntl(m, ADD_SEALS, WRITE) } != 0 { return Err(format!("{text}; the seal afterwards: errno {}", errno())); }
-    unsafe { close(m); }
+    // the child is gone, and its mapping with it
+    if unsafe { fcntl(kept, ADD_SEALS, WRITE) } != 0 { return Err(format!("{text}; the seal afterwards: errno {}", errno())); }
+    for d in [m[0], m[1], m[2], kept] { unsafe { close(d); } }
     Ok(text)
 }

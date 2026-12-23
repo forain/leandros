@@ -394,7 +394,7 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             return -3; // ESRCH — the task exited while the clone was unlocked
         }
         // Still under the parent's `busy`: which walks over all address spaces the child is up to date with.
-        let walks = crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr });
+        let mut walks = crate::aswalk::ForkMark::take(unsafe { &*as_raw_ptr });
         unsafe { super::unlock_address_space(as_raw_ptr); }
         if quiesced { super::unquiesce_thread_group(); }
         FORK_HOLDS.store(holds, core::sync::atomic::Ordering::Relaxed);
@@ -670,7 +670,10 @@ pub fn fork_current_with(frame_ptr: usize, opts: ForkOpts, before_enqueue: impl 
             if !(protect || zap) {
                 if refused_locked(&rq, parent_pid, true, pidns_target) || words.store() { break rq; }
                 drop(rq);
-                words.page_in();
+                match child.address_space.as_ref() {
+                    Some(a) => walks.paused(a, || words.page_in()),
+                    None => words.page_in(),
+                }
                 continue;
             }
             // A write-back or a truncate went through all processes while this child was in none of them. Do to the
