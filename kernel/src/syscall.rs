@@ -700,8 +700,8 @@ fn net_reply_val(reply: &Message) -> isize {
     i64::from_le_bytes(bytes) as isize
 }
 
-/// Upper bound of user-space virtual addresses (canonical hole on 48-bit VA).
-const USER_SPACE_END: usize = 0x0000_8000_0000_0000;
+/// Upper bound of user-space virtual addresses.
+const USER_SPACE_END: usize = mm::vmm::USER_VA_END;
 
 /// Default user stack top for a freshly exec'd process.
 const USER_STACK_TOP: usize = 0x0000_7fff_ffff_f000;

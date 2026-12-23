@@ -130,6 +130,9 @@ pub unsafe fn free_user_page_tables(page_table_root: usize) -> usize {
 }
 
 /// Map a single virtual page to a physical frame in the given address space.
+///
+/// A user page ends below [`crate::vmm::USER_VA_END`], or this answers false
+/// like a page table that could not be allocated.
 pub unsafe fn map_page(
     page_table_root: usize,
     virt: usize,
