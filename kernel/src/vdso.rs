@@ -480,17 +480,15 @@ pub fn init() {
 /// Refresh the data page from the timekeeping state (seqlock writer).
 pub fn publish() {
     let Some(v) = vvar() else { return };
-    let mut p = [0u64; 3];
-    let st = unsafe { arch_clock_params(p.as_mut_ptr()) };
-    let trusted = match crate::cmdline_knob("vdso.tsc") {
-        Some("0") => false,
-        Some("1") => true,
-        _ => st & 2 != 0,
-    };
-    let enabled = st & 1 != 0 && trusted;
+    let forced = match crate::cmdline_knob("vdso.tsc") { Some("0") => Some(false), Some("1") => Some(true), _ => None };
     // The timer interrupt publishes too (pvclock::watch): it must not land on a writer of its own CPU.
     let irq = sched::ksync::irq_save();
     while WRITER.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() { core::hint::spin_loop(); }
+    // Read under the lock: a state from before it could be older than the one the last writer published ("TSC trusted" after
+    // the tick found the TSCs apart), and nobody would correct it.
+    let mut p = [0u64; 3];
+    let st = unsafe { arch_clock_params(p.as_mut_ptr()) };
+    let enabled = st & 1 != 0 && forced.unwrap_or(st & 2 != 0);
     unsafe {
         let seq = &*(v as *const core::sync::atomic::AtomicU32);
         let s = seq.load(Ordering::Relaxed);
