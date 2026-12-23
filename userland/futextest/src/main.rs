@@ -1805,7 +1805,7 @@ fn map_at(hint: usize, fd: i32) -> *mut u8 {
 }
 
 /// FUTEX_WAKE checks its address like every other operation: EINVAL when it isn't aligned, EFAULT outside user space, and a
-/// private wake at a user address nobody waits at is 0, mapped or not.
+/// private wake at a user address nobody waits at is 0, mapped or not. WAIT, CMP_REQUEUE and LOCK_PI: EINVAL as well.
 fn wake_address() -> bool {
     let wake = |a: usize, op: i64| -> i64 {
         let r = unsafe { syscall(nr::FUTEX, a, op, 1i64, 0i64, 0i64, 0i64) };
@@ -1814,7 +1814,8 @@ fn wake_address() -> bool {
     let word = 0u64;
     let a = &word as *const u64 as usize;
     let got = [wake(a, 129), wake(a + 1, 129), wake(a + 2, 1), wake(usize::MAX - 4095, 129), wake(usize::MAX - 4095, 1), wake(4096, 129)];
-    report("wake_address", got == [0, -22, -22, -14, -14, 0], format!("{got:?}"))
+    let others = [128, 132, 134].map(|op| wake(a + 2, op));
+    report("wake_address", got == [0, -22, -22, -14, -14, 0] && others == [-22; 3], format!("{got:?} {others:?}"))
 }
 
 fn main() {

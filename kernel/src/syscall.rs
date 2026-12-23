@@ -6812,12 +6812,12 @@ fn sys_mprotect(addr: usize, len: usize, prot: usize) -> isize {
     let data_lim = if prot & 2 != 0 { sched::current_rlimit(sched::task::RLIMIT_DATA) } else { sched::task::RLIM_INFINITY };
     // One hold for the checks and the change: another thread may put a mapping with other limits there in between.
     let r = with_current_address_space_mut(|as_| {
-        // PROT_EXEC on a mapping of a file from a noexec mount: EACCES (mmap itself says EPERM).
-        if prot & 4 != 0 && as_.range_noexec_mount(addr, len) { return -13; }
-        if prot & 2 != 0 && as_.range_nomaywrite(addr, len) { return -13; }
-        // The change goes up to the first hole, which makes the answer ENOMEM.
+        // The change goes up to the first hole, which makes the answer ENOMEM. What is behind the hole isn't looked at.
         let Some(end) = as_.mapped_until(a0, e0) else { return -12 };
         if end == a0 { return -12; }
+        // PROT_EXEC on a mapping of a file from a noexec mount: EACCES (mmap itself says EPERM).
+        if prot & 4 != 0 && as_.range_noexec_mount(a0, end - a0) { return -13; }
+        if prot & 2 != 0 && as_.range_nomaywrite(a0, end - a0) { return -13; }
         // Private pages that become writable count for RLIMIT_DATA.
         if data_lim != sched::task::RLIM_INFINITY {
             let new = as_.not_data_pages(a0, end);

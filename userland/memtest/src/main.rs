@@ -1300,6 +1300,7 @@ unsafe fn test_stack_overflow_segv() -> bool {
 
 /// mprotect over a hole is ENOMEM; the part before the hole has changed, the part behind it hasn't. Over nothing: ENOMEM.
 unsafe fn test_mprotect_hole() -> bool {
+    const MAP_FIXED: i32 = 0x10;
     let name = b"mprotect_hole\0";
     let p = mmap(core::ptr::null_mut(), 3 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as *mut u8;
     if p as isize == -1 { return report(name, false); }
@@ -1313,9 +1314,18 @@ unsafe fn test_mprotect_hole() -> bool {
     let first = in_child(store);
     AT = p.add(2 * PAGE);
     let last = in_child(store);
+    // A mapping behind the hole that can't become writable doesn't count: the first page (read-only by now) changes back.
+    let fd = open(b"/bin/memtest\0".as_ptr(), 0 /* O_RDONLY */, 0);
+    let ro = mmap(p.add(2 * PAGE) as _, PAGE, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) as *mut u8 == p.add(2 * PAGE);
+    close(fd);
+    let refused = mprotect_raw(p.add(2 * PAGE), PAGE, PROT_READ | PROT_WRITE);
+    let behind = mprotect_raw(p, 3 * PAGE, PROT_READ | PROT_WRITE);
+    AT = p;
+    let again = in_child(store);
     munmap(p as _, PAGE);
     munmap(p.add(2 * PAGE) as _, PAGE);
-    report(name, over == -12 && none == -12 && first & 0x7f == 11 && last == 0)
+    report(name, over == -12 && none == -12 && first & 0x7f == 11 && last == 0
+        && ro && refused == -13 && behind == -12 && again == 0)
 }
 
 unsafe fn mprotect_raw(p: *mut u8, len: usize, prot: i32) -> isize {
