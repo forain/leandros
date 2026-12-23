@@ -201,7 +201,8 @@ pub fn set_dir_owner(cg: CgId, uid: u32, gid: u32) {
 
 /// mkdir: a new child of `parent_cg`. Errors: ENOENT parent gone, EEXIST,
 /// EINVAL bad name, EAGAIN depth/descendant limit, ENOSPC table full.
-pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32) -> Result<CgId, isize> {
+/// `forget`: drop what others keep about the number, before the cgroup can be found.
+pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32, forget: fn(CgId)) -> Result<CgId, isize> {
     if !valid_name(name) { return Err(E_INVAL); }
     let mut t = TREE.lock();
     init_tree(&mut t);
@@ -249,6 +250,7 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32) -> Result<CgId, i
                 if a == 0 { break; }
                 a = parent(a);
             }
+            forget(i as CgId);
             ALIVE[i].store(1, Release);
             return Ok(i as CgId);
         }
@@ -258,8 +260,8 @@ pub fn create(parent_cg: CgId, name: &str, uid: u32, gid: u32) -> Result<CgId, i
 
 /// rmdir. EBUSY while it has tasks (zombies included), children, or a
 /// cgroup namespace rooted at it; EINVAL for the root; ENODEV when gone.
-/// Its accumulated CPU time moves to the parent.
-pub fn remove(cg: CgId) -> isize {
+/// Its accumulated CPU time moves to the parent. `forget`: as for [`create`], before the number can be given to another.
+pub fn remove(cg: CgId, forget: fn(CgId)) -> isize {
     if cg == 0 { return E_INVAL; }
     let mut t = TREE.lock();
     init_tree(&mut t);
@@ -284,6 +286,7 @@ pub fn remove(cg: CgId) -> isize {
         a = parent(a);
     }
     t.names[cg as usize].clear();
+    forget(cg);
     ALIVE[cg as usize].store(0, Release);
     crate::bpfcg::cg_released(cg);
     0

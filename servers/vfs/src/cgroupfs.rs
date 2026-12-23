@@ -73,7 +73,8 @@ const ALL: [F; 31] = [F::Procs, F::Threads, F::Controllers, F::SubtreeControl, F
 
 /// Stored (not enforced) controller knobs, keyed by (cgroup, file index).
 static KNOBS: Mutex<BTreeMap<(CgId, u8), String>> = Mutex::new(BTreeMap::new());
-pub fn forget_knobs(cg: CgId) {
+/// Called under the lock of the tree: nothing here may ask `cgroup` while it holds one of the two maps.
+fn forget_knobs(cg: CgId) {
     KNOBS.lock().retain(|k, _| k.0 != cg);
     FILE_OWNERS.lock().retain(|k, _| k.0 != cg);
 }
@@ -465,7 +466,7 @@ pub fn mkdir(pid: u32, path: &[u8]) -> isize {
     let Ok(n) = core::str::from_utf8(name) else { return -22 };
     // A name that collides with a control file of the parent is EEXIST.
     if file_by_name(cg, name).is_some() { return -17; }
-    match cgroup::create(cg, n, fsuid, sched::fsgid_of(pid)) { Ok(c) => { forget_knobs(c); 0 } Err(e) => e }
+    match cgroup::create(cg, n, fsuid, sched::fsgid_of(pid), forget_knobs) { Ok(_) => 0, Err(e) => e }
 }
 
 /// rmdir(path) by `pid`; 0 or -errno.
@@ -477,9 +478,7 @@ pub fn rmdir(pid: u32, path: &[u8]) -> isize {
             if cg == view_root(pid) { return -16; }
             let p = cgroup::parent(cg);
             if !may_write(pid, cgroup::dir_owner(p).0) { return -13; }
-            let r = cgroup::remove(cg);
-            if r == 0 { forget_knobs(cg); }
-            r
+            cgroup::remove(cg, forget_knobs)
         }
     }
 }
