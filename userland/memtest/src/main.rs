@@ -73,6 +73,8 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
             if !test_private_map_takes_stale_cache() { f += 1; }
             return f;
         }
+        // `memtest execsync`: only the check that code made executable by mprotect is the code in memory.
+        if cstr_eq(a, b"execsync") { return if test_mprotect_exec_fresh_code() { 0 } else { 1 }; }
         // `memtest vmreuse`: only the VA-reuse and page-table-pruning checks.
         if *a == b'v' && *a.add(1) == b'm' && *a.add(2) == b'r' {
             let mut f = 0;
@@ -169,6 +171,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8, _envp: *const *
     if !test_mmap_skips_occupied_ranges() { failures += 1; }
     if !test_mmap_fixed_noreplace() { failures += 1; }
     if !test_el0_cache_maintenance() { failures += 1; }
+    if !test_mprotect_exec_fresh_code() { failures += 1; }
     if !test_direction_flag_kernel_entry() { failures += 1; }
     if !test_madvise_dontneed() { failures += 1; }
     if !test_pagecache_shared_across_processes() { failures += 1; }
@@ -1608,6 +1611,62 @@ unsafe fn test_el0_cache_maintenance() -> bool {
 
 #[cfg(not(target_arch = "aarch64"))]
 unsafe fn test_el0_cache_maintenance() -> bool { true }
+
+/// Code the kernel put into a private mapping of a file (read(2) or a page copy, never this process's own
+/// stores) and that becomes executable by mprotect only: the CPU must run these bytes without any cache maintenance
+/// here, as on Linux. Each round uses other code, so an instruction cache that still holds the frames' old contents
+/// answers with an old number. Emulated CPUs have no such cache; this can only fail on real ones (or under KVM/HVF).
+unsafe fn test_mprotect_exec_fresh_code() -> bool {
+    let name = b"mprotect_exec_fresh_code\0";
+    const PROT_EXEC: i32 = 4;
+    const PAGES: usize = 16;
+    const ROUNDS: usize = 200;
+    let buf = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if buf as isize == -1 { return report(name, false); }
+    let mut ok = true;
+    // tmpfs: an eager copy; a disk file: pages of the page cache.
+    'all: for path in [&b"/tmp/.memtest-execsync\0"[..], &b"/root/.memtest-execsync\0"[..]] {
+        for round in 0..ROUNDS {
+            let fd = open(path.as_ptr(), 0o1102, 0o600); // O_RDWR | O_CREAT | O_TRUNC
+            if fd < 0 { ok = false; puts(b"  cannot create the file\0".as_ptr()); break 'all; }
+            for pg in 0..PAGES {
+                let want = (round * PAGES + pg) as u32 & 0x7fff;
+                let c = buf.add(pg * PAGE);
+                #[cfg(target_arch = "x86_64")] { // mov eax, imm32; ret
+                    *c = 0xb8;
+                    core::ptr::write_unaligned(c.add(1) as *mut u32, want);
+                    *c.add(5) = 0xc3;
+                }
+                #[cfg(target_arch = "aarch64")] { // mov w0, #imm16; ret
+                    *(c as *mut u32) = 0x5280_0000 | want << 5;
+                    *(c as *mut u32).add(1) = 0xd65f_03c0;
+                }
+            }
+            let mut done = 0usize;
+            while done < PAGES * PAGE {
+                let n = write(fd, buf.add(done), PAGES * PAGE - done);
+                if n <= 0 { break; }
+                done += n as usize;
+            }
+            let p = mmap(core::ptr::null_mut(), PAGES * PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+            close(fd);
+            unlink(path.as_ptr());
+            if done != PAGES * PAGE || p as isize == -1 { ok = false; puts(b"  cannot write or map the file\0".as_ptr()); break 'all; }
+            for pg in 0..PAGES { core::ptr::read_volatile(p.add(pg * PAGE)); } // resident before the mprotect
+            if mprotect_raw(p, PAGES * PAGE, PROT_READ | PROT_EXEC) != 0 {
+                ok = false; puts(b"  mprotect refused\0".as_ptr()); munmap(p, PAGES * PAGE); break 'all;
+            }
+            for pg in 0..PAGES {
+                let f: extern "C" fn() -> i32 = core::mem::transmute(p.add(pg * PAGE));
+                if f() as usize != (round * PAGES + pg) & 0x7fff { ok = false; }
+            }
+            munmap(p, PAGES * PAGE);
+            if !ok { puts(b"  old instructions ran\0".as_ptr()); break 'all; }
+        }
+    }
+    munmap(buf, PAGES * PAGE);
+    report(name, ok)
+}
 
 // ── x86-64 RFLAGS.DF on kernel entry (2026-10-02) ───────────────────────────
 //
