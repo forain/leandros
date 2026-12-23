@@ -19,7 +19,7 @@
 use super::hw::{bring_up, upload_cmds, Core, DmaBuf, PicBufs, SerrorCheck};
 use super::hw::RunError;
 use super::job::{self, DpbEntry, Plan, Pps, Slice, ScalingMatrix, Sps};
-use super::{sand, sizing};
+use super::{sand, sand30, sizing};
 use crate::kenv::hevc::{dcache_clean_inval, mm, sched, serial_debug};
 use alloc::format;
 use alloc::vec::Vec;
@@ -74,7 +74,8 @@ struct Shadow {
 #[derive(Default)]
 pub struct Session {
     frames: Vec<Option<Shadow>>,
-    dims: (u32, u32),
+    /// Width, height and bytes of a frame (which differ between 8 and 10 bit).
+    dims: (u32, u32, usize),
     /// A guard in a CAPTURE buffer was damaged: decode into private frames from now on.
     no_direct: bool,
 }
@@ -84,20 +85,20 @@ impl Session {
     /// Forget every buffer without freeing (the hardware may still be writing into them).
     pub fn leak(&mut self) {
         for s in self.frames.drain(..).flatten() { core::mem::forget(s); }
-        self.dims = (0, 0);
+        self.dims = (0, 0, 0);
     }
     pub fn release(&mut self) {
         for s in self.frames.drain(..).flatten() { for b in [s.buf, s.mv].into_iter().flatten() { b.free(); } }
-        self.dims = (0, 0);
+        self.dims = (0, 0, 0);
     }
     /// The record of `idx` with what decoding into it needs. `direct`: address of its CAPTURE buffer, 0 = a private frame.
-    fn ensure(&mut self, idx: usize, w: u32, h: u32, mv: bool, direct: usize) -> bool {
-        if self.dims != (w, h) { self.release(); self.dims = (w, h); }
+    fn ensure(&mut self, idx: usize, w: u32, h: u32, fb: usize, mv: bool, direct: usize) -> bool {
+        if self.dims != (w, h, fb) { self.release(); self.dims = (w, h, fb); }
         if self.frames.len() <= idx { self.frames.resize_with(idx + 1, || None); }
         let s = self.frames[idx].get_or_insert_with(Shadow::default);
         s.direct = direct;
         if direct == 0 && s.buf.is_none() {
-            s.buf = DmaBuf::alloc_named(sizing::sand_frame_bytes(w, h), DMA_LIMIT, "frame");
+            s.buf = DmaBuf::alloc_named(fb, DMA_LIMIT, "frame");
             if s.buf.is_none() { return false; }
         }
         if mv && s.mv.is_none() {
@@ -160,7 +161,10 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     if f.slices.is_empty() || f.slices.len() % SLICE_SIZE != 0 { return Err("slice params size"); }
     let (sps, pps, dec) = (f.sps, f.pps, f.dec);
     let (w, h) = (le16(sps, 2), le16(sps, 4));
-    if sps[6] != 0 || sps[7] != 0 { return Err("10-bit not supported"); }
+    // 8 or 10 bit, luma and chroma alike, into the CAPTURE format of that depth (Linux `hevc_d_try_ctrl`).
+    let ten = sps[6] == 2;
+    if (sps[6] != 0 && !ten) || sps[6] != sps[7] { return Err("bit depth not supported"); }
+    if ten != f.sand30 { return Err("bit depth does not match the CAPTURE format"); }
     if w < 16 || h < 16 || w > 4096 || h > 4096 { return Err("size"); }
     let sf = le64(sps, 32);
     let pf = le64(pps, 56);
@@ -233,7 +237,7 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
     let mut guard = HW.lock();
     let hw = guard.as_mut().ok_or("no hardware")?;
     let mut src = DmaBuf::alloc_named(total + 64, DMA_LIMIT, "src").ok_or("out of DMA memory")?;
-    let fb = sand::frame_bytes(w, h);
+    let fb = if ten { sand30::frame_bytes(w, h) } else { sand::frame_bytes(w, h) };
     let cap = f.cap_bufs.get(f.cap_idx).copied().unwrap_or_default();
     let direct = if col128 && !sess.no_direct { sizing::direct_guard(cap.phys, cap.cap, fb, DMA_LIMIT) } else { None };
     if let Some(g) = direct {
@@ -242,7 +246,7 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
         sizing::fill_guard(unsafe { core::slice::from_raw_parts_mut((va + fb) as *mut u8, g) });
         dcache_clean_inval(va, fb + g);
     }
-    let r = run(sess, hw, f, &jsps, &jpps, &dpb, &dpb_cap, need_mv, &chunks, &mut src, ns, col128, direct.map_or(0, |_| cap.phys));
+    let r = run(sess, hw, f, &jsps, &jpps, &dpb, &dpb_cap, need_mv, &chunks, &mut src, ns, col128, fb, direct.map_or(0, |_| cap.phys));
     if hw.leak {
         if !f.cap_bufs.is_empty() { f.keep.store(true, core::sync::atomic::Ordering::Release); }
         sess.leak();
@@ -279,9 +283,9 @@ pub fn decode(sess: &mut Session, f: &FrameIn, out: Out) -> Result<(), &'static 
 
 #[allow(clippy::too_many_arguments)]
 fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb: &[DpbEntry], dpb_cap: &[Option<usize>; 16],
-       need_mv: bool, chunks: &[(usize, usize, usize)], src: &mut DmaBuf, ns: usize, col128: bool, direct: usize) -> Result<(), &'static str> {
+       need_mv: bool, chunks: &[(usize, usize, usize)], src: &mut DmaBuf, ns: usize, col128: bool, fb: usize, direct: usize) -> Result<(), &'static str> {
     let (w, h) = (jsps.width, jsps.height);
-    if !sess.ensure(f.cap_idx, w, h, need_mv, direct) { return Err("out of DMA memory"); }
+    if !sess.ensure(f.cap_idx, w, h, fb, need_mv, direct) { return Err("out of DMA memory"); }
     let mut offs = Vec::new();
     let mut pos = 0usize;
     for c in chunks {
@@ -322,7 +326,7 @@ fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb
                 let Some(cap) = dpb_cap.get(idx).copied().flatten() else { return Err("missing reference") };
                 // Its frame stays where it is; it only may lack a motion-vector buffer.
                 let at = sess.frames.get(cap).and_then(|s| s.as_ref()).map_or(0, |s| s.direct);
-                if !sess.ensure(cap, w, h, need_mv, at) { return Err("out of DMA memory"); }
+                if !sess.ensure(cap, w, h, fb, need_mv, at) { return Err("out of DMA memory"); }
                 js.ref_idx[l][k] = idx as u8;
             }
         }
@@ -345,13 +349,15 @@ fn run(sess: &mut Session, hw: &mut Hw, f: &FrameIn, jsps: &Sps, jpps: &Pps, dpb
         serial_debug(&format!("[hevc] v4l2: build_plan {:?}\n", e));
         "build_plan"
     })?;
-    let (pu_need, co_need) = sizing::pu_coeff_sizes(w, h);
+    // Sized by the CAPTURE width, which is whole columns of 96 samples in 10 bit.
+    let (pu_need, co_need) = sizing::pu_coeff_sizes(if f.sand30 { sand30::linux_width(w) } else { w }, h);
     let cmd_need = plan.cmds.len() * core::mem::size_of::<job::RpiCmd>() + 4096;
     if !grow(&mut hw.pu, pu_need, "pu") || !grow(&mut hw.coeff, co_need, "coeff") || !grow(&mut hw.cmds, cmd_need, "cmds") {
         return Err("out of DMA memory");
     }
     let cmds = hw.cmds.as_mut().ok_or("no cmd buffer")?;
     if !upload_cmds(cmds, &plan.cmds) { return Err("command list too large"); }
+    // A column has the same rows and bytes in both depths; only its width in samples differs.
     let cs = sand::col_stride(h) as u32;
     let hh = sand::luma_rows(h) as u64;
     let cur = sess.frames[f.cap_idx].as_ref().ok_or("no frame")?;
