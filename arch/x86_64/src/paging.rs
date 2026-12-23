@@ -1020,6 +1020,7 @@ pub unsafe extern "C" fn arch_free_user_page_tables(pml4_phys: usize) -> usize {
             }
             mm::buddy::free(pd_phys, 0);
             freed += 1;
+            mm::vmm::teardown_tables_point();
         }
         mm::buddy::free(pdpt_phys, 0);
         freed += 1;

@@ -996,6 +996,10 @@ pub fn asfree_snapshot(out: &mut Vec<AsFreeEntry>) -> u64 {
     total
 }
 
+/// Reschedule point for the arch walk that frees a dead address space's page tables, after each table of the second
+/// lowest level (up to 512 tables freed): 10 GiB of memory have 5000 of them.
+pub fn teardown_tables_point() { teardown_resched(); }
+
 /// Called every [`TEARDOWN_BATCH`] pages of an address-space teardown:
 /// `sched` registers `cond_resched` here (open an IRQ window, give up the CPU
 /// if the tick asked for it; a no-op wherever sleeping is not allowed).
@@ -1015,6 +1019,7 @@ pub fn register_teardown_resched(f: fn()) {
 
 #[inline]
 fn teardown_resched() {
+    TEARDOWN_RESCHED_POINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let p = TEARDOWN_RESCHED.load(core::sync::atomic::Ordering::Acquire);
     if !p.is_null() {
         let f: fn() = unsafe { core::mem::transmute(p) };
@@ -1059,13 +1064,18 @@ impl AddressSpace {
         // Free all VMA backing pages.
         for slot in self.regions.iter_mut() {
             if let Some(region) = slot.take() {
+                // A process may have 65 000 mappings with hardly a page in them.
+                batch += 8;
+                if batch >= TEARDOWN_BATCH {
+                    batch = 0;
+                    teardown_resched();
+                }
                 if region.lazy {
                     for (_, phys) in region.lazy_pages.present() {
                         if crate::pageref::unref_or_free(phys, 0) { freed += 1; }
                         batch += 1;
                         if batch >= TEARDOWN_BATCH {
                             batch = 0;
-                            TEARDOWN_RESCHED_POINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                             teardown_resched();
                         }
                     }
