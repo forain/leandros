@@ -140,9 +140,16 @@ unsafe fn reset_cf9(cold: bool) {
     }
 }
 
-/// Triple fault (Linux BOOT_TRIPLE): an empty IDT and an exception.
 unsafe fn reset_triple() -> ! {
     say("reboot: triple fault\n");
+    triple_fault()
+}
+
+/// Triple fault (Linux BOOT_TRIPLE): an empty IDT and an exception. Says nothing: also for a reset that faulted itself.
+///
+/// # Safety
+/// Ring 0; the machine restarts.
+pub unsafe fn triple_fault() -> ! {
     #[repr(C, packed)]
     struct Idtr { limit: u16, base: u64 }
     let idtr = Idtr { limit: 0, base: 0 };

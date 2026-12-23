@@ -15,7 +15,8 @@ right before the stop. Own boots, each on a clone of the images:
          the other CPUs used to run on and their watchdog reported the halted one
   nested the same kernel fault, and the way out of it faults too (`stop.test_fault`): before anything is stopped (with a
          CPU stopped the hard way), in the report, and at both places. The other CPUs are stopped and the end is reached
-  restart  panic=3 on a panic, panic=-1 on a fault: the report is complete first, then the machine boots again. (The
+  restart  panic=3 on a panic, panic=-1 on a fault: the report is complete first, then the machine boots again; also with
+         every lock held by a stopped CPU, and (x86_64) when the reset itself faults (`stop.test_fault=restart`). (The
          fault part has the opposite: one of its boots runs with panic=0 and must stay.)
 
   cross  hold=panic (x86_64):       the reboot's stop NMI hits a CPU that is already panicking: it still reports
@@ -278,13 +279,16 @@ def nested(name, arch, where, hold):
         verdict(f"{name} nothing runs afterwards", not late, "; ".join(late[:2]))
 
 
-def restart(name, arch, what, secs):
+def restart(name, arch, what, secs, hold="", broken=False):
     """panic=<s>: the report is complete, the log is saved, then the machine restarts and boots again."""
-    with Vm(arch, f"{what}.test=60000 panic={secs}"):
+    with Vm(arch, f"{what}.test=60000 panic={secs}" + (f" stop.test_hold={hold}" if hold else "")
+            + (" stop.test_fault=restart" if broken else "")):
         scale = driver.wait_scale(arch, "uefi")
         order = re.compile(r"--- KERNEL PANIC ---.*?\n-{20}\r?\n.*?\[PANIC\] restart in " + str(max(secs, 0))
-                           + r" s.*?\[PANIC\] restarting.*?login:", re.S)
+                           + r" s.*?\[PANIC\] restarting"
+                           + (r".*?--- NESTED KERNEL PANIC ---" if broken else "") + r".*?login:", re.S)
         ok = wait_for(lambda: order.search(log()), 420 * scale)
+        ok = ok and (not hold or held(log(), hold))
         verdict(f"{name} restarts after the report", ok, "" if ok else tail(log()))
 
 
@@ -315,6 +319,9 @@ def main(argv):
     if "restart" in only:
         restart("restart panic", arch, "panic", 3)
         restart("restart fault", arch, "fault", -1)
+        restart("restart all", arch, "panic", 1, hold=ALL)
+        if arch == "x86_64":  # aarch64 has PSCI alone: a fault there ends in the hardware watchdog, or stays
+            restart("restart broken", arch, "fault", -1, broken=True)
     if "cross" in only and arch == "x86_64":  # aarch64: the panicking CPU has the stop SGI masked
         cross("cross", arch)
     ok = bool(RES) and all(v for _, v in RES)

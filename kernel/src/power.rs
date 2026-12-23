@@ -754,6 +754,23 @@ fn panic_policy() -> Option<i64> {
     opt("panic.reset").or_else(|| opt("panic")).and_then(|v| v.parse::<i64>().ok())
 }
 
+/// Will the end of a panic restart the machine? (On the Pi 5 also without the option.)
+pub(crate) fn panic_restarts() -> bool {
+    panic_policy().map_or(cfg!(all(target_arch = "aarch64", feature = "rpi5")), |n| n != 0)
+}
+
+/// The panic restart has begun its reset steps.
+static PANIC_RESETTING: AtomicBool = AtomicBool::new(false);
+
+/// A fault on the way out came after [`panic_restart`] was begun. If it had decided for a restart, one of its steps is what
+/// broke: x86_64 leaves by the triple fault, which touches neither memory-mapped registers nor ACPI data. On aarch64 there
+/// is no other way than PSCI: a running hardware watchdog ends it, or it stays.
+pub(crate) fn panic_restart_failed() {
+    if !PANIC_RESETTING.load(Ordering::Acquire) { return; }
+    #[cfg(target_arch = "x86_64")]
+    unsafe { arch_x86_64::power::triple_fault() }
+}
+
 /// The end of a panic: the report is out and the log is saved, interrupts are masked on this CPU and the others are stopped.
 /// Restarts the machine if the command line says so; returns if it is to stay. No lock, no allocation, and nothing that
 /// needs another CPU or an interrupt: only the reset chain of a restart, not the shutdown before it.
@@ -767,11 +784,13 @@ pub(crate) fn panic_restart() {
         }
         Some(n) => n.clamp(0, 3600) as u64,
     };
+    PANIC_RESETTING.store(true, Ordering::Release);
     say(format_args!("[PANIC] restart in {} s (panic=)\n", secs));
     #[cfg(target_arch = "x86_64")]
     unsafe {
         for _ in 0..secs * 10 { arch_x86_64::power::udelay(100_000); }
         serial_print_str("[PANIC] restarting\n");
+        crate::stoptest::fault_here("restart");
         arch_x86_64::power::restart((*core::ptr::addr_of!(ACPI_POWER)).as_ref(), RebootCfg::from_cmdline().method.arch());
     }
     #[cfg(target_arch = "aarch64")]
@@ -779,6 +798,7 @@ pub(crate) fn panic_restart() {
         let t0 = sched::monotonic_ns();
         while sched::monotonic_ns().wrapping_sub(t0) < secs * 1_000_000_000 { core::hint::spin_loop(); }
         serial_print_str("[PANIC] restarting\n");
+        crate::stoptest::fault_here("restart");
         arch_aarch64::power::system_reset();
         serial_print_str("[PANIC] PSCI SYSTEM_RESET failed; System halted\n");
     }

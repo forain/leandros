@@ -2534,11 +2534,11 @@ fn fatal_begin() {
 }
 
 /// After the fatal message is out and the log is saved: restart after `panic=<s>` seconds, or stay (0, and the default
-/// except on the Pi 5, which restarts after 5 s). Then spin.
+/// except on the Pi 5, which restarts after 5 s). Then spin. A nested run comes here again when the restart itself faults.
 fn fatal_end() -> ! {
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     if fatal_step(FatalStep::End) { drivers::rpi_misc::panic_end(); }
-    if fatal_step(FatalStep::Restart) { power::panic_restart(); }
+    if fatal_step(FatalStep::Restart) { power::panic_restart(); } else { power::panic_restart_failed(); }
     loop { core::hint::spin_loop(); }
 }
 
@@ -2575,7 +2575,7 @@ enum FatalStep {
     Board,
     #[cfg(target_arch = "x86_64")]
     Guest,
-    Screen, StopCpus, Console, Staging, Header, Report, NestedHeader, SaveLog,
+    EarlyText, Screen, StopCpus, Console, Staging, Header, Report, NestedHeader, SaveLog,
     #[cfg(all(target_arch = "aarch64", feature = "rpi5"))]
     End,
     Restart,
@@ -2610,6 +2610,26 @@ fn fatal_stop() {
         arch_x86_64::kvm::svm::emergency_disable();
         arch_x86_64::pv_disable_self();
     }
+}
+
+/// Before the console exists the only way out besides serial is the early framebuffer text (boot/src/earlyfb.rs): say there
+/// what happened, knob or not. Allocates nothing and takes no lock it could deadlock on.
+fn fatal_early_text() {
+    if !fatal_step(FatalStep::EarlyText) || !boot::earlyfb::fatal_begin(boot::earlyfb::RED) { return; }
+    use core::fmt::Write;
+    let stage = boot::earlyfb::last_stage();
+    if FATAL_REPORT.load(Ordering::Relaxed) == report_panic as *const () as usize {
+        let info = unsafe { &*(FATAL_CTX.load(Ordering::Relaxed) as *const core::panic::PanicInfo) };
+        let _ = write!(boot::earlyfb::Writer, "KERNEL PANIC before the console (last boot stage {}):\n", stage);
+        boot::earlyfb::set_color(boot::earlyfb::WHITE);
+        let _ = write!(boot::earlyfb::Writer, "{}\n", info.message());
+        if let Some(loc) = info.location() {
+            let _ = write!(boot::earlyfb::Writer, "at {}:{}:{}\n", loc.file(), loc.line(), loc.column());
+        }
+    } else {
+        let _ = write!(boot::earlyfb::Writer, "KERNEL FAULT before the console (last boot stage {}); details on the serial line\n", stage);
+    }
+    boot::earlyfb::puts(if power::panic_restarts() { "photograph this screen: it restarts.\n" } else { "photograph this screen. Halted.\n" });
 }
 
 /// Stop the other CPUs and take the screen: the console is this CPU's alone afterwards. Waits for no lock, allocates nothing.
@@ -2648,7 +2668,8 @@ fn fatal_finish() -> ! {
     if fatal_step(FatalStep::SaveLog) { klog::flush_panic(); }
     // Last on purpose: sending the text to a virtio-gpu host allocates, and a
     // stopped CPU may hold the allocator. Serial and the log are complete here.
-    drivers::framebuffer::panic_present();
+    // Not at all before a restart: that must not depend on the allocator.
+    if !power::panic_restarts() { drivers::framebuffer::panic_present(); }
     fatal_end()
 }
 
@@ -2657,6 +2678,7 @@ fn fatal_finish() -> ! {
 /// of them fails.
 fn fatal_nested(second: Option<(extern "C" fn(*const ()), *const ())>) -> ! {
     fatal_stop();
+    fatal_early_text();
     fatal_take_console();
     fatal_first_report();
     if let Some((report, ctx)) = second { report(ctx); }
@@ -2710,13 +2732,7 @@ extern "C" fn kernel_fatal_on_stack(report: extern "C" fn(*const ()), ctx: *cons
     FATAL_CTX.store(ctx as usize, Ordering::Relaxed);
     FATAL_REPORT.store(report as *const () as usize, Ordering::Relaxed);
     fatal_stop();
-    // Before the console exists: see `panic`.
-    if boot::earlyfb::fatal_begin(boot::earlyfb::RED) {
-        use core::fmt::Write;
-        let _ = write!(boot::earlyfb::Writer, "KERNEL FAULT before the console (last boot stage {}); details on the serial line\n",
-                       boot::earlyfb::last_stage());
-        boot::earlyfb::puts("photograph this screen. Halted.\n");
-    }
+    fatal_early_text();
     fatal_take_console();
     fatal_first_report();
     fatal_finish()
@@ -2743,20 +2759,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     FATAL_CTX.store(info as *const _ as usize, Ordering::Relaxed);
     FATAL_REPORT.store(report_panic as *const () as usize, Ordering::Relaxed);
     fatal_stop();
-    // Before the console exists the only way out is the early framebuffer
-    // text (boot/src/earlyfb.rs): paint the message there, knob or not. This
-    // path allocates nothing and takes no lock it could deadlock on.
-    if boot::earlyfb::fatal_begin(boot::earlyfb::RED) {
-        use core::fmt::Write;
-        let _ = write!(boot::earlyfb::Writer, "KERNEL PANIC before the console (last boot stage {}):\n",
-                       boot::earlyfb::last_stage());
-        boot::earlyfb::set_color(boot::earlyfb::WHITE);
-        let _ = write!(boot::earlyfb::Writer, "{}\n", info.message());
-        if let Some(loc) = info.location() {
-            let _ = write!(boot::earlyfb::Writer, "at {}:{}:{}\n", loc.file(), loc.line(), loc.column());
-        }
-        boot::earlyfb::puts("photograph this screen. Halted.\n");
-    }
+    fatal_early_text();
     fatal_take_console();
     fatal_first_report();
     fatal_finish()
