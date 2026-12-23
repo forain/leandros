@@ -123,6 +123,8 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     // Re-exec target of clone_files_exec_unshares.
     if _argc > 1 { return match *(*_argv.add(1)).add(2) {
         b's' => exec_share_image(),
+        // `thread_exec_own_table`: the descriptor of the thread's table, and not the one of the process's.
+        b'o' => if fcntl(OWN_FD, F_GETFD) < 0 { 1 } else if fcntl(OWN_FD + 1, F_GETFD) >= 0 { 2 } else { 0 },
         b'k' => { let r = exec_kept_image(*_argv.add(2)); if r != 0 { r } else { exec_share_image() } }
         _ => 0,
     }; }
@@ -146,6 +148,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut 
     if !test_clone_files_exec_share() { failures += 1; }
     if !test_clone_files_exec_io() { failures += 1; }
     if !test_clone_files_record_locks() { failures += 1; }
+    if !test_thread_exec_own_table() { failures += 1; }
     if !test_scm_inflight_sibling_kill() { failures += 1; }
     if !test_failing_syscall_odd_args() { failures += 1; }
     if !test_clone_files_socket_shared() { failures += 1; }
@@ -974,6 +977,39 @@ unsafe fn test_clone_files_exec_unshares() -> bool {
 }
 
 const OWN_FD: c_int = 57;
+
+extern "C" fn own_table_exec(_: *mut c_void) -> *mut c_void {
+    unsafe {
+        if sys(nr::UNSHARE, [CLONE_FILES_FLAG, 0, 0, 0, 0, 0]) != 0 { _exit(11); }
+        // The table of the process has one of these, and the thread's the other.
+        if close(OWN_FD + 1) != 0 { _exit(12); }
+        let n = open(b"/dev/null\0".as_ptr(), 0);
+        if n < 0 || sys(NR_DUP3, [n as i64, OWN_FD as i64, 0, 0, 0, 0]) != OWN_FD as i64 { _exit(13); }
+        let argv: [*const u8; 3] = [b"forktest\0".as_ptr(), b"--own\0".as_ptr(), core::ptr::null()];
+        let envp: [*const u8; 1] = [core::ptr::null()];
+        execve(b"/bin/forktest\0".as_ptr(), argv.as_ptr(), envp.as_ptr());
+        _exit(14)
+    }
+}
+
+/// execve by a thread that isn't the leader and has a descriptor table of its own: the new image has that table.
+unsafe fn test_thread_exec_own_table() -> bool {
+    let name = b"thread_exec_own_table\0";
+    let mut bad = 0;
+    for _ in 0..10 {
+        let c = fork();
+        if c < 0 { return report(name, false); }
+        if c == 0 {
+            let n = open(b"/dev/null\0".as_ptr(), 0);
+            if n < 0 || sys(NR_DUP3, [n as i64, OWN_FD as i64 + 1, 0, 0, 0, 0]) != OWN_FD as i64 + 1 { _exit(10); }
+            let mut th = core::ptr::null_mut();
+            if pthread_create(&mut th, core::ptr::null(), own_table_exec, core::ptr::null_mut()) != 0 { _exit(15); }
+            loop { usleep(1000); }
+        }
+        if reap_code(c) != 0 { bad += 1; }
+    }
+    report(name, bad == 0)
+}
 
 #[repr(C)]
 struct Flock { ty: i16, whence: i16, start: i64, len: i64, pid: i32 }

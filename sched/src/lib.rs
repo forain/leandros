@@ -10013,6 +10013,9 @@ fn take_over_leader(pid: Pid, tgid: Pid) -> GroupKillStep {
             if t.ppid == old_pid && t.pid != old_pid { t.ppid = tgid; }
         }
     }
+    // A descriptor table of its own follows its task: the caller keeps its
+    // table for the new image, the leader's is closed with the leader.
+    fdkey::exchange(old_pid, tgid);
     CURRENT_PID[cpu].store(tgid, Ordering::Relaxed);
     // `me.reply_port` was just overwritten with the leader's (above): the
     // per-CPU cache `current_reply_port()`/IPC reply path reads is keyed by

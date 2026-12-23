@@ -8093,29 +8093,28 @@ fn sys_execve_kp(kpath: KPath, argv_ptr: usize, envp_ptr: usize, fd_cloexec: boo
     // still mapped (Linux: exec_mm_release).
     sched::robust::release_current();
     sched::prof::stamp(56);
-    let pre_tid = current_pid();
     sched::dethread_current_group();
+    // A table of the caller's own is named by its tid, which may be a new one now.
+    let my_tid = current_pid();
     sched::prof::stamp(41);
     // exec unshares: an owner whose table CLONE_FILES children share keeps a
     // private copy (they keep the original); a task on someone else's table
     // (or a private one shared with other processes) leaves it with a copy.
     let exec_tgid = sched::current_tgid();
     if sched::fdkey::any() {
-        match sched::fdkey::override_of(pre_tid) {
+        match sched::fdkey::override_of(my_tid) {
             None => { fd_leave_to_sharers(exec_tgid); }
             // The caller's table is not the one named by the tgid. With the
             // other threads gone that one is used by CLONE_FILES children only,
             // who take it over, or by nobody.
             Some(_) => {
-                let me = current_pid();
-                if me != pre_tid && sched::fdkey::inherit(pre_tid, me) { let _ = sched::fdkey::drop(pre_tid); }
                 if fd_detach_sharers(exec_tgid).is_none() { close_table(exec_tgid); }
                 let k = vfs::tbl_key(exec_tgid);
                 // A private table that only the caller names moves as it is: nobody else can join it.
                 let sole = k & sched::fdkey::FD_KEY_PRIVATE != 0 && sched::fdkey::users(k, exec_tgid) == 1;
                 let new = if sole { Some(k) } else { fd_copy_own(exec_tgid) };
                 // Named until here, so the table outlived its copy; its other users may have gone meanwhile.
-                if let Some((k, _, last)) = sched::fdkey::drop(me) {
+                if let Some((k, _, last)) = sched::fdkey::drop(my_tid) {
                     if !sole && last && k & sched::fdkey::FD_KEY_PRIVATE != 0 { close_table(k); }
                 }
                 if let Some(n) = new {

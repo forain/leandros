@@ -92,6 +92,19 @@ pub fn drop(tid: u32) -> Option<(u32, u32, bool)> {
     None
 }
 
+/// Threads `a` and `b` of one group exchange their pids (an execve by a thread that is not the leader): each task keeps
+/// its table.
+pub fn exchange(a: u32, b: u32) {
+    if !any() { return; }
+    let _g = WRITE.lock();
+    for s in TID_KEY.iter() {
+        let v = s.load(Ordering::Relaxed);
+        if v == 0 { continue; }
+        let to = match (v >> 32) as u32 { t if t == a => b, t if t == b => a, _ => continue };
+        s.store((to as u64) << 32 | v as u32 as u64, Ordering::Release);
+    }
+}
+
 /// A child thread (CLONE_THREAD|CLONE_FILES) joins its creator's private
 /// table. No-op if the creator has none.
 pub fn inherit(parent_tid: u32, child_tid: u32) -> bool {
