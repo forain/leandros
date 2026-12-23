@@ -1766,6 +1766,21 @@ impl Serve {
         if v == ESTALE.neg() { return None; }
         Some(v)
     }
+    /// An open of a character device that needs nothing but the per-CPU path cache: a device everybody may open this way
+    /// (mode bits, no ACL), below directories everybody may search (else the path is not in that cache). The same answer
+    /// [`Serve::open_direct_node`] gives; `None`: ask there. Runs with a per-CPU flag held: no lock, no file-system call.
+    pub fn open_dev_peek(&self, host: &dyn Host, full: &[u8], flags: u64) -> Option<(i64, DevNode)> {
+        if flags & (O_CREAT | O_PATH | O_DIRECTORY) != 0 || PCACHE.load(Relaxed) != 1 || self.owner_gate.load(SeqCst) != 0
+            || !self.is_direct() || self.canon.load(Relaxed) || self.nodev.load(Relaxed) || host.jailed() || host.exec_open() { return None; }
+        let rel = self.rl(full);
+        if rel.is_empty() || rel.len() > LC_NAME || rel.last() == Some(&b'/') { return None; }
+        let n = self.lc_get(PC_KEY, rel)?;
+        let a = &n.v.attr;
+        if n.ino == PC_NEG || a.kind() != S_IFCHR || a.rdev as u32 == 0 { return None; }
+        let want = match flags & O_ACCMODE { 0 => xattr::MAY_READ, 1 => xattr::MAY_WRITE, 2 => xattr::MAY_READ | xattr::MAY_WRITE, _ => return None };
+        if n.v.acl.is_some() || want & !perm_all(a.mode) != 0 { return None; }
+        Some((-(DEVNODE_BASE + (a.rdev & 0xFFFF_FFFF) as i64), DevNode { ino: n.ino, gen: a.gen }))
+    }
     /// `open_direct` on a canonical-path mount: only a hit of the remembered walk (`walk_memo`) is answered here, exactly as
     /// `open_x` would after it; a miss, a truncating open and an `ESTALE` (the caller maps it) take the message path, with
     /// nothing observable done.
@@ -2262,6 +2277,14 @@ pub fn with_direct_hit<R>(port: u32, hit: impl FnOnce(&Serve) -> Option<R>, f: i
         if let Some(r) = hit(sv) { return Some(r); }
         sv.clone()
     };
+    Some(f(&sv))
+}
+/// [`with_direct`] that also leaves the mount with this CPU for [`crate::vfast::dev_open`].
+#[cfg(feature = "kernel")]
+pub fn with_direct_dev<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {
+    let g0 = crate::vfast::gen();
+    let sv = find_if(port, |sv| sv.is_direct())?;
+    crate::vfast::dev_note(g0, port, &*sv);
     Some(f(&sv))
 }
 pub fn with_direct<R>(port: u32, f: impl FnOnce(&Serve) -> R) -> Option<R> {

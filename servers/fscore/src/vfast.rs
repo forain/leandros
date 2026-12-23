@@ -129,6 +129,46 @@ mod tab {
             for e in tab.iter_mut() { if e.used && e.port == port { e.used = false; e.serve = core::ptr::null(); } }
             c.busy.store(false, Release);
         }
+        for c in DTAB.iter() {
+            let mut n = 0u32;
+            while c.busy.compare_exchange(false, true, Acquire, Relaxed).is_err() {
+                n += 1;
+                if n < 200 { core::hint::spin_loop(); } else { relax(); }
+            }
+            // SAFETY: the busy flag is held.
+            let e = unsafe { &mut *c.e.get() };
+            if e.0 == port { *e = (0, core::ptr::null()); }
+            c.busy.store(false, Release);
+        }
+    }
+
+    // ── /dev ──
+    // The `Serve` of /dev, one pointer per CPU, so that an open of /dev/null and the like touches no lock that CPUs share.
+    // Kept alive as the entries above are: a user holds the flag, and `purge_port` waits for it before the `Serve` is dropped.
+    // Not tied to `vfs.fast`: nothing about the route is remembered here, the caller names the port on each call.
+    #[repr(align(128))]
+    struct DCpu { busy: AtomicBool, e: UnsafeCell<(u32, *const Serve)> }
+    unsafe impl Sync for DCpu {}
+    static DTAB: [DCpu; CPUS] = [const { DCpu { busy: AtomicBool::new(false), e: UnsafeCell::new((0, core::ptr::null())) } }; CPUS];
+
+    /// `sv` is registered for `port`; `g0` is the generation read before it was looked up.
+    pub fn dev_note(g0: u64, port: u32, sv: &Serve) {
+        let c = &DTAB[crate::registry::rd_cpu() % CPUS];
+        if c.busy.compare_exchange(false, true, Acquire, Relaxed).is_err() { return; }
+        // Unregistered meanwhile: the purge may already have passed this CPU.
+        // SAFETY: the busy flag is held.
+        if g0 == gen() { unsafe { *c.e.get() = (port, sv as *const Serve); } }
+        c.busy.store(false, Release);
+    }
+    /// [`Serve::open_dev_peek`] on the `/dev` mount `port`, if this CPU has it.
+    pub fn dev_open(host: &dyn Host, port: u32, full: &[u8], flags: u64) -> Option<(i64, crate::serve::DevNode)> {
+        let c = &DTAB[crate::registry::rd_cpu() % CPUS];
+        if c.busy.compare_exchange(false, true, Acquire, Relaxed).is_err() { return None; }
+        // SAFETY: the busy flag is held, and `purge_port` takes it before the `Serve` goes.
+        let (p, sv) = unsafe { *c.e.get() };
+        let r = if p == port && !sv.is_null() { unsafe { &*sv }.open_dev_peek(host, full, flags) } else { None };
+        c.busy.store(false, Release);
+        r
     }
 
     // ── open(2) ──
@@ -188,7 +228,7 @@ mod tab {
     }
 }
 #[cfg(feature = "kernel")]
-pub use tab::{counts, lookup, note, open_hits, open_lookup, open_note, purge_port, NS_MAX};
+pub use tab::{counts, dev_note, dev_open, lookup, note, open_hits, open_lookup, open_note, purge_port, NS_MAX};
 #[cfg(not(feature = "kernel"))]
 pub fn purge_port(_port: u32) {}
 
