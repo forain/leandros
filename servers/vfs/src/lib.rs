@@ -14816,7 +14816,8 @@ fn lock_key(kind: &VnodeKind, ofd: u32) -> Option<LockKey> {
             LockKey::Other(DEV, char_dev_rdev(kind)),
         VnodeKind::EventFd { .. } | VnodeKind::TimerFd { .. } | VnodeKind::SignalFd { .. } | VnodeKind::Inotify { .. }
         | VnodeKind::BpfProg { .. } | VnodeKind::KvmObj { .. } | VnodeKind::FsCtx { .. } => LockKey::Other(ANON, 0),
-        VnodeKind::PidFd { pid } => LockKey::Other(ANON, pid as u64),
+        // The start time too: a later process with the same number is another file.
+        VnodeKind::PidFd { pid, start } => LockKey::Other(ANON, 1 << 63 | start ^ (pid as u64) << 40),
         // Nobody can open a socket a second time: its description is as good as its inode.
         VnodeKind::SockAlias { .. } if ofd != 0 => LockKey::Other(DESC, ofd as u64),
         _ => return None,
@@ -18870,7 +18871,7 @@ fn mounted_lstat_n(port: u32, path: &[u8]) -> Result<(u32, u32, u32, u64, u64), 
 /// The inode number of the socket node at `path` when that name is its last (nlink <= 1), else None.
 fn mounted_sock_last_link(port: u32, path: &[u8]) -> Option<u64> {
     // No socket is bound on the mount: nothing to forget, and no need to look the name up.
-    if !MOUNTED_SOCKS.lock().iter().any(|e| e.0 == port) { return None; }
+    if !MOUNTED_SOCKS.lock().iter().any(|e| e.port == port) { return None; }
     match mounted_lstat_n(port, path) {
         Ok((mode, _, _, ino, nlink)) if mode & 0o170000 == 0o140000 && nlink <= 1 => Some(ino),
         _ => None,
