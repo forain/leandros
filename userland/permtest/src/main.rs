@@ -891,9 +891,9 @@ fn fd_link(n: i32) -> [u8; 32] {
 
 /// As uid 1000: the read end of root's pipe and of root's 0644 FIFO opens again for reading only (the pipe not at all, it is
 /// 0600); the pipe that root gave to uid 1000 opens both ways. The descriptors are inherited, see `PIPES`.
-static mut PIPES: [i32; 3] = [-1; 3];
+static mut PIPES: [i32; 5] = [-1; 5];
 unsafe fn case_pipe_reopen(_root: &[u8]) -> bool {
-    let [theirs, fifo, given] = PIPES;
+    let [theirs, fifo, given, by_name, their_fifo] = PIPES;
     let mut ok = true;
     let mut again = |fd: i32, how: i32, tag: &[u8], want: i32| {
         let f = open(fd_link(fd).as_ptr(), how | O_NONBLOCK, 0);
@@ -908,6 +908,36 @@ unsafe fn case_pipe_reopen(_root: &[u8]) -> bool {
     again(fifo, O_RDONLY, b"read end of a 0644 FIFO", 0);
     again(given, O_WRONLY, b"write end of a pipe given to the user", 0);
     again(given, O_RDONLY, b"read end of a pipe given to the user", 0);
+    again(by_name, O_WRONLY, b"write end of a pipe given to the user as /dev/stdout", 0);
+    again(their_fifo, O_WRONLY, b"write end of a 0600 FIFO given to the user", 0);
+    ok
+}
+
+/// As root: chmod and chown of a pipe as /dev/stdout and of a FIFO by /proc/self/fd and by descriptor change what is open there,
+/// also when the FIFO has another name by now.
+unsafe fn case_pipe_by_name(root: &[u8]) -> bool {
+    let [_, _, _, out, fifo] = PIPES;
+    let (was, now) = (p!(root, b"/open777/fg\0"), p!(root, b"/open777/fh\0"));
+    let is = |path: *const u8, mode: u32, uid: u32| {
+        let mut st = [0u8; STAT_SIZE];
+        raw_stat(path, st.as_mut_ptr()) == 0
+            && u32::from_ne_bytes(st[STAT_MODE_OFF..STAT_MODE_OFF + 4].try_into().unwrap()) & 0o7777 == mode
+            && st[STAT_UID_OFF..STAT_UID_OFF + 4] == uid.to_le_bytes()
+    };
+    let mut ok = true;
+    let keep = dup(1);
+    dup3(out, 1, 0);
+    let (a, b) = (chmod(b"/dev/stdout\0".as_ptr(), 0o640), chown(b"/dev/stdout\0".as_ptr(), UID_USER, UID_USER));
+    dup3(keep, 1, 0);
+    close(keep);
+    ok &= step(a == 0, b"chmod /dev/stdout");
+    ok &= step(b == 0, b"chown /dev/stdout");
+    ok &= step(is(fd_link(out).as_ptr(), 0o640, UID_USER), b"the pipe has the mode and the owner");
+    ok &= step(rename(was.as_ptr(), now.as_ptr()) == 0 && raw_mknod(was.as_ptr(), S_IFIFO | 0o644) == 0, b"another FIFO takes the name");
+    ok &= step(chmod(fd_link(fifo).as_ptr(), 0o600) == 0, b"chmod of the FIFO by /proc/self/fd");
+    ok &= step(raw_fchown(fifo, UID_USER, UID_USER) == 0, b"fchown of the FIFO");
+    ok &= step(is(now.as_ptr(), 0o600, UID_USER), b"the FIFO has the mode and the owner");
+    ok &= step(is(was.as_ptr(), 0o644, 0), b"the other FIFO is unchanged");
     ok
 }
 
@@ -925,6 +955,16 @@ unsafe fn case_noatime(root: &[u8]) -> bool {
     ok &= step(fails_with(open(fd_link(f).as_ptr(), O_RDONLY | O_NOATIME, 0) as isize, EPERM), b"O_NOATIME through /proc/self/fd is EPERM");
     ok &= step(fails_with(raw_fcntl(f, 4, O_NOATIME), EPERM), b"F_SETFL O_NOATIME on another's file is EPERM");
     ok &= step(raw_fcntl(f, 4, O_NONBLOCK) == 0, b"F_SETFL O_NONBLOCK is allowed");
+    if f >= 0 { close(f); }
+    for (path, tag) in [(&b"/proc/version\0"[..], &b"O_NOATIME on a file of /proc is EPERM"[..]), (b"/sys/kernel/uevent_seqnum\0", b"O_NOATIME on a file of /sys is EPERM"),
+        (b"/dev/null\0", b"O_NOATIME on /dev/null is EPERM")] {
+        let f = open(path.as_ptr(), O_RDONLY, 0);
+        ok &= step(f >= 0, b"plain open of the same file");
+        if f >= 0 { close(f); }
+        ok &= step(fails_with(open(path.as_ptr(), O_RDONLY | O_NOATIME, 0) as isize, EPERM), tag);
+    }
+    let f = open(b"/proc/self/status\0".as_ptr(), O_RDONLY | O_NOATIME, 0);
+    ok &= step(f >= 0, b"O_NOATIME on the own /proc file");
     if f >= 0 { close(f); }
     let f = open(own.as_ptr(), O_RDONLY, 0);
     ok &= step(raw_fcntl(f, 4, O_NOATIME) == 0 && raw_fcntl(f, 3, 0) & O_NOATIME as isize != 0, b"F_SETFL O_NOATIME on the own file");
@@ -1261,11 +1301,17 @@ unsafe fn run_matrix(root: &[u8], tag: &[u8], with_sockets: bool, with_exec: boo
             && raw_stat(fd_link(b[1]).as_ptr(), st.as_mut_ptr()) == 0
             && st[STAT_UID_OFF..STAT_UID_OFF + 4] == UID_USER.to_le_bytes();
         if !report(core::slice::from_raw_parts(named(b"pipe_fchown"), 11 + tag.len()), given) { failures += 1; }
-        PIPES = [a[0], rd, b[0]];
+        let mut c = [-1i32; 2];
+        let (second, moved) = (p!(root, b"/open777/fg\0"), p!(root, b"/open777/fh\0"));
+        let made = made && pipe(c.as_mut_ptr()) == 0 && raw_mknod(second.as_ptr(), S_IFIFO | 0o644) == 0;
+        let rd2 = open(second.as_ptr(), O_RDONLY | O_NONBLOCK, 0);
+        PIPES = [a[0], rd, b[0], c[1], rd2];
+        if made && rd2 >= 0 { case!(b"pipe_chown_by_name", 0, case_pipe_by_name); }
+        else if !report(core::slice::from_raw_parts(named(b"pipe_chown_by_name"), 18 + tag.len()), false) { failures += 1; }
         if made && rd >= 0 { case!(b"pipe_reopen_asks_mode", UID_USER, case_pipe_reopen); }
         else if !report(core::slice::from_raw_parts(named(b"pipe_reopen_asks_mode"), 21 + tag.len()), false) { failures += 1; }
-        for f in [a[0], a[1], b[0], b[1], rd] { if f >= 0 { close(f); } }
-        unlink(path.as_ptr());
+        for f in [a[0], a[1], b[0], b[1], c[0], c[1], rd, rd2] { if f >= 0 { close(f); } }
+        for f in [path, second, moved] { unlink(f.as_ptr()); }
     }
 
     case!(b"utimens_rules", UID_USER, case_utimens);

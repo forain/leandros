@@ -160,3 +160,91 @@ fn sticky_directory_keeps_a_new_file() {
         assert_eq!(lost, 0, "of {made} files");
     });
 }
+
+/// O_TMPFILE with O_EXCL: no descriptor of the file gives it a name, but it opens again.
+#[test]
+fn exclusive_unnamed_file_is_never_named() {
+    let (fs, sv) = mount();
+    let (d, to) = (p("/mnt/pub"), p("/mnt/pub/named"));
+    let fd = call(&sv, 1, VFS_OPEN, &[d.as_ptr() as u64, O_TMPFILE | O_RDWR | 0o200, 0o600]);
+    assert!(fd >= 0 && sv.is_unnamed(fd as u64));
+    let again = sv.reopen_fid(&Users, fd as u64, O_RDWR, 1).unwrap();
+    assert!(again >= 0);
+    for f in [fd, again] {
+        assert_eq!(call(&sv, 1, VFS_LINK, &[to.as_ptr() as u64, to.as_ptr() as u64, f as u64 + 1]), -2);
+    }
+    assert!(ino_of(&fs, &[b"pub", b"named"]).is_none());
+}
+
+/// A mount with a server that may never answer: a removal in a sticky directory waits for the one before it, and goes on when that
+/// one's thread was killed.
+#[test]
+fn sticky_directory_of_a_server_that_hangs() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::time::Duration;
+    /// `unlink` of "hang" never returns.
+    struct Far(Arc<RamFs>);
+    impl SuperOps for Far {
+        fn info(&self) -> FsInfo { let mut i = self.0.info(); i.features = FsFeatures(i.features.0 | FsFeatures::REMOTE); i }
+        fn root(&self) -> Ino { self.0.root() }
+        fn statfs(&self) -> R<StatFs> { self.0.statfs() }
+        fn sync_fs(&self, w: bool) -> R<()> { self.0.sync_fs(w) }
+        fn iget(&self, i: Ino, g: Gen) -> R<Attr> { self.0.iget(i, g) }
+        fn trait_mutations(&self) -> bool { true }
+    }
+    impl InodeOps for Far {
+        fn lookup(&self, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.0.lookup(d, n, cx) }
+        fn getattr(&self, i: Ino) -> R<Attr> { self.0.getattr(i) }
+        fn setattr(&self, i: Ino, s: &SetAttr, cx: &Cx) -> R<Attr> { self.0.setattr(i, s, cx) }
+        fn readdir(&self, d: Ino, c: u64, p: bool, s: &mut dyn DirSink) -> R<()> { self.0.readdir(d, c, p, s) }
+        fn readlink(&self, i: Ino, o: &mut Vec<u8>) -> R<()> { self.0.readlink(i, o) }
+        fn create(&self, d: Ino, n: &[u8], k: NewNode<'_>, m: u32, cx: &Cx) -> R<Entry> { self.0.create(d, n, k, m, cx) }
+        fn link(&self, i: Ino, d: Ino, n: &[u8], cx: &Cx) -> R<Entry> { self.0.link(i, d, n, cx) }
+        fn unlink(&self, d: Ino, n: &[u8], r: bool, cx: &Cx) -> R<()> {
+            if n == b"hang" { ASKED.store(true, SeqCst); loop { std::thread::park(); } }
+            self.0.unlink(d, n, r, cx)
+        }
+        fn rename(&self, od: Ino, on: &[u8], nd: Ino, nn: &[u8], f: RenameFlags, cx: &Cx) -> R<()> { self.0.rename(od, on, nd, nn, f, cx) }
+    }
+    impl FileOps for Far { fn fsync(&self, i: Ino, f: Fh, d: bool) -> R<()> { self.0.fsync(i, f, d) } }
+    impl AddressSpaceOps for Far {}
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    static KILLED: AtomicBool = AtomicBool::new(false);
+    /// Thread `.0`; thread 1 is there until it is killed.
+    struct Thread(u32);
+    impl Host for Thread {
+        fn cred(&self, _: u32) -> xattr::Cred { xattr::Cred::ROOT }
+        fn cstr<'a>(&self, p: u64) -> &'a [u8] { unsafe { core::ffi::CStr::from_ptr(p as *const _).to_bytes() } }
+        fn put(&self, _: u64, _: &[u8]) -> bool { true }
+        fn write_stat(&self, _: u64, _: u64, _: &Attr) {}
+        fn write_statfs(&self, _: u64, _: &StatFs) {}
+        fn now_ns(&self) -> u64 { 0 }
+        fn strict_links(&self) -> bool { false }
+        fn redirect(&self, _: &[u8], _: &[u8]) {}
+        fn cur_tid(&self) -> u32 { self.0 }
+        fn task_alive(&self, t: u32) -> bool { t != 1 || !KILLED.load(SeqCst) }
+    }
+    fn remove(sv: &Serve, tid: u32, name: &str) -> i64 {
+        let n = p(name);
+        let mut m = Message::empty();
+        m.tag = VFS_UNLINK;
+        m.data[..8].copy_from_slice(&(n.as_ptr() as u64).to_le_bytes());
+        i64::from_le_bytes(sv.handle(&Thread(tid), &m, 0).data[..8].try_into().unwrap())
+    }
+    let (fs, _) = mount();
+    let dir = ino_of(&fs, &[b"pub"]).unwrap();
+    for n in [&b"hang"[..], b"a", b"b"] { fs.create(dir, n, NewNode::Reg, 0o644, &Cx::root()).unwrap(); }
+    fs.create(fs.root(), b"c", NewNode::Reg, 0o644, &Cx::root()).unwrap();
+    let sv = Serve::new(Arc::new(Far(fs)), "/mnt");
+    let s1 = sv.clone();
+    std::thread::spawn(move || remove(&s1, 1, "/mnt/pub/hang"));
+    while !ASKED.load(SeqCst) { std::thread::yield_now(); }
+    assert_eq!(remove(&sv, 2, "/mnt/c"), 0, "another directory is free");
+    let s2 = sv.clone();
+    let second = std::thread::spawn(move || remove(&s2, 2, "/mnt/pub/a"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!second.is_finished(), "the second removal waits for the first");
+    KILLED.store(true, SeqCst);
+    assert_eq!(second.join().unwrap(), 0);
+    assert_eq!(remove(&sv, 3, "/mnt/pub/b"), 0);
+}
