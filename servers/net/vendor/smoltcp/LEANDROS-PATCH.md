@@ -421,13 +421,23 @@ A socket with a peer accepts messages from that address only (a connected raw so
 ## tcp::Socket: options of a program (2026-12-23)
 
 - `set_user_timeout` (TCP_USER_TIMEOUT): the connection ends with ETIMEDOUT when what was sent, or waits for a closed
-  window, isn't acknowledged for this long, counted from the first try, also when the frames can't leave. `set_timeout` is something else: it counts from the last packet of the peer and
-  also ends a quiet connection with keep-alive.
+  window, isn't acknowledged for this long, counted from the first try, also when the frames can't leave. `set_timeout` is
+  something else: it counts from the last packet of the peer and also ends a quiet connection with keep-alive.
 - `set_cork` (TCP_CORK): a segment that isn't full waits, for 200 ms at most, and an ACK goes without it. Not one that is
   sent again, nor the FIN.
 - `set_rx_limit` (SO_RCVBUF): the largest window to offer, in place of the autotuning. The right edge never moves back.
 - `SenderSnapshot` has what TCP_INFO shows; the round trip time there is in microseconds and starts at the first sample.
 - Tests: `test_user_timeout_*`, `test_cork_*`, `test_rx_limit`.
+
+## Limits for a peer that doesn't answer (2026-12-23)
+
+- `Interface::set_tcp_limits(syn, data)`: how long a connection attempt, and a connection with something unacknowledged, goes
+  on without an answer (Linux' `tcp_syn_retries` and `tcp_retries2`, as times). Then the socket is closed with ETIMEDOUT;
+  a connection attempt ends without a reset. Upstream sends again for ever. Without limits nothing changes.
+- With a limit a closed window is probed when it holds data back: first after the retransmission timeout, then after twice the
+  wait each time, 120 s at most. Upstream has no such probe. A peer that answers them keeps the connection.
+- `Socket::give_up_at` has the rules, together with the user timeout.
+- Tests: `test_limit_*`, `test_window_probes`.
 
 ## SYN cookies (2026-12-23)
 

@@ -622,6 +622,20 @@ const ACK_DELAY_DEFAULT: Duration = Duration::from_millis(10);
 /// LEANDROS: how long TCP_CORK holds a segment back at most (tcp(7)).
 const CORK_MAX: Duration = Duration::from_millis(200);
 const CLOSE_DELAY: Duration = Duration::from_millis(10_000);
+/// LEANDROS: the longest wait between two window probes (Linux' TCP_RTO_MAX).
+const PROBE_MAX: Duration = Duration::from_secs(120);
+
+/// LEANDROS: the state of the window probes (see `Socket::window_shut`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+struct Probe {
+    /// When the next one is due, and the wait before it.
+    at: Instant,
+    delay: Duration,
+    /// The first one since the peer last spoke, and how many there were.
+    since: Option<Instant>,
+    tries: u8,
+}
 
 impl Timer {
     fn new() -> Timer {
@@ -839,9 +853,10 @@ pub struct Socket<'a> {
     /// LEANDROS: TCP_USER_TIMEOUT: the connection ends when what was sent, or waits for a window that stays closed, isn't
     /// acknowledged for this long. It replaces the count of keep-alive probes.
     user_timeout: Option<Duration>,
-    /// Since when something waits for an acknowledgement without progress, whether or not it could be sent; kept only with a
-    /// user timeout.
+    /// Since when something waits for an acknowledgement without progress, whether or not it could be sent (`give_up_at`).
     unacked_since: Option<Instant>,
+    /// LEANDROS: the probing of a closed window.
+    probe: Option<Probe>,
     /// LEANDROS: TCP_CORK: a segment that isn't full waits, until `cork_until` at most.
     cork: bool,
     cork_until: Option<Instant>,
@@ -991,6 +1006,7 @@ impl<'a> Socket<'a> {
             keep_alive_probes: 0,
             user_timeout: None,
             unacked_since: None,
+            probe: None,
             cork: false,
             cork_until: None,
             rx_limit: None,
@@ -1279,9 +1295,6 @@ impl<'a> Socket<'a> {
     /// LEANDROS: TCP_USER_TIMEOUT (see `user_timeout`).
     pub fn set_user_timeout(&mut self, timeout: Option<Duration>) {
         self.user_timeout = timeout;
-        if timeout.is_none() {
-            self.unacked_since = None;
-        }
     }
 
     /// LEANDROS: TCP_CORK (see `cork`). Taking it off lets go what waits.
@@ -1297,12 +1310,45 @@ impl<'a> Socket<'a> {
         self.remote_last_seq != self.local_seq_no || (self.tx_buffer.len() > 0 && self.remote_win_len == 0)
     }
 
-    /// LEANDROS: the user timeout has run out.
-    fn user_timed_out(&self, timestamp: Instant) -> bool {
-        match (self.unacked_since, self.user_timeout) {
-            (Some(since), Some(timeout)) => self.state != State::Closed && timestamp >= since + timeout,
-            (_, _) => false,
+    /// LEANDROS: when to stop waiting for the peer: the user timeout, or the interface's limits (Linux' tcp_syn_retries and
+    /// tcp_retries2). The user timeout replaces the second, not the first.
+    fn give_up_at(&self, cx: &Context) -> Option<Instant> {
+        let since = self.unacked_since?;
+        let limit = match self.state {
+            State::Closed => return None,
+            State::SynSent => cx.tcp_syn_limit.map(|l| since + l),
+            State::SynReceived => None, // the listener's
+            _ if self.user_timeout.is_some() => None,
+            // A peer that answers the probes is there. The waits between them may be longer than the limit, so it takes two.
+            _ if self.window_shut(cx) => match self.probe {
+                Some(Probe { since: Some(first), tries: 2.., .. }) => cx.tcp_data_limit.map(|l| first + l),
+                _ => None,
+            },
+            _ => cx.tcp_data_limit.map(|l| {
+                // The peer has closed its window over what is in flight.
+                let heard = if self.remote_win_len == 0 { self.remote_last_ts } else { None };
+                // Counted from the first retransmission.
+                heard.map_or(since, |t| since.max(t)) + self.rtte.retransmission_timeout() + l
+            }),
+        };
+        let user = self.user_timeout.map(|t| since + t);
+        match (limit, user) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
+    }
+
+    /// LEANDROS: everything sent is acknowledged and the closed window holds back the rest: only a probe can tell whether it
+    /// has opened and whether the peer is still there.
+    fn window_shut(&self, cx: &Context) -> bool {
+        self.remote_win_len == 0
+            && cx.tcp_data_limit.is_some()
+            && self.tx_buffer.len() > 0
+            && self.remote_last_seq == self.local_seq_no
+            && matches!(
+                self.state,
+                State::Established | State::CloseWait | State::FinWait1 | State::Closing | State::LastAck
+            )
     }
 
     /// LEANDROS: a segment of `unsent` octets that isn't full waits for more. Not one that is sent again, which would
@@ -1457,6 +1503,7 @@ impl<'a> Socket<'a> {
         self.remote_last_ts = None;
         self.keep_alive_probes = 0;
         self.unacked_since = None;
+        self.probe = None;
         self.cork_until = None;
         self.rx_edge = None;
         self.last_data_ts = None;
@@ -2899,6 +2946,9 @@ impl<'a> Socket<'a> {
         self.remote_last_ts = Some(cx.now());
         // LEANDROS: the peer answered; the keep-alive probe count restarts.
         self.keep_alive_probes = 0;
+        if let Some(p) = self.probe.as_mut() {
+            (p.since, p.tries) = (None, 0);
+        }
 
         // RFC 1323: The window field (SEG.WND) in the header of every incoming segment, with the
         // exception of SYN segments, is left-shifted by Snd.Wind.Scale bits before updating SND.WND.
@@ -2909,7 +2959,7 @@ impl<'a> Socket<'a> {
         let new_remote_win_len = (repr.window_len as usize) << (scale as usize);
         let is_window_update = new_remote_win_len != self.remote_win_len;
         if self.remote_win_len == 0 && new_remote_win_len > 0 && self.remote_last_seq == self.local_seq_no {
-            // LEANDROS: what waited for the window can go now: the user timeout starts again with it.
+            // LEANDROS: what waited for the window can go now: the time starts again with it.
             self.unacked_since = None;
         }
         self.remote_win_len = new_remote_win_len;
@@ -3026,7 +3076,7 @@ impl<'a> Socket<'a> {
             }
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
-            if ack_number != self.local_seq_no && self.user_timeout.is_some() {
+            if ack_number != self.local_seq_no {
                 // LEANDROS: progress; what is still in flight has the whole time again.
                 self.unacked_since = (self.remote_last_seq > ack_number).then_some(cx.now());
             }
@@ -3273,10 +3323,17 @@ impl<'a> Socket<'a> {
             self.remote_last_ts = Some(cx.now());
         }
 
-        // LEANDROS: the clocks of TCP_USER_TIMEOUT and TCP_CORK start here. Only the peer stops the first one (`process`).
-        if self.user_timeout.is_some() && self.unacked_since.is_none() && self.awaits_peer() {
+        // LEANDROS: the clocks of `give_up_at` and TCP_CORK start here. Only the peer stops the first one (`process`).
+        if self.unacked_since.is_none() && self.awaits_peer() {
             self.unacked_since = Some(cx.now());
         }
+        if !self.window_shut(cx) {
+            self.probe = None;
+        } else if self.probe.is_none() {
+            let delay = self.rtte.retransmission_timeout();
+            self.probe = Some(Probe { at: cx.now() + delay, delay, since: None, tries: 0 });
+        }
+        let probe_due = matches!(self.probe, Some(p) if cx.now() >= p.at);
         // The edge offered before SO_RCVBUF was set has been passed.
         if matches!(self.rx_edge, Some(e) if e <= self.remote_seq_no + self.rx_buffer.len()) {
             self.rx_edge = None;
@@ -3304,7 +3361,7 @@ impl<'a> Socket<'a> {
         }
 
         // Check if any state needs to be changed because of a timer.
-        let unanswered = self.user_timed_out(cx.now());
+        let unanswered = matches!(self.give_up_at(cx), Some(at) if cx.now() >= at);
         let gave_up = unanswered || self.timed_out(cx.now()) || self.keep_alive_exhausted(cx.now());
         if gave_up {
             // If a timeout expires, we should abort the connection.
@@ -3373,6 +3430,8 @@ impl<'a> Socket<'a> {
         } else if self.timer.should_keep_alive(cx.now()) {
             // If we need to transmit a keep-alive packet, do it.
             tcp_trace!("keep-alive timer expired");
+        } else if probe_due {
+            tcp_trace!("window probe timer expired");
         } else if self.timer.should_close(cx.now()) {
             // If we have spent enough time in the TIME-WAIT state, close the socket.
             tcp_trace!("TIME-WAIT timer expired");
@@ -3513,7 +3572,8 @@ impl<'a> Socket<'a> {
         // sequence space will elicit an ACK, we only need to send an explicit packet if we
         // couldn't fill the sequence space with anything.
         let is_keep_alive;
-        if self.timer.should_keep_alive(cx.now()) && repr.is_empty() {
+        // LEANDROS: a window probe looks the same.
+        if (self.timer.should_keep_alive(cx.now()) || probe_due) && repr.is_empty() {
             repr.seq_number = repr.seq_number - 1;
             repr.payload = b"\x00"; // RFC 1122 says we should do this
             is_keep_alive = true;
@@ -3564,9 +3624,14 @@ impl<'a> Socket<'a> {
         } else {
             None
         };
-        // LEANDROS: the user timeout counts from the first try, also when the frame can't leave (no answer to ARP).
-        if self.user_timeout.is_some() && self.unacked_since.is_none() && !is_keep_alive && repr.segment_len() > 0 {
+        // LEANDROS: the time counts from the first try, also when the frame can't leave (no answer to ARP).
+        if self.unacked_since.is_none() && !is_keep_alive && repr.segment_len() > 0 {
             self.unacked_since = Some(cx.now());
+        }
+        let is_probe = is_keep_alive && probe_due;
+        if let (true, Some(p)) = (is_probe, self.probe.as_mut()) {
+            p.since.get_or_insert(cx.now());
+            p.tries = p.tries.saturating_add(1);
         }
         if let Err(e) = emit(cx, (ip_repr, repr)) {
             if gave_up {
@@ -3585,7 +3650,12 @@ impl<'a> Socket<'a> {
         // the keep-alive timer.
         // LEANDROS: after a probe the next one is `keep_alive_intvl` away
         // (Linux's TCP_KEEPINTVL), and it is counted.
-        if is_keep_alive {
+        if let (true, Some(p)) = (is_probe, self.probe.as_mut()) {
+            // Data waits, so the keep-alive has nothing to ask (Linux tcp_keepalive_timer).
+            p.delay = (p.delay * 2).min(PROBE_MAX);
+            p.at = cx.now() + p.delay;
+            self.timer.rewind_keep_alive(cx.now(), self.keep_alive);
+        } else if is_keep_alive {
             self.keep_alive_probes = self.keep_alive_probes.saturating_add(1);
             self.timer.rewind_keep_alive(cx.now(), self.keep_alive_intvl.or(self.keep_alive));
         } else {
@@ -3693,12 +3763,20 @@ impl<'a> Socket<'a> {
                 (_, _) => PollAt::Ingress,
             };
 
-            // LEANDROS: the user timeout, and the end of the time a corked segment waits. One that is over has nothing
-            // more to say: the segment goes when the window or the congestion control lets it.
-            let user_poll_at = match (self.unacked_since, self.user_timeout) {
-                (Some(since), Some(timeout)) => PollAt::Time(since + timeout),
-                (None, Some(_)) if self.awaits_peer() => PollAt::Now,
-                (_, _) => PollAt::Ingress,
+            // LEANDROS: the end of the wait for the peer, the next window probe, and the end of the time a corked segment
+            // waits. One that is over has nothing more to say: the segment goes when the window or the congestion control
+            // lets it.
+            let user_poll_at = match self.give_up_at(cx) {
+                Some(at) => PollAt::Time(at),
+                None if self.unacked_since.is_none()
+                    && self.awaits_peer()
+                    && (self.user_timeout.is_some() || cx.tcp_data_limit.is_some()) => PollAt::Now,
+                None => PollAt::Ingress,
+            };
+            let probe_poll_at = match self.probe {
+                _ if !self.window_shut(cx) => PollAt::Ingress,
+                None => PollAt::Now,
+                Some(p) => PollAt::Time(p.at),
             };
             let cork_poll_at = match self.cork_until {
                 _ if !self.cork || !self.has_unsent() => PollAt::Ingress,
@@ -3708,7 +3786,7 @@ impl<'a> Socket<'a> {
             };
 
             // We wait for the earliest of our timers to fire.
-            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at, user_poll_at, cork_poll_at]
+            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at, user_poll_at, probe_poll_at, cork_poll_at]
                 .iter()
                 .min()
                 .unwrap_or(&PollAt::Ingress)
@@ -8524,8 +8602,7 @@ mod test {
             ack_number: Some(LOCAL_SEQ + 1 + 3),
             ..SEND_TEMPL
         });
-        assert!(!s.user_timed_out(Instant::from_millis(7899)));
-        assert!(s.user_timed_out(Instant::from_millis(7900)));
+        assert_eq!(s.socket.give_up_at(&s.cx), Some(Instant::from_millis(7900)));
         recv!(s, time 7900, Ok(TcpRepr {
             control: TcpControl::Rst,
             seq_number: LOCAL_SEQ + 1 + 6,
@@ -8588,6 +8665,182 @@ mod test {
         assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
     }
 
+    /// The limits of tcp_syn_retries 6 and tcp_retries2 15.
+    const SYN_LIMIT: Duration = Duration::from_secs(127);
+    const DATA_LIMIT: Duration = Duration::from_millis(924_600);
+    fn limited(mut s: TestSocket) -> TestSocket {
+        s.cx.tcp_syn_limit = Some(SYN_LIMIT);
+        s.cx.tcp_data_limit = Some(DATA_LIMIT);
+        s
+    }
+
+    /// Lets the socket run by its own timers from `ms` on until it is closed. `net(now, segment)` is the network: false
+    /// refuses the frame, which is tried again after a second (as with an unanswered ARP request). Returns the end and the
+    /// number of frames that left.
+    fn run_until_closed(s: &mut TestSocket, ms: i64, mut net: impl FnMut(i64, &TcpRepr) -> bool) -> (i64, usize) {
+        let (mut now, mut left) = (Instant::from_millis(ms), 0);
+        for _ in 0..20_000 {
+            s.cx.set_now(now);
+            let r = s.socket.dispatch(&mut s.cx, |_, (_, repr)| {
+                if net(now.total_millis(), &repr) { left += 1; Ok(()) } else { Err(()) }
+            });
+            if s.state == State::Closed {
+                assert_eq!(s.error(), 110);
+                assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress, "a closed socket still wants something");
+                return (now.total_millis(), left);
+            }
+            now = match s.socket.poll_at(&mut s.cx) {
+                _ if r.is_err() => now + Duration::from_secs(1),
+                PollAt::Now => now,
+                PollAt::Time(t) => t.max(now),
+                PollAt::Ingress => panic!("waits for ever at {now}"),
+            };
+        }
+        panic!("no end at {now}, after {left} frames");
+    }
+
+    #[test]
+    fn test_limit_connect() {
+        let new = || {
+            let mut s = limited(socket());
+            s.socket.connect(&mut s.cx, REMOTE_END, LOCAL_END.port).unwrap();
+            s
+        };
+        // Only SYNs, no reset for a peer that never answered.
+        let (end, sent) = run_until_closed(&mut new(), 0, |_, r| { assert_eq!(r.control, TcpControl::Syn); true });
+        assert_eq!(end, 127_000);
+        assert!((7..100).contains(&sent), "{sent} SYNs");
+        // No SYN leaves.
+        let (end, sent) = run_until_closed(&mut new(), 0, |_, _| false);
+        assert!((127_000..=128_000).contains(&end) && sent == 0, "{end} {sent}");
+        // The user timeout only makes it shorter.
+        for (user, want) in [(5_000, 5_000), (500_000, 127_000)] {
+            let mut s = new();
+            s.set_user_timeout(Some(Duration::from_millis(user)));
+            assert_eq!(run_until_closed(&mut s, 0, |_, _| true).0, want);
+        }
+        // An answer ends the wait.
+        let mut s = new();
+        let _ = s.socket.dispatch(&mut s.cx, |_, _| Ok::<(), ()>(()));
+        let ack = s.local_seq_no + 1;
+        send!(s, time 126_000, TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: REMOTE_SEQ,
+            ack_number: Some(ack),
+            max_seg_size: Some(BASE_MSS),
+            ..SEND_TEMPL
+        });
+        assert_eq!((s.state, s.unacked_since), (State::Established, None));
+    }
+
+    #[test]
+    fn test_limit_unacked_data() {
+        // The first wait and Linux' 924.6 s after it; the waits here are 10 s at most.
+        let about = |end: i64| assert!((924_600..=946_000).contains(&end), "ended after {end} ms");
+        let mut s = limited(socket_established());
+        s.send_slice(b"abcdef").unwrap();
+        let (end, sent) = run_until_closed(&mut s, 0, |_, _| true);
+        about(end);
+        assert!((16..300).contains(&sent), "{sent} segments");
+
+        // The peer's neighbor entry is gone after the first segment.
+        let mut s = limited(socket_established());
+        s.send_slice(b"abcdef").unwrap();
+        about(run_until_closed(&mut s, 0, |now, _| now < 500).0);
+
+        // Only the FIN is out.
+        let mut s = limited(socket_established());
+        s.close();
+        about(run_until_closed(&mut s, 0, |_, _| true).0);
+
+        // The user timeout takes the place of the limit, shorter or longer.
+        for t in [30_000, 2_000_000] {
+            let mut s = limited(socket_established());
+            s.set_user_timeout(Some(Duration::from_millis(t as u64)));
+            s.send_slice(b"abcdef").unwrap();
+            assert_eq!(run_until_closed(&mut s, 0, |_, _| true).0, t);
+        }
+
+        // Every octet acknowledged starts the time again.
+        let mut s = limited(socket_established());
+        s.send_slice(b"abcdef").unwrap();
+        let _ = s.socket.dispatch(&mut s.cx, |_, _| Ok::<(), ()>(()));
+        send!(s, time 900_000, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 3),
+            ..SEND_TEMPL
+        });
+        about(run_until_closed(&mut s, 900_000, |_, _| true).0 - 900_000);
+    }
+
+    #[test]
+    fn test_limit_leaves_a_quiet_connection() {
+        let mut s = limited(socket_established());
+        recv_nothing!(s, time 0);
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
+        recv_nothing!(s, time 10_000_000);
+        assert_eq!(s.state, State::Established);
+    }
+
+    #[test]
+    fn test_window_probes() {
+        let shut = |s: &mut TestSocket, ms: i64, win: u16| {
+            let r = send(s, Instant::from_millis(ms), &TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                window_len: win,
+                ..SEND_TEMPL
+            });
+            assert_eq!(r, None);
+        };
+        let probe = TcpRepr {
+            seq_number: LOCAL_SEQ,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: &b"\x00"[..],
+            ..RECV_TEMPL
+        };
+        // Nobody answers: the connection ends.
+        let mut s = limited(socket_established());
+        shut(&mut s, 0, 0);
+        s.send_slice(b"abc").unwrap();
+        let mut at = Vec::new();
+        let (end, _) = run_until_closed(&mut s, 0, |now, r| {
+            if r.control != TcpControl::Rst { assert_eq!(*r, probe); at.push(now); }
+            true
+        });
+        assert!((924_600..=946_000).contains(&end), "ended after {end} ms");
+        // 0.7 s, then twice as long each time, at most 120 s.
+        assert_eq!(&at[..4], &[700, 2100, 4900, 10_500]);
+        assert!(at.windows(2).all(|w| w[1] - w[0] <= 120_000) && at.len() < 20, "{at:?}");
+
+        // No probe leaves.
+        let mut s = limited(socket_established());
+        shut(&mut s, 0, 0);
+        s.send_slice(b"abc").unwrap();
+        let (end, sent) = run_until_closed(&mut s, 0, |_, _| false);
+        assert!((924_600..=946_000).contains(&end) && sent == 0, "ended after {end} ms, {sent} frames");
+
+        // Each answer starts the time again, whatever it says of the window, also with a limit shorter than the waits.
+        let mut s = limited(socket_established());
+        s.cx.tcp_data_limit = Some(Duration::from_secs(3));
+        shut(&mut s, 0, 0);
+        s.send_slice(b"abc").unwrap();
+        recv_nothing!(s, time 0);
+        let mut now = 0;
+        while now < 3_000_000 {
+            let PollAt::Time(t) = s.socket.poll_at(&mut s.cx) else { panic!("no time at {now}") };
+            now = t.total_millis();
+            recv!(s, time now, Ok(probe));
+            shut(&mut s, now + 5, 0);
+            s.socket.dispatch(&mut s.cx, |_, _| Err(())).expect("an answer is not answered");
+        }
+        assert_eq!(s.state, State::Established);
+        // And the data goes when it opens.
+        shut(&mut s, now + 10, 64);
+        recv!(s, time now + 10, Ok(TcpRepr { seq_number: LOCAL_SEQ + 1, payload: &b"abc"[..], ..probe }));
+        assert_eq!(s.probe, None);
+    }
+
     #[test]
     fn test_user_timeout_closed_window() {
         let mut s = socket_established();
@@ -8616,7 +8869,7 @@ mod test {
         }));
         assert_eq!(s.unacked_since, Some(Instant::from_millis(600)));
         s.set_user_timeout(None);
-        assert_eq!(s.unacked_since, None);
+        assert_eq!(s.socket.give_up_at(&s.cx), None);
     }
 
     #[test]

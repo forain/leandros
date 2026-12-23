@@ -1362,10 +1362,13 @@ pub fn setns_cgroup(id: NsId) -> isize {
 // ── /proc/sys/net (per network namespace) ────────────────────────────────────
 
 pub struct NetCtl { pub path: &'static str, pub def: u32, pub max: u32, pub pair: bool }
-pub const NETCTL_N: usize = 46;
+pub const NETCTL_N: usize = 48;
 /// Slot of `core/loshard` (netns-0 loopback shard count, 0 = off; lane loshardB).
 pub const NETCTL_LOSHARD: usize = 45;
 pub fn loshard() -> u32 { netctl_get(0, NETCTL_LOSHARD) }
+/// Slots of `ipv4/tcp_syn_retries` and `ipv4/tcp_retries2`, which every poll of a stack reads.
+pub const NETCTL_TCP_SYN_RETRIES: usize = 46;
+pub const NETCTL_TCP_RETRIES2: usize = 47;
 /// Entries with `pair` own this slot and the next ("lo hi" files); the next has an empty path.
 pub static NETCTL: [NetCtl; NETCTL_N] = [
     NetCtl { path: "core/somaxconn", def: 4096, max: 2147483647, pair: false },
@@ -1414,6 +1417,8 @@ pub static NETCTL: [NetCtl; NETCTL_N] = [
     NetCtl { path: "ipv4/route/mtu_expires", def: 600, max: 2147483, pair: false },
     NetCtl { path: "ipv6/route/mtu_expires", def: 600, max: 2147483, pair: false },
     NetCtl { path: "core/loshard", def: 0, max: 16, pair: false },
+    NetCtl { path: "ipv4/tcp_syn_retries", def: 6, max: 127, pair: false },
+    NetCtl { path: "ipv4/tcp_retries2", def: 15, max: 255, pair: false },
 ];
 const fn netctl_init() -> [[AtomicU32; NETCTL_N]; NS_MAX] {
     let mut out = [const { [const { AtomicU32::new(0) }; NETCTL_N] }; NS_MAX];
@@ -1468,6 +1473,7 @@ pub fn netctl_set(ns: NsId, k: usize, data: &[u8]) -> isize {
     if cnt != want { return -22; }
     for j in 0..want { if v[j] > NETCTL[k + j].max as u64 { return -22; } }
     if want == 2 && NETCTL[k].path != "ipv4/ping_group_range" && v[0] > v[1] { return -22; }
+    if k == NETCTL_TCP_SYN_RETRIES && v[0] == 0 { return -22; } // 1 at least, as on Linux
     // Linux devinet_sysctl_forward: ip_forward and conf/all/forwarding are one variable and
     // fan out to every interface ONLY when the value changes (`*valp != val`), so a repeated
     // ip_forward=1 keeps a per-bridge forwarding=0 (netavark --internal).

@@ -6490,6 +6490,8 @@ static RAMFS: &[RamEntry] = &[
     RamEntry { path: b"/proc/sys/net/ipv4/ip_nonlocal_bind", data: b"0\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/ip_default_ttl", data: b"64\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/tcp_syncookies", data: b"1\n" },
+    RamEntry { path: b"/proc/sys/net/ipv4/tcp_syn_retries", data: b"6\n" },
+    RamEntry { path: b"/proc/sys/net/ipv4/tcp_retries2", data: b"15\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/conf/all/forwarding", data: b"0\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/conf/all/route_localnet", data: b"0\n" },
     RamEntry { path: b"/proc/sys/net/ipv4/conf/all/rp_filter", data: b"0\n" },

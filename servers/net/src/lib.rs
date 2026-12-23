@@ -2269,6 +2269,12 @@ pub fn tcp_connect_status(pid: u32, fd: usize) -> isize {
     r
 }
 
+/// How long a connection attempt of socket `fd` may take (`net.ipv4.tcp_syn_retries` of its network namespace), in ns.
+pub fn tcp_connect_limit(pid: u32, fd: usize) -> u64 {
+    let ns = sock_entry(sched::tgid_of(pid), fd).map_or(0, |e| e.netns());
+    tcplimit::syn_ms(sched::ns::netctl_get(ns, sched::ns::NETCTL_TCP_SYN_RETRIES)) * 1_000_000
+}
+
 /// The error that ended the TCP connection of `fd` (socket `h` of stack
 /// `sid`), as a negative errno, or 0. Reported once, as Linux's `sock_error`:
 /// the next call returns 0. `rx`: for a reader, who gets the end of the stream
@@ -4396,6 +4402,7 @@ pub(crate) mod listenq;
 mod listen;
 mod sockfree;
 mod resetq;
+mod tcplimit;
 mod unixdg;
 mod rxcheck;
 pub mod rxpolicy;
@@ -4836,6 +4843,9 @@ fn poll_stack<D: syngate::Frames>(s: &mut NetStack, dev: &mut D, timestamp: Inst
                                   sid: Sid,
                                   keys: &mut sched::WakeKeys) -> (bool, u64) {
     smoltcp::pmtu::set_expires_ms(sched::ns::mtu_expires_s() as u64 * 1000);
+    let ns = s.interface.net_ns();
+    let of = |k, ms: fn(u32) -> u64| Some(smoltcp::time::Duration::from_millis(ms(sched::ns::netctl_get(ns, k))));
+    s.interface.set_tcp_limits(of(sched::ns::NETCTL_TCP_SYN_RETRIES, tcplimit::syn_ms), of(sched::ns::NETCTL_TCP_RETRIES2, tcplimit::data_ms));
     // The query hooks run inside the poll and find the stack through a per-CPU slot; keep the
     // task on this CPU for the poll (no lock is released by the _no_resched enable).
     // spin::Mutex does not disable preemption, so the stack lock held by the caller does not pin the

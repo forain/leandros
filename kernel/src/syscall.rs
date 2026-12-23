@@ -19320,10 +19320,10 @@ fn sys_connect(sockfd: usize, addr_ptr: usize, addrlen: usize) -> isize {
     }
     let st = net_server::tcp_connect_status(pid, sockfd);
     if st != -11 { return st; }
-    // Linux gives up on an unanswered SYN after ~2 min (6 retries); 75 s is
-    // the classic BSD connect timeout.
+    // The socket gives up on an unanswered SYN itself (tcp_syn_retries, about
+    // 2 min). The deadline is for a link whose stack doesn't run meanwhile.
     let now = sched::monotonic_ns();
-    let deadline = now + 75_000_000_000;
+    let deadline = now.saturating_add(net_server::tcp_connect_limit(pid, sockfd)).saturating_add(10_000_000_000);
     // SO_SNDTIMEO bounds the wait too; when it runs out first the handshake
     // carries on and the answer is EINPROGRESS (Linux's inet_stream_connect).
     let timeo = net_server::sock_timeo(pid, sockfd, true);

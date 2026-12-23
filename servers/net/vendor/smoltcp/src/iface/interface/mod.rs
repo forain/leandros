@@ -154,6 +154,10 @@ pub struct InterfaceInner {
     any_ip: bool,
     /// LEANDROS: the path-MTU cache scope (the stack / network namespace).
     pmtu_scope: u16,
+    /// LEANDROS: how long a connection attempt, and a connection, waits for a peer that doesn't answer
+    /// (`Interface::set_tcp_limits`).
+    pub(crate) tcp_syn_limit: Option<Duration>,
+    pub(crate) tcp_data_limit: Option<Duration>,
     /// LEANDROS: the network namespace, for `seqno::initial`.
     net_ns: u16,
     routes: Routes,
@@ -316,11 +320,21 @@ impl Interface {
                 #[cfg(feature = "proto-sixlowpan")]
                 sixlowpan_address_context: Vec::new(),
                 rand,
+                tcp_syn_limit: None,
+                tcp_data_limit: None,
                 net_ns: 0,
                 listening: alloc::vec::Vec::new(),
                 rx_tos: 0,
             },
         }
+    }
+
+    /// LEANDROS: end a connection attempt that got no answer for `syn` after its first SYN, and a connection whose
+    /// retransmissions or window probes got none for `data`, with ETIMEDOUT. Without `data` a closed window isn't probed.
+    /// Counts for the sockets there are, too.
+    pub fn set_tcp_limits(&mut self, syn: Option<Duration>, data: Option<Duration>) {
+        self.inner.tcp_syn_limit = syn;
+        self.inner.tcp_data_limit = data;
     }
 
     /// LEANDROS: the network namespace the interface is in (0 = the first).

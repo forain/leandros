@@ -185,3 +185,74 @@ pub fn syn_cookies() {
     if euid() != 0 { return skip("tcp_syn_cookies", "needs root"); }
     verdict("tcp_syn_cookies", apart("tcp_syn_cookies", cookies));
 }
+
+/// Waits until `s` reports an end and checks it: every event of a dead connection, ETIMEDOUT once, after `ms`.
+fn times_out(what: &str, s: &Sock, t0: Instant, ms: std::ops::Range<i64>) -> Result<(), String> {
+    let r = s.poll(libc::POLLIN, 20_000).0;
+    let took = ms_since(t0);
+    check!(r == 1, "{what}: still open after {took} ms");
+    let ev = s.poll(libc::POLLIN | libc::POLLOUT, 0).1;
+    let all = libc::POLLIN | libc::POLLOUT | libc::POLLERR | libc::POLLHUP;
+    check!(ev & all == all, "{what}: events {ev:#x}, not {all:#x}");
+    let e = [0; 2].map(|_: i32| s.geti(libc::SOL_SOCKET, libc::SO_ERROR).1);
+    check!(e == [libc::ETIMEDOUT, 0], "{what}: SO_ERROR {e:?}, not ETIMEDOUT once");
+    check!(ms.contains(&took), "{what}: ended after {took} ms, not {ms:?}");
+    Ok(())
+}
+
+fn limits() -> Result<(), String> {
+    let w = Wire::new()?;
+    for (name, def, bad) in [("tcp_syn_retries", "6\n", &[0, 128][..]), ("tcp_retries2", "15\n", &[256][..])] {
+        let p = format!("/proc/sys/net/ipv4/{name}");
+        let read = || std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"));
+        let v = read()?;
+        check!(v == def, "{name} is {v:?} in a new namespace");
+        for &v in bad { check!(set(name, v).is_err(), "{name} takes {v}"); }
+        set(name, 3)?;
+        let v = read()?;
+        check!(v == "3\n", "{name} reads back {v:?}");
+    }
+    // Two SYNs, 1 s and 2 s without an answer.
+    set("tcp_syn_retries", 1)?;
+    set("tcp_syncookies", 0)?;
+    let nobody = sin4("192.0.2.9", 80);
+    let s = Sock::new(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0).map_err(strerror)?;
+    let t0 = Instant::now();
+    check!(s.connect(&nobody) < 0 && crate::sys::errno() == libc::EINPROGRESS, "non-blocking connect: {}", last());
+    times_out("non-blocking connect", &s, t0, 1500..8000)?;
+    let s = Sock::tcp().map_err(strerror)?;
+    let t0 = Instant::now();
+    let r = (s.connect(&nobody), crate::sys::errno());
+    check!(r == (-1, libc::ETIMEDOUT) && (1500..8000).contains(&ms_since(t0)), "connect: {r:?} after {} ms", ms_since(t0));
+
+    // Three retransmissions, 3 s after the first one.
+    let (l, port) = listener(16)?;
+    let open = |from: u16, window: u16| -> Result<(Sock, u32), String> {
+        let next = w.syn(from, port)?.seq.wrapping_add(1);
+        w.send((from, port), 1001, next, ACK, window, &[])?;
+        Ok((accept(&l)?, next))
+    };
+    let (s, _) = open(7000, 8192)?;
+    let t0 = Instant::now();
+    check!(s.send(b"x", 0) == 1, "send: {}", last());
+    times_out("data without an acknowledgement", &s, t0, 2000..15_000)?;
+
+    // A closed window: a peer that answers the probes keeps the connection, one that stops doesn't.
+    let (s, next) = open(7001, 0)?;
+    check!(s.send(b"x", 0) == 1, "send: {}", last());
+    let (t0, mut probes) = (Instant::now(), 0);
+    while ms_since(t0) < 4000 {
+        let Some(q) = w.next(7001, 200) else { continue };
+        check!(q.seq != next || q.data.is_empty(), "data sent into a closed window");
+        probes += 1;
+        w.send((7001, port), 1001, next, ACK, 0, &[])?;
+    }
+    check!(probes >= 2 && s.poll(libc::POLLIN, 0).0 == 0, "a closed window: {probes} probes in 4 s, events {:#x}", s.poll(0, 0).1);
+    times_out("a closed window", &s, Instant::now(), 0..15_000)
+}
+
+/// tcp_syn_retries and tcp_retries2: a peer that doesn't answer ends the attempt or the connection with ETIMEDOUT.
+pub fn retry_limits() {
+    if euid() != 0 { return skip("tcp_retry_limits", "needs root"); }
+    verdict("tcp_retry_limits", apart("tcp_retry_limits", limits));
+}

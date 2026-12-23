@@ -52,6 +52,8 @@
 //!   new_netns_empty         a new network namespace has no link of one that just ended with something still to send
 //!   tcp_syn_cookies         a wrong cookie opens nothing, a right one a working connection, also behind 70 unfinished
 //!                           handshakes
+//!   tcp_retry_limits        tcp_syn_retries and tcp_retries2 end what gets no answer with ETIMEDOUT; a peer that answers
+//!                           the probes of its closed window keeps the connection (about 20 s)
 //!   tcp_cork                a corked partial segment waits for the uncork, or about 200 ms
 //!   tcp_user_timeout        an idle connection stays, one with a closed window ends with ETIMEDOUT
 //!   so_rcvbuf               doubled and bounded when read back, inherited on accept, bounds what waits unread
@@ -135,6 +137,7 @@ fn main() {
     if want("pktinfo_index") { small::pktinfo_index(); }
     if want("new_netns_empty") { small::new_netns_empty(); }
     if want("tcp_syn_cookies") { wire::syn_cookies(); }
+    if want("tcp_retry_limits") { wire::retry_limits(); }
     if want("tcp_cork") { opts::cork(); }
     if want("tcp_user_timeout") { opts::user_timeout(); }
     if want("so_rcvbuf") { opts::rcvbuf(); }
