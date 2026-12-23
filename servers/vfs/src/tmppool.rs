@@ -513,6 +513,18 @@ impl TmpPool {
         self.fsck("set_path");
     }
 
+    /// New paths for named slots, all at once: one may get the path that another one has. A directory comes before what is in it,
+    /// and all of that is there too. Callers have length-checked.
+    pub(crate) fn set_paths(&mut self, moves: alloc::vec::Vec<(usize, alloc::vec::Vec<u8>)>) {
+        for (i, _) in moves.iter().rev() { self.index_remove(*i); }
+        for (i, path) in moves {
+            self.e[i].on = crate::tmp_mnt_of(&path);
+            self.e[i].path = path;
+            self.index_insert(i);
+        }
+        self.fsck("set_paths");
+    }
+
     /// Does named directory slot `dir` have any named child?
     #[inline] pub(crate) fn has_children(&self, dir: usize) -> bool { self.first[dir] != NIL }
 

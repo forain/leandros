@@ -19960,8 +19960,10 @@ fn rename_in_fs(pid: u32, old_ptr: usize, new_ptr: usize, flags: usize) -> Messa
 /// pool is flat and parentage is encoded in the path bytes alone.
 fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
     const RENAME_NOREPLACE: usize = 1;
-    if flags & !RENAME_NOREPLACE != 0 { return err_reply(-22); } // EXCHANGE/WHITEOUT unsupported here
-    if old == new { return ok_reply(); }
+    const RENAME_EXCHANGE: usize = 2;
+    if flags & !RENAME_NOREPLACE != 0 && flags != RENAME_EXCHANGE { return err_reply(-22); } // WHITEOUT unsupported here
+    let exchange = flags == RENAME_EXCHANGE;
+    if old == new && !exchange { return ok_reply(); }
     if is_tmpfs_root(old) || is_tmpfs_root(new) { return err_reply(-16); } // EBUSY — mount root
     if new.len() > MAX_TMP_PATH - 1 { return err_reply(-36); }     // ENAMETOOLONG
     let cred = cred_of(pid);
@@ -19993,6 +19995,12 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
         return err_reply(-22); // EINVAL
     }
     let parent = match tmp_parent(new) { Some(p) => p, None => return err_reply(-16) };
+    if exchange {
+        if let Err(e) = tmp_exchange(&mut tmp, (old, old_parent, idx), (new, parent), &cred) { return err_reply(e); }
+        drop(tmp);
+        if POOL_RAN.load(atomic::Ordering::Acquire) { sched::exe_moved(old, Some(new), true); }
+        return ok_reply();
+    }
     // Two names of one file: nothing to do, both stay (Linux vfs_rename, before any permission of the two directories).
     if !src_is_dir && flags & RENAME_NOREPLACE == 0 {
         if let Err(e) = tmp_dir_may(&tmp, parent, &cred, xattr::MAY_EXEC) { return err_reply(e); }
@@ -20069,6 +20077,38 @@ fn tmpfs_rename(pid: u32, old: &[u8], new: &[u8], flags: usize) -> Message {
     dmabuf_release(clobbered_obj.unwrap_or(0));
     pool_exe_moved(old, Some(new));
     ok_reply()
+}
+
+/// RENAME_EXCHANGE in the pool: slot `a`, called `old` in the directory `old_dir`, and what is called `new` in `new_dir` get each
+/// other's name, whatever they are. `new` is not below `old`. The checks and their order are those of Linux.
+fn tmp_exchange(tmp: &mut TmpPool, (old, old_dir, a): (&[u8], &[u8], usize), (new, new_dir): (&[u8], &[u8]), cred: &xattr::Cred) -> Result<(), i32> {
+    tmp_dir_may(tmp, new_dir, cred, xattr::MAY_EXEC)?;
+    let b = tmp_find(tmp, new).ok_or(-2)?;
+    if path_under(old, new) && old != new { return Err(-22); } // the other way round is refused already
+    if tmp_owner(tmp, a) == tmp_owner(tmp, b) { return Ok(()); }
+    tmp_may_delete(tmp, old_dir, a, cred)?;
+    tmp_may_delete(tmp, new_dir, b, cred)?;
+    // A directory that gets another parent has to be writable.
+    if old_dir != new_dir {
+        for i in [a, b] { if tmp[i].is_dir && !tmp_may(tmp, i, cred, xattr::MAY_WRITE) { return Err(-13); } }
+    }
+    // Everything that gets a new path, parents first.
+    let mut moves: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (top, from, to) in [(a, old, new), (b, new, old)] {
+        let below = if tmp[top].is_dir { tmp.subtree(top) } else { Vec::new() };
+        if moves.try_reserve(1 + below.len()).is_err() { return Err(-12); }
+        for i in core::iter::once(top).chain(below) {
+            let rest = &tmp[i].path()[from.len()..];
+            if to.len() + rest.len() > MAX_TMP_PATH - 1 { return Err(-36); }
+            let mut p = Vec::new();
+            if p.try_reserve_exact(to.len() + rest.len()).is_err() { return Err(-12); }
+            p.extend_from_slice(to);
+            p.extend_from_slice(rest);
+            moves.push((i, p));
+        }
+    }
+    tmp.set_paths(moves);
+    Ok(())
 }
 
 /// A program was run from the tmpfs pool since the boot: until then its renames and removals have nobody to tell.
