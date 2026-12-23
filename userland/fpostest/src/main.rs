@@ -837,13 +837,15 @@ fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
 /// description by fork. Judged are the rounds in which the long call had not written its last byte when the fcntl was
 /// over: until then it holds the position for sure. A call that merely has not returned may have given the position up
 /// already, and then the waiter may rightly write before O_APPEND is on. On a busy machine many rounds don't count, so
-/// there are more until N of them did.
+/// there are more until N of them did. One read may return less than was appended (1 MiB is the most from /tmp), so the
+/// result is read until there is no more; in every tenth round it is longer than that for sure.
 fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     const N: u64 = 50;
     const TRIES: u64 = 4 * N;
     const BIG: usize = 16 << 20;
     const LEN: usize = 4096;
     const ADDS: usize = 200;
+    const MANY: usize = (1 << 20) / 64 + 200;
     let p = format!("{dir}/fpos-setapp");
     std::fs::write(&p, vec![b'A'; BIG]).unwrap();
     let fd = opn(&p, O_RDWR); // one description for all rounds, as forked workers cannot get a new one
@@ -865,6 +867,8 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
         }
     };
     let (mut hit, mut lost, mut short) = (0, 0, 0);
+    let mut first = String::new(); // of the rounds with lost bytes
+    let (mut long_ones, mut cut, mut most) = (0, 0, 0); // rounds of more than 1 MiB, those one read did not return whole, appends
     let at = |off: usize| { let mut b = [0u8]; unsafe { pread(add, b.as_mut_ptr(), 1, off as i64); } b[0] };
     let mut rnd = Rounds::new(TRIES);
     let mut rounds = || {
@@ -884,7 +888,8 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
             assert!(unsafe { fcntl(fd, 4, O_APPEND) } == 0, "F_SETFL: errno {}", errno());
             let held = at(BIG - 1) == b'A' && t.running(i);
             let mut n = 0;
-            while n < ADDS || t.running(i) { // appends before, while and after the waiting call writes
+            let adds = if i % 10 == 0 { MANY } else { ADDS };
+            while n < adds || t.running(i) { // appends before, while and after the waiting call writes
                 assert!(unsafe { write(add, [b'x'; 64].as_ptr(), 64) } == 64, "append: errno {}", errno());
                 n += 1;
             }
@@ -893,11 +898,22 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
             hit += 1;
             if ret.load(SeqCst) != LEN as u64 { short += 1; }
             let mut end = vec![0u8; LEN + n * 64 + 1]; // one byte more than there should be
-            let got = unsafe { pread(add, end.as_mut_ptr(), end.len(), BIG as i64) }.max(0) as usize;
+            let mut got = 0;
+            while got < end.len() {
+                let r = unsafe { pread(add, end[got..].as_mut_ptr(), end.len() - got, (BIG + got) as i64) };
+                assert!(r >= 0, "pread: errno {}", errno());
+                if got == 0 && end.len() > 1 << 20 { long_ones += 1; if (r as usize) < LEN + n * 64 { cut += 1; } }
+                if r == 0 { break; }
+                got += r as usize;
+            }
+            most = most.max(n);
             end.truncate(got);
             let count = |c: u8| end.iter().filter(|&&b| b == c).count();
             let whole = end.windows(LEN).any(|w| w.iter().all(|&b| b == b'w'));
-            if got != LEN + n * 64 || count(b'w') != LEN || count(b'x') != n * 64 || !whole { lost += 1; }
+            if got != LEN + n * 64 || count(b'w') != LEN || count(b'x') != n * 64 || !whole {
+                if lost == 0 { first = format!("; round {i}: {got} bytes after the long write, want {LEN} + {n} * 64: {} of the waiting call{}, {} appended", count(b'w'), if whole { "" } else { " (not in one piece)" }, count(b'x')); }
+                lost += 1;
+            }
         }
         long.finish();
         t.finish();
@@ -917,7 +933,7 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     }
     let few = hit * 2 < rnd.i.min(N) as usize;
     o.say(!few && lost == 0 && short == 0, &format!("{dir} setappend {what}"), how,
-          format!("{} rounds, {hit} with the position held at the fcntl{}: {lost} with bytes lost or not appended, {short} short", rnd.i, if few { " (TOO FEW)" } else { "" }));
+          format!("{} rounds, {hit} with the position held at the fcntl{}: {lost} with bytes lost or not appended, {short} short; up to {most} appends, {long_ones} rounds of more than 1 MiB, {cut} of them not whole in one read{first}", rnd.i, if few { " (TOO FEW)" } else { "" }));
     unsafe { close(fd); close(add); }
     let _ = std::fs::remove_file(&p);
 }
