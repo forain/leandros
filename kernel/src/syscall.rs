@@ -11958,7 +11958,7 @@ fn resolve_scoped(dirfd: usize, at: Option<&FdPlace>, raw: &[u8], resolve: u64, 
             if hops > MAXSYMLINKS { return Err(-40); }
             let mut target = match ns_readlink(&next, true) {
                 // Another file has the name by now.
-                Err(-22 | -2) if swapped < 100 => { swapped += 1; todo.push(comp); continue; }
+                Err(-22 | -2) if swapped < 100 => { swapped += 1; hops -= 1; todo.push(comp); continue; }
                 r => r?,
             };
             if is_last {
