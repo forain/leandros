@@ -258,7 +258,7 @@ fn destroy(sid: Sid, lid: u32) {
         } else {
             // The RST goes out on the next poll; the orphan reaper frees it.
             t.abort();
-            s.orphans.push((h, sched::ticks() + ORPHAN_TICKS));
+            s.orphan(h);
         }
     }
 }

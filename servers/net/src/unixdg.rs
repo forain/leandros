@@ -336,9 +336,7 @@ pub(super) fn getpeername(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usi
 /// shutdown() of a datagram socket (bound or not): the UDP-style bits.
 pub(super) fn shutdown(e: &SockEntry, how: usize) -> Message {
     let bits = match how { SHUT_RD => SHUT_RD_BIT, SHUT_WR => SHUT_WR_BIT, _ => SHUT_RD_BIT | SHUT_WR_BIT };
-    let mut o = sock_opts(e.ofd);
-    o.shut |= bits;
-    set_sock_opts(e.ofd, o);
+    set_shut(e.ofd, |b| b | bits);
     if bits & SHUT_RD_BIT != 0 {
         let (sid, _) = my_name(e);
         if sid != 0 {

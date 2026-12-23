@@ -2382,7 +2382,8 @@ fn dispatch_inner(
     a3: usize, a4: usize, a5: usize,
     frame_ptr: usize,
 ) -> isize {
-    let (a0, a2, _held) = fd_handle_args(number, a0, a2);
+    let (a0, a2, held) = fd_handle_args(number, a0, a2);
+    if held.failed() { return -12; }
     if let Some(e) = not_a_socket(number, a0) { return e; }
     // Calls that make the kernel allocate on a user's behalf without bound
     // (pipe/socket/eventfd/epoll/... objects) fail with ENOMEM once only the
@@ -11000,6 +11001,7 @@ fn sys_close(fd: usize) -> isize {
         // reach the handle by this number any more (`fd_handle_held`) or
         // close it a second time, then the handle (its epoll registrations,
         // keyed by the handle, go with it).
+        let _end = MustFinish::new();
         let Some(h) = vfs::take_handle(pid, fd, false) else { return -9 };
         close_handle(pid, h);
         return 0;
@@ -13901,16 +13903,22 @@ fn is_epoll_handle(h: usize) -> bool { (EPOLL_FD_BASE..EPOLL_FD_BASE + MAX_EPOLL
 /// The sockets a call holds (Linux `fdget`, `net_server::hold`): when several threads share the fd table, another one may
 /// close the descriptor while the call runs or sleeps. The socket and its handle stay until the call is over.
 struct SockHold([usize; 2]);
+impl SockHold {
+    /// In place of a handle: no memory to note the hold, the call is ENOMEM.
+    const NO_MEM: usize = usize::MAX;
+    #[inline]
+    fn failed(&self) -> bool { self.0[0] == Self::NO_MEM || self.0[1] == Self::NO_MEM }
+}
 impl Drop for SockHold {
     #[inline]
-    fn drop(&mut self) { for h in self.0 { if h != 0 { net_server::unhold(h); } } }
+    fn drop(&mut self) { for h in self.0 { if h != 0 && h != Self::NO_MEM { net_server::unhold(h); } } }
 }
 
 /// [`fd_handle`], and the handle again if the call now holds that socket (0: no need to).
 #[inline]
 fn fd_handle_held(fd: usize) -> (usize, usize) {
     let (h, held) = vfs::resolve_held(current_pid(), fd, false, net_server::hold);
-    (h, if held { h } else { 0 })
+    (h, match held { vfs::SockHeld::Yes => h, vfs::SockHeld::No => 0, vfs::SockHeld::NoMem => SockHold::NO_MEM })
 }
 
 /// Translate the fd arguments of the syscalls that take a descriptor and act
@@ -13948,6 +13956,16 @@ fn publish_handle(pid: u32, h: usize, min: usize) -> isize {
     let fd = vfs::install_handle(pid, h, min);
     if fd < 0 { close_handle(pid, h); }
     fd
+}
+
+/// While it lives, a sibling's exit_group or execve waits for this thread instead of removing it: a handle that is out of the
+/// fd table but not closed yet would stay open for good. Only for stretches that end by themselves.
+struct MustFinish;
+impl MustFinish {
+    fn new() -> Self { sched::ksync::must_finish_begin(); Self }
+}
+impl Drop for MustFinish {
+    fn drop(&mut self) { sched::ksync::must_finish_end(); }
 }
 
 /// Close a socket or epoll handle that no descriptor names (any more).
@@ -14021,7 +14039,8 @@ fn sys_dup(oldfd: usize) -> isize {
     // A socket or epoll fd duplicates as a new handle on the same object,
     // published at the lowest free number.
     let (h, held) = fd_handle_held(oldfd);
-    let _held = SockHold([held, 0]);
+    let held = SockHold([held, 0]);
+    if held.failed() { return -12; }
     if is_sock_handle(h) || is_epoll_handle(h) {
         let d = dup_handle(pid, h, false);
         if d < 0 { return d; }
@@ -14058,7 +14077,8 @@ fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
     const O_CLOEXEC: usize = 0x8_0000;
     if newfd != usize::MAX {
         let (old, held) = fd_handle_held(oldfd);
-        let _held = SockHold([held, 0]);
+        let held = SockHold([held, 0]);
+        if held.failed() { return -12; }
         if oldfd == newfd {
             // dup2(fd, fd) is a no-op on an open fd; let the VFS answer it
             // (it also knows the untracked console fds).
@@ -14070,6 +14090,7 @@ fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
             let cloexec = flags & O_CLOEXEC != 0;
             let dup = dup_handle(pid, old, cloexec);
             if dup < 0 { return dup; }
+            let _end = MustFinish::new();
             // Whatever sat on newfd goes, as dup2 does: a socket or epoll fd
             // with its handle, an ordinary file with its epoll registrations.
             if let Some(target) = vfs::take_handle(pid, newfd, true) { close_handle(pid, target); }
@@ -14085,6 +14106,7 @@ fn sys_dup3(oldfd: usize, newfd: usize, flags: usize) -> isize {
             // Overwriting a socket or epoll fd with an ordinary one: its
             // handle goes too.
             if newfd < vfs::fd_limit(pid) {
+                let _end = MustFinish::new();
                 if let Some(target) = vfs::take_handle(pid, newfd, true) { close_handle(pid, target); }
             }
         }
@@ -15633,6 +15655,7 @@ fn read_user_short_str(ptr: usize) -> Result<Vec<u8>, isize> {
 /// no knowledge of the VFS, which is why this goes through a function pointer.
 pub fn init_exit_teardown() {
     sched::register_exit_teardown_hook(vfs_close_all_for);
+    sched::register_group_settled_hook(net_server::drop_holds);
     sched::register_session_leader_exit_hook(tty_server::pty::session_leader_exited);
 }
 
@@ -15653,8 +15676,6 @@ fn undo_unborn_child(child: u32) {
 }
 
 fn vfs_close_all_for(pid: u32) {
-    // A thread that was killed inside a socket call never came back to let go.
-    net_server::drop_holds(pid);
     // A thread's private fd table dies with its last user.
     if let Some((key, _tgid, last)) = sched::fdkey::drop(pid) {
         // (A plain key names another process's table: its owner frees it.)
@@ -17542,6 +17563,13 @@ impl EpollFdTable {
         v
     }
 
+    /// The lowest number from `from` on that `tgid` holds.
+    fn next_held_by(&self, tgid: u32, from: usize) -> Option<usize> {
+        let own = self.t.iter().enumerate().skip(from).find(|(_, e)| e.in_use && e.tgid == tgid).map(|(i, _)| i);
+        let copy = self.extra.iter().filter(|h| h.tgid == tgid && h.idx as usize >= from).map(|h| h.idx as usize).min();
+        own.into_iter().chain(copy).min()
+    }
+
     /// Some holder of any number on instance `slot` (to re-home an instance
     /// whose creator is gone).
     fn any_holder_of(&self, slot: usize) -> Option<u32> {
@@ -17877,8 +17905,13 @@ fn epoll_rehome(inst: &mut EpollInstance, slot: usize, t: &EpollFdTable, gone: u
 /// closing its epoll fds would leak instance slots (there are only
 /// MAX_EPOLL_INSTANCES of them for the whole system).
 fn epoll_close_all(tgid: u32) {
-    let held = { EPOLL_FDS.lock().held_by(tgid) };
-    for (i, _) in held { let _ = epoll_fd_drop(i, tgid); }
+    // One at a time: a process also ends when there is no memory for a list.
+    let mut from = 0;
+    loop {
+        let Some(i) = EPOLL_FDS.lock().next_held_by(tgid, from) else { return };
+        let _ = epoll_fd_drop(i, tgid);
+        from = i + 1;
+    }
 }
 
 /// One serial line per table, the first time a global epoll table runs dry.

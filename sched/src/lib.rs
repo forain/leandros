@@ -138,6 +138,8 @@ static TASK_EXIT_HOOK:  AtomicPtr<()>   = AtomicPtr::new(core::ptr::null_mut());
 /// space. Registered by the kernel to run the same fd/pipe/socket teardown
 /// the `EXIT` syscall performs — see `register_exit_teardown_hook`.
 static EXIT_TEARDOWN_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+/// See [`register_group_settled_hook`].
+static GROUP_SETTLED_HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 /// Optional hook called with the tgid of a process that just exited as its
 /// group's last thread, after it is marked zombie and outside the run-queue
 /// lock. The terminal layer uses it to hang up the controlling terminal of a
@@ -9449,6 +9451,16 @@ fn run_exit_teardown(pid: Pid) {
     }
 }
 
+/// Run the registered hook for group `tgid`, whose other members are all gone. [`run_exit_teardown`] misses a member that
+/// was on a CPU when it was killed: that CPU's dispatch loop reaps it, where nothing may sleep.
+fn run_group_settled(tgid: Pid) {
+    let hook_ptr = GROUP_SETTLED_HOOK.load(Ordering::Acquire);
+    if !hook_ptr.is_null() {
+        let hook: fn(u32) = unsafe { core::mem::transmute(hook_ptr) };
+        hook(tgid);
+    }
+}
+
 /// Terminate the *whole* thread group, then the caller — Linux `exit_group(2)`
 /// semantics.
 ///
@@ -9610,6 +9622,7 @@ fn claim_group_exit_locked(rq: &mut runqueue::RunQueue, pid: Pid) -> GroupExitCl
 /// the other CPU may in turn be waiting on *this* CPU for a TLB-shootdown
 /// acknowledgement — a bare IRQ-off spin here would deadlock the pair.
 fn run_group_kill(code: i32) {
+    let tgid = tgid_of(current_pid());
     let mut deferred = DeferWait::new();
     loop {
         match kill_next_group_member(code) {
@@ -9619,6 +9632,7 @@ fn run_group_kill(code: i32) {
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }
     }
+    run_group_settled(tgid);
 }
 
 /// Pacing for a group kill (or exec) that is waiting for a sibling to leave
@@ -9796,6 +9810,7 @@ pub fn dethread_current_group() {
             GroupKillStep::Deferred(t) => deferred.wait(t),
         }
     }
+    run_group_settled(tgid);
     exit_if_forced();
 }
 
@@ -10972,6 +10987,13 @@ pub fn register_task_exit_hook(hook: fn(u32)) {
 /// the context the `EXIT` syscall already calls `vfs_close_all_current()` from.
 pub fn register_exit_teardown_hook(hook: fn(u32)) {
     EXIT_TEARDOWN_HOOK.store(hook as *mut (), Ordering::Release);
+}
+
+/// Register what a thread group's killer (exit_group, a fatal signal, execve) runs once every other thread of the group is
+/// gone: `hook(tgid)` releases what those threads held by themselves and could not give back. It runs in the killer's
+/// context and may sleep.
+pub fn register_group_settled_hook(hook: fn(u32)) {
+    GROUP_SETTLED_HOOK.store(hook as *mut (), Ordering::Release);
 }
 
 /// Write the current task's executable path to the raw UART as ` (<path>)`

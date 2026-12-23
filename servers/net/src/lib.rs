@@ -1226,10 +1226,11 @@ struct ProcSockTable {
     /// reset) when no slot is free; an index past the end is simply not open.
     socks:  alloc::vec::Vec<SockEntry>,
     in_use: bool,
-    /// The running calls that hold a socket of this table, as (thread, slot).
+    /// The running calls that hold a socket of this table, as (thread, its
+    /// group, slot).
     /// Changed with SOCK_TABLES read-locked, so who has it write-locked sees
     /// them all. A leaf lock.
-    holds:  Mutex<alloc::vec::Vec<(u32, u32)>>,
+    holds:  Mutex<alloc::vec::Vec<(u32, u32, u32)>>,
 }
 
 impl ProcSockTable {
@@ -1249,15 +1250,15 @@ impl ProcSockTable {
         self.holds = Mutex::new(alloc::vec::Vec::new());
     }
 
-    fn is_held(&self, slot: usize) -> bool { self.holds.lock().iter().any(|h| h.1 as usize == slot) }
+    fn is_held(&self, slot: usize) -> bool { self.holds.lock().iter().any(|h| h.2 as usize == slot) }
 
     /// Forget the first hold that `f` picks. `Some(true)`: it was the last one
     /// of a socket whose descriptor is closed.
-    fn let_go(&self, f: impl Fn(u32, usize) -> bool) -> Option<(usize, bool)> {
+    fn let_go(&self, f: impl Fn(u32, u32, usize) -> bool) -> Option<(usize, bool)> {
         let mut v = self.holds.lock();
-        let i = v.iter().position(|h| f(h.0, h.1 as usize))?;
-        let slot = v.swap_remove(i).1;
-        let last = !v.iter().any(|h| h.1 == slot);
+        let i = v.iter().position(|h| f(h.0, h.1, h.2 as usize))?;
+        let slot = v.swap_remove(i).2;
+        let last = !v.iter().any(|h| h.2 == slot);
         Some((slot as usize, last && self.socks.get(slot as usize).map_or(false, |e| e.in_use && e.closing)))
     }
 
@@ -1544,17 +1545,36 @@ fn unix_sndbuf(ofd: u32) -> usize {
 /// so the options are applied but not remembered). A new row first drops the
 /// rows of descriptions that have died, which bounds the map by the live
 /// sockets that set an option; ids carry a generation, so a dead row can
-/// never be mistaken for a new socket's.
+/// never be mistaken for a new socket's. The shutdown bits stay as they are
+/// (`set_shut`): the caller read its copy before, and a shutdown() since then
+/// must not be undone.
 fn set_sock_opts(ofd: u32, o: SockOpts) {
     if ofd == 0 { return; }
     let mut m = SOCK_OPTS.lock();
+    let shut = m.get(&ofd).map_or(0, |r| r.shut);
+    put_sock_opts(&mut m, ofd, SockOpts { shut, ..o });
+}
+
+/// Change the shutdown bits of description `ofd`: `f` of the old ones.
+fn set_shut(ofd: u32, f: impl FnOnce(u8) -> u8) {
+    if ofd == 0 { return; }
+    let mut m = SOCK_OPTS.lock();
+    let o = m.get(&ofd).copied().unwrap_or(SockOpts::DEFAULT);
+    let shut = f(o.shut);
+    if shut != o.shut { put_sock_opts(&mut m, ofd, SockOpts { shut, ..o }); }
+}
+
+fn put_sock_opts(m: &mut alloc::collections::BTreeMap<u32, SockOpts>, ofd: u32, o: SockOpts) {
     if o == SockOpts::DEFAULT {
         if m.remove(&ofd).is_some() { opt_slot_update(ofd, None, 1, false); }
         return;
     }
-    if !m.contains_key(&ofd) {
-        let dead: alloc::vec::Vec<u32> = m.keys().copied().filter(|&k| !vfs::ofd::live(k)).collect();
-        for k in dead { m.remove(&k); opt_slot_update(k, None, 1, false); }
+    // Only when the map has doubled since the last time, or each new row would
+    // look at all others.
+    static SWEEP_AT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(64);
+    if m.len() >= SWEEP_AT.load(Ordering::Relaxed) && !m.contains_key(&ofd) {
+        m.retain(|&k, _| { let live = vfs::ofd::live(k); if !live { opt_slot_update(k, None, 1, false); } live });
+        SWEEP_AT.store((m.len() * 2).max(64), Ordering::Relaxed);
     }
     let new_row = m.insert(ofd, o).is_none();
     opt_slot_update(ofd, Some(o), 0, new_row);
@@ -1682,43 +1702,48 @@ fn get_or_create<'a>(pid: u32, tbls: &'a mut SockTables) -> Option<&'a mut ProcS
 // on, as on Linux. The last holder does the close.
 
 /// The calling thread holds socket `h` of the table `key` until [`unhold`].
-/// false: not open, or no memory to note it (the call fails, the kernel does not).
-/// Called with that process's fd table locked.
-pub fn hold(key: u32, h: usize) -> bool {
-    let Some(slot) = fd_to_slot(h) else { return false };
+/// None: not open. Called with that process's fd table locked.
+pub fn hold(key: u32, h: usize) -> Option<vfs::SockHeld> {
+    let slot = fd_to_slot(h)?;
     let tbls = SOCK_TABLES.read();
-    let Some(t) = tbls.iter().find(|t| t.in_use && t.pid == key) else { return false };
-    if !t.socks.get(slot).map_or(false, |e| e.is_open()) { return false; }
+    let t = tbls.iter().find(|t| t.in_use && t.pid == key)?;
+    if !t.socks.get(slot)?.is_open() { return None; }
     let mut v = t.holds.lock();
-    if v.try_reserve(1).is_err() { return false; }
-    v.push((sched::current_pid(), slot as u32));
-    true
+    if v.try_reserve(1).is_err() { return Some(vfs::SockHeld::NoMem); }
+    v.push((sched::current_pid(), sched::current_tgid(), slot as u32));
+    Some(vfs::SockHeld::Yes)
 }
 
 /// End of [`hold`].
 pub fn unhold(h: usize) {
     let Some(slot) = fd_to_slot(h) else { return };
     let me = sched::current_pid();
-    let mine = |tid: u32, s: usize| tid == me && s == slot;
+    let mine = |tid: u32, _: u32, s: usize| tid == me && s == slot;
+    // A thread removed between letting go and closing would leave the socket
+    // open for good.
+    sched::ksync::must_finish_begin();
     let gone = {
         let tbls = SOCK_TABLES.read();
         let key = tk(sched::current_tgid());
         // The table may have got another key since (`rekey_table`).
         let own = tbls.iter().find(|t| t.in_use && t.pid == key).and_then(|t| Some((t.pid, t.let_go(mine)?.1)));
         match own.or_else(|| tbls.iter().filter(|t| t.in_use).find_map(|t| Some((t.pid, t.let_go(mine)?.1)))) {
-            Some((key, true)) => key,
-            _ => return,
+            Some((key, true)) => Some(key),
+            _ => None,
         }
     };
-    close_held(gone, slot);
+    if let Some(key) = gone { close_held(key, slot); }
+    sched::ksync::must_finish_end();
 }
 
-/// Thread `tid` is gone, maybe out of the middle of a call.
-pub fn drop_holds(tid: u32) {
+/// The calling thread ended all others of group `tgid`, some maybe in the
+/// middle of a call (`sched::register_group_settled_hook`). It is in no socket
+/// call itself, so whatever the group still holds was left behind.
+pub fn drop_holds(tgid: u32) {
     loop {
         let found = {
             let tbls = SOCK_TABLES.read();
-            tbls.iter().filter(|t| t.in_use).find_map(|t| t.let_go(|h, _| h == tid).map(|(slot, last)| (t.pid, slot, last)))
+            tbls.iter().filter(|t| t.in_use).find_map(|t| t.let_go(|_, g, _| g == tgid).map(|(slot, last)| (t.pid, slot, last)))
         };
         match found {
             Some((key, slot, true)) => close_held(key, slot),
@@ -1944,16 +1969,14 @@ fn inet_put_finish(p: InetPut, park: bool) {
 }
 
 /// The smoltcp handles an inet state holds, as (stack, handle).
-fn inet_handles(s: &SockState) -> alloc::vec::Vec<(Sid, SocketHandle)> {
-    let mut v = alloc::vec::Vec::new();
+fn inet_handle(s: &SockState) -> Option<(Sid, SocketHandle)> {
     match *s {
-        SockState::InetConnected { socket_handle, sid, .. } => v.push((sid, socket_handle)),
+        SockState::InetConnected { socket_handle, sid, .. } => Some((sid, socket_handle)),
         // A listener's sockets are its stacks' (`listen::destroy`).
-        SockState::InetListening { .. } => {}
-        SockState::IcmpBound { socket_handle, sid } => v.push((sid, socket_handle)),
-        _ => {}
+        SockState::InetListening { .. } => None,
+        SockState::IcmpBound { socket_handle, sid } => Some((sid, socket_handle)),
+        _ => None,
     }
-    v
 }
 
 /// Tear down the socket an inet state names, after its last holder let go.
@@ -1965,10 +1988,11 @@ fn release_inet_state(state: SockState, sock_type: u8, park: bool) {
         return;
     }
     let mut park_port = None;
-    for (sid, h) in inet_handles(&state) {
+    let Some((sid, h)) = inet_handle(&state) else { return };
+    {
         let mut stack = stack_for(sid);
-        let Some(ref mut s) = *stack else { continue };
-        if !s.socket_set.contains(h) { continue; }
+        let Some(ref mut s) = *stack else { return };
+        if !s.socket_set.contains(h) { return; }
         if park && sock_type == SOCK_STREAM as u8
             && matches!(state, SockState::InetConnected { .. })
         {
@@ -2615,7 +2639,8 @@ fn xfer_export(pid: u32, fd: usize) -> Option<XferFd> {
     struct Held(usize);
     impl Drop for Held { fn drop(&mut self) { unhold(self.0); } }
     let (fd, held) = vfs::resolve_held(pid, fd, sched::tgid_of(pid) != sched::current_tgid(), hold);
-    let _held = held.then(|| Held(fd));
+    let _held = (held == vfs::SockHeld::Yes).then(|| Held(fd));
+    if held == vfs::SockHeld::NoMem { return None; }
     let Some(slot) = fd_to_slot(fd) else {
         // Ordinary VFS descriptor (memfd, pipe, file).
         return vfs::export_fd(pid, fd).map(XferFd::Vfs);
@@ -3151,6 +3176,18 @@ impl NetStack {
     #[allow(dead_code)]
     pub fn lo_plain(&self) -> bool { self.loopback_dev.is_some() && self.lo_tap.lo_plain() }
 
+    /// Keep the closed socket `h` until its shutdown is over (`reap_orphans`).
+    /// Without memory for that it goes at once: the peer hears of it when it
+    /// next sends.
+    pub fn orphan(&mut self, h: SocketHandle) {
+        if self.orphans.try_reserve(1).is_ok() {
+            self.orphans.push((h, sched::ticks() + ORPHAN_TICKS));
+        } else {
+            self.icmp_peeked.remove(&h);
+            self.remove_socket(h);
+        }
+    }
+
     pub fn remove_socket(&mut self, h: SocketHandle) {
         if self.lo_tap.note_close(h) && self.loopback_dev.is_some() { lotap::obs_sub(); }
         sockfree::remove(&mut self.socket_set, &mut self.pinned_dead, h);
@@ -3202,6 +3239,7 @@ fn inet_tag(sid: Sid, handle: SocketHandle) -> u64 {
 /// equals a kept key's bit would be refined by the kept key's fingerprint,
 /// and its wake dropped.
 fn keys_tag(keys: &[u64]) -> sched::PollTag {
+    if keys.contains(&KEY_ALL) { return sched::PollTag::ALL; }
     if keys.len() <= 3 { return sched::PollTag::keyed(keys, 0); }
     sched::PollTag::bits(keys.iter().fold(0u64, |b, &k| b | sched::poll_key_bit(k)))
 }
@@ -3210,6 +3248,33 @@ fn keys_tag(keys: &[u64]) -> sched::PollTag {
 /// the key of a socket that has no object to be woken through yet (unbound,
 /// bound but not listening, an ICMP socket before its first send).
 fn sock_state_key(ofd: u32) -> u64 { sched::poll_key(sched::poll_class::SOCKSTATE, ofd) }
+
+/// Wake keys. Up to four need no memory: sockets are closed without any too.
+/// When there is none for all of them, [`KEY_ALL`] stands for the rest.
+struct Keys { n: usize, few: [u64; 4], many: alloc::vec::Vec<u64> }
+/// In a key list: every poller there is.
+const KEY_ALL: u64 = u64::MAX;
+
+impl Keys {
+    fn new() -> Self { Self { n: 0, few: [0; 4], many: alloc::vec::Vec::new() } }
+    fn one(k: u64) -> Self { let mut v = Self::new(); v.push(k); v }
+    fn push(&mut self, k: u64) {
+        if self.many.is_empty() && self.n < self.few.len() { self.few[self.n] = k; self.n += 1; return; }
+        if self.many.try_reserve(self.n + 1).is_err() {
+            if let Some(l) = self.many.last_mut() { *l = KEY_ALL; } else { self.few[self.n - 1] = KEY_ALL; }
+            return;
+        }
+        if self.many.is_empty() { self.many.extend_from_slice(&self.few[..self.n]); }
+        self.many.push(k);
+    }
+}
+impl FromIterator<u64> for Keys {
+    fn from_iter<I: IntoIterator<Item = u64>>(it: I) -> Self { let mut v = Self::new(); for k in it { v.push(k); } v }
+}
+impl core::ops::Deref for Keys {
+    type Target = [u64];
+    fn deref(&self) -> &[u64] { if self.many.is_empty() { &self.few[..self.n] } else { &self.many } }
+}
 
 /// The exact keys the readiness of socket `e` is published under, for every
 /// state but the AF_UNIX objects (which have their own, direction-aware keys:
@@ -3226,26 +3291,26 @@ fn sock_state_key(ofd: u32) -> u64 { sched::poll_key(sched::poll_class::SOCKSTAT
 ///
 /// `None`: not one of these (an AF_UNIX connection or listener, or no
 /// description to key on). Caller holds no net lock (`udpany::of`).
-fn sock_keys(e: &SockEntry) -> Option<alloc::vec::Vec<u64>> {
+fn sock_keys(e: &SockEntry) -> Option<Keys> {
     let v = match e.state {
         SockState::InetConnected { socket_handle, sid, .. } => {
             match udpany::of(e.ofd).filter(|_| e.sock_type == SOCK_DGRAM as u8) {
                 Some(hs) => udpany::order(&hs, (sid, socket_handle)).iter()
                     .map(|&(sd, h)| inet_key(sd, h)).collect(),
-                None => alloc::vec![inet_key(sid, socket_handle)],
+                None => Keys::one(inet_key(sid, socket_handle)),
             }
         }
         SockState::IcmpBound { socket_handle, sid } => match icmpany::of(e.ofd) {
             Some(hs) => icmpany::order(&hs, (sid, socket_handle)).iter().map(|&(sd, h)| inet_key(sd, h)).collect(),
-            None => alloc::vec![inet_key(sid, socket_handle)],
+            None => Keys::one(inet_key(sid, socket_handle)),
         },
-        SockState::InetListening { lid, .. } => alloc::vec![listen::wake_key(lid)],
+        SockState::InetListening { lid, .. } => Keys::one(listen::wake_key(lid)),
         SockState::UnixConnected { .. } | SockState::UnixPendingAccept { .. }
         | SockState::UnixListening { .. } => return None,
         SockState::None | SockState::Unbound { .. } | SockState::InetBound { .. }
         | SockState::IcmpUnbound => {
             if e.ofd == 0 { return None; }
-            alloc::vec![sock_state_key(e.ofd)]
+            Keys::one(sock_state_key(e.ofd))
         }
     };
     Some(v)
@@ -3258,8 +3323,8 @@ fn sock_tag(e: &SockEntry) -> Option<sched::PollTag> { sock_keys(e).map(|k| keys
 /// before it (`sock_keys`), and its description's SOCKSTATE key. Taken
 /// before the change, while a wildcard server's mirrors still exist. Empty
 /// for an AF_UNIX connection or listener: their own producers wake them.
-fn sock_wake_set(e: &SockEntry) -> alloc::vec::Vec<u64> {
-    let Some(mut v) = sock_keys(e) else { return alloc::vec::Vec::new() };
+fn sock_wake_set(e: &SockEntry) -> Keys {
+    let Some(mut v) = sock_keys(e) else { return Keys::new() };
     if !v.contains(&sock_state_key(e.ofd)) { v.push(sock_state_key(e.ofd)); }
     v
 }
@@ -3272,7 +3337,7 @@ fn sock_wake_set(e: &SockEntry) -> alloc::vec::Vec<u64> {
 fn sock_state_moved(keys: &[u64]) {
     if keys.is_empty() { return; }
     sched::poll_retag();
-    for &k in keys { sched::wake_poll_key(k); }
+    for &k in keys { if k == KEY_ALL { sched::wake_poll(); } else { sched::wake_poll_key(k); } }
 }
 
 /// Run a handler that may change `fd`'s state (bind, connect, listen) or what
@@ -3355,7 +3420,7 @@ fn release_inet_socket(s: &mut NetStack, handle: SocketHandle) {
         }
     }
     if orphan {
-        s.orphans.push((handle, sched::ticks() + ORPHAN_TICKS));
+        s.orphan(handle);
     } else {
         s.icmp_peeked.remove(&handle);
         s.remove_socket(handle);
@@ -3469,6 +3534,10 @@ fn icmp_readable(s: &mut NetStack, h: SocketHandle) -> bool {
 fn reap_orphans(s: &mut NetStack) {
     use smoltcp::socket::AnySocket;
     sockfree::reap(&mut s.socket_set, &mut s.pinned_dead);
+    // Room for every socket, in time: when a process ends for lack of memory
+    // its connections still end the regular way (`NetStack::orphan`).
+    let n = s.socket_set.slot_count();
+    if s.orphans.capacity() < n { let _ = s.orphans.try_reserve((n | 63) + 1 - s.orphans.len()); }
     if s.orphans.is_empty() { return; }
     let now = sched::ticks();
     let set = &mut s.socket_set;
@@ -5477,7 +5546,7 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                 let mut stack = stack_for(sid);
                 if let Some(ref mut s) = *stack {
                     s.socket_set.get_mut::<tcp::Socket>(h).abort();
-                    s.orphans.push((h, sched::ticks() + ORPHAN_TICKS));
+                    s.orphan(h);
                 }
             };
 
@@ -5491,7 +5560,8 @@ fn handle_accept(pid: u32, fd: usize, addr_ptr: usize, addrlen_ptr: usize, flags
                 if still != Some(true) {
                     drop(tbls);
                     drop_conn(from, established);
-                    return err_reply(-9);
+                    // Shut down (EINVAL), or closed by another holder.
+                    return err_reply(if still.is_some() { -22 } else { -9 });
                 }
                 let tbl = match find_tbl(pid, &mut *tbls) {
                     Some(t) => t, None => return err_reply(-9),
@@ -5915,7 +5985,7 @@ fn inet_disconnect(pid: u32, slot: usize) -> Option<Message> {
                         // The RST leaves on the daemon's next pass; the
                         // orphan is reaped after it (`reap_orphans`).
                         t.abort();
-                        s.orphans.push((socket_handle, sched::ticks() + ORPHAN_TICKS));
+                        s.orphan(socket_handle);
                     }
                 }
             }
@@ -5943,8 +6013,7 @@ fn inet_disconnect(pid: u32, slot: usize) -> Option<Message> {
 fn tcp_unconnect(tbl: &mut ProcSockTable, slot: usize, lock: u8, addr: IpAddress) {
     let e = &mut tbl.socks[slot];
     e.connecting = false;
-    let mut o = sock_opts(e.ofd);
-    if o.shut != 0 { o.shut = 0; set_sock_opts(e.ofd, o); }
+    if sock_opts(e.ofd).shut != 0 { set_shut(e.ofd, |_| 0); }
     if lock & BIND_PORT_LOCK != 0 && e.bound_port != 0 {
         e.state = SockState::InetBound { domain: e.domain, sock_type: e.sock_type,
                                          local_endpoint: IpEndpoint::new(addr, e.bound_port) };
@@ -6247,9 +6316,6 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
         // name) is EPROTOTYPE, before any embryo exists.
         if tgt_ty != 0 && sock_entry(pid, fd).map_or(false, |e| e.sock_type & 0xf != tgt_ty) { return err_reply(-91); }
 
-        // A listener that was shut down takes nobody any more.
-        if BOUND_PATHS.lock().iter().any(|b| b.in_use && b.sock_id == sock_id && b.shut & SHUT_RD_BIT != 0) { return err_reply(-111); }
-
         // The connecting socket becomes end A at accept time; capture its creds.
         let cred = Ucred { pid, uid: sched::euid_of(pid), gid: sched::egid_of(pid) };
         let my_pc = sock_entry(pid, fd).map_or(false, |e| sock_opts(e.ofd).passcred);
@@ -6267,21 +6333,32 @@ fn handle_connect(pid: u32, fd: usize, addr_ptr: usize, addrlen: usize, host: Op
         };
         orphans.drop_all();
 
-        let mut tbls = SOCK_TABLES.lock();
-        let tbl = match find_tbl(pid, &mut *tbls) {
-            Some(t) => t, None => return err_reply(-9),
-        };
-        if slot >= tbl.socks.len() || !tbl.socks[slot].in_use { return err_reply(-9); }
-        tbl.socks[slot].state = SockState::UnixPendingAccept { conn_idx, sock_id };
-        // On the listener's backlog only now, with SOCK_TABLES held: an
+        // The entry and the listener's backlog in one SOCK_TABLES hold: an
         // accept() (which scans under SOCK_TABLES too) that took it before
-        // the entry above existed would leave the entry pending for ever.
-        {
+        // the entry existed would leave the entry pending for ever. A
+        // listener that was closed or shut down meanwhile takes nobody any
+        // more; with BOUND_PATHS held it cannot go in between, and one that
+        // goes later finds this connection (`unix_listener_gone`).
+        let queued = {
+            let mut tbls = SOCK_TABLES.lock();
+            let ent = find_tbl(pid, &mut *tbls).and_then(|t| t.socks.get_mut(slot)).filter(|e| e.in_use);
             let mut conns = UNIX_CONNS.lock();
-            conns[conn_idx].pending_sid = sock_id;
-            conns[conn_idx].pending_ord = PENDING_ORD.fetch_add(1, Ordering::Relaxed);
-        }
-        drop(tbls);
+            let bound = BOUND_PATHS.lock();
+            let takes = bound.iter().any(|b| b.in_use && b.sock_id == sock_id && b.shut & SHUT_RD_BIT == 0);
+            match ent {
+                Some(e) if takes => {
+                    e.state = SockState::UnixPendingAccept { conn_idx, sock_id };
+                    conns[conn_idx].pending_sid = sock_id;
+                    conns[conn_idx].pending_ord = PENDING_ORD.fetch_add(1, Ordering::Relaxed);
+                    0
+                }
+                e => {
+                    conns[conn_idx].in_use = false;
+                    if e.is_some() { -111 } else { -9 }
+                }
+            }
+        };
+        if queued != 0 { return err_reply(queued); }
         dbg("[NET] connect pid="); dbg_u(pid as u64);
         dbg(" fd="); dbg_u(fd as u64);
         dbg(" conn="); dbg_u(conn_idx as u64);
@@ -8808,9 +8885,7 @@ fn handle_shutdown(pid: u32, fd: usize, how: usize) -> Message {
         // wants: its thread blocked in recvfrom returns 0. Unconnected, the
         // same happens and the answer is ENOTCONN.
         if sock_type == SOCK_DGRAM as u8 {
-            let mut o = sock_opts(ofd);
-            o.shut |= bits;
-            set_sock_opts(ofd, o);
+            set_shut(ofd, |b| b | bits);
             if let Some(s) = stack_for(sid).as_mut() { bump_seq(s, socket_handle); }
             // Its waiters are woken by its keys on the way out (the
             // NET_SHUTDOWN dispatch, `with_state_wake`).
@@ -8825,14 +8900,20 @@ fn handle_shutdown(pid: u32, fd: usize, how: usize) -> Message {
         // Only a stream socket has a `tcp::Socket` behind the handle; `get_mut`
         // on the wrong socket type panics.
         if sock_type == SOCK_STREAM as u8 {
-            let mut o = sock_opts(ofd);
-            o.shut |= bits;
-            set_sock_opts(ofd, o);
-            let mut stack = stack_for(sid);
-            if let Some(ref mut s) = *stack {
-                if bits & SHUT_WR_BIT != 0 { s.socket_set.get_mut::<tcp::Socket>(socket_handle).close(); }
-                bump_seq(s, socket_handle);
+            let mut sent = 0;
+            {
+                let mut stack = stack_for(sid);
+                if let Some(ref mut s) = *stack {
+                    let t = s.socket_set.get_mut::<tcp::Socket>(socket_handle);
+                    if bits & SHUT_WR_BIT != 0 { t.close(); }
+                    if matches!(t.state(), tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::Closing
+                                           | tcp::State::LastAck | tcp::State::TimeWait) { sent = SHUT_WR_BIT; }
+                }
             }
+            // The TCP state knows about SHUT_WR; it is noted only next to
+            // SHUT_RD, for the poll answer of both.
+            set_shut(ofd, |b| if (b | bits) & SHUT_RD_BIT != 0 { b | bits | sent } else { b });
+            if let Some(s) = stack_for(sid).as_mut() { bump_seq(s, socket_handle); }
         }
         return ok_reply();
     }
@@ -10262,7 +10343,8 @@ fn close_entry(key: u32, sockfd: usize, why: Close) -> (Message, Option<Closed>)
         None    => return (err_reply(-9), None),
     };
     if slot >= tbl.socks.len() || !tbl.socks[slot].in_use
-        || (why != Close::Exit && tbl.socks[slot].closing != (why == Close::Held)) { return (err_reply(-9), None); }
+        || (why != Close::Exit && tbl.socks[slot].closing != (why == Close::Held))
+        || (why == Close::Held && tbl.is_held(slot)) { return (err_reply(-9), None); }
     if why == Close::Fd && tbl.is_held(slot) {
         tbl.socks[slot].closing = true;
         return (ok_reply(), None);

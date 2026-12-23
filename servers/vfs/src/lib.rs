@@ -2512,17 +2512,21 @@ pub fn resolve_user_fd(pid: u32, fd: usize) -> usize {
     resolve_fd(pid, fd)
 }
 
+/// Whether [`resolve_held`]'s caller holds the socket now (and must let go of it), or there was no memory to note that.
+#[derive(Clone, Copy, PartialEq)]
+pub enum SockHeld { No, Yes, NoMem }
+
 /// [`resolve_user_fd`] for a call that uses the descriptor more than once. A socket handle of a table that several threads
 /// use (or of any table, with `always`) is given to `hold` with the table's key while the table is still locked, so no
-/// close can come in between: that removes the entry first ([`take_handle`]). `hold` says no: `BAD_FD`.
+/// close can come in between: that removes the entry first ([`take_handle`]). `hold` says it is not open: `BAD_FD`.
 #[inline]
-pub fn resolve_held(pid: u32, fd: usize, always: bool, hold: impl FnOnce(u32, usize) -> bool) -> (usize, bool) {
-    if fd >= FD_NUMBER_CEIL { return (resolve_user_fd(pid, fd), false); }
+pub fn resolve_held(pid: u32, fd: usize, always: bool, hold: impl FnOnce(u32, usize) -> Option<SockHeld>) -> (usize, SockHeld) {
+    if fd >= FD_NUMBER_CEIL { return (resolve_user_fd(pid, fd), SockHeld::No); }
     with_tbl(sched::tgid_of(pid), |t| {
         let h = handle_of(&t.fds.get(fd)?.kind)?;
-        if h >= EPOLL_HANDLE_BASE || !(t.multi || always) { return Some((h, false)); }
-        Some(if hold(t.pid, h) { (h, true) } else { (BAD_FD, false) })
-    }).flatten().unwrap_or((fd, false))
+        if h >= EPOLL_HANDLE_BASE || !(t.multi || always) { return Some((h, SockHeld::No)); }
+        Some(hold(t.pid, h).map_or((BAD_FD, SockHeld::No), |r| (h, r)))
+    }).flatten().unwrap_or((fd, SockHeld::No))
 }
 
 /// A socket handle that no socket ever has: what a descriptor names whose socket is being replaced.
