@@ -966,7 +966,7 @@ fn cmd_boot(o: &Opts) -> io::Result<()> {
 /// Recreate what a dual-boot install put on the shared ESP, and nothing else:
 ///   /EFI/leandros/BOOT<ARCH>.EFI   Limine, copied as-is from the boot partition
 ///   /EFI/leandros/limine.conf      one entry that chain-loads the boot partition's Limine
-///   /loader/entries/leandros.conf  systemd-boot entry, sorted after Linux
+///   /loader/entries/leandros.conf  systemd-boot entry, sorted after Linux (not on an ESP only Windows boots from)
 ///   /EFI/leandros/.leandros-owned  marker
 /// Nothing else on the ESP is read for content, changed or deleted.
 /// `BLKWRWIN` over [start, start+len) (512-byte units) of the whole-disk node;
@@ -1026,14 +1026,18 @@ fn cmd_repair_esp(o: &mut Opts) -> io::Result<()> {
     // A foreign ESP is expected here: only the volume type matters.
     let bin_path = format!("{}/{}", ESP_APP_DIR, conf::EFI_NAME);
     let conf_path = format!("{}/limine.conf", ESP_APP_DIR);
+    // The menu entry only where systemd-boot is: an ESP that only Windows boots from has no menu.
+    let menu = e.read(|fs| Ok(fs.root_dir().open_dir("loader/entries").is_ok() || fs.root_dir().open_file("EFI/Microsoft/Boot/bootmgfw.efi").is_err()))?;
     e.step(|fs| {
         write_file(fs, &bin_path, &bin)?;
         write_file(fs, &conf_path, conf_text.as_bytes())?;
-        write_file(fs, ESP_ENTRY, entry.as_bytes())?;
+        if menu {
+            write_file(fs, ESP_ENTRY, entry.as_bytes())?;
+        }
         write_file(fs, ESP_MARKER, format!("{}\n", boot.partuuid()).as_bytes())
     })?;
     e.dev.invalidate()?;
-    let ok = e.read(|fs| Ok(sha256(&read_file(fs, &bin_path)?) == sha256(&bin) && read_file(fs, &conf_path)? == conf_text.as_bytes() && read_file(fs, ESP_ENTRY)? == entry.as_bytes()))?;
+    let ok = e.read(|fs| Ok(sha256(&read_file(fs, &bin_path)?) == sha256(&bin) && read_file(fs, &conf_path)? == conf_text.as_bytes() && (!menu || read_file(fs, ESP_ENTRY)? == entry.as_bytes())))?;
     if !ok {
         return err("read-back mismatch on the shared ESP");
     }

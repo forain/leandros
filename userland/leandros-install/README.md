@@ -8,7 +8,7 @@ leandros-install list [--json] [--allow-removable]
 leandros-install install --target /dev/X --yes [--root-gib N] [--allow-removable]
                          [--no-verify] [--zero-fill] [--json] [--dry-run]
 leandros-install install --mode dualboot --target /dev/X --use-free --yes [--root-gib N]
-                         [--json] [--dry-run]
+                         [--windows] [--json] [--dry-run]
 leandros-install repair-esp [--boot DEV] [--esp DEV]
 leandros-install mkhome --out FILE --size SIZE [--uuid HEX] [--time EPOCH] [--full]
 ```
@@ -60,6 +60,22 @@ the whole run: the GPT areas and the gap, then only the ESP for the last step):
    (`protocol: efi`, `path: guid(<boot>):/EFI/BOOT/BOOT<ARCH>.EFI`),
    `/loader/entries/leandros.conf` (`sort-key zz-leandros`: Linux stays the
    default) and `/EFI/leandros/.leandros-owned`, read back from the medium.
+
+### Next to Windows
+
+Make the free space in Windows (Disk Management, "Shrink Volume"), then install into it with `--use-free`.
+LeandrOS never writes an NTFS volume, a file of Windows or a firmware variable.
+
+Gate `W1` runs in every dual-boot mode, also next to a Linux that shares the disk with Windows, and refuses when a
+Windows partition is hibernated (Fast Startup, the default "Shut down", counts), marked dirty, encrypted with
+BitLocker, part of a dynamic disk or of Storage Spaces, or cannot be read (`src/ntfs.rs` reads the volume, read only).
+It is `na` on a disk without Windows volumes.
+
+An ESP without `/loader/entries` but with Windows' boot manager is accepted only with `--windows`: there is no boot
+menu to add LeandrOS to, so no `/loader/entries/leandros.conf` is written, Windows stays the default, and the run
+ends with an `info` event that says how to add a firmware entry from Windows (`bcdedit`). Secure Boot must be off
+(not checked, the kernel does not show firmware variables). The GUI does not offer `--windows` yet; it shows the G6
+message. Not run on a real Windows disk yet: do `--dry-run` first.
 
 `--dry-run` evaluates all gates and prints the `plan` (`old_gpt`, `new_gpt`,
 `esp_files`, `cmdline_rw`, `backup_dir`) and the rewritten `limine.conf`; it
