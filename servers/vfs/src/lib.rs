@@ -2870,6 +2870,7 @@ fn reopen_tmp_idx(pid: u32, idx: usize, flags: u32) -> Result<VnodeKind, i32> {
     if !xattr::access_check(&meta, &cred, acl, want_read, want_write, false) {
         return Err(-13); // EACCES
     }
+    if want_write && fscore::textbusy::busy(tmp_text_key(&tmp[idx])) { return Err(-26); } // ETXTBSY
     // O_TRUNC of the reopened inode (a write open, as on a path open).
     if flags & O_TRUNC != 0 && want_write && !tmp[idx].is_link {
         tmp_kill_setid(&mut tmp, idx, &cred);
@@ -11810,6 +11811,8 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
                         drop(tmp);
                         VnodeKind::DevNull
                     } else {
+                    // A running program is neither written to nor truncated.
+                    if want_write && flags & O_PATH == 0 && fscore::textbusy::busy(tmp_text_key(&tmp[idx])) { return err_reply(-26); } // ETXTBSY
                     // Linux `handle_truncate`: any O_TRUNC open strips set-ID bits.
                     if trunc && !tmp[idx].is_link { tmp_kill_setid(&mut tmp, idx, &cred); }
                     if trunc && tmp[idx].len != 0 && !tmp[idx].is_link {
@@ -19296,12 +19299,36 @@ fn open_table(pid: u32) -> u32 {
     }
 }
 
+/// The file held as `fd` of the private table `key` is about to run: from now on it cannot be opened for writing
+/// (ETXTBSY), until the last clone of the answer is dropped. Ask [`exec_text_busy`] after this, so that of an exec and
+/// a write open at the same time not both miss the other. `Ok(None)`: a memfd, whose writers do not count either, or a
+/// file system without inodes to compare. Err: out of memory.
+pub fn exec_text_hold(key: u32, fd: usize) -> Result<Option<sched::ExeText>, isize> {
+    use fscore::textbusy as tb;
+    let k = match vfs_get_node_kind(key, fd) {
+        Some(VnodeKind::MountedFile { port, file_id }) => {
+            if fscore::fast::memfd_name(port, file_id as u64).is_some() { return Ok(None); }
+            match fscore::serve::get(port).and_then(|sv| sv.text_key(&FSCORE_HOST, file_id as u64).ok()) { Some(k) => k, None => return Ok(None) }
+        }
+        Some(VnodeKind::TmpFile { idx, .. }) if idx < MAX_TMP_FILES => {
+            if TMP_VMOS.lock()[idx].as_ref().map_or(false, |v| v.is_memfd) { return Ok(None); }
+            tmp_text_key(&TMP_FILES.lock()[idx])
+        }
+        _ => return Ok(None),
+    };
+    match tb::hold(k) { Some(slot) => Ok(Some(sched::ExeText::new(slot, tb::clone_ref, tb::put))), None => Err(-12) }
+}
+fn tmp_text_key(e: &TmpFileEntry) -> fscore::textbusy::Key {
+    fscore::textbusy::Key { port: fscore::textbusy::POOL, ino: e.serial, gen: 0 }
+}
+
 /// Is the file held as `fd` of the private table `key` open for writing somewhere (Linux `exe_file_deny_write_access`:
 /// execve answers ETXTBSY)? As on Linux the descriptor memfd_create returned does not count; here no descriptor of a
 /// memfd does.
 pub fn exec_text_busy(key: u32, fd: usize) -> bool {
     match vfs_get_node_kind(key, fd) {
-        Some(VnodeKind::MountedFile { port, file_id }) => fscore::serve::get(port).map_or(false, |sv| sv.open_for_write(file_id as u64)),
+        Some(VnodeKind::MountedFile { port, file_id }) => fscore::fast::memfd_name(port, file_id as u64).is_none()
+            && fscore::serve::get(port).map_or(false, |sv| sv.open_for_write(file_id as u64)),
         Some(VnodeKind::TmpFile { idx, .. }) if idx < MAX_TMP_FILES => {
             // Descriptors, also those on their way over a socket, and mappings that are left of closed ones.
             let open = TMP_WRREFS[idx].load(atomic::Ordering::Acquire) != 0;

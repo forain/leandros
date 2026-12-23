@@ -24,6 +24,7 @@ extern "C" {
     fn socketpair(d: c_int, t: c_int, p: c_int, s: *mut c_int) -> c_int;
     fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     fn munmap(a: *mut c_void, len: usize) -> c_int;
+    fn truncate(p: *const u8, len: i64) -> c_int;
 }
 
 const O_RDWR: c_int = 2;
@@ -39,6 +40,8 @@ const MS_REMOUNT: u64 = 32;
 const MS_BIND: u64 = 4096;
 const EROFS: c_int = 30;
 const ETXTBSY: c_int = 26;
+const F_SETFD: c_int = 2;
+const FD_CLOEXEC: c_int = 1;
 
 /// Patched to '1' in the "plain" copy of test e; volatile reads keep it from being folded.
 #[used]
@@ -440,9 +443,47 @@ unsafe fn test_errnos() -> c_int {
             }
             if !expect(b"exec_after_writer_mapping\0", run_as_user(p, b"--exit0\0", nothing), 0) { f += 1; }
         }
+        if !write_to_running(p) { f += 1; }
         unlink(p.as_ptr());
     }
     f
+}
+
+/// While `p` runs it can be read but neither opened for writing nor truncated; once it ended it can.
+unsafe fn write_to_running(p: &[u8]) -> bool {
+    let mut fds: [c_int; 2] = [0; 2];
+    if pipe(fds.as_mut_ptr()) != 0 { return fail_at(b"write_running_pipe\0", 1); }
+    let child = fork();
+    if child == 0 {
+        close(fds[0]);
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+        let argv: [*const u8; 3] = [p.as_ptr(), b"--sleep\0".as_ptr(), core::ptr::null()];
+        execve(p.as_ptr(), argv.as_ptr(), ENVP.as_ptr());
+        write(fds[1], b"x".as_ptr(), 1);
+        _exit(255);
+    }
+    close(fds[1]);
+    // The end of the pipe closes with the exec.
+    let mut b = [0u8; 1];
+    let ran = child > 0 && read(fds[0], b.as_mut_ptr(), 1) == 0;
+    close(fds[0]);
+    let open_errno = |fl: c_int| { let fd = open(p.as_ptr(), fl); if fd >= 0 { close(fd); 0 } else { *__errno_location() } };
+    let (w, rw, t, r) = (open_errno(O_WRONLY), open_errno(O_RDWR), open_errno(O_WRONLY | O_TRUNC), open_errno(O_RDONLY));
+    let tr = if truncate(p.as_ptr(), 0) == 0 { 0 } else { *__errno_location() };
+    if child > 0 {
+        kill(child, 9);
+        let mut st: c_int = 0;
+        waitpid(child, &mut st, 0);
+    }
+    let after = open_errno(O_WRONLY);
+    let mut ok = expect(b"write_running_started\0", Some(!ran as c_int), 0);
+    ok &= expect(b"write_running_wronly_etxtbsy\0", Some(w), ETXTBSY);
+    ok &= expect(b"write_running_rdwr_etxtbsy\0", Some(rw), ETXTBSY);
+    ok &= expect(b"write_running_trunc_etxtbsy\0", Some(t), ETXTBSY);
+    ok &= expect(b"truncate_running_etxtbsy\0", Some(tr), ETXTBSY);
+    ok &= expect(b"read_running\0", Some(r), 0);
+    ok &= expect(b"write_after_exit\0", Some(after), 0);
+    ok
 }
 
 // ── h. links into mounts ─────────────────────────────────────────────────────

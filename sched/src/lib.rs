@@ -5748,9 +5748,23 @@ pub static SC_FOCUS2_TGID: AtomicU32 = AtomicU32::new(0);
 const EXE_PATH_MAX: usize = 4096;
 /// `vfs::MntRec`.
 pub type ExeMnt = (u16, u32, u8);
+/// A process's share in "this file is running, nobody writes to it" (the VFS keeps the count, see its
+/// `exec_text_hold`): cloned by fork, dropped by the next exec or the exit. `hold` and `put` may be called with
+/// `EXE_PATHS` locked, so they take no lock but their own.
+pub struct ExeText { slot: u32, hold: fn(u32), put: fn(u32) }
+impl ExeText {
+    /// Takes over one reference to `slot`.
+    pub fn new(slot: u32, hold: fn(u32), put: fn(u32)) -> ExeText { ExeText { slot, hold, put } }
+}
+impl Clone for ExeText {
+    fn clone(&self) -> ExeText { (self.hold)(self.slot); ExeText { slot: self.slot, hold: self.hold, put: self.put } }
+}
+impl Drop for ExeText { fn drop(&mut self) { (self.put)(self.slot) } }
+
 struct ExePaths {
-    /// The path, the mount it was run from (the VFS's `MntRec`), and the (st_dev, st_ino) of the file, when exec knew it.
-    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, Option<ExeMnt>, Option<(u64, u64)>)>,
+    /// The path, the mount it was run from (the VFS's `MntRec`), and the (st_dev, st_ino) of the file, when exec knew it,
+    /// and the hold on the file.
+    map: alloc::collections::BTreeMap<Pid, (alloc::boxed::Box<[u8]>, Option<ExeMnt>, Option<(u64, u64)>, Option<ExeText>)>,
 }
 impl ExePaths {
     #[inline]
@@ -5766,16 +5780,17 @@ static EXE_PATHS: Mutex<ExePaths> = Mutex::new(ExePaths { map: alloc::collection
 
 /// Record `tgid`'s executable path (bytes truncated to EXE_PATH_MAX). Replaces
 /// any existing entry for the tgid.
-pub fn set_exe_path(tgid: Pid, bytes: &[u8]) { set_exe_path_of(tgid, bytes, None, None) }
+pub fn set_exe_path(tgid: Pid, bytes: &[u8]) { set_exe_path_of(tgid, bytes, None, None, None) }
 
-/// [`set_exe_path`] of a program run from the mount `mnt`, which is the file `id` (st_dev, st_ino).
-pub fn set_exe_path_of(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64, u64)>) {
+/// [`set_exe_path`] of a program run from the mount `mnt`, which is the file `id` (st_dev, st_ino); `text` keeps the file
+/// from being written to.
+pub fn set_exe_path_of(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<(u64, u64)>, text: Option<ExeText>) {
     if tgid == 0 { return; }
     bump_exec_seq(tgid);
     clear_comm(tgid); // exec resets the thread name to the new image's basename
     let n = bytes.len().min(EXE_PATH_MAX);
     let path: alloc::boxed::Box<[u8]> = bytes[..n].into();
-    let old = EXE_PATHS.lock().map.insert(tgid, (path, mnt, id));
+    let old = EXE_PATHS.lock().map.insert(tgid, (path, mnt, id, text));
     drop(old);
 }
 
@@ -5783,7 +5798,7 @@ pub fn set_exe_path_of(tgid: Pid, bytes: &[u8], mnt: Option<ExeMnt>, id: Option<
 /// that mount. All are of the same program, whatever the process executes meanwhile.
 pub fn exe_path_of(tgid: Pid, out: &mut [u8]) -> Option<(usize, Option<ExeMnt>, Option<(u64, u64)>)> {
     let t = EXE_PATHS.lock();
-    let (p, m, id) = t.map.get(&tgid).filter(|_| tgid != 0)?;
+    let (p, m, id, _) = t.map.get(&tgid).filter(|_| tgid != 0)?;
     let n = p.len().min(out.len());
     out[..n].copy_from_slice(&p[..n]);
     Some((n, *m, *id))

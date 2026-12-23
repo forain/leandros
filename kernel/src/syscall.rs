@@ -7389,6 +7389,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     // The program's mount, and whether it ignores set-ID bits.
     let mut nosuid = false;
     let mut exe_mnt: Option<vfs::MntRec> = None;
+    // Keeps the program's file from being opened for writing while it runs (ETXTBSY).
+    let mut exe_text: Option<sched::ExeText> = None;
     loop {
         let cur = match core::str::from_utf8(kpath.bytes()) {
             Ok(s) => s,
@@ -7407,8 +7409,9 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
         // Script, binary or interpreter: not while somebody has it open for writing.
         let perm = held_exec_perm(&mut p, pid);
         if perm != 0 { return perm; }
+        let text = match vfs::exec_text_hold(p.key, p.fd) { Ok(t) => t, Err(e) => return e };
         if vfs::exec_text_busy(p.key, p.fd) { return -26; } // ETXTBSY
-        if p.buf.len() < 2 || &p.buf[..2] != b"#!" { nosuid = held_nosuid; exe_mnt = vfs::fd_mnt_rec(p.key, p.fd); probe = Some(p); break; }
+        if p.buf.len() < 2 || &p.buf[..2] != b"#!" { nosuid = held_nosuid; exe_mnt = vfs::fd_mnt_rec(p.key, p.fd); exe_text = text; probe = Some(p); break; }
         // A script: its fd is not needed again, only its first line.
         let head = &p.buf[..p.buf.len().min(SHEBANG_BUF)];
         if fd_cloexec && depth == 0 { return -2; } // ENOENT, as Linux
@@ -7546,6 +7549,8 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
             if perm != 0 { return perm; }
             let (noexec, held_nosuid) = held_mount(&p);
             if noexec { return -13; }
+            exe_text = match vfs::exec_text_hold(p.key, p.fd) { Ok(t) => t, Err(e) => return e };
+            if vfs::exec_text_busy(p.key, p.fd) { return -26; } // ETXTBSY
             exe_mnt = vfs::fd_mnt_rec(p.key, p.fd).or(exe_mnt).or(if held_nosuid { Some(MNT_GONE) } else { None });
             nodump |= p.unreadable;
             probe = Some(p);
@@ -8121,9 +8126,9 @@ fn sys_execve_kp(kpath: KPath, at: (usize, usize), argv_ptr: usize, envp_ptr: us
     if let Some(r) = memfd_ref.take() {
         let p = r.path();
         vfs::exe_pin_commit(fd_owner, r);
-        sched::set_exe_path_of(fd_owner, &p, exe_mnt, None);
+        sched::set_exe_path_of(fd_owner, &p, exe_mnt, None, exe_text);
     } else {
-        sched::set_exe_path_of(fd_owner, kpath.bytes(), exe_mnt, exe_id);
+        sched::set_exe_path_of(fd_owner, kpath.bytes(), exe_mnt, exe_id, exe_text);
     }
     // Where argv/envp strings sit on the new stack: /proc/<pid>/cmdline and
     // environ read them back from there (see sched::read_proc_args).

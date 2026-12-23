@@ -32,6 +32,8 @@ pub mod serve;
 pub mod stack;
 #[cfg(feature = "kernel")]
 pub mod syncer;
+#[cfg(feature = "kernel")]
+pub mod textbusy;
 pub mod synth;
 pub mod text;
 pub mod traits;

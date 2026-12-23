@@ -1248,6 +1248,14 @@ impl Serve {
         let Some((ino, ..)) = self.file_info(fid) else { return false };
         self.files.any(|f| f.ino == ino && !f.dir && f.flags & 3 != 0)
     }
+    /// The file open as `fid` as a running program (`textbusy`).
+    pub fn text_key(&self, host: &dyn Host, fid: u64) -> R<crate::textbusy::Key> {
+        let (ino, ..) = self.file_info(fid).ok_or(EBADF)?;
+        Ok(self.text_key_of(ino, self.iview(host, ino, None, None)?.attr.gen))
+    }
+    fn text_key_of(&self, ino: u64, gen: u32) -> crate::textbusy::Key {
+        crate::textbusy::Key { port: self.port.load(Relaxed), ino, gen: gen as u64 }
+    }
     pub fn open_files(&self) -> usize { self.files.sum(|t| t.iter().filter(|f| f.is_some()).count()) }
     /// Forget the cached attributes of `ino` (it changed through us): no filesystem callback, and an
     /// insert racing this is dropped.
@@ -1946,6 +1954,9 @@ impl Serve {
         let chk = if node.v.attr.attributes & ATTR_GATE_WR != 0 { want & !xattr::MAY_WRITE } else { want };
         if !self.mayl(lc, &node.v, chk) { return erv(EACCES); }
         if exec_open && !self.mayl(lc, &node.v, xattr::MAY_READ) { host.exec_unreadable(); }
+        // A running program is not written to (Linux get_write_access), and not truncated: before the open does it.
+        if !dir && (acc != 0 || flags & O_TRUNC != 0) && flags & O_PATH == 0
+            && crate::textbusy::busy(self.text_key_of(node.ino, node.v.attr.gen)) { return erv(Errno(26)); }
         let trunc = !dir && flags & O_TRUNC != 0 && acc != 0 && self.fs.trait_mutations();
         self.fs.open_window();
         let fast = if dir { self.fs.open_dir_fast(Ino(node.ino)) } else { None };
