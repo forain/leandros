@@ -71,7 +71,7 @@ generic layer adapter (section "Write side" at the end).
 * Access ACL decoding uses the generic Linux-xattr codec; a layer with another codec (f2fs compact) is not
   translated.
 * xattr-form whiteouts (`overlay.whiteout` on a zero-size regular file inside a directory whose `overlay.opaque` is `x`,
-  as Linux) are honoured on the read side (lookup, readdir, "does a lower have it", write-side whiteout detection);
+  as Linux; that directory is merged with those below it, only `y` is opaque) are honoured on the read side (lookup, readdir, "does a lower have it", write-side whiteout detection);
   they are never created (whiteouts are chr 0:0). `index=on` and `nfs_export=on` are EINVAL.
 * mmap of an overlay file maps the REAL layer file (lane ovlmmap, Linux `ovl_mmap`): `sys_mmap_inner` asks
   `fscore::fast::real_target` (overlay `FileOps::map_target` -> `Layer.real`) for the real `(port, ino)` of the open file
@@ -209,11 +209,13 @@ Serve-backed (`--cmdline "fscore.fs=f2fs"`), on `/home`; suite key `ovl`.
   redirect, never from the lower entry at its new name.
 * Lookup of an upper directory with a redirect builds the stack from the redirect path (directories only, a whiteout or an
   opaque directory ends it; relative values name an entry in the lower layers of the parent). `redirect_dir=follow` (and the
-  default) reads redirects but never creates one; `off`/`nofollow` ignore them. Under `=m` the options travel in the appended `KOvlStage.redir` field (size-handshake safe: an old side never sees it; bit 3 = valid)
+  default) reads redirects but never creates one; with `off`/`nofollow` the lookup of a directory that has one is EPERM (Linux). An opaque
+  directory's redirect does not matter. Under `=m` the options travel in the appended `KOvlStage.redir` field (size-handshake safe: an old side never sees it; bit 3 = valid)
   (layout in lib/kmod-fs/src/abi.rs; without it the module follows redirects and never creates them).
-* A redirect is a path from the lower roots or one name. With an empty component, `.` or `..` in it the lookup fails with EINVAL
-  (Linux too): on some file systems `..` is an entry like any other. With `userxattr` no redirect is followed or made, and
-  `redirect_dir=on|follow` is EINVAL there: every owner of an upper directory could write one.
+* A redirect is a path from the lower roots or one name. With an empty component the lookup of the directory fails with EINVAL,
+  and with EACCES when the path comes to `.` or `..` (Linux too): on some file systems `..` is an entry like any other. With
+  `userxattr` no redirect is followed or made (EPERM as with `nofollow`), and `redirect_dir=on|follow` is EINVAL there: every
+  owner of an upper directory could write one.
 * `xino=on` is accepted (already effective: inode numbers carry the layer index when the layers are on different filesystems).
 * ovltest group `_D*_` (redirect off/on/follow/nofollow, bad redirects, `userxattr`, nested lower dir, move to another parent, re-rename keeps the original
   path, rename back onto the whiteout, persistence across remount) plus the host test `redirect_dir_rename_of_lower_dir`.

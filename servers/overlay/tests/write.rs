@@ -117,9 +117,9 @@ fn xattr_whiteouts_in_an_x_dir_hide_lower_names() {
     let d = lk(&o, o.root(), "d").unwrap();
     assert_eq!(lk(&o, d.ino, "x").err(), Some(ENOENT));
     assert!(lk(&o, d.ino, "z").is_ok());
-    assert_eq!(lk(&o, d.ino, "y").err(), Some(ENOENT), "opaque dir hides lower names");
-    let names = ls(&o, d.ino);
-    assert!(!names.contains(&"x".to_string()) && names.contains(&"z".to_string()), "{:?}", names);
+    // The mark says that there may be such whiteouts, not that the directory is opaque (Linux 6.8).
+    assert!(lk(&o, d.ino, "y").is_ok(), "the directory is merged");
+    assert_eq!(ls(&o, d.ino), [".", "..", "y", "z"]);
 }
 
 #[test]

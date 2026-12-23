@@ -75,26 +75,38 @@ fn a_redirect_stays_in_its_layer() {
         let lo = odd(Endless::No);
         let up = RamFs::new();
         let ns = if ux { XattrNs::User } else { XattrNs::Trusted };
-        let bad: [&[u8]; 13] = [b"/../secret", b"/d/../../secret", b"..", b".", b"/", b"/.", b"/./d", b"//d", b"/d/", b"a/b", b"../secret", b"/d\0", b"/.."];
-        for (i, v) in bad.iter().enumerate() {
+        // no path; a path with dots in it, which only counts when it is followed (Linux gives the same numbers)
+        let bad: [(&[u8], Errno); 14] = [(b"/", EINVAL), (b"//d", EINVAL), (b"/d/", EINVAL), (b"a/b", EINVAL), (b"../secret", EINVAL), (b"/d\0", EINVAL),
+            (b"/../secret", EACCES), (b"/d/../../secret", EACCES), (b"..", EACCES), (b".", EACCES), (b"/.", EACCES), (b"/./d", EACCES), (b"/..", EACCES), (b"/d/..", EACCES)];
+        for (i, (v, _)) in bad.iter().enumerate() {
             let d = mk(&up, up.root(), &format!("bad{i}"), NewNode::Dir);
             up.xattr_set(d, ns, b"overlay.redirect", v, 0).unwrap();
         }
-        for (n, v) in [("abs", &b"/d"[..]), ("rel", b"d"), ("none", b"/nothing/here"), ("file", b"/d/x"), ("dots", b"/..d")] {
+        for (n, v) in [("abs", &b"/d"[..]), ("rel", b"d"), ("none", b"/nothing/here"), ("file", b"/d/x"), ("dots", b"/..d"), ("gone", b"/nothing/../secret"), ("opaque", b"/d"), ("opaque2", b"/../secret")] {
             let d = mk(&up, up.root(), n, NewNode::Dir);
             up.xattr_set(d, ns, b"overlay.redirect", v, 0).unwrap();
+            if n.starts_with("opaque") { up.xattr_set(d, ns, b"overlay.opaque", b"y", 0).unwrap(); }
         }
         let o = OvlFs::new(vec![Layer::new(up.clone(), up.root()), Layer::new(lo.clone(), lo.sub)], true, ux, cx()).unwrap();
         o.set_redirect(true, true);
         let sees = |n: &str, f: &str| { let d = o.lookup(o.root(), n.as_bytes(), &cx()).unwrap().ino; o.lookup(d, f.as_bytes(), &cx()).is_ok() };
-        for i in 0..bad.len() {
-            let n = format!("bad{i}");
-            // With `userxattr` no redirect counts, whatever it says.
-            if ux { assert!(!sees(&n, "key") && !sees(&n, "x"), "{n}"); }
-            else { assert_eq!(o.lookup(o.root(), n.as_bytes(), &cx()).err(), Some(EINVAL), "{n}"); }
+        let refused = |n: &str| o.lookup(o.root(), n.as_bytes(), &cx()).err();
+        for (i, (v, e)) in bad.iter().enumerate() {
+            // Where no redirect is followed, a path with dots is one like any other.
+            assert_eq!(refused(&format!("bad{i}")), Some(if ux && *e == EACCES { EPERM } else { *e }), "{}", v.escape_ascii());
         }
-        assert_eq!((sees("abs", "x"), sees("rel", "x")), (!ux, !ux));
-        for n in ["none", "file", "dots"] { assert!(!sees(n, "x"), "{n}"); }
+        // An opaque directory has no lower part: its redirect does not matter.
+        for n in ["opaque", "opaque2"] { assert!(!sees(n, "x") && !sees(n, "key"), "{n}"); }
+        for n in ["abs", "rel", "none", "file", "dots", "gone"] {
+            if ux { assert_eq!(refused(n), Some(EPERM), "{n}"); } else { assert_eq!(sees(n, "x"), n == "abs" || n == "rel", "{n}"); }
+        }
+        // `redirect_dir=nofollow` refuses as `userxattr` does.
+        if !ux {
+            let o = OvlFs::new(vec![Layer::new(up.clone(), up.root()), Layer::new(lo.clone(), lo.sub)], true, ux, cx()).unwrap();
+            o.set_redirect(false, false);
+            assert_eq!(o.lookup(o.root(), b"abs", &cx()).err(), Some(EPERM));
+            assert!(o.lookup(o.root(), b"opaque", &cx()).is_ok());
+        }
     }
 }
 

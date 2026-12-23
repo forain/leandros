@@ -111,7 +111,7 @@ pub struct OvlFs {
     pub(crate) userxattr: bool,
     /// `redirect_dir=on`: renaming a merged/lower directory records `overlay.redirect` instead of failing with EXDEV.
     pub(crate) redirect_on: AtomicBool,
-    /// Follow `overlay.redirect` on upper directories when building a lookup stack.
+    /// Follow `overlay.redirect` on upper directories when building a lookup stack; otherwise a directory that has one is EPERM.
     pub(crate) redirect_follow: AtomicBool,
     /// `metacopy=on`.
     pub(crate) metacopy: AtomicBool,
@@ -231,14 +231,14 @@ impl OvlFs {
 
     pub(crate) fn opaque_ns(&self) -> XattrNs { if self.userxattr { XattrNs::User } else { XattrNs::Trusted } }
 
-    /// The `overlay.opaque` value of directory `ino` of layer `li` (`y` = opaque, `x` = opaque and the directory may
+    /// The `overlay.opaque` value of directory `ino` of layer `li` (`y` = opaque, `x` = not opaque, but the directory may
     /// hold xattr whiteouts), if any.
     fn opaque_val(&self, li: u16, ino: Ino) -> Option<u8> {
         let mut v = Vec::new();
         if self.layers[li as usize].reading(|fs| fs.xattr_get(ino, self.opaque_ns(), b"overlay.opaque", &mut v)).is_ok() { v.first().copied() } else { None }
     }
 
-    fn is_opaque(&self, li: u16, ino: Ino) -> bool { matches!(self.opaque_val(li, ino), Some(b'y') | Some(b'x')) }
+    fn is_opaque(&self, li: u16, ino: Ino) -> bool { self.opaque_val(li, ino) == Some(b'y') }
 
     /// A whiteout in directory `parent` of layer `li`: a chr 0:0 node, or (as Linux) a zero-size regular file carrying
     /// `overlay.whiteout` in a directory whose `overlay.opaque` is `x`. `xwh` is the parent's `x` state (`opaque_val == x`).
@@ -253,7 +253,7 @@ impl OvlFs {
     pub(crate) fn redirect_of(&self, ino: Ino) -> R<Option<Vec<u8>>> { Ok(self.marked(0, ino, b"overlay.redirect")?.filter(|v| !v.is_empty())) }
 
     /// The lower directories a redirect names: from the lower roots along `comps` (`abs`), or a name in the lower layers of the
-    /// parent stack `pstack`. Directories only; stops at a whiteout or an opaque directory.
+    /// parent stack `pstack`. Directories only; stops at a whiteout or an opaque directory. EACCES when it comes to `.` or `..`.
     fn resolve_redirect(&self, abs: bool, comps: &[&[u8]], pstack: &[(u16, Ino)]) -> R<Vec<(u16, Ino)>> {
         let mut out = Vec::new();
         let starts: Vec<(u16, Ino)> = if !abs {
@@ -267,6 +267,7 @@ impl OvlFs {
             let mut last_opaque = false;
             let mut hide_below = false;
             for (ci, c) in comps.iter().enumerate() {
+                not_dots(c)?;
                 let xwh = self.dir_xwh(li, cur);
                 let e = match fs.lookup(cur, c, &self.cx) {
                     Ok(e) => e,
@@ -322,6 +323,7 @@ impl OvlFs {
                 name = last.to_vec();
             }
             let mut next = None;
+            not_dots(&name)?;
             for &(l, d) in dirs.iter().filter(|x| x.0 > li) {
                 match self.layers[l as usize].fs.lookup(d, &name, &self.cx) {
                     Err(e) if e == ENOENT => continue,
@@ -553,17 +555,19 @@ impl OvlFs {
                     if top.is_none() {
                         top = Some((li, e));
                         hit.push((li, e.ino));
+                        // A non-directory, or an opaque directory, ends the merge, whatever redirect it has.
+                        if a.kind() != S_IFDIR || self.is_opaque(li, e.ino) { break; }
                         // An upper directory carrying `overlay.redirect` merges with the lower directories at that
-                        // path, not with the ones at its own name.
-                        if self.has_upper && li == 0 && a.kind() == S_IFDIR && self.redirect_follow.load(Ordering::Relaxed) {
+                        // path, not with the ones at its own name. Where redirects are not followed such a directory is refused
+                        // (Linux): without its lower part it would look like another one.
+                        if self.has_upper && li == 0 {
                             if let Some(r) = self.redirect_of(e.ino)? {
                                 let p = redirect_path(&r)?;
+                                if !self.redirect_follow.load(Ordering::Relaxed) { return Err(EPERM); }
                                 hit.extend(self.resolve_redirect(p.abs, &p.names, &dstack)?);
                                 break;
                             }
                         }
-                        // A non-directory, or an opaque directory, ends the merge.
-                        if a.kind() != S_IFDIR || self.is_opaque(li, e.ino) { break; }
                     } else {
                         // Lower copies merge only while they are directories; anything else is hidden.
                         if a.kind() != S_IFDIR { break; }
@@ -634,15 +638,17 @@ impl DirSink for Listing {
     fn room(&self) -> usize { 1024 }
 }
 
-/// The path in an `overlay.redirect`: absolute, or one name. EINVAL for anything else, as Linux (`ovl_get_redirect_xattr`): `..`
-/// is a real entry on some file systems and would lead out of the layer.
+/// The path in an `overlay.redirect`: absolute, or one name. EINVAL for anything else, as Linux (`ovl_get_redirect_xattr`).
 struct Redirect<'a> { abs: bool, names: Vec<&'a [u8]> }
 fn redirect_path(r: &[u8]) -> R<Redirect<'_>> {
     let abs = r.first() == Some(&b'/');
     let names: Vec<&[u8]> = r[abs as usize..].split(|&c| c == b'/').collect();
-    if names.iter().any(|n| n.is_empty() || *n == b"." || *n == b".." || n.contains(&0)) || !abs && names.len() != 1 { return Err(EINVAL); }
+    if names.iter().any(|n| n.is_empty() || n.contains(&0)) || !abs && names.len() != 1 { return Err(EINVAL); }
     Ok(Redirect { abs, names })
 }
+/// A name from a redirect is about to be looked up in a layer: `..` is a real entry on some file systems and would lead out of
+/// the layer. EACCES for it and for `.`, as Linux (`lookup_noperm`).
+fn not_dots(n: &[u8]) -> R<()> { if n == b"." || n == b".." { Err(EACCES) } else { Ok(()) } }
 
 impl OvlFs {
     /// The merged listing of directory `dir` (overlay ino): `.` `..`, then each layer's names top to bottom.

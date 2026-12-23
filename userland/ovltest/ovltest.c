@@ -867,16 +867,19 @@ static void group_D(const char *tag)
     T("mount_off", rw_mount(0) == 0);
     P(p, sizeof p, "M/a"); P(q, sizeof q, "M/a1"); T("off_exdev", rename(p, q) == -1 && errno == EXDEV);
     um();
-    /* a redirect is a path below the lower layers, without `.` and `..`, and with userxattr there is none at all (Linux) */
-    mkd("U/bad"); mkd("U/good"); P(p, sizeof p, "U/bad"); P(q, sizeof q, "U/good");
-    T("set_redirects", setxattr(p, RX, "/../L1/a", 8, 0) == 0 && setxattr(q, RX, "/a", 2, 0) == 0);
+    /* a redirect is a path below the lower layers: EACCES when it goes through `.` or `..`. With userxattr none is followed, and a
+     * directory that has one is refused, EPERM. An opaque directory's redirect does not matter. (All as Linux.) */
+    mkd("U/bad"); mkd("U/good"); mkd("U/opq"); P(p, sizeof p, "U/bad"); P(q, sizeof q, "U/good");
+    T("set_redirects", setxattr(p, RX, "/../L1/a", 8, 0) == 0 && setxattr(q, RX, "/a", 2, 0) == 0
+        && (P(p, sizeof p, "U/opq"), setxattr(p, RX, "/a", 2, 0)) == 0 && setxattr(p, OPQ, "y", 1, 0) == 0);
     RDIR = "";
     T("mount_default", rw_mount(0) == 0);
     { struct stat sb; P(p, sizeof p, "M/bad"); int r = lstat(p, &sb);
-      T("bad_redirect", UX ? r == 0 && absent("M/bad/f") : r == -1 && errno == EINVAL); }
-    T("good_redirect", UX ? absent("M/good/f") : content_is("M/good/f", "af"));
+      T("bad_redirect", r == -1 && errno == (UX ? EPERM : EACCES)); }
+    { struct stat sb; P(p, sizeof p, "M/good"); T("good_redirect", UX ? lstat(p, &sb) == -1 && errno == EPERM : content_is("M/good/f", "af")); }
+    T("opaque_redirect", exists("M/opq") && absent("M/opq/f"));
     um();
-    P(p, sizeof p, "U/bad"); rmdir(p); P(p, sizeof p, "U/good"); rmdir(p);
+    P(p, sizeof p, "U/bad"); rmdir(p); P(p, sizeof p, "U/good"); rmdir(p); P(p, sizeof p, "U/opq"); rmdir(p);
     if (UX) {
         RDIR = ",redirect_dir=on"; T("ux_on_einval", rw_mount(0) != 0 && errno == EINVAL);
         RDIR = ",redirect_dir=follow"; T("ux_follow_einval", rw_mount(0) != 0 && errno == EINVAL);
@@ -929,10 +932,10 @@ static void group_D(const char *tag)
     T("follow_reads_redirect", content_is("M/a/f", "af+") && content_is("M/inner_out/k", "tk"));
     P(p, sizeof p, "M/b"); P(q, sizeof q, "M/b1"); T("follow_no_create", rename(p, q) == -1 && errno == EXDEV);
     um();
-    /* nofollow: the redirected dir shows only its own (upper) content */
+    /* nofollow: the redirected dir is refused */
     RDIR = ",redirect_dir=nofollow";
     T("nofollow_mount", rw_mount(0) == 0);
-    T("nofollow_not_followed", absent("M/inner_out/k") && exists("M/inner_out"));
+    { struct stat sb; P(p, sizeof p, "M/inner_out"); T("nofollow_not_followed", lstat(p, &sb) == -1 && errno == EPERM); }
     um();
     RDIR = "";
 #undef T
