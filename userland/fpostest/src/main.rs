@@ -8,6 +8,7 @@
 //!   read, readv      every record of a file is returned exactly once; one readv is one contiguous piece
 //!   write, writev    every record written is in the file exactly once; one writev is one contiguous piece
 //!   append, appendv  the same with O_APPEND, one description
+//!   appendpv         the same with pwritev2 at an offset, which O_APPEND overrules
 //!   appendsep        the same with O_APPEND, one description per worker
 //!   appendmix        the same, every worker with another call: pwrite64, pwritev2 with RWF_NOWAIT or RWF_APPEND, write
 //!   appendrules      where RWF_APPEND and RWF_NOAPPEND write at the file position; sendfile and splice to a file opened
@@ -360,14 +361,14 @@ fn write_case(o: &mut Out, dir: &str, case: &str, procs: bool, how: &str) {
     let sh = Shared::new(total);
     let app = if case.starts_with("append") { O_APPEND } else { 0 };
     let fd = opn(&p, O_RDWR | O_CREAT | O_TRUNC | app);
-    let vec = case == "writev" || case == "appendv";
+    let vec = matches!(case, "writev" | "appendv" | "appendpv");
     let k = if vec { 5 } else { 1 }; // records per call
     together(&sh, procs, &|w| {
         let fd = if case == "appendsep" { opn(&p, O_RDWR | O_APPEND) } else { fd };
         let mut i = 0;
         while i < WRECS {
             let mut b: Vec<u8> = (0..k).flat_map(|j| rec((w * WRECS + i + j) as u64)).collect();
-            let n = unsafe { if vec { let v = iovs(&mut b, &PARTS); writev(fd, v.as_ptr(), 3) } else { write(fd, b.as_ptr(), b.len()) } };
+            let n = unsafe { if vec { let v = iovs(&mut b, &PARTS); if case == "appendpv" { syscall(SYS_PWRITEV2, fd as i64, v.as_ptr(), 3i64, 0i64, 0i64, 0i64) as isize } else { writev(fd, v.as_ptr(), 3) } } else { write(fd, b.as_ptr(), b.len()) } };
             if n != b.len() as isize { sh.err(); break; }
             i += k;
         }
@@ -1503,7 +1504,7 @@ fn bench(dir: &str) {
     println!("{line}");
 }
 
-const CASES: [&str; 51] = ["sendwait", "lockwaits", "splicewait", "bufgone", "openmode", "appendmix", "appendrules", "lockrace", "sealexec", "flockany", "lockowner", "locksignal", "lockwait", "lockrange", "lockclose", "kstore", "tidwords", "forkstall", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
+const CASES: [&str; 52] = ["sendwait", "lockwaits", "splicewait", "bufgone", "openmode", "appendmix", "appendrules", "lockrace", "sealexec", "flockany", "lockowner", "locksignal", "lockwait", "lockrange", "lockclose", "kstore", "tidwords", "forkstall", "sealwrite", "sealdio", "pipefault", "punchmap", "pipefail", "mapaccess", "mapswap", "pwritesync", "seekneg", "moved", "setappend", "killcopy", "dupclose", "closechange", "closerace", "closevec", "closewait", "read", "readv", "mapread", "write", "writev", "append", "appendv", "appendpv", "appendsep", "seek", "seekread", "pread", "pwrite", "getdents", "sendfile", "splice", "copyrange"];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -1605,7 +1606,7 @@ fn main() {
                                 dir_case(&mut o, &dd, procs, how);
                                 let _ = std::fs::remove_dir_all(&dd);
                             }
-                            "write" | "writev" | "append" | "appendv" | "appendsep" => write_case(&mut o, d, c, procs, how),
+                            "write" | "writev" | "append" | "appendv" | "appendpv" | "appendsep" => write_case(&mut o, d, c, procs, how),
                             _ => read_case(&mut o, d, c, procs, how),
                         }
                     }

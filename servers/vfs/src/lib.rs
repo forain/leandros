@@ -2393,7 +2393,7 @@ fn pos_enter(tbls: &mut TblSlot, tgid: u32, fd: usize, dir: bool) -> Result<PosG
     if multi { g.file = FileRef::new(e, true); }
     let l = if is_file(&e.kind) { ofd::pos_of_id(e.ofd) } else { None };
     tbls.release();
-    if let Some(l) = l { g.lock(tgid, fd, &e, l, Some(seq))?; }
+    if let Some(l) = l { g.lock(tgid, fd, &e, l, Some(seq), true)?; }
     Ok(g)
 }
 
@@ -2402,12 +2402,12 @@ impl PosGuard {
     /// ([`FileRef`]), or a descriptor that nobody else can close. Linux reads O_APPEND after this lock, and it may have
     /// changed since `self.append` was read, with or without a wait here (the lock can become free just before the
     /// attempt): it is read again unless no F_SETFL has completed since `seq`, the [`SETFL_SEQ`] of that reading (None:
-    /// not known). A number that names something else by now says nothing about this file.
-    fn lock(&mut self, tgid: u32, fd: usize, e: &FdEntry, l: &'static ofd::PosLock, seq: Option<u64>) -> Result<(), isize> {
+    /// not known). `wait` false: Err(-11) instead of a wait. A number that names something else by now says nothing about this file.
+    fn lock(&mut self, tgid: u32, fd: usize, e: &FdEntry, l: &'static ofd::PosLock, seq: Option<u64>, wait: bool) -> Result<(), isize> {
         if let VnodeKind::MountedFile { port, file_id } = e.kind {
             if fscore::fast::remote(port) && fscore::fast::open_flags(port, file_id as u64) & fscore::OpenFlags::STREAM != 0 { return Ok(()); }
         }
-        self._lock = ofd::pos_lock(l).ok_or(-4isize)?;
+        self._lock = if wait { ofd::pos_lock(l).ok_or(-4isize)? } else { ofd::pos_try_lock(l).ok_or(-11isize)? };
         if seq != Some(SETFL_SEQ.load(atomic::Ordering::SeqCst)) {
             let mut tbls = TblSlot::new();
             if let Some(t) = find_tbl(tgid, &mut tbls) {
@@ -2424,7 +2424,19 @@ pub fn fd_pos_lock_on(pid: u32, fd: usize, r: &FileRef) -> Result<PosGuard, isiz
     let mut g = PosGuard::none();
     if let Some(e) = &r.e {
         g.append = append_key_of(e);
-        if let Some(l) = ofd::pos_of_id(e.ofd) { g.lock(sched::tgid_of(pid), fd, e, l, None)?; }
+        if let Some(l) = ofd::pos_of_id(e.ofd) { g.lock(sched::tgid_of(pid), fd, e, l, None, true)?; }
+    }
+    Ok(g)
+}
+
+/// [`fd_pos_lock_on`] for RWF_NOWAIT: Err(-11) when somebody else has the lock.
+pub fn fd_pos_try_lock_on(pid: u32, fd: usize, r: &FileRef) -> Result<PosGuard, isize> {
+    let Some(e) = &r.e else { return fd_pos_lock_on(pid, fd, r) }; // nothing to wait for
+    let mut g = PosGuard::none();
+    g.append = append_key_of(e);
+    // Without a reference nobody else has the table: the descriptor stays.
+    if is_file(&e.kind) && (r.held || ofd::pos_shared(e.ofd)) {
+        if let Some(l) = ofd::pos_of_id(e.ofd) { g.lock(sched::tgid_of(pid), fd, e, l, None, false)?; }
     }
     Ok(g)
 }
