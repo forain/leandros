@@ -30,7 +30,7 @@
 //! never freed, so it can be held across a sleep; a holder or waiter pins the slot against reuse.
 
 use spin::Mutex;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use alloc::{boxed::Box, vec::Vec};
 
 /// Slots. A full COSMIC session holds a few thousand fds in total; the
@@ -462,6 +462,8 @@ pub fn set_mnt(id: u32, ns: u16, mnt: u32, mfl: u8) {
     let old = with_slot(id, |e| {
         let old = if e.mnt != 0 && e.mns == u16::MAX { Some(e.mnt) } else { None };
         e.mnt = mnt; e.mns = ns; e.mfl = mfl;
+        // Under the slot's lock: whoever looked at the slot before this had set the flag before.
+        if ns != u16::MAX && SCANNING.load(Relaxed) { note_scanned(mnt); }
         old
     });
     let Some(old) = old else { return };
@@ -480,22 +482,69 @@ pub fn mnt_rec(id: u32) -> Option<crate::MntRec> {
     with_slot(id, |e| (e.mns, e.mnt, e.mfl)).filter(|m| m.1 != 0)
 }
 
-/// The ids of the mounts of namespaces that open files belong to, sorted. None: no memory.
-pub fn mounts_used() -> Option<alloc::vec::Vec<u32>> {
-    let mut v = alloc::vec::Vec::new();
-    loop {
-        // All shards at once, in order (nobody else holds two): a mount that passes from one description to another is not missed.
-        let t: [_; SHARDS] = core::array::from_fn(|i| OFDS[i].0.lock());
-        let used = || t.iter().flat_map(|t| t.b.iter().flatten()).flat_map(|b| b.iter())
-            .filter(|e| e.refs != 0 && e.mnt != 0 && e.mns != u16::MAX).map(|e| e.mnt);
-        let n = used().count();
-        if n <= v.capacity() { v.extend(used()); break; }
-        drop(t);
-        if v.try_reserve_exact(n + 64).is_err() { return None; }
+/// The mounts of namespaces that open files belong to. They are collected a block of slots at a time, so that opens and closes
+/// go on meanwhile; the mounts that `set_mnt` records while this exists are noted beside, so that one which passes from a
+/// description not looked at yet to one behind is not missed. One at a time.
+pub struct MountsUsed { ids: Vec<u32> }
+static SCANNING: AtomicBool = AtomicBool::new(false);
+struct Noted { n: usize, over: bool, ids: [u32; 64] }
+/// Taken under a shard's lock, never the other way round.
+static NOTED: Mutex<Noted> = Mutex::new(Noted { n: 0, over: false, ids: [0; 64] });
+
+#[cold]
+fn note_scanned(mnt: u32) {
+    let mut t = NOTED.lock();
+    // The end is made under this lock: the next one begins with an empty list.
+    if !SCANNING.load(Relaxed) { return; }
+    let n = t.n;
+    if t.ids[..n].contains(&mnt) { return; }
+    if n == t.ids.len() { t.over = true; return; }
+    t.ids[n] = mnt;
+    t.n = n + 1;
+}
+
+impl MountsUsed {
+    /// None: no memory, or somebody else is at it.
+    pub fn find() -> Option<Self> {
+        if SCANNING.swap(true, AcqRel) { return None; }
+        let mut u = MountsUsed { ids: Vec::new() }; // its drop ends the noting
+        let v = &mut u.ids;
+        for sh in OFDS.iter() {
+            for k in 0..SHARD_BLOCKS {
+                let (mut got, mut n) = ([0u32; BLOCK], 0);
+                {
+                    let t = sh.0.lock();
+                    let Some(b) = &t.b[k] else { break };
+                    for e in b.iter().filter(|e| e.refs != 0 && e.mnt != 0 && e.mns != u16::MAX) {
+                        if n == 0 || got[n - 1] != e.mnt { got[n] = e.mnt; n += 1; }
+                    }
+                }
+                if v.capacity() - v.len() < n {
+                    v.sort_unstable();
+                    v.dedup();
+                    if v.try_reserve(n.max(v.len())).is_err() { return None; }
+                }
+                v.extend_from_slice(&got[..n]);
+            }
+        }
+        v.sort_unstable();
+        v.dedup();
+        Some(u)
     }
-    v.sort_unstable();
-    v.dedup();
-    Some(v)
+    /// `f` with the question whether an open file belongs to a mount. For mounts that are gone, and `f` holds the lock of the
+    /// list they are in: a file opened below one before it went is found or noted by then.
+    pub fn with<R>(&self, f: impl FnOnce(&dyn Fn(u32) -> bool) -> R) -> R {
+        let (over, n, ids) = { let t = NOTED.lock(); (t.over, t.n, t.ids) };
+        f(&|m| over || ids[..n].contains(&m) || self.ids.binary_search(&m).is_ok())
+    }
+}
+impl Drop for MountsUsed {
+    fn drop(&mut self) {
+        let mut t = NOTED.lock();
+        SCANNING.store(false, Release);
+        t.n = 0;
+        t.over = false;
+    }
 }
 
 /// The mount flags recorded by `set_mnt` at open time.
