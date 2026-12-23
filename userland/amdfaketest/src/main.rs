@@ -396,6 +396,27 @@ pub unsafe extern "C" fn main(argc: i32, argv: *mut *mut u8, _envp: *mut *mut u8
         let s = submit(fd, ctx, 0, VA1 + 0x5100, flt_bytes, AMDGPU_HW_IP_GFX, 0, 0);
         let mut w = WaitCsIn { handle: s.unwrap_or(0), timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, ctx_id: ctx };
         report(b"softcp_vm_fault_fence_efault", s == Ok(5) && fails_with(fd, IOCTL_WAIT_CS, &mut w, 14));
+        // An SDMA job longer than the time limit ends after 10 s with -ETIME.
+        const VA2: u64 = 0xC000_0000;
+        let big = gem_create(fd, 8 << 20, AMDGPU_GEM_DOMAIN_GTT, 0).unwrap_or(0);
+        let mut bm = [big as u64, 0u64];
+        let bp = if big != 0 && va_op(fd, big, AMDGPU_VA_OP_MAP, VA2, 0, 8 << 20, RW_FLAGS).is_ok() && io(fd, IOCTL_GEM_MMAP, &mut bm).is_ok() {
+            mmap(core::ptr::null_mut(), 8 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, fd, bm[0] as i64) as *mut u32
+        } else { core::ptr::null_mut() };
+        let bok = !bp.is_null() && bp as usize != usize::MAX;
+        report(b"softcp_big_bo", bok);
+        if bok {
+            const FILLS: usize = 200_000; // of 4 MiB each, 5 dwords per packet: less than 4 MiB of IB
+            for i in 0..FILLS {
+                for (k, v) in [11u32, (VA2 + (4 << 20)) as u32, 0, i as u32, 0x3F_FFFF].iter().enumerate() { bp.add(i * 5 + k).write_volatile(*v); }
+            }
+            let s = submit(fd, ctx, 0, VA2, (FILLS * 20) as u32, AMDGPU_HW_IP_DMA, 0, 0);
+            let mut w = WaitCsIn { handle: s.unwrap_or(0), timeout: 1_000_000_000, ip_type: AMDGPU_HW_IP_DMA, ip_instance: 0, ring: 0, ctx_id: ctx };
+            report(b"softcp_endless_fill_fence_etime", s == Ok(3) && fails_with(fd, IOCTL_WAIT_CS, &mut w, 62));
+            munmap(bp as *mut c_void, 8 << 20);
+        }
+        let mut bc = [big, 0u32];
+        let _ = io(fd, DRM_IOCTL_GEM_CLOSE, &mut bc);
         // The earlier fences are unaffected.
         let mut w = WaitCsIn { handle: 3, timeout: 0, ip_type: AMDGPU_HW_IP_GFX, ip_instance: 0, ring: 0, ctx_id: ctx };
         report(b"softcp_earlier_fence_still_ok", io(fd, IOCTL_WAIT_CS, &mut w).is_ok());

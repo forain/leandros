@@ -141,6 +141,7 @@ pub mod sched {
     pub fn current_pid() -> u32 { kmod_kapi::sys_common::current_pid() }
     pub mod kthread {
         pub use kmod_kapi::sched::kthread::{msleep, spawn};
+        pub fn cond_resched() { kmod_kapi::nv::cond_resched() }
         pub fn sleep_ns(ns: u64) { kmod_kapi::sys_common::sleep_until(super::monotonic_ns().saturating_add(ns)) }
         /// The module is permanent: its threads never stop.
         pub fn should_stop() -> bool { false }
