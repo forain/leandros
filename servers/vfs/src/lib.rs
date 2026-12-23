@@ -2055,6 +2055,10 @@ impl PosGuard {
 }
 impl core::ops::Deref for PosGuard { type Target = FileRef; #[inline] fn deref(&self) -> &FileRef { &self.file } }
 
+/// Counts the F_SETFL calls on files, each after it has stored its flags in every table: flags that were read under a table lock
+/// together with this number are still those of the last completed F_SETFL while the number is the same.
+static SETFL_SEQ: atomic::AtomicU64 = atomic::AtomicU64::new(0);
+
 #[inline(always)]
 fn append_key_of(e: &FdEntry) -> Option<u32> {
     if e.flags & O_APPEND == 0 { return None; }
@@ -2096,26 +2100,28 @@ fn pos_enter(tbls: &mut TblSlot, tgid: u32, fd: usize, dir: bool) -> Result<PosG
     let e = &t.fds[fd];
     let mut g = PosGuard::none();
     g.append = append_key_of(e);
+    let seq = SETFL_SEQ.load(atomic::Ordering::SeqCst); // before the table is unlocked
     if !multi && !(dir || ofd::pos_shared(e.ofd)) { return Ok(g); }
     let e = *e;
     if multi { g.file = FileRef::new(e, true); }
     let l = if is_file(&e.kind) { ofd::pos_of_id(e.ofd) } else { None };
     tbls.release();
-    if let Some(l) = l { g.lock(tgid, fd, &e, l)?; }
+    if let Some(l) = l { g.lock(tgid, fd, &e, l, Some(seq))?; }
     Ok(g)
 }
 
 impl PosGuard {
     /// Take the lock `l` of the open file `e`; nothing for a FUSE stream. The description stays: this call has a reference
-    /// ([`FileRef`]), or a descriptor that nobody else can close. Linux reads O_APPEND after this lock: it may have changed
-    /// during the wait. A number that names something else by now says nothing about this file.
-    fn lock(&mut self, tgid: u32, fd: usize, e: &FdEntry, l: &'static ofd::PosLock) -> Result<(), isize> {
+    /// ([`FileRef`]), or a descriptor that nobody else can close. Linux reads O_APPEND after this lock, and it may have
+    /// changed since `self.append` was read, with or without a wait here (the lock can become free just before the
+    /// attempt): it is read again unless no F_SETFL has completed since `seq`, the [`SETFL_SEQ`] of that reading (None:
+    /// not known). A number that names something else by now says nothing about this file.
+    fn lock(&mut self, tgid: u32, fd: usize, e: &FdEntry, l: &'static ofd::PosLock, seq: Option<u64>) -> Result<(), isize> {
         if let VnodeKind::MountedFile { port, file_id } = e.kind {
             if fscore::fast::remote(port) && fscore::fast::open_flags(port, file_id as u64) & fscore::OpenFlags::STREAM != 0 { return Ok(()); }
         }
-        let (g, waited) = ofd::pos_lock(l).ok_or(-4isize)?;
-        self._lock = g;
-        if waited {
+        self._lock = ofd::pos_lock(l).ok_or(-4isize)?;
+        if seq != Some(SETFL_SEQ.load(atomic::Ordering::SeqCst)) {
             let mut tbls = TblSlot::new();
             if let Some(t) = find_tbl(tgid, &mut tbls) {
                 if t.fds.used(fd) && t.fds[fd].ofd == e.ofd { self.append = append_key_of(&t.fds[fd]); }
@@ -2131,7 +2137,7 @@ pub fn fd_pos_lock_on(pid: u32, fd: usize, r: &FileRef) -> Result<PosGuard, isiz
     let mut g = PosGuard::none();
     if let Some(e) = &r.e {
         g.append = append_key_of(e);
-        if let Some(l) = ofd::pos_of_id(e.ofd) { g.lock(sched::tgid_of(pid), fd, e, l)?; }
+        if let Some(l) = ofd::pos_of_id(e.ofd) { g.lock(sched::tgid_of(pid), fd, e, l, None)?; }
     }
     Ok(g)
 }
@@ -14499,6 +14505,7 @@ fn handle_fcntl(pid: u32, fd: usize, cmd: usize, arg: usize) -> Message {
                     for n in fds { t.fds[n].flags = (t.fds[n].flags & !SETFL_MASK) | set; }
                 }
             }
+            if is_file(&kind) { SETFL_SEQ.fetch_add(1, atomic::Ordering::SeqCst); } // after the last store
             ok_reply()
         }
         F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK..=F_OFD_SETLKW => {

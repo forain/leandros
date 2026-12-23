@@ -132,11 +132,10 @@ impl Drop for PosGuard {
     fn drop(&mut self) { if let Some(p) = self.0 { p.m.unlock(); } }
 }
 
-/// Take the lock [`pos_of_id`] returned, and whether that took a wait. None: the caller was killed while waiting.
-pub(crate) fn pos_lock(p: &'static PosLock) -> Option<(PosGuard, bool)> {
-    let waited = !p.m.try_lock();
-    if waited && !p.m.lock_killable() { return None; }
-    Some((PosGuard(Some(p)), waited))
+/// Take the lock [`pos_of_id`] returned. None: the caller was killed while waiting.
+pub(crate) fn pos_lock(p: &'static PosLock) -> Option<PosGuard> {
+    if !p.m.try_lock() && !p.m.lock_killable() { return None; }
+    Some(PosGuard(Some(p)))
 }
 
 static RELEASE_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

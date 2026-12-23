@@ -150,7 +150,7 @@ impl Shared {
         assert!(p as isize != -1, "mmap shared: errno {}", errno());
         Shared { p, len }
     }
-    /// 0: workers ready, 1: go, 2: broken records, 3: first errno, 4: calls, 5: free for the case
+    /// 0: workers ready, 1: go, 2: broken records, 3: first errno, 4: calls, 5 to 7: free for the case
     fn ctl(&self, i: usize) -> &AtomicU64 { unsafe { &*(self.p as *const AtomicU64).add(i) } }
     /// Two of them, for workers that may be processes (zeros = `Turn::new()`).
     fn turn(&self, i: usize) -> &Turn { unsafe { &*(self.p.add(1024 * (i + 1)) as *const Turn) } }
@@ -762,10 +762,13 @@ fn moved(o: &mut Out, dir: &str, what: &str, len: usize) {
 
 /// A long writev holds the position; a second task waits for it with `what`; then O_APPEND is turned on and other
 /// descriptions append at the same time. `procs`: writer and waiter are processes without threads that share the
-/// description by fork. Judged are the rounds in which the long call
-/// outlasted the fcntl.
+/// description by fork. Judged are the rounds in which the long call had not written its last byte when the fcntl was
+/// over: until then it holds the position for sure. A call that merely has not returned may have given the position up
+/// already, and then the waiter may rightly write before O_APPEND is on. On a busy machine many rounds don't count, so
+/// there are more until N of them did.
 fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     const N: u64 = 50;
+    const TRIES: u64 = 4 * N;
     const BIG: usize = 16 << 20;
     const LEN: usize = 4096;
     const ADDS: usize = 200;
@@ -774,38 +777,41 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     let fd = opn(&p, O_RDWR); // one description for all rounds, as forked workers cannot get a new one
     let add = opn(&p, O_RDWR | O_APPEND);
     let sh = Shared::new(1);
-    let ret = sh.ctl(6);
+    let (ret, over) = (sh.ctl(6), sh.ctl(7)); // over: the rest of the rounds is not needed
     let work = |w: usize| {
         if w == 0 {
             let mut c = vec![b'c'; 64 * 1024];
             let iov = vec![pieces(&mut c, 64 * 1024)[0]; BIG / (64 * 1024)];
-            sh.turn(0).serve(N, || { unsafe { writev(fd, iov.as_ptr(), iov.len() as i32); } });
+            sh.turn(0).serve(TRIES, || if over.load(SeqCst) == 0 { unsafe { writev(fd, iov.as_ptr(), iov.len() as i32); } });
         } else {
             let mut b = vec![b'w'; LEN];
             let iov = pieces(&mut b, LEN / 2);
-            sh.turn(1).serve(N, || {
+            sh.turn(1).serve(TRIES, || {
+                if over.load(SeqCst) != 0 { return; }
                 let r = unsafe { if what == "write" { write(fd, iov[0].base, LEN) } else { writev(fd, iov.as_ptr(), 2) } };
                 ret.store(r as u64, SeqCst);
             });
         }
     };
-    let (mut hit, mut lost, mut short) = (0, 0, 0);
-    let head = || { let mut b = [0u8]; unsafe { pread(add, b.as_mut_ptr(), 1, 0); } b[0] };
+    let (mut hit, mut lost, mut short, mut tried) = (0, 0, 0, 0);
+    let at = |off: usize| { let mut b = [0u8]; unsafe { pread(add, b.as_mut_ptr(), 1, off as i64); } b[0] };
     let mut rounds = || {
         let (long, t) = (sh.turn(0), sh.turn(1));
         while long.tid.load(SeqCst) == 0 || t.tid.load(SeqCst) == 0 { std::thread::yield_now(); }
-        for i in 1..=N {
+        for i in 1..=TRIES {
+            if hit == N as usize { break; }
+            tried = i;
             unsafe { fcntl(fd, 4, 0); lseek(fd, 0, 0); }
             std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(BIG as u64).unwrap();
-            assert!(unsafe { pwrite(fd, b"A".as_ptr(), 1, 0) } == 1, "pwrite: errno {}", errno());
+            for off in [0, BIG - 1] { assert!(unsafe { pwrite(fd, b"A".as_ptr(), 1, off as i64) } == 1, "pwrite: errno {}", errno()); }
             long.start(i);
             // Its first byte is there: it has the position.
-            while head() == b'A' && long.running(i) { std::hint::spin_loop(); }
+            while at(0) == b'A' && long.running(i) { std::hint::spin_loop(); }
             t.start(i);
             let since = std::time::Instant::now(); // Linux spins for the lock before it sleeps
             while since.elapsed().as_micros() < 300 && long.running(i) && !t.asleep() {}
             assert!(unsafe { fcntl(fd, 4, O_APPEND) } == 0, "F_SETFL: errno {}", errno());
-            let held = long.running(i) && t.running(i);
+            let held = at(BIG - 1) == b'A' && t.running(i);
             let mut n = 0;
             while n < ADDS || t.running(i) { // appends before, while and after the waiting call writes
                 assert!(unsafe { write(add, [b'x'; 64].as_ptr(), 64) } == 64, "append: errno {}", errno());
@@ -822,6 +828,8 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
             let whole = end.windows(LEN).any(|w| w.iter().all(|&b| b == b'w'));
             if got != LEN + n * 64 || count(b'w') != LEN || count(b'x') != n * 64 || !whole { lost += 1; }
         }
+        over.store(1, SeqCst);
+        for w in [long, t] { w.go.store(TRIES, SeqCst); }
     };
     if procs {
         let mut pids = Vec::new();
@@ -838,7 +846,7 @@ fn set_append(o: &mut Out, dir: &str, what: &str, procs: bool, how: &str) {
     }
     let few = hit * 2 < N as usize;
     o.say(!few && lost == 0 && short == 0, &format!("{dir} setappend {what}"), how,
-          format!("{N} rounds, {hit} with the call running at the fcntl{}: {lost} with bytes lost or not appended, {short} short", if few { " (TOO FEW)" } else { "" }));
+          format!("{tried} rounds, {hit} with the position held at the fcntl{}: {lost} with bytes lost or not appended, {short} short", if few { " (TOO FEW)" } else { "" }));
     unsafe { close(fd); close(add); }
     let _ = std::fs::remove_file(&p);
 }
