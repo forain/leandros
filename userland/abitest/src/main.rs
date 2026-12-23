@@ -31,6 +31,12 @@ mod nr {
     pub const PRCTL: i64 = 157;
     pub const FCNTL: i64 = 72;
     pub const EPOLL_CREATE1: i64 = 291;
+    pub const READ: i64 = 0;
+    pub const BIND: i64 = 49;
+    pub const LISTEN: i64 = 50;
+    pub const CONNECT: i64 = 42;
+    pub const ACCEPT4: i64 = 288;
+    pub const GETSOCKNAME: i64 = 51;
     pub const OPENAT: i64 = 257;
     pub const PRIO_MAX: i64 = 146;
     pub const PRIO_MIN: i64 = 147;
@@ -46,6 +52,12 @@ mod nr {
     pub const PRCTL: i64 = 167;
     pub const FCNTL: i64 = 25;
     pub const EPOLL_CREATE1: i64 = 20;
+    pub const READ: i64 = 63;
+    pub const BIND: i64 = 200;
+    pub const LISTEN: i64 = 201;
+    pub const CONNECT: i64 = 203;
+    pub const ACCEPT4: i64 = 242;
+    pub const GETSOCKNAME: i64 = 204;
     pub const OPENAT: i64 = 56;
     pub const PRIO_MAX: i64 = 125;
     pub const PRIO_MIN: i64 = 126;
@@ -217,6 +229,65 @@ unsafe fn same_file() {
     for x in [f, s, e] { sc(nr::CLOSE, x, 0, 0, 0, 0); }
 }
 
+/// SO_LINGER: stored and read back; on with 0 seconds the last close resets
+/// the connection and frees the port, without it the peer reads the end.
+unsafe fn linger() {
+    const ECONNRESET: i64 = -104;
+    const EAGAIN: i64 = -11;
+    let tcp = || sc(nr::SOCKET, AF_INET, SOCK_STREAM, 0, 0, 0);
+    let get = |fd: i64| -> i64 {
+        let (mut v, mut len) = ([0xffff_ffffu32; 2], 8i32);
+        let r = sc(nr::GETSOCKOPT, fd, SOL_SOCKET, 13, v.as_mut_ptr() as i64, &mut len as *mut i32 as i64);
+        if r != 0 { r } else if len != 8 { -1 } else { v[0] as i64 * 1000 + v[1] as i64 }
+    };
+    // 127.0.0.1, port chosen by the kernel.
+    let mut a = [0u8; 16];
+    a[0] = 2; a[4] = 127; a[7] = 1;
+    let ap = a.as_mut_ptr() as i64;
+    let l = tcp();
+    let mut n = 16i32;
+    check(b"linger_listen\0", sc(nr::BIND, l, ap, 16, 0, 0) | sc(nr::LISTEN, l, 8, 0, 0, 0) | sc(nr::GETSOCKNAME, l, ap, &mut n as *mut i32 as i64, 0, 0), 0);
+    check(b"linger_default\0", get(l), 0);
+    check(b"linger_short\0", set(l, SOL_SOCKET, 13, &[1], 4), EINVAL);
+    check(b"linger_fault\0", sc(nr::SETSOCKOPT, l, SOL_SOCKET, 13, 8, 8), EFAULT);
+
+    for (name, on) in [(&b"linger_close_end\0"[..], 0u8), (&b"linger_close_reset\0"[..], 1)] {
+        let c = tcp();
+        // The client's own port, to see it free again.
+        let mut me = [0u8; 16];
+        me[0] = 2; me[4] = 127; me[7] = 1;
+        let mp = me.as_mut_ptr() as i64;
+        let mut mn = 16i32;
+        check(name, sc(nr::BIND, c, mp, 16, 0, 0) | sc(nr::GETSOCKNAME, c, mp, &mut mn as *mut i32 as i64, 0, 0), 0);
+        check(name, sc(nr::CONNECT, c, ap, 16, 0, 0), 0);
+        let s = sc(nr::ACCEPT4, l, 0, 0, 0, 0);
+        check(name, (s < 0) as i64, 0);
+        // Off keeps the time and does not reset.
+        check(name, set(c, SOL_SOCKET, 13, &[1, 0, 0, 0, 7], 8), 0);
+        check(name, get(c), 1007);
+        check(name, set(c, SOL_SOCKET, 13, &[0], 8), 0);
+        check(name, get(c), 7);
+        if on == 1 { check(name, set(c, SOL_SOCKET, 13, &[1], 8), 0); check(name, get(c), 1000); }
+        // Not the last descriptor: nothing happens (SO_RCVTIMEO bounds each read).
+        let mut b = [0u8; 4];
+        let rd = |b: &mut [u8; 4]| sc(nr::READ, s, b.as_mut_ptr() as i64, 4, 0, 0);
+        set(s, SOL_SOCKET, 20, &[0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x0d, 0x03], 16); // 200 ms
+        let d = sc(nr::FCNTL, c, 1030, 0, 0, 0);
+        sc(nr::CLOSE, c, 0, 0, 0, 0);
+        check(name, rd(&mut b), EAGAIN);
+        set(s, SOL_SOCKET, 20, &[5], 16); // 5 s
+        sc(nr::CLOSE, d, 0, 0, 0, 0);
+        check(name, rd(&mut b), if on == 1 { ECONNRESET } else { 0 });
+        if on == 1 {
+            let c2 = tcp();
+            check(name, sc(nr::BIND, c2, mp, 16, 0, 0), 0);
+            sc(nr::CLOSE, c2, 0, 0, 0, 0);
+        }
+        sc(nr::CLOSE, s, 0, 0, 0, 0);
+    }
+    sc(nr::CLOSE, l, 0, 0, 0, 0);
+}
+
 /// sched_get_priority_max/min by policy, as on Linux.
 unsafe fn priorities() {
     for (name, policy, max, min) in [
@@ -231,6 +302,7 @@ unsafe fn priorities() {
 #[no_mangle]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut u8, _envp: *mut *mut u8) -> i32 {
     sockets();
+    linger();
     madvise();
     prctl();
     fcntl();

@@ -58,7 +58,7 @@ const SOCK: &[Opt] = &[
     o(SOL_SOCKET, 10, "SO_OOBINLINE", Ignored("urgent data always arrives in line")),
     o(SOL_SOCKET, 11, "SO_NO_CHECK", Ignored("checksums are always sent")),
     o(SOL_SOCKET, 12, "SO_PRIORITY", Ignored("there is one transmit queue")),
-    o(SOL_SOCKET, 13, "SO_LINGER", Ignored("close never waits and never resets")),
+    o(SOL_SOCKET, 13, "SO_LINGER", Real),
     o(SOL_SOCKET, 14, "SO_BSDCOMPAT", Ignored("Linux ignores it too")),
     o(SOL_SOCKET, 15, "SO_REUSEPORT", Real),
     o(SOL_SOCKET, 16, "SO_PASSCRED", Real),

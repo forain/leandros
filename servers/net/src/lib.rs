@@ -210,6 +210,7 @@ const EOPNOTSUPP: i32 = 95;
 
 const TCP_ULP: usize = 31;
 const SO_BINDTODEVICE: usize = 25;
+const SO_LINGER: usize = 13;
 const SO_ATTACH_FILTER: usize = 26;
 const SO_MARK: usize = 36;
 const SO_BINDTOIFINDEX: usize = 62;
@@ -1369,6 +1370,10 @@ struct SockOpts {
     /// The kernel's blocking loops read them through `sock_timeo`.
     rcvtimeo:  u64,
     sndtimeo:  u64,
+    /// SO_LINGER. On with 0 seconds: the last close resets the connection
+    /// (`release_inet_state`). A longer time is stored and read back only.
+    linger:    bool,
+    linger_s:  u32,
     /// SO_SNDBUF as Linux stores it (twice the value set, clamped); 0 =
     /// never set (`UNIX_SNDBUF_DEFAULT`). Enforced on AF_UNIX datagrams.
     sndbuf:    u32,
@@ -1445,7 +1450,7 @@ impl SockOpts {
     const DEFAULT: Self = Self { nodelay: false, keepalive: false, keepidle: 7200, keepintvl: 75, keepcnt: 9,
                                  reuseport: false, broadcast: false, gso: 0, shut: 0,
                                  mc_noloop: false, mc_ttl: 1, mc_if: 0, mc_addr: [0; 4], ttl: 0, hops0: false, tos: 0, pmtud1: 0, dontfrag: false,
-                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8] };
+                                 recv: 0, bind_lock: 0, rcvtimeo: 0, sndtimeo: 0, linger: false, linger_s: 0, sndbuf: 0, passcred: false, dg_peer: 0, dg_wait: 0, v6only: false, recv6: 0, icmp6f: [0; 8] };
 }
 
 /// Rows for live descriptions with a non-default `SockOpts`. Leaf lock: taken
@@ -1810,12 +1815,14 @@ fn inet_refresh(tbls: &SockTables, e: &mut SockEntry) {
 /// released: the state to tear down if it was the last holder, and whether
 /// the description's release hook must run.
 #[must_use]
-struct InetPut { ofd: u32, release: Option<(SockState, u8)>, hook: bool, last: bool }
+struct InetPut { ofd: u32, release: Option<(SockState, u8)>, hook: bool, last: bool, reset: bool }
 
 /// Drop one holder's reference to the inet socket `e` names (its table entry
 /// or in-flight copy is already gone). Called with SOCK_TABLES held, which is
 /// what makes "the last holder" see the state every other holder published.
 fn inet_put(tbls: &mut SockTables, e: &SockEntry) -> InetPut {
+    // Read while the description lives: its options go with it.
+    let o = sock_opts(e.ofd);
     let (last, hook) = vfs::ofd::put_deferred(e.ofd);
     let mut release = None;
     if last {
@@ -1823,7 +1830,7 @@ fn inet_put(tbls: &mut SockTables, e: &SockEntry) -> InetPut {
         if let Some(sh) = tbls.inet.remove(&e.ofd) { sh.apply(&mut cur); }
         if is_inet_state(&cur.state) { release = Some((cur.state, cur.sock_type)); }
     }
-    InetPut { ofd: e.ofd, release, hook, last }
+    InetPut { ofd: e.ofd, release, hook, last, reset: o.linger && o.linger_s == 0 }
 }
 
 /// The rest of `inet_put`, with no net lock held. `park`: see
@@ -1843,7 +1850,7 @@ fn inet_put_finish(p: InetPut, park: bool) {
             SockState::IcmpUnbound => icmpany::release(p.ofd, None),
             _ => {}
         }
-        release_inet_state(state, ty, park);
+        release_inet_state(state, ty, park, p.reset);
     }
     if p.hook { vfs::ofd::release(p.ofd); }
 }
@@ -1863,8 +1870,10 @@ fn inet_handles(s: &SockState) -> alloc::vec::Vec<(Sid, SocketHandle)> {
 
 /// Tear down the socket an inet state names, after its last holder let go.
 /// `park`: a TCP connection this side closes first parks its local port in
-/// TIME_WAIT (close(2); not process exit, as before). Caller holds no net lock.
-fn release_inet_state(state: SockState, sock_type: u8, park: bool) {
+/// TIME_WAIT (close(2); not process exit, as before). `reset` (SO_LINGER with
+/// 0 seconds): a connection ends with an RST, what is still queued in either
+/// direction is dropped and the port is free at once. Caller holds no net lock.
+fn release_inet_state(state: SockState, sock_type: u8, park: bool, reset: bool) {
     if let SockState::InetListening { lid, .. } = state {
         listen::destroy_all(lid);
         return;
@@ -1874,6 +1883,17 @@ fn release_inet_state(state: SockState, sock_type: u8, park: bool) {
         let mut stack = stack_for(sid);
         let Some(ref mut s) = *stack else { continue };
         if !s.socket_set.contains(h) { continue; }
+        if reset && sock_type == SOCK_STREAM as u8 && matches!(state, SockState::InetConnected { .. }) {
+            let sk = s.socket_set.get_mut::<tcp::Socket>(h);
+            // The states in which Linux sends a reset (tcp_need_reset).
+            if matches!(sk.state(), tcp::State::Established | tcp::State::CloseWait | tcp::State::SynReceived
+                | tcp::State::FinWait1 | tcp::State::FinWait2) {
+                sk.abort();
+                // The socket stays until the RST is out (`reap_orphans`).
+                s.orphans.push((h, sched::ticks() + ORPHAN_TICKS));
+                continue;
+            }
+        }
         if park && sock_type == SOCK_STREAM as u8
             && matches!(state, SockState::InetConnected { .. })
         {
@@ -8844,6 +8864,18 @@ fn handle_setsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         set_sock_opts(e.ofd, o);
         return ok_reply();
     }
+    // SO_LINGER: struct linger { int l_onoff; int l_linger; }. Turning it off
+    // keeps the time, as Linux.
+    if level == SOL_SOCKET as usize && optname == SO_LINGER {
+        if optlen < 8 { return err_reply(-22); }
+        let Some([on, secs]) = sched::uaccess::read_user::<[u32; 2]>(optval_ptr) else { return err_reply(-14) };
+        let Some(e) = sock_entry(pid, fd) else { return err_reply(-9) };
+        let mut o = sock_opts(e.ofd);
+        o.linger = on != 0;
+        if on != 0 { o.linger_s = secs; }
+        set_sock_opts(e.ofd, o);
+        return ok_reply();
+    }
     // SO_PASSCRED: recvmsg reports the sender's SCM_CREDENTIALS. The sender
     // consults the connection's per-end flag, so a connected end updates it.
     if level == SOL_SOCKET as usize && optname == SO_PASSCRED {
@@ -9545,6 +9577,18 @@ fn handle_getsockopt(pid: u32, fd: usize, level: usize, optname: usize,
         if let Some(v) = v {
             if optval_ptr != 0 && !wr_user(optval_ptr, v) { return err_reply(-14); }
             if optlen_ptr != 0 && !wr_user(optlen_ptr, 4u32) { return err_reply(-14); }
+            return ok_reply();
+        }
+        // SO_LINGER: a struct linger; a shorter buffer gets its prefix.
+        if level == SOL_SOCKET as usize && optname == SO_LINGER {
+            let o = sock_opts(e.ofd);
+            let mut b = [0u8; 8];
+            b[..4].copy_from_slice(&(o.linger as u32).to_ne_bytes());
+            b[4..].copy_from_slice(&o.linger_s.to_ne_bytes());
+            let Some(len) = sched::uaccess::read_user::<i32>(optlen_ptr) else { return err_reply(-14) };
+            if len < 0 { return err_reply(-22); }
+            let n = (len as usize).min(8);
+            if n > 0 && !ucopy_out(optval_ptr, &b[..n]) || !wr_user(optlen_ptr, n as u32) { return err_reply(-14); }
             return ok_reply();
         }
         // SO_RCVTIMEO / SO_SNDTIMEO: a struct timeval, {0, 0} for none

@@ -221,10 +221,10 @@ The connection pool (512) and bound-address pool (512) are global; a COSMIC sess
 - An **AF_UNIX** socket shared by fork or `dup` before it is bound or connected does not share what happens next: the holder that binds or connects changes only its own copy (its bound address and connection end are refcounted per holder, so `share_state` copies inet states only).
 - `O_NONBLOCK` is kept per entry, not per open file description.
 - `SO_ERROR` reports a refused or ICMP-ended TCP connect and a connected UDP socket's ICMP error, not a reset or timeout.
-- No `SO_LINGER`.
+- `SO_LINGER` with 0 seconds resets the connection at the last close. A longer time is stored and read back, but `close` never waits: unsent data goes out in the background.
 - UDP: an `IP_PKTINFO` cmsg on `sendmsg` is ignored (the socket's own source address is used); IGMPv3 and MLDv2 reports are sent (`igmp3.rs`, `mld2.rs`) on the NIC and tap/tun/veth stacks; `lo` is IGMPv3 too (`/proc/net/igmp` shows V3) but sends no IGMP; multicast only reaches a socket that has a socket on that interface's stack (wildcard servers do; a socket bound to port 0 lives on one stack). The local copy of a multicast or broadcast datagram is one frame and is never fragmented.
 - TCP `connect(AF_UNSPEC)` aborts the connection (an RST once synchronized) and leaves the socket unconnected (it may connect again, keeping only what `bind` named), and stops a listener, as Linux's `tcp_disconnect`.
-- `getsockopt` answers `ENOPROTOOPT` for `SO_ACCEPTCONN`, `SO_LINGER` and the `IP_*` options (`TCP_INFO` returns only a 104-byte prefix); add each when a real caller needs it. `TCP_USER_TIMEOUT` is not implemented.
+- `getsockopt` answers `ENOPROTOOPT` for `SO_ACCEPTCONN` and the `IP_*` options (`TCP_INFO` returns only a 104-byte prefix); add each when a real caller needs it. `TCP_USER_TIMEOUT` is not implemented.
 - Clearing `TCP_NODELAY` on a connected socket does not flush (moot: the next tick sends anyway).
 - A raw ICMP receive returns the ICMP message without Linux's 20-byte IPv4 header; `/proc/net/raw` has no ICMP rows.
 - `mknod(S_IFSOCK)` is `EPERM` for everyone (Linux allows it unprivileged).
