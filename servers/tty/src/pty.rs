@@ -272,7 +272,7 @@ impl PairId {
     /// Index of the pair's slot, for tables kept beside the pool, inode numbers and poll tags.
     #[inline]
     pub fn slot(self) -> usize { (self.0 & 0xffff) as usize }
-    pub(crate) fn to_bits(self) -> u64 { self.0 }
+    pub fn to_bits(self) -> u64 { self.0 }
     /// None for 0.
     pub(crate) fn from_bits(b: u64) -> Option<PairId> { if b == 0 { None } else { Some(PairId(b)) } }
 }
@@ -333,7 +333,8 @@ static PAIR_VT: [core::sync::atomic::AtomicU8; MAX_PTYS] =
 /// The VT (2..=6) `pair` backs, or 0.
 #[inline]
 pub fn vt_of(pair: PairId) -> usize {
-    PAIR_VT[pair.slot()].load(core::sync::atomic::Ordering::Acquire) as usize
+    let n = PAIR_VT[pair.slot()].load(core::sync::atomic::Ordering::Acquire) as usize;
+    if n != 0 && crate::vt::is_session(n, pair) { n } else { 0 }
 }
 
 /// Allocate the pair that backs virtual console `n`, with the kernel holding

@@ -6817,8 +6817,18 @@ static TMPFS_ROOTS: &[&[u8]] = &[b"/tmp", b"/dev/shm", b"/run/user", b"/run"];
 static PTS_META: Mutex<[(u32, u32, u16); tty_server::pty::MAX_PTYS]> =
     Mutex::new([(0, GID_TTY, 0o620); tty_server::pty::MAX_PTYS]);
 
-fn pts_meta(n: usize) -> xattr::FileMeta {
-    let (uid, gid, mode) = PTS_META.lock().get(n).copied().unwrap_or((0, GID_TTY, 0o620));
+/// The pair each slot of [`PTS_META`] and [`TTY_T`] speaks of (`PairId::to_bits`); 0: none yet, or a console's.
+/// Set under the lock of `PTS_META`.
+static PTS_PAIR: [atomic::AtomicU64; tty_server::pty::MAX_PTYS] = [const { atomic::AtomicU64::new(0) }; tty_server::pty::MAX_PTYS];
+/// The slot of `pair` in those tables, unless they speak of a later pair.
+fn pts_slot(pair: PairId) -> Option<usize> {
+    let of = PTS_PAIR[pair.slot()].load(atomic::Ordering::Relaxed);
+    if of == 0 || of == pair.to_bits() { Some(pair.slot()) } else { None }
+}
+
+fn pts_meta(pair: PairId) -> xattr::FileMeta {
+    let t = PTS_META.lock();
+    let (uid, gid, mode) = pts_slot(pair).map_or((0, GID_TTY, 0o620), |n| t[n]);
     xattr::FileMeta { mode: 0o020000 | mode, uid, gid }
 }
 
@@ -6831,7 +6841,11 @@ fn pts_meta_init(pair: PairId, pid: u32) {
                     if o.set_gid { o.gid } else { sched::fsgid_of(pid) }, o.mode),
         None => (sched::fsuid_of(pid), GID_TTY, 0o620),
     };
-    if let Some(e) = PTS_META.lock().get_mut(n) { *e = (uid, gid, mode); }
+    {
+        let mut t = PTS_META.lock();
+        PTS_PAIR[n].store(pair.to_bits(), atomic::Ordering::Relaxed);
+        t[n] = (uid, gid, mode);
+    }
     tty_stamp_new(n);
 }
 
@@ -6878,10 +6892,10 @@ fn tty_stat_times(stat_ptr: usize, slot: usize) {
 }
 
 /// chmod(2) of `/dev/pts/N`: the owner or root.
-fn pts_chmod(pid: u32, n: usize, mode: u32) -> Message {
+fn pts_chmod(pid: u32, pair: PairId, mode: u32) -> Message {
     let cred = cred_of(pid);
     let mut t = PTS_META.lock();
-    let Some(e) = t.get_mut(n) else { return err_reply(-2) };
+    let Some(e) = pts_slot(pair).map(|n| &mut t[n]) else { return err_reply(-2) };
     // Owner, or CAP_FOWNER over the inode in the caller's user namespace.
     if cred.euid != e.0 && !cred.cap_inode(xattr::CAP_FOWNER, e.0, e.1) { return err_reply(-1); } // EPERM
     e.2 = (mode & 0o7777) as u16;
@@ -6891,10 +6905,10 @@ fn pts_chmod(pid: u32, n: usize, mode: u32) -> Message {
 /// chown(2) of `/dev/pts/N`, with the same rules as every other inode
 /// (`apply_chown`): root changes anything, the owner only the group, to one
 /// of its own.
-fn pts_chown(pid: u32, n: usize, uid: u32, gid: u32) -> Message {
+fn pts_chown(pid: u32, pair: PairId, uid: u32, gid: u32) -> Message {
     let cred = cred_of(pid);
     let mut t = PTS_META.lock();
-    let Some(e) = t.get_mut(n) else { return err_reply(-2) };
+    let Some(e) = pts_slot(pair).map(|n| &mut t[n]) else { return err_reply(-2) };
     // CAP_CHOWN over the inode in the caller's user namespace (host root: all).
     if !cred.cap_inode(xattr::CAP_CHOWN, e.0, e.1) {
         if cred.euid != e.0 { return err_reply(-1); }
@@ -10969,7 +10983,7 @@ fn handle_open_m(pid: u32, path_ptr: usize, flags: u32, mode: u32, rm: &mut Reop
             // master's existence, so a mis-sequenced open (no `unlockpt`) fails
             // loudly instead of quietly working. The node's owner and mode
             // (`PTS_META`) decide who may open it, as for any device node.
-            if !xattr::may_access(&pts_meta(n.slot()), &cred_of(pid), None, open_mask(flags)) {
+            if !xattr::may_access(&pts_meta(n), &cred_of(pid), None, open_mask(flags)) {
                 return err_reply(-13); // EACCES
             }
             if let Err(e) = tty_server::pty::slave_open(n) { return err_reply(e); }
@@ -11986,7 +12000,7 @@ fn handle_read(pid: u32, fd: usize, buf_ptr: usize, count: usize, at: Option<usi
                 if m { tty_server::pty::master_read(p, buf, count) }
                 else { tty_server::pty::slave_read(p, buf, count) }
             };
-            if !m && n > 0 { tty_touch(p.slot(), false); }
+            if !m && n > 0 { if let Some(n) = pts_slot(p) { tty_touch(n, false); } }
             make_reply(n as i64)
         }
         VnodeKind::TmpFile { .. } => {
@@ -12312,7 +12326,7 @@ fn handle_write(pid: u32, fd: usize, buf_ptr: usize, count: usize, ap: u64, at: 
                 if m { tty_server::pty::master_write(p, buf, count) }
                 else { tty_server::pty::slave_write(p, buf, count) }
             };
-            if !m && n > 0 { tty_touch(p.slot(), true); }
+            if !m && n > 0 { if let Some(n) = pts_slot(p) { tty_touch(n, true); } }
             make_reply(n as i64)
         }
         // (an O_RDWR FIFO descriptor is a read end that holds a writer reference: it may write too; a plain O_RDONLY one may not)
@@ -18021,7 +18035,7 @@ fn handle_chmod(pid: u32, path_ptr: usize, mode: u32, follow: bool) -> Message {
             None => err_reply(-2), // ENOENT
         };
     }
-    if let Some(n) = pts_number(raw) { return pts_chmod(pid, n.slot(), mode); }
+    if let Some(n) = pts_number(raw) { return pts_chmod(pid, n, mode); }
     // Mounted filesystems (e.g. f2fs on / or /data) now persist mode changes
     // themselves — this used to be a blanket EROFS regardless of mount, which
     // is what made `chmod 640 /data/f` fail even though writes/mkdir/rm all
@@ -18111,7 +18125,7 @@ fn handle_fchmod(pid: u32, fd: usize, mode: u32, h: Held) -> Message {
             call_port(port, proxy)
         }
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair) == 0 => {
-            pts_chmod(pid, pair.slot(), mode)
+            pts_chmod(pid, pair, mode)
         }
         // A named-FIFO descriptor changes the FIFO inode's mode, not the anonymous ring's.
         VnodeKind::Pipe { ring, .. } => {
@@ -18147,7 +18161,7 @@ fn handle_chown(pid: u32, path_ptr: usize, uid: u32, gid: u32, follow: bool) -> 
             None => err_reply(-2), // ENOENT
         };
     }
-    if let Some(n) = pts_number(raw) { return pts_chown(pid, n.slot(), uid, gid); }
+    if let Some(n) = pts_number(raw) { return pts_chown(pid, n, uid, gid); }
     // See handle_chmod: mounted filesystems now persist owner changes too.
     if let Some(port) = find_mount_port(raw) {
         let mut proxy = Message::empty();
@@ -18179,7 +18193,7 @@ fn handle_fchown(pid: u32, fd: usize, uid: u32, gid: u32, h: Held) -> Message {
             call_port(port, proxy)
         }
         VnodeKind::Pty { pair, is_master: false } if tty_server::pty::vt_of(pair) == 0 => {
-            pts_chown(pid, pair.slot(), uid, gid)
+            pts_chown(pid, pair, uid, gid)
         }
         _ => err_reply(-1),
     }
@@ -19652,10 +19666,10 @@ fn handle_fstat_inner(pid: u32, fd: usize, stat_ptr: usize, dev_out: &mut Option
     // stat("/dev/pts/N") does.
     if let VnodeKind::Pty { pair, is_master: false } = kind {
         if tty_server::pty::vt_of(pair) == 0 {
-            let m = pts_meta(pair.slot());
+            let m = pts_meta(pair);
             write_stat_full_rdev(stat_ptr, m.mode as u32, 1, 0, pty_ino(pair.slot(), false), m.uid, m.gid,
                                  char_dev_rdev(&kind));
-            tty_stat_times(stat_ptr, pair.slot());
+            if let Some(s) = pts_slot(pair) { tty_stat_times(stat_ptr, s); }
             return ok_reply();
         }
     }
@@ -19904,7 +19918,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
         if let Some(n) = tty_server::pty::ctty_for_sid(sched::current_sid()) {
             let rdev = match tty_server::pty::vt_of(n) { 0 => pts_rdev(tty_server::pty::ident(n).1 as u32), v => makedev(4, v as u32) };
             write_stat_full_rdev(stat_ptr, 0o020620, 1, 0, pty_ino(n.slot(), false), 0, 0, rdev);
-            tty_stat_times(stat_ptr, n.slot());
+            if let Some(s) = pts_slot(n) { tty_stat_times(stat_ptr, s); }
             return ok_reply();
         }
     }
@@ -20031,7 +20045,7 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
                 if let Some(n) = tty_server::pty::ctty_for_sid(sched::current_sid()) {
                     let rdev = match tty_server::pty::vt_of(n) { 0 => pts_rdev(tty_server::pty::ident(n).1 as u32), v => makedev(4, v as u32) };
                     write_stat_full_rdev(stat_ptr, 0o020620, 1, 0, pty_ino(n.slot(), false), 0, 0, rdev);
-                    tty_stat_times(stat_ptr, n.slot());
+                    if let Some(s) = pts_slot(n) { tty_stat_times(stat_ptr, s); }
                     return ok_reply();
                 }
             }
@@ -20081,9 +20095,9 @@ fn stat_common_inner(path_ptr: usize, path: &[u8], stat_ptr: usize, follow: bool
             return ok_reply();
         }
         if let Some(n) = pts_number(lookup_path) {
-            let m = pts_meta(n.slot());
+            let m = pts_meta(n);
             write_stat_full_rdev(stat_ptr, m.mode as u32, 1, 0, pty_ino(n.slot(), false), m.uid, m.gid, pts_rdev(tty_server::pty::ident(n).1 as u32));
-            tty_stat_times(stat_ptr, n.slot());
+            if let Some(s) = pts_slot(n) { tty_stat_times(stat_ptr, s); }
             return ok_reply();
         }
         // Block device nodes. Must agree byte for byte with what `handle_fstat`
