@@ -169,6 +169,8 @@ def main():
         disk = part[:-1]
         o = sh(f"udevadm info /dev/{part}; udevadm info /dev/{disk}")
         check("udevd knows file system and bus", all(x in o for x in ("ID_FS_TYPE=vfat", "ID_FS_LABEL=STICK1", "ID_BUS=usb", "ID_SERIAL=")), o)
+        o = sh(f"for l in /dev/disk/by-id/usb-*-part1; do echo LINK $(readlink -f $l) $(head -c 512 $l | wc -c); done")
+        check("its link by serial number opens the partition", re.search(rf"^LINK /dev/{part} 512$", o, re.M) is not None, o)
         o = sh(perms)
         check("the stick's nodes have the kernel's owner and mode", f"P /dev/{part} " in o and not odd(o), str(odd(o)) or o)
         o = user("udisksctl status", 60)

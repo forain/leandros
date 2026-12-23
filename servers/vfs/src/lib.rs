@@ -8693,7 +8693,11 @@ fn etc_on_disk(path: &[u8]) -> bool {
 /// serves itself while /dev is a memfs instance.
 fn dev_special(path: &[u8]) -> bool {
     let Some(rest) = path.strip_prefix(b"/dev/".as_slice()) else { return false };
-    if rest.starts_with(b"disk/by-id/") { return true; } // block-registry links (nvme-<model>_<serial>), not devtmpfs nodes
+    // The block registry's own links, nvme-<model>_<serial>: they are there without udevd. All others in that directory (usb-*,
+    // and nvme-<wwid>) are symlinks that udevd made in the devtmpfs, as in the other directories of /dev/disk.
+    if let Some(l) = rest.strip_prefix(b"disk/by-id/nvme-".as_slice()) {
+        return ![&b"eui."[..], b"uuid.", b"nvme."].iter().any(|w| l.starts_with(w));
+    }
     if !matches!(rest.first(), Some(b'p' | b's' | b'm' | b'.')) { return false; }
     let first = rest.split(|&c| c == b'/').next().unwrap_or(b"");
     matches!(first, b"pts" | b"shm" | b"mqueue" | b".devpts")
