@@ -895,44 +895,49 @@ fn pin_mask(mask: u64) -> bool {
 /// 2N nice-0 hogs, all with affinity limited to N=2 CPUs: the tick balance
 /// must settle (per-queue VT levels of equally loaded queues never converge,
 /// so a VT pull between them would churn forever) and shares stay within +-10%.
+/// A share is the CPU time the scheduler gave, not the loop count: two vCPUs do not run at the
+/// same speed (big and little host cores, a shared core), so equal CPU time gives unequal counts.
 fn case_pullchurn2(c: &Ctx) -> bool {
     if c.ncpu < 2 { println!("  pullchurn2: skipped (1 CPU)"); return true; }
     let stop = Arc::new(AtomicBool::new(false));
     let ctr = counters(4);
-    let gap = counters(4);
+    let cpu = counters(4);
     let mut hs: Vec<_> = (0..4).map(|k| {
-        let (s, ct, gp) = (stop.clone(), ctr.clone(), gap.clone());
+        let (s, ct, cp) = (stop.clone(), ctr.clone(), cpu.clone());
         thread::spawn(move || {
             pin_mask(0b11);
             let mut last = Instant::now();
             while !s.load(Ordering::Relaxed) {
                 for _ in 0..2000 { core::hint::spin_loop(); }
                 ct[k].fetch_add(1, Ordering::Relaxed);
-                let n = Instant::now();
-                let g = n.duration_since(last).as_millis() as u64;
-                if g > gp[k].load(Ordering::Relaxed) { gp[k].store(g, Ordering::Relaxed); }
-                last = n;
+                // Published every 5 ms: a sample is behind by no more than that.
+                if last.elapsed() >= Duration::from_millis(5) {
+                    cp[k].store(thread_cpu_ns(), Ordering::Relaxed);
+                    last = Instant::now();
+                }
             }
         })
     }).collect();
     sleep_ms(500);
     let a = pulls();
     let c0: Vec<u64> = (0..4).map(|k| ctr[k].load(Ordering::Relaxed)).collect();
+    let u0: Vec<u64> = (0..4).map(|k| cpu[k].load(Ordering::Relaxed)).collect();
     let t0 = Instant::now();
     sleep_ms(if c.short { 4000 } else { 8000 });
     let secs = t0.elapsed().as_secs_f64();
     let b = pulls();
-    let sh: Vec<f64> = (0..4).map(|k| (ctr[k].load(Ordering::Relaxed) - c0[k]) as f64).collect();
+    let sh: Vec<f64> = (0..4).map(|k| ((cpu[k].load(Ordering::Relaxed) - u0[k]) / 1_000_000) as f64).collect();
+    let loops: Vec<u64> = (0..4).map(|k| ctr[k].load(Ordering::Relaxed) - c0[k]).collect();
     stop.store(true, Ordering::Release);
     for h in hs.drain(..) { let _ = h.join(); }
     let (Some(a), Some(b)) = (a, b) else { println!("pullchurn2: FAIL cannot read /proc/rqhold"); return false; };
     let rate = ((b.0 - a.0) + (b.1 - a.1)) as f64 / secs;
     let mean = sh.iter().sum::<f64>() / 4.0;
     let dev = sh.iter().map(|x| (x - mean).abs() / mean.max(1.0)).fold(0.0, f64::max);
-    println!("  pullchurn2: cnt_pulls +{} vt_pulls +{} = {:.1}/s, shares {:?}, max dev {:.1}%", b.0 - a.0, b.1 - a.1, rate, sh, dev * 100.0);
+    println!("  pullchurn2: cnt_pulls +{} vt_pulls +{} = {:.1}/s, cpu ms {:?}, max dev {:.1}%, loops {:?}", b.0 - a.0, b.1 - a.1, rate, sh, dev * 100.0, loops);
     let mut ok = true;
     if rate > 5.0 { ok = false; println!("pullchurn2_rate: FAIL {:.1} balance pulls/s (> 5)", rate); }
-    if dev > 0.10 { ok = false; println!("pullchurn2_share: FAIL max share deviation {:.1}% (> 10%)", dev * 100.0); }
+    if dev > 0.10 { ok = false; println!("pullchurn2_share: FAIL max CPU time deviation {:.1}% (> 10%), cpu ms {:?}, loops {:?}", dev * 100.0, sh, loops); }
     ok
 }
 

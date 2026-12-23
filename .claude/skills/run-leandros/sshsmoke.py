@@ -870,6 +870,7 @@ def sshdcfg(ssh, user, pw, tmp):
         threading.Thread(target=echo, daemon=True).start()
 
         lastl = [""]
+        lastr = [""]  # what the -R client said when it neither forwarded nor was refused
 
         def can_local(pat=L_REFUSED, n=L_TIMES):  # -L to the guest's own port 22 (the target is resolved by the guest); True / False (refused) / None
             lp = free_port()
@@ -888,18 +889,20 @@ def sshdcfg(ssh, user, pw, tmp):
             got = tcp_exchange(lp, payload=b"ping-R\n", want=b"ping-R", wait=40, abort=lambda: p.poll() is not None)
             ok = b"ping-R" in got
             ref = not ok and p.poll() is not None and refused_by(p, R_REFUSED)  # ExitOnForwardFailure ended the client
+            rc = p.poll()  # None = still running when the exchange ended
             stop(p)
             stop(p2)
+            lastr[:] = [f" -R client rc={rc} got={got!r} err={errtxt(p)[-400:]!r}" if not ok and not ref else ""]
             return fwd_outcome(ok, ref)
 
         for mode, want_l, want_r in (("yes", True, True), ("all", True, True), ("local", True, False),
                                      ("remote", False, True), ("no", False, False)):
             conf(f"AllowTcpForwarding {mode}\n")
             l, r = can_local(), can_remote()  # a refused case ends at once on the client's refusal message
-            step(f"cfg_allowtcpforwarding_{mode}", (l, r) == (want_l, want_r), f"local={l} remote={r}")
+            step(f"cfg_allowtcpforwarding_{mode}", (l, r) == (want_l, want_r), f"local={l} remote={r}{lastr[0]}")
         conf(f"AllowTcpForwarding yes\nMatch User {user}\n  AllowTcpForwarding local\n")
         l, r = can_local(), can_remote()
-        step("cfg_allowtcpforwarding_match", (l, r) == (True, False), f"local={l} remote={r}")
+        step("cfg_allowtcpforwarding_match", (l, r) == (True, False), f"local={l} remote={r}{lastr[0]}")
         set_keys(ssh, user, pw, pub)
         conf("AllowTcpForwarding no\n")  # the key allows forwarding, the config does not
         l, r = can_local(), can_remote()
@@ -907,7 +910,7 @@ def sshdcfg(ssh, user, pw, tmp):
         conf("AllowTcpForwarding yes\n")  # the key forbids it, the config allows
         l2 = can_local(STDIO_REFUSED, 1)  # the key blocks the -W hop of the second sshd's client
         set_keys(ssh, user, pw, pub)
-        step("cfg_allowtcpforwarding_most_restrictive", l is False and r is False and l2 is False, f"cfg_no: l={l} r={r} key_no: l={l2} err={lastl[0]!r}")
+        step("cfg_allowtcpforwarding_most_restrictive", l is False and r is False and l2 is False, f"cfg_no: l={l} r={r} key_no: l={l2} err={lastl[0]!r}{lastr[0]}")
         srv.close()
 
     # --- user certificates --------------------------------------------------
@@ -1441,6 +1444,10 @@ def sshdcfg2(ssh, user, pw, tmp):
 
         diag = []
 
+        def died(msg):  # a client that was started again must show in the log of a passing run too
+            print(f"  note: {msg}", flush=True)
+            diag.append(msg)
+
         def wait_fwd(p, path, limit=60):
             """Until the -R listener's socket exists in the guest, or the client gave up (ExitOnForwardFailure)."""
             t0 = time.time()
@@ -1467,7 +1474,7 @@ def sshdcfg2(ssh, user, pw, tmp):
                 wait_fwd(p, path)
                 if p.poll() is None or refused_by(p, R_REFUSED, grace=3):
                     return p
-                diag.append(f"-R client exited without a refusal (try {k + 1}): rc={p.returncode} {errtxt(p)[-200:]!r}")
+                died(f"-R client exited without a refusal (try {k + 1}): rc={p.returncode} {errtxt(p)[-200:]!r}")
             return p
 
         def start_L(cl, spec, *opts, path, payload, want, abort_extra=lambda p: False, tries=4, wait=40):
@@ -1481,7 +1488,7 @@ def sshdcfg2(ssh, user, pw, tmp):
                 got = unix_exchange(path, payload=payload, want=want, wait=wait, abort=lambda: abort_extra(p) or client_gone(p, "-L"))
                 if want in got or p.poll() is None or refused_by(p, L_REFUSED, grace=3):
                     return p, got
-                diag.append(f"-L client exited without a refusal (try {k + 1}): rc={p.returncode} {errtxt(p)[-200:]!r}")
+                died(f"-L client exited without a refusal (try {k + 1}): rc={p.returncode} {errtxt(p)[-200:]!r}")
             return p, got
 
         def can_local():  # ssh2 -L host-socket:guest-socket, the guest socket made by -R on the first sshd; True / False (refused) / None
