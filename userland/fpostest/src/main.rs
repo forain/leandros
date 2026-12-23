@@ -1123,6 +1123,113 @@ fn loop_race(o: &mut Out, dir: &str) {
     for p in &names { let _ = std::fs::remove_file(p); }
 }
 
+/// A loop device that shows a part of its file: offset, size limit, block size and partitions.
+fn loop_part(o: &mut Out, dir: &str) {
+    const LOOP_SET_FD: u64 = 0x4C00;
+    const LOOP_CLR_FD: u64 = 0x4C01;
+    const LOOP_SET_STATUS64: u64 = 0x4C04;
+    const LOOP_GET_STATUS64: u64 = 0x4C05;
+    const LOOP_SET_CAPACITY: u64 = 0x4C07;
+    const LOOP_CONFIGURE: u64 = 0x4C0A;
+    const LOOP_CTL_GET_FREE: u64 = 0x4C82;
+    const BLKGETSIZE64: u64 = 0x8008_1272;
+    const BLKSSZGET: u64 = 0x1268;
+    const SECTORS: usize = 2048;
+    let img = format!("{dir}/fpos-looppart");
+    let fd = opn(&img, O_RDWR | O_CREAT | O_TRUNC);
+    let mut want: Vec<u8> = (0..SECTORS).flat_map(|n| [(n % 251) as u8; 512]).collect();
+    write_all(fd, &want);
+    let ctl = opn("/dev/loop-control", O_RDWR);
+    let n = unsafe { ioctl(ctl, LOOP_CTL_GET_FREE, 0usize) };
+    assert!(n >= 0, "LOOP_CTL_GET_FREE: errno {}", errno());
+    let lfd = opn(&format!("/dev/loop{n}"), O_RDWR);
+    let call = |c: u64, p: usize| if unsafe { ioctl(lfd, c, p) } == 0 { 0 } else { errno() };
+    let info = |off: u64, lim: u64, fl: u32| { let mut i = [0u8; 232]; i[24..32].copy_from_slice(&off.to_le_bytes()); i[32..40].copy_from_slice(&lim.to_le_bytes()); i[52..56].copy_from_slice(&fl.to_le_bytes()); i };
+    let status = |off: u64, lim: u64| call(LOOP_SET_STATUS64, info(off, lim, 0).as_ptr() as usize);
+    let config = |bs: u32, off: u64, lim: u64, fl: u32| {
+        let mut c = [0u8; 304];
+        c[..4].copy_from_slice(&fd.to_le_bytes()); c[4..8].copy_from_slice(&bs.to_le_bytes()); c[8..240].copy_from_slice(&info(off, lim, fl));
+        call(LOOP_CONFIGURE, c.as_ptr() as usize)
+    };
+    let back = || { let mut i = [0u8; 232]; let e = call(LOOP_GET_STATUS64, i.as_mut_ptr() as usize); let v = |a: usize| u64::from_le_bytes(i[a..a + 8].try_into().unwrap()); (e, v(24), v(32), i[52]) };
+    let size = || { let mut v = u64::MAX; call(BLKGETSIZE64, &mut v as *mut u64 as usize); v };
+    let at = |off: i64| { let mut b = [0u8; 512]; let r = unsafe { pread(lfd, b.as_mut_ptr(), 512, off) }; if r == 512 && b.iter().all(|&c| c == b[0]) { b[0] as isize } else if r < 0 { -errno() as isize } else { 1000 + r } };
+    let put = |b: u8, off: i64| { let v = [b; 512]; let r = unsafe { pwrite(lfd, v.as_ptr(), 512, off) }; if r < 0 { -errno() as isize } else { r } };
+    let file = || { let mut b = vec![0u8; SECTORS * 512]; let r = unsafe { pread(fd, b.as_mut_ptr(), b.len(), 0) }; assert!(r == b.len() as isize, "read of the file: {r}"); b };
+
+    // 8 sectors from sector 100 on: size, content, both ends, and what the calls report.
+    let set = (call(LOOP_SET_FD, fd as usize), status(100 * 512, 8 * 512));
+    let got = (size(), at(0), at(7 * 512), at(8 * 512), back());
+    let wr = (put(0xfe, 0), put(0xfd, 7 * 512), put(0xfc, 8 * 512));
+    want[100 * 512..101 * 512].fill(0xfe);
+    want[107 * 512..108 * 512].fill(0xfd);
+    let sys = ["offset", "sizelimit"].map(|a| std::fs::read_to_string(format!("/sys/class/block/loop{n}/loop/{a}")).unwrap_or_default().trim().to_string());
+    let same = file() == want;
+    o.say(set == (0, 0) && got == (4096, 100, 107, 1000, (0, 51200, 4096, 0)) && wr == (512, 512, -28) && sys == ["51200", "4096"] && same,
+          &format!("{dir} looppart offset and limit"), "single", format!("set {set:?}, size and reads {got:?}, writes {wr:?}, sysfs {sys:?}, file as expected {same}"));
+
+    // Without a limit, a limit past the end, an offset past the end or inside a sector, and values that do not fit.
+    let a = (status(2000 * 512, 0), size(), status(2000 * 512, 1 << 40), size(), status(4096 * 512, 0), size(), at(0));
+    let b = (status(512 * 10 + 256, 0), size(), call(LOOP_SET_CAPACITY, 0), size(), status(1 << 63, 0), status(0, 1 << 63), back());
+    o.say(a == (0, 48 * 512, 0, 48 * 512, 0, 0, 1000) && b == (0, 2037 * 512, 0, 2037 * 512, 75, 75, (0, 5376, 0, 0)),
+          &format!("{dir} looppart limits"), "single", format!("{a:?}, {b:?}"));
+    call(LOOP_CLR_FD, 0);
+    let c = (call(LOOP_SET_FD, fd as usize), size(), back(), call(LOOP_CLR_FD, 0));
+    o.say(c == (0, SECTORS as u64 * 512, (0, 0, 0, 0), 0), &format!("{dir} looppart bound again"), "single", format!("{c:?}"));
+
+    // All in one call, with a partition table inside the part.
+    let mut mbr = [0u8; 512];
+    mbr[446 + 4] = 0x83;
+    mbr[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&32u32.to_le_bytes());
+    mbr[510..].copy_from_slice(&[0x55, 0xaa]);
+    assert!(unsafe { pwrite(fd, mbr.as_ptr(), 512, 512 * 512) } == 512, "write of the table: errno {}", errno());
+    want[512 * 512..513 * 512].copy_from_slice(&mbr);
+    let bad = (config(1000, 0, 0, 0), config(0, 0, 0, 0x100), config(0, 1 << 63, 0, 0));
+    let set = config(0, 512 * 512, 512 * 512, 8);
+    let p1 = std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/loop{n}p1"));
+    let part = match &p1 {
+        Ok(f) => {
+            use std::os::unix::fs::FileExt;
+            let mut b = [0u8; 512];
+            let r = f.read_at(&mut b, 0).unwrap_or(0);
+            let w = f.write_at(&[0xfb; 512], 31 * 512).unwrap_or(0);
+            want[(512 + 64 + 31) * 512..(512 + 64 + 32) * 512].fill(0xfb);
+            (r, b[0], w)
+        }
+        Err(_) => (0, 0, 0),
+    };
+    drop(p1);
+    let (sz, flags, same) = (size(), back().3, file() == want);
+    let busy = config(0, 0, 0, 0);
+    call(LOOP_CLR_FD, 0);
+    let ro = (config(4096, 4096, 0, 1), { let mut v = 0i32; call(BLKSSZGET, &mut v as *mut i32 as usize); v }, put(1, 0), at(0), back(), call(LOOP_CLR_FD, 0));
+    o.say(bad == (22, 22, 75) && set == 0 && part == (512, (576 % 251) as u8, 512) && sz == 512 * 512 && flags == 8 && same && busy == 16
+              && ro == (0, 4096, -30, 8, (0, 4096, 0, 1), 0),
+          &format!("{dir} looppart in one call"), "single", format!("refused {bad:?}, set {set}, partition {part:?}, size {sz}, flags {flags}, file as expected {same}, again {busy}, read-only {ro:?}"));
+
+    // Writers while the part changes: only the two parts are written.
+    let e0 = (call(LOOP_SET_FD, fd as usize), status(256 * 512, 64 * 512));
+    let (stop, done) = (AtomicU32::new(0), AtomicU64::new(0));
+    let mut errs = 0;
+    std::thread::scope(|s| {
+        for _ in 0..WORKERS { s.spawn(|| {
+            let v = vec![0xeeu8; 64 * 512];
+            while stop.load(SeqCst) == 0 { if unsafe { pwrite(lfd, v.as_ptr(), v.len(), 0) } == v.len() as isize { done.fetch_add(1, SeqCst); } }
+        }); }
+        for i in 0..1000u64 { let e = if i % 2 == 0 { status(1024 * 512, 32 * 512) } else { status(256 * 512, 64 * 512) }; if e != 0 { errs = e; break; } }
+        stop.store(1, SeqCst);
+    });
+    call(LOOP_CLR_FD, 0);
+    let b = file();
+    let stray = (0..b.len()).filter(|&i| b[i] != want[i] && !(256 * 512..320 * 512).contains(&i) && !(1024 * 512..1056 * 512).contains(&i)).count();
+    o.say(e0 == (0, 0) && errs == 0 && stray == 0 && done.load(SeqCst) > 0, &format!("{dir} looppart change under writes"), "threads",
+          format!("start {e0:?}, errno {errs}, {} whole writes, {stray} bytes outside", done.load(SeqCst)));
+
+    unsafe { close(lfd); close(ctl); close(fd); }
+    let _ = std::fs::remove_file(&img);
+}
+
 /// Cost of one call in ns (the fastest of 15 rounds), one user at a time: `alone` one descriptor in a process without
 /// threads, `dup` a second descriptor of the same description, `thr` a second thread in the process.
 fn bench(dir: &str) {
@@ -1220,7 +1327,7 @@ fn main() {
     if mode == "-c" && !CASES.contains(&a[1].as_str()) { eprintln!("fpostest: no case {}", a[1]); std::process::exit(2); }
     for d in rest {
         if mode == "-b" { bench(d); continue; }
-        if mode == "-l" { loop_dev(&mut o, d); loop_file(&mut o, d); loop_race(&mut o, d); continue; }
+        if mode == "-l" { loop_dev(&mut o, d); loop_file(&mut o, d); loop_part(&mut o, d); loop_race(&mut o, d); continue; }
         for (procs, how) in [(false, "threads"), (true, "procs")] {
             match mode {
                 "-r" => any_file(&mut o, d, procs, how),
