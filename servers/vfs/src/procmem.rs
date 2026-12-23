@@ -3,9 +3,8 @@
 //! They grow with the process, so they are made about one page at a time ([`fscore::synth::Kind::Seq`]). `maps` and `smaps`
 //! continue at the next address, `cmdline` and `environ` at the next byte. Nothing here asks for more than two pages in a row,
 //! and nothing panics: no memory is ENOMEM for the reader.
-use alloc::boxed::Box;
 use alloc::vec::Vec;
-use fscore::synth::SeqCur;
+use fscore::synth::{try_box, SeqCur};
 use fscore::text::Text;
 use mm::vmm::{CensusCursor, VmaAhead, VmaStat};
 
@@ -43,8 +42,9 @@ impl W<'_> {
     }
 }
 
-/// What a `maps` / `smaps` pass keeps within one read: the walk, and VMAs already looked at but not printed yet.
-struct Walk { cur: CensusCursor, ahead: VmaAhead, wide: bool, stats: Vec<VmaStat>, at: usize, end: bool }
+/// What a `maps` / `smaps` pass keeps between its pieces: the order of the next mappings (checked against the table before use)
+/// and room for their figures. Never the figures themselves: those are of the moment the piece is made.
+struct Walk { ahead: VmaAhead, wide: bool, stats: Vec<VmaStat> }
 
 /// Next piece of `maps` or `smaps` of `pid`, or the whole of `smaps_rollup`. Mappings are named as on Linux: the file's path,
 /// a memfd as `/memfd:<name> (deleted)`, `[heap]` and `[stack]`. There is no vDSO. An address space that is gone ends the text.
@@ -53,88 +53,85 @@ struct Walk { cur: CensusCursor, ahead: VmaAhead, wide: bool, stats: Vec<VmaStat
 /// naming happen after it is released (naming takes registry and tmpfs locks, which are never taken under `busy`).
 pub(crate) fn maps_next(pid: u32, kind: MapsKind, c: &mut SeqCur, out: &mut Vec<u8>) -> Result<bool, i32> {
     if kind == MapsKind::Rollup { return rollup(pid, out).map(|_| false); }
+    let smaps = kind == MapsKind::Smaps;
     let mut aux = c.aux.take();
     let w = match aux.as_mut().and_then(|a| a.downcast_mut::<Walk>()) {
-        Some(w) => w,
+        Some(w) => {
+            // A process with many mappings: look further ahead per scan of its table, if there is memory for that.
+            if !w.wide && w.ahead.more() { w.wide = true; w.ahead = VmaAhead::new(2048).ok_or(ENOMEM)?; }
+            w
+        }
         None => {
             let mut stats = Vec::new();
-            let want = if kind == MapsKind::Smaps { 8 } else { PIECE / core::mem::size_of::<VmaStat>() };
+            let want = if smaps { 10 } else { 2 * PIECE / core::mem::size_of::<VmaStat>() };
             stats.try_reserve_exact(want).map_err(|_| ENOMEM)?;
-            let cur = CensusCursor { next_start: c.pos as usize, ..Default::default() };
-            let ahead = VmaAhead::new(0).ok_or(ENOMEM)?;
-            aux = Some(try_box(Walk { cur, ahead, wide: false, stats, at: 0, end: false }).ok_or(ENOMEM)?);
+            aux = Some(try_box(Walk { ahead: VmaAhead::new(0).ok_or(ENOMEM)?, wide: false, stats }).ok_or(ENOMEM)?);
             aux.as_mut().and_then(|a| a.downcast_mut::<Walk>()).ok_or(ENOMEM)?
         }
     };
-    // A name can be two pages long; a shorter buffer does while it does not come back full.
-    let mut name = match try_zeroed(HOST_PATH_MAX) { Some(n) => n, None => try_zeroed(PATH_MAX).ok_or(ENOMEM)? };
-    let more = loop {
-        if w.at == w.stats.len() {
-            if w.end { break false; }
-            if w.cur.next_start != 0 && !w.wide {
-                // A process with many mappings: look further ahead per scan of its table, if there is memory for that.
-                w.wide = true;
-                if w.ahead.more() { w.ahead = VmaAhead::new(1024).ok_or(ENOMEM)?; }
-            }
-            w.stats.clear();
-            w.at = 0;
-            let room = w.stats.capacity();
-            let stats = &mut w.stats;
-            match sched::proc_vma_census(pid, kind == MapsKind::Smaps, &mut w.cur, &mut w.ahead,
-                                         &mut |v| { stats.push(*v); stats.len() < room }) {
-                Ok(end) => w.end = end,
-                Err(()) => w.end = true,
-            }
-            continue;
+    let mut cur = CensusCursor { next_start: c.pos as usize, ..Default::default() };
+    let mut name = Vec::new();
+    let more = 'piece: loop {
+        w.stats.clear();
+        // About what the piece can still take (a line has 50 characters or more, a smaps record 430): what does not fit is counted for nothing.
+        let room = ((out.capacity() - out.len()) / if smaps { 430 } else { 50 } + 1).min(w.stats.capacity());
+        let stats = &mut w.stats;
+        let end = sched::proc_vma_census(pid, smaps, &mut cur, &mut w.ahead, &mut |v| { stats.push(*v); stats.len() < room }).unwrap_or(true);
+        for v in &w.stats {
+            let mark = out.len();
+            let mut t = W { grow: mark == 0, out: &mut *out, full: false, oom: false };
+            maps_line(&mut t, v, &mut name)?;
+            if smaps { smaps_rows(&mut t, v); }
+            if t.oom { return Err(ENOMEM); }
+            if t.full { out.truncate(mark); break 'piece true; }
+            c.pos = v.end as u64;
         }
-        let v = &w.stats[w.at];
-        let mark = out.len();
-        let mut t = W { grow: mark == 0, out: &mut *out, full: false, oom: false };
-        maps_line(&mut t, v, &mut name)?;
-        if kind == MapsKind::Smaps { smaps_rows(&mut t, v); }
-        if t.oom { return Err(ENOMEM); }
-        if t.full { out.truncate(mark); break true; }
-        w.at += 1;
-        c.pos = v.end as u64;
+        if end { break false; }
     };
     c.aux = aux;
     Ok(more)
 }
 
-/// `Box::new` that answers None when memory is short.
-fn try_box<T>(v: T) -> Option<Box<T>> {
-    let l = core::alloc::Layout::new::<T>();
-    assert!(l.size() != 0);
-    // SAFETY: a non-zero layout; the block is written before it becomes a Box with the same layout.
-    unsafe {
-        let p = alloc::alloc::alloc(l) as *mut T;
-        if p.is_null() { return None; }
-        p.write(v);
-        Some(Box::from_raw(p))
-    }
+/// The path of a mapped file or the name of a memfd into `name`, which gets its memory here: most mappings have neither.
+fn vma_name(v: &VmaStat, name: &mut Vec<u8>) -> Result<usize, i32> {
+    if v.file_cap == 0 && v.vmo == 0 { return Ok(0); }
+    // A name can be two pages long; a shorter buffer does while it does not come back full.
+    if name.is_empty() { *name = match try_zeroed(HOST_PATH_MAX) { Some(n) => n, None => try_zeroed(PATH_MAX).ok_or(ENOMEM)? }; }
+    let n = if v.file_cap != 0 { mm::vmm::file_name(v.file_cap, name) } else { crate::vmo_name(v.vmo, name) };
+    if n == name.len() && n < HOST_PATH_MAX { return Err(ENOMEM); } // perhaps cut: no memory for the longer buffer
+    Ok(n)
 }
 
-fn maps_line(w: &mut W, v: &VmaStat, name: &mut [u8]) -> Result<(), i32> {
-    let n = if v.file_cap != 0 { mm::vmm::file_name(v.file_cap, name) }
-        else if v.vmo != 0 { crate::vmo_name(v.vmo, name) }
-        else { 0 };
-    if n == name.len() && n < HOST_PATH_MAX { return Err(ENOMEM); } // perhaps cut: no memory for the longer buffer
-    let mark = w.out.len();
-    w.hex(v.start, 8); w.s(b"-"); w.hex(v.end, 8);
-    w.s(if v.prot & 1 != 0 { b" r" } else { b" -" });
-    w.s(if v.prot & 2 != 0 { b"w" } else { b"-" });
-    w.s(if v.prot & 4 != 0 { b"x" } else { b"-" });
-    w.s(if v.shared { b"s " } else { b"p " });
-    w.hex(if v.file_backed || v.vmo != 0 { v.file_off as usize } else { 0 }, 8);
-    w.s(b" 00:00 0");
+fn maps_line(w: &mut W, v: &VmaStat, name: &mut Vec<u8>) -> Result<(), i32> {
+    let n = vma_name(v, name)?;
+    // The fixed part is made in one go: three numbers of at most 16 digits and 15 characters between them.
+    let (mut l, mut k) = ([b' '; 80], 0usize);
+    let hex = |l: &mut [u8; 80], k: &mut usize, x: usize| {
+        let d = (16 - x.leading_zeros() as usize / 4).max(8);
+        for i in 0..d { l[*k + i] = b"0123456789abcdef"[x >> (4 * (d - 1 - i)) & 15]; }
+        *k += d;
+    };
+    hex(&mut l, &mut k, v.start);
+    l[k] = b'-'; k += 1;
+    hex(&mut l, &mut k, v.end);
+    l[k + 1] = if v.prot & 1 != 0 { b'r' } else { b'-' };
+    l[k + 2] = if v.prot & 2 != 0 { b'w' } else { b'-' };
+    l[k + 3] = if v.prot & 4 != 0 { b'x' } else { b'-' };
+    l[k + 4] = if v.shared { b's' } else { b'p' };
+    k += 6;
+    hex(&mut l, &mut k, if v.file_backed || v.vmo != 0 { v.file_off as usize } else { 0 });
+    l[k..k + 8].copy_from_slice(b" 00:00 0");
+    k += 8;
     let label: &[u8] = if n > 0 { &name[..n] } else if v.is_stack { b"[stack]" } else if v.is_heap { b"[heap]" } else { b"" };
-    if !label.is_empty() {
+    if label.is_empty() {
+        l[k] = b'\n';
+        w.s(&l[..k + 1]);
+    } else {
         // Linux pads the fixed part to 72 columns, then one space.
-        let line = w.out.len() - mark;
-        w.s(&[b' '; 73][line.min(72)..]);
+        w.s(&l[..73]);
         w.s(label);
+        w.s(b"\n");
     }
-    w.s(b"\n");
     Ok(())
 }
 
@@ -160,7 +157,7 @@ fn smaps_rows(w: &mut W, v: &VmaStat) {
 fn rollup(pid: u32, out: &mut Vec<u8>) -> Result<(), i32> {
     let mut tot = VmaStat::default();
     let (mut lo, mut hi) = (usize::MAX, 0usize);
-    let (mut cur, mut ahead) = (CensusCursor::default(), VmaAhead::new(1024).ok_or(ENOMEM)?);
+    let (mut cur, mut ahead) = (CensusCursor::default(), VmaAhead::new(2048).ok_or(ENOMEM)?);
     let r = sched::proc_vma_census(pid, true, &mut cur, &mut ahead, &mut |v| {
         lo = lo.min(v.start); hi = hi.max(v.end);
         tot.rss += v.rss; tot.anon += v.anon; tot.shared_pages += v.shared_pages;

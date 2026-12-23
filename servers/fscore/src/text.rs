@@ -52,12 +52,34 @@ impl Text {
         }
         true
     }
+    #[inline]
     pub fn extend_from_slice(&mut self, b: &[u8]) {
+        let at = self.len % PIECE;
+        // The common case: it fits into the piece begun last.
+        if at != 0 && b.len() <= PIECE - at && !self.oom {
+            // SAFETY: `at != 0` means piece `len / PIECE` exists; `at + b.len() <= PIECE`, the piece is ours and `b` cannot overlap it.
+            unsafe {
+                let p = self.pieces.get_unchecked(self.len / PIECE).as_ptr() as *mut u8;
+                core::ptr::copy_nonoverlapping(b.as_ptr(), p.add(at), b.len());
+            }
+            self.len += b.len();
+            return;
+        }
+        self.extend_slow(b);
+    }
+    #[inline(never)]
+    fn extend_slow(&mut self, b: &[u8]) {
         if self.oom { return; }
         if !self.reserve(b.len()) { self.oom = true; return; }
         self.push_within(b);
     }
     pub fn push_str(&mut self, t: &str) { self.extend_from_slice(t.as_bytes()); }
+    /// `v` in decimal.
+    pub fn push_u32(&mut self, mut v: u32) {
+        let (mut d, mut n) = ([0u8; 10], 10);
+        loop { n -= 1; d[n] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+        self.extend_from_slice(&d[n..]);
+    }
     pub fn push(&mut self, b: u8) { self.extend_from_slice(&[b]); }
     /// Drop everything after the first `n` bytes.
     pub fn truncate(&mut self, n: usize) { self.len = self.len.min(n); }

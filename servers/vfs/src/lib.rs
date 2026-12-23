@@ -3399,7 +3399,7 @@ pub fn proc_gated_next(file: &[u8], tok: u64, c: &mut fscore::synth::SeqCur, out
     let r = match kind { Some(k) => procmem::maps_next(tg, k, c, out), None => procmem::args_next(tg, true, c, out) };
     // An exec since the check above (the generation moves before the new address space can be seen): the piece may show the new
     // image, perhaps a set-user-ID one the gate never allowed. Nothing of it goes out.
-    if proc_tok_target(tok).is_none() { out.clear(); return Ok(false); }
+    if sched::exec_seq(tg) != tok as u32 { out.clear(); return Ok(false); }
     r
 }
 
@@ -3712,8 +3712,17 @@ pub fn block_family_busy(paths: &[&str]) -> Option<&'static str> {
 pub fn list_mounts() -> alloc::vec::Vec<MountEntry> {
     MOUNTS.lock().clone()
 }
-/// Slot `i` of the mount table (perhaps not in use); None past its end. Slots never move, so a walk by index misses no mount that stays.
-fn mount_slot(i: usize) -> Option<MountEntry> { MOUNTS.lock().get(i).copied() }
+/// Every slot of the mount table in order (perhaps not in use), a few copied out per hold of the lock. Slots never move, so the
+/// walk misses no mount that stays.
+fn mount_walk() -> impl Iterator<Item = MountEntry> {
+    let (mut b, mut at) = ([None::<MountEntry>; 6], 0usize);
+    core::iter::from_fn(move || {
+        let k = at % b.len();
+        if k == 0 { let t = MOUNTS.lock(); for (i, s) in b.iter_mut().enumerate() { *s = t.get(at + i).copied(); } }
+        at += 1;
+        b[k]
+    })
+}
 
 /// Unregister a mounted filesystem at `prefix` (e.g. "/mnt").
 pub fn unregister_mount(prefix: &str) -> bool { unregister_mount_impl(prefix, true) }
@@ -7986,7 +7995,7 @@ fn write_u64(buf: &mut [u8; TMP_BUF_SIZE], pos: usize, mut v: u64) -> usize {
 /// `raw[0]`=dev_name, `raw[1]`=mount_dir, `raw[2]`=fs_type,
 /// `raw[3]`=mount_option, split on the raw space-separated line).
 fn write_mtab_lines(w: &mut Text) {
-    for m in (0..).map_while(mount_slot) {
+    for m in mount_walk() {
         if !m.in_use || mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
         w.extend_from_slice(m.device.as_bytes());
         w.extend_from_slice(b" ");
@@ -8076,7 +8085,7 @@ fn gen_mount_view(ns: sched::ns::NsId, info: bool, w: &mut Text) {
     if info { write_mountinfo_lines(w) } else { write_mtab_lines(w) }
 }
 
-fn text_u32(w: &mut Text, n: u32) { let _ = core::fmt::Write::write_fmt(w, format_args!("{n}")); }
+fn text_u32(w: &mut Text, n: u32) { w.push_u32(n); }
 
 /// Namespace mountpoints of the initial namespace (see `ns0_snapshot`).
 pub(crate) fn ns0_mountpoints() -> Vec<Vec<u8>> {
@@ -8104,7 +8113,7 @@ fn write_mountinfo_lines(w: &mut Text) {
     // after the highest registry id.
     let root_id: u32 = reg().by_prefix(b"/").map_or(20, |r| r.mnt_id);
     let mut mount_id: u32 = reg().read(|s| s.mounts.iter().map(|m| m.mnt_id).max().unwrap_or(19)) + 1;
-    for m in (0..).map_while(mount_slot) {
+    for m in mount_walk() {
         if !m.in_use || mnt::is_sb_path(m.prefix.as_bytes()) { continue; }
         text_u32(w, m.mnt_id);
         w.extend_from_slice(b" ");

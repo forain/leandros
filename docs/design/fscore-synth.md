@@ -21,7 +21,8 @@ reuses it unchanged, so nothing sysfs-specific is in `synth`.
   `DIRECT_IO` (never page-cached). `read_user` (pread path) takes a fresh snapshot.
 * **Text that grows with the system** must not be one kernel block (that fails on fragmented memory). `Kind::Seq` makes it
   while it is read, like Linux's `seq_file`: `next(cursor, piece)` appends the next whole records (about a page) and moves the
-  cursor, which the producer defines (maps: an address; argument lists: a byte). The handle keeps one piece; a small read, a
+  cursor, which the producer defines (maps: an address; argument lists: a byte). The handle keeps one piece and what the producer wants to
+  remember (`SeqCur::aux`, to be checked against the present before use); a small read, a
   `pread` or an `lseek` is served from it or by making the text again up to the offset. A list that changes during the read
   goes on at the next record. `Kind::Pages` is for a table that must come from one moment (mounts): a snapshot per handle in
   page-sized pieces (`fscore::text::Text`). Both can fail: ENOMEM for the reader, or a short read when data was already copied.

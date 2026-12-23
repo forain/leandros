@@ -346,8 +346,10 @@ gate; shell loops hid the gap. Before this lane, x86 KVM `open+read /proc/self/s
 ## No large kernel blocks (lane procbuf)
 * `maps`, `smaps`, `environ` are `Kind::Seq` (`servers/vfs/src/procmem.rs`): made about one page at a time while they are read.
   `maps`/`smaps` go on at the next address, so entries are in order and never overlap, and a mapping that is there the whole
-  time is listed once, also while others come and go. The address space is walked with a look-ahead table of one page (the VMA
-  table is not sorted) instead of a list of all VMAs; no lock is held while text is formatted or copied out.
+  time is listed once, also while others come and go. The VMA table is not sorted, so one scan of it gives the order of the next
+  512 mappings (2048 from the second piece on when there are more). That list stays with the handle and is searched by address as
+  long as `AddressSpace::shape` is equal, a counter that moves whenever a mapping appears, goes, moves or is resized; the figures
+  of a mapping are read when its line is made. No lock is held while text is formatted or copied out.
 * `mounts`, `mountinfo`: `Kind::Pages`, a snapshot per open file in pieces; nothing is cut at 8 KiB any more.
 * The generators still behind the VFS intercepts write into `Text` and are copied piece by piece into the snapshot file. A
   failed allocation is ENOMEM at `open`. `/proc/<pid>/cmdline` is no longer cut at 64 KiB.
