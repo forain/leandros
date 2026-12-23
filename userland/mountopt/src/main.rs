@@ -15,6 +15,7 @@ extern "C" {
     fn mknod(p: *const c_char, mode: c_uint, dev: u64) -> c_int;
     fn geteuid() -> c_uint;
     fn fork() -> c_int;
+    fn unshare(flags: c_int) -> c_int;
     fn chroot(p: *const c_char) -> c_int;
     fn pause() -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
@@ -237,6 +238,20 @@ fn proc_dirs(t: &mut T) {
     let _ = std::env::set_current_dir(&b);
     strict(t, "mo_procdir_self_cwd", "/proc/self/cwd");
     strict(t, "mo_procdir_twice", &format!("/proc/self/root{b}"));
+    // Many roots one after the other, up to the 40 links a path may have, and a descriptor behind one.
+    let me = std::process::id();
+    for n in [3, 5, 39] { strict(t, &format!("mo_procdir_roots_{n}"), &format!("{}{b}", format!("/proc/{me}/root").repeat(n))); }
+    for (name, root, n) in [("pid", format!("/proc/{me}/root"), 41), ("self", "/proc/self/root".into(), 21)] {
+        let r = fs::File::open(format!("{}{b}/p", root.repeat(n))).err().map_or(0, errno_of);
+        t.check(&format!("mo_procdir_too_many_{name}"), r == 40, r);
+    }
+    let (dir, top) = (fs::File::open(&b).unwrap(), fs::File::open("/").unwrap());
+    strict(t, "mo_procdir_root_fd", &format!("/proc/self/root/proc/self/fd/{}", dir.as_raw_fd()));
+    strict(t, "mo_procdir_fd_root", &format!("/proc/self/fd/{}/proc/self/root{b}", top.as_raw_fd()));
+    let free = fs::File::open(&a).unwrap();
+    let r = fs::File::create(format!("/proc/self/root/proc/self/fd/{}/y", free.as_raw_fd())).err().map(errno_of);
+    t.check("mo_procdir_root_fd_free", r.is_none(), r);
+    drop((dir, top, free));
     // Another process, which has it as its working directory and as its root.
     let pid = unsafe { fork() };
     if pid == 0 { unsafe { chroot(cs(&b).as_ptr()); loop { pause(); } } }
@@ -249,6 +264,24 @@ fn proc_dirs(t: &mut T) {
         strict(t, "mo_procdir_pid_root", &format!("/proc/{pid}/root"));
         unsafe { kill(pid, 9); waitpid(pid, std::ptr::null_mut(), 0); }
     } else { t.check("mo_procdir_fork", false, pid); }
+    // In a mount namespace of its own.
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        if unsafe { unshare(0x20000) } != 0 { println!("mo_procdir_ns: SKIP ({})", std::io::Error::last_os_error()); exit(0); }
+        let mut t = T { fails: 0 };
+        let me = std::process::id();
+        let dir = fs::File::open(&b).unwrap();
+        strict(&mut t, "mo_procdir_ns_cwd", "/proc/self/cwd");
+        strict(&mut t, "mo_procdir_ns_root", &format!("/proc/self/root{b}"));
+        strict(&mut t, "mo_procdir_ns_roots_39", &format!("{}{b}", format!("/proc/{me}/root").repeat(39)));
+        strict(&mut t, "mo_procdir_ns_root_fd", &format!("/proc/self/root/proc/self/fd/{}", dir.as_raw_fd()));
+        let r = fs::File::open(format!("{}{b}/p", format!("/proc/{me}/root").repeat(41))).err().map_or(0, errno_of);
+        t.check("mo_procdir_ns_too_many", r == 40, r);
+        exit((t.fails != 0) as i32);
+    }
+    let mut st = -1;
+    if pid > 0 { unsafe { waitpid(pid, &mut st, 0); } }
+    t.check("mo_procdir_ns", st == 0, (pid, st));
     // The source has none of the flags, by such a name either.
     let _ = std::env::set_current_dir(&a);
     let r = (fs::write("/proc/self/cwd/x", "x").err().map(errno_of), run("/proc/self/cwd/p"), map_in("/proc/self/cwd/p"));
